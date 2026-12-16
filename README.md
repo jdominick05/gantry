@@ -9,10 +9,19 @@
 
 The repository contains no game code, console firmware, shader dumps, or title-specific logic. Every shader in the tests and demos is hand-assembled from the public AMD RDNA2 ISA specification and verified by CPU readback under Vulkan validation.
 
-| `raymarch` (`compute`, 1280×720) | `gfxstage` (`VS + PS`, 256×256) |
-|---|---|
-| ![raymarch SDF render](docs/assets/raymarch-alpha.png) | ![gfxstage VS+PS render](docs/assets/gfxstage-alpha.png) |
-| Hand-assembled GFX10.3 SDF raymarcher (`emit_compute_root`, loops/branches, `v_sin`/`v_cos`/`v_rsq`, structured `BufferView`) | Hand-assembled GFX10.3 VS+PS (`emit_vertex_root`/`emit_fragment_root`, `flip_y`, WQM, `OpDemoteToHelperInvocation`, textured checkerboard) |
+## Visual Highlights
+
+Every image below is rendered offscreen by `visual_suite` (or `raymarch --window` at 1280x720) from hand-assembled RDNA2/GFX10.3 machine code compiled through `gfx10-spv` to Vulkan 1.3 SPIR-V 1.6 on `VkHost` with `VK_LAYER_KHRONOS_validation` enabled (`0` validation errors) and gated against compressed golden PNGs in [`tests/golden/`](tests/golden/).
+
+| `raymarch` (`compute`, 1280x720 / 320x180) | `gfxstage` (`VS + PS`, 256x256) | `mesh_shader` (`MeshEXT + PS`, 256x256) |
+|---|---|---|
+| ![raymarch SDF render](docs/assets/raymarch-alpha.png) | ![gfxstage VS+PS render](docs/assets/gfxstage-alpha.png) | ![mesh_shader 3D star and ribbons](docs/assets/mesh-shader.png) |
+| `emit_compute_root`, structured CFG loops/branches, `v_sin`/`v_cos`/`v_rsq`, `s_buffer_load` + divergent `buffer_load_dwordx4(idxen)` | `emit_vertex_root`/`emit_fragment_root`, `flip_y`, `OpDemoteToHelperInvocation`, WQM `image_sample`, divergent linear-to-sRGB | `emit_mesh_root` (`VK_EXT_mesh_shader`), procedural 3D 8-point jewel star + intersecting Z-tilted crystal ribbons (`D32Float`) |
+
+| `textures_formats` (`compute` bindless, 256x256) | `wave_lds` (`compute` LDS + wave, 256x256) | `depth_blend` (`VS + PS`, 256x256) |
+|---|---|---|
+| ![textures_formats 2x2 contact sheet](docs/assets/textures-formats.png) | ![wave_lds LDS and quad wave tiles](docs/assets/wave-lds.png) | ![depth_blend Z-occlusion and alpha blend](docs/assets/depth-blend.png) |
+| `ResourceHeap` + `SamplerHeap`: BC3 block decode (TL), `image_sample_l` mip 0–3 (TR), Nearest/Linear + Wrap/Mirror/Clamp (BL), `F16`/`10:10:10:2`/`sRGB` (BR) | `16x16` workgroup `ds_write_b32`/`ds_read_b32` + `s_barrier` tile exchange, `s_wqm_b32` (`OpGroupNonUniformQuadSwap`), divergent loops/branches | `D32Float` intersecting 3D Z-occlusion, `SrcAlpha`/`OneMinusSrcAlpha` overlapping RGB discs, `16..240` scissor clip, smooth vertex interpolation |
 
 ---
 
@@ -27,7 +36,11 @@ cargo test --workspace
 # 2. List available Vulkan physical devices and device indices
 cargo run --release --bin probe
 
-# 3. Compile and run the hand-assembled GFX10.3 raymarcher on device 0
+# 3. Compile and run the hand-assembled GFX10.3 visual testing suite on device 0
+cargo run --release --bin visual_suite -- --all --device 0 --validation --dump-dir target/visual-actual
+python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs
+
+# 4. Run the standalone raymarcher (headless PNG dump or Win32 swapchain window)
 cargo run --release --bin raymarch -- --device 0 --validation --dump-png raymarch.png
 ```
 
@@ -60,15 +73,19 @@ Gantry emits portable Vulkan 1.3 SPIR-V 1.6 (pure 32-bit lowerings for 16-bit VA
 crates/
   gfx10-spv/          GFX10 decoder, SSA IR, I/O model, CFG planner, SPIR-V 1.6 emitters
   gantry-host-api/    std-only HostGpu trait, handles, MockHost, conformance & trace oracle
-  gantry-host/        Vulkan 1.3 layer, VkHost (HostGpu over Vulkan), and 33 proof/demo bins
+  gantry-host/        Vulkan 1.3 layer, VkHost (HostGpu over Vulkan), and 34 proof/demo bins
 docs/
   architecture.md     Crate boundaries, byte-for-byte shader ABI, VkHost locking & lifetimes
-  demos.md            Catalogue of all 33 demo binaries, CLI flags, and CPU readbacks
+  demos.md            Catalogue of all 34 demo binaries, CLI flags, and CPU readbacks
+  assets/             Representative README showcase PNG captures
   rfc/                Design records 0002–0020
 scripts/
-  linux-validation.sh Headless validation suite run in CI on Mesa lavapipe
+  linux-validation.sh Headless validation + visual PNG suite run in CI on Mesa lavapipe
+tests/
+  golden/             Compressed golden PNG references for visual_suite regression gating
 tools/
   privacy_scan.py     Clean-room and secret/path hygiene scanner
+  visual_check.py     Pure-stdlib PNG regression comparator, compressor, and diff generator
 ```
 
 ---
@@ -159,7 +176,7 @@ Full per-opcode rules and demo readbacks live in [docs/architecture.md](docs/arc
 
 | Domain | Implemented Capabilities | Primary Proof Demos |
 |---|---|---|
-| **Stages** | Compute (`emit_compute*`), Vertex (`emit_vertex_root*`), Fragment (`emit_fragment_root*`), Mesh/NGG (`emit_mesh_root*` -> `MeshEXT`) | `raymarch`, `gfxstage`, `gfxstage --mesh` |
+| **Stages** | Compute (`emit_compute*`), Vertex (`emit_vertex_root*`), Fragment (`emit_fragment_root*`), Mesh/NGG (`emit_mesh_root*` -> `MeshEXT`) | `visual_suite`, `raymarch`, `gfxstage`, `gfxstage --mesh` |
 | **ALU & Fidelity** | Vector & scalar 32/64-bit ALU, SCC carry/borrow & bit-scans, VOP3 `omod`/`clamp`/`opsel`, SDWA, portable 32-bit lowerings for 16-bit & packed `f16`/`i16`/`u16` VALU, legacy float denormal flush & revolution-domain `v_sin`/`v_cos` | `alu`, `alu2`, `fidelity`, `scc` |
 | **Control Flow & Wave State** | Reducible CFG planner (Tier 2/3 loop ladders, multi-exit synthetic loops, shared-tail DAGs, synthetic merges, bounded PC-relative jump tables), exact subgroup-size pinning, per-lane `EXEC`/`VCC` masks, `v_mbcnt`, broadcasts, DPP (`fi=0/1`), `v_permlane[x]16_b32`, `ds_swizzle`/`ds_bpermute`, Fragment `wave_reduce` (`OpGroupNonUniform*` arithmetic) | `select`, `branches`, `execguard`, `execwave`, `waveops`, `dpp`, `gfxstage --permlane` |
 | **Memory & Addressing** | `global_*`, `smem` (`s_load_dword*`, `s_buffer_load_dword*`, PC-relative `.rodata` SMEM/MUBUF/global loads + affine pointers), raw/structured/typed `MUBUF`/`MTBUF` (`buffer_*`, `tbuffer_*`, sub-dword CAS, 32-bit atomics), bounded per-invocation `scratch_*`, workgroup LDS (`ds_*`, atomics, `s_barrier`) | `global`, `smem`, `smem --rodata`, `cbuffer`, `mubuf`, `lds`, `ldsatomics` |
@@ -189,10 +206,11 @@ cargo fmt -p gantry-host -- --check
 cargo check --workspace --all-targets
 cargo check --workspace --all-targets --features wgsl
 
-# Clean-room & privacy scan
+# Clean-room & privacy scan + visual PNG tool self-test
 python3 -I tools/privacy_scan.py .
+python3 -I tools/visual_check.py --self-test
 
-# Headless Vulkan validation suite (Linux / Mesa llvmpipe)
+# Headless Vulkan validation + golden PNG gate (Linux / Mesa llvmpipe)
 bash scripts/linux-validation.sh
 ```
 
