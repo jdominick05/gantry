@@ -41,6 +41,13 @@ jobs:
         run: cargo test --release --workspace
       - name: Headless demos on lavapipe under validation
         run: bash scripts/linux-validation.sh
+      - name: Upload visual regression diffs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-diffs
+          path: target/visual-diffs/
+          if-no-files-found: ignore
 
   linux-check:
     name: linux-check
