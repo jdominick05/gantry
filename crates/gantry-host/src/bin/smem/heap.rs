@@ -270,6 +270,15 @@ pub fn run(context: &Context) -> Result<()> {
             let frame = frames.begin(device)?;
             let cmd = frame.cmd;
             unsafe {
+                device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::PipelineStageFlags2::TRANSFER,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                    )]),
+                );
                 device.cmd_fill_buffer(cmd, output.buffer, 0, vk::WHOLE_SIZE, FILL);
                 device.cmd_pipeline_barrier2(
                     cmd,
@@ -286,12 +295,20 @@ pub fn run(context: &Context) -> Result<()> {
                 device.cmd_dispatch(cmd, 1, 1, 1);
                 device.cmd_pipeline_barrier2(
                     cmd,
-                    &vk::DependencyInfo::default().memory_barriers(&[barrier(
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_WRITE,
-                        vk::PipelineStageFlags2::TRANSFER,
-                        vk::AccessFlags2::TRANSFER_READ,
-                    )]),
+                    &vk::DependencyInfo::default().memory_barriers(&[
+                        barrier(
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_WRITE,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_READ,
+                        ),
+                        barrier(
+                            vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::HOST,
+                            vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::HOST_READ,
+                            vk::PipelineStageFlags2::TRANSFER,
+                            vk::AccessFlags2::TRANSFER_WRITE,
+                        ),
+                    ]),
                 );
                 device.cmd_copy_buffer(
                     cmd,

@@ -2022,6 +2022,15 @@ fn dispatch(
     let frame = frames.begin(device)?;
     let cmd = frame.cmd;
     unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            )]),
+        );
         device.cmd_copy_buffer(
             cmd,
             zeros.buffer,

@@ -895,8 +895,8 @@ fn pipeline_layout(
     unsafe { device.create_pipeline_layout(&info, None) }.map_err(vk_error)
 }
 
-fn flags(set: Option<vk::DescriptorSetLayout>) -> vk::PipelineCreateFlags {
-    if set.is_some() {
+fn flags(descriptor_buffer: bool) -> vk::PipelineCreateFlags {
+    if descriptor_buffer {
         vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
     } else {
         vk::PipelineCreateFlags::empty()
@@ -917,6 +917,7 @@ pub(crate) fn create_compute(
     entry_point: &str,
     push_bytes: u32,
     set: Option<vk::DescriptorSetLayout>,
+    descriptor_buffer: bool,
     subgroup_size: Option<u32>,
 ) -> GpuResult<VkPipeline> {
     let shader = stage(device, words, entry_point)?;
@@ -939,7 +940,7 @@ pub(crate) fn create_compute(
         stage_info = stage_info.push_next(required_size);
     }
     let info = vk::ComputePipelineCreateInfo::default()
-        .flags(flags(set))
+        .flags(flags(descriptor_buffer || set.is_some()))
         .stage(stage_info)
         .layout(layout);
     let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };
@@ -1026,6 +1027,7 @@ pub(crate) fn create_graphics(
     fragment_subgroup_size: Option<u32>,
     push_bytes: u32,
     set: Option<vk::DescriptorSetLayout>,
+    descriptor_buffer: bool,
     outputs: Outputs,
     blends: Vec<bool>,
 ) -> GpuResult<VkPipeline> {
@@ -1057,7 +1059,7 @@ pub(crate) fn create_graphics(
             fragment_entry,
             fragment_subgroup_size,
             layout,
-            set,
+            descriptor_buffer || set.is_some(),
         ) {
             Ok(pipeline) => created.push(Variant {
                 paths: variant.paths.clone(),
@@ -1170,7 +1172,7 @@ fn create_variant(
     fragment_entry: &str,
     fragment_subgroup_size: Option<u32>,
     layout: vk::PipelineLayout,
-    set: Option<vk::DescriptorSetLayout>,
+    descriptor_buffer: bool,
 ) -> GpuResult<vk::Pipeline> {
     let state = &variant.state;
     let fragment = stage(device, variant.fragment, fragment_entry)?;
@@ -1288,7 +1290,7 @@ fn create_variant(
         .depth_attachment_format(state.depth_format)
         .stencil_attachment_format(state.stencil_format);
     let mut info = vk::GraphicsPipelineCreateInfo::default()
-        .flags(flags(set))
+        .flags(flags(descriptor_buffer))
         .stages(&stages);
     // A mesh pipeline has no vertex input or input assembly: neither is
     // given.
@@ -1341,7 +1343,11 @@ pub(crate) struct ClampDispatchPipeline {
 
 impl ClampDispatchPipeline {
     /// Compile the clamp compute pipeline against `cache`.
-    pub(crate) fn create(device: &ash::Device, cache: vk::PipelineCache) -> GpuResult<Self> {
+    pub(crate) fn create(
+        device: &ash::Device,
+        cache: vk::PipelineCache,
+        descriptor_buffer: bool,
+    ) -> GpuResult<Self> {
         let words = clamp_dispatch_spirv();
         let shader = stage(device, &words, "main")?;
         let push_range = vk::PushConstantRange::default()
@@ -1362,6 +1368,7 @@ impl ClampDispatchPipeline {
             .module(shader.module)
             .name(&shader.name);
         let info = vk::ComputePipelineCreateInfo::default()
+            .flags(flags(descriptor_buffer))
             .stage(stage_info)
             .layout(layout);
         let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };

@@ -1000,6 +1000,15 @@ fn check_partial_dmask(
         );
         barriers.record(device, cmd);
         unsafe {
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                    vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::HOST,
+                    vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::HOST_READ,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                )]),
+            );
             device.cmd_copy_buffer(
                 cmd,
                 output.buffer,
@@ -1157,6 +1166,15 @@ fn check_masked_gather(
         );
         barriers.record(device, cmd);
         unsafe {
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                    vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::HOST,
+                    vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::HOST_READ,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                )]),
+            );
             device.cmd_copy_buffer(
                 cmd,
                 output.buffer,

@@ -2126,6 +2126,7 @@ pub(super) struct MeshIds {
     index_array: u32,
     uvec3_out: u32,
     f32_out: u32,
+    v4float_out: u32,
     position_ptr: u32,
     param_ptr: u32,
     index_ptr: u32,
@@ -2202,6 +2203,7 @@ impl MeshEmit {
             index_array: id(),
             uvec3_out: id(),
             f32_out: id(),
+            v4float_out: id(),
             position_ptr: id(),
             param_ptr: id(),
             index_ptr: id(),
@@ -2888,6 +2890,7 @@ impl MeshEmit {
         };
         out(w, ids.uvec3_out, t.vec3_type);
         out(w, ids.f32_out, t.f32_type);
+        out(w, ids.v4float_out, t.v4float);
         out(w, ids.position_ptr, ids.position_array);
         out(w, ids.param_ptr, ids.param_array);
         out(w, ids.index_ptr, ids.index_array);
@@ -3147,23 +3150,66 @@ impl MeshEmit {
                         }
                         VertexOut::PosAux(_) => unreachable!(),
                     };
-                    for (i, &value) in values.iter().enumerate() {
-                        if en >> i & 1 == 0 {
-                            continue;
-                        }
+                    let single_store = self
+                        .plan
+                        .stores
+                        .iter()
+                        .filter(|&&(o, _)| o == out)
+                        .count()
+                        == 1;
+                    if en == 0xF || (single_store && en != 0) {
+                        let fill = if en == 0xF {
+                            t.zero
+                        } else if let Some(z) = t.f32_zero {
+                            z
+                        } else {
+                            let z = w.id();
+                            w.op(OP_BITCAST, &[t.f32_type, z, t.zero]);
+                            z
+                        };
+                        let parts: [u32; 4] = std::array::from_fn(|i| {
+                            if (en >> i) & 1 != 0 {
+                                values[i]
+                            } else {
+                                fill
+                            }
+                        });
+                        let vec_id = w.id();
+                        w.op(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[t.v4float, vec_id, parts[0], parts[1], parts[2], parts[3]],
+                        );
                         let ptr = w.id();
-                        let channel = c(i as u32);
                         match out {
                             VertexOut::Position => w.op(
                                 OP_ACCESS_CHAIN,
-                                &[ids.f32_out, ptr, var, slot, t.zero, channel],
+                                &[ids.v4float_out, ptr, var, slot, t.zero],
                             ),
                             VertexOut::Param(_) => {
-                                w.op(OP_ACCESS_CHAIN, &[ids.f32_out, ptr, var, slot, channel])
+                                w.op(OP_ACCESS_CHAIN, &[ids.v4float_out, ptr, var, slot])
                             }
                             VertexOut::PosAux(_) => unreachable!(),
                         }
-                        w.op(OP_STORE, &[ptr, value]);
+                        w.op(OP_STORE, &[ptr, vec_id]);
+                    } else {
+                        for (i, &value) in values.iter().enumerate() {
+                            if en >> i & 1 == 0 {
+                                continue;
+                            }
+                            let ptr = w.id();
+                            let channel = c(i as u32);
+                            match out {
+                                VertexOut::Position => w.op(
+                                    OP_ACCESS_CHAIN,
+                                    &[ids.f32_out, ptr, var, slot, t.zero, channel],
+                                ),
+                                VertexOut::Param(_) => {
+                                    w.op(OP_ACCESS_CHAIN, &[ids.f32_out, ptr, var, slot, channel])
+                                }
+                                VertexOut::PosAux(_) => unreachable!(),
+                            }
+                            w.op(OP_STORE, &[ptr, value]);
+                        }
                     }
                 }
                 VertexOut::PosAux(pos_slot) => {
