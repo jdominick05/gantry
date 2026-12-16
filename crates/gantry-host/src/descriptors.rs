@@ -1,0 +1,888 @@
+//! V3a: descriptor buffers (`VK_EXT_descriptor_buffer`).
+//!
+//! On the console a descriptor is memory: a 32-byte T#/V#, a 16-byte S#, and a
+//! table is a GPU address the shader dereferences. Descriptor buffers keep that
+//! model on the host — descriptors live in a buffer at a device address, and a
+//! command binds `(buffer, offset)` instead of a set handle. Descriptor sets
+//! would force every translated shader to agree on a binding ABI.
+//!
+//! A heap is one buffer holding `sets` copies of a layout. Each set starts at
+//! `set_stride` (layout size rounded up to the driver's alignment), and each
+//! binding at the offset the driver reports for that layout.
+
+use anyhow::{anyhow, ensure, Result};
+use ash::ext::descriptor_buffer;
+use ash::vk;
+
+use crate::context::Context;
+use crate::pipeline::{BindingKind, DescriptorLayout};
+use crate::resources::{Allocator, Buffer, MemoryKind};
+
+/// Usage bit for buffer and image descriptors.
+pub const DESCRIPTOR_BUFFER_USAGE: vk::BufferUsageFlags =
+    vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT;
+
+/// Per-type descriptor byte sizes and heap alignment the driver reports.
+#[derive(Clone, Copy, Debug)]
+pub struct DescriptorSizes {
+    pub alignment: u64,
+    pub storage_buffer: u64,
+    pub uniform_buffer: u64,
+    /// One `VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE` (RFC 0005's image array).
+    pub sampled_image: u64,
+    /// One `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` (RFC 0005's storage-image array).
+    pub storage_image: u64,
+    pub combined_image_sampler: u64,
+    pub sampler: u64,
+    pub max_bindings: u32,
+    /// Largest resource/sampler descriptor-buffer range the device allows. A
+    /// binding's `count * size` must fit inside it.
+    pub max_resource_range: u64,
+    pub max_sampler_range: u64,
+}
+
+impl DescriptorSizes {
+    fn size_of(self, kind: BindingKind) -> u64 {
+        match kind {
+            BindingKind::StorageBuffer => self.storage_buffer,
+            BindingKind::UniformBuffer => self.uniform_buffer,
+            BindingKind::SampledImage => self.sampled_image,
+            BindingKind::StorageImage => self.storage_image,
+            BindingKind::CombinedImageSampler => self.combined_image_sampler,
+            BindingKind::Sampler => self.sampler,
+        }
+    }
+}
+
+/// Device support for descriptor buffers plus the extension entry points.
+pub struct DescriptorBuffer {
+    loader: descriptor_buffer::Device,
+    sizes: DescriptorSizes,
+    combined_image_sampler_single_array: bool,
+}
+
+impl DescriptorBuffer {
+    /// Fails when the extension is not enabled on the device.
+    pub fn new(context: &Context) -> Result<Self> {
+        ensure!(
+            context.features.descriptor_buffer,
+            "descriptor buffers were not enabled on this device"
+        );
+        let mut properties = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut properties);
+        unsafe {
+            context
+                .instance
+                .get_physical_device_properties2(context.pd, &mut props2)
+        };
+        let (storage_buffer, uniform_buffer) = if context.features.robust_buffer_access {
+            (
+                properties.robust_storage_buffer_descriptor_size,
+                properties.robust_uniform_buffer_descriptor_size,
+            )
+        } else {
+            (
+                properties.storage_buffer_descriptor_size,
+                properties.uniform_buffer_descriptor_size,
+            )
+        };
+
+        let sizes = DescriptorSizes {
+            alignment: properties.descriptor_buffer_offset_alignment.max(1),
+            storage_buffer: storage_buffer as u64,
+            uniform_buffer: uniform_buffer as u64,
+            sampled_image: properties.sampled_image_descriptor_size as u64,
+            storage_image: properties.storage_image_descriptor_size as u64,
+            combined_image_sampler: properties.combined_image_sampler_descriptor_size as u64,
+            sampler: properties.sampler_descriptor_size as u64,
+            max_bindings: properties.max_descriptor_buffer_bindings,
+            max_resource_range: properties.max_resource_descriptor_buffer_range,
+            max_sampler_range: properties.max_sampler_descriptor_buffer_range,
+        };
+        if sizes.storage_buffer == 0 {
+            return Err(anyhow!(
+                "descriptor buffer reports a zero storage-buffer descriptor size"
+            ));
+        }
+        Ok(Self {
+            loader: descriptor_buffer::Device::new(&context.instance, &context.device),
+            sizes,
+            combined_image_sampler_single_array: properties
+                .combined_image_sampler_descriptor_single_array
+                == vk::TRUE,
+        })
+    }
+
+    pub fn sizes(&self) -> DescriptorSizes {
+        self.sizes
+    }
+
+    /// The largest span of the bound buffer a binding of `kind` may cover.
+    fn range_of(&self, kind: BindingKind) -> u64 {
+        match kind {
+            BindingKind::Sampler => self.sizes.max_sampler_range,
+            _ => self.sizes.max_resource_range,
+        }
+    }
+
+    pub fn layout_size(&self, layout: vk::DescriptorSetLayout) -> u64 {
+        unsafe { self.loader.get_descriptor_set_layout_size(layout) }
+    }
+
+    pub fn binding_offset(&self, layout: vk::DescriptorSetLayout, binding: u32) -> u64 {
+        unsafe {
+            self.loader
+                .get_descriptor_set_layout_binding_offset(layout, binding)
+        }
+    }
+
+    /// Encode one descriptor into `out` (exactly its type's byte size).
+    fn encode(&self, info: &vk::DescriptorGetInfoEXT, out: &mut [u8]) {
+        unsafe { self.loader.get_descriptor(info, out) };
+    }
+
+    pub(crate) fn bind(
+        &self,
+        cmd: vk::CommandBuffer,
+        address: vk::DeviceAddress,
+        usage: vk::BufferUsageFlags,
+    ) {
+        let info = [vk::DescriptorBufferBindingInfoEXT::default()
+            .address(address)
+            .usage(usage)];
+        unsafe { self.loader.cmd_bind_descriptor_buffers(cmd, &info) };
+    }
+
+    /// Raw `vkCmdSetDescriptorBufferOffsetsEXT`. This does no range checking:
+    /// an offset at or past the bound buffer's end is invalid usage
+    /// (`VUID-vkCmdSetDescriptorBufferOffsetsEXT-pOffsets-08063`). Prefer
+    /// [`Heap::bind_set`], which checks the offset and its layout against the
+    /// heap.
+    pub fn set_offsets(
+        &self,
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        first_set: u32,
+        buffer_index: u32,
+        offsets: &[vk::DeviceSize],
+    ) {
+        unsafe {
+            self.loader.cmd_set_descriptor_buffer_offsets(
+                cmd,
+                bind_point,
+                layout,
+                first_set,
+                &vec![buffer_index; offsets.len()],
+                offsets,
+            )
+        };
+    }
+}
+
+/// One buffer holding `sets` copies of a layout.
+pub struct Heap {
+    buffer: Buffer,
+    usage: vk::BufferUsageFlags,
+    bindings: Vec<HeapBinding>,
+    layout_size: u64,
+    set_stride: u64,
+    sets: u32,
+    alignment: u64,
+}
+
+struct HeapBinding {
+    binding: u32,
+    kind: BindingKind,
+    offset: u64,
+    count: u32,
+}
+
+impl Heap {
+    pub fn new(
+        descriptor_buffer: &DescriptorBuffer,
+        allocator: &Allocator,
+        layout: &DescriptorLayout,
+        sets: u32,
+    ) -> Result<Self> {
+        ensure!(
+            layout.uses_descriptor_buffer(),
+            "descriptor heap needs a descriptor-buffer layout"
+        );
+        let sets = sets.max(1);
+        let layout_size = descriptor_buffer.layout_size(layout.layout);
+        let set_stride = align_up(layout_size, descriptor_buffer.sizes.alignment)
+            .ok_or_else(|| anyhow!("descriptor set layout size overflow"))?;
+        let total = set_stride
+            .checked_mul(sets as u64)
+            .ok_or_else(|| anyhow!("descriptor heap size overflow"))?;
+        isize::try_from(total)
+            .map_err(|_| anyhow!("descriptor heap exceeds the host address space"))?;
+        let mut usage = vk::BufferUsageFlags::empty();
+        let mut bindings = Vec::with_capacity(layout.bindings().len());
+        for binding in layout.bindings() {
+            ensure!(
+                descriptor_buffer.sizes.size_of(binding.kind) > 0,
+                "binding {} has no {:?} descriptor size on this device",
+                binding.binding,
+                binding.kind
+            );
+            // Sampled images and buffers live in the resource descriptor
+            // buffer; samplers in the sampler one; a combined image sampler
+            // spans both (VK_EXT_descriptor_buffer section 8).
+            usage |= match binding.kind {
+                BindingKind::Sampler => vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT,
+                BindingKind::CombinedImageSampler => {
+                    DESCRIPTOR_BUFFER_USAGE | vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT
+                }
+                BindingKind::StorageBuffer
+                | BindingKind::UniformBuffer
+                | BindingKind::SampledImage
+                | BindingKind::StorageImage => DESCRIPTOR_BUFFER_USAGE,
+            };
+            ensure!(
+                binding.kind != BindingKind::CombinedImageSampler
+                    || binding.count == 1
+                    || descriptor_buffer.combined_image_sampler_single_array,
+                "split combined image sampler array at binding {} is unsupported",
+                binding.binding
+            );
+            let binding_bytes = (binding.count as u64)
+                .checked_mul(descriptor_buffer.sizes.size_of(binding.kind))
+                .ok_or_else(|| anyhow!("binding {} size overflows", binding.binding))?;
+            // A descriptor-buffer range is measured from the address the
+            // buffer is bound at, so the last set's binding offset and the
+            // array's bytes both count.
+            let offset = descriptor_buffer.binding_offset(layout.layout, binding.binding);
+            let end = binding_end(set_stride, sets, offset, binding_bytes)
+                .ok_or_else(|| anyhow!("binding {} range overflows", binding.binding))?;
+            ensure!(
+                end <= descriptor_buffer.range_of(binding.kind),
+                "binding {} ends at {end} bytes from the buffer base, past the device's {}-byte descriptor-buffer range",
+                binding.binding,
+                descriptor_buffer.range_of(binding.kind)
+            );
+            bindings.push(HeapBinding {
+                binding: binding.binding,
+                kind: binding.kind,
+                offset,
+                count: binding.count,
+            });
+        }
+        let buffer = allocator.create_buffer(total, usage, MemoryKind::Upload)?;
+        Ok(Self {
+            buffer,
+            usage,
+            bindings,
+            layout_size,
+            set_stride,
+            sets,
+            alignment: descriptor_buffer.sizes.alignment,
+        })
+    }
+
+    pub fn set_offset(&self, set: u32) -> Result<u64> {
+        if set >= self.sets {
+            return Err(anyhow!("descriptor set {set} is outside the heap"));
+        }
+        Ok(set as u64 * self.set_stride)
+    }
+
+    /// Bytes the heap buffer occupies.
+    pub fn byte_size(&self) -> u64 {
+        self.buffer.size
+    }
+
+    /// Check that `offset` is aligned and holds one whole layout inside the
+    /// heap buffer.
+    pub fn check_offset(&self, offset: u64) -> Result<()> {
+        // The range check comes first: it is the same for every alignment the
+        // driver reports.
+        let end = offset
+            .checked_add(self.layout_size)
+            .ok_or_else(|| anyhow!("descriptor buffer offset {offset} overflows"))?;
+        ensure!(
+            end <= self.buffer.size,
+            "descriptor set layout of {} bytes at offset {offset} does not fit in the {}-byte heap",
+            self.layout_size,
+            self.buffer.size
+        );
+        ensure!(
+            offset % self.alignment == 0,
+            "descriptor buffer offset {offset} is not aligned to {} bytes",
+            self.alignment
+        );
+        Ok(())
+    }
+
+    /// Select the set at `offset`. The heap's buffer must already be bound
+    /// with [`bind`](Self::bind).
+    pub fn bind_set_at(
+        &self,
+        descriptor_buffer: &DescriptorBuffer,
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        first_set: u32,
+        offset: u64,
+    ) -> Result<()> {
+        self.check_offset(offset)?;
+        descriptor_buffer.set_offsets(cmd, bind_point, layout, first_set, 0, &[offset]);
+        Ok(())
+    }
+
+    /// Select `set` from the heap.
+    pub fn bind_set(
+        &self,
+        descriptor_buffer: &DescriptorBuffer,
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        first_set: u32,
+        set: u32,
+    ) -> Result<()> {
+        let offset = self.set_offset(set)?;
+        self.bind_set_at(
+            descriptor_buffer,
+            cmd,
+            bind_point,
+            layout,
+            first_set,
+            offset,
+        )
+    }
+
+    /// Device address the buffer at `set` occupies, for `vkCmdBind`.
+    pub fn set_address(&self, set: u32) -> Result<vk::DeviceAddress> {
+        Ok(self.buffer.address + self.set_offset(set)?)
+    }
+
+    pub fn layout_size(&self) -> u64 {
+        self.layout_size
+    }
+
+    pub fn bind(&self, descriptor_buffer: &DescriptorBuffer, cmd: vk::CommandBuffer) {
+        descriptor_buffer.bind(cmd, self.buffer.address, self.usage);
+    }
+
+    /// Immutable `(device_address, buffer_usage)` needed to bind this heap
+    /// without locking its descriptor mutation state.
+    pub fn binding_info(&self) -> (u64, vk::BufferUsageFlags) {
+        (self.buffer.address, self.usage)
+    }
+
+    pub fn destroy(self, allocator: &Allocator) {
+        allocator.destroy_buffer(self.buffer);
+    }
+
+    fn write_descriptor(
+        &mut self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        slot: u32,
+        kind: BindingKind,
+        data: vk::DescriptorDataEXT,
+    ) -> Result<()> {
+        let len = descriptor_buffer.sizes.size_of(kind);
+        let set_offset = self.set_offset(set)?;
+        let binding_offset =
+            checked_binding_offset(&self.bindings, binding, kind, len, self.layout_size, slot)?;
+        let offset = usize::try_from(set_offset + binding_offset)?;
+        let base = self
+            .buffer
+            .mapped()
+            .ok_or_else(|| anyhow!("descriptor heap is not host-visible"))?;
+        let mut bytes = vec![0; usize::try_from(len)?];
+        let info = vk::DescriptorGetInfoEXT {
+            ty: kind.descriptor_type(),
+            data,
+            ..Default::default()
+        };
+        descriptor_buffer.encode(&info, &mut bytes);
+        // The set and binding checks keep the copy within the heap's allocation.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset), bytes.len()) };
+        Ok(())
+    }
+
+    /// Write a storage-buffer descriptor for `buffer.address`. The caller
+    /// must wait for any outstanding GPU reads of this slot before updating it.
+    pub fn write_storage_buffer(
+        &mut self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        buffer: &Buffer,
+        range: u64,
+    ) -> Result<()> {
+        let info = buffer_address(buffer, range)?;
+        self.write_descriptor(
+            descriptor_buffer,
+            set,
+            binding,
+            0,
+            BindingKind::StorageBuffer,
+            vk::DescriptorDataEXT {
+                p_storage_buffer: &info,
+            },
+        )
+    }
+
+    /// The caller must wait for outstanding GPU reads of this slot before updating it.
+    pub fn write_uniform_buffer(
+        &mut self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        buffer: &Buffer,
+        range: u64,
+    ) -> Result<()> {
+        let info = buffer_address(buffer, range)?;
+        self.write_descriptor(
+            descriptor_buffer,
+            set,
+            binding,
+            0,
+            BindingKind::UniformBuffer,
+            vk::DescriptorDataEXT {
+                p_uniform_buffer: &info,
+            },
+        )
+    }
+
+    /// The caller must wait for outstanding GPU reads of this slot before updating it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_combined_image_sampler(
+        &mut self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        view: vk::ImageView,
+        sampler: vk::Sampler,
+        image_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .sampler(sampler)
+            .image_layout(image_layout);
+        self.write_descriptor(
+            descriptor_buffer,
+            set,
+            binding,
+            0,
+            BindingKind::CombinedImageSampler,
+            vk::DescriptorDataEXT {
+                p_combined_image_sampler: &info,
+            },
+        )
+    }
+
+    /// RFC 0005: write one `SAMPLED_IMAGE` descriptor into array element
+    /// `slot` of the fixed texture set. `slot` must be inside the binding's
+    /// count; the caller must wait for outstanding GPU reads of that entry
+    /// before updating it.
+    pub fn write_sampled_image(
+        &mut self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        slot: u32,
+        view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        ensure!(
+            view != vk::ImageView::null(),
+            "sampled image slot {slot} needs an image view"
+        );
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(image_layout);
+        self.write_descriptor(
+            descriptor_buffer,
+            set,
+            binding,
+            slot,
+            BindingKind::SampledImage,
+            vk::DescriptorDataEXT {
+                p_sampled_image: &info,
+            },
+        )
+    }
+
+    /// RFC 0005: write one `STORAGE_IMAGE` descriptor into array element
+    /// `slot` of the fixed texture set. `slot` must be inside the binding's
+    /// count; the caller must wait for outstanding GPU reads or writes of that
+    /// entry before updating it.
+    pub fn write_storage_image(
+        &mut self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        slot: u32,
+        view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        ensure!(
+            view != vk::ImageView::null(),
+            "storage image slot {slot} needs an image view"
+        );
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(image_layout);
+        self.write_descriptor(
+            descriptor_buffer,
+            set,
+            binding,
+            slot,
+            BindingKind::StorageImage,
+            vk::DescriptorDataEXT {
+                p_storage_image: &info,
+            },
+        )
+    }
+
+    /// RFC 0005: write one `SAMPLER` descriptor into array element `slot` of
+    /// the fixed texture set. `slot` must be inside the binding's count; the
+    /// caller must wait for outstanding GPU reads of that entry before
+    /// updating it.
+    pub fn write_sampler(
+        &mut self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        slot: u32,
+        sampler: vk::Sampler,
+    ) -> Result<()> {
+        ensure!(
+            sampler != vk::Sampler::null(),
+            "sampler slot {slot} needs a sampler"
+        );
+        self.write_descriptor(
+            descriptor_buffer,
+            set,
+            binding,
+            slot,
+            BindingKind::Sampler,
+            vk::DescriptorDataEXT {
+                p_sampler: &sampler,
+            },
+        )
+    }
+}
+
+/// The layout offset of `slot` in `binding`, or why that element cannot be
+/// written. The descriptor-buffer specification packs an array as
+/// `descriptorOffset + arrayElement * descriptorSize`, so one bound element
+/// must stay inside both the binding's count and the layout's byte size.
+fn checked_binding_offset(
+    bindings: &[HeapBinding],
+    binding: u32,
+    kind: BindingKind,
+    len: u64,
+    layout_size: u64,
+    slot: u32,
+) -> Result<u64> {
+    let entry = bindings
+        .iter()
+        .find(|entry| entry.binding == binding)
+        .ok_or_else(|| anyhow!("descriptor heap has no binding {binding}"))?;
+    ensure!(
+        entry.kind == kind,
+        "descriptor kind mismatch at binding {binding}"
+    );
+    ensure!(
+        slot < entry.count,
+        "{} {} is outside the {}-entry binding {binding}",
+        if kind == BindingKind::Sampler {
+            "sampler slot"
+        } else if kind == BindingKind::StorageImage {
+            "storage image slot"
+        } else {
+            "image slot"
+        },
+        slot,
+        entry.count
+    );
+    let offset = (slot as u64)
+        .checked_mul(len)
+        .and_then(|element| element.checked_add(entry.offset))
+        .ok_or_else(|| anyhow!("descriptor at binding {binding} slot {slot} overflows"))?;
+    ensure!(
+        len > 0
+            && offset
+                .checked_add(len)
+                .is_some_and(|end| end <= layout_size),
+        "descriptor at binding {binding} slot {slot} extends past its set"
+    );
+    Ok(offset)
+}
+
+fn buffer_address(buffer: &Buffer, range: u64) -> Result<vk::DescriptorAddressInfoEXT<'static>> {
+    ensure!(buffer.address != 0, "descriptor buffer address is zero");
+    ensure!(
+        range > 0 && range <= buffer.size,
+        "descriptor range {range} is outside the {}-byte buffer",
+        buffer.size
+    );
+    Ok(vk::DescriptorAddressInfoEXT::default()
+        .address(buffer.address)
+        .range(range)
+        .format(vk::Format::UNDEFINED))
+}
+
+/// The byte offset of the end of the last set's `binding` array, measured
+/// from the descriptor buffer's bound base. This is the range the
+/// descriptor-buffer limit covers: one element past it is a layout the device
+/// must refuse, and exactly it is the largest legal array.
+fn binding_end(set_stride: u64, sets: u32, offset: u64, bytes: u64) -> Option<u64> {
+    set_stride
+        .checked_mul(u64::from(sets.saturating_sub(1)))?
+        .checked_add(offset)?
+        .checked_add(bytes)
+}
+
+fn align_up(value: u64, align: u64) -> Option<u64> {
+    let rem = value % align.max(1);
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(align - rem)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::Allocation;
+
+    #[test]
+    fn heap_binding_must_match_kind_and_fit_inside_set() {
+        let bindings = [HeapBinding {
+            binding: 3,
+            kind: BindingKind::StorageBuffer,
+            offset: 32,
+            count: 1,
+        }];
+        let offset =
+            |binding, kind, len| checked_binding_offset(&bindings, binding, kind, len, 64, 0);
+        assert_eq!(offset(3, BindingKind::StorageBuffer, 32).unwrap(), 32);
+        assert!(offset(2, BindingKind::StorageBuffer, 32).is_err());
+        assert!(offset(3, BindingKind::UniformBuffer, 32).is_err());
+        assert!(offset(3, BindingKind::StorageBuffer, 33).is_err());
+    }
+
+    #[test]
+    fn descriptor_slots_pack_by_size_and_stay_inside_the_binding() {
+        // Four 16-byte sampled images at offset 8: slot 3 ends at 72 of 80.
+        let bindings = [HeapBinding {
+            binding: 0,
+            kind: BindingKind::SampledImage,
+            offset: 8,
+            count: 4,
+        }];
+        let offset = |slot, len, layout| {
+            checked_binding_offset(&bindings, 0, BindingKind::SampledImage, len, layout, slot)
+        };
+        assert_eq!(offset(0, 16, 72).unwrap(), 8);
+        assert_eq!(offset(1, 16, 72).unwrap(), 24);
+        assert_eq!(offset(3, 16, 72).unwrap(), 56);
+        // Slot 3 is the last entry: one more descriptor would pass its end.
+        assert!(offset(3, 16, 71).is_err());
+        assert_eq!(
+            offset(4, 16, 72).unwrap_err().to_string(),
+            "image slot 4 is outside the 4-entry binding 0"
+        );
+        assert!(offset(u32::MAX, 16, 72).is_err(), "offset overflow");
+    }
+
+    #[test]
+    fn sampler_slots_stay_inside_the_binding() {
+        let bindings = [HeapBinding {
+            binding: 1,
+            kind: BindingKind::Sampler,
+            offset: 0,
+            count: 2,
+        }];
+        let offset = |slot, len, layout| {
+            checked_binding_offset(&bindings, 1, BindingKind::Sampler, len, layout, slot)
+        };
+        assert_eq!(offset(0, 8, 16).unwrap(), 0);
+        assert_eq!(offset(1, 8, 16).unwrap(), 8);
+        assert_eq!(
+            offset(2, 8, 16).unwrap_err().to_string(),
+            "sampler slot 2 is outside the 2-entry binding 1"
+        );
+        // The last descriptor must still fit inside the layout.
+        assert!(offset(1, 8, 15).is_err());
+        // Kind mismatch: a sampled image is not a sampler.
+        assert!(checked_binding_offset(&bindings, 1, BindingKind::SampledImage, 8, 16, 0).is_err());
+    }
+
+    /// The fixed texture set's two arrays: four 16-byte descriptors each.
+    /// Slot 3 is the last valid index and slot 4 is one past the array; the
+    /// last slot must still fit exactly inside the set, which may end at the
+    /// binding's last byte.
+    #[test]
+    fn image_and_sampler_slots_stop_at_the_array_end() {
+        let bindings = [
+            HeapBinding {
+                binding: 0,
+                kind: BindingKind::SampledImage,
+                offset: 0,
+                count: 4,
+            },
+            HeapBinding {
+                binding: 1,
+                kind: BindingKind::Sampler,
+                offset: 64,
+                count: 4,
+            },
+        ];
+        let offset = |binding, kind, layout, slot| {
+            checked_binding_offset(&bindings, binding, kind, 16, layout, slot)
+        };
+        assert_eq!(offset(0, BindingKind::SampledImage, 128, 3).unwrap(), 48);
+        assert_eq!(offset(1, BindingKind::Sampler, 128, 3).unwrap(), 112);
+        assert_eq!(
+            offset(0, BindingKind::SampledImage, 128, 4)
+                .unwrap_err()
+                .to_string(),
+            "image slot 4 is outside the 4-entry binding 0"
+        );
+        assert_eq!(
+            offset(1, BindingKind::Sampler, 128, 4)
+                .unwrap_err()
+                .to_string(),
+            "sampler slot 4 is outside the 4-entry binding 1"
+        );
+        // A decoded slot can be any u32; the writer, not the decoder, is what
+        // refuses one outside the array.
+        assert_eq!(
+            offset(0, BindingKind::SampledImage, 128, u32::MAX)
+                .unwrap_err()
+                .to_string(),
+            "image slot 4294967295 is outside the 4-entry binding 0"
+        );
+        assert_eq!(
+            offset(1, BindingKind::Sampler, 128, u32::MAX)
+                .unwrap_err()
+                .to_string(),
+            "sampler slot 4294967295 is outside the 4-entry binding 1"
+        );
+        // The last image ends at 64 and the last sampler at 128, exactly the
+        // set size. One byte less cuts the last entry off each array.
+        assert!(offset(0, BindingKind::SampledImage, 64, 3).is_ok());
+        assert!(offset(1, BindingKind::Sampler, 128, 3).is_ok());
+        assert!(offset(0, BindingKind::SampledImage, 63, 3).is_err());
+        assert!(offset(1, BindingKind::Sampler, 127, 3).is_err());
+    }
+
+    /// `Heap::new` measures each binding from the bound base and checks the
+    /// last set's array end against the descriptor-buffer range. Equal to the
+    /// range is legal; one byte (or one element) past it is not.
+    #[test]
+    fn a_binding_range_ends_at_or_before_the_descriptor_buffer_limit() {
+        // Two sets of a 96-byte layout with a 16-byte alignment: the second
+        // set starts at 96, and four 16-byte images at offset 16 end at 176.
+        assert_eq!(binding_end(96, 2, 16, 64), Some(176));
+        assert_eq!(binding_end(96, 1, 16, 64), Some(80));
+        // One element shorter is a smaller legal range; the same span with
+        // the range limit one byte lower would not fit.
+        assert_eq!(binding_end(96, 2, 16, 48), Some(160));
+        // Overflowing arithmetic is refused rather than wrapping to a small
+        // end that would pass the limit check.
+        assert_eq!(binding_end(u64::MAX, 2, 0, 1), None);
+        assert_eq!(binding_end(0, 1, u64::MAX, 1), None);
+    }
+
+    fn heap(sets: u32, layout_size: u64, alignment: u64) -> Heap {
+        let set_stride = align_up(layout_size, alignment).unwrap();
+        let size = set_stride * sets as u64;
+        Heap {
+            buffer: Buffer {
+                buffer: vk::Buffer::null(),
+                allocation: Allocation {
+                    block: 0,
+                    offset: 0,
+                    size,
+                    memory: vk::DeviceMemory::null(),
+                    mapped: None,
+                },
+                size,
+                address: 0,
+            },
+            usage: vk::BufferUsageFlags::empty(),
+            bindings: Vec::new(),
+            layout_size,
+            set_stride,
+            sets,
+            alignment,
+        }
+    }
+
+    /// (#168) `VkHost`'s texture set is a one-set heap of RFC 0005's two
+    /// arrays: a draw binds the set at offset 0, the only offset that holds a
+    /// whole layout, and each binding's slot `k` sits at the binding's layout
+    /// offset plus `k` descriptors from there, binding 0 for sampled images
+    /// and binding 1 for samplers. The binding offsets are the driver's; the
+    /// set offset is all the draw records.
+    #[test]
+    fn the_texture_set_binds_its_one_set_at_offset_zero() {
+        // Four 32-byte images at 0 and four 16-byte samplers at 128, a
+        // 192-byte layout and a 64-byte offset alignment.
+        let mut heap = heap(1, 192, 64);
+        heap.bindings = vec![
+            HeapBinding {
+                binding: 0,
+                kind: BindingKind::SampledImage,
+                offset: 0,
+                count: 4,
+            },
+            HeapBinding {
+                binding: 1,
+                kind: BindingKind::Sampler,
+                offset: 128,
+                count: 4,
+            },
+        ];
+        assert_eq!(heap.set_offset(0).unwrap(), 0);
+        assert!(heap.check_offset(0).is_ok());
+        assert!(heap.set_offset(1).is_err());
+        // Every other aligned offset cuts the layout off at the heap's end.
+        assert!(heap.check_offset(64).is_err());
+        let slot = |binding, kind, len, slot| {
+            checked_binding_offset(&heap.bindings, binding, kind, len, heap.layout_size, slot)
+        };
+        let image = |k| slot(0, BindingKind::SampledImage, 32, k);
+        let sampler = |k| slot(1, BindingKind::Sampler, 16, k);
+        assert_eq!(image(1).unwrap(), 32);
+        assert_eq!(image(3).unwrap(), 96);
+        assert_eq!(sampler(1).unwrap(), 144);
+        // The last sampler ends exactly at the layout's end.
+        assert_eq!(sampler(3).unwrap(), 176);
+        assert!(image(4).is_err());
+        assert!(sampler(4).is_err());
+        // A sampler is not written into the image array, nor the reverse.
+        assert!(slot(0, BindingKind::Sampler, 16, 1).is_err());
+        assert!(slot(1, BindingKind::SampledImage, 32, 1).is_err());
+    }
+
+    #[test]
+    fn descriptor_set_offsets_stay_inside_the_heap() {
+        // Two 24-byte layouts with a 16-byte alignment: stride 32, size 64.
+        let heap = heap(2, 24, 16);
+        assert_eq!(heap.byte_size(), 64);
+        assert_eq!(heap.set_offset(0).unwrap(), 0);
+        assert_eq!(heap.set_offset(1).unwrap(), 32);
+        assert!(heap.set_offset(2).is_err());
+
+        // Both whole sets fit; the end of the second set is the heap end.
+        assert!(heap.check_offset(0).is_ok());
+        assert!(heap.check_offset(32).is_ok());
+        // At the heap end, one byte before it, and unaligned are refused.
+        assert!(heap.check_offset(64).is_err());
+        assert!(heap.check_offset(48).is_err());
+        assert!(heap.check_offset(33).is_err());
+        assert!(heap.check_offset(u64::MAX).is_err());
+    }
+}

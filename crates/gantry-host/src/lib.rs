@@ -1,0 +1,21 @@
+//! Vulkan host for D3D12-family runtimes.
+//!
+//! [`context`] owns the instance, device and validation; [`resources`] the
+//! memory, buffers and images; [`sync`] timeline frames and barriers;
+//! [`pipeline`] and [`descriptors`] the shader-visible resource model;
+//! [`texture`] the fixed image and sampler set of RFC 0005; [`barriers`]
+//! translates D3D12 resource states; [`graphics`] draws through dynamic
+//! rendering; [`command`] records copies, clears, passes and submissions over
+//! a frame slot; [`vkhost`] serves the neutral `HostGpu` trait over the
+//! context and the allocator.
+
+pub mod barriers;
+pub mod command;
+pub mod context;
+pub mod descriptors;
+pub mod graphics;
+pub mod pipeline;
+pub mod resources;
+pub mod sync;
+pub mod texture;
+pub mod vkhost;

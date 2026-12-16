@@ -1,0 +1,77 @@
+name: Feature request
+description: Propose a capability the host or shader backend does not have yet
+title: "[feature] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Gantry is mid-roadmap, so a short proposal tied to a real use is
+        more useful than a broad wish list. Check the status table in
+        [README.md](https://github.com/jdominick05/gantry/blob/main/README.md)
+        and the design records in
+        [docs/rfc/](https://github.com/jdominick05/gantry/tree/main/docs/rfc)
+        first; say whether the request extends an RFC or needs one.
+
+        **Do not attach or paste game data, console firmware, shader dumps, GPU
+        captures, frame captures or screenshots of game content, and do not name
+        a title or ask for title-specific logic.** Describe the API shape,
+        instruction or data flow instead.
+
+        For a security vulnerability, do not open this issue: use the private
+        process in [SECURITY.md](https://github.com/jdominick05/gantry/blob/main/SECURITY.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of the project would change?
+      options:
+        - Host (context, resources, sync, barriers, descriptors, pipelines)
+        - Shader backend (decoder, IR, CFG, SPIR-V emitter)
+        - Demos, tests or tooling
+        - Documentation or RFCs
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can you not do today, and what does the runtime need?
+      placeholder: A translated shader needs a shape the emitter refuses...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: |
+        The smallest change that makes the use work: the instruction, the API
+        call, the descriptor form or the documented behavior. Include the
+        readback or test that would prove it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and workarounds
+      description: What you tried instead, and why it is not enough.
+    validations:
+      required: false
+  - type: textarea
+    id: rfc
+    attributes:
+      label: RFC or roadmap link
+      description: The RFC section or status row this belongs to, if any.
+      placeholder: docs/rfc/0004-shader-memory-addressing.md, section 5.5
+    validations:
+      required: false
+  - type: checkboxes
+    id: no-data
+    attributes:
+      label: Data and title check
+      options:
+        - label: I have not attached or pasted game data, firmware, shader dumps, captures or game screenshots, and I have not named a title.
+          required: true
+        - label: This request is a general capability, not title-specific logic or a file from a game.
+          required: true

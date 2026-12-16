@@ -1,0 +1,1847 @@
+//! V5 (#177): device-free tests of `VkHost`'s descriptor heaps. The device
+//! proof is `resources --vkhost`, whose table-backed dispatch reads its
+//! inputs and writes its result through heap records.
+//!
+//! `MockHost` is the second implementation: every `create`, `write` and
+//! `copy` row VkHost shares with it is run on both, case by case, and the
+//! answers must be equal. VkHost's own rows are asserted by their names, the
+//! records by their words, and the table addresses by value.
+
+use std::collections::{HashMap, HashSet};
+
+use gantry_host_api::command::{CommandListKind, DescriptorTable, SubmitDesc};
+use gantry_host_api::descriptor::{
+    BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
+    SamplerDesc,
+};
+use gantry_host_api::mock::MockHost;
+use gantry_host_api::pipeline::{RootParameter, RootSignatureDesc, TableRange};
+use gantry_host_api::resource::{
+    Format, TextureAspect, TextureDesc, TextureUsage, TextureViewDesc, TextureViewDimension,
+};
+use gantry_host_api::{
+    CommandListId, DescriptorHeapId, GpuError, GpuResult, HostGpu, TextureViewId,
+};
+
+use super::commands::{Commands, Used};
+use super::heaps::{
+    buffer_record, check_copies, check_heap, check_texture_extent, check_write, max_heap_slots,
+    range_live, sampler_is_float_only, sampler_record, sampler_record_for, stride, texture_record,
+    texture_record_shaped_formatted, typed_buffer_format, Destroyed, Heap, Heaps, Names, Record,
+    MAX_HEAP_SLOTS, SAMPLER_FLOAT_ONLY, SAMPLER_STRIDE, T_SHARP_MAX_EXTENT, VIEW_STRIDE,
+};
+use super::roots::{root_layout, BoundPipeline, RootState, SetSlot, TextureSlots};
+use crate::texture::{self, TranslatedImageDescriptor, FORMAT_RGBA8_UNORM};
+use gantry_host_api::{ComputePipelineId, RootSignatureId};
+
+const CBV: DescriptorKind = DescriptorKind::ConstantBufferView;
+const SRV: DescriptorKind = DescriptorKind::ShaderResourceView;
+const UAV: DescriptorKind = DescriptorKind::UnorderedAccessView;
+const SAMPLER: DescriptorKind = DescriptorKind::Sampler;
+const KINDS: [DescriptorKind; 4] = [CBV, SRV, UAV, SAMPLER];
+
+fn invalid<T>(what: &'static str) -> GpuResult<T> {
+    Err(GpuError::InvalidArgument(what))
+}
+
+fn unsupported<T>(what: &'static str) -> GpuResult<T> {
+    Err(GpuError::Unsupported(what))
+}
+
+/// A heap with no memory at `address`, as the device-free half sees one.
+fn heap(kind: DescriptorKind, count: u32, address: u64) -> Heap<&'static str> {
+    Heap::new(DescriptorHeapDesc::new(kind, count), None, address)
+}
+
+fn v_sharp(address: u64, size: u32) -> Record {
+    buffer_record(&BufferView::raw(address, u64::from(size)), SRV).unwrap()
+}
+
+// ── create ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn heap_rows_match_the_mock() {
+    let mock = MockHost::new();
+    let max = mock.features().max_descriptor_heap_size;
+    for kind in KINDS {
+        for count in [0, 1, max, max + 1, u32::MAX] {
+            for shader_visible in [true, false] {
+                let desc = DescriptorHeapDesc {
+                    kind,
+                    count,
+                    shader_visible,
+                };
+                let on_mock = mock.create_descriptor_heap(&desc).map(|_| ());
+                assert_eq!(check_heap(&desc, max), on_mock, "{desc:?}");
+            }
+        }
+    }
+    assert_eq!(
+        check_heap(&DescriptorHeapDesc::new(SRV, 0), max),
+        invalid("empty descriptor heap")
+    );
+    assert_eq!(
+        check_heap(&DescriptorHeapDesc::new(SAMPLER, max + 1), max),
+        Err(GpuError::OutOfMemory)
+    );
+}
+
+#[test]
+fn records_are_the_consoles_strides_and_the_limit_fits_a_buffer() {
+    assert_eq!((VIEW_STRIDE, SAMPLER_STRIDE), (32, 16));
+    for kind in [CBV, SRV, UAV] {
+        assert_eq!(stride(kind), 32);
+    }
+    assert_eq!(stride(SAMPLER), 16);
+    assert_eq!(heap(SRV, 4, 0).bytes_len(), 128);
+    assert_eq!(heap(SAMPLER, 4, 0).bytes_len(), 64);
+    // The heap bound, unless a full heap's records would not fit.
+    assert_eq!(max_heap_slots(u64::MAX), MAX_HEAP_SLOTS);
+    assert_eq!(
+        max_heap_slots(32 * u64::from(MAX_HEAP_SLOTS)),
+        MAX_HEAP_SLOTS
+    );
+    assert_eq!(max_heap_slots(32 * 7 + 31), 7);
+    assert_eq!(max_heap_slots(31), 0);
+}
+
+/// The size a heap root carries is `count * 32` in a `u32` (RFC 0013 section
+/// 6.2), so the bound cannot be raised past 2^27 - 1 slots; and the slots of
+/// the console-class heap RFC 0013 section 17.1 names (1,245,184) fit it.
+#[test]
+fn the_heap_bound_fits_the_size_word_and_a_console_class_heap() {
+    const CONSOLE_CLASS: u32 = 1_245_184;
+    assert_eq!(MAX_HEAP_SLOTS, 4_194_304);
+    assert!(MAX_HEAP_SLOTS > CONSOLE_CLASS && MAX_HEAP_SLOTS > 1_000_000);
+    let full = u64::from(MAX_HEAP_SLOTS) * u64::from(VIEW_STRIDE);
+    assert_eq!(full, 128 << 20);
+    assert!(u32::try_from(full).is_ok());
+    // The widest count a `u32` size word holds, and one past it.
+    let widest = u32::MAX / VIEW_STRIDE;
+    assert_eq!(widest, (1 << 27) - 1);
+    assert!(MAX_HEAP_SLOTS <= widest);
+    assert!(u32::try_from(u64::from(widest + 1) * u64::from(VIEW_STRIDE)).is_err());
+}
+
+/// `max_heap_slots` at, around and past the bound, for the buffer limits a
+/// device can report (RDNA3 reports 4 GiB).
+#[test]
+fn max_heap_slots_is_the_buffer_limit_up_to_the_bound() {
+    let bound = u64::from(MAX_HEAP_SLOTS) * 32;
+    assert_eq!(max_heap_slots(bound - 1), MAX_HEAP_SLOTS - 1);
+    assert_eq!(max_heap_slots(bound), MAX_HEAP_SLOTS);
+    assert_eq!(max_heap_slots(bound + 31), MAX_HEAP_SLOTS);
+    assert_eq!(max_heap_slots(bound + 32), MAX_HEAP_SLOTS);
+    assert_eq!(max_heap_slots(4 << 30), MAX_HEAP_SLOTS);
+    // A buffer that holds exactly the console-class heap, and 31 bytes short
+    // of it.
+    assert_eq!(max_heap_slots(1_245_184 * 32), 1_245_184);
+    assert_eq!(max_heap_slots(1_245_184 * 32 - 1), 1_245_183);
+    // The device's own limit is the one that counts below the bound.
+    assert_eq!(max_heap_slots(64 << 20), 2 << 20);
+}
+
+/// `check_heap` accepts a view heap and a sampler heap of the console-class
+/// size and of the bound, and refuses one slot more, for every kind and both
+/// visibilities; a device whose buffer holds less refuses what it cannot hold.
+#[test]
+fn check_heap_accepts_the_bound_and_refuses_one_past_it() {
+    let device_max = max_heap_slots(4 << 30);
+    assert_eq!(device_max, MAX_HEAP_SLOTS);
+    for kind in KINDS {
+        for shader_visible in [true, false] {
+            let heap = |count| DescriptorHeapDesc {
+                kind,
+                count,
+                shader_visible,
+            };
+            for count in [1_000_000, 1_000_001, 1_245_184, MAX_HEAP_SLOTS] {
+                assert_eq!(check_heap(&heap(count), device_max), Ok(()), "{kind:?}");
+            }
+            assert_eq!(
+                check_heap(&heap(MAX_HEAP_SLOTS + 1), device_max),
+                Err(GpuError::OutOfMemory),
+                "{kind:?}"
+            );
+            assert_eq!(
+                check_heap(&heap(u32::MAX), device_max),
+                Err(GpuError::OutOfMemory),
+                "{kind:?}"
+            );
+        }
+    }
+    // A device whose largest buffer is 32 MiB: 2^20 slots, so the
+    // console-class heap is refused there and 2^20 is the edge.
+    let small = max_heap_slots(32 << 20);
+    assert_eq!(small, 1 << 20);
+    assert_eq!(
+        check_heap(&DescriptorHeapDesc::new(SRV, small), small),
+        Ok(())
+    );
+    assert_eq!(
+        check_heap(&DescriptorHeapDesc::new(SRV, small + 1), small),
+        Err(GpuError::OutOfMemory)
+    );
+    assert_eq!(
+        check_heap(&DescriptorHeapDesc::new(SRV, 1_245_184), small),
+        Err(GpuError::OutOfMemory)
+    );
+}
+
+// ── records ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_buffer_view_is_a_v_sharp_with_its_size() {
+    let address = 0x0000_7fff_dead_bee0;
+    assert_eq!(
+        buffer_record(&BufferView::raw(address, 64), SRV),
+        Ok(Record {
+            words: [0xdead_bee0, 0x7fff, 64, 0, 0, 0, 0, 0],
+            names: Names::Buffer,
+        })
+    );
+    // The last address and size the fields hold; a null view is a size-0
+    // V#, which every access reads as out of bounds.
+    let top = (1 << 48) - 4;
+    assert_eq!(
+        buffer_record(&BufferView::raw(top, u64::from(u32::MAX)), SRV).map(|r| r.words),
+        Ok([0xffff_fffc, 0xffff, u32::MAX, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        buffer_record(&BufferView::raw(0, 0), SRV).map(|r| r.words),
+        Ok([0; 8])
+    );
+    // VkHost's rows, in RFC 0008 section 7.3's order.
+    let typed = BufferView {
+        format: Some(Format::R32Float),
+        ..BufferView::raw(256, 64)
+    };
+    let typed_structured = BufferView {
+        format: Some(Format::R32Float),
+        ..BufferView::structured(256, 64, 16)
+    };
+    assert_eq!(
+        buffer_record(&BufferView::structured(address, 64, 16), SRV),
+        Ok(Record {
+            words: [0xdead_bee0, 0x0010_7fff, 4, 0, 0, 0, 0, 0],
+            names: Names::Buffer,
+        })
+    );
+    assert_eq!(
+        buffer_record(
+            &BufferView::structured(top, u64::from(u32::MAX) * 16, 16),
+            SRV
+        )
+        .map(|r| r.words),
+        Ok([0xffff_fffc, 0x0010_ffff, u32::MAX, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        buffer_record(&BufferView::structured(256, 0, 16), SRV).map(|r| r.words),
+        Ok([256, 0x0010_0000, 0, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        buffer_record(&BufferView::structured(256, 0x3FFF * 2, 0x3FFF), SRV).map(|r| r.words),
+        Ok([256, 0x3FFF_0000, 2, 0, 0, 0, 0, 0])
+    );
+    let cases = [
+        (
+            typed_structured,
+            invalid("structured buffer view cannot have a format"),
+        ),
+        (
+            BufferView::structured(256, 65, 16),
+            invalid("structured buffer view size"),
+        ),
+        (
+            BufferView::structured(258, 64, 16),
+            invalid("buffer view alignment"),
+        ),
+        (
+            typed,
+            Ok(Record {
+                words: [256, 0x0004_0000, 16, 0x0101_63AC, 0, 0, 0, 0],
+                names: Names::Buffer,
+            }),
+        ),
+        (
+            BufferView {
+                format: Some(Format::R8Uint),
+                ..BufferView::raw(257, 1)
+            },
+            Ok(Record {
+                words: [257, 0x0001_0000, 1, 0x0100_53AC, 0, 0, 0, 0],
+                names: Names::Buffer,
+            }),
+        ),
+        (
+            BufferView {
+                format: Some(Format::R16Uint),
+                ..BufferView::raw(258, 2)
+            },
+            Ok(Record {
+                words: [258, 0x0002_0000, 1, 0x0100_B3AC, 0, 0, 0, 0],
+                names: Names::Buffer,
+            }),
+        ),
+        (
+            BufferView {
+                format: Some(Format::R8G8Uint),
+                ..BufferView::raw(258, 2)
+            },
+            Ok(Record {
+                words: [258, 0x0002_0000, 1, 0x0101_23AC, 0, 0, 0, 0],
+                names: Names::Buffer,
+            }),
+        ),
+        (
+            BufferView {
+                format: Some(Format::R16Uint),
+                ..BufferView::raw(257, 2)
+            },
+            invalid("typed buffer view alignment"),
+        ),
+        (
+            BufferView {
+                format: Some(Format::R16Uint),
+                ..BufferView::raw(259, 2)
+            },
+            invalid("typed buffer view alignment"),
+        ),
+        (
+            BufferView {
+                format: Some(Format::R8G8Uint),
+                ..BufferView::raw(257, 2)
+            },
+            invalid("typed buffer view alignment"),
+        ),
+        (
+            BufferView {
+                format: Some(Format::R32Float),
+                ..BufferView::raw(258, 16)
+            },
+            invalid("typed buffer view alignment"),
+        ),
+        (BufferView::raw(258, 64), invalid("buffer view alignment")),
+        (
+            BufferView::raw(1 << 48, 64),
+            unsupported("buffer address above 48 bits"),
+        ),
+        (
+            BufferView::structured(256, 0x4000, 0x4000),
+            unsupported("structured buffer stride"),
+        ),
+        (
+            BufferView::raw(256, 1 << 32),
+            unsupported("buffer view size"),
+        ),
+        (
+            BufferView::structured(256, (u64::from(u32::MAX) + 1) * 16, 16),
+            unsupported("buffer view size"),
+        ),
+    ];
+    for (view, expected) in cases {
+        assert_eq!(buffer_record(&view, SRV), expected, "{view:?}");
+    }
+}
+
+#[test]
+fn a_texture_view_is_a_translated_t_sharp_without_a_format() {
+    let view = TextureViewId::new(3, 1);
+    let record = texture_record(view, 5, 64, 32);
+    assert_eq!(record.names, Names::Texture(view));
+    assert_eq!(record.words, texture::image_words(5, 0, 64, 32));
+    // Bit for bit the T# `texload` proves, but for the FORMAT field (word 1
+    // [28:20]), which VkHost leaves 0 because the view's format is
+    // authoritative and no shader reads it.
+    let proven = TranslatedImageDescriptor::new(5, FORMAT_RGBA8_UNORM, 64, 32)
+        .unwrap()
+        .words();
+    let format_field = 0x1FF << 20;
+    for (index, (&ours, &theirs)) in record.words.iter().zip(&proven).enumerate() {
+        let mask = if index == 1 { !format_field } else { !0 };
+        assert_eq!(ours & mask, theirs & mask, "word {index}");
+    }
+    assert_eq!(record.words[1] & format_field, 0);
+    let r32_record = texture_record_shaped_formatted(
+        view,
+        5,
+        TextureViewDimension::D2,
+        texture::FORMAT_R32_UINT,
+        64,
+        32,
+        1,
+    );
+    assert_eq!(
+        r32_record.words[1] & format_field,
+        texture::FORMAT_R32_UINT << 20
+    );
+    for (index, (&ours, &r32)) in record.words.iter().zip(&r32_record.words).enumerate() {
+        let mask = if index == 1 { !format_field } else { !0 };
+        assert_eq!(ours & mask, r32 & mask, "r32 word {index}");
+    }
+    // The extent fields decode back by RFC 0005 section 4.4's formula, at
+    // both ends of the 14-bit range.
+    let extent = |words: [u32; 8]| {
+        let width = ((words[1] >> 30) & 3) | ((words[2] & 0x3FFF) << 2);
+        let height = (words[2] >> 14) & 0xFFFF;
+        (width + 1, height + 1)
+    };
+    for (width, height, depth) in [(1, 1, 1), (3, 5, 4), (64, 32, 1), (16384, 16384, 16384)] {
+        assert_eq!(check_texture_extent(width, height, depth), Ok(()));
+        let words = texture_record(view, 1, width, height).words;
+        assert_eq!(extent(words), (width, height));
+        assert_eq!(words[0], 1);
+        assert_eq!(words[2] >> 31, 1, "RESOURCE_LEVEL");
+        assert_eq!(words[3], 0x9000_0FAC, "identity DST_SEL, one level, 2D");
+        assert_eq!(&words[4..], &[0; 4]);
+    }
+    assert_eq!(T_SHARP_MAX_EXTENT, 16384);
+    for (width, height, depth) in [
+        (16385, 1, 1),
+        (1, 16385, 1),
+        (1, 1, 16385),
+        (0, 4, 1),
+        (4, 0, 1),
+        (4, 4, 0),
+    ] {
+        assert_eq!(
+            check_texture_extent(width, height, depth),
+            unsupported("texture descriptor extent")
+        );
+    }
+}
+
+#[test]
+fn a_sampler_is_a_sixteen_byte_s_sharp_holding_its_slot() {
+    let record = sampler_record(7);
+    assert_eq!(record.words, [7, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(record.sampler_slot(), Some(7));
+    assert_eq!(v_sharp(256, 16).sampler_slot(), None);
+    assert_eq!(
+        texture_record(TextureViewId::new(0, 0), 7, 4, 4).sampler_slot(),
+        None
+    );
+    // A sampler heap's memory holds four words a slot.
+    let mut heap = heap(SAMPLER, 2, 0);
+    heap.store(1, vec![Some(record)]);
+    let bytes = heap.bytes(0, 2);
+    assert_eq!(bytes.len(), 32);
+    assert_eq!(&bytes[..16], &[0; 16]);
+    assert_eq!(&bytes[16..20], &7u32.to_le_bytes());
+    assert_eq!(&bytes[20..], &[0; 12]);
+}
+
+#[test]
+fn sampler_record_for_marks_float_only_samplers_in_word1_bit0() {
+    use gantry_host_api::descriptor::{
+        AddressMode, CompareOp, Filter, SamplerBorder, SamplerDesc, SamplerDescEx, SamplerReduction,
+    };
+
+    let base = SamplerDescEx::from_legacy(&SamplerDesc {
+        filter: Filter::Nearest,
+        mip_filter: Filter::Nearest,
+        address_u: AddressMode::Clamp,
+        address_v: AddressMode::Clamp,
+        address_w: AddressMode::Clamp,
+        ..SamplerDesc::linear_wrap()
+    });
+    assert!(!sampler_is_float_only(&base));
+    assert_eq!(sampler_record_for(3, &base).words, [3, 0, 0, 0, 0, 0, 0, 0]);
+
+    let with = |f: fn(&mut SamplerDescEx)| {
+        let mut d = base;
+        f(&mut d);
+        d
+    };
+
+    // Mirror/Wrap/Reduction::Min/Max remain integer/stencil-compatible.
+    let compatible = with(|d| {
+        d.address_u = AddressMode::Wrap;
+        d.address_v = AddressMode::Mirror;
+        d.address_w = AddressMode::MirrorOnce;
+        d.reduction = SamplerReduction::Min;
+    });
+    assert!(!sampler_is_float_only(&compatible));
+    assert_eq!(
+        sampler_record_for(4, &compatible).words,
+        [4, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    // Border, Linear min/mag/mip, anisotropy > 1, and CompareOp set SAMPLER_FLOAT_ONLY.
+    let float_only_cases = [
+        with(|d| {
+            d.address_u = AddressMode::Border;
+            d.border = SamplerBorder::OpaqueWhite;
+        }),
+        with(|d| d.address_w = AddressMode::Border),
+        with(|d| d.min_filter = Filter::Linear),
+        with(|d| d.mag_filter = Filter::Linear),
+        with(|d| d.mip_filter = Filter::Linear),
+        with(|d| d.max_anisotropy = 4),
+        with(|d| d.compare = Some(CompareOp::Less)),
+    ];
+    for case in &float_only_cases {
+        assert!(
+            sampler_is_float_only(case),
+            "expected float_only for {case:?}"
+        );
+        assert_eq!(
+            sampler_record_for(9, case).words,
+            [9, SAMPLER_FLOAT_ONLY, 0, 0, 0, 0, 0, 0]
+        );
+    }
+}
+
+// ── write ───────────────────────────────────────────────────────────────────
+
+/// One `MockHost` with a 4-slot heap of each kind and six views: sampled,
+/// render-target only, sampled plus storage, storage only, one whose texture
+/// is gone and an sRGB-format view of a sampled plus storage texture.
+struct Fixture {
+    mock: MockHost,
+    heaps: Vec<(DescriptorHeapId, Heap<&'static str>)>,
+    usages: HashMap<TextureViewId, (TextureUsage, Format, TextureAspect)>,
+    srgb: TextureViewId,
+    stencil: TextureViewId,
+    sampled: TextureViewId,
+    target: TextureViewId,
+    storage: TextureViewId,
+    uav_only: TextureViewId,
+    dead: TextureViewId,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mock = MockHost::new();
+        let mut usages = HashMap::new();
+        let mut view_as = |usage: TextureUsage, format: Format| {
+            let texture = mock
+                .create_texture(&TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, usage))
+                .unwrap();
+            let view = mock
+                .create_texture_view(&TextureViewDesc::level_zero(texture, format))
+                .unwrap();
+            usages.insert(view, (usage, format, TextureAspect::Color));
+            (texture, view)
+        };
+        let mut view = |usage: TextureUsage| view_as(usage, Format::R8G8B8A8Unorm);
+        let (_, sampled) = view(TextureUsage::SAMPLED);
+        let (_, target) = view(TextureUsage::RENDER_TARGET);
+        let (_, storage) = view(TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            ..TextureUsage::NONE
+        });
+        let (_, uav_only) = view(TextureUsage {
+            unordered_access: true,
+            ..TextureUsage::NONE
+        });
+        let (gone, dead) = view(TextureUsage::SAMPLED);
+        mock.destroy_texture(gone);
+        let (_, srgb) = view_as(
+            TextureUsage {
+                sampled: true,
+                unordered_access: true,
+                ..TextureUsage::NONE
+            },
+            Format::R8G8B8A8UnormSrgb,
+        );
+        let stencil_usage = TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            ..TextureUsage::NONE
+        };
+        let stencil_tex = mock
+            .create_texture(&TextureDesc::texture_2d(
+                4,
+                4,
+                Format::D32FloatS8Uint,
+                stencil_usage,
+            ))
+            .unwrap();
+        let stencil = mock
+            .create_texture_view(&TextureViewDesc {
+                aspect: TextureAspect::Stencil,
+                ..TextureViewDesc::level_zero(stencil_tex, Format::D32FloatS8Uint)
+            })
+            .unwrap();
+        usages.insert(
+            stencil,
+            (
+                stencil_usage,
+                Format::D32FloatS8Uint,
+                TextureAspect::Stencil,
+            ),
+        );
+        usages.remove(&dead);
+        let heaps = KINDS
+            .iter()
+            .map(|&kind| {
+                let desc = DescriptorHeapDesc::new(kind, 4);
+                (
+                    mock.create_descriptor_heap(&desc).unwrap(),
+                    heap(kind, 4, 0),
+                )
+            })
+            .collect();
+        Self {
+            mock,
+            heaps,
+            usages,
+            sampled,
+            target,
+            storage,
+            uav_only,
+            dead,
+            srgb,
+            stencil,
+        }
+    }
+
+    /// The texture usage, own format, and aspect of a live view, or `InvalidHandle`.
+    fn usage(&self, view: TextureViewId) -> GpuResult<(TextureUsage, Format, TextureAspect)> {
+        self.usages
+            .get(&view)
+            .copied()
+            .ok_or(GpuError::InvalidHandle)
+    }
+
+    fn descriptors(&self) -> [Descriptor; 21] {
+        [
+            Descriptor::Buffer(BufferView::raw(0x1000, 16)),
+            Descriptor::Buffer(BufferView::structured(0x1000, 64, 16)),
+            Descriptor::Buffer(BufferView::structured(0x1000, 65, 16)),
+            Descriptor::Buffer(BufferView::raw(0x1002, 16)),
+            Descriptor::Buffer(BufferView {
+                format: Some(Format::R32Float),
+                ..BufferView::structured(0x1000, 64, 16)
+            }),
+            Descriptor::Buffer(BufferView {
+                format: Some(Format::R32Float),
+                ..BufferView::raw(0x1000, 16)
+            }),
+            Descriptor::Buffer(BufferView {
+                format: Some(Format::Bc1Unorm),
+                ..BufferView::raw(0x1000, 16)
+            }),
+            Descriptor::Buffer(BufferView {
+                format: Some(Format::R32G32Float),
+                ..BufferView::raw(0x1000, 12)
+            }),
+            Descriptor::Buffer(BufferView {
+                format: Some(Format::R32G32Float),
+                ..BufferView::raw(0x1004, 16)
+            }),
+            Descriptor::Texture(self.sampled),
+            Descriptor::Texture(self.target),
+            Descriptor::Texture(self.storage),
+            Descriptor::Texture(self.dead),
+            Descriptor::StorageTexture(self.uav_only),
+            Descriptor::StorageTexture(self.sampled),
+            Descriptor::StorageTexture(self.dead),
+            Descriptor::Sampler(SamplerDesc::linear_wrap()),
+            Descriptor::Texture(self.srgb),
+            Descriptor::StorageTexture(self.srgb),
+            Descriptor::Texture(self.stencil),
+            Descriptor::StorageTexture(self.stencil),
+        ]
+    }
+
+    /// `check_write` and `MockHost::write_descriptors` on heap `index`.
+    fn both(&self, index: usize, first: u32, run: &[Descriptor]) -> (GpuResult<()>, GpuResult<()>) {
+        let (mock_heap, heap) = &self.heaps[index];
+        let ours = check_write(heap, first, run, |view| self.usage(view));
+        (ours, self.mock.write_descriptors(*mock_heap, first, run))
+    }
+}
+
+#[test]
+fn write_rows_match_the_mock_for_every_kind_and_descriptor() {
+    let fixture = Fixture::new();
+    let descriptors = fixture.descriptors();
+    let mut refusals = 0;
+    for index in 0..KINDS.len() {
+        for first in [0, 2, 3, 4, u32::MAX] {
+            for a in &descriptors {
+                let (ours, mock) = fixture.both(index, first, &[*a]);
+                assert_eq!(ours, mock, "{:?} slot {first} {a:?}", KINDS[index]);
+                refusals += usize::from(ours.is_err());
+                for b in &descriptors {
+                    let run = [*a, *b];
+                    let (ours, mock) = fixture.both(index, first, &run);
+                    assert_eq!(ours, mock, "{:?} slot {first} {run:?}", KINDS[index]);
+                }
+            }
+            let (ours, mock) = fixture.both(index, first, &[]);
+            assert_eq!(ours, mock, "{:?} empty run at {first}", KINDS[index]);
+        }
+    }
+    // The table covered refusals of every row, not only acceptances.
+    assert!(refusals > 50);
+}
+
+#[test]
+fn write_rows_name_each_refusal_in_the_mocks_order() {
+    let fixture = Fixture::new();
+    let [buffer, structured, bad_structured_size, unaligned_buffer, bad_typed_structured, typed_ok, typed_bad_format, typed_bad_size, typed_bad_align, sampled, target, storage, dead, storage_uav, storage_sampled, storage_dead, sampler, srgb, storage_srgb, stencil, storage_stencil] =
+        fixture.descriptors();
+    let check = |index: usize, first, run: &[Descriptor]| fixture.both(index, first, run).0;
+    let mismatch = invalid("descriptor kind mismatch");
+    // Kinds: CBV, SRV, UAV, sampler heaps.
+    assert_eq!(check(0, 0, &[buffer]), Ok(()));
+    assert_eq!(check(0, 0, &[structured]), Ok(()));
+    assert_eq!(check(1, 0, &[structured]), Ok(()));
+    assert_eq!(check(2, 0, &[structured]), Ok(()));
+    assert_eq!(check(1, 0, &[typed_ok]), Ok(()));
+    assert_eq!(check(2, 0, &[typed_ok]), Ok(()));
+    assert_eq!(
+        check(0, 0, &[typed_ok]),
+        invalid("typed constant buffer view")
+    );
+    assert_eq!(
+        check(0, 0, &[typed_bad_format]),
+        invalid("typed constant buffer view")
+    );
+    assert_eq!(
+        check(1, 0, &[typed_bad_format]),
+        unsupported("typed buffer view format")
+    );
+    assert_eq!(
+        check(1, 0, &[typed_bad_size]),
+        invalid("typed buffer view size")
+    );
+    assert_eq!(
+        check(1, 0, &[typed_bad_align]),
+        invalid("typed buffer view alignment")
+    );
+    assert_eq!(
+        check(1, 0, &[bad_structured_size]),
+        invalid("structured buffer view size")
+    );
+    assert_eq!(
+        check(1, 0, &[unaligned_buffer]),
+        invalid("buffer view alignment")
+    );
+    assert_eq!(
+        check(1, 0, &[bad_typed_structured]),
+        invalid("structured buffer view cannot have a format")
+    );
+    assert_eq!(check(3, 0, &[bad_structured_size]), mismatch);
+    assert_eq!(check(0, 0, &[sampled]), mismatch);
+    assert_eq!(check(0, 0, &[storage_uav]), mismatch);
+    assert_eq!(check(3, 0, &[buffer]), mismatch);
+    assert_eq!(check(3, 0, &[storage_uav]), mismatch);
+    assert_eq!(check(1, 0, &[sampler]), mismatch);
+    assert_eq!(
+        check(1, 0, &[target]),
+        invalid("texture is not a shader resource")
+    );
+    assert_eq!(
+        check(1, 0, &[storage_sampled]),
+        invalid("texture is not an unordered access")
+    );
+    assert_eq!(
+        check(2, 0, &[sampled]),
+        invalid("texture is not an unordered access")
+    );
+    assert_eq!(
+        check(2, 0, &[storage_sampled]),
+        invalid("texture is not an unordered access")
+    );
+    assert_eq!(check(1, 0, &[dead]), Err(GpuError::InvalidHandle));
+    assert_eq!(check(1, 0, &[storage_dead]), Err(GpuError::InvalidHandle));
+    // A UAV has no sRGB format: a storage record of an sRGB-format view is
+    // refused whichever way it is written, but the same texture's sRGB view
+    // is a fine shader resource, and its linear view a fine UAV.
+    let storage_srgb_refusal = invalid("storage view in an sRGB format");
+    assert_eq!(check(2, 0, &[srgb]), storage_srgb_refusal);
+    assert_eq!(check(1, 0, &[storage_srgb]), storage_srgb_refusal);
+    assert_eq!(check(2, 0, &[storage_srgb]), storage_srgb_refusal);
+    let storage_stencil_refusal = invalid("storage texture view cannot name stencil aspect");
+    assert_eq!(check(2, 0, &[stencil]), storage_stencil_refusal);
+    assert_eq!(check(1, 0, &[storage_stencil]), storage_stencil_refusal);
+    assert_eq!(check(2, 0, &[storage_stencil]), storage_stencil_refusal);
+    assert_eq!(check(1, 0, &[stencil]), Ok(()));
+    assert_eq!(check(1, 0, &[srgb]), Ok(()));
+    assert_eq!(check(2, 0, &[storage]), Ok(()));
+    assert_eq!(check(1, 0, &[storage_uav]), Ok(()));
+    assert_eq!(check(2, 0, &[storage_uav]), Ok(()));
+    // The run's end before any descriptor; the last slot and one past it.
+    assert_eq!(check(1, 3, &[buffer]), Ok(()));
+    assert_eq!(check(1, 3, &[buffer, buffer]), Err(GpuError::OutOfRange));
+    assert_eq!(check(1, 4, &[sampler]), Err(GpuError::OutOfRange));
+    assert_eq!(check(1, u32::MAX, &[buffer]), Err(GpuError::OutOfRange));
+    assert_eq!(check(1, 4, &[]), Ok(()));
+    assert_eq!(check(1, 5, &[]), Err(GpuError::OutOfRange));
+    // Descriptors in order: the first refusal answers.
+    assert_eq!(check(1, 0, &[dead, sampler]), Err(GpuError::InvalidHandle));
+    assert_eq!(check(1, 0, &[sampler, dead]), mismatch);
+    assert_eq!(
+        check(1, 0, &[buffer, target, dead]),
+        invalid("texture is not a shader resource")
+    );
+}
+
+// ── memory and ranges ───────────────────────────────────────────────────────
+
+#[test]
+fn stored_records_are_the_heap_bytes_and_unwritten_slots_are_zero() {
+    let mut views = heap(SRV, 4, 0x1_0000);
+    let (a, b) = (v_sharp(0x2000, 64), v_sharp(0x3000, 128));
+    assert_eq!(views.store(1, vec![Some(a), Some(b)]), vec![]);
+    assert_eq!(views.record(0), None);
+    assert_eq!(views.record(1), Some(a));
+    let bytes = views.bytes(0, 4);
+    assert_eq!(bytes.len(), 128);
+    assert_eq!(&bytes[..32], &[0; 32]);
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    assert_eq!(&words[8..16], &a.words);
+    assert_eq!(&words[16..24], &b.words);
+    assert_eq!(&words[24..], &[0; 8]);
+    // One slot's bytes sit at `first * 32`.
+    assert_eq!(views.bytes(2, 1), bytes[64..96].to_vec());
+
+    // An overwrite answers what it replaced; an unwritten source empties
+    // the slot, as a copy of an unwritten slot does.
+    let sampler = sampler_record(3);
+    let mut samplers = heap(SAMPLER, 2, 0);
+    samplers.store(0, vec![Some(sampler), Some(sampler)]);
+    assert_eq!(samplers.sampler_slots(), vec![3, 3]);
+    assert_eq!(samplers.store(1, vec![None]), vec![sampler]);
+    assert_eq!(samplers.sampler_slots(), vec![3]);
+    assert_eq!(samplers.bytes(1, 1), vec![0; 16]);
+
+    // An overlapping copy reads its source before it writes: slots 1-2
+    // move to 2-3.
+    let records = views.records(1, 2);
+    assert_eq!(views.store(2, records), vec![b]);
+    assert_eq!(
+        (views.record(1), views.record(2), views.record(3)),
+        (Some(a), Some(a), Some(b))
+    );
+}
+
+#[test]
+fn a_range_resolves_to_its_heap_address_after_the_mocks_rows() {
+    let base = 0x0000_7fff_0000_0100;
+    let mut views = heap(SRV, 8, base);
+    let view = TextureViewId::new(6, 2);
+    views.store(
+        2,
+        vec![
+            Some(v_sharp(0x2000, 16)),
+            Some(texture_record(view, 4, 8, 8)),
+            Some(v_sharp(0x3000, 16)),
+        ],
+    );
+    let id = DescriptorHeapId::new(0, 0);
+    let range = |first, count| DescriptorRange::new(id, first, count);
+    // `heap address + first * 32`, and the views of the range's T#s.
+    assert_eq!(views.resolve(&range(2, 3)), Ok((base + 64, vec![view])));
+    assert_eq!(views.resolve(&range(4, 1)), Ok((base + 128, vec![])));
+    // The heap's rows: inside the heap (a wrapped end too), then written.
+    assert_eq!(views.resolve(&range(7, 2)), Err(GpuError::OutOfRange));
+    assert_eq!(
+        views.resolve(&range(u32::MAX, 2)),
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(
+        views.resolve(&range(1, 2)),
+        invalid("descriptor range is not written")
+    );
+    assert_eq!(
+        views.resolve(&range(4, 2)),
+        invalid("descriptor range is not written")
+    );
+    // A sampler heap's slots are 16 bytes apart.
+    let mut samplers = heap(SAMPLER, 4, base);
+    samplers.store(0, vec![Some(sampler_record(1)); 4]);
+    assert_eq!(samplers.resolve(&range(3, 1)), Ok((base + 48, vec![])));
+    // A staging heap is a copy source only: refused even when written, and
+    // before its holes are looked at.
+    let mut staging = Heap::<&str>::new(
+        DescriptorHeapDesc {
+            shader_visible: false,
+            ..DescriptorHeapDesc::new(SRV, 2)
+        },
+        None,
+        0,
+    );
+    let hidden = invalid("descriptor heap is not shader visible");
+    assert_eq!(staging.resolve(&range(0, 2)), hidden);
+    staging.store(0, vec![Some(v_sharp(0x2000, 16)); 2]);
+    assert_eq!(staging.resolve(&range(0, 2)), hidden);
+    assert_eq!(staging.resolve(&range(1, 2)), Err(GpuError::OutOfRange));
+}
+
+#[test]
+fn a_table_writes_heap_addresses_into_the_root_shadow() {
+    // `[Constants { 2 }, Table { [Srv x 2, Uav x 1] }]`: the constants at
+    // dwords 0-1, the SRV range's address at 2-3 and the UAV range's at 4-5.
+    let ranges = [TableRange::new(SRV, 2), TableRange::new(UAV, 1)];
+    let parameters = [
+        RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 2,
+        },
+        RootParameter::Table {
+            shader_register: 0,
+            register_space: 0,
+            ranges: &ranges,
+        },
+    ];
+    let layout = root_layout(&RootSignatureDesc::new(&parameters), 32).unwrap();
+    let mut root = RootState::default();
+    root.bind(
+        BoundPipeline::Compute(ComputePipelineId::new(0, 0)),
+        RootSignatureId::new(0, 0),
+        std::sync::Arc::new(layout),
+        0,
+    );
+    root.shadow[..2].copy_from_slice(&[3, 7]);
+
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let (srv_base, uav_base) = (0x0000_0001_0000_0000u64, 0x0000_0002_0000_0040u64);
+    let mut srv = heap(SRV, 4, srv_base);
+    srv.store(0, vec![Some(v_sharp(0x10, 16)); 4]);
+    let mut uav = heap(UAV, 2, uav_base);
+    uav.store(1, vec![Some(v_sharp(0x20, 16))]);
+    let (srv, uav) = (heaps.insert(srv), heaps.insert(uav));
+    let resolve = |range: &DescriptorRange| Ok(heaps.get(range.heap)?.resolve(range)?.0);
+    let kind = |id| Ok(heaps.get(id)?.desc.kind);
+    let table = [
+        DescriptorRange::new(srv, 1, 2),
+        DescriptorRange::new(uav, 1, 1),
+    ];
+    assert_eq!(
+        root.table(DescriptorTable::new(1, &table), kind, resolve),
+        Ok(2..6)
+    );
+    // Range 0 at `srv + 1 * 32`, range 1 at `uav + 1 * 32`, low dword first;
+    // the constants are untouched.
+    assert_eq!(root.shadow, vec![3, 7, 0x20, 0x1, 0x60, 0x2]);
+
+    // A range whose heap slot is a hole, a dead heap and a staging range are
+    // refused, and the shadow keeps the last good table.
+    let before = root.shadow.clone();
+    let hole = [
+        DescriptorRange::new(srv, 1, 2),
+        DescriptorRange::new(uav, 0, 1),
+    ];
+    assert_eq!(
+        root.table(DescriptorTable::new(1, &hole), kind, resolve),
+        invalid("descriptor range is not written")
+    );
+    let dead = DescriptorHeapId::new(7, 0);
+    let stale = [
+        DescriptorRange::new(srv, 1, 2),
+        DescriptorRange::new(dead, 1, 1),
+    ];
+    assert_eq!(
+        root.table(DescriptorTable::new(1, &stale), kind, resolve),
+        Err(GpuError::InvalidHandle)
+    );
+    let past = [
+        DescriptorRange::new(srv, 3, 2),
+        DescriptorRange::new(uav, 1, 1),
+    ];
+    assert_eq!(
+        root.table(DescriptorTable::new(1, &past), kind, resolve),
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(root.shadow, before);
+}
+
+// ── copy ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn copy_rows_match_the_mock() {
+    let mock = MockHost::new();
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let mut ids = Vec::new();
+    for desc in [
+        DescriptorHeapDesc::new(SRV, 4),
+        DescriptorHeapDesc::new(SRV, 2),
+        DescriptorHeapDesc::new(SAMPLER, 4),
+        DescriptorHeapDesc {
+            shader_visible: false,
+            ..DescriptorHeapDesc::new(SRV, 4)
+        },
+    ] {
+        let on_mock = mock.create_descriptor_heap(&desc).unwrap();
+        let ours = heaps.insert(Heap::new(desc, None, 0));
+        // Both registries mint the same first ids.
+        assert_eq!(on_mock, ours);
+        ids.push(ours);
+    }
+    let dead = mock
+        .create_descriptor_heap(&DescriptorHeapDesc::new(SRV, 4))
+        .unwrap();
+    mock.destroy_descriptor_heap(dead);
+    let range = |heap: usize, first, count| {
+        DescriptorRange::new(ids.get(heap).copied().unwrap_or(dead), first, count)
+    };
+    let copy = |dst, src| DescriptorCopy::new(dst, src);
+    let cases = [
+        copy(range(0, 0, 2), range(1, 0, 2)),
+        copy(range(0, 2, 2), range(0, 0, 2)),
+        copy(range(0, 0, 4), range(3, 0, 4)),
+        copy(range(0, 0, 2), range(1, 0, 1)),
+        copy(range(0, 0, 0), range(1, 0, 0)),
+        copy(range(0, 0, 2), range(9, 0, 2)),
+        copy(range(9, 0, 2), range(1, 0, 2)),
+        copy(range(0, 0, 2), range(1, 1, 2)),
+        copy(range(0, 3, 2), range(1, 0, 2)),
+        copy(range(0, u32::MAX, 2), range(1, 0, 2)),
+        copy(range(2, 0, 2), range(1, 0, 2)),
+        copy(range(9, 0, 3), range(1, 0, 2)),
+        copy(range(9, 3, 2), range(2, 0, 2)),
+    ];
+    for case in cases {
+        let ours = check_copies(&heaps, &[case]);
+        assert_eq!(ours, mock.copy_descriptors(&[case]), "{case:?}");
+    }
+    // The rows by name, in the mock's order: the lengths before any heap.
+    assert_eq!(
+        check_copies(&heaps, &[copy(range(9, 0, 3), range(1, 0, 2))]),
+        invalid("descriptor copy length mismatch")
+    );
+    assert_eq!(
+        check_copies(&heaps, &[copy(range(2, 0, 2), range(1, 0, 2))]),
+        invalid("descriptor copy kind mismatch")
+    );
+    assert_eq!(
+        check_copies(&heaps, &[copy(range(9, 3, 2), range(2, 0, 2))]),
+        Err(GpuError::InvalidHandle)
+    );
+    // A batch is checked whole: a bad second copy refuses the first too.
+    assert_eq!(
+        check_copies(&heaps, &[cases[0], copy(range(0, 3, 2), range(1, 0, 2))]),
+        Err(GpuError::OutOfRange)
+    );
+}
+
+// ── bound ranges ────────────────────────────────────────────────────────────
+
+/// A compute list that bound `ranges` through a table, as `set_descriptor_
+/// table` marks them.
+fn bound_list(ranges: &[DescriptorRange]) -> (Commands<&'static str, u32>, CommandListId) {
+    let mut commands = Commands::new();
+    let list = commands.create_list("list", CommandListKind::Compute);
+    commands.begun(list, None);
+    let used: Vec<Used> = ranges.iter().copied().map(Used::Range).collect();
+    commands.uses(list, &used);
+    (commands, list)
+}
+
+/// `Locked::live` for a table's ranges: the shared `range_live` on the
+/// heaps' current records, with `views` the views still alive.
+fn live<'a>(
+    heaps: &'a Heaps<&'static str>,
+    views: &'a HashSet<TextureViewId>,
+) -> impl Fn(Used) -> bool + Copy + 'a {
+    move |used| match used {
+        Used::Range(range) => range_live(heaps, &range, |view| views.contains(&view)),
+        _ => true,
+    }
+}
+
+/// What a recording call and then the submission answer for `list`.
+fn record_then_submit(
+    commands: &mut Commands<&'static str, u32>,
+    list: CommandListId,
+    live: impl Fn(Used) -> bool + Copy,
+) -> (GpuResult<&'static str>, GpuResult<()>) {
+    let recording = commands.recording(list, live);
+    commands.ended(list, true);
+    let submitted = commands
+        .plan(&SubmitDesc::new(&[list]), live, |_| Ok(0), u64::MAX)
+        .map(drop);
+    (recording, submitted)
+}
+
+/// A shader-visible SRV heap of two slots: a V#, then a T# of `view`.
+fn textured(view: TextureViewId) -> Heap<&'static str> {
+    let mut heap = heap(SRV, 2, 0x1_0000);
+    heap.store(
+        0,
+        vec![
+            Some(v_sharp(0x2000, 16)),
+            Some(texture_record(view, 1, 4, 4)),
+        ],
+    );
+    heap
+}
+
+#[test]
+fn a_bound_range_rewritten_to_a_live_view_runs_and_names_it() {
+    let (a, b) = (TextureViewId::new(0, 0), TextureViewId::new(1, 0));
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let id = heaps.insert(textured(a));
+    let range = DescriptorRange::new(id, 0, 2);
+    let (mut commands, list) = bound_list(&[range]);
+    let mut views: HashSet<TextureViewId> = [a, b].into();
+    assert_eq!(commands.recording(list, live(&heaps, &views)), Ok("list"));
+    // Rewritten after the binding to live view B: still valid, and the
+    // range's record is B's T#, which is what the shader reads.
+    heaps
+        .get_mut(id)
+        .unwrap()
+        .store(1, vec![Some(texture_record(b, 2, 4, 4))]);
+    assert_eq!(
+        heaps.get(id).unwrap().record(1).map(|r| r.names),
+        Some(Names::Texture(b))
+    );
+    // A is no longer named, so destroying it takes nothing from the list.
+    views.remove(&a);
+    assert_eq!(
+        record_then_submit(&mut commands, list, live(&heaps, &views)),
+        (Ok("list"), Ok(()))
+    );
+}
+
+#[test]
+fn a_bound_range_rewritten_to_a_view_destroyed_before_the_run_is_refused() {
+    let (a, b) = (TextureViewId::new(0, 0), TextureViewId::new(1, 0));
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let id = heaps.insert(textured(a));
+    let range = DescriptorRange::new(id, 0, 2);
+    let (mut commands, list) = bound_list(&[range]);
+    let mut views: HashSet<TextureViewId> = [a, b].into();
+    heaps
+        .get_mut(id)
+        .unwrap()
+        .store(1, vec![Some(texture_record(b, 2, 4, 4))]);
+    // B dies after it was written: its image slot may name another view by
+    // the time the list runs, so the recording and the submission refuse.
+    views.remove(&b);
+    assert_eq!(
+        record_then_submit(&mut commands, list, live(&heaps, &views)),
+        (Err(GpuError::InvalidHandle), Err(GpuError::InvalidHandle))
+    );
+    // The same refusal when the rewrite and the destroy follow the end: the
+    // submission checks the records as they are.
+    let (mut commands, list) = bound_list(&[range]);
+    commands.ended(list, true);
+    let views: HashSet<TextureViewId> = [a].into();
+    heaps
+        .get_mut(id)
+        .unwrap()
+        .store(1, vec![Some(texture_record(a, 1, 4, 4))]);
+    let submit = |commands: &Commands<&str, u32>, views: &HashSet<TextureViewId>| {
+        commands
+            .plan(
+                &SubmitDesc::new(&[list]),
+                live(&heaps, views),
+                |_| Ok(0),
+                u64::MAX,
+            )
+            .map(drop)
+    };
+    assert_eq!(submit(&commands, &views), Ok(()));
+    assert_eq!(
+        submit(&commands, &HashSet::new()),
+        Err(GpuError::InvalidHandle)
+    );
+}
+
+#[test]
+fn a_copy_into_a_bound_range_is_checked_on_its_new_records() {
+    let (a, c) = (TextureViewId::new(0, 0), TextureViewId::new(2, 0));
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let id = heaps.insert(textured(a));
+    let mut staging = Heap::<&str>::new(
+        DescriptorHeapDesc {
+            shader_visible: false,
+            ..DescriptorHeapDesc::new(SRV, 2)
+        },
+        None,
+        0,
+    );
+    staging.store(0, vec![Some(texture_record(c, 3, 4, 4))]);
+    let staging = heaps.insert(staging);
+    let range = DescriptorRange::new(id, 0, 2);
+    let (commands, list) = bound_list(&[range]);
+    let mut views: HashSet<TextureViewId> = [a, c].into();
+    // `copy_descriptors` stores the source's records over the bound slot.
+    let copy = |heaps: &mut Heaps<&str>, first: u32| {
+        let records = heaps.get(staging).unwrap().records(first, 1);
+        heaps.get_mut(id).unwrap().store(1, records);
+    };
+    copy(&mut heaps, 0);
+    assert_eq!(commands.recording(list, live(&heaps, &views)), Ok("list"));
+    views.remove(&c);
+    assert_eq!(
+        commands.recording(list, live(&heaps, &views)),
+        Err(GpuError::InvalidHandle)
+    );
+    // A copy of an unwritten slot empties the bound slot: refused too,
+    // rather than reading a zero T# as image slot 0.
+    let (mut commands, list) = bound_list(&[range]);
+    copy(&mut heaps, 1);
+    assert_eq!(heaps.get(id).unwrap().record(1), None);
+    assert_eq!(
+        record_then_submit(&mut commands, list, live(&heaps, &views)),
+        (Err(GpuError::InvalidHandle), Err(GpuError::InvalidHandle))
+    );
+}
+
+#[test]
+fn a_destroyed_heap_that_a_table_names_invalidates_only_its_lists() {
+    let a = TextureViewId::new(0, 0);
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let (first, second) = (heaps.insert(textured(a)), heaps.insert(textured(a)));
+    let views: HashSet<TextureViewId> = [a].into();
+    let (mut commands, list) = bound_list(&[DescriptorRange::new(first, 0, 2)]);
+    let (mut others, other) = bound_list(&[DescriptorRange::new(second, 1, 1)]);
+    heaps.destroy(first, 0, 0);
+    assert_eq!(
+        record_then_submit(&mut commands, list, live(&heaps, &views)),
+        (Err(GpuError::InvalidHandle), Err(GpuError::InvalidHandle))
+    );
+    assert_eq!(
+        record_then_submit(&mut others, other, live(&heaps, &views)),
+        (Ok("list"), Ok(()))
+    );
+    // V#s and S#s name no view: a range of them stays live through any
+    // rewrite that keeps every slot written.
+    let mut buffers = heap(SRV, 1, 0x1000);
+    buffers.store(0, vec![Some(v_sharp(0x10, 16))]);
+    let buffers = heaps.insert(buffers);
+    let range = DescriptorRange::new(buffers, 0, 1);
+    heaps
+        .get_mut(buffers)
+        .unwrap()
+        .store(0, vec![Some(v_sharp(0x20, 32))]);
+    assert!(range_live(&heaps, &range, |_| false));
+}
+
+// ── destroy ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_destroyed_heap_waits_for_the_last_submission_and_gives_its_slots_back() {
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let visible = |memory| Heap::new(DescriptorHeapDesc::new(SAMPLER, 2), Some(memory), 0x1000);
+    let mut first = visible("first");
+    first.store(0, vec![Some(sampler_record(4)), Some(sampler_record(9))]);
+    let first = heaps.insert(first);
+    let second = heaps.insert(visible("second"));
+    let staging = heaps.insert(Heap::new(
+        DescriptorHeapDesc {
+            shader_visible: false,
+            ..DescriptorHeapDesc::new(SRV, 1)
+        },
+        None,
+        0,
+    ));
+    // Submission 5 may still read it: retired, with its S#s' slot uses.
+    assert_eq!(
+        heaps.destroy(first, 5, 4),
+        Some(Destroyed {
+            memory: None,
+            samplers: vec![4, 9],
+        })
+    );
+    assert!(heaps.get(first).is_err());
+    assert_eq!(heaps.destroy(first, 5, 4), None, "a stale id");
+    // Nothing in flight: released now.
+    assert_eq!(
+        heaps.destroy(second, 5, 5),
+        Some(Destroyed {
+            memory: Some("second"),
+            samplers: vec![],
+        })
+    );
+    assert_eq!(
+        heaps.destroy(staging, 9, 0),
+        Some(Destroyed {
+            memory: None,
+            samplers: vec![],
+        })
+    );
+    assert_eq!(heaps.due(4), Vec::<&str>::new());
+    assert_eq!(heaps.due(5), vec!["first"]);
+    // A slot is reused with a new generation; the old id stays dead.
+    let third = heaps.insert(visible("third"));
+    assert_eq!(third.index(), first.index());
+    assert_ne!(third, first);
+    assert!(heaps.get(first).is_err());
+    let fourth = heaps.insert(visible("fourth"));
+    heaps.destroy(fourth, 8, 0);
+    let mut drained = heaps.drain();
+    drained.sort_unstable();
+    assert_eq!(drained, vec!["fourth", "third"]);
+}
+
+#[test]
+fn record_uses_keep_a_sampler_slot_apart_from_a_callers_holds() {
+    let mut slots: TextureSlots<u32> = TextureSlots::new(4);
+    let mut destroyed = Vec::new();
+    let clamp = SamplerDesc {
+        address_u: gantry_host_api::descriptor::AddressMode::Clamp,
+        ..SamplerDesc::linear_wrap()
+    };
+    // A written S# takes a use; its copy shares the slot.
+    let slot = slots
+        .acquire_sampler(&clamp, 0, |s| destroyed.push(s), |slot| Ok(100 + slot))
+        .unwrap();
+    assert_eq!(slot, 1);
+    assert!(slots.share_sampler(slot));
+    assert!(!slots.share_sampler(2), "no sampler in slot 2");
+    // A caller's stray release takes nothing from the records.
+    assert!(!slots.retire(1, SetSlot::Sampler(slot)));
+    // Overwriting both records retires both uses against submission 3.
+    assert!(slots.retire(3, SetSlot::Record(slot)));
+    assert!(slots.retire(3, SetSlot::Record(slot)));
+    assert_eq!(slots.due(2), Vec::<u32>::new());
+    assert_eq!(slots.due(3), vec![101]);
+    // The slot is free again for another description.
+    let other = slots
+        .acquire_sampler(
+            &SamplerDesc::linear_wrap(),
+            3,
+            |s| destroyed.push(s),
+            |slot| Ok(200 + slot),
+        )
+        .unwrap();
+    assert_eq!(other, 1);
+    assert!(destroyed.is_empty());
+}
+
+#[test]
+fn uav_texture_view_write_and_copy_keep_t_sharp_liveness() {
+    let view_a = TextureViewId::new(4, 0);
+    let view_b = TextureViewId::new(5, 0);
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let mut uav = heap(UAV, 2, 0x2_0000);
+    let mut staging = Heap::<&str>::new(
+        DescriptorHeapDesc {
+            shader_visible: false,
+            ..DescriptorHeapDesc::new(UAV, 1)
+        },
+        None,
+        0,
+    );
+    staging.store(0, vec![Some(texture_record(view_b, 2, 4, 4))]);
+    uav.store(0, vec![Some(texture_record(view_a, 1, 4, 4))]);
+
+    let uav_id = heaps.insert(uav);
+    let staging_id = heaps.insert(staging);
+    let uav_usage = TextureUsage {
+        unordered_access: true,
+        ..TextureUsage::NONE
+    };
+    assert_eq!(
+        check_write(
+            heaps.get(uav_id).unwrap(),
+            0,
+            &[Descriptor::Texture(view_a)],
+            |_| Ok((uav_usage, Format::R8G8B8A8Unorm, TextureAspect::Color))
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_write(
+            heaps.get(uav_id).unwrap(),
+            0,
+            &[Descriptor::Texture(view_a)],
+            |_| Ok((
+                TextureUsage::SAMPLED,
+                Format::R8G8B8A8Unorm,
+                TextureAspect::Color
+            ))
+        ),
+        invalid("texture is not an unordered access")
+    );
+
+    let range = DescriptorRange::new(uav_id, 0, 1);
+    let (mut commands, list) = bound_list(&[range]);
+    let mut views: HashSet<TextureViewId> = [view_a, view_b].into();
+    assert_eq!(commands.recording(list, live(&heaps, &views)), Ok("list"));
+
+    // Copy from staging UAV heap over bound UAV slot and then destroy view_b.
+    let copied = heaps.get(staging_id).unwrap().records(0, 1);
+    heaps.get_mut(uav_id).unwrap().store(0, copied);
+    assert_eq!(
+        heaps.get(uav_id).unwrap().resolve(&range),
+        Ok((0x2_0000, vec![view_b]))
+    );
+    views.remove(&view_b);
+    assert_eq!(
+        record_then_submit(&mut commands, list, live(&heaps, &views)),
+        (Err(GpuError::InvalidHandle), Err(GpuError::InvalidHandle))
+    );
+}
+
+#[test]
+fn srv_storage_texture_view_write_and_copy_keep_t_sharp_liveness() {
+    let view_a = TextureViewId::new(6, 0);
+    let view_b = TextureViewId::new(7, 0);
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let mut srv = heap(SRV, 3, 0x3_0000);
+    let mut staging = Heap::<&str>::new(
+        DescriptorHeapDesc {
+            shader_visible: false,
+            ..DescriptorHeapDesc::new(SRV, 1)
+        },
+        None,
+        0,
+    );
+    staging.store(0, vec![Some(texture_record(view_b, 2, 4, 4))]);
+    srv.store(
+        0,
+        vec![
+            Some(texture_record(view_a, 1, 4, 4)),
+            Some(v_sharp(0x1000, 64)),
+            Some(texture_record(view_a, 1, 4, 4)),
+        ],
+    );
+
+    let srv_id = heaps.insert(srv);
+    let staging_id = heaps.insert(staging);
+    let uav_only = TextureUsage {
+        unordered_access: true,
+        ..TextureUsage::NONE
+    };
+    // `Descriptor::StorageTexture` is accepted in an SRV heap with `unordered_access`,
+    // and refused when `unordered_access` is missing.
+    assert_eq!(
+        check_write(
+            heaps.get(srv_id).unwrap(),
+            2,
+            &[Descriptor::StorageTexture(view_a)],
+            |_| Ok((uav_only, Format::R8G8B8A8Unorm, TextureAspect::Color))
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_write(
+            heaps.get(srv_id).unwrap(),
+            2,
+            &[Descriptor::StorageTexture(view_a)],
+            |_| Ok((
+                TextureUsage::SAMPLED,
+                Format::R8G8B8A8Unorm,
+                TextureAspect::Color
+            ))
+        ),
+        invalid("texture is not an unordered access")
+    );
+
+    let range = DescriptorRange::new(srv_id, 0, 3);
+    let (mut commands, list) = bound_list(&[range]);
+    let mut views: HashSet<TextureViewId> = [view_a, view_b].into();
+    assert_eq!(commands.recording(list, live(&heaps, &views)), Ok("list"));
+
+    // Copy StorageTexture T# from staging SRV heap into mixed SRV slot 2, then destroy view_b.
+    let copied = heaps.get(staging_id).unwrap().records(0, 1);
+    heaps.get_mut(srv_id).unwrap().store(2, copied);
+    assert_eq!(
+        heaps.get(srv_id).unwrap().resolve(&range),
+        Ok((0x3_0000, vec![view_a, view_b]))
+    );
+    views.remove(&view_b);
+    assert_eq!(
+        record_then_submit(&mut commands, list, live(&heaps, &views)),
+        (Err(GpuError::InvalidHandle), Err(GpuError::InvalidHandle))
+    );
+}
+
+#[test]
+fn srv_2d_and_3d_sampled_views_share_one_heap() {
+    let mock = MockHost::new();
+    let tex_2d = mock
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let view_2d = mock
+        .create_texture_view(&TextureViewDesc::level_zero(tex_2d, Format::R8G8B8A8Unorm))
+        .unwrap();
+    let tex_3d = mock
+        .create_texture(&TextureDesc::texture_3d(
+            4,
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let view_3d = mock
+        .create_texture_view(&TextureViewDesc {
+            texture: tex_3d,
+            dimension: TextureViewDimension::D3,
+            format: Format::R8G8B8A8Unorm,
+            aspect: gantry_host_api::resource::TextureAspect::Color,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        })
+        .unwrap();
+    let srv_id = mock
+        .create_descriptor_heap(&DescriptorHeapDesc::new(SRV, 2))
+        .unwrap();
+    assert_eq!(
+        mock.write_descriptors(
+            srv_id,
+            0,
+            &[Descriptor::Texture(view_2d), Descriptor::Texture(view_3d)],
+        ),
+        Ok(())
+    );
+
+    let mut heaps: Heaps<&str> = Heaps::new();
+    let mut srv = heap(SRV, 2, 0x4_0000);
+    srv.store(
+        0,
+        vec![
+            Some(texture_record(view_2d, 1, 4, 4)),
+            Some(texture_record(view_3d, 2, 4, 4)),
+        ],
+    );
+    let heap_id = heaps.insert(srv);
+    assert_eq!(
+        check_write(
+            heaps.get(heap_id).unwrap(),
+            0,
+            &[Descriptor::Texture(view_2d), Descriptor::Texture(view_3d)],
+            |_| Ok((
+                TextureUsage::SAMPLED,
+                Format::R8G8B8A8Unorm,
+                TextureAspect::Color
+            )),
+        ),
+        Ok(())
+    );
+    let range = DescriptorRange::new(heap_id, 0, 2);
+    let (mut commands, list) = bound_list(&[range]);
+    let mut views: HashSet<TextureViewId> = [view_2d, view_3d].into();
+    assert_eq!(commands.recording(list, live(&heaps, &views)), Ok("list"));
+    assert_eq!(
+        heaps.get(heap_id).unwrap().resolve(&range),
+        Ok((0x4_0000, vec![view_2d, view_3d]))
+    );
+    views.remove(&view_3d);
+    assert_eq!(
+        record_then_submit(&mut commands, list, live(&heaps, &views)),
+        (Err(GpuError::InvalidHandle), Err(GpuError::InvalidHandle))
+    );
+}
+
+#[test]
+fn typed_buffer_view_words_cover_all_39_formats_and_worked_values() {
+    let accepted: [(Format, u32, u32, bool); 39] = [
+        (Format::R8Unorm, 1, 1, false),
+        (Format::R8Snorm, 2, 1, false),
+        (Format::R8Uint, 5, 1, false),
+        (Format::R8Sint, 6, 1, false),
+        (Format::R16Unorm, 7, 2, false),
+        (Format::R16Snorm, 8, 2, false),
+        (Format::R16Uint, 11, 2, false),
+        (Format::R16Sint, 12, 2, false),
+        (Format::R16Float, 13, 2, false),
+        (Format::R8G8Unorm, 14, 2, false),
+        (Format::R8G8Snorm, 15, 2, false),
+        (Format::R8G8Uint, 18, 2, false),
+        (Format::R8G8Sint, 19, 2, false),
+        (Format::R32Uint, 20, 4, false),
+        (Format::R32Sint, 21, 4, false),
+        (Format::R32Float, 22, 4, false),
+        (Format::R16G16Unorm, 23, 4, false),
+        (Format::R16G16Snorm, 24, 4, false),
+        (Format::R16G16Uint, 27, 4, false),
+        (Format::R16G16Sint, 28, 4, false),
+        (Format::R16G16Float, 29, 4, false),
+        (Format::R11G11B10Float, 36, 4, false),
+        (Format::R10G10B10A2Unorm, 50, 4, true),
+        (Format::R10G10B10A2Uint, 54, 4, true),
+        (Format::R8G8B8A8Unorm, 56, 4, true),
+        (Format::R8G8B8A8Snorm, 57, 4, true),
+        (Format::R8G8B8A8Uint, 60, 4, true),
+        (Format::R8G8B8A8Sint, 61, 4, true),
+        (Format::R32G32Uint, 62, 8, false),
+        (Format::R32G32Sint, 63, 8, false),
+        (Format::R32G32Float, 64, 8, false),
+        (Format::R16G16B16A16Unorm, 65, 8, true),
+        (Format::R16G16B16A16Snorm, 66, 8, true),
+        (Format::R16G16B16A16Uint, 69, 8, true),
+        (Format::R16G16B16A16Sint, 70, 8, true),
+        (Format::R16G16B16A16Float, 71, 8, true),
+        (Format::R32G32B32A32Uint, 75, 16, true),
+        (Format::R32G32B32A32Sint, 76, 16, true),
+        (Format::R32G32B32A32Float, 77, 16, true),
+    ];
+    let refused: [Format; 23] = [
+        Format::R8G8B8A8UnormSrgb,
+        Format::B8G8R8A8Unorm,
+        Format::B8G8R8A8UnormSrgb,
+        Format::A8Unorm,
+        Format::R9G9B9E5Ufloat,
+        Format::Bc1Unorm,
+        Format::Bc1UnormSrgb,
+        Format::Bc2Unorm,
+        Format::Bc2UnormSrgb,
+        Format::Bc3Unorm,
+        Format::Bc3UnormSrgb,
+        Format::Bc4Unorm,
+        Format::Bc4Snorm,
+        Format::Bc5Unorm,
+        Format::Bc5Snorm,
+        Format::Bc6hUfloat,
+        Format::Bc6hSfloat,
+        Format::Bc7Unorm,
+        Format::Bc7UnormSrgb,
+        Format::D16Unorm,
+        Format::D24UnormS8Uint,
+        Format::D32Float,
+        Format::D32FloatS8Uint,
+    ];
+
+    let address = 0x0000_ABCD_1234_5680u64;
+    for (format, code, texel, has_alpha) in accepted {
+        assert_eq!(typed_buffer_format(format), Some((code, has_alpha)));
+        assert_eq!(format.buffer_texel_bytes(), Some(texel));
+        let view = BufferView {
+            format: Some(format),
+            ..BufferView::raw(address, u64::from(texel) * 5)
+        };
+        let dst_sel = if has_alpha { 0xFAC } else { 0x3AC };
+        let expected_w3 = 0x0100_0000 | (code << 12) | dst_sel;
+        assert_eq!(
+            buffer_record(&view, SRV),
+            Ok(Record {
+                words: [
+                    address as u32,
+                    ((address >> 32) as u32 & 0xFFFF) | (texel << 16),
+                    5,
+                    expected_w3,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                names: Names::Buffer,
+            }),
+            "{format:?}"
+        );
+    }
+
+    // RFC 0012 section 10 worked values.
+    assert_eq!(
+        buffer_record(
+            &BufferView {
+                format: Some(Format::R32Uint),
+                ..BufferView::raw(0x1000, 16)
+            },
+            SRV
+        )
+        .unwrap()
+        .words[3],
+        0x0101_43AC
+    );
+    assert_eq!(
+        buffer_record(
+            &BufferView {
+                format: Some(Format::R8G8B8A8Unorm),
+                ..BufferView::raw(0x1000, 16)
+            },
+            UAV
+        )
+        .unwrap()
+        .words[3],
+        0x0103_8FAC
+    );
+
+    for format in refused {
+        assert_eq!(typed_buffer_format(format), None);
+        assert_eq!(format.buffer_texel_bytes(), None);
+        assert_eq!(
+            buffer_record(
+                &BufferView {
+                    format: Some(format),
+                    ..BufferView::raw(address, 64)
+                },
+                SRV
+            ),
+            unsupported("typed buffer view format"),
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn typed_buffer_view_rows_enforce_exact_rfc_0012_order_and_match_mock() {
+    let mock = MockHost::new();
+    let mock_cbv = mock
+        .create_descriptor_heap(&DescriptorHeapDesc::new(CBV, 4))
+        .unwrap();
+    let mock_srv = mock
+        .create_descriptor_heap(&DescriptorHeapDesc::new(SRV, 4))
+        .unwrap();
+    let mock_uav = mock
+        .create_descriptor_heap(&DescriptorHeapDesc::new(UAV, 4))
+        .unwrap();
+
+    let vk_cbv = heap(CBV, 4, 0);
+    let vk_srv = heap(SRV, 4, 0);
+    let vk_uav = heap(UAV, 4, 0);
+
+    let typed = |address, size, stride, format| {
+        Descriptor::Buffer(BufferView {
+            address,
+            size,
+            stride,
+            format: Some(format),
+        })
+    };
+
+    // Exact RFC 0012 section 8 row order (1..=9; row 4 is true on both hosts).
+    let cases = [
+        // Row 1 beats rows 2, 3, 5, 6, 7, 8, 9.
+        (
+            CBV,
+            typed(1u64 << 48 | 2, 17, 16, Format::Bc1Unorm),
+            invalid("structured buffer view cannot have a format"),
+        ),
+        // Row 2 beats rows 3, 9 (untyped structured).
+        (
+            SRV,
+            Descriptor::Buffer(BufferView::structured(0x1002, 17, 16)),
+            invalid("structured buffer view size"),
+        ),
+        // Row 3 (untyped views) beats row 9 (buffer view size / 48-bit address).
+        (
+            CBV,
+            Descriptor::Buffer(BufferView::raw((1u64 << 48) + 2, 1 << 32)),
+            invalid("buffer view alignment"),
+        ),
+        // Row 5 beats rows 6, 7, 8, 9 even when address % 4 != 0.
+        (
+            CBV,
+            typed((1u64 << 48) + 2, 3, 0, Format::Bc1Unorm),
+            invalid("typed constant buffer view"),
+        ),
+        // Row 6 beats rows 7, 8, 9.
+        (
+            SRV,
+            typed(1u64 << 48, 3, 0, Format::D32Float),
+            unsupported("typed buffer view format"),
+        ),
+        // Row 7 beats rows 8, 9.
+        (
+            UAV,
+            typed(
+                (1u64 << 48) + 4,
+                u64::from(u32::MAX) * 8 + 4,
+                0,
+                Format::R32G32Float,
+            ),
+            invalid("typed buffer view size"),
+        ),
+        // Row 8 beats row 9 across 2-, 4-, 8-, and 16-byte texels.
+        (
+            SRV,
+            typed((1u64 << 48) + 1, 2, 0, Format::R16Uint),
+            invalid("typed buffer view alignment"),
+        ),
+        (
+            SRV,
+            typed((1u64 << 48) + 3, 2, 0, Format::R16Uint),
+            invalid("typed buffer view alignment"),
+        ),
+        (
+            SRV,
+            typed((1u64 << 48) + 1, 2, 0, Format::R8G8Uint),
+            invalid("typed buffer view alignment"),
+        ),
+        (
+            SRV,
+            typed((1u64 << 48) + 2, 4, 0, Format::R32Float),
+            invalid("typed buffer view alignment"),
+        ),
+        (
+            SRV,
+            typed(
+                (1u64 << 48) + 4,
+                (u64::from(u32::MAX) + 1) * 8,
+                0,
+                Format::R32G32Float,
+            ),
+            invalid("typed buffer view alignment"),
+        ),
+        (
+            UAV,
+            typed(0x1008, 16, 0, Format::R32G32B32A32Float),
+            invalid("typed buffer view alignment"),
+        ),
+        // Row 9a (`buffer view size`) beats row 9b (`buffer address above 48 bits`).
+        (
+            SRV,
+            typed(
+                1u64 << 48,
+                (u64::from(u32::MAX) + 1) * 4,
+                0,
+                Format::R32Uint,
+            ),
+            unsupported("buffer view size"),
+        ),
+        (
+            SRV,
+            typed(1u64 << 48, 16, 0, Format::R32Uint),
+            unsupported("buffer address above 48 bits"),
+        ),
+    ];
+
+    for (kind, desc, expected) in cases {
+        let (mock_heap, vk_heap) = match kind {
+            CBV => (mock_cbv, &vk_cbv),
+            SRV => (mock_srv, &vk_srv),
+            UAV => (mock_uav, &vk_uav),
+            _ => unreachable!(),
+        };
+        let vk_res = check_write(vk_heap, 0, &[desc], |_| unreachable!());
+        let mock_res = mock.write_descriptors(mock_heap, 0, &[desc]);
+        assert_eq!(vk_res, expected, "{kind:?} {desc:?}");
+        assert_eq!(mock_res, expected, "{kind:?} {desc:?}");
+        let Descriptor::Buffer(view) = desc else {
+            unreachable!();
+        };
+        assert_eq!(
+            buffer_record(&view, kind).map(drop),
+            expected,
+            "{kind:?} {view:?}"
+        );
+    }
+
+    // Element-aligned 1-byte and 2-byte typed views succeed across MockHost,
+    // check_write, and buffer_record.
+    let sub4_ok = [
+        (SRV, typed(0x1001, 1, 0, Format::R8Uint)),
+        (UAV, typed(0x1001, 1, 0, Format::R8Uint)),
+        (SRV, typed(0x1002, 2, 0, Format::R16Uint)),
+        (UAV, typed(0x1002, 2, 0, Format::R16Uint)),
+        (SRV, typed(0x1002, 2, 0, Format::R8G8Uint)),
+        (UAV, typed(0x1002, 2, 0, Format::R8G8Uint)),
+    ];
+    for (kind, desc) in sub4_ok {
+        let (mock_heap, vk_heap) = if kind == SRV {
+            (mock_srv, &vk_srv)
+        } else {
+            (mock_uav, &vk_uav)
+        };
+        assert_eq!(check_write(vk_heap, 0, &[desc], |_| unreachable!()), Ok(()));
+        assert_eq!(mock.write_descriptors(mock_heap, 0, &[desc]), Ok(()));
+        let Descriptor::Buffer(view) = desc else {
+            unreachable!();
+        };
+        assert!(buffer_record(&view, kind).is_ok(), "{kind:?} {view:?}");
+    }
+}

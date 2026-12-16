@@ -1,0 +1,15 @@
+[package]
+name = "gfx10-spv"
+description = "GFX10.3 (RDNA2) machine code to SPIR-V: IR, decoder and emitter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[dependencies]
+thiserror = "2"

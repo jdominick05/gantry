@@ -1,0 +1,565 @@
+use super::*;
+
+pub(super) fn storage_coord_type(
+    shape: ImageShape,
+    u32_type: u32,
+    uvec2_type: Option<u32>,
+    vec3_type: u32,
+) -> Option<u32> {
+    match shape.components() {
+        1 => Some(u32_type),
+        2 => uvec2_type,
+        _ => Some(vec3_type),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HelperTypes {
+    pub(super) buffer_load_type: Option<u32>,
+    pub(super) guarded_load_type: Option<u32>,
+    pub(super) guarded_store_type: Option<u32>,
+    pub(super) lds_load_type: Option<u32>,
+    pub(super) lds_store_type: Option<u32>,
+    pub(super) lds_subword_loads: [Option<(u32, u32)>; 4],
+    pub(super) lds_subword_stores: [Option<(u32, u32)>; 2],
+    pub(super) phys_subword_loads: [Option<(u32, u32)>; 4],
+    pub(super) phys_subword_stores: [Option<(u32, u32)>; 2],
+    pub(super) scratch_elem_ptr: Option<u32>,
+    pub(super) scratch_load_type: Option<u32>,
+    pub(super) scratch_store_type: Option<u32>,
+    pub(super) scratch_subword_loads: [Option<(u32, u32)>; 4],
+    pub(super) scratch_subword_stores: [Option<(u32, u32)>; 2],
+    pub(super) rodata_var: Option<u32>,
+    pub(super) rodata_elem_ptr: Option<u32>,
+    pub(super) rodata_load_type: Option<u32>,
+    pub(super) demote_helper_type: Option<u32>,
+    pub(super) input_pointer: Option<u32>,
+    pub(super) subgroup_lane_pointer: Option<u32>,
+}
+
+impl StageEmit<'_> {
+    pub(super) fn emit_helpers(
+        &self,
+        writer: &mut Writer,
+        helpers: &HelperTypes,
+        packed_float: bool,
+    ) -> Result<(), ShaderError> {
+        let &HelperTypes {
+            buffer_load_type,
+            guarded_load_type,
+            guarded_store_type,
+            lds_load_type,
+            lds_store_type,
+            lds_subword_loads,
+            lds_subword_stores,
+            phys_subword_loads,
+            phys_subword_stores,
+            scratch_elem_ptr,
+            scratch_load_type,
+            scratch_store_type,
+            scratch_subword_loads,
+            scratch_subword_stores,
+            rodata_var,
+            rodata_elem_ptr,
+            rodata_load_type,
+            demote_helper_type,
+            input_pointer,
+            subgroup_lane_pointer,
+        } = helpers;
+        let StageEmit {
+            mesh,
+            buffer_load: buffer_load_fn,
+            guarded_load: guarded_load_fn,
+            guarded_store: guarded_store_fn,
+            u32_type,
+            u64_type,
+            f32_type,
+            bool_type,
+            vec3_type,
+            void_type: void,
+            value_pointer,
+            zero,
+            one,
+            true_id,
+            lds,
+            lds_load,
+            lds_store,
+            lds_atomic_fns,
+            u32_constants,
+            u64_constants,
+            phys_atomic_fns,
+            typed_fns,
+            scratch_array_ptr,
+            scratch_load: scratch_load_fn,
+            scratch_store: scratch_store_fn,
+            storage: storage_ids,
+            uint_storage: uint_storage_ids,
+            uint_unknown_storage: uint_unknown_storage_ids,
+            sint_storage: sint_storage_ids,
+            uvec2_type,
+            uvec4_type,
+            ivec4_type,
+            texel_type,
+            atomic_fns,
+            atomic_images: atomic_image_ids,
+            atomic64_fns,
+            atomic64_images: atomic64_image_ids,
+            cube_resinfo_helper,
+            noncube_resinfo_helpers,
+            load_helpers,
+            load_mip_helpers,
+            image_samples,
+            cube_sample_sites,
+            graphics,
+            ..
+        } = *self;
+        let storage_coord_type = |shape: ImageShape| -> Option<u32> {
+            storage_coord_type(shape, u32_type, uvec2_type, vec3_type)
+        };
+        if let Some(mesh) = mesh {
+            let types = MeshTypes {
+                void,
+                u32_type,
+                f32_type,
+                bool_type,
+                vec3_type,
+                v4float: texel_type.expect("v4float for mesh"),
+                input_vec3_pointer: input_pointer.expect("input pointer"),
+                input_u32_pointer: subgroup_lane_pointer.expect("lane pointer"),
+                constants: u32_constants,
+                zero,
+                f32_zero: self.f32_constants.get(&0).copied(),
+                true_id,
+            };
+            mesh.emit_helpers(writer, &types);
+        }
+        if let (Some(function), Some(ty)) = (buffer_load_fn, buffer_load_type) {
+            buffer_load_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+            );
+        }
+        if let (Some(function), Some(ty)) = (guarded_load_fn, guarded_load_type) {
+            guarded_load_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+            );
+        }
+        if let (Some(function), Some(ty)) = (guarded_store_fn, guarded_store_type) {
+            guarded_store_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                u64_type,
+                bool_type,
+                void,
+                value_pointer,
+            );
+        }
+        if let (Some(lds), Some(function), Some(ty)) = (lds, lds_load, lds_load_type) {
+            lds_load_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                bool_type,
+                lds.element,
+                lds.variable,
+                zero,
+            );
+        }
+        if let (Some(lds), Some(function), Some(ty)) = (lds, lds_store, lds_store_type) {
+            lds_store_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                bool_type,
+                void,
+                lds.element,
+                lds.variable,
+            );
+        }
+        for (&atomic, &(function, ty)) in lds_atomic_fns {
+            let (Some(lds), Some(scope), Some(semantics)) = (
+                lds,
+                u32_constants.get(&SCOPE_WORKGROUP).copied(),
+                u32_constants.get(&MEMORY_SEMANTICS_RELAXED).copied(),
+            ) else {
+                continue;
+            };
+            lds_atomic_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                bool_type,
+                lds.element,
+                lds.variable,
+                zero,
+                scope,
+                semantics,
+                atomic,
+            );
+        }
+        let make_subword_consts = || SubwordConsts {
+            zero,
+            one,
+            three: u32_constants[&3],
+            four_u64: u64_constants[&4],
+            eight: u32_constants[&8],
+            sixteen: u32_constants[&16],
+            twenty_four: u32_constants[&24],
+            mask_ff: u32_constants[&0xFF],
+            mask_ffff: u32_constants[&0xFFFF],
+            mask_keep_byte3: u32_constants[&0x00FF_FFFF],
+            mask_keep_byte0: u32_constants[&0xFFFF_FF00],
+        };
+        let subword_kinds = [
+            SubwordKind::U8,
+            SubwordKind::I8,
+            SubwordKind::U16,
+            SubwordKind::I16,
+        ];
+        if let Some(lds) = lds {
+            for (i, slot) in lds_subword_loads.iter().enumerate() {
+                if let Some((function, ty)) = *slot {
+                    subword_load_helper(
+                        writer,
+                        function,
+                        ty,
+                        u32_type,
+                        u64_type,
+                        bool_type,
+                        subword_kinds[i],
+                        SubwordTarget::Workgroup {
+                            element_pointer: lds.element,
+                            array: lds.variable,
+                            scope: u32_constants[&SCOPE_WORKGROUP],
+                            semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                        },
+                        make_subword_consts(),
+                    );
+                }
+            }
+            for (i, slot) in lds_subword_stores.iter().enumerate() {
+                if let Some((function, ty)) = *slot {
+                    subword_store_helper(
+                        writer,
+                        function,
+                        ty,
+                        u32_type,
+                        u64_type,
+                        bool_type,
+                        void,
+                        i == 1,
+                        SubwordTarget::Workgroup {
+                            element_pointer: lds.element,
+                            array: lds.variable,
+                            scope: u32_constants[&SCOPE_WORKGROUP],
+                            semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                        },
+                        make_subword_consts(),
+                    );
+                }
+            }
+        }
+        for (&spec, &(function, ty)) in phys_atomic_fns {
+            guarded_phys_atomic_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+                u32_constants[&SCOPE_DEVICE],
+                u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                spec,
+            );
+        }
+        for (i, slot) in phys_subword_loads.iter().enumerate() {
+            if let Some((function, ty)) = *slot {
+                subword_load_helper(
+                    writer,
+                    function,
+                    ty,
+                    u32_type,
+                    u64_type,
+                    bool_type,
+                    subword_kinds[i],
+                    SubwordTarget::Phys {
+                        u64_type,
+                        value_pointer,
+                        scope: u32_constants[&SCOPE_DEVICE],
+                        semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                    },
+                    make_subword_consts(),
+                );
+            }
+        }
+        for (i, slot) in phys_subword_stores.iter().enumerate() {
+            if let Some((function, ty)) = *slot {
+                subword_store_helper(
+                    writer,
+                    function,
+                    ty,
+                    u32_type,
+                    u64_type,
+                    bool_type,
+                    void,
+                    i == 1,
+                    SubwordTarget::Phys {
+                        u64_type,
+                        value_pointer,
+                        scope: u32_constants[&SCOPE_DEVICE],
+                        semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                    },
+                    make_subword_consts(),
+                );
+            }
+        }
+        if let Some(fns) = typed_fns {
+            self.typed_helpers(writer, fns, packed_float)?;
+        }
+        if let (Some(arr_ptr), Some(elem_ptr)) = (scratch_array_ptr, scratch_elem_ptr) {
+            if let (Some(function), Some(ty)) = (scratch_load_fn, scratch_load_type) {
+                scratch_load_helper(
+                    writer, function, ty, u32_type, bool_type, arr_ptr, elem_ptr, zero,
+                );
+            }
+            if let (Some(function), Some(ty)) = (scratch_store_fn, scratch_store_type) {
+                scratch_store_helper(
+                    writer, function, ty, u32_type, bool_type, void, arr_ptr, elem_ptr,
+                );
+            }
+            for (i, slot) in scratch_subword_loads.iter().enumerate() {
+                if let Some((function, ty)) = *slot {
+                    subword_load_helper(
+                        writer,
+                        function,
+                        ty,
+                        u32_type,
+                        u64_type,
+                        bool_type,
+                        subword_kinds[i],
+                        SubwordTarget::Function {
+                            array_pointer: arr_ptr,
+                            element_pointer: elem_ptr,
+                        },
+                        make_subword_consts(),
+                    );
+                }
+            }
+            for (i, slot) in scratch_subword_stores.iter().enumerate() {
+                if let Some((function, ty)) = *slot {
+                    subword_store_helper(
+                        writer,
+                        function,
+                        ty,
+                        u32_type,
+                        u64_type,
+                        bool_type,
+                        void,
+                        i == 1,
+                        SubwordTarget::Function {
+                            array_pointer: arr_ptr,
+                            element_pointer: elem_ptr,
+                        },
+                        make_subword_consts(),
+                    );
+                }
+            }
+        }
+        for (i, storage) in storage_ids.into_iter().enumerate() {
+            let coord_type = storage_coord_type(ImageShape::ALL[i]);
+            if let (Some(storage), Some(coord), Some(texel)) = (storage, coord_type, texel_type) {
+                image_store_helper(
+                    writer,
+                    storage.function,
+                    storage.function_type,
+                    u32_type,
+                    coord,
+                    texel,
+                    bool_type,
+                    void,
+                    storage.image,
+                    storage.element,
+                    storage.variable,
+                    storage.slot_param,
+                    storage.loaded_image,
+                );
+            }
+            if let (Some(storage), Some(coord), Some(texel)) =
+                (uint_storage_ids[i], coord_type, uvec4_type)
+            {
+                image_store_helper(
+                    writer,
+                    storage.function,
+                    storage.function_type,
+                    u32_type,
+                    coord,
+                    texel,
+                    bool_type,
+                    void,
+                    storage.image,
+                    storage.element,
+                    storage.variable,
+                    storage.slot_param,
+                    storage.loaded_image,
+                );
+            }
+            if let (Some(storage), Some(coord), Some(texel)) =
+                (uint_unknown_storage_ids[i], coord_type, uvec4_type)
+            {
+                image_store_helper(
+                    writer,
+                    storage.function,
+                    storage.function_type,
+                    u32_type,
+                    coord,
+                    texel,
+                    bool_type,
+                    void,
+                    storage.image,
+                    storage.element,
+                    storage.variable,
+                    storage.slot_param,
+                    storage.loaded_image,
+                );
+            }
+            if let (Some(storage), Some(coord), Some(texel)) =
+                (sint_storage_ids[i], coord_type, ivec4_type)
+            {
+                image_store_helper(
+                    writer,
+                    storage.function,
+                    storage.function_type,
+                    u32_type,
+                    coord,
+                    texel,
+                    bool_type,
+                    void,
+                    storage.image,
+                    storage.element,
+                    storage.variable,
+                    storage.slot_param,
+                    storage.loaded_image,
+                );
+            }
+        }
+        for (&(shape_idx, spirv_op), &func) in atomic_fns {
+            let shape = ImageShape::ALL[shape_idx];
+            let coord_type = storage_coord_type(shape).expect("coord type");
+            let img = atomic_image_ids[shape_idx].expect("atomic storage image");
+            image_atomic_helper(
+                writer,
+                func.function,
+                func.function_type,
+                u32_type,
+                u32_type,
+                coord_type,
+                bool_type,
+                img.element,
+                img.texel_ptr,
+                img.variable,
+                func.slot_param,
+                func.element_id,
+                zero,
+                zero,
+                u32_constants[&SCOPE_DEVICE],
+                u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                spirv_op,
+                func.compare_exchange,
+            );
+        }
+        for (&(shape_idx, spirv_op), &func) in atomic64_fns {
+            let shape = ImageShape::ALL[shape_idx];
+            let coord_type = storage_coord_type(shape).expect("coord type");
+            let img = atomic64_image_ids[shape_idx].expect("atomic64 storage image");
+            image_atomic_helper(
+                writer,
+                func.function,
+                func.function_type,
+                u32_type,
+                u64_type,
+                coord_type,
+                bool_type,
+                img.element,
+                img.texel_ptr,
+                img.variable,
+                func.slot_param,
+                func.element_id,
+                zero,
+                u64_constants[&0],
+                u32_constants[&SCOPE_DEVICE],
+                u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                spirv_op,
+                func.compare_exchange,
+            );
+        }
+        if let Some(helper) = cube_resinfo_helper {
+            self.emit_cube_resinfo_helper(writer, helper)?;
+        }
+        for (i, helper_opt) in noncube_resinfo_helpers.iter().enumerate() {
+            if let Some(helper) = *helper_opt {
+                self.emit_noncube_resinfo_helper(writer, ImageShape::ALL[i], helper)?;
+            }
+        }
+        for (i, helper_opt) in load_helpers.iter().enumerate() {
+            if let Some(helper) = *helper_opt {
+                self.emit_load_helper(writer, ImageShape::ALL[i], helper)?;
+            }
+        }
+        for (i, helper_opt) in load_mip_helpers.iter().enumerate() {
+            if let Some(helper) = *helper_opt {
+                self.emit_load_mip_helper(writer, ImageShape::ALL[i], helper)?;
+            }
+        }
+        for (&site, &sample) in image_samples {
+            self.emit_noncube_sample_helper(writer, site, sample)?;
+        }
+        for site in cube_sample_sites.values() {
+            self.emit_cube_sample_helper(writer, *site)?;
+        }
+        if let (Some(function), Some(ty)) = (graphics.demote_helper, demote_helper_type) {
+            emit_demote_helper(writer, function, ty, void, bool_type);
+        }
+        if let (Some(var), Some(elem_ptr), Some(function), Some(ty)) = (
+            rodata_var,
+            rodata_elem_ptr,
+            self.rodata_load,
+            rodata_load_type,
+        ) {
+            let span = self.pc_rel.rodata_span().expect("rodata span");
+            super::pc_rel::rodata_load_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                u64_type,
+                bool_type,
+                elem_ptr,
+                var,
+                zero,
+                u64_constants[&u64::from(span.0)],
+                u64_constants[&2],
+            );
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,2 @@
+# Trace fixtures are canonical JSONL: one record per line, ended by LF.
+*.jsonl text eol=lf

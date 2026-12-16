@@ -1,0 +1,1315 @@
+//! Static `tbuffer_{load,store}_format_*`, runtime-format
+//! `buffer_{load,store}_format_*`, and `d16` format conversions (RFC 0012).
+//!
+//! The conversion helper has two functions in the module, `decode` and
+//! `encode`, whose format row (class, field width, bit offset and dword) is
+//! `u32` arguments. Static `tbuffer_*` passes constants and preserves TV1's
+//! exact emission when no packed float code is used; runtime-format
+//! `buffer_*_format_*` loads its row from the module's 128-entry `Private`
+//! constant table, applies `DST_SEL`, separates unbound resources (`FORMAT == 0`,
+//! invalid code, or `TYPE != 0`) from out-of-range accesses (Table 35), and
+//! uses §8.1.5 `ADD_TID_ENABLE` and swizzled addressing.
+use super::super::typed_buffer::{
+    FormatClass, FormatRow, TypedOp, format_row, is_runtime_format, parse_typed_buffer,
+    value_has_bit23_zero,
+};
+use super::*;
+
+const OP_CONVERT_F_TO_U: u32 = 109;
+const OP_CONVERT_F_TO_S: u32 = 110;
+const OP_CONVERT_S_TO_F: u32 = 111;
+const OP_CONVERT_U_TO_F: u32 = 112;
+const OP_F_NEGATE: u32 = 127;
+const OP_FDIV: u32 = 136;
+/// GLSL.std.450 `RoundEven`, `FMin`, `UMin`, `SMin`, `FMax`, `UMax`, `SMax`.
+const GLSL_ROUND_EVEN: u32 = 2;
+const GLSL_FMIN: u32 = 37;
+const GLSL_UMIN: u32 = 38;
+const GLSL_SMIN: u32 = 39;
+const GLSL_FMAX: u32 = 40;
+const GLSL_UMAX: u32 = 41;
+const GLSL_SMAX: u32 = 42;
+
+/// The ids of a module's two conversion functions and their types.
+#[derive(Clone, Copy)]
+pub(super) struct TypedFns {
+    decode: u32,
+    decode_type: u32,
+    encode: u32,
+    encode_type: u32,
+}
+
+impl TypedFns {
+    /// Reserve the ids and write the two function types.
+    pub(super) fn reserve(writer: &mut Writer, u32_type: u32) -> Self {
+        // decode(dword 0..3, class, bits, shift, dword index) -> u32
+        let decode_type = writer.id();
+        let mut operands = vec![decode_type, u32_type];
+        operands.extend([u32_type; 8]);
+        writer.op(OP_TYPE_FUNCTION, &operands);
+        // encode(source, class, bits) -> u32
+        let encode_type = writer.id();
+        let operands = [encode_type, u32_type, u32_type, u32_type, u32_type];
+        writer.op(OP_TYPE_FUNCTION, &operands);
+        TypedFns {
+            decode: writer.id(),
+            decode_type,
+            encode: writer.id(),
+            encode_type,
+        }
+    }
+}
+
+fn is_identity_store_dst_sel(word3: u32, comps: u8) -> bool {
+    for i in 0..4u8 {
+        let sel = (word3 >> (3 * u32::from(i))) & 7;
+        let id_code = 4 + u32::from(i);
+        if i < comps {
+            if sel != id_code {
+                return false;
+            }
+        } else if sel != 0 && sel != 1 && sel != id_code {
+            return false;
+        }
+    }
+    true
+}
+
+impl StageEmit<'_> {
+    fn k(&self, bits: u32, at: usize) -> Result<u32, ShaderError> {
+        self.constant(Ty::U32, bits, at)
+    }
+
+    fn kf(&self, value: f32, at: usize) -> Result<u32, ShaderError> {
+        self.constant(Ty::F32, value.to_bits(), at)
+    }
+
+    /// A conversion between `u32`, `i32` (as `u32` bits) and `f32`.
+    fn convert(&self, writer: &mut Writer, op: u32, from: u32) -> u32 {
+        let id = writer.id();
+        let ty = if op == OP_CONVERT_F_TO_U || op == OP_CONVERT_F_TO_S {
+            self.u32_type
+        } else {
+            self.f32_type
+        };
+        writer.op(op, &[ty, id, from]);
+        id
+    }
+
+    fn bitcast(&self, writer: &mut Writer, ty: u32, from: u32) -> u32 {
+        let id = writer.id();
+        writer.op(OP_BITCAST, &[ty, id, from]);
+        id
+    }
+
+    pub(super) fn logical_or(&self, writer: &mut Writer, a: u32, b: u32) -> u32 {
+        let id = writer.id();
+        writer.op(OP_LOGICAL_OR, &[self.bool_type, id, a, b]);
+        id
+    }
+
+    /// Select among the seven class results by `class`.
+    fn by_class(
+        &self,
+        writer: &mut Writer,
+        class: u32,
+        arms: &[u32; 7],
+        at: usize,
+    ) -> Result<u32, ShaderError> {
+        let mut result = arms[6];
+        for code in (0..6u32).rev() {
+            let is = self.compare(writer, OP_I_EQUAL, class, self.k(code, at)?);
+            result = self.select(writer, self.u32_type, is, arms[code as usize], result);
+        }
+        Ok(result)
+    }
+
+    /// `(1 << bits) - 1`, all ones for a 32-bit field (a shift by 32 is not
+    /// defined, so the shift is clamped and the 32-bit case selected).
+    fn field_mask(&self, writer: &mut Writer, bits: u32, at: usize) -> Result<u32, ShaderError> {
+        let full = self.compare(writer, OP_I_EQUAL, bits, self.k(32, at)?);
+        let clamped = self.glsl(writer, self.u32_type, GLSL_UMIN, &[bits, self.k(31, at)?]);
+        let bit = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, self.one, clamped);
+        let low = self.binary(writer, OP_I_SUB, bit, self.one);
+        Ok(self.select(writer, self.u32_type, full, self.k(u32::MAX, at)?, low))
+    }
+
+    /// `(1 << (bits - 1)) - 1`: the largest signed value of a `bits` field.
+    fn signed_top(&self, writer: &mut Writer, bits: u32) -> u32 {
+        let below = self.binary(writer, OP_I_SUB, bits, self.one);
+        let bit = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, self.one, below);
+        self.binary(writer, OP_I_SUB, bit, self.one)
+    }
+
+    /// Define `decode` and `encode`.
+    pub(super) fn typed_helpers(
+        &self,
+        writer: &mut Writer,
+        fns: TypedFns,
+        packed_float: bool,
+    ) -> Result<(), ShaderError> {
+        self.typed_decode(writer, fns.decode, fns.decode_type, packed_float)?;
+        self.typed_encode(writer, fns.encode, fns.encode_type, packed_float)
+    }
+
+    /// Unsigned 11-bit (`e5m6`) or 10-bit (`e5m5`) float to `f32` bits
+    /// (RFC 0012 §6.1): denormals preserved, `exp == 31 && m == 0` -> `+inf`,
+    /// `exp == 31 && m != 0` -> canonical qNaN `0x7FC0_0000`.
+    fn small_float_to_f32(
+        &self,
+        writer: &mut Writer,
+        raw: u32,
+        bits: u32,
+        at: usize,
+    ) -> Result<u32, ShaderError> {
+        let u = self.u32_type;
+        let is_f11 = self.compare(writer, OP_I_EQUAL, bits, self.k(11, at)?);
+        let m_bits = self.select(writer, u, is_f11, self.k(6, at)?, self.k(5, at)?);
+        let mant_shift = self.select(writer, u, is_f11, self.k(17, at)?, self.k(18, at)?);
+        let m_mask = self.select(writer, u, is_f11, self.k(0x3F, at)?, self.k(0x1F, at)?);
+        let mant = self.binary(writer, OP_BITWISE_AND, raw, m_mask);
+        let exp_raw = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, raw, m_bits);
+        let exp = self.binary(writer, OP_BITWISE_AND, exp_raw, self.k(0x1F, at)?);
+
+        let exp_biased = self.binary(writer, OP_IADD, exp, self.k(112, at)?);
+        let exp_field = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, exp_biased, self.k(23, at)?);
+        let mant_field = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, mant, mant_shift);
+        let normal = self.binary(writer, OP_BITWISE_OR, exp_field, mant_field);
+
+        let as_float = self.convert(writer, OP_CONVERT_U_TO_F, mant);
+        let scale11 = self.constant(Ty::F32, 0x3580_0000, at)?;
+        let scale10 = self.constant(Ty::F32, 0x3600_0000, at)?;
+        let scale = self.select(writer, self.f32_type, is_f11, scale11, scale10);
+        let sub_f = writer.id();
+        writer.op(OP_FMUL, &[self.f32_type, sub_f, as_float, scale]);
+        let subnormal = self.bitcast(writer, u, sub_f);
+
+        let zero_m = self.compare(writer, OP_I_EQUAL, mant, self.zero);
+        let special = self.select(
+            writer,
+            u,
+            zero_m,
+            self.k(0x7F80_0000, at)?,
+            self.k(0x7FC0_0000, at)?,
+        );
+        let zero_e = self.compare(writer, OP_I_EQUAL, exp, self.zero);
+        let max_e = self.compare(writer, OP_I_EQUAL, exp, self.k(0x1F, at)?);
+        let non_sub = self.select(writer, u, max_e, special, normal);
+        Ok(self.select(writer, u, zero_e, subnormal, non_sub))
+    }
+
+    /// `f32` bits to unsigned 11-bit (`e5m6`) or 10-bit (`e5m5`) float,
+    /// rounding toward zero (RFC 0012 §6.2): negatives clamp to 0, finite
+    /// overflow clamps to `0x7BF`/`0x3DF`, `+inf` -> `0x7C0`/`0x3E0`, NaN ->
+    /// `0x7E0`/`0x3F0`.
+    fn f32_to_small_float_truncated(
+        &self,
+        writer: &mut Writer,
+        source: u32,
+        bits: u32,
+        at: usize,
+    ) -> Result<u32, ShaderError> {
+        let u = self.u32_type;
+        let is_f11 = self.compare(writer, OP_I_EQUAL, bits, self.k(11, at)?);
+        let abs = self.binary(writer, OP_BITWISE_AND, source, self.k(0x7FFF_FFFF, at)?);
+        let sign = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, source, self.k(31, at)?);
+        let neg = self.compare(writer, OP_I_NOT_EQUAL, sign, self.zero);
+        let inf_bits = self.k(0x7F80_0000, at)?;
+        let nan = self.compare(writer, OP_U_GREATER_THAN, abs, inf_bits);
+        let inf = self.compare(writer, OP_I_EQUAL, abs, inf_bits);
+        let big = self.compare(
+            writer,
+            OP_U_GREATER_THAN_EQUAL,
+            abs,
+            self.k(0x4780_0000, at)?,
+        );
+        let is_normal = self.compare(
+            writer,
+            OP_U_GREATER_THAN_EQUAL,
+            abs,
+            self.k(0x3880_0000, at)?,
+        );
+
+        let trunc_shift = self.select(writer, u, is_f11, self.k(17, at)?, self.k(18, at)?);
+        let rebased = self.binary(writer, OP_I_SUB, abs, self.k(0x3800_0000, at)?);
+        let normal = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, rebased, trunc_shift);
+
+        let exp = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, abs, self.k(23, at)?);
+        let frac = self.binary(writer, OP_BITWISE_AND, abs, self.k(0x7F_FFFF, at)?);
+        let mant = self.binary(writer, OP_BITWISE_OR, frac, self.k(0x80_0000, at)?);
+        let bias_base = self.select(writer, u, is_f11, self.k(130, at)?, self.k(131, at)?);
+        let raw_shift = self.binary(writer, OP_I_SUB, bias_base, exp);
+        let shift = self.glsl(writer, u, GLSL_UMIN, &[raw_shift, self.k(31, at)?]);
+        let subnormal = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, mant, shift);
+
+        let max_finite = self.select(writer, u, is_f11, self.k(0x7BF, at)?, self.k(0x3DF, at)?);
+        let inf_val = self.select(writer, u, is_f11, self.k(0x7C0, at)?, self.k(0x3E0, at)?);
+        let nan_val = self.select(writer, u, is_f11, self.k(0x7E0, at)?, self.k(0x3F0, at)?);
+
+        let finite_mag = self.select(writer, u, is_normal, normal, subnormal);
+        let clamped = self.select(writer, u, big, max_finite, finite_mag);
+        let fin_or_inf = self.select(writer, u, inf, inf_val, clamped);
+        let non_nan = self.select(writer, u, neg, self.zero, fin_or_inf);
+        Ok(self.select(writer, u, nan, nan_val, non_nan))
+    }
+
+    /// `u32 decode(u32 d0, d1, d2, d3, class, bits, shift, dword)`: the VGPR
+    /// bits of the field at bit `shift` of dword `dword` of the texel
+    /// (RFC 0012 section 6.1).
+    fn typed_decode(
+        &self,
+        writer: &mut Writer,
+        function: u32,
+        ty: u32,
+        packed_float: bool,
+    ) -> Result<(), ShaderError> {
+        writer.op(OP_FUNCTION, &[self.u32_type, function, 0, ty]);
+        let mut params = [0u32; 8];
+        for param in &mut params {
+            *param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, *param]);
+        }
+        let [d0, d1, d2, d3, class, bits, shift, dword] = params;
+        let entry = writer.id();
+        writer.op(OP_LABEL, &[entry]);
+        let at = 0;
+        let u = self.u32_type;
+        let is = |writer: &mut Writer, index: u32| -> Result<u32, ShaderError> {
+            Ok(self.compare(writer, OP_I_EQUAL, dword, self.k(index, at)?))
+        };
+        let (is0, is1, is2) = (is(writer, 0)?, is(writer, 1)?, is(writer, 2)?);
+        let upper = self.select(writer, u, is2, d2, d3);
+        let middle = self.select(writer, u, is1, d1, upper);
+        let raw = self.select(writer, u, is0, d0, middle);
+        let full = self.compare(writer, OP_I_EQUAL, bits, self.k(32, at)?);
+        let mask = self.field_mask(writer, bits, at)?;
+        let moved = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, raw, shift);
+        let unsigned = self.binary(writer, OP_BITWISE_AND, moved, mask);
+        // The field's top bit moves to bit 31 and is shifted back with its
+        // sign: `32 - shift - bits` and `32 - bits` are both in 0..=31.
+        let room = self.binary(writer, OP_I_SUB, self.k(32, at)?, shift);
+        let up = self.binary(writer, OP_I_SUB, room, bits);
+        let raised = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, raw, up);
+        let down = self.binary(writer, OP_I_SUB, self.k(32, at)?, bits);
+        let signed = self.binary(writer, OP_SHIFT_RIGHT_ARITHMETIC, raised, down);
+        let as_float = self.convert(writer, OP_CONVERT_U_TO_F, unsigned);
+        let as_signed = self.convert(writer, OP_CONVERT_S_TO_F, signed);
+        // UNORM: the field over its maximum, one correctly rounded quotient.
+        let maximum = self.convert(writer, OP_CONVERT_U_TO_F, mask);
+        let quotient = writer.id();
+        writer.op(OP_FDIV, &[self.f32_type, quotient, as_float, maximum]);
+        let unorm = self.bitcast(writer, u, quotient);
+        // SNORM: over `2^(bits-1) - 1`, and the two most negative values
+        // both read -1.
+        let top = self.signed_top(writer, bits);
+        let top_float = self.convert(writer, OP_CONVERT_U_TO_F, top);
+        let signed_quotient = writer.id();
+        let operands = [self.f32_type, signed_quotient, as_signed, top_float];
+        writer.op(OP_FDIV, &operands);
+        let floor = self.kf(-1.0, at)?;
+        let clamped = self.glsl(writer, self.f32_type, GLSL_FMAX, &[signed_quotient, floor]);
+        let snorm = self.bitcast(writer, u, clamped);
+        let uscaled = self.bitcast(writer, u, as_float);
+        let sscaled = self.bitcast(writer, u, as_signed);
+        let half = self.half_to_f32(writer, unsigned, false, at)?;
+        let half = self.bitcast(writer, u, half);
+        let float = if packed_float {
+            let is_16 = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
+            let small = self.small_float_to_f32(writer, unsigned, bits, at)?;
+            let sub32 = self.select(writer, u, is_16, half, small);
+            self.select(writer, u, full, unsigned, sub32)
+        } else {
+            self.select(writer, u, full, unsigned, half)
+        };
+        let arms = [unorm, snorm, uscaled, sscaled, unsigned, signed, float];
+        let result = self.by_class(writer, class, &arms, at)?;
+        writer.op(OP_RETURN_VALUE, &[result]);
+        writer.op(OP_FUNCTION_END, &[]);
+        Ok(())
+    }
+
+    /// `u32 encode(u32 source, class, bits)`: the field one component's VGPR
+    /// bits store as, masked to `bits` (RFC 0012 section 6.2).
+    fn typed_encode(
+        &self,
+        writer: &mut Writer,
+        function: u32,
+        ty: u32,
+        packed_float: bool,
+    ) -> Result<(), ShaderError> {
+        writer.op(OP_FUNCTION, &[self.u32_type, function, 0, ty]);
+        let mut params = [0u32; 3];
+        for param in &mut params {
+            *param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, *param]);
+        }
+        let [source, class, bits] = params;
+        let entry = writer.id();
+        writer.op(OP_LABEL, &[entry]);
+        let at = 0;
+        let u = self.u32_type;
+        let full = self.compare(writer, OP_I_EQUAL, bits, self.k(32, at)?);
+        let mask = self.field_mask(writer, bits, at)?;
+        let top = self.signed_top(writer, bits);
+        // A NaN is tested on its bits: a driver may assume no NaNs in a float
+        // compare, and the sign decides UNORM's and SNORM's other arm.
+        let abs = self.binary(writer, OP_BITWISE_AND, source, self.k(0x7FFF_FFFF, at)?);
+        let nan = self.compare(writer, OP_U_GREATER_THAN, abs, self.k(0x7F80_0000, at)?);
+        let sign = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, source, self.k(31, at)?);
+        let negative = self.compare(writer, OP_I_NOT_EQUAL, sign, self.zero);
+        // UINT and SINT clamp rather than truncate.
+        let clamped = self.glsl(writer, u, GLSL_UMIN, &[source, mask]);
+        let uint = self.select(writer, u, full, source, clamped);
+        let high = self.glsl(writer, u, GLSL_SMIN, &[source, top]);
+        let below = writer.id();
+        writer.op(OP_NOT, &[u, below, top]);
+        let low = self.glsl(writer, u, GLSL_SMAX, &[high, below]);
+        let sint = self.binary(writer, OP_BITWISE_AND, low, mask);
+        // UNORM drops a NaN and a negative; SNORM drops a NaN and negates.
+        let magnitude = self.normalised_magnitude(writer, source, mask, at)?;
+        let drop = self.compare(writer, OP_LOGICAL_OR, nan, negative);
+        let unorm = self.select(writer, u, drop, self.zero, magnitude);
+        let magnitude = self.normalised_magnitude(writer, source, top, at)?;
+        let negated = self.binary(writer, OP_I_SUB, self.zero, magnitude);
+        let signed_value = self.select(writer, u, negative, negated, magnitude);
+        let signed_value = self.select(writer, u, nan, self.zero, signed_value);
+        let snorm = self.binary(writer, OP_BITWISE_AND, signed_value, mask);
+        // SCALED: NaN to 0, clamp to the field, round half to even.
+        let value = self.bitcast(writer, self.f32_type, source);
+        let zero_float = self.kf(0.0, at)?;
+        let clean = self.select(writer, self.f32_type, nan, zero_float, value);
+        let float_type = self.f32_type;
+        let ceiling = self.convert(writer, OP_CONVERT_U_TO_F, mask);
+        let above = self.glsl(writer, float_type, GLSL_FMAX, &[clean, zero_float]);
+        let bounded = self.glsl(writer, float_type, GLSL_FMIN, &[above, ceiling]);
+        let rounded = self.glsl(writer, float_type, GLSL_ROUND_EVEN, &[bounded]);
+        let uscaled = self.convert(writer, OP_CONVERT_F_TO_U, rounded);
+        let uscaled = self.binary(writer, OP_BITWISE_AND, uscaled, mask);
+        let top_float = self.convert(writer, OP_CONVERT_U_TO_F, top);
+        let negated_top = writer.id();
+        writer.op(OP_F_NEGATE, &[float_type, negated_top, top_float]);
+        // The most negative value is one below `-top`.
+        let bottom = writer.id();
+        let one_float = self.kf(1.0, at)?;
+        writer.op(OP_FSUB, &[float_type, bottom, negated_top, one_float]);
+        let above = self.glsl(writer, float_type, GLSL_FMAX, &[clean, bottom]);
+        let bounded = self.glsl(writer, float_type, GLSL_FMIN, &[above, top_float]);
+        let rounded = self.glsl(writer, float_type, GLSL_ROUND_EVEN, &[bounded]);
+        let sscaled = self.convert(writer, OP_CONVERT_F_TO_S, rounded);
+        let sscaled = self.binary(writer, OP_BITWISE_AND, sscaled, mask);
+        let half = self.f32_to_f16_truncated(writer, source, at)?;
+        let float = if packed_float {
+            let is_16 = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
+            let small = self.f32_to_small_float_truncated(writer, source, bits, at)?;
+            let sub32 = self.select(writer, u, is_16, half, small);
+            self.select(writer, u, full, source, sub32)
+        } else {
+            self.select(writer, u, full, source, half)
+        };
+        let arms = [unorm, snorm, uscaled, sscaled, uint, sint, float];
+        let result = self.by_class(writer, class, &arms, at)?;
+        writer.op(OP_RETURN_VALUE, &[result]);
+        writer.op(OP_FUNCTION_END, &[]);
+        Ok(())
+    }
+
+    /// Pack/insert `d16` 16-bit half values (`halves[0..op.comps]`) into
+    /// destination VGPRs and finish each write through `finish_vector`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_d16_load_outputs(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+        op: TypedOp,
+        data_reg: u8,
+        halves: &[u32],
+        at: usize,
+    ) -> Result<(), ShaderError> {
+        let mut out_words = Vec::with_capacity(op.vgprs());
+        match (op.comps, op.d16_hi) {
+            (1, hi) => {
+                let (_, value) = inst.writes[0];
+                let old = self.old_dst_for_half(writer, defined, inst, data_reg, value, hi)?;
+                out_words.push(self.insert_half(writer, old, halves[0], hi, at)?);
+            }
+            (2, _) => {
+                out_words.push(self.pack(writer, halves[0], halves[1], at)?);
+            }
+            (3, _) => {
+                out_words.push(self.pack(writer, halves[0], halves[1], at)?);
+                let (_, value) = inst.writes[1];
+                let old =
+                    self.old_dst_for_half(writer, defined, inst, data_reg + 1, value, false)?;
+                out_words.push(self.insert_half(writer, old, halves[2], false, at)?);
+            }
+            _ => {
+                out_words.push(self.pack(writer, halves[0], halves[1], at)?);
+                out_words.push(self.pack(writer, halves[2], halves[3], at)?);
+            }
+        }
+        for (i, word) in out_words.into_iter().enumerate() {
+            let (_, value) = inst.writes[i];
+            if !self.uses_exec {
+                let dst = self.slot(value, at)?;
+                writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, word]);
+            }
+            self.finish_vector(writer, defined, inst, value, word, Ty::U32)?;
+        }
+        Ok(())
+    }
+
+    /// The access of one static `tbuffer_*` instruction, after `mubuf_inst` has
+    /// checked its address: `address` is the first texel byte and `allowed`
+    /// the whole-access and EXEC guard.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tbuffer_access(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+        op: TypedOp,
+        row: FormatRow,
+        address: u32,
+        allowed: u32,
+        data: Option<&Operand>,
+        at: usize,
+    ) -> Result<(), ShaderError> {
+        let fns = self.typed_fns.ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "typed buffer helper",
+        })?;
+        let bytes = row.texel_bytes();
+        let four64 = *self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "buffer access size",
+        })?;
+        let class = self.k(row.class.code(), at)?;
+        if !op.store {
+            let mut raw = Vec::new();
+            if bytes < 4 {
+                let function = self.phys_subword_loads[if bytes == 1 { 0 } else { 2 }].ok_or(
+                    ShaderError::Unsupported {
+                        offset: at,
+                        what: "subword load helper",
+                    },
+                )?;
+                let (word, byte) = self.split_phys_byte_address(writer, address, at)?;
+                let id = writer.id();
+                let call = [self.u32_type, id, function, word, byte, allowed];
+                writer.op(OP_FUNCTION_CALL, &call);
+                raw.push(id);
+            } else {
+                let function = self.guarded_load.ok_or(ShaderError::Unsupported {
+                    offset: at,
+                    what: "buffer load helper",
+                })?;
+                let mut address = address;
+                for i in 0..bytes / 4 {
+                    let id = writer.id();
+                    let call = [self.u32_type, id, function, address, allowed];
+                    writer.op(OP_FUNCTION_CALL, &call);
+                    raw.push(id);
+                    if i + 1 < bytes / 4 {
+                        let next = writer.id();
+                        writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                        address = next;
+                    }
+                }
+            }
+            raw.resize(4, self.zero);
+            if !op.d16 {
+                for index in 0..op.comps {
+                    let bits_id = if index < row.comps {
+                        let bits = self.k(u32::from(row.comp_bits(index)), at)?;
+                        let (dword, shift) = row.field(index);
+                        let id = writer.id();
+                        let call = [
+                            self.u32_type,
+                            id,
+                            fns.decode,
+                            raw[0],
+                            raw[1],
+                            raw[2],
+                            raw[3],
+                            class,
+                            bits,
+                            self.k(shift, at)?,
+                            self.k(dword as u32, at)?,
+                        ];
+                        writer.op(OP_FUNCTION_CALL, &call);
+                        id
+                    } else {
+                        self.zero
+                    };
+                    let (_, value) = inst.writes[usize::from(index)];
+                    if !self.uses_exec {
+                        let dst = self.slot(value, at)?;
+                        writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, bits_id]);
+                    }
+                    self.finish_vector(writer, defined, inst, value, bits_id, Ty::U32)?;
+                }
+                return Ok(());
+            }
+            let mut decoded = Vec::with_capacity(usize::from(op.comps));
+            for index in 0..op.comps {
+                let bits_id = if index < row.comps {
+                    let bits = self.k(u32::from(row.comp_bits(index)), at)?;
+                    let (dword, shift) = row.field(index);
+                    let id = writer.id();
+                    let call = [
+                        self.u32_type,
+                        id,
+                        fns.decode,
+                        raw[0],
+                        raw[1],
+                        raw[2],
+                        raw[3],
+                        class,
+                        bits,
+                        self.k(shift, at)?,
+                        self.k(dword as u32, at)?,
+                    ];
+                    writer.op(OP_FUNCTION_CALL, &call);
+                    id
+                } else {
+                    self.zero
+                };
+                decoded.push(bits_id);
+            }
+            let Some(Operand::Vector { reg: data_reg, .. }) = data else {
+                return Err(ShaderError::Unsupported {
+                    offset: at,
+                    what: "load destination",
+                });
+            };
+            let is_int = matches!(row.class, FormatClass::Uint | FormatClass::Sint);
+            let is_sint = row.class == FormatClass::Sint;
+            let mut halves = Vec::with_capacity(usize::from(op.comps));
+            for bits_id in decoded {
+                let half = if is_int {
+                    self.saturate16(writer, bits_id, is_sint, at)?
+                } else {
+                    self.f32_to_f16_truncated(writer, bits_id, at)?
+                };
+                halves.push(half);
+            }
+            return self.write_d16_load_outputs(writer, defined, inst, op, *data_reg, &halves, at);
+        }
+        let Some(Operand::Vector { reg, .. }) = data else {
+            return Err(ShaderError::Unsupported {
+                offset: at,
+                what: "store data",
+            });
+        };
+        let mut dwords = vec![self.zero; bytes.div_ceil(4) as usize];
+        for index in 0..row.comps.min(op.comps) {
+            let bits = self.k(u32::from(row.comp_bits(index)), at)?;
+            let source = if !op.d16 {
+                self.read_vdata_u32(writer, defined, inst, reg + index, false, "store value", at)?
+            } else {
+                let vreg = reg + index / 2;
+                let high = op.d16_hi || (index % 2 == 1);
+                let raw =
+                    self.read_vdata_u32(writer, defined, inst, vreg, false, "store value", at)?;
+                let h = self.shift_half(writer, raw, high, at)?;
+                match row.class {
+                    FormatClass::Uint => self.mask16(writer, h, at)?,
+                    FormatClass::Sint => self.extend16(writer, h, true, at)?,
+                    _ => {
+                        let f = self.half_to_f32(writer, h, false, at)?;
+                        self.bitcast(writer, self.u32_type, f)
+                    }
+                }
+            };
+            let field = writer.id();
+            let call = [self.u32_type, field, fns.encode, source, class, bits];
+            writer.op(OP_FUNCTION_CALL, &call);
+            let (dword, shift) = row.field(index);
+            let placed = if shift > 0 {
+                self.binary(writer, OP_SHIFT_LEFT_LOGICAL, field, self.k(shift, at)?)
+            } else {
+                field
+            };
+            dwords[dword] = if dwords[dword] == self.zero {
+                placed
+            } else {
+                self.binary(writer, OP_BITWISE_OR, dwords[dword], placed)
+            };
+        }
+        if bytes < 4 {
+            let function = self.phys_subword_stores[usize::from(bytes == 2)].ok_or(
+                ShaderError::Unsupported {
+                    offset: at,
+                    what: "subword store helper",
+                },
+            )?;
+            let (word, byte) = self.split_phys_byte_address(writer, address, at)?;
+            let out = writer.id();
+            let call = [
+                self.void_type,
+                out,
+                function,
+                word,
+                byte,
+                dwords[0],
+                allowed,
+            ];
+            writer.op(OP_FUNCTION_CALL, &call);
+            return Ok(());
+        }
+        let function = self.guarded_store.ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "buffer store helper",
+        })?;
+        let mut address = address;
+        for (i, dword) in dwords.iter().enumerate() {
+            let out = writer.id();
+            let call = [self.void_type, out, function, address, *dword, allowed];
+            writer.op(OP_FUNCTION_CALL, &call);
+            if i + 1 < dwords.len() {
+                let next = writer.id();
+                writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                address = next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runtime-format `buffer_{load,store}_format_*` (including `d16` and
+    /// `d16_hi_x`): format, `DST_SEL`, `ADD_TID_ENABLE`, swizzle and `TYPE`
+    /// are decoded from the V# at run time.
+    pub(super) fn runtime_buffer_format_inst(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let name = inst.name();
+        let op = parse_typed_buffer(name)
+            .filter(|op| op.runtime)
+            .ok_or(ShaderError::Unsupported { offset, what: name })?;
+        debug_assert!(is_runtime_format(inst));
+        let Fields::Buffer {
+            data,
+            addr,
+            rsrc,
+            soffset,
+            offset: immediate,
+            offen,
+            idxen,
+            lds,
+            tfe,
+            cache,
+            ..
+        } = &inst.fields
+        else {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        };
+        if *lds {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer lds",
+            });
+        }
+        if *tfe {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer tfe",
+            });
+        }
+        if cache.slc {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer slc",
+            });
+        }
+        let soffset_slot = self.buffer_soffset_slot(
+            writer,
+            defined,
+            inst,
+            soffset,
+            "buffer soffset",
+            "buffer soffset is not defined",
+            offset,
+        )?;
+        let Operand::Scalar { code: rsrc, .. } = rsrc else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer descriptor",
+            });
+        };
+        let expected_writes = if op.store { 0 } else { op.vgprs() };
+        if inst.writes.len() != expected_writes {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer write count",
+            });
+        }
+        let Operand::Vector { reg: addr_reg, .. } = *addr else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer address",
+            });
+        };
+
+        let size = self.read_scalar_u32(
+            defined,
+            inst,
+            *rsrc + 2,
+            offset,
+            "buffer size",
+            "buffer size is not defined",
+        )?;
+        let word3 = self.read_scalar_u32(
+            defined,
+            inst,
+            *rsrc + 3,
+            offset,
+            "buffer descriptor",
+            "buffer descriptor is not defined",
+        )?;
+        let w3_val = inst.read(Reg::S(*rsrc + 3));
+        let const_w3 = w3_val.and_then(|val| self.const_u32.get(&val).copied());
+        let is_compute_or_mesh = matches!(self.stage, Stage::Compute | Stage::Mesh);
+        if !is_compute_or_mesh && const_w3.is_some_and(|w3| (w3 >> 23) & 1 != 0) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer add_tid in graphics stage",
+            });
+        }
+        if op.store
+            && let Some(const_w3) = const_w3
+            && let Some(row) = format_row(((const_w3 >> 12) & 0x7F) as u8)
+            && !is_identity_store_dst_sel(const_w3, row.comps.min(op.comps))
+        {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer store dst_sel",
+            });
+        }
+        let add_tid_zero =
+            w3_val.is_some_and(|val| value_has_bit23_zero(self.program, self.const_u32, val));
+        let use_add_tid = is_compute_or_mesh && !add_tid_zero;
+
+        let fns = self.typed_fns.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "typed buffer helper",
+        })?;
+        let table = self.format_table.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "runtime format table",
+        })?;
+        let table_elem_ptr = self.format_table_elem_ptr.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "runtime format table",
+        })?;
+        let uvec4_type = self.uvec4_type.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "runtime format table",
+        })?;
+
+        let u = self.u32_type;
+        let fmt_shifted = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(12, offset)?);
+        let fmt_code = self.binary(writer, OP_BITWISE_AND, fmt_shifted, self.k(0x7F, offset)?);
+        let row_ptr = writer.id();
+        writer.op(OP_ACCESS_CHAIN, &[table_elem_ptr, row_ptr, table, fmt_code]);
+        let row_vec = writer.id();
+        writer.op(OP_LOAD, &[uvec4_type, row_vec, row_ptr]);
+        let extract = |writer: &mut Writer, comp: u32| -> u32 {
+            let id = writer.id();
+            writer.op(OP_COMPOSITE_EXTRACT, &[u, id, row_vec, comp]);
+            id
+        };
+        let row_x = extract(writer, 0);
+        let row_y = extract(writer, 1);
+        let row_z = extract(writer, 2);
+        let row_w = extract(writer, 3);
+        let byte_field = |writer: &mut Writer, word: u32, idx: u32| -> Result<u32, ShaderError> {
+            let shifted = if idx == 0 {
+                word
+            } else {
+                self.binary(
+                    writer,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    word,
+                    self.k(8 * idx, offset)?,
+                )
+            };
+            Ok(self.binary(writer, OP_BITWISE_AND, shifted, self.k(0xFF, offset)?))
+        };
+
+        let texel_bytes = byte_field(writer, row_x, 0)?;
+        let row_comps = byte_field(writer, row_x, 1)?;
+        let class = byte_field(writer, row_x, 2)?;
+        let mut comp_bits = [0u32; 4];
+        let mut comp_shift = [0u32; 4];
+        let mut comp_dword = [0u32; 4];
+        for i in 0..4u32 {
+            comp_bits[i as usize] = byte_field(writer, row_y, i)?;
+            comp_shift[i as usize] = byte_field(writer, row_z, i)?;
+            comp_dword[i as usize] = byte_field(writer, row_w, i)?;
+        }
+
+        // Unbound check: FORMAT == 0 / invalid format (texel_bytes == 0) or
+        // non-buffer TYPE (word3[31:30] != 0), plus ADD_TID_ENABLE == 1 on
+        // dynamic descriptors in Vertex/Fragment (RFC 0012 §9.4).
+        let has_format = self.compare(writer, OP_I_NOT_EQUAL, texel_bytes, self.zero);
+        let rsrc_type = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(30, offset)?);
+        let is_buffer_type = self.compare(writer, OP_I_EQUAL, rsrc_type, self.zero);
+        let mut bound = self.logical_and(writer, has_format, is_buffer_type);
+        if !is_compute_or_mesh {
+            let add_tid_sh =
+                self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(23, offset)?);
+            let add_tid_bit = self.binary(writer, OP_BITWISE_AND, add_tid_sh, self.one);
+            let no_add_tid = self.compare(writer, OP_I_EQUAL, add_tid_bit, self.zero);
+            bound = self.logical_and(writer, bound, no_add_tid);
+        }
+        let is_subword = self.compare(writer, OP_U_LESS_THAN, texel_bytes, self.k(4, offset)?);
+
+        let (address, base_address, stride, vindex64, in_elem_off64, byte_off64, soffset_full64) =
+            self.runtime_buffer_address(
+                writer,
+                defined,
+                inst,
+                *rsrc,
+                addr_reg,
+                *idxen,
+                *offen,
+                *immediate,
+                word3,
+                is_subword,
+                use_add_tid,
+                soffset_slot,
+                offset,
+            )?;
+        let access64 = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u64_type, access64, texel_bytes]);
+        let in_bounds = self.mubuf_bounds(
+            writer,
+            size,
+            word3,
+            stride,
+            vindex64,
+            in_elem_off64,
+            byte_off64,
+            address,
+            base_address,
+            access64,
+            soffset_full64,
+            offset,
+        )?;
+
+        let exec_guard = if op.store {
+            self.side_effect_guard(writer, defined, inst)?
+        } else {
+            self.memory_guard(writer, defined, inst)?
+        };
+        let valid_access = self.logical_and(writer, bound, in_bounds);
+        let mem_allowed = match exec_guard {
+            Some(guard) => self.logical_and(writer, valid_access, guard),
+            None => valid_access,
+        };
+
+        let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, offset)?);
+        let is_sint = self.compare(writer, OP_I_EQUAL, class, self.k(5, offset)?);
+        let is_int = self.logical_or(writer, is_uint, is_sint);
+
+        if !op.store {
+            let not_subword = writer.id();
+            writer.op(OP_LOGICAL_NOT, &[self.bool_type, not_subword, is_subword]);
+            let sub_allow = self.logical_and(writer, mem_allowed, is_subword);
+            let is_1byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.one);
+            let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, offset)?);
+            let allow_1 = self.logical_and(writer, sub_allow, is_1byte);
+            let allow_2 = self.logical_and(writer, sub_allow, is_2byte);
+
+            let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, offset)?;
+            let sub1_fn = self.phys_subword_loads[0].ok_or(ShaderError::Unsupported {
+                offset,
+                what: "subword load helper",
+            })?;
+            let sub2_fn = self.phys_subword_loads[2].ok_or(ShaderError::Unsupported {
+                offset,
+                what: "subword load helper",
+            })?;
+            let sub1 = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[u, sub1, sub1_fn, word0, byte_in_word, allow_1],
+            );
+            let sub2 = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[u, sub2, sub2_fn, word0, byte_in_word, allow_2],
+            );
+
+            let dw_fn = self.guarded_load.ok_or(ShaderError::Unsupported {
+                offset,
+                what: "buffer load helper",
+            })?;
+            let four64 = *self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
+                offset,
+                what: "buffer access size",
+            })?;
+            let dw_allow = self.logical_and(writer, mem_allowed, not_subword);
+            let mut cur_addr = address;
+            let mut dwords = [0u32; 4];
+            for i in 0..4u32 {
+                let min_bytes = 4 * (i + 1);
+                let allow_dw = if i == 0 {
+                    dw_allow
+                } else {
+                    let has_dw = self.compare(
+                        writer,
+                        OP_U_GREATER_THAN_EQUAL,
+                        texel_bytes,
+                        self.k(min_bytes, offset)?,
+                    );
+                    self.logical_and(writer, dw_allow, has_dw)
+                };
+                let loaded = writer.id();
+                writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, cur_addr, allow_dw]);
+                dwords[i as usize] = loaded;
+                if i < 3 {
+                    let next = writer.id();
+                    writer.op(OP_IADD, &[self.u64_type, next, cur_addr, four64]);
+                    cur_addr = next;
+                }
+            }
+            let sub_raw = self.select(writer, u, is_1byte, sub1, sub2);
+            let raw0 = self.select(writer, u, is_subword, sub_raw, dwords[0]);
+
+            let mut decoded = [0u32; 4];
+            for i in 0..4usize {
+                let dec = writer.id();
+                let call = [
+                    u,
+                    dec,
+                    fns.decode,
+                    raw0,
+                    dwords[1],
+                    dwords[2],
+                    dwords[3],
+                    class,
+                    comp_bits[i],
+                    comp_shift[i],
+                    comp_dword[i],
+                ];
+                writer.op(OP_FUNCTION_CALL, &call);
+                let has_comp =
+                    self.compare(writer, OP_U_LESS_THAN, self.k(i as u32, offset)?, row_comps);
+                let keep = self.logical_and(writer, valid_access, has_comp);
+                decoded[i] = self.select(writer, u, keep, dec, self.zero);
+            }
+
+            let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, offset)?);
+            let mut final_32 = Vec::with_capacity(usize::from(op.comps));
+            for k in 0..u32::from(op.comps) {
+                let ds_shifted = if k == 0 {
+                    word3
+                } else {
+                    self.binary(
+                        writer,
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        word3,
+                        self.k(3 * k, offset)?,
+                    )
+                };
+                let ds = self.binary(writer, OP_BITWISE_AND, ds_shifted, self.k(7, offset)?);
+                let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
+                let is4 = self.compare(writer, OP_I_EQUAL, ds, self.k(4, offset)?);
+                let is5 = self.compare(writer, OP_I_EQUAL, ds, self.k(5, offset)?);
+                let is6 = self.compare(writer, OP_I_EQUAL, ds, self.k(6, offset)?);
+                let is7 = self.compare(writer, OP_I_EQUAL, ds, self.k(7, offset)?);
+                let mut val = self.select(writer, u, is7, decoded[3], self.zero);
+                val = self.select(writer, u, is6, decoded[2], val);
+                val = self.select(writer, u, is5, decoded[1], val);
+                val = self.select(writer, u, is4, decoded[0], val);
+                val = self.select(writer, u, is1, sel_one, val);
+                final_32.push(self.select(writer, u, bound, val, self.zero));
+            }
+
+            if !op.d16 {
+                for (i, bits_id) in final_32.into_iter().enumerate() {
+                    let (_, value) = inst.writes[i];
+                    if !self.uses_exec {
+                        let dst = self.slot(value, offset)?;
+                        writer.op(OP_COPY_OBJECT, &[u, dst, bits_id]);
+                    }
+                    self.finish_vector(writer, defined, inst, value, bits_id, Ty::U32)?;
+                }
+                return Ok(());
+            }
+
+            let Some(Operand::Vector { reg: data_reg, .. }) = data else {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "load destination",
+                });
+            };
+            let mut halves = Vec::with_capacity(usize::from(op.comps));
+            for bits_id in final_32 {
+                let sat_u = self.saturate16(writer, bits_id, false, offset)?;
+                let sat_s = self.saturate16(writer, bits_id, true, offset)?;
+                let int16 = self.select(writer, u, is_sint, sat_s, sat_u);
+                let f16 = self.f32_to_f16_truncated(writer, bits_id, offset)?;
+                let half_raw = self.select(writer, u, is_int, int16, f16);
+                halves.push(self.select(writer, u, bound, half_raw, self.zero));
+            }
+            return self
+                .write_d16_load_outputs(writer, defined, inst, op, *data_reg, &halves, offset);
+        }
+
+        // Store path: apply the 4-channel DST_SEL swizzle dynamically to the
+        // input components before encoding (constant non-identity DST_SEL was
+        // already refused above).
+        let store_allowed = mem_allowed;
+
+        let Some(Operand::Vector { reg, .. }) = data else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "store data",
+            });
+        };
+        let mut in_32 = [self.zero; 4];
+        for i in 0..usize::from(op.comps) {
+            in_32[i] = if !op.d16 {
+                self.read_vdata_u32(
+                    writer,
+                    defined,
+                    inst,
+                    reg + i as u8,
+                    false,
+                    "store value",
+                    offset,
+                )?
+            } else {
+                let vreg = reg + (i as u8) / 2;
+                let high = op.d16_hi || (i % 2 == 1);
+                let raw =
+                    self.read_vdata_u32(writer, defined, inst, vreg, false, "store value", offset)?;
+                let h = self.shift_half(writer, raw, high, offset)?;
+                let u_val = self.mask16(writer, h, offset)?;
+                let s_val = self.extend16(writer, h, true, offset)?;
+                let f = self.half_to_f32(writer, h, false, offset)?;
+                let f_val = self.bitcast(writer, u, f);
+                let int_val = self.select(writer, u, is_sint, s_val, u_val);
+                self.select(writer, u, is_int, int_val, f_val)
+            };
+        }
+        let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, offset)?);
+        let mut dwords = [self.zero; 4];
+        for i in 0..4usize {
+            let ds_shifted = if i == 0 {
+                word3
+            } else {
+                self.binary(
+                    writer,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    word3,
+                    self.k(3 * i as u32, offset)?,
+                )
+            };
+            let ds = self.binary(writer, OP_BITWISE_AND, ds_shifted, self.k(7, offset)?);
+            let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
+            let is4 = self.compare(writer, OP_I_EQUAL, ds, self.k(4, offset)?);
+            let is5 = self.compare(writer, OP_I_EQUAL, ds, self.k(5, offset)?);
+            let is6 = self.compare(writer, OP_I_EQUAL, ds, self.k(6, offset)?);
+            let is7 = self.compare(writer, OP_I_EQUAL, ds, self.k(7, offset)?);
+            let mut source = self.select(writer, u, is7, in_32[3], self.zero);
+            source = self.select(writer, u, is6, in_32[2], source);
+            source = self.select(writer, u, is5, in_32[1], source);
+            source = self.select(writer, u, is4, in_32[0], source);
+            source = self.select(writer, u, is1, sel_one, source);
+            let field = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[u, field, fns.encode, source, class, comp_bits[i]],
+            );
+            let shifted = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, field, comp_shift[i]);
+            let has_comp =
+                self.compare(writer, OP_U_LESS_THAN, self.k(i as u32, offset)?, row_comps);
+            let placed = self.select(writer, u, has_comp, shifted, self.zero);
+            for d in 0..4u32 {
+                let in_dw = self.compare(writer, OP_I_EQUAL, comp_dword[i], self.k(d, offset)?);
+                let contrib = self.select(writer, u, in_dw, placed, self.zero);
+                dwords[d as usize] = if dwords[d as usize] == self.zero {
+                    contrib
+                } else {
+                    self.binary(writer, OP_BITWISE_OR, dwords[d as usize], contrib)
+                };
+            }
+        }
+
+        let not_subword = writer.id();
+        writer.op(OP_LOGICAL_NOT, &[self.bool_type, not_subword, is_subword]);
+        let sub_allow = self.logical_and(writer, store_allowed, is_subword);
+        let is_1byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.one);
+        let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, offset)?);
+        let allow_1 = self.logical_and(writer, sub_allow, is_1byte);
+        let allow_2 = self.logical_and(writer, sub_allow, is_2byte);
+        let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, offset)?;
+        let sub1_fn = self.phys_subword_stores[0].ok_or(ShaderError::Unsupported {
+            offset,
+            what: "subword store helper",
+        })?;
+        let sub2_fn = self.phys_subword_stores[1].ok_or(ShaderError::Unsupported {
+            offset,
+            what: "subword store helper",
+        })?;
+        let out1 = writer.id();
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[
+                self.void_type,
+                out1,
+                sub1_fn,
+                word0,
+                byte_in_word,
+                dwords[0],
+                allow_1,
+            ],
+        );
+        let out2 = writer.id();
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[
+                self.void_type,
+                out2,
+                sub2_fn,
+                word0,
+                byte_in_word,
+                dwords[0],
+                allow_2,
+            ],
+        );
+
+        let dw_fn = self.guarded_store.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer store helper",
+        })?;
+        let four64 = *self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer access size",
+        })?;
+        let dw_allow = self.logical_and(writer, store_allowed, not_subword);
+        let mut cur_addr = address;
+        for (i, &dw) in dwords.iter().enumerate() {
+            let min_bytes = 4 * (i as u32 + 1);
+            let allow_dw = if i == 0 {
+                dw_allow
+            } else {
+                let has_dw = self.compare(
+                    writer,
+                    OP_U_GREATER_THAN_EQUAL,
+                    texel_bytes,
+                    self.k(min_bytes, offset)?,
+                );
+                self.logical_and(writer, dw_allow, has_dw)
+            };
+            let out = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[self.void_type, out, dw_fn, cur_addr, dw, allow_dw],
+            );
+            if i < 3 {
+                let next = writer.id();
+                writer.op(OP_IADD, &[self.u64_type, next, cur_addr, four64]);
+                cur_addr = next;
+            }
+        }
+        Ok(())
+    }
+
+    /// `floor(|x| * top + 0.5)` for a finite `|x| < 1`, and `top` for `|x| >= 1`
+    /// (a NaN lands in that arm and is replaced by the caller), computed on the
+    /// f32's own bits so no float rounding intervenes: `|x| = m * 2^(e - 150)`,
+    /// so the result is `(m * top + 2^(s - 1)) >> s` with `s = 150 - e`.
+    fn normalised_magnitude(
+        &self,
+        writer: &mut Writer,
+        source: u32,
+        top: u32,
+        at: usize,
+    ) -> Result<u32, ShaderError> {
+        let abs = self.binary(writer, OP_BITWISE_AND, source, self.k(0x7FFF_FFFF, at)?);
+        let one_bits = self.k(0x3F80_0000, at)?;
+        let at_least_one = self.compare(writer, OP_U_GREATER_THAN_EQUAL, abs, one_bits);
+        let exponent = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, abs, self.k(23, at)?);
+        let fraction = self.binary(writer, OP_BITWISE_AND, abs, self.k(0x7F_FFFF, at)?);
+        let normal = self.compare(writer, OP_I_NOT_EQUAL, exponent, self.zero);
+        let implicit = self.k(0x80_0000, at)?;
+        let hidden = self.select(writer, self.u32_type, normal, implicit, self.zero);
+        let mantissa = self.binary(writer, OP_BITWISE_OR, fraction, hidden);
+        // A subnormal shares the smallest normal exponent's scale.
+        let scale = self.glsl(writer, self.u32_type, GLSL_UMAX, &[exponent, self.one]);
+        let raw_shift = self.binary(writer, OP_I_SUB, self.k(150, at)?, scale);
+        let limit = self.k(63, at)?;
+        let shift = self.glsl(writer, self.u32_type, GLSL_UMIN, &[raw_shift, limit]);
+        let wide = |writer: &mut Writer, value: u32| {
+            let id = writer.id();
+            writer.op(OP_U_CONVERT, &[self.u64_type, id, value]);
+            id
+        };
+        let mantissa64 = wide(writer, mantissa);
+        let top64 = wide(writer, top);
+        let shift64 = wide(writer, shift);
+        let one64 = *self.u64_constants.get(&1).ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "buffer access size",
+        })?;
+        let u64_type = self.u64_type;
+        let product = writer.id();
+        writer.op(OP_IMUL, &[u64_type, product, mantissa64, top64]);
+        let bit = writer.id();
+        writer.op(OP_SHIFT_LEFT_LOGICAL, &[u64_type, bit, one64, shift64]);
+        let half = writer.id();
+        writer.op(OP_SHIFT_RIGHT_LOGICAL, &[u64_type, half, bit, one64]);
+        let sum = writer.id();
+        writer.op(OP_IADD, &[u64_type, sum, product, half]);
+        let rounded64 = writer.id();
+        writer.op(OP_SHIFT_RIGHT_LOGICAL, &[u64_type, rounded64, sum, shift64]);
+        let rounded = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u32_type, rounded, rounded64]);
+        Ok(self.select(writer, self.u32_type, at_least_one, top, rounded))
+    }
+
+    /// `f32` bits to `f16` bits, rounding toward zero (RFC 0012 section 6.2):
+    /// a finite source above the range stores the largest finite value, an
+    /// infinity stays one, a NaN stores `0x7E00`, and a source too small for
+    /// the smallest subnormal stores a signed zero.
+    fn f32_to_f16_truncated(
+        &self,
+        writer: &mut Writer,
+        source: u32,
+        at: usize,
+    ) -> Result<u32, ShaderError> {
+        let u = self.u32_type;
+        let abs = self.binary(writer, OP_BITWISE_AND, source, self.k(0x7FFF_FFFF, at)?);
+        let high = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, source, self.k(16, at)?);
+        let sign = self.binary(writer, OP_BITWISE_AND, high, self.k(0x8000, at)?);
+        let infinity_bits = self.k(0x7F80_0000, at)?;
+        let nan = self.compare(writer, OP_U_GREATER_THAN, abs, infinity_bits);
+        let infinity = self.compare(writer, OP_I_EQUAL, abs, infinity_bits);
+        let range = self.k(0x4780_0000, at)?;
+        let big = self.compare(writer, OP_U_GREATER_THAN_EQUAL, abs, range);
+        let smallest = self.k(0x3880_0000, at)?;
+        let is_normal = self.compare(writer, OP_U_GREATER_THAN_EQUAL, abs, smallest);
+        let rebased = self.binary(writer, OP_I_SUB, abs, self.k(0x3800_0000, at)?);
+        let normal = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, rebased, self.k(13, at)?);
+        let exponent = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, abs, self.k(23, at)?);
+        let fraction = self.binary(writer, OP_BITWISE_AND, abs, self.k(0x7F_FFFF, at)?);
+        let mantissa = self.binary(writer, OP_BITWISE_OR, fraction, self.k(0x80_0000, at)?);
+        let raw_shift = self.binary(writer, OP_I_SUB, self.k(126, at)?, exponent);
+        let shift = self.glsl(writer, u, GLSL_UMIN, &[raw_shift, self.k(31, at)?]);
+        let subnormal = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, mantissa, shift);
+        let magnitude = self.select(writer, u, is_normal, normal, subnormal);
+        let magnitude = self.select(writer, u, big, self.k(0x7BFF, at)?, magnitude);
+        let value = self.binary(writer, OP_BITWISE_OR, sign, magnitude);
+        let signed_infinity = self.binary(writer, OP_BITWISE_OR, sign, self.k(0x7C00, at)?);
+        let value = self.select(writer, u, infinity, signed_infinity, value);
+        Ok(self.select(writer, u, nan, self.k(0x7E00, at)?, value))
+    }
+}

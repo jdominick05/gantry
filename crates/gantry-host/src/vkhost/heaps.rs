@@ -1,0 +1,739 @@
+//! V5 (#177): `HostGpu` descriptor heaps on `VkHost` (G1 of the VkHost epic
+//! #145), with no Vulkan call in it, so every rule is unit-tested without a
+//! device. `records.rs` is the Vulkan half.
+//!
+//! A heap is plain addressable memory holding console records (RFC 0008
+//! section 4), not `VK_EXT_descriptor_buffer`: a shader-visible heap is one
+//! upload buffer the host writes through its persistent mapping, and a
+//! staging heap is a CPU array, used only as a copy source. A slot of a CBV,
+//! SRV or UAV heap is a 32-byte record and a slot of a sampler heap a 16-byte
+//! one, the console's strides (RFC 0004 section 1):
+//!
+//! - a buffer view is a V# ([`buffer_record`]): word 0 the address bits 31:0,
+//!   word 1 bits 47:32 with the 14-bit `stride` in bits 29:16 (texel bytes for
+//!   a typed view), word 2 `NUM_RECORDS` (the byte size when `stride == 0`,
+//!   `size / stride` when structured, or `size / texel_bytes` when typed),
+//!   word 3 (`OOB_SELECT = 0`, plus `RESOURCE_LEVEL = 1`, `FORMAT` code and
+//!   `DST_SEL` `0xFAC`/`0x3AC` when typed) and bytes 16-31 zero. An unaligned
+//!   address, a non-multiple structured or typed size, a stride above 14 bits,
+//!   an address above 48 bits, a record/byte/texel count above `u32::MAX`, and
+//!   an unsupported typed view format are refused by name;
+//! - a texture view in an SRV or UAV heap is a translated T#
+//!   ([`texture_record`]): word 0 is the view's RFC 0005 image slot
+//!   (`Descriptor::Texture` in an SRV heap) or storage-image slot
+//!   (`Descriptor::StorageTexture`, or `Descriptor::Texture` in a UAV heap),
+//!   words 1-3 its extent, resource level, identity swizzle and 2D type,
+//!   `FORMAT` 0 (the view's format is authoritative and no shader reads the
+//!   field), words 4-7 zero;
+//! - a sampler is a translated S# ([`sampler_record`]): word 0 its RFC 0005
+//!   sampler slot, words 1-3 zero. The record keeps one use of the slot, so
+//!   the slot outlives every record that names it.
+//!
+//! [`check_heap`], [`check_write`] and [`check_copies`] are `MockHost`'s rows
+//! in its order and categories, run before anything changes; VkHost's own
+//! rows follow in the Vulkan half. [`Heap::resolve`] is the mock's
+//! `set_descriptor_table` row for one range (bounds, visibility, unwritten
+//! slots) and answers the range's address, `heap address + first * stride`,
+//! which RFC 0008 section 2.1 puts in the table's `uvec2`. [`Heaps`] mints
+//! the ids and retires a destroyed heap's memory against the last
+//! submission, like a root signature.
+
+use gantry_host_api::descriptor::{
+    AddressMode, BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind,
+    DescriptorRange, Filter, SamplerDescEx,
+};
+use gantry_host_api::handle::DescriptorHeapTag;
+use gantry_host_api::resource::{Format, TextureAspect, TextureUsage, TextureViewDimension};
+use gantry_host_api::{DescriptorHeapId, GpuError, GpuResult, TextureViewId};
+
+use super::commands::Registry;
+use crate::texture;
+
+/// The record of a CBV, SRV or UAV slot: a V# or a T#.
+pub(crate) const VIEW_STRIDE: u32 = 32;
+/// The record of a sampler slot: an S#.
+pub(crate) const SAMPLER_STRIDE: u32 = 16;
+/// The largest heap, in slots of either kind: 2^22 = 4,194,304, a safety
+/// bound and not a device limit (RFC 0013 section 17.1). A heap is one
+/// buffer, so the device's largest buffer bounds it first on a device with
+/// less ([`max_heap_slots`]); this is what stops a caller from asking a
+/// device with a 4 GiB buffer limit for 4 GiB of records. The bound keeps a
+/// full heap of 32-byte records at 128 MiB, the host's per-slot shadow
+/// (`Heap::records`, a few dozen bytes a slot) in the low hundreds of
+/// megabytes, and clear of the two `u32` widths that are real limits: the
+/// heap root's size word and a V#'s `NUM_RECORDS` hold at most 2^32 - 1
+/// bytes, which is 2^27 - 1 records of 32 bytes. 3.4 times the 1,245,184
+/// slots a console-class heap needs, and above D3D12's 1,000,000.
+pub(crate) const MAX_HEAP_SLOTS: u32 = 1 << 22;
+// A full heap's byte size is the heap root's `u32` size word (RFC 0013
+// section 6.2) and the guard's `u32` operand (`emit_stage/heap.rs`), so the
+// bound and the stride must keep it within `u32`, with the 32-bit byte offset
+// a console program computes (`index << 5`) as exact as the heap.
+const _: () = assert!(MAX_HEAP_SLOTS as u64 * VIEW_STRIDE as u64 <= u32::MAX as u64);
+/// A V#'s base is 48 bits (RFC 0004); a view above it is refused, never
+/// masked.
+const V_SHARP_ADDRESS_LIMIT: u64 = 1 << 48;
+/// A T#'s extent fields hold `n - 1` in 14 bits (RFC 0005 section 4.4).
+pub(crate) const T_SHARP_MAX_EXTENT: u32 = 1 << 14;
+
+/// The record size of a heap of `kind`.
+pub(crate) fn stride(kind: DescriptorKind) -> u32 {
+    if kind.is_sampler() {
+        SAMPLER_STRIDE
+    } else {
+        VIEW_STRIDE
+    }
+}
+
+/// `Features::max_descriptor_heap_size`: [`MAX_HEAP_SLOTS`], or fewer when
+/// the 32-byte records of a full heap would not fit the largest buffer. A
+/// sampler heap's 16-byte records are half the bytes, so the same count
+/// always fits.
+pub(crate) fn max_heap_slots(max_buffer_bytes: u64) -> u32 {
+    (max_buffer_bytes / u64::from(VIEW_STRIDE)).min(u64::from(MAX_HEAP_SLOTS)) as u32
+}
+
+/// What a record names besides its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Names {
+    /// A V#: nothing the host owns.
+    Buffer,
+    /// A T#: the view whose RFC 0005 image slot is word 0. The slot is the
+    /// view's, so a table that reads the record needs the view alive.
+    Texture(TextureViewId),
+    /// An S#: one use of the RFC 0005 sampler slot in word 0, which the
+    /// record keeps until it is overwritten or its heap is destroyed.
+    Sampler,
+}
+
+/// One written slot: its words (the first `stride / 4` are the record) and
+/// what they name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Record {
+    pub(crate) words: [u32; 8],
+    pub(crate) names: Names,
+}
+
+impl Record {
+    /// The sampler slot whose use this record keeps, for an S#.
+    pub(crate) fn sampler_slot(&self) -> Option<u32> {
+        (self.names == Names::Sampler).then_some(self.words[0])
+    }
+}
+
+/// Table 47 `BUF_FMT` code and `has_alpha` for the 39 buffer-capable formats
+/// (RFC 0012 sections 7.4 and 10), or `None` for the 23 refused formats.
+pub(crate) const fn typed_buffer_format(format: Format) -> Option<(u32, bool)> {
+    Some(match format {
+        Format::R8Unorm => (1, false),
+        Format::R8Snorm => (2, false),
+        Format::R8Uint => (5, false),
+        Format::R8Sint => (6, false),
+        Format::R16Unorm => (7, false),
+        Format::R16Snorm => (8, false),
+        Format::R16Uint => (11, false),
+        Format::R16Sint => (12, false),
+        Format::R16Float => (13, false),
+        Format::R8G8Unorm => (14, false),
+        Format::R8G8Snorm => (15, false),
+        Format::R8G8Uint => (18, false),
+        Format::R8G8Sint => (19, false),
+        Format::R32Uint => (20, false),
+        Format::R32Sint => (21, false),
+        Format::R32Float => (22, false),
+        Format::R16G16Unorm => (23, false),
+        Format::R16G16Snorm => (24, false),
+        Format::R16G16Uint => (27, false),
+        Format::R16G16Sint => (28, false),
+        Format::R16G16Float => (29, false),
+        Format::R11G11B10Float => (36, false),
+        Format::R10G10B10A2Unorm => (50, true),
+        Format::R10G10B10A2Uint => (54, true),
+        Format::R8G8B8A8Unorm => (56, true),
+        Format::R8G8B8A8Snorm => (57, true),
+        Format::R8G8B8A8Uint => (60, true),
+        Format::R8G8B8A8Sint => (61, true),
+        Format::R32G32Uint => (62, false),
+        Format::R32G32Sint => (63, false),
+        Format::R32G32Float => (64, false),
+        Format::R16G16B16A16Unorm => (65, true),
+        Format::R16G16B16A16Snorm => (66, true),
+        Format::R16G16B16A16Uint => (69, true),
+        Format::R16G16B16A16Sint => (70, true),
+        Format::R16G16B16A16Float => (71, true),
+        Format::R32G32B32Float => (74, false),
+        Format::R32G32B32A32Uint => (75, true),
+        Format::R32G32B32A32Sint => (76, true),
+        Format::R32G32B32A32Float => (77, true),
+        Format::R8G8B8A8UnormSrgb
+        | Format::B8G8R8A8Unorm
+        | Format::B8G8R8A8UnormSrgb
+        | Format::A8Unorm
+        | Format::R9G9B9E5Ufloat
+        | Format::Bc1Unorm
+        | Format::Bc1UnormSrgb
+        | Format::Bc2Unorm
+        | Format::Bc2UnormSrgb
+        | Format::Bc3Unorm
+        | Format::Bc3UnormSrgb
+        | Format::Bc4Unorm
+        | Format::Bc4Snorm
+        | Format::Bc5Unorm
+        | Format::Bc5Snorm
+        | Format::Bc6hUfloat
+        | Format::Bc6hSfloat
+        | Format::Bc7Unorm
+        | Format::Bc7UnormSrgb
+        | Format::D16Unorm
+        | Format::D24UnormS8Uint
+        | Format::D32Float
+        | Format::D32FloatS8Uint
+        | _ => return None,
+    })
+}
+
+/// VkHost's rows for a buffer view in a heap of `kind` (RFC 0008 section 7.3,
+/// RFC 0012 sections 8 and 10), then its V#.
+pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResult<Record> {
+    if view.stride != 0 && view.format.is_some() {
+        return Err(GpuError::InvalidArgument(
+            "structured buffer view cannot have a format",
+        ));
+    }
+    if view.stride != 0 && view.size % u64::from(view.stride) != 0 {
+        return Err(GpuError::InvalidArgument("structured buffer view size"));
+    }
+    if view.format.is_none() && view.address % 4 != 0 {
+        return Err(GpuError::InvalidArgument("buffer view alignment"));
+    }
+    if let Some(format) = view.format {
+        view.check_typed(kind)?;
+        let (code, has_alpha) =
+            typed_buffer_format(format).ok_or(GpuError::Unsupported("typed buffer view format"))?;
+        let texel = format
+            .buffer_texel_bytes()
+            .ok_or(GpuError::Unsupported("typed buffer view format"))?;
+        let records = (view.size / u64::from(texel)) as u32;
+        let dst_sel = if has_alpha { 0xFAC } else { 0x3AC };
+        return Ok(Record {
+            words: [
+                view.address as u32,
+                ((view.address >> 32) as u32 & 0xFFFF) | (texel << 16),
+                records,
+                0x0100_0000 | (code << 12) | dst_sel,
+                0,
+                0,
+                0,
+                0,
+            ],
+            names: Names::Buffer,
+        });
+    }
+    if view.address >= V_SHARP_ADDRESS_LIMIT {
+        return Err(GpuError::Unsupported("buffer address above 48 bits"));
+    }
+    if view.stride > 0x3FFF {
+        return Err(GpuError::Unsupported("structured buffer stride"));
+    }
+    let count = if view.stride != 0 {
+        view.size / u64::from(view.stride)
+    } else {
+        view.size
+    };
+    let records = u32::try_from(count).map_err(|_| GpuError::Unsupported("buffer view size"))?;
+    Ok(Record {
+        words: [
+            view.address as u32,
+            // Bits 47:32, and the 14-bit stride in bits 29:16.
+            ((view.address >> 32) as u32) | (view.stride << 16),
+            records,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        names: Names::Buffer,
+    })
+}
+
+/// VkHost's row for a T#'s extent: each edge must fit the 14-bit `n - 1`
+/// fields. Checked before the view takes an image slot.
+pub(crate) fn check_texture_extent(width: u32, height: u32, depth: u32) -> GpuResult<()> {
+    if width == 0
+        || height == 0
+        || depth == 0
+        || width > T_SHARP_MAX_EXTENT
+        || height > T_SHARP_MAX_EXTENT
+        || depth > T_SHARP_MAX_EXTENT
+    {
+        return Err(GpuError::Unsupported("texture descriptor extent"));
+    }
+    Ok(())
+}
+
+/// The translated T# of `view` in image `slot`, `width` x `height` texels
+/// (the view's mip, which [`check_texture_extent`] accepted).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn texture_record(view: TextureViewId, slot: u32, width: u32, height: u32) -> Record {
+    texture_record_shaped(view, slot, TextureViewDimension::D2, width, height, 1)
+}
+
+/// The translated T# of `view` in image `slot` for `dimension`, with
+/// `width` x `height` x `depth_or_layers` texels/layers and `FORMAT = 0`.
+pub(crate) fn texture_record_shaped(
+    view: TextureViewId,
+    slot: u32,
+    dimension: TextureViewDimension,
+    width: u32,
+    height: u32,
+    depth_or_layers: u32,
+) -> Record {
+    texture_record_shaped_formatted(view, slot, dimension, 0, width, height, depth_or_layers)
+}
+
+/// The translated T# of `view` in image `slot` for `dimension`, with explicit
+/// `format_field` in `SQ_IMG_RSRC_WORD1[28:20]` (`0` for float/unorm views,
+/// `FORMAT_R32_UINT` for `R32Uint` storage views).
+pub(crate) fn texture_record_shaped_formatted(
+    view: TextureViewId,
+    slot: u32,
+    dimension: TextureViewDimension,
+    format_field: u32,
+    width: u32,
+    height: u32,
+    depth_or_layers: u32,
+) -> Record {
+    let rsrc_type = match dimension {
+        TextureViewDimension::D1 => 8,
+        TextureViewDimension::D2 => 9,
+        TextureViewDimension::D3 => 10,
+        TextureViewDimension::Cube => 11,
+        TextureViewDimension::D1Array => 12,
+        TextureViewDimension::D2Array | TextureViewDimension::CubeArray => 13,
+    };
+    Record {
+        words: texture::image_words_shaped(
+            slot,
+            format_field,
+            rsrc_type,
+            width,
+            height,
+            depth_or_layers,
+        ),
+        names: Names::Texture(view),
+    }
+}
+
+/// S# `word 1` bit 0: set when a sampler is not integer/stencil-compatible
+/// (any `AddressMode::Border`, `Filter::Linear`, `max_anisotropy > 1`, or
+/// `compare.is_some()`), so typed `%uint`/`%int` image branches return zero
+/// instead of sampling with float-only sampler state.
+pub(crate) const SAMPLER_FLOAT_ONLY: u32 = 1;
+
+/// Whether `desc` uses sampler state that cannot be paired with integer or
+/// stencil views (float border colors, linear filtering, anisotropy > 1, or
+/// depth comparison).
+pub(crate) fn sampler_is_float_only(desc: &SamplerDescEx) -> bool {
+    matches!(desc.min_filter, Filter::Linear)
+        || matches!(desc.mag_filter, Filter::Linear)
+        || matches!(desc.mip_filter, Filter::Linear)
+        || [desc.address_u, desc.address_v, desc.address_w].contains(&AddressMode::Border)
+        || desc.max_anisotropy > 1
+        || desc.compare.is_some()
+}
+
+/// The translated S# of the sampler in `slot`: words 1-3 are zero, because
+/// VkHost builds it from a `SamplerDesc` and has no title words to keep (RFC
+/// 0008 section 4).
+#[cfg(test)]
+pub(crate) fn sampler_record(slot: u32) -> Record {
+    Record {
+        words: [slot, 0, 0, 0, 0, 0, 0, 0],
+        names: Names::Sampler,
+    }
+}
+
+/// The translated S# for `desc` in `slot`: word 0 is the binding-1 slot and
+/// word 1 carries [`SAMPLER_FLOAT_ONLY`] in bit 0 when [`sampler_is_float_only`].
+pub(crate) fn sampler_record_for(slot: u32, desc: &SamplerDescEx) -> Record {
+    let word1 = if sampler_is_float_only(desc) {
+        SAMPLER_FLOAT_ONLY
+    } else {
+        0
+    };
+    Record {
+        words: [slot, word1, 0, 0, 0, 0, 0, 0],
+        names: Names::Sampler,
+    }
+}
+
+/// `MockHost`'s `create_descriptor_heap` rows. `max_slots` is
+/// `Features::max_descriptor_heap_size`.
+pub(crate) fn check_heap(desc: &DescriptorHeapDesc, max_slots: u32) -> GpuResult<()> {
+    if desc.count == 0 {
+        return Err(GpuError::InvalidArgument("empty descriptor heap"));
+    }
+    if desc.count > max_slots {
+        return Err(GpuError::OutOfMemory);
+    }
+    Ok(())
+}
+
+/// `MockHost`'s `write_descriptors` rows for the whole run: its end
+/// (`OutOfRange` when it wraps or leaves the heap), then each descriptor in
+/// order: its kind against the heap's, and for a texture view the view
+/// (`view` answers its texture's usage and its own format, or
+/// `InvalidHandle`), the usage the heap's kind needs and, for a storage
+/// record, that the view's format is not sRGB (a UAV has no sRGB format, as
+/// on D3D12: write through the linear partner's view).
+pub(crate) fn check_write<B>(
+    heap: &Heap<B>,
+    first: u32,
+    descriptors: &[Descriptor],
+    view: impl Fn(TextureViewId) -> GpuResult<(TextureUsage, Format, TextureAspect)>,
+) -> GpuResult<()> {
+    let end = u32::try_from(descriptors.len())
+        .ok()
+        .and_then(|count| first.checked_add(count))
+        .ok_or(GpuError::OutOfRange)?;
+    if end > heap.desc.count {
+        return Err(GpuError::OutOfRange);
+    }
+    let kind = heap.desc.kind;
+    for descriptor in descriptors {
+        let matches = match descriptor {
+            Descriptor::Sampler(_) | Descriptor::SamplerEx(_) => kind == DescriptorKind::Sampler,
+            Descriptor::Buffer(_) => matches!(
+                kind,
+                DescriptorKind::ConstantBufferView
+                    | DescriptorKind::ShaderResourceView
+                    | DescriptorKind::UnorderedAccessView
+            ),
+            Descriptor::Texture(_) | Descriptor::StorageTexture(_) => matches!(
+                kind,
+                DescriptorKind::ShaderResourceView | DescriptorKind::UnorderedAccessView
+            ),
+            _ => false,
+        };
+        if !matches {
+            return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
+        }
+        match descriptor {
+            Descriptor::Buffer(view) => {
+                if view.stride != 0 && view.format.is_some() {
+                    return Err(GpuError::InvalidArgument(
+                        "structured buffer view cannot have a format",
+                    ));
+                }
+                if view.stride != 0 && view.size % u64::from(view.stride) != 0 {
+                    return Err(GpuError::InvalidArgument("structured buffer view size"));
+                }
+                if view.format.is_none() && view.address % 4 != 0 {
+                    return Err(GpuError::InvalidArgument("buffer view alignment"));
+                }
+                view.check_typed(kind)?;
+            }
+            Descriptor::Texture(id) => {
+                let (usage, format, aspect) = view(*id)?;
+                if kind == DescriptorKind::ShaderResourceView && !usage.sampled {
+                    return Err(GpuError::InvalidArgument(
+                        "texture is not a shader resource",
+                    ));
+                }
+                if kind == DescriptorKind::UnorderedAccessView {
+                    if !usage.unordered_access {
+                        return Err(GpuError::InvalidArgument(
+                            "texture is not an unordered access",
+                        ));
+                    }
+                    if aspect == TextureAspect::Stencil {
+                        return Err(GpuError::InvalidArgument(
+                            "storage texture view cannot name stencil aspect",
+                        ));
+                    }
+                    if format.is_srgb() {
+                        return Err(GpuError::InvalidArgument("storage view in an sRGB format"));
+                    }
+                }
+            }
+            Descriptor::StorageTexture(id) => {
+                let (usage, format, aspect) = view(*id)?;
+                if !usage.unordered_access {
+                    return Err(GpuError::InvalidArgument(
+                        "texture is not an unordered access",
+                    ));
+                }
+                if aspect == TextureAspect::Stencil {
+                    return Err(GpuError::InvalidArgument(
+                        "storage texture view cannot name stencil aspect",
+                    ));
+                }
+                if format.is_srgb() {
+                    return Err(GpuError::InvalidArgument("storage view in an sRGB format"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `MockHost`'s `copy_descriptors` rows, for every copy before any is
+/// applied, so a refused batch changes nothing: balanced lengths, the source
+/// heap and range, the destination heap and range, and equal kinds.
+pub(crate) fn check_copies<B>(heaps: &Heaps<B>, copies: &[DescriptorCopy]) -> GpuResult<()> {
+    for copy in copies {
+        if !copy.is_balanced() {
+            return Err(GpuError::InvalidArgument("descriptor copy length mismatch"));
+        }
+        let src = heaps.get(copy.src.heap)?;
+        if copy.src.end() > src.desc.count {
+            return Err(GpuError::OutOfRange);
+        }
+        let dst = heaps.get(copy.dst.heap)?;
+        if copy.dst.end() > dst.desc.count {
+            return Err(GpuError::OutOfRange);
+        }
+        if dst.desc.kind != src.desc.kind {
+            return Err(GpuError::InvalidArgument("descriptor copy kind mismatch"));
+        }
+    }
+    Ok(())
+}
+
+/// One heap: its description, its device memory and address (a staging heap
+/// has neither), and each slot's record.
+pub(crate) struct Heap<B> {
+    pub(crate) desc: DescriptorHeapDesc,
+    /// The upload buffer of a shader-visible heap; `None` for a staging heap,
+    /// which is a CPU array (RFC 0008 section 4).
+    pub(crate) memory: Option<B>,
+    /// The GPU address of slot 0; 0 for a staging heap.
+    pub(crate) address: u64,
+    records: Vec<Option<Record>>,
+}
+
+impl<B> Heap<B> {
+    /// A heap whose every slot is unwritten.
+    pub(crate) fn new(desc: DescriptorHeapDesc, memory: Option<B>, address: u64) -> Self {
+        Self {
+            desc,
+            memory,
+            address,
+            records: vec![None; desc.count as usize],
+        }
+    }
+
+    /// The record size of every slot.
+    pub(crate) fn stride(&self) -> u32 {
+        stride(self.desc.kind)
+    }
+
+    /// The bytes the heap's memory holds: `count * stride`.
+    pub(crate) fn bytes_len(&self) -> u64 {
+        u64::from(self.desc.count) * u64::from(self.stride())
+    }
+
+    /// Slot `slot`'s record, or `None` when it is unwritten or outside.
+    #[cfg(test)]
+    pub(crate) fn record(&self, slot: u32) -> Option<Record> {
+        self.records.get(slot as usize).copied().flatten()
+    }
+
+    /// The records of `count` slots from `first`, which the caller checked.
+    pub(crate) fn records(&self, first: u32, count: u32) -> Vec<Option<Record>> {
+        self.records[first as usize..(first + count) as usize].to_vec()
+    }
+
+    /// Store `records` from slot `first`, which the caller checked. An
+    /// unwritten source slot leaves the destination unwritten (its bytes
+    /// zero), as a copy of an unwritten slot does. Returns the written
+    /// records this replaced, whose uses go.
+    pub(crate) fn store(&mut self, first: u32, records: Vec<Option<Record>>) -> Vec<Record> {
+        let first = first as usize;
+        let slots = &mut self.records[first..first + records.len()];
+        slots
+            .iter_mut()
+            .zip(records)
+            .filter_map(|(slot, record)| std::mem::replace(slot, record))
+            .collect()
+    }
+
+    /// The bytes of `count` slots from `first` as the memory holds them,
+    /// little-endian: each record's first `stride / 4` words, zero where a
+    /// slot is unwritten. `first * stride` is their offset.
+    pub(crate) fn bytes(&self, first: u32, count: u32) -> Vec<u8> {
+        let words = (self.stride() / 4) as usize;
+        self.records(first, count)
+            .iter()
+            .flat_map(|record| {
+                let all = record.map_or([0; 8], |record| record.words);
+                all.into_iter().take(words)
+            })
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    /// `MockHost`'s `set_descriptor_table` row for one range: inside the heap
+    /// (`OutOfRange`), shader visible, every slot written. Answers the
+    /// range's GPU address, `address + first * stride`, and the views of its
+    /// T#s, which the caller checks are alive (a destroyed view lets its
+    /// image slot go).
+    pub(crate) fn resolve(&self, range: &DescriptorRange) -> GpuResult<(u64, Vec<TextureViewId>)> {
+        if range.end() > self.desc.count {
+            return Err(GpuError::OutOfRange);
+        }
+        if !self.desc.shader_visible {
+            return Err(GpuError::InvalidArgument(
+                "descriptor heap is not shader visible",
+            ));
+        }
+        let records = &self.records[range.first as usize..range.end() as usize];
+        let mut views = Vec::new();
+        for record in records {
+            match record {
+                None => return Err(GpuError::InvalidArgument("descriptor range is not written")),
+                Some(Record {
+                    names: Names::Texture(view),
+                    ..
+                }) => views.push(*view),
+                Some(_) => {}
+            }
+        }
+        let offset = u64::from(range.first) * u64::from(self.stride());
+        Ok((self.address + offset, views))
+    }
+
+    /// Whether `range` still passes [`resolve`](Self::resolve)'s rows on the
+    /// records it holds now, with each T#'s view `live`. Allocates nothing:
+    /// a list checks every range it bound whenever it records, ends or is
+    /// submitted ([`range_live`]).
+    pub(crate) fn admits(
+        &self,
+        range: &DescriptorRange,
+        live: impl Fn(TextureViewId) -> bool,
+    ) -> bool {
+        range.end() <= self.desc.count
+            && self.desc.shader_visible
+            && self.records[range.first as usize..range.end() as usize]
+                .iter()
+                .all(|record| match record {
+                    None => false,
+                    Some(Record {
+                        names: Names::Texture(view),
+                        ..
+                    }) => live(*view),
+                    Some(_) => true,
+                })
+    }
+
+    /// The sampler slot of every S# the heap holds, one per record.
+    pub(crate) fn sampler_slots(&self) -> Vec<u32> {
+        self.records
+            .iter()
+            .flatten()
+            .filter_map(Record::sampler_slot)
+            .collect()
+    }
+}
+
+/// Whether a range a list's table names is still safe to run: its heap is
+/// alive and its current records pass the rows `set_descriptor_table` ran
+/// ([`Heap::admits`]), with `live` answering whether a T#'s view still
+/// exists. The shader reads the records when the list runs, so a record
+/// rewritten to a live view is simply read, while one rewritten to a view
+/// that was then destroyed (whose image slot may already name another view),
+/// a slot a copy emptied, or a destroyed heap makes the range dead and the
+/// recording answers `InvalidHandle`.
+pub(crate) fn range_live<B>(
+    heaps: &Heaps<B>,
+    range: &DescriptorRange,
+    live: impl Fn(TextureViewId) -> bool,
+) -> bool {
+    heaps
+        .get(range.heap)
+        .is_ok_and(|heap| heap.admits(range, live))
+}
+
+/// What destroying a heap lets go.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Destroyed<B> {
+    /// Its memory, to release now; `None` when a submission may still read
+    /// it (it is retired against that submission) or the heap had none.
+    pub(crate) memory: Option<B>,
+    /// The sampler slot uses its S#s kept, which the caller retires against
+    /// the last submission.
+    pub(crate) samplers: Vec<u32>,
+}
+
+/// Every heap of one host, and the memory retired against a submission.
+pub(crate) struct Heaps<B> {
+    heaps: Registry<DescriptorHeapTag, Heap<B>>,
+    retired: Vec<(u64, B)>,
+}
+
+impl<B> Heaps<B> {
+    pub(crate) fn new() -> Self {
+        Self {
+            heaps: Registry::new(),
+            retired: Vec::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, heap: Heap<B>) -> DescriptorHeapId {
+        self.heaps.insert(heap)
+    }
+
+    pub(crate) fn get(&self, id: DescriptorHeapId) -> GpuResult<&Heap<B>> {
+        self.heaps.get(id)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: DescriptorHeapId) -> GpuResult<&mut Heap<B>> {
+        self.heaps.get_mut(id)
+    }
+
+    /// Remove `id`. Its memory is released now when the last submission
+    /// (`last`, the host timeline's latest value) has `completed`, else
+    /// retired against `last`: any submission so far may read it, and a list
+    /// that bound it and was not submitted answers `InvalidHandle` from now
+    /// on. `None` for a stale id.
+    pub(crate) fn destroy(
+        &mut self,
+        id: DescriptorHeapId,
+        last: u64,
+        completed: u64,
+    ) -> Option<Destroyed<B>> {
+        let heap = self.heaps.remove(id)?;
+        let samplers = heap.sampler_slots();
+        let memory = match heap.memory {
+            Some(memory) if last > completed => {
+                self.retired.push((last, memory));
+                None
+            }
+            memory => memory,
+        };
+        Some(Destroyed { memory, samplers })
+    }
+
+    pub(crate) fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
+    /// Every retired memory whose submission is at or below `completed`.
+    pub(crate) fn due(&mut self, completed: u64) -> Vec<B> {
+        let (due, keep): (Vec<_>, Vec<_>) = self
+            .retired
+            .drain(..)
+            .partition(|&(value, _)| value <= completed);
+        self.retired = keep;
+        due.into_iter().map(|(_, memory)| memory).collect()
+    }
+
+    /// Every memory still held, live or retired, for the host's teardown.
+    pub(crate) fn drain(&mut self) -> Vec<B> {
+        let mut all: Vec<B> = self.retired.drain(..).map(|(_, memory)| memory).collect();
+        all.extend(self.heaps.drain().filter_map(|heap| heap.memory));
+        all
+    }
+}

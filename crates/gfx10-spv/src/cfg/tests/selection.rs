@@ -1,0 +1,1473 @@
+use super::super::*;
+use super::{graph, refusal};
+
+#[test]
+fn the_reduced_selection_merge_shape_gets_a_synthetic_merge() {
+    // The #355 reduced shape: 0 -> 5/1; 1 -> 2/3; 2 -> 4;
+    // 3 -> 1/4; 4 -> 6/5; 5 end; 6 -> 5. The loop at 1 has the
+    // outside successors 2 and 4 (dispatched from its synthetic
+    // merge to their join 4); 4's selection merges at 5, which 0
+    // also reaches directly, and no ladder structures it. The
+    // structural assertions here are the invariant itself (the
+    // synthetic merge dominates its arms' edges and precedes 5 in
+    // emission order); the values are asserted in
+    // `spirv/tests/cfg.rs` on the machine-code form.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 5,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Jump(4),
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 5,
+        },
+        Exit::End,
+        Exit::Jump(5),
+    ]);
+    let structured = plan(&p).expect("structured");
+    let merge = structured
+        .merges
+        .iter()
+        .find(|merge| merge.selection_x)
+        .expect("a synthetic selection merge");
+    assert_eq!(merge.selection_header, Some(4));
+    assert_eq!(merge.after, 5);
+    assert_eq!(merge.from_blocks, [4, 6]);
+    assert_eq!(structured.selection[4], Some(merge.node));
+    assert_eq!(structured.retarget.get(&(4, 5)), Some(&merge.node));
+    assert_eq!(structured.retarget.get(&(6, 5)), Some(&merge.node));
+    assert_eq!(structured.loops[0].successors.len(), 2);
+    let position = |node: Node| {
+        structured
+            .nodes
+            .iter()
+            .position(|&n| n == node)
+            .expect("an emitted node")
+    };
+    assert!(position(Node::Block(6)) < position(Node::Merge(merge.node)));
+    assert!(position(Node::Merge(merge.node)) < position(Node::Block(5)));
+}
+
+#[test]
+fn a_selection_whose_arm_contains_a_synthetic_loop_exiting_to_the_merge_chains_it() {
+    // 0 -> 4/1; 1 -> 2/4; 2 -> 3/4; 3 -> 2; 4 end. Block 1's
+    // post-dominator is 4 (also reached directly from 0), and one
+    // arm is the synthetic loop at 2, whose successor is 4
+    // itself (#368 B1): the loop merge stands in front of 4 and
+    // is chained into the synthetic selection merge in front of
+    // it, so 4's phis name the selection merge for both edges.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 4,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(2),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let loop_merge = structured.loops[0].merge;
+    let merge = structured
+        .merges
+        .iter()
+        .find(|merge| merge.selection_x)
+        .expect("a synthetic selection merge");
+    assert_eq!(merge.selection_header, Some(1));
+    assert_eq!(merge.after, 4);
+    assert_eq!(merge.from_blocks, [1]);
+    assert_eq!(merge.from_merges, [loop_merge]);
+    assert_eq!(structured.selection[1], Some(merge.node));
+    assert_eq!(structured.retarget.get(&(1, 4)), Some(&merge.node));
+    assert_eq!(structured.exit_parent.get(&(2, 4)), Some(&merge.node));
+    let chained = structured.merge_block(loop_merge);
+    assert_eq!(chained.next, Target::Merge(merge.node));
+    let position = |node: Node| {
+        structured
+            .nodes
+            .iter()
+            .position(|&n| n == node)
+            .expect("an emitted node")
+    };
+    assert!(position(Node::Merge(loop_merge)) < position(Node::Merge(merge.node)));
+    assert!(position(Node::Merge(merge.node)) < position(Node::Block(4)));
+}
+
+#[test]
+fn a_selection_whose_arm_contains_a_synthetic_loop_exiting_inside_the_arm_nests() {
+    // 0 -> 6/1; 1 -> 2/5; 2 -> 3/4; 3 -> 3/4; 4 -> 6; 5 -> 6;
+    // 6 end. Block 1's post-dominator is 6 (also reached from
+    // 0); one arm enters the synthetic loop at 3 (block 2 also
+    // reaches its successor 4, so the loop merge stands in front
+    // of 4), and 4 is inside the arm (#368 B2): the loop keeps
+    // its own merge and 4 takes the arm edge to the merge.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 6,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(6),
+        Exit::Jump(6),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    assert!(structured.loops[0].synthetic);
+    assert_eq!(structured.loops[0].successors, [4]);
+    let merge = structured
+        .merges
+        .iter()
+        .find(|merge| merge.selection_x)
+        .expect("a synthetic selection merge");
+    assert_eq!(merge.selection_header, Some(1));
+    assert_eq!(merge.after, 6);
+    assert_eq!(merge.from_blocks, [4, 5]);
+    assert!(merge.from_merges.is_empty(), "{merge:?}");
+    assert_eq!(structured.selection[1], Some(merge.node));
+    assert_eq!(structured.retarget.get(&(4, 6)), Some(&merge.node));
+    let loop_merge = structured.merge_block(structured.loops[0].merge);
+    assert_eq!(loop_merge.next, Target::Block(4));
+}
+
+#[test]
+fn a_selection_whose_arm_loop_dispatches_to_the_merge_chains_into_selection_x() {
+    // 0 -> 6/1; 1 -> 2/5; 2 -> 6/3; 3 -> 2/4; 4 -> 6; 5 -> 6;
+    // 6 end. The multi-exit loop at 2 in block 1's arm has the two
+    // outside successors 6 (the selection's merge) and 4: its
+    // dispatch_x X1 replaces the placeholder in S.from_merges and
+    // chains X1.next = Merge(S) (#389 Part 2c).
+    let p = graph(&[
+        Exit::Branch {
+            taken: 6,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Jump(6),
+        Exit::Jump(6),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let sel = structured
+        .merges
+        .iter()
+        .find(|m| m.selection_x)
+        .expect("selection_x");
+    let x1 = structured
+        .merges
+        .iter()
+        .find(|m| m.dispatch_x)
+        .expect("dispatch_x");
+    assert_eq!(x1.next, Target::Merge(sel.node));
+    assert_eq!(sel.from_merges, vec![x1.node]);
+}
+
+#[test]
+fn a_selection_whose_arm_loop_is_entered_from_outside_ladders_from_shared_entry() {
+    // 0 -> 3/1; 1 -> 2/5; 2 -> 3/4; 3 -> 3/4; 4 -> 6; 5 -> 6;
+    // 6 end. The single-exit synthetic loop at 3 is entered from
+    // block 0 as well as from block 1's arm (block 2); Tier 2
+    // structures block 0 as a 1-exit ladder stepping through
+    // `LadderStep::Loop(0)` to block 6 (#435 S2).
+    let p = graph(&[
+        Exit::Branch {
+            taken: 3,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(6),
+        Exit::Jump(6),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    assert!(structured.loops[0].synthetic);
+    assert_eq!(structured.ladders.len(), 1);
+    assert_eq!(structured.ladders[0].entry, 0);
+    assert!(structured.ladders[0].steps.contains(&LadderStep::Loop(0)));
+    assert_eq!(structured.ladders[0].exits, [Target::Block(6)]);
+}
+
+#[test]
+fn nested_selections_sharing_an_arm_exit_chain_their_merges() {
+    // 0 -> 9/1; 1 -> 8/2 (loop header); 2 -> 1/3 (latch);
+    // 3 -> 4/5 (outer selection); 4 -> 6/7 (inner selection in
+    // 3's arm); 5, 6, 7 -> 9; 8 -> 3 (the loop's break arm);
+    // 9 end. Both selections merge at 9, which 0 reaches
+    // directly, and the inner selection's arm exits are the outer
+    // selection's arm exits too (#375): the inner synthetic merge
+    // goes in front of the outer one, the inner edges move to it,
+    // and the outer merge gains it in `from_merges`.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 9,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 7,
+        },
+        Exit::Jump(9),
+        Exit::Jump(9),
+        Exit::Jump(9),
+        Exit::Jump(3),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let node_of = |header: usize| {
+        structured
+            .merges
+            .iter()
+            .find(|merge| merge.selection_header == Some(header))
+            .expect("a synthetic selection merge")
+            .node
+    };
+    let (outer, inner) = (node_of(3), node_of(4));
+    let outer_merge = structured.merge_block(outer);
+    let inner_merge = structured.merge_block(inner);
+    assert_eq!(outer_merge.from_blocks, [5]);
+    assert_eq!(outer_merge.from_merges, [inner]);
+    assert_eq!(inner_merge.from_blocks, [6, 7]);
+    assert!(inner_merge.from_merges.is_empty(), "{inner_merge:?}");
+    let outer = outer_merge.node;
+    let inner = inner_merge.node;
+    assert_eq!(inner_merge.next, Target::Merge(outer));
+    assert_eq!(outer_merge.next, Target::Block(9));
+    assert_eq!(structured.selection[3], Some(outer));
+    assert_eq!(structured.selection[4], Some(inner));
+    assert_eq!(structured.retarget.get(&(6, 9)), Some(&inner));
+    assert_eq!(structured.retarget.get(&(5, 9)), Some(&outer));
+    assert_eq!(structured.exit_parent.get(&(6, 9)), Some(&outer));
+    let position = |node: Node| {
+        structured
+            .nodes
+            .iter()
+            .position(|&n| n == node)
+            .expect("an emitted node")
+    };
+    assert!(position(Node::Merge(inner)) < position(Node::Merge(outer)));
+    assert!(position(Node::Merge(outer)) < position(Node::Block(9)));
+}
+
+#[test]
+fn nested_selections_over_a_loop_exiting_to_the_shared_merge_chain_both_ways() {
+    // Outer allocated first (descendant B1 through #375): the
+    // loop in the inner arm exits straight to the shared merge,
+    // the outer allocation chains its loop merge, and the inner
+    // allocation then moves the loop merge into its own
+    // `from_merges` in front of the outer merge.
+    //   0 -> 9/1; 1 -> 8/2 (loop); 2 -> 1/3 (latch);
+    //   3 -> 4/6 (outer); 4 -> 5/7 (inner); 5 -> 5/9 (inner
+    //   loop); 6, 7 -> 9; 8 -> 3 (break arm); 9 end.
+    let descendant = graph(&[
+        Exit::Branch {
+            taken: 9,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 5,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 5,
+            not_taken: 9,
+        },
+        Exit::Jump(9),
+        Exit::Jump(9),
+        Exit::Jump(3),
+        Exit::End,
+    ]);
+    let structured = plan(&descendant).expect("structured");
+    let node_of = |plan: &Plan, header: usize| {
+        plan.merges
+            .iter()
+            .find(|merge| merge.selection_header == Some(header))
+            .expect("a synthetic selection merge")
+            .node
+    };
+    let (outer, inner) = (node_of(&structured, 3), node_of(&structured, 4));
+    let loop_merge = structured.loops[1].merge;
+    assert_eq!(
+        structured.merge_block(loop_merge).next,
+        Target::Merge(inner)
+    );
+    assert_eq!(structured.merge_block(inner).next, Target::Merge(outer));
+    assert_eq!(structured.merge_block(inner).from_merges, [loop_merge]);
+    assert_eq!(structured.merge_block(inner).from_blocks, [7]);
+    assert_eq!(structured.merge_block(outer).from_blocks, [6]);
+    assert_eq!(structured.merge_block(outer).from_merges, [inner]);
+    assert_eq!(structured.exit_parent.get(&(5, 9)), Some(&outer));
+    // Ancestor B1 (#375 ancestor insertion): the inner header
+    // (3) precedes the outer (6) in block order, so the inner
+    // allocation chains the loop merge first and the outer
+    // allocation inserts its merge after that chain.
+    //   0 -> 9/1; 1 -> 7/2 (loop); 2 -> 1/6 (latch);
+    //   3 -> 4/5 (inner); 4 -> 4/9 (inner loop); 5 -> 9;
+    //   6 -> 3/8 (outer); 7 -> 6 (break arm); 8 -> 9; 9 end.
+    let ancestor = graph(&[
+        Exit::Branch {
+            taken: 9,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 7,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 9,
+        },
+        Exit::Jump(9),
+        Exit::Branch {
+            taken: 3,
+            not_taken: 8,
+        },
+        Exit::Jump(6),
+        Exit::Jump(9),
+        Exit::End,
+    ]);
+    let structured = plan(&ancestor).expect("structured");
+    let (outer, inner) = (node_of(&structured, 6), node_of(&structured, 3));
+    let loop_merge = structured.loops[1].merge;
+    assert_eq!(
+        structured.merge_block(loop_merge).next,
+        Target::Merge(inner)
+    );
+    assert_eq!(structured.merge_block(inner).next, Target::Merge(outer));
+    assert_eq!(structured.merge_block(inner).from_merges, [loop_merge]);
+    assert_eq!(structured.merge_block(inner).from_blocks, [5]);
+    assert_eq!(structured.merge_block(outer).from_blocks, [8]);
+    assert_eq!(structured.merge_block(outer).from_merges, [inner]);
+    assert_eq!(structured.exit_parent.get(&(4, 9)), Some(&outer));
+}
+
+#[test]
+fn a_selection_with_a_loop_exiting_to_the_merge_in_both_arms_chains_both() {
+    // 0 -> 4/1; 1 -> 2/3; 2 -> 2/4; 3 -> 3/4; 4 end. Each arm is
+    // a synthetic loop exiting straight to the shared merge:
+    // both loop merges chain into the one selection merge, which
+    // has no direct arm blocks at all.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 4,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let merge = structured
+        .merges
+        .iter()
+        .find(|merge| merge.selection_x)
+        .expect("a synthetic selection merge");
+    assert_eq!(merge.selection_header, Some(1));
+    assert!(merge.from_blocks.is_empty(), "{merge:?}");
+    let mut loop_merges: Vec<usize> = structured.loops.iter().map(|lp| lp.merge).collect();
+    loop_merges.sort_unstable();
+    assert_eq!(merge.from_merges, loop_merges);
+    for &loop_merge in &loop_merges {
+        assert_eq!(
+            structured.merge_block(loop_merge).next,
+            Target::Merge(merge.node)
+        );
+    }
+}
+
+#[test]
+fn a_selection_whose_arm_multi_exit_loop_joins_at_a_declared_merge_nests() {
+    // 0 -> 8/1; 1 -> 2/7; 2 -> 3/6; 3 -> 6/4; 4 -> 3/5;
+    // 5 -> 6; 6 -> 8; 7 -> 8; 8 end. The multi-exit loop in
+    // block 1's arm has successors 6 (its join) and 5; block 2
+    // also declares 6 as its selection merge, so the dispatch
+    // uses a dispatch merge in front of 6, the join takes the
+    // arm edge to 8, and block 1's selection merge stands in
+    // front of 8 (#368 B2 through #349's dispatch merge).
+    let p = graph(&[
+        Exit::Branch {
+            taken: 8,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Jump(6),
+        Exit::Jump(8),
+        Exit::Jump(8),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let merge = structured
+        .merges
+        .iter()
+        .find(|merge| merge.selection_x && merge.selection_header == Some(1))
+        .expect("block 1's synthetic selection merge");
+    let mut from_blocks = merge.from_blocks.clone();
+    from_blocks.sort_unstable();
+    assert_eq!(from_blocks, [6, 7]);
+    assert!(merge.from_merges.is_empty(), "{merge:?}");
+    assert!(
+        structured
+            .merges
+            .iter()
+            .any(|merge| merge.dispatch_x && merge.after == 6),
+        "a dispatch merge in front of the declared join: {:?}",
+        structured.merges
+    );
+}
+
+#[test]
+fn three_nested_selections_in_middle_last_block_order_chain() {
+    // Round-1 permuted layout: block order H3 < H1 < H2, so the
+    // ladder retry's first refused header is H1 and a plain
+    // block-order allocation would allocate H3, then H1, then
+    // H2 last -- a merge that must go between X3 and X1. The
+    // retry allocates deepest-first instead (H3, H2, H1).
+    //   0 -> 12/1 (P, entry to M); 1 -> 2/4 (LH multi-exit loop);
+    //   2 -> 3 (body); 3 -> 1/5 (latch); 4 -> 5 (A, the loop's
+    //   other successor, joining at H1); 5 -> 6/7 (H1);
+    //   6 -> 8/9 (H2); 7 -> 12 (B1); 8 -> 10/11 (H3);
+    //   9 -> 12 (B2); 10, 11 -> 12 (T1, T2); 12 end.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 12,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Jump(3),
+        Exit::Branch {
+            taken: 1,
+            not_taken: 5,
+        },
+        Exit::Jump(5),
+        Exit::Branch {
+            taken: 6,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 9,
+        },
+        Exit::Jump(12),
+        Exit::Branch {
+            taken: 10,
+            not_taken: 11,
+        },
+        Exit::Jump(12),
+        Exit::Jump(12),
+        Exit::Jump(12),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let node_of = |header: usize| {
+        structured
+            .merges
+            .iter()
+            .find(|merge| merge.selection_header == Some(header))
+            .expect("a synthetic selection merge")
+            .node
+    };
+    let (x1, x2, x3) = (node_of(5), node_of(6), node_of(8));
+    assert_eq!(structured.merge_block(x3).next, Target::Merge(x2));
+    assert_eq!(structured.merge_block(x2).next, Target::Merge(x1));
+    assert_eq!(structured.merge_block(x1).next, Target::Block(12));
+    assert_eq!(structured.merge_block(x1).from_merges, [x2]);
+    assert_eq!(structured.merge_block(x2).from_merges, [x3]);
+    assert_eq!(structured.merge_block(x3).from_blocks, [10, 11]);
+    assert_eq!(structured.merge_block(x2).from_blocks, [9]);
+    assert_eq!(structured.merge_block(x1).from_blocks, [7]);
+    assert_eq!(structured.exit_parent.get(&(10, 12)), Some(&x1));
+    assert_eq!(structured.exit_parent.get(&(9, 12)), Some(&x1));
+}
+
+#[test]
+fn nested_selections_with_two_inner_arms_chain_innermost_first() {
+    // Codex P1 shape (round 1): an outer selection whose first
+    // arm contains a middle selection, both middle arms
+    // containing inner selections, behind a multi-exit loop, all
+    // sharing merge 14 (also reached from 0). Mixed allocation
+    // order (outer, then inners, then middle) used to append the
+    // middle merge after the outer one (`inners -> outer ->
+    // middle -> M`), letting the outer's other arm reach the
+    // middle merge without passing its header. Innermost-first
+    // allocation within the merge group builds `inners ->
+    // middle -> outer -> M`, and `chain_descends_from` refuses
+    // any residual mixed-order claim by name.
+    //   0 -> 14/1; 1 -> 3/2 (LH); 2 -> 1/4 (latch);
+    //   3 -> 4 (break arm); 4 -> 5/8 (outer);
+    //   5 -> 6/7 (middle); 6 -> 10/11 (inner 1);
+    //   7 -> 12/13 (inner 2); 8 -> 9 -> 14; 10,11,12,13 -> 14.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 14,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Jump(4),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 8,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 10,
+            not_taken: 11,
+        },
+        Exit::Branch {
+            taken: 12,
+            not_taken: 13,
+        },
+        Exit::Jump(9),
+        Exit::Jump(14),
+        Exit::Jump(14),
+        Exit::Jump(14),
+        Exit::Jump(14),
+        Exit::Jump(14),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let node_of = |header: usize| {
+        structured
+            .merges
+            .iter()
+            .find(|merge| merge.selection_header == Some(header))
+            .expect("a synthetic selection merge")
+            .node
+    };
+    let (outer, middle, inner1, inner2) = (node_of(4), node_of(5), node_of(6), node_of(7));
+    assert_eq!(structured.merge_block(inner1).next, Target::Merge(middle));
+    assert_eq!(structured.merge_block(inner2).next, Target::Merge(middle));
+    assert_eq!(structured.merge_block(middle).next, Target::Merge(outer));
+    assert_eq!(structured.merge_block(outer).next, Target::Block(14));
+    assert_eq!(structured.merge_block(middle).from_merges, [inner1, inner2]);
+    assert_eq!(structured.merge_block(outer).from_merges, [middle]);
+    assert!(structured.merge_block(middle).from_blocks.is_empty());
+    assert_eq!(structured.merge_block(inner1).from_blocks, [10, 11]);
+    assert_eq!(structured.merge_block(inner2).from_blocks, [12, 13]);
+    assert_eq!(structured.merge_block(outer).from_blocks, [9]);
+    assert_eq!(structured.exit_parent.get(&(10, 14)), Some(&outer));
+    assert_eq!(structured.exit_parent.get(&(12, 14)), Some(&outer));
+}
+
+#[test]
+fn a_synthetic_selection_merge_inside_a_ladder_loop_is_ordered() {
+    // 0 -> 10/1; 1 -> 2/5 (the loop header, also a selection);
+    // 2 -> 3; 3 -> 7/4 (a selection inside the loop merging at
+    // 5, which 1 also reaches directly); 4 -> 5; 5 -> 6;
+    // 6 -> 1/8; 7 -> 5; 8 -> 9/10; 9 -> 10; 10 end. The top-level
+    // ladder for 8 steps through the whole loop, so a synthetic
+    // selection merge for 3 is emitted inside loop_nodes[0] and
+    // skipped in order_nodes (#370).
+    let p = graph(&[
+        Exit::Branch {
+            taken: 10,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Jump(3),
+        Exit::Branch {
+            taken: 7,
+            not_taken: 4,
+        },
+        Exit::Jump(5),
+        Exit::Jump(6),
+        Exit::Branch {
+            taken: 1,
+            not_taken: 8,
+        },
+        Exit::Jump(5),
+        Exit::Branch {
+            taken: 9,
+            not_taken: 10,
+        },
+        Exit::Jump(10),
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let merge = structured
+        .merges
+        .iter()
+        .find(|merge| merge.selection_x)
+        .expect("a synthetic selection merge");
+    assert_eq!(merge.selection_header, Some(3));
+    assert_eq!(merge.after, 5);
+    assert!(
+        !structured.nodes.contains(&Node::Merge(merge.node)),
+        "skipped in top-level order_nodes"
+    );
+    assert_eq!(structured.loop_nodes[0].last(), Some(&Node::Block(8)));
+    let position = |node: Node| {
+        structured.loop_nodes[0]
+            .iter()
+            .position(|&n| n == node)
+            .expect("a node in loop_nodes")
+    };
+    assert!(position(Node::Block(4)) < position(Node::Merge(merge.node)));
+    assert!(position(Node::Block(7)) < position(Node::Merge(merge.node)));
+    assert!(position(Node::Merge(merge.node)) < position(Node::Block(5)));
+}
+
+#[test]
+fn a_synthetic_selection_with_arm_ladder_containing_ordinary_loop_is_planned() {
+    // 0 -> 11/1; 1 -> 2/3; 2 -> 1/4; 3 -> 4 (multi-exit synthetic
+    // loop joining at 4); 4 -> 5/11 (H: selection_x merging at 11);
+    // 5 -> 12/10; 12 -> 6/10 (ladder entered at 5 wholly inside
+    // H's selection_region, stepping through ordinary loop 6..=8
+    // with merge 9 and exiting to 10 in selection_region); 6 -> 7;
+    // 7 -> 8; 8 -> 6/9; 9 -> 10; 10 -> 11; 11 end.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 11,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Jump(4),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 11,
+        },
+        Exit::Branch {
+            taken: 12,
+            not_taken: 10,
+        },
+        Exit::Jump(7),
+        Exit::Jump(8),
+        Exit::Branch {
+            taken: 6,
+            not_taken: 9,
+        },
+        Exit::Jump(10),
+        Exit::Jump(11),
+        Exit::End,
+        Exit::Branch {
+            taken: 6,
+            not_taken: 10,
+        },
+    ]);
+    let structured = plan(&p).expect("structured");
+    let sel = structured
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(4))
+        .expect("selection_x at 4");
+    assert_eq!(sel.after, 11);
+    assert_eq!(structured.ladders.len(), 1);
+    let ladder = &structured.ladders[0];
+    assert_eq!(ladder.entry, 5);
+    assert_eq!(ladder.exits, [Target::Block(10)]);
+    assert!(
+        ladder
+            .steps
+            .iter()
+            .any(|step| matches!(step, LadderStep::Loop(_))),
+        "expected LadderStep::Loop inside arm ladder: {:?}",
+        ladder.steps
+    );
+}
+
+#[test]
+fn arm_ladder_retargeted_to_selection_x_and_kept_refusals_in_cfg() {
+    // Direct unit coverage for #434:
+    // (a) `build_region` retargets ladder exits matching `plan.retarget`
+    // to `Target::Merge(x)`, and `exempt` + Term 5 accept an arm ladder
+    // exiting to `Target::Merge(merge.node)` when `!merge.to_return`.
+    // (b) Kept `"selection merge is a ladder step"` refusals:
+    //     - `in_ladder[merge.after]` (`merge.after < n`)
+    //     - `to_return` `from_blocks` inside an arm ladder
+    let p_retarget = graph(&[
+        Exit::Branch {
+            taken: 7,
+            not_taken: 1,
+        }, // 0 -> M (7) / 1
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        }, // 1 (H) -> arm (2) / P (3)
+        Exit::Jump(7), // 2 -> M (7)
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        }, // 3 (P) -> S (4) / H2 (5)
+        Exit::Jump(7), // 4 (S) -> M (7)
+        Exit::Branch {
+            taken: 4,
+            not_taken: 6,
+        }, // 5 (H2) -> S (4) / A (6)
+        Exit::Jump(7), // 6 (A) -> M (7)
+        Exit::End,     // 7 (M)
+    ]);
+    let n = p_retarget.blocks.len();
+    let blocks = &p_retarget.blocks;
+    let _pdom = post_dominators(blocks).expect("pdom");
+    let order = ir::reverse_postorder(blocks);
+    let mut idx = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        idx[b] = i;
+    }
+    let idom = ir::idoms(blocks, &order, &idx);
+    let mut fake_plan = Plan {
+        nodes: Vec::new(),
+        loops: Vec::new(),
+        entry_preheader: false,
+        selection: vec![None; n],
+        header_body: vec![None; n],
+        ladders: Vec::new(),
+        ladder_at: vec![None; n],
+        in_ladder: vec![None; n],
+        loop_nodes: Vec::new(),
+        back: HashMap::new(),
+        enclosing: vec![Vec::new(); n],
+        exit: HashMap::new(),
+        exit_parent: HashMap::new(),
+        merges: Vec::new(),
+        retarget: HashMap::new(),
+        idom: idom.clone(),
+    };
+    let x_node = fake_plan.label_count();
+    fake_plan.merges.push(MergeBlock {
+        which: usize::MAX,
+        node: x_node,
+        after: 7,
+        next: Target::Block(7),
+        from_blocks: vec![2, 4, 6],
+        from_merges: Vec::new(),
+        successors: Vec::new(),
+        edges: Vec::new(),
+        join: Some(7),
+        dispatch_targets: Vec::new(),
+        dispatch_merge: None,
+        dispatch_x: false,
+        to_return: false,
+        from_dispatch: false,
+        carried: Vec::new(),
+        selection_x: true,
+        selection_header: Some(1),
+        selection_region: vec![2, 3, 4, 5, 6],
+    });
+    fake_plan.selection[0] = Some(7);
+    fake_plan.selection[1] = Some(x_node);
+    fake_plan.retarget.insert((2, 7), x_node);
+    fake_plan.retarget.insert((4, 7), x_node);
+    fake_plan.retarget.insert((6, 7), x_node);
+    // Directly construct the retargeted ladder and verify `check_selection_merges`
+    // accepts `Target::Merge(x_node)` via `exempt` + narrowed Term 5, and
+    // refuses `to_return`, `in_ladder[after]`, and outside-loop crossing by name.
+    fake_plan.ladder_at[3] = Some(0);
+    fake_plan.in_ladder[4] = Some(0);
+    fake_plan.in_ladder[5] = Some(0);
+    fake_plan.in_ladder[6] = Some(0);
+    fake_plan.ladders.push(Ladder {
+        entry: 3,
+        steps: vec![
+            LadderStep::Block(5),
+            LadderStep::Block(4),
+            LadderStep::Block(6),
+        ],
+        exits: vec![Target::Merge(x_node)],
+        blocks: vec![false, false, false, true, true, true, true, false],
+    });
+    check_selection_merges(&fake_plan, blocks)
+        .expect("arm ladder exiting to Target::Merge(selection_x) is exempt");
+
+    // 0-exit arm ladder inside `selection_region` with no `from_blocks`
+    // in the ladder is exempt.
+    fake_plan.merges[0].from_blocks = vec![2];
+    fake_plan.ladders[0].exits = Vec::new();
+    check_selection_merges(&fake_plan, blocks)
+        .expect("0-exit arm ladder inside selection_region is exempt");
+    fake_plan.merges[0].from_blocks = vec![2, 4, 6];
+    fake_plan.ladders[0].exits = vec![Target::Merge(x_node)];
+
+    // Kept refusal 1: `to_return` `from_blocks` inside a ladder (Term 5).
+    fake_plan.merges[0].to_return = true;
+    let err = check_selection_merges(&fake_plan, blocks).expect_err("to_return must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "selection merge is a ladder step",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    fake_plan.merges[0].to_return = false;
+
+    // Kept refusal 2: `merge.after` in `in_ladder` (Term 3).
+    fake_plan.in_ladder[7] = Some(0);
+    let err = check_selection_merges(&fake_plan, blocks).expect_err("in_ladder[after] must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "selection merge is a ladder step",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    fake_plan.in_ladder[7] = None;
+
+    // Kept refusal 3: `LadderStep::Loop(c)` whose body contains `selection_x`
+    // escaping `lp_c.body` (Term 6b).
+    fake_plan.loops.push(Loop {
+        header: 1,
+        latches: vec![6],
+        merge: 7,
+        after: 7,
+        successors: vec![7],
+        synthetic: false,
+        continue_node: n,
+        body: vec![false, true, true, true, true, true, true, false],
+    });
+    fake_plan.ladders[0].steps.push(LadderStep::Loop(0));
+    fake_plan.ladders[0].blocks = vec![true, true, true, true, true, true, true, false];
+    let err = check_selection_merges(&fake_plan, blocks)
+        .expect_err("selection_x escaping LadderStep::Loop must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "selection merge is a ladder step",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // Kept refusal 4: `Term 6c` — non-exempt ladder outside `selection_region`
+    // with `LadderStep::Loop(c)` overlapping `selection_region`.
+    fake_plan.loops[0].body = vec![false, false, true, true, true, true, true, false];
+    fake_plan.loops[0].header = 2;
+    fake_plan.ladders[0].entry = 0;
+    fake_plan.ladders[0].blocks = vec![true, false, true, true, true, true, true, false];
+    let err = check_selection_merges(&fake_plan, blocks)
+        .expect_err("outside LadderStep::Loop overlapping selection_region must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "selection merge is a ladder step",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // Kept refusal 5: `in_step(header)` (Term 2).
+    fake_plan.ladders[0].steps = vec![LadderStep::Block(1)];
+    fake_plan.in_ladder[1] = Some(0);
+    let err = check_selection_merges(&fake_plan, blocks).expect_err("in_step(header) must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "selection merge is a ladder step",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn a_selection_whose_merge_is_the_virtual_exit_gets_a_returning_merge() {
+    // #369: 0 -> 4/1; 1 -> 6/2; 2 -> 5/3; 3 -> 2; 4 -> 5; 5, 6 end.
+    // Block 0's arms never reconverge at a real block (their
+    // common post-dominator is the virtual exit 7): one arm
+    // branches (at 1, whose other successor is its merge 2) to a
+    // one-successor synthetic loop exiting to the shared end 5
+    // or to its own end 6, the other arm jumps straight to 5, so
+    // no ladder structures 0 (every ladder would step through
+    // the synthetic loop). The shared region end block 5 branches
+    // to a synthetic selection merge in front of the virtual
+    // exit, which returns; the own end 6 keeps its own return.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 4,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 5,
+            not_taken: 3,
+        },
+        Exit::Jump(2),
+        Exit::Jump(5),
+        Exit::End,
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let merge = structured
+        .merges
+        .iter()
+        .find(|merge| merge.selection_x)
+        .expect("a synthetic selection merge");
+    assert!(merge.to_return);
+    assert_eq!(merge.selection_header, Some(0));
+    assert_eq!(merge.after, 7, "the virtual exit is not a block");
+    assert_eq!(merge.join, None);
+    // Only the shared end 5 branches to it: the own end 6 sits in
+    // block 1's arm, whose merge is block 2, so it keeps its own
+    // return (an outer selection's merge is no structured exit
+    // from block 1's selection).
+    assert_eq!(merge.from_blocks, [5]);
+    assert_eq!(merge.selection_region, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(structured.selection[0], Some(merge.node));
+    assert_eq!(structured.selection[1], Some(2), "block 1's plain merge");
+    assert_eq!(structured.return_merge(5), Some(merge.node));
+    assert_eq!(structured.return_merge(6), None);
+    assert_eq!(structured.return_merge(4), None);
+    assert_eq!(structured.return_merge(0), None);
+    assert!(structured.ladders.is_empty(), "{:?}", structured.ladders);
+    assert_eq!(structured.loops[0].successors, [5], "the loop in the arm");
+    assert!(structured.loops[0].synthetic, "its exit 5 is shared");
+    let position = |node: Node| {
+        structured
+            .nodes
+            .iter()
+            .position(|&n| n == node)
+            .expect("an emitted node")
+    };
+    assert!(position(Node::Block(5)) < position(Node::Merge(merge.node)));
+}
+
+#[test]
+fn a_virtual_exit_merge_whose_ends_are_dispatch_arms_is_refused() {
+    // #369 shape with the direct edge kept: 0 -> 3/1; 1 -> 2/4;
+    // 2 -> 1/3; 3, 4 end. Block 0's arms never reconverge, but
+    // both region end blocks are arms of the multi-exit loop's
+    // dispatch (successors 3 reached also directly from 0, and
+    // 4), so neither may branch to a returning merge for block
+    // 0 - an outer selection's merge is no structured exit from
+    // the dispatch - and no end block is left to branch to it:
+    // refused by name.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 3,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::End,
+        Exit::End,
+    ]);
+    assert_eq!(refusal(&p), "selection merge does not nest");
+}
+
+#[test]
+fn a_virtual_exit_merge_never_retargets_a_dispatch_arm() {
+    // 0 -> 4/1; 1 -> 5/2; 2 -> 9/3; 3 -> 2; 4 -> 6; 6 -> 7/8;
+    // 7 -> 6/10; 5, 8, 9, 10 end. Block 0's arms never reconverge:
+    // one arm reaches the shared end 9 through its loop (block
+    // 1's plain merge is 2), the other arm is a multi-exit loop
+    // dispatching to ends 8 and 10. Block 0 gets a returning
+    // merge, and only the shared end 9 branches to it: the
+    // dispatch arms 8 and 10 (and the own end 5 in block 1's arm)
+    // keep their own returns, never retargeted.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 4,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 5,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 9,
+            not_taken: 3,
+        },
+        Exit::Jump(2),
+        Exit::Jump(6),
+        Exit::End,
+        Exit::Branch {
+            taken: 7,
+            not_taken: 8,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 10,
+        },
+        Exit::End,
+        Exit::End,
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    let merge = structured
+        .merges
+        .iter()
+        .find(|merge| merge.selection_x && merge.to_return)
+        .expect("a returning synthetic selection merge");
+    assert_eq!(merge.from_blocks, [9], "only the shared end branches to it");
+    assert_eq!(structured.return_merge(9), Some(merge.node));
+    assert_eq!(
+        structured.return_merge(8),
+        None,
+        "dispatch arm keeps its return"
+    );
+    assert_eq!(
+        structured.return_merge(10),
+        None,
+        "dispatch arm keeps its return"
+    );
+    assert_eq!(
+        structured.return_merge(5),
+        None,
+        "block 1's arm keeps its return"
+    );
+}
+
+#[test]
+fn a_virtual_exit_selection_with_synthetic_loop_and_shared_end_ladders() {
+    // 0 -> 1/4; 1 -> 2/3; 2 -> 1; 4 -> 3/5; 3, 5 end. Block 0
+    // dominates both the single-exit synthetic loop at 1 (after=3)
+    // and block 4 -> {3, 5}, so Tier 2 structures block 0 as a
+    // 0-exit ladder stepping through `LadderStep::Loop(0)`, 4, 3,
+    // and 5 (#435 S2).
+    let p = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Jump(1),
+        Exit::End,
+        Exit::Branch {
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    assert!(structured.loops[0].synthetic);
+    assert!(
+        !structured.merges.iter().any(|m| m.selection_x),
+        "no selection_x needed: {:?}",
+        structured.merges
+    );
+    assert_eq!(structured.ladders.len(), 1);
+    assert_eq!(structured.ladders[0].entry, 0);
+    assert!(structured.ladders[0].exits.is_empty());
+    assert_eq!(
+        structured.ladders[0].steps,
+        [
+            LadderStep::Loop(0),
+            LadderStep::Block(4),
+            LadderStep::Block(3),
+            LadderStep::Block(5),
+        ]
+    );
+}
+
+#[test]
+fn extended_shared_merge_ladders_s1_to_s4_and_kept_s5_refusals() {
+    // S1: non-dominated 1-exit ladder behind a multi-exit loop.
+    // 0 -> {9(M), 1(LH)}; 1 -> {2, 3(E1)}; 2 -> {1, 4(E2)};
+    // 3 -> 5(P); 4 -> 5(P); 5(P) -> {7(S), 6(H)};
+    // 6(H) -> {7(S), 8(A)}; 7 -> 9; 8 -> 9; 9 end.
+    let s1 = graph(&[
+        Exit::Branch {
+            taken: 9,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Jump(5),
+        Exit::Jump(5),
+        Exit::Branch {
+            taken: 7,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 7,
+            not_taken: 8,
+        },
+        Exit::Jump(9),
+        Exit::Jump(9),
+        Exit::End,
+    ]);
+    let s1_plan = plan(&s1).expect("S1 must plan");
+    assert_eq!(s1_plan.ladders.len(), 1);
+    assert_eq!(s1_plan.ladders[0].entry, 5);
+    assert_eq!(s1_plan.ladders[0].exits, [Target::Block(9)]);
+
+    // S3: split loop header starting a short-circuit DAG.
+    // 0 -> 1(L_hdr); 1 -> {3(S), 2(H)}; 2 -> {3(S), 4(A)};
+    // 3 -> 5(M); 4 -> 5(M); 5 -> {1, 6}; 6 end.
+    let s3 = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 3,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(5),
+        Exit::Jump(5),
+        Exit::Branch {
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::End,
+    ]);
+    let s3_plan = plan(&s3).expect("S3 must plan");
+    assert_eq!(s3_plan.ladders.len(), 1);
+    assert_eq!(s3_plan.ladders[0].entry, 1);
+    assert!(s3_plan.header_body[1].is_some());
+    assert_eq!(s3_plan.ladders[0].exits, [Target::Block(5)]);
+
+    // S4: early-return continuing-join frontier (non-dominated).
+    // 0 -> {8(M), 1(LH)}; 1 -> {2, 3(E1)}; 2 -> {1, 4(E2)};
+    // 3 -> 5(P); 4 -> 5(P); 5(P) -> {6(S1), 7(H)};
+    // 7(H) -> {9(S2), 10(EarlyRet)}; 6 -> 8; 9 -> 8; 8, 10 end.
+    let s4 = graph(&[
+        Exit::Branch {
+            taken: 8,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Jump(5),
+        Exit::Jump(5),
+        Exit::Branch {
+            taken: 6,
+            not_taken: 7,
+        },
+        Exit::Jump(8),
+        Exit::Branch {
+            taken: 9,
+            not_taken: 10,
+        },
+        Exit::End,
+        Exit::Jump(8),
+        Exit::End,
+    ]);
+    let s4_plan = plan(&s4).expect("S4 must plan");
+    assert_eq!(s4_plan.ladders.len(), 1);
+    assert_eq!(s4_plan.ladders[0].entry, 5);
+    assert_eq!(s4_plan.ladders[0].exits, [Target::Block(8)]);
+
+    // S5a: multi-exit synthetic loop inside a shared-arm DAG plans via Tier 3.
+    // 0(P) -> {1(H), 5(S)}; 1(H) -> {2(LH), 5(S)};
+    // 2(LH) -> {6(M), 3(body)}; 3(body) -> {2(LH), 4(E1)};
+    // 4(E1) -> 6(M); 5(S) -> 6(M); 6 end.
+    let s5 = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Jump(6),
+        Exit::Jump(6),
+        Exit::End,
+    ]);
+    let s5_plan = plan(&s5).expect("S5 must plan");
+    assert_eq!(s5_plan.ladders.len(), 1);
+    assert!(s5_plan.ladders[0].steps.contains(&LadderStep::Loop(0)));
+    assert_eq!(s5_plan.ladders[0].exits, [Target::Block(6)]);
+    assert!(matches!(
+        s5_plan.loop_nodes[0].last(),
+        Some(&Node::Merge(x)) if s5_plan.merge_block(x).dispatch_x
+    ));
+}
+
+#[test]
+fn a_loop_header_whose_arms_meet_only_at_the_virtual_exit_uses_a_ladder() {
+    // 0 -> 1; 1 -> 2/5 (loop header); 2 -> 6/3; 3 -> 4/7; 4 -> 1 (latch);
+    // 5 -> 4; 6, 7 end. Multi-exit loop whose header's arms only meet at
+    // the virtual exit: deferred and lowered as a split loop-header ladder.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 7,
+        },
+        Exit::Jump(1),
+        Exit::Jump(4),
+        Exit::End,
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("multi-exit deferred header");
+    assert!(structured.header_body[1].is_some(), "{structured:?}");
+    assert!(structured.ladder_at[1].is_some(), "{structured:?}");
+    assert_eq!(structured.selection[1], None);
+}
+
+#[test]
+fn a_loop_header_whose_arms_never_reconverge_uses_a_ladder() {
+    // 0 -> 1; 1 -> 5/2 (loop header, also a selection); 2 -> 3;
+    // 3 -> 1/6 (latch or own end); 5 -> 4/3; 4, 6 end.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 2,
+        },
+        Exit::Jump(3),
+        Exit::Branch {
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::End,
+        Exit::Branch {
+            taken: 4,
+            not_taken: 3,
+        },
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("non-reconverging multi-exit deferred header");
+    assert!(structured.header_body[1].is_some(), "{structured:?}");
+    assert!(structured.ladder_at[1].is_some(), "{structured:?}");
+    assert_eq!(structured.selection[1], None);
+}
+
+#[test]
+fn allocate_refuses_a_virtual_exit_merge_for_a_header_inside_a_loop() {
+    // The allocator's own guard (#369): a header inside a loop
+    // whose arms meet only at the virtual exit gets no returning
+    // merge. Graph shapes inside a loop are retargeted to the
+    // loop's merge first, so this shapes the allocator directly
+    // with a fabricated plan whose enclosing list puts block 0 in
+    // a loop it does not head.
+    let program = graph(&[
+        Exit::Branch {
+            taken: 3,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::End,
+        Exit::End,
+    ]);
+    let blocks = &program.blocks;
+    let n = blocks.len();
+    let pdom = post_dominators(blocks).expect("post-dominators");
+    let order = ir::reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &block) in order.iter().enumerate() {
+        index[block] = i;
+    }
+    let idom = ir::idoms(blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        let parent = idom[b];
+        if parent == b || parent == usize::MAX {
+            return false;
+        }
+        b = parent;
+    };
+    let mut plan = Plan {
+        nodes: Vec::new(),
+        loops: vec![Loop {
+            header: 1,
+            latches: vec![2],
+            merge: 3,
+            after: 3,
+            successors: vec![3, 4],
+            synthetic: true,
+            continue_node: n,
+            body: vec![true, true, true, false, false],
+        }],
+        entry_preheader: false,
+        selection: vec![None; n],
+        header_body: vec![None; n],
+        ladders: Vec::new(),
+        ladder_at: vec![None; n],
+        in_ladder: vec![None; n],
+        loop_nodes: Vec::new(),
+        back: HashMap::new(),
+        enclosing: vec![vec![0], vec![0], vec![0], vec![], vec![]],
+        exit: HashMap::new(),
+        exit_parent: HashMap::new(),
+        merges: Vec::new(),
+        retarget: HashMap::new(),
+        idom: Vec::new(),
+    };
+    match allocate_selection_merge(&mut plan, blocks, &pdom, &dominates, 0) {
+        Err(crate::ShaderError::Unsupported {
+            what: "selection merge does not nest",
+            ..
+        }) => {}
+        other => panic!("expected the nest refusal, got {other:?}"),
+    }
+    assert!(plan.merges.is_empty(), "nothing was allocated");
+}

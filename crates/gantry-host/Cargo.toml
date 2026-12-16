@@ -1,0 +1,50 @@
+[package]
+name = "gantry-host"
+description = "Vulkan host for D3D12-family runtimes: resources, barriers, descriptors, pipelines"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[dependencies]
+ash = { version = "0.38", features = ["loaded"] }
+anyhow = "1"
+naga = { version = "30", features = ["wgsl-in", "spv-out"], optional = true }
+gfx10-spv = { path = "../gfx10-spv" }
+gantry-host-api = { path = "../gantry-host-api" }
+
+[features]
+# WGSL -> SPIR-V (naga) for the host's own test shaders and the demos that use
+# them. Off by default: no shipping shader path needs it.
+wgsl = ["dep:naga"]
+
+# The demos that compile WGSL test shaders (`pipeline::wgsl_to_spirv`, directly
+# or through `graphics::triangle_shaders`). Every other bin keeps
+# autodiscovery.
+[[bin]]
+name = "commands"
+path = "src/bin/commands.rs"
+required-features = ["wgsl"]
+
+[[bin]]
+name = "compute"
+path = "src/bin/compute.rs"
+required-features = ["wgsl"]
+
+[[bin]]
+name = "edge"
+path = "src/bin/edge.rs"
+required-features = ["wgsl"]
+
+[[bin]]
+name = "graphics"
+path = "src/bin/graphics.rs"
+required-features = ["wgsl"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }

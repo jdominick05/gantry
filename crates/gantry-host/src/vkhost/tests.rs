@@ -1,0 +1,1261 @@
+//! Device-free checks of `VkHost`'s bookkeeping and report arithmetic. The
+//! device proof is `resources --vkhost`.
+
+use super::*;
+
+const TOKEN: u64 = TOKEN_TAG | 7;
+const BASE: u64 = 0x1_0000;
+
+fn table() -> BufferTable<&'static str> {
+    BufferTable::new(HostToken::new(TOKEN))
+}
+
+fn upload(size: u64) -> BufferDesc {
+    BufferDesc::new(size, BufferUsage::STAGING).in_memory(MemoryClass::Upload)
+}
+
+/// A range over `storage` as host `token` would mint it. The ranges here are
+/// only ever unmapped, never read or written.
+fn range(storage: &mut [u8], buffer: BufferId, offset: u64, token: u64) -> MappedRange<'static> {
+    // SAFETY: `storage` outlives every range built from it in these tests, is
+    // not otherwise accessed while the range exists, and is exactly `len`
+    // bytes.
+    unsafe {
+        MappedRange::new(
+            buffer,
+            offset,
+            storage.len() as u64,
+            storage.as_mut_ptr() as usize,
+            HostToken::new(token),
+        )
+    }
+}
+
+#[test]
+fn a_destroyed_id_is_rejected_after_its_slot_is_reused() {
+    let mut table = table();
+    let first = table.insert(upload(64), Some(BASE), "first");
+    assert_eq!(table.destroy(first), Some("first"));
+    assert_eq!(table.desc(first), Err(GpuError::InvalidHandle));
+
+    // The slot is reused with the next generation, and the old id names
+    // nothing: not the description, the payload or a mapping.
+    let second = table.insert(upload(32), Some(BASE), "second");
+    assert_eq!(second.index(), first.index());
+    assert_ne!(second.generation(), first.generation());
+    assert_eq!(table.desc(first), Err(GpuError::InvalidHandle));
+    assert_eq!(table.payload(first).err(), Some(GpuError::InvalidHandle));
+    assert_eq!(table.map(first, 0, 4), Err(GpuError::InvalidHandle));
+    assert_eq!(table.desc(second).unwrap().size, 32);
+    assert_eq!(table.payload(second), Ok(&"second"));
+
+    // A second destroy, and a destroy of an id never minted, are no-ops.
+    assert_eq!(table.destroy(first), None);
+    assert_eq!(table.destroy(BufferId::new(9, 0)), None);
+    assert_eq!(table.payload(second), Ok(&"second"));
+}
+
+#[test]
+fn a_slot_at_the_last_generation_is_retired() {
+    let mut table = table();
+    let first = table.insert(upload(4), Some(BASE), "first");
+    table.slots[first.index() as usize].generation = u32::MAX;
+    let last = BufferId::new(first.index(), u32::MAX);
+    assert_eq!(table.destroy(last), Some("first"));
+    // Wrapping to generation 0 would let `first` alias the new buffer, so the
+    // slot is never handed out again.
+    let next = table.insert(upload(4), Some(BASE), "next");
+    assert_ne!(next.index(), first.index());
+    assert_eq!(table.desc(last), Err(GpuError::InvalidHandle));
+    assert_eq!(table.desc(first), Err(GpuError::InvalidHandle));
+}
+
+#[test]
+fn a_mapping_follows_the_window_rules() {
+    let mut table = table();
+    let buffer = table.insert(upload(16), Some(BASE), "upload");
+    let device = table.insert(
+        BufferDesc::new(16, BufferUsage::VERTEX),
+        Some(BASE),
+        "device",
+    );
+
+    assert_eq!(
+        table.map(buffer, 0, 0),
+        Err(GpuError::InvalidArgument("zero-size mapping"))
+    );
+    // A device-local buffer is refused even when its memory happens to be
+    // host-visible: the class decides, and the table drops the host address.
+    assert_eq!(
+        table.map(device, 0, 16),
+        Err(GpuError::Unsupported("device-local memory is not mappable"))
+    );
+    assert_eq!(table.map(buffer, 15, 2), Err(GpuError::OutOfRange));
+    assert_eq!(table.map(buffer, 1, u64::MAX), Err(GpuError::OutOfRange));
+    assert_eq!(table.map(buffer, 16, 1), Err(GpuError::OutOfRange));
+
+    // The address is the window's first byte, and only one window is open.
+    assert_eq!(table.map(buffer, 4, 12), Ok(BASE + 4));
+    assert_eq!(
+        table.map(buffer, 0, 4),
+        Err(GpuError::InvalidArgument("buffer is already mapped"))
+    );
+
+    // Only the open window, from this host, closes it.
+    let mut storage = [0u8; 12];
+    assert_eq!(table.unmap(&range(&mut storage, buffer, 0, TOKEN)), None);
+    assert_eq!(
+        table.map(buffer, 0, 4),
+        Err(GpuError::InvalidArgument("buffer is already mapped"))
+    );
+    assert_eq!(table.unmap(&range(&mut storage, buffer, 4, TOKEN)), None);
+    assert_eq!(table.map(buffer, 15, 1), Ok(BASE + 15));
+}
+
+#[test]
+fn another_hosts_range_is_ignored() {
+    // Two hosts can mint the same id; a range from the other one must not
+    // close this host's window.
+    let mut table = table();
+    let buffer = table.insert(upload(8), Some(BASE), "upload");
+    assert_eq!(table.map(buffer, 0, 8), Ok(BASE));
+    let mut storage = [0u8; 8];
+    assert_eq!(table.unmap(&range(&mut storage, buffer, 0, 1)), None);
+    assert_eq!(
+        table.map(buffer, 0, 8),
+        Err(GpuError::InvalidArgument("buffer is already mapped"))
+    );
+
+    // ... even when it was waiting to release the buffer.
+    assert_eq!(table.destroy(buffer), None);
+    assert_eq!(table.unmap(&range(&mut storage, buffer, 0, 1)), None);
+    assert_eq!(table.desc(buffer).unwrap().size, 8);
+    assert_eq!(
+        table.unmap(&range(&mut storage, buffer, 0, TOKEN)),
+        Some("upload")
+    );
+}
+
+#[test]
+fn destroying_a_mapped_buffer_waits_for_its_unmap() {
+    let mut table = table();
+    let buffer = table.insert(upload(8), Some(BASE), "mapped");
+    assert_eq!(table.map(buffer, 0, 8), Ok(BASE));
+
+    // The storage stays alive, and the id keeps answering, until the window
+    // closes; the window is still the only one.
+    assert_eq!(table.destroy(buffer), None);
+    assert_eq!(table.destroy(buffer), None);
+    assert_eq!(table.desc(buffer).unwrap().size, 8);
+    assert_eq!(
+        table.map(buffer, 0, 8),
+        Err(GpuError::InvalidArgument("buffer is already mapped"))
+    );
+
+    let mut storage = [0u8; 8];
+    assert_eq!(
+        table.unmap(&range(&mut storage, buffer, 0, TOKEN)),
+        Some("mapped")
+    );
+    assert_eq!(table.desc(buffer), Err(GpuError::InvalidHandle));
+    assert_eq!(table.destroy(buffer), None);
+    assert_eq!(table.unmap(&range(&mut storage, buffer, 0, TOKEN)), None);
+}
+
+#[test]
+fn an_unmap_without_a_pending_destroy_keeps_the_buffer() {
+    let mut table = table();
+    let buffer = table.insert(upload(8), Some(BASE), "kept");
+    assert_eq!(table.map(buffer, 0, 8), Ok(BASE));
+    let mut storage = [0u8; 8];
+    assert_eq!(table.unmap(&range(&mut storage, buffer, 0, TOKEN)), None);
+    assert_eq!(table.payload(buffer), Ok(&"kept"));
+    assert_eq!(table.destroy(buffer), Some("kept"));
+}
+
+#[test]
+fn teardown_drains_every_payload() {
+    let mut table = table();
+    let mapped = table.insert(upload(8), Some(BASE), "mapped");
+    let pending = table.insert(upload(8), Some(BASE), "pending");
+    let gone = table.insert(upload(8), Some(BASE), "gone");
+    table.insert(upload(8), Some(BASE), "plain");
+    table.map(mapped, 0, 8).unwrap();
+    table.map(pending, 0, 8).unwrap();
+    assert_eq!(table.destroy(pending), None);
+    assert_eq!(table.destroy(gone), Some("gone"));
+
+    let mut drained = table.drain();
+    drained.sort_unstable();
+    assert_eq!(drained, ["mapped", "pending", "plain"]);
+    assert!(table.drain().is_empty());
+}
+
+#[test]
+fn a_host_visible_buffer_without_a_mapping_is_refused() {
+    // The table cannot map what the allocator did not map; creation refuses
+    // that placement first, so this is the defence behind it.
+    let mut table = table();
+    let buffer = table.insert(upload(8), None, "unmapped");
+    assert_eq!(
+        table.map(buffer, 0, 8),
+        Err(GpuError::Unsupported("host-visible memory"))
+    );
+}
+
+#[test]
+fn descriptions_are_checked_before_any_allocation() {
+    let max = 1 << 20;
+    assert_eq!(
+        check_buffer_desc(&BufferDesc::new(0, BufferUsage::STAGING), max),
+        Err(GpuError::InvalidArgument("zero-size buffer"))
+    );
+    assert_eq!(
+        check_buffer_desc(&BufferDesc::new(16, BufferUsage::NONE), max),
+        Err(GpuError::InvalidArgument("buffer has no usage"))
+    );
+    assert_eq!(
+        check_buffer_desc(&BufferDesc::new(max + 1, BufferUsage::STAGING), max),
+        Err(GpuError::OutOfMemory)
+    );
+    assert_eq!(
+        check_buffer_desc(&BufferDesc::new(max, BufferUsage::STAGING), max),
+        Ok(())
+    );
+    assert_eq!(check_buffer_desc(&upload(1), max), Ok(()));
+}
+
+#[test]
+fn placements_need_a_mapping_and_a_dword_aligned_address() {
+    let device = BufferDesc::new(16, BufferUsage::VERTEX);
+    assert_eq!(check_placement(&device, 0x1000, None), Ok(()));
+    assert_eq!(check_placement(&upload(16), 0x1000, Some(BASE)), Ok(()));
+    assert_eq!(
+        check_placement(&upload(16), 0x1000, None),
+        Err(GpuError::Unsupported("host-visible memory"))
+    );
+    for address in [0, 0x1002] {
+        assert_eq!(
+            check_placement(&device, address, None),
+            Err(GpuError::Unsupported("dword-aligned buffer address"))
+        );
+    }
+}
+
+#[test]
+fn every_usage_flag_reaches_vulkan() {
+    use vk::BufferUsageFlags as F;
+    assert_eq!(buffer_usage(BufferUsage::NONE), F::empty());
+    assert_eq!(
+        buffer_usage(BufferUsage::STAGING),
+        F::TRANSFER_SRC | F::TRANSFER_DST
+    );
+    assert_eq!(buffer_usage(BufferUsage::VERTEX), F::VERTEX_BUFFER);
+    assert_eq!(buffer_usage(BufferUsage::INDEX), F::INDEX_BUFFER);
+    assert_eq!(
+        buffer_usage(BufferUsage::CONSTANT),
+        F::UNIFORM_BUFFER | F::STORAGE_BUFFER
+    );
+    let writable = BufferUsage {
+        unordered_access: true,
+        indirect: true,
+        ..BufferUsage::NONE
+    };
+    assert_eq!(
+        buffer_usage(writable),
+        F::STORAGE_BUFFER | F::INDIRECT_BUFFER
+    );
+}
+
+#[test]
+fn memory_classes_pick_the_allocator_kinds() {
+    assert_eq!(memory_kind(MemoryClass::Device), MemoryKind::Device);
+    assert_eq!(memory_kind(MemoryClass::Upload), MemoryKind::Upload);
+    assert_eq!(memory_kind(MemoryClass::Readback), MemoryKind::Readback);
+}
+
+#[test]
+fn features_report_limits_and_only_implemented_capabilities() {
+    let limits = vk::PhysicalDeviceLimits {
+        max_image_dimension2_d: 16384,
+        max_image_dimension3_d: 2048,
+        max_image_array_layers: 2048,
+        max_push_constants_size: 256,
+        max_vertex_input_bindings: 32,
+        ..Default::default()
+    };
+    let features = host_features(
+        &limits,
+        1 << 30,
+        false,
+        A8Support::NONE,
+        false,
+        false,
+        false,
+        0,
+        false,
+    );
+    assert_eq!(features.max_texture_2d, 16384);
+    assert_eq!(features.a8, A8Support::NONE);
+    assert!(!features.texture_compression_bc);
+    assert!(
+        host_features(
+            &limits,
+            1 << 30,
+            false,
+            A8Support::NONE,
+            true,
+            false,
+            false,
+            0,
+            false
+        )
+        .texture_compression_bc
+    );
+    assert_eq!(features.max_texture_3d, 2048);
+    assert_eq!(features.max_array_layers, 2048);
+    assert_eq!(features.max_mip_levels, 15);
+    assert_eq!(features.max_buffer_bytes, 1 << 30);
+    assert_eq!(features.max_root_constants_dwords, 64);
+    assert_eq!(features.max_vertex_buffers, 32);
+    // (#177, #326) The heap bound (2^22 slots, RFC 0013 section 17.1), which
+    // 32-byte records of a 1 GiB buffer hold; a smaller buffer limit holds
+    // fewer.
+    assert_eq!(features.max_descriptor_heap_size, 1 << 22);
+    assert_eq!(
+        host_features(
+            &limits,
+            32 * 1000 + 31,
+            false,
+            A8Support::NONE,
+            false,
+            false,
+            false,
+            0,
+            false
+        )
+        .max_descriptor_heap_size,
+        1000
+    );
+
+    // Mapped buffers (#153), fences (#155), render passes (#161) and heaps
+    // in buffer memory (#177) are the capabilities these slices implement;
+    // the swapchain (#165) needs a context opened with a window.
+    assert!(features.coherent_memory);
+    assert!(features.timeline_fences);
+    assert!(features.dynamic_rendering);
+    assert!(features.descriptor_buffers);
+    assert!(!features.single_plane_swapchain);
+    let windowed = host_features(
+        &limits,
+        1 << 30,
+        true,
+        A8Support::NONE,
+        false,
+        false,
+        false,
+        0,
+        false,
+    );
+    assert!(windowed.single_plane_swapchain);
+    assert_eq!(
+        HostFeatures {
+            single_plane_swapchain: false,
+            ..windowed
+        },
+        features,
+        "a window changes no other flag or limit"
+    );
+    // (#189) RFC 0010's global barriers are one `vkCmdPipelineBarrier2`; its
+    // other two groups wait for their slices.
+    assert!(features.global_barriers);
+    assert!(!features.memory_commands);
+    assert!(!features.value_waits);
+    // RFC 0009 capabilities enabled on VkHost (#272).
+    assert!(features.indirect_draws);
+    assert!(features.selective_depth_stencil_clears);
+    assert!(!features.queries);
+    assert!(!features.timestamps);
+    assert_eq!(features.timestamp_frequency, 0);
+    let timed = host_features(
+        &limits,
+        1 << 30,
+        false,
+        A8Support::NONE,
+        false,
+        true,
+        true,
+        100_000_000,
+        false,
+    );
+    assert!(timed.queries);
+    assert!(timed.timestamps);
+    assert_eq!(timed.timestamp_frequency, 100_000_000);
+    // (#274) `samplerMirrorClampToEdge` is reported exactly as the context
+    // says, and changes no other flag or limit.
+    assert!(!features.sampler_mirror_once);
+    let mirrored = host_features(
+        &limits,
+        1 << 30,
+        false,
+        A8Support::NONE,
+        false,
+        false,
+        false,
+        0,
+        true,
+    );
+    assert!(mirrored.sampler_mirror_once);
+    assert_eq!(
+        HostFeatures {
+            sampler_mirror_once: false,
+            ..mirrored
+        },
+        features
+    );
+    // (RFC 0014 H3) `host_features` leaves `mesh_shaders` to the constructor,
+    // which sets it from the device's enabled feature, like the sampler fields.
+    assert!(!features.mesh_shaders);
+    assert!(!features.sparse_resources);
+    // (RFC 0012 SX1) `host_features` leaves the four sampler fields to their
+    // owners: `extended_samplers` follows the texture set and is set where the
+    // set is created, `sampler_reduction` also needs the device and is set there (SX2), and
+    // custom colours wait for SX3.
+    assert!(!features.extended_samplers);
+    assert!(!features.sampler_reduction);
+    assert!(!features.sampler_custom_border_colors);
+    assert_eq!(features.max_custom_border_colors, 0);
+    // (RFC 0013 VH1) A heap root needs no device feature: the host sets the
+    // flag, and the texture set's sentinels belong to the constructor.
+    assert!(features.descriptor_heap_roots);
+    // The stencil reference is `vkCmdSetStencilReference`, core Vulkan: no
+    // device feature gates it.
+    assert!(features.stencil_reference);
+    // (#360) The depth bounds range and conservative rasterization are the
+    // constructor's, set from the device's feature and extension like the
+    // mesh flag: `host_features` leaves both false.
+    assert!(!features.depth_bounds);
+    assert!(!features.conservative_rasterization);
+    // (#373) `VK_KHR_fragment_shader_barycentric` likewise.
+    assert!(!features.fragment_shader_barycentric);
+
+    // RFC 0008 section 2.3: the push-constant block when it is the smaller.
+    let small = vk::PhysicalDeviceLimits {
+        max_push_constants_size: 128,
+        ..limits
+    };
+    assert_eq!(
+        host_features(
+            &small,
+            1,
+            false,
+            A8Support::NONE,
+            false,
+            false,
+            false,
+            0,
+            false
+        )
+        .max_root_constants_dwords,
+        32
+    );
+}
+
+#[test]
+fn mip_chains_end_at_one_texel() {
+    assert_eq!(mip_levels(0), 0);
+    assert_eq!(mip_levels(1), 1);
+    assert_eq!(mip_levels(2), 2);
+    assert_eq!(mip_levels(16383), 14);
+    assert_eq!(mip_levels(16384), 15);
+    assert_eq!(mip_levels(u32::MAX), 32);
+}
+
+#[test]
+fn the_largest_buffer_is_one_allocation() {
+    // maxBufferSize decides when it is the smaller.
+    assert_eq!(max_buffer_bytes(1 << 30, 4 << 30), 1 << 30);
+    // Otherwise the largest allocation, rounded down to the allocator's
+    // 64 KiB block granularity.
+    assert_eq!(max_buffer_bytes(1 << 40, (4 << 30) + 123), 4 << 30);
+}
+
+#[test]
+fn versions_decode_per_vendor() {
+    // The instance asks for 1.3, so a 1.4 device still runs at 1.3.
+    assert_eq!(api_version(vk::make_api_version(0, 1, 4, 309)), (1, 3));
+    assert_eq!(api_version(vk::make_api_version(0, 1, 3, 250)), (1, 3));
+    // VK_MAKE_VERSION packing (AMD, Mesa).
+    assert_eq!(driver_version(0x1002, (2 << 22) | (1 << 12) | 302), (2, 1));
+    // NVIDIA's 10.8.8.6 packing.
+    assert_eq!(driver_version(0x10de, (580 << 22) | (97 << 14)), (580, 97));
+}
+
+#[test]
+fn only_integrated_and_cpu_devices_share_memory() {
+    assert!(unified_memory(vk::PhysicalDeviceType::INTEGRATED_GPU));
+    assert!(unified_memory(vk::PhysicalDeviceType::CPU));
+    assert!(!unified_memory(vk::PhysicalDeviceType::DISCRETE_GPU));
+    assert!(!unified_memory(vk::PhysicalDeviceType::VIRTUAL_GPU));
+}
+
+#[test]
+fn the_budget_sums_device_local_heaps_only() {
+    let mut memory = vk::PhysicalDeviceMemoryProperties {
+        memory_heap_count: 3,
+        ..Default::default()
+    };
+    memory.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    memory.memory_heaps[2].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    let mut budget = [0u64; vk::MAX_MEMORY_HEAPS];
+    budget[0] = 16 << 30;
+    budget[1] = 32 << 30;
+    budget[2] = 256 << 20;
+    // A heap past the count is not a heap.
+    budget[3] = 1 << 40;
+    memory.memory_heaps[3].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    assert_eq!(
+        device_local_budget(&memory, &budget),
+        (16 << 30) + (256 << 20)
+    );
+}
+
+#[test]
+fn allocation_failures_keep_their_category() {
+    let error = |result: vk::Result| allocation_error(&anyhow::Error::from(result));
+    assert_eq!(
+        error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+        GpuError::OutOfMemory
+    );
+    assert_eq!(
+        error(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+        GpuError::OutOfMemory
+    );
+    assert_eq!(error(vk::Result::ERROR_DEVICE_LOST), GpuError::DeviceLost);
+    assert_eq!(
+        allocation_error(&anyhow::anyhow!("no memory type Readback for 16 bytes")),
+        GpuError::Unsupported("memory class")
+    );
+    // A fence wait that runs out of its budget is a timeout, not a failure.
+    assert_eq!(vk_error(vk::Result::TIMEOUT), GpuError::Timeout);
+}
+
+#[test]
+fn tokens_are_distinct_and_never_a_mock_token() {
+    let first = host_token(1);
+    let second = host_token(2);
+    assert_ne!(first, second);
+    // MockHost counts its tokens from 1.
+    for mock in 1..=16 {
+        assert_ne!(first, HostToken::new(mock));
+    }
+}
+
+#[test]
+fn vkhost_is_an_object_safe_send_sync_host() {
+    fn send_sync<T: Send + Sync + 'static>() {}
+    send_sync::<VkHost>();
+    // `Box<dyn HostGpu>` accepts a VkHost; nothing here needs a device.
+    fn boxed(host: VkHost) -> Box<dyn HostGpu> {
+        Box::new(host)
+    }
+    let _ = boxed;
+}
+
+// ── command lists, fences and submission (#155) ─────────────────────────────
+
+use super::commands::{buffer_state, Begin, ListState, Plan, Registry, NOT_RECORDING};
+use crate::barriers::ResourceState as VkState;
+use gantry_host_api::command::BufferRange;
+use gantry_host_api::handle::CommandListTag;
+use gantry_host_api::resource::{ResourceState, SubresourceRange, TextureAspect};
+
+/// Lists carry a name and fences a stand-in semaphore number.
+type TestCommands = Commands<&'static str, u32>;
+
+const NOT_CLOSED: GpuError = GpuError::InvalidArgument("command list is not closed");
+const ALREADY_OPEN: GpuError = GpuError::InvalidArgument("command list is already open");
+const NEVER_SIGNALLED: GpuError =
+    GpuError::InvalidArgument("submission waits on a value that was never signalled");
+const NO_ADVANCE: GpuError = GpuError::InvalidArgument("fence signal does not advance the fence");
+const TOO_FAR: GpuError = GpuError::InvalidArgument("fence signal is too far ahead of the fence");
+
+/// A list that has been begun and ended, ready to submit.
+fn ready_list(commands: &mut TestCommands, name: &'static str) -> CommandListId {
+    let list = commands.create_list(name, CommandListKind::Copy);
+    commands.begun(list, None);
+    commands.ended(list, true);
+    list
+}
+
+/// A plan with every buffer live, every fence counter at `counter` and a
+/// timeline step limit of 100.
+fn plan_at(
+    commands: &TestCommands,
+    desc: &SubmitDesc<'_>,
+    counter: u64,
+) -> GpuResult<Plan<&'static str, u32>> {
+    commands.plan(desc, |_| true, |_| Ok(counter), 100)
+}
+
+#[test]
+fn list_and_fence_ids_are_generational() {
+    let mut registry: Registry<CommandListTag, &str> = Registry::new();
+    let first = registry.insert("first");
+    assert_eq!(registry.remove(first), Some("first"));
+    assert_eq!(registry.get(first).err(), Some(GpuError::InvalidHandle));
+
+    // The slot is reused with the next generation; the old id names nothing.
+    let second = registry.insert("second");
+    assert_eq!(second.index(), first.index());
+    assert_ne!(second.generation(), first.generation());
+    assert_eq!(registry.get(first).err(), Some(GpuError::InvalidHandle));
+    assert_eq!(registry.get_mut(first).err(), Some(GpuError::InvalidHandle));
+    assert_eq!(registry.remove(first), None);
+    assert_eq!(registry.get(second), Ok(&"second"));
+
+    // A slot at the last generation is never handed out again.
+    let last = registry.insert("last");
+    registry.retire_slot_for_test(last.index());
+    let at_max = CommandListId::new(last.index(), u32::MAX);
+    assert_eq!(registry.remove(at_max), Some("last"));
+    let next = registry.insert("next");
+    assert_ne!(next.index(), last.index());
+    assert_eq!(registry.get(at_max).err(), Some(GpuError::InvalidHandle));
+}
+
+/// Whether `used` is a buffer `table` still holds.
+fn live_buffer<T>(table: &BufferTable<T>, used: Used) -> bool {
+    matches!(used, Used::Buffer(buffer) if table.desc(buffer).is_ok())
+}
+
+#[test]
+fn a_list_records_only_between_begin_and_end() {
+    let mut commands = TestCommands::new();
+    let live = |_: Used| true;
+    let list = commands.create_list("list", CommandListKind::Copy);
+
+    // A new list is closed: it records nothing until it is begun.
+    assert_eq!(commands.recording(list, live), Err(NOT_RECORDING));
+    assert_eq!(commands.to_begin(list, 0), Ok(Begin::Reuse("list")));
+    commands.begun(list, None);
+    assert_eq!(commands.list(list).unwrap().state, ListState::Recording);
+    assert_eq!(commands.recording(list, live), Ok("list"));
+    // A second begin is refused while it records.
+    assert_eq!(commands.to_begin(list, 0), Err(ALREADY_OPEN));
+
+    // Ended and not submitted: neither open for recording nor for a begin.
+    commands.ended(list, true);
+    assert_eq!(commands.list(list).unwrap().state, ListState::Ready);
+    assert_eq!(commands.recording(list, live), Err(NOT_RECORDING));
+    assert_eq!(commands.to_begin(list, 0), Err(ALREADY_OPEN));
+
+    // Reset discards the recording from any state.
+    assert_eq!(commands.reset(list), Ok(()));
+    assert_eq!(commands.list(list).unwrap().state, ListState::Closed);
+    commands.begun(list, None);
+    commands.uses(list, &[BufferId::new(0, 0).into()]);
+    assert_eq!(commands.reset(list), Ok(()));
+    assert!(commands.list(list).unwrap().used.is_empty());
+
+    // A failed vkEndCommandBuffer loses the recording and closes the list.
+    commands.begun(list, None);
+    commands.uses(list, &[TextureId::new(0, 0).into()]);
+    commands.ended(list, false);
+    let entry = commands.list(list).unwrap();
+    assert_eq!(entry.state, ListState::Closed);
+    assert!(entry.used.is_empty());
+
+    // A destroyed id is refused everywhere, also after its slot is reused.
+    assert_eq!(commands.destroy_list(list, 0), Some("list"));
+    assert_eq!(
+        commands.to_begin(list, 0).err(),
+        Some(GpuError::InvalidHandle)
+    );
+    assert_eq!(commands.recording(list, live), Err(GpuError::InvalidHandle));
+    assert_eq!(commands.reset(list), Err(GpuError::InvalidHandle));
+    assert_eq!(commands.destroy_list(list, 0), None);
+    let reused = commands.create_list("reused", CommandListKind::Copy);
+    assert_eq!(reused.index(), list.index());
+    assert_eq!(
+        commands.to_begin(list, 0).err(),
+        Some(GpuError::InvalidHandle)
+    );
+    assert_eq!(
+        plan_at(&commands, &SubmitDesc::new(&[list]), 0),
+        Err(GpuError::InvalidHandle)
+    );
+    assert_eq!(commands.to_begin(reused, 0), Ok(Begin::Reuse("reused")));
+}
+
+#[test]
+fn a_list_whose_buffer_was_destroyed_is_refused_until_reset() {
+    let mut buffers = table();
+    let kept = buffers.insert(upload(64), Some(BASE), "kept");
+    let doomed = buffers.insert(upload(64), Some(BASE), "doomed");
+    let mut commands = TestCommands::new();
+    let list = commands.create_list("list", CommandListKind::Copy);
+    commands.begun(list, None);
+    commands.uses(list, &[kept.into(), doomed.into(), kept.into()]);
+    // Each buffer is remembered once.
+    let used = &commands.list(list).unwrap().used;
+    assert_eq!(used.len(), 2);
+    assert!(used.contains(&Used::Buffer(kept)));
+    assert!(used.contains(&Used::Buffer(doomed)));
+    assert_eq!(
+        commands.recording(list, |used| live_buffer(&buffers, used)),
+        Ok("list")
+    );
+
+    // Vulkan invalidated the command buffer: it records and ends nothing.
+    assert_eq!(buffers.destroy(doomed), Some("doomed"));
+    assert_eq!(
+        commands.recording(list, |used| live_buffer(&buffers, used)),
+        Err(GpuError::InvalidHandle)
+    );
+    // A buffer that reuses the slot does not revive it.
+    let reused = buffers.insert(upload(64), Some(BASE), "reused");
+    assert_eq!(reused.index(), doomed.index());
+    assert_eq!(
+        commands.recording(list, |used| live_buffer(&buffers, used)),
+        Err(GpuError::InvalidHandle)
+    );
+
+    // An ended list whose buffer died is refused at submission and stays
+    // ready, so nothing is half submitted.
+    let ended = commands.create_list("ended", CommandListKind::Copy);
+    commands.begun(ended, None);
+    commands.uses(ended, &[kept.into()]);
+    commands.ended(ended, true);
+    assert_eq!(buffers.destroy(kept), Some("kept"));
+    let lists = [ended];
+    let desc = SubmitDesc::new(&lists);
+    assert_eq!(
+        commands.plan(&desc, |used| live_buffer(&buffers, used), |_| Ok(0), 100),
+        Err(GpuError::InvalidHandle)
+    );
+    assert_eq!(commands.list(ended).unwrap().state, ListState::Ready);
+
+    // Reset forgets the dead buffers.
+    commands.reset(list).unwrap();
+    commands.begun(list, None);
+    assert_eq!(
+        commands.recording(list, |used| live_buffer(&buffers, used)),
+        Ok("list")
+    );
+}
+
+#[test]
+fn a_submission_is_checked_whole_before_anything_changes() {
+    let mut commands = TestCommands::new();
+    let ready = ready_list(&mut commands, "ready");
+    let open = commands.create_list("open", CommandListKind::Copy);
+    commands.begun(open, None);
+    let stale_list = commands.create_list("stale", CommandListKind::Copy);
+    commands.destroy_list(stale_list, 0);
+    let fence = commands.create_fence(7, 0);
+    let stale_fence = commands.create_fence(8, 0);
+    commands.destroy_fence(stale_fence, 0);
+    let one = [ready];
+    let twice = [ready, ready];
+    let with_stale = [ready, stale_list];
+    let with_open = [ready, open];
+    let only_open = [open];
+
+    let refusals = [
+        (
+            SubmitDesc::new(&[]),
+            GpuError::InvalidArgument("empty submission"),
+        ),
+        (
+            SubmitDesc::new(&twice),
+            GpuError::InvalidArgument("duplicate command list in submission"),
+        ),
+        (SubmitDesc::new(&with_stale), GpuError::InvalidHandle),
+        (SubmitDesc::new(&with_open), NOT_CLOSED),
+        (
+            SubmitDesc::new(&one).waiting_on(stale_fence, 0),
+            GpuError::InvalidHandle,
+        ),
+        (SubmitDesc::new(&one).waiting_on(fence, 1), NEVER_SIGNALLED),
+        (
+            SubmitDesc::new(&one).signalling(stale_fence, 1),
+            GpuError::InvalidHandle,
+        ),
+        // A timeline semaphore only moves forward.
+        (SubmitDesc::new(&one).signalling(fence, 0), NO_ADVANCE),
+        // maxTimelineSemaphoreValueDifference.
+        (SubmitDesc::new(&one).signalling(fence, 101), TOO_FAR),
+    ];
+    for (desc, expected) in refusals {
+        assert_eq!(plan_at(&commands, &desc, 0), Err(expected), "{desc:?}");
+    }
+    // Nothing changed: the list is still ready and the fence still at 0.
+    assert_eq!(commands.list(ready).unwrap().state, ListState::Ready);
+    let entry = commands.fence_entry(fence).unwrap();
+    assert_eq!((entry.scheduled, entry.last_use), (0, 0));
+
+    // The order: a list before the wait, the wait before the signal.
+    assert_eq!(
+        plan_at(
+            &commands,
+            &SubmitDesc::new(&only_open).waiting_on(fence, 9),
+            0
+        ),
+        Err(NOT_CLOSED)
+    );
+    assert_eq!(
+        plan_at(
+            &commands,
+            &SubmitDesc::new(&one)
+                .waiting_on(fence, 9)
+                .signalling(fence, 0),
+            0
+        ),
+        Err(NEVER_SIGNALLED)
+    );
+    // The step limit is inclusive, and a wait for the initial value is
+    // already met.
+    assert_eq!(
+        plan_at(
+            &commands,
+            &SubmitDesc::new(&one)
+                .waiting_on(fence, 0)
+                .signalling(fence, 100),
+            0
+        ),
+        Ok(Plan {
+            lists: vec!["ready"],
+            wait: None,
+            signal: Some((7, 100)),
+        })
+    );
+}
+
+#[test]
+fn an_accepted_submission_closes_its_lists_and_schedules_its_signal() {
+    let mut commands = TestCommands::new();
+    let first = ready_list(&mut commands, "first");
+    let second = ready_list(&mut commands, "second");
+    let fence = commands.create_fence(3, 5);
+
+    // The lists run in the submission's order.
+    let both = [second, first];
+    let desc = SubmitDesc::new(&both)
+        .waiting_on(fence, 5)
+        .signalling(fence, 6);
+    assert_eq!(
+        plan_at(&commands, &desc, 5),
+        Ok(Plan {
+            lists: vec!["second", "first"],
+            wait: None,
+            signal: Some((3, 6)),
+        })
+    );
+    commands.submitted(&desc, 1);
+    for list in [first, second] {
+        let entry = commands.list(list).unwrap();
+        assert_eq!(
+            (entry.state, entry.submitted, entry.used.len()),
+            (ListState::Closed, 1, 0)
+        );
+    }
+    let entry = commands.fence_entry(fence).unwrap();
+    assert_eq!((entry.scheduled, entry.last_use), (6, 1));
+
+    // The submission consumed the lists; a begin while it runs records into
+    // a fresh pool.
+    assert_eq!(
+        plan_at(&commands, &SubmitDesc::new(&[first]), 6),
+        Err(NOT_CLOSED)
+    );
+    assert_eq!(commands.to_begin(first, 0), Ok(Begin::Fresh));
+
+    // A later submission may wait for the scheduled value: the queue waits
+    // while the counter is below it, and not once it is reached.
+    let third = [ready_list(&mut commands, "third")];
+    let waiting = SubmitDesc::new(&third).waiting_on(fence, 6);
+    assert_eq!(plan_at(&commands, &waiting, 5).unwrap().wait, Some((3, 6)));
+    assert_eq!(plan_at(&commands, &waiting, 6).unwrap().wait, None);
+    assert_eq!(
+        plan_at(&commands, &SubmitDesc::new(&third).waiting_on(fence, 7), 6),
+        Err(NEVER_SIGNALLED)
+    );
+    // The step is measured from the counter, not from the scheduled value.
+    let far = SubmitDesc::new(&third).signalling(fence, 106);
+    assert_eq!(plan_at(&commands, &far, 5), Err(TOO_FAR));
+    assert!(plan_at(&commands, &far, 6).is_ok());
+}
+
+#[test]
+fn begin_reuses_an_idle_pool_and_replaces_one_still_in_flight() {
+    let mut commands = TestCommands::new();
+    // Never submitted: its own pool is reset and reused.
+    let new = commands.create_list("new", CommandListKind::Copy);
+    assert_eq!(commands.to_begin(new, 0), Ok(Begin::Reuse("new")));
+
+    let list = ready_list(&mut commands, "first");
+    commands.submitted(&SubmitDesc::new(&[list]), 3);
+    // Submission 3 has completed: reuse.
+    assert_eq!(commands.to_begin(list, 3), Ok(Begin::Reuse("first")));
+    assert_eq!(commands.to_begin(list, 7), Ok(Begin::Reuse("first")));
+    // It may still run: a fresh pool, never a reset of the old one.
+    assert_eq!(commands.to_begin(list, 2), Ok(Begin::Fresh));
+    commands.begun(list, Some("second"));
+    let entry = commands.list(list).unwrap();
+    assert_eq!(
+        (entry.payload, entry.state, entry.submitted),
+        ("second", ListState::Recording, 0)
+    );
+    // The old pool is released only once submission 3 completes.
+    assert!(commands.due(2).is_empty());
+    assert_eq!(commands.due(3), [Retired::List("first")]);
+
+    // The fresh pool records, ends and submits like the old one, and can be
+    // replaced in turn.
+    commands.ended(list, true);
+    assert_eq!(
+        plan_at(&commands, &SubmitDesc::new(&[list]), 0).map(|plan| plan.lists),
+        Ok(vec!["second"])
+    );
+    commands.submitted(&SubmitDesc::new(&[list]), 4);
+    assert_eq!(commands.to_begin(list, 3), Ok(Begin::Fresh));
+    commands.begun(list, Some("third"));
+    // The newest pool was never submitted, so destroying the list releases
+    // it at once; the one it replaced still waits for submission 4.
+    assert_eq!(commands.destroy_list(list, 3), Some("third"));
+    assert!(commands.due(3).is_empty());
+    assert_eq!(commands.due(4), [Retired::List("second")]);
+
+    // A refused begin replaces nothing.
+    let open = commands.create_list("open", CommandListKind::Copy);
+    commands.begun(open, None);
+    assert_eq!(commands.to_begin(open, 0), Err(ALREADY_OPEN));
+    assert!(commands.due(u64::MAX).is_empty());
+}
+
+#[test]
+fn destroyed_lists_and_fences_wait_for_their_last_submission() {
+    let mut commands = TestCommands::new();
+    let idle = commands.create_list("idle", CommandListKind::Copy);
+    let busy = ready_list(&mut commands, "busy");
+    let waited = commands.create_fence(1, 0);
+    let signalled = commands.create_fence(2, 0);
+    let unused = commands.create_fence(3, 0);
+    let lists = [busy];
+    let desc = SubmitDesc::new(&lists)
+        .waiting_on(waited, 0)
+        .signalling(signalled, 1);
+    plan_at(&commands, &desc, 0).unwrap();
+    commands.submitted(&desc, 4);
+
+    // Never submitted: released at once.
+    assert_eq!(commands.destroy_list(idle, 3), Some("idle"));
+    assert_eq!(commands.destroy_fence(unused, 3), Some(3));
+    // Used by submission 4, which is still running at 3: retired.
+    assert_eq!(commands.destroy_list(busy, 3), None);
+    assert_eq!(commands.destroy_fence(waited, 3), None);
+    assert_eq!(commands.destroy_fence(signalled, 3), None);
+    // The ids are dead at once all the same.
+    assert_eq!(
+        commands.to_begin(busy, 0).err(),
+        Some(GpuError::InvalidHandle)
+    );
+    assert_eq!(commands.fence(signalled), Err(GpuError::InvalidHandle));
+
+    assert!(commands.due(3).is_empty());
+    assert_eq!(
+        commands.due(4),
+        [Retired::List("busy"), Retired::Fence(1), Retired::Fence(2)]
+    );
+    assert!(commands.due(u64::MAX).is_empty());
+
+    // Destroyed after its submission completed: released at once.
+    let done = ready_list(&mut commands, "done");
+    commands.submitted(&SubmitDesc::new(&[done]), 5);
+    assert_eq!(commands.destroy_list(done, 5), Some("done"));
+}
+
+#[test]
+fn teardown_drains_every_list_fence_and_retired_payload() {
+    let mut commands = TestCommands::new();
+    let busy = ready_list(&mut commands, "busy");
+    commands.submitted(&SubmitDesc::new(&[busy]), 1);
+    assert_eq!(commands.destroy_list(busy, 0), None);
+    let open = commands.create_list("open", CommandListKind::Copy);
+    commands.begun(open, None);
+    commands.create_fence(9, 0);
+
+    assert_eq!(
+        commands.drain(),
+        [
+            Retired::List("busy"),
+            Retired::List("open"),
+            Retired::Fence(9)
+        ]
+    );
+    assert!(commands.drain().is_empty());
+}
+
+#[test]
+fn copies_are_checked_in_mocks_order() {
+    let mut table = table();
+    let staging = |size| BufferDesc::new(size, BufferUsage::STAGING);
+    let a = table.insert(staging(64), None, "a");
+    let b = table.insert(staging(64), None, "b");
+    let vertex = table.insert(BufferDesc::new(64, BufferUsage::VERTEX), None, "vertex");
+    let source_only = BufferUsage {
+        copy_source: true,
+        ..BufferUsage::NONE
+    };
+    let source_only = table.insert(BufferDesc::new(64, source_only), None, "source");
+    let gone = table.insert(staging(64), None, "gone");
+    table.destroy(gone);
+    let copy = |src, offset, size, dst, dst_offset| {
+        check_copy(
+            &BufferCopy::new(BufferRange::new(src, offset, size), dst, dst_offset),
+            |id| table.desc(id),
+        )
+    };
+
+    // Accepted: the whole buffer, the last byte, byte-granular offsets and
+    // the two disjoint halves of one buffer.
+    assert_eq!(copy(a, 0, 64, b, 0), Ok(()));
+    assert_eq!(copy(a, 63, 1, b, 63), Ok(()));
+    assert_eq!(copy(a, 1, 6, b, 3), Ok(()));
+    assert_eq!(copy(a, 0, 32, a, 32), Ok(()));
+
+    // Each side's handle, then its usage, then its range; the source first.
+    assert_eq!(copy(gone, 0, 4, b, 0), Err(GpuError::InvalidHandle));
+    assert_eq!(copy(a, 0, 4, gone, 0), Err(GpuError::InvalidHandle));
+    assert_eq!(
+        copy(vertex, 0, 128, gone, 0),
+        Err(GpuError::InvalidArgument(
+            "source buffer is not a copy source"
+        ))
+    );
+    assert_eq!(copy(a, 0, 128, vertex, 0), Err(GpuError::OutOfRange));
+    assert_eq!(
+        copy(a, 0, 4, source_only, 128),
+        Err(GpuError::InvalidArgument(
+            "destination buffer is not a copy destination"
+        ))
+    );
+
+    // Ranges: empty, one past either end, and offsets that wrap.
+    assert_eq!(copy(a, 0, 0, b, 0), Err(GpuError::OutOfRange));
+    assert_eq!(copy(a, 61, 4, b, 0), Err(GpuError::OutOfRange));
+    assert_eq!(copy(a, 0, 4, b, 61), Err(GpuError::OutOfRange));
+    assert_eq!(copy(a, u64::MAX, 2, b, 0), Err(GpuError::OutOfRange));
+    assert_eq!(copy(a, 0, 2, b, u64::MAX), Err(GpuError::OutOfRange));
+
+    // Overlap last, inside one buffer only, in either direction.
+    let overlapping = Err(GpuError::InvalidArgument("overlapping buffer copy"));
+    assert_eq!(copy(a, 0, 32, a, 31), overlapping);
+    assert_eq!(copy(a, 8, 16, a, 0), overlapping);
+    assert_eq!(copy(a, 0, 64, a, 0), overlapping);
+    // A range check still comes first.
+    assert_eq!(copy(a, 0, 33, a, 32), Err(GpuError::OutOfRange));
+}
+
+#[test]
+fn buffer_barriers_translate_neutral_states() {
+    use ResourceState as N;
+    let cases = [
+        // Contents not preserved: nothing earlier to wait for.
+        (N::Undefined, VkState::Common),
+        (N::Common, VkState::Common),
+        (N::ShaderResource, VkState::NonPixelShaderResource),
+        (N::UnorderedAccess, VkState::UnorderedAccess),
+        (N::CopySource, VkState::CopySource),
+        (N::CopyDest, VkState::CopyDest),
+        (N::VertexBuffer, VkState::VertexAndConstantBuffer),
+        (N::IndexBuffer, VkState::IndexBuffer),
+        (N::IndirectArgument, VkState::IndirectArgument),
+    ];
+    for (neutral, translated) in cases {
+        assert_eq!(buffer_state(neutral), Ok(translated), "{neutral:?}");
+    }
+    for texture_only in [
+        N::RenderTarget,
+        N::DepthStencilRead,
+        N::DepthStencilWrite,
+        N::Present,
+    ] {
+        assert_eq!(
+            buffer_state(texture_only),
+            Err(GpuError::InvalidArgument(
+                "buffer barrier names a texture state"
+            )),
+            "{texture_only:?}"
+        );
+    }
+}
+
+#[test]
+fn barrier_batches_are_checked_whole() {
+    use ResourceState as N;
+    let mut table = table();
+    let a = table.insert(upload(16), Some(BASE), "a");
+    let gone = table.insert(upload(16), Some(BASE), "gone");
+    table.destroy(gone);
+    let check = |barriers: &[Barrier]| {
+        super::commands::check_barriers(
+            barriers,
+            |id| table.desc(id),
+            |_| Err(GpuError::InvalidHandle),
+        )
+    };
+    let good = Barrier::buffer(a, N::Common, N::CopySource);
+
+    // An empty batch is legal; same-state and repeated transitions are kept
+    // for the recorder, which merges them.
+    assert_eq!(check(&[]), Ok(vec![]));
+    assert_eq!(
+        check(&[good, Barrier::buffer(a, N::CopySource, N::CopySource)]),
+        Ok(vec![
+            Checked::Buffer(a, VkState::Common, VkState::CopySource),
+            Checked::Buffer(a, VkState::CopySource, VkState::CopySource),
+        ])
+    );
+
+    // One bad barrier refuses the whole batch.
+    let texture = Barrier::texture(
+        TextureId::new(0, 0),
+        SubresourceRange::single(TextureAspect::Color),
+        N::Common,
+        N::ShaderResource,
+    );
+    let refusals = [
+        (
+            Barrier::buffer(gone, N::Common, N::CopySource),
+            GpuError::InvalidHandle,
+        ),
+        // A texture id that names no texture.
+        (texture, GpuError::InvalidHandle),
+        (
+            Barrier::buffer(a, N::CopyDest, N::Undefined),
+            GpuError::InvalidArgument("barrier to the undefined state"),
+        ),
+        (
+            Barrier::buffer(a, N::Common, N::RenderTarget),
+            GpuError::InvalidArgument("buffer barrier names a texture state"),
+        ),
+        (
+            Barrier::buffer(a, N::Present, N::Common),
+            GpuError::InvalidArgument("buffer barrier names a texture state"),
+        ),
+        // The target is checked before its states.
+        (
+            Barrier::buffer(gone, N::Common, N::Undefined),
+            GpuError::InvalidHandle,
+        ),
+    ];
+    for (bad, expected) in refusals {
+        assert_eq!(check(&[good, bad]), Err(expected), "{bad:?}");
+    }
+}
+
+#[test]
+fn buffer_table_resolves_live_addresses_and_drops_destroyed() {
+    let mut table = table();
+    let a = table.insert_with_address(upload(64), None, 0x1000, "a");
+    let b = table.insert_with_address(upload(128), None, 0x2000, "b");
+
+    assert_eq!(table.resolve_address(0), None);
+    assert_eq!(table.resolve_address(0x0FFF), None);
+    assert_eq!(table.resolve_address(0x1000), Some((a, 0, upload(64))));
+    assert_eq!(table.resolve_address(0x103F), Some((a, 63, upload(64))));
+    assert_eq!(table.resolve_address(0x1040), None);
+    assert_eq!(table.resolve_address(0x2010), Some((b, 16, upload(128))));
+
+    table.destroy(a);
+    assert_eq!(table.resolve_address(0x1000), None);
+    assert_eq!(table.resolve_address(0x2010), Some((b, 16, upload(128))));
+
+    // Reusing `a`'s slot with a new address resolves to the new generation.
+    let c = table.insert_with_address(upload(32), None, 0x1000, "c");
+    assert_ne!(c, a);
+    assert_eq!(table.resolve_address(0x1004), Some((c, 4, upload(32))));
+
+    table.drain();
+    assert_eq!(table.resolve_address(0x2010), None);
+}
+
+#[test]
+fn timestamp_support_requires_valid_bits_and_positive_finite_period() {
+    assert_eq!(timestamp_support(0, 10.0), (false, 0));
+    assert_eq!(timestamp_support(64, 0.0), (false, 0));
+    assert_eq!(timestamp_support(64, -1.0), (false, 0));
+    assert_eq!(timestamp_support(64, f32::NAN), (false, 0));
+    assert_eq!(timestamp_support(64, f32::INFINITY), (false, 0));
+    assert_eq!(timestamp_support(64, 10.0), (true, 100_000_000));
+    assert_eq!(timestamp_support(36, 40.0), (true, 25_000_000));
+}
+
+#[test]
+fn pipeline_cache_blob_validation_rejects_truncated_wrong_header_and_mismatch() {
+    let uuid = [7u8; vk::UUID_SIZE];
+    let make = |size: u32, ver: u32, vendor: u32, dev: u32, id: [u8; vk::UUID_SIZE]| {
+        let mut blob = Vec::with_capacity(64);
+        blob.extend_from_slice(&size.to_le_bytes());
+        blob.extend_from_slice(&ver.to_le_bytes());
+        blob.extend_from_slice(&vendor.to_le_bytes());
+        blob.extend_from_slice(&dev.to_le_bytes());
+        blob.extend_from_slice(&id);
+        blob.extend_from_slice(&[0xAA; 16]);
+        blob
+    };
+    let valid = make(32, 1, 0x1002, 0x744c, uuid);
+    assert!(valid_pipeline_cache_blob(&valid, 0x1002, 0x744c, uuid));
+    assert!(valid_pipeline_cache_blob(
+        &valid[..32],
+        0x1002,
+        0x744c,
+        uuid
+    ));
+
+    assert!(!valid_pipeline_cache_blob(&[], 0x1002, 0x744c, uuid));
+    assert!(!valid_pipeline_cache_blob(
+        &valid[..6],
+        0x1002,
+        0x744c,
+        uuid
+    ));
+    assert!(!valid_pipeline_cache_blob(
+        &valid[..31],
+        0x1002,
+        0x744c,
+        uuid
+    ));
+    assert!(!valid_pipeline_cache_blob(
+        &make(28, 1, 0x1002, 0x744c, uuid),
+        0x1002,
+        0x744c,
+        uuid
+    ));
+    assert!(!valid_pipeline_cache_blob(
+        &make(32, 2, 0x1002, 0x744c, uuid),
+        0x1002,
+        0x744c,
+        uuid
+    ));
+    assert!(!valid_pipeline_cache_blob(
+        &make(32, 1, 0x10DE, 0x744c, uuid),
+        0x1002,
+        0x744c,
+        uuid
+    ));
+    assert!(!valid_pipeline_cache_blob(
+        &make(32, 1, 0x1002, 0x9999, uuid),
+        0x1002,
+        0x744c,
+        uuid
+    ));
+    assert!(!valid_pipeline_cache_blob(
+        &make(32, 1, 0x1002, 0x744c, [9u8; vk::UUID_SIZE]),
+        0x1002,
+        0x744c,
+        uuid
+    ));
+}

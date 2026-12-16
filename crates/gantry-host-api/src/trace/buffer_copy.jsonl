@@ -1,0 +1,29 @@
+{"trace":"gantry-hostgpu","version":1,"source_api":"vulkan","payload":"hex","requires":["timeline_fences"]}
+{"op":"create_buffer","id":1,"size":4096,"usage":["copy_source","copy_dest"],"memory":"upload","state":"common","outcome":"ok"}
+{"op":"create_buffer","id":2,"size":4096,"usage":["copy_source","copy_dest"],"memory":"readback","state":"common","outcome":"ok"}
+{"op":"create_buffer","id":3,"size":256,"usage":["copy_source","copy_dest"],"memory":"device","state":"common","outcome":"ok"}
+{"op":"map_buffer","buffer":3,"offset":0,"size":256,"outcome":{"error":{"kind":"unsupported","what":"device-local memory is not mappable"}}}
+{"op":"buffer_desc","buffer":1,"outcome":"ok","desc":{"size":4096,"usage":["copy_source","copy_dest"],"memory":"upload","state":"common"}}
+{"op":"buffer_address","buffer":2,"outcome":"ok"}
+{"op":"map_buffer","buffer":1,"offset":0,"size":4096,"outcome":"ok"}
+{"op":"write","buffer":1,"offset":0,"pattern":"xorshift32","seed":2654435769,"len":4096,"sha256":"84c933f90e873ed2896871ef6e5e5c00f2a8ccf27267d0b7250f345dab137752","outcome":"ok"}
+{"op":"write","buffer":1,"offset":4090,"hex":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","outcome":{"error":{"kind":"out_of_range","what":"value out of range"}}}
+{"op":"unmap_buffer","buffer":1}
+{"op":"create_fence","id":1,"initial":0,"outcome":"ok"}
+{"op":"create_command_list","id":1,"kind":"copy","outcome":"ok"}
+{"op":"begin_command_list","list":1,"outcome":"ok"}
+{"op":"barriers","list":1,"barriers":[{"buffer":1,"before":"common","after":"copy_source"},{"buffer":2,"before":"common","after":"copy_dest"}],"outcome":"ok"}
+{"op":"copy_buffer","list":1,"src":1,"src_offset":0,"size":4096,"dst":2,"dst_offset":0,"outcome":"ok"}
+{"op":"end_command_list","list":1,"outcome":"ok"}
+{"op":"submit","lists":[1],"signal":{"fence":1,"value":1},"outcome":"ok"}
+{"op":"wait_fence","fence":1,"value":1,"timeout_ns":10000000000,"outcome":"ok"}
+{"op":"fence_value","fence":1,"outcome":"ok","value":1}
+{"op":"map_buffer","buffer":2,"offset":0,"size":4096,"outcome":"ok"}
+{"op":"read","buffer":2,"offset":0,"size":4096,"outcome":"ok","expect_sha256":"84c933f90e873ed2896871ef6e5e5c00f2a8ccf27267d0b7250f345dab137752"}
+{"op":"read","buffer":2,"offset":0,"size":16,"outcome":"ok","expect_hex":"19460c513e552ee03a8fb97bb5a88301"}
+{"op":"unmap_buffer","buffer":2}
+{"op":"destroy_command_list","list":1}
+{"op":"destroy_fence","fence":1}
+{"op":"destroy_buffer","buffer":3}
+{"op":"destroy_buffer","buffer":2}
+{"op":"destroy_buffer","buffer":1}

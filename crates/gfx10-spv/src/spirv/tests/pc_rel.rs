@@ -1,0 +1,3365 @@
+//! SW-C1: `s_getpc_b64`/`s_setpc_b64` far jumps and PC-relative `.rodata`
+//! SMEM loads (`spirv/pc_rel.rs` + `spirv/emit_stage/pc_rel.rs`).
+//!
+//! Mirrors the hand-encoded `branches` far-jump program and both `smem --rodata`
+//! programs word-for-word, checks emitted values through the SPIR-V
+//! interpreter (`dump_module` runs `spirv-val --target-env vulkan1.3` when
+//! `GANTRY_SPV_DIR` is set), verifies zero `StorageClass::Private` variables
+//! on static-folded `.rodata` loads, and asserts every mandatory refusal by
+//! exact `Unsupported { what }` string.
+
+use super::*;
+use std::collections::BTreeMap;
+
+const OUT: u64 = 0x1_0000_0000;
+const S_ENDPGM: u32 = 0xBF81_0000;
+const S_NOP: u32 = 0xBF80_0000;
+const NULL: u32 = crate::gfx10::NULL as u32;
+
+const fn s_getpc_b64(sdst: u32) -> u32 {
+    0xBE80_1F00 | (sdst << 16)
+}
+
+const fn s_setpc_b64(ssrc: u32) -> u32 {
+    0xBE80_2000 | ssrc
+}
+
+const fn s_swappc_b64(sdst: u32, ssrc: u32) -> u32 {
+    0xBE80_2100 | (sdst << 16) | ssrc
+}
+
+const fn s_branch(simm16: i16) -> u32 {
+    0xBF82_0000 | (simm16 as u16 as u32)
+}
+
+const fn s_cbranch_scc1(simm16: i16) -> u32 {
+    0xBF85_0000 | (simm16 as u16 as u32)
+}
+
+const fn s_cbranch_execnz(simm16: i16) -> u32 {
+    0xBF89_0000 | (simm16 as u16 as u32)
+}
+
+const fn s_mov_const(sdst: u32, code: u32) -> u32 {
+    0xBE80_0300 | (sdst << 16) | code
+}
+
+const fn s_mov_sgpr(sdst: u32, ssrc: u32) -> u32 {
+    0xBE80_0300 | (sdst << 16) | ssrc
+}
+
+const fn s_load(op: u32, sdata: u32, sbase: u32, soffset: u32, imm: i32) -> [u32; 2] {
+    [
+        0xF400_0000 | (op << 18) | (sdata << 6) | (sbase >> 1),
+        (soffset << 25) | ((imm as u32) & 0x001F_FFFF),
+    ]
+}
+
+const fn s_store(op: u32, sdata: u32, sbase: u32, soffset: u32, imm: i32) -> [u32; 2] {
+    [
+        0xF400_0000 | (op << 18) | (sdata << 6) | (sbase >> 1),
+        (soffset << 25) | ((imm as u32) & 0x001F_FFFF),
+    ]
+}
+
+const fn global_store(vaddr: u32, vdata: u32, saddr: u32) -> [u32; 2] {
+    [0xDC70_8000, (saddr << 16) | (vdata << 8) | vaddr]
+}
+
+const fn global_atomic_add(vaddr: u32, vdata: u32, saddr: u32) -> [u32; 2] {
+    [0xDCC8_8000, (saddr << 16) | (vdata << 8) | vaddr]
+}
+
+const fn mubuf_store_dword(vdata: u32, vaddr: u32, srsrc: u32, soffset: u32) -> [u32; 2] {
+    [
+        0xE070_0000,
+        (soffset << 24) | ((srsrc / 4) << 16) | (vdata << 8) | vaddr,
+    ]
+}
+
+const fn mubuf_atomic_add(vdata: u32, vaddr: u32, srsrc: u32, soffset: u32) -> [u32; 2] {
+    [
+        0xE0C8_0000,
+        (soffset << 24) | ((srsrc / 4) << 16) | (vdata << 8) | vaddr,
+    ]
+}
+
+fn push_store_out(words: &mut Vec<u32>, src_start: u32, count: u32, out_idx: &mut u32) {
+    for j in 0..count {
+        words.push(0x7E00_02FF); // v_mov_b32 v0, lit
+        words.push(4 * *out_idx);
+        words.push(0x7E02_0200 | (src_start + j)); // v_mov_b32 v1, s<src>
+        words.extend(global_store(0, 1, 0));
+        *out_idx += 1;
+    }
+}
+
+fn code_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn build_with_code(words: &[u32]) -> Result<Program, ShaderError> {
+    crate::ir::build(&code_bytes(words), false, 1)
+}
+
+fn run_compute_push(name: &str, words: &[u32], push: &[u32]) -> Vec<u32> {
+    let program = build_with_code(words).expect("build");
+    let module = emit_compute(&program, &no_io(), push.len() as u32, [1, 1, 1]).expect("emit");
+    dump_module(name, &module.words);
+    let mut mem = BTreeMap::new();
+    eval_spirv(&module.words, push, &mut mem);
+    let max_idx = mem
+        .keys()
+        .filter(|&&addr| addr >= OUT)
+        .map(|&addr| ((addr - OUT) / 4) as usize + 1)
+        .max()
+        .unwrap_or(0);
+    (0..max_idx)
+        .map(|i| mem.get(&(OUT + 4 * i as u64)).copied().unwrap_or(0))
+        .collect()
+}
+
+fn private_var_count(module: &SpirvModule) -> usize {
+    instructions(&module.words)
+        .into_iter()
+        .filter(|(op, ops)| *op == OP_VARIABLE && ops.get(2) == Some(&STORAGE_PRIVATE))
+        .count()
+}
+
+fn assert_refusal(words: &[u32], push_sgprs: u32, expected: &'static str) {
+    let err = match build_with_code(words) {
+        Ok(program) => emit_compute(&program, &no_io(), push_sgprs, [1, 1, 1]).unwrap_err(),
+        Err(e) => e,
+    };
+    match err {
+        ShaderError::Unsupported { what, .. } => {
+            assert_eq!(what, expected, "refusal mismatch");
+        }
+        other => panic!("expected Unsupported({expected:?}), got {other:?}"),
+    }
+}
+
+/// Exact mirror of Program 21 in `crates/gantry-host/src/bin/branches.rs`.
+#[test]
+fn demo_branches_far_jump_executes_forward_and_backward() {
+    let far_jump_words: [u32; 21] = [
+        0xBF06_8000, //  0: s_cmp_eq_u32 s0, 0
+        0xBF85_0005, //  1: s_cbranch_scc1 -> 7
+        0xBE88_1F00, //  2: s_getpc_b64 s[8:9] (pc4 = 12)
+        0x8008_08B0, //  3: s_add_u32 s8, 48, s8 -> 60 (word 15)
+        0x8209_8009, //  4: s_addc_u32 s9, s9, 0
+        0xBE80_2008, //  5: s_setpc_b64 s[8:9]
+        0xDEAD_BEEF, //  6: skipped poison word
+        0xBE85_0383, //  7: s_mov_b32 s5, 3
+        0x8005_B205, //  8: join: s_add_u32 s5, s5, 50
+        0x7E00_0205, //  9: v_mov_b32 v0, s5
+        0x7E02_0280, // 10: v_mov_b32 v1, 0
+        0xDC70_8000, // 11: global_store_dword v1, v0, s[2:3]
+        0x0002_0001, // 12
+        0xBF81_0000, // 13: s_endpgm
+        0xBAD0_C0DE, // 14: skipped poison word
+        0xBE85_038B, // 15: s_mov_b32 s5, 11
+        0xBE88_1F00, // 16: s_getpc_b64 s[8:9] (pc4 = 68)
+        0xBF80_0000, // 17: s_nop 0
+        0x808A_A408, // 18: s_sub_u32 s10, s8, 36 -> 32 (word 8)
+        0x828B_8009, // 19: s_subb_u32 s11, s9, 0
+        0xBE80_200A, // 20: s_setpc_b64 s[10:11]
+    ];
+    let program = crate::ir::build(&code_bytes(&far_jump_words), false, 256).expect("build");
+    let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
+    dump_module("pc_rel_demo_branches_far_jump", &module.words);
+    assert_eq!(private_var_count(&module), 0);
+
+    for (s0, expected) in [(0u32, 53u32), (1, 61)] {
+        let mut mem = BTreeMap::new();
+        eval_spirv(
+            &module.words,
+            &[s0, 0, OUT as u32, (OUT >> 32) as u32],
+            &mut mem,
+        );
+        assert_eq!(mem.get(&OUT).copied(), Some(expected), "s0={s0}");
+    }
+}
+
+#[test]
+fn far_jump_lookback_commuted_distinct_pair_and_execnz_execute() {
+    // s_cbranch_execnz around a forward far jump with 5 intervening instructions,
+    // distinct dest pair s[10:11], inline const offset, and backward s_add_u32/-1.
+    let words = [
+        s_cbranch_execnz(1), // 0: execnz -> word 2 (branch over jump-skip)
+        s_branch(10),        // 1: else skip to 12
+        s_getpc_b64(8),      // 2: pc4 = 12
+        S_NOP,               // 3
+        S_NOP,               // 4
+        0x800A_08AC,         // 5: s_add_u32 s10, 44, s8 -> 56 (word 14)
+        0xBE8C_0387,         // 6: s_mov_b32 s12, 7
+        0x820B_8009,         // 7: s_addc_u32 s11, s9, 0
+        S_NOP,               // 8
+        s_setpc_b64(10),     // 9: jump to word 14
+        0xDEAD_BEEF,         // 10: poison
+        S_ENDPGM,            // 11
+        0xBE8C_0382,         // 12: s_mov_b32 s12, 2
+        s_branch(3),         // 13 -> word 17
+        0x800C_940C,         // 14: s_add_u32 s12, s12, 20 -> 27
+        S_NOP,               // 15
+        s_branch(0),         // 16 -> 17
+        // 17: store s12 to s[0:1]
+        0x7E00_0280, // 17: v_mov_b32 v0, 0
+        0x7E02_020C, // 18: v_mov_b32 v1, s12
+        0xDC70_8000, // 19
+        0x0000_0100, // 20
+        S_ENDPGM,    // 21
+    ];
+    let got = run_compute_push(
+        "pc_rel_far_jump_lookback_execnz",
+        &words,
+        &[OUT as u32, (OUT >> 32) as u32],
+    );
+    assert_eq!(got, vec![27]);
+
+    // Backward jump using s_add_u32 literal + s_addc_u32 -1.
+    let backward = [
+        s_branch(1),    // 0 -> 2
+        s_branch(5),    // 1 -> 7 (after backward target)
+        s_getpc_b64(6), // 2: pc4 = 12
+        0x800E_FF06,
+        (-8i32) as u32,  // 3..4: s_add_u32 s14, s6, -8 -> byte 4 (word 1)
+        0x820F_C107,     // 5: s_addc_u32 s15, s7, -1
+        s_setpc_b64(14), // 6 -> word 1
+        0xBE84_03AA,     // 7: s_mov_b32 s4, 42 (128+42 = 170 = 0xAA)
+        0x7E00_0280,     // 8
+        0x7E02_0204,     // 9
+        0xDC70_8000,     // 10
+        0x0000_0100,     // 11
+        S_ENDPGM,        // 12
+    ];
+    let back_got = run_compute_push(
+        "pc_rel_far_jump_backward_addc",
+        &backward,
+        &[OUT as u32, (OUT >> 32) as u32],
+    );
+    assert_eq!(back_got, vec![42]);
+}
+
+/// Exact mirror of `static_rodata_words()` in `gantry-host/src/bin/smem/rodata.rs`.
+#[test]
+fn demo_smem_rodata_static_all_widths_fold_to_constants() {
+    let static_data: Vec<u32> = (0..31u32).map(|i| 0xCA00_0000 + i).collect();
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // pc4 = 4
+    let pc4 = words.len() * 4;
+    let specs = [(0u32, 1u32), (1, 2), (2, 4), (3, 8), (4, 16)];
+    let mut load_fixups = Vec::new();
+    let mut out_idx = 0u32;
+    let mut data_byte = 0i32;
+    for (op, count) in specs {
+        let idx = words.len();
+        words.extend(s_load(op, 16, 4, NULL, 0));
+        load_fixups.push((idx + 1, data_byte));
+        push_store_out(&mut words, 16, count, &mut out_idx);
+        data_byte += 4 * count as i32;
+    }
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    for (word_idx, rel) in load_fixups {
+        let imm = (rodata_off as i32 - pc4 as i32) + rel;
+        words[word_idx] = (NULL << 25) | ((imm as u32) & 0x001F_FFFF);
+    }
+    words.extend(&static_data);
+
+    let program = build_with_code(&words).expect("build");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
+    dump_module("pc_rel_demo_smem_rodata_static", &module.words);
+    assert_eq!(
+        private_var_count(&module),
+        0,
+        "static folded .rodata must emit zero OpVariable Private"
+    );
+
+    let mut mem = BTreeMap::new();
+    eval_spirv(&module.words, &[OUT as u32, (OUT >> 32) as u32], &mut mem);
+    let got: Vec<u32> = (0..static_data.len())
+        .map(|i| mem.get(&(OUT + 4 * i as u64)).copied().unwrap_or(0))
+        .collect();
+    assert_eq!(got, static_data);
+}
+
+/// Exact mirror of `dynamic_rodata_words()` in `gantry-host/src/bin/smem/rodata.rs`.
+#[test]
+fn demo_smem_rodata_dynamic_soffset_and_addc_execute() {
+    let dynamic_data: Vec<u32> = (0..8u32).map(|i| 0xA000_0000 + i).collect();
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // pc4 = 4
+    let pc4 = words.len() * 4;
+    let add_lit_idx = words.len() + 1;
+    words.extend([0x8006_FF04, 0]); // s_add_u32 s6, s4, <rodata_rel>
+    words.push(0x8207_8005); // s_addc_u32 s7, s5, 0
+    words.extend(s_load(1, 8, 6, 2, 0)); // s_load_dwordx2 s[8:9], s[6:7], s2 offset:0
+    words.push(0x800A_0306); // s_add_u32 s10, s6, s3
+    words.push(0x820B_8007); // s_addc_u32 s11, s7, 0
+    words.extend(s_load(1, 12, 10, NULL, 0)); // s_load_dwordx2 s[12:13], s[10:11], null
+    let mut out_idx = 0u32;
+    push_store_out(&mut words, 8, 2, &mut out_idx);
+    push_store_out(&mut words, 12, 2, &mut out_idx);
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[add_lit_idx] = (rodata_off - pc4) as u32;
+    words.extend(&dynamic_data);
+
+    let program = build_with_code(&words).expect("build");
+    let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
+    dump_module("pc_rel_demo_smem_rodata_dynamic", &module.words);
+    assert_eq!(
+        private_var_count(&module),
+        1,
+        "one trimmed Private rodata table"
+    );
+
+    for (soff, add_lo, expected) in [
+        (
+            0u32,
+            4u32,
+            [0xA000_0000, 0xA000_0001, 0xA000_0001, 0xA000_0002],
+        ),
+        (24, 28, [0xA000_0006, 0xA000_0007, 0xA000_0007, 0]),
+        (28, 32, [0xA000_0007, 0, 0, 0]),
+        (0xFFFF_FFFC, 0xFFFF_FFFC, [0, 0, 0, 0]),
+    ] {
+        let mut mem = BTreeMap::new();
+        eval_spirv(
+            &module.words,
+            &[OUT as u32, (OUT >> 32) as u32, soff, add_lo],
+            &mut mem,
+        );
+        let got = [
+            mem[&OUT],
+            mem[&(OUT + 4)],
+            mem[&(OUT + 8)],
+            mem[&(OUT + 12)],
+        ];
+        assert_eq!(got, expected, "soff={soff:#x} add_lo={add_lo:#x}");
+    }
+}
+
+#[test]
+fn static_rodata_exceeding_16384_dwords_folds_and_negative_imm_works() {
+    // 16385 trailing words (exceeding MAX_RODATA_DWORDS for dynamic, fine for static!)
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // pc4 = 4
+    let add_lit = words.len() + 1;
+    words.extend([0x8006_FF04, 0]); // s_add_u32 s6, s4, <mid_rel>
+    words.push(0x8207_8005); // s_addc_u32 s7, s5, 0
+    // Negative immediate reading back to the very first .rodata dword.
+    words.extend(s_load(1, 8, 6, NULL, -8));
+    let mut out_idx = 0u32;
+    push_store_out(&mut words, 8, 2, &mut out_idx);
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[add_lit] = (rodata_off + 8 - 4) as u32;
+    words.push(0x1111_AAAA);
+    words.push(0x2222_BBBB);
+    words.resize(words.len() + 16385, 0x3333_CCCC);
+
+    let program = build_with_code(&words).expect("build");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
+    assert_eq!(private_var_count(&module), 0);
+    let mut mem = BTreeMap::new();
+    eval_spirv(&module.words, &[OUT as u32, (OUT >> 32) as u32], &mut mem);
+    assert_eq!([mem[&OUT], mem[&(OUT + 4)]], [0x1111_AAAA, 0x2222_BBBB]);
+}
+
+#[test]
+fn static_rodata_works_in_vertex_and_fragment_stages() {
+    let root = RootBlock::layout(&[], false).expect("root layout");
+    // s_getpc_b64 -> static s_load_dword -> v_mov_b32 -> exp pos0 / mrt0.
+    let mut vs_words = vec![
+        s_getpc_b64(4), // off 0 -> pc4 = 4
+        0,
+        0,           // placeholder s_load_dword s6, s[4:5], null offset:...
+        0x7E00_0206, // v_mov_b32 v0, s6
+        0xF800_08CF, // exp pos0 v0, v0, v0, v0 done
+        0x0000_0000,
+        S_ENDPGM,
+    ];
+    let vs_rodata = vs_words.len() * 4;
+    let load_vs = s_load(0, 6, 4, NULL, (vs_rodata - 4) as i32);
+    vs_words[1] = load_vs[0];
+    vs_words[2] = load_vs[1];
+    vs_words.push(0x4120_0000); // 10.0f bit pattern
+
+    let vs_prog = build_with_code(&vs_words).expect("vs build");
+    let vs_mod = emit_vertex_root(
+        &vs_prog,
+        &no_io(),
+        &root,
+        &[],
+        VertexOptions { flip_y: false },
+    )
+    .expect("vs emit");
+    dump_module("pc_rel_vertex_static_rodata", &vs_mod.words);
+    assert_eq!(private_var_count(&vs_mod), 0);
+    let mut vs_mem = BTreeMap::new();
+    let out = eval_spirv_stage(&vs_mod.words, &[], &mut vs_mem, &[]);
+    assert_eq!(out[&(11, 0)], vec![0x4120_0000; 4]);
+
+    let mut fs_words = vec![
+        s_getpc_b64(4),
+        0,
+        0,
+        0x7E00_0206,
+        0xF800_080F, // exp mrt0 v0, v0, v0, v0 done
+        0x0000_0000,
+        S_ENDPGM,
+    ];
+    let fs_rodata = fs_words.len() * 4;
+    let load_fs = s_load(0, 6, 4, NULL, (fs_rodata - 4) as i32);
+    fs_words[1] = load_fs[0];
+    fs_words[2] = load_fs[1];
+    fs_words.push(0x3F80_0000);
+
+    let fs_prog = build_with_code(&fs_words).expect("fs build");
+    let fs_mod = emit_fragment_root(&fs_prog, &no_io(), &root, &[]).expect("fs emit");
+    dump_module("pc_rel_fragment_static_rodata", &fs_mod.words);
+    assert_eq!(private_var_count(&fs_mod), 0);
+    let mut fs_mem = BTreeMap::new();
+    let fs_out = eval_spirv_stage(&fs_mod.words, &[], &mut fs_mem, &[]);
+    assert_eq!(fs_out[&(30, 0)], vec![0x3F80_0000; 4]);
+}
+
+#[test]
+fn dynamic_rodata_wide_loads_and_split_islands_respect_holes() {
+    // Two islands separated by a reachable code block in the middle:
+    // code at [0..end1), island1 (2 words), middle reachable code, island2 (4 words).
+    // A dynamic load targeting island1 hitting past island1 into middle code MUST return 0!
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // 0: pc4 = 4
+    let add1 = words.len() + 1;
+    words.extend([0x8006_FF04, 0]); // s_add_u32 s6, s4, <isl1_rel>
+    words.push(0x8207_8005); // s_addc_u32 s7, s5, 0
+    let br_to_mid = words.len();
+    words.push(s_branch(0)); // jump over island1 to mid_code!
+    let isl1_off = words.len() * 4;
+    words.extend([0x1111_0000, 0x1111_0001]); // island1 (8 bytes)
+    let mid_off = words.len() * 4;
+    words[br_to_mid] = s_branch(((mid_off - (br_to_mid * 4 + 4)) / 4) as i16);
+    // mid_code: dynamic load through island1 (with soffset s2) then store x2 + dynamic x4 from island2!
+    let pc4_mid = mid_off + 4;
+    words.push(s_getpc_b64(14)); // pc4 = pc4_mid
+    let add2 = words.len() + 1;
+    words.extend([0x8008_FF0E, 0]); // s_add_u32 s8, s14, <isl2_rel>
+    words.push(0x8209_800F); // s_addc_u32 s9, s15, 0
+    words.extend(s_load(1, 10, 6, 2, 0)); // s_load_dwordx2 s[10:11], s[6:7], s2
+    words.extend(s_load(2, 16, 8, 3, -4)); // s_load_dwordx4 s[16:19], s[8:9], s3 offset:-4
+    let mut out_idx = 0u32;
+    push_store_out(&mut words, 10, 2, &mut out_idx);
+    push_store_out(&mut words, 16, 4, &mut out_idx);
+    words.push(S_ENDPGM);
+    let isl2_off = words.len() * 4;
+    words[add1] = (isl1_off - 4) as u32;
+    words[add2] = (isl2_off - pc4_mid) as u32;
+    words.extend([0x2222_0000, 0x2222_0001, 0x2222_0002, 0x2222_0003]); // island2 (16 bytes)
+
+    let program = build_with_code(&words).expect("build");
+    let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
+    dump_module("pc_rel_split_islands", &module.words);
+
+    // Case 1: s2=0 reads island1[0..2]; s3=8 with imm=-4 reads offset 4 of island2[1..4] + OOB 0!
+    let mut mem = BTreeMap::new();
+    eval_spirv(
+        &module.words,
+        &[OUT as u32, (OUT >> 32) as u32, 0, 8],
+        &mut mem,
+    );
+    assert_eq!(
+        [
+            mem[&OUT],
+            mem[&(OUT + 4)],
+            mem[&(OUT + 8)],
+            mem[&(OUT + 12)],
+            mem[&(OUT + 16)],
+            mem[&(OUT + 20)],
+        ],
+        [
+            0x1111_0000,
+            0x1111_0001,
+            0x2222_0001,
+            0x2222_0002,
+            0x2222_0003,
+            0
+        ]
+    );
+
+    // Case 2: s2=8 tries to walk past island1 into middle code! Must return [0, 0]!
+    let mut mem2 = BTreeMap::new();
+    eval_spirv(
+        &module.words,
+        &[OUT as u32, (OUT >> 32) as u32, 8, 4],
+        &mut mem2,
+    );
+    assert_eq!(
+        [
+            mem2[&OUT],
+            mem2[&(OUT + 4)],
+            mem2[&(OUT + 8)],
+            mem2[&(OUT + 12)],
+            mem2[&(OUT + 16)],
+            mem2[&(OUT + 20)],
+        ],
+        [0, 0, 0x2222_0000, 0x2222_0001, 0x2222_0002, 0x2222_0003]
+    );
+}
+
+#[test]
+fn refuses_all_mandatory_pc_rel_violations() {
+    // 1. "indirect branch"
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x8004_9004, // s_add_u32 s4, s4, 16
+            0x8205_8105, // s_addc_u32 s5, s5, 1 (wrong carry ext!)
+            s_setpc_b64(4),
+            S_ENDPGM,
+        ],
+        2,
+        "indirect branch",
+    );
+
+    // 2. "s_swappc_b64"
+    assert_refusal(
+        &[s_getpc_b64(4), s_swappc_b64(6, 4), S_ENDPGM],
+        2,
+        "s_swappc_b64",
+    );
+
+    // 3. "pc pointer write": s_store_dword, global_store addr, global_atomic addr, buffer_store/atomic
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_store(0x10, 0, 4, NULL, 0)[0],
+            s_store(0x10, 0, 4, NULL, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            global_store(0, 1, 4)[0],
+            global_store(0, 1, 4)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0280,
+            0x7E02_0281,
+            global_atomic_add(0, 1, 4)[0],
+            global_atomic_add(0, 1, 4)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0280,
+            0x7E02_0280,
+            mubuf_store_dword(1, 0, 4, NULL)[0],
+            mubuf_store_dword(1, 0, 4, NULL)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0280,
+            0x7E02_0281,
+            mubuf_atomic_add(1, 0, 4, NULL)[0],
+            mubuf_atomic_add(1, 0, 4, NULL)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+
+    // 4. "pc pointer read as data": VALU read, special SGPR move, mixed phi
+    assert_refusal(
+        &[s_getpc_b64(4), 0x7E00_0204, S_ENDPGM],
+        2,
+        "pc pointer read as data",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_mov_sgpr(crate::ir::M0 as u32, 4),
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+    // Mixed phi: if s0 == 0 { s6 = pc } else { s6 = 0 }; load or use
+    assert_refusal(
+        &[
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            s_cbranch_scc1(2),
+            s_getpc_b64(6),
+            s_branch(1),
+            s_mov_const(6, 128), // s6 = 0
+            0x7E00_0206,         // v_mov_b32 v0, s6
+            0x7E02_0280,
+            global_store(0, 0, 0)[0],
+            global_store(0, 0, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+
+    // 5. "pc pointer arithmetic": mul, cmp, lshl, dynamic s_add_i32, pc as soffset
+    assert_refusal(
+        &[s_getpc_b64(4), 0x9306_8204, S_ENDPGM], // s_mul_i32 s6, s4, 2
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[s_getpc_b64(4), 0xBF06_8004, S_ENDPGM], // s_cmp_eq_u32 s4, 0
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[s_getpc_b64(4), 0x8F06_8104, S_ENDPGM], // s_lshl_b32 s6, s4, 1
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[s_getpc_b64(4), 0x8106_0204, S_ENDPGM], // s_add_i32 s6, s4, s2
+        3,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_load(0, 6, 0, 4, 0)[0], // pc reg s4 as soffset!
+            s_load(0, 6, 0, 4, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+
+    // 6. "rodata aliases code"
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_load(0, 6, 4, NULL, 0)[0], // reads offset 4 (code!)
+            s_load(0, 6, 4, NULL, 0)[1],
+            S_ENDPGM,
+            0x1234_5678,
+        ],
+        2,
+        "rodata aliases code",
+    );
+
+    // 7. "rodata out of bounds" (past code end, negative, straddling)
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_load(0, 6, 4, NULL, 64)[0],
+            s_load(0, 6, 4, NULL, 64)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "rodata out of bounds",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_load(0, 6, 4, NULL, -16)[0],
+            s_load(0, 6, 4, NULL, -16)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "rodata out of bounds",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_load(2, 8, 4, NULL, 12)[0], // x4 starting at 16, only 8 rodata bytes exist!
+            s_load(2, 8, 4, NULL, 12)[1],
+            S_ENDPGM,
+            0x1111_2222,
+            0x3333_4444,
+        ],
+        2,
+        "rodata out of bounds",
+    );
+
+    // 8. "rodata base not constant": dynamic base without resolved rodata island
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x8006_0204, // s_add_u32 s6, s4, s2 (starts at code pc4=4, no island!)
+            0x8207_8005,
+            s_load(0, 8, 6, NULL, 0)[0],
+            s_load(0, 8, 6, NULL, 0)[1],
+            S_ENDPGM,
+            0xAAAA_BBBB,
+        ],
+        3,
+        "rodata base not constant",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_mov_sgpr(5, 2), // replace high word s5 with non-PcRel push SGPR s2!
+            s_load(0, 6, 4, NULL, 12)[0],
+            s_load(0, 6, 4, NULL, 12)[1],
+            S_ENDPGM,
+            0xAAAA_BBBB,
+        ],
+        3,
+        "rodata base not constant",
+    );
+
+    // 9. "rodata table too large": dynamic .rodata > 16384 dwords
+    let mut big_dyn = vec![
+        s_getpc_b64(4), // off 0, pc4 = 4
+        0x8006_8C04,    // off 4: s_add_u32 s6, s4, 12 -> byte 16 (.rodata start)
+        0x8207_8005,    // off 8
+        0,
+        0,        // off 12..20: s_load_dword s8, s[6:7], s2 offset:0
+        S_ENDPGM, // off 20
+    ];
+    let ld = s_load(0, 8, 6, 2, 0);
+    big_dyn[1] = 0x8006_9404; // 4 + 20 = 24 (.rodata starts at byte 24)
+    big_dyn[3] = ld[0];
+    big_dyn[4] = ld[1];
+    big_dyn.resize(big_dyn.len() + 16385, 0x1234_5678);
+    assert_refusal(&big_dyn, 3, "rodata table too large");
+
+    // 10. Non-constant `s_setpc_b64` via phi of two `s_getpc_b64` sites.
+    assert_refusal(
+        &[
+            s_getpc_b64(8),    // off 0: pc4 = 4
+            0xBF06_8000,       // off 4: s_cmp_eq_u32 s0, 0
+            s_cbranch_scc1(1), // off 8: skip second s_getpc_b64 when s0 == 0
+            s_getpc_b64(8),    // off 12: pc4 = 16
+            0x8008_9008,       // off 16: s_add_u32 s8, s8, 16
+            0x8209_8009,       // off 20: s_addc_u32 s9, s9, 0
+            s_setpc_b64(8),    // off 24: target 32 if from 12, 20 if from 0!
+            0xDEAD_BEEF,       // off 28
+            S_ENDPGM,          // off 32
+        ],
+        2,
+        "indirect branch",
+    );
+
+    // 11. Dropped `s_nop` bytes still belong to code intervals.
+    assert_refusal(
+        &[
+            s_getpc_b64(4),              // off 0: pc4 = 4
+            S_NOP,                       // off 4: dropped before IR block.insts!
+            s_load(0, 6, 4, NULL, 0)[0], // off 8..16: reads off 4 (s_nop!)
+            s_load(0, 6, 4, NULL, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "rodata aliases code",
+    );
+}
+
+const fn s_buffer_load(op: u32, sdata: u32, sbase: u32, soffset: u32, imm: u32) -> [u32; 2] {
+    [
+        0xF400_0000 | (op << 18) | (sdata << 6) | (sbase >> 1),
+        (soffset << 25) | (imm & 0x001F_FFFF),
+    ]
+}
+
+const fn global_load(op: u32, vdst: u32, addr: u32, saddr: u32, offset: i32) -> [u32; 2] {
+    [
+        0xDC00_8000 | (op << 18) | ((offset as u32) & 0x0FFF),
+        (vdst << 24) | (saddr << 16) | addr,
+    ]
+}
+
+const fn buf_load(
+    opcode: u32,
+    vdata: u32,
+    vaddr: u32,
+    srsrc: u32,
+    imm: u32,
+    offen: bool,
+    idxen: bool,
+) -> [u32; 2] {
+    [
+        0xE000_0000
+            | (opcode << 18)
+            | ((idxen as u32) << 13)
+            | ((offen as u32) << 12)
+            | (imm & 0x0FFF),
+        (NULL << 24) | ((srsrc / 4) << 16) | (vdata << 8) | vaddr,
+    ]
+}
+
+fn run_compute_wave(name: &str, words: &[u32], push: &[u32], lanes: usize) -> BTreeMap<u64, u32> {
+    let program = build_with_code(words).expect("build");
+    let mut inputs = Vec::new();
+    if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+        inputs.push((tid, crate::io::Input::ThreadIdInGroup(0)));
+    }
+    let io = crate::io::Io {
+        inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module =
+        emit_compute(&program, &io, push.len() as u32, [lanes as u32, 1, 1]).expect("emit");
+    dump_module(name, &module.words);
+    let mut mem = BTreeMap::new();
+    eval_spirv_wave(&module.words, push, lanes, &mut mem);
+    mem
+}
+
+/// Mirror of `smem --rodata`'s SW-C2 vector & `s_buffer_load` compute shader
+/// word-for-word, run under the multi-lane SPIR-V interpreter.
+#[test]
+fn demo_smem_rodata_vector_and_sbuffer_program() {
+    const VECTOR_DATA: [u32; 8] = [
+        0x80F1_7F12,
+        0x9080_4455,
+        0xA000_0002,
+        0xA000_0003,
+        0xA000_0004,
+        0xA000_0005,
+        0xA000_0006,
+        0xA000_0007,
+    ];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4));
+    let pc4 = words.len() * 4;
+    let add_lit_idx = words.len() + 1;
+    words.extend([0x8006_FF04, 0]);
+    words.push(0x8207_8005);
+
+    words.extend([0xBE88_0306, 0xBE89_0307, 0xBE8A_039C, 0xBE8B_0380]);
+    words.extend(s_buffer_load(0x08, 12, 8, NULL, 0));
+    words.extend(s_buffer_load(0x08, 13, 8, NULL, 28));
+
+    words.extend([
+        0xBE90_0306,
+        0x8811_FF07,
+        0x0008_0000,
+        0xBE92_0383,
+        0xBE93_03FF,
+        0x1000_0000,
+    ]);
+    words.extend(s_buffer_load(0x09, 20, 16, NULL, 16));
+    words.extend(s_buffer_load(0x09, 22, 16, NULL, 24));
+
+    words.push(0x3402_0082);
+    words.extend(global_load(0x0C, 2, 1, 6, 0));
+
+    words.push(0x3406_0083);
+    words.push(0x7E0C_0280);
+    words.extend([0xD70F_6A04, (259 << 9) | 6]);
+    words.push(0x500A_0C07);
+    words.extend(global_load(0x0D, 4, 4, NULL, 0));
+    words.extend(global_load(0x0C, 7, 1, 6, 28));
+
+    words.extend(global_load(0x08, 8, 0, 6, 0));
+    words.extend(global_load(0x09, 9, 0, 6, 0));
+    words.extend(global_load(0x0A, 10, 0, 6, 3));
+    words.extend(global_load(0x0B, 11, 0, 6, 3));
+
+    words.extend([0x7E18_02FF, 0xDEAD_BEEF]);
+    words.push(0x7D88_0082);
+    words.push(0xBE98_246A);
+    words.extend(global_load(0x0C, 12, 1, 6, 0));
+    words.push(0xBEFE_0418);
+
+    words.push(0x341C_0086);
+    let scalar_srcs = [12u32, 13, 20, 21, 22, 23];
+    for (slot, ssrc) in scalar_srcs.iter().enumerate() {
+        words.push(0x7E1A_0200 | ssrc);
+        words.extend(global_store(14, 13, 0).map(|w| w));
+        let len = words.len();
+        words[len - 2] |= 4 * slot as u32;
+    }
+    let vec_srcs = [2u32, 4, 5, 7, 8, 9, 10, 11, 12];
+    for (idx, vsrc) in vec_srcs.iter().enumerate() {
+        let slot = scalar_srcs.len() + idx;
+        words.extend([0xDC70_8000 | (4 * slot as u32), (vsrc << 8) | 14]);
+    }
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[add_lit_idx] = (rodata_off - pc4) as u32;
+    words.extend(VECTOR_DATA);
+
+    let push = [OUT as u32, (OUT >> 32) as u32];
+    let mem = run_compute_wave("pc_rel_demo_smem_vector", &words, &push, 4);
+    let expected_ub = [0x12u32, 0x7F, 0xF1, 0x80];
+    let expected_sb = [0x12u32, 0x7F, 0xFFFF_FFF1, 0xFFFF_FF80];
+    let expected_us = [0x5580u32, 0x4455, 0x8044, 0x9080];
+    let expected_ss = [0x5580u32, 0x4455, 0xFFFF_8044, 0xFFFF_9080];
+    for lane in 0..4usize {
+        let base = OUT + (lane as u64) * 64;
+        let expected = [
+            VECTOR_DATA[0],
+            0,
+            VECTOR_DATA[4],
+            VECTOR_DATA[5],
+            0,
+            0,
+            VECTOR_DATA[lane],
+            VECTOR_DATA[2 * lane],
+            VECTOR_DATA[2 * lane + 1],
+            if lane == 0 { VECTOR_DATA[7] } else { 0 },
+            expected_ub[lane],
+            expected_sb[lane],
+            expected_us[lane],
+            expected_ss[lane],
+            if lane < 2 {
+                VECTOR_DATA[lane]
+            } else {
+                0xDEAD_BEEF
+            },
+        ];
+        let got: Vec<u32> = (0..15).map(|i| mem[&(base + 4 * i as u64)]).collect();
+        assert_eq!(got, expected, "lane {lane}");
+    }
+}
+
+/// Mirror of `mubuf`'s `run_rodata` compute shader word-for-word.
+#[test]
+fn demo_mubuf_rodata_program() {
+    const RODATA: [u32; 8] = [
+        0x80F1_7F12,
+        0x9080_4455,
+        0xCA00_0002,
+        0xCA00_0003,
+        0xCA00_0004,
+        0xCA00_0005,
+        0xCA00_0006,
+        0xCA00_0007,
+    ];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4));
+    let add_lit_idx = words.len() + 1;
+    words.extend([0x8006_FF04, 0]);
+    words.push(0x8207_8005);
+
+    words.extend([0xBE88_0306, 0xBE89_0307, 0xBE8A_039C, 0xBE8B_0380]);
+    words.extend([
+        0xBE8C_0306,
+        0x880D_FF07,
+        0x0008_0000,
+        0xBE8E_0383,
+        0xBE8F_03FF,
+        0x2000_0000,
+    ]);
+
+    words.push(0x3402_0082);
+    words.extend(buf_load(0x00C, 2, 1, 8, 16, true, false));
+    words.extend(buf_load(0x00D, 3, 0, 12, 0, false, true));
+    words.push(0x4A0A_0084);
+    words.extend(buf_load(0x00C, 6, 5, 12, 0, false, true));
+
+    words.extend(buf_load(0x008, 7, 0, 8, 0, true, false));
+    words.extend(buf_load(0x009, 8, 0, 8, 0, true, false));
+    words.extend(buf_load(0x00A, 9, 0, 8, 3, true, false));
+    words.extend(buf_load(0x00B, 10, 0, 8, 3, true, false));
+
+    words.extend([0x7E16_02FF, 0xAAAA_BBBB]);
+    words.extend([0x7E18_02FF, 0x1111_2222]);
+    words.extend([0x7E1A_02FF, 0x3333_4444]);
+    words.extend([0x7E1C_02FF, 0x5555_6666]);
+    words.extend(buf_load(0x020, 11, 0, 8, 0, true, false));
+    words.extend(buf_load(0x023, 12, 0, 8, 0, true, false));
+    words.extend(buf_load(0x024, 13, 0, 8, 3, true, false));
+    words.extend(buf_load(0x025, 14, 0, 8, 28, true, false));
+
+    words.extend([0x7E1E_02FF, 0xDEAD_BEEF]);
+    words.push(0x3620_0081);
+    words.push(0x7D84_2081);
+    words.push(0xBE90_246A);
+    words.extend(buf_load(0x00C, 15, 1, 8, 0, true, false));
+    words.push(0xBEFE_0410);
+
+    // Dynamic-stride V# via s_lshl_b32 (push[2] << 18) + s_or_b32 -> s[20:23], reading v19 = RODATA[2 * lane].
+    words.push(0x8F12_9202);
+    words.extend([
+        0xBE94_0306,
+        0x8815_1207,
+        0xBE96_0383,
+        0xBE97_03FF,
+        0x2000_0000,
+    ]);
+    words.extend(buf_load(0x00C, 19, 0, 20, 0, false, true));
+
+    // Reuse-overwriting narrowed-EXEC VGPR PC write, v_lshl_add_u32, v_sub_co/co_ci_u32,
+    // v_cndmask_b32, in-place global_load_dwordx2, and dead-PC VGPR float VALU reuse
+    // (non-wave-state, compatible with llvmpipe).
+    words.extend([0x7E28_02FF, 0xDEAD_C0DE]);
+    words.extend([0x7E38_02FF, 0xCAFE_0000]);
+    words.extend([0x7E3A_02FF, 0xCAFE_0001]);
+    words.extend([0x7E3E_02FF, 0xDEAD_F00D]);
+    words.push(0x7E2C_0280);
+    words.push(0x7E2E_0280);
+    words.push(0x8012_9406);
+    words.push(0x8213_8007);
+    words.push(0x3634_0081);
+    words.push(0x7D84_3481);
+    words.push(0xBE90_246A);
+    words.extend([0xD746_0016, 0x0049_0282]);
+    words.push(0x7E2E_0213);
+    words.extend([0xD710_6A18, (136 << 9) | 278]);
+    words.push(0x7E34_0280);
+    words.push(0x5232_3517);
+    words.push(0x3634_0082);
+    words.push(0x7D84_3482);
+    words.push(0x022C_2D18);
+    words.push(0x022E_2F19);
+    words.extend([0xDC00_8000 | (0x0C << 18), (20 << 24) | (NULL << 16) | 22]);
+    words.push(0x7E34_0316);
+    words.push(0x7E36_0317);
+    words.extend([0xDC00_8000 | (0x0D << 18), (26 << 24) | (NULL << 16) | 26]);
+    words.push(0x7E38_031A);
+    words.push(0x7E3A_031B);
+    words.push(0x7E2C_0B00);
+    words.push(0x0E2C_2CF4);
+    words.push(0x7E3E_0316);
+    words.push(0xBEFE_0410);
+
+    words.push(0x3424_0087);
+    let regs = [
+        2u32, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 20, 28, 29, 31,
+    ];
+    for (slot, reg) in regs.iter().enumerate() {
+        words.extend([0xDC70_8000 | (4 * slot as u32), (reg << 8) | 18]);
+    }
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[add_lit_idx] = (rodata_off - 4) as u32;
+    words.extend(RODATA);
+
+    let push = [OUT as u32, (OUT >> 32) as u32, 2];
+    let mem = run_compute_wave("pc_rel_demo_mubuf_rodata", &words, &push, 4);
+    let exp_ub = [0x12u32, 0x7F, 0xF1, 0x80];
+    let exp_sb = [0x12u32, 0x7F, 0xFFFF_FFF1, 0xFFFF_FF80];
+    let exp_us = [0x5580u32, 0x4455, 0x8044, 0x9080];
+    let exp_ss = [0x5580u32, 0x4455, 0xFFFF_8044, 0xFFFF_9080];
+    for lane in 0..4usize {
+        let base = OUT + (lane as u64) * 128;
+        let expected = [
+            if lane < 3 { RODATA[4 + lane] } else { 0 },
+            RODATA[2 * lane],
+            RODATA[2 * lane + 1],
+            0,
+            exp_ub[lane],
+            exp_sb[lane],
+            exp_us[lane],
+            exp_ss[lane],
+            0xAAAA_0000 | (exp_ub[lane] & 0xFFFF),
+            ((exp_sb[lane] & 0xFFFF) << 16) | 0x2222,
+            0x3333_0000 | (exp_us[lane] & 0xFFFF),
+            0x0000_6666,
+            if lane % 2 == 1 {
+                RODATA[lane]
+            } else {
+                0xDEAD_BEEF
+            },
+            RODATA[2 * lane],
+            match lane {
+                1 => RODATA[4],
+                3 => RODATA[6],
+                _ => 0xDEAD_C0DE,
+            },
+            match lane {
+                1 => RODATA[4],
+                3 => RODATA[6],
+                _ => 0xCAFE_0000,
+            },
+            match lane {
+                1 => RODATA[5],
+                3 => RODATA[7],
+                _ => 0xCAFE_0001,
+            },
+            match lane {
+                1 => 2.0f32.to_bits(),
+                3 => 6.0f32.to_bits(),
+                _ => 0xDEAD_F00D,
+            },
+        ];
+        let got: Vec<u32> = (0..18).map(|i| mem[&(base + 4 * i as u64)]).collect();
+        assert_eq!(got, expected, "lane {lane}");
+    }
+
+    // Verbatim mirror of the wave32 v_readfirstlane_b32 dispatch in mubuf::run_rodata.
+    let mut rfl_words = Vec::new();
+    rfl_words.push(0xBE84_1F00u32);
+    let rfl_lit_idx = rfl_words.len() + 1;
+    rfl_words.extend([0x8006_FF04, 0]);
+    rfl_words.push(0x8207_8005);
+    rfl_words.push(0x3602_0081);
+    rfl_words.push(0x7D84_0281);
+    rfl_words.push(0xBE90_246A);
+    rfl_words.push(0xBE98_0380);
+    rfl_words.push(0xBF88_0007);
+    rfl_words.push(0x7E04_0206);
+    rfl_words.push(0x7E06_0207);
+    rfl_words.push(0x4A04_0490);
+    rfl_words.push(0x7E30_0502);
+    rfl_words.push(0x7E32_0503);
+    rfl_words.extend([0xF400_060C, NULL << 25]);
+    rfl_words.push(0xBEFE_0410);
+    rfl_words.push(0x340A_0082);
+    rfl_words.push(0x7E08_0218);
+    rfl_words.extend([0xDC70_8000, (4 << 8) | 5]);
+    rfl_words.push(S_ENDPGM);
+    let rfl_rodata_off = rfl_words.len() * 4;
+    rfl_words[rfl_lit_idx] = (rfl_rodata_off - 4) as u32;
+    rfl_words.extend(RODATA);
+
+    let rfl_mem = run_compute_wave(
+        "pc_rel_demo_mubuf_rodata_rfl",
+        &rfl_words,
+        &[OUT as u32, (OUT >> 32) as u32],
+        4,
+    );
+    for lane in 0..4u64 {
+        assert_eq!(rfl_mem[&(OUT + 4 * lane)], RODATA[4], "rfl lane {lane}");
+    }
+}
+
+/// Multi-dword `global_load_dwordx3`/`x4` (including boundary/OOB + narrowed EXEC),
+/// `buffer_load_dwordx3`/`x4` with `OOB_SELECT = 0..3`, unaligned `s_buffer_load_dwordx4`,
+/// and `s_nop` code-interval separation.
+#[test]
+fn wide_global_and_buffer_rodata_loads() {
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // off 0 -> pc4 = 4
+    let add_idx = words.len() + 1;
+    words.extend([0x8006_FF04, 0]); // s_add_u32 s6, s4, <rodata_rel>
+    words.push(0x8207_8005); // s_addc_u32 s7, s5, 0
+
+    // Raw V# in s[8:11] with NUM_RECORDS = 19 (unaligned!).
+    words.extend([0xBE88_0306, 0xBE89_0307, 0xBE8A_0393, 0xBE8B_0380]);
+    // Unaligned s_buffer_load_dwordx4 at offset 0: dwords at +0,+4,+8,+12 (max +16 <= 19) -> all 4 in bounds!
+    words.extend(s_buffer_load(0x0A, 12, 8, NULL, 0));
+    // s_buffer_load_dwordx4 at offset 4: +4,+8,+12,+16 -> dword 3 at offset 16 (16 < 19, reads last dword!)
+    // vs offset 8: dword 3 at offset 20 >= 19 -> OOB 0!
+    words.extend(s_buffer_load(0x0A, 16, 8, NULL, 8));
+
+    // global_load_dwordx3 v[2:4], v1, s[6:7] (v1 = tid * 4; tid=2 -> offset 8, x3 reads 8,12,16 -> [2,3,4]; tid=3 -> [3,4,0])
+    words.push(0x3402_0082); // v1 = tid * 4
+    words.extend(global_load(0x0F, 2, 1, 6, 0));
+    // global_load_dwordx4 v[5:8], v1, s[6:7] offset:4 (tid=1 -> offset 8..24 OOB after dword 2: [2,3,4,0])
+    words.extend(global_load(0x0E, 5, 1, 6, 4));
+    // buffer_load_dwordx3 v[9:11], v1, s[8:11] offset:4 (NUM_RECORDS = 19 bytes -> x3 needs 12 bytes: tid=0 off 4..16 ok [1,2,3], tid>=1 OOB [0,0,0])
+    words.extend(buf_load(0x00F, 9, 1, 8, 4, true, false)); // x3: needs 12B (lane 0 ok [101,102,103], lane>0 -> 0)
+    words.extend(buf_load(0x00E, 12, 1, 8, 4, true, false)); // x4 at off 4: needs 16B; 4+16=20>19 -> ALL lanes 0!
+
+    // Store 18 values per lane at output + tid * 128.
+    words.push(0x3424_0087); // v18 = tid * 128
+    for (slot, ssrc) in [16u32, 17, 18, 19].iter().enumerate() {
+        words.push(0x7E20_0200 | ssrc); // v16 = s<ssrc>
+        words.extend([0xDC70_8000 | (4 * slot as u32), (16 << 8) | 18]);
+    }
+    let vec_regs = [2u32, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    for (idx, vreg) in vec_regs.iter().enumerate() {
+        let slot = 4 + idx;
+        words.extend([0xDC70_8000 | (4 * slot as u32), (vreg << 8) | 18]);
+    }
+    words.push(S_ENDPGM);
+    // Dropped s_nop inside code before .rodata (5 dwords = 20 bytes).
+    let rodata_off = words.len() * 4 + 4;
+    words.push(S_NOP);
+    words[add_idx] = (rodata_off - 4) as u32;
+    let rodata = [100u32, 101, 102, 103, 104];
+    words.extend(rodata);
+
+    let push = [OUT as u32, (OUT >> 32) as u32];
+    let mem = run_compute_wave("pc_rel_wide_global_buf", &words, &push, 4);
+    for lane in 0..4usize {
+        let base = OUT + (lane as u64) * 128;
+        let got: Vec<u32> = (0..18).map(|i| mem[&(base + 4 * i as u64)]).collect();
+        // s_buffer_load_dwordx4 @ +8 vs NUM_RECORDS=19 -> dwords at 8,12,16 ok ([102,103,104]), +20 OOB -> 0
+        assert_eq!(&got[0..4], &[102, 103, 104, 0], "lane {lane} sbuf x4");
+        // global_load_dwordx3 @ lane*4
+        let gx3: Vec<u32> = (0..3)
+            .map(|k| rodata.get(lane + k).copied().unwrap_or(0))
+            .collect();
+        assert_eq!(&got[4..7], &gx3[..], "lane {lane} global x3");
+        // global_load_dwordx4 @ 4 + lane*4
+        let gx4: Vec<u32> = (0..4)
+            .map(|k| rodata.get(1 + lane + k).copied().unwrap_or(0))
+            .collect();
+        assert_eq!(&got[7..11], &gx4[..], "lane {lane} global x4");
+        // buffer_load_dwordx3 @ 4 + lane*4 against NUM_RECORDS=19 (whole 12B check!)
+        let bx3 = if lane == 0 {
+            [101, 102, 103]
+        } else {
+            [0, 0, 0]
+        };
+        assert_eq!(&got[11..14], &bx3[..], "lane {lane} buffer x3");
+        // buffer_load_dwordx4 @ 4 + lane*4 against NUM_RECORDS=19 (needs 16B: 4+16>19 -> always 0!)
+        assert_eq!(&got[14..18], &[0, 0, 0, 0], "lane {lane} buffer x4");
+    }
+}
+
+/// Fragment shader reading `.rodata` LUT via `global_load_dword` and
+/// `buffer_load_ushort_d16_hi` inside a quad WQM bracket even in the presence
+/// of an unrelated mutable `global_store_dword`, feeding both a masked
+/// implicit-LOD `image_sample` and a quad DPP (`v_mov_b32_dpp`).
+#[test]
+fn fragment_rodata_lut_is_helper_faithful_despite_unrelated_global_store() {
+    use crate::io::{Barycentric, Input, Io};
+
+    const OLD_BITS: u32 = 7.0f32.to_bits();
+    const LEVEL_WORD: [u32; 3] = [111, 222, 333];
+    const LUT_U: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
+    // 16-bit table storing high halves of [0.0, 0.25, 0.5, 0.75]:
+    // [0x0000, 0x3E80, 0x3F00, 0x3F40].
+    const LUT_HALF: [u32; 2] = [0x3E80_0000, 0x3F40_3F00];
+
+    let build_frag = |bracket: bool, use_d16: bool| -> Vec<u32> {
+        let mut w = Vec::new();
+        if bracket {
+            w.push(0xBE8C_047E); // s_mov_b64 s[12:13], exec
+            w.push(0xBEFE_0A7E); // s_wqm_b64 exec, exec
+        }
+        w.extend([
+            0xC810_0000, // v_interp_p1_f32 v4, v0, attr0.x
+            0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+            0x7E0A_0F04, // v_cvt_u32_f32 v5, v4 (0..3)
+            0x340C_0A82, // v_lshlrev_b32 v6, 2, v5 (byte off 0,4,8,12)
+        ]);
+        w.push(s_getpc_b64(14));
+        let pc_off = w.len() * 4;
+        let add_idx = w.len() + 1;
+        w.extend([0x800E_FF0E, 0]); // s_add_u32 s14, s14, <rel>
+        w.push(0x820F_800F); // s_addc_u32 s15, s15, 0
+
+        if use_d16 {
+            w.extend([0xBE94_030E, 0xBE95_030F, 0xBE96_0388, 0xBE97_0380]); // NUM_RECORDS = 8
+            w.push(0x340E_0A81); // v7 = v5 * 2 (byte offsets 0,2,4,6)
+            w.push(0x7E08_0280); // v4 = 0 (faithful low half)
+            w.extend(buf_load(0x025, 4, 7, 20, 0, true, false)); // buffer_load_short_d16_hi v4, v7, s[20:23] offen
+        } else {
+            w.extend(global_load(0x0C, 4, 6, 14, 0)); // global_load_dword v4, v6, s[14:15]
+        }
+        w.push(0x7E0A_0304); // v_mov_b32 v5, v4 (coord y = coord x)
+        if bracket {
+            w.extend([0x7E1A_02FA, dpp16_ext(0xB1, 0xF, 0xF, false, true, 4)]); // v_mov_b32_dpp v13, v4 quad_perm:[1,0,3,2] fi:1
+        } else {
+            w.push(0x7E1A_0304);
+        }
+        w.push(0x3418_0C82); // v12 = v6 * 4 -> 0, 16, 32, 48
+        w.extend([0x7E0C_02FF, OLD_BITS]); // v6 = OLD_BITS
+        if bracket {
+            w.push(0x87FE_0C7E); // s_and_b64 exec, exec, s[12:13]
+        }
+
+        // Unrelated mutable global_store_dword into s[18:19]!
+        w.push(0x7E14_0280); // v10 = 0
+        w.extend([0x7E16_02FF, 0x1234_5678]); // v11 = 0x1234_5678
+        w.extend([0xDC70_8000, (18 << 16) | (11 << 8) | 10]);
+
+        // Narrow EXEC to lane 0 (v5 < 0.1) and perform masked implicit-LOD sample.
+        w.extend([0x7C28_0AFF, 0.1f32.to_bits()]); // v_cmpx_gt_f32 0.1, v5
+        w.extend([0xF080_0F08, 0x0040_0604]); // image_sample v[6:9], v[4:5], s[0:7], s[8:11]
+        if bracket {
+            w.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+        }
+        w.extend([0xDC70_8000, (16 << 16) | (6 << 8) | 12]); // out[lane] + 0 = sample result
+        w.extend([0xDC70_8004, (16 << 16) | (13 << 8) | 12]); // out[lane] + 4 = quad DPP result
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[add_idx] = (rodata_off - pc_off) as u32;
+        if use_d16 {
+            w.extend(LUT_HALF);
+        } else {
+            w.extend(LUT_U.iter().map(|f| f.to_bits()));
+        }
+        w
+    };
+
+    let emit_frag = |words: &[u32]| -> Result<SpirvModule, ShaderError> {
+        let program = build_with_code(words)?;
+        let root = RootBlock::layout(&[RootShape::Constants(20)], false).expect("root");
+        let bindings: Vec<(u8, SgprBinding)> = (0..20)
+            .map(|i| (i as u8, SgprBinding::Constant { field: 0, dword: i }))
+            .collect();
+        let find = |reg: Reg| {
+            program
+                .inputs
+                .iter()
+                .find(|(r, _)| *r == reg)
+                .map(|(_, v)| *v)
+                .unwrap()
+        };
+        let io = Io {
+            inputs: vec![
+                (
+                    find(Reg::V(0)),
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 0,
+                    },
+                ),
+                (
+                    find(Reg::V(1)),
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 1,
+                    },
+                ),
+            ],
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        };
+        emit_fragment_root(&program, &io, &root, &bindings)
+    };
+
+    // Negative: without WQM bracket, LUT offset isn't helper-exact -> masked sample refuses!
+    let err = emit_frag(&build_frag(false, false)).expect_err("unbracketed LUT sample must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "masked image sample helper lane",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+
+    // Positive (global_load_dword .rodata LUT + DPP + unrelated global_store_dword).
+    let module =
+        emit_frag(&build_frag(true, false)).expect("bracketed global_load .rodata LUT translates");
+    dump_module("pc_rel_frag_rodata_lut", &module.words);
+
+    // Execute across 4 lanes of a quad: lane 0 active, lanes 1..3 masked!
+    let mut images = WaveImages::default();
+    images.sampled_2d_mips.insert(
+        1,
+        vec![
+            (64, 64, vec![[LEVEL_WORD[0], 0, 0, 0]; 64 * 64]),
+            (32, 32, vec![[LEVEL_WORD[1], 0, 0, 0]; 32 * 32]),
+            (16, 16, vec![[LEVEL_WORD[2], 0, 0, 0]; 16 * 16]),
+        ],
+    );
+    let mut push = [0u32; 20];
+    push[0] = 1;
+    push[8] = 1;
+    push[16] = OUT as u32;
+    push[17] = (OUT >> 32) as u32;
+    let scratch_out = OUT + 0x1000;
+    push[18] = scratch_out as u32;
+    push[19] = (scratch_out >> 32) as u32;
+    let lane_inputs: Vec<Vec<(u32, u32, [u32; 4])>> = [0.0f32, 1.0, 2.0, 3.0]
+        .iter()
+        .map(|&idx| vec![(30, 0, [idx.to_bits(), idx.to_bits(), 0, 0])])
+        .collect();
+    let mut mem = BTreeMap::new();
+    eval_spirv_stage_wave_images_with(
+        &module.words,
+        &push,
+        &mut mem,
+        &lane_inputs,
+        &mut images,
+        FragmentSimConfig::default(),
+    );
+    assert_eq!(mem[&scratch_out], 0x1234_5678, "unrelated global_store ran");
+    // Lane 0 active gets mip 2 (du = 0.25 * 64 = 16 texels -> lod 4 -> clamped 2 -> 333); lanes 1..3 keep OLD_BITS.
+    assert_eq!(mem[&OUT], LEVEL_WORD[2]);
+    assert_eq!(mem[&(OUT + 16)], OLD_BITS);
+    assert_eq!(mem[&(OUT + 32)], OLD_BITS);
+    assert_eq!(mem[&(OUT + 48)], OLD_BITS);
+    // Quad DPP swapped quad_perm:[1,0,3,2] of LUT_U across all 4 lanes!
+    assert_eq!(mem[&(OUT + 4)], LUT_U[1].to_bits());
+    assert_eq!(mem[&(OUT + 20)], LUT_U[0].to_bits());
+    assert_eq!(mem[&(OUT + 36)], LUT_U[3].to_bits());
+    assert_eq!(mem[&(OUT + 52)], LUT_U[2].to_bits());
+
+    // Positive (buffer_load_short_d16_hi .rodata LUT feeding high half of coordinate -> exact shape!).
+    let d16_mod = emit_frag(&build_frag(true, true))
+        .expect("d16_hi .rodata LUT translates despite global_store");
+    dump_module("pc_rel_frag_rodata_d16_lut", &d16_mod.words);
+}
+
+/// Mandatory SW-C2 refusals: `"pc pointer write"`, `"pc pointer read as data"`,
+/// `"pc pointer arithmetic"`, `"rodata base not constant"`, and `"rodata aliases code"`.
+#[test]
+fn sw_c2_mandatory_refusals() {
+    // "pc pointer write"
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0204, // v_mov_b32 v0, s4
+            0x7E02_0205, // v_mov_b32 v1, s5
+            0x7E04_0281, // v_mov_b32 v2, 1
+            global_store(0, 2, NULL)[0],
+            global_store(0, 2, NULL)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0204,
+            0x7E02_0205,
+            0x7E04_0281,
+            global_atomic_add(0, 2, NULL)[0],
+            global_atomic_add(0, 2, NULL)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_mov_const(6, 0x80),
+            s_mov_const(7, 0x80),
+            0x7E00_0280, // v0 = 0
+            mubuf_store_dword(0, 0, 4, NULL)[0],
+            mubuf_store_dword(0, 0, 4, NULL)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_mov_const(6, 0x80),
+            s_mov_const(7, 0x80),
+            0x7E00_0280,
+            mubuf_atomic_add(0, 0, 4, NULL)[0],
+            mubuf_atomic_add(0, 0, 4, NULL)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer write",
+    );
+
+    // "pc pointer read as data"
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0204, // dead VGPR copy
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E04_0204, // v2 = s4 (data)
+            global_store(0, 2, 0)[0],
+            global_store(0, 2, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_mov_const(6, 0x84),
+            s_mov_const(7, 0x80),
+            0xE800_0000 | (20 << 19), // tbuffer_load_format_x v0, off, s[4:7], null
+            (NULL << 24) | (1 << 16),
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0204,
+            0x7E02_0205,
+            0xDC30_0000, // flat_load_dword v2, v[0:1] (seg = 0, not global!)
+            (2 << 24) | (NULL << 16),
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+
+    // "pc pointer arithmetic"
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x8805_FF05,
+            0x0000_FFFF, // s_or_b32 s5, s5, 0xFFFF -> destroys [15:0]
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_mov_const(6, 0x80),
+            s_mov_const(7, 0x80),
+            0x7E00_0204, // v0 = s4 (pc lo passed as MUBUF voff!)
+            buf_load(0x00C, 1, 0, 8, 0, true, false)[0],
+            buf_load(0x00C, 1, 0, 8, 0, true, false)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+
+    // "rodata aliases code" on global_load / buffer_load / s_buffer_load
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            s_mov_const(6, 0x84),
+            s_mov_const(7, 0x80),
+            S_NOP,
+            buf_load(0x00C, 0, 0, 4, 0, false, false)[0],
+            buf_load(0x00C, 0, 0, 4, 0, false, false)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "rodata aliases code",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7E00_0280,
+            global_load(0x0C, 1, 0, 4, 0)[0],
+            global_load(0x0C, 1, 0, 4, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "rodata aliases code",
+    );
+}
+
+/// Regression (#492 Codex R1): `s_load_dword*` and `s_buffer_load_dword*`
+/// writing `vcc_lo` against a `.rodata` island translate cleanly instead of
+/// panicking in `vsharp_error`/`smem_error`.
+#[test]
+fn vcc_dst_pc_rel_smem_and_sbuffer_loads_translate_cleanly() {
+    const VCC_LO: u32 = 106;
+    const RODATA: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // off 0 -> pc4 = 4
+    let add_idx = words.len() + 1;
+    words.extend([0x8006_FF04, 0]); // s_add_u32 s6, s4, <rodata_rel>
+    words.push(0x8207_8005); // s_addc_u32 s7, s5, 0
+
+    // Raw V# in s[8:11] with NUM_RECORDS = 16 bytes.
+    words.extend([0xBE88_0306, 0xBE89_0307, 0xBE8A_0390, 0xBE8B_0380]);
+
+    // 1. Static s_load_dword into vcc_lo (from PC+rel: patch imm after building).
+    let static_sload_idx = words.len();
+    words.extend(s_load(0, VCC_LO, 4, NULL, 0));
+    words.push(0x7E02_0280); // v1 = 0
+    words.push(0x7E00_0200 | VCC_LO); // v0 = vcc_lo
+    words.extend(global_store(1, 0, 0)); // out[0] = RODATA[1]
+
+    // 2. Dynamic s_load_dword into vcc_lo via s2 offset (push[2]).
+    words.extend(s_load(0, VCC_LO, 6, 2, 0));
+    words.push(0x7E00_0200 | VCC_LO); // v0 = vcc_lo
+    words.extend([0xDC70_8004, 1]); // out[1] = RODATA[2]
+
+    // 3. s_buffer_load_dword into vcc_lo (in-bounds & OOB).
+    words.extend(s_buffer_load(0x08, VCC_LO, 8, NULL, 12));
+    words.push(0x7E00_0200 | VCC_LO); // v0 = vcc_lo
+    words.extend([0xDC70_8008, 1]); // out[2] = RODATA[3]
+    words.extend(s_buffer_load(0x08, VCC_LO, 8, NULL, 16));
+    words.push(0x7E00_0200 | VCC_LO); // v0 = vcc_lo
+    words.extend([0xDC70_800C, 1]); // out[3] = 0 (OOB)
+
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[add_idx] = (rodata_off - 4) as u32;
+    words[static_sload_idx + 1] = (NULL << 25) | ((rodata_off as u32 - 4 + 4) & 0x001F_FFFF);
+    words.extend(RODATA);
+
+    let push = [OUT as u32, (OUT >> 32) as u32, 8];
+    let got = run_compute_push("pc_rel_vcc_dst_smem_sbuf", &words, &push);
+    assert_eq!(got, [RODATA[1], RODATA[2], RODATA[3], 0]);
+}
+
+/// Exact mirror of Programs 22 and 23 in `crates/gantry-host/src/bin/branches.rs`.
+#[test]
+fn demo_branches_rodata_and_sled_jump_tables_execute() {
+    let switch_rodata_words: [u32; 42] = [
+        0xBE85_0380,     //  0: s_mov_b32 s5, 0
+        0xBF09_8400,     //  1: s_cmp_ge_u32 s0, 4
+        0xBF85_000F,     //  2: s_cbranch_scc1 -> 18 (default)
+        0xBF82_0002,     //  3: s_branch -> 6 (jt)
+        0xBE85_03A8,     //  4: case2: s_mov_b32 s5, 40 (backward target!)
+        0xBF82_0014,     //  5: s_branch -> 26 (join)
+        0x8F04_8200,     //  6: jt: s_lshl_b32 s4, s0, 2
+        0xBE86_1F00,     //  7: s_getpc_b64 s[6:7] (pc4 = 32)
+        0x8006_FF06,     //  8: s_add_u32 s6, s6, 120 -> 152 (word 38)
+        120,             //  9
+        0x8207_8007,     // 10: s_addc_u32 s7, s7, 0
+        0xF400_0203,     // 11: s_load_dword s8, s[6:7], s4
+        0x0800_0000,     // 12
+        0xBE8A_1F00,     // 13: s_getpc_b64 s[10:11] (pc4 = 56)
+        0x9109_9F08,     // 14: s_ashr_i32 s9, s8, 31
+        0x800A_080A,     // 15: s_add_u32 s10, s10, s8
+        0x820B_090B,     // 16: s_addc_u32 s11, s11, s9
+        0xBE80_200A,     // 17: s_setpc_b64 s[10:11]
+        0xBE85_03FF,     // 18: default: s_mov_b32 s5, 99
+        99,              // 19
+        0xBF82_0005,     // 20: s_branch -> 26 (join)
+        0xBE85_038A,     // 21: case0: s_mov_b32 s5, 10 (falls through to case1)
+        0x8005_9405,     // 22: case1: s_add_u32 s5, s5, 20
+        0xBF82_0002,     // 23: s_branch -> 26 (join)
+        0xBE85_03FF,     // 24: case3: s_mov_b32 s5, 70
+        70,              // 25
+        0x8005_FF05,     // 26: join: s_add_u32 s5, s5, 100
+        100,             // 27
+        0x8006_8101,     // 28: s_add_u32 s6, s1, 1
+        0x7E00_0205,     // 29: v_mov_b32 v0, s5
+        0x7E02_0280,     // 30: v_mov_b32 v1, 0
+        0xDC70_8000,     // 31: global_store_dword v1, v0, s[2:3]
+        0x0002_0001,     // 32
+        0x7E00_0206,     // 33: v_mov_b32 v0, s6
+        0x7E02_0284,     // 34: v_mov_b32 v1, 4
+        0xDC70_8000,     // 35: global_store_dword v1, v0, s[2:3]
+        0x0002_0001,     // 36
+        0xBF81_0000,     // 37: s_endpgm
+        28,              // 38: table[0] -> 56 + 28 = 84 (word 21)
+        32,              // 39: table[1] -> 56 + 32 = 88 (word 22)
+        (-40i32) as u32, // 40: table[2] -> 56 - 40 = 16 (word 4)
+        40,              // 41: table[3] -> 56 + 40 = 96 (word 24)
+    ];
+    let rodata_prog =
+        crate::ir::build(&code_bytes(&switch_rodata_words), false, 256).expect("build rodata jt");
+    let rodata_mod = emit_compute(&rodata_prog, &no_io(), 4, [1, 1, 1]).expect("emit rodata jt");
+    dump_module("pc_rel_demo_branches_switch_rodata", &rodata_mod.words);
+    for (s0, s1, exp) in [
+        (0u32, 10u32, [130u32, 11u32]),
+        (1, 10, [120, 11]),
+        (2, 10, [140, 11]),
+        (3, 10, [170, 11]),
+        (4, 10, [199, 11]),
+        (99, 7, [199, 8]),
+    ] {
+        let mut mem = BTreeMap::new();
+        eval_spirv(
+            &rodata_mod.words,
+            &[s0, s1, OUT as u32, (OUT >> 32) as u32],
+            &mut mem,
+        );
+        assert_eq!(
+            [mem[&OUT], mem[&(OUT + 4)]],
+            exp,
+            "rodata switch ({s0}, {s1})"
+        );
+    }
+
+    let switch_sled_words: [u32; 26] = [
+        0x8704_8300, //  0: s_and_b32 s4, s0, 3
+        0x8F04_8304, //  1: s_lshl_b32 s4, s4, 3 (stride 8, in-place)
+        0xBE86_1F00, //  2: s_getpc_b64 s[6:7] (pc4 = 12)
+        0x8006_9406, //  3: s_add_u32 s6, s6, 20 -> 32 (word 8)
+        0x8207_8007, //  4: s_addc_u32 s7, s7, 0
+        0x8006_0406, //  5: s_add_u32 s6, s6, s4
+        0x8207_8007, //  6: s_addc_u32 s7, s7, 0
+        0xBE80_2006, //  7: s_setpc_b64 s[6:7]
+        0xBE85_038B, //  8: case0: s_mov_b32 s5, 11
+        0xBF82_0006, //  9: s_branch -> 16 (join)
+        0xBE85_0396, // 10: case1: s_mov_b32 s5, 22
+        0xBF82_0004, // 11: s_branch -> 16 (join)
+        0xBE85_03A1, // 12: case2: s_mov_b32 s5, 33
+        0xBF82_0002, // 13: s_branch -> 16 (join)
+        0xBE85_03AC, // 14: case3: s_mov_b32 s5, 44
+        0xBF82_0000, // 15: s_branch -> 16 (join)
+        0x8005_0105, // 16: join: s_add_u32 s5, s5, s1
+        0x7E00_0205, // 17: v_mov_b32 v0, s5
+        0x7E02_0280, // 18: v_mov_b32 v1, 0
+        0xDC70_8000, // 19: global_store_dword v1, v0, s[2:3]
+        0x0002_0001, // 20
+        0x7E00_0201, // 21: v_mov_b32 v0, s1
+        0x7E02_0284, // 22: v_mov_b32 v1, 4
+        0xDC70_8000, // 23: global_store_dword v1, v0, s[2:3]
+        0x0002_0001, // 24
+        0xBF81_0000, // 25: s_endpgm
+    ];
+    let sled_prog =
+        crate::ir::build(&code_bytes(&switch_sled_words), false, 256).expect("build sled jt");
+    let sled_mod = emit_compute(&sled_prog, &no_io(), 4, [1, 1, 1]).expect("emit sled jt");
+    dump_module("pc_rel_demo_branches_switch_sled", &sled_mod.words);
+    for (s0, s1, exp) in [
+        (0u32, 5u32, [16u32, 5u32]),
+        (1, 5, [27, 5]),
+        (2, 5, [38, 5]),
+        (3, 5, [49, 5]),
+        (4, 5, [16, 5]),
+        (7, 5, [49, 5]),
+    ] {
+        let mut mem = BTreeMap::new();
+        eval_spirv(
+            &sled_mod.words,
+            &[s0, s1, OUT as u32, (OUT >> 32) as u32],
+            &mut mem,
+        );
+        assert_eq!(
+            [mem[&OUT], mem[&(OUT + 4)]],
+            exp,
+            "sled switch ({s0}, {s1})"
+        );
+    }
+}
+
+#[test]
+fn rodata_jump_table_8_cases_clamp_and_cmpk_execute() {
+    // 8-case .rodata displacement jump table clamped with `s_min_u32 s4, s2, 7`
+    // and folded table address (`s_add_u32` + `s_load_dword ... null`).
+    let mut words = vec![
+        0x8384_8702,    //  0: s_min_u32 s4, s2, 7
+        0x8F05_8204,    //  1: s_lshl_b32 s5, s4, 2
+        s_getpc_b64(6), // 2: pc4 = 12
+        0x8006_FF06,
+        0,                           //  3..4: s_add_u32 s6, s6, <table_rel>
+        0x8207_8007,                 //  5: s_addc_u32 s7, s7, 0
+        0x8006_0506,                 //  6: s_add_u32 s6, s6, s5 (folded dynamic soff into base!)
+        0x8207_8007,                 //  7: s_addc_u32 s7, s7, 0
+        s_load(0, 8, 6, NULL, 0)[0], // 8..9: s_load_dword s8, s[6:7], null
+        s_load(0, 8, 6, NULL, 0)[1],
+        s_getpc_b64(10), // 10: pc4 = 44
+        0x800A_080A,     // 11: s_add_u32 s10, s10, s8
+        0x820B_800B,     // 12: s_addc_u32 s11, s11, 0
+        s_setpc_b64(10), // 13
+    ];
+    let pc4_base = 11 * 4;
+    let mut disps = Vec::new();
+    let mut br_to_join = Vec::new();
+    for k in 0..8u32 {
+        disps.push((words.len() * 4) as i32 - pc4_base);
+        words.push(0xBE8C_0380 | (128 + (k + 1) * 3)); // s_mov_b32 s12, (k+1)*3
+        br_to_join.push(words.len());
+        words.push(s_branch(0));
+    }
+    let join_word = words.len();
+    for idx in br_to_join {
+        words[idx] = s_branch((join_word - (idx + 1)) as i16);
+    }
+    words.push(0x7E00_0280); // v0 = 0
+    words.push(0x7E02_020C); // v1 = s12
+    words.extend(global_store(0, 1, 0));
+    words.push(S_ENDPGM);
+
+    let table_off = words.len() * 4;
+    words[4] = (table_off - 12) as u32;
+    for d in disps {
+        words.push(d as u32);
+    }
+
+    for idx in [0u32, 1, 3, 5, 7, 99] {
+        let got = run_compute_push(
+            "pc_rel_rodata_jt_8_min",
+            &words,
+            &[OUT as u32, (OUT >> 32) as u32, idx],
+        );
+        let clamped = idx.min(7);
+        assert_eq!(got, vec![(clamped + 1) * 3], "idx={idx}");
+    }
+
+    // Taken-branch `s_cmpk_lt_u32 s2, 4` -> `s_cbranch_scc1 jt` over default!
+    let mut cmpk_words = vec![
+        0xB682_0004,       //  0: s_cmpk_lt_u32 s2, 4
+        s_cbranch_scc1(2), // 1 -> jt (word 4)
+        0xBE8C_03BF,       //  2: default: s_mov_b32 s12, 63
+        s_branch(0),       //  3 -> join (patched)
+        0x8F05_8202,       //  4: jt: s_lshl_b32 s5, s2, 2
+        s_getpc_b64(6),    //  5: pc4 = 24
+        0x8006_FF06,
+        0,                        //  6..7: s_add_u32 s6, s6, <table_rel>
+        0x8207_8007,              //  8: s_addc_u32 s7, s7, 0
+        s_load(0, 8, 6, 5, 0)[0], // 9..10
+        s_load(0, 8, 6, 5, 0)[1],
+        s_getpc_b64(10), // 11: pc4 = 48
+        0x800A_080A,     // 12
+        0x820B_800B,     // 13
+        s_setpc_b64(10), // 14
+    ];
+    let pc4_cmpk = 12 * 4;
+    let mut cdisps = Vec::new();
+    let mut cbrs = vec![3usize];
+    for k in 0..4u32 {
+        cdisps.push((cmpk_words.len() * 4) as i32 - pc4_cmpk);
+        cmpk_words.push(0xBE8C_0380 | (128 + 10 + k));
+        cbrs.push(cmpk_words.len());
+        cmpk_words.push(s_branch(0));
+    }
+    let cjoin = cmpk_words.len();
+    for idx in cbrs {
+        cmpk_words[idx] = s_branch((cjoin - (idx + 1)) as i16);
+    }
+    cmpk_words.push(0x7E00_0280);
+    cmpk_words.push(0x7E02_020C);
+    cmpk_words.extend(global_store(0, 1, 0));
+    cmpk_words.push(S_ENDPGM);
+    let ctable = cmpk_words.len() * 4;
+    cmpk_words[7] = (ctable - 24) as u32;
+    for d in cdisps {
+        cmpk_words.push(d as u32);
+    }
+
+    for (idx, exp) in [(0u32, 10u32), (1, 11), (2, 12), (3, 13), (4, 63), (50, 63)] {
+        let got = run_compute_push(
+            "pc_rel_rodata_jt_cmpk",
+            &cmpk_words,
+            &[OUT as u32, (OUT >> 32) as u32, idx],
+        );
+        assert_eq!(got, vec![exp], "cmpk idx={idx}");
+    }
+}
+
+#[test]
+fn fixed_stride_sled_mul_and_mask_execute() {
+    // JT-2 fixed-stride sled using `s_mul_i32` with non-power-of-two stride 12
+    // (3 words per case) and explicit `s_cmp_lt_u32` guard + merge.
+    let mut words = vec![
+        0xBF0A_8402,       //  0: s_cmp_lt_u32 s2, 4
+        s_cbranch_scc1(2), // 1 -> jt (word 4)
+        0xBE8C_03BE,       //  2: default: s_mov_b32 s12, 62
+        s_branch(19),      //  3 -> join (word 23)
+        0x9304_8C02,       //  4: jt: s_mul_i32 s4, s2, 12 (128+12=140=0x8C)
+        s_getpc_b64(6),    //  5: pc4 = 24
+        0x8006_9406,       //  6: s_add_u32 s6, s6, 20 -> byte 44 (word 11)
+        0x8207_8007,       //  7: s_addc_u32 s7, s7, 0
+        0x8006_0406,       //  8: s_add_u32 s6, s6, s4
+        0x8207_8007,       //  9: s_addc_u32 s7, s7, 0
+        s_setpc_b64(6),    // 10
+    ];
+    // 4 cases * 3 words = 12 words (words 11..23), join at word 23.
+    words.extend([
+        0xBE8C_0385,
+        0x800C_810C,
+        s_branch(9), // 11..13: case0: s12 = 5 + 1 = 6 -> 23
+        0xBE8C_038A,
+        0x800C_820C,
+        s_branch(6), // 14..16: case1: s12 = 10 + 2 = 12 -> 23
+        0xBE8C_038F,
+        0x800C_830C,
+        s_branch(3), // 17..19: case2: s12 = 15 + 3 = 18 -> 23
+        0xBE8C_0394,
+        0x800C_840C,
+        s_branch(0), // 20..22: case3: s12 = 20 + 4 = 24 -> 23
+        0x7E00_0280, // 23: join: v0 = 0
+        0x7E02_020C, // 24: v1 = s12
+        global_store(0, 1, 0)[0],
+        global_store(0, 1, 0)[1],
+        S_ENDPGM,
+    ]);
+    // Word 10 is s_setpc_b64 -> word 11 is byte 44 = 24 + 20 (`0x94`).
+    assert_eq!(words.len(), 28);
+
+    for (idx, exp) in [(0u32, 6u32), (1, 12), (2, 18), (3, 24), (4, 62), (9, 62)] {
+        let got = run_compute_push(
+            "pc_rel_sled_mul12",
+            &words,
+            &[OUT as u32, (OUT >> 32) as u32, idx],
+        );
+        assert_eq!(got, vec![exp], "mul12 idx={idx}");
+    }
+}
+
+#[test]
+fn jump_table_refuses_unbounded_divergent_and_invalid_forms() {
+    // 1. Unbounded index (no guard / mask / clamp) -> "indirect branch".
+    assert_refusal(
+        &[
+            0x8F04_8300,    // s_lshl_b32 s4, s0, 3
+            s_getpc_b64(6), // pc4 = 8
+            0x8006_9406,    // s_add_u32 s6, s6, 20
+            0x8207_8007,    // s_addc_u32 s7, s7, 0
+            0x8006_0406,    // s_add_u32 s6, s6, s4
+            0x8207_8007,    // s_addc_u32 s7, s7, 0
+            s_setpc_b64(6),
+            S_ENDPGM,
+            S_ENDPGM,
+        ],
+        2,
+        "indirect branch",
+    );
+
+    // 2. Signed compare guard `s_cmp_lt_i32` does NOT bound unsigned index -> "indirect branch".
+    assert_refusal(
+        &[
+            0xBF04_8200, // s_cmp_lt_i32 s0, 2 (signed!)
+            s_cbranch_scc1(2),
+            S_ENDPGM,
+            S_ENDPGM,
+            0x8F04_8300,
+            s_getpc_b64(6),
+            0x8006_9006,
+            0x8207_8007,
+            0x8006_0406,
+            0x8207_8007,
+            s_setpc_b64(6),
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+        ],
+        2,
+        "indirect branch",
+    );
+
+    // 3. SGPR handover (`s_setpc_b64 s[0:1]`) -> "indirect branch".
+    assert_refusal(&[s_setpc_b64(0), S_ENDPGM], 2, "indirect branch");
+
+    // 4. Divergent / lane-mask index (`v_cmp_lt_u32 s[4:5], v0, 4` -> `s_cmp_lt_u32 s4, 4`) -> "raw mask read".
+    assert_refusal(
+        &[
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0xD4C1_0004, // v_cmp_lt_u32 s[4:5], v0, 4
+            0x0001_0900,
+            0xBF0A_8404, // s_cmp_lt_u32 s4, 4 -> raw mask read!
+            s_cbranch_scc1(1),
+            S_ENDPGM,
+            0x8F04_8304,    // s_lshl_b32 s4, s4, 3
+            s_getpc_b64(6), // pc4 = 32
+            0x8006_9406,    // s_add_u32 s6, s6, 20
+            0x8207_8007,
+            0x8006_0406,
+            0x8207_8007,
+            s_setpc_b64(6),
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+        ],
+        2,
+        "raw mask read",
+    );
+
+    // 5. `exec_lo` as switch index -> "indirect branch" (and `s_lshl_b32` on `exec_lo` -> "raw mask read").
+    assert_refusal(
+        &[
+            0xBF0A_827E, // s_cmp_lt_u32 exec_lo, 2 (guard directly on exec_lo)
+            s_cbranch_scc1(1),
+            S_ENDPGM,
+            0x8F04_837E, // s_lshl_b32 s4, exec_lo, 3
+            s_getpc_b64(6),
+            0x8006_9406,
+            0x8207_8007,
+            0x8006_0406,
+            0x8207_8007,
+            s_setpc_b64(6),
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+            S_ENDPGM,
+        ],
+        2,
+        "indirect branch",
+    );
+
+    // 6. `.rodata` jump table whose table address aliases a decoded instruction literal -> "rodata aliases code".
+    assert_refusal(
+        &[
+            0x8384_8000,              //  0: s_min_u32 s4, s0, 0 (N = 1)
+            0x8F04_8204,              //  1: s_lshl_b32 s4, s4, 2
+            0xBE8C_03FF, //  2..3: s_mov_b32 s12, 12 (word 3 at byte 12 is inside code_intervals!)
+            12,          //  3: literal 12 -> 40 + 12 = 52 (word 13)
+            s_getpc_b64(6), //  4: pc4 = 20
+            0x8006_C806, //  5: s_add_u32 s6, s6, -8 -> byte 12 (192+8=200=0xC8)
+            0x8207_C107, //  6: s_addc_u32 s7, s7, -1 (192+1=193=0xC1)
+            s_load(0, 8, 6, 4, 0)[0], // 7..8
+            s_load(0, 8, 6, 4, 0)[1],
+            s_getpc_b64(10), // 9: pc4 = 40
+            0x800A_080A,     // 10: s_add_u32 s10, s10, s8
+            0x820B_800B,     // 11: s_addc_u32 s11, s11, 0
+            s_setpc_b64(10), // 12
+            S_ENDPGM,        // 13 (byte 52)
+        ],
+        2,
+        "rodata aliases code",
+    );
+
+    // 7. Zero-extended sled (`s_addc_u32 ..., 0`) with negative `s_addk_i32` wraps `2^32 - 8` -> "indirect branch".
+    assert_refusal(
+        &[
+            0x8702_8100,    //  0: s_and_b32 s2, s0, 1
+            0x8F04_8302,    //  1: s_lshl_b32 s4, s2, 3
+            0xB784_FFF8,    //  2: s_addk_i32 s4, -8 (idx=0 => 0xFFFF_FFF8 under zero-extension)
+            s_getpc_b64(6), //  3: pc4 = 16
+            0x8006_0406,    //  4: s_add_u32 s6, s6, s4
+            0x8207_8007,    //  5: s_addc_u32 s7, s7, 0
+            s_setpc_b64(6), //  6
+            S_ENDPGM,       //  7
+        ],
+        2,
+        "indirect branch",
+    );
+
+    // 8. Negative literal `s_add_u32` adjustment under `s_addc_u32 ..., 0` even when signed targets hit valid blocks -> "indirect branch".
+    assert_refusal(
+        &[
+            0x8702_8100,    //  0: s_and_b32 s2, s0, 1
+            0x8F04_8502,    //  1: s_lshl_b32 s4, s2, 5 (stride 32)
+            0x8004_FF04,    //  2..3: s_add_u32 s4, s4, -8
+            (-8i32) as u32, //  3
+            s_branch(1),    //  4 -> word 6
+            S_ENDPGM,       //  5 (byte 20: 28 - 8)
+            s_getpc_b64(6), //  6: pc4 = 28
+            0x8006_0406,    //  7: s_add_u32 s6, s6, s4
+            0x8207_8007,    //  8: s_addc_u32 s7, s7, 0
+            s_setpc_b64(6), //  9
+            S_ENDPGM,       // 10
+            S_ENDPGM,       // 11
+            S_ENDPGM,       // 12
+            S_ENDPGM,       // 13 (byte 52: 28 + 24)
+        ],
+        2,
+        "indirect branch",
+    );
+}
+
+#[test]
+fn sled_negative_and_positive_addk_extension_semantics() {
+    // 1. Sign-extended negative `s_addk_i32` (`s_ashr_i32 s5, s4, 31` + `s_addc_u32 s7, s7, s5`)
+    // jumps backward for idx=0 and forward for idx=1.
+    let sign_ext_words = [
+        0x8702_8102,    //  0: s_and_b32 s2, s2, 1
+        0x9304_9802,    //  1: s_mul_i32 s4, s2, 24 (0 or 24)
+        0xB784_FFF4,    //  2: s_addk_i32 s4, -12 (-12 or +12)
+        0x9105_9F04,    //  3: s_ashr_i32 s5, s4, 31
+        s_branch(2),    //  4 -> word 7
+        0xBE8C_038B,    //  5 (byte 20 = 32 - 12): case0: s12 = 11
+        s_branch(6),    //  6 -> word 13 (join)
+        s_getpc_b64(6), // 7: pc4 = 32
+        0x8006_0406,    //  8: s_add_u32 s6, s6, s4
+        0x8207_0507,    //  9: s_addc_u32 s7, s7, s5
+        s_setpc_b64(6), // 10
+        0xBE8C_0396,    // 11 (byte 44 = 32 + 12): case1: s12 = 22
+        s_branch(0),    // 12 -> word 13 (join)
+        0x7E00_0280,    // 13: join: v0 = 0
+        0x7E02_020C,    // 14: v1 = s12
+        global_store(0, 1, 0)[0],
+        global_store(0, 1, 0)[1],
+        S_ENDPGM,
+    ];
+    for (idx, exp) in [(0u32, 11u32), (1, 22), (2, 11), (3, 22)] {
+        let got = run_compute_push(
+            "pc_rel_sled_sign_ext_addk",
+            &sign_ext_words,
+            &[OUT as u32, (OUT >> 32) as u32, idx],
+        );
+        assert_eq!(got, vec![exp], "sign-extended addk idx={idx}");
+    }
+
+    // 2. Positive `s_lshl3_add_u32` + `s_addk_i32` sled under zero-extension (`s_addc_u32 ..., 0`).
+    let pos_words = [
+        0x8702_8102,    //  0: s_and_b32 s2, s2, 1
+        0x9804_8802,    //  1: s_lshl3_add_u32 s4, s2, 8 (8 or 16)
+        0xB784_0004,    //  2: s_addk_i32 s4, 4 (12 or 20)
+        s_getpc_b64(6), // 3: pc4 = 16
+        0x8006_0406,    //  4: s_add_u32 s6, s6, s4
+        0x8207_8007,    //  5: s_addc_u32 s7, s7, 0
+        s_setpc_b64(6), // 6
+        0xBE8C_03A1,    //  7 (byte 28 = 16 + 12): case0: s12 = 33
+        s_branch(2),    //  8 -> word 11 (join)
+        0xBE8C_03AC,    //  9 (byte 36 = 16 + 20): case1: s12 = 44
+        s_branch(0),    // 10 -> word 11 (join)
+        0x7E00_0280,    // 11: join: v0 = 0
+        0x7E02_020C,    // 12: v1 = s12
+        global_store(0, 1, 0)[0],
+        global_store(0, 1, 0)[1],
+        S_ENDPGM,
+    ];
+    for (idx, exp) in [(0u32, 33u32), (1, 44), (2, 33), (3, 44)] {
+        let got = run_compute_push(
+            "pc_rel_sled_lshl3_addk",
+            &pos_words,
+            &[OUT as u32, (OUT >> 32) as u32, idx],
+        );
+        assert_eq!(got, vec![exp], "positive lshl3+addk idx={idx}");
+    }
+}
+
+const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+    0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+}
+
+const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+    0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+}
+
+const fn sopk(op: u32, sdst: u32, imm: i16) -> u32 {
+    0xB000_0000 | (op << 23) | (sdst << 16) | ((imm as u16) as u32)
+}
+
+const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+}
+
+const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+    (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+}
+
+const fn vop3(op: u32, vdst: u32, sdst: u32, s0: u32, s1: u32, s2: u32) -> [u32; 2] {
+    [
+        0xD400_0000 | (op << 16) | (sdst << 8) | vdst,
+        (s2 << 18) | (s1 << 9) | s0,
+    ]
+}
+
+/// Verbatim mirror of `tail2_rodata_words` in `crates/gantry-host/src/bin/smem/rodata.rs`.
+#[test]
+fn demo_smem_rodata_tail2_executes() {
+    const DATA: [u32; 8] = [
+        0xA000_0000,
+        0xA000_0001,
+        0xA000_0002,
+        0xA000_0003,
+        0xA000_0004,
+        0xA000_0005,
+        0xA000_0006,
+        0xA000_0007,
+    ];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4));
+    let add_lit_idx = words.len() + 1;
+    words.extend([0x8006_FF04, 0]);
+    words.push(0x8207_8005);
+    words.push(0x9788_0602);
+    words.push(0x8209_8007);
+    words.extend(s_load(0, 10, 8, NULL, 0));
+    words.push(0xB788_000C);
+    words.push(0x8188_8408);
+    words.extend(s_load(0, 11, 8, NULL, 0));
+    words.extend([0x880D_FF07, 0x0008_0000]);
+    words.extend([0x870D_FF0D, 0x0000_FFFF]);
+    words.push(0x806A_8C06);
+    words.push(0x820D_800D);
+    words.push(0xBE8D_1D93);
+    words.extend([0x8A0D_FF0D, 0xFFFF_0000]);
+    words.push(0x800E_9406);
+    words.push(0x820F_8007);
+    words.push(0x8010_8406);
+    words.push(0x8211_8007);
+    words.push(0xB483_0000);
+    words.push(0x850C_0E6A);
+    words.extend(s_load(0, 12, 12, NULL, 0));
+    words.push(0x8590_0E10);
+    words.extend(s_load(0, 13, 16, NULL, 0));
+    let mut out_idx = 0u32;
+    push_store_out(&mut words, 10, 4, &mut out_idx);
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[add_lit_idx] = (rodata_off - 4) as u32;
+    words.extend(DATA);
+
+    let cases = [
+        (
+            0u32,
+            0u32,
+            [0xA000_0000, 0xA000_0002, 0xA000_0003, 0xA000_0001],
+        ),
+        (0, 1, [0xA000_0000, 0xA000_0002, 0xA000_0005, 0xA000_0005]),
+        (5, 1, [0xA000_0005, 0xA000_0007, 0xA000_0005, 0xA000_0005]),
+        (7, 0, [0xA000_0007, 0, 0xA000_0003, 0xA000_0001]),
+        (0x4000_0000, 0, [0, 0, 0xA000_0003, 0xA000_0001]),
+    ];
+    for &(idx, cond, expected) in &cases {
+        let got = run_compute_push(
+            "pc_rel_demo_smem_tail2",
+            &words,
+            &[OUT as u32, (OUT >> 32) as u32, idx, cond],
+        );
+        assert_eq!(got, expected, "idx={idx:#x} cond={cond}");
+    }
+}
+
+#[test]
+fn scaled_s_lshl_add_and_signed_displacement_rodata() {
+    const RODATA: [u32; 8] = [
+        0x1000_0000,
+        0x1000_0001,
+        0x1000_0002,
+        0x1000_0003,
+        0x1000_0004,
+        0x1000_0005,
+        0x1000_0006,
+        0x1000_0007,
+    ];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // pc4 = 4
+    let base_lit = words.len() + 1;
+    words.extend([sop2(0x00, 6, 4, 255), 0]); // s_add_u32 s6, s4, <rel>
+    words.push(sop2(0x04, 7, 5, 0x80)); // s_addc_u32 s7, s5, 0
+    // s_lshl{1,2,3,4}_add_u32 against PcLo s6 with s2 = dynamic index.
+    words.push(sop2(0x2E, 8, 2, 6)); // s8 = (s2 << 1) + s6
+    words.push(sop2(0x04, 9, 7, 0x80));
+    words.extend(s_load(0, 16, 8, NULL, 0));
+    words.push(sop2(0x2F, 8, 2, 6)); // s8 = (s2 << 2) + s6
+    words.push(sop2(0x04, 9, 7, 0x80));
+    words.extend(s_load(0, 17, 8, NULL, 0));
+    words.push(sop2(0x30, 8, 2, 6)); // s8 = (s2 << 3) + s6
+    words.push(sop2(0x04, 9, 7, 0x80));
+    words.extend(s_load(0, 18, 8, NULL, 0));
+    words.push(sop2(0x31, 8, 2, 6)); // s8 = (s2 << 4) + s6
+    words.push(sop2(0x04, 9, 7, 0x80));
+    words.extend(s_load(0, 19, 8, NULL, 0));
+    // Constant s_addk_i32 (+16, -8 -> +8) and constant s_sub_i32 (-4 -> +4).
+    words.push(s_mov_sgpr(10, 6));
+    words.push(sopk(0x0F, 10, 16));
+    words.push(sopk(0x0F, 10, -8));
+    words.push(sop2(0x03, 10, 10, 0x84)); // s_sub_i32 s10, s10, 4 -> +4 bytes (RODATA[1])
+    words.push(s_mov_sgpr(11, 7));
+    words.extend(s_load(0, 20, 10, NULL, 0));
+    let mut out_idx = 0u32;
+    push_store_out(&mut words, 16, 5, &mut out_idx);
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[base_lit] = (rodata_off - 4) as u32;
+    words.extend(RODATA);
+
+    let got0 = run_compute_push(
+        "pc_rel_lshl_all_widths_0",
+        &words,
+        &[OUT as u32, (OUT >> 32) as u32, 0],
+    );
+    assert_eq!(
+        got0,
+        [RODATA[0], RODATA[0], RODATA[0], RODATA[0], RODATA[1]]
+    );
+
+    let got1 = run_compute_push(
+        "pc_rel_lshl_all_widths_1",
+        &words,
+        &[OUT as u32, (OUT >> 32) as u32, 2],
+    );
+    assert_eq!(got1, [RODATA[1], RODATA[2], RODATA[4], 0, RODATA[1]]);
+
+    // 32-bit wrap via s_lshl2_add_u32 (s2 = 0x4000_0000) carries hi=1 -> OOB 0.
+    let got_wrap = run_compute_push(
+        "pc_rel_lshl_wrap",
+        &words,
+        &[OUT as u32, (OUT >> 32) as u32, 0x4000_0000],
+    );
+    assert_eq!(got_wrap[1], 0);
+
+    // Refusal boundaries: PcLo in S0 of s_lshl1_add_u32, dynamic s_sub_i32, wrapping s_addk_i32.
+    assert_refusal(
+        &[s_getpc_b64(4), sop2(0x2E, 6, 4, 2), S_ENDPGM],
+        3,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[s_getpc_b64(4), sop2(0x03, 6, 4, 2), S_ENDPGM],
+        3,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[s_getpc_b64(4), sopk(0x0F, 4, -8), S_ENDPGM],
+        2,
+        "pc pointer arithmetic",
+    );
+}
+
+#[test]
+fn vsharp_mask_clearing_and_dynamic_stride_or_rodata() {
+    const RODATA: [u32; 4] = [0x2200_0000, 0x2200_0001, 0x2200_0002, 0x2200_0003];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // pc4 = 4
+    let base_lit = words.len() + 1;
+    words.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = rodata_lo
+    words.push(sop2(0x04, 7, 5, 0x80)); // s7 = rodata_hi
+
+    // 1. s_and_b32 s_hi, s_hi, 0xFFFF clears vsharp_flags so s_addc_u32 succeeds.
+    words.extend([sop2(0x10, 9, 7, 255), 0x0008_0000]); // vsharp_flags = true
+    words.extend([sop2(0x0E, 9, 9, 255), 0x0000_FFFF]); // clears vsharp_flags = false
+    words.push(sop2(0x00, 8, 6, 0x84)); // &RODATA[1]
+    words.push(sop2(0x04, 9, 9, 0x80));
+    words.extend(s_load(0, 12, 8, NULL, 0)); // RODATA[1]
+
+    // 2. Local constant folding (s_bfm_b32 + s_mov_b64) + s_andn2_b32 + s_bitset1_b32.
+    words.push(sop1(0x1D, 9, 0x80 + 19)); // s_bitset1_b32 bit 19 -> sets vsharp_flags
+    words.push(sop2(0x24, 10, 0x90, 0x90)); // s_bfm_b32 s10, 16, 16 -> 0xFFFF_0000
+    words.push(sop2(0x14, 9, 9, 10)); // s_andn2_b32 s9, s9, s10 -> clears vsharp_flags
+    words.push(sop1(0x04, 10, 8)); // s_mov_b64 s[10:11], s[8:9]
+    words.push(sop2(0x00, 10, 10, 0x84)); // &RODATA[2]
+    words.push(sop2(0x04, 11, 11, 0x80));
+    words.extend(s_load(0, 13, 10, NULL, 0)); // RODATA[2]
+
+    // 3. Dynamic-stride s_lshl_b32 (_, 18) -> low16_zero -> s_or_b32 V# s_buffer_load.
+    words.push(sop2(0x1E, 14, 2, 0x80 + 18)); // s14 = push[2] << 18 (stride 8 when push[2]==2)
+    words.push(sop1(0x03, 16, 6));
+    words.push(sop2(0x10, 17, 7, 14)); // low16_zero provenance -> vsharp_flags = true
+    words.push(sop1(0x03, 18, 0x82)); // NUM_RECORDS = 2
+    words.extend([sop1(0x03, 19, 255), 0x1000_0000]); // OOB_SELECT = 1
+    words.extend(s_buffer_load(0x08, 14, 16, NULL, 8)); // stride=8 byte 8 -> RODATA[2]
+    words.push(sop1(0x03, 15, 13)); // slot 1 = RODATA[2]
+    words.push(sop1(0x03, 13, 12)); // slot 0 = RODATA[1] (pack s[13, 15, 14] -> s12=RODATA[1], s13=RODATA[2], s14=RODATA[2])
+    words.push(sop1(0x03, 12, 13));
+    words.push(sop1(0x03, 13, 15));
+    let mut out_idx = 0u32;
+    push_store_out(&mut words, 12, 3, &mut out_idx);
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[base_lit] = (rodata_off - 4) as u32;
+    words.extend(RODATA);
+
+    let got = run_compute_push(
+        "pc_rel_mask_clear_dyn_stride_vsharp",
+        &words,
+        &[OUT as u32, (OUT >> 32) as u32, 2],
+    );
+    assert_eq!(got, [RODATA[1], RODATA[2], RODATA[2]]);
+
+    // Refusals: s_bitset0_b32 on low bits (<16), s_and_b32 keeping upper flag bit across s_addc,
+    // and non-low16_zero dynamic shift in s_or_b32.
+    assert_refusal(
+        &[s_getpc_b64(4), sop1(0x1B, 5, 0x83), S_ENDPGM],
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            sop2(0x10, 5, 5, 255),
+            0x0008_0000,
+            sop2(0x0E, 5, 5, 255),
+            0x0001_FFFF,
+            sop2(0x00, 4, 4, 0x84),
+            sop2(0x04, 5, 5, 0x80),
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            sop2(0x1E, 6, 2, 0x8F), // shift 15 -> NOT low16_zero
+            sop2(0x10, 5, 5, 6),
+            S_ENDPGM,
+        ],
+        3,
+        "pc pointer arithmetic",
+    );
+
+    // Nonzero high bits [31:16] must be preserved when s_and_b32 / s_andn2_b32 / s_bitset0_b32
+    // does NOT actually clear them: s_and_b32(..., -1) keeps 0x10000 -> "rodata out of bounds",
+    // whereas s_and_b32(..., 0xFFFF) clears bit 16 and reads RODATA[0].
+    let mut oob_hi_words = vec![
+        s_getpc_b64(4),
+        sop2(0x00, 6, 4, 255),
+        0,
+        sop2(0x04, 7, 5, 255),
+        0x0001_0000,            // exact_hi = 0x1_0000 (OOB!)
+        sop2(0x0E, 7, 7, 0xC1), // s_and_b32 s7, s7, -1 -> keeps 0x1_0000!
+    ];
+    oob_hi_words.extend(s_load(0, 8, 6, NULL, 0));
+    oob_hi_words.push(S_ENDPGM);
+    let oob_off = (oob_hi_words.len() * 4 - 4) as u32;
+    oob_hi_words[2] = oob_off;
+    oob_hi_words.extend(RODATA);
+    assert_refusal(&oob_hi_words, 2, "rodata out of bounds");
+
+    oob_hi_words[5] = sop2(0x0E, 7, 7, 255);
+    oob_hi_words.splice(6..6, [0x0000_FFFFu32]); // s_and_b32 s7, s7, 0xFFFF clears 0x1_0000 -> in bounds!
+    oob_hi_words[2] += 4;
+    let mut out_fix = oob_hi_words[..oob_hi_words.len() - RODATA.len() - 1].to_vec();
+    let mut store_idx = 0u32;
+    push_store_out(&mut out_fix, 8, 1, &mut store_idx);
+    out_fix.push(S_ENDPGM);
+    out_fix[2] = (out_fix.len() * 4 - 4) as u32;
+    out_fix.extend(RODATA);
+    let got_cleared = run_compute_push(
+        "pc_rel_high_bits_cleared_by_0xffff",
+        &out_fix,
+        &[OUT as u32, (OUT >> 32) as u32],
+    );
+    assert_eq!(got_cleared, [RODATA[0]]);
+}
+
+#[test]
+fn vgpr_pc_reuse_under_narrowed_exec_and_readfirstlane() {
+    const RODATA: [u32; 4] = [0x3300_0000, 0x3300_0001, 0x3300_0002, 0x3300_0003];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // pc4 = 4
+    let base_lit = words.len() + 1;
+    words.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+    words.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+
+    // Non-entry writes to v2, v3, v4 before narrowing EXEC (testing relaxed merge_vgpr_write).
+    words.push(vop1(0x01, 2, 0x80));
+    words.push(vop1(0x01, 3, 0x80));
+    words.extend([0x7E08_02FF, 0xBEEF_0000]); // v4 = sentinel for lanes 0,1
+
+    // Narrow EXEC to lanes {2, 3}.
+    words.push(0x7D90_0081); // v_cmp_le_u32 vcc, 1, v0? Wait: check 2 <= v0 -> v_cmp_le_u32 2, v0 -> 0x7D86_0082
+    words.pop();
+    words.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 (lanes 2, 3)
+    words.push(sop1(0x24, 16, 106)); // s_and_saveexec_b64 s[16:17], vcc
+    words.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback when EXEC==0
+    words.push(0xBF88_000E); // s_cbranch_execz +14 (prove EXEC != 0 for v_readfirstlane_b32)
+    words.push(0x340A_0082); // v5 = v0 * 4 (lane 2 -> 8, lane 3 -> 12)
+    words.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v_add_co_u32 v2, vcc, s6, v5
+    words.push(vop1(0x01, 6, 0x80)); // v6 = 0
+    words.push(vop2(0x28, 3, 7, 6)); // v_add_co_ci_u32 v3, vcc, s7, v6
+    // v_readfirstlane_b32 under matching non-empty narrowed EXEC -> reads lane 2 (&RODATA[2]) -> s_load!
+    words.push(vop1(0x02, 8, 256 + 2));
+    words.push(vop1(0x02, 9, 256 + 3));
+    words.extend(s_load(0, 10, 8, NULL, 0)); // s10 = RODATA[2]
+    // Nested sub-EXEC (lane 3 only) reads v[2:3] written at outer narrowed EXEC (exec_parent dominance!).
+    words.push(0x7D84_0083); // v_cmp_eq_u32 vcc, 3, v0 (lane 3 only)
+    words.push(sop1(0x24, 18, 106)); // s_and_saveexec_b64 s[18:19], vcc
+    words.extend(global_load(0x0C, 4, 2, NULL, 0)); // lane 3 loads RODATA[3]; lane 2 keeps v4=0xBEEF_0000
+    words.push(sop1(0x04, 126, 18)); // restore outer {2,3}
+    words.push(sop1(0x04, 126, 16)); // restore {0,1,2,3}
+
+    // Store [v4, s10] per lane at OUT + 8 * tid.
+    words.push(0x340E_0083); // v7 = tid * 8
+    words.push(vop1(0x01, 8, 10)); // v8 = s10 (RODATA[2])
+    words.extend(global_store(7, 4, 0));
+    words.extend([0xDC70_8004, (8 << 8) | 7]);
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[base_lit] = (rodata_off - 4) as u32;
+    words.extend(RODATA);
+
+    let mem = run_compute_wave(
+        "pc_rel_vgpr_reuse_narrowed_exec",
+        &words,
+        &[OUT as u32, (OUT >> 32) as u32],
+        4,
+    );
+    assert_eq!(mem[&OUT], 0xBEEF_0000);
+    assert_eq!(mem[&(OUT + 8)], 0xBEEF_0000);
+    assert_eq!(mem[&(OUT + 16)], 0xBEEF_0000);
+    assert_eq!(mem[&(OUT + 24)], RODATA[3]);
+    for lane in 0..4u64 {
+        assert_eq!(mem[&(OUT + 8 * lane + 4)], RODATA[2]);
+    }
+
+    // Widened EXEC refusal: restoring EXEC before reading VGPR PC via global_load or v_readfirstlane.
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7D84_0081, // v_cmp_eq_u32 vcc, 1, v0
+            sop1(0x24, 16, 106),
+            vop1(0x01, 2, 4),
+            vop1(0x01, 3, 5),
+            sop1(0x04, 126, 16), // restore wider EXEC
+            global_load(0x0C, 0, 2, NULL, 0)[0],
+            global_load(0x0C, 0, 2, NULL, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "rodata base not constant",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            0x7D84_0081,
+            sop1(0x24, 16, 106),
+            vop1(0x01, 2, 4),
+            sop1(0x04, 126, 16),
+            vop1(0x02, 8, 256 + 2), // v_readfirstlane_b32 after EXEC restored
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+
+    // Unguarded overwrite under possibly-empty narrowed EXEC must refuse v_readfirstlane_b32:
+    // initialize v[2:3] to &RODATA[0] at entry, overwrite with &RODATA[1] under v_cmp_gt_u32
+    // without s_cbranch_execz, then scalarize (empty EXEC reads lane 0's old &RODATA[0]!).
+    let mut empty_exec_rfl = Vec::new();
+    empty_exec_rfl.push(s_getpc_b64(4));
+    let er_lit = empty_exec_rfl.len() + 1;
+    empty_exec_rfl.extend([sop2(0x00, 6, 4, 255), 0]);
+    empty_exec_rfl.push(sop2(0x04, 7, 5, 0x80));
+    empty_exec_rfl.push(vop1(0x01, 2, 6));
+    empty_exec_rfl.push(vop1(0x01, 3, 7));
+    empty_exec_rfl.push(0x7D84_0081); // v_cmp_eq_u32 vcc, 1, v0
+    empty_exec_rfl.push(sop1(0x24, 16, 106)); // s_and_saveexec_b64 (could be empty!)
+    empty_exec_rfl.push(vop2(0x25, 2, 0x84, 2)); // v2 += 4 only on active lanes
+    empty_exec_rfl.push(vop1(0x02, 8, 256 + 2)); // unguarded v_readfirstlane_b32
+    empty_exec_rfl.push(vop1(0x02, 9, 256 + 3));
+    empty_exec_rfl.extend(s_load(0, 10, 8, NULL, 0));
+    empty_exec_rfl.push(S_ENDPGM);
+    let er_rodata = empty_exec_rfl.len() * 4;
+    empty_exec_rfl[er_lit] = (er_rodata - 4) as u32;
+    empty_exec_rfl.extend(RODATA);
+    assert_refusal(&empty_exec_rfl, 2, "pc pointer read as data");
+
+    // Conversely, v_readfirstlane_b32 reading v[2:3] written under entry all_active EXEC
+    // succeeds even under unguarded narrowed (or empty!) EXEC because lane 0 also wrote it.
+    let mut entry_write_rfl = Vec::new();
+    entry_write_rfl.push(s_getpc_b64(4));
+    let ew_lit = entry_write_rfl.len() + 1;
+    entry_write_rfl.extend([sop2(0x00, 6, 4, 255), 0]);
+    entry_write_rfl.push(sop2(0x04, 7, 5, 0x80));
+    entry_write_rfl.push(vop1(0x01, 2, 6)); // entry EXEC write (&RODATA[0])
+    entry_write_rfl.push(vop1(0x01, 3, 7));
+    entry_write_rfl.push(0x7D84_0089); // v_cmp_eq_u32 vcc, 9, v0 -> EXEC = 0 on 4-lane wave!
+    entry_write_rfl.push(sop1(0x24, 16, 106));
+    entry_write_rfl.push(vop1(0x02, 8, 256 + 2));
+    entry_write_rfl.push(vop1(0x02, 9, 256 + 3));
+    entry_write_rfl.extend(s_load(0, 10, 8, NULL, 0));
+    entry_write_rfl.push(sop1(0x04, 126, 16));
+    entry_write_rfl.push(vop1(0x01, 4, 10));
+    entry_write_rfl.push(0x340E_0082); // v7 = tid * 4
+    entry_write_rfl.extend(global_store(7, 4, 0));
+    entry_write_rfl.push(S_ENDPGM);
+    let ew_rodata = entry_write_rfl.len() * 4;
+    entry_write_rfl[ew_lit] = (ew_rodata - 4) as u32;
+    entry_write_rfl.extend(RODATA);
+    let ew_mem = run_compute_wave(
+        "pc_rel_entry_write_empty_exec_readfirstlane",
+        &entry_write_rfl,
+        &[OUT as u32, (OUT >> 32) as u32],
+        4,
+    );
+    for lane in 0..4u64 {
+        assert_eq!(ew_mem[&(OUT + 4 * lane)], RODATA[0], "ew lane {lane}");
+    }
+}
+
+#[test]
+fn vector_sub_and_non_carrying_rodata_ops() {
+    const RODATA: [u32; 4] = [0x4400_0000, 0x4400_0001, 0x4400_0002, 0x4400_0003];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // pc4 = 4
+    let base_lit = words.len() + 1;
+    words.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+    words.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+    words.push(sop2(0x00, 8, 6, 0x8C)); // s8 = &RODATA[3]
+    words.push(sop2(0x04, 9, 7, 0x80)); // s9 = hi
+
+    // 1. v_subrev_co_u32 + v_subrev_co_ci_u32: (&RODATA[3] - 8) = &RODATA[1].
+    words.push(vop1(0x01, 2, 8));
+    words.push(vop1(0x01, 3, 9));
+    words.extend(vop3(0x319, 4, 106, 0x88, 256 + 2, 0)); // v4 = v2 - 8 (&RODATA[1])
+    words.push(vop2(0x2A, 5, 0x80, 3)); // v5 = v3 - 0 - borrow
+    words.extend(global_load(0x0C, 10, 4, NULL, 0)); // v10 = RODATA[1]
+
+    // 2. Constant non-carrying v_add_nc_u32 (+4 -> RODATA[2]) & v_subrev_nc_u32 (-4 -> RODATA[0]).
+    words.push(vop2(0x25, 6, 0x84, 4)); // v6 = 4 + v4 (&RODATA[2])
+    words.push(vop1(0x01, 7, 5));
+    words.extend(global_load(0x0C, 11, 6, NULL, 0)); // v11 = RODATA[2]
+    words.push(vop2(0x27, 8, 0x84, 4)); // v8 = v4 - 4 (&RODATA[0])
+    words.push(vop1(0x01, 9, 5));
+    words.extend(global_load(0x0C, 12, 8, NULL, 0)); // v12 = RODATA[0]
+
+    // 3. v_lshl_add_u32 with constant c0 << c1 + PcLo in S2 -> (3 << 2) + s6 = &RODATA[3].
+    words.extend(vop3(0x346, 14, 0, 0x83, 0x82, 6));
+    words.push(vop1(0x01, 15, 7));
+    words.extend(global_load(0x0C, 13, 14, NULL, 0)); // v13 = RODATA[3]
+
+    words.push(vop1(0x01, 16, 0x80)); // addr 0
+    for (slot, vreg) in [10u32, 11, 12, 13].iter().enumerate() {
+        words.extend([0xDC70_8000 | (4 * slot as u32), (vreg << 8) | 16]);
+    }
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[base_lit] = (rodata_off - 4) as u32;
+    words.extend(RODATA);
+
+    let got = run_compute_push(
+        "pc_rel_vector_sub_nc_lshl_add",
+        &words,
+        &[OUT as u32, (OUT >> 32) as u32],
+    );
+    assert_eq!(got, [RODATA[1], RODATA[2], RODATA[0], RODATA[3]]);
+
+    // Refusals: non_pc - PcLo in v_sub_co_u32, dynamic v_add_nc_u32, wrapping v_subrev_nc_u32,
+    // and dynamic/wrong-slot v_lshl_add_u32.
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            vop3(0x310, 2, 106, 0x88, 4, 0)[0],
+            vop3(0x310, 2, 106, 0x88, 4, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            vop1(0x01, 2, 4),
+            vop2(0x25, 3, 256 + 0, 2), // dynamic v0 + pc_lo
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            vop1(0x01, 2, 4),
+            vop2(0x27, 3, 0xC0, 2), // v2 - 64 wraps below 0 -> refusal
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            vop3(0x346, 2, 0, 256 + 0, 0x82, 4)[0],
+            vop3(0x346, 2, 0, 256 + 0, 0x82, 4)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            vop3(0x346, 2, 0, 4, 0x82, 0x80)[0],
+            vop3(0x346, 2, 0, 4, 0x82, 0x80)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer arithmetic",
+    );
+
+    // Wave64 VOP3 v_{sub,subrev,add}_co_ci_u32 reading 2-dword s_getpc_b64 pair s[4:5] as carry/borrow predicate
+    // and VOP2 v_sub_co_ci_u32 reading PC-tainted implicit VCC must all refuse "pc pointer read as data".
+    for op in [0x128u32, 0x129, 0x12A] {
+        let words = [
+            s_getpc_b64(4),
+            vop1(0x01, 2, 4),
+            vop1(0x01, 3, 5),
+            vop3(op, 3, 106, 256 + 3, 0x80, 4)[0],
+            vop3(op, 3, 106, 256 + 3, 0x80, 4)[1],
+            global_load(0x0C, 0, 2, NULL, 0)[0],
+            global_load(0x0C, 0, 2, NULL, 0)[1],
+            S_ENDPGM,
+        ];
+        let prog = crate::ir::build(&code_bytes(&words), true, 1).expect("build wave64 co_ci");
+        match emit_compute(&prog, &no_io(), 2, [1, 1, 1]).unwrap_err() {
+            ShaderError::Unsupported { what, .. } => assert_eq!(what, "pc pointer read as data"),
+            other => panic!("op {op:#x}: expected pc pointer read as data, got {other:?}"),
+        }
+    }
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            sop2(0x00, 106, 4, 0x84), // vcc_lo = PcLo (Ty::U32)
+            vop1(0x01, 2, 4),
+            vop1(0x01, 3, 5),
+            vop1(0x01, 6, 0x80),
+            vop2(0x29, 3, 256 + 3, 6), // implicit VCC borrow reads PC-derived vcc_lo
+            global_load(0x0C, 0, 2, NULL, 0)[0],
+            global_load(0x0C, 0, 2, NULL, 0)[1],
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+
+    // Narrowed-EXEC v_sub_co_u32 setting borrow=1 on lane 1 must NOT propagate exact_hi=0xFFFF_FFFF
+    // to a v_sub_co_ci_u32 running after wider EXEC is restored (lane 0 was inactive -> borrow[0]=0).
+    let mut widen_carry_words = Vec::new();
+    widen_carry_words.push(s_getpc_b64(4)); // pc4 = 4
+    let wc_lit = widen_carry_words.len() + 1;
+    widen_carry_words.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0] (< 256)
+    widen_carry_words.push(sop2(0x04, 7, 5, 0x80)); // s7 = 0
+    widen_carry_words.extend([sop1(0x03, 10, 255), 256]); // s10 = 256 > s6
+    widen_carry_words.push(0x7D84_0081); // v_cmp_eq_u32 vcc, 1, v0 -> lane 1 only (lane 0 inactive!)
+    widen_carry_words.push(sop1(0x24, 16, 106)); // s_and_saveexec_b64 s[16:17], vcc
+    widen_carry_words.extend(vop3(0x310, 2, 106, 6, 10, 0)); // v_sub_co_u32 vcc, s6 - 256 (borrow=1 in {1}, 0 in lane 0)
+    widen_carry_words.push(sop1(0x04, 126, 16)); // restore wider EXEC {0..3}
+    widen_carry_words.push(vop1(0x01, 2, 6)); // v2 = &RODATA[0] (all_active)
+    widen_carry_words.push(vop1(0x01, 4, 0x80)); // v4 = 0
+    widen_carry_words.push(vop2(0x29, 3, 7, 4)); // v3 = s7 - 0 - borrow (0 on lane 0, -1 on lane 1!)
+    widen_carry_words.push(vop1(0x02, 8, 256 + 2)); // v_readfirstlane_b32 s8, v2
+    widen_carry_words.push(vop1(0x02, 9, 256 + 3)); // v_readfirstlane_b32 s9, v3 -> lane 0 (0)
+    widen_carry_words.extend(s_load(0, 12, 8, NULL, 0)); // must read RODATA[0], not fold bogus OOB 0
+    widen_carry_words.push(0x3416_0082); // v11 = tid * 4
+    widen_carry_words.push(vop1(0x01, 12, 12)); // v12 = s12
+    widen_carry_words.extend(global_store(11, 12, 0));
+    widen_carry_words.push(S_ENDPGM);
+    let wc_rodata = widen_carry_words.len() * 4;
+    widen_carry_words[wc_lit] = (wc_rodata - 4) as u32;
+    widen_carry_words.extend(RODATA);
+    let wc_mem = run_compute_wave(
+        "pc_rel_widened_exec_vec_carry_discarded",
+        &widen_carry_words,
+        &[OUT as u32, (OUT >> 32) as u32],
+        4,
+    );
+    for lane in 0..4u64 {
+        assert_eq!(wc_mem[&(OUT + 4 * lane)], RODATA[0], "wc lane {lane}");
+    }
+}
+
+#[test]
+fn cselect_cndmask_affine_and_vcc_scratch_rodata() {
+    const RODATA: [u32; 6] = [
+        0x5500_0000,
+        0x5500_0001,
+        0x5500_0002,
+        0x5500_0003,
+        0x5500_0004,
+        0x5500_0005,
+    ];
+    let mut words = Vec::new();
+    words.push(s_getpc_b64(4)); // pc4 = 4
+    let base_lit = words.len() + 1;
+    words.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+    words.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+
+    // 1. Affine dynamic-before-constant displacement: (rodata + s2) + 8 -> loads RODATA[2 + idx].
+    words.push(sop2(0x00, 8, 6, 2)); // dynamic first (s2)
+    words.push(sop2(0x04, 9, 7, 0x80));
+    words.push(sop2(0x00, 8, 8, 0x88)); // constant +8 after dynamic -> resolves island
+    words.extend(s_load(0, 12, 8, NULL, 0));
+
+    // 2. Ordinary Ty::U32 vcc_lo (106) and vcc_hi (107) scalar PC scratch + v_cndmask_b32.
+    words.push(sop2(0x00, 106, 6, 0x84)); // vcc_lo = &RODATA[1]
+    words.push(sop2(0x00, 107, 6, 0x90)); // vcc_hi = &RODATA[4]
+    words.push(vop1(0x01, 2, 106)); // lane even -> RODATA[1]
+    words.push(vop1(0x01, 3, 7));
+    words.push(vop1(0x01, 4, 107)); // lane odd -> RODATA[4]
+    words.push(vop1(0x01, 5, 7));
+    words.push(0x360C_0081); // v6 = tid & 1
+    words.push(0x7D84_0C81); // v_cmp_eq_u32 vcc, 1, v6
+    words.push(vop2(0x01, 2, 256 + 2, 4)); // v_cndmask_b32 v2, v2, v4, vcc
+    words.push(vop2(0x01, 3, 256 + 3, 5));
+    words.extend(global_load(0x0C, 10, 2, NULL, 0)); // v10 = RODATA[1] (even) / RODATA[4] (odd)
+
+    words.push(0x3416_0083); // v11 = tid * 8
+    words.push(vop1(0x01, 12, 12)); // v12 = s12
+    words.extend(global_store(11, 12, 0));
+    words.extend([0xDC70_8004, (10 << 8) | 11]);
+    words.push(S_ENDPGM);
+    let rodata_off = words.len() * 4;
+    words[base_lit] = (rodata_off - 4) as u32;
+    words.extend(RODATA);
+
+    let mem = run_compute_wave(
+        "pc_rel_affine_vcc_cndmask",
+        &words,
+        &[OUT as u32, (OUT >> 32) as u32, 4],
+        4,
+    );
+    for lane in 0..4usize {
+        let base = OUT + 8 * lane as u64;
+        assert_eq!(mem[&base], RODATA[3]);
+        assert_eq!(
+            mem[&(base + 4)],
+            if lane % 2 == 0 { RODATA[1] } else { RODATA[4] }
+        );
+    }
+
+    // Refusals: s_cselect_b32/b64 and v_cndmask_b32 mixing PC and non-PC data,
+    // plus writing PC pointer into M0 (124) or Ty::Bool vcc.
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            sop2(0x0A, 6, 4, 2), // s_cselect_b32 mixing PC + non-PC
+            S_ENDPGM,
+        ],
+        3,
+        "pc pointer read as data",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            sop2(0x0B, 6, 4, 0), // s_cselect_b64 mixing PC + non-PC
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+    assert_refusal(
+        &[
+            s_getpc_b64(4),
+            vop1(0x01, 2, 4),
+            vop2(0x01, 3, 256 + 2, 0), // v_cndmask_b32 mixing PC + non-PC
+            S_ENDPGM,
+        ],
+        2,
+        "pc pointer read as data",
+    );
+    assert_refusal(
+        &[s_getpc_b64(4), sop1(0x03, 124, 4), S_ENDPGM],
+        2,
+        "pc pointer read as data",
+    );
+
+    // Wave64 VOP3 v_cndmask_b32 with two-dword s_getpc_b64 pair s[4:5] as predicate must refuse.
+    let wave64_pred_words = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop1(0x01, 3, 5),
+        vop3(0x101, 2, 0, 256 + 2, 256 + 2, 4)[0],
+        vop3(0x101, 2, 0, 256 + 2, 256 + 2, 4)[1],
+        global_load(0x0C, 0, 2, NULL, 0)[0],
+        global_load(0x0C, 0, 2, NULL, 0)[1],
+        S_ENDPGM,
+    ];
+    let w64_prog =
+        crate::ir::build(&code_bytes(&wave64_pred_words), true, 1).expect("build wave64");
+    match emit_compute(&w64_prog, &no_io(), 2, [1, 1, 1]).unwrap_err() {
+        ShaderError::Unsupported { what, .. } => assert_eq!(what, "pc pointer read as data"),
+        other => panic!("expected pc pointer read as data, got {other:?}"),
+    }
+}
+
+fn run_compute_wave_cfg(
+    name: &str,
+    words: &[u32],
+    push: &[u32],
+    lanes: usize,
+    wave64: bool,
+) -> (SpirvModule, BTreeMap<u64, u32>) {
+    let program = crate::ir::build(&code_bytes(words), wave64, 1).expect("build");
+    let mut inputs = Vec::new();
+    if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+        inputs.push((tid, crate::io::Input::ThreadIdInGroup(0)));
+    }
+    let io = crate::io::Io {
+        inputs,
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let module =
+        emit_compute(&program, &io, push.len() as u32, [lanes as u32, 1, 1]).expect("emit");
+    dump_module(name, &module.words);
+    let mut mem = BTreeMap::new();
+    eval_spirv_wave(&module.words, push, lanes, &mut mem);
+    (module, mem)
+}
+
+fn assert_refusal_cfg(words: &[u32], push_sgprs: u32, wave64: bool, expected: &'static str) {
+    let err = match crate::ir::build(&code_bytes(words), wave64, 1) {
+        Ok(program) => emit_compute(&program, &no_io(), push_sgprs, [4, 1, 1]).unwrap_err(),
+        Err(e) => e,
+    };
+    match err {
+        ShaderError::Unsupported { what, .. } => {
+            assert_eq!(what, expected, "refusal mismatch (wave64={wave64})");
+        }
+        other => panic!("expected Unsupported({expected:?}), got {other:?}"),
+    }
+}
+
+/// Collect `OpSelect` false operands whose type is `OpTypeInt 32 0` or `OpTypeFloat 32`
+/// and ensure no `OpConstant u32 <pc_lit>` value from `s_getpc_b64` leaks into an
+/// `OpSelect` old_dst slot.
+fn assert_no_pc_const_in_select_old_dst(words: &[u32], pc4_lit: u32) {
+    const OP_TYPE_INT: u32 = 21;
+    let mut u32_ty = None;
+    let mut f32_ty = None;
+    let mut pc_ids = std::collections::HashSet::new();
+    for (op, ops) in instructions(words) {
+        match op {
+            OP_TYPE_INT if ops.get(1) == Some(&32) && ops.get(2) == Some(&0) => {
+                u32_ty = ops.first().copied();
+            }
+            OP_TYPE_FLOAT if ops.get(1) == Some(&32) => {
+                f32_ty = ops.first().copied();
+            }
+            OP_CONSTANT if Some(ops[0]) == u32_ty && ops.len() >= 3 && ops[2] == pc4_lit => {
+                pc_ids.insert(ops[1]);
+            }
+            OP_COPY_OBJECT if ops.len() >= 3 && pc_ids.contains(&ops[2]) => {
+                pc_ids.insert(ops[1]);
+            }
+            OP_IADD if ops.len() >= 4 && (pc_ids.contains(&ops[2]) || pc_ids.contains(&ops[3])) => {
+                pc_ids.insert(ops[1]);
+            }
+            OP_BITCAST if ops.len() >= 3 && pc_ids.contains(&ops[2]) => {
+                pc_ids.insert(ops[1]);
+            }
+            OP_SELECT if (Some(ops[0]) == u32_ty || Some(ops[0]) == f32_ty) && ops.len() >= 5 => {
+                assert!(
+                    !pc_ids.contains(&ops[4]),
+                    "synthetic PC SSA value {} leaked into OpSelect old_dst operand",
+                    ops[4]
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn dead_old_dst_inplace_global_load_wave32_and_wave64() {
+    const RODATA: [u32; 6] = [
+        0xD000_0000,
+        0xD000_0001,
+        0xD000_0002,
+        0xD000_0003,
+        0xD000_0004,
+        0xD000_0005,
+    ];
+    for wave64 in [false, true] {
+        let mut words = Vec::new();
+        words.extend([0x7E0C_02FF, 0xCAFE_1111]); // v6 = sentinel lo
+        words.extend([0x7E0E_02FF, 0xCAFE_2222]); // v7 = sentinel hi
+        words.push(s_getpc_b64(4)); // pc4 = 20 (words.len() == 4 before push -> 5*4 = 20)
+        let add_lit = words.len() + 1;
+        words.extend([0x8006_FF04, 0]); // s_add_u32 s6, s4, <rel> (&RODATA[2])
+        words.push(0x8207_8005); // s_addc_u32 s7, s5, 0
+        words.push(vop1(0x01, 2, 6)); // v2 = s6
+        words.push(vop1(0x01, 3, 7)); // v3 = s7
+        words.push(vop2(0x1B, 1, 0x81, 0)); // v_and_b32 v1, 1, v0
+        words.push(0x7D84_0281); // v_cmp_eq_u32 vcc, 1, v1 -> {1, 3}
+        words.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+        words.push(vop2(0x1B, 8, 0x82, 0)); // v_and_b32 v8, 2, v0
+        words.push(0x7D84_1082); // v_cmp_eq_u32 vcc, 2, v8 (lane 3 -> 1)
+        words.push(vop2(0x25, 4, 0x88, 2)); // v_add_nc_u32 v4, 8, v2 (&RODATA[4])
+        words.push(vop1(0x01, 5, 256 + 3)); // v_mov_b32 v5, v3
+        words.push(vop2(0x01, 2, 256 + 2, 4)); // v_cndmask_b32 v2, v2, v4, vcc (lane 1 -> [2], lane 3 -> [4])
+        words.push(vop2(0x01, 3, 256 + 3, 5)); // v_cndmask_b32 v3, v3, v5, vcc
+        words.extend(global_load(0x0D, 2, 2, NULL, 0)); // global_load_dwordx2 v[2:3], v[2:3], off
+        words.push(vop1(0x01, 6, 256 + 2)); // v6 = v2 (under narrowed EXEC)
+        words.push(vop1(0x01, 7, 256 + 3)); // v7 = v3 (under narrowed EXEC)
+        words.push(0xBEFE_0410); // s_mov_b64 exec, s[16:17]
+        words.push(vop2(0x1A, 8, 0x83, 0)); // v_lshlrev_b32 v8, 3, v0 (lane * 8)
+        words.extend(global_store(8, 6, 0));
+        words.extend([0xDC70_8004, (7 << 8) | 8]);
+        words.push(S_ENDPGM);
+        let rodata_off = words.len() * 4;
+        words[add_lit] = (rodata_off - 20 + 8) as u32; // pc4 = 20 -> &RODATA[2]
+        words.extend(RODATA);
+
+        let name = if wave64 {
+            "pc_rel_dead_old_dst_global_x2_w64"
+        } else {
+            "pc_rel_dead_old_dst_global_x2_w32"
+        };
+        let (module, mem) =
+            run_compute_wave_cfg(name, &words, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&module.words, 20);
+        for lane in 0..4usize {
+            let base = OUT + 8 * lane as u64;
+            let (exp_lo, exp_hi) = match lane {
+                1 => (RODATA[2], RODATA[3]),
+                3 => (RODATA[4], RODATA[5]),
+                _ => (0xCAFE_1111, 0xCAFE_2222),
+            };
+            assert_eq!(mem[&base], exp_lo, "wave64={wave64} lane {lane} lo");
+            assert_eq!(mem[&(base + 4)], exp_hi, "wave64={wave64} lane {lane} hi");
+        }
+    }
+}
+
+#[test]
+fn dead_old_dst_valu_float_phi_and_nested_subexec_wave32_and_wave64() {
+    for wave64 in [false, true] {
+        // 1) Overwrite dead PC v2 with float VALU (v_cvt_f32_i32, v_mul_legacy_f32, v_fma_f32)
+        //    under narrowed EXEC {1, 3}, and overwrite dead PC v3 under exec1 {1, 3} then exec2 {3}
+        //    and consume v3 under exec1 {1, 3} (exec2 <= exec1, both dead outside exec1!).
+        let mut words = Vec::new();
+        words.extend([0x7E0C_02FF, 0xDEAD_1111]); // v6 = sentinel f32
+        words.extend([0x7E0E_02FF, 0xDEAD_2222]); // v7 = sentinel sub-exec
+        words.push(s_getpc_b64(4)); // pc4 = 20
+        words.push(vop1(0x01, 2, 4)); // v2 = s4 (PC lo)
+        words.push(vop1(0x01, 3, 5)); // v3 = s5 (PC hi)
+        words.push(vop2(0x1B, 1, 0x81, 0)); // v_and_b32 v1, 1, v0
+        words.push(0x7D84_0281); // v_cmp_eq_u32 vcc, 1, v1 -> exec1 = {1, 3}
+        words.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+        words.push(vop1(0x05, 2, 256)); // v_cvt_f32_i32 v2, v0 (overwrites dead PC v2)
+        words.push(vop2(0x07, 2, 0xF4, 2)); // v_mul_legacy_f32 v2, 2.0, v2
+        words.extend(vop3(0x14B, 2, 0, 256 + 2, 0xF2, 0xF2)); // v_fma_f32 v2, v2, 1.0, 1.0 -> 2*lane+1
+        words.push(vop1(0x01, 6, 256 + 2)); // v6 = v2
+        words.push(vop1(0x01, 3, 0x8A)); // v_mov_b32 v3, 10 (under exec1, overwrites dead PC v3)
+        words.push(vop2(0x1B, 8, 0x82, 0)); // v_and_b32 v8, 2, v0
+        words.push(0x7D84_1082); // v_cmp_eq_u32 vcc, 2, v8 -> lane 3
+        words.push(0xBE92_246A); // s_and_saveexec_b64 s[18:19], vcc -> exec2 = {3}
+        words.push(vop1(0x01, 3, 0x94)); // v_mov_b32 v3, 20 (under exec2 <= exec1)
+        words.push(0xBEFE_0412); // s_mov_b64 exec, s[18:19] (back to exec1)
+        words.push(vop2(0x25, 7, 0x81, 3)); // v_add_nc_u32 v7, 1, v3 (under exec1: lane 1->11, lane 3->21)
+        words.push(0xBEFE_0410); // s_mov_b64 exec, s[16:17]
+        words.push(vop2(0x1A, 8, 0x83, 0)); // v_lshlrev_b32 v8, 3, v0
+        words.extend(global_store(8, 6, 0));
+        words.extend([0xDC70_8004, (7 << 8) | 8]);
+        words.push(S_ENDPGM);
+
+        let name = if wave64 {
+            "pc_rel_dead_old_dst_valu_w64"
+        } else {
+            "pc_rel_dead_old_dst_valu_w32"
+        };
+        let (module, mem) =
+            run_compute_wave_cfg(name, &words, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&module.words, 20);
+        for lane in 0..4usize {
+            let base = OUT + 8 * lane as u64;
+            let exp_f = match lane {
+                1 => 3.0f32.to_bits(),
+                3 => 7.0f32.to_bits(),
+                _ => 0xDEAD_1111,
+            };
+            let exp_sub = match lane {
+                1 => 11,
+                3 => 21,
+                _ => 0xDEAD_2222,
+            };
+            assert_eq!(mem[&base], exp_f, "wave64={wave64} lane {lane} f32");
+            assert_eq!(mem[&(base + 4)], exp_sub, "wave64={wave64} lane {lane} sub");
+        }
+
+        // 2) Same-EXEC-dominated diamond Phi on dead PC VGPR consumed strictly inside narrowed EXEC.
+        let mut phi_words = Vec::new();
+        phi_words.extend([0x7E0C_02FF, 0xBEEF_0000]); // 0..1: v6 = sentinel
+        phi_words.push(s_getpc_b64(4)); // 2: pc4 = 12
+        phi_words.push(vop1(0x01, 2, 4)); // 3: v2 = s4 (PC lo)
+        phi_words.push(vop2(0x1B, 1, 0x81, 0)); // 4: v1 = v0 & 1
+        phi_words.push(0x7D84_0281); // 5: vcc = (v1 == 1) -> exec1 = {1, 3}
+        phi_words.push(0xBE90_246A); // 6: s_and_saveexec_b64 s[16:17], vcc
+        phi_words.push(0xBF06_8002); // 7: s_cmp_eq_i32 s2, 0
+        phi_words.push(0xBF85_0002); // 8: s_cbranch_scc1 +2 -> word 11 (else)
+        phi_words.push(vop1(0x01, 2, 0xB7)); // 9: v_mov_b32 v2, 55
+        phi_words.push(s_branch(1)); // 10: s_branch +1 -> word 12 (join)
+        phi_words.push(vop1(0x01, 2, 0xA1)); // 11: v_mov_b32 v2, 33
+        phi_words.push(vop1(0x01, 6, 256 + 2)); // 12: v6 = v2 (under exec1!)
+        phi_words.push(0xBEFE_0410); // 13: s_mov_b64 exec, s[16:17]
+        phi_words.push(vop2(0x1A, 8, 0x82, 0)); // 14: v8 = v0 * 4
+        phi_words.extend(global_store(8, 6, 0)); // 15..16
+        phi_words.push(S_ENDPGM); // 17
+
+        for (take_else, val) in [(0u32, 33u32), (1u32, 55u32)] {
+            let phi_name = if wave64 {
+                "pc_rel_dead_old_dst_phi_w64"
+            } else {
+                "pc_rel_dead_old_dst_phi_w32"
+            };
+            let (phi_mod, phi_mem) = run_compute_wave_cfg(
+                phi_name,
+                &phi_words,
+                &[OUT as u32, (OUT >> 32) as u32, take_else],
+                4,
+                wave64,
+            );
+            assert_no_pc_const_in_select_old_dst(&phi_mod.words, 12);
+            for lane in 0..4usize {
+                let exp = if lane % 2 == 1 { val } else { 0xBEEF_0000 };
+                assert_eq!(
+                    phi_mem[&(OUT + 4 * lane as u64)],
+                    exp,
+                    "phi take_else={take_else} lane {lane}"
+                );
+            }
+        }
+    }
+
+    // 3) Non-PC global_load overwriting a dead PC VGPR under narrowed EXEC.
+    let mut non_pc_load = Vec::new();
+    non_pc_load.extend([0x7E0C_02FF, 0xDEAD_7777]); // v6 = sentinel
+    non_pc_load.push(s_getpc_b64(4)); // s[4:5] = PC
+    non_pc_load.push(vop1(0x01, 2, 4)); // v2 = s4 (PC lo)
+    non_pc_load.push(vop2(0x1B, 1, 0x81, 0));
+    non_pc_load.push(0x7D84_0281); // vcc = odd lanes {1, 3}
+    non_pc_load.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+    non_pc_load.push(vop2(0x1A, 8, 0x82, 0)); // v8 = lane * 4
+    non_pc_load.extend(global_load(0x0C, 2, 8, 0, 0)); // global_load_dword v2, v8, s[0:1] (overwrites dead PC v2)
+    non_pc_load.push(vop1(0x01, 6, 256 + 2)); // v6 = v2 under narrowed EXEC
+    non_pc_load.push(0xBEFE_0410); // s_mov_b64 exec, s[16:17]
+    non_pc_load.extend(global_store(8, 6, 0));
+    non_pc_load.push(S_ENDPGM);
+    let np_prog = crate::ir::build(&code_bytes(&non_pc_load), false, 1).expect("build");
+    emit_compute(&np_prog, &no_io(), 2, [4, 1, 1]).expect("emit non-pc global_load over dead pc");
+}
+
+#[test]
+fn dead_old_dst_mandatory_refusals() {
+    // R1: in-place global_load_dwordx2 v[2:3], v[2:3], off under narrowed EXEC, then v2 read after EXEC restore.
+    let r1 = [
+        s_getpc_b64(4),
+        0x8006_B804, // s_add_u32 s6, s4, 56 -> .rodata at byte 60
+        0x8207_8005, // s_addc_u32 s7, s5, 0
+        vop1(0x01, 2, 6),
+        vop1(0x01, 3, 7),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A, // narrow EXEC
+        global_load(0x0D, 2, 2, NULL, 0)[0],
+        global_load(0x0D, 2, 2, NULL, 0)[1],
+        0xBEFE_0410,            // restore EXEC
+        vop1(0x01, 6, 256 + 2), // read v2 after restore!
+        global_store(0, 6, 0)[0],
+        global_store(0, 6, 0)[1],
+        S_ENDPGM,
+        0xDEAD_BEEF,
+        0xCAFE_BABE,
+    ];
+    for wave64 in [false, true] {
+        assert_refusal_cfg(&r1, 2, wave64, "pc pointer read as data");
+    }
+
+    // R2: float VALU overwriting PC v2 under narrowed EXEC, then v2 stored after EXEC restore.
+    let r2 = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,            // narrow EXEC
+        vop1(0x05, 2, 256),     // v_cvt_f32_i32 v2, v0
+        vop2(0x07, 2, 0xF4, 2), // v_mul_legacy_f32 v2, 2.0, v2
+        0xBEFE_0410,            // restore EXEC
+        global_store(0, 2, 0)[0],
+        global_store(0, 2, 0)[1],
+        S_ENDPGM,
+    ];
+    for wave64 in [false, true] {
+        assert_refusal_cfg(&r2, 2, wave64, "pc pointer arithmetic");
+    }
+
+    // R3: PC v2 overwritten under inner exec2, then read under outer (wider) narrowed exec1.
+    let r3 = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A, // exec1
+        vop2(0x1B, 8, 0x82, 0),
+        0x7D84_1082,
+        0xBE92_246A,            // exec2 <= exec1
+        vop1(0x01, 2, 256),     // overwrite PC v2 under exec2 ONLY
+        0xBEFE_0412,            // restore to exec1 (wider than exec2!)
+        vop1(0x01, 6, 256 + 2), // observe v2 under exec1 -> MUST REFUSE!
+        0xBEFE_0410,
+        global_store(0, 6, 0)[0],
+        global_store(0, 6, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&r3, 2, false, "pc pointer read as data");
+
+    // R4: PC v2 overwritten under narrowed EXEC, then consumed by v_readfirstlane_b32.
+    let r4 = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,
+        vop1(0x01, 2, 256),
+        vop1(0x02, 8, 256 + 2), // v_readfirstlane_b32 s8, v2 (cross-lane!)
+        0xBEFE_0410,
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&r4, 2, false, "pc pointer read as data");
+
+    // R5: PC v2 overwritten under narrowed EXEC, then consumed by DPP.
+    let r5 = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,
+        vop1(0x01, 2, 256),
+        0x7E0C_02FA, // v_mov_b32_dpp v6, v2 (cross-lane!)
+        0xFF00_B102,
+        0xBEFE_0410,
+        global_store(0, 6, 0)[0],
+        global_store(0, 6, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&r5, 2, false, "pc pointer read as data");
+
+    // R6: Phi escaping from narrowed EXEC diamond to restored wider EXEC.
+    let r6 = [
+        s_getpc_b64(4),           // 0
+        vop1(0x01, 2, 4),         // 1
+        vop2(0x1B, 1, 0x81, 0),   // 2
+        0x7D84_0281,              // 3
+        0xBE90_246A,              // 4: exec1
+        vop2(0x1B, 8, 0x82, 0),   // 5
+        0x7D84_1082,              // 6
+        0xBF86_0002,              // 7: s_cbranch_vccz +2 -> 10
+        vop1(0x01, 2, 0xB7),      // 8
+        s_branch(1),              // 9 -> 11
+        vop1(0x01, 2, 0xA1),      // 10
+        0xBEFE_0410,              // 11: restore EXEC BEFORE reading phi(v2)!
+        vop1(0x01, 6, 256 + 2),   // 12: read phi under wider EXEC!
+        global_store(0, 6, 0)[0], // 13
+        global_store(0, 6, 0)[1], // 14
+        S_ENDPGM,                 // 15
+    ];
+    assert_refusal_cfg(&r6, 2, false, "pc pointer read as data");
+
+    // R7: One-sided diamond overwrite (else leaves PC v2 intact -> mixed Phi).
+    let r7 = [
+        s_getpc_b64(4),           // 0
+        vop1(0x01, 2, 4),         // 1
+        vop2(0x1B, 1, 0x81, 0),   // 2
+        0x7D84_0281,              // 3
+        0xBE90_246A,              // 4: exec1
+        vop2(0x1B, 8, 0x82, 0),   // 5
+        0x7D84_1082,              // 6
+        0xBF86_0001,              // 7: s_cbranch_vccz +1 -> 9 (skip overwrite!)
+        vop1(0x01, 2, 0xB7),      // 8
+        vop1(0x01, 6, 256 + 2),   // 9: reads phi(v2_new, v2_pc) under exec1
+        0xBEFE_0410,              // 10
+        global_store(0, 6, 0)[0], // 11
+        global_store(0, 6, 0)[1], // 12
+        S_ENDPGM,                 // 13
+    ];
+    assert_refusal_cfg(&r7, 2, false, "pc pointer read as data");
+
+    // R8: Explicit source operand reading PC v2 under narrowed EXEC.
+    let r8 = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,
+        vop2(0x07, 6, 256 + 2, 0), // v_mul_legacy_f32 v6, v2, v0 (explicit source v2!)
+        0xBEFE_0410,
+        global_store(0, 6, 0)[0],
+        global_store(0, 6, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&r8, 2, false, "pc pointer arithmetic");
+
+    // R9: v_fmac_f32 v2, v0, v1 explicitly accumulates old_dst v2.
+    let r9 = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,
+        vop2(0x2B, 2, 256, 1), // v_fmac_f32 v2, v0, v1 -> reads old_dst v2!
+        0xBEFE_0410,
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&r9, 2, false, "pc pointer arithmetic");
+
+    // R10: SDWA PRESERVE (dst_sel = 4, dst_unused = 2) keeps untouched half of PC v2.
+    let sdwa_preserve = (4 << 8) | (2 << 11) | (6 << 16) | (6 << 24);
+    let r10 = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,
+        0x7E04_02F9, // v_mov_b32_sdwa v2, v0
+        sdwa_preserve,
+        0xBEFE_0410,
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&r10, 2, false, "pc pointer read as data");
+
+    // R11: buffer_load_ushort_d16_hi into PC v2 preserves kept half of v2.
+    let r11 = [
+        s_getpc_b64(4),
+        0x8008_A404,         // s_add_u32 s8, s4, 36 -> .rodata at byte 40
+        0x8209_8005,         // s_addc_u32 s9, s5, 0
+        0xBE8A_0388,         // NUM_RECORDS = 8
+        0xBE8B_0380,         // RSRC3 = 0
+        vop1(0x01, 2, 4),    // v2 = PC lo
+        vop1(0x01, 4, 0x80), // v4 = 0
+        buf_load(0x025, 2, 4, 8, 0, true, false)[0],
+        buf_load(0x025, 2, 4, 8, 0, true, false)[1],
+        S_ENDPGM,
+        0x1111_2222,
+        0x3333_4444,
+    ];
+    assert_refusal_cfg(&r11, 2, false, "pc pointer read as data");
+
+    // R12: Overwrite under narrowed EXEC, then subsequent write to v2 under WIDER restored EXEC.
+    let r12 = [
+        s_getpc_b64(4),
+        vop1(0x01, 2, 4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,
+        vop1(0x01, 2, 0x81), // v2 = 1 under narrowed EXEC
+        0xBEFE_0410,         // restore wider EXEC
+        vop1(0x01, 2, 0x82), // v2 = 2 under wider EXEC (old_dst comes from narrowed write!)
+        global_store(0, 2, 0)[0],
+        global_store(0, 2, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&r12, 2, false, "pc pointer read as data");
+}
+
+#[test]
+fn wave64_split_half_exec_trap1_and_pc_rel_preservation() {
+    // 1. VGPR PC written under `exec_hi = 0` (`s_mov_b32 exec_hi, 0`) then restored
+    //    `exec_hi = -1` before load MUST NOT bypass exec domination (refused cleanly as
+    //    `"rodata base not constant"`).
+    let mut bad_pc = vec![
+        s_getpc_b64(4),
+        0x8006_9804, // s_add_u32 s6, s4, 24 -> .rodata after endpgm
+        0x8207_8005, // s_addc_u32 s7, s5, 0
+        0xBEFF_0380, // s_mov_b32 exec_hi, 0 (halves active!)
+        vop1(0x01, 2, 6),
+        vop1(0x01, 3, 7),
+        0xBEFF_03C1, // s_mov_b32 exec_hi, -1 (wider!)
+    ];
+    bad_pc.extend(global_load(0x0C, 4, 2, NULL, 0));
+    bad_pc.push(S_ENDPGM);
+    bad_pc.push(0xDEAD_BEEF);
+    assert_refusal_cfg(&bad_pc, 0, true, "rodata base not constant");
+
+    // 2. When `exec_hi = 0` stays active across VGPR PC write + load, load succeeds!
+    let mut ok_pc = vec![
+        0xBE8C_047E, // save exec
+        0xBEFF_0380, // s_mov_b32 exec_hi, 0
+        s_getpc_b64(4),
+        0x8006_AC04, // s_add_u32 s6, s4, 44 -> .rodata at byte 56 (12 + 44)
+        0x8207_8005, // s_addc_u32 s7, s5, 0
+        vop1(0x01, 2, 6),
+        vop1(0x01, 3, 7),
+    ];
+    ok_pc.extend(global_load(0x0C, 4, 2, NULL, 0));
+    ok_pc.push(0xBEFE_040C); // restore exec
+    ok_pc.push(0x3400_0082); // v0 = lane * 4
+    ok_pc.extend(global_store(0, 4, 0));
+    ok_pc.push(S_ENDPGM);
+    ok_pc.push(0x1234_ABCD);
+    let ok_prog = crate::ir::build(&code_bytes(&ok_pc), true, 2).expect("build");
+    let m = emit_compute(&ok_prog, &no_io(), 2, [64, 1, 1]).expect("pc_rel exec_hi=0 load");
+    dump_module("pc_rel_w64_split_exec_ok", &m.words);
+
+    // 3. Cross-half `s_andn2_b32 exec_hi, exec_lo, exec_hi` (`EXEC_LO & ~EXEC_HI`) can
+    //    enable upper lanes 32..63 that were inactive under `exec_hi = 0` when `v[2:3]`
+    //    was written, so `build_exec_graph` must NOT record `exec_hi` as narrowed and
+    //    the load must refuse as `"rodata base not constant"`.
+    let mut cross_andn2_pc = vec![
+        s_getpc_b64(4),
+        0x8006_9804, // s_add_u32 s6, s4, 24
+        0x8207_8005, // s_addc_u32 s7, s5, 0
+        0xBEFF_0380, // s_mov_b32 exec_hi, 0 (`exec_lo` stays -1, `exec_hi` = 0)
+        vop1(0x01, 2, 6),
+        vop1(0x01, 3, 7),
+        0x8A7F_7F7E, // s_andn2_b32 exec_hi, exec_lo, exec_hi (`EXEC_LO & ~0` enables 32..63!)
+    ];
+    cross_andn2_pc.extend(global_load(0x0C, 4, 2, NULL, 0));
+    cross_andn2_pc.push(S_ENDPGM);
+    cross_andn2_pc.push(0xDEAD_BEEF);
+    assert_refusal_cfg(&cross_andn2_pc, 0, true, "rodata base not constant");
+
+    // Same for cross-half `s_and_b32 exec_hi, exec_lo, 1`:
+    let mut cross_and_pc = cross_andn2_pc.clone();
+    cross_and_pc[6] = 0x877F_817E; // s_and_b32 exec_hi, exec_lo, 1
+    assert_refusal_cfg(&cross_and_pc, 0, true, "rodata base not constant");
+}

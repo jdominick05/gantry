@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/gantry-host", "crates/gfx10-spv", "crates/gantry-host-api"]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+repository = "https://github.com/jdominick05/gantry"
+readme = "README.md"
+keywords = ["vulkan", "spirv", "rdna2", "gfx10", "shader-compiler"]
+categories = ["graphics", "rendering::graphics-api", "compilers"]

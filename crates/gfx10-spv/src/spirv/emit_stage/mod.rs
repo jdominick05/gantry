@@ -1,0 +1,1415 @@
+//! The stage-neutral emitter: `StageEmit`, the phase orchestrator, shared
+//! operand/guard/write helpers, and `body` dispatch. Shared emitter machinery
+//! lives in [`analysis`], [`setup`], [`header`], [`decls`], [`helpers`],
+//! [`structure`], and [`ladder`]; stage entry points live in [`compute`],
+//! [`graphics`], and [`mesh`]; and instruction lowering lives in one child
+//! module per family ([`alu`], [`half`], [`wide`], [`memory`], [`heap`],
+//! [`typed`], [`image`], [`wave`], [`lds`]).
+mod alu;
+mod analysis;
+mod bvh;
+mod compute;
+mod decls;
+mod graphics;
+mod half;
+mod header;
+mod heap;
+mod helpers;
+mod image;
+mod ladder;
+mod lds;
+mod memory;
+mod mesh;
+mod pc_rel;
+mod pos_outputs;
+mod setup;
+mod structure;
+mod typed;
+mod wave;
+mod wide;
+
+use super::alu_spec::*;
+use super::exec::*;
+use super::helper_lane::*;
+use super::memory_helpers::*;
+use super::root::{PushSource, StageRoot};
+use super::typed_buffer::{
+    is_runtime_format, mubuf_op, parse_typed_buffer, program_uses_packed_float,
+    program_uses_runtime_add_tid, program_uses_runtime_format, table_row_words, typed_access,
+};
+use super::wqm::*;
+use super::*;
+pub(super) use alu::{f64_unsupported_modifier, is_f64_op};
+pub(super) use analysis::valu_plain_no_mods;
+use analysis::{
+    PtrClass, analyze_root_ptrs, analyze_scratch, augment_all_active, check_static_sampler_reads,
+    is_root_ptr_arithmetic,
+};
+use graphics::{GraphicsPlan, emit_demote_helper};
+use header::{
+    AtomicImageFnIds, AtomicStorageImageIds, CubeResinfoHelperIds, CubeSampleIds, HeaderIds,
+    ImageIds, LdsIds, LoadHelperIds, LoadMipHelperIds, NonCubeResinfoHelperIds, ReservedHeader,
+    SampleIds, SamplerIds, StorageHelperIds, StorageImageIds,
+};
+use helpers::{HelperTypes, storage_coord_type};
+use mesh::{MeshEmit, MeshPlan, MeshTypes};
+use setup::PreparedStage;
+use std::collections::{BTreeMap, BTreeSet};
+use typed::TypedFns;
+
+pub use compute::{
+    emit_compute, emit_compute_root, emit_compute_with_initial_round, emit_compute_with_lds,
+};
+pub use graphics::{
+    ParamWidths, VertexOptions, check_param_link, emit_fragment_root, emit_fragment_root_with,
+    emit_vertex_root, emit_vertex_root_with,
+};
+
+#[cfg(test)]
+pub(super) use graphics::row_channel_layout;
+pub use mesh::{MeshOptions, MeshShape, MeshTopology, emit_mesh_root, emit_mesh_root_with};
+pub use pos_outputs::{PosChannel, PosSemantic, PositionOutputs};
+pub(super) use wave::{dpp_base, is_permlane, permlane_keeps_old};
+#[cfg(test)]
+pub(super) use wave::{dpp8_source, dpp16_source};
+
+/// S4: compute programs with branches, phis and per-lane masks.
+///
+/// Control flow is planned by [`crate::cfg`]: reducible CFGs become structured
+/// SPIR-V (selections and loops), and anything the planner cannot prove is
+/// refused. A program whose entry block is a loop header gets one synthetic
+/// entry block that branches to it, because SPIR-V requires the function's
+/// first block not to be a branch target. A compare writes one boolean per
+/// invocation (VCC or SCC);
+/// `v_cndmask_b32` selects with it and a branch tests it. EXEC is the same
+/// kind of per-invocation boolean: entry starts it `true`, `v_cmpx_*` and the
+/// mask operations write it, `s_cbranch_execz/execnz` branch on it, and every
+/// VGPR write becomes `OpSelect(exec, new, old)` so lanes outside it keep
+/// their old value.
+///
+/// SGPRs `s0..s{push_dwords-1}` are a push-constant block; `Input::
+/// ThreadIdInGroup(n)` is `gl_LocalInvocationID.n`. Global accesses take a
+/// 64-bit address and use `PhysicalStorageBuffer64`, as RFC 0004 describes.
+///
+/// S6a: an `s_cbranch_execz/execnz` is a wave decision. The lane bit stays
+/// canonical, and the branch materialises the wave mask with one
+/// `OpGroupNonUniformBallot` of the lane bit, ORs the first two bitfields and
+/// branches on their zero test. Every other branch is scalar-uniform, so every
+/// invocation runs the same block in the same order; a save, a restore and a
+/// scalar write inside a guarded region therefore execute for the whole wave.
+/// A restore stays a per-invocation lane-bit copy, which is exact once the
+/// branch is uniform: each invocation's saved bit is its own EXEC bit. A
+/// module with a wave decision reports the IR's wave width (64 for wave64, 32
+/// otherwise) as its required subgroup size; the host refuses a device that
+/// cannot provide exactly that width rather than splitting the wave.
+///
+/// S6b: the whole-mask consumers that need the mask itself. `s_cbranch_vccz/
+/// vccnz` is the same ballot-and-zero-test on the VCC lane bit. `v_mbcnt_lo/hi_
+/// u32_b32` count the bits of a source dword below this invocation's lane (the
+/// ISA's ThreadMask), so a raw VCC or EXEC half is materialised with one ballot
+/// and an ordinary dword or inline literal is used as is; the lane index comes
+/// from `SubgroupLocalInvocationId`. `v_readfirstlane_b32` broadcasts the value
+/// of the first active lane (the ballot's lowest set bit) and `v_readlane_b32`
+/// broadcasts an explicit lane. The mask pair itself stays per-invocation
+/// booleans: no new pair type is introduced, and arbitrary 64-bit pairs, raw
+/// mask dword moves and whole-mask flags remain refused by name.
+///
+/// S7c: DPP cross-lane moves (RFC 0007 section 6). DPP is a source modifier on
+/// a VALU opcode, so the base op's arm is split: the DPP wrapper computes the
+/// per-lane source id from `SubgroupLocalInvocationId` and the static control,
+/// moves the value with one `OpGroupNonUniformShuffle`, and applies the row and
+/// bank destination masks, the `bound_ctrl` zero-source rule and the `fi`
+/// inactive-lane rule as `OpSelect`s around the unchanged base arithmetic. A
+/// wave64 keeps its four rows; a wave32 has two, and the encoder's usual
+/// `row_mask = 0xF` is reduced to the rows that exist. A `fi = 1` module reads
+/// an inactive lane's register value: exact in a whole wave, and in a partial
+/// wave (every Vertex and Fragment module, a compute group that is not whole
+/// waves) a lane the subgroup does not hold is out of bounds, a pixel
+/// `quad_perm` reads with `OpGroupNonUniformQuadBroadcast`, and a program whose
+/// EXEC can enable an unlaunched lane, or whose pixel `fi = 1` source is not
+/// helper-exact (a `quad_perm` source must be defined under a `WqmWide` EXEC
+/// from exact operands, a program input, or written only under a `HelperOff`
+/// EXEC; a cross-quad source requires every EXEC value `HelperOff` and no
+/// program-input source), is refused ("dpp unlaunched lane",
+/// "dpp helper lane"; RFC 0007 section 6.5).
+/// The base-op table is
+/// `v_mov_b32`, the f32 adds/multiply-adds, the integer adds/bitwise/min/max,
+/// and `v_cndmask_b32`; every other base op, control word or modifier is
+/// refused by name rather than dropping the DPP.
+///
+/// S7d: `s_barrier` is one `OpControlBarrier` in the IR block and instruction
+/// order it was given (RFC 0007 section 5.6). Both the execution and the
+/// memory scope are `Workgroup`, and the semantics are `AcquireRelease |
+/// WorkgroupMemory`, so every LDS write before the barrier is visible to every
+/// invocation after it. The barrier adds no block, no phi, no helper and no
+/// selection, and a barrier-only program declares no Workgroup array. It is
+/// not a group operation: no ballot is taken and the module does not request
+/// a subgroup width. The ISA's own rule that every wave reaches the barrier is
+/// not re-checked; global memory is not ordered.
+///
+/// S5b: `s_buffer_load_dword/x2/x4` read a 4-dword buffer descriptor in
+/// SGPRs. The first dword is the base low; the second packs the base high in
+/// bits 15:0 and the 14-bit `STRIDE` in bits 29:16; the third is `NUM_RECORDS`
+/// and the fourth carries `OOB_SELECT` in bits 29:28. The address is the base —
+/// only the second dword's low 16 bits, so the stride and upper fields never
+/// enter the pointer — plus the signed 21-bit immediate with its low two bits
+/// cleared. The effective byte limit is computed in `u64` (`num_records` when
+/// `stride == 0`, or `num_records * stride` when `stride != 0`). Each
+/// destination dword is loaded when its own byte offset is below that byte
+/// limit and is 0 otherwise. That is the ISA's per-dword bounds check: a dword
+/// at or past the limit is not read, so a negative (sign-extended) offset is
+/// out of bounds too. The check is in a helper function called per dword, so it
+/// stays at run time and never splits the caller's block. A nonzero `soffset`
+/// is refused because the ISA excludes it from the bounds check.
+///
+/// S5c/#240: `buffer_load_dword/x2/x3/x4` and `buffer_store_dword/x2/x3/x4` read the
+/// same V# for raw (`stride == 0`) and structured (`stride > 0`) buffers,
+/// decoding `[vindex]` (`idxen`), `[vindex, voffset]` (`idxen && offen`),
+/// `[voffset]` (`offen`), or 0 address VGPRs. `in_elem_off64 = voffset64 +
+/// u64(immediate)` and `byte_off64 = vindex64 * u64(stride) + in_elem_off64`
+/// are computed in `u64`, while the physical address masks the immediate's and
+/// final offset's low two bits independently. One check covers the whole access:
+/// `OOB_SELECT = (word3 >> 28) & 3` enforces raw byte bounds (modes 0/1/3) or
+/// `num_records != 0` (mode 2) when `stride == 0`, and structured element+stride
+/// (mode 0), index-only (mode 1), `num_records != 0` (mode 2), or raw byte
+/// bounds (mode 3) when `stride > 0`, alongside `address >= base` and
+/// `address + access <= 2^48` (no 64-bit wrap or 48-bit carry across any
+/// dword). A load with a failed check returns 0 and a store is dropped without
+/// touching memory, so a null descriptor's base is never dereferenced.
+///
+/// S5d: the ALU tail. `v_cvt_f32_ubyte0..3` shifts the selected byte down and
+/// converts it as unsigned; `v_bfe_u32` is the ISA's
+/// `(src >> offset[4:0]) & ((1 << width[4:0]) - 1)` (both fields 5 bits, so a
+/// width of 32 wraps to 0, and a field crossing bit 31 keeps the hardware's
+/// logical-shift-then-mask result); `v_mad_u32_u24` masks both products to 24
+/// bits and wraps the 32-bit sum; and `v_fma_mix_f32` selects each source's
+/// f16 half by `opsel`/`opsel_hi` and converts it to f32 with integer
+/// operations, because the `Float16` capability would need the optional
+/// `shaderFloat16` device feature. A mix form the ISA does not define (an f16
+/// select on a constant, or a half select on an f32 source) is refused by
+/// name instead of guessed.
+///
+/// Fidelity: the legacy float ops are canonicalised per operation, so the
+/// non-legacy ops keep their emitted form. `v_mul_legacy_f32`,
+/// `v_mac_f32` and `v_mad_f32` flush a denormal operand or result to signed
+/// zero (`abs(x) < 2^-126` selecting the sign bit), and the two multiply-adds
+/// are `OpFMul` + `OpFAdd` decorated `NoContraction` because the ISA rounds
+/// the product before the add. `v_fma_f32`/`v_fmac_f32` keep one GLSL `Fma`.
+/// `v_sin_f32`/`v_cos_f32` reduce `fract(revolutions) * 4` to a quadrant and
+/// evaluate GLSL `Sin`/`Cos` on the fraction scaled to `[0, pi/2]`, so a huge
+/// finite operand never overflows the radians and an exact quarter turn is
+/// exact.
+///
+/// S4c: vector memory is predicated by EXEC. A `global_*` or raw MUBUF load
+/// whose mask is narrowed runs only for active lanes — the guarded helper
+/// returns 0 outside the mask and the destination keeps its old value through
+/// `OpSelect` — and a store runs only inside a helper's guarded block, so a
+/// masked-off lane records nothing. The guard is one more boolean combined
+/// with the MUBUF bounds check. Entry state (EXEC is still its program input,
+/// all lanes active) and a program that never changes or tests EXEC keep the
+/// unconditional path. An EXEC phi at a guard's merge is the taken arm's
+/// mask: RFC 0006's uniform branch means every invocation runs that arm, so
+/// the phi is wave state and the access is predicated on it. SMEM is scalar
+/// and stays unmasked.
+///
+/// S5e1: `image_load` through RFC 0005's fixed texture set. Every module that
+/// loads an image declares set 0, binding 0: a `UniformConstant` runtime array
+/// of `%float 2D 0 0 0 1 Unknown` images, indexed by the T# word the shader
+/// already loads from memory. Word 0 of the T# is the image-array slot; word 1
+/// [31:30] plus word 2 [11:0] hold `width - 1` and word 2 [27:14] holds
+/// `height - 1`, which are the only other fields the shader reads (the
+/// runtime validates the format, tiling and mip fields). The load is
+/// `OpImageFetch` at LOD 0, so it never needs a sampler or `OpImageRead`
+/// (`OpImageRead` requires `Sampled` 0 or 2, and a sampled image is
+/// `Sampled=1`). Bindless slots are not dynamically uniform, so the loaded
+/// image is decorated `NonUniform`. Coordinates are clamped with GLSL `UMin`
+/// for the fetch and then discarded by an `OpSelect` outside the extent,
+/// which gives the ISA's zero result without `robustImageAccess`.
+pub(super) enum RootMode<'a> {
+    Legacy(u32),
+    Root(StageRoot<'a>),
+}
+
+/// Stage-specific configuration for [`emit_stage`].
+#[derive(Clone, Copy)]
+pub(super) enum StageConfig {
+    Compute {
+        local_size: [u32; 3],
+        lds_bytes: u32,
+    },
+    Vertex,
+    Fragment,
+    Mesh(MeshShape),
+}
+
+impl StageConfig {
+    fn stage(self) -> Stage {
+        match self {
+            Self::Compute { .. } => Stage::Compute,
+            Self::Vertex => Stage::Vertex,
+            Self::Fragment => Stage::Fragment,
+            Self::Mesh(_) => Stage::Mesh,
+        }
+    }
+
+    fn local_size(self) -> Option<[u32; 3]> {
+        match self {
+            Self::Compute { local_size, .. } => Some(local_size),
+            Self::Mesh(shape) => Some([shape.group_size, 1, 1]),
+            Self::Vertex | Self::Fragment => None,
+        }
+    }
+
+    fn lds_bytes(self) -> u32 {
+        match self {
+            Self::Compute { lds_bytes, .. } => lds_bytes,
+            Self::Mesh(shape) => shape.lds_bytes,
+            Self::Vertex | Self::Fragment => 0,
+        }
+    }
+}
+
+/// Stage-neutral GFX10-to-SPIR-V lowering entry point parameterized by
+/// [`StageConfig`] and [`RootMode`].
+pub(super) fn emit_stage(
+    program: &Program,
+    io: &Io,
+    root_mode: RootMode<'_>,
+    config: StageConfig,
+) -> Result<SpirvModule, ShaderError> {
+    emit_stage_with_options(
+        program,
+        io,
+        root_mode,
+        config,
+        VertexOptions::default(),
+        &ParamWidths::default(),
+        crate::spirv::setreg::FP_ROUND_RNE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_stage_with_options(
+    program: &Program,
+    io: &Io,
+    root_mode: RootMode<'_>,
+    config: StageConfig,
+    vertex_options: VertexOptions,
+    widths: &ParamWidths,
+    initial_half_round: u8,
+) -> Result<SpirvModule, ShaderError> {
+    emit_stage_with_emit_options(
+        program,
+        io,
+        root_mode,
+        config,
+        vertex_options,
+        widths,
+        EmitOptions::default().with_initial_half_round(initial_half_round),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_stage_with_emit_options(
+    program: &Program,
+    io: &Io,
+    root_mode: RootMode<'_>,
+    config: StageConfig,
+    vertex_options: VertexOptions,
+    widths: &ParamWidths,
+    options: EmitOptions,
+) -> Result<SpirvModule, ShaderError> {
+    let mut setup = setup::prepare_stage(program, io, root_mode, config, widths, options)?;
+    let mut writer = Writer::new();
+    let header = header::reserve_and_write_header(&mut writer, program, config, &mut setup);
+    let decls = decls::emit_declarations(&mut writer, program, &setup, header);
+
+    let mut read_blocks: HashMap<Value, Vec<usize>> = HashMap::new();
+    let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    for (bi, block) in program.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            for &(_, v) in &inst.reads {
+                let list = read_blocks.entry(v).or_default();
+                if list.last() != Some(&bi) {
+                    list.push(bi);
+                }
+            }
+        }
+        for phi in &block.phis {
+            if !setup.live.contains(&phi.value) || setup.root_ptrs.contains_key(&phi.value) {
+                continue;
+            }
+            for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
+                phi_uses.entry(arg).or_default().push((bi, pred));
+            }
+        }
+    }
+
+    let emitter = StageEmit {
+        stage: setup.stage,
+        program,
+        plan: &setup.plan,
+        labels: &decls.labels,
+        slots: std::cell::RefCell::new(decls.slots),
+        types: &setup.types,
+        casts: &decls.casts,
+        entry_args: &decls.entry_args,
+        entry_undefs: &decls.entry_undefs,
+        u32_constants: &decls.u32_constants,
+        f32_constants: &decls.f32_constants,
+        f64_constants: &decls.f64_constants,
+        u64_constants: &decls.u64_constants,
+        i32_constants: &decls.i32_constants,
+        ivec2_constants: &decls.ivec2_constants,
+        ivec3_constants: &decls.ivec3_constants,
+        const_offsets: &decls.const_offsets,
+        buffer_load: decls.buffer_load_fn,
+        guarded_load: decls.guarded_load_fn,
+        guarded_store: decls.guarded_store_fn,
+        images: decls.image_ids,
+        uint_images: decls.uint_image_ids,
+        sint_images: decls.sint_image_ids,
+        samplers: decls.sampler_ids,
+        image_samples: &decls.image_samples,
+        storage: decls.storage_ids,
+        uint_storage: decls.uint_storage_ids,
+        uint_unknown_storage: decls.uint_unknown_storage_ids,
+        sint_storage: decls.sint_storage_ids,
+        atomic_images: decls.atomic_image_ids,
+        atomic_fns: &decls.atomic_fns,
+        atomic64_images: decls.atomic64_image_ids,
+        atomic64_fns: &decls.atomic64_fns,
+        cube_resinfo_helper: decls.cube_resinfo_helper,
+        noncube_resinfo_helpers: decls.noncube_resinfo_helpers,
+        load_helpers: decls.load_helpers,
+        load_mip_helpers: decls.load_mip_helpers,
+        cube_sample_sites: &decls.cube_sample_sites,
+        uvec2_type: decls.uvec2_type,
+        i32_type: decls.i32_type,
+        ivec4_type: decls.ivec4_type,
+        v3float_type: decls.v3float_type,
+        texel_type: decls.texel_type,
+        legacy_mads: &decls.legacy_mads,
+        lds: decls.lds,
+        lds_load: decls.lds_load,
+        lds_store: decls.lds_store,
+        lds_atomic_fns: &decls.lds_atomic_fns,
+        lds_dwords: setup.lds_dwords,
+        lds_subword_loads: decls.helpers.lds_subword_loads.map(|x| x.map(|(f, _)| f)),
+        lds_subword_stores: decls.helpers.lds_subword_stores.map(|x| x.map(|(f, _)| f)),
+        phys_atomic_fns: &decls.phys_atomic_fns,
+        phys_subword_loads: decls.helpers.phys_subword_loads.map(|x| x.map(|(f, _)| f)),
+        phys_subword_stores: decls.helpers.phys_subword_stores.map(|x| x.map(|(f, _)| f)),
+        typed_fns: decls.typed_fns,
+        format_table: decls.format_table,
+        format_table_elem_ptr: decls.format_table_elem_ptr,
+        rodata_load: decls.rodata_load_fn,
+        scratch_var: decls.scratch_var,
+        scratch_array_ptr: decls.scratch_array_ptr,
+        scratch_dwords: setup.scratch_dwords,
+        movrel_var: decls.movrel_var,
+        movrel_array_ptr: decls.movrel_array_ptr,
+        movrel_elem_ptr: decls.movrel_elem_ptr,
+        movrel_regs: setup.movrel_regs,
+        scratch_load: decls.scratch_load_fn,
+        scratch_store: decls.scratch_store_fn,
+        scratch_subword_loads: decls
+            .helpers
+            .scratch_subword_loads
+            .map(|x| x.map(|(f, _)| f)),
+        scratch_subword_stores: decls
+            .helpers
+            .scratch_subword_stores
+            .map(|x| x.map(|(f, _)| f)),
+        sgprs: &setup.sgprs,
+        push_members: &setup.push_members,
+        root_ptrs: &setup.root_ptrs,
+        pc_rel: &setup.pc_rel,
+        const_u32: &setup.const_u32,
+        table_addr_parts: &decls.table_addr_parts,
+        static_sampler_groups: &setup.static_sampler_groups,
+        static_sampler_sites: &setup.static_sampler_sites,
+        heap_parts: &decls.heap_parts,
+        thread_ids: &setup.thread_ids,
+        group_ids: &setup.group_ids,
+        index_constants: &decls.index_constants,
+        push: decls.header.push,
+        push_member_pointer: decls.push_member_pointer,
+        push_uvec2_pointer: decls.push_uvec2_pointer,
+        push_uvec4_pointer: decls.push_uvec4_pointer,
+        local_invocation: decls.header.local_invocation,
+        workgroup_id: decls.header.workgroup_id,
+        glsl: decls.header.glsl,
+        u32_type: decls.u32_type,
+        u64_type: decls.u64_type,
+        f32_type: decls.f32_type,
+        f64_type: decls.f64_type,
+        bool_type: decls.bool_type,
+        void_type: decls.void,
+        value_pointer: decls.value_pointer,
+        shift32: decls.shift32,
+        one: decls.one,
+        zero: decls.zero,
+        true_id: decls.true_id,
+        false_id: decls.false_id,
+        vec3_type: decls.vec3_type,
+        live: &setup.live,
+        read_blocks: &read_blocks,
+        phi_uses: &phi_uses,
+        values: &setup.values,
+        mask_high: &setup.mask_high,
+        lane_varying: &setup.lane_varying,
+        unlaunched_masks: &setup.unlaunched_masks,
+        dpp_exists: setup.dpp_exists,
+        uvec4_type: decls.uvec4_type,
+        uvec4_zero: decls.uvec4_zero,
+        subgroup_lane: decls.header.subgroup_lane,
+        helper_invocation: decls.header.helper_invocation,
+        uses_exec: setup.uses_exec,
+        split_wave64_exec: setup.split_wave64_exec,
+        efem_entry_exec: setup.efem_entry_exec,
+        entry_exec_id: std::cell::Cell::new(None),
+        keeps_old: setup.keeps_old,
+        ladder_undefs: decls.ladder_undefs,
+        merge_undefs: decls.merge_undefs,
+        ladder_preds: std::cell::RefCell::new(HashMap::new()),
+        merge_ladder_preds: std::cell::RefCell::new(HashMap::new()),
+        merge_ladder_sel: std::cell::RefCell::new(HashMap::new()),
+        merge_ladder_info: std::cell::RefCell::new(HashMap::new()),
+        ladder_lifted: std::cell::RefCell::new(HashMap::new()),
+        merge_phis: std::cell::RefCell::new(HashMap::new()),
+        continue_phis: std::cell::RefCell::new(HashMap::new()),
+        continue_ladder_preds: std::cell::RefCell::new(HashMap::new()),
+        v4float_type: decls.texel_type,
+        v2float_type: decls.v2float_type,
+        flip_y: vertex_options.flip_y,
+        wqm: &setup.wqm,
+        helper_faithful: &setup.helper_faithful,
+        fragment_exec_classes: setup.fragment_exec_classes.as_ref(),
+        wave_reduce: &setup.wave_reduce,
+        half_live: &setup.half_live,
+        graphics: &setup.graphics,
+        rtz_interp_p2: &setup.rtz_interp_p2,
+        bvh_mode: setup.bvh_mode,
+        helper_lane_policy: setup.helper_lane_policy,
+        mesh: decls.mesh.as_ref(),
+        mesh_counts: std::cell::Cell::new(None),
+        current_site: std::cell::Cell::new((0, 0)),
+    };
+
+    emitter.emit_helpers(&mut writer, &decls.helpers, setup.packed_float)?;
+    writer.op(
+        OP_FUNCTION,
+        &[decls.void, decls.header.main, 0, decls.function_type],
+    );
+    let mut defined = std::collections::HashSet::new();
+    for node in &setup.plan.nodes {
+        emitter.emit_node(&mut writer, &mut defined, *node)?;
+    }
+    writer.op(OP_FUNCTION_END, &[]);
+
+    let uses_images = decls.image_ids.iter().any(Option::is_some);
+    let uses_storage_images = decls.storage_ids.iter().any(Option::is_some)
+        || decls.atomic_image_ids.iter().any(Option::is_some)
+        || decls.atomic64_image_ids.iter().any(Option::is_some);
+    let uses_texture = uses_images || uses_storage_images;
+    Ok(SpirvModule {
+        words: writer.finish(),
+        texture: uses_texture.then(|| TextureReflection {
+            set: TextureReflection::SET,
+            image_binding: TextureReflection::IMAGE_BINDING,
+            sampler_binding: TextureReflection::SAMPLER_BINDING,
+            storage_image_binding: TextureReflection::STORAGE_IMAGE_BINDING,
+            uses_images,
+            uses_samplers: decls.samplers.is_some(),
+            uses_storage_images,
+        }),
+        // A lane-local mesh module reads its lane from `LocalInvocationIndex`,
+        // so an add-tid address needs no subgroup width there (RFC 0014 S8d).
+        required_subgroup_size: (setup.wave_decision
+            || (setup.uses_addtid && !setup.is_mesh)
+            || (setup.uses_runtime_add_tid && !setup.is_mesh)
+            || (setup.int_mask.lane && !setup.is_mesh)
+            || (setup.int_mask.ballot && !setup.is_mesh)
+            || setup.uses_shuffle
+            || setup.uses_writelane
+            || setup.uses_wave_reduction
+            || setup.mesh_wave_state)
+            .then(|| if program.wave64 { 64 } else { 32 }),
+        lds_array_bytes: if setup.uses_lds {
+            4 * setup.lds_dwords
+        } else {
+            0
+        },
+        uses_subgroup_shuffle: setup.uses_ds_shuffle
+            || setup.uses_dpp_shuffle
+            || setup.uses_permlane,
+        uses_subgroup_ballot: setup.wave_decision || setup.dpp_ballot || setup.int_mask.ballot,
+        uses_subgroup_arithmetic: setup.uses_wave_reduction,
+    })
+}
+
+/// A translated program body. It holds no mutable state; `defined` travels
+/// with the writer so a block can be emitted while the plan is borrowed.
+pub(super) struct StageEmit<'a> {
+    stage: Stage,
+    program: &'a Program,
+    plan: &'a crate::cfg::Plan,
+    labels: &'a [u32],
+    slots: std::cell::RefCell<HashMap<Value, u32>>,
+    types: &'a HashMap<Value, Ty>,
+    casts: &'a HashMap<(usize, usize, Value), u32>,
+    /// Per-phi value ids for the synthetic entry preheader's edge into block 0.
+    entry_args: &'a HashMap<Value, u32>,
+    /// `OpUndef` ids the entry preheader writes for a phi with no input.
+    entry_undefs: &'a [(u32, Ty)],
+    u32_constants: &'a HashMap<u32, u32>,
+    f32_constants: &'a HashMap<u32, u32>,
+    f64_constants: &'a HashMap<u64, u32>,
+    u64_constants: &'a HashMap<u64, u32>,
+    i32_constants: &'a HashMap<i32, u32>,
+    ivec2_constants: &'a HashMap<[i32; 2], u32>,
+    ivec3_constants: &'a HashMap<[i32; 3], u32>,
+    const_offsets: &'a BTreeMap<(usize, usize), [i32; 3]>,
+    /// The S5b bounds-checked dword load, when the program has one.
+    buffer_load: Option<u32>,
+    /// S4c/S5c's guarded dword load and store, when used: the MUBUF
+    /// whole-access check and a narrowed EXEC mask are one boolean.
+    guarded_load: Option<u32>,
+    guarded_store: Option<u32>,
+    /// RFC 0005's fixed texture set (sampled images per `ImageShape`), when declared.
+    images: [Option<ImageIds>; ImageShape::COUNT],
+    /// Aliased `%uint` sampled images on binding 0 for integer/stencil loads and resinfo.
+    uint_images: [Option<ImageIds>; ImageShape::COUNT],
+    /// Aliased `%int` sampled images on binding 0 for signed integer loads and resinfo.
+    sint_images: [Option<ImageIds>; ImageShape::COUNT],
+    /// RFC 0005's sampler half, when the module consumes samplers.
+    samplers: Option<SamplerIds>,
+    /// Per `image_sample`: the loaded image, sampler and sampled-image ids and
+    /// both descriptor slots.
+    image_samples: &'a BTreeMap<(usize, usize), SampleIds>,
+    /// RFC 0005 binding 2 storage images, per `ImageShape`.
+    storage: [Option<StorageImageIds>; ImageShape::COUNT],
+    /// Binding 2 `R32ui` storage image store helpers, per `ImageShape`.
+    uint_storage: [Option<StorageImageIds>; ImageShape::COUNT],
+    /// Binding 2 `%uint Unknown` storage image store helpers, per `ImageShape`.
+    uint_unknown_storage: [Option<StorageImageIds>; ImageShape::COUNT],
+    /// Binding 2 `%int Unknown` storage image store helpers, per `ImageShape`.
+    sint_storage: [Option<StorageImageIds>; ImageShape::COUNT],
+    /// Binding 2 `R32ui` storage images for `image_atomic_*`.
+    atomic_images: [Option<AtomicStorageImageIds>; ImageShape::COUNT],
+    atomic_fns: &'a BTreeMap<(usize, u32), AtomicImageFnIds>,
+    /// Binding 2 `R64ui` storage images for 64-bit `image_atomic_*`.
+    atomic64_images: [Option<AtomicStorageImageIds>; ImageShape::COUNT],
+    atomic64_fns: &'a BTreeMap<(usize, u32), AtomicImageFnIds>,
+    cube_resinfo_helper: Option<CubeResinfoHelperIds>,
+    noncube_resinfo_helpers: [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT],
+    load_helpers: [Option<LoadHelperIds>; ImageShape::COUNT],
+    load_mip_helpers: [Option<LoadMipHelperIds>; ImageShape::COUNT],
+    cube_sample_sites: &'a BTreeMap<(usize, usize), CubeSampleIds>,
+    uvec2_type: Option<u32>,
+    i32_type: Option<u32>,
+    ivec4_type: Option<u32>,
+    v3float_type: Option<u32>,
+    texel_type: Option<u32>,
+    /// Per legacy multiply-add (`v_mad_f32`, `v_mac_f32`): the ids of its
+    /// rounded product and sum, both decorated `NoContraction`.
+    legacy_mads: &'a BTreeMap<(usize, usize), (u32, u32)>,
+    /// RFC 0007's Workgroup array, when the module declares it.
+    lds: Option<LdsIds>,
+    /// The guarded LDS load and store helpers.
+    lds_load: Option<u32>,
+    lds_store: Option<u32>,
+    /// One S7b atomic helper per LDS atomic op used.
+    lds_atomic_fns: &'a BTreeMap<LdsAtomic, (u32, u32)>,
+    /// The array's length in dwords (`N`): every access is bounded by it.
+    lds_dwords: u32,
+    lds_subword_loads: [Option<u32>; 4],
+    lds_subword_stores: [Option<u32>; 2],
+    phys_atomic_fns: &'a BTreeMap<PhysAtomicSpec, (u32, u32)>,
+    phys_subword_loads: [Option<u32>; 4],
+    phys_subword_stores: [Option<u32>; 2],
+    /// RFC 0012's typed-buffer conversion helpers (`decode`, `encode`), when a
+    /// module has a typed access.
+    typed_fns: Option<TypedFns>,
+    /// RFC 0012's `Private` `[uvec4; 128]` runtime-format lookup table and its
+    /// element pointer type, when a module has a runtime-format access.
+    format_table: Option<u32>,
+    format_table_elem_ptr: Option<u32>,
+    rodata_load: Option<u32>,
+    scratch_var: Option<u32>,
+    scratch_array_ptr: Option<u32>,
+    scratch_dwords: u32,
+    movrel_var: Option<u32>,
+    movrel_array_ptr: Option<u32>,
+    movrel_elem_ptr: Option<u32>,
+    movrel_regs: [bool; 256],
+    scratch_load: Option<u32>,
+    scratch_store: Option<u32>,
+    scratch_subword_loads: [Option<u32>; 4],
+    scratch_subword_stores: [Option<u32>; 2],
+    sgprs: &'a [(u8, Value, PushSource)],
+    push_members: &'a [(u32, RootMember)],
+    root_ptrs: &'a HashMap<Value, PtrClass>,
+    pc_rel: &'a crate::spirv::pc_rel::PcRelPlan,
+    const_u32: &'a HashMap<Value, u32>,
+    table_addr_parts: &'a BTreeMap<usize, (u32, u32)>,
+    /// #372: static-sampler S# groups by first SGPR, `(sampler-table
+    /// member_index, table index)`.
+    static_sampler_groups: &'a BTreeMap<u8, (usize, u32)>,
+    /// #482: per-instruction-site static sampler overrides by `(block, inst)`,
+    /// `(sampler-table member_index, table index)`.
+    static_sampler_sites: &'a BTreeMap<(usize, usize), (usize, u32)>,
+    /// Per heap-root member: the ids of the field's address low, address high
+    /// and size words.
+    heap_parts: &'a BTreeMap<usize, (u32, u32, u32)>,
+    thread_ids: &'a [(Value, u8)],
+    group_ids: &'a [(Value, u8)],
+    index_constants: &'a [u32],
+    live: &'a std::collections::HashSet<Value>,
+    read_blocks: &'a HashMap<Value, Vec<usize>>,
+    phi_uses: &'a HashMap<Value, Vec<(usize, usize)>>,
+    values: &'a std::collections::HashSet<Value>,
+    /// Values in the high dword of a saved mask pair: not a whole mask.
+    mask_high: &'a std::collections::HashSet<Value>,
+    /// Values that can differ between the lanes of a wave (`lane_varying_values`).
+    lane_varying: &'a std::collections::HashSet<Value>,
+    /// Unlaunched mask-bit abstract state (`write_mask_scc`).
+    unlaunched_masks: &'a UnlaunchedMaskState,
+    /// A `fi = 1` DPP may name a source lane the subgroup does not hold, so its
+    /// fetch also needs the lane to exist.
+    dpp_exists: bool,
+    /// The ballot result type, when the module has a wave decision.
+    uvec4_type: Option<u32>,
+    /// Zero `uvec4` constant for `image_load` and `load_mip` OOB/null returns.
+    uvec4_zero: Option<u32>,
+    /// `SubgroupLocalInvocationId`, when `v_mbcnt` needs the lane index.
+    subgroup_lane: Option<u32>,
+    /// `HelperInvocation` (`Volatile`), when `Stage::Fragment` masks data ballots.
+    helper_invocation: Option<u32>,
+    push: u32,
+    push_member_pointer: u32,
+    push_uvec2_pointer: Option<u32>,
+    push_uvec4_pointer: Option<u32>,
+    local_invocation: Option<u32>,
+    workgroup_id: Option<u32>,
+    glsl: u32,
+    u32_type: u32,
+    u64_type: u32,
+    f32_type: u32,
+    f64_type: Option<u32>,
+    bool_type: u32,
+    void_type: u32,
+    value_pointer: u32,
+    shift32: u32,
+    one: u32,
+    zero: u32,
+    true_id: u32,
+    false_id: u32,
+    vec3_type: u32,
+    /// Whether any instruction changes or tests EXEC. When none does, entry's
+    /// `true` is the only value it has, so vector writes stay unconditional.
+    uses_exec: bool,
+    /// Wave64 non-Fragment split-half 32-bit `EXEC_LO` / `EXEC_HI` mode.
+    split_wave64_exec: bool,
+    /// Exact Fragment Entry-EXEC Mode: entry EXEC is `!HelperInvocation`.
+    efem_entry_exec: bool,
+    /// SSA id of `!HelperInvocation` emitted at function entry under EFEM.
+    entry_exec_id: std::cell::Cell<Option<u32>>,
+    /// Whether a VGPR write keeps the old destination for some lane: EXEC is
+    /// modelled, or a DPP masks/fails a fetch. The old values are OpUndef
+    /// inputs in that case.
+    keeps_old: bool,
+    /// Module-scope OpUndef ids `(u32, f32, bool)` for ladder merges.
+    ladder_undefs: Option<(u32, u32, u32)>,
+    /// Module-scope OpUndef ids `(u32, f32, bool)` for the dispatch merge
+    /// phis of a multi-exit loop (#349), on edges that do not reach the
+    /// successor a phi belongs to.
+    merge_undefs: Option<(u32, u32, u32)>,
+    /// Ladder-collapsed phi inputs keyed by `(target_block, ir_pred_block, phi_value)`.
+    /// Maps to `(accumulated_id, spirv_pred_label)`.
+    ladder_preds: std::cell::RefCell<HashMap<(usize, usize, Value), (u32, u32)>>,
+    /// Ladder-collapsed phi inputs for an edge that leaves a synthetic loop
+    /// through a ladder, keyed by `(merge node, successor block, ir pred
+    /// block, phi value)`. Maps to `(accumulated_id, ladder header label)`:
+    /// the ladder's last header is the synthetic merge's real predecessor
+    /// for that edge, not the step block that named the successor.
+    merge_ladder_preds: std::cell::RefCell<HashMap<(usize, usize, usize, Value), (u32, u32)>>,
+    /// Selector SPIR-V id at a ladder's last header for a multi-exit
+    /// dispatch merge, keyed by `(merge node, h_last_label)`.
+    merge_ladder_sel: std::cell::RefCell<HashMap<(usize, u32), u32>>,
+    /// Maps `(merge node, from_block)` -> `(h_last_label, ladder_idx)` for
+    /// edges leaving a ladder into a multi-exit dispatch merge.
+    merge_ladder_info: std::cell::RefCell<HashMap<(usize, usize), (u32, usize)>>,
+    /// Values lifted via `swapped` phis to dominate `h_last` of each ladder.
+    ladder_lifted: std::cell::RefCell<HashMap<usize, std::collections::HashSet<Value>>>,
+    /// The id that carries a phi of a loop's outside successor out of a
+    /// synthetic merge block, keyed by `(merge node, phi value)`.
+    merge_phis: std::cell::RefCell<HashMap<(usize, Value), u32>>,
+    /// Pre-reserved `OpPhi` result ids at `Node::Continue(which)` for
+    /// multi-latch loops, keyed by `(which, header_phi_value)`.
+    continue_phis: std::cell::RefCell<HashMap<(usize, Value), u32>>,
+    /// Ladder-collapsed phi inputs for a multi-latch loop's continue edge,
+    /// keyed by `(which, ir_latch_block, header_phi_value)` -> `(acc_id, h_last_label)`.
+    continue_ladder_preds: std::cell::RefCell<HashMap<(usize, usize, Value), (u32, u32)>>,
+    v4float_type: Option<u32>,
+    v2float_type: Option<u32>,
+    flip_y: bool,
+    wqm: &'a WqmState,
+    /// Coupled helper-lane faithfulness state (RFC 0007 section 6.5 / 6.6):
+    /// masked implicit-LOD sample coordinates and permlane inputs check this.
+    helper_faithful: &'a HelperFaithful,
+    /// Precomputed EXEC class analysis for `Stage::Fragment`.
+    fragment_exec_classes: Option<&'a FragmentExecClasses>,
+    wave_reduce: &'a crate::spirv::wave_reduce::WaveReductionPlan,
+    half_live: &'a crate::spirv::half_live::HalfLive,
+    graphics: &'a GraphicsPlan,
+    /// `(block_idx, inst_idx)` sites of `v_interp_p2_f16` running under
+    /// tracked `MODE.FP_ROUND[3:2] = 3` (RTZ).
+    rtz_interp_p2: &'a std::collections::HashSet<(usize, usize)>,
+    bvh_mode: BvhMode,
+    helper_lane_policy: HelperLanePolicy,
+    /// RFC 0014: the mesh stage's plan and ids, when the stage is `Mesh`.
+    mesh: Option<&'a MeshEmit>,
+    /// `OpSetMeshOutputsEXT`'s clamped vertex and primitive counts, once the
+    /// allocation request has been emitted.
+    mesh_counts: std::cell::Cell<Option<(u32, u32)>>,
+    /// The `(block_idx, inst_idx)` site of the instruction currently being
+    /// emitted by `body`.
+    current_site: std::cell::Cell<(usize, usize)>,
+}
+
+/// The id of a constant the literal pre-pass collected, by its bits.
+///
+/// The pre-pass writes the constants section before the body, so the body may
+/// only ask for a literal the pre-pass registered. A miss is an emitter
+/// invariant violation, not a legitimate shader refusal: it means an
+/// instruction body was added without its pre-pass arm.
+pub(super) fn constant_from(
+    table: &HashMap<u32, u32>,
+    bits: u32,
+    _offset: usize,
+) -> Result<u32, ShaderError> {
+    table
+        .get(&bits)
+        .copied()
+        .ok_or(ShaderError::Malformed("literal missing from the pre-pass"))
+}
+
+/// Whether an instruction has a side effect the console would run on a
+/// lane its EXEC enables: a store or atomic (global, buffer, tbuffer,
+/// scratch, image, LDS write/atomic), an export, or a mesh send. Loads and
+/// reads are not side effects.
+fn is_side_effecting_inst(name: &str) -> bool {
+    name == "exp"
+        || name == "s_sendmsg"
+        || name.contains("_store")
+        || name.contains("_atomic")
+        || (name.starts_with("ds_")
+            && !name.starts_with("ds_read")
+            && !name.starts_with("ds_swizzle")
+            && !name.starts_with("ds_bpermute")
+            && name != "ds_nop")
+}
+
+impl StageEmit<'_> {
+    fn ty(&self, value: Value) -> Ty {
+        self.types.get(&value).copied().unwrap_or(Ty::U32)
+    }
+
+    fn type_id(&self, ty: Ty) -> u32 {
+        match ty {
+            Ty::U32 => self.u32_type,
+            Ty::F32 => self.f32_type,
+            Ty::Bool => self.bool_type,
+        }
+    }
+
+    fn slot(&self, value: Value, offset: usize) -> Result<u32, ShaderError> {
+        self.slots
+            .borrow()
+            .get(&value)
+            .copied()
+            .ok_or(ShaderError::Unsupported {
+                offset,
+                what: "value",
+            })
+    }
+
+    /// The id of a constant the literal pre-pass collected, by its bits.
+    fn constant(&self, ty: Ty, bits: u32, offset: usize) -> Result<u32, ShaderError> {
+        let table = match ty {
+            Ty::F32 => self.f32_constants,
+            Ty::U32 | Ty::Bool => self.u32_constants,
+        };
+        constant_from(table, bits, offset)
+    }
+
+    /// A value's id at the requested type, converting when the produced type
+    /// differs. The returned id may be a temporary; callers that need to
+    /// define a particular id use [`Self::put`].
+    fn operand(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        operand: Operand,
+        want: Ty,
+        inst: &Inst,
+    ) -> Result<u32, ShaderError> {
+        let offset = inst.machine.offset;
+        if mask_flag(&operand) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "mask flag operand",
+            });
+        }
+        if let Operand::Scalar { code, .. } = operand
+            && is_exec_reg(Reg::S(code))
+        {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "raw mask read",
+            });
+        }
+        if let Some(bits) = inline_bits(&operand) {
+            return match want {
+                Ty::U32 => constant_from(self.u32_constants, bits, offset),
+                Ty::F32 => constant_from(self.f32_constants, bits, offset),
+                Ty::Bool => Ok(if bits == 0 {
+                    self.false_id
+                } else {
+                    self.true_id
+                }),
+            };
+        }
+        if let Some(reg) = mask_operand(&operand) {
+            let value = inst.read(reg).ok_or(ShaderError::Unsupported {
+                offset,
+                what: "mask operand",
+            })?;
+            if !defined.contains(&value) {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "mask operand is not defined",
+                });
+            }
+            return Ok(self.coerce(writer, self.slot(value, offset)?, self.ty(value), want));
+        }
+        let reg = match operand {
+            Operand::Vector { reg, .. } => Reg::V(reg),
+            Operand::Scalar { code, .. } => Reg::S(code),
+            _ => {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "operand",
+                });
+            }
+        };
+        let value = inst.read(reg).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "operand value",
+        })?;
+        if !defined.contains(&value) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "operand is not defined",
+            });
+        }
+        // A saved mask pair is one boolean per invocation, not the whole-mask
+        // dword the hardware holds; ordinary arithmetic cannot see it.
+        if want != Ty::Bool && self.ty(value) == Ty::Bool {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "raw mask read",
+            });
+        }
+        Ok(self.coerce(writer, self.slot(value, offset)?, self.ty(value), want))
+    }
+
+    fn coerce(&self, writer: &mut Writer, id: u32, from: Ty, to: Ty) -> u32 {
+        if from == to {
+            return id;
+        }
+        match (from, to) {
+            (Ty::U32, Ty::F32) | (Ty::F32, Ty::U32) => {
+                let result = writer.id();
+                writer.op(OP_BITCAST, &[self.type_id(to), result, id]);
+                result
+            }
+            (Ty::U32, Ty::Bool) => {
+                let result = writer.id();
+                writer.op(OP_I_NOT_EQUAL, &[self.bool_type, result, id, self.zero]);
+                result
+            }
+            (Ty::Bool, Ty::U32) => {
+                let result = writer.id();
+                writer.op(OP_SELECT, &[self.u32_type, result, id, self.one, self.zero]);
+                result
+            }
+            (Ty::Bool, Ty::F32) => {
+                let value = self.coerce(writer, id, Ty::Bool, Ty::U32);
+                self.coerce(writer, value, Ty::U32, Ty::F32)
+            }
+            (Ty::F32, Ty::Bool) => {
+                let value = self.coerce(writer, id, Ty::F32, Ty::U32);
+                self.coerce(writer, value, Ty::U32, Ty::Bool)
+            }
+            (Ty::U32, Ty::U32) | (Ty::F32, Ty::F32) | (Ty::Bool, Ty::Bool) => {
+                unreachable!("same type")
+            }
+        }
+    }
+
+    /// Write a boolean mask dword into the existing integer id `dst` as its
+    /// packed lane bits (#379): one ballot's half for the phi dword's half
+    /// of the pair, the tracked wave32 upper bits for a wave32 high dword,
+    /// refusing partial-wave unlaunched bits that are not provably zero as
+    /// the bit scans do.
+    fn put_mask_ballot(
+        &self,
+        writer: &mut Writer,
+        dst: u32,
+        src_value: Value,
+        src: u32,
+        is_hi: bool,
+        offset: usize,
+    ) -> Result<(), ShaderError> {
+        if !self.program.wave64 && is_hi {
+            let bits = self.wave32_upper_bits(writer, src_value, offset)?;
+            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, bits]);
+            return Ok(());
+        }
+        self.check_partial_unlaunched(src_value, offset)?;
+        let mask = self.ballot_data_mask(writer, src, offset)?;
+        let half = self.ballot_half(writer, mask, u32::from(is_hi));
+        writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, half]);
+        Ok(())
+    }
+
+    /// Write `src` into the existing id `dst`, converting from `from` to `to`.
+    fn put(&self, writer: &mut Writer, dst: u32, src: u32, from: Ty, to: Ty) {
+        if from == to {
+            writer.op(OP_COPY_OBJECT, &[self.type_id(to), dst, src]);
+            return;
+        }
+        match (from, to) {
+            (Ty::U32, Ty::F32) | (Ty::F32, Ty::U32) => {
+                writer.op(OP_BITCAST, &[self.type_id(to), dst, src]);
+            }
+            (Ty::U32, Ty::Bool) => {
+                writer.op(OP_I_NOT_EQUAL, &[self.bool_type, dst, src, self.zero]);
+            }
+            (Ty::Bool, Ty::U32) => {
+                writer.op(OP_SELECT, &[self.u32_type, dst, src, self.one, self.zero]);
+            }
+            (Ty::Bool, Ty::F32) => {
+                let temp = writer.id();
+                writer.op(OP_SELECT, &[self.u32_type, temp, src, self.one, self.zero]);
+                writer.op(OP_BITCAST, &[self.f32_type, dst, temp]);
+            }
+            (Ty::F32, Ty::Bool) => {
+                let temp = writer.id();
+                writer.op(OP_BITCAST, &[self.u32_type, temp, src]);
+                writer.op(OP_I_NOT_EQUAL, &[self.bool_type, dst, temp, self.zero]);
+            }
+            (Ty::U32, Ty::U32) | (Ty::F32, Ty::F32) | (Ty::Bool, Ty::Bool) => {
+                unreachable!("same type")
+            }
+        }
+    }
+
+    /// The EXEC boolean a memory access must be guarded by, or `None` when the
+    /// access is unconditional.
+    ///
+    /// S4c predicates a global or raw MUBUF load/store on the mask in force at
+    /// the instruction. Entry state (the instruction reads EXEC's program
+    /// Write a new vector value into its slot under EXEC: lanes outside the
+    /// mask keep the old value the IR records as a read. `new_id` is a
+    /// temporary, and `dst` the value's slot.
+    fn select_write(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        reg: Reg,
+        dst: u32,
+        new_id: u32,
+        ty: Ty,
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let Some(exec) = self.exec_mask(writer, defined, inst)? else {
+            return Ok(());
+        };
+        let old = inst.read(reg).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "old value",
+        })?;
+        let old_id = if !defined.contains(&old)
+            || (self.helper_lane_policy == HelperLanePolicy::Approximate && self.pc_rel.is_pc(old))
+        {
+            if self.helper_lane_policy == HelperLanePolicy::Approximate && self.pc_rel.is_pc(old) {
+                self.coerce(writer, self.zero, Ty::U32, ty)
+            } else {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "old value is not defined",
+                });
+            }
+        } else {
+            self.coerce(writer, self.slot(old, offset)?, self.ty(old), ty)
+        };
+        writer.op(OP_SELECT, &[self.type_id(ty), dst, exec, new_id, old_id]);
+        Ok(())
+    }
+
+    /// Finish a VGPR write: define `value`, then mask its new value with EXEC
+    /// when the program models a mask.
+    fn finish_vector(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+        value: Value,
+        new_id: u32,
+        ty: Ty,
+    ) -> Result<(), ShaderError> {
+        defined.insert(value);
+        if !self.uses_exec {
+            return Ok(());
+        }
+        let offset = inst.machine.offset;
+        let Some(&(reg, _)) = inst
+            .writes
+            .iter()
+            .find(|(reg, written)| matches!(reg, Reg::V(_)) && *written == value)
+        else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "vector write",
+            });
+        };
+        let dst = self.slot(value, offset)?;
+        self.select_write(writer, defined, inst, reg, dst, new_id, ty)
+    }
+
+    pub(super) fn phi_mask_arm_allowed(
+        &self,
+        phi: &crate::ir::Phi,
+        block: &crate::ir::Block,
+        pos: usize,
+        arg: Value,
+    ) -> bool {
+        let ty = self.ty(phi.value);
+        let arg_ty = self.ty(arg);
+        if (arg_ty == Ty::Bool) == (ty == Ty::Bool) {
+            return true;
+        }
+        let Reg::S(code) = phi.reg else {
+            return false;
+        };
+        if code < crate::ir::VCC {
+            return (ty == Ty::U32 && arg_ty == Ty::Bool) || (ty == Ty::Bool && arg_ty == Ty::U32);
+        }
+        if is_vcc_reg(phi.reg) {
+            if ty == Ty::U32 && arg_ty == Ty::Bool {
+                return true;
+            }
+            if ty == Ty::Bool && arg_ty == Ty::U32 {
+                let is_all_mask_const =
+                    |v: Value| matches!(self.const_u32.get(&v).copied(), Some(0 | u32::MAX));
+                if !is_all_mask_const(arg) {
+                    return false;
+                }
+                if self.program.wave64 {
+                    let partner_code = if code == crate::ir::VCC {
+                        crate::ir::VCC + 1
+                    } else {
+                        crate::ir::VCC
+                    };
+                    let partner = block
+                        .phis
+                        .iter()
+                        .find(|p| p.reg == Reg::S(partner_code))
+                        .and_then(|p| p.args.get(pos).copied())
+                        .or_else(|| {
+                            block.preds.get(pos).and_then(|&pred| {
+                                crate::cfg::value_at_end(self.program, pred, Reg::S(partner_code))
+                            })
+                        });
+                    if let Some(p_val) = partner
+                        && self.ty(p_val) == Ty::U32
+                        && !is_all_mask_const(p_val)
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn sync_movrel_store(
+        &self,
+        writer: &mut Writer,
+        reg: u8,
+        val_id: u32,
+        ty: Ty,
+        offset: usize,
+    ) -> Result<(), ShaderError> {
+        let Some(var) = self.movrel_var else {
+            return Ok(());
+        };
+        let Some(elem_ptr) = self.movrel_elem_ptr else {
+            return Ok(());
+        };
+        if !self.movrel_regs[usize::from(reg)] {
+            return Ok(());
+        }
+        let idx = self.constant(Ty::U32, u32::from(reg), offset)?;
+        let ptr = writer.id();
+        writer.op(OP_ACCESS_CHAIN, &[elem_ptr, ptr, var, idx]);
+        let coerced = self.coerce(writer, val_id, ty, Ty::U32);
+        writer.op(OP_STORE, &[ptr, coerced]);
+        Ok(())
+    }
+
+    fn sync_movrel_writes(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        for &(reg, value) in &inst.writes {
+            if let Reg::V(r) = reg
+                && self.movrel_regs[usize::from(r)]
+                && defined.contains(&value)
+            {
+                let (val_id, val_ty) = if !self.uses_exec
+                    && inst.name() == "v_interp_p1_f32"
+                    && !self.live.contains(&value)
+                {
+                    (self.zero, Ty::U32)
+                } else {
+                    (self.slot(value, offset)?, self.ty(value))
+                };
+                self.sync_movrel_store(writer, r, val_id, val_ty, offset)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn body(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+        site: (usize, usize),
+    ) -> Result<(), ShaderError> {
+        self.current_site.set(site);
+        self.body_dispatch(writer, defined, inst, site)?;
+        if self.movrel_var.is_some() && inst.name() != "v_movreld_b32" {
+            self.sync_movrel_writes(writer, defined, inst)?;
+        }
+        Ok(())
+    }
+
+    fn body_dispatch(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+        site: (usize, usize),
+    ) -> Result<(), ShaderError> {
+        if self.wave_reduce_step(writer, defined, inst, site)? {
+            return Ok(());
+        }
+        let offset = inst.machine.offset;
+        let name = inst.name();
+        // A relative move's preserved window registers keep their old values
+        // through an `OpSelect`, but the old-value reads are not operands
+        // (`operand_reads` excludes them), so the helper-lane analyses
+        // (`helper_exact_values`, `uses_destination`) cannot tell a preserved
+        // register from an unrelated write and could mark a window value
+        // helper-exact when its old value is not. Refuse relative addressing
+        // in the Fragment stage under Strict policy; Approximate policy
+        // lowers movrel cleanly via the function-scope register array.
+        if self.stage == Stage::Fragment
+            && self.helper_lane_policy == HelperLanePolicy::Strict
+            && matches!(name, "v_movrels_b32" | "v_movreld_b32" | "v_swap_b32")
+        {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "movrel in fragment",
+            });
+        }
+        // Modifiers that are not lowered (`omod`, SDWA, unsupported `opsel`,
+        // DPP modifiers, or float modifiers on integer/bitwise ops) are
+        // refused cleanly.
+        if valu_unsupported_modifier(inst) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "valu modifier",
+            });
+        }
+        self.check_root_ptr_reads(inst)?;
+        self.check_pc_rel_reads(inst)?;
+        if self.stage == Stage::Fragment && self.helper_lane_policy == HelperLanePolicy::Strict {
+            self.wqm.check_fragment_side_effect(defined, inst)?;
+        }
+        // S7c: a DPP modifier is lowered around the base op's value, not as a
+        // separate opcode (RFC 0007 section 6.4).
+        if matches!(&inst.fields, Fields::Valu(value) if value.dpp.is_some()) {
+            return self.dpp(writer, defined, inst, site);
+        }
+        // An EXEC that may enable a lane the subgroup does not hold runs
+        // that lane on the console: a side effect there has no Vulkan
+        // invocation to run it, so it refuses by name in a partial wave
+        // (#379 review). A provably-whole wave and a provably-zero
+        // unlaunched-bits EXEC keep the instruction.
+        if is_side_effecting_inst(name) && self.exec_may_enable_unlaunched_at(inst, site) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "unlaunched lane side effect",
+            });
+        }
+        match name {
+            "v_mov_b32" | "s_mov_b32" => self.alu_move(writer, defined, inst)?,
+            "s_movk_i32" | "s_addk_i32" | "s_mulk_i32" => self.alu_sopk(writer, defined, inst)?,
+            "s_bitset0_b32" | "s_bitset1_b32" | "s_bitset0_b64" | "s_bitset1_b64" => {
+                self.alu_bitset(writer, defined, inst)?
+            }
+            "s_mov_b64" => self.wave_move_mask(writer, defined, inst)?,
+            "s_not_b64" => self.wave_not_mask(writer, defined, inst)?,
+            "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64"
+            | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" => {
+                self.wave_logic_mask(writer, defined, inst)?
+            }
+            "s_wqm_b64" | "s_wqm_b32" => self.wave_wqm(writer, defined, inst)?,
+            name if saveexec_op(name).is_some() => self.wave_saveexec(writer, defined, inst)?,
+            "s_cmp_eq_u64" | "s_cmp_lg_u64" => self.alu_cmp_u64(writer, defined, inst)?,
+            "s_andn1_wrexec_b32" | "s_andn1_wrexec_b64" | "s_andn2_wrexec_b32"
+            | "s_andn2_wrexec_b64" => self.wave_wrexec(writer, defined, inst)?,
+            name if super::wide::is_wide_op(name) => self.wide_inst(writer, defined, inst)?,
+            name if super::half::is_half_op(name) => self.half_inst(writer, defined, inst)?,
+            name if compare_spec(name).is_some() => self.alu_compare(writer, defined, inst)?,
+            "v_cndmask_b32" => self.alu_cndmask(writer, defined, inst)?,
+            "s_cselect_b32" => self.alu_cselect(writer, defined, inst)?,
+            "s_cselect_b64" => self.alu_cselect_b64(writer, defined, inst)?,
+            "v_movrels_b32" => self.movrel_src(writer, defined, inst)?,
+            "v_movreld_b32" => self.movrel_dst(writer, defined, inst)?,
+            "v_swap_b32" => self.swap_regs(writer, defined, inst)?,
+            // `v_movrelsd_b32` is pinned by the ISA (section 6.6 Table 25,
+            // section 12.8 opcode 68) but is out of scope for #387, so it
+            // stays refused by name. The other two split M0 into fields
+            // the ISA text does not pin consistently (section 6.6 says
+            // M0[7:0] for the source, section 12.8 says M0[9:0]), so they
+            // are refused as unsettled.
+            "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32" => {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            }
+            "v_readfirstlane_b32" => self.wave_readfirstlane(writer, defined, inst)?,
+            "v_readlane_b32" => self.wave_readlane(writer, defined, inst)?,
+            "v_writelane_b32" => self.wave_writelane(writer, defined, inst)?,
+            "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+                self.wave_mbcnt(writer, defined, inst)?
+            }
+            "v_fmac_f32" => self.alu_fmac(writer, defined, inst)?,
+            "v_mac_f32" => self.alu_mac(writer, defined, inst, site)?,
+            "v_fma_mix_f32" => self.alu_fma_mix(writer, defined, inst)?,
+            name if alu::is_f64_op(name) => self.f64_inst(writer, defined, inst)?,
+            name if alu_spec(name).is_some() => self.alu_inst(writer, defined, inst, site)?,
+            "image_bvh_intersect_ray" => self.image_bvh_intersect(writer, defined, inst, false)?,
+            "image_bvh64_intersect_ray" => self.image_bvh_intersect(writer, defined, inst, true)?,
+            name if parse_mimg(name).is_some() => self.mimg_inst(writer, defined, inst, site)?,
+            name if name.starts_with("v_interp_") => {
+                self.interp_inst(writer, defined, inst, site)?
+            }
+            "exp" if self.mesh.is_some() => self.mesh_exp(writer, defined, inst, site)?,
+            "s_sendmsg" if self.mesh.is_some() => self.mesh_sendmsg(writer, defined, inst)?,
+            "exp" => self.exp_inst(writer, defined, inst)?,
+            "s_load_dword" | "s_load_dwordx2" | "s_load_dwordx4" | "s_load_dwordx8"
+            | "s_load_dwordx16" => self.smem_load(writer, defined, inst)?,
+            "s_buffer_load_dword"
+            | "s_buffer_load_dwordx2"
+            | "s_buffer_load_dwordx4"
+            | "s_buffer_load_dwordx8"
+            | "s_buffer_load_dwordx16" => self.smem_buffer_load(writer, defined, inst)?,
+            name if lds_access(name).is_some() => self.lds_inst(writer, defined, inst)?,
+            name if is_ds_wave_shuffle(name) => self.ds_wave_shuffle(writer, defined, inst)?,
+            name if is_permlane(name) => self.permlane_inst(writer, defined, inst, site)?,
+            name if name.starts_with("ds_inc_") || name.starts_with("ds_dec_") => {
+                self.lds_inc_dec(inst)?
+            }
+            name if lds_addtid(name).is_some() => self.lds_addtid_inst(writer, defined, inst)?,
+            "ds_nop" => self.lds_nop(inst)?,
+            name if name.starts_with("ds_") => {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: if !matches!(self.stage, Stage::Compute | Stage::Mesh) {
+                        "lds in non-compute stage"
+                    } else {
+                        name
+                    },
+                });
+            }
+            "s_barrier" if self.mesh.is_some() => self.mesh_barrier(writer, inst, site)?,
+            "s_barrier" => self.lds_barrier(writer, inst)?,
+            _ if is_runtime_format(inst) => {
+                self.runtime_buffer_format_inst(writer, defined, inst)?
+            }
+            _ if mubuf_op(inst).is_some() => self.mubuf_inst(writer, defined, inst)?,
+            name if parse_global(name).is_some() => self.global_inst(writer, defined, inst)?,
+            name if parse_scratch(name).is_some() => self.scratch_inst(writer, defined, inst)?,
+            name if name.starts_with("s_endpgm")
+                || name == "s_code_end"
+                || name == "s_branch"
+                || name.starts_with("s_cbranch_") => {}
+            "s_getpc_b64" => self.emit_getpc(writer, defined, inst)?,
+            "s_setpc_b64" => self.emit_setpc(inst, site)?,
+            // The default modes an f16 interpolation assumes (RFC 0015
+            // section 9.5); `GraphicsPlan::build` refused any other value.
+            "s_round_mode" | "s_denorm_mode" if self.graphics.uses_f16_interp => {}
+            // #371: the flat-scratch setup and the tracked MODE
+            // `FP_ROUND[3:2]` writes `check_setreg` accepted emit nothing;
+            // every other form was refused there by name.
+            "s_setreg_b32" | "s_setreg_imm32_b32" => {}
+            _ => return Err(ShaderError::Unsupported { offset, what: name }),
+        }
+        Ok(())
+    }
+
+    fn check_root_ptr_reads(&self, inst: &Inst) -> Result<(), ShaderError> {
+        if self.root_ptrs.is_empty() {
+            return Ok(());
+        }
+        let name = inst.name();
+        if matches!(
+            name,
+            "s_mov_b32"
+                | "s_load_dword"
+                | "s_load_dwordx2"
+                | "s_load_dwordx4"
+                | "s_load_dwordx8"
+                | "s_load_dwordx16"
+        ) {
+            return Ok(());
+        }
+        if let Some(class) = inst
+            .reads
+            .iter()
+            .find_map(|(_, value)| self.root_ptrs.get(value))
+        {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: if is_root_ptr_arithmetic(name) {
+                    class.arithmetic()
+                } else {
+                    class.read_as_data()
+                },
+            });
+        }
+        Ok(())
+    }
+}

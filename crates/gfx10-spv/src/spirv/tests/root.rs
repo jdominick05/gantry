@@ -1,0 +1,2252 @@
+//! RFC 0008 `RootBlock`, `SgprBinding`, and `emit_compute_root` tests.
+
+use super::*;
+use std::collections::HashMap;
+
+pub(super) const fn s_mov_const(sdst: u32, code: u32) -> u32 {
+    0xBE80_0300 | (sdst << 16) | code
+}
+
+pub(super) const fn s_mov_sgpr(sdst: u32, ssrc: u32) -> u32 {
+    0xBE80_0300 | (sdst << 16) | ssrc
+}
+
+pub(super) const fn s_mov_lit(sdst: u32, lit: u32) -> [u32; 2] {
+    [0xBE80_03FF | (sdst << 16), lit]
+}
+
+pub(super) const fn s_load(op: u32, sdata: u32, sbase: u32, offset: i32) -> [u32; 2] {
+    [
+        0xF400_0000 | (op << 18) | (sdata << 6) | (sbase >> 1),
+        ((crate::gfx10::NULL as u32) << 25) | ((offset as u32) & 0x001F_FFFF),
+    ]
+}
+
+pub(super) const fn s_load_soffset(op: u32, sdata: u32, sbase: u32, soffset: u32) -> [u32; 2] {
+    [
+        0xF400_0000 | (op << 18) | (sdata << 6) | (sbase >> 1),
+        soffset << 25,
+    ]
+}
+
+const fn s_buffer_load(op: u32, sdata: u32, sbase: u32, offset: i32) -> [u32; 2] {
+    [
+        0xF400_0000 | (op << 18) | (sdata << 6) | (sbase >> 1),
+        ((crate::gfx10::NULL as u32) << 25) | ((offset as u32) & 0x001F_FFFF),
+    ]
+}
+
+pub(super) const fn v_mov_sgpr(vdst: u32, ssrc: u32) -> u32 {
+    0x7E00_0200 | (vdst << 17) | ssrc
+}
+
+pub(super) const fn v_mov_const(vdst: u32, code: u32) -> u32 {
+    0x7E00_0200 | (vdst << 17) | code
+}
+
+pub(super) const fn global_store(vaddr: u32, vdata: u32, saddr: u32, offset: u32) -> [u32; 2] {
+    [
+        0xDC70_8000 | (offset & 0xFFF),
+        (saddr << 16) | (vdata << 8) | vaddr,
+    ]
+}
+
+fn input_reg(program: &Program, reg: Reg) -> Value {
+    program
+        .inputs
+        .iter()
+        .find(|(r, _)| *r == reg)
+        .map(|(_, value)| *value)
+        .unwrap_or_else(|| panic!("missing input {reg:?}"))
+}
+
+pub(super) fn root_refusal(
+    program: &Program,
+    io: &Io,
+    root: &RootBlock,
+    bindings: &[(u8, SgprBinding)],
+) -> &'static str {
+    match emit_compute_root(program, io, root, bindings, [1, 1, 1], 0) {
+        Err(ShaderError::Unsupported { what, .. }) => what,
+        Err(other) => panic!("expected Unsupported refusal, got {other:?}"),
+        Ok(_) => panic!("expected refusal, got module"),
+    }
+}
+
+/// Minimal SPIR-V interpreter supporting RFC 0008 typed `PushConstant`
+/// structs (`u32`, `uvec2`, `uvec4` with `OpMemberDecorate Offset`), physical
+/// storage loads/stores, `WorkgroupId`/`LocalInvocationId`, and RFC 0005 image
+/// fetch/sample/store.
+pub(super) mod root_interp {
+    use std::collections::HashMap;
+
+    #[derive(Clone, Debug)]
+    enum Val {
+        Bits(u64, u32),
+        Bool(bool),
+        Comp(Vec<Val>),
+        Ptr(Ptr),
+        Image(u32, u32),
+        Sampler(u32),
+        SampledImage(u32, u32),
+    }
+
+    impl Val {
+        fn u32(&self) -> u32 {
+            match *self {
+                Val::Bits(v, 32) => v as u32,
+                _ => panic!("expected u32, got {self:?}"),
+            }
+        }
+
+        fn u64(&self) -> u64 {
+            match *self {
+                Val::Bits(v, 64) => v,
+                _ => panic!("expected u64, got {self:?}"),
+            }
+        }
+
+        fn f32(&self) -> f32 {
+            match *self {
+                Val::Bits(v, 32) => f32::from_bits(v as u32),
+                _ => panic!("expected f32, got {self:?}"),
+            }
+        }
+
+        fn bool(&self) -> bool {
+            match *self {
+                Val::Bool(b) => b,
+                _ => panic!("expected bool, got {self:?}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Ptr {
+        Push(Vec<u32>),
+        Input(u32),
+        Phys(u64),
+        ImageElem(u32, u32),
+    }
+
+    #[derive(Clone, Debug)]
+    enum Type {
+        Void,
+        Bool,
+        Int(u32),
+        Float,
+        Vector(u32, u32),
+        Struct(Vec<u32>),
+        Pointer(u32, u32),
+        Image(u32, u32),
+        Sampler,
+        SampledImage(u32),
+        RuntimeArray(u32),
+        Other,
+    }
+
+    #[derive(Default)]
+    pub struct Env {
+        /// Flat push-constant dwords indexed by `Offset / 4`.
+        pub push: Vec<u32>,
+        pub local_id: [u32; 3],
+        pub group_id: [u32; 3],
+        pub memory: HashMap<u64, u32>,
+        pub sampled_2d: HashMap<u32, (u32, u32, Vec<[u32; 4]>)>,
+        pub sampled_3d: HashMap<u32, (u32, u32, u32, Vec<[u32; 4]>)>,
+        pub writes_2d: Vec<(u32, u32, u32, [u32; 4])>,
+        pub writes_3d: Vec<(u32, u32, u32, u32, [u32; 4])>,
+        pub sampled_reads: Vec<(u32, u32, u32, u32)>,
+        /// Every physical address an `OpLoad` dereferenced, in order.
+        pub loads: Vec<u64>,
+    }
+
+    pub fn run(words: &[u32], env: &mut Env) {
+        assert_eq!(words[0], 0x0723_0203);
+        let mut insts = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let count = (words[at] >> 16) as usize;
+            insts.push((words[at] & 0xFFFF, words[at + 1..at + count].to_vec()));
+            at += count;
+        }
+
+        let mut types: HashMap<u32, Type> = HashMap::new();
+        let mut globals: HashMap<u32, Val> = HashMap::new();
+        let mut builtins: HashMap<u32, u32> = HashMap::new();
+        let mut bindings: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut functions: HashMap<u32, usize> = HashMap::new();
+        let mut push_struct: Option<u32> = None;
+        let mut entry = 0u32;
+
+        for (idx, (op, a)) in insts.iter().enumerate() {
+            match *op {
+                15 => entry = a[1],
+                19 => _ = types.insert(a[0], Type::Void),
+                20 => _ = types.insert(a[0], Type::Bool),
+                21 => _ = types.insert(a[0], Type::Int(a[1])),
+                22 => _ = types.insert(a[0], Type::Float),
+                23 => _ = types.insert(a[0], Type::Vector(a[1], a[2])),
+                25 => _ = types.insert(a[0], Type::Image(a[2], a[6])),
+                26 => _ = types.insert(a[0], Type::Sampler),
+                27 => _ = types.insert(a[0], Type::SampledImage(a[1])),
+                29 => _ = types.insert(a[0], Type::RuntimeArray(a[1])),
+                30 => _ = types.insert(a[0], Type::Struct(a[1..].to_vec())),
+                32 => _ = types.insert(a[0], Type::Pointer(a[1], a[2])),
+                33 => _ = types.insert(a[0], Type::Other),
+                1 => _ = globals.insert(a[1], default_val(&types[&a[0]], &types)),
+                41 => _ = globals.insert(a[1], Val::Bool(true)),
+                42 => _ = globals.insert(a[1], Val::Bool(false)),
+                43 => {
+                    let v = match types[&a[0]] {
+                        Type::Int(64) => Val::Bits(u64::from(a[2]) | (u64::from(a[3]) << 32), 64),
+                        _ => Val::Bits(u64::from(a[2]), 32),
+                    };
+                    globals.insert(a[1], v);
+                }
+                44 => {
+                    let elems: Vec<Val> = a[2..].iter().map(|id| globals[id].clone()).collect();
+                    globals.insert(a[1], Val::Comp(elems));
+                }
+                71 => match a[1] {
+                    11 => _ = builtins.insert(a[0], a[2]),
+                    33 => _ = bindings.entry(a[0]).or_default().1 = a[2],
+                    34 => _ = bindings.entry(a[0]).or_default().0 = a[2],
+                    _ => {}
+                },
+                72 => {
+                    if a[2] == 35 {
+                        member_offsets.insert((a[0], a[1]), a[3]);
+                    }
+                }
+                59 => {
+                    let val = match a[2] {
+                        9 => {
+                            let Type::Pointer(9, st) = types[&a[0]] else {
+                                panic!("push pointer");
+                            };
+                            push_struct = Some(st);
+                            Val::Ptr(Ptr::Push(Vec::new()))
+                        }
+                        1 => Val::Ptr(Ptr::Input(a[1])),
+                        0 => Val::Ptr(Ptr::ImageElem(bindings[&a[1]].1, u32::MAX)),
+                        _ => panic!("unsupported storage class {}", a[2]),
+                    };
+                    globals.insert(a[1], val);
+                }
+                54 => _ = functions.insert(a[1], idx),
+                _ => {}
+            }
+        }
+
+        let push_struct = push_struct.expect("push struct");
+        exec_fn(
+            entry,
+            &[],
+            &insts,
+            &types,
+            &globals,
+            &builtins,
+            &member_offsets,
+            push_struct,
+            &functions,
+            env,
+        );
+    }
+
+    fn default_val(ty: &Type, types: &HashMap<u32, Type>) -> Val {
+        match ty {
+            Type::Bool => Val::Bool(false),
+            Type::Int(w) => Val::Bits(0, *w),
+            Type::Float => Val::Bits(0, 32),
+            Type::Vector(elem, n) => Val::Comp(vec![default_val(&types[elem], types); *n as usize]),
+            _ => Val::Bits(0, 32),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_fn(
+        fn_id: u32,
+        args: &[Val],
+        insts: &[(u32, Vec<u32>)],
+        types: &HashMap<u32, Type>,
+        globals: &HashMap<u32, Val>,
+        builtins: &HashMap<u32, u32>,
+        member_offsets: &HashMap<(u32, u32), u32>,
+        push_struct: u32,
+        functions: &HashMap<u32, usize>,
+        env: &mut Env,
+    ) -> Option<Val> {
+        let start = functions[&fn_id];
+        let mut regs = globals.clone();
+        let mut pc = start + 1;
+        let mut arg_idx = 0;
+        while insts[pc].0 == 55 {
+            regs.insert(insts[pc].1[1], args[arg_idx].clone());
+            arg_idx += 1;
+            pc += 1;
+        }
+        let mut blocks: HashMap<u32, usize> = HashMap::new();
+        let mut scan = pc;
+        while insts[scan].0 != 56 {
+            if insts[scan].0 == 248 {
+                blocks.insert(insts[scan].1[0], scan);
+            }
+            scan += 1;
+        }
+
+        let mut prev_block = 0u32;
+        let mut cur_block = insts[pc].1[0];
+        pc += 1;
+
+        loop {
+            let (op, a) = &insts[pc];
+            match *op {
+                1 => _ = regs.insert(a[1], default_val(&types[&a[0]], types)),
+                12 => match a[3] {
+                    38 => {
+                        let v = regs[&a[4]].u32().min(regs[&a[5]].u32());
+                        regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                    }
+                    other => panic!("unsupported GLSL ext inst {other}"),
+                },
+                57 => {
+                    let call_args: Vec<Val> = a[3..].iter().map(|id| regs[id].clone()).collect();
+                    let ret = exec_fn(
+                        a[2],
+                        &call_args,
+                        insts,
+                        types,
+                        globals,
+                        builtins,
+                        member_offsets,
+                        push_struct,
+                        functions,
+                        env,
+                    );
+                    if let Some(v) = ret {
+                        regs.insert(a[1], v);
+                    }
+                }
+                61 => {
+                    let ptr = match &regs[&a[2]] {
+                        Val::Ptr(p) => p.clone(),
+                        other => panic!("OpLoad non-pointer {other:?}"),
+                    };
+                    let val = match ptr {
+                        Ptr::Push(path) => {
+                            assert_eq!(path.len(), 1);
+                            let member = path[0];
+                            let byte_offset = member_offsets[&(push_struct, member)];
+                            assert_eq!(byte_offset % 4, 0);
+                            let dword = (byte_offset / 4) as usize;
+                            let Type::Struct(ref members) = types[&push_struct] else {
+                                panic!("push struct");
+                            };
+                            match types[&members[member as usize]] {
+                                Type::Int(32) => Val::Bits(u64::from(env.push[dword]), 32),
+                                Type::Vector(_, count) => Val::Comp(
+                                    (0..count as usize)
+                                        .map(|i| Val::Bits(u64::from(env.push[dword + i]), 32))
+                                        .collect(),
+                                ),
+                                ref other => panic!("unexpected push member type {other:?}"),
+                            }
+                        }
+                        Ptr::Input(var) => {
+                            let arr = match builtins[&var] {
+                                26 => env.group_id,
+                                27 => env.local_id,
+                                b => panic!("unsupported builtin {b}"),
+                            };
+                            Val::Comp(arr.iter().map(|&c| Val::Bits(u64::from(c), 32)).collect())
+                        }
+                        Ptr::Phys(addr) => {
+                            env.loads.push(addr);
+                            Val::Bits(u64::from(*env.memory.get(&addr).unwrap_or(&0)), 32)
+                        }
+                        Ptr::ImageElem(binding, slot) => match binding {
+                            0 => Val::Image(binding, slot),
+                            1 => Val::Sampler(slot),
+                            2 => {
+                                assert_ne!(slot, 0, "storage slot 0 must never be loaded!");
+                                Val::Image(binding, slot)
+                            }
+                            other => panic!("unexpected binding {other}"),
+                        },
+                    };
+                    regs.insert(a[1], val);
+                }
+                62 => {
+                    let Val::Ptr(Ptr::Phys(addr)) = regs[&a[0]] else {
+                        panic!("OpStore non-phys");
+                    };
+                    env.memory.insert(addr, regs[&a[1]].u32());
+                }
+                65 => {
+                    let base = match &regs[&a[2]] {
+                        Val::Ptr(p) => p.clone(),
+                        other => panic!("OpAccessChain non-ptr {other:?}"),
+                    };
+                    let idx = regs[&a[3]].u32();
+                    let ptr = match base {
+                        Ptr::Push(mut path) => {
+                            path.push(idx);
+                            Ptr::Push(path)
+                        }
+                        Ptr::ImageElem(binding, _) => {
+                            if binding == 2 {
+                                assert_ne!(idx, 0, "storage slot 0 must never be indexed!");
+                            }
+                            Ptr::ImageElem(binding, idx)
+                        }
+                        _ => panic!("unsupported OpAccessChain base {base:?}"),
+                    };
+                    regs.insert(a[1], Val::Ptr(ptr));
+                }
+                80 => {
+                    let comps: Vec<Val> = a[2..].iter().map(|id| regs[id].clone()).collect();
+                    regs.insert(a[1], Val::Comp(comps));
+                }
+                81 => {
+                    let Val::Comp(ref comps) = regs[&a[2]] else {
+                        panic!("OpCompositeExtract non-comp");
+                    };
+                    regs.insert(a[1], comps[a[3] as usize].clone());
+                }
+                83 => _ = regs.insert(a[1], regs[&a[2]].clone()),
+                86 => {
+                    let Val::Image(_, img_slot) = regs[&a[2]] else {
+                        panic!("OpSampledImage image");
+                    };
+                    let Val::Sampler(samp_slot) = regs[&a[3]] else {
+                        panic!("OpSampledImage sampler");
+                    };
+                    regs.insert(a[1], Val::SampledImage(img_slot, samp_slot));
+                }
+                88 => {
+                    let Val::SampledImage(img_slot, samp_slot) = regs[&a[2]] else {
+                        panic!("OpImageSampleExplicitLod sampled image");
+                    };
+                    let Val::Comp(ref coords) = regs[&a[3]] else {
+                        panic!("OpImageSampleExplicitLod coord");
+                    };
+                    let t = match coords.len() {
+                        2 => {
+                            let (w, h, texels) = &env.sampled_2d[&img_slot];
+                            let u = coords[0].f32();
+                            let v = coords[1].f32();
+                            let x = ((u * *w as f32).floor() as i32).clamp(0, *w as i32 - 1) as u32;
+                            let y = ((v * *h as f32).floor() as i32).clamp(0, *h as i32 - 1) as u32;
+                            env.sampled_reads.push((img_slot, samp_slot, x, y));
+                            texels[(y * w + x) as usize]
+                        }
+                        3 => {
+                            let (w, h, d, texels) = &env.sampled_3d[&img_slot];
+                            let u = coords[0].f32();
+                            let v = coords[1].f32();
+                            let w_coord = coords[2].f32();
+                            let x = ((u * *w as f32).floor() as i32).clamp(0, *w as i32 - 1) as u32;
+                            let y = ((v * *h as f32).floor() as i32).clamp(0, *h as i32 - 1) as u32;
+                            let z = ((w_coord * *d as f32).floor() as i32).clamp(0, *d as i32 - 1)
+                                as u32;
+                            env.sampled_reads.push((img_slot, samp_slot, x, y));
+                            texels[((z * h + y) * w + x) as usize]
+                        }
+                        n => panic!("unexpected OpImageSampleExplicitLod coord len {n}"),
+                    };
+                    regs.insert(
+                        a[1],
+                        Val::Comp(t.iter().map(|&b| Val::Bits(u64::from(b), 32)).collect()),
+                    );
+                }
+                95 => {
+                    let Val::Image(binding, slot) = regs[&a[2]] else {
+                        panic!("OpImageFetch non-image");
+                    };
+                    assert_eq!(binding, 0);
+                    let Val::Comp(ref coords) = regs[&a[3]] else {
+                        panic!("OpImageFetch non-vec coord");
+                    };
+                    let x = coords[0].u32();
+                    let y = coords[1].u32();
+                    let (w, h, texels) = &env.sampled_2d[&slot];
+                    assert!(x < *w && y < *h);
+                    let t = texels[(y * w + x) as usize];
+                    regs.insert(
+                        a[1],
+                        Val::Comp(t.iter().map(|&b| Val::Bits(u64::from(b), 32)).collect()),
+                    );
+                }
+                99 => {
+                    let Val::Image(binding, slot) = regs[&a[0]] else {
+                        panic!("OpImageWrite non-image");
+                    };
+                    assert_eq!(binding, 2);
+                    assert_ne!(slot, 0, "OpImageWrite must never execute on slot 0!");
+                    let Val::Comp(ref coords) = regs[&a[1]] else {
+                        panic!("OpImageWrite non-vec coord");
+                    };
+                    let Val::Comp(ref texel) = regs[&a[2]] else {
+                        panic!("OpImageWrite non-vec texel");
+                    };
+                    let data = [
+                        texel[0].u32(),
+                        texel[1].u32(),
+                        texel[2].u32(),
+                        texel[3].u32(),
+                    ];
+                    match coords.len() {
+                        2 => env
+                            .writes_2d
+                            .push((slot, coords[0].u32(), coords[1].u32(), data)),
+                        3 => env.writes_3d.push((
+                            slot,
+                            coords[0].u32(),
+                            coords[1].u32(),
+                            coords[2].u32(),
+                            data,
+                        )),
+                        n => panic!("unexpected coord len {n}"),
+                    }
+                }
+                112 => {
+                    let f = regs[&a[2]].u32() as f32;
+                    regs.insert(a[1], Val::Bits(u64::from(f.to_bits()), 32));
+                }
+                113 => {
+                    let Val::Bits(v, _) = regs[&a[2]] else {
+                        panic!("OpUConvert non-int");
+                    };
+                    let width = match types[&a[0]] {
+                        Type::Int(w) => w,
+                        _ => panic!("OpUConvert dst"),
+                    };
+                    let masked = if width == 32 { v & 0xFFFF_FFFF } else { v };
+                    regs.insert(a[1], Val::Bits(masked, width));
+                }
+                120 => _ = regs.insert(a[1], Val::Ptr(Ptr::Phys(regs[&a[2]].u64()))),
+                124 => match &regs[&a[2]] {
+                    Val::Bits(bits, _) => {
+                        let width = match types[&a[0]] {
+                            Type::Int(w) => w,
+                            _ => 32,
+                        };
+                        regs.insert(a[1], Val::Bits(*bits, width));
+                    }
+                    Val::Comp(parts) => {
+                        regs.insert(a[1], Val::Comp(parts.clone()));
+                    }
+                    other => panic!("OpBitcast {other:?}"),
+                },
+                128 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        let sum = regs[&a[2]].u64().wrapping_add(regs[&a[3]].u64());
+                        regs.insert(a[1], Val::Bits(sum, 64));
+                    }
+                    _ => {
+                        let sum = regs[&a[2]].u32().wrapping_add(regs[&a[3]].u32());
+                        regs.insert(a[1], Val::Bits(u64::from(sum), 32));
+                    }
+                },
+                129 => {
+                    let sum = regs[&a[2]].f32() + regs[&a[3]].f32();
+                    regs.insert(a[1], Val::Bits(u64::from(sum.to_bits()), 32));
+                }
+                130 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        let diff = regs[&a[2]].u64().wrapping_sub(regs[&a[3]].u64());
+                        regs.insert(a[1], Val::Bits(diff, 64));
+                    }
+                    _ => {
+                        let diff = regs[&a[2]].u32().wrapping_sub(regs[&a[3]].u32());
+                        regs.insert(a[1], Val::Bits(u64::from(diff), 32));
+                    }
+                },
+                132 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        let prod = regs[&a[2]].u64().wrapping_mul(regs[&a[3]].u64());
+                        regs.insert(a[1], Val::Bits(prod, 64));
+                    }
+                    _ => {
+                        let prod = regs[&a[2]].u32().wrapping_mul(regs[&a[3]].u32());
+                        regs.insert(a[1], Val::Bits(u64::from(prod), 32));
+                    }
+                },
+                133 => {
+                    let prod = regs[&a[2]].f32() * regs[&a[3]].f32();
+                    regs.insert(a[1], Val::Bits(u64::from(prod.to_bits()), 32));
+                }
+                166 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].bool() || regs[&a[3]].bool())),
+                167 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].bool() && regs[&a[3]].bool())),
+                168 => _ = regs.insert(a[1], Val::Bool(!regs[&a[2]].bool())),
+                169 => {
+                    let chosen = if regs[&a[2]].bool() {
+                        regs[&a[3]].clone()
+                    } else {
+                        regs[&a[4]].clone()
+                    };
+                    regs.insert(a[1], chosen);
+                }
+                170 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u32() == regs[&a[3]].u32())),
+                171 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u32() != regs[&a[3]].u32())),
+                172 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u32() > regs[&a[3]].u32())),
+                174 => {
+                    let r = match regs[&a[2]] {
+                        Val::Bits(v, 64) => v >= regs[&a[3]].u64(),
+                        Val::Bits(v, 32) => (v as u32) >= regs[&a[3]].u32(),
+                        _ => panic!(),
+                    };
+                    regs.insert(a[1], Val::Bool(r));
+                }
+                176 => {
+                    let r = match regs[&a[2]] {
+                        Val::Bits(v, 64) => v < regs[&a[3]].u64(),
+                        Val::Bits(v, 32) => (v as u32) < regs[&a[3]].u32(),
+                        _ => panic!(),
+                    };
+                    regs.insert(a[1], Val::Bool(r));
+                }
+                178 => {
+                    let r = match regs[&a[2]] {
+                        Val::Bits(v, 64) => v <= regs[&a[3]].u64(),
+                        Val::Bits(v, 32) => (v as u32) <= regs[&a[3]].u32(),
+                        _ => panic!(),
+                    };
+                    regs.insert(a[1], Val::Bool(r));
+                }
+                194 => {
+                    let v = regs[&a[2]].u32() >> regs[&a[3]].u32();
+                    regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                }
+                196 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        let v = regs[&a[2]].u64() << regs[&a[3]].u32();
+                        regs.insert(a[1], Val::Bits(v, 64));
+                    }
+                    _ => {
+                        let v = regs[&a[2]].u32() << regs[&a[3]].u32();
+                        regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                    }
+                },
+                197 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        let v = regs[&a[2]].u64() | regs[&a[3]].u64();
+                        regs.insert(a[1], Val::Bits(v, 64));
+                    }
+                    _ => {
+                        let v = regs[&a[2]].u32() | regs[&a[3]].u32();
+                        regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                    }
+                },
+                199 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        let v = regs[&a[2]].u64() & regs[&a[3]].u64();
+                        regs.insert(a[1], Val::Bits(v, 64));
+                    }
+                    _ => {
+                        let v = regs[&a[2]].u32() & regs[&a[3]].u32();
+                        regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                    }
+                },
+                245 => {
+                    let chosen = a[2..]
+                        .chunks_exact(2)
+                        .find(|pair| pair[1] == prev_block)
+                        .map(|pair| regs[&pair[0]].clone())
+                        .expect("phi incoming");
+                    regs.insert(a[1], chosen);
+                }
+                246 | 247 => {}
+                248 => {
+                    prev_block = cur_block;
+                    cur_block = a[0];
+                }
+                249 => {
+                    prev_block = cur_block;
+                    cur_block = a[0];
+                    pc = blocks[&cur_block];
+                }
+                250 => {
+                    let target = if regs[&a[0]].bool() { a[1] } else { a[2] };
+                    prev_block = cur_block;
+                    cur_block = target;
+                    pc = blocks[&cur_block];
+                }
+                253 => return None,
+                254 => return Some(regs[&a[0]].clone()),
+                other => panic!("root_interp: unsupported SPIR-V opcode {other}"),
+            }
+            pc += 1;
+        }
+    }
+}
+
+#[test]
+fn root_block_layout_and_members_match_rfc_0008() {
+    let empty = RootBlock::layout(&[], false).expect("empty");
+    assert_eq!(empty.fields, Vec::new());
+    assert_eq!(empty.sampler_table, None);
+    assert_eq!(empty.dwords, 0);
+    assert_eq!(empty.members(), vec![(0, RootMember::U32)]);
+
+    let worked = RootBlock::layout(
+        &[
+            RootShape::Constants(3),
+            RootShape::Descriptor,
+            RootShape::Table(2),
+        ],
+        true,
+    )
+    .expect("worked example");
+    assert_eq!(
+        worked.fields,
+        vec![
+            RootField::Constants { at: 0, count: 3 },
+            RootField::Descriptor { at: 4 },
+            RootField::Table { at: 8, ranges: 2 },
+        ]
+    );
+    assert_eq!(worked.sampler_table, Some(12));
+    assert_eq!(worked.dwords, 14);
+    assert_eq!(
+        worked.members(),
+        vec![
+            (0, RootMember::U32),
+            (4, RootMember::U32),
+            (8, RootMember::U32),
+            (16, RootMember::UVec4),
+            (32, RootMember::UVec2),
+            (40, RootMember::UVec2),
+            (48, RootMember::UVec2),
+        ]
+    );
+
+    let padded_table = RootBlock::layout(
+        &[
+            RootShape::Constants(1),
+            RootShape::Table(1),
+            RootShape::Constants(1),
+            RootShape::Descriptor,
+            RootShape::Constants(1),
+        ],
+        true,
+    )
+    .expect("padded");
+    assert_eq!(
+        padded_table.fields,
+        vec![
+            RootField::Constants { at: 0, count: 1 },
+            RootField::Table { at: 2, ranges: 1 },
+            RootField::Constants { at: 4, count: 1 },
+            RootField::Descriptor { at: 8 },
+            RootField::Constants { at: 12, count: 1 },
+        ]
+    );
+    assert_eq!(padded_table.sampler_table, Some(14));
+    assert_eq!(padded_table.dwords, 16);
+    assert_eq!(
+        padded_table.members(),
+        vec![
+            (0, RootMember::U32),
+            (8, RootMember::UVec2),
+            (16, RootMember::U32),
+            (32, RootMember::UVec4),
+            (48, RootMember::U32),
+            (56, RootMember::UVec2),
+        ]
+    );
+
+    assert_eq!(
+        RootBlock::layout(&[RootShape::Constants(0)], false),
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "root constants size",
+        })
+    );
+    assert_eq!(
+        RootBlock::layout(&[RootShape::Table(0)], false),
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "empty descriptor table",
+        })
+    );
+}
+
+#[test]
+fn emit_compute_root_constants_descriptor_and_table_pair() {
+    // s0: Constant(field=0, dword=0)
+    // s1: Constant(field=0, dword=1)
+    // s[4:7]: Descriptor(field=1, dword=0..3) -> s_buffer_load_dwordx4 s[8:11], s[4:7], 0
+    // s[2:3]: TableLo/TableHi(field=2, range=0) -> s_load_dwordx4 s[12:15], s[2:3], 0
+    // s[16:17]: TableLo/TableHi(field=2, range=1) -> global_store_dword out buffer
+    let words = [
+        s_buffer_load(0x0A, 8, 4, 0)[0],
+        s_buffer_load(0x0A, 8, 4, 0)[1],
+        s_load(0x02, 12, 2, 0)[0],
+        s_load(0x02, 12, 2, 0)[1],
+        v_mov_const(0, 128), // v0 = 0
+        v_mov_sgpr(1, 0),    // c0
+        global_store(0, 1, 16, 0)[0],
+        global_store(0, 1, 16, 0)[1],
+        v_mov_sgpr(1, 1), // c1
+        global_store(0, 1, 16, 4)[0],
+        global_store(0, 1, 16, 4)[1],
+        v_mov_sgpr(1, 8), // cbv[0]
+        global_store(0, 1, 16, 8)[0],
+        global_store(0, 1, 16, 8)[1],
+        v_mov_sgpr(1, 12), // table0[0]
+        global_store(0, 1, 16, 12)[0],
+        global_store(0, 1, 16, 12)[1],
+        v_mov_sgpr(1, 15), // table0[3]
+        global_store(0, 1, 16, 16)[0],
+        global_store(0, 1, 16, 16)[1],
+        0xBF81_0000,
+    ];
+    let program = build(&words, false);
+    let root = RootBlock::layout(
+        &[
+            RootShape::Constants(2),
+            RootShape::Descriptor,
+            RootShape::Table(2),
+        ],
+        false,
+    )
+    .unwrap();
+    let compute_root = ComputeRoot {
+        block: &root,
+        bindings: &[
+            (0, SgprBinding::Constant { field: 0, dword: 0 }),
+            (1, SgprBinding::Constant { field: 0, dword: 1 }),
+            (4, SgprBinding::Descriptor { field: 1, dword: 0 }),
+            (5, SgprBinding::Descriptor { field: 1, dword: 1 }),
+            (6, SgprBinding::Descriptor { field: 1, dword: 2 }),
+            (7, SgprBinding::Descriptor { field: 1, dword: 3 }),
+            (2, SgprBinding::TableLo { field: 2, range: 0 }),
+            (3, SgprBinding::TableHi { field: 2, range: 0 }),
+            (16, SgprBinding::TableLo { field: 2, range: 1 }),
+            (17, SgprBinding::TableHi { field: 2, range: 1 }),
+            // Bound-but-unused SGPR must be accepted cleanly.
+            (18, SgprBinding::Constant { field: 0, dword: 0 }),
+        ],
+    };
+    let module = emit_compute_root(
+        &program,
+        &no_io(),
+        compute_root.block,
+        compute_root.bindings,
+        [1, 1, 1],
+        0,
+    )
+    .expect("emit");
+    dump_module("root_const_desc_table_pair", &module.words);
+
+    let mut memory = HashMap::new();
+    // Root descriptor V# points at 0x2000, size 16 bytes.
+    memory.insert(0x2000, 0xCAFE_0001);
+    // Table range 0 points at 0x3000.
+    memory.insert(0x3000, 0xBEEF_1000);
+    memory.insert(0x300C, 0xBEEF_1003);
+    // Push layout:
+    // dwords 0..2: constants (0x11, 0x22)
+    // dwords 2..4: padding
+    // dwords 4..8: V# (0x2000, 0, 16, 0)
+    // dwords 8..10: table range 0 (0x3000, 0)
+    // dwords 10..12: table range 1 (0x4000, 0) -> output buffer
+    let mut env = root_interp::Env {
+        push: vec![0x11, 0x22, 0, 0, 0x2000, 0, 16, 0, 0x3000, 0, 0x4000, 0],
+        memory,
+        ..Default::default()
+    };
+    root_interp::run(&module.words, &mut env);
+    assert_eq!(env.memory[&0x4000], 0x11);
+    assert_eq!(env.memory[&0x4004], 0x22);
+    assert_eq!(env.memory[&0x4008], 0xCAFE_0001);
+    assert_eq!(env.memory[&0x400C], 0xBEEF_1000);
+    assert_eq!(env.memory[&0x4010], 0xBEEF_1003);
+}
+
+#[test]
+fn emit_compute_root_table_ptr32_loads_and_stores_textures() {
+    // s0: Constant(field=0, dword=0) -> 2D write value multiplier / tag
+    // s1: TablePtr32(field=1, range=0) -> SRV & UAV T# table (odd SGPR, copied to s10)
+    // s2: TablePtr32(field=1, range=1) -> CBV V# table (copied to s12 with nonzero high word 0x1234_5678)
+    // s[3..5]: GroupId(0..2)
+    // v[0..2]: ThreadIdInGroup(0..2)
+    //
+    // Shader:
+    //   s_mov_b32 s10, s1
+    //   s_mov_b32 s11, 0
+    //   s_load_dwordx8 s[16:23], s[10:11], null       ; 2D SRV T#
+    //   s_load_dwordx8 s[24:31], s[10:11], 32         ; 2D UAV T#
+    //   s_load_dwordx8 s[32:39], s[10:11], 64         ; 3D UAV T#
+    //   s_mov_b32 s12, s2
+    //   s_mov_b32 s13, 0x1234_5678                    ; nonzero constant high word (ignored!)
+    //   s_load_dwordx4 s[40:43], s[12:13], null       ; CBV V#
+    //   s_buffer_load_dwordx16 s[48:63], s[40:43], null
+    //   pack a16 coords (y << 16) | x in v6, z in v7
+    //   image_load v[8:11], v6, s[16:23] dmask:0xf dim:2D unorm:1 a16:1
+    //   v_add_f32 v11, v11, s48                       ; add cbv[0]
+    //   v_add_f32 v11, v11, s0                        ; add push constant c0
+    //   image_store v[8:11], v[3:4], s[24:31] dmask:0xf dim:2D unorm:1
+    //   image_store v[8:11], v[6:7], s[32:39] dmask:0xf dim:3D unorm:1 a16:1
+    //   s_endpgm
+    let lit_hi = s_mov_lit(13, 0x1234_5678);
+    let words = [
+        s_mov_sgpr(10, 1),
+        s_mov_const(11, 128),
+        s_load(0x03, 16, 10, 0)[0],
+        s_load(0x03, 16, 10, 0)[1],
+        s_load(0x03, 24, 10, 32)[0],
+        s_load(0x03, 24, 10, 32)[1],
+        s_load(0x03, 32, 10, 64)[0],
+        s_load(0x03, 32, 10, 64)[1],
+        s_mov_sgpr(12, 2),
+        lit_hi[0],
+        lit_hi[1],
+        s_load(0x02, 40, 12, 0)[0],
+        s_load(0x02, 40, 12, 0)[1],
+        s_buffer_load(0x0C, 48, 40, 0)[0],
+        s_buffer_load(0x0C, 48, 40, 0)[1],
+        // x = (s3 << 1) | v0 -> v3; y = (s4 << 1) | v1 -> v4; z = (s5 << 1) | v2 -> v5
+        0x7E06_0203, // v_mov_b32 v3, s3
+        0x3406_0681, // v_lshlrev_b32 v3, 1, v3
+        0x3806_0103, // v_or_b32 v3, v3, v0
+        0x7E08_0204, // v_mov_b32 v4, s4
+        0x3408_0881, // v_lshlrev_b32 v4, 1, v4
+        0x3808_0304, // v_or_b32 v4, v4, v1
+        0x7E0A_0205, // v_mov_b32 v5, s5
+        0x340A_0A81, // v_lshlrev_b32 v5, 1, v5
+        0x380A_0505, // v_or_b32 v5, v5, v2
+        0x340C_0890, // v_lshlrev_b32 v6, 16, v4
+        0x380C_0706, // v_or_b32 v6, v6, v3
+        0x7E0E_0305, // v_mov_b32 v7, v5
+        0xF000_1F08, // image_load v[8:11], v6, s[16:23] dmask:0xf dim:2D unorm:1 a16:1
+        0x4004_0806,
+        0x0616_1630, // v_add_f32 v11, s48, v11
+        0x0616_1600, // v_add_f32 v11, s0, v11
+        0x0614_143F, // v_add_f32 v10, s63, v10 (reads 16th dword of s_buffer_load_dwordx16!)
+        0xF020_1F08, // image_store v[8:11], v[3:4], s[24:31] dmask:0xf dim:2D unorm:1
+        0x0006_0803,
+        0xF020_1F10, // image_store v[8:11], v[6:7], s[32:39] dmask:0xf dim:3D unorm:1 a16:1
+        0x4008_0806,
+        0xBF81_0000,
+    ];
+    let program = build(&words, false);
+    let io = Io {
+        inputs: vec![
+            (
+                input_reg(&program, Reg::V(0)),
+                crate::io::Input::ThreadIdInGroup(0),
+            ),
+            (
+                input_reg(&program, Reg::V(1)),
+                crate::io::Input::ThreadIdInGroup(1),
+            ),
+            (
+                input_reg(&program, Reg::V(2)),
+                crate::io::Input::ThreadIdInGroup(2),
+            ),
+            (input_reg(&program, Reg::S(3)), crate::io::Input::GroupId(0)),
+            (input_reg(&program, Reg::S(4)), crate::io::Input::GroupId(1)),
+            (input_reg(&program, Reg::S(5)), crate::io::Input::GroupId(2)),
+        ],
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let root = RootBlock::layout(&[RootShape::Constants(1), RootShape::Table(2)], false).unwrap();
+    let bindings = [
+        (0, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1, SgprBinding::TablePtr32 { field: 1, range: 0 }),
+        (2, SgprBinding::TablePtr32 { field: 1, range: 1 }),
+    ];
+    let module = emit_compute_root(&program, &io, &root, &bindings, [2, 2, 2], 0).expect("emit");
+    dump_module("root_table_ptr32_textures", &module.words);
+
+    let mut memory = HashMap::new();
+    // Table 0 at 0x1_0000_1000 (high word 1, proving constant 0 in s11 is ignored!).
+    let t0 = 0x0000_0001_0000_1000u64;
+    memory.insert(t0, 1);
+    memory.insert(t0 + 4, 3 << 30);
+    memory.insert(t0 + 8, 3 << 14);
+    memory.insert(t0 + 32, 2);
+    memory.insert(t0 + 64, 3);
+    // Table 1 at 0x0000_0002_0000_2000 (high word 2, proving 0x1234_5678 in s13 is ignored!).
+    let t1 = 0x0000_0002_0000_2000u64;
+    let cbv_addr = 0x0000_0003_0000_3000u64;
+    memory.insert(t1, cbv_addr as u32);
+    memory.insert(t1 + 4, (cbv_addr >> 32) as u32);
+    memory.insert(t1 + 8, 64);
+    memory.insert(t1 + 12, 0);
+    memory.insert(cbv_addr, 0.25f32.to_bits());
+    memory.insert(cbv_addr + 60, 0.5f32.to_bits());
+
+    let mut texels = Vec::new();
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            texels.push([
+                (x as f32).to_bits(),
+                (y as f32).to_bits(),
+                0.125f32.to_bits(),
+                1.0f32.to_bits(),
+            ]);
+        }
+    }
+    let mut sampled_2d = HashMap::new();
+    sampled_2d.insert(1, (4, 4, texels));
+
+    let mut env = root_interp::Env {
+        // Push: c0 = 0.5 at dword 0, pad at 1, table0 at 2..3, table1 at 4..5
+        push: vec![
+            0.5f32.to_bits(),
+            0,
+            t0 as u32,
+            (t0 >> 32) as u32,
+            t1 as u32,
+            (t1 >> 32) as u32,
+        ],
+        local_id: [1, 0, 1],
+        group_id: [1, 1, 0], // x=3, y=2, z=1
+        memory,
+        sampled_2d,
+        ..Default::default()
+    };
+    root_interp::run(&module.words, &mut env);
+    assert_eq!(env.writes_2d.len(), 1);
+    assert_eq!(
+        env.writes_2d[0],
+        (
+            2,
+            3,
+            2,
+            [
+                3.0f32.to_bits(),
+                2.0f32.to_bits(),
+                0.625f32.to_bits(),
+                1.75f32.to_bits()
+            ]
+        )
+    );
+    assert_eq!(env.writes_3d.len(), 1);
+    assert_eq!(
+        env.writes_3d[0],
+        (
+            3,
+            3,
+            2,
+            1,
+            [
+                3.0f32.to_bits(),
+                2.0f32.to_bits(),
+                0.625f32.to_bits(),
+                1.75f32.to_bits()
+            ]
+        )
+    );
+}
+
+#[test]
+fn emit_compute_root_sampler_table_and_all_s_load_widths() {
+    // Test SamplerTablePtr32 + SamplerTableLo/Hi + s_load_dword (x1) & s_load_dwordx16.
+    // s0: SamplerTablePtr32 -> s_mov_b32 s4, s0; s_mov_b32 s5, 0 -> s_load_dwordx4 s[16:19], s[4:5], 0
+    // s1: TablePtr32(0, 0) -> s_mov_b32 s6, s1; s_mov_b32 s7, 0 -> s_load_dwordx8 s[8:15], s[6:7], 0
+    //                       and s_load_dword s20, s[6:7], 32
+    //                       and s_load_dwordx16 s[32:47], s[6:7], 64
+    // s[2:3]: TableLo/Hi(0, 1) -> output buffer
+    let words = [
+        s_mov_sgpr(4, 0),
+        s_mov_const(5, 128),
+        s_load(0x02, 16, 4, 0)[0], // s_load_dwordx4 s[16:19], s[4:5], null (S#)
+        s_load(0x02, 16, 4, 0)[1],
+        s_mov_sgpr(6, 1),
+        s_mov_const(7, 128),
+        s_load(0x03, 8, 6, 0)[0], // s_load_dwordx8 s[8:15], s[6:7], null (T#)
+        s_load(0x03, 8, 6, 0)[1],
+        s_load(0x00, 20, 6, 32)[0], // s_load_dword s20, s[6:7], 32
+        s_load(0x00, 20, 6, 32)[1],
+        s_load(0x04, 32, 6, 64)[0], // s_load_dwordx16 s[32:47], s[6:7], 64
+        s_load(0x04, 32, 6, 64)[1],
+        0x7E00_02F0, // v_mov_b32 v0, 0.5
+        0x7E02_02F0, // v_mov_b32 v1, 0.5
+        0xF080_0F08, // image_sample v[4:7], v[0:1], s[8:15], s[16:19] dim:2D
+        0x0082_0400,
+        v_mov_const(0, 128),
+        global_store(0, 4, 2, 0)[0], // sampled R
+        global_store(0, 4, 2, 0)[1],
+        v_mov_sgpr(1, 20),
+        global_store(0, 1, 2, 4)[0], // s_load_dword
+        global_store(0, 1, 2, 4)[1],
+        v_mov_sgpr(1, 47),
+        global_store(0, 1, 2, 8)[0], // s_load_dwordx16[15]
+        global_store(0, 1, 2, 8)[1],
+        v_mov_sgpr(1, 22),
+        global_store(0, 1, 2, 12)[0], // SamplerTableLo
+        global_store(0, 1, 2, 12)[1],
+        v_mov_sgpr(1, 23),
+        global_store(0, 1, 2, 16)[0], // SamplerTableHi
+        global_store(0, 1, 2, 16)[1],
+        0xBF81_0000,
+    ];
+    let program = build(&words, false);
+    let root = RootBlock::layout(&[RootShape::Table(2)], true).unwrap();
+    let bindings = [
+        (0, SgprBinding::SamplerTablePtr32),
+        (1, SgprBinding::TablePtr32 { field: 0, range: 0 }),
+        (2, SgprBinding::TableLo { field: 0, range: 1 }),
+        (3, SgprBinding::TableHi { field: 0, range: 1 }),
+        (22, SgprBinding::SamplerTableLo),
+        (23, SgprBinding::SamplerTableHi),
+    ];
+    let module =
+        emit_compute_root(&program, &no_io(), &root, &bindings, [1, 1, 1], 0).expect("emit");
+    dump_module("root_sampler_table_and_sloads", &module.words);
+
+    let mut memory = HashMap::new();
+    let sampler_table_addr = 0x0000_0005_0000_5000u64;
+    memory.insert(sampler_table_addr, 7); // sampler slot 7
+    let t0 = 0x0000_0004_0000_4000u64;
+    memory.insert(t0, 3); // image slot 3
+    memory.insert(t0 + 32, 0xAAAA_0001);
+    memory.insert(t0 + 64 + 60, 0xBBBB_0015);
+    let mut sampled_2d = HashMap::new();
+    sampled_2d.insert(3, (2, 2, vec![[0x1111_2222, 0, 0, 0]; 4]));
+
+    let mut env = root_interp::Env {
+        push: vec![
+            t0 as u32,
+            (t0 >> 32) as u32,
+            0x6000,
+            0,
+            sampler_table_addr as u32,
+            (sampler_table_addr >> 32) as u32,
+        ],
+        memory,
+        sampled_2d,
+        ..Default::default()
+    };
+    root_interp::run(&module.words, &mut env);
+    assert_eq!(env.sampled_reads, vec![(3, 7, 1, 1)]);
+    assert_eq!(env.memory[&0x6000], 0x1111_2222);
+    assert_eq!(env.memory[&0x6004], 0xAAAA_0001);
+    assert_eq!(env.memory[&0x6008], 0xBBBB_0015);
+    assert_eq!(env.memory[&0x600C], sampler_table_addr as u32);
+    assert_eq!(env.memory[&0x6010], (sampler_table_addr >> 32) as u32);
+}
+
+#[test]
+fn emit_compute_root_refuses_invalid_bindings_and_pointer_escapes() {
+    let end = build(&[0xBF81_0000], false);
+    let root = RootBlock::layout(
+        &[
+            RootShape::Constants(2),
+            RootShape::Descriptor,
+            RootShape::Table(2),
+        ],
+        false,
+    )
+    .unwrap();
+    let root_with_sampler = RootBlock::layout(&[RootShape::Table(1)], true).unwrap();
+
+    // Binding validation refusals.
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[
+                (0, SgprBinding::Constant { field: 0, dword: 0 }),
+                (0, SgprBinding::Constant { field: 0, dword: 1 }),
+            ],
+        ),
+        "duplicate sgpr binding"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(106, SgprBinding::Constant { field: 0, dword: 0 })],
+        ),
+        "sgpr binding"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::Constant { field: 9, dword: 0 })],
+        ),
+        "root field"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::Constant { field: 0, dword: 2 })],
+        ),
+        "root field dword"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::Descriptor { field: 1, dword: 4 })],
+        ),
+        "root field dword"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::TablePtr32 { field: 2, range: 2 })],
+        ),
+        "root field range"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::Constant { field: 2, dword: 0 })],
+        ),
+        "root field kind"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::Descriptor { field: 0, dword: 0 })],
+        ),
+        "root field kind"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::TableLo { field: 1, range: 0 })],
+        ),
+        "root field kind"
+    );
+    assert_eq!(
+        root_refusal(&end, &no_io(), &root, &[(0, SgprBinding::SamplerTableLo)]),
+        "sampler table"
+    );
+    assert_eq!(
+        root_refusal(&end, &no_io(), &root, &[(0, SgprBinding::SamplerTableHi)]),
+        "sampler table"
+    );
+    assert_eq!(
+        root_refusal(
+            &end,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::SamplerTablePtr32)]
+        ),
+        "sampler table"
+    );
+
+    // GroupId collision.
+    let gid_prog = build(&[v_mov_sgpr(0, 2), 0xBF81_0000], false);
+    let gid_io = Io {
+        inputs: vec![(
+            input_reg(&gid_prog, Reg::S(2)),
+            crate::io::Input::GroupId(0),
+        )],
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    assert_eq!(
+        root_refusal(
+            &gid_prog,
+            &gid_io,
+            &root,
+            &[(2, SgprBinding::Constant { field: 0, dword: 0 })],
+        ),
+        "group id sgpr conflict"
+    );
+
+    // Unbound SGPR read is refused cleanly.
+    let unbound = build(&[v_mov_sgpr(0, 9), 0xBF81_0000], false);
+    assert_eq!(
+        root_refusal(
+            &unbound,
+            &no_io(),
+            &root,
+            &[(0, SgprBinding::Constant { field: 0, dword: 0 })],
+        ),
+        "move source is not defined"
+    );
+
+    // TablePtr32 / SamplerTablePtr32 escape refusals.
+    for (label, words, use_sampler) in [
+        (
+            "scalar arithmetic",
+            vec![0x8002_8400, 0xBF81_0000], // s_add_u32 s2, s0, 4
+            false,
+        ),
+        (
+            "vector arithmetic",
+            vec![0x4A00_0200, 0xBF81_0000], // v_add_nc_u32 v0, s0, v1
+            false,
+        ),
+        (
+            "scalar compare",
+            vec![0xBF00_8000, 0xBF81_0000], // s_cmp_eq_u32 s0, 0
+            false,
+        ),
+        ("vgpr copy", vec![v_mov_sgpr(0, 0), 0xBF81_0000], true),
+        (
+            "m0 copy",
+            vec![s_mov_sgpr(crate::ir::M0 as u32, 0), 0xBF81_0000],
+            false,
+        ),
+        (
+            "vcc copy",
+            vec![s_mov_sgpr(crate::ir::VCC as u32, 0), 0xBF81_0000],
+            false,
+        ),
+        (
+            "s[base+1] with normal base",
+            vec![
+                s_mov_sgpr(3, 0),
+                s_mov_const(2, 128),
+                s_load(0x01, 4, 2, 0)[0],
+                s_load(0x01, 4, 2, 0)[1],
+                0xBF81_0000,
+            ],
+            false,
+        ),
+        (
+            "s[base+1] with TablePtr32 base",
+            vec![
+                s_mov_sgpr(2, 0),
+                s_mov_sgpr(3, 0),
+                s_load(0x01, 4, 2, 0)[0],
+                s_load(0x01, 4, 2, 0)[1],
+                0xBF81_0000,
+            ],
+            false,
+        ),
+        (
+            "s_buffer_load using TablePtr32",
+            vec![
+                s_mov_sgpr(4, 0),
+                s_mov_const(5, 128),
+                s_mov_const(6, 144),
+                s_mov_const(7, 128),
+                s_buffer_load(0x0A, 8, 4, 0)[0],
+                s_buffer_load(0x0A, 8, 4, 0)[1],
+                0xBF81_0000,
+            ],
+            false,
+        ),
+        (
+            "soffset using TablePtr32",
+            vec![
+                s_mov_const(2, 128),
+                s_mov_const(3, 128),
+                s_load_soffset(0x01, 4, 2, 0)[0],
+                s_load_soffset(0x01, 4, 2, 0)[1],
+                0xBF81_0000,
+            ],
+            false,
+        ),
+        (
+            "non-constant high word from push constant",
+            vec![
+                s_mov_sgpr(2, 0),
+                s_mov_sgpr(3, 1),
+                s_load(0x02, 4, 2, 0)[0],
+                s_load(0x02, 4, 2, 0)[1],
+                0xBF81_0000,
+            ],
+            false,
+        ),
+        (
+            "non-constant high word from s_add_u32",
+            vec![
+                s_mov_sgpr(2, 0),
+                0x8003_8180, // s_add_u32 s3, 0, 1
+                s_load(0x02, 4, 2, 0)[0],
+                s_load(0x02, 4, 2, 0)[1],
+                0xBF81_0000,
+            ],
+            false,
+        ),
+    ] {
+        let prog = build(&words, false);
+        let (r, bindings): (&RootBlock, Vec<(u8, SgprBinding)>) = if use_sampler {
+            (
+                &root_with_sampler,
+                vec![(0, SgprBinding::SamplerTablePtr32)],
+            )
+        } else {
+            (
+                &root,
+                vec![
+                    (0, SgprBinding::TablePtr32 { field: 2, range: 0 }),
+                    (1, SgprBinding::Constant { field: 0, dword: 0 }),
+                ],
+            )
+        };
+        let expected = match label {
+            "scalar arithmetic"
+            | "vector arithmetic"
+            | "scalar compare"
+            | "soffset using TablePtr32" => "table pointer arithmetic",
+            "non-constant high word from push constant"
+            | "non-constant high word from s_add_u32" => "table pointer high word",
+            _ => "table pointer read as data",
+        };
+        assert_eq!(
+            root_refusal(&prog, &no_io(), r, &bindings),
+            expected,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn emit_compute_root_empty_block_and_table_ptr32_phi_and_negative_offset() {
+    // 1. Empty RootBlock declares a single fallback u32 at offset 0 and validates.
+    let empty_root = RootBlock::layout(&[], false).unwrap();
+    let end = build(&[0xBF81_0000], false);
+    let empty_mod =
+        emit_compute_root(&end, &no_io(), &empty_root, &[], [1, 1, 1], 0).expect("emit");
+    dump_module("root_empty", &empty_mod.words);
+
+    // 2. Uniform TablePtr32 Phi across a selection + negative signed offset (-8).
+    // 0x00: s_cmp_eq_u32 s1, 0           ; BF00_8001
+    // 0x04: s_cbranch_scc0 +2            ; BF84_0002 -> 0x10
+    // 0x08: s_mov_b32 s2, s0             ; BE82_0300
+    // 0x0C: s_branch +1                  ; BF82_0001 -> 0x14
+    // 0x10: s_mov_b32 s2, s0             ; BE82_0300
+    // 0x14: s_mov_b32 s3, 0              ; BE83_0380
+    // 0x18: s_load_dwordx2 s[4:5], s[2:3], null offset:-8
+    // 0x20: v_mov_b32 v0, 0
+    // 0x24: v_mov_b32 v1, s4
+    // 0x28: global_store_dword v0, v1, s[6:7]
+    // 0x30: v_mov_b32 v1, s5
+    // 0x34: global_store_dword v0, v1, s[6:7] offset:4
+    // 0x3C: s_endpgm
+    let phi_ok_words = [
+        0xBF00_8001,
+        0xBF84_0002,
+        s_mov_sgpr(2, 0),
+        0xBF82_0001,
+        s_mov_sgpr(2, 0),
+        s_mov_const(3, 128),
+        s_load(0x01, 4, 2, -8)[0],
+        s_load(0x01, 4, 2, -8)[1],
+        v_mov_const(0, 128),
+        v_mov_sgpr(1, 4),
+        global_store(0, 1, 6, 0)[0],
+        global_store(0, 1, 6, 0)[1],
+        v_mov_sgpr(1, 5),
+        global_store(0, 1, 6, 4)[0],
+        global_store(0, 1, 6, 4)[1],
+        0xBF81_0000,
+    ];
+    let root = RootBlock::layout(&[RootShape::Constants(1), RootShape::Table(2)], false).unwrap();
+    let bindings = [
+        (0, SgprBinding::TablePtr32 { field: 1, range: 0 }),
+        (1, SgprBinding::Constant { field: 0, dword: 0 }),
+        (6, SgprBinding::TableLo { field: 1, range: 1 }),
+        (7, SgprBinding::TableHi { field: 1, range: 1 }),
+    ];
+    let ok_prog = build(&phi_ok_words, false);
+    let ok_mod =
+        emit_compute_root(&ok_prog, &no_io(), &root, &bindings, [1, 1, 1], 0).expect("emit");
+    dump_module("root_table_ptr32_phi_neg", &ok_mod.words);
+
+    let table_addr = 0x0000_0002_0000_0004u64;
+    let mut memory = HashMap::new();
+    // table_addr - 8 = 0x0000_0001_FFFF_FFFC (borrows across the 32-bit boundary!).
+    memory.insert(table_addr - 8, 0xDEAD_0001);
+    memory.insert(table_addr - 4, 0xDEAD_0002);
+    let mut env = root_interp::Env {
+        push: vec![
+            1,
+            0,
+            table_addr as u32,
+            (table_addr >> 32) as u32,
+            0x8000,
+            0,
+        ],
+        memory,
+        ..Default::default()
+    };
+    root_interp::run(&ok_mod.words, &mut env);
+    assert_eq!(env.memory[&0x8000], 0xDEAD_0001);
+    assert_eq!(env.memory[&0x8004], 0xDEAD_0002);
+
+    // 3. Mixed TablePtr32 + Constant across a selection phi must be refused.
+    let mut phi_bad_words = phi_ok_words;
+    phi_bad_words[4] = s_mov_sgpr(2, 1); // s1 is Constant, not TablePtr32
+    let bad_prog = build(&phi_bad_words, false);
+    assert_eq!(
+        root_refusal(&bad_prog, &no_io(), &root, &bindings),
+        "table pointer read as data"
+    );
+
+    // 4. Malformed manual RootBlock inputs are refused cleanly.
+    let overlapping = RootBlock {
+        fields: vec![
+            RootField::Constants { at: 0, count: 2 },
+            RootField::Table { at: 0, ranges: 1 },
+        ],
+        sampler_table: None,
+        dwords: 4,
+    };
+    assert_eq!(
+        emit_compute_root(&end, &no_io(), &overlapping, &[], [1, 1, 1], 0).unwrap_err(),
+        ShaderError::Malformed("overlapping root block fields")
+    );
+}
+
+#[test]
+fn emit_compute_root_table_ptr32_across_non_dominated_merges() {
+    // B0: s2 = s0 (TablePtr32) ; s3 = 0 ; if (s1 == 0) goto B1 else goto Y
+    // B1: s2 = s0 (TablePtr32) ; if (s8 == 0) goto X else goto Y
+    // X:  s4 = s_load_dword s[2:3], null offset:0 ; goto M
+    // Y:  (phi s2 = [B0, B1]) s4 = s_load_dword s[2:3], null offset:4 ; goto M
+    // M:  (phi s4 = [X, Y]) global_store_dword v0, s4, s[6:7] ; s_endpgm
+    let ok_words = [
+        s_mov_sgpr(2, 0),            // 0: B0: s2 = s0
+        s_mov_const(3, 128),         // 1: s3 = 0
+        0xBF06_8001,                 // 2: s_cmp_eq_u32 s1, 0
+        0xBF84_0006,                 // 3: s_cbranch_scc0 -> Y (word 10)
+        s_mov_sgpr(2, 0),            // 4: B1: s2 = s0
+        0xBF06_8008,                 // 5: s_cmp_eq_u32 s8, 0
+        0xBF84_0003,                 // 6: s_cbranch_scc0 -> Y (word 10)
+        s_load(0x00, 4, 2, 0)[0],    // 7: X: s_load_dword s4, s[2:3], null offset:0
+        s_load(0x00, 4, 2, 0)[1],    // 8
+        0xBF82_0003,                 // 9: s_branch -> M (word 13)
+        s_load(0x00, 4, 2, 4)[0],    // 10: Y: s_load_dword s4, s[2:3], null offset:4
+        s_load(0x00, 4, 2, 4)[1],    // 11
+        0xBF82_0000,                 // 12: s_branch -> M (word 13)
+        v_mov_const(0, 128),         // 13: M: v0 = 0
+        v_mov_sgpr(1, 4),            // 14: v1 = s4
+        global_store(0, 1, 6, 0)[0], // 15: global_store_dword v0, v1, s[6:7]
+        global_store(0, 1, 6, 0)[1], // 16
+        0xBF81_0000,                 // 17: s_endpgm
+    ];
+    let root = RootBlock::layout(&[RootShape::Constants(2), RootShape::Table(2)], false).unwrap();
+    let bindings = [
+        (0, SgprBinding::TablePtr32 { field: 1, range: 0 }),
+        (1, SgprBinding::Constant { field: 0, dword: 0 }),
+        (8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (6, SgprBinding::TableLo { field: 1, range: 1 }),
+        (7, SgprBinding::TableHi { field: 1, range: 1 }),
+    ];
+    let prog = build(&ok_words, false);
+    let plan = crate::cfg::plan(&prog).expect("structured");
+    assert_eq!(plan.ladders.len(), 1);
+    let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [1, 1, 1], 0).expect("emit");
+    dump_module("root_table_ptr32_non_dominated", &module.words);
+
+    let table_addr = 0x0000_0002_0000_0004u64;
+    for (s1, s8, expected) in [
+        (0, 0, 0xAAAA_1111u32), // B0 -> B1 -> X -> M
+        (0, 1, 0xBBBB_2222u32), // B0 -> B1 -> Y -> M
+        (1, 0, 0xBBBB_2222u32), // B0 -> Y -> M
+        (1, 1, 0xBBBB_2222u32), // B0 -> Y -> M
+    ] {
+        let mut memory = HashMap::new();
+        memory.insert(table_addr, 0xAAAA_1111);
+        memory.insert(table_addr + 4, 0xBBBB_2222);
+        let mut env = root_interp::Env {
+            push: vec![
+                s1,
+                s8,
+                table_addr as u32,
+                (table_addr >> 32) as u32,
+                0x8000,
+                0,
+            ],
+            memory,
+            ..Default::default()
+        };
+        root_interp::run(&module.words, &mut env);
+        assert_eq!(
+            env.memory.get(&0x8000).copied(),
+            Some(expected),
+            "s1={s1}, s8={s8}"
+        );
+    }
+
+    // Mixed TablePtr32 + Constant across the non-dominated merge phi at Y must be refused.
+    let mut bad_words = ok_words;
+    bad_words[4] = s_mov_sgpr(2, 1); // B1 sets s2 = s1 (Constant, not TablePtr32)
+    let bad_prog = build(&bad_words, false);
+    assert_eq!(
+        root_refusal(&bad_prog, &no_io(), &root, &bindings),
+        "table pointer read as data"
+    );
+}
+
+#[test]
+fn root_block_overflow_is_refused_without_wrapping() {
+    assert_eq!(
+        RootBlock::layout(&[RootShape::Constants(1 << 30)], false).unwrap_err(),
+        ShaderError::Unsupported {
+            offset: 0,
+            what: "root block size",
+        }
+    );
+    assert_eq!(
+        RootBlock::layout(&[RootShape::Constants((1 << 30) - 1)], true).unwrap_err(),
+        ShaderError::Unsupported {
+            offset: 0,
+            what: "root block size",
+        }
+    );
+    let max_ok =
+        RootBlock::layout(&[RootShape::Constants((1 << 30) - 1)], false).expect("max dwords");
+    assert_eq!(max_ok.dwords, (1 << 30) - 1);
+
+    let end = build(&[0xBF81_0000], false);
+    for bad in [
+        RootBlock {
+            fields: vec![RootField::Descriptor { at: 1 << 30 }],
+            sampler_table: None,
+            dwords: (1 << 30) + 4,
+        },
+        RootBlock {
+            fields: vec![RootField::Constants {
+                at: 1 << 30,
+                count: 4,
+            }],
+            sampler_table: None,
+            dwords: (1 << 30) + 4,
+        },
+        RootBlock {
+            fields: vec![RootField::Table {
+                at: 1 << 30,
+                ranges: 2,
+            }],
+            sampler_table: None,
+            dwords: (1 << 30) + 4,
+        },
+        RootBlock {
+            fields: Vec::new(),
+            sampler_table: Some(1 << 30),
+            dwords: (1 << 30) + 2,
+        },
+    ] {
+        let _ = bad.members();
+        assert_eq!(
+            emit_compute_root(&end, &no_io(), &bad, &[], [1, 1, 1], 0).unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 0,
+                what: "root block size",
+            }
+        );
+    }
+}
+
+#[test]
+fn emit_compute_root_loop_carried_table_ptr32_via_s_mov() {
+    // s4 = s0 ; s5 = 0 ; s9 = 0 ;
+    // do { s8 = s4 ; s[10:11] = s_load_dwordx2 s[8:9], 0 ; s12 = s4 ; s5 += 1 ; s4 = s12 } while (s5 != 2) ;
+    // global_store s[10:11] via s[6:7]
+    let words = [
+        s_mov_sgpr(4, 0),            // 0: s4 = s0 (TablePtr32)
+        s_mov_const(5, 0x80),        // 4: s5 = 0
+        s_mov_const(9, 0x80),        // 8: s9 = 0 (const high word)
+        s_mov_sgpr(8, 4),            // 12: loop header: s8 = s4 (phi)
+        s_load(1, 10, 8, 0)[0],      // 16: s_load_dwordx2 s[10:11], s[8:9], 0
+        s_load(1, 10, 8, 0)[1],      // 20
+        s_mov_sgpr(12, 4),           // 24: copy s4 -> s12
+        0x8005_8105,                 // 28: s_add_u32 s5, s5, 1
+        s_mov_sgpr(4, 12),           // 32: copy s12 -> s4 across back edge
+        0xBF07_8205,                 // 36: s_cmp_lg_u32 s5, 2
+        0xBF85_FFF8,                 // 40: s_cbranch_scc1 -> 12
+        v_mov_sgpr(0, 10),           // 44: v0 = s10
+        v_mov_sgpr(1, 11),           // 48: v1 = s11
+        v_mov_const(2, 0x80),        // 52: v2 = 0
+        global_store(2, 0, 6, 0)[0], // 56
+        global_store(2, 0, 6, 0)[1], // 60
+        global_store(2, 1, 6, 4)[0], // 64
+        global_store(2, 1, 6, 4)[1], // 68
+        0xBF81_0000,                 // 72: s_endpgm
+    ];
+    let root = RootBlock::layout(&[RootShape::Table(2)], false).unwrap();
+    let bindings = [
+        (0, SgprBinding::TablePtr32 { field: 0, range: 0 }),
+        (6, SgprBinding::TableLo { field: 0, range: 1 }),
+        (7, SgprBinding::TableHi { field: 0, range: 1 }),
+    ];
+    let prog = build(&words, false);
+    let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [1, 1, 1], 0).expect("emit");
+    dump_module("root_table_ptr32_loop_s_mov", &module.words);
+
+    let table_addr = 0x0000_0003_0000_1000u64;
+    let mut memory = HashMap::new();
+    memory.insert(table_addr, 0xABCD_0001);
+    memory.insert(table_addr + 4, 0xABCD_0002);
+    let mut env = root_interp::Env {
+        push: vec![table_addr as u32, (table_addr >> 32) as u32, 0x9000, 0],
+        memory,
+        ..Default::default()
+    };
+    root_interp::run(&module.words, &mut env);
+    assert_eq!(env.memory[&0x9000], 0xABCD_0001);
+    assert_eq!(env.memory[&0x9004], 0xABCD_0002);
+}
+
+#[test]
+fn emit_compute_root_entry_preheader_undef_table_ptr32_is_refused() {
+    // Construct an entry-header loop (plan.entry_preheader == true) where s4
+    // has NO program input (so its entry edge supplies OpUndef) while the
+    // back edge feeds a TablePtr32 copy from s0. The optimistic lattice must
+    // leave s4 at Bottom and refuse it rather than promoting OpUndef.
+    let words = [
+        s_mov_sgpr(4, 0),            // 0: s4 = s0 (stripped entry pre-block)
+        s_mov_sgpr(8, 4),            // 4: loop header: s8 = s4 (phi)
+        s_mov_const(9, 0x80),        // 8: s9 = 0
+        s_load(1, 10, 8, 0)[0],      // 12: s_load_dwordx2 s[10:11], s[8:9], 0
+        s_load(1, 10, 8, 0)[1],      // 16
+        0x8005_8105,                 // 20: s_add_u32 s5, s5, 1
+        0xBF07_8205,                 // 24: s_cmp_lg_u32 s5, 2
+        0xBF85_0005,                 // 28: s_cbranch_scc1 -> 52
+        v_mov_sgpr(0, 10),           // 32: exit: v0 = s10
+        v_mov_const(2, 0x80),        // 36: v2 = 0
+        global_store(2, 0, 6, 0)[0], // 40
+        global_store(2, 0, 6, 0)[1], // 44
+        0xBF81_0000,                 // 48: s_endpgm
+        s_mov_sgpr(4, 0),            // 52: latch: s4 = s0 (TablePtr32)
+        0xBF82_FFF2,                 // 56: s_branch -> 4
+    ];
+    let mut program = build(&words, false);
+    let mut header = program.blocks.remove(
+        program
+            .blocks
+            .iter()
+            .position(|b| b.offset == 4)
+            .expect("header"),
+    );
+    let mut exit = program.blocks.remove(
+        program
+            .blocks
+            .iter()
+            .position(|b| b.offset == 32)
+            .expect("exit"),
+    );
+    let mut latch = program.blocks.remove(
+        program
+            .blocks
+            .iter()
+            .position(|b| b.offset == 52)
+            .expect("latch"),
+    );
+    let s4_back = latch.insts[0].writes[0].1;
+    let s5_add = header
+        .insts
+        .iter()
+        .find(|inst| inst.name() == "s_add_u32")
+        .expect("s_add_u32")
+        .writes[0]
+        .1;
+    for phi in &mut header.phis {
+        match phi.reg {
+            Reg::S(4) => phi.args = vec![s4_back],
+            Reg::S(5) => phi.args = vec![s5_add],
+            other => panic!("unexpected header phi {other:?}"),
+        }
+    }
+    header.exit = Exit::Branch {
+        taken: 2,
+        not_taken: 1,
+    };
+    header.preds = vec![2];
+    exit.preds = vec![0];
+    latch.exit = Exit::Jump(0);
+    latch.preds = vec![0];
+    program.blocks = vec![header, exit, latch];
+    program.inputs.retain(|(reg, _)| *reg != Reg::S(4));
+
+    let root = RootBlock::layout(&[RootShape::Constants(1), RootShape::Table(2)], false).unwrap();
+    let bindings = [
+        (0, SgprBinding::TablePtr32 { field: 1, range: 0 }),
+        (5, SgprBinding::Constant { field: 0, dword: 0 }),
+        (6, SgprBinding::TableLo { field: 1, range: 1 }),
+        (7, SgprBinding::TableHi { field: 1, range: 1 }),
+    ];
+    assert_eq!(
+        root_refusal(&program, &no_io(), &root, &bindings),
+        "table pointer read as data"
+    );
+}
+
+/// `bin/texstore.rs`'s `GFX10_ROOT_PROGRAM`, duplicated here so the unit suite
+/// validates its emitted SPIR-V with `spirv-val` and executes it against
+/// RFC 0008 push-constant members and `TablePtr32` descriptor loads. Change
+/// both together.
+const TEXSTORE_GFX10_ROOT_WORDS: [u32; 58] = [
+    0xBE8A_0303,
+    0xBE8B_0380,
+    0xF40C_0405,
+    0xFA00_0000,
+    0xBE8C_0304,
+    0xBE8D_0381,
+    0xF40C_0606,
+    0xFA00_0000,
+    0xF40C_0806,
+    0xFA00_0020,
+    0xBE8E_0305,
+    0xBE8F_0380,
+    0xF408_0A07,
+    0xFA00_0000,
+    0xF428_0B14,
+    0xFA00_0000,
+    0x7E06_0206,
+    0x3406_0681,
+    0x3806_0103,
+    0x7E08_0207,
+    0x3408_0881,
+    0x3808_0304,
+    0x7E0A_0208,
+    0x340A_0A81,
+    0x380A_0505,
+    0x340C_0890,
+    0x380C_0706,
+    0x7E0E_0305,
+    0xF000_1F08,
+    0x4004_0806,
+    0x7D84_0A80,
+    0xBEB0_246A,
+    0x4A18_0903,
+    0x7D88_1886,
+    0xBEB2_246A,
+    0xF020_1F08,
+    0x0006_0803,
+    0xBEFE_0430,
+    0x7DA8_0A83,
+    0x4A18_0903,
+    0x4A18_0B0C,
+    0x7DA8_1888,
+    0x7E1C_0D03,
+    0x101C_1C01,
+    0x061C_1C02,
+    0x7E1E_0D04,
+    0x101E_1E2D,
+    0x061E_1E2E,
+    0x7E20_0D05,
+    0x1020_202C,
+    0x0620_2002,
+    0x7E22_0D05,
+    0x1022_2201,
+    0x0622_230B,
+    0x0622_222F,
+    0xF020_1F10,
+    0x4008_0E06,
+    0xBF81_0000,
+];
+
+#[test]
+fn texstore_gfx10_root_program_emits_and_runs() {
+    let program = build(&TEXSTORE_GFX10_ROOT_WORDS, false);
+    let io = Io {
+        inputs: vec![
+            (input_reg(&program, Reg::S(6)), crate::io::Input::GroupId(0)),
+            (input_reg(&program, Reg::S(7)), crate::io::Input::GroupId(1)),
+            (input_reg(&program, Reg::S(8)), crate::io::Input::GroupId(2)),
+            (
+                input_reg(&program, Reg::V(0)),
+                crate::io::Input::ThreadIdInGroup(0),
+            ),
+            (
+                input_reg(&program, Reg::V(1)),
+                crate::io::Input::ThreadIdInGroup(1),
+            ),
+            (
+                input_reg(&program, Reg::V(2)),
+                crate::io::Input::ThreadIdInGroup(2),
+            ),
+        ],
+        ..no_io()
+    };
+    let root = RootBlock::layout(&[RootShape::Constants(3), RootShape::Table(3)], true).unwrap();
+    assert_eq!(
+        root.members(),
+        vec![
+            (0, RootMember::U32),
+            (4, RootMember::U32),
+            (8, RootMember::U32),
+            (16, RootMember::UVec2),
+            (24, RootMember::UVec2),
+            (32, RootMember::UVec2),
+            (40, RootMember::UVec2),
+        ]
+    );
+    let bindings = [
+        (0, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3, SgprBinding::TablePtr32 { field: 1, range: 0 }),
+        (4, SgprBinding::TablePtr32 { field: 1, range: 1 }),
+        (5, SgprBinding::TablePtr32 { field: 1, range: 2 }),
+    ];
+    let module = emit_compute_root(&program, &io, &root, &bindings, [2, 2, 2], 0).expect("emit");
+    dump_module("texstore_root_program", &module.words);
+
+    let srv_table = 0x0000_0001_0000_1000u64;
+    let uav_table = 0x0000_0002_0000_2000u64;
+    let cbv_table = 0x0000_0003_0000_3000u64;
+    let cbv_data = 0x0000_0004_0000_4000u64;
+    let mut memory = HashMap::new();
+    // SRV slot 1 (4x4 2D texture)
+    memory.insert(srv_table, 1);
+    memory.insert(srv_table + 4, 3 << 30);
+    memory.insert(srv_table + 8, 3 << 14);
+    // UAV slot 2 (2D) at offset 0 and UAV slot 3 (3D) at offset 32
+    memory.insert(uav_table, 2);
+    memory.insert(uav_table + 32, 3);
+    // CBV V# at cbv_table -> 16-byte buffer at cbv_data
+    memory.insert(cbv_table, cbv_data as u32);
+    memory.insert(cbv_table + 4, (cbv_data >> 32) as u32);
+    memory.insert(cbv_table + 8, 16);
+    memory.insert(cbv_table + 12, 0);
+    // CBV floats: [0.5, 0.25, 0.125, 0.0]
+    memory.insert(cbv_data, 0.5f32.to_bits());
+    memory.insert(cbv_data + 4, 0.25f32.to_bits());
+    memory.insert(cbv_data + 8, 0.125f32.to_bits());
+    memory.insert(cbv_data + 12, 0.0f32.to_bits());
+
+    let texels_2d = vec![[11u32, 22, 33, 44]; 16];
+    let mut env = root_interp::Env {
+        push: vec![
+            0,
+            0.25f32.to_bits(),
+            0.125f32.to_bits(),
+            0,
+            srv_table as u32,
+            (srv_table >> 32) as u32,
+            uav_table as u32,
+            (uav_table >> 32) as u32,
+            cbv_table as u32,
+            (cbv_table >> 32) as u32,
+            0x5000,
+            0,
+        ],
+        group_id: [1, 0, 0],
+        local_id: [1, 0, 0],
+        memory,
+        sampled_2d: HashMap::from([(1, (4, 4, texels_2d))]),
+        ..Default::default()
+    };
+    root_interp::run(&module.words, &mut env);
+    // Thread (x=3, y=0, z=0) satisfies x + y < 6 (2D write) and x + y + z < 8 (3D write).
+    assert_eq!(env.writes_2d, vec![(2, 3, 0, [11, 22, 33, 44])]);
+    assert_eq!(
+        env.writes_3d,
+        vec![(
+            3,
+            3,
+            0,
+            0,
+            [
+                (3.0f32 * 0.25 + 0.125).to_bits(),
+                0.125f32.to_bits(),
+                0.125f32.to_bits(),
+                44,
+            ],
+        )]
+    );
+}
+
+/// `bin/texstore.rs`'s `GFX10_MIXED_HEAP_PROGRAM`, duplicated here so the unit
+/// suite validates its emitted SPIR-V with `spirv-val` and executes it against
+/// a single mixed-view `ShaderResourceView` heap (`Texture`, `StorageTexture`,
+/// and `Buffer`) via `TablePtr32`. Change both together.
+const TEXSTORE_GFX10_MIXED_HEAP_WORDS: [u32; 44] = [
+    0xBE8A_0300,
+    0xBE8B_0380,
+    0xF40C_0405,
+    0xFA00_0000,
+    0xF40C_0605,
+    0xFA00_0020,
+    0xF408_0805,
+    0xFA00_0040,
+    0xF428_0910,
+    0xFA00_0000,
+    0x7E06_0201,
+    0x3406_0681,
+    0x3806_0103,
+    0x7E08_0202,
+    0x3408_0881,
+    0x3808_0304,
+    0x7E0A_0203,
+    0x340A_0A81,
+    0x380A_0505,
+    0x340C_0890,
+    0x380C_0706,
+    0x7E0E_0305,
+    0xF000_1F08,
+    0x4004_0806,
+    0x7DA8_0A83,
+    0x4A18_0903,
+    0x4A18_0B0C,
+    0x7DA8_1888,
+    0x7E1C_0D03,
+    0x101C_1C25,
+    0x061C_1C26,
+    0x7E1E_0D04,
+    0x101E_1E25,
+    0x061E_1E26,
+    0x7E20_0D05,
+    0x1020_2024,
+    0x0620_2026,
+    0x7E22_0D05,
+    0x1022_2225,
+    0x0622_230B,
+    0x0622_2227,
+    0xF020_1F10,
+    0x4006_0E06,
+    0xBF81_0000,
+];
+
+#[test]
+fn texstore_gfx10_mixed_heap_program_emits_and_runs() {
+    let program = build(&TEXSTORE_GFX10_MIXED_HEAP_WORDS, false);
+    let io = Io {
+        inputs: vec![
+            (input_reg(&program, Reg::S(1)), crate::io::Input::GroupId(0)),
+            (input_reg(&program, Reg::S(2)), crate::io::Input::GroupId(1)),
+            (input_reg(&program, Reg::S(3)), crate::io::Input::GroupId(2)),
+            (
+                input_reg(&program, Reg::V(0)),
+                crate::io::Input::ThreadIdInGroup(0),
+            ),
+            (
+                input_reg(&program, Reg::V(1)),
+                crate::io::Input::ThreadIdInGroup(1),
+            ),
+            (
+                input_reg(&program, Reg::V(2)),
+                crate::io::Input::ThreadIdInGroup(2),
+            ),
+        ],
+        ..no_io()
+    };
+    let root = RootBlock::layout(&[RootShape::Table(1)], false).unwrap();
+    assert_eq!(root.members(), vec![(0, RootMember::UVec2)]);
+    let bindings = [(0, SgprBinding::TablePtr32 { field: 0, range: 0 })];
+    let module = emit_compute_root(&program, &io, &root, &bindings, [2, 2, 2], 0).expect("emit");
+    dump_module("texstore_mixed_heap_program", &module.words);
+
+    let mixed_table = 0x0000_0001_0000_1000u64;
+    let cbv_data = 0x0000_0004_0000_4000u64;
+    let mut memory = HashMap::new();
+    // Slot 0 (+0): SRV slot 1 (4x4 2D texture)
+    memory.insert(mixed_table, 1);
+    memory.insert(mixed_table + 4, 3 << 30);
+    memory.insert(mixed_table + 8, 3 << 14);
+    // Slot 1 (+32): StorageTexture slot 3 (3D texture)
+    memory.insert(mixed_table + 32, 3);
+    // Slot 2 (+64): CBV V# -> 16-byte buffer at cbv_data
+    memory.insert(mixed_table + 64, cbv_data as u32);
+    memory.insert(mixed_table + 68, (cbv_data >> 32) as u32);
+    memory.insert(mixed_table + 72, 16);
+    memory.insert(mixed_table + 76, 0);
+    // CBV floats: [0.5, 0.25, 0.125, 0.0]
+    memory.insert(cbv_data, 0.5f32.to_bits());
+    memory.insert(cbv_data + 4, 0.25f32.to_bits());
+    memory.insert(cbv_data + 8, 0.125f32.to_bits());
+    memory.insert(cbv_data + 12, 0.0f32.to_bits());
+
+    let texels_2d = vec![[11u32, 22, 33, 44]; 16];
+    let mut env = root_interp::Env {
+        push: vec![mixed_table as u32, (mixed_table >> 32) as u32],
+        group_id: [1, 0, 0],
+        local_id: [1, 0, 0],
+        memory,
+        sampled_2d: HashMap::from([(1, (4, 4, texels_2d))]),
+        ..Default::default()
+    };
+    root_interp::run(&module.words, &mut env);
+    assert!(env.writes_2d.is_empty());
+    assert_eq!(
+        env.writes_3d,
+        vec![(
+            3,
+            3,
+            0,
+            0,
+            [
+                (3.0f32 * 0.25 + 0.125).to_bits(),
+                0.125f32.to_bits(),
+                0.125f32.to_bits(),
+                44,
+            ],
+        )]
+    );
+}
+
+/// `bin/texsample.rs`'s `SAMPLED_3D_ROOT_PROGRAM`, duplicated here so the unit
+/// suite validates its emitted SPIR-V with `spirv-val` and executes it against
+/// a mixed 2D + 3D `ShaderResourceView` heap (`TablePtr32`), a static sampler
+/// (`SamplerTablePtr32`), and a root UAV descriptor (`Descriptor`). Change both
+/// together.
+const TEXSAMPLE_3D_ROOT_WORDS: [u32; 24] = [
+    0xBE86_0304,
+    0xBE87_0380,
+    0xF40C_0203,
+    0xFA00_0000,
+    0xF40C_0403,
+    0xFA00_0020,
+    0xF408_0603,
+    0xFA00_0040,
+    0xBEA0_0305,
+    0xBEA1_0380,
+    0xF408_0710,
+    0xFA00_0000,
+    0xE038_2000,
+    0x7D06_0400,
+    0xF080_0F08,
+    0x00E2_0804,
+    0xF080_0F10,
+    0x00E4_0C04,
+    0x3402_0085,
+    0xE078_1000,
+    0x7D00_0801,
+    0xE078_1010,
+    0x7D00_0C01,
+    0xBF81_0000,
+];
+
+#[test]
+fn texsample_3d_root_program_emits_and_runs() {
+    let program = build(&TEXSAMPLE_3D_ROOT_WORDS, false);
+    let io = Io {
+        inputs: vec![(
+            input_reg(&program, Reg::V(0)),
+            crate::io::Input::ThreadIdInGroup(0),
+        )],
+        ..no_io()
+    };
+    let root = RootBlock::layout(&[RootShape::Descriptor, RootShape::Table(1)], true).unwrap();
+    let bindings = [
+        (0, SgprBinding::Descriptor { field: 0, dword: 0 }),
+        (1, SgprBinding::Descriptor { field: 0, dword: 1 }),
+        (2, SgprBinding::Descriptor { field: 0, dword: 2 }),
+        (3, SgprBinding::Descriptor { field: 0, dword: 3 }),
+        (4, SgprBinding::TablePtr32 { field: 1, range: 0 }),
+        (5, SgprBinding::SamplerTablePtr32),
+    ];
+    let module = emit_compute_root(&program, &io, &root, &bindings, [8, 1, 1], 0).expect("emit");
+    assert_eq!(module.texture, Some(TextureReflection::image_and_sampler()));
+    dump_module("texsample_3d_root_program", &module.words);
+
+    let srv_table = 0x0000_0001_0000_1000u64;
+    let sampler_table = 0x0000_0002_0000_2000u64;
+    let coord_data = 0x0000_0003_0000_3000u64;
+    let out_base = 0x0000_0004_0000_4000u64;
+    let mut memory = HashMap::new();
+    // SRV slot 0 (+0): 2D T# image slot 2
+    memory.insert(srv_table, 2);
+    // SRV slot 1 (+32): 3D T# image slot 5
+    memory.insert(srv_table + 32, 5);
+    // SRV slot 2 (+64): structured coord V# (stride=16, 4 records)
+    memory.insert(srv_table + 64, coord_data as u32);
+    memory.insert(
+        srv_table + 68,
+        ((coord_data >> 32) as u32) | (16 << 16),
+    );
+    memory.insert(srv_table + 72, 4);
+    memory.insert(srv_table + 76, 0);
+    // Static sampler S# slot 1
+    memory.insert(sampler_table, 1);
+
+    let coords = [
+        (0u32, 0u32, 0.125f32),
+        (1, 1, 0.375),
+        (2, 2, 0.625),
+        (3, 3, 0.875),
+    ];
+    for (tid, &(x, y, w)) in coords.iter().enumerate() {
+        let addr = coord_data + (tid as u64) * 16;
+        memory.insert(addr, ((x as f32 + 0.5) / 4.0).to_bits());
+        memory.insert(addr + 4, ((y as f32 + 0.5) / 4.0).to_bits());
+        memory.insert(addr + 8, w.to_bits());
+        memory.insert(addr + 12, 0);
+    }
+
+    let mut texels_2d = Vec::with_capacity(16);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            texels_2d.push([
+                (x as f32 * 0.25).to_bits(),
+                (y as f32 * 0.25).to_bits(),
+                0.5f32.to_bits(),
+                1.0f32.to_bits(),
+            ]);
+        }
+    }
+    let mut texels_3d = Vec::with_capacity(64);
+    for z in 0..4u32 {
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                texels_3d.push([
+                    (z as f32 * 0.25).to_bits(),
+                    (x as f32 * 0.25).to_bits(),
+                    (y as f32 * 0.25).to_bits(),
+                    1.0f32.to_bits(),
+                ]);
+            }
+        }
+    }
+
+    for (tid, &(x, y, _)) in coords.iter().enumerate() {
+        let mut env = root_interp::Env {
+            push: vec![
+                out_base as u32,
+                (out_base >> 32) as u32,
+                256,
+                0,
+                srv_table as u32,
+                (srv_table >> 32) as u32,
+                sampler_table as u32,
+                (sampler_table >> 32) as u32,
+            ],
+            local_id: [tid as u32, 0, 0],
+            memory: memory.clone(),
+            sampled_2d: HashMap::from([(2, (4, 4, texels_2d.clone()))]),
+            sampled_3d: HashMap::from([(5, (4, 4, 4, texels_3d.clone()))]),
+            ..Default::default()
+        };
+        root_interp::run(&module.words, &mut env);
+        let out = out_base + (tid as u64) * 32;
+        let want_2d = texels_2d[(y * 4 + x) as usize];
+        let want_3d = texels_3d[((tid as u32 * 4 + y) * 4 + x) as usize];
+        assert_eq!(
+            [
+                env.memory[&out],
+                env.memory[&(out + 4)],
+                env.memory[&(out + 8)],
+                env.memory[&(out + 12)],
+            ],
+            want_2d,
+            "tid={tid} 2D"
+        );
+        assert_eq!(
+            [
+                env.memory[&(out + 16)],
+                env.memory[&(out + 20)],
+                env.memory[&(out + 24)],
+                env.memory[&(out + 28)],
+            ],
+            want_3d,
+            "tid={tid} 3D"
+        );
+    }
+}

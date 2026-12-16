@@ -1,0 +1,1538 @@
+use super::wave::DppBase;
+use super::*;
+
+pub(super) struct PreparedStage {
+    pub(super) rtz_interp_p2: std::collections::HashSet<(usize, usize)>,
+    pub(super) bvh_mode: BvhMode,
+    pub(super) helper_lane_policy: HelperLanePolicy,
+    pub(super) stage: Stage,
+    pub(super) uses_lds: bool,
+    pub(super) uses_addtid: bool,
+    pub(super) uses_ds_shuffle: bool,
+    pub(super) uses_permlane: bool,
+    pub(super) uses_writelane: bool,
+    pub(super) uses_shuffle: bool,
+    pub(super) uses_dpp_shuffle: bool,
+    pub(super) dpp_ballot: bool,
+    pub(super) dpp_quad: bool,
+    pub(super) uses_wave_reduction: bool,
+    pub(super) wave_reduce: crate::spirv::wave_reduce::WaveReductionPlan,
+    pub(super) lds_dwords: u32,
+    pub(super) plan: crate::cfg::Plan,
+    pub(super) uses_exec: bool,
+    pub(super) split_wave64_exec: bool,
+    pub(super) efem_entry_exec: bool,
+    pub(super) uses_quad_any: bool,
+    pub(super) uses_quad_readfirstlane: bool,
+    pub(super) keeps_old: bool,
+    pub(super) int_mask: IntegerMaskUse,
+    pub(super) wqm: WqmState,
+    pub(super) mask_high: std::collections::HashSet<Value>,
+    pub(super) live: std::collections::HashSet<Value>,
+    pub(super) half_live: crate::spirv::half_live::HalfLive,
+    pub(super) graphics: GraphicsPlan,
+    pub(super) is_mesh: bool,
+    pub(super) mesh_wave_state: bool,
+    pub(super) wave_decision: bool,
+    pub(super) mesh_plan: Option<MeshPlan>,
+    pub(super) uses_runtime_format: bool,
+    pub(super) packed_float: bool,
+    pub(super) lane_varying: std::collections::HashSet<Value>,
+    pub(super) u32_bits: Vec<u32>,
+    pub(super) f32_bits: Vec<u32>,
+    pub(super) u64_bits: Vec<u64>,
+    pub(super) thread_ids: Vec<(Value, u8)>,
+    pub(super) group_ids: Vec<(Value, u8)>,
+    pub(super) sgprs: Vec<(u8, Value, PushSource)>,
+    pub(super) static_sampler_groups: BTreeMap<u8, (usize, u32)>,
+    pub(super) static_sampler_sites: BTreeMap<(usize, usize), (usize, u32)>,
+    pub(super) push_members: Vec<(u32, RootMember)>,
+    pub(super) root_ptrs: HashMap<Value, PtrClass>,
+    pub(super) pc_rel: crate::spirv::pc_rel::PcRelPlan,
+    pub(super) const_u32: HashMap<Value, u32>,
+    pub(super) uses_runtime_add_tid: bool,
+    pub(super) uses_lane_id: bool,
+    pub(super) scratch_dwords: u32,
+    pub(super) unlaunched_masks: UnlaunchedMaskState,
+    pub(super) dpp_exists: bool,
+    pub(super) helper_faithful: HelperFaithful,
+    pub(super) fragment_exec_classes: Option<FragmentExecClasses>,
+    pub(super) needs_helper_inv: bool,
+    pub(super) uses_f64: bool,
+    pub(super) f64_bits: Vec<u64>,
+    pub(super) movrel_vgprs: Option<u32>,
+    pub(super) movrel_regs: [bool; 256],
+    pub(super) values: std::collections::HashSet<Value>,
+    pub(super) types: HashMap<Value, Ty>,
+}
+
+pub(super) fn prepare_stage(
+    program: &Program,
+    io: &Io,
+    root_mode: RootMode<'_>,
+    config: StageConfig,
+    widths: &ParamWidths,
+    options: EmitOptions,
+) -> Result<PreparedStage, ShaderError> {
+    if program.blocks.is_empty() {
+        return Err(ShaderError::Malformed("program has no blocks"));
+    }
+    // #371: `s_setreg` forms are exact no-ops or precise refusals, and the
+    // MODE `FP_ROUND[3:2]` writes are tracked against the caller's initial
+    // double/half round mode (RNE unless overridden). Checked before any
+    // planning, so a refused program never starts a module.
+    let rtz_interp_p2 = crate::spirv::setreg::check_setreg(program, options.initial_half_round())?;
+    let stage = config.stage();
+    let is_graphics = matches!(stage, Stage::Vertex | Stage::Fragment);
+    if stage != Stage::Compute && stage != Stage::Mesh {
+        if let Some(inst) = program
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .find(|inst| {
+                (is_lds(inst.name()) || inst.name().starts_with("ds_"))
+                    && !is_ds_wave_shuffle(inst.name())
+            })
+        {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: "lds in non-compute stage",
+            });
+        }
+        if let Some(inst) = program
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .find(|inst| inst.name() == "s_barrier")
+        {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: "barrier in non-compute stage",
+            });
+        }
+    }
+    // RFC 0007 section 5.2: the Workgroup array is the program's allocation,
+    // rounded up to a dword. A `ds_*` load/store without one is refused rather
+    // than given a guessed size; a defect above the console's cap is refused
+    // even when unused.
+    // The mesh stage takes the same lowering (RFC 0014 S8d); the vertex and
+    // fragment stages refuse above.
+    let has_lds = matches!(stage, Stage::Compute | Stage::Mesh);
+    let uses_lds = has_lds && program_uses_lds(program);
+    let uses_addtid = has_lds && program_uses_lds_addtid(program);
+    // S7d: one `s_barrier` is one `OpControlBarrier`; it needs scope Workgroup
+    // and `AcquireRelease | WorkgroupMemory` (RFC 0007 section 5.6). It is not
+    // an LDS access, so a barrier-only module declares no array.
+    let uses_barrier = has_lds && program_uses_barrier(program);
+    // RFC 0007 section 6: a DPP needs `SubgroupLocalInvocationId`, the exact
+    // wave width and, for `fi = 0`, one ballot. `fi = 1` reads a source lane
+    // whether or not EXEC enables it, which is exact for every lane the
+    // subgroup holds; a lane it does not hold (a partial wave) is decided
+    // below, once the unlaunched-lane analysis has run.
+    let uses_ds_quad_swizzle = stage == Stage::Fragment
+        && program
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .any(|inst| ds_swizzle_quad_perm(inst).is_some());
+    let uses_ds_shuffle = program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .any(|inst| {
+            is_ds_wave_shuffle(inst.name())
+                && !(stage == Stage::Fragment && ds_swizzle_quad_perm(inst).is_some())
+        });
+    let uses_permlane_raw = program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .any(|inst| is_permlane(inst.name()));
+    let uses_lds_atomic = has_lds
+        && program.blocks.iter().any(|block| {
+            block.insts.iter().any(|inst| {
+                lds_access(inst.name()).is_some_and(|access| {
+                    access.atomic().is_some()
+                        || (access.store && matches!(access.kind, LdsKind::Subword(_)))
+                })
+            })
+        });
+    let lds_bytes = config.lds_bytes();
+    let lds_offset = program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .find(|inst| is_lds(inst.name()))
+        .map_or(0, |inst| inst.machine.offset);
+    if lds_bytes > LDS_MAX_BYTES {
+        return Err(ShaderError::Unsupported {
+            offset: lds_offset,
+            what: "lds size",
+        });
+    }
+    if uses_lds && lds_bytes == 0 {
+        return Err(ShaderError::Unsupported {
+            offset: lds_offset,
+            what: "lds size",
+        });
+    }
+    let lds_dwords = lds_bytes.div_ceil(4);
+    let plan = crate::cfg::plan(program)?;
+    let uses_exec = program_uses_exec(program);
+    let split_wave64_exec = stage != Stage::Fragment && has_split_wave64_exec(program);
+    let keeps_old = program_keeps_old(program);
+    // Integer pairs used as wave masks (#379): the per-lane bit extraction
+    // reads the lane id, and a mask materialised as packed bits ballots.
+    // A graphics pipeline never applies a required subgroup size, so a
+    // lane read or ballot there would silently take the device's width
+    // instead of the wave's: refused by name at the conversion point
+    // (`body` / the phi edge casts), in program order, so an earlier
+    // refusal in the same program keeps its own name (#379 review).
+    let mask_high = mask_high_values(program, is_graphics);
+    let types = value_types(
+        program,
+        &std::collections::HashSet::new(),
+        is_graphics,
+        &mask_high,
+    );
+    let int_mask = integer_mask_use(program, is_graphics);
+    let wqm = analyze_wqm_with(
+        program,
+        stage,
+        plan.entry_preheader,
+        config.local_size(),
+        &mask_high,
+        &types,
+    )?;
+    let (all_active, hi_all_active) =
+        augment_all_active(program, &wqm.all_active, &mask_high, plan.entry_preheader);
+    let raw_static_sites: std::collections::HashSet<(usize, usize)> = options
+        .static_sampler_sites()
+        .iter()
+        .map(|site| (site.block, site.inst))
+        .collect();
+    let mut live = live_values(program, uses_exec, keeps_old, &raw_static_sites);
+    let half_live =
+        crate::spirv::half_live::HalfLive::build(program, uses_exec, &all_active, &hi_all_active);
+    let graphics = GraphicsPlan::build(
+        program,
+        io,
+        stage,
+        &wqm,
+        &all_active,
+        &hi_all_active,
+        uses_exec,
+        plan.entry_preheader,
+        &live,
+        &half_live,
+        widths,
+        options.color_output_kinds(),
+    )?;
+    // RFC 0014 section 5.2: a mesh program with a whole-wave decision (a
+    // ballot, an EXEC or VCC branch, `v_readlane`, a `v_mbcnt` of a real
+    // mask, a DPP or LDS shuffle) is wave-state: its waves are real and it
+    // takes the compute lowering of those operations. Any other mesh program
+    // is lane-local, and its `v_mbcnt` (the all-ones mask) reads the thread
+    // index.
+    let is_mesh = stage == Stage::Mesh;
+    let has_lane_wqm = has_lane_wqm(program, &types, &mask_high);
+    let mesh_wave_state = is_mesh
+        && (program_has_wave_decision(program, true, is_graphics)
+            || program_uses_dpp(program)
+            || uses_ds_shuffle
+            || uses_permlane_raw
+            || program
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| i.name() == "v_writelane_b32"))
+            || int_mask.ballot
+            || int_mask.lane
+            || has_lane_wqm
+            || mesh::mbcnt_reads_a_mask(program));
+    // Which blocks sit in a loop body, for the mesh barrier placement check
+    // (RFC 0014 section 5.9): `plan.loops` is empty outside a mesh program's
+    // own build, and the vector is consumed only there. `Loop::body` is
+    // indexed by block (its header included).
+    let mut in_loop_body = vec![false; program.blocks.len()];
+    for lp in &plan.loops {
+        for (block, &inside) in lp.body.iter().enumerate() {
+            if inside && block < in_loop_body.len() {
+                in_loop_body[block] = true;
+            }
+        }
+    }
+    let mesh_plan = if let StageConfig::Mesh(shape) = config {
+        Some(MeshPlan::build(
+            program,
+            io,
+            shape,
+            plan.entry_preheader,
+            widths,
+            mesh_wave_state,
+            &in_loop_body,
+        )?)
+    } else {
+        None
+    };
+    // #351: in the graphics stages a program-input VGPR the stage does not
+    // define has no value this translator can name — but only the VGPRs the
+    // hardware initializes at wave start carry a hardware value to lose.
+    // The caller supplies that count (`ParamWidths::with_hardware_vgprs`,
+    // from the stage's input-enable metadata); with no count the gate is
+    // inert and every register keeps the pre-#351 `OpUndef` behaviour, and
+    // registers at or past the count are undefined on the console too, so
+    // `OpUndef` is faithful there as well. Within the count, an undeclared
+    // input (a pixel position or barycentric-adjacent input, a vertex/
+    // instance id, a mesh group) used to be emitted as `OpUndef` by the
+    // keeps-old block below, silently reading an undefined value where the
+    // console reads the hardware value. Refuse the
+    // first real read instead: a named operand read, or a read of the old
+    // destination the lowering consumes (an accumulator, a kept half, an
+    // SDWA preserve; `reads_old_destination`), not the implicit
+    // old-destination read of a full overwrite. Values a phi carries from
+    // such an input are tainted the same way, and so is a value written over
+    // it where the old value can flow into the result
+    // (`old_value_flows`: a kept half or preserve, a write under EXEC not
+    // known all-active, a DPP destination mask — the shared keep-old
+    // predicate of the barycentric guard), so a read of any of those is the
+    // first reading instruction. Declared barycentrics are exempt here:
+    // their own lowering (the interpolation, or the raw-read refusal in
+    // `GraphicsPlan::build`) already governs them. Compute is not gated: its
+    // entry VGPRs other than the declared thread ids are genuinely
+    // undefined (`io.rs`), so `OpUndef` is faithful there; an undeclared
+    // thread-id VGPR in compute is out of scope (a follow-up).
+    {
+        let mut defined = graphics.defined_vgprs.clone();
+        defined.extend(graphics.barycentrics.keys().copied());
+        for (value, input) in &io.inputs {
+            if matches!(
+                input,
+                crate::io::Input::ThreadIdInGroup(_)
+                    | crate::io::Input::GroupId(_)
+                    | crate::io::Input::GroupInfo
+            ) {
+                defined.insert(*value);
+            }
+        }
+        let undefined: std::collections::HashSet<Value> = match widths.hardware_vgprs() {
+            Some(n) => program
+                .inputs
+                .iter()
+                .filter_map(|(reg, value)| match reg {
+                    Reg::V(idx) if u32::from(*idx) < n && !defined.contains(value) => Some(*value),
+                    _ => None,
+                })
+                .collect(),
+            None => std::collections::HashSet::new(),
+        };
+        if stage != Stage::Compute && !undefined.is_empty() {
+            let mut tainted: std::collections::HashSet<Value> = std::collections::HashSet::new();
+            while {
+                let mut changed = false;
+                for (bi, block) in program.blocks.iter().enumerate() {
+                    for phi in &block.phis {
+                        if tainted.contains(&phi.value) {
+                            continue;
+                        }
+                        let entry_tainted = plan.entry_preheader
+                            && bi == 0
+                            && program
+                                .inputs
+                                .iter()
+                                .any(|(reg, arg)| *reg == phi.reg && undefined.contains(arg));
+                        if entry_tainted
+                            || phi.args.iter().any(|a| {
+                                *a != phi.value && (undefined.contains(a) || tainted.contains(a))
+                            })
+                        {
+                            changed |= tainted.insert(phi.value);
+                        }
+                    }
+                    for inst in &block.insts {
+                        if !old_value_flows(program, inst, uses_exec, &all_active, &hi_all_active) {
+                            continue;
+                        }
+                        for &(reg, dst_val) in &inst.writes {
+                            if let Reg::V(r) = reg
+                                && !half_live.kept_half_dead_write(inst, r, dst_val)
+                                && inst.read(reg).is_some_and(|old| {
+                                    undefined.contains(&old) || tainted.contains(&old)
+                                })
+                            {
+                                changed |= tainted.insert(dst_val);
+                            }
+                        }
+                    }
+                }
+                changed
+            } {}
+            for block in &program.blocks {
+                for inst in &block.insts {
+                    let op_reads = crate::ir::operand_reads(program, inst);
+                    for &(reg, val) in &inst.reads {
+                        let Reg::V(r) = reg else { continue };
+                        if !(undefined.contains(&val) || tainted.contains(&val)) {
+                            continue;
+                        }
+                        let kept_read = reads_old_destination_reg(inst, r)
+                            && inst.writes.iter().any(|&(w, dst_val)| {
+                                w == reg && !half_live.kept_half_dead_write(inst, r, dst_val)
+                            });
+                        if op_reads.contains(&reg) || kept_read {
+                            return Err(ShaderError::Unsupported {
+                                offset: inst.machine.offset,
+                                what: "undefined input register",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `v_mbcnt` masks below the lane, and the add-tid LDS address adds
+    // `4 * SubgroupLocalInvocationId`, so both read the invocation's lane
+    // index. A mesh module reads `LocalInvocationIndex` there instead.
+    let uses_runtime_format = program_uses_runtime_format(program);
+    let packed_float = program_uses_packed_float(program);
+    let lane_varying = lane_varying_values(program, &types, &mask_high);
+    let (mut u32_bits, mut f32_bits, mut u64_bits) = literals(program, is_graphics);
+    if graphics.uses_half_export || mesh_plan.as_ref().is_some_and(MeshPlan::uses_half_export) {
+        // The exact f16 widening of a half-row export (RFC 0015 section 8).
+        u32_bits.extend(MIX_U32S);
+        f32_bits.push(MIX_SUBNORMAL_SCALE);
+    }
+    if graphics.uses_half_mov {
+        // The RNE f32 -> f16 repack constants for flat `v_interp_mov_f32` on a
+        // 16-bit channel (RFC 0015 F3).
+        let (mov_u32, mov_f32) = AluOp::F32ToF16 {
+            rtz: false,
+            pack: false,
+        }
+        .constants();
+        u32_bits.extend(mov_u32);
+        u32_bits.extend([0xFFFF, 16]);
+        f32_bits.extend(mov_f32);
+    }
+    if graphics.has_partial_multi_out_loc {
+        u32_bits.extend(0..4);
+    }
+    u32_bits.extend(graphics.pos_output_u32_consts());
+    // The index constants of a relative-move select chain over the window
+    // `base .. vgprs` (#387); a malformed base is refused in the body.
+    if program.vgprs != 0 && program.vgprs <= 256 {
+        for block in &program.blocks {
+            for inst in &block.insts {
+                let base = match (inst.name(), &inst.fields) {
+                    ("v_movrels_b32", Fields::Valu(v)) => match v.src.first() {
+                        Some(Operand::Vector { reg, .. }) => Some(u32::from(*reg)),
+                        _ => None,
+                    },
+                    ("v_movreld_b32", Fields::Valu(v)) => match &v.dst {
+                        Some(Operand::Vector { reg, .. }) => Some(u32::from(*reg)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(base) = base
+                    && base < u32::from(program.vgprs)
+                {
+                    u32_bits.extend([0, base, u32::from(program.vgprs) - base]);
+                }
+            }
+        }
+    }
+    if !plan.ladders.is_empty() {
+        let max_state = plan
+            .ladders
+            .iter()
+            .map(|ladder| ladder.steps.len() + ladder.exits.len())
+            .max()
+            .unwrap_or(0);
+        for state in 0..=max_state as u32 {
+            u32_bits.push(state);
+        }
+    }
+    if let Some(max_successors) = plan
+        .merges
+        .iter()
+        .map(|merge| merge.successors.len())
+        .filter(|&count| count > 1)
+        .max()
+    {
+        // The selector constants of a multi-exit loop's dispatch (#349):
+        // one per successor, naming it in the merge block's selector phi.
+        for state in 0..max_successors as u32 {
+            u32_bits.push(state);
+        }
+    }
+    if let Some(mesh) = &mesh_plan {
+        u32_bits.extend(mesh.literals());
+    }
+    if has_scalar_wqm(program, &types, &mask_high) {
+        u32_bits.extend([1, 2, 15, 0x1111_1111]);
+    }
+    if uses_lds {
+        // The logical shift that turns a byte address into a dword index, and
+        // the array's length (RFC 0007 section 5.3).
+        u32_bits.push(2);
+        u32_bits.push(lds_dwords);
+        for block in &program.blocks {
+            for inst in &block.insts {
+                if let Some(access) = lds_access(inst.name()) {
+                    match access.kind {
+                        LdsKind::Dwords(d) if d > 1 => {
+                            if let Some(max_idx) = lds_dwords.checked_sub(d) {
+                                u32_bits.push(max_idx);
+                            }
+                        }
+                        LdsKind::Subword(sub) => {
+                            if let Some(max_b) = (lds_dwords * 4).checked_sub(sub.bytes()) {
+                                u32_bits.push(max_b);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if uses_lds_atomic {
+        // Scope Workgroup and relaxed semantics. Vulkan forbids
+        // `Relaxed | WorkgroupMemory` on an atomic (VUID 10871), so the
+        // ordering names no storage class; the pointer is Workgroup storage
+        // and the S7d barrier supplies the acquire-release edge (RFC 0007
+        // sections 5.5 and 5.6).
+        u32_bits.push(SCOPE_WORKGROUP);
+        u32_bits.push(MEMORY_SEMANTICS_RELAXED);
+    }
+    if uses_barrier {
+        // Both scopes of the barrier are Workgroup, and its semantics are
+        // AcquireRelease|WorkgroupMemory (RFC 0007 section 5.6).
+        u32_bits.push(SCOPE_WORKGROUP);
+        u32_bits.push(MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE);
+    }
+
+    // Inputs: SGPRs carried in the push block. VGPR inputs need a vertex or
+    // thread-id convention and are not part of this slice.
+    let mut thread_ids: Vec<(Value, u8)> = Vec::new();
+    let mut group_ids: Vec<(Value, u8)> = Vec::new();
+    for (value, input) in &io.inputs {
+        match *input {
+            crate::io::Input::ThreadIdInGroup(component) => {
+                if stage != Stage::Compute {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "thread id in non-compute stage",
+                    });
+                }
+                if component >= 3 {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "thread id component",
+                    });
+                }
+                thread_ids.push((*value, component));
+            }
+            crate::io::Input::GroupId(component) => {
+                if stage != Stage::Compute {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "group id in non-compute stage",
+                    });
+                }
+                if component >= 3 {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "group id component",
+                    });
+                }
+                group_ids.push((*value, component));
+            }
+            crate::io::Input::GroupInfo => {
+                if stage != Stage::Compute {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "group info in non-compute stage",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut sgprs: Vec<(u8, Value, PushSource)> = Vec::new();
+    let mut sgpr_bindings: Vec<(Value, SgprBinding)> = Vec::new();
+    // #372: static-sampler S# groups by their first SGPR,
+    // `(sampler-table member_index, table index)`. Empty in legacy mode and
+    // for a root signature without a static-sampler binding.
+    let mut static_sampler_groups: BTreeMap<u8, (usize, u32)> = BTreeMap::new();
+    let mut static_sampler_sites: BTreeMap<(usize, usize), (usize, u32)> = BTreeMap::new();
+    let push_members: Vec<(u32, RootMember)> = match root_mode {
+        RootMode::Legacy(push_dwords) => {
+            if !options.static_sampler_sites().is_empty() {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "sampler table",
+                });
+            }
+            for &res in options.readonly_resources() {
+                if matches!(
+                    res,
+                    ReadOnlyResource::RootDescriptor { .. }
+                        | ReadOnlyResource::TableRange { .. }
+                        | ReadOnlyResource::RootPointer { .. }
+                ) {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "readonly resource",
+                    });
+                }
+            }
+            for (reg, value) in &program.inputs {
+                match reg {
+                    Reg::S(code)
+                        if u32::from(*code) < push_dwords
+                            && !group_ids.iter().any(|(id, _)| id == value) =>
+                    {
+                        sgprs.push((
+                            *code,
+                            *value,
+                            PushSource::Scalar {
+                                member_index: usize::from(*code),
+                            },
+                        ));
+                    }
+                    // Implicit reads (EXEC, VCC, ...) and a register's own value
+                    // before an instruction overwrites it are not real inputs.
+                    _ => {}
+                }
+            }
+            (0..push_dwords.max(1))
+                .map(|member| (4 * member, RootMember::U32))
+                .collect()
+        }
+        RootMode::Root(StageRoot {
+            block: root,
+            bindings,
+        }) => {
+            let resolved = root.resolve_bindings(bindings)?;
+            for &res in options.readonly_resources() {
+                let valid = match res {
+                    ReadOnlyResource::RootDescriptor { field } => {
+                        matches!(root.fields.get(field), Some(RootField::Descriptor { .. }))
+                    }
+                    ReadOnlyResource::TableRange {
+                        field,
+                        range,
+                        offset,
+                        bytes,
+                    } => {
+                        matches!(
+                            root.fields.get(field),
+                            Some(RootField::Table { ranges, .. }) if range < *ranges
+                        ) && bytes > 0
+                            && offset.checked_add(bytes).is_some()
+                    }
+                    ReadOnlyResource::RootPointer { field, lo_dword } => matches!(
+                        root.fields.get(field),
+                        Some(RootField::Constants { count, .. })
+                            if lo_dword.checked_add(2).is_some_and(|end| end <= *count)
+                    ),
+                    ReadOnlyResource::SampledImagesDisjointFromStorageWrites
+                    | ReadOnlyResource::ImageLoadsDisjointFromStorageWrites => true,
+                };
+                if !valid {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "readonly resource",
+                    });
+                }
+            }
+            for (&(sgpr, binding), &(_, source)) in bindings.iter().zip(&resolved) {
+                if let (
+                    SgprBinding::StaticSampler { dword, .. },
+                    PushSource::StaticSampler {
+                        member_index,
+                        index,
+                    },
+                ) = (&binding, &source)
+                {
+                    static_sampler_groups.insert(sgpr - *dword as u8, (*member_index, *index));
+                }
+            }
+            check_static_sampler_reads(program, &static_sampler_groups)?;
+            if !options.static_sampler_sites().is_empty() {
+                let Some(sampler_member) = root.sampler_table_member() else {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "sampler table",
+                    });
+                };
+                for site in options.static_sampler_sites() {
+                    if site.index >= site.count {
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "static sampler index",
+                        });
+                    }
+                    let Some(inst) = program
+                        .blocks
+                        .get(site.block)
+                        .and_then(|block| block.insts.get(site.inst))
+                    else {
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "static sampler site",
+                        });
+                    };
+                    let offset = inst.machine.offset;
+                    if !matches!(
+                        parse_mimg(inst.name()),
+                        Some(MimgOp::Sample(_) | MimgOp::Gather4(_) | MimgOp::GetLod)
+                    ) {
+                        return Err(ShaderError::Unsupported {
+                            offset,
+                            what: "static sampler site",
+                        });
+                    }
+                    let Fields::Image {
+                        sampler: Some(Operand::Scalar { code, dwords: 4 }),
+                        ..
+                    } = &inst.fields
+                    else {
+                        return Err(ShaderError::Unsupported {
+                            offset,
+                            what: "static sampler site",
+                        });
+                    };
+                    if static_sampler_groups.contains_key(code)
+                        || static_sampler_sites
+                            .insert((site.block, site.inst), (sampler_member, site.index))
+                            .is_some()
+                    {
+                        return Err(ShaderError::Unsupported {
+                            offset,
+                            what: "duplicate static sampler site",
+                        });
+                    }
+                }
+            }
+            for (sgpr, _) in &resolved {
+                let collides = program.inputs.iter().any(|(reg, value)| {
+                    *reg == Reg::S(*sgpr) && group_ids.iter().any(|(id, _)| id == value)
+                });
+                if collides {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "group id sgpr conflict",
+                    });
+                }
+            }
+            for (&(sgpr, source), &(_, binding)) in resolved.iter().zip(bindings) {
+                if let Some(&(_, value)) =
+                    program.inputs.iter().find(|(reg, _)| *reg == Reg::S(sgpr))
+                {
+                    sgprs.push((sgpr, value, source));
+                    sgpr_bindings.push((value, binding));
+                }
+            }
+            root.members()
+        }
+    };
+    let uninit_entry_sgprs: std::collections::HashSet<Value> = program
+        .inputs
+        .iter()
+        .filter_map(|&(reg, val)| match reg {
+            Reg::S(code)
+                if code < crate::ir::VCC
+                    && !sgprs.iter().any(|&(_, v, _)| v == val)
+                    && !group_ids.iter().any(|&(v, _)| v == val)
+                    && !io.inputs.iter().any(|&(v, _)| v == val) =>
+            {
+                Some(val)
+            }
+            _ => None,
+        })
+        .collect();
+    let (root_ptrs, const_u32) = analyze_root_ptrs(
+        program,
+        &sgprs,
+        &uninit_entry_sgprs,
+        plan.entry_preheader,
+        uses_exec,
+    );
+    let uses_runtime_add_tid = matches!(stage, Stage::Compute | Stage::Mesh)
+        && program_uses_runtime_add_tid(program, &const_u32);
+    let uses_writelane = program.blocks.iter().any(|block| {
+        block
+            .insts
+            .iter()
+            .any(|inst| inst.name() == "v_writelane_b32")
+    });
+    let mut uses_lane_id = is_mesh
+        || uses_addtid
+        || int_mask.lane
+        || uses_ds_shuffle
+        || uses_ds_quad_swizzle
+        || uses_writelane
+        || uses_runtime_add_tid
+        || program.blocks.iter().any(|block| {
+            block
+                .insts
+                .iter()
+                .any(|inst| inst.name().starts_with("v_mbcnt_"))
+        });
+    if uses_lane_id && program.wave64 {
+        u32_bits.extend([31, 32]);
+    }
+    if root_ptrs
+        .values()
+        .any(|class| matches!(class, PtrClass::Heap(_)))
+    {
+        // RFC 0013 section 7.2: the address-high mask, and the byte offsets
+        // `4 * i` and `4 * i + 4` of each of up to 16 dwords of a guarded
+        // heap read.
+        u32_bits.push(0xFFFF);
+        u64_bits.extend((0..=16).map(|dword| 4 * dword));
+    }
+    if !static_sampler_groups.is_empty() || !static_sampler_sites.is_empty() {
+        // #372 + #429 + #482: byte offset 4 for S# word 1 (SAMPLER_FLOAT_ONLY)
+        // plus each static sampler's entry offset in the S# table.
+        u64_bits.push(4);
+        u64_bits.extend(
+            static_sampler_groups
+                .values()
+                .map(|&(_, index)| 16 * u64::from(index))
+                .chain(
+                    static_sampler_sites
+                        .values()
+                        .map(|&(_, index)| 16 * u64::from(index)),
+                ),
+        );
+    }
+    let scratch_dwords = analyze_scratch(
+        program,
+        &const_u32,
+        plan.entry_preheader,
+        uses_exec,
+        is_graphics,
+    )?;
+    let mut uses_phys_cas = false;
+    let mut uses_subword_helper_consts = false;
+    for block in &program.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            if let Some(op) = mubuf_op(inst) {
+                if matches!(op, MubufOp::Atomic(_) | MubufOp::StoreSubword { .. }) {
+                    uses_phys_cas = true;
+                }
+                if matches!(op, MubufOp::LoadSubword(_) | MubufOp::StoreSubword { .. }) {
+                    uses_subword_helper_consts = true;
+                }
+            }
+            if let Some(op) = parse_global(name) {
+                if matches!(op, GlobalOp::Atomic(_) | GlobalOp::StoreSubword { .. }) {
+                    uses_phys_cas = true;
+                }
+                if matches!(op, GlobalOp::LoadSubword(_) | GlobalOp::StoreSubword { .. }) {
+                    uses_subword_helper_consts = true;
+                }
+            }
+            if let Some(access) = lds_access(name)
+                && matches!(access.kind, LdsKind::Subword(_))
+            {
+                uses_subword_helper_consts = true;
+            }
+            if let Some(op) = parse_scratch(name) {
+                match op {
+                    ScratchOp::LoadDwords(d) | ScratchOp::StoreDwords(d) => {
+                        if let Some(limit) = scratch_dwords.checked_sub(d) {
+                            u32_bits.push(limit);
+                        }
+                    }
+                    ScratchOp::LoadSubword(_) | ScratchOp::StoreSubword { .. } => {
+                        uses_subword_helper_consts = true;
+                        if let Some(limit) = (scratch_dwords * 4).checked_sub(op.access_bytes()) {
+                            u32_bits.push(limit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if scratch_dwords > 0 {
+        u32_bits.push(scratch_dwords);
+    }
+    if uses_phys_cas {
+        u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_RELAXED]);
+    }
+    if uses_subword_helper_consts {
+        u32_bits.extend([0, 1, 3, 8, 16, 24, 0xFF, 0xFFFF, 0x00FF_FFFF, 0xFFFF_FF00]);
+        u64_bits.push(4);
+    }
+    let (movrel_vgprs, movrel_regs) = collect_movrel_plan(program);
+    if let Some(vgprs) = movrel_vgprs {
+        u32_bits.extend([0, vgprs]);
+        let bound_inputs: std::collections::HashSet<Value> = io.inputs.iter().map(|&(v, _)| v).collect();
+        for &(reg, value) in &program.inputs {
+            if let Reg::V(r) = reg
+                && movrel_regs[usize::from(r)]
+                && (bound_inputs.contains(&value) || live.contains(&value))
+            {
+                u32_bits.push(u32::from(r));
+            }
+        }
+        for block in &program.blocks {
+            for phi in &block.phis {
+                if let Reg::V(r) = phi.reg
+                    && movrel_regs[usize::from(r)]
+                    && live.contains(&phi.value)
+                {
+                    u32_bits.push(u32::from(r));
+                }
+            }
+            for inst in &block.insts {
+                let mbase = match (inst.name(), &inst.fields) {
+                    ("v_movrels_b32", Fields::Valu(v)) => match v.src.first() {
+                        Some(Operand::Vector { reg, .. }) => Some(u32::from(*reg)),
+                        _ => None,
+                    },
+                    ("v_movreld_b32", Fields::Valu(v)) => match &v.dst {
+                        Some(Operand::Vector { reg, .. }) => Some(u32::from(*reg)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(b) = mbase
+                    && b < vgprs
+                {
+                    u32_bits.extend([b, vgprs - b]);
+                    if let Some(m0) = inst.read(Reg::S(crate::ir::M0))
+                        && let Some(&k) = const_u32.get(&m0)
+                        && k < vgprs - b
+                    {
+                        u32_bits.push(b + k);
+                    }
+                }
+                for &(reg, value) in &inst.writes {
+                    if let Reg::V(r) = reg
+                        && movrel_regs[usize::from(r)]
+                        && (inst.name() != "v_movreld_b32" || live.contains(&value))
+                    {
+                        u32_bits.push(u32::from(r));
+                    }
+                }
+            }
+        }
+    }
+    let (uses_f64, f64_bits) =
+        super::alu::collect_f64_literals(program, &mut u32_bits, &mut f32_bits);
+    let sgpr_inputs: Vec<(u8, Value)> = sgprs
+        .iter()
+        .map(|&(code, value, _)| (code, value))
+        .collect();
+    let mut values = defined_values(program, &sgpr_inputs, &thread_ids, &group_ids);
+    values.extend(&graphics.defined_vgprs);
+    values.extend(&graphics.bary_copy_inputs);
+    let types = value_types(program, &values, is_graphics, &mask_high);
+    let pc_rel = crate::spirv::pc_rel::PcRelPlan::build(
+        program,
+        &const_u32,
+        &types,
+        plan.entry_preheader,
+        uses_exec,
+        &all_active,
+        &hi_all_active,
+    )?;
+    pc_rel.collect_literals(program, &mut u32_bits, &mut u64_bits);
+    if !pc_rel.dead_pc_old_dst().is_empty() {
+        live = live_values_with_dead_old_dst(
+            program,
+            uses_exec,
+            keeps_old,
+            &raw_static_sites,
+            pc_rel.dead_pc_old_dst(),
+        );
+    }
+    let base_fragment_classes = (stage == Stage::Fragment)
+        .then(|| FragmentExecClasses::new(program, &wqm, plan.entry_preheader));
+    let unlaunched_masks = unlaunched_mask_state_with_fills(
+        program,
+        &const_u32,
+        plan.entry_preheader,
+        config.local_size(),
+        stage,
+        base_fragment_classes.as_ref(),
+        &lane_varying,
+        &values,
+        &types,
+        &mask_high,
+    );
+    let wave_reduce_candidates = base_fragment_classes.as_ref().map_or_else(
+        crate::spirv::wave_reduce::WaveReductionPlan::default,
+        |base_classes| {
+            crate::spirv::wave_reduce::WaveReductionPlan::analyze_candidates(
+                program,
+                uses_exec,
+                &wqm,
+                &unlaunched_masks,
+                base_classes,
+                &const_u32,
+                &live,
+                stage == Stage::Fragment,
+            )
+        },
+    );
+    // Coupled helper-lane faithfulness state (RFC 0007 section 6.5 / 6.6)
+    // and Fragment whole-wave idempotent reduction confirmation.
+    let mut helper_faithful = HelperFaithful::default();
+    let mut wave_reduce = crate::spirv::wave_reduce::WaveReductionPlan::default();
+    let fragment_exec_classes = if let Some(base_classes) = base_fragment_classes {
+        let mut defined_inputs: std::collections::HashSet<Value> = graphics.defined_vgprs.clone();
+        defined_inputs.extend(sgpr_inputs.iter().map(|&(_, v)| v));
+        defined_inputs.extend(thread_ids.iter().map(|&(v, _)| v));
+        defined_inputs.extend(group_ids.iter().map(|&(v, _)| v));
+
+        let mut confirmed_a2 = std::collections::HashSet::new();
+        let mut confirmed_plan = crate::spirv::wave_reduce::WaveReductionPlan::confirmed_only(
+            &wave_reduce_candidates.regions,
+            &confirmed_a2,
+        );
+        loop {
+            helper_faithful = base_classes.helper_faithful_with_wave_reduce(
+                program,
+                &wqm,
+                plan.entry_preheader,
+                uses_exec,
+                &defined_inputs,
+                &const_u32,
+                &static_sampler_groups,
+                &static_sampler_sites,
+                &graphics.per_vertex_sites,
+                &graphics.bary_center_vals,
+                &unlaunched_masks.set_inactive.pure_fill_writes,
+                &pc_rel,
+                &sgpr_bindings,
+                options.readonly_resources(),
+                &unlaunched_masks,
+                &confirmed_plan.exempt_readlane_sites,
+                &confirmed_plan.extra_faithful_values,
+            );
+            let readlane_tainted = crate::spirv::exec::readlane_only_tainted_values_excluding(
+                program,
+                |v| base_classes.is_helper_off(v),
+                &confirmed_plan.exempt_readlane_sites,
+            );
+            let (filtered, changed) =
+                crate::spirv::wave_reduce::WaveReductionPlan::filter_with_faithful(
+                    &wave_reduce_candidates.regions,
+                    &helper_faithful,
+                    &base_classes,
+                    &wqm,
+                    &readlane_tainted,
+                    &mut confirmed_a2,
+                );
+            confirmed_plan = filtered;
+            if !changed {
+                break;
+            }
+        }
+        wave_reduce = confirmed_plan;
+        Some(base_classes.with_helper_uniform_exempt(
+            program,
+            plan.entry_preheader,
+            &const_u32,
+            &lane_varying,
+            &values,
+            &types,
+            &mask_high,
+            &unlaunched_masks.set_inactive.pure_fill_writes,
+            &wave_reduce.exempt_readlane_sites,
+        ))
+    } else {
+        None
+    };
+
+    let uses_dpp = program_uses_dpp_exempt(program, |bi, ii| wave_reduce.is_absorbed(bi, ii));
+    let uses_dpp_shuffle = program.blocks.iter().enumerate().any(|(bi, block)| {
+        block.insts.iter().enumerate().any(|(ii, inst)| {
+            !wave_reduce.is_absorbed(bi, ii)
+                && dpp_of(inst)
+                    .is_some_and(|dpp| !(stage == Stage::Fragment && is_quad_local_dpp(dpp)))
+        })
+    });
+    let uses_dpp_masked_quad = stage == Stage::Fragment
+        && program.blocks.iter().enumerate().any(|(bi, b)| {
+            b.insts.iter().enumerate().any(|(ii, inst)| {
+                !wave_reduce.is_absorbed(bi, ii)
+                    && matches!(
+                        dpp_of(inst),
+                        Some(dpp @ Dpp::Row { row_mask, bank_mask, .. })
+                            if is_quad_local_dpp(dpp)
+                                && (row_mask != 0xF || bank_mask != 0xF)
+                    )
+            })
+        });
+    let mut dpp_ballot = program_dpp_ballots_exempt(program, stage == Stage::Fragment, |bi, ii| {
+        wave_reduce.is_absorbed(bi, ii)
+    }) || uses_ds_shuffle;
+    let dpp_fetches_inactive = if uses_dpp && stage != Stage::Mesh {
+        program_dpp_fetches_inactive_exempt(program, stage == Stage::Fragment, |bi, ii| {
+            wave_reduce.is_absorbed(bi, ii)
+        })
+    } else {
+        None
+    };
+    let mut dpp_quad = stage == Stage::Fragment
+        && (program_dpp_quad_reads_exempt(program, |bi, ii| wave_reduce.is_absorbed(bi, ii))
+            || uses_ds_quad_swizzle);
+    uses_lane_id |= uses_dpp;
+
+    // RFC 0007 section 6.5 / 6.6: a `fi = 1` DPP in a partial wave (every
+    // Vertex and Fragment module, or a compute group that is not whole waves)
+    // may name a source lane the subgroup does not hold. The ISA leaves that
+    // read undefined unless the program enabled the lane in EXEC and wrote it;
+    // strict `set.inactive` uniform fills supply `K` via `OpSelect(exists,
+    // shuffled, K)`, while outside pure fills the module is refused if any
+    // non-fill EXEC value can enable an unlaunched lane or two fills conflict.
+    let dpp_exists = match (dpp_fetches_inactive, &unlaunched_masks.partial_active) {
+        (Some(offset), Some(_)) => {
+            if unlaunched_masks.exec_may_enable_unlaunched_outside_fills_with(
+                program,
+                &wave_reduce.exempt_exec_values,
+            ) {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "dpp unlaunched lane",
+                });
+            }
+            for (bi, block) in program.blocks.iter().enumerate() {
+                for (ii, inst) in block.insts.iter().enumerate() {
+                    if wave_reduce.is_absorbed(bi, ii) {
+                        continue;
+                    }
+                    if let Some(dpp) = dpp_of(inst)
+                        && matches!(dpp, Dpp::Row { fi: true, .. } | Dpp::Lanes { fi: true, .. })
+                        && !(stage == Stage::Fragment && is_quad_local_dpp(dpp))
+                        && let Fields::Valu(v) = &inst.fields
+                        && let Some(Operand::Vector { reg, dwords: 1 }) = v.src.first().copied()
+                        && let Some(src0_ir) = inst.read(Reg::V(reg))
+                        && unlaunched_masks.unlaunched_state(src0_ir)
+                            == UnlaunchedUniformState::Conflict
+                    {
+                        return Err(ShaderError::Unsupported {
+                            offset: inst.machine.offset,
+                            what: "dpp unlaunched lane",
+                        });
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    };
+    dpp_ballot |= dpp_exists;
+    if options.helper_lane_policy() == HelperLanePolicy::Strict
+        && let Some(exec_classes) = &fragment_exec_classes
+        && let Some(offset) = fragment_dpp_helper_refusal_with_exempt(
+            program,
+            exec_classes,
+            &helper_faithful,
+            &half_live,
+            &wqm,
+            Some(&unlaunched_masks.set_inactive.unlaunched_uniform),
+            &unlaunched_masks,
+            |bi, ii| wave_reduce.is_absorbed(bi, ii),
+        )
+    {
+        return Err(ShaderError::Unsupported {
+            offset,
+            what: "dpp helper lane",
+        });
+    }
+    for (bi, block) in program.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if wave_reduce.is_absorbed(bi, ii) {
+                continue;
+            }
+            if let Some(dpp) = dpp_of(inst)
+                && matches!(dpp, Dpp::Row { fi: true, .. } | Dpp::Lanes { fi: true, .. })
+                && !(stage == Stage::Fragment && is_quad_local_dpp(dpp))
+                && dpp_exists
+                && let Fields::Valu(v) = &inst.fields
+                && let Some(Operand::Vector { reg, .. }) = v.src.first().copied()
+                && let Some(src0_ir) = inst.read(Reg::V(reg))
+            {
+                let dpp_ty = match dpp_base(inst.name()) {
+                    Some(DppBase::Mov) => {
+                        if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                            Ty::F32
+                        } else {
+                            types.get(&src0_ir).copied().unwrap_or(Ty::U32)
+                        }
+                    }
+                    Some(DppBase::Alu(spec)) => spec.args[0],
+                    Some(DppBase::Half(_)) | Some(DppBase::Cndmask) => Ty::U32,
+                    Some(DppBase::Fmac | DppBase::Mac) => Ty::F32,
+                    None => Ty::U32,
+                };
+                for k in [
+                    unlaunched_masks.unlaunched_uniform(src0_ir),
+                    fragment_exec_classes
+                        .as_ref()
+                        .and_then(|c| c.helper_uniform(src0_ir)),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let HelperUniform::Const(bits) = k {
+                        if dpp_ty == Ty::F32 {
+                            f32_bits.push(bits);
+                        } else {
+                            u32_bits.push(bits);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut uses_permlane = false;
+    let mut uses_permlane_row = false;
+    let mut permlane_quad = false;
+    let mut permlane_quad_needs_lane = false;
+    let mut permlane_ballots = false;
+    let mut has_fragment_fi0_permlane = false;
+    for (bi, block) in program.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if wave_reduce.is_absorbed(bi, ii) || !is_permlane(inst.name()) {
+                continue;
+            }
+            let fi = matches!(&inst.fields, Fields::Valu(v) if (v.opsel & 1) != 0);
+            if !fi {
+                has_fragment_fi0_permlane = true;
+            }
+            let quad_local = (stage == Stage::Fragment)
+                .then(|| permlane_quad_local(inst, &const_u32))
+                .flatten();
+            if let Some(quad) = quad_local {
+                permlane_quad = true;
+                permlane_quad_needs_lane |= quad.needs_lane();
+                u32_bits.extend(0..4);
+                if !quad.quad_uniform {
+                    uses_permlane_row = true;
+                    u32_bits.push(quad.s1);
+                    u32_bits.push(quad.s2);
+                }
+            } else {
+                uses_permlane = true;
+                uses_permlane_row = true;
+                if !fi || unlaunched_masks.partial_active.is_some() {
+                    permlane_ballots = true;
+                }
+                if fi
+                    && let Fields::Valu(v) = &inst.fields
+                    && let Some(Operand::Vector { reg, dwords: 1 }) = v.src.first().copied()
+                    && let Some(src0_ir) = inst.read(Reg::V(reg))
+                {
+                    if stage == Stage::Fragment
+                        && let Some(classes) = &fragment_exec_classes
+                        && let Some(HelperUniform::Const(bits)) = classes.helper_uniform(src0_ir)
+                    {
+                        u32_bits.push(bits);
+                    }
+                    if let Some(HelperUniform::Const(bits)) =
+                        unlaunched_masks.unlaunched_uniform(src0_ir)
+                    {
+                        u32_bits.push(bits);
+                    }
+                }
+            }
+        }
+    }
+    let uses_shuffle =
+        uses_dpp_shuffle || uses_dpp_masked_quad || uses_ds_shuffle || uses_permlane_row;
+    dpp_ballot |= permlane_ballots;
+    dpp_quad |= permlane_quad;
+    if dpp_quad {
+        u32_bits.extend(0..=4);
+    }
+    let wave_decision = program_has_wave_decision_for_stage_exempt(
+        program,
+        is_mesh && !mesh_wave_state,
+        is_graphics,
+        stage == Stage::Fragment,
+        |bi, ii| wave_reduce.is_absorbed(bi, ii),
+    );
+    uses_lane_id |= uses_permlane || permlane_quad_needs_lane;
+    if wave_decision
+        || uses_shuffle
+        || wqm.uses_quad_wqm
+        || dpp_quad
+        || int_mask.ballot
+        || uses_permlane
+        || permlane_quad
+    {
+        // `%subgroup = OpConstant %uint 3`, the scope of the ballot, DPP
+        // shuffle, DS wave shuffle, and quad WQM swap.
+        u32_bits.push(SCOPE_SUBGROUP);
+    }
+    let uses_wave_reduction = !wave_reduce.is_empty();
+    if uses_wave_reduction {
+        u32_bits.push(SCOPE_SUBGROUP);
+        if split_wave64_exec {
+            u32_bits.push(32);
+        }
+        if wave_reduce.needs_quad_cap() {
+            u32_bits.extend([0, 1]);
+        }
+        for region in &wave_reduce.regions {
+            u32_bits.push(region.op.identity());
+            if let crate::spirv::wave_reduce::ReduceInput::Const(c) = region.input {
+                u32_bits.push(c);
+            }
+        }
+        uses_lane_id |= split_wave64_exec;
+    }
+    let has_fragment_fi0_cross_lane =
+        program_has_fi0_dpp_exempt(program, |bi, ii| wave_reduce.is_absorbed(bi, ii))
+            || permlane_ballots
+            || has_fragment_fi0_permlane
+            || uses_ds_quad_swizzle;
+    let efem_entry_exec = stage == Stage::Fragment && (uses_exec || has_fragment_fi0_cross_lane);
+    let uses_quad_any = fragment_exec_classes.as_ref().is_some_and(|classes| {
+        program_uses_quad_any(program, &types, &mask_high, &const_u32, &live, classes)
+    });
+    let uses_quad_readfirstlane = stage == Stage::Fragment
+        && program_has_fragment_readfirstlane_quad(program, &wqm, fragment_exec_classes.as_ref());
+    if uses_quad_readfirstlane {
+        u32_bits.extend(0..4);
+    }
+    let needs_helper_inv = stage == Stage::Fragment
+        && (options.helper_lane_policy() == HelperLanePolicy::Approximate
+            || efem_entry_exec
+            || wave_reduce.needs_helper_inv()
+            || program_has_fragment_readfirstlane(program)
+            || needs_fragment_helper_invocation(program, &int_mask, &types, &mask_high));
+    if keeps_old {
+        // A VGPR read before it is written has no defined value, and neither
+        // does VCC. Their old values matter only where EXEC masks a write or
+        // where a DPP keeps the old destination, and any value is as wrong as
+        // the hardware's, so they get an OpUndef instead of an undefined id. A
+        // GPR that `io` binds to a thread id, graphics input, or push/group
+        // input is already defined.
+        for (reg, value) in &program.inputs {
+            if is_exec_reg(*reg) || is_vcc_reg(*reg) || matches!(reg, Reg::V(_)) {
+                values.insert(*value);
+            }
+        }
+    }
+
+    Ok(PreparedStage {
+        rtz_interp_p2,
+        bvh_mode: options.bvh_mode(),
+        helper_lane_policy: options.helper_lane_policy(),
+        stage,
+        uses_lds,
+        uses_addtid,
+        uses_ds_shuffle,
+        uses_permlane,
+        uses_writelane,
+        uses_shuffle,
+        uses_dpp_shuffle,
+        dpp_ballot,
+        dpp_quad,
+        uses_wave_reduction,
+        wave_reduce,
+        lds_dwords,
+        plan,
+        uses_exec,
+        split_wave64_exec,
+        efem_entry_exec,
+        uses_quad_any,
+        uses_quad_readfirstlane,
+        keeps_old,
+        int_mask,
+        wqm,
+        mask_high,
+        live,
+        half_live,
+        graphics,
+        is_mesh,
+        mesh_wave_state,
+        wave_decision,
+        mesh_plan,
+        uses_runtime_format,
+        packed_float,
+        lane_varying,
+        u32_bits,
+        f32_bits,
+        u64_bits,
+        thread_ids,
+        group_ids,
+        sgprs,
+        static_sampler_groups,
+        static_sampler_sites,
+        push_members,
+        root_ptrs,
+        pc_rel,
+        const_u32,
+        uses_runtime_add_tid,
+        uses_lane_id,
+        scratch_dwords,
+        unlaunched_masks,
+        dpp_exists,
+        helper_faithful,
+        fragment_exec_classes,
+        needs_helper_inv,
+        uses_f64,
+        f64_bits,
+        movrel_vgprs,
+        movrel_regs,
+        values,
+        types,
+    })
+}
+
+fn program_uses_quad_any(
+    program: &Program,
+    types: &HashMap<Value, Ty>,
+    mask_high: &std::collections::HashSet<Value>,
+    const_u32: &HashMap<Value, u32>,
+    live: &std::collections::HashSet<Value>,
+    classes: &FragmentExecClasses,
+) -> bool {
+    let cmp_fold_const = |inst: &Inst, operand: &Operand| -> Option<(u32, u32)> {
+        crate::spirv::wide::inline_int64(operand).or_else(|| match *operand {
+            Operand::Literal(bits) => Some((bits, 0)),
+            Operand::Scalar { code: 125, .. } => Some((0, 0)),
+            Operand::Scalar { code, dwords: 2 }
+                if code % 2 == 0 && !is_exec_reg(Reg::S(code)) && !is_vcc_reg(Reg::S(code)) =>
+            {
+                let lo = inst
+                    .read(Reg::S(code))
+                    .and_then(|v| const_u32.get(&v).copied())?;
+                let hi = code
+                    .checked_add(1)
+                    .and_then(|c| inst.read(Reg::S(c)))
+                    .and_then(|v| const_u32.get(&v).copied())?;
+                Some((lo, hi))
+            }
+            _ => None,
+        })
+    };
+    program.blocks.iter().any(|block| {
+        let branch_quad = block
+            .insts
+            .iter()
+            .rev()
+            .find(|inst| inst.name().starts_with("s_cbranch_"))
+            .and_then(|branch| match branch.name() {
+                "s_cbranch_execz" | "s_cbranch_execnz" => branch.read(Reg::S(crate::ir::EXEC)),
+                "s_cbranch_vccz" | "s_cbranch_vccnz" => branch.read(Reg::S(crate::ir::VCC)),
+                _ => None,
+            })
+            .is_some_and(|v| {
+                !matches!(
+                    classes.class_of(v),
+                    ExecClass::HelperOff | ExecClass::WqmWide
+                )
+            });
+        if branch_quad {
+            return true;
+        }
+        block.insts.iter().any(|inst| {
+            if super::super::exec::inst_checks_mask_scc(inst, program, types, mask_high)
+                && inst
+                    .writes
+                    .iter()
+                    .find(|(reg, _)| *reg == Reg::Scc)
+                    .is_some_and(|&(_, scc)| live.contains(&scc))
+                && super::wave::mask_scc_exec_class(inst, program.wave64, classes)
+                    == ExecClass::Unsafe
+            {
+                return true;
+            }
+            if matches!(inst.name(), "s_cmp_eq_u64" | "s_cmp_lg_u64") {
+                let sources = operands(inst);
+                if sources.len() >= 2 {
+                    for idx in 0..2 {
+                        let Operand::Scalar { code, dwords: 2 } = sources[idx] else {
+                            continue;
+                        };
+                        if code % 2 != 0
+                            || code == crate::ir::EXEC + 1
+                            || code == crate::ir::VCC + 1
+                        {
+                            continue;
+                        }
+                        let Some(lo_val) = inst.read(Reg::S(code)) else {
+                            continue;
+                        };
+                        let Some(hi_val) = code.checked_add(1).and_then(|c| inst.read(Reg::S(c)))
+                        else {
+                            continue;
+                        };
+                        let ty_of = |v| types.get(&v).copied().unwrap_or(Ty::U32);
+                        let is_mask = ty_of(lo_val) == Ty::Bool
+                            || is_exec_reg(Reg::S(code))
+                            || (program.wave64 && ty_of(hi_val) == Ty::Bool);
+                        if !is_mask {
+                            continue;
+                        }
+                        if let Some((c_lo, c_hi)) = cmp_fold_const(inst, &sources[1 - idx]) {
+                            if c_lo == u32::MAX && c_hi == u32::MAX {
+                                return true;
+                            }
+                            if c_lo == 0 && c_hi == 0 {
+                                let cls = if program.wave64 {
+                                    super::wave::combine_exec_classes(
+                                        classes.class_of(lo_val),
+                                        classes.class_of(hi_val),
+                                    )
+                                } else {
+                                    classes.class_of(lo_val)
+                                };
+                                if cls == ExecClass::Unsafe {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        })
+    })
+}
+
+fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
+    let mut min_base: Option<u8> = None;
+    for block in &program.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            if name == "v_movrels_b32"
+                && let Fields::Valu(v) = &inst.fields
+                && let Some(Operand::Vector { reg, .. }) = v.src.first()
+            {
+                min_base = Some(min_base.map_or(*reg, |m| m.min(*reg)));
+            } else if name == "v_movreld_b32"
+                && let Fields::Valu(v) = &inst.fields
+                && let Some(Operand::Vector { reg, .. }) = v.dst
+            {
+                min_base = Some(min_base.map_or(reg, |m| m.min(reg)));
+            }
+        }
+    }
+    let Some(min_b) = min_base else {
+        return (None, [false; 256]);
+    };
+    if program.vgprs == 0 || program.vgprs > 256 || u16::from(min_b) >= program.vgprs {
+        return (None, [false; 256]);
+    }
+    let vgprs = u32::from(program.vgprs);
+    let mut regs = [false; 256];
+    regs[0] = true;
+    for reg in &mut regs[usize::from(min_b)..vgprs as usize] {
+        *reg = true;
+    }
+    (Some(vgprs), regs)
+}

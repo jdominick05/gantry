@@ -1,0 +1,1179 @@
+mod dispatch_ladder;
+mod header_acyclic;
+mod selection;
+
+use super::*;
+
+fn program(words: &[u32]) -> Program {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    crate::ir::build(&code, false, 256).expect("decode")
+}
+
+#[test]
+fn a_diamond_gets_a_selection_merge() {
+    let p = program(&[
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBF06_0201, // s_cmp_eq_u32 s1, s2
+        0xBF85_0002, // s_cbranch_scc1 -> 20
+        0xBE80_0381, // s_mov_b32 s0, 1
+        0xBF82_0001, // s_branch -> 24
+        0xBE80_0382, // s_mov_b32 s0, 2
+        0xBF81_0000, // s_endpgm
+    ]);
+    let plan = plan(&p).expect("structured");
+    assert!(plan.loops.is_empty());
+    assert_eq!(plan.selection[0], Some(3));
+    assert_eq!(
+        plan.nodes,
+        [
+            Node::Block(0),
+            Node::Block(1),
+            Node::Block(2),
+            Node::Block(3)
+        ]
+    );
+}
+
+#[test]
+fn a_loop_gets_a_continue_block_and_one_exit() {
+    let p = program(&[
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF07_8400, // s_cmp_lg_u32 s0, 4
+        0xBF85_FFFD, // s_cbranch_scc1 -> 4
+        0xBF81_0000, // s_endpgm
+    ]);
+    let plan = plan(&p).expect("structured");
+    let [lp] = &plan.loops[..] else {
+        panic!("{:?}", plan.loops)
+    };
+    assert_eq!(lp.latches, [1]);
+    assert_eq!((lp.header, lp.merge), (1, 2));
+    assert_eq!(lp.continue_node, 3);
+    assert_eq!(plan.selection[1], None);
+    assert_eq!(plan.target(1, 1), Target::Continue(0));
+    assert_eq!(plan.target(1, 2), Target::Block(2));
+    assert_eq!(
+        plan.nodes,
+        [
+            Node::Block(0),
+            Node::Block(1),
+            Node::Continue(0),
+            Node::Block(2)
+        ]
+    );
+    assert_eq!(plan.phi_parent(1, 1), 3);
+    assert_eq!(plan.phi_parent(0, 1), 0);
+}
+
+#[test]
+fn a_loop_with_two_continues_uses_one_continue_block() {
+    // 0 -> 1 (header); 1 branches to itself or 2; 2 branches back to 1 or
+    // to 3 (the exit). Both back edges retarget to one synthetic continue
+    // block after all latches.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::End,
+    ]);
+    let plan = plan(&p).expect("structured");
+    let [lp] = &plan.loops[..] else {
+        panic!("{:?}", plan.loops)
+    };
+    assert_eq!((lp.header, lp.merge), (1, 3));
+    assert_eq!(lp.latches, [1, 2]);
+    assert_eq!(lp.continue_node, 4);
+    assert_eq!(plan.back_loop(1, 1), Some(0));
+    assert_eq!(plan.back_loop(2, 1), Some(0));
+    assert_eq!(plan.target(1, 1), Target::Continue(0));
+    assert_eq!(plan.target(2, 1), Target::Continue(0));
+    assert_eq!(plan.phi_parent(1, 1), lp.continue_node);
+    assert_eq!(plan.phi_parent(2, 1), lp.continue_node);
+    let position = |node: Node| plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(position(Node::Block(1)) < position(Node::Continue(0)));
+    assert!(position(Node::Block(2)) < position(Node::Continue(0)));
+}
+
+#[test]
+fn nested_loops_get_their_own_continue_blocks() {
+    // 0 -> 1 (outer header); 1 -> 2 (inner header) or 4 (outer exit);
+    // 2 -> itself or 3; 3 -> 1 (outer latch); 4 ends.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let plan = plan(&p).expect("structured");
+    let [outer, inner] = &plan.loops[..] else {
+        panic!("{:?}", plan.loops)
+    };
+    assert_eq!((outer.header, outer.merge), (1, 4));
+    assert_eq!((inner.header, inner.merge), (2, 3));
+    assert!(outer.body[1] && outer.body[2] && outer.body[3]);
+    assert!(inner.body[2] && !inner.body[1] && !inner.body[3]);
+    let position = |node: Node| plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(position(Node::Continue(1)) < position(Node::Block(3)));
+    assert!(position(Node::Block(3)) < position(Node::Continue(0)));
+    assert!(position(Node::Continue(0)) < position(Node::Block(4)));
+    assert_eq!(plan.phi_parent(3, 1), Node::Continue(0).id(5, 2));
+    assert_eq!(plan.phi_parent(2, 2), Node::Continue(1).id(5, 2));
+}
+
+#[test]
+fn an_if_then_that_rejoins_at_the_end_uses_the_join() {
+    // 0 -> 1; 1 -> 3 (end) or 2; 2 -> 3. The common post-dominator is 3,
+    // not the then-arm 2: 3 is reachable from 2, so 2 cannot be the merge.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 3,
+            not_taken: 2,
+        },
+        Exit::Jump(3),
+        Exit::End,
+    ]);
+    let plan = plan(&p).expect("structured");
+    assert_eq!(plan.selection[1], Some(3));
+}
+
+#[test]
+fn an_exclusive_return_arm_uses_the_other_successor() {
+    // 0 -> 1; 1 -> 2 (return) or 3; 3 -> 4 (end). The return arm is
+    // exclusive, so 3 is the merge (glslang's `if (c) return; rest`).
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::End,
+        Exit::Jump(4),
+        Exit::End,
+    ]);
+    let plan = plan(&p).expect("structured");
+    assert_eq!(plan.selection[1], Some(3));
+}
+
+#[test]
+fn a_terminal_merge_reached_from_outside_the_selection_uses_a_ladder() {
+    // 0 -> 1; 1 -> 3 (end) or 2; 2 -> 4 (end) or 3. J=3 is reached from
+    // both 1 and 2, so the planner structures 1's DAG as a ladder.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 3,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 3,
+        },
+        Exit::End,
+        Exit::End,
+    ]);
+    let structured = plan(&p).expect("structured");
+    assert_eq!(structured.ladders.len(), 1);
+    assert_eq!(structured.ladders[0].entry, 1);
+    assert!(structured.ladders[0].exits.is_empty());
+}
+
+fn refusal(p: &Program) -> &'static str {
+    match plan(p) {
+        Err(ShaderError::Unsupported { what, .. }) => what,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_loop_header_that_ends_in_a_selection_is_split() {
+    // do { if (s0 == 0) s4 += 2; else s4 += 1; } while (s4 != 8)
+    // The header (1) branches to two blocks of the loop that rejoin at
+    // the latch (4), so it is a loop header and a selection header at
+    // once: it gets a second label for the conditional, and a phi in the
+    // latch names that label for the arm that comes straight from it.
+    let diamond = program(&[
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBF06_8000, // 4: s_cmp_eq_u32 s0, 0
+        0xBF85_0002, // 8: s_cbranch_scc1 -> 20
+        0x8004_8104, // 12: s_add_u32 s4, s4, 1
+        0xBF82_0001, // 16: s_branch -> 24
+        0x8004_8204, // 20: s_add_u32 s4, s4, 2
+        0xBF07_8804, // 24: s_cmp_lg_u32 s4, 8
+        0xBF85_FFF9, // 28: s_cbranch_scc1 -> 4
+        0xBF81_0000, // 32: s_endpgm
+    ]);
+    let split = plan(&diamond).expect("structured");
+    assert_eq!(split.loops[0].header, 1);
+    assert_eq!(split.selection[1], Some(4));
+    // Nodes: 6 blocks + 1 continue block, then the header's body label.
+    assert_eq!(split.header_body[1], Some(7));
+    assert_eq!(split.label_count(), 8);
+    assert_eq!(split.phi_parent(1, 2), 7);
+    assert_eq!(split.phi_parent(1, 3), 7);
+    assert_eq!(split.phi_parent(2, 4), 2);
+    // The header's own predecessors still name the header's label.
+    assert_eq!(split.phi_parent(0, 1), 0);
+    assert_eq!(split.phi_parent(4, 1), 6);
+    // do { if (s0 != 0) s4 += 1; s4 += 1; } while (s4 != 8)
+    // An if-then from the header into the latch block: the merge is the
+    // arm that skips, so the latch's phi names the body label.
+    let if_then = program(&[
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBF06_8000, // 4: s_cmp_eq_u32 s0, 0
+        0xBF85_0001, // 8: s_cbranch_scc1 -> 16
+        0x8004_8104, // 12: s_add_u32 s4, s4, 1
+        0x8004_8104, // 16: s_add_u32 s4, s4, 1
+        0xBF07_8804, // 20: s_cmp_lg_u32 s4, 8
+        0xBF85_FFFA, // 24: s_cbranch_scc1 -> 4
+        0xBF81_0000, // 28: s_endpgm
+    ]);
+    let split = plan(&if_then).expect("structured");
+    assert_eq!(split.selection[1], Some(3));
+    assert_eq!(split.phi_parent(1, 3), split.header_body[1].unwrap());
+    // A loop header that is not a selection keeps one label per node.
+    let counted = program(&[
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0x8000_8100, // 4: s_add_u32 s0, s0, 1
+        0xBF07_8400, // 8: s_cmp_lg_u32 s0, 4
+        0xBF85_FFFD, // 12: s_cbranch_scc1 -> 4
+        0xBF81_0000, // 16: s_endpgm
+    ]);
+    let plain = plan(&counted).expect("structured");
+    assert_eq!(plain.header_body, [None, None, None]);
+    assert_eq!(plain.label_count(), 4);
+}
+
+#[test]
+fn a_loop_header_selection_that_reaches_the_loop_exit_uses_a_ladder() {
+    // do { if (s0 != 0) { if (s1 == 0) break; } else s4 += 1; } while (..)
+    // The header's arm X (word 28) can leave the loop, so its arms
+    // reconverge only at the loop's merge and the header has no plain
+    // selection merge inside the loop; it is deferred and lowered as a
+    // split loop-header ladder.
+    let breaking = program(&[
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBF06_8000, // 4: s_cmp_eq_u32 s0, 0
+        0xBF85_0004, // 8: s_cbranch_scc1 -> 28
+        0x8004_8104, // 12: s_add_u32 s4, s4, 1
+        0xBF07_8304, // 16: s_cmp_lg_u32 s4, 3
+        0xBF85_FFFB, // 20: s_cbranch_scc1 -> 4
+        0xBF81_0000, // 24: s_endpgm
+        0xBF06_8001, // 28: s_cmp_eq_u32 s1, 0
+        0xBF85_FFFD, // 32: s_cbranch_scc1 -> 24
+        0xBF82_FFFA, // 36: s_branch -> 16
+    ]);
+    let structured = plan(&breaking).expect("deferred breaking loop header");
+    let h = structured.loops[0].header;
+    assert!(structured.header_body[h].is_some(), "{structured:?}");
+    assert!(structured.ladder_at[h].is_some(), "{structured:?}");
+    assert_eq!(structured.selection[h], None);
+}
+
+#[test]
+fn a_loop_header_selection_whose_arm_breaks_round_an_unconditional_latch_uses_a_ladder() {
+    // for (;;) { if (s0 != 0) { if (s1 == 0) break; } s4 += 1; }
+    // The latch jumps back unconditionally, so every path from the
+    // header to the end of the program goes through the arm A that can
+    // break. Neither arm has a contained plain selection merge inside
+    // the loop, so the header is split and structured as a ladder.
+    let if_then = program(&[
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBF06_8000, // 4: H: s_cmp_eq_u32 s0, 0
+        0xBF85_0002, // 8: s_cbranch_scc1 -> T (20)
+        0xBF06_8001, // 12: A: s_cmp_eq_u32 s1, 0
+        0xBF85_0002, // 16: s_cbranch_scc1 -> M (28)
+        0x8004_8104, // 20: T: s_add_u32 s4, s4, 1
+        0xBF82_FFFA, // 24: s_branch -> H (4)
+        0xBF81_0000, // 28: M: s_endpgm
+    ]);
+    let structured = plan(&if_then).expect("deferred unconditional-latch if_then");
+    let h = structured.loops[0].header;
+    assert!(structured.header_body[h].is_some(), "{structured:?}");
+    assert!(structured.ladder_at[h].is_some(), "{structured:?}");
+    assert_eq!(structured.selection[h], None);
+    // The same with a diamond: the header's other arm B joins T.
+    let diamond = program(&[
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBF06_8000, // 4: H: s_cmp_eq_u32 s0, 0
+        0xBF85_0003, // 8: s_cbranch_scc1 -> B (24)
+        0xBF06_8001, // 12: A: s_cmp_eq_u32 s1, 0
+        0xBF85_0004, // 16: s_cbranch_scc1 -> M (36)
+        0xBF82_0001, // 20: s_branch -> T (28)
+        0x8004_8104, // 24: B: s_add_u32 s4, s4, 1
+        0x8004_8104, // 28: T: s_add_u32 s4, s4, 1
+        0xBF82_FFF8, // 32: s_branch -> H (4)
+        0xBF81_0000, // 36: M: s_endpgm
+    ]);
+    let structured = plan(&diamond).expect("deferred unconditional-latch diamond");
+    let h = structured.loops[0].header;
+    assert!(structured.header_body[h].is_some(), "{structured:?}");
+    assert!(structured.ladder_at[h].is_some(), "{structured:?}");
+    assert_eq!(structured.selection[h], None);
+}
+
+#[test]
+fn early_returns_that_share_an_end_block_use_a_ladder() {
+    // if (s0 == 0) return; if (s1 == 0) return; store 5
+    // Both branches jump to the one `s_endpgm` at 36. The planner
+    // structures this acyclic DAG as a ladder so both paths share 36.
+    let p = program(&[
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0007, // 4: s_cbranch_scc1 -> 36
+        0xBF06_8001, // 8: s_cmp_eq_u32 s1, 0
+        0xBF85_0005, // 12: s_cbranch_scc1 -> 36
+        0x7E00_0285, // 16: v_mov_b32 v0, 5
+        0x7E02_0280, // 20: v_mov_b32 v1, 0
+        0xDC70_8000, // 24: global_store_dword v1, v0, s[2:3]
+        0x0002_0001,
+        0xBF81_0000, // 32: s_endpgm
+        0xBF81_0000, // 36: s_endpgm (the shared early return)
+    ]);
+    let structured = plan(&p).expect("structured");
+    assert_eq!(structured.ladders.len(), 1);
+    assert_eq!(structured.ladders[0].entry, 0);
+    let module = crate::spirv::emit_compute(&p, &empty_io(), 4, [1, 1, 1]).expect("emit");
+    dump_module("shared_early_returns_ladder", &module.words);
+    // Two arms that each end the program, and are each reached only from
+    // the branch, still plan as a plain selection: the second is the merge.
+    let both_end = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        },
+        Exit::End,
+        Exit::End,
+    ]);
+    assert_eq!(plan(&both_end).expect("structured").selection[0], Some(2));
+}
+
+#[test]
+fn three_deep_nested_loops_get_their_own_continues() {
+    // 0 -> 1 (outer header) -> 2 (middle) -> 3 (inner) or 4 (inner exit);
+    // 4 -> 2; 5 -> 1 (outer latch); 6 ends. Each loop has one latch and
+    // one outside successor, so the planner nests all three.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(2),
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let plan = plan(&p).expect("structured");
+    let n = p.blocks.len();
+    let [outer, middle, inner] = &plan.loops[..] else {
+        panic!("{:?}", plan.loops)
+    };
+    assert_eq!(outer.latches, [5]);
+    assert_eq!((outer.header, outer.merge), (1, 6));
+    assert_eq!(middle.latches, [4]);
+    assert_eq!((middle.header, middle.merge), (2, 5));
+    assert_eq!(inner.latches, [3]);
+    assert_eq!((inner.header, inner.merge), (3, 4));
+    assert_eq!(
+        (
+            outer.continue_node,
+            middle.continue_node,
+            inner.continue_node
+        ),
+        (7, 8, 9)
+    );
+    assert_eq!(plan.phi_parent(5, 1), n);
+    assert_eq!(plan.phi_parent(4, 2), n + 1);
+    assert_eq!(plan.phi_parent(3, 3), n + 2);
+    let position = |node: Node| plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(position(Node::Continue(2)) < position(Node::Block(4)));
+    assert!(position(Node::Block(4)) < position(Node::Continue(1)));
+    assert!(position(Node::Continue(1)) < position(Node::Block(5)));
+    assert!(position(Node::Block(5)) < position(Node::Continue(0)));
+    assert!(position(Node::Continue(0)) < position(Node::Block(6)));
+}
+
+#[test]
+fn a_loop_whose_header_is_the_entry_gets_an_entry_preheader() {
+    // do { } while (c) at offset 0: the back edge targets the first block,
+    // which spirv-val rejects ("First block ... is targeted by block").
+    // `ir::build` refuses a machine branch to offset 0, but a hand-built
+    // Program can start with its loop header; the plan emits one synthetic
+    // entry block that branches to the original header (block 0).
+    let p = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        },
+        Exit::Jump(0),
+        Exit::End,
+    ]);
+    let entry_plan = plan(&p).expect("structured");
+    let [lp] = &entry_plan.loops[..] else {
+        panic!("{:?}", entry_plan.loops)
+    };
+    assert_eq!(lp.latches, [1]);
+    assert_eq!((lp.header, lp.merge), (0, 2));
+    assert_eq!(lp.continue_node, 3);
+    assert!(entry_plan.entry_preheader);
+    assert_eq!(
+        entry_plan.nodes,
+        [
+            Node::Entry,
+            Node::Block(0),
+            Node::Block(1),
+            Node::Continue(0),
+            Node::Block(2)
+        ]
+    );
+    assert_eq!(entry_plan.target(1, 0), Target::Continue(0));
+    assert_eq!(Node::Entry.id(3, 1), 4);
+    assert_eq!(entry_plan.nodes[0].id(3, 1), 4);
+
+    // A self-loop at the entry is the same shape: the branch back to
+    // block 0 is retargeted to the synthetic continue block.
+    let self_loop = graph(&[
+        Exit::Branch {
+            taken: 0,
+            not_taken: 1,
+        },
+        Exit::End,
+    ]);
+    let self_plan = plan(&self_loop).expect("structured");
+    let [lp] = &self_plan.loops[..] else {
+        panic!("{:?}", self_plan.loops)
+    };
+    assert_eq!(lp.latches, [0]);
+    assert_eq!((lp.header, lp.merge), (0, 1));
+    assert_eq!(
+        self_plan.nodes,
+        [
+            Node::Entry,
+            Node::Block(0),
+            Node::Continue(0),
+            Node::Block(1)
+        ]
+    );
+    assert_eq!(self_plan.target(0, 0), Target::Continue(0));
+}
+
+#[test]
+fn an_entry_loop_header_phi_keeps_the_plan() {
+    // A header phi does not change the structure: the emitter adds the
+    // synthetic entry as an extra predecessor (the register's value
+    // before the loop) when it writes the OpPhi.
+    let mut p = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        },
+        Exit::Jump(0),
+        Exit::End,
+    ]);
+    p.blocks[0].phis.push(crate::ir::Phi {
+        reg: crate::ir::Reg::S(4),
+        value: crate::ir::Value(0),
+        args: vec![crate::ir::Value(1)],
+    });
+    let entry_plan = plan(&p).expect("structured");
+    assert!(entry_plan.entry_preheader);
+    assert_eq!(entry_plan.loops[0].header, 0);
+    assert_eq!(entry_plan.nodes[0], Node::Entry);
+}
+
+#[test]
+fn an_irreducible_cycle_is_refused() {
+    // 0 -> 1 or 2; 1 -> 2; 2 -> 1 or 3. The cycle 1 <-> 2 has two
+    // entries, so no block dominates it and there is no loop header. An
+    // unguarded branch back to 1 is not a loop back edge; refuse instead
+    // of emitting a branch to an earlier block with no OpLoopMerge.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        },
+        Exit::Jump(2),
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::End,
+    ]);
+    let error = plan(&p).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ShaderError::Unsupported {
+                offset: 8,
+                what: "irreducible control flow",
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn multi_latch_loops_and_exits_plan_correctly() {
+    // Two latches (early continue 2 and bottom latch 3) share Continue(0)
+    // ordered strictly after all latches and before lp.merge.
+    let several_latches = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let several_plan = plan(&several_latches).expect("multi-latch loop");
+    let [lp] = &several_plan.loops[..] else {
+        panic!("{:?}", several_plan.loops)
+    };
+    assert_eq!((lp.header, lp.merge), (1, 4));
+    assert_eq!(lp.latches, [2, 3]);
+    assert_eq!(several_plan.back_loop(2, 1), Some(0));
+    assert_eq!(several_plan.back_loop(3, 1), Some(0));
+    assert_eq!(several_plan.phi_parent(2, 1), lp.continue_node);
+    assert_eq!(several_plan.phi_parent(3, 1), lp.continue_node);
+    let pos = |node: Node| several_plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(pos(Node::Block(2)) < pos(Node::Continue(0)));
+    assert!(pos(Node::Block(3)) < pos(Node::Continue(0)));
+    assert!(pos(Node::Continue(0)) < pos(Node::Block(4)));
+
+    // 3-latch loop (if/else-if/else continues: 2 -> {1, 3}; 3 -> {1, 4}; 4 -> 1).
+    let three_latches = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let three_plan = plan(&three_latches).expect("3-latch loop");
+    assert_eq!(three_plan.loops[0].latches, [2, 3, 4]);
+    assert_eq!(
+        three_plan.loops[0].body,
+        [false, true, true, true, true, false]
+    );
+    let pos3 = |node: Node| three_plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(pos3(Node::Block(2)) < pos3(Node::Continue(0)));
+    assert!(pos3(Node::Block(3)) < pos3(Node::Continue(0)));
+    assert!(pos3(Node::Block(4)) < pos3(Node::Continue(0)));
+    assert!(pos3(Node::Continue(0)) < pos3(Node::Block(5)));
+
+    // Tail-duplicated latch: S (2) -> {A (3), B (4)}; A -> H (1); B -> H (1),
+    // lowered via a ladder exiting to Continue(0).
+    let ladder_latch = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(1),
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let ladder_plan = plan(&ladder_latch).expect("ladder continue");
+    assert_eq!(ladder_plan.loops[0].latches, [3, 4]);
+    assert_eq!(ladder_plan.ladders.len(), 1);
+    assert_eq!(ladder_plan.ladders[0].entry, 2);
+    assert_eq!(ladder_plan.ladders[0].exits, [Target::Continue(0)]);
+    let pos_l = |node: Node| ladder_plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(pos_l(Node::Block(2)) < pos_l(Node::Continue(0)));
+    assert!(pos_l(Node::Continue(0)) < pos_l(Node::Block(5)));
+
+    // Nested multi-latch loops: outer (1) has latches [2, 6], inner (3) has [4, 5].
+    let nested_multi = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Jump(3),
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let nested_plan = plan(&nested_multi).expect("nested multi-latch");
+    let [outer, inner] = &nested_plan.loops[..] else {
+        panic!("{:?}", nested_plan.loops)
+    };
+    assert_eq!(outer.latches, [2, 6]);
+    assert_eq!(inner.latches, [4, 5]);
+    assert_eq!(nested_plan.back_loop(2, 1), Some(0));
+    assert_eq!(nested_plan.back_loop(6, 1), Some(0));
+    assert_eq!(nested_plan.back_loop(4, 3), Some(1));
+    assert_eq!(nested_plan.back_loop(5, 3), Some(1));
+    let pos_n = |node: Node| nested_plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(pos_n(Node::Block(4)) < pos_n(Node::Continue(1)));
+    assert!(pos_n(Node::Block(5)) < pos_n(Node::Continue(1)));
+    assert!(pos_n(Node::Continue(1)) < pos_n(Node::Block(6)));
+    assert!(pos_n(Node::Block(2)) < pos_n(Node::Continue(0)));
+    assert!(pos_n(Node::Block(6)) < pos_n(Node::Continue(0)));
+    assert!(pos_n(Node::Continue(0)) < pos_n(Node::Block(7)));
+
+    // Multi-latch + multi-exit loop: latches [2, 4], outside exits [6, 5].
+    let multi_exit = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Jump(1),
+        Exit::Jump(6),
+        Exit::End,
+    ]);
+    let me_plan = plan(&multi_exit).expect("multi-latch multi-exit");
+    assert_eq!(me_plan.loops[0].latches, [2, 4]);
+    assert!(me_plan.loops[0].synthetic);
+    assert_eq!(me_plan.loops[0].successors, [6, 5]);
+    let pos_me = |node: Node| me_plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(pos_me(Node::Block(2)) < pos_me(Node::Continue(0)));
+    assert!(pos_me(Node::Block(4)) < pos_me(Node::Continue(0)));
+    assert!(pos_me(Node::Continue(0)) < pos_me(Node::Merge(me_plan.loops[0].merge)));
+
+    // Entry-header (block 0) multi-latch loop.
+    let entry_multi = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 0,
+            not_taken: 2,
+        },
+        Exit::Jump(0),
+        Exit::End,
+    ]);
+    let entry_plan = plan(&entry_multi).expect("entry-header multi-latch");
+    assert!(entry_plan.entry_preheader);
+    assert_eq!(entry_plan.loops[0].header, 0);
+    assert_eq!(entry_plan.loops[0].latches, [1, 2]);
+    assert_eq!(entry_plan.nodes[0], Node::Entry);
+    assert_eq!(entry_plan.nodes[1], Node::Block(0));
+    let pos_e = |node: Node| entry_plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(pos_e(Node::Block(1)) < pos_e(Node::Continue(0)));
+    assert!(pos_e(Node::Block(2)) < pos_e(Node::Continue(0)));
+    assert!(pos_e(Node::Continue(0)) < pos_e(Node::Block(3)));
+
+    // Kept refusal: continuing an outer loop directly from inside a nested loop
+    // violates SPIR-V structured loop-construct nesting.
+    let nested_continue = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 1,
+        },
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    assert_eq!(refusal(&nested_continue), "loop continue from nested loop");
+
+    // Body-size inversion variant: inner loop body is larger than outer body,
+    // yet block 4 is inside inner loop 2 and continues directly to outer header 1.
+    let nested_continue_size_inv = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(5),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 1,
+        },
+        Exit::Jump(2),
+        Exit::End,
+    ]);
+    assert_eq!(
+        refusal(&nested_continue_size_inv),
+        "loop continue from nested loop"
+    );
+
+    // Two outside successors, both ending the program (#349): the loop
+    // gets a synthetic merge whose dispatch ends the program.
+    let two_exits = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Jump(1),
+        Exit::End,
+        Exit::End,
+    ]);
+    let two_plan = plan(&two_exits).expect("structured");
+    let [lp] = &two_plan.loops[..] else {
+        panic!("{:?}", two_plan.loops)
+    };
+    assert!(lp.synthetic);
+    assert_eq!(lp.successors, [4, 5]);
+    // No outside successor at all: 1 -> 2 -> 1 never reaches an end.
+    let no_exit = graph(&[Exit::Jump(1), Exit::Jump(2), Exit::Jump(1)]);
+    assert_eq!(refusal(&no_exit), "loop without one exit");
+}
+
+#[test]
+fn one_block_branching_to_several_successors_is_refused() {
+    // 0 -> 1 (header); 1 -> {2, 3}; 2 -> {4, 5}; 3 -> 1 (latch); 4, 5 end.
+    // Block 2 is in the loop only through the latch's predecessor
+    // list (hand-built below, edge 2 -> 3 itself goes to neither
+    // successor), so both of block 2's exits leave the loop: the
+    // selector phi in the synthetic merge would need two operands
+    // from one predecessor block (#349 round 2).
+    let mut p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Jump(1),
+        Exit::End,
+        Exit::End,
+    ]);
+    p.blocks[3].preds = vec![2];
+    assert_eq!(
+        refusal(&p),
+        "loop exit from one block to several successors"
+    );
+}
+
+#[test]
+fn an_arm_tail_that_is_another_loops_exit_chains_into_dispatch_x() {
+    // 0 -> 1 (P, selection merge 8 = T); 2 is the multi-exit loop L
+    // (successors T and 5); 5 is the nested single-exit synthetic
+    // loop N whose exits to T go through N's own synthetic merge.
+    // L's dispatch_x takes N's synthetic merge in `from_merges`
+    // and chains N's merge to X1 (#389 Part 2c).
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 9,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 3,
+        },
+        Exit::Jump(4),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 6,
+        },
+        Exit::Jump(7),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 8,
+        },
+        Exit::End,
+        Exit::Jump(8),
+    ]);
+    let structured = plan(&p).expect("structured");
+    let n_merge = structured.loops[1].merge;
+    let x1 = structured
+        .merges
+        .iter()
+        .find(|m| m.dispatch_x && m.which == 0)
+        .expect("dispatch_x");
+    assert_eq!(structured.merge_block(n_merge).next, Target::Merge(x1.node));
+    assert_eq!(x1.from_merges, vec![n_merge]);
+}
+
+#[test]
+fn an_arm_tail_that_is_another_loops_exit_is_refused_under_an_enclosing_loop() {
+    // Finding 1 variant: an enclosing loop Lp (merge T = 8) replaces
+    // the `if` as the construct declaring T; L and N nest inside it
+    // as above, with N's latch falling through to Lp's latch (9).
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 8,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 3,
+        },
+        Exit::Jump(4),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 6,
+        },
+        Exit::Jump(7),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 9,
+        },
+        Exit::End,
+        Exit::Jump(1),
+    ]);
+    assert_eq!(refusal(&p), "loop exit dispatch does not nest");
+}
+
+#[test]
+fn two_multi_exit_loops_sharing_a_join_nest_with_inner_dispatch_x() {
+    // Loops A (header 1) and B (header 5) share the join T = 8, and
+    // B falls through to A (7 -> 1). B's header dominates T, while
+    // A's header does not, so A allocates a synthetic dispatch_x in
+    // front of T and B declares T directly (#389 Part 2c).
+    let p = graph(&[
+        Exit::Jump(5),
+        Exit::Branch {
+            taken: 8,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 8,
+        },
+        Exit::Jump(8),
+        Exit::Branch {
+            taken: 8,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 7,
+            not_taken: 9,
+        },
+        Exit::Branch {
+            taken: 5,
+            not_taken: 1,
+        },
+        Exit::End,
+        Exit::Jump(8),
+    ]);
+    let structured = plan(&p).expect("structured");
+    let x_a = structured
+        .merges
+        .iter()
+        .find(|m| m.dispatch_x && m.which == 0)
+        .expect("inner dispatch_x");
+    assert_eq!(x_a.next, Target::Block(8));
+    assert_eq!(
+        structured
+            .merge_block(structured.loops[1].merge)
+            .dispatch_merge,
+        Some(Target::Block(8))
+    );
+}
+
+#[test]
+fn a_loop_whose_exits_are_all_owned_by_a_nested_loop_is_refused() {
+    // 0 -> 1 (outer header) -> 2 (inner header); 2 -> {4 end, 3};
+    // 3 (inner latch) -> {2 back, 5}; 5 -> 1 (outer latch). The
+    // outer loop's only raw exit (2 -> 4) is attributed to the inner
+    // loop, so the outer loop has no exit of its own.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Jump(2),
+        Exit::Branch {
+            taken: 4,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::End,
+        Exit::Jump(1),
+    ]);
+    assert_eq!(refusal(&p), "loop exit owned by a nested loop");
+}
+
+#[test]
+fn a_zero_trip_preheader_that_bypasses_the_header_gets_a_synthetic_merge() {
+    // 0 tests the loop before entering it (1) and jumps straight to the
+    // block after it (4). That leaves 1 not dominating 4, which
+    // OpLoopMerge needs, so the loop's merge is a synthetic block in
+    // front of 4: the header's exit branches there and it branches on.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Jump(3),
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let plan = plan(&p).expect("structured");
+    let [lp] = &plan.loops[..] else {
+        panic!("{:?}", plan.loops)
+    };
+    assert!(lp.synthetic);
+    assert_eq!(lp.after, 4);
+    assert_eq!(plan.target(1, 4), Target::Merge(lp.merge));
+    assert_eq!(plan.phi_parent(1, 4), lp.merge);
+    assert_eq!(plan.target(0, 4), Target::Block(4));
+    assert_eq!(plan.merges.len(), 1);
+    assert_eq!(plan.merges[0].after, 4);
+    assert_eq!(plan.merges[0].next, Target::Block(4));
+    assert_eq!(plan.merges[0].from_blocks, [1]);
+}
+
+#[test]
+fn a_break_arm_that_leaves_the_loop_is_a_second_exit() {
+    // 1 branches to 2 or 5 (the loop merge); 2 branches to 3 (break) or
+    // 4 (latch); 3 -> 5; 4 -> 1. The break arm is outside the natural
+    // loop (it cannot reach the latch), so the loop has two outside
+    // successors, 5 (the join) and 3 (#349): the dispatch in the
+    // synthetic merge reaches either, and 3 falls through to 5.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(5),
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let plan = plan(&p).expect("structured");
+    let [lp] = &plan.loops[..] else {
+        panic!("{:?}", plan.loops)
+    };
+    assert_eq!(lp.successors, [5, 3]);
+    assert_eq!(plan.merges[0].join, Some(5));
+}
+
+#[test]
+fn a_loop_header_may_branch_to_continue_and_merge() {
+    // do { } while (c): the header is its own latch, so one arm is the
+    // synthetic continue and the other is the merge. No selection merge
+    // is needed; OpLoopMerge covers the conditional.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        },
+        Exit::End,
+    ]);
+    let plan = plan(&p).expect("structured");
+    let [lp] = &plan.loops[..] else {
+        panic!("{:?}", plan.loops)
+    };
+    assert_eq!(lp.latches, [1]);
+    assert_eq!((lp.header, lp.merge), (1, 2));
+    assert_eq!(plan.selection[1], None);
+    assert_eq!(plan.target(1, 1), Target::Continue(0));
+    assert_eq!(plan.target(1, 2), Target::Block(2));
+}
+
+#[test]
+fn empty_blocks_form_a_chain_and_unreachable_blocks_are_refused() {
+    let p = graph(&[Exit::Jump(1), Exit::Jump(2), Exit::End]);
+    let structured = plan(&p).expect("structured");
+    assert_eq!(
+        structured.nodes,
+        [Node::Block(0), Node::Block(1), Node::Block(2)]
+    );
+    let module = crate::spirv::emit_compute(&p, &empty_io(), 0, [1, 1, 1]).expect("emit");
+    let labels = opcode_count(&module.words, 248);
+    let branches = opcode_count(&module.words, 249);
+    assert_eq!((labels, branches), (3, 2));
+    dump_module("empty_block_chain", &module.words);
+
+    // 0 -> 1 (end); 2 has no predecessors and can never execute.
+    let unreachable = graph(&[Exit::Jump(1), Exit::End, Exit::End]);
+    let error = plan(&unreachable).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ShaderError::Unsupported {
+                offset: 0,
+                what: "unreachable block",
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+fn empty_io() -> crate::io::Io {
+    crate::io::Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    }
+}
+
+fn opcode_count(words: &[u32], opcode: u32) -> usize {
+    let mut count = 0;
+    let mut index = 5;
+    while index < words.len() {
+        let word = words[index];
+        let length = (word >> 16) as usize;
+        if word & 0xffff == opcode {
+            count += 1;
+        }
+        index += length;
+    }
+    count
+}
+
+/// Write an emitted module for the local `spirv-val` pass. CI has no
+/// Vulkan SDK, so this is opt-in through the environment; the tests
+/// themselves assert the structure and refusals.
+fn dump_module(name: &str, words: &[u32]) {
+    // One dump name per emitted module in this process: writing the same
+    // name with different words races the parallel test runner, so fail
+    // at once and name the collision. Rewriting the same words under the
+    // same name is the same module, already dumped, and is skipped.
+    enum Seen {
+        Fresh,
+        Same,
+        Different,
+    }
+    let seen = {
+        static SEEN: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u32>>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let mut seen = SEEN.lock().expect("dump seen");
+        match seen.get(name) {
+            Some(previous) if previous.as_slice() == words => Seen::Same,
+            Some(_) => Seen::Different,
+            None => {
+                seen.insert(name.to_string(), words.to_vec());
+                Seen::Fresh
+            }
+        }
+    };
+    match seen {
+        Seen::Same => return,
+        Seen::Different => panic!(
+            "SPIR-V dump name `{name}.spv` written twice with different modules in one process; \
+             make the dump name unique per emitted module"
+        ),
+        Seen::Fresh => {}
+    }
+    let Ok(dir) = std::env::var("GANTRY_SPV_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).expect("dump directory");
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let path = std::path::Path::new(&dir).join(format!("{name}.spv"));
+    std::fs::write(path, bytes).expect("dump module");
+}
+
+fn graph(exits: &[Exit]) -> Program {
+    let mut blocks: Vec<Block> = exits
+        .iter()
+        .enumerate()
+        .map(|(b, &exit)| Block {
+            offset: b * 4,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit,
+        })
+        .collect();
+    for block in 0..blocks.len() {
+        for successor in blocks[block].exit.successors() {
+            blocks[successor].preds.push(block);
+        }
+    }
+    Program {
+        wave64: false,
+        vgprs: 256,
+        code: Vec::new(),
+        code_intervals: Vec::new(),
+        blocks,
+        inputs: Vec::new(),
+    }
+}

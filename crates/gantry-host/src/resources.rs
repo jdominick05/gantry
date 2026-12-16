@@ -1,0 +1,990 @@
+//! V2b: device memory, buffers, images and deferred destruction.
+//!
+//! D3D12 lets the host put every resource in a heap it owns; Vulkan makes the
+//! host allocate `VkDeviceMemory` itself. [`Allocator`] suballocates blocks per
+//! memory type, so creating thousands of small resources does not run into
+//! `maxMemoryAllocationCount`.
+//!
+//! Lifetime is the caller's: a [`Buffer`] or [`Image`] holds an [`Allocation`]
+//! (a block index, an offset and a size), and the owner must return it through
+//! [`Allocator::free`] *after* the GPU is done. [`Retired`] is the timeline-keyed
+//! queue for that: handles are pushed with the timeline value that last used
+//! them and released once the value completes.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::{anyhow, Result};
+use ash::vk;
+
+/// A sorted, coalescing list of free byte ranges inside one block.
+///
+/// Pure arithmetic, so it is unit-tested without a device.
+#[derive(Debug, Clone)]
+pub struct Ranges {
+    free: Vec<(u64, u64)>,
+}
+
+impl Ranges {
+    pub fn new(size: u64) -> Self {
+        Self {
+            free: if size == 0 {
+                Vec::new()
+            } else {
+                vec![(0, size)]
+            },
+        }
+    }
+
+    /// First-fit allocation of `size` bytes aligned to `align`.
+    ///
+    /// Returns the offset, or `None` when no free range can hold it.
+    pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        if size == 0 {
+            return None;
+        }
+        let align = align.max(1);
+        for index in 0..self.free.len() {
+            let (start, len) = self.free[index];
+            let Some(end_limit) = start.checked_add(len) else {
+                continue;
+            };
+            let Some(offset) = align_up(start, align) else {
+                continue;
+            };
+            let Some(end) = offset.checked_add(size) else {
+                continue;
+            };
+            if end > end_limit {
+                continue;
+            }
+            let pad = offset - start;
+            let tail = end_limit - end;
+            let mut pieces = Vec::with_capacity(2);
+            if pad > 0 {
+                pieces.push((start, pad));
+            }
+            if tail > 0 {
+                pieces.push((end, tail));
+            }
+            self.free.splice(index..=index, pieces);
+            return Some(offset);
+        }
+        None
+    }
+
+    /// Return `[offset, offset + size)` and merge it with touching neighbours.
+    ///
+    /// Returns false when the range overlaps free space, which means a double
+    /// or stale free; the list is left untouched in that case.
+    pub fn free(&mut self, offset: u64, size: u64) -> bool {
+        if size == 0 {
+            return true;
+        }
+        let Some(end) = offset.checked_add(size) else {
+            return false;
+        };
+        let index = self.free.partition_point(|&(start, _)| start < offset);
+        if index > 0 {
+            let (start, len) = self.free[index - 1];
+            if start.saturating_add(len) > offset {
+                return false;
+            }
+        }
+        if let Some(&(start, _)) = self.free.get(index) {
+            if end > start {
+                return false;
+            }
+        }
+        self.free.insert(index, (offset, size));
+        // Merge forward, then backward; both are single steps because the list
+        // is kept coalesced.
+        if let Some((start, len)) = self.free.get(index).copied() {
+            if let Some(&(next, next_len)) = self.free.get(index + 1) {
+                if start.saturating_add(len) == next {
+                    self.free[index] = (start, len + next_len);
+                    self.free.remove(index + 1);
+                }
+            }
+        }
+        if index > 0 {
+            if let Some(&(prev, prev_len)) = self.free.get(index - 1) {
+                let (start, len) = self.free[index];
+                if prev.saturating_add(prev_len) == start {
+                    self.free[index - 1] = (prev, prev_len + len);
+                    self.free.remove(index);
+                }
+            }
+        }
+        true
+    }
+
+    /// Largest free range, for block-selection heuristics.
+    pub fn largest(&self) -> u64 {
+        self.free.iter().map(|&(_, len)| len).max().unwrap_or(0)
+    }
+
+    /// Total free bytes across every range, not just the largest.
+    pub fn free_bytes(&self) -> u64 {
+        self.free.iter().map(|&(_, len)| len).sum()
+    }
+
+    pub fn free_ranges(&self) -> usize {
+        self.free.len()
+    }
+}
+
+fn align_up(value: u64, align: u64) -> Option<u64> {
+    // Drivers report power-of-two alignments; divide rather than mask so a
+    // bogus alignment still terminates.
+    let rem = value % align;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(align - rem)
+    }
+}
+
+/// Where a resource should live.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemoryKind {
+    /// Device-local, not host-visible: the normal target for GPU reads.
+    Device,
+    /// Host-visible and coherent: staging uploads and small write-once buffers.
+    Upload,
+    /// Host-visible and cached: copies the CPU reads back.
+    Readback,
+}
+
+impl MemoryKind {
+    fn required(self) -> vk::MemoryPropertyFlags {
+        match self {
+            // Prefer device-local; fall back to any device-visible type.
+            MemoryKind::Device => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            MemoryKind::Upload => {
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+            }
+            MemoryKind::Readback => {
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED
+            }
+        }
+    }
+
+    /// Property flags to avoid when another type also qualifies.
+    fn avoid(self) -> vk::MemoryPropertyFlags {
+        match self {
+            MemoryKind::Device => vk::MemoryPropertyFlags::empty(),
+            // Keep staging out of the small BAR window when a system-visible
+            // heap is available.
+            MemoryKind::Upload => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            MemoryKind::Readback => vk::MemoryPropertyFlags::empty(),
+        }
+    }
+
+    fn block_size(self) -> u64 {
+        match self {
+            MemoryKind::Device | MemoryKind::Upload => 64 << 20,
+            MemoryKind::Readback => 8 << 20,
+        }
+    }
+}
+
+/// How a resource is laid out in memory, which decides whether it may share a
+/// block.
+///
+/// Vulkan forbids a linear (buffer) allocation and an optimal-tiling image from
+/// sharing a `bufferImageGranularity` page. Blocks are kept per placement, and
+/// every optimal allocation is padded to whole granularity pages, so no page
+/// ever holds two incompatible allocations regardless of image format.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Placement {
+    Linear,
+    Optimal,
+}
+
+/// A slice of a block, bound into a buffer or image.
+///
+/// Not `Copy`: exactly one owner may return it to the allocator.
+#[derive(Debug)]
+pub struct Allocation {
+    pub block: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub memory: vk::DeviceMemory,
+    /// Host address for this allocation, when the block is mapped. Stored as
+    /// an integer so the whole type stays `Send`.
+    pub mapped: Option<u64>,
+}
+
+struct Block {
+    memory: vk::DeviceMemory,
+    ranges: Ranges,
+    size: u64,
+    type_index: u32,
+    kind: MemoryKind,
+    placement: Placement,
+    mapped: Option<u64>,
+}
+
+/// Suballocating device-memory pool.
+///
+/// Blocks are never freed implicitly; [`Allocator::free`] returns ranges and
+/// drops a block once it is empty again. It owns its device handle, so it can
+/// outlive any borrow of [`Context`](crate::context::Context) and be shared between threads.
+pub struct Allocator {
+    device: Arc<ash::Device>,
+    mem: vk::PhysicalDeviceMemoryProperties,
+    /// `bufferImageGranularity`: optimal allocations are padded to whole pages.
+    granularity: u64,
+    blocks: Mutex<Vec<Option<Block>>>,
+}
+
+impl Allocator {
+    pub fn new(
+        device: Arc<ash::Device>,
+        mem: vk::PhysicalDeviceMemoryProperties,
+        buffer_image_granularity: u64,
+    ) -> Self {
+        Self {
+            device,
+            mem,
+            granularity: buffer_image_granularity.max(1),
+            blocks: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn type_index(&self, bits: u32, kind: MemoryKind) -> Option<u32> {
+        let required = kind.required();
+        let avoid = kind.avoid();
+        let mut fallback = None;
+        for index in 0..self.mem.memory_type_count {
+            if bits & (1 << index) == 0 {
+                continue;
+            }
+            let flags = self.mem.memory_types[index as usize].property_flags;
+            if !flags.contains(required) {
+                continue;
+            }
+            if avoid.is_empty() || !flags.contains(avoid) {
+                return Some(index);
+            }
+            fallback.get_or_insert(index);
+        }
+        fallback
+    }
+
+    /// Reserve `requirements.size` bytes of `kind` memory for a `placement`.
+    pub fn allocate(
+        &self,
+        requirements: vk::MemoryRequirements,
+        kind: MemoryKind,
+        placement: Placement,
+    ) -> Result<Allocation> {
+        let mut size = requirements.size.max(1);
+        let mut align = requirements.alignment.max(1);
+        if placement == Placement::Optimal {
+            // Whole granularity pages: two optimal allocations never share a
+            // page, whatever their image formats are.
+            size = align_up(size, self.granularity).unwrap_or(size);
+            align = align.max(self.granularity);
+        }
+
+        // Reuse a block that can hold the request (scan newest blocks first so
+        // steady-state allocations hit the active partially-filled block in O(1)).
+        {
+            let mut blocks = self.blocks.lock().expect("allocator poisoned");
+            for (index, slot) in blocks.iter_mut().enumerate().rev() {
+                let Some(block) = slot.as_mut() else {
+                    continue;
+                };
+                if block.kind != kind || block.placement != placement {
+                    continue;
+                }
+                if block.type_index >= 32 {
+                    continue;
+                }
+                // `type_index` is a bit position; requirements are a bitmask.
+                if (requirements.memory_type_bits >> block.type_index) & 1 == 0 {
+                    continue;
+                }
+                if block.ranges.largest() < size {
+                    continue;
+                }
+                if let Some(offset) = block.ranges.alloc(size, align) {
+                    return Ok(Allocation {
+                        block: index as u32,
+                        offset,
+                        size,
+                        memory: block.memory,
+                        mapped: block.mapped.map(|base| base + offset),
+                    });
+                }
+            }
+        }
+
+        let type_index = self
+            .type_index(requirements.memory_type_bits, kind)
+            .ok_or_else(|| anyhow!("no memory type {kind:?} for {size} bytes"))?;
+        // Grow blocks with demand: a 64 KiB request should not reserve 64 MiB.
+        let target = size.saturating_mul(8).max(1 << 20).min(kind.block_size());
+        let block_size = align_up(size.max(target), 64 << 10).unwrap_or(size);
+        // Every block is device-addressable: buffers are created with
+        // SHADER_DEVICE_ADDRESS, so their memory must carry the same bit.
+        // `Context` enables `bufferDeviceAddress` for this reason.
+        let mut address_flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let memory = unsafe {
+            self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(block_size)
+                    .memory_type_index(type_index)
+                    .push_next(&mut address_flags),
+                None,
+            )?
+        };
+        let mapped = if self.mem.memory_types[type_index as usize]
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        {
+            match unsafe {
+                self.device
+                    .map_memory(memory, 0, block_size, vk::MemoryMapFlags::empty())
+            } {
+                Ok(pointer) => Some(pointer as u64),
+                Err(error) => {
+                    unsafe { self.device.free_memory(memory, None) };
+                    return Err(error.into());
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut ranges = Ranges::new(block_size);
+        let offset = ranges
+            .alloc(size, align)
+            .ok_or_else(|| anyhow!("fresh {block_size}-byte block cannot hold {size} bytes"))?;
+        let block = Block {
+            memory,
+            ranges,
+            size: block_size,
+            type_index,
+            kind,
+            placement,
+            mapped,
+        };
+        let index = {
+            let mut blocks = self.blocks.lock().expect("allocator poisoned");
+            if let Some(pos) = blocks.iter().rposition(Option::is_none) {
+                blocks[pos] = Some(block);
+                pos as u32
+            } else {
+                blocks.push(Some(block));
+                (blocks.len() - 1) as u32
+            }
+        };
+        Ok(Allocation {
+            block: index,
+            offset,
+            size,
+            memory,
+            mapped: mapped.map(|base| base + offset),
+        })
+    }
+
+    /// Return an allocation; the block is released when it becomes empty.
+    ///
+    /// Blocks keep their index while any allocation is live, so the list never
+    /// shifts underneath a [`Buffer`] or [`Image`]; an emptied block is simply
+    /// destroyed in place.
+    pub fn free(&self, allocation: Allocation) {
+        if allocation.block == u32::MAX {
+            unsafe { self.device.free_memory(allocation.memory, None) };
+            return;
+        }
+        let mut blocks = self.blocks.lock().expect("allocator poisoned");
+        let Some(slot) = blocks.get_mut(allocation.block as usize) else {
+            return;
+        };
+        let Some(block) = slot.as_mut() else {
+            return;
+        };
+        if block.memory != allocation.memory {
+            return;
+        }
+        let freed = block.ranges.free(allocation.offset, allocation.size);
+        // A double or stale free would hand the same bytes to two allocations;
+        // refuse it instead of corrupting the list.
+        debug_assert!(
+            freed,
+            "double free at {}+{}",
+            allocation.offset, allocation.size
+        );
+        if !freed {
+            return;
+        }
+        let empty = block.ranges.free_ranges() == 1 && block.ranges.largest() == block.size;
+        if empty {
+            if let Some(block) = blocks[allocation.block as usize].take() {
+                unsafe {
+                    if block.mapped.is_some() {
+                        self.device.unmap_memory(block.memory);
+                    }
+                    self.device.free_memory(block.memory, None);
+                }
+            }
+        }
+    }
+
+    /// Bytes reserved from the driver, and bytes handed out.
+    pub fn stats(&self) -> (u64, u64) {
+        let blocks = self.blocks.lock().expect("allocator poisoned");
+        let mut reserved = 0;
+        let mut free = 0;
+        for block in blocks.iter().flatten() {
+            reserved += block.size;
+            free += block.ranges.free_bytes();
+        }
+        (reserved, reserved.saturating_sub(free))
+    }
+
+    /// Per-kind `(block_count, reserved_bytes, used_bytes)` for
+    /// `[Device, Upload, Readback]`.
+    pub fn stats_by_kind(&self) -> [(u32, u64, u64); 3] {
+        let blocks = self.blocks.lock().expect("allocator poisoned");
+        let mut out = [(0u32, 0u64, 0u64); 3];
+        for block in blocks.iter().flatten() {
+            let idx = match block.kind {
+                MemoryKind::Device => 0,
+                MemoryKind::Upload => 1,
+                MemoryKind::Readback => 2,
+            };
+            out[idx].0 += 1;
+            out[idx].1 += block.size;
+            out[idx].2 += block.size.saturating_sub(block.ranges.free_bytes());
+        }
+        out
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.blocks
+            .lock()
+            .expect("allocator poisoned")
+            .iter()
+            .flatten()
+            .count()
+    }
+}
+
+/// A buffer plus the memory it lives in.
+#[derive(Debug)]
+pub struct Buffer {
+    pub buffer: vk::Buffer,
+    pub allocation: Allocation,
+    pub size: u64,
+    /// Device address, always enabled: descriptors, DGC and `WriteBuffer-
+    /// Immediate` all want one.
+    pub address: u64,
+}
+
+impl Buffer {
+    /// Host pointer for the mapped range, when the memory is host-visible.
+    pub fn mapped(&self) -> Option<*mut u8> {
+        self.allocation.mapped.map(|pointer| pointer as *mut u8)
+    }
+}
+
+/// An image, its view, and the layout the next barrier must expect.
+#[derive(Debug)]
+pub struct Image {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub allocation: Allocation,
+    pub format: vk::Format,
+    pub aspect: vk::ImageAspectFlags,
+    pub extent: vk::Extent3D,
+    /// Layout the device is in. A barrier batch updates it when recorded,
+    /// not when queued, so an abandoned batch leaves it untouched.
+    pub layout: Arc<Mutex<vk::ImageLayout>>,
+}
+
+impl Allocator {
+    /// Create a device-addressable buffer. `usage` is OR-ed with
+    /// `SHADER_DEVICE_ADDRESS`.
+    pub fn create_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        kind: MemoryKind,
+    ) -> Result<Buffer> {
+        let size = size.max(1);
+        let buffer = unsafe {
+            self.device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?
+        };
+        let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
+        let allocation = match self.allocate(requirements, kind, Placement::Linear) {
+            Ok(allocation) => allocation,
+            Err(error) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(error);
+            }
+        };
+
+        if let Err(error) = unsafe {
+            self.device
+                .bind_buffer_memory(buffer, allocation.memory, allocation.offset)
+        } {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            self.free(allocation);
+            return Err(error.into());
+        }
+        let address = unsafe {
+            self.device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        Ok(Buffer {
+            buffer,
+            allocation,
+            size,
+            address,
+        })
+    }
+
+    /// Import an already-committed host virtual memory range as a zero-copy
+    /// device-addressable `Buffer` via `VK_EXT_external_memory_host`.
+    ///
+    /// # Safety
+    /// - `[host_ptr, host_ptr + size)` must stay valid and committed until after
+    ///   `destroy_buffer` returns and all GPU work referencing it has completed.
+    /// - The range must not overlap any other live host-imported buffer on the
+    ///   same device.
+    /// - The caller is responsible for host/device synchronization (flushing CPU
+    ///   writes before GPU reads, waiting for GPU completion before reading GPU
+    ///   writes).
+    pub unsafe fn import_host_buffer(
+        &self,
+        ext: &ash::ext::external_memory_host::Device,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        host_ptr: usize,
+    ) -> Result<Buffer> {
+        let size = size.max(1);
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let ptr = host_ptr as *mut std::ffi::c_void;
+        let mut host_props = vk::MemoryHostPointerPropertiesEXT::default();
+        (ext.fp().get_memory_host_pointer_properties_ext)(
+            self.device.handle(),
+            handle_type,
+            ptr,
+            &mut host_props,
+        )
+        .result()?;
+        let mut ext_buf_info =
+            vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+        let buffer = self.device.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .push_next(&mut ext_buf_info),
+            None,
+        )?;
+        let requirements = self.device.get_buffer_memory_requirements(buffer);
+        if requirements.size > size {
+            self.device.destroy_buffer(buffer, None);
+            return Err(anyhow!(
+                "imported host buffer requirements ({}) exceed contracted size ({})",
+                requirements.size,
+                size
+            ));
+        }
+        let compatible = requirements.memory_type_bits & host_props.memory_type_bits;
+        let type_index = self
+            .type_index(compatible, MemoryKind::Upload)
+            .ok_or_else(|| {
+                self.device.destroy_buffer(buffer, None);
+                anyhow!("no compatible host-visible memory type for host pointer import")
+            })?;
+        let mut import_info = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(handle_type)
+            .host_pointer(ptr);
+        let mut address_flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let alloc_size = size;
+        let memory = match self.device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(alloc_size)
+                .memory_type_index(type_index)
+                .push_next(&mut import_info)
+                .push_next(&mut address_flags),
+            None,
+        ) {
+            Ok(memory) => memory,
+            Err(error) => {
+                self.device.destroy_buffer(buffer, None);
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = self.device.bind_buffer_memory(buffer, memory, 0) {
+            self.device.destroy_buffer(buffer, None);
+            self.device.free_memory(memory, None);
+            return Err(error.into());
+        }
+        let address = self
+            .device
+            .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+        Ok(Buffer {
+            buffer,
+            allocation: Allocation {
+                block: u32::MAX,
+                offset: 0,
+                size: alloc_size,
+                memory,
+                mapped: Some(host_ptr as u64),
+            },
+            size,
+            address,
+        })
+    }
+
+    pub fn destroy_buffer(&self, buffer: Buffer) {
+        unsafe { self.device.destroy_buffer(buffer.buffer, None) };
+        self.free(buffer.allocation);
+    }
+
+    /// Create a 2D image with one mip and one layer, `UNDEFINED` initial
+    /// layout, and a matching view.
+    pub fn create_image(
+        &self,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        kind: MemoryKind,
+    ) -> Result<Image> {
+        let image = unsafe {
+            self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(extent)
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage | vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+        let allocation = match self.allocate(requirements, kind, Placement::Optimal) {
+            Ok(allocation) => allocation,
+            Err(error) => {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(error);
+            }
+        };
+        if let Err(error) = unsafe {
+            self.device
+                .bind_image_memory(image, allocation.memory, allocation.offset)
+        } {
+            unsafe { self.device.destroy_image(image, None) };
+            self.free(allocation);
+            return Err(error.into());
+        }
+        let aspect = match format {
+            vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => {
+                vk::ImageAspectFlags::DEPTH
+            }
+            vk::Format::D16_UNORM_S8_UINT
+            | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT_S8_UINT => {
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+            }
+            _ => vk::ImageAspectFlags::COLOR,
+        };
+        let view = match unsafe {
+            self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(aspect)
+                            .base_mip_level(0)
+                            .level_count(1)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    ),
+                None,
+            )
+        } {
+            Ok(view) => view,
+            Err(error) => {
+                unsafe { self.device.destroy_image(image, None) };
+                self.free(allocation);
+                return Err(error.into());
+            }
+        };
+        Ok(Image {
+            image,
+            view,
+            allocation,
+            format,
+            aspect,
+            extent,
+            layout: Arc::new(Mutex::new(vk::ImageLayout::UNDEFINED)),
+        })
+    }
+
+    pub fn destroy_image(&self, image: Image) {
+        unsafe {
+            self.device.destroy_image_view(image.view, None);
+            self.device.destroy_image(image.image, None);
+        }
+        self.free(image.allocation);
+    }
+
+    pub fn device(&self) -> &ash::Device {
+        &self.device
+    }
+}
+
+/// One GPU-owned object waiting for a timeline value. The item owns the
+/// resource, so there is exactly one path that destroys it.
+#[derive(Debug)]
+pub enum RetiredItem {
+    Buffer(Buffer),
+    Image(Image),
+    /// Memory handed to the driver by some path the allocator does not track.
+    Memory(vk::DeviceMemory),
+}
+
+/// Destruction queue keyed on timeline values.
+///
+/// The runtime retires a resource with the value of the submission that last
+/// used it; the frame loop drains everything at or below the completed value.
+#[derive(Default)]
+pub struct Retired {
+    pending: Vec<(u64, RetiredItem)>,
+}
+
+impl Retired {
+    pub fn push(&mut self, value: u64, item: RetiredItem) {
+        self.pending.push((value, item));
+    }
+
+    /// Remove and return everything whose value is `<= completed`, in push
+    /// order. Each item carries its own allocation, so a handle is destroyed
+    /// together with the memory it was bound to.
+    pub fn due(&mut self, completed: u64) -> Vec<RetiredItem> {
+        let (due, keep): (Vec<_>, Vec<_>) = self
+            .pending
+            .drain(..)
+            .partition(|&(value, _)| value <= completed);
+        self.pending = keep;
+        due.into_iter().map(|(_, item)| item).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Highest value still pending, for the frame loop's safety margin.
+    pub fn high_water(&self) -> Option<u64> {
+        self.pending.iter().map(|&(value, _)| value).max()
+    }
+}
+
+impl Allocation {
+    /// Copy host bytes into a mapped allocation.
+    ///
+    /// # Safety
+    /// The allocation must be host-visible, and no in-flight GPU work may be
+    /// reading the range.
+    pub unsafe fn write(&self, bytes: &[u8]) -> Option<()> {
+        let base = self.mapped? as *mut u8;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len().min(self.size as usize));
+        Some(())
+    }
+
+    /// Borrow a mapped allocation as bytes.
+    ///
+    /// # Safety
+    /// The allocation must be host-visible and readable, and the GPU must not
+    /// be writing the range.
+    pub unsafe fn read(&self, len: usize) -> Option<&[u8]> {
+        let base = self.mapped? as *const u8;
+        Some(std::slice::from_raw_parts(
+            base,
+            len.min(self.size as usize),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alloc_aligned_and_exact() {
+        let mut ranges = Ranges::new(1024);
+        assert_eq!(ranges.alloc(256, 1), Some(0));
+        assert_eq!(ranges.alloc(64, 256), Some(256));
+        assert_eq!(ranges.alloc(64, 64), Some(320));
+        assert_eq!(ranges.largest(), 640);
+    }
+
+    #[test]
+    fn alloc_skips_misaligned_gap() {
+        // 100 bytes, then a 64-aligned block: the 28-byte pad before offset 128
+        // stays free, so the list holds the pad and the tail.
+        let mut ranges = Ranges::new(1000);
+        assert_eq!(ranges.alloc(100, 1), Some(0));
+        assert_eq!(ranges.alloc(8, 64), Some(128));
+        assert_eq!(ranges.free_ranges(), 2);
+        assert_eq!(ranges.largest(), 864);
+        assert_eq!(ranges.free_bytes(), 892);
+    }
+
+    #[test]
+    fn free_coalesces_both_directions() {
+        let mut ranges = Ranges::new(4096);
+        let a = ranges.alloc(1024, 1).unwrap();
+        let b = ranges.alloc(1024, 1).unwrap();
+        let c = ranges.alloc(1024, 1).unwrap();
+        assert_eq!((a, b, c), (0, 1024, 2048));
+        ranges.free(b, 1024);
+        assert_eq!(ranges.free_ranges(), 2);
+        ranges.free(a, 1024);
+        ranges.free(c, 1024);
+        assert_eq!(ranges.free_ranges(), 1);
+        assert_eq!(ranges.largest(), 4096);
+    }
+
+    #[test]
+    fn alloc_fails_when_exhausted() {
+        let mut ranges = Ranges::new(100);
+        assert_eq!(ranges.alloc(100, 1), Some(0));
+        assert_eq!(ranges.alloc(1, 1), None);
+        assert_eq!(ranges.alloc(0, 1), None);
+    }
+
+    #[test]
+    fn alignment_larger_than_range_is_skipped() {
+        let mut ranges = Ranges::new(64);
+        ranges.alloc(62, 1).unwrap();
+        // Two bytes left at 62..64; a 2-byte 64-aligned request needs a 128 gap.
+        assert_eq!(ranges.alloc(2, 64), None);
+    }
+
+    #[test]
+    fn random_alloc_free_never_overlaps() {
+        let mut ranges = Ranges::new(1 << 16);
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for step in 0..2000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let size = 1 + (state >> 33) % 512;
+            let align = 1u64 << ((state >> 20) % 7);
+            if step % 3 == 2 && !live.is_empty() {
+                let index = (state >> 8) as usize % live.len();
+                let (offset, size) = live.swap_remove(index);
+                ranges.free(offset, size);
+                continue;
+            }
+            if let Some(offset) = ranges.alloc(size, align) {
+                assert_eq!(offset % align, 0);
+                for &(other, other_size) in &live {
+                    let disjoint = offset + size <= other || other + other_size <= offset;
+                    assert!(
+                        disjoint,
+                        "overlap at {offset}..{} vs {other}..{}",
+                        offset + size,
+                        other + other_size
+                    );
+                }
+                live.push((offset, size));
+            }
+        }
+    }
+
+    #[test]
+    fn retired_partitions_and_orders() {
+        let allocation = || Allocation {
+            block: 0,
+            offset: 0,
+            size: 1,
+            memory: vk::DeviceMemory::null(),
+            mapped: None,
+        };
+        let mut retired = Retired::default();
+        retired.push(
+            5,
+            RetiredItem::Buffer(Buffer {
+                buffer: vk::Buffer::null(),
+                allocation: allocation(),
+                size: 1,
+                address: 0,
+            }),
+        );
+        retired.push(2, RetiredItem::Memory(vk::DeviceMemory::null()));
+        retired.push(
+            9,
+            RetiredItem::Image(Image {
+                image: vk::Image::null(),
+                view: vk::ImageView::null(),
+                allocation: allocation(),
+                format: vk::Format::R8G8B8A8_UNORM,
+                aspect: vk::ImageAspectFlags::COLOR,
+                extent: vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+                layout: Arc::new(Mutex::new(vk::ImageLayout::UNDEFINED)),
+            }),
+        );
+        assert_eq!(retired.len(), 3);
+        let due = retired.due(5);
+        assert_eq!(due.len(), 2);
+        // Push order, everything at or below the completed value.
+        assert!(matches!(due[0], RetiredItem::Buffer(..)));
+        assert!(matches!(due[1], RetiredItem::Memory(_)));
+        assert_eq!(retired.high_water(), Some(9));
+        assert!(retired
+            .due(9)
+            .iter()
+            .any(|item| matches!(item, RetiredItem::Image(..))));
+        assert!(retired.is_empty());
+    }
+
+    #[test]
+    fn double_free_is_refused() {
+        let mut ranges = Ranges::new(4096);
+        let offset = ranges.alloc(1024, 1).unwrap();
+        assert!(ranges.free(offset, 1024));
+        let before = ranges.largest();
+        // A second free must not insert a duplicate range.
+        assert!(!ranges.free(offset, 1024));
+        assert_eq!(ranges.largest(), before);
+        // The bytes are still available exactly once.
+        assert_eq!(ranges.alloc(1024, 1), Some(offset));
+        assert_eq!(ranges.alloc(1024, 1), Some(offset + 1024));
+    }
+}
