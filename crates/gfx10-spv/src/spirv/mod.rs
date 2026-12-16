@@ -913,6 +913,15 @@ impl ImageShape {
         }
     }
 
+    /// Spatial axis count (excluding array layers/cubes) for mip extent scaling.
+    const fn spatial_components(self) -> usize {
+        match self {
+            Self::D1 | Self::D1Array => 1,
+            Self::D2 | Self::D2Array | Self::Cube | Self::CubeArray => 2,
+            Self::D3 => 3,
+        }
+    }
+
     /// GFX10 MIMG address coordinate count (3 for Cube/CubeArray: `(s, t, face_id)`).
     const fn mimg_coords(self) -> u8 {
         match self {
@@ -2129,6 +2138,7 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                         2,
                         3,
                         20,
+                        31,
                         0x1FF,
                         FORMAT_R32_UINT,
                         FORMAT_UINT_UNKNOWN,
@@ -2193,6 +2203,7 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                         3,
                         20,
                         28,
+                        31,
                         7,
                         5,
                         0x1FF,
@@ -2234,7 +2245,7 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                             ImageShape::from_mimg_dim(*dim),
                             Some(ImageShape::D2 | ImageShape::D2Array)
                         ) {
-                            u32s.extend([18, 26]);
+                            u32s.extend([18, 26, 31]);
                             f32s.extend([0.5f32.to_bits(), 1.5f32.to_bits()]);
                         }
                         if u32::from(*dim) == IMAGE_DIM_CUBE {

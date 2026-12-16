@@ -453,6 +453,28 @@ impl StageEmit<'_> {
         id
     }
 
+    fn umax_u32(&self, writer: &mut Writer, a: u32, b: u32) -> u32 {
+        let id = writer.id();
+        writer.op(
+            OP_EXT_INST,
+            &[self.u32_type, id, self.glsl, GLSL_U_MAX, a, b],
+        );
+        id
+    }
+
+    /// Derives a mip level's spatial extent `max(1, base_dim >> min(mip, 31))`
+    /// from a LOD-0 `OpImageQuerySizeLod` result so `OpImageQuerySizeLod` always
+    /// executes with uniform LOD `0`.
+    fn mip_spatial_extent(&self, writer: &mut Writer, base_dim: u32, mip: u32, c31: u32) -> u32 {
+        let shift = self.umin_u32(writer, mip, c31);
+        let shifted = writer.id();
+        writer.op(
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[self.u32_type, shifted, base_dim, shift],
+        );
+        self.umax_u32(writer, shifted, self.one)
+    }
+
     fn uge_u32(&self, writer: &mut Writer, a: u32, b: u32) -> u32 {
         let id = writer.id();
         writer.op(OP_U_GREATER_THAN_EQUAL, &[self.bool_type, id, a, b]);
@@ -2675,12 +2697,16 @@ impl StageEmit<'_> {
             ImageShape::D2Array => self.vec3_type,
             _ => unreachable!("gather4 4tap only supports D2 and D2Array"),
         };
+        let c31 = self.constant(Ty::U32, 31, 0)?;
         let sz = writer.id();
-        writer.op(OP_IMAGE_QUERY_SIZE_LOD, &[size_ty, sz, loaded_img, mip]);
-        let wu_raw = extract(writer, u32_ty, sz, 0);
-        let hu_raw = extract(writer, u32_ty, sz, 1);
-        let wu = glsl2(writer, GLSL_U_MAX, u32_ty, wu_raw, self.one);
-        let hu = glsl2(writer, GLSL_U_MAX, u32_ty, hu_raw, self.one);
+        writer.op(
+            OP_IMAGE_QUERY_SIZE_LOD,
+            &[size_ty, sz, loaded_img, self.zero],
+        );
+        let wu_base = extract(writer, u32_ty, sz, 0);
+        let hu_base = extract(writer, u32_ty, sz, 1);
+        let wu = self.mip_spatial_extent(writer, wu_base, mip, c31);
+        let hu = self.mip_spatial_extent(writer, hu_base, mip, c31);
         let w = writer.id();
         writer.op(OP_CONVERT_U_TO_F, &[f32_ty, w, wu]);
         let h = writer.id();
@@ -2798,6 +2824,7 @@ impl StageEmit<'_> {
         let s_arr = self.sint_images[ImageShape::CubeArray.index()].expect("sint cube array image");
         let one = self.one;
         let zero = self.zero;
+        let c31 = self.constant(Ty::U32, 31, 0)?;
         let six = self.constant(Ty::U32, 6, 0)?;
 
         writer.op(OP_FUNCTION, &[u4, helper.function, 0, helper.function_type]);
@@ -2839,14 +2866,16 @@ impl StageEmit<'_> {
                     w.op(OP_I_SUB, &[s.u32_type, max_mip, levels, one]);
                     let safe_mip = s.umin_u32(w, mip, max_mip);
                     let sz = w.id();
-                    w.op(OP_IMAGE_QUERY_SIZE_LOD, &[sz_ty, sz, loaded, safe_mip]);
+                    w.op(OP_IMAGE_QUERY_SIZE_LOD, &[sz_ty, sz, loaded, zero]);
                     let ex = |w: &mut Writer, idx: u32| {
                         let id = w.id();
                         w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, sz, idx]);
                         id
                     };
-                    let width = ex(w, 0);
-                    let h = ex(w, 1);
+                    let w_base = ex(w, 0);
+                    let h_base = ex(w, 1);
+                    let width = s.mip_spatial_extent(w, w_base, safe_mip, c31);
+                    let h = s.mip_spatial_extent(w, h_base, safe_mip, c31);
                     let z = if has_z {
                         let cubes = ex(w, 2);
                         let faces = w.id();
@@ -2970,6 +2999,8 @@ impl StageEmit<'_> {
             _ => self.vec3_type,
         };
         let zero = self.zero;
+        let c31 = self.constant(Ty::U32, 31, 0)?;
+        let spatial = shape.spatial_components();
 
         writer.op(OP_FUNCTION, &[u4, helper.function, 0, helper.function_type]);
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
@@ -3003,7 +3034,7 @@ impl StageEmit<'_> {
                         w.op(OP_I_SUB, &[s.u32_type, max_mip, levels, s.one]);
                         let safe_mip = s.umin_u32(w, mip, max_mip);
                         let sz = w.id();
-                        w.op(OP_IMAGE_QUERY_SIZE_LOD, &[size_type, sz, loaded, safe_mip]);
+                        w.op(OP_IMAGE_QUERY_SIZE_LOD, &[size_type, sz, loaded, zero]);
 
                         let mut cols = [zero, zero, zero, levels];
                         for (i, item) in cols.iter_mut().take(usize::from(components)).enumerate() {
@@ -3014,8 +3045,13 @@ impl StageEmit<'_> {
                                 w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, sz, i as u32]);
                                 id
                             };
+                            let extent = if i < spatial {
+                                s.mip_spatial_extent(w, raw, safe_mip, c31)
+                            } else {
+                                raw
+                            };
                             let gated = w.id();
-                            w.op(OP_SELECT, &[s.u32_type, gated, mip_ok, raw, zero]);
+                            w.op(OP_SELECT, &[s.u32_type, gated, mip_ok, extent, zero]);
                             *item = gated;
                         }
                         let res = s.construct_coord(w, u4, &cols);
@@ -3213,6 +3249,8 @@ impl StageEmit<'_> {
         let f_images = self.images[shape.index()].expect("load_mip float image");
         let u_images = self.uint_images[shape.index()].expect("load_mip uint image");
         let s_images = self.sint_images[shape.index()].expect("load_mip sint image");
+        let c31 = self.constant(Ty::U32, 31, 0)?;
+        let spatial = shape.spatial_components();
         let components = shape.components();
         let coord_ty = match components {
             1 => self.u32_type,
@@ -3260,7 +3298,7 @@ impl StageEmit<'_> {
                     w.op(OP_I_SUB, &[s.u32_type, max_mip, levels, s.one]);
                     let safe_mip = s.umin_u32(w, mip, max_mip);
                     let size = w.id();
-                    w.op(OP_IMAGE_QUERY_SIZE_LOD, &[coord_ty, size, loaded, safe_mip]);
+                    w.op(OP_IMAGE_QUERY_SIZE_LOD, &[coord_ty, size, loaded, s.zero]);
 
                     let mut clamped = Vec::with_capacity(usize::from(components));
                     for i in 0..usize::from(components) {
@@ -3271,12 +3309,17 @@ impl StageEmit<'_> {
                             w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, raw_coord, i as u32]);
                             id
                         };
-                        let dim_extent = if components == 1 {
+                        let base_extent = if components == 1 {
                             size
                         } else {
                             let id = w.id();
                             w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, size, i as u32]);
                             id
+                        };
+                        let dim_extent = if i < spatial {
+                            s.mip_spatial_extent(w, base_extent, safe_mip, c31)
+                        } else {
+                            base_extent
                         };
                         let max_c = w.id();
                         w.op(OP_I_SUB, &[s.u32_type, max_c, dim_extent, s.one]);

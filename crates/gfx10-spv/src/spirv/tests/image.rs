@@ -10725,3 +10725,268 @@ fn gather4_4tap_masked_exec_and_refusals() {
         }
     );
 }
+
+#[test]
+fn image_get_resinfo_queries_lod0_and_scales_spatial_extents_across_all_shapes() {
+    let assert_all_query_size_lod_zero = |words: &[u32], tag: &str| {
+        let insts = instructions(words);
+        let u32_ty = type_32(&insts, 21); // OpTypeInt
+        let zero_ids: Vec<u32> = insts
+            .iter()
+            .filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3 && a[0] == u32_ty && a[2] == 0)
+            .map(|(_, a)| a[1])
+            .collect();
+        let queries: Vec<&[u32]> = insts
+            .iter()
+            .filter(|(op, _)| *op == OP_IMAGE_QUERY_SIZE_LOD)
+            .map(|(_, a)| *a)
+            .collect();
+        assert!(
+            !queries.is_empty(),
+            "{tag}: expected at least one OpImageQuerySizeLod"
+        );
+        for a in queries {
+            assert!(
+                zero_ids.contains(&a[3]),
+                "{tag}: OpImageQuerySizeLod lod operand {} must be constant 0 ({zero_ids:?})",
+                a[3]
+            );
+        }
+    };
+
+    let store_v4_lane = |w: &mut Vec<u32>, vdata: u32| {
+        w.push(0x3404_0084); // v_lshlrev_b32 v2, 4, v0
+        for c in 0..4u32 {
+            w.extend([0xDC70_8000, ((vdata + c) << 8) | (16 << 16) | 2]); // s[16:17]
+            if c < 3 {
+                w.push(0x4A04_0484); // v_add_nc_u32 v2, 4, v2
+            }
+        }
+    };
+
+    // Part 1: Multi-lane lane-varying mip (`v1 = v0`, mips 0..=4 on 4-level NPOT images)
+    // across 2D, 2DArray, 3D, Cube, and CubeArray.
+    let mut wave_imgs = WaveImages::default();
+    wave_imgs.sampled_2d.insert(1, (7, 3, Vec::new()));
+    wave_imgs.sampled_2d_array.insert(2, (7, 3, 5));
+    wave_imgs.sampled_3d.insert(3, (9, 5, 3));
+    wave_imgs.sampled_cube.insert(4, (6, 4));
+    wave_imgs.sampled_cube_array.insert(5, (6, 3, 4));
+    wave_imgs.mip_levels = HashMap::from([(1, 4), (2, 4), (3, 4), (4, 4), (5, 4)]);
+
+    let wave_cases: [(&str, u32, u32, u32, [[u32; 4]; 5]); 5] = [
+        (
+            "2d",
+            1,
+            1,
+            9 << 28,
+            [
+                [7, 3, 0, 4],
+                [3, 1, 0, 4],
+                [1, 1, 0, 4],
+                [1, 1, 0, 4],
+                [0, 0, 0, 4],
+            ],
+        ),
+        (
+            "2d_array",
+            5,
+            2,
+            10 << 28,
+            [
+                [7, 3, 5, 4],
+                [3, 1, 5, 4],
+                [1, 1, 5, 4],
+                [1, 1, 5, 4],
+                [0, 0, 0, 4],
+            ],
+        ),
+        (
+            "3d",
+            2,
+            3,
+            12 << 28,
+            [
+                [9, 5, 3, 4],
+                [4, 2, 1, 4],
+                [2, 1, 1, 4],
+                [1, 1, 1, 4],
+                [0, 0, 0, 4],
+            ],
+        ),
+        (
+            "cube",
+            3,
+            4,
+            11 << 28,
+            [
+                [6, 6, 6, 4],
+                [3, 3, 6, 4],
+                [1, 1, 6, 4],
+                [1, 1, 6, 4],
+                [0, 0, 0, 4],
+            ],
+        ),
+        (
+            "cube_array",
+            3,
+            5,
+            13 << 28,
+            [
+                [6, 6, 18, 4],
+                [3, 3, 18, 4],
+                [1, 1, 18, 4],
+                [1, 1, 18, 4],
+                [0, 0, 0, 4],
+            ],
+        ),
+    ];
+
+    for (tag, dim, slot, rsrc_word3, expected) in wave_cases {
+        let mut w = vec![
+            0x7E02_0300, // v_mov_b32 v1, v0 (lane-varying mip 0..=4)
+            mimg_word0_op(0x00E, dim, 0xF, false),
+            mimg_word1(4, 1, 0, false), // T# s[0:7]
+        ];
+        store_v4_lane(&mut w, 4);
+        w.push(0xBF81_0000);
+        let prog = build(&w, false);
+        let m = emit_compute(&prog, &thread_id_io(&prog), 18, [5, 1, 1])
+            .unwrap_or_else(|e| panic!("wave resinfo {tag}: {e:?}"));
+        dump_module(&format!("resinfo_lod0_{tag}"), &m.words);
+        assert_all_query_size_lod_zero(&m.words, tag);
+
+        let mut push = vec![0u32; 18];
+        push[0] = slot;
+        push[3] = rsrc_word3;
+        push[16] = 0x4000;
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave_images(&m.words, &push, 5, &mut mem, &mut wave_imgs);
+        for (lane, want) in expected.iter().enumerate() {
+            let base = 0x4000u64 + (lane as u64) * 16;
+            let got = [
+                mem[&base],
+                mem[&(base + 4)],
+                mem[&(base + 8)],
+                mem[&(base + 12)],
+            ];
+            assert_eq!(got, *want, "wave resinfo {tag} lane {lane}");
+        }
+    }
+
+    // Part 2: 1D and 1DArray NPOT + clamped-to-1 + OOB mip (plus layers unshifted).
+    let mov_s8 = |w: &mut Vec<u32>, v: u32, s: u32| {
+        w.push(0x7E00_0200 | (v << 17) | s);
+    };
+    let store_s16 = |w: &mut Vec<u32>, src_base: u32, off: u32| {
+        for i in 0..4u32 {
+            w.extend([
+                0x7E00_02FF,
+                off + i * 4,
+                0xDC70_8000,
+                ((src_base + i) << 8) | (16 << 16),
+            ]);
+        }
+    };
+    let single_cases: [(&str, u32, u32, u32, [[u32; 4]; 5]); 2] = [
+        (
+            "1d",
+            0,
+            1,
+            8 << 28,
+            [
+                [5, 0, 0, 4],
+                [2, 0, 0, 4],
+                [1, 0, 0, 4],
+                [1, 0, 0, 4],
+                [0, 0, 0, 4],
+            ],
+        ),
+        (
+            "1d_array",
+            4,
+            2,
+            9 << 28,
+            [
+                [5, 7, 0, 4],
+                [2, 7, 0, 4],
+                [1, 7, 0, 4],
+                [1, 7, 0, 4],
+                [0, 0, 0, 4],
+            ],
+        ),
+    ];
+    for (tag, dim, slot, rsrc_word3, expected) in single_cases {
+        let mut w = Vec::new();
+        mov_s8(&mut w, 1, 8); // mip from s8
+        w.extend([
+            mimg_word0_op(0x00E, dim, 0xF, false),
+            mimg_word1(4, 1, 0, false),
+        ]);
+        store_s16(&mut w, 4, 0);
+        w.push(0xBF81_0000);
+        let m = emit_compute(&build(&w, false), &no_io(), 18, [1, 1, 1])
+            .unwrap_or_else(|e| panic!("single resinfo {tag}: {e:?}"));
+        dump_module(&format!("resinfo_lod0_{tag}"), &m.words);
+        assert_all_query_size_lod_zero(&m.words, tag);
+
+        for (mip, want) in expected.iter().enumerate() {
+            let mut push = vec![0u32; 18];
+            push[0] = slot;
+            push[3] = rsrc_word3;
+            push[8] = mip as u32;
+            push[16] = 0x4000;
+            let mut env = interp::Env {
+                push,
+                sampled_1d: HashMap::from([(1, (5, Vec::new()))]),
+                sampled_1d_array: HashMap::from([(2, (5, 7, Vec::new()))]),
+                mip_levels: HashMap::from([(1, 4), (2, 4)]),
+                ..Default::default()
+            };
+            interp::run(&m.words, &mut env);
+            let got = [
+                env.memory[&0x4000],
+                env.memory[&0x4004],
+                env.memory[&0x4008],
+                env.memory[&0x400C],
+            ];
+            assert_eq!(got, *want, "single resinfo {tag} mip {mip}");
+        }
+    }
+
+    // Part 3: Verify `image_load_mip` and 4-tap `image_gather4_l` also query LOD 0.
+    let load_mip_words = [
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0281, // v_mov_b32 v3, 1
+        mimg_word0_op(0x001, 1, 0xF, false),
+        mimg_word1(4, 1, 0, false),
+        0xBF81_0000,
+    ];
+    let load_mip_mod =
+        emit_compute(&build(&load_mip_words, false), &no_io(), 16, [1, 1, 1]).expect("load_mip");
+    assert_all_query_size_lod_zero(&load_mip_mod.words, "image_load_mip");
+
+    let gather_4tap_words = [
+        0x7E00_02FF,
+        0.25f32.to_bits(),
+        0x7E02_02FF,
+        0.25f32.to_bits(),
+        0x7E04_02FF,
+        1.0f32.to_bits(),
+        mimg_word0_op(0x044, 1, 0x1, false),
+        mimg_word1(4, 0, 0, false) | (2 << 21),
+        0xBF81_0000,
+    ];
+    let (root, bindings) = push_root_constants(12);
+    let gather_mod = emit_compute_root(
+        &build(&gather_4tap_words, false),
+        &no_io(),
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+    )
+    .expect("gather4_l");
+    assert_all_query_size_lod_zero(&gather_mod.words, "gather4_4tap");
+}
