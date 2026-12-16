@@ -1135,12 +1135,6 @@ fn run_mesh_clip_cull(
         );
         return Ok(false);
     }
-    if device_name.contains("llvmpipe") || device_name.contains("lavapipe") {
-        println!(
-            "SKIPPED: pos-outputs mesh clip/cull: software driver {device_name} drops mesh ClipDistance/CullDistance primitives"
-        );
-        return Ok(false);
-    }
 
     let ms = clip_cull_mesh()?;
     let sig = gpu.create_root_signature(&RootSignatureDesc::new(&[RootParameter::Constants {
