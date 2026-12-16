@@ -11,7 +11,7 @@ The repository contains no game code, console firmware, shader dumps, or title-s
 
 ## Visual Highlights
 
-Every image below is rendered offscreen by `visual_suite` (or `raymarch --window` at 1280x720) from hand-assembled RDNA2/GFX10.3 machine code compiled through `gfx10-spv` to Vulkan 1.3 SPIR-V 1.6 on `VkHost` with `VK_LAYER_KHRONOS_validation` enabled (`0` validation errors) and gated against compressed golden PNGs in [`tests/golden/`](tests/golden/).
+Every image below is rendered from hand-assembled RDNA2/GFX10.3 machine code compiled through `gfx10-spv` to Vulkan 1.3 SPIR-V 1.6 on `VkHost` with `VK_LAYER_KHRONOS_validation` enabled (`0` validation errors). `raymarch-alpha.png` is the 1280x720 `raymarch` capture, while CI gates the five 256x256 gallery scenes alongside a 320x180 `raymarch` golden reference in [`tests/golden/`](tests/golden/) via `visual_suite` and `tools/visual_check.py`.
 
 | `raymarch` (`compute`, 1280x720 / 320x180) | `gfxstage` (`VS + PS`, 256x256) | `mesh_shader` (`MeshEXT + PS`, 256x256) |
 |---|---|---|

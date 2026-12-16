@@ -146,9 +146,10 @@ fn parse_cli(args: &[String]) -> Result<Cli> {
         }
     }
 
-    if all && !scenes.is_empty() {
-        scenes.clear();
-    }
+    ensure!(
+        !(all && !scenes.is_empty()),
+        "--all cannot be combined with --scene"
+    );
 
     Ok(Cli {
         list,
@@ -227,4 +228,46 @@ fn main() -> Result<()> {
         selected.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cli;
+
+    #[test]
+    fn parse_cli_rejects_all_with_scene() {
+        let args: Vec<String> = ["--all", "--scene", "raymarch"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let err = parse_cli(&args)
+            .err()
+            .expect("expected --all + --scene conflict");
+        assert!(err
+            .to_string()
+            .contains("--all cannot be combined with --scene"));
+    }
+
+    #[test]
+    fn parse_cli_accepts_repeatable_scene_and_flags() {
+        let args: Vec<String> = [
+            "--scene",
+            "wave_lds",
+            "--scene",
+            "depth_blend",
+            "--device",
+            "0",
+            "--validation",
+            "--dump-dir",
+            "target/out",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cli = parse_cli(&args).expect("parse_cli");
+        assert_eq!(cli.scenes, vec!["wave_lds", "depth_blend"]);
+        assert_eq!(cli.device, Some(0));
+        assert!(cli.validation);
+        assert_eq!(cli.dump_dir, Some(std::path::PathBuf::from("target/out")));
+    }
 }

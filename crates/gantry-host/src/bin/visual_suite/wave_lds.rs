@@ -261,7 +261,8 @@ pub fn run(host: &VkHost) -> Result<SceneReport> {
         "expected tile border at (16, 18), got {tile_border:?}"
     );
     ensure!(
-        quad_diag[1] > tile_interior[1] + 80,
+        u16::from(quad_diag[1]) >= u16::from(tile_interior[1]) + 50
+            && u16::from(quad_diag[2]) >= u16::from(tile_interior[2]) + 90,
         "expected s_wqm_b32 quad highlight at (19, 18) > interior (26, 20): {quad_diag:?} vs {tile_interior:?}"
     );
 
