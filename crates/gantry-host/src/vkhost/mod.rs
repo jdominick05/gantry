@@ -2003,6 +2003,7 @@ impl VkHost {
             fragment_subgroup_size,
             4 * layout.push_dwords(),
             set,
+            self.context.features.descriptor_buffer,
             Outputs::of_ex(desc),
             slots
                 .iter()
@@ -3714,6 +3715,7 @@ impl HostGpu for VkHost {
             desc.shader.entry_point,
             4 * layout.push_dwords(),
             set,
+            self.context.features.descriptor_buffer,
             desc.subgroup_size,
         )?;
         Ok(self.roots_write().compute.insert(Pipeline {
@@ -4839,7 +4841,11 @@ impl HostGpu for VkHost {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             if clamp_guard.is_none() {
-                match ClampDispatchPipeline::create(device, self.pipeline_cache) {
+                match ClampDispatchPipeline::create(
+                    device,
+                    self.pipeline_cache,
+                    self.context.features.descriptor_buffer,
+                ) {
                     Ok(pipe) => *clamp_guard = Some(pipe),
                     Err(error) => {
                         self.allocator.destroy_buffer(scratch);
