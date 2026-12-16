@@ -2814,12 +2814,10 @@ fn block_copy_groups(run: &Run<'_>) -> Result<String> {
         )?;
         gpu.barriers(
             list,
-            &[Barrier::texture(
-                bc1_16x8,
-                mip_range(0),
-                CopyDest,
-                CopySource,
-            )],
+            &[
+                Barrier::texture(bc1_16x8, mip_range(0), CopyDest, CopySource),
+                Barrier::texture(u64_4x2, mip_range(0), CopyDest, CopyDest),
+            ],
         )?;
         gpu.copy_texture(
             list,
@@ -3052,12 +3050,10 @@ fn block_copy_groups(run: &Run<'_>) -> Result<String> {
         )?;
         gpu.barriers(
             list,
-            &[Barrier::texture(
-                u128_2x2,
-                mip_range(0),
-                CopyDest,
-                CopySource,
-            )],
+            &[
+                Barrier::texture(u128_2x2, mip_range(0), CopyDest, CopySource),
+                Barrier::texture(bc3_6x6, mip_range(0), CopyDest, CopyDest),
+            ],
         )?;
         gpu.copy_texture(
             list,
