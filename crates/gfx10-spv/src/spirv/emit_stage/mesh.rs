@@ -3150,11 +3150,34 @@ impl MeshEmit {
                         }
                         VertexOut::PosAux(_) => unreachable!(),
                     };
-                    if en == 0xF {
+                    let single_store = self
+                        .plan
+                        .stores
+                        .iter()
+                        .filter(|&&(o, _)| o == out)
+                        .count()
+                        == 1;
+                    if en == 0xF || (single_store && en != 0) {
+                        let fill = if en == 0xF {
+                            t.zero
+                        } else if let Some(z) = t.f32_zero {
+                            z
+                        } else {
+                            let z = w.id();
+                            w.op(OP_BITCAST, &[t.f32_type, z, t.zero]);
+                            z
+                        };
+                        let parts: [u32; 4] = std::array::from_fn(|i| {
+                            if (en >> i) & 1 != 0 {
+                                values[i]
+                            } else {
+                                fill
+                            }
+                        });
                         let vec_id = w.id();
                         w.op(
                             OP_COMPOSITE_CONSTRUCT,
-                            &[t.v4float, vec_id, values[0], values[1], values[2], values[3]],
+                            &[t.v4float, vec_id, parts[0], parts[1], parts[2], parts[3]],
                         );
                         let ptr = w.id();
                         match out {
