@@ -8484,15 +8484,15 @@ fn placed_resources_follow_their_flag(cx: &Cx<'_>) {
             0,
             MemoryClass::Device,
         )),
-        GpuError::InvalidArgument("zero heap size"),
+        GpuError::InvalidArgument("heap size must be non-zero"),
     );
     cx.refused_as(
         host.create_heap(&heap_desc.with_alignment(0)),
-        GpuError::InvalidArgument("invalid heap alignment"),
+        GpuError::InvalidArgument("heap alignment must be a non-zero power of two"),
     );
     cx.refused_as(
         host.create_heap(&heap_desc.with_alignment(3)),
-        GpuError::InvalidArgument("non-power-of-two heap alignment"),
+        GpuError::InvalidArgument("heap alignment must be a non-zero power of two"),
     );
 
     let heap_size = buf_req.size.max(tex_req.size).max(64 * 1024);
@@ -8518,7 +8518,7 @@ fn placed_resources_follow_their_flag(cx: &Cx<'_>) {
     if buf_req.alignment > 1 {
         cx.refused_as(
             host.create_placed_buffer(heap, 1, &buf_desc),
-            GpuError::InvalidArgument("unaligned placed buffer offset"),
+            GpuError::InvalidArgument("placed buffer offset is not aligned"),
         );
     }
 

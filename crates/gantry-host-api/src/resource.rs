@@ -49,7 +49,9 @@ pub struct MemoryHeapDesc {
     pub size: u64,
     /// Memory placement class (`Device`, `Upload`, or `Readback`).
     pub memory: MemoryClass,
-    /// Minimum byte alignment of the heap allocation (defaults to 64 KiB).
+    /// Minimum byte alignment of the heap's base allocation (advisory on hosts
+    /// whose driver already aligns device memory to at least 64 KiB; defaults
+    /// to 64 KiB).
     pub alignment: u64,
 }
 

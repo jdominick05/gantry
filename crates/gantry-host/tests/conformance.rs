@@ -3047,6 +3047,14 @@ fn placed_resources_and_aliased_heaps_on_vkhost() {
     let placed_upload = vk
         .create_placed_buffer(upload_heap, 0, &buf_desc.in_memory(MemoryClass::Upload))
         .unwrap();
+    let upload_off = buf_req.size.next_multiple_of(buf_req.alignment);
+    let placed_upload_off = vk
+        .create_placed_buffer(
+            upload_heap,
+            upload_off,
+            &buf_desc.in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
     let placed_readback = vk
         .create_placed_buffer(readback_heap, 0, &buf_desc.in_memory(MemoryClass::Readback))
         .unwrap();
@@ -3069,6 +3077,14 @@ fn placed_resources_and_aliased_heaps_on_vkhost() {
         map.write(0, &pattern).unwrap();
         vk.unmap_buffer(map);
     }
+    let off_pattern: Vec<u8> = (0..128)
+        .map(|i| (i as u8).wrapping_mul(7).wrapping_add(1))
+        .collect();
+    {
+        let mut map = vk.map_buffer(placed_upload_off, 64, 128).unwrap();
+        map.write(0, &off_pattern).unwrap();
+        vk.unmap_buffer(map);
+    }
 
     let list = vk.create_command_list(CommandListKind::Compute).unwrap();
     vk.begin_command_list(list).unwrap();
@@ -3077,6 +3093,11 @@ fn placed_resources_and_aliased_heaps_on_vkhost() {
         &[
             Barrier::buffer(
                 placed_upload,
+                ResourceState::Common,
+                ResourceState::CopySource,
+            ),
+            Barrier::buffer(
+                placed_upload_off,
                 ResourceState::Common,
                 ResourceState::CopySource,
             ),
@@ -3090,7 +3111,16 @@ fn placed_resources_and_aliased_heaps_on_vkhost() {
     .unwrap();
     vk.copy_buffer(
         list,
-        &BufferCopy::new(BufferRange::new(placed_upload, 0, 256), placed_dev_buf, 0),
+        &BufferCopy::new(BufferRange::new(placed_upload, 0, 128), placed_dev_buf, 0),
+    )
+    .unwrap();
+    vk.copy_buffer(
+        list,
+        &BufferCopy::new(
+            BufferRange::new(placed_upload_off, 64, 128),
+            placed_dev_buf,
+            128,
+        ),
     )
     .unwrap();
     vk.barriers(
@@ -3127,13 +3157,15 @@ fn placed_resources_and_aliased_heaps_on_vkhost() {
         map.read(0, &mut readback).unwrap();
         vk.unmap_buffer(map);
     }
-    assert_eq!(readback, pattern);
+    assert_eq!(&readback[..128], &pattern[..128]);
+    assert_eq!(&readback[128..256], &off_pattern[..]);
 
     vk.destroy_fence(fence);
     vk.destroy_command_list(list);
     vk.destroy_texture(placed_dev_tex);
     vk.destroy_buffer(placed_dev_buf);
     vk.destroy_buffer(placed_readback);
+    vk.destroy_buffer(placed_upload_off);
     vk.destroy_buffer(placed_upload);
     drop(vk);
     assert_validation_clean(before);
