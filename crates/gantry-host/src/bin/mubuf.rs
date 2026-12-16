@@ -819,15 +819,32 @@ fn dispatch_and_copy(
     let cmd = frame.cmd;
     pipeline.bind_only(device, cmd, push)?;
     unsafe {
-        device.cmd_dispatch(cmd, 1, 1, 1);
         device.cmd_pipeline_barrier2(
             cmd,
             &vk::DependencyInfo::default().memory_barriers(&[barrier(
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_WRITE,
                 vk::PipelineStageFlags2::TRANSFER,
                 vk::AccessFlags2::TRANSFER_READ,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
             )]),
+        );
+        device.cmd_dispatch(cmd, 1, 1, 1);
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&[
+                barrier(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                ),
+                barrier(
+                    vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::HOST,
+                    vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::HOST_READ,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+            ]),
         );
         for (src, dst, size, dst_offset) in copies {
             device.cmd_copy_buffer(
