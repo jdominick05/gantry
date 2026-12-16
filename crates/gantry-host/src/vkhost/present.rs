@@ -267,6 +267,7 @@ impl VkHost {
                 let payload = VkTexture {
                     image,
                     allocation: None,
+                    placed_heap: None,
                 };
                 textures.insert_swapchain_image(desc, payload)
             })

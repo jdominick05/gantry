@@ -184,6 +184,11 @@ tag!(
     TilePoolTag,
     "tile-pool"
 );
+tag!(
+    /// Marker for a [`HeapId`].
+    HeapTag,
+    "heap"
+);
 
 /// A buffer allocated by the host.
 pub type BufferId = Id<BufferTag>;
@@ -210,6 +215,8 @@ pub type SwapchainId = Id<SwapchainTag>;
 pub type QueryHeapId = Id<QueryHeapTag>;
 /// Memory that backs the tiles of reserved resources (RFC 0009).
 pub type TilePoolId = Id<TilePoolTag>;
+/// An explicit GPU memory heap for placed and aliased resources (RFC 0021).
+pub type HeapId = Id<HeapTag>;
 
 #[cfg(test)]
 mod tests {

@@ -15,8 +15,8 @@ use crate::device::{AdapterInfo, Api, DeviceInfo, Features};
 use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
 use crate::handle::{
-    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId, Id,
-    QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId, TilePoolId,
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
+    HeapId, Id, QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId, TilePoolId,
 };
 use crate::host::HostGpu;
 use crate::pipeline::{
@@ -25,7 +25,8 @@ use crate::pipeline::{
 };
 use crate::query::{QueryHeapDesc, QueryRange};
 use crate::resource::{
-    BufferDesc, GpuAddress, HostToken, MappedRange, TextureDesc, TextureViewDesc,
+    BufferDesc, GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements,
+    TextureDesc, TextureViewDesc,
 };
 use crate::sparse::{TileMapping, TilePoolDesc};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
@@ -1118,5 +1119,45 @@ impl HostGpu for RecordingHost {
     fn dispatch_indirect_ex(&self, list: CommandListId, args: IndirectArgs) -> GpuResult<()> {
         self.outside("dispatch_indirect_ex");
         self.inner.dispatch_indirect_ex(list, args)
+    }
+
+    fn buffer_memory_requirements(&self, desc: &BufferDesc) -> GpuResult<MemoryRequirements> {
+        self.outside("buffer_memory_requirements");
+        self.inner.buffer_memory_requirements(desc)
+    }
+
+    fn texture_memory_requirements(&self, desc: &TextureDesc) -> GpuResult<MemoryRequirements> {
+        self.outside("texture_memory_requirements");
+        self.inner.texture_memory_requirements(desc)
+    }
+
+    fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+        self.outside("create_heap");
+        self.inner.create_heap(desc)
+    }
+
+    fn destroy_heap(&self, heap: HeapId) {
+        self.outside("destroy_heap");
+        self.inner.destroy_heap(heap);
+    }
+
+    fn create_placed_buffer(
+        &self,
+        heap: HeapId,
+        offset: u64,
+        desc: &BufferDesc,
+    ) -> GpuResult<BufferId> {
+        self.outside("create_placed_buffer");
+        self.inner.create_placed_buffer(heap, offset, desc)
+    }
+
+    fn create_placed_texture(
+        &self,
+        heap: HeapId,
+        offset: u64,
+        desc: &TextureDesc,
+    ) -> GpuResult<TextureId> {
+        self.outside("create_placed_texture");
+        self.inner.create_placed_texture(heap, offset, desc)
     }
 }
