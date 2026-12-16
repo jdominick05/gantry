@@ -250,6 +250,12 @@ pub struct Features {
     /// Vulkan 1.2 core `separateDepthStencilLayouts`). `false` in both presets
     /// until a host opts in.
     pub separate_depth_stencil_layouts: bool,
+    /// Whether explicit GPU memory heaps and placed/aliased resources
+    /// (`create_heap`, `destroy_heap`, `buffer_memory_requirements`,
+    /// `texture_memory_requirements`, `create_placed_buffer`,
+    /// `create_placed_texture`) are supported (RFC 0021). `false` in both
+    /// presets until a host opts in.
+    pub placed_resources: bool,
 }
 
 /// Which [`Format::A8Unorm`](crate::resource::Format::A8Unorm) textures a
@@ -397,6 +403,7 @@ impl Features {
             indirect_dispatch_multi: false,
             indirect_dispatch_count: false,
             separate_depth_stencil_layouts: false,
+            placed_resources: false,
         }
     }
 
@@ -493,6 +500,7 @@ mod tests {
             assert!(!features.sparse_render_targets);
             assert!(!features.indirect_dispatch_multi);
             assert!(!features.indirect_dispatch_count);
+            assert!(!features.placed_resources);
         }
         assert_eq!(A8Support::default(), A8Support::NONE);
         assert_eq!(A8Support::NONE.native, TextureUsage::NONE);

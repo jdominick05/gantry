@@ -150,7 +150,8 @@ use gantry_host_api::device::{
 use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::handle::{
     BufferId, CommandListId, CommandListTag, ComputePipelineId, DescriptorHeapId, FenceId,
-    GraphicsPipelineId, QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId,
+    GraphicsPipelineId, HeapId, HeapTag, QueryHeapId, RootSignatureId, SwapchainId, TextureId,
+    TextureViewId,
 };
 use gantry_host_api::pipeline::{
     check_depth_bias, check_depth_bounds_format, check_depth_bounds_range,
@@ -160,8 +161,9 @@ use gantry_host_api::pipeline::{
 };
 use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, GpuAddress, HostToken, MappedRange, MemoryClass, TextureDesc,
-    TextureDimension, TextureViewDesc, TextureViewDimension,
+    BufferDesc, BufferUsage, Format, GpuAddress, HostToken, MappedRange, MemoryClass,
+    MemoryHeapDesc, MemoryRequirements, TextureDesc, TextureDimension, TextureViewDesc,
+    TextureViewDimension,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
@@ -222,7 +224,9 @@ mod execution;
 mod heaps;
 mod mesh;
 mod pipelines;
+mod placed;
 mod present;
+use placed::VkBuffer;
 mod queries;
 mod records;
 mod roots;
@@ -394,8 +398,9 @@ pub struct VkHost {
     roots: RwLock<Roots<SignaturePayload, VkPipeline>>,
     heaps: RwLock<Heaps<Buffer>>,
     queries: RwLock<Queries<vk::QueryPool>>,
-    buffers: RwLock<BufferTable<Buffer>>,
+    buffers: RwLock<BufferTable<VkBuffer>>,
     textures: RwLock<TextureTable<VkTexture, VkView>>,
+    placed_heaps: RwLock<Registry<HeapTag, Arc<placed::HeapBacking>>>,
     /// Lazily compiled compute clamp pass for GPU-counted `dispatch_indirect_ex` (leaf lock).
     clamp_dispatch: Mutex<Option<ClampDispatchPipeline>>,
     /// Host-owned Vulkan pipeline cache shared across graphics, compute, and
@@ -416,12 +421,21 @@ pub struct VkHost {
     context: Context,
 }
 
+struct ImageSpec {
+    format: vk::Format,
+    ty: vk::ImageType,
+    usage: vk::ImageUsageFlags,
+    flags: vk::ImageCreateFlags,
+    view_formats: Option<[vk::Format; 2]>,
+}
+
 /// A texture's image and the memory bound to it. A swapchain image has no
 /// allocation: the swapchain owns it and destroys it.
 #[derive(Debug)]
 struct VkTexture {
     image: vk::Image,
     allocation: Option<Allocation>,
+    placed_heap: Option<Arc<placed::HeapBacking>>,
 }
 
 /// A command list's Vulkan objects: its own pool and the one primary buffer
@@ -675,6 +689,7 @@ impl VkHost {
         features.dual_source_blend =
             context.features.dual_src_blend && limits.max_fragment_dual_src_attachments > 0;
         features.separate_depth_stencil_layouts = context.features.separate_depth_stencil_layouts;
+        features.placed_resources = true;
         let mesh_loader = context
             .features
             .mesh_shader
@@ -720,6 +735,7 @@ impl VkHost {
             queries: RwLock::new(Queries::new()),
             buffers: RwLock::new(BufferTable::new(token)),
             textures: RwLock::new(TextureTable::new()),
+            placed_heaps: RwLock::new(Registry::new()),
             clamp_dispatch: Mutex::new(None),
             pipeline_cache,
             allocator,
@@ -1256,13 +1272,13 @@ impl VkHost {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn buffers_read(&self) -> RwLockReadGuard<'_, BufferTable<Buffer>> {
+    fn buffers_read(&self) -> RwLockReadGuard<'_, BufferTable<VkBuffer>> {
         self.buffers
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn buffers_write(&self) -> RwLockWriteGuard<'_, BufferTable<Buffer>> {
+    fn buffers_write(&self) -> RwLockWriteGuard<'_, BufferTable<VkBuffer>> {
         self.buffers
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -1415,11 +1431,93 @@ impl VkHost {
         }
     }
 
+    fn prepare_image_spec(
+        &self,
+        desc: &TextureDesc,
+        extra_flags: vk::ImageCreateFlags,
+    ) -> GpuResult<ImageSpec> {
+        let format = check_texture_desc(desc, &self.features)?;
+        let (instance, pd) = (&self.context.instance, self.context.pd);
+        // RFC 0011 section 6.3: the format's own features answer for each
+        // requested usage first, so a refusal names the format and the usage.
+        // An sRGB/linear pair also lets the partner carry a usage a view
+        // exercises (storage, typically, is linear only): the image is then
+        // created extended-usage, with both formats listed.
+        let offered = self.format_features(format);
+        let partner = srgb_partner(desc.format)
+            .and_then(vk_format)
+            .map(|partner| self.format_features(partner));
+        let extended = check_format_usage_via_partner(desc.format, desc.usage, offered, partner)?;
+        let r64_atomic = desc.format == Format::R32G32Uint
+            && desc.usage.unordered_access
+            && self.r64_storage_atomic_supported();
+        let (usage, mut flags) = (
+            image_usage(desc.usage),
+            image_flags(desc, extended) | extra_flags,
+        );
+        if r64_atomic {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+        }
+        let ty = match desc.dimension {
+            TextureDimension::D1 => vk::ImageType::TYPE_1D,
+            TextureDimension::D2 => vk::ImageType::TYPE_2D,
+            TextureDimension::D3 => vk::ImageType::TYPE_3D,
+        };
+        let tiling = vk::ImageTiling::OPTIMAL;
+        let view_formats = if r64_atomic {
+            Some([vk::Format::R32G32_UINT, vk::Format::R64_UINT])
+        } else {
+            image_view_formats(desc)
+        };
+        // The query carries the creation's flags and format list, so the
+        // limits are those of the image about to be made.
+        let mut query_list = image_format_list(view_formats.as_ref());
+        let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(ty)
+            .tiling(tiling)
+            .usage(usage)
+            .flags(flags);
+        if view_formats.is_some() {
+            query = query.push_next(&mut query_list);
+        }
+        let mut properties = vk::ImageFormatProperties2::default();
+        unsafe {
+            instance.get_physical_device_image_format_properties2(pd, &query, &mut properties)
+        }
+        .map_err(|result| image_query_error(result, extended, desc, offered))?;
+        let limits = properties.image_format_properties;
+        check_image_limits(desc, &limits)?;
+        Ok(ImageSpec {
+            format,
+            ty,
+            usage,
+            flags,
+            view_formats,
+        })
+    }
+
+    fn release_buffer(&self, buffer: VkBuffer) {
+        if buffer.placed_heap.is_some() {
+            unsafe {
+                self.context
+                    .device
+                    .destroy_buffer(buffer.inner.buffer, None)
+            };
+            // `buffer.placed_heap` drops here, freeing the heap memory once
+            // every bound resource and the HeapId itself are gone.
+        } else {
+            self.allocator.destroy_buffer(buffer.inner);
+        }
+    }
+
     fn release_texture(&self, texture: VkTexture) {
         // A swapchain image is its swapchain's to destroy.
         if let Some(allocation) = texture.allocation {
             unsafe { self.context.device.destroy_image(texture.image, None) };
             self.allocator.free(allocation);
+        } else if texture.placed_heap.is_some() {
+            unsafe { self.context.device.destroy_image(texture.image, None) };
         }
     }
 
@@ -2131,7 +2229,7 @@ impl VkHost {
     fn collect_vertex_bindings(
         &self,
         plan: &DrawPlan,
-        buffers: &BufferTable<Buffer>,
+        buffers: &BufferTable<VkBuffer>,
     ) -> GpuResult<(Vec<(u32, draws::VertexBinding, vk::Buffer)>, Vec<Used>)> {
         let mut used = Vec::with_capacity(plan.vertex.len() + 3);
         let mut vertex = Vec::with_capacity(plan.vertex.len());
@@ -2483,7 +2581,7 @@ struct RecordTables<'a> {
     roots: RwLockReadGuard<'a, Roots<SignaturePayload, VkPipeline>>,
     heaps: RwLockReadGuard<'a, Heaps<Buffer>>,
     queries: RwLockReadGuard<'a, Queries<vk::QueryPool>>,
-    buffers: RwLockReadGuard<'a, BufferTable<Buffer>>,
+    buffers: RwLockReadGuard<'a, BufferTable<VkBuffer>>,
     textures: RwLockReadGuard<'a, TextureTable<VkTexture, VkView>>,
     epochs: (u64, u64, u64),
 }
@@ -2566,7 +2664,7 @@ impl Drop for VkHost {
             .unwrap_or_else(|poison| poison.into_inner())
             .drain();
         for buffer in leaked {
-            self.allocator.destroy_buffer(buffer);
+            self.release_buffer(buffer);
         }
         let (images, views) = self
             .textures
@@ -2579,6 +2677,13 @@ impl Drop for VkHost {
         for texture in images {
             self.release_texture(texture);
         }
+        // Placed heaps drop after all buffers and textures bound to them are destroyed.
+        let _placed_heaps: Vec<_> = self
+            .placed_heaps
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain()
+            .collect();
         let submission = self
             .submission
             .get_mut()
@@ -3216,9 +3321,15 @@ impl HostGpu for VkHost {
             self.allocator.destroy_buffer(buffer);
             return Err(error);
         }
-        Ok(self
-            .buffers_write()
-            .insert_with_address(*desc, host_base, buffer.address, buffer))
+        Ok(self.buffers_write().insert_with_address(
+            *desc,
+            host_base,
+            buffer.address,
+            VkBuffer {
+                inner: buffer,
+                placed_heap: None,
+            },
+        ))
     }
 
     fn host_memory_import_alignment(&self) -> Option<u64> {
@@ -3251,9 +3362,15 @@ impl HostGpu for VkHost {
             self.allocator.destroy_buffer(buffer);
             return Err(error);
         }
-        Ok(self
-            .buffers_write()
-            .insert_with_address(*desc, host_base, buffer.address, buffer))
+        Ok(self.buffers_write().insert_with_address(
+            *desc,
+            host_base,
+            buffer.address,
+            VkBuffer {
+                inner: buffer,
+                placed_heap: None,
+            },
+        ))
     }
 
     fn destroy_buffer(&self, buffer: BufferId) {
@@ -3264,7 +3381,7 @@ impl HostGpu for VkHost {
             released
         };
         if let Some(buffer) = released {
-            self.allocator.destroy_buffer(buffer);
+            self.release_buffer(buffer);
         }
     }
 
@@ -3279,6 +3396,24 @@ impl HostGpu for VkHost {
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
         let mut table = self.buffers_write();
         let address = table.map(buffer, offset, size)?;
+        if let Ok(vk_buf) = table.payload(buffer) {
+            if let Some(heap) = vk_buf.placed_heap.as_ref() {
+                if !heap.host_coherent {
+                    let range = placed::mapped_memory_range(
+                        heap.memory,
+                        vk_buf.inner.allocation.offset + offset,
+                        size,
+                        heap.size,
+                        self.context.limits.non_coherent_atom_size,
+                    );
+                    let _ = unsafe {
+                        self.context
+                            .device
+                            .invalidate_mapped_memory_ranges(&[range])
+                    };
+                }
+            }
+        }
         let token = table.token();
         // SAFETY: `address` is `offset` bytes into the persistent mapping of
         // the buffer's allocation, which holds at least `desc.size` bytes, and
@@ -3296,6 +3431,24 @@ impl HostGpu for VkHost {
         // device writes to the host, so the unmap is bookkeeping.
         let released = {
             let mut buffers = self.buffers_write();
+            if let Ok(vk_buf) = buffers.payload(range.buffer()) {
+                if let Some(heap) = vk_buf.placed_heap.as_ref() {
+                    if !heap.host_coherent {
+                        let flush_range = placed::mapped_memory_range(
+                            heap.memory,
+                            vk_buf.inner.allocation.offset + range.offset(),
+                            range.len(),
+                            heap.size,
+                            self.context.limits.non_coherent_atom_size,
+                        );
+                        let _ = unsafe {
+                            self.context
+                                .device
+                                .flush_mapped_memory_ranges(&[flush_range])
+                        };
+                    }
+                }
+            }
             let released = buffers.unmap(&range);
             if released.is_some() {
                 self.bump_buf_destroy_epoch();
@@ -3303,66 +3456,19 @@ impl HostGpu for VkHost {
             released
         };
         if let Some(buffer) = released {
-            self.allocator.destroy_buffer(buffer);
+            self.release_buffer(buffer);
         }
     }
 
     // ── textures and views ───────────────────────────────────────────────────
 
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-        let format = check_texture_desc(desc, &self.features)?;
-        let (instance, pd) = (&self.context.instance, self.context.pd);
-        // RFC 0011 section 6.3: the format's own features answer for each
-        // requested usage first, so a refusal names the format and the usage.
-        // An sRGB/linear pair also lets the partner carry a usage a view
-        // exercises (storage, typically, is linear only): the image is then
-        // created extended-usage, with both formats listed.
-        let offered = self.format_features(format);
-        let partner = srgb_partner(desc.format)
-            .and_then(vk_format)
-            .map(|partner| self.format_features(partner));
-        let extended = check_format_usage_via_partner(desc.format, desc.usage, offered, partner)?;
-        let r64_atomic = desc.format == Format::R32G32Uint
-            && desc.usage.unordered_access
-            && self.r64_storage_atomic_supported();
-        let (usage, mut flags) = (image_usage(desc.usage), image_flags(desc, extended));
-        if r64_atomic {
-            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
-        }
-        let ty = match desc.dimension {
-            TextureDimension::D1 => vk::ImageType::TYPE_1D,
-            TextureDimension::D2 => vk::ImageType::TYPE_2D,
-            TextureDimension::D3 => vk::ImageType::TYPE_3D,
-        };
-        let tiling = vk::ImageTiling::OPTIMAL;
-        let view_formats = if r64_atomic {
-            Some([vk::Format::R32G32_UINT, vk::Format::R64_UINT])
-        } else {
-            image_view_formats(desc)
-        };
-        // The query carries the creation's flags and format list, so the
-        // limits are those of the image about to be made.
-        let mut query_list = image_format_list(view_formats.as_ref());
-        let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(format)
-            .ty(ty)
-            .tiling(tiling)
-            .usage(usage)
-            .flags(flags);
-        if view_formats.is_some() {
-            query = query.push_next(&mut query_list);
-        }
-        let mut properties = vk::ImageFormatProperties2::default();
-        unsafe {
-            instance.get_physical_device_image_format_properties2(pd, &query, &mut properties)
-        }
-        .map_err(|result| image_query_error(result, extended, desc, offered))?;
-        let limits = properties.image_format_properties;
-        check_image_limits(desc, &limits)?;
+        let spec = self.prepare_image_spec(desc, vk::ImageCreateFlags::empty())?;
+        let mut create_list = image_format_list(spec.view_formats.as_ref());
         let info = vk::ImageCreateInfo::default()
-            .flags(flags)
-            .image_type(ty)
-            .format(format)
+            .flags(spec.flags)
+            .image_type(spec.ty)
+            .format(spec.format)
             .extent(vk::Extent3D {
                 width: desc.width,
                 height: desc.height,
@@ -3371,12 +3477,11 @@ impl HostGpu for VkHost {
             .mip_levels(desc.mip_levels)
             .array_layers(desc.array_layers)
             .samples(vk::SampleCountFlags::from_raw(desc.sample_count))
-            .tiling(tiling)
-            .usage(usage)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(spec.usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
-        let mut create_list = image_format_list(view_formats.as_ref());
-        let info = if view_formats.is_some() {
+        let info = if spec.view_formats.is_some() {
             info.push_next(&mut create_list)
         } else {
             info
@@ -3400,6 +3505,7 @@ impl HostGpu for VkHost {
         let texture = VkTexture {
             image,
             allocation: Some(allocation),
+            placed_heap: None,
         };
         let ready = bound
             .map_err(vk_error)
@@ -5186,5 +5292,253 @@ impl HostGpu for VkHost {
         let used = [Used::View(view), Used::Texture(found.view.texture)];
         entry.list.uses(&used);
         Ok(())
+    }
+
+    // ── placed resources & aliased heaps (RFC 0021) ──────────────────────────
+
+    fn buffer_memory_requirements(&self, desc: &BufferDesc) -> GpuResult<MemoryRequirements> {
+        check_buffer_desc(desc, self.features.max_buffer_bytes)?;
+        let size = desc.size.max(1);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(buffer_usage(desc.usage) | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let device = &self.context.device;
+        let buffer = unsafe { device.create_buffer(&info, None) }.map_err(vk_error)?;
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        unsafe { device.destroy_buffer(buffer, None) };
+        let granularity = self.context.limits.buffer_image_granularity.max(1);
+        Ok(MemoryRequirements {
+            size: req.size,
+            alignment: req.alignment.max(granularity).max(1),
+        })
+    }
+
+    fn texture_memory_requirements(&self, desc: &TextureDesc) -> GpuResult<MemoryRequirements> {
+        let spec = self.prepare_image_spec(desc, vk::ImageCreateFlags::ALIAS)?;
+        let mut create_list = image_format_list(spec.view_formats.as_ref());
+        let info = vk::ImageCreateInfo::default()
+            .flags(spec.flags)
+            .image_type(spec.ty)
+            .format(spec.format)
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: desc.depth,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(vk::SampleCountFlags::from_raw(desc.sample_count))
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(spec.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let info = if spec.view_formats.is_some() {
+            info.push_next(&mut create_list)
+        } else {
+            info
+        };
+        let device = &self.context.device;
+        let image = unsafe { device.create_image(&info, None) }.map_err(vk_error)?;
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        unsafe { device.destroy_image(image, None) };
+        let granularity = self.context.limits.buffer_image_granularity.max(1);
+        Ok(MemoryRequirements {
+            size: req.size,
+            alignment: req.alignment.max(granularity).max(1),
+        })
+    }
+
+    fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+        let mem = unsafe {
+            self.context
+                .instance
+                .get_physical_device_memory_properties(self.context.pd)
+        };
+        let backing =
+            placed::allocate_heap_backing(Arc::clone(&self.context.device), &mem, desc, true)?;
+        Ok(self
+            .placed_heaps
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(backing))
+    }
+
+    fn destroy_heap(&self, heap: HeapId) {
+        let _removed = self
+            .placed_heaps
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(heap);
+    }
+
+    fn create_placed_buffer(
+        &self,
+        heap: HeapId,
+        offset: u64,
+        desc: &BufferDesc,
+    ) -> GpuResult<BufferId> {
+        let backing = Arc::clone(
+            self.placed_heaps
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(heap)?,
+        );
+        check_buffer_desc(desc, self.features.max_buffer_bytes)?;
+        if desc.memory != backing.memory_class {
+            return Err(GpuError::InvalidArgument(
+                "placed buffer memory class mismatch",
+            ));
+        }
+        let size = desc.size.max(1);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(buffer_usage(desc.usage) | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let device = &self.context.device;
+        let vk_buf = unsafe { device.create_buffer(&info, None) }.map_err(vk_error)?;
+        let req = unsafe { device.get_buffer_memory_requirements(vk_buf) };
+        if backing.memory_type_index >= 32
+            || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
+        {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(GpuError::InvalidArgument(
+                "placed buffer is incompatible with heap memory type",
+            ));
+        }
+        let granularity = self.context.limits.buffer_image_granularity.max(1);
+        let align = req.alignment.max(granularity).max(1);
+        if offset % align != 0 {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(GpuError::InvalidArgument(
+                "placed buffer offset is not aligned",
+            ));
+        }
+        let Some(end) = offset.checked_add(req.size) else {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(GpuError::OutOfRange);
+        };
+        if end > backing.size {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(GpuError::OutOfRange);
+        }
+        if let Err(err) = unsafe { device.bind_buffer_memory(vk_buf, backing.memory, offset) } {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(vk_error(err));
+        }
+        let address = unsafe {
+            device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(vk_buf))
+        };
+        let host_base = backing.mapped.map(|base| base + offset);
+        if let Err(err) = check_placement(desc, address, host_base) {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(err);
+        }
+        let buffer = Buffer {
+            buffer: vk_buf,
+            allocation: Allocation {
+                block: u32::MAX,
+                offset,
+                size: req.size,
+                memory: backing.memory,
+                mapped: host_base,
+            },
+            size,
+            address,
+        };
+        Ok(self.buffers_write().insert_with_address(
+            *desc,
+            host_base,
+            address,
+            VkBuffer {
+                inner: buffer,
+                placed_heap: Some(backing),
+            },
+        ))
+    }
+
+    fn create_placed_texture(
+        &self,
+        heap: HeapId,
+        offset: u64,
+        desc: &TextureDesc,
+    ) -> GpuResult<TextureId> {
+        let backing = Arc::clone(
+            self.placed_heaps
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(heap)?,
+        );
+        if desc.memory != backing.memory_class {
+            return Err(GpuError::InvalidArgument(
+                "placed texture memory class mismatch",
+            ));
+        }
+        let spec = self.prepare_image_spec(desc, vk::ImageCreateFlags::ALIAS)?;
+        let mut create_list = image_format_list(spec.view_formats.as_ref());
+        let info = vk::ImageCreateInfo::default()
+            .flags(spec.flags)
+            .image_type(spec.ty)
+            .format(spec.format)
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: desc.depth,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(vk::SampleCountFlags::from_raw(desc.sample_count))
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(spec.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let info = if spec.view_formats.is_some() {
+            info.push_next(&mut create_list)
+        } else {
+            info
+        };
+        let device = &self.context.device;
+        let image = unsafe { device.create_image(&info, None) }.map_err(vk_error)?;
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        if backing.memory_type_index >= 32
+            || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
+        {
+            unsafe { device.destroy_image(image, None) };
+            return Err(GpuError::InvalidArgument(
+                "placed texture is incompatible with heap memory type",
+            ));
+        }
+        let granularity = self.context.limits.buffer_image_granularity.max(1);
+        let align = req.alignment.max(granularity).max(1);
+        if offset % align != 0 {
+            unsafe { device.destroy_image(image, None) };
+            return Err(GpuError::InvalidArgument(
+                "placed texture offset is not aligned",
+            ));
+        }
+        let Some(end) = offset.checked_add(req.size) else {
+            unsafe { device.destroy_image(image, None) };
+            return Err(GpuError::OutOfRange);
+        };
+        if end > backing.size {
+            unsafe { device.destroy_image(image, None) };
+            return Err(GpuError::OutOfRange);
+        }
+        let bound = unsafe { device.bind_image_memory(image, backing.memory, offset) };
+        let texture = VkTexture {
+            image,
+            allocation: None,
+            placed_heap: Some(backing),
+        };
+        let ready = bound
+            .map_err(vk_error)
+            .and_then(|()| self.initial_transition(desc, image));
+        match ready {
+            Ok(ready) => Ok(self.textures_write().insert(*desc, texture, ready)),
+            Err(error) => {
+                self.release_texture(texture);
+                Err(error)
+            }
+        }
     }
 }

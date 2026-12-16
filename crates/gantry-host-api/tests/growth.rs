@@ -471,6 +471,30 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
         "host memory import",
     );
 
+    // Placed resources & aliased heaps (RFC 0021).
+    let placed_tex_desc =
+        TextureDesc::texture_2d(16, 16, Format::R8G8B8A8Unorm, TextureUsage::RENDER_TARGET);
+    let placed_heap_desc = gantry_host_api::MemoryHeapDesc::new(64 * 1024, MemoryClass::Device);
+    unsupported(
+        host.buffer_memory_requirements(&host_import_desc),
+        "placed resources",
+    );
+    unsupported(
+        host.texture_memory_requirements(&placed_tex_desc),
+        "placed resources",
+    );
+    unsupported(host.create_heap(&placed_heap_desc), "placed resources");
+    let stale_heap = gantry_host_api::HeapId::new(0, 0);
+    host.destroy_heap(stale_heap);
+    unsupported(
+        host.create_placed_buffer(stale_heap, 0, &host_import_desc),
+        "placed resources",
+    );
+    unsupported(
+        host.create_placed_texture(stale_heap, 0, &placed_tex_desc),
+        "placed resources",
+    );
+
     // A refused call recorded nothing and left the lists recording: all three
     // close and submit, and the host's required surface works as before.
     host.end_command_list(graphics).unwrap();
@@ -630,7 +654,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change.
-const DEFAULTED: [&str; 34] = [
+const DEFAULTED: [&str; 40] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -674,6 +698,13 @@ const DEFAULTED: [&str; 34] = [
     // Host memory import, appended in declaration order.
     "host_memory_import_alignment",
     "import_host_buffer",
+    // Placed resources & aliased heaps (RFC 0021), appended in declaration order.
+    "buffer_memory_requirements",
+    "texture_memory_requirements",
+    "create_heap",
+    "destroy_heap",
+    "create_placed_buffer",
+    "create_placed_texture",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether

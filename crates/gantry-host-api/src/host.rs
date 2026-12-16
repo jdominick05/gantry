@@ -70,14 +70,17 @@ use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
 use crate::handle::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
-    QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId, TilePoolId,
+    HeapId, QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId, TilePoolId,
 };
 use crate::pipeline::{
     ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, MeshPipelineDesc,
     MeshPipelineDescEx, RootSignatureDesc, RootSignatureDescEx,
 };
 use crate::query::{QueryHeapDesc, QueryRange};
-use crate::resource::{BufferDesc, GpuAddress, MappedRange, TextureDesc, TextureViewDesc};
+use crate::resource::{
+    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements, TextureDesc,
+    TextureViewDesc,
+};
 use crate::sparse::{TileMapping, TilePoolDesc};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
@@ -1011,5 +1014,71 @@ pub trait HostGpu: Send + Sync {
     unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
         let _ = (desc, host_ptr);
         Err(crate::GpuError::Unsupported("host memory import"))
+    }
+
+    // ── placed resources & aliased heaps (RFC 0021) ──────────────────────────
+
+    /// Query the heap size and offset alignment required to place a buffer
+    /// described by `desc` inside a [`MemoryHeapDesc`] heap.
+    ///
+    /// Requires [`Features::placed_resources`]; default answers
+    /// `Unsupported("placed resources")`.
+    fn buffer_memory_requirements(&self, desc: &BufferDesc) -> GpuResult<MemoryRequirements> {
+        let _ = desc;
+        Err(crate::GpuError::Unsupported("placed resources"))
+    }
+
+    /// Query the heap size and offset alignment required to place a texture
+    /// described by `desc` inside a [`MemoryHeapDesc`] heap.
+    ///
+    /// Requires [`Features::placed_resources`]; default answers
+    /// `Unsupported("placed resources")`.
+    fn texture_memory_requirements(&self, desc: &TextureDesc) -> GpuResult<MemoryRequirements> {
+        let _ = desc;
+        Err(crate::GpuError::Unsupported("placed resources"))
+    }
+
+    /// Allocate an explicit GPU memory heap for placed and aliased resources.
+    ///
+    /// Requires [`Features::placed_resources`]; default answers
+    /// `Unsupported("placed resources")`.
+    fn create_heap(&self, desc: &MemoryHeapDesc) -> GpuResult<HeapId> {
+        let _ = desc;
+        Err(crate::GpuError::Unsupported("placed resources"))
+    }
+
+    /// Release a heap handle. Placed resources already bound to the heap keep
+    /// its backing memory alive until they are destroyed. A no-op for an
+    /// unknown or already-destroyed id.
+    fn destroy_heap(&self, heap: HeapId) {
+        let _ = heap;
+    }
+
+    /// Create a buffer placed at `offset` bytes inside `heap`.
+    ///
+    /// Requires [`Features::placed_resources`]; default answers
+    /// `Unsupported("placed resources")`.
+    fn create_placed_buffer(
+        &self,
+        heap: HeapId,
+        offset: u64,
+        desc: &BufferDesc,
+    ) -> GpuResult<BufferId> {
+        let _ = (heap, offset, desc);
+        Err(crate::GpuError::Unsupported("placed resources"))
+    }
+
+    /// Create a texture placed at `offset` bytes inside `heap`.
+    ///
+    /// Requires [`Features::placed_resources`]; default answers
+    /// `Unsupported("placed resources")`.
+    fn create_placed_texture(
+        &self,
+        heap: HeapId,
+        offset: u64,
+        desc: &TextureDesc,
+    ) -> GpuResult<TextureId> {
+        let _ = (heap, offset, desc);
+        Err(crate::GpuError::Unsupported("placed resources"))
     }
 }

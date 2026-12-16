@@ -879,6 +879,22 @@ fn heap_roots_are_forwarded_and_unrecordable() {
             ..
         })
     ));
+
+    let host = RecordingHost::new(Box::new(MockHost::new()));
+    assert_eq!(
+        host.create_heap(&crate::resource::MemoryHeapDesc::new(
+            64 * 1024,
+            MemoryClass::Device,
+        )),
+        Err(GpuError::Unsupported("placed resources"))
+    );
+    assert!(matches!(
+        host.trace(),
+        Err(TraceError::Unrecordable {
+            call: "create_heap",
+            ..
+        })
+    ));
 }
 
 #[test]

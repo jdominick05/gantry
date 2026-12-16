@@ -2967,3 +2967,174 @@ fn vkhost_dispatch_indirect_ex_multi_and_gpu_count_on_gpu() {
     drop(vk);
     assert_validation_clean(before);
 }
+
+#[test]
+fn placed_resources_and_aliased_heaps_on_vkhost() {
+    use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind, SubmitDesc};
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
+    };
+    use gantry_host_api::{GpuError, MemoryHeapDesc};
+
+    let Some(device) = device() else {
+        return;
+    };
+    let _device = lock();
+    let before = validation_errors();
+    let vk = vkhost(device);
+    assert!(vk.features().placed_resources);
+
+    let buf_desc = BufferDesc::new(256, BufferUsage::STAGING);
+    let tex_desc =
+        TextureDesc::texture_2d(16, 16, Format::R8G8B8A8Unorm, TextureUsage::RENDER_TARGET);
+    let buf_req = vk.buffer_memory_requirements(&buf_desc).unwrap();
+    let tex_req = vk.texture_memory_requirements(&tex_desc).unwrap();
+    assert!(buf_req.size >= 256);
+    assert!(buf_req.alignment.is_power_of_two());
+    assert!(tex_req.size > 0);
+    assert!(tex_req.alignment.is_power_of_two());
+
+    assert!(matches!(
+        vk.create_heap(&MemoryHeapDesc::new(0, MemoryClass::Device)),
+        Err(GpuError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        vk.create_heap(&MemoryHeapDesc::new(64 * 1024, MemoryClass::Device).with_alignment(0)),
+        Err(GpuError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        vk.create_heap(&MemoryHeapDesc::new(64 * 1024, MemoryClass::Device).with_alignment(3)),
+        Err(GpuError::InvalidArgument(_))
+    ));
+
+    let dev_size = buf_req.size.max(tex_req.size).max(64 * 1024);
+    let dev_align = buf_req.alignment.max(tex_req.alignment);
+    let dev_heap = vk
+        .create_heap(
+            &gantry_host_api::MemoryHeapDesc::new(dev_size, MemoryClass::Device)
+                .with_alignment(dev_align),
+        )
+        .unwrap();
+    let upload_heap = vk
+        .create_heap(&gantry_host_api::MemoryHeapDesc::new(
+            64 * 1024,
+            MemoryClass::Upload,
+        ))
+        .unwrap();
+    let readback_heap = vk
+        .create_heap(&gantry_host_api::MemoryHeapDesc::new(
+            64 * 1024,
+            MemoryClass::Readback,
+        ))
+        .unwrap();
+
+    // Validation checks.
+    assert!(matches!(
+        vk.create_placed_buffer(dev_heap, 0, &buf_desc.in_memory(MemoryClass::Upload)),
+        Err(GpuError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        vk.create_placed_buffer(dev_heap, dev_size, &buf_desc),
+        Err(GpuError::OutOfRange)
+    ));
+    if buf_req.alignment > 1 {
+        assert!(matches!(
+            vk.create_placed_buffer(dev_heap, 1, &buf_desc),
+            Err(GpuError::InvalidArgument(_))
+        ));
+    }
+
+    let placed_upload = vk
+        .create_placed_buffer(upload_heap, 0, &buf_desc.in_memory(MemoryClass::Upload))
+        .unwrap();
+    let placed_readback = vk
+        .create_placed_buffer(readback_heap, 0, &buf_desc.in_memory(MemoryClass::Readback))
+        .unwrap();
+    let placed_dev_buf = vk.create_placed_buffer(dev_heap, 0, &buf_desc).unwrap();
+    let placed_dev_tex = vk.create_placed_texture(dev_heap, 0, &tex_desc).unwrap();
+    assert!(vk.buffer_address(placed_dev_buf).unwrap() != 0);
+
+    // Destroy heaps before resources to verify Arc<HeapBacking> keeps VkDeviceMemory alive.
+    vk.destroy_heap(dev_heap);
+    vk.destroy_heap(upload_heap);
+    vk.destroy_heap(readback_heap);
+    assert_eq!(
+        vk.create_placed_buffer(dev_heap, 0, &buf_desc),
+        Err(GpuError::InvalidHandle)
+    );
+
+    let pattern: Vec<u8> = (0..256).map(|i| (i as u8).wrapping_mul(3)).collect();
+    {
+        let mut map = vk.map_buffer(placed_upload, 0, 256).unwrap();
+        map.write(0, &pattern).unwrap();
+        vk.unmap_buffer(map);
+    }
+
+    let list = vk.create_command_list(CommandListKind::Compute).unwrap();
+    vk.begin_command_list(list).unwrap();
+    vk.barriers(
+        list,
+        &[
+            Barrier::buffer(
+                placed_upload,
+                ResourceState::Common,
+                ResourceState::CopySource,
+            ),
+            Barrier::buffer(
+                placed_dev_buf,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+        ],
+    )
+    .unwrap();
+    vk.copy_buffer(
+        list,
+        &BufferCopy::new(BufferRange::new(placed_upload, 0, 256), placed_dev_buf, 0),
+    )
+    .unwrap();
+    vk.barriers(
+        list,
+        &[
+            Barrier::buffer(
+                placed_dev_buf,
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            ),
+            Barrier::buffer(
+                placed_readback,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+        ],
+    )
+    .unwrap();
+    vk.copy_buffer(
+        list,
+        &BufferCopy::new(BufferRange::new(placed_dev_buf, 0, 256), placed_readback, 0),
+    )
+    .unwrap();
+    vk.end_command_list(list).unwrap();
+
+    let fence = vk.create_fence(0).unwrap();
+    vk.submit(&SubmitDesc::new(&[list]).signalling(fence, 1))
+        .unwrap();
+    vk.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+
+    let mut readback = vec![0u8; 256];
+    {
+        let mut map = vk.map_buffer(placed_readback, 0, 256).unwrap();
+        map.read(0, &mut readback).unwrap();
+        vk.unmap_buffer(map);
+    }
+    assert_eq!(readback, pattern);
+
+    vk.destroy_fence(fence);
+    vk.destroy_command_list(list);
+    vk.destroy_texture(placed_dev_tex);
+    vk.destroy_buffer(placed_dev_buf);
+    vk.destroy_buffer(placed_readback);
+    vk.destroy_buffer(placed_upload);
+    drop(vk);
+    assert_validation_clean(before);
+}

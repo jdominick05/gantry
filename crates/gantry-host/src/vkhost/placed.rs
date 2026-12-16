@@ -1,0 +1,401 @@
+//! Explicit GPU memory heaps and placed/aliased resources (RFC 0021).
+
+use std::ops::Deref;
+use std::sync::Arc;
+
+use ash::vk;
+use gantry_host_api::resource::{MemoryClass, MemoryHeapDesc};
+use gantry_host_api::{GpuError, GpuResult};
+
+use crate::resources::Buffer;
+
+/// Reference-counted `VkDeviceMemory` backing an explicit [`HeapId`](gantry_host_api::HeapId).
+///
+/// `destroy_heap` removes the handle from `VkHost::placed_heaps` immediately,
+/// while every placed buffer or texture holds a cloned `Arc<HeapBacking>` so
+/// the underlying `VkDeviceMemory` outlives all bound resources and is freed
+/// only after the last one is destroyed.
+pub(crate) struct HeapBacking {
+    device: Arc<ash::Device>,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) size: u64,
+    pub(crate) memory_class: MemoryClass,
+    pub(crate) memory_type_index: u32,
+    pub(crate) mapped: Option<u64>,
+    pub(crate) host_coherent: bool,
+}
+
+impl std::fmt::Debug for HeapBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeapBacking")
+            .field("memory", &self.memory)
+            .field("size", &self.size)
+            .field("memory_class", &self.memory_class)
+            .field("memory_type_index", &self.memory_type_index)
+            .field("mapped", &self.mapped)
+            .field("host_coherent", &self.host_coherent)
+            .finish()
+    }
+}
+
+impl Drop for HeapBacking {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mapped.is_some() {
+                self.device.unmap_memory(self.memory);
+            }
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// A `BufferTable` entry: either an allocator-owned buffer or a placed buffer
+/// keeping its parent [`HeapBacking`] alive.
+#[derive(Debug)]
+pub(crate) struct VkBuffer {
+    pub(crate) inner: Buffer,
+    pub(crate) placed_heap: Option<Arc<HeapBacking>>,
+}
+
+impl Deref for VkBuffer {
+    type Target = Buffer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+fn find_memory_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    required: vk::MemoryPropertyFlags,
+    avoid: vk::MemoryPropertyFlags,
+) -> Option<(u32, bool)> {
+    let mut fallback = None;
+    for index in 0..mem.memory_type_count {
+        if bits & (1 << index) == 0 {
+            continue;
+        }
+        let flags = mem.memory_types[index as usize].property_flags;
+        if !flags.contains(required) {
+            continue;
+        }
+        let coherent = flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+        if avoid.is_empty() || !flags.contains(avoid) {
+            return Some((index, coherent));
+        }
+        fallback.get_or_insert((index, coherent));
+    }
+    fallback
+}
+
+/// Choose a Vulkan memory type index and whether it is `HOST_COHERENT` for a
+/// placed-resource heap of `class`.
+///
+/// For `MemoryClass::Device`, prefers a `DEVICE_LOCAL` type compatible with both
+/// buffers (`buffer_bits`) and optimal-tiling images (`image_bits`) so a single
+/// device heap can alias buffers and textures together.
+pub(crate) fn select_heap_memory_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    class: MemoryClass,
+    buffer_bits: u32,
+    image_bits: u32,
+) -> Option<(u32, bool)> {
+    match class {
+        MemoryClass::Device => {
+            let shared = buffer_bits & image_bits;
+            find_memory_type(
+                mem,
+                shared,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+            )
+            .or_else(|| {
+                find_memory_type(
+                    mem,
+                    buffer_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    vk::MemoryPropertyFlags::empty(),
+                )
+            })
+            .or_else(|| {
+                find_memory_type(
+                    mem,
+                    shared,
+                    vk::MemoryPropertyFlags::empty(),
+                    vk::MemoryPropertyFlags::empty(),
+                )
+            })
+            .or_else(|| {
+                find_memory_type(
+                    mem,
+                    buffer_bits,
+                    vk::MemoryPropertyFlags::empty(),
+                    vk::MemoryPropertyFlags::empty(),
+                )
+            })
+        }
+        MemoryClass::Upload => find_memory_type(
+            mem,
+            buffer_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .or_else(|| {
+            find_memory_type(
+                mem,
+                buffer_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+        })
+        .or_else(|| {
+            find_memory_type(
+                mem,
+                buffer_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                vk::MemoryPropertyFlags::empty(),
+            )
+        }),
+        MemoryClass::Readback => find_memory_type(
+            mem,
+            buffer_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::empty(),
+        )
+        .or_else(|| {
+            find_memory_type(
+                mem,
+                buffer_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                vk::MemoryPropertyFlags::empty(),
+            )
+        })
+        .or_else(|| {
+            find_memory_type(
+                mem,
+                buffer_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                vk::MemoryPropertyFlags::empty(),
+            )
+        }),
+    }
+}
+
+/// Probe `memoryTypeBits` for a general-purpose buffer and an optimal-tiling 2D image.
+pub(crate) fn probe_memory_type_bits(device: &ash::Device) -> GpuResult<(u32, u32)> {
+    let buf_info = vk::BufferCreateInfo::default()
+        .size(256)
+        .usage(
+            vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::UNIFORM_BUFFER
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buffer = unsafe { device.create_buffer(&buf_info, None) }.map_err(super::vk_error)?;
+    let buf_req = unsafe { device.get_buffer_memory_requirements(buffer) };
+    unsafe { device.destroy_buffer(buffer, None) };
+
+    let img_info = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::ALIAS)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D {
+            width: 64,
+            height: 64,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(
+            vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        )
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&img_info, None) }.map_err(super::vk_error)?;
+    let img_req = unsafe { device.get_image_memory_requirements(image) };
+    unsafe { device.destroy_image(image, None) };
+
+    Ok((buf_req.memory_type_bits, img_req.memory_type_bits))
+}
+
+/// Allocate a `VkDeviceMemory` heap and persistently map it when `desc.memory`
+/// is host-visible.
+pub(crate) fn allocate_heap_backing(
+    device: Arc<ash::Device>,
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    desc: &MemoryHeapDesc,
+    buffer_device_address: bool,
+) -> GpuResult<Arc<HeapBacking>> {
+    if desc.size == 0 {
+        return Err(GpuError::InvalidArgument("heap size must be non-zero"));
+    }
+    if desc.alignment == 0 || !desc.alignment.is_power_of_two() {
+        return Err(GpuError::InvalidArgument(
+            "heap alignment must be a non-zero power of two",
+        ));
+    }
+
+    let (buffer_bits, image_bits) = probe_memory_type_bits(&device)?;
+    let (memory_type_index, host_coherent) =
+        select_heap_memory_type(mem, desc.memory, buffer_bits, image_bits).ok_or(
+            GpuError::Unsupported("no compatible Vulkan memory type for heap"),
+        )?;
+
+    let mut alloc_flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(desc.size)
+        .memory_type_index(memory_type_index);
+    let alloc_info = if buffer_device_address {
+        alloc_info.push_next(&mut alloc_flags)
+    } else {
+        alloc_info
+    };
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }.map_err(|err| {
+        if err == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+            || err == vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        {
+            GpuError::OutOfMemory
+        } else {
+            super::vk_error(err)
+        }
+    })?;
+
+    let mapped = if desc.memory.is_host_visible() {
+        match unsafe { device.map_memory(memory, 0, desc.size, vk::MemoryMapFlags::empty()) } {
+            Ok(ptr) => Some(ptr as u64),
+            Err(err) => {
+                unsafe { device.free_memory(memory, None) };
+                return Err(super::vk_error(err));
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(Arc::new(HeapBacking {
+        device,
+        memory,
+        size: desc.size,
+        memory_class: desc.memory,
+        memory_type_index,
+        mapped,
+        host_coherent,
+    }))
+}
+
+/// Align `[offset, offset + size)` to `non_coherent_atom_size` within `[0, heap_size]`
+/// and return a `vk::MappedMemoryRange`.
+pub(crate) fn mapped_memory_range(
+    memory: vk::DeviceMemory,
+    offset: u64,
+    size: u64,
+    heap_size: u64,
+    atom_size: u64,
+) -> vk::MappedMemoryRange<'static> {
+    let atom = atom_size.max(1);
+    let start = (offset / atom) * atom;
+    let raw_end = offset.saturating_add(size).min(heap_size);
+    let aligned_end = raw_end
+        .saturating_add(atom - 1)
+        .checked_div(atom)
+        .map_or(heap_size, |n| n.saturating_mul(atom))
+        .min(heap_size);
+    let range_size = if aligned_end >= heap_size {
+        vk::WHOLE_SIZE
+    } else {
+        aligned_end.saturating_sub(start)
+    };
+    vk::MappedMemoryRange::default()
+        .memory(memory)
+        .offset(start)
+        .size(range_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discrete_gpu_mem_props() -> vk::PhysicalDeviceMemoryProperties {
+        let mut props = vk::PhysicalDeviceMemoryProperties::default();
+        props.memory_type_count = 4;
+        // 0: System RAM (HOST_VISIBLE | HOST_COHERENT)
+        props.memory_types[0].property_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // 1: VRAM (DEVICE_LOCAL)
+        props.memory_types[1].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        // 2: ReBAR (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT)
+        props.memory_types[2].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        // 3: Cached system RAM (HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)
+        props.memory_types[3].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED;
+        props
+    }
+
+    #[test]
+    fn select_heap_memory_type_prefers_shared_device_local_and_host_classes() {
+        let mem = discrete_gpu_mem_props();
+        // Type 1 is DEVICE_LOCAL and supported by both buffers and images.
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Device, 0b1111, 0b0010),
+            Some((1, false))
+        );
+        // Upload avoids DEVICE_LOCAL (skips type 2 if type 0 is available).
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Upload, 0b1111, 0b0010),
+            Some((0, true))
+        );
+        // Readback prefers HOST_CACHED.
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Readback, 0b1111, 0b0010),
+            Some((3, true))
+        );
+    }
+
+    #[test]
+    fn select_heap_memory_type_falls_back_when_no_shared_or_cached_type_exists() {
+        let mut mem = vk::PhysicalDeviceMemoryProperties::default();
+        mem.memory_type_count = 1;
+        mem.memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Device, 0b1, 0b1),
+            Some((0, false))
+        );
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Upload, 0b1, 0b1),
+            Some((0, false))
+        );
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Readback, 0b1, 0b1),
+            Some((0, false))
+        );
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Device, 0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn mapped_memory_range_aligns_to_atom_size_and_clamps_to_heap() {
+        let range = mapped_memory_range(vk::DeviceMemory::null(), 100, 50, 4096, 64);
+        assert_eq!(range.offset, 64);
+        assert_eq!(range.size, 128);
+
+        let tail = mapped_memory_range(vk::DeviceMemory::null(), 4000, 96, 4096, 64);
+        assert_eq!(tail.offset, 3968);
+        assert_eq!(tail.size, vk::WHOLE_SIZE);
+    }
+}

@@ -314,6 +314,7 @@ cargo run --release --bin fidelity -- --validation
 cargo run --release --bin select -- --validation
 cargo run --release --bin branches -- --validation
 cargo run --release --bin descriptor -- --validation
+cargo run --release --bin placed_resources -- --validation
 cargo run --release --bin visual_suite -- --all --validation --dump-dir target/visual-actual
 python3 -I tools/visual_check.py --self-test
 python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs

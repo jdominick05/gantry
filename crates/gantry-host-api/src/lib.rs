@@ -192,10 +192,10 @@ pub use conformance::{
 };
 pub use error::{GpuError, GpuResult};
 pub use handle::{
-    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId, Id,
-    QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId, TilePoolId,
+    BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
+    HeapId, Id, QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId, TilePoolId,
 };
 pub use host::HostGpu;
 pub use pipeline::{DepthBias, VertexBindingDesc, VertexInputRate};
-pub use resource::{GpuAddress, HostToken, MappedRange};
+pub use resource::{GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements};
 pub use swapchain::SwapchainInfo;

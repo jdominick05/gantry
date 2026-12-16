@@ -550,6 +550,7 @@ const CASES: &[Entry] = &cases![
     Contract sparse_render_targets_follow_its_flag,
     Contract indirect_dispatch_ex_follows_its_flags,
     Contract read_only_depth_attachment_rules,
+    Contract placed_resources_follow_their_flag,
 ];
 
 /// Run each case the profile covers on its own fresh host, printing its name
@@ -8435,6 +8436,106 @@ fn read_only_depth_attachment_rules(cx: &Cx<'_>) {
     host.destroy_texture(rt);
 }
 
+/// Placed resources and aliased heaps follow `Features::placed_resources` (RFC 0021).
+fn placed_resources_follow_their_flag(cx: &Cx<'_>) {
+    let host = cx.host;
+    let buf_desc = BufferDesc::new(256, BufferUsage::STAGING);
+    let tex_desc =
+        TextureDesc::texture_2d(16, 16, Format::R8G8B8A8Unorm, TextureUsage::RENDER_TARGET);
+    let heap_desc = crate::resource::MemoryHeapDesc::new(64 * 1024, MemoryClass::Device);
+
+    if !host.features().placed_resources {
+        println!("conformance:   placed resources not supported: refusal branch only");
+        cx.refused(
+            host.buffer_memory_requirements(&buf_desc),
+            GpuError::Unsupported("placed resources"),
+        );
+        cx.refused(
+            host.texture_memory_requirements(&tex_desc),
+            GpuError::Unsupported("placed resources"),
+        );
+        cx.refused(
+            host.create_heap(&heap_desc),
+            GpuError::Unsupported("placed resources"),
+        );
+        let stale = crate::handle::HeapId::new(0, 0);
+        host.destroy_heap(stale);
+        cx.refused(
+            host.create_placed_buffer(stale, 0, &buf_desc),
+            GpuError::Unsupported("placed resources"),
+        );
+        cx.refused(
+            host.create_placed_texture(stale, 0, &tex_desc),
+            GpuError::Unsupported("placed resources"),
+        );
+        return;
+    }
+
+    let buf_req = host.buffer_memory_requirements(&buf_desc).unwrap();
+    assert!(buf_req.size >= buf_desc.size);
+    assert!(buf_req.alignment.is_power_of_two());
+
+    let tex_req = host.texture_memory_requirements(&tex_desc).unwrap();
+    assert!(tex_req.size > 0);
+    assert!(tex_req.alignment.is_power_of_two());
+
+    cx.refused_as(
+        host.create_heap(&crate::resource::MemoryHeapDesc::new(
+            0,
+            MemoryClass::Device,
+        )),
+        GpuError::InvalidArgument("zero heap size"),
+    );
+    cx.refused_as(
+        host.create_heap(&heap_desc.with_alignment(0)),
+        GpuError::InvalidArgument("invalid heap alignment"),
+    );
+    cx.refused_as(
+        host.create_heap(&heap_desc.with_alignment(3)),
+        GpuError::InvalidArgument("non-power-of-two heap alignment"),
+    );
+
+    let heap_size = buf_req.size.max(tex_req.size).max(64 * 1024);
+    let heap_align = buf_req.alignment.max(tex_req.alignment);
+    let heap = host
+        .create_heap(
+            &crate::resource::MemoryHeapDesc::new(heap_size, MemoryClass::Device)
+                .with_alignment(heap_align),
+        )
+        .unwrap();
+
+    // Memory class mismatch.
+    cx.refused_as(
+        host.create_placed_buffer(heap, 0, &buf_desc.in_memory(MemoryClass::Upload)),
+        GpuError::InvalidArgument("placed buffer memory class mismatch"),
+    );
+    // Out-of-range offset.
+    cx.refused_as(
+        host.create_placed_buffer(heap, heap_size, &buf_desc),
+        GpuError::OutOfRange,
+    );
+    // Unaligned offset (when alignment > 1).
+    if buf_req.alignment > 1 {
+        cx.refused_as(
+            host.create_placed_buffer(heap, 1, &buf_desc),
+            GpuError::InvalidArgument("unaligned placed buffer offset"),
+        );
+    }
+
+    let placed_buf = host.create_placed_buffer(heap, 0, &buf_desc).unwrap();
+    let placed_tex = host.create_placed_texture(heap, 0, &tex_desc).unwrap();
+
+    // Destroying the heap before its placed resources keeps the backing memory alive.
+    host.destroy_heap(heap);
+    cx.refused_as(
+        host.create_placed_buffer(heap, 0, &buf_desc),
+        GpuError::InvalidHandle,
+    );
+
+    host.destroy_texture(placed_tex);
+    host.destroy_buffer(placed_buf);
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -8688,7 +8789,7 @@ mod tests {
     /// blending, #227, standard vertex formats, #229, and optional compute
     /// subgroup size, #238, the sampler mirror-once flag, #274, and the
     /// mesh-shader group, RFC 0014 H1).
-    const EVERY_CASE: [&str; 47] = [
+    const EVERY_CASE: [&str; 48] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -8736,6 +8837,7 @@ mod tests {
         "sparse_render_targets_follow_its_flag",
         "indirect_dispatch_ex_follows_its_flags",
         "read_only_depth_attachment_rules",
+        "placed_resources_follow_their_flag",
     ];
 
     /// The cases the portable profile runs: the documented contract.
@@ -8747,7 +8849,7 @@ mod tests {
     /// optional compute subgroup size, optional graphics subgroup size,
     /// structured buffer views, extended uncompressed and BC1-BC7 formats,
     /// and RFC 0014's mesh-shader group.
-    const PORTABLE: [&str; 35] = [
+    const PORTABLE: [&str; 36] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -8783,6 +8885,7 @@ mod tests {
         "sparse_render_targets_follow_its_flag",
         "indirect_dispatch_ex_follows_its_flags",
         "read_only_depth_attachment_rules",
+        "placed_resources_follow_their_flag",
     ];
 
     #[test]
