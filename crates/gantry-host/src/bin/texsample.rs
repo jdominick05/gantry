@@ -75,12 +75,12 @@ use anyhow::{anyhow, ensure, Result};
 use ash::vk;
 use gantry_host::barriers::{Barriers, ResourceState};
 use gantry_host::context::Context;
-use gantry_host::descriptors::{DescriptorBuffer, Heap};
+use gantry_host::descriptors::FixedTextureSet;
 use gantry_host::pipeline::ComputePipeline;
 use gantry_host::resources::{Allocator, MemoryKind};
 use gantry_host::sync::{barrier, Frames};
 use gantry_host::texture::{
-    self, TranslatedImageDescriptor, TranslatedSamplerDescriptor, FORMAT_RGBA8_UNORM,
+    self, SlotCounts, TranslatedImageDescriptor, TranslatedSamplerDescriptor, FORMAT_RGBA8_UNORM,
 };
 use gfx10_spv::io::{Input, Io};
 use gfx10_spv::spirv::{emit_compute, SpirvModule, TextureReflection};
@@ -688,36 +688,40 @@ fn run(context: &Context) -> Result<()> {
         .ok_or_else(|| anyhow!("coordinate buffer is not mapped"))?;
 
     let module = program_module()?;
-    let reflection = TextureReflection::image_and_sampler();
 
-    let descriptor_buffer = DescriptorBuffer::new(context)?;
-    let (slots, layout) = texture::layout(device, &descriptor_buffer, &context.limits, SLOTS)?;
+    let mut fixed = FixedTextureSet::new(
+        context,
+        &allocator,
+        SlotCounts::uniform(SLOTS),
+        context.features.pipeline_stages(),
+    )?;
+    let counts = fixed.counts();
     ensure!(
-        slots > BORDER_SLOT,
-        "the device's texture budget of {slots} slots cannot hold sampler slot {BORDER_SLOT}"
+        counts.images > IMAGE_SLOT && counts.samplers > BORDER_SLOT,
+        "the device's texture budget of {} image / {} sampler slots cannot hold image slot {IMAGE_SLOT} and sampler slot {BORDER_SLOT}",
+        counts.images,
+        counts.samplers,
     );
-    let mut heap = Heap::new(&descriptor_buffer, &allocator, &layout, 1)?;
-    heap.write_sampled_image(
-        &descriptor_buffer,
-        0,
-        reflection.image_binding,
+    fixed.write_sampled_image(
+        device,
         IMAGE_SLOT,
         image.view,
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     )?;
-    let past = heap
+    let past = fixed
         .write_sampled_image(
-            &descriptor_buffer,
-            0,
-            reflection.image_binding,
-            slots,
+            device,
+            counts.images,
             image.view,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         )
         .unwrap_err()
         .to_string();
     ensure!(
-        past == format!("image slot {slots} is outside the {slots}-entry binding 0"),
+        past == format!(
+            "image slot {} is outside the {}-entry binding 0",
+            counts.images, counts.images
+        ),
         "unexpected one-past image slot error: {past}"
     );
     for (slot, sampler) in [
@@ -727,40 +731,31 @@ fn run(context: &Context) -> Result<()> {
         (MIRROR_SLOT, mirror_sampler),
         (BORDER_SLOT, border_sampler),
     ] {
-        heap.write_sampler(
-            &descriptor_buffer,
-            0,
-            reflection.sampler_binding,
-            slot,
-            sampler,
-        )?;
+        fixed.write_sampler(device, slot, sampler)?;
     }
     // One past the fixed set's sampler array is refused by name, before any
     // command records the bad slot.
-    let past = heap
-        .write_sampler(
-            &descriptor_buffer,
-            0,
-            reflection.sampler_binding,
-            slots,
-            nearest_sampler,
-        )
+    let past = fixed
+        .write_sampler(device, counts.samplers, nearest_sampler)
         .unwrap_err()
         .to_string();
     ensure!(
-        past == format!("sampler slot {slots} is outside the {slots}-entry binding 1"),
+        past == format!(
+            "sampler slot {} is outside the {}-entry binding 1",
+            counts.samplers, counts.samplers
+        ),
         "unexpected one-past sampler slot error: {past}"
     );
 
     let pipeline = ComputePipeline::new(
         context,
-        Some(layout.layout),
+        Some(fixed.layout_handle()),
         &module.words,
         PUSH_BYTES,
         context.limits.max_push_constants_size,
         module.required_subgroup_size,
         module.lds_array_bytes,
-        true,
+        fixed.uses_descriptor_buffer(),
     )?;
 
     let mut push = [0u8; PUSH_BYTES as usize];
@@ -823,15 +818,7 @@ fn run(context: &Context) -> Result<()> {
     barriers.record(device, cmd);
 
     pipeline.bind_only(device, cmd, &push)?;
-    heap.bind(&descriptor_buffer, cmd);
-    heap.bind_set(
-        &descriptor_buffer,
-        cmd,
-        vk::PipelineBindPoint::COMPUTE,
-        pipeline.layout,
-        0,
-        0,
-    )?;
+    fixed.bind(device, cmd, vk::PipelineBindPoint::COMPUTE, pipeline.layout);
     unsafe { device.cmd_dispatch(cmd, 1, 1, 1) };
 
     barriers.transition_buffer(
@@ -871,9 +858,7 @@ fn run(context: &Context) -> Result<()> {
     let (partial_channels, partial_exact) = check_partial_dmask(
         context,
         &mut frames,
-        &descriptor_buffer,
-        &layout,
-        &mut heap,
+        &mut fixed,
         &clear,
         &output,
         &readback,
@@ -882,31 +867,22 @@ fn run(context: &Context) -> Result<()> {
     let (masked_active, masked_inactive) = check_masked_gather(
         context,
         &mut frames,
-        &descriptor_buffer,
-        &layout,
-        &mut heap,
+        &mut fixed,
         &clear,
         &output,
         &readback,
         &push,
     )?;
-    let (mip_near_r, mip_lin_r) = check_mipmap_modes(
-        context,
-        &allocator,
-        &mut frames,
-        &descriptor_buffer,
-        &layout,
-        &mut heap,
-    )?;
+    let (mip_near_r, mip_lin_r) = check_mipmap_modes(context, &allocator, &mut frames, &mut fixed)?;
 
     println!(
-        "device: {} | texsample 4x4 RGBA8: {channels} channels exact ({bit_exact} bit-exact), clamp/repeat/mirror/border samplers, 16 texel centres + 32 outside invocations, sampler slots 1..{BORDER_SLOT} of {slots} | partial dmask (load 0x3 + sample 0x5): {partial_channels} channels exact ({partial_exact} bit-exact) | masked gather4_lz: {masked_active} active channels exact + {masked_inactive} inactive sentinels preserved | 2-mip Lod 0.25: mip_filter=Nearest R={mip_near_r:.3}, mip_filter=Linear R={mip_lin_r:.3} | {reduction_note} | timeline value {value}",
+        "device: {} | texsample 4x4 RGBA8: {channels} channels exact ({bit_exact} bit-exact), clamp/repeat/mirror/border samplers, 16 texel centres + 32 outside invocations, sampler slots 1..{BORDER_SLOT} of {} | partial dmask (load 0x3 + sample 0x5): {partial_channels} channels exact ({partial_exact} bit-exact) | masked gather4_lz: {masked_active} active channels exact + {masked_inactive} inactive sentinels preserved | 2-mip Lod 0.25: mip_filter=Nearest R={mip_near_r:.3}, mip_filter=Linear R={mip_lin_r:.3} | {reduction_note} | timeline value {value}",
         context.name,
+        counts.samplers,
     );
 
     pipeline.destroy(device);
-    heap.destroy(&allocator);
-    layout.destroy(device);
+    fixed.destroy(device, &allocator);
     unsafe {
         for sampler in [
             border_sampler,
@@ -935,9 +911,7 @@ fn run(context: &Context) -> Result<()> {
 fn check_partial_dmask(
     context: &Context,
     frames: &mut Frames,
-    descriptor_buffer: &DescriptorBuffer,
-    layout: &gantry_host::pipeline::DescriptorLayout,
-    heap: &mut Heap,
+    fixed: &mut FixedTextureSet,
     clear: &gantry_host::resources::Buffer,
     output: &gantry_host::resources::Buffer,
     readback: &gantry_host::resources::Buffer,
@@ -948,13 +922,13 @@ fn check_partial_dmask(
     let module = compile_program(&PARTIAL_DMASK_PROGRAM)?;
     let pipeline = ComputePipeline::new(
         context,
-        Some(layout.layout),
+        Some(fixed.layout_handle()),
         &module.words,
         PUSH_BYTES,
         context.limits.max_push_constants_size,
         module.required_subgroup_size,
         module.lds_array_bytes,
-        true,
+        fixed.uses_descriptor_buffer(),
     )?;
     let run_res = (|| -> Result<(usize, usize)> {
         let frame = frames.begin(device)?;
@@ -982,15 +956,7 @@ fn check_partial_dmask(
         barriers.record(device, cmd);
 
         pipeline.bind_only(device, cmd, push)?;
-        heap.bind(descriptor_buffer, cmd);
-        heap.bind_set(
-            descriptor_buffer,
-            cmd,
-            vk::PipelineBindPoint::COMPUTE,
-            pipeline.layout,
-            0,
-            0,
-        )?;
+        fixed.bind(device, cmd, vk::PipelineBindPoint::COMPUTE, pipeline.layout);
         unsafe { device.cmd_dispatch(cmd, 1, 1, 1) };
 
         barriers.transition_buffer(
@@ -1096,9 +1062,7 @@ fn check_partial_dmask(
 fn check_masked_gather(
     context: &Context,
     frames: &mut Frames,
-    descriptor_buffer: &DescriptorBuffer,
-    layout: &gantry_host::pipeline::DescriptorLayout,
-    heap: &mut Heap,
+    fixed: &mut FixedTextureSet,
     clear: &gantry_host::resources::Buffer,
     output: &gantry_host::resources::Buffer,
     readback: &gantry_host::resources::Buffer,
@@ -1114,13 +1078,13 @@ fn check_masked_gather(
     );
     let pipeline = ComputePipeline::new(
         context,
-        Some(layout.layout),
+        Some(fixed.layout_handle()),
         &module.words,
         PUSH_BYTES,
         context.limits.max_push_constants_size,
         module.required_subgroup_size,
         module.lds_array_bytes,
-        true,
+        fixed.uses_descriptor_buffer(),
     )?;
     let run_res = (|| -> Result<(usize, usize)> {
         let frame = frames.begin(device)?;
@@ -1148,15 +1112,7 @@ fn check_masked_gather(
         barriers.record(device, cmd);
 
         pipeline.bind_only(device, cmd, push)?;
-        heap.bind(descriptor_buffer, cmd);
-        heap.bind_set(
-            descriptor_buffer,
-            cmd,
-            vk::PipelineBindPoint::COMPUTE,
-            pipeline.layout,
-            0,
-            0,
-        )?;
+        fixed.bind(device, cmd, vk::PipelineBindPoint::COMPUTE, pipeline.layout);
         unsafe { device.cmd_dispatch(cmd, 1, 1, 1) };
 
         barriers.transition_buffer(
@@ -1253,9 +1209,7 @@ fn check_mipmap_modes(
     context: &Context,
     allocator: &Allocator,
     frames: &mut Frames,
-    descriptor_buffer: &DescriptorBuffer,
-    layout: &gantry_host::pipeline::DescriptorLayout,
-    heap: &mut Heap,
+    fixed: &mut FixedTextureSet,
 ) -> Result<(f32, f32)> {
     let device = &context.device;
     let format = vk::Format::R8G8B8A8_UNORM;
@@ -1357,40 +1311,25 @@ fn check_mipmap_modes(
     let mip_nearest = make_sampler(vk::SamplerMipmapMode::NEAREST)?;
     let mip_linear = make_sampler(vk::SamplerMipmapMode::LINEAR)?;
 
-    let reflection = TextureReflection::image_and_sampler();
-    heap.write_sampled_image(
-        descriptor_buffer,
-        0,
-        reflection.image_binding,
+    fixed.write_sampled_image(
+        device,
         IMAGE_SLOT,
         view,
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     )?;
-    heap.write_sampler(
-        descriptor_buffer,
-        0,
-        reflection.sampler_binding,
-        NEAREST_SLOT,
-        mip_nearest,
-    )?;
-    heap.write_sampler(
-        descriptor_buffer,
-        0,
-        reflection.sampler_binding,
-        BILINEAR_SLOT,
-        mip_linear,
-    )?;
+    fixed.write_sampler(device, NEAREST_SLOT, mip_nearest)?;
+    fixed.write_sampler(device, BILINEAR_SLOT, mip_linear)?;
 
     let words = vkhost::spirv::compute_mip_probe(IMAGE_SLOT, NEAREST_SLOT, BILINEAR_SLOT);
     let pipeline = ComputePipeline::new(
         context,
-        Some(layout.layout),
+        Some(fixed.layout_handle()),
         &words,
         8,
         context.limits.max_push_constants_size,
         None,
         0,
-        true,
+        fixed.uses_descriptor_buffer(),
     )?;
 
     let frame = frames.begin(device)?;
@@ -1468,15 +1407,7 @@ fn check_mipmap_modes(
 
     let push = output.address.to_ne_bytes();
     pipeline.bind_only(device, cmd, &push)?;
-    heap.bind(descriptor_buffer, cmd);
-    heap.bind_set(
-        descriptor_buffer,
-        cmd,
-        vk::PipelineBindPoint::COMPUTE,
-        pipeline.layout,
-        0,
-        0,
-    )?;
+    fixed.bind(device, cmd, vk::PipelineBindPoint::COMPUTE, pipeline.layout);
     unsafe { device.cmd_dispatch(cmd, 1, 1, 1) };
 
     let mut barriers = Barriers::new();

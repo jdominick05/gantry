@@ -7,7 +7,10 @@
 //! translates D3D12 resource states; [`graphics`] draws through dynamic
 //! rendering; [`command`] records copies, clears, passes and submissions over
 //! a frame slot; [`vkhost`] serves the neutral `HostGpu` trait over the
-//! context and the allocator.
+//! context and the allocator; [`display`] holds the platform-neutral DPI and
+//! resize math; on macOS the `macos` module (compiled only there) provides the
+//! `NSApplication`/`NSWindow`/`CAMetalLayer` window over the raw Objective-C
+//! runtime (RFC 0022).
 
 pub mod diagnostics;
 pub mod platform;
@@ -16,7 +19,10 @@ pub mod barriers;
 pub mod command;
 pub mod context;
 pub mod descriptors;
+pub mod display;
 pub mod graphics;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod pipeline;
 pub mod resources;
 pub mod sync;

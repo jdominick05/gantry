@@ -47,11 +47,16 @@
 
 use anyhow::Result;
 use ash::vk;
-use gantry_host::context::{ConservativeRasterLimits, MeshLimits, PortabilitySubset};
+use gantry_host::context::{
+    ConservativeRasterLimits, MeshLimits, PortabilitySubset, UpdateAfterBindLimits,
+};
 use gantry_host::descriptors::DescriptorSizes;
 use gantry_host::diagnostics::{sampler_lod_bias_capability, Capability, RequiredCapabilities};
 use gantry_host::platform;
-use gantry_host::texture::{fit_counts, BindingOffsets, SlotCounts};
+use gantry_host::texture::{
+    fit_counts, fit_counts_legacy, select_binding, BindingOffsets, SlotCounts, TextureBindingCaps,
+    TextureBindingPath,
+};
 use gantry_host::vkhost::a8_support;
 
 fn main() -> Result<()> {
@@ -103,10 +108,14 @@ fn main() -> Result<()> {
             vk::PhysicalDeviceCustomBorderColorPropertiesEXT::default();
         let mut portability_properties =
             vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
+        let mut v12_properties = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut maintenance3_properties = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup)
             .push_next(&mut control)
-            .push_next(&mut minmax);
+            .push_next(&mut minmax)
+            .push_next(&mut v12_properties)
+            .push_next(&mut maintenance3_properties);
         if custom_border_extension {
             props2 = props2.push_next(&mut custom_border_properties);
         }
@@ -264,6 +273,63 @@ fn main() -> Result<()> {
             limits.max_per_stage_descriptor_storage_images,
             limits.max_sampler_allocation_count,
         );
+        let uab_limits =
+            UpdateAfterBindLimits::from_vulkan(&v12_properties, &maintenance3_properties);
+        let boolean = |value: vk::Bool32| value == vk::TRUE;
+        let binding_caps = TextureBindingCaps {
+            descriptor_buffer: descriptor_buffer
+                && boolean(cap_descriptor_buffer.descriptor_buffer),
+            descriptor_indexing: boolean(v12.descriptor_indexing),
+            runtime_descriptor_array: boolean(v12.runtime_descriptor_array),
+            descriptor_binding_partially_bound: boolean(v12.descriptor_binding_partially_bound),
+            shader_sampled_image_array_non_uniform_indexing: boolean(
+                v12.shader_sampled_image_array_non_uniform_indexing,
+            ),
+            shader_storage_image_array_non_uniform_indexing: boolean(
+                v12.shader_storage_image_array_non_uniform_indexing,
+            ),
+            shader_storage_image_write_without_format: boolean(
+                core_features.shader_storage_image_write_without_format,
+            ),
+            descriptor_binding_sampled_image_update_after_bind: boolean(
+                v12.descriptor_binding_sampled_image_update_after_bind,
+            ),
+            descriptor_binding_storage_image_update_after_bind: boolean(
+                v12.descriptor_binding_storage_image_update_after_bind,
+            ),
+        };
+        println!(
+            "   texture indexing: descriptorIndexing={} runtimeDescriptorArray={} partiallyBound={} nonUniformSampled={} nonUniformStorage={} writeWithoutFormat={} sampledImageUpdateAfterBind={} storageImageUpdateAfterBind={}",
+            binding_caps.descriptor_indexing,
+            binding_caps.runtime_descriptor_array,
+            binding_caps.descriptor_binding_partially_bound,
+            binding_caps.shader_sampled_image_array_non_uniform_indexing,
+            binding_caps.shader_storage_image_array_non_uniform_indexing,
+            binding_caps.shader_storage_image_write_without_format,
+            binding_caps.descriptor_binding_sampled_image_update_after_bind,
+            binding_caps.descriptor_binding_storage_image_update_after_bind,
+        );
+        println!(
+            "   update-after-bind limits: per-stage samplers {} | sampled images {} | storage images {} | resources {} | per-set samplers {} | sampled {} | storage {} | all pools {} | maxPerSetDescriptors {}",
+            uab_limits.max_per_stage_descriptor_samplers,
+            uab_limits.max_per_stage_descriptor_sampled_images,
+            uab_limits.max_per_stage_descriptor_storage_images,
+            uab_limits.max_per_stage_resources,
+            uab_limits.max_descriptor_set_samplers,
+            uab_limits.max_descriptor_set_sampled_images,
+            uab_limits.max_descriptor_set_storage_images,
+            uab_limits.max_descriptors_in_all_pools,
+            uab_limits.max_per_set_descriptors,
+        );
+        match select_binding(&binding_caps, limits, &uab_limits, SlotCounts::BINDLESS) {
+            Ok((TextureBindingPath::DescriptorBuffer, _)) => {
+                println!("   texture binding: DescriptorBuffer");
+            }
+            Ok((TextureBindingPath::LegacyUpdateAfterBind, _)) => {
+                println!("   texture binding: LegacyUpdateAfterBind");
+            }
+            Err(why) => println!("   texture binding: none ({why})"),
+        }
         if descriptor_buffer {
             let sizes = DescriptorSizes {
                 alignment: buffer_props.descriptor_buffer_offset_alignment.max(1),
@@ -307,7 +373,22 @@ fn main() -> Result<()> {
                 },
             );
         } else {
-            println!("   slot budget: no VK_EXT_descriptor_buffer, RFC 0005's set is not built");
+            let fit = fit_counts_legacy(limits, &uab_limits, SlotCounts::BINDLESS);
+            let short = fit.shortfalls(SlotCounts::BINDLESS);
+            println!(
+                "   slot budget: no VK_EXT_descriptor_buffer; legacy update-after-bind fit {} images / {} samplers / {} storage images (proposal {} / {} / {}): {}",
+                fit.images,
+                fit.samplers,
+                fit.storage_images,
+                SlotCounts::BINDLESS.images,
+                SlotCounts::BINDLESS.samplers,
+                SlotCounts::BINDLESS.storage_images,
+                if short.is_empty() {
+                    "reached".to_string()
+                } else {
+                    format!("NOT reached ({short:?})")
+                },
+            );
         }
         if props.api_version < vk::make_api_version(0, 1, 3, 0) {
             println!("   (below Vulkan 1.3: size control is an extension here)");
@@ -315,7 +396,6 @@ fn main() -> Result<()> {
 
         // (#12) Detailed per-capability diagnostics: one stable line per
         // capability so a hardware validation failure names the exact bit.
-        let boolean = |value: vk::Bool32| value == vk::TRUE;
         let mut portability_subset =
             PortabilitySubset::from_vulkan(portability_subset_extension, &cap_portability);
         if portability_subset_extension {
@@ -344,6 +424,34 @@ fn main() -> Result<()> {
             "descriptorBindingPartiallyBound",
             boolean(v12.descriptor_binding_partially_bound),
         ));
+        rows.push(Capability::optional(
+            "descriptorBindingSampledImageUpdateAfterBind",
+            boolean(v12.descriptor_binding_sampled_image_update_after_bind),
+        ));
+        rows.push(Capability::optional(
+            "descriptorBindingStorageImageUpdateAfterBind",
+            boolean(v12.descriptor_binding_storage_image_update_after_bind),
+        ));
+        rows.push(
+            Capability::optional(
+                "maxPerSetDescriptors",
+                maintenance3_properties.max_per_set_descriptors > 0,
+            )
+            .detail(format!(
+                "{}",
+                maintenance3_properties.max_per_set_descriptors
+            )),
+        );
+        let selected = select_binding(&binding_caps, limits, &uab_limits, SlotCounts::BINDLESS);
+        rows.push(
+            Capability::optional("textureBindingPath", selected.is_ok()).detail(match selected {
+                Ok((TextureBindingPath::DescriptorBuffer, _)) => "DescriptorBuffer".to_string(),
+                Ok((TextureBindingPath::LegacyUpdateAfterBind, _)) => {
+                    "LegacyUpdateAfterBind".to_string()
+                }
+                Err(why) => format!("none: {why}"),
+            }),
+        );
         rows.push(
             Capability::optional(
                 "descriptorBuffer",

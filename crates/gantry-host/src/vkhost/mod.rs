@@ -79,8 +79,10 @@
 //!   without a window has no presentation extensions, and its host answers
 //!   `Unsupported("swapchain")`.
 //! - (#168) RFC 0005's fixed set is bound and filled. A draw or dispatch whose
-//!   pipeline declares set 0 binds the host's one descriptor-buffer copy of
-//!   the set first. Host-specific methods, not `HostGpu` ones, fill it:
+//!   pipeline declares set 0 binds the host's selected backend for the set
+//!   first (a descriptor-buffer heap or, on a device without
+//!   `VK_EXT_descriptor_buffer`, the RFC 0023 legacy update-after-bind
+//!   descriptor set). Host-specific methods, not `HostGpu` ones, fill it:
 //!   [`VkHost::image_slot`] writes a view into an image slot the view owns
 //!   until it (or its texture) is destroyed, and
 //!   [`VkHost::acquire_sampler_slot`]/[`VkHost::release_sampler_slot`] hold
@@ -366,9 +368,10 @@ pub struct VkHost {
     /// (RFC 0014 H3) `VK_EXT_mesh_shader`'s draw entry points, on a device
     /// that enabled the extension.
     mesh_loader: Option<ash::ext::mesh_shader::Device>,
-    /// RFC 0005's set 0, on a device with its five features: its layout,
-    /// heap and slots (#168). A leaf lock (Level 9): mutations take this lock,
-    /// while draws/dispatches bind set 0 lock-free via `texture_binder`.
+    /// RFC 0005's set 0, on a device with either its descriptor-buffer or
+    /// legacy update-after-bind backend (RFC 0023): its layout, storage and
+    /// slots (#168). A leaf lock (Level 9): mutations take this lock, while
+    /// draws/dispatches bind set 0 lock-free via `texture_binder`.
     texture_set: Option<Mutex<TextureSet>>,
     /// Immutable lock-free binder for RFC 0005's set 0 during recording.
     texture_binder: Option<TextureSetBinder>,
@@ -731,7 +734,7 @@ impl VkHost {
             subgroup_caps,
             draw_caps,
             mesh_loader,
-            texture_layout: texture_set.as_ref().map(|set| set.layout.layout),
+            texture_layout: texture_set.as_ref().map(|set| set.layout_handle()),
             texture_set: texture_set.map(Mutex::new),
             texture_binder,
             presenter,
@@ -1146,14 +1149,25 @@ impl VkHost {
         Ok(write_set(self.texture_set()?).custom_border_samplers())
     }
 
-    /// (RFC 0013 VH2, section 8.3) How many slots each array of RFC 0005's
-    /// set holds on this device: what [`texture::SlotCounts::BINDLESS`] asked
-    /// for, lowered by the device's per-stage limits, `maxSamplerAllocationCount`
-    /// and its descriptor-buffer ranges. Slot 0 of each array is the null
-    /// sentinel, so one less is usable. `Unsupported("texture binding
+    /// (RFC 0013 VH2, section 8.3; RFC 0023) How many slots each array of
+    /// RFC 0005's set holds on this device: what
+    /// [`texture::SlotCounts::BINDLESS`] asked for, lowered on the
+    /// descriptor-buffer backend by the device's per-stage limits,
+    /// `maxSamplerAllocationCount` and its descriptor-buffer ranges, and on
+    /// the legacy backend by the update-after-bind per-stage/per-set limits,
+    /// `maxSamplerAllocationCount`, `maxPerStageUpdateAfterBindResources` and
+    /// `maxUpdateAfterBindDescriptorsInAllPools`. Slot 0 of each array is the
+    /// null sentinel, so one less is usable. `Unsupported("texture binding
     /// features")` on a device without RFC 0005's set.
     pub fn texture_slot_counts(&self) -> GpuResult<texture::SlotCounts> {
         Ok(write_set(self.texture_set()?).counts())
+    }
+
+    /// (RFC 0023) The selected backend: `DescriptorBuffer` when
+    /// `VK_EXT_descriptor_buffer` is enabled, otherwise the legacy
+    /// update-after-bind descriptor set when its features and limits fit.
+    pub fn texture_binding_path(&self) -> Option<texture::TextureBindingPath> {
+        self.texture_set.as_ref().map(|set| write_set(set).path())
     }
 
     /// (RFC 0014 section 7.2, host-specific, not a `HostGpu` method) What the
@@ -2303,13 +2317,15 @@ impl VkHost {
         index: Option<(vk::Buffer, u64, vk::IndexType)>,
     ) {
         let device = &self.context.device;
-        if let Some((binder, layout)) = set {
-            binder.bind(cmd, vk::PipelineBindPoint::GRAPHICS, layout);
-        }
         unsafe {
             if let Some(pipeline) = variant {
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             }
+        }
+        if let Some((binder, layout)) = set {
+            binder.bind(device, cmd, vk::PipelineBindPoint::GRAPHICS, layout);
+        }
+        unsafe {
             // Dynamic state on a stencil pipeline only: set before the draw
             // that reads it, because the list owns the value.
             if let Some(reference) = stencil {
@@ -4706,10 +4722,10 @@ impl HostGpu for VkHost {
             self.draw_caps.max_dispatch,
         )?;
         let set = self.set_binding(reads, roots, root.bound.as_ref())?;
-        if let Some((binder, layout)) = set {
-            binder.bind(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
-        }
         let device = &self.context.device;
+        if let Some((binder, layout)) = set {
+            binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+        }
         unsafe { device.cmd_dispatch(vk_list.cmd, args.x, args.y, args.z) };
         Ok(())
     }
@@ -4971,11 +4987,11 @@ impl HostGpu for VkHost {
             |addr| buffers.resolve_address(addr),
         )?;
         let buffer = buffers.payload(plan.buffer)?.buffer;
+        let device = &self.context.device;
         let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
         if let Some((binder, layout)) = set {
-            binder.bind(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+            binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
         }
-        let device = &self.context.device;
         unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, plan.offset) };
         entry.list.uses(&[Used::Buffer(plan.buffer)]);
         Ok(())
@@ -5100,7 +5116,7 @@ impl HostGpu for VkHost {
                 );
             }
             if let Some((binder, layout)) = set {
-                binder.bind(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+                binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
             }
             let packed_stride = u64::from(IndirectArgs::DISPATCH_RECORD_BYTES);
             for index in 0..plan.count {
@@ -5110,7 +5126,7 @@ impl HostGpu for VkHost {
             entry.staging.push(scratch);
         } else {
             if let Some((binder, layout)) = set {
-                binder.bind(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+                binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
             }
             for index in 0..plan.count {
                 let offset = plan.offset + u64::from(index) * u64::from(plan.stride);

@@ -4,11 +4,12 @@
 //! time. That is the whole of the boot/menu path: acquire an image, render to a
 //! view of it, present it, resize on the next window size.
 //!
-//! [`SurfaceTarget::Win32`] carries two `usize` fields rather than platform
-//! handle types, so this crate never names a window system. A host converts
-//! them to its own handles; a host on another platform answers
-//! [`GpuError::Unsupported`](crate::GpuError::Unsupported) for a target it
-//! cannot present to.
+//! [`SurfaceTarget::Win32`] and [`SurfaceTarget::MetalLayer`] carry `usize`
+//! fields rather than platform handle types, so this crate never names a
+//! window system. A host converts them to its own handles; a host on another
+//! platform answers [`GpuError::Unsupported`](crate::GpuError::Unsupported)
+//! for a target it cannot present to, or reports a dead target
+//! ([`GpuError::SurfaceLost`](crate::GpuError::SurfaceLost)).
 
 use crate::handle::TextureId;
 use crate::resource::Format;
@@ -25,12 +26,23 @@ pub enum SurfaceTarget {
         /// The platform's module instance handle.
         hinstance: usize,
     },
+    /// A Metal layer (`CAMetalLayer`): the layer pointer as an integer so the
+    /// crate has no platform dependency.
+    MetalLayer {
+        /// The platform's `CAMetalLayer` pointer.
+        layer: usize,
+    },
 }
 
 impl SurfaceTarget {
     /// A Win32 target from the two raw handles.
     pub const fn win32(hwnd: usize, hinstance: usize) -> Self {
         SurfaceTarget::Win32 { hwnd, hinstance }
+    }
+
+    /// A Metal-layer target from the raw `CAMetalLayer` pointer.
+    pub const fn metal_layer(layer: usize) -> Self {
+        SurfaceTarget::MetalLayer { layer }
     }
 }
 
@@ -156,9 +168,39 @@ mod tests {
                 hinstance: 0x5678
             }
         );
+        // Two `usize` payload fields plus the shared enum discriminant/tag
+        // (24 bytes on a 64-bit target, 12 on a 32-bit target).
         assert_eq!(
             core::mem::size_of::<SurfaceTarget>(),
-            2 * core::mem::size_of::<usize>()
+            3 * core::mem::size_of::<usize>()
+        );
+    }
+
+    #[test]
+    fn the_metal_layer_target_is_one_integer_and_no_platform_type() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let target = SurfaceTarget::metal_layer(0xABCD);
+        assert_eq!(target, SurfaceTarget::MetalLayer { layer: 0xABCD });
+        assert_ne!(target, SurfaceTarget::metal_layer(0xABCE));
+        assert_eq!(
+            core::mem::size_of::<SurfaceTarget>(),
+            3 * core::mem::size_of::<usize>()
+        );
+        match target {
+            SurfaceTarget::MetalLayer { layer } => assert_eq!(layer, 0xABCD),
+            other => panic!("unexpected target {other:?}"),
+        }
+
+        let hash = |value: SurfaceTarget| {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(
+            hash(target),
+            hash(SurfaceTarget::MetalLayer { layer: 0xABCD })
         );
     }
 
