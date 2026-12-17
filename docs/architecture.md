@@ -359,7 +359,7 @@ All are in `gfx10_spv::spirv` (`spirv/mod.rs`, `spirv/emit_stage/{compute,graphi
 | `emit_mesh_root` / `emit_mesh_root_with` / `emit_mesh_root_with_options` | plus `RootBlock`, `SgprBinding`s, `MeshShape`, `MeshOptions`, optional `ParamWidths` and `EmitOptions` | `cfg::plan` | root-signature mesh shaders (`MeshEXT`, `s_sendmsg`, LDS/`s_barrier`, late-elected arms, [RFC 0014](rfc/0014-mesh-shaders.md)) |
 | `emit_address_probe()` | none | none | a fixed scaffold module that loads and stores through a raw address; not a translation |
 
-`emit_compute` delegates to `emit_compute_with_lds` with `lds_bytes = 0`; the `*_with_options` entry points are the recommended public surface in `v0.1.0-alpha.1` (alongside `emit_compute_root_with`).
+`emit_compute` delegates to `emit_compute_with_lds` with `lds_bytes = 0`; the `*_with_options` entry points are the recommended public surface in `v0.1.0-alpha.2` (alongside `emit_compute_root_with`).
 
 ### 4.3 Errors
 
