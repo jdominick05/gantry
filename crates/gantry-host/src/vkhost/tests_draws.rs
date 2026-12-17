@@ -62,6 +62,7 @@ fn caps() -> DrawCaps {
         max_mesh_group_count: [65535; 3],
         max_mesh_group_total_count: 1 << 22,
         separate_depth_stencil_layouts: true,
+        min_vertex_stride_alignment: 1,
     }
 }
 
@@ -974,7 +975,7 @@ fn vertices(stride: u32) -> VertexBufferView {
 #[test]
 fn vertex_buffers_follow_mocks_rows_then_the_stride_limit() {
     let check = |first: u32, views: &[VertexBufferView]| {
-        check_vertex_buffers(first, views, 8, 2048, buffers)
+        check_vertex_buffers(first, views, 8, 2048, 1, buffers)
     };
     assert_eq!(check(7, &[vertices(12)]), Ok(()));
     assert_eq!(check(8, &[vertices(12)]), Err(GpuError::OutOfRange));

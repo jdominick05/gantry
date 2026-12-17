@@ -88,7 +88,7 @@ docs/
   architecture.md     Crate boundaries, byte-for-byte shader ABI, VkHost locking & lifetimes
   demos.md            Catalogue of all 34 demo binaries, CLI flags, and CPU readbacks
   assets/             Representative README showcase PNG captures
-  rfc/                Design records 0002-0022
+  rfc/                Design records 0002–0022
 scripts/
   linux-validation.sh Headless validation + visual PNG suite run in CI on Mesa lavapipe
 tests/
@@ -248,7 +248,7 @@ Gantry is developed as a standalone MIT-licensed GPU and shader foundation suita
 
 - **[docs/architecture.md](docs/architecture.md)** — Crate boundaries, shader ABI byte layouts, lock hierarchy, and verification oracles.
 - **[docs/demos.md](docs/demos.md)** — Demo binary catalogue and CPU readback checks.
-- **[docs/rfc/](docs/rfc/)** - Design records `0002`-`0022`.
+- **[docs/rfc/](docs/rfc/)** — Design records `0002`–`0022`.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Verification gate, hardware reports, and clean-room rules.
 - **[SECURITY.md](SECURITY.md)** — Private vulnerability reporting.
 - **[THIRD_PARTY.md](THIRD_PARTY.md)** — Provenance and dependency notices.

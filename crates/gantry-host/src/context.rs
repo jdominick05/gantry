@@ -1,6 +1,8 @@
 //! Shared Vulkan context (V2a): instance, validation, device selection,
 //! device, queue and surface. One setup for every host tool (M4/M6).
 
+use crate::diagnostics::{Capability, RequiredCapabilities};
+use crate::platform;
 use anyhow::{anyhow, Result};
 use ash::{vk, Entry};
 use std::ffi::CStr;
@@ -241,6 +243,260 @@ pub struct Features {
     /// independent image layouts for the depth and stencil aspects of a
     /// combined depth/stencil image.
     pub separate_depth_stencil_layouts: bool,
+    /// `VK_KHR_portability_subset` as advertised and enabled, with the
+    /// portability features the device supports. All false on drivers that do
+    /// not advertise the extension (Windows/Linux), where no portability
+    /// restriction applies.
+    pub portability_subset: PortabilitySubset,
+}
+
+/// `VK_KHR_portability_subset` on a portability driver such as MoltenVK
+/// (RFC 0019).
+///
+/// The extension is mandatory whenever the device advertises it, and its
+/// feature struct names optional behaviour the implementation may lack. The
+/// host queries `VkPhysicalDevicePortabilitySubsetFeaturesKHR` once, enables
+/// only the bits the device reports, records the result here, and treats an
+/// unsupported bit as a named refusal rather than assuming the capability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortabilitySubset {
+    /// The device advertised and enabled `VK_KHR_portability_subset`.
+    pub extension: bool,
+    /// `constantAlphaColorBlendFactors`: `CONSTANT_ALPHA` /
+    /// `ONE_MINUS_CONSTANT_ALPHA` as colour source or destination factors.
+    pub constant_alpha_color_blend_factors: bool,
+    /// `events`: Vulkan event objects.
+    pub events: bool,
+    /// `imageViewFormatReinterpretation`: views whose format differs from the image.
+    pub image_view_format_reinterpretation: bool,
+    /// `imageViewFormatSwizzle`: image view component swizzles.
+    pub image_view_format_swizzle: bool,
+    /// `imageView2DOn3DImage`: a 2D view of a 3D image.
+    pub image_view_2d_on_3d_image: bool,
+    /// `multisampleArrayImage`: multisampled array images.
+    pub multisample_array_image: bool,
+    /// `mutableComparisonSamplers`: comparison state toggled on a sampler.
+    pub mutable_comparison_samplers: bool,
+    /// `pointPolygons`: point polygon rasterization mode.
+    pub point_polygons: bool,
+    /// `samplerMipLodBias`: non-zero sampler mipmap LOD bias.
+    pub sampler_mip_lod_bias: bool,
+    /// `separateStencilMaskRef`: different front and back stencil masks.
+    pub separate_stencil_mask_ref: bool,
+    /// `shaderSampleRateInterpolationFunctions`: sample-rate interpolation.
+    pub shader_sample_rate_interpolation_functions: bool,
+    /// `tessellationIsolines`: isoline tessellation.
+    pub tessellation_isolines: bool,
+    /// `tessellationPointMode`: point tessellation mode.
+    pub tessellation_point_mode: bool,
+    /// `triangleFans`: triangle fan primitive topology.
+    pub triangle_fans: bool,
+    /// `vertexAttributeAccessBeyondStride`: vertex attribute reads past stride.
+    pub vertex_attribute_access_beyond_stride: bool,
+    /// `VkPhysicalDevicePortabilitySubsetPropertiesKHR::minVertexInputBindingStrideAlignment`
+    /// (0 without the extension).
+    pub min_vertex_input_binding_stride_alignment: u32,
+}
+
+impl PortabilitySubset {
+    /// Read the feature bits the device reports. Without the extension every
+    /// field is false and no portability restriction is claimed.
+    pub fn from_vulkan(
+        extension: bool,
+        features: &vk::PhysicalDevicePortabilitySubsetFeaturesKHR<'_>,
+    ) -> Self {
+        if !extension {
+            return Self::default();
+        }
+        let bit = |value: vk::Bool32| value == vk::TRUE;
+        Self {
+            extension: true,
+            constant_alpha_color_blend_factors: bit(features.constant_alpha_color_blend_factors),
+            events: bit(features.events),
+            image_view_format_reinterpretation: bit(features.image_view_format_reinterpretation),
+            image_view_format_swizzle: bit(features.image_view_format_swizzle),
+            image_view_2d_on_3d_image: bit(features.image_view2_d_on3_d_image),
+            multisample_array_image: bit(features.multisample_array_image),
+            mutable_comparison_samplers: bit(features.mutable_comparison_samplers),
+            point_polygons: bit(features.point_polygons),
+            sampler_mip_lod_bias: bit(features.sampler_mip_lod_bias),
+            separate_stencil_mask_ref: bit(features.separate_stencil_mask_ref),
+            shader_sample_rate_interpolation_functions: bit(
+                features.shader_sample_rate_interpolation_functions
+            ),
+            tessellation_isolines: bit(features.tessellation_isolines),
+            tessellation_point_mode: bit(features.tessellation_point_mode),
+            triangle_fans: bit(features.triangle_fans),
+            vertex_attribute_access_beyond_stride: bit(
+                features.vertex_attribute_access_beyond_stride
+            ),
+            min_vertex_input_binding_stride_alignment: 0,
+        }
+    }
+
+    /// A fresh `VkPhysicalDevicePortabilitySubsetFeaturesKHR` enabling exactly
+    /// the bits this value records as supported; unsupported bits stay false.
+    pub fn enable_info(&self) -> vk::PhysicalDevicePortabilitySubsetFeaturesKHR<'static> {
+        let enabled = |value: bool| {
+            if self.extension && value {
+                vk::TRUE
+            } else {
+                vk::FALSE
+            }
+        };
+        let mut info = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+        info.constant_alpha_color_blend_factors = enabled(self.constant_alpha_color_blend_factors);
+        info.events = enabled(self.events);
+        info.image_view_format_reinterpretation = enabled(self.image_view_format_reinterpretation);
+        info.image_view_format_swizzle = enabled(self.image_view_format_swizzle);
+        info.image_view2_d_on3_d_image = enabled(self.image_view_2d_on_3d_image);
+        info.multisample_array_image = enabled(self.multisample_array_image);
+        info.mutable_comparison_samplers = enabled(self.mutable_comparison_samplers);
+        info.point_polygons = enabled(self.point_polygons);
+        info.sampler_mip_lod_bias = enabled(self.sampler_mip_lod_bias);
+        info.separate_stencil_mask_ref = enabled(self.separate_stencil_mask_ref);
+        info.shader_sample_rate_interpolation_functions =
+            enabled(self.shader_sample_rate_interpolation_functions);
+        info.tessellation_isolines = enabled(self.tessellation_isolines);
+        info.tessellation_point_mode = enabled(self.tessellation_point_mode);
+        info.triangle_fans = enabled(self.triangle_fans);
+        info.vertex_attribute_access_beyond_stride =
+            enabled(self.vertex_attribute_access_beyond_stride);
+        info
+    }
+
+    fn effective(&self, supported: bool) -> bool {
+        !self.extension || supported
+    }
+
+    /// Constant-alpha colour blend factors are usable (VUIDs 04454/04455).
+    pub fn allows_constant_alpha_color_blend_factors(&self) -> bool {
+        self.effective(self.constant_alpha_color_blend_factors)
+    }
+
+    /// Views may use a format different from the image (sRGB/linear partner,
+    /// `R64_UINT` over `R32G32_UINT`).
+    pub fn allows_image_view_format_reinterpretation(&self) -> bool {
+        self.effective(self.image_view_format_reinterpretation)
+    }
+
+    /// Views may swizzle components (the A8 fallback slot view relies on it).
+    pub fn allows_image_view_format_swizzle(&self) -> bool {
+        self.effective(self.image_view_format_swizzle)
+    }
+
+    /// Samplers may request a non-zero mipmap LOD bias.
+    pub fn allows_sampler_mip_lod_bias(&self) -> bool {
+        self.effective(self.sampler_mip_lod_bias)
+    }
+
+    /// Multisampled array images (`sampleCount > 1` and `arrayLayers > 1`).
+    pub fn allows_multisample_array_image(&self) -> bool {
+        self.effective(self.multisample_array_image)
+    }
+
+    /// Samplers may carry comparison state (`compareEnable = VK_TRUE`).
+    pub fn allows_mutable_comparison_samplers(&self) -> bool {
+        self.effective(self.mutable_comparison_samplers)
+    }
+
+    /// The effective `maxSamplerLodBias`: zero where the portability subset
+    /// is enabled and `samplerMipLodBias` is not supported.
+    pub fn effective_max_sampler_lod_bias(&self, max_lod_bias: f32) -> f32 {
+        if self.allows_sampler_mip_lod_bias() {
+            max_lod_bias
+        } else {
+            0.0
+        }
+    }
+
+    /// Vertex binding stride alignment the device requires (1 when the
+    /// extension is not advertised or reports no restriction).
+    pub fn min_vertex_stride_alignment(&self) -> u32 {
+        if self.extension {
+            self.min_vertex_input_binding_stride_alignment.max(1)
+        } else {
+            1
+        }
+    }
+
+    /// One probe row per portability subset flag; no flag rows are emitted
+    /// when the extension is not advertised.
+    pub fn capability_rows(&self) -> Vec<Capability> {
+        let mut rows = vec![Capability::optional("portabilitySubset", self.extension)];
+        if !self.extension {
+            return rows;
+        }
+        let flags = [
+            (
+                "portabilitySubset.constantAlphaColorBlendFactors",
+                self.constant_alpha_color_blend_factors,
+            ),
+            ("portabilitySubset.events", self.events),
+            (
+                "portabilitySubset.imageViewFormatReinterpretation",
+                self.image_view_format_reinterpretation,
+            ),
+            (
+                "portabilitySubset.imageViewFormatSwizzle",
+                self.image_view_format_swizzle,
+            ),
+            (
+                "portabilitySubset.imageView2DOn3DImage",
+                self.image_view_2d_on_3d_image,
+            ),
+            (
+                "portabilitySubset.multisampleArrayImage",
+                self.multisample_array_image,
+            ),
+            (
+                "portabilitySubset.mutableComparisonSamplers",
+                self.mutable_comparison_samplers,
+            ),
+            ("portabilitySubset.pointPolygons", self.point_polygons),
+            (
+                "portabilitySubset.samplerMipLodBias",
+                self.sampler_mip_lod_bias,
+            ),
+            (
+                "portabilitySubset.separateStencilMaskRef",
+                self.separate_stencil_mask_ref,
+            ),
+            (
+                "portabilitySubset.shaderSampleRateInterpolationFunctions",
+                self.shader_sample_rate_interpolation_functions,
+            ),
+            (
+                "portabilitySubset.tessellationIsolines",
+                self.tessellation_isolines,
+            ),
+            (
+                "portabilitySubset.tessellationPointMode",
+                self.tessellation_point_mode,
+            ),
+            ("portabilitySubset.triangleFans", self.triangle_fans),
+            (
+                "portabilitySubset.vertexAttributeAccessBeyondStride",
+                self.vertex_attribute_access_beyond_stride,
+            ),
+        ];
+        rows.extend(
+            flags
+                .into_iter()
+                .map(|(name, supported)| Capability::optional(name, supported)),
+        );
+        rows.push(
+            Capability::optional(
+                "portabilitySubset.minVertexInputBindingStrideAlignment",
+                self.min_vertex_input_binding_stride_alignment >= 1,
+            )
+            .detail(format!(
+                "{} byte(s)",
+                self.min_vertex_input_binding_stride_alignment
+            )),
+        );
+        rows
+    }
 }
 
 impl Features {
@@ -590,7 +846,8 @@ impl Context {
         device: Option<usize>,
         window: Option<WindowTarget>,
     ) -> Result<Self> {
-        let entry = unsafe { Entry::load()? };
+        let entry = platform::load_entry()?;
+        let instance_portability = platform::portability_enumeration(&entry);
         let app = vk::ApplicationInfo::default()
             .application_name(c"vulkan-backend")
             .api_version(vk::make_api_version(0, 1, 3, 0));
@@ -606,6 +863,9 @@ impl Context {
         }
 
         let mut extensions: Vec<*const std::ffi::c_char> = Vec::new();
+        if let Some(name) = instance_portability.extension_name() {
+            extensions.push(name.as_ptr());
+        }
         if window.is_some() {
             extensions.push(ash::khr::surface::NAME.as_ptr());
             #[cfg(windows)]
@@ -643,6 +903,7 @@ impl Context {
         let mut instance_messenger = debug_messenger_info();
         let instance_debug_messenger = debug_messenger_info();
         let mut instance_info = vk::InstanceCreateInfo::default()
+            .flags(instance_portability.flags())
             .application_info(&app)
             .enabled_extension_names(&extensions)
             .enabled_layer_names(&layer_names);
@@ -699,6 +960,7 @@ impl Context {
         };
 
         let mut candidates: Vec<(i32, vk::PhysicalDevice, u32, String)> = Vec::new();
+        let mut rejected: Vec<String> = Vec::new();
         for (index, pd) in unsafe { instance.enumerate_physical_devices()? }
             .iter()
             .enumerate()
@@ -707,7 +969,15 @@ impl Context {
                 continue;
             }
             let props = unsafe { instance.get_physical_device_properties(*pd) };
+            let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
             if props.api_version < vk::make_api_version(0, 1, 3, 0) {
+                let major = vk::api_version_major(props.api_version);
+                let minor = vk::api_version_minor(props.api_version);
+                rejected.push(format!(
+                    "device {index} ({name}): API {major}.{minor} below Vulkan 1.3"
+                ));
                 continue;
             }
             let extensions: Vec<String> = unsafe {
@@ -723,6 +993,9 @@ impl Context {
             };
             // A surface needs VK_KHR_swapchain; a headless context does not.
             if surface.is_some() && !extensions.iter().any(|name| name == "VK_KHR_swapchain") {
+                rejected.push(format!(
+                    "device {index} ({name}): missing VK_KHR_swapchain for the window surface"
+                ));
                 continue;
             }
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -731,11 +1004,13 @@ impl Context {
                 .push_next(&mut v12)
                 .push_next(&mut v13);
             unsafe { instance.get_physical_device_features2(*pd, &mut features) };
-            let required = v13.dynamic_rendering == vk::TRUE
-                && v13.synchronization2 == vk::TRUE
-                && v12.timeline_semaphore == vk::TRUE
-                && v12.buffer_device_address == vk::TRUE;
-            if !required {
+            let required = RequiredCapabilities::from_vulkan(props.api_version, &v12, &v13);
+            let missing = required.missing();
+            if !missing.is_empty() {
+                rejected.push(format!(
+                    "device {index} ({name}): missing required {}",
+                    missing.join(", ")
+                ));
                 continue;
             }
             let family = unsafe { instance.get_physical_device_queue_family_properties(*pd) }
@@ -760,6 +1035,14 @@ impl Context {
                     Some(i as u32)
                 });
             let Some(family) = family else {
+                rejected.push(format!(
+                    "device {index} ({name}): no graphics/compute queue{}",
+                    if surface.is_some() {
+                        " with presentation support"
+                    } else {
+                        ""
+                    }
+                ));
                 continue;
             };
             let score = if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
@@ -767,9 +1050,6 @@ impl Context {
             } else {
                 0
             };
-            let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
             candidates.push((score, *pd, family, name));
         }
         let mut best: Option<(i32, vk::PhysicalDevice, u32, String)> = None;
@@ -779,8 +1059,13 @@ impl Context {
             }
         }
         let (_, pd, family, name) = best.ok_or_else(|| {
+            let detail = if rejected.is_empty() {
+                String::new()
+            } else {
+                format!("; rejected: {}", rejected.join(" | "))
+            };
             anyhow!(
-                "no Vulkan 1.3 device with the required features and a graphics/compute queue{}",
+                "no Vulkan 1.3 device with the required features and a graphics/compute queue{}{detail}",
                 if surface.is_some() {
                     " + swapchain"
                 } else {
@@ -828,6 +1113,9 @@ impl Context {
         let image_atomic_int64_extension = device_extensions
             .iter()
             .any(|name| name == "VK_EXT_shader_image_atomic_int64");
+        let portability_subset_extension = device_extensions
+            .iter()
+            .any(|name| name == "VK_KHR_portability_subset");
         let mut query12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut query13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut query_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
@@ -836,6 +1124,7 @@ impl Context {
         let mut query_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut query_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let mut query_img64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+        let mut query_portability = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
         let mut supported = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut query12)
             .push_next(&mut query13);
@@ -857,16 +1146,26 @@ impl Context {
         if image_atomic_int64_extension {
             supported = supported.push_next(&mut query_img64);
         }
+        if portability_subset_extension {
+            supported = supported.push_next(&mut query_portability);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut supported) };
         let s = supported.features;
         let s12 = query12;
         let s13 = query13;
+        let portability_subset =
+            PortabilitySubset::from_vulkan(portability_subset_extension, &query_portability);
+        let mut enabled_portability = portability_subset.enable_info();
         let maintenance5 = maintenance5_extension && query_m5.maintenance5 == vk::TRUE;
         let barycentric_enabled =
             barycentric_extension && query_bary.fragment_shader_barycentric == vk::TRUE;
         let device_fault_enabled = device_fault_extension && query_fault.device_fault == vk::TRUE;
-        let image_atomic_int64_enabled =
-            image_atomic_int64_extension && query_img64.shader_image_int64_atomics == vk::TRUE;
+        // The R64 view over an R32G32 image is format reinterpretation: do
+        // not enable the 64-bit image atomic path where portability subset
+        // says the view format cannot change.
+        let image_atomic_int64_enabled = image_atomic_int64_extension
+            && query_img64.shader_image_int64_atomics == vk::TRUE
+            && portability_subset.allows_image_view_format_reinterpretation();
         let mut enabled_img64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         if image_atomic_int64_enabled {
             enabled_img64.shader_image_int64_atomics = vk::TRUE;
@@ -1040,6 +1339,8 @@ impl Context {
             vk::PhysicalDeviceConservativeRasterizationPropertiesEXT::default();
         let mut barycentric_properties =
             vk::PhysicalDeviceFragmentShaderBarycentricPropertiesKHR::default();
+        let mut portability_properties =
+            vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
         let mut subgroup_properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup)
             .push_next(&mut size_control)
@@ -1056,10 +1357,18 @@ impl Context {
         if ext_host_mem_extension {
             subgroup_properties = subgroup_properties.push_next(&mut ext_host_mem_properties);
         }
+        if portability_subset_extension {
+            subgroup_properties = subgroup_properties.push_next(&mut portability_properties);
+        }
         unsafe {
             instance.get_physical_device_properties2(pd, &mut subgroup_properties);
         }
         let limits = unsafe { instance.get_physical_device_properties(pd) }.limits;
+        let mut portability_subset = portability_subset;
+        if portability_subset_extension {
+            portability_subset.min_vertex_input_binding_stride_alignment =
+                portability_properties.min_vertex_input_binding_stride_alignment;
+        }
         let enabled = Features {
             robust_buffer_access: core.robust_buffer_access == vk::TRUE,
             descriptor_indexing: s12.descriptor_indexing == vk::TRUE,
@@ -1148,6 +1457,7 @@ impl Context {
                 .then_some(ext_host_mem_properties.min_imported_host_pointer_alignment),
             shader_image_int64_atomics: image_atomic_int64_enabled,
             separate_depth_stencil_layouts: enabled12.separate_depth_stencil_layouts == vk::TRUE,
+            portability_subset,
         };
 
         let priorities = [1.0f32];
@@ -1188,6 +1498,9 @@ impl Context {
         if enabled.external_memory_host_alignment.is_some() {
             device_extensions.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        if portability_subset_extension {
+            device_extensions.push(vk::KHR_PORTABILITY_SUBSET_NAME.as_ptr());
+        }
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut enabled12)
@@ -1216,11 +1529,15 @@ impl Context {
         if image_atomic_int64_enabled {
             features = features.push_next(&mut enabled_img64);
         }
+        if portability_subset_extension {
+            features = features.push_next(&mut enabled_portability);
+        }
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
             .enabled_extension_names(&device_extensions);
         device_info = device_info.push_next(&mut features);
-        let device = unsafe { instance.create_device(pd, &device_info, None)? };
+        let device = unsafe { instance.create_device(pd, &device_info, None) }
+            .map_err(|error| anyhow!("creating Vulkan device '{name}' failed: {error}"))?;
         let get_device_fault_info: Option<vk::PFN_vkGetDeviceFaultInfoEXT> = if device_fault_enabled
         {
             let proc = unsafe {
@@ -1557,6 +1874,124 @@ mod tests {
                 "{colors} {without_format} {budget}"
             );
         }
+    }
+
+    #[test]
+    fn portability_subset_enables_only_bits_the_device_supports() {
+        let mut queried = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+        queried.constant_alpha_color_blend_factors = vk::TRUE;
+        queried.image_view_format_reinterpretation = vk::TRUE;
+        queried.image_view_format_swizzle = vk::TRUE;
+        queried.sampler_mip_lod_bias = vk::TRUE;
+        queried.vertex_attribute_access_beyond_stride = vk::TRUE;
+
+        // Without the extension every bit is discarded and the enabled struct
+        // enables nothing, even if a caller filled a query struct.
+        let absent = PortabilitySubset::from_vulkan(false, &queried);
+        assert_eq!(absent, PortabilitySubset::default());
+        let absent_enable = absent.enable_info();
+        assert_eq!(absent_enable.constant_alpha_color_blend_factors, vk::FALSE);
+        assert_eq!(absent_enable.image_view_format_reinterpretation, vk::FALSE);
+        assert_eq!(absent_enable.image_view_format_swizzle, vk::FALSE);
+        assert_eq!(absent_enable.sampler_mip_lod_bias, vk::FALSE);
+        assert_eq!(
+            absent_enable.vertex_attribute_access_beyond_stride,
+            vk::FALSE
+        );
+        assert!(absent.allows_constant_alpha_color_blend_factors());
+        assert!(absent.allows_image_view_format_reinterpretation());
+        assert!(absent.allows_image_view_format_swizzle());
+        assert!(absent.allows_sampler_mip_lod_bias());
+        assert!(absent.allows_multisample_array_image());
+        assert!(absent.allows_mutable_comparison_samplers());
+        assert_eq!(absent.effective_max_sampler_lod_bias(16.0), 16.0);
+        assert_eq!(absent.min_vertex_stride_alignment(), 1);
+
+        // Offered: supported bits are recorded and enabled; unsupported bits
+        // stay false and effective checks fail closed.
+        let offered = PortabilitySubset::from_vulkan(true, &queried);
+        assert!(offered.extension);
+        assert!(offered.constant_alpha_color_blend_factors);
+        assert!(offered.image_view_format_reinterpretation);
+        assert!(offered.image_view_format_swizzle);
+        assert!(offered.sampler_mip_lod_bias);
+        assert!(!offered.events);
+        assert!(!offered.separate_stencil_mask_ref);
+        assert!(!offered.triangle_fans);
+        assert!(offered.allows_constant_alpha_color_blend_factors());
+        assert!(offered.allows_image_view_format_reinterpretation());
+        assert!(offered.allows_image_view_format_swizzle());
+        assert!(offered.allows_sampler_mip_lod_bias());
+        assert!(!offered.allows_multisample_array_image());
+        assert!(!offered.allows_mutable_comparison_samplers());
+        assert_eq!(offered.effective_max_sampler_lod_bias(16.0), 16.0);
+        let enabled = offered.enable_info();
+        assert_eq!(enabled.constant_alpha_color_blend_factors, vk::TRUE);
+        assert_eq!(enabled.image_view_format_reinterpretation, vk::TRUE);
+        assert_eq!(enabled.image_view_format_swizzle, vk::TRUE);
+        assert_eq!(enabled.sampler_mip_lod_bias, vk::TRUE);
+        assert_eq!(enabled.events, vk::FALSE);
+        assert_eq!(enabled.separate_stencil_mask_ref, vk::FALSE);
+        assert_eq!(enabled.triangle_fans, vk::FALSE);
+        assert_eq!(enabled.multisample_array_image, vk::FALSE);
+        assert_eq!(enabled.mutable_comparison_samplers, vk::FALSE);
+
+        let mut restricted = offered;
+        restricted.constant_alpha_color_blend_factors = false;
+        restricted.image_view_format_reinterpretation = false;
+        restricted.image_view_format_swizzle = false;
+        restricted.sampler_mip_lod_bias = false;
+        restricted.min_vertex_input_binding_stride_alignment = 4;
+        assert!(!restricted.allows_constant_alpha_color_blend_factors());
+        assert!(!restricted.allows_image_view_format_reinterpretation());
+        assert!(!restricted.allows_image_view_format_swizzle());
+        assert!(!restricted.allows_sampler_mip_lod_bias());
+        assert_eq!(restricted.effective_max_sampler_lod_bias(16.0), 0.0);
+        assert_eq!(restricted.min_vertex_stride_alignment(), 4);
+        assert_eq!(
+            restricted.enable_info().constant_alpha_color_blend_factors,
+            vk::FALSE
+        );
+    }
+
+    #[test]
+    fn portability_subset_capability_rows_name_each_flag() {
+        let mut queried = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+        queried.constant_alpha_color_blend_factors = vk::TRUE;
+        queried.image_view_format_swizzle = vk::TRUE;
+        let mut subset = PortabilitySubset::from_vulkan(true, &queried);
+        subset.min_vertex_input_binding_stride_alignment = 4;
+        let rows = subset.capability_rows();
+        let line = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .map(|row| row.line())
+                .unwrap_or_else(|| panic!("missing row {name}"))
+        };
+        assert_eq!(
+            line("portabilitySubset.constantAlphaColorBlendFactors"),
+            "   capability portabilitySubset.constantAlphaColorBlendFactors optional: supported"
+        );
+        assert_eq!(
+            line("portabilitySubset.events"),
+            "   capability portabilitySubset.events optional: unsupported"
+        );
+        assert_eq!(
+            line("portabilitySubset.triangleFans"),
+            "   capability portabilitySubset.triangleFans optional: unsupported"
+        );
+        assert!(
+            line("portabilitySubset.minVertexInputBindingStrideAlignment").contains("4 byte(s)")
+        );
+        assert_eq!(rows.len(), 1 + 15 + 1);
+
+        // Without the extension the report keeps only the extension row.
+        let absent = PortabilitySubset::default().capability_rows();
+        assert_eq!(absent.len(), 1);
+        assert_eq!(
+            absent[0].line(),
+            "   capability portabilitySubset optional: unsupported"
+        );
     }
 
     #[test]

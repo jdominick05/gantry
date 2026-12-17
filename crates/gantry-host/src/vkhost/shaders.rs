@@ -1667,6 +1667,10 @@ pub(crate) struct GraphicsCaps {
     pub(crate) dual_src_blend: bool,
     /// `VkPhysicalDeviceLimits::maxFragmentDualSrcAttachments`.
     pub(crate) max_fragment_dual_src_attachments: u32,
+    /// Constant blend factors are supported when
+    /// `VK_KHR_portability_subset` advertises them, or always when the
+    /// extension is not present.
+    pub(crate) constant_alpha_color_blend_factors: bool,
 }
 
 /// One vertex attribute and the binding it reads.
@@ -1858,6 +1862,22 @@ fn blend(
 ) -> GpuResult<Option<VulkanBlend>> {
     if !state.enabled {
         return Ok(None);
+    }
+    // VUID-VkPipelineColorBlendAttachmentState-constantAlphaColorBlendFactors-04454/04455:
+    // only `srcColorBlendFactor`/`dstColorBlendFactor` being `CONSTANT_ALPHA`
+    // or `ONE_MINUS_CONSTANT_ALPHA` is restricted by the portability subset
+    // feature. `CONSTANT_COLOR`/`ONE_MINUS_CONSTANT_COLOR` and the alpha-slot
+    // factors are allowed even when the feature is false.
+    let color_factor_uses_constant_alpha = |factor: BlendFactor| {
+        matches!(
+            factor,
+            BlendFactor::ConstantAlpha | BlendFactor::OneMinusConstantAlpha
+        )
+    };
+    if (color_factor_uses_constant_alpha(state.src) || color_factor_uses_constant_alpha(state.dst))
+        && !caps.constant_alpha_color_blend_factors
+    {
+        return Err(GpuError::Unsupported("constant alpha color blend factors"));
     }
     let factors = [state.src, state.dst, state.src_alpha, state.dst_alpha];
     if factors.iter().any(|factor| factor.is_dual_source())
