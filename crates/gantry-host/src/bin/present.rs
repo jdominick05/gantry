@@ -1,14 +1,21 @@
-//! V1.1: Win32 window, Vulkan surface, swapchain, dynamic-rendering clear, present.
+//! V1.1: window, Vulkan surface, swapchain, dynamic-rendering clear, present.
+//!
+//! On Windows the plain path is a Win32 window drawing through its own raw
+//! `ash` swapchain loop. On macOS (RFC 0022) both plain `present` and
+//! `--vkhost` open a native `CAMetalLayer` window (`gantry_host::macos`) and
+//! present through `VkHost`'s swapchain (`VK_EXT_metal_surface`), with window
+//! sizes and `--frames` measured in backing pixels.
 //!
 //! `cargo run --release --bin present -- [--frames N] [--present fifo|mailbox|immediate]`
-//! ESC or closing the window exits.
+//! ESC, Cmd+Q or closing the window exits.
 //!
 //! Review fixes: acquire barrier stage, per-image render-finished semaphores,
 //! swapchain re-query on resize, minimized window, present error classification,
 //! old-swapchain handoff, window teardown order, explicit present mode.
 //!
 //! V5 (#165): `--vkhost` runs the same window through `VkHost`'s swapchain,
-//! boxed as `Box<dyn HostGpu>`, on a 320x200 client area:
+//! boxed as `Box<dyn HostGpu>`, on a 320x200 client area (backing pixels on
+//! macOS):
 //!
 //! - `single_plane_swapchain` is reported, and the named refusals hold: zero
 //!   extent, one image, a depth format, a colour format the surface does not
@@ -33,7 +40,10 @@
 //!   swapchain's id and images are then rejected.
 //!
 //! The host is dropped before the window, and before the validation count is
-//! read.
+//! read. On macOS the same check runs through a `gantry_host::macos::Window`:
+//! the stale target is a null Metal layer (`SurfaceLost`), the resize asks for
+//! 400x250 backing pixels, and the window evidence line prints the drawable
+//! pixels, logical points and backing scale.
 //!
 //! `cargo run --release --bin present -- --vkhost [--device N] [--validation] [--frames N]`
 
@@ -58,9 +68,8 @@ mod imp {
 
     const WIDTH: u32 = 1280;
     const HEIGHT: u32 = 720;
-    /// `--vkhost`'s client area, and the one its resize asks for.
+    /// `--vkhost`'s client area.
     const VKHOST_CLIENT: (u32, u32) = (320, 200);
-    const VKHOST_RESIZED: (u32, u32) = (400, 250);
 
     /// The outer size of a window whose client area is `client`.
     unsafe fn outer_size((width, height): (u32, u32)) -> (i32, i32) {
@@ -652,36 +661,65 @@ mod imp {
         args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
     }
 
-    /// `--vkhost`: the module documentation's V5 checks.
+    /// `--vkhost`: the V5 checks shared with macOS (see `crate::vkhost_check`).
     mod vkhost {
         use anyhow::{anyhow, ensure, Result};
         use gantry_host::context::{validation_errors, Context, WindowTarget};
         use gantry_host::vkhost::VkHost;
-        use gantry_host_api::command::{
-            Barrier, BufferTextureCopy, CommandListKind, Extent3, SubmitDesc, TextureSubresource,
-        };
-        use gantry_host_api::resource::{
-            BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange,
-            TextureAspect, TextureViewDesc,
-        };
-        use gantry_host_api::swapchain::{
-            AcquiredImage, PresentMode, SurfaceTarget, SwapchainDesc, SwapchainInfo,
-        };
-        use gantry_host_api::{
-            BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu, SwapchainId,
-        };
+        use gantry_host_api::swapchain::SurfaceTarget;
+        use gantry_host_api::HostGpu;
         use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
         };
 
-        use super::{client_size, outer_size, pump, VKHOST_CLIENT, VKHOST_RESIZED};
+        use super::{client_size, outer_size, pump};
+        use crate::vkhost_check::{self, WindowOps};
 
-        /// Long enough to never race, short enough that a lost signal or a
-        /// stuck image fails instead of hanging.
-        const DEADLINE_NS: u64 = 10_000_000_000;
-        /// Room for the larger of the two extents, four bytes a texel.
-        const READBACK: u64 = 512 * 512 * 4;
+        struct Win32Ops {
+            hwnd: HWND,
+            hinstance: HINSTANCE,
+            stale: HWND,
+        }
+
+        impl WindowOps for Win32Ops {
+            fn surface_target(&self) -> SurfaceTarget {
+                SurfaceTarget::win32(self.hwnd as usize, self.hinstance as usize)
+            }
+
+            fn stale_target(&self) -> SurfaceTarget {
+                SurfaceTarget::win32(self.stale as usize, self.hinstance as usize)
+            }
+
+            fn pixel_size(&mut self) -> (u32, u32) {
+                // SAFETY: the window is alive for the duration of the check.
+                unsafe { client_size(self.hwnd) }
+            }
+
+            fn pump(&mut self) -> bool {
+                // SAFETY: drains queued Win32 messages for the calling thread.
+                unsafe { pump() }
+            }
+
+            fn resize_to_pixels(&mut self, width: u32, height: u32) -> (u32, u32) {
+                // SAFETY: live window handle; resizes the client area to
+                // `width` x `height` through SetWindowPos as before.
+                unsafe {
+                    let (outer_w, outer_h) = outer_size((width, height));
+                    SetWindowPos(
+                        self.hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        outer_w,
+                        outer_h,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    pump();
+                    client_size(self.hwnd)
+                }
+            }
+        }
 
         pub unsafe fn run(
             hwnd: HWND,
@@ -697,12 +735,12 @@ mod imp {
             );
             let context = Context::new(validation, device, Some(WindowTarget { hwnd, hinstance }))?;
             let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
-            let window = Window {
+            let mut ops = Win32Ops {
                 hwnd,
-                target: SurfaceTarget::win32(hwnd as usize, hinstance as usize),
-                stale: SurfaceTarget::win32(stale as usize, hinstance as usize),
+                hinstance,
+                stale,
             };
-            let line = check(&*host, &window, frames);
+            let line = vkhost_check::check(&*host, &mut ops, frames);
             // The host owns the device and the surfaces; dropping it before
             // the window is destroyed releases them in order, and anything
             // the layer reports there is counted below.
@@ -715,410 +753,770 @@ mod imp {
             println!("{line}");
             Ok(())
         }
+    }
+}
 
-        struct Window {
-            hwnd: HWND,
-            target: SurfaceTarget,
-            /// A window that was destroyed before anything asked for it.
-            stale: SurfaceTarget,
+/// Platform-neutral `--vkhost` presentation checks, shared by the Win32 and
+/// macOS windows (RFC 0022 section 9.1).
+#[cfg(any(windows, target_os = "macos"))]
+mod vkhost_check {
+    use anyhow::{anyhow, ensure, Result};
+    use gantry_host_api::command::{
+        Barrier, BufferTextureCopy, CommandListKind, Extent3, SubmitDesc, TextureSubresource,
+    };
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange,
+        TextureAspect, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{
+        AcquiredImage, PresentMode, SurfaceTarget, SwapchainDesc, SwapchainInfo,
+    };
+    use gantry_host_api::{
+        BufferId, CommandListId, FenceId, GpuError, GpuResult, HostGpu, SwapchainId,
+    };
+
+    /// The window's initial drawable, in backing pixels.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) const CLIENT_PIXELS: (u32, u32) = (320, 200);
+    /// The drawable the check resizes the window to, in backing pixels.
+    pub(crate) const RESIZED_PIXELS: (u32, u32) = (400, 250);
+    /// Long enough to never race, short enough that a lost signal or a
+    /// stuck image fails instead of hanging.
+    const DEADLINE_NS: u64 = 10_000_000_000;
+
+    /// The window operations the `--vkhost` check needs, in backing pixels.
+    pub(crate) trait WindowOps {
+        /// The target presented to (Win32 handles or a Metal layer).
+        fn surface_target(&self) -> SurfaceTarget;
+        /// A target that no longer names a live surface, for the `SurfaceLost`
+        /// refusal check.
+        fn stale_target(&self) -> SurfaceTarget;
+        /// Current drawable size in backing pixels.
+        fn pixel_size(&mut self) -> (u32, u32);
+        /// Pump queued events; `false` once quit was requested.
+        fn pump(&mut self) -> bool;
+        /// Resize the window so its drawable is approximately `width` x
+        /// `height` backing pixels and pump; returns the resulting pixel size.
+        fn resize_to_pixels(&mut self, width: u32, height: u32) -> (u32, u32);
+        /// An optional privacy-safe prefix describing the window for the
+        /// summary line.
+        fn evidence(&mut self) -> String {
+            String::new()
         }
-
-        /// `result` must be exactly `expected`.
-        fn refused<T>(what: &str, result: GpuResult<T>, expected: GpuError) -> Result<()> {
-            match result {
-                Err(error) if error == expected => Ok(()),
-                Err(error) => Err(anyhow!("{what}: expected {expected:?}, got {error:?}")),
-                Ok(_) => Err(anyhow!("{what}: expected {expected:?}, got success")),
-            }
+        /// How the summary names the dead target.
+        fn stale_refusal(&self) -> &'static str {
+            "a destroyed window"
         }
+    }
 
-        /// Frame `n`'s clear colour, exact in 8-bit unorm: channel values are
-        /// multiples of 1/255.
-        fn colour(n: u32) -> [f32; 4] {
-            let k = n % 5;
-            let unorm = |value: u32| (value % 256) as f32 / 255.0;
-            [
-                unorm(40 + 50 * k),
-                unorm(200 - 30 * k),
-                unorm(64 + 48 * k),
-                1.0,
-            ]
+    /// `result` must be exactly `expected`.
+    fn refused<T>(what: &str, result: GpuResult<T>, expected: GpuError) -> Result<()> {
+        match result {
+            Err(error) if error == expected => Ok(()),
+            Err(error) => Err(anyhow!("{what}: expected {expected:?}, got {error:?}")),
+            Ok(_) => Err(anyhow!("{what}: expected {expected:?}, got success")),
         }
+    }
 
-        /// The sRGB encoding of an 8-bit linear layout.
-        fn srgb_of(format: Format) -> Format {
-            match format {
-                Format::R8G8B8A8Unorm => Format::R8G8B8A8UnormSrgb,
-                _ => Format::B8G8R8A8UnormSrgb,
-            }
+    /// Frame `n`'s clear colour, exact in 8-bit unorm: channel values are
+    /// multiples of 1/255.
+    fn colour(n: u32) -> [f32; 4] {
+        let k = n % 5;
+        let unorm = |value: u32| (value % 256) as f32 / 255.0;
+        [
+            unorm(40 + 50 * k),
+            unorm(200 - 30 * k),
+            unorm(64 + 48 * k),
+            1.0,
+        ]
+    }
+
+    /// The sRGB encoding of an 8-bit linear layout.
+    fn srgb_of(format: Format) -> Format {
+        match format {
+            Format::R8G8B8A8Unorm => Format::R8G8B8A8UnormSrgb,
+            _ => Format::B8G8R8A8UnormSrgb,
         }
+    }
 
-        /// The four bytes an 8-bit unorm texel of `format` stores for
-        /// `colour`.
-        fn texel(format: Format, colour: [f32; 4]) -> Result<[u8; 4]> {
-            let [r, g, b, a] = colour.map(|channel| (channel * 255.0).round() as u8);
-            match format {
-                Format::B8G8R8A8Unorm => Ok([b, g, r, a]),
-                Format::R8G8B8A8Unorm => Ok([r, g, b, a]),
-                other => Err(anyhow!("swapchain format {other:?} is not 8-bit unorm")),
-            }
+    /// The four bytes an 8-bit unorm texel of `format` stores for `colour`.
+    fn texel(format: Format, colour: [f32; 4]) -> Result<[u8; 4]> {
+        let [r, g, b, a] = colour.map(|channel| (channel * 255.0).round() as u8);
+        match format {
+            Format::B8G8R8A8Unorm => Ok([b, g, r, a]),
+            Format::R8G8B8A8Unorm => Ok([r, g, b, a]),
+            other => Err(anyhow!("swapchain format {other:?} is not 8-bit unorm")),
         }
+    }
 
-        /// Mode `mode` either creates a swapchain, which is released at once,
-        /// or is refused by name.
-        fn probe_mode(
-            host: &dyn HostGpu,
-            target: SurfaceTarget,
-            mode: PresentMode,
-        ) -> Result<&'static str> {
-            let desc = SwapchainDesc::new(
-                target,
-                VKHOST_CLIENT.0,
-                VKHOST_CLIENT.1,
-                Format::B8G8R8A8Unorm,
-            )
+    /// Bytes for an 8-bit four-channel extent, checked.
+    fn readback_bytes(width: u32, height: u32) -> Result<u64> {
+        u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| anyhow!("readback extent {width}x{height} overflows"))
+    }
+
+    /// Mode `mode` either creates a swapchain, which is released at once,
+    /// or is refused by name.
+    fn probe_mode(
+        host: &dyn HostGpu,
+        target: SurfaceTarget,
+        width: u32,
+        height: u32,
+        mode: PresentMode,
+    ) -> Result<&'static str> {
+        let desc = SwapchainDesc::new(target, width, height, Format::B8G8R8A8Unorm)
             .with_present_mode(mode);
-            match host.create_swapchain(&desc) {
-                Ok(swapchain) => {
-                    host.destroy_swapchain(swapchain);
-                    Ok("created")
-                }
-                Err(GpuError::Unsupported("present mode")) => Ok("refused by name"),
-                Err(error) => Err(anyhow!("{mode:?}: {error:?}")),
+        match host.create_swapchain(&desc) {
+            Ok(swapchain) => {
+                host.destroy_swapchain(swapchain);
+                Ok("created")
             }
+            Err(GpuError::Unsupported("present mode")) => Ok("refused by name"),
+            Err(error) => Err(anyhow!("{mode:?}: {error:?}")),
+        }
+    }
+
+    pub(crate) fn check(
+        host: &dyn HostGpu,
+        ops: &mut dyn WindowOps,
+        frames: u32,
+    ) -> Result<String> {
+        let adapter = host.adapter_info().name.clone();
+        ensure!(
+            host.features().single_plane_swapchain,
+            "a windowed host does not report single_plane_swapchain"
+        );
+        let evidence = ops.evidence();
+        // The drawable the window got; swapchain extents are backing pixels.
+        let (width, height) = ops.pixel_size();
+        ensure!(
+            width > 0 && height > 0,
+            "window has no drawable (pixel size {width}x{height})"
+        );
+        let target = ops.surface_target();
+        let request = SwapchainDesc::new(target, width, height, Format::B8G8R8A8Unorm);
+
+        // The named refusals, before any swapchain exists.
+        refused(
+            "zero extent",
+            host.create_swapchain(&SwapchainDesc {
+                width: 0,
+                ..request
+            }),
+            GpuError::InvalidArgument("zero swapchain extent"),
+        )?;
+        refused(
+            "one image",
+            host.create_swapchain(&request.with_images(1)),
+            GpuError::InvalidArgument("swapchain needs two images"),
+        )?;
+        refused(
+            "depth format",
+            host.create_swapchain(&SwapchainDesc {
+                format: Format::D32Float,
+                ..request
+            }),
+            GpuError::InvalidArgument("swapchain format is not colour"),
+        )?;
+        refused(
+            "a format the surface does not offer",
+            host.create_swapchain(&SwapchainDesc {
+                format: Format::R32Uint,
+                ..request
+            }),
+            GpuError::Unsupported("swapchain format"),
+        )?;
+        refused(
+            "a dead surface target",
+            host.create_swapchain(&SwapchainDesc {
+                target: ops.stale_target(),
+                ..request
+            }),
+            GpuError::SurfaceLost,
+        )?;
+        let mailbox = probe_mode(host, target, width, height, PresentMode::Mailbox)?;
+        let immediate = probe_mode(host, target, width, height, PresentMode::Immediate)?;
+
+        let swapchain = host.create_swapchain(&request)?;
+        let info = host.swapchain_info(swapchain)?;
+        ensure!(
+            (info.width, info.height, info.generation) == (width, height, 0),
+            "created {info:?}"
+        );
+        ensure!(info.image_count >= 2, "created {info:?}");
+        let created = info;
+
+        // Readback room for the larger of the initial and resized pixel
+        // extents, four bytes per texel, checked arithmetic. It grows below if
+        // the window's actual resized drawable is larger still.
+        let initial_bytes = readback_bytes(width, height)?;
+        let resized_bytes = readback_bytes(RESIZED_PIXELS.0, RESIZED_PIXELS.1)?;
+        let readback_capacity = initial_bytes.max(resized_bytes);
+        let list = host.create_command_list(CommandListKind::Graphics)?;
+        let readback = host.create_buffer(
+            &BufferDesc::new(readback_capacity, BufferUsage::STAGING)
+                .in_memory(MemoryClass::Readback),
+        )?;
+        let fence = host.create_fence(0)?;
+        let mut frame = Frame {
+            host,
+            swapchain,
+            list,
+            readback,
+            fence,
+            readback_capacity,
+        };
+
+        let mut info = info;
+        let mut last = None;
+        let mut stats = Stats::default();
+        let mut resized = None;
+        for n in 0..frames {
+            if !ops.pump() {
+                return Err(anyhow!("the window was closed"));
+            }
+            if n == frames / 2 {
+                let old: AcquiredImage =
+                    last.ok_or_else(|| anyhow!("no frame before the resize"))?;
+                info = resize(host, ops, swapchain, info, old, &mut frame)?;
+                resized = Some(info);
+            }
+            last = Some(frame.run(n, info, &mut stats)?);
         }
 
-        fn check(host: &dyn HostGpu, window: &Window, frames: u32) -> Result<String> {
-            let adapter = host.adapter_info().name.clone();
+        // Minimised: an empty swapchain at the same generation, which
+        // cannot acquire.
+        let minimised = host.resize_swapchain(swapchain, 0, 0)?;
+        ensure!(
+            minimised.is_empty() && minimised.generation == info.generation,
+            "minimised to {minimised:?}"
+        );
+        refused(
+            "acquire while minimised",
+            host.acquire_next_image(swapchain, Some(DEADLINE_NS)),
+            GpuError::OutOfDate,
+        )?;
+
+        host.destroy_fence(frame.fence);
+        host.destroy_buffer(frame.readback);
+        host.destroy_command_list(frame.list);
+        host.destroy_swapchain(swapchain);
+        refused(
+            "info of a destroyed swapchain",
+            host.swapchain_info(swapchain),
+            GpuError::InvalidHandle,
+        )?;
+        if let Some(image) = last {
+            refused(
+                "an image of a destroyed swapchain",
+                host.texture_desc(image.texture),
+                GpuError::InvalidHandle,
+            )?;
+        }
+        let resized = resized.ok_or_else(|| anyhow!("no resize"))?;
+        Ok(format!(
+            "{evidence}device: {adapter} | VkHost swapchain | {:?} {}x{} x{} fifo | {frames} frames acquired, cleared, read back exactly ({} texels) and presented ({} suboptimal, {} out of date) | resize -> {}x{} generation {}, old image rejected | minimised -> out of date | mailbox {mailbox}, immediate {immediate} | zero extent, one image, depth, R32Uint and {} refused by name | 0 validation errors",
+            created.format,
+            created.width,
+            created.height,
+            created.image_count,
+            stats.texels,
+            stats.suboptimal,
+            stats.out_of_date,
+            resized.width,
+            resized.height,
+            resized.generation,
+            ops.stale_refusal(),
+        ))
+    }
+
+    /// Resize the window's drawable to `RESIZED_PIXELS` and the swapchain to
+    /// the pixels it actually got; `old` is an image of the old swapchain,
+    /// which must name nothing afterwards.
+    fn resize(
+        host: &dyn HostGpu,
+        ops: &mut dyn WindowOps,
+        swapchain: SwapchainId,
+        before: SwapchainInfo,
+        old: AcquiredImage,
+        frame: &mut Frame<'_>,
+    ) -> Result<SwapchainInfo> {
+        let _ = ops.resize_to_pixels(RESIZED_PIXELS.0, RESIZED_PIXELS.1);
+        if !ops.pump() {
+            return Err(anyhow!("the window was closed"));
+        }
+        let (width, height) = ops.pixel_size();
+        ensure!(
+            width > 0 && height > 0,
+            "window has no drawable after resize ({width}x{height})"
+        );
+        let info = host.resize_swapchain(swapchain, width, height)?;
+        ensure!(
+            (info.width, info.height) == (width, height),
+            "resized to {info:?} for a {width}x{height} drawable"
+        );
+        ensure!(
+            info.generation == before.generation + 1 && info.format == before.format,
+            "resized from {before:?} to {info:?}"
+        );
+        let needed = readback_bytes(info.width, info.height)?;
+        if needed > frame.readback_capacity {
+            host.destroy_buffer(frame.readback);
+            frame.readback = host.create_buffer(
+                &BufferDesc::new(needed, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+            )?;
+            frame.readback_capacity = needed;
+        }
+        refused(
+            "an image of the old swapchain",
+            host.texture_desc(old.texture),
+            GpuError::InvalidHandle,
+        )?;
+        refused(
+            "a view of an old image",
+            host.create_texture_view(&TextureViewDesc::level_zero(old.texture, info.format)),
+            GpuError::InvalidHandle,
+        )?;
+        Ok(info)
+    }
+
+    #[derive(Default)]
+    struct Stats {
+        texels: u64,
+        suboptimal: u32,
+        out_of_date: u32,
+    }
+
+    /// What one frame uses.
+    struct Frame<'a> {
+        host: &'a dyn HostGpu,
+        swapchain: SwapchainId,
+        list: CommandListId,
+        readback: BufferId,
+        fence: FenceId,
+        readback_capacity: u64,
+    }
+
+    impl Frame<'_> {
+        /// Acquire, clear, read back and present frame `n`.
+        fn run(&self, n: u32, info: SwapchainInfo, stats: &mut Stats) -> Result<AcquiredImage> {
+            let host = self.host;
+            let image = host.acquire_next_image(self.swapchain, Some(DEADLINE_NS))?;
+            ensure!(info.contains(image.index), "{image:?} is outside {info:?}");
+            let desc = host.texture_desc(image.texture)?;
             ensure!(
-                host.features().single_plane_swapchain,
-                "a windowed host does not report single_plane_swapchain"
+                (desc.width, desc.height, desc.format) == (info.width, info.height, info.format),
+                "image {desc:?} for {info:?}"
             );
-            // The client area the window got; on Win32 it is the swapchain's
-            // extent.
-            let (width, height) = unsafe { client_size(window.hwnd) };
-            let request = SwapchainDesc::new(window.target, width, height, Format::B8G8R8A8Unorm);
-
-            // The named refusals, before any swapchain exists.
-            refused(
-                "zero extent",
-                host.create_swapchain(&SwapchainDesc {
-                    width: 0,
-                    ..request
-                }),
-                GpuError::InvalidArgument("zero swapchain extent"),
-            )?;
-            refused(
-                "one image",
-                host.create_swapchain(&request.with_images(1)),
-                GpuError::InvalidArgument("swapchain needs two images"),
-            )?;
-            refused(
-                "depth format",
-                host.create_swapchain(&SwapchainDesc {
-                    format: Format::D32Float,
-                    ..request
-                }),
-                GpuError::InvalidArgument("swapchain format is not colour"),
-            )?;
-            refused(
-                "a format the surface does not offer",
-                host.create_swapchain(&SwapchainDesc {
-                    format: Format::R32Uint,
-                    ..request
-                }),
-                GpuError::Unsupported("swapchain format"),
-            )?;
-            refused(
-                "a destroyed window",
-                host.create_swapchain(&SwapchainDesc {
-                    target: window.stale,
-                    ..request
-                }),
-                GpuError::SurfaceLost,
-            )?;
-            let mailbox = probe_mode(host, window.target, PresentMode::Mailbox)?;
-            let immediate = probe_mode(host, window.target, PresentMode::Immediate)?;
-
-            let swapchain = host.create_swapchain(&request)?;
-            let info = host.swapchain_info(swapchain)?;
             ensure!(
-                (info.width, info.height, info.generation) == (width, height, 0),
-                "created {info:?}"
+                desc.usage.render_target && desc.usage.copy_source,
+                "image usage {:?}",
+                desc.usage
             );
-            ensure!(info.image_count >= 2, "created {info:?}");
-            let created = info;
-
-            let list = host.create_command_list(CommandListKind::Graphics)?;
-            let readback = host.create_buffer(
-                &BufferDesc::new(READBACK, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+            refused(
+                "a second acquire",
+                host.acquire_next_image(self.swapchain, Some(DEADLINE_NS)),
+                GpuError::InvalidArgument("an image is still acquired"),
             )?;
-            let fence = host.create_fence(0)?;
-            let frame = Frame {
-                host,
-                swapchain,
+            if n == 0 {
+                // The swapchain owns its images.
+                host.destroy_texture(image.texture);
+                ensure!(
+                    host.texture_desc(image.texture)? == desc,
+                    "destroy_texture changed a swapchain image"
+                );
+                refused(
+                    "an sRGB view of a linear swapchain image",
+                    host.create_texture_view(&TextureViewDesc::level_zero(
+                        image.texture,
+                        srgb_of(info.format),
+                    )),
+                    GpuError::Unsupported("swapchain view format"),
+                )?;
+            }
+            let view =
+                host.create_texture_view(&TextureViewDesc::level_zero(image.texture, info.format))?;
+            let colour = colour(n);
+            let recorded = self.record(image, view, info, colour);
+            host.destroy_texture_view(view);
+            recorded?;
+            self.compare(n, info, colour, stats)?;
+
+            let presented = host.present(self.swapchain, image)?;
+            stats.suboptimal += u32::from(presented.suboptimal);
+            stats.out_of_date += u32::from(presented.out_of_date);
+            refused(
+                "a second present",
+                host.present(self.swapchain, image),
+                GpuError::InvalidArgument("image is not currently acquired"),
+            )?;
+            Ok(image)
+        }
+
+        /// Record, submit and wait for the frame's commands.
+        fn record(
+            &self,
+            image: AcquiredImage,
+            view: gantry_host_api::TextureViewId,
+            info: SwapchainInfo,
+            colour: [f32; 4],
+        ) -> Result<()> {
+            let (host, list) = (self.host, self.list);
+            let whole = SubresourceRange::single(TextureAspect::Color);
+            let barrier = |before, after| Barrier::texture(image.texture, whole, before, after);
+            host.begin_command_list(list)?;
+            host.barriers(
                 list,
-                readback,
-                fence,
-            };
+                &[barrier(ResourceState::Present, ResourceState::RenderTarget)],
+            )?;
+            host.clear_render_target(list, view, colour)?;
+            host.barriers(
+                list,
+                &[barrier(
+                    ResourceState::RenderTarget,
+                    ResourceState::CopySource,
+                )],
+            )?;
+            host.copy_texture_to_buffer(
+                list,
+                &BufferTextureCopy {
+                    buffer: self.readback,
+                    buffer_offset: 0,
+                    row_pitch: info.width * 4,
+                    slice_pitch: info.width * info.height * 4,
+                    texture: TextureSubresource::whole(image.texture, TextureAspect::Color),
+                    extent: Extent3::texture_2d(info.width, info.height),
+                },
+            )?;
+            host.barriers(
+                list,
+                &[barrier(ResourceState::CopySource, ResourceState::Present)],
+            )?;
+            host.end_command_list(list)?;
+            let value = host.fence_value(self.fence)? + 1;
+            host.submit(&SubmitDesc::new(&[list]).signalling(self.fence, value))?;
+            host.wait_fence(self.fence, value, Some(DEADLINE_NS))?;
+            Ok(())
+        }
 
-            let mut info = info;
-            let mut last = None;
-            let mut stats = Stats::default();
-            let mut resized = None;
-            for n in 0..frames {
-                if !unsafe { pump() } {
-                    return Err(anyhow!("the window was closed"));
-                }
-                if n == frames / 2 {
-                    let old: AcquiredImage =
-                        last.ok_or_else(|| anyhow!("no frame before the resize"))?;
-                    info = resize(host, window, swapchain, info, old)?;
-                    resized = Some(info);
-                }
-                last = Some(frame.run(n, info, &mut stats)?);
+        /// Every texel of the readback must be frame `n`'s colour.
+        fn compare(
+            &self,
+            n: u32,
+            info: SwapchainInfo,
+            colour: [f32; 4],
+            stats: &mut Stats,
+        ) -> Result<()> {
+            let want = texel(info.format, colour)?;
+            let size = readback_bytes(info.width, info.height)?;
+            ensure!(
+                size <= self.readback_capacity,
+                "readback buffer {} bytes is smaller than {size} bytes",
+                self.readback_capacity
+            );
+            let mut bytes = vec![0u8; size as usize];
+            let mut window = self.host.map_buffer(self.readback, 0, size)?;
+            let read = window.read(0, &mut bytes);
+            self.host.unmap_buffer(window);
+            read?;
+            if let Some(at) = bytes.chunks_exact(4).position(|got| got != want) {
+                let got = &bytes[at * 4..at * 4 + 4];
+                return Err(anyhow!(
+                    "frame {n}: texel {at} ({}, {}) is {got:?}, want {want:?}",
+                    at as u32 % info.width,
+                    at as u32 / info.width
+                ));
             }
+            stats.texels += size / 4;
+            Ok(())
+        }
+    }
+}
 
-            // Minimised: an empty swapchain at the same generation, which
-            // cannot acquire.
-            let minimised = host.resize_swapchain(swapchain, 0, 0)?;
-            ensure!(
-                minimised.is_empty() && minimised.generation == info.generation,
-                "minimised to {minimised:?}"
-            );
-            refused(
-                "acquire while minimised",
-                host.acquire_next_image(swapchain, Some(DEADLINE_NS)),
-                GpuError::OutOfDate,
-            )?;
+#[cfg(target_os = "macos")]
+mod mac_imp {
+    use std::time::{Duration, Instant};
 
-            host.destroy_fence(fence);
-            host.destroy_buffer(readback);
-            host.destroy_command_list(list);
-            host.destroy_swapchain(swapchain);
-            refused(
-                "info of a destroyed swapchain",
-                host.swapchain_info(swapchain),
-                GpuError::InvalidHandle,
-            )?;
-            if let Some(image) = last {
-                refused(
-                    "an image of a destroyed swapchain",
-                    host.texture_desc(image.texture),
-                    GpuError::InvalidHandle,
-                )?;
+    use anyhow::{anyhow, ensure, Result};
+    use gantry_host::context::{validation_errors, Context};
+    use gantry_host::display::{self, FrameAction};
+    use gantry_host::macos;
+    use gantry_host::vkhost::VkHost;
+    use gantry_host_api::command::{Barrier, CommandListKind, SubmitDesc};
+    use gantry_host_api::resource::{
+        Format, ResourceState, SubresourceRange, TextureAspect, TextureViewDesc,
+    };
+    use gantry_host_api::swapchain::{PresentMode, SurfaceTarget, SwapchainDesc};
+    use gantry_host_api::{GpuError, HostGpu};
+
+    use crate::vkhost_check::{self, WindowOps, CLIENT_PIXELS};
+
+    const WIDTH: u32 = 1280;
+    const HEIGHT: u32 = 720;
+    const DEADLINE_NS: u64 = 10_000_000_000;
+
+    pub fn main() -> Result<()> {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let on_vkhost = args.iter().any(|a| a == "--vkhost");
+        let frames = value(&args, "--frames")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(if on_vkhost { 4 } else { 600 });
+        let mode = match value(&args, "--present").as_deref() {
+            Some("mailbox") => PresentMode::Mailbox,
+            Some("immediate") => PresentMode::Immediate,
+            _ => PresentMode::Fifo,
+        };
+        let validation = args.iter().any(|a| a == "--validation");
+        let device = value(&args, "--device").and_then(|v| v.parse::<usize>().ok());
+        if on_vkhost {
+            run_vkhost(frames, validation, device)
+        } else {
+            run_plain(frames, mode, validation, device)
+        }
+    }
+
+    fn value(args: &[String], key: &str) -> Option<String> {
+        args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
+    }
+
+    struct MacOps<'a> {
+        window: &'a mut macos::Window,
+    }
+
+    impl WindowOps for MacOps<'_> {
+        fn surface_target(&self) -> SurfaceTarget {
+            self.window.surface_target()
+        }
+
+        fn stale_target(&self) -> SurfaceTarget {
+            SurfaceTarget::metal_layer(0)
+        }
+
+        fn pixel_size(&mut self) -> (u32, u32) {
+            self.window.pixel_size()
+        }
+
+        fn pump(&mut self) -> bool {
+            self.window.pump_events()
+        }
+
+        fn resize_to_pixels(&mut self, width: u32, height: u32) -> (u32, u32) {
+            let _ = self.window.resize_pixels(width, height);
+            let _ = self.window.pump_events();
+            self.window.pixel_size()
+        }
+
+        fn evidence(&mut self) -> String {
+            let (w, h) = self.window.pixel_size();
+            let (lw, lh) = self.window.logical_size();
+            let scale = self.window.backing_scale();
+            format!("window: CAMetalLayer drawable {w}x{h} px ({lw}x{lh} pt, scale {scale}) | ")
+        }
+
+        fn stale_refusal(&self) -> &'static str {
+            "a null Metal layer"
+        }
+    }
+
+    fn run_vkhost(frames: u32, validation: bool, device: Option<usize>) -> Result<()> {
+        ensure!(
+            frames >= 2,
+            "--vkhost needs at least 2 frames to resize between them"
+        );
+        let mut window = macos::Window::new_pixels(
+            "vulkan-backend - VkHost CAMetalLayer",
+            CLIENT_PIXELS.0,
+            CLIENT_PIXELS.1,
+        )?;
+        let context = Context::new(validation, device, Some(window.window_target()))?;
+        let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
+        let mut ops = MacOps {
+            window: &mut window,
+        };
+        let line = vkhost_check::check(&*host, &mut ops, frames);
+        // Drop the host (device, surfaces and swapchains) before the window,
+        // then read the validation count after that teardown.
+        drop(host);
+        let line = line?;
+        let errors = validation_errors();
+        if errors > 0 {
+            return Err(anyhow!("{errors} Vulkan validation error(s)"));
+        }
+        println!("{line}");
+        Ok(())
+    }
+
+    fn run_plain(
+        frames: u32,
+        mode: PresentMode,
+        validation: bool,
+        device: Option<usize>,
+    ) -> Result<()> {
+        let mut window =
+            macos::Window::new_pixels("vulkan-backend - CAMetalLayer present", WIDTH, HEIGHT)?;
+        let context = Context::new(validation, device, Some(window.window_target()))?;
+        let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
+
+        let (start_w, start_h) = window.pixel_size();
+        let (lw, lh) = window.logical_size();
+        let scale = window.backing_scale();
+        println!(
+            "window: CAMetalLayer drawable {start_w}x{start_h} px ({lw}x{lh} pt, scale {scale})"
+        );
+        let target = window.surface_target();
+        let mut desc = SwapchainDesc::new(
+            target,
+            start_w.max(1),
+            start_h.max(1),
+            Format::B8G8R8A8Unorm,
+        )
+        .with_present_mode(mode);
+        let swapchain = match host.create_swapchain(&desc) {
+            Ok(swapchain) => swapchain,
+            Err(GpuError::Unsupported("present mode")) => {
+                println!("present mode {mode:?} unavailable; using fifo");
+                desc = desc.with_present_mode(PresentMode::Fifo);
+                host.create_swapchain(&desc)?
             }
-            let resized = resized.ok_or_else(|| anyhow!("no resize"))?;
-            Ok(format!(
-                "device: {adapter} | VkHost swapchain | {:?} {}x{} x{} fifo | {frames} frames acquired, cleared, read back exactly ({} texels) and presented ({} suboptimal, {} out of date) | resize -> {}x{} generation {}, old image rejected | minimised -> out of date | mailbox {mailbox}, immediate {immediate} | zero extent, one image, depth, R32Uint and a destroyed window refused by name",
-                created.format,
-                created.width,
-                created.height,
-                created.image_count,
-                stats.texels,
-                stats.suboptimal,
-                stats.out_of_date,
-                resized.width,
-                resized.height,
-                resized.generation,
-            ))
-        }
+            Err(error) => return Err(error.into()),
+        };
+        let mut info = host.swapchain_info(swapchain)?;
+        let list = host.create_command_list(CommandListKind::Graphics)?;
+        let fence = host.create_fence(0)?;
+        let whole = SubresourceRange::single(TextureAspect::Color);
+        let start = Instant::now();
+        let mut last = Instant::now();
+        let mut shown = 0u32;
+        let mut done = 0u32;
 
-        /// Resize the window's client area to `VKHOST_RESIZED` and the
-        /// swapchain to the client area it got; `old` is an image of the old
-        /// swapchain, which must name nothing afterwards.
-        fn resize(
-            host: &dyn HostGpu,
-            window: &Window,
-            swapchain: SwapchainId,
-            before: SwapchainInfo,
-            old: AcquiredImage,
-        ) -> Result<SwapchainInfo> {
-            let (client_width, client_height) = unsafe {
-                let (width, height) = outer_size(VKHOST_RESIZED);
-                let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-                SetWindowPos(
-                    window.hwnd,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    width,
-                    height,
-                    flags,
-                );
-                pump();
-                client_size(window.hwnd)
-            };
-            let info = host.resize_swapchain(swapchain, client_width, client_height)?;
-            ensure!(
-                (info.width, info.height) == (client_width, client_height),
-                "resized to {info:?} for a {client_width}x{client_height} client area"
-            );
-            ensure!(
-                info.generation == before.generation + 1 && info.format == before.format,
-                "resized from {before:?} to {info:?}"
-            );
-            refused(
-                "an image of the old swapchain",
-                host.texture_desc(old.texture),
-                GpuError::InvalidHandle,
-            )?;
-            refused(
-                "a view of an old image",
-                host.create_texture_view(&TextureViewDesc::level_zero(old.texture, info.format)),
-                GpuError::InvalidHandle,
-            )?;
-            Ok(info)
-        }
-
-        #[derive(Default)]
-        struct Stats {
-            texels: u64,
-            suboptimal: u32,
-            out_of_date: u32,
-        }
-
-        /// What one frame uses.
-        struct Frame<'a> {
-            host: &'a dyn HostGpu,
-            swapchain: SwapchainId,
-            list: CommandListId,
-            readback: BufferId,
-            fence: FenceId,
-        }
-
-        impl Frame<'_> {
-            /// Acquire, clear, read back and present frame `n`.
-            fn run(&self, n: u32, info: SwapchainInfo, stats: &mut Stats) -> Result<AcquiredImage> {
-                let host = self.host;
-                let image = host.acquire_next_image(self.swapchain, Some(DEADLINE_NS))?;
-                ensure!(info.contains(image.index), "{image:?} is outside {info:?}");
-                let desc = host.texture_desc(image.texture)?;
-                ensure!(
-                    (desc.width, desc.height, desc.format)
-                        == (info.width, info.height, info.format),
-                    "image {desc:?} for {info:?}"
-                );
-                ensure!(
-                    desc.usage.render_target && desc.usage.copy_source,
-                    "image usage {:?}",
-                    desc.usage
-                );
-                refused(
-                    "a second acquire",
-                    host.acquire_next_image(self.swapchain, Some(DEADLINE_NS)),
-                    GpuError::InvalidArgument("an image is still acquired"),
-                )?;
-                if n == 0 {
-                    // The swapchain owns its images.
-                    host.destroy_texture(image.texture);
-                    ensure!(
-                        host.texture_desc(image.texture)? == desc,
-                        "destroy_texture changed a swapchain image"
-                    );
-                    refused(
-                        "an sRGB view of a linear swapchain image",
-                        host.create_texture_view(&TextureViewDesc::level_zero(
-                            image.texture,
-                            srgb_of(info.format),
-                        )),
-                        GpuError::Unsupported("swapchain view format"),
-                    )?;
+        let looped = (|| -> Result<()> {
+            while done < frames {
+                if !window.pump_events() {
+                    break;
                 }
+                let (pixels_w, pixels_h) = window.pixel_size();
+                match display::frame_action((pixels_w, pixels_h), &info) {
+                    FrameAction::Suspend => {
+                        std::thread::sleep(Duration::from_millis(16));
+                        continue;
+                    }
+                    FrameAction::Resize => {
+                        host.wait_idle()?;
+                        match host.resize_swapchain(swapchain, pixels_w, pixels_h) {
+                            Ok(resized) => info = resized,
+                            Err(GpuError::OutOfDate) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                        continue;
+                    }
+                    FrameAction::Draw => {}
+                }
+
+                let image = match host.acquire_next_image(swapchain, Some(DEADLINE_NS)) {
+                    Ok(image) => image,
+                    Err(GpuError::OutOfDate) => {
+                        let (nw, nh) = window.pixel_size();
+                        if nw > 0 && nh > 0 {
+                            host.wait_idle()?;
+                            if let Ok(resized) = host.resize_swapchain(swapchain, nw, nh) {
+                                info = resized;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+
                 let view = host.create_texture_view(&TextureViewDesc::level_zero(
                     image.texture,
                     info.format,
                 ))?;
-                let colour = colour(n);
-                let recorded = self.record(image, view, info, colour);
+                let t = start.elapsed().as_secs_f32();
+                let clear = [
+                    0.5 + 0.5 * (t * 0.8).sin(),
+                    0.25,
+                    0.5 + 0.25 * (t * 0.5).cos(),
+                    1.0,
+                ];
+                let framed = (|| -> Result<()> {
+                    host.begin_command_list(list)?;
+                    host.barriers(
+                        list,
+                        &[Barrier::texture(
+                            image.texture,
+                            whole,
+                            ResourceState::Present,
+                            ResourceState::RenderTarget,
+                        )],
+                    )?;
+                    host.clear_render_target(list, view, clear)?;
+                    host.barriers(
+                        list,
+                        &[Barrier::texture(
+                            image.texture,
+                            whole,
+                            ResourceState::RenderTarget,
+                            ResourceState::Present,
+                        )],
+                    )?;
+                    host.end_command_list(list)?;
+                    let value = host.fence_value(fence)? + 1;
+                    host.submit(&SubmitDesc::new(&[list]).signalling(fence, value))?;
+                    host.wait_fence(fence, value, Some(DEADLINE_NS))?;
+                    Ok(())
+                })();
                 host.destroy_texture_view(view);
-                recorded?;
-                self.compare(n, info, colour, stats)?;
+                framed?;
 
-                let presented = host.present(self.swapchain, image)?;
-                stats.suboptimal += u32::from(presented.suboptimal);
-                stats.out_of_date += u32::from(presented.out_of_date);
-                refused(
-                    "a second present",
-                    host.present(self.swapchain, image),
-                    GpuError::InvalidArgument("image is not currently acquired"),
-                )?;
-                Ok(image)
-            }
-
-            /// Record, submit and wait for the frame's commands.
-            fn record(
-                &self,
-                image: AcquiredImage,
-                view: gantry_host_api::TextureViewId,
-                info: SwapchainInfo,
-                colour: [f32; 4],
-            ) -> Result<()> {
-                let (host, list) = (self.host, self.list);
-                let whole = SubresourceRange::single(TextureAspect::Color);
-                let barrier = |before, after| Barrier::texture(image.texture, whole, before, after);
-                host.begin_command_list(list)?;
-                host.barriers(
-                    list,
-                    &[barrier(ResourceState::Present, ResourceState::RenderTarget)],
-                )?;
-                host.clear_render_target(list, view, colour)?;
-                host.barriers(
-                    list,
-                    &[barrier(
-                        ResourceState::RenderTarget,
-                        ResourceState::CopySource,
-                    )],
-                )?;
-                host.copy_texture_to_buffer(
-                    list,
-                    &BufferTextureCopy {
-                        buffer: self.readback,
-                        buffer_offset: 0,
-                        row_pitch: info.width * 4,
-                        slice_pitch: info.width * info.height * 4,
-                        texture: TextureSubresource::whole(image.texture, TextureAspect::Color),
-                        extent: Extent3::texture_2d(info.width, info.height),
-                    },
-                )?;
-                host.barriers(
-                    list,
-                    &[barrier(ResourceState::CopySource, ResourceState::Present)],
-                )?;
-                host.end_command_list(list)?;
-                let value = host.fence_value(self.fence)? + 1;
-                host.submit(&SubmitDesc::new(&[list]).signalling(self.fence, value))?;
-                host.wait_fence(self.fence, value, Some(DEADLINE_NS))?;
-                Ok(())
-            }
-
-            /// Every texel of the readback must be frame `n`'s colour.
-            fn compare(
-                &self,
-                n: u32,
-                info: SwapchainInfo,
-                colour: [f32; 4],
-                stats: &mut Stats,
-            ) -> Result<()> {
-                let want = texel(info.format, colour)?;
-                let size = u64::from(info.width) * u64::from(info.height) * 4;
-                let mut bytes = vec![0u8; size as usize];
-                let mut window = self.host.map_buffer(self.readback, 0, size)?;
-                let read = window.read(0, &mut bytes);
-                self.host.unmap_buffer(window);
-                read?;
-                if let Some(at) = bytes.chunks_exact(4).position(|got| got != want) {
-                    let got = &bytes[at * 4..at * 4 + 4];
-                    return Err(anyhow!(
-                        "frame {n}: texel {at} ({}, {}) is {got:?}, want {want:?}",
-                        at as u32 % info.width,
-                        at as u32 / info.width
-                    ));
+                let presented = match host.present(swapchain, image) {
+                    Ok(result) => result,
+                    Err(GpuError::OutOfDate) => {
+                        let (nw, nh) = window.pixel_size();
+                        if nw > 0 && nh > 0 {
+                            host.wait_idle()?;
+                            if let Ok(resized) = host.resize_swapchain(swapchain, nw, nh) {
+                                info = resized;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if presented.out_of_date || presented.suboptimal {
+                    let (nw, nh) = window.pixel_size();
+                    if nw > 0 && nh > 0 {
+                        host.wait_idle()?;
+                        info = host.resize_swapchain(swapchain, nw, nh)?;
+                    }
                 }
-                stats.texels += size / 4;
-                Ok(())
+                done += 1;
+                shown += 1;
+                let elapsed = last.elapsed().as_secs_f32();
+                if elapsed >= 1.0 {
+                    println!("{shown} frames, {:.1} fps", shown as f32 / elapsed);
+                    shown = 0;
+                    last = Instant::now();
+                }
             }
-        }
+            Ok(())
+        })();
+
+        let waited = host.wait_idle();
+        host.destroy_fence(fence);
+        host.destroy_command_list(list);
+        host.destroy_swapchain(swapchain);
+        // Drop the host (device, surface, instance) before the window, then
+        // read the validation count after that teardown.
+        drop(host);
+        looped?;
+        waited?;
+        let errors = validation_errors();
+        ensure!(errors == 0, "{errors} Vulkan validation error(s)");
+        println!("presented {done} frames");
+        println!("0 validation errors");
+        Ok(())
     }
 }
 
@@ -1127,7 +1525,12 @@ fn main() -> anyhow::Result<()> {
     imp::main()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("present needs a window backend; only Win32 is implemented")
+    mac_imp::main()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("present needs a window backend; Win32 and macOS are implemented")
 }

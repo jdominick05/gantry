@@ -4,7 +4,7 @@ Gantry is licensed under the **MIT License** (see [LICENSE](LICENSE)). This file
 
 ## Original Source
 
-The GFX10 decoder, SSA IR, I/O model, CFG planner, and SPIR-V emitter in `crates/gfx10-spv`, the `HostGpu` API and `MockHost` in `crates/gantry-host-api`, the Vulkan 1.3 host and demo binaries in `crates/gantry-host`, and design records `docs/rfc/0002`–`0020` are original works licensed under the MIT License.
+The GFX10 decoder, SSA IR, I/O model, CFG planner, and SPIR-V emitter in `crates/gfx10-spv`, the `HostGpu` API and `MockHost` in `crates/gantry-host-api`, the Vulkan 1.3 host and demo binaries in `crates/gantry-host`, and design records `docs/rfc/0002`–`0022` are original works licensed under the MIT License.
 
 No source code was copied from third-party GPU emulators, translation layers, or drivers. SPIR-V opcode numbers were verified against the public Khronos SPIR-V specification and headers; no source code was copied from them.
 
@@ -29,6 +29,8 @@ Adapted from the author's `caminus` tooling and licensed under the MIT License b
 | `thiserror` | `2` | `2.0.21` | MIT OR Apache-2.0 | `gfx10-spv` — typed `ShaderError` definitions |
 
 `gantry-host-api` has no third-party dependencies (`std` only). No dependency is vendored; `Cargo.lock` pins exact versions and transitive dependencies.
+
+On macOS, `gantry-host` links Apple's system frameworks AppKit, Metal, QuartzCore, Foundation, CoreGraphics and the Objective-C runtime (`objc`) through item-level `#[link]` attributes in the `cfg(target_os = "macos")` module (`crates/gantry-host/src/macos/objc.rs`), using original raw Objective-C runtime FFI declarations written against the public Apple APIs. These are operating-system frameworks linked at build/run time and are not redistributed; no Cargo dependency, `build.rs`, vendored source, or third-party binding code is added (RFC 0022).
 
 ## Data & Test Assets
 

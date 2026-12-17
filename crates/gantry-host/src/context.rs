@@ -13,8 +13,11 @@ use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
 
 /// The window a surface is created from.
 ///
-/// Only Win32 is implemented; the type exists on every platform so `Context`
-/// and every headless demo compile everywhere.
+/// Win32 uses the window and module instance handles. macOS borrows a
+/// `CAMetalLayer` pointer; the layer must outlive this context and every
+/// surface and swapchain created from it (RFC 0022 section 6.1). The type
+/// exists on every platform so `Context` and every headless demo compile
+/// everywhere.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
 pub struct WindowTarget {
@@ -22,8 +25,27 @@ pub struct WindowTarget {
     pub hinstance: HINSTANCE,
 }
 
-/// No window backend is implemented off Windows yet.
-#[cfg(not(windows))]
+/// A borrowed `CAMetalLayer` pointer, owned by the caller's
+/// [`crate::macos::Window`]. `Context` never retains or releases AppKit
+/// objects; the layer must outlive the context and every surface/swapchain
+/// created from it.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+pub struct WindowTarget {
+    /// Borrowed `CAMetalLayer` pointer bits; owned by the caller's window.
+    pub layer: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl WindowTarget {
+    /// A window target borrowing the raw `CAMetalLayer` pointer bits.
+    pub const fn from_layer(layer: usize) -> Self {
+        Self { layer }
+    }
+}
+
+/// No window backend is implemented on this platform yet.
+#[cfg(not(any(windows, target_os = "macos")))]
 #[derive(Clone, Copy, Debug)]
 pub struct WindowTarget;
 
@@ -848,6 +870,20 @@ impl Context {
             extensions.push(ash::khr::surface::NAME.as_ptr());
             #[cfg(windows)]
             extensions.push(ash::khr::win32_surface::NAME.as_ptr());
+            #[cfg(target_os = "macos")]
+            {
+                let offered = unsafe { entry.enumerate_instance_extension_properties(None)? };
+                let has_metal = offered.iter().any(|extension| {
+                    unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }.to_string_lossy()
+                        == "VK_EXT_metal_surface"
+                });
+                if !has_metal {
+                    return Err(anyhow!(
+                        "VK_EXT_metal_surface is not offered by the Vulkan loader/ICD; macOS window presentation requires MoltenVK with VK_EXT_metal_surface"
+                    ));
+                }
+                extensions.push(ash::ext::metal_surface::NAME.as_ptr());
+            }
         }
         if enable {
             extensions.push(ash::ext::debug_utils::NAME.as_ptr());
@@ -887,10 +923,9 @@ impl Context {
         };
 
         let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
-        let surface = if window.is_some() {
+        let surface = if let Some(target) = window {
             #[cfg(windows)]
             {
-                let target = window.expect("window requested");
                 let win32_fn = ash::khr::win32_surface::Instance::new(&entry, &instance);
                 Some(unsafe {
                     win32_fn.create_win32_surface(
@@ -901,8 +936,21 @@ impl Context {
                     )?
                 })
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             {
+                if target.layer == 0 {
+                    return Err(anyhow!("window target has no CAMetalLayer"));
+                }
+                let metal = ash::ext::metal_surface::Instance::new(&entry, &instance);
+                let info = vk::MetalSurfaceCreateInfoEXT::default()
+                    .layer(target.layer as *const vk::CAMetalLayer);
+                let surface = unsafe { metal.create_metal_surface(&info, None) }
+                    .map_err(|error| anyhow!("vkCreateMetalSurfaceEXT failed: {error}"))?;
+                Some(surface)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = target;
                 return Err(anyhow!(
                     "a window was requested, but no surface backend exists on this platform"
                 ));

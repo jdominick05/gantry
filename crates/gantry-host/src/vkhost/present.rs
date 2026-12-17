@@ -1,11 +1,18 @@
-//! V5 (#165): the Vulkan half of `VkHost`'s swapchain: Win32 surfaces,
-//! swapchains, acquire, present, resize and destroy. [`super::swapchain`]
-//! holds the rules.
+//! V5 (#165): the Vulkan half of `VkHost`'s swapchain: Win32 and MetalLayer
+//! surfaces, swapchains, acquire, present, resize and destroy.
+//! [`super::swapchain`] holds the rules.
 //!
 //! - A swapchain is a `VkSurfaceKHR` made from the caller's
-//!   `SurfaceTarget::Win32`, plus the chain. The context's queue must accept
-//!   presents to that surface. Its images become texture ids that the
-//!   swapchain owns.
+//!   `SurfaceTarget::Win32` (via `VK_KHR_win32_surface`) or
+//!   `SurfaceTarget::MetalLayer` (via `VK_EXT_metal_surface` on macOS), plus
+//!   the chain. The context's queue must accept presents to that surface. Its
+//!   images become texture ids that the swapchain owns.
+//! - A target of another platform is refused with
+//!   [`GpuError::Unsupported`]`("surface target")`; a dead target (a destroyed
+//!   Win32 window or a null Metal layer) is [`GpuError::SurfaceLost`]. One
+//!   live swapchain per window/layer is the contract: MoltenVK tracks one
+//!   active swapchain per surface and the caller drops the host/context before
+//!   the `CAMetalLayer` owner.
 //! - `acquire` calls `vkAcquireNextImageKHR` with a pooled binary semaphore,
 //!   then makes one host submission that waits on it. A `vkQueueSubmit2` wait
 //!   covers every later command in submission order, so the caller's next
@@ -50,10 +57,14 @@ use crate::sync::Timeline;
 
 /// The presentation entry points. They are loaded only when the context was
 /// opened with a window, because `Context` enables `VK_KHR_surface`,
-/// `VK_KHR_win32_surface` and `VK_KHR_swapchain` exactly then.
+/// `VK_KHR_win32_surface` (Windows) or `VK_EXT_metal_surface` (macOS), and
+/// `VK_KHR_swapchain` exactly then.
 pub(super) struct Presenter {
     surface: ash::khr::surface::Instance,
+    #[cfg(windows)]
     win32: ash::khr::win32_surface::Instance,
+    #[cfg(target_os = "macos")]
+    metal: ash::ext::metal_surface::Instance,
     swapchain: ash::khr::swapchain::Device,
 }
 
@@ -62,7 +73,10 @@ impl Presenter {
         context.surface?;
         Some(Self {
             surface: ash::khr::surface::Instance::new(&context.entry, &context.instance),
+            #[cfg(windows)]
             win32: ash::khr::win32_surface::Instance::new(&context.entry, &context.instance),
+            #[cfg(target_os = "macos")]
+            metal: ash::ext::metal_surface::Instance::new(&context.entry, &context.instance),
             swapchain: ash::khr::swapchain::Device::new(&context.instance, &context.device),
         })
     }
@@ -100,10 +114,21 @@ fn window_alive(hwnd: usize) -> bool {
     unsafe { IsWindow(hwnd as HWND) != 0 }
 }
 
-/// No window system is implemented off Windows.
-#[cfg(not(windows))]
-fn window_alive(_hwnd: usize) -> bool {
-    false
+/// Whether `target` still names a live surface target on this platform.
+///
+/// On Windows a Win32 window is alive while `IsWindow` says so. On macOS a
+/// Metal layer is alive while its pointer bits are non-zero: a null layer is
+/// the only safely detectable dead target, because a freed `CAMetalLayer`
+/// pointer cannot be dereferenced (RFC 0022 section 7.3). A target of another
+/// platform is not alive here.
+fn target_alive(target: SurfaceTarget) -> bool {
+    match target {
+        #[cfg(windows)]
+        SurfaceTarget::Win32 { hwnd, .. } => window_alive(hwnd),
+        #[cfg(target_os = "macos")]
+        SurfaceTarget::MetalLayer { layer } => layer != 0,
+        _ => false,
+    }
 }
 
 /// The category of a surface or swapchain call's failure.
@@ -133,22 +158,35 @@ impl VkHost {
         presenter: &Presenter,
         target: SurfaceTarget,
     ) -> GpuResult<vk::SurfaceKHR> {
-        let SurfaceTarget::Win32 { hwnd, hinstance } = target else {
-            return Err(GpuError::Unsupported("surface target"));
+        let surface = match target {
+            #[cfg(windows)]
+            SurfaceTarget::Win32 { hwnd, hinstance } => {
+                if !window_alive(hwnd) {
+                    return Err(GpuError::SurfaceLost);
+                }
+                if hinstance == 0 {
+                    return Err(GpuError::InvalidArgument(
+                        "surface target has no instance handle",
+                    ));
+                }
+                let info = vk::Win32SurfaceCreateInfoKHR::default()
+                    .hwnd(hwnd as vk::HWND)
+                    .hinstance(hinstance as vk::HINSTANCE);
+                unsafe { presenter.win32.create_win32_surface(&info, None) }
+                    .map_err(surface_error)?
+            }
+            #[cfg(target_os = "macos")]
+            SurfaceTarget::MetalLayer { layer } => {
+                if !target_alive(target) {
+                    return Err(GpuError::SurfaceLost);
+                }
+                let info = vk::MetalSurfaceCreateInfoEXT::default()
+                    .layer(layer as *const vk::CAMetalLayer);
+                unsafe { presenter.metal.create_metal_surface(&info, None) }
+                    .map_err(surface_error)?
+            }
+            _ => return Err(GpuError::Unsupported("surface target")),
         };
-        if !window_alive(hwnd) {
-            return Err(GpuError::SurfaceLost);
-        }
-        if hinstance == 0 {
-            return Err(GpuError::InvalidArgument(
-                "surface target has no instance handle",
-            ));
-        }
-        let info = vk::Win32SurfaceCreateInfoKHR::default()
-            .hwnd(hwnd as vk::HWND)
-            .hinstance(hinstance as vk::HINSTANCE);
-        let surface =
-            unsafe { presenter.win32.create_win32_surface(&info, None) }.map_err(surface_error)?;
         // The queue was chosen for the context's own window.
         let (pd, family) = (self.context.pd, self.context.family);
         let supported = unsafe {
@@ -512,10 +550,8 @@ impl VkHost {
         if width == 0 || height == 0 {
             return Ok(entry.minimise());
         }
-        if let SurfaceTarget::Win32 { hwnd, .. } = entry.desc.target {
-            if !window_alive(hwnd) {
-                return Err(GpuError::SurfaceLost);
-            }
+        if !target_alive(entry.desc.target) {
+            return Err(GpuError::SurfaceLost);
         }
         // Presentation has no fence: only an idle device has finished with
         // the old images and their semaphores.
