@@ -72,27 +72,8 @@ pub(crate) const MAX_HEAP_SLOTS: u32 = 1 << 22;
 const _: () = assert!(MAX_HEAP_SLOTS as u64 * VIEW_STRIDE as u64 <= u32::MAX as u64);
 /// A V#'s base is canonical 48-bit (RFC 0004): either low half
 /// (`0x0000_0000_0000_0000..=0x0000_7FFF_FFFF_FFFF`) or sign-extended high half
-/// (`0xFFFF_8000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF`). A view in the VA hole,
-/// above 48 bits, or spanning out of its canonical half is refused, never
-/// masked.
-pub(crate) const fn is_canonical_48bit(address: u64) -> bool {
-    ((address as i64) << 16 >> 16) as u64 == address
-}
-
-/// Returns `true` when `[address, address + size)` lies entirely within one
-/// canonical 48-bit half without crossing the VA hole or overflowing `u64::MAX`.
-pub(crate) const fn is_canonical_48bit_range(address: u64, size: u64) -> bool {
-    if !is_canonical_48bit(address) {
-        return false;
-    }
-    if size == 0 {
-        return true;
-    }
-    let Some(last) = address.checked_add(size - 1) else {
-        return false;
-    };
-    is_canonical_48bit(last) && ((address ^ last) >> 47 == 0)
-}
+/// (`0xFFFF_8000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF`), validated via
+/// [`BufferView::is_canonical_48bit_range`].
 /// A T#'s extent fields hold `n - 1` in 14 bits (RFC 0005 section 4.4).
 pub(crate) const T_SHARP_MAX_EXTENT: u32 = 1 << 14;
 
@@ -249,7 +230,7 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
             names: Names::Buffer,
         });
     }
-    if !is_canonical_48bit_range(view.address, view.size) {
+    if !BufferView::is_canonical_48bit_range(view.address, view.size) {
         return Err(GpuError::Unsupported("buffer address above 48 bits"));
     }
     if view.stride > 0x3FFF {

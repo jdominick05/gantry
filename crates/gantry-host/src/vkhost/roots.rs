@@ -155,7 +155,11 @@ pub(crate) fn heap_pair(
         // 0013 section 17.1), so the size fits a `u32`; the address and the
         // whole heap must fit within one canonical 48-bit half.
         match u32::try_from(bytes) {
-            Ok(size) if super::heaps::is_canonical_48bit_range(address, bytes) => {
+            Ok(size)
+                if gantry_host_api::descriptor::BufferView::is_canonical_48bit_range(
+                    address, bytes,
+                ) =>
+            {
                 let heap = Some(HeapRef { id, address, size });
                 match class {
                     HeapClass::Resource => pair.resource = heap,
@@ -1124,7 +1128,10 @@ impl RootState {
         if descriptor.address % 4 != 0 {
             return Err(GpuError::InvalidArgument("root descriptor alignment"));
         }
-        if !super::heaps::is_canonical_48bit_range(descriptor.address, descriptor.size) {
+        if !gantry_host_api::descriptor::BufferView::is_canonical_48bit_range(
+            descriptor.address,
+            descriptor.size,
+        ) {
             return Err(GpuError::Unsupported("buffer address above 48 bits"));
         }
         let size = u32::try_from(descriptor.size)

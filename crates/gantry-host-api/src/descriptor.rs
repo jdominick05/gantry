@@ -99,23 +99,6 @@ pub struct BufferView {
     pub format: Option<Format>,
 }
 
-const fn is_canonical_48bit(address: u64) -> bool {
-    ((address as i64) << 16 >> 16) as u64 == address
-}
-
-const fn is_canonical_48bit_range(address: u64, size: u64) -> bool {
-    if !is_canonical_48bit(address) {
-        return false;
-    }
-    if size == 0 {
-        return true;
-    }
-    let Some(last) = address.checked_add(size - 1) else {
-        return false;
-    };
-    is_canonical_48bit(last) && ((address ^ last) >> 47 == 0)
-}
-
 impl BufferView {
     /// A raw view of `size` bytes at `address`.
     pub const fn raw(address: u64, size: u64) -> Self {
@@ -135,6 +118,27 @@ impl BufferView {
             stride,
             format: None,
         }
+    }
+
+    /// Returns `true` when `address` is a canonical 48-bit virtual address
+    /// (low half `0x0000_0000_0000_0000..=0x0000_7FFF_FFFF_FFFF` or
+    /// sign-extended high half `0xFFFF_8000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF`)
+    /// and `[address, address + size)` stays within that same canonical half
+    /// without crossing the VA hole or overflowing `u64::MAX`.
+    pub const fn is_canonical_48bit_range(address: u64, size: u64) -> bool {
+        const fn is_canonical(addr: u64) -> bool {
+            ((addr as i64) << 16 >> 16) as u64 == addr
+        }
+        if !is_canonical(address) {
+            return false;
+        }
+        if size == 0 {
+            return true;
+        }
+        let Some(last) = address.checked_add(size - 1) else {
+            return false;
+        };
+        is_canonical(last) && ((address ^ last) >> 47 == 0)
     }
 
     /// RFC 0012 section 8: rows 5–9 of a typed view in a heap of `kind`
@@ -159,7 +163,7 @@ impl BufferView {
         if self.size / u64::from(texel) > u64::from(u32::MAX) {
             return Err(GpuError::Unsupported("buffer view size"));
         }
-        if !is_canonical_48bit_range(self.address, self.size) {
+        if !Self::is_canonical_48bit_range(self.address, self.size) {
             return Err(GpuError::Unsupported("buffer address above 48 bits"));
         }
         Ok(())

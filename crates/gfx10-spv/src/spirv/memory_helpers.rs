@@ -696,10 +696,10 @@ pub(super) fn s_buffer_dword_offset(immediate: i32, i: u32) -> u64 {
     }
 }
 
-/// `u32 load(u64 address, u64 offset, u64 limit, u64 base, u64 address_limit)`:
+/// `u32 load(u64 address, u64 offset, u64 limit, u64 base, u64 half_limit)`:
 /// one dword of a buffer descriptor, or 0 when `offset >= limit`, `address`
-/// wrapped past `base`, or `address` left the descriptor's 48-bit address
-/// space.
+/// wrapped past `base`, or `address` crossed out of `base`'s canonical 48-bit
+/// half.
 ///
 /// The ISA (GCN3 §7.4, scalar memory) performs the bounds check per dword and
 /// does not perform the access for any dword that is out of range, so the load
@@ -708,12 +708,14 @@ pub(super) fn s_buffer_dword_offset(immediate: i32, i: u32) -> u64 {
 /// sign-extended 21-bit immediate (plus 4 per dword) in `u64`, so a negative
 /// immediate reads as a huge unsigned offset and is out of bounds, and a size
 /// that is not a multiple of 4 can put an unaligned offset out of bounds even
-/// though its aligned address is below the size. `base` is the descriptor's
-/// address with its low two bits cleared; `address >= base` rejects a 64-bit
-/// `base + offset` wrap and `address < address_limit` rejects a carry out of
-/// the V#'s 48 address bits, either of which would otherwise dereference an
-/// unrelated address. The caller passes `u64(num_records)` for `stride == 0`
-/// and `u64(num_records) * u64(stride)` for a structured buffer.
+/// though its aligned address is below the size. `base` is the sign-extended
+/// 64-bit canonical descriptor address with its low two bits cleared;
+/// `address >= base` rejects a 64-bit `base + offset` wrap and
+/// `(base ^ address) < half_limit` (where `half_limit = 2^47`) rejects crossing
+/// out of `base`'s canonical half into the VA hole, either of which would
+/// otherwise dereference an unrelated or non-canonical address. The caller
+/// passes `u64(num_records)` for `stride == 0` and `u64(num_records) *
+/// u64(stride)` for a structured buffer.
 ///
 /// This lives in its own function because an inline selection would split the
 /// caller's SPIR-V block, and the plan's successor phis name that block.
@@ -737,8 +739,8 @@ pub(super) fn buffer_load_helper(
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, limit]);
     let base = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, base]);
-    let address_limit = writer.id();
-    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address_limit]);
+    let half_limit = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, half_limit]);
 
     let entry = writer.id();
     writer.op(OP_LABEL, &[entry]);
@@ -754,7 +756,7 @@ pub(super) fn buffer_load_helper(
     let in_width = writer.id();
     writer.op(
         OP_U_LESS_THAN,
-        &[bool_type, in_width, xor, address_limit],
+        &[bool_type, in_width, xor, half_limit],
     );
     let ok = writer.id();
     writer.op(OP_LOGICAL_AND, &[bool_type, ok, in_bounds, no_wrap]);
