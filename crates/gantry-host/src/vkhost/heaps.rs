@@ -70,9 +70,6 @@ pub(crate) const MAX_HEAP_SLOTS: u32 = 1 << 22;
 // bound and the stride must keep it within `u32`, with the 32-bit byte offset
 // a console program computes (`index << 5`) as exact as the heap.
 const _: () = assert!(MAX_HEAP_SLOTS as u64 * VIEW_STRIDE as u64 <= u32::MAX as u64);
-/// A V#'s base is 48 bits (RFC 0004); a view above it is refused, never
-/// masked.
-const V_SHARP_ADDRESS_LIMIT: u64 = 1 << 48;
 /// A T#'s extent fields hold `n - 1` in 14 bits (RFC 0005 section 4.4).
 pub(crate) const T_SHARP_MAX_EXTENT: u32 = 1 << 14;
 
@@ -229,7 +226,7 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
             names: Names::Buffer,
         });
     }
-    if view.address >= V_SHARP_ADDRESS_LIMIT {
+    if !BufferView::is_canonical_48bit_range(view.address, view.size) {
         return Err(GpuError::Unsupported("buffer address above 48 bits"));
     }
     if view.stride > 0x3FFF {
@@ -245,7 +242,7 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
         words: [
             view.address as u32,
             // Bits 47:32, and the 14-bit stride in bits 29:16.
-            ((view.address >> 32) as u32) | (view.stride << 16),
+            ((view.address >> 32) as u32 & 0xFFFF) | (view.stride << 16),
             records,
             0,
             0,

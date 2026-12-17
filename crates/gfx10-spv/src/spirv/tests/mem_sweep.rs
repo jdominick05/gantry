@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 
 const TABLE: u64 = 0x0000_0002_0000_0000;
 const OUT: u64 = 0x0000_0003_0000_0000;
-const TOP: u64 = 0x0000_FFFF_FFFF_F000;
+const TOP: u64 = 0xFFFF_FFFF_FFFF_F000;
 const NULL: u32 = crate::gfx10::NULL as u32;
 const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -161,7 +161,7 @@ fn a_mubuf_soffset_past_the_48_bit_space_is_out_of_bounds() {
     assert_eq!(outs, [0, 0, 0, 4242, 0]);
     assert_eq!(mem[&TOP], 77, "the soffset-0 store at TOP landed");
     assert!(
-        !mem.contains_key(&(TOP + 0x1008)),
+        !mem.contains_key(&TOP.wrapping_add(0x1008)),
         "the out-of-space store wrote nothing"
     );
 }

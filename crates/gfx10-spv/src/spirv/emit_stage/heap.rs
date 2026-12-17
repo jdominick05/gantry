@@ -135,7 +135,18 @@ impl StageEmit<'_> {
             .ok_or(ShaderError::Malformed("heap pointer missing push field"))?;
         let lo = self.mask_dword(writer, lo, 0xFFFF_FFFC, at)?;
         let hi = self.mask_dword(writer, hi, 0xFFFF, at)?;
-        let heap = self.pack_u64(writer, lo, hi);
+        let packed = self.pack_u64(writer, lo, hi);
+        let shift16 = self.constant(Ty::U32, 16, at)?;
+        let shl = writer.id();
+        writer.op(
+            OP_SHIFT_LEFT_LOGICAL,
+            &[self.u64_type, shl, packed, shift16],
+        );
+        let heap = writer.id();
+        writer.op(
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            &[self.u64_type, heap, shl, shift16],
+        );
         let size64 = writer.id();
         writer.op(OP_U_CONVERT, &[self.u64_type, size64, size]);
 

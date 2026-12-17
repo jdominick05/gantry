@@ -202,10 +202,28 @@ fn a_buffer_view_is_a_v_sharp_with_its_size() {
     );
     // The last address and size the fields hold; a null view is a size-0
     // V#, which every access reads as out of bounds.
-    let top = (1 << 48) - 4;
+    let low_top = (1 << 47) - 4;
     assert_eq!(
-        buffer_record(&BufferView::raw(top, u64::from(u32::MAX)), SRV).map(|r| r.words),
-        Ok([0xffff_fffc, 0xffff, u32::MAX, 0, 0, 0, 0, 0])
+        buffer_record(&BufferView::raw(low_top, 4), SRV).map(|r| r.words),
+        Ok([0xffff_fffc, 0x7fff, 4, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        buffer_record(&BufferView::raw(low_top, 8), SRV),
+        unsupported("buffer address above 48 bits")
+    );
+    let high_base = 0xFFFF_8000_0000_0000;
+    assert_eq!(
+        buffer_record(&BufferView::raw(high_base, u64::from(u32::MAX)), SRV).map(|r| r.words),
+        Ok([0, 0x8000, u32::MAX, 0, 0, 0, 0, 0])
+    );
+    let high_top = 0xFFFF_FFFF_FFFF_FFFC;
+    assert_eq!(
+        buffer_record(&BufferView::raw(high_top, 4), SRV).map(|r| r.words),
+        Ok([0xffff_fffc, 0xffff, 4, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        buffer_record(&BufferView::raw(high_top, 8), SRV),
+        unsupported("buffer address above 48 bits")
     );
     assert_eq!(
         buffer_record(&BufferView::raw(0, 0), SRV).map(|r| r.words),
@@ -229,11 +247,15 @@ fn a_buffer_view_is_a_v_sharp_with_its_size() {
     );
     assert_eq!(
         buffer_record(
-            &BufferView::structured(top, u64::from(u32::MAX) * 16, 16),
+            &BufferView::structured(high_base, u64::from(u32::MAX) * 16, 16),
             SRV
         )
         .map(|r| r.words),
-        Ok([0xffff_fffc, 0x0010_ffff, u32::MAX, 0, 0, 0, 0, 0])
+        Ok([0, 0x0010_8000, u32::MAX, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        buffer_record(&BufferView::structured(high_top, 0, 16), SRV).map(|r| r.words),
+        Ok([0xffff_fffc, 0x0010_ffff, 0, 0, 0, 0, 0, 0])
     );
     assert_eq!(
         buffer_record(&BufferView::structured(256, 0, 16), SRV).map(|r| r.words),
@@ -1605,7 +1627,7 @@ fn typed_buffer_view_words_cover_all_39_formats_and_worked_values() {
         Format::D32FloatS8Uint,
     ];
 
-    let address = 0x0000_ABCD_1234_5680u64;
+    let address = 0xFFFF_ABCD_1234_5680u64;
     for (format, code, texel, has_alpha) in accepted {
         assert_eq!(typed_buffer_format(format), Some((code, has_alpha)));
         assert_eq!(format.buffer_texel_bytes(), Some(texel));

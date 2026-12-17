@@ -1298,7 +1298,7 @@ fn a_wrapped_s_buffer_address_is_out_of_bounds() {
     dump_module("s_buffer_wrap_guard", &module.words);
     let insts = instructions(&module.words);
     let u64_type = type_64(&insts);
-    let limit = u64_constant_id(&insts, u64_type, 1 << 48);
+    let limit = u64_constant_id(&insts, u64_type, 1 << 47);
     let parameters: Vec<u32> = insts
         .iter()
         .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
@@ -1315,7 +1315,7 @@ fn a_wrapped_s_buffer_address_is_out_of_bounds() {
             .filter(|(op, operands)| *op == OP_FUNCTION_PARAMETER && operands[0] == u64_type)
             .count(),
         5,
-        "the address, offset, limit, base and 48-bit address limit are all 64-bit"
+        "the address, offset, limit, base and canonical-half limit are all 64-bit"
     );
     let compare = insts
         .iter()
@@ -1323,18 +1323,24 @@ fn a_wrapped_s_buffer_address_is_out_of_bounds() {
         .expect("the no-wrap compare");
     assert_eq!(compare.1[2], parameters[0], "the address");
     assert_eq!(compare.1[3], parameters[3], "the base");
+    let xor = insts
+        .iter()
+        .find(|(op, operands)| {
+            *op == OP_BITWISE_XOR && operands[2] == parameters[3] && operands[3] == parameters[0]
+        })
+        .expect("the canonical-half xor");
     let width = insts
         .iter()
         .find(|(op, operands)| {
-            *op == OP_U_LESS_THAN && operands[2] == parameters[0] && operands[3] == parameters[4]
+            *op == OP_U_LESS_THAN && operands[2] == xor.1[1] && operands[3] == parameters[4]
         })
-        .expect("the 48-bit address-width compare");
+        .expect("the canonical-half address-width compare");
     assert_ne!(width.1[1], compare.1[1]);
     let call = function_calls(&insts)[0];
     assert_eq!(call[6], call[3], "the call passes the masked base");
     assert_eq!(
         call[7], limit,
-        "the call passes the 48-bit address limit constant"
+        "the call passes the canonical-half limit constant"
     );
 }
 
@@ -1345,7 +1351,7 @@ fn a_wrapped_mubuf_address_is_out_of_bounds() {
     // 2^48 succeeds, while an access that carries into or straddles bit 48
     // returns 0 even if memory at 2^48 is populated.
     const OUT_BASE: u64 = 0x0000_0001_0000_2000;
-    const TOP_BASE: u64 = 0x0000_FFFF_FFFF_FFF0;
+    const TOP_BASE: u64 = 0xFFFF_FFFF_FFFF_FFF0;
     let mut words = vec![0x7E02_0280]; // v_mov_b32 v1, 0
     words.extend(mubuf_word(0x00C, 4, 1, 0, 12, true)); // v4 @ TOP_BASE+12 (0x..FFFC -> < 2^48)
     words.extend(mubuf_word(0x00C, 5, 1, 0, 16, true)); // v5 @ TOP_BASE+16 (2^48 -> OOB)
@@ -1363,7 +1369,7 @@ fn a_wrapped_mubuf_address_is_out_of_bounds() {
 
     let mut mem = std::collections::BTreeMap::new();
     for i in 0..8u64 {
-        mem.insert(TOP_BASE + 4 * i, 300 + i as u32);
+        mem.insert(TOP_BASE.wrapping_add(4 * i), 300 + i as u32);
     }
     let push = [
         TOP_BASE as u32,
@@ -1376,6 +1382,68 @@ fn a_wrapped_mubuf_address_is_out_of_bounds() {
     eval_spirv(&module.words, &push, &mut mem);
     let got: Vec<u32> = (0..10u64).map(|i| mem[&(OUT_BASE + 4 * i)]).collect();
     assert_eq!(got, [303, 0, 300, 301, 302, 303, 0, 0, 0, 0]);
+}
+
+#[test]
+fn canonical_48bit_low_hole_and_high_half_vsharp_bounds() {
+    // Low-half top (0x0000_7FFF_FFFF_FFF0): +12 stays in low half, while +16
+    // enters the VA hole (0x0000_8000_0000_0000) and +8 x4 straddles it.
+    // High-half base (0xFFFF_8000_0000_1000) with stride bits in word1[29:16]:
+    // sign-extension reconstructs 0xFFFF_8000_0000_1000 without clobbering
+    // stride, and s_buffer_load_dword / buffer_load_dword both read it.
+    const OUT_BASE: u64 = 0x0000_0001_0000_2000;
+    const LOW_TOP: u64 = 0x0000_7FFF_FFFF_FFF0;
+    const HIGH_BASE: u64 = 0xFFFF_8000_0000_1000;
+
+    let mut words = vec![0x7E02_0280]; // v_mov_b32 v1, 0
+    // s_buffer_load_dwordx2 s[8:9], s[0:3], null offset:12 (at +12 ok, +16 in hole -> 0)
+    words.extend([0xF424_0200, 0xFA00_000C]);
+    // v4 = buffer_load_dword @ +12, v5 = buffer_load_dword @ +16, v[8:11] = x4 @ +8
+    words.extend(mubuf_word(0x00C, 4, 1, 0, 12, true));
+    words.extend(mubuf_word(0x00C, 5, 1, 0, 16, true));
+    words.extend(mubuf_word(0x00E, 8, 1, 0, 8, true));
+    words.extend([
+        0x7E04_0208, // v2 = s8
+        0x7E06_0209, // v3 = s9
+    ]);
+    for (i, v) in [2u32, 3, 4, 5, 8, 9, 10, 11].iter().enumerate() {
+        words.push(0x7E00_02FF);
+        words.push(4 * i as u32);
+        words.push(0xDC70_8000);
+        words.push(0x0004_0000 | (v << 8));
+    }
+    words.push(0xBF81_0000);
+    let module = emit_compute(&build(&words, false), &no_io(), 6, [1, 1, 1]).expect("emit");
+
+    let mut mem = std::collections::BTreeMap::new();
+    for i in 0..8u64 {
+        mem.insert(LOW_TOP + 4 * i, 100 + i as u32);
+        mem.insert(HIGH_BASE + 4 * i, 200 + i as u32);
+    }
+
+    let push_low = [
+        LOW_TOP as u32,
+        ((LOW_TOP >> 32) as u32) & 0xFFFF,
+        64,
+        0,
+        OUT_BASE as u32,
+        (OUT_BASE >> 32) as u32,
+    ];
+    eval_spirv(&module.words, &push_low, &mut mem);
+    let got_low: Vec<u32> = (0..8u64).map(|i| mem[&(OUT_BASE + 4 * i)]).collect();
+    assert_eq!(got_low, [103, 0, 103, 0, 0, 0, 0, 0]);
+
+    let push_high = [
+        HIGH_BASE as u32,
+        (((HIGH_BASE >> 32) as u32) & 0xFFFF) | (32 << 16), // stride=32, 2 records = 64 bytes
+        2,
+        0,
+        OUT_BASE as u32,
+        (OUT_BASE >> 32) as u32,
+    ];
+    eval_spirv(&module.words, &push_high, &mut mem);
+    let got_high: Vec<u32> = (0..8u64).map(|i| mem[&(OUT_BASE + 4 * i)]).collect();
+    assert_eq!(got_high, [203, 204, 203, 204, 202, 203, 204, 205]);
 }
 
 #[test]
@@ -2807,7 +2875,7 @@ fn mubuf_structured_idxen_offen_and_oob_select_modes() {
     // A buffer_load_dwordx4 or buffer_store_dwordx4 starting at (1 << 48) - 8
     // has dwords 0..1 below 2^48 and dwords 2..3 at/past 2^48; the whole x4
     // must be treated as out of bounds (read [0; 4] and drop the store).
-    const EDGE_BASE: u64 = 0x0000_FFFF_FFFF_FFF0;
+    const EDGE_BASE: u64 = 0xFFFF_FFFF_FFFF_FFF0;
     let mut edge_words = vec![
         0x7E02_0280, // v_mov_b32 v1, 0
     ];
@@ -2850,7 +2918,7 @@ fn mubuf_structured_idxen_offen_and_oob_select_modes() {
 fn mubuf_dwordx3_loads_stores_bounds_and_predication() {
     const TABLE_BASE: u64 = 0x0000_0001_0000_1000;
     const OUT_BASE: u64 = 0x0000_0001_0000_2000;
-    const EDGE_BASE: u64 = 0x0000_FFFF_FFFF_FFF0;
+    const EDGE_BASE: u64 = 0xFFFF_FFFF_FFFF_FFF0;
     let vsharp = |base: u64, stride: u32, records: u32, oob_select: u32| -> [u32; 4] {
         [
             base as u32,

@@ -620,6 +620,16 @@ pub(super) mod root_interp {
                     let v = regs[&a[2]].u32() >> regs[&a[3]].u32();
                     regs.insert(a[1], Val::Bits(u64::from(v), 32));
                 }
+                195 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        let v = (regs[&a[2]].u64() as i64).wrapping_shr(regs[&a[3]].u32()) as u64;
+                        regs.insert(a[1], Val::Bits(v, 64));
+                    }
+                    _ => {
+                        let v = (regs[&a[2]].u32() as i32).wrapping_shr(regs[&a[3]].u32()) as u32;
+                        regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                    }
+                },
                 196 => match types[&a[0]] {
                     Type::Int(64) => {
                         let v = regs[&a[2]].u64() << regs[&a[3]].u32();
@@ -637,6 +647,16 @@ pub(super) mod root_interp {
                     }
                     _ => {
                         let v = regs[&a[2]].u32() | regs[&a[3]].u32();
+                        regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                    }
+                },
+                198 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        let v = regs[&a[2]].u64() ^ regs[&a[3]].u64();
+                        regs.insert(a[1], Val::Bits(v, 64));
+                    }
+                    _ => {
+                        let v = regs[&a[2]].u32() ^ regs[&a[3]].u32();
                         regs.insert(a[1], Val::Bits(u64::from(v), 32));
                     }
                 },

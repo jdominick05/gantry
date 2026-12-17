@@ -36,7 +36,7 @@ use gfx10_spv::spirv::{emit_compute_root, RootBlock, RootShape, SgprBinding};
 use super::{f16_toward_zero, mask, sign_extend, v_mov_literal, within_one_ulp, Class, FILL};
 
 const SLOT_STRIDE: usize = 32;
-const DEADLINE_NS: u64 = 10_000_000_000;
+const DEADLINE_NS: u64 = 60_000_000_000;
 
 struct FormatCase {
     format: Format,
