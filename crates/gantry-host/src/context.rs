@@ -46,6 +46,15 @@ pub struct Features {
     pub runtime_descriptor_array: bool,
     /// `descriptorBindingPartiallyBound`, so an unwritten slot reads as zero.
     pub descriptor_binding_partially_bound: bool,
+    /// `descriptorBindingSampledImageUpdateAfterBind`: gates
+    /// `UPDATE_AFTER_BIND` bindings of `SAMPLED_IMAGE`, `SAMPLER` and
+    /// `COMBINED_IMAGE_SAMPLER` descriptors (VUID 03006). Enabled only where
+    /// `VK_EXT_descriptor_buffer` is not available (RFC 0023).
+    pub descriptor_binding_sampled_image_update_after_bind: bool,
+    /// `descriptorBindingStorageImageUpdateAfterBind`: gates update-after-bind
+    /// bindings of `STORAGE_IMAGE` descriptors (VUID 03007). Enabled only
+    /// where `VK_EXT_descriptor_buffer` is not available (RFC 0023).
+    pub descriptor_binding_storage_image_update_after_bind: bool,
     /// `shaderSampledImageArrayNonUniformIndexing`, so a T# slot may differ
     /// per invocation.
     pub shader_sampled_image_array_non_uniform_indexing: bool,
@@ -226,6 +235,46 @@ pub struct Features {
     /// not advertise the extension (Windows/Linux), where no portability
     /// restriction applies.
     pub portability_subset: PortabilitySubset,
+}
+
+/// Update-after-bind descriptor limits from
+/// `VkPhysicalDeviceVulkan12Properties` (RFC 0023).
+///
+/// The fixed texture set's legacy descriptor-set backend is created with
+/// `VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT`, so its slot
+/// counts are fitted against these limits rather than
+/// `VkPhysicalDeviceLimits::maxPerStageDescriptor*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateAfterBindLimits {
+    pub max_per_stage_descriptor_samplers: u32,
+    pub max_per_stage_descriptor_sampled_images: u32,
+    pub max_per_stage_descriptor_storage_images: u32,
+    /// `VkPhysicalDeviceDescriptorIndexingProperties::maxPerStageUpdateAfterBindResources`.
+    pub max_per_stage_resources: u32,
+    pub max_descriptor_set_samplers: u32,
+    pub max_descriptor_set_sampled_images: u32,
+    pub max_descriptor_set_storage_images: u32,
+    pub max_descriptors_in_all_pools: u32,
+}
+
+impl UpdateAfterBindLimits {
+    pub fn from_vulkan(properties: &vk::PhysicalDeviceVulkan12Properties<'_>) -> Self {
+        Self {
+            max_per_stage_descriptor_samplers: properties
+                .max_per_stage_descriptor_update_after_bind_samplers,
+            max_per_stage_descriptor_sampled_images: properties
+                .max_per_stage_descriptor_update_after_bind_sampled_images,
+            max_per_stage_descriptor_storage_images: properties
+                .max_per_stage_descriptor_update_after_bind_storage_images,
+            max_per_stage_resources: properties.max_per_stage_update_after_bind_resources,
+            max_descriptor_set_samplers: properties.max_descriptor_set_update_after_bind_samplers,
+            max_descriptor_set_sampled_images: properties
+                .max_descriptor_set_update_after_bind_sampled_images,
+            max_descriptor_set_storage_images: properties
+                .max_descriptor_set_update_after_bind_storage_images,
+            max_descriptors_in_all_pools: properties.max_update_after_bind_descriptors_in_all_pools,
+        }
+    }
 }
 
 /// `VK_KHR_portability_subset` on a portability driver such as MoltenVK
@@ -770,6 +819,8 @@ pub struct Context {
     pub family: u32,
     pub name: String,
     pub limits: vk::PhysicalDeviceLimits,
+    /// Update-after-bind descriptor limits (RFC 0023).
+    pub update_after_bind: UpdateAfterBindLimits,
     pub features: Features,
     pub surface: Option<vk::SurfaceKHR>,
     pub external_memory_host: Option<ash::ext::external_memory_host::Device>,
@@ -1267,6 +1318,20 @@ impl Context {
         }
         let mut enabled_db = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
         enabled_db.descriptor_buffer = if db_supported { vk::TRUE } else { vk::FALSE };
+        // RFC 0023: the update-after-bind layout/pool only exists on the
+        // legacy backend. Enable the two feature bits only where descriptor
+        // buffers are unavailable, so device creation on DB devices (Windows /
+        // Linux / lavapipe) is unchanged.
+        enabled12.descriptor_binding_sampled_image_update_after_bind = if !db_supported {
+            s12.descriptor_binding_sampled_image_update_after_bind
+        } else {
+            vk::FALSE
+        };
+        enabled12.descriptor_binding_storage_image_update_after_bind = if !db_supported {
+            s12.descriptor_binding_storage_image_update_after_bind
+        } else {
+            vk::FALSE
+        };
 
         // RFC 0006 section 4.6: a wave-state module requests its exact wave
         // width. Record the subgroup properties so `ComputePipeline::new` can
@@ -1293,10 +1358,12 @@ impl Context {
             vk::PhysicalDeviceFragmentShaderBarycentricPropertiesKHR::default();
         let mut portability_properties =
             vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
+        let mut vulkan12_properties = vk::PhysicalDeviceVulkan12Properties::default();
         let mut subgroup_properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup)
             .push_next(&mut size_control)
-            .push_next(&mut minmax);
+            .push_next(&mut minmax)
+            .push_next(&mut vulkan12_properties);
         if custom_border_extension {
             subgroup_properties = subgroup_properties.push_next(&mut custom_border_properties);
         }
@@ -1326,6 +1393,12 @@ impl Context {
             descriptor_indexing: s12.descriptor_indexing == vk::TRUE,
             runtime_descriptor_array: s12.runtime_descriptor_array == vk::TRUE,
             descriptor_binding_partially_bound: s12.descriptor_binding_partially_bound == vk::TRUE,
+            descriptor_binding_sampled_image_update_after_bind: enabled12
+                .descriptor_binding_sampled_image_update_after_bind
+                == vk::TRUE,
+            descriptor_binding_storage_image_update_after_bind: enabled12
+                .descriptor_binding_storage_image_update_after_bind
+                == vk::TRUE,
             shader_sampled_image_array_non_uniform_indexing: s12
                 .shader_sampled_image_array_non_uniform_indexing
                 == vk::TRUE,
@@ -1517,6 +1590,7 @@ impl Context {
             family,
             name,
             limits,
+            update_after_bind: UpdateAfterBindLimits::from_vulkan(&vulkan12_properties),
             features: enabled,
             surface,
             external_memory_host,
@@ -1799,6 +1873,33 @@ mod tests {
             };
             assert_eq!(features.sampler_reduction(), want, "{minmax} {mapping}");
         }
+    }
+
+    #[test]
+    fn update_after_bind_limits_read_the_vulkan12_properties() {
+        let mut properties = vk::PhysicalDeviceVulkan12Properties::default();
+        properties.max_per_stage_descriptor_update_after_bind_samplers = 500_000;
+        properties.max_per_stage_descriptor_update_after_bind_sampled_images = 1_000_000;
+        properties.max_per_stage_descriptor_update_after_bind_storage_images = 1_000_000;
+        properties.max_per_stage_update_after_bind_resources = 500_000;
+        properties.max_descriptor_set_update_after_bind_samplers = 500_000;
+        properties.max_descriptor_set_update_after_bind_sampled_images = 1_000_000;
+        properties.max_descriptor_set_update_after_bind_storage_images = 1_000_000;
+        properties.max_update_after_bind_descriptors_in_all_pools = 1_073_741_824;
+        let limits = UpdateAfterBindLimits::from_vulkan(&properties);
+        assert_eq!(
+            limits,
+            UpdateAfterBindLimits {
+                max_per_stage_descriptor_samplers: 500_000,
+                max_per_stage_descriptor_sampled_images: 1_000_000,
+                max_per_stage_descriptor_storage_images: 1_000_000,
+                max_per_stage_resources: 500_000,
+                max_descriptor_set_samplers: 500_000,
+                max_descriptor_set_sampled_images: 1_000_000,
+                max_descriptor_set_storage_images: 1_000_000,
+                max_descriptors_in_all_pools: 1_073_741_824,
+            }
+        );
     }
 
     #[test]
