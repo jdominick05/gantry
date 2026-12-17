@@ -161,6 +161,10 @@ pub(crate) struct TextureSet {
     /// a zero T# or S# read from a heap names (RFC 0013 section 7.3). They are
     /// never handed out as slots.
     sentinels: Sentinels,
+    /// Whether comparison samplers (`compareEnable = VK_TRUE`) may exist:
+    /// `VK_KHR_portability_subset::mutableComparisonSamplers` when that
+    /// extension is advertised, always otherwise.
+    mutable_comparison_samplers: bool,
     /// (RFC 0012 section 14.2) The samplers this set created with a custom
     /// border colour and has not destroyed. A slot let go is retired against
     /// a submission and its `VkSampler` is destroyed only once that
@@ -226,6 +230,10 @@ impl TextureSet {
             counts,
             scrub: Scrub::default(),
             sentinels,
+            mutable_comparison_samplers: context
+                .features
+                .portability_subset
+                .allows_mutable_comparison_samplers(),
             // Section 13.2: the device's number, capped at the slot count.
             custom: RefCell::new(CustomBorders::new(
                 if context.features.sampler_custom_border_colors() {
@@ -264,11 +272,22 @@ impl TextureSet {
     ) -> GpuResult<u32> {
         let (loader, heap) = (&self.loader, &mut self.heap);
         let custom = &self.custom;
+        let mutable_comparison_samplers = self.mutable_comparison_samplers;
         let slot = self.slots.acquire_sampler(
             desc,
             completed,
             |sampler| destroy_sampler(device, custom, sampler),
-            |slot| write_sampler(device, loader, heap, custom, desc, slot),
+            |slot| {
+                write_sampler(
+                    device,
+                    loader,
+                    heap,
+                    custom,
+                    desc,
+                    slot,
+                    mutable_comparison_samplers,
+                )
+            },
         );
         self.scrub_freed();
         slot
@@ -287,11 +306,22 @@ impl TextureSet {
     ) -> GpuResult<u32> {
         let (loader, heap) = (&self.loader, &mut self.heap);
         let custom = &self.custom;
+        let mutable_comparison_samplers = self.mutable_comparison_samplers;
         let slot = self.slots.hold_sampler(
             desc,
             completed,
             |sampler| destroy_sampler(device, custom, sampler),
-            |slot| write_sampler(device, loader, heap, custom, desc, slot),
+            |slot| {
+                write_sampler(
+                    device,
+                    loader,
+                    heap,
+                    custom,
+                    desc,
+                    slot,
+                    mutable_comparison_samplers,
+                )
+            },
         );
         self.scrub_freed();
         slot
@@ -707,6 +737,7 @@ fn destroy_sampler(
 /// `Unsupported("custom border colour samplers exhausted")` before anything is
 /// created (RFC 0012 section 14.2, P5). The caller has collected the
 /// retirements that are due by then.
+#[allow(clippy::too_many_arguments)]
 fn write_sampler(
     device: &ash::Device,
     loader: &DescriptorBuffer,
@@ -714,7 +745,11 @@ fn write_sampler(
     custom: &RefCell<CustomBorders<vk::Sampler>>,
     desc: &SamplerDescEx,
     slot: u32,
+    mutable_comparison_samplers: bool,
 ) -> GpuResult<vk::Sampler> {
+    if desc.compare.is_some() && !mutable_comparison_samplers {
+        return Err(GpuError::Unsupported("mutable comparison samplers"));
+    }
     let is_custom = custom_border_info(desc).is_some();
     if is_custom {
         custom.borrow().admit()?;
