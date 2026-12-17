@@ -197,21 +197,29 @@ impl DescriptorLayout {
         if any_binding_flags {
             info = info.push_next(&mut flags_info);
         }
-        if flags.contains(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL) {
-            let mut support = vk::DescriptorSetLayoutSupport::default();
-            unsafe { device.get_descriptor_set_layout_support(&info, &mut support) };
-            if support.supported != vk::TRUE {
+        // Do not preflight with vkGetDescriptorSetLayoutSupport: MoltenVK
+        // 1.4.2 reports supported = VK_FALSE when the total descriptor count
+        // equals maxPerSetDescriptors (1,212 on Apple M3 Ultra), even though
+        // vkCreateDescriptorSetLayout succeeds and the validation layer is
+        // clean (hardware threshold: 1,211 passes the query; direct create at
+        // 1,212 is clean). fit_counts_legacy keeps the layout within every
+        // reported limit, so VUID 09582's preflight condition does not apply;
+        // create directly and map a failure to the named error with the
+        // binding counts and VkResult.
+        let layout = if flags.contains(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL) {
+            unsafe { device.create_descriptor_set_layout(&info, None) }.map_err(|error| {
                 let counts: Vec<String> = bindings
                     .iter()
                     .map(|binding| format!("binding {}: {}", binding.binding, binding.count))
                     .collect();
-                return Err(anyhow!(
-                    "update-after-bind descriptor set layout unsupported by the device ({})",
+                anyhow!(
+                    "update-after-bind descriptor set layout unsupported by the device ({}): {error}",
                     counts.join(", ")
-                ));
-            }
-        }
-        let layout = unsafe { device.create_descriptor_set_layout(&info, None)? };
+                )
+            })?
+        } else {
+            unsafe { device.create_descriptor_set_layout(&info, None) }?
+        };
         Ok(Self {
             layout,
             bindings: bindings.to_vec(),

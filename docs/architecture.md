@@ -642,7 +642,22 @@ are constants on `TextureReflection`.
   slots per array when the total cap is at least six; selection requires at
   least two slots per array (sentinel plus one usable).
   `VkHost::texture_slot_counts` reads the answer and `probe` prints the
-  capabilities, limits, `maxPerSetDescriptors` and shortfalls.
+  capabilities, limits, `maxPerSetDescriptors` and shortfalls. The legacy
+  layout does **not** preflight with `vkGetDescriptorSetLayoutSupport`:
+  MoltenVK 1.4.2 returns `supported = VK_FALSE` when the total equals
+  `maxPerSetDescriptors` (1,212) even though `vkCreateDescriptorSetLayout`
+  succeeds cleanly. `fit_counts_legacy` enforces every reported limit, create
+  is called directly and a failure is mapped to a named error with the binding
+  counts and `VkResult`.
+- Known MoltenVK 1.4.2 residual gaps outside the fallback binding (RFC 0023
+  section 15): cube `image_gather4` returns 0 (`texsample --vkhost`, after cube
+  sampling), storage-image `image_atomic_add` old-value semantics differ
+  (`texstore`), `VK_EXT_mesh_shader` is absent (`visual_suite --all` mesh
+  scene), and the descriptor-buffer-only `edge` case remains DB-only. Hardware
+  validation with headroom passes `texload`, `formats --vkhost`, `gfxstage`,
+  `raymarch`, `mubuf --tbuffer --vkhost` (39/39 formats), and
+  `texsample --vkhost --heap/--static` with 0 validation errors; those
+  failures are not hidden or weakened.
 - (RFC 0013 VH2) **Scrub on release.** A heap root reads the whole heap, so no
   bound range can be checked: instead the set indexes every heap record that
   holds a T# (`vkhost/scrub.rs`, written by `write_descriptors` and

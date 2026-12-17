@@ -453,6 +453,15 @@ It also checks that a host opened without a window answers
 10. The named slot refusals are checked (the mirror-once row only when the
    feature is absent).
 
+Known MoltenVK 1.4.2 gaps (documented in RFC 0023 section 15, not masked):
+cube `gather4` returns zero so `texsample --vkhost` fails at
+`gather4 face=0 corner=0`, `texstore` sees a different `image_atomic_add`
+old value (`old[0]`), `VK_EXT_mesh_shader` is absent for `visual_suite --all`,
+and the descriptor-buffer-only `edge` case is out of this fallback's scope.
+The legacy-binding paths that pass hardware validation with 0 validation
+errors include `texsample --vkhost --heap`/`--static`, `texload`, `formats
+--vkhost`, `gfxstage`, `raymarch` and `mubuf --tbuffer --vkhost`.
+
 ### `texstore`
 
 Always through `VkHost`.
