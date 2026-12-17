@@ -33,9 +33,12 @@
 //!
 //! The public surface obeys these rules, and a review must keep them:
 //!
-//! - No API types. No `ID3D12*`, `Vk*`, `HWND` or surface handles appear in any
-//!   signature. [`SurfaceTarget::Win32`](crate::swapchain::SurfaceTarget::Win32) carries
-//!   two `usize` fields, not platform handles.
+//! - No API types. No `ID3D12*`, `Vk*`, `HWND`, `CAMetalLayer` or surface
+//!   handles appear in any signature.
+//!   [`SurfaceTarget::Win32`](crate::swapchain::SurfaceTarget::Win32) carries
+//!   two `usize` fields and
+//!   [`SurfaceTarget::MetalLayer`](crate::swapchain::SurfaceTarget::MetalLayer)
+//!   carries one, not platform handle types.
 //! - No associated types. Object handles are generic
 //!   [`Id`]`<Tag>` values with an index and a generation; the tag is
 //!   a marker in this crate, so `Box<dyn HostGpu>` can own every object kind.

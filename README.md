@@ -50,6 +50,15 @@ On Windows, `raymarch` also supports a live Win32 swapchain window:
 cargo run --release --bin raymarch -- --window --device 0 --validation
 ```
 
+On macOS (MoltenVK, [RFC 0022](docs/rfc/0022-macos-presentation.md)), `present` (both modes)
+and `raymarch --window` open a native `CAMetalLayer` window through `VK_EXT_metal_surface`;
+`--width`/`--height` are backing pixels and windowed runs need a logged-in GUI session:
+
+```bash
+cargo run --release --bin present -- --vkhost --frames 12 --validation
+cargo run --release --bin raymarch -- --window --frames 60 --width 640 --height 360 --validation
+```
+
 ---
 
 ## Hardware & Platform Support
@@ -61,9 +70,10 @@ Gantry emits portable Vulkan 1.3 SPIR-V 1.6 (pure 32-bit lowerings for 16-bit VA
 | **Tier 1** | **AMD RDNA3** (Windows Vulkan + Linux Mesa RADV) | Primary hardware target | Full headless, graphics, mesh, and wave-state demo suite |
 | **Tier 1 (CI)** | **Linux `x86_64` Mesa `llvmpipe`** | Required GitHub Actions gate | `cargo test --release --workspace` + `scripts/linux-validation.sh` |
 | **Tier 2** | **NVIDIA** & **Intel** Vulkan 1.3 drivers | Best-effort | Portable SPIR-V 1.6; file a [Hardware Report](.github/ISSUE_TEMPLATE/hardware_report.yml) for driver quirks |
-| **Planned** | **Apple Silicon** (MoltenVK / Asahi) & **Adreno** (Turnip) | Post-Alpha ([RFC 0019](docs/rfc/0019-cross-platform-surfaces-and-targets.md)) | Tracked via feature-flag gating |
+| **macOS** | **Apple Silicon** (MoltenVK, `VK_EXT_metal_surface` / `CAMetalLayer`) | Native window presentation and headless demos ([RFC 0022](docs/rfc/0022-macos-presentation.md)) | `present --vkhost`, `present`, `raymarch --window` with `--validation` on the macOS guest |
+| **Planned** | **Asahi Linux** & **Adreno** (Turnip) | Post-Alpha ([RFC 0019](docs/rfc/0019-cross-platform-surfaces-and-targets.md)) | Tracked via feature-flag gating |
 
-> **Windowing note:** Every demo except `present` and `raymarch --window` is headless and runs on both `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`. X11/Wayland surfaces are tracked in [RFC 0019](docs/rfc/0019-cross-platform-surfaces-and-targets.md).
+> **Windowing note:** Every demo except `present` and `raymarch --window` is headless and runs on `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and macOS (headless). Windowed `present` and `raymarch --window` support Win32 on Windows and `CAMetalLayer` on macOS (MoltenVK, `VK_EXT_metal_surface`, [RFC 0022](docs/rfc/0022-macos-presentation.md)); X11/Wayland surfaces are tracked in [RFC 0019](docs/rfc/0019-cross-platform-surfaces-and-targets.md).
 
 ---
 
@@ -78,7 +88,7 @@ docs/
   architecture.md     Crate boundaries, byte-for-byte shader ABI, VkHost locking & lifetimes
   demos.md            Catalogue of all 34 demo binaries, CLI flags, and CPU readbacks
   assets/             Representative README showcase PNG captures
-  rfc/                Design records 0002–0020
+  rfc/                Design records 0002-0022
 scripts/
   linux-validation.sh Headless validation + visual PNG suite run in CI on Mesa lavapipe
 tests/
@@ -103,6 +113,7 @@ flowchart LR
     anyhow["anyhow 1"]
     naga["naga 30"]
     winsys["windows-sys 0.61"]
+    frameworks["macOS system frameworks"]
     thiserror["thiserror 2"]
 
     host --> api
@@ -111,10 +122,12 @@ flowchart LR
     host --> anyhow
     host -. "feature wgsl" .-> naga
     host -. "cfg(windows)" .-> winsys
+    host -. "cfg(target_os = \"macos\")" .-> frameworks
     shader --> thiserror
 ```
 
-- **`gantry-host-api`** depends only on `std`. It names no Vulkan, D3D12, or window-system types, allowing `VkHost`, `MockHost`, or external backends to implement the same object-safe `HostGpu` trait.
+- **`gantry-host-api`** depends only on `std` and names no Vulkan, D3D12, or window-system types: `SurfaceTarget::Win32` carries two `usize` fields and `SurfaceTarget::MetalLayer` one, not platform handles. This allows `VkHost`, `MockHost`, or external backends to implement the same object-safe `HostGpu` trait.
+- **`gantry-host`** adds no crate for macOS windows: `macos.rs` and private `macos/objc.rs` use `cfg(target_os = "macos")` raw Objective-C runtime FFI and link Apple's AppKit, Metal, QuartzCore, Foundation, CoreGraphics and `objc` system frameworks; Windows/Linux compile no Apple code ([RFC 0022](docs/rfc/0022-macos-presentation.md)). `display.rs` holds the platform-neutral DPI/resize rules.
 - **`gfx10-spv`** depends only on `thiserror` and is independent of any host runtime.
 - **`gantry-host`** implements `HostGpu` over Vulkan 1.3 (`VkHost`). Its library imports only `spirv::TextureReflection` from `gfx10-spv`; emitter calls live in tests and demo binaries.
 - **`naga`** is opt-in (`--features wgsl`) for the four WGSL test demos (`commands`, `compute`, `edge`, `graphics`).
@@ -190,7 +203,7 @@ Full per-opcode rules and demo readbacks live in [docs/architecture.md](docs/arc
 | **Core `HostGpu` & `VkHost`** | Sharded per-list/per-table locking, suballocated memory & deferred timeline retirement, `VK_EXT_external_memory_host` zero-copy buffer import (`import_host_buffer`), D3D12->Vulkan barrier translation, dynamic rendering, root-signature push constants, descriptor heaps & bindless heap roots with slot scrub-on-release | `resources --vkhost`, `commands`, `edge` |
 | **Formats & Samplers** | 62 neutral formats (`BC1`–`BC7`, depth/stencil, sRGB-with-storage, native + fallback `A8Unorm`, size-compatible compressed <-> uncompressed block copies with tail-mip fallback), 39 typed buffer view formats, extended samplers (separate min/mag, min/max reduction, custom border colors) | `formats --vkhost`, `texsample --vkhost`, `mubuf --tbuffer --vkhost` |
 | **Execution & Pipeline State** | Indirect draws & dispatches (`dispatch_indirect_ex` multi + GPU-counted), occlusion & timestamp queries, selective depth/stencil clears, global barriers, stencil reference, depth bounds, blend factor, dual-source blend, depth bias clamp, sparse render targets (`begin_render_pass_ex`), conservative rasterization, fragment barycentrics, graphics subgroup-size pinning, `VkPipelineCache` seeding, `VK_EXT_mesh_shader` pipelines | `resources --vkhost`, `gfxstage --mesh`, `cargo test -p gantry-host --test conformance` |
-| **Presentation & Testing** | Win32 swapchain (`present --vkhost`, `raymarch --window`), `MockHost` CPU reference, 47-case conformance suite, JSONL cross-host trace recorder/player | `present --vkhost`, `cargo test` |
+| **Presentation & Testing** | Win32 and macOS `CAMetalLayer` (`VK_EXT_metal_surface`) swapchains (`present --vkhost`, `present`, `raymarch --window`), `MockHost` CPU reference, 47-case conformance suite, JSONL cross-host trace recorder/player | `present --vkhost`, `raymarch --window`, `cargo test` |
 | **Post-Alpha** | X11/Wayland surfaces ([RFC 0019](docs/rfc/0019-cross-platform-surfaces-and-targets.md)), `memory_commands`, `value_waits`, sparse resources, software BVH traversal ([RFC 0017](docs/rfc/0017-ray-node-test-lowering.md)), reference ISA interpreter ([RFC 0016](docs/rfc/0016-gfx10-reference-interpreter.md)) | Tracked in RFCs |
 
 ---
@@ -235,7 +248,7 @@ Gantry is developed as a standalone MIT-licensed GPU and shader foundation suita
 
 - **[docs/architecture.md](docs/architecture.md)** — Crate boundaries, shader ABI byte layouts, lock hierarchy, and verification oracles.
 - **[docs/demos.md](docs/demos.md)** — Demo binary catalogue and CPU readback checks.
-- **[docs/rfc/](docs/rfc/)** — Design records `0002`–`0020`.
+- **[docs/rfc/](docs/rfc/)** - Design records `0002`-`0022`.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Verification gate, hardware reports, and clean-room rules.
 - **[SECURITY.md](SECURITY.md)** — Private vulnerability reporting.
 - **[THIRD_PARTY.md](THIRD_PARTY.md)** — Provenance and dependency notices.
