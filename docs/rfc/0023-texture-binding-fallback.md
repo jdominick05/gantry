@@ -536,6 +536,7 @@ This preserves the full `1,212`-descriptor legacy budget (`790 / 26 / 396`) inst
 
 - `texsample --vkhost`: gets past cube-face sampling, then fails `gather4 face=0 corner=0: got 0, expected 159` — cube `image_gather4` returns zero on MoltenVK 1.4.2.
 - `texstore`: fails `image_atomic_add old[0]: got 1, expected 10` — storage-image atomic return/old-value semantics differ on MoltenVK 1.4.2.
+- `texsample --vkhost --heap --scrub`: fails with the named refusal `unsupported: sampler lod bias` — #17's portability subset gate reports `samplerMipLodBias = false` on this MoltenVK, so a sampler description with a non-zero LOD bias is refused by name before the legacy set is at fault. This is the portability gate working as designed, not a fallback binding bug.
 - `edge`: still fails with the descriptor-buffer error plus a leak on early-error cleanup — descriptor-buffer-only path, out of scope for the legacy fallback.
 - `visual_suite --all`: fails because the device lacks `VK_EXT_mesh_shader` — device extension gap, not texture binding.
 
