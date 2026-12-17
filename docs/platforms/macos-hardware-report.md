@@ -1,10 +1,10 @@
 # macOS / Apple Silicon Hardware Report — Apple M3 Ultra (Mac Studio)
 
 - **Status:** Baseline discovery snapshot for issue #13 (companion to the living [macOS compatibility matrix](macos-compatibility-matrix.md)).
-- **Baseline commit:** `067f3d9` (`docs/macos-hardware-matrix`).
+- **Baseline:** hardware/toolchain baseline against `main` at `067f3d9` ("fix: support canonical 48-bit high-half buffer addresses (#11)"); documentation added on `docs/macos-hardware-matrix` in `7cb97cd`.
 - **Scope:** Model-level hardware, OS, toolchain, Vulkan/MoltenVK capabilities, and baseline build/runtime evidence for Apple Silicon. No application code is changed by this report.
 
-> **Privacy note:** This report is sanitized to model-level facts. Device serials, hardware UUIDs, provisioning UDIDs, `registryID`, `deviceUUID`/`driverUUID`/`pipelineCacheUUID`, LUIDs, user/machine paths, credentials, and session IDs are intentionally omitted. Raw dumps stay outside the repository; reproduce only the fields listed below with the commands in [Reproducing the observations](#reproducing-the-observations).
+> **Privacy note:** This report is sanitized to model-level facts. Device serials, hardware UUIDs, provisioning UDIDs, `registryID`, `deviceUUID`/`driverUUID`/`pipelineCacheUUID`, LUIDs, user/machine paths, credentials, and session IDs are intentionally omitted. Raw dumps stay outside the repository; reproduce only the fields listed below with the commands in [Reproducing the observations](#9-reproducing-the-observations).
 
 ---
 
@@ -37,7 +37,7 @@
 | Vulkan validation layers | 1.4.363 (`VK_LAYER_KHRONOS_validation` 1.4.363) |
 | SPIR-V tools / headers | SPIRV-Tools v2026.4 (`spirv-tools` 1.4.363, 2026-09-10), `spirv-headers` 1.4.363 |
 | glslang | 16.7.0 |
-| Other installed Homebrew Vulkan packages | `vulkan-extensionlayer`, `vulkan-profiles`, `vulkan-volk`, `spirv-cross`, `spirv-llvm-translator`, `vulcain`, `spr`, `spin`, `spim`, `spires` |
+| Other installed Homebrew Vulkan packages | `vulkan-extensionlayer`, `vulkan-profiles`, `vulkan-volk`, `spirv-cross`, `spirv-llvm-translator` |
 
 ## 3. Vulkan / MoltenVK device summary
 
@@ -197,7 +197,7 @@ Present and relevant to Gantry:
 
 ### Observed runtime blockers
 
-1. **Loader discovery fails by default.** `Context::new` calls `ash::Entry::load()`, which searches default dynamic-loader paths. The Homebrew `libvulkan.dylib` is not in that default search path, so `probe` exits 1 with `dlopen(libvulkan.dylib, 0x0005)` failures for the tried locations and no Vulkan device created. Setting `DYLD_LIBRARY_PATH` to the Homebrew `lib` directory lets the loader load (see [Reproducing the observations](#reproducing-the-observations)), but does not fix blocker 2.
+1. **Loader discovery fails by default.** `Context::new` calls `ash::Entry::load()`, which searches default dynamic-loader paths. The Homebrew `libvulkan.dylib` is not in that default search path, so `probe` exits 1 with `dlopen(libvulkan.dylib, 0x0005)` failures for the tried locations and no Vulkan device created. Setting `DYLD_LIBRARY_PATH` to the Homebrew `lib` directory lets the loader load (see [Reproducing the observations](#9-reproducing-the-observations)), but does not fix blocker 2.
 2. **Portability enumeration is missing from `Context`.** `Context::new` does not add `VK_KHR_portability_enumeration` to the instance extensions and does not set `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR` in `VkInstanceCreateInfo.flags`. With the Homebrew loader reachable, `vkCreateInstance` fails with `VK_ERROR_INCOMPATIBLE_DRIVER` ("Unable to find a Vulkan driver"); with validation enabled the layer reports:
 
    ```text
@@ -243,9 +243,9 @@ for d in MTLCopyAllDevices() {
 }
 SWIFT
 
-# Vulkan / MoltenVK
-# If the loader does not find the Homebrew ICD, point it at:
-#   "$(brew --prefix)/etc/vulkan/icd.d/MoltenVK_icd.json"
+# Vulkan / MoltenVK (Homebrew Apple Silicon prefix)
+export DYLD_LIBRARY_PATH="/opt/homebrew/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+export VK_ICD_FILENAMES="/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json"
 vulkaninfo --summary
 vulkaninfo
 

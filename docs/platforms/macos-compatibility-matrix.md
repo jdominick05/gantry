@@ -3,7 +3,7 @@
 - **Status:** Living matrix seeded by issue #13; update rows as later macOS slices produce hardware results.
 - **Baseline host:** Apple M3 Ultra (Mac Studio), macOS 27.2.1 (Darwin 27.2.0 arm64), 28 CPU cores (20P/8E), 60-core GPU, 256 GiB unified memory, native 16 KiB pages, Rosetta 2 installed.
 - **Baseline software:** MoltenVK 1.4.2, Vulkan loader/headers/validation/tools 1.4.363, SPIRV-Tools 1.4.363, Rust 1.100.1, Homebrew 7.0.21.
-- **Baseline commit:** `067f3d9` (`docs/macos-hardware-matrix`). Hardware details and reproduction commands are in [macos-hardware-report.md](macos-hardware-report.md).
+- **Baseline:** hardware/toolchain baseline against `main` at `067f3d9` ("fix: support canonical 48-bit high-half buffer addresses (#11)"); documentation added on `docs/macos-hardware-matrix` in `7cb97cd`. Hardware details and reproduction commands are in [macos-hardware-report.md](macos-hardware-report.md).
 
 **Status conventions:** `Implemented` / `Partial` / `Not implemented` describe this repository (or downstream for Nyxia rows). Hardware validation values are `PASS` (checked on this host), `FAIL` (checked and blocked), `Advertised` / `Absent on device` (capability discovery only), `Pending` (not yet run), or `Not run` (downstream slice absent). `Correctness` and `Performance` stay `Pending` / `Not measured` until a hardware slice records evidence. Keep every update privacy-safe: no serials, UUIDs/UDIDs/LUIDs, machine paths, credentials, or session IDs.
 
