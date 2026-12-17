@@ -35,7 +35,7 @@ use super::roots::{CustomBorders, SetSlot, TextureSlots};
 use super::scrub::{HeapMemory, Scrub};
 use super::shaders::{compare_op, GraphicsState, VulkanBlend};
 use super::vk_error;
-use crate::context::Context;
+use crate::context::{Context, SubgroupSizePlan};
 use crate::descriptors::{DescriptorBuffer, FixedSetBackend, FixedTextureSet};
 use crate::resources::{Allocator, Buffer, Image, MemoryKind};
 use crate::sync::image_barrier;
@@ -919,11 +919,41 @@ fn flags(descriptor_buffer: bool) -> vk::PipelineCreateFlags {
     }
 }
 
+/// The `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` to chain for
+/// `plan`: `Some(width)` for an explicit plan (`SubgroupSizeMode::Explicit`)
+/// and `None` for default-width fallback (RFC 0024), so every pipeline creator
+/// selects the chain from the same pure decision.
+pub(crate) fn required_size_info(
+    plan: SubgroupSizePlan,
+) -> Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>> {
+    plan.required_size_width().map(|width| {
+        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(width)
+    })
+}
+
+/// The stage flags for a graphics pipeline's first stage. Only a mesh stage
+/// with a requested subgroup width sets `REQUIRE_FULL_SUBGROUPS`, in both
+/// explicit and default-width fallback modes (RFC 0024); vertex never sets it
+/// (`VUID-VkPipelineShaderStageCreateInfo-flags-08988`), and the fragment
+/// stage never calls this helper.
+pub(crate) fn subgroup_stage_flags(
+    is_mesh: bool,
+    plan: Option<SubgroupSizePlan>,
+) -> vk::PipelineShaderStageCreateFlags {
+    if is_mesh && plan.is_some() {
+        vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
+    } else {
+        vk::PipelineShaderStageCreateFlags::empty()
+    }
+}
+
 /// A compute pipeline over `words` with a layout of `push_bytes` and, when
 /// the module declares it, the texture set's layout `set`. When
-/// `subgroup_size` is `Some(width)`, chains
+/// `subgroup_plan` is explicit, chains
 /// `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` without setting
-/// `REQUIRE_FULL_SUBGROUPS_BIT`.
+/// `REQUIRE_FULL_SUBGROUPS_BIT`; in default-width fallback (RFC 0024) the
+/// structure is omitted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_compute(
     device: &ash::Device,
@@ -934,7 +964,7 @@ pub(crate) fn create_compute(
     push_bytes: u32,
     set: Option<vk::DescriptorSetLayout>,
     descriptor_buffer: bool,
-    subgroup_size: Option<u32>,
+    subgroup_plan: Option<SubgroupSizePlan>,
 ) -> GpuResult<VkPipeline> {
     let shader = stage(device, words, entry_point)?;
     let layout = match pipeline_layout(device, stages, push_bytes, set) {
@@ -944,10 +974,7 @@ pub(crate) fn create_compute(
             return Err(error);
         }
     };
-    let mut required_size = subgroup_size.map(|width| {
-        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(width)
-    });
+    let mut required_size = subgroup_plan.and_then(required_size_info);
     let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(shader.module)
@@ -1008,22 +1035,25 @@ pub(crate) fn graphics_dynamic_states(state: &GraphicsState) -> Vec<vk::DynamicS
 /// (RFC 0014 section 7.3) the mesh stage in its place.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FirstStage<'a> {
-    /// The vertex stage. When `subgroup_size` is `Some(width)` it chains
-    /// `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` without
-    /// `REQUIRE_FULL_SUBGROUPS` (`VUID-VkPipelineShaderStageCreateInfo-flags-08988`).
+    /// The vertex stage. When `subgroup_size` is `Some(plan)` an explicit plan
+    /// chains `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` without
+    /// `REQUIRE_FULL_SUBGROUPS`
+    /// (`VUID-VkPipelineShaderStageCreateInfo-flags-08988`); a
+    /// default-width fallback plan omits the structure.
     Vertex {
         words: &'a [u32],
         entry_point: &'a str,
-        subgroup_size: Option<u32>,
+        subgroup_size: Option<SubgroupSizePlan>,
     },
     /// The mesh stage has no vertex input or input assembly. When
-    /// `subgroup_size` is `Some(width)` the stage carries
-    /// `REQUIRE_FULL_SUBGROUPS` and a required subgroup size of `width`
+    /// `subgroup_size` is `Some(plan)` the stage carries
+    /// `REQUIRE_FULL_SUBGROUPS` (both explicit and default-width fallback) and
+    /// an explicit plan chains a required subgroup size of `plan.width`
     /// (section 7.3 row 8, already checked by [`super::mesh`]).
     Mesh {
         words: &'a [u32],
         entry_point: &'a str,
-        subgroup_size: Option<u32>,
+        subgroup_size: Option<SubgroupSizePlan>,
     },
 }
 
@@ -1040,7 +1070,7 @@ pub(crate) fn create_graphics(
     variants: &[VariantSpec<'_>],
     first: FirstStage<'_>,
     fragment_entry: &str,
-    fragment_subgroup_size: Option<u32>,
+    fragment_subgroup_size: Option<SubgroupSizePlan>,
     push_bytes: u32,
     set: Option<vk::DescriptorSetLayout>,
     descriptor_buffer: bool,
@@ -1186,35 +1216,22 @@ fn create_variant(
     head: &Stage,
     first: FirstStage<'_>,
     fragment_entry: &str,
-    fragment_subgroup_size: Option<u32>,
+    fragment_subgroup_size: Option<SubgroupSizePlan>,
     layout: vk::PipelineLayout,
     descriptor_buffer: bool,
 ) -> GpuResult<vk::Pipeline> {
     let state = &variant.state;
     let fragment = stage(device, variant.fragment, fragment_entry)?;
-    let mut head_req_size = match first {
-        FirstStage::Vertex {
-            subgroup_size: Some(width),
-            ..
+    let head_plan = match first {
+        FirstStage::Vertex { subgroup_size, .. } | FirstStage::Mesh { subgroup_size, .. } => {
+            subgroup_size
         }
-        | FirstStage::Mesh {
-            subgroup_size: Some(width),
-            ..
-        } => Some(
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(width),
-        ),
-        _ => None,
     };
-    let head_flags = match first {
-        FirstStage::Mesh {
-            subgroup_size: Some(_),
-            ..
-        } => vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS,
-        // VUID-VkPipelineShaderStageCreateInfo-flags-08988:
-        // NEVER set REQUIRE_FULL_SUBGROUPS on VERTEX.
-        _ => vk::PipelineShaderStageCreateFlags::empty(),
-    };
+    let mut head_req_size = head_plan.and_then(required_size_info);
+    // RFC 0024: REQUIRE_FULL_SUBGROUPS is set whenever a mesh width is
+    // requested, in explicit mode and in default-width fallback (where
+    // VUID-...-flags-02759 requires X to be a multiple of the default width).
+    let head_flags = subgroup_stage_flags(matches!(first, FirstStage::Mesh { .. }), head_plan);
     let head_stage = match first {
         FirstStage::Vertex { .. } => vk::ShaderStageFlags::VERTEX,
         FirstStage::Mesh { .. } => vk::ShaderStageFlags::MESH_EXT,
@@ -1228,10 +1245,7 @@ fn create_variant(
         head_info = head_info.push_next(req);
     }
 
-    let mut frag_req_size = fragment_subgroup_size.map(|width| {
-        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(width)
-    });
+    let mut frag_req_size = fragment_subgroup_size.and_then(required_size_info);
     // VUID-VkPipelineShaderStageCreateInfo-flags-08988:
     // NEVER set REQUIRE_FULL_SUBGROUPS on FRAGMENT.
     let mut frag_info = vk::PipelineShaderStageCreateInfo::default()
@@ -1681,6 +1695,50 @@ pub(crate) fn clamp_dispatch_spirv() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::SubgroupSizeMode;
+
+    #[test]
+    fn required_size_info_chains_only_explicit_plans() {
+        // The one helper every compute/vertex/fragment/mesh creator uses
+        // selects the required-size structure from the plan's mode (RFC 0024).
+        for (width, mode, chained) in [
+            (32, SubgroupSizeMode::Explicit, Some(32)),
+            (64, SubgroupSizeMode::Explicit, Some(64)),
+            (32, SubgroupSizeMode::DefaultWidthFallback, None),
+            (64, SubgroupSizeMode::DefaultWidthFallback, None),
+        ] {
+            let plan = SubgroupSizePlan { width, mode };
+            let info = required_size_info(plan);
+            assert_eq!(
+                info.as_ref().map(|info| info.required_subgroup_size),
+                chained,
+                "{width} {mode:?}"
+            );
+            assert_eq!(plan.required_size_width(), chained, "{width} {mode:?}");
+        }
+    }
+
+    #[test]
+    fn subgroup_stage_flags_keep_full_subgroups_only_for_mesh_with_a_width() {
+        let explicit = Some(SubgroupSizePlan {
+            width: 64,
+            mode: SubgroupSizeMode::Explicit,
+        });
+        let fallback = Some(SubgroupSizePlan {
+            width: 32,
+            mode: SubgroupSizeMode::DefaultWidthFallback,
+        });
+        let full = vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS;
+        let none = vk::PipelineShaderStageCreateFlags::empty();
+        // Mesh keeps REQUIRE_FULL_SUBGROUPS in both modes (02759 for fallback).
+        assert_eq!(subgroup_stage_flags(true, explicit), full);
+        assert_eq!(subgroup_stage_flags(true, fallback), full);
+        assert_eq!(subgroup_stage_flags(true, None), none);
+        // Vertex never sets it, with or without a width.
+        assert_eq!(subgroup_stage_flags(false, explicit), none);
+        assert_eq!(subgroup_stage_flags(false, fallback), none);
+        assert_eq!(subgroup_stage_flags(false, None), none);
+    }
 
     #[test]
     fn clamp_dispatch_spirv_has_valid_header_and_passes_spirv_val_if_installed() {

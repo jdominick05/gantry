@@ -189,7 +189,7 @@ matching `Features` flag; the two destroys among them (`destroy_query_heap`,
 | Dual-source blend (`BlendFactor::{Src1,OneMinusSrc1}*`) | `"dual source blend"` | `dual_source_blend` | `VkHost` where `dualSrcBlend` and `maxFragmentDualSrcAttachments > 0` |
 | Depth bias clamp (`DepthBias::clamp`) | `"depth bias clamp"` | `depth_bias_clamp` | `VkHost` where `depthBiasClamp` is supported |
 | Sparse render targets (`begin_render_pass_ex` with `None` colour holes) | `"sparse render targets"` | `sparse_render_targets` | `VkHost` (`vkhost/mod.rs`, `vkhost/draws.rs`) |
-| Graphics subgroup-size pinning (`create_graphics_pipeline_ex`) | `"subgroup size"` | — (checked against device `SubgroupCaps`) | `VkHost` (`vkhost/mod.rs`, `vkhost/shaders.rs`) |
+| Graphics subgroup-size pinning (`create_graphics_pipeline_ex`) | `"subgroup size"` | — (checked against device `SubgroupCaps`; explicit or RFC 0024 exact default-width fallback) | `VkHost` (`vkhost/mod.rs`, `vkhost/shaders.rs`) |
 | Separate depth/stencil layouts (`TextureAspect::{Depth, Stencil}` barriers) | `"separate depth/stencil layouts"` | `separate_depth_stencil_layouts` | `VkHost` where `separateDepthStencilLayouts` is supported |
 | Conservative rasterization overestimate (`RasterState::conservative_raster`) | `"conservative rasterization"` | `conservative_rasterization` | `VkHost` where `VK_EXT_conservative_rasterization` is offered; `MockHost` refuses and answers the name |
 | Fragment shader barycentrics (`FragmentBarycentricKHR` / `BaryCoordKHR`) | `"fragment shader barycentric"` | `fragment_shader_barycentric` | `VkHost` where `VK_KHR_fragment_shader_barycentric` is offered; `MockHost` reports `false` |
@@ -393,6 +393,48 @@ The push-constant block is not a field: it is declared inside the words. On the
 concrete layer `ComputePipeline::new` takes the reflection values as arguments
 and checks them against the device (`pipeline.rs`, `context.rs`). `VkHost`
 takes only words and scans them itself.
+
+#### 4.4.1 Subgroup-size plans (RFC 0024)
+
+An exact subgroup width requested by a wave-state module is decided by one pure
+predicate in `context.rs` (`plan_subgroup_size`, exposed through
+`Features::subgroup_size_plan` and `Context::compute_subgroup_size_plan[_ops]`)
+shared with `VkHost` (`vkhost/shaders.rs`, `vkhost/mesh.rs`):
+
+- **Explicit** (`SubgroupSizeMode::Explicit`): when `subgroupSizeControl` is
+  enabled and the stage is in `requiredSubgroupSizeStages`, the pipeline chains
+  `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` with the requested
+  width; range, stage, operation, `computeFullSubgroups` and `02756`/`02757`
+  checks are unchanged. `Context::require_compute_subgroup_size[_ops]` remain
+  `Result<()>` wrappers over the additive
+  `Context::compute_subgroup_size_plan[_ops] -> Result<SubgroupSizePlan>`.
+- **Default-width fallback** (`SubgroupSizeMode::DefaultWidthFallback`): only
+  when explicit stage control is unavailable, and only when the power-of-two
+  requested width exactly equals the device's reported default `subgroupSize`,
+  the stage and required subgroup operations (with `subgroupBroadcastDynamicId`
+  where needed) are supported, and for mesh `computeFullSubgroups` holds and X
+  is a multiple of the default width (`VUID-...-flags-02759`). The
+  required-size structure is omitted and `ALLOW_VARYING_SUBGROUP_SIZE_BIT` is
+  never set. Compute/vertex/fragment never set `REQUIRE_FULL_SUBGROUPS`; mesh
+  keeps it in fallback while dropping only the explicit `02756` product bound.
+  Any other width (16 or 64 on a 32-wide default device, for example), default
+  `0`, missing stage/ops or a workgroup violation is a named refusal
+  (`SubgroupSizeRefusal`). Workgroup constraints are enforced when a module
+  `LocalSize` is supplied; `Context`'s compute capability check has none, while
+  `VkHost` and the mesh checks always enforce them. Explicit requests whose
+  module declares no subgroup operations keep their prior behavior and do not
+  gain a subgroup-stage gate.
+
+Why exact-width only: a wave-state module's EXEC and ballot model needs the
+console wave width; accepting a different width could split or merge the wave.
+**SPIR-V 1.6 caveat:** Gantry emits SPIR-V 1.6, so a stage created without the
+required-size structure still permits varying subgroup sizes within
+`[minSubgroupSize, maxSubgroupSize]`. The fallback is spec-exact when that range
+is a singleton; on a wider range such as MoltenVK's `4..=32` with default `32`
+it relies on the implementation honoring its advertised default width (the
+hardware validation evidence is on Apple Silicon). It is not general
+subgroup-size pinning without `requiredSubgroupSizeStages`, and documentation
+must not claim otherwise.
 
 ### 4.5 How the writer is ordered
 
@@ -1247,6 +1289,7 @@ and `windows-latest`):
 | [0020](rfc/0020-open-shader-conformance-suite.md) | open clean-room shader conformance & differential suite (proposed) | `gfx10-spv`, `gantry-host` |
 | [0022](rfc/0022-macos-presentation.md) | macOS presentation: `SurfaceTarget::MetalLayer`, raw Objective-C `CAMetalLayer` window, `VK_EXT_metal_surface`, Retina/resize/suspend rules, macOS `present`/`raymarch --window` paths (implemented for issue #14, slices A+B) | `gantry-host-api/src/swapchain.rs`; `gantry-host/src/{display.rs,macos.rs,macos/objc.rs,context.rs,vkhost/present.rs}`; `gantry-host/src/bin/{present,raymarch}.rs` |
 | [0023](rfc/0023-texture-binding-fallback.md) | RFC 0005 fixed set 0 without `VK_EXT_descriptor_buffer`: legacy update-after-bind descriptor-set fallback selected after the descriptor-buffer path, with update-after-bind limit fitting and probe/VkHost path diagnostics | `context.rs`, `texture.rs`, `pipeline.rs`, `descriptors.rs`, `vkhost/pipelines.rs`, `vkhost/mod.rs`, `probe.rs`, `bin/{texload,texsample}.rs` |
+| [0024](rfc/0024-subgroup-default-width-fallback.md) | exact default-subgroup-width fallback for subgroup-size control (implemented): one pure predicate shared by `Context` and `VkHost`; exact reported default width only, never a different width | `context.rs` (`SubgroupSizeMode`, `SubgroupSizePlan`, `SubgroupSizeRefusal`, `plan_subgroup_size`), `pipeline.rs`, `vkhost/{mod,shaders,mesh,pipelines}.rs` |
 
 Some RFC prose describes components that are not part of this repository: the
 host replaced a D3D12 runtime, and the container parser and I/O raising live

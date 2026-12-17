@@ -37,6 +37,7 @@ use super::shaders::{
     check_graphics_subgroup_size_arg, graphics_state, spirv, vertex_format, GraphicsCaps, Module,
     SubgroupCaps, VulkanBlend, COMPUTE_MODEL, FRAGMENT_MODEL, VERTEX_MODEL,
 };
+use crate::context::{SubgroupOps, SubgroupSizeMode, SubgroupSizeOps, SubgroupSizePlan};
 
 /// Vulkan's guaranteed `maxPushConstantsSize`, in dwords.
 const SMALL: u32 = 32;
@@ -1701,11 +1702,30 @@ fn full_subgroup_caps() -> SubgroupCaps {
         shader_demote_to_helper_invocation: true,
         subgroup_size_control: true,
         compute_full_subgroups: true,
+        subgroup_size: 0,
         min_subgroup_size: 32,
         max_subgroup_size: 64,
         max_compute_workgroup_subgroups: 16,
         required_subgroup_size_stages: vk::ShaderStageFlags::COMPUTE,
     }
+}
+
+fn basic_ops() -> SubgroupSizeOps {
+    SubgroupOps::default().requirements()
+}
+
+fn explicit(width: u32) -> GpuResult<SubgroupSizePlan> {
+    Ok(SubgroupSizePlan {
+        width,
+        mode: SubgroupSizeMode::Explicit,
+    })
+}
+
+fn fallback(width: u32) -> GpuResult<SubgroupSizePlan> {
+    Ok(SubgroupSizePlan {
+        width,
+        mode: SubgroupSizeMode::DefaultWidthFallback,
+    })
 }
 
 fn words_of(name: &str) -> Vec<u32> {
@@ -2124,13 +2144,14 @@ fn the_entry_point_and_subgroup_capabilities_are_checked_by_name() {
 #[test]
 fn compute_subgroup_size_validation_enforces_vulkan_13_limits() {
     let caps = full_subgroup_caps();
+    let ops = basic_ops();
     // Invalid power-of-two arguments.
     assert_eq!(
-        check_compute_subgroup_size(0, Some([8, 8, 1]), &caps),
+        check_compute_subgroup_size(0, Some([8, 8, 1]), ops, &caps),
         invalid("subgroup size")
     );
     assert_eq!(
-        check_compute_subgroup_size(3, Some([8, 8, 1]), &caps),
+        check_compute_subgroup_size(3, Some([8, 8, 1]), ops, &caps),
         invalid("subgroup size")
     );
 
@@ -2140,42 +2161,43 @@ fn compute_subgroup_size_validation_enforces_vulkan_13_limits() {
         ..caps
     };
     assert_eq!(
-        check_compute_subgroup_size(64, Some([8, 8, 1]), &one_subgroup),
-        Ok(())
+        check_compute_subgroup_size(64, Some([8, 8, 1]), ops, &one_subgroup),
+        explicit(64)
     );
     assert_eq!(
-        check_compute_subgroup_size(32, Some([8, 8, 1]), &caps),
-        Ok(())
+        check_compute_subgroup_size(32, Some([8, 8, 1]), ops, &caps),
+        explicit(32)
     );
 
     // Exceeding `width * max_compute_workgroup_subgroups` is refused (02756).
     assert_eq!(
-        check_compute_subgroup_size(64, Some([8, 8, 2]), &one_subgroup),
+        check_compute_subgroup_size(64, Some([8, 8, 2]), ops, &one_subgroup),
         unsupported("subgroup size")
     );
     assert_eq!(
-        check_compute_subgroup_size(32, Some([8, 8, 1]), &one_subgroup),
+        check_compute_subgroup_size(32, Some([8, 8, 1]), ops, &one_subgroup),
         unsupported("subgroup size")
     );
     // Overflow-safe check on large LocalSize dimensions.
     assert_eq!(
-        check_compute_subgroup_size(64, Some([u32::MAX, 2, 1]), &caps),
+        check_compute_subgroup_size(64, Some([u32::MAX, 2, 1]), ops, &caps),
         unsupported("subgroup size")
     );
 
     // Out-of-range sizes, missing compute stage, or disabled subgroupSizeControl.
     assert_eq!(
-        check_compute_subgroup_size(8, Some([1, 1, 1]), &caps),
+        check_compute_subgroup_size(8, Some([1, 1, 1]), ops, &caps),
         unsupported("subgroup size")
     );
     assert_eq!(
-        check_compute_subgroup_size(128, Some([1, 1, 1]), &caps),
+        check_compute_subgroup_size(128, Some([1, 1, 1]), ops, &caps),
         unsupported("subgroup size")
     );
     assert_eq!(
         check_compute_subgroup_size(
             64,
             Some([8, 8, 1]),
+            ops,
             &SubgroupCaps {
                 subgroup_size_control: false,
                 ..caps
@@ -2187,6 +2209,7 @@ fn compute_subgroup_size_validation_enforces_vulkan_13_limits() {
         check_compute_subgroup_size(
             64,
             Some([8, 8, 1]),
+            ops,
             &SubgroupCaps {
                 required_subgroup_size_stages: vk::ShaderStageFlags::FRAGMENT,
                 ..caps
@@ -2196,7 +2219,7 @@ fn compute_subgroup_size_validation_enforces_vulkan_13_limits() {
     );
     // Undetermined workgroup size is refused rather than assumed [1, 1, 1].
     assert_eq!(
-        check_compute_subgroup_size(64, None, &caps),
+        check_compute_subgroup_size(64, None, ops, &caps),
         unsupported("subgroup size")
     );
 }
@@ -2219,25 +2242,32 @@ fn graphics_subgroup_size_validation_enforces_vulkan_13_without_full_subgroups()
         compute_full_subgroups: false,
         ..full_subgroup_caps()
     };
+    let ops = basic_ops();
     for stage in [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT] {
         // Invalid power-of-two arguments.
         for bad in [0, 3, 6] {
             assert_eq!(
-                check_graphics_subgroup_size(stage, bad, &caps),
+                check_graphics_subgroup_size(stage, bad, ops, &caps),
                 invalid("subgroup size")
             );
         }
         // Valid power-of-two arguments inside min..=max succeed even when
         // `compute_full_subgroups` is false (VUID-08988).
-        assert_eq!(check_graphics_subgroup_size(stage, 32, &caps), Ok(()));
-        assert_eq!(check_graphics_subgroup_size(stage, 64, &caps), Ok(()));
+        assert_eq!(
+            check_graphics_subgroup_size(stage, 32, ops, &caps),
+            explicit(32)
+        );
+        assert_eq!(
+            check_graphics_subgroup_size(stage, 64, ops, &caps),
+            explicit(64)
+        );
         // Below min_subgroup_size or above max_subgroup_size -> Unsupported.
         assert_eq!(
-            check_graphics_subgroup_size(stage, 16, &caps),
+            check_graphics_subgroup_size(stage, 16, ops, &caps),
             unsupported("subgroup size")
         );
         assert_eq!(
-            check_graphics_subgroup_size(stage, 128, &caps),
+            check_graphics_subgroup_size(stage, 128, ops, &caps),
             unsupported("subgroup size")
         );
         // Disabled subgroupSizeControl -> Unsupported.
@@ -2245,6 +2275,7 @@ fn graphics_subgroup_size_validation_enforces_vulkan_13_without_full_subgroups()
             check_graphics_subgroup_size(
                 stage,
                 32,
+                ops,
                 &SubgroupCaps {
                     subgroup_size_control: false,
                     ..caps
@@ -2261,20 +2292,233 @@ fn graphics_subgroup_size_validation_enforces_vulkan_13_without_full_subgroups()
         ..caps
     };
     assert_eq!(
-        check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, 32, &fragment_only),
-        Ok(())
+        check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, 32, ops, &fragment_only),
+        explicit(32)
     );
     assert_eq!(
-        check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, 64, &fragment_only),
-        Ok(())
+        check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, 64, ops, &fragment_only),
+        explicit(64)
     );
     assert_eq!(
-        check_graphics_subgroup_size(vk::ShaderStageFlags::VERTEX, 32, &fragment_only),
+        check_graphics_subgroup_size(vk::ShaderStageFlags::VERTEX, 32, ops, &fragment_only),
         unsupported("subgroup size")
     );
     assert_eq!(
-        check_graphics_subgroup_size(vk::ShaderStageFlags::VERTEX, 64, &fragment_only),
+        check_graphics_subgroup_size(vk::ShaderStageFlags::VERTEX, 64, ops, &fragment_only),
         unsupported("subgroup size")
+    );
+}
+
+#[test]
+fn compute_and_graphics_fallback_plans_accept_only_the_default_width() {
+    let caps = SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::COMPUTE
+            | vk::ShaderStageFlags::FRAGMENT
+            | vk::ShaderStageFlags::VERTEX,
+        supported_operations: vk::SubgroupFeatureFlags::BASIC
+            | vk::SubgroupFeatureFlags::ARITHMETIC
+            | vk::SubgroupFeatureFlags::BALLOT
+            | vk::SubgroupFeatureFlags::SHUFFLE,
+        subgroup_size_control: true,
+        compute_full_subgroups: true,
+        subgroup_size: 32,
+        min_subgroup_size: 4,
+        max_subgroup_size: 32,
+        max_compute_workgroup_subgroups: 256,
+        required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+        subgroup_broadcast_dynamic_id: true,
+        ..full_subgroup_caps()
+    };
+    let wave = SubgroupOps::WAVE.requirements();
+    let basic = basic_ops();
+    // Compute fallback at exact default width 32.
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &caps),
+        fallback(32)
+    );
+    for bad in [8u32, 16, 64] {
+        assert_eq!(
+            check_compute_subgroup_size(bad, Some([8, 8, 1]), wave, &caps),
+            unsupported("subgroup size"),
+            "{bad}"
+        );
+    }
+    // Invalid widths keep InvalidArgument("subgroup size").
+    for bad in [0u32, 3] {
+        assert_eq!(
+            check_compute_subgroup_size(bad, Some([8, 8, 1]), wave, &caps),
+            invalid("subgroup size")
+        );
+    }
+    // Fragment fallback at 32; other widths and missing stage/ops refuse.
+    assert_eq!(
+        check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, 32, basic, &caps),
+        fallback(32)
+    );
+    for bad in [8u32, 16, 64] {
+        assert_eq!(
+            check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, bad, basic, &caps),
+            unsupported("subgroup size"),
+            "{bad}"
+        );
+    }
+    let no_dynamic = SubgroupCaps {
+        subgroup_broadcast_dynamic_id: false,
+        ..caps
+    };
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &no_dynamic),
+        unsupported("subgroup size")
+    );
+    let no_ballot = SubgroupCaps {
+        supported_operations: vk::SubgroupFeatureFlags::BASIC,
+        ..caps
+    };
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &no_ballot),
+        unsupported("subgroup size")
+    );
+    assert_eq!(
+        check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, 32, wave, &no_ballot),
+        unsupported("subgroup size")
+    );
+    let no_stage = SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::COMPUTE,
+        ..caps
+    };
+    assert_eq!(
+        check_graphics_subgroup_size(vk::ShaderStageFlags::VERTEX, 32, basic, &no_stage),
+        unsupported("subgroup size")
+    );
+    // subgroupSizeControl=false still allows the exact default-width fallback.
+    let no_control = SubgroupCaps {
+        subgroup_size_control: false,
+        ..caps
+    };
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &no_control),
+        fallback(32)
+    );
+    assert_eq!(
+        check_compute_subgroup_size(16, Some([8, 8, 1]), wave, &no_control),
+        unsupported("subgroup size")
+    );
+    // Default 0 never falls back.
+    let default_zero = SubgroupCaps {
+        subgroup_size: 0,
+        ..caps
+    };
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &default_zero),
+        unsupported("subgroup size")
+    );
+    // Explicit stage control still wins and chains the struct.
+    let explicit_caps = SubgroupCaps {
+        required_subgroup_size_stages: vk::ShaderStageFlags::COMPUTE,
+        min_subgroup_size: 32,
+        max_subgroup_size: 64,
+        subgroup_size: 32,
+        ..caps
+    };
+    assert_eq!(
+        check_compute_subgroup_size(64, Some([8, 8, 1]), wave, &explicit_caps),
+        explicit(64)
+    );
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &explicit_caps),
+        explicit(32)
+    );
+    // Explicit no-op module: empty scanned module ops do not gain a new
+    // stage-support gate, matching pre-RFC-0024 VkHost acceptance; the same
+    // module requesting BASIC ops still requires stage support.
+    let explicit_no_stage = SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::empty(),
+        required_subgroup_size_stages: vk::ShaderStageFlags::COMPUTE
+            | vk::ShaderStageFlags::VERTEX
+            | vk::ShaderStageFlags::FRAGMENT,
+        ..caps
+    };
+    let no_ops = SubgroupSizeOps::default();
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), no_ops, &explicit_no_stage),
+        explicit(32)
+    );
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &explicit_no_stage),
+        unsupported("subgroup size")
+    );
+    for stage in [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT] {
+        assert_eq!(
+            check_graphics_subgroup_size(stage, 32, no_ops, &explicit_no_stage),
+            explicit(32)
+        );
+        assert_eq!(
+            check_graphics_subgroup_size(stage, 32, basic, &explicit_no_stage),
+            unsupported("subgroup size")
+        );
+    }
+    // Fallback still requires the stage even when the module has no ops.
+    let fallback_no_stage = SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::empty(),
+        required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+        ..caps
+    };
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), no_ops, &fallback_no_stage),
+        unsupported("subgroup size")
+    );
+    assert_eq!(
+        check_graphics_subgroup_size(
+            vk::ShaderStageFlags::FRAGMENT,
+            32,
+            no_ops,
+            &fallback_no_stage
+        ),
+        unsupported("subgroup size")
+    );
+}
+
+#[test]
+fn subgroup_caps_copy_the_default_width_and_capabilities_from_features() {
+    let features = crate::context::Features {
+        subgroup_supported_stages: vk::ShaderStageFlags::COMPUTE,
+        subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+            | vk::SubgroupFeatureFlags::BALLOT,
+        quad_operations_in_all_stages: true,
+        subgroup_broadcast_dynamic_id: true,
+        shader_subgroup_extended_types: true,
+        shader_demote_to_helper_invocation: true,
+        subgroup_size_control: true,
+        compute_full_subgroups: true,
+        subgroup_size: 32,
+        min_subgroup_size: 4,
+        max_subgroup_size: 32,
+        max_compute_workgroup_subgroups: 256,
+        required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+        ..crate::context::Features::default()
+    };
+    let caps = SubgroupCaps::from_features(&features);
+    assert_eq!(caps.subgroup_size, 32);
+    assert_eq!(caps.subgroup_size_control, features.subgroup_size_control);
+    assert_eq!(caps.compute_full_subgroups, features.compute_full_subgroups);
+    assert_eq!(caps.min_subgroup_size, features.min_subgroup_size);
+    assert_eq!(caps.max_subgroup_size, features.max_subgroup_size);
+    assert_eq!(
+        caps.max_compute_workgroup_subgroups,
+        features.max_compute_workgroup_subgroups
+    );
+    assert_eq!(
+        caps.required_subgroup_size_stages,
+        features.required_subgroup_size_stages
+    );
+    assert_eq!(caps.supported_stages, features.subgroup_supported_stages);
+    assert_eq!(
+        caps.supported_operations,
+        features.subgroup_supported_operations
+    );
+    assert_eq!(
+        caps.subgroup_broadcast_dynamic_id,
+        features.subgroup_broadcast_dynamic_id
     );
 }
 
@@ -2445,6 +2689,7 @@ fn workgroup_size_resolves_local_size_id_and_builtin_and_refuses_unknown() {
         check_compute_subgroup_size(
             64,
             m_spec.local_size(COMPUTE_MODEL, "main"),
+            basic_ops(),
             &full_subgroup_caps()
         ),
         unsupported("subgroup size")

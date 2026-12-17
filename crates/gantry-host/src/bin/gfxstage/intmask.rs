@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
-use gantry_host::context::{validation_errors, Context};
+use gantry_host::context::{validation_errors, Context, SubgroupOps};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, ColorAttachment, CommandListKind, DrawArgs, Extent3, Offset3,
@@ -698,11 +698,18 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
     let host = VkHost::new(context)?;
     let gpu: &dyn HostGpu = &host;
 
-    let stage_supports = |stage: vk::ShaderStageFlags, width: u32| -> bool {
-        features.subgroup_size_control
-            && features.required_subgroup_size_stages.contains(stage)
-            && features.min_subgroup_size <= width
-            && width <= features.max_subgroup_size
+    // RFC 0024's shared predicate: explicit stage control or exact
+    // default-width fallback with the module's own subgroup operations.
+    let module_ops = |module: &SpirvModule| SubgroupOps {
+        ballot: module.uses_subgroup_ballot,
+        shuffle: module.uses_subgroup_shuffle,
+        arithmetic: module.uses_subgroup_arithmetic,
+        broadcast_dynamic_id: false,
+    };
+    let stage_supports = |stage: vk::ShaderStageFlags, width: u32, ops: SubgroupOps| -> bool {
+        features
+            .subgroup_size_plan(width, stage, ops, false, None)
+            .is_ok()
     };
 
     let format = Format::R32G32B32A32Float;
@@ -1099,7 +1106,9 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
         }
     }
 
-    // 3. Vertex pinning check (`Some(32)`): draw live if supported, else verify `Unsupported("subgroup size")`.
+    // 3. Vertex pinning check (`Some(32)`): draw live if the shared predicate
+    // accepts it, else verify the host refuses by name (`"subgroup size"` or
+    // earlier module-check `"subgroup operations"`).
     let vs_base = GraphicsPipelineDesc {
         root_signature: sig0,
         vertex: ShaderDesc::new(
@@ -1123,23 +1132,36 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
     let vs_res = gpu.create_graphics_pipeline_ex(
         &GraphicsPipelineDescEx::new(vs_base).with_vertex_subgroup_size(32),
     );
-    let vs_status = if stage_supports(vk::ShaderStageFlags::VERTEX, 32) {
-        let vpipe = vs_res?;
-        let vpx = draw_and_read(vpipe, sig0, None, 0, 3)?;
-        gpu.destroy_graphics_pipeline(vpipe);
-        ensure!(
-            vpx.iter()
-                .all(|px| px[0] >= 0.0 && px[0] < 32.0 && px[1] == 1.0),
-            "vertex lane out of wave32 range: {:?}",
-            vpx[0]
-        );
-        "vertex_32=LIVE_PASS"
-    } else {
-        ensure!(
-            vs_res == Err(GpuError::Unsupported("subgroup size")),
-            "expected Unsupported(\"subgroup size\") when VERTEX not in requiredSubgroupSizeStages, got {vs_res:?}"
-        );
-        "vertex_32=Unsupported(\"subgroup size\")"
+    let vs_ops = module_ops(&vs_intmask);
+    let vs_expects_live = stage_supports(vk::ShaderStageFlags::VERTEX, 32, vs_ops);
+    let vs_status = match vs_res {
+        Ok(vpipe) => {
+            ensure!(
+                vs_expects_live,
+                "host accepted VERTEX 32 although the shared subgroup-size predicate refused it"
+            );
+            let vpx = draw_and_read(vpipe, sig0, None, 0, 3)?;
+            gpu.destroy_graphics_pipeline(vpipe);
+            ensure!(
+                vpx.iter()
+                    .all(|px| px[0] >= 0.0 && px[0] < 32.0 && px[1] == 1.0),
+                "vertex lane out of wave32 range: {:?}",
+                vpx[0]
+            );
+            "vertex_32=LIVE_PASS".to_string()
+        }
+        // The host's module scan may refuse earlier for a missing subgroup
+        // operation/feature (`subgroup operations`) or the shared size
+        // predicate may refuse later (`subgroup size`). When the predicate
+        // accepts the width, only a module-operation refusal is consistent.
+        Err(GpuError::Unsupported(what @ ("subgroup size" | "subgroup operations"))) => {
+            ensure!(
+                !vs_expects_live || what == "subgroup operations",
+                "shared subgroup-size predicate accepts VERTEX 32, but the host refused it as {what:?}"
+            );
+            format!("vertex_32=Unsupported({what:?})")
+        }
+        Err(error) => return Err(error.into()),
     };
     let vs64_base = GraphicsPipelineDesc {
         root_signature: sig0,
@@ -1164,22 +1186,31 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
     let vs64_res = gpu.create_graphics_pipeline_ex(
         &GraphicsPipelineDescEx::new(vs64_base).with_vertex_subgroup_size(64),
     );
-    let vs64_status = if stage_supports(vk::ShaderStageFlags::VERTEX, 64) {
-        let vpipe64 = vs64_res?;
-        let vpx64 = draw_and_read(vpipe64, sig0, None, 0, 3)?;
-        gpu.destroy_graphics_pipeline(vpipe64);
-        ensure!(
-            vpx64.iter().all(|px| px[0] == 7.0 && px[1] == 1.0),
-            "vertex wave64 split-exec mismatch: {:?}",
-            vpx64[0]
-        );
-        "vertex_64=LIVE_PASS"
-    } else {
-        ensure!(
-            vs64_res == Err(GpuError::Unsupported("subgroup size")),
-            "expected Unsupported(\"subgroup size\") when VERTEX 64 unsupported, got {vs64_res:?}"
-        );
-        "vertex_64=Unsupported(\"subgroup size\")"
+    let vs64_ops = module_ops(&vs_w64_split);
+    let vs64_expects_live = stage_supports(vk::ShaderStageFlags::VERTEX, 64, vs64_ops);
+    let vs64_status = match vs64_res {
+        Ok(vpipe64) => {
+            ensure!(
+                vs64_expects_live,
+                "host accepted VERTEX 64 although the shared subgroup-size predicate refused it"
+            );
+            let vpx64 = draw_and_read(vpipe64, sig0, None, 0, 3)?;
+            gpu.destroy_graphics_pipeline(vpipe64);
+            ensure!(
+                vpx64.iter().all(|px| px[0] == 7.0 && px[1] == 1.0),
+                "vertex wave64 split-exec mismatch: {:?}",
+                vpx64[0]
+            );
+            "vertex_64=LIVE_PASS".to_string()
+        }
+        Err(GpuError::Unsupported(what @ ("subgroup size" | "subgroup operations"))) => {
+            ensure!(
+                !vs64_expects_live || what == "subgroup operations",
+                "shared subgroup-size predicate accepts VERTEX 64, but the host refused it as {what:?}"
+            );
+            format!("vertex_64=Unsupported({what:?})")
+        }
+        Err(error) => return Err(error.into()),
     };
 
     gpu.destroy_graphics_pipeline(pipe64);

@@ -32,6 +32,10 @@ use gantry_host_api::{GpuError, GpuResult};
 use super::a8::A8_BLENDING;
 use super::roots::{Member, RootLayout};
 use super::textures::{a8_storage_format, vk_format};
+use crate::context::{
+    plan_subgroup_size, SubgroupSizeCapabilities, SubgroupSizeOps, SubgroupSizePlan,
+    SubgroupSizeRefusal,
+};
 use gfx10_spv::spirv::TextureReflection;
 
 const MAGIC: u32 = 0x0723_0203;
@@ -1153,6 +1157,15 @@ impl Module {
         })
     }
 
+    /// The subgroup operations this module requires, for the shared exact
+    /// subgroup-width decision (RFC 0024).
+    pub(crate) fn subgroup_size_ops(&self) -> SubgroupSizeOps {
+        SubgroupSizeOps {
+            operations: self.subgroup_ops,
+            broadcast_dynamic_id: self.uses_dynamic_subgroup_broadcast,
+        }
+    }
+
     /// RFC 0008 section 6.3 for one stage: the entry point, the push block
     /// against `layout`, the bindings, then subgroup capability and stage support.
     pub(crate) fn check(
@@ -1534,10 +1547,50 @@ pub(crate) struct SubgroupCaps {
     pub(crate) shader_demote_to_helper_invocation: bool,
     pub(crate) subgroup_size_control: bool,
     pub(crate) compute_full_subgroups: bool,
+    /// The device's reported default subgroup width
+    /// (`VkPhysicalDeviceSubgroupProperties::subgroupSize`), read through
+    /// `Context::features.subgroup_size`.
+    pub(crate) subgroup_size: u32,
     pub(crate) min_subgroup_size: u32,
     pub(crate) max_subgroup_size: u32,
     pub(crate) max_compute_workgroup_subgroups: u32,
     pub(crate) required_subgroup_size_stages: vk::ShaderStageFlags,
+}
+
+impl SubgroupCaps {
+    /// Copy the subgroup capability snapshot from `Context::features`.
+    pub(crate) fn from_features(features: &crate::context::Features) -> Self {
+        Self {
+            supported_stages: features.subgroup_supported_stages,
+            supported_operations: features.subgroup_supported_operations,
+            quad_operations_in_all_stages: features.quad_operations_in_all_stages,
+            subgroup_broadcast_dynamic_id: features.subgroup_broadcast_dynamic_id,
+            shader_subgroup_extended_types: features.shader_subgroup_extended_types,
+            shader_demote_to_helper_invocation: features.shader_demote_to_helper_invocation,
+            subgroup_size_control: features.subgroup_size_control,
+            compute_full_subgroups: features.compute_full_subgroups,
+            subgroup_size: features.subgroup_size,
+            min_subgroup_size: features.min_subgroup_size,
+            max_subgroup_size: features.max_subgroup_size,
+            max_compute_workgroup_subgroups: features.max_compute_workgroup_subgroups,
+            required_subgroup_size_stages: features.required_subgroup_size_stages,
+        }
+    }
+
+    pub(crate) fn size_capabilities(&self) -> SubgroupSizeCapabilities {
+        SubgroupSizeCapabilities {
+            subgroup_size_control: self.subgroup_size_control,
+            compute_full_subgroups: self.compute_full_subgroups,
+            min_subgroup_size: self.min_subgroup_size,
+            max_subgroup_size: self.max_subgroup_size,
+            max_compute_workgroup_subgroups: self.max_compute_workgroup_subgroups,
+            required_subgroup_size_stages: self.required_subgroup_size_stages,
+            default_subgroup_size: self.subgroup_size,
+            supported_stages: self.supported_stages,
+            supported_operations: self.supported_operations,
+            subgroup_broadcast_dynamic_id: self.subgroup_broadcast_dynamic_id,
+        }
+    }
 }
 
 /// Validate a graphics-stage subgroup size argument (device-free).
@@ -1551,64 +1604,66 @@ pub(crate) fn check_graphics_subgroup_size_arg(width: Option<u32>) -> GpuResult<
 }
 
 /// Validate a graphics-stage (`VERTEX` or `FRAGMENT`) required subgroup size
-/// against Vulkan 1.3 `subgroupSizeControl` capabilities.
+/// through the shared predicate (RFC 0024) and return the selected plan.
 ///
-/// Enforces:
+/// In explicit mode this enforces:
 /// - `VUID-VkPipelineShaderStageRequiredSubgroupSizeCreateInfo-requiredSubgroupSize-02760`
 /// - `VUID-VkPipelineShaderStageCreateInfo-pNext-02755`
 /// - `VUID-VkPipelineShaderStageRequiredSubgroupSizeCreateInfo-requiredSubgroupSize-02761`
 /// - `VUID-VkPipelineShaderStageRequiredSubgroupSizeCreateInfo-requiredSubgroupSize-02762`
 ///
-/// Deliberately does NOT check `computeFullSubgroups` or workgroup dimensions:
-/// `REQUIRE_FULL_SUBGROUPS_BIT` is forbidden for `VERTEX`/`FRAGMENT`
+/// When explicit stage size control is unavailable, `ops` and the reported
+/// default subgroup width must still match exactly; the returned plan then
+/// omits the required-size structure. Deliberately does NOT check
+/// `computeFullSubgroups` or workgroup dimensions: `REQUIRE_FULL_SUBGROUPS_BIT`
+/// is forbidden for `VERTEX`/`FRAGMENT`
 /// (`VUID-VkPipelineShaderStageCreateInfo-flags-08988`).
 pub(crate) fn check_graphics_subgroup_size(
     stage: vk::ShaderStageFlags,
     width: u32,
+    ops: SubgroupSizeOps,
     caps: &SubgroupCaps,
-) -> GpuResult<()> {
-    if width == 0 || !width.is_power_of_two() {
-        return Err(GpuError::InvalidArgument("subgroup size"));
-    }
-    if !caps.subgroup_size_control
-        || !caps.required_subgroup_size_stages.contains(stage)
-        || width < caps.min_subgroup_size
-        || width > caps.max_subgroup_size
-    {
-        return Err(GpuError::Unsupported("subgroup size"));
-    }
-    Ok(())
+) -> GpuResult<SubgroupSizePlan> {
+    plan_subgroup_size(
+        &caps.size_capabilities(),
+        width,
+        stage,
+        ops,
+        false,
+        None,
+        false,
+    )
+    .map_err(|refusal| match refusal {
+        SubgroupSizeRefusal::InvalidWidth => GpuError::InvalidArgument("subgroup size"),
+        _ => GpuError::Unsupported("subgroup size"),
+    })
 }
 
 /// Validate an explicit `ComputePipelineDesc::subgroup_size` against the
-/// device's Vulkan 1.3 subgroup-size control caps and the module's workgroup
-/// size (`VUID-VkPipelineShaderStageCreateInfo-pNext-02756`).
+/// device's Vulkan 1.3 subgroup-size control caps, the module's subgroup
+/// operations and the module's workgroup size
+/// (`VUID-VkPipelineShaderStageCreateInfo-pNext-02756`), through the shared
+/// predicate (RFC 0024). Returns the selected plan: explicit chains the
+/// required-size structure, default-width fallback omits it.
 pub(crate) fn check_compute_subgroup_size(
     width: u32,
     local_size: Option<[u32; 3]>,
+    ops: SubgroupSizeOps,
     caps: &SubgroupCaps,
-) -> GpuResult<()> {
-    if width == 0 || !width.is_power_of_two() {
-        return Err(GpuError::InvalidArgument("subgroup size"));
-    }
-    if !caps.subgroup_size_control
-        || !caps
-            .required_subgroup_size_stages
-            .contains(vk::ShaderStageFlags::COMPUTE)
-        || width < caps.min_subgroup_size
-        || width > caps.max_subgroup_size
-    {
-        return Err(GpuError::Unsupported("subgroup size"));
-    }
-    let Some([lx, ly, lz]) = local_size else {
-        return Err(GpuError::Unsupported("subgroup size"));
-    };
-    let threads = u128::from(lx) * u128::from(ly) * u128::from(lz);
-    let max_threads = u128::from(width) * u128::from(caps.max_compute_workgroup_subgroups);
-    if threads > max_threads {
-        return Err(GpuError::Unsupported("subgroup size"));
-    }
-    Ok(())
+) -> GpuResult<SubgroupSizePlan> {
+    plan_subgroup_size(
+        &caps.size_capabilities(),
+        width,
+        vk::ShaderStageFlags::COMPUTE,
+        ops,
+        false,
+        local_size,
+        true,
+    )
+    .map_err(|refusal| match refusal {
+        SubgroupSizeRefusal::InvalidWidth => GpuError::InvalidArgument("subgroup size"),
+        _ => GpuError::Unsupported("subgroup size"),
+    })
 }
 
 /// What the device offers a graphics pipeline, read once by the host.

@@ -661,20 +661,7 @@ impl VkHost {
                 .portability_subset
                 .allows_constant_alpha_color_blend_factors(),
         };
-        let subgroup_caps = SubgroupCaps {
-            supported_stages: context.features.subgroup_supported_stages,
-            supported_operations: context.features.subgroup_supported_operations,
-            quad_operations_in_all_stages: context.features.quad_operations_in_all_stages,
-            subgroup_broadcast_dynamic_id: context.features.subgroup_broadcast_dynamic_id,
-            shader_subgroup_extended_types: context.features.shader_subgroup_extended_types,
-            shader_demote_to_helper_invocation: context.features.shader_demote_to_helper_invocation,
-            subgroup_size_control: context.features.subgroup_size_control,
-            compute_full_subgroups: context.features.compute_full_subgroups,
-            min_subgroup_size: v13.min_subgroup_size,
-            max_subgroup_size: v13.max_subgroup_size,
-            max_compute_workgroup_subgroups: v13.max_compute_workgroup_subgroups,
-            required_subgroup_size_stages: v13.required_subgroup_size_stages,
-        };
+        let subgroup_caps = SubgroupCaps::from_features(&context.features);
         let draw_caps = DrawCaps {
             max_color_attachments: limits.max_color_attachments,
             max_framebuffer: [
@@ -2125,13 +2112,15 @@ impl VkHost {
             &self.graphics_caps,
         )?;
         fragment_module.check_fragment_barycentric(base.topology, &self.graphics_caps)?;
-        if let Some(width) = fragment_subgroup_size {
-            check_graphics_subgroup_size(
+        let fragment_plan = match fragment_subgroup_size {
+            Some(width) => Some(check_graphics_subgroup_size(
                 vk::ShaderStageFlags::FRAGMENT,
                 width,
+                fragment_module.subgroup_size_ops(),
                 &self.subgroup_caps,
-            )?;
-        }
+            )?),
+            None => None,
+        };
         let slots = effective_render_targets(base.render_targets, desc.render_target_slots);
         let combinations = a8::bounded_variants_slots(
             &slots,
@@ -2174,7 +2163,7 @@ impl VkHost {
             &specs,
             first,
             base.fragment.entry_point,
-            fragment_subgroup_size,
+            fragment_plan,
             4 * layout.push_dwords(),
             set,
             self.context.features.descriptor_buffer,
@@ -3837,13 +3826,19 @@ impl HostGpu for VkHost {
             base.vertex.entry_point,
             &self.graphics_caps,
         )?;
-        if let Some(width) = desc.vertex_subgroup_size {
-            check_graphics_subgroup_size(vk::ShaderStageFlags::VERTEX, width, &self.subgroup_caps)?;
-        }
+        let vertex_plan = match desc.vertex_subgroup_size {
+            Some(width) => Some(check_graphics_subgroup_size(
+                vk::ShaderStageFlags::VERTEX,
+                width,
+                vertex_module.subgroup_size_ops(),
+                &self.subgroup_caps,
+            )?),
+            None => None,
+        };
         let first = FirstStage::Vertex {
             words: vertex,
             entry_point: base.vertex.entry_point,
-            subgroup_size: desc.vertex_subgroup_size,
+            subgroup_size: vertex_plan,
         };
         let payload = self.graphics_payload(
             desc,
@@ -3902,10 +3897,18 @@ impl HostGpu for VkHost {
             desc.shader.entry_point,
             &self.graphics_caps,
         )?;
-        if let Some(width) = desc.subgroup_size {
-            let local_size = module.local_size(COMPUTE_MODEL, desc.shader.entry_point);
-            check_compute_subgroup_size(width, local_size, &self.subgroup_caps)?;
-        }
+        let subgroup_plan = match desc.subgroup_size {
+            Some(width) => {
+                let local_size = module.local_size(COMPUTE_MODEL, desc.shader.entry_point);
+                Some(check_compute_subgroup_size(
+                    width,
+                    local_size,
+                    module.subgroup_size_ops(),
+                    &self.subgroup_caps,
+                )?)
+            }
+            None => None,
+        };
         let set = self.set_layout(module.texture_set)?;
         let payload = create_compute(
             &self.context.device,
@@ -3916,7 +3919,7 @@ impl HostGpu for VkHost {
             4 * layout.push_dwords(),
             set,
             self.context.features.descriptor_buffer,
-            desc.subgroup_size,
+            subgroup_plan,
         )?;
         Ok(self.roots_write().compute.insert(Pipeline {
             payload,
@@ -3952,7 +3955,7 @@ impl HostGpu for VkHost {
         desc: &MeshPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
         // Section 7.3 rows 1 to 8, device-free and in order.
-        let (mesh_module, _) =
+        let (mesh_module, _, mesh_subgroup_plan) =
             mesh::check_mesh_stage(desc, &self.context.features.mesh, &self.subgroup_caps)?;
         let base = &desc.base;
         // `MockHost`'s rows for a graphics pipeline's remaining description.
@@ -3990,7 +3993,7 @@ impl HostGpu for VkHost {
         let first = FirstStage::Mesh {
             words,
             entry_point: base.mesh.entry_point,
-            subgroup_size: desc.subgroup_size,
+            subgroup_size: mesh_subgroup_plan,
         };
         let as_gfx = mesh::as_graphics_ex(desc);
         let payload = self.graphics_payload(

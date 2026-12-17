@@ -21,7 +21,7 @@ use super::pipelines::graphics_dynamic_states;
 use super::shaders::{
     check_pass_shape, graphics_state, GraphicsCaps, MeshShape, Module, SubgroupCaps, MESH_MODEL,
 };
-use crate::context::{Features, MeshLimits};
+use crate::context::{Features, MeshLimits, SubgroupSizeMode, SubgroupSizePlan};
 
 const OP_CAPABILITY: u32 = 17;
 const OP_EXTENSION: u32 = 10;
@@ -505,8 +505,11 @@ fn lavapipe() -> MeshLimits {
 /// and 64 lanes and at most 8 subgroups per group.
 fn subgroup() -> SubgroupCaps {
     SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::COMPUTE,
+        supported_operations: vk::SubgroupFeatureFlags::BASIC,
         subgroup_size_control: true,
         compute_full_subgroups: true,
+        subgroup_size: 0,
         min_subgroup_size: 16,
         max_subgroup_size: 64,
         max_compute_workgroup_subgroups: 8,
@@ -1009,6 +1012,75 @@ fn a_pinned_subgroup_size_is_checked_in_every_part() {
 }
 
 #[test]
+fn mesh_default_width_fallback_keeps_full_subgroups_and_checks_x_multiple() {
+    let spec = Spec::translator(0);
+    let pin = |width: u32, caps: &SubgroupCaps, local: [u32; 3]| {
+        let mut spec = spec.clone();
+        spec.local = Some(local);
+        let words = spec.words();
+        let desc = mesh_desc(&words, "main", None).with_subgroup_size(width);
+        check_mesh_stage(&desc, &device_two(), caps)
+    };
+    let fallback = SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::MESH_EXT,
+        supported_operations: vk::SubgroupFeatureFlags::BASIC,
+        subgroup_size_control: true,
+        compute_full_subgroups: true,
+        subgroup_size: 32,
+        min_subgroup_size: 4,
+        max_subgroup_size: 32,
+        max_compute_workgroup_subgroups: 256,
+        required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+        ..SubgroupCaps::default()
+    };
+    let (_, _, plan) = pin(32, &fallback, [64, 1, 1]).unwrap();
+    assert_eq!(
+        plan,
+        Some(SubgroupSizePlan {
+            width: 32,
+            mode: SubgroupSizeMode::DefaultWidthFallback
+        })
+    );
+    // Exact default width only: 16 and 64 do not match the default 32.
+    let named = Err(GpuError::Unsupported("mesh subgroup size"));
+    for width in [0, 3, 16, 64] {
+        assert_eq!(
+            pin(width, &fallback, [64, 1, 1]).map(|_| ()),
+            named,
+            "{width}"
+        );
+    }
+    // X must be a multiple of the default width (02759), and the local size
+    // must resolve.
+    assert_eq!(pin(32, &fallback, [48, 1, 1]).map(|_| ()), named);
+    // computeFullSubgroups is still required and the mesh stage must be
+    // supported.
+    let no_full = SubgroupCaps {
+        compute_full_subgroups: false,
+        ..fallback
+    };
+    assert_eq!(pin(32, &no_full, [64, 1, 1]).map(|_| ()), named);
+    let no_stage = SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::COMPUTE,
+        ..fallback
+    };
+    assert_eq!(pin(32, &no_stage, [64, 1, 1]).map(|_| ()), named);
+    let no_control = SubgroupCaps {
+        subgroup_size_control: false,
+        ..fallback
+    };
+    let (_, _, plan) = pin(32, &no_control, [64, 1, 1]).unwrap();
+    assert_eq!(plan.unwrap().mode, SubgroupSizeMode::DefaultWidthFallback);
+    // Fallback ignores the explicit-only 02756 product bound: a large group
+    // whose X is a multiple of 32 is accepted.
+    let one_subgroup = SubgroupCaps {
+        max_compute_workgroup_subgroups: 1,
+        ..fallback
+    };
+    assert!(pin(32, &one_subgroup, [64, 1, 1]).is_ok());
+}
+
+#[test]
 fn the_scan_names_the_mesh_stage_for_subgroup_operations() {
     // The subgroup stage of a `MeshEXT` entry point is the mesh bit: a
     // device whose supported stages lack it refuses a module that needs a
@@ -1358,9 +1430,10 @@ fn the_mesh_stage_check_hands_back_the_module_the_later_rows_read() {
     let mut spec = Spec::translator(1);
     spec.push_block = true;
     let words = spec.words();
-    let (module, shape) =
+    let (module, shape, plan) =
         check_mesh_stage(&mesh_desc(&words, "main", None), &device_two(), &subgroup()).unwrap();
     assert_eq!(shape.output_vertices, 128);
+    assert_eq!(plan, None);
     // The returned module is the one `Module::check` reads the push block and
     // the entry point of: the empty signature's one-dword block, as
     // `a_task_stage...` and the scan test above build it.

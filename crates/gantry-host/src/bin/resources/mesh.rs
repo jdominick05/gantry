@@ -46,7 +46,7 @@
 
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
-use gantry_host::context::MeshLimits;
+use gantry_host::context::{MeshLimits, SubgroupOps};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
     Barrier, ColorAttachment, CommandListKind, DepthAttachment, DispatchArgs, DrawArgs, Extent3,
@@ -231,16 +231,20 @@ pub fn check(host: &VkHost) -> Result<String> {
     // full subgroups (a second reading of the Vulkan properties).
     let features = &context.features;
     let width = features.max_subgroup_size;
-    let can_pin = features.subgroup_size_control
-        && features.compute_full_subgroups
-        && features
-            .required_subgroup_size_stages
-            .contains(vk::ShaderStageFlags::MESH_EXT)
-        && width.is_power_of_two()
-        && width >= features.min_subgroup_size
+    // RFC 0024's shared predicate: explicit mesh size control, or exact
+    // default-width fallback keeping REQUIRE_FULL_SUBGROUPS. The minimal
+    // SPIR-V_MESH module declares no subgroup operations.
+    let can_pin = features
+        .subgroup_size_plan(
+            width,
+            vk::ShaderStageFlags::MESH_EXT,
+            SubgroupOps::default(),
+            true,
+            Some([width, 1, 1]),
+        )
+        .is_ok()
         && width <= fresh.max_work_group_size[0]
-        && width <= fresh.max_work_group_invocations
-        && features.max_compute_workgroup_subgroups >= 1;
+        && width <= fresh.max_work_group_invocations;
     let pinned = patched(&LOCAL_SIZE, 3, width)?;
     expect(
         "the device's largest subgroup size",
