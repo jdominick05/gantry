@@ -179,7 +179,7 @@ matching `Features` flag; the two destroys among them (`destroy_query_heap`,
 | Value waits | `"value waits"` | `value_waits` | no host |
 | Selective depth/stencil clears (`clear_depth_stencil_planes`) | `"selective depth/stencil clears"` | `selective_depth_stencil_clears` | `VkHost` (`vkhost/mod.rs`, `vkhost/draws.rs`) |
 | Sampler mirror-once (`AddressMode::MirrorOnce`) | `"sampler mirror once"` | `sampler_mirror_once` | `VkHost` where `samplerMirrorClampToEdge` is supported |
-| Extended samplers (`SamplerDescEx`, `create_root_signature_ex`; RFC 0012 SX1) | `"extended samplers"` | `extended_samplers` | `VkHost` where set 0 (`VK_EXT_descriptor_buffer`) is enabled |
+| Extended samplers (`SamplerDescEx`, `create_root_signature_ex`; RFC 0012 SX1) | `"extended samplers"` | `extended_samplers` | `VkHost` where RFC 0005's set 0 exists (descriptor-buffer or legacy update-after-bind backend, RFC 0023) |
 | Sampler reduction (`Min` / `Max`; RFC 0012 SX2) | `"sampler reduction"` | `sampler_reduction` | `VkHost` where `samplerFilterMinmax` and `filterMinmaxImageComponentMapping` are supported |
 | Sampler custom border colours (RFC 0012 SX3) | `"sampler custom border colour"` | `sampler_custom_border_colors` (`max_custom_border_colors`) | `VkHost` where `customBorderColors` and `customBorderColorWithoutFormat` are supported |
 | Typed buffer views (`Descriptor::Buffer` with `format`; RFC 0012 TV3) | `"typed buffer view"` | `typed_buffer_views` | `VkHost` (`vkhost/heaps.rs`) |
@@ -612,15 +612,62 @@ are constants on `TextureReflection`.
   (RFC 0013 VH1) The host writes slot 0 when it creates the set: a 1x1
   `R8G8B8A8_UNORM` image of zeros at bindings 0 and 2 and a point/clamp sampler at
   binding 1, so a zero T# or S# read from a heap names a defined descriptor.
-- The set lives in one descriptor-buffer heap (`descriptors.rs`). It exists only
-  on a device with the seven features `texture::check_features` lists;
-  `VkHost` asks for 65,536 sampled-image slots, 2,049 sampler slots and 32,768
-  storage-image slots (the floor of RFC 0013 OD-1, approved by the owner, `texture::SlotCounts::BINDLESS`)
-  and takes what the device's limits and descriptor-buffer ranges allow, each
-  array on its own (`texture::layout_counts`; `VkHost::texture_slot_counts`
-  reads the answer, `probe` the limits). The three arrays share one set layout,
-  so a larger image array moves the sampler binding along the buffer and an
-  array the offsets leave no room for shrinks the arrays before it.
+- (RFC 0023) The set has two backends, chosen by advertised capabilities and
+  reported by `VkHost::texture_binding_path()` and `probe`
+  (`texture::select_binding`). When `VK_EXT_descriptor_buffer` is enabled the
+  set lives in one descriptor-buffer heap (`descriptors.rs`) and pipelines get
+  `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT`, exactly as before. Otherwise,
+  when descriptor indexing, runtime arrays, partially-bound, non-uniform
+  sampled/storage indexing, storage write without format and both
+  `descriptorBinding*UpdateAfterBind` features are enabled, the same layout is
+  an ordinary descriptor set (`descriptors::FixedTextureSet`): bindings 0/1/2
+  carry `PARTIALLY_BOUND | UPDATE_AFTER_BIND`, the layout carries
+  `UPDATE_AFTER_BIND_POOL_BIT`, one set is allocated from one
+  `UPDATE_AFTER_BIND` pool, writes are per-slot `vkUpdateDescriptorSets`
+  calls, and draws/dispatches bind the set with `vkCmdBindDescriptorSets`
+  through the same lock-free `TextureSetBinder` (a raw set handle) using the
+  bound pipeline's layout. Legacy pipelines get no descriptor-buffer flag.
+  If neither backend's features/limits hold, selection refuses by naming the
+  missing feature or limiting field; nothing is approximated. Extended
+  samplers, reduction and custom border colours are still properties of set 0
+  and stay available on either backend where the device proves them.
+- `VkHost` asks for 65,536 sampled-image slots, 2,049 sampler slots and 32,768
+  storage-image slots (the floor of RFC 0013 OD-1, approved by the owner, `texture::SlotCounts::BINDLESS`).
+  On the descriptor-buffer backend it takes what the device's non-UAB limits
+  and descriptor-buffer ranges allow, each array on its own
+  (`texture::layout_counts`); the three arrays share one set layout, so a
+  larger image array moves the sampler binding along the buffer and an array
+  the offsets leave no room for shrinks the arrays before it. On the legacy
+  backend `texture::fit_counts_legacy` lowers each array by its per-stage and
+  per-set update-after-bind limits, `maxSamplerAllocationCount` and
+  `maxPerStageUpdateAfterBindResources`, and caps the total
+  `images + samplers + storage_images` by
+  `min(maxPerSetDescriptors, maxUpdateAfterBindDescriptorsInAllPools)`
+  (`maxPerSetDescriptors` is queried from
+  `VkPhysicalDeviceMaintenance3Properties`; MoltenVK 1.4.2 reports 1,212, so
+  the legacy budget on Apple M3 Ultra is fitted to roughly 790 / 26 / 396
+  rather than the full 65,536 / 2,049 / 32,768). Scaling keeps at least two
+  slots per array when the total cap is at least six; selection requires at
+  least two slots per array (sentinel plus one usable).
+  `VkHost::texture_slot_counts` reads the answer and `probe` prints the
+  capabilities, limits, `maxPerSetDescriptors` and shortfalls. The legacy
+  layout does **not** preflight with `vkGetDescriptorSetLayoutSupport`:
+  MoltenVK 1.4.2 returns `supported = VK_FALSE` when the total equals
+  `maxPerSetDescriptors` (1,212) even though `vkCreateDescriptorSetLayout`
+  succeeds cleanly. `fit_counts_legacy` enforces every reported limit, create
+  is called directly and a failure is mapped to a named error with the binding
+  counts and `VkResult`.
+- Known MoltenVK 1.4.2 residual gaps outside the fallback binding (RFC 0023
+  section 15): cube `image_gather4` returns 0 (`texsample --vkhost`, after cube
+  sampling), storage-image `image_atomic_add` old-value semantics differ
+  (`texstore`), `texsample --vkhost --heap --scrub` gets #17's named
+  `unsupported: sampler lod bias` refusal because the portability subset gate
+  reports `samplerMipLodBias = false` (not a fallback bug), `VK_EXT_mesh_shader`
+  is absent (`visual_suite --all` mesh scene), and the descriptor-buffer-only
+  `edge` case remains DB-only. Hardware validation with headroom passes
+  `texload`, `formats --vkhost`, `gfxstage`, `raymarch`, `mubuf --tbuffer
+  --vkhost` (39/39 formats), and `texsample --vkhost --heap/--static` with 0
+  validation errors; those failures are not hidden or weakened.
 - (RFC 0013 VH2) **Scrub on release.** A heap root reads the whole heap, so no
   bound range can be checked: instead the set indexes every heap record that
   holds a T# (`vkhost/scrub.rs`, written by `write_descriptors` and
@@ -631,9 +678,10 @@ are constants on `TextureReflection`.
   same lock every other write to a heap's records holds.
 - A module with no image instruction declares no set at all. A module declares
   only the arrays it uses, but the host layout always holds all three.
-- A draw or dispatch whose pipeline declares the set binds the host's one heap
-  and sets offset 0 before it records (`vkhost/mod.rs`, `record_draw` and
-  `dispatch`, through `set_binding`).
+- A draw or dispatch whose pipeline declares the set binds the host's selected
+  backend (the descriptor-buffer heap at offset 0, or the legacy descriptor
+  set with `vkCmdBindDescriptorSets`) before it records (`vkhost/mod.rs`,
+  `record_draw`, `dispatch`, through `set_binding`).
 - The slot methods are `VkHost` methods, not `HostGpu` ones: on the seam a
   caller reaches a slot only by writing a T# or S# into a descriptor heap, which
   takes the slot on the caller's behalf (`vkhost/records.rs`).
@@ -708,7 +756,7 @@ In addition, `timeline_semaphore` + `last_completed` allow lock-free completion 
 | 6 | `queries` (`RwLock`) | occlusion and timestamp `VkQueryPool`s | `vkCreateQueryPool` / `vkDestroyQueryPool` |
 | 7 | `buffers` (`RwLock`) | generational buffer table and address index | `import_host_buffer` / `map_buffer` / address lookups |
 | 8 | `textures` (`RwLock`) | textures and their views | `vkCreateImageView` / `vkDestroyImageView` |
-| 9 | `texture_set` / `clamp_dispatch` (`Mutex`) | set 0 heap, slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline | descriptor writes, sampler create/destroy, scrub zeroing |
+| 9 | `texture_set` / `clamp_dispatch` (`Mutex`) | set 0 backend (descriptor buffer or legacy descriptor set), slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline | descriptor writes/updates, sampler create/destroy, scrub zeroing |
 
 Consequences worth knowing before changing this code:
 
@@ -1013,8 +1061,8 @@ it, and most demos still drive it directly.
 | `barriers.rs` | D3D12 `ResourceState` pairs to stage, access and layout; one `vkCmdPipelineBarrier2` per batch |
 | `command.rs` | `CommandList` over a frame slot, with range-checked copies, clears and draws |
 | `pipeline.rs` | descriptor sets and `ComputePipeline` for the host's own test shaders |
-| `descriptors.rs` | `VK_EXT_descriptor_buffer` heaps |
-| `texture.rs` | the fixed texture set's layout, feature gate and T#/S# encoding |
+| `descriptors.rs` | `VK_EXT_descriptor_buffer` heaps and `FixedTextureSet` (descriptor-buffer or legacy update-after-bind fixed set backend, RFC 0023) |
+| `texture.rs` | the fixed texture set's layout, backend selection/fit/feature gate and T#/S# encoding |
 | `graphics.rs` | a dynamic-rendering graphics pipeline for the demos |
 
 Rules that hold across it:
@@ -1198,6 +1246,7 @@ and `windows-latest`):
 | [0019](rfc/0019-cross-platform-surfaces-and-targets.md) | cross-platform surfaces & portable host targets (proposed) | `gantry-host-api`, `gantry-host` |
 | [0020](rfc/0020-open-shader-conformance-suite.md) | open clean-room shader conformance & differential suite (proposed) | `gfx10-spv`, `gantry-host` |
 | [0022](rfc/0022-macos-presentation.md) | macOS presentation: `SurfaceTarget::MetalLayer`, raw Objective-C `CAMetalLayer` window, `VK_EXT_metal_surface`, Retina/resize/suspend rules, macOS `present`/`raymarch --window` paths (implemented for issue #14, slices A+B) | `gantry-host-api/src/swapchain.rs`; `gantry-host/src/{display.rs,macos.rs,macos/objc.rs,context.rs,vkhost/present.rs}`; `gantry-host/src/bin/{present,raymarch}.rs` |
+| [0023](rfc/0023-texture-binding-fallback.md) | RFC 0005 fixed set 0 without `VK_EXT_descriptor_buffer`: legacy update-after-bind descriptor-set fallback selected after the descriptor-buffer path, with update-after-bind limit fitting and probe/VkHost path diagnostics | `context.rs`, `texture.rs`, `pipeline.rs`, `descriptors.rs`, `vkhost/pipelines.rs`, `vkhost/mod.rs`, `probe.rs`, `bin/{texload,texsample}.rs` |
 
 Some RFC prose describes components that are not part of this repository: the
 host replaced a D3D12 runtime, and the container parser and I/O raising live

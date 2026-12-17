@@ -26,11 +26,11 @@ use anyhow::{anyhow, ensure, Result};
 use ash::vk;
 use gantry_host::barriers::Barriers;
 use gantry_host::context::{validation_errors, Context};
-use gantry_host::descriptors::{DescriptorBuffer, Heap};
+use gantry_host::descriptors::FixedTextureSet;
 use gantry_host::pipeline::ComputePipeline;
 use gantry_host::resources::{Allocator, MemoryKind};
 use gantry_host::sync::{barrier, Frames};
-use gantry_host::texture::{self, TranslatedImageDescriptor, FORMAT_RGBA8_UNORM};
+use gantry_host::texture::{self, SlotCounts, TranslatedImageDescriptor, FORMAT_RGBA8_UNORM};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferRange, BufferTextureCopy, CommandListKind, DescriptorTable,
@@ -278,49 +278,52 @@ fn run(context: &Context) -> Result<()> {
         "unexpected texture reflection {reflection:?}"
     );
 
-    let descriptor_buffer = DescriptorBuffer::new(context)?;
-    let (slots, layout) =
-        texture::layout(device, &descriptor_buffer, &context.limits, IMAGE_SLOTS)?;
+    let mut fixed = FixedTextureSet::new(
+        context,
+        &allocator,
+        SlotCounts::uniform(IMAGE_SLOTS),
+        context.features.pipeline_stages(),
+    )?;
+    let counts = fixed.counts();
     ensure!(
-        slots > IMAGE_SLOT,
-        "the device's texture budget of {slots} slots cannot hold slot {IMAGE_SLOT}"
+        counts.images > IMAGE_SLOT,
+        "the device's texture budget of {} image slots cannot hold slot {IMAGE_SLOT}",
+        counts.images
     );
-    let mut heap = Heap::new(&descriptor_buffer, &allocator, &layout, 1)?;
-    heap.write_sampled_image(
-        &descriptor_buffer,
-        0,
-        reflection.image_binding,
+    fixed.write_sampled_image(
+        device,
         IMAGE_SLOT,
         image.view,
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     )?;
     // One past the fixed set's image array is refused by name, before any
     // command records the bad slot.
-    let past = heap
+    let past = fixed
         .write_sampled_image(
-            &descriptor_buffer,
-            0,
-            reflection.image_binding,
-            slots,
+            device,
+            counts.images,
             image.view,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         )
         .unwrap_err()
         .to_string();
     ensure!(
-        past == format!("image slot {slots} is outside the {slots}-entry binding 0"),
+        past == format!(
+            "image slot {} is outside the {}-entry binding 0",
+            counts.images, counts.images
+        ),
         "unexpected one-past image slot error: {past}"
     );
 
     let pipeline = ComputePipeline::new(
         context,
-        Some(layout.layout),
+        Some(fixed.layout_handle()),
         &module.words,
         PUSH_BYTES,
         context.limits.max_push_constants_size,
         module.required_subgroup_size,
         module.lds_array_bytes,
-        true,
+        fixed.uses_descriptor_buffer(),
     )?;
 
     let mut push = [0u8; PUSH_BYTES as usize];
@@ -382,15 +385,7 @@ fn run(context: &Context) -> Result<()> {
     barriers.record(device, cmd);
 
     pipeline.bind_only(device, cmd, &push)?;
-    heap.bind(&descriptor_buffer, cmd);
-    heap.bind_set(
-        &descriptor_buffer,
-        cmd,
-        vk::PipelineBindPoint::COMPUTE,
-        pipeline.layout,
-        0,
-        0,
-    )?;
+    fixed.bind(device, cmd, vk::PipelineBindPoint::COMPUTE, pipeline.layout);
     unsafe { device.cmd_dispatch(cmd, 1, 1, 1) };
 
     barriers.transition_buffer(
@@ -488,13 +483,13 @@ fn run(context: &Context) -> Result<()> {
     );
 
     println!(
-        "device: {} | texload 4x4 RGBA8: {exact} channels exact (16 texels), {outside} out-of-bounds invocations zero (x -2..5, y -1..4) | image slot {IMAGE_SLOT} of {slots} | timeline value {value}",
+        "device: {} | texload 4x4 RGBA8: {exact} channels exact (16 texels), {outside} out-of-bounds invocations zero (x -2..5, y -1..4) | image slot {IMAGE_SLOT} of {} | timeline value {value}",
         context.name,
+        counts.images,
     );
 
     pipeline.destroy(device);
-    heap.destroy(&allocator);
-    layout.destroy(device);
+    fixed.destroy(device, &allocator);
     allocator.destroy_buffer(readback);
     allocator.destroy_buffer(clear);
     allocator.destroy_buffer(output);

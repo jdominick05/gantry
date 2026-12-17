@@ -56,6 +56,9 @@ pub struct Binding {
     /// texture set needs it because a shader indexes only the slots the
     /// runtime translated.
     pub partially_bound: bool,
+    /// `UPDATE_AFTER_BIND`: descriptors of this binding may be updated while
+    /// the set is bound or pending (RFC 0023's legacy fixed-set backend).
+    pub update_after_bind: bool,
 }
 
 impl Binding {
@@ -66,6 +69,7 @@ impl Binding {
             count: 1,
             stages: vk::ShaderStageFlags::COMPUTE,
             partially_bound: false,
+            update_after_bind: false,
         }
     }
 
@@ -83,6 +87,29 @@ impl Binding {
         self.partially_bound = true;
         self
     }
+
+    /// Mark this binding `UPDATE_AFTER_BIND` (requires the matching device
+    /// feature and a layout created with `UPDATE_AFTER_BIND_POOL`).
+    pub fn update_after_bind(mut self) -> Self {
+        self.update_after_bind = true;
+        self
+    }
+}
+
+fn layout_binding_flags(bindings: &[Binding]) -> Vec<vk::DescriptorBindingFlags> {
+    bindings
+        .iter()
+        .map(|binding| {
+            let mut flags = vk::DescriptorBindingFlags::empty();
+            if binding.partially_bound {
+                flags |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
+            }
+            if binding.update_after_bind {
+                flags |= vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+            }
+            flags
+        })
+        .collect()
 }
 
 /// A descriptor set layout plus the bindings that define it.
@@ -108,6 +135,17 @@ impl DescriptorLayout {
             device,
             bindings,
             vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT,
+        )
+    }
+
+    /// A legacy descriptor-set layout whose sets are allocated from an
+    /// update-after-bind pool (RFC 0023). Every variable binding must carry
+    /// `UPDATE_AFTER_BIND`; the caller checks the matching device features.
+    pub fn new_update_after_bind(device: &ash::Device, bindings: &[Binding]) -> Result<Self> {
+        Self::with_flags(
+            device,
+            bindings,
+            vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
         )
     }
 
@@ -145,28 +183,43 @@ impl DescriptorLayout {
                     .stage_flags(binding.stages)
             })
             .collect();
-        // `PARTIALLY_BOUND` is a per-binding flag, through the
-        // `VkDescriptorSetLayoutBindingFlagsCreateInfo` chain. The device must
-        // have `descriptorBindingPartiallyBound` enabled; the caller checks it.
-        let binding_flags: Vec<vk::DescriptorBindingFlags> = bindings
-            .iter()
-            .map(|binding| {
-                if binding.partially_bound {
-                    vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                } else {
-                    vk::DescriptorBindingFlags::empty()
-                }
-            })
-            .collect();
+        // `PARTIALLY_BOUND` / `UPDATE_AFTER_BIND` are per-binding flags,
+        // through the `VkDescriptorSetLayoutBindingFlagsCreateInfo` chain. The
+        // device must have the matching features enabled; the caller checks
+        // them.
+        let binding_flags: Vec<vk::DescriptorBindingFlags> = layout_binding_flags(bindings);
+        let any_binding_flags = binding_flags.iter().any(|flags| !flags.is_empty());
         let mut flags_info =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let mut info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(flags)
             .bindings(&native);
-        if bindings.iter().any(|binding| binding.partially_bound) {
+        if any_binding_flags {
             info = info.push_next(&mut flags_info);
         }
-        let layout = unsafe { device.create_descriptor_set_layout(&info, None)? };
+        // Do not preflight with vkGetDescriptorSetLayoutSupport: MoltenVK
+        // 1.4.2 reports supported = VK_FALSE when the total descriptor count
+        // equals maxPerSetDescriptors (1,212 on Apple M3 Ultra), even though
+        // vkCreateDescriptorSetLayout succeeds and the validation layer is
+        // clean (hardware threshold: 1,211 passes the query; direct create at
+        // 1,212 is clean). fit_counts_legacy keeps the layout within every
+        // reported limit, so VUID 09582's preflight condition does not apply;
+        // create directly and map a failure to the named error with the
+        // binding counts and VkResult.
+        let layout = if flags.contains(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL) {
+            unsafe { device.create_descriptor_set_layout(&info, None) }.map_err(|error| {
+                let counts: Vec<String> = bindings
+                    .iter()
+                    .map(|binding| format!("binding {}: {}", binding.binding, binding.count))
+                    .collect();
+                anyhow!(
+                    "update-after-bind descriptor set layout unsupported by the device ({}): {error}",
+                    counts.join(", ")
+                )
+            })?
+        } else {
+            unsafe { device.create_descriptor_set_layout(&info, None) }?
+        };
         Ok(Self {
             layout,
             bindings: bindings.to_vec(),
@@ -177,6 +230,11 @@ impl DescriptorLayout {
     pub(crate) fn uses_descriptor_buffer(&self) -> bool {
         self.flags
             .contains(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+    }
+
+    pub(crate) fn uses_update_after_bind_pool(&self) -> bool {
+        self.flags
+            .contains(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
     }
 
     pub fn bindings(&self) -> &[Binding] {
@@ -197,6 +255,39 @@ impl DescriptorPool {
     /// `max_sets` is how many sets of `layout` the pool must be able to hand
     /// out, and it sizes every descriptor count accordingly.
     pub fn new(device: &ash::Device, layout: &DescriptorLayout, max_sets: u32) -> Result<Self> {
+        Self::with_flags(
+            device,
+            layout,
+            max_sets,
+            vk::DescriptorPoolCreateFlags::empty(),
+        )
+    }
+
+    /// A pool for a layout created with `UPDATE_AFTER_BIND_POOL`: the
+    /// pool must carry `UPDATE_AFTER_BIND` (VUID 03044, RFC 0023).
+    pub fn new_update_after_bind(
+        device: &ash::Device,
+        layout: &DescriptorLayout,
+        max_sets: u32,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            layout.uses_update_after_bind_pool(),
+            "an update-after-bind pool needs an update-after-bind layout"
+        );
+        Self::with_flags(
+            device,
+            layout,
+            max_sets,
+            vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND,
+        )
+    }
+
+    fn with_flags(
+        device: &ash::Device,
+        layout: &DescriptorLayout,
+        max_sets: u32,
+        flags: vk::DescriptorPoolCreateFlags,
+    ) -> Result<Self> {
         anyhow::ensure!(max_sets > 0, "a descriptor pool needs at least one set");
         anyhow::ensure!(
             !layout.uses_descriptor_buffer(),
@@ -218,6 +309,7 @@ impl DescriptorPool {
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
+                    .flags(flags)
                     .max_sets(max_sets)
                     .pool_sizes(&sizes),
                 None,
@@ -226,11 +318,11 @@ impl DescriptorPool {
         Ok(Self { pool })
     }
 
-    pub fn allocate(
+    pub fn allocate_raw(
         &self,
         device: &ash::Device,
         layout: &DescriptorLayout,
-    ) -> Result<DescriptorSet> {
+    ) -> Result<vk::DescriptorSet> {
         anyhow::ensure!(
             !layout.uses_descriptor_buffer(),
             "descriptor-buffer layouts cannot be used with a descriptor pool"
@@ -243,10 +335,17 @@ impl DescriptorPool {
                     .set_layouts(&layouts),
             )?
         };
-        let set = sets
-            .first()
+        sets.first()
             .copied()
-            .ok_or_else(|| anyhow!("descriptor pool returned no set"))?;
+            .ok_or_else(|| anyhow!("descriptor pool returned no set"))
+    }
+
+    pub fn allocate(
+        &self,
+        device: &ash::Device,
+        layout: &DescriptorLayout,
+    ) -> Result<DescriptorSet> {
+        let set = self.allocate_raw(device, layout)?;
         Ok(DescriptorSet::new(set, layout.bindings()))
     }
 
@@ -642,5 +741,24 @@ mod tests {
         assert_eq!(set.unwritten(), Some(2));
         set.mark_written(2).unwrap();
         assert_eq!(set.unwritten(), None);
+    }
+
+    #[test]
+    fn binding_flags_carry_partially_bound_and_update_after_bind() {
+        let bindings = [
+            Binding::new(0, BindingKind::SampledImage).partially_bound(),
+            Binding::new(1, BindingKind::Sampler)
+                .partially_bound()
+                .update_after_bind(),
+            Binding::new(2, BindingKind::StorageImage),
+        ];
+        let flags = layout_binding_flags(&bindings);
+        assert_eq!(flags[0], vk::DescriptorBindingFlags::PARTIALLY_BOUND);
+        assert_eq!(
+            flags[1],
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+        );
+        assert!(flags[2].is_empty());
     }
 }
