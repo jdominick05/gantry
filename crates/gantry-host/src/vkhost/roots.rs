@@ -51,9 +51,6 @@ use super::commands::Registry;
 /// and a static sampler 0.
 pub(crate) const D3D12_ROOT_DWORDS: u64 = 64;
 
-/// The V# base is canonical 48-bit (RFC 0004); a root descriptor outside it is
-/// refused, never masked.
-
 /// The type of one push-block member (RFC 0008 section 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Member {
