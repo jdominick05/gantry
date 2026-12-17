@@ -89,6 +89,7 @@ flowchart LR
     anyhow["anyhow 1"]
     naga["naga 30"]
     winsys["windows-sys 0.61"]
+    frameworks["macOS system frameworks"]
     thiserror["thiserror 2"]
 
     host --> api
@@ -97,6 +98,7 @@ flowchart LR
     host --> anyhow
     host -. "feature wgsl" .-> naga
     host -. "cfg(windows)" .-> winsys
+    host -. "cfg(target_os = \"macos\")" .-> frameworks
     shader --> thiserror
 ```
 
@@ -104,15 +106,21 @@ flowchart LR
 |---|---|---|---|
 | `gantry-host-api` | 2024 | nothing but `std` | the `HostGpu` trait, ids, descriptions, `GpuError`, `MockHost`, the conformance suite, the trace recorder and player |
 | `gfx10-spv` | 2024 | `thiserror` | `gfx10` (decoder), `ir` (SSA), `io` (the I/O model), `spirv` (the emitters), and `cfg` (crate-private control-flow planning) |
-| `gantry-host` | 2021 | both crates above, `ash`, `anyhow`; `naga` behind `wgsl`; `windows-sys` on Windows | the concrete Vulkan layer, `vkhost::VkHost`, and the demo binaries |
+| `gantry-host` | 2021 | both crates above, `ash`, `anyhow`; `naga` behind `wgsl`; `windows-sys` on Windows; macOS system frameworks (AppKit, Metal, QuartzCore, Foundation, CoreGraphics, objc) on macOS | the concrete Vulkan layer, `vkhost::VkHost`, and the demo binaries |
 
 The manifests are `Cargo.toml` and `crates/*/Cargo.toml`. Rules the manifests
 and the crate docs enforce:
 
 - **The API crate depends on nothing.** It names no Vulkan, D3D12 or window
-  type; `SurfaceTarget::Win32` carries two `usize` values. That is what lets a
-  D3D12 host and a Vulkan host implement it without importing each other
-  (`gantry-host-api/src/lib.rs`).
+  type; `SurfaceTarget::Win32` carries two `usize` values and
+  `SurfaceTarget::MetalLayer` carries one (`CAMetalLayer` pointer bits). That
+  is what lets a D3D12 host and a Vulkan host implement it without importing
+  each other (`gantry-host-api/src/lib.rs`).
+- **The macOS window layer adds no Cargo dependency.** `macos.rs` and its
+  private `macos/objc.rs` are `cfg(target_os = "macos")`; they link the system
+  frameworks through item-level `#[link]` attributes and the Objective-C
+  runtime (no `build.rs`, no `objc2` crate). Windows and Linux builds compile no
+  Apple code; `display.rs` is platform-neutral (RFC 0022 section 3).
 - **The shader crate knows no host.** It has no dependency on either other
   crate and returns `ShaderError`, never `anyhow`.
 - **The host uses the shader crate for one type and for its tests.** The only
@@ -652,12 +660,14 @@ are constants on `TextureReflection`.
 - Known MoltenVK 1.4.2 residual gaps outside the fallback binding (RFC 0023
   section 15): cube `image_gather4` returns 0 (`texsample --vkhost`, after cube
   sampling), storage-image `image_atomic_add` old-value semantics differ
-  (`texstore`), `VK_EXT_mesh_shader` is absent (`visual_suite --all` mesh
-  scene), and the descriptor-buffer-only `edge` case remains DB-only. Hardware
-  validation with headroom passes `texload`, `formats --vkhost`, `gfxstage`,
-  `raymarch`, `mubuf --tbuffer --vkhost` (39/39 formats), and
-  `texsample --vkhost --heap/--static` with 0 validation errors; those
-  failures are not hidden or weakened.
+  (`texstore`), `texsample --vkhost --heap --scrub` gets #17's named
+  `unsupported: sampler lod bias` refusal because the portability subset gate
+  reports `samplerMipLodBias = false` (not a fallback bug), `VK_EXT_mesh_shader`
+  is absent (`visual_suite --all` mesh scene), and the descriptor-buffer-only
+  `edge` case remains DB-only. Hardware validation with headroom passes
+  `texload`, `formats --vkhost`, `gfxstage`, `raymarch`, `mubuf --tbuffer
+  --vkhost` (39/39 formats), and `texsample --vkhost --heap/--static` with 0
+  validation errors; those failures are not hidden or weakened.
 - (RFC 0013 VH2) **Scrub on release.** A heap root reads the whole heap, so no
   bound range can be checked: instead the set indexes every heap record that
   holds a T# (`vkhost/scrub.rs`, written by `write_descriptors` and
@@ -945,6 +955,28 @@ sequenceDiagram
   no fence. A resize builds the new chain over the old one, bumps the generation
   and releases the old image ids, so stale ids answer `InvalidHandle`. A resize
   to zero only marks the swapchain minimised.
+- **Surface targets are platform-gated** (RFC 0022). `SurfaceTarget::Win32`
+  creates its surface with `VK_KHR_win32_surface` on Windows; a Win32 window is
+  alive while `IsWindow` says so. `SurfaceTarget::MetalLayer` creates its
+  surface with `VK_EXT_metal_surface` (`vkCreateMetalSurfaceEXT`) on macOS; a
+  layer is alive while its pointer bits are non-zero (a null layer answers
+  `SurfaceLost`, a freed pointer is undefined). A target of another platform
+  answers `Unsupported("surface target")`, on create and in `resize_now`.
+- **One live swapchain per window or layer.** Each swapchain creates its own
+  `VkSurfaceKHR` over the caller's target, as on Win32. MoltenVK retains the
+  `CAMetalLayer` for the life of the surface and tracks one active swapchain
+  per surface; the caller drops `VkHost`/`Context` (swapchains, surfaces,
+  device, instance) before the `gantry_host::macos::Window` that owns the layer.
+  `Context.surface` and per-swapchain surfaces are destroyed device-first.
+- **macOS drawable sizes are backing pixels.** `macos::Window::pixel_size`
+  syncs the layer's `frame`, `contentsScale` and `drawableSize` from the view
+  bounds and `backingScaleFactor` on every query and returns `(0, 0)` while
+  minimised or hidden. The macOS demos use the platform-neutral
+  `display::{backing_pixels, points_for_pixels, frame_action}` rules:
+  `Suspend` on zero pixels, `Resize` on an empty or mismatched swapchain, and
+  otherwise `Draw`. A zero/minimised drawable never reaches
+  `vkAcquireNextImageKHR`; an explicit `resize_swapchain(0, 0)` still marks the
+  chain minimised and answers `OutOfDate` on acquire/present.
 - A host whose context was opened without a window has no presentation
   extensions and answers `Unsupported("swapchain")`.
 
@@ -1122,6 +1154,12 @@ previous submission, where `VkHost`'s `begin_command_list` never does. A
 `HostGpu` caller uses the `VkHost` path; `Frames` remains for the demos written
 before it.
 
+Plain `present` uses this raw `ash` loop only on Windows. On macOS both plain
+`present` and `present --vkhost` present through `VkHost`'s swapchain over a
+`CAMetalLayer` (RFC 0022), using `display::frame_action` for suspend/resize and
+a FIFO fallback when a requested present mode (for example Mailbox) is refused
+by name.
+
 ## 8. Verification
 
 No single oracle can prove a translated shader correct, so each layer has the
@@ -1149,6 +1187,12 @@ Two rules follow from the table and are enforced by review:
 `crates/gantry-host/tests/conformance.rs` needs a device, so a plain
 `cargo test` prints `SKIPPED:` and returns. With
 `GANTRY_VKHOST_CONFORMANCE=1` a missing device is a hard failure.
+
+On macOS, plain `present` also runs through `VkHost` (RFC 0022), so the
+windowed demos exercise the `VkHost` swapchain path in both `present` modes;
+`raymarch --window` shares its render loop through a small `WindowOps` trait
+between the Win32 and `CAMetalLayer` windows. `present --vkhost` adapts its
+readback buffer to the larger of the initial and resized pixel extents.
 
 The file defines 25 `#[test]` functions:
 
@@ -1201,6 +1245,7 @@ and `windows-latest`):
 | [0018](rfc/0018-api-stabilization-and-crates-io.md) | `0.1` -> `0.2` public API stabilization & `crates.io` publishing (proposed) | workspace |
 | [0019](rfc/0019-cross-platform-surfaces-and-targets.md) | cross-platform surfaces & portable host targets (proposed) | `gantry-host-api`, `gantry-host` |
 | [0020](rfc/0020-open-shader-conformance-suite.md) | open clean-room shader conformance & differential suite (proposed) | `gfx10-spv`, `gantry-host` |
+| [0022](rfc/0022-macos-presentation.md) | macOS presentation: `SurfaceTarget::MetalLayer`, raw Objective-C `CAMetalLayer` window, `VK_EXT_metal_surface`, Retina/resize/suspend rules, macOS `present`/`raymarch --window` paths (implemented for issue #14, slices A+B) | `gantry-host-api/src/swapchain.rs`; `gantry-host/src/{display.rs,macos.rs,macos/objc.rs,context.rs,vkhost/present.rs}`; `gantry-host/src/bin/{present,raymarch}.rs` |
 | [0023](rfc/0023-texture-binding-fallback.md) | RFC 0005 fixed set 0 without `VK_EXT_descriptor_buffer`: legacy update-after-bind descriptor-set fallback selected after the descriptor-buffer path, with update-after-bind limit fitting and probe/VkHost path diagnostics | `context.rs`, `texture.rs`, `pipeline.rs`, `descriptors.rs`, `vkhost/pipelines.rs`, `vkhost/mod.rs`, `probe.rs`, `bin/{texload,texsample}.rs` |
 
 Some RFC prose describes components that are not part of this repository: the
