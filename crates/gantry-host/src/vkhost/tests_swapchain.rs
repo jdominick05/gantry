@@ -78,6 +78,56 @@ const ALL_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
         | vk::FormatFeatureFlags::TRANSFER_DST.as_raw(),
 );
 
+/// The formats MoltenVK 1.4.x offers for a `CAMetalLayer` surface, each in
+/// the sRGB colour space.
+fn moltenvk_formats() -> Vec<vk::SurfaceFormatKHR> {
+    use vk::Format as V;
+    [
+        V::B8G8R8A8_UNORM,
+        V::B8G8R8A8_SRGB,
+        V::R16G16B16A16_SFLOAT,
+        V::A2B10G10R10_UNORM_PACK32,
+    ]
+    .into_iter()
+    .map(surface_format)
+    .collect()
+}
+
+/// MoltenVK advertises FIFO always and IMMEDIATE where Metal supports it; it
+/// has no MAILBOX mode.
+const MOLTENVK_MODES: [vk::PresentModeKHR; 2] =
+    [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE];
+
+/// A `CAMetalLayer` surface's capabilities: the natural drawable extent,
+/// Metal's image-count bounds (2..=3), a 1..=16384 extent clamp and the
+/// composite/usage flags MoltenVK reports.
+fn moltenvk_caps(extent: vk::Extent2D) -> vk::SurfaceCapabilitiesKHR {
+    vk::SurfaceCapabilitiesKHR {
+        min_image_count: 2,
+        max_image_count: 3,
+        current_extent: extent,
+        min_image_extent: vk::Extent2D {
+            width: 1,
+            height: 1,
+        },
+        max_image_extent: vk::Extent2D {
+            width: 16384,
+            height: 16384,
+        },
+        max_image_array_layers: 1,
+        supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
+        current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
+        supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE
+            | vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED
+            | vk::CompositeAlphaFlagsKHR::INHERIT,
+        supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::SAMPLED,
+    }
+}
+
 #[test]
 fn descriptions_are_refused_in_the_mocks_order_and_words() {
     let good = desc(320, 200, Format::B8G8R8A8Unorm);
@@ -1084,4 +1134,200 @@ fn present_semaphores_are_replaced_only_when_spent() {
     assert_eq!(rendered.replace(vec![30, 31, 32]), [20]);
     assert_eq!(rendered.drain(), [30, 31, 32]);
     assert_eq!(rendered.ready(0, in_service), Err(GpuError::OutOfRange));
+}
+
+#[test]
+fn moltenvk_surface_plans_a_backing_pixel_swapchain() {
+    let formats = moltenvk_formats();
+    let extent = vk::Extent2D {
+        width: 640,
+        height: 360,
+    };
+    let caps = moltenvk_caps(extent);
+    let surface = Surface {
+        caps,
+        formats: &formats,
+        modes: &MOLTENVK_MODES,
+    };
+    let features = |_| ALL_FEATURES;
+    let desc = SwapchainDesc::new(
+        SurfaceTarget::metal_layer(0x1000),
+        640,
+        360,
+        Format::B8G8R8A8Unorm,
+    );
+    let planned = plan(&desc, 640, 360, &surface, features).unwrap();
+    // The requested B8G8R8A8Unorm is offered directly, in the sRGB space.
+    assert_eq!(planned.format, Format::B8G8R8A8Unorm);
+    assert_eq!(
+        planned.surface_format,
+        vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_UNORM,
+            color_space: SRGB,
+        }
+    );
+    // Swapchain extents are backing pixels: equal to the requested drawable.
+    assert_eq!(planned.extent, extent);
+    assert_eq!(planned.min_images, 2);
+    assert_eq!(planned.present_mode, vk::PresentModeKHR::FIFO);
+    assert_eq!(planned.alpha, vk::CompositeAlphaFlagsKHR::OPAQUE);
+    assert_eq!(planned.transform, caps.current_transform);
+    let (usage, texture_usage) = choose_usage(caps.supported_usage_flags, ALL_FEATURES).unwrap();
+    assert_eq!(
+        usage,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+    );
+    assert_eq!(planned.usage, usage);
+    assert_eq!(
+        texture_usage,
+        TextureUsage {
+            render_target: true,
+            copy_source: true,
+            copy_dest: true,
+            ..TextureUsage::NONE
+        }
+    );
+    let info = created_info(&planned, 2);
+    assert_eq!(
+        info,
+        SwapchainInfo {
+            width: 640,
+            height: 360,
+            format: Format::B8G8R8A8Unorm,
+            image_count: 2,
+            generation: 0,
+        }
+    );
+    // MoltenVK bounds the image count at 3.
+    assert_eq!(choose_image_count(3, &caps), Ok(3));
+    assert_eq!(
+        choose_image_count(4, &caps),
+        unsupported("swapchain image count")
+    );
+}
+
+#[test]
+fn moltenvk_surface_falls_back_channel_order_and_refuses_mailbox() {
+    let formats = moltenvk_formats();
+    let caps = moltenvk_caps(vk::Extent2D {
+        width: 320,
+        height: 200,
+    });
+    let surface = Surface {
+        caps,
+        formats: &formats,
+        modes: &MOLTENVK_MODES,
+    };
+    let features = |_| ALL_FEATURES;
+    let target = SurfaceTarget::metal_layer(0x1000);
+    // Requesting R8G8B8A8Unorm plans the offered BGRA8Unorm instead.
+    let rgba = SwapchainDesc::new(target, 320, 200, Format::R8G8B8A8Unorm);
+    let planned = plan(&rgba, 320, 200, &surface, features).unwrap();
+    assert_eq!(planned.format, Format::B8G8R8A8Unorm);
+    assert_eq!(planned.surface_format.format, vk::Format::B8G8R8A8_UNORM);
+    // Mailbox is refused by name: MoltenVK does not offer it.
+    let mailbox = rgba.with_present_mode(PresentMode::Mailbox);
+    assert_eq!(
+        plan(&mailbox, 320, 200, &surface, features).map(|_| ()),
+        unsupported("present mode")
+    );
+    // FIFO and Immediate are both accepted when the surface offers them.
+    let fifo = plan(
+        &rgba.with_present_mode(PresentMode::Fifo),
+        320,
+        200,
+        &surface,
+        features,
+    )
+    .unwrap();
+    assert_eq!(fifo.present_mode, vk::PresentModeKHR::FIFO);
+    let immediate = plan(
+        &rgba.with_present_mode(PresentMode::Immediate),
+        320,
+        200,
+        &surface,
+        features,
+    )
+    .unwrap();
+    assert_eq!(immediate.present_mode, vk::PresentModeKHR::IMMEDIATE);
+    // Immediate is refused by name where only FIFO exists.
+    let only_fifo = Surface {
+        caps,
+        formats: &formats,
+        modes: &[vk::PresentModeKHR::FIFO],
+    };
+    assert_eq!(
+        plan(
+            &rgba.with_present_mode(PresentMode::Immediate),
+            320,
+            200,
+            &only_fifo,
+            features
+        )
+        .map(|_| ()),
+        unsupported("present mode")
+    );
+}
+
+#[test]
+fn moltenvk_extent_clamps_to_the_surface_and_zero_area_is_out_of_date() {
+    let extent = |width, height| vk::Extent2D { width, height };
+    let caps = moltenvk_caps(extent(640, 360));
+    // The requested backing pixels win while they are inside 1..=16384.
+    assert_eq!(choose_extent(640, 360, &caps), Ok(extent(640, 360)));
+    assert_eq!(choose_extent(1, 1, &caps), Ok(extent(1, 1)));
+    assert_eq!(choose_extent(20000, 1, &caps), Ok(extent(16384, 1)));
+    assert_eq!(choose_extent(1, 20000, &caps), Ok(extent(1, 16384)));
+    // A soft-zero request clamps up to the 1x1 minimum rather than failing.
+    assert_eq!(choose_extent(0, 0, &caps), Ok(extent(1, 1)));
+    // A surface with no drawable area (a minimised layer) is out of date.
+    let zero = vk::SurfaceCapabilitiesKHR {
+        current_extent: extent(0, 0),
+        max_image_extent: extent(0, 0),
+        ..caps
+    };
+    assert_eq!(choose_extent(640, 360, &zero), Err(GpuError::OutOfDate));
+    let formats = moltenvk_formats();
+    let surface = Surface {
+        caps: zero,
+        formats: &formats,
+        modes: &MOLTENVK_MODES,
+    };
+    let desc = SwapchainDesc::new(
+        SurfaceTarget::metal_layer(0x1000),
+        640,
+        360,
+        Format::B8G8R8A8Unorm,
+    );
+    assert_eq!(
+        plan(&desc, 640, 360, &surface, |_| ALL_FEATURES).map(|_| ()),
+        Err(GpuError::OutOfDate)
+    );
+}
+
+#[test]
+fn metal_layer_targets_pass_the_neutral_swapchain_rules() {
+    let desc = SwapchainDesc::new(
+        SurfaceTarget::metal_layer(0x1000),
+        320,
+        200,
+        Format::B8G8R8A8Unorm,
+    );
+    assert_eq!(check_swapchain_desc(&desc), Ok(()));
+    let mock = MockHost::new();
+    let swapchain = mock.create_swapchain(&desc).unwrap();
+    let info = mock.swapchain_info(swapchain).unwrap();
+    assert_eq!(
+        info,
+        SwapchainInfo {
+            width: 320,
+            height: 200,
+            format: Format::B8G8R8A8Unorm,
+            image_count: 2,
+            generation: 0,
+        }
+    );
+    mock.destroy_swapchain(swapchain);
 }

@@ -22,7 +22,7 @@
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
 
-use crate::context::Context;
+use crate::context::{Context, Features, PortabilitySubset, UpdateAfterBindLimits};
 use crate::descriptors::{DescriptorBuffer, DescriptorSizes};
 use crate::pipeline::{Binding, BindingKind, DescriptorLayout};
 use gfx10_spv::spirv::TextureReflection;
@@ -457,12 +457,11 @@ impl TranslatedSamplerDescriptor {
     /// `vkDestroySampler` after the GPU is done with every descriptor that
     /// references it.
     pub fn create_sampler(&self, context: &Context) -> Result<vk::Sampler> {
-        ensure!(
-            self.state.mip_lod_bias.abs() <= context.limits.max_sampler_lod_bias,
-            "sampler LOD bias {} exceeds the device limit {}",
+        check_sampler_lod_bias(
             self.state.mip_lod_bias,
-            context.limits.max_sampler_lod_bias
-        );
+            context.limits.max_sampler_lod_bias,
+            &context.features.portability_subset,
+        )?;
         let mut reduction =
             vk::SamplerReductionModeCreateInfo::default().reduction_mode(self.state.reduction_mode);
         let mut info = self.create_info();
@@ -484,6 +483,25 @@ impl TranslatedSamplerDescriptor {
         ensure!(words[0] != NULL_SLOT, "null sampler descriptor");
         Ok(words[0])
     }
+}
+
+/// The legacy S# path's sampler LOD bias row. A device with
+/// `VK_KHR_portability_subset` enabled and `samplerMipLodBias` unsupported
+/// accepts only zero, even if its raw `maxSamplerLodBias` is non-zero; both
+/// the raw limit and the portability bit must allow a non-zero bias.
+fn check_sampler_lod_bias(
+    bias: f32,
+    max_lod_bias: f32,
+    portability: &PortabilitySubset,
+) -> Result<()> {
+    let effective = portability.effective_max_sampler_lod_bias(max_lod_bias);
+    ensure!(
+        bias.abs() <= effective,
+        "sampler lod bias {} exceeds effective maxSamplerLodBias {}",
+        bias,
+        effective
+    );
+    Ok(())
 }
 
 /// `XY_MAG_FILTER`/`XY_MIN_FILTER`: 0 point, 1 bilinear.
@@ -511,40 +529,170 @@ fn texture_type_name(ty: u32) -> &'static str {
     }
 }
 
-/// Refuse a device that lacks one of RFC 0005 section 4.5's seven features.
+/// The selected backend for RFC 0005's fixed texture set (RFC 0023).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureBindingPath {
+    /// `VK_EXT_descriptor_buffer` heap + descriptor-buffer set layout.
+    DescriptorBuffer,
+    /// Ordinary descriptor set from an update-after-bind pool, with
+    /// `PARTIALLY_BOUND | UPDATE_AFTER_BIND` runtime-array bindings.
+    LegacyUpdateAfterBind,
+}
+
+/// Device capabilities that decide the fixed texture set's backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureBindingCaps {
+    pub descriptor_buffer: bool,
+    pub descriptor_indexing: bool,
+    pub runtime_descriptor_array: bool,
+    pub descriptor_binding_partially_bound: bool,
+    pub shader_sampled_image_array_non_uniform_indexing: bool,
+    pub shader_storage_image_array_non_uniform_indexing: bool,
+    pub shader_storage_image_write_without_format: bool,
+    pub descriptor_binding_sampled_image_update_after_bind: bool,
+    pub descriptor_binding_storage_image_update_after_bind: bool,
+}
+
+impl TextureBindingCaps {
+    pub fn from_features(features: &Features) -> Self {
+        Self {
+            descriptor_buffer: features.descriptor_buffer,
+            descriptor_indexing: features.descriptor_indexing,
+            runtime_descriptor_array: features.runtime_descriptor_array,
+            descriptor_binding_partially_bound: features.descriptor_binding_partially_bound,
+            shader_sampled_image_array_non_uniform_indexing: features
+                .shader_sampled_image_array_non_uniform_indexing,
+            shader_storage_image_array_non_uniform_indexing: features
+                .shader_storage_image_array_non_uniform_indexing,
+            shader_storage_image_write_without_format: features
+                .shader_storage_image_write_without_format,
+            descriptor_binding_sampled_image_update_after_bind: features
+                .descriptor_binding_sampled_image_update_after_bind,
+            descriptor_binding_storage_image_update_after_bind: features
+                .descriptor_binding_storage_image_update_after_bind,
+        }
+    }
+}
+
+/// Choose RFC 0005's fixed-set backend from advertised capabilities and
+/// update-after-bind limits (RFC 0023).
 ///
-/// The caller must check this before creating the fixed layout or a texture
-/// module; there is no fallback path in S5e.
-pub fn check_features(context: &Context) -> Result<()> {
-    let features = context.features;
+/// Descriptor buffers are preferred whenever enabled, preserving the existing
+/// Windows/Linux path. Otherwise the legacy update-after-bind path is chosen
+/// only when every required feature and a usable fit (at least two slots per
+/// array: the sentinel plus one usable slot) are present. The error string
+/// names each missing feature or limiting field; nothing is approximated.
+pub fn select_binding(
+    caps: &TextureBindingCaps,
+    limits: &vk::PhysicalDeviceLimits,
+    uab: &UpdateAfterBindLimits,
+    wanted: SlotCounts,
+) -> std::result::Result<(TextureBindingPath, SlotCounts), String> {
+    let mut missing = Vec::new();
     for (present, name) in [
-        (features.descriptor_buffer, "VK_EXT_descriptor_buffer"),
-        (features.descriptor_indexing, "descriptorIndexing"),
-        (features.runtime_descriptor_array, "runtimeDescriptorArray"),
+        (caps.descriptor_indexing, "descriptorIndexing"),
+        (caps.runtime_descriptor_array, "runtimeDescriptorArray"),
         (
-            features.descriptor_binding_partially_bound,
+            caps.descriptor_binding_partially_bound,
             "descriptorBindingPartiallyBound",
         ),
         (
-            features.shader_sampled_image_array_non_uniform_indexing,
+            caps.shader_sampled_image_array_non_uniform_indexing,
             "shaderSampledImageArrayNonUniformIndexing",
         ),
         (
-            features.shader_storage_image_array_non_uniform_indexing,
+            caps.shader_storage_image_array_non_uniform_indexing,
             "shaderStorageImageArrayNonUniformIndexing",
         ),
         (
-            features.shader_storage_image_write_without_format,
+            caps.shader_storage_image_write_without_format,
             "shaderStorageImageWriteWithoutFormat",
         ),
     ] {
-        ensure!(
-            present,
-            "texture binding needs {name}, which {} does not offer",
-            context.name
-        );
+        if !present {
+            missing.push(name);
+        }
     }
-    Ok(())
+    if caps.descriptor_buffer {
+        if missing.is_empty() {
+            return Ok((TextureBindingPath::DescriptorBuffer, wanted));
+        }
+        return Err(format!(
+            "needs {}, which the device does not offer",
+            missing.join(", ")
+        ));
+    }
+    for (present, name) in [
+        (
+            caps.descriptor_binding_sampled_image_update_after_bind,
+            "descriptorBindingSampledImageUpdateAfterBind",
+        ),
+        (
+            caps.descriptor_binding_storage_image_update_after_bind,
+            "descriptorBindingStorageImageUpdateAfterBind",
+        ),
+    ] {
+        if !present {
+            missing.push(name);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "needs {} (VK_EXT_descriptor_buffer is not enabled), which the device does not offer",
+            missing.join(", ")
+        ));
+    }
+    let fit = fit_counts_legacy(limits, uab, wanted);
+    if fit.images < 2 || fit.samplers < 2 || fit.storage_images < 2 {
+        return Err(format!(
+            "needs at least two slots per array under update-after-bind limits \
+             (requested {} images / {} samplers / {} storage images, fitted {} / {} / {}; \
+             maxPerStageDescriptorUpdateAfterBindSampledImages={}, \
+             maxPerStageDescriptorUpdateAfterBindSamplers={}, \
+             maxPerStageDescriptorUpdateAfterBindStorageImages={}, \
+             maxDescriptorSetUpdateAfterBindSampledImages={}, \
+             maxDescriptorSetUpdateAfterBindSamplers={}, \
+             maxDescriptorSetUpdateAfterBindStorageImages={}, \
+             maxSamplerAllocationCount={}, maxPerStageUpdateAfterBindResources={}, \
+             maxUpdateAfterBindDescriptorsInAllPools={}, maxPerSetDescriptors={})",
+            wanted.images,
+            wanted.samplers,
+            wanted.storage_images,
+            fit.images,
+            fit.samplers,
+            fit.storage_images,
+            uab.max_per_stage_descriptor_sampled_images,
+            uab.max_per_stage_descriptor_samplers,
+            uab.max_per_stage_descriptor_storage_images,
+            uab.max_descriptor_set_sampled_images,
+            uab.max_descriptor_set_samplers,
+            uab.max_descriptor_set_storage_images,
+            limits.max_sampler_allocation_count,
+            uab.max_per_stage_resources,
+            uab.max_descriptors_in_all_pools,
+            uab.max_per_set_descriptors,
+        ));
+    }
+    Ok((TextureBindingPath::LegacyUpdateAfterBind, fit))
+}
+
+/// Refuse a device that offers neither the descriptor-buffer path nor the
+/// legacy update-after-bind path with usable limits.
+///
+/// The descriptor-buffer path keeps RFC 0005's seven features and is
+/// preferred whenever enabled; the legacy path requires the indexing features
+/// plus the two update-after-bind features and a fit of at least two slots per
+/// array (RFC 0023).
+pub fn check_features(context: &Context) -> Result<()> {
+    let caps = TextureBindingCaps::from_features(&context.features);
+    select_binding(
+        &caps,
+        &context.limits,
+        &context.update_after_bind,
+        SlotCounts::BINDLESS,
+    )
+    .map(|_| ())
+    .map_err(|why| anyhow!("texture binding on {}: {why}", context.name))
 }
 
 /// How many slots each array of the fixed set holds (RFC 0013 section 8.3).
@@ -723,21 +871,149 @@ pub fn fit_counts(
     // VUID-VkPipelineLayoutCreateInfo-pSetLayouts-00293: the sum of sampled
     // and storage images in one stage must fit `maxPerStageResources` when the
     // limit is reported (> 0). Scale proportionally so both keep >= 1 slot.
-    let cap = u64::from(limits.max_per_stage_resources);
-    let total = u64::from(images) + u64::from(storage_images);
-    if cap > 0 && total > cap {
-        if cap >= 2 && images > 0 && storage_images > 0 {
-            images = ((u64::from(images) * cap) / total).clamp(1, cap - 1) as u32;
-            storage_images = (cap - u64::from(images)).min(u64::from(storage_images)) as u32;
-        } else {
-            images = u64::from(images).min(cap) as u32;
-            storage_images = (cap - u64::from(images)).min(u64::from(storage_images)) as u32;
-        }
-    }
+    cap_images_and_storage(
+        &mut images,
+        &mut storage_images,
+        limits.max_per_stage_resources,
+    );
     SlotCounts {
         images,
         samplers,
         storage_images,
+    }
+}
+
+/// Cap `images + storage_images` to `cap` when it is reported (`> 0`), scaling
+/// proportionally and keeping both nonzero when `cap >= 2`.
+fn cap_images_and_storage(images: &mut u32, storage_images: &mut u32, cap: u32) {
+    let cap = u64::from(cap);
+    let total = u64::from(*images) + u64::from(*storage_images);
+    if cap == 0 || total <= cap {
+        return;
+    }
+    if cap >= 2 && *images > 0 && *storage_images > 0 {
+        *images = ((u64::from(*images) * cap) / total).clamp(1, cap - 1) as u32;
+        *storage_images = (cap - u64::from(*images)).min(u64::from(*storage_images)) as u32;
+    } else {
+        *images = u64::from(*images).min(cap) as u32;
+        *storage_images = (cap - u64::from(*images)).min(u64::from(*storage_images)) as u32;
+    }
+}
+
+/// Fit `wanted` against the update-after-bind limits of RFC 0023's legacy
+/// fixed-set layout. Each array is bounded by its per-stage and per-set
+/// update-after-bind limits (and samplers by `maxSamplerAllocationCount`);
+/// `images + storage_images` is capped by `maxPerStageUpdateAfterBindResources`;
+/// and the total is capped by
+/// `min(maxPerSetDescriptors, maxUpdateAfterBindDescriptorsInAllPools)`.
+/// `maxPerSetDescriptors` is the Maintenance3 per-set total descriptor limit
+/// (1,212 on MoltenVK 1.4.2, which is below the requested slot total);
+/// `maxUpdateAfterBindDescriptorsInAllPools` bounds the update-after-bind pool.
+///
+/// Proportional scaling keeps at least two slots per array whenever the total
+/// cap is at least six and each per-array count is at least two; otherwise a
+/// smaller floor is used so selection refuses arrays that cannot hold a
+/// sentinel plus one usable slot. Counts never rise, the result never sums
+/// above the cap, and a zero limit leaves zero counts so selection refuses by
+/// name.
+pub fn fit_counts_legacy(
+    limits: &vk::PhysicalDeviceLimits,
+    uab: &UpdateAfterBindLimits,
+    wanted: SlotCounts,
+) -> SlotCounts {
+    let zero = SlotCounts {
+        images: 0,
+        samplers: 0,
+        storage_images: 0,
+    };
+    let clamp = |wanted: u32, caps: &[u32]| -> u32 {
+        caps.iter().fold(wanted, |count, &cap| count.min(cap))
+    };
+    let mut images = clamp(
+        wanted.images,
+        &[
+            uab.max_per_stage_descriptor_sampled_images,
+            uab.max_descriptor_set_sampled_images,
+        ],
+    );
+    let samplers = clamp(
+        wanted.samplers,
+        &[
+            uab.max_per_stage_descriptor_samplers,
+            uab.max_descriptor_set_samplers,
+            limits.max_sampler_allocation_count,
+        ],
+    );
+    let mut storage_images = clamp(
+        wanted.storage_images,
+        &[
+            uab.max_per_stage_descriptor_storage_images,
+            uab.max_descriptor_set_storage_images,
+        ],
+    );
+    cap_images_and_storage(
+        &mut images,
+        &mut storage_images,
+        uab.max_per_stage_resources,
+    );
+    let total_cap = u64::from(
+        uab.max_per_set_descriptors
+            .min(uab.max_descriptors_in_all_pools),
+    );
+    let total = u64::from(images) + u64::from(samplers) + u64::from(storage_images);
+    if total == 0 {
+        return zero;
+    }
+    if total_cap == 0 {
+        return zero;
+    }
+    if total <= total_cap {
+        return SlotCounts {
+            images,
+            samplers,
+            storage_images,
+        };
+    }
+    let counts = [images, samplers, storage_images];
+    if counts.contains(&0) || total_cap < 3 {
+        return zero;
+    }
+    // Keep a sentinel + one usable slot for every array when the total cap
+    // can hold six descriptors and every array's own counts allow it.
+    let floor = if total_cap >= 6 && counts.iter().all(|&count| count >= 2) {
+        2u64
+    } else {
+        1u64
+    };
+    if 3 * floor > total_cap {
+        return zero;
+    }
+    let total_extra = total - 3 * floor;
+    let extra_budget = total_cap - 3 * floor;
+    let mut scaled = [0u64; 3];
+    let mut remainders = [0u64; 3];
+    for index in 0..3 {
+        let extra = u64::from(counts[index]) - floor;
+        let product = extra * extra_budget;
+        scaled[index] = floor + product / total_extra;
+        remainders[index] = product % total_extra;
+    }
+    let mut used: u64 = scaled.iter().sum();
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&a, &b| remainders[b].cmp(&remainders[a]).then(a.cmp(&b)));
+    for index in order {
+        if used >= total_cap {
+            break;
+        }
+        if scaled[index] < u64::from(counts[index]) {
+            scaled[index] += 1;
+            used += 1;
+        }
+    }
+    SlotCounts {
+        images: scaled[0] as u32,
+        samplers: scaled[1] as u32,
+        storage_images: scaled[2] as u32,
     }
 }
 
@@ -918,6 +1194,46 @@ pub const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
         | vk::ShaderStageFlags::FRAGMENT.as_raw()
         | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
+
+/// The three bindings of the fixed set for the legacy update-after-bind
+/// backend: runtime-array counts are the fitted slot counts, and all three
+/// carry `PARTIALLY_BOUND | UPDATE_AFTER_BIND` (RFC 0023).
+pub fn legacy_bindings(stages: vk::ShaderStageFlags, counts: SlotCounts) -> [Binding; 3] {
+    [
+        Binding::new(TextureReflection::IMAGE_BINDING, BindingKind::SampledImage)
+            .count(counts.images)
+            .stages(stages)
+            .partially_bound()
+            .update_after_bind(),
+        Binding::new(TextureReflection::SAMPLER_BINDING, BindingKind::Sampler)
+            .count(counts.samplers)
+            .stages(stages)
+            .partially_bound()
+            .update_after_bind(),
+        Binding::new(
+            TextureReflection::STORAGE_IMAGE_BINDING,
+            BindingKind::StorageImage,
+        )
+        .count(counts.storage_images)
+        .stages(stages)
+        .partially_bound()
+        .update_after_bind(),
+    ]
+}
+
+/// The fixed layout for the legacy update-after-bind backend (RFC 0023).
+pub fn fixed_layout_legacy(
+    device: &ash::Device,
+    stages: vk::ShaderStageFlags,
+    counts: SlotCounts,
+) -> Result<DescriptorLayout> {
+    ensure!(
+        counts.images > 0 && counts.samplers > 0 && counts.storage_images > 0,
+        "the fixed texture set needs at least one image, sampler and storage image slot"
+    );
+    let bindings = legacy_bindings(stages, counts);
+    DescriptorLayout::new_update_after_bind(device, &bindings)
+}
 
 /// The fixed layout at exactly these counts.
 fn fixed_layout(
@@ -1658,5 +1974,443 @@ mod tests {
             descriptor.slot()
         );
         assert_eq!(copy[1..], descriptor.original_words()[1..]);
+    }
+
+    /// (#12) The legacy S# path consults the effective
+    /// `maxSamplerLodBias`: a portability device without `samplerMipLodBias`
+    /// accepts only zero even when the raw device limit is non-zero.
+    #[test]
+    fn legacy_sampler_lod_bias_follows_the_portability_subset() {
+        let restricted = PortabilitySubset {
+            extension: true,
+            ..PortabilitySubset::default()
+        };
+        assert!(check_sampler_lod_bias(0.0, 16.0, &restricted).is_ok());
+        let error = check_sampler_lod_bias(1.0 / 256.0, 16.0, &restricted)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sampler lod bias"), "{error}");
+        assert!(error.contains("effective maxSamplerLodBias 0"), "{error}");
+
+        let allowed = PortabilitySubset {
+            sampler_mip_lod_bias: true,
+            ..restricted
+        };
+        assert!(check_sampler_lod_bias(1.0 / 256.0, 16.0, &allowed).is_ok());
+        assert!(check_sampler_lod_bias(17.0, 16.0, &allowed).is_err());
+
+        // No extension means the raw device limit alone; extension=false
+        // ignores a raw false bit.
+        let plain = PortabilitySubset::default();
+        assert!(check_sampler_lod_bias(16.0, 16.0, &plain).is_ok());
+        assert!(check_sampler_lod_bias(17.0, 16.0, &plain).is_err());
+    }
+
+    fn moltenvk_caps() -> TextureBindingCaps {
+        TextureBindingCaps {
+            descriptor_buffer: false,
+            descriptor_indexing: true,
+            runtime_descriptor_array: true,
+            descriptor_binding_partially_bound: true,
+            shader_sampled_image_array_non_uniform_indexing: true,
+            shader_storage_image_array_non_uniform_indexing: true,
+            shader_storage_image_write_without_format: true,
+            descriptor_binding_sampled_image_update_after_bind: true,
+            descriptor_binding_storage_image_update_after_bind: true,
+        }
+    }
+
+    fn moltenvk_uab() -> UpdateAfterBindLimits {
+        UpdateAfterBindLimits {
+            max_per_stage_descriptor_samplers: 500_000,
+            max_per_stage_descriptor_sampled_images: 1_000_000,
+            max_per_stage_descriptor_storage_images: 1_000_000,
+            max_per_stage_resources: 500_000,
+            max_descriptor_set_samplers: 500_000,
+            max_descriptor_set_sampled_images: 1_000_000,
+            max_descriptor_set_storage_images: 1_000_000,
+            max_descriptors_in_all_pools: 1_073_741_824,
+            max_per_set_descriptors: u32::MAX,
+        }
+    }
+
+    fn moltenvk_limits() -> vk::PhysicalDeviceLimits {
+        let mut limits = vk::PhysicalDeviceLimits::default();
+        // Non-update-after-bind limits are tiny on MoltenVK; the legacy fit
+        // must ignore them.
+        limits.max_per_stage_descriptor_samplers = 16;
+        limits.max_per_stage_descriptor_sampled_images = 256;
+        limits.max_per_stage_descriptor_storage_images = 256;
+        limits.max_sampler_allocation_count = 1_048_576;
+        limits
+    }
+
+    #[test]
+    fn descriptor_buffer_is_preferred_when_available() {
+        let caps = TextureBindingCaps {
+            descriptor_buffer: true,
+            ..moltenvk_caps()
+        };
+        let (path, counts) = select_binding(
+            &caps,
+            &moltenvk_limits(),
+            &moltenvk_uab(),
+            SlotCounts::BINDLESS,
+        )
+        .unwrap();
+        assert_eq!(path, TextureBindingPath::DescriptorBuffer);
+        assert_eq!(counts, SlotCounts::BINDLESS);
+    }
+
+    #[test]
+    fn moltenvk_without_descriptor_buffer_selects_the_legacy_path() {
+        let (path, counts) = select_binding(
+            &moltenvk_caps(),
+            &moltenvk_limits(),
+            &moltenvk_uab(),
+            SlotCounts::BINDLESS,
+        )
+        .unwrap();
+        assert_eq!(path, TextureBindingPath::LegacyUpdateAfterBind);
+        assert_eq!(counts, SlotCounts::BINDLESS);
+    }
+
+    #[test]
+    fn missing_features_are_named_by_selection() {
+        let mut caps = moltenvk_caps();
+        caps.descriptor_indexing = false;
+        let err = select_binding(
+            &caps,
+            &moltenvk_limits(),
+            &moltenvk_uab(),
+            SlotCounts::BINDLESS,
+        )
+        .unwrap_err();
+        assert!(err.contains("descriptorIndexing"), "{err}");
+        assert!(err.contains("VK_EXT_descriptor_buffer"), "{err}");
+
+        let mut caps = moltenvk_caps();
+        caps.descriptor_binding_sampled_image_update_after_bind = false;
+        let err = select_binding(
+            &caps,
+            &moltenvk_limits(),
+            &moltenvk_uab(),
+            SlotCounts::BINDLESS,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("descriptorBindingSampledImageUpdateAfterBind"),
+            "{err}"
+        );
+
+        let mut caps = moltenvk_caps();
+        caps.descriptor_binding_storage_image_update_after_bind = false;
+        let err = select_binding(
+            &caps,
+            &moltenvk_limits(),
+            &moltenvk_uab(),
+            SlotCounts::BINDLESS,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("descriptorBindingStorageImageUpdateAfterBind"),
+            "{err}"
+        );
+
+        // A descriptor-buffer device missing a common feature names only that
+        // feature, not the legacy-only UAB features.
+        let caps = TextureBindingCaps {
+            descriptor_buffer: true,
+            ..moltenvk_caps()
+        };
+        let mut caps = caps;
+        caps.runtime_descriptor_array = false;
+        let err = select_binding(
+            &caps,
+            &moltenvk_limits(),
+            &moltenvk_uab(),
+            SlotCounts::BINDLESS,
+        )
+        .unwrap_err();
+        assert!(err.contains("runtimeDescriptorArray"), "{err}");
+        assert!(!err.contains("UpdateAfterBind"), "{err}");
+    }
+
+    #[test]
+    fn legacy_fit_clamps_each_array_and_refuses_unusable_limits() {
+        let mut uab = moltenvk_uab();
+        let limits = moltenvk_limits();
+        let fit = fit_counts_legacy(&limits, &uab, SlotCounts::BINDLESS);
+        assert_eq!(fit, SlotCounts::BINDLESS);
+
+        // Non-UAB limits do not clamp the legacy path.
+        let fit = fit_counts_legacy(
+            &moltenvk_limits(),
+            &uab,
+            SlotCounts {
+                images: 1000,
+                samplers: 1000,
+                storage_images: 1000,
+            },
+        );
+        assert_eq!(
+            fit,
+            SlotCounts {
+                images: 1000,
+                samplers: 1000,
+                storage_images: 1000
+            }
+        );
+
+        uab.max_per_stage_descriptor_sampled_images = 100;
+        uab.max_descriptor_set_sampled_images = 80;
+        uab.max_per_stage_descriptor_samplers = 10;
+        uab.max_descriptor_set_samplers = 12;
+        uab.max_descriptor_set_storage_images = 60;
+        let fit = fit_counts_legacy(&limits, &uab, SlotCounts::BINDLESS);
+        assert_eq!(
+            fit,
+            SlotCounts {
+                images: 80,
+                samplers: 10,
+                storage_images: 60
+            }
+        );
+        assert_eq!(
+            fit.shortfalls(SlotCounts::BINDLESS),
+            [
+                "image slots exhausted",
+                "sampler slots exhausted",
+                "storage slots exhausted"
+            ]
+        );
+
+        // One live sampler per slot: maxSamplerAllocationCount clamps samplers.
+        let mut small_sampler = moltenvk_uab();
+        small_sampler.max_per_stage_descriptor_samplers = 500_000;
+        let mut limits = moltenvk_limits();
+        limits.max_sampler_allocation_count = 5;
+        let fit = fit_counts_legacy(&limits, &small_sampler, SlotCounts::BINDLESS);
+        assert_eq!(fit.samplers, 5);
+
+        // Per-stage resource cap scales sampled + storage images.
+        let mut tight_resources = moltenvk_uab();
+        tight_resources.max_per_stage_resources = 100;
+        let fit = fit_counts_legacy(
+            &limits,
+            &tight_resources,
+            SlotCounts {
+                images: 1000,
+                samplers: 10,
+                storage_images: 1000,
+            },
+        );
+        assert!(fit.images + fit.storage_images <= 100, "{fit:?}");
+        assert!(fit.images >= 1 && fit.storage_images >= 1, "{fit:?}");
+
+        // All-pools cap scales all three and never raises a count.
+        let mut tight_pool = moltenvk_uab();
+        tight_pool.max_descriptors_in_all_pools = 100;
+        let fit = fit_counts_legacy(
+            &limits,
+            &tight_pool,
+            SlotCounts {
+                images: 1000,
+                samplers: 1000,
+                storage_images: 1000,
+            },
+        );
+        assert!(
+            fit.images + fit.samplers + fit.storage_images <= 100,
+            "{fit:?}"
+        );
+        assert!(fit.images >= 1 && fit.samplers >= 1 && fit.storage_images >= 1);
+
+        // Zero limits or fewer than two slots per array make the path
+        // unusable and selection refuses by name.
+        let mut no_samplers = moltenvk_uab();
+        no_samplers.max_per_stage_descriptor_samplers = 1;
+        let fit = fit_counts_legacy(&limits, &no_samplers, SlotCounts::BINDLESS);
+        assert_eq!(fit.samplers, 1);
+        let err = select_binding(
+            &moltenvk_caps(),
+            &limits,
+            &no_samplers,
+            SlotCounts::BINDLESS,
+        )
+        .unwrap_err();
+        assert!(err.contains("at least two slots per array"), "{err}");
+        assert!(
+            err.contains("maxPerStageDescriptorUpdateAfterBind"),
+            "{err}"
+        );
+
+        let mut zero_pool = moltenvk_uab();
+        zero_pool.max_descriptors_in_all_pools = 0;
+        let fit = fit_counts_legacy(&limits, &zero_pool, SlotCounts::BINDLESS);
+        assert_eq!(fit.least(), 0);
+        assert!(
+            select_binding(&moltenvk_caps(), &limits, &zero_pool, SlotCounts::BINDLESS).is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_fit_respects_max_per_set_descriptors() {
+        let limits = moltenvk_limits();
+        let mut uab = moltenvk_uab();
+        // MoltenVK 1.4.2 reports maxPerSetDescriptors = 1212 while its
+        // update-after-bind limits and all-pools budget are huge. The total
+        // must be scaled down to 1212, keeping every array usable.
+        uab.max_per_set_descriptors = 1212;
+        let fit = fit_counts_legacy(&limits, &uab, SlotCounts::BINDLESS);
+        let total = fit.images + fit.samplers + fit.storage_images;
+        assert_eq!(total, 1212, "{fit:?}");
+        assert!(fit.images >= 2 && fit.samplers >= 2 && fit.storage_images >= 2);
+        assert!(fit.images <= SlotCounts::BINDLESS.images);
+        assert!(fit.samplers <= SlotCounts::BINDLESS.samplers);
+        assert!(fit.storage_images <= SlotCounts::BINDLESS.storage_images);
+        assert_eq!(
+            fit.shortfalls(SlotCounts::BINDLESS),
+            [
+                "image slots exhausted",
+                "sampler slots exhausted",
+                "storage slots exhausted"
+            ]
+        );
+        let (path, selected) =
+            select_binding(&moltenvk_caps(), &limits, &uab, SlotCounts::BINDLESS).unwrap();
+        assert_eq!(path, TextureBindingPath::LegacyUpdateAfterBind);
+        assert_eq!(selected, fit);
+
+        // The effective total cap is the smaller of maxPerSetDescriptors and
+        // maxUpdateAfterBindDescriptorsInAllPools.
+        let mut pool_limited = uab;
+        pool_limited.max_descriptors_in_all_pools = 500;
+        let fit = fit_counts_legacy(&limits, &pool_limited, SlotCounts::BINDLESS);
+        assert_eq!(
+            fit.images + fit.samplers + fit.storage_images,
+            500,
+            "{fit:?}"
+        );
+        assert!(fit.images >= 2 && fit.samplers >= 2 && fit.storage_images >= 2);
+
+        let mut set_limited = moltenvk_uab();
+        set_limited.max_per_set_descriptors = 500;
+        let fit = fit_counts_legacy(&limits, &set_limited, SlotCounts::BINDLESS);
+        assert_eq!(
+            fit.images + fit.samplers + fit.storage_images,
+            500,
+            "{fit:?}"
+        );
+        assert!(fit.images >= 2 && fit.samplers >= 2 && fit.storage_images >= 2);
+
+        // A skewed request still keeps two slots for the tiny array when the
+        // cap allows six descriptors.
+        let mut skewed = moltenvk_uab();
+        skewed.max_per_set_descriptors = 1212;
+        let fit = fit_counts_legacy(
+            &limits,
+            &skewed,
+            SlotCounts {
+                images: 100_000,
+                samplers: 3,
+                storage_images: 100_000,
+            },
+        );
+        assert_eq!(fit.samplers, 2, "{fit:?}");
+        assert!(fit.images >= 2 && fit.storage_images >= 2, "{fit:?}");
+        assert!(
+            fit.images + fit.samplers + fit.storage_images <= 1212,
+            "{fit:?}"
+        );
+
+        // Six descriptors is the smallest total that gives every array a
+        // sentinel plus one usable slot; smaller caps refuse by name.
+        let mut six = moltenvk_uab();
+        six.max_per_set_descriptors = 6;
+        let fit = fit_counts_legacy(&limits, &six, SlotCounts::BINDLESS);
+        assert_eq!(
+            fit,
+            SlotCounts {
+                images: 2,
+                samplers: 2,
+                storage_images: 2
+            }
+        );
+        assert!(select_binding(&moltenvk_caps(), &limits, &six, SlotCounts::BINDLESS).is_ok());
+
+        let mut five = moltenvk_uab();
+        five.max_per_set_descriptors = 5;
+        let fit = fit_counts_legacy(&limits, &five, SlotCounts::BINDLESS);
+        assert!(
+            fit.images + fit.samplers + fit.storage_images <= 5,
+            "{fit:?}"
+        );
+        let err =
+            select_binding(&moltenvk_caps(), &limits, &five, SlotCounts::BINDLESS).unwrap_err();
+        assert!(err.contains("at least two slots per array"), "{err}");
+        assert!(err.contains("maxPerSetDescriptors=5"), "{err}");
+
+        let mut two = moltenvk_uab();
+        two.max_per_set_descriptors = 2;
+        let fit = fit_counts_legacy(&limits, &two, SlotCounts::BINDLESS);
+        assert_eq!(fit.least(), 0);
+        assert!(select_binding(&moltenvk_caps(), &limits, &two, SlotCounts::BINDLESS).is_err());
+
+        let mut zero = moltenvk_uab();
+        zero.max_per_set_descriptors = 0;
+        let fit = fit_counts_legacy(&limits, &zero, SlotCounts::BINDLESS);
+        assert_eq!(fit.least(), 0);
+        assert!(select_binding(&moltenvk_caps(), &limits, &zero, SlotCounts::BINDLESS).is_err());
+    }
+
+    #[test]
+    fn default_features_offer_no_fixed_set_backend() {
+        let caps = TextureBindingCaps::from_features(&crate::context::Features::default());
+        let err = select_binding(
+            &caps,
+            &moltenvk_limits(),
+            &moltenvk_uab(),
+            SlotCounts::BINDLESS,
+        )
+        .unwrap_err();
+        assert!(err.contains("descriptorIndexing"), "{err}");
+        assert!(err.contains("runtimeDescriptorArray"), "{err}");
+        assert!(
+            err.contains("descriptorBindingSampledImageUpdateAfterBind"),
+            "{err}"
+        );
+        assert!(
+            err.contains("descriptorBindingStorageImageUpdateAfterBind"),
+            "{err}"
+        );
+        assert!(err.contains("VK_EXT_descriptor_buffer"), "{err}");
+    }
+
+    #[test]
+    fn legacy_bindings_are_partially_bound_and_update_after_bind() {
+        let counts = SlotCounts {
+            images: 8,
+            samplers: 3,
+            storage_images: 5,
+        };
+        let bindings = legacy_bindings(STAGES, counts);
+        assert_eq!(bindings[0].binding, TextureReflection::IMAGE_BINDING);
+        assert_eq!(bindings[0].kind, BindingKind::SampledImage);
+        assert_eq!(bindings[0].count, 8);
+        assert_eq!(bindings[1].binding, TextureReflection::SAMPLER_BINDING);
+        assert_eq!(bindings[1].kind, BindingKind::Sampler);
+        assert_eq!(bindings[1].count, 3);
+        assert_eq!(
+            bindings[2].binding,
+            TextureReflection::STORAGE_IMAGE_BINDING
+        );
+        assert_eq!(bindings[2].kind, BindingKind::StorageImage);
+        assert_eq!(bindings[2].count, 5);
+        for binding in bindings {
+            assert_eq!(binding.stages, STAGES);
+            assert!(binding.partially_bound);
+            assert!(binding.update_after_bind);
+        }
     }
 }

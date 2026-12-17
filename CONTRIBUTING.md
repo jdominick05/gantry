@@ -6,7 +6,7 @@ Reference docs:
 - [README.md](README.md) — workspace layout, hardware tiers, quickstart
 - [docs/architecture.md](docs/architecture.md) — crate boundaries, shader ABI, `VkHost` locking and lifetimes
 - [docs/demos.md](docs/demos.md) — integration proof binaries and readbacks
-- [docs/rfc/](docs/rfc/) — design records `0002`–`0020`
+- [docs/rfc/](docs/rfc/) — design records `0002`–`0022`
 
 All contributions are licensed under the [MIT License](LICENSE). No CLA is required.
 

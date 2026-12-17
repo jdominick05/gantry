@@ -38,6 +38,7 @@ use gantry_host_api::{BufferId, GpuError, GpuResult, TextureId, TextureViewId};
 use super::commands::Registry;
 use super::vk_error;
 use crate::barriers::{ImageWindow, ResourceState as VkState};
+use crate::context::PortabilitySubset;
 
 fn invalid<T>(what: &'static str) -> GpuResult<T> {
     Err(GpuError::InvalidArgument(what))
@@ -397,9 +398,21 @@ pub(crate) fn image_query_error(
 /// The rules a description must meet before any Vulkan object exists:
 /// `MockHost`'s, in its order and categories, then Vulkan's. Returns the
 /// Vulkan format.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_texture_desc(
     desc: &TextureDesc,
     features: &HostFeatures,
+) -> GpuResult<vk::Format> {
+    check_texture_desc_with_portability(desc, features, &PortabilitySubset::default())
+}
+
+/// [`check_texture_desc`] with the device's `VK_KHR_portability_subset`
+/// negotiation. A nonzero sample count on an array image is refused by name
+/// where the advertised extension does not support `multisampleArrayImage`.
+pub(crate) fn check_texture_desc_with_portability(
+    desc: &TextureDesc,
+    features: &HostFeatures,
+    portability: &PortabilitySubset,
 ) -> GpuResult<vk::Format> {
     if desc.width == 0 || desc.height == 0 || desc.depth == 0 {
         return invalid("zero texture extent");
@@ -422,6 +435,14 @@ pub(crate) fn check_texture_desc(
     }
     if desc.sample_count > 1 && desc.dimension == TextureDimension::D3 {
         return invalid("a 3D texture cannot be multisampled");
+    }
+    // `VK_KHR_portability_subset::multisampleArrayImage`: when advertised
+    // and unsupported, multisampled array images are refused by name.
+    if desc.sample_count > 1
+        && desc.array_layers > 1
+        && !portability.allows_multisample_array_image()
+    {
+        return Err(GpuError::Unsupported("multisample array image"));
     }
     if !desc.usage.any() {
         return invalid("texture has no usage");

@@ -21,8 +21,8 @@ use gantry_host_api::{GpuError, GpuResult, HostGpu};
 use super::heaps::{check_write, Heap};
 use super::pipelines::{custom_border_info, reduction_info, sampler_info};
 use super::roots::{
-    check_sampler, check_slot_sampler, root_layout, root_layout_ex, CustomBorders, SamplerSlots,
-    SetSlot, TextureSlots,
+    check_sampler, check_sampler_for_device, check_slot_sampler, root_layout, root_layout_ex,
+    CustomBorders, SamplerSlots, SetSlot, TextureSlots,
 };
 
 fn unsupported<T>(what: &'static str) -> GpuResult<T> {
@@ -152,6 +152,39 @@ fn a_custom_colour_chains_its_value_with_no_format() {
     assert_ne!(unsafe { a.custom_border_color.float32 }, unsafe {
         b.custom_border_color.float32
     });
+}
+
+#[test]
+fn comparison_samplers_follow_portability_mutable_comparison_samplers() {
+    let plain = SamplerDesc::linear_wrap();
+    let comparing = SamplerDesc {
+        compare: Some(CompareOp::Less),
+        ..plain
+    };
+    assert_eq!(
+        check_sampler_for_device(&comparing, 16.0, 16.0, true, false, false, true),
+        Ok(())
+    );
+    assert_eq!(
+        check_sampler_for_device(&comparing, 16.0, 16.0, true, false, false, false),
+        unsupported("mutable comparison samplers")
+    );
+    assert_eq!(
+        check_sampler_for_device(&plain, 16.0, 16.0, true, false, false, false),
+        Ok(())
+    );
+    // The extended form carries the same comparison state.
+    let extended = SamplerDescEx::from_legacy(&comparing);
+    assert_eq!(
+        check_sampler_for_device(&extended, 16.0, 16.0, true, false, false, false),
+        unsupported("mutable comparison samplers")
+    );
+    // Shared InvalidArgument rows still run before the capability gate.
+    let reduction_compare = extended.with_reduction(SamplerReduction::Min);
+    assert_eq!(
+        check_sampler_for_device(&reduction_compare, 16.0, 16.0, true, false, false, false),
+        invalid("sampler reduction with compare")
+    );
 }
 
 #[test]

@@ -1,17 +1,19 @@
 //! V5 (#159): the Vulkan objects behind `VkHost`'s root signatures and
 //! pipelines.
 //!
-//! - [`TextureSet`] is RFC 0005's fixed set on a descriptor buffer: the one
+//! - [`TextureSet`] is RFC 0005's fixed set on the selected backend: the one
 //!   set layout every pipeline whose module declares set 0 is built with, and
 //!   the sampler slots static samplers take (RFC 0008 section 5). It exists
-//!   only on a device with RFC 0005 section 4.5's seven features. (#168) It
+//!   only on a device with RFC 0005's features on either the descriptor-buffer
+//!   or legacy update-after-bind path (RFC 0023). (#168) It
 //!   also writes the image/storage-image slots of views and the sampler slots callers hold
 //!   ([`TextureSlots`] keeps who holds what), and a draw or dispatch whose
-//!   pipeline declares set 0 binds its one descriptor-buffer copy first.
+//!   pipeline declares set 0 binds its backend's set 0 first.
 //! - A pipeline layout is the signature's push range, bytes
 //!   `[0, 4 * max(size, 1))` for every stage (RFC 0008 section 2.2), plus the
 //!   texture set's layout when a module declares set 0; such a pipeline is
-//!   created for descriptor buffers (RFC 0005 section 4.5).
+//!   created for descriptor buffers when that backend is selected (RFC 0005
+//!   section 4.5, RFC 0023).
 //! - A graphics pipeline renders dynamically: its attachment formats are in
 //!   `VkPipelineRenderingCreateInfo`, and the viewports, scissors and (when
 //!   the pipeline reads a vertex binding, #174) vertex strides are dynamic,
@@ -33,9 +35,8 @@ use super::roots::{CustomBorders, SetSlot, TextureSlots};
 use super::scrub::{HeapMemory, Scrub};
 use super::shaders::{compare_op, GraphicsState, VulkanBlend};
 use super::vk_error;
-use crate::context::Context;
-use crate::descriptors::{DescriptorBuffer, Heap};
-use crate::pipeline::DescriptorLayout;
+use crate::context::{Context, SubgroupSizePlan};
+use crate::descriptors::{DescriptorBuffer, FixedSetBackend, FixedTextureSet};
 use crate::resources::{Allocator, Buffer, Image, MemoryKind};
 use crate::sync::image_barrier;
 use crate::texture;
@@ -118,39 +119,62 @@ pub(crate) struct StaticSamplers {
     pub(crate) slots: Vec<u32>,
 }
 
-/// Immutable, lock-free handle for binding RFC 0005's descriptor-buffer set 0
-/// on any command buffer concurrently across worker threads.
+/// Immutable, lock-free handle for binding RFC 0005's set 0 on any command
+/// buffer concurrently across worker threads (RFC 0023: either the
+/// descriptor-buffer heap or the legacy update-after-bind set handle).
 pub(crate) struct TextureSetBinder {
-    loader: DescriptorBuffer,
-    address: u64,
-    usage: vk::BufferUsageFlags,
-    offset: u64,
+    backend: TextureSetBinderBackend,
+}
+
+enum TextureSetBinderBackend {
+    DescriptorBuffer {
+        loader: DescriptorBuffer,
+        address: u64,
+        usage: vk::BufferUsageFlags,
+        offset: u64,
+    },
+    Legacy {
+        set: vk::DescriptorSet,
+    },
 }
 
 impl TextureSetBinder {
-    #[allow(dead_code)]
     pub(crate) fn bind(
         &self,
+        device: &ash::Device,
         cmd: vk::CommandBuffer,
         bind_point: vk::PipelineBindPoint,
         layout: vk::PipelineLayout,
     ) {
-        self.loader.bind(cmd, self.address, self.usage);
-        let set = TextureReflection::SET;
-        self.loader
-            .set_offsets(cmd, bind_point, layout, set, 0, &[self.offset]);
+        match &self.backend {
+            TextureSetBinderBackend::DescriptorBuffer {
+                loader,
+                address,
+                usage,
+                offset,
+            } => {
+                loader.bind(cmd, *address, *usage);
+                let set = TextureReflection::SET;
+                loader.set_offsets(cmd, bind_point, layout, set, 0, &[*offset]);
+            }
+            TextureSetBinderBackend::Legacy { set } => unsafe {
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    bind_point,
+                    layout,
+                    TextureReflection::SET,
+                    &[*set],
+                    &[],
+                );
+            },
+        }
     }
 }
 
-/// RFC 0005's fixed set: its layout, one descriptor-buffer copy of it, and
-/// the image and sampler slots.
+/// RFC 0005's fixed set: its layout, backend storage (descriptor buffer or
+/// update-after-bind descriptor set), and the image and sampler slots.
 pub(crate) struct TextureSet {
-    loader: DescriptorBuffer,
-    pub(crate) layout: DescriptorLayout,
-    heap: Heap,
-    /// The byte offset of the heap's one set, which a draw or dispatch binds
-    /// as set 0; checked once against the heap when the set is created.
-    offset: u64,
+    pub(crate) fixed: FixedTextureSet,
     slots: TextureSlots<vk::Sampler>,
     /// What each array holds on this device (RFC 0013 section 8.3).
     counts: texture::SlotCounts,
@@ -161,6 +185,10 @@ pub(crate) struct TextureSet {
     /// a zero T# or S# read from a heap names (RFC 0013 section 7.3). They are
     /// never handed out as slots.
     sentinels: Sentinels,
+    /// Whether comparison samplers (`compareEnable = VK_TRUE`) may exist:
+    /// `VK_KHR_portability_subset::mutableComparisonSamplers` when that
+    /// extension is advertised, always otherwise.
+    mutable_comparison_samplers: bool,
     /// (RFC 0012 section 14.2) The samplers this set created with a custom
     /// border colour and has not destroyed. A slot let go is retired against
     /// a submission and its `VkSampler` is destroyed only once that
@@ -173,59 +201,40 @@ pub(crate) struct TextureSet {
 }
 
 impl TextureSet {
-    /// The set, when the device has RFC 0005's features; `None` otherwise.
+    /// The set, when the device has a usable RFC 0005 backend; `None`
+    /// otherwise.
     pub(crate) fn new(context: &Context, allocator: &Allocator) -> anyhow::Result<Option<Self>> {
         if texture::check_features(context).is_err() {
             return Ok(None);
         }
         let device = &context.device;
-        let loader = DescriptorBuffer::new(context)?;
-        let (counts, layout) = texture::layout_counts(
-            device,
-            &loader,
-            &context.limits,
+        let mut fixed = FixedTextureSet::new(
+            context,
+            allocator,
             TEXTURE_SLOTS,
             context.features.pipeline_stages(),
         )?;
-        let mut heap = match Heap::new(&loader, allocator, &layout, 1) {
-            Ok(heap) => heap,
-            Err(error) => {
-                layout.destroy(device);
-                return Err(error);
-            }
-        };
-        // The one set starts the heap; `bind` records it with no check.
-        let offset = heap
-            .set_offset(0)
-            .and_then(|offset| heap.check_offset(offset).map(|()| offset));
-        let offset = match offset {
-            Ok(offset) => offset,
-            Err(error) => {
-                heap.destroy(allocator);
-                layout.destroy(device);
-                return Err(error);
-            }
-        };
+        let counts = fixed.counts();
         // RFC 0013 section 7.3: slot 0 of each array holds the null
         // descriptor a zero record names, written before any shader can read
         // it.
-        let sentinels = match Sentinels::write(context, allocator, &loader, &mut heap) {
+        let sentinels = match Sentinels::write(context, allocator, &mut fixed) {
             Ok(sentinels) => sentinels,
             Err(error) => {
-                heap.destroy(allocator);
-                layout.destroy(device);
+                fixed.destroy(device, allocator);
                 return Err(error);
             }
         };
         Ok(Some(Self {
-            loader,
-            layout,
-            heap,
-            offset,
+            fixed,
             slots: TextureSlots::with_counts(counts.images, counts.samplers, counts.storage_images),
             counts,
             scrub: Scrub::default(),
             sentinels,
+            mutable_comparison_samplers: context
+                .features
+                .portability_subset
+                .allows_mutable_comparison_samplers(),
             // Section 13.2: the device's number, capped at the slot count.
             custom: RefCell::new(CustomBorders::new(
                 if context.features.sampler_custom_border_colors() {
@@ -262,13 +271,23 @@ impl TextureSet {
         desc: &SamplerDescEx,
         completed: u64,
     ) -> GpuResult<u32> {
-        let (loader, heap) = (&self.loader, &mut self.heap);
+        let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
-        let slot = self.slots.acquire_sampler(
+        let mutable_comparison_samplers = self.mutable_comparison_samplers;
+        let slot = slots.acquire_sampler(
             desc,
             completed,
             |sampler| destroy_sampler(device, custom, sampler),
-            |slot| write_sampler(device, loader, heap, custom, desc, slot),
+            |slot| {
+                write_sampler(
+                    device,
+                    fixed,
+                    custom,
+                    desc,
+                    slot,
+                    mutable_comparison_samplers,
+                )
+            },
         );
         self.scrub_freed();
         slot
@@ -285,13 +304,23 @@ impl TextureSet {
         desc: &SamplerDescEx,
         completed: u64,
     ) -> GpuResult<u32> {
-        let (loader, heap) = (&self.loader, &mut self.heap);
+        let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
-        let slot = self.slots.hold_sampler(
+        let mutable_comparison_samplers = self.mutable_comparison_samplers;
+        let slot = slots.hold_sampler(
             desc,
             completed,
             |sampler| destroy_sampler(device, custom, sampler),
-            |slot| write_sampler(device, loader, heap, custom, desc, slot),
+            |slot| {
+                write_sampler(
+                    device,
+                    fixed,
+                    custom,
+                    desc,
+                    slot,
+                    mutable_comparison_samplers,
+                )
+            },
         );
         self.scrub_freed();
         slot
@@ -312,16 +341,16 @@ impl TextureSet {
         // and scrubbed before it can be described again, so no record that
         // named it can read the view that takes it.
         self.due(device, completed);
-        let (loader, heap) = (&self.loader, &mut self.heap);
+        let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
-        self.slots.acquire_image(
+        slots.acquire_image(
             completed,
             |sampler| destroy_sampler(device, custom, sampler),
             |slot| {
-                let binding = TextureReflection::IMAGE_BINDING;
-                heap.write_sampled_image(loader, 0, binding, slot, view, layout)
-                    // The slot is inside the array, so only a heap the host
-                    // cannot write fails here.
+                fixed
+                    .write_sampled_image(device, slot, view, layout)
+                    // The slot is inside the array, so only a write the host
+                    // cannot perform fails here.
                     .map_err(|_| GpuError::Unsupported("image slots exhausted"))
             },
         )
@@ -338,15 +367,15 @@ impl TextureSet {
         completed: u64,
     ) -> GpuResult<u32> {
         self.due(device, completed);
-        let (loader, heap) = (&self.loader, &mut self.heap);
+        let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
-        self.slots.acquire_storage_image(
+        slots.acquire_storage_image(
             completed,
             |sampler| destroy_sampler(device, custom, sampler),
             |slot| {
-                let binding = TextureReflection::STORAGE_IMAGE_BINDING;
                 let layout = vk::ImageLayout::GENERAL;
-                heap.write_storage_image(loader, 0, binding, slot, view, layout)
+                fixed
+                    .write_storage_image(device, slot, view, layout)
                     .map_err(|_| GpuError::Unsupported("storage slots exhausted"))
             },
         )
@@ -433,31 +462,32 @@ impl TextureSet {
         self.scrub.clear();
     }
 
-    /// (#168) Bind the set for the pipeline `layout` at `bind_point`: the
-    /// heap's buffer, then its one set as set 0. A pipeline on another
-    /// signature has an incompatible layout, so each draw or dispatch that
-    /// reads the set records both.
+    /// (#168) Bind the set for the pipeline `layout` at `bind_point` on the
+    /// selected backend (RFC 0023). A pipeline on another signature has an
+    /// incompatible layout, so each draw or dispatch that reads the set
+    /// records the bind.
     pub(crate) fn binder(&self, context: &Context) -> anyhow::Result<TextureSetBinder> {
-        let (address, usage) = self.heap.binding_info();
-        Ok(TextureSetBinder {
-            loader: DescriptorBuffer::new(context)?,
-            address,
-            usage,
-            offset: self.offset,
-        })
+        let backend = match &self.fixed.backend {
+            FixedSetBackend::DescriptorBuffer { heap, offset, .. } => {
+                let (address, usage) = heap.binding_info();
+                TextureSetBinderBackend::DescriptorBuffer {
+                    loader: DescriptorBuffer::new(context)?,
+                    address,
+                    usage,
+                    offset: *offset,
+                }
+            }
+            FixedSetBackend::Legacy { set, .. } => TextureSetBinderBackend::Legacy { set: *set },
+        };
+        Ok(TextureSetBinder { backend })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn bind(
-        &self,
-        cmd: vk::CommandBuffer,
-        bind_point: vk::PipelineBindPoint,
-        layout: vk::PipelineLayout,
-    ) {
-        self.heap.bind(&self.loader, cmd);
-        let set = TextureReflection::SET;
-        self.loader
-            .set_offsets(cmd, bind_point, layout, set, 0, &[self.offset]);
+    pub(crate) fn layout_handle(&self) -> vk::DescriptorSetLayout {
+        self.fixed.layout_handle()
+    }
+
+    pub(crate) fn path(&self) -> texture::TextureBindingPath {
+        self.fixed.path()
     }
 
     pub(crate) fn destroy(mut self, device: &ash::Device, allocator: &Allocator) {
@@ -465,8 +495,7 @@ impl TextureSet {
             destroy_sampler(device, &self.custom, sampler);
         }
         self.sentinels.destroy(device, allocator);
-        self.heap.destroy(allocator);
-        self.layout.destroy(device);
+        self.fixed.destroy(device, allocator);
     }
 }
 
@@ -495,8 +524,7 @@ impl Sentinels {
     fn write(
         context: &Context,
         allocator: &Allocator,
-        loader: &DescriptorBuffer,
-        heap: &mut Heap,
+        fixed: &mut FixedTextureSet,
     ) -> anyhow::Result<Self> {
         let device = &context.device;
         let extent = vk::Extent3D {
@@ -524,29 +552,17 @@ impl Sentinels {
         };
         let filled = Self::clear(context, &sampled, &storage).and_then(|()| {
             let sampler = Self::sampler(device)?;
-            let binding = TextureReflection::IMAGE_BINDING;
-            let written = heap
+            let written = fixed
                 .write_sampled_image(
-                    loader,
-                    0,
-                    binding,
+                    device,
                     0,
                     sampled.view,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 )
                 .and_then(|()| {
-                    heap.write_storage_image(
-                        loader,
-                        0,
-                        TextureReflection::STORAGE_IMAGE_BINDING,
-                        0,
-                        storage.view,
-                        vk::ImageLayout::GENERAL,
-                    )
+                    fixed.write_storage_image(device, 0, storage.view, vk::ImageLayout::GENERAL)
                 })
-                .and_then(|()| {
-                    heap.write_sampler(loader, 0, TextureReflection::SAMPLER_BINDING, 0, sampler)
-                });
+                .and_then(|()| fixed.write_sampler(device, 0, sampler));
             match written {
                 Ok(()) => Ok(sampler),
                 Err(error) => {
@@ -707,14 +723,18 @@ fn destroy_sampler(
 /// `Unsupported("custom border colour samplers exhausted")` before anything is
 /// created (RFC 0012 section 14.2, P5). The caller has collected the
 /// retirements that are due by then.
+#[allow(clippy::too_many_arguments)]
 fn write_sampler(
     device: &ash::Device,
-    loader: &DescriptorBuffer,
-    heap: &mut Heap,
+    fixed: &mut FixedTextureSet,
     custom: &RefCell<CustomBorders<vk::Sampler>>,
     desc: &SamplerDescEx,
     slot: u32,
+    mutable_comparison_samplers: bool,
 ) -> GpuResult<vk::Sampler> {
+    if desc.compare.is_some() && !mutable_comparison_samplers {
+        return Err(GpuError::Unsupported("mutable comparison samplers"));
+    }
     let is_custom = custom_border_info(desc).is_some();
     if is_custom {
         custom.borrow().admit()?;
@@ -729,11 +749,7 @@ fn write_sampler(
         info = info.push_next(border);
     }
     let sampler = unsafe { device.create_sampler(&info, None) }.map_err(vk_error)?;
-    let binding = TextureReflection::SAMPLER_BINDING;
-    if heap
-        .write_sampler(loader, 0, binding, slot, sampler)
-        .is_err()
-    {
+    if fixed.write_sampler(device, slot, sampler).is_err() {
         unsafe { device.destroy_sampler(sampler, None) };
         return Err(GpuError::Unsupported("sampler slots exhausted"));
     }
@@ -903,11 +919,41 @@ fn flags(descriptor_buffer: bool) -> vk::PipelineCreateFlags {
     }
 }
 
+/// The `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` to chain for
+/// `plan`: `Some(width)` for an explicit plan (`SubgroupSizeMode::Explicit`)
+/// and `None` for default-width fallback (RFC 0024), so every pipeline creator
+/// selects the chain from the same pure decision.
+pub(crate) fn required_size_info(
+    plan: SubgroupSizePlan,
+) -> Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>> {
+    plan.required_size_width().map(|width| {
+        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(width)
+    })
+}
+
+/// The stage flags for a graphics pipeline's first stage. Only a mesh stage
+/// with a requested subgroup width sets `REQUIRE_FULL_SUBGROUPS`, in both
+/// explicit and default-width fallback modes (RFC 0024); vertex never sets it
+/// (`VUID-VkPipelineShaderStageCreateInfo-flags-08988`), and the fragment
+/// stage never calls this helper.
+pub(crate) fn subgroup_stage_flags(
+    is_mesh: bool,
+    plan: Option<SubgroupSizePlan>,
+) -> vk::PipelineShaderStageCreateFlags {
+    if is_mesh && plan.is_some() {
+        vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
+    } else {
+        vk::PipelineShaderStageCreateFlags::empty()
+    }
+}
+
 /// A compute pipeline over `words` with a layout of `push_bytes` and, when
 /// the module declares it, the texture set's layout `set`. When
-/// `subgroup_size` is `Some(width)`, chains
+/// `subgroup_plan` is explicit, chains
 /// `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` without setting
-/// `REQUIRE_FULL_SUBGROUPS_BIT`.
+/// `REQUIRE_FULL_SUBGROUPS_BIT`; in default-width fallback (RFC 0024) the
+/// structure is omitted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_compute(
     device: &ash::Device,
@@ -918,7 +964,7 @@ pub(crate) fn create_compute(
     push_bytes: u32,
     set: Option<vk::DescriptorSetLayout>,
     descriptor_buffer: bool,
-    subgroup_size: Option<u32>,
+    subgroup_plan: Option<SubgroupSizePlan>,
 ) -> GpuResult<VkPipeline> {
     let shader = stage(device, words, entry_point)?;
     let layout = match pipeline_layout(device, stages, push_bytes, set) {
@@ -928,10 +974,7 @@ pub(crate) fn create_compute(
             return Err(error);
         }
     };
-    let mut required_size = subgroup_size.map(|width| {
-        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(width)
-    });
+    let mut required_size = subgroup_plan.and_then(required_size_info);
     let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(shader.module)
@@ -940,7 +983,7 @@ pub(crate) fn create_compute(
         stage_info = stage_info.push_next(required_size);
     }
     let info = vk::ComputePipelineCreateInfo::default()
-        .flags(flags(descriptor_buffer || set.is_some()))
+        .flags(flags(descriptor_buffer))
         .stage(stage_info)
         .layout(layout);
     let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };
@@ -992,22 +1035,25 @@ pub(crate) fn graphics_dynamic_states(state: &GraphicsState) -> Vec<vk::DynamicS
 /// (RFC 0014 section 7.3) the mesh stage in its place.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FirstStage<'a> {
-    /// The vertex stage. When `subgroup_size` is `Some(width)` it chains
-    /// `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` without
-    /// `REQUIRE_FULL_SUBGROUPS` (`VUID-VkPipelineShaderStageCreateInfo-flags-08988`).
+    /// The vertex stage. When `subgroup_size` is `Some(plan)` an explicit plan
+    /// chains `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` without
+    /// `REQUIRE_FULL_SUBGROUPS`
+    /// (`VUID-VkPipelineShaderStageCreateInfo-flags-08988`); a
+    /// default-width fallback plan omits the structure.
     Vertex {
         words: &'a [u32],
         entry_point: &'a str,
-        subgroup_size: Option<u32>,
+        subgroup_size: Option<SubgroupSizePlan>,
     },
     /// The mesh stage has no vertex input or input assembly. When
-    /// `subgroup_size` is `Some(width)` the stage carries
-    /// `REQUIRE_FULL_SUBGROUPS` and a required subgroup size of `width`
+    /// `subgroup_size` is `Some(plan)` the stage carries
+    /// `REQUIRE_FULL_SUBGROUPS` (both explicit and default-width fallback) and
+    /// an explicit plan chains a required subgroup size of `plan.width`
     /// (section 7.3 row 8, already checked by [`super::mesh`]).
     Mesh {
         words: &'a [u32],
         entry_point: &'a str,
-        subgroup_size: Option<u32>,
+        subgroup_size: Option<SubgroupSizePlan>,
     },
 }
 
@@ -1024,7 +1070,7 @@ pub(crate) fn create_graphics(
     variants: &[VariantSpec<'_>],
     first: FirstStage<'_>,
     fragment_entry: &str,
-    fragment_subgroup_size: Option<u32>,
+    fragment_subgroup_size: Option<SubgroupSizePlan>,
     push_bytes: u32,
     set: Option<vk::DescriptorSetLayout>,
     descriptor_buffer: bool,
@@ -1059,7 +1105,7 @@ pub(crate) fn create_graphics(
             fragment_entry,
             fragment_subgroup_size,
             layout,
-            descriptor_buffer || set.is_some(),
+            descriptor_buffer,
         ) {
             Ok(pipeline) => created.push(Variant {
                 paths: variant.paths.clone(),
@@ -1170,35 +1216,22 @@ fn create_variant(
     head: &Stage,
     first: FirstStage<'_>,
     fragment_entry: &str,
-    fragment_subgroup_size: Option<u32>,
+    fragment_subgroup_size: Option<SubgroupSizePlan>,
     layout: vk::PipelineLayout,
     descriptor_buffer: bool,
 ) -> GpuResult<vk::Pipeline> {
     let state = &variant.state;
     let fragment = stage(device, variant.fragment, fragment_entry)?;
-    let mut head_req_size = match first {
-        FirstStage::Vertex {
-            subgroup_size: Some(width),
-            ..
+    let head_plan = match first {
+        FirstStage::Vertex { subgroup_size, .. } | FirstStage::Mesh { subgroup_size, .. } => {
+            subgroup_size
         }
-        | FirstStage::Mesh {
-            subgroup_size: Some(width),
-            ..
-        } => Some(
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(width),
-        ),
-        _ => None,
     };
-    let head_flags = match first {
-        FirstStage::Mesh {
-            subgroup_size: Some(_),
-            ..
-        } => vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS,
-        // VUID-VkPipelineShaderStageCreateInfo-flags-08988:
-        // NEVER set REQUIRE_FULL_SUBGROUPS on VERTEX.
-        _ => vk::PipelineShaderStageCreateFlags::empty(),
-    };
+    let mut head_req_size = head_plan.and_then(required_size_info);
+    // RFC 0024: REQUIRE_FULL_SUBGROUPS is set whenever a mesh width is
+    // requested, in explicit mode and in default-width fallback (where
+    // VUID-...-flags-02759 requires X to be a multiple of the default width).
+    let head_flags = subgroup_stage_flags(matches!(first, FirstStage::Mesh { .. }), head_plan);
     let head_stage = match first {
         FirstStage::Vertex { .. } => vk::ShaderStageFlags::VERTEX,
         FirstStage::Mesh { .. } => vk::ShaderStageFlags::MESH_EXT,
@@ -1212,10 +1245,7 @@ fn create_variant(
         head_info = head_info.push_next(req);
     }
 
-    let mut frag_req_size = fragment_subgroup_size.map(|width| {
-        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(width)
-    });
+    let mut frag_req_size = fragment_subgroup_size.and_then(required_size_info);
     // VUID-VkPipelineShaderStageCreateInfo-flags-08988:
     // NEVER set REQUIRE_FULL_SUBGROUPS on FRAGMENT.
     let mut frag_info = vk::PipelineShaderStageCreateInfo::default()
@@ -1665,6 +1695,50 @@ pub(crate) fn clamp_dispatch_spirv() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::SubgroupSizeMode;
+
+    #[test]
+    fn required_size_info_chains_only_explicit_plans() {
+        // The one helper every compute/vertex/fragment/mesh creator uses
+        // selects the required-size structure from the plan's mode (RFC 0024).
+        for (width, mode, chained) in [
+            (32, SubgroupSizeMode::Explicit, Some(32)),
+            (64, SubgroupSizeMode::Explicit, Some(64)),
+            (32, SubgroupSizeMode::DefaultWidthFallback, None),
+            (64, SubgroupSizeMode::DefaultWidthFallback, None),
+        ] {
+            let plan = SubgroupSizePlan { width, mode };
+            let info = required_size_info(plan);
+            assert_eq!(
+                info.as_ref().map(|info| info.required_subgroup_size),
+                chained,
+                "{width} {mode:?}"
+            );
+            assert_eq!(plan.required_size_width(), chained, "{width} {mode:?}");
+        }
+    }
+
+    #[test]
+    fn subgroup_stage_flags_keep_full_subgroups_only_for_mesh_with_a_width() {
+        let explicit = Some(SubgroupSizePlan {
+            width: 64,
+            mode: SubgroupSizeMode::Explicit,
+        });
+        let fallback = Some(SubgroupSizePlan {
+            width: 32,
+            mode: SubgroupSizeMode::DefaultWidthFallback,
+        });
+        let full = vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS;
+        let none = vk::PipelineShaderStageCreateFlags::empty();
+        // Mesh keeps REQUIRE_FULL_SUBGROUPS in both modes (02759 for fallback).
+        assert_eq!(subgroup_stage_flags(true, explicit), full);
+        assert_eq!(subgroup_stage_flags(true, fallback), full);
+        assert_eq!(subgroup_stage_flags(true, None), none);
+        // Vertex never sets it, with or without a width.
+        assert_eq!(subgroup_stage_flags(false, explicit), none);
+        assert_eq!(subgroup_stage_flags(false, fallback), none);
+        assert_eq!(subgroup_stage_flags(false, None), none);
+    }
 
     #[test]
     fn clamp_dispatch_spirv_has_valid_header_and_passes_spirv_val_if_installed() {

@@ -15,8 +15,10 @@ use ash::ext::descriptor_buffer;
 use ash::vk;
 
 use crate::context::Context;
-use crate::pipeline::{BindingKind, DescriptorLayout};
+use crate::pipeline::{BindingKind, DescriptorLayout, DescriptorPool};
 use crate::resources::{Allocator, Buffer, MemoryKind};
+use crate::texture::{self, SlotCounts, TextureBindingPath};
+use gfx10_spv::spirv::TextureReflection;
 
 /// Usage bit for buffer and image descriptors.
 pub const DESCRIPTOR_BUFFER_USAGE: vk::BufferUsageFlags =
@@ -570,6 +572,328 @@ impl Heap {
     }
 }
 
+/// The selected storage of RFC 0005's fixed texture set (RFC 0023).
+pub(crate) enum FixedSetBackend {
+    DescriptorBuffer {
+        loader: DescriptorBuffer,
+        heap: Heap,
+        offset: u64,
+    },
+    Legacy {
+        pool: DescriptorPool,
+        set: vk::DescriptorSet,
+    },
+}
+
+/// RFC 0005's fixed set built on whichever backend the device selects: the
+/// existing `VK_EXT_descriptor_buffer` heap or an update-after-bind descriptor
+/// set (RFC 0023). Shared by `VkHost` and the direct `texload`/`texsample`
+/// paths.
+pub struct FixedTextureSet {
+    pub(crate) backend: FixedSetBackend,
+    layout: DescriptorLayout,
+    counts: SlotCounts,
+    path: TextureBindingPath,
+}
+
+impl FixedTextureSet {
+    /// Build the fixed set for `wanted` slots on `context`'s selected backend.
+    pub fn new(
+        context: &Context,
+        allocator: &Allocator,
+        wanted: SlotCounts,
+        stages: vk::ShaderStageFlags,
+    ) -> Result<Self> {
+        let device = &context.device;
+        let caps = texture::TextureBindingCaps::from_features(&context.features);
+        let (path, fitted) =
+            texture::select_binding(&caps, &context.limits, &context.update_after_bind, wanted)
+                .map_err(|why| anyhow!("texture binding on {}: {why}", context.name))?;
+        match path {
+            TextureBindingPath::DescriptorBuffer => {
+                let loader = DescriptorBuffer::new(context)?;
+                let (counts, layout) =
+                    texture::layout_counts(device, &loader, &context.limits, wanted, stages)?;
+                let heap = match Heap::new(&loader, allocator, &layout, 1) {
+                    Ok(heap) => heap,
+                    Err(error) => {
+                        layout.destroy(device);
+                        return Err(error);
+                    }
+                };
+                let offset = heap
+                    .set_offset(0)
+                    .and_then(|offset| heap.check_offset(offset).map(|()| offset));
+                let offset = match offset {
+                    Ok(offset) => offset,
+                    Err(error) => {
+                        heap.destroy(allocator);
+                        layout.destroy(device);
+                        return Err(error);
+                    }
+                };
+                Ok(Self {
+                    backend: FixedSetBackend::DescriptorBuffer {
+                        loader,
+                        heap,
+                        offset,
+                    },
+                    layout,
+                    counts,
+                    path,
+                })
+            }
+            TextureBindingPath::LegacyUpdateAfterBind => {
+                let counts = fitted;
+                let layout = texture::fixed_layout_legacy(device, stages, counts)?;
+                let pool = match DescriptorPool::new_update_after_bind(device, &layout, 1) {
+                    Ok(pool) => pool,
+                    Err(error) => {
+                        layout.destroy(device);
+                        return Err(error);
+                    }
+                };
+                let set = match pool.allocate_raw(device, &layout) {
+                    Ok(set) => set,
+                    Err(error) => {
+                        pool.destroy(device);
+                        layout.destroy(device);
+                        return Err(error);
+                    }
+                };
+                Ok(Self {
+                    backend: FixedSetBackend::Legacy { pool, set },
+                    layout,
+                    counts,
+                    path,
+                })
+            }
+        }
+    }
+
+    pub fn counts(&self) -> SlotCounts {
+        self.counts
+    }
+
+    pub fn layout_handle(&self) -> vk::DescriptorSetLayout {
+        self.layout.layout
+    }
+
+    pub fn path(&self) -> TextureBindingPath {
+        self.path
+    }
+
+    pub fn uses_descriptor_buffer(&self) -> bool {
+        self.path == TextureBindingPath::DescriptorBuffer
+    }
+
+    pub fn write_sampled_image(
+        &mut self,
+        device: &ash::Device,
+        slot: u32,
+        view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        let counts = self.counts;
+        match &mut self.backend {
+            FixedSetBackend::DescriptorBuffer { loader, heap, .. } => heap.write_sampled_image(
+                loader,
+                0,
+                TextureReflection::IMAGE_BINDING,
+                slot,
+                view,
+                image_layout,
+            ),
+            FixedSetBackend::Legacy { set, .. } => {
+                check_legacy_slot(
+                    BindingKind::SampledImage,
+                    TextureReflection::IMAGE_BINDING,
+                    slot,
+                    counts.images,
+                )?;
+                ensure!(
+                    view != vk::ImageView::null(),
+                    "sampled image slot {slot} needs an image view"
+                );
+                write_legacy_image(
+                    device,
+                    *set,
+                    TextureReflection::IMAGE_BINDING,
+                    slot,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    view,
+                    image_layout,
+                );
+                Ok(())
+            }
+        }
+    }
+
+    pub fn write_storage_image(
+        &mut self,
+        device: &ash::Device,
+        slot: u32,
+        view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        let counts = self.counts;
+        match &mut self.backend {
+            FixedSetBackend::DescriptorBuffer { loader, heap, .. } => heap.write_storage_image(
+                loader,
+                0,
+                TextureReflection::STORAGE_IMAGE_BINDING,
+                slot,
+                view,
+                image_layout,
+            ),
+            FixedSetBackend::Legacy { set, .. } => {
+                check_legacy_slot(
+                    BindingKind::StorageImage,
+                    TextureReflection::STORAGE_IMAGE_BINDING,
+                    slot,
+                    counts.storage_images,
+                )?;
+                ensure!(
+                    view != vk::ImageView::null(),
+                    "storage image slot {slot} needs an image view"
+                );
+                write_legacy_image(
+                    device,
+                    *set,
+                    TextureReflection::STORAGE_IMAGE_BINDING,
+                    slot,
+                    vk::DescriptorType::STORAGE_IMAGE,
+                    view,
+                    image_layout,
+                );
+                Ok(())
+            }
+        }
+    }
+
+    pub fn write_sampler(
+        &mut self,
+        device: &ash::Device,
+        slot: u32,
+        sampler: vk::Sampler,
+    ) -> Result<()> {
+        let counts = self.counts;
+        match &mut self.backend {
+            FixedSetBackend::DescriptorBuffer { loader, heap, .. } => {
+                heap.write_sampler(loader, 0, TextureReflection::SAMPLER_BINDING, slot, sampler)
+            }
+            FixedSetBackend::Legacy { set, .. } => {
+                check_legacy_slot(
+                    BindingKind::Sampler,
+                    TextureReflection::SAMPLER_BINDING,
+                    slot,
+                    counts.samplers,
+                )?;
+                ensure!(
+                    sampler != vk::Sampler::null(),
+                    "sampler slot {slot} needs a sampler"
+                );
+                let info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(TextureReflection::SAMPLER_BINDING)
+                    .dst_array_element(slot)
+                    .descriptor_count(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&info);
+                unsafe { device.update_descriptor_sets(&[write], &[]) };
+                Ok(())
+            }
+        }
+    }
+
+    /// Bind set 0 for `pipeline_layout` on `cmd`. Descriptor buffers bind the
+    /// heap and set its one offset; the legacy set is bound with
+    /// `vkCmdBindDescriptorSets` and no dynamic offsets.
+    pub fn bind(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        pipeline_layout: vk::PipelineLayout,
+    ) {
+        match &self.backend {
+            FixedSetBackend::DescriptorBuffer {
+                loader,
+                heap,
+                offset,
+            } => {
+                let (address, usage) = heap.binding_info();
+                loader.bind(cmd, address, usage);
+                loader.set_offsets(
+                    cmd,
+                    bind_point,
+                    pipeline_layout,
+                    TextureReflection::SET,
+                    0,
+                    &[*offset],
+                );
+            }
+            FixedSetBackend::Legacy { set, .. } => unsafe {
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    bind_point,
+                    pipeline_layout,
+                    TextureReflection::SET,
+                    &[*set],
+                    &[],
+                );
+            },
+        }
+    }
+
+    pub fn destroy(self, device: &ash::Device, allocator: &Allocator) {
+        let Self {
+            backend, layout, ..
+        } = self;
+        match backend {
+            FixedSetBackend::DescriptorBuffer { heap, .. } => heap.destroy(allocator),
+            FixedSetBackend::Legacy { pool, .. } => pool.destroy(device),
+        }
+        layout.destroy(device);
+    }
+}
+
+fn check_legacy_slot(kind: BindingKind, binding: u32, slot: u32, count: u32) -> Result<()> {
+    let label = match kind {
+        BindingKind::Sampler => "sampler slot",
+        BindingKind::StorageImage => "storage image slot",
+        _ => "image slot",
+    };
+    ensure!(
+        slot < count,
+        "{label} {slot} is outside the {count}-entry binding {binding}"
+    );
+    Ok(())
+}
+
+fn write_legacy_image(
+    device: &ash::Device,
+    set: vk::DescriptorSet,
+    binding: u32,
+    slot: u32,
+    descriptor_type: vk::DescriptorType,
+    view: vk::ImageView,
+    image_layout: vk::ImageLayout,
+) {
+    let info = [vk::DescriptorImageInfo::default()
+        .image_view(view)
+        .image_layout(image_layout)];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(binding)
+        .dst_array_element(slot)
+        .descriptor_count(1)
+        .descriptor_type(descriptor_type)
+        .image_info(&info);
+    unsafe { device.update_descriptor_sets(&[write], &[]) };
+}
+
 /// The layout offset of `slot` in `binding`, or why that element cannot be
 /// written. The descriptor-buffer specification packs an array as
 /// `descriptorOffset + arrayElement * descriptorSize`, so one bound element
@@ -590,17 +914,14 @@ fn checked_binding_offset(
         entry.kind == kind,
         "descriptor kind mismatch at binding {binding}"
     );
+    let label = match kind {
+        BindingKind::Sampler => "sampler slot",
+        BindingKind::StorageImage => "storage image slot",
+        _ => "image slot",
+    };
     ensure!(
         slot < entry.count,
-        "{} {} is outside the {}-entry binding {binding}",
-        if kind == BindingKind::Sampler {
-            "sampler slot"
-        } else if kind == BindingKind::StorageImage {
-            "storage image slot"
-        } else {
-            "image slot"
-        },
-        slot,
+        "{label} {slot} is outside the {}-entry binding {binding}",
         entry.count
     );
     let offset = (slot as u64)
@@ -884,5 +1205,28 @@ mod tests {
         assert!(heap.check_offset(48).is_err());
         assert!(heap.check_offset(33).is_err());
         assert!(heap.check_offset(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn legacy_slots_use_the_same_bounds_names_as_the_descriptor_buffer_path() {
+        assert!(check_legacy_slot(BindingKind::SampledImage, 0, 3, 4).is_ok());
+        assert_eq!(
+            check_legacy_slot(BindingKind::SampledImage, 0, 4, 4)
+                .unwrap_err()
+                .to_string(),
+            "image slot 4 is outside the 4-entry binding 0"
+        );
+        assert_eq!(
+            check_legacy_slot(BindingKind::Sampler, 1, 4, 4)
+                .unwrap_err()
+                .to_string(),
+            "sampler slot 4 is outside the 4-entry binding 1"
+        );
+        assert_eq!(
+            check_legacy_slot(BindingKind::StorageImage, 2, 4, 4)
+                .unwrap_err()
+                .to_string(),
+            "storage image slot 4 is outside the 4-entry binding 2"
+        );
     }
 }

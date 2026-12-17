@@ -1,6 +1,8 @@
 //! Shared Vulkan context (V2a): instance, validation, device selection,
 //! device, queue and surface. One setup for every host tool (M4/M6).
 
+use crate::diagnostics::{Capability, RequiredCapabilities};
+use crate::platform;
 use anyhow::{anyhow, Result};
 use ash::{vk, Entry};
 use std::ffi::CStr;
@@ -11,8 +13,11 @@ use windows_sys::Win32::Foundation::{HINSTANCE, HWND};
 
 /// The window a surface is created from.
 ///
-/// Only Win32 is implemented; the type exists on every platform so `Context`
-/// and every headless demo compile everywhere.
+/// Win32 uses the window and module instance handles. macOS borrows a
+/// `CAMetalLayer` pointer; the layer must outlive this context and every
+/// surface and swapchain created from it (RFC 0022 section 6.1). The type
+/// exists on every platform so `Context` and every headless demo compile
+/// everywhere.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
 pub struct WindowTarget {
@@ -20,8 +25,27 @@ pub struct WindowTarget {
     pub hinstance: HINSTANCE,
 }
 
-/// No window backend is implemented off Windows yet.
-#[cfg(not(windows))]
+/// A borrowed `CAMetalLayer` pointer, owned by the caller's
+/// [`crate::macos::Window`]. `Context` never retains or releases AppKit
+/// objects; the layer must outlive the context and every surface/swapchain
+/// created from it.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+pub struct WindowTarget {
+    /// Borrowed `CAMetalLayer` pointer bits; owned by the caller's window.
+    pub layer: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl WindowTarget {
+    /// A window target borrowing the raw `CAMetalLayer` pointer bits.
+    pub const fn from_layer(layer: usize) -> Self {
+        Self { layer }
+    }
+}
+
+/// No window backend is implemented on this platform yet.
+#[cfg(not(any(windows, target_os = "macos")))]
 #[derive(Clone, Copy, Debug)]
 pub struct WindowTarget;
 
@@ -44,6 +68,15 @@ pub struct Features {
     pub runtime_descriptor_array: bool,
     /// `descriptorBindingPartiallyBound`, so an unwritten slot reads as zero.
     pub descriptor_binding_partially_bound: bool,
+    /// `descriptorBindingSampledImageUpdateAfterBind`: gates
+    /// `UPDATE_AFTER_BIND` bindings of `SAMPLED_IMAGE`, `SAMPLER` and
+    /// `COMBINED_IMAGE_SAMPLER` descriptors (VUID 03006). Enabled only where
+    /// `VK_EXT_descriptor_buffer` is not available (RFC 0023).
+    pub descriptor_binding_sampled_image_update_after_bind: bool,
+    /// `descriptorBindingStorageImageUpdateAfterBind`: gates update-after-bind
+    /// bindings of `STORAGE_IMAGE` descriptors (VUID 03007). Enabled only
+    /// where `VK_EXT_descriptor_buffer` is not available (RFC 0023).
+    pub descriptor_binding_storage_image_update_after_bind: bool,
     /// `shaderSampledImageArrayNonUniformIndexing`, so a T# slot may differ
     /// per invocation.
     pub shader_sampled_image_array_non_uniform_indexing: bool,
@@ -219,6 +252,312 @@ pub struct Features {
     /// independent image layouts for the depth and stencil aspects of a
     /// combined depth/stencil image.
     pub separate_depth_stencil_layouts: bool,
+    /// `VK_KHR_portability_subset` as advertised and enabled, with the
+    /// portability features the device supports. All false on drivers that do
+    /// not advertise the extension (Windows/Linux), where no portability
+    /// restriction applies.
+    pub portability_subset: PortabilitySubset,
+}
+
+/// Update-after-bind descriptor limits from
+/// `VkPhysicalDeviceVulkan12Properties` and the per-set total from
+/// `VkPhysicalDeviceMaintenance3Properties` (RFC 0023).
+///
+/// The fixed texture set's legacy descriptor-set backend is created with
+/// `VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT`, so its slot
+/// counts are fitted against these limits rather than
+/// `VkPhysicalDeviceLimits::maxPerStageDescriptor*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateAfterBindLimits {
+    pub max_per_stage_descriptor_samplers: u32,
+    pub max_per_stage_descriptor_sampled_images: u32,
+    pub max_per_stage_descriptor_storage_images: u32,
+    /// `VkPhysicalDeviceDescriptorIndexingProperties::maxPerStageUpdateAfterBindResources`.
+    pub max_per_stage_resources: u32,
+    pub max_descriptor_set_samplers: u32,
+    pub max_descriptor_set_sampled_images: u32,
+    pub max_descriptor_set_storage_images: u32,
+    pub max_descriptors_in_all_pools: u32,
+    /// `VkPhysicalDeviceMaintenance3Properties::maxPerSetDescriptors`: the
+    /// maximum total number of descriptors in one descriptor set. This is a
+    /// Maintenance3 limit rather than an update-after-bind limit, stored here
+    /// because it bounds the legacy fixed set's total
+    /// (`images + samplers + storage_images`) together with
+    /// `max_descriptors_in_all_pools`.
+    pub max_per_set_descriptors: u32,
+}
+
+impl UpdateAfterBindLimits {
+    pub fn from_vulkan(
+        properties: &vk::PhysicalDeviceVulkan12Properties<'_>,
+        maintenance3: &vk::PhysicalDeviceMaintenance3Properties<'_>,
+    ) -> Self {
+        Self {
+            max_per_stage_descriptor_samplers: properties
+                .max_per_stage_descriptor_update_after_bind_samplers,
+            max_per_stage_descriptor_sampled_images: properties
+                .max_per_stage_descriptor_update_after_bind_sampled_images,
+            max_per_stage_descriptor_storage_images: properties
+                .max_per_stage_descriptor_update_after_bind_storage_images,
+            max_per_stage_resources: properties.max_per_stage_update_after_bind_resources,
+            max_descriptor_set_samplers: properties.max_descriptor_set_update_after_bind_samplers,
+            max_descriptor_set_sampled_images: properties
+                .max_descriptor_set_update_after_bind_sampled_images,
+            max_descriptor_set_storage_images: properties
+                .max_descriptor_set_update_after_bind_storage_images,
+            max_descriptors_in_all_pools: properties.max_update_after_bind_descriptors_in_all_pools,
+            max_per_set_descriptors: maintenance3.max_per_set_descriptors,
+        }
+    }
+}
+
+/// `VK_KHR_portability_subset` on a portability driver such as MoltenVK
+/// (RFC 0019).
+///
+/// The extension is mandatory whenever the device advertises it, and its
+/// feature struct names optional behaviour the implementation may lack. The
+/// host queries `VkPhysicalDevicePortabilitySubsetFeaturesKHR` once, enables
+/// only the bits the device reports, records the result here, and treats an
+/// unsupported bit as a named refusal rather than assuming the capability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortabilitySubset {
+    /// The device advertised and enabled `VK_KHR_portability_subset`.
+    pub extension: bool,
+    /// `constantAlphaColorBlendFactors`: `CONSTANT_ALPHA` /
+    /// `ONE_MINUS_CONSTANT_ALPHA` as colour source or destination factors.
+    pub constant_alpha_color_blend_factors: bool,
+    /// `events`: Vulkan event objects.
+    pub events: bool,
+    /// `imageViewFormatReinterpretation`: views whose format differs from the image.
+    pub image_view_format_reinterpretation: bool,
+    /// `imageViewFormatSwizzle`: image view component swizzles.
+    pub image_view_format_swizzle: bool,
+    /// `imageView2DOn3DImage`: a 2D view of a 3D image.
+    pub image_view_2d_on_3d_image: bool,
+    /// `multisampleArrayImage`: multisampled array images.
+    pub multisample_array_image: bool,
+    /// `mutableComparisonSamplers`: comparison state toggled on a sampler.
+    pub mutable_comparison_samplers: bool,
+    /// `pointPolygons`: point polygon rasterization mode.
+    pub point_polygons: bool,
+    /// `samplerMipLodBias`: non-zero sampler mipmap LOD bias.
+    pub sampler_mip_lod_bias: bool,
+    /// `separateStencilMaskRef`: different front and back stencil masks.
+    pub separate_stencil_mask_ref: bool,
+    /// `shaderSampleRateInterpolationFunctions`: sample-rate interpolation.
+    pub shader_sample_rate_interpolation_functions: bool,
+    /// `tessellationIsolines`: isoline tessellation.
+    pub tessellation_isolines: bool,
+    /// `tessellationPointMode`: point tessellation mode.
+    pub tessellation_point_mode: bool,
+    /// `triangleFans`: triangle fan primitive topology.
+    pub triangle_fans: bool,
+    /// `vertexAttributeAccessBeyondStride`: vertex attribute reads past stride.
+    pub vertex_attribute_access_beyond_stride: bool,
+    /// `VkPhysicalDevicePortabilitySubsetPropertiesKHR::minVertexInputBindingStrideAlignment`
+    /// (0 without the extension).
+    pub min_vertex_input_binding_stride_alignment: u32,
+}
+
+impl PortabilitySubset {
+    /// Read the feature bits the device reports. Without the extension every
+    /// field is false and no portability restriction is claimed.
+    pub fn from_vulkan(
+        extension: bool,
+        features: &vk::PhysicalDevicePortabilitySubsetFeaturesKHR<'_>,
+    ) -> Self {
+        if !extension {
+            return Self::default();
+        }
+        let bit = |value: vk::Bool32| value == vk::TRUE;
+        Self {
+            extension: true,
+            constant_alpha_color_blend_factors: bit(features.constant_alpha_color_blend_factors),
+            events: bit(features.events),
+            image_view_format_reinterpretation: bit(features.image_view_format_reinterpretation),
+            image_view_format_swizzle: bit(features.image_view_format_swizzle),
+            image_view_2d_on_3d_image: bit(features.image_view2_d_on3_d_image),
+            multisample_array_image: bit(features.multisample_array_image),
+            mutable_comparison_samplers: bit(features.mutable_comparison_samplers),
+            point_polygons: bit(features.point_polygons),
+            sampler_mip_lod_bias: bit(features.sampler_mip_lod_bias),
+            separate_stencil_mask_ref: bit(features.separate_stencil_mask_ref),
+            shader_sample_rate_interpolation_functions: bit(
+                features.shader_sample_rate_interpolation_functions
+            ),
+            tessellation_isolines: bit(features.tessellation_isolines),
+            tessellation_point_mode: bit(features.tessellation_point_mode),
+            triangle_fans: bit(features.triangle_fans),
+            vertex_attribute_access_beyond_stride: bit(
+                features.vertex_attribute_access_beyond_stride
+            ),
+            min_vertex_input_binding_stride_alignment: 0,
+        }
+    }
+
+    /// A fresh `VkPhysicalDevicePortabilitySubsetFeaturesKHR` enabling exactly
+    /// the bits this value records as supported; unsupported bits stay false.
+    pub fn enable_info(&self) -> vk::PhysicalDevicePortabilitySubsetFeaturesKHR<'static> {
+        let enabled = |value: bool| {
+            if self.extension && value {
+                vk::TRUE
+            } else {
+                vk::FALSE
+            }
+        };
+        let mut info = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+        info.constant_alpha_color_blend_factors = enabled(self.constant_alpha_color_blend_factors);
+        info.events = enabled(self.events);
+        info.image_view_format_reinterpretation = enabled(self.image_view_format_reinterpretation);
+        info.image_view_format_swizzle = enabled(self.image_view_format_swizzle);
+        info.image_view2_d_on3_d_image = enabled(self.image_view_2d_on_3d_image);
+        info.multisample_array_image = enabled(self.multisample_array_image);
+        info.mutable_comparison_samplers = enabled(self.mutable_comparison_samplers);
+        info.point_polygons = enabled(self.point_polygons);
+        info.sampler_mip_lod_bias = enabled(self.sampler_mip_lod_bias);
+        info.separate_stencil_mask_ref = enabled(self.separate_stencil_mask_ref);
+        info.shader_sample_rate_interpolation_functions =
+            enabled(self.shader_sample_rate_interpolation_functions);
+        info.tessellation_isolines = enabled(self.tessellation_isolines);
+        info.tessellation_point_mode = enabled(self.tessellation_point_mode);
+        info.triangle_fans = enabled(self.triangle_fans);
+        info.vertex_attribute_access_beyond_stride =
+            enabled(self.vertex_attribute_access_beyond_stride);
+        info
+    }
+
+    fn effective(&self, supported: bool) -> bool {
+        !self.extension || supported
+    }
+
+    /// Constant-alpha colour blend factors are usable (VUIDs 04454/04455).
+    pub fn allows_constant_alpha_color_blend_factors(&self) -> bool {
+        self.effective(self.constant_alpha_color_blend_factors)
+    }
+
+    /// Views may use a format different from the image (sRGB/linear partner,
+    /// `R64_UINT` over `R32G32_UINT`).
+    pub fn allows_image_view_format_reinterpretation(&self) -> bool {
+        self.effective(self.image_view_format_reinterpretation)
+    }
+
+    /// Views may swizzle components (the A8 fallback slot view relies on it).
+    pub fn allows_image_view_format_swizzle(&self) -> bool {
+        self.effective(self.image_view_format_swizzle)
+    }
+
+    /// Samplers may request a non-zero mipmap LOD bias.
+    pub fn allows_sampler_mip_lod_bias(&self) -> bool {
+        self.effective(self.sampler_mip_lod_bias)
+    }
+
+    /// Multisampled array images (`sampleCount > 1` and `arrayLayers > 1`).
+    pub fn allows_multisample_array_image(&self) -> bool {
+        self.effective(self.multisample_array_image)
+    }
+
+    /// Samplers may carry comparison state (`compareEnable = VK_TRUE`).
+    pub fn allows_mutable_comparison_samplers(&self) -> bool {
+        self.effective(self.mutable_comparison_samplers)
+    }
+
+    /// The effective `maxSamplerLodBias`: zero where the portability subset
+    /// is enabled and `samplerMipLodBias` is not supported.
+    pub fn effective_max_sampler_lod_bias(&self, max_lod_bias: f32) -> f32 {
+        if self.allows_sampler_mip_lod_bias() {
+            max_lod_bias
+        } else {
+            0.0
+        }
+    }
+
+    /// Vertex binding stride alignment the device requires (1 when the
+    /// extension is not advertised or reports no restriction).
+    pub fn min_vertex_stride_alignment(&self) -> u32 {
+        if self.extension {
+            self.min_vertex_input_binding_stride_alignment.max(1)
+        } else {
+            1
+        }
+    }
+
+    /// One probe row per portability subset flag; no flag rows are emitted
+    /// when the extension is not advertised.
+    pub fn capability_rows(&self) -> Vec<Capability> {
+        let mut rows = vec![Capability::optional("portabilitySubset", self.extension)];
+        if !self.extension {
+            return rows;
+        }
+        let flags = [
+            (
+                "portabilitySubset.constantAlphaColorBlendFactors",
+                self.constant_alpha_color_blend_factors,
+            ),
+            ("portabilitySubset.events", self.events),
+            (
+                "portabilitySubset.imageViewFormatReinterpretation",
+                self.image_view_format_reinterpretation,
+            ),
+            (
+                "portabilitySubset.imageViewFormatSwizzle",
+                self.image_view_format_swizzle,
+            ),
+            (
+                "portabilitySubset.imageView2DOn3DImage",
+                self.image_view_2d_on_3d_image,
+            ),
+            (
+                "portabilitySubset.multisampleArrayImage",
+                self.multisample_array_image,
+            ),
+            (
+                "portabilitySubset.mutableComparisonSamplers",
+                self.mutable_comparison_samplers,
+            ),
+            ("portabilitySubset.pointPolygons", self.point_polygons),
+            (
+                "portabilitySubset.samplerMipLodBias",
+                self.sampler_mip_lod_bias,
+            ),
+            (
+                "portabilitySubset.separateStencilMaskRef",
+                self.separate_stencil_mask_ref,
+            ),
+            (
+                "portabilitySubset.shaderSampleRateInterpolationFunctions",
+                self.shader_sample_rate_interpolation_functions,
+            ),
+            (
+                "portabilitySubset.tessellationIsolines",
+                self.tessellation_isolines,
+            ),
+            (
+                "portabilitySubset.tessellationPointMode",
+                self.tessellation_point_mode,
+            ),
+            ("portabilitySubset.triangleFans", self.triangle_fans),
+            (
+                "portabilitySubset.vertexAttributeAccessBeyondStride",
+                self.vertex_attribute_access_beyond_stride,
+            ),
+        ];
+        rows.extend(
+            flags
+                .into_iter()
+                .map(|(name, supported)| Capability::optional(name, supported)),
+        );
+        rows.push(
+            Capability::optional(
+                "portabilitySubset.minVertexInputBindingStrideAlignment",
+                self.min_vertex_input_binding_stride_alignment >= 1,
+            )
+            .detail(format!(
+                "{} byte(s)",
+                self.min_vertex_input_binding_stride_alignment
+            )),
+        );
+        rows
+    }
 }
 
 impl Features {
@@ -505,6 +844,341 @@ impl SubgroupOps {
     };
 }
 
+/// How an exact subgroup-width request is provided to a pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubgroupSizeMode {
+    /// Chain `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` carrying
+    /// the requested width.
+    Explicit,
+    /// Omit the required-size structure. The device's reported default
+    /// subgroup width equals the requested width.
+    DefaultWidthFallback,
+}
+
+/// The subgroup-size strategy selected for a requested width.
+///
+/// `width` is always the requested width. Callers chain the required-size
+/// structure only when [`Self::required_size_width`] returns `Some`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubgroupSizePlan {
+    pub width: u32,
+    pub mode: SubgroupSizeMode,
+}
+
+impl SubgroupSizePlan {
+    /// The width to chain in `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`,
+    /// or `None` when the pipeline is created without that structure.
+    ///
+    /// `Explicit` chains the requested width; `DefaultWidthFallback` omits the
+    /// structure so the implementation uses its default width. Gantry never
+    /// sets `ALLOW_VARYING_SUBGROUP_SIZE_BIT`.
+    pub fn required_size_width(self) -> Option<u32> {
+        match self.mode {
+            SubgroupSizeMode::Explicit => Some(self.width),
+            SubgroupSizeMode::DefaultWidthFallback => None,
+        }
+    }
+}
+
+/// Why a requested exact subgroup width cannot be provided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubgroupSizeRefusal {
+    /// The width is zero or not a power of two.
+    InvalidWidth,
+    /// Explicit stage size control is available, but the width is outside
+    /// `minSubgroupSize..=maxSubgroupSize`.
+    UnsupportedWidth,
+    /// `subgroupSizeControl` is unavailable and the width is not the device's
+    /// reported default subgroup width.
+    MissingSizeControl,
+    /// The stage is not in the device's `supportedStages`.
+    MissingStage,
+    /// `subgroupSizeControl` is enabled, but the stage is absent from
+    /// `requiredSubgroupSizeStages` and the width is not the device's reported
+    /// default subgroup width.
+    MissingStageControl,
+    /// A required subgroup operation or `subgroupBroadcastDynamicId` is
+    /// unsupported.
+    MissingOperations,
+    /// `REQUIRE_FULL_SUBGROUPS_BIT` needs `computeFullSubgroups`.
+    MissingFullSubgroups,
+    /// The workgroup size violates the subgroup-size workgroup constraints
+    /// (`VUID-VkPipelineShaderStageCreateInfo-pNext-02756`,
+    /// `-pNext-02757`, or `-flags-02759`), or the workgroup size is unknown.
+    WorkgroupSize,
+}
+
+impl SubgroupSizeRefusal {
+    /// A short stable description of the refusal reason.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidWidth => "subgroup width is zero or not a power of two",
+            Self::UnsupportedWidth => {
+                "subgroup width is outside the device's minSubgroupSize..=maxSubgroupSize range"
+            }
+            Self::MissingSizeControl => {
+                "device lacks subgroupSizeControl and the width is not its default subgroup size"
+            }
+            Self::MissingStage => "shader stage lacks subgroup operations support",
+            Self::MissingStageControl => {
+                "stage lacks requiredSubgroupSizeStages support and the width is not the device's default subgroup size"
+            }
+            Self::MissingOperations => "required subgroup operations are not supported",
+            Self::MissingFullSubgroups => "computeFullSubgroups is not supported",
+            Self::WorkgroupSize => "workgroup size violates the subgroup-size constraints",
+        }
+    }
+}
+
+impl std::fmt::Display for SubgroupSizeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for SubgroupSizeRefusal {}
+
+/// The capability snapshot the pure subgroup-size decision reads.
+///
+/// Copied from [`Features`] for [`Context`] callers, or from
+/// `vkhost::shaders::SubgroupCaps` for `VkHost` callers, so both share one
+/// predicate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubgroupSizeCapabilities {
+    pub(crate) subgroup_size_control: bool,
+    pub(crate) compute_full_subgroups: bool,
+    pub(crate) min_subgroup_size: u32,
+    pub(crate) max_subgroup_size: u32,
+    pub(crate) max_compute_workgroup_subgroups: u32,
+    pub(crate) required_subgroup_size_stages: vk::ShaderStageFlags,
+    pub(crate) default_subgroup_size: u32,
+    pub(crate) supported_stages: vk::ShaderStageFlags,
+    pub(crate) supported_operations: vk::SubgroupFeatureFlags,
+    pub(crate) subgroup_broadcast_dynamic_id: bool,
+}
+
+impl SubgroupSizeCapabilities {
+    pub(crate) fn from_features(features: &Features) -> Self {
+        Self {
+            subgroup_size_control: features.subgroup_size_control,
+            compute_full_subgroups: features.compute_full_subgroups,
+            min_subgroup_size: features.min_subgroup_size,
+            max_subgroup_size: features.max_subgroup_size,
+            max_compute_workgroup_subgroups: features.max_compute_workgroup_subgroups,
+            required_subgroup_size_stages: features.required_subgroup_size_stages,
+            default_subgroup_size: features.subgroup_size,
+            supported_stages: features.subgroup_supported_stages,
+            supported_operations: features.subgroup_supported_operations,
+            subgroup_broadcast_dynamic_id: features.subgroup_broadcast_dynamic_id,
+        }
+    }
+}
+
+/// The subgroup operations one request requires: exact feature flags plus
+/// whether a mask-relative broadcast needs `subgroupBroadcastDynamicId`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubgroupSizeOps {
+    pub(crate) operations: vk::SubgroupFeatureFlags,
+    pub(crate) broadcast_dynamic_id: bool,
+}
+
+impl SubgroupOps {
+    /// The capability requirement this operation set asks of the device.
+    /// `BASIC` is always required, matching `Context`'s compute wave-state
+    /// contract. `VkHost` instead passes the exact flags its SPIR-V scan
+    /// found, which may be empty when a pinned module performs no subgroup
+    /// operations.
+    pub(crate) fn requirements(self) -> SubgroupSizeOps {
+        let mut operations = vk::SubgroupFeatureFlags::BASIC;
+        if self.ballot {
+            operations |= vk::SubgroupFeatureFlags::BALLOT;
+        }
+        if self.shuffle {
+            operations |= vk::SubgroupFeatureFlags::SHUFFLE;
+        }
+        if self.arithmetic {
+            operations |= vk::SubgroupFeatureFlags::ARITHMETIC;
+        }
+        SubgroupSizeOps {
+            operations,
+            broadcast_dynamic_id: self.broadcast_dynamic_id,
+        }
+    }
+}
+
+impl Features {
+    /// Decide how an exact subgroup width `width` for `stage` is satisfied.
+    ///
+    /// This is the shared pure capability decision behind
+    /// [`Context::compute_subgroup_size_plan_ops`] and `VkHost`. It never
+    /// silently accepts a different width:
+    ///
+    /// 1. **Explicit**: when `subgroupSizeControl` is enabled and `stage` is in
+    ///    `requiredSubgroupSizeStages`, the width must be a power of two inside
+    ///    `minSubgroupSize..=maxSubgroupSize`, the stage and `operations` must
+    ///    be supported, `require_full_subgroups` needs `computeFullSubgroups`,
+    ///    and the workgroup must satisfy the explicit-chain VUIDs
+    ///    (`02756`/`02757`). The returned plan chains
+    ///    `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`.
+    /// 2. **Exact default-width fallback**: otherwise the request is accepted
+    ///    only when `width` is a power of two equal to the reported default
+    ///    `subgroupSize`, `stage`, `operations` and `subgroupBroadcastDynamicId`
+    ///    are supported, and for `require_full_subgroups` `computeFullSubgroups`
+    ///    is supported and the mesh X size is a multiple of `width` (`02759`).
+    ///    The plan omits the required-size structure and never sets
+    ///    `ALLOW_VARYING_SUBGROUP_SIZE_BIT`.
+    /// 3. Otherwise a specific [`SubgroupSizeRefusal`] names the missing
+    ///    capability or constraint.
+    ///
+    /// Workgroup constraints are checked only when `local_size` is `Some`;
+    /// `None` skips them, matching [`Context::compute_subgroup_size_plan_ops`]
+    /// (which has no module `LocalSize`). `VkHost` and the mesh checks always
+    /// enforce them with a resolved `LocalSize`.
+    ///
+    /// **Spec caveat:** Gantry emits SPIR-V 1.6, so a stage created without
+    /// the required-size structure still permits varying subgroup sizes in
+    /// `[minSubgroupSize, maxSubgroupSize]` (Shaders "Varying Subgroup Size").
+    /// The fallback is guaranteed exact when the range is a singleton; on a
+    /// wider range such as MoltenVK's `4..=32` with default `32`, it relies on
+    /// the implementation honoring its advertised default width. Hardware
+    /// validation on Apple Silicon is the evidence; this is not general
+    /// Vulkan subgroup-size pinning.
+    pub fn subgroup_size_plan(
+        &self,
+        width: u32,
+        stage: vk::ShaderStageFlags,
+        operations: SubgroupOps,
+        require_full_subgroups: bool,
+        local_size: Option<[u32; 3]>,
+    ) -> std::result::Result<SubgroupSizePlan, SubgroupSizeRefusal> {
+        plan_subgroup_size(
+            &SubgroupSizeCapabilities::from_features(self),
+            width,
+            stage,
+            operations.requirements(),
+            require_full_subgroups,
+            local_size,
+            local_size.is_some(),
+        )
+    }
+}
+
+/// The shared pure subgroup-size decision.
+///
+/// `check_workgroup` is false only when the caller has no module `LocalSize`
+/// ([`Context`]'s compute-side capability check and
+/// [`Features::subgroup_size_plan`] with `local_size: None`); `VkHost` and the
+/// mesh checks always enforce the workgroup constraints.
+pub(crate) fn plan_subgroup_size(
+    caps: &SubgroupSizeCapabilities,
+    requested: u32,
+    stage: vk::ShaderStageFlags,
+    ops: SubgroupSizeOps,
+    require_full_subgroups: bool,
+    local_size: Option<[u32; 3]>,
+    check_workgroup: bool,
+) -> std::result::Result<SubgroupSizePlan, SubgroupSizeRefusal> {
+    if requested == 0 || !requested.is_power_of_two() {
+        return Err(SubgroupSizeRefusal::InvalidWidth);
+    }
+    let operations_supported = caps.supported_operations.contains(ops.operations)
+        && (!ops.broadcast_dynamic_id || caps.subgroup_broadcast_dynamic_id);
+    let ops_used = !ops.operations.is_empty() || ops.broadcast_dynamic_id;
+    let explicit_stage_control =
+        caps.subgroup_size_control && caps.required_subgroup_size_stages.contains(stage);
+    if explicit_stage_control {
+        if requested < caps.min_subgroup_size || requested > caps.max_subgroup_size {
+            return Err(SubgroupSizeRefusal::UnsupportedWidth);
+        }
+        // Preserve VkHost's existing explicit behavior: a module that
+        // declares no subgroup operations does not gain a subgroup-stage gate
+        // (Module::check only gates stage/ops when the module uses them).
+        if ops_used && !caps.supported_stages.contains(stage) {
+            return Err(SubgroupSizeRefusal::MissingStage);
+        }
+        if !operations_supported {
+            return Err(SubgroupSizeRefusal::MissingOperations);
+        }
+        if require_full_subgroups && !caps.compute_full_subgroups {
+            return Err(SubgroupSizeRefusal::MissingFullSubgroups);
+        }
+        if check_workgroup {
+            check_explicit_subgroup_workgroup(caps, requested, stage, local_size)?;
+        }
+        return Ok(SubgroupSizePlan {
+            width: requested,
+            mode: SubgroupSizeMode::Explicit,
+        });
+    }
+    // Explicit stage size control is unavailable. Accept only the exact
+    // device-reported default width; never a different width.
+    if requested != caps.default_subgroup_size {
+        return Err(if caps.subgroup_size_control {
+            SubgroupSizeRefusal::MissingStageControl
+        } else {
+            SubgroupSizeRefusal::MissingSizeControl
+        });
+    }
+    if !caps.supported_stages.contains(stage) {
+        return Err(SubgroupSizeRefusal::MissingStage);
+    }
+    if !operations_supported {
+        return Err(SubgroupSizeRefusal::MissingOperations);
+    }
+    if require_full_subgroups {
+        if !caps.compute_full_subgroups {
+            return Err(SubgroupSizeRefusal::MissingFullSubgroups);
+        }
+        if check_workgroup {
+            let Some([lx, _, _]) = local_size else {
+                return Err(SubgroupSizeRefusal::WorkgroupSize);
+            };
+            // Without the required-size structure, REQUIRE_FULL_SUBGROUPS
+            // requires X to be a multiple of the default subgroup size
+            // (VUID-VkPipelineShaderStageCreateInfo-flags-02759). The
+            // explicit-only 02756 product bound does not apply.
+            if lx % requested != 0 {
+                return Err(SubgroupSizeRefusal::WorkgroupSize);
+            }
+        }
+    }
+    Ok(SubgroupSizePlan {
+        width: requested,
+        mode: SubgroupSizeMode::DefaultWidthFallback,
+    })
+}
+
+fn check_explicit_subgroup_workgroup(
+    caps: &SubgroupSizeCapabilities,
+    width: u32,
+    stage: vk::ShaderStageFlags,
+    local_size: Option<[u32; 3]>,
+) -> std::result::Result<(), SubgroupSizeRefusal> {
+    if stage == vk::ShaderStageFlags::COMPUTE {
+        let Some([lx, ly, lz]) = local_size else {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        };
+        let threads = u128::from(lx) * u128::from(ly) * u128::from(lz);
+        let max_threads = u128::from(width) * u128::from(caps.max_compute_workgroup_subgroups);
+        if threads > max_threads {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        }
+    } else if stage == vk::ShaderStageFlags::MESH_EXT {
+        let Some([lx, ly, lz]) = local_size else {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        };
+        if lx % width != 0 {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        }
+        let invocations = u128::from(lx) * u128::from(ly) * u128::from(lz);
+        let max_invocations = u128::from(width) * u128::from(caps.max_compute_workgroup_subgroups);
+        if invocations > max_invocations {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        }
+    }
+    Ok(())
+}
+
 pub struct Context {
     pub entry: Entry,
     pub instance: ash::Instance,
@@ -514,6 +1188,8 @@ pub struct Context {
     pub family: u32,
     pub name: String,
     pub limits: vk::PhysicalDeviceLimits,
+    /// Update-after-bind descriptor limits (RFC 0023).
+    pub update_after_bind: UpdateAfterBindLimits,
     pub features: Features,
     pub surface: Option<vk::SurfaceKHR>,
     pub external_memory_host: Option<ash::ext::external_memory_host::Device>,
@@ -568,7 +1244,8 @@ impl Context {
         device: Option<usize>,
         window: Option<WindowTarget>,
     ) -> Result<Self> {
-        let entry = unsafe { Entry::load()? };
+        let entry = platform::load_entry()?;
+        let instance_portability = platform::portability_enumeration(&entry);
         let app = vk::ApplicationInfo::default()
             .application_name(c"vulkan-backend")
             .api_version(vk::make_api_version(0, 1, 3, 0));
@@ -584,10 +1261,27 @@ impl Context {
         }
 
         let mut extensions: Vec<*const std::ffi::c_char> = Vec::new();
+        if let Some(name) = instance_portability.extension_name() {
+            extensions.push(name.as_ptr());
+        }
         if window.is_some() {
             extensions.push(ash::khr::surface::NAME.as_ptr());
             #[cfg(windows)]
             extensions.push(ash::khr::win32_surface::NAME.as_ptr());
+            #[cfg(target_os = "macos")]
+            {
+                let offered = unsafe { entry.enumerate_instance_extension_properties(None)? };
+                let has_metal = offered.iter().any(|extension| {
+                    unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }.to_string_lossy()
+                        == "VK_EXT_metal_surface"
+                });
+                if !has_metal {
+                    return Err(anyhow!(
+                        "VK_EXT_metal_surface is not offered by the Vulkan loader/ICD; macOS window presentation requires MoltenVK with VK_EXT_metal_surface"
+                    ));
+                }
+                extensions.push(ash::ext::metal_surface::NAME.as_ptr());
+            }
         }
         if enable {
             extensions.push(ash::ext::debug_utils::NAME.as_ptr());
@@ -607,6 +1301,7 @@ impl Context {
         let mut instance_messenger = debug_messenger_info();
         let instance_debug_messenger = debug_messenger_info();
         let mut instance_info = vk::InstanceCreateInfo::default()
+            .flags(instance_portability.flags())
             .application_info(&app)
             .enabled_extension_names(&extensions)
             .enabled_layer_names(&layer_names);
@@ -626,10 +1321,9 @@ impl Context {
         };
 
         let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
-        let surface = if window.is_some() {
+        let surface = if let Some(target) = window {
             #[cfg(windows)]
             {
-                let target = window.expect("window requested");
                 let win32_fn = ash::khr::win32_surface::Instance::new(&entry, &instance);
                 Some(unsafe {
                     win32_fn.create_win32_surface(
@@ -640,8 +1334,21 @@ impl Context {
                     )?
                 })
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             {
+                if target.layer == 0 {
+                    return Err(anyhow!("window target has no CAMetalLayer"));
+                }
+                let metal = ash::ext::metal_surface::Instance::new(&entry, &instance);
+                let info = vk::MetalSurfaceCreateInfoEXT::default()
+                    .layer(target.layer as *const vk::CAMetalLayer);
+                let surface = unsafe { metal.create_metal_surface(&info, None) }
+                    .map_err(|error| anyhow!("vkCreateMetalSurfaceEXT failed: {error}"))?;
+                Some(surface)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = target;
                 return Err(anyhow!(
                     "a window was requested, but no surface backend exists on this platform"
                 ));
@@ -651,6 +1358,7 @@ impl Context {
         };
 
         let mut candidates: Vec<(i32, vk::PhysicalDevice, u32, String)> = Vec::new();
+        let mut rejected: Vec<String> = Vec::new();
         for (index, pd) in unsafe { instance.enumerate_physical_devices()? }
             .iter()
             .enumerate()
@@ -659,7 +1367,15 @@ impl Context {
                 continue;
             }
             let props = unsafe { instance.get_physical_device_properties(*pd) };
+            let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
             if props.api_version < vk::make_api_version(0, 1, 3, 0) {
+                let major = vk::api_version_major(props.api_version);
+                let minor = vk::api_version_minor(props.api_version);
+                rejected.push(format!(
+                    "device {index} ({name}): API {major}.{minor} below Vulkan 1.3"
+                ));
                 continue;
             }
             let extensions: Vec<String> = unsafe {
@@ -675,6 +1391,9 @@ impl Context {
             };
             // A surface needs VK_KHR_swapchain; a headless context does not.
             if surface.is_some() && !extensions.iter().any(|name| name == "VK_KHR_swapchain") {
+                rejected.push(format!(
+                    "device {index} ({name}): missing VK_KHR_swapchain for the window surface"
+                ));
                 continue;
             }
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -683,11 +1402,13 @@ impl Context {
                 .push_next(&mut v12)
                 .push_next(&mut v13);
             unsafe { instance.get_physical_device_features2(*pd, &mut features) };
-            let required = v13.dynamic_rendering == vk::TRUE
-                && v13.synchronization2 == vk::TRUE
-                && v12.timeline_semaphore == vk::TRUE
-                && v12.buffer_device_address == vk::TRUE;
-            if !required {
+            let required = RequiredCapabilities::from_vulkan(props.api_version, &v12, &v13);
+            let missing = required.missing();
+            if !missing.is_empty() {
+                rejected.push(format!(
+                    "device {index} ({name}): missing required {}",
+                    missing.join(", ")
+                ));
                 continue;
             }
             let family = unsafe { instance.get_physical_device_queue_family_properties(*pd) }
@@ -712,6 +1433,14 @@ impl Context {
                     Some(i as u32)
                 });
             let Some(family) = family else {
+                rejected.push(format!(
+                    "device {index} ({name}): no graphics/compute queue{}",
+                    if surface.is_some() {
+                        " with presentation support"
+                    } else {
+                        ""
+                    }
+                ));
                 continue;
             };
             let score = if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
@@ -719,9 +1448,6 @@ impl Context {
             } else {
                 0
             };
-            let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
             candidates.push((score, *pd, family, name));
         }
         let mut best: Option<(i32, vk::PhysicalDevice, u32, String)> = None;
@@ -731,8 +1457,13 @@ impl Context {
             }
         }
         let (_, pd, family, name) = best.ok_or_else(|| {
+            let detail = if rejected.is_empty() {
+                String::new()
+            } else {
+                format!("; rejected: {}", rejected.join(" | "))
+            };
             anyhow!(
-                "no Vulkan 1.3 device with the required features and a graphics/compute queue{}",
+                "no Vulkan 1.3 device with the required features and a graphics/compute queue{}{detail}",
                 if surface.is_some() {
                     " + swapchain"
                 } else {
@@ -780,6 +1511,9 @@ impl Context {
         let image_atomic_int64_extension = device_extensions
             .iter()
             .any(|name| name == "VK_EXT_shader_image_atomic_int64");
+        let portability_subset_extension = device_extensions
+            .iter()
+            .any(|name| name == "VK_KHR_portability_subset");
         let mut query12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut query13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut query_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
@@ -788,6 +1522,7 @@ impl Context {
         let mut query_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut query_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let mut query_img64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+        let mut query_portability = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
         let mut supported = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut query12)
             .push_next(&mut query13);
@@ -809,16 +1544,26 @@ impl Context {
         if image_atomic_int64_extension {
             supported = supported.push_next(&mut query_img64);
         }
+        if portability_subset_extension {
+            supported = supported.push_next(&mut query_portability);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut supported) };
         let s = supported.features;
         let s12 = query12;
         let s13 = query13;
+        let portability_subset =
+            PortabilitySubset::from_vulkan(portability_subset_extension, &query_portability);
+        let mut enabled_portability = portability_subset.enable_info();
         let maintenance5 = maintenance5_extension && query_m5.maintenance5 == vk::TRUE;
         let barycentric_enabled =
             barycentric_extension && query_bary.fragment_shader_barycentric == vk::TRUE;
         let device_fault_enabled = device_fault_extension && query_fault.device_fault == vk::TRUE;
-        let image_atomic_int64_enabled =
-            image_atomic_int64_extension && query_img64.shader_image_int64_atomics == vk::TRUE;
+        // The R64 view over an R32G32 image is format reinterpretation: do
+        // not enable the 64-bit image atomic path where portability subset
+        // says the view format cannot change.
+        let image_atomic_int64_enabled = image_atomic_int64_extension
+            && query_img64.shader_image_int64_atomics == vk::TRUE
+            && portability_subset.allows_image_view_format_reinterpretation();
         let mut enabled_img64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         if image_atomic_int64_enabled {
             enabled_img64.shader_image_int64_atomics = vk::TRUE;
@@ -968,6 +1713,20 @@ impl Context {
         }
         let mut enabled_db = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
         enabled_db.descriptor_buffer = if db_supported { vk::TRUE } else { vk::FALSE };
+        // RFC 0023: the update-after-bind layout/pool only exists on the
+        // legacy backend. Enable the two feature bits only where descriptor
+        // buffers are unavailable, so device creation on DB devices (Windows /
+        // Linux / lavapipe) is unchanged.
+        enabled12.descriptor_binding_sampled_image_update_after_bind = if !db_supported {
+            s12.descriptor_binding_sampled_image_update_after_bind
+        } else {
+            vk::FALSE
+        };
+        enabled12.descriptor_binding_storage_image_update_after_bind = if !db_supported {
+            s12.descriptor_binding_storage_image_update_after_bind
+        } else {
+            vk::FALSE
+        };
 
         // RFC 0006 section 4.6: a wave-state module requests its exact wave
         // width. Record the subgroup properties so `ComputePipeline::new` can
@@ -992,10 +1751,16 @@ impl Context {
             vk::PhysicalDeviceConservativeRasterizationPropertiesEXT::default();
         let mut barycentric_properties =
             vk::PhysicalDeviceFragmentShaderBarycentricPropertiesKHR::default();
+        let mut portability_properties =
+            vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
+        let mut vulkan12_properties = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut maintenance3_properties = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut subgroup_properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup)
             .push_next(&mut size_control)
-            .push_next(&mut minmax);
+            .push_next(&mut minmax)
+            .push_next(&mut vulkan12_properties)
+            .push_next(&mut maintenance3_properties);
         if custom_border_extension {
             subgroup_properties = subgroup_properties.push_next(&mut custom_border_properties);
         }
@@ -1008,15 +1773,29 @@ impl Context {
         if ext_host_mem_extension {
             subgroup_properties = subgroup_properties.push_next(&mut ext_host_mem_properties);
         }
+        if portability_subset_extension {
+            subgroup_properties = subgroup_properties.push_next(&mut portability_properties);
+        }
         unsafe {
             instance.get_physical_device_properties2(pd, &mut subgroup_properties);
         }
         let limits = unsafe { instance.get_physical_device_properties(pd) }.limits;
+        let mut portability_subset = portability_subset;
+        if portability_subset_extension {
+            portability_subset.min_vertex_input_binding_stride_alignment =
+                portability_properties.min_vertex_input_binding_stride_alignment;
+        }
         let enabled = Features {
             robust_buffer_access: core.robust_buffer_access == vk::TRUE,
             descriptor_indexing: s12.descriptor_indexing == vk::TRUE,
             runtime_descriptor_array: s12.runtime_descriptor_array == vk::TRUE,
             descriptor_binding_partially_bound: s12.descriptor_binding_partially_bound == vk::TRUE,
+            descriptor_binding_sampled_image_update_after_bind: enabled12
+                .descriptor_binding_sampled_image_update_after_bind
+                == vk::TRUE,
+            descriptor_binding_storage_image_update_after_bind: enabled12
+                .descriptor_binding_storage_image_update_after_bind
+                == vk::TRUE,
             shader_sampled_image_array_non_uniform_indexing: s12
                 .shader_sampled_image_array_non_uniform_indexing
                 == vk::TRUE,
@@ -1100,6 +1879,7 @@ impl Context {
                 .then_some(ext_host_mem_properties.min_imported_host_pointer_alignment),
             shader_image_int64_atomics: image_atomic_int64_enabled,
             separate_depth_stencil_layouts: enabled12.separate_depth_stencil_layouts == vk::TRUE,
+            portability_subset,
         };
 
         let priorities = [1.0f32];
@@ -1140,6 +1920,9 @@ impl Context {
         if enabled.external_memory_host_alignment.is_some() {
             device_extensions.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        if portability_subset_extension {
+            device_extensions.push(vk::KHR_PORTABILITY_SUBSET_NAME.as_ptr());
+        }
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut enabled12)
@@ -1168,11 +1951,15 @@ impl Context {
         if image_atomic_int64_enabled {
             features = features.push_next(&mut enabled_img64);
         }
+        if portability_subset_extension {
+            features = features.push_next(&mut enabled_portability);
+        }
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)
             .enabled_extension_names(&device_extensions);
         device_info = device_info.push_next(&mut features);
-        let device = unsafe { instance.create_device(pd, &device_info, None)? };
+        let device = unsafe { instance.create_device(pd, &device_info, None) }
+            .map_err(|error| anyhow!("creating Vulkan device '{name}' failed: {error}"))?;
         let get_device_fault_info: Option<vk::PFN_vkGetDeviceFaultInfoEXT> = if device_fault_enabled
         {
             let proc = unsafe {
@@ -1200,6 +1987,10 @@ impl Context {
             family,
             name,
             limits,
+            update_after_bind: UpdateAfterBindLimits::from_vulkan(
+                &vulkan12_properties,
+                &maintenance3_properties,
+            ),
             features: enabled,
             surface,
             external_memory_host,
@@ -1278,15 +2069,20 @@ impl Context {
 
     /// Check that this device can run a compute shader with exactly `size`
     /// invocations per subgroup and the subgroup operations a wave-state
-    /// module emits (RFC 0006 section 4.6).
+    /// module emits (RFC 0006 section 4.6, RFC 0024).
     ///
     /// A wave-state module needs the exact console wave width: a 64-lane wave
-    /// split into two 32-lane subgroups takes different branches. The
-    /// lane-local fallback does not exist, so a device that lacks size
-    /// control, the width, or a required subgroup operation refuses the
-    /// pipeline by name. This entry point requires the S6 wave operations;
+    /// split into two 32-lane subgroups takes different branches. The device
+    /// either accepts an explicit required subgroup size for the compute
+    /// stage, or its reported default subgroup size already equals `size` and
+    /// the fallback predicate passes. Any other width or missing capability is
+    /// refused by name. This entry point requires the S6 wave operations;
     /// [`Self::require_compute_subgroup_size_ops`] checks only what a module
     /// actually emits.
+    ///
+    /// Use [`Self::compute_subgroup_size_plan`] when the caller must know
+    /// whether to chain `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`
+    /// (`Explicit`) or omit it (`DefaultWidthFallback`).
     pub fn require_compute_subgroup_size(&self, size: u32) -> Result<()> {
         self.require_compute_subgroup_size_ops(size, SubgroupOps::WAVE)
     }
@@ -1300,48 +2096,45 @@ impl Context {
         size: u32,
         operations: SubgroupOps,
     ) -> Result<()> {
-        let features = &self.features;
-        if !features.subgroup_size_control {
-            return Err(anyhow!(
-                "device '{name}' does not support subgroupSizeControl, needed for the exact {size}-lane subgroup a wave-state compute shader requests",
-                name = self.name
-            ));
-        }
-        if !size.is_power_of_two()
-            || size < features.min_subgroup_size
-            || size > features.max_subgroup_size
-        {
-            return Err(anyhow!(
-                "device '{name}' supports subgroup sizes {}..={}, not the exact {size} a wave-state compute shader requests",
-                features.min_subgroup_size,
-                features.max_subgroup_size,
-                name = self.name
-            ));
-        }
-        if !features
-            .required_subgroup_size_stages
-            .contains(vk::ShaderStageFlags::COMPUTE)
-        {
-            return Err(anyhow!(
-                "device '{name}' does not accept a required subgroup size for the compute stage",
-                name = self.name
-            ));
-        }
-        if !features
-            .subgroup_supported_stages
-            .contains(vk::ShaderStageFlags::COMPUTE)
-        {
-            return Err(anyhow!(
-                "device '{name}' does not support subgroup operations in compute",
-                name = self.name
-            ));
-        }
-        check_subgroup_operations(
-            &self.name,
-            operations,
-            features.subgroup_supported_operations,
-            features.subgroup_broadcast_dynamic_id,
-        )
+        self.compute_subgroup_size_plan_ops(size, operations)
+            .map(|_| ())
+    }
+
+    /// Decide how a compute pipeline requesting exactly `size` invocations
+    /// per subgroup is provided, using the S6 wave operations.
+    ///
+    /// Returns [`SubgroupSizePlan`] reporting `Explicit` (chain
+    /// `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`) or
+    /// `DefaultWidthFallback` (omit it; the device's reported default subgroup
+    /// width equals `size`). A non-default width or missing capability is a
+    /// named error (RFC 0024, RFC 0006 section 4.6).
+    pub fn compute_subgroup_size_plan(&self, size: u32) -> Result<SubgroupSizePlan> {
+        self.compute_subgroup_size_plan_ops(size, SubgroupOps::WAVE)
+    }
+
+    /// [`Self::compute_subgroup_size_plan`] with the module's own subgroup
+    /// operations (RFC 0007 section 7.4).
+    pub fn compute_subgroup_size_plan_ops(
+        &self,
+        size: u32,
+        operations: SubgroupOps,
+    ) -> Result<SubgroupSizePlan> {
+        let plan = self
+            .features
+            .subgroup_size_plan(size, vk::ShaderStageFlags::COMPUTE, operations, false, None)
+            .map_err(|refusal| {
+                anyhow!(
+                    "{}",
+                    subgroup_size_error_message(
+                        &self.name,
+                        &self.features,
+                        size,
+                        refusal,
+                        operations
+                    )
+                )
+            })?;
+        Ok(plan)
     }
 
     /// Check that a module's Workgroup array fits this device's compute shared
@@ -1369,6 +2162,49 @@ fn check_compute_shared_memory(name: &str, bytes: u32, limit: u32) -> Result<()>
         ));
     }
     Ok(())
+}
+
+/// Map a subgroup-size refusal to the compute-side error message, naming the
+/// device and the specific reason. Existing refusal cases keep their wording.
+fn subgroup_size_error_message(
+    name: &str,
+    features: &Features,
+    size: u32,
+    refusal: SubgroupSizeRefusal,
+    operations: SubgroupOps,
+) -> String {
+    match refusal {
+        SubgroupSizeRefusal::InvalidWidth | SubgroupSizeRefusal::UnsupportedWidth => format!(
+            "device '{name}' supports subgroup sizes {}..={}, not the exact {size} a wave-state compute shader requests",
+            features.min_subgroup_size, features.max_subgroup_size
+        ),
+        SubgroupSizeRefusal::MissingSizeControl => format!(
+            "device '{name}' does not support subgroupSizeControl, needed for the exact {size}-lane subgroup a wave-state compute shader requests"
+        ),
+        SubgroupSizeRefusal::MissingStageControl => format!(
+            "device '{name}' does not accept a required subgroup size for the compute stage"
+        ),
+        SubgroupSizeRefusal::MissingStage => format!(
+            "device '{name}' does not support subgroup operations in compute"
+        ),
+        SubgroupSizeRefusal::MissingOperations => {
+            match check_subgroup_operations(
+                name,
+                operations,
+                features.subgroup_supported_operations,
+                features.subgroup_broadcast_dynamic_id,
+            ) {
+                Err(error) => error.to_string(),
+                Ok(()) => format!("device '{name}' {}", refusal.reason()),
+            }
+        }
+        SubgroupSizeRefusal::MissingFullSubgroups => format!(
+            "device '{name}' does not support computeFullSubgroups, needed for the requested {size}-lane subgroup"
+        ),
+        SubgroupSizeRefusal::WorkgroupSize => format!(
+            "device '{name}' cannot run the requested {size}-lane subgroup with the pipeline's workgroup size"
+        ),
+    }
 }
 
 /// The pure part of [`Context::require_compute_subgroup_size_ops`], so the
@@ -1485,6 +2321,36 @@ mod tests {
     }
 
     #[test]
+    fn update_after_bind_limits_read_the_vulkan12_properties() {
+        let mut properties = vk::PhysicalDeviceVulkan12Properties::default();
+        properties.max_per_stage_descriptor_update_after_bind_samplers = 500_000;
+        properties.max_per_stage_descriptor_update_after_bind_sampled_images = 1_000_000;
+        properties.max_per_stage_descriptor_update_after_bind_storage_images = 1_000_000;
+        properties.max_per_stage_update_after_bind_resources = 500_000;
+        properties.max_descriptor_set_update_after_bind_samplers = 500_000;
+        properties.max_descriptor_set_update_after_bind_sampled_images = 1_000_000;
+        properties.max_descriptor_set_update_after_bind_storage_images = 1_000_000;
+        properties.max_update_after_bind_descriptors_in_all_pools = 1_073_741_824;
+        let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
+        maintenance3.max_per_set_descriptors = 1212;
+        let limits = UpdateAfterBindLimits::from_vulkan(&properties, &maintenance3);
+        assert_eq!(
+            limits,
+            UpdateAfterBindLimits {
+                max_per_stage_descriptor_samplers: 500_000,
+                max_per_stage_descriptor_sampled_images: 1_000_000,
+                max_per_stage_descriptor_storage_images: 1_000_000,
+                max_per_stage_resources: 500_000,
+                max_descriptor_set_samplers: 500_000,
+                max_descriptor_set_sampled_images: 1_000_000,
+                max_descriptor_set_storage_images: 1_000_000,
+                max_descriptors_in_all_pools: 1_073_741_824,
+                max_per_set_descriptors: 1212,
+            }
+        );
+    }
+
+    #[test]
     fn custom_border_colors_need_both_features_and_a_sampler_budget() {
         // RFC 0012 section 13.2: `customBorderColors` alone is not enough,
         // because a sampler cannot name the format of an image it meets at run
@@ -1509,6 +2375,124 @@ mod tests {
                 "{colors} {without_format} {budget}"
             );
         }
+    }
+
+    #[test]
+    fn portability_subset_enables_only_bits_the_device_supports() {
+        let mut queried = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+        queried.constant_alpha_color_blend_factors = vk::TRUE;
+        queried.image_view_format_reinterpretation = vk::TRUE;
+        queried.image_view_format_swizzle = vk::TRUE;
+        queried.sampler_mip_lod_bias = vk::TRUE;
+        queried.vertex_attribute_access_beyond_stride = vk::TRUE;
+
+        // Without the extension every bit is discarded and the enabled struct
+        // enables nothing, even if a caller filled a query struct.
+        let absent = PortabilitySubset::from_vulkan(false, &queried);
+        assert_eq!(absent, PortabilitySubset::default());
+        let absent_enable = absent.enable_info();
+        assert_eq!(absent_enable.constant_alpha_color_blend_factors, vk::FALSE);
+        assert_eq!(absent_enable.image_view_format_reinterpretation, vk::FALSE);
+        assert_eq!(absent_enable.image_view_format_swizzle, vk::FALSE);
+        assert_eq!(absent_enable.sampler_mip_lod_bias, vk::FALSE);
+        assert_eq!(
+            absent_enable.vertex_attribute_access_beyond_stride,
+            vk::FALSE
+        );
+        assert!(absent.allows_constant_alpha_color_blend_factors());
+        assert!(absent.allows_image_view_format_reinterpretation());
+        assert!(absent.allows_image_view_format_swizzle());
+        assert!(absent.allows_sampler_mip_lod_bias());
+        assert!(absent.allows_multisample_array_image());
+        assert!(absent.allows_mutable_comparison_samplers());
+        assert_eq!(absent.effective_max_sampler_lod_bias(16.0), 16.0);
+        assert_eq!(absent.min_vertex_stride_alignment(), 1);
+
+        // Offered: supported bits are recorded and enabled; unsupported bits
+        // stay false and effective checks fail closed.
+        let offered = PortabilitySubset::from_vulkan(true, &queried);
+        assert!(offered.extension);
+        assert!(offered.constant_alpha_color_blend_factors);
+        assert!(offered.image_view_format_reinterpretation);
+        assert!(offered.image_view_format_swizzle);
+        assert!(offered.sampler_mip_lod_bias);
+        assert!(!offered.events);
+        assert!(!offered.separate_stencil_mask_ref);
+        assert!(!offered.triangle_fans);
+        assert!(offered.allows_constant_alpha_color_blend_factors());
+        assert!(offered.allows_image_view_format_reinterpretation());
+        assert!(offered.allows_image_view_format_swizzle());
+        assert!(offered.allows_sampler_mip_lod_bias());
+        assert!(!offered.allows_multisample_array_image());
+        assert!(!offered.allows_mutable_comparison_samplers());
+        assert_eq!(offered.effective_max_sampler_lod_bias(16.0), 16.0);
+        let enabled = offered.enable_info();
+        assert_eq!(enabled.constant_alpha_color_blend_factors, vk::TRUE);
+        assert_eq!(enabled.image_view_format_reinterpretation, vk::TRUE);
+        assert_eq!(enabled.image_view_format_swizzle, vk::TRUE);
+        assert_eq!(enabled.sampler_mip_lod_bias, vk::TRUE);
+        assert_eq!(enabled.events, vk::FALSE);
+        assert_eq!(enabled.separate_stencil_mask_ref, vk::FALSE);
+        assert_eq!(enabled.triangle_fans, vk::FALSE);
+        assert_eq!(enabled.multisample_array_image, vk::FALSE);
+        assert_eq!(enabled.mutable_comparison_samplers, vk::FALSE);
+
+        let mut restricted = offered;
+        restricted.constant_alpha_color_blend_factors = false;
+        restricted.image_view_format_reinterpretation = false;
+        restricted.image_view_format_swizzle = false;
+        restricted.sampler_mip_lod_bias = false;
+        restricted.min_vertex_input_binding_stride_alignment = 4;
+        assert!(!restricted.allows_constant_alpha_color_blend_factors());
+        assert!(!restricted.allows_image_view_format_reinterpretation());
+        assert!(!restricted.allows_image_view_format_swizzle());
+        assert!(!restricted.allows_sampler_mip_lod_bias());
+        assert_eq!(restricted.effective_max_sampler_lod_bias(16.0), 0.0);
+        assert_eq!(restricted.min_vertex_stride_alignment(), 4);
+        assert_eq!(
+            restricted.enable_info().constant_alpha_color_blend_factors,
+            vk::FALSE
+        );
+    }
+
+    #[test]
+    fn portability_subset_capability_rows_name_each_flag() {
+        let mut queried = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+        queried.constant_alpha_color_blend_factors = vk::TRUE;
+        queried.image_view_format_swizzle = vk::TRUE;
+        let mut subset = PortabilitySubset::from_vulkan(true, &queried);
+        subset.min_vertex_input_binding_stride_alignment = 4;
+        let rows = subset.capability_rows();
+        let line = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .map(|row| row.line())
+                .unwrap_or_else(|| panic!("missing row {name}"))
+        };
+        assert_eq!(
+            line("portabilitySubset.constantAlphaColorBlendFactors"),
+            "   capability portabilitySubset.constantAlphaColorBlendFactors optional: supported"
+        );
+        assert_eq!(
+            line("portabilitySubset.events"),
+            "   capability portabilitySubset.events optional: unsupported"
+        );
+        assert_eq!(
+            line("portabilitySubset.triangleFans"),
+            "   capability portabilitySubset.triangleFans optional: unsupported"
+        );
+        assert!(
+            line("portabilitySubset.minVertexInputBindingStrideAlignment").contains("4 byte(s)")
+        );
+        assert_eq!(rows.len(), 1 + 15 + 1);
+
+        // Without the extension the report keeps only the extension row.
+        let absent = PortabilitySubset::default().capability_rows();
+        assert_eq!(absent.len(), 1);
+        assert_eq!(
+            absent[0].line(),
+            "   capability portabilitySubset optional: unsupported"
+        );
     }
 
     #[test]
@@ -1640,5 +2624,683 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("subgroupBroadcastDynamicId"), "{error}");
+    }
+
+    fn moltenvk_features() -> Features {
+        Features {
+            subgroup_size_control: true,
+            compute_full_subgroups: true,
+            subgroup_size: 32,
+            min_subgroup_size: 4,
+            max_subgroup_size: 32,
+            max_compute_workgroup_subgroups: 256,
+            required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            subgroup_supported_stages: vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::TESSELLATION_CONTROL,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::VOTE
+                | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::BALLOT
+                | vk::SubgroupFeatureFlags::SHUFFLE
+                | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
+                | vk::SubgroupFeatureFlags::CLUSTERED
+                | vk::SubgroupFeatureFlags::QUAD,
+            subgroup_broadcast_dynamic_id: true,
+            ..Features::default()
+        }
+    }
+
+    fn explicit_features() -> Features {
+        Features {
+            subgroup_size_control: true,
+            compute_full_subgroups: true,
+            subgroup_size: 64,
+            min_subgroup_size: 16,
+            max_subgroup_size: 64,
+            max_compute_workgroup_subgroups: 16,
+            required_subgroup_size_stages: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::MESH_EXT,
+            subgroup_supported_stages: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::MESH_EXT,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::BALLOT
+                | vk::SubgroupFeatureFlags::SHUFFLE,
+            subgroup_broadcast_dynamic_id: true,
+            ..Features::default()
+        }
+    }
+
+    #[test]
+    fn explicit_subgroup_size_plan_is_unchanged_for_every_stage() {
+        let f = explicit_features();
+        let stages = [
+            (vk::ShaderStageFlags::COMPUTE, Some([8, 8, 1]), 64),
+            (vk::ShaderStageFlags::VERTEX, None, 32),
+            (vk::ShaderStageFlags::FRAGMENT, None, 32),
+            (vk::ShaderStageFlags::MESH_EXT, Some([128, 1, 1]), 64),
+        ];
+        for (stage, local, width) in stages {
+            let plan = f
+                .subgroup_size_plan(
+                    width,
+                    stage,
+                    SubgroupOps::WAVE,
+                    stage == vk::ShaderStageFlags::MESH_EXT,
+                    local,
+                )
+                .unwrap();
+            assert_eq!(plan.width, width);
+            assert_eq!(plan.mode, SubgroupSizeMode::Explicit);
+            assert_eq!(plan.required_size_width(), Some(width));
+        }
+        // Invalid width: zero or not a power of two.
+        for bad in [0, 3, 6] {
+            let err = f
+                .subgroup_size_plan(
+                    bad,
+                    vk::ShaderStageFlags::COMPUTE,
+                    SubgroupOps::WAVE,
+                    false,
+                    Some([8, 8, 1]),
+                )
+                .unwrap_err();
+            assert_eq!(err, SubgroupSizeRefusal::InvalidWidth);
+        }
+        // Explicit range refusal.
+        assert_eq!(
+            f.subgroup_size_plan(
+                8,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::UnsupportedWidth)
+        );
+        // Missing stage support on the explicit path.
+        let no_vertex = Features {
+            subgroup_supported_stages: vk::ShaderStageFlags::COMPUTE,
+            ..f
+        };
+        assert_eq!(
+            no_vertex.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::VERTEX,
+                SubgroupOps::default(),
+                false,
+                None
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+        // Missing operations and missing dynamic broadcast id.
+        let basic_only = Features {
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC,
+            ..f
+        };
+        assert_eq!(
+            basic_only.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingOperations)
+        );
+        let no_broadcast = Features {
+            subgroup_broadcast_dynamic_id: false,
+            ..f
+        };
+        assert_eq!(
+            no_broadcast.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingOperations)
+        );
+        // Full subgroups and workgroup constraints on the explicit path.
+        let no_full = Features {
+            compute_full_subgroups: false,
+            ..f
+        };
+        assert_eq!(
+            no_full.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([128, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingFullSubgroups)
+        );
+        // With local_size None (the Context path) workgroup constraints are
+        // skipped; with a local size the explicit product bound applies.
+        assert_eq!(
+            f.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                None
+            ),
+            Ok(SubgroupSizePlan {
+                width: 64,
+                mode: SubgroupSizeMode::Explicit
+            })
+        );
+        let one_subgroup = Features {
+            max_compute_workgroup_subgroups: 1,
+            ..f
+        };
+        assert_eq!(
+            one_subgroup.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 2])
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+        assert_eq!(
+            f.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([48, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+    }
+
+    #[test]
+    fn explicit_no_ops_module_keeps_old_stage_gate_and_none_local_size_skips_workgroup() {
+        let f = explicit_features();
+        let caps = SubgroupSizeCapabilities::from_features(&f);
+        let basic = SubgroupOps::default().requirements();
+        // A pinned module that declares no subgroup operations (VkHost's
+        // scanned module ops are empty) must not gain a new explicit
+        // stage-support gate it did not have before RFC 0024.
+        let empty_ops = SubgroupSizeOps::default();
+        assert_eq!(
+            plan_subgroup_size(
+                &caps,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                empty_ops,
+                false,
+                Some([8, 8, 1]),
+                true
+            ),
+            Ok(SubgroupSizePlan {
+                width: 64,
+                mode: SubgroupSizeMode::Explicit
+            })
+        );
+        // Context's SubgroupOps requirement always includes BASIC, so it still
+        // requires the stage to support subgroup operations.
+        assert_eq!(
+            plan_subgroup_size(
+                &caps,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                basic,
+                false,
+                Some([8, 8, 1]),
+                true
+            ),
+            Ok(SubgroupSizePlan {
+                width: 64,
+                mode: SubgroupSizeMode::Explicit
+            })
+        );
+        let no_stage_caps = Features {
+            subgroup_supported_stages: vk::ShaderStageFlags::empty(),
+            ..f
+        };
+        let no_stage = SubgroupSizeCapabilities::from_features(&no_stage_caps);
+        assert_eq!(
+            plan_subgroup_size(
+                &no_stage,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                empty_ops,
+                false,
+                Some([8, 8, 1]),
+                true
+            )
+            .unwrap()
+            .mode,
+            SubgroupSizeMode::Explicit
+        );
+        assert_eq!(
+            plan_subgroup_size(
+                &no_stage,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                basic,
+                false,
+                Some([8, 8, 1]),
+                true
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+        // The fallback still requires the stage to support subgroup
+        // operations, even for a module with no declared operations.
+        let fallback_caps = Features {
+            required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            subgroup_size: 32,
+            subgroup_supported_stages: vk::ShaderStageFlags::empty(),
+            ..f
+        };
+        let fallback = SubgroupSizeCapabilities::from_features(&fallback_caps);
+        assert_eq!(
+            plan_subgroup_size(
+                &fallback,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                empty_ops,
+                false,
+                Some([8, 8, 1]),
+                true
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+        // Features::subgroup_size_plan with local_size None matches Context's
+        // workgroup-less capability check (no WorkgroupSize refusal).
+        assert_eq!(
+            f.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                None
+            ),
+            Ok(SubgroupSizePlan {
+                width: 64,
+                mode: SubgroupSizeMode::Explicit
+            })
+        );
+        // With a local size, the explicit compute product bound is enforced.
+        let one_subgroup = Features {
+            max_compute_workgroup_subgroups: 1,
+            ..f
+        };
+        assert_eq!(
+            one_subgroup.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 2])
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+    }
+
+    #[test]
+    fn fallback_accepts_only_the_exact_reported_default_width() {
+        // MoltenVK reports subgroupSizeControl=true, min 4/max 32, default 32
+        // and requiredSubgroupSizeStages empty.
+        let f = moltenvk_features();
+        let compute = f
+            .subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1]),
+            )
+            .unwrap();
+        assert_eq!(
+            compute,
+            SubgroupSizePlan {
+                width: 32,
+                mode: SubgroupSizeMode::DefaultWidthFallback
+            }
+        );
+        assert_eq!(compute.required_size_width(), None);
+        let fragment = f
+            .subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::FRAGMENT,
+                SubgroupOps::default(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(fragment.mode, SubgroupSizeMode::DefaultWidthFallback);
+        // Widths other than the reported default are refused by name.
+        for bad in [8u32, 16, 64] {
+            assert_eq!(
+                f.subgroup_size_plan(
+                    bad,
+                    vk::ShaderStageFlags::COMPUTE,
+                    SubgroupOps::WAVE,
+                    false,
+                    Some([8, 8, 1])
+                ),
+                Err(SubgroupSizeRefusal::MissingStageControl),
+                "{bad}"
+            );
+        }
+        // Default 64 device with explicit stage control absent accepts only 64.
+        let default64 = Features {
+            required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            subgroup_size: 64,
+            min_subgroup_size: 32,
+            max_subgroup_size: 64,
+            ..f
+        };
+        let plan = default64
+            .subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1]),
+            )
+            .unwrap();
+        assert_eq!(plan.mode, SubgroupSizeMode::DefaultWidthFallback);
+        assert_eq!(
+            default64.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingStageControl)
+        );
+        // subgroupSizeControl=false still allows the exact default-width fallback.
+        let no_control = Features {
+            subgroup_size_control: false,
+            ..f
+        };
+        let plan = no_control
+            .subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1]),
+            )
+            .unwrap();
+        assert_eq!(plan.mode, SubgroupSizeMode::DefaultWidthFallback);
+        assert_eq!(
+            no_control.subgroup_size_plan(
+                16,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingSizeControl)
+        );
+        // A default subgroup size of 0 never matches a valid request.
+        let unknown_default = Features {
+            subgroup_size: 0,
+            ..f
+        };
+        for width in [16u32, 32, 64] {
+            let err = unknown_default
+                .subgroup_size_plan(
+                    width,
+                    vk::ShaderStageFlags::COMPUTE,
+                    SubgroupOps::WAVE,
+                    false,
+                    Some([8, 8, 1]),
+                )
+                .unwrap_err();
+            assert_eq!(err, SubgroupSizeRefusal::MissingStageControl, "{width}");
+        }
+        let unknown_default_no_control = Features {
+            subgroup_size: 0,
+            subgroup_size_control: false,
+            ..f
+        };
+        assert_eq!(
+            unknown_default_no_control.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingSizeControl)
+        );
+    }
+
+    #[test]
+    fn fallback_chaining_is_absent_for_compute_vertex_fragment_and_mesh() {
+        let f = Features {
+            subgroup_size_control: true,
+            compute_full_subgroups: true,
+            subgroup_size: 32,
+            min_subgroup_size: 4,
+            max_subgroup_size: 32,
+            max_compute_workgroup_subgroups: 256,
+            required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            subgroup_supported_stages: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::MESH_EXT,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::BALLOT,
+            subgroup_broadcast_dynamic_id: true,
+            ..Features::default()
+        };
+        for (stage, local, full_subgroups) in [
+            (vk::ShaderStageFlags::COMPUTE, Some([32, 1, 1]), false),
+            (vk::ShaderStageFlags::VERTEX, None, false),
+            (vk::ShaderStageFlags::FRAGMENT, None, false),
+            (vk::ShaderStageFlags::MESH_EXT, Some([64, 1, 1]), true),
+        ] {
+            let plan = f
+                .subgroup_size_plan(32, stage, SubgroupOps::WAVE, full_subgroups, local)
+                .unwrap();
+            assert_eq!(plan.width, 32);
+            assert_eq!(
+                plan.mode,
+                SubgroupSizeMode::DefaultWidthFallback,
+                "{stage:?}"
+            );
+            assert_eq!(plan.required_size_width(), None, "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn fallback_stage_ops_and_mesh_constraints_are_specific_refusals() {
+        let f = moltenvk_features();
+        // Vertex is not in MoltenVK's supportedStages.
+        assert_eq!(
+            f.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::VERTEX,
+                SubgroupOps::default(),
+                false,
+                None
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+        // Missing BALLOT, SHUFFLE, ARITHMETIC or subgroupBroadcastDynamicId.
+        for ops in [
+            SubgroupOps::WAVE,
+            SubgroupOps::DPP,
+            SubgroupOps {
+                ballot: false,
+                shuffle: false,
+                arithmetic: true,
+                broadcast_dynamic_id: false,
+            },
+        ] {
+            let basic_only = Features {
+                subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC,
+                ..f
+            };
+            assert_eq!(
+                basic_only.subgroup_size_plan(
+                    32,
+                    vk::ShaderStageFlags::COMPUTE,
+                    ops,
+                    false,
+                    Some([8, 8, 1])
+                ),
+                Err(SubgroupSizeRefusal::MissingOperations)
+            );
+        }
+        let no_broadcast = Features {
+            subgroup_broadcast_dynamic_id: false,
+            ..f
+        };
+        assert_eq!(
+            no_broadcast.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingOperations)
+        );
+        // Mesh fallback needs computeFullSubgroups and X divisible by the
+        // default width (VUID-...-flags-02759).
+        let mesh = Features {
+            subgroup_supported_stages: vk::ShaderStageFlags::MESH_EXT,
+            ..f
+        };
+        let plan = mesh
+            .subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([64, 1, 1]),
+            )
+            .unwrap();
+        assert_eq!(plan.mode, SubgroupSizeMode::DefaultWidthFallback);
+        assert_eq!(
+            mesh.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([48, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+        // local_size None skips workgroup constraints, matching Context's
+        // workgroup-less capability check.
+        assert_eq!(
+            mesh.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                None
+            ),
+            Ok(SubgroupSizePlan {
+                width: 32,
+                mode: SubgroupSizeMode::DefaultWidthFallback
+            })
+        );
+        let no_full = Features {
+            compute_full_subgroups: false,
+            ..mesh
+        };
+        assert_eq!(
+            no_full.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([64, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingFullSubgroups)
+        );
+        // Mesh stage missing from supportedStages.
+        let no_mesh_stage = Features {
+            subgroup_supported_stages: vk::ShaderStageFlags::COMPUTE,
+            ..f
+        };
+        assert_eq!(
+            no_mesh_stage.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([64, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+    }
+
+    #[test]
+    fn subgroup_size_refusal_display_and_error_mapping_name_device_and_reason() {
+        assert!(SubgroupSizeRefusal::InvalidWidth
+            .to_string()
+            .contains("power of two"));
+        assert!(SubgroupSizeRefusal::MissingStageControl
+            .to_string()
+            .contains("requiredSubgroupSizeStages"));
+        let features = moltenvk_features();
+        let cases = [
+            (
+                SubgroupSizeRefusal::MissingSizeControl,
+                "subgroupSizeControl",
+            ),
+            (
+                SubgroupSizeRefusal::MissingStageControl,
+                "does not accept a required subgroup size",
+            ),
+            (SubgroupSizeRefusal::MissingStage, "compute"),
+            (
+                SubgroupSizeRefusal::MissingFullSubgroups,
+                "computeFullSubgroups",
+            ),
+            (SubgroupSizeRefusal::WorkgroupSize, "workgroup"),
+        ];
+        for (refusal, needle) in cases {
+            let message =
+                subgroup_size_error_message("dev", &features, 32, refusal, SubgroupOps::WAVE);
+            assert!(message.contains("dev"), "{message}");
+            assert!(message.contains(needle), "{message}");
+        }
+        let missing_ops = subgroup_size_error_message(
+            "dev",
+            &Features {
+                subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC,
+                ..features
+            },
+            32,
+            SubgroupSizeRefusal::MissingOperations,
+            SubgroupOps::WAVE,
+        );
+        assert!(missing_ops.contains("dev"), "{missing_ops}");
+        assert!(missing_ops.contains("BALLOT"), "{missing_ops}");
+        let missing_broadcast = subgroup_size_error_message(
+            "dev",
+            &Features {
+                subgroup_broadcast_dynamic_id: false,
+                ..features
+            },
+            32,
+            SubgroupSizeRefusal::MissingOperations,
+            SubgroupOps::WAVE,
+        );
+        assert!(
+            missing_broadcast.contains("subgroupBroadcastDynamicId"),
+            "{missing_broadcast}"
+        );
     }
 }

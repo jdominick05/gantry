@@ -79,8 +79,10 @@
 //!   without a window has no presentation extensions, and its host answers
 //!   `Unsupported("swapchain")`.
 //! - (#168) RFC 0005's fixed set is bound and filled. A draw or dispatch whose
-//!   pipeline declares set 0 binds the host's one descriptor-buffer copy of
-//!   the set first. Host-specific methods, not `HostGpu` ones, fill it:
+//!   pipeline declares set 0 binds the host's selected backend for the set
+//!   first (a descriptor-buffer heap or, on a device without
+//!   `VK_EXT_descriptor_buffer`, the RFC 0023 legacy update-after-bind
+//!   descriptor set). Host-specific methods, not `HostGpu` ones, fill it:
 //!   [`VkHost::image_slot`] writes a view into an image slot the view owns
 //!   until it (or its texture) is destroyed, and
 //!   [`VkHost::acquire_sampler_slot`]/[`VkHost::release_sampler_slot`] hold
@@ -198,8 +200,8 @@ use queries::{
     check_write_timestamp, Queries,
 };
 use roots::{
-    check_sampler, check_slot_sampler, root_layout, root_layout_ex, BoundPipeline, Pipeline,
-    RetiredRoot, RootLayout, RootState, Roots, SetSlot, Signature,
+    check_sampler_for_device, root_layout, root_layout_ex, BoundPipeline, Pipeline, RetiredRoot,
+    RootLayout, RootState, Roots, SetSlot, Signature,
 };
 use shaders::{
     check_compute, check_compute_subgroup_size, check_graphics_ex, check_graphics_subgroup_size,
@@ -211,9 +213,9 @@ use swapchain::{check_swapchain_view, presentable, Swapchains};
 use textures::{
     a8_path, block_staging_plan, check_buffer_texture_copy, check_format_usage_via_partner,
     check_image_limits, check_image_slot, check_storage_image_slot, check_texture_copy,
-    check_texture_desc, check_view, full_aspect, image_flags, image_format_list, image_query_error,
-    image_usage, image_view_formats, srgb_partner, texture_state, view_usage, view_vk_format,
-    vk_format, TextureTable, FALLBACK_SLOT_SWIZZLE,
+    check_texture_desc_with_portability, check_view, full_aspect, image_flags, image_format_list,
+    image_query_error, image_usage, image_view_formats, srgb_partner, texture_state, view_usage,
+    view_vk_format, vk_format, TextureTable, FALLBACK_SLOT_SWIZZLE,
 };
 pub use textures::{a8_support, A8Hook};
 
@@ -366,9 +368,10 @@ pub struct VkHost {
     /// (RFC 0014 H3) `VK_EXT_mesh_shader`'s draw entry points, on a device
     /// that enabled the extension.
     mesh_loader: Option<ash::ext::mesh_shader::Device>,
-    /// RFC 0005's set 0, on a device with its five features: its layout,
-    /// heap and slots (#168). A leaf lock (Level 9): mutations take this lock,
-    /// while draws/dispatches bind set 0 lock-free via `texture_binder`.
+    /// RFC 0005's set 0, on a device with either its descriptor-buffer or
+    /// legacy update-after-bind backend (RFC 0023): its layout, storage and
+    /// slots (#168). A leaf lock (Level 9): mutations take this lock, while
+    /// draws/dispatches bind set 0 lock-free via `texture_binder`.
     texture_set: Option<Mutex<TextureSet>>,
     /// Immutable lock-free binder for RFC 0005's set 0 during recording.
     texture_binder: Option<TextureSetBinder>,
@@ -536,7 +539,17 @@ impl VkHost {
         } else {
             vk::FormatFeatureFlags::empty()
         };
-        let a8 = hook.apply(a8_support(context.features.maintenance5, a8_features));
+        let mut a8 = hook.apply(a8_support(context.features.maintenance5, a8_features));
+        // The fallback slot view reads alpha through an R8_UNORM component
+        // swizzle: without `imageViewFormatSwizzle`, the fallback path is not
+        // offered rather than promising a view the portability subset forbids.
+        if !context
+            .features
+            .portability_subset
+            .allows_image_view_format_swizzle()
+        {
+            a8.fallback = false;
+        }
         let (timestamps, timestamp_frequency) = timestamp_support(
             context.features.timestamp_valid_bits,
             properties.limits.timestamp_period,
@@ -600,6 +613,15 @@ impl VkHost {
         // `Context` enables each of these whenever the device has it.
         let enabled = unsafe { instance.get_physical_device_features(pd) };
         let limits = &properties.limits;
+        let max_lod_bias = if context
+            .features
+            .portability_subset
+            .allows_sampler_mip_lod_bias()
+        {
+            limits.max_sampler_lod_bias
+        } else {
+            0.0
+        };
         let graphics_caps = GraphicsCaps {
             max_color_attachments: limits.max_color_attachments,
             max_vertex_attributes: limits.max_vertex_input_attributes,
@@ -634,21 +656,12 @@ impl VkHost {
             depth_bias_clamp: context.features.depth_bias_clamp,
             dual_src_blend: context.features.dual_src_blend,
             max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
+            constant_alpha_color_blend_factors: context
+                .features
+                .portability_subset
+                .allows_constant_alpha_color_blend_factors(),
         };
-        let subgroup_caps = SubgroupCaps {
-            supported_stages: context.features.subgroup_supported_stages,
-            supported_operations: context.features.subgroup_supported_operations,
-            quad_operations_in_all_stages: context.features.quad_operations_in_all_stages,
-            subgroup_broadcast_dynamic_id: context.features.subgroup_broadcast_dynamic_id,
-            shader_subgroup_extended_types: context.features.shader_subgroup_extended_types,
-            shader_demote_to_helper_invocation: context.features.shader_demote_to_helper_invocation,
-            subgroup_size_control: context.features.subgroup_size_control,
-            compute_full_subgroups: context.features.compute_full_subgroups,
-            min_subgroup_size: v13.min_subgroup_size,
-            max_subgroup_size: v13.max_subgroup_size,
-            max_compute_workgroup_subgroups: v13.max_compute_workgroup_subgroups,
-            required_subgroup_size_stages: v13.required_subgroup_size_stages,
-        };
+        let subgroup_caps = SubgroupCaps::from_features(&context.features);
         let draw_caps = DrawCaps {
             max_color_attachments: limits.max_color_attachments,
             max_framebuffer: [
@@ -672,6 +685,10 @@ impl VkHost {
             max_mesh_group_count: context.features.mesh.max_work_group_count,
             max_mesh_group_total_count: context.features.mesh.max_work_group_total_count,
             separate_depth_stencil_layouts: context.features.separate_depth_stencil_layouts,
+            min_vertex_stride_alignment: context
+                .features
+                .portability_subset
+                .min_vertex_stride_alignment(),
         };
         // (RFC 0014 section 7.2, D10) The flag is true exactly when `Context`
         // enabled the extension and `meshShader` on a device that meets the
@@ -707,7 +724,7 @@ impl VkHost {
             gather_extended: context.features.shader_image_gather_extended,
             min_lod: context.features.shader_resource_min_lod,
             max_push_dwords: limits.max_push_constants_size / 4,
-            max_lod_bias: limits.max_sampler_lod_bias,
+            max_lod_bias,
             max_sampler_anisotropy: if context.features.sampler_anisotropy {
                 limits.max_sampler_anisotropy
             } else {
@@ -717,7 +734,7 @@ impl VkHost {
             subgroup_caps,
             draw_caps,
             mesh_loader,
-            texture_layout: texture_set.as_ref().map(|set| set.layout.layout),
+            texture_layout: texture_set.as_ref().map(|set| set.layout_handle()),
             texture_set: texture_set.map(Mutex::new),
             texture_binder,
             presenter,
@@ -884,6 +901,14 @@ impl VkHost {
         let texture = textures.get(desc.texture)?;
         if a8_path(&texture.desc, &self.features.a8) != Some(A8Path::Fallback) {
             return Ok(payload.view);
+        }
+        if !self
+            .context
+            .features
+            .portability_subset
+            .allows_image_view_format_swizzle()
+        {
+            return Err(GpuError::Unsupported("image view format swizzle"));
         }
         if let Some(existing) = payload.slot_view {
             return Ok(existing);
@@ -1097,13 +1122,17 @@ impl VkHost {
     /// samplers exhausted")` (P5, section 14.2).
     pub fn acquire_sampler_slot_ex(&self, desc: &SamplerDescEx) -> GpuResult<u32> {
         let set = self.texture_set()?;
-        check_slot_sampler(
+        check_sampler_for_device(
             desc,
             self.max_lod_bias,
             self.max_sampler_anisotropy,
             self.features.sampler_mirror_once,
             self.features.sampler_reduction,
             self.features.sampler_custom_border_colors,
+            self.context
+                .features
+                .portability_subset
+                .allows_mutable_comparison_samplers(),
         )?;
         let completed = self.poll_timeline_completed();
         write_set(set).hold_sampler(&self.context.device, desc, completed)
@@ -1120,14 +1149,25 @@ impl VkHost {
         Ok(write_set(self.texture_set()?).custom_border_samplers())
     }
 
-    /// (RFC 0013 VH2, section 8.3) How many slots each array of RFC 0005's
-    /// set holds on this device: what [`texture::SlotCounts::BINDLESS`] asked
-    /// for, lowered by the device's per-stage limits, `maxSamplerAllocationCount`
-    /// and its descriptor-buffer ranges. Slot 0 of each array is the null
-    /// sentinel, so one less is usable. `Unsupported("texture binding
+    /// (RFC 0013 VH2, section 8.3; RFC 0023) How many slots each array of
+    /// RFC 0005's set holds on this device: what
+    /// [`texture::SlotCounts::BINDLESS`] asked for, lowered on the
+    /// descriptor-buffer backend by the device's per-stage limits,
+    /// `maxSamplerAllocationCount` and its descriptor-buffer ranges, and on
+    /// the legacy backend by the update-after-bind per-stage/per-set limits,
+    /// `maxSamplerAllocationCount`, `maxPerStageUpdateAfterBindResources` and
+    /// `maxUpdateAfterBindDescriptorsInAllPools`. Slot 0 of each array is the
+    /// null sentinel, so one less is usable. `Unsupported("texture binding
     /// features")` on a device without RFC 0005's set.
     pub fn texture_slot_counts(&self) -> GpuResult<texture::SlotCounts> {
         Ok(write_set(self.texture_set()?).counts())
+    }
+
+    /// (RFC 0023) The selected backend: `DescriptorBuffer` when
+    /// `VK_EXT_descriptor_buffer` is enabled, otherwise the legacy
+    /// update-after-bind descriptor set when its features and limits fit.
+    pub fn texture_binding_path(&self) -> Option<texture::TextureBindingPath> {
+        self.texture_set.as_ref().map(|set| write_set(set).path())
     }
 
     /// (RFC 0014 section 7.2, host-specific, not a `HostGpu` method) What the
@@ -1436,7 +1476,11 @@ impl VkHost {
         desc: &TextureDesc,
         extra_flags: vk::ImageCreateFlags,
     ) -> GpuResult<ImageSpec> {
-        let format = check_texture_desc(desc, &self.features)?;
+        let format = check_texture_desc_with_portability(
+            desc,
+            &self.features,
+            &self.context.features.portability_subset,
+        )?;
         let (instance, pd) = (&self.context.instance, self.context.pd);
         // RFC 0011 section 6.3: the format's own features answer for each
         // requested usage first, so a refusal names the format and the usage.
@@ -1444,17 +1488,30 @@ impl VkHost {
         // exercises (storage, typically, is linear only): the image is then
         // created extended-usage, with both formats listed.
         let offered = self.format_features(format);
-        let partner = srgb_partner(desc.format)
-            .and_then(vk_format)
-            .map(|partner| self.format_features(partner));
+        let reinterpret = self
+            .context
+            .features
+            .portability_subset
+            .allows_image_view_format_reinterpretation();
+        let partner = if reinterpret {
+            srgb_partner(desc.format)
+                .and_then(vk_format)
+                .map(|partner| self.format_features(partner))
+        } else {
+            None
+        };
         let extended = check_format_usage_via_partner(desc.format, desc.usage, offered, partner)?;
         let r64_atomic = desc.format == Format::R32G32Uint
             && desc.usage.unordered_access
-            && self.r64_storage_atomic_supported();
+            && self.r64_storage_atomic_supported()
+            && reinterpret;
         let (usage, mut flags) = (
             image_usage(desc.usage),
             image_flags(desc, extended) | extra_flags,
         );
+        if !reinterpret {
+            flags &= !(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
+        }
         if r64_atomic {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
         }
@@ -1466,8 +1523,10 @@ impl VkHost {
         let tiling = vk::ImageTiling::OPTIMAL;
         let view_formats = if r64_atomic {
             Some([vk::Format::R32G32_UINT, vk::Format::R64_UINT])
-        } else {
+        } else if reinterpret {
             image_view_formats(desc)
+        } else {
+            None
         };
         // The query carries the creation's flags and format list, so the
         // limits are those of the image about to be made.
@@ -1642,13 +1701,17 @@ impl VkHost {
             .as_ref()
             .ok_or(GpuError::Unsupported("texture binding features"))?;
         for sampler in samplers {
-            check_sampler(
+            check_sampler_for_device(
                 sampler,
                 self.max_lod_bias,
                 self.max_sampler_anisotropy,
                 self.features.sampler_mirror_once,
                 self.features.sampler_reduction,
                 self.features.sampler_custom_border_colors,
+                self.context
+                    .features
+                    .portability_subset
+                    .allows_mutable_comparison_samplers(),
             )?;
         }
         let device = &self.context.device;
@@ -2049,13 +2112,15 @@ impl VkHost {
             &self.graphics_caps,
         )?;
         fragment_module.check_fragment_barycentric(base.topology, &self.graphics_caps)?;
-        if let Some(width) = fragment_subgroup_size {
-            check_graphics_subgroup_size(
+        let fragment_plan = match fragment_subgroup_size {
+            Some(width) => Some(check_graphics_subgroup_size(
                 vk::ShaderStageFlags::FRAGMENT,
                 width,
+                fragment_module.subgroup_size_ops(),
                 &self.subgroup_caps,
-            )?;
-        }
+            )?),
+            None => None,
+        };
         let slots = effective_render_targets(base.render_targets, desc.render_target_slots);
         let combinations = a8::bounded_variants_slots(
             &slots,
@@ -2098,7 +2163,7 @@ impl VkHost {
             &specs,
             first,
             base.fragment.entry_point,
-            fragment_subgroup_size,
+            fragment_plan,
             4 * layout.push_dwords(),
             set,
             self.context.features.descriptor_buffer,
@@ -2252,13 +2317,15 @@ impl VkHost {
         index: Option<(vk::Buffer, u64, vk::IndexType)>,
     ) {
         let device = &self.context.device;
-        if let Some((binder, layout)) = set {
-            binder.bind(cmd, vk::PipelineBindPoint::GRAPHICS, layout);
-        }
         unsafe {
             if let Some(pipeline) = variant {
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             }
+        }
+        if let Some((binder, layout)) = set {
+            binder.bind(device, cmd, vk::PipelineBindPoint::GRAPHICS, layout);
+        }
+        unsafe {
             // Dynamic state on a stencil pipeline only: set before the draw
             // that reads it, because the list owns the value.
             if let Some(reference) = stencil {
@@ -3561,6 +3628,22 @@ impl HostGpu for VkHost {
             // An `A8Unorm` view has the format its texture's path stores, so no
             // image has views of both paths (RFC 0011 section 6.2).
             let format = view_vk_format(&texture.desc, desc.format, &self.features.a8)?;
+            // A format different from the image's storage format is format
+            // reinterpretation; portability subset drivers may forbid it.
+            let storage_format = check_texture_desc_with_portability(
+                &texture.desc,
+                &self.features,
+                &self.context.features.portability_subset,
+            )?;
+            if format != storage_format
+                && !self
+                    .context
+                    .features
+                    .portability_subset
+                    .allows_image_view_format_reinterpretation()
+            {
+                return Err(GpuError::Unsupported("image view format reinterpretation"));
+            }
             // A view of the sRGB/linear partner keeps only the usages its format
             // supports (storage, typically, is linear only).
             let features = self.format_features(format);
@@ -3743,13 +3826,19 @@ impl HostGpu for VkHost {
             base.vertex.entry_point,
             &self.graphics_caps,
         )?;
-        if let Some(width) = desc.vertex_subgroup_size {
-            check_graphics_subgroup_size(vk::ShaderStageFlags::VERTEX, width, &self.subgroup_caps)?;
-        }
+        let vertex_plan = match desc.vertex_subgroup_size {
+            Some(width) => Some(check_graphics_subgroup_size(
+                vk::ShaderStageFlags::VERTEX,
+                width,
+                vertex_module.subgroup_size_ops(),
+                &self.subgroup_caps,
+            )?),
+            None => None,
+        };
         let first = FirstStage::Vertex {
             words: vertex,
             entry_point: base.vertex.entry_point,
-            subgroup_size: desc.vertex_subgroup_size,
+            subgroup_size: vertex_plan,
         };
         let payload = self.graphics_payload(
             desc,
@@ -3808,10 +3897,18 @@ impl HostGpu for VkHost {
             desc.shader.entry_point,
             &self.graphics_caps,
         )?;
-        if let Some(width) = desc.subgroup_size {
-            let local_size = module.local_size(COMPUTE_MODEL, desc.shader.entry_point);
-            check_compute_subgroup_size(width, local_size, &self.subgroup_caps)?;
-        }
+        let subgroup_plan = match desc.subgroup_size {
+            Some(width) => {
+                let local_size = module.local_size(COMPUTE_MODEL, desc.shader.entry_point);
+                Some(check_compute_subgroup_size(
+                    width,
+                    local_size,
+                    module.subgroup_size_ops(),
+                    &self.subgroup_caps,
+                )?)
+            }
+            None => None,
+        };
         let set = self.set_layout(module.texture_set)?;
         let payload = create_compute(
             &self.context.device,
@@ -3822,7 +3919,7 @@ impl HostGpu for VkHost {
             4 * layout.push_dwords(),
             set,
             self.context.features.descriptor_buffer,
-            desc.subgroup_size,
+            subgroup_plan,
         )?;
         Ok(self.roots_write().compute.insert(Pipeline {
             payload,
@@ -3858,7 +3955,7 @@ impl HostGpu for VkHost {
         desc: &MeshPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
         // Section 7.3 rows 1 to 8, device-free and in order.
-        let (mesh_module, _) =
+        let (mesh_module, _, mesh_subgroup_plan) =
             mesh::check_mesh_stage(desc, &self.context.features.mesh, &self.subgroup_caps)?;
         let base = &desc.base;
         // `MockHost`'s rows for a graphics pipeline's remaining description.
@@ -3896,7 +3993,7 @@ impl HostGpu for VkHost {
         let first = FirstStage::Mesh {
             words,
             entry_point: base.mesh.entry_point,
-            subgroup_size: desc.subgroup_size,
+            subgroup_size: mesh_subgroup_plan,
         };
         let as_gfx = mesh::as_graphics_ex(desc);
         let payload = self.graphics_payload(
@@ -4577,6 +4674,7 @@ impl HostGpu for VkHost {
             views,
             max_slots,
             self.draw_caps.max_vertex_stride,
+            self.draw_caps.min_vertex_stride_alignment,
             |buffer| buffers.desc(buffer),
         )?;
         entry
@@ -4624,10 +4722,10 @@ impl HostGpu for VkHost {
             self.draw_caps.max_dispatch,
         )?;
         let set = self.set_binding(reads, roots, root.bound.as_ref())?;
-        if let Some((binder, layout)) = set {
-            binder.bind(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
-        }
         let device = &self.context.device;
+        if let Some((binder, layout)) = set {
+            binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+        }
         unsafe { device.cmd_dispatch(vk_list.cmd, args.x, args.y, args.z) };
         Ok(())
     }
@@ -4889,11 +4987,11 @@ impl HostGpu for VkHost {
             |addr| buffers.resolve_address(addr),
         )?;
         let buffer = buffers.payload(plan.buffer)?.buffer;
+        let device = &self.context.device;
         let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
         if let Some((binder, layout)) = set {
-            binder.bind(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+            binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
         }
-        let device = &self.context.device;
         unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, plan.offset) };
         entry.list.uses(&[Used::Buffer(plan.buffer)]);
         Ok(())
@@ -5018,7 +5116,7 @@ impl HostGpu for VkHost {
                 );
             }
             if let Some((binder, layout)) = set {
-                binder.bind(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+                binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
             }
             let packed_stride = u64::from(IndirectArgs::DISPATCH_RECORD_BYTES);
             for index in 0..plan.count {
@@ -5028,7 +5126,7 @@ impl HostGpu for VkHost {
             entry.staging.push(scratch);
         } else {
             if let Some((binder, layout)) = set {
-                binder.bind(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+                binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
             }
             for index in 0..plan.count {
                 let offset = plan.offset + u64::from(index) * u64::from(plan.stride);

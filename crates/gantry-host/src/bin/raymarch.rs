@@ -17,7 +17,8 @@
 //! Headless mode (default):
 //! `cargo run --release --bin raymarch -- [--device N] [--validation] [--width W] [--height H] [--time T] [--dump-png PATH]`
 //!
-//! Live animated Win32 swapchain mode (Windows):
+//! Live animated swapchain window mode (Windows Win32, macOS CAMetalLayer via
+//! `VK_EXT_metal_surface`, RFC 0022; `--width`/`--height` are backing pixels):
 //! `cargo run --release --bin raymarch -- --window [--device N] [--validation] [--width W] [--height H] [--frames N] [--present fifo|mailbox|immediate]`
 
 use std::collections::HashSet;
@@ -69,9 +70,9 @@ struct Config {
     time: f32,
     dump_png: Option<PathBuf>,
     window: bool,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     frames: u32,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     present_mode: PresentMode,
 }
 
@@ -165,14 +166,19 @@ fn main() -> Result<()> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run_window_mode(_cfg: &Config) -> Result<()> {
-    bail!("raymarch --window needs a window backend; only Win32 is implemented")
+    bail!("raymarch --window needs a window backend; Win32 and macOS are implemented")
 }
 
 #[cfg(windows)]
 fn run_window_mode(cfg: &Config) -> Result<()> {
     win_imp::run_window(cfg)
+}
+
+#[cfg(target_os = "macos")]
+fn run_window_mode(cfg: &Config) -> Result<()> {
+    mac_imp::run_window(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -1913,16 +1919,14 @@ fn run_headless_on_host(gpu: &dyn HostGpu, cfg: &Config, device_name: &str) -> R
 }
 
 // ---------------------------------------------------------------------------
-// Live animated Win32 swapchain mode (--window)
+// Live animated swapchain window mode (--window): shared render loop
 
-#[cfg(windows)]
-mod win_imp {
-    use std::ffi::c_void;
+#[cfg(any(windows, target_os = "macos"))]
+mod windowed {
     use std::time::Instant;
 
-    use anyhow::{anyhow, ensure, Result};
-    use gantry_host::context::{validation_errors, Context, WindowTarget};
-    use gantry_host::vkhost::VkHost;
+    use anyhow::{anyhow, Result};
+    use gantry_host::display::{self, FrameAction};
     use gantry_host_api::command::{
         Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, SubmitDesc, TextureCopy,
         TextureSubresource,
@@ -1930,135 +1934,26 @@ mod win_imp {
     use gantry_host_api::resource::{
         BufferDesc, BufferUsage, Format, ResourceState, SubresourceRange, TextureAspect,
     };
-    use gantry_host_api::swapchain::{SurfaceTarget, SwapchainDesc};
+    use gantry_host_api::swapchain::{PresentMode, SurfaceTarget, SwapchainDesc};
     use gantry_host_api::{BufferId, GpuError, HostGpu};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, IsIconic, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
-        ShowWindow, TranslateMessage, WaitMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MSG,
-        PM_REMOVE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_QUIT, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
-    };
 
     use super::{Config, OutputTarget, RaymarchPipeline, DEADLINE_NS};
 
-    unsafe fn outer_size(width: u32, height: u32) -> (i32, i32) {
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0);
-        (rect.right - rect.left, rect.bottom - rect.top)
-    }
-
-    unsafe fn client_size(hwnd: HWND) -> (u32, u32) {
-        let mut rect = std::mem::zeroed::<RECT>();
-        GetClientRect(hwnd, &mut rect);
-        (
-            (rect.right - rect.left).max(0) as u32,
-            (rect.bottom - rect.top).max(0) as u32,
-        )
-    }
-
-    unsafe fn pump() -> bool {
-        let mut message = std::mem::zeroed::<MSG>();
-        while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            if message.message == WM_QUIT {
-                return false;
-            }
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-        true
-    }
-
-    unsafe extern "system" fn wndproc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match msg {
-            WM_CLOSE | WM_DESTROY => {
-                PostQuitMessage(0);
-                0
-            }
-            WM_KEYDOWN if wparam == 0x1B => {
-                PostQuitMessage(0);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
-
-    pub fn run_window(cfg: &Config) -> Result<()> {
-        unsafe {
-            let hinstance = GetModuleHandleW(std::ptr::null());
-            if hinstance.is_null() {
-                return Err(anyhow!("GetModuleHandleW failed"));
-            }
-            let class: Vec<u16> = "gantry-raymarch-showcase\0".encode_utf16().collect();
-            let title: Vec<u16> = "Gantry RDNA2 Raymarcher (GFX10 -> SPIR-V -> VkHost)\0"
-                .encode_utf16()
-                .collect();
-            let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinstance,
-                hIcon: std::ptr::null_mut(),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hbrBackground: (COLOR_WINDOW as isize + 1) as *mut c_void,
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class.as_ptr(),
-            };
-            if RegisterClassW(&wc) == 0 {
-                return Err(anyhow!("RegisterClassW failed"));
-            }
-            let (win_w, win_h) = outer_size(cfg.width, cfg.height);
-            let hwnd = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                title.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                100,
-                80,
-                win_w,
-                win_h,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                hinstance,
-                std::ptr::null(),
-            );
-            if hwnd.is_null() {
-                return Err(anyhow!("CreateWindowExW failed"));
-            }
-            ShowWindow(hwnd, SW_SHOW);
-
-            let context = Context::new(
-                cfg.validation,
-                cfg.device,
-                Some(WindowTarget { hwnd, hinstance }),
-            )?;
-            let device_name = context.name.clone();
-            let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
-            let target = SurfaceTarget::win32(hwnd as usize, hinstance as usize);
-            let res = render_loop(&*host, hwnd, target, cfg, &device_name);
-            // Drop host (device + swapchain + surface) before destroying the Win32 window.
-            drop(host);
-            DestroyWindow(hwnd);
-            pump();
-            let summary = res?;
-            let errors = validation_errors();
-            ensure!(errors == 0, "{errors} Vulkan validation error(s)");
-            println!("{summary}");
-            Ok(())
+    /// Window operations the shared render loop needs, in backing pixels.
+    pub(crate) trait WindowOps {
+        /// Target the swapchain presents to.
+        fn surface_target(&self) -> SurfaceTarget;
+        /// Current drawable size in backing pixels.
+        fn pixel_size(&mut self) -> (u32, u32);
+        /// Whether the window is minimised/hidden (no drawable to acquire).
+        fn is_suspended(&mut self) -> bool;
+        /// Pump queued events; `false` once quit was requested.
+        fn pump(&mut self) -> bool;
+        /// Wait for something to change while suspended.
+        fn wait_suspended(&mut self);
+        /// Optional privacy-safe window label for the summary line.
+        fn summary_label(&mut self) -> Option<String> {
+            None
         }
     }
 
@@ -2169,20 +2064,34 @@ mod win_imp {
         Ok(info)
     }
 
-    fn render_loop(
+    pub(crate) fn render_loop(
         gpu: &dyn HostGpu,
-        hwnd: HWND,
-        surface_target: SurfaceTarget,
+        ops: &mut dyn WindowOps,
         cfg: &Config,
         device_name: &str,
     ) -> Result<String> {
         use ResourceState::{Common, CopyDest, CopySource, Present, UnorderedAccess};
 
-        let (cw, ch) = unsafe { client_size(hwnd) };
-        let swap_desc =
-            SwapchainDesc::new(surface_target, cw.max(1), ch.max(1), Format::R8G8B8A8Unorm)
-                .with_present_mode(cfg.present_mode);
-        let swapchain = gpu.create_swapchain(&swap_desc)?;
+        let (cw, ch) = ops.pixel_size();
+        let mut swap_desc = SwapchainDesc::new(
+            ops.surface_target(),
+            cw.max(1),
+            ch.max(1),
+            Format::R8G8B8A8Unorm,
+        )
+        .with_present_mode(cfg.present_mode);
+        let swapchain = match gpu.create_swapchain(&swap_desc) {
+            Ok(swapchain) => swapchain,
+            Err(GpuError::Unsupported("present mode")) => {
+                println!(
+                    "present mode {:?} unavailable; retrying with fifo",
+                    cfg.present_mode
+                );
+                swap_desc = swap_desc.with_present_mode(PresentMode::Fifo);
+                gpu.create_swapchain(&swap_desc)?
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut info = gpu.swapchain_info(swapchain)?;
 
         let pipe = RaymarchPipeline::create(gpu, cfg.time)?;
@@ -2202,161 +2111,174 @@ mod win_imp {
         let start = Instant::now();
         let mut presented_frames = 0u32;
 
-        loop {
-            if cfg.frames != 0 && presented_frames >= cfg.frames {
-                break;
-            }
-            if !unsafe { pump() } {
-                break;
-            }
-            let (cur_w, cur_h) = unsafe { client_size(hwnd) };
-            if cur_w == 0 || cur_h == 0 || unsafe { IsIconic(hwnd) } != 0 {
-                unsafe { WaitMessage() };
-                continue;
-            }
-            if info.is_empty() || cur_w != info.width || cur_h != info.height {
-                info = resize_swapchain_and_targets(
-                    gpu,
-                    swapchain,
-                    &pipe,
-                    cur_w,
-                    cur_h,
-                    &mut target_state,
-                )?;
-                continue;
-            }
-
-            let acquired = match gpu.acquire_next_image(swapchain, Some(DEADLINE_NS)) {
-                Ok(img) => img,
-                Err(GpuError::OutOfDate) => {
-                    info = resize_swapchain_and_targets(
-                        gpu,
-                        swapchain,
-                        &pipe,
-                        cur_w,
-                        cur_h,
-                        &mut target_state,
-                    )?;
+        let looped = (|| -> Result<()> {
+            loop {
+                if cfg.frames != 0 && presented_frames >= cfg.frames {
+                    break;
+                }
+                if !ops.pump() {
+                    break;
+                }
+                let (cur_w, cur_h) = ops.pixel_size();
+                if ops.is_suspended() || cur_w == 0 || cur_h == 0 {
+                    ops.wait_suspended();
                     continue;
                 }
-                Err(e) => return Err(e.into()),
-            };
+                match display::frame_action((cur_w, cur_h), &info) {
+                    FrameAction::Suspend => {
+                        ops.wait_suspended();
+                        continue;
+                    }
+                    FrameAction::Resize => {
+                        info = resize_swapchain_and_targets(
+                            gpu,
+                            swapchain,
+                            &pipe,
+                            cur_w,
+                            cur_h,
+                            &mut target_state,
+                        )?;
+                        continue;
+                    }
+                    FrameAction::Draw => {}
+                }
 
-            let state = target_state
-                .as_mut()
-                .ok_or_else(|| anyhow!("missing swapchain output target"))?;
+                let acquired = match gpu.acquire_next_image(swapchain, Some(DEADLINE_NS)) {
+                    Ok(img) => img,
+                    Err(GpuError::OutOfDate) => {
+                        info = resize_swapchain_and_targets(
+                            gpu,
+                            swapchain,
+                            &pipe,
+                            cur_w,
+                            cur_h,
+                            &mut target_state,
+                        )?;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
 
-            let t = cfg.time + start.elapsed().as_secs_f32();
-            pipe.update_uniforms(gpu, t)?;
+                let state = target_state
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("missing swapchain output target"))?;
 
-            gpu.begin_command_list(list)?;
-            let out_before = if state.output_in_common {
-                Common
-            } else {
-                CopySource
-            };
-            gpu.barriers(
-                list,
-                &[Barrier::texture(
-                    state.output.texture,
-                    color,
-                    out_before,
-                    UnorderedAccess,
-                )],
-            )?;
-            state.output_in_common = false;
+                let t = cfg.time + start.elapsed().as_secs_f32();
+                pipe.update_uniforms(gpu, t)?;
 
-            pipe.record_dispatch(gpu, list, info.width, info.height, t, state.swap_rb)?;
-
-            gpu.barriers(
-                list,
-                &[
-                    Barrier::texture(state.output.texture, color, UnorderedAccess, CopySource),
-                    Barrier::texture(acquired.texture, color, Present, CopyDest),
-                ],
-            )?;
-
-            if let Some(buf) = state.staging {
-                let buf_before = if state.staging_in_common {
+                gpu.begin_command_list(list)?;
+                let out_before = if state.output_in_common {
                     Common
                 } else {
                     CopySource
                 };
-                gpu.barriers(list, &[Barrier::buffer(buf, buf_before, CopyDest)])?;
-                state.staging_in_common = false;
-                gpu.copy_texture_to_buffer(
+                gpu.barriers(
                     list,
-                    &BufferTextureCopy {
-                        buffer: buf,
-                        buffer_offset: 0,
-                        row_pitch: info.width * 4,
-                        slice_pitch: 0,
-                        texture: TextureSubresource::whole(
-                            state.output.texture,
-                            TextureAspect::Color,
-                        ),
-                        extent: Extent3::texture_2d(info.width, info.height),
-                    },
+                    &[Barrier::texture(
+                        state.output.texture,
+                        color,
+                        out_before,
+                        UnorderedAccess,
+                    )],
                 )?;
-                gpu.barriers(list, &[Barrier::buffer(buf, CopyDest, CopySource)])?;
-                gpu.copy_buffer_to_texture(
+                state.output_in_common = false;
+
+                pipe.record_dispatch(gpu, list, info.width, info.height, t, state.swap_rb)?;
+
+                gpu.barriers(
                     list,
-                    &BufferTextureCopy {
-                        buffer: buf,
-                        buffer_offset: 0,
-                        row_pitch: info.width * 4,
-                        slice_pitch: 0,
-                        texture: TextureSubresource::whole(acquired.texture, TextureAspect::Color),
-                        extent: Extent3::texture_2d(info.width, info.height),
-                    },
+                    &[
+                        Barrier::texture(state.output.texture, color, UnorderedAccess, CopySource),
+                        Barrier::texture(acquired.texture, color, Present, CopyDest),
+                    ],
                 )?;
-            } else {
-                gpu.copy_texture(
-                    list,
-                    &TextureCopy {
-                        src: TextureSubresource {
-                            texture: state.output.texture,
-                            subresource: color,
-                            offset: Offset3::new(0, 0, 0),
+
+                if let Some(buf) = state.staging {
+                    let buf_before = if state.staging_in_common {
+                        Common
+                    } else {
+                        CopySource
+                    };
+                    gpu.barriers(list, &[Barrier::buffer(buf, buf_before, CopyDest)])?;
+                    state.staging_in_common = false;
+                    gpu.copy_texture_to_buffer(
+                        list,
+                        &BufferTextureCopy {
+                            buffer: buf,
+                            buffer_offset: 0,
+                            row_pitch: info.width * 4,
+                            slice_pitch: 0,
+                            texture: TextureSubresource::whole(
+                                state.output.texture,
+                                TextureAspect::Color,
+                            ),
+                            extent: Extent3::texture_2d(info.width, info.height),
                         },
-                        dst: TextureSubresource {
-                            texture: acquired.texture,
-                            subresource: color,
-                            offset: Offset3::new(0, 0, 0),
+                    )?;
+                    gpu.barriers(list, &[Barrier::buffer(buf, CopyDest, CopySource)])?;
+                    gpu.copy_buffer_to_texture(
+                        list,
+                        &BufferTextureCopy {
+                            buffer: buf,
+                            buffer_offset: 0,
+                            row_pitch: info.width * 4,
+                            slice_pitch: 0,
+                            texture: TextureSubresource::whole(
+                                acquired.texture,
+                                TextureAspect::Color,
+                            ),
+                            extent: Extent3::texture_2d(info.width, info.height),
                         },
-                        extent: Extent3::texture_2d(info.width, info.height),
-                    },
-                )?;
-            }
-
-            gpu.barriers(
-                list,
-                &[Barrier::texture(acquired.texture, color, CopyDest, Present)],
-            )?;
-            gpu.end_command_list(list)?;
-
-            fence_val += 1;
-            gpu.submit(&SubmitDesc::new(&[list]).signalling(fence, fence_val))?;
-            gpu.wait_fence(fence, fence_val, Some(DEADLINE_NS))?;
-
-            let present_res = gpu.present(swapchain, acquired)?;
-            presented_frames += 1;
-            if present_res.out_of_date || present_res.suboptimal {
-                let (nw, nh) = unsafe { client_size(hwnd) };
-                if nw > 0 && nh > 0 {
-                    info = resize_swapchain_and_targets(
-                        gpu,
-                        swapchain,
-                        &pipe,
-                        nw,
-                        nh,
-                        &mut target_state,
+                    )?;
+                } else {
+                    gpu.copy_texture(
+                        list,
+                        &TextureCopy {
+                            src: TextureSubresource {
+                                texture: state.output.texture,
+                                subresource: color,
+                                offset: Offset3::new(0, 0, 0),
+                            },
+                            dst: TextureSubresource {
+                                texture: acquired.texture,
+                                subresource: color,
+                                offset: Offset3::new(0, 0, 0),
+                            },
+                            extent: Extent3::texture_2d(info.width, info.height),
+                        },
                     )?;
                 }
-            }
-        }
 
-        gpu.wait_idle()?;
+                gpu.barriers(
+                    list,
+                    &[Barrier::texture(acquired.texture, color, CopyDest, Present)],
+                )?;
+                gpu.end_command_list(list)?;
+
+                fence_val += 1;
+                gpu.submit(&SubmitDesc::new(&[list]).signalling(fence, fence_val))?;
+                gpu.wait_fence(fence, fence_val, Some(DEADLINE_NS))?;
+
+                let present_res = gpu.present(swapchain, acquired)?;
+                presented_frames += 1;
+                if present_res.out_of_date || present_res.suboptimal {
+                    let (nw, nh) = ops.pixel_size();
+                    if nw > 0 && nh > 0 {
+                        info = resize_swapchain_and_targets(
+                            gpu,
+                            swapchain,
+                            &pipe,
+                            nw,
+                            nh,
+                            &mut target_state,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        let waited = gpu.wait_idle();
         let inst_count = pipe.inst_count;
         let spirv_words = pipe.spirv_words;
         if let Some(state) = target_state.take() {
@@ -2366,11 +2288,267 @@ mod win_imp {
         gpu.destroy_fence(fence);
         gpu.destroy_command_list(list);
         gpu.destroy_swapchain(swapchain);
+        looped?;
+        waited?;
 
+        let window_label = ops
+            .summary_label()
+            .map(|label| format!("{label} | "))
+            .unwrap_or_default();
         Ok(format!(
-            "device: {device_name} | VkHost swapchain ({:?}) | raymarch {}x{} ({inst_count} GFX10 insts -> {spirv_words} SPIR-V words) | presented {presented_frames} frames | 0 validation errors",
+            "device: {device_name} | {window_label}VkHost swapchain ({:?}) | raymarch {}x{} ({inst_count} GFX10 insts -> {spirv_words} SPIR-V words) | presented {presented_frames} frames | 0 validation errors",
             info.format, info.width, info.height
         ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live animated Win32 swapchain mode (--window)
+
+#[cfg(windows)]
+mod win_imp {
+    use std::ffi::c_void;
+
+    use anyhow::{anyhow, ensure, Result};
+    use gantry_host::context::{validation_errors, Context, WindowTarget};
+    use gantry_host::vkhost::VkHost;
+    use gantry_host_api::swapchain::SurfaceTarget;
+    use gantry_host_api::HostGpu;
+    use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetClientRect, IsIconic, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
+        ShowWindow, TranslateMessage, WaitMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MSG,
+        PM_REMOVE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_QUIT, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    use super::windowed::{self, WindowOps};
+    use super::Config;
+
+    unsafe fn outer_size(width: u32, height: u32) -> (i32, i32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0);
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    unsafe fn client_size(hwnd: HWND) -> (u32, u32) {
+        let mut rect = std::mem::zeroed::<RECT>();
+        GetClientRect(hwnd, &mut rect);
+        (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        )
+    }
+
+    unsafe fn pump() -> bool {
+        let mut message = std::mem::zeroed::<MSG>();
+        while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            if message.message == WM_QUIT {
+                return false;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        true
+    }
+
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CLOSE | WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            WM_KEYDOWN if wparam == 0x1B => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    struct Win32Ops {
+        hwnd: HWND,
+        hinstance: HINSTANCE,
+    }
+
+    impl WindowOps for Win32Ops {
+        fn surface_target(&self) -> SurfaceTarget {
+            SurfaceTarget::win32(self.hwnd as usize, self.hinstance as usize)
+        }
+
+        fn pixel_size(&mut self) -> (u32, u32) {
+            // SAFETY: the window is alive for the duration of run_window.
+            unsafe { client_size(self.hwnd) }
+        }
+
+        fn is_suspended(&mut self) -> bool {
+            // SAFETY: IsIconic only queries the state of a live window handle.
+            unsafe { IsIconic(self.hwnd) != 0 }
+        }
+
+        fn pump(&mut self) -> bool {
+            // SAFETY: drains queued Win32 messages for the calling thread.
+            unsafe { pump() }
+        }
+
+        fn wait_suspended(&mut self) {
+            // SAFETY: blocks until a message arrives for the calling thread.
+            unsafe {
+                WaitMessage();
+            }
+        }
+    }
+
+    pub fn run_window(cfg: &Config) -> Result<()> {
+        unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null());
+            if hinstance.is_null() {
+                return Err(anyhow!("GetModuleHandleW failed"));
+            }
+            let class: Vec<u16> = "gantry-raymarch-showcase\0".encode_utf16().collect();
+            let title: Vec<u16> = "Gantry RDNA2 Raymarcher (GFX10 -> SPIR-V -> VkHost)\0"
+                .encode_utf16()
+                .collect();
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: (COLOR_WINDOW as isize + 1) as *mut c_void,
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class.as_ptr(),
+            };
+            if RegisterClassW(&wc) == 0 {
+                return Err(anyhow!("RegisterClassW failed"));
+            }
+            let (win_w, win_h) = outer_size(cfg.width, cfg.height);
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                100,
+                80,
+                win_w,
+                win_h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return Err(anyhow!("CreateWindowExW failed"));
+            }
+            ShowWindow(hwnd, SW_SHOW);
+
+            let context = Context::new(
+                cfg.validation,
+                cfg.device,
+                Some(WindowTarget { hwnd, hinstance }),
+            )?;
+            let device_name = context.name.clone();
+            let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
+            let mut ops = Win32Ops { hwnd, hinstance };
+            let res = windowed::render_loop(&*host, &mut ops, cfg, &device_name);
+            // Drop host (device + swapchain + surface) before destroying the Win32 window.
+            drop(host);
+            DestroyWindow(hwnd);
+            pump();
+            let summary = res?;
+            let errors = validation_errors();
+            ensure!(errors == 0, "{errors} Vulkan validation error(s)");
+            println!("{summary}");
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live animated macOS CAMetalLayer swapchain mode (--window, RFC 0022)
+
+#[cfg(target_os = "macos")]
+mod mac_imp {
+    use std::time::Duration;
+
+    use anyhow::{ensure, Result};
+    use gantry_host::context::{validation_errors, Context};
+    use gantry_host::macos;
+    use gantry_host::vkhost::VkHost;
+    use gantry_host_api::swapchain::SurfaceTarget;
+    use gantry_host_api::HostGpu;
+
+    use super::windowed::{self, WindowOps};
+    use super::Config;
+
+    struct MacOps<'a> {
+        window: &'a mut macos::Window,
+    }
+
+    impl WindowOps for MacOps<'_> {
+        fn surface_target(&self) -> SurfaceTarget {
+            self.window.surface_target()
+        }
+
+        fn pixel_size(&mut self) -> (u32, u32) {
+            self.window.pixel_size()
+        }
+
+        fn is_suspended(&mut self) -> bool {
+            self.window.is_suspended()
+        }
+
+        fn pump(&mut self) -> bool {
+            self.window.pump_events()
+        }
+
+        fn wait_suspended(&mut self) {
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        fn summary_label(&mut self) -> Option<String> {
+            let (w, h) = self.window.pixel_size();
+            let (lw, lh) = self.window.logical_size();
+            let scale = self.window.backing_scale();
+            Some(format!(
+                "macOS CAMetalLayer {w}x{h} px ({lw}x{lh} pt, scale {scale})"
+            ))
+        }
+    }
+
+    pub fn run_window(cfg: &Config) -> Result<()> {
+        let mut window =
+            macos::Window::new_pixels("Gantry RDNA2 Raymarcher", cfg.width, cfg.height)?;
+        let context = Context::new(cfg.validation, cfg.device, Some(window.window_target()))?;
+        let device_name = context.name.clone();
+        let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
+        let mut ops = MacOps {
+            window: &mut window,
+        };
+        let res = windowed::render_loop(&*host, &mut ops, cfg, &device_name);
+        // Drop host (device, swapchain, surface) before the window; read the
+        // validation count after that teardown.
+        drop(host);
+        let summary = res?;
+        let errors = validation_errors();
+        ensure!(errors == 0, "{errors} Vulkan validation error(s)");
+        println!("{summary}");
+        Ok(())
     }
 }
 

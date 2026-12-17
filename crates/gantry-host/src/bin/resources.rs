@@ -384,7 +384,7 @@ mod vkhost {
 
     use anyhow::{anyhow, ensure, Result};
     use ash::vk;
-    use gantry_host::context::{validation_errors, Context};
+    use gantry_host::context::{validation_errors, Context, Features, SubgroupOps};
     use gantry_host::vkhost::VkHost;
     use gantry_host_api::command::{
         Barrier, BufferCopy, BufferRange, BufferTextureCopy, CommandListKind, DrawArgs, Extent3,
@@ -430,13 +430,8 @@ mod vkhost {
         max_sampler_anisotropy: f32,
         max_vertex_bindings: u32,
         max_dispatch: [u32; 3],
-        subgroup_supported_stages: vk::ShaderStageFlags,
-        subgroup_supported_operations: vk::SubgroupFeatureFlags,
-        subgroup_size_control: bool,
-        min_subgroup_size: u32,
-        max_subgroup_size: u32,
-        max_compute_workgroup_subgroups: u32,
-        required_subgroup_size_stages: vk::ShaderStageFlags,
+        /// The subgroup capability snapshot for RFC 0024's shared predicate.
+        features: Features,
     }
 
     impl Physical {
@@ -461,13 +456,7 @@ mod vkhost {
                 },
                 max_vertex_bindings: limits.max_vertex_input_bindings,
                 max_dispatch: limits.max_compute_work_group_count,
-                subgroup_supported_stages: context.features.subgroup_supported_stages,
-                subgroup_supported_operations: context.features.subgroup_supported_operations,
-                subgroup_size_control: context.features.subgroup_size_control,
-                min_subgroup_size: context.features.min_subgroup_size,
-                max_subgroup_size: context.features.max_subgroup_size,
-                max_compute_workgroup_subgroups: context.features.max_compute_workgroup_subgroups,
-                required_subgroup_size_stages: context.features.required_subgroup_size_stages,
+                features: context.features,
             }
         }
     }
@@ -6114,9 +6103,11 @@ mod vkhost {
         )?;
 
         let supports_ballot = physical
+            .features
             .subgroup_supported_stages
             .contains(vk::ShaderStageFlags::COMPUTE)
             && physical
+                .features
                 .subgroup_supported_operations
                 .contains(vk::SubgroupFeatureFlags::BALLOT);
         if !supports_ballot {
@@ -6214,14 +6205,23 @@ mod vkhost {
 
         let mut summary = vec![format!("default=[{:#010x}, {:#010x}]", first[0], first[1])];
         for width in [8u32, 32, 64] {
-            let fits_limits = physical.subgroup_size_control
-                && physical
-                    .required_subgroup_size_stages
-                    .contains(vk::ShaderStageFlags::COMPUTE)
-                && width >= physical.min_subgroup_size
-                && width <= physical.max_subgroup_size
-                && u128::from(THREADS as u32)
-                    <= u128::from(width) * u128::from(physical.max_compute_workgroup_subgroups);
+            // RFC 0024's shared predicate: explicit compute size control, or
+            // exact default-width fallback at the module's LocalSize [8,8,1].
+            let fits_limits = physical
+                .features
+                .subgroup_size_plan(
+                    width,
+                    vk::ShaderStageFlags::COMPUTE,
+                    SubgroupOps {
+                        ballot: true,
+                        shuffle: false,
+                        arithmetic: false,
+                        broadcast_dynamic_id: false,
+                    },
+                    false,
+                    Some([8, 8, 1]),
+                )
+                .is_ok();
             let sized_desc = base_desc.with_subgroup_size(width);
             if fits_limits {
                 let pipe = host.create_compute_pipeline(&sized_desc)?;
