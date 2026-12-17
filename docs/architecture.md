@@ -631,11 +631,18 @@ are constants on `TextureReflection`.
   larger image array moves the sampler binding along the buffer and an array
   the offsets leave no room for shrinks the arrays before it. On the legacy
   backend `texture::fit_counts_legacy` lowers each array by its per-stage and
-  per-set update-after-bind limits, `maxSamplerAllocationCount`,
-  `maxPerStageUpdateAfterBindResources` and
-  `maxUpdateAfterBindDescriptorsInAllPools`, requiring at least two slots per
-  array (sentinel plus one usable). `VkHost::texture_slot_counts` reads the
-  answer and `probe` prints the capabilities, limits and shortfalls.
+  per-set update-after-bind limits, `maxSamplerAllocationCount` and
+  `maxPerStageUpdateAfterBindResources`, and caps the total
+  `images + samplers + storage_images` by
+  `min(maxPerSetDescriptors, maxUpdateAfterBindDescriptorsInAllPools)`
+  (`maxPerSetDescriptors` is queried from
+  `VkPhysicalDeviceMaintenance3Properties`; MoltenVK 1.4.2 reports 1,212, so
+  the legacy budget on Apple M3 Ultra is fitted to roughly 790 / 26 / 396
+  rather than the full 65,536 / 2,049 / 32,768). Scaling keeps at least two
+  slots per array when the total cap is at least six; selection requires at
+  least two slots per array (sentinel plus one usable).
+  `VkHost::texture_slot_counts` reads the answer and `probe` prints the
+  capabilities, limits, `maxPerSetDescriptors` and shortfalls.
 - (RFC 0013 VH2) **Scrub on release.** A heap root reads the whole heap, so no
   bound range can be checked: instead the set indexes every heap record that
   holds a T# (`vkhost/scrub.rs`, written by `write_descriptors` and

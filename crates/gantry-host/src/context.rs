@@ -238,7 +238,8 @@ pub struct Features {
 }
 
 /// Update-after-bind descriptor limits from
-/// `VkPhysicalDeviceVulkan12Properties` (RFC 0023).
+/// `VkPhysicalDeviceVulkan12Properties` and the per-set total from
+/// `VkPhysicalDeviceMaintenance3Properties` (RFC 0023).
 ///
 /// The fixed texture set's legacy descriptor-set backend is created with
 /// `VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT`, so its slot
@@ -255,10 +256,20 @@ pub struct UpdateAfterBindLimits {
     pub max_descriptor_set_sampled_images: u32,
     pub max_descriptor_set_storage_images: u32,
     pub max_descriptors_in_all_pools: u32,
+    /// `VkPhysicalDeviceMaintenance3Properties::maxPerSetDescriptors`: the
+    /// maximum total number of descriptors in one descriptor set. This is a
+    /// Maintenance3 limit rather than an update-after-bind limit, stored here
+    /// because it bounds the legacy fixed set's total
+    /// (`images + samplers + storage_images`) together with
+    /// `max_descriptors_in_all_pools`.
+    pub max_per_set_descriptors: u32,
 }
 
 impl UpdateAfterBindLimits {
-    pub fn from_vulkan(properties: &vk::PhysicalDeviceVulkan12Properties<'_>) -> Self {
+    pub fn from_vulkan(
+        properties: &vk::PhysicalDeviceVulkan12Properties<'_>,
+        maintenance3: &vk::PhysicalDeviceMaintenance3Properties<'_>,
+    ) -> Self {
         Self {
             max_per_stage_descriptor_samplers: properties
                 .max_per_stage_descriptor_update_after_bind_samplers,
@@ -273,6 +284,7 @@ impl UpdateAfterBindLimits {
             max_descriptor_set_storage_images: properties
                 .max_descriptor_set_update_after_bind_storage_images,
             max_descriptors_in_all_pools: properties.max_update_after_bind_descriptors_in_all_pools,
+            max_per_set_descriptors: maintenance3.max_per_set_descriptors,
         }
     }
 }
@@ -1359,11 +1371,13 @@ impl Context {
         let mut portability_properties =
             vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
         let mut vulkan12_properties = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut maintenance3_properties = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut subgroup_properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup)
             .push_next(&mut size_control)
             .push_next(&mut minmax)
-            .push_next(&mut vulkan12_properties);
+            .push_next(&mut vulkan12_properties)
+            .push_next(&mut maintenance3_properties);
         if custom_border_extension {
             subgroup_properties = subgroup_properties.push_next(&mut custom_border_properties);
         }
@@ -1590,7 +1604,10 @@ impl Context {
             family,
             name,
             limits,
-            update_after_bind: UpdateAfterBindLimits::from_vulkan(&vulkan12_properties),
+            update_after_bind: UpdateAfterBindLimits::from_vulkan(
+                &vulkan12_properties,
+                &maintenance3_properties,
+            ),
             features: enabled,
             surface,
             external_memory_host,
@@ -1886,7 +1903,9 @@ mod tests {
         properties.max_descriptor_set_update_after_bind_sampled_images = 1_000_000;
         properties.max_descriptor_set_update_after_bind_storage_images = 1_000_000;
         properties.max_update_after_bind_descriptors_in_all_pools = 1_073_741_824;
-        let limits = UpdateAfterBindLimits::from_vulkan(&properties);
+        let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
+        maintenance3.max_per_set_descriptors = 1212;
+        let limits = UpdateAfterBindLimits::from_vulkan(&properties, &maintenance3);
         assert_eq!(
             limits,
             UpdateAfterBindLimits {
@@ -1898,6 +1917,7 @@ mod tests {
                 max_descriptor_set_sampled_images: 1_000_000,
                 max_descriptor_set_storage_images: 1_000_000,
                 max_descriptors_in_all_pools: 1_073_741_824,
+                max_per_set_descriptors: 1212,
             }
         );
     }

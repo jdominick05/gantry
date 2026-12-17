@@ -109,11 +109,13 @@ fn main() -> Result<()> {
         let mut portability_properties =
             vk::PhysicalDevicePortabilitySubsetPropertiesKHR::default();
         let mut v12_properties = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut maintenance3_properties = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup)
             .push_next(&mut control)
             .push_next(&mut minmax)
-            .push_next(&mut v12_properties);
+            .push_next(&mut v12_properties)
+            .push_next(&mut maintenance3_properties);
         if custom_border_extension {
             props2 = props2.push_next(&mut custom_border_properties);
         }
@@ -271,7 +273,8 @@ fn main() -> Result<()> {
             limits.max_per_stage_descriptor_storage_images,
             limits.max_sampler_allocation_count,
         );
-        let uab_limits = UpdateAfterBindLimits::from_vulkan(&v12_properties);
+        let uab_limits =
+            UpdateAfterBindLimits::from_vulkan(&v12_properties, &maintenance3_properties);
         let boolean = |value: vk::Bool32| value == vk::TRUE;
         let binding_caps = TextureBindingCaps {
             descriptor_buffer: descriptor_buffer
@@ -307,7 +310,7 @@ fn main() -> Result<()> {
             binding_caps.descriptor_binding_storage_image_update_after_bind,
         );
         println!(
-            "   update-after-bind limits: per-stage samplers {} | sampled images {} | storage images {} | resources {} | per-set samplers {} | sampled {} | storage {} | all pools {}",
+            "   update-after-bind limits: per-stage samplers {} | sampled images {} | storage images {} | resources {} | per-set samplers {} | sampled {} | storage {} | all pools {} | maxPerSetDescriptors {}",
             uab_limits.max_per_stage_descriptor_samplers,
             uab_limits.max_per_stage_descriptor_sampled_images,
             uab_limits.max_per_stage_descriptor_storage_images,
@@ -316,27 +319,14 @@ fn main() -> Result<()> {
             uab_limits.max_descriptor_set_sampled_images,
             uab_limits.max_descriptor_set_storage_images,
             uab_limits.max_descriptors_in_all_pools,
+            uab_limits.max_per_set_descriptors,
         );
         match select_binding(&binding_caps, limits, &uab_limits, SlotCounts::BINDLESS) {
             Ok((TextureBindingPath::DescriptorBuffer, _)) => {
                 println!("   texture binding: DescriptorBuffer");
             }
-            Ok((TextureBindingPath::LegacyUpdateAfterBind, fit)) => {
-                let short = fit.shortfalls(SlotCounts::BINDLESS);
-                println!(
-                    "   texture binding: LegacyUpdateAfterBind | slot budget: {} images / {} samplers / {} storage images (proposal {} / {} / {}): {}",
-                    fit.images,
-                    fit.samplers,
-                    fit.storage_images,
-                    SlotCounts::BINDLESS.images,
-                    SlotCounts::BINDLESS.samplers,
-                    SlotCounts::BINDLESS.storage_images,
-                    if short.is_empty() {
-                        "reached".to_string()
-                    } else {
-                        format!("NOT reached ({short:?})")
-                    },
-                );
+            Ok((TextureBindingPath::LegacyUpdateAfterBind, _)) => {
+                println!("   texture binding: LegacyUpdateAfterBind");
             }
             Err(why) => println!("   texture binding: none ({why})"),
         }
@@ -442,6 +432,16 @@ fn main() -> Result<()> {
             "descriptorBindingStorageImageUpdateAfterBind",
             boolean(v12.descriptor_binding_storage_image_update_after_bind),
         ));
+        rows.push(
+            Capability::optional(
+                "maxPerSetDescriptors",
+                maintenance3_properties.max_per_set_descriptors > 0,
+            )
+            .detail(format!(
+                "{}",
+                maintenance3_properties.max_per_set_descriptors
+            )),
+        );
         let selected = select_binding(&binding_caps, limits, &uab_limits, SlotCounts::BINDLESS);
         rows.push(
             Capability::optional("textureBindingPath", selected.is_ok()).detail(match selected {

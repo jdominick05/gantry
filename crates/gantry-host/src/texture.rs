@@ -654,7 +654,7 @@ pub fn select_binding(
              maxDescriptorSetUpdateAfterBindSamplers={}, \
              maxDescriptorSetUpdateAfterBindStorageImages={}, \
              maxSamplerAllocationCount={}, maxPerStageUpdateAfterBindResources={}, \
-             maxUpdateAfterBindDescriptorsInAllPools={})",
+             maxUpdateAfterBindDescriptorsInAllPools={}, maxPerSetDescriptors={})",
             wanted.images,
             wanted.samplers,
             wanted.storage_images,
@@ -670,6 +670,7 @@ pub fn select_binding(
             limits.max_sampler_allocation_count,
             uab.max_per_stage_resources,
             uab.max_descriptors_in_all_pools,
+            uab.max_per_set_descriptors,
         ));
     }
     Ok((TextureBindingPath::LegacyUpdateAfterBind, fit))
@@ -902,14 +903,29 @@ fn cap_images_and_storage(images: &mut u32, storage_images: &mut u32, cap: u32) 
 /// Fit `wanted` against the update-after-bind limits of RFC 0023's legacy
 /// fixed-set layout. Each array is bounded by its per-stage and per-set
 /// update-after-bind limits (and samplers by `maxSamplerAllocationCount`);
-/// `images + storage_images` is capped by `maxPerStageUpdateAfterBindResources`
-/// and the total by `maxUpdateAfterBindDescriptorsInAllPools`. Counts never
-/// rise; a zero limit leaves a zero count so selection refuses by name.
+/// `images + storage_images` is capped by `maxPerStageUpdateAfterBindResources`;
+/// and the total is capped by
+/// `min(maxPerSetDescriptors, maxUpdateAfterBindDescriptorsInAllPools)`.
+/// `maxPerSetDescriptors` is the Maintenance3 per-set total descriptor limit
+/// (1,212 on MoltenVK 1.4.2, which is below the requested slot total);
+/// `maxUpdateAfterBindDescriptorsInAllPools` bounds the update-after-bind pool.
+///
+/// Proportional scaling keeps at least two slots per array whenever the total
+/// cap is at least six and each per-array count is at least two; otherwise a
+/// smaller floor is used so selection refuses arrays that cannot hold a
+/// sentinel plus one usable slot. Counts never rise, the result never sums
+/// above the cap, and a zero limit leaves zero counts so selection refuses by
+/// name.
 pub fn fit_counts_legacy(
     limits: &vk::PhysicalDeviceLimits,
     uab: &UpdateAfterBindLimits,
     wanted: SlotCounts,
 ) -> SlotCounts {
+    let zero = SlotCounts {
+        images: 0,
+        samplers: 0,
+        storage_images: 0,
+    };
     let clamp = |wanted: u32, caps: &[u32]| -> u32 {
         caps.iter().fold(wanted, |count, &cap| count.min(cap))
     };
@@ -940,16 +956,18 @@ pub fn fit_counts_legacy(
         &mut storage_images,
         uab.max_per_stage_resources,
     );
-    let pool_cap = u64::from(uab.max_descriptors_in_all_pools);
+    let total_cap = u64::from(
+        uab.max_per_set_descriptors
+            .min(uab.max_descriptors_in_all_pools),
+    );
     let total = u64::from(images) + u64::from(samplers) + u64::from(storage_images);
-    if pool_cap == 0 && total > 0 {
-        return SlotCounts {
-            images: 0,
-            samplers: 0,
-            storage_images: 0,
-        };
+    if total == 0 {
+        return zero;
     }
-    if total <= pool_cap || total == 0 {
+    if total_cap == 0 {
+        return zero;
+    }
+    if total <= total_cap {
         return SlotCounts {
             images,
             samplers,
@@ -957,21 +975,39 @@ pub fn fit_counts_legacy(
         };
     }
     let counts = [images, samplers, storage_images];
-    if counts.contains(&0) || pool_cap < 3 {
-        return SlotCounts {
-            images: 0,
-            samplers: 0,
-            storage_images: 0,
-        };
+    if counts.contains(&0) || total_cap < 3 {
+        return zero;
     }
-    let mut scaled = counts.map(|count| ((u64::from(count) * pool_cap) / total).max(1));
-    let mut sum: u64 = scaled.iter().sum();
-    while sum > pool_cap {
-        if let Some(index) = (0..3).filter(|&i| scaled[i] > 1).max_by_key(|&i| scaled[i]) {
-            scaled[index] -= 1;
-            sum -= 1;
-        } else {
+    // Keep a sentinel + one usable slot for every array when the total cap
+    // can hold six descriptors and every array's own counts allow it.
+    let floor = if total_cap >= 6 && counts.iter().all(|&count| count >= 2) {
+        2u64
+    } else {
+        1u64
+    };
+    if 3 * floor > total_cap {
+        return zero;
+    }
+    let total_extra = total - 3 * floor;
+    let extra_budget = total_cap - 3 * floor;
+    let mut scaled = [0u64; 3];
+    let mut remainders = [0u64; 3];
+    for index in 0..3 {
+        let extra = u64::from(counts[index]) - floor;
+        let product = extra * extra_budget;
+        scaled[index] = floor + product / total_extra;
+        remainders[index] = product % total_extra;
+    }
+    let mut used: u64 = scaled.iter().sum();
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&a, &b| remainders[b].cmp(&remainders[a]).then(a.cmp(&b)));
+    for index in order {
+        if used >= total_cap {
             break;
+        }
+        if scaled[index] < u64::from(counts[index]) {
+            scaled[index] += 1;
+            used += 1;
         }
     }
     SlotCounts {
@@ -1994,6 +2030,7 @@ mod tests {
             max_descriptor_set_sampled_images: 1_000_000,
             max_descriptor_set_storage_images: 1_000_000,
             max_descriptors_in_all_pools: 1_073_741_824,
+            max_per_set_descriptors: u32::MAX,
         }
     }
 
@@ -2215,6 +2252,116 @@ mod tests {
         assert!(
             select_binding(&moltenvk_caps(), &limits, &zero_pool, SlotCounts::BINDLESS).is_err()
         );
+    }
+
+    #[test]
+    fn legacy_fit_respects_max_per_set_descriptors() {
+        let limits = moltenvk_limits();
+        let mut uab = moltenvk_uab();
+        // MoltenVK 1.4.2 reports maxPerSetDescriptors = 1212 while its
+        // update-after-bind limits and all-pools budget are huge. The total
+        // must be scaled down to 1212, keeping every array usable.
+        uab.max_per_set_descriptors = 1212;
+        let fit = fit_counts_legacy(&limits, &uab, SlotCounts::BINDLESS);
+        let total = fit.images + fit.samplers + fit.storage_images;
+        assert_eq!(total, 1212, "{fit:?}");
+        assert!(fit.images >= 2 && fit.samplers >= 2 && fit.storage_images >= 2);
+        assert!(fit.images <= SlotCounts::BINDLESS.images);
+        assert!(fit.samplers <= SlotCounts::BINDLESS.samplers);
+        assert!(fit.storage_images <= SlotCounts::BINDLESS.storage_images);
+        assert_eq!(
+            fit.shortfalls(SlotCounts::BINDLESS),
+            [
+                "image slots exhausted",
+                "sampler slots exhausted",
+                "storage slots exhausted"
+            ]
+        );
+        let (path, selected) =
+            select_binding(&moltenvk_caps(), &limits, &uab, SlotCounts::BINDLESS).unwrap();
+        assert_eq!(path, TextureBindingPath::LegacyUpdateAfterBind);
+        assert_eq!(selected, fit);
+
+        // The effective total cap is the smaller of maxPerSetDescriptors and
+        // maxUpdateAfterBindDescriptorsInAllPools.
+        let mut pool_limited = uab;
+        pool_limited.max_descriptors_in_all_pools = 500;
+        let fit = fit_counts_legacy(&limits, &pool_limited, SlotCounts::BINDLESS);
+        assert_eq!(
+            fit.images + fit.samplers + fit.storage_images,
+            500,
+            "{fit:?}"
+        );
+        assert!(fit.images >= 2 && fit.samplers >= 2 && fit.storage_images >= 2);
+
+        let mut set_limited = moltenvk_uab();
+        set_limited.max_per_set_descriptors = 500;
+        let fit = fit_counts_legacy(&limits, &set_limited, SlotCounts::BINDLESS);
+        assert_eq!(
+            fit.images + fit.samplers + fit.storage_images,
+            500,
+            "{fit:?}"
+        );
+        assert!(fit.images >= 2 && fit.samplers >= 2 && fit.storage_images >= 2);
+
+        // A skewed request still keeps two slots for the tiny array when the
+        // cap allows six descriptors.
+        let mut skewed = moltenvk_uab();
+        skewed.max_per_set_descriptors = 1212;
+        let fit = fit_counts_legacy(
+            &limits,
+            &skewed,
+            SlotCounts {
+                images: 100_000,
+                samplers: 3,
+                storage_images: 100_000,
+            },
+        );
+        assert_eq!(fit.samplers, 2, "{fit:?}");
+        assert!(fit.images >= 2 && fit.storage_images >= 2, "{fit:?}");
+        assert!(
+            fit.images + fit.samplers + fit.storage_images <= 1212,
+            "{fit:?}"
+        );
+
+        // Six descriptors is the smallest total that gives every array a
+        // sentinel plus one usable slot; smaller caps refuse by name.
+        let mut six = moltenvk_uab();
+        six.max_per_set_descriptors = 6;
+        let fit = fit_counts_legacy(&limits, &six, SlotCounts::BINDLESS);
+        assert_eq!(
+            fit,
+            SlotCounts {
+                images: 2,
+                samplers: 2,
+                storage_images: 2
+            }
+        );
+        assert!(select_binding(&moltenvk_caps(), &limits, &six, SlotCounts::BINDLESS).is_ok());
+
+        let mut five = moltenvk_uab();
+        five.max_per_set_descriptors = 5;
+        let fit = fit_counts_legacy(&limits, &five, SlotCounts::BINDLESS);
+        assert!(
+            fit.images + fit.samplers + fit.storage_images <= 5,
+            "{fit:?}"
+        );
+        let err =
+            select_binding(&moltenvk_caps(), &limits, &five, SlotCounts::BINDLESS).unwrap_err();
+        assert!(err.contains("at least two slots per array"), "{err}");
+        assert!(err.contains("maxPerSetDescriptors=5"), "{err}");
+
+        let mut two = moltenvk_uab();
+        two.max_per_set_descriptors = 2;
+        let fit = fit_counts_legacy(&limits, &two, SlotCounts::BINDLESS);
+        assert_eq!(fit.least(), 0);
+        assert!(select_binding(&moltenvk_caps(), &limits, &two, SlotCounts::BINDLESS).is_err());
+
+        let mut zero = moltenvk_uab();
+        zero.max_per_set_descriptors = 0;
+        let fit = fit_counts_legacy(&limits, &zero, SlotCounts::BINDLESS);
+        assert_eq!(fit.least(), 0);
+        assert!(select_binding(&moltenvk_caps(), &limits, &zero, SlotCounts::BINDLESS).is_err());
     }
 
     #[test]
