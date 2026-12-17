@@ -272,3 +272,39 @@ cargo run --release --bin probe
 ```
 
 See [macos-compatibility-matrix.md](macos-compatibility-matrix.md) for the per-feature implementation, validation, correctness, performance, and blocker status.
+
+## 10. Bring-up campaign update (post-baseline)
+
+This section records the validated state after the macOS bring-up slices; the baseline sections above remain the original `067f3d9` snapshot.
+
+- **Gantry bootstrap + diagnostics (PR #17, merged as `d1a9ba5`):**
+  - Native arm64 release build succeeds; `probe` exits 0 in a bare environment with no `DYLD_*`/`VK_*` variables (loader discovery through the Homebrew prefix; instance reports `portability_enumeration=true`).
+  - x86_64 Rosetta validation was re-run on the merged tree after the portability-subset/sampler/blend fixes using the universal (x86_64 + arm64) LunarG SDK 1.4.363 loader/MoltenVK/validation stack: `probe`, `resources`, `compute`, `graphics --emitted`, `commands`, `placed_resources`, `resources --vkhost`, and `resources --vkhost --heap` all exit 0 with 0 validation errors. Rosetta reports `proc_translated=1` and 4 KiB pages.
+  - Validation-layer note: the 1.4.370 validation layer warns/errors on the portability subset feature/properties struct types (1000163000/1000163001) in this x86_64 stack; the matching 1.4.363 layer is clean.
+  - Named refusals on this device: `gfxstage --mesh --wave-state --validation` prints `SKIPPED: the device has no mesh shaders` and exits 0 with 0 validation errors.
+- **Gantry presentation (PR #20, merged as `44e684a`):**
+  - arm64 `present --vkhost --validation --frames 4` passes: CAMetalLayer drawable 320x200 px at scale 1, B8G8R8A8Unorm 320x200 x2 fifo, 4 frames cleared/read back exactly (328000 texels) and presented (0 suboptimal/out of date), resize -> 400x250 generation 1, old image rejected, minimised -> out of date, mailbox refused by name.
+  - arm64 and x86_64 Rosetta `present --validation --frames 2` pass (1024x642 px, 2 frames, 0 validation errors).
+  - With #19 composed, `raymarch --window --validation --frames 2` passes: macOS CAMetalLayer 1024x642 px, 385 GFX10 insts -> 10930 SPIR-V words, 2 frames presented, 0 validation errors.
+  - Display is a virtual 1024x768 @ backing scale 1.0; Retina 2.0 scale is not hardware-tested (pure math tests only).
+- **Gantry legacy texture-binding fallback (PR #19, merged as `9c764dd`):**
+  - MoltenVK has no `VK_EXT_descriptor_buffer`; the legacy update-after-bind set fits 790 images / 26 samplers / 396 storage images under `maxPerSetDescriptors=1212` and reports shortfalls honestly. MoltenVK 1.4.2's `vkGetDescriptorSetLayoutSupport` rejects a layout whose total equals 1212 (1211 works) while direct creation at 1212 is validation-clean; Gantry creates directly after fitting all reported limits.
+  - PASS (0 validation errors): `texload`, `formats --vkhost` (62 formats/A8 paths; emits warning-only lines for R8/R16_UINT blending), `gfxstage`, `raymarch`, `mubuf --tbuffer --vkhost` (39/39 formats), `texsample --vkhost --heap`, `texsample --vkhost --static`, and `resources --vkhost --heap` slot-0 zero sentinels.
+  - Documented residual MoltenVK/capability limitations: cube `gather4` returns 0 in `texsample --vkhost`; storage-image `image_atomic_add` old value mismatch in `texstore`; scrubbed `texsample --vkhost --heap --scrub` refuses by name with `unsupported: sampler lod bias` (portability subset `samplerMipLodBias=false`); `edge` remains descriptor-buffer-only with early-error leak; `visual_suite --all` needs absent `VK_EXT_mesh_shader`.
+- **Gantry wave32 default-width fallback (PR #21, merged as `79bcc02`):**
+  - Hardware validated on final merged main `79bcc02`: `waveops --validation` (all V1–V10), `execguard --validation` (`[9,7,0,0]`), `ldsatomics --validation` (64 serialised adds), `scc --validation` (`scc_exec_int: 15 wave32 live SCC checks verified`), `gfxstage --validation` (`graphics_frag=[32->32]`), and `resources --vkhost --heap --validation` (waterfall `32 lanes of 8 records each read their own` + slot-0 zero sentinels) pass with 0 validation errors; `--wave64` requests still fail by name because the device default width is 32 and `requiredSubgroupSizeStages` is empty.
+  - Documented residual semantic differences after pipeline creation: `dpp` P1 `row_shr:1 bound_ctrl:1` lane 17 mismatch; `execwave` W15 `s_wqm_b64` quad widening mismatch.
+  - Final merged-tree sweep: arm64 33/41 validation runs pass with 0 validation errors (8 classified failures: `alu2`, `branches`, `dpp`, `execwave`, `mubuf`, `texsample --vkhost` cube gather4, `texstore` image atomic old, `edge`); x86_64 Rosetta 21/21 validation runs pass with 0 validation errors using the universal LunarG SDK 1.4.363 stack.
+- **Other known semantic differences observed during bring-up (documented follow-ups):**
+  - `alu2` half-FMA single-round result differs by 1 ULP (`0x34004c02` vs `0x34004c01`).
+  - `branches` quad `s_wqm_b32` gives `[0,1,0,0,0,0,0,0]` instead of `[1,1,1,1,0,0,0,0]`.
+  - `mubuf` in-bounds loads return values offset by 200 in the reported row pattern; `mubuf --tbuffer --vkhost` passes with 0 validation errors.
+- **Nyxia Darwin OS layer (PR #144, merged as `cf648a4`):**
+  - Native arm64 `cargo test -p nyxia-os --target aarch64-apple-darwin`: 15 macOS tests + 14 OS tests pass, 0 failed, with 16 KiB host pages.
+  - Rosetta x86_64 `cargo test -p nyxia-os --target x86_64-apple-darwin`: 15 + 15 tests pass, 0 failed, with 4 KiB host pages; the clean-room x86_64 executable-page test succeeds after `protect(ExecuteRead)`.
+  - `DarwinMemory` rejects sub-host-page ranges without rounding, decommits via validated `MAP_FIXED` fresh anonymous mapping so re-commit reads zero while preserving neighbors, and documents the Apple Silicon non-`MAP_JIT` execution caveat. `DarwinClock` uses `mach_absolute_time`/`mach_timebase_info` local FFI with no deprecation warnings; `DarwinPageWatch` returns explicit `Unsupported`; macOS thread naming truncates safely.
+- **Nyxia Rosetta x86_64 app bring-up + Capability Bench (PR #146, merged as `39b4c21`):**
+  - `x86_64-apple-darwin` `nyxia-app` release links cleanly after the Mach-O `_nyxia_hle_setjmp`/`_nyxia_hle_longjmp` labels fix and Gantry pin bump to `d1a9ba5`.
+  - Under Rosetta with the universal LunarG SDK 1.4.363 stack: `--smoke --device 0` PASS (`device=Apple M3 Ultra | lanes=64 | spirv_words=903 | validation_errors=0`), `--smoke --device 0 --validation` PASS; `--homebrew-demo --device 0 --validation` PASS (256x256, 0 errors); `--homebrew-3d-demo --device 0 --validation` PASS (170x170 render, 256x256 display, builtin-temporal, 0 errors).
+  - `--bench --page all --device 0 --validation` default 100 frames/10 warmup: all 10 pages PASS with 0 validation errors — compute 0.35 ms median, raster3d 0.36, textures 0.36, temporal 0.44, io 0.36, bvh-rt 0.39, dxil-sm6 0.34, fsr4-fg 0.47, xbox-gdk 0.37, dxil-sm66 0.38. A `--frames 1` smoke run also passed all 10 pages.
+  - Native arm64 Nyxia workspace compilation remains blocked by Win64-ABI HLE thunks (separate follow-up); Rosetta x86_64 is the validated macOS path.
