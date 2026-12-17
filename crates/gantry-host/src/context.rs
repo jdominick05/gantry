@@ -2773,6 +2773,44 @@ mod tests {
     }
 
     #[test]
+    fn fallback_chaining_is_absent_for_compute_vertex_fragment_and_mesh() {
+        let f = Features {
+            subgroup_size_control: true,
+            compute_full_subgroups: true,
+            subgroup_size: 32,
+            min_subgroup_size: 4,
+            max_subgroup_size: 32,
+            max_compute_workgroup_subgroups: 256,
+            required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            subgroup_supported_stages: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::MESH_EXT,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::BALLOT,
+            subgroup_broadcast_dynamic_id: true,
+            ..Features::default()
+        };
+        for (stage, local, full_subgroups) in [
+            (vk::ShaderStageFlags::COMPUTE, Some([32, 1, 1]), false),
+            (vk::ShaderStageFlags::VERTEX, None, false),
+            (vk::ShaderStageFlags::FRAGMENT, None, false),
+            (vk::ShaderStageFlags::MESH_EXT, Some([64, 1, 1]), true),
+        ] {
+            let plan = f
+                .subgroup_size_plan(32, stage, SubgroupOps::WAVE, full_subgroups, local)
+                .unwrap();
+            assert_eq!(plan.width, 32);
+            assert_eq!(
+                plan.mode,
+                SubgroupSizeMode::DefaultWidthFallback,
+                "{stage:?}"
+            );
+            assert_eq!(plan.required_size_width(), None, "{stage:?}");
+        }
+    }
+
+    #[test]
     fn fallback_stage_ops_and_mesh_constraints_are_specific_refusals() {
         let f = moltenvk_features();
         // Vertex is not in MoltenVK's supportedStages.

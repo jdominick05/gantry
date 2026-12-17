@@ -951,6 +951,22 @@ pub(crate) fn required_size_info(
     })
 }
 
+/// The stage flags for a graphics pipeline's first stage. Only a mesh stage
+/// with a requested subgroup width sets `REQUIRE_FULL_SUBGROUPS`, in both
+/// explicit and default-width fallback modes (RFC 0024); vertex never sets it
+/// (`VUID-VkPipelineShaderStageCreateInfo-flags-08988`), and the fragment
+/// stage never calls this helper.
+pub(crate) fn subgroup_stage_flags(
+    is_mesh: bool,
+    plan: Option<SubgroupSizePlan>,
+) -> vk::PipelineShaderStageCreateFlags {
+    if is_mesh && plan.is_some() {
+        vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
+    } else {
+        vk::PipelineShaderStageCreateFlags::empty()
+    }
+}
+
 /// A compute pipeline over `words` with a layout of `push_bytes` and, when
 /// the module declares it, the texture set's layout `set`. When
 /// `subgroup_plan` is explicit, chains
@@ -1234,15 +1250,7 @@ fn create_variant(
     // RFC 0024: REQUIRE_FULL_SUBGROUPS is set whenever a mesh width is
     // requested, in explicit mode and in default-width fallback (where
     // VUID-...-flags-02759 requires X to be a multiple of the default width).
-    let head_flags = match first {
-        FirstStage::Mesh {
-            subgroup_size: Some(_),
-            ..
-        } => vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS,
-        // VUID-VkPipelineShaderStageCreateInfo-flags-08988:
-        // NEVER set REQUIRE_FULL_SUBGROUPS on VERTEX.
-        _ => vk::PipelineShaderStageCreateFlags::empty(),
-    };
+    let head_flags = subgroup_stage_flags(matches!(first, FirstStage::Mesh { .. }), head_plan);
     let head_stage = match first {
         FirstStage::Vertex { .. } => vk::ShaderStageFlags::VERTEX,
         FirstStage::Mesh { .. } => vk::ShaderStageFlags::MESH_EXT,
@@ -1727,6 +1735,28 @@ mod tests {
             );
             assert_eq!(plan.required_size_width(), chained, "{width} {mode:?}");
         }
+    }
+
+    #[test]
+    fn subgroup_stage_flags_keep_full_subgroups_only_for_mesh_with_a_width() {
+        let explicit = Some(SubgroupSizePlan {
+            width: 64,
+            mode: SubgroupSizeMode::Explicit,
+        });
+        let fallback = Some(SubgroupSizePlan {
+            width: 32,
+            mode: SubgroupSizeMode::DefaultWidthFallback,
+        });
+        let full = vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS;
+        let none = vk::PipelineShaderStageCreateFlags::empty();
+        // Mesh keeps REQUIRE_FULL_SUBGROUPS in both modes (02759 for fallback).
+        assert_eq!(subgroup_stage_flags(true, explicit), full);
+        assert_eq!(subgroup_stage_flags(true, fallback), full);
+        assert_eq!(subgroup_stage_flags(true, None), none);
+        // Vertex never sets it, with or without a width.
+        assert_eq!(subgroup_stage_flags(false, explicit), none);
+        assert_eq!(subgroup_stage_flags(false, fallback), none);
+        assert_eq!(subgroup_stage_flags(false, None), none);
     }
 
     #[test]
