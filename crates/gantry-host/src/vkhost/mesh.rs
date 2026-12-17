@@ -29,7 +29,7 @@ use gantry_host_api::{GpuError, GpuResult};
 use ash::vk;
 
 use super::shaders::{MeshShape, Module, SubgroupCaps};
-use crate::context::MeshLimits;
+use crate::context::{plan_subgroup_size, MeshLimits, SubgroupSizePlan};
 
 const MODULE: GpuError = GpuError::Unsupported("mesh shader module");
 
@@ -69,7 +69,7 @@ pub(crate) fn check_mesh_pipeline(
     limits: &MeshLimits,
     subgroup: &SubgroupCaps,
 ) -> GpuResult<MeshShape> {
-    check_mesh_stage(desc, limits, subgroup).map(|(_, shape)| shape)
+    check_mesh_stage(desc, limits, subgroup).map(|(_, shape, _)| shape)
 }
 
 /// `desc` in the terms the graphics pipeline code reads (RFC 0014 section
@@ -104,12 +104,13 @@ pub(crate) fn as_graphics_ex<'a>(desc: &MeshPipelineDescEx<'a>) -> GraphicsPipel
 }
 
 /// [`check_mesh_pipeline`] that also returns the scanned mesh module, which
-/// the rest of the pipeline's checks read.
+/// the rest of the pipeline's checks read, and the selected subgroup-size plan
+/// (`None` when the description requests no width).
 pub(crate) fn check_mesh_stage(
     desc: &MeshPipelineDescEx<'_>,
     limits: &MeshLimits,
     subgroup: &SubgroupCaps,
-) -> GpuResult<(Module, MeshShape)> {
+) -> GpuResult<(Module, MeshShape, Option<SubgroupSizePlan>)> {
     // Row 1: the device can run mesh pipelines at all. This is the condition
     // `Features::mesh_shaders` takes in H3.
     if !limits.meets_floor() {
@@ -171,40 +172,41 @@ pub(crate) fn check_mesh_stage(
     {
         return Err(GpuError::Unsupported("mesh shared memory"));
     }
-    // Row 8: RFC 0006 section 4.6's check with the mesh stage as the stage.
-    if let Some(width) = desc.subgroup_size {
-        check_subgroup_size(width, local, subgroup)?;
-    }
-    Ok((module, shape))
+    // Row 8: RFC 0006 section 4.6's check with the mesh stage as the stage,
+    // through RFC 0024's shared predicate.
+    let subgroup_plan = match desc.subgroup_size {
+        Some(width) => Some(check_subgroup_size(width, local, &module, subgroup)?),
+        None => None,
+    };
+    Ok((module, shape, subgroup_plan))
 }
 
-/// Row 8: a pinned `width` must be a power of two in the device's range, the
-/// device must allow a required size and full subgroups on the mesh stage
-/// (`VUID-VkPipelineShaderStageCreateInfo-pNext-02755`, `-flags-02785`,
-/// `-flags-08988`), the X size must be a multiple of it (`-pNext-02757`) and
-/// the whole group at most `width * maxComputeWorkgroupSubgroups`
-/// (`-pNext-02756`). A module that cannot get its width is refused, never
-/// split (RFC 0006 section 4.7).
-fn check_subgroup_size(width: u32, local: [u32; 3], caps: &SubgroupCaps) -> GpuResult<()> {
-    let refused = GpuError::Unsupported("mesh subgroup size");
-    if !width.is_power_of_two()
-        || !caps.subgroup_size_control
-        || !caps.compute_full_subgroups
-        || !caps
-            .required_subgroup_size_stages
-            .contains(vk::ShaderStageFlags::MESH_EXT)
-        || width < caps.min_subgroup_size
-        || width > caps.max_subgroup_size
-        || local[0] % width != 0
-    {
-        return Err(refused);
-    }
-    let invocations: u128 = local
-        .iter()
-        .map(|&component| u128::from(component))
-        .product();
-    if invocations > u128::from(width) * u128::from(caps.max_compute_workgroup_subgroups) {
-        return Err(refused);
-    }
-    Ok(())
+/// Row 8: a pinned `width` must be a power of two and the mesh stage must run
+/// full subgroups (`VUID-VkPipelineShaderStageCreateInfo-flags-02785`,
+/// `-flags-08988`). In explicit mode (`subgroupSizeControl`, mesh in
+/// `requiredSubgroupSizeStages`) the X size must be a multiple of `width`
+/// (`-pNext-02757`) and the whole group at most
+/// `width * maxComputeWorkgroupSubgroups` (`-pNext-02756`), chaining the
+/// required-size structure. In default-width fallback the width must equal the
+/// device's reported default subgroup width, the mesh stage and module ops
+/// must be supported, and X must be a multiple of that width
+/// (`-flags-02759`); the required-size structure is omitted while
+/// `REQUIRE_FULL_SUBGROUPS` stays set. A module that cannot get its width is
+/// refused, never split (RFC 0006 section 4.7, RFC 0024).
+fn check_subgroup_size(
+    width: u32,
+    local: [u32; 3],
+    module: &Module,
+    caps: &SubgroupCaps,
+) -> GpuResult<SubgroupSizePlan> {
+    plan_subgroup_size(
+        &caps.size_capabilities(),
+        width,
+        vk::ShaderStageFlags::MESH_EXT,
+        module.subgroup_size_ops(),
+        true,
+        Some(local),
+        true,
+    )
+    .map_err(|_| GpuError::Unsupported("mesh subgroup size"))
 }

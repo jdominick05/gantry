@@ -33,7 +33,7 @@
 //! both.
 
 use anyhow::{anyhow, ensure, Result};
-use gantry_host::context::{validation_errors, Context};
+use gantry_host::context::{validation_errors, Context, SubgroupOps};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
     Barrier, CommandListKind, DispatchArgs, RootConstants, RootDescriptor, SubmitDesc,
@@ -71,14 +71,22 @@ struct Wave32 {
 pub fn run(context: Context) -> Result<()> {
     let f = &context.features;
     let wave32 = Wave32 {
-        ok: f.subgroup_size_control
-            && f.min_subgroup_size <= 32
-            && 32 <= f.max_subgroup_size
-            && f.required_subgroup_size_stages
-                .contains(ash::vk::ShaderStageFlags::COMPUTE)
-            && f.subgroup_supported_operations.contains(
-                ash::vk::SubgroupFeatureFlags::BALLOT | ash::vk::SubgroupFeatureFlags::SHUFFLE,
-            ),
+        // RFC 0024's shared predicate: plain explicit size control, or the
+        // exact default-width fallback.
+        ok: f
+            .subgroup_size_plan(
+                32,
+                ash::vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps {
+                    ballot: true,
+                    shuffle: true,
+                    arithmetic: false,
+                    broadcast_dynamic_id: false,
+                },
+                false,
+                Some([32, 1, 1]),
+            )
+            .is_ok(),
     };
     let device = unsafe { context.instance.get_physical_device_properties(context.pd) }
         .device_name_as_c_str()

@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
-use gantry_host::context::{validation_errors, Context};
+use gantry_host::context::{validation_errors, Context, SubgroupOps};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, ColorAttachment, CommandListKind, DrawArgs, Extent3, Offset3,
@@ -698,11 +698,42 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
     let host = VkHost::new(context)?;
     let gpu: &dyn HostGpu = &host;
 
-    let stage_supports = |stage: vk::ShaderStageFlags, width: u32| -> bool {
-        features.subgroup_size_control
-            && features.required_subgroup_size_stages.contains(stage)
-            && features.min_subgroup_size <= width
-            && width <= features.max_subgroup_size
+    // RFC 0024's shared predicate: explicit stage control or exact
+    // default-width fallback with the module's own subgroup operations.
+    let module_ops = |module: &SpirvModule| SubgroupOps {
+        ballot: module.uses_subgroup_ballot,
+        shuffle: module.uses_subgroup_shuffle,
+        arithmetic: module.uses_subgroup_arithmetic,
+        broadcast_dynamic_id: false,
+    };
+    let stage_supports = |stage: vk::ShaderStageFlags, width: u32, ops: SubgroupOps| -> bool {
+        features
+            .subgroup_size_plan(width, stage, ops, false, None)
+            .is_ok()
+    };
+    // What the host's module check refuses before the size check when the
+    // shader itself uses subgroup operations the device does not support.
+    let expected_size_refusal = |ops: SubgroupOps| -> GpuError {
+        let stage_ok = features
+            .subgroup_supported_stages
+            .contains(vk::ShaderStageFlags::VERTEX);
+        let mut required = vk::SubgroupFeatureFlags::BASIC;
+        if ops.ballot {
+            required |= vk::SubgroupFeatureFlags::BALLOT;
+        }
+        if ops.shuffle {
+            required |= vk::SubgroupFeatureFlags::SHUFFLE;
+        }
+        if ops.arithmetic {
+            required |= vk::SubgroupFeatureFlags::ARITHMETIC;
+        }
+        let ops_ok = features.subgroup_supported_operations.contains(required)
+            && (!ops.broadcast_dynamic_id || features.subgroup_broadcast_dynamic_id);
+        if stage_ok && ops_ok {
+            GpuError::Unsupported("subgroup size")
+        } else {
+            GpuError::Unsupported("subgroup operations")
+        }
     };
 
     let format = Format::R32G32B32A32Float;
@@ -1123,7 +1154,8 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
     let vs_res = gpu.create_graphics_pipeline_ex(
         &GraphicsPipelineDescEx::new(vs_base).with_vertex_subgroup_size(32),
     );
-    let vs_status = if stage_supports(vk::ShaderStageFlags::VERTEX, 32) {
+    let vs_ops = module_ops(&vs_intmask);
+    let vs_status = if stage_supports(vk::ShaderStageFlags::VERTEX, 32, vs_ops) {
         let vpipe = vs_res?;
         let vpx = draw_and_read(vpipe, sig0, None, 0, 3)?;
         gpu.destroy_graphics_pipeline(vpipe);
@@ -1135,9 +1167,10 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
         );
         "vertex_32=LIVE_PASS"
     } else {
+        let expected = expected_size_refusal(vs_ops);
         ensure!(
-            vs_res == Err(GpuError::Unsupported("subgroup size")),
-            "expected Unsupported(\"subgroup size\") when VERTEX not in requiredSubgroupSizeStages, got {vs_res:?}"
+            vs_res == Err(expected),
+            "expected {expected:?} when VERTEX size 32 is unsupported, got {vs_res:?}"
         );
         "vertex_32=Unsupported(\"subgroup size\")"
     };
@@ -1164,7 +1197,8 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
     let vs64_res = gpu.create_graphics_pipeline_ex(
         &GraphicsPipelineDescEx::new(vs64_base).with_vertex_subgroup_size(64),
     );
-    let vs64_status = if stage_supports(vk::ShaderStageFlags::VERTEX, 64) {
+    let vs64_ops = module_ops(&vs_w64_split);
+    let vs64_status = if stage_supports(vk::ShaderStageFlags::VERTEX, 64, vs64_ops) {
         let vpipe64 = vs64_res?;
         let vpx64 = draw_and_read(vpipe64, sig0, None, 0, 3)?;
         gpu.destroy_graphics_pipeline(vpipe64);
@@ -1175,9 +1209,10 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
         );
         "vertex_64=LIVE_PASS"
     } else {
+        let expected = expected_size_refusal(vs64_ops);
         ensure!(
-            vs64_res == Err(GpuError::Unsupported("subgroup size")),
-            "expected Unsupported(\"subgroup size\") when VERTEX 64 unsupported, got {vs64_res:?}"
+            vs64_res == Err(expected),
+            "expected {expected:?} when VERTEX 64 unsupported, got {vs64_res:?}"
         );
         "vertex_64=Unsupported(\"subgroup size\")"
     };

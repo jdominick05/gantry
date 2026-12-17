@@ -401,7 +401,12 @@ impl ComputePipeline {
     /// [`gfx10_spv::spirv::SpirvModule::required_subgroup_size`]: `None` for a
     /// lane-local shader, or the exact wave width a wave-state shader needs.
     /// The pipeline is refused when the device cannot provide it (RFC 0006
-    /// section 4.6), never created with a silently different width.
+    /// section 4.6), never created with a silently different width. When the
+    /// device's explicit stage size control is unavailable but its reported
+    /// default subgroup width equals the requested width, the pipeline is
+    /// created without the required-size structure (RFC 0024
+    /// `DefaultWidthFallback`); explicit stage control keeps chaining
+    /// `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` unchanged.
     /// `lds_array_bytes` is
     /// [`gfx10_spv::spirv::SpirvModule::lds_array_bytes`]: the Workgroup array
     /// the module declares, refused when it exceeds the device's compute
@@ -450,9 +455,9 @@ impl ComputePipeline {
     ) -> Result<Self> {
         let device = &context.device;
         context.require_compute_shared_memory(lds_array_bytes)?;
-        if let Some(size) = required_subgroup_size {
-            context.require_compute_subgroup_size_ops(size, subgroup_ops)?;
-        }
+        let subgroup_plan = required_subgroup_size
+            .map(|size| context.compute_subgroup_size_plan_ops(size, subgroup_ops))
+            .transpose()?;
         if push_constant_bytes % 4 != 0 {
             return Err(anyhow!(
                 "push constant block must be a multiple of 4 bytes, got {push_constant_bytes}"
@@ -490,10 +495,15 @@ impl ComputePipeline {
                 return Err(error.into());
             }
         };
-        let mut required_size = required_subgroup_size.map(|size| {
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(size)
-        });
+        // Explicit stage size control chains the required-size structure;
+        // default-width fallback omits it (RFC 0024). Never set
+        // ALLOW_VARYING_SUBGROUP_SIZE_BIT.
+        let mut required_size = subgroup_plan
+            .and_then(crate::context::SubgroupSizePlan::required_size_width)
+            .map(|size| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(size)
+            });
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)

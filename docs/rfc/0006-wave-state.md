@@ -375,20 +375,44 @@ The probe on the dev box: all three GPUs report a default subgroup size of
 64, `subgroupSizeControl` min 32 / max 64, and `requiredSubgroupSizeStages`
 covering fragment, compute, task and mesh on both 7900s (compute only on the
 integrated GPU). The wave64 compute shapes request 64 on AMD RX 7900 XT/XTX (RDNA3); the
-wave32 demos request 32. The default 64 is never relied on: RADV can default
-compute to wave32.
+wave32 demos request 32. On devices with explicit stage size control the
+default is never relied on: RADV can default compute to wave32. Only when
+explicit stage control is unavailable does RFC 0024's exact default-width
+fallback accept a request equal to the reported default `subgroupSize` (for
+example 32 on MoltenVK).
 
 For graphics and mesh pipelines, `GraphicsPipelineDescEx` (`HostGpu::create_graphics_pipeline_ex`)
 carries optional `vertex_subgroup_size` and `fragment_subgroup_size`, and
 `MeshPipelineDescEx` carries optional `fragment_subgroup_size` alongside its
-mesh-stage `subgroup_size`. Each pinned graphics/fragment stage chains
-`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` without
-`VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT`
+mesh-stage `subgroup_size`. With explicit stage size control each pinned
+graphics/fragment stage chains `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`
+without `VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT`
 (`VUID-VkPipelineShaderStageCreateInfo-flags-08988` restricts that flag to
 compute/mesh/task). Zero or non-power-of-two widths are refused with
 `GpuError::InvalidArgument("subgroup size")`, and missing `subgroupSizeControl`,
 missing stage bits in `requiredSubgroupSizeStages`, or out-of-range widths are
 refused with `GpuError::Unsupported("subgroup size")`.
+
+**Exact default-width fallback (RFC 0024).** When explicit stage size control
+is unavailable (for example MoltenVK reports `subgroupSizeControl` with
+`requiredSubgroupSizeStages = 0` and default `subgroupSize = 32`), the same
+checks accept a request only when the power-of-two width equals the reported
+default `subgroupSize`, the stage and module's subgroup operations are
+supported, and (for mesh) `computeFullSubgroups` holds with X a multiple of
+the default width (`VUID-...-flags-02759`). The pipeline then omits
+`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`; `ALLOW_VARYING_SUBGROUP_SIZE_BIT`
+is never set, compute/vertex/fragment never set `REQUIRE_FULL_SUBGROUPS`, and
+mesh keeps `REQUIRE_FULL_SUBGROUPS` in fallback. A width other than the
+reported default (16 or 64 on a 32-wide default device) is still refused by
+name; there is no silent split or general subgroup-size pinning. Because
+Gantry emits SPIR-V 1.6, the specification still permits varying subgroup sizes
+in `[minSubgroupSize, maxSubgroupSize]` without the required-size structure;
+the fallback is exact when the range is a singleton and otherwise relies on the
+implementation honoring its advertised default width (validated on Apple
+Silicon hardware). `Context::compute_subgroup_size_plan[_ops]` reports whether
+the selected `SubgroupSizeMode` is `Explicit` or `DefaultWidthFallback`;
+`Context::require_compute_subgroup_size[_ops]` remain `Result<()>` wrappers.
+The two-wave32 split is still not a fallback for a different width.
 
 ### 4.7 When the device refuses the size
 
@@ -602,9 +626,14 @@ device proof, and `spirv-val` plus `--validation` are the module proof.
 ## 7. Refusal cases that remain
 
 - **No exact wave width.** A wave-state module on a device without
-  `subgroupSizeControl`, `BASIC`, `BALLOT`, `subgroupBroadcastDynamicId`, or
-  the exact 32/64 width for the stage: the host refuses the pipeline. A
-  lane-local module is unaffected.
+  `subgroupSizeControl` and without the exact default-width fallback of
+  [RFC 0024](0024-subgroup-default-width-fallback.md), or without `BASIC`,
+  `BALLOT`, `subgroupBroadcastDynamicId`, or the exact 32/64 width for the
+  stage: the host refuses the pipeline. The fallback accepts only a requested
+  width equal to the device's reported default subgroup width (and, for mesh,
+  `computeFullSubgroups` with X a multiple of it); a different width, including
+  16 or 64 on a 32-wide default device, is refused by name. A lane-local module
+  is unaffected.
 - **Raw EXEC/VCC dword reads and writes (#486 update for `vcc_lo`/`vcc_hi`, #491 update for integer-pair/bitmask `EXEC` writes).**
   `v_mov_b32 v1, exec_hi`, wave64 `s_mov_b32 exec_lo, ...` / wave32
   `exec_hi` writes (`write to exec`), `s_mov_b32 vcc_lo, scc`,

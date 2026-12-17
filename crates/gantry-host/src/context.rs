@@ -505,6 +505,331 @@ impl SubgroupOps {
     };
 }
 
+/// How an exact subgroup-width request is provided to a pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubgroupSizeMode {
+    /// Chain `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` carrying
+    /// the requested width.
+    Explicit,
+    /// Omit the required-size structure. The device's reported default
+    /// subgroup width equals the requested width.
+    DefaultWidthFallback,
+}
+
+/// The subgroup-size strategy selected for a requested width.
+///
+/// `width` is always the requested width. Callers chain the required-size
+/// structure only when [`Self::required_size_width`] returns `Some`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubgroupSizePlan {
+    pub width: u32,
+    pub mode: SubgroupSizeMode,
+}
+
+impl SubgroupSizePlan {
+    /// The width to chain in `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`,
+    /// or `None` when the pipeline is created without that structure.
+    ///
+    /// `Explicit` chains the requested width; `DefaultWidthFallback` omits the
+    /// structure so the implementation uses its default width. Gantry never
+    /// sets `ALLOW_VARYING_SUBGROUP_SIZE_BIT`.
+    pub fn required_size_width(self) -> Option<u32> {
+        match self.mode {
+            SubgroupSizeMode::Explicit => Some(self.width),
+            SubgroupSizeMode::DefaultWidthFallback => None,
+        }
+    }
+}
+
+/// Why a requested exact subgroup width cannot be provided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubgroupSizeRefusal {
+    /// The width is zero or not a power of two.
+    InvalidWidth,
+    /// Explicit stage size control is available, but the width is outside
+    /// `minSubgroupSize..=maxSubgroupSize`.
+    UnsupportedWidth,
+    /// `subgroupSizeControl` is unavailable and the width is not the device's
+    /// reported default subgroup width.
+    MissingSizeControl,
+    /// The stage is not in the device's `supportedStages`.
+    MissingStage,
+    /// `subgroupSizeControl` is enabled, but the stage is absent from
+    /// `requiredSubgroupSizeStages` and the width is not the device's reported
+    /// default subgroup width.
+    MissingStageControl,
+    /// A required subgroup operation or `subgroupBroadcastDynamicId` is
+    /// unsupported.
+    MissingOperations,
+    /// `REQUIRE_FULL_SUBGROUPS_BIT` needs `computeFullSubgroups`.
+    MissingFullSubgroups,
+    /// The workgroup size violates the subgroup-size workgroup constraints
+    /// (`VUID-VkPipelineShaderStageCreateInfo-pNext-02756`,
+    /// `-pNext-02757`, or `-flags-02759`), or the workgroup size is unknown.
+    WorkgroupSize,
+}
+
+impl SubgroupSizeRefusal {
+    /// A short stable description of the refusal reason.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidWidth => "subgroup width is zero or not a power of two",
+            Self::UnsupportedWidth => {
+                "subgroup width is outside the device's minSubgroupSize..=maxSubgroupSize range"
+            }
+            Self::MissingSizeControl => {
+                "device lacks subgroupSizeControl and the width is not its default subgroup size"
+            }
+            Self::MissingStage => "shader stage lacks subgroup operations support",
+            Self::MissingStageControl => {
+                "stage lacks requiredSubgroupSizeStages support and the width is not the device's default subgroup size"
+            }
+            Self::MissingOperations => "required subgroup operations are not supported",
+            Self::MissingFullSubgroups => "computeFullSubgroups is not supported",
+            Self::WorkgroupSize => "workgroup size violates the subgroup-size constraints",
+        }
+    }
+}
+
+impl std::fmt::Display for SubgroupSizeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for SubgroupSizeRefusal {}
+
+/// The capability snapshot the pure subgroup-size decision reads.
+///
+/// Copied from [`Features`] for [`Context`] callers, or from
+/// `vkhost::shaders::SubgroupCaps` for `VkHost` callers, so both share one
+/// predicate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubgroupSizeCapabilities {
+    pub(crate) subgroup_size_control: bool,
+    pub(crate) compute_full_subgroups: bool,
+    pub(crate) min_subgroup_size: u32,
+    pub(crate) max_subgroup_size: u32,
+    pub(crate) max_compute_workgroup_subgroups: u32,
+    pub(crate) required_subgroup_size_stages: vk::ShaderStageFlags,
+    pub(crate) default_subgroup_size: u32,
+    pub(crate) supported_stages: vk::ShaderStageFlags,
+    pub(crate) supported_operations: vk::SubgroupFeatureFlags,
+    pub(crate) subgroup_broadcast_dynamic_id: bool,
+}
+
+impl SubgroupSizeCapabilities {
+    pub(crate) fn from_features(features: &Features) -> Self {
+        Self {
+            subgroup_size_control: features.subgroup_size_control,
+            compute_full_subgroups: features.compute_full_subgroups,
+            min_subgroup_size: features.min_subgroup_size,
+            max_subgroup_size: features.max_subgroup_size,
+            max_compute_workgroup_subgroups: features.max_compute_workgroup_subgroups,
+            required_subgroup_size_stages: features.required_subgroup_size_stages,
+            default_subgroup_size: features.subgroup_size,
+            supported_stages: features.subgroup_supported_stages,
+            supported_operations: features.subgroup_supported_operations,
+            subgroup_broadcast_dynamic_id: features.subgroup_broadcast_dynamic_id,
+        }
+    }
+}
+
+/// The subgroup operations one request requires: exact feature flags plus
+/// whether a mask-relative broadcast needs `subgroupBroadcastDynamicId`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubgroupSizeOps {
+    pub(crate) operations: vk::SubgroupFeatureFlags,
+    pub(crate) broadcast_dynamic_id: bool,
+}
+
+impl SubgroupOps {
+    /// The capability requirement this operation set asks of the device.
+    /// `BASIC` is always required, matching the compute wave-state contract.
+    pub(crate) fn requirements(self) -> SubgroupSizeOps {
+        let mut operations = vk::SubgroupFeatureFlags::BASIC;
+        if self.ballot {
+            operations |= vk::SubgroupFeatureFlags::BALLOT;
+        }
+        if self.shuffle {
+            operations |= vk::SubgroupFeatureFlags::SHUFFLE;
+        }
+        if self.arithmetic {
+            operations |= vk::SubgroupFeatureFlags::ARITHMETIC;
+        }
+        SubgroupSizeOps {
+            operations,
+            broadcast_dynamic_id: self.broadcast_dynamic_id,
+        }
+    }
+}
+
+impl Features {
+    /// Decide how an exact subgroup width `width` for `stage` is satisfied.
+    ///
+    /// This is the shared pure capability decision behind
+    /// [`Context::compute_subgroup_size_plan_ops`] and `VkHost`. It never
+    /// silently accepts a different width:
+    ///
+    /// 1. **Explicit**: when `subgroupSizeControl` is enabled and `stage` is in
+    ///    `requiredSubgroupSizeStages`, the width must be a power of two inside
+    ///    `minSubgroupSize..=maxSubgroupSize`, the stage and `operations` must
+    ///    be supported, `require_full_subgroups` needs `computeFullSubgroups`,
+    ///    and the workgroup must satisfy the explicit-chain VUIDs
+    ///    (`02756`/`02757`). The returned plan chains
+    ///    `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`.
+    /// 2. **Exact default-width fallback**: otherwise the request is accepted
+    ///    only when `width` is a power of two equal to the reported default
+    ///    `subgroupSize`, `stage`, `operations` and `subgroupBroadcastDynamicId`
+    ///    are supported, and for `require_full_subgroups` `computeFullSubgroups`
+    ///    is supported and the mesh X size is a multiple of `width` (`02759`).
+    ///    The plan omits the required-size structure and never sets
+    ///    `ALLOW_VARYING_SUBGROUP_SIZE_BIT`.
+    /// 3. Otherwise a specific [`SubgroupSizeRefusal`] names the missing
+    ///    capability or constraint.
+    ///
+    /// Workgroup constraints are checked when `local_size` is `Some` (compute
+    /// and mesh need a resolved `LocalSize`).
+    ///
+    /// **Spec caveat:** Gantry emits SPIR-V 1.6, so a stage created without
+    /// the required-size structure still permits varying subgroup sizes in
+    /// `[minSubgroupSize, maxSubgroupSize]` (Shaders "Varying Subgroup Size").
+    /// The fallback is guaranteed exact when the range is a singleton; on a
+    /// wider range such as MoltenVK's `4..=32` with default `32`, it relies on
+    /// the implementation honoring its advertised default width. Hardware
+    /// validation on Apple Silicon is the evidence; this is not general
+    /// Vulkan subgroup-size pinning.
+    pub fn subgroup_size_plan(
+        &self,
+        width: u32,
+        stage: vk::ShaderStageFlags,
+        operations: SubgroupOps,
+        require_full_subgroups: bool,
+        local_size: Option<[u32; 3]>,
+    ) -> std::result::Result<SubgroupSizePlan, SubgroupSizeRefusal> {
+        plan_subgroup_size(
+            &SubgroupSizeCapabilities::from_features(self),
+            width,
+            stage,
+            operations.requirements(),
+            require_full_subgroups,
+            local_size,
+            true,
+        )
+    }
+}
+
+/// The shared pure subgroup-size decision.
+///
+/// `check_workgroup` is false only for [`Context`]'s compute-side capability
+/// check, which has no module `LocalSize`; `VkHost` and the mesh checks always
+/// enforce the workgroup constraints.
+pub(crate) fn plan_subgroup_size(
+    caps: &SubgroupSizeCapabilities,
+    requested: u32,
+    stage: vk::ShaderStageFlags,
+    ops: SubgroupSizeOps,
+    require_full_subgroups: bool,
+    local_size: Option<[u32; 3]>,
+    check_workgroup: bool,
+) -> std::result::Result<SubgroupSizePlan, SubgroupSizeRefusal> {
+    if requested == 0 || !requested.is_power_of_two() {
+        return Err(SubgroupSizeRefusal::InvalidWidth);
+    }
+    let operations_supported = caps.supported_operations.contains(ops.operations)
+        && (!ops.broadcast_dynamic_id || caps.subgroup_broadcast_dynamic_id);
+    let explicit_stage_control =
+        caps.subgroup_size_control && caps.required_subgroup_size_stages.contains(stage);
+    if explicit_stage_control {
+        if requested < caps.min_subgroup_size || requested > caps.max_subgroup_size {
+            return Err(SubgroupSizeRefusal::UnsupportedWidth);
+        }
+        if !caps.supported_stages.contains(stage) {
+            return Err(SubgroupSizeRefusal::MissingStage);
+        }
+        if !operations_supported {
+            return Err(SubgroupSizeRefusal::MissingOperations);
+        }
+        if require_full_subgroups && !caps.compute_full_subgroups {
+            return Err(SubgroupSizeRefusal::MissingFullSubgroups);
+        }
+        if check_workgroup {
+            check_explicit_subgroup_workgroup(caps, requested, stage, local_size)?;
+        }
+        return Ok(SubgroupSizePlan {
+            width: requested,
+            mode: SubgroupSizeMode::Explicit,
+        });
+    }
+    // Explicit stage size control is unavailable. Accept only the exact
+    // device-reported default width; never a different width.
+    if requested != caps.default_subgroup_size {
+        return Err(if caps.subgroup_size_control {
+            SubgroupSizeRefusal::MissingStageControl
+        } else {
+            SubgroupSizeRefusal::MissingSizeControl
+        });
+    }
+    if !caps.supported_stages.contains(stage) {
+        return Err(SubgroupSizeRefusal::MissingStage);
+    }
+    if !operations_supported {
+        return Err(SubgroupSizeRefusal::MissingOperations);
+    }
+    if require_full_subgroups {
+        if !caps.compute_full_subgroups {
+            return Err(SubgroupSizeRefusal::MissingFullSubgroups);
+        }
+        if check_workgroup {
+            let Some([lx, _, _]) = local_size else {
+                return Err(SubgroupSizeRefusal::WorkgroupSize);
+            };
+            // Without the required-size structure, REQUIRE_FULL_SUBGROUPS
+            // requires X to be a multiple of the default subgroup size
+            // (VUID-VkPipelineShaderStageCreateInfo-flags-02759). The
+            // explicit-only 02756 product bound does not apply.
+            if lx % requested != 0 {
+                return Err(SubgroupSizeRefusal::WorkgroupSize);
+            }
+        }
+    }
+    Ok(SubgroupSizePlan {
+        width: requested,
+        mode: SubgroupSizeMode::DefaultWidthFallback,
+    })
+}
+
+fn check_explicit_subgroup_workgroup(
+    caps: &SubgroupSizeCapabilities,
+    width: u32,
+    stage: vk::ShaderStageFlags,
+    local_size: Option<[u32; 3]>,
+) -> std::result::Result<(), SubgroupSizeRefusal> {
+    if stage == vk::ShaderStageFlags::COMPUTE {
+        let Some([lx, ly, lz]) = local_size else {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        };
+        let threads = u128::from(lx) * u128::from(ly) * u128::from(lz);
+        let max_threads = u128::from(width) * u128::from(caps.max_compute_workgroup_subgroups);
+        if threads > max_threads {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        }
+    } else if stage == vk::ShaderStageFlags::MESH_EXT {
+        let Some([lx, ly, lz]) = local_size else {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        };
+        if lx % width != 0 {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        }
+        let invocations = u128::from(lx) * u128::from(ly) * u128::from(lz);
+        let max_invocations = u128::from(width) * u128::from(caps.max_compute_workgroup_subgroups);
+        if invocations > max_invocations {
+            return Err(SubgroupSizeRefusal::WorkgroupSize);
+        }
+    }
+    Ok(())
+}
+
 pub struct Context {
     pub entry: Entry,
     pub instance: ash::Instance,
@@ -1278,15 +1603,20 @@ impl Context {
 
     /// Check that this device can run a compute shader with exactly `size`
     /// invocations per subgroup and the subgroup operations a wave-state
-    /// module emits (RFC 0006 section 4.6).
+    /// module emits (RFC 0006 section 4.6, RFC 0024).
     ///
     /// A wave-state module needs the exact console wave width: a 64-lane wave
-    /// split into two 32-lane subgroups takes different branches. The
-    /// lane-local fallback does not exist, so a device that lacks size
-    /// control, the width, or a required subgroup operation refuses the
-    /// pipeline by name. This entry point requires the S6 wave operations;
+    /// split into two 32-lane subgroups takes different branches. The device
+    /// either accepts an explicit required subgroup size for the compute
+    /// stage, or its reported default subgroup size already equals `size` and
+    /// the fallback predicate passes. Any other width or missing capability is
+    /// refused by name. This entry point requires the S6 wave operations;
     /// [`Self::require_compute_subgroup_size_ops`] checks only what a module
     /// actually emits.
+    ///
+    /// Use [`Self::compute_subgroup_size_plan`] when the caller must know
+    /// whether to chain `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`
+    /// (`Explicit`) or omit it (`DefaultWidthFallback`).
     pub fn require_compute_subgroup_size(&self, size: u32) -> Result<()> {
         self.require_compute_subgroup_size_ops(size, SubgroupOps::WAVE)
     }
@@ -1300,48 +1630,45 @@ impl Context {
         size: u32,
         operations: SubgroupOps,
     ) -> Result<()> {
-        let features = &self.features;
-        if !features.subgroup_size_control {
-            return Err(anyhow!(
-                "device '{name}' does not support subgroupSizeControl, needed for the exact {size}-lane subgroup a wave-state compute shader requests",
-                name = self.name
-            ));
-        }
-        if !size.is_power_of_two()
-            || size < features.min_subgroup_size
-            || size > features.max_subgroup_size
-        {
-            return Err(anyhow!(
-                "device '{name}' supports subgroup sizes {}..={}, not the exact {size} a wave-state compute shader requests",
-                features.min_subgroup_size,
-                features.max_subgroup_size,
-                name = self.name
-            ));
-        }
-        if !features
-            .required_subgroup_size_stages
-            .contains(vk::ShaderStageFlags::COMPUTE)
-        {
-            return Err(anyhow!(
-                "device '{name}' does not accept a required subgroup size for the compute stage",
-                name = self.name
-            ));
-        }
-        if !features
-            .subgroup_supported_stages
-            .contains(vk::ShaderStageFlags::COMPUTE)
-        {
-            return Err(anyhow!(
-                "device '{name}' does not support subgroup operations in compute",
-                name = self.name
-            ));
-        }
-        check_subgroup_operations(
-            &self.name,
-            operations,
-            features.subgroup_supported_operations,
-            features.subgroup_broadcast_dynamic_id,
+        self.compute_subgroup_size_plan_ops(size, operations)
+            .map(|_| ())
+    }
+
+    /// Decide how a compute pipeline requesting exactly `size` invocations
+    /// per subgroup is provided, using the S6 wave operations.
+    ///
+    /// Returns [`SubgroupSizePlan`] reporting `Explicit` (chain
+    /// `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`) or
+    /// `DefaultWidthFallback` (omit it; the device's reported default subgroup
+    /// width equals `size`). A non-default width or missing capability is a
+    /// named error (RFC 0024, RFC 0006 section 4.6).
+    pub fn compute_subgroup_size_plan(&self, size: u32) -> Result<SubgroupSizePlan> {
+        self.compute_subgroup_size_plan_ops(size, SubgroupOps::WAVE)
+    }
+
+    /// [`Self::compute_subgroup_size_plan`] with the module's own subgroup
+    /// operations (RFC 0007 section 7.4).
+    pub fn compute_subgroup_size_plan_ops(
+        &self,
+        size: u32,
+        operations: SubgroupOps,
+    ) -> Result<SubgroupSizePlan> {
+        let plan = plan_subgroup_size(
+            &SubgroupSizeCapabilities::from_features(&self.features),
+            size,
+            vk::ShaderStageFlags::COMPUTE,
+            operations.requirements(),
+            false,
+            None,
+            false,
         )
+        .map_err(|refusal| {
+            anyhow!(
+                "{}",
+                subgroup_size_error_message(&self.name, &self.features, size, refusal, operations)
+            )
+        })?;
+        Ok(plan)
     }
 
     /// Check that a module's Workgroup array fits this device's compute shared
@@ -1369,6 +1696,49 @@ fn check_compute_shared_memory(name: &str, bytes: u32, limit: u32) -> Result<()>
         ));
     }
     Ok(())
+}
+
+/// Map a subgroup-size refusal to the compute-side error message, naming the
+/// device and the specific reason. Existing refusal cases keep their wording.
+fn subgroup_size_error_message(
+    name: &str,
+    features: &Features,
+    size: u32,
+    refusal: SubgroupSizeRefusal,
+    operations: SubgroupOps,
+) -> String {
+    match refusal {
+        SubgroupSizeRefusal::InvalidWidth | SubgroupSizeRefusal::UnsupportedWidth => format!(
+            "device '{name}' supports subgroup sizes {}..={}, not the exact {size} a wave-state compute shader requests",
+            features.min_subgroup_size, features.max_subgroup_size
+        ),
+        SubgroupSizeRefusal::MissingSizeControl => format!(
+            "device '{name}' does not support subgroupSizeControl, needed for the exact {size}-lane subgroup a wave-state compute shader requests"
+        ),
+        SubgroupSizeRefusal::MissingStageControl => format!(
+            "device '{name}' does not accept a required subgroup size for the compute stage"
+        ),
+        SubgroupSizeRefusal::MissingStage => format!(
+            "device '{name}' does not support subgroup operations in compute"
+        ),
+        SubgroupSizeRefusal::MissingOperations => {
+            match check_subgroup_operations(
+                name,
+                operations,
+                features.subgroup_supported_operations,
+                features.subgroup_broadcast_dynamic_id,
+            ) {
+                Err(error) => error.to_string(),
+                Ok(()) => format!("device '{name}' {}", refusal.reason()),
+            }
+        }
+        SubgroupSizeRefusal::MissingFullSubgroups => format!(
+            "device '{name}' does not support computeFullSubgroups, needed for the requested {size}-lane subgroup"
+        ),
+        SubgroupSizeRefusal::WorkgroupSize => format!(
+            "device '{name}' cannot run the requested {size}-lane subgroup with the pipeline's workgroup size"
+        ),
+    }
 }
 
 /// The pure part of [`Context::require_compute_subgroup_size_ops`], so the
@@ -1640,5 +2010,510 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("subgroupBroadcastDynamicId"), "{error}");
+    }
+
+    fn moltenvk_features() -> Features {
+        Features {
+            subgroup_size_control: true,
+            compute_full_subgroups: true,
+            subgroup_size: 32,
+            min_subgroup_size: 4,
+            max_subgroup_size: 32,
+            max_compute_workgroup_subgroups: 256,
+            required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            subgroup_supported_stages: vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::TESSELLATION_CONTROL,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::VOTE
+                | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::BALLOT
+                | vk::SubgroupFeatureFlags::SHUFFLE
+                | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
+                | vk::SubgroupFeatureFlags::CLUSTERED
+                | vk::SubgroupFeatureFlags::QUAD,
+            subgroup_broadcast_dynamic_id: true,
+            ..Features::default()
+        }
+    }
+
+    fn explicit_features() -> Features {
+        Features {
+            subgroup_size_control: true,
+            compute_full_subgroups: true,
+            subgroup_size: 64,
+            min_subgroup_size: 16,
+            max_subgroup_size: 64,
+            max_compute_workgroup_subgroups: 16,
+            required_subgroup_size_stages: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::MESH_EXT,
+            subgroup_supported_stages: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE
+                | vk::ShaderStageFlags::MESH_EXT,
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::BALLOT
+                | vk::SubgroupFeatureFlags::SHUFFLE,
+            subgroup_broadcast_dynamic_id: true,
+            ..Features::default()
+        }
+    }
+
+    #[test]
+    fn explicit_subgroup_size_plan_is_unchanged_for_every_stage() {
+        let f = explicit_features();
+        let stages = [
+            (vk::ShaderStageFlags::COMPUTE, Some([8, 8, 1]), 64),
+            (vk::ShaderStageFlags::VERTEX, None, 32),
+            (vk::ShaderStageFlags::FRAGMENT, None, 32),
+            (vk::ShaderStageFlags::MESH_EXT, Some([128, 1, 1]), 64),
+        ];
+        for (stage, local, width) in stages {
+            let plan = f
+                .subgroup_size_plan(
+                    width,
+                    stage,
+                    SubgroupOps::WAVE,
+                    stage == vk::ShaderStageFlags::MESH_EXT,
+                    local,
+                )
+                .unwrap();
+            assert_eq!(plan.width, width);
+            assert_eq!(plan.mode, SubgroupSizeMode::Explicit);
+            assert_eq!(plan.required_size_width(), Some(width));
+        }
+        // Invalid width: zero or not a power of two.
+        for bad in [0, 3, 6] {
+            let err = f
+                .subgroup_size_plan(
+                    bad,
+                    vk::ShaderStageFlags::COMPUTE,
+                    SubgroupOps::WAVE,
+                    false,
+                    Some([8, 8, 1]),
+                )
+                .unwrap_err();
+            assert_eq!(err, SubgroupSizeRefusal::InvalidWidth);
+        }
+        // Explicit range refusal.
+        assert_eq!(
+            f.subgroup_size_plan(
+                8,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::UnsupportedWidth)
+        );
+        // Missing stage support on the explicit path.
+        let no_vertex = Features {
+            subgroup_supported_stages: vk::ShaderStageFlags::COMPUTE,
+            ..f
+        };
+        assert_eq!(
+            no_vertex.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::VERTEX,
+                SubgroupOps::default(),
+                false,
+                None
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+        // Missing operations and missing dynamic broadcast id.
+        let basic_only = Features {
+            subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC,
+            ..f
+        };
+        assert_eq!(
+            basic_only.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingOperations)
+        );
+        let no_broadcast = Features {
+            subgroup_broadcast_dynamic_id: false,
+            ..f
+        };
+        assert_eq!(
+            no_broadcast.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingOperations)
+        );
+        // Full subgroups and workgroup constraints on the explicit path.
+        let no_full = Features {
+            compute_full_subgroups: false,
+            ..f
+        };
+        assert_eq!(
+            no_full.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([128, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingFullSubgroups)
+        );
+        assert_eq!(
+            f.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                None
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+        let one_subgroup = Features {
+            max_compute_workgroup_subgroups: 1,
+            ..f
+        };
+        assert_eq!(
+            one_subgroup.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 2])
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+        assert_eq!(
+            f.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([48, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+    }
+
+    #[test]
+    fn fallback_accepts_only_the_exact_reported_default_width() {
+        // MoltenVK reports subgroupSizeControl=true, min 4/max 32, default 32
+        // and requiredSubgroupSizeStages empty.
+        let f = moltenvk_features();
+        let compute = f
+            .subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1]),
+            )
+            .unwrap();
+        assert_eq!(
+            compute,
+            SubgroupSizePlan {
+                width: 32,
+                mode: SubgroupSizeMode::DefaultWidthFallback
+            }
+        );
+        assert_eq!(compute.required_size_width(), None);
+        let fragment = f
+            .subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::FRAGMENT,
+                SubgroupOps::default(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(fragment.mode, SubgroupSizeMode::DefaultWidthFallback);
+        // Widths other than the reported default are refused by name.
+        for bad in [8u32, 16, 64] {
+            assert_eq!(
+                f.subgroup_size_plan(
+                    bad,
+                    vk::ShaderStageFlags::COMPUTE,
+                    SubgroupOps::WAVE,
+                    false,
+                    Some([8, 8, 1])
+                ),
+                Err(SubgroupSizeRefusal::MissingStageControl),
+                "{bad}"
+            );
+        }
+        // Default 64 device with explicit stage control absent accepts only 64.
+        let default64 = Features {
+            required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            subgroup_size: 64,
+            min_subgroup_size: 32,
+            max_subgroup_size: 64,
+            ..f
+        };
+        let plan = default64
+            .subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1]),
+            )
+            .unwrap();
+        assert_eq!(plan.mode, SubgroupSizeMode::DefaultWidthFallback);
+        assert_eq!(
+            default64.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingStageControl)
+        );
+        // subgroupSizeControl=false still allows the exact default-width fallback.
+        let no_control = Features {
+            subgroup_size_control: false,
+            ..f
+        };
+        let plan = no_control
+            .subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1]),
+            )
+            .unwrap();
+        assert_eq!(plan.mode, SubgroupSizeMode::DefaultWidthFallback);
+        assert_eq!(
+            no_control.subgroup_size_plan(
+                16,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingSizeControl)
+        );
+        // A default subgroup size of 0 never matches a valid request.
+        let unknown_default = Features {
+            subgroup_size: 0,
+            ..f
+        };
+        for width in [16u32, 32, 64] {
+            let err = unknown_default
+                .subgroup_size_plan(
+                    width,
+                    vk::ShaderStageFlags::COMPUTE,
+                    SubgroupOps::WAVE,
+                    false,
+                    Some([8, 8, 1]),
+                )
+                .unwrap_err();
+            assert_eq!(err, SubgroupSizeRefusal::MissingStageControl, "{width}");
+        }
+        let unknown_default_no_control = Features {
+            subgroup_size: 0,
+            subgroup_size_control: false,
+            ..f
+        };
+        assert_eq!(
+            unknown_default_no_control.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingSizeControl)
+        );
+    }
+
+    #[test]
+    fn fallback_stage_ops_and_mesh_constraints_are_specific_refusals() {
+        let f = moltenvk_features();
+        // Vertex is not in MoltenVK's supportedStages.
+        assert_eq!(
+            f.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::VERTEX,
+                SubgroupOps::default(),
+                false,
+                None
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+        // Missing BALLOT, SHUFFLE, ARITHMETIC or subgroupBroadcastDynamicId.
+        for ops in [
+            SubgroupOps::WAVE,
+            SubgroupOps::DPP,
+            SubgroupOps {
+                ballot: false,
+                shuffle: false,
+                arithmetic: true,
+                broadcast_dynamic_id: false,
+            },
+        ] {
+            let basic_only = Features {
+                subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC,
+                ..f
+            };
+            assert_eq!(
+                basic_only.subgroup_size_plan(
+                    32,
+                    vk::ShaderStageFlags::COMPUTE,
+                    ops,
+                    false,
+                    Some([8, 8, 1])
+                ),
+                Err(SubgroupSizeRefusal::MissingOperations)
+            );
+        }
+        let no_broadcast = Features {
+            subgroup_broadcast_dynamic_id: false,
+            ..f
+        };
+        assert_eq!(
+            no_broadcast.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingOperations)
+        );
+        // Mesh fallback needs computeFullSubgroups and X divisible by the
+        // default width (VUID-...-flags-02759).
+        let mesh = Features {
+            subgroup_supported_stages: vk::ShaderStageFlags::MESH_EXT,
+            ..f
+        };
+        let plan = mesh
+            .subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([64, 1, 1]),
+            )
+            .unwrap();
+        assert_eq!(plan.mode, SubgroupSizeMode::DefaultWidthFallback);
+        assert_eq!(
+            mesh.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([48, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+        assert_eq!(
+            mesh.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                None
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+        let no_full = Features {
+            compute_full_subgroups: false,
+            ..mesh
+        };
+        assert_eq!(
+            no_full.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([64, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingFullSubgroups)
+        );
+        // Mesh stage missing from supportedStages.
+        let no_mesh_stage = Features {
+            subgroup_supported_stages: vk::ShaderStageFlags::COMPUTE,
+            ..f
+        };
+        assert_eq!(
+            no_mesh_stage.subgroup_size_plan(
+                32,
+                vk::ShaderStageFlags::MESH_EXT,
+                SubgroupOps::WAVE,
+                true,
+                Some([64, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+    }
+
+    #[test]
+    fn subgroup_size_refusal_display_and_error_mapping_name_device_and_reason() {
+        assert!(SubgroupSizeRefusal::InvalidWidth
+            .to_string()
+            .contains("power of two"));
+        assert!(SubgroupSizeRefusal::MissingStageControl
+            .to_string()
+            .contains("requiredSubgroupSizeStages"));
+        let features = moltenvk_features();
+        let cases = [
+            (
+                SubgroupSizeRefusal::MissingSizeControl,
+                "subgroupSizeControl",
+            ),
+            (
+                SubgroupSizeRefusal::MissingStageControl,
+                "does not accept a required subgroup size",
+            ),
+            (SubgroupSizeRefusal::MissingStage, "compute"),
+            (
+                SubgroupSizeRefusal::MissingFullSubgroups,
+                "computeFullSubgroups",
+            ),
+            (SubgroupSizeRefusal::WorkgroupSize, "workgroup"),
+        ];
+        for (refusal, needle) in cases {
+            let message =
+                subgroup_size_error_message("dev", &features, 32, refusal, SubgroupOps::WAVE);
+            assert!(message.contains("dev"), "{message}");
+            assert!(message.contains(needle), "{message}");
+        }
+        let missing_ops = subgroup_size_error_message(
+            "dev",
+            &Features {
+                subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC,
+                ..features
+            },
+            32,
+            SubgroupSizeRefusal::MissingOperations,
+            SubgroupOps::WAVE,
+        );
+        assert!(missing_ops.contains("dev"), "{missing_ops}");
+        assert!(missing_ops.contains("BALLOT"), "{missing_ops}");
+        let missing_broadcast = subgroup_size_error_message(
+            "dev",
+            &Features {
+                subgroup_broadcast_dynamic_id: false,
+                ..features
+            },
+            32,
+            SubgroupSizeRefusal::MissingOperations,
+            SubgroupOps::WAVE,
+        );
+        assert!(
+            missing_broadcast.contains("subgroupBroadcastDynamicId"),
+            "{missing_broadcast}"
+        );
     }
 }

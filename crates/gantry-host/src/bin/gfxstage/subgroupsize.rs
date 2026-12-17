@@ -9,6 +9,7 @@
 
 use anyhow::{ensure, Result};
 use ash::vk;
+use gantry_host::context::SubgroupOps;
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, ColorAttachment, CommandListKind, DispatchArgs, DrawArgs, Extent3,
@@ -313,12 +314,15 @@ fn ms_fullscreen() -> Vec<u32> {
 /// with live `BuiltIn SubgroupSize` GPU readback for every supported width.
 pub(super) fn verify(host: &VkHost) -> Result<String> {
     let features = &host.context().features;
-    let control = features.subgroup_size_control;
     let min_size = features.min_subgroup_size;
     let max_size = features.max_subgroup_size;
-    let req_stages = features.required_subgroup_size_stages;
+    // The same predicate the host uses: explicit stage control, or RFC 0024's
+    // exact default-width fallback when the stage/ops support it. Both shaders
+    // declare GroupNonUniform (BASIC).
     let stage_supports = |stage: vk::ShaderStageFlags, width: u32| {
-        control && req_stages.contains(stage) && width >= min_size && width <= max_size
+        features
+            .subgroup_size_plan(width, stage, SubgroupOps::default(), false, None)
+            .is_ok()
     };
     let can_frag_subgroup = features
         .subgroup_supported_stages
