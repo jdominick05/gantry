@@ -196,7 +196,7 @@ impl Window {
     fn create(title: &CString, width_px: u32, height_px: u32) -> Result<Window> {
         let _pool = objc::AutoreleasePool::new();
         let sels = Selectors::new();
-        let responds = objc::selector(c"respondsToSelector:");
+        let responds = sels.responds_to_selector;
 
         let ns_string = class_named(c"NSString")?;
         let ns_application = class_named(c"NSApplication")?;
