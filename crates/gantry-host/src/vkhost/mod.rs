@@ -536,7 +536,17 @@ impl VkHost {
         } else {
             vk::FormatFeatureFlags::empty()
         };
-        let a8 = hook.apply(a8_support(context.features.maintenance5, a8_features));
+        let mut a8 = hook.apply(a8_support(context.features.maintenance5, a8_features));
+        // The fallback slot view reads alpha through an R8_UNORM component
+        // swizzle: without `imageViewFormatSwizzle`, the fallback path is not
+        // offered rather than promising a view the portability subset forbids.
+        if !context
+            .features
+            .portability_subset
+            .allows_image_view_format_swizzle()
+        {
+            a8.fallback = false;
+        }
         let (timestamps, timestamp_frequency) = timestamp_support(
             context.features.timestamp_valid_bits,
             properties.limits.timestamp_period,
@@ -600,6 +610,15 @@ impl VkHost {
         // `Context` enables each of these whenever the device has it.
         let enabled = unsafe { instance.get_physical_device_features(pd) };
         let limits = &properties.limits;
+        let max_lod_bias = if context
+            .features
+            .portability_subset
+            .allows_sampler_mip_lod_bias()
+        {
+            limits.max_sampler_lod_bias
+        } else {
+            0.0
+        };
         let graphics_caps = GraphicsCaps {
             max_color_attachments: limits.max_color_attachments,
             max_vertex_attributes: limits.max_vertex_input_attributes,
@@ -634,6 +653,10 @@ impl VkHost {
             depth_bias_clamp: context.features.depth_bias_clamp,
             dual_src_blend: context.features.dual_src_blend,
             max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
+            constant_alpha_color_blend_factors: context
+                .features
+                .portability_subset
+                .allows_constant_alpha_color_blend_factors(),
         };
         let subgroup_caps = SubgroupCaps {
             supported_stages: context.features.subgroup_supported_stages,
@@ -672,6 +695,10 @@ impl VkHost {
             max_mesh_group_count: context.features.mesh.max_work_group_count,
             max_mesh_group_total_count: context.features.mesh.max_work_group_total_count,
             separate_depth_stencil_layouts: context.features.separate_depth_stencil_layouts,
+            min_vertex_stride_alignment: context
+                .features
+                .portability_subset
+                .min_vertex_stride_alignment(),
         };
         // (RFC 0014 section 7.2, D10) The flag is true exactly when `Context`
         // enabled the extension and `meshShader` on a device that meets the
@@ -707,7 +734,7 @@ impl VkHost {
             gather_extended: context.features.shader_image_gather_extended,
             min_lod: context.features.shader_resource_min_lod,
             max_push_dwords: limits.max_push_constants_size / 4,
-            max_lod_bias: limits.max_sampler_lod_bias,
+            max_lod_bias,
             max_sampler_anisotropy: if context.features.sampler_anisotropy {
                 limits.max_sampler_anisotropy
             } else {
@@ -884,6 +911,14 @@ impl VkHost {
         let texture = textures.get(desc.texture)?;
         if a8_path(&texture.desc, &self.features.a8) != Some(A8Path::Fallback) {
             return Ok(payload.view);
+        }
+        if !self
+            .context
+            .features
+            .portability_subset
+            .allows_image_view_format_swizzle()
+        {
+            return Err(GpuError::Unsupported("image view format swizzle"));
         }
         if let Some(existing) = payload.slot_view {
             return Ok(existing);
@@ -1444,17 +1479,30 @@ impl VkHost {
         // exercises (storage, typically, is linear only): the image is then
         // created extended-usage, with both formats listed.
         let offered = self.format_features(format);
-        let partner = srgb_partner(desc.format)
-            .and_then(vk_format)
-            .map(|partner| self.format_features(partner));
+        let reinterpret = self
+            .context
+            .features
+            .portability_subset
+            .allows_image_view_format_reinterpretation();
+        let partner = if reinterpret {
+            srgb_partner(desc.format)
+                .and_then(vk_format)
+                .map(|partner| self.format_features(partner))
+        } else {
+            None
+        };
         let extended = check_format_usage_via_partner(desc.format, desc.usage, offered, partner)?;
         let r64_atomic = desc.format == Format::R32G32Uint
             && desc.usage.unordered_access
-            && self.r64_storage_atomic_supported();
+            && self.r64_storage_atomic_supported()
+            && reinterpret;
         let (usage, mut flags) = (
             image_usage(desc.usage),
             image_flags(desc, extended) | extra_flags,
         );
+        if !reinterpret {
+            flags &= !(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
+        }
         if r64_atomic {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
         }
@@ -1466,8 +1514,10 @@ impl VkHost {
         let tiling = vk::ImageTiling::OPTIMAL;
         let view_formats = if r64_atomic {
             Some([vk::Format::R32G32_UINT, vk::Format::R64_UINT])
-        } else {
+        } else if reinterpret {
             image_view_formats(desc)
+        } else {
+            None
         };
         // The query carries the creation's flags and format list, so the
         // limits are those of the image about to be made.
@@ -3561,6 +3611,18 @@ impl HostGpu for VkHost {
             // An `A8Unorm` view has the format its texture's path stores, so no
             // image has views of both paths (RFC 0011 section 6.2).
             let format = view_vk_format(&texture.desc, desc.format, &self.features.a8)?;
+            // A format different from the image's storage format is format
+            // reinterpretation; portability subset drivers may forbid it.
+            let storage_format = check_texture_desc(&texture.desc, &self.features)?;
+            if format != storage_format
+                && !self
+                    .context
+                    .features
+                    .portability_subset
+                    .allows_image_view_format_reinterpretation()
+            {
+                return Err(GpuError::Unsupported("image view format reinterpretation"));
+            }
             // A view of the sRGB/linear partner keeps only the usages its format
             // supports (storage, typically, is linear only).
             let features = self.format_features(format);
@@ -4577,6 +4639,7 @@ impl HostGpu for VkHost {
             views,
             max_slots,
             self.draw_caps.max_vertex_stride,
+            self.draw_caps.min_vertex_stride_alignment,
             |buffer| buffers.desc(buffer),
         )?;
         entry

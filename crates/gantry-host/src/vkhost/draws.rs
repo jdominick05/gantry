@@ -125,6 +125,9 @@ pub(crate) struct DrawCaps {
     pub(crate) max_mesh_group_total_count: u32,
     /// `VkPhysicalDeviceVulkan12Features::separateDepthStencilLayouts`.
     pub(crate) separate_depth_stencil_layouts: bool,
+    /// `VkPhysicalDevicePortabilitySubsetPropertiesKHR::minVertexInputBindingStrideAlignment`
+    /// (1 where the portability subset extension is not advertised).
+    pub(crate) min_vertex_stride_alignment: u32,
 }
 
 /// What a render-pass attachment's or a clear's view resolves to.
@@ -910,6 +913,7 @@ pub(crate) fn check_vertex_buffers(
     views: &[VertexBufferView],
     max_slots: u32,
     max_stride: u32,
+    min_stride_alignment: u32,
     buffer: impl Fn(BufferId) -> GpuResult<BufferDesc>,
 ) -> GpuResult<()> {
     slot_range(first_slot, views.len(), max_slots)?;
@@ -924,6 +928,13 @@ pub(crate) fn check_vertex_buffers(
     }
     if views.iter().any(|view| view.stride > max_stride) {
         return unsupported("vertex stride");
+    }
+    if min_stride_alignment > 1
+        && views
+            .iter()
+            .any(|view| view.stride % min_stride_alignment != 0)
+    {
+        return unsupported("vertex stride alignment");
     }
     Ok(())
 }

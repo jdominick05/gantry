@@ -482,6 +482,11 @@ impl VkHost {
     pub(super) fn r64_storage_atomic_supported(&self) -> bool {
         self.context.features.shader_image_int64_atomics
             && self
+                .context
+                .features
+                .portability_subset
+                .allows_image_view_format_reinterpretation()
+            && self
                 .format_features(vk::Format::R64_UINT)
                 .contains(vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC)
     }
