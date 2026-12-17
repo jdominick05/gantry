@@ -141,7 +141,6 @@ pub struct Window {
     window_delegate: Object,
     /// Owned `GantryAppDelegate` instance, released in Drop.
     app_delegate: Object,
-    event_class: Object,
     date_class: Object,
     metal_class: Object,
     sels: Selectors,
@@ -234,6 +233,10 @@ impl Window {
                 ),
                 (sels.is_hidden, "isHidden"),
                 (sels.send_event, "sendEvent:"),
+                (
+                    sels.next_event_matching,
+                    "nextEventMatchingMask:untilDate:inMode:dequeue:",
+                ),
                 (sels.is_kind_of_class, "isKindOfClass:"),
             ],
         )?;
@@ -299,15 +302,6 @@ impl Window {
                 (sels.release, "release"),
             ],
         )?;
-        require_class_methods(
-            ns_event,
-            "NSEvent",
-            responds,
-            &[(
-                sels.next_event_matching,
-                "nextEventMatchingMask:untilDate:inMode:dequeue:",
-            )],
-        )?;
         require_instance_methods(
             ns_event,
             "NSEvent",
@@ -355,7 +349,6 @@ impl Window {
             title: ptr::null_mut(),
             window_delegate,
             app_delegate,
-            event_class: ns_event,
             date_class: ns_date,
             metal_class,
             sels,
@@ -610,15 +603,16 @@ impl Window {
             return false;
         }
         let _pool = objc::AutoreleasePool::new();
-        // SAFETY: main-thread window; `date_class`/`event_class` are valid
-        // classes, selectors were validated, and each event is dispatched to
-        // the app before being read again.
+        // SAFETY: main-thread window; `self.app` is the shared NSApplication
+        // instance (which validates `nextEventMatchingMask:untilDate:inMode:
+        // dequeue:` as an instance method), `date_class` is a valid class, and
+        // each returned NSEvent is dispatched to the app before being read.
         unsafe {
             let date = objc::send_id(self.date_class, self.sels.distant_past);
             let mode = objc::default_run_loop_mode();
             loop {
                 let event = objc::send_id_next_event(
-                    self.event_class,
+                    self.app,
                     self.sels.next_event_matching,
                     NSEVENT_MASK_ANY,
                     date,

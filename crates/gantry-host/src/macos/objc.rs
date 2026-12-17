@@ -428,19 +428,21 @@ pub(crate) unsafe fn send_id_rect_style(
 }
 
 pub(crate) unsafe fn send_id_next_event(
-    cls: Object,
+    obj: Object,
     sel: Sel,
     mask: u64,
     until: Object,
     mode: Object,
     dequeue: bool,
 ) -> Object {
-    // SAFETY: `+[NSEvent nextEventMatchingMask:untilDate:inMode:dequeue:]`
-    // takes `NSEventMask` (`NSUInteger`), `NSDate *`, `NSRunLoopMode`
-    // (`NSString *`) and `BOOL`, and returns `NSEvent *`.
+    // SAFETY: `-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:]`
+    // is an instance method of `NSApplication` (the receiver is the shared
+    // application object, not an `NSEvent` class). It takes `NSEventMask`
+    // (`NSUInteger`), `NSDate *`, `NSRunLoopMode` (`NSString *`) and `BOOL`,
+    // and returns `NSEvent *`.
     let function: unsafe extern "C" fn(Object, Sel, u64, Object, Object, bool) -> Object =
         unsafe { mem::transmute(msg_send_address()) };
-    unsafe { function(cls, sel, mask, until, mode, dequeue) }
+    unsafe { function(obj, sel, mask, until, mode, dequeue) }
 }
 
 /// Sends a no-argument selector returning a `CGRect` (`bounds`, `frame`).
