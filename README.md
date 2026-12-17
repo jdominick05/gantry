@@ -1,6 +1,6 @@
 # Gantry
 
-> **Status: `v0.1.0-alpha.1` (Public Alpha)** — APIs are pre-1.0 and will stabilize in `0.2.0` ([RFC 0018](docs/rfc/0018-api-stabilization-and-crates-io.md)).
+> **Status: `v0.1.0-alpha.2` (Public Alpha)** - APIs are pre-1.0 and will stabilize in `0.2.0` ([RFC 0018](docs/rfc/0018-api-stabilization-and-crates-io.md)).
 
 **Gantry** is a clean-room, MIT-licensed Rust workspace providing two composable GPU libraries:
 
@@ -177,11 +177,11 @@ flowchart LR
 ```
 
 - **Fail-closed compilation:** `gfx10-spv` never emits a partially translated module. Unsupported opcodes or invariants return `ShaderError::Unsupported { offset, what }` with a stable reason string.
-- **Recommended entry points (`0.1.0-alpha.1`):** `emit_compute_with_options`, `emit_compute_root_with`, `emit_vertex_root_with_options`, `emit_fragment_root_with_options`, and `emit_mesh_root_with_options` in `gfx10_spv::spirv`.
+- **Recommended entry points (`0.1.0-alpha.2`):** `emit_compute_with_options`, `emit_compute_root_with`, `emit_vertex_root_with_options`, `emit_fragment_root_with_options`, and `emit_mesh_root_with_options` in `gfx10_spv::spirv`.
 
 ---
 
-## Capability Summary (`v0.1.0-alpha.1`)
+## Capability Summary (`v0.1.0-alpha.2`)
 
 Full per-opcode rules and demo readbacks live in [docs/architecture.md](docs/architecture.md) and [docs/demos.md](docs/demos.md).
 

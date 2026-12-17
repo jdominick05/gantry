@@ -6,7 +6,7 @@ Gantry is a Vulkan 1.3 host layer and an AMD RDNA2 (GFX10.3) machine-code to SPI
 
 | Version | Supported |
 |---|---|
-| `0.1.0-alpha.1` / `main` | Yes (best-effort alpha fixes on `main`) |
+| `0.1.0-alpha.2` / `main` | Yes (best-effort alpha fixes on `main`) |
 | Older commits / forks | No |
 
 ## Reporting a Vulnerability
