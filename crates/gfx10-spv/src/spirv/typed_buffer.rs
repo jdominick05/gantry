@@ -541,7 +541,7 @@ pub(super) fn runtime_format_literals(
         12,
         16,
         0xFFFF_FFFF_FFFF_FFFC,
-        VSHARP_ADDRESS_LIMIT,
+        VSHARP_HALF_LIMIT,
     ]);
     if let Fields::Buffer { offset, .. } = &inst.fields {
         u64s.push(u64::from(*offset));

@@ -116,6 +116,9 @@ impl StageEmit<'_> {
                 None => high,
             };
             let mut address = self.pack_u64(writer, low, high);
+            if high_mask == Some(0xFFFF) {
+                address = self.sign_extend_48bit(writer, address, at)?;
+            }
 
             let lane = match addr {
                 Some(Operand::Vector { reg, .. }) => Some(*reg),
@@ -351,6 +354,29 @@ impl StageEmit<'_> {
         let sum = writer.id();
         writer.op(OP_IADD, &[self.u64_type, sum, address, constant]);
         Ok(sum)
+    }
+
+    /// Sign-extend bit 47 of a 48-bit V# base address into bits 63:48 so
+    /// high-half canonical addresses (`0xFFFF_8000_0000_0000..`) reconstruct
+    /// their upper 16 bits.
+    fn sign_extend_48bit(
+        &self,
+        writer: &mut Writer,
+        address: u32,
+        at: usize,
+    ) -> Result<u32, ShaderError> {
+        let shift16 = self.constant(Ty::U32, 16, at)?;
+        let shl = writer.id();
+        writer.op(
+            OP_SHIFT_LEFT_LOGICAL,
+            &[self.u64_type, shl, address, shift16],
+        );
+        let sra = writer.id();
+        writer.op(
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            &[self.u64_type, sra, shl, shift16],
+        );
+        Ok(sra)
     }
 
     /// The masked base address of a buffer descriptor. A V# packs the high
@@ -808,6 +834,7 @@ impl StageEmit<'_> {
         )?;
         let high = self.mask_dword(writer, high_raw, 0xFFFF, at)?;
         let raw_base = self.pack_u64(writer, low, high);
+        let raw_base = self.sign_extend_48bit(writer, raw_base, at)?;
         let aligned_base = writer.id();
         writer.op(
             OP_BITWISE_AND,
@@ -1297,7 +1324,7 @@ impl StageEmit<'_> {
         let address_limit =
             *self
                 .u64_constants
-                .get(&VSHARP_ADDRESS_LIMIT)
+                .get(&VSHARP_HALF_LIMIT)
                 .ok_or(ShaderError::Unsupported {
                     offset,
                     what: "buffer address limit",
@@ -1825,28 +1852,42 @@ impl StageEmit<'_> {
             OP_U_GREATER_THAN_EQUAL,
             &[self.bool_type, no_wrap, address, base_address],
         );
-        // The V# base is 48 bits wide; every dword of the access must stay
-        // below 2^48 without wrapping u64 (`address + access >= address` and
-        // `address + access <= VSHARP_ADDRESS_LIMIT`).
+        // The V# base is canonical 48-bit; every byte of the access
+        // (`address..=address + access - 1`) must stay in the same canonical
+        // half as `base_address` without wrapping `u64` or entering the VA hole.
         let address_limit =
             *self
                 .u64_constants
-                .get(&VSHARP_ADDRESS_LIMIT)
+                .get(&VSHARP_HALF_LIMIT)
                 .ok_or(ShaderError::Unsupported {
                     offset,
                     what: "buffer address limit",
                 })?;
-        let address_end = writer.id();
-        writer.op(OP_IADD, &[self.u64_type, address_end, address, access]);
+        let one64 = *self
+            .u64_constants
+            .get(&1)
+            .ok_or(ShaderError::Unsupported {
+                offset,
+                what: "buffer address one",
+            })?;
+        let access_last = writer.id();
+        writer.op(OP_I_SUB, &[self.u64_type, access_last, access, one64]);
+        let last_byte = writer.id();
+        writer.op(OP_IADD, &[self.u64_type, last_byte, address, access_last]);
         let end_no_wrap = writer.id();
         writer.op(
             OP_U_GREATER_THAN_EQUAL,
-            &[self.bool_type, end_no_wrap, address_end, address],
+            &[self.bool_type, end_no_wrap, last_byte, address],
+        );
+        let end_xor = writer.id();
+        writer.op(
+            OP_BITWISE_XOR,
+            &[self.u64_type, end_xor, base_address, last_byte],
         );
         let end_in_width = writer.id();
         writer.op(
-            OP_U_LESS_THAN_EQUAL,
-            &[self.bool_type, end_in_width, address_end, address_limit],
+            OP_U_LESS_THAN,
+            &[self.bool_type, end_in_width, end_xor, address_limit],
         );
         let in_width = writer.id();
         writer.op(

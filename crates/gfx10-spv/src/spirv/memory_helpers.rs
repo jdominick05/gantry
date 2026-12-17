@@ -657,10 +657,12 @@ pub(super) fn lds_atomic_helper(
     writer.op(OP_FUNCTION_END, &[]);
 }
 
-/// The V# address field is 48 bits wide. An access whose `base + offset`
-/// carries into bit 48 leaves the descriptor's address space and is treated as
-/// out of bounds rather than dereferenced.
-pub(super) const VSHARP_ADDRESS_LIMIT: u64 = 1 << 48;
+/// A canonical 48-bit V# address lies in either the low half
+/// (`0x0000_0000_0000_0000..=0x0000_7FFF_FFFF_FFFF`) or the sign-extended high
+/// half (`0xFFFF_8000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF`). Each half spans
+/// `2^47` bytes; `(base ^ address) < VSHARP_HALF_LIMIT` holds iff `address`
+/// stayed in `base`'s canonical half without entering the VA hole.
+pub(super) const VSHARP_HALF_LIMIT: u64 = 1 << 47;
 
 /// The number of consecutive dwords a `s_buffer_load_dword*` writes, or 0 for
 /// any other opcode.
@@ -747,10 +749,12 @@ pub(super) fn buffer_load_helper(
         OP_U_GREATER_THAN_EQUAL,
         &[bool_type, no_wrap, address, base],
     );
+    let xor = writer.id();
+    writer.op(OP_BITWISE_XOR, &[u64_type, xor, base, address]);
     let in_width = writer.id();
     writer.op(
         OP_U_LESS_THAN,
-        &[bool_type, in_width, address, address_limit],
+        &[bool_type, in_width, xor, address_limit],
     );
     let ok = writer.id();
     writer.op(OP_LOGICAL_AND, &[bool_type, ok, in_bounds, no_wrap]);

@@ -51,9 +51,8 @@ use super::commands::Registry;
 /// and a static sampler 0.
 pub(crate) const D3D12_ROOT_DWORDS: u64 = 64;
 
-/// The V# base is 48 bits (RFC 0004); a root descriptor above it is refused,
-/// never masked.
-const V_SHARP_ADDRESS_LIMIT: u64 = 1 << 48;
+/// The V# base is canonical 48-bit (RFC 0004); a root descriptor outside it is
+/// refused, never masked.
 
 /// The type of one push-block member (RFC 0008 section 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,10 +153,9 @@ pub(crate) fn heap_pair(
     for (id, class, address, bytes) in described {
         // A heap is at most `MAX_HEAP_SLOTS` (2^22) slots of 32 bytes (RFC
         // 0013 section 17.1), so the size fits a `u32`; the address and the
-        // whole heap must fit a V#'s 48 bits.
-        let end = address.checked_add(bytes);
-        match (u32::try_from(bytes), end) {
-            (Ok(size), Some(end)) if end <= V_SHARP_ADDRESS_LIMIT => {
+        // whole heap must fit within one canonical 48-bit half.
+        match u32::try_from(bytes) {
+            Ok(size) if super::heaps::is_canonical_48bit_range(address, bytes) => {
                 let heap = Some(HeapRef { id, address, size });
                 match class {
                     HeapClass::Resource => pair.resource = heap,
@@ -1040,7 +1038,7 @@ impl RootState {
                 let words = self.heaps.of(*class).map_or([0; 4], |heap| {
                     [
                         heap.address as u32,
-                        (heap.address >> 32) as u32,
+                        (heap.address >> 32) as u32 & 0xFFFF,
                         heap.size,
                         0,
                     ]
@@ -1126,7 +1124,7 @@ impl RootState {
         if descriptor.address % 4 != 0 {
             return Err(GpuError::InvalidArgument("root descriptor alignment"));
         }
-        if descriptor.address >= V_SHARP_ADDRESS_LIMIT {
+        if !super::heaps::is_canonical_48bit_range(descriptor.address, descriptor.size) {
             return Err(GpuError::Unsupported("buffer address above 48 bits"));
         }
         let size = u32::try_from(descriptor.size)
@@ -1134,7 +1132,7 @@ impl RootState {
         let words = [
             descriptor.address as u32,
             // Bits 47:32, stride 0.
-            (descriptor.address >> 32) as u32,
+            (descriptor.address >> 32) as u32 & 0xFFFF,
             size,
             0,
         ];

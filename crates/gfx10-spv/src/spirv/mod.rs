@@ -118,7 +118,7 @@ use alu_spec::{
     alu_spec,
 };
 use memory_helpers::{
-    GlobalOp, LdsKind, MubufOp, ScratchOp, VSHARP_ADDRESS_LIMIT, buffer_load_dwords,
+    GlobalOp, LdsKind, MubufOp, ScratchOp, VSHARP_HALF_LIMIT, buffer_load_dwords,
     is_ds_wave_shuffle, is_lds, lds_access, parse_global, parse_scratch, s_buffer_dword_offset,
 };
 use std::collections::HashMap;
@@ -1913,6 +1913,8 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                     {
                         if name.starts_with("s_buffer_load") {
                             push_soffset_literal(soffset, &mut u32s);
+                        } else {
+                            u32s.push(16);
                         }
                         let aligned = *offset & !3;
                         if aligned != 0 {
@@ -1927,9 +1929,9 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                         }
                         if buffer_load_dwords(name) != 0 {
                             // The V# address mask, the stride's shift and
-                            // 14-bit mask, and the 48-bit address limit.
+                            // 14-bit mask, sign-extend shift, and canonical half limit.
                             u32s.extend([0xFFFF, 16, 0x3FFF]);
-                            u64s.push(VSHARP_ADDRESS_LIMIT);
+                            u64s.extend([16, VSHARP_HALF_LIMIT]);
                         }
                     }
                 }
@@ -2035,13 +2037,15 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                         u32s.extend([0, 2, 3, 4, 16, 28, 0xFFFF, 0x3FFF, 0xFFFF_FFFC]);
                         u64s.extend([
                             0,
+                            1,
                             3,
                             4,
+                            16,
                             u64::from(*offset),
                             u64::from(*offset & !3),
                             u64::from(access),
                             0xFFFF_FFFF_FFFF_FFFC,
-                            VSHARP_ADDRESS_LIMIT,
+                            VSHARP_HALF_LIMIT,
                         ]);
                         match op {
                             MubufOp::LoadSubword(_)

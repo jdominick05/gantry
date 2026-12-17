@@ -70,9 +70,29 @@ pub(crate) const MAX_HEAP_SLOTS: u32 = 1 << 22;
 // bound and the stride must keep it within `u32`, with the 32-bit byte offset
 // a console program computes (`index << 5`) as exact as the heap.
 const _: () = assert!(MAX_HEAP_SLOTS as u64 * VIEW_STRIDE as u64 <= u32::MAX as u64);
-/// A V#'s base is 48 bits (RFC 0004); a view above it is refused, never
+/// A V#'s base is canonical 48-bit (RFC 0004): either low half
+/// (`0x0000_0000_0000_0000..=0x0000_7FFF_FFFF_FFFF`) or sign-extended high half
+/// (`0xFFFF_8000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF`). A view in the VA hole,
+/// above 48 bits, or spanning out of its canonical half is refused, never
 /// masked.
-const V_SHARP_ADDRESS_LIMIT: u64 = 1 << 48;
+pub(crate) const fn is_canonical_48bit(address: u64) -> bool {
+    ((address as i64) << 16 >> 16) as u64 == address
+}
+
+/// Returns `true` when `[address, address + size)` lies entirely within one
+/// canonical 48-bit half without crossing the VA hole or overflowing `u64::MAX`.
+pub(crate) const fn is_canonical_48bit_range(address: u64, size: u64) -> bool {
+    if !is_canonical_48bit(address) {
+        return false;
+    }
+    if size == 0 {
+        return true;
+    }
+    let Some(last) = address.checked_add(size - 1) else {
+        return false;
+    };
+    is_canonical_48bit(last) && ((address ^ last) >> 47 == 0)
+}
 /// A T#'s extent fields hold `n - 1` in 14 bits (RFC 0005 section 4.4).
 pub(crate) const T_SHARP_MAX_EXTENT: u32 = 1 << 14;
 
@@ -229,7 +249,7 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
             names: Names::Buffer,
         });
     }
-    if view.address >= V_SHARP_ADDRESS_LIMIT {
+    if !is_canonical_48bit_range(view.address, view.size) {
         return Err(GpuError::Unsupported("buffer address above 48 bits"));
     }
     if view.stride > 0x3FFF {
@@ -245,7 +265,7 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
         words: [
             view.address as u32,
             // Bits 47:32, and the 14-bit stride in bits 29:16.
-            ((view.address >> 32) as u32) | (view.stride << 16),
+            ((view.address >> 32) as u32 & 0xFFFF) | (view.stride << 16),
             records,
             0,
             0,

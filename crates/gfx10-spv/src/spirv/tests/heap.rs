@@ -1194,3 +1194,43 @@ fn a_zero_record_from_a_heap_feeds_image_load_and_image_sample() {
     assert!(texture.uses_images && texture.uses_samplers);
     assert!(!texture.uses_storage_images);
 }
+
+#[test]
+fn heap_high_half_canonical_address_reads_and_bounds() {
+    const HIGH_HEAP: u64 = 0xFFFF_8000_0001_0000;
+    let program = build(&load_words(Form::LoHi, 2, 4, 16, false), false);
+    let module = emit_compute_root(
+        &program,
+        &no_io(),
+        &heap_root(),
+        &heap_bindings(Form::LoHi),
+        [1, 1, 1],
+        0,
+    )
+    .expect("emit high-half heap");
+
+    let memory: HashMap<u64, u32> = (0..16u64)
+        .map(|d| (HIGH_HEAP + 4 * d, 0xB000 + d as u32))
+        .collect();
+    let mut env = root_interp::Env {
+        push: vec![
+            HIGH_HEAP as u32,
+            (HIGH_HEAP >> 32) as u32 & 0xFFFF,
+            64,
+            0,
+            0,
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+        ],
+        memory,
+        ..Default::default()
+    };
+    root_interp::run(&module.words, &mut env);
+    let got: Vec<u32> = (0..4u64).map(|i| env.memory[&(OUT + 4 * i)]).collect();
+    assert_eq!(got, [0xB004, 0xB005, 0xB006, 0xB007]);
+    assert!(env
+        .loads
+        .iter()
+        .all(|addr| *addr >= HIGH_HEAP && *addr < HIGH_HEAP + 64));
+}

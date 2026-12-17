@@ -450,11 +450,19 @@ fn set_descriptor_heaps_rows_run_in_order() {
 
 #[test]
 fn a_heap_must_fit_a_v_sharp_address_and_size() {
-    // RFC 0013 section 8.5: the heap's end must be within 48 bits.
+    // RFC 0013 section 8.5: the heap's end must stay within one canonical
+    // 48-bit half.
+    let low_limit = 1u64 << 47;
+    let high_base = 0xFFFF_8000_0000_0000;
     let limit = 1u64 << 48;
     let name = GpuError::Unsupported("buffer address above 48 bits");
-    assert!(pair_of(&[heap(0, SRV, limit - 320, 320)]).is_ok());
-    assert_eq!(pair_of(&[heap(0, SRV, limit - 319, 320)]), Err(name));
+    assert!(pair_of(&[heap(0, SRV, low_limit - 320, 320)]).is_ok());
+    assert_eq!(pair_of(&[heap(0, SRV, low_limit - 319, 320)]), Err(name));
+    assert_eq!(pair_of(&[heap(0, SRV, low_limit, 16)]), Err(name));
+    assert!(pair_of(&[heap(0, SRV, high_base, 320)]).is_ok());
+    assert!(pair_of(&[heap(0, SRV, u64::MAX - 319, 320)]).is_ok());
+    assert_eq!(pair_of(&[heap(0, SRV, u64::MAX - 318, 320)]), Err(name));
+    assert_eq!(pair_of(&[heap(0, SRV, limit - 320, 320)]), Err(name));
     assert_eq!(pair_of(&[heap(0, SRV, limit, 16)]), Err(name));
     assert_eq!(pair_of(&[heap(0, SRV, u64::MAX, 32)]), Err(name));
     // The size is at most `u32::MAX` bytes.
@@ -1379,13 +1387,28 @@ fn a_root_descriptor_writes_a_v_sharp_with_its_size() {
         assert_eq!(root.descriptor(descriptor), expected, "{descriptor:?}");
     }
     assert_eq!(root.shadow, before);
-    // The last address and size the fields hold.
-    let top = (1 << 48) - 4;
+    // The last address and size the fields hold in both canonical halves,
+    // keeping bits 31:16 of word 1 clear even when bits 63:48 are 0xFFFF.
+    let low_top = (1 << 47) - 4;
+    assert_eq!(root.descriptor(root_descriptor(1, low_top, 4)), Ok(4..8));
+    assert_eq!(&root.shadow[4..8], &[0xffff_fffc, 0x7fff, 4, 0]);
     assert_eq!(
-        root.descriptor(root_descriptor(1, top, u64::from(u32::MAX))),
+        root.descriptor(root_descriptor(1, low_top, 8)),
+        unsupported("buffer address above 48 bits")
+    );
+    let high_base = 0xFFFF_8000_0000_0000;
+    assert_eq!(
+        root.descriptor(root_descriptor(1, high_base, u64::from(u32::MAX))),
         Ok(4..8)
     );
-    assert_eq!(&root.shadow[4..8], &[0xffff_fffc, 0xffff, u32::MAX, 0]);
+    assert_eq!(&root.shadow[4..8], &[0, 0x8000, u32::MAX, 0]);
+    let high_top = 0xFFFF_FFFF_FFFF_FFFC;
+    assert_eq!(root.descriptor(root_descriptor(1, high_top, 4)), Ok(4..8));
+    assert_eq!(&root.shadow[4..8], &[0xffff_fffc, 0xffff, 4, 0]);
+    assert_eq!(
+        root.descriptor(root_descriptor(1, high_top, 8)),
+        unsupported("buffer address above 48 bits")
+    );
 }
 
 #[test]

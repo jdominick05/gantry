@@ -99,6 +99,23 @@ pub struct BufferView {
     pub format: Option<Format>,
 }
 
+const fn is_canonical_48bit(address: u64) -> bool {
+    ((address as i64) << 16 >> 16) as u64 == address
+}
+
+const fn is_canonical_48bit_range(address: u64, size: u64) -> bool {
+    if !is_canonical_48bit(address) {
+        return false;
+    }
+    if size == 0 {
+        return true;
+    }
+    let Some(last) = address.checked_add(size - 1) else {
+        return false;
+    };
+    is_canonical_48bit(last) && ((address ^ last) >> 47 == 0)
+}
+
 impl BufferView {
     /// A raw view of `size` bytes at `address`.
     pub const fn raw(address: u64, size: u64) -> Self {
@@ -142,7 +159,7 @@ impl BufferView {
         if self.size / u64::from(texel) > u64::from(u32::MAX) {
             return Err(GpuError::Unsupported("buffer view size"));
         }
-        if self.address >= (1u64 << 48) {
+        if !is_canonical_48bit_range(self.address, self.size) {
             return Err(GpuError::Unsupported("buffer address above 48 bits"));
         }
         Ok(())
@@ -707,8 +724,29 @@ mod tests {
                 Ok(())
             );
             assert_eq!(
-                view((1u64 << 48) - 16, 16, Format::R32G32B32A32Float).check_typed(kind),
+                view((1u64 << 47) - 16, 16, Format::R32G32B32A32Float).check_typed(kind),
                 Ok(())
+            );
+            assert_eq!(
+                view(0xFFFF_8000_0000_0000, 16, Format::R32G32B32A32Float).check_typed(kind),
+                Ok(())
+            );
+            assert_eq!(
+                view(0xFFFF_FFFF_FFFF_FFF0, 16, Format::R32G32B32A32Float).check_typed(kind),
+                Ok(())
+            );
+        }
+        // VA-hole and out-of-half ranges are rejected as above 48 bits.
+        for bad in [
+            view(1u64 << 47, 16, Format::R32G32B32A32Float),
+            view((1u64 << 47) - 16, 32, Format::R32G32B32A32Float),
+            view((1u64 << 48) - 16, 16, Format::R32G32B32A32Float),
+            view(0xFFFF_7FFF_FFFF_FFF0, 16, Format::R32G32B32A32Float),
+            view(0xFFFF_FFFF_FFFF_FFF0, 32, Format::R32G32B32A32Float),
+        ] {
+            assert_eq!(
+                bad.check_typed(DescriptorKind::ShaderResourceView),
+                Err(GpuError::Unsupported("buffer address above 48 bits"))
             );
         }
         // Row 5 beats row 6, 7, 8, 9.

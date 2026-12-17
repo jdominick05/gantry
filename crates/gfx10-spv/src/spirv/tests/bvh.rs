@@ -566,6 +566,19 @@ fn exec_fn(
                 };
                 regs.insert(a[1], Val::Bits(v, w));
             }
+            195 => {
+                let w = match types[&a[0]] {
+                    Type::Int(w) => w,
+                    _ => 32,
+                };
+                let s = regs[&a[3]].u32().min(w - 1);
+                let v = if w == 64 {
+                    ((regs[&a[2]].u64() as i64) >> s) as u64
+                } else {
+                    ((regs[&a[2]].u32() as i32) >> s) as u32 as u64
+                };
+                regs.insert(a[1], Val::Bits(v, w));
+            }
             196 => {
                 let w = match types[&a[0]] {
                     Type::Int(w) => w,
