@@ -130,7 +130,10 @@ small capability snapshot copied from `Features` / `SubgroupCaps`: `subgroup_siz
 `compute_full_subgroups`, `min_subgroup_size`, `max_subgroup_size`,
 `max_compute_workgroup_subgroups`, `required_subgroup_size_stages`,
 `default_subgroup_size` (`Features::subgroup_size`), `supported_stages`,
-`supported_operations`, `subgroup_broadcast_dynamic_id`.
+`supported_operations`, `subgroup_broadcast_dynamic_id`. Workgroup constraints are enforced
+only when `local_size` is `Some`; `Context` passes `None` (it has no module `LocalSize`) and
+`Features::subgroup_size_plan` uses `local_size.is_some()`, while `VkHost` and the mesh checks
+always pass `Some` and enforce them.
 
 Algorithm (order preserves existing explicit behavior):
 
@@ -138,10 +141,12 @@ Algorithm (order preserves existing explicit behavior):
 2. If `subgroup_size_control && required_subgroup_size_stages.contains(stage)`:
    - If `requested < min_subgroup_size || requested > max_subgroup_size` ->
      `UnsupportedWidth`.
-   - Check stage/ops as today (`supported_stages` contains stage; required operations subset;
-     `subgroupBroadcastDynamicId` if required) -> `MissingStage` / `MissingOperations`.
+   - Check ops and, when the module requires any subgroup operation or dynamic broadcast
+     (empty scanned module ops on `VkHost` keep the prior no-op exception), stage support:
+     `supported_stages` contains stage; required operations subset;
+     `subgroupBroadcastDynamicId` if required -> `MissingStage` / `MissingOperations`.
    - If `require_full_subgroups` and `!compute_full_subgroups` -> `MissingFullSubgroups`.
-   - Workgroup checks exactly as today:
+   - Workgroup checks when `local_size` is `Some`, exactly as today:
      - compute: `local_size` must resolve and `threads <= width * max_compute_workgroup_subgroups`
        (`VUID-...-pNext-02756`);
      - mesh: `local[x] % width == 0` (`02757`) and group bound (`02756`);
@@ -151,15 +156,16 @@ Algorithm (order preserves existing explicit behavior):
    - If `requested != default_subgroup_size` (including `default_subgroup_size == 0`) ->
      refuse: `MissingStageControl` if `subgroup_size_control` is enabled (stage absent), else
      `MissingSizeControl`.
-   - If `!supported_stages.contains(stage)` -> `MissingStage`.
+   - If `!supported_stages.contains(stage)` -> `MissingStage` (fallback always requires the
+     stage for subgroup operations, even for a module with no declared operations).
    - If required operations are not contained in `supported_operations`, or required
      `subgroupBroadcastDynamicId` is disabled -> `MissingOperations`.
    - If `require_full_subgroups`:
      - `!compute_full_subgroups` -> `MissingFullSubgroups`;
-     - `local_size` must resolve and `local[0] % requested == 0` (`02759`; the stage's
-       `REQUIRE_FULL_SUBGROUPS` flag stays set because a width is still requested). The
-       explicit-only `02756` product bound is not a VUID without the struct; keep it only if
-       desired as a conservative bound (it is not required for spec validity).
+     - when `local_size` is `Some`, it must resolve and `local[0] % requested == 0` (`02759`;
+       the stage's `REQUIRE_FULL_SUBGROUPS` flag stays set because a width is still requested).
+       The explicit-only `02756` product bound is not a VUID without the struct; keep it only
+       if desired as a conservative bound (it is not required for spec validity).
    - Return `SubgroupSizePlan { width: requested, mode: DefaultWidthFallback }`.
 
 `SubgroupCaps` gains `subgroup_size: u32` (from `context.features.subgroup_size`; existing
@@ -270,8 +276,10 @@ only if PR #17's diagnostics format allows it (optional; do not disturb its requ
   `graphics_subgroup_size_is_validated_and_optional`: `MockHost` unchanged; on `VkHost`
   MoltenVK, compute `with_subgroup_size(32)` and graphics fragment size 32 (if test shaders
   are valid and stage/ops supported) may now succeed via fallback where previously refused;
-  the conformance contract allows either success or named `Unsupported`, so it stays valid,
-  but hardware validation should confirm no unexpected contract mismatch.
+  the conformance contract allows either success or named `Unsupported`, so it stays valid.
+  The graphics test's `stage_supports` gate uses the shared
+  `Features::subgroup_size_plan` predicate so its live/refused expectations match the host
+  on default-width fallback devices.
 
 ## 8. Needed unit tests (device-free)
 
@@ -286,7 +294,9 @@ only if PR #17's diagnostics format allows it (optional; do not disturb its requ
    `supportedStages` (e.g., vertex on MoltenVK), `MissingOperations` when BALLOT/SHUFFLE/
    ARITHMETIC or `subgroupBroadcastDynamicId` missing, `MissingFullSubgroups` for mesh when
    `compute_full_subgroups=false`, `WorkgroupSize` for mesh X not a multiple of default width
-   (and explicit compute product bound / missing local size).
+   (and explicit compute product bound / missing local size on the `VkHost` path; `Context`
+   and `Features::subgroup_size_plan(..., None)` skip workgroup constraints when no module
+   `LocalSize` is supplied).
 4. **Default mismatch:** width != default with no stage size control -> named
    `MissingStageControl`/`MissingSizeControl` (not accepted); default 0 never falls back.
 5. **Mesh flag semantics:** fallback plan still requests `REQUIRE_FULL_SUBGROUPS`; explicit
@@ -333,7 +343,11 @@ only if PR #17's diagnostics format allows it (optional; do not disturb its requ
 - Devices that advertise explicit stage size control (`subgroupSizeControl=true` and the
   stage in `requiredSubgroupSizeStages`, including the measured RDNA3 Windows/Linux devices
   and lavapipe compute) keep the exact current explicit branch: same checks, same VUIDs, same
-  `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` chain, same error names.
+  `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` chain, same error names. Stage/ops
+  support gates apply only when the shader/user requirement actually needs subgroup
+  operations (`Context` always requires `BASIC`; `VkHost` passes the scanned module's exact
+  operations, which may be empty for a pinned module that performs no subgroup operations),
+  matching `Module::check`'s prior behavior.
 - All lane-local pipelines (`required_subgroup_size == None`) are untouched; no new Vulkan
   calls, extensions, features, or device-selection requirements are added.
 - The only behavior change on any platform is for a request that current `main` already

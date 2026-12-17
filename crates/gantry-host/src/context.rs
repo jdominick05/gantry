@@ -901,7 +901,10 @@ pub(crate) struct SubgroupSizeOps {
 
 impl SubgroupOps {
     /// The capability requirement this operation set asks of the device.
-    /// `BASIC` is always required, matching the compute wave-state contract.
+    /// `BASIC` is always required, matching `Context`'s compute wave-state
+    /// contract. `VkHost` instead passes the exact flags its SPIR-V scan
+    /// found, which may be empty when a pinned module performs no subgroup
+    /// operations.
     pub(crate) fn requirements(self) -> SubgroupSizeOps {
         let mut operations = vk::SubgroupFeatureFlags::BASIC;
         if self.ballot {
@@ -944,8 +947,10 @@ impl Features {
     /// 3. Otherwise a specific [`SubgroupSizeRefusal`] names the missing
     ///    capability or constraint.
     ///
-    /// Workgroup constraints are checked when `local_size` is `Some` (compute
-    /// and mesh need a resolved `LocalSize`).
+    /// Workgroup constraints are checked only when `local_size` is `Some`;
+    /// `None` skips them, matching [`Context::compute_subgroup_size_plan_ops`]
+    /// (which has no module `LocalSize`). `VkHost` and the mesh checks always
+    /// enforce them with a resolved `LocalSize`.
     ///
     /// **Spec caveat:** Gantry emits SPIR-V 1.6, so a stage created without
     /// the required-size structure still permits varying subgroup sizes in
@@ -970,16 +975,17 @@ impl Features {
             operations.requirements(),
             require_full_subgroups,
             local_size,
-            true,
+            local_size.is_some(),
         )
     }
 }
 
 /// The shared pure subgroup-size decision.
 ///
-/// `check_workgroup` is false only for [`Context`]'s compute-side capability
-/// check, which has no module `LocalSize`; `VkHost` and the mesh checks always
-/// enforce the workgroup constraints.
+/// `check_workgroup` is false only when the caller has no module `LocalSize`
+/// ([`Context`]'s compute-side capability check and
+/// [`Features::subgroup_size_plan`] with `local_size: None`); `VkHost` and the
+/// mesh checks always enforce the workgroup constraints.
 pub(crate) fn plan_subgroup_size(
     caps: &SubgroupSizeCapabilities,
     requested: u32,
@@ -994,13 +1000,17 @@ pub(crate) fn plan_subgroup_size(
     }
     let operations_supported = caps.supported_operations.contains(ops.operations)
         && (!ops.broadcast_dynamic_id || caps.subgroup_broadcast_dynamic_id);
+    let ops_used = !ops.operations.is_empty() || ops.broadcast_dynamic_id;
     let explicit_stage_control =
         caps.subgroup_size_control && caps.required_subgroup_size_stages.contains(stage);
     if explicit_stage_control {
         if requested < caps.min_subgroup_size || requested > caps.max_subgroup_size {
             return Err(SubgroupSizeRefusal::UnsupportedWidth);
         }
-        if !caps.supported_stages.contains(stage) {
+        // Preserve VkHost's existing explicit behavior: a module that
+        // declares no subgroup operations does not gain a subgroup-stage gate
+        // (Module::check only gates stage/ops when the module uses them).
+        if ops_used && !caps.supported_stages.contains(stage) {
             return Err(SubgroupSizeRefusal::MissingStage);
         }
         if !operations_supported {
@@ -1970,21 +1980,21 @@ impl Context {
         size: u32,
         operations: SubgroupOps,
     ) -> Result<SubgroupSizePlan> {
-        let plan = plan_subgroup_size(
-            &SubgroupSizeCapabilities::from_features(&self.features),
-            size,
-            vk::ShaderStageFlags::COMPUTE,
-            operations.requirements(),
-            false,
-            None,
-            false,
-        )
-        .map_err(|refusal| {
-            anyhow!(
-                "{}",
-                subgroup_size_error_message(&self.name, &self.features, size, refusal, operations)
-            )
-        })?;
+        let plan = self
+            .features
+            .subgroup_size_plan(size, vk::ShaderStageFlags::COMPUTE, operations, false, None)
+            .map_err(|refusal| {
+                anyhow!(
+                    "{}",
+                    subgroup_size_error_message(
+                        &self.name,
+                        &self.features,
+                        size,
+                        refusal,
+                        operations
+                    )
+                )
+            })?;
         Ok(plan)
     }
 
@@ -2603,6 +2613,8 @@ mod tests {
             ),
             Err(SubgroupSizeRefusal::MissingFullSubgroups)
         );
+        // With local_size None (the Context path) workgroup constraints are
+        // skipped; with a local size the explicit product bound applies.
         assert_eq!(
             f.subgroup_size_plan(
                 64,
@@ -2611,7 +2623,10 @@ mod tests {
                 false,
                 None
             ),
-            Err(SubgroupSizeRefusal::WorkgroupSize)
+            Ok(SubgroupSizePlan {
+                width: 64,
+                mode: SubgroupSizeMode::Explicit
+            })
         );
         let one_subgroup = Features {
             max_compute_workgroup_subgroups: 1,
@@ -2634,6 +2649,131 @@ mod tests {
                 SubgroupOps::WAVE,
                 true,
                 Some([48, 1, 1])
+            ),
+            Err(SubgroupSizeRefusal::WorkgroupSize)
+        );
+    }
+
+    #[test]
+    fn explicit_no_ops_module_keeps_old_stage_gate_and_none_local_size_skips_workgroup() {
+        let f = explicit_features();
+        let caps = SubgroupSizeCapabilities::from_features(&f);
+        let basic = SubgroupOps::default().requirements();
+        // A pinned module that declares no subgroup operations (VkHost's
+        // scanned module ops are empty) must not gain a new explicit
+        // stage-support gate it did not have before RFC 0024.
+        let empty_ops = SubgroupSizeOps::default();
+        assert_eq!(
+            plan_subgroup_size(
+                &caps,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                empty_ops,
+                false,
+                Some([8, 8, 1]),
+                true
+            ),
+            Ok(SubgroupSizePlan {
+                width: 64,
+                mode: SubgroupSizeMode::Explicit
+            })
+        );
+        // Context's SubgroupOps requirement always includes BASIC, so it still
+        // requires the stage to support subgroup operations.
+        assert_eq!(
+            plan_subgroup_size(
+                &caps,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                basic,
+                false,
+                Some([8, 8, 1]),
+                true
+            ),
+            Ok(SubgroupSizePlan {
+                width: 64,
+                mode: SubgroupSizeMode::Explicit
+            })
+        );
+        let no_stage_caps = Features {
+            subgroup_supported_stages: vk::ShaderStageFlags::empty(),
+            ..f
+        };
+        let no_stage = SubgroupSizeCapabilities::from_features(&no_stage_caps);
+        assert_eq!(
+            plan_subgroup_size(
+                &no_stage,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                empty_ops,
+                false,
+                Some([8, 8, 1]),
+                true
+            )
+            .unwrap()
+            .mode,
+            SubgroupSizeMode::Explicit
+        );
+        assert_eq!(
+            plan_subgroup_size(
+                &no_stage,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                basic,
+                false,
+                Some([8, 8, 1]),
+                true
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+        // The fallback still requires the stage to support subgroup
+        // operations, even for a module with no declared operations.
+        let fallback_caps = Features {
+            required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            subgroup_size: 32,
+            subgroup_supported_stages: vk::ShaderStageFlags::empty(),
+            ..f
+        };
+        let fallback = SubgroupSizeCapabilities::from_features(&fallback_caps);
+        assert_eq!(
+            plan_subgroup_size(
+                &fallback,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+                empty_ops,
+                false,
+                Some([8, 8, 1]),
+                true
+            ),
+            Err(SubgroupSizeRefusal::MissingStage)
+        );
+        // Features::subgroup_size_plan with local_size None matches Context's
+        // workgroup-less capability check (no WorkgroupSize refusal).
+        assert_eq!(
+            f.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                None
+            ),
+            Ok(SubgroupSizePlan {
+                width: 64,
+                mode: SubgroupSizeMode::Explicit
+            })
+        );
+        // With a local size, the explicit compute product bound is enforced.
+        let one_subgroup = Features {
+            max_compute_workgroup_subgroups: 1,
+            ..f
+        };
+        assert_eq!(
+            one_subgroup.subgroup_size_plan(
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+                SubgroupOps::WAVE,
+                false,
+                Some([8, 8, 2])
             ),
             Err(SubgroupSizeRefusal::WorkgroupSize)
         );
@@ -2890,6 +3030,8 @@ mod tests {
             ),
             Err(SubgroupSizeRefusal::WorkgroupSize)
         );
+        // local_size None skips workgroup constraints, matching Context's
+        // workgroup-less capability check.
         assert_eq!(
             mesh.subgroup_size_plan(
                 32,
@@ -2898,7 +3040,10 @@ mod tests {
                 true,
                 None
             ),
-            Err(SubgroupSizeRefusal::WorkgroupSize)
+            Ok(SubgroupSizePlan {
+                width: 32,
+                mode: SubgroupSizeMode::DefaultWidthFallback
+            })
         );
         let no_full = Features {
             compute_full_subgroups: false,

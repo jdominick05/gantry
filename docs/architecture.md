@@ -411,7 +411,11 @@ shared with `VkHost` (`vkhost/shaders.rs`, `vkhost/mesh.rs`):
   keeps it in fallback while dropping only the explicit `02756` product bound.
   Any other width (16 or 64 on a 32-wide default device, for example), default
   `0`, missing stage/ops or a workgroup violation is a named refusal
-  (`SubgroupSizeRefusal`).
+  (`SubgroupSizeRefusal`). Workgroup constraints are enforced when a module
+  `LocalSize` is supplied; `Context`'s compute capability check has none, while
+  `VkHost` and the mesh checks always enforce them. Explicit requests whose
+  module declares no subgroup operations keep their prior behavior and do not
+  gain a subgroup-stage gate.
 
 Why exact-width only: a wave-state module's EXEC and ballot model needs the
 console wave width; accepting a different width could split or merge the wave.

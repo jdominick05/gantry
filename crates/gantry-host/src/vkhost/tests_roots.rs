@@ -2355,10 +2355,13 @@ fn compute_and_graphics_fallback_plans_accept_only_the_default_width() {
         check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, 32, basic, &caps),
         fallback(32)
     );
-    assert_eq!(
-        check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, 64, basic, &caps),
-        unsupported("subgroup size")
-    );
+    for bad in [8u32, 16, 64] {
+        assert_eq!(
+            check_graphics_subgroup_size(vk::ShaderStageFlags::FRAGMENT, bad, basic, &caps),
+            unsupported("subgroup size"),
+            "{bad}"
+        );
+    }
     let no_dynamic = SubgroupCaps {
         subgroup_broadcast_dynamic_id: false,
         ..caps
@@ -2424,6 +2427,54 @@ fn compute_and_graphics_fallback_plans_accept_only_the_default_width() {
     assert_eq!(
         check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &explicit_caps),
         explicit(32)
+    );
+    // Explicit no-op module: empty scanned module ops do not gain a new
+    // stage-support gate, matching pre-RFC-0024 VkHost acceptance; the same
+    // module requesting BASIC ops still requires stage support.
+    let explicit_no_stage = SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::empty(),
+        required_subgroup_size_stages: vk::ShaderStageFlags::COMPUTE
+            | vk::ShaderStageFlags::VERTEX
+            | vk::ShaderStageFlags::FRAGMENT,
+        ..caps
+    };
+    let no_ops = SubgroupSizeOps::default();
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), no_ops, &explicit_no_stage),
+        explicit(32)
+    );
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), wave, &explicit_no_stage),
+        unsupported("subgroup size")
+    );
+    for stage in [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT] {
+        assert_eq!(
+            check_graphics_subgroup_size(stage, 32, no_ops, &explicit_no_stage),
+            explicit(32)
+        );
+        assert_eq!(
+            check_graphics_subgroup_size(stage, 32, basic, &explicit_no_stage),
+            unsupported("subgroup size")
+        );
+    }
+    // Fallback still requires the stage even when the module has no ops.
+    let fallback_no_stage = SubgroupCaps {
+        supported_stages: vk::ShaderStageFlags::empty(),
+        required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+        ..caps
+    };
+    assert_eq!(
+        check_compute_subgroup_size(32, Some([8, 8, 1]), no_ops, &fallback_no_stage),
+        unsupported("subgroup size")
+    );
+    assert_eq!(
+        check_graphics_subgroup_size(
+            vk::ShaderStageFlags::FRAGMENT,
+            32,
+            no_ops,
+            &fallback_no_stage
+        ),
+        unsupported("subgroup size")
     );
 }
 

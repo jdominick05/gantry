@@ -52,7 +52,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use gantry_host::context::{validation_errors, Context};
+use gantry_host::context::{validation_errors, Context, SubgroupOps};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::conformance::{
     conformance_case_with_fixtures, conformance_with_fixtures, FixtureShader, Fixtures,
@@ -1514,8 +1514,14 @@ fn graphics_subgroup_size_on_vkhost_and_mock() {
         Err(GpuError::Unsupported("subgroup size"))
     );
 
+    // RFC 0024's shared predicate, not the explicit-only gate: both shaders
+    // that read SubgroupSize declare GroupNonUniform (BASIC). On a fallback
+    // device (for example MoltenVK: requiredSubgroupSizeStages empty, default
+    // width 32), a supported stage accepts width 32 and refuses other widths.
     let stage_supports = |stage: vk::ShaderStageFlags, width: u32| {
-        control && req_stages.contains(stage) && width >= min_size && width <= max_size
+        features
+            .subgroup_size_plan(width, stage, SubgroupOps::default(), false, None)
+            .is_ok()
     };
     let mut widths = vec![8u32, 32u32, 64u32];
     if min_size > 0 && !widths.contains(&min_size) {
