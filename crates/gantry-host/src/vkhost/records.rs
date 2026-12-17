@@ -40,7 +40,7 @@ use super::heaps::{
     texture_record_shaped_formatted, Heap, Names, Record,
 };
 use super::pipelines::{push, TextureSet};
-use super::roots::{check_slot_sampler, heap_pair, SetSlot};
+use super::roots::{check_sampler_for_device, heap_pair, SetSlot};
 use super::scrub::HeapMemory;
 use super::textures::{check_image_slot, check_storage_image_slot};
 use super::{allocation_error, lock_list_live, write_set, VkHost};
@@ -305,13 +305,17 @@ impl VkHost {
                         Descriptor::Sampler(desc) => SamplerDescEx::from_legacy(desc),
                         _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
                     };
-                    check_slot_sampler(
+                    check_sampler_for_device(
                         &desc,
                         self.max_lod_bias,
                         self.max_sampler_anisotropy,
                         self.features.sampler_mirror_once,
                         self.features.sampler_reduction,
                         self.features.sampler_custom_border_colors,
+                        self.context
+                            .features
+                            .portability_subset
+                            .allows_mutable_comparison_samplers(),
                     )?;
                     Planned::Sampler(desc)
                 }
@@ -481,6 +485,11 @@ impl VkHost {
 
     pub(super) fn r64_storage_atomic_supported(&self) -> bool {
         self.context.features.shader_image_int64_atomics
+            && self
+                .context
+                .features
+                .portability_subset
+                .allows_image_view_format_reinterpretation()
             && self
                 .format_features(vk::Format::R64_UINT)
                 .contains(vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC)

@@ -9,6 +9,9 @@
 //! a frame slot; [`vkhost`] serves the neutral `HostGpu` trait over the
 //! context and the allocator.
 
+pub mod diagnostics;
+pub mod platform;
+
 pub mod barriers;
 pub mod command;
 pub mod context;
