@@ -49,7 +49,7 @@ use anyhow::Result;
 use ash::vk;
 use gantry_host::context::{ConservativeRasterLimits, MeshLimits, PortabilitySubset};
 use gantry_host::descriptors::DescriptorSizes;
-use gantry_host::diagnostics::{Capability, RequiredCapabilities};
+use gantry_host::diagnostics::{sampler_lod_bias_capability, Capability, RequiredCapabilities};
 use gantry_host::platform;
 use gantry_host::texture::{fit_counts, BindingOffsets, SlotCounts};
 use gantry_host::vkhost::a8_support;
@@ -316,6 +316,12 @@ fn main() -> Result<()> {
         // (#12) Detailed per-capability diagnostics: one stable line per
         // capability so a hardware validation failure names the exact bit.
         let boolean = |value: vk::Bool32| value == vk::TRUE;
+        let mut portability_subset =
+            PortabilitySubset::from_vulkan(portability_subset_extension, &cap_portability);
+        if portability_subset_extension {
+            portability_subset.min_vertex_input_binding_stride_alignment =
+                portability_properties.min_vertex_input_binding_stride_alignment;
+        }
         let required = RequiredCapabilities::from_vulkan(props.api_version, &v12, &v13);
         let mut rows = required.rows();
         rows.push(Capability::optional(
@@ -456,10 +462,10 @@ fn main() -> Result<()> {
             "borderColorSwizzleFromImage",
             boolean(cap_swizzle.border_color_swizzle_from_image),
         ));
-        rows.push(
-            Capability::optional("maxSamplerLodBias", limits.max_sampler_lod_bias > 0.0)
-                .detail(format!("{}", limits.max_sampler_lod_bias)),
-        );
+        rows.push(sampler_lod_bias_capability(
+            limits.max_sampler_lod_bias,
+            portability_subset.allows_sampler_mip_lod_bias(),
+        ));
         rows.push(Capability::optional("depthBounds", depth_bounds));
         rows.push(Capability::optional(
             "depthClamp",
@@ -581,12 +587,6 @@ fn main() -> Result<()> {
                 .detail(format!("{} B", limits.max_push_constants_size)),
         );
 
-        let mut portability_subset =
-            PortabilitySubset::from_vulkan(portability_subset_extension, &cap_portability);
-        if portability_subset_extension {
-            portability_subset.min_vertex_input_binding_stride_alignment =
-                portability_properties.min_vertex_input_binding_stride_alignment;
-        }
         rows.extend(portability_subset.capability_rows());
         for row in &rows {
             println!("{}", row.line());

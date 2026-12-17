@@ -240,7 +240,8 @@ pub struct Features {
 pub struct PortabilitySubset {
     /// The device advertised and enabled `VK_KHR_portability_subset`.
     pub extension: bool,
-    /// `constantAlphaColorBlendFactors`: constant colour/alpha blend factors.
+    /// `constantAlphaColorBlendFactors`: `CONSTANT_ALPHA` /
+    /// `ONE_MINUS_CONSTANT_ALPHA` as colour source or destination factors.
     pub constant_alpha_color_blend_factors: bool,
     /// `events`: Vulkan event objects.
     pub events: bool,
@@ -346,7 +347,7 @@ impl PortabilitySubset {
         !self.extension || supported
     }
 
-    /// Constant colour/alpha blend factors are usable.
+    /// Constant-alpha colour blend factors are usable (VUIDs 04454/04455).
     pub fn allows_constant_alpha_color_blend_factors(&self) -> bool {
         self.effective(self.constant_alpha_color_blend_factors)
     }
@@ -365,6 +366,26 @@ impl PortabilitySubset {
     /// Samplers may request a non-zero mipmap LOD bias.
     pub fn allows_sampler_mip_lod_bias(&self) -> bool {
         self.effective(self.sampler_mip_lod_bias)
+    }
+
+    /// Multisampled array images (`sampleCount > 1` and `arrayLayers > 1`).
+    pub fn allows_multisample_array_image(&self) -> bool {
+        self.effective(self.multisample_array_image)
+    }
+
+    /// Samplers may carry comparison state (`compareEnable = VK_TRUE`).
+    pub fn allows_mutable_comparison_samplers(&self) -> bool {
+        self.effective(self.mutable_comparison_samplers)
+    }
+
+    /// The effective `maxSamplerLodBias`: zero where the portability subset
+    /// is enabled and `samplerMipLodBias` is not supported.
+    pub fn effective_max_sampler_lod_bias(&self, max_lod_bias: f32) -> f32 {
+        if self.allows_sampler_mip_lod_bias() {
+            max_lod_bias
+        } else {
+            0.0
+        }
     }
 
     /// Vertex binding stride alignment the device requires (1 when the
@@ -1833,6 +1854,9 @@ mod tests {
         assert!(absent.allows_image_view_format_reinterpretation());
         assert!(absent.allows_image_view_format_swizzle());
         assert!(absent.allows_sampler_mip_lod_bias());
+        assert!(absent.allows_multisample_array_image());
+        assert!(absent.allows_mutable_comparison_samplers());
+        assert_eq!(absent.effective_max_sampler_lod_bias(16.0), 16.0);
         assert_eq!(absent.min_vertex_stride_alignment(), 1);
 
         // Offered: supported bits are recorded and enabled; unsupported bits
@@ -1850,6 +1874,9 @@ mod tests {
         assert!(offered.allows_image_view_format_reinterpretation());
         assert!(offered.allows_image_view_format_swizzle());
         assert!(offered.allows_sampler_mip_lod_bias());
+        assert!(!offered.allows_multisample_array_image());
+        assert!(!offered.allows_mutable_comparison_samplers());
+        assert_eq!(offered.effective_max_sampler_lod_bias(16.0), 16.0);
         let enabled = offered.enable_info();
         assert_eq!(enabled.constant_alpha_color_blend_factors, vk::TRUE);
         assert_eq!(enabled.image_view_format_reinterpretation, vk::TRUE);
@@ -1858,6 +1885,8 @@ mod tests {
         assert_eq!(enabled.events, vk::FALSE);
         assert_eq!(enabled.separate_stencil_mask_ref, vk::FALSE);
         assert_eq!(enabled.triangle_fans, vk::FALSE);
+        assert_eq!(enabled.multisample_array_image, vk::FALSE);
+        assert_eq!(enabled.mutable_comparison_samplers, vk::FALSE);
 
         let mut restricted = offered;
         restricted.constant_alpha_color_blend_factors = false;
@@ -1869,6 +1898,7 @@ mod tests {
         assert!(!restricted.allows_image_view_format_reinterpretation());
         assert!(!restricted.allows_image_view_format_swizzle());
         assert!(!restricted.allows_sampler_mip_lod_bias());
+        assert_eq!(restricted.effective_max_sampler_lod_bias(16.0), 0.0);
         assert_eq!(restricted.min_vertex_stride_alignment(), 4);
         assert_eq!(
             restricted.enable_info().constant_alpha_color_blend_factors,

@@ -150,9 +150,51 @@ impl RequiredCapabilities {
     }
 }
 
+/// The probe's effective `maxSamplerLodBias` capability row: supported only
+/// when the device's raw limit is positive and `VK_KHR_portability_subset`
+/// permits `samplerMipLodBias` (otherwise the effective limit is zero).
+pub fn sampler_lod_bias_capability(
+    raw_limit: f32,
+    allows_sampler_mip_lod_bias: bool,
+) -> Capability {
+    let effective = if allows_sampler_mip_lod_bias {
+        raw_limit
+    } else {
+        0.0
+    };
+    Capability::optional(
+        "maxSamplerLodBias",
+        raw_limit > 0.0 && allows_sampler_mip_lod_bias,
+    )
+    .detail(format!("raw {raw_limit}, effective {effective}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_sampler_lod_bias_row_requires_raw_limit_and_portability_permission() {
+        let allowed = sampler_lod_bias_capability(16.0, true);
+        assert!(allowed.supported);
+        assert_eq!(
+            allowed.line(),
+            "   capability maxSamplerLodBias optional: supported (raw 16, effective 16)"
+        );
+
+        let portability_blocked = sampler_lod_bias_capability(16.0, false);
+        assert!(!portability_blocked.supported);
+        assert_eq!(
+            portability_blocked.line(),
+            "   capability maxSamplerLodBias optional: unsupported (raw 16, effective 0)"
+        );
+
+        let raw_zero = sampler_lod_bias_capability(0.0, true);
+        assert!(!raw_zero.supported);
+        assert!(raw_zero.line().contains("unsupported"));
+        let both_false = sampler_lod_bias_capability(0.0, false);
+        assert!(!both_false.supported);
+    }
 
     #[test]
     fn capability_lines_state_each_status_and_optional_detail() {

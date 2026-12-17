@@ -198,8 +198,8 @@ use queries::{
     check_write_timestamp, Queries,
 };
 use roots::{
-    check_sampler, check_slot_sampler, root_layout, root_layout_ex, BoundPipeline, Pipeline,
-    RetiredRoot, RootLayout, RootState, Roots, SetSlot, Signature,
+    check_sampler_for_device, root_layout, root_layout_ex, BoundPipeline, Pipeline, RetiredRoot,
+    RootLayout, RootState, Roots, SetSlot, Signature,
 };
 use shaders::{
     check_compute, check_compute_subgroup_size, check_graphics_ex, check_graphics_subgroup_size,
@@ -211,9 +211,9 @@ use swapchain::{check_swapchain_view, presentable, Swapchains};
 use textures::{
     a8_path, block_staging_plan, check_buffer_texture_copy, check_format_usage_via_partner,
     check_image_limits, check_image_slot, check_storage_image_slot, check_texture_copy,
-    check_texture_desc, check_view, full_aspect, image_flags, image_format_list, image_query_error,
-    image_usage, image_view_formats, srgb_partner, texture_state, view_usage, view_vk_format,
-    vk_format, TextureTable, FALLBACK_SLOT_SWIZZLE,
+    check_texture_desc_with_portability, check_view, full_aspect, image_flags, image_format_list,
+    image_query_error, image_usage, image_view_formats, srgb_partner, texture_state, view_usage,
+    view_vk_format, vk_format, TextureTable, FALLBACK_SLOT_SWIZZLE,
 };
 pub use textures::{a8_support, A8Hook};
 
@@ -1132,13 +1132,17 @@ impl VkHost {
     /// samplers exhausted")` (P5, section 14.2).
     pub fn acquire_sampler_slot_ex(&self, desc: &SamplerDescEx) -> GpuResult<u32> {
         let set = self.texture_set()?;
-        check_slot_sampler(
+        check_sampler_for_device(
             desc,
             self.max_lod_bias,
             self.max_sampler_anisotropy,
             self.features.sampler_mirror_once,
             self.features.sampler_reduction,
             self.features.sampler_custom_border_colors,
+            self.context
+                .features
+                .portability_subset
+                .allows_mutable_comparison_samplers(),
         )?;
         let completed = self.poll_timeline_completed();
         write_set(set).hold_sampler(&self.context.device, desc, completed)
@@ -1471,7 +1475,11 @@ impl VkHost {
         desc: &TextureDesc,
         extra_flags: vk::ImageCreateFlags,
     ) -> GpuResult<ImageSpec> {
-        let format = check_texture_desc(desc, &self.features)?;
+        let format = check_texture_desc_with_portability(
+            desc,
+            &self.features,
+            &self.context.features.portability_subset,
+        )?;
         let (instance, pd) = (&self.context.instance, self.context.pd);
         // RFC 0011 section 6.3: the format's own features answer for each
         // requested usage first, so a refusal names the format and the usage.
@@ -1692,13 +1700,17 @@ impl VkHost {
             .as_ref()
             .ok_or(GpuError::Unsupported("texture binding features"))?;
         for sampler in samplers {
-            check_sampler(
+            check_sampler_for_device(
                 sampler,
                 self.max_lod_bias,
                 self.max_sampler_anisotropy,
                 self.features.sampler_mirror_once,
                 self.features.sampler_reduction,
                 self.features.sampler_custom_border_colors,
+                self.context
+                    .features
+                    .portability_subset
+                    .allows_mutable_comparison_samplers(),
             )?;
         }
         let device = &self.context.device;
@@ -3613,7 +3625,11 @@ impl HostGpu for VkHost {
             let format = view_vk_format(&texture.desc, desc.format, &self.features.a8)?;
             // A format different from the image's storage format is format
             // reinterpretation; portability subset drivers may forbid it.
-            let storage_format = check_texture_desc(&texture.desc, &self.features)?;
+            let storage_format = check_texture_desc_with_portability(
+                &texture.desc,
+                &self.features,
+                &self.context.features.portability_subset,
+            )?;
             if format != storage_format
                 && !self
                     .context

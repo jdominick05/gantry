@@ -156,8 +156,30 @@ const MACOS_LOADER_CELLARS: &[&str] = &[
     "/usr/local/Cellar/vulkan-loader",
 ];
 
+/// Order versioned Cellar directories newest-first (numeric version
+/// components descending), with descending path order as a stable tie-break.
+/// Pure so the ordering is unit-tested without a filesystem; the newest
+/// installed loader is tried first.
+pub fn order_cellar_versions_newest_first(versions: &mut [PathBuf]) {
+    fn version_key(path: &Path) -> Vec<u64> {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| {
+                name.split(|ch: char| !ch.is_ascii_digit())
+                    .filter(|part| !part.is_empty())
+                    .filter_map(|part| part.parse::<u64>().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    versions.sort_by(|a, b| {
+        let (key_a, key_b) = (version_key(a), version_key(b));
+        key_b.cmp(&key_a).then_with(|| b.cmp(a))
+    });
+}
+
 /// The macOS candidate paths: `$VULKAN_SDK/lib` first, then Homebrew and
-/// system prefixes, then any versioned Homebrew Cellar installs.
+/// system prefixes, then any versioned Homebrew Cellar installs, newest first.
 #[cfg(target_os = "macos")]
 fn macos_loader_candidate_paths() -> Vec<PathBuf> {
     let fallbacks: Vec<PathBuf> = MACOS_LOADER_FALLBACKS
@@ -175,7 +197,7 @@ fn macos_loader_candidate_paths() -> Vec<PathBuf> {
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| path.is_dir())
             .collect();
-        versions.sort();
+        order_cellar_versions_newest_first(&mut versions);
         for version in versions {
             cellar_paths.push(version.join("lib").join("libvulkan.dylib"));
         }
@@ -283,6 +305,42 @@ mod tests {
         assert_eq!(
             loader_candidates(Some(sdk), &duplicate_sdk),
             vec![PathBuf::from("sdk/root/lib/libvulkan.dylib")]
+        );
+    }
+
+    #[test]
+    fn cellar_versions_are_ordered_newest_first() {
+        let mut versions = vec![
+            PathBuf::from("cellar/vulkan-loader/1.4.2"),
+            PathBuf::from("cellar/vulkan-loader/1.10.0"),
+            PathBuf::from("cellar/vulkan-loader/1.4.0"),
+        ];
+        order_cellar_versions_newest_first(&mut versions);
+        assert_eq!(
+            versions,
+            vec![
+                PathBuf::from("cellar/vulkan-loader/1.10.0"),
+                PathBuf::from("cellar/vulkan-loader/1.4.2"),
+                PathBuf::from("cellar/vulkan-loader/1.4.0"),
+            ]
+        );
+        // The ordered Cellar paths are appended after the fixed fallbacks and
+        // keep the newest-first order through the candidate builder.
+        let fallbacks = vec![PathBuf::from("prefix/lib/libvulkan.dylib")];
+        let cellar = vec![
+            versions[0].join("lib/libvulkan.dylib"),
+            versions[1].join("lib/libvulkan.dylib"),
+        ];
+        let mut combined = loader_candidates(Some(Path::new("sdk")), &fallbacks);
+        combined.extend(loader_candidates(None, &cellar));
+        assert_eq!(
+            combined,
+            vec![
+                PathBuf::from("sdk/lib/libvulkan.dylib"),
+                PathBuf::from("prefix/lib/libvulkan.dylib"),
+                PathBuf::from("cellar/vulkan-loader/1.10.0/lib/libvulkan.dylib"),
+                PathBuf::from("cellar/vulkan-loader/1.4.2/lib/libvulkan.dylib"),
+            ]
         );
     }
 }

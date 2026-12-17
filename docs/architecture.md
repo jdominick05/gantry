@@ -1003,18 +1003,24 @@ Rules that hold across it:
 - **Portability bootstrap (RFC 0019, #12).** On Windows and Linux the loader
   path is unchanged (`ash::Entry::load()`). On macOS a failed standard load
   falls back to `$VULKAN_SDK/lib/libvulkan.dylib`, Homebrew `/opt/homebrew`
-  and `/usr/local` prefixes (including `opt`/`Cellar` `vulkan-loader` kegs);
-  when none loads, the error lists every path tried. When the loader offers
+  and `/usr/local` prefixes (including `opt`/`Cellar` `vulkan-loader` kegs,
+  whose versioned Cellar directories are tried newest-first); when none loads,
+  the error lists every path tried. When the loader offers
   `VK_KHR_portability_enumeration`, `Context::new` and `probe` enable it with
   `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR`; loaders without it keep
   their previous instance info. When a device advertises
   `VK_KHR_portability_subset`, `Context::new` enables the extension and chains
   a fresh `VkPhysicalDevicePortabilitySubsetFeaturesKHR` containing only the
   queried supported bits, recorded in `Features::portability_subset`. The host
-  fails closed by name for an unsupported portability bit it would rely on
-  (constant colour/alpha blend factors, image-view format reinterpretation, A8
-  fallback view swizzle, sampler mip LOD bias, minimum vertex stride
-  alignment). Strict core requirements (`dynamicRendering`,
+  fails closed by name for an unsupported portability bit it would rely on:
+  multisampled array images, comparison samplers (static and heap descriptors,
+  including the creation guard in the texture set), `CONSTANT_ALPHA`/
+  `ONE_MINUS_CONSTANT_ALPHA` in colour source/destination blend factors
+  (`VUID-VkPipelineColorBlendAttachmentState-constantAlphaColorBlendFactors-04454`
+  and `-04455`; constant colour and alpha-slot factors remain permitted),
+  image-view format reinterpretation, A8 fallback view swizzle, sampler mip
+  LOD bias on both the legacy S# and `VkHost` paths, and minimum vertex stride
+  alignment. Strict core requirements (`dynamicRendering`,
   `synchronization2`, `timelineSemaphore`, `bufferDeviceAddress`, Vulkan 1.3 /
   SPIR-V 1.6) are unchanged, and a rejected candidate now names every missing
   required capability in the selection error; there is no fallback to

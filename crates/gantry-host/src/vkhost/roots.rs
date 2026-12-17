@@ -452,6 +452,7 @@ fn overlaps(registers: &mut [Registers]) -> bool {
 /// not a built-in one (after canonicalisation) without `custom_border` is
 /// `Unsupported("sampler custom border colour")` (P4). P5, the count of live
 /// custom-colour samplers, belongs to the set that creates them.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_sampler(
     desc: impl Into<SamplerDescEx>,
     max_lod_bias: f32,
@@ -462,6 +463,54 @@ pub(crate) fn check_sampler(
 ) -> GpuResult<()> {
     let desc = desc.into();
     desc.check()?;
+    check_sampler_rows(
+        desc,
+        max_lod_bias,
+        max_sampler_anisotropy,
+        mirror_once,
+        reduction,
+        custom_border,
+    )
+}
+
+/// [`check_sampler`] for a `VkHost` device: a comparison sampler
+/// (`compareEnable = VK_TRUE`) also needs
+/// `VK_KHR_portability_subset::mutableComparisonSamplers` where the extension
+/// is advertised.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_sampler_for_device(
+    desc: impl Into<SamplerDescEx>,
+    max_lod_bias: f32,
+    max_sampler_anisotropy: f32,
+    mirror_once: bool,
+    reduction: bool,
+    custom_border: bool,
+    mutable_comparison_samplers: bool,
+) -> GpuResult<()> {
+    let desc = desc.into();
+    desc.check()?;
+    if desc.compare.is_some() && !mutable_comparison_samplers {
+        return Err(GpuError::Unsupported("mutable comparison samplers"));
+    }
+    check_sampler_rows(
+        desc,
+        max_lod_bias,
+        max_sampler_anisotropy,
+        mirror_once,
+        reduction,
+        custom_border,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_sampler_rows(
+    desc: SamplerDescEx,
+    max_lod_bias: f32,
+    max_sampler_anisotropy: f32,
+    mirror_once: bool,
+    reduction: bool,
+    custom_border: bool,
+) -> GpuResult<()> {
     if desc.reduction != SamplerReduction::WeightedAverage && !reduction {
         return Err(GpuError::Unsupported("sampler reduction"));
     }
@@ -496,6 +545,7 @@ pub(crate) fn check_sampler(
 
 /// (#168) The rows of a sampler slot a caller asks for directly: delegates to
 /// [`check_sampler`], so both paths accept the same descriptions.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_slot_sampler(
     desc: impl Into<SamplerDescEx>,
     max_lod_bias: f32,

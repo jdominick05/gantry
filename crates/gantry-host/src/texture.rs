@@ -22,7 +22,7 @@
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
 
-use crate::context::Context;
+use crate::context::{Context, PortabilitySubset};
 use crate::descriptors::{DescriptorBuffer, DescriptorSizes};
 use crate::pipeline::{Binding, BindingKind, DescriptorLayout};
 use gfx10_spv::spirv::TextureReflection;
@@ -457,12 +457,11 @@ impl TranslatedSamplerDescriptor {
     /// `vkDestroySampler` after the GPU is done with every descriptor that
     /// references it.
     pub fn create_sampler(&self, context: &Context) -> Result<vk::Sampler> {
-        ensure!(
-            self.state.mip_lod_bias.abs() <= context.limits.max_sampler_lod_bias,
-            "sampler LOD bias {} exceeds the device limit {}",
+        check_sampler_lod_bias(
             self.state.mip_lod_bias,
-            context.limits.max_sampler_lod_bias
-        );
+            context.limits.max_sampler_lod_bias,
+            &context.features.portability_subset,
+        )?;
         let mut reduction =
             vk::SamplerReductionModeCreateInfo::default().reduction_mode(self.state.reduction_mode);
         let mut info = self.create_info();
@@ -484,6 +483,25 @@ impl TranslatedSamplerDescriptor {
         ensure!(words[0] != NULL_SLOT, "null sampler descriptor");
         Ok(words[0])
     }
+}
+
+/// The legacy S# path's sampler LOD bias row. A device with
+/// `VK_KHR_portability_subset` enabled and `samplerMipLodBias` unsupported
+/// accepts only zero, even if its raw `maxSamplerLodBias` is non-zero; both
+/// the raw limit and the portability bit must allow a non-zero bias.
+fn check_sampler_lod_bias(
+    bias: f32,
+    max_lod_bias: f32,
+    portability: &PortabilitySubset,
+) -> Result<()> {
+    let effective = portability.effective_max_sampler_lod_bias(max_lod_bias);
+    ensure!(
+        bias.abs() <= effective,
+        "sampler lod bias {} exceeds effective maxSamplerLodBias {}",
+        bias,
+        effective
+    );
+    Ok(())
 }
 
 /// `XY_MAG_FILTER`/`XY_MIN_FILTER`: 0 point, 1 bilinear.
@@ -1658,5 +1676,35 @@ mod tests {
             descriptor.slot()
         );
         assert_eq!(copy[1..], descriptor.original_words()[1..]);
+    }
+
+    /// (#12) The legacy S# path consults the effective
+    /// `maxSamplerLodBias`: a portability device without `samplerMipLodBias`
+    /// accepts only zero even when the raw device limit is non-zero.
+    #[test]
+    fn legacy_sampler_lod_bias_follows_the_portability_subset() {
+        let restricted = PortabilitySubset {
+            extension: true,
+            ..PortabilitySubset::default()
+        };
+        assert!(check_sampler_lod_bias(0.0, 16.0, &restricted).is_ok());
+        let error = check_sampler_lod_bias(1.0 / 256.0, 16.0, &restricted)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sampler lod bias"), "{error}");
+        assert!(error.contains("effective maxSamplerLodBias 0"), "{error}");
+
+        let allowed = PortabilitySubset {
+            sampler_mip_lod_bias: true,
+            ..restricted
+        };
+        assert!(check_sampler_lod_bias(1.0 / 256.0, 16.0, &allowed).is_ok());
+        assert!(check_sampler_lod_bias(17.0, 16.0, &allowed).is_err());
+
+        // No extension means the raw device limit alone; extension=false
+        // ignores a raw false bit.
+        let plain = PortabilitySubset::default();
+        assert!(check_sampler_lod_bias(16.0, 16.0, &plain).is_ok());
+        assert!(check_sampler_lod_bias(17.0, 16.0, &plain).is_err());
     }
 }

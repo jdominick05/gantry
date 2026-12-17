@@ -3990,3 +3990,85 @@ fn graphics_state_ex_handles_depth_bias_blend_constants_dual_src_instancing_and_
     assert_eq!(sparse_state.targets[0].format, vk::Format::UNDEFINED);
     assert_eq!(sparse_state.targets[1].format, vk::Format::R8G8B8A8_UNORM);
 }
+
+/// (#12) VUID-VkPipelineColorBlendAttachmentState-constantAlphaColorBlendFactors-04454/04455
+/// restrict only `CONSTANT_ALPHA`/`ONE_MINUS_CONSTANT_ALPHA` in the colour
+/// source/destination factors. `CONSTANT_COLOR`/`ONE_MINUS_CONSTANT_COLOR`
+/// and the alpha-slot factors stay permitted when the portability feature is
+/// false; the disallowed colour factors are refused by name.
+#[test]
+fn constant_alpha_blend_factors_follow_the_portability_vuid_scope() {
+    let mut no_constant_alpha = caps();
+    no_constant_alpha.constant_alpha_color_blend_factors = false;
+    let check = |blend: BlendState, caps: &GraphicsCaps| {
+        let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm).with_blend(blend)];
+        graphics_state(&graphics_desc(&targets), caps, features).map(|_| ())
+    };
+    let with = |src, dst, src_alpha, dst_alpha| BlendState {
+        enabled: true,
+        src,
+        dst,
+        src_alpha,
+        dst_alpha,
+        ..BlendState::alpha()
+    };
+
+    // Restricted only as the colour factors (VUIDs 04454/04455).
+    for blend in [
+        with(
+            BlendFactor::ConstantAlpha,
+            BlendFactor::One,
+            BlendFactor::One,
+            BlendFactor::Zero,
+        ),
+        with(
+            BlendFactor::One,
+            BlendFactor::ConstantAlpha,
+            BlendFactor::One,
+            BlendFactor::Zero,
+        ),
+        with(
+            BlendFactor::OneMinusConstantAlpha,
+            BlendFactor::One,
+            BlendFactor::One,
+            BlendFactor::Zero,
+        ),
+        with(
+            BlendFactor::One,
+            BlendFactor::OneMinusConstantAlpha,
+            BlendFactor::One,
+            BlendFactor::Zero,
+        ),
+    ] {
+        assert_eq!(
+            check(blend, &no_constant_alpha),
+            Err(GpuError::Unsupported("constant alpha color blend factors"))
+        );
+        assert!(check(blend, &caps()).is_ok());
+    }
+
+    // Constant colour factors and alpha-slot constant-alpha factors are
+    // allowed even where the portability feature is false.
+    for blend in [
+        with(
+            BlendFactor::ConstantColor,
+            BlendFactor::OneMinusConstantColor,
+            BlendFactor::One,
+            BlendFactor::Zero,
+        ),
+        with(
+            BlendFactor::One,
+            BlendFactor::ConstantColor,
+            BlendFactor::One,
+            BlendFactor::Zero,
+        ),
+        with(
+            BlendFactor::ConstantColor,
+            BlendFactor::OneMinusConstantColor,
+            BlendFactor::ConstantAlpha,
+            BlendFactor::OneMinusConstantAlpha,
+        ),
+    ] {
+        assert_eq!(check(blend, &no_constant_alpha), Ok(()));
+    }
+}

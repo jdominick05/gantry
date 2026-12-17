@@ -9,7 +9,7 @@ use gantry_host_api::{GpuError, GpuResult};
 
 use super::draws::{clear_color, integer_clear, signed_integer_clear};
 use super::shaders::{Module, Output, OutputClass};
-use super::textures::{a8_support, check_texture_desc};
+use super::textures::{a8_support, check_texture_desc, check_texture_desc_with_portability};
 
 /// D3D11.1's table for an integer clear, the eight values RFC 0011 section
 /// 10.1 clears an `R8Uint` target with (and F3 compares on the D3D12 path):
@@ -362,6 +362,62 @@ fn an_a8_texture_description_takes_the_reported_path() {
         check_texture_desc(&multisampled, &features),
         Ok(ash::vk::Format::A8_UNORM_KHR)
     );
+}
+
+/// (#12) `VK_KHR_portability_subset::multisampleArrayImage`: a multisampled
+/// array image is refused by name only when the advertised extension lacks
+/// the feature; single-layer/single-sample textures and non-portability
+/// devices are unaffected.
+#[test]
+fn multisample_array_images_follow_the_portability_subset() {
+    use crate::context::PortabilitySubset;
+    use gantry_host_api::device::Features as HostFeatures;
+    use gantry_host_api::resource::{TextureDesc, TextureUsage};
+
+    let mut features = HostFeatures::minimal();
+    features.max_array_layers = 8;
+    let base = TextureDesc::texture_2d(8, 8, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+    let array_multisample = TextureDesc {
+        sample_count: 4,
+        ..base.with_layers(2)
+    };
+    let single_layer = TextureDesc {
+        sample_count: 4,
+        ..base
+    };
+    let single_sample = base.with_layers(2);
+    let format = ash::vk::Format::R8G8B8A8_UNORM;
+    let check = |desc: &TextureDesc, portability: &PortabilitySubset| {
+        check_texture_desc_with_portability(desc, &features, portability)
+    };
+
+    // Without the extension there is no portability restriction.
+    let plain = PortabilitySubset::default();
+    assert_eq!(check(&array_multisample, &plain), Ok(format));
+
+    let restricted = PortabilitySubset {
+        extension: true,
+        ..PortabilitySubset::default()
+    };
+    assert_eq!(
+        check(&array_multisample, &restricted),
+        Err(GpuError::Unsupported("multisample array image"))
+    );
+    assert_eq!(check(&single_layer, &restricted), Ok(format));
+    assert_eq!(check(&single_sample, &restricted), Ok(format));
+
+    let allowed = PortabilitySubset {
+        multisample_array_image: true,
+        ..restricted
+    };
+    assert_eq!(check(&array_multisample, &allowed), Ok(format));
+    // The permissive helper keeps its old no-portability behaviour.
+    assert_eq!(
+        check_texture_desc(&array_multisample, &features),
+        Ok(format)
+    );
+    // An extension-less value ignores the raw bit.
+    assert_eq!(check(&array_multisample, &plain), Ok(format));
 }
 
 /// What a hand-built fragment output declares at a location.
