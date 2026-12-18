@@ -98,7 +98,7 @@ flowchart LR
     host --> anyhow
     host -. "feature wgsl" .-> naga
     host -. "cfg(windows)" .-> winsys
-    host -. "cfg(target_os = \"macos\")" .-> frameworks
+    host -. "cfg(macos)" .-> frameworks
     shader --> thiserror
 ```
 

@@ -1,8 +1,34 @@
-# Gantry
+<p align="center">
+  <img src="docs/assets/gantry-banner.svg" alt="Gantry — RDNA2 (GFX10.3) to SPIR-V 1.6 Compiler and Vulkan 1.3 Host" width="100%">
+</p>
 
-> **Status: `v0.1.0-alpha.2` (Public Alpha)** - APIs are pre-1.0 and will stabilize in `0.2.0` ([RFC 0018](docs/rfc/0018-api-stabilization-and-crates-io.md)).
+<p align="center">
+  <strong>Clean-room, MIT-licensed Rust workspace: an AMD RDNA2 (GFX10.3) machine-code to Vulkan 1.3 SPIR-V 1.6 compiler and a neutral D3D12-style Vulkan 1.3 host layer.</strong>
+</p>
 
-**Gantry** is a clean-room, MIT-licensed Rust workspace providing two composable GPU libraries:
+<p align="center">
+  <a href="https://github.com/jdominick05/gantry/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/jdominick05/gantry/ci.yml?branch=main&label=CI&style=flat-square&color=e11d48" alt="CI Status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-e11d48?style=flat-square" alt="License: MIT"></a>
+  <a href="docs/rfc/0018-api-stabilization-and-crates-io.md"><img src="https://img.shields.io/badge/Status-v0.1.0--alpha.2-f59e0b?style=flat-square" alt="Status: v0.1.0-alpha.2"></a>
+  <img src="https://img.shields.io/badge/Rust-1.88%2B-334155?style=flat-square" alt="Rust 1.88+">
+  <img src="https://img.shields.io/badge/Vulkan-1.3_%7C_SPIR--V_1.6-1e293b?style=flat-square" alt="Vulkan 1.3 | SPIR-V 1.6">
+</p>
+
+<p align="center">
+  <a href="#visual-highlights">Visual Suite</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#hardware--platform-support">Hardware Tiers</a> ·
+  <a href="#architecture-overview">Architecture</a> ·
+  <a href="#capability-summary-v010-alpha2">Capabilities</a> ·
+  <a href="docs/demos.md">Demos</a> ·
+  <a href="docs/rfc/">RFCs</a>
+</p>
+
+---
+
+> **Status: `v0.1.0-alpha.2` (Public Alpha)** — APIs are pre-1.0 and will stabilize in `0.2.0` ([RFC 0018](docs/rfc/0018-api-stabilization-and-crates-io.md)).
+
+**Gantry** provides two composable, clean-room GPU libraries:
 
 1. **`gfx10-spv`** — An AMD RDNA2 (**GFX10.3**) machine-code decoder, SSA IR, structured CFG planner, and **Vulkan 1.3 SPIR-V 1.6** compiler using physical-storage-buffer addressing.
 2. **`gantry-host-api` + `gantry-host`** — An object-safe `HostGpu` trait for D3D12-family runtimes, paired with a CPU reference (`MockHost`), a conformance/trace oracle, and a **Vulkan 1.3** backend (`VkHost`) built on dynamic rendering, timeline semaphores, and descriptor-as-memory heaps.
@@ -87,7 +113,7 @@ crates/
 docs/
   architecture.md     Crate boundaries, byte-for-byte shader ABI, VkHost locking & lifetimes
   demos.md            Catalogue of all 34 demo binaries, CLI flags, and CPU readbacks
-  assets/             Representative README showcase PNG captures
+  assets/             Branding assets (banner, icon, social preview) and README showcase PNGs
   rfc/                Design records 0002–0022
 scripts/
   linux-validation.sh Headless validation + visual PNG suite run in CI on Mesa lavapipe
@@ -122,7 +148,7 @@ flowchart LR
     host --> anyhow
     host -. "feature wgsl" .-> naga
     host -. "cfg(windows)" .-> winsys
-    host -. "cfg(target_os = \"macos\")" .-> frameworks
+    host -. "cfg(macos)" .-> frameworks
     shader --> thiserror
 ```
 
@@ -141,7 +167,7 @@ flowchart LR
     end
 
     subgraph repo["Gantry Workspace"]
-        shader["gfx10-spv<br/>GFX10.3 -> SPIR-V 1.6"]
+        shader["gfx10-spv<br/>GFX10.3 → SPIR-V 1.6"]
         seam["gantry-host-api<br/>HostGpu trait"]
         mock["MockHost"]
         vkhost["VkHost<br/>in gantry-host"]
@@ -171,8 +197,8 @@ flowchart LR
 
     push -- "Root V# (address + size)" --> bufmem
     push -- "Table / Heap base address" --> heap
-    heap -- "32B V# -> OpConvertUToPtr + bounds check" --> bufmem
-    heap -- "32B T# or 16B S# -> slot index" --> set0
+    heap -- "32B V# → OpConvertUToPtr + bounds check" --> bufmem
+    heap -- "32B T# or 16B S# → slot index" --> set0
     set0 --> image
 ```
 

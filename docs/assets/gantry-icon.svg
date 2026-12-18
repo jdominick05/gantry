@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="gantry-icon-title gantry-icon-desc">
+  <title id="gantry-icon-title">Gantry Icon</title>
+  <desc id="gantry-icon-desc">Square matte titanium and Vulkan crimson Gantry logo featuring the chamfered Forged Girder G mark.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b0b0e"/>
+      <stop offset="55%" stop-color="#121217"/>
+      <stop offset="100%" stop-color="#08080b"/>
+    </linearGradient>
+    <radialGradient id="aura" cx="55%" cy="42%" r="52%">
+      <stop offset="0%" stop-color="#e11d48" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#be123c" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0b0b0e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="steel" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f4f4f5"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="crimson" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fb7185"/>
+      <stop offset="50%" stop-color="#e11d48"/>
+      <stop offset="100%" stop-color="#be123c"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="72" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="72" fill="url(#aura)"/>
+  <rect x="10" y="10" width="492" height="492" rx="64" fill="none" stroke="#e4e4e7" stroke-opacity="0.12" stroke-width="3"/>
+
+  <!-- Forged Girder G mark centered cleanly with generous safe margins -->
+  <g transform="translate(56 56) scale(2.5)">
+    <path d="M 52 28 H 124 L 106 48 H 60 L 48 60 V 100 L 60 112 H 96 L 80 132 H 52 L 28 108 V 52 Z" fill="url(#steel)"/>
+    <path d="M 80 72 H 132 V 108 L 108 132 H 92 L 112 108 V 92 H 68 Z" fill="url(#steel)"/>
+    <polygon points="132,28 132,48 112,68 92,68" fill="url(#crimson)"/>
+  </g>
+</svg>
