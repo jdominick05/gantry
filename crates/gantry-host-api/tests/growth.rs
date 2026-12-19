@@ -13,7 +13,8 @@
 //! default method this file does not call, fails here and points at RFC 0009.
 
 use gantry_host_api::command::{
-    CommandListKind, DispatchArgs, Extent3, IndirectArgs, Offset3, RenderPassDescEx, SubmitDesc,
+    BufferFill, ClearColor, CommandListKind, DispatchArgs, Extent3, IndirectArgs, Offset3,
+    RenderPassDescEx, SubmitDesc, TextureResolve, TextureSubresource,
 };
 use gantry_host_api::descriptor::{DescriptorHeapDesc, DescriptorKind, Filter, SamplerDescEx};
 use gantry_host_api::device::{A8Path, A8Support, Features};
@@ -30,7 +31,8 @@ use gantry_host_api::pipeline::{
 };
 use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, MemoryClass, TextureDesc, TextureUsage, TextureViewDesc,
+    BufferDesc, BufferUsage, Format, MemoryClass, SubresourceRange, TextureAspect, TextureDesc,
+    TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion};
 use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, QueryHeapId, TextureId, TilePoolId};
@@ -81,6 +83,7 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
     assert!(!features.sparse_render_targets);
     assert!(!features.indirect_dispatch_multi);
     assert!(!features.indirect_dispatch_count);
+    assert!(!features.transfer_clears_and_resolve);
 
     let arguments = host
         .create_buffer(&BufferDesc::new(
@@ -495,6 +498,29 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
         "placed resources",
     );
 
+    // Transfer clears and resolve (RFC 0025).
+    let resolve_src = TextureSubresource::whole(TextureId::new(0, 0), TextureAspect::Color);
+    let resolve_dst = TextureSubresource::whole(TextureId::new(1, 0), TextureAspect::Color);
+    let resolve = TextureResolve::new(resolve_src, resolve_dst, Extent3::texture_2d(4, 4));
+    let fill = BufferFill::whole(arguments, 16, 0xDEAD_BEEF);
+    let subrange = SubresourceRange::single(TextureAspect::Color);
+    for list in [graphics, compute, copy] {
+        unsupported(
+            host.resolve_texture(list, &resolve),
+            "transfer clears and resolve",
+        );
+        unsupported(host.fill_buffer(list, &fill), "transfer clears and resolve");
+        unsupported(
+            host.clear_color_texture(
+                list,
+                TextureId::new(1, 0),
+                subrange,
+                ClearColor::Float([0.0, 0.0, 0.0, 1.0]),
+            ),
+            "transfer clears and resolve",
+        );
+    }
+
     // A refused call recorded nothing and left the lists recording: all three
     // close and submit, and the host's required surface works as before.
     host.end_command_list(graphics).unwrap();
@@ -654,7 +680,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change.
-const DEFAULTED: [&str; 40] = [
+const DEFAULTED: [&str; 43] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -705,6 +731,10 @@ const DEFAULTED: [&str; 40] = [
     "destroy_heap",
     "create_placed_buffer",
     "create_placed_texture",
+    // Transfer clears and resolve (RFC 0025), appended in declaration order.
+    "resolve_texture",
+    "fill_buffer",
+    "clear_color_texture",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether

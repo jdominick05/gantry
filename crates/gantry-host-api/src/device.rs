@@ -256,6 +256,12 @@ pub struct Features {
     /// `create_placed_texture`) are supported (RFC 0021). `false` in both
     /// presets until a host opts in.
     pub placed_resources: bool,
+    /// Whether [`HostGpu::resolve_texture`](crate::HostGpu::resolve_texture),
+    /// [`HostGpu::fill_buffer`](crate::HostGpu::fill_buffer), and
+    /// [`HostGpu::clear_color_texture`](crate::HostGpu::clear_color_texture) are
+    /// supported ("transfer clears and resolve"). `false` in both presets and on
+    /// `MockHost` until a host opts in.
+    pub transfer_clears_and_resolve: bool,
 }
 
 /// Which [`Format::A8Unorm`](crate::resource::Format::A8Unorm) textures a
@@ -404,6 +410,7 @@ impl Features {
             indirect_dispatch_count: false,
             separate_depth_stencil_layouts: false,
             placed_resources: false,
+            transfer_clears_and_resolve: false,
         }
     }
 
@@ -501,6 +508,7 @@ mod tests {
             assert!(!features.indirect_dispatch_multi);
             assert!(!features.indirect_dispatch_count);
             assert!(!features.placed_resources);
+            assert!(!features.transfer_clears_and_resolve);
         }
         assert_eq!(A8Support::default(), A8Support::NONE);
         assert_eq!(A8Support::NONE.native, TextureUsage::NONE);

@@ -3176,3 +3176,628 @@ fn placed_resources_and_aliased_heaps_on_vkhost() {
     drop(vk);
     assert_validation_clean(before);
 }
+
+#[test]
+fn transfer_clears_and_resolve_on_vkhost() {
+    use gantry_host_api::command::{
+        Barrier, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment, CommandListKind,
+        Extent3, Offset3, RenderPassDesc, SubmitDesc, TextureResolve, TextureSubresource,
+    };
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange,
+        TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
+    };
+    use gantry_host_api::GpuError;
+
+    let Some(device) = device() else {
+        return;
+    };
+    let _device = lock();
+    let before = validation_errors();
+    let vk = vkhost(device);
+    assert!(vk.features().transfer_clears_and_resolve);
+
+    let copy_rw = BufferUsage {
+        copy_source: true,
+        copy_dest: true,
+        ..BufferUsage::NONE
+    };
+    let tex_usage = TextureUsage {
+        copy_source: true,
+        copy_dest: true,
+        render_target: true,
+        ..TextureUsage::NONE
+    };
+
+    // 1. fill_buffer: subrange [16, 48) of a 64-byte buffer with 0xDEAD_BEEF,
+    //    preserving sentinel bytes outside [16, 48), plus Copy-list fill.
+    let fill_buf = vk.create_buffer(&BufferDesc::new(64, copy_rw)).unwrap();
+    let copy_fill_buf = vk.create_buffer(&BufferDesc::new(16, copy_rw)).unwrap();
+    let read_64 = vk
+        .create_buffer(
+            &BufferDesc::new(
+                64,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+    let read_16 = vk
+        .create_buffer(
+            &BufferDesc::new(
+                16,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+
+    // 2. clear_color_texture (float): 2-mip, 2-layer RGBA8Unorm.
+    let mip_tex = vk
+        .create_texture(
+            &TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, tex_usage)
+                .with_mips(2)
+                .with_layers(2),
+        )
+        .unwrap();
+    // 4x4 (64 bytes) + 2x2 (16 bytes) readback.
+    let read_mip0 = vk
+        .create_buffer(
+            &BufferDesc::new(
+                64,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+    let read_mip1 = vk
+        .create_buffer(
+            &BufferDesc::new(
+                16,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+
+    // 3. clear_color_texture (exact Uint & Int above 2^24).
+    let uint_tex = vk
+        .create_texture(&TextureDesc::texture_2d(2, 2, Format::R32Uint, tex_usage))
+        .unwrap();
+    let sint_tex = vk
+        .create_texture(&TextureDesc::texture_2d(2, 2, Format::R32Sint, tex_usage))
+        .unwrap();
+    let read_uint = vk
+        .create_buffer(
+            &BufferDesc::new(
+                16,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+    let read_sint = vk
+        .create_buffer(
+            &BufferDesc::new(
+                16,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+
+    // 4. clear_color_texture + resolve_texture (4x MSAA -> 1x RGBA8Unorm).
+    let msaa_tex = vk
+        .create_texture(&TextureDesc {
+            sample_count: 4,
+            ..TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, tex_usage)
+        })
+        .unwrap();
+    let resolved_tex = vk
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            tex_usage,
+        ))
+        .unwrap();
+    let read_resolved = vk
+        .create_buffer(
+            &BufferDesc::new(
+                64,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            )
+            .in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+
+    let gfx = vk.create_command_list(CommandListKind::Graphics).unwrap();
+    let cmp = vk.create_command_list(CommandListKind::Compute).unwrap();
+    let cpy = vk.create_command_list(CommandListKind::Copy).unwrap();
+    let fence = vk.create_fence(0).unwrap();
+
+    let full_color = SubresourceRange::single(TextureAspect::Color);
+    let mip0_l0 = SubresourceRange {
+        aspect: TextureAspect::Color,
+        base_mip: 0,
+        mip_count: 1,
+        base_layer: 0,
+        layer_count: 1,
+    };
+    let mip1_l1 = SubresourceRange {
+        aspect: TextureAspect::Color,
+        base_mip: 1,
+        mip_count: 1,
+        base_layer: 1,
+        layer_count: 1,
+    };
+
+    vk.begin_command_list(gfx).unwrap();
+    vk.begin_command_list(cmp).unwrap();
+    vk.begin_command_list(cpy).unwrap();
+
+    // Validation refusals (wrong kind & open render pass).
+    assert_eq!(
+        vk.clear_color_texture(
+            cpy,
+            mip_tex,
+            full_color,
+            ClearColor::Float([0.0, 0.0, 0.0, 1.0]),
+        ),
+        Err(GpuError::InvalidArgument(
+            "command list kind does not allow this"
+        ))
+    );
+    let dummy_resolve = TextureResolve::new(
+        TextureSubresource::whole(msaa_tex, TextureAspect::Color),
+        TextureSubresource::whole(resolved_tex, TextureAspect::Color),
+        Extent3::texture_2d(4, 4),
+    );
+    assert_eq!(
+        vk.resolve_texture(cpy, &dummy_resolve),
+        Err(GpuError::InvalidArgument(
+            "command list kind does not allow this"
+        ))
+    );
+    assert_eq!(
+        vk.resolve_texture(cmp, &dummy_resolve),
+        Err(GpuError::InvalidArgument(
+            "command list kind does not allow this"
+        ))
+    );
+
+    // Copy list fill_buffer.
+    vk.barriers(
+        cpy,
+        &[
+            Barrier::buffer(
+                copy_fill_buf,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+            Barrier::buffer(read_16, ResourceState::Common, ResourceState::CopyDest),
+        ],
+    )
+    .unwrap();
+    vk.fill_buffer(cpy, &BufferFill::whole(copy_fill_buf, 16, 0xCAFE_BABE))
+        .unwrap();
+    vk.barriers(
+        cpy,
+        &[Barrier::buffer(
+            copy_fill_buf,
+            ResourceState::CopyDest,
+            ResourceState::CopySource,
+        )],
+    )
+    .unwrap();
+    vk.copy_buffer(
+        cpy,
+        &gantry_host_api::command::BufferCopy::new(
+            gantry_host_api::command::BufferRange::new(copy_fill_buf, 0, 16),
+            read_16,
+            0,
+        ),
+    )
+    .unwrap();
+
+    // Graphics list: fill_buffer, clear_color_texture (float/uint/int), resolve_texture.
+    vk.barriers(
+        gfx,
+        &[
+            Barrier::buffer(fill_buf, ResourceState::Common, ResourceState::CopyDest),
+            Barrier::buffer(read_64, ResourceState::Common, ResourceState::CopyDest),
+            Barrier::texture(
+                mip_tex,
+                SubresourceRange::whole(TextureAspect::Color, 2, 2),
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+            Barrier::texture(
+                uint_tex,
+                full_color,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+            Barrier::texture(
+                sint_tex,
+                full_color,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+            Barrier::texture(
+                msaa_tex,
+                full_color,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+            Barrier::texture(
+                resolved_tex,
+                full_color,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+            Barrier::buffer(read_mip0, ResourceState::Common, ResourceState::CopyDest),
+            Barrier::buffer(read_mip1, ResourceState::Common, ResourceState::CopyDest),
+            Barrier::buffer(read_uint, ResourceState::Common, ResourceState::CopyDest),
+            Barrier::buffer(read_sint, ResourceState::Common, ResourceState::CopyDest),
+            Barrier::buffer(
+                read_resolved,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+        ],
+    )
+    .unwrap();
+
+    // Fill whole buffer with sentinel 0x1122_3344, then overwrite [16, 48) with 0xDEAD_BEEF.
+    vk.fill_buffer(gfx, &BufferFill::whole(fill_buf, 64, 0x1122_3344))
+        .unwrap();
+    vk.barriers(
+        gfx,
+        &[Barrier::buffer(
+            fill_buf,
+            ResourceState::CopyDest,
+            ResourceState::CopyDest,
+        )],
+    )
+    .unwrap();
+    vk.fill_buffer(gfx, &BufferFill::new(fill_buf, 16, 32, 0xDEAD_BEEF))
+        .unwrap();
+
+    // Clear mip_tex completely to [0,0,0,0], then clear only mip 1 / layer 1.
+    vk.clear_color_texture(
+        gfx,
+        mip_tex,
+        SubresourceRange::whole(TextureAspect::Color, 2, 2),
+        ClearColor::Float([0.0, 0.0, 0.0, 0.0]),
+    )
+    .unwrap();
+    vk.barriers(
+        gfx,
+        &[Barrier::texture(
+            mip_tex,
+            mip1_l1,
+            ResourceState::CopyDest,
+            ResourceState::CopyDest,
+        )],
+    )
+    .unwrap();
+    vk.clear_color_texture(
+        gfx,
+        mip_tex,
+        mip1_l1,
+        ClearColor::Float([1.0, 0.5, 0.25, 1.0]),
+    )
+    .unwrap();
+
+    // Exact Uint & Int clears above 2^24.
+    const EXACT_UINT: u32 = 0x0100_0001; // 16_777_217 (unrepresentable in f32)
+    const EXACT_INT: i32 = -0x0100_0001;
+    vk.clear_color_texture(
+        gfx,
+        uint_tex,
+        full_color,
+        ClearColor::Uint([EXACT_UINT, 0, 0, 0]),
+    )
+    .unwrap();
+    vk.clear_color_texture(
+        gfx,
+        sint_tex,
+        full_color,
+        ClearColor::Int([EXACT_INT, 0, 0, 0]),
+    )
+    .unwrap();
+
+    // Clear 4x MSAA texture to solid green and resolve to single-sampled.
+    vk.clear_color_texture(
+        gfx,
+        msaa_tex,
+        full_color,
+        ClearColor::Float([0.0, 1.0, 0.0, 1.0]),
+    )
+    .unwrap();
+    vk.barriers(
+        gfx,
+        &[
+            Barrier::buffer(fill_buf, ResourceState::CopyDest, ResourceState::CopySource),
+            Barrier::texture(
+                mip_tex,
+                SubresourceRange::whole(TextureAspect::Color, 2, 2),
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            ),
+            Barrier::texture(
+                uint_tex,
+                full_color,
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            ),
+            Barrier::texture(
+                sint_tex,
+                full_color,
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            ),
+            Barrier::texture(
+                msaa_tex,
+                full_color,
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            ),
+        ],
+    )
+    .unwrap();
+
+    vk.resolve_texture(gfx, &dummy_resolve).unwrap();
+    vk.barriers(
+        gfx,
+        &[Barrier::texture(
+            resolved_tex,
+            full_color,
+            ResourceState::CopyDest,
+            ResourceState::CopySource,
+        )],
+    )
+    .unwrap();
+
+    // Copy all results to readback buffers.
+    vk.copy_buffer(
+        gfx,
+        &gantry_host_api::command::BufferCopy::new(
+            gantry_host_api::command::BufferRange::new(fill_buf, 0, 64),
+            read_64,
+            0,
+        ),
+    )
+    .unwrap();
+    vk.copy_texture_to_buffer(
+        gfx,
+        &BufferTextureCopy {
+            buffer: read_mip0,
+            buffer_offset: 0,
+            row_pitch: 16,
+            slice_pitch: 64,
+            texture: TextureSubresource {
+                texture: mip_tex,
+                subresource: mip0_l0,
+                offset: Offset3::ZERO,
+            },
+            extent: Extent3::texture_2d(4, 4),
+        },
+    )
+    .unwrap();
+    vk.copy_texture_to_buffer(
+        gfx,
+        &BufferTextureCopy {
+            buffer: read_mip1,
+            buffer_offset: 0,
+            row_pitch: 8,
+            slice_pitch: 16,
+            texture: TextureSubresource {
+                texture: mip_tex,
+                subresource: mip1_l1,
+                offset: Offset3::ZERO,
+            },
+            extent: Extent3::texture_2d(2, 2),
+        },
+    )
+    .unwrap();
+    vk.copy_texture_to_buffer(
+        gfx,
+        &BufferTextureCopy {
+            buffer: read_uint,
+            buffer_offset: 0,
+            row_pitch: 8,
+            slice_pitch: 16,
+            texture: TextureSubresource::whole(uint_tex, TextureAspect::Color),
+            extent: Extent3::texture_2d(2, 2),
+        },
+    )
+    .unwrap();
+    vk.copy_texture_to_buffer(
+        gfx,
+        &BufferTextureCopy {
+            buffer: read_sint,
+            buffer_offset: 0,
+            row_pitch: 8,
+            slice_pitch: 16,
+            texture: TextureSubresource::whole(sint_tex, TextureAspect::Color),
+            extent: Extent3::texture_2d(2, 2),
+        },
+    )
+    .unwrap();
+    vk.copy_texture_to_buffer(
+        gfx,
+        &BufferTextureCopy {
+            buffer: read_resolved,
+            buffer_offset: 0,
+            row_pitch: 16,
+            slice_pitch: 64,
+            texture: TextureSubresource::whole(resolved_tex, TextureAspect::Color),
+            extent: Extent3::texture_2d(4, 4),
+        },
+    )
+    .unwrap();
+
+    // Verify TRANSFER_IN_PASS refusal.
+    let rt_view = vk
+        .create_texture_view(&TextureViewDesc::level_zero(
+            resolved_tex,
+            Format::R8G8B8A8Unorm,
+        ))
+        .unwrap();
+    vk.barriers(
+        gfx,
+        &[Barrier::texture(
+            resolved_tex,
+            full_color,
+            ResourceState::CopySource,
+            ResourceState::RenderTarget,
+        )],
+    )
+    .unwrap();
+    vk.begin_render_pass(
+        gfx,
+        &RenderPassDesc::color(&[ColorAttachment::load(rt_view)]),
+    )
+    .unwrap();
+    assert_eq!(
+        vk.fill_buffer(gfx, &BufferFill::whole(fill_buf, 64, 0)),
+        Err(GpuError::InvalidArgument("transfer inside a render pass"))
+    );
+    assert_eq!(
+        vk.clear_color_texture(gfx, resolved_tex, full_color, ClearColor::Float([0.0; 4])),
+        Err(GpuError::InvalidArgument("transfer inside a render pass"))
+    );
+    assert_eq!(
+        vk.resolve_texture(gfx, &dummy_resolve),
+        Err(GpuError::InvalidArgument("transfer inside a render pass"))
+    );
+    vk.end_render_pass(gfx).unwrap();
+
+    vk.end_command_list(gfx).unwrap();
+    vk.end_command_list(cmp).unwrap();
+    vk.end_command_list(cpy).unwrap();
+    vk.submit(&SubmitDesc::new(&[cpy, gfx]).signalling(fence, 1))
+        .unwrap();
+    vk.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+
+    let read_all = |buf, len| {
+        let mut out = vec![0u8; len];
+        let mut map = vk.map_buffer(buf, 0, len as u64).unwrap();
+        map.read(0, &mut out).unwrap();
+        vk.unmap_buffer(map);
+        out
+    };
+
+    // Check Copy-list fill_buffer.
+    let copy_bytes = read_all(read_16, 16);
+    for chunk in copy_bytes.chunks_exact(4) {
+        assert_eq!(u32::from_le_bytes(chunk.try_into().unwrap()), 0xCAFE_BABE);
+    }
+
+    // Check subrange fill_buffer [16, 48) with untouched sentinels outside.
+    let fill_bytes = read_all(read_64, 64);
+    for (idx, chunk) in fill_bytes.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+        let expected = if (4..12).contains(&idx) {
+            0xDEAD_BEEF
+        } else {
+            0x1122_3344
+        };
+        assert_eq!(word, expected, "dword {idx}");
+    }
+
+    // Check mip0/layer0 untouched (0) and mip1/layer1 cleared ([255, 128, 64, 255] ±1).
+    let m0 = read_all(read_mip0, 64);
+    assert!(m0.iter().all(|&b| b == 0), "mip0/layer0 should stay 0");
+    let m1 = read_all(read_mip1, 16);
+    for px in m1.chunks_exact(4) {
+        assert_eq!(px[0], 255);
+        assert!(px[1].abs_diff(128) <= 1, "g={}", px[1]);
+        assert!(px[2].abs_diff(64) <= 1, "b={}", px[2]);
+        assert_eq!(px[3], 255);
+    }
+
+    // Check exact R32Uint and R32Sint clears above 2^24.
+    let ub = read_all(read_uint, 16);
+    for chunk in ub.chunks_exact(4) {
+        assert_eq!(u32::from_le_bytes(chunk.try_into().unwrap()), EXACT_UINT);
+    }
+    let sb = read_all(read_sint, 16);
+    for chunk in sb.chunks_exact(4) {
+        assert_eq!(i32::from_le_bytes(chunk.try_into().unwrap()), EXACT_INT);
+    }
+
+    // Check MSAA resolve output.
+    let res = read_all(read_resolved, 64);
+    for px in res.chunks_exact(4) {
+        assert_eq!(px, &[0, 255, 0, 255]);
+    }
+
+    // 5. Destroyed-resource liveness check at submit time.
+    let temp_buf = vk.create_buffer(&BufferDesc::new(16, copy_rw)).unwrap();
+    let live_list = vk.create_command_list(CommandListKind::Graphics).unwrap();
+    vk.begin_command_list(live_list).unwrap();
+    vk.barriers(
+        live_list,
+        &[Barrier::buffer(
+            temp_buf,
+            ResourceState::Common,
+            ResourceState::CopyDest,
+        )],
+    )
+    .unwrap();
+    vk.fill_buffer(live_list, &BufferFill::whole(temp_buf, 16, 1))
+        .unwrap();
+    vk.end_command_list(live_list).unwrap();
+    vk.destroy_buffer(temp_buf);
+    assert_eq!(
+        vk.submit(&SubmitDesc::new(&[live_list])),
+        Err(GpuError::InvalidHandle)
+    );
+
+    vk.destroy_command_list(live_list);
+    vk.destroy_texture_view(rt_view);
+    vk.destroy_fence(fence);
+    vk.destroy_command_list(cpy);
+    vk.destroy_command_list(cmp);
+    vk.destroy_command_list(gfx);
+    vk.destroy_buffer(read_resolved);
+    vk.destroy_texture(resolved_tex);
+    vk.destroy_texture(msaa_tex);
+    vk.destroy_buffer(read_sint);
+    vk.destroy_buffer(read_uint);
+    vk.destroy_texture(sint_tex);
+    vk.destroy_texture(uint_tex);
+    vk.destroy_buffer(read_mip1);
+    vk.destroy_buffer(read_mip0);
+    vk.destroy_texture(mip_tex);
+    vk.destroy_buffer(read_16);
+    vk.destroy_buffer(read_64);
+    vk.destroy_buffer(copy_fill_buf);
+    vk.destroy_buffer(fill_buf);
+    drop(vk);
+    assert_validation_clean(before);
+}

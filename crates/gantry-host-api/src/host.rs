@@ -59,10 +59,10 @@
 //! slices and are not expressible here yet.
 
 use crate::command::{
-    Barrier, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable, DispatchArgs,
-    DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs, RenderPassDesc, RenderPassDescEx,
-    RootConstants, RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, VertexBufferView,
-    Viewport,
+    Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, CommandListKind,
+    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs,
+    RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
+    TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use crate::descriptor::{Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange};
 use crate::device::{AdapterInfo, DeviceInfo, Features};
@@ -78,8 +78,8 @@ use crate::pipeline::{
 };
 use crate::query::{QueryHeapDesc, QueryRange};
 use crate::resource::{
-    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements, TextureDesc,
-    TextureViewDesc,
+    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements, SubresourceRange,
+    TextureDesc, TextureViewDesc,
 };
 use crate::sparse::{TileMapping, TilePoolDesc};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
@@ -1080,5 +1080,59 @@ pub trait HostGpu: Send + Sync {
     ) -> GpuResult<TextureId> {
         let _ = (heap, offset, desc);
         Err(crate::GpuError::Unsupported("placed resources"))
+    }
+
+    // ── transfer clears and resolve ──────────────────────────────────────────
+
+    /// Resolve a multisampled colour texture into a single-sampled colour texture
+    /// outside a render pass.
+    ///
+    /// Source must be in [`ResourceState::CopySource`](crate::resource::ResourceState::CopySource)
+    /// and destination in [`ResourceState::CopyDest`](crate::resource::ResourceState::CopyDest).
+    /// Both windows must address a single mip level with matching layer counts,
+    /// matching colour format, and `src.sample_count > 1` / `dst.sample_count == 1`.
+    ///
+    /// Requires [`Features::transfer_clears_and_resolve`]; default answers
+    /// `Unsupported("transfer clears and resolve")`.
+    fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
+        let _ = (list, resolve);
+        Err(crate::GpuError::Unsupported("transfer clears and resolve"))
+    }
+
+    /// Fill a 4-byte-aligned range of a buffer with a repeating 32-bit `data` word
+    /// outside a render pass.
+    ///
+    /// The buffer must carry [`BufferUsage::copy_dest`](crate::resource::BufferUsage::copy_dest)
+    /// and be in [`ResourceState::CopyDest`](crate::resource::ResourceState::CopyDest).
+    /// `fill.offset` and `fill.size` must be multiples of 4, `fill.size` must be
+    /// non-zero, and `fill.offset + fill.size` must not exceed the buffer's size.
+    ///
+    /// Requires [`Features::transfer_clears_and_resolve`]; default answers
+    /// `Unsupported("transfer clears and resolve")`.
+    fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+        let _ = (list, fill);
+        Err(crate::GpuError::Unsupported("transfer clears and resolve"))
+    }
+
+    /// Clear a colour texture subresource window to an exact [`ClearColor`] outside
+    /// a render pass.
+    ///
+    /// The texture must carry [`TextureUsage::copy_dest`](crate::resource::TextureUsage::copy_dest),
+    /// be in [`ResourceState::CopyDest`](crate::resource::ResourceState::CopyDest),
+    /// and have an uncompressed colour format. [`ClearColor`] variant must match
+    /// the format class (`Float` for non-integer, `Uint` for unsigned integer,
+    /// `Int` for signed integer).
+    ///
+    /// Requires [`Features::transfer_clears_and_resolve`]; default answers
+    /// `Unsupported("transfer clears and resolve")`.
+    fn clear_color_texture(
+        &self,
+        list: CommandListId,
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    ) -> GpuResult<()> {
+        let _ = (list, texture, subresource, color);
+        Err(crate::GpuError::Unsupported("transfer clears and resolve"))
     }
 }

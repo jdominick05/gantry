@@ -21,7 +21,8 @@
 
 use ash::vk;
 use gantry_host_api::command::{
-    BufferTextureCopy, Extent3, Offset3, TextureCopy, TextureSubresource,
+    BufferTextureCopy, ClearColor, Extent3, Offset3, TextureCopy, TextureResolve,
+    TextureSubresource,
 };
 use gantry_host_api::device::{
     is_supported_sample_count, A8Path, A8Support, Features as HostFeatures,
@@ -35,6 +36,7 @@ use gantry_host_api::resource::{
 };
 use gantry_host_api::{BufferId, GpuError, GpuResult, TextureId, TextureViewId};
 
+use super::a8;
 use super::commands::Registry;
 use super::vk_error;
 use crate::barriers::{ImageWindow, ResourceState as VkState};
@@ -1481,6 +1483,152 @@ pub(crate) fn check_buffer_texture_copy(
         image_offset: offset(copy.texture.offset),
         image_extent: extent(copy.extent),
     })
+}
+
+/// Validate a multisample-to-single-sample colour resolve against RFC 0025
+/// section 3.1 (rules 4–20) and return the Vulkan region.
+pub(crate) fn check_texture_resolve(
+    resolve: &TextureResolve,
+    a8_rule: &A8Support,
+    desc: impl Fn(TextureId) -> GpuResult<TextureDesc>,
+) -> GpuResult<vk::ImageResolve> {
+    let src = desc(resolve.src.texture)?;
+    let dst = desc(resolve.dst.texture)?;
+    let (src_range, dst_range) = (resolve.src.subresource, resolve.dst.subresource);
+    if src_range.aspect != TextureAspect::Color || dst_range.aspect != TextureAspect::Color {
+        return invalid("resolve requires color aspect");
+    }
+    if src.format.is_depth()
+        || src.format.is_block_compressed()
+        || dst.format.is_depth()
+        || dst.format.is_block_compressed()
+    {
+        return invalid("resolve requires uncompressed color format");
+    }
+    if src_range.mip_count != 1 || dst_range.mip_count != 1 {
+        return invalid("resolve requires single mip level");
+    }
+    if src_range.layer_count == 0 || dst_range.layer_count == 0 {
+        return invalid("empty subresource window");
+    }
+    if src_range.layer_count != dst_range.layer_count {
+        return invalid("resolve layer counts differ");
+    }
+    if resolve.extent.width == 0 || resolve.extent.height == 0 || resolve.extent.depth == 0 {
+        return invalid("zero resolve extent");
+    }
+    inside(
+        &src,
+        (src_range.base_mip, src_range.mip_count),
+        (src_range.base_layer, src_range.layer_count),
+    )?;
+    inside(
+        &dst,
+        (dst_range.base_mip, dst_range.mip_count),
+        (dst_range.base_layer, dst_range.layer_count),
+    )?;
+    let outside =
+        |off: u32, size: u32, limit: u32| off.checked_add(size).is_none_or(|end| end > limit);
+    let (sw, sh, sd) = src.mip_extent(src_range.base_mip);
+    let (dw, dh, dd) = dst.mip_extent(dst_range.base_mip);
+    if outside(resolve.src.offset.x, resolve.extent.width, sw)
+        || outside(resolve.src.offset.y, resolve.extent.height, sh)
+        || outside(resolve.src.offset.z, resolve.extent.depth, sd)
+        || outside(resolve.dst.offset.x, resolve.extent.width, dw)
+        || outside(resolve.dst.offset.y, resolve.extent.height, dh)
+        || outside(resolve.dst.offset.z, resolve.extent.depth, dd)
+    {
+        return Err(GpuError::OutOfRange);
+    }
+    if src.sample_count <= 1 {
+        return invalid("resolve source must be multisampled");
+    }
+    if dst.sample_count != 1 {
+        return invalid("resolve destination must be single-sampled");
+    }
+    if resolve.src.texture == resolve.dst.texture {
+        return invalid("resolve source and destination must differ");
+    }
+    if src.dimension != dst.dimension {
+        return invalid("resolve dimensions differ");
+    }
+    if src.format != dst.format {
+        return invalid("resolve formats must match");
+    }
+    if src.format == Format::A8Unorm && a8_path(&src, a8_rule) != a8_path(&dst, a8_rule) {
+        return Err(GpuError::Unsupported("a8 cross-path resolve"));
+    }
+    if !src.usage.copy_source {
+        return invalid("source texture is not a copy source");
+    }
+    if !dst.usage.copy_dest {
+        return invalid("destination texture is not a copy destination");
+    }
+    Ok(vk::ImageResolve {
+        src_subresource: layers(src_range.aspect, src_range.base_mip, &src_range),
+        src_offset: offset(resolve.src.offset),
+        dst_subresource: layers(dst_range.aspect, dst_range.base_mip, &dst_range),
+        dst_offset: offset(resolve.dst.offset),
+        extent: extent(resolve.extent),
+    })
+}
+
+/// Validate a non-render-pass colour texture clear against RFC 0025 section 3.3
+/// (rules 4–10) and return the Vulkan subresource range and exact clear value.
+pub(crate) fn check_clear_color_texture(
+    texture: TextureId,
+    subresource: SubresourceRange,
+    color: ClearColor,
+    a8_rule: &A8Support,
+    desc: impl Fn(TextureId) -> GpuResult<TextureDesc>,
+) -> GpuResult<(vk::ImageSubresourceRange, vk::ClearColorValue)> {
+    let tex = desc(texture)?;
+    if !tex.usage.copy_dest {
+        return invalid("destination texture is not a copy destination");
+    }
+    if tex.format.is_depth() || tex.format.is_block_compressed() {
+        return invalid("clear color texture requires uncompressed color format");
+    }
+    if subresource.aspect != TextureAspect::Color {
+        return invalid("clear color texture requires color aspect");
+    }
+    if subresource.mip_count == 0 || subresource.layer_count == 0 {
+        return invalid("empty subresource window");
+    }
+    inside(
+        &tex,
+        (subresource.base_mip, subresource.mip_count),
+        (subresource.base_layer, subresource.layer_count),
+    )?;
+    let vk_color = match color {
+        ClearColor::Float(rgba) => {
+            if tex.format.is_integer() {
+                return invalid("clear color type does not match texture format");
+            }
+            let remapped = a8::fallback_clear(a8_path(&tex, a8_rule), rgba);
+            vk::ClearColorValue { float32: remapped }
+        }
+        ClearColor::Uint(v) => {
+            if !tex.format.is_unsigned_integer() {
+                return invalid("clear color type does not match texture format");
+            }
+            vk::ClearColorValue { uint32: v }
+        }
+        ClearColor::Int(v) => {
+            if !tex.format.is_signed_integer() {
+                return invalid("clear color type does not match texture format");
+            }
+            vk::ClearColorValue { int32: v }
+        }
+    };
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: subresource.base_mip,
+        level_count: subresource.mip_count,
+        base_array_layer: subresource.base_layer,
+        layer_count: subresource.layer_count,
+    };
+    Ok((range, vk_color))
 }
 
 /// Generational texture and view ids, and what each one names.

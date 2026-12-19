@@ -23,10 +23,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gantry_host_api::command::{
-    Barrier, BarrierTarget, BufferCopy, BufferRange, BufferTextureCopy, CommandListKind,
-    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs,
-    RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
-    TextureCopy, VertexBufferView, Viewport,
+    Barrier, BarrierTarget, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor,
+    CommandListKind, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, Extent3,
+    IndexBufferView, IndirectArgs, RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, TextureResolve, TextureSubresource, VertexBufferView,
+    Viewport,
 };
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
@@ -44,7 +45,8 @@ use gantry_host_api::pipeline::{
 };
 use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, TextureDesc, TextureUsage, TextureViewDesc,
+    BufferDesc, BufferUsage, Format, SubresourceRange, TextureAspect, TextureDesc, TextureUsage,
+    TextureViewDesc,
 };
 use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion};
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc};
@@ -581,6 +583,24 @@ impl HostGpu for Probe {
     fn dispatch_indirect_ex(&self, _: CommandListId, _: IndirectArgs) -> GpuResult<()> {
         Err(self.grew())
     }
+
+    fn resolve_texture(&self, _: CommandListId, _: &TextureResolve) -> GpuResult<()> {
+        Err(self.grew())
+    }
+
+    fn fill_buffer(&self, _: CommandListId, _: &BufferFill) -> GpuResult<()> {
+        Err(self.grew())
+    }
+
+    fn clear_color_texture(
+        &self,
+        _: CommandListId,
+        _: TextureId,
+        _: SubresourceRange,
+        _: ClearColor,
+    ) -> GpuResult<()> {
+        Err(self.grew())
+    }
 }
 
 fn fixture() -> Trace {
@@ -871,6 +891,21 @@ fn the_recording_host_forwards_every_growth_method() {
         host.set_blend_factor(list, [1.0, 0.5, 0.25, 1.0]),
         host.begin_render_pass_ex(list, &RenderPassDescEx::new(&[])),
         host.dispatch_indirect_ex(list, IndirectArgs::dispatches(0, 1, 12)),
+        host.resolve_texture(
+            list,
+            &TextureResolve::new(
+                TextureSubresource::whole(TextureId::new(0, 0), TextureAspect::Color),
+                TextureSubresource::whole(TextureId::new(1, 0), TextureAspect::Color),
+                Extent3::texture_2d(4, 4),
+            ),
+        ),
+        host.fill_buffer(list, &BufferFill::whole(BufferId::new(0, 0), 16, 0)),
+        host.clear_color_texture(
+            list,
+            TextureId::new(0, 0),
+            SubresourceRange::single(TextureAspect::Color),
+            ClearColor::Float([0.0; 4]),
+        ),
     ];
     for refusal in refusals {
         assert_eq!(refusal, Err(PROBE_GROWTH));
@@ -886,7 +921,7 @@ fn the_recording_host_forwards_every_growth_method() {
     ));
     assert_eq!(
         grown.load(Ordering::Relaxed),
-        32,
+        35,
         "every growth method reached the probe"
     );
 }

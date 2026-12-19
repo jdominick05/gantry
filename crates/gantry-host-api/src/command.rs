@@ -255,6 +255,81 @@ pub struct TextureCopy {
     pub extent: Extent3,
 }
 
+/// A multisample-to-single-sample colour texture resolve.
+///
+/// Mirrors [`TextureCopy`], with single-mip source and destination windows of
+/// identical layer count and matching colour format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureResolve {
+    /// The multisampled source texture, subresource window, and origin offset.
+    pub src: TextureSubresource,
+    /// The single-sampled destination texture, subresource window, and origin offset.
+    pub dst: TextureSubresource,
+    /// The texel extent to resolve from `src.offset` into `dst.offset`.
+    pub extent: Extent3,
+}
+
+impl TextureResolve {
+    /// Resolve `extent` texels from `src` into `dst`.
+    pub const fn new(src: TextureSubresource, dst: TextureSubresource, extent: Extent3) -> Self {
+        Self { src, dst, extent }
+    }
+}
+
+/// A repeating 32-bit dword fill over a byte range of a buffer.
+///
+/// `offset` and `size` are explicit byte counts (no sentinel "whole size"):
+/// both must be multiples of 4, `size` must be non-zero, and `offset + size`
+/// must fit within the destination buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferFill {
+    /// The destination buffer.
+    pub buffer: BufferId,
+    /// First byte to write; must be a multiple of 4.
+    pub offset: u64,
+    /// Number of bytes to write; must be non-zero and a multiple of 4.
+    pub size: u64,
+    /// The 32-bit value repeated across the range.
+    pub data: u32,
+}
+
+impl BufferFill {
+    /// Fill `size` bytes of `buffer` starting at `offset` with repeated `data`.
+    pub const fn new(buffer: BufferId, offset: u64, size: u64, data: u32) -> Self {
+        Self {
+            buffer,
+            offset,
+            size,
+            data,
+        }
+    }
+
+    /// Fill the entire `size` bytes of `buffer` from offset 0 with repeated `data`.
+    pub const fn whole(buffer: BufferId, size: u64, data: u32) -> Self {
+        Self::new(buffer, 0, size, data)
+    }
+
+    /// The exclusive end offset, saturating instead of wrapping.
+    pub const fn end(&self) -> u64 {
+        self.offset.saturating_add(self.size)
+    }
+}
+
+/// Exact colour value for [`HostGpu::clear_color_texture`](crate::HostGpu::clear_color_texture).
+///
+/// Separating float, unsigned-integer, and signed-integer payloads allows
+/// integer textures (including `R32Uint` and `R32Sint`) to clear bit-accurately
+/// without `f32` precision loss above `2^24`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClearColor {
+    /// Clear value for float, unorm, snorm, or sRGB colour formats.
+    Float([f32; 4]),
+    /// Clear value for unsigned integer (`Uint`) colour formats.
+    Uint([u32; 4]),
+    /// Clear value for signed integer (`Sint`) colour formats.
+    Int([i32; 4]),
+}
+
 /// A copy between a buffer and a texture.
 ///
 /// [`HostGpu::copy_buffer_to_texture`](crate::HostGpu::copy_buffer_to_texture)
@@ -1153,6 +1228,55 @@ mod tests {
                 dispatches.count_address
             ),
             (0x6000, 8, 16, Some(0x7000))
+        );
+    }
+
+    #[test]
+    fn resolve_fill_and_clear_color_construct_cleanly() {
+        let src = TextureSubresource::whole(TextureId::new(1, 0), TextureAspect::Color);
+        let dst = TextureSubresource::whole(TextureId::new(2, 0), TextureAspect::Color)
+            .at(Offset3::new(4, 8, 0));
+        let ext = Extent3::texture_2d(16, 16);
+        let resolve = TextureResolve::new(src, dst, ext);
+        assert_eq!(resolve.src, src);
+        assert_eq!(resolve.dst, dst);
+        assert_eq!(resolve.extent, ext);
+
+        let buf = BufferId::new(3, 1);
+        let fill = BufferFill::new(buf, 16, 32, 0xDEAD_BEEF);
+        assert_eq!(fill.buffer, buf);
+        assert_eq!(fill.offset, 16);
+        assert_eq!(fill.size, 32);
+        assert_eq!(fill.data, 0xDEAD_BEEF);
+        assert_eq!(fill.end(), 48);
+
+        let whole = BufferFill::whole(buf, 64, 0x1234_5678);
+        assert_eq!(whole.offset, 0);
+        assert_eq!(whole.size, 64);
+        assert_eq!(whole.end(), 64);
+
+        let saturating = BufferFill::new(buf, u64::MAX - 4, 16, 0);
+        assert_eq!(saturating.end(), u64::MAX);
+
+        assert_eq!(
+            ClearColor::Float([1.0, 0.5, 0.25, 1.0]),
+            ClearColor::Float([1.0, 0.5, 0.25, 1.0])
+        );
+        assert_ne!(
+            ClearColor::Float([1.0, 0.0, 0.0, 1.0]),
+            ClearColor::Float([0.0, 0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            ClearColor::Uint([0x0100_0001, 2, 3, 4]),
+            ClearColor::Uint([0x0100_0001, 2, 3, 4])
+        );
+        assert_ne!(
+            ClearColor::Uint([1, 0, 0, 0]),
+            ClearColor::Int([1, 0, 0, 0])
+        );
+        assert_eq!(
+            ClearColor::Int([-0x0100_0001, 0, 0, 0]),
+            ClearColor::Int([-0x0100_0001, 0, 0, 0])
         );
     }
 }

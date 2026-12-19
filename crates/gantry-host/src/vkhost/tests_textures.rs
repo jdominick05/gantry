@@ -3,9 +3,10 @@
 
 use ash::vk::{self, Handle};
 use gantry_host_api::command::{
-    Barrier, BufferTextureCopy, CommandListKind, Extent3, Offset3, TextureCopy, TextureSubresource,
+    Barrier, BufferTextureCopy, ClearColor, CommandListKind, Extent3, Offset3, TextureCopy,
+    TextureResolve, TextureSubresource,
 };
-use gantry_host_api::device::Features as HostFeatures;
+use gantry_host_api::device::{A8Support, Features as HostFeatures};
 use gantry_host_api::resource::{
     copy_compatible, format_compatible, BufferDesc, BufferUsage, Format, ResourceState as N,
     SubresourceRange, TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
@@ -16,11 +17,11 @@ use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, TextureId};
 use super::collect_due;
 use super::commands::{check_barriers, Checked, Commands, Retired, Used};
 use super::textures::{
-    block_staging_plan, check_buffer_texture_copy, check_format_usage,
+    block_staging_plan, check_buffer_texture_copy, check_clear_color_texture, check_format_usage,
     check_format_usage_via_partner, check_image_limits, check_texture_barrier, check_texture_copy,
-    check_texture_desc, check_view, image_flags, image_format_list, image_query_error, image_usage,
-    image_view_formats, texture_state, view_usage, vk_format, TextureBarrier, TextureTable,
-    MAPPED_FORMATS,
+    check_texture_desc, check_texture_resolve, check_view, image_flags, image_format_list,
+    image_query_error, image_usage, image_view_formats, texture_state, view_usage, vk_format,
+    TextureBarrier, TextureTable, MAPPED_FORMATS,
 };
 use crate::barriers::{Barriers, ImageWindow, ResourceState as VkState};
 
@@ -2707,5 +2708,570 @@ fn depth_shader_resource_states_unify_on_read_only_depth_layout() {
     assert_eq!(
         texture_state(N::DepthStencilRead, &desc),
         Ok(Some(VkState::DepthReadSampled))
+    );
+}
+
+#[test]
+fn texture_resolve_validation_follows_rfc_0025() {
+    let usage = COPY_ONLY;
+    let msaa = TextureDesc {
+        sample_count: 4,
+        ..texture_2d(16, 16, Format::R8G8B8A8Unorm, usage).with_layers(2)
+    };
+    let single = texture_2d(16, 16, Format::R8G8B8A8Unorm, usage).with_layers(2);
+    let srgb = texture_2d(16, 16, Format::R8G8B8A8UnormSrgb, usage);
+    let depth_msaa = TextureDesc {
+        sample_count: 4,
+        ..texture_2d(16, 16, Format::D32Float, DEPTH_USAGE)
+    };
+    let depth_single = texture_2d(16, 16, Format::D32Float, DEPTH_USAGE);
+    let bc_single = texture_2d(16, 16, Format::Bc1Unorm, usage);
+    let tex_3d = TextureDesc::texture_3d(16, 16, 4, Format::R8G8B8A8Unorm, usage);
+    let no_src = texture_2d(
+        16,
+        16,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            render_target: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let no_src_msaa = TextureDesc {
+        sample_count: 4,
+        ..no_src
+    };
+    let a8_native_rule = A8Support {
+        native: TextureUsage {
+            copy_source: true,
+            ..TextureUsage::NONE
+        },
+        fallback: true,
+    };
+    let a8_msaa = TextureDesc {
+        sample_count: 4,
+        ..texture_2d(
+            16,
+            16,
+            Format::A8Unorm,
+            TextureUsage {
+                copy_source: true,
+                ..TextureUsage::NONE
+            },
+        )
+    };
+    let a8_fallback = texture_2d(
+        16,
+        16,
+        Format::A8Unorm,
+        TextureUsage {
+            copy_dest: true,
+            ..TextureUsage::NONE
+        },
+    );
+
+    let id = |i| TextureId::new(i, 0);
+    let lookup = |tid: TextureId| match tid.index() {
+        0 => Ok(msaa),
+        1 => Ok(single),
+        2 => Ok(srgb),
+        3 => Ok(depth_msaa),
+        4 => Ok(depth_single),
+        5 => Ok(bc_single),
+        6 => Ok(tex_3d),
+        7 => Ok(no_src_msaa),
+        8 => Ok(no_src),
+        9 => Ok(a8_msaa),
+        10 => Ok(a8_fallback),
+        _ => Err(GpuError::InvalidHandle),
+    };
+    let sub =
+        |tid: TextureId, aspect, base_mip, mip_count, base_layer, layer_count| TextureSubresource {
+            texture: tid,
+            subresource: SubresourceRange {
+                aspect,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+            },
+            offset: Offset3::ZERO,
+        };
+    let rule = A8Support::NONE;
+    let ext = Extent3::texture_2d(16, 16);
+
+    // Valid single-layer and multi-layer 4x -> 1x resolves.
+    let region = check_texture_resolve(
+        &TextureResolve::new(
+            sub(id(0), TextureAspect::Color, 0, 1, 0, 2),
+            sub(id(1), TextureAspect::Color, 0, 1, 0, 2),
+            ext,
+        ),
+        &rule,
+        lookup,
+    )
+    .unwrap();
+    assert_eq!(region.src_subresource.layer_count, 2);
+    assert_eq!(region.dst_subresource.layer_count, 2);
+    assert_eq!(region.extent.width, 16);
+    assert_eq!(region.extent.height, 16);
+
+    // Error rules.
+    let err = |r, rule: &A8Support| check_texture_resolve(&r, rule, lookup).err();
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Depth, 0, 1, 0, 1),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument("resolve requires color aspect"))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(3), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(4), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument(
+            "resolve requires uncompressed color format"
+        ))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(5), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument(
+            "resolve requires uncompressed color format"
+        ))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 2, 0, 1),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument(
+            "resolve requires single mip level"
+        ))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 0),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 0),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument("empty subresource window"))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 2),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument("resolve layer counts differ"))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 1),
+                Extent3::texture_2d(0, 16),
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument("zero resolve extent"))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 1, 2),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 2),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::OutOfRange)
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 1).at(Offset3::new(8, 0, 0)),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::OutOfRange)
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument(
+            "resolve source must be multisampled"
+        ))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument(
+            "resolve destination must be single-sampled"
+        ))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(6), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument("resolve dimensions differ"))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(2), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument("resolve formats must match"))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(9), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(10), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &a8_native_rule,
+        ),
+        Some(GpuError::Unsupported("a8 cross-path resolve"))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(7), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(1), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument(
+            "source texture is not a copy source"
+        ))
+    );
+    assert_eq!(
+        err(
+            TextureResolve::new(
+                sub(id(0), TextureAspect::Color, 0, 1, 0, 1),
+                sub(id(8), TextureAspect::Color, 0, 1, 0, 1),
+                ext,
+            ),
+            &rule,
+        ),
+        Some(GpuError::InvalidArgument(
+            "destination texture is not a copy destination"
+        ))
+    );
+}
+
+#[test]
+fn clear_color_texture_validation_follows_rfc_0025() {
+    let usage = COPY_ONLY;
+    let rgba = texture_2d(8, 8, Format::R8G8B8A8Unorm, usage)
+        .with_mips(2)
+        .with_layers(2);
+    let r32f = texture_2d(8, 8, Format::R32Float, usage);
+    let r32u = texture_2d(8, 8, Format::R32Uint, usage);
+    let r32s = texture_2d(8, 8, Format::R32Sint, usage);
+    let msaa = TextureDesc {
+        sample_count: 4,
+        ..texture_2d(8, 8, Format::R8G8B8A8Unorm, usage)
+    };
+    let no_dst = texture_2d(
+        8,
+        8,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            render_target: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let depth = texture_2d(8, 8, Format::D32Float, DEPTH_USAGE);
+    let bc = texture_2d(8, 8, Format::Bc1Unorm, usage);
+    let a8 = texture_2d(
+        8,
+        8,
+        Format::A8Unorm,
+        TextureUsage {
+            copy_dest: true,
+            ..TextureUsage::NONE
+        },
+    );
+
+    let id = |i| TextureId::new(i, 0);
+    let lookup = |tid: TextureId| match tid.index() {
+        0 => Ok(rgba),
+        1 => Ok(r32f),
+        2 => Ok(r32u),
+        3 => Ok(r32s),
+        4 => Ok(msaa),
+        5 => Ok(no_dst),
+        6 => Ok(depth),
+        7 => Ok(bc),
+        8 => Ok(a8),
+        _ => Err(GpuError::InvalidHandle),
+    };
+    let full = SubresourceRange::single(TextureAspect::Color);
+    let fallback_rule = A8Support {
+        native: TextureUsage::NONE,
+        fallback: true,
+    };
+
+    // Valid Float (multi-mip/multi-layer), R32Float, exact Uint/Int above 2^24, MSAA.
+    let (range, val) = check_clear_color_texture(
+        id(0),
+        SubresourceRange::whole(TextureAspect::Color, 2, 2),
+        ClearColor::Float([1.0, 0.5, 0.25, 0.75]),
+        &A8Support::NONE,
+        lookup,
+    )
+    .unwrap();
+    assert_eq!(range.level_count, 2);
+    assert_eq!(range.layer_count, 2);
+    assert_eq!(unsafe { val.float32 }, [1.0, 0.5, 0.25, 0.75]);
+
+    assert!(check_clear_color_texture(
+        id(1),
+        full,
+        ClearColor::Float([2.5, 0.0, 0.0, 0.0]),
+        &A8Support::NONE,
+        lookup,
+    )
+    .is_ok());
+    let (_, uval) = check_clear_color_texture(
+        id(2),
+        full,
+        ClearColor::Uint([0x1234_5679, 0, 0, 0]),
+        &A8Support::NONE,
+        lookup,
+    )
+    .unwrap();
+    assert_eq!(unsafe { uval.uint32 }, [0x1234_5679, 0, 0, 0]);
+    let (_, sval) = check_clear_color_texture(
+        id(3),
+        full,
+        ClearColor::Int([-0x1234_5679, 0, 0, 0]),
+        &A8Support::NONE,
+        lookup,
+    )
+    .unwrap();
+    assert_eq!(unsafe { sval.int32 }, [-0x1234_5679, 0, 0, 0]);
+    assert!(check_clear_color_texture(
+        id(4),
+        full,
+        ClearColor::Float([0.0, 1.0, 0.0, 1.0]),
+        &A8Support::NONE,
+        lookup,
+    )
+    .is_ok());
+
+    // A8Unorm fallback remap: rgba[3] -> red channel.
+    let (_, a8val) = check_clear_color_texture(
+        id(8),
+        full,
+        ClearColor::Float([0.1, 0.2, 0.3, 0.8]),
+        &fallback_rule,
+        lookup,
+    )
+    .unwrap();
+    assert_eq!(unsafe { a8val.float32 }, [0.8, 0.0, 0.0, 0.0]);
+
+    // Refusals.
+    assert_eq!(
+        check_clear_color_texture(
+            id(5),
+            full,
+            ClearColor::Float([0.0; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "destination texture is not a copy destination"
+        ))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(6),
+            full,
+            ClearColor::Float([0.0; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "clear color texture requires uncompressed color format"
+        ))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(7),
+            full,
+            ClearColor::Float([0.0; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "clear color texture requires uncompressed color format"
+        ))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(0),
+            SubresourceRange::single(TextureAspect::Depth),
+            ClearColor::Float([0.0; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "clear color texture requires color aspect"
+        ))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(0),
+            SubresourceRange {
+                aspect: TextureAspect::Color,
+                base_mip: 0,
+                mip_count: 0,
+                base_layer: 0,
+                layer_count: 1,
+            },
+            ClearColor::Float([0.0; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument("empty subresource window"))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(0),
+            SubresourceRange {
+                aspect: TextureAspect::Color,
+                base_mip: 1,
+                mip_count: 2,
+                base_layer: 0,
+                layer_count: 1,
+            },
+            ClearColor::Float([0.0; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::OutOfRange)
+    );
+    // Mismatched ClearColor variants for all 3 classes.
+    assert_eq!(
+        check_clear_color_texture(
+            id(0),
+            full,
+            ClearColor::Uint([1; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "clear color type does not match texture format"
+        ))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(2),
+            full,
+            ClearColor::Float([1.0; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "clear color type does not match texture format"
+        ))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(2),
+            full,
+            ClearColor::Int([1; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "clear color type does not match texture format"
+        ))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(3),
+            full,
+            ClearColor::Uint([1; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "clear color type does not match texture format"
+        ))
+    );
+    assert_eq!(
+        check_clear_color_texture(
+            id(3),
+            full,
+            ClearColor::Float([1.0; 4]),
+            &A8Support::NONE,
+            lookup,
+        )
+        .err(),
+        Some(GpuError::InvalidArgument(
+            "clear color type does not match texture format"
+        ))
     );
 }

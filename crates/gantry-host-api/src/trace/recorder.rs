@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::command::{
-    Barrier, BarrierTarget, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable,
-    DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs, RenderPassDesc,
-    RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc, TextureCopy,
-    VertexBufferView, Viewport,
+    Barrier, BarrierTarget, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, CommandListKind,
+    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs,
+    RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
+    TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use crate::descriptor::{Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange};
 use crate::device::{AdapterInfo, Api, DeviceInfo, Features};
@@ -26,7 +26,7 @@ use crate::pipeline::{
 use crate::query::{QueryHeapDesc, QueryRange};
 use crate::resource::{
     BufferDesc, GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements,
-    TextureDesc, TextureViewDesc,
+    SubresourceRange, TextureDesc, TextureViewDesc,
 };
 use crate::sparse::{TileMapping, TilePoolDesc};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
@@ -1159,5 +1159,27 @@ impl HostGpu for RecordingHost {
     ) -> GpuResult<TextureId> {
         self.outside("create_placed_texture");
         self.inner.create_placed_texture(heap, offset, desc)
+    }
+
+    fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
+        self.outside("resolve_texture");
+        self.inner.resolve_texture(list, resolve)
+    }
+
+    fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+        self.outside("fill_buffer");
+        self.inner.fill_buffer(list, fill)
+    }
+
+    fn clear_color_texture(
+        &self,
+        list: CommandListId,
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    ) -> GpuResult<()> {
+        self.outside("clear_color_texture");
+        self.inner
+            .clear_color_texture(list, texture, subresource, color)
     }
 }

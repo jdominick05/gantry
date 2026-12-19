@@ -142,6 +142,7 @@ impl MockHost {
                 // RFC 0012 section 8: MockHost opts in to typed buffer views
                 // and enforces the shared rows 1-9, as for texture_compression_bc.
                 typed_buffer_views: true,
+                transfer_clears_and_resolve: false,
                 ..Features::minimal()
             },
             token: HostToken::new(NEXT_HOST_TOKEN.fetch_add(1, Ordering::Relaxed)),

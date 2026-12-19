@@ -131,11 +131,11 @@ use std::mem::discriminant;
 use std::sync::Arc;
 
 use crate::command::{
-    Barrier, BufferCopy, BufferRange, BufferTextureCopy, ColorAttachment, CommandListKind,
-    DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, Extent3,
-    IndexBufferView, IndexFormat, IndirectArgs, LoadOp, Offset3, Rect, RenderPassDesc,
-    RenderPassDescEx, ScissorRect, StoreOp, SubmitDesc, TextureCopy, TextureSubresource,
-    VertexBufferView, Viewport,
+    Barrier, BufferCopy, BufferFill, BufferRange, BufferTextureCopy, ClearColor, ColorAttachment,
+    CommandListKind, DepthAttachment, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs,
+    Extent3, IndexBufferView, IndexFormat, IndirectArgs, LoadOp, Offset3, Rect, RenderPassDesc,
+    RenderPassDescEx, ScissorRect, StoreOp, SubmitDesc, TextureCopy, TextureResolve,
+    TextureSubresource, VertexBufferView, Viewport,
 };
 use crate::descriptor::{
     AddressMode, BorderColor, BufferView, CompareOp, Descriptor, DescriptorCopy,
@@ -551,6 +551,7 @@ const CASES: &[Entry] = &cases![
     Contract indirect_dispatch_ex_follows_its_flags,
     Contract read_only_depth_attachment_rules,
     Contract placed_resources_follow_their_flag,
+    Contract transfer_clears_and_resolve_follow_their_flag,
 ];
 
 /// Run each case the profile covers on its own fresh host, printing its name
@@ -8536,6 +8537,358 @@ fn placed_resources_follow_their_flag(cx: &Cx<'_>) {
     host.destroy_buffer(placed_buf);
 }
 
+/// `resolve_texture`, `fill_buffer`, and `clear_color_texture` follow
+/// `Features::transfer_clears_and_resolve` (RFC 0025).
+fn transfer_clears_and_resolve_follow_their_flag(cx: &Cx<'_>) {
+    let host = cx.host;
+    let buf = host
+        .create_buffer(&BufferDesc::new(
+            64,
+            BufferUsage {
+                copy_source: true,
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .unwrap();
+    let tex_usage = TextureUsage {
+        copy_source: true,
+        copy_dest: true,
+        render_target: true,
+        ..TextureUsage::NONE
+    };
+    let color_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            tex_usage,
+        ))
+        .unwrap();
+    let graphics = host.create_command_list(CommandListKind::Graphics).unwrap();
+    let compute = host.create_command_list(CommandListKind::Compute).unwrap();
+    let copy = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(graphics).unwrap();
+    host.begin_command_list(compute).unwrap();
+    host.begin_command_list(copy).unwrap();
+
+    let color_range = SubresourceRange::single(TextureAspect::Color);
+    let resolve_src = TextureSubresource::whole(color_tex, TextureAspect::Color);
+    let resolve_dst = TextureSubresource::whole(color_tex, TextureAspect::Color);
+    let dummy_resolve = TextureResolve::new(resolve_src, resolve_dst, Extent3::texture_2d(4, 4));
+    let valid_fill = BufferFill::new(buf, 16, 32, 0xDEAD_BEEF);
+    let valid_clear = ClearColor::Float([0.0, 0.5, 1.0, 1.0]);
+
+    if !host.features().transfer_clears_and_resolve {
+        println!("conformance:   transfer clears and resolve not supported: refusal branch only");
+        for list in [graphics, compute, copy] {
+            cx.refused(
+                host.resolve_texture(list, &dummy_resolve),
+                GpuError::Unsupported("transfer clears and resolve"),
+            );
+            cx.refused(
+                host.fill_buffer(list, &valid_fill),
+                GpuError::Unsupported("transfer clears and resolve"),
+            );
+            cx.refused(
+                host.clear_color_texture(list, color_tex, color_range, valid_clear),
+                GpuError::Unsupported("transfer clears and resolve"),
+            );
+        }
+        // Refused calls leave every list recording.
+        host.end_command_list(graphics).unwrap();
+        host.end_command_list(compute).unwrap();
+        host.end_command_list(copy).unwrap();
+        host.destroy_command_list(copy);
+        host.destroy_command_list(compute);
+        host.destroy_command_list(graphics);
+        host.destroy_texture(color_tex);
+        host.destroy_buffer(buf);
+        return;
+    }
+
+    let srgb_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8UnormSrgb,
+            tex_usage,
+        ))
+        .unwrap();
+    let depth_tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::D32Float,
+            TextureUsage {
+                depth_stencil: true,
+                copy_dest: true,
+                copy_source: true,
+                ..TextureUsage::NONE
+            },
+        ))
+        .unwrap();
+    let msaa_tex = host
+        .create_texture(&TextureDesc {
+            sample_count: 4,
+            ..TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, tex_usage)
+        })
+        .ok();
+    let uint_tex = host
+        .create_texture(&TextureDesc::texture_2d(4, 4, Format::R32Uint, tex_usage))
+        .ok();
+    let sint_tex = host
+        .create_texture(&TextureDesc::texture_2d(4, 4, Format::R32Sint, tex_usage))
+        .ok();
+
+    // Key validation refusals (leave lists recording).
+    cx.refused_as(
+        host.fill_buffer(graphics, &BufferFill::new(buf, 2, 16, 1)),
+        GpuError::InvalidArgument("fill offset must be 4-byte aligned"),
+    );
+    cx.refused_as(
+        host.fill_buffer(graphics, &BufferFill::new(buf, 0, 0, 1)),
+        GpuError::InvalidArgument("fill size must be non-zero and 4-byte aligned"),
+    );
+    cx.refused_as(
+        host.fill_buffer(graphics, &BufferFill::new(buf, 0, 6, 1)),
+        GpuError::InvalidArgument("fill size must be non-zero and 4-byte aligned"),
+    );
+    cx.refused_as(
+        host.fill_buffer(graphics, &BufferFill::new(buf, 48, 32, 1)),
+        GpuError::OutOfRange,
+    );
+    cx.refused_as(
+        host.clear_color_texture(copy, color_tex, color_range, valid_clear),
+        GpuError::InvalidArgument("command list kind does not allow this"),
+    );
+    cx.refused_as(
+        host.clear_color_texture(
+            graphics,
+            color_tex,
+            SubresourceRange::single(TextureAspect::Depth),
+            valid_clear,
+        ),
+        GpuError::InvalidArgument("clear color texture requires color aspect"),
+    );
+    cx.refused_as(
+        host.clear_color_texture(
+            graphics,
+            depth_tex,
+            SubresourceRange::single(TextureAspect::Depth),
+            valid_clear,
+        ),
+        GpuError::InvalidArgument("clear color texture requires uncompressed color format"),
+    );
+    cx.refused_as(
+        host.clear_color_texture(graphics, color_tex, color_range, ClearColor::Uint([1; 4])),
+        GpuError::InvalidArgument("clear color type does not match texture format"),
+    );
+    if let Some(u) = uint_tex {
+        cx.refused_as(
+            host.clear_color_texture(graphics, u, color_range, valid_clear),
+            GpuError::InvalidArgument("clear color type does not match texture format"),
+        );
+    }
+    if let Some(s) = sint_tex {
+        cx.refused_as(
+            host.clear_color_texture(graphics, s, color_range, ClearColor::Uint([1; 4])),
+            GpuError::InvalidArgument("clear color type does not match texture format"),
+        );
+    }
+    cx.refused_as(
+        host.resolve_texture(copy, &dummy_resolve),
+        GpuError::InvalidArgument("command list kind does not allow this"),
+    );
+    cx.refused_as(
+        host.resolve_texture(compute, &dummy_resolve),
+        GpuError::InvalidArgument("command list kind does not allow this"),
+    );
+    cx.refused_as(
+        host.resolve_texture(
+            graphics,
+            &TextureResolve::new(
+                TextureSubresource::whole(color_tex, TextureAspect::Depth),
+                resolve_dst,
+                Extent3::texture_2d(4, 4),
+            ),
+        ),
+        GpuError::InvalidArgument("resolve requires color aspect"),
+    );
+    cx.refused_as(
+        host.resolve_texture(
+            graphics,
+            &TextureResolve::new(
+                TextureSubresource::whole(color_tex, TextureAspect::Color),
+                TextureSubresource::whole(srgb_tex, TextureAspect::Color),
+                Extent3::texture_2d(4, 4),
+            ),
+        ),
+        GpuError::InvalidArgument("resolve source must be multisampled"),
+    );
+    if let Some(msaa) = msaa_tex {
+        let msaa_src = TextureSubresource::whole(msaa, TextureAspect::Color);
+        cx.refused_as(
+            host.resolve_texture(
+                graphics,
+                &TextureResolve::new(msaa_src, msaa_src, Extent3::texture_2d(4, 4)),
+            ),
+            GpuError::InvalidArgument("resolve destination must be single-sampled"),
+        );
+        cx.refused_as(
+            host.resolve_texture(
+                graphics,
+                &TextureResolve::new(
+                    msaa_src,
+                    TextureSubresource::whole(srgb_tex, TextureAspect::Color),
+                    Extent3::texture_2d(4, 4),
+                ),
+            ),
+            GpuError::InvalidArgument("resolve formats must match"),
+        );
+    }
+
+    // Valid recordings.
+    host.barriers(
+        graphics,
+        &[
+            Barrier::buffer(buf, ResourceState::Common, ResourceState::CopyDest),
+            Barrier::texture(
+                color_tex,
+                color_range,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            ),
+        ],
+    )
+    .unwrap();
+    host.fill_buffer(graphics, &valid_fill).unwrap();
+    host.clear_color_texture(graphics, color_tex, color_range, valid_clear)
+        .unwrap();
+    if let Some(u) = uint_tex {
+        host.barriers(
+            graphics,
+            &[Barrier::texture(
+                u,
+                color_range,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            )],
+        )
+        .unwrap();
+        host.clear_color_texture(graphics, u, color_range, ClearColor::Uint([16_777_217; 4]))
+            .unwrap();
+    }
+    if let Some(s) = sint_tex {
+        host.barriers(
+            graphics,
+            &[Barrier::texture(
+                s,
+                color_range,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            )],
+        )
+        .unwrap();
+        host.clear_color_texture(graphics, s, color_range, ClearColor::Int([-16_777_217; 4]))
+            .unwrap();
+    }
+    if let Some(msaa) = msaa_tex {
+        host.barriers(
+            graphics,
+            &[Barrier::texture(
+                msaa,
+                color_range,
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            )],
+        )
+        .unwrap();
+        host.clear_color_texture(graphics, msaa, color_range, valid_clear)
+            .unwrap();
+        host.barriers(
+            graphics,
+            &[Barrier::texture(
+                msaa,
+                color_range,
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            )],
+        )
+        .unwrap();
+        host.resolve_texture(
+            graphics,
+            &TextureResolve::new(
+                TextureSubresource::whole(msaa, TextureAspect::Color),
+                TextureSubresource::whole(color_tex, TextureAspect::Color),
+                Extent3::texture_2d(4, 4),
+            ),
+        )
+        .unwrap();
+    }
+
+    // Open render pass refuses all three.
+    let color_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(
+            color_tex,
+            Format::R8G8B8A8Unorm,
+        ))
+        .unwrap();
+    host.barriers(
+        graphics,
+        &[Barrier::texture(
+            color_tex,
+            color_range,
+            ResourceState::CopyDest,
+            ResourceState::RenderTarget,
+        )],
+    )
+    .unwrap();
+    host.begin_render_pass(
+        graphics,
+        &RenderPassDesc::color(&[ColorAttachment::load(color_view)]),
+    )
+    .unwrap();
+    cx.refused_as(
+        host.fill_buffer(graphics, &valid_fill),
+        GpuError::InvalidArgument("transfer inside a render pass"),
+    );
+    cx.refused_as(
+        host.clear_color_texture(graphics, color_tex, color_range, valid_clear),
+        GpuError::InvalidArgument("transfer inside a render pass"),
+    );
+    cx.refused_as(
+        host.resolve_texture(graphics, &dummy_resolve),
+        GpuError::InvalidArgument("transfer inside a render pass"),
+    );
+    host.end_render_pass(graphics).unwrap();
+
+    // `fill_buffer` is also allowed on `Copy`.
+    host.fill_buffer(copy, &valid_fill).unwrap();
+
+    host.end_command_list(graphics).unwrap();
+    host.end_command_list(compute).unwrap();
+    host.end_command_list(copy).unwrap();
+
+    host.destroy_texture_view(color_view);
+    if let Some(s) = sint_tex {
+        host.destroy_texture(s);
+    }
+    if let Some(u) = uint_tex {
+        host.destroy_texture(u);
+    }
+    if let Some(msaa) = msaa_tex {
+        host.destroy_texture(msaa);
+    }
+    host.destroy_texture(depth_tex);
+    host.destroy_texture(srgb_tex);
+    host.destroy_command_list(copy);
+    host.destroy_command_list(compute);
+    host.destroy_command_list(graphics);
+    host.destroy_texture(color_tex);
+    host.destroy_buffer(buf);
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -8789,7 +9142,7 @@ mod tests {
     /// blending, #227, standard vertex formats, #229, and optional compute
     /// subgroup size, #238, the sampler mirror-once flag, #274, and the
     /// mesh-shader group, RFC 0014 H1).
-    const EVERY_CASE: [&str; 48] = [
+    const EVERY_CASE: [&str; 49] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -8838,6 +9191,7 @@ mod tests {
         "indirect_dispatch_ex_follows_its_flags",
         "read_only_depth_attachment_rules",
         "placed_resources_follow_their_flag",
+        "transfer_clears_and_resolve_follow_their_flag",
     ];
 
     /// The cases the portable profile runs: the documented contract.
@@ -8849,7 +9203,7 @@ mod tests {
     /// optional compute subgroup size, optional graphics subgroup size,
     /// structured buffer views, extended uncompressed and BC1-BC7 formats,
     /// and RFC 0014's mesh-shader group.
-    const PORTABLE: [&str; 36] = [
+    const PORTABLE: [&str; 37] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -8886,6 +9240,7 @@ mod tests {
         "indirect_dispatch_ex_follows_its_flags",
         "read_only_depth_attachment_rules",
         "placed_resources_follow_their_flag",
+        "transfer_clears_and_resolve_follow_their_flag",
     ];
 
     #[test]
