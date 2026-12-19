@@ -139,6 +139,7 @@
 //! | Dual-source blend | — (`BlendFactor::Src1*`) | `"dual source blend"` | `dual_source_blend` |
 //! | Sparse render targets | `begin_render_pass_ex` (`render_target_slots` with `None` holes) | `"sparse render targets"` | `sparse_render_targets` |
 //! | Multi / counted indirect dispatch | `dispatch_indirect_ex` | `"indirect dispatch multi"` / `"indirect dispatch count"` | `indirect_dispatch_multi` / `indirect_dispatch_count` |
+//! | Transfer clears and resolve | `resolve_texture`, `fill_buffer`, `clear_color_texture` | `"transfer clears and resolve"` | `transfer_clears_and_resolve` |
 //!
 //! [RFC 0009]: https://github.com/jdominick05/gantry/blob/main/docs/rfc/0009-hostgpu-api-growth.md
 //!
@@ -189,7 +190,7 @@ pub mod sparse;
 pub mod swapchain;
 pub mod trace;
 
-pub use command::RenderPassDescEx;
+pub use command::{BufferFill, ClearColor, RenderPassDescEx, TextureResolve};
 pub use conformance::{
     Counters, conformance, conformance_with_counters, conformance_with_fixtures,
 };

@@ -1259,3 +1259,90 @@ fn pipeline_cache_blob_validation_rejects_truncated_wrong_header_and_mismatch() 
         uuid
     ));
 }
+
+#[test]
+fn fill_buffer_validation_follows_rfc_0025() {
+    let dst_id = BufferId::new(0, 0);
+    let no_dst_id = BufferId::new(1, 0);
+    let lookup = |id: BufferId| {
+        if id == dst_id {
+            Ok(BufferDesc::new(
+                64,
+                BufferUsage {
+                    copy_dest: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+        } else if id == no_dst_id {
+            Ok(BufferDesc::new(
+                64,
+                BufferUsage {
+                    copy_source: true,
+                    ..BufferUsage::NONE
+                },
+            ))
+        } else {
+            Err(GpuError::InvalidHandle)
+        }
+    };
+
+    // Valid whole and subrange fills.
+    assert_eq!(
+        check_fill_buffer(&BufferFill::whole(dst_id, 64, 0xDEAD_BEEF), lookup),
+        Ok(())
+    );
+    assert_eq!(
+        check_fill_buffer(&BufferFill::new(dst_id, 16, 32, 0x1234_5678), lookup),
+        Ok(())
+    );
+    assert_eq!(
+        check_fill_buffer(&BufferFill::new(dst_id, 60, 4, 0), lookup),
+        Ok(())
+    );
+
+    // Invalid handle.
+    assert_eq!(
+        check_fill_buffer(&BufferFill::whole(BufferId::new(9, 0), 16, 0), lookup),
+        Err(GpuError::InvalidHandle)
+    );
+    // Missing copy_dest.
+    assert_eq!(
+        check_fill_buffer(&BufferFill::whole(no_dst_id, 16, 0), lookup),
+        Err(GpuError::InvalidArgument(
+            "destination buffer is not a copy destination"
+        ))
+    );
+    // Unaligned offset.
+    assert_eq!(
+        check_fill_buffer(&BufferFill::new(dst_id, 2, 16, 0), lookup),
+        Err(GpuError::InvalidArgument(
+            "fill offset must be 4-byte aligned"
+        ))
+    );
+    // Zero size and unaligned size.
+    assert_eq!(
+        check_fill_buffer(&BufferFill::new(dst_id, 0, 0, 0), lookup),
+        Err(GpuError::InvalidArgument(
+            "fill size must be non-zero and 4-byte aligned"
+        ))
+    );
+    assert_eq!(
+        check_fill_buffer(&BufferFill::new(dst_id, 0, 6, 0), lookup),
+        Err(GpuError::InvalidArgument(
+            "fill size must be non-zero and 4-byte aligned"
+        ))
+    );
+    // offset >= size, OOB, and overflow.
+    assert_eq!(
+        check_fill_buffer(&BufferFill::new(dst_id, 64, 4, 0), lookup),
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(
+        check_fill_buffer(&BufferFill::new(dst_id, 48, 32, 0), lookup),
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(
+        check_fill_buffer(&BufferFill::new(dst_id, u64::MAX - 3, 4, 0), lookup),
+        Err(GpuError::OutOfRange)
+    );
+}

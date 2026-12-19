@@ -73,7 +73,9 @@ impl Hasher for FxHasher {
 
 pub(crate) type FastSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
-use gantry_host_api::command::{Barrier, BarrierTarget, BufferCopy, CommandListKind, SubmitDesc};
+use gantry_host_api::command::{
+    Barrier, BarrierTarget, BufferCopy, BufferFill, CommandListKind, SubmitDesc,
+};
 use gantry_host_api::descriptor::DescriptorRange;
 use gantry_host_api::handle::{CommandListTag, FenceTag, Id};
 use gantry_host_api::resource::{BufferDesc, ResourceState, TextureDesc};
@@ -884,6 +886,39 @@ pub(crate) fn check_copy(
     }
     if copy.overlaps() {
         return Err(GpuError::InvalidArgument("overlapping buffer copy"));
+    }
+    Ok(())
+}
+
+/// Validate a repeating 32-bit buffer fill against RFC 0025 section 3.2
+/// (rules 3–7).
+pub(crate) fn check_fill_buffer(
+    fill: &BufferFill,
+    desc: impl Fn(BufferId) -> GpuResult<BufferDesc>,
+) -> GpuResult<()> {
+    let dst = desc(fill.buffer)?;
+    if !dst.usage.copy_dest {
+        return Err(GpuError::InvalidArgument(
+            "destination buffer is not a copy destination",
+        ));
+    }
+    if fill.offset % 4 != 0 {
+        return Err(GpuError::InvalidArgument(
+            "fill offset must be 4-byte aligned",
+        ));
+    }
+    if fill.size == 0 || fill.size % 4 != 0 {
+        return Err(GpuError::InvalidArgument(
+            "fill size must be non-zero and 4-byte aligned",
+        ));
+    }
+    if fill.offset >= dst.size
+        || fill
+            .offset
+            .checked_add(fill.size)
+            .is_none_or(|end| end > dst.size)
+    {
+        return Err(GpuError::OutOfRange);
     }
     Ok(())
 }

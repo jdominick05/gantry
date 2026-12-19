@@ -138,10 +138,10 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 
 use ash::vk;
 use gantry_host_api::command::{
-    Barrier, BufferCopy, BufferTextureCopy, ColorAttachment, CommandListKind, DescriptorTable,
-    DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs, RenderPassDesc,
-    RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc, TextureCopy,
-    VertexBufferView, Viewport,
+    Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment,
+    CommandListKind, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView,
+    IndirectArgs, RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect,
+    SubmitDesc, TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, SamplerDesc, SamplerDescEx,
@@ -164,8 +164,8 @@ use gantry_host_api::pipeline::{
 use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, GpuAddress, HostToken, MappedRange, MemoryClass,
-    MemoryHeapDesc, MemoryRequirements, TextureDesc, TextureDimension, TextureViewDesc,
-    TextureViewDimension,
+    MemoryHeapDesc, MemoryRequirements, SubresourceRange, TextureDesc, TextureDimension,
+    TextureViewDesc, TextureViewDimension,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
@@ -178,8 +178,8 @@ use crate::sync::{barrier as memory_barrier, timeline_semaphore, Timeline};
 use crate::texture;
 
 use commands::{
-    check_barriers_with_separate, check_copy, Begin, Checked, Commands, List, ListState, Registry,
-    Retired, Used, WRONG_KIND,
+    check_barriers_with_separate, check_copy, check_fill_buffer, Begin, Checked, Commands, List,
+    ListState, Registry, Retired, Used, WRONG_KIND,
 };
 use draws::{
     check_clear, check_clear_depth_planes, check_dispatch, check_dispatch_indirect,
@@ -211,11 +211,12 @@ use shaders::{
 };
 use swapchain::{check_swapchain_view, presentable, Swapchains};
 use textures::{
-    a8_path, block_staging_plan, check_buffer_texture_copy, check_format_usage_via_partner,
-    check_image_limits, check_image_slot, check_storage_image_slot, check_texture_copy,
-    check_texture_desc_with_portability, check_view, full_aspect, image_flags, image_format_list,
-    image_query_error, image_usage, image_view_formats, srgb_partner, texture_state, view_usage,
-    view_vk_format, vk_format, TextureTable, FALLBACK_SLOT_SWIZZLE,
+    a8_path, block_staging_plan, check_buffer_texture_copy, check_clear_color_texture,
+    check_format_usage_via_partner, check_image_limits, check_image_slot, check_storage_image_slot,
+    check_texture_copy, check_texture_desc_with_portability, check_texture_resolve, check_view,
+    full_aspect, image_flags, image_format_list, image_query_error, image_usage,
+    image_view_formats, srgb_partner, texture_state, view_usage, view_vk_format, vk_format,
+    TextureTable, FALLBACK_SLOT_SWIZZLE,
 };
 pub use textures::{a8_support, A8Hook};
 
@@ -3059,6 +3060,7 @@ fn host_features(
         sparse_render_targets: true,
         indirect_dispatch_multi: true,
         indirect_dispatch_count: true,
+        transfer_clears_and_resolve: true,
         ..HostFeatures::default()
     }
 }
@@ -5638,5 +5640,94 @@ impl HostGpu for VkHost {
                 Err(error)
             }
         }
+    }
+
+    fn resolve_texture(&self, list: CommandListId, resolve: &TextureResolve) -> GpuResult<()> {
+        let entry_arc = self.list_entry(list)?;
+        let mut entry = lock_list_live(&entry_arc)?;
+        let vk_list = self.recording_live(&entry.list)?;
+        if entry.list.kind != CommandListKind::Graphics {
+            return Err(WRONG_KIND);
+        }
+        if entry.list.in_pass() {
+            return Err(TRANSFER_IN_PASS);
+        }
+        let textures = self.textures_read();
+        let region = check_texture_resolve(resolve, &self.features.a8, |id| textures.desc(id))?;
+        let src = textures.get(resolve.src.texture)?.payload.image;
+        let dst = textures.get(resolve.dst.texture)?.payload.image;
+        unsafe {
+            self.context.device.cmd_resolve_image(
+                vk_list.cmd,
+                src,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        let used = [resolve.src.texture.into(), resolve.dst.texture.into()];
+        entry.list.uses(&used);
+        Ok(())
+    }
+
+    fn fill_buffer(&self, list: CommandListId, fill: &BufferFill) -> GpuResult<()> {
+        let entry_arc = self.list_entry(list)?;
+        let mut entry = lock_list_live(&entry_arc)?;
+        let vk_list = self.recording_live(&entry.list)?;
+        if entry.list.in_pass() {
+            return Err(TRANSFER_IN_PASS);
+        }
+        let buffers = self.buffers_read();
+        check_fill_buffer(fill, |id| buffers.desc(id))?;
+        let buffer = buffers.payload(fill.buffer)?.buffer;
+        unsafe {
+            self.context.device.cmd_fill_buffer(
+                vk_list.cmd,
+                buffer,
+                fill.offset,
+                fill.size,
+                fill.data,
+            );
+        }
+        let used = [fill.buffer.into()];
+        entry.list.uses(&used);
+        Ok(())
+    }
+
+    fn clear_color_texture(
+        &self,
+        list: CommandListId,
+        texture: TextureId,
+        subresource: SubresourceRange,
+        color: ClearColor,
+    ) -> GpuResult<()> {
+        let entry_arc = self.list_entry(list)?;
+        let mut entry = lock_list_live(&entry_arc)?;
+        let vk_list = self.recording_live(&entry.list)?;
+        if entry.list.kind == CommandListKind::Copy {
+            return Err(WRONG_KIND);
+        }
+        if entry.list.in_pass() {
+            return Err(TRANSFER_IN_PASS);
+        }
+        let textures = self.textures_read();
+        let (range, vk_color) =
+            check_clear_color_texture(texture, subresource, color, &self.features.a8, |id| {
+                textures.desc(id)
+            })?;
+        let image = textures.get(texture)?.payload.image;
+        unsafe {
+            self.context.device.cmd_clear_color_image(
+                vk_list.cmd,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk_color,
+                &[range],
+            );
+        }
+        let used = [texture.into()];
+        entry.list.uses(&used);
+        Ok(())
     }
 }

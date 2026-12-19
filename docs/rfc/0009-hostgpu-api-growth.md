@@ -132,6 +132,7 @@ to `false` explicitly, and its `impl HostGpu` has no growth method.
 | Depth bias clamp & vertex step rate | `create_graphics_pipeline_ex`, `create_mesh_pipeline_ex` | `"depth bias clamp"` | `depth_bias_clamp` |
 | Sparse render targets | `begin_render_pass_ex`, `render_target_slots` | `"sparse render targets"` | `sparse_render_targets` |
 | Extended indirect compute dispatch | `dispatch_indirect_ex` | `"indirect dispatch multi"` / `"indirect dispatch count"` | `indirect_dispatch_multi`, `indirect_dispatch_count` |
+| Transfer clears and resolve | `resolve_texture`, `fill_buffer`, `clear_color_texture` | `"transfer clears and resolve"` | `transfer_clears_and_resolve` |
 
 A flag may also gate a value instead of a method, as `texture_compression_bc`
 does for formats. (#274) `sampler_mirror_once` gates `AddressMode::MirrorOnce`
