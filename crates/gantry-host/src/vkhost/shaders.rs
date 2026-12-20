@@ -238,10 +238,10 @@ pub(crate) struct Output {
 
 /// The class of the value a render target of `format` takes, and how many
 /// components it needs the fragment output to have, or `None` for the count
-/// where this host does not check one (RFC 0011 section 6.5 names it for the
-/// four new formats: `R8Uint` one, `R32G32Float` and `R16G16Unorm` two,
-/// `A8Unorm` four, whose stored value is component 3). The class is checked
-/// for every format.
+/// where this host does not check one (`R8Uint`/`R16Uint` one,
+/// `R32G32Float`/`R16G16Unorm` two, `B5G6R5Unorm` three,
+/// `A8Unorm`/`B5G5R5A1Unorm` four, whose stored alpha is component 3). The class
+/// is checked for every format.
 pub(crate) fn target_output(format: Format) -> (OutputClass, Option<u32>) {
     let class = if format.is_signed_integer() {
         OutputClass::Sint
@@ -253,7 +253,8 @@ pub(crate) fn target_output(format: Format) -> (OutputClass, Option<u32>) {
     let components = match format {
         Format::R8Uint | Format::R16Uint => Some(1),
         Format::R32G32Float | Format::R16G16Unorm => Some(2),
-        Format::A8Unorm => Some(4),
+        Format::B5G6R5Unorm => Some(3),
+        Format::A8Unorm | Format::B5G5R5A1Unorm => Some(4),
         _ => None,
     };
     (class, components)
@@ -1367,8 +1368,9 @@ impl Module {
     /// and a component the output does not have is undefined. So a target
     /// whose output has another class (a float output at `R8Uint`, an integer
     /// output at a float format), or fewer components than the format writes
-    /// (one for `R8Uint`, two for `R32G32Float` and `R16G16Unorm`, four for
-    /// `A8Unorm`), is `Unsupported("render target output")`. A target with no
+    /// (one for `R8Uint`/`R16Uint`, two for `R32G32Float` and `R16G16Unorm`,
+    /// three for `B5G6R5Unorm`, four for `A8Unorm`/`B5G5R5A1Unorm`), is
+    /// `Unsupported("render target output")`. A target with no
     /// output at its location keeps today's behaviour, and so does an output
     /// the scan could not classify.
     ///

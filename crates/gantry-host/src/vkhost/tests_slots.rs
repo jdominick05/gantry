@@ -417,6 +417,8 @@ fn an_image_slot_holds_one_sampled_float_surface() {
         Format::R8Unorm,
         Format::R32G32Float,
         Format::R16G16Unorm,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
     ] {
         let view = TextureViewDesc::level_zero(texture(), format);
         assert_eq!(
@@ -576,6 +578,8 @@ fn an_image_slot_refuses_a_view_the_device_cannot_filter() {
         Format::R8Unorm,
         Format::R32G32Float,
         Format::R16G16Unorm,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
         Format::R32Float,
         Format::D32Float,
         Format::D16Unorm,
@@ -1090,6 +1094,8 @@ fn a_storage_image_slot_accepts_2d_and_3d_float_unorm_views() {
         Format::R32G32Float,
         Format::R32G32B32A32Float,
         Format::R16G16Unorm,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
         Format::A8Unorm,
         Format::R32Uint,
     ] {
@@ -1199,6 +1205,8 @@ fn a_storage_image_slot_refuses_a_format_without_storage_write_without_format() 
         Format::R16G16Unorm,
         Format::R11G11B10Float,
         Format::R16G16B16A16Float,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
         Format::A8Unorm,
     ] {
         let view = TextureViewDesc::level_zero(texture(), format);

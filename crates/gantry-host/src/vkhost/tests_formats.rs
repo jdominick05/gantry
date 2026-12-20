@@ -160,6 +160,8 @@ fn only_integer_formats_convert_and_the_rest_keep_their_floats() {
         Format::R10G10B10A2Uint,
         Format::R11G11B10Float,
         Format::R9G9B9E5Ufloat,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
         Format::R32Float,
         Format::R32Uint,
         Format::R32Sint,
@@ -614,15 +616,38 @@ fn an_output_the_format_cannot_take_is_refused() {
         assert_eq!(check(format, &[out(0, Kind::Uint(2))]), Err(REFUSED));
         assert_eq!(check(format, &[out(0, Kind::Sint(4))]), Err(REFUSED));
     }
-    // Four components for `A8Unorm`, whose stored value is component 3.
-    for components in 1..4 {
+    // Three components for `B5G6R5Unorm` (R, G, B).
+    for components in 1..3 {
         assert_eq!(
-            check(Format::A8Unorm, &[out(0, Kind::Float(components))]),
+            check(Format::B5G6R5Unorm, &[out(0, Kind::Float(components))]),
             Err(REFUSED),
-            "{components}"
+            "B5G6R5Unorm {components}"
         );
     }
-    assert_eq!(check(Format::A8Unorm, &[out(0, Kind::Float(4))]), Ok(()));
+    assert_eq!(
+        check(Format::B5G6R5Unorm, &[out(0, Kind::Float(3))]),
+        Ok(())
+    );
+    assert_eq!(
+        check(Format::B5G6R5Unorm, &[out(0, Kind::Float(4))]),
+        Ok(())
+    );
+    assert_eq!(
+        check(Format::B5G6R5Unorm, &[out(0, Kind::Uint(4))]),
+        Err(REFUSED)
+    );
+    // Four components for `A8Unorm` and `B5G5R5A1Unorm`, whose stored alpha is component 3.
+    for format in [Format::A8Unorm, Format::B5G5R5A1Unorm] {
+        for components in 1..4 {
+            assert_eq!(
+                check(format, &[out(0, Kind::Float(components))]),
+                Err(REFUSED),
+                "{format:?} {components}"
+            );
+        }
+        assert_eq!(check(format, &[out(0, Kind::Float(4))]), Ok(()));
+        assert_eq!(check(format, &[out(0, Kind::Uint(4))]), Err(REFUSED));
+    }
 
     // An integer output at a float format that has no count row.
     assert_eq!(

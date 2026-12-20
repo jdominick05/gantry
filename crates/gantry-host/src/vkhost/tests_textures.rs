@@ -235,6 +235,8 @@ fn formats_usages_and_create_flags_reach_vulkan() {
         (Format::R16G16Float, F::R16G16_SFLOAT),
         (Format::R16G16B16A16Float, F::R16G16B16A16_SFLOAT),
         (Format::R11G11B10Float, F::B10G11R11_UFLOAT_PACK32),
+        (Format::B5G6R5Unorm, F::R5G6B5_UNORM_PACK16),
+        (Format::B5G5R5A1Unorm, F::A1R5G5B5_UNORM_PACK16),
         (Format::R32Float, F::R32_SFLOAT),
         (Format::R32Uint, F::R32_UINT),
         (Format::R32G32B32A32Float, F::R32G32B32A32_SFLOAT),
@@ -1453,7 +1455,7 @@ fn a_list_whose_texture_was_destroyed_is_refused_until_reset() {
 // â”€â”€ RFC 0011 (F1) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Every neutral format, so a variant a rule forgot fails its test.
-const EVERY_FORMAT: [Format; 62] = [
+const EVERY_FORMAT: [Format; 64] = [
     Format::R8Unorm,
     Format::R8G8B8A8Unorm,
     Format::R8G8B8A8UnormSrgb,
@@ -1498,6 +1500,8 @@ const EVERY_FORMAT: [Format; 62] = [
     Format::R10G10B10A2Unorm,
     Format::R10G10B10A2Uint,
     Format::R9G9B9E5Ufloat,
+    Format::B5G6R5Unorm,
+    Format::B5G5R5A1Unorm,
     Format::Bc1Unorm,
     Format::Bc1UnormSrgb,
     Format::Bc2Unorm,
@@ -1666,6 +1670,8 @@ fn the_three_ordinary_formats_pass_the_description_rows() {
         (Format::R16G16Unorm, vk::Format::R16G16_UNORM),
         (Format::R16Uint, vk::Format::R16_UINT),
         (Format::R8Uint, vk::Format::R8_UINT),
+        (Format::B5G6R5Unorm, vk::Format::R5G6B5_UNORM_PACK16),
+        (Format::B5G5R5A1Unorm, vk::Format::A1R5G5B5_UNORM_PACK16),
     ] {
         let desc = texture_2d(13, 7, format, TextureUsage::RENDER_TARGET);
         assert_eq!(check_texture_desc(&desc, &features), Ok(expected));

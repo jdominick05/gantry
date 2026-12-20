@@ -229,6 +229,24 @@ pub enum Format {
     R10G10B10A2Uint,
     /// Packed shared-exponent RGB9E5 unsigned float (`VK_FORMAT_E5B9G9R9_UFLOAT_PACK32`).
     R9G9B9E5Ufloat,
+    /// Packed 5:6:5 unsigned normalized BGR (`DXGI_FORMAT_B5G6R5_UNORM`,
+    /// `VK_FORMAT_R5G6B5_UNORM_PACK16`).
+    ///
+    /// A texel is 2 bytes (`u16`, LSB-to-MSB): blue in bits 0..5 (`b / 31`),
+    /// green in bits 5..11 (`g / 63`), red in bits 11..16 (`r / 31`). Shader
+    /// reads return `(r, g, b, 1)`. It supports sampling with linear filtering,
+    /// colour attachments with blending, and copies. It is not a typed buffer
+    /// format and has no typeless group.
+    B5G6R5Unorm,
+    /// Packed 5:5:5:1 unsigned normalized BGRA (`DXGI_FORMAT_B5G5R5A1_UNORM`,
+    /// `VK_FORMAT_A1R5G5B5_UNORM_PACK16`).
+    ///
+    /// A texel is 2 bytes (`u16`, LSB-to-MSB): blue in bits 0..5 (`b / 31`),
+    /// green in bits 5..10 (`g / 31`), red in bits 10..15 (`r / 31`), alpha in
+    /// bit 15 (`a / 1`). Shader reads return `(r, g, b, a)`. It supports
+    /// sampling with linear filtering, colour attachments with blending, and
+    /// copies. It is not a typed buffer format and has no typeless group.
+    B5G5R5A1Unorm,
     /// BC1 block-compressed 4x4 RGBA unsigned normalized (8 bytes per block).
     Bc1Unorm,
     /// BC1 block-compressed 4x4 sRGB + 1-bit alpha (8 bytes per block).
@@ -330,6 +348,8 @@ impl Format {
             | Format::R16Float
             | Format::R16Uint
             | Format::R16Sint
+            | Format::B5G6R5Unorm
+            | Format::B5G5R5A1Unorm
             | Format::D16Unorm => Some(2),
             Format::R8G8B8A8Unorm
             | Format::R8G8B8A8UnormSrgb
@@ -397,16 +417,20 @@ impl Format {
     /// section 7.4), `None` otherwise.
     ///
     /// Returns `Some` for the 39 buffer-capable formats (1, 2, 4, 8 or 16 bytes
-    /// per texel) and `None` for the 23 refused formats (sRGB, `B8G8R8A8Unorm`,
-    /// `A8Unorm`, `R9G9B9E5Ufloat`, the 14 `BC1`-`BC7` formats and the four
-    /// depth/stencil formats).
+    /// per texel) and `None` for the 25 refused formats (sRGB, `B8G8R8A8Unorm`,
+    /// `A8Unorm`, `R9G9B9E5Ufloat`, `B5G6R5Unorm`, `B5G5R5A1Unorm`, the 14
+    /// `BC1`-`BC7` formats and the four depth/stencil formats).
     pub const fn buffer_texel_bytes(self) -> Option<u32> {
         if self.is_block_compressed()
             || self.is_srgb()
             || self.is_depth()
             || matches!(
                 self,
-                Format::B8G8R8A8Unorm | Format::A8Unorm | Format::R9G9B9E5Ufloat
+                Format::B8G8R8A8Unorm
+                    | Format::A8Unorm
+                    | Format::R9G9B9E5Ufloat
+                    | Format::B5G6R5Unorm
+                    | Format::B5G5R5A1Unorm
             )
         {
             None
@@ -630,8 +654,8 @@ const fn typeless_group(format: Format) -> u8 {
         Bc5Unorm | Bc5Snorm => 16,
         Bc6hUfloat | Bc6hSfloat => 17,
         Bc7Unorm | Bc7UnormSrgb => 18,
-        A8Unorm | R11G11B10Float | R9G9B9E5Ufloat | D16Unorm | D24UnormS8Uint | D32Float
-        | D32FloatS8Uint => 0,
+        A8Unorm | R11G11B10Float | R9G9B9E5Ufloat | B5G6R5Unorm | B5G5R5A1Unorm | D16Unorm
+        | D24UnormS8Uint | D32Float | D32FloatS8Uint => 0,
     }
 }
 
@@ -1516,6 +1540,8 @@ mod tests {
             (Format::R10G10B10A2Unorm, (1, 1), 4),
             (Format::R10G10B10A2Uint, (1, 1), 4),
             (Format::R9G9B9E5Ufloat, (1, 1), 4),
+            (Format::B5G6R5Unorm, (1, 1), 2),
+            (Format::B5G5R5A1Unorm, (1, 1), 2),
             (Format::Bc1Unorm, (4, 4), 8),
             (Format::Bc1UnormSrgb, (4, 4), 8),
             (Format::Bc2Unorm, (4, 4), 16),
@@ -1557,7 +1583,7 @@ mod tests {
 
     /// Every neutral format, so a new variant that is left out of a rule's
     /// table fails the rule's test.
-    const ALL_FORMATS: [Format; 62] = [
+    const ALL_FORMATS: [Format; 64] = [
         Format::R8Unorm,
         Format::R8G8B8A8Unorm,
         Format::R8G8B8A8UnormSrgb,
@@ -1602,6 +1628,8 @@ mod tests {
         Format::R10G10B10A2Unorm,
         Format::R10G10B10A2Uint,
         Format::R9G9B9E5Ufloat,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
         Format::Bc1Unorm,
         Format::Bc1UnormSrgb,
         Format::Bc2Unorm,
@@ -1725,6 +1753,9 @@ mod tests {
         assert!(!format_compatible(Format::R9G9B9E5Ufloat, Format::R32Uint));
         assert!(!format_compatible(Format::R32Uint, Format::R9G9B9E5Ufloat));
         assert!(!copy_compatible(Format::R11G11B10Float, Format::R32Float));
+        assert!(!copy_compatible(Format::B5G6R5Unorm, Format::B5G5R5A1Unorm));
+        assert!(!copy_compatible(Format::B5G6R5Unorm, Format::R16Unorm));
+        assert!(!copy_compatible(Format::B5G5R5A1Unorm, Format::R16Unorm));
         assert!(!copy_compatible(Format::R32G32Float, Format::R16G16Float));
         assert!(!copy_compatible(
             Format::R32G32Uint,
@@ -1992,6 +2023,8 @@ mod tests {
             Format::B8G8R8A8UnormSrgb,
             Format::A8Unorm,
             Format::R9G9B9E5Ufloat,
+            Format::B5G6R5Unorm,
+            Format::B5G5R5A1Unorm,
             Format::Bc1Unorm,
             Format::Bc1UnormSrgb,
             Format::Bc2Unorm,
