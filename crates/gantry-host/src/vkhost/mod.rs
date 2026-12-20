@@ -2882,6 +2882,10 @@ pub enum PipelineCacheInitStatus {
         /// Byte size reported by a zero-allocation `vkGetPipelineCacheData`
         /// probe immediately after creation, if the query returned `VK_SUCCESS`.
         post_init_bytes: Option<usize>,
+        /// Byte size of a freshly created empty `VkPipelineCache` probed via
+        /// zero-allocation `vkGetPipelineCacheData`, capturing any trailing
+        /// driver metadata beyond the 32-byte header.
+        empty_baseline_bytes: Option<usize>,
     },
     /// Header validation failed, so the host fell back to an empty cache.
     HeaderRejectedFallback {
@@ -2934,6 +2938,18 @@ impl PipelineCacheInitStatus {
         }
     }
 
+    /// Returns the empty-cache baseline byte size measured on the
+    /// [`Self::Accepted`] path, if recorded and successful.
+    pub const fn empty_baseline_bytes(self) -> Option<usize> {
+        match self {
+            Self::Accepted {
+                empty_baseline_bytes,
+                ..
+            } => empty_baseline_bytes,
+            _ => None,
+        }
+    }
+
     /// Returns `true` if header validation passed and `vkCreatePipelineCache`
     /// succeeded with the supplied initial data.
     pub const fn was_accepted(self) -> bool {
@@ -2950,30 +2966,34 @@ impl PipelineCacheInitStatus {
     }
 
     /// For [`Self::Accepted`], returns whether the post-init cache size
-    /// exceeds the 32-byte header, helping detect drivers that return
-    /// `VK_SUCCESS` while silently discarding cache payload data.
+    /// exceeds the driver's empty-cache baseline (`empty_baseline_bytes`,
+    /// falling back to the 32-byte header size when unavailable), helping
+    /// detect drivers that return `VK_SUCCESS` while silently discarding cache
+    /// payload data into an empty cache (including drivers whose empty caches
+    /// include trailing metadata beyond the 32-byte header).
     ///
     /// Returns `None` for non-accepted statuses or when the size probe failed.
     pub const fn driver_retained_data(self) -> Option<bool> {
         match self {
             Self::Accepted {
                 post_init_bytes: Some(bytes),
+                empty_baseline_bytes,
                 ..
-            } => Some(bytes > PIPELINE_CACHE_HEADER_SIZE),
+            } => {
+                let baseline = match empty_baseline_bytes {
+                    Some(base) => base,
+                    None => PIPELINE_CACHE_HEADER_SIZE,
+                };
+                Some(bytes > baseline)
+            }
             _ => None,
         }
     }
 
-    /// Returns `true` when supplied bytes were accepted by the driver and the
-    /// post-init cache size exceeds the 32-byte header.
+    /// Returns `true` when supplied bytes were accepted by the driver and
+    /// [`Self::driver_retained_data`] reports `Some(true)`.
     pub const fn is_warm_accepted(self) -> bool {
-        matches!(
-            self,
-            Self::Accepted {
-                post_init_bytes: Some(bytes),
-                ..
-            } if bytes > PIPELINE_CACHE_HEADER_SIZE
-        )
+        matches!(self.driver_retained_data(), Some(true))
     }
 }
 
@@ -3033,6 +3053,17 @@ fn query_pipeline_cache_size(device: &ash::Device, cache: vk::PipelineCache) -> 
     (result == vk::Result::SUCCESS).then_some(size)
 }
 
+/// Probe the serialized byte size of a fresh empty `VkPipelineCache` without
+/// allocating or copying any cache bytes, destroying the temporary cache
+/// immediately after the query.
+fn query_empty_pipeline_cache_size(device: &ash::Device) -> Option<usize> {
+    let empty = vk::PipelineCacheCreateInfo::default();
+    let cache = unsafe { device.create_pipeline_cache(&empty, None) }.ok()?;
+    let size = query_pipeline_cache_size(device, cache);
+    unsafe { device.destroy_pipeline_cache(cache, None) };
+    size
+}
+
 fn create_pipeline_cache(
     device: &ash::Device,
     properties: &vk::PhysicalDeviceProperties,
@@ -3060,11 +3091,13 @@ fn create_pipeline_cache(
             match unsafe { device.create_pipeline_cache(&info, None) } {
                 Ok(cache) => {
                     let post_init_bytes = query_pipeline_cache_size(device, cache);
+                    let empty_baseline_bytes = query_empty_pipeline_cache_size(device);
                     return Ok((
                         cache,
                         PipelineCacheInitStatus::Accepted {
                             supplied_bytes,
                             post_init_bytes,
+                            empty_baseline_bytes,
                         },
                     ));
                 }

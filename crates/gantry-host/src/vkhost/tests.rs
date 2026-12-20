@@ -1297,6 +1297,7 @@ fn pipeline_cache_init_status_helpers_report_acceptance_and_silent_discard() {
     let not_supplied = PipelineCacheInitStatus::NotSupplied;
     assert_eq!(not_supplied.supplied_bytes(), 0);
     assert_eq!(not_supplied.post_init_bytes(), None);
+    assert_eq!(not_supplied.empty_baseline_bytes(), None);
     assert!(!not_supplied.was_accepted());
     assert!(!not_supplied.was_replaced_with_empty());
     assert_eq!(not_supplied.driver_retained_data(), None);
@@ -1305,6 +1306,7 @@ fn pipeline_cache_init_status_helpers_report_acceptance_and_silent_discard() {
     let empty = PipelineCacheInitStatus::EmptySupplied;
     assert_eq!(empty.supplied_bytes(), 0);
     assert_eq!(empty.post_init_bytes(), None);
+    assert_eq!(empty.empty_baseline_bytes(), None);
     assert!(!empty.was_accepted());
     assert!(!empty.was_replaced_with_empty());
     assert_eq!(empty.driver_retained_data(), None);
@@ -1313,36 +1315,54 @@ fn pipeline_cache_init_status_helpers_report_acceptance_and_silent_discard() {
     let warm = PipelineCacheInitStatus::Accepted {
         supplied_bytes: 4096,
         post_init_bytes: Some(4096),
+        empty_baseline_bytes: Some(52),
     };
     assert_eq!(warm.supplied_bytes(), 4096);
     assert_eq!(warm.post_init_bytes(), Some(4096));
+    assert_eq!(warm.empty_baseline_bytes(), Some(52));
     assert!(warm.was_accepted());
     assert!(!warm.was_replaced_with_empty());
     assert_eq!(warm.driver_retained_data(), Some(true));
     assert!(warm.is_warm_accepted());
 
+    // Without an empty baseline probe, falls back to the 32-byte header size.
     let just_over_header = PipelineCacheInitStatus::Accepted {
         supplied_bytes: 33,
         post_init_bytes: Some(33),
+        empty_baseline_bytes: None,
     };
+    assert_eq!(just_over_header.empty_baseline_bytes(), None);
     assert_eq!(just_over_header.driver_retained_data(), Some(true));
     assert!(just_over_header.is_warm_accepted());
 
     // Driver returned VK_SUCCESS but collapsed a large blob to an empty 32-byte header.
-    let silently_discarded = PipelineCacheInitStatus::Accepted {
+    let silently_discarded_32 = PipelineCacheInitStatus::Accepted {
         supplied_bytes: 4096,
         post_init_bytes: Some(32),
+        empty_baseline_bytes: Some(32),
     };
-    assert_eq!(silently_discarded.supplied_bytes(), 4096);
-    assert_eq!(silently_discarded.post_init_bytes(), Some(32));
-    assert!(silently_discarded.was_accepted());
-    assert!(!silently_discarded.was_replaced_with_empty());
-    assert_eq!(silently_discarded.driver_retained_data(), Some(false));
-    assert!(!silently_discarded.is_warm_accepted());
+    assert_eq!(silently_discarded_32.supplied_bytes(), 4096);
+    assert_eq!(silently_discarded_32.post_init_bytes(), Some(32));
+    assert_eq!(silently_discarded_32.empty_baseline_bytes(), Some(32));
+    assert!(silently_discarded_32.was_accepted());
+    assert!(!silently_discarded_32.was_replaced_with_empty());
+    assert_eq!(silently_discarded_32.driver_retained_data(), Some(false));
+    assert!(!silently_discarded_32.is_warm_accepted());
+
+    // Driver whose empty cache carries trailing metadata (e.g. 52 bytes on AMD Windows):
+    // collapsing a large blob to 52 bytes must be reported as NOT retained.
+    let silently_discarded_52 = PipelineCacheInitStatus::Accepted {
+        supplied_bytes: 6076,
+        post_init_bytes: Some(52),
+        empty_baseline_bytes: Some(52),
+    };
+    assert_eq!(silently_discarded_52.driver_retained_data(), Some(false));
+    assert!(!silently_discarded_52.is_warm_accepted());
 
     let probe_failed = PipelineCacheInitStatus::Accepted {
         supplied_bytes: 4096,
         post_init_bytes: None,
+        empty_baseline_bytes: Some(52),
     };
     assert!(probe_failed.was_accepted());
     assert!(!probe_failed.was_replaced_with_empty());
@@ -1356,6 +1376,7 @@ fn pipeline_cache_init_status_helpers_report_acceptance_and_silent_discard() {
     };
     assert_eq!(header_rejected.supplied_bytes(), 128);
     assert_eq!(header_rejected.post_init_bytes(), Some(32));
+    assert_eq!(header_rejected.empty_baseline_bytes(), None);
     assert!(!header_rejected.was_accepted());
     assert!(header_rejected.was_replaced_with_empty());
     assert_eq!(header_rejected.driver_retained_data(), None);
@@ -1368,6 +1389,7 @@ fn pipeline_cache_init_status_helpers_report_acceptance_and_silent_discard() {
     };
     assert_eq!(driver_rejected.supplied_bytes(), 256);
     assert_eq!(driver_rejected.post_init_bytes(), Some(32));
+    assert_eq!(driver_rejected.empty_baseline_bytes(), None);
     assert!(!driver_rejected.was_accepted());
     assert!(driver_rejected.was_replaced_with_empty());
     assert_eq!(driver_rejected.driver_retained_data(), None);

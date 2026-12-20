@@ -2639,15 +2639,25 @@ fn vkhost_fixed_function_ex_and_pipeline_cache_on_gpu() {
     let accepted_post_init = accepted_status
         .post_init_bytes()
         .expect("post-init pipeline cache size probe should succeed");
+    let empty_baseline = accepted_status
+        .empty_baseline_bytes()
+        .expect("empty pipeline cache baseline probe should succeed");
     assert!(
         accepted_post_init >= 32,
         "expected >= 32-byte pipeline cache header, got {accepted_post_init}"
     );
+    assert!(
+        empty_baseline >= 32,
+        "expected >= 32-byte empty pipeline cache baseline, got {empty_baseline}"
+    );
     assert_eq!(
         accepted_status.driver_retained_data(),
-        Some(accepted_post_init > 32)
+        Some(accepted_post_init > empty_baseline)
     );
-    assert_eq!(accepted_status.is_warm_accepted(), accepted_post_init > 32);
+    assert_eq!(
+        accepted_status.is_warm_accepted(),
+        accepted_post_init > empty_baseline
+    );
     let sig2 = vk2
         .create_root_signature(&RootSignatureDesc::new(&[]))
         .unwrap();
