@@ -446,7 +446,7 @@ fn mixed_run(validation: bool, device: Option<usize>) -> Result<(String, String)
 /// Every format `VkHost` maps, with the Vulkan format this demo expects it
 /// to map to: an independent copy of the table, so a wrong mapping is a
 /// failed run, not a shared mistake.
-const MAPPED: [(Format, vk::Format); 62] = [
+const MAPPED: [(Format, vk::Format); 64] = [
     (Format::R8Unorm, vk::Format::R8_UNORM),
     (Format::R8Snorm, vk::Format::R8_SNORM),
     (Format::R8Uint, vk::Format::R8_UINT),
@@ -485,6 +485,8 @@ const MAPPED: [(Format, vk::Format); 62] = [
     (Format::R10G10B10A2Uint, vk::Format::A2B10G10R10_UINT_PACK32),
     (Format::R11G11B10Float, vk::Format::B10G11R11_UFLOAT_PACK32),
     (Format::R9G9B9E5Ufloat, vk::Format::E5B9G9R9_UFLOAT_PACK32),
+    (Format::B5G6R5Unorm, vk::Format::R5G6B5_UNORM_PACK16),
+    (Format::B5G5R5A1Unorm, vk::Format::A1R5G5B5_UNORM_PACK16),
     (Format::R32Float, vk::Format::R32_SFLOAT),
     (Format::R32Uint, vk::Format::R32_UINT),
     (Format::R32Sint, vk::Format::R32_SINT),
@@ -931,7 +933,7 @@ fn texel_bytes(format: Format, index: u32, state: &mut u32) -> Vec<u8> {
             };
             [r.to_le_bytes(), g.to_le_bytes()].concat()
         }
-        Format::R16Uint | Format::R16Float => {
+        Format::R16Uint | Format::R16Float | Format::B5G6R5Unorm | Format::B5G5R5A1Unorm => {
             let value = match index {
                 0 => 0u16,
                 1 => u16::MAX,
@@ -4122,7 +4124,11 @@ fn format_and_bc_sweep(run: &Run<'_>) -> Result<String> {
         .flat_map(u16::to_le_bytes)
         .collect();
 
-    let uncompressed_cases: [(&str, Format, Vec<u8>, [f32; 4], u32); 5] = [
+    let bgr565 = ((31u16 << 11) | (32u16 << 5) | 8u16).to_le_bytes();
+    let bgr555a1_opaque = ((1u16 << 15) | (31u16 << 10) | (16u16 << 5) | 8u16).to_le_bytes();
+    let bgr555a1_transp = ((0u16 << 15) | (8u16 << 10) | (24u16 << 5) | 31u16).to_le_bytes();
+
+    let uncompressed_cases: [(&str, Format, Vec<u8>, [f32; 4], u32); 8] = [
         (
             "R16Unorm",
             Format::R16Unorm,
@@ -4158,6 +4164,27 @@ fn format_and_bc_sweep(run: &Run<'_>) -> Result<String> {
             [1.0, 32768.0 / 65535.0, 0.0, 1.0],
             1,
         ),
+        (
+            "B5G6R5Unorm",
+            Format::B5G6R5Unorm,
+            repeat_4x4(&bgr565),
+            [31.0 / 31.0, 32.0 / 63.0, 8.0 / 31.0, 1.0],
+            1,
+        ),
+        (
+            "B5G5R5A1Unorm(a=1)",
+            Format::B5G5R5A1Unorm,
+            repeat_4x4(&bgr555a1_opaque),
+            [31.0 / 31.0, 16.0 / 31.0, 8.0 / 31.0, 1.0],
+            1,
+        ),
+        (
+            "B5G5R5A1Unorm(a=0)",
+            Format::B5G5R5A1Unorm,
+            repeat_4x4(&bgr555a1_transp),
+            [8.0 / 31.0, 24.0 / 31.0, 31.0 / 31.0, 0.0],
+            1,
+        ),
     ];
 
     for (label, format, bytes, rgba, ulps) in &uncompressed_cases {
@@ -4183,6 +4210,50 @@ fn format_and_bc_sweep(run: &Run<'_>) -> Result<String> {
         check_reads(label, &got, &want, false, *ulps)?;
         gpu.destroy_texture_view(view);
         gpu.destroy_texture(texture);
+    }
+
+    // `B5G6R5Unorm` and `B5G5R5A1Unorm`: byte-exact 13x7 round trips + exact
+    // channel clear readbacks across all three clear paths.
+    round_trip(run, Format::B5G6R5Unorm)?;
+    let b5g6r5_clears: [([f32; 4], u16); 3] = [
+        ([1.0, 0.0, 0.0, 0.0], 0xF800),
+        ([0.0, 1.0, 0.0, 0.0], 0x07E0),
+        ([0.0, 0.0, 1.0, 0.0], 0x001F),
+    ];
+    let b5g6r5_values: Vec<[f32; 4]> = b5g6r5_clears.iter().map(|&(c, _)| c).collect();
+    let b5g6r5_want: Vec<Vec<u8>> = b5g6r5_clears
+        .iter()
+        .map(|&(_, bits)| bits.to_le_bytes().to_vec())
+        .collect();
+    for (place, got) in clear_all(run, Format::B5G6R5Unorm, &b5g6r5_values)?
+        .iter()
+        .enumerate()
+    {
+        ensure!(
+            *got == b5g6r5_want,
+            "B5G6R5Unorm clear place {place}: got {got:?}, expected {b5g6r5_want:?}"
+        );
+    }
+
+    round_trip(run, Format::B5G5R5A1Unorm)?;
+    let b5g5r5a1_clears: [([f32; 4], u16); 3] = [
+        ([1.0, 0.0, 0.0, 1.0], 0xFC00),
+        ([0.0, 1.0, 0.0, 0.0], 0x03E0),
+        ([0.0, 0.0, 1.0, 1.0], 0x801F),
+    ];
+    let b5g5r5a1_values: Vec<[f32; 4]> = b5g5r5a1_clears.iter().map(|&(c, _)| c).collect();
+    let b5g5r5a1_want: Vec<Vec<u8>> = b5g5r5a1_clears
+        .iter()
+        .map(|&(_, bits)| bits.to_le_bytes().to_vec())
+        .collect();
+    for (place, got) in clear_all(run, Format::B5G5R5A1Unorm, &b5g5r5a1_values)?
+        .iter()
+        .enumerate()
+    {
+        ensure!(
+            *got == b5g5r5a1_want,
+            "B5G5R5A1Unorm clear place {place}: got {got:?}, expected {b5g5r5a1_want:?}"
+        );
     }
 
     // `R32Sint`: byte-exact 13x7 round trip + negative/positive pass clear readback.
@@ -4628,7 +4699,8 @@ fn format_and_bc_sweep(run: &Run<'_>) -> Result<String> {
     gpu.destroy_compute_pipeline(pipeline);
     gpu.destroy_root_signature(signature);
     Ok(format!(
-        "5 uncompressed sampled + R32Sint round-trip/clear + {bc_summary}"
+        "{} uncompressed sampled + B5G6R5/B5G5R5A1/R32Sint round-trip/clear + {bc_summary}",
+        uncompressed_cases.len()
     ))
 }
 

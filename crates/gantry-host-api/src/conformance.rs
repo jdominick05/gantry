@@ -7574,13 +7574,15 @@ fn typed_buffer_views_follow_their_flag(cx: &Cx<'_>) {
         GpuError::InvalidArgument("typed constant buffer view"),
     );
 
-    // Row 6: the 23 non-buffer formats.
+    // Row 6: the 25 non-buffer formats.
     let refused_formats = [
         Format::R8G8B8A8UnormSrgb,
         Format::B8G8R8A8Unorm,
         Format::B8G8R8A8UnormSrgb,
         Format::A8Unorm,
         Format::R9G9B9E5Ufloat,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
         Format::Bc1Unorm,
         Format::Bc1UnormSrgb,
         Format::Bc2Unorm,

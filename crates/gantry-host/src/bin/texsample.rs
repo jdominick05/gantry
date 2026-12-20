@@ -3495,7 +3495,7 @@ mod vkhost {
 
     /// Every neutral format, so the table below is the whole of what the API
     /// can express.
-    const NEUTRAL_FORMATS: [Format; 62] = [
+    const NEUTRAL_FORMATS: [Format; 64] = [
         Format::R8Unorm,
         Format::R8Snorm,
         Format::R8Uint,
@@ -3531,6 +3531,8 @@ mod vkhost {
         Format::R10G10B10A2Uint,
         Format::R11G11B10Float,
         Format::R9G9B9E5Ufloat,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
         Format::R32Float,
         Format::R32Uint,
         Format::R32Sint,

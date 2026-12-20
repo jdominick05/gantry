@@ -98,6 +98,10 @@ pub(crate) fn vk_format(format: Format) -> Option<vk::Format> {
         // The same bits: red in 0..11, green in 11..22, blue in 22..32.
         Format::R11G11B10Float => vk::Format::B10G11R11_UFLOAT_PACK32,
         Format::R9G9B9E5Ufloat => vk::Format::E5B9G9R9_UFLOAT_PACK32,
+        // Bits 0..5 = B, 5..11 = G, 11..16 = R (DXGI_FORMAT_B5G6R5_UNORM).
+        Format::B5G6R5Unorm => vk::Format::R5G6B5_UNORM_PACK16,
+        // Bits 0..5 = B, 5..10 = G, 10..15 = R, 15 = A (DXGI_FORMAT_B5G5R5A1_UNORM).
+        Format::B5G5R5A1Unorm => vk::Format::A1R5G5B5_UNORM_PACK16,
         Format::R32Float => vk::Format::R32_SFLOAT,
         Format::R32Uint => vk::Format::R32_UINT,
         Format::R32Sint => vk::Format::R32_SINT,
@@ -880,6 +884,8 @@ usage_reasons!(
     R10G10B10A2Uint,
     R11G11B10Float,
     R9G9B9E5Ufloat,
+    B5G6R5Unorm,
+    B5G5R5A1Unorm,
     R32Float,
     R32Uint,
     R32Sint,

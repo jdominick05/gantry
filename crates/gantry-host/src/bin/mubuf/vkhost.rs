@@ -796,13 +796,15 @@ fn check_section_8_refusals(host: &dyn HostGpu, aligned_addr: u64) -> Result<()>
             ),
             GpuError::InvalidArgument("typed constant buffer view"),
         )?;
-        // Row 6: typed buffer view format (all 23 refused formats)
+        // Row 6: typed buffer view format (all 25 refused formats)
         let refused_formats = [
             Format::R8G8B8A8UnormSrgb,
             Format::B8G8R8A8Unorm,
             Format::B8G8R8A8UnormSrgb,
             Format::A8Unorm,
             Format::R9G9B9E5Ufloat,
+            Format::B5G6R5Unorm,
+            Format::B5G5R5A1Unorm,
             Format::Bc1Unorm,
             Format::Bc1UnormSrgb,
             Format::Bc2Unorm,

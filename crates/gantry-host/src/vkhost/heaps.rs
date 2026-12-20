@@ -119,7 +119,7 @@ impl Record {
 }
 
 /// Table 47 `BUF_FMT` code and `has_alpha` for the 39 buffer-capable formats
-/// (RFC 0012 sections 7.4 and 10), or `None` for the 23 refused formats.
+/// (RFC 0012 sections 7.4 and 10), or `None` for the 25 refused formats.
 pub(crate) const fn typed_buffer_format(format: Format) -> Option<(u32, bool)> {
     Some(match format {
         Format::R8Unorm => (1, false),
@@ -167,6 +167,8 @@ pub(crate) const fn typed_buffer_format(format: Format) -> Option<(u32, bool)> {
         | Format::B8G8R8A8UnormSrgb
         | Format::A8Unorm
         | Format::R9G9B9E5Ufloat
+        | Format::B5G6R5Unorm
+        | Format::B5G5R5A1Unorm
         | Format::Bc1Unorm
         | Format::Bc1UnormSrgb
         | Format::Bc2Unorm

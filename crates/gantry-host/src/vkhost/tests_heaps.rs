@@ -1601,12 +1601,14 @@ fn typed_buffer_view_words_cover_all_39_formats_and_worked_values() {
         (Format::R32G32B32A32Sint, 76, 16, true),
         (Format::R32G32B32A32Float, 77, 16, true),
     ];
-    let refused: [Format; 23] = [
+    let refused: [Format; 25] = [
         Format::R8G8B8A8UnormSrgb,
         Format::B8G8R8A8Unorm,
         Format::B8G8R8A8UnormSrgb,
         Format::A8Unorm,
         Format::R9G9B9E5Ufloat,
+        Format::B5G6R5Unorm,
+        Format::B5G5R5A1Unorm,
         Format::Bc1Unorm,
         Format::Bc1UnormSrgb,
         Format::Bc2Unorm,
