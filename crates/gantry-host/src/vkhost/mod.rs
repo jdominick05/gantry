@@ -410,6 +410,8 @@ pub struct VkHost {
     /// Host-owned Vulkan pipeline cache shared across graphics, compute, and
     /// internal helper pipelines; destroyed before `Context` drops the device.
     pipeline_cache: vk::PipelineCache,
+    /// Diagnostic status recorded during `pipeline_cache` initialization.
+    pipeline_cache_init_status: PipelineCacheInitStatus,
     allocator: Allocator,
     /// Declared last so it drops last: `Context`'s drop destroys the device,
     /// and `Drop for VkHost` has released every buffer, texture, list and
@@ -573,9 +575,9 @@ impl VkHost {
         );
         let timeline = Timeline::new(&context.device)?;
         let timeline_semaphore = timeline.semaphore();
-        let pipeline_cache =
+        let (pipeline_cache, pipeline_cache_init_status) =
             match create_pipeline_cache(&context.device, &properties, pipeline_cache_data) {
-                Ok(cache) => cache,
+                Ok(pair) => pair,
                 Err(error) => {
                     unsafe { context.device.destroy_semaphore(timeline.semaphore(), None) };
                     return Err(error);
@@ -756,6 +758,7 @@ impl VkHost {
             placed_heaps: RwLock::new(Registry::new()),
             clamp_dispatch: Mutex::new(None),
             pipeline_cache,
+            pipeline_cache_init_status,
             allocator,
             destroy_epoch: std::sync::atomic::AtomicU64::new(1),
             buf_destroy_epoch: std::sync::atomic::AtomicU64::new(1),
@@ -773,6 +776,13 @@ impl VkHost {
                 .get_pipeline_cache_data(self.pipeline_cache)
         }
         .map_err(vk_error)
+    }
+
+    /// Return diagnostic status recorded when the host's `VkPipelineCache` was
+    /// initialized (whether supplied bytes were accepted, empty, or replaced
+    /// with an empty fallback cache).
+    pub fn pipeline_cache_init_status(&self) -> PipelineCacheInitStatus {
+        self.pipeline_cache_init_status
     }
 
     /// Query `VK_EXT_device_fault` once on `ERROR_DEVICE_LOST` and map any
@@ -2835,46 +2845,257 @@ impl Drop for VkHost {
     }
 }
 
+/// Fixed byte size of Vulkan's `VkPipelineCacheHeaderVersionOne` header.
+const PIPELINE_CACHE_HEADER_SIZE: usize = 32;
+
+/// Why a supplied serialized `VkPipelineCache` blob failed header validation
+/// before being passed to `vkCreatePipelineCache`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineCacheRejectReason {
+    /// The blob is shorter than the 32-byte `VkPipelineCacheHeaderVersionOne` header.
+    TooShort,
+    /// The header's `headerSize` field is not 32 bytes.
+    InvalidHeaderSize,
+    /// The header's `headerVersion` field is not `VK_PIPELINE_CACHE_HEADER_VERSION_ONE`.
+    InvalidHeaderVersion,
+    /// The header's `vendorID` does not match the active physical device.
+    VendorMismatch,
+    /// The header's `deviceID` does not match the active physical device.
+    DeviceMismatch,
+    /// The header's `pipelineCacheUUID` does not match the active physical device.
+    UuidMismatch,
+}
+
+/// Diagnostic status reported by [`VkHost::pipeline_cache_init_status`] after
+/// initializing the host-owned `VkPipelineCache`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineCacheInitStatus {
+    /// No pipeline cache bytes were supplied (`None`).
+    NotSupplied,
+    /// An empty slice (`Some(&[])`) was supplied.
+    EmptySupplied,
+    /// Header validation passed and `vkCreatePipelineCache` succeeded with the
+    /// supplied `initial_data`.
+    Accepted {
+        /// Byte length of the supplied cache blob.
+        supplied_bytes: usize,
+        /// Byte size reported by a zero-allocation `vkGetPipelineCacheData`
+        /// probe immediately after creation, if the query returned `VK_SUCCESS`.
+        post_init_bytes: Option<usize>,
+    },
+    /// Header validation failed, so the host fell back to an empty cache.
+    HeaderRejectedFallback {
+        /// Byte length of the rejected cache blob.
+        supplied_bytes: usize,
+        /// Specific header validation failure.
+        reason: PipelineCacheRejectReason,
+        /// Byte size of the fallback empty cache reported by a zero-allocation
+        /// `vkGetPipelineCacheData` probe, if the query returned `VK_SUCCESS`.
+        post_init_bytes: Option<usize>,
+    },
+    /// Header validation passed, but `vkCreatePipelineCache` returned an error
+    /// when given `initial_data`, so the host fell back to an empty cache.
+    DriverRejectedFallback {
+        /// Byte length of the rejected cache blob.
+        supplied_bytes: usize,
+        /// Raw `VkResult` error code returned by `vkCreatePipelineCache`.
+        vk_result: i32,
+        /// Byte size of the fallback empty cache reported by a zero-allocation
+        /// `vkGetPipelineCacheData` probe, if the query returned `VK_SUCCESS`.
+        post_init_bytes: Option<usize>,
+    },
+}
+
+impl PipelineCacheInitStatus {
+    /// Returns the byte length of the cache blob supplied during host creation.
+    pub const fn supplied_bytes(self) -> usize {
+        match self {
+            Self::NotSupplied | Self::EmptySupplied => 0,
+            Self::Accepted { supplied_bytes, .. }
+            | Self::HeaderRejectedFallback { supplied_bytes, .. }
+            | Self::DriverRejectedFallback { supplied_bytes, .. } => supplied_bytes,
+        }
+    }
+
+    /// Returns the post-init cache byte size from the zero-allocation size
+    /// probe, if recorded and successful.
+    pub const fn post_init_bytes(self) -> Option<usize> {
+        match self {
+            Self::NotSupplied | Self::EmptySupplied => None,
+            Self::Accepted {
+                post_init_bytes, ..
+            }
+            | Self::HeaderRejectedFallback {
+                post_init_bytes, ..
+            }
+            | Self::DriverRejectedFallback {
+                post_init_bytes, ..
+            } => post_init_bytes,
+        }
+    }
+
+    /// Returns `true` if header validation passed and `vkCreatePipelineCache`
+    /// succeeded with the supplied initial data.
+    pub const fn was_accepted(self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+
+    /// Returns `true` if supplied bytes were rejected (by header validation or
+    /// by the driver) and replaced with an empty fallback cache.
+    pub const fn was_replaced_with_empty(self) -> bool {
+        matches!(
+            self,
+            Self::HeaderRejectedFallback { .. } | Self::DriverRejectedFallback { .. }
+        )
+    }
+
+    /// For [`Self::Accepted`], returns whether the post-init cache size
+    /// exceeds the 32-byte header, helping detect drivers that return
+    /// `VK_SUCCESS` while silently discarding cache payload data.
+    ///
+    /// Returns `None` for non-accepted statuses or when the size probe failed.
+    pub const fn driver_retained_data(self) -> Option<bool> {
+        match self {
+            Self::Accepted {
+                post_init_bytes: Some(bytes),
+                ..
+            } => Some(bytes > PIPELINE_CACHE_HEADER_SIZE),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when supplied bytes were accepted by the driver and the
+    /// post-init cache size exceeds the 32-byte header.
+    pub const fn is_warm_accepted(self) -> bool {
+        matches!(
+            self,
+            Self::Accepted {
+                post_init_bytes: Some(bytes),
+                ..
+            } if bytes > PIPELINE_CACHE_HEADER_SIZE
+        )
+    }
+}
+
+pub(crate) fn validate_pipeline_cache_blob(
+    bytes: &[u8],
+    vendor_id: u32,
+    device_id: u32,
+    uuid: [u8; vk::UUID_SIZE],
+) -> Result<(), PipelineCacheRejectReason> {
+    if bytes.len() < PIPELINE_CACHE_HEADER_SIZE {
+        return Err(PipelineCacheRejectReason::TooShort);
+    }
+    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if header_size != PIPELINE_CACHE_HEADER_SIZE as u32 {
+        return Err(PipelineCacheRejectReason::InvalidHeaderSize);
+    }
+    let header_version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if header_version != vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32 {
+        return Err(PipelineCacheRejectReason::InvalidHeaderVersion);
+    }
+    let blob_vendor = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if blob_vendor != vendor_id {
+        return Err(PipelineCacheRejectReason::VendorMismatch);
+    }
+    let blob_device = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    if blob_device != device_id {
+        return Err(PipelineCacheRejectReason::DeviceMismatch);
+    }
+    if bytes[16..PIPELINE_CACHE_HEADER_SIZE] != uuid {
+        return Err(PipelineCacheRejectReason::UuidMismatch);
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn valid_pipeline_cache_blob(
     bytes: &[u8],
     vendor_id: u32,
     device_id: u32,
     uuid: [u8; vk::UUID_SIZE],
 ) -> bool {
-    if bytes.len() < 32 {
-        return false;
-    }
-    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let header_version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let blob_vendor = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let blob_device = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    header_size == 32
-        && header_version == vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
-        && blob_vendor == vendor_id
-        && blob_device == device_id
-        && bytes[16..32] == uuid
+    validate_pipeline_cache_blob(bytes, vendor_id, device_id, uuid).is_ok()
+}
+
+/// Probe the serialized byte size of `cache` via `vkGetPipelineCacheData` with
+/// a null output pointer so no cache buffer is allocated or copied.
+fn query_pipeline_cache_size(device: &ash::Device, cache: vk::PipelineCache) -> Option<usize> {
+    let mut size: usize = 0;
+    let result = unsafe {
+        (device.fp_v1_0().get_pipeline_cache_data)(
+            device.handle(),
+            cache,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (result == vk::Result::SUCCESS).then_some(size)
 }
 
 fn create_pipeline_cache(
     device: &ash::Device,
     properties: &vk::PhysicalDeviceProperties,
     initial_data: Option<&[u8]>,
-) -> anyhow::Result<vk::PipelineCache> {
-    if let Some(bytes) = initial_data.filter(|bytes| {
-        valid_pipeline_cache_blob(
-            bytes,
-            properties.vendor_id,
-            properties.device_id,
-            properties.pipeline_cache_uuid,
-        )
-    }) {
-        let info = vk::PipelineCacheCreateInfo::default().initial_data(bytes);
-        if let Ok(cache) = unsafe { device.create_pipeline_cache(&info, None) } {
-            return Ok(cache);
-        }
+) -> anyhow::Result<(vk::PipelineCache, PipelineCacheInitStatus)> {
+    let Some(bytes) = initial_data else {
+        let empty = vk::PipelineCacheCreateInfo::default();
+        let cache = unsafe { device.create_pipeline_cache(&empty, None) }?;
+        return Ok((cache, PipelineCacheInitStatus::NotSupplied));
+    };
+    if bytes.is_empty() {
+        let empty = vk::PipelineCacheCreateInfo::default();
+        let cache = unsafe { device.create_pipeline_cache(&empty, None) }?;
+        return Ok((cache, PipelineCacheInitStatus::EmptySupplied));
     }
+    let supplied_bytes = bytes.len();
+    let reject_reason = match validate_pipeline_cache_blob(
+        bytes,
+        properties.vendor_id,
+        properties.device_id,
+        properties.pipeline_cache_uuid,
+    ) {
+        Ok(()) => {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(bytes);
+            match unsafe { device.create_pipeline_cache(&info, None) } {
+                Ok(cache) => {
+                    let post_init_bytes = query_pipeline_cache_size(device, cache);
+                    return Ok((
+                        cache,
+                        PipelineCacheInitStatus::Accepted {
+                            supplied_bytes,
+                            post_init_bytes,
+                        },
+                    ));
+                }
+                Err(vk_result) => {
+                    let empty = vk::PipelineCacheCreateInfo::default();
+                    let cache = unsafe { device.create_pipeline_cache(&empty, None) }?;
+                    let post_init_bytes = query_pipeline_cache_size(device, cache);
+                    return Ok((
+                        cache,
+                        PipelineCacheInitStatus::DriverRejectedFallback {
+                            supplied_bytes,
+                            vk_result: vk_result.as_raw(),
+                            post_init_bytes,
+                        },
+                    ));
+                }
+            }
+        }
+        Err(reason) => reason,
+    };
     let empty = vk::PipelineCacheCreateInfo::default();
-    unsafe { device.create_pipeline_cache(&empty, None) }.map_err(Into::into)
+    let cache = unsafe { device.create_pipeline_cache(&empty, None) }?;
+    let post_init_bytes = query_pipeline_cache_size(device, cache);
+    Ok((
+        cache,
+        PipelineCacheInitStatus::HeaderRejectedFallback {
+            supplied_bytes,
+            reason: reject_reason,
+            post_init_bytes,
+        },
+    ))
 }
 
 fn draw_blend_factor(

@@ -1207,6 +1207,14 @@ fn pipeline_cache_blob_validation_rejects_truncated_wrong_header_and_mismatch() 
         blob
     };
     let valid = make(32, 1, 0x1002, 0x744c, uuid);
+    assert_eq!(
+        validate_pipeline_cache_blob(&valid, 0x1002, 0x744c, uuid),
+        Ok(())
+    );
+    assert_eq!(
+        validate_pipeline_cache_blob(&valid[..32], 0x1002, 0x744c, uuid),
+        Ok(())
+    );
     assert!(valid_pipeline_cache_blob(&valid, 0x1002, 0x744c, uuid));
     assert!(valid_pipeline_cache_blob(
         &valid[..32],
@@ -1215,49 +1223,155 @@ fn pipeline_cache_blob_validation_rejects_truncated_wrong_header_and_mismatch() 
         uuid
     ));
 
-    assert!(!valid_pipeline_cache_blob(&[], 0x1002, 0x744c, uuid));
-    assert!(!valid_pipeline_cache_blob(
-        &valid[..6],
-        0x1002,
-        0x744c,
-        uuid
-    ));
-    assert!(!valid_pipeline_cache_blob(
-        &valid[..31],
-        0x1002,
-        0x744c,
-        uuid
-    ));
-    assert!(!valid_pipeline_cache_blob(
-        &make(28, 1, 0x1002, 0x744c, uuid),
-        0x1002,
-        0x744c,
-        uuid
-    ));
-    assert!(!valid_pipeline_cache_blob(
-        &make(32, 2, 0x1002, 0x744c, uuid),
-        0x1002,
-        0x744c,
-        uuid
-    ));
-    assert!(!valid_pipeline_cache_blob(
-        &make(32, 1, 0x10DE, 0x744c, uuid),
-        0x1002,
-        0x744c,
-        uuid
-    ));
-    assert!(!valid_pipeline_cache_blob(
-        &make(32, 1, 0x1002, 0x9999, uuid),
-        0x1002,
-        0x744c,
-        uuid
-    ));
-    assert!(!valid_pipeline_cache_blob(
-        &make(32, 1, 0x1002, 0x744c, [9u8; vk::UUID_SIZE]),
-        0x1002,
-        0x744c,
-        uuid
-    ));
+    for short in [&[][..], &valid[..6], &valid[..31]] {
+        assert_eq!(
+            validate_pipeline_cache_blob(short, 0x1002, 0x744c, uuid),
+            Err(PipelineCacheRejectReason::TooShort)
+        );
+        assert!(!valid_pipeline_cache_blob(short, 0x1002, 0x744c, uuid));
+    }
+
+    let cases = [
+        (
+            make(28, 1, 0x1002, 0x744c, uuid),
+            PipelineCacheRejectReason::InvalidHeaderSize,
+        ),
+        (
+            make(36, 1, 0x1002, 0x744c, uuid),
+            PipelineCacheRejectReason::InvalidHeaderSize,
+        ),
+        (
+            make(32, 0, 0x1002, 0x744c, uuid),
+            PipelineCacheRejectReason::InvalidHeaderVersion,
+        ),
+        (
+            make(32, 2, 0x1002, 0x744c, uuid),
+            PipelineCacheRejectReason::InvalidHeaderVersion,
+        ),
+        (
+            make(32, 1, 0x10DE, 0x744c, uuid),
+            PipelineCacheRejectReason::VendorMismatch,
+        ),
+        (
+            make(32, 1, 0x1002, 0x9999, uuid),
+            PipelineCacheRejectReason::DeviceMismatch,
+        ),
+        (
+            make(32, 1, 0x1002, 0x744c, [9u8; vk::UUID_SIZE]),
+            PipelineCacheRejectReason::UuidMismatch,
+        ),
+    ];
+    for (blob, expected) in cases {
+        assert_eq!(
+            validate_pipeline_cache_blob(&blob, 0x1002, 0x744c, uuid),
+            Err(expected)
+        );
+        assert!(!valid_pipeline_cache_blob(&blob, 0x1002, 0x744c, uuid));
+    }
+
+    // Precedence: header size is checked before version, vendor, device, and UUID.
+    let all_wrong = make(16, 9, 0xDEAD, 0xBEEF, [0u8; vk::UUID_SIZE]);
+    assert_eq!(
+        validate_pipeline_cache_blob(&all_wrong, 0x1002, 0x744c, uuid),
+        Err(PipelineCacheRejectReason::InvalidHeaderSize)
+    );
+    let version_wrong = make(32, 9, 0xDEAD, 0xBEEF, [0u8; vk::UUID_SIZE]);
+    assert_eq!(
+        validate_pipeline_cache_blob(&version_wrong, 0x1002, 0x744c, uuid),
+        Err(PipelineCacheRejectReason::InvalidHeaderVersion)
+    );
+    let vendor_wrong = make(32, 1, 0xDEAD, 0xBEEF, [0u8; vk::UUID_SIZE]);
+    assert_eq!(
+        validate_pipeline_cache_blob(&vendor_wrong, 0x1002, 0x744c, uuid),
+        Err(PipelineCacheRejectReason::VendorMismatch)
+    );
+    let device_wrong = make(32, 1, 0x1002, 0xBEEF, [0u8; vk::UUID_SIZE]);
+    assert_eq!(
+        validate_pipeline_cache_blob(&device_wrong, 0x1002, 0x744c, uuid),
+        Err(PipelineCacheRejectReason::DeviceMismatch)
+    );
+}
+
+#[test]
+fn pipeline_cache_init_status_helpers_report_acceptance_and_silent_discard() {
+    let not_supplied = PipelineCacheInitStatus::NotSupplied;
+    assert_eq!(not_supplied.supplied_bytes(), 0);
+    assert_eq!(not_supplied.post_init_bytes(), None);
+    assert!(!not_supplied.was_accepted());
+    assert!(!not_supplied.was_replaced_with_empty());
+    assert_eq!(not_supplied.driver_retained_data(), None);
+    assert!(!not_supplied.is_warm_accepted());
+
+    let empty = PipelineCacheInitStatus::EmptySupplied;
+    assert_eq!(empty.supplied_bytes(), 0);
+    assert_eq!(empty.post_init_bytes(), None);
+    assert!(!empty.was_accepted());
+    assert!(!empty.was_replaced_with_empty());
+    assert_eq!(empty.driver_retained_data(), None);
+    assert!(!empty.is_warm_accepted());
+
+    let warm = PipelineCacheInitStatus::Accepted {
+        supplied_bytes: 4096,
+        post_init_bytes: Some(4096),
+    };
+    assert_eq!(warm.supplied_bytes(), 4096);
+    assert_eq!(warm.post_init_bytes(), Some(4096));
+    assert!(warm.was_accepted());
+    assert!(!warm.was_replaced_with_empty());
+    assert_eq!(warm.driver_retained_data(), Some(true));
+    assert!(warm.is_warm_accepted());
+
+    let just_over_header = PipelineCacheInitStatus::Accepted {
+        supplied_bytes: 33,
+        post_init_bytes: Some(33),
+    };
+    assert_eq!(just_over_header.driver_retained_data(), Some(true));
+    assert!(just_over_header.is_warm_accepted());
+
+    // Driver returned VK_SUCCESS but collapsed a large blob to an empty 32-byte header.
+    let silently_discarded = PipelineCacheInitStatus::Accepted {
+        supplied_bytes: 4096,
+        post_init_bytes: Some(32),
+    };
+    assert_eq!(silently_discarded.supplied_bytes(), 4096);
+    assert_eq!(silently_discarded.post_init_bytes(), Some(32));
+    assert!(silently_discarded.was_accepted());
+    assert!(!silently_discarded.was_replaced_with_empty());
+    assert_eq!(silently_discarded.driver_retained_data(), Some(false));
+    assert!(!silently_discarded.is_warm_accepted());
+
+    let probe_failed = PipelineCacheInitStatus::Accepted {
+        supplied_bytes: 4096,
+        post_init_bytes: None,
+    };
+    assert!(probe_failed.was_accepted());
+    assert!(!probe_failed.was_replaced_with_empty());
+    assert_eq!(probe_failed.driver_retained_data(), None);
+    assert!(!probe_failed.is_warm_accepted());
+
+    let header_rejected = PipelineCacheInitStatus::HeaderRejectedFallback {
+        supplied_bytes: 128,
+        reason: PipelineCacheRejectReason::UuidMismatch,
+        post_init_bytes: Some(32),
+    };
+    assert_eq!(header_rejected.supplied_bytes(), 128);
+    assert_eq!(header_rejected.post_init_bytes(), Some(32));
+    assert!(!header_rejected.was_accepted());
+    assert!(header_rejected.was_replaced_with_empty());
+    assert_eq!(header_rejected.driver_retained_data(), None);
+    assert!(!header_rejected.is_warm_accepted());
+
+    let driver_rejected = PipelineCacheInitStatus::DriverRejectedFallback {
+        supplied_bytes: 256,
+        vk_result: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+        post_init_bytes: Some(32),
+    };
+    assert_eq!(driver_rejected.supplied_bytes(), 256);
+    assert_eq!(driver_rejected.post_init_bytes(), Some(32));
+    assert!(!driver_rejected.was_accepted());
+    assert!(driver_rejected.was_replaced_with_empty());
+    assert_eq!(driver_rejected.driver_retained_data(), None);
+    assert!(!driver_rejected.is_warm_accepted());
 }
 
 #[test]
