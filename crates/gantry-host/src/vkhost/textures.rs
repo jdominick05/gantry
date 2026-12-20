@@ -1176,6 +1176,22 @@ fn extent(extent: Extent3) -> vk::Extent3D {
     }
 }
 
+/// Byte width per texel for an internal raw bit-preserving copy between a
+/// single-aspect depth format and an equal-width colour format via a
+/// device-local staging buffer.
+///
+/// Public [`format_compatible`] and [`copy_compatible`] stay strict: depth and
+/// colour formats never alias views or copy directly with `vkCmdCopyImage`.
+fn depth_color_bit_copy_bytes(src: Format, dst: Format) -> Option<u64> {
+    match (src, dst) {
+        (Format::D16Unorm, Format::R16Unorm | Format::R16Uint | Format::R16Float)
+        | (Format::R16Unorm | Format::R16Uint | Format::R16Float, Format::D16Unorm) => Some(2),
+        (Format::D32Float, Format::R32Float | Format::R32Uint | Format::R32Sint)
+        | (Format::R32Float | Format::R32Uint | Format::R32Sint, Format::D32Float) => Some(4),
+        _ => None,
+    }
+}
+
 /// Check a texture copy in `MockHost`'s order, then refuse a copy within one
 /// subresource, which would need the subresource in two layouts at once.
 /// Returns one region per mip: the box fits every mip the windows name.
@@ -1188,7 +1204,13 @@ pub(crate) fn check_texture_copy(
     let dst = desc(copy.dst.texture)?;
     check_copy_dst_window(src.format, &dst, &copy.dst, copy.extent)?;
     let (src_range, dst_range) = (copy.src.subresource, copy.dst.subresource);
-    if src_range.aspect != dst_range.aspect {
+    let depth_color_copy = depth_color_bit_copy_bytes(src.format, dst.format).is_some()
+        && matches!(
+            (src_range.aspect, dst_range.aspect),
+            (TextureAspect::Depth, TextureAspect::Color)
+                | (TextureAspect::Color, TextureAspect::Depth)
+        );
+    if !depth_color_copy && src_range.aspect != dst_range.aspect {
         return invalid("copy aspects differ");
     }
     if texture_copy_overlaps(copy) {
@@ -1204,11 +1226,14 @@ pub(crate) fn check_texture_copy(
     if src.sample_count != dst.sample_count {
         return invalid("copy sample counts differ");
     }
+    if depth_color_copy && src.sample_count != 1 {
+        return invalid("multisampled depth-color copy");
+    }
     let depth_plane_copy = matches!(
         (src.format, dst.format),
         (Format::D32FloatS8Uint, Format::D32Float) | (Format::D32Float, Format::D32FloatS8Uint)
     ) && src_range.aspect == TextureAspect::Depth;
-    if !copy_compatible(src.format, dst.format) && !depth_plane_copy {
+    if !copy_compatible(src.format, dst.format) && !depth_plane_copy && !depth_color_copy {
         return invalid("copy formats are incompatible");
     }
     if !src.usage.copy_source {
@@ -1231,23 +1256,32 @@ pub(crate) fn check_texture_copy(
         .collect())
 }
 
-/// Device-local staging fallback for compressed <-> uncompressed copies that
-/// touch partial blocks (tail mips such as `2×2` / `1×1` or non-multiple-of-4
-/// edge blocks such as `6×6`), where direct `vkCmdCopyImage` would violate
-/// `VUID-vkCmdCopyImage-dstOffset-00150`/`00151` or hit driver block division.
+/// Device-local staging fallback for copies that `vkCmdCopyImage` cannot carry
+/// directly:
+/// - `(D32FloatS8Uint, D32Float)` depth-plane copies (4 B/texel),
+/// - single-aspect depth <-> equal-width colour bit copies (`D16Unorm` <->
+///   `R16Unorm`/`R16Uint`/`R16Float`, `D32Float` <->
+///   `R32Float`/`R32Uint`/`R32Sint`), and
+/// - compressed <-> uncompressed copies that touch partial blocks (tail mips
+///   such as `2×2` / `1×1` or non-multiple-of-4 edge blocks such as `6×6`),
+///   where direct `vkCmdCopyImage` would violate
+///   `VUID-vkCmdCopyImage-dstOffset-00150`/`00151` or hit driver block division.
 ///
-/// Returns `None` when both textures have the same block extent or when every
-/// region is whole-block aligned and fits within `dst`'s logical mip bounds
-/// (the direct `vkCmdCopyImage` fast path).
+/// Returns `None` when both textures have the same block extent (and are not a
+/// staged depth pair) or when every region is whole-block aligned and fits
+/// within `dst`'s logical mip bounds (the direct `vkCmdCopyImage` fast path).
 pub(crate) fn block_staging_plan(
     src: &TextureDesc,
     dst: &TextureDesc,
     regions: &[vk::ImageCopy],
 ) -> Option<super::a8::StagingPlan> {
-    if matches!(
-        (src.format, dst.format),
-        (Format::D32FloatS8Uint, Format::D32Float) | (Format::D32Float, Format::D32FloatS8Uint)
-    ) {
+    let staged_bpp = match (src.format, dst.format) {
+        (Format::D32FloatS8Uint, Format::D32Float) | (Format::D32Float, Format::D32FloatS8Uint) => {
+            Some(4u64)
+        }
+        (s, d) => depth_color_bit_copy_bytes(s, d),
+    };
+    if let Some(bpp) = staged_bpp {
         let mut size = 0u64;
         let mut planned = Vec::with_capacity(regions.len());
         for region in regions {
@@ -1256,7 +1290,7 @@ pub(crate) fn block_staging_plan(
                 * u64::from(region.extent.height)
                 * u64::from(region.extent.depth)
                 * layers
-                * 4;
+                * bpp;
             let out = vk::BufferImageCopy {
                 buffer_offset: size,
                 buffer_row_length: 0,
@@ -1274,7 +1308,8 @@ pub(crate) fn block_staging_plan(
                 image_extent: region.extent,
             };
             planned.push((out, back));
-            size += bytes;
+            // Depth buffer copies require 4-byte aligned bufferOffset (D16 is 2 B/texel).
+            size += bytes.next_multiple_of(4);
         }
         return Some(super::a8::StagingPlan {
             size,
