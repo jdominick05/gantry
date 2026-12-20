@@ -228,6 +228,35 @@ pub(super) fn bool_type_id(insts: &[(u32, &[u32])]) -> u32 {
         .expect("the bool type")
 }
 
+/// Run `spirv-val --target-env vulkan1.3` on `words`. Skips only when
+/// `spirv-val` is not installed (`ErrorKind::NotFound`).
+pub(super) fn validate_vulkan_spirv(label: &str, words: &[u32]) {
+    let tmp = std::env::temp_dir().join(format!(
+        "gantry_spv_val_{}_{}.spv",
+        label,
+        std::process::id()
+    ));
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    std::fs::write(&tmp, &bytes).expect("write temp spirv");
+    let res = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&tmp)
+        .output();
+    let _ = std::fs::remove_file(&tmp);
+    match res {
+        Ok(output) => assert!(
+            output.status.success(),
+            "{label}: spirv-val failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("{label}: failed to execute spirv-val: {err}"),
+    }
+}
+
 /// Whether `id` is the zero test of a ballot: `OpINotEqual` of
 /// `OpBitwiseOr` of two `OpCompositeExtract`s of an
 /// `OpGroupNonUniformBallot`.

@@ -2,8 +2,6 @@
 
 use super::root::{global_store, root_interp, v_mov_const, v_mov_sgpr};
 use super::*;
-use std::io::ErrorKind;
-use std::process::Command;
 
 const OP_F_MUL: u32 = 133;
 const OP_F_ADD: u32 = 129;
@@ -23,30 +21,20 @@ const fn v_rcp_f32(vdst: u32, src0: u32) -> u32 {
     0x7E00_5400 | (vdst << 17) | (src0 & 0x1FF)
 }
 
-fn validate_vulkan_spirv(label: &str, words: &[u32]) {
-    let tmp = std::env::temp_dir().join(format!(
-        "gantry_legacy_mul_{}_{}.spv",
-        label,
-        std::process::id()
-    ));
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    std::fs::write(&tmp, &bytes).expect("write temp spirv");
-    let res = Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3"])
-        .arg(&tmp)
-        .output();
-    let _ = std::fs::remove_file(&tmp);
-    match res {
-        Ok(output) => assert!(
-            output.status.success(),
-            "{label}: spirv-val failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        ),
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => panic!("{label}: failed to execute spirv-val: {err}"),
+fn assert_legacy_bits_eq(got: u32, expected: u32, ctx: &str) {
+    if f32::from_bits(expected).is_nan() {
+        // IEEE 754 / SPIR-V OpFMul and OpFAdd do not constrain NaN payload or
+        // sign across host OS LLVM lowering (e.g. qNaN * sNaN on Linux x86_64
+        // vs Windows). All non-NaN results remain exact bit-for-bit.
+        assert!(
+            f32::from_bits(got).is_nan(),
+            "{ctx}: got {got:#010x} (non-NaN), expected NaN ({expected:#010x})"
+        );
+    } else {
+        assert_eq!(
+            got, expected,
+            "{ctx}: got {got:#010x}, expected {expected:#010x}"
+        );
     }
 }
 
@@ -148,9 +136,10 @@ fn legacy_mul_edge_cases_bit_exact_via_root_interp() {
             root_interp::run(&module.words, &mut env);
             let got = env.memory[&OUT];
             let expected = ref_legacy_mul(a, b);
-            assert_eq!(
-                got, expected,
-                "v_mul_legacy_f32({a_name}={a:#010x}, {b_name}={b:#010x}): got {got:#010x}, expected {expected:#010x}"
+            assert_legacy_bits_eq(
+                got,
+                expected,
+                &format!("v_mul_legacy_f32({a_name}={a:#010x}, {b_name}={b:#010x})"),
             );
         }
     }
@@ -242,10 +231,7 @@ fn legacy_mad_edge_cases_bit_exact_via_root_interp() {
         root_interp::run(&module.words, &mut env);
         let got = env.memory[&OUT];
         let expected = ref_legacy_mad(a, b, c);
-        assert_eq!(
-            got, expected,
-            "v_mad_legacy_f32 [{label}]: got {got:#010x}, expected {expected:#010x}"
-        );
+        assert_legacy_bits_eq(got, expected, &format!("v_mad_legacy_f32 [{label}]"));
     }
 }
 
