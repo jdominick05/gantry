@@ -25,6 +25,7 @@ mod heap_waterfall;
 mod helper_lane_policy;
 mod image;
 mod lds;
+mod loop_split;
 mod mask_dwords;
 mod mask_pairs;
 mod masked_gather_load_mip;
