@@ -676,6 +676,390 @@ impl StageEmit<'_> {
         Ok(())
     }
 
+    /// Shared runtime-format `buffer_load_format_*` helper: decodes the format
+    /// row from `format_table`, resolves base/stride/swizzle/`ADD_TID`/bounds,
+    /// performs guarded subword or dword loads, runs `fns.decode` for all 4
+    /// components, and applies `DST_SEL` (returning `uvec4` of zeros for
+    /// unbound resources).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rt_load_helper(
+        &self,
+        writer: &mut Writer,
+        function: u32,
+        ty: u32,
+        fns: TypedFns,
+    ) -> Result<(), ShaderError> {
+        let u = self.u32_type;
+        let u64_ty = self.u64_type;
+        let b = self.bool_type;
+        let uvec4_type = self.uvec4_type.ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "runtime format table",
+        })?;
+        let table = self.format_table.ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "runtime format table",
+        })?;
+        let table_elem_ptr = self.format_table_elem_ptr.ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "runtime format table",
+        })?;
+        let byte_off_helper = self
+            .mubuf_byte_off
+            .ok_or(ShaderError::Malformed("mubuf byte offset helper missing"))?;
+        let sub1_fn = self.phys_subword_loads[0].ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "subword load helper",
+        })?;
+        let sub2_fn = self.phys_subword_loads[2].ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "subword load helper",
+        })?;
+        let dw_fn = self.guarded_load.ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "buffer load helper",
+        })?;
+        let at = 0;
+        let four64 = *self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "buffer access size",
+        })?;
+        let align_mask64 =
+            *self
+                .u64_constants
+                .get(&0xFFFF_FFFF_FFFF_FFFC)
+                .ok_or(ShaderError::Unsupported {
+                    offset: at,
+                    what: "buffer offset",
+                })?;
+
+        writer.op(OP_FUNCTION, &[uvec4_type, function, 0, ty]);
+        let mut param = |pty: u32| -> u32 {
+            let id = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[pty, id]);
+            id
+        };
+        let base_low = param(u);
+        let high_raw = param(u);
+        let size = param(u);
+        let word3 = param(u);
+        let raw_vindex64 = param(u64_ty);
+        let in_elem_off64 = param(u64_ty);
+        let addr_in_elem_off64 = param(u64_ty);
+        let soffset64 = param(u64_ty);
+        let exec_allowed = param(b);
+        let entry = writer.id();
+        writer.op(OP_LABEL, &[entry]);
+
+        let fmt_shifted = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(12, at)?);
+        let fmt_code = self.binary(writer, OP_BITWISE_AND, fmt_shifted, self.k(0x7F, at)?);
+        let row_ptr = writer.id();
+        writer.op(OP_ACCESS_CHAIN, &[table_elem_ptr, row_ptr, table, fmt_code]);
+        let row_vec = writer.id();
+        writer.op(OP_LOAD, &[uvec4_type, row_vec, row_ptr]);
+        let extract = |writer: &mut Writer, comp: u32| -> u32 {
+            let id = writer.id();
+            writer.op(OP_COMPOSITE_EXTRACT, &[u, id, row_vec, comp]);
+            id
+        };
+        let row_x = extract(writer, 0);
+        let row_y = extract(writer, 1);
+        let row_z = extract(writer, 2);
+        let row_w = extract(writer, 3);
+        let byte_field = |writer: &mut Writer, word: u32, idx: u32| -> Result<u32, ShaderError> {
+            let shifted = if idx == 0 {
+                word
+            } else {
+                self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word, self.k(8 * idx, at)?)
+            };
+            Ok(self.binary(writer, OP_BITWISE_AND, shifted, self.k(0xFF, at)?))
+        };
+        let texel_bytes = byte_field(writer, row_x, 0)?;
+        let row_comps = byte_field(writer, row_x, 1)?;
+        let class = byte_field(writer, row_x, 2)?;
+        let mut comp_bits = [0u32; 4];
+        let mut comp_shift = [0u32; 4];
+        let mut comp_dword = [0u32; 4];
+        for i in 0..4u32 {
+            comp_bits[i as usize] = byte_field(writer, row_y, i)?;
+            comp_shift[i as usize] = byte_field(writer, row_z, i)?;
+            comp_dword[i as usize] = byte_field(writer, row_w, i)?;
+        }
+
+        let is_compute_or_mesh = matches!(self.stage, Stage::Compute | Stage::Mesh);
+        let has_format = self.compare(writer, OP_I_NOT_EQUAL, texel_bytes, self.zero);
+        let rsrc_type = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(30, at)?);
+        let is_buffer_type = self.compare(writer, OP_I_EQUAL, rsrc_type, self.zero);
+        let mut bound = self.logical_and(writer, has_format, is_buffer_type);
+        if !is_compute_or_mesh {
+            let add_tid_sh = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(23, at)?);
+            let add_tid_bit = self.binary(writer, OP_BITWISE_AND, add_tid_sh, self.one);
+            let no_add_tid = self.compare(writer, OP_I_EQUAL, add_tid_bit, self.zero);
+            bound = self.logical_and(writer, bound, no_add_tid);
+        }
+        let is_subword = self.compare(writer, OP_U_LESS_THAN, texel_bytes, self.k(4, at)?);
+
+        // Address computation matching `runtime_buffer_address`.
+        let high = self.mask_dword(writer, high_raw, 0xFFFF, at)?;
+        let raw_base = self.pack_u64(writer, base_low, high);
+        let raw_base = self.sign_extend_48bit(writer, raw_base, at)?;
+        let aligned_base = writer.id();
+        writer.op(
+            OP_BITWISE_AND,
+            &[u64_ty, aligned_base, raw_base, align_mask64],
+        );
+        let base_address = self.select(writer, u64_ty, is_subword, raw_base, aligned_base);
+
+        let shifted_stride = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, high_raw, self.k(16, at)?);
+        let stride = self.binary(writer, OP_BITWISE_AND, shifted_stride, self.k(0x3FFF, at)?);
+        let stride64 = writer.id();
+        writer.op(OP_U_CONVERT, &[u64_ty, stride64, stride]);
+        let swiz_bit = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, high_raw, self.k(31, at)?);
+        let swizzle_en = self.compare(writer, OP_I_NOT_EQUAL, swiz_bit, self.zero);
+
+        let vindex64 = if is_compute_or_mesh && let Some(lane_var) = self.subgroup_lane {
+            let add_tid_sh = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(23, at)?);
+            let add_tid_bit = self.binary(writer, OP_BITWISE_AND, add_tid_sh, self.one);
+            let add_tid = self.compare(writer, OP_I_NOT_EQUAL, add_tid_bit, self.zero);
+            let raw_lane = writer.id();
+            writer.op(OP_LOAD, &[u, raw_lane, lane_var]);
+            let lane_mask = self.k(if self.program.wave64 { 63 } else { 31 }, at)?;
+            let lane_id = self.binary(writer, OP_BITWISE_AND, raw_lane, lane_mask);
+            let lane_id64 = writer.id();
+            writer.op(OP_U_CONVERT, &[u64_ty, lane_id64, lane_id]);
+            let tid_vindex64 = writer.id();
+            writer.op(OP_IADD, &[u64_ty, tid_vindex64, raw_vindex64, lane_id64]);
+            self.select(writer, u64_ty, add_tid, tid_vindex64, raw_vindex64)
+        } else {
+            raw_vindex64
+        };
+
+        let compute_offset = |writer: &mut Writer, in_elem: u32| -> u32 {
+            let res = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    u64_ty,
+                    res,
+                    byte_off_helper,
+                    word3,
+                    stride64,
+                    vindex64,
+                    in_elem,
+                    swizzle_en,
+                ],
+            );
+            res
+        };
+        let byte_off64 = compute_offset(writer, in_elem_off64);
+        let addr_byte_off64 = compute_offset(writer, addr_in_elem_off64);
+        let dword_off64 = writer.id();
+        writer.op(
+            OP_BITWISE_AND,
+            &[u64_ty, dword_off64, addr_byte_off64, align_mask64],
+        );
+        let effective_off64 = self.select(writer, u64_ty, is_subword, byte_off64, dword_off64);
+        let raw_address = writer.id();
+        writer.op(
+            OP_IADD,
+            &[u64_ty, raw_address, base_address, effective_off64],
+        );
+        let aligned_soff64 = writer.id();
+        writer.op(
+            OP_BITWISE_AND,
+            &[u64_ty, aligned_soff64, soffset64, align_mask64],
+        );
+        let eff_soff64 = self.select(writer, u64_ty, is_subword, soffset64, aligned_soff64);
+        let address = writer.id();
+        writer.op(OP_IADD, &[u64_ty, address, raw_address, eff_soff64]);
+
+        let access64 = writer.id();
+        writer.op(OP_U_CONVERT, &[u64_ty, access64, texel_bytes]);
+        let in_bounds = self.mubuf_bounds(
+            writer,
+            size,
+            word3,
+            stride,
+            vindex64,
+            in_elem_off64,
+            byte_off64,
+            address,
+            base_address,
+            access64,
+            Some(soffset64),
+            at,
+        )?;
+        let valid_access = self.logical_and(writer, bound, in_bounds);
+        let mem_allowed = self.logical_and(writer, valid_access, exec_allowed);
+
+        let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, at)?);
+        let is_sint = self.compare(writer, OP_I_EQUAL, class, self.k(5, at)?);
+        let is_int = self.logical_or(writer, is_uint, is_sint);
+
+        let not_subword = writer.id();
+        writer.op(OP_LOGICAL_NOT, &[b, not_subword, is_subword]);
+        let sub_allow = self.logical_and(writer, mem_allowed, is_subword);
+        let is_1byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.one);
+        let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, at)?);
+        let allow_1 = self.logical_and(writer, sub_allow, is_1byte);
+        let allow_2 = self.logical_and(writer, sub_allow, is_2byte);
+
+        let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, at)?;
+        let sub1 = writer.id();
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[u, sub1, sub1_fn, word0, byte_in_word, allow_1],
+        );
+        let sub2 = writer.id();
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[u, sub2, sub2_fn, word0, byte_in_word, allow_2],
+        );
+
+        let dw_allow = self.logical_and(writer, mem_allowed, not_subword);
+        let mut cur_addr = address;
+        let mut dwords = [0u32; 4];
+        for i in 0..4u32 {
+            let min_bytes = 4 * (i + 1);
+            let allow_dw = if i == 0 {
+                dw_allow
+            } else {
+                let has_dw = self.compare(
+                    writer,
+                    OP_U_GREATER_THAN_EQUAL,
+                    texel_bytes,
+                    self.k(min_bytes, at)?,
+                );
+                self.logical_and(writer, dw_allow, has_dw)
+            };
+            let loaded = writer.id();
+            writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, cur_addr, allow_dw]);
+            dwords[i as usize] = loaded;
+            if i < 3 {
+                let next = writer.id();
+                writer.op(OP_IADD, &[u64_ty, next, cur_addr, four64]);
+                cur_addr = next;
+            }
+        }
+        let sub_raw = self.select(writer, u, is_1byte, sub1, sub2);
+        let raw0 = self.select(writer, u, is_subword, sub_raw, dwords[0]);
+
+        let mut decoded = [0u32; 4];
+        for i in 0..4usize {
+            let dec = writer.id();
+            let call = [
+                u,
+                dec,
+                fns.decode,
+                raw0,
+                dwords[1],
+                dwords[2],
+                dwords[3],
+                class,
+                comp_bits[i],
+                comp_shift[i],
+                comp_dword[i],
+            ];
+            writer.op(OP_FUNCTION_CALL, &call);
+            let has_comp = self.compare(writer, OP_U_LESS_THAN, self.k(i as u32, at)?, row_comps);
+            let keep = self.logical_and(writer, valid_access, has_comp);
+            decoded[i] = self.select(writer, u, keep, dec, self.zero);
+        }
+
+        let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, at)?);
+        let mut final_32 = [0u32; 4];
+        for k in 0..4u32 {
+            let ds_shifted = if k == 0 {
+                word3
+            } else {
+                self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(3 * k, at)?)
+            };
+            let ds = self.binary(writer, OP_BITWISE_AND, ds_shifted, self.k(7, at)?);
+            let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
+            let is4 = self.compare(writer, OP_I_EQUAL, ds, self.k(4, at)?);
+            let is5 = self.compare(writer, OP_I_EQUAL, ds, self.k(5, at)?);
+            let is6 = self.compare(writer, OP_I_EQUAL, ds, self.k(6, at)?);
+            let is7 = self.compare(writer, OP_I_EQUAL, ds, self.k(7, at)?);
+            let mut val = self.select(writer, u, is7, decoded[3], self.zero);
+            val = self.select(writer, u, is6, decoded[2], val);
+            val = self.select(writer, u, is5, decoded[1], val);
+            val = self.select(writer, u, is4, decoded[0], val);
+            val = self.select(writer, u, is1, sel_one, val);
+            final_32[k as usize] = self.select(writer, u, bound, val, self.zero);
+        }
+
+        let result = writer.id();
+        writer.op(
+            OP_COMPOSITE_CONSTRUCT,
+            &[
+                uvec4_type,
+                result,
+                final_32[0],
+                final_32[1],
+                final_32[2],
+                final_32[3],
+            ],
+        );
+        writer.op(OP_RETURN_VALUE, &[result]);
+        writer.op(OP_FUNCTION_END, &[]);
+        Ok(())
+    }
+
+    /// Optional helper converting one decoded runtime-load component to its
+    /// `d16` 16-bit representation according to the format class in `word3`.
+    pub(super) fn rt_load_d16_half_helper(
+        &self,
+        writer: &mut Writer,
+        function: u32,
+        ty: u32,
+    ) -> Result<(), ShaderError> {
+        let u = self.u32_type;
+        let uvec4_type = self.uvec4_type.ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "runtime format table",
+        })?;
+        let table = self.format_table.ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "runtime format table",
+        })?;
+        let table_elem_ptr = self.format_table_elem_ptr.ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "runtime format table",
+        })?;
+        let at = 0;
+
+        writer.op(OP_FUNCTION, &[u, function, 0, ty]);
+        let bits_id = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[u, bits_id]);
+        let word3 = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[u, word3]);
+        let entry = writer.id();
+        writer.op(OP_LABEL, &[entry]);
+
+        let fmt_shifted = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(12, at)?);
+        let fmt_code = self.binary(writer, OP_BITWISE_AND, fmt_shifted, self.k(0x7F, at)?);
+        let row_ptr = writer.id();
+        writer.op(OP_ACCESS_CHAIN, &[table_elem_ptr, row_ptr, table, fmt_code]);
+        let row_vec = writer.id();
+        writer.op(OP_LOAD, &[uvec4_type, row_vec, row_ptr]);
+        let row_x = writer.id();
+        writer.op(OP_COMPOSITE_EXTRACT, &[u, row_x, row_vec, 0]);
+        let class_sh = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, row_x, self.k(16, at)?);
+        let class = self.binary(writer, OP_BITWISE_AND, class_sh, self.k(0xFF, at)?);
+        let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, at)?);
+        let is_sint = self.compare(writer, OP_I_EQUAL, class, self.k(5, at)?);
+        let is_int = self.logical_or(writer, is_uint, is_sint);
+
+        let sat_u = self.saturate16(writer, bits_id, false, at)?;
+        let sat_s = self.saturate16(writer, bits_id, true, at)?;
+        let int16 = self.select(writer, u, is_sint, sat_s, sat_u);
+        let f16 = self.f32_to_f16_truncated(writer, bits_id, at)?;
+        let half_raw = self.select(writer, u, is_int, int16, f16);
+        writer.op(OP_RETURN_VALUE, &[half_raw]);
+        writer.op(OP_FUNCTION_END, &[]);
+        Ok(())
+    }
+
     /// Runtime-format `buffer_{load,store}_format_*` (including `d16` and
     /// `d16_hi_x`): format, `DST_SEL`, `ADD_TID_ENABLE`, swizzle and `TYPE`
     /// are decoded from the V# at run time.
@@ -793,6 +1177,139 @@ impl StageEmit<'_> {
             w3_val.is_some_and(|val| value_has_bit23_zero(self.program, self.const_u32, val));
         let use_add_tid = is_compute_or_mesh && !add_tid_zero;
 
+        let u = self.u32_type;
+        let uvec4_type = self.uvec4_type.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "runtime format table",
+        })?;
+        if !op.store {
+            let rt_load_fn = self.rt_load_fn.ok_or(ShaderError::Unsupported {
+                offset,
+                what: "runtime typed load helper",
+            })?;
+            let u64_k = |bits: u64| {
+                self.u64_constants
+                    .get(&bits)
+                    .copied()
+                    .ok_or(ShaderError::Unsupported {
+                        offset,
+                        what: "buffer offset",
+                    })
+            };
+            let zero64 = u64_k(0)?;
+            let base_low = self.read_scalar_u32(
+                defined,
+                inst,
+                *rsrc,
+                offset,
+                "address component",
+                "address component is not defined",
+            )?;
+            let high_raw = self.read_scalar_u32(
+                defined,
+                inst,
+                *rsrc + 1,
+                offset,
+                "address component",
+                "address component is not defined",
+            )?;
+            let raw_vindex64 = if *idxen {
+                self.read_mubuf_vgpr64(writer, defined, inst, addr_reg, offset)?
+            } else {
+                zero64
+            };
+            let voffset64 = if *offen {
+                self.read_mubuf_vgpr64(writer, defined, inst, addr_reg + u8::from(*idxen), offset)?
+            } else {
+                zero64
+            };
+            let imm64 = u64_k(u64::from(*immediate))?;
+            let aligned_imm = *immediate & !3;
+            let aligned_imm64 = u64_k(u64::from(aligned_imm))?;
+            let combine_offset = |writer: &mut Writer, imm: u16, imm_id: u32| -> u32 {
+                if *offen {
+                    if imm != 0 {
+                        let sum = writer.id();
+                        writer.op(OP_IADD, &[self.u64_type, sum, voffset64, imm_id]);
+                        sum
+                    } else {
+                        voffset64
+                    }
+                } else {
+                    imm_id
+                }
+            };
+            let in_elem_off64 = combine_offset(writer, *immediate, imm64);
+            let addr_in_elem_off64 = if aligned_imm == *immediate {
+                in_elem_off64
+            } else {
+                combine_offset(writer, aligned_imm, aligned_imm64)
+            };
+            let soffset64 = match soffset_slot {
+                None => zero64,
+                Some(slot) => {
+                    let raw_soff64 = writer.id();
+                    writer.op(OP_U_CONVERT, &[self.u64_type, raw_soff64, slot]);
+                    raw_soff64
+                }
+            };
+            let exec_guard = self.memory_guard(writer, defined, inst)?;
+            let exec_allowed = exec_guard.unwrap_or(self.true_id);
+            let res_vec = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    uvec4_type,
+                    res_vec,
+                    rt_load_fn,
+                    base_low,
+                    high_raw,
+                    size,
+                    word3,
+                    raw_vindex64,
+                    in_elem_off64,
+                    addr_in_elem_off64,
+                    soffset64,
+                    exec_allowed,
+                ],
+            );
+            let mut final_32 = Vec::with_capacity(usize::from(op.comps));
+            for i in 0..u32::from(op.comps) {
+                let comp = writer.id();
+                writer.op(OP_COMPOSITE_EXTRACT, &[u, comp, res_vec, i]);
+                final_32.push(comp);
+            }
+            if !op.d16 {
+                for (i, bits_id) in final_32.into_iter().enumerate() {
+                    let (_, value) = inst.writes[i];
+                    if !self.uses_exec {
+                        let dst = self.slot(value, offset)?;
+                        writer.op(OP_COPY_OBJECT, &[u, dst, bits_id]);
+                    }
+                    self.finish_vector(writer, defined, inst, value, bits_id, Ty::U32)?;
+                }
+                return Ok(());
+            }
+            let rt_d16_fn = self.rt_load_d16_half_fn.ok_or(ShaderError::Unsupported {
+                offset,
+                what: "runtime typed d16 helper",
+            })?;
+            let Some(Operand::Vector { reg: data_reg, .. }) = data else {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "load destination",
+                });
+            };
+            let mut halves = Vec::with_capacity(usize::from(op.comps));
+            for bits_id in final_32 {
+                let half = writer.id();
+                writer.op(OP_FUNCTION_CALL, &[u, half, rt_d16_fn, bits_id, word3]);
+                halves.push(half);
+            }
+            return self
+                .write_d16_load_outputs(writer, defined, inst, op, *data_reg, &halves, offset);
+        }
+
         let fns = self.typed_fns.ok_or(ShaderError::Unsupported {
             offset,
             what: "typed buffer helper",
@@ -805,12 +1322,7 @@ impl StageEmit<'_> {
             offset,
             what: "runtime format table",
         })?;
-        let uvec4_type = self.uvec4_type.ok_or(ShaderError::Unsupported {
-            offset,
-            what: "runtime format table",
-        })?;
 
-        let u = self.u32_type;
         let fmt_shifted = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(12, offset)?);
         let fmt_code = self.binary(writer, OP_BITWISE_AND, fmt_shifted, self.k(0x7F, offset)?);
         let row_ptr = writer.id();
@@ -901,11 +1413,7 @@ impl StageEmit<'_> {
             offset,
         )?;
 
-        let exec_guard = if op.store {
-            self.side_effect_guard(writer, defined, inst)?
-        } else {
-            self.memory_guard(writer, defined, inst)?
-        };
+        let exec_guard = self.side_effect_guard(writer, defined, inst)?;
         let valid_access = self.logical_and(writer, bound, in_bounds);
         let mem_allowed = match exec_guard {
             Some(guard) => self.logical_and(writer, valid_access, guard),
@@ -915,152 +1423,6 @@ impl StageEmit<'_> {
         let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, offset)?);
         let is_sint = self.compare(writer, OP_I_EQUAL, class, self.k(5, offset)?);
         let is_int = self.logical_or(writer, is_uint, is_sint);
-
-        if !op.store {
-            let not_subword = writer.id();
-            writer.op(OP_LOGICAL_NOT, &[self.bool_type, not_subword, is_subword]);
-            let sub_allow = self.logical_and(writer, mem_allowed, is_subword);
-            let is_1byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.one);
-            let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, offset)?);
-            let allow_1 = self.logical_and(writer, sub_allow, is_1byte);
-            let allow_2 = self.logical_and(writer, sub_allow, is_2byte);
-
-            let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, offset)?;
-            let sub1_fn = self.phys_subword_loads[0].ok_or(ShaderError::Unsupported {
-                offset,
-                what: "subword load helper",
-            })?;
-            let sub2_fn = self.phys_subword_loads[2].ok_or(ShaderError::Unsupported {
-                offset,
-                what: "subword load helper",
-            })?;
-            let sub1 = writer.id();
-            writer.op(
-                OP_FUNCTION_CALL,
-                &[u, sub1, sub1_fn, word0, byte_in_word, allow_1],
-            );
-            let sub2 = writer.id();
-            writer.op(
-                OP_FUNCTION_CALL,
-                &[u, sub2, sub2_fn, word0, byte_in_word, allow_2],
-            );
-
-            let dw_fn = self.guarded_load.ok_or(ShaderError::Unsupported {
-                offset,
-                what: "buffer load helper",
-            })?;
-            let four64 = *self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
-                offset,
-                what: "buffer access size",
-            })?;
-            let dw_allow = self.logical_and(writer, mem_allowed, not_subword);
-            let mut cur_addr = address;
-            let mut dwords = [0u32; 4];
-            for i in 0..4u32 {
-                let min_bytes = 4 * (i + 1);
-                let allow_dw = if i == 0 {
-                    dw_allow
-                } else {
-                    let has_dw = self.compare(
-                        writer,
-                        OP_U_GREATER_THAN_EQUAL,
-                        texel_bytes,
-                        self.k(min_bytes, offset)?,
-                    );
-                    self.logical_and(writer, dw_allow, has_dw)
-                };
-                let loaded = writer.id();
-                writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, cur_addr, allow_dw]);
-                dwords[i as usize] = loaded;
-                if i < 3 {
-                    let next = writer.id();
-                    writer.op(OP_IADD, &[self.u64_type, next, cur_addr, four64]);
-                    cur_addr = next;
-                }
-            }
-            let sub_raw = self.select(writer, u, is_1byte, sub1, sub2);
-            let raw0 = self.select(writer, u, is_subword, sub_raw, dwords[0]);
-
-            let mut decoded = [0u32; 4];
-            for i in 0..4usize {
-                let dec = writer.id();
-                let call = [
-                    u,
-                    dec,
-                    fns.decode,
-                    raw0,
-                    dwords[1],
-                    dwords[2],
-                    dwords[3],
-                    class,
-                    comp_bits[i],
-                    comp_shift[i],
-                    comp_dword[i],
-                ];
-                writer.op(OP_FUNCTION_CALL, &call);
-                let has_comp =
-                    self.compare(writer, OP_U_LESS_THAN, self.k(i as u32, offset)?, row_comps);
-                let keep = self.logical_and(writer, valid_access, has_comp);
-                decoded[i] = self.select(writer, u, keep, dec, self.zero);
-            }
-
-            let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, offset)?);
-            let mut final_32 = Vec::with_capacity(usize::from(op.comps));
-            for k in 0..u32::from(op.comps) {
-                let ds_shifted = if k == 0 {
-                    word3
-                } else {
-                    self.binary(
-                        writer,
-                        OP_SHIFT_RIGHT_LOGICAL,
-                        word3,
-                        self.k(3 * k, offset)?,
-                    )
-                };
-                let ds = self.binary(writer, OP_BITWISE_AND, ds_shifted, self.k(7, offset)?);
-                let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
-                let is4 = self.compare(writer, OP_I_EQUAL, ds, self.k(4, offset)?);
-                let is5 = self.compare(writer, OP_I_EQUAL, ds, self.k(5, offset)?);
-                let is6 = self.compare(writer, OP_I_EQUAL, ds, self.k(6, offset)?);
-                let is7 = self.compare(writer, OP_I_EQUAL, ds, self.k(7, offset)?);
-                let mut val = self.select(writer, u, is7, decoded[3], self.zero);
-                val = self.select(writer, u, is6, decoded[2], val);
-                val = self.select(writer, u, is5, decoded[1], val);
-                val = self.select(writer, u, is4, decoded[0], val);
-                val = self.select(writer, u, is1, sel_one, val);
-                final_32.push(self.select(writer, u, bound, val, self.zero));
-            }
-
-            if !op.d16 {
-                for (i, bits_id) in final_32.into_iter().enumerate() {
-                    let (_, value) = inst.writes[i];
-                    if !self.uses_exec {
-                        let dst = self.slot(value, offset)?;
-                        writer.op(OP_COPY_OBJECT, &[u, dst, bits_id]);
-                    }
-                    self.finish_vector(writer, defined, inst, value, bits_id, Ty::U32)?;
-                }
-                return Ok(());
-            }
-
-            let Some(Operand::Vector { reg: data_reg, .. }) = data else {
-                return Err(ShaderError::Unsupported {
-                    offset,
-                    what: "load destination",
-                });
-            };
-            let mut halves = Vec::with_capacity(usize::from(op.comps));
-            for bits_id in final_32 {
-                let sat_u = self.saturate16(writer, bits_id, false, offset)?;
-                let sat_s = self.saturate16(writer, bits_id, true, offset)?;
-                let int16 = self.select(writer, u, is_sint, sat_s, sat_u);
-                let f16 = self.f32_to_f16_truncated(writer, bits_id, offset)?;
-                let half_raw = self.select(writer, u, is_int, int16, f16);
-                halves.push(self.select(writer, u, bound, half_raw, self.zero));
-            }
-            return self
-                .write_d16_load_outputs(writer, defined, inst, op, *data_reg, &halves, offset);
-        }
 
         // Store path: apply the 4-channel DST_SEL swizzle dynamically to the
         // input components before encoding (constant non-identity DST_SEL was

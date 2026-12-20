@@ -359,7 +359,7 @@ impl StageEmit<'_> {
     /// Sign-extend bit 47 of a 48-bit V# base address into bits 63:48 so
     /// high-half canonical addresses (`0xFFFF_8000_0000_0000..`) reconstruct
     /// their upper 16 bits.
-    fn sign_extend_48bit(
+    pub(super) fn sign_extend_48bit(
         &self,
         writer: &mut Writer,
         address: u32,
