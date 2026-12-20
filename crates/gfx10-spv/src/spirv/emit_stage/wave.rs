@@ -1150,7 +1150,7 @@ impl StageEmit<'_> {
                 }
                 let mod_src0 = self.apply_valu_src_mods(writer, src0, 0, Ty::F32, true, inst)?;
                 let right = self.valu_operand(writer, defined, 1, sources[1], Ty::F32, inst)?;
-                let Some(&(product, sum)) = self.legacy_mads.get(&site) else {
+                let Some(&(Some(product), sum)) = self.legacy_mads.get(&site) else {
                     return Err(ShaderError::Unsupported {
                         offset,
                         what: "legacy mad ids",

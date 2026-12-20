@@ -34,6 +34,7 @@ mod mem_sweep;
 mod memory;
 mod mesh;
 mod movrel;
+mod outline_legacy_mul;
 mod pc_rel;
 mod permlane;
 mod pos_outputs;
