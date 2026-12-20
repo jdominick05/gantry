@@ -769,7 +769,7 @@ impl StageEmit<'_> {
             // A loop header whose conditional chooses between two body
             // blocks is also a selection header, and one block cannot be
             // both: the header ends here and its body is a block of its own.
-            let which = self.plan.loops.iter().position(|lp| lp.header == index);
+            let which = self.loops_by_header[index];
             self.loop_merge(writer, which.expect("a split header heads a loop"));
             writer.op(OP_BRANCH, &[self.labels[body]]);
             writer.op(OP_LABEL, &[self.labels[body]]);
@@ -1462,7 +1462,7 @@ impl StageEmit<'_> {
         index: usize,
     ) -> Result<(), ShaderError> {
         let block = &self.program.blocks[index];
-        let which = self.plan.loops.iter().position(|lp| lp.header == index);
+        let which = self.loops_by_header[index];
         let n = self.program.blocks.len();
         let node_for = |to: usize| -> usize {
             self.plan

@@ -16,6 +16,9 @@ pub(super) fn storage_coord_type(
 #[derive(Clone, Copy)]
 pub(super) struct HelperTypes {
     pub(super) buffer_load_type: Option<u32>,
+    pub(super) mubuf_byte_off_type: Option<u32>,
+    pub(super) mubuf_bounds_type: Option<u32>,
+    pub(super) heap_load_dword_type: Option<u32>,
     pub(super) guarded_load_type: Option<u32>,
     pub(super) guarded_store_type: Option<u32>,
     pub(super) lds_load_type: Option<u32>,
@@ -46,6 +49,9 @@ impl StageEmit<'_> {
     ) -> Result<(), ShaderError> {
         let &HelperTypes {
             buffer_load_type,
+            mubuf_byte_off_type,
+            mubuf_bounds_type,
+            heap_load_dword_type,
             guarded_load_type,
             guarded_store_type,
             lds_load_type,
@@ -69,6 +75,9 @@ impl StageEmit<'_> {
         let StageEmit {
             mesh,
             buffer_load: buffer_load_fn,
+            mubuf_byte_off: mubuf_byte_off_fn,
+            mubuf_bounds_fn,
+            heap_load_dword: heap_load_dword_fn,
             guarded_load: guarded_load_fn,
             guarded_store: guarded_store_fn,
             u32_type,
@@ -109,7 +118,7 @@ impl StageEmit<'_> {
             load_helpers,
             load_mip_helpers,
             image_samples,
-            cube_sample_sites,
+            cube_samples,
             graphics,
             ..
         } = *self;
@@ -143,6 +152,51 @@ impl StageEmit<'_> {
                 bool_type,
                 value_pointer,
                 zero,
+            );
+        }
+        if let (Some(function), Some(ty)) = (mubuf_byte_off_fn, mubuf_byte_off_type) {
+            mubuf_byte_off_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                u64_type,
+                bool_type,
+                u32_constants[&3],
+                u32_constants[&21],
+                u64_constants[&1],
+                u64_constants[&2],
+                u64_constants[&3],
+            );
+        }
+        if let (Some(function), Some(ty)) = (mubuf_bounds_fn, mubuf_bounds_type) {
+            mubuf_bounds_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                u64_type,
+                bool_type,
+                zero,
+                one,
+                u32_constants[&2],
+                u32_constants[&3],
+                u32_constants[&28],
+                u64_constants[&1],
+                u64_constants[&VSHARP_HALF_LIMIT],
+            );
+        }
+        if let (Some(function), Some(ty)) = (heap_load_dword_fn, heap_load_dword_type) {
+            smem_heap_load_dword_helper(
+                writer,
+                function,
+                ty,
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+                u64_constants[&4],
             );
         }
         if let (Some(function), Some(ty)) = (guarded_load_fn, guarded_load_type) {
@@ -530,11 +584,11 @@ impl StageEmit<'_> {
                 self.emit_load_mip_helper(writer, ImageShape::ALL[i], helper)?;
             }
         }
-        for (&site, &sample) in image_samples {
-            self.emit_noncube_sample_helper(writer, site, sample)?;
+        for (&key, &sample) in image_samples {
+            self.emit_noncube_sample_helper(writer, key, sample)?;
         }
-        for site in cube_sample_sites.values() {
-            self.emit_cube_sample_helper(writer, *site)?;
+        for (&key, &sample) in cube_samples {
+            self.emit_cube_sample_helper(writer, key, sample)?;
         }
         if let (Some(function), Some(ty)) = (graphics.demote_helper, demote_helper_type) {
             emit_demote_helper(writer, function, ty, void, bool_type);

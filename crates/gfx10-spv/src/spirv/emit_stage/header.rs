@@ -8,9 +8,11 @@ pub(super) struct ReservedHeader {
     pub(super) uses_load_mip: [bool; ImageShape::COUNT],
     pub(super) uses_noncube_resinfo: [bool; ImageShape::COUNT],
     pub(super) uses_sample: [bool; ImageShape::COUNT],
-    pub(super) image_samples: BTreeMap<(usize, usize), SampleIds>,
+    pub(super) image_sample_sites: BTreeMap<(usize, usize), SampleHelperKey>,
+    pub(super) image_samples: BTreeMap<SampleHelperKey, SampleIds>,
     pub(super) uses_storage: [bool; ImageShape::COUNT],
-    pub(super) cube_sample_sites: BTreeMap<(usize, usize), CubeSampleIds>,
+    pub(super) cube_sample_sites: BTreeMap<(usize, usize), CubeSampleHelperKey>,
+    pub(super) cube_samples: BTreeMap<CubeSampleHelperKey, CubeSampleIds>,
     pub(super) uses_image_query: bool,
     pub(super) uses_v2float_grad: bool,
     pub(super) uses_gather: bool,
@@ -91,7 +93,10 @@ pub(super) fn reserve_and_write_header(
     let mut uses_noncube_resinfo = [false; ImageShape::COUNT];
     let mut noncube_resinfo_slots: BTreeSet<u32> = BTreeSet::new();
     let mut uses_sample = [false; ImageShape::COUNT];
-    let mut image_samples: BTreeMap<(usize, usize), SampleIds> = BTreeMap::new();
+    let mut image_sample_sites: BTreeMap<(usize, usize), SampleHelperKey> = BTreeMap::new();
+    let mut image_samples: BTreeMap<SampleHelperKey, SampleIds> = BTreeMap::new();
+    let mut sample_texture_slots: BTreeSet<u32> = BTreeSet::new();
+    let mut sample_sampler_slots: BTreeSet<u32> = BTreeSet::new();
     let mut uses_storage = [false; ImageShape::COUNT];
     let mut uses_atomic = [false; ImageShape::COUNT];
     let mut uses_atomic64 = [false; ImageShape::COUNT];
@@ -99,7 +104,8 @@ pub(super) fn reserve_and_write_header(
     let mut atomic_ops: BTreeMap<(usize, u32), ImageAtomicSpec> = BTreeMap::new();
     let mut atomic64_ops: BTreeMap<(usize, u32), ImageAtomicSpec> = BTreeMap::new();
     let mut cube_resinfo_sites: BTreeMap<(usize, usize), Option<u32>> = BTreeMap::new();
-    let mut cube_sample_sites: BTreeMap<(usize, usize), CubeSampleIds> = BTreeMap::new();
+    let mut cube_sample_sites: BTreeMap<(usize, usize), CubeSampleHelperKey> = BTreeMap::new();
+    let mut cube_samples: BTreeMap<CubeSampleHelperKey, CubeSampleIds> = BTreeMap::new();
     let mut uses_image_query = false;
     let mut uses_min_lod = false;
     let mut uses_v2float_grad = false;
@@ -341,8 +347,13 @@ pub(super) fn reserve_and_write_header(
                         mimg,
                         MimgOp::Sample(m) | MimgOp::Gather4(m) if m.compare
                     );
+                    let gather_comp = if matches!(mimg, MimgOp::Gather4(m) if !m.compare) {
+                        dmask.trailing_zeros() as i32
+                    } else {
+                        0
+                    };
                     let is_gather_g = matches!(mimg, MimgOp::Gather4(m) if !m.compare)
-                        && dmask.trailing_zeros() == 1;
+                        && gather_comp == 1;
                     if is_cube {
                         uses_sample[ImageShape::Cube.index()] = true;
                         uses_sample[ImageShape::CubeArray.index()] = true;
@@ -350,63 +361,91 @@ pub(super) fn reserve_and_write_header(
                         uses_load[ImageShape::CubeArray.index()] = true;
                         uses_typed_image[ImageShape::Cube.index()] = true;
                         uses_typed_image[ImageShape::CubeArray.index()] = true;
-                        cube_sample_sites.insert(
-                            (block_index, inst_index),
-                            CubeSampleIds {
-                                op: mimg,
-                                function: writer.id(),
-                                function_type: writer.id(),
-                                slot_param: writer.id(),
-                                sampler_param: writer.id(),
-                                cube_image: writer.id(),
-                                uint_cube_image: (!is_compare).then(|| writer.id()),
-                                sint_cube_image: (!is_compare).then(|| writer.id()),
-                                cube_sampler: writer.id(),
-                                cube_sampled: writer.id(),
-                                uint_cube_sampled: (!is_compare).then(|| writer.id()),
-                                stencil_cube_sampled: is_gather_g.then(|| writer.id()),
-                                sint_cube_sampled: (!is_compare).then(|| writer.id()),
-                                arr_image: writer.id(),
-                                uint_arr_image: (!is_compare).then(|| writer.id()),
-                                sint_arr_image: (!is_compare).then(|| writer.id()),
-                                arr_sampler: writer.id(),
-                                arr_sampled: writer.id(),
-                                uint_arr_sampled: (!is_compare).then(|| writer.id()),
-                                stencil_arr_sampled: is_gather_g.then(|| writer.id()),
-                                sint_arr_sampled: (!is_compare).then(|| writer.id()),
-                                slot: rsrc_slot,
-                                sampler_slot,
-                                gather_comp: dmask.trailing_zeros() as i32,
-                            },
-                        );
+                        if let Some(slot) = rsrc_slot {
+                            sample_texture_slots.insert(slot);
+                        }
+                        if let Some(slot) = sampler_slot {
+                            sample_sampler_slots.insert(slot);
+                        }
+                        let key = CubeSampleHelperKey {
+                            op: mimg,
+                            gather_comp,
+                        };
+                        cube_sample_sites.insert((block_index, inst_index), key);
+                        cube_samples.entry(key).or_insert_with(|| CubeSampleIds {
+                            function: writer.id(),
+                            function_type: writer.id(),
+                            slot_param: writer.id(),
+                            sampler_param: writer.id(),
+                            cube_image: writer.id(),
+                            uint_cube_image: (!is_compare).then(|| writer.id()),
+                            sint_cube_image: (!is_compare).then(|| writer.id()),
+                            cube_sampler: writer.id(),
+                            cube_sampled: writer.id(),
+                            uint_cube_sampled: (!is_compare).then(|| writer.id()),
+                            stencil_cube_sampled: is_gather_g.then(|| writer.id()),
+                            sint_cube_sampled: (!is_compare).then(|| writer.id()),
+                            arr_image: writer.id(),
+                            uint_arr_image: (!is_compare).then(|| writer.id()),
+                            sint_arr_image: (!is_compare).then(|| writer.id()),
+                            arr_sampler: writer.id(),
+                            arr_sampled: writer.id(),
+                            uint_arr_sampled: (!is_compare).then(|| writer.id()),
+                            stencil_arr_sampled: is_gather_g.then(|| writer.id()),
+                            sint_arr_sampled: (!is_compare).then(|| writer.id()),
+                        });
                     } else if matches!(rsrc, Operand::Scalar { .. }) && sampler.is_some() {
                         let shape = shape_opt.expect("non-cube sample");
                         uses_sample[shape.index()] = true;
                         uses_load[shape.index()] = true;
                         uses_typed_image[shape.index()] = true;
-                        image_samples.insert(
-                            (block_index, inst_index),
-                            SampleIds {
-                                shape,
-                                op: mimg,
-                                gather4_4tap,
-                                function: writer.id(),
-                                function_type: writer.id(),
-                                slot_param: writer.id(),
-                                sampler_param: writer.id(),
-                                image: writer.id(),
-                                uint_image: (!is_compare).then(|| writer.id()),
-                                sint_image: (!is_compare).then(|| writer.id()),
-                                sampler: writer.id(),
-                                sampled: writer.id(),
-                                uint_sampled: (!is_compare).then(|| writer.id()),
-                                stencil_gather_sampled: is_gather_g.then(|| writer.id()),
-                                sint_sampled: (!is_compare).then(|| writer.id()),
-                                slot: rsrc_slot,
-                                sampler_slot,
-                                gather_comp: dmask.trailing_zeros() as i32,
-                            },
-                        );
+                        if let Some(slot) = rsrc_slot {
+                            sample_texture_slots.insert(slot);
+                        }
+                        if let Some(slot) = sampler_slot {
+                            sample_sampler_slots.insert(slot);
+                        }
+                        let const_off = if !gather4_4tap
+                            && let Some(mods) = mods_opt
+                            && mods.offset
+                            && let Some(&xyz) = const_offsets.get(&(block_index, inst_index))
+                        {
+                            let off_comps = shape.offset_components();
+                            xyz[..usize::from(off_comps)]
+                                .iter()
+                                .all(|&c| (-8..=7).contains(&c))
+                                .then(|| {
+                                    let mut masked = [0i32; 3];
+                                    masked[..usize::from(off_comps)]
+                                        .copy_from_slice(&xyz[..usize::from(off_comps)]);
+                                    masked
+                                })
+                        } else {
+                            None
+                        };
+                        let key = SampleHelperKey {
+                            shape,
+                            op: mimg,
+                            gather4_4tap,
+                            gather_comp,
+                            unorm: *unorm,
+                            const_off,
+                        };
+                        image_sample_sites.insert((block_index, inst_index), key);
+                        image_samples.entry(key).or_insert_with(|| SampleIds {
+                            function: writer.id(),
+                            function_type: writer.id(),
+                            slot_param: writer.id(),
+                            sampler_param: writer.id(),
+                            image: writer.id(),
+                            uint_image: (!is_compare).then(|| writer.id()),
+                            sint_image: (!is_compare).then(|| writer.id()),
+                            sampler: writer.id(),
+                            sampled: writer.id(),
+                            uint_sampled: (!is_compare).then(|| writer.id()),
+                            stencil_gather_sampled: is_gather_g.then(|| writer.id()),
+                            sint_sampled: (!is_compare).then(|| writer.id()),
+                        });
                     }
                 }
             }
@@ -601,8 +640,10 @@ pub(super) fn reserve_and_write_header(
             image_load_slots: &image_load_slots,
             load_mip_helpers: &load_mip_helpers,
             load_mip_slots: &load_mip_slots,
-            cube_sample_sites: &cube_sample_sites,
+            cube_samples: &cube_samples,
             image_samples: &image_samples,
+            sample_texture_slots: &sample_texture_slots,
+            sample_sampler_slots: &sample_sampler_slots,
             storage_slots: &storage_slots,
             legacy_mads: &legacy_mads,
             graphics: &setup.graphics,
@@ -618,9 +659,11 @@ pub(super) fn reserve_and_write_header(
         uses_load_mip,
         uses_noncube_resinfo,
         uses_sample,
+        image_sample_sites,
         image_samples,
         uses_storage,
         cube_sample_sites,
+        cube_samples,
         uses_image_query,
         uses_v2float_grad,
         uses_gather,
@@ -772,9 +815,14 @@ pub(super) struct LoadMipHelperIds {
     pub(super) sint_image: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct CubeSampleHelperKey {
+    pub(super) op: MimgOp,
+    pub(super) gather_comp: i32,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CubeSampleIds {
-    pub(super) op: MimgOp,
     pub(super) function: u32,
     pub(super) function_type: u32,
     pub(super) slot_param: u32,
@@ -795,9 +843,6 @@ pub(super) struct CubeSampleIds {
     pub(super) uint_arr_sampled: Option<u32>,
     pub(super) stencil_arr_sampled: Option<u32>,
     pub(super) sint_arr_sampled: Option<u32>,
-    pub(super) slot: Option<u32>,
-    pub(super) sampler_slot: Option<u32>,
-    pub(super) gather_comp: i32,
 }
 
 /// The pre-pass results the header's capability, interface and decoration
@@ -841,8 +886,10 @@ struct HeaderDeclarations<'a> {
     image_load_slots: &'a BTreeSet<u32>,
     load_mip_helpers: &'a [Option<LoadMipHelperIds>; ImageShape::COUNT],
     load_mip_slots: &'a BTreeSet<u32>,
-    cube_sample_sites: &'a BTreeMap<(usize, usize), CubeSampleIds>,
-    image_samples: &'a BTreeMap<(usize, usize), SampleIds>,
+    cube_samples: &'a BTreeMap<CubeSampleHelperKey, CubeSampleIds>,
+    image_samples: &'a BTreeMap<SampleHelperKey, SampleIds>,
+    sample_texture_slots: &'a BTreeSet<u32>,
+    sample_sampler_slots: &'a BTreeSet<u32>,
     storage_slots: &'a BTreeSet<u32>,
     legacy_mads: &'a BTreeMap<(usize, usize), (u32, u32)>,
     graphics: &'a GraphicsPlan,
@@ -922,8 +969,10 @@ fn write_header(
         image_load_slots,
         load_mip_helpers,
         load_mip_slots,
-        cube_sample_sites,
+        cube_samples,
         image_samples,
+        sample_texture_slots,
+        sample_sampler_slots,
         storage_slots,
         legacy_mads,
         graphics,
@@ -1263,7 +1312,7 @@ fn write_header(
                 writer.op(OP_DECORATE, &[id, DECORATION_NON_UNIFORM]);
             }
         }
-        for site in cube_sample_sites.values() {
+        for site in cube_samples.values() {
             for id in [
                 Some(site.slot_param),
                 Some(site.sampler_param),
@@ -1347,25 +1396,15 @@ fn write_header(
     // The specification only needs the consumed descriptor, but older drivers
     // relied on the index decoration too and it is redundant, not wrong.
     let mut texture_slots: BTreeSet<u32> = image_load_slots.iter().copied().collect();
-    texture_slots.extend(image_samples.values().filter_map(|sample| sample.slot));
+    texture_slots.extend(sample_texture_slots.iter().copied());
     texture_slots.extend(cube_resinfo_slots.values().filter_map(|&slot| slot));
     texture_slots.extend(noncube_resinfo_slots.iter().copied());
     texture_slots.extend(load_mip_slots.iter().copied());
-    texture_slots.extend(cube_sample_sites.values().filter_map(|site| site.slot));
     texture_slots.extend(storage_slots.iter().copied());
     for slot in texture_slots {
         writer.op(OP_DECORATE, &[slot, DECORATION_NON_UNIFORM]);
     }
-    let mut sampler_slots: BTreeSet<u32> = image_samples
-        .values()
-        .filter_map(|sample| sample.sampler_slot)
-        .collect();
-    sampler_slots.extend(
-        cube_sample_sites
-            .values()
-            .filter_map(|site| site.sampler_slot),
-    );
-    for slot in sampler_slots {
+    for &slot in sample_sampler_slots {
         writer.op(OP_DECORATE, &[slot, DECORATION_NON_UNIFORM]);
     }
     // Every legacy multiply-add's product and sum, so the two-step rounding
@@ -1449,13 +1488,21 @@ pub(super) struct StorageImageIds {
     pub(super) loaded_image: u32,
 }
 
-/// One `image_sample` site's loaded-descriptor ids, reserved before the
-/// annotations section writes their `NonUniform` decorations.
-#[derive(Clone, Copy)]
-pub(super) struct SampleIds {
+/// Semantic key identifying one deduplicated non-cube sampling helper.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SampleHelperKey {
     pub(super) shape: ImageShape,
     pub(super) op: MimgOp,
     pub(super) gather4_4tap: bool,
+    pub(super) gather_comp: i32,
+    pub(super) unorm: bool,
+    pub(super) const_off: Option<[i32; 3]>,
+}
+
+/// One deduplicated `image_sample`/`image_gather4`/`image_get_lod` helper's ids,
+/// reserved before the annotations section writes their `NonUniform` decorations.
+#[derive(Clone, Copy)]
+pub(super) struct SampleIds {
     pub(super) function: u32,
     pub(super) function_type: u32,
     pub(super) slot_param: u32,
@@ -1468,9 +1515,4 @@ pub(super) struct SampleIds {
     pub(super) uint_sampled: Option<u32>,
     pub(super) stencil_gather_sampled: Option<u32>,
     pub(super) sint_sampled: Option<u32>,
-    /// The T# word 0 value (image slot), when the IR names it.
-    pub(super) slot: Option<u32>,
-    /// The S# word 0 value (sampler slot), when the IR names it.
-    pub(super) sampler_slot: Option<u32>,
-    pub(super) gather_comp: i32,
 }

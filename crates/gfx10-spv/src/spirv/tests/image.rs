@@ -617,20 +617,38 @@ fn the_s_sharp_decode_reads_the_slot_and_joins_the_sampled_image() {
         .find(|(op, _)| *op == 26)
         .map(|(_, operands)| operands[0])
         .expect("OpTypeSampler");
-    // The two sampler access chains index distinct S# word 0 values.
+    // The 5 identical-signature samples share one deduplicated helper whose
+    // sampler access chain indexes the NonUniform sampler parameter, while
+    // each call site passes a distinct NonUniform S# word 0 slot.
     let chains: Vec<&[u32]> = insts
         .iter()
         .filter(|(op, operands)| *op == OP_ACCESS_CHAIN && operands[2] == sampler_variable)
         .map(|(_, operands)| *operands)
         .collect();
-    assert_eq!(chains.len(), 5, "one sampler load per sample");
-    for (index, chain) in chains.iter().enumerate() {
+    assert_eq!(chains.len(), 1, "one sampler load in shared helper");
+    assert!(
+        non_uniform.contains(&chains[0][3]),
+        "the sampler slot parameter is decorated NonUniform"
+    );
+    let sample_calls: Vec<&[u32]> = insts
+        .iter()
+        .filter(|(op, _)| *op == OP_FUNCTION_CALL)
+        .map(|(_, operands)| *operands)
+        .collect();
+    assert_eq!(sample_calls.len(), 5, "one helper call per sample");
+    let helper_fn = sample_calls[0][2];
+    assert!(
+        sample_calls.iter().all(|c| c[2] == helper_fn),
+        "all 5 identical-signature samples share one helper"
+    );
+    for (index, call) in sample_calls.iter().enumerate() {
+        let s_slot = call[5];
         assert!(
-            !chains[..index].iter().any(|other| other[3] == chain[3]),
+            !sample_calls[..index].iter().any(|other| other[5] == s_slot),
             "distinct S# slots"
         );
         assert!(
-            non_uniform.contains(&chain[3]),
+            non_uniform.contains(&s_slot),
             "the sampler slot is decorated NonUniform"
         );
     }

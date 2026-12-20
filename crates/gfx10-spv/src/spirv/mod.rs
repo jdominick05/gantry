@@ -852,7 +852,7 @@ const IMAGE_DIM_1D_ARRAY: u32 = 4;
 const IMAGE_DIM_2D_ARRAY: u32 = 5;
 
 /// Supported MIMG image dimensions mapped onto SPIR-V `OpTypeImage` `(Dim, Arrayed)`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum ImageShape {
     D1 = 0,
     D1Array = 1,
@@ -981,7 +981,7 @@ impl ImageShape {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 struct SampleModifiers {
     compare: bool,
     grad: bool,
@@ -998,13 +998,13 @@ impl SampleModifiers {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ImageAtomicSpec {
     spirv_op: u32,
     compare_exchange: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum MimgOp {
     Load { mip: bool },
     Store { mip: bool },

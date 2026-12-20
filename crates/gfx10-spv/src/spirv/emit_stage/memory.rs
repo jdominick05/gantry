@@ -811,9 +811,6 @@ impl StageEmit<'_> {
                 })
         };
         let zero64 = u64_k(0)?;
-        let one64 = u64_k(1)?;
-        let two64 = u64_k(2)?;
-        let three64 = u64_k(3)?;
         let align_mask64 = u64_k(0xFFFF_FFFF_FFFF_FFFC)?;
 
         let low = self.read_scalar_u32(
@@ -913,94 +910,25 @@ impl StageEmit<'_> {
         };
 
         // Swizzled addressing (§8.1.5): element_size = 4, index_stride = 8 << word3[22:21].
-        let idx_stride_shift_amt = self.constant(Ty::U32, 21, at)?;
-        let three32 = self.constant(Ty::U32, 3, at)?;
-        let idx_stride_raw =
-            self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, idx_stride_shift_amt);
-        let idx_stride_code = self.binary(writer, OP_BITWISE_AND, idx_stride_raw, three32);
-        let idx_stride_shift32 = self.binary(writer, OP_IADD, idx_stride_code, three32);
-        let idx_stride_shift64 = writer.id();
-        writer.op(
-            OP_U_CONVERT,
-            &[self.u64_type, idx_stride_shift64, idx_stride_shift32],
-        );
-        let idx_stride64 = writer.id();
-        writer.op(
-            OP_SHIFT_LEFT_LOGICAL,
-            &[self.u64_type, idx_stride64, one64, idx_stride_shift64],
-        );
-        let idx_stride_mask64 = writer.id();
-        writer.op(
-            OP_I_SUB,
-            &[self.u64_type, idx_stride_mask64, idx_stride64, one64],
-        );
-        let index_msb = writer.id();
-        writer.op(
-            OP_SHIFT_RIGHT_LOGICAL,
-            &[self.u64_type, index_msb, vindex64, idx_stride_shift64],
-        );
-        let index_lsb = writer.id();
-        writer.op(
-            OP_BITWISE_AND,
-            &[self.u64_type, index_lsb, vindex64, idx_stride_mask64],
-        );
-        let index_lsb_bytes = writer.id();
-        writer.op(
-            OP_SHIFT_LEFT_LOGICAL,
-            &[self.u64_type, index_lsb_bytes, index_lsb, two64],
-        );
-        let index_msb_stride = writer.id();
-        writer.op(
-            OP_IMUL,
-            &[self.u64_type, index_msb_stride, index_msb, stride64],
-        );
-        let elem_off = if idxen {
-            let off = writer.id();
-            writer.op(OP_IMUL, &[self.u64_type, off, vindex64, stride64]);
-            Some(off)
-        } else {
-            None
-        };
+        let byte_off_helper = self
+            .mubuf_byte_off
+            .ok_or(ShaderError::Malformed("mubuf byte offset helper missing"))?;
         let compute_offset = |writer: &mut Writer, in_elem: u32| -> u32 {
-            let linear = if let Some(off) = elem_off {
-                let sum = writer.id();
-                writer.op(OP_IADD, &[self.u64_type, sum, off, in_elem]);
-                sum
-            } else {
-                // Even without idxen, ADD_TID_ENABLE can make vindex64 non-zero.
-                let off = writer.id();
-                writer.op(OP_IMUL, &[self.u64_type, off, vindex64, stride64]);
-                let sum = writer.id();
-                writer.op(OP_IADD, &[self.u64_type, sum, off, in_elem]);
-                sum
-            };
-            let off_msb = writer.id();
+            let res = writer.id();
             writer.op(
-                OP_SHIFT_RIGHT_LOGICAL,
-                &[self.u64_type, off_msb, in_elem, two64],
+                OP_FUNCTION_CALL,
+                &[
+                    self.u64_type,
+                    res,
+                    byte_off_helper,
+                    word3,
+                    stride64,
+                    vindex64,
+                    in_elem,
+                    swizzle_en,
+                ],
             );
-            let off_msb_bytes = writer.id();
-            writer.op(
-                OP_SHIFT_LEFT_LOGICAL,
-                &[self.u64_type, off_msb_bytes, off_msb, two64],
-            );
-            let off_lsb = writer.id();
-            writer.op(OP_BITWISE_AND, &[self.u64_type, off_lsb, in_elem, three64]);
-            let tile_row = writer.id();
-            writer.op(
-                OP_IADD,
-                &[self.u64_type, tile_row, index_msb_stride, off_msb_bytes],
-            );
-            let outer = writer.id();
-            writer.op(
-                OP_SHIFT_LEFT_LOGICAL,
-                &[self.u64_type, outer, tile_row, idx_stride_shift64],
-            );
-            let inner = writer.id();
-            writer.op(OP_IADD, &[self.u64_type, inner, index_lsb_bytes, off_lsb]);
-            let swizzled = writer.id();
-            writer.op(OP_IADD, &[self.u64_type, swizzled, outer, inner]);
-            self.select(writer, self.u64_type, swizzle_en, swizzled, linear)
+            res
         };
 
         let byte_off64 = compute_offset(writer, in_elem_off64);
@@ -1696,213 +1624,37 @@ impl StageEmit<'_> {
         at: usize,
     ) -> Result<u32, ShaderError> {
         let offset = at;
-        let oob_shift = self.constant(Ty::U32, 28, offset)?;
-        let oob_mask = self.constant(Ty::U32, 3, offset)?;
-        let oob_shifted = writer.id();
-        writer.op(
-            OP_SHIFT_RIGHT_LOGICAL,
-            &[self.u32_type, oob_shifted, word3, oob_shift],
-        );
-        let oob_select = writer.id();
-        writer.op(
-            OP_BITWISE_AND,
-            &[self.u32_type, oob_select, oob_shifted, oob_mask],
-        );
-        let num_records64 = writer.id();
-        writer.op(OP_U_CONVERT, &[self.u64_type, num_records64, size]);
-        let stride64 = writer.id();
-        writer.op(OP_U_CONVERT, &[self.u64_type, stride64, stride]);
-        let raw_end = writer.id();
-        writer.op(OP_IADD, &[self.u64_type, raw_end, byte_off64, access]);
-        let raw_ok = writer.id();
-        writer.op(
-            OP_U_LESS_THAN_EQUAL,
-            &[self.bool_type, raw_ok, raw_end, num_records64],
-        );
-        let nonzero_records = writer.id();
-        writer.op(
-            OP_I_NOT_EQUAL,
-            &[self.bool_type, nonzero_records, size, self.zero],
-        );
-        let index_ok = writer.id();
-        writer.op(
-            OP_U_LESS_THAN,
-            &[self.bool_type, index_ok, vindex64, num_records64],
-        );
-        let in_elem_end = writer.id();
-        writer.op(
-            OP_IADD,
-            &[self.u64_type, in_elem_end, in_elem_off64, access],
-        );
-        let in_elem_ok = writer.id();
-        writer.op(
-            OP_U_LESS_THAN_EQUAL,
-            &[self.bool_type, in_elem_ok, in_elem_end, stride64],
-        );
-        let struct0_ok = writer.id();
-        writer.op(
-            OP_LOGICAL_AND,
-            &[self.bool_type, struct0_ok, index_ok, in_elem_ok],
-        );
-        let two = self.constant(Ty::U32, 2, offset)?;
-        let is_oob_0 = writer.id();
-        writer.op(
-            OP_I_EQUAL,
-            &[self.bool_type, is_oob_0, oob_select, self.zero],
-        );
-        let is_oob_1 = writer.id();
-        writer.op(
-            OP_I_EQUAL,
-            &[self.bool_type, is_oob_1, oob_select, self.one],
-        );
-        let is_oob_2 = writer.id();
-        writer.op(OP_I_EQUAL, &[self.bool_type, is_oob_2, oob_select, two]);
-        // Raw (stride == 0): OOB_SELECT 0/1/3 use raw byte bounds; 2 checks num_records != 0.
-        let raw_bounds = writer.id();
-        writer.op(
-            OP_SELECT,
-            &[
-                self.bool_type,
-                raw_bounds,
-                is_oob_2,
-                nonzero_records,
-                raw_ok,
-            ],
-        );
-        // Structured (stride > 0): OOB_SELECT 0..3 per RDNA2 ISA.
-        let struct_2_or_3 = writer.id();
-        writer.op(
-            OP_SELECT,
-            &[
-                self.bool_type,
-                struct_2_or_3,
-                is_oob_2,
-                nonzero_records,
-                raw_ok,
-            ],
-        );
-        let struct_1_to_3 = writer.id();
-        writer.op(
-            OP_SELECT,
-            &[
-                self.bool_type,
-                struct_1_to_3,
-                is_oob_1,
-                index_ok,
-                struct_2_or_3,
-            ],
-        );
-        let struct_bounds = writer.id();
-        writer.op(
-            OP_SELECT,
-            &[
-                self.bool_type,
-                struct_bounds,
-                is_oob_0,
-                struct0_ok,
-                struct_1_to_3,
-            ],
-        );
-        let raw = writer.id();
-        writer.op(OP_I_EQUAL, &[self.bool_type, raw, stride, self.zero]);
-        let bounds_ok = writer.id();
-        writer.op(
-            OP_SELECT,
-            &[self.bool_type, bounds_ok, raw, raw_bounds, struct_bounds],
-        );
-        let bounds_ok = match soffset64 {
-            None => bounds_ok,
-            Some(soff) => {
-                // Raw modes 0/1/3: the reduced-limit byte check
-                // (`byte_off64 + soffset64 + access <= num_records`, with
-                // the full sgpr_offset). Raw mode 2 keeps `nonzero_records`
-                // (Table 35 row 2 is `(NumRecords == 0)`, "do not check
-                // bounds" — no offset term) and every structured mode
-                // keeps `struct_bounds` (the reduction note is raw-scoped).
-                let soff_end = writer.id();
-                writer.op(OP_IADD, &[self.u64_type, soff_end, raw_end, soff]);
-                let raw_ok_soff = writer.id();
-                writer.op(
-                    OP_U_LESS_THAN_EQUAL,
-                    &[self.bool_type, raw_ok_soff, soff_end, num_records64],
-                );
-                let raw_with_soff = writer.id();
-                writer.op(
-                    OP_SELECT,
-                    &[
-                        self.bool_type,
-                        raw_with_soff,
-                        is_oob_2,
-                        nonzero_records,
-                        raw_ok_soff,
-                    ],
-                );
-                let adjusted = writer.id();
-                writer.op(
-                    OP_SELECT,
-                    &[self.bool_type, adjusted, raw, raw_with_soff, struct_bounds],
-                );
-                adjusted
-            }
-        };
-        // A 64-bit `base + offset` wrap would point at an unrelated
-        // low address; treat it as out of bounds and return 0/drop.
-        let no_wrap = writer.id();
-        writer.op(
-            OP_U_GREATER_THAN_EQUAL,
-            &[self.bool_type, no_wrap, address, base_address],
-        );
-        // The V# base is canonical 48-bit; every byte of the access
-        // (`address..=address + access - 1`) must stay in the same canonical
-        // half as `base_address` without wrapping `u64` or entering the VA hole.
-        let address_limit =
-            *self
+        let helper = self
+            .mubuf_bounds_fn
+            .ok_or(ShaderError::Malformed("mubuf bounds helper missing"))?;
+        let soff = match soffset64 {
+            Some(id) => id,
+            None => *self
                 .u64_constants
-                .get(&VSHARP_HALF_LIMIT)
+                .get(&0)
                 .ok_or(ShaderError::Unsupported {
                     offset,
-                    what: "buffer address limit",
-                })?;
-        let one64 = *self
-            .u64_constants
-            .get(&1)
-            .ok_or(ShaderError::Unsupported {
-                offset,
-                what: "buffer address one",
-            })?;
-        let access_last = writer.id();
-        writer.op(OP_I_SUB, &[self.u64_type, access_last, access, one64]);
-        let last_byte = writer.id();
-        writer.op(OP_IADD, &[self.u64_type, last_byte, address, access_last]);
-        let end_no_wrap = writer.id();
-        writer.op(
-            OP_U_GREATER_THAN_EQUAL,
-            &[self.bool_type, end_no_wrap, last_byte, address],
-        );
-        let end_xor = writer.id();
-        writer.op(
-            OP_BITWISE_XOR,
-            &[self.u64_type, end_xor, base_address, last_byte],
-        );
-        let end_in_width = writer.id();
-        writer.op(
-            OP_U_LESS_THAN,
-            &[self.bool_type, end_in_width, end_xor, address_limit],
-        );
-        let in_width = writer.id();
-        writer.op(
-            OP_LOGICAL_AND,
-            &[self.bool_type, in_width, end_no_wrap, end_in_width],
-        );
-        let space_ok = writer.id();
-        writer.op(
-            OP_LOGICAL_AND,
-            &[self.bool_type, space_ok, no_wrap, in_width],
-        );
+                    what: "buffer offset",
+                })?,
+        };
         let in_bounds = writer.id();
         writer.op(
-            OP_LOGICAL_AND,
-            &[self.bool_type, in_bounds, bounds_ok, space_ok],
+            OP_FUNCTION_CALL,
+            &[
+                self.bool_type,
+                in_bounds,
+                helper,
+                size,
+                word3,
+                stride,
+                vindex64,
+                in_elem_off64,
+                byte_off64,
+                address,
+                base_address,
+                access,
+                soff,
+            ],
         );
         Ok(in_bounds)
     }

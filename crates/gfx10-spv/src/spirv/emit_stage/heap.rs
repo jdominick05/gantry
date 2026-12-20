@@ -174,30 +174,25 @@ impl StageEmit<'_> {
         let available = writer.id();
         writer.op(OP_I_SUB, &[self.u64_type, available, size64, offset]);
 
+        let helper = self
+            .heap_load_dword
+            .ok_or(ShaderError::Malformed("heap load helper missing"))?;
         for (i, &(_, value)) in inst.writes.iter().enumerate() {
-            let end = self.heap_u64_constant(4 * i as u64 + 4, at)?;
             let step = self.heap_u64_constant(4 * i as u64, at)?;
-            let fits = writer.id();
-            writer.op(
-                OP_U_GREATER_THAN_EQUAL,
-                &[self.bool_type, fits, available, end],
-            );
-            let ok = writer.id();
-            writer.op(OP_LOGICAL_AND, &[self.bool_type, ok, in_range, fits]);
-            let displaced = writer.id();
-            writer.op(OP_IADD, &[self.u64_type, displaced, offset, step]);
-            let target = writer.id();
-            writer.op(OP_IADD, &[self.u64_type, target, heap, displaced]);
-            // The select keeps the dereferenced address inside the heap even
-            // when the access is out of range.
-            let address = writer.id();
-            writer.op(OP_SELECT, &[self.u64_type, address, ok, target, heap]);
-            let pointer = writer.id();
-            writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
-            let loaded = writer.id();
-            writer.op(OP_LOAD, &[self.u32_type, loaded, pointer, 2, 4]);
             let result = writer.id();
-            writer.op(OP_SELECT, &[self.u32_type, result, ok, loaded, self.zero]);
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.u32_type,
+                    result,
+                    helper,
+                    heap,
+                    offset,
+                    available,
+                    in_range,
+                    step,
+                ],
+            );
             let dst = self.slot(value, at)?;
             writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, result]);
             defined.insert(value);

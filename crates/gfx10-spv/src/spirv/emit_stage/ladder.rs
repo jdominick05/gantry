@@ -194,12 +194,9 @@ impl StageEmit<'_> {
                 uses.iter().any(|&(phi_b, pred)| {
                     !in_step[phi_b]
                         && (!in_step[pred]
-                            || self
-                                .plan
-                                .loops
-                                .iter()
-                                .find(|lp| lp.header == phi_b && lp.latches.len() == 1)
-                                .is_some_and(|lp| lp.latches[0] == pred))
+                            || self.loops_by_header[phi_b]
+                                .map(|c| &self.plan.loops[c])
+                                .is_some_and(|lp| lp.latches.len() == 1 && lp.latches[0] == pred))
                 })
             })
         };
@@ -389,7 +386,7 @@ impl StageEmit<'_> {
             self.phi(writer, defined, b0, phi)?;
         }
         if let Some(body) = self.plan.header_body[b0] {
-            let which = self.plan.loops.iter().position(|lp| lp.header == b0);
+            let which = self.loops_by_header[b0];
             self.loop_merge(writer, which.expect("a split header heads a loop"));
             writer.op(OP_BRANCH, &[self.labels[body]]);
             writer.op(OP_LABEL, &[self.labels[body]]);

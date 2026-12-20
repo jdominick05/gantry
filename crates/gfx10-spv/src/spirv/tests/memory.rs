@@ -602,28 +602,42 @@ fn mubuf_load_dword_x1_x2_x4_fill_their_vgprs() {
     let insts = instructions(&module.words);
     let u32_type = type_32(&insts, 21);
     let u64_type = type_64(&insts);
+    let bool_type = bool_type_id(&insts);
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
-        2,
-        "the load helper and main"
+        3,
+        "mubuf_bounds, the load helper, and main"
     );
-    let calls = function_calls(&insts);
-    assert_eq!(calls.len(), 7, "one call per destination dword");
+    let all_calls = function_calls(&insts);
+    let calls: Vec<&[u32]> = all_calls
+        .iter()
+        .copied()
+        .filter(|call| call[0] == u32_type)
+        .collect();
+    assert_eq!(calls.len(), 7, "one load call per destination dword");
     let function = calls[0][2];
     assert!(calls.iter().all(|call| call[2] == function));
+    let bounds_calls: Vec<&[u32]> = all_calls
+        .iter()
+        .copied()
+        .filter(|call| call[0] == bool_type)
+        .collect();
+    assert_eq!(
+        bounds_calls.len(),
+        3,
+        "one bounds call per MUBUF instruction"
+    );
+    assert!(
+        bounds_calls
+            .iter()
+            .all(|call| call[2] == bounds_calls[0][2]),
+        "one shared mubuf_bounds helper"
+    );
     let helper = insts
         .iter()
         .find(|(op, operands)| *op == OP_FUNCTION && operands[1] == function)
         .expect("the load helper");
     assert_eq!(helper.1[0], u32_type, "the helper returns one dword");
-    assert_eq!(
-        insts
-            .iter()
-            .filter(|(op, operands)| *op == OP_FUNCTION_PARAMETER && operands[0] == u64_type)
-            .count(),
-        1,
-        "the helper takes the address"
-    );
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_PHI).count(),
         1,
@@ -710,11 +724,14 @@ fn mubuf_store_dword_x1_x2_x4_drop_out_of_bounds() {
         .expect("the void type");
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
-        2,
-        "the store helper and main"
+        3,
+        "mubuf_bounds, the store helper, and main"
     );
-    let calls = function_calls(&insts);
-    assert_eq!(calls.len(), 7, "one call per stored dword");
+    let calls: Vec<&[u32]> = function_calls(&insts)
+        .into_iter()
+        .filter(|call| call[0] == void)
+        .collect();
+    assert_eq!(calls.len(), 7, "one store call per stored dword");
     let function = calls[0][2];
     let helper = insts
         .iter()
@@ -840,16 +857,48 @@ fn a_mubuf_load_past_the_size_is_out_of_bounds() {
             .any(|(op, operands)| *op == OP_IADD && operands[0] == u64_type && operands[3] == past),
         "the past-size offset is kept in u64"
     );
-    // The check's end is offset + 4 in 64-bit arithmetic, and the zero
-    // path is the helper's phi.
+    // The check's end is byte_off + 4 in 64-bit arithmetic inside the shared
+    // mubuf_bounds helper, and the zero path is the load helper's phi.
+    let bool_type = bool_type_id(&insts);
     let access = u64_constant_id(&insts, u64_type, 4);
-    let end = insts
+    let bounds_call = function_calls(&insts)
+        .into_iter()
+        .find(|call| call[0] == bool_type)
+        .expect("mubuf_bounds call");
+    assert_eq!(
+        bounds_call[11], access,
+        "access width 4 passed to mubuf_bounds"
+    );
+    let bounds_fn = bounds_call[2];
+    let fn_start = insts
         .iter()
-        .find(|(op, operands)| *op == OP_IADD && operands[0] == u64_type && operands[3] == access)
+        .position(|(op, operands)| *op == OP_FUNCTION && operands[1] == bounds_fn)
+        .expect("mubuf_bounds definition");
+    let fn_end = fn_start
+        + insts[fn_start..]
+            .iter()
+            .position(|(op, _)| *op == OP_FUNCTION_END)
+            .expect("mubuf_bounds end");
+    let helper_insts = &insts[fn_start..=fn_end];
+    let helper_params: Vec<u32> = helper_insts
+        .iter()
+        .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
+        .map(|(_, operands)| operands[1])
+        .collect();
+    let byte_off_param = helper_params[5];
+    let access_param = helper_params[8];
+    let end = helper_insts
+        .iter()
+        .find(|(op, operands)| {
+            *op == OP_IADD
+                && operands[0] == u64_type
+                && operands[2] == byte_off_param
+                && operands[3] == access_param
+        })
         .map(|(_, operands)| operands[1])
         .expect("the end offset");
     assert!(
-        insts
+        helper_insts
             .iter()
             .any(|(op, operands)| *op == OP_U_LESS_THAN_EQUAL && operands[2] == end),
         "64 + 4 is compared against the size"
@@ -1465,17 +1514,38 @@ fn a_mubuf_vaddr_ignores_its_low_two_bits_only_for_the_address() {
         .map(|(_, operands)| operands[1])
         .expect("the byte offset alignment mask");
     let raw64 = defined_by(&insts, OP_BITWISE_AND, aligned64).expect("the AND source")[2];
+    let bool_type = bool_type_id(&insts);
     let four = u64_constant_id(&insts, u64_type, 4);
-    let end = insts
+    let bounds_call = function_calls(&insts)
+        .into_iter()
+        .find(|call| call[0] == bool_type)
+        .expect("mubuf_bounds call");
+    assert_eq!(bounds_call[8], raw64, "the range check uses the raw offset");
+    assert_eq!(bounds_call[11], four, "the check width is 4 bytes");
+    let bounds_fn = bounds_call[2];
+    let fn_start = insts
         .iter()
-        .find(|(op, operands)| *op == OP_IADD && operands[0] == u64_type && operands[3] == four)
+        .position(|(op, operands)| *op == OP_FUNCTION && operands[1] == bounds_fn)
+        .expect("mubuf_bounds definition");
+    let fn_end = fn_start
+        + insts[fn_start..]
+            .iter()
+            .position(|(op, _)| *op == OP_FUNCTION_END)
+            .expect("mubuf_bounds end");
+    let helper_insts = &insts[fn_start..=fn_end];
+    let helper_params: Vec<u32> = helper_insts
+        .iter()
+        .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
         .map(|(_, operands)| operands[1])
-        .expect("the check end");
-    assert_ne!(end, raw64);
-    assert_eq!(
-        defined_by(&insts, OP_IADD, end).expect("the end add")[2],
-        raw64,
-        "the range check uses the raw offset"
+        .collect();
+    assert!(
+        helper_insts.iter().any(|(op, operands)| {
+            *op == OP_IADD
+                && operands[0] == u64_type
+                && operands[2] == helper_params[5]
+                && operands[3] == helper_params[8]
+        }),
+        "the end add uses raw byte_off64 + access"
     );
     assert!(
         insts.iter().any(|(op, operands)| *op == OP_IADD
@@ -1498,21 +1568,52 @@ fn a_straddling_mubuf_quad_is_wholly_out_of_bounds() {
         dump_module(&format!("mubuf_quad_straddle_{offset}"), &module.words);
         let insts = instructions(&module.words);
         let u64_type = type_64(&insts);
+        let u32_type = type_32(&insts, 21);
+        let bool_type = bool_type_id(&insts);
         let access = u64_constant_id(&insts, u64_type, 16);
-        let end = insts
+        let all_calls = function_calls(&insts);
+        let bounds_call = all_calls
+            .iter()
+            .copied()
+            .find(|call| call[0] == bool_type)
+            .expect("mubuf_bounds call");
+        assert_eq!(bounds_call[11], access, "offset + 16");
+        let bounds_fn = bounds_call[2];
+        let fn_start = insts
+            .iter()
+            .position(|(op, operands)| *op == OP_FUNCTION && operands[1] == bounds_fn)
+            .expect("mubuf_bounds definition");
+        let fn_end = fn_start
+            + insts[fn_start..]
+                .iter()
+                .position(|(op, _)| *op == OP_FUNCTION_END)
+                .expect("mubuf_bounds end");
+        let helper_insts = &insts[fn_start..=fn_end];
+        let helper_params: Vec<u32> = helper_insts
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
+            .map(|(_, operands)| operands[1])
+            .collect();
+        let end = helper_insts
             .iter()
             .find(|(op, operands)| {
-                *op == OP_IADD && operands[0] == u64_type && operands[3] == access
+                *op == OP_IADD
+                    && operands[0] == u64_type
+                    && operands[2] == helper_params[5]
+                    && operands[3] == helper_params[8]
             })
             .map(|(_, operands)| operands[1])
             .expect("offset + 16");
         assert!(
-            insts
+            helper_insts
                 .iter()
                 .any(|(op, operands)| *op == OP_U_LESS_THAN_EQUAL && operands[2] == end),
             "the whole width is checked"
         );
-        let calls = function_calls(&insts);
+        let calls: Vec<&[u32]> = all_calls
+            .into_iter()
+            .filter(|call| call[0] == u32_type)
+            .collect();
         assert_eq!(calls.len(), 4);
         assert!(calls.iter().all(|call| call[4] == calls[0][4]));
     }
@@ -1845,8 +1946,8 @@ fn a_narrowed_exec_joins_the_mubuf_access_check() {
     let insts = instructions(&module.words);
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
-        3,
-        "the guarded load and store helpers plus main"
+        4,
+        "mubuf_bounds, the guarded load and store helpers, plus main"
     );
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_STORE).count(),
@@ -1858,9 +1959,15 @@ fn a_narrowed_exec_joins_the_mubuf_access_check() {
         1,
         "the guarded load's phi"
     );
-    let calls = function_calls(&insts);
-    assert_eq!(calls.len(), 2, "one load and one store call");
     let u32_type = type_32(&insts, 21);
+    let u64_type = type_64(&insts);
+    let calls: Vec<&[u32]> = function_calls(&insts)
+        .into_iter()
+        .filter(|call| {
+            call[0] == u32_type || (call[0] != u64_type && call[0] != bool_type_id(&insts))
+        })
+        .collect();
+    assert_eq!(calls.len(), 2, "one load and one store call");
     let (load, store) = if calls[0][0] == u32_type {
         (calls[0], calls[1])
     } else {
@@ -1880,12 +1987,16 @@ fn a_narrowed_exec_joins_the_mubuf_access_check() {
         "both instructions AND the same EXEC mask"
     );
     assert_ne!(load_guard[2], load_guard[3], "bounds and mask are distinct");
+    let bounds_fn = function_calls(&insts)
+        .into_iter()
+        .find(|call| call[0] == bool_type_id(&insts))
+        .expect("mubuf_bounds call")[2];
     for guard in [load_guard, store_guard] {
         assert!(
-            insts
-                .iter()
-                .any(|(op, operands)| *op == OP_LOGICAL_AND && operands[1] == guard[2]),
-            "the other operand is the whole-access bounds check"
+            insts.iter().any(|(op, operands)| *op == OP_FUNCTION_CALL
+                && operands[1] == guard[2]
+                && operands[2] == bounds_fn),
+            "the other operand is the shared mubuf_bounds helper call"
         );
     }
 }
@@ -2152,20 +2263,32 @@ fn a_mubuf_store_of_four_dwords_under_a_mask_is_guarded() {
     let insts = instructions(&module.words);
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
-        2,
-        "the guarded store helper and main"
+        3,
+        "mubuf_bounds, the guarded store helper, and main"
     );
-    let calls = function_calls(&insts);
-    assert_eq!(calls.len(), 4, "one call per stored dword");
+    let all_calls = function_calls(&insts);
+    let bool_type = bool_type_id(&insts);
+    let u64_type = type_64(&insts);
+    let bounds_call = all_calls
+        .iter()
+        .copied()
+        .find(|call| call[0] == bool_type)
+        .expect("mubuf_bounds call");
+    let calls: Vec<&[u32]> = all_calls
+        .iter()
+        .copied()
+        .filter(|call| call[0] != bool_type && call[0] != u64_type)
+        .collect();
+    assert_eq!(calls.len(), 4, "one store call per stored dword");
     assert!(
         calls.iter().all(|call| call[5] == calls[0][5]),
         "one whole-access and EXEC guard"
     );
     let guard = calls[0][5];
     let and = defined_by(&insts, OP_LOGICAL_AND, guard).expect("the combined guard");
-    assert!(
-        defined_by(&insts, OP_LOGICAL_AND, and[2]).is_some(),
-        "the bounds check is ANDed with the EXEC mask in force"
+    assert_eq!(
+        and[2], bounds_call[1],
+        "the shared mubuf_bounds result is ANDed with the EXEC mask in force"
     );
     let exec = defined_by(&insts, OP_COPY_OBJECT, and[3]).expect("the EXEC slot copy");
     assert!(
