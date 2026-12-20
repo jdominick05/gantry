@@ -2296,8 +2296,20 @@ fn vkhost_fixed_function_ex_and_pipeline_cache_on_gpu() {
     };
     let _device = lock();
     let before = validation_errors();
+    use gantry_host::vkhost::{PipelineCacheInitStatus, PipelineCacheRejectReason};
+    let vk0 = vkhost(device);
+    assert_eq!(
+        vk0.pipeline_cache_init_status(),
+        PipelineCacheInitStatus::NotSupplied
+    );
+    drop(vk0);
+
     let vk =
         VkHost::with_pipeline_cache(Context::new(true, Some(device), None).unwrap(), &[]).unwrap();
+    assert_eq!(
+        vk.pipeline_cache_init_status(),
+        PipelineCacheInitStatus::EmptySupplied
+    );
 
     // Fullscreen triangle vertex shader reading per-vertex slot 0 (vec2 pos) + per-instance slot 1 (vec4 color)
     let build_inst_vs = || -> Vec<u32> {
@@ -2617,6 +2629,35 @@ fn vkhost_fixed_function_ex_and_pipeline_cache_on_gpu() {
         &cache_bytes,
     )
     .unwrap();
+    let accepted_status = vk2.pipeline_cache_init_status();
+    assert!(
+        accepted_status.was_accepted(),
+        "expected Accepted, got {accepted_status:?}"
+    );
+    assert!(!accepted_status.was_replaced_with_empty());
+    assert_eq!(accepted_status.supplied_bytes(), cache_bytes.len());
+    let accepted_post_init = accepted_status
+        .post_init_bytes()
+        .expect("post-init pipeline cache size probe should succeed");
+    let empty_baseline = accepted_status
+        .empty_baseline_bytes()
+        .expect("empty pipeline cache baseline probe should succeed");
+    assert!(
+        accepted_post_init >= 32,
+        "expected >= 32-byte pipeline cache header, got {accepted_post_init}"
+    );
+    assert!(
+        empty_baseline >= 32,
+        "expected >= 32-byte empty pipeline cache baseline, got {empty_baseline}"
+    );
+    assert_eq!(
+        accepted_status.driver_retained_data(),
+        Some(accepted_post_init > empty_baseline)
+    );
+    assert_eq!(
+        accepted_status.is_warm_accepted(),
+        accepted_post_init > empty_baseline
+    );
     let sig2 = vk2
         .create_root_signature(&RootSignatureDesc::new(&[]))
         .unwrap();
@@ -2633,20 +2674,79 @@ fn vkhost_fixed_function_ex_and_pipeline_cache_on_gpu() {
     vk2.destroy_root_signature(sig2);
     drop(vk2);
 
-    // Corrupt/stale cache bytes (both truncated and wrong-header 32+ byte blobs) fall back cleanly without VVL errors
+    // Corrupt/stale cache bytes fall back cleanly with exact reject reasons and no VVL errors.
     let vk3 = VkHost::with_pipeline_cache(
         Context::new(true, Some(device), None).unwrap(),
         &[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02],
     )
     .unwrap();
+    let short_status = vk3.pipeline_cache_init_status();
+    assert!(matches!(
+        short_status,
+        PipelineCacheInitStatus::HeaderRejectedFallback {
+            supplied_bytes: 6,
+            reason: PipelineCacheRejectReason::TooShort,
+            post_init_bytes: Some(n),
+        } if n >= 32
+    ));
+    assert!(short_status.was_replaced_with_empty());
+    assert!(!short_status.was_accepted());
+    assert_eq!(short_status.driver_retained_data(), None);
     drop(vk3);
+
     let mut bad_header = vec![0u8; 64];
     bad_header[0..4].copy_from_slice(&32u32.to_le_bytes());
     bad_header[4..8].copy_from_slice(&99u32.to_le_bytes());
     let vk4 =
         VkHost::with_pipeline_cache(Context::new(true, Some(device), None).unwrap(), &bad_header)
             .unwrap();
+    let bad_ver_status = vk4.pipeline_cache_init_status();
+    assert!(matches!(
+        bad_ver_status,
+        PipelineCacheInitStatus::HeaderRejectedFallback {
+            supplied_bytes: 64,
+            reason: PipelineCacheRejectReason::InvalidHeaderVersion,
+            post_init_bytes: Some(n),
+        } if n >= 32
+    ));
     drop(vk4);
+
+    let mut bad_vendor = cache_bytes.clone();
+    bad_vendor[8] ^= 0xFF;
+    let vk5 =
+        VkHost::with_pipeline_cache(Context::new(true, Some(device), None).unwrap(), &bad_vendor)
+            .unwrap();
+    let bad_vendor_status = vk5.pipeline_cache_init_status();
+    assert!(matches!(
+        bad_vendor_status,
+        PipelineCacheInitStatus::HeaderRejectedFallback {
+            supplied_bytes,
+            reason: PipelineCacheRejectReason::VendorMismatch,
+            post_init_bytes: Some(n),
+        } if supplied_bytes == cache_bytes.len() && n >= 32
+    ));
+    drop(vk5);
+
+    let mut bad_uuid = cache_bytes.clone();
+    bad_uuid[16] ^= 0xFF;
+    let vk6 =
+        VkHost::with_pipeline_cache(Context::new(true, Some(device), None).unwrap(), &bad_uuid)
+            .unwrap();
+    let bad_uuid_status = vk6.pipeline_cache_init_status();
+    assert!(matches!(
+        bad_uuid_status,
+        PipelineCacheInitStatus::HeaderRejectedFallback {
+            supplied_bytes,
+            reason: PipelineCacheRejectReason::UuidMismatch,
+            post_init_bytes: Some(n),
+        } if supplied_bytes == cache_bytes.len() && n >= 32
+    ));
+    drop(vk6);
+
+    println!(
+        "pipeline_cache_init_status: exported={} B | accepted={accepted_status:?} | short={short_status:?} | bad_ver={bad_ver_status:?} | bad_vendor={bad_vendor_status:?} | bad_uuid={bad_uuid_status:?}",
+        cache_bytes.len()
+    );
     assert_validation_clean(before);
 }
 
