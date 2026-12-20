@@ -155,9 +155,81 @@ done
 # translated one-wave GFX10 mesh program and 128-lane two-wave64 join programs. Say which branch lavapipe takes, by the
 # feature's name; a device that reports meshShader must show it in the probe,
 # so the branch cannot pass by silently not running.
+mesh_state=0
 if grep -Eq 'meshShader[[:space:]]*=[[:space:]]*true' <<<"$full"; then
+    mesh_state=1
+fi
+
+# Build all required release demo binaries up front to avoid repeated
+# `cargo run` startup/fingerprint overhead across 60+ demo invocations.
+# Default-feature binaries are built separately from the four
+# `required-features = ["wgsl"]` binaries so each runs with the exact same
+# feature set as before.
+target_dir="${CARGO_TARGET_DIR:-target}"
+bin_dir="${target_dir%/}/release"
+
+plain_bins=(
+    address
+    alu
+    alu2
+    branches
+    cbuffer
+    descriptor
+    execmem
+    fidelity
+    formats
+    gfxstage
+    global
+    mubuf
+    placed_resources
+    raymarch
+    resources
+    scc
+    select
+    smem
+    texload
+    texsample
+    texstore
+    threads
+    visual_suite
+)
+if [[ "$mesh_state" == 1 ]]; then
+    plain_bins+=(probe)
+fi
+if [[ "$wave_state" == 1 ]]; then
+    plain_bins+=(execguard execwave waveops ldsatomics lds)
+fi
+if [[ "$shuffle_state" == 1 ]]; then
+    plain_bins+=(dpp)
+fi
+
+plain_bin_args=()
+for bin in "${plain_bins[@]}"; do
+    plain_bin_args+=(--bin "$bin")
+done
+
+wgsl_bins=(commands compute edge graphics)
+wgsl_bin_args=()
+for bin in "${wgsl_bins[@]}"; do
+    wgsl_bin_args+=(--bin "$bin")
+done
+
+echo "building release demo binaries (target dir: $target_dir)"
+cargo build --release --locked -p gantry-host "${plain_bin_args[@]}"
+cargo build --release --locked -p gantry-host --features wgsl "${wgsl_bin_args[@]}"
+
+run_demo() {
+    local bin="$1"
+    shift
+    [[ -x "$bin_dir/$bin" ]] || die "missing built binary: $bin_dir/$bin"
+    echo "running: $bin $*"
+    "$bin_dir/$bin" "$@"
+}
+
+if [[ "$mesh_state" == 1 ]]; then
     echo "lavapipe reports meshShader: probe prints mesh_extension=true and resources --vkhost draws the mesh module and checks the mesh refusals by name, and gfxstage --mesh draws the translated one-wave mesh program and the 128-lane two-wave64 join programs against an edge-function reference, and a mesh program with 16-bit parameter rows (RFC 0015) read by the f16 interpolation pair"
-    probe_out="$(cargo run --release --bin probe)"
+    [[ -x "$bin_dir/probe" ]] || die "missing built binary: $bin_dir/probe"
+    probe_out="$("$bin_dir/probe")"
     grep -Fq 'mesh_extension=true' <<<"$probe_out" ||
         die "vulkaninfo reports meshShader, but probe does not print mesh_extension=true"
 else
@@ -167,43 +239,43 @@ fi
 echo "running headless demos with --validation"
 # compute, graphics, commands and edge compile WGSL test shaders, so they are
 # `required-features = ["wgsl"]` bins (naga is optional, off by default).
-cargo run --release --features wgsl --bin compute -- --descriptor-buffer --validation
-cargo run --release --bin texload -- --validation
-cargo run --release --bin texload -- --bvh-stub --validation
-cargo run --release --bin texsample -- --validation
-cargo run --release --bin texsample -- --vkhost --validation
-cargo run --release --bin texsample -- --vkhost --heap --validation
+run_demo compute --descriptor-buffer --validation
+run_demo texload --validation
+run_demo texload --bvh-stub --validation
+run_demo texsample --validation
+run_demo texsample --vkhost --validation
+run_demo texsample --vkhost --heap --validation
 # (RFC 0013 VH2) slot budgets and scrub on release: a released image slot's
 # heap records read zero, a copy of one is zero, and the sampler array fills.
-cargo run --release --bin texsample -- --vkhost --heap --scrub --validation
+run_demo texsample --vkhost --heap --scrub --validation
 # (#372) two static samplers sampled with no S# loaded into SGPRs.
-cargo run --release --bin texsample -- --vkhost --static --validation
-cargo run --release --bin texstore -- --validation
-cargo run --release --bin raymarch -- --validation
+run_demo texsample --vkhost --static --validation
+run_demo texstore --validation
+run_demo raymarch --validation
 if [[ "$wave_state" == 1 ]]; then
-    cargo run --release --bin execguard -- --validation
-    cargo run --release --bin execwave -- --validation
-    cargo run --release --bin waveops -- --validation
+    run_demo execguard --validation
+    run_demo execwave --validation
+    run_demo waveops --validation
     # (RFC 0013 G3) a non-uniform heap index through a v_cmpx_eq_u32 /
     # s_andn2_wrexec_b32 waterfall around image_load needs the same guard.
-    cargo run --release --bin texload -- --waterfall --validation
+    run_demo texload --waterfall --validation
     # S7b's ldsatomics uses v_readfirstlane for the wave base and the add-tid
     # form pins the exact 32-lane width, so it needs the same guard.
-    cargo run --release --bin ldsatomics -- --validation
+    run_demo ldsatomics --validation
     # S7d's lds D1/D2 barriers are lane-local, but the binary is gated with
     # the RFC 0007 section 8.4 wave-state cases (B2's v_readfirstlane).
-    cargo run --release --bin lds -- --validation
+    run_demo lds --validation
 else
     echo "lavapipe has no 32-lane subgroup with size control and BALLOT; skipping wave-state demos (execguard, execwave, waveops, texload --waterfall, ldsatomics, lds)"
 fi
 if [[ "$shuffle_state" == 1 ]]; then
     # S7c's dpp needs SHUFFLE as well as the wave-state guard.
-    cargo run --release --bin dpp -- --validation
+    run_demo dpp --validation
 else
     echo "lavapipe has no 32-lane subgroup with size control, BALLOT and SHUFFLE; skipping the DPP demo (dpp)"
 fi
-cargo run --release --bin execmem -- --validation
-cargo run --release --bin smem -- --validation
+run_demo execmem --validation
+run_demo smem --validation
 # (RFC 0013 G1) guarded s_load_dword* through a descriptor-heap root: reads at,
 # past and before a heap's size against a CPU model, one- and two-SGPR forms,
 # including a byte offset about 4 GiB past the base. The guard is a select, not
@@ -211,110 +283,111 @@ cargo run --release --bin smem -- --validation
 # lavapipe's masked load faults on a guarded out-of-space address under
 # GALLIUM_OVERRIDE_CPU_CAPS=avx or sse2 (RFC 0013 section 16), so the demo is
 # repeated under both, five runs each.
-cargo run --release --bin smem -- --heap --validation
+run_demo smem --heap --validation
 for cpu_caps in avx sse2; do
     for run in 1 2 3 4 5; do
         echo "smem --heap: GALLIUM_OVERRIDE_CPU_CAPS=$cpu_caps run $run"
-        GALLIUM_OVERRIDE_CPU_CAPS="$cpu_caps" cargo run --release --bin smem -- --heap --validation
+        [[ -x "$bin_dir/smem" ]] || die "missing built binary: $bin_dir/smem"
+        GALLIUM_OVERRIDE_CPU_CAPS="$cpu_caps" "$bin_dir/smem" --heap --validation
     done
 done
 # (#485, SW-C1) PC-relative .rodata SMEM loads: static folded dwords across
 # all five SMEM widths (zero Private OpVariables) plus dynamic soffset and
 # s_add_u32/s_addc_u32 reads clamped to the trimmed .rodata array.
-cargo run --release --bin smem -- --rodata --validation
-cargo run --release --bin cbuffer -- --validation
-cargo run --release --bin mubuf -- --validation
+run_demo smem --rodata --validation
+run_demo cbuffer --validation
+run_demo mubuf --validation
 # (#278, RFC 0012 TV1) tbuffer_{load,store}_format_* with a static FORMAT:
 # stores, loads and raw bytes against an independent CPU reference.
-cargo run --release --bin mubuf -- --tbuffer --validation
+run_demo mubuf --tbuffer --validation
 # (#410, RFC 0012 TV3) host-encoded typed buffer views on VkHost: all 39
 # section 7.4 formats through write_descriptors + descriptor table, 64-lane
 # R32Uint buffer_atomic_add, OOB SEL_1, and every section 8 refusal.
-cargo run --release --bin mubuf -- --tbuffer --vkhost --validation
-cargo run --release --bin resources -- --validation
-cargo run --release --bin resources -- --vkhost --validation
+run_demo mubuf --tbuffer --vkhost --validation
+run_demo resources --validation
+run_demo resources --vkhost --validation
 # (RFC 0013 VH1) descriptor-heap roots through HostGpu: eight records, an
 # unwritten slot and one past the heap, a heap switch with and without a
 # re-bind, the unset and destroyed-heap refusals, a non-uniform waterfall
 # index (it prints SKIPPED where the device has no 32-lane subgroup with size
 # control, BALLOT and SHUFFLE) and RFC 0005's slot 0 sentinels.
-cargo run --release --bin resources -- --vkhost --heap --validation
+run_demo resources --vkhost --heap --validation
 # (#193, #509) RFC 0011's neutral formats through VkHost: round trips, image_load,
 # draws, clears, copy groups, size-compatible compressed <-> uncompressed block
 # copies (direct + tail-mip/edge-block staging fallback), the usage matrix and
 # the named refusals. A usage lavapipe lacks for a mapped format is refused by
 # name and the demo checks that against lavapipe's own format features.
-cargo run --release --bin formats -- --vkhost --validation
+run_demo formats --vkhost --validation
 # (#198) RFC 0011's A8 fallback: `--a8 both` above is the default (it prints
 # `SKIPPED: a8 cross-check: device has no native A8` and checks the fallback
 # against the documented values when lavapipe has no native A8); the
 # fallback host alone and the mixed host (which skips on a device without
 # native A8) are named here so CI runs each.
-cargo run --release --bin formats -- --vkhost --validation --a8 fallback
-cargo run --release --bin formats -- --vkhost --validation --a8 mixed
+run_demo formats --vkhost --validation --a8 fallback
+run_demo formats --vkhost --validation --a8 mixed
 # #174: the buffer-copy trace plays the same on MockHost and VkHost, with
 # validation on. The portable-suite test in the same target stays ignored
 # until descriptor heaps and the destroy-while-recording policy land (#170).
-GANTRY_VKHOST_CONFORMANCE=1 cargo test --release -p gantry-host --test conformance
-cargo run --release --features wgsl --bin graphics -- --emitted --validation
-cargo run --release --bin gfxstage -- --validation
-cargo run --release --bin gfxstage -- --f16io --validation
+GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test conformance
+run_demo graphics --emitted --validation
+run_demo gfxstage --validation
+run_demo gfxstage --f16io --validation
 # (RFC 0007 section 6.5) `fi = 1` DPP in the pixel stage: prints a named
 # `SKIPPED:` line where the device lacks the demote feature or the pixel
 # stage's subgroup operations, and exits 0.
-cargo run --release --bin gfxstage -- --dpp-pixel --validation
+run_demo gfxstage --dpp-pixel --validation
 # (#430) v_permlane16_b32 / v_permlanex16_b32 in graphics stages: runs
 # compile-time refusal checks and prints a named `SKIPPED:` line when
 # subgroupSize < 32 or subgroup operations are missing, exiting 0.
-cargo run --release --bin gfxstage -- --permlane --validation
+run_demo gfxstage --permlane --validation
 # (#446) Graphics-stage integer masks + fragment !HelperInvocation ballot:
 # runs compile-time refusal checks and prints a named `SKIPPED:` line when
 # fragment subgroup-size pinning (32/64) is absent, exiting 0.
-cargo run --release --bin gfxstage -- --int-mask --validation
+run_demo gfxstage --int-mask --validation
 # (RFC 0007 section 6.6) an implicit-LOD sample under a narrowed EXEC: the
 # x-derivative comes only through the EXEC-masked lanes' coordinates and
 # selects mip 1; prints a named `SKIPPED:` where a feature is missing.
-cargo run --release --bin gfxstage -- --masked-sample --validation
+run_demo gfxstage --masked-sample --validation
 # (#369) a pixel selection whose merge is the virtual exit: prints a named
 # `SKIPPED:` line where the device lacks the demote feature, and exits 0.
-cargo run --release --bin gfxstage -- --nest-exit --validation
+run_demo gfxstage --nest-exit --validation
 # (#391) exports and memory side effects under whole-quad mode: prints a
 # named `SKIPPED:` line where the device lacks the demote feature, and
 # exits 0.
-cargo run --release --bin gfxstage -- --wqm-side --validation
+run_demo gfxstage --wqm-side --validation
 # (#373) raw perspective-centre barycentrics via BaryCoordKHR across
 # TriangleList, TriangleStrip, LineList/LineStrip and PointList: prints a
 # named `SKIPPED:` line where VK_KHR_fragment_shader_barycentric is absent.
-cargo run --release --bin gfxstage -- --barycentric --validation
+run_demo gfxstage --barycentric --validation
 # (#455) opt-in PositionOutputs and Vertex exp pos1..pos3 (ClipDistance,
 # CullDistance, PointSize, Layer, ViewportIndex via RDNA 2 side-bus): prints a
 # named `SKIPPED:` line for any missing optional device feature or limit.
-cargo run --release --bin gfxstage -- --pos-outputs --validation
-cargo run --release --bin gfxstage -- --f16io --native --validation
-cargo run --release --bin gfxstage -- --mesh --validation
+run_demo gfxstage --pos-outputs --validation
+run_demo gfxstage --f16io --native --validation
+run_demo gfxstage --mesh --validation
 # (RFC 0014 S8d) the LDS/barrier mesh programs are lane-local (no subgroup
 # size to pin), so they draw on lavapipe; the shared-memory budget section
 # refuses and draws at lavapipe's own mesh shared-memory limit.
-cargo run --release --bin gfxstage -- --mesh --lds --validation
+run_demo gfxstage --mesh --lds --validation
 # (RFC 0014 S8c) the wave-state mesh program needs the mesh stage pinned to
 # subgroup size 64, which lavapipe cannot do (its subgroup size is fixed and the
 # mesh stage is not in requiredSubgroupSizeStages): there the demo prints a
 # named `SKIPPED: mesh wave-state: ...` line (the host's `mesh subgroup size`
 # answer, or subgroup operations that do not cover the mesh stage) and exits 0.
-cargo run --release --bin gfxstage -- --mesh --wave-state --validation
-cargo run --release --features wgsl --bin commands -- --validation
-cargo run --release --features wgsl --bin edge -- --validation
-cargo run --release --bin address -- --validation
-cargo run --release --bin global -- --validation
-cargo run --release --bin threads -- --validation
-cargo run --release --bin alu -- --validation
-cargo run --release --bin alu2 -- --validation
-cargo run --release --bin scc -- --validation
-cargo run --release --bin fidelity -- --validation
-cargo run --release --bin select -- --validation
-cargo run --release --bin branches -- --validation
-cargo run --release --bin descriptor -- --validation
-cargo run --release --bin placed_resources -- --validation
-cargo run --release --bin visual_suite -- --all --validation --dump-dir target/visual-actual
+run_demo gfxstage --mesh --wave-state --validation
+run_demo commands --validation
+run_demo edge --validation
+run_demo address --validation
+run_demo global --validation
+run_demo threads --validation
+run_demo alu --validation
+run_demo alu2 --validation
+run_demo scc --validation
+run_demo fidelity --validation
+run_demo select --validation
+run_demo branches --validation
+run_demo descriptor --validation
+run_demo placed_resources --validation
+run_demo visual_suite --all --validation --dump-dir target/visual-actual
 python3 -I tools/visual_check.py --self-test
 python3 -I tools/visual_check.py --golden-dir tests/golden --actual-dir target/visual-actual --diff-dir target/visual-diffs
