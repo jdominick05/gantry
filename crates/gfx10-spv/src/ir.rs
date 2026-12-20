@@ -1452,12 +1452,9 @@ pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<u
     idom
 }
 
-/// Node splitting, before SSA. While a loop is entered at several blocks
-/// (a compiler-rotated loop whose peeled first test jumps into its body),
-/// the entry first in reverse postorder stays the header, and another
-/// entry's outside predecessors move to a copy of everything that entry
-/// reaches in the loop before the header. The copies run the same
-/// instructions, so behaviour is unchanged.
+/// Split multi-entry loops before SSA. Keep reverse postorder as the
+/// default, but prefer a cheaper copy for two-entry loops. Only external
+/// edges to the duplicated entry move. Copies rejoin at the header.
 fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
     let limit = 4 * blocks.len() + 64;
     loop {
@@ -1477,22 +1474,35 @@ fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
             });
         };
         entries.sort_by_key(|&e| index[e]);
-        let (header, entry) = (entries[0], entries[1]);
-
-        // What `entry` reaches in the loop before the header, and its copies.
-        let mut copy = vec![usize::MAX; blocks.len()];
-        let mut copied = Vec::new();
-        let mut stack = vec![entry];
-        while let Some(b) = stack.pop() {
-            if copy[b] != usize::MAX {
-                continue;
-            }
-            copy[b] = blocks.len() + copied.len();
-            copied.push(b);
-            for s in blocks[b].exit.successors() {
-                if region[s] && s != header {
-                    stack.push(s);
+        let plan = |header: usize, entry: usize| {
+            let mut copy = vec![usize::MAX; blocks.len()];
+            let mut copied = Vec::new();
+            let mut stack = vec![entry];
+            let mut insts = 0usize;
+            while let Some(b) = stack.pop() {
+                if copy[b] != usize::MAX {
+                    continue;
                 }
+                copy[b] = blocks.len() + copied.len();
+                copied.push(b);
+                insts += blocks[b].insts.len();
+                for s in blocks[b].exit.successors() {
+                    if region[s] && s != header {
+                        stack.push(s);
+                    }
+                }
+            }
+            (entry, copy, copied, insts)
+        };
+        let (mut entry, mut copy, mut copied, insts) = plan(entries[0], entries[1]);
+        if entries.len() == 2 && entries[0] != 0 && index[entries[1]] != usize::MAX {
+            let (other_entry, other_copy, other_blocks, other_insts) = plan(entries[1], entries[0]);
+            // Preserve the original choice on ties or conflicting costs.
+            if other_blocks.len() <= copied.len()
+                && other_insts <= insts
+                && (other_blocks.len() < copied.len() || other_insts < insts)
+            {
+                (entry, copy, copied) = (other_entry, other_copy, other_blocks);
             }
         }
         let retarget = |exit: &mut Exit, to: &dyn Fn(usize) -> usize| match exit {
@@ -1523,6 +1533,37 @@ fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
         }
         link(blocks);
     }
+}
+
+#[test]
+fn split_copies_shorter_path_and_preserves_loop_edges() {
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+    let mut blocks: Vec<Block> = [
+        branch(1, 2),
+        Exit::Jump(2),
+        Exit::Jump(3),
+        branch(1, 4),
+        Exit::End,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(offset, exit)| Block {
+        offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: Vec::new(),
+        exit,
+    })
+    .collect();
+    link(&mut blocks);
+    split_irreducible(&mut blocks).unwrap();
+    assert_eq!(blocks.len(), 6);
+    assert_eq!(blocks[0].exit, branch(5, 2));
+    assert_eq!(blocks[5].offset, 1);
+    assert_eq!(blocks[5].exit, Exit::Jump(2));
+    assert_eq!(blocks[3].exit, branch(1, 4));
+    assert_eq!(blocks[1].preds, vec![3]);
+    assert_eq!(blocks[2].preds, vec![0, 1, 5]);
 }
 
 /// A loop among the `inside` blocks entered at more than one block, with
@@ -2657,6 +2698,84 @@ mod tests {
         collapsed.extend([12u32, 12, 20, 20]); // relative to pc4 = 36 -> 48, 48, 56, 56
         let cp = build_words(&collapsed, false);
         assert_eq!(cp.blocks.len(), 3, "collapsed [A, A, B, B] needs only root + A + B");
+    }
+
+    #[test]
+    fn split_preserves_rpo_on_tie_conflict_and_entry_block_zero() {
+        let dummy_inst = build_words(&[0xBE84_0380, S_ENDPGM], false).blocks[0].insts[0].clone();
+        let make_blocks = |specs: Vec<(usize, Exit)>| {
+            let mut blocks: Vec<Block> = specs
+                .into_iter()
+                .enumerate()
+                .map(|(offset, (n_insts, exit))| Block {
+                    offset,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: vec![dummy_inst.clone(); n_insts],
+                    exit,
+                })
+                .collect();
+            link(&mut blocks);
+            blocks
+        };
+        let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+
+        // 1. Tie (1 block / 1 inst each): preserve RPO choice (clone entry 2).
+        let mut tie = make_blocks(vec![
+            (0, branch(1, 2)),
+            (1, Exit::Jump(2)),
+            (1, branch(1, 3)),
+            (0, Exit::End),
+        ]);
+        split_irreducible(&mut tie).unwrap();
+        assert_eq!(tie.len(), 5);
+        assert_eq!(tie[0].exit, branch(1, 4));
+        assert_eq!(tie[4].offset, 2);
+
+        // 2. Conflict (fewer blocks vs fewer instructions): preserve RPO choice (clone [2, 3]).
+        let mut conflict = make_blocks(vec![
+            (0, branch(1, 2)),
+            (3, Exit::Jump(2)),
+            (1, Exit::Jump(3)),
+            (1, branch(1, 4)),
+            (0, Exit::End),
+        ]);
+        split_irreducible(&mut conflict).unwrap();
+        assert_eq!(conflict.len(), 7);
+        assert_eq!(conflict[0].exit, branch(1, 5));
+        assert_eq!(conflict[5].offset, 2);
+        assert_eq!(conflict[6].offset, 3);
+
+        // 3. Equal block count, strictly fewer instructions: clone cheaper entry 1.
+        let mut fewer_insts = make_blocks(vec![
+            (0, branch(1, 2)),
+            (1, Exit::Jump(2)),
+            (2, branch(1, 3)),
+            (0, Exit::End),
+        ]);
+        split_irreducible(&mut fewer_insts).unwrap();
+        assert_eq!(fewer_insts.len(), 5);
+        assert_eq!(fewer_insts[0].exit, branch(4, 2));
+        assert_eq!(fewer_insts[4].offset, 1);
+
+        // 4. `entries[0] == 0` guard: entry block 0 is never cloned even when strictly cheaper.
+        //    Blocks 4..=7 add a reachable irreducible loop so `irreducible_edge` triggers
+        //    `multi_entry_loop`, which finds `{0, 1, 2}` first (entered from unreachable block 3).
+        let mut entry_zero = make_blocks(vec![
+            (0, Exit::Jump(1)),
+            (1, Exit::Jump(2)),
+            (1, branch(0, 4)),
+            (0, branch(0, 1)),
+            (0, branch(5, 6)),
+            (1, Exit::Jump(6)),
+            (1, branch(5, 7)),
+            (0, Exit::End),
+        ]);
+        split_irreducible(&mut entry_zero).unwrap();
+        assert_eq!(entry_zero[3].exit, branch(0, 8));
+        assert_eq!(entry_zero[8].offset, 1);
+        assert_eq!(entry_zero[9].offset, 2);
+        assert!(entry_zero[8..].iter().all(|b| b.offset != 0));
     }
 
     #[test]
