@@ -818,10 +818,15 @@ pub(super) fn prepare_stage(
     )?;
     let mut uses_phys_cas = false;
     let mut uses_subword_helper_consts = false;
+    let mut uses_mubuf_helper_consts = false;
     for block in &program.blocks {
         for inst in &block.insts {
             let name = inst.name();
+            if is_runtime_format(inst) {
+                uses_mubuf_helper_consts = true;
+            }
             if let Some(op) = mubuf_op(inst) {
+                uses_mubuf_helper_consts = true;
                 if matches!(op, MubufOp::Atomic(_) | MubufOp::StoreSubword { .. }) {
                     uses_phys_cas = true;
                 }
@@ -868,6 +873,10 @@ pub(super) fn prepare_stage(
     if uses_subword_helper_consts {
         u32_bits.extend([0, 1, 3, 8, 16, 24, 0xFF, 0xFFFF, 0x00FF_FFFF, 0xFFFF_FF00]);
         u64_bits.push(4);
+    }
+    if uses_mubuf_helper_consts {
+        u32_bits.extend([0, 1, 2, 3, 21, 28]);
+        u64_bits.extend([0, 1, 2, 3, VSHARP_HALF_LIMIT]);
     }
     let (movrel_vgprs, movrel_regs) = collect_movrel_plan(program);
     if let Some(vgprs) = movrel_vgprs {

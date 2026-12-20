@@ -47,9 +47,10 @@ use analysis::{
 };
 use graphics::{GraphicsPlan, emit_demote_helper};
 use header::{
-    AtomicImageFnIds, AtomicStorageImageIds, CubeResinfoHelperIds, CubeSampleIds, HeaderIds,
-    ImageIds, LdsIds, LoadHelperIds, LoadMipHelperIds, NonCubeResinfoHelperIds, ReservedHeader,
-    SampleIds, SamplerIds, StorageHelperIds, StorageImageIds,
+    AtomicImageFnIds, AtomicStorageImageIds, CubeResinfoHelperIds, CubeSampleHelperKey,
+    CubeSampleIds, HeaderIds, ImageIds, LdsIds, LoadHelperIds, LoadMipHelperIds,
+    NonCubeResinfoHelperIds, ReservedHeader, SampleHelperKey, SampleIds, SamplerIds,
+    StorageHelperIds, StorageImageIds,
 };
 use helpers::{HelperTypes, storage_coord_type};
 use mesh::{MeshEmit, MeshPlan, MeshTypes};
@@ -345,10 +346,16 @@ pub(super) fn emit_stage_with_emit_options(
         }
     }
 
+    let mut loops_by_header = vec![None; program.blocks.len()];
+    for (i, lp) in setup.plan.loops.iter().enumerate() {
+        loops_by_header[lp.header] = Some(i);
+    }
+
     let emitter = StageEmit {
         stage: setup.stage,
         program,
         plan: &setup.plan,
+        loops_by_header: &loops_by_header,
         labels: &decls.labels,
         slots: std::cell::RefCell::new(decls.slots),
         types: &setup.types,
@@ -364,12 +371,16 @@ pub(super) fn emit_stage_with_emit_options(
         ivec3_constants: &decls.ivec3_constants,
         const_offsets: &decls.const_offsets,
         buffer_load: decls.buffer_load_fn,
+        mubuf_byte_off: decls.mubuf_byte_off_fn,
+        mubuf_bounds_fn: decls.mubuf_bounds_fn,
+        heap_load_dword: decls.heap_load_dword_fn,
         guarded_load: decls.guarded_load_fn,
         guarded_store: decls.guarded_store_fn,
         images: decls.image_ids,
         uint_images: decls.uint_image_ids,
         sint_images: decls.sint_image_ids,
         samplers: decls.sampler_ids,
+        image_sample_sites: &decls.image_sample_sites,
         image_samples: &decls.image_samples,
         storage: decls.storage_ids,
         uint_storage: decls.uint_storage_ids,
@@ -384,6 +395,7 @@ pub(super) fn emit_stage_with_emit_options(
         load_helpers: decls.load_helpers,
         load_mip_helpers: decls.load_mip_helpers,
         cube_sample_sites: &decls.cube_sample_sites,
+        cube_samples: &decls.cube_samples,
         uvec2_type: decls.uvec2_type,
         i32_type: decls.i32_type,
         ivec4_type: decls.ivec4_type,
@@ -555,6 +567,7 @@ pub(super) struct StageEmit<'a> {
     stage: Stage,
     program: &'a Program,
     plan: &'a crate::cfg::Plan,
+    loops_by_header: &'a [Option<usize>],
     labels: &'a [u32],
     slots: std::cell::RefCell<HashMap<Value, u32>>,
     types: &'a HashMap<Value, Ty>,
@@ -573,6 +586,11 @@ pub(super) struct StageEmit<'a> {
     const_offsets: &'a BTreeMap<(usize, usize), [i32; 3]>,
     /// The S5b bounds-checked dword load, when the program has one.
     buffer_load: Option<u32>,
+    /// Shared MUBUF/typed-buffer byte offset and bounds-check helpers.
+    mubuf_byte_off: Option<u32>,
+    mubuf_bounds_fn: Option<u32>,
+    /// Shared descriptor-heap per-dword guarded load helper.
+    heap_load_dword: Option<u32>,
     /// S4c/S5c's guarded dword load and store, when used: the MUBUF
     /// whole-access check and a narrowed EXEC mask are one boolean.
     guarded_load: Option<u32>,
@@ -585,9 +603,9 @@ pub(super) struct StageEmit<'a> {
     sint_images: [Option<ImageIds>; ImageShape::COUNT],
     /// RFC 0005's sampler half, when the module consumes samplers.
     samplers: Option<SamplerIds>,
-    /// Per `image_sample`: the loaded image, sampler and sampled-image ids and
-    /// both descriptor slots.
-    image_samples: &'a BTreeMap<(usize, usize), SampleIds>,
+    /// Per-site semantic key and deduplicated sampling helpers.
+    image_sample_sites: &'a BTreeMap<(usize, usize), SampleHelperKey>,
+    image_samples: &'a BTreeMap<SampleHelperKey, SampleIds>,
     /// RFC 0005 binding 2 storage images, per `ImageShape`.
     storage: [Option<StorageImageIds>; ImageShape::COUNT],
     /// Binding 2 `R32ui` storage image store helpers, per `ImageShape`.
@@ -606,7 +624,8 @@ pub(super) struct StageEmit<'a> {
     noncube_resinfo_helpers: [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT],
     load_helpers: [Option<LoadHelperIds>; ImageShape::COUNT],
     load_mip_helpers: [Option<LoadMipHelperIds>; ImageShape::COUNT],
-    cube_sample_sites: &'a BTreeMap<(usize, usize), CubeSampleIds>,
+    cube_sample_sites: &'a BTreeMap<(usize, usize), CubeSampleHelperKey>,
+    cube_samples: &'a BTreeMap<CubeSampleHelperKey, CubeSampleIds>,
     uvec2_type: Option<u32>,
     i32_type: Option<u32>,
     ivec4_type: Option<u32>,

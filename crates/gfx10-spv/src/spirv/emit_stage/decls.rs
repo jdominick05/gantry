@@ -37,8 +37,10 @@ pub(super) struct StageDecls {
     pub(super) noncube_resinfo_helpers: [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT],
     pub(super) load_helpers: [Option<LoadHelperIds>; ImageShape::COUNT],
     pub(super) load_mip_helpers: [Option<LoadMipHelperIds>; ImageShape::COUNT],
-    pub(super) image_samples: BTreeMap<(usize, usize), SampleIds>,
-    pub(super) cube_sample_sites: BTreeMap<(usize, usize), CubeSampleIds>,
+    pub(super) image_sample_sites: BTreeMap<(usize, usize), SampleHelperKey>,
+    pub(super) image_samples: BTreeMap<SampleHelperKey, SampleIds>,
+    pub(super) cube_sample_sites: BTreeMap<(usize, usize), CubeSampleHelperKey>,
+    pub(super) cube_samples: BTreeMap<CubeSampleHelperKey, CubeSampleIds>,
     pub(super) shift32: u32,
     pub(super) true_id: u32,
     pub(super) false_id: u32,
@@ -77,6 +79,9 @@ pub(super) struct StageDecls {
     pub(super) scratch_load_fn: Option<u32>,
     pub(super) scratch_store_fn: Option<u32>,
     pub(super) buffer_load_fn: Option<u32>,
+    pub(super) mubuf_byte_off_fn: Option<u32>,
+    pub(super) mubuf_bounds_fn: Option<u32>,
+    pub(super) heap_load_dword_fn: Option<u32>,
     pub(super) guarded_load_fn: Option<u32>,
     pub(super) guarded_store_fn: Option<u32>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
@@ -139,9 +144,11 @@ pub(super) fn emit_declarations(
         uses_load_mip,
         uses_noncube_resinfo,
         uses_sample,
+        image_sample_sites,
         image_samples,
         uses_storage,
         cube_sample_sites,
+        cube_samples,
         uses_image_query,
         uses_v2float_grad,
         uses_gather,
@@ -215,12 +222,8 @@ pub(super) fn emit_declarations(
         !matches!(op, MimgOp::GetLod)
             && !matches!(op, MimgOp::Sample(m) | MimgOp::Gather4(m) if m.compare)
     };
-    let has_noncompare_sample = image_samples
-        .values()
-        .any(|s| is_noncompare_sample_op(s.op))
-        || cube_sample_sites
-            .values()
-            .any(|s| is_noncompare_sample_op(s.op));
+    let has_noncompare_sample = image_samples.keys().any(|k| is_noncompare_sample_op(k.op))
+        || cube_samples.keys().any(|k| is_noncompare_sample_op(k.op));
     let uvec4_type = (wave_decision
         || int_mask.ballot
         || dpp_ballot
@@ -661,8 +664,8 @@ pub(super) fn emit_declarations(
             })
         });
     let mut image_samples = image_samples;
-    for sample in image_samples.values_mut() {
-        let ret = match sample.op {
+    for (&key, sample) in image_samples.iter_mut() {
+        let ret = match key.op {
             MimgOp::GetLod => v2float_type.expect("v2float for get_lod"),
             MimgOp::Sample(mods) if mods.compare => f32_type,
             MimgOp::Gather4(mods) if mods.compare => {
@@ -670,19 +673,19 @@ pub(super) fn emit_declarations(
             }
             _ => uvec4_type.expect("uvec4 for sample"),
         };
-        let coord_ty = if matches!(sample.op, MimgOp::GetLod) {
-            match sample.shape.query_lod_components() {
+        let coord_ty = if matches!(key.op, MimgOp::GetLod) {
+            match key.shape.query_lod_components() {
                 1 => f32_type,
                 2 => v2float_type.expect("v2float for query_lod"),
                 _ => v3float_type.expect("v3float for query_lod"),
             }
         } else {
-            sampler_ids.expect("samplers").sampled[sample.shape.index()]
+            sampler_ids.expect("samplers").sampled[key.shape.index()]
                 .expect("sampled type")
                 .1
         };
         let mut sig = vec![ret, u32_type, u32_type, u32_type, u32_type, coord_ty];
-        match sample.op {
+        match key.op {
             MimgOp::Sample(mods) => {
                 if mods.bias {
                     sig.push(f32_type);
@@ -694,7 +697,7 @@ pub(super) fn emit_declarations(
                     sig.push(f32_type);
                 }
                 if mods.grad {
-                    let g_ty = match sample.shape.grad_components() {
+                    let g_ty = match key.shape.grad_components() {
                         1 => f32_type,
                         2 => v2float_type.expect("v2float grad"),
                         _ => v3float_type.expect("v3float grad"),
@@ -710,7 +713,7 @@ pub(super) fn emit_declarations(
                 if mods.compare {
                     sig.push(f32_type);
                 }
-                if sample.gather4_4tap {
+                if key.gather4_4tap {
                     if mods.lod {
                         sig.push(f32_type);
                     }
@@ -723,10 +726,10 @@ pub(super) fn emit_declarations(
         }
         sample.function_type = fn_type_id(writer, sig);
     }
-    let mut cube_sample_sites = cube_sample_sites;
-    for site in cube_sample_sites.values_mut() {
+    let mut cube_samples = cube_samples;
+    for (&key, site) in cube_samples.iter_mut() {
         let v3 = v3float_type.expect("v3float for cube sample");
-        let ret = match site.op {
+        let ret = match key.op {
             MimgOp::GetLod => v2float_type.expect("v2float for cube get_lod"),
             MimgOp::Sample(mods) if mods.compare => f32_type,
             MimgOp::Gather4(mods) if mods.compare => {
@@ -735,11 +738,11 @@ pub(super) fn emit_declarations(
             _ => uvec4_type.expect("uvec4 for cube sample"),
         };
         let mut sig = vec![ret, u32_type, u32_type, u32_type, u32_type, v3];
-        if !matches!(site.op, MimgOp::GetLod) {
+        if !matches!(key.op, MimgOp::GetLod) {
             sig.push(f32_type);
         }
         sig.push(bool_type);
-        match site.op {
+        match key.op {
             MimgOp::Sample(mods) => {
                 if mods.bias {
                     sig.push(f32_type);
@@ -1158,7 +1161,17 @@ pub(super) fn emit_declarations(
     }
     // S5b's bounds-checked dword load and guarded PhysicalStorageBuffer
     // dword/subword/atomic helpers.
-    let (mut buffer_load, mut guarded_load, mut guarded_store) = (false, false, false);
+    let (
+        mut buffer_load,
+        mut mubuf_byte_off,
+        mut mubuf_bounds,
+        mut heap_load_dword,
+        mut guarded_load,
+        mut guarded_store,
+    ) = (false, false, false, false, false, false);
+    let has_heap_root = root_ptrs
+        .values()
+        .any(|class| matches!(class, PtrClass::Heap(_)));
     let mut phys_atomic_fns: BTreeMap<PhysAtomicSpec, (u32, u32)> = BTreeMap::new();
     let mut phys_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut phys_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
@@ -1173,6 +1186,10 @@ pub(super) fn emit_declarations(
         for inst in &block.insts {
             let name = inst.name();
             buffer_load |= buffer_load_dwords(name) != 0;
+            heap_load_dword |=
+                has_heap_root && crate::spirv::pc_rel::smem_load_dwords(name).is_some();
+            mubuf_byte_off |= is_runtime_format(inst);
+            mubuf_bounds |= mubuf_op(inst).is_some() || is_runtime_format(inst);
             let guard = (uses_exec && memory_guard_needed(program, inst)) || efem_entry_exec;
             if typed_access(inst).is_some() && typed_fns.is_none() {
                 typed_fns = Some(TypedFns::reserve(writer, u32_type));
@@ -1397,6 +1414,40 @@ pub(super) fn emit_declarations(
         None
     };
     let buffer_load_fn = buffer_load.then(|| writer.id());
+    let mubuf_byte_off_type = mubuf_byte_off.then(|| {
+        let id = writer.id();
+        writer.op(
+            OP_TYPE_FUNCTION,
+            &[
+                id, u64_type, u32_type, u64_type, u64_type, u64_type, bool_type,
+            ],
+        );
+        id
+    });
+    let mubuf_byte_off_fn = mubuf_byte_off.then(|| writer.id());
+    let mubuf_bounds_type = mubuf_bounds.then(|| {
+        let id = writer.id();
+        writer.op(
+            OP_TYPE_FUNCTION,
+            &[
+                id, bool_type, u32_type, u32_type, u32_type, u64_type, u64_type, u64_type,
+                u64_type, u64_type, u64_type, u64_type,
+            ],
+        );
+        id
+    });
+    let mubuf_bounds_fn = mubuf_bounds.then(|| writer.id());
+    let heap_load_dword_type = heap_load_dword.then(|| {
+        let id = writer.id();
+        writer.op(
+            OP_TYPE_FUNCTION,
+            &[
+                id, u32_type, u64_type, u64_type, u64_type, bool_type, u64_type,
+            ],
+        );
+        id
+    });
+    let heap_load_dword_fn = heap_load_dword.then(|| writer.id());
     // The raw MUBUF access and a predicated global access share one guarded
     // helper per direction: the whole-access bounds check and the EXEC mask
     // are a single per-invocation boolean computed by the caller. The load
@@ -1721,8 +1772,10 @@ pub(super) fn emit_declarations(
         noncube_resinfo_helpers,
         load_helpers,
         load_mip_helpers,
+        image_sample_sites,
         image_samples,
         cube_sample_sites,
+        cube_samples,
         shift32,
         true_id,
         false_id,
@@ -1761,6 +1814,9 @@ pub(super) fn emit_declarations(
         scratch_load_fn,
         scratch_store_fn,
         buffer_load_fn,
+        mubuf_byte_off_fn,
+        mubuf_bounds_fn,
+        heap_load_dword_fn,
         guarded_load_fn,
         guarded_store_fn,
         ladder_undefs,
@@ -1771,6 +1827,9 @@ pub(super) fn emit_declarations(
         entry_undefs,
         helpers: HelperTypes {
             buffer_load_type,
+            mubuf_byte_off_type,
+            mubuf_bounds_type,
+            heap_load_dword_type,
             guarded_load_type,
             guarded_store_type,
             lds_load_type,

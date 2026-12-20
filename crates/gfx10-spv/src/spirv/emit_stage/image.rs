@@ -1348,7 +1348,13 @@ impl StageEmit<'_> {
         };
 
         if is_cube {
-            let Some(&cube_site) = self.cube_sample_sites.get(&site) else {
+            let Some(cube_key) = self.cube_sample_sites.get(&site) else {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "image set",
+                });
+            };
+            let Some(&cube_site) = self.cube_samples.get(cube_key) else {
                 return Err(ShaderError::Unsupported {
                     offset,
                     what: "image set",
@@ -1440,7 +1446,13 @@ impl StageEmit<'_> {
         }
 
         // Non-cube image shapes: D1, D1Array, D2, D2Array, D3.
-        let Some(sample) = self.image_samples.get(&site).copied() else {
+        let Some(sample_key) = self.image_sample_sites.get(&site) else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "image set",
+            });
+        };
+        let Some(sample) = self.image_samples.get(sample_key).copied() else {
             return Err(ShaderError::Unsupported {
                 offset,
                 what: "image set",
@@ -3423,10 +3435,10 @@ impl StageEmit<'_> {
     pub(super) fn emit_noncube_sample_helper(
         &self,
         writer: &mut Writer,
-        site: (usize, usize),
+        key: SampleHelperKey,
         sample: SampleIds,
     ) -> Result<(), ShaderError> {
-        let idx = sample.shape.index();
+        let idx = key.shape.index();
         let images = self.images[idx].expect("sample image");
         let uint_images = self.uint_images[idx].expect("uint sample image");
         let sint_images = self.sint_images[idx].expect("sint sample image");
@@ -3434,14 +3446,14 @@ impl StageEmit<'_> {
         let (sampled_ty, sample_coord_ty) = samplers.sampled[idx].expect("sampled");
         let uint_sampled_ty = samplers.uint_sampled[idx].expect("uint sampled");
         let sint_sampled_ty = samplers.sint_sampled[idx].expect("sint sampled");
-        let ret_ty = match sample.op {
+        let ret_ty = match key.op {
             MimgOp::GetLod => self.v2float_type.expect("v2float for get_lod"),
             MimgOp::Sample(m) if m.compare => self.f32_type,
             MimgOp::Gather4(m) if m.compare => self.texel_type.expect("v4float for compare gather"),
             _ => self.uvec4_type.expect("uvec4 for sample"),
         };
-        let coord_ty = if matches!(sample.op, MimgOp::GetLod) {
-            match sample.shape.query_lod_components() {
+        let coord_ty = if matches!(key.op, MimgOp::GetLod) {
+            match key.shape.query_lod_components() {
                 1 => self.f32_type,
                 2 => self.v2float_type.expect("v2float for query_lod"),
                 _ => self.v3float_type.expect("v3float for query_lod"),
@@ -3473,7 +3485,7 @@ impl StageEmit<'_> {
             writer.op(OP_FUNCTION_PARAMETER, &[ty, id]);
             id
         };
-        match sample.op {
+        match key.op {
             MimgOp::Sample(m) => {
                 if m.bias {
                     bias_p = Some(param(self.f32_type));
@@ -3485,7 +3497,7 @@ impl StageEmit<'_> {
                     dref_p = Some(param(self.f32_type));
                 }
                 if m.grad {
-                    let g_ty = match sample.shape.grad_components() {
+                    let g_ty = match key.shape.grad_components() {
                         1 => self.f32_type,
                         2 => self.v2float_type.expect("v2float grad"),
                         _ => self.v3float_type.expect("v3float grad"),
@@ -3501,7 +3513,7 @@ impl StageEmit<'_> {
                 if m.compare {
                     dref_p = Some(param(self.f32_type));
                 }
-                if sample.gather4_4tap {
+                if key.gather4_4tap {
                     if m.lod {
                         lod_p = Some(param(self.f32_type));
                     }
@@ -3513,16 +3525,10 @@ impl StageEmit<'_> {
             _ => {}
         }
 
-        let const_off_id = self.const_offsets.get(&site).and_then(|&xyz| {
-            let off_comps = sample.shape.offset_components();
-            xyz[..usize::from(off_comps)]
-                .iter()
-                .all(|&c| (-8..=7).contains(&c))
-                .then(|| match off_comps {
-                    1 => self.i32_constants[&xyz[0]],
-                    2 => self.ivec2_constants[&[xyz[0], xyz[1]]],
-                    _ => self.ivec3_constants[&xyz],
-                })
+        let const_off_id = key.const_off.map(|xyz| match key.shape.offset_components() {
+            1 => self.i32_constants[&xyz[0]],
+            2 => self.ivec2_constants[&[xyz[0], xyz[1]]],
+            _ => self.ivec3_constants[&xyz],
         });
 
         self.emit_null_guard_fn(
@@ -3556,21 +3562,17 @@ impl StageEmit<'_> {
                     ]),
                     _ => None,
                 };
-                let unorm = matches!(
-                    self.program.blocks[site.0].insts[site.1].fields,
-                    Fields::Image { unorm: true, .. }
-                );
                 s.emit_typed_sampled_image_branch(
                     w,
-                    sample.op,
-                    unorm.then_some(sample.shape),
+                    key.op,
+                    key.unorm.then_some(key.shape),
                     ret_ty,
                     sample.slot_param,
                     flags,
                     sample.sampler,
                     sampler_word1,
                     coord,
-                    sample.gather_comp,
+                    key.gather_comp,
                     bias_p,
                     lod_p,
                     dref_p,
@@ -3578,7 +3580,7 @@ impl StageEmit<'_> {
                     ddy_p,
                     min_lod_p,
                     const_off_id,
-                    sample.gather4_4tap.then_some((sample.shape, offset_p)),
+                    key.gather4_4tap.then_some((key.shape, offset_p)),
                     (images, sample.image, sample.sampled, sampled_ty),
                     typed,
                     sample.stencil_gather_sampled,
@@ -3590,6 +3592,7 @@ impl StageEmit<'_> {
     pub(super) fn emit_cube_sample_helper(
         &self,
         writer: &mut Writer,
+        key: CubeSampleHelperKey,
         site: CubeSampleIds,
     ) -> Result<(), ShaderError> {
         let v3 = self.v3float_type.expect("v3float for cube");
@@ -3609,8 +3612,8 @@ impl StageEmit<'_> {
         let (a_sampled_ty, _) = samplers.sampled[a_idx].expect("cube array sampled");
         let u_a_sampled_ty = samplers.uint_sampled[a_idx].expect("uint cube array sampled");
         let s_a_sampled_ty = samplers.sint_sampled[a_idx].expect("sint cube array sampled");
-        let is_get_lod = matches!(site.op, MimgOp::GetLod);
-        let ret_ty = match site.op {
+        let is_get_lod = matches!(key.op, MimgOp::GetLod);
+        let ret_ty = match key.op {
             MimgOp::GetLod => self.v2float_type.expect("v2float for get_lod"),
             MimgOp::Sample(m) if m.compare => self.f32_type,
             MimgOp::Gather4(m) if m.compare => v4,
@@ -3641,7 +3644,7 @@ impl StageEmit<'_> {
             writer.op(OP_FUNCTION_PARAMETER, &[ty, id]);
             id
         };
-        match site.op {
+        match key.op {
             MimgOp::Sample(m) => {
                 if m.bias {
                     bias_p = Some(param(self.f32_type));
@@ -3716,7 +3719,7 @@ impl StageEmit<'_> {
 
                     let (res, end_bb) = s.emit_typed_sampled_image_branch(
                         w,
-                        site.op,
+                        key.op,
                         None,
                         ret_ty,
                         site.slot_param,
@@ -3724,7 +3727,7 @@ impl StageEmit<'_> {
                         loaded_smp,
                         sampler_word1,
                         coord,
-                        site.gather_comp,
+                        key.gather_comp,
                         bias_p,
                         lod_p,
                         dref_p,

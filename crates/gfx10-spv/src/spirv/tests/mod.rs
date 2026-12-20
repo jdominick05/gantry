@@ -9,6 +9,7 @@ mod bvh;
 mod cfg;
 mod core;
 mod cselect_bool;
+mod dedup_outline;
 mod dpp_partial;
 mod efem;
 mod gfx_int_masks;
