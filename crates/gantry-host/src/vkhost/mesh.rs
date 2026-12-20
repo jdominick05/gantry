@@ -28,6 +28,7 @@ use gantry_host_api::{GpuError, GpuResult};
 
 use ash::vk;
 
+use super::metrics::{MetricStage, ModuleScanCache, PipelineMetrics};
 use super::shaders::{MeshShape, Module, SubgroupCaps};
 use crate::context::{plan_subgroup_size, MeshLimits, SubgroupSizePlan};
 
@@ -106,11 +107,23 @@ pub(crate) fn as_graphics_ex<'a>(desc: &MeshPipelineDescEx<'a>) -> GraphicsPipel
 /// [`check_mesh_pipeline`] that also returns the scanned mesh module, which
 /// the rest of the pipeline's checks read, and the selected subgroup-size plan
 /// (`None` when the description requests no width).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_mesh_stage(
     desc: &MeshPipelineDescEx<'_>,
     limits: &MeshLimits,
     subgroup: &SubgroupCaps,
 ) -> GpuResult<(Module, MeshShape, Option<SubgroupSizePlan>)> {
+    check_mesh_stage_with_cache(desc, limits, subgroup, None, None)
+        .map(|(module, shape, plan)| ((*module).clone(), shape, plan))
+}
+
+pub(crate) fn check_mesh_stage_with_cache(
+    desc: &MeshPipelineDescEx<'_>,
+    limits: &MeshLimits,
+    subgroup: &SubgroupCaps,
+    cache: Option<&ModuleScanCache>,
+    metrics: Option<&PipelineMetrics>,
+) -> GpuResult<(std::sync::Arc<Module>, MeshShape, Option<SubgroupSizePlan>)> {
     // Row 1: the device can run mesh pipelines at all. This is the condition
     // `Features::mesh_shaders` takes in H3.
     if !limits.meets_floor() {
@@ -129,7 +142,23 @@ pub(crate) fn check_mesh_stage(
     let ShaderCode::Spirv(words) = base.mesh.code else {
         return Err(MODULE);
     };
-    let module = Module::scan(words).map_err(|_| MODULE)?;
+    let module = match (cache, metrics) {
+        (Some(cache), Some(metrics)) => cache
+            .scan_with_metrics(MetricStage::Mesh, words, metrics)
+            .map_err(|_| MODULE)?,
+        (Some(cache), None) => cache.scan(words).map(|(m, _)| m).map_err(|_| MODULE)?,
+        (None, Some(metrics)) => {
+            let scan_t0 = metrics.start_timer();
+            let scanned = Module::scan(words).map_err(|_| MODULE)?;
+            metrics.record_module_scan(
+                MetricStage::Mesh,
+                false,
+                u64::try_from(scan_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+            std::sync::Arc::new(scanned)
+        }
+        (None, None) => std::sync::Arc::new(Module::scan(words).map_err(|_| MODULE)?),
+    };
     let shape = module.mesh_shape(base.mesh.entry_point)?;
     // Row 5: Vulkan's `maxMeshWorkGroupInvocations` and `maxMeshWorkGroupSize`
     // limits (`VUID-RuntimeSpirv-x-07299` and its siblings), made earlier and

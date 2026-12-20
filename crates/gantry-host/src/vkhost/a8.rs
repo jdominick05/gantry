@@ -17,6 +17,7 @@ use gantry_host_api::pipeline::RenderTargetState;
 use gantry_host_api::resource::{Format, TextureDesc};
 use gantry_host_api::{GpuError, GpuResult};
 
+use super::metrics::{MetricStage, PipelineMetrics};
 use super::shaders::{export_wrapper, Module};
 use super::textures::a8_path;
 
@@ -153,10 +154,21 @@ pub(crate) fn bounded_variants_slots(
 /// module per set. A rewritten module goes through `check`, which the host
 /// makes the same scan, entry-point, push-block and output rows as any other
 /// module gets: the wrapper has no bypass.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn fragment_modules(
     fragment: &[u32],
     entry_point: &str,
     combinations: &[Paths],
+    check: impl FnMut(&Module) -> GpuResult<()>,
+) -> GpuResult<Vec<Option<Vec<u32>>>> {
+    fragment_modules_with_metrics(fragment, entry_point, combinations, None, check)
+}
+
+pub(crate) fn fragment_modules_with_metrics(
+    fragment: &[u32],
+    entry_point: &str,
+    combinations: &[Paths],
+    metrics: Option<&PipelineMetrics>,
     mut check: impl FnMut(&Module) -> GpuResult<()>,
 ) -> GpuResult<Vec<Option<Vec<u32>>>> {
     let mut modules = Vec::with_capacity(combinations.len());
@@ -171,8 +183,23 @@ pub(crate) fn fragment_modules(
             modules.push(None);
             continue;
         }
+        let wrap_t0 = metrics.map(PipelineMetrics::start_timer);
         let words = export_wrapper(fragment, entry_point, &locations)?;
-        check(&Module::scan(&words)?)?;
+        if let (Some(metrics), Some(t0)) = (metrics, wrap_t0) {
+            metrics.record_a8_export_wrapper(
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+        let scan_t0 = metrics.map(PipelineMetrics::start_timer);
+        let scanned = Module::scan(&words)?;
+        if let (Some(metrics), Some(t0)) = (metrics, scan_t0) {
+            metrics.record_module_scan(
+                MetricStage::FragmentA8Wrapper,
+                false,
+                u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+        check(&scanned)?;
         modules.push(Some(words));
     }
     Ok(modules)

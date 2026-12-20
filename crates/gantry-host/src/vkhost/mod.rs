@@ -190,6 +190,8 @@ use draws::{
 };
 use execution::plan as plan_global_barriers;
 use heaps::{max_heap_slots, range_live, sampler_record_for, Heaps};
+pub use metrics::PipelineMetricsSnapshot;
+use metrics::{MetricStage, ModuleScanCache, PipelineMetrics};
 use pipelines::{
     create_compute, create_graphics, push, ClampDispatchPipeline, FirstStage, StaticSamplers,
     TextureSet, TextureSetBinder, VariantSpec, VkPipeline,
@@ -226,6 +228,7 @@ mod draws;
 mod execution;
 mod heaps;
 mod mesh;
+mod metrics;
 mod pipelines;
 mod placed;
 mod present;
@@ -412,6 +415,10 @@ pub struct VkHost {
     pipeline_cache: vk::PipelineCache,
     /// Diagnostic status recorded during `pipeline_cache` initialization.
     pipeline_cache_init_status: PipelineCacheInitStatus,
+    /// Atomic pipeline-creation metrics.
+    metrics: PipelineMetrics,
+    /// Bounded immutable cache of parsed `Module::scan` metadata.
+    module_cache: ModuleScanCache,
     allocator: Allocator,
     /// Declared last so it drops last: `Context`'s drop destroys the device,
     /// and `Drop for VkHost` has released every buffer, texture, list and
@@ -759,6 +766,8 @@ impl VkHost {
             clamp_dispatch: Mutex::new(None),
             pipeline_cache,
             pipeline_cache_init_status,
+            metrics: PipelineMetrics::new(),
+            module_cache: ModuleScanCache::new(),
             allocator,
             destroy_epoch: std::sync::atomic::AtomicU64::new(1),
             buf_destroy_epoch: std::sync::atomic::AtomicU64::new(1),
@@ -783,6 +792,11 @@ impl VkHost {
     /// with an empty fallback cache).
     pub fn pipeline_cache_init_status(&self) -> PipelineCacheInitStatus {
         self.pipeline_cache_init_status
+    }
+
+    /// Snapshot lock-free pipeline-creation counters and cumulative CPU timings.
+    pub fn pipeline_metrics(&self) -> PipelineMetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     /// Query `VK_EXT_device_fault` once on `ERROR_DEVICE_LOST` and map any
@@ -2138,6 +2152,8 @@ impl VkHost {
             &self.features.a8,
             self.graphics_caps.max_color_attachments,
         )?;
+        self.metrics
+            .record_render_targets(&slots, combinations.len());
         let states = combinations
             .iter()
             .map(|paths| {
@@ -2151,10 +2167,16 @@ impl VkHost {
             .collect::<GpuResult<Vec<_>>>()?;
         fragment_module.check_outputs_slots(base.fragment.entry_point, &slots)?;
         let entry = base.fragment.entry_point;
-        let wrapped = a8::fragment_modules(fragment, entry, &combinations, |module| {
-            module.check(FRAGMENT_MODEL, entry, layout, &self.subgroup_caps)?;
-            module.check_outputs_slots(entry, &slots)
-        })?;
+        let wrapped = a8::fragment_modules_with_metrics(
+            fragment,
+            entry,
+            &combinations,
+            Some(&self.metrics),
+            |module| {
+                module.check(FRAGMENT_MODEL, entry, layout, &self.subgroup_caps)?;
+                module.check_outputs_slots(entry, &slots)
+            },
+        )?;
         let set = self.set_layout(first_texture_set || fragment_module.texture_set)?;
         let specs: Vec<VariantSpec<'_>> = combinations
             .into_iter()
@@ -2183,6 +2205,7 @@ impl VkHost {
                 .iter()
                 .map(|slot| slot.is_some_and(|target| target.blend.enabled))
                 .collect(),
+            Some(&self.metrics),
         )
     }
 
@@ -4058,58 +4081,72 @@ impl HostGpu for VkHost {
         &self,
         desc: &GraphicsPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        let base = &desc.base;
-        check_graphics_ex(desc, &self.graphics_caps)?;
-        check_graphics_subgroup_size_arg(desc.vertex_subgroup_size)?;
-        check_graphics_subgroup_size_arg(desc.fragment_subgroup_size)?;
-        let layout = self.signature_layout(base.root_signature)?;
-        let (vertex, fragment) = (spirv(&base.vertex)?, spirv(&base.fragment)?);
-        let (vertex_module, fragment_module) = (Module::scan(vertex)?, Module::scan(fragment)?);
-        vertex_module.check(
-            VERTEX_MODEL,
-            base.vertex.entry_point,
-            &layout,
-            &self.subgroup_caps,
-        )?;
-        vertex_module.check_image_caps(
-            self.cube_arrays,
-            self.gather_extended,
-            self.min_lod,
-            self.context.features.shader_image_int64_atomics,
-        )?;
-        vertex_module.check_position_output_caps(
-            VERTEX_MODEL,
-            base.vertex.entry_point,
-            &self.graphics_caps,
-        )?;
-        let vertex_plan = match desc.vertex_subgroup_size {
-            Some(width) => Some(check_graphics_subgroup_size(
-                vk::ShaderStageFlags::VERTEX,
-                width,
-                vertex_module.subgroup_size_ops(),
+        let wall_t0 = self.metrics.start_timer();
+        let result = (|| {
+            let base = &desc.base;
+            check_graphics_ex(desc, &self.graphics_caps)?;
+            check_graphics_subgroup_size_arg(desc.vertex_subgroup_size)?;
+            check_graphics_subgroup_size_arg(desc.fragment_subgroup_size)?;
+            let layout = self.signature_layout(base.root_signature)?;
+            let (vertex, fragment) = (spirv(&base.vertex)?, spirv(&base.fragment)?);
+            let vertex_module =
+                self.module_cache
+                    .scan_with_metrics(MetricStage::Vertex, vertex, &self.metrics)?;
+            let fragment_module = self.module_cache.scan_with_metrics(
+                MetricStage::Fragment,
+                fragment,
+                &self.metrics,
+            )?;
+            vertex_module.check(
+                VERTEX_MODEL,
+                base.vertex.entry_point,
+                &layout,
                 &self.subgroup_caps,
-            )?),
-            None => None,
-        };
-        let first = FirstStage::Vertex {
-            words: vertex,
-            entry_point: base.vertex.entry_point,
-            subgroup_size: vertex_plan,
-        };
-        let payload = self.graphics_payload(
-            desc,
-            &layout,
-            first,
-            vertex_module.texture_set,
-            &fragment_module,
-            fragment,
-            desc.fragment_subgroup_size,
-        )?;
-        Ok(self.roots_write().graphics.insert(Pipeline {
-            payload,
-            signature: base.root_signature,
-            layout,
-        }))
+            )?;
+            vertex_module.check_image_caps(
+                self.cube_arrays,
+                self.gather_extended,
+                self.min_lod,
+                self.context.features.shader_image_int64_atomics,
+            )?;
+            vertex_module.check_position_output_caps(
+                VERTEX_MODEL,
+                base.vertex.entry_point,
+                &self.graphics_caps,
+            )?;
+            let vertex_plan = match desc.vertex_subgroup_size {
+                Some(width) => Some(check_graphics_subgroup_size(
+                    vk::ShaderStageFlags::VERTEX,
+                    width,
+                    vertex_module.subgroup_size_ops(),
+                    &self.subgroup_caps,
+                )?),
+                None => None,
+            };
+            let first = FirstStage::Vertex {
+                words: vertex,
+                entry_point: base.vertex.entry_point,
+                subgroup_size: vertex_plan,
+            };
+            let payload = self.graphics_payload(
+                desc,
+                &layout,
+                first,
+                vertex_module.texture_set,
+                &fragment_module,
+                fragment,
+                desc.fragment_subgroup_size,
+            )?;
+            Ok(self.roots_write().graphics.insert(Pipeline {
+                payload,
+                signature: base.root_signature,
+                layout,
+            }))
+        })();
+        let wall_ns = u64::try_from(wall_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.metrics
+            .record_logical_graphics(result.is_ok(), wall_ns);
+        result
     }
 
     fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineId) {
@@ -4132,56 +4169,65 @@ impl HostGpu for VkHost {
         &self,
         desc: &ComputePipelineDesc<'_>,
     ) -> GpuResult<ComputePipelineId> {
-        check_compute(desc)?;
-        let layout = self.signature_layout(desc.root_signature)?;
-        let words = spirv(&desc.shader)?;
-        let module = Module::scan(words)?;
-        module.check(
-            COMPUTE_MODEL,
-            desc.shader.entry_point,
-            &layout,
-            &self.subgroup_caps,
-        )?;
-        module.check_image_caps(
-            self.cube_arrays,
-            self.gather_extended,
-            self.min_lod,
-            self.context.features.shader_image_int64_atomics,
-        )?;
-        module.check_position_output_caps(
-            COMPUTE_MODEL,
-            desc.shader.entry_point,
-            &self.graphics_caps,
-        )?;
-        let subgroup_plan = match desc.subgroup_size {
-            Some(width) => {
-                let local_size = module.local_size(COMPUTE_MODEL, desc.shader.entry_point);
-                Some(check_compute_subgroup_size(
-                    width,
-                    local_size,
-                    module.subgroup_size_ops(),
-                    &self.subgroup_caps,
-                )?)
-            }
-            None => None,
-        };
-        let set = self.set_layout(module.texture_set)?;
-        let payload = create_compute(
-            &self.context.device,
-            self.pipeline_cache,
-            self.context.features.pipeline_stages(),
-            words,
-            desc.shader.entry_point,
-            4 * layout.push_dwords(),
-            set,
-            self.context.features.descriptor_buffer,
-            subgroup_plan,
-        )?;
-        Ok(self.roots_write().compute.insert(Pipeline {
-            payload,
-            signature: desc.root_signature,
-            layout,
-        }))
+        let wall_t0 = self.metrics.start_timer();
+        let result = (|| {
+            check_compute(desc)?;
+            let layout = self.signature_layout(desc.root_signature)?;
+            let words = spirv(&desc.shader)?;
+            let module =
+                self.module_cache
+                    .scan_with_metrics(MetricStage::Compute, words, &self.metrics)?;
+            module.check(
+                COMPUTE_MODEL,
+                desc.shader.entry_point,
+                &layout,
+                &self.subgroup_caps,
+            )?;
+            module.check_image_caps(
+                self.cube_arrays,
+                self.gather_extended,
+                self.min_lod,
+                self.context.features.shader_image_int64_atomics,
+            )?;
+            module.check_position_output_caps(
+                COMPUTE_MODEL,
+                desc.shader.entry_point,
+                &self.graphics_caps,
+            )?;
+            let subgroup_plan = match desc.subgroup_size {
+                Some(width) => {
+                    let local_size = module.local_size(COMPUTE_MODEL, desc.shader.entry_point);
+                    Some(check_compute_subgroup_size(
+                        width,
+                        local_size,
+                        module.subgroup_size_ops(),
+                        &self.subgroup_caps,
+                    )?)
+                }
+                None => None,
+            };
+            let set = self.set_layout(module.texture_set)?;
+            let payload = create_compute(
+                &self.context.device,
+                self.pipeline_cache,
+                self.context.features.pipeline_stages(),
+                words,
+                desc.shader.entry_point,
+                4 * layout.push_dwords(),
+                set,
+                self.context.features.descriptor_buffer,
+                subgroup_plan,
+                Some(&self.metrics),
+            )?;
+            Ok(self.roots_write().compute.insert(Pipeline {
+                payload,
+                signature: desc.root_signature,
+                layout,
+            }))
+        })();
+        let wall_ns = u64::try_from(wall_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.metrics.record_logical_compute(result.is_ok(), wall_ns);
+        result
     }
 
     fn destroy_compute_pipeline(&self, pipeline: ComputePipelineId) {
@@ -4210,62 +4256,77 @@ impl HostGpu for VkHost {
         &self,
         desc: &MeshPipelineDescEx<'_>,
     ) -> GpuResult<GraphicsPipelineId> {
-        // Section 7.3 rows 1 to 8, device-free and in order.
-        let (mesh_module, _, mesh_subgroup_plan) =
-            mesh::check_mesh_stage(desc, &self.context.features.mesh, &self.subgroup_caps)?;
-        let base = &desc.base;
-        // `MockHost`'s rows for a graphics pipeline's remaining description.
-        if base.fragment.code.is_empty() {
-            return Err(GpuError::InvalidArgument("empty shader"));
-        }
-        check_render_target_slots(base.render_targets, desc.render_target_slots, true)?;
-        let slots = effective_render_targets(base.render_targets, desc.render_target_slots);
-        check_pass_shape_slots(base.sample_count, &slots, base.depth_format)?;
-        check_stencil_format(base.depth_format, &base.depth)?;
-        check_depth_bounds_format(base.depth_format, &base.depth)?;
-        check_depth_bias(desc.depth_bias, self.graphics_caps.depth_bias_clamp)?;
-        check_graphics_subgroup_size_arg(desc.fragment_subgroup_size)?;
-        let layout = self.signature_layout(base.root_signature)?;
-        let (words, fragment) = (spirv(&base.mesh)?, spirv(&base.fragment)?);
-        mesh_module.check(
-            MESH_MODEL,
-            base.mesh.entry_point,
-            &layout,
-            &self.subgroup_caps,
-        )?;
-        mesh_module.check_image_caps(
-            self.cube_arrays,
-            self.gather_extended,
-            self.min_lod,
-            self.context.features.shader_image_int64_atomics,
-        )?;
-        mesh_module.check_position_output_caps(
-            MESH_MODEL,
-            base.mesh.entry_point,
-            &self.graphics_caps,
-        )?;
-        let fragment_module = Module::scan(fragment)?;
-        // Row 9: the fragment stage's own checks, those of a vertex pipeline.
-        let first = FirstStage::Mesh {
-            words,
-            entry_point: base.mesh.entry_point,
-            subgroup_size: mesh_subgroup_plan,
-        };
-        let as_gfx = mesh::as_graphics_ex(desc);
-        let payload = self.graphics_payload(
-            &as_gfx,
-            &layout,
-            first,
-            mesh_module.texture_set,
-            &fragment_module,
-            fragment,
-            desc.fragment_subgroup_size,
-        )?;
-        Ok(self.roots_write().graphics.insert(Pipeline {
-            payload,
-            signature: base.root_signature,
-            layout,
-        }))
+        let wall_t0 = self.metrics.start_timer();
+        let result = (|| {
+            // Section 7.3 rows 1 to 8, device-free and in order.
+            let (mesh_module, _, mesh_subgroup_plan) = mesh::check_mesh_stage_with_cache(
+                desc,
+                &self.context.features.mesh,
+                &self.subgroup_caps,
+                Some(&self.module_cache),
+                Some(&self.metrics),
+            )?;
+            let base = &desc.base;
+            // `MockHost`'s rows for a graphics pipeline's remaining description.
+            if base.fragment.code.is_empty() {
+                return Err(GpuError::InvalidArgument("empty shader"));
+            }
+            check_render_target_slots(base.render_targets, desc.render_target_slots, true)?;
+            let slots = effective_render_targets(base.render_targets, desc.render_target_slots);
+            check_pass_shape_slots(base.sample_count, &slots, base.depth_format)?;
+            check_stencil_format(base.depth_format, &base.depth)?;
+            check_depth_bounds_format(base.depth_format, &base.depth)?;
+            check_depth_bias(desc.depth_bias, self.graphics_caps.depth_bias_clamp)?;
+            check_graphics_subgroup_size_arg(desc.fragment_subgroup_size)?;
+            let layout = self.signature_layout(base.root_signature)?;
+            let (words, fragment) = (spirv(&base.mesh)?, spirv(&base.fragment)?);
+            mesh_module.check(
+                MESH_MODEL,
+                base.mesh.entry_point,
+                &layout,
+                &self.subgroup_caps,
+            )?;
+            mesh_module.check_image_caps(
+                self.cube_arrays,
+                self.gather_extended,
+                self.min_lod,
+                self.context.features.shader_image_int64_atomics,
+            )?;
+            mesh_module.check_position_output_caps(
+                MESH_MODEL,
+                base.mesh.entry_point,
+                &self.graphics_caps,
+            )?;
+            let fragment_module = self.module_cache.scan_with_metrics(
+                MetricStage::Fragment,
+                fragment,
+                &self.metrics,
+            )?;
+            // Row 9: the fragment stage's own checks, those of a vertex pipeline.
+            let first = FirstStage::Mesh {
+                words,
+                entry_point: base.mesh.entry_point,
+                subgroup_size: mesh_subgroup_plan,
+            };
+            let as_gfx = mesh::as_graphics_ex(desc);
+            let payload = self.graphics_payload(
+                &as_gfx,
+                &layout,
+                first,
+                mesh_module.texture_set,
+                &fragment_module,
+                fragment,
+                desc.fragment_subgroup_size,
+            )?;
+            Ok(self.roots_write().graphics.insert(Pipeline {
+                payload,
+                signature: base.root_signature,
+                layout,
+            }))
+        })();
+        let wall_ns = u64::try_from(wall_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.metrics.record_logical_mesh(result.is_ok(), wall_ns);
+        result
     }
 
     fn draw_mesh_tasks(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
@@ -5305,6 +5366,7 @@ impl HostGpu for VkHost {
                     device,
                     self.pipeline_cache,
                     self.context.features.descriptor_buffer,
+                    Some(&self.metrics),
                 ) {
                     Ok(pipe) => *clamp_guard = Some(pipe),
                     Err(error) => {
