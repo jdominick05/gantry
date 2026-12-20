@@ -39,7 +39,8 @@ pub(super) struct ReservedHeader {
     pub(super) atomic_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
     pub(super) atomic64_vars: [Option<u32>; ImageShape::COUNT],
     pub(super) atomic64_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
-    pub(super) legacy_mads: BTreeMap<(usize, usize), (u32, u32)>,
+    pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
+    pub(super) legacy_mul_product: Option<u32>,
     pub(super) ids: HeaderIds,
 }
 
@@ -573,21 +574,33 @@ pub(super) fn reserve_and_write_header(
         })
         .collect();
 
-    // The legacy multiply-add (`v_mad_f32`, `v_mac_f32`) is two arithmetic
-    // instructions - a rounded product and an add - and both are decorated
-    // `NoContraction` so a driver cannot fuse them back into one rounding.
+    // The legacy multiply-add (`v_mad_f32`, `v_mac_f32`, `v_mad_legacy_f32`)
+    // is two arithmetic instructions - a rounded product and an add - and both
+    // are decorated `NoContraction` so a driver cannot fuse them back into one
+    // rounding. When `v_mul_legacy_f32` or `v_mad_legacy_f32` is present, the
+    // shared `legacy_mul` helper owns a single `NoContraction` product id.
     // The ids are reserved here, before the annotation section, because that
     // section precedes the function body.
-    let mut legacy_mads: BTreeMap<(usize, usize), (u32, u32)> = BTreeMap::new();
+    let mut legacy_mul_product: Option<u32> = None;
+    let mut legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)> = BTreeMap::new();
     for (block_index, block) in program.blocks.iter().enumerate() {
         for (inst_index, inst) in block.insts.iter().enumerate() {
+            let name = inst.name();
+            if alu::uses_legacy_mul(name) && legacy_mul_product.is_none() {
+                legacy_mul_product = Some(writer.id());
+            }
             if !matches!(
-                inst.name(),
+                name,
                 "v_mad_f32" | "v_mad_legacy_f32" | "v_mac_f32" | "v_madmk_f32" | "v_madak_f32"
             ) {
                 continue;
             }
-            legacy_mads.insert((block_index, inst_index), (writer.id(), writer.id()));
+            let product = if name == "v_mad_legacy_f32" {
+                None
+            } else {
+                Some(writer.id())
+            };
+            legacy_mads.insert((block_index, inst_index), (product, writer.id()));
         }
     }
 
@@ -646,6 +659,7 @@ pub(super) fn reserve_and_write_header(
             sample_sampler_slots: &sample_sampler_slots,
             storage_slots: &storage_slots,
             legacy_mads: &legacy_mads,
+            legacy_mul_product,
             graphics: &setup.graphics,
             mesh: mesh.as_ref(),
         },
@@ -691,6 +705,7 @@ pub(super) fn reserve_and_write_header(
         atomic64_vars,
         atomic64_fns,
         legacy_mads,
+        legacy_mul_product,
         ids,
     }
 }
@@ -891,7 +906,8 @@ struct HeaderDeclarations<'a> {
     sample_texture_slots: &'a BTreeSet<u32>,
     sample_sampler_slots: &'a BTreeSet<u32>,
     storage_slots: &'a BTreeSet<u32>,
-    legacy_mads: &'a BTreeMap<(usize, usize), (u32, u32)>,
+    legacy_mads: &'a BTreeMap<(usize, usize), (Option<u32>, u32)>,
+    legacy_mul_product: Option<u32>,
     graphics: &'a GraphicsPlan,
     mesh: Option<&'a MeshEmit>,
 }
@@ -975,6 +991,7 @@ fn write_header(
         sample_sampler_slots,
         storage_slots,
         legacy_mads,
+        legacy_mul_product,
         graphics,
         mesh,
     } = declarations;
@@ -1407,10 +1424,16 @@ fn write_header(
     for &slot in sample_sampler_slots {
         writer.op(OP_DECORATE, &[slot, DECORATION_NON_UNIFORM]);
     }
-    // Every legacy multiply-add's product and sum, so the two-step rounding
-    // survives a driver's contraction pass.
-    for &(product, sum) in legacy_mads.values() {
+    // Shared legacy multiply helper's OpFMul, and every legacy multiply-add's
+    // product and sum, so the two-step rounding survives a driver's
+    // contraction pass.
+    if let Some(product) = legacy_mul_product {
         writer.op(OP_DECORATE, &[product, DECORATION_NO_CONTRACTION]);
+    }
+    for &(product, sum) in legacy_mads.values() {
+        if let Some(product) = product {
+            writer.op(OP_DECORATE, &[product, DECORATION_NO_CONTRACTION]);
+        }
         writer.op(OP_DECORATE, &[sum, DECORATION_NO_CONTRACTION]);
     }
 

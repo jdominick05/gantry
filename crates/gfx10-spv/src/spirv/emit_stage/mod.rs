@@ -376,6 +376,9 @@ pub(super) fn emit_stage_with_emit_options(
         heap_load_dword: decls.heap_load_dword_fn,
         guarded_load: decls.guarded_load_fn,
         guarded_store: decls.guarded_store_fn,
+        flush_denormal_fn: decls.flush_denormal_fn,
+        legacy_mul_fn: decls.legacy_mul_fn,
+        legacy_mul_product: decls.legacy_mul_product,
         images: decls.image_ids,
         uint_images: decls.uint_image_ids,
         sint_images: decls.sint_image_ids,
@@ -595,6 +598,13 @@ pub(super) struct StageEmit<'a> {
     /// whole-access check and a narrowed EXEC mask are one boolean.
     guarded_load: Option<u32>,
     guarded_store: Option<u32>,
+    /// Shared denormal flush (`f32 -> f32`) and legacy multiply (`f32, f32 -> f32`)
+    /// helpers, emitted only when the program uses them.
+    flush_denormal_fn: Option<u32>,
+    legacy_mul_fn: Option<u32>,
+    /// Pre-reserved `OpFMul` result id inside `legacy_mul_fn`, decorated
+    /// `NoContraction` in the header.
+    legacy_mul_product: Option<u32>,
     /// RFC 0005's fixed texture set (sampled images per `ImageShape`), when declared.
     images: [Option<ImageIds>; ImageShape::COUNT],
     /// Aliased `%uint` sampled images on binding 0 for integer/stencil loads and resinfo.
@@ -631,9 +641,10 @@ pub(super) struct StageEmit<'a> {
     ivec4_type: Option<u32>,
     v3float_type: Option<u32>,
     texel_type: Option<u32>,
-    /// Per legacy multiply-add (`v_mad_f32`, `v_mac_f32`): the ids of its
-    /// rounded product and sum, both decorated `NoContraction`.
-    legacy_mads: &'a BTreeMap<(usize, usize), (u32, u32)>,
+    /// Per legacy multiply-add (`v_mad_f32`, `v_mac_f32`, `v_mad_legacy_f32`):
+    /// the ids of its rounded product (`None` for `v_mad_legacy_f32`, which
+    /// reuses `legacy_mul_product`) and sum, decorated `NoContraction`.
+    legacy_mads: &'a BTreeMap<(usize, usize), (Option<u32>, u32)>,
     /// RFC 0007's Workgroup array, when the module declares it.
     lds: Option<LdsIds>,
     /// The guarded LDS load and store helpers.

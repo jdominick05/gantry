@@ -4,7 +4,6 @@ use super::root::{global_store, root_interp, s_mov_const, v_mov_const, v_mov_sgp
 use super::*;
 use crate::spirv::{HeapBinding, HeapKind};
 use std::collections::HashMap;
-use std::process::Command;
 
 const fn mimg_word0_op(opcode: u32, dim: u32, dmask: u32, unorm: bool) -> u32 {
     0xF000_0000 | (opcode << 18) | (dim << 3) | (dmask << 8) | if unorm { 1 << 12 } else { 0 }
@@ -23,33 +22,6 @@ fn mov_lit(w: &mut Vec<u32>, vreg: u32, lit: u32) {
 
 fn op_count(insts: &[(u32, &[u32])], opcode: u32) -> usize {
     insts.iter().filter(|(op, _)| *op == opcode).count()
-}
-
-fn validate_vulkan_spirv(label: &str, words: &[u32]) {
-    let Ok(output) = Command::new("spirv-val").arg("--version").output() else {
-        return;
-    };
-    if !output.status.success() {
-        return;
-    }
-    let tmp =
-        std::env::temp_dir().join(format!("gantry_dedup_{}_{}.spv", label, std::process::id()));
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    std::fs::write(&tmp, &bytes).expect("write temp spirv");
-    let res = Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.3"])
-        .arg(&tmp)
-        .output()
-        .expect("run spirv-val");
-    let _ = std::fs::remove_file(&tmp);
-    assert!(
-        res.status.success(),
-        "{label}: spirv-val failed:\n{}",
-        String::from_utf8_lossy(&res.stderr)
-    );
 }
 
 fn sample_2d_16_module() -> SpirvModule {

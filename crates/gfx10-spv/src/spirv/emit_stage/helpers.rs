@@ -21,6 +21,8 @@ pub(super) struct HelperTypes {
     pub(super) heap_load_dword_type: Option<u32>,
     pub(super) guarded_load_type: Option<u32>,
     pub(super) guarded_store_type: Option<u32>,
+    pub(super) flush_denormal_type: Option<u32>,
+    pub(super) legacy_mul_type: Option<u32>,
     pub(super) lds_load_type: Option<u32>,
     pub(super) lds_store_type: Option<u32>,
     pub(super) lds_subword_loads: [Option<(u32, u32)>; 4],
@@ -54,6 +56,8 @@ impl StageEmit<'_> {
             heap_load_dword_type,
             guarded_load_type,
             guarded_store_type,
+            flush_denormal_type,
+            legacy_mul_type,
             lds_load_type,
             lds_store_type,
             lds_subword_loads,
@@ -80,6 +84,9 @@ impl StageEmit<'_> {
             heap_load_dword: heap_load_dword_fn,
             guarded_load: guarded_load_fn,
             guarded_store: guarded_store_fn,
+            flush_denormal_fn,
+            legacy_mul_fn,
+            legacy_mul_product,
             u32_type,
             u64_type,
             f32_type,
@@ -221,6 +228,38 @@ impl StageEmit<'_> {
                 bool_type,
                 void,
                 value_pointer,
+            );
+        }
+        if let (Some(function), Some(ty)) = (flush_denormal_fn, flush_denormal_type) {
+            alu::flush_denormal_helper(
+                writer,
+                function,
+                ty,
+                f32_type,
+                u32_type,
+                bool_type,
+                self.glsl,
+                self.f32_constants[&MIN_NORMAL],
+                u32_constants[&SIGN_BIT],
+            );
+        }
+        if let (Some(function), Some(ty), Some(flush_fn), Some(product_id)) = (
+            legacy_mul_fn,
+            legacy_mul_type,
+            flush_denormal_fn,
+            legacy_mul_product,
+        ) {
+            alu::legacy_mul_helper(
+                writer,
+                function,
+                ty,
+                f32_type,
+                u32_type,
+                bool_type,
+                flush_fn,
+                product_id,
+                u32_constants[&ABS_MASK],
+                zero,
             );
         }
         if let (Some(lds), Some(function), Some(ty)) = (lds, lds_load, lds_load_type) {

@@ -5,7 +5,8 @@ pub(super) struct StageDecls {
     pub(super) slots: HashMap<Value, u32>,
     pub(super) mesh: Option<MeshEmit>,
     pub(super) const_offsets: BTreeMap<(usize, usize), [i32; 3]>,
-    pub(super) legacy_mads: BTreeMap<(usize, usize), (u32, u32)>,
+    pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
+    pub(super) legacy_mul_product: Option<u32>,
     pub(super) samplers: Option<u32>,
     pub(super) void: u32,
     pub(super) u32_type: u32,
@@ -84,6 +85,8 @@ pub(super) struct StageDecls {
     pub(super) heap_load_dword_fn: Option<u32>,
     pub(super) guarded_load_fn: Option<u32>,
     pub(super) guarded_store_fn: Option<u32>,
+    pub(super) flush_denormal_fn: Option<u32>,
+    pub(super) legacy_mul_fn: Option<u32>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
     pub(super) merge_undefs: Option<(u32, u32, u32)>,
     pub(super) labels: Vec<u32>,
@@ -176,6 +179,7 @@ pub(super) fn emit_declarations(
         atomic64_vars,
         atomic64_fns,
         legacy_mads,
+        legacy_mul_product,
         ids,
     } = header;
     let HeaderIds {
@@ -1182,9 +1186,13 @@ pub(super) fn emit_declarations(
     let mut scratch_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut scratch_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
     let (mut scr_sub_load_ty, mut scr_sub_store_ty) = (None, None);
+    let mut need_flush_denormal = false;
+    let mut need_legacy_mul = false;
     for block in &program.blocks {
         for inst in &block.insts {
             let name = inst.name();
+            need_legacy_mul |= alu::uses_legacy_mul(name);
+            need_flush_denormal |= alu::uses_flush_denormal(name);
             buffer_load |= buffer_load_dwords(name) != 0;
             heap_load_dword |=
                 has_heap_root && crate::spirv::pc_rel::smem_load_dwords(name).is_some();
@@ -1414,6 +1422,18 @@ pub(super) fn emit_declarations(
         None
     };
     let buffer_load_fn = buffer_load.then(|| writer.id());
+    let flush_denormal_type = need_flush_denormal.then(|| {
+        let id = writer.id();
+        writer.op(OP_TYPE_FUNCTION, &[id, f32_type, f32_type]);
+        id
+    });
+    let flush_denormal_fn = need_flush_denormal.then(|| writer.id());
+    let legacy_mul_type = need_legacy_mul.then(|| {
+        let id = writer.id();
+        writer.op(OP_TYPE_FUNCTION, &[id, f32_type, f32_type, f32_type]);
+        id
+    });
+    let legacy_mul_fn = need_legacy_mul.then(|| writer.id());
     let mubuf_byte_off_type = mubuf_byte_off.then(|| {
         let id = writer.id();
         writer.op(
@@ -1741,6 +1761,7 @@ pub(super) fn emit_declarations(
         mesh,
         const_offsets,
         legacy_mads,
+        legacy_mul_product,
         samplers,
         void,
         u32_type,
@@ -1819,6 +1840,8 @@ pub(super) fn emit_declarations(
         heap_load_dword_fn,
         guarded_load_fn,
         guarded_store_fn,
+        flush_denormal_fn,
+        legacy_mul_fn,
         ladder_undefs,
         merge_undefs,
         labels,
@@ -1832,6 +1855,8 @@ pub(super) fn emit_declarations(
             heap_load_dword_type,
             guarded_load_type,
             guarded_store_type,
+            flush_denormal_type,
+            legacy_mul_type,
             lds_load_type,
             lds_store_type,
             lds_subword_loads,

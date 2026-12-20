@@ -1075,12 +1075,25 @@ fn legacy_multiply_flushes_denormals() {
     constant_id(&insts, f32_type, MIN_NORMAL);
     constant_id(&insts, u32_type, SIGN_BIT);
     assert_eq!(
+        insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
+        3,
+        "main + flush_denormal + legacy_mul"
+    );
+    assert_eq!(
+        insts
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION_CALL)
+            .count(),
+        4,
+        "1 legacy_mul call + 3 flush_denormal calls inside legacy_mul"
+    );
+    assert_eq!(
         insts
             .iter()
             .filter(|(op, operands)| *op == OP_EXT_INST && operands[3] == 4)
             .count(),
-        3,
-        "both operands and the result"
+        1,
+        "single outlined flush_denormal FAbs"
     );
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FMUL).count(),
@@ -1088,9 +1101,14 @@ fn legacy_multiply_flushes_denormals() {
         "one multiply"
     );
     assert_eq!(
+        no_contraction_ids(&insts).len(),
+        1,
+        "NoContraction on legacy_mul's OpFMul"
+    );
+    assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_SELECT).count(),
-        4,
-        "one flush select per operand, one for the result, and one for 0.0 * anything = +0.0"
+        2,
+        "one select in flush_denormal and one in legacy_mul for 0.0 * anything = +0.0"
     );
 
     let plain = build(
@@ -1156,12 +1174,25 @@ fn mad_is_unfused_and_flushes_denormals() {
         "no GLSL Fma"
     );
     assert_eq!(
+        insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
+        2,
+        "main + flush_denormal"
+    );
+    assert_eq!(
+        insts
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION_CALL)
+            .count(),
+        5,
+        "three operands, the product and the sum"
+    );
+    assert_eq!(
         insts
             .iter()
             .filter(|(op, operands)| *op == OP_EXT_INST && operands[3] == 4)
             .count(),
-        5,
-        "three operands, the product and the sum"
+        1,
+        "single outlined flush_denormal FAbs"
     );
 
     // The fused control shares the operands but stays one GLSL Fma.
@@ -1482,9 +1513,19 @@ fn the_fidelity_demo_program_emits() {
             .count()
     };
     assert_eq!(count(OP_STORE), 29, "one store per case");
-    assert_eq!(no_contraction_ids(&insts).len(), 14, "two per mac and mad");
+    assert_eq!(
+        no_contraction_ids(&insts).len(),
+        15,
+        "two per mac and mad, plus one for the shared legacy_mul OpFMul"
+    );
     assert_eq!(glsl(50), 0, "no fused multiply-add");
-    assert_eq!(glsl(4), 47, "three flushes per mul, five per mac/mad");
+    assert_eq!(count(OP_FUNCTION), 3, "main + flush_denormal + legacy_mul");
+    assert_eq!(
+        count(OP_FUNCTION_CALL),
+        42,
+        "4 legacy_mul calls, 3 flush_denormal calls inside legacy_mul, and 5 per mac/mad"
+    );
+    assert_eq!(glsl(4), 1, "single outlined flush_denormal FAbs");
     assert_eq!((glsl(10), glsl(8)), (18, 18), "Fract and Floor per sin/cos");
     assert_eq!((glsl(13), glsl(14)), (18, 18), "Sin and Cos per op");
     dump_module("fidelity_demo", &module.words);

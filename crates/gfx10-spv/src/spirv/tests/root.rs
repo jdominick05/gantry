@@ -305,6 +305,10 @@ pub(super) mod root_interp {
             match *op {
                 1 => _ = regs.insert(a[1], default_val(&types[&a[0]], types)),
                 12 => match a[3] {
+                    4 => {
+                        let v = regs[&a[4]].u32() & 0x7FFF_FFFF;
+                        regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                    }
                     38 => {
                         let v = regs[&a[4]].u32().min(regs[&a[5]].u32());
                         regs.insert(a[1], Val::Bits(u64::from(v), 32));
@@ -614,6 +618,10 @@ pub(super) mod root_interp {
                         Val::Bits(v, 32) => (v as u32) <= regs[&a[3]].u32(),
                         _ => panic!(),
                     };
+                    regs.insert(a[1], Val::Bool(r));
+                }
+                184 => {
+                    let r = regs[&a[2]].f32() < regs[&a[3]].f32();
                     regs.insert(a[1], Val::Bool(r));
                 }
                 194 => {

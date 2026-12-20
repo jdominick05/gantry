@@ -3,6 +3,135 @@
 //! rules (denormal flush and revolution reduction).
 use super::*;
 
+pub(super) fn uses_legacy_mul(name: &str) -> bool {
+    matches!(name, "v_mul_legacy_f32" | "v_mad_legacy_f32")
+}
+
+pub(super) fn uses_flush_denormal(name: &str) -> bool {
+    uses_legacy_mul(name)
+        || matches!(
+            name,
+            "v_mad_f32"
+                | "v_madmk_f32"
+                | "v_madak_f32"
+                | "v_mac_f32"
+                | "v_rcp_f32"
+                | "v_rcp_iflag_f32"
+        )
+}
+
+/// Shared module-level helper: `f32 flush_denormal(f32 x)`.
+///
+/// `abs(x) < 2^-126` is true for a denormal and for either zero, and false
+/// for a normal, an infinity and a NaN. A zero maps to itself once the sign
+/// is rebuilt from the bit pattern, so the test needs no case for it.
+/// Comparing the absolute value is safe whether the device keeps denormals
+/// or flushes them: in both cases the test is true for them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn flush_denormal_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    f32_type: u32,
+    u32_type: u32,
+    bool_type: u32,
+    glsl: u32,
+    min_normal: u32,
+    sign_bit: u32,
+) {
+    writer.op(OP_FUNCTION, &[f32_type, function, 0, function_type]);
+    let x = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[f32_type, x]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    // GLSL FAbs=4.
+    let abs = writer.id();
+    writer.op(OP_EXT_INST, &[f32_type, abs, glsl, 4, x]);
+    let denormal = writer.id();
+    writer.op(OP_F_ORD_LESS_THAN, &[bool_type, denormal, abs, min_normal]);
+    let bits = writer.id();
+    writer.op(OP_BITCAST, &[u32_type, bits, x]);
+    let sign = writer.id();
+    writer.op(OP_BITWISE_AND, &[u32_type, sign, bits, sign_bit]);
+    let flushed = writer.id();
+    writer.op(OP_SELECT, &[u32_type, flushed, denormal, sign, bits]);
+    let result = writer.id();
+    writer.op(OP_BITCAST, &[f32_type, result, flushed]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// Shared module-level helper: `f32 legacy_mul(f32 left, f32 right)`.
+///
+/// Flushes both operands to signed zero, multiplies into `product_id`
+/// (decorated `NoContraction` in the header so a driver cannot fuse or
+/// re-associate across it), flushes a denormal product, and replaces
+/// `0.0 * anything` (including `±inf` and `NaN`) with `+0.0`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn legacy_mul_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    f32_type: u32,
+    u32_type: u32,
+    bool_type: u32,
+    flush_denormal_fn: u32,
+    product_id: u32,
+    abs_mask: u32,
+    zero: u32,
+) {
+    writer.op(OP_FUNCTION, &[f32_type, function, 0, function_type]);
+    let left_in = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[f32_type, left_in]);
+    let right_in = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[f32_type, right_in]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let left = writer.id();
+    writer.op(
+        OP_FUNCTION_CALL,
+        &[f32_type, left, flush_denormal_fn, left_in],
+    );
+    let right = writer.id();
+    writer.op(
+        OP_FUNCTION_CALL,
+        &[f32_type, right, flush_denormal_fn, right_in],
+    );
+    writer.op(OP_FMUL, &[f32_type, product_id, left, right]);
+    let flushed = writer.id();
+    writer.op(
+        OP_FUNCTION_CALL,
+        &[f32_type, flushed, flush_denormal_fn, product_id],
+    );
+    let left_bits = writer.id();
+    writer.op(OP_BITCAST, &[u32_type, left_bits, left]);
+    let left_abs = writer.id();
+    writer.op(OP_BITWISE_AND, &[u32_type, left_abs, left_bits, abs_mask]);
+    let left_zero = writer.id();
+    writer.op(OP_I_EQUAL, &[bool_type, left_zero, left_abs, zero]);
+    let right_bits = writer.id();
+    writer.op(OP_BITCAST, &[u32_type, right_bits, right]);
+    let right_abs = writer.id();
+    writer.op(OP_BITWISE_AND, &[u32_type, right_abs, right_bits, abs_mask]);
+    let right_zero = writer.id();
+    writer.op(OP_I_EQUAL, &[bool_type, right_zero, right_abs, zero]);
+    let any_zero = writer.id();
+    writer.op(OP_LOGICAL_OR, &[bool_type, any_zero, left_zero, right_zero]);
+    let flushed_bits = writer.id();
+    writer.op(OP_BITCAST, &[u32_type, flushed_bits, flushed]);
+    let res_bits = writer.id();
+    writer.op(
+        OP_SELECT,
+        &[u32_type, res_bits, any_zero, zero, flushed_bits],
+    );
+    let out = writer.id();
+    writer.op(OP_BITCAST, &[f32_type, out, res_bits]);
+    writer.op(OP_RETURN_VALUE, &[out]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
 impl StageEmit<'_> {
     /// `v_med3_f32`: GFX10.3/RDNA2 median of three `f32` values.
     ///
@@ -130,84 +259,30 @@ impl StageEmit<'_> {
         target: u32,
         offset: usize,
     ) -> Result<(), ShaderError> {
-        let min_normal = self.constant(Ty::F32, MIN_NORMAL, offset)?;
-        let sign_bit = self.constant(Ty::U32, SIGN_BIT, offset)?;
-        // GLSL FAbs=4.
-        let abs = writer.id();
-        writer.op(OP_EXT_INST, &[self.f32_type, abs, self.glsl, 4, id]);
-        let denormal = writer.id();
-        writer.op(
-            OP_F_ORD_LESS_THAN,
-            &[self.bool_type, denormal, abs, min_normal],
-        );
-        let bits = writer.id();
-        writer.op(OP_BITCAST, &[self.u32_type, bits, id]);
-        let sign = writer.id();
-        writer.op(OP_BITWISE_AND, &[self.u32_type, sign, bits, sign_bit]);
-        let flushed = writer.id();
-        writer.op(OP_SELECT, &[self.u32_type, flushed, denormal, sign, bits]);
-        writer.op(OP_BITCAST, &[self.f32_type, target, flushed]);
+        let helper = self.flush_denormal_fn.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "flush denormal helper",
+        })?;
+        writer.op(OP_FUNCTION_CALL, &[self.f32_type, target, helper, id]);
         Ok(())
     }
 
     /// Legacy f32 multiply (`v_mul_legacy_f32`, and the product of
-    /// `v_mad_legacy_f32`): flush both operands to signed zero, multiply
-    /// (writing to `product_id` when supplied so the caller can decorate it
-    /// `NoContraction`), flush a denormal product, and replace `0.0 * anything`
-    /// (including `±inf` and `NaN`) with `+0.0`.
+    /// `v_mad_legacy_f32`): calls the shared `legacy_mul` helper.
     fn emit_legacy_mul(
         &self,
         writer: &mut Writer,
         left: u32,
         right: u32,
-        product_id: Option<u32>,
         target: Option<u32>,
         offset: usize,
     ) -> Result<u32, ShaderError> {
-        let left = self.flush_denormal(writer, left, offset)?;
-        let right = self.flush_denormal(writer, right, offset)?;
-        let product = product_id.unwrap_or_else(|| writer.id());
-        writer.op(OP_FMUL, &[self.f32_type, product, left, right]);
-        let flushed = self.flush_denormal(writer, product, offset)?;
-        let abs_mask = self.constant(Ty::U32, ABS_MASK, offset)?;
-        let left_bits = writer.id();
-        writer.op(OP_BITCAST, &[self.u32_type, left_bits, left]);
-        let left_abs = writer.id();
-        writer.op(
-            OP_BITWISE_AND,
-            &[self.u32_type, left_abs, left_bits, abs_mask],
-        );
-        let left_zero = writer.id();
-        writer.op(
-            OP_I_EQUAL,
-            &[self.bool_type, left_zero, left_abs, self.zero],
-        );
-        let right_bits = writer.id();
-        writer.op(OP_BITCAST, &[self.u32_type, right_bits, right]);
-        let right_abs = writer.id();
-        writer.op(
-            OP_BITWISE_AND,
-            &[self.u32_type, right_abs, right_bits, abs_mask],
-        );
-        let right_zero = writer.id();
-        writer.op(
-            OP_I_EQUAL,
-            &[self.bool_type, right_zero, right_abs, self.zero],
-        );
-        let any_zero = writer.id();
-        writer.op(
-            OP_LOGICAL_OR,
-            &[self.bool_type, any_zero, left_zero, right_zero],
-        );
-        let flushed_bits = writer.id();
-        writer.op(OP_BITCAST, &[self.u32_type, flushed_bits, flushed]);
-        let res_bits = writer.id();
-        writer.op(
-            OP_SELECT,
-            &[self.u32_type, res_bits, any_zero, self.zero, flushed_bits],
-        );
+        let helper = self.legacy_mul_fn.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "legacy mul helper",
+        })?;
         let out = target.unwrap_or_else(|| writer.id());
-        writer.op(OP_BITCAST, &[self.f32_type, out, res_bits]);
+        writer.op(OP_FUNCTION_CALL, &[self.f32_type, out, helper, left, right]);
         Ok(out)
     }
 
@@ -2316,7 +2391,7 @@ impl StageEmit<'_> {
         let Some(&(_, result)) = inst.writes.first() else {
             return Err(ShaderError::Unsupported { offset, what: name });
         };
-        let Some(&(product, sum)) = self.legacy_mads.get(&site) else {
+        let Some(&(Some(product), sum)) = self.legacy_mads.get(&site) else {
             return Err(ShaderError::Unsupported {
                 offset,
                 what: "legacy mad ids",
@@ -3495,23 +3570,23 @@ impl StageEmit<'_> {
                 self.flush_denormal_to(writer, quotient, op_target, offset)?;
             }
             AluOp::LegacyMul => {
-                self.emit_legacy_mul(writer, args[0], args[1], None, Some(op_target), offset)?;
+                self.emit_legacy_mul(writer, args[0], args[1], Some(op_target), offset)?;
             }
             AluOp::LegacyMad => {
-                let Some(&(product, sum)) = self.legacy_mads.get(&site) else {
+                let Some(&(_, sum)) = self.legacy_mads.get(&site) else {
                     return Err(ShaderError::Unsupported {
                         offset,
                         what: "legacy mad ids",
                     });
                 };
                 let legacy_product =
-                    self.emit_legacy_mul(writer, args[0], args[1], Some(product), None, offset)?;
+                    self.emit_legacy_mul(writer, args[0], args[1], None, offset)?;
                 let addend = self.flush_denormal(writer, args[2], offset)?;
                 writer.op(OP_FADD, &[self.f32_type, sum, legacy_product, addend]);
                 self.flush_denormal_to(writer, sum, op_target, offset)?;
             }
             AluOp::UnfusedMad => {
-                let Some(&(product, sum)) = self.legacy_mads.get(&site) else {
+                let Some(&(Some(product), sum)) = self.legacy_mads.get(&site) else {
                     return Err(ShaderError::Unsupported {
                         offset,
                         what: "legacy mad ids",
