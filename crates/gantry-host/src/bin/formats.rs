@@ -706,6 +706,7 @@ fn check(host: &VkHost, physical: &Physical) -> Result<String> {
     let cleared = clears(&run)?;
     let groups = copy_groups(&run)?;
     let block_copies = block_copy_groups(&run)?;
+    let depth_color = depth_color_copies(&run)?;
     let usages = usage_matrix(&run, physical)?;
     let refusals = refusals(&run, &rule)?;
     let native = a8_native(&run, physical, &rule)?;
@@ -713,7 +714,7 @@ fn check(host: &VkHost, physical: &Physical) -> Result<String> {
 
     gpu.destroy_fence(run.fence);
     Ok(format!(
-        "formats: {rule_line} | round trips 13x7 pitch 256 byte-exact: {} | image_load {reads} | draws {drawn} | clears {cleared} | copy groups {groups} | block copies {block_copies} | usages {usages} | refused by name: {refusals} ({loaded} texels read) | native A8: {native} | sweep: {sweep}",
+        "formats: {rule_line} | round trips 13x7 pitch 256 byte-exact: {} | image_load {reads} | draws {drawn} | clears {cleared} | copy groups {groups} | block copies {block_copies} | depth-color copies {depth_color} | usages {usages} | refused by name: {refusals} ({loaded} texels read) | native A8: {native} | sweep: {sweep}",
         trips.join(", "),
     ))
 }
@@ -2390,6 +2391,519 @@ fn copy_groups(run: &Run<'_>) -> Result<String> {
     }
     Ok(format!(
         "R8Unorm<->R8Uint, R16Float<->R16Uint and R16G16Float<->R16G16Unorm byte-exact both ways ({bytes} B), R32G32Float<->R16G16Float and the casts refused"
+    ))
+}
+
+/// Internal raw bit-preserving `copy_texture` round trips between
+/// single-aspect depth formats and equal-width colour formats (`D16Unorm` <->
+/// `R16Unorm`/`R16Uint`/`R16Float`, `D32Float` <->
+/// `R32Float`/`R32Uint`/`R32Sint`), both single-layer and 6-layer 2D arrays
+/// (odd `5x3` extent), plus `R16Unorm`/`R16Uint` `STORAGE_IMAGE`
+/// (`unordered_access`) alongside `copy_texture` and explicit refusals.
+fn depth_color_copies(run: &Run<'_>) -> Result<String> {
+    let gpu = run.gpu();
+    let depth_usage = TextureUsage {
+        depth_stencil: true,
+        copy_source: true,
+        copy_dest: true,
+        ..TextureUsage::NONE
+    };
+    let color_usage = TextureUsage {
+        sampled: true,
+        copy_source: true,
+        copy_dest: true,
+        ..TextureUsage::NONE
+    };
+    let color_uav_usage = TextureUsage {
+        unordered_access: true,
+        ..color_usage
+    };
+
+    const W: u32 = 5;
+    const H: u32 = 3;
+    const LAYERS: u32 = 6;
+    const BUF_BYTES: u64 = (H as u64) * (PITCH as u64);
+
+    let upload = buffer(gpu, BUF_BYTES, COPY_SOURCE, MemoryClass::Upload)?;
+    let readback = buffer(gpu, BUF_BYTES, BufferUsage::STAGING, MemoryClass::Readback)?;
+
+    let single_sub = |tex, aspect, layer| TextureSubresource {
+        texture: tex,
+        subresource: SubresourceRange {
+            aspect,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: layer,
+            layer_count: 1,
+        },
+        offset: Offset3::ZERO,
+    };
+    let range_of = |aspect, base_layer, layer_count| SubresourceRange {
+        aspect,
+        base_mip: 0,
+        mip_count: 1,
+        base_layer,
+        layer_count,
+    };
+    let extent = Extent3::texture_2d(W, H);
+
+    let pack = |raw: &[u8], bpp: usize| -> Vec<u8> {
+        let row_bytes = (W as usize) * bpp;
+        let mut buf = vec![0xA5u8; BUF_BYTES as usize];
+        for r in 0..(H as usize) {
+            buf[r * PITCH as usize..][..row_bytes]
+                .copy_from_slice(&raw[r * row_bytes..(r + 1) * row_bytes]);
+        }
+        buf
+    };
+    let check_rows = |label: &str, got: &[u8], want: &[u8], bpp: usize| -> Result<()> {
+        let row_bytes = (W as usize) * bpp;
+        for r in 0..(H as usize) {
+            let at = r * PITCH as usize;
+            let expected = &want[r * row_bytes..(r + 1) * row_bytes];
+            if let Some(byte) = first_difference(&got[at..at + row_bytes], expected) {
+                return Err(anyhow!(
+                    "{label} row {r} byte {byte}: got {:#04x}, expected {:#04x}",
+                    got[at + byte],
+                    expected[byte]
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    let pairs = [
+        (Format::D16Unorm, Format::R16Unorm, 2usize, true),
+        (Format::D16Unorm, Format::R16Uint, 2usize, true),
+        (Format::D16Unorm, Format::R16Float, 2usize, false),
+        (Format::D32Float, Format::R32Float, 4usize, false),
+        (Format::D32Float, Format::R32Uint, 4usize, false),
+        (Format::D32Float, Format::R32Sint, 4usize, false),
+    ];
+
+    let mut uav_checked = Vec::new();
+    let mut uav_skipped = Vec::new();
+
+    for (depth_fmt, color_fmt, bpp, try_uav) in pairs {
+        let c_usage = if try_uav {
+            match gpu.create_texture(
+                &TextureDesc::texture_2d(W, H, color_fmt, color_uav_usage).with_layers(1),
+            ) {
+                Ok(probe) => {
+                    gpu.destroy_texture(probe);
+                    uav_checked.push(format!("{color_fmt:?}"));
+                    color_uav_usage
+                }
+                Err(GpuError::Unsupported(reason)) => {
+                    uav_skipped.push(format!("{color_fmt:?} ({reason})"));
+                    color_usage
+                }
+                Err(err) => return Err(anyhow!("{color_fmt:?} UAV probe: {err:?}")),
+            }
+        } else {
+            color_usage
+        };
+
+        for layers in [1u32, LAYERS] {
+            let depth_tex = match gpu.create_texture(
+                &TextureDesc::texture_2d(W, H, depth_fmt, depth_usage).with_layers(layers),
+            ) {
+                Ok(tex) => tex,
+                Err(GpuError::Unsupported(reason)) => {
+                    gpu.destroy_buffer(readback);
+                    gpu.destroy_buffer(upload);
+                    return Ok(format!(
+                        "SKIPPED: {depth_fmt:?} lacks transfer usage ({reason})"
+                    ));
+                }
+                Err(err) => return Err(anyhow!("{depth_fmt:?} create: {err:?}")),
+            };
+            let color_in = gpu.create_texture(
+                &TextureDesc::texture_2d(W, H, color_fmt, c_usage).with_layers(layers),
+            )?;
+            let color_out = gpu.create_texture(
+                &TextureDesc::texture_2d(W, H, color_fmt, c_usage).with_layers(layers),
+            )?;
+
+            let layer_bytes = (W as usize) * (H as usize) * bpp;
+            let mut seed =
+                0xD16C_0001u32 ^ (depth_fmt as u32 * 31) ^ (color_fmt as u32 * 7) ^ layers;
+            let mut layer_data: Vec<Vec<u8>> = Vec::with_capacity(layers as usize);
+            for _ in 0..layers {
+                let mut raw = Vec::with_capacity(layer_bytes);
+                while raw.len() < layer_bytes {
+                    let word = xorshift32(&mut seed).to_le_bytes();
+                    let take = word.len().min(layer_bytes - raw.len());
+                    raw.extend_from_slice(&word[..take]);
+                }
+                layer_data.push(raw);
+            }
+
+            // Upload each layer into color_in.
+            for (l, raw) in layer_data.iter().enumerate() {
+                let l = l as u32;
+                fill(gpu, upload, &pack(raw, bpp))?;
+                run.exec(CommandListKind::Graphics, |gpu, list| {
+                    use ResourceState::{Common, CopyDest};
+                    gpu.barriers(
+                        list,
+                        &[Barrier::texture(
+                            color_in,
+                            range_of(TextureAspect::Color, l, 1),
+                            Common,
+                            CopyDest,
+                        )],
+                    )?;
+                    gpu.copy_buffer_to_texture(
+                        list,
+                        &BufferTextureCopy {
+                            buffer: upload,
+                            buffer_offset: 0,
+                            row_pitch: PITCH,
+                            slice_pitch: 0,
+                            texture: single_sub(color_in, TextureAspect::Color, l),
+                            extent,
+                        },
+                    )?;
+                    gpu.barriers(
+                        list,
+                        &[Barrier::texture(
+                            color_in,
+                            range_of(TextureAspect::Color, l, 1),
+                            CopyDest,
+                            Common,
+                        )],
+                    )?;
+                    Ok(())
+                })?;
+            }
+
+            // All layers at once: color_in -> depth_tex -> color_out.
+            let all_color = range_of(TextureAspect::Color, 0, layers);
+            let all_depth = range_of(TextureAspect::Depth, 0, layers);
+            run.exec(CommandListKind::Graphics, |gpu, list| {
+                use ResourceState::{Common, CopyDest, CopySource};
+                gpu.barriers(
+                    list,
+                    &[
+                        Barrier::texture(color_in, all_color, Common, CopySource),
+                        Barrier::texture(depth_tex, all_depth, Common, CopyDest),
+                        Barrier::texture(color_out, all_color, Common, CopyDest),
+                    ],
+                )?;
+                gpu.copy_texture(
+                    list,
+                    &TextureCopy {
+                        src: TextureSubresource {
+                            texture: color_in,
+                            subresource: all_color,
+                            offset: Offset3::ZERO,
+                        },
+                        dst: TextureSubresource {
+                            texture: depth_tex,
+                            subresource: all_depth,
+                            offset: Offset3::ZERO,
+                        },
+                        extent,
+                    },
+                )?;
+                gpu.barriers(
+                    list,
+                    &[Barrier::texture(depth_tex, all_depth, CopyDest, CopySource)],
+                )?;
+                gpu.copy_texture(
+                    list,
+                    &TextureCopy {
+                        src: TextureSubresource {
+                            texture: depth_tex,
+                            subresource: all_depth,
+                            offset: Offset3::ZERO,
+                        },
+                        dst: TextureSubresource {
+                            texture: color_out,
+                            subresource: all_color,
+                            offset: Offset3::ZERO,
+                        },
+                        extent,
+                    },
+                )?;
+                gpu.barriers(
+                    list,
+                    &[
+                        Barrier::texture(color_in, all_color, CopySource, Common),
+                        Barrier::texture(depth_tex, all_depth, CopySource, Common),
+                        Barrier::texture(color_out, all_color, CopyDest, Common),
+                    ],
+                )?;
+                Ok(())
+            })?;
+
+            // Read back every layer from both depth_tex and color_out.
+            for (l, want) in layer_data.iter().enumerate() {
+                let l = l as u32;
+                for (tex, aspect, side) in [
+                    (depth_tex, TextureAspect::Depth, "depth"),
+                    (color_out, TextureAspect::Color, "color"),
+                ] {
+                    fill(gpu, readback, &vec![0xCDu8; BUF_BYTES as usize])?;
+                    run.exec(CommandListKind::Graphics, |gpu, list| {
+                        use ResourceState::{Common, CopyDest, CopySource};
+                        let one = range_of(aspect, l, 1);
+                        gpu.barriers(
+                            list,
+                            &[
+                                Barrier::texture(tex, one, Common, CopySource),
+                                Barrier::buffer(readback, Common, CopyDest),
+                            ],
+                        )?;
+                        gpu.copy_texture_to_buffer(
+                            list,
+                            &BufferTextureCopy {
+                                buffer: readback,
+                                buffer_offset: 0,
+                                row_pitch: PITCH,
+                                slice_pitch: 0,
+                                texture: single_sub(tex, aspect, l),
+                                extent,
+                            },
+                        )?;
+                        gpu.barriers(
+                            list,
+                            &[
+                                Barrier::texture(tex, one, CopySource, Common),
+                                Barrier::buffer(readback, CopyDest, Common),
+                            ],
+                        )?;
+                        Ok(())
+                    })?;
+                    let got = read(gpu, readback, BUF_BYTES)?;
+                    check_rows(
+                        &format!("{color_fmt:?}<->{depth_fmt:?} ({layers}L) layer {l} {side}"),
+                        &got,
+                        want,
+                        bpp,
+                    )?;
+                }
+            }
+
+            // Also verify direct depth->color upload path with a sub-range slice copy.
+            if layers == LAYERS {
+                let sub_c = range_of(TextureAspect::Color, 1, 2);
+                let sub_d = range_of(TextureAspect::Depth, 3, 2);
+                run.exec(CommandListKind::Graphics, |gpu, list| {
+                    use ResourceState::{Common, CopyDest, CopySource};
+                    gpu.barriers(
+                        list,
+                        &[
+                            Barrier::texture(depth_tex, sub_d, Common, CopySource),
+                            Barrier::texture(color_out, sub_c, Common, CopyDest),
+                        ],
+                    )?;
+                    gpu.copy_texture(
+                        list,
+                        &TextureCopy {
+                            src: TextureSubresource {
+                                texture: depth_tex,
+                                subresource: sub_d,
+                                offset: Offset3::ZERO,
+                            },
+                            dst: TextureSubresource {
+                                texture: color_out,
+                                subresource: sub_c,
+                                offset: Offset3::ZERO,
+                            },
+                            extent,
+                        },
+                    )?;
+                    gpu.barriers(
+                        list,
+                        &[
+                            Barrier::texture(depth_tex, sub_d, CopySource, Common),
+                            Barrier::texture(color_out, sub_c, CopyDest, Common),
+                        ],
+                    )?;
+                    Ok(())
+                })?;
+                for offset_l in 0..2u32 {
+                    let dst_l = 1 + offset_l;
+                    let src_l = (3 + offset_l) as usize;
+                    fill(gpu, readback, &vec![0xEFu8; BUF_BYTES as usize])?;
+                    run.exec(CommandListKind::Graphics, |gpu, list| {
+                        use ResourceState::{Common, CopyDest, CopySource};
+                        let one = range_of(TextureAspect::Color, dst_l, 1);
+                        gpu.barriers(
+                            list,
+                            &[
+                                Barrier::texture(color_out, one, Common, CopySource),
+                                Barrier::buffer(readback, Common, CopyDest),
+                            ],
+                        )?;
+                        gpu.copy_texture_to_buffer(
+                            list,
+                            &BufferTextureCopy {
+                                buffer: readback,
+                                buffer_offset: 0,
+                                row_pitch: PITCH,
+                                slice_pitch: 0,
+                                texture: single_sub(color_out, TextureAspect::Color, dst_l),
+                                extent,
+                            },
+                        )?;
+                        gpu.barriers(
+                            list,
+                            &[
+                                Barrier::texture(color_out, one, CopySource, Common),
+                                Barrier::buffer(readback, CopyDest, Common),
+                            ],
+                        )?;
+                        Ok(())
+                    })?;
+                    let got = read(gpu, readback, BUF_BYTES)?;
+                    check_rows(
+                        &format!("{depth_fmt:?}->{color_fmt:?} slice 3..5 -> 1..3 +{offset_l}"),
+                        &got,
+                        &layer_data[src_l],
+                        bpp,
+                    )?;
+                }
+            }
+
+            gpu.destroy_texture(color_out);
+            gpu.destroy_texture(color_in);
+            gpu.destroy_texture(depth_tex);
+        }
+    }
+
+    // Explicit refusals on VkHost::copy_texture.
+    let d16 = gpu.create_texture(&TextureDesc::texture_2d(
+        4,
+        4,
+        Format::D16Unorm,
+        depth_usage,
+    ))?;
+    let r32 = gpu.create_texture(&TextureDesc::texture_2d(4, 4, Format::R32Uint, color_usage))?;
+    let d32s8 = gpu.create_texture(&TextureDesc::texture_2d(
+        4,
+        4,
+        Format::D32FloatS8Uint,
+        depth_usage,
+    ))?;
+    let r32f = gpu.create_texture(&TextureDesc::texture_2d(
+        4,
+        4,
+        Format::R32Float,
+        color_usage,
+    ))?;
+    let d24s8 = match gpu.create_texture(&TextureDesc::texture_2d(
+        4,
+        4,
+        Format::D24UnormS8Uint,
+        depth_usage,
+    )) {
+        Ok(tex) => Some(tex),
+        Err(GpuError::Unsupported(_)) => None,
+        Err(err) => return Err(anyhow!("D24UnormS8Uint create: {err:?}")),
+    };
+    run.exec(CommandListKind::Graphics, |gpu, list| {
+        let ext4 = Extent3::texture_2d(4, 4);
+        refused(
+            "D16Unorm->R32Uint",
+            gpu.copy_texture(
+                list,
+                &TextureCopy {
+                    src: single_sub(d16, TextureAspect::Depth, 0),
+                    dst: single_sub(r32, TextureAspect::Color, 0),
+                    extent: ext4,
+                },
+            ),
+            GpuError::InvalidArgument("copy aspects differ"),
+        )?;
+        if let Some(d24s8) = d24s8 {
+            refused(
+                "D24UnormS8Uint->R32Uint",
+                gpu.copy_texture(
+                    list,
+                    &TextureCopy {
+                        src: single_sub(d24s8, TextureAspect::Depth, 0),
+                        dst: single_sub(r32, TextureAspect::Color, 0),
+                        extent: ext4,
+                    },
+                ),
+                GpuError::InvalidArgument("copy aspects differ"),
+            )?;
+        }
+        refused(
+            "D32FloatS8Uint->R32Float",
+            gpu.copy_texture(
+                list,
+                &TextureCopy {
+                    src: single_sub(d32s8, TextureAspect::Depth, 0),
+                    dst: single_sub(r32f, TextureAspect::Color, 0),
+                    extent: ext4,
+                },
+            ),
+            GpuError::InvalidArgument("copy aspects differ"),
+        )?;
+        Ok(())
+    })?;
+    if let Some(d24s8) = d24s8 {
+        gpu.destroy_texture(d24s8);
+    }
+    gpu.destroy_texture(r32f);
+    gpu.destroy_texture(d32s8);
+    gpu.destroy_texture(r32);
+    gpu.destroy_texture(d16);
+
+    // MSAA refusal when device supports 4x on both D32Float and R32Uint.
+    let msaa_note = match (
+        gpu.create_texture(&TextureDesc {
+            sample_count: 4,
+            ..TextureDesc::texture_2d(4, 4, Format::D32Float, depth_usage)
+        }),
+        gpu.create_texture(&TextureDesc {
+            sample_count: 4,
+            ..TextureDesc::texture_2d(4, 4, Format::R32Uint, color_usage)
+        }),
+    ) {
+        (Ok(d_msaa), Ok(r_msaa)) => {
+            run.exec(CommandListKind::Graphics, |gpu, list| {
+                refused(
+                    "MSAA D32Float->R32Uint",
+                    gpu.copy_texture(
+                        list,
+                        &TextureCopy {
+                            src: single_sub(d_msaa, TextureAspect::Depth, 0),
+                            dst: single_sub(r_msaa, TextureAspect::Color, 0),
+                            extent: Extent3::texture_2d(4, 4),
+                        },
+                    ),
+                    GpuError::InvalidArgument("multisampled depth-color copy"),
+                )
+            })?;
+            gpu.destroy_texture(r_msaa);
+            gpu.destroy_texture(d_msaa);
+            "MSAA 4x refused"
+        }
+        (a, b) => {
+            if let Ok(t) = a {
+                gpu.destroy_texture(t);
+            }
+            if let Ok(t) = b {
+                gpu.destroy_texture(t);
+            }
+            "MSAA 4x unavailable"
+        }
+    };
+
+    gpu.destroy_buffer(readback);
+    gpu.destroy_buffer(upload);
+    let uav_note = if uav_skipped.is_empty() {
+        format!("UAV {}", uav_checked.join("/"))
+    } else {
+        format!("UAV checked {:?} skipped {:?}", uav_checked, uav_skipped)
+    };
+    Ok(format!(
+        "D16Unorm<->R16Unorm/R16Uint/R16Float and D32Float<->R32Float/R32Uint/R32Sint bit-exact both ways (5x3 1L + 6L + slice 3..5->1..3, {uav_note}), invalid pairs and {msaa_note}"
     ))
 }
 

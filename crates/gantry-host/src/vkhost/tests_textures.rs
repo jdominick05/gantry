@@ -3281,3 +3281,263 @@ fn clear_color_texture_validation_follows_rfc_0025() {
         ))
     );
 }
+
+#[test]
+fn depth_color_bit_copies_plan_staging_and_keep_public_rules_strict() {
+    use TextureAspect::{Color, Depth};
+    let valid_pairs = [
+        (Format::D16Unorm, Format::R16Unorm, 2u64),
+        (Format::D16Unorm, Format::R16Uint, 2u64),
+        (Format::D16Unorm, Format::R16Float, 2u64),
+        (Format::D32Float, Format::R32Float, 4u64),
+        (Format::D32Float, Format::R32Uint, 4u64),
+        (Format::D32Float, Format::R32Sint, 4u64),
+    ];
+
+    let color_usage = TextureUsage {
+        sampled: true,
+        unordered_access: true,
+        copy_source: true,
+        copy_dest: true,
+        ..TextureUsage::NONE
+    };
+    let make_desc = |format: Format, w, h, mips, layers, samples, usage| TextureDesc {
+        sample_count: samples,
+        ..texture_2d(w, h, format, usage)
+            .with_mips(mips)
+            .with_layers(layers)
+    };
+    let sub =
+        |id: TextureId, aspect, base_mip, mip_count, base_layer, layer_count| TextureSubresource {
+            texture: id,
+            subresource: SubresourceRange {
+                aspect,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+            },
+            offset: Offset3::ZERO,
+        };
+
+    let src_id = TextureId::new(0, 0);
+    let dst_id = TextureId::new(1, 0);
+
+    for (depth_fmt, color_fmt, bpp) in valid_pairs {
+        // Public API compatibility rules remain strict in both directions.
+        assert!(!format_compatible(depth_fmt, color_fmt));
+        assert!(!format_compatible(color_fmt, depth_fmt));
+        assert!(!copy_compatible(depth_fmt, color_fmt));
+        assert!(!copy_compatible(color_fmt, depth_fmt));
+
+        for (layers, base_layer, w, h) in [(1u32, 0u32, 4u32, 4u32), (6, 0, 5, 3), (3, 2, 4, 2)] {
+            let total_layers = base_layer + layers;
+            let depth_desc = make_desc(depth_fmt, w, h, 1, total_layers, 1, DEPTH_USAGE);
+            let color_desc = make_desc(color_fmt, w, h, 1, total_layers, 1, color_usage);
+            let extent = Extent3::texture_2d(w, h);
+            let want_size =
+                (u64::from(w) * u64::from(h) * u64::from(layers) * bpp).next_multiple_of(4);
+
+            for (s_desc, d_desc, s_asp, d_asp, s_vk, d_vk) in [
+                (
+                    depth_desc,
+                    color_desc,
+                    TextureAspect::Depth,
+                    TextureAspect::Color,
+                    DEPTH,
+                    COLOR,
+                ),
+                (
+                    color_desc,
+                    depth_desc,
+                    TextureAspect::Color,
+                    TextureAspect::Depth,
+                    COLOR,
+                    DEPTH,
+                ),
+            ] {
+                let copy = TextureCopy {
+                    src: sub(src_id, s_asp, 0, 1, base_layer, layers),
+                    dst: sub(dst_id, d_asp, 0, 1, base_layer, layers),
+                    extent,
+                };
+                let lookup = |id| {
+                    if id == src_id {
+                        Ok(s_desc)
+                    } else if id == dst_id {
+                        Ok(d_desc)
+                    } else {
+                        Err(GpuError::InvalidHandle)
+                    }
+                };
+                let regions = check_texture_copy(&copy, lookup).unwrap();
+                assert_eq!(regions.len(), 1);
+                let plan = block_staging_plan(&s_desc, &d_desc, &regions).unwrap();
+                assert_eq!(plan.size, want_size);
+                assert_eq!(plan.regions.len(), 1);
+                let (out, back) = plan.regions[0];
+                assert_eq!(out.buffer_offset, 0);
+                assert_eq!(out.buffer_row_length, 0);
+                assert_eq!(out.buffer_image_height, 0);
+                assert_eq!(out.image_subresource.aspect_mask, s_vk);
+                assert_eq!(out.image_subresource.base_array_layer, base_layer);
+                assert_eq!(out.image_subresource.layer_count, layers);
+                assert_eq!(back.buffer_offset, 0);
+                assert_eq!(back.buffer_row_length, 0);
+                assert_eq!(back.buffer_image_height, 0);
+                assert_eq!(back.image_subresource.aspect_mask, d_vk);
+                assert_eq!(back.image_subresource.base_array_layer, base_layer);
+                assert_eq!(back.image_subresource.layer_count, layers);
+            }
+        }
+    }
+
+    // Multi-mip D16Unorm odd-size copy aligns each region's buffer_offset to 4 bytes.
+    let d16_mip = make_desc(Format::D16Unorm, 3, 3, 2, 1, 1, DEPTH_USAGE);
+    let r16_mip = make_desc(Format::R16Uint, 3, 3, 2, 1, 1, color_usage);
+    let mip_copy = TextureCopy {
+        src: sub(src_id, TextureAspect::Depth, 0, 2, 0, 1),
+        dst: sub(dst_id, TextureAspect::Color, 0, 2, 0, 1),
+        extent: Extent3::texture_2d(1, 1),
+    };
+    let regions = check_texture_copy(&mip_copy, |id| {
+        if id == src_id {
+            Ok(d16_mip)
+        } else {
+            Ok(r16_mip)
+        }
+    })
+    .unwrap();
+    let plan = block_staging_plan(&d16_mip, &r16_mip, &regions).unwrap();
+    assert_eq!(plan.regions.len(), 2);
+    assert_eq!(plan.regions[0].0.buffer_offset, 0);
+    assert_eq!(plan.regions[0].1.buffer_offset, 0);
+    assert_eq!(plan.regions[1].0.buffer_offset, 4);
+    assert_eq!(plan.regions[1].1.buffer_offset, 4);
+    assert_eq!(plan.size, 8);
+
+    // Explicit refusals.
+    let check_pair = |s_desc: TextureDesc,
+                      d_desc: TextureDesc,
+                      s_asp: TextureAspect,
+                      d_asp: TextureAspect,
+                      s_layers: u32,
+                      d_layers: u32,
+                      extent: Extent3| {
+        let copy = TextureCopy {
+            src: sub(src_id, s_asp, 0, 1, 0, s_layers),
+            dst: sub(dst_id, d_asp, 0, 1, 0, d_layers),
+            extent,
+        };
+        check_texture_copy(
+            &copy,
+            |id| {
+                if id == src_id {
+                    Ok(s_desc)
+                } else {
+                    Ok(d_desc)
+                }
+            },
+        )
+        .map(|_| ())
+    };
+
+    let d16 = make_desc(Format::D16Unorm, 4, 4, 1, 1, 1, DEPTH_USAGE);
+    let r16 = make_desc(Format::R16Uint, 4, 4, 1, 1, 1, color_usage);
+    let r16s = make_desc(Format::R16Sint, 4, 4, 1, 1, 1, color_usage);
+    let r32 = make_desc(Format::R32Uint, 4, 4, 1, 1, 1, color_usage);
+    let d32 = make_desc(Format::D32Float, 4, 4, 1, 1, 1, DEPTH_USAGE);
+    let d24s8 = make_desc(Format::D24UnormS8Uint, 4, 4, 1, 1, 1, DEPTH_USAGE);
+    let d32s8 = make_desc(Format::D32FloatS8Uint, 4, 4, 1, 1, 1, DEPTH_USAGE);
+    let ext4 = Extent3::texture_2d(4, 4);
+
+    // Mismatched bit-widths and unrequested formats.
+    assert_eq!(
+        check_pair(d16, r32, Depth, Color, 1, 1, ext4),
+        invalid("copy aspects differ")
+    );
+    assert_eq!(
+        check_pair(d32, r16, Depth, Color, 1, 1, ext4),
+        invalid("copy aspects differ")
+    );
+    assert_eq!(
+        check_pair(d16, r16s, Depth, Color, 1, 1, ext4),
+        invalid("copy aspects differ")
+    );
+    // Combined depth-stencil formats are not eligible.
+    assert_eq!(
+        check_pair(d24s8, r32, Depth, Color, 1, 1, ext4),
+        invalid("copy aspects differ")
+    );
+    assert_eq!(
+        check_pair(d32s8, r32, Depth, Color, 1, 1, ext4),
+        invalid("copy aspects differ")
+    );
+    // Wrong aspects on valid format pairs.
+    assert_eq!(
+        check_pair(d16, r16, Color, Color, 1, 1, ext4),
+        invalid("aspect does not match the format")
+    );
+    assert_eq!(
+        check_pair(d16, r16, Depth, Depth, 1, 1, ext4),
+        invalid("aspect does not match the format")
+    );
+    // MSAA refusal (both 4x->4x and 4x->1x).
+    let d32_msaa = make_desc(Format::D32Float, 4, 4, 1, 1, 4, DEPTH_USAGE);
+    let r32_msaa = make_desc(Format::R32Uint, 4, 4, 1, 1, 4, color_usage);
+    assert_eq!(
+        check_pair(d32_msaa, r32_msaa, Depth, Color, 1, 1, ext4),
+        invalid("multisampled depth-color copy")
+    );
+    assert_eq!(
+        check_pair(d32_msaa, r32, Depth, Color, 1, 1, ext4),
+        invalid("copy sample counts differ")
+    );
+    // Mismatched layer counts and missing transfer usage.
+    let d16_6 = make_desc(Format::D16Unorm, 4, 4, 1, 6, 1, DEPTH_USAGE);
+    let r16_6 = make_desc(Format::R16Uint, 4, 4, 1, 6, 1, color_usage);
+    assert_eq!(
+        check_pair(d16_6, r16_6, Depth, Color, 6, 1, ext4),
+        invalid("copy subresource counts differ")
+    );
+    let d16_no_src = make_desc(
+        Format::D16Unorm,
+        4,
+        4,
+        1,
+        1,
+        1,
+        TextureUsage {
+            depth_stencil: true,
+            copy_dest: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let r16_no_dst = make_desc(
+        Format::R16Uint,
+        4,
+        4,
+        1,
+        1,
+        1,
+        TextureUsage {
+            sampled: true,
+            copy_source: true,
+            ..TextureUsage::NONE
+        },
+    );
+    assert_eq!(
+        check_pair(d16_no_src, r16, Depth, Color, 1, 1, ext4),
+        invalid("source texture is not a copy source")
+    );
+    assert_eq!(
+        check_pair(d16, r16_no_dst, Depth, Color, 1, 1, ext4),
+        invalid("destination texture is not a copy destination")
+    );
+    // Mismatched dimension (D2 vs D3).
+    let r32_3d = TextureDesc::texture_3d(4, 4, 1, Format::R32Uint, color_usage);
+    assert_eq!(
+        check_pair(d32, r32_3d, Depth, Color, 1, 1, ext4),
+        invalid("copy dimensions are incompatible")
+    );
+}
