@@ -881,11 +881,24 @@ struct Stage {
     name: CString,
 }
 
-fn stage(device: &ash::Device, words: &[u32], entry_point: &str) -> GpuResult<Stage> {
+use super::metrics::{MetricStage, PipelineMetrics};
+
+fn stage(
+    device: &ash::Device,
+    words: &[u32],
+    entry_point: &str,
+    metric_stage: MetricStage,
+    metrics: Option<&PipelineMetrics>,
+) -> GpuResult<Stage> {
     let name =
         CString::new(entry_point).map_err(|_| GpuError::InvalidArgument("shader entry point"))?;
     let info = vk::ShaderModuleCreateInfo::default().code(words);
+    let started = metrics.map(PipelineMetrics::start_timer);
     let module = unsafe { device.create_shader_module(&info, None) }.map_err(vk_error)?;
+    if let (Some(metrics), Some(started)) = (metrics, started) {
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        metrics.record_shader_module_create(metric_stage, elapsed_ns);
+    }
     Ok(Stage { module, name })
 }
 
@@ -899,6 +912,7 @@ fn pipeline_layout(
     stages: vk::ShaderStageFlags,
     push_bytes: u32,
     set: Option<vk::DescriptorSetLayout>,
+    metrics: Option<&PipelineMetrics>,
 ) -> GpuResult<vk::PipelineLayout> {
     let ranges = [vk::PushConstantRange::default()
         .stage_flags(stages)
@@ -908,7 +922,13 @@ fn pipeline_layout(
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&sets)
         .push_constant_ranges(&ranges);
-    unsafe { device.create_pipeline_layout(&info, None) }.map_err(vk_error)
+    let started = metrics.map(PipelineMetrics::start_timer);
+    let layout = unsafe { device.create_pipeline_layout(&info, None) }.map_err(vk_error)?;
+    if let (Some(metrics), Some(started)) = (metrics, started) {
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        metrics.record_pipeline_layout_create(elapsed_ns);
+    }
+    Ok(layout)
 }
 
 fn flags(descriptor_buffer: bool) -> vk::PipelineCreateFlags {
@@ -965,9 +985,10 @@ pub(crate) fn create_compute(
     set: Option<vk::DescriptorSetLayout>,
     descriptor_buffer: bool,
     subgroup_plan: Option<SubgroupSizePlan>,
+    metrics: Option<&PipelineMetrics>,
 ) -> GpuResult<VkPipeline> {
-    let shader = stage(device, words, entry_point)?;
-    let layout = match pipeline_layout(device, stages, push_bytes, set) {
+    let shader = stage(device, words, entry_point, MetricStage::Compute, metrics)?;
+    let layout = match pipeline_layout(device, stages, push_bytes, set, metrics) {
         Ok(layout) => layout,
         Err(error) => {
             unsafe { device.destroy_shader_module(shader.module, None) };
@@ -986,7 +1007,12 @@ pub(crate) fn create_compute(
         .flags(flags(descriptor_buffer))
         .stage(stage_info)
         .layout(layout);
+    let started = metrics.map(PipelineMetrics::start_timer);
     let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };
+    if let (Some(metrics), Some(started)) = (metrics, started) {
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        metrics.record_vk_compute_pipeline(created.is_ok(), elapsed_ns);
+    }
     unsafe { device.destroy_shader_module(shader.module, None) };
     match created {
         Ok(pipelines) => Ok(VkPipeline {
@@ -1076,17 +1102,18 @@ pub(crate) fn create_graphics(
     descriptor_buffer: bool,
     outputs: Outputs,
     blends: Vec<bool>,
+    metrics: Option<&PipelineMetrics>,
 ) -> GpuResult<VkPipeline> {
-    let (words, entry_point) = match first {
+    let (words, entry_point, head_metric_stage) = match first {
         FirstStage::Vertex {
             words, entry_point, ..
-        }
-        | FirstStage::Mesh {
+        } => (words, entry_point, MetricStage::Vertex),
+        FirstStage::Mesh {
             words, entry_point, ..
-        } => (words, entry_point),
+        } => (words, entry_point, MetricStage::Mesh),
     };
-    let head = stage(device, words, entry_point)?;
-    let layout = match pipeline_layout(device, stages, push_bytes, set) {
+    let head = stage(device, words, entry_point, head_metric_stage, metrics)?;
+    let layout = match pipeline_layout(device, stages, push_bytes, set, metrics) {
         Ok(layout) => layout,
         Err(error) => {
             unsafe { device.destroy_shader_module(head.module, None) };
@@ -1106,6 +1133,7 @@ pub(crate) fn create_graphics(
             fragment_subgroup_size,
             layout,
             descriptor_buffer,
+            metrics,
         ) {
             Ok(pipeline) => created.push(Variant {
                 paths: variant.paths.clone(),
@@ -1219,9 +1247,21 @@ fn create_variant(
     fragment_subgroup_size: Option<SubgroupSizePlan>,
     layout: vk::PipelineLayout,
     descriptor_buffer: bool,
+    metrics: Option<&PipelineMetrics>,
 ) -> GpuResult<vk::Pipeline> {
     let state = &variant.state;
-    let fragment = stage(device, variant.fragment, fragment_entry)?;
+    let frag_stage = if variant.wrapped {
+        MetricStage::FragmentA8Wrapper
+    } else {
+        MetricStage::Fragment
+    };
+    let fragment = stage(
+        device,
+        variant.fragment,
+        fragment_entry,
+        frag_stage,
+        metrics,
+    )?;
     let head_plan = match first {
         FirstStage::Vertex { subgroup_size, .. } | FirstStage::Mesh { subgroup_size, .. } => {
             subgroup_size
@@ -1338,7 +1378,12 @@ fn create_variant(
         .dynamic_state(&dynamic)
         .layout(layout)
         .push_next(&mut rendering);
+    let started = metrics.map(PipelineMetrics::start_timer);
     let created = unsafe { device.create_graphics_pipelines(cache, &[info], None) };
+    if let (Some(metrics), Some(started)) = (metrics, started) {
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        metrics.record_vk_graphics_pipeline(created.is_ok(), elapsed_ns);
+    }
     unsafe { device.destroy_shader_module(fragment.module, None) };
     match created {
         Ok(pipelines) => Ok(pipelines[0]),
@@ -1377,9 +1422,10 @@ impl ClampDispatchPipeline {
         device: &ash::Device,
         cache: vk::PipelineCache,
         descriptor_buffer: bool,
+        metrics: Option<&PipelineMetrics>,
     ) -> GpuResult<Self> {
         let words = clamp_dispatch_spirv();
-        let shader = stage(device, &words, "main")?;
+        let shader = stage(device, &words, "main", MetricStage::Internal, metrics)?;
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
@@ -1401,7 +1447,12 @@ impl ClampDispatchPipeline {
             .flags(flags(descriptor_buffer))
             .stage(stage_info)
             .layout(layout);
+        let started = metrics.map(PipelineMetrics::start_timer);
         let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };
+        if let (Some(metrics), Some(started)) = (metrics, started) {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            metrics.record_vk_compute_pipeline(created.is_ok(), elapsed_ns);
+        }
         unsafe { device.destroy_shader_module(shader.module, None) };
         match created {
             Ok(pipelines) => Ok(Self {
