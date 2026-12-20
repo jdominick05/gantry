@@ -29,6 +29,8 @@ pub(super) struct HelperTypes {
     pub(super) lds_subword_stores: [Option<(u32, u32)>; 2],
     pub(super) phys_subword_loads: [Option<(u32, u32)>; 4],
     pub(super) phys_subword_stores: [Option<(u32, u32)>; 2],
+    pub(super) rt_load_type: Option<u32>,
+    pub(super) rt_load_d16_half_type: Option<u32>,
     pub(super) scratch_elem_ptr: Option<u32>,
     pub(super) scratch_load_type: Option<u32>,
     pub(super) scratch_store_type: Option<u32>,
@@ -64,6 +66,8 @@ impl StageEmit<'_> {
             lds_subword_stores,
             phys_subword_loads,
             phys_subword_stores,
+            rt_load_type,
+            rt_load_d16_half_type,
             scratch_elem_ptr,
             scratch_load_type,
             scratch_store_type,
@@ -105,6 +109,8 @@ impl StageEmit<'_> {
             u64_constants,
             phys_atomic_fns,
             typed_fns,
+            rt_load_fn,
+            rt_load_d16_half_fn,
             scratch_array_ptr,
             scratch_load: scratch_load_fn,
             scratch_store: scratch_store_fn,
@@ -428,6 +434,12 @@ impl StageEmit<'_> {
         }
         if let Some(fns) = typed_fns {
             self.typed_helpers(writer, fns, packed_float)?;
+            if let (Some(function), Some(ty)) = (rt_load_fn, rt_load_type) {
+                self.rt_load_helper(writer, function, ty, fns)?;
+            }
+            if let (Some(function), Some(ty)) = (rt_load_d16_half_fn, rt_load_d16_half_type) {
+                self.rt_load_d16_half_helper(writer, function, ty)?;
+            }
         }
         if let (Some(arr_ptr), Some(elem_ptr)) = (scratch_array_ptr, scratch_elem_ptr) {
             if let (Some(function), Some(ty)) = (scratch_load_fn, scratch_load_type) {

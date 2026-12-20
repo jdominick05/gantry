@@ -416,6 +416,8 @@ pub(super) fn emit_stage_with_emit_options(
         phys_subword_loads: decls.helpers.phys_subword_loads.map(|x| x.map(|(f, _)| f)),
         phys_subword_stores: decls.helpers.phys_subword_stores.map(|x| x.map(|(f, _)| f)),
         typed_fns: decls.typed_fns,
+        rt_load_fn: decls.rt_load_fn,
+        rt_load_d16_half_fn: decls.rt_load_d16_half_fn,
         format_table: decls.format_table,
         format_table_elem_ptr: decls.format_table_elem_ptr,
         rodata_load: decls.rodata_load_fn,
@@ -662,6 +664,11 @@ pub(super) struct StageEmit<'a> {
     /// RFC 0012's typed-buffer conversion helpers (`decode`, `encode`), when a
     /// module has a typed access.
     typed_fns: Option<TypedFns>,
+    /// Shared runtime-format `buffer_load_format_*` helper returning `uvec4`
+    /// of the 4 decoded, `DST_SEL`-swizzled components, and the optional `d16`
+    /// half-conversion helper, emitted only when used.
+    rt_load_fn: Option<u32>,
+    rt_load_d16_half_fn: Option<u32>,
     /// RFC 0012's `Private` `[uvec4; 128]` runtime-format lookup table and its
     /// element pointer type, when a module has a runtime-format access.
     format_table: Option<u32>,

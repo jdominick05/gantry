@@ -1,0 +1,510 @@
+//! Tests and size measurements for outlining runtime typed buffer format loads
+//! (`buffer_load_format_*`) into shared `OpFunction` helper(s).
+
+use super::*;
+use std::collections::BTreeMap;
+
+const OUT: u64 = 0x0000_0001_0000_1000;
+const BUF: u64 = 0x0000_0002_0000_0100;
+const S_ENDPGM: u32 = 0xBF81_0000;
+
+const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+}
+
+fn global_store(data: u32, addr_reg: u32, offset: u32) -> [u32; 2] {
+    [0xDC70_8000 | offset, (data << 8) | addr_reg]
+}
+
+fn mubuf_format_off(
+    op: u32,
+    vdata: u32,
+    vaddr: u32,
+    rsrc: u32,
+    offen: bool,
+    idxen: bool,
+    imm: u16,
+    soffset: u8,
+) -> [u32; 2] {
+    [
+        0xE000_0000
+            | (op << 18)
+            | (u32::from(idxen) << 13)
+            | (u32::from(offen) << 12)
+            | u32::from(imm & 0x0FFF),
+        (u32::from(soffset) << 24) | ((rsrc / 4) << 16) | (vdata << 8) | vaddr,
+    ]
+}
+
+fn mubuf_format(op: u32, vdata: u32, vaddr: u32, rsrc: u32, offen: bool, idxen: bool) -> [u32; 2] {
+    mubuf_format_off(op, vdata, vaddr, rsrc, offen, idxen, 0, crate::gfx10::NULL)
+}
+
+fn mtbuf(
+    op: u32,
+    format: u32,
+    vdata: u32,
+    vaddr: u32,
+    rsrc: u32,
+    offen: bool,
+    idxen: bool,
+) -> [u32; 2] {
+    [
+        0xE800_0000
+            | (format << 19)
+            | ((op & 7) << 16)
+            | (u32::from(idxen) << 13)
+            | (u32::from(offen) << 12),
+        (u32::from(crate::gfx10::NULL) << 24)
+            | (((op >> 3) & 1) << 21)
+            | ((rsrc / 4) << 16)
+            | (vdata << 8)
+            | vaddr,
+    ]
+}
+
+fn vsharp(stride: u32, records: u32, word3: u32) -> [u32; 4] {
+    [
+        BUF as u32,
+        (BUF >> 32) as u32 | (stride << 16),
+        records,
+        word3,
+    ]
+}
+
+fn put_bytes(mem: &mut BTreeMap<u64, u32>, address: u64, bytes: &[u8]) {
+    for (i, byte) in bytes.iter().enumerate() {
+        let at = address + i as u64;
+        let word = mem.entry(at & !3).or_insert(0);
+        let shift = (at & 3) * 8;
+        *word = (*word & !(0xFF << shift)) | (u32::from(*byte) << shift);
+    }
+}
+
+fn push_with_desc(desc: [u32; 4]) -> Vec<u32> {
+    vec![
+        OUT as u32,
+        (OUT >> 32) as u32,
+        0,
+        0,
+        desc[0],
+        desc[1],
+        desc[2],
+        desc[3],
+    ]
+}
+
+fn multi_site_load_module(op: u32, comps: u32, sites: usize) -> SpirvModule {
+    let mut words = vec![vop1(1, 0, 0x80)]; // v0 = 0 (OUT base offset)
+    for i in 0..sites {
+        let off_reg = 1;
+        let dst_reg = 4 + ((i as u32) % 8) * 4;
+        words.push(vop1(1, off_reg, 128 + ((i as u32) % 16)));
+        words.extend(mubuf_format(op, dst_reg, off_reg, 4, true, false));
+        for c in 0..comps {
+            let store_reg = if op >= 0x80 {
+                dst_reg + c / 2
+            } else {
+                dst_reg + c
+            };
+            words.extend(global_store(store_reg, 0, (i as u32) * 16 + c * 4));
+        }
+    }
+    words.push(S_ENDPGM);
+    let program = build(&words, false);
+    emit_compute(&program, &no_io(), 8, [1, 1, 1]).expect("emit multi-site runtime load")
+}
+
+fn count_op(insts: &[(u32, &[u32])], opcode: u32) -> usize {
+    insts.iter().filter(|(op, _)| *op == opcode).count()
+}
+
+fn helper_functions_by_sig(insts: &[(u32, &[u32])]) -> (Vec<u32>, Vec<u32>) {
+    let u32_ty = type_32(insts, 21);
+    let u64_ty = type_64(insts);
+    let bool_ty = bool_type_id(insts);
+    let uvec4_ty = insts.iter().find_map(|(op, ops)| {
+        (*op == OP_TYPE_VECTOR && ops.get(1) == Some(&u32_ty) && ops.get(2) == Some(&4))
+            .then(|| ops[0])
+    });
+
+    let mut rt_load_fns = Vec::new();
+    let mut rt_d16_fns = Vec::new();
+    for (op, ops) in insts {
+        if *op != OP_FUNCTION {
+            continue;
+        }
+        let fn_id = ops[1];
+        let fn_ty = ops[3];
+        let Some(ty_ops) = insts
+            .iter()
+            .find(|(top, tops)| *top == OP_TYPE_FUNCTION && tops[0] == fn_ty)
+            .map(|(_, tops)| *tops)
+        else {
+            continue;
+        };
+        if let Some(u4) = uvec4_ty
+            && ty_ops.len() == 11
+            && ty_ops[1] == u4
+            && ty_ops[2..6] == [u32_ty; 4]
+            && ty_ops[6..10] == [u64_ty; 4]
+            && ty_ops[10] == bool_ty
+        {
+            rt_load_fns.push(fn_id);
+        }
+        if ty_ops.len() == 4 && ty_ops[1..4] == [u32_ty; 3] {
+            // Distinguish `rt_load_d16_half(bits, word3) -> u32` from unrelated
+            // `(u32, u32) -> u32` helpers by checking whether the function reads
+            // a Private `[uvec4; 128]` array (format table).
+            let mut in_fn = false;
+            let mut loads_table = false;
+            for (fop, fops) in insts {
+                if *fop == OP_FUNCTION && fops[1] == fn_id {
+                    in_fn = true;
+                } else if in_fn && *fop == OP_FUNCTION_END {
+                    break;
+                } else if in_fn
+                    && *fop == OP_ACCESS_CHAIN
+                    && let Some(u4) = uvec4_ty
+                    && let Some(ptr_ops) = insts
+                        .iter()
+                        .find(|(pop, pops)| *pop == OP_TYPE_POINTER && pops[0] == fops[0])
+                        .map(|(_, pops)| *pops)
+                    && ptr_ops[1] == STORAGE_PRIVATE
+                    && ptr_ops[2] == u4
+                {
+                    loads_table = true;
+                    break;
+                }
+            }
+            if loads_table {
+                rt_d16_fns.push(fn_id);
+            }
+        }
+    }
+    (rt_load_fns, rt_d16_fns)
+}
+
+#[test]
+fn multi_site_buffer_load_format_outlines_and_reduces_words() {
+    let m1 = multi_site_load_module(0, 1, 1);
+    let m16 = multi_site_load_module(0, 1, 16);
+    let m32 = multi_site_load_module(0, 1, 32);
+    let m16_xyzw = multi_site_load_module(3, 4, 16);
+    let m16_d16 = multi_site_load_module(0x80, 1, 16);
+
+    for (label, m) in [
+        ("rt_load_x_1", &m1),
+        ("rt_load_x_16", &m16),
+        ("rt_load_x_32", &m32),
+        ("rt_load_xyzw_16", &m16_xyzw),
+        ("rt_load_d16_x_16", &m16_d16),
+    ] {
+        validate_vulkan_spirv(label, &m.words);
+    }
+
+    let insts_1 = instructions(&m1.words);
+    let insts_16 = instructions(&m16.words);
+    let insts_32 = instructions(&m32.words);
+    let insts_xyzw = instructions(&m16_xyzw.words);
+    let insts_d16 = instructions(&m16_d16.words);
+
+    let (rt_16, d16_16) = helper_functions_by_sig(&insts_16);
+    let (rt_32, d16_32) = helper_functions_by_sig(&insts_32);
+    let (rt_xyzw, d16_xyzw) = helper_functions_by_sig(&insts_xyzw);
+    let (rt_d16, d16_helpers) = helper_functions_by_sig(&insts_d16);
+
+    assert_eq!(rt_16.len(), 1, "expected 1 rt_load helper in x_16");
+    assert_eq!(d16_16.len(), 0, "expected 0 d16 helpers in x_16");
+    assert_eq!(rt_32.len(), 1, "expected 1 rt_load helper in x_32");
+    assert_eq!(d16_32.len(), 0, "expected 0 d16 helpers in x_32");
+    assert_eq!(rt_xyzw.len(), 1, "expected 1 rt_load helper in xyzw_16");
+    assert_eq!(d16_xyzw.len(), 0, "expected 0 d16 helpers in xyzw_16");
+    assert_eq!(rt_d16.len(), 1, "expected 1 rt_load helper in d16_16");
+    assert_eq!(d16_helpers.len(), 1, "expected 1 d16 helper in d16_16");
+
+    // Each added buffer_load_format_x site emits exactly 1 OpFunctionCall
+    // (down from 12 per site inline).
+    assert_eq!(
+        count_op(&insts_32, OP_FUNCTION_CALL) - count_op(&insts_16, OP_FUNCTION_CALL),
+        16,
+        "expected exactly 1 call per added buffer_load_format_x site"
+    );
+    assert_eq!(
+        count_op(&insts_16, OP_FUNCTION_CALL) - count_op(&insts_1, OP_FUNCTION_CALL),
+        15,
+        "expected 15 additional calls from x_1 to x_16"
+    );
+
+    // Function count stays constant regardless of site count.
+    assert_eq!(count_op(&insts_1, OP_FUNCTION), 9);
+    assert_eq!(count_op(&insts_16, OP_FUNCTION), 9);
+    assert_eq!(count_op(&insts_32, OP_FUNCTION), 9);
+
+    // Baseline inline counts were: x_16=15823w, x_32=27807w, xyzw_16=21616w,
+    // d16_x_16=18581w, with 749 words/site (including test global_store).
+    assert!(
+        m16.words.len() < 10_000,
+        "x_16 should stay well below inline baseline 15823w, got {}w",
+        m16.words.len()
+    );
+    assert!(
+        m32.words.len() < 12_000,
+        "x_32 should stay well below inline baseline 27807w, got {}w",
+        m32.words.len()
+    );
+    assert!(
+        m16_xyzw.words.len() < 12_000,
+        "xyzw_16 should stay well below inline baseline 21616w, got {}w",
+        m16_xyzw.words.len()
+    );
+    assert!(
+        m16_d16.words.len() < 10_000,
+        "d16_x_16 should stay well below inline baseline 18581w, got {}w",
+        m16_d16.words.len()
+    );
+    let per_site_growth = (m32.words.len() - m16.words.len()) / 16;
+    assert!(
+        per_site_growth < 120,
+        "marginal words/site should drop from 749 to <120, got {per_site_growth}"
+    );
+}
+
+#[test]
+fn shaders_without_runtime_typed_loads_emit_no_rt_load_helpers() {
+    // 1. Plain compute shader (no typed buffers).
+    let plain = emit_compute(&constant_shader(), &no_io(), 0, [1, 1, 1]).expect("plain");
+    let plain_insts = instructions(&plain.words);
+    assert_eq!(helper_functions_by_sig(&plain_insts), (vec![], vec![]));
+    validate_vulkan_spirv("rt_absent_plain", &plain.words);
+
+    // 2. Static tbuffer_load_format_x only.
+    let mut tb = vec![vop1(1, 1, 0x80)];
+    tb.extend(mtbuf(0, 20, 2, 1, 4, true, false));
+    tb.push(S_ENDPGM);
+    let tb_mod = emit_compute(&build(&tb, false), &no_io(), 8, [1, 1, 1]).expect("tbuffer");
+    let tb_insts = instructions(&tb_mod.words);
+    assert_eq!(helper_functions_by_sig(&tb_insts), (vec![], vec![]));
+    validate_vulkan_spirv("rt_absent_tbuffer", &tb_mod.words);
+
+    // 3. Runtime buffer_store_format_x only (no load).
+    let mut st = vec![vop1(1, 1, 0x80), vop1(1, 2, 0x81)];
+    st.extend(mubuf_format(4, 2, 1, 4, true, false));
+    st.push(S_ENDPGM);
+    let st_mod = emit_compute(&build(&st, false), &no_io(), 8, [1, 1, 1]).expect("rt store");
+    let st_insts = instructions(&st_mod.words);
+    assert_eq!(helper_functions_by_sig(&st_insts), (vec![], vec![]));
+    validate_vulkan_spirv("rt_absent_store_only", &st_mod.words);
+}
+
+#[test]
+fn outlined_rt_load_preserves_formats_dst_sel_oob_unbound_and_d16() {
+    // Load 4 components with dynamic V# (stride, records, format, dst_sel).
+    let mut load4 = vec![vop1(1, 0, 0x80), vop1(1, 1, 0x80)];
+    load4.extend(mubuf_format_off(
+        3,
+        4,
+        1,
+        4,
+        true,
+        false,
+        0,
+        crate::gfx10::NULL,
+    ));
+    for c in 0..4u32 {
+        load4.extend(global_store(4 + c, 0, c * 4));
+    }
+    load4.push(S_ENDPGM);
+    let m4 = emit_compute(&build(&load4, false), &no_io(), 8, [1, 1, 1]).expect("load4");
+    validate_vulkan_spirv("rt_outline_load4", &m4.words);
+
+    // Representative format codes:
+    // - 56: 8_8_8_8_UNORM (4 bytes)
+    // - 60: 8_8_8_8_UINT (4 bytes)
+    // - 1: 8_UNORM (1 byte subword)
+    // - 13: 16_FLOAT (2 bytes subword)
+    // - 36: 11_11_10_FLOAT (4 bytes packed float)
+    // - 75: 32_32_32_32_UINT (16 bytes)
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &[0, 128, 255, 64]);
+    eval_spirv(
+        &m4.words,
+        &push_with_desc(vsharp(4, 2, (56 << 12) | 0xFAC)),
+        &mut mem,
+    );
+    assert_eq!(mem[&OUT], 0.0f32.to_bits());
+    assert_eq!(mem[&(OUT + 4)], (128.0f32 / 255.0).to_bits());
+    assert_eq!(mem[&(OUT + 8)], 1.0f32.to_bits());
+    assert_eq!(mem[&(OUT + 12)], (64.0f32 / 255.0).to_bits());
+
+    // Swapped DST_SEL = (B, G, 0, 1) on 8_8_8_8_UINT.
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &[10, 20, 30, 40]);
+    eval_spirv(
+        &m4.words,
+        &push_with_desc(vsharp(
+            4,
+            2,
+            (60 << 12) | 6 | (5 << 3) | (0 << 6) | (1 << 9),
+        )),
+        &mut mem,
+    );
+    assert_eq!(
+        (0..4u64).map(|i| mem[&(OUT + 4 * i)]).collect::<Vec<_>>(),
+        [30, 20, 0, 1]
+    );
+
+    // 1-byte subword 8_UNORM with DST_SEL = (X, 0, 1, X).
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &[0xFF]);
+    eval_spirv(
+        &m4.words,
+        &push_with_desc(vsharp(1, 4, (1 << 12) | 4 | (0 << 3) | (1 << 6) | (4 << 9))),
+        &mut mem,
+    );
+    assert_eq!(
+        (0..4u64).map(|i| mem[&(OUT + 4 * i)]).collect::<Vec<_>>(),
+        [0x3F80_0000, 0, 0x3F80_0000, 0x3F80_0000]
+    );
+
+    // 2-byte subword 16_FLOAT (1.0h = 0x3C00).
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &[0x00, 0x3C]);
+    eval_spirv(
+        &m4.words,
+        &push_with_desc(vsharp(2, 4, (13 << 12) | 0xFAC)),
+        &mut mem,
+    );
+    assert_eq!(
+        (0..4u64).map(|i| mem[&(OUT + 4 * i)]).collect::<Vec<_>>(),
+        [0x3F80_0000, 0, 0, 0]
+    );
+
+    // Packed 11_11_10_FLOAT (all ones = 1.0f, 1.0f, 1.0f).
+    let p11_11_10 = 0x3C0u32 | (0x3C0 << 11) | (0x1E0 << 22);
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &p11_11_10.to_le_bytes());
+    eval_spirv(
+        &m4.words,
+        &push_with_desc(vsharp(4, 4, (36 << 12) | 0xFAC)),
+        &mut mem,
+    );
+    assert_eq!(
+        (0..4u64).map(|i| mem[&(OUT + 4 * i)]).collect::<Vec<_>>(),
+        [0x3F80_0000, 0x3F80_0000, 0x3F80_0000, 0]
+    );
+
+    // 16-byte 32_32_32_32_UINT.
+    let mut mem = BTreeMap::new();
+    for i in 0..4u32 {
+        put_bytes(&mut mem, BUF + u64::from(i * 4), &(0x100 + i).to_le_bytes());
+    }
+    eval_spirv(
+        &m4.words,
+        &push_with_desc(vsharp(16, 2, (75 << 12) | 0xFAC)),
+        &mut mem,
+    );
+    assert_eq!(
+        (0..4u64).map(|i| mem[&(OUT + 4 * i)]).collect::<Vec<_>>(),
+        [0x100, 0x101, 0x102, 0x103]
+    );
+
+    // OOB with DST_SEL = (0, 1, X, 1) across all 4 OOB_SELECT modes.
+    let sel_01x1 = 0 | (1 << 3) | (4 << 6) | (1 << 9);
+    for oob_sel in 0..=3u32 {
+        let mut mem = BTreeMap::new();
+        eval_spirv(
+            &m4.words,
+            &push_with_desc(vsharp(4, 0, (oob_sel << 28) | (56 << 12) | sel_01x1)),
+            &mut mem,
+        );
+        assert_eq!(
+            (0..4u64).map(|i| mem[&(OUT + 4 * i)]).collect::<Vec<_>>(),
+            [0, 0x3F80_0000, 0, 0x3F80_0000],
+            "oob_sel {oob_sel}"
+        );
+    }
+
+    // Unbound (FORMAT=0, invalid code=37, TYPE=1) must return all zeros even with DST_SEL=1111.
+    let sel_1111 = 1 | (1 << 3) | (1 << 6) | (1 << 9);
+    for w3 in [
+        sel_1111,
+        (37 << 12) | sel_1111,
+        (1 << 30) | (56 << 12) | sel_1111,
+    ] {
+        let mut mem = BTreeMap::new();
+        for i in 0..4u64 {
+            mem.insert(OUT + 4 * i, 0xDEAD_BEEF);
+        }
+        eval_spirv(&m4.words, &push_with_desc(vsharp(4, 4, w3)), &mut mem);
+        assert_eq!(
+            (0..4u64).map(|i| mem[&(OUT + 4 * i)]).collect::<Vec<_>>(),
+            [0, 0, 0, 0],
+            "unbound w3 {w3:#x}"
+        );
+    }
+
+    // Unaligned immediate + inline integer soffset + EXEC masking.
+    let mut imm_soff = vec![
+        vop1(1, 0, 0x80), // v0 = 0
+        vop1(1, 1, 0x80), // v1 = 0
+    ];
+    imm_soff.extend(mubuf_format_off(0, 4, 1, 4, true, false, 1, 128 + 4)); // imm=1, soffset=4
+    imm_soff.extend(global_store(4, 0, 0));
+    imm_soff.push(S_ENDPGM);
+    let m_imm = emit_compute(&build(&imm_soff, false), &no_io(), 8, [1, 1, 1]).expect("imm+soff");
+    validate_vulkan_spirv("rt_outline_imm_soff", &m_imm.words);
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &[10, 20, 30, 40, 50, 60, 70, 80]);
+    eval_spirv(
+        &m_imm.words,
+        &push_with_desc(vsharp(0, 8, (6 << 12) | 0xFAC)), // raw 8B, 8_SINT at byte 1+4 = 5 -> 60
+        &mut mem,
+    );
+    assert_eq!(mem[&OUT], 60);
+
+    // Narrowed EXEC leaves destination VGPR untouched and skips memory access.
+    let mut exec_words = vec![
+        vop1(1, 0, 0x80), // v0 = 0 (OUT offset)
+        vop1(1, 1, 0x80), // v1 = 0
+        0x7E08_02FF,
+        0x1234_5678,                                  // v4 = sentinel
+        0x7C00_0000 | (0xC4 << 17) | (1 << 9) | 0x80, // v_cmp_gt_u32 vcc, 0, v1 (false)
+        0xBE8C_246A,                                  // s_and_saveexec_b64 s[12:13], vcc
+    ];
+    exec_words.extend(mubuf_format(0, 4, 1, 4, true, false)); // masked-off load
+    exec_words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    exec_words.extend(global_store(4, 0, 0));
+    exec_words.push(S_ENDPGM);
+    let m_exec = emit_compute(&build(&exec_words, false), &no_io(), 8, [1, 1, 1]).expect("exec");
+    validate_vulkan_spirv("rt_outline_exec_masked", &m_exec.words);
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &0xDEAD_BEEFu32.to_le_bytes());
+    eval_spirv(
+        &m_exec.words,
+        &push_with_desc(vsharp(4, 4, (20 << 12) | 0xFAC)),
+        &mut mem,
+    );
+    assert_eq!(mem[&OUT], 0x1234_5678);
+
+    // d16_x keeps upper half and truncates f32 -> f16 toward zero.
+    let mut d16 = vec![
+        vop1(1, 0, 0x80),
+        vop1(1, 1, 0x80),
+        0x7E08_02FF,
+        0xCAFE_1111, // v4 = 0xCAFE_1111
+    ];
+    d16.extend(mubuf_format(0x80, 4, 1, 4, true, false)); // buffer_load_format_d16_x
+    d16.extend(global_store(4, 0, 0));
+    d16.push(S_ENDPGM);
+    let m_d16 = emit_compute(&build(&d16, false), &no_io(), 8, [1, 1, 1]).expect("d16_x");
+    validate_vulkan_spirv("rt_outline_d16_x", &m_d16.words);
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &0x3F80_1001u32.to_le_bytes()); // truncates to 0x3C00
+    eval_spirv(
+        &m_d16.words,
+        &push_with_desc(vsharp(4, 4, (22 << 12) | 0xFAC)), // 32_FLOAT
+        &mut mem,
+    );
+    assert_eq!(mem[&OUT], 0xCAFE_3C00);
+}
