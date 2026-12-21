@@ -875,31 +875,35 @@ pub(crate) fn sampler_info(desc: &SamplerDescEx) -> GpuResult<vk::SamplerCreateI
         .border_color(border_color(desc.border)?))
 }
 
-/// One shader module and its entry point, destroyed by the caller.
-struct Stage {
-    module: vk::ShaderModule,
+/// One shader module and its entry point, guarded by a [`ShaderModuleLease`].
+struct Stage<'a> {
+    lease: ShaderModuleLease<'a>,
     name: CString,
 }
 
-use super::metrics::{MetricStage, PipelineMetrics};
+impl Stage<'_> {
+    fn module(&self) -> vk::ShaderModule {
+        self.lease.module()
+    }
+}
 
-fn stage(
-    device: &ash::Device,
+use super::metrics::{MetricStage, PipelineMetrics, ShaderModuleCache, ShaderModuleLease};
+
+fn stage<'a>(
+    device: &'a ash::Device,
     words: &[u32],
     entry_point: &str,
     metric_stage: MetricStage,
     metrics: Option<&PipelineMetrics>,
-) -> GpuResult<Stage> {
+    shader_cache: Option<&'a ShaderModuleCache>,
+) -> GpuResult<Stage<'a>> {
     let name =
         CString::new(entry_point).map_err(|_| GpuError::InvalidArgument("shader entry point"))?;
-    let info = vk::ShaderModuleCreateInfo::default().code(words);
-    let started = metrics.map(PipelineMetrics::start_timer);
-    let module = unsafe { device.create_shader_module(&info, None) }.map_err(vk_error)?;
-    if let (Some(metrics), Some(started)) = (metrics, started) {
-        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        metrics.record_shader_module_create(metric_stage, elapsed_ns);
-    }
-    Ok(Stage { module, name })
+    let lease = match shader_cache {
+        Some(cache) => cache.acquire(device, words, metric_stage, metrics)?,
+        None => ShaderModuleLease::create_uncached(device, words, metric_stage, metrics)?,
+    };
+    Ok(Stage { lease, name })
 }
 
 /// A layout whose push range serves `stages`: the device's
@@ -986,19 +990,21 @@ pub(crate) fn create_compute(
     descriptor_buffer: bool,
     subgroup_plan: Option<SubgroupSizePlan>,
     metrics: Option<&PipelineMetrics>,
+    shader_cache: Option<&ShaderModuleCache>,
 ) -> GpuResult<VkPipeline> {
-    let shader = stage(device, words, entry_point, MetricStage::Compute, metrics)?;
-    let layout = match pipeline_layout(device, stages, push_bytes, set, metrics) {
-        Ok(layout) => layout,
-        Err(error) => {
-            unsafe { device.destroy_shader_module(shader.module, None) };
-            return Err(error);
-        }
-    };
+    let shader = stage(
+        device,
+        words,
+        entry_point,
+        MetricStage::Compute,
+        metrics,
+        shader_cache,
+    )?;
+    let layout = pipeline_layout(device, stages, push_bytes, set, metrics)?;
     let mut required_size = subgroup_plan.and_then(required_size_info);
     let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
-        .module(shader.module)
+        .module(shader.module())
         .name(&shader.name);
     if let Some(required_size) = required_size.as_mut() {
         stage_info = stage_info.push_next(required_size);
@@ -1013,7 +1019,7 @@ pub(crate) fn create_compute(
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         metrics.record_vk_compute_pipeline(created.is_ok(), elapsed_ns);
     }
-    unsafe { device.destroy_shader_module(shader.module, None) };
+    drop(shader);
     match created {
         Ok(pipelines) => Ok(VkPipeline {
             pipeline: pipelines[0],
@@ -1103,6 +1109,7 @@ pub(crate) fn create_graphics(
     outputs: Outputs,
     blends: Vec<bool>,
     metrics: Option<&PipelineMetrics>,
+    shader_cache: Option<&ShaderModuleCache>,
 ) -> GpuResult<VkPipeline> {
     let (words, entry_point, head_metric_stage) = match first {
         FirstStage::Vertex {
@@ -1112,14 +1119,15 @@ pub(crate) fn create_graphics(
             words, entry_point, ..
         } => (words, entry_point, MetricStage::Mesh),
     };
-    let head = stage(device, words, entry_point, head_metric_stage, metrics)?;
-    let layout = match pipeline_layout(device, stages, push_bytes, set, metrics) {
-        Ok(layout) => layout,
-        Err(error) => {
-            unsafe { device.destroy_shader_module(head.module, None) };
-            return Err(error);
-        }
-    };
+    let head = stage(
+        device,
+        words,
+        entry_point,
+        head_metric_stage,
+        metrics,
+        shader_cache,
+    )?;
+    let layout = pipeline_layout(device, stages, push_bytes, set, metrics)?;
     let mut created: Vec<Variant> = Vec::with_capacity(variants.len());
     let mut failed = None;
     for variant in variants {
@@ -1134,6 +1142,7 @@ pub(crate) fn create_graphics(
             layout,
             descriptor_buffer,
             metrics,
+            shader_cache,
         ) {
             Ok(pipeline) => created.push(Variant {
                 paths: variant.paths.clone(),
@@ -1146,7 +1155,7 @@ pub(crate) fn create_graphics(
             }
         }
     }
-    unsafe { device.destroy_shader_module(head.module, None) };
+    drop(head);
     if let Some(error) = failed {
         for variant in created {
             unsafe { device.destroy_pipeline(variant.pipeline, None) };
@@ -1241,13 +1250,14 @@ fn create_variant(
     device: &ash::Device,
     cache: vk::PipelineCache,
     variant: &VariantSpec<'_>,
-    head: &Stage,
+    head: &Stage<'_>,
     first: FirstStage<'_>,
     fragment_entry: &str,
     fragment_subgroup_size: Option<SubgroupSizePlan>,
     layout: vk::PipelineLayout,
     descriptor_buffer: bool,
     metrics: Option<&PipelineMetrics>,
+    shader_cache: Option<&ShaderModuleCache>,
 ) -> GpuResult<vk::Pipeline> {
     let state = &variant.state;
     let frag_stage = if variant.wrapped {
@@ -1261,6 +1271,7 @@ fn create_variant(
         fragment_entry,
         frag_stage,
         metrics,
+        shader_cache,
     )?;
     let head_plan = match first {
         FirstStage::Vertex { subgroup_size, .. } | FirstStage::Mesh { subgroup_size, .. } => {
@@ -1278,7 +1289,7 @@ fn create_variant(
     };
     let mut head_info = vk::PipelineShaderStageCreateInfo::default()
         .stage(head_stage)
-        .module(head.module)
+        .module(head.module())
         .name(&head.name)
         .flags(head_flags);
     if let Some(req) = head_req_size.as_mut() {
@@ -1290,7 +1301,7 @@ fn create_variant(
     // NEVER set REQUIRE_FULL_SUBGROUPS on FRAGMENT.
     let mut frag_info = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::FRAGMENT)
-        .module(fragment.module)
+        .module(fragment.module())
         .name(&fragment.name);
     if let Some(req) = frag_req_size.as_mut() {
         frag_info = frag_info.push_next(req);
@@ -1384,7 +1395,7 @@ fn create_variant(
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         metrics.record_vk_graphics_pipeline(created.is_ok(), elapsed_ns);
     }
-    unsafe { device.destroy_shader_module(fragment.module, None) };
+    drop(fragment);
     match created {
         Ok(pipelines) => Ok(pipelines[0]),
         Err((_, result)) => Err(vk_error(result)),
@@ -1423,25 +1434,28 @@ impl ClampDispatchPipeline {
         cache: vk::PipelineCache,
         descriptor_buffer: bool,
         metrics: Option<&PipelineMetrics>,
+        shader_cache: Option<&ShaderModuleCache>,
     ) -> GpuResult<Self> {
         let words = clamp_dispatch_spirv();
-        let shader = stage(device, &words, "main", MetricStage::Internal, metrics)?;
+        let shader = stage(
+            device,
+            &words,
+            "main",
+            MetricStage::Internal,
+            metrics,
+            shader_cache,
+        )?;
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
             .size(32);
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .push_constant_ranges(std::slice::from_ref(&push_range));
-        let layout = match unsafe { device.create_pipeline_layout(&layout_info, None) } {
-            Ok(layout) => layout,
-            Err(result) => {
-                unsafe { device.destroy_shader_module(shader.module, None) };
-                return Err(vk_error(result));
-            }
-        };
+        let layout =
+            unsafe { device.create_pipeline_layout(&layout_info, None) }.map_err(vk_error)?;
         let stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader.module)
+            .module(shader.module())
             .name(&shader.name);
         let info = vk::ComputePipelineCreateInfo::default()
             .flags(flags(descriptor_buffer))
@@ -1453,7 +1467,7 @@ impl ClampDispatchPipeline {
             let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             metrics.record_vk_compute_pipeline(created.is_ok(), elapsed_ns);
         }
-        unsafe { device.destroy_shader_module(shader.module, None) };
+        drop(shader);
         match created {
             Ok(pipelines) => Ok(Self {
                 pipeline: pipelines[0],
