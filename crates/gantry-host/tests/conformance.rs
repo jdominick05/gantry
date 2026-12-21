@@ -3901,3 +3901,276 @@ fn transfer_clears_and_resolve_on_vkhost() {
     drop(vk);
     assert_validation_clean(before);
 }
+
+#[test]
+fn shader_module_cache_deduplicates_across_pipelines_and_entry_points() {
+    let Some(index) = device() else {
+        return;
+    };
+    let _guard = lock();
+    let before = validation_errors();
+
+    use gantry_host_api::pipeline::{
+        ComputePipelineDesc, CullMode, GraphicsPipelineDesc, PrimitiveTopology, RasterState,
+        RenderTargetState, ShaderCode, ShaderDesc,
+    };
+    use gantry_host_api::resource::Format;
+
+    // Minimal valid SPIR-V 1.5 compute module with two entry points ("main_a"
+    // and "main_b") sharing a 1-dword PushConstant block matching the root signature.
+    let compute_two_entries = {
+        let mut w = Words {
+            words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
+            next: 1,
+        };
+        let (fn_a, fn_b, push, block) = (w.id(), w.id(), w.id(), w.id());
+        w.op(17, &[1]); // OpCapability Shader
+        w.op(14, &[0, 1]); // OpMemoryModel Logical GLSL450
+        let mut ep_a = vec![5, fn_a];
+        ep_a.extend(str_to_spirv("main_a"));
+        ep_a.push(push);
+        w.op(15, &ep_a);
+        let mut ep_b = vec![5, fn_b];
+        ep_b.extend(str_to_spirv("main_b"));
+        ep_b.push(push);
+        w.op(15, &ep_b);
+        w.op(16, &[fn_a, 17, 1, 1, 1]); // LocalSize 1 1 1
+        w.op(16, &[fn_b, 17, 1, 1, 1]); // LocalSize 1 1 1
+        w.op(71, &[block, 2]); // Block
+        w.op(72, &[block, 0, 35, 0]); // MemberDecorate 0 Offset 0
+        let (void, fn_ty, uint, ptr_push_blk) = (w.id(), w.id(), w.id(), w.id());
+        w.op(19, &[void]);
+        w.op(33, &[fn_ty, void]);
+        w.op(21, &[uint, 32, 0]);
+        w.op(30, &[block, uint]);
+        w.op(32, &[ptr_push_blk, 9, block]); // PushConstant
+        w.op(59, &[ptr_push_blk, push, 9]);
+        let (lbl_a, lbl_b) = (w.id(), w.id());
+        w.op(54, &[void, fn_a, 0, fn_ty]);
+        w.op(248, &[lbl_a]);
+        w.op(253, &[]);
+        w.op(56, &[]);
+        w.op(54, &[void, fn_b, 0, fn_ty]);
+        w.op(248, &[lbl_b]);
+        w.op(253, &[]);
+        w.op(56, &[]);
+        w.words[3] = w.next;
+        w.words
+    };
+
+    // Minimal valid SPIR-V 1.5 vertex module writing BuiltIn Position = (0, 0, 0, 1).
+    let minimal_vs = {
+        let mut w = Words {
+            words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
+            next: 1,
+        };
+        let (main, pos, push, block) = (w.id(), w.id(), w.id(), w.id());
+        w.op(17, &[1]); // Shader
+        w.op(14, &[0, 1]); // Logical GLSL450
+        let mut ep = vec![0, main];
+        ep.extend(str_to_spirv("main"));
+        ep.extend_from_slice(&[pos, push]);
+        w.op(15, &ep);
+        w.op(71, &[pos, 11, 0]); // BuiltIn Position
+        w.op(71, &[block, 2]); // Block
+        w.op(72, &[block, 0, 35, 0]); // Offset 0
+        let (void, fn_ty, uint, float, vec4) = (w.id(), w.id(), w.id(), w.id(), w.id());
+        let (ptr_out_v4, ptr_push_blk) = (w.id(), w.id());
+        w.op(19, &[void]);
+        w.op(33, &[fn_ty, void]);
+        w.op(21, &[uint, 32, 0]);
+        w.op(22, &[float, 32]);
+        w.op(23, &[vec4, float, 4]);
+        w.op(30, &[block, uint]);
+        w.op(32, &[ptr_out_v4, 3, vec4]);
+        w.op(32, &[ptr_push_blk, 9, block]);
+        let (f0, f1, v) = (w.id(), w.id(), w.id());
+        w.op(43, &[float, f0, 0.0f32.to_bits()]);
+        w.op(43, &[float, f1, 1.0f32.to_bits()]);
+        w.op(44, &[vec4, v, f0, f0, f0, f1]);
+        w.op(59, &[ptr_out_v4, pos, 3]);
+        w.op(59, &[ptr_push_blk, push, 9]);
+        let lbl = w.id();
+        w.op(54, &[void, main, 0, fn_ty]);
+        w.op(248, &[lbl]);
+        w.op(62, &[pos, v]);
+        w.op(253, &[]);
+        w.op(56, &[]);
+        w.words[3] = w.next;
+        w.words
+    };
+
+    // Minimal valid SPIR-V 1.5 fragment module writing Location 0 = (0, 0, 0, 1).
+    let minimal_fs = {
+        let mut w = Words {
+            words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
+            next: 1,
+        };
+        let (main, out_c, push, block) = (w.id(), w.id(), w.id(), w.id());
+        w.op(17, &[1]); // Shader
+        w.op(14, &[0, 1]); // Logical GLSL450
+        let mut ep = vec![4, main];
+        ep.extend(str_to_spirv("main"));
+        ep.extend_from_slice(&[out_c, push]);
+        w.op(15, &ep);
+        w.op(16, &[main, 7]); // OriginUpperLeft
+        w.op(71, &[out_c, 30, 0]); // Location 0
+        w.op(71, &[block, 2]); // Block
+        w.op(72, &[block, 0, 35, 0]); // Offset 0
+        let (void, fn_ty, uint, float, vec4) = (w.id(), w.id(), w.id(), w.id(), w.id());
+        let (ptr_out_v4, ptr_push_blk) = (w.id(), w.id());
+        w.op(19, &[void]);
+        w.op(33, &[fn_ty, void]);
+        w.op(21, &[uint, 32, 0]);
+        w.op(22, &[float, 32]);
+        w.op(23, &[vec4, float, 4]);
+        w.op(30, &[block, uint]);
+        w.op(32, &[ptr_out_v4, 3, vec4]);
+        w.op(32, &[ptr_push_blk, 9, block]);
+        let (f0, f1, v) = (w.id(), w.id(), w.id());
+        w.op(43, &[float, f0, 0.0f32.to_bits()]);
+        w.op(43, &[float, f1, 1.0f32.to_bits()]);
+        w.op(44, &[vec4, v, f0, f0, f0, f1]);
+        w.op(59, &[ptr_out_v4, out_c, 3]);
+        w.op(59, &[ptr_push_blk, push, 9]);
+        let lbl = w.id();
+        w.op(54, &[void, main, 0, fn_ty]);
+        w.op(248, &[lbl]);
+        w.op(62, &[out_c, v]);
+        w.op(253, &[]);
+        w.op(56, &[]);
+        w.words[3] = w.next;
+        w.words
+    };
+
+    let vk = vkhost(index);
+    let params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 1,
+    }];
+    let sig = vk
+        .create_root_signature(&RootSignatureDesc::new(&params))
+        .unwrap();
+
+    // 1. First compute pipeline (main_a): cache miss.
+    let c1 = vk
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            sig,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&compute_two_entries),
+                "main_a",
+            ),
+        ))
+        .unwrap();
+    let s1 = vk.pipeline_metrics();
+    assert_eq!(s1.shader_modules_total, 1);
+    assert_eq!(s1.shader_modules_compute, 1);
+    assert_eq!(s1.shader_module_cache_hits, 0);
+    assert_eq!(s1.shader_module_cache_misses, 1);
+    assert_eq!(s1.shader_module_cache_entries, 1);
+    assert_eq!(s1.shader_module_cache_evictions, 0);
+
+    // 2. Second compute pipeline (main_a): cache hit.
+    let c2 = vk
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            sig,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&compute_two_entries),
+                "main_a",
+            ),
+        ))
+        .unwrap();
+    let s2 = vk.pipeline_metrics();
+    assert_eq!(s2.shader_modules_total, 1);
+    assert_eq!(s2.shader_module_cache_hits, 1);
+    assert_eq!(s2.shader_module_cache_misses, 1);
+    assert_eq!(s2.shader_module_cache_entries, 1);
+
+    // 3. Third compute pipeline (main_b, same SPIR-V words, different entry point): cache hit!
+    let c3 = vk
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            sig,
+            ShaderDesc::new(
+                ShaderStage::Compute,
+                ShaderCode::Spirv(&compute_two_entries),
+                "main_b",
+            ),
+        ))
+        .unwrap();
+    let s3 = vk.pipeline_metrics();
+    assert_eq!(s3.shader_modules_total, 1);
+    assert_eq!(s3.shader_module_cache_hits, 2);
+    assert_eq!(s3.shader_module_cache_misses, 1);
+    assert_eq!(s3.shader_module_cache_entries, 1);
+
+    // 4. First graphics pipeline (VS + FS): two new misses.
+    let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+    let g1 = vk
+        .create_graphics_pipeline(&GraphicsPipelineDesc {
+            root_signature: sig,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&minimal_vs), "main"),
+            fragment: ShaderDesc::new(
+                ShaderStage::Fragment,
+                ShaderCode::Spirv(&minimal_fs),
+                "main",
+            ),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &targets,
+            depth_format: None,
+            depth: gantry_host_api::pipeline::DepthState::disabled(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        })
+        .unwrap();
+    let s4 = vk.pipeline_metrics();
+    assert_eq!(s4.shader_modules_total, 3);
+    assert_eq!(s4.shader_modules_vertex, 1);
+    assert_eq!(s4.shader_modules_fragment, 1);
+    assert_eq!(s4.shader_module_cache_hits, 2);
+    assert_eq!(s4.shader_module_cache_misses, 3);
+    assert_eq!(s4.shader_module_cache_entries, 3);
+
+    // 5. Second graphics pipeline with different raster state (same VS + FS words): two hits!
+    let g2 = vk
+        .create_graphics_pipeline(&GraphicsPipelineDesc {
+            root_signature: sig,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&minimal_vs), "main"),
+            fragment: ShaderDesc::new(
+                ShaderStage::Fragment,
+                ShaderCode::Spirv(&minimal_fs),
+                "main",
+            ),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &targets,
+            depth_format: None,
+            depth: gantry_host_api::pipeline::DepthState::disabled(),
+            raster: RasterState {
+                cull: CullMode::Back,
+                ..RasterState::default()
+            },
+            sample_count: 1,
+        })
+        .unwrap();
+    let s5 = vk.pipeline_metrics();
+    assert_eq!(s5.shader_modules_total, 3);
+    assert_eq!(s5.shader_modules_vertex, 1);
+    assert_eq!(s5.shader_modules_fragment, 1);
+    assert_eq!(s5.shader_module_cache_hits, 4);
+    assert_eq!(s5.shader_module_cache_misses, 3);
+    assert_eq!(s5.shader_module_cache_entries, 3);
+    assert_eq!(s5.shader_module_cache_evictions, 0);
+
+    vk.destroy_graphics_pipeline(g2);
+    vk.destroy_graphics_pipeline(g1);
+    vk.destroy_compute_pipeline(c3);
+    vk.destroy_compute_pipeline(c2);
+    vk.destroy_compute_pipeline(c1);
+    vk.destroy_root_signature(sig);
+    drop(vk);
+    assert_validation_clean(before);
+}

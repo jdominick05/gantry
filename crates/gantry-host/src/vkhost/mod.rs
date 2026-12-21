@@ -191,7 +191,7 @@ use draws::{
 use execution::plan as plan_global_barriers;
 use heaps::{max_heap_slots, range_live, sampler_record_for, Heaps};
 pub use metrics::PipelineMetricsSnapshot;
-use metrics::{MetricStage, ModuleScanCache, PipelineMetrics};
+use metrics::{MetricStage, ModuleScanCache, PipelineMetrics, ShaderModuleCache};
 use pipelines::{
     create_compute, create_graphics, push, ClampDispatchPipeline, FirstStage, StaticSamplers,
     TextureSet, TextureSetBinder, VariantSpec, VkPipeline,
@@ -419,6 +419,8 @@ pub struct VkHost {
     metrics: PipelineMetrics,
     /// Bounded immutable cache of parsed `Module::scan` metadata.
     module_cache: ModuleScanCache,
+    /// Bounded, collision-safe, lease-guarded cache of `VkShaderModule` handles.
+    shader_module_cache: ShaderModuleCache,
     allocator: Allocator,
     /// Declared last so it drops last: `Context`'s drop destroys the device,
     /// and `Drop for VkHost` has released every buffer, texture, list and
@@ -768,6 +770,7 @@ impl VkHost {
             pipeline_cache_init_status,
             metrics: PipelineMetrics::new(),
             module_cache: ModuleScanCache::new(),
+            shader_module_cache: ShaderModuleCache::new(),
             allocator,
             destroy_epoch: std::sync::atomic::AtomicU64::new(1),
             buf_destroy_epoch: std::sync::atomic::AtomicU64::new(1),
@@ -796,7 +799,9 @@ impl VkHost {
 
     /// Snapshot lock-free pipeline-creation counters and cumulative CPU timings.
     pub fn pipeline_metrics(&self) -> PipelineMetricsSnapshot {
-        self.metrics.snapshot()
+        let mut snap = self.metrics.snapshot();
+        snap.shader_module_cache_entries = self.shader_module_cache.entry_count() as u64;
+        snap
     }
 
     /// Query `VK_EXT_device_fault` once on `ERROR_DEVICE_LOST` and map any
@@ -2206,6 +2211,7 @@ impl VkHost {
                 .map(|slot| slot.is_some_and(|target| target.blend.enabled))
                 .collect(),
             Some(&self.metrics),
+            Some(&self.shader_module_cache),
         )
     }
 
@@ -2859,6 +2865,7 @@ impl Drop for VkHost {
                 .unwrap_or_else(|poison| poison.into_inner());
             set.destroy(&self.context.device, &self.allocator);
         }
+        self.shader_module_cache.drain(&self.context.device);
         unsafe {
             self.context
                 .device
@@ -4218,6 +4225,7 @@ impl HostGpu for VkHost {
                 self.context.features.descriptor_buffer,
                 subgroup_plan,
                 Some(&self.metrics),
+                Some(&self.shader_module_cache),
             )?;
             Ok(self.roots_write().compute.insert(Pipeline {
                 payload,
@@ -5367,6 +5375,7 @@ impl HostGpu for VkHost {
                     self.pipeline_cache,
                     self.context.features.descriptor_buffer,
                     Some(&self.metrics),
+                    Some(&self.shader_module_cache),
                 ) {
                     Ok(pipe) => *clamp_guard = Some(pipe),
                     Err(error) => {
