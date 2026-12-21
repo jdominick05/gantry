@@ -31,13 +31,23 @@ pub(crate) const DEFAULT_MODULE_CACHE_MAX_TOTAL_WORDS: usize = 4 * 1024 * 1024;
 pub(crate) const DEFAULT_MODULE_CACHE_MAX_MODULE_WORDS: usize = 65_536;
 
 /// Default cap on cached `VkShaderModule` entries.
+///
+/// Deliberately sized larger than [`DEFAULT_MODULE_CACHE_MAX_ENTRIES`] so
+/// workloads with thousands of unique SPIR-V modules across many pipeline
+/// permutations do not suffer eviction churn.
 pub(crate) const DEFAULT_SHADER_MODULE_CACHE_MAX_ENTRIES: usize = 8_192;
 /// Default cap on total retained SPIR-V words across cached `VkShaderModule`
 /// entries (`128 MiB`).
+///
+/// Separate from [`ModuleScanCache`]'s `16 MiB` word budget (`~144 MiB`
+/// worst-case combined word-copy retention on a long-lived `VkHost`) so larger
+/// shader working sets keep deduplicating driver module allocations without
+/// eviction churn. Sharing the retained word buffer across both caches can be
+/// done as a follow-up if peak host RAM ever warrants coupling them.
 pub(crate) const DEFAULT_SHADER_MODULE_CACHE_MAX_TOTAL_WORDS: usize = 32 * 1024 * 1024;
 /// Default cap on a single cacheable `VkShaderModule` (`1 MiB`), allowing
-/// large real-world shaders up to 256K words to deduplicate while bypassing
-/// oversized single-use kernels.
+/// large shaders up to 256K words (beyond the scan cache's 64K cap) to
+/// deduplicate while still bypassing oversized single-use kernels.
 pub(crate) const DEFAULT_SHADER_MODULE_CACHE_MAX_MODULE_WORDS: usize = 262_144;
 
 /// Stage label for `Module::scan` and `vkCreateShaderModule` counters.
