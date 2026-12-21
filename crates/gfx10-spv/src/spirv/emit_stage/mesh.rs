@@ -2959,7 +2959,10 @@ impl MeshEmit {
         let g = t.constants[&self.plan.shape.group_size];
         let c = |n: u32| t.constants[&n];
         // for (i = thread; i < primitives; i += g) { indices[i] = (0, 0, 0) }
-        w.op(OP_FUNCTION, &[t.void, ids.init_fn, 0, ids.init_ty]);
+        w.op(
+            OP_FUNCTION,
+            &[t.void, ids.init_fn, FN_CONTROL_DONT_INLINE, ids.init_ty],
+        );
         let primitives = w.id();
         w.op(OP_FUNCTION_PARAMETER, &[t.u32_type, primitives]);
         let vertices = if self.plan.has_pos_aux_init {
@@ -3031,7 +3034,10 @@ impl MeshEmit {
         w.op(OP_FUNCTION_END, &[]);
 
         // The primitive store: the indices of one slot.
-        w.op(OP_FUNCTION, &[t.void, ids.prim_fn, 0, ids.prim_ty]);
+        w.op(
+            OP_FUNCTION,
+            &[t.void, ids.prim_fn, FN_CONTROL_DONT_INLINE, ids.prim_ty],
+        );
         let allowed = w.id();
         w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
         let (slot, i0, i1, i2) = (w.id(), w.id(), w.id(), w.id());
@@ -3055,7 +3061,15 @@ impl MeshEmit {
 
         // The join form's publisher: the sending wave's lane 0 stores `M0`.
         if self.plan.join.is_some() {
-            w.op(OP_FUNCTION, &[t.void, ids.publish_fn, 0, ids.publish_ty]);
+            w.op(
+                OP_FUNCTION,
+                &[
+                    t.void,
+                    ids.publish_fn,
+                    FN_CONTROL_DONT_INLINE,
+                    ids.publish_ty,
+                ],
+            );
             let (allowed, m0) = (w.id(), w.id());
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
             w.op(OP_FUNCTION_PARAMETER, &[t.u32_type, m0]);
@@ -3071,7 +3085,12 @@ impl MeshEmit {
         if ids.arm_shared != 0 {
             w.op(
                 OP_FUNCTION,
-                &[t.void, ids.arm_publish_fn, 0, ids.publish_ty],
+                &[
+                    t.void,
+                    ids.arm_publish_fn,
+                    FN_CONTROL_DONT_INLINE,
+                    ids.publish_ty,
+                ],
             );
             let (allowed, word) = (w.id(), w.id());
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
@@ -3089,7 +3108,15 @@ impl MeshEmit {
         // caller. The loader keeps the `value` load inside its branch, so
         // the join block is never split.
         if ids.arm_init_fn != 0 {
-            w.op(OP_FUNCTION, &[t.void, ids.arm_init_fn, 0, ids.publish_ty]);
+            w.op(
+                OP_FUNCTION,
+                &[
+                    t.void,
+                    ids.arm_init_fn,
+                    FN_CONTROL_DONT_INLINE,
+                    ids.publish_ty,
+                ],
+            );
             let (allowed, _word) = (w.id(), w.id());
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
             w.op(OP_FUNCTION_PARAMETER, &[t.u32_type, _word]);
@@ -3101,7 +3128,12 @@ impl MeshEmit {
         if ids.arm_load_fn != 0 {
             w.op(
                 OP_FUNCTION,
-                &[t.u32_type, ids.arm_load_fn, 0, ids.arm_load_ty],
+                &[
+                    t.u32_type,
+                    ids.arm_load_fn,
+                    FN_CONTROL_DONT_INLINE,
+                    ids.arm_load_ty,
+                ],
             );
             let allowed = w.id();
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
@@ -3131,7 +3163,10 @@ impl MeshEmit {
         // channels are written (section 5.5).
         let layout = self.plan.pos_block_layout();
         for &((out, en), function) in &ids.stores {
-            w.op(OP_FUNCTION, &[t.void, function, 0, ids.store_ty]);
+            w.op(
+                OP_FUNCTION,
+                &[t.void, function, FN_CONTROL_DONT_INLINE, ids.store_ty],
+            );
             let allowed = w.id();
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
             let slot = w.id();

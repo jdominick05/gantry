@@ -201,6 +201,11 @@ fn multi_site_buffer_load_format_outlines_and_reduces_words() {
         ("rt_load_d16_x_16", &m16_d16),
     ] {
         validate_vulkan_spirv(label, &m.words);
+        let expected_helpers = if label == "rt_load_d16_x_16" { 9 } else { 8 };
+        assert_eq!(
+            assert_function_controls(label, &m.words),
+            (1, expected_helpers)
+        );
     }
 
     let insts_1 = instructions(&m1.words);
@@ -499,6 +504,7 @@ fn outlined_rt_load_preserves_formats_dst_sel_oob_unbound_and_d16() {
     d16.push(S_ENDPGM);
     let m_d16 = emit_compute(&build(&d16, false), &no_io(), 8, [1, 1, 1]).expect("d16_x");
     validate_vulkan_spirv("rt_outline_d16_x", &m_d16.words);
+    assert_eq!(assert_function_controls("rt_outline_d16_x", &m_d16.words).0, 1);
     let mut mem = BTreeMap::new();
     put_bytes(&mut mem, BUF, &0x3F80_1001u32.to_le_bytes()); // truncates to 0x3C00
     eval_spirv(

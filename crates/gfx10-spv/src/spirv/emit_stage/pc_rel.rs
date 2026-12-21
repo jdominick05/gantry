@@ -37,7 +37,10 @@ pub(super) fn rodata_load_helper(
     let loaded = writer.id();
     let result = writer.id();
 
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, addr64]);
     writer.op(OP_FUNCTION_PARAMETER, &[bool_type, ok]);
     writer.op(OP_LABEL, &[entry]);

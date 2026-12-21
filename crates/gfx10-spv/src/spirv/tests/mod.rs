@@ -229,6 +229,48 @@ pub(super) fn bool_type_id(insts: &[(u32, &[u32])]) -> u32 {
         .expect("the bool type")
 }
 
+/// Assert every entry point carries `FunctionControl = 0` (`None`) and every
+/// outlined helper function carries `FN_CONTROL_DONT_INLINE` (`0x2`).
+/// Returns `(entry_count, helper_count)`.
+pub(super) fn assert_function_controls(label: &str, words: &[u32]) -> (usize, usize) {
+    let insts = instructions(words);
+    let entries: std::collections::HashSet<u32> = insts
+        .iter()
+        .filter(|(op, ops)| *op == OP_ENTRY_POINT && ops.len() >= 2)
+        .map(|(_, ops)| ops[1])
+        .collect();
+    assert!(!entries.is_empty(), "{label}: missing OpEntryPoint");
+    let mut entry_count = 0usize;
+    let mut helper_count = 0usize;
+    for &(op, ops) in &insts {
+        if op != OP_FUNCTION {
+            continue;
+        }
+        assert_eq!(ops.len(), 4, "{label}: malformed OpFunction");
+        let fn_id = ops[1];
+        let fn_control = ops[2];
+        if entries.contains(&fn_id) {
+            assert_eq!(
+                fn_control, 0,
+                "{label}: entry point %{fn_id} must use FunctionControl::None (0), got {fn_control:#x}"
+            );
+            entry_count += 1;
+        } else {
+            assert_eq!(
+                fn_control, FN_CONTROL_DONT_INLINE,
+                "{label}: helper %{fn_id} must use FunctionControl::DontInline (0x2), got {fn_control:#x}"
+            );
+            helper_count += 1;
+        }
+    }
+    assert_eq!(
+        entry_count,
+        entries.len(),
+        "{label}: expected all entry points to be defined"
+    );
+    (entry_count, helper_count)
+}
+
 /// Run `spirv-val --target-env vulkan1.3` on `words`. Skips only when
 /// `spirv-val` is not installed (`ErrorKind::NotFound`).
 pub(super) fn validate_vulkan_spirv(label: &str, words: &[u32]) {

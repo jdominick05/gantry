@@ -39,7 +39,10 @@ pub(super) fn flush_denormal_helper(
     min_normal: u32,
     sign_bit: u32,
 ) {
-    writer.op(OP_FUNCTION, &[f32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[f32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let x = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[f32_type, x]);
 
@@ -81,7 +84,10 @@ pub(super) fn legacy_mul_helper(
     abs_mask: u32,
     zero: u32,
 ) {
-    writer.op(OP_FUNCTION, &[f32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[f32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let left_in = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[f32_type, left_in]);
     let right_in = writer.id();

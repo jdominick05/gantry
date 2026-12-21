@@ -473,6 +473,10 @@ fn discard_before_wqm_and_exp_null_emit_demote_to_helper_never_kill() {
         .collect();
     let module = emit_fragment_root(&program, &io, &root, &bindings).expect("discard before wqm");
     dump_module("fs_discard_before_wqm", &module.words);
+    assert!(
+        assert_function_controls("fs_discard_before_wqm", &module.words).1 >= 1,
+        "demote helper must carry DontInline"
+    );
 
     let ops = opcodes(&module.words);
     let insts = instructions(&module.words);
