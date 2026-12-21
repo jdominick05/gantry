@@ -68,6 +68,7 @@ fn lds_demo_program_emits_one_workgroup_array() {
         3,
         "the LDS load and store helpers and main"
     );
+    assert_eq!(assert_function_controls("lds_load_store", &module.words), (1, 2));
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_STORE).count(),
         4,
@@ -738,6 +739,7 @@ fn lds_each_dword_atomic_maps_to_its_spirv_opcode() {
         13,
         "ten atomic helpers, S7a's load and store helpers, and main"
     );
+    assert_eq!(assert_function_controls("lds_atomics", &module.words), (1, 12));
     assert_eq!(
         function_calls(&insts).len(),
         20,

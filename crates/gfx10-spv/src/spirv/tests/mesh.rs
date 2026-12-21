@@ -5138,6 +5138,10 @@ fn bform_exec_init_neg1_and_s_mov_b64_save_restore_phi_matches_model() {
     }
     let module = emit_bform(&words, "mesh_bform_mov64_neg1_70");
     assert_eq!(module.required_subgroup_size, Some(64));
+    assert!(
+        assert_function_controls("mesh_bform_mov64_neg1_70", &module.words).1 >= 4,
+        "mesh helpers must carry DontInline"
+    );
     two_barriers_then_set_outputs(&module.words);
     for gate_elected in [true, false] {
         for (v, p) in [(128u32, 128u32), (70, 60), (0, 5)] {

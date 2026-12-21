@@ -309,6 +309,10 @@ fn demo_smem_rodata_dynamic_soffset_and_addc_execute() {
     let program = build_with_code(&words).expect("build");
     let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
     dump_module("pc_rel_demo_smem_rodata_dynamic", &module.words);
+    assert!(
+        assert_function_controls("pc_rel_demo_smem_rodata_dynamic", &module.words).1 >= 1,
+        "rodata_load_helper must carry DontInline"
+    );
     assert_eq!(
         private_var_count(&module),
         1,
