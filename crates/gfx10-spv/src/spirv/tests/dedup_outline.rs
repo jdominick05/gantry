@@ -150,6 +150,7 @@ fn measure_dedup_and_outline() {
     let s16 = sample_2d_16_module();
     let s16_insts = instructions(&s16.words);
     validate_vulkan_spirv("sample_2d_16", &s16.words);
+    assert_eq!(assert_function_controls("sample_2d_16", &s16.words), (1, 1));
     assert_eq!(
         op_count(&s16_insts, OP_FUNCTION),
         2,
@@ -170,6 +171,10 @@ fn measure_dedup_and_outline() {
     let smix = sample_2d_mixed_module();
     let smix_insts = instructions(&smix.words);
     validate_vulkan_spirv("sample_2d_mixed", &smix.words);
+    assert_eq!(
+        assert_function_controls("sample_2d_mixed", &smix.words),
+        (1, 6)
+    );
     assert_eq!(
         op_count(&smix_insts, OP_FUNCTION),
         7,
@@ -198,6 +203,10 @@ fn measure_dedup_and_outline() {
     let c16_insts = instructions(&c16.words);
     validate_vulkan_spirv("cube_sample_16", &c16.words);
     assert_eq!(
+        assert_function_controls("cube_sample_16", &c16.words),
+        (1, 1)
+    );
+    assert_eq!(
         op_count(&c16_insts, OP_FUNCTION),
         2,
         "16 identical cube sample sites share 1 helper + main"
@@ -217,6 +226,7 @@ fn measure_dedup_and_outline() {
     let m16 = mubuf_16_module();
     let m16_insts = instructions(&m16.words);
     validate_vulkan_spirv("mubuf_16", &m16.words);
+    assert_eq!(assert_function_controls("mubuf_16", &m16.words), (1, 3));
     assert_eq!(
         op_count(&m16_insts, OP_FUNCTION),
         4,
@@ -241,6 +251,7 @@ fn measure_dedup_and_outline() {
     let hx16 = heap_x16_module();
     let hx16_insts = instructions(&hx16.words);
     validate_vulkan_spirv("heap_x16", &hx16.words);
+    assert_eq!(assert_function_controls("heap_x16", &hx16.words), (1, 1));
     assert_eq!(
         op_count(&hx16_insts, OP_FUNCTION),
         2,

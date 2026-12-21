@@ -3007,7 +3007,7 @@ fn raw_bary_is_read(
 
 pub(super) fn emit_demote_helper(w: &mut Writer, f: u32, fty: u32, void: u32, bool_ty: u32) {
     let (k, e, d, m) = (w.id(), w.id(), w.id(), w.id());
-    w.op(OP_FUNCTION, &[void, f, 0, fty]);
+    w.op(OP_FUNCTION, &[void, f, FN_CONTROL_DONT_INLINE, fty]);
     w.op(OP_FUNCTION_PARAMETER, &[bool_ty, k]);
     w.op(OP_LABEL, &[e]);
     w.op(OP_SELECTION_MERGE, &[m, 0]);

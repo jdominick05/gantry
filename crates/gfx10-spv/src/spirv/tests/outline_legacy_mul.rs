@@ -240,6 +240,7 @@ fn legacy_mul_32_outlines_to_shared_helpers() {
     let module = legacy_mul_32_module();
     let insts = instructions(&module.words);
     validate_vulkan_spirv("legacy_mul_32", &module.words);
+    assert_eq!(assert_function_controls("legacy_mul_32", &module.words), (1, 2));
     let fn_count = insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count();
     let call_count = insts
         .iter()
@@ -282,6 +283,7 @@ fn rcp_only_outlines_only_flush_denormal() {
     assert_eq!(program.blocks[0].insts[1].name(), "v_rcp_f32");
     let module = emit_compute(&program, &no_io(), 3, [1, 1, 1]).expect("emit v_rcp_f32");
     validate_vulkan_spirv("rcp_only", &module.words);
+    assert_eq!(assert_function_controls("rcp_only", &module.words), (1, 1));
     let insts = instructions(&module.words);
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
@@ -314,6 +316,7 @@ fn plain_mul_emits_no_legacy_helpers() {
     assert_eq!(program.blocks[0].insts[2].name(), "v_mul_f32");
     let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit v_mul_f32");
     validate_vulkan_spirv("plain_mul", &module.words);
+    assert_eq!(assert_function_controls("plain_mul", &module.words), (1, 0));
     let insts = instructions(&module.words);
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),

@@ -2839,7 +2839,15 @@ impl StageEmit<'_> {
         let c31 = self.constant(Ty::U32, 31, 0)?;
         let six = self.constant(Ty::U32, 6, 0)?;
 
-        writer.op(OP_FUNCTION, &[u4, helper.function, 0, helper.function_type]);
+        writer.op(
+            OP_FUNCTION,
+            &[
+                u4,
+                helper.function,
+                FN_CONTROL_DONT_INLINE,
+                helper.function_type,
+            ],
+        );
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
@@ -3014,7 +3022,15 @@ impl StageEmit<'_> {
         let c31 = self.constant(Ty::U32, 31, 0)?;
         let spatial = shape.spatial_components();
 
-        writer.op(OP_FUNCTION, &[u4, helper.function, 0, helper.function_type]);
+        writer.op(
+            OP_FUNCTION,
+            &[
+                u4,
+                helper.function,
+                FN_CONTROL_DONT_INLINE,
+                helper.function_type,
+            ],
+        );
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
@@ -3129,7 +3145,15 @@ impl StageEmit<'_> {
             _ => self.vec3_type,
         };
 
-        writer.op(OP_FUNCTION, &[u4, helper.function, 0, helper.function_type]);
+        writer.op(
+            OP_FUNCTION,
+            &[
+                u4,
+                helper.function,
+                FN_CONTROL_DONT_INLINE,
+                helper.function_type,
+            ],
+        );
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
@@ -3270,7 +3294,15 @@ impl StageEmit<'_> {
             _ => self.vec3_type,
         };
 
-        writer.op(OP_FUNCTION, &[u4, helper.function, 0, helper.function_type]);
+        writer.op(
+            OP_FUNCTION,
+            &[
+                u4,
+                helper.function,
+                FN_CONTROL_DONT_INLINE,
+                helper.function_type,
+            ],
+        );
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
@@ -3464,7 +3496,12 @@ impl StageEmit<'_> {
 
         writer.op(
             OP_FUNCTION,
-            &[ret_ty, sample.function, 0, sample.function_type],
+            &[
+                ret_ty,
+                sample.function,
+                FN_CONTROL_DONT_INLINE,
+                sample.function_type,
+            ],
         );
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, sample.slot_param]);
         let word1 = writer.id();
@@ -3620,7 +3657,15 @@ impl StageEmit<'_> {
             _ => self.uvec4_type.expect("uvec4 for cube sample"),
         };
 
-        writer.op(OP_FUNCTION, &[ret_ty, site.function, 0, site.function_type]);
+        writer.op(
+            OP_FUNCTION,
+            &[
+                ret_ty,
+                site.function,
+                FN_CONTROL_DONT_INLINE,
+                site.function_type,
+            ],
+        );
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, site.slot_param]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);

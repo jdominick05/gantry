@@ -470,7 +470,10 @@ pub(super) fn lds_load_helper(
     array: u32,
     zero: u32,
 ) {
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let index = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, index]);
     let allowed = writer.id();
@@ -520,7 +523,10 @@ pub(super) fn lds_store_helper(
     element_pointer: u32,
     array: u32,
 ) {
-    writer.op(OP_FUNCTION, &[void_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let index = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, index]);
     let value = writer.id();
@@ -574,7 +580,10 @@ pub(super) fn lds_atomic_helper(
     semantics: u32,
     atomic: LdsAtomic,
 ) {
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let index = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, index]);
     let value = writer.id();
@@ -730,7 +739,10 @@ pub(super) fn buffer_load_helper(
     value_pointer: u32,
     zero: u32,
 ) {
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let address = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
     let offset = writer.id();
@@ -805,7 +817,10 @@ pub(super) fn mubuf_byte_off_helper(
     c2_u64: u32,
     c3_u64: u32,
 ) {
-    writer.op(OP_FUNCTION, &[u64_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u64_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let word3 = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, word3]);
     let stride64 = writer.id();
@@ -923,7 +938,10 @@ pub(super) fn mubuf_bounds_helper(
     one64: u32,
     half_limit64: u32,
 ) {
-    writer.op(OP_FUNCTION, &[bool_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[bool_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let size = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, size]);
     let word3 = writer.id();
@@ -1073,7 +1091,10 @@ pub(super) fn smem_heap_load_dword_helper(
     zero: u32,
     four64: u32,
 ) {
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let heap = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, heap]);
     let offset = writer.id();
@@ -1138,7 +1159,10 @@ pub(super) fn guarded_load_helper(
     value_pointer: u32,
     zero: u32,
 ) {
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let address = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
     let allowed = writer.id();
@@ -1189,7 +1213,10 @@ pub(super) fn guarded_store_helper(
     void_type: u32,
     value_pointer: u32,
 ) {
-    writer.op(OP_FUNCTION, &[void_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let address = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
     let value = writer.id();
@@ -1236,7 +1263,10 @@ pub(super) fn image_store_helper(
     slot_param: u32,
     loaded_image: u32,
 ) {
-    writer.op(OP_FUNCTION, &[void_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, slot_param]);
     let coord = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[coord_type, coord]);
@@ -1291,7 +1321,10 @@ pub(super) fn image_atomic_helper(
     spirv_op: u32,
     compare_exchange: bool,
 ) {
-    writer.op(OP_FUNCTION, &[val_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[val_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, slot_param]);
     let coord = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[coord_type, coord]);
@@ -1511,7 +1544,10 @@ pub(super) fn guarded_phys_atomic_helper(
     semantics: u32,
     atomic: PhysAtomicSpec,
 ) {
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let address = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
     let value = writer.id();
@@ -1574,7 +1610,10 @@ pub(super) fn subword_load_helper(
     target: SubwordTarget,
     c: SubwordConsts,
 ) {
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let array_id = match target {
         SubwordTarget::Function { array_pointer, .. } => {
             let p = writer.id();
@@ -1726,7 +1765,10 @@ pub(super) fn subword_store_helper(
     target: SubwordTarget,
     c: SubwordConsts,
 ) {
-    writer.op(OP_FUNCTION, &[void_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let array_id = match target {
         SubwordTarget::Function { array_pointer, .. } => {
             let p = writer.id();
@@ -1884,7 +1926,10 @@ pub(super) fn scratch_load_helper(
     element_pointer: u32,
     zero: u32,
 ) {
-    writer.op(OP_FUNCTION, &[u32_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let array = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[array_pointer, array]);
     let index = writer.id();
@@ -1929,7 +1974,10 @@ pub(super) fn scratch_store_helper(
     array_pointer: u32,
     element_pointer: u32,
 ) {
-    writer.op(OP_FUNCTION, &[void_type, function, 0, function_type]);
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
     let array = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[array_pointer, array]);
     let index = writer.id();
