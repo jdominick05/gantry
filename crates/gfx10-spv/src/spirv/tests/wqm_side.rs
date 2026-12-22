@@ -6021,3 +6021,650 @@ fn w548_wave32_u32_mask_not_dropped() {
         !eval_spirv_stage(&zmod.words, &[], &mut mem, &position_in(0.15)).contains_key(&(30, 0))
     );
 }
+
+#[test]
+fn wqm_stress_large_cfg_deep_dag_many_phis() {
+    // Clean-room synthetic stress shader exercising:
+    // - Multiple dominating `s_wqm_b32` roots
+    // - Deep narrowed-mask DAG of uncached `s_and`/`s_or`/`s_andn2`/`s_cselect` values
+    // - Dozens of `Unknown` mask phis chained across nested loops (Stage A & Stage B)
+    // - ~1500+ non-mask padding instructions across blocks
+    let mut words = Vec::new();
+
+    // Save entry EXEC in s10 (exact root 0).
+    words.push(sop1(0x03, 10, EXEC_LO));
+
+    // Create 8 distinct exact masks s10..s17 and widen into s20..s27.
+    for i in 0..8u32 {
+        let thresh = 0.9f32 - (i as f32) * 0.05;
+        words.extend([vopc(0x04, 255, 0), thresh.to_bits()]); // vcc = x < thresh
+        if i > 0 {
+            words.push(sop2(0x0E, 10 + i, 10, 106)); // s[10+i] = s10 & vcc
+        }
+        words.push(sop1(0x09, 20 + i, 10 + i)); // s[20+i] = s_wqm_b32(s[10+i])
+    }
+
+    // Build a deep narrowed-mask DAG using uncached intermediates in s30..s69.
+    // Layer 0 seeds from s10..s17 and s20..s27.
+    let mut cur_a = 30u32;
+    let mut cur_b = 31u32;
+    words.push(sop2(0x0E, cur_a, 11, 12)); // s30 = s11 & s12 (uncached exact)
+    words.push(sop2(0x10, cur_b, 12, 13)); // s31 = s12 | s13 (uncached exact)
+    for step in 0..18u32 {
+        let next_a = 32 + step * 2;
+        let next_b = 33 + step * 2;
+        let r = 10 + (step % 8);
+        match step % 3 {
+            0 => {
+                // Narrowing diamond: both depend on cur_a and cur_b.
+                words.push(sop2(0x0E, next_a, cur_a, cur_b));
+                words.push(sop2(0x14, next_b, cur_b, r));
+            }
+            1 => {
+                // Union diamond (`AllParents`) forcing deep traversal of both arms.
+                words.push(sop2(0x10, next_a, cur_a, cur_b));
+                words.push(sop2(0x0E, next_b, cur_a, next_a));
+            }
+            _ => {
+                // `s_cselect_b32` (`AllParents`) + intersection.
+                words.push(sop2(0x0A, next_a, cur_a, cur_b));
+                words.push(sop2(0x0E, next_b, next_a, cur_b));
+            }
+        }
+        cur_a = next_a;
+        cur_b = next_b;
+    }
+    // Create a widened-over-deep-DAG mask and narrow it repeatedly.
+    let mut wide_a = 70u32;
+    let wide_b = 71u32;
+    words.push(sop2(0x0E, wide_a, 20, cur_a));
+    words.push(sop2(0x14, wide_b, 21, cur_b));
+    for step in 0..8u32 {
+        let na = 72 + step;
+        let src_other = if step % 2 == 0 { cur_a } else { cur_b };
+        words.push(sop2(0x0E, na, wide_a, src_other));
+        words.push(sop2(0x14, wide_b, wide_b, 10 + (step % 4)));
+        wide_a = na;
+    }
+
+    // Build 16 chained loops with mask phis feeding each other (s80..s95 for widened
+    // loop-carried mask, s96..s103 rotating exact masks, plus EXEC phi).
+    // Include heavy non-mask padding instructions across blocks.
+    const NUM_LOOPS: u32 = 16;
+    const PAD_PER_LOOP: usize = 90;
+    words.push(sop1(0x03, 4, 128)); // loop counter = 0
+    words.push(sop1(0x03, 80, 20)); // initial widened mask = s_wqm(s10)
+    words.push(sop1(0x03, 81, 10)); // initial exact mask = s10
+    words.push(sop1(0x03, 82, 21)); // second widened mask = s_wqm(s11)
+    words.push(sop1(0x03, EXEC_LO, 20));
+
+    for l in 0..NUM_LOOPS {
+        let hdr = words.len();
+        // Loop header performs mask ops combining previous phi, deep DAG, and roots.
+        let root_e = 10 + (l % 6);
+        let root_w = 20 + (l % 6);
+        words.push(sop2(0x0E, 83, 80, cur_a)); // narrowed from deep DAG
+        words.push(sop2(0x0E, 84, 82, cur_b));
+        words.push(sop2(0x0E, 85, 81, root_e));
+        words.push(sop2(0x10, 80, 80, root_w)); // mixes loop mask with root_w
+        words.push(sop2(0x14, 82, 82, 83));
+        words.push(sop2(0x0A, 81, 81, 85));
+        words.push(sop2(0x0E, EXEC_LO, 80, 82));
+        // Non-mask padding (not modeled mask ops).
+        for _ in 0..PAD_PER_LOOP {
+            words.push(0x0606_06F2); // v_add_f32 v3, 1.0, v3
+        }
+        // Conditional backedge.
+        words.push(sop2(0x00, 4, 4, 129)); // s4 += 1
+        words.push(sop2(0x0E, 86, 80, 81)); // sets SCC
+        let br_idx = words.len();
+        words.push(s_cbranch_scc1(hdr as i32 - (br_idx as i32 + 1)));
+    }
+
+    words.extend_from_slice(&exp_inst(0, 0xF, 3, 3, 3, 3, true, true));
+    words.push(S_ENDPGM);
+
+    let program = build(&words, false);
+    let inst_count: usize = program.blocks.iter().map(|b| b.insts.len()).sum();
+    let phi_count: usize = program.blocks.iter().map(|b| b.phis.len()).sum();
+    let t0 = std::time::Instant::now();
+    let wqm = crate::spirv::wqm::analyze_wqm(&program, Stage::Fragment, false).expect("wqm");
+    let elapsed = t0.elapsed();
+    eprintln!(
+        "wqm_stress: blocks={} insts={} phis={} origins={} elapsed={elapsed:?}",
+        program.blocks.len(),
+        inst_count,
+        phi_count,
+        wqm.origin.len(),
+    );
+    assert!(wqm.has_fragment_wqm);
+    let exact_n = wqm
+        .origin
+        .values()
+        .filter(|&&o| o == crate::spirv::wqm::WqmOrigin::Exact)
+        .count();
+    let widened_n = wqm
+        .origin
+        .values()
+        .filter(|&&o| {
+            matches!(
+                o,
+                crate::spirv::wqm::WqmOrigin::WidenedFrom(_)
+                    | crate::spirv::wqm::WqmOrigin::WidenedChain(_)
+            )
+        })
+        .count();
+    let unknown_n = wqm
+        .origin
+        .values()
+        .filter(|&&o| o == crate::spirv::wqm::WqmOrigin::Unknown)
+        .count();
+    eprintln!("wqm_stress origins: exact={exact_n} widened={widened_n} unknown={unknown_n}");
+    assert_eq!((exact_n, widened_n, unknown_n), (117, 25, 136));
+}
+
+#[test]
+fn dag_sub_of_fixpoint_matches_fresh_memo_reference() {
+    use crate::spirv::wqm::{
+        SubDef, test_build_rev_sub_defs, test_compute_dag_sub_of_target, test_dag_sub_of_with,
+        test_dom_info,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    // Build a small CFG with a branch-local def and a dominating entry def:
+    //   block 0 (entry, defines target_entry via input EXEC) -> branch to 1 or 2
+    //   block 1 (then, defines branch_only) -> merge 3
+    //   block 2 (else) -> merge 3
+    //   block 3 (merge, endpgm)
+    let mut cfg_words = vec![
+        sop1(0x03, 12, EXEC_LO), // entry s12 = exec (dominates block 3)
+        sop2(0x0E, 13, 12, 128), // sets SCC
+    ];
+    let br_else = cfg_words.len();
+    cfg_words.push(0);
+    // Block 1 (then): defines branch_only (s14).
+    cfg_words.push(sop1(0x03, 14, 12));
+    let br_merge = cfg_words.len();
+    cfg_words.push(0);
+    let else_pc = cfg_words.len();
+    cfg_words[br_else] = s_cbranch_scc0(else_pc as i32 - (br_else as i32 + 1));
+    // Block 2 (else):
+    cfg_words.push(sop1(0x03, 15, 12));
+    let merge_pc = cfg_words.len();
+    cfg_words[br_merge] = s_branch(merge_pc as i32 - (br_merge as i32 + 1));
+    // Block 3 (merge):
+    cfg_words.push(S_ENDPGM);
+
+    let program = build(&cfg_words, false);
+    let dom_info = test_dom_info(&program);
+
+    // Find a real entry instruction def (`DefSite::Inst(0, 0)`: dominates merge_bi
+    // strictly, does NOT dominate entry_bi with `use_ii = None`) and a branch-local def.
+    let target_entry = program.blocks[0]
+        .insts
+        .iter()
+        .find_map(|i| {
+            i.writes
+                .iter()
+                .find(|&&(r, _)| r == Reg::S(12))
+                .map(|&(_, v)| v)
+        })
+        .expect("entry s12 def");
+    let target_branch = program.blocks[1]
+        .insts
+        .iter()
+        .find_map(|i| {
+            i.writes
+                .iter()
+                .find(|&&(r, _)| r == Reg::S(14))
+                .map(|&(_, v)| v)
+        })
+        .expect("branch-local s14 def");
+    let merge_bi = 3usize;
+    let entry_bi = 0usize;
+
+    // Synthetic value IDs above program's real values.
+    let v = |id: u32| Value(10_000 + id);
+    let zero_a = v(1);
+    let zero_b = v(2);
+    let self_phi = v(3);
+    let self_any = v(4);
+    let mut_esc_a = v(5);
+    let mut_esc_b = v(6);
+    let mut_esc_down = v(7);
+    let mut_noesc_a = v(8);
+    let mut_noesc_b = v(9);
+    let all_from_zeros = v(10);
+    let phi_dom_zeros = v(11);
+    let phi_nondom_zeros = v(12);
+    let empty_all = v(13);
+    let empty_phi = v(14);
+    let dup_all = v(15);
+    let dup_phi = v(16);
+    let mid_non_pair = v(17);
+    let leaf_pair = v(18);
+    let mut_phi_a = v(19);
+    let mut_phi_b = v(20);
+    let diamond_a = v(21);
+    let diamond_b = v(22);
+    let diamond_top = v(23);
+    let unrelated = v(24);
+    let non_pair_target = v(25);
+    let dead_phi = v(26);
+
+    let mut const_zeros = HashSet::new();
+    const_zeros.insert(zero_a);
+    const_zeros.insert(zero_b);
+
+    let mut sub_defs = HashMap::new();
+    // Self-cyclic phi with a valid dominating escape edge: must NOT self-justify!
+    sub_defs.insert(
+        self_phi,
+        SubDef::Phi {
+            block: merge_bi,
+            args: vec![self_phi, target_entry],
+        },
+    );
+    // Self-cyclic AnyParent with escape edge: joins via target_entry.
+    sub_defs.insert(
+        self_any,
+        SubDef::AnyParent {
+            a: Some(self_any),
+            b: Some(target_entry),
+            disjoint: None,
+        },
+    );
+    // Mutual AnyParent cycle WITH acyclic escape path (and downstream node).
+    sub_defs.insert(
+        mut_esc_a,
+        SubDef::AnyParent {
+            a: Some(mut_esc_b),
+            b: Some(target_entry),
+            disjoint: None,
+        },
+    );
+    sub_defs.insert(
+        mut_esc_b,
+        SubDef::AnyParent {
+            a: Some(mut_esc_a),
+            b: None,
+            disjoint: None,
+        },
+    );
+    sub_defs.insert(mut_esc_down, SubDef::AllParents(vec![mut_esc_b, mut_esc_a]));
+    // Mutual AnyParent cycle WITHOUT escape path.
+    sub_defs.insert(
+        mut_noesc_a,
+        SubDef::AnyParent {
+            a: Some(mut_noesc_b),
+            b: None,
+            disjoint: None,
+        },
+    );
+    sub_defs.insert(
+        mut_noesc_b,
+        SubDef::AnyParent {
+            a: Some(mut_noesc_a),
+            b: None,
+            disjoint: None,
+        },
+    );
+    // Mutual Phi cycle with dominating target and no escape.
+    sub_defs.insert(
+        mut_phi_a,
+        SubDef::Phi {
+            block: merge_bi,
+            args: vec![mut_phi_b, target_entry],
+        },
+    );
+    sub_defs.insert(
+        mut_phi_b,
+        SubDef::Phi {
+            block: merge_bi,
+            args: vec![mut_phi_a, target_entry],
+        },
+    );
+    // `const_zeros` feeding `AllParents` and `Phi` (dominating vs non-dominating target).
+    sub_defs.insert(all_from_zeros, SubDef::AllParents(vec![zero_a, zero_b]));
+    sub_defs.insert(
+        phi_dom_zeros,
+        SubDef::Phi {
+            block: merge_bi,
+            args: vec![zero_a, zero_b],
+        },
+    );
+    sub_defs.insert(
+        phi_nondom_zeros,
+        SubDef::Phi {
+            block: entry_bi,
+            args: vec![zero_a, zero_b],
+        },
+    );
+    // Empty argument lists never join.
+    sub_defs.insert(empty_all, SubDef::AllParents(vec![]));
+    sub_defs.insert(
+        empty_phi,
+        SubDef::Phi {
+            block: merge_bi,
+            args: vec![],
+        },
+    );
+    // Duplicate arguments.
+    sub_defs.insert(
+        dup_all,
+        SubDef::AllParents(vec![zero_a, zero_a, target_entry]),
+    );
+    sub_defs.insert(
+        dup_phi,
+        SubDef::Phi {
+            block: merge_bi,
+            args: vec![target_entry, target_entry],
+        },
+    );
+    // Wave64 intermediate non-pair_hi node feeding a valid pair_hi leaf.
+    sub_defs.insert(
+        mid_non_pair,
+        SubDef::AnyParent {
+            a: Some(target_entry),
+            b: None,
+            disjoint: None,
+        },
+    );
+    sub_defs.insert(
+        leaf_pair,
+        SubDef::AnyParent {
+            a: Some(mid_non_pair),
+            b: None,
+            disjoint: None,
+        },
+    );
+    // Diamond DAG.
+    sub_defs.insert(
+        diamond_a,
+        SubDef::AnyParent {
+            a: Some(target_entry),
+            b: None,
+            disjoint: None,
+        },
+    );
+    sub_defs.insert(
+        diamond_b,
+        SubDef::AnyParent {
+            a: Some(target_entry),
+            b: Some(diamond_a),
+            disjoint: None,
+        },
+    );
+    sub_defs.insert(diamond_top, SubDef::AllParents(vec![diamond_a, diamond_b]));
+    // Non-dominating phi whose args are all `<= target_branch`.
+    sub_defs.insert(
+        dead_phi,
+        SubDef::Phi {
+            block: merge_bi,
+            args: vec![target_branch],
+        },
+    );
+
+    let all_nodes: Vec<Value> = [
+        target_entry,
+        target_branch,
+        zero_a,
+        zero_b,
+        self_phi,
+        self_any,
+        mut_esc_a,
+        mut_esc_b,
+        mut_esc_down,
+        mut_noesc_a,
+        mut_noesc_b,
+        all_from_zeros,
+        phi_dom_zeros,
+        phi_nondom_zeros,
+        empty_all,
+        empty_phi,
+        dup_all,
+        dup_phi,
+        mid_non_pair,
+        leaf_pair,
+        mut_phi_a,
+        mut_phi_b,
+        diamond_a,
+        diamond_b,
+        diamond_top,
+        unrelated,
+        non_pair_target,
+        dead_phi,
+    ]
+    .into_iter()
+    .collect();
+
+    let mut pair_hi = HashMap::new();
+    for &n in &all_nodes {
+        if n != mid_non_pair && n != non_pair_target {
+            pair_hi.insert(n, Value(n.0 + 50_000));
+        }
+    }
+
+    let rev = test_build_rev_sub_defs(&sub_defs);
+    for wave64 in [false, true] {
+        for &target in &[target_entry, target_branch, non_pair_target] {
+            let cached = test_compute_dag_sub_of_target(
+                target,
+                wave64,
+                &pair_hi,
+                &const_zeros,
+                &dom_info,
+                &sub_defs,
+                &rev,
+            );
+            for &x in &all_nodes {
+                let expected =
+                    if wave64 && (!pair_hi.contains_key(&x) || !pair_hi.contains_key(&target)) {
+                        false
+                    } else {
+                        test_dag_sub_of_with(&sub_defs, &const_zeros, &dom_info, x, target)
+                    };
+                assert_eq!(
+                    cached.contains(&x),
+                    expected,
+                    "mismatch wave64={wave64} target={target:?} x={x:?}"
+                );
+            }
+        }
+    }
+
+    // Spot-check key invariants explicitly.
+    let w32_entry = test_compute_dag_sub_of_target(
+        target_entry,
+        false,
+        &pair_hi,
+        &const_zeros,
+        &dom_info,
+        &sub_defs,
+        &rev,
+    );
+    assert!(
+        !w32_entry.contains(&self_phi),
+        "self-cyclic phi must not self-justify"
+    );
+    assert!(
+        !w32_entry.contains(&mut_phi_a),
+        "mutual phi cycle must not self-justify"
+    );
+    assert!(
+        !w32_entry.contains(&mut_phi_b),
+        "mutual phi cycle must not self-justify"
+    );
+    assert!(w32_entry.contains(&self_any));
+    assert!(w32_entry.contains(&mut_esc_a));
+    assert!(w32_entry.contains(&mut_esc_b));
+    assert!(w32_entry.contains(&mut_esc_down));
+    assert!(!w32_entry.contains(&mut_noesc_a));
+    assert!(!w32_entry.contains(&mut_noesc_b));
+    assert!(w32_entry.contains(&all_from_zeros));
+    assert!(w32_entry.contains(&phi_dom_zeros));
+    assert!(
+        !w32_entry.contains(&phi_nondom_zeros),
+        "entry_bi is not strictly dominated by input"
+    );
+    assert!(!w32_entry.contains(&empty_all));
+    assert!(!w32_entry.contains(&empty_phi));
+    assert!(w32_entry.contains(&dup_all));
+    assert!(w32_entry.contains(&dup_phi));
+    assert!(w32_entry.contains(&diamond_top));
+    assert!(!w32_entry.contains(&unrelated));
+
+    let w32_branch = test_compute_dag_sub_of_target(
+        target_branch,
+        false,
+        &pair_hi,
+        &const_zeros,
+        &dom_info,
+        &sub_defs,
+        &rev,
+    );
+    assert!(
+        !w32_branch.contains(&phi_dom_zeros),
+        "branch-local target must not allow Phi in merge block even with const_zero args"
+    );
+    assert!(!w32_branch.contains(&dead_phi));
+    assert!(
+        w32_branch.contains(&all_from_zeros),
+        "AllParents has no dominance gate"
+    );
+
+    let w64_entry = test_compute_dag_sub_of_target(
+        target_entry,
+        true,
+        &pair_hi,
+        &const_zeros,
+        &dom_info,
+        &sub_defs,
+        &rev,
+    );
+    assert!(
+        !w64_entry.contains(&mid_non_pair),
+        "wave64 must filter non-pair_hi keys"
+    );
+    assert!(
+        w64_entry.contains(&leaf_pair),
+        "wave64 propagation through non-pair_hi intermediate must match sub_of_in"
+    );
+    assert!(
+        test_compute_dag_sub_of_target(
+            non_pair_target,
+            true,
+            &pair_hi,
+            &const_zeros,
+            &dom_info,
+            &sub_defs,
+            &rev,
+        )
+        .is_empty(),
+        "wave64 non-pair_hi target must yield empty set"
+    );
+}
+
+#[test]
+fn sub_cache_preserves_precomputed_reverse_s_mov_entries() {
+    // `compute_sub_of_target` follows reverse `s_mov_b32` edges (`src <= dst` when
+    // `dst = s_mov(src)`). Merging lazy `dag_sub_cache` into `WqmState.sub_cache`
+    // must never overwrite those precomputed greatest-fixpoint sets.
+    let words = vec![
+        sop1(0x03, 10, EXEC_LO), // s10 = exec (precomputed target via s_wqm)
+        sop1(0x03, 11, 10),      // s11 = s_mov(s10)
+        sop1(0x09, 12, 11),      // s12 = s_wqm(s11) -> precomputes s11 in sub_cache
+        sop2(0x0E, 13, 12, 10),  // queries subset against s10/s11/s12
+        sop1(0x03, EXEC_LO, 13),
+        S_ENDPGM,
+    ];
+    let program = build(&words, false);
+    let wqm = crate::spirv::wqm::analyze_wqm(&program, Stage::Fragment, false).expect("wqm");
+    let def_s = |reg_n: u8| -> Value {
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| {
+                i.writes
+                    .iter()
+                    .find(|&&(r, _)| r == Reg::S(reg_n))
+                    .map(|&(_, v)| v)
+            })
+            .unwrap_or_else(|| panic!("missing s{reg_n}"))
+    };
+    let s10 = def_s(10);
+    let s11 = def_s(11);
+    assert!(
+        wqm.sub_cache.contains_key(&s11),
+        "s_wqm operand s11 must be precomputed in sub_cache"
+    );
+    assert!(
+        wqm.sub_of(s10, s11),
+        "precomputed reverse s_mov relation s10 <= s11 must remain intact"
+    );
+    assert!(
+        !wqm.dag_sub_cache.borrow().contains_key(&s11),
+        "precomputed sub_cache hit must not populate dag_sub_cache"
+    );
+}
+
+#[test]
+fn wqm_state_sub_of_lazily_caches_uncached_targets_without_wqm() {
+    use crate::spirv::wqm::test_dag_sub_of_with;
+
+    // Fragment shader with NO `s_wqm_*` (`has_fragment_wqm == false`), mimicking
+    // `helper_lane.rs` / `wave_reduce.rs` querying narrowed masks through `WqmState::sub_of`.
+    let words = vec![
+        sop1(0x03, 10, EXEC_LO), // s10 = exec
+        vopc(0x04, 255, 0),      // vcc = x < 0.75
+        0.75f32.to_bits(),
+        sop2(0x0E, 11, 10, 106), // s11 = s10 & vcc (uncached target)
+        vopc(0x04, 255, 0),      // vcc = x < 0.25
+        0.25f32.to_bits(),
+        sop2(0x0E, 12, 11, 106), // s12 = s11 & vcc (narrowed below s11)
+        sop2(0x10, 13, 11, 12),  // s13 = s11 | s12 (`AllParents`, <= s11)
+        sop1(0x03, EXEC_LO, 12),
+        S_ENDPGM,
+    ];
+    let program = build(&words, false);
+    let wqm = crate::spirv::wqm::analyze_wqm(&program, Stage::Fragment, false).expect("wqm");
+    assert!(!wqm.has_fragment_wqm);
+    let def_s = |reg_n: u8| -> Value {
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| {
+                i.writes
+                    .iter()
+                    .find(|&&(r, _)| r == Reg::S(reg_n))
+                    .map(|&(_, v)| v)
+            })
+            .unwrap_or_else(|| panic!("missing s{reg_n}"))
+    };
+    let (s10, s11, s12, s13) = (def_s(10), def_s(11), def_s(12), def_s(13));
+    assert!(!wqm.sub_cache.contains_key(&s11));
+    assert!(!wqm.dag_sub_cache.borrow().contains_key(&s11));
+    assert!(wqm.sub_of(s12, s11));
+    assert!(wqm.sub_of(s13, s11));
+    assert!(!wqm.sub_of(s10, s11));
+    assert!(
+        wqm.dag_sub_cache.borrow().contains_key(&s11),
+        "WqmState::sub_of miss must lazily populate dag_sub_cache"
+    );
+    assert!(
+        !wqm.sub_cache.contains_key(&s11),
+        "lazy dag_sub_cache entry must never mutate precomputed sub_cache"
+    );
+    for &target in &[s10, s11, s12, s13] {
+        for &x in &[s10, s11, s12, s13] {
+            let expected = if wqm.sub_cache.contains_key(&target) {
+                wqm.sub_cache[&target].contains(&x)
+            } else {
+                test_dag_sub_of_with(&wqm.sub_defs, &wqm.const_zeros, &wqm.dom_info, x, target)
+            };
+            assert_eq!(wqm.sub_of(x, target), expected, "x={x:?} target={target:?}");
+        }
+    }
+}
