@@ -1397,6 +1397,221 @@ fn pipeline_cache_init_status_helpers_report_acceptance_and_silent_discard() {
 }
 
 #[test]
+fn pipeline_cache_data_reads_exact_bytes_and_handles_shorter_write() {
+    let payload: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(7) ^ 0xA5).collect();
+    let mut query_calls = 0usize;
+    let mut fill_calls = 0usize;
+
+    let bytes = unsafe {
+        read_pipeline_cache_data(
+            |size| {
+                query_calls += 1;
+                *size = payload.len();
+                vk::Result::SUCCESS
+            },
+            |ptr, size| {
+                fill_calls += 1;
+                assert_eq!(*size, payload.len());
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+                vk::Result::SUCCESS
+            },
+        )
+    };
+    assert_eq!(bytes, Ok(payload));
+    assert_eq!(query_calls, 1);
+    assert_eq!(fill_calls, 1);
+
+    // A driver may report fewer initialized bytes than the queried upper bound;
+    // only the written prefix may be exposed.
+    let short_payload = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+    let shorter = unsafe {
+        read_pipeline_cache_data(
+            |size| {
+                *size = 32;
+                vk::Result::SUCCESS
+            },
+            |ptr, size| {
+                assert_eq!(*size, 32);
+                std::ptr::copy_nonoverlapping(short_payload.as_ptr(), ptr, short_payload.len());
+                *size = short_payload.len();
+                vk::Result::SUCCESS
+            },
+        )
+    };
+    assert_eq!(shorter, Ok(short_payload.to_vec()));
+}
+
+#[test]
+fn pipeline_cache_data_zero_size_returns_empty_without_calling_fill() {
+    let mut query_calls = 0usize;
+    let mut fill_calls = 0usize;
+
+    let bytes = unsafe {
+        read_pipeline_cache_data(
+            |size| {
+                query_calls += 1;
+                *size = 0;
+                vk::Result::SUCCESS
+            },
+            |_ptr, _size| {
+                fill_calls += 1;
+                vk::Result::SUCCESS
+            },
+        )
+    };
+    assert_eq!(bytes, Ok(Vec::new()));
+    assert_eq!(query_calls, 1);
+    assert_eq!(fill_calls, 0);
+}
+
+#[test]
+fn pipeline_cache_data_allocation_failure_returns_out_of_memory() {
+    for oversized in [usize::MAX, (isize::MAX as usize) + 1] {
+        let mut query_calls = 0usize;
+        let mut fill_calls = 0usize;
+
+        let result = unsafe {
+            read_pipeline_cache_data(
+                |size| {
+                    query_calls += 1;
+                    *size = oversized;
+                    vk::Result::SUCCESS
+                },
+                |_ptr, _size| {
+                    fill_calls += 1;
+                    vk::Result::SUCCESS
+                },
+            )
+        };
+        assert_eq!(result, Err(GpuError::OutOfMemory));
+        assert_eq!(query_calls, 1);
+        assert_eq!(fill_calls, 0);
+    }
+}
+
+#[test]
+fn pipeline_cache_data_retries_on_incomplete_and_succeeds_after_growth() {
+    let grown_payload: Vec<u8> = (0..24u8).map(|i| i ^ 0x5A).collect();
+    let mut query_calls = 0usize;
+    let mut fill_calls = 0usize;
+
+    let result = unsafe {
+        read_pipeline_cache_data(
+            |size| {
+                query_calls += 1;
+                *size = if query_calls == 1 {
+                    8
+                } else {
+                    grown_payload.len()
+                };
+                vk::Result::SUCCESS
+            },
+            |ptr, size| {
+                fill_calls += 1;
+                if fill_calls == 1 {
+                    assert_eq!(*size, 8);
+                    std::ptr::copy_nonoverlapping(grown_payload.as_ptr(), ptr, 8);
+                    vk::Result::INCOMPLETE
+                } else {
+                    assert_eq!(*size, grown_payload.len());
+                    std::ptr::copy_nonoverlapping(grown_payload.as_ptr(), ptr, grown_payload.len());
+                    vk::Result::SUCCESS
+                }
+            },
+        )
+    };
+    assert_eq!(result, Ok(grown_payload));
+    assert_eq!(query_calls, 2);
+    assert_eq!(fill_calls, 2);
+}
+
+#[test]
+fn pipeline_cache_data_persistent_incomplete_fails_after_retry_cap() {
+    let mut query_calls = 0usize;
+    let mut fill_calls = 0usize;
+
+    let result = unsafe {
+        read_pipeline_cache_data(
+            |size| {
+                query_calls += 1;
+                *size = 16 * query_calls;
+                vk::Result::SUCCESS
+            },
+            |_ptr, size| {
+                fill_calls += 1;
+                assert_eq!(*size, 16 * fill_calls);
+                vk::Result::INCOMPLETE
+            },
+        )
+    };
+    assert_eq!(result, Err(vk_error(vk::Result::INCOMPLETE)));
+    assert_eq!(query_calls, PIPELINE_CACHE_DATA_MAX_ATTEMPTS);
+    assert_eq!(fill_calls, PIPELINE_CACHE_DATA_MAX_ATTEMPTS);
+}
+
+#[test]
+fn pipeline_cache_data_rejects_out_of_bounds_written_size_on_success() {
+    for reported_written in [9usize, usize::MAX] {
+        let mut query_calls = 0usize;
+        let mut fill_calls = 0usize;
+
+        let result = unsafe {
+            read_pipeline_cache_data(
+                |size| {
+                    query_calls += 1;
+                    *size = 8;
+                    vk::Result::SUCCESS
+                },
+                |_ptr, size| {
+                    fill_calls += 1;
+                    assert_eq!(*size, 8);
+                    *size = reported_written;
+                    vk::Result::SUCCESS
+                },
+            )
+        };
+        assert_eq!(result, Err(GpuError::OutOfRange));
+        assert_eq!(query_calls, 1);
+        assert_eq!(fill_calls, 1);
+    }
+}
+
+#[test]
+fn pipeline_cache_data_propagates_vulkan_errors_from_query_and_fill() {
+    let mut fill_calls = 0usize;
+    let query_err = unsafe {
+        read_pipeline_cache_data(
+            |_size| vk::Result::ERROR_DEVICE_LOST,
+            |_ptr, _size| {
+                fill_calls += 1;
+                vk::Result::SUCCESS
+            },
+        )
+    };
+    assert_eq!(query_err, Err(GpuError::DeviceLost));
+    assert_eq!(fill_calls, 0);
+
+    let mut query_calls = 0usize;
+    let mut fill_calls = 0usize;
+    let fill_err = unsafe {
+        read_pipeline_cache_data(
+            |size| {
+                query_calls += 1;
+                *size = 16;
+                vk::Result::SUCCESS
+            },
+            |_ptr, _size| {
+                fill_calls += 1;
+                vk::Result::ERROR_DEVICE_LOST
+            },
+        )
+    };
+    assert_eq!(fill_err, Err(GpuError::DeviceLost));
+    assert_eq!(query_calls, 1);
+    assert_eq!(fill_calls, 1);
+}
+
+#[test]
 fn fill_buffer_validation_follows_rfc_0025() {
     let dst_id = BufferId::new(0, 0);
     let no_dst_id = BufferId::new(1, 0);
