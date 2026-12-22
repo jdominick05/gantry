@@ -6,6 +6,7 @@ use super::exec::{is_vcc_compare, pruned_greatest_fixpoint};
 use super::{is_exec_reg, is_vcc_reg};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
@@ -82,7 +83,9 @@ pub(super) struct WqmState {
     pub(super) origin: HashMap<Value, WqmOrigin>,
     pub(super) wqm_exact_root: HashMap<Value, Value>,
     pub(super) sub_cache: HashMap<Value, HashSet<Value>>,
+    pub(super) dag_sub_cache: RefCell<HashMap<Value, HashSet<Value>>>,
     pub(super) sub_defs: HashMap<Value, SubDef>,
+    pub(super) rev_sub_defs: HashMap<Value, Vec<Value>>,
     pub(super) const_zeros: HashSet<Value>,
     pub(super) pair_hi: HashMap<Value, Value>,
     pub(super) dom_info: DomInfo,
@@ -130,20 +133,35 @@ impl WqmState {
     }
 
     /// Returns `true` when `x <= target` is proved across valid mask pairs
-    /// (`const_zeros` <= any valid mask; uses precomputed `sub_cache` for `s_wqm`
-    /// sources, non-const `quad_uniform` masks, and entry `EXEC`, falling back to
-    /// an acyclic SSA subset check for arbitrary narrowed masks).
+    /// (`const_zeros` <= any valid mask; checks precomputed `sub_cache` first
+    /// for `s_wqm` sources, non-const `quad_uniform` masks, and entry `EXEC`,
+    /// otherwise lazily caches the forward least-fixpoint `sub_defs` set in
+    /// `dag_sub_cache`).
     pub(super) fn sub_of(&self, x: Value, target: Value) -> bool {
-        sub_of_in(
-            x,
-            target,
-            self.wave64,
-            &self.pair_hi,
-            &self.const_zeros,
-            &self.dom_info,
-            &self.sub_cache,
-            &self.sub_defs,
-        )
+        if self.wave64 && (!self.pair_hi.contains_key(&x) || !self.pair_hi.contains_key(&target)) {
+            return false;
+        }
+        if x == target || self.const_zeros.contains(&x) {
+            return true;
+        }
+        if let Some(set) = self.sub_cache.get(&target) {
+            return set.contains(&x);
+        }
+        self.dag_sub_cache
+            .borrow_mut()
+            .entry(target)
+            .or_insert_with(|| {
+                compute_dag_sub_of_target(
+                    target,
+                    self.wave64,
+                    &self.pair_hi,
+                    &self.const_zeros,
+                    &self.dom_info,
+                    &self.sub_defs,
+                    &self.rev_sub_defs,
+                )
+            })
+            .contains(&x)
     }
 
     /// Returns a quad-uniform faithful mask `Q` (`self.quad_uniform.contains(&Q)`
@@ -2061,6 +2079,7 @@ impl<'a> SupEnv<'a> {
     }
 }
 
+#[cfg(test)]
 fn dag_sub_of_with(
     sub_defs: &HashMap<Value, SubDef>,
     const_zeros: &HashSet<Value>,
@@ -2101,29 +2120,6 @@ fn dag_sub_of_with(
     };
     memo.insert(v, res);
     res
-}
-
-fn sub_of_in(
-    x: Value,
-    target: Value,
-    wave64: bool,
-    pair_hi: &HashMap<Value, Value>,
-    const_zeros: &HashSet<Value>,
-    dom_info: &DomInfo,
-    sub_cache: &HashMap<Value, HashSet<Value>>,
-    sub_defs: &HashMap<Value, SubDef>,
-) -> bool {
-    if wave64 && (!pair_hi.contains_key(&x) || !pair_hi.contains_key(&target)) {
-        return false;
-    }
-    if x == target || const_zeros.contains(&x) {
-        return true;
-    }
-    if let Some(set) = sub_cache.get(&target) {
-        return set.contains(&x);
-    }
-    let mut memo = HashMap::new();
-    dag_sub_of_with(sub_defs, const_zeros, dom_info, x, target, &mut memo)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3577,13 +3573,14 @@ fn compute_wqm_origins(
             let mut grounded_stage: HashMap<Value, OriginState> = HashMap::new();
             let mut g_combined = base_pinned.clone();
             let mut g_state_owned: Option<HashMap<Value, OriginState>> = None;
+            let mut pending_ground: Vec<(Value, OriginState)> = Vec::new();
             loop {
                 let g_state = if let Some(ref st) = g_state_owned {
                     st
                 } else {
                     &init_state
                 };
-                let mut grew = false;
+                pending_ground.clear();
                 for &idx in &active_indices {
                     let (bi, pi_e, ref cands) = pin_cands[idx];
                     let (ci, _) = choice[idx].expect("active");
@@ -3615,13 +3612,13 @@ fn compute_wqm_origins(
                             OriginState::NarrowedWqm(root_val)
                         };
                         grounded_stage.insert(p_e.value, st);
-                        g_combined.insert(p_e.value, st);
-                        grew = true;
+                        pending_ground.push((p_e.value, st));
                     }
                 }
-                if !grew {
+                if pending_ground.is_empty() {
                     break;
                 }
+                g_combined.extend(pending_ground.drain(..));
                 g_state_owned = Some(solve_origin_states(&g_combined, caches));
             }
 
@@ -3638,7 +3635,9 @@ fn compute_wqm_origins(
                     .iter()
                     .all(|(k, v)| grounded_stage.get(k) == Some(v))
             {
-                g_state_owned.take().unwrap_or_else(|| init_state.clone())
+                g_state_owned
+                    .take()
+                    .expect("non-empty grounded_stage always solves at least once")
             } else {
                 let mut combined_pinned = base_pinned.clone();
                 combined_pinned.extend(stage_pinned.iter().map(|(&k, &v)| (k, v)));
@@ -5289,11 +5288,7 @@ pub(super) fn analyze_wqm_with(
         HashMap::new()
     };
     let sub_defs = build_sub_defs(program, ep, mask_high, &pair_hi, &negated_of);
-    let rev_sub_defs = if has_fragment_wqm {
-        build_rev_sub_defs(&sub_defs)
-    } else {
-        HashMap::new()
-    };
+    let rev_sub_defs = build_rev_sub_defs(&sub_defs);
 
     let (origin, wqm_exact_root, dag_sub_cache) = if has_fragment_wqm {
         let sup_env = SupEnv::new(
@@ -5345,10 +5340,6 @@ pub(super) fn analyze_wqm_with(
         HashSet::new()
     };
 
-    for (target, set) in dag_sub_cache {
-        sub_cache.entry(target).or_insert(set);
-    }
-
     let mut wqm = WqmState {
         all_active,
         exact,
@@ -5360,7 +5351,9 @@ pub(super) fn analyze_wqm_with(
         origin,
         wqm_exact_root,
         sub_cache,
+        dag_sub_cache: RefCell::new(dag_sub_cache),
         sub_defs,
+        rev_sub_defs,
         const_zeros,
         pair_hi,
         dom_info,

@@ -6603,4 +6603,68 @@ fn sub_cache_preserves_precomputed_reverse_s_mov_entries() {
         wqm.sub_of(s10, s11),
         "precomputed reverse s_mov relation s10 <= s11 must remain intact"
     );
+    assert!(
+        !wqm.dag_sub_cache.borrow().contains_key(&s11),
+        "precomputed sub_cache hit must not populate dag_sub_cache"
+    );
+}
+
+#[test]
+fn wqm_state_sub_of_lazily_caches_uncached_targets_without_wqm() {
+    use crate::spirv::wqm::test_dag_sub_of_with;
+
+    // Fragment shader with NO `s_wqm_*` (`has_fragment_wqm == false`), mimicking
+    // `helper_lane.rs` / `wave_reduce.rs` querying narrowed masks through `WqmState::sub_of`.
+    let words = vec![
+        sop1(0x03, 10, EXEC_LO), // s10 = exec
+        vopc(0x04, 255, 0),      // vcc = x < 0.75
+        0.75f32.to_bits(),
+        sop2(0x0E, 11, 10, 106), // s11 = s10 & vcc (uncached target)
+        vopc(0x04, 255, 0),      // vcc = x < 0.25
+        0.25f32.to_bits(),
+        sop2(0x0E, 12, 11, 106), // s12 = s11 & vcc (narrowed below s11)
+        sop2(0x10, 13, 11, 12),  // s13 = s11 | s12 (`AllParents`, <= s11)
+        sop1(0x03, EXEC_LO, 12),
+        S_ENDPGM,
+    ];
+    let program = build(&words, false);
+    let wqm = crate::spirv::wqm::analyze_wqm(&program, Stage::Fragment, false).expect("wqm");
+    assert!(!wqm.has_fragment_wqm);
+    let def_s = |reg_n: u8| -> Value {
+        program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| {
+                i.writes
+                    .iter()
+                    .find(|&&(r, _)| r == Reg::S(reg_n))
+                    .map(|&(_, v)| v)
+            })
+            .unwrap_or_else(|| panic!("missing s{reg_n}"))
+    };
+    let (s10, s11, s12, s13) = (def_s(10), def_s(11), def_s(12), def_s(13));
+    assert!(!wqm.sub_cache.contains_key(&s11));
+    assert!(!wqm.dag_sub_cache.borrow().contains_key(&s11));
+    assert!(wqm.sub_of(s12, s11));
+    assert!(wqm.sub_of(s13, s11));
+    assert!(!wqm.sub_of(s10, s11));
+    assert!(
+        wqm.dag_sub_cache.borrow().contains_key(&s11),
+        "WqmState::sub_of miss must lazily populate dag_sub_cache"
+    );
+    assert!(
+        !wqm.sub_cache.contains_key(&s11),
+        "lazy dag_sub_cache entry must never mutate precomputed sub_cache"
+    );
+    for &target in &[s10, s11, s12, s13] {
+        for &x in &[s10, s11, s12, s13] {
+            let expected = if wqm.sub_cache.contains_key(&target) {
+                wqm.sub_cache[&target].contains(&x)
+            } else {
+                test_dag_sub_of_with(&wqm.sub_defs, &wqm.const_zeros, &wqm.dom_info, x, target)
+            };
+            assert_eq!(wqm.sub_of(x, target), expected, "x={x:?} target={target:?}");
+        }
+    }
 }
