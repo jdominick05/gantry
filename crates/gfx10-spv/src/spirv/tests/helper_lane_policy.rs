@@ -426,3 +426,351 @@ fn unproven_wqm_export_under_approximate_policy() {
     let out = eval_spirv_stage_wave(&m.words, &[0], 4, &mut BTreeMap::new(), &[]);
     assert_eq!(out[&(30, 0)], vec![1, 1, 1, 1]);
 }
+
+#[test]
+fn insert_scoped_rejects_equivalent_and_non_transitive_cycle() {
+    use crate::spirv::helper_lane::{HalfFaithful, HelperFaithful, insert_scoped};
+    use std::collections::{HashMap, HashSet};
+
+    let prog = build(&[S_ENDPGM], false);
+    let mut wqm = crate::spirv::wqm::analyze_wqm(&prog, Stage::Fragment, false).expect("wqm");
+
+    let v = Value(100);
+    let a = Value(1);
+    let b = Value(2);
+    let c = Value(3);
+    let x = Value(4);
+    let y = Value(5);
+    let z = Value(6);
+
+    // Mutually equivalent pair: `a <= b` and `b <= a` (`a != b`).
+    wqm.sub_cache.entry(b).or_default().insert(a);
+    wqm.sub_cache.entry(a).or_default().insert(b);
+    // Strict ascent: `a < c` and `b < c` (`a, b <= c`, not `c <= a` or `c <= b`).
+    wqm.sub_cache.entry(c).or_default().insert(a);
+    wqm.sub_cache.entry(c).or_default().insert(b);
+    // Non-transitive strict 3-cycle: `x < y < z < x`.
+    wqm.sub_cache.entry(y).or_default().insert(x);
+    wqm.sub_cache.entry(z).or_default().insert(y);
+    wqm.sub_cache.entry(x).or_default().insert(z);
+
+    let mut state = HelperFaithful::default();
+    let mut visited: HashMap<(Value, HalfFaithful), HashSet<Value>> = HashMap::new();
+
+    // First insert succeeds; equivalent distinct mask `b` must be rejected and keep `a`.
+    assert!(insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::LO,
+        v,
+        a,
+        &wqm
+    ));
+    assert_eq!(state.scoped_of(HalfFaithful::LO, v), Some(a));
+    assert!(!insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::LO,
+        v,
+        b,
+        &wqm
+    ));
+    assert_eq!(state.scoped_of(HalfFaithful::LO, v), Some(a));
+
+    // Strict ascent to `c` succeeds; descending back to `a` or `b` is rejected.
+    assert!(insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::LO,
+        v,
+        c,
+        &wqm
+    ));
+    assert_eq!(state.scoped_of(HalfFaithful::LO, v), Some(c));
+    assert!(!insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::LO,
+        v,
+        a,
+        &wqm
+    ));
+    assert!(!insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::LO,
+        v,
+        b,
+        &wqm
+    ));
+    assert_eq!(state.scoped_of(HalfFaithful::LO, v), Some(c));
+
+    // Non-transitive 3-cycle on HI: advances strictly `x -> y -> z`, then
+    // rejects revisiting `x` so `run_forward` cannot oscillate forever.
+    assert!(insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::HI,
+        v,
+        x,
+        &wqm
+    ));
+    assert!(insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::HI,
+        v,
+        y,
+        &wqm
+    ));
+    assert!(insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::HI,
+        v,
+        z,
+        &wqm
+    ));
+    assert!(!insert_scoped(
+        &mut state,
+        &mut visited,
+        HalfFaithful::HI,
+        v,
+        x,
+        &wqm
+    ));
+    assert_eq!(state.scoped_of(HalfFaithful::HI, v), Some(z));
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn sdwa_ext(
+    src0: u32,
+    s0: bool,
+    src0_sel: u32,
+    src0_sext: bool,
+    src0_neg: bool,
+    src0_abs: bool,
+    src1_sel: u32,
+    src1_sext: bool,
+    src1_neg: bool,
+    src1_abs: bool,
+    dst_sel: u32,
+    dst_unused: u32,
+    clamp: bool,
+    omod: u32,
+) -> u32 {
+    src0 | (dst_sel << 8)
+        | (dst_unused << 11)
+        | ((clamp as u32) << 13)
+        | (omod << 14)
+        | (src0_sel << 16)
+        | ((src0_sext as u32) << 19)
+        | ((src0_neg as u32) << 20)
+        | ((src0_abs as u32) << 21)
+        | ((s0 as u32) << 23)
+        | (src1_sel << 24)
+        | ((src1_sext as u32) << 27)
+        | ((src1_neg as u32) << 28)
+        | ((src1_abs as u32) << 29)
+}
+
+#[test]
+fn scoped_mask_equivalent_copies_terminate() {
+    // Two distinct mutually equivalent mask Values created from narrowed EXEC
+    // (`s_mov_b64` / `s_wqm_b64` copies) reach `insert_scoped` for the same
+    // `(v, half)` via partial-half SDWA preserve writes (the `p_old`/`cm` path).
+    let mut words = vec![
+        sop1(0x04, 12, EXEC_LO),      // s_mov_b64 s[12:13], exec (save covered mask)
+        sop1(0x0A, EXEC_LO, EXEC_LO), // s_wqm_b64 exec, exec (WqmWide init of v2)
+        vop1(0x01, 2, 128),           // v_mov_b32 v2, 0 (initial full-faithful dst)
+        sop1(0x04, EXEC_LO, 12),      // s_mov_b64 exec, s[12:13]
+        vopc(0x14, 240, 0),           // v_cmpx_gt_f32 0.5, v0 -> narrow HelperOff M1
+        sop1(0x04, 4, EXEC_LO),       // s_mov_b64 s[4:5], exec -> copy M2
+        0x7E04_02F9,                  // v_mov_b32_sdwa v2, v0 src0:WORD_0 dst:WORD_0 PRESERVE
+        sdwa_ext(
+            0, false, 4, false, false, false, 6, false, false, false, 4, 2, false, 0,
+        ),
+        sop1(0x04, 6, 4),       // s_mov_b64 s[6:7], s[4:5] -> copy M3
+        sop1(0x04, EXEC_LO, 6), // s_mov_b64 exec, s[6:7] -> restore equivalent mask
+        sop1(0x0A, 8, 4),       // s_wqm_b64 s[8:9], s[4:5] (wqm_sources edge)
+        0x7E04_02F9,            // v_mov_b32_sdwa v2, v0 src0:WORD_1 dst:WORD_1 PRESERVE
+        sdwa_ext(
+            0, false, 5, false, false, false, 6, false, false, false, 5, 2, false, 0,
+        ),
+        sop1(0x04, EXEC_LO, 8), // s_mov_b64 exec, s[8:9]
+        vop1(0x01, 3, 256 + 2), // v_mov_b32 v3, v2
+    ];
+    words.extend_from_slice(&exp_inst(0, 0xF, 3, 3, 3, 3, true, true));
+    words.push(S_ENDPGM);
+
+    let m = emit_frag_policy(&words, Some([3, 3, 3, 3]), 0, HelperLanePolicy::Strict)
+        .expect("equivalent scoped masks must terminate cleanly with sound HelperFaithful");
+    dump_module("helper_lane_scoped_equiv_masks", &m.words);
+    assert!(
+        opcodes(&m.words).contains(&OP_STORE),
+        "emitted module must produce fragment output"
+    );
+
+    // Also assert exact HelperFaithful directly on the program: the final v2
+    // written under equivalent narrowed HelperOff mask remains full-faithful
+    // (or scoped cleanly without dropping termination/soundness).
+    let program = build(&words, false);
+    let wqm = crate::spirv::wqm::analyze_wqm(&program, Stage::Fragment, false).expect("wqm");
+    let classes = crate::spirv::helper_lane::FragmentExecClasses::new(&program, &wqm, true);
+    let faithful_seeds: std::collections::HashSet<Value> = program
+        .inputs
+        .iter()
+        .filter(|(r, _)| *r == Reg::V(0))
+        .map(|&(_, v)| v)
+        .collect();
+    let const_u32 = std::collections::HashMap::new();
+    let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+        &program,
+        &const_u32,
+        false,
+        None,
+        Stage::Fragment,
+    );
+    let hf = classes.helper_faithful_with(
+        &program,
+        &wqm,
+        false,
+        true,
+        &faithful_seeds,
+        &const_u32,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
+        &crate::spirv::pc_rel::PcRelPlan::default(),
+        &[],
+        &[],
+        &unlaunched,
+    );
+    let v2_val = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| i.write(Reg::V(2)))
+        .last()
+        .expect("v2 write");
+    let v3_val = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|i| i.write(Reg::V(3)))
+        .expect("v3 write");
+    let s8_val = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|i| {
+            (i.name() == "s_wqm_b64")
+                .then(|| i.write(Reg::S(8)))
+                .flatten()
+        })
+        .expect("s_wqm_b64 write");
+    assert!(
+        hf.is_full(v2_val),
+        "v2 (full seed preserved across equivalent HelperOff SDWA halves) must be full-faithful"
+    );
+    assert!(
+        hf.is_faithful_on(
+            v3_val,
+            crate::spirv::helper_lane::HalfFaithful::FULL,
+            s8_val,
+            &wqm
+        ),
+        "v3 copied from v2 under s_wqm mask must be faithful on that mask"
+    );
+}
+
+#[test]
+fn vgpr_phi_equivalent_scope_arms_terminate() {
+    // Diverging branch + merge with a VGPR phi whose arms execute under
+    // distinct mutually equivalent masks (`v_cmpx` + `s_mov_b64` / `s_and_saveexec_b64`
+    // + `s_wqm_b64`), exercising `phi_scope_lo`/`phi_scope_hi` in the outer
+    // pruned-GFP loop.
+    let mut words = vec![
+        vop1(0x01, 2, 128),           // 0: v_mov_b32 v2, 0
+        vopc(0x14, 240, 0),           // 1: v_cmpx_gt_f32 0.5, v0 (M1)
+        sop1(0x04, 4, EXEC_LO),       // 2: s_mov_b64 s[4:5], exec (M2)
+        sop1(0x04, 6, 4),             // 3: s_mov_b64 s[6:7], s[4:5] (M3)
+        sop1(0x24, 8, 6),             // 4: s_and_saveexec_b64 s[8:9], s[6:7]
+        0xBF88_0004,                  // 5: s_cbranch_execz +4 -> word 10 (else/merge)
+        vop1(0x01, 2, 256),           // 6: v_mov_b32 v2, v0 (arm A under M3-equiv)
+        sop1(0x04, EXEC_LO, 8),       // 7: s_mov_b64 exec, s[8:9]
+        0xBF82_0003,                  // 8: s_branch +3 -> word 12 (merge)
+        sop1(0x03, 10, 128),          // 9: nop filler (unreachable)
+        sop1(0x04, EXEC_LO, 4),       // 10: s_mov_b64 exec, s[4:5] (arm B under M2-equiv)
+        vop1(0x01, 2, 256),           // 11: v_mov_b32 v2, v0
+        sop1(0x04, EXEC_LO, 6),       // 12: s_mov_b64 exec, s[6:7] (merge)
+        sop1(0x0A, EXEC_LO, EXEC_LO), // 13: s_wqm_b64 exec, exec
+        vop1(0x01, 3, 256 + 2),       // 14: v_mov_b32 v3, v2
+    ];
+    words.extend_from_slice(&exp_inst(0, 0xF, 3, 3, 3, 3, true, true));
+    words.push(S_ENDPGM);
+
+    let m = emit_frag_policy(&words, Some([3, 3, 3, 3]), 0, HelperLanePolicy::Strict)
+        .expect("VGPR phi with equivalent scope arms must terminate cleanly");
+    dump_module("helper_lane_phi_equiv_scopes", &m.words);
+    assert!(
+        opcodes(&m.words).contains(&OP_STORE),
+        "emitted module must produce fragment output"
+    );
+}
+
+#[test]
+fn large_single_block_fragment_helper_faithful_completes() {
+    // Large single-block fragment shader with interleaved EXEC updates and a
+    // scratch store/load pair: exercises the precomputed `exec_class`,
+    // `exec_m`, `exec_faithful_source`, and `scratch_stores` paths without
+    // wall-clock timing assertions.
+    let build_large = |faithful_store: bool| -> Vec<u32> {
+        let mut words = vec![
+            sop1(0x04, 12, EXEC_LO),      // s_mov_b64 s[12:13], exec
+            sop1(0x0A, EXEC_LO, EXEC_LO), // s_wqm_b64 exec, exec
+            sop1(0x03, 10, 128),          // s_mov_b32 s10, 0
+            vop1(0x01, 5, 242),           // v_mov_b32 v5, 1.0
+        ];
+        // ~600 instructions in one basic block, toggling EXEC periodically.
+        for i in 0..200u32 {
+            words.push(vop1(0x01, 4, 128 + (i & 31))); // v_mov_b32 v4, imm
+            if i % 25 == 0 {
+                words.push(sop1(0x04, 14, EXEC_LO)); // s_mov_b64 s[14:15], exec
+                words.push(sop1(0x04, EXEC_LO, 14)); // s_mov_b64 exec, s[14:15]
+            }
+            words.push(vop1(0x01, 5, 256 + 5)); // v_mov_b32 v5, v5
+        }
+        // Scratch store (v5 = faithful 1.0, or v7 = undef/unfaithful) + load.
+        let store_src = if faithful_store { 5 } else { 7 };
+        words.extend([
+            0xDC70_4000, // scratch_store_dword off, v{store_src}, s10
+            (10 << 16) | (store_src << 8),
+            0xDC30_4000, // scratch_load_dword v6, off, s10
+            (6 << 24) | (10 << 16),
+            sop2(0x0F, EXEC_LO, EXEC_LO, 12), // s_and_b64 exec, exec, s[12:13]
+            0x7E04_02FA,                      // v_mov_b32_dpp v2, v6 quad_perm:[1,1,1,1] fi:1
+            dpp16_ext(0x055, 0xF, 0xF, false, true, 6),
+            sop1(0x04, EXEC_LO, 12), // s_mov_b64 exec, s[12:13]
+        ]);
+        words.extend_from_slice(&exp_inst(0, 0xF, 2, 2, 2, 2, true, true));
+        words.push(S_ENDPGM);
+        words
+    };
+
+    let faithful = build_large(true);
+    let m = emit_frag_policy(&faithful, Some([2, 2, 2, 2]), 0, HelperLanePolicy::Strict)
+        .expect("large single-block shader with faithful scratch must succeed");
+    assert!(
+        opcodes(&m.words).contains(&OP_STORE),
+        "large faithful shader must emit fragment output"
+    );
+
+    let unfaithful = build_large(false);
+    assert_refused_what(
+        emit_frag_policy(&unfaithful, Some([2, 2, 2, 2]), 0, HelperLanePolicy::Strict),
+        "dpp helper lane",
+    );
+}
