@@ -947,7 +947,7 @@ fn compute_helper_uniform(
 /// A value's half is faithful when EFEM's translation and RDNA 2 hardware
 /// hold the exact same 16 bits on every lane of every launched 2x2 quad
 /// (covered AND initial helper).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub(super) struct HalfFaithful(u8);
 
 impl HalfFaithful {
@@ -3126,8 +3126,9 @@ fn eval_vgpr_phi_scope(
     })
 }
 
-fn insert_scoped(
+pub(super) fn insert_scoped(
     state: &mut HelperFaithful,
+    visited: &mut HashMap<(Value, HalfFaithful), HashSet<Value>>,
     half: HalfFaithful,
     v: Value,
     scope: Value,
@@ -3138,16 +3139,38 @@ fn insert_scoped(
     }
     let prev = state.scoped_of(half, v);
     let next = match prev {
-        None => scope,
+        None => {
+            if visited
+                .get(&(v, half))
+                .is_some_and(|seen| seen.contains(&scope))
+            {
+                return false;
+            }
+            scope
+        }
         Some(ps) if ps == scope => return false,
-        Some(ps) if state.mask_sub_of(ps, scope, wqm) => scope,
-        Some(_) => return false,
+        Some(ps) => {
+            if visited
+                .get(&(v, half))
+                .is_some_and(|seen| seen.contains(&scope))
+            {
+                return false;
+            }
+            if state.mask_sub_of(ps, scope, wqm) && !state.mask_sub_of(scope, ps, wqm) {
+                scope
+            } else {
+                return false;
+            }
+        }
     };
     if half == HalfFaithful::LO {
         state.scoped_lo.insert(v, next);
     } else if half == HalfFaithful::HI {
         state.scoped_hi.insert(v, next);
+    } else {
+        return false;
     }
+    visited.entry((v, half)).or_default().insert(next);
     true
 }
 
@@ -3193,6 +3216,7 @@ fn compute_helper_faithful(
         exempt_readlane,
     );
     let exec_lo = Reg::S(crate::ir::EXEC);
+    let exec_hi = Reg::S(crate::ir::EXEC + 1);
     let m0 = Reg::S(crate::ir::M0);
 
     // Base seeds: entry EXEC for `masks`, declared SGPR/Fragment inputs for `values`.
@@ -3265,6 +3289,118 @@ fn compute_helper_faithful(
         }
     }
 
+    // Precompute per-instruction EXEC metadata and scratch store sites once
+    // before `run_forward` to avoid `O(L^2)` backward scans and full-program
+    // scratch rescans on every fixpoint pass.
+    #[derive(Clone, Copy)]
+    enum ExecFaithfulSource {
+        Never,
+        Pair { lo: Value, hi: Option<Value> },
+        Entry,
+    }
+    let num_blocks = program.blocks.len();
+    let mut pre_exec_class: Vec<Vec<ExecClass>> = Vec::with_capacity(num_blocks);
+    let mut pre_exec_m: Vec<Vec<Option<Value>>> = Vec::with_capacity(num_blocks);
+    let mut pre_exec_faithful: Vec<Vec<ExecFaithfulSource>> = Vec::with_capacity(num_blocks);
+    let mut scratch_stores: Vec<(usize, usize)> = Vec::new();
+    for (bi, block) in program.blocks.iter().enumerate() {
+        let len = block.insts.len();
+        let mut block_ec = Vec::with_capacity(len);
+        let mut block_em = Vec::with_capacity(len);
+        let mut block_ef = Vec::with_capacity(len);
+        let mut cur_class = entry_classes[bi];
+        let phi_exec = block
+            .phis
+            .iter()
+            .find(|p| p.reg == exec_lo)
+            .map(|p| p.value);
+        let mut last_exec_val: Option<Value> = None;
+        let mut last_exec_pair: Option<(Value, Option<Value>)> = None;
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if matches!(
+                parse_scratch(inst.name()),
+                Some(ScratchOp::StoreDwords(_) | ScratchOp::StoreSubword { .. })
+            ) {
+                scratch_stores.push((bi, ii));
+            }
+            let read_lo = inst.read(exec_lo);
+            let ec = if let Some(v) = read_lo {
+                classes.get(&v).copied().unwrap_or(ExecClass::Unsafe)
+            } else {
+                cur_class
+            };
+            block_ec.push(ec);
+
+            let em = read_lo
+                .or(last_exec_val)
+                .or(phi_exec)
+                .map(|ev| meta.exec_scope_key(ev))
+                .or(meta.entry_exec_canon[bi]);
+            block_em.push(em);
+
+            let ef = if let Some(v_lo) = read_lo {
+                let v_hi = inst.read(exec_hi);
+                let ok = (!program.wave64 || v_hi.is_some())
+                    && unlaunched_masks.read_exec_unlaunched_zero(program, inst, (bi, ii));
+                if ok {
+                    ExecFaithfulSource::Pair { lo: v_lo, hi: v_hi }
+                } else {
+                    ExecFaithfulSource::Never
+                }
+            } else {
+                let w32_hi_ok = program.wave64
+                    || unlaunched_masks.wave32_exec_hi_at.get(&(bi, ii))
+                        == Some(&UnlaunchedBits::Zero);
+                if !w32_hi_ok {
+                    ExecFaithfulSource::Never
+                } else if let Some((prev_lo, prev_hi)) = last_exec_pair {
+                    let partial_ok =
+                        unlaunched_masks
+                            .partial_active
+                            .as_ref()
+                            .is_none_or(|partial| {
+                                partial.get(&prev_lo) == Some(&UnlaunchedBits::Zero)
+                                    && (!program.wave64
+                                        || prev_hi.is_some_and(|hi| {
+                                            partial.get(&hi) == Some(&UnlaunchedBits::Zero)
+                                        }))
+                            });
+                    if partial_ok && (!program.wave64 || prev_hi.is_some()) {
+                        ExecFaithfulSource::Pair {
+                            lo: prev_lo,
+                            hi: prev_hi,
+                        }
+                    } else {
+                        ExecFaithfulSource::Never
+                    }
+                } else {
+                    ExecFaithfulSource::Entry
+                }
+            };
+            block_ef.push(ef);
+
+            if let Some(v_lo) = last_write(inst, exec_lo) {
+                cur_class = classes.get(&v_lo).copied().unwrap_or(ExecClass::Unsafe);
+                last_exec_val = Some(v_lo);
+                last_exec_pair = Some((v_lo, last_write(inst, exec_hi)));
+            }
+        }
+        pre_exec_class.push(block_ec);
+        pre_exec_m.push(block_em);
+        pre_exec_faithful.push(block_ef);
+    }
+    let exec_faithful_pre =
+        |bi: usize, ii: usize, masks: &HashSet<Value>, entry_exec_faithful: &[bool]| -> bool {
+            match pre_exec_faithful[bi][ii] {
+                ExecFaithfulSource::Never => false,
+                ExecFaithfulSource::Pair { lo, hi } => {
+                    masks.contains(&lo)
+                        && (!program.wave64 || hi.is_some_and(|h| masks.contains(&h)))
+                }
+                ExecFaithfulSource::Entry => entry_exec_faithful[bi],
+            }
+        };
+
     // Inner monotone evaluation parameterized by current phi budgets/scopes.
     // When `use_phi_budgets == false`, phis start empty (non-cyclic base reachability).
     let run_forward = |active_mask_phis: &HashSet<Value>,
@@ -3284,6 +3420,7 @@ fn compute_helper_faithful(
             entry_exec_canon: meta.entry_exec_canon.clone(),
         };
         let mut scc_faithful: HashSet<Value> = HashSet::new();
+        let mut visited_scopes: HashMap<(Value, HalfFaithful), HashSet<Value>> = HashMap::new();
         if use_phi_budgets {
             state.masks.extend(active_mask_phis.iter().copied());
             for (&p, &bits) in phi_budget {
@@ -3295,6 +3432,10 @@ fn compute_helper_faithful(
                 for (&p, &s) in slo {
                     if !state.has(p, HalfFaithful::LO) {
                         state.scoped_lo.insert(p, s);
+                        visited_scopes
+                            .entry((p, HalfFaithful::LO))
+                            .or_default()
+                            .insert(s);
                     }
                 }
             }
@@ -3302,6 +3443,10 @@ fn compute_helper_faithful(
                 for (&p, &s) in shi {
                     if !state.has(p, HalfFaithful::HI) {
                         state.scoped_hi.insert(p, s);
+                        visited_scopes
+                            .entry((p, HalfFaithful::HI))
+                            .or_default()
+                            .insert(s);
                     }
                 }
             }
@@ -3311,25 +3456,14 @@ fn compute_helper_faithful(
             let mut changed = false;
             let entry_exec_faithful =
                 compute_entry_exec_faithful(program, &state.masks, classes, unlaunched_masks);
-            let scratch_all_faithful = program.blocks.iter().enumerate().all(|(bi, block)| {
-                block.insts.iter().enumerate().all(|(ii, inst)| {
-                    if !matches!(
-                        parse_scratch(inst.name()),
-                        Some(ScratchOp::StoreDwords(_) | ScratchOp::StoreSubword { .. })
-                    ) {
-                        return true;
-                    }
-                    let ec = exec_class_at(program, classes, entry_classes, bi, ii);
-                    let exec_ok = ec == ExecClass::WqmWide
-                        || (uses_exec
-                            && meta.exec_faithful_at(bi, ii, &state.masks, &entry_exec_faithful));
-                    let exec_m = meta
-                        .exec_val_at(bi, ii)
-                        .map(|ev| meta.exec_scope_key(ev))
-                        .or(meta.entry_exec_canon[bi]);
-                    let get_v = |v| state.faithful_halves_on_at(v, exec_m, meta.wqm, bi);
-                    exec_ok && scratch_store_operands_ok(&meta, inst, &get_v)
-                })
+            let scratch_all_faithful = scratch_stores.iter().all(|&(bi, ii)| {
+                let inst = &program.blocks[bi].insts[ii];
+                let ec = pre_exec_class[bi][ii];
+                let exec_ok = ec == ExecClass::WqmWide
+                    || (uses_exec && exec_faithful_pre(bi, ii, &state.masks, &entry_exec_faithful));
+                let exec_m = pre_exec_m[bi][ii];
+                let get_v = |v| state.faithful_halves_on_at(v, exec_m, meta.wqm, bi);
+                exec_ok && scratch_store_operands_ok(&meta, inst, &get_v)
             });
 
             for (bi, block) in program.blocks.iter().enumerate() {
@@ -3441,8 +3575,14 @@ fn compute_helper_faithful(
                                 use_phi_budgets,
                                 cap,
                             ) {
-                                changed |=
-                                    insert_scoped(&mut state, half, phi.value, cand, meta.wqm);
+                                changed |= insert_scoped(
+                                    &mut state,
+                                    &mut visited_scopes,
+                                    half,
+                                    phi.value,
+                                    cand,
+                                    meta.wqm,
+                                );
                             }
                         }
                     }
@@ -3457,13 +3597,10 @@ fn compute_helper_faithful(
                     {
                         continue;
                     }
-                    let ec = exec_class_at(program, classes, entry_classes, bi, ii);
+                    let ec = pre_exec_class[bi][ii];
                     let exec_faithful = ec != ExecClass::Unsafe
-                        || meta.exec_faithful_at(bi, ii, &state.masks, &entry_exec_faithful);
-                    let exec_m = meta
-                        .exec_val_at(bi, ii)
-                        .map(|ev| meta.exec_scope_key(ev))
-                        .or(meta.entry_exec_canon[bi]);
+                        || exec_faithful_pre(bi, ii, &state.masks, &entry_exec_faithful);
+                    let exec_m = pre_exec_m[bi][ii];
                     let m2_canon = exec_m.map(|em| meta.canon(em));
 
                     // 1. Mask producers (`helper_faithful_mask`) & scalar/SCC ops.
@@ -4237,18 +4374,39 @@ fn compute_helper_faithful(
                                     && let Some(ov) = old_v
                                     && let Some(p_old) = state.scoped_of_at(half, ov, bi, meta.wqm)
                                 {
-                                    changed |= insert_scoped(&mut state, half, w, p_old, meta.wqm);
+                                    changed |= insert_scoped(
+                                        &mut state,
+                                        &mut visited_scopes,
+                                        half,
+                                        w,
+                                        p_old,
+                                        meta.wqm,
+                                    );
                                 }
                             } else if ec == ExecClass::HelperOff && uses_exec {
                                 if let Some(ov) = old_v
                                     && let Some(p_old) = state.scoped_of_at(half, ov, bi, meta.wqm)
                                 {
-                                    changed |= insert_scoped(&mut state, half, w, p_old, meta.wqm);
+                                    changed |= insert_scoped(
+                                        &mut state,
+                                        &mut visited_scopes,
+                                        half,
+                                        w,
+                                        p_old,
+                                        meta.wqm,
+                                    );
                                 }
                                 if new_on_active_r.contains(half)
                                     && let Some(cm) = exec_m
                                 {
-                                    changed |= insert_scoped(&mut state, half, w, cm, meta.wqm);
+                                    changed |= insert_scoped(
+                                        &mut state,
+                                        &mut visited_scopes,
+                                        half,
+                                        w,
+                                        cm,
+                                        meta.wqm,
+                                    );
                                 }
                             } else if exec_faithful {
                                 if !sub_pres
@@ -4256,7 +4414,14 @@ fn compute_helper_faithful(
                                     && let Some(ov) = old_v
                                     && let Some(p_old) = state.scoped_of_at(half, ov, bi, meta.wqm)
                                 {
-                                    changed |= insert_scoped(&mut state, half, w, p_old, meta.wqm);
+                                    changed |= insert_scoped(
+                                        &mut state,
+                                        &mut visited_scopes,
+                                        half,
+                                        w,
+                                        p_old,
+                                        meta.wqm,
+                                    );
                                 }
                                 if new_on_active_r.contains(half)
                                     && let Some(cm) = exec_m
@@ -4292,7 +4457,14 @@ fn compute_helper_faithful(
                                             })
                                         })
                                         .unwrap_or(cm);
-                                    changed |= insert_scoped(&mut state, half, w, widest, meta.wqm);
+                                    changed |= insert_scoped(
+                                        &mut state,
+                                        &mut visited_scopes,
+                                        half,
+                                        w,
+                                        widest,
+                                        meta.wqm,
+                                    );
                                 }
                             }
                         }
@@ -4388,6 +4560,22 @@ fn compute_helper_faithful(
                 phi_scope_hi.insert(phi.value, s);
             }
         }
+    }
+
+    // Seed seen-scope history for the lifetime of `compute_helper_faithful` so
+    // non-transitive cycles in `mask_sub_of` can never oscillate the outer loop.
+    let mut seen_phi_scopes: HashMap<(Value, HalfFaithful), HashSet<Value>> = HashMap::new();
+    for (&p, &s) in &phi_scope_lo {
+        seen_phi_scopes
+            .entry((p, HalfFaithful::LO))
+            .or_default()
+            .insert(s);
+    }
+    for (&p, &s) in &phi_scope_hi {
+        seen_phi_scopes
+            .entry((p, HalfFaithful::HI))
+            .or_default()
+            .insert(s);
     }
 
     // Pruned greatest fixpoint outer loop.
@@ -4508,10 +4696,25 @@ fn compute_helper_faithful(
                             _ => None,
                         };
                         match next_s {
-                            Some(ns) if ns == old_s => {}
-                            Some(ns) if conv.mask_sub_of(ns, old_s, meta.wqm) => {
-                                scope_map.insert(phi.value, ns);
-                                pruned = true;
+                            Some(ns)
+                                if ns == old_s
+                                    || (conv.mask_sub_of(ns, old_s, meta.wqm)
+                                        && conv.mask_sub_of(old_s, ns, meta.wqm)) => {}
+                            Some(ns)
+                                if conv.mask_sub_of(ns, old_s, meta.wqm)
+                                    && !conv.mask_sub_of(old_s, ns, meta.wqm) =>
+                            {
+                                if seen_phi_scopes
+                                    .entry((phi.value, half))
+                                    .or_default()
+                                    .insert(ns)
+                                {
+                                    scope_map.insert(phi.value, ns);
+                                    pruned = true;
+                                } else {
+                                    scope_map.remove(&phi.value);
+                                    pruned = true;
+                                }
                             }
                             _ => {
                                 scope_map.remove(&phi.value);
