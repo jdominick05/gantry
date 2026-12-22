@@ -781,13 +781,25 @@ impl VkHost {
     }
 
     /// Serialize the host's current `VkPipelineCache` bytes (`vkGetPipelineCacheData`).
+    ///
+    /// Uses a two-step raw query with fallible allocation (`try_reserve_exact`)
+    /// so an unexpectedly large cache returns `Err(GpuError::OutOfMemory)`
+    /// rather than aborting the host process, and retries boundedly on
+    /// `VK_INCOMPLETE` if the cache grows between the size query and readback.
     pub fn pipeline_cache_data(&self) -> GpuResult<Vec<u8>> {
-        unsafe {
-            self.context
-                .device
-                .get_pipeline_cache_data(self.pipeline_cache)
-        }
-        .map_err(vk_error)
+        let device = &self.context.device;
+        let get_data = device.fp_v1_0().get_pipeline_cache_data;
+        let handle = device.handle();
+        let cache = self.pipeline_cache;
+        let query_size =
+            |size: &mut usize| unsafe { get_data(handle, cache, size, std::ptr::null_mut()) };
+        let fill_data =
+            |ptr: *mut u8, size: &mut usize| unsafe { get_data(handle, cache, size, ptr.cast()) };
+        // SAFETY: `handle` and `cache` stay live for `&self`, and Vulkan's
+        // `vkGetPipelineCacheData` contract guarantees that on `VK_SUCCESS` it
+        // writes at most the caller-supplied `*pDataSize` bytes into `pData`
+        // and updates `*pDataSize` to the number of initialized bytes written.
+        unsafe { read_pipeline_cache_data(query_size, fill_data) }
     }
 
     /// Return diagnostic status recorded when the host's `VkPipelineCache` was
@@ -3066,6 +3078,68 @@ pub(crate) fn valid_pipeline_cache_blob(
     uuid: [u8; vk::UUID_SIZE],
 ) -> bool {
     validate_pipeline_cache_blob(bytes, vendor_id, device_id, uuid).is_ok()
+}
+
+/// Maximum number of size-query + fill attempts in [`VkHost::pipeline_cache_data`]
+/// when the driver returns `VK_INCOMPLETE` because the cache grew between the
+/// two calls.
+const PIPELINE_CACHE_DATA_MAX_ATTEMPTS: usize = 3;
+
+/// Two-step fallible `vkGetPipelineCacheData` loop.
+///
+/// Extracted over closures so the `VK_INCOMPLETE` retry, zero-length short
+/// circuit, fallible allocation (`try_reserve_exact`), and out-of-bounds
+/// written-length guard are unit-testable without a Vulkan device.
+///
+/// # Safety
+///
+/// Whenever `fill_data(ptr, written_size)` returns `vk::Result::SUCCESS` with
+/// `*written_size <= initial_written_size`, it must have initialized the first
+/// `*written_size` bytes at `ptr` and must not have written past
+/// `initial_written_size` bytes.
+unsafe fn read_pipeline_cache_data(
+    mut query_size: impl FnMut(&mut usize) -> vk::Result,
+    mut fill_data: impl FnMut(*mut u8, &mut usize) -> vk::Result,
+) -> GpuResult<Vec<u8>> {
+    for _ in 0..PIPELINE_CACHE_DATA_MAX_ATTEMPTS {
+        let mut size: usize = 0;
+        let size_result = query_size(&mut size);
+        if size_result != vk::Result::SUCCESS {
+            return Err(vk_error(size_result));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| GpuError::OutOfMemory)?;
+
+        let mut written_size = size;
+        let data_result = fill_data(bytes.as_mut_ptr(), &mut written_size);
+        match data_result {
+            vk::Result::SUCCESS => {
+                if written_size > size || written_size > bytes.capacity() {
+                    return Err(GpuError::OutOfRange);
+                }
+                // SAFETY: `try_reserve_exact(size)` reserved at least `size` bytes,
+                // we verified `written_size <= size` and `written_size <= bytes.capacity()`,
+                // and `fill_data`'s caller contract guarantees that `0..written_size`
+                // bytes were initialized before returning `VK_SUCCESS`.
+                unsafe {
+                    bytes.set_len(written_size);
+                }
+                return Ok(bytes);
+            }
+            vk::Result::INCOMPLETE => {
+                drop(bytes);
+            }
+            other => return Err(vk_error(other)),
+        }
+    }
+
+    Err(vk_error(vk::Result::INCOMPLETE))
 }
 
 /// Probe the serialized byte size of `cache` via `vkGetPipelineCacheData` with
