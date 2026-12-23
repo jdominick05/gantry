@@ -474,6 +474,7 @@ pub(super) fn emit_stage_with_emit_options(
         read_blocks: &read_blocks,
         phi_uses: &phi_uses,
         values: &setup.values,
+        scratch_undef_sgprs: &setup.scratch_undef_sgprs,
         mask_high: &setup.mask_high,
         lane_varying: &setup.lane_varying,
         unlaunched_masks: &setup.unlaunched_masks,
@@ -707,6 +708,9 @@ pub(super) struct StageEmit<'a> {
     read_blocks: &'a HashMap<Value, Vec<usize>>,
     phi_uses: &'a HashMap<Value, Vec<(usize, usize)>>,
     values: &'a std::collections::HashSet<Value>,
+    /// Unbound scratch GP SGPR inputs at/above `Io::initialized_sgprs`, emitted
+    /// as `OpUndef` and refused if dereferenced as a pointer/descriptor/offset.
+    scratch_undef_sgprs: &'a std::collections::HashSet<Value>,
     /// Values in the high dword of a saved mask pair: not a whole mask.
     mask_high: &'a std::collections::HashSet<Value>,
     /// Values that can differ between the lanes of a wave (`lane_varying_values`).

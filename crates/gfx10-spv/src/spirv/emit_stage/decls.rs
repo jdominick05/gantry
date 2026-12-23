@@ -138,6 +138,7 @@ pub(super) fn emit_declarations(
         scratch_dwords,
         movrel_vgprs,
         ref values,
+        ref scratch_undef_sgprs,
         ref types,
         ..
     } = setup;
@@ -1653,28 +1654,28 @@ pub(super) fn emit_declarations(
         );
     }
 
-    if keeps_old {
-        // A VGPR read before it is written has no defined value, and neither
-        // does VCC. Their old values matter only where EXEC masks a write or
-        // where a DPP keeps the old destination, and any value is as wrong as
-        // the hardware's, so they get an OpUndef instead of an undefined id. A
-        // GPR that `io` binds to a thread id, push constant or group id is
-        // defined by that load.
-        for (reg, value) in &program.inputs {
-            if (is_vcc_reg(*reg) || matches!(reg, Reg::V(_)))
-                && !thread_ids.iter().any(|(id, _)| id == value)
-                && !group_ids.iter().any(|(id, _)| id == value)
-                && !graphics.defined_vgprs.contains(value)
-            {
-                let slot = slots[value];
-                // Mask inputs are per-invocation booleans; ordinary dwords are u32.
-                let ty = if types.get(value).copied() == Some(Ty::Bool) {
-                    bool_type
-                } else {
-                    u32_type
-                };
-                writer.op(OP_UNDEF, &[ty, slot]);
-            }
+    // A VGPR or VCC read before it is written under `keeps_old`, or an unbound
+    // scratch GP SGPR at/above `Io::initialized_sgprs`, has no defined value on
+    // entry, so it gets an OpUndef instead of an undefined id. A GPR that `io`
+    // binds to a thread id, push constant, group id, or graphics input is
+    // defined by that load. The scratch-SGPR arm sits outside `keeps_old` so
+    // conditional-write shaders without a keep-old instruction still emit it.
+    for (reg, value) in &program.inputs {
+        let is_old_undef = keeps_old
+            && (is_vcc_reg(*reg) || matches!(reg, Reg::V(_)))
+            && !thread_ids.iter().any(|(id, _)| id == value)
+            && !group_ids.iter().any(|(id, _)| id == value)
+            && !graphics.defined_vgprs.contains(value);
+        let is_scratch_undef = scratch_undef_sgprs.contains(value);
+        if is_old_undef || is_scratch_undef {
+            let slot = slots[value];
+            // Mask inputs are per-invocation booleans; ordinary dwords are u32.
+            let ty = if types.get(value).copied() == Some(Ty::Bool) {
+                bool_type
+            } else {
+                u32_type
+            };
+            writer.op(OP_UNDEF, &[ty, slot]);
         }
     }
     let ladder_undefs = (!plan.ladders.is_empty()).then(|| {

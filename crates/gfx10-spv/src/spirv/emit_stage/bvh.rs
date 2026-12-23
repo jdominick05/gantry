@@ -206,7 +206,7 @@ impl StageEmit<'_> {
             offset,
             what: "bvh descriptor",
         })?;
-        if !defined.contains(&value) {
+        if !defined.contains(&value) || self.scratch_undef_sgprs.contains(&value) {
             return Err(ShaderError::Unsupported {
                 offset,
                 what: "bvh descriptor is not defined",

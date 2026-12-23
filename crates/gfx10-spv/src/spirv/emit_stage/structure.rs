@@ -1050,6 +1050,9 @@ impl StageEmit<'_> {
                 }
             }
         }
+        // Unbound scratch GP SGPRs at/above `Io::initialized_sgprs` are defined
+        // by `OpUndef` in the constants section regardless of `keeps_old`.
+        defined.extend(self.scratch_undef_sgprs.iter().copied());
         Ok(())
     }
 

@@ -159,7 +159,7 @@ impl StageEmit<'_> {
         let value = inst
             .read(Reg::S(code))
             .ok_or(ShaderError::Unsupported { offset, what })?;
-        if !defined.contains(&value) {
+        if !defined.contains(&value) || self.scratch_undef_sgprs.contains(&value) {
             return Err(ShaderError::Unsupported {
                 offset,
                 what: undefined,
