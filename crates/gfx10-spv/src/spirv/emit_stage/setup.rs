@@ -63,6 +63,7 @@ pub(super) struct PreparedStage {
     pub(super) movrel_vgprs: Option<u32>,
     pub(super) movrel_regs: [bool; 256],
     pub(super) values: std::collections::HashSet<Value>,
+    pub(super) scratch_undef_sgprs: std::collections::HashSet<Value>,
     pub(super) types: HashMap<Value, Ty>,
 }
 
@@ -76,6 +77,14 @@ pub(super) fn prepare_stage(
 ) -> Result<PreparedStage, ShaderError> {
     if program.blocks.is_empty() {
         return Err(ShaderError::Malformed("program has no blocks"));
+    }
+    if let Some(n) = io.initialized_sgprs
+        && n > crate::ir::VCC
+    {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "initialized sgprs",
+        });
     }
     // #371: `s_setreg` forms are exact no-ops or precise refusals, and the
     // MODE `FP_ROUND[3:2]` writes are tracked against the caller's initial
@@ -1328,6 +1337,47 @@ pub(super) fn prepare_stage(
             }
         }
     }
+    let mut scratch_undef_sgprs: std::collections::HashSet<Value> =
+        std::collections::HashSet::new();
+    if let Some(n) = io.initialized_sgprs {
+        let is_live_entry_phi_input = |reg: Reg| {
+            plan.entry_preheader
+                && program.blocks[0]
+                    .phis
+                    .iter()
+                    .any(|phi| phi.reg == reg && live.contains(&phi.value))
+        };
+        for &(reg, value) in &program.inputs {
+            let Reg::S(code) = reg else { continue };
+            if code >= crate::ir::VCC {
+                continue;
+            }
+            if !(live.contains(&value) || is_live_entry_phi_input(reg)) {
+                continue;
+            }
+            let is_bound = sgprs.iter().any(|&(_, v, _)| v == value)
+                || thread_ids.iter().any(|&(v, _)| v == value)
+                || group_ids.iter().any(|&(v, _)| v == value)
+                || io.inputs.iter().any(|&(v, _)| v == value);
+            if is_bound {
+                continue;
+            }
+            if code < n {
+                let offset = program
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .find(|inst| inst.reads.iter().any(|&(r, v)| r == reg && v == value))
+                    .map_or(program.blocks[0].offset, |inst| inst.machine.offset);
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "undefined sgpr input",
+                });
+            }
+            scratch_undef_sgprs.insert(value);
+            values.insert(value);
+        }
+    }
 
     Ok(PreparedStage {
         rtz_interp_p2,
@@ -1391,6 +1441,7 @@ pub(super) fn prepare_stage(
         movrel_vgprs,
         movrel_regs,
         values,
+        scratch_undef_sgprs,
         types,
     })
 }

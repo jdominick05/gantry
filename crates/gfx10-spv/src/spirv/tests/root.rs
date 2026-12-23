@@ -2278,3 +2278,461 @@ fn texsample_3d_root_program_emits_and_runs() {
         );
     }
 }
+
+fn has_spirv_undef(words: &[u32]) -> bool {
+    let mut i = 5;
+    while i < words.len() {
+        let len = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if len == 0 {
+            break;
+        }
+        if op == 1 {
+            return true;
+        }
+        i += len;
+    }
+    false
+}
+
+fn promote_loop_header_to_entry(mut program: Program) -> Program {
+    assert_eq!(program.blocks[0].offset, 0);
+    program.blocks.remove(0);
+    for block in &mut program.blocks {
+        let mut kept_preds = Vec::with_capacity(block.preds.len());
+        let mut kept_pos = Vec::with_capacity(block.preds.len());
+        for (pos, &pred) in block.preds.iter().enumerate() {
+            if pred != 0 {
+                kept_preds.push(pred - 1);
+                kept_pos.push(pos);
+            }
+        }
+        block.preds = kept_preds;
+        for phi in &mut block.phis {
+            phi.args = kept_pos.iter().map(|&pos| phi.args[pos]).collect();
+        }
+        block.exit = match block.exit {
+            Exit::Jump(t) => Exit::Jump(t - 1),
+            Exit::Branch { taken, not_taken } => Exit::Branch {
+                taken: taken - 1,
+                not_taken: not_taken - 1,
+            },
+            other => other,
+        };
+    }
+    program
+}
+
+#[test]
+fn initialized_sgprs_scratch_branch_and_loop_wave32_and_wave64() {
+    let root = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+
+    // Branch + loop conditionally writing s37/s38 (no keeps_old instruction),
+    // merged through phis with entry s37/s38, and read by s_cmp_eq_u32 and
+    // v_add_nc_u32.
+    let words = [
+        0xBF06_8000,                 //  0: s_cmp_eq_u32 s0, 0
+        0xBF85_0002,                 //  1: s_cbranch_scc1 -> 4
+        s_mov_const(37, 0x85),       //  2: s_mov_b32 s37, 5
+        s_mov_const(38, 0x87),       //  3: s_mov_b32 s38, 7
+        0x8004_8080,                 //  4: s_add_u32 s4, 0, 0 (loop counter)
+        0xBF0A_0104,                 //  5: loop hdr: s_cmp_lt_u32 s4, s1
+        0xBF84_0006,                 //  6: s_cbranch_scc0 -> 13 (exit)
+        0xBF06_8004,                 //  7: s_cmp_eq_u32 s4, 0
+        0xBF85_0002,                 //  8: s_cbranch_scc1 -> 11
+        0x8025_8125,                 //  9: s_add_u32 s37, s37, 1
+        0x8026_8226,                 // 10: s_add_u32 s38, s38, 2
+        0x8004_8104,                 // 11: s_add_u32 s4, s4, 1
+        0xBF82_FFF8,                 // 12: s_branch -> 5
+        0xBF06_2625,                 // 13: exit: s_cmp_eq_u32 s37, s38
+        0x4A00_0025,                 // 14: v_add_nc_u32 v0, s37, v0
+        0x4A00_0026,                 // 15: v_add_nc_u32 v0, s38, v0
+        v_mov_const(1, 0x80),        // 16: v_mov_b32 v1, 0
+        global_store(1, 0, 2, 0)[0], // 17
+        global_store(1, 0, 2, 0)[1], // 18
+        0xBF81_0000,                 // 19: s_endpgm
+    ];
+
+    for wave64 in [false, true] {
+        let program = build(&words, wave64);
+        assert!(
+            !crate::spirv::exec::program_keeps_old(&program),
+            "test shader must not set keeps_old (wave64={wave64})"
+        );
+        assert!(
+            program
+                .inputs
+                .iter()
+                .any(|&(r, _)| r == Reg::S(37)),
+            "expected entry s37 input"
+        );
+        assert!(
+            program
+                .inputs
+                .iter()
+                .any(|&(r, _)| r == Reg::S(38)),
+            "expected entry s38 input"
+        );
+        let mut io = Io {
+            initialized_sgprs: Some(16),
+            ..Io::default()
+        };
+        io.inputs.push((input_reg(&program, Reg::V(0)), crate::io::Input::ThreadIdInGroup(0)));
+        let module = emit_compute_root(&program, &io, &root, &bindings, [4, 1, 1], 0)
+            .expect("initialized_sgprs = Some(16) should emit cleanly");
+        assert!(
+            has_spirv_undef(&module.words),
+            "expected OpUndef in module (wave64={wave64})"
+        );
+        dump_module(
+            if wave64 {
+                "init_sgprs_branch_loop_w64"
+            } else {
+                "init_sgprs_branch_loop_w32"
+            },
+            &module.words,
+        );
+    }
+
+    // Also test a block-0 loop header (`plan.entry_preheader == true`) where
+    // entry s37/s38 flow through entry-preheader phis and edge checks.
+    let entry_loop_words = [
+        s_mov_sgpr(4, 0),            //  0: stripped entry pre-block
+        0xBF06_8000,                 //  4: s_cmp_eq_u32 s0, 0
+        0xBF85_0002,                 //  8: s_cbranch_scc1 -> 20
+        0x8025_8125,                 // 12: s_add_u32 s37, s37, 1
+        0x8026_8226,                 // 16: s_add_u32 s38, s38, 2
+        0xBF06_2625,                 // 20: s_cmp_eq_u32 s37, s38
+        0xBF85_FFFA,                 // 24: s_cbranch_scc1 -> 4 (back edge to header)
+        0x4A00_0025,                 // 28: v_add_nc_u32 v0, s37, v0
+        0x4A00_0026,                 // 32: v_add_nc_u32 v0, s38, v0
+        v_mov_const(1, 0x80),        // 36: v_mov_b32 v1, 0
+        global_store(1, 0, 2, 0)[0], // 40
+        global_store(1, 0, 2, 0)[1], // 44
+        0xBF81_0000,                 // 48: s_endpgm
+    ];
+    for wave64 in [false, true] {
+        let program = promote_loop_header_to_entry(build(&entry_loop_words, wave64));
+        let plan = crate::cfg::plan(&program).expect("entry loop plan");
+        assert!(plan.entry_preheader, "expected entry_preheader == true");
+        let mut io = Io {
+            initialized_sgprs: Some(16),
+            ..Io::default()
+        };
+        io.inputs.push((
+            input_reg(&program, Reg::V(0)),
+            crate::io::Input::ThreadIdInGroup(0),
+        ));
+        let module = emit_compute_root(&program, &io, &root, &bindings, [4, 1, 1], 0)
+            .expect("entry_preheader initialized_sgprs = Some(16) should emit cleanly");
+        assert!(has_spirv_undef(&module.words));
+        dump_module(
+            if wave64 {
+                "init_sgprs_entry_loop_w64"
+            } else {
+                "init_sgprs_entry_loop_w32"
+            },
+            &module.words,
+        );
+    }
+}
+
+#[test]
+fn initialized_sgprs_none_preserves_existing_behavior() {
+    let root = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    // Reads entry s37 directly before any conditional write.
+    let words = [
+        0xBF06_8025,                 // 0: s_cmp_eq_u32 s37, 0
+        0xBF85_0002,                 // 1: s_cbranch_scc1 -> 4
+        s_mov_const(37, 0x85),       // 2: s_mov_b32 s37, 5
+        s_mov_const(38, 0x87),       // 3: s_mov_b32 s38, 7
+        0x4A00_0025,                 // 4: v_add_nc_u32 v0, s37, v0
+        0x4A00_0026,                 // 5: v_add_nc_u32 v0, s38, v0
+        v_mov_const(1, 0x80),        // 6: v_mov_b32 v1, 0
+        global_store(1, 0, 2, 0)[0], // 7
+        global_store(1, 0, 2, 0)[1], // 8
+        0xBF81_0000,                 // 9: s_endpgm
+    ];
+    let program = build(&words, false);
+    let mut io_none = Io {
+        initialized_sgprs: None,
+        ..Io::default()
+    };
+    io_none
+        .inputs
+        .push((input_reg(&program, Reg::V(0)), crate::io::Input::ThreadIdInGroup(0)));
+    let err = emit_compute_root(&program, &io_none, &root, &bindings, [4, 1, 1], 0)
+        .expect_err("None must preserve refusal on direct unbound SGPR read");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "operand is not defined",
+                ..
+            }
+        ),
+        "unexpected error for None: {err:?}"
+    );
+
+    let mut io_some = io_none.clone();
+    io_some.initialized_sgprs = Some(16);
+    let module = emit_compute_root(&program, &io_some, &root, &bindings, [4, 1, 1], 0)
+        .expect("Some(16) should emit cleanly");
+    assert!(has_spirv_undef(&module.words));
+    dump_module("init_sgprs_direct_read_some16", &module.words);
+}
+
+#[test]
+fn initialized_sgprs_validation_and_low_unbound_refusal() {
+    let root = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+
+    // 1. n > 106 refuses cleanly.
+    let ok_words = [
+        v_mov_sgpr(0, 0),
+        v_mov_const(1, 0x80),
+        global_store(1, 0, 2, 0)[0],
+        global_store(1, 0, 2, 0)[1],
+        0xBF81_0000,
+    ];
+    let ok_program = build(&ok_words, false);
+    for bad_n in [107u8, 128, 255] {
+        let io = Io {
+            initialized_sgprs: Some(bad_n),
+            ..Io::default()
+        };
+        let err = emit_compute_root(&ok_program, &io, &root, &bindings, [1, 1, 1], 0)
+            .expect_err("n > 106 must refuse");
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 0,
+                what: "initialized sgprs",
+            }
+        );
+    }
+    // Boundary n == 106 is accepted when all live GP SGPRs are bound.
+    let io_106 = Io {
+        initialized_sgprs: Some(106),
+        ..Io::default()
+    };
+    let m106 = emit_compute_root(&ok_program, &io_106, &root, &bindings, [1, 1, 1], 0)
+        .expect("n == 106 must be accepted");
+    dump_module("init_sgprs_boundary_106", &m106.words);
+
+    // 2. Unbound GP SGPR s5 < 16 refuses cleanly.
+    let low_words = [
+        v_mov_sgpr(0, 5),
+        v_mov_const(1, 0x80),
+        global_store(1, 0, 2, 0)[0],
+        global_store(1, 0, 2, 0)[1],
+        0xBF81_0000,
+    ];
+    let low_program = build(&low_words, false);
+    let io_16 = Io {
+        initialized_sgprs: Some(16),
+        ..Io::default()
+    };
+    let err = emit_compute_root(&low_program, &io_16, &root, &bindings, [1, 1, 1], 0)
+        .expect_err("unbound s5 < 16 must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "undefined sgpr input",
+                ..
+            }
+        ),
+        "unexpected error for unbound s5: {err:?}"
+    );
+
+    // 3. Pair straddling n = 16 (s15 unbound, s16 unbound) refuses on s15.
+    let straddle_words = [
+        0x8004_100F,                 // s_add_u32 s4, s15, s16
+        v_mov_sgpr(0, 4),
+        v_mov_const(1, 0x80),
+        global_store(1, 0, 2, 0)[0],
+        global_store(1, 0, 2, 0)[1],
+        0xBF81_0000,
+    ];
+    let straddle_program = build(&straddle_words, false);
+    let err = emit_compute_root(&straddle_program, &io_16, &root, &bindings, [1, 1, 1], 0)
+        .expect_err("straddling pair with unbound s15 < 16 must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "undefined sgpr input",
+                ..
+            }
+        ),
+        "unexpected error for straddling pair: {err:?}"
+    );
+    // When s15 IS bound and only s16 is unbound, s16 lowers to OpUndef.
+    let root5 = RootBlock::layout(&[RootShape::Constants(5)], false).expect("root5");
+    let bindings_with_s15 = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+        (15u8, SgprBinding::Constant { field: 0, dword: 4 }),
+    ];
+    let m_straddle =
+        emit_compute_root(&straddle_program, &io_16, &root5, &bindings_with_s15, [1, 1, 1], 0)
+            .expect("straddling pair with bound s15 and unbound s16 must emit");
+    assert!(has_spirv_undef(&m_straddle.words));
+    dump_module("init_sgprs_straddle_s15_bound", &m_straddle.words);
+
+    // 4. Unbound s5 < 16 used only via block-0 entry_preheader phi refuses.
+    let entry_low_words = [
+        s_mov_sgpr(4, 0),            //  0: stripped entry pre-block
+        0xBF06_8000,                 //  4: s_cmp_eq_u32 s0, 0
+        0xBF85_0001,                 //  8: s_cbranch_scc1 -> 16
+        0x8005_8105,                 // 12: s_add_u32 s5, s5, 1
+        0xBF06_8005,                 // 16: s_cmp_eq_u32 s5, 0
+        0xBF85_FFFB,                 // 20: s_cbranch_scc1 -> 4
+        v_mov_sgpr(0, 5),            // 24
+        v_mov_const(1, 0x80),        // 28
+        global_store(1, 0, 2, 0)[0], // 32
+        global_store(1, 0, 2, 0)[1], // 36
+        0xBF81_0000,                 // 40
+    ];
+    let entry_low_program = promote_loop_header_to_entry(build(&entry_low_words, false));
+    assert!(crate::cfg::plan(&entry_low_program).expect("plan").entry_preheader);
+    let err = emit_compute_root(&entry_low_program, &io_16, &root, &bindings, [1, 1, 1], 0)
+        .expect_err("entry_preheader unbound s5 < 16 must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "undefined sgpr input",
+                ..
+            }
+        ),
+        "unexpected error for entry_preheader unbound s5: {err:?}"
+    );
+}
+
+#[test]
+fn initialized_sgprs_scratch_pointer_deref_refuses() {
+    let root = RootBlock::layout(&[RootShape::Constants(4)], false).expect("root");
+    let bindings = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+    ];
+    let io_16 = Io {
+        initialized_sgprs: Some(16),
+        ..Io::default()
+    };
+
+    // 1. SMEM base from unbound scratch s[38:39].
+    let smem_words = [
+        s_load(0, 10, 38, 0)[0],
+        s_load(0, 10, 38, 0)[1],
+        v_mov_sgpr(0, 10),
+        v_mov_const(1, 0x80),
+        global_store(1, 0, 2, 0)[0],
+        global_store(1, 0, 2, 0)[1],
+        0xBF81_0000,
+    ];
+    let err = emit_compute_root(&build(&smem_words, false), &io_16, &root, &bindings, [1, 1, 1], 0)
+        .expect_err("SMEM load from scratch s[38:39] must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "address component is not defined",
+                ..
+            }
+        ),
+        "unexpected SMEM base error: {err:?}"
+    );
+
+    // 2. Global memory store base from unbound scratch s[38:39].
+    let global_words = [
+        v_mov_const(0, 0x80),
+        v_mov_const(1, 0x81),
+        global_store(0, 1, 38, 0)[0],
+        global_store(0, 1, 38, 0)[1],
+        0xBF81_0000,
+    ];
+    let err = emit_compute_root(&build(&global_words, false), &io_16, &root, &bindings, [1, 1, 1], 0)
+        .expect_err("global store to scratch s[38:39] must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "address component is not defined",
+                ..
+            }
+        ),
+        "unexpected global base error: {err:?}"
+    );
+
+    // 3. Buffer descriptor (V#) from unbound scratch s[36:39].
+    let buf_words = [
+        s_buffer_load(8, 10, 36, 0)[0],
+        s_buffer_load(8, 10, 36, 0)[1],
+        v_mov_sgpr(0, 10),
+        v_mov_const(1, 0x80),
+        global_store(1, 0, 2, 0)[0],
+        global_store(1, 0, 2, 0)[1],
+        0xBF81_0000,
+    ];
+    let err = emit_compute_root(&build(&buf_words, false), &io_16, &root, &bindings, [1, 1, 1], 0)
+        .expect_err("s_buffer_load from scratch s[36:39] must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "address component is not defined"
+                    | "buffer size is not defined"
+                    | "buffer descriptor is not defined",
+                ..
+            }
+        ),
+        "unexpected buffer descriptor error: {err:?}"
+    );
+
+    // 4. SMEM soffset from unbound scratch s38 on a bound base s[2:3].
+    let soff_words = [
+        s_load_soffset(0, 10, 2, 38)[0],
+        s_load_soffset(0, 10, 2, 38)[1],
+        v_mov_sgpr(0, 10),
+        v_mov_const(1, 0x80),
+        global_store(1, 0, 2, 0)[0],
+        global_store(1, 0, 2, 0)[1],
+        0xBF81_0000,
+    ];
+    let err = emit_compute_root(&build(&soff_words, false), &io_16, &root, &bindings, [1, 1, 1], 0)
+        .expect_err("SMEM soffset from scratch s38 must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "smem soffset is not defined",
+                ..
+            }
+        ),
+        "unexpected SMEM soffset error: {err:?}"
+    );
+}

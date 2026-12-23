@@ -72,7 +72,7 @@ impl StageEmit<'_> {
                 offset: at,
                 what: "address component",
             })?;
-            if !defined.contains(&value) {
+            if !defined.contains(&value) || self.scratch_undef_sgprs.contains(&value) {
                 return Err(ShaderError::Unsupported {
                     offset: at,
                     what: "address component is not defined",
@@ -212,7 +212,7 @@ impl StageEmit<'_> {
                     offset: at,
                     what: "address component",
                 })?;
-            if !defined.contains(&hi_val) {
+            if !defined.contains(&hi_val) || self.scratch_undef_sgprs.contains(&hi_val) {
                 return Err(ShaderError::Unsupported {
                     offset: at,
                     what: "address component is not defined",
@@ -289,7 +289,7 @@ impl StageEmit<'_> {
             offset: at,
             what: "smem soffset",
         })?;
-        if !defined.contains(&value) {
+        if !defined.contains(&value) || self.scratch_undef_sgprs.contains(&value) {
             return Err(ShaderError::Unsupported {
                 offset: at,
                 what: "smem soffset is not defined",
@@ -419,7 +419,7 @@ impl StageEmit<'_> {
             offset: at,
             what: missing,
         })?;
-        if !defined.contains(&value) {
+        if !defined.contains(&value) || self.scratch_undef_sgprs.contains(&value) {
             return Err(ShaderError::Unsupported {
                 offset: at,
                 what: undefined,
@@ -478,7 +478,7 @@ impl StageEmit<'_> {
         if self.ty(value) == Ty::Bool {
             return Err(ShaderError::Unsupported { offset: at, what });
         }
-        if !defined.contains(&value) {
+        if !defined.contains(&value) || self.scratch_undef_sgprs.contains(&value) {
             return Err(ShaderError::Unsupported {
                 offset: at,
                 what: if code == crate::ir::M0 {
