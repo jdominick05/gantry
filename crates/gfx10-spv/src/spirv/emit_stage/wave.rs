@@ -4048,7 +4048,7 @@ impl StageEmit<'_> {
                 let fallback = if bound_ctrl {
                     self.zero
                 } else {
-                    self.old_dst(writer, defined, inst, dst_reg)?
+                    self.permlane_old_dst_fallback(writer, defined, inst, dst_reg)?
                 };
                 self.select(writer, self.u32_type, valid, shuffled, fallback)
             }
@@ -4130,7 +4130,7 @@ impl StageEmit<'_> {
                 let fallback = if bound_ctrl {
                     self.zero
                 } else {
-                    self.old_dst(writer, defined, inst, dst_reg)?
+                    self.permlane_old_dst_fallback(writer, defined, inst, dst_reg)?
                 };
                 self.select(writer, self.u32_type, valid, shuffled, fallback)
             }
@@ -4147,6 +4147,34 @@ impl StageEmit<'_> {
             dst
         };
         self.finish_vector(writer, defined, inst, dst_value, coerced, dst_ty)
+    }
+
+    fn is_unwritten_entry_vgpr(&self, value: Value) -> bool {
+        self.program
+            .inputs
+            .iter()
+            .any(|(reg, v)| *v == value && matches!(reg, Reg::V(_)))
+            && !self.thread_ids.iter().any(|(id, _)| *id == value)
+            && !self.group_ids.iter().any(|(id, _)| *id == value)
+            && !self.graphics.defined_vgprs.contains(&value)
+    }
+
+    fn permlane_old_dst_fallback(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        dst_reg: u8,
+    ) -> Result<u32, ShaderError> {
+        if self.helper_lane_policy == HelperLanePolicy::Approximate
+            && self.keeps_old
+            && inst
+                .read(Reg::V(dst_reg))
+                .is_some_and(|old| self.is_unwritten_entry_vgpr(old))
+        {
+            return Ok(self.zero);
+        }
+        self.old_dst(writer, defined, inst, dst_reg)
     }
 }
 

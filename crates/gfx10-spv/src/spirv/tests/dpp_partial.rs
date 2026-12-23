@@ -8848,3 +8848,359 @@ fn a_ce7_547_dead_temp_negative_soundness() {
         "Gap 2 prefill loop-carried v_x clobbered by permlane temp refused",
     );
 }
+
+#[test]
+fn wave_reduce_multi_region_dead_temp_and_opsel_58() {
+    let sop1 = |op: u32, sdst: u32, ssrc0: u32| 0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0;
+    let sop2 = |op: u32, sdst: u32, ssrc0: u32, ssrc1: u32| {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    };
+    let sopc = |op: u32, ssrc0: u32, ssrc1: u32| 0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0;
+    let sopp = |op: u32, rel: i32| 0xBF80_0000 | (op << 16) | ((rel as u32) & 0xFFFF);
+    let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | src0;
+    let vop2 =
+        |op: u32, vdst: u32, src0: u32, vsrc1: u32| (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+    let vintrp = |op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32| {
+        0xC800_0000 | (vdst << 18) | (op << 16) | (attr << 10) | (chan << 8) | vsrc
+    };
+    let exp0 = |v: [u32; 4], done: bool| {
+        [
+            0xF800_000F | (u32::from(done) << 11),
+            (v[3] << 24) | (v[2] << 16) | (v[1] << 8) | v[0],
+        ]
+    };
+    let push_reduce = |w: &mut Vec<u32>,
+                       wave64: bool,
+                       vop2_op: u32,
+                       sop2_op: u32,
+                       id_code: u32,
+                       in_vgpr: u32,
+                       out_sgpr: u32,
+                       opsel: u32| {
+        let smov_op = if wave64 { 0x04 } else { 0x03 };
+        let saveexec_op = if wave64 { 0x25 } else { 0x3D };
+        w.extend([
+            sop1(saveexec_op, 14, 0xC1),
+            0xD501_000A,
+            id_code | ((256 + in_vgpr) << 9) | (14 << 18),
+            vop2(vop2_op, 10, 0xE9, 10),
+            10 | (0o6745_2301u32 << 8),
+            vop2(vop2_op, 10, 0xE9, 10),
+            10 | (0o5476_1032u32 << 8),
+            vop2(vop2_op, 10, 0xE9, 10),
+            10 | (0o3210_7654u32 << 8),
+            vop2(vop2_op, 10, 0xFA, 10),
+            (0xF << 28) | (0xF << 24) | (0x168 << 8) | 10,
+            0xD778_000B | ((opsel & 0xF) << 11), // v_permlanex16_b32 v11, v10, 0, 0
+            (256 + 10) | (128 << 9) | (128 << 18),
+            vop2(vop2_op, 10, 256 + 11, 10),
+        ]);
+        if wave64 {
+            w.extend([
+                0xD760_0000 | out_sgpr,
+                (128 << 9) | (256 + 10),
+                0xD760_0000 | (out_sgpr + 1),
+                ((128 + 32) << 9) | (256 + 10),
+                sop2(sop2_op, out_sgpr, out_sgpr, out_sgpr + 1),
+            ]);
+        } else {
+            w.extend([0xD760_0000 | out_sgpr, (128 << 9) | (256 + 10)]);
+        }
+        w.push(sop1(smov_op, 126, 14));
+    };
+
+    let root0 = crate::spirv::RootBlock::layout(&[], false).expect("empty root");
+    let bary_io = |p: &Program| -> Io {
+        let mut ins = Vec::new();
+        for reg in [0u8, 1] {
+            if let Some(&(_, v)) = p.inputs.iter().find(|(r, _)| *r == Reg::V(reg)) {
+                ins.push((
+                    v,
+                    Input::Barycentric {
+                        kind: crate::io::Barycentric::PerspectiveCenter,
+                        index: reg,
+                    },
+                ));
+            }
+        }
+        Io {
+            inputs: ins,
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        }
+    };
+    let lane_attrs_8: Vec<_> = (0..8u32)
+        .map(|l| {
+            let val_a = match l {
+                0 => 100.0f32,
+                6 => 5.0f32,
+                _ => 1.0f32,
+            };
+            vec![(30, 0, [val_a.to_bits(), (l as f32).to_bits(), 0, 0])]
+        })
+        .collect();
+    let sim_cfg = FragmentSimConfig {
+        helper_mask: 0b1011_1110,
+        exclude_helpers_from_ballot_shuffle: true,
+    };
+
+    // 1. Back-to-back UMin -> UMax -> loop-carried BitwiseOr reusing v11.
+    for (wave64, label) in [
+        (false, "chain_min_max_loop_or_w32"),
+        (true, "chain_min_max_loop_or_w64"),
+    ] {
+        let mut w = vec![
+            vintrp(0, 2, 0, 0, 0),
+            vintrp(1, 2, 0, 0, 1),
+            vintrp(0, 3, 0, 1, 0),
+            vintrp(1, 3, 0, 1, 1),
+            vop1(0x07, 4, 256 + 2), // v4 = u32(val_a) -> {100, 5} on active lanes 0, 6
+            vop1(0x07, 5, 256 + 3), // v5 = u32(val_b) -> {0, 6} on active lanes 0, 6
+        ];
+        push_reduce(&mut w, wave64, 0x13, 0x07, 0xC1, 4, 4, 0); // UMin -> s4 (writes v11)
+        push_reduce(&mut w, wave64, 0x14, 0x09, 0x80, 4, 6, 0); // UMax -> s6 (reuses v11!)
+        w.extend([
+            sop1(0x03, 0, 0x80), // s_mov_b32 s0, 0
+            vop1(0x01, 6, 0x80), // v_mov_b32 v6, 0
+        ]);
+        let hdr = w.len();
+        w.push(vop2(0x25, 7, 0, 5)); // v_add_nc_u32 v7, s0, v5 -> {0,6}, {8,14}
+        push_reduce(&mut w, wave64, 0x1C, 0x10, 0x80, 7, 8, 0); // BitwiseOr -> s8 (reuses v11 via phi!)
+        w.extend([
+            vop2(0x1C, 6, 8, 6),    // v_or_b32 v6, s8, v6 -> 0 | 6 | 14 = 14
+            sop2(0x02, 0, 0, 0x88), // s_add_i32 s0, s0, 8
+            sopc(0x04, 0, 0x90),    // s_cmp_lt_i32 s0, 16
+        ]);
+        let br = w.len();
+        w.push(sopp(0x05, ((hdr as isize) - (br as isize + 1)) as i32));
+        w.extend([
+            vop1(0x01, 8, 4),
+            vop1(0x01, 9, 6),
+            exp0([8, 9, 6, 8], true)[0],
+            exp0([8, 9, 6, 8], true)[1],
+            S_ENDPGM,
+        ]);
+
+        let prog = build(&w, wave64);
+        let module = emit_fragment_root(&prog, &bary_io(&prog), &root0, &[])
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(module.uses_subgroup_arithmetic, "{label}");
+        assert!(!module.uses_subgroup_shuffle, "{label}");
+        let mut imgs = WaveImages::default();
+        let mut mem = std::collections::BTreeMap::new();
+        let out = eval_spirv_stage_wave_images_with(
+            &module.words,
+            &[],
+            &mut mem,
+            &lane_attrs_8,
+            &mut imgs,
+            sim_cfg,
+        );
+        assert_eq!(out[&(30, 0)], vec![5, 100, 14, 5], "{label}");
+    }
+
+    // 2. Mutual cycle: two reductions in one loop sharing v11 via loop-header phis.
+    for (wave64, label) in [
+        (false, "mutual_cycle_w32"),
+        (true, "mutual_cycle_w64"),
+    ] {
+        let mut w = vec![
+            vintrp(0, 2, 0, 0, 0),
+            vintrp(1, 2, 0, 0, 1),
+            vop1(0x07, 4, 256 + 2),
+            sop1(0x03, 0, 0x80),
+            vop1(0x01, 6, 0x80),
+            vop1(0x01, 7, 0x80),
+        ];
+        let hdr = w.len();
+        push_reduce(&mut w, wave64, 0x13, 0x07, 0xC1, 4, 4, 0); // UMin -> s4 (reads phi from R2!)
+        push_reduce(&mut w, wave64, 0x14, 0x09, 0x80, 4, 6, 0); // UMax -> s6 (reads R1's v11!)
+        w.extend([
+            vop2(0x25, 6, 4, 6),
+            vop2(0x25, 7, 6, 7),
+            sop2(0x02, 0, 0, 0x81),
+            sopc(0x04, 0, 0x82),
+        ]);
+        let br = w.len();
+        w.push(sopp(0x05, ((hdr as isize) - (br as isize + 1)) as i32));
+        w.extend([
+            exp0([6, 7, 6, 7], true)[0],
+            exp0([6, 7, 6, 7], true)[1],
+            S_ENDPGM,
+        ]);
+
+        let prog = build(&w, wave64);
+        let module = emit_fragment_root(&prog, &bary_io(&prog), &root0, &[])
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(module.uses_subgroup_arithmetic, "{label}");
+        assert!(!module.uses_subgroup_shuffle, "{label}");
+        let mut imgs = WaveImages::default();
+        let mut mem = std::collections::BTreeMap::new();
+        let out = eval_spirv_stage_wave_images_with(
+            &module.words,
+            &[],
+            &mut mem,
+            &lane_attrs_8,
+            &mut imgs,
+            sim_cfg,
+        );
+        assert_eq!(out[&(30, 0)], vec![10, 200, 10, 200], "{label}");
+    }
+
+    // 3. Unused upper opsel bits (0b1000, 0b1100) recognized by wave_reduce.
+    for (opsel, label) in [(0b1000u32, "opsel_1000"), (0b1100u32, "opsel_1100")] {
+        let mut w = vec![
+            vintrp(0, 2, 0, 0, 0),
+            vintrp(1, 2, 0, 0, 1),
+            vop1(0x07, 4, 256 + 2),
+        ];
+        push_reduce(&mut w, false, 0x13, 0x07, 0xC1, 4, 4, opsel);
+        w.extend([
+            vop1(0x01, 8, 4),
+            exp0([8, 8, 8, 8], true)[0],
+            exp0([8, 8, 8, 8], true)[1],
+            S_ENDPGM,
+        ]);
+        let prog = build(&w, false);
+        let module = emit_fragment_root(&prog, &bary_io(&prog), &root0, &[])
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(module.uses_subgroup_arithmetic, "{label}");
+        assert!(!module.uses_subgroup_shuffle, "{label}");
+        let mut imgs = WaveImages::default();
+        let mut mem = std::collections::BTreeMap::new();
+        let out = eval_spirv_stage_wave_images_with(
+            &module.words,
+            &[],
+            &mut mem,
+            &lane_attrs_8,
+            &mut imgs,
+            sim_cfg,
+        );
+        assert_eq!(out[&(30, 0)], vec![5, 5, 5, 5], "{label}");
+    }
+
+    // 4. Negative regression (a): Region 2 explicitly reads Region 1's v11 as ReduceInput::Vgpr.
+    {
+        let mut w = vec![
+            vintrp(0, 2, 0, 0, 0),
+            vintrp(1, 2, 0, 0, 1),
+            vop1(0x07, 4, 256 + 2),
+        ];
+        push_reduce(&mut w, false, 0x13, 0x07, 0xC1, 4, 4, 0); // writes v11
+        push_reduce(&mut w, false, 0x14, 0x09, 0x80, 11, 6, 0); // explicitly reads v11!
+        w.extend([
+            vop1(0x01, 8, 4),
+            vop1(0x01, 9, 6),
+            exp0([8, 9, 8, 9], true)[0],
+            exp0([8, 9, 8, 9], true)[1],
+            S_ENDPGM,
+        ]);
+        let prog = build(&w, false);
+        let err = emit_fragment_root(&prog, &bary_io(&prog), &root0, &[])
+            .expect_err("explicit read of R1 v11 by R2 input must refuse R1");
+        let msg = match err {
+            ShaderError::Unsupported { what, .. } => what,
+            other => panic!("unexpected error {other:?}"),
+        };
+        assert!(
+            msg == "dpp helper lane" || msg == "dpp unlaunched lane",
+            "unexpected refusal {msg}"
+        );
+    }
+
+    // 4b. Negative regression (a2): Region 2 prefill implicitly reads Region 1's v11 as ReduceInput::Vgpr.
+    {
+        let mut w = vec![
+            vintrp(0, 2, 0, 0, 0),
+            vintrp(1, 2, 0, 0, 1),
+            vop1(0x07, 4, 256 + 2),
+        ];
+        push_reduce(&mut w, false, 0x13, 0x07, 0xC1, 4, 4, 0); // writes v11
+        w.extend([
+            sop1(0x07, 126, 126), // s_not_b32 exec_lo, exec_lo
+            vop1(0x01, 11, 0x80), // v_mov_b32 v11, 0 (old_dst = R1's v11 = R2's input!)
+            sop1(0x07, 126, 126), // s_not_b32 exec_lo, exec_lo
+            sop1(0x3D, 14, 0xC1), // s_or_saveexec_b32 s14, -1
+            vop2(0x14, 10, 0xE9, 11),
+            11 | (0o6745_2301u32 << 8),
+            vop2(0x14, 10, 0xE9, 10),
+            10 | (0o5476_1032u32 << 8),
+            vop2(0x14, 10, 0xE9, 10),
+            10 | (0o3210_7654u32 << 8),
+            vop2(0x14, 10, 0xFA, 10),
+            (0xF << 28) | (0xF << 24) | (0x168 << 8) | 10,
+            0xD778_000B,
+            (256 + 10) | (128 << 9) | (128 << 18),
+            vop2(0x14, 10, 256 + 11, 10),
+            0xD760_0006,
+            (128 << 9) | (256 + 10),
+            sop1(0x03, 126, 14),
+            vop1(0x01, 8, 4),
+            vop1(0x01, 9, 6),
+            exp0([8, 9, 8, 9], true)[0],
+            exp0([8, 9, 8, 9], true)[1],
+            S_ENDPGM,
+        ]);
+        let prog = build(&w, false);
+        let err = emit_fragment_root(&prog, &bary_io(&prog), &root0, &[])
+            .expect_err("prefill implicit read of R1 v11 as R2 input must refuse R1");
+        let msg = match err {
+            ShaderError::Unsupported { what, .. } => what,
+            other => panic!("unexpected error {other:?}"),
+        };
+        assert!(
+            msg == "dpp helper lane" || msg == "dpp unlaunched lane",
+            "unexpected refusal {msg}"
+        );
+    }
+
+    // 5. Negative regression (b): Region 2 fails Case A2 faithfulness -> dependent Region 1 stays rejected.
+    {
+        let mut w = vec![
+            sop1(0x03, 12, 126), // s12 = entry HelperOff EXEC
+            vintrp(0, 2, 0, 0, 0),
+            vintrp(1, 2, 0, 0, 1),
+            vop1(0x07, 4, 256 + 2),
+            // v13 written only under HelperOff -> NOT faithful on WqmWide mask s16.
+            vop1(0x01, 13, 256 + 4),
+        ];
+        push_reduce(&mut w, false, 0x13, 0x07, 0xC1, 4, 4, 0); // R1 (A1) writes v11
+        w.extend([
+            sop1(0x09, 16, 12),   // s_wqm_b32 s16, s12 (WqmWide mask -> Case A2!)
+            sop1(0x3D, 14, 0xC1), // s_or_saveexec_b32 s14, -1
+            0xD501_000A,
+            0x80 | ((256 + 13) << 9) | (16 << 18), // unfaithful v13 under WqmWide s16
+            vop2(0x14, 10, 0xE9, 10),
+            10 | (0o6745_2301u32 << 8),
+            vop2(0x14, 10, 0xE9, 10),
+            10 | (0o5476_1032u32 << 8),
+            vop2(0x14, 10, 0xE9, 10),
+            10 | (0o3210_7654u32 << 8),
+            vop2(0x14, 10, 0xFA, 10),
+            (0xF << 28) | (0xF << 24) | (0x168 << 8) | 10,
+            0xD778_000B, // R2 (unfaithful A2) reads R1's v11 as old_dst
+            (256 + 10) | (128 << 9) | (128 << 18),
+            vop2(0x14, 10, 256 + 11, 10),
+            0xD760_0006,
+            (128 << 9) | (256 + 10),
+            sop1(0x03, 126, 14),
+            vop1(0x01, 8, 4),
+            vop1(0x01, 9, 6),
+            exp0([8, 9, 8, 9], true)[0],
+            exp0([8, 9, 8, 9], true)[1],
+            S_ENDPGM,
+        ]);
+        let prog = build(&w, false);
+        let err = emit_fragment_root(&prog, &bary_io(&prog), &root0, &[])
+            .expect_err("unfaithful Case A2 R2 must NOT justify dependent A1 R1");
+        let msg = match err {
+            ShaderError::Unsupported { what, .. } => what,
+            other => panic!("unexpected error {other:?}"),
+        };
+        assert!(
+            msg == "dpp helper lane" || msg == "dpp unlaunched lane",
+            "unexpected refusal {msg}"
+        );
+    }
+}
