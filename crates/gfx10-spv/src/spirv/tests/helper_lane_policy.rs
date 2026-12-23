@@ -774,3 +774,200 @@ fn large_single_block_fragment_helper_faithful_completes() {
         "dpp helper lane",
     );
 }
+
+#[test]
+fn approximate_permlane_fi0_undef_entry_vgpr_fallback() {
+    let parse_permlane_fallback = |words: &[u32],
+                                   quad: bool|
+     -> (
+        u32,
+        std::collections::HashSet<u32>,
+        std::collections::HashMap<u32, u32>,
+    ) {
+        let mut undefs = std::collections::HashSet::new();
+        let mut u32_consts = std::collections::HashMap::new();
+        let mut u32_ty = None;
+        let mut bool_ty = None;
+        let mut valid_ids = std::collections::HashSet::new();
+        let mut fallback = None;
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xFFFF;
+            let inst = &words[i..i + wc];
+            match op {
+                20 if wc == 2 => bool_ty = Some(inst[1]), // OpTypeBool
+                21 if wc == 4 && inst[2] == 32 && inst[3] == 0 => u32_ty = Some(inst[1]), // OpTypeInt 32 0
+                46 if wc >= 3 => {
+                    // OpUndef
+                    undefs.insert(inst[2]);
+                }
+                43 if wc >= 4 && u32_ty == Some(inst[1]) => {
+                    // OpConstant %u32
+                    u32_consts.insert(inst[2], inst[3]);
+                }
+                OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT if !quad && wc >= 3 => {
+                    valid_ids.insert(inst[2]);
+                }
+                OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+                    if quad && wc >= 3 && bool_ty == Some(inst[1]) =>
+                {
+                    valid_ids.insert(inst[2]);
+                }
+                OP_SELECT
+                    if wc == 6 && u32_ty == Some(inst[1]) && valid_ids.contains(&inst[3]) =>
+                {
+                    fallback = Some(inst[5]);
+                    break;
+                }
+                _ => {}
+            }
+            i += wc;
+        }
+        (
+            fallback.expect("permlane OpSelect fallback"),
+            undefs,
+            u32_consts,
+        )
+    };
+
+    // 1. Non-quad compute partial wave [16, 1, 1], fi=0, bound_ctrl=0, unwritten entry v2:
+    //    Strict refuses; Approximate substitutes constant 0 instead of OpUndef.
+    let undef_words = [
+        0x7E02_0285u32, // v_mov_b32 v1, 5
+        0xBE8E_25C1,    // s_or_saveexec_b64 s[14:15], -1
+        0xD778_0002,    // v_permlanex16_b32 v2, v1, 0, 0 (fi=0, bound_ctrl=0, old_dst=unwritten v2)
+        (128 << 18) | (128 << 9) | 257,
+        S_ENDPGM,
+    ];
+    let undef_prog = build(&undef_words, false);
+    assert_refused_what(
+        emit_compute_with_options(
+            &undef_prog,
+            &no_io(),
+            2,
+            [16, 1, 1],
+            0,
+            EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Strict),
+        ),
+        "permlane unlaunched lane",
+    );
+    let m_undef = emit_compute_with_options(
+        &undef_prog,
+        &no_io(),
+        2,
+        [16, 1, 1],
+        0,
+        EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate),
+    )
+    .expect("Approximate allows fi=0 permlane in partial wave");
+    let (fb, undefs, u32_consts) = parse_permlane_fallback(&m_undef.words, false);
+    assert!(
+        !undefs.contains(&fb),
+        "Approximate fi=0 permlane fallback must not use OpUndef"
+    );
+    assert_eq!(
+        u32_consts.get(&fb).copied(),
+        Some(0),
+        "Approximate fi=0 permlane fallback for unwritten entry VGPR must be 0"
+    );
+
+    // 2. Non-quad compute partial wave [16, 1, 1], fi=0, bound_ctrl=0, defined v2 = 55:
+    //    Approximate must preserve the defined old_dst (NOT replace it with 0).
+    let def_words = [
+        0x7E02_0285u32, // v_mov_b32 v1, 5
+        0x7E04_02B7,    // v_mov_b32 v2, 55 (defined old_dst!)
+        0xBE8E_25C1,    // s_or_saveexec_b64 s[14:15], -1
+        0xD778_0002,    // v_permlanex16_b32 v2, v1, 0, 0 (fi=0, bound_ctrl=0)
+        (128 << 18) | (128 << 9) | 257,
+        S_ENDPGM,
+    ];
+    let def_prog = build(&def_words, false);
+    let m_def = emit_compute_with_options(
+        &def_prog,
+        &no_io(),
+        2,
+        [16, 1, 1],
+        0,
+        EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate),
+    )
+    .expect("Approximate allows fi=0 permlane with defined old_dst");
+    let (fb_def, undefs_def, u32_consts_def) = parse_permlane_fallback(&m_def.words, false);
+    assert!(
+        !undefs_def.contains(&fb_def),
+        "defined old_dst fallback must not be OpUndef"
+    );
+    assert_ne!(
+        u32_consts_def.get(&fb_def).copied(),
+        Some(0),
+        "defined old_dst (55) must not be replaced with 0"
+    );
+
+    // 3. Quad-local Fragment fi=0, bound_ctrl=0, unwritten entry v2 vs defined v2:
+    let mut frag_undef = vec![
+        vop1(0x01, 1, 0x85),   // v_mov_b32 v1, 5
+        sop1(0x03, 0, 0xFF),   // s_mov_b32 s0, lit
+        0x4444_0000,
+        sop1(0x03, 1, 0xFF),   // s_mov_b32 s1, lit
+        0xCCCC_8888,
+        sop1(0x25, 14, 0xC1),  // s_or_saveexec_b64 s[14:15], -1
+        0xD777_0002,           // v_permlane16_b32 v2, v1, s0, s1 (quad-local, fi=0, bc=0)
+        (1 << 18) | 257,
+        sop1(0x04, EXEC_LO, 14),
+    ];
+    frag_undef.extend_from_slice(&exp_inst(0, 0xF, 2, 2, 2, 2, true, true));
+    frag_undef.push(S_ENDPGM);
+    assert_refused_what(
+        emit_frag_policy(&frag_undef, Some([2, 2, 2, 2]), 0, HelperLanePolicy::Strict),
+        "permlane unlaunched lane",
+    );
+    let m_quad_undef = emit_frag_policy(
+        &frag_undef,
+        Some([2, 2, 2, 2]),
+        0,
+        HelperLanePolicy::Approximate,
+    )
+    .expect("Approximate allows quad-local fi=0 permlane");
+    let (fb_qu, undefs_qu, consts_qu) = parse_permlane_fallback(&m_quad_undef.words, true);
+    assert!(
+        !undefs_qu.contains(&fb_qu),
+        "quad-local Approximate fi=0 permlane fallback must not be OpUndef"
+    );
+    assert_eq!(
+        consts_qu.get(&fb_qu).copied(),
+        Some(0),
+        "quad-local Approximate fi=0 permlane fallback for unwritten entry VGPR must be 0"
+    );
+
+    let mut frag_def = vec![
+        vop1(0x01, 1, 0x85),   // v_mov_b32 v1, 5
+        vop1(0x01, 2, 0xB7),   // v_mov_b32 v2, 55 (defined old_dst!)
+        sop1(0x03, 0, 0xFF),
+        0x4444_0000,
+        sop1(0x03, 1, 0xFF),
+        0xCCCC_8888,
+        sop1(0x25, 14, 0xC1),
+        0xD777_0002,
+        (1 << 18) | 257,
+        sop1(0x04, EXEC_LO, 14),
+    ];
+    frag_def.extend_from_slice(&exp_inst(0, 0xF, 2, 2, 2, 2, true, true));
+    frag_def.push(S_ENDPGM);
+    let m_quad_def = emit_frag_policy(
+        &frag_def,
+        Some([2, 2, 2, 2]),
+        0,
+        HelperLanePolicy::Approximate,
+    )
+    .expect("Approximate allows quad-local fi=0 permlane with defined old_dst");
+    let (fb_qd, undefs_qd, consts_qd) = parse_permlane_fallback(&m_quad_def.words, true);
+    assert!(
+        !undefs_qd.contains(&fb_qd),
+        "quad-local defined old_dst fallback must not be OpUndef"
+    );
+    assert_ne!(
+        consts_qd.get(&fb_qd).copied(),
+        Some(0),
+        "quad-local defined old_dst (55) must not be replaced with 0"
+    );
+}

@@ -976,36 +976,32 @@ pub(super) fn prepare_stage(
         &types,
         &mask_high,
     );
-    let wave_reduce_candidates = base_fragment_classes.as_ref().map_or_else(
-        crate::spirv::wave_reduce::WaveReductionPlan::default,
-        |base_classes| {
-            crate::spirv::wave_reduce::WaveReductionPlan::analyze_candidates(
-                program,
-                uses_exec,
-                &wqm,
-                &unlaunched_masks,
-                base_classes,
-                &const_u32,
-                &live,
-                stage == Stage::Fragment,
-            )
-        },
-    );
+    let wave_reduce_candidates = base_fragment_classes.as_ref().map(|base_classes| {
+        crate::spirv::wave_reduce::WaveReductionPlan::analyze_candidates(
+            program,
+            uses_exec,
+            &wqm,
+            &unlaunched_masks,
+            base_classes,
+            &const_u32,
+            &live,
+            stage == Stage::Fragment,
+        )
+    });
     // Coupled helper-lane faithfulness state (RFC 0007 section 6.5 / 6.6)
     // and Fragment whole-wave idempotent reduction confirmation.
     let mut helper_faithful = HelperFaithful::default();
     let mut wave_reduce = crate::spirv::wave_reduce::WaveReductionPlan::default();
     let fragment_exec_classes = if let Some(base_classes) = base_fragment_classes {
+        let wave_reduce_candidates =
+            wave_reduce_candidates.expect("fragment wave reduce candidates");
         let mut defined_inputs: std::collections::HashSet<Value> = graphics.defined_vgprs.clone();
         defined_inputs.extend(sgpr_inputs.iter().map(|&(_, v)| v));
         defined_inputs.extend(thread_ids.iter().map(|&(v, _)| v));
         defined_inputs.extend(group_ids.iter().map(|&(v, _)| v));
 
-        let mut confirmed_a2 = std::collections::HashSet::new();
-        let mut confirmed_plan = crate::spirv::wave_reduce::WaveReductionPlan::confirmed_only(
-            &wave_reduce_candidates.regions,
-            &confirmed_a2,
-        );
+        let mut confirmed = wave_reduce_candidates.initial_confirmed_a1();
+        let mut confirmed_plan = wave_reduce_candidates.plan_for(&confirmed);
         loop {
             helper_faithful = base_classes.helper_faithful_with_wave_reduce(
                 program,
@@ -1031,15 +1027,13 @@ pub(super) fn prepare_stage(
                 |v| base_classes.is_helper_off(v),
                 &confirmed_plan.exempt_readlane_sites,
             );
-            let (filtered, changed) =
-                crate::spirv::wave_reduce::WaveReductionPlan::filter_with_faithful(
-                    &wave_reduce_candidates.regions,
-                    &helper_faithful,
-                    &base_classes,
-                    &wqm,
-                    &readlane_tainted,
-                    &mut confirmed_a2,
-                );
+            let (filtered, changed) = wave_reduce_candidates.confirm_step(
+                &helper_faithful,
+                &base_classes,
+                &wqm,
+                &readlane_tainted,
+                &mut confirmed,
+            );
             confirmed_plan = filtered;
             if !changed {
                 break;
