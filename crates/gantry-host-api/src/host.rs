@@ -448,6 +448,11 @@ pub trait HostGpu: Send + Sync {
     /// value; `desc.signal` makes it signal its value when the submission
     /// completes. A submission with no signal is legal; the caller then waits
     /// only through [`HostGpu::wait_idle`] or a later submission's signal.
+    ///
+    /// A submission may name no command list when it names a wait or a signal:
+    /// a signal-only submission signals its fence once everything submitted
+    /// before it has completed. One that names no list, no wait and no signal
+    /// does nothing, and a host may refuse it.
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()>;
 
     /// Wait until `fence` reaches `value`.

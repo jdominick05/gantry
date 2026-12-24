@@ -764,13 +764,15 @@ their rules are unit-tested without a GPU.
 
 ### 6.2 State and locks
 
-`VkHost` shards its registries across a strict 9-level lock hierarchy (`vkhost/mod.rs`), always acquired in ascending order:
+`VkHost` shards its registries across a strict lock hierarchy (`vkhost/mod.rs`), always acquired in ascending order:
 
 ```mermaid
 flowchart TB
     subgraph host["VkHost"]
         direction TB
-        l1["1: submission (Mutex)<br/>queue, timeline, fences, swapchains, retired pools/staging"]
+        l0["0: swapchains (RwLock)<br/>registry; its write lock is each swapchain's external sync"]
+        l1["1: submission (Mutex)<br/>timeline, retired pools/staging, pending texture transitions"]
+        l1b["1b: fences (RwLock) and queue_lock (Mutex)<br/>fence registry; vkQueue* and vkDeviceWaitIdle"]
         l2["2: lists (RwLock)<br/>registry lookup/insert/remove (dropped before 3)"]
         l3["3: per-list VkListEntry (Mutex)<br/>sorted by id.index() when multiple"]
         l4["4: roots (RwLock)<br/>signatures and pipelines"]
@@ -778,19 +780,21 @@ flowchart TB
         l6["6: queries (RwLock)<br/>occlusion and timestamp query pools"]
         l7["7: buffers (RwLock)<br/>BufferTable and GPU VA map"]
         l8["8: textures (RwLock)<br/>TextureTable and views"]
-        l9["9: leaf locks (Mutex)<br/>texture_set / clamp_dispatch"]
+        l9["9: leaf locks (Mutex)<br/>texture_set / clamp_dispatch / pipeline_layouts"]
         alloc["Allocator (own internal lock)"]
         ctx["Context (dropped last)"]
     end
 
-    l1 --> l2 --> l3 --> l4 --> l5 --> l6 --> l7 --> l8 --> l9
+    l0 --> l1 --> l1b --> l2 --> l3 --> l4 --> l5 --> l6 --> l7 --> l8 --> l9
 ```
 
 In addition, `timeline_semaphore` + `last_completed` allow lock-free completion polling in `begin_command_list`, `texture_binder` (`TextureSetBinder`) binds set 0 lock-free during recording, and atomic invalidation counters (`destroy_epoch`, `buf_destroy_epoch`, `range_epoch`) let `verify_used` skip redundant `O(used)` scans in `O(1)`.
 
 | Level | Lock | Guards | Notes / Vulkan calls while held |
 |---|---|---|---|
-| 1 | `submission` (`Mutex`) | fences, swapchains, retired pools & staging, host timeline, queue access | `vkQueueSubmit2`, `vkQueuePresentKHR`, `vkAcquireNextImageKHR`, `vkDeviceWaitIdle` |
+| 0 | `swapchains` (`RwLock`) | swapchain registry; the write lock is each swapchain's external synchronisation | `vkAcquireNextImageKHR`, `vkQueuePresentKHR` (taking `queue_lock`), `vkDeviceWaitIdle` on resize/destroy |
+| 1 | `submission` (`Mutex`) | retired pools & staging, host timeline, queued initial texture transitions | `vkQueueSubmit2` (taking `queue_lock`), and `vkDeviceWaitIdle` in `wait_idle` |
+| 1b | `fences` (`RwLock`), `queue_lock` (`Mutex`) | the fence registry; the queue itself | `fences` is held for registry work only; `queue_lock` wraps each `vkQueue*` call and `vkDeviceWaitIdle` |
 | 2 | `lists` (`RwLock`) | `CommandListId` -> `Arc<Mutex<VkListEntry>>` map | dropped before acquiring Level 3 |
 | 3 | `VkListEntry` (`Mutex`) | per-list recording state, shadow roots, unsubmitted staging | all command buffer recording (`vkCmd*`); concurrent across distinct lists |
 | 4 | `roots` (`RwLock`) | root signatures and graphics/compute/mesh pipelines | pipeline/layout creation (`create_*_pipeline*`) |
@@ -798,15 +802,19 @@ In addition, `timeline_semaphore` + `last_completed` allow lock-free completion 
 | 6 | `queries` (`RwLock`) | occlusion and timestamp `VkQueryPool`s | `vkCreateQueryPool` / `vkDestroyQueryPool` |
 | 7 | `buffers` (`RwLock`) | generational buffer table and address index | `import_host_buffer` / `map_buffer` / address lookups |
 | 8 | `textures` (`RwLock`) | textures and their views | `vkCreateImageView` / `vkDestroyImageView` |
-| 9 | `texture_set` / `clamp_dispatch` (`Mutex`) | set 0 backend (descriptor buffer or legacy descriptor set), slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline | descriptor writes/updates, sampler create/destroy, scrub zeroing |
+| 9 | `texture_set` / `clamp_dispatch` / `pipeline_layouts` (`Mutex`) | set 0 backend (descriptor buffer or legacy descriptor set), slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline; the shared `VkPipelineLayout` cache | descriptor writes/updates, sampler create/destroy, scrub zeroing |
 
 Consequences worth knowing before changing this code:
 
 - **Concurrent recording scales across lists.** `begin_command_list` and recording calls acquire `lists` (read) briefly, clone the `Arc<Mutex<VkListEntry>>`, drop `lists`, and lock only that list plus read-locks on the table registries (`read_tables`). `begin_command_list` avoids `submission` unless retiring an old pool on `Begin::Fresh`.
-- **The submission lock is the queue lock.** Vulkan requires the queue and each swapchain to be externally synchronised, and this mutex serializes queue submission and presentation.
-- **`wait_fence` waits outside every lock.** It copies the semaphore out under `submission`, drops the lock, and calls `vkWaitSemaphores`, so another thread can submit the signal it waits for.
-- **An untimed `acquire_next_image` holds `submission` inside the driver** until the presentation engine releases an image.
-- **Deferred objects are released outside `submission`.** `release_due` checks `has_retired()` under shared read locks first (so empty retired queues never take exclusive write locks on `roots`/`heaps`/`queries`/`textures`), collects due objects under `submission`, drops `submission`, and only then destroys Vulkan objects. Immediate paths (`destroy_texture`, swapchain resize/destroy) still hold `submission` while releasing their objects.
+- **`queue_lock` is the queue lock; `submission` orders the host timeline.** Vulkan requires the queue (and `vkDeviceWaitIdle`) and each swapchain to be externally synchronised: `queue_lock` serialises every `vkQueue*` call, the `swapchains` write lock serialises a swapchain, and `submission` keeps host-timeline values reaching the queue in order. Present, resize and destroy drop `submission` around `vkQueuePresentKHR` and `vkDeviceWaitIdle`.
+- **`swapchains` sits above `submission`.** An acquire holds the registry write lock across the driver wait and takes `submission` only for the host submission that waits on the acquire semaphore, so nothing that holds `submission` may take `swapchains`.
+- **Fences are off the submission lock.** `fence_value` and `wait_fence` copy the semaphore out under the `fences` read lock and release it before they query or wait; `submit` plans and commits its fences under `submission` (`submission` above `fences`).
+- **New textures batch their first transition.** `create_texture` and `create_placed_texture` queue `(texture, image, aspect, window, state)` in `Submission::pending_transitions` with a `u64::MAX` `ready`; `submit`, `wait_idle` and `destroy_texture` flush the queue as one command buffer and one submission, then patch each `ready`. A failed flush aborts the submit or wait; `destroy_texture` then retires the image against the sentinel (a leak, never a use after free).
+- **Pipeline layouts are shared.** `pipeline_layout()` keys on `(stages, push bytes, set layout)` and records `pipeline_layout_create_ns` only on a miss; pipelines never destroy their layout, and `Drop` destroys the cache after every root is released.
+- **`wait_fence` waits outside every lock.** It copies the semaphore out under the `fences` read lock, drops it, and calls `vkWaitSemaphores`, so another thread can submit the signal it waits for.
+- **An untimed `acquire_next_image` holds the `swapchains` write lock inside the driver** until the presentation engine releases an image; `submit`, `fence_value`, `wait_fence` and texture calls do not wait for it.
+- **Deferred objects are released outside `submission`.** `release_due` checks `has_retired()` under shared read locks first (so empty retired queues never take exclusive write locks on `roots`/`heaps`/`queries`/`textures`), collects due objects under `submission`, drops `submission`, and only then destroys Vulkan objects. Immediate paths (`destroy_texture`) still hold `submission` while releasing their objects; swapchain resize/destroy release theirs after dropping the registry lock.
 - **A poisoned lock is recovered.** The tables are plain bookkeeping that a panic cannot leave half-updated, so each lock helper recovers the guard instead of propagating poison.
 
 ### 6.3 Liveness of what a list recorded

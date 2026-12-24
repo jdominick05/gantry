@@ -1689,7 +1689,9 @@ pub(crate) struct Texture<I> {
     pub(crate) desc: TextureDesc,
     pub(crate) payload: I,
     /// The host-timeline value of the submission that moved the image into
-    /// its initial state; 0 when there was none.
+    /// its initial state; 0 when there was none, and `u64::MAX` while that
+    /// transition is queued and not yet submitted (it then never completes,
+    /// so a destroy retires the image).
     pub(crate) ready: u64,
     /// (#165) Whether a swapchain owns the image. `destroy` leaves such a
     /// texture alone; only its swapchain releases it.
@@ -1733,6 +1735,14 @@ impl<I, V> TextureTable<I, V> {
 
     pub(crate) fn get(&self, texture: TextureId) -> GpuResult<&Texture<I>> {
         self.textures.get(texture)
+    }
+
+    /// The queued initial transition of `texture` was submitted as
+    /// host-timeline `ready`. A destroyed texture is left alone.
+    pub(crate) fn set_ready(&mut self, texture: TextureId, ready: u64) {
+        if let Ok(entry) = self.textures.get_mut(texture) {
+            entry.ready = ready;
+        }
     }
 
     pub(crate) fn desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {

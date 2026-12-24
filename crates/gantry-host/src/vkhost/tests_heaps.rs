@@ -23,7 +23,7 @@ use gantry_host_api::{
     CommandListId, DescriptorHeapId, GpuError, GpuResult, HostGpu, TextureViewId,
 };
 
-use super::commands::{Commands, Used};
+use super::commands::{Commands, Fences, Used};
 use super::heaps::{
     buffer_record, check_copies, check_heap, check_texture_extent, check_write, max_heap_slots,
     range_live, sampler_is_float_only, sampler_record, sampler_record_for, stride, texture_record,
@@ -1081,7 +1081,13 @@ fn record_then_submit(
     let recording = commands.recording(list, live);
     commands.ended(list, true);
     let submitted = commands
-        .plan(&SubmitDesc::new(&[list]), live, |_| Ok(0), u64::MAX)
+        .plan(
+            &SubmitDesc::new(&[list]),
+            &Fences::new(),
+            live,
+            |_| Ok(0),
+            u64::MAX,
+        )
         .map(drop);
     (recording, submitted)
 }
@@ -1158,6 +1164,7 @@ fn a_bound_range_rewritten_to_a_view_destroyed_before_the_run_is_refused() {
         commands
             .plan(
                 &SubmitDesc::new(&[list]),
+                &Fences::new(),
                 live(&heaps, views),
                 |_| Ok(0),
                 u64::MAX,

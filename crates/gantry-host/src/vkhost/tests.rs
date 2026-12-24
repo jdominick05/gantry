@@ -564,7 +564,7 @@ fn vkhost_is_an_object_safe_send_sync_host() {
 
 // ── command lists, fences and submission (#155) ─────────────────────────────
 
-use super::commands::{buffer_state, Begin, ListState, Plan, Registry, NOT_RECORDING};
+use super::commands::{buffer_state, Begin, Fences, ListState, Plan, Registry, NOT_RECORDING};
 use crate::barriers::ResourceState as VkState;
 use gantry_host_api::command::BufferRange;
 use gantry_host_api::handle::CommandListTag;
@@ -572,6 +572,7 @@ use gantry_host_api::resource::{ResourceState, SubresourceRange, TextureAspect};
 
 /// Lists carry a name and fences a stand-in semaphore number.
 type TestCommands = Commands<&'static str, u32>;
+type TestFences = Fences<u32>;
 
 const NOT_CLOSED: GpuError = GpuError::InvalidArgument("command list is not closed");
 const ALREADY_OPEN: GpuError = GpuError::InvalidArgument("command list is already open");
@@ -595,7 +596,17 @@ fn plan_at(
     desc: &SubmitDesc<'_>,
     counter: u64,
 ) -> GpuResult<Plan<&'static str, u32>> {
-    commands.plan(desc, |_| true, |_| Ok(counter), 100)
+    plan_with(commands, &TestFences::new(), desc, counter)
+}
+
+/// [`plan_at`] against `fences`.
+fn plan_with(
+    commands: &TestCommands,
+    fences: &TestFences,
+    desc: &SubmitDesc<'_>,
+    counter: u64,
+) -> GpuResult<Plan<&'static str, u32>> {
+    commands.plan(desc, fences, |_| true, |_| Ok(counter), 100)
 }
 
 #[test]
@@ -731,7 +742,13 @@ fn a_list_whose_buffer_was_destroyed_is_refused_until_reset() {
     let lists = [ended];
     let desc = SubmitDesc::new(&lists);
     assert_eq!(
-        commands.plan(&desc, |used| live_buffer(&buffers, used), |_| Ok(0), 100),
+        commands.plan(
+            &desc,
+            &TestFences::new(),
+            |used| live_buffer(&buffers, used),
+            |_| Ok(0),
+            100
+        ),
         Err(GpuError::InvalidHandle)
     );
     assert_eq!(commands.list(ended).unwrap().state, ListState::Ready);
@@ -753,9 +770,10 @@ fn a_submission_is_checked_whole_before_anything_changes() {
     commands.begun(open, None);
     let stale_list = commands.create_list("stale", CommandListKind::Copy);
     commands.destroy_list(stale_list, 0);
-    let fence = commands.create_fence(7, 0);
-    let stale_fence = commands.create_fence(8, 0);
-    commands.destroy_fence(stale_fence, 0);
+    let mut fences = TestFences::new();
+    let fence = fences.create_fence(7, 0);
+    let stale_fence = fences.create_fence(8, 0);
+    fences.destroy_fence(stale_fence);
     let one = [ready];
     let twice = [ready, ready];
     let with_stale = [ready, stale_list];
@@ -788,25 +806,56 @@ fn a_submission_is_checked_whole_before_anything_changes() {
         (SubmitDesc::new(&one).signalling(fence, 101), TOO_FAR),
     ];
     for (desc, expected) in refusals {
-        assert_eq!(plan_at(&commands, &desc, 0), Err(expected), "{desc:?}");
+        assert_eq!(
+            plan_with(&commands, &fences, &desc, 0),
+            Err(expected),
+            "{desc:?}"
+        );
     }
     // Nothing changed: the list is still ready and the fence still at 0.
     assert_eq!(commands.list(ready).unwrap().state, ListState::Ready);
-    let entry = commands.fence_entry(fence).unwrap();
+    let entry = fences.fence_entry(fence).unwrap();
     assert_eq!((entry.scheduled, entry.last_use), (0, 0));
+
+    // A submission of no lists is not empty when it names a fence: it plans
+    // the fence side alone. One that names nothing stays refused above.
+    assert_eq!(
+        plan_with(
+            &commands,
+            &fences,
+            &SubmitDesc::new(&[]).signalling(fence, 1),
+            0
+        ),
+        Ok(Plan {
+            lists: vec![],
+            wait: None,
+            signal: Some((7, 1)),
+        })
+    );
+    assert_eq!(
+        plan_with(
+            &commands,
+            &fences,
+            &SubmitDesc::new(&[]).waiting_on(fence, 1),
+            0
+        ),
+        Err(NEVER_SIGNALLED)
+    );
 
     // The order: a list before the wait, the wait before the signal.
     assert_eq!(
-        plan_at(
+        plan_with(
             &commands,
+            &fences,
             &SubmitDesc::new(&only_open).waiting_on(fence, 9),
             0
         ),
         Err(NOT_CLOSED)
     );
     assert_eq!(
-        plan_at(
+        plan_with(
             &commands,
+            &fences,
             &SubmitDesc::new(&one)
                 .waiting_on(fence, 9)
                 .signalling(fence, 0),
@@ -817,8 +866,9 @@ fn a_submission_is_checked_whole_before_anything_changes() {
     // The step limit is inclusive, and a wait for the initial value is
     // already met.
     assert_eq!(
-        plan_at(
+        plan_with(
             &commands,
+            &fences,
             &SubmitDesc::new(&one)
                 .waiting_on(fence, 0)
                 .signalling(fence, 100),
@@ -837,7 +887,8 @@ fn an_accepted_submission_closes_its_lists_and_schedules_its_signal() {
     let mut commands = TestCommands::new();
     let first = ready_list(&mut commands, "first");
     let second = ready_list(&mut commands, "second");
-    let fence = commands.create_fence(3, 5);
+    let mut fences = TestFences::new();
+    let fence = fences.create_fence(3, 5);
 
     // The lists run in the submission's order.
     let both = [second, first];
@@ -845,7 +896,7 @@ fn an_accepted_submission_closes_its_lists_and_schedules_its_signal() {
         .waiting_on(fence, 5)
         .signalling(fence, 6);
     assert_eq!(
-        plan_at(&commands, &desc, 5),
+        plan_with(&commands, &fences, &desc, 5),
         Ok(Plan {
             lists: vec!["second", "first"],
             wait: None,
@@ -853,6 +904,7 @@ fn an_accepted_submission_closes_its_lists_and_schedules_its_signal() {
         })
     );
     commands.submitted(&desc, 1);
+    fences.submitted_fences(&desc, 1);
     for list in [first, second] {
         let entry = commands.list(list).unwrap();
         assert_eq!(
@@ -860,13 +912,13 @@ fn an_accepted_submission_closes_its_lists_and_schedules_its_signal() {
             (ListState::Closed, 1, 0)
         );
     }
-    let entry = commands.fence_entry(fence).unwrap();
+    let entry = fences.fence_entry(fence).unwrap();
     assert_eq!((entry.scheduled, entry.last_use), (6, 1));
 
     // The submission consumed the lists; a begin while it runs records into
     // a fresh pool.
     assert_eq!(
-        plan_at(&commands, &SubmitDesc::new(&[first]), 6),
+        plan_with(&commands, &fences, &SubmitDesc::new(&[first]), 6),
         Err(NOT_CLOSED)
     );
     assert_eq!(commands.to_begin(first, 0), Ok(Begin::Fresh));
@@ -875,16 +927,27 @@ fn an_accepted_submission_closes_its_lists_and_schedules_its_signal() {
     // while the counter is below it, and not once it is reached.
     let third = [ready_list(&mut commands, "third")];
     let waiting = SubmitDesc::new(&third).waiting_on(fence, 6);
-    assert_eq!(plan_at(&commands, &waiting, 5).unwrap().wait, Some((3, 6)));
-    assert_eq!(plan_at(&commands, &waiting, 6).unwrap().wait, None);
     assert_eq!(
-        plan_at(&commands, &SubmitDesc::new(&third).waiting_on(fence, 7), 6),
+        plan_with(&commands, &fences, &waiting, 5).unwrap().wait,
+        Some((3, 6))
+    );
+    assert_eq!(
+        plan_with(&commands, &fences, &waiting, 6).unwrap().wait,
+        None
+    );
+    assert_eq!(
+        plan_with(
+            &commands,
+            &fences,
+            &SubmitDesc::new(&third).waiting_on(fence, 7),
+            6
+        ),
         Err(NEVER_SIGNALLED)
     );
     // The step is measured from the counter, not from the scheduled value.
     let far = SubmitDesc::new(&third).signalling(fence, 106);
-    assert_eq!(plan_at(&commands, &far, 5), Err(TOO_FAR));
-    assert!(plan_at(&commands, &far, 6).is_ok());
+    assert_eq!(plan_with(&commands, &fences, &far, 5), Err(TOO_FAR));
+    assert!(plan_with(&commands, &fences, &far, 6).is_ok());
 }
 
 #[test]
@@ -939,29 +1002,45 @@ fn destroyed_lists_and_fences_wait_for_their_last_submission() {
     let mut commands = TestCommands::new();
     let idle = commands.create_list("idle", CommandListKind::Copy);
     let busy = ready_list(&mut commands, "busy");
-    let waited = commands.create_fence(1, 0);
-    let signalled = commands.create_fence(2, 0);
-    let unused = commands.create_fence(3, 0);
+    let mut fences = TestFences::new();
+    let waited = fences.create_fence(1, 0);
+    let signalled = fences.create_fence(2, 0);
+    let unused = fences.create_fence(3, 0);
     let lists = [busy];
     let desc = SubmitDesc::new(&lists)
         .waiting_on(waited, 0)
         .signalling(signalled, 1);
-    plan_at(&commands, &desc, 0).unwrap();
+    plan_with(&commands, &fences, &desc, 0).unwrap();
     commands.submitted(&desc, 4);
+    fences.submitted_fences(&desc, 4);
 
     // Never submitted: released at once.
     assert_eq!(commands.destroy_list(idle, 3), Some("idle"));
-    assert_eq!(commands.destroy_fence(unused, 3), Some(3));
+    assert_eq!(
+        commands.release_fence(fences.destroy_fence(unused), 3),
+        Some(3)
+    );
     // Used by submission 4, which is still running at 3: retired.
     assert_eq!(commands.destroy_list(busy, 3), None);
-    assert_eq!(commands.destroy_fence(waited, 3), None);
-    assert_eq!(commands.destroy_fence(signalled, 3), None);
+    assert_eq!(
+        commands.release_fence(fences.destroy_fence(waited), 3),
+        None
+    );
+    assert_eq!(
+        commands.release_fence(fences.destroy_fence(signalled), 3),
+        None
+    );
+    // A stale id releases nothing.
+    assert_eq!(
+        commands.release_fence(fences.destroy_fence(signalled), 3),
+        None
+    );
     // The ids are dead at once all the same.
     assert_eq!(
         commands.to_begin(busy, 0).err(),
         Some(GpuError::InvalidHandle)
     );
-    assert_eq!(commands.fence(signalled), Err(GpuError::InvalidHandle));
+    assert_eq!(fences.fence(signalled), Err(GpuError::InvalidHandle));
 
     assert!(commands.due(3).is_empty());
     assert_eq!(
@@ -984,17 +1063,16 @@ fn teardown_drains_every_list_fence_and_retired_payload() {
     assert_eq!(commands.destroy_list(busy, 0), None);
     let open = commands.create_list("open", CommandListKind::Copy);
     commands.begun(open, None);
-    commands.create_fence(9, 0);
+    let mut fences = TestFences::new();
+    fences.create_fence(9, 0);
 
     assert_eq!(
         commands.drain(),
-        [
-            Retired::List("busy"),
-            Retired::List("open"),
-            Retired::Fence(9)
-        ]
+        [Retired::List("busy"), Retired::List("open")]
     );
     assert!(commands.drain().is_empty());
+    assert_eq!(fences.drain(), [9]);
+    assert!(fences.drain().is_empty());
 }
 
 #[test]

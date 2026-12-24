@@ -1369,6 +1369,16 @@ fn submission_refuses_open_lists_and_unsignalled_waits(cx: &Cx<'_>) {
         host.wait_fence(fence, 2, Some(1_000_000)),
         Err(GpuError::Timeout)
     );
+    // A submission of no command lists that signals a fence is not empty: it
+    // signals once everything submitted before it has completed. The same
+    // holds for one that only waits on a value earlier work already reached.
+    host.submit(&SubmitDesc::new(&[]).signalling(fence, 3))
+        .unwrap();
+    host.wait_fence(fence, 3, Some(5_000_000_000)).unwrap();
+    assert_eq!(host.fence_value(fence).unwrap(), 3);
+    host.submit(&SubmitDesc::new(&[]).waiting_on(fence, 3))
+        .unwrap();
+    host.wait_idle().unwrap();
     // The mock refuses an empty submission rather than silently dropping it.
     // The trait does not say an empty submission is an error (a host may
     // treat it as a no-op), so that refusal is the exact profile's.

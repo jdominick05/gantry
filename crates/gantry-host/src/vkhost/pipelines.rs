@@ -20,7 +20,9 @@
 //!   so the list's draw state supplies them (#161).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::sync::Mutex;
 
 use ash::vk;
 use gantry_host_api::descriptor::{
@@ -915,11 +917,16 @@ fn stage<'a>(
 /// RFC 0014 section 7.2).
 fn pipeline_layout(
     device: &ash::Device,
+    cache: &PipelineLayoutCache,
     stages: vk::ShaderStageFlags,
     push_bytes: u32,
     set: Option<vk::DescriptorSetLayout>,
     metrics: Option<&PipelineMetrics>,
 ) -> GpuResult<vk::PipelineLayout> {
+    let mut layouts = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(&layout) = layouts.get(&(stages, push_bytes, set)) {
+        return Ok(layout);
+    }
     let ranges = [vk::PushConstantRange::default()
         .stage_flags(stages)
         .offset(0)
@@ -934,7 +941,25 @@ fn pipeline_layout(
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         metrics.record_pipeline_layout_create(elapsed_ns);
     }
+    layouts.insert((stages, push_bytes, set), layout);
     Ok(layout)
+}
+
+/// The key of a shared pipeline layout: its push range's stages and size, and
+/// the texture set's layout when a module declares set 0.
+pub(crate) type PipelineLayoutKey = (vk::ShaderStageFlags, u32, Option<vk::DescriptorSetLayout>);
+
+/// Pipeline layouts shared by every pipeline of the same key (a leaf lock).
+/// A layout outlives the pipelines made with it: it is destroyed once, by
+/// [`drain_pipeline_layouts`], when the host drops.
+pub(crate) type PipelineLayoutCache = Mutex<HashMap<PipelineLayoutKey, vk::PipelineLayout>>;
+
+/// Destroy every cached layout. The caller has released every pipeline.
+pub(crate) fn drain_pipeline_layouts(cache: &mut PipelineLayoutCache, device: &ash::Device) {
+    let layouts = cache.get_mut().unwrap_or_else(|poison| poison.into_inner());
+    for (_, layout) in layouts.drain() {
+        unsafe { device.destroy_pipeline_layout(layout, None) };
+    }
 }
 
 fn flags(descriptor_buffer: bool) -> vk::PipelineCreateFlags {
@@ -984,6 +1009,7 @@ pub(crate) fn subgroup_stage_flags(
 pub(crate) fn create_compute(
     device: &ash::Device,
     cache: vk::PipelineCache,
+    layouts: &PipelineLayoutCache,
     stages: vk::ShaderStageFlags,
     words: &[u32],
     entry_point: &str,
@@ -1002,7 +1028,7 @@ pub(crate) fn create_compute(
         metrics,
         shader_cache,
     )?;
-    let layout = pipeline_layout(device, stages, push_bytes, set, metrics)?;
+    let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
     let mut required_size = subgroup_plan.and_then(required_size_info);
     let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
@@ -1044,10 +1070,7 @@ pub(crate) fn create_compute(
             depth_bounds: false,
             blend_constants: false,
         }),
-        Err((_, result)) => {
-            unsafe { device.destroy_pipeline_layout(layout, None) };
-            Err(vk_error(result))
-        }
+        Err((_, result)) => Err(vk_error(result)),
     }
 }
 
@@ -1109,6 +1132,7 @@ pub(crate) enum FirstStage<'a> {
 pub(crate) fn create_graphics(
     device: &ash::Device,
     cache: vk::PipelineCache,
+    layouts: &PipelineLayoutCache,
     stages: vk::ShaderStageFlags,
     variants: &[VariantSpec<'_>],
     first: FirstStage<'_>,
@@ -1138,7 +1162,7 @@ pub(crate) fn create_graphics(
         metrics,
         shader_cache,
     )?;
-    let layout = pipeline_layout(device, stages, push_bytes, set, metrics)?;
+    let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
     let mut created: Vec<Variant> = Vec::with_capacity(variants.len());
     let mut failed = None;
     for variant in variants {
@@ -1171,7 +1195,6 @@ pub(crate) fn create_graphics(
         for variant in created {
             unsafe { device.destroy_pipeline(variant.pipeline, None) };
         }
-        unsafe { device.destroy_pipeline_layout(layout, None) };
         return Err(error);
     }
     Ok(VkPipeline {

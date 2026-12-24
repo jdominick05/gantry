@@ -991,9 +991,12 @@ impl<'a> SubmitDesc<'a> {
         self
     }
 
-    /// Whether the submission runs anything.
+    /// Whether the submission names nothing at all: no command list, no wait
+    /// and no signal. A submission of no command lists that waits on or
+    /// signals a fence is not empty; it orders the fence against the work
+    /// submitted before it.
     pub const fn is_empty(&self) -> bool {
-        self.command_lists.is_empty()
+        self.command_lists.is_empty() && self.wait.is_none() && self.signal.is_none()
     }
 }
 
@@ -1043,6 +1046,17 @@ mod tests {
         assert!(!buffer_range_valid(&BufferRange::new(a, 0, 33), 32));
         assert!(!buffer_range_valid(&BufferRange::new(a, 16, 8), 16));
         assert!(!buffer_range_valid(&BufferRange::new(a, 1, 32), 32));
+    }
+
+    #[test]
+    fn a_submission_naming_a_fence_is_not_empty() {
+        let fence = FenceId::new(0, 0);
+        let list = CommandListId::new(0, 0);
+        assert!(SubmitDesc::new(&[]).is_empty());
+        assert!(SubmitDesc::default().is_empty());
+        assert!(!SubmitDesc::new(&[list]).is_empty());
+        assert!(!SubmitDesc::new(&[]).signalling(fence, 1).is_empty());
+        assert!(!SubmitDesc::new(&[]).waiting_on(fence, 0).is_empty());
     }
 
     #[test]
