@@ -533,7 +533,8 @@ impl PipelineMetrics {
     ///
     /// Only feedback with `VALID_BIT` set contributes to the valid, hit/miss,
     /// base-acceleration and duration counters. The cache-dirty generation is
-    /// bumped for a valid non-hit and, fail-safe, whenever `VALID_BIT` is
+    /// bumped (once per pipeline) for a valid non-hit, for a base-accelerated
+    /// pipeline whether or not the hit bit is set, and, fail-safe, whenever `VALID_BIT` is
     /// clear (unknown), so a driver that does not populate feedback never
     /// causes cache updates to be dropped.
     pub(crate) fn record_pipeline_feedback(
@@ -551,15 +552,24 @@ impl PipelineMetrics {
         counters
             .duration_ns
             .fetch_add(feedback.duration, Ordering::Relaxed);
-        if flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT) {
+        let cache_hit =
+            flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
+        let base_accel =
+            flags.contains(vk::PipelineCreationFeedbackFlags::BASE_PIPELINE_ACCELERATION);
+        if cache_hit {
             counters.cache_hit.fetch_add(1, Ordering::Relaxed);
         } else {
             counters.cache_miss.fetch_add(1, Ordering::Relaxed);
-            self.cache_dirty_generation.fetch_add(1, Ordering::AcqRel);
         }
-        if flags.contains(vk::PipelineCreationFeedbackFlags::BASE_PIPELINE_ACCELERATION) {
+        if base_accel {
             self.feedback_base_accel_count
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        // A base-pipeline accelerated pipeline may not have been served from
+        // (or added to) the application cache even when the hit bit is set, so
+        // treat it like a miss for dirtiness.
+        if !cache_hit || base_accel {
+            self.cache_dirty_generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -1883,6 +1893,22 @@ mod tests {
         metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(VALID | BASE, 1));
         metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(BASE, 1));
         assert_eq!(metrics.snapshot().feedback_base_accel_count, 2);
+    }
+
+    #[test]
+    fn feedback_base_acceleration_dirties_cache_even_on_a_hit() {
+        let metrics = PipelineMetrics::new();
+        metrics.record_pipeline_feedback(PipelineKind::Graphics, &fb(VALID | HIT, 1));
+        assert!(!metrics.cache_dirty());
+        metrics.record_pipeline_feedback(PipelineKind::Graphics, &fb(VALID | HIT | BASE, 1));
+        assert_eq!(metrics.cache_dirty_generation(), 1);
+        assert!(metrics.cache_dirty());
+        // A base-accelerated miss bumps the epoch once, not twice.
+        metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(VALID | BASE, 1));
+        assert_eq!(metrics.cache_dirty_generation(), 2);
+        let s = metrics.snapshot();
+        assert_eq!(s.feedback_cache_hit_graphics, 2);
+        assert_eq!(s.feedback_cache_miss_compute, 1);
     }
 
     #[test]

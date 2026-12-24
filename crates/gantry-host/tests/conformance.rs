@@ -163,7 +163,7 @@ fn assert_feedback_consistent(m: &gantry_host::vkhost::PipelineMetricsSnapshot) 
         m.feedback_base_accel_count
             <= m.feedback_valid_graphics + m.feedback_valid_mesh + m.feedback_valid_compute
     );
-    dirty
+    dirty || m.feedback_base_accel_count > 0
 }
 
 /// One push-block member's type (RFC 0008 section 6.3).
