@@ -787,6 +787,9 @@ impl VkHost {
     /// rather than aborting the host process, and retries boundedly on
     /// `VK_INCOMPLETE` if the cache grows between the size query and readback.
     pub fn pipeline_cache_data(&self) -> GpuResult<Vec<u8>> {
+        // Capture the dirty generation before reading so a pipeline compiled
+        // while the fetch is in flight keeps the cache dirty.
+        let generation = self.metrics.begin_cache_fetch();
         let device = &self.context.device;
         let get_data = device.fp_v1_0().get_pipeline_cache_data;
         let handle = device.handle();
@@ -799,7 +802,21 @@ impl VkHost {
         // `vkGetPipelineCacheData` contract guarantees that on `VK_SUCCESS` it
         // writes at most the caller-supplied `*pDataSize` bytes into `pData`
         // and updates `*pDataSize` to the number of initialized bytes written.
-        unsafe { read_pipeline_cache_data(query_size, fill_data) }
+        let data = unsafe { read_pipeline_cache_data(query_size, fill_data) }?;
+        self.metrics.finish_cache_fetch(generation);
+        Ok(data)
+    }
+
+    /// Whether pipelines may have been compiled since the last successful
+    /// [`Self::pipeline_cache_data`] call (or since host creation), so a
+    /// caller can skip re-saving an unchanged cache.
+    ///
+    /// Driven by `VkPipelineCreationFeedback`: a valid application-cache hit
+    /// leaves the cache clean, while a valid miss, or a driver that leaves
+    /// `VALID_BIT` clear, marks it dirty. Pipelines created while a fetch is
+    /// in flight keep it dirty.
+    pub fn pipeline_cache_dirty(&self) -> bool {
+        self.metrics.cache_dirty()
     }
 
     /// Return diagnostic status recorded when the host's `VkPipelineCache` was

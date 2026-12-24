@@ -887,7 +887,9 @@ impl Stage<'_> {
     }
 }
 
-use super::metrics::{MetricStage, PipelineMetrics, ShaderModuleCache, ShaderModuleLease};
+use super::metrics::{
+    MetricStage, PipelineKind, PipelineMetrics, ShaderModuleCache, ShaderModuleLease,
+};
 
 fn stage<'a>(
     device: &'a ash::Device,
@@ -1009,15 +1011,24 @@ pub(crate) fn create_compute(
     if let Some(required_size) = required_size.as_mut() {
         stage_info = stage_info.push_next(required_size);
     }
-    let info = vk::ComputePipelineCreateInfo::default()
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut feedback_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
+    let mut info = vk::ComputePipelineCreateInfo::default()
         .flags(flags(descriptor_buffer))
         .stage(stage_info)
         .layout(layout);
+    if metrics.is_some() {
+        info = info.push_next(&mut feedback_info);
+    }
     let started = metrics.map(PipelineMetrics::start_timer);
     let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };
     if let (Some(metrics), Some(started)) = (metrics, started) {
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         metrics.record_vk_compute_pipeline(created.is_ok(), elapsed_ns);
+        if created.is_ok() {
+            metrics.record_pipeline_feedback(PipelineKind::Compute, &feedback);
+        }
     }
     drop(shader);
     match created {
@@ -1380,7 +1391,7 @@ fn create_variant(
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&input_assembly);
     }
-    let info = info
+    let mut info = info
         .viewport_state(&viewport)
         .rasterization_state(&raster)
         .multisample_state(&multisample)
@@ -1389,11 +1400,26 @@ fn create_variant(
         .dynamic_state(&dynamic)
         .layout(layout)
         .push_next(&mut rendering);
+    let mut feedback = vk::PipelineCreationFeedback::default();
+    let mut feedback_info =
+        vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
+    if metrics.is_some() {
+        info = info.push_next(&mut feedback_info);
+    }
+    let is_mesh = matches!(first, FirstStage::Mesh { .. });
     let started = metrics.map(PipelineMetrics::start_timer);
     let created = unsafe { device.create_graphics_pipelines(cache, &[info], None) };
     if let (Some(metrics), Some(started)) = (metrics, started) {
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        metrics.record_vk_graphics_pipeline(created.is_ok(), elapsed_ns);
+        metrics.record_vk_graphics_pipeline(is_mesh, created.is_ok(), elapsed_ns);
+        if created.is_ok() {
+            let kind = if is_mesh {
+                PipelineKind::Mesh
+            } else {
+                PipelineKind::Graphics
+            };
+            metrics.record_pipeline_feedback(kind, &feedback);
+        }
     }
     drop(fragment);
     match created {
@@ -1457,15 +1483,24 @@ impl ClampDispatchPipeline {
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader.module())
             .name(&shader.name);
-        let info = vk::ComputePipelineCreateInfo::default()
+        let mut feedback = vk::PipelineCreationFeedback::default();
+        let mut feedback_info = vk::PipelineCreationFeedbackCreateInfo::default()
+            .pipeline_creation_feedback(&mut feedback);
+        let mut info = vk::ComputePipelineCreateInfo::default()
             .flags(flags(descriptor_buffer))
             .stage(stage_info)
             .layout(layout);
+        if metrics.is_some() {
+            info = info.push_next(&mut feedback_info);
+        }
         let started = metrics.map(PipelineMetrics::start_timer);
         let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };
         if let (Some(metrics), Some(started)) = (metrics, started) {
             let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             metrics.record_vk_compute_pipeline(created.is_ok(), elapsed_ns);
+            if created.is_ok() {
+                metrics.record_pipeline_feedback(PipelineKind::Compute, &feedback);
+            }
         }
         drop(shader);
         match created {
