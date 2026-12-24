@@ -33,11 +33,15 @@
 //!   to go idle before they release images, semaphores or the chain. A resize
 //!   passes the old chain to the new one and then destroys it.
 //!
-//! Everything runs under the submission lock, which serialises the queue
-//! (`vkQueuePresentKHR` needs it) and each swapchain (acquire and present
-//! need that too). An acquire with no timeout can wait in the driver under
-//! that lock. It returns once the presentation engine releases an image, and
-//! that does not depend on this host.
+//! (#62) Each call holds the swapchain registry's write lock, which gives
+//! its swapchain the external synchronisation acquire and present need. The
+//! submission lock is taken only for timeline and retire bookkeeping around
+//! a submit, never across `vkAcquireNextImageKHR`, `vkQueuePresentKHR` or
+//! `vkDeviceWaitIdle`; the last two take the queue lock instead, which
+//! `vkQueueSubmit2` takes too. An acquire with no timeout can wait in the
+//! driver under the registry lock. It returns once the presentation engine
+//! releases an image, and that does not depend on this host. Neither
+//! `fence_value`, `wait_fence` nor `submit` waits on it.
 
 use ash::vk;
 use gantry_host_api::swapchain::{
@@ -45,15 +49,14 @@ use gantry_host_api::swapchain::{
 };
 use gantry_host_api::{GpuError, GpuResult, SwapchainId, TextureId};
 
-use super::commands::{Commands, Retired};
+use super::commands::Retired;
 use super::swapchain::{
     acquire, acquire_outcome, check_swapchain_desc, created_info, image_desc, plan, present,
     Pending, Plan, Pool, Surface, Swapchain, SWAPCHAIN,
 };
-use super::{begin_recording, vk_error, Submission, VkHost, VkList, VkTexture};
+use super::{begin_recording, vk_error, VkHost, VkList, VkTexture};
 use crate::barriers::{Barriers, ImageWindow, ResourceState as VkState};
 use crate::context::Context;
-use crate::sync::Timeline;
 
 /// The presentation entry points. They are loaded only when the context was
 /// opened with a window, because `Context` enables `VK_KHR_surface`,
@@ -356,7 +359,6 @@ impl VkHost {
                 return Err(error);
             }
         };
-        let mut submission = self.submission();
         let images = self.image_ids(&built);
         let info = created_info(&built.plan, built.images.len() as u32);
         let payload = VkSwapchain {
@@ -367,21 +369,20 @@ impl VkHost {
             retired: false,
         };
         let swapchain = Swapchain::new(payload, *desc, info, images, built.rendered);
-        Ok(submission.swapchains.insert(swapchain))
+        Ok(self.swapchains_write().insert(swapchain))
     }
 
     pub(super) fn swapchain_info_now(&self, swapchain: SwapchainId) -> GpuResult<SwapchainInfo> {
         self.presenter()?;
-        Ok(self.submission().swapchains.get(swapchain)?.info)
+        Ok(self.swapchains_read().get(swapchain)?.info)
     }
 
     /// One host submission that waits on an acquire's semaphore and, for an
     /// image's first acquire, moves `fresh` out of `UNDEFINED`. Returns its
-    /// host-timeline value.
+    /// host-timeline value. The command list is recorded without the
+    /// submission lock, which is taken only for the submit and the retire.
     fn wait_for_acquire(
         &self,
-        timeline: &mut Timeline,
-        commands: &mut Commands<VkList, vk::Semaphore>,
         semaphore: vk::Semaphore,
         fresh: Option<vk::Image>,
     ) -> GpuResult<u64> {
@@ -404,13 +405,14 @@ impl VkHost {
             }
             None => None,
         };
-        let value = timeline.next();
+        let mut submission = self.submission();
+        let value = submission.timeline.next();
         let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
         let waits = [vk::SemaphoreSubmitInfo::default()
             .semaphore(semaphore)
             .stage_mask(stage)];
         let signals = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(timeline.semaphore())
+            .semaphore(submission.timeline.semaphore())
             .value(value)
             .stage_mask(stage)];
         let lists: Vec<_> = list
@@ -421,18 +423,17 @@ impl VkHost {
             .wait_semaphore_infos(&waits)
             .command_buffer_infos(&lists)
             .signal_semaphore_infos(&signals);
-        let submitted =
-            unsafe { device.queue_submit2(self.context.queue, &[info], vk::Fence::null()) };
-        if let Err(result) = submitted {
+        if let Err(result) = self.queue_submit(info) {
+            drop(submission);
             if let Some(list) = list {
                 // Never submitted, so it can go at once.
                 self.release(Retired::List(list));
             }
             return Err(vk_error(result));
         }
-        timeline.commit(value);
+        submission.timeline.commit(value);
         if let Some(list) = list {
-            commands.retire(value, Retired::List(list));
+            submission.commands.retire(value, Retired::List(list));
         }
         Ok(value)
     }
@@ -443,14 +444,12 @@ impl VkHost {
         timeout_ns: Option<u64>,
     ) -> GpuResult<AcquiredImage> {
         let presenter = self.presenter()?;
-        let mut submission = self.submission();
-        let completed = self.completed(&submission);
-        let Submission {
-            swapchains,
-            timeline,
-            commands,
-            ..
-        } = &mut *submission;
+        // The registry's write lock is the swapchain's external
+        // synchronisation. It is held across the blocking acquire, but
+        // `submission` is not: only `wait_for_acquire` takes that, for its
+        // submit, and nothing but swapchain calls waits on this lock.
+        let mut swapchains = self.swapchains_write();
+        let completed = self.poll_timeline_completed();
         let entry = swapchains.get_mut(swapchain)?;
         // `swapchain::acquire` decides; these two calls are the driver.
         let vk_acquire = |payload: &mut VkSwapchain| {
@@ -486,7 +485,7 @@ impl VkHost {
         };
         let wait = |payload: &mut VkSwapchain, pending: &Pending<vk::Semaphore>, fresh: bool| {
             let image = fresh.then(|| payload.images[pending.index as usize]);
-            let value = self.wait_for_acquire(timeline, commands, pending.semaphore, image)?;
+            let value = self.wait_for_acquire(pending.semaphore, image)?;
             payload.acquire.give(pending.semaphore, value);
             Ok(())
         };
@@ -499,31 +498,27 @@ impl VkHost {
         image: AcquiredImage,
     ) -> GpuResult<PresentResult> {
         let presenter = self.presenter()?;
-        let device = &self.context.device;
-        let queue = self.context.queue;
-        let mut submission = self.submission();
-        let Submission {
-            swapchains,
-            timeline,
-            ..
-        } = &mut *submission;
+        let mut swapchains = self.swapchains_write();
         let entry = swapchains.get_mut(swapchain)?;
         // `swapchain::present` decides; these calls are the driver.
         let signal = |_: &mut VkSwapchain, rendered: vk::Semaphore| {
-            let value = timeline.next();
+            // The submission lock covers the host-timeline value and its
+            // submit only.
+            let mut submission = self.submission();
+            let value = submission.timeline.next();
             let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
             let signals = [
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(rendered)
                     .stage_mask(stage),
                 vk::SemaphoreSubmitInfo::default()
-                    .semaphore(timeline.semaphore())
+                    .semaphore(submission.timeline.semaphore())
                     .value(value)
                     .stage_mask(stage),
             ];
             let info = vk::SubmitInfo2::default().signal_semaphore_infos(&signals);
-            unsafe { device.queue_submit2(queue, &[info], vk::Fence::null()) }.map_err(vk_error)?;
-            timeline.commit(value);
+            self.queue_submit(info).map_err(vk_error)?;
+            submission.timeline.commit(value);
             Ok(())
         };
         let vk_present = |payload: &mut VkSwapchain, rendered: vk::Semaphore| {
@@ -532,10 +527,29 @@ impl VkHost {
                 .wait_semaphores(&waits)
                 .swapchains(&chains)
                 .image_indices(&indices);
-            unsafe { presenter.swapchain.queue_present(queue, &info) }
+            // Without `submission`: only the queue itself is needed.
+            let _queue = self
+                .queue_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            unsafe { presenter.swapchain.queue_present(self.context.queue, &info) }
         };
         let create = || self.binary_semaphore();
         present(entry, image, create, signal, vk_present)
+    }
+
+    /// Wait for the device to go idle without `submission`. Returns the
+    /// host-timeline value of the last submission made before the wait began,
+    /// which the wait covered whether or not it succeeded (the caller
+    /// treats a failed wait like the host's other idle waits).
+    fn idle_without_submission(&self) -> (u64, Result<(), vk::Result>) {
+        let last = self.submission().timeline.value();
+        let waited = self.device_idle();
+        if waited.is_ok() {
+            self.last_completed
+                .fetch_max(last, std::sync::atomic::Ordering::AcqRel);
+        }
+        (last, waited)
     }
 
     pub(super) fn resize_now(
@@ -545,8 +559,8 @@ impl VkHost {
         height: u32,
     ) -> GpuResult<SwapchainInfo> {
         let presenter = self.presenter()?;
-        let mut submission = self.submission();
-        let entry = submission.swapchains.get_mut(swapchain)?;
+        let mut swapchains = self.swapchains_write();
+        let entry = swapchains.get_mut(swapchain)?;
         if width == 0 || height == 0 {
             return Ok(entry.minimise());
         }
@@ -554,9 +568,11 @@ impl VkHost {
             return Err(GpuError::SurfaceLost);
         }
         // Presentation has no fence: only an idle device has finished with
-        // the old images and their semaphores.
-        unsafe { self.context.device.device_wait_idle() }.map_err(vk_error)?;
-        let entry = submission.swapchains.get_mut(swapchain)?;
+        // the old images and their semaphores. The wait holds the swapchain
+        // registry but not `submission`.
+        let (completed, waited) = self.idle_without_submission();
+        waited.map_err(vk_error)?;
+        let entry = swapchains.get_mut(swapchain)?;
         let (surface, desc) = (entry.payload.surface, entry.desc);
         let plan = self.plan_on(presenter, surface, &desc, (width, height))?;
         let old = entry.payload.chain;
@@ -583,11 +599,11 @@ impl VkHost {
         payload.images = built.images;
         payload.retired = false;
         let info = entry.info;
-        let completed = submission.timeline.value();
+        drop(swapchains);
         self.release_images(&old_images);
         self.destroy_semaphores(old_rendered);
         unsafe { presenter.swapchain.destroy_swapchain(old, None) };
-        self.release_due(submission, completed);
+        self.release_due(self.submission(), completed);
         Ok(info)
     }
 
@@ -595,15 +611,15 @@ impl VkHost {
         let Some(presenter) = &self.presenter else {
             return;
         };
-        let mut submission = self.submission();
-        let Some(entry) = submission.swapchains.remove(swapchain) else {
+        let mut swapchains = self.swapchains_write();
+        let Some(entry) = swapchains.remove(swapchain) else {
             return;
         };
+        drop(swapchains);
         // As for a resize: wait until nothing can still use the images.
-        let _ = unsafe { self.context.device.device_wait_idle() };
-        let completed = submission.timeline.value();
+        let (completed, _) = self.idle_without_submission();
         self.release_images(&entry.images);
         self.destroy_vk_swapchain(presenter, entry);
-        self.release_due(submission, completed);
+        self.release_due(self.submission(), completed);
     }
 }

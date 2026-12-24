@@ -4248,3 +4248,317 @@ fn shader_module_cache_deduplicates_across_pipelines_and_entry_points() {
     drop(vk);
     assert_validation_clean(before);
 }
+
+/// A compute pipeline over a signature of `dwords` root constants, with a
+/// module that declares exactly that push block.
+fn constants_pipeline(
+    vk: &VkHost,
+    dwords: u32,
+) -> (
+    gantry_host_api::handle::RootSignatureId,
+    gantry_host_api::handle::ComputePipelineId,
+) {
+    use gantry_host_api::pipeline::{ComputePipelineDesc, ShaderCode, ShaderDesc};
+
+    let params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: dwords,
+    }];
+    let desc = RootSignatureDesc::new(&params);
+    let fields = root_fields(&desc).unwrap();
+    let words = root_fields_module(ShaderStage::Compute, &fields).unwrap();
+    let signature = vk.create_root_signature(&desc).unwrap();
+    let pipeline = vk
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            signature,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), ENTRY_POINT),
+        ))
+        .unwrap();
+    (signature, pipeline)
+}
+
+#[test]
+fn pipeline_layouts_are_shared_and_outlive_their_pipelines() {
+    use gantry_host_api::command::{CommandListKind, DispatchArgs, RootConstants, SubmitDesc};
+    use gantry_host_api::pipeline::{
+        GraphicsPipelineDesc, PrimitiveTopology, RasterState, RenderTargetState, ShaderCode,
+        ShaderDesc,
+    };
+    use gantry_host_api::resource::Format;
+
+    let Some(index) = device() else {
+        return;
+    };
+    let _guard = lock();
+    let before = validation_errors();
+    let vk = vkhost(index);
+    assert_eq!(vk.pipeline_layout_count(), 0);
+
+    // The first pipeline of a push range misses and creates the layout.
+    let (sig_a, compute_a) = constants_pipeline(&vk, 1);
+    let created = vk.pipeline_metrics().pipeline_layout_create_ns;
+    assert!(created > 0, "a miss records its creation time");
+    assert_eq!(vk.pipeline_layout_count(), 1);
+
+    // Another compute pipeline and a graphics pipeline over the same push
+    // range hit it: no new layout and no creation time.
+    let (sig_b, compute_b) = constants_pipeline(&vk, 1);
+    let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+    let params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 1,
+    }];
+    let gfx_sig_desc = RootSignatureDesc::new(&params);
+    let gfx_fields = root_fields(&gfx_sig_desc).unwrap();
+    let vertex = root_fields_module(ShaderStage::Vertex, &gfx_fields).unwrap();
+    let fragment = root_fields_module(ShaderStage::Fragment, &gfx_fields).unwrap();
+    let gfx_sig = vk.create_root_signature(&gfx_sig_desc).unwrap();
+    let graphics = vk
+        .create_graphics_pipeline(&GraphicsPipelineDesc {
+            root_signature: gfx_sig,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&vertex), ENTRY_POINT),
+            fragment: ShaderDesc::new(
+                ShaderStage::Fragment,
+                ShaderCode::Spirv(&fragment),
+                ENTRY_POINT,
+            ),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &targets,
+            depth_format: None,
+            depth: gantry_host_api::pipeline::DepthState::disabled(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        })
+        .unwrap();
+    assert_eq!(vk.pipeline_metrics().pipeline_layout_create_ns, created);
+    assert_eq!(vk.pipeline_layout_count(), 1);
+
+    // A different push size is a different layout, and a miss.
+    let (sig_c, compute_c) = constants_pipeline(&vk, 2);
+    assert!(vk.pipeline_metrics().pipeline_layout_create_ns > created);
+    assert_eq!(vk.pipeline_layout_count(), 2);
+    let created = vk.pipeline_metrics().pipeline_layout_create_ns;
+
+    // Two lists run pipelines that share one layout handle.
+    let consts = [7u32];
+    let wide = [1u32, 2];
+    let mut lists = Vec::new();
+    for (pipeline, data) in [
+        (compute_a, &consts[..]),
+        (compute_b, &consts[..]),
+        (compute_c, &wide[..]),
+    ] {
+        let list = vk.create_command_list(CommandListKind::Compute).unwrap();
+        vk.begin_command_list(list).unwrap();
+        vk.bind_compute_pipeline(list, pipeline).unwrap();
+        vk.set_root_constants(list, RootConstants::new(0, data))
+            .unwrap();
+        vk.dispatch(list, DispatchArgs::new(1, 1, 1)).unwrap();
+        vk.end_command_list(list).unwrap();
+        lists.push(list);
+    }
+    vk.submit(&SubmitDesc::new(&lists)).unwrap();
+    vk.wait_idle().unwrap();
+    for list in lists {
+        vk.destroy_command_list(list);
+    }
+
+    // The layout is not the pipeline's: destroying every pipeline of it
+    // leaves it for the next one, which is a hit again.
+    vk.destroy_compute_pipeline(compute_a);
+    vk.destroy_compute_pipeline(compute_b);
+    vk.destroy_graphics_pipeline(graphics);
+    vk.wait_idle().unwrap();
+    let (sig_d, compute_d) = constants_pipeline(&vk, 1);
+    assert_eq!(vk.pipeline_metrics().pipeline_layout_create_ns, created);
+    assert_eq!(vk.pipeline_layout_count(), 2);
+
+    vk.destroy_compute_pipeline(compute_d);
+    vk.destroy_compute_pipeline(compute_c);
+    for signature in [sig_d, sig_c, gfx_sig, sig_b, sig_a] {
+        vk.destroy_root_signature(signature);
+    }
+    // The host drop destroys each shared layout once; the validation layer
+    // reports a leaked or doubly destroyed one.
+    drop(vk);
+    assert_validation_clean(before);
+}
+
+#[test]
+fn initial_texture_transitions_are_batched_into_one_submission() {
+    use gantry_host_api::command::{Barrier, CommandListKind, SubmitDesc};
+    use gantry_host_api::resource::{
+        Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect, TextureDesc,
+        TextureUsage,
+    };
+    use gantry_host_api::MemoryHeapDesc;
+
+    let Some(index) = device() else {
+        return;
+    };
+    let _guard = lock();
+    let before = validation_errors();
+    let vk = vkhost(index);
+    let desc = TextureDesc::texture_2d(8, 8, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+
+    // N textures queue their transitions and submit nothing.
+    let base = vk.submission_count();
+    let textures: Vec<_> = (0..8).map(|_| vk.create_texture(&desc).unwrap()).collect();
+    assert_eq!(vk.submission_count(), base);
+    assert_eq!(vk.pending_texture_transitions(), 8);
+    // An idle wait covers them, in one submission for the eight.
+    vk.wait_idle().unwrap();
+    assert_eq!(vk.submission_count(), base + 1);
+    assert_eq!(vk.pending_texture_transitions(), 0);
+    // Nothing is left to flush.
+    vk.wait_idle().unwrap();
+    assert_eq!(vk.submission_count(), base + 1);
+
+    // A texture that starts in `Undefined` has no transition to queue.
+    let undefined = vk
+        .create_texture(&desc.starting_in(ResourceState::Undefined))
+        .unwrap();
+    assert_eq!(vk.pending_texture_transitions(), 0);
+
+    // `submit` flushes before it submits: one for the textures, one for it.
+    let queued: Vec<_> = (0..3).map(|_| vk.create_texture(&desc).unwrap()).collect();
+    let list = vk.create_command_list(CommandListKind::Compute).unwrap();
+    vk.begin_command_list(list).unwrap();
+    // The barrier names the layout the flush leaves each image in; the
+    // validation layer checks it at submit.
+    vk.barriers(
+        list,
+        &queued
+            .iter()
+            .map(|&texture| {
+                Barrier::texture(
+                    texture,
+                    SubresourceRange::single(TextureAspect::Color),
+                    ResourceState::Common,
+                    ResourceState::ShaderResource,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    vk.end_command_list(list).unwrap();
+    let base = vk.submission_count();
+    vk.submit(&SubmitDesc::new(&[list])).unwrap();
+    assert_eq!(vk.submission_count(), base + 2);
+    assert_eq!(vk.pending_texture_transitions(), 0);
+    vk.wait_idle().unwrap();
+    assert_eq!(vk.submission_count(), base + 2);
+
+    // A signal-only submit is a submit too, and flushes the same way.
+    let fence = vk.create_fence(0).unwrap();
+    let more: Vec<_> = (0..2).map(|_| vk.create_texture(&desc).unwrap()).collect();
+    assert_eq!(vk.pending_texture_transitions(), 2);
+    let base = vk.submission_count();
+    vk.submit(&SubmitDesc::new(&[]).signalling(fence, 1))
+        .unwrap();
+    assert_eq!(vk.submission_count(), base + 2);
+    vk.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+    assert_eq!(vk.pending_texture_transitions(), 0);
+
+    // The placed-texture path queues like the others, and shares the flush.
+    let requirements = vk.texture_memory_requirements(&desc).unwrap();
+    let heap = vk
+        .create_heap(
+            &MemoryHeapDesc::new(requirements.size.max(64 * 1024), MemoryClass::Device)
+                .with_alignment(requirements.alignment),
+        )
+        .unwrap();
+    let placed = vk.create_placed_texture(heap, 0, &desc).unwrap();
+    let plain = vk.create_texture(&desc).unwrap();
+    assert_eq!(vk.pending_texture_transitions(), 2);
+    let base = vk.submission_count();
+    vk.wait_idle().unwrap();
+    assert_eq!(vk.submission_count(), base + 1);
+
+    // `destroy_texture` flushes first, so the image is destroyed after its
+    // barrier was submitted, and never named by one that is yet to come.
+    let doomed: Vec<_> = (0..4).map(|_| vk.create_texture(&desc).unwrap()).collect();
+    assert_eq!(vk.pending_texture_transitions(), 4);
+    let base = vk.submission_count();
+    vk.destroy_texture(doomed[0]);
+    assert_eq!(vk.submission_count(), base + 1);
+    assert_eq!(vk.pending_texture_transitions(), 0);
+    // A texture already flushed adds no submission.
+    vk.destroy_texture(doomed[1]);
+    assert_eq!(vk.submission_count(), base + 1);
+    // Destroying a queued texture and submitting the rest stays valid.
+    let late = vk.create_texture(&desc).unwrap();
+    let keep = vk.create_texture(&desc).unwrap();
+    vk.destroy_texture(late);
+    vk.wait_idle().unwrap();
+
+    for texture in doomed[2..]
+        .iter()
+        .copied()
+        .chain([keep, plain, placed, undefined])
+        .chain(more)
+        .chain(queued)
+        .chain(textures)
+    {
+        vk.destroy_texture(texture);
+    }
+    vk.destroy_heap(heap);
+    vk.destroy_command_list(list);
+    vk.destroy_fence(fence);
+    drop(vk);
+    assert_validation_clean(before);
+}
+
+#[test]
+fn a_signal_only_submission_signals_after_earlier_work() {
+    use gantry_host_api::command::SubmitDesc;
+    use gantry_host_api::GpuError;
+
+    let Some(index) = device() else {
+        return;
+    };
+    let _guard = lock();
+    let before = validation_errors();
+    let vk = vkhost(index);
+    let fence = vk.create_fence(0).unwrap();
+    let waited = vk.create_fence(0).unwrap();
+
+    // A submission that names nothing is still refused.
+    assert_eq!(
+        vk.submit(&SubmitDesc::new(&[])),
+        Err(GpuError::InvalidArgument("empty submission"))
+    );
+    vk.submit(&SubmitDesc::new(&[]).signalling(fence, 1))
+        .unwrap();
+    vk.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+    assert_eq!(vk.fence_value(fence).unwrap(), 1);
+
+    // A wait-only submission over a fence another one signals, and a
+    // submission that does both.
+    vk.submit(
+        &SubmitDesc::new(&[])
+            .waiting_on(fence, 1)
+            .signalling(waited, 5),
+    )
+    .unwrap();
+    vk.wait_fence(waited, 5, Some(10_000_000_000)).unwrap();
+    assert_eq!(vk.fence_value(waited).unwrap(), 5);
+    vk.submit(&SubmitDesc::new(&[]).waiting_on(waited, 5))
+        .unwrap();
+    // The fence's rules apply as they do with lists.
+    assert!(vk
+        .submit(&SubmitDesc::new(&[]).signalling(fence, 1))
+        .is_err());
+    assert!(vk
+        .submit(&SubmitDesc::new(&[]).waiting_on(fence, 9))
+        .is_err());
+    vk.wait_idle().unwrap();
+
+    vk.destroy_fence(waited);
+    vk.destroy_fence(fence);
+    drop(vk);
+    assert_validation_clean(before);
+}

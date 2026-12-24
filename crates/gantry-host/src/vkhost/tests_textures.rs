@@ -15,7 +15,7 @@ use gantry_host_api::resource::{
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, TextureId};
 
 use super::collect_due;
-use super::commands::{check_barriers, Checked, Commands, Retired, Used};
+use super::commands::{check_barriers, Checked, Commands, Fences, Retired, Used};
 use super::textures::{
     block_staging_plan, check_buffer_texture_copy, check_clear_color_texture, check_format_usage,
     check_format_usage_via_partner, check_image_limits, check_texture_barrier, check_texture_copy,
@@ -1375,6 +1375,31 @@ fn a_texture_still_moving_into_its_initial_state_is_retired() {
 }
 
 #[test]
+fn a_queued_transition_keeps_its_texture_pending_until_the_flush_patches_it() {
+    let desc = texture_2d(4, 4, Format::R8Unorm, TextureUsage::SAMPLED);
+    let mut table = TestTable::new();
+    // Created with the never-complete value a queued transition carries.
+    let queued = table.insert(desc, "queued", u64::MAX);
+    let other = table.insert(desc, "other", u64::MAX);
+    assert_eq!(table.get(queued).map(|texture| texture.ready), Ok(u64::MAX));
+
+    // Destroyed before any flush: the image can never be released by a
+    // completed value, so it is retired against the sentinel.
+    assert_eq!(table.destroy(other, u64::MAX - 1), (None, vec![]));
+    assert!(table.due(u64::MAX - 1).is_empty());
+
+    // The flush submitted every queued barrier as host-timeline value 6.
+    table.set_ready(queued, 6);
+    assert_eq!(table.get(queued).map(|texture| texture.ready), Ok(6));
+    // A texture destroyed meanwhile is simply skipped.
+    table.set_ready(other, 6);
+    assert_eq!(table.destroy(queued, 5), (None, vec![]));
+    assert_eq!(table.due(6), ["queued"]);
+
+    // Teardown releases what stayed pending.
+    assert_eq!(table.drain(), (vec!["other"], vec![]));
+}
+#[test]
 fn an_idle_wait_releases_only_what_its_watermark_covers() {
     // `wait_idle` saw host-timeline value 3 under the submission lock. Once
     // the lock is free another thread submits a texture's initial transition
@@ -1440,7 +1465,13 @@ fn a_list_whose_texture_was_destroyed_is_refused_until_reset() {
     let submit = gantry_host_api::command::SubmitDesc::new(&lists);
     assert_eq!(
         commands
-            .plan(&submit, |used| live(&table, used), |_| Ok(0), 1)
+            .plan(
+                &submit,
+                &Fences::new(),
+                |used| live(&table, used),
+                |_| Ok(0),
+                1
+            )
             .map(|plan| plan.lists),
         Err(GpuError::InvalidHandle)
     );

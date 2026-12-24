@@ -523,11 +523,10 @@ impl<P: Copy> List<P> {
     }
 }
 
-/// Every command list and fence of one host, and the payloads retired against
-/// a submission.
+/// Every command list of one host, and the payloads retired against a
+/// submission. Fences live in [`Fences`], under their own lock.
 pub(crate) struct Commands<P, S> {
     lists: Registry<CommandListTag, List<P>>,
-    fences: Registry<FenceTag, Fence<S>>,
     retired: Vec<(u64, Retired<P, S>)>,
 }
 
@@ -535,7 +534,6 @@ impl<P: Copy, S: Copy> Commands<P, S> {
     pub(crate) fn new() -> Self {
         Self {
             lists: Registry::new(),
-            fences: Registry::new(),
             retired: Vec::new(),
         }
     }
@@ -667,6 +665,123 @@ impl<P: Copy, S: Copy> Commands<P, S> {
         Ok(())
     }
 
+    /// Dispose of a fence [`Fences::destroy_fence`] removed, like
+    /// [`Commands::destroy_list`]: its semaphore to release now, or `None`
+    /// when a submission that used it has not completed by `completed` and
+    /// the semaphore is retired against that submission.
+    pub(crate) fn release_fence(&mut self, removed: Option<(u64, S)>, completed: u64) -> Option<S> {
+        let (last_use, semaphore) = removed?;
+        if last_use > completed {
+            self.retired.push((last_use, Retired::Fence(semaphore)));
+            None
+        } else {
+            Some(semaphore)
+        }
+    }
+
+    /// Check a whole submission without changing anything, in `MockHost`'s
+    /// order: the batch, each list and the resources it recorded, the wait,
+    /// then the signal.
+    ///
+    /// `fences` is the host's fence registry. `live` answers whether an id still
+    /// names a resource, `counter` reads a fence's completed value, and `max_step` is the device's
+    /// `maxTimelineSemaphoreValueDifference`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn plan(
+        &self,
+        desc: &SubmitDesc<'_>,
+        fences: &Fences<S>,
+        live: impl Fn(Used) -> bool,
+        counter: impl Fn(S) -> GpuResult<u64>,
+        max_step: u64,
+    ) -> GpuResult<Plan<P, S>> {
+        self.plan_at(desc, fences, (0, 0, 0), live, counter, max_step)
+    }
+
+    /// Same as [`Commands::plan`], skipping redundant liveness scans on lists
+    /// already verified at `epochs = (destroy_epoch, range_epoch)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn plan_at(
+        &self,
+        desc: &SubmitDesc<'_>,
+        fences: &Fences<S>,
+        epochs: (u64, u64, u64),
+        live: impl Fn(Used) -> bool,
+        counter: impl Fn(S) -> GpuResult<u64>,
+        max_step: u64,
+    ) -> GpuResult<Plan<P, S>> {
+        if desc.is_empty() {
+            return Err(GpuError::InvalidArgument("empty submission"));
+        }
+        for (index, list) in desc.command_lists.iter().enumerate() {
+            if desc.command_lists[..index].contains(list) {
+                // A one-time-submit command buffer runs once per submission.
+                return Err(GpuError::InvalidArgument(
+                    "duplicate command list in submission",
+                ));
+            }
+        }
+        let mut lists = Vec::with_capacity(desc.command_lists.len());
+        for &list in desc.command_lists {
+            let entry = self.lists.get(list)?;
+            if entry.state != ListState::Ready {
+                return Err(GpuError::InvalidArgument("command list is not closed"));
+            }
+            entry.verify_used(epochs, &live)?;
+            lists.push(entry.payload);
+        }
+        let (wait, signal) = fences.plan_fences(desc, counter, max_step)?;
+        Ok(Plan {
+            lists,
+            wait,
+            signal,
+        })
+    }
+
+    /// Commit the lists of a planned submission that `vkQueueSubmit2` accepted
+    /// as host-timeline `value`: they close. The fences remember it through
+    /// [`Fences::submitted_fences`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn submitted(&mut self, desc: &SubmitDesc<'_>, value: u64) {
+        for &list in desc.command_lists {
+            if let Ok(entry) = self.lists.get_mut(list) {
+                entry.mark_submitted(value);
+            }
+        }
+    }
+
+    /// Every retired payload whose submission is at or below `completed`.
+    pub(crate) fn due(&mut self, completed: u64) -> Vec<Retired<P, S>> {
+        let (due, keep): (Vec<_>, Vec<_>) = self
+            .retired
+            .drain(..)
+            .partition(|&(value, _)| value <= completed);
+        self.retired = keep;
+        due.into_iter().map(|(_, item)| item).collect()
+    }
+
+    /// Every list payload still held, live or retired, for the host's teardown
+    /// once the device is idle.
+    pub(crate) fn drain(&mut self) -> Vec<Retired<P, S>> {
+        let mut all: Vec<_> = self.retired.drain(..).map(|(_, item)| item).collect();
+        all.extend(self.lists.drain().map(|list| Retired::List(list.payload)));
+        all
+    }
+}
+
+/// Every fence of one host. They live apart from [`Commands`], under their
+/// own lock, so a fence query or wait never takes the submission lock.
+pub(crate) struct Fences<S> {
+    fences: Registry<FenceTag, Fence<S>>,
+}
+
+impl<S: Copy> Fences<S> {
+    pub(crate) fn new() -> Self {
+        Self {
+            fences: Registry::new(),
+        }
+    }
+
     pub(crate) fn create_fence(&mut self, semaphore: S, initial: u64) -> FenceId {
         self.fences.insert(Fence {
             semaphore,
@@ -680,38 +795,18 @@ impl<P: Copy, S: Copy> Commands<P, S> {
         self.fences.get(fence)
     }
 
+    /// The semaphore of a live fence, which a caller copies out so it can
+    /// query or wait on it without holding the registry.
     pub(crate) fn fence(&self, fence: FenceId) -> GpuResult<S> {
         Ok(self.fences.get(fence)?.semaphore)
     }
 
-    /// Remove `fence`, like [`Commands::destroy_list`].
-    pub(crate) fn destroy_fence(&mut self, fence: FenceId, completed: u64) -> Option<S> {
+    /// Remove `fence`. Returns the host-timeline value of its last use and
+    /// its semaphore, for [`Commands::release_fence`] to release or retire;
+    /// `None` when the id is stale.
+    pub(crate) fn destroy_fence(&mut self, fence: FenceId) -> Option<(u64, S)> {
         let entry = self.fences.remove(fence)?;
-        if entry.last_use > completed {
-            self.retired
-                .push((entry.last_use, Retired::Fence(entry.semaphore)));
-            None
-        } else {
-            Some(entry.semaphore)
-        }
-    }
-
-    /// Check a whole submission without changing anything, in `MockHost`'s
-    /// order: the batch, each list and the resources it recorded, the wait,
-    /// then the signal.
-    ///
-    /// `live` answers whether an id still names a resource, `counter` reads a
-    /// fence's completed value, and `max_step` is the device's
-    /// `maxTimelineSemaphoreValueDifference`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn plan(
-        &self,
-        desc: &SubmitDesc<'_>,
-        live: impl Fn(Used) -> bool,
-        counter: impl Fn(S) -> GpuResult<u64>,
-        max_step: u64,
-    ) -> GpuResult<Plan<P, S>> {
-        self.plan_at(desc, (0, 0, 0), live, counter, max_step)
+        Some((entry.last_use, entry.semaphore))
     }
 
     /// Validate the wait and signal fences of a submission and return their
@@ -763,46 +858,8 @@ impl<P: Copy, S: Copy> Commands<P, S> {
         Ok((wait, signal))
     }
 
-    /// Same as [`Commands::plan`], skipping redundant liveness scans on lists
-    /// already verified at `epochs = (destroy_epoch, range_epoch)`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn plan_at(
-        &self,
-        desc: &SubmitDesc<'_>,
-        epochs: (u64, u64, u64),
-        live: impl Fn(Used) -> bool,
-        counter: impl Fn(S) -> GpuResult<u64>,
-        max_step: u64,
-    ) -> GpuResult<Plan<P, S>> {
-        if desc.is_empty() {
-            return Err(GpuError::InvalidArgument("empty submission"));
-        }
-        for (index, list) in desc.command_lists.iter().enumerate() {
-            if desc.command_lists[..index].contains(list) {
-                // A one-time-submit command buffer runs once per submission.
-                return Err(GpuError::InvalidArgument(
-                    "duplicate command list in submission",
-                ));
-            }
-        }
-        let mut lists = Vec::with_capacity(desc.command_lists.len());
-        for &list in desc.command_lists {
-            let entry = self.lists.get(list)?;
-            if entry.state != ListState::Ready {
-                return Err(GpuError::InvalidArgument("command list is not closed"));
-            }
-            entry.verify_used(epochs, &live)?;
-            lists.push(entry.payload);
-        }
-        let (wait, signal) = self.plan_fences(desc, counter, max_step)?;
-        Ok(Plan {
-            lists,
-            wait,
-            signal,
-        })
-    }
-
-    /// Commit the fence side of a planned submission.
+    /// Commit the fence side of a planned submission that `vkQueueSubmit2`
+    /// accepted as host-timeline `value`.
     pub(crate) fn submitted_fences(&mut self, desc: &SubmitDesc<'_>, value: u64) {
         if let Some(wait) = desc.wait {
             if let Ok(fence) = self.fences.get_mut(wait.fence) {
@@ -817,42 +874,12 @@ impl<P: Copy, S: Copy> Commands<P, S> {
         }
     }
 
-    /// Commit a planned submission that `vkQueueSubmit2` accepted as
-    /// host-timeline `value`: its lists close, and its fences remember it.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn submitted(&mut self, desc: &SubmitDesc<'_>, value: u64) {
-        for &list in desc.command_lists {
-            if let Ok(entry) = self.lists.get_mut(list) {
-                entry.mark_submitted(value);
-            }
-        }
-        self.submitted_fences(desc, value);
-    }
-
-    /// Every retired payload whose submission is at or below `completed`.
-    pub(crate) fn due(&mut self, completed: u64) -> Vec<Retired<P, S>> {
-        let (due, keep): (Vec<_>, Vec<_>) = self
-            .retired
-            .drain(..)
-            .partition(|&(value, _)| value <= completed);
-        self.retired = keep;
-        due.into_iter().map(|(_, item)| item).collect()
-    }
-
-    /// Every payload still held, live or retired, for the host's teardown
-    /// once the device is idle.
-    pub(crate) fn drain(&mut self) -> Vec<Retired<P, S>> {
-        let mut all: Vec<_> = self.retired.drain(..).map(|(_, item)| item).collect();
-        all.extend(self.lists.drain().map(|list| Retired::List(list.payload)));
-        all.extend(
-            self.fences
-                .drain()
-                .map(|fence| Retired::Fence(fence.semaphore)),
-        );
-        all
+    /// Every fence's semaphore, for the host's teardown once the device is
+    /// idle.
+    pub(crate) fn drain(&mut self) -> Vec<S> {
+        self.fences.drain().map(|fence| fence.semaphore).collect()
     }
 }
-
 /// Whether `[offset, offset + size)` is a non-empty range inside `capacity`
 /// bytes.
 fn range_inside(offset: u64, size: u64, capacity: u64) -> bool {

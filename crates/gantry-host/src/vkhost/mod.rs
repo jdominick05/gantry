@@ -131,7 +131,7 @@
 //! `texsample --vkhost` (`bin/texsample.rs`) samples a texture through the
 //! fixed set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -170,7 +170,7 @@ use gantry_host_api::resource::{
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 use gantry_host_api::{GpuError, GpuResult, HostGpu};
 
-use crate::barriers::{Barriers, ImageWindow};
+use crate::barriers::{Barriers, ImageWindow, ResourceState as VkState};
 use crate::command::{check_indexed_draw, record_buffer_copy};
 use crate::context::{Context, MeshLimits};
 use crate::resources::{Allocation, Allocator, Buffer, MemoryKind, Placement};
@@ -178,8 +178,8 @@ use crate::sync::{barrier as memory_barrier, timeline_semaphore, Timeline};
 use crate::texture;
 
 use commands::{
-    check_barriers_with_separate, check_copy, check_fill_buffer, Begin, Checked, Commands, List,
-    ListState, Registry, Retired, Used, WRONG_KIND,
+    check_barriers_with_separate, check_copy, check_fill_buffer, Begin, Checked, Commands, Fences,
+    List, ListState, Registry, Retired, Used, WRONG_KIND,
 };
 use draws::{
     check_clear, check_clear_depth_planes, check_dispatch, check_dispatch_indirect,
@@ -193,8 +193,9 @@ use heaps::{max_heap_slots, range_live, sampler_record_for, Heaps};
 pub use metrics::PipelineMetricsSnapshot;
 use metrics::{MetricStage, ModuleScanCache, PipelineMetrics, ShaderModuleCache};
 use pipelines::{
-    create_compute, create_graphics, push, ClampDispatchPipeline, FirstStage, StaticSamplers,
-    TextureSet, TextureSetBinder, VariantSpec, VkPipeline,
+    create_compute, create_graphics, drain_pipeline_layouts, push, ClampDispatchPipeline,
+    FirstStage, PipelineLayoutCache, StaticSamplers, TextureSet, TextureSetBinder, VariantSpec,
+    VkPipeline,
 };
 use present::{Presenter, VkSwapchain};
 use queries::{
@@ -251,6 +252,8 @@ mod tests_execution;
 mod tests_formats;
 #[cfg(test)]
 mod tests_heaps;
+#[cfg(test)]
+mod tests_locks;
 #[cfg(test)]
 mod tests_mesh;
 #[cfg(test)]
@@ -386,7 +389,21 @@ pub struct VkHost {
     /// `Unsupported("swapchain")`.
     presenter: Option<Presenter>,
     /// Strict lock hierarchy (always acquired in ascending order):
-    /// 1. `submission` (queue, timeline, fences, swapchains, retired pools)
+    /// 0. `swapchains` (the registry and, through its write lock, each
+    ///    swapchain's external synchronisation). Held across the blocking
+    ///    `vkAcquireNextImageKHR`, so it sits above `submission`: acquire,
+    ///    present, resize and destroy drop `submission` around their blocking
+    ///    Vulkan calls and take it again only for timeline and retire
+    ///    bookkeeping. Nothing that holds `submission` may take `swapchains`.
+    /// 1. `submission` (timeline, retired pools, staging and the pending
+    ///    initial texture transitions). Above `fences`: `submit` plans and
+    ///    commits its fences under it.
+    /// 1b. `fences` (the fence registry; `fence_value` and `wait_fence` copy
+    ///    the semaphore out of its read lock and release it before they query
+    ///    or wait, so they never touch `submission`)
+    /// 1c. `queue` (a leaf-like lock around every `vkQueue*` call and
+    ///    `vkDeviceWaitIdle`, which Vulkan makes externally synchronised;
+    ///    taken inside `submission` or on its own, never above them)
     /// 2. `lists` (registry lookup/insert/remove; dropped before Level 3)
     /// 3. per-list `Mutex<VkListEntry>` (sorted by `id.index()` when multiple)
     /// 4. `roots`
@@ -394,13 +411,22 @@ pub struct VkHost {
     /// 6. `queries`
     /// 7. `buffers`
     /// 8. `textures`
-    /// 9. `texture_set` / `clamp_dispatch` (leaf locks)
+    /// 9. `texture_set` / `clamp_dispatch` / `pipeline_layouts` (leaf locks)
     /// Immutable handle to `Submission::timeline`'s semaphore (destroyed in `Drop`),
     /// allowing lock-free `vkGetSemaphoreCounterValue` queries without taking `submission`.
     timeline_semaphore: vk::Semaphore,
     /// Highest host-timeline value observed as completed by the GPU.
     last_completed: AtomicU64,
     submission: Mutex<Submission>,
+    /// Fence registry, split from `submission` (#62).
+    fences: RwLock<Fences<vk::Semaphore>>,
+    /// (#165) Swapchains, split from `submission` (#62): acquire and present
+    /// hold its write lock, which gives each swapchain the external
+    /// synchronisation Vulkan asks for, without holding `submission`.
+    swapchains: RwLock<Swapchains<VkSwapchain, vk::Semaphore>>,
+    /// Serialises `vkQueueSubmit2`, `vkQueuePresentKHR` and
+    /// `vkDeviceWaitIdle`, which need the queue externally synchronised.
+    queue_lock: Mutex<()>,
     lists: RwLock<Registry<CommandListTag, Arc<Mutex<VkListEntry>>>>,
     roots: RwLock<Roots<SignaturePayload, VkPipeline>>,
     heaps: RwLock<Heaps<Buffer>>,
@@ -421,6 +447,9 @@ pub struct VkHost {
     module_cache: ModuleScanCache,
     /// Bounded, collision-safe, lease-guarded cache of `VkShaderModule` handles.
     shader_module_cache: ShaderModuleCache,
+    /// (#62) `VkPipelineLayout`s shared by every pipeline of the same push
+    /// range and set layout, destroyed once in `Drop` (a leaf lock, Level 9).
+    pipeline_layouts: PipelineLayoutCache,
     allocator: Allocator,
     /// Declared last so it drops last: `Context`'s drop destroys the device,
     /// and `Drop for VkHost` has released every buffer, texture, list and
@@ -461,14 +490,16 @@ struct VkList {
     cmd: vk::CommandBuffer,
 }
 
-/// Fences, swapchains, retired pools and the host's own submission timeline.
-/// Its lock also serialises the queue, which `vkQueueSubmit2`,
-/// `vkQueuePresentKHR` and `vkDeviceWaitIdle` need externally synchronised.
+/// Retired pools and fences, staging, the pending initial texture
+/// transitions and the host's own submission timeline. Its lock orders every
+/// submission, so timeline values reach the queue in order; the queue itself
+/// is `VkHost::queue_lock`'s.
 struct Submission {
     commands: Commands<VkList, vk::Semaphore>,
-    /// (#165) Swapchains, under this lock because acquire and present use
-    /// the queue and each swapchain needs external synchronisation.
-    swapchains: Swapchains<VkSwapchain, vk::Semaphore>,
+    /// (#62) Textures whose move out of `UNDEFINED` has not been submitted
+    /// yet. Each is in the texture table with a `u64::MAX` `ready`, and
+    /// [`VkHost::flush_transitions`] submits all of them at once.
+    pending_transitions: Vec<PendingTransition>,
     /// Staging buffers of submitted lists with the host-timeline value that
     /// completes their last use; released like the host's other per-list
     /// objects.
@@ -478,6 +509,19 @@ struct Submission {
     /// released.
     timeline: Timeline,
 }
+
+/// A texture's initial transition that is waiting for the next flush.
+struct PendingTransition {
+    texture: TextureId,
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    window: ImageWindow,
+    state: VkState,
+}
+
+/// The `ready` of a texture whose initial transition is still pending: it
+/// is never complete, so a destroy retires the image instead of freeing it.
+const TRANSITION_PENDING: u64 = u64::MAX;
 
 impl VkHost {
     /// A host over `context`'s device.
@@ -754,10 +798,13 @@ impl VkHost {
             last_completed: AtomicU64::new(0),
             submission: Mutex::new(Submission {
                 commands: Commands::new(),
-                swapchains: Swapchains::new(),
+                pending_transitions: Vec::new(),
                 staging_retired: Vec::new(),
                 timeline,
             }),
+            fences: RwLock::new(Fences::new()),
+            swapchains: RwLock::new(Swapchains::new()),
+            queue_lock: Mutex::new(()),
             lists: RwLock::new(Registry::new()),
             roots: RwLock::new(Roots::new()),
             heaps: RwLock::new(Heaps::new()),
@@ -771,6 +818,7 @@ impl VkHost {
             metrics: PipelineMetrics::new(),
             module_cache: ModuleScanCache::new(),
             shader_module_cache: ShaderModuleCache::new(),
+            pipeline_layouts: Mutex::new(HashMap::new()),
             allocator,
             destroy_epoch: std::sync::atomic::AtomicU64::new(1),
             buf_destroy_epoch: std::sync::atomic::AtomicU64::new(1),
@@ -831,6 +879,30 @@ impl VkHost {
         let mut snap = self.metrics.snapshot();
         snap.shader_module_cache_entries = self.shader_module_cache.entry_count() as u64;
         snap
+    }
+
+    /// How many `VkPipelineLayout`s the host holds. Pipelines of the same push
+    /// range, stages and texture-set layout share one, so this grows with the
+    /// distinct layouts and not with the pipelines.
+    pub fn pipeline_layout_count(&self) -> usize {
+        self.pipeline_layouts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+
+    /// How many submissions the host itself has made to the queue (its
+    /// timeline's value): every `submit`, plus the internal ones that flush
+    /// queued texture transitions and that wait on or signal a swapchain.
+    pub fn submission_count(&self) -> u64 {
+        self.submission().timeline.value()
+    }
+
+    /// How many new textures still wait for their first layout transition,
+    /// which the next `submit`, `wait_idle` or `destroy_texture` submits for
+    /// all of them in one command buffer.
+    pub fn pending_texture_transitions(&self) -> usize {
+        self.submission().pending_transitions.len()
     }
 
     /// Query `VK_EXT_device_fault` once on `ERROR_DEVICE_LOST` and map any
@@ -1317,6 +1389,55 @@ impl VkHost {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    fn fences_read(&self) -> RwLockReadGuard<'_, Fences<vk::Semaphore>> {
+        self.fences
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn fences_write(&self) -> RwLockWriteGuard<'_, Fences<vk::Semaphore>> {
+        self.fences
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn swapchains_read(&self) -> RwLockReadGuard<'_, Swapchains<VkSwapchain, vk::Semaphore>> {
+        self.swapchains
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn swapchains_write(&self) -> RwLockWriteGuard<'_, Swapchains<VkSwapchain, vk::Semaphore>> {
+        self.swapchains
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// `vkQueueSubmit2` on the host's queue, which is externally
+    /// synchronised by `queue_lock`. The caller holds `submission` when the
+    /// submit carries a host-timeline value, so those reach the queue in order.
+    fn queue_submit(&self, info: vk::SubmitInfo2<'_>) -> Result<(), vk::Result> {
+        let _queue = self
+            .queue_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        unsafe {
+            self.context
+                .device
+                .queue_submit2(self.context.queue, &[info], vk::Fence::null())
+        }
+    }
+
+    /// `vkDeviceWaitIdle`, which needs every queue externally synchronised,
+    /// under `queue_lock`.
+    fn device_idle(&self) -> Result<(), vk::Result> {
+        let _queue = self
+            .queue_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        unsafe { self.context.device.device_wait_idle() }
+    }
+
     fn lists_read(&self) -> RwLockReadGuard<'_, Registry<CommandListTag, Arc<Mutex<VkListEntry>>>> {
         self.lists
             .read()
@@ -1706,12 +1827,12 @@ impl VkHost {
         let device = &self.context.device;
         match item {
             RetiredRoot::Pipeline(pipeline) => unsafe {
-                // Every variant of a graphics pipeline (RFC 0011 section 6.5)
-                // and the one layout they share.
+                // Every variant of a graphics pipeline (RFC 0011 section 6.5).
+                // Its layout is shared through `pipeline_layouts` and
+                // destroyed with the host.
                 for variant in pipeline.pipelines() {
                     device.destroy_pipeline(variant, None);
                 }
-                device.destroy_pipeline_layout(pipeline.layout, None);
             },
             RetiredRoot::Signature(Some(samplers)) => self.release_samplers(samplers),
             RetiredRoot::Signature(None) => {}
@@ -1922,29 +2043,72 @@ impl VkHost {
         Ok(())
     }
 
-    /// Move a new image out of `UNDEFINED` into `desc.initial_state`'s layout
-    /// on the queue, without waiting, so the first barrier's `before` is true.
-    /// Returns the host-timeline value of that submission, or 0 when the
-    /// state is `Undefined` and the image stays as it is.
-    fn initial_transition(&self, desc: &TextureDesc, image: vk::Image) -> GpuResult<u64> {
-        let Some(state) = texture_state(desc.initial_state, desc)? else {
-            return Ok(0);
+    /// Insert `texture` into the table. When it must leave `UNDEFINED` for
+    /// `state` (`None`: it stays there), its barrier is queued instead of
+    /// submitted: the texture carries the never-complete [`TRANSITION_PENDING`]
+    /// `ready` until [`VkHost::flush_transitions`] submits every queued
+    /// barrier at once, so the first barrier's `before` is true by the time
+    /// any later submission runs.
+    fn insert_texture(
+        &self,
+        desc: &TextureDesc,
+        texture: VkTexture,
+        state: Option<VkState>,
+    ) -> TextureId {
+        let Some(state) = state else {
+            return self.textures_write().insert(*desc, texture, 0);
         };
+        let image = texture.image;
+        // The table entry and the queue entry appear together, under the lock
+        // every flush and every destroy takes.
+        let mut submission = self.submission();
+        let id = self
+            .textures_write()
+            .insert(*desc, texture, TRANSITION_PENDING);
+        submission.pending_transitions.push(PendingTransition {
+            texture: id,
+            image,
+            aspect: full_aspect(desc.format),
+            window: ImageWindow {
+                mip_count: desc.mip_levels,
+                layer_count: desc.array_layers,
+                ..ImageWindow::FIRST
+            },
+            state,
+        });
+        id
+    }
+
+    /// Submit every queued initial transition as one standalone submission
+    /// that signals the host timeline, without waiting. Each texture's
+    /// `ready` becomes that value, and the one command list is retired
+    /// against it. Nothing is queued after a failure, so a later flush
+    /// retries the same transitions. A caller holding `submission` calls this
+    /// before anything that makes a texture's image visible to the queue:
+    /// `submit`, `wait_idle` and `destroy_texture`.
+    fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
+        if submission.pending_transitions.is_empty() {
+            return Ok(());
+        }
         let device = &self.context.device;
         let list = self.create_vk_list()?;
-        let window = ImageWindow {
-            mip_count: desc.mip_levels,
-            layer_count: desc.array_layers,
-            ..ImageWindow::FIRST
-        };
         let mut batch = Barriers::new();
-        batch.transition_window(image, full_aspect(desc.format), window, None, state);
+        for pending in &submission.pending_transitions {
+            batch.transition_window(
+                pending.image,
+                pending.aspect,
+                pending.window,
+                None,
+                pending.state,
+            );
+        }
         let recorded = begin_recording(device, list.cmd).and_then(|()| {
             batch.record(device, list.cmd);
             record_visible(device, list.cmd);
             unsafe { device.end_command_buffer(list.cmd) }.map_err(vk_error)
         });
-        let mut submission = self.submission();
+        // The host timeline's value is committed only after the submit
+        // succeeds; otherwise a later wait for it would never return.
         let value = submission.timeline.next();
         let submitted = recorded.and_then(|()| {
             let signals = [vk::SemaphoreSubmitInfo::default()
@@ -1955,20 +2119,23 @@ impl VkHost {
             let info = vk::SubmitInfo2::default()
                 .command_buffer_infos(&lists)
                 .signal_semaphore_infos(&signals);
-            unsafe { device.queue_submit2(self.context.queue, &[info], vk::Fence::null()) }
-                .map_err(vk_error)
+            self.queue_submit(info)
+                .map_err(|error| self.map_vk_error("initial_transition", error))
         });
         if let Err(error) = submitted {
-            drop(submission);
             // Never submitted, so it can go at once.
             self.release(Retired::List(list));
             return Err(error);
         }
         submission.timeline.commit(value);
         submission.commands.retire(value, Retired::List(list));
-        Ok(value)
+        let pending = std::mem::take(&mut submission.pending_transitions);
+        let mut textures = self.textures_write();
+        for pending in pending {
+            textures.set_ready(pending.texture, value);
+        }
+        Ok(())
     }
-
     /// The shared half of the two buffer/texture copies.
     fn copy_buffer_texture(
         &self,
@@ -2226,6 +2393,7 @@ impl VkHost {
         create_graphics(
             &self.context.device,
             self.pipeline_cache,
+            &self.pipeline_layouts,
             self.context.features.pipeline_stages(),
             &specs,
             first,
@@ -2825,6 +2993,17 @@ impl Drop for VkHost {
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner());
         let mut leaked = submission.commands.drain();
+        // (#62) The device is idle, and every texture below is released
+        // whatever it waited for, so a queued transition is just dropped.
+        submission.pending_transitions.clear();
+        leaked.extend(
+            self.fences
+                .get_mut()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .drain()
+                .into_iter()
+                .map(Retired::Fence),
+        );
         let mut staging: Vec<Buffer> = std::mem::take(&mut submission.staging_retired)
             .into_iter()
             .map(|(_, buffer)| buffer)
@@ -2844,7 +3023,12 @@ impl Drop for VkHost {
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner())
             .drain();
-        let swapchains: Vec<_> = submission.swapchains.drain().collect();
+        let swapchains: Vec<_> = self
+            .swapchains
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain()
+            .collect();
         // (#177) Heap memory, live or retired; the set's teardown below
         // destroys the samplers their S#s used.
         let heaps = self
@@ -2895,6 +3079,8 @@ impl Drop for VkHost {
             set.destroy(&self.context.device, &self.allocator);
         }
         self.shader_module_cache.drain(&self.context.device);
+        // Every pipeline is released above, so the shared layouts can go.
+        drain_pipeline_layouts(&mut self.pipeline_layouts, &self.context.device);
         unsafe {
             self.context
                 .device
@@ -3951,11 +4137,11 @@ impl HostGpu for VkHost {
             allocation: Some(allocation),
             placed_heap: None,
         };
-        let ready = bound
+        let state = bound
             .map_err(vk_error)
-            .and_then(|()| self.initial_transition(desc, image));
-        match ready {
-            Ok(ready) => Ok(self.textures_write().insert(*desc, texture, ready)),
+            .and_then(|()| texture_state(desc.initial_state, desc));
+        match state {
+            Ok(state) => Ok(self.insert_texture(desc, texture, state)),
             Err(error) => {
                 self.release_texture(texture);
                 Err(error)
@@ -3964,7 +4150,16 @@ impl HostGpu for VkHost {
     }
 
     fn destroy_texture(&self, texture: TextureId) {
-        let submission = self.submission();
+        let mut submission = self.submission();
+        // (#62) A queued transition of this image must reach the queue before
+        // the image goes, or never reach it. When the flush fails, the
+        // transition is dropped here instead: the image then retires against
+        // its pending `ready` (a leak until the host drops, never a use after
+        // free), and no later flush records a barrier on it.
+        let _ = self.flush_transitions(&mut submission);
+        submission
+            .pending_transitions
+            .retain(|pending| pending.texture != texture);
         let completed = self.completed(&submission);
         let (image, views) = {
             let mut textures = self.textures_write();
@@ -4308,6 +4503,7 @@ impl HostGpu for VkHost {
             let payload = create_compute(
                 &self.context.device,
                 self.pipeline_cache,
+                &self.pipeline_layouts,
                 self.context.features.pipeline_stages(),
                 words,
                 desc.shader.entry_point,
@@ -5151,16 +5347,16 @@ impl HostGpu for VkHost {
     fn create_fence(&self, initial_value: u64) -> GpuResult<FenceId> {
         let semaphore =
             timeline_semaphore(&self.context.device, initial_value).map_err(vk_error)?;
-        Ok(self
-            .submission()
-            .commands
-            .create_fence(semaphore, initial_value))
+        Ok(self.fences_write().create_fence(semaphore, initial_value))
     }
 
     fn destroy_fence(&self, fence: FenceId) {
+        // `submission` first (the lock order), so the retire decision sees
+        // every submission made so far.
         let mut submission = self.submission();
         let completed = self.completed(&submission);
-        let released = submission.commands.destroy_fence(fence, completed);
+        let removed = self.fences_write().destroy_fence(fence);
+        let released = submission.commands.release_fence(removed, completed);
         drop(submission);
         if let Some(semaphore) = released {
             self.release(Retired::Fence(semaphore));
@@ -5168,7 +5364,9 @@ impl HostGpu for VkHost {
     }
 
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
-        let semaphore = self.submission().commands.fence(fence)?;
+        // Only the semaphore handle is copied out of the registry; the query
+        // runs without it, as `timeline_semaphore`'s lock-free query does.
+        let semaphore = self.fences_read().fence(fence)?;
         unsafe { self.context.device.get_semaphore_counter_value(semaphore) }
             .map_err(|e| self.map_vk_error("fence_value", e))
     }
@@ -5216,12 +5414,16 @@ impl HostGpu for VkHost {
                 .verify_used(tables.epochs, |used| tables.live(used))?;
             plan_lists.push(guard.list.payload);
         }
-        let (wait, signal) = submission.commands.plan_fences(
+        let (wait, signal) = self.fences_read().plan_fences(
             desc,
             |semaphore| unsafe { device.get_semaphore_counter_value(semaphore) }.map_err(vk_error),
             self.max_fence_step,
         )?;
         drop(tables);
+        // (#62) Every queued initial transition runs before this submission,
+        // which may use any of those textures. A failure aborts the submit
+        // before anything is marked submitted.
+        self.flush_transitions(&mut submission)?;
         let semaphore_info = |semaphore, value| {
             vk::SemaphoreSubmitInfo::default()
                 .semaphore(semaphore)
@@ -5248,9 +5450,7 @@ impl HostGpu for VkHost {
             .wait_semaphore_infos(&waits)
             .command_buffer_infos(&lists)
             .signal_semaphore_infos(&signals);
-        if let Err(err) =
-            unsafe { device.queue_submit2(self.context.queue, &[info], vk::Fence::null()) }
-        {
+        if let Err(err) = self.queue_submit(info) {
             return Err(self.map_vk_error("submit", err));
         }
         submission.timeline.commit(value);
@@ -5262,7 +5462,7 @@ impl HostGpu for VkHost {
                 .extend(guard.staging.drain(..).map(|buffer| (value, buffer)));
         }
         drop(guards);
-        submission.commands.submitted_fences(desc, value);
+        self.fences_write().submitted_fences(desc, value);
         let completed = self.completed(&submission);
         self.release_due(submission, completed);
         Ok(())
@@ -5271,7 +5471,7 @@ impl HostGpu for VkHost {
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         // The registry lock is released before the wait, so another thread
         // can submit the signal this one waits for.
-        let semaphore = self.submission().commands.fence(fence)?;
+        let semaphore = self.fences_read().fence(fence)?;
         let semaphores = [semaphore];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default()
@@ -5287,9 +5487,12 @@ impl HostGpu for VkHost {
 
     fn wait_idle(&self) -> GpuResult<()> {
         // vkDeviceWaitIdle synchronises every queue of the device, so it runs
-        // under the queue lock.
-        let submission = self.submission();
-        if let Err(err) = unsafe { self.context.device.device_wait_idle() } {
+        // under the queue lock, and under `submission` so no submission is
+        // made meanwhile.
+        let mut submission = self.submission();
+        // (#62) Queued initial transitions are submitted work the wait covers.
+        self.flush_transitions(&mut submission)?;
+        if let Err(err) = self.device_idle() {
             return Err(self.map_vk_error("wait_idle", err));
         }
         // Every submission is made under this lock, so the wait covered each
@@ -6046,11 +6249,11 @@ impl HostGpu for VkHost {
             allocation: None,
             placed_heap: Some(backing),
         };
-        let ready = bound
+        let state = bound
             .map_err(vk_error)
-            .and_then(|()| self.initial_transition(desc, image));
-        match ready {
-            Ok(ready) => Ok(self.textures_write().insert(*desc, texture, ready)),
+            .and_then(|()| texture_state(desc.initial_state, desc));
+        match state {
+            Ok(state) => Ok(self.insert_texture(desc, texture, state)),
             Err(error) => {
                 self.release_texture(texture);
                 Err(error)
