@@ -952,26 +952,6 @@ pub(super) fn prepare_stage(
     values.extend(&graphics.defined_vgprs);
     values.extend(&graphics.bary_copy_inputs);
     let types = value_types(program, &values, is_graphics, &mask_high);
-    let pc_rel = crate::spirv::pc_rel::PcRelPlan::build(
-        program,
-        &const_u32,
-        &types,
-        plan.entry_preheader,
-        uses_exec,
-        &all_active,
-        &hi_all_active,
-    )?;
-    pc_rel.collect_literals(program, &mut u32_bits, &mut u64_bits);
-    if !pc_rel.dead_pc_old_dst().is_empty() || !pc_rel.disjoint_mixed_phis().is_empty() {
-        live = live_values_with_dead_old_dst(
-            program,
-            uses_exec,
-            keeps_old,
-            &raw_static_sites,
-            pc_rel.dead_pc_old_dst(),
-            pc_rel.disjoint_mixed_phis(),
-        );
-    }
     let base_fragment_classes = (stage == Stage::Fragment)
         .then(|| FragmentExecClasses::new(program, &wqm, plan.entry_preheader));
     let unlaunched_masks = unlaunched_mask_state_with_fills(
@@ -986,6 +966,27 @@ pub(super) fn prepare_stage(
         &types,
         &mask_high,
     );
+    let pc_rel = crate::spirv::pc_rel::PcRelPlan::build(
+        program,
+        &const_u32,
+        &types,
+        plan.entry_preheader,
+        uses_exec,
+        &all_active,
+        &hi_all_active,
+        &unlaunched_masks,
+    )?;
+    pc_rel.collect_literals(program, &mut u32_bits, &mut u64_bits);
+    if !pc_rel.dead_pc_old_dst().is_empty() || !pc_rel.disjoint_mixed_phis().is_empty() {
+        live = live_values_with_dead_old_dst(
+            program,
+            uses_exec,
+            keeps_old,
+            &raw_static_sites,
+            pc_rel.dead_pc_old_dst(),
+            pc_rel.disjoint_mixed_phis(),
+        );
+    }
     let wave_reduce_candidates = base_fragment_classes.as_ref().map(|base_classes| {
         crate::spirv::wave_reduce::WaveReductionPlan::analyze_candidates(
             program,
