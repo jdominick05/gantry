@@ -4,10 +4,14 @@
 //! - [`PipelineMetrics`] records counts and cumulative CPU durations with
 //!   relaxed atomics so reads are lock-free and collection stays cheap even
 //!   when never read.
-//! - [`ModuleScanCache`] caches parsed [`Module`] metadata keyed by content
-//!   hash and exact word equality (100% collision-safe, zero new
-//!   dependencies), bounded by entry count, total retained words, and per-entry
-//!   word size so giant single-use shaders neither thrash nor bloat memory.
+//! - [`ModuleScanCache`] caches parsed [`Module`] metadata keyed by
+//!   `(word count, BLAKE3-256 digest)` of the SPIR-V words. No copy of the
+//!   words is retained, so a hit is a hash computed outside the lock plus an
+//!   `O(1)` map lookup and LRU splice inside it. It is bounded by entry count
+//!   and a per-module word cap so giant single-use shaders neither thrash nor
+//!   bloat memory. [`ShaderModuleCache`] uses the same key and LRU structure.
+//!   A 256-bit cryptographic digest makes an accidental key collision
+//!   computationally infeasible.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -23,28 +27,19 @@ use super::shaders::Module;
 use super::vk_error;
 
 /// Default cap on cached SPIR-V module entries.
-pub(crate) const DEFAULT_MODULE_CACHE_MAX_ENTRIES: usize = 2_048;
-/// Default cap on total retained SPIR-V words across cached entries (`16 MiB`).
-pub(crate) const DEFAULT_MODULE_CACHE_MAX_TOTAL_WORDS: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MODULE_CACHE_MAX_ENTRIES: usize = 16_384;
 /// Default cap on a single cacheable SPIR-V module (`256 KiB`), avoiding
 /// hashing and evicting hot graphics modules for giant single-use compute kernels.
 pub(crate) const DEFAULT_MODULE_CACHE_MAX_MODULE_WORDS: usize = 65_536;
 
 /// Default cap on cached `VkShaderModule` entries.
 ///
-/// Deliberately sized larger than [`DEFAULT_MODULE_CACHE_MAX_ENTRIES`] so
-/// workloads with thousands of unique SPIR-V modules across many pipeline
-/// permutations do not suffer eviction churn.
+/// Sized above the ~6,000-module working sets seen across pipeline
+/// permutations so they do not suffer eviction churn, yet kept below
+/// [`DEFAULT_MODULE_CACHE_MAX_ENTRIES`]: the driver may retain its own copy of
+/// every live `VkShaderModule`, so raising this is unmeasured driver memory
+/// until the shader-module eviction counters justify it.
 pub(crate) const DEFAULT_SHADER_MODULE_CACHE_MAX_ENTRIES: usize = 8_192;
-/// Default cap on total retained SPIR-V words across cached `VkShaderModule`
-/// entries (`128 MiB`).
-///
-/// Separate from [`ModuleScanCache`]'s `16 MiB` word budget (`~144 MiB`
-/// worst-case combined word-copy retention on a long-lived `VkHost`) so larger
-/// shader working sets keep deduplicating driver module allocations without
-/// eviction churn. Sharing the retained word buffer across both caches can be
-/// done as a follow-up if peak host RAM ever warrants coupling them.
-pub(crate) const DEFAULT_SHADER_MODULE_CACHE_MAX_TOTAL_WORDS: usize = 32 * 1024 * 1024;
 /// Default cap on a single cacheable `VkShaderModule` (`1 MiB`), allowing
 /// large shaders up to 256K words (beyond the scan cache's 64K cap) to
 /// deduplicate while still bypassing oversized single-use kernels.
@@ -609,145 +604,243 @@ impl PipelineMetrics {
     }
 }
 
-/// Fast two-lane 128-bit content hash key for SPIR-V word slices.
+/// Content key for a SPIR-V word slice: the word count plus its BLAKE3-256
+/// digest. Both caches key on this alone and retain no copy of the words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ModuleHashKey {
     len_words: usize,
-    h0: u64,
-    h1: u64,
+    digest: [u8; 32],
 }
 
+/// Hash `words` with BLAKE3-256 over a length prefix followed by the
+/// little-endian bytes of every word.
+///
+/// This is `O(module bytes)` but touches no shared state, so callers run it
+/// before taking a cache lock and concurrent lookups hash in parallel.
 fn hash_spirv_words(words: &[u32]) -> ModuleHashKey {
-    let mut h0: u64 = 0xcbf2_9ce4_8422_2325 ^ (words.len() as u64);
-    let mut h1: u64 = 0x9e37_79b9_7f4a_7c15 ^ (words.len() as u64).rotate_left(32);
-    let mut chunks = words.chunks_exact(4);
-    for chunk in &mut chunks {
-        let a = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
-        let b = u64::from(chunk[2]) | (u64::from(chunk[3]) << 32);
-        h0 = (h0 ^ a).wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left(5);
-        h1 = (h1 ^ b).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(7);
-    }
-    for (i, &w) in chunks.remainder().iter().enumerate() {
-        let x = u64::from(w) << ((i & 1) * 32);
-        if i < 2 {
-            h0 = (h0 ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
-        } else {
-            h1 = (h1 ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    const CHUNK_WORDS: usize = 1024;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(words.len() as u64).to_le_bytes());
+    let mut buf = [0u8; CHUNK_WORDS * 4];
+    for chunk in words.chunks(CHUNK_WORDS) {
+        for (dst, word) in buf.chunks_exact_mut(4).zip(chunk) {
+            dst.copy_from_slice(&word.to_le_bytes());
         }
+        hasher.update(&buf[..chunk.len() * 4]);
     }
-    let mut k0 = h0 ^ h1.rotate_left(23);
-    let mut k1 = h1 ^ h0.rotate_left(29);
-    k0 ^= k0 >> 30;
-    k0 = k0.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    k0 ^= k0 >> 27;
-    k1 ^= k1 >> 31;
-    k1 = k1.wrapping_mul(0x94d0_49bb_1331_11eb);
-    k1 ^= k1 >> 29;
     ModuleHashKey {
         len_words: words.len(),
-        h0: k0,
-        h1: k1,
+        digest: *hasher.finalize().as_bytes(),
     }
 }
 
-struct CachedModule {
-    words: Box<[u32]>,
-    module: Arc<Module>,
-    last_used: u64,
+/// Sentinel link meaning "no neighbour" in [`LruSlab`].
+const LRU_NIL: usize = usize::MAX;
+
+struct LruNode<V> {
+    key: ModuleHashKey,
+    value: V,
+    /// Neighbour towards the most recently used end.
+    prev: usize,
+    /// Neighbour towards the least recently used end.
+    next: usize,
+}
+
+/// Slab of entries indexed by [`ModuleHashKey`] and threaded onto an
+/// intrusive doubly-linked recency list, so lookup, touch, insert and removal
+/// are all `O(1)` in the entry count.
+struct LruSlab<V> {
+    nodes: Vec<Option<LruNode<V>>>,
+    free: Vec<usize>,
+    index: HashMap<ModuleHashKey, usize>,
+    /// Most recently used slot.
+    head: usize,
+    /// Least recently used slot.
+    tail: usize,
+}
+
+impl<V> Default for LruSlab<V> {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
+            head: LRU_NIL,
+            tail: LRU_NIL,
+        }
+    }
+}
+
+impl<V> LruSlab<V> {
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn node(&self, slot: usize) -> &LruNode<V> {
+        self.nodes[slot].as_ref().expect("live LRU slot")
+    }
+
+    fn node_mut(&mut self, slot: usize) -> &mut LruNode<V> {
+        self.nodes[slot].as_mut().expect("live LRU slot")
+    }
+
+    fn detach(&mut self, slot: usize) {
+        let (prev, next) = {
+            let node = self.node(slot);
+            (node.prev, node.next)
+        };
+        if prev == LRU_NIL {
+            self.head = next;
+        } else {
+            self.node_mut(prev).next = next;
+        }
+        if next == LRU_NIL {
+            self.tail = prev;
+        } else {
+            self.node_mut(next).prev = prev;
+        }
+    }
+
+    fn attach_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        {
+            let node = self.node_mut(slot);
+            node.prev = LRU_NIL;
+            node.next = old_head;
+        }
+        if old_head == LRU_NIL {
+            self.tail = slot;
+        } else {
+            self.node_mut(old_head).prev = slot;
+        }
+        self.head = slot;
+    }
+
+    /// Look up `key` and mark it most recently used.
+    fn get_touch(&mut self, key: &ModuleHashKey) -> Option<&mut V> {
+        let slot = *self.index.get(key)?;
+        if self.head != slot {
+            self.detach(slot);
+            self.attach_front(slot);
+        }
+        Some(&mut self.node_mut(slot).value)
+    }
+
+    /// Look up `key` without changing its recency.
+    fn get_mut(&mut self, key: &ModuleHashKey) -> Option<&mut V> {
+        let slot = *self.index.get(key)?;
+        Some(&mut self.node_mut(slot).value)
+    }
+
+    /// Insert a new most-recently-used entry. `key` must not be present.
+    fn push_front(&mut self, key: ModuleHashKey, value: V) {
+        debug_assert!(!self.index.contains_key(&key), "duplicate LRU key");
+        let node = LruNode {
+            key,
+            value,
+            prev: LRU_NIL,
+            next: LRU_NIL,
+        };
+        let slot = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            self.nodes.push(Some(node));
+            self.nodes.len() - 1
+        };
+        self.index.insert(key, slot);
+        self.attach_front(slot);
+    }
+
+    fn remove_slot(&mut self, slot: usize) -> V {
+        self.detach(slot);
+        let node = self.nodes[slot].take().expect("live LRU slot");
+        self.index.remove(&node.key);
+        self.free.push(slot);
+        node.value
+    }
+
+    /// Remove and return the least recently used entry.
+    fn pop_lru(&mut self) -> Option<V> {
+        (self.tail != LRU_NIL).then(|| self.remove_slot(self.tail))
+    }
+
+    /// Remove and return the least recently used entry for which `evictable`
+    /// holds, scanning from the LRU end towards the MRU end.
+    fn pop_lru_where(&mut self, evictable: impl Fn(&V) -> bool) -> Option<V> {
+        let mut slot = self.tail;
+        while slot != LRU_NIL {
+            let node = self.node(slot);
+            if evictable(&node.value) {
+                return Some(self.remove_slot(slot));
+            }
+            slot = node.prev;
+        }
+        None
+    }
+
+    /// Remove every entry and return the values.
+    fn drain_values(&mut self) -> Vec<V> {
+        let values = self
+            .nodes
+            .drain(..)
+            .flatten()
+            .map(|node| node.value)
+            .collect();
+        self.free.clear();
+        self.index.clear();
+        self.head = LRU_NIL;
+        self.tail = LRU_NIL;
+        values
+    }
 }
 
 #[derive(Default)]
 struct CacheInner {
-    buckets: HashMap<ModuleHashKey, Vec<CachedModule>>,
-    entry_count: usize,
-    total_words: usize,
-    clock: u64,
+    lru: LruSlab<Arc<Module>>,
 }
 
 impl CacheInner {
-    fn next_tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    fn len(&self) -> usize {
+        self.lru.len()
     }
 
-    fn get(&mut self, key: ModuleHashKey, words: &[u32]) -> Option<Arc<Module>> {
-        let tick = self.next_tick();
-        let bucket = self.buckets.get_mut(&key)?;
-        let entry = bucket
-            .iter_mut()
-            .find(|entry| entry.words.as_ref() == words)?;
-        entry.last_used = tick;
-        Some(Arc::clone(&entry.module))
-    }
-
-    fn evict_lru(&mut self) -> bool {
-        let mut oldest: Option<(ModuleHashKey, usize, u64)> = None;
-        for (&key, bucket) in &self.buckets {
-            for (idx, entry) in bucket.iter().enumerate() {
-                if oldest.is_none_or(|(_, _, best)| entry.last_used < best) {
-                    oldest = Some((key, idx, entry.last_used));
-                }
-            }
-        }
-        let Some((key, idx, _)) = oldest else {
-            return false;
-        };
-        let removed = if let Some(bucket) = self.buckets.get_mut(&key) {
-            let item = bucket.swap_remove(idx);
-            if bucket.is_empty() {
-                self.buckets.remove(&key);
-            }
-            item
-        } else {
-            return false;
-        };
-        self.entry_count = self.entry_count.saturating_sub(1);
-        self.total_words = self.total_words.saturating_sub(removed.words.len());
-        true
+    fn get(&mut self, key: &ModuleHashKey) -> Option<Arc<Module>> {
+        self.lru.get_touch(key).map(|module| Arc::clone(module))
     }
 
     fn insert(
         &mut self,
         key: ModuleHashKey,
-        words: &[u32],
         module: Arc<Module>,
         max_entries: usize,
-        max_total_words: usize,
     ) -> Arc<Module> {
-        if let Some(existing) = self.get(key, words) {
+        if let Some(existing) = self.get(&key) {
             return existing;
         }
-        if max_entries == 0 || words.len() > max_total_words {
+        if max_entries == 0 {
             return module;
         }
-        while self.entry_count >= max_entries
-            || self.total_words.saturating_add(words.len()) > max_total_words
-        {
-            if !self.evict_lru() {
+        while self.lru.len() >= max_entries {
+            if self.lru.pop_lru().is_none() {
                 return module;
             }
         }
-        let tick = self.next_tick();
-        self.entry_count += 1;
-        self.total_words += words.len();
-        self.buckets.entry(key).or_default().push(CachedModule {
-            words: words.into(),
-            module: Arc::clone(&module),
-            last_used: tick,
-        });
+        self.lru.push_front(key, Arc::clone(&module));
         module
     }
 }
 
-/// Bounded immutable cache of parsed [`Module`] metadata keyed by content hash
-/// with exact word verification on hit (collision-safe).
+/// Bounded immutable cache of parsed [`Module`] metadata keyed by the
+/// BLAKE3-256 digest of the SPIR-V words, with exact `O(1)` LRU eviction.
 ///
-/// Modules larger than `max_module_words` bypass the cache so giant single-use
-/// shaders never incur hashing overhead or evict hot graphics shaders. Failed
-/// scans are never inserted into the cache.
+/// The cache retains no copy of the words, so a hit costs one hash outside the
+/// lock plus a map lookup and list splice inside it. Modules larger than
+/// `max_module_words` bypass the cache so giant single-use shaders never incur
+/// hashing overhead or evict hot graphics shaders. Failed scans are never
+/// inserted into the cache.
 pub(crate) struct ModuleScanCache {
     max_entries: usize,
-    max_total_words: usize,
     max_module_words: usize,
     inner: Mutex<CacheInner>,
 }
@@ -762,45 +855,36 @@ impl ModuleScanCache {
     pub(crate) fn new() -> Self {
         Self::with_limits(
             DEFAULT_MODULE_CACHE_MAX_ENTRIES,
-            DEFAULT_MODULE_CACHE_MAX_TOTAL_WORDS,
             DEFAULT_MODULE_CACHE_MAX_MODULE_WORDS,
         )
     }
 
-    pub(crate) fn with_limits(
-        max_entries: usize,
-        max_total_words: usize,
-        max_module_words: usize,
-    ) -> Self {
+    pub(crate) fn with_limits(max_entries: usize, max_module_words: usize) -> Self {
         Self {
             max_entries,
-            max_total_words,
             max_module_words,
             inner: Mutex::new(CacheInner::default()),
         }
     }
 
-    /// Scan `words`, reusing cached [`Module`] metadata on an exact content
+    /// Scan `words`, reusing cached [`Module`] metadata on a content-digest
     /// match. Returns `(module, cache_hit)`.
     pub(crate) fn scan(&self, words: &[u32]) -> GpuResult<(Arc<Module>, bool)> {
-        if self.max_entries == 0
-            || self.max_total_words == 0
-            || words.len() > self.max_module_words
-            || words.len() > self.max_total_words
-        {
+        if self.max_entries == 0 || words.len() > self.max_module_words {
             return Module::scan(words).map(|m| (Arc::new(m), false));
         }
+        // Hash outside the lock so concurrent lookups hash in parallel.
         let key = hash_spirv_words(words);
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(hit) = inner.get(key, words) {
+            if let Some(hit) = inner.get(&key) {
                 return Ok((hit, true));
             }
         }
         // Scan outside the lock so concurrent cache misses do not serialize.
         let scanned = Arc::new(Module::scan(words)?);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let stored = inner.insert(key, words, scanned, self.max_entries, self.max_total_words);
+        let stored = inner.insert(key, scanned, self.max_entries);
         Ok((stored, false))
     }
 
@@ -820,78 +904,37 @@ impl ModuleScanCache {
 
     #[cfg(test)]
     pub(crate) fn entry_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry_count
-    }
-
-    #[cfg(test)]
-    pub(crate) fn total_words(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .total_words
-    }
-
-    #[cfg(test)]
-    fn insert_under_forced_key(&self, forced_key: ModuleHashKey, words: &[u32]) -> Arc<Module> {
-        let scanned = Arc::new(Module::scan(words).expect("valid test module"));
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.insert(
-            forced_key,
-            words,
-            scanned,
-            self.max_entries,
-            self.max_total_words,
-        )
-    }
-
-    #[cfg(test)]
-    fn get_under_forced_key(
-        &self,
-        forced_key: ModuleHashKey,
-        words: &[u32],
-    ) -> Option<Arc<Module>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(forced_key, words)
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
 struct CachedShaderModule<M> {
     id: u64,
-    words: Box<[u32]>,
     handle: M,
-    last_used: u64,
     in_use: usize,
 }
 
 struct ShaderModuleCacheInner<M> {
-    buckets: HashMap<ModuleHashKey, Vec<CachedShaderModule<M>>>,
-    entry_count: usize,
-    total_words: usize,
-    clock: u64,
+    lru: LruSlab<CachedShaderModule<M>>,
+    /// Number of entries with an outstanding lease (`in_use > 0`), so the
+    /// "everything is pinned" check is `O(1)` instead of a scan.
+    leased: usize,
     next_id: u64,
 }
 
 impl<M> Default for ShaderModuleCacheInner<M> {
     fn default() -> Self {
         Self {
-            buckets: HashMap::new(),
-            entry_count: 0,
-            total_words: 0,
-            clock: 0,
+            lru: LruSlab::default(),
+            leased: 0,
             next_id: 1,
         }
     }
 }
 
 impl<M: Copy> ShaderModuleCacheInner<M> {
-    fn next_tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    fn len(&self) -> usize {
+        self.lru.len()
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -900,95 +943,67 @@ impl<M: Copy> ShaderModuleCacheInner<M> {
         id
     }
 
-    fn acquire_existing(&mut self, key: ModuleHashKey, words: &[u32]) -> Option<(M, u64)> {
-        let tick = self.next_tick();
-        let bucket = self.buckets.get_mut(&key)?;
-        let entry = bucket
-            .iter_mut()
-            .find(|entry| entry.words.as_ref() == words)?;
-        entry.last_used = tick;
+    fn acquire_existing(&mut self, key: &ModuleHashKey) -> Option<(M, u64)> {
+        let entry = self.lru.get_touch(key)?;
+        if entry.in_use == 0 {
+            self.leased += 1;
+        }
         entry.in_use += 1;
         Some((entry.handle, entry.id))
     }
 
-    fn evict_lru_unleased(&mut self) -> Option<M> {
-        let mut oldest: Option<(ModuleHashKey, usize, u64)> = None;
-        for (&key, bucket) in &self.buckets {
-            for (idx, entry) in bucket.iter().enumerate() {
-                if entry.in_use > 0 {
-                    continue;
-                }
-                if oldest.is_none_or(|(_, _, best)| entry.last_used < best) {
-                    oldest = Some((key, idx, entry.last_used));
-                }
+    fn release(&mut self, key: &ModuleHashKey, id: u64) {
+        let Some(entry) = self.lru.get_mut(key) else {
+            return;
+        };
+        if entry.id != id {
+            return;
+        }
+        debug_assert!(entry.in_use > 0, "shader module lease count underflow");
+        if entry.in_use > 0 {
+            entry.in_use -= 1;
+            if entry.in_use == 0 {
+                self.leased -= 1;
             }
         }
-        let (key, idx, _) = oldest?;
-        let removed = {
-            let bucket = self.buckets.get_mut(&key)?;
-            let item = bucket.swap_remove(idx);
-            if bucket.is_empty() {
-                self.buckets.remove(&key);
-            }
-            item
-        };
-        self.entry_count = self.entry_count.saturating_sub(1);
-        self.total_words = self.total_words.saturating_sub(removed.words.len());
-        Some(removed.handle)
     }
 
+    /// Insert a freshly created, leased entry, evicting least recently used
+    /// *unleased* entries when full. Returns `None` (evicting nothing) when
+    /// every slot is pinned by a lease, so the caller keeps ownership of the
+    /// handle.
     fn try_insert_leased(
         &mut self,
         key: ModuleHashKey,
-        words: &[u32],
         handle: M,
         max_entries: usize,
-        max_total_words: usize,
     ) -> Option<(u64, Vec<M>)> {
-        if max_entries == 0 || words.len() > max_total_words {
+        if max_entries == 0 {
             return None;
         }
-        let need_evict = self.entry_count >= max_entries
-            || self.total_words.saturating_add(words.len()) > max_total_words;
         let mut evicted = Vec::new();
-        if need_evict {
-            let mut unleased_count = 0usize;
-            let mut unleased_words = 0usize;
-            for bucket in self.buckets.values() {
-                for entry in bucket {
-                    if entry.in_use == 0 {
-                        unleased_count += 1;
-                        unleased_words = unleased_words.saturating_add(entry.words.len());
-                    }
-                }
-            }
-            let pinned_count = self.entry_count.saturating_sub(unleased_count);
-            let pinned_words = self.total_words.saturating_sub(unleased_words);
-            if pinned_count >= max_entries
-                || pinned_words.saturating_add(words.len()) > max_total_words
-            {
+        if self.len() >= max_entries {
+            if self.leased >= max_entries {
                 return None;
             }
-            while self.entry_count >= max_entries
-                || self.total_words.saturating_add(words.len()) > max_total_words
-            {
-                evicted.push(self.evict_lru_unleased()?);
+            while self.len() >= max_entries {
+                let victim = self
+                    .lru
+                    .pop_lru_where(|entry| entry.in_use == 0)
+                    .expect("an unleased entry exists while leased < len");
+                evicted.push(victim.handle);
             }
         }
-        let tick = self.next_tick();
         let id = self.alloc_id();
-        self.entry_count += 1;
-        self.total_words += words.len();
-        self.buckets
-            .entry(key)
-            .or_default()
-            .push(CachedShaderModule {
+        self.leased += 1;
+        self.lru.push_front(
+            key,
+            CachedShaderModule {
                 id,
-                words: words.into(),
                 handle,
-                last_used: tick,
                 in_use: 1,
-            });
+            },
+        );
         Some((id, evicted))
     }
 }
@@ -1002,22 +1017,20 @@ enum AcquiredModule<M> {
     Owned(M),
 }
 
-/// Generic bounded, collision-safe, lease-guarded shader-module cache so
-/// caching, eviction, collision checks, and race dedup can be tested without a
+/// Generic bounded, digest-keyed, lease-guarded shader-module cache so
+/// caching, eviction, race dedup, and lease protection can be tested without a
 /// Vulkan device.
 struct RawShaderModuleCache<M> {
     max_entries: usize,
-    max_total_words: usize,
     max_module_words: usize,
     entry_count: AtomicUsize,
     inner: Mutex<ShaderModuleCacheInner<M>>,
 }
 
 impl<M: Copy> RawShaderModuleCache<M> {
-    fn with_limits(max_entries: usize, max_total_words: usize, max_module_words: usize) -> Self {
+    fn with_limits(max_entries: usize, max_module_words: usize) -> Self {
         Self {
             max_entries,
-            max_total_words,
             max_module_words,
             entry_count: AtomicUsize::new(0),
             inner: Mutex::new(ShaderModuleCacheInner::default()),
@@ -1032,38 +1045,21 @@ impl<M: Copy> RawShaderModuleCache<M> {
         &self,
         words: &[u32],
         create: FCreate,
-        destroy: FDestroy,
-    ) -> Result<(AcquiredModule<M>, bool, u64), E>
-    where
-        FCreate: FnOnce(&[u32]) -> Result<M, E>,
-        FDestroy: FnMut(M),
-    {
-        if self.max_entries == 0
-            || self.max_total_words == 0
-            || words.len() > self.max_module_words
-            || words.len() > self.max_total_words
-        {
-            let handle = create(words)?;
-            return Ok((AcquiredModule::Owned(handle), false, 0));
-        }
-        let key = hash_spirv_words(words);
-        self.acquire_with_key(key, words, create, destroy)
-    }
-
-    fn acquire_with_key<E, FCreate, FDestroy>(
-        &self,
-        key: ModuleHashKey,
-        words: &[u32],
-        create: FCreate,
         mut destroy: FDestroy,
     ) -> Result<(AcquiredModule<M>, bool, u64), E>
     where
         FCreate: FnOnce(&[u32]) -> Result<M, E>,
         FDestroy: FnMut(M),
     {
+        if self.max_entries == 0 || words.len() > self.max_module_words {
+            let handle = create(words)?;
+            return Ok((AcquiredModule::Owned(handle), false, 0));
+        }
+        // Hash outside the lock so concurrent lookups hash in parallel.
+        let key = hash_spirv_words(words);
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((handle, id)) = inner.acquire_existing(key, words) {
+            if let Some((handle, id)) = inner.acquire_existing(&key) {
                 return Ok((AcquiredModule::Cached { handle, key, id }, true, 0));
             }
         }
@@ -1071,20 +1067,16 @@ impl<M: Copy> RawShaderModuleCache<M> {
         let candidate = create(words)?;
         let (acquired, evicted, duplicate) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((handle, id)) = inner.acquire_existing(key, words) {
+            if let Some((handle, id)) = inner.acquire_existing(&key) {
                 (
                     AcquiredModule::Cached { handle, key, id },
                     Vec::new(),
                     Some(candidate),
                 )
-            } else if let Some((id, evicted)) = inner.try_insert_leased(
-                key,
-                words,
-                candidate,
-                self.max_entries,
-                self.max_total_words,
-            ) {
-                self.entry_count.store(inner.entry_count, Ordering::Relaxed);
+            } else if let Some((id, evicted)) =
+                inner.try_insert_leased(key, candidate, self.max_entries)
+            {
+                self.entry_count.store(inner.len(), Ordering::Relaxed);
                 (
                     AcquiredModule::Cached {
                         handle: candidate,
@@ -1111,31 +1103,25 @@ impl<M: Copy> RawShaderModuleCache<M> {
 
     fn release_lease(&self, key: ModuleHashKey, id: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(bucket) = inner.buckets.get_mut(&key) {
-            if let Some(entry) = bucket.iter_mut().find(|entry| entry.id == id) {
-                debug_assert!(entry.in_use > 0, "shader module lease count underflow");
-                entry.in_use = entry.in_use.saturating_sub(1);
-            }
-        }
+        inner.release(&key, id);
     }
 
     fn drain_with<FDestroy: FnMut(M)>(&self, mut destroy: FDestroy) {
         let drained: Vec<M> = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let mut handles = Vec::with_capacity(inner.entry_count);
-            for (_, bucket) in inner.buckets.drain() {
-                for entry in bucket {
+            let entries = inner.lru.drain_values();
+            inner.leased = 0;
+            self.entry_count.store(0, Ordering::Relaxed);
+            entries
+                .into_iter()
+                .map(|entry| {
                     debug_assert_eq!(
                         entry.in_use, 0,
                         "shader module cache drained while lease is still active"
                     );
-                    handles.push(entry.handle);
-                }
-            }
-            inner.entry_count = 0;
-            inner.total_words = 0;
-            self.entry_count.store(0, Ordering::Relaxed);
-            handles
+                    entry.handle
+                })
+                .collect()
         };
         for handle in drained {
             destroy(handle);
@@ -1143,27 +1129,24 @@ impl<M: Copy> RawShaderModuleCache<M> {
     }
 
     #[cfg(test)]
-    fn total_words(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .total_words
+    fn in_use_count(&self, key: ModuleHashKey, id: u64) -> Option<usize> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .lru
+            .get_mut(&key)
+            .filter(|entry| entry.id == id)
+            .map(|entry| entry.in_use)
     }
 
     #[cfg(test)]
-    fn in_use_count(&self, key: ModuleHashKey, id: u64) -> Option<usize> {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner
-            .buckets
-            .get(&key)?
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.in_use)
+    fn leased_count(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).leased
     }
 }
 
-/// Bounded, collision-safe, lease-guarded cache of `VkShaderModule` handles
-/// keyed solely on SPIR-V words (entry-point agnostic).
+/// Bounded, lease-guarded cache of `VkShaderModule` handles keyed solely on
+/// the BLAKE3-256 digest of the SPIR-V words (entry-point agnostic), with exact
+/// `O(1)` LRU eviction and no retained copy of the words.
 ///
 /// Entries with an outstanding [`ShaderModuleLease`] (`in_use > 0`) are never
 /// evicted or destroyed. Oversized modules bypass the cache and keep the
@@ -1184,7 +1167,6 @@ impl ShaderModuleCache {
         Self {
             raw: RawShaderModuleCache::with_limits(
                 DEFAULT_SHADER_MODULE_CACHE_MAX_ENTRIES,
-                DEFAULT_SHADER_MODULE_CACHE_MAX_TOTAL_WORDS,
                 DEFAULT_SHADER_MODULE_CACHE_MAX_MODULE_WORDS,
             ),
         }
@@ -1345,7 +1327,6 @@ mod tests {
         assert_eq!(*first, *second);
         assert!(first.uses_demote);
         assert_eq!(cache.entry_count(), 1);
-        assert_eq!(cache.total_words(), module_words.len());
 
         let snap = metrics.snapshot();
         assert_eq!(snap.module_scan_calls_fragment, 2);
@@ -1355,33 +1336,34 @@ mod tests {
     }
 
     #[test]
-    fn cache_collision_safety_checks_exact_words() {
+    fn cache_keys_distinct_content_separately() {
         let cache = ModuleScanCache::new();
+        // Same length, different content: must never share an entry.
         let m_demote = minimal_module(5379, 0); // uses_demote = true
         let m_bary = minimal_module(5284, 0); // uses_fragment_barycentric = true
-        let forced = ModuleHashKey {
-            len_words: m_demote.len(),
-            h0: 0xDEAD_BEEF,
-            h1: 0xCAFE_BABE,
-        };
+        assert_eq!(m_demote.len(), m_bary.len());
 
-        let a = cache.insert_under_forced_key(forced, &m_demote);
-        let b = cache.insert_under_forced_key(forced, &m_bary);
+        let (a, hit) = cache.scan(&m_demote).unwrap();
+        assert!(!hit);
+        let (b, hit) = cache.scan(&m_bary).unwrap();
+        assert!(!hit);
 
         assert!(!Arc::ptr_eq(&a, &b));
         assert!(a.uses_demote && !a.uses_fragment_barycentric);
         assert!(b.uses_fragment_barycentric && !b.uses_demote);
         assert_eq!(cache.entry_count(), 2);
 
-        let hit_a = cache.get_under_forced_key(forced, &m_demote).unwrap();
-        let hit_b = cache.get_under_forced_key(forced, &m_bary).unwrap();
+        let (hit_a, hit) = cache.scan(&m_demote).unwrap();
+        assert!(hit);
         assert!(Arc::ptr_eq(&hit_a, &a));
+        let (hit_b, hit) = cache.scan(&m_bary).unwrap();
+        assert!(hit);
         assert!(Arc::ptr_eq(&hit_b, &b));
     }
 
     #[test]
     fn cache_evicts_lru_on_entry_cap() {
-        let cache = ModuleScanCache::with_limits(2, 1024, 256);
+        let cache = ModuleScanCache::with_limits(2, 256);
         let m1 = minimal_module(5379, 0);
         let m2 = minimal_module(5284, 0);
         let m3 = minimal_module(45, 0);
@@ -1407,34 +1389,116 @@ mod tests {
     }
 
     #[test]
-    fn cache_evicts_to_respect_total_word_budget() {
-        let m1 = minimal_module(5379, 5); // 12 words
-        let m2 = minimal_module(5284, 5); // 12 words
-        let m3 = minimal_module(45, 11); // 18 words
-        let cache = ModuleScanCache::with_limits(16, 24, 64);
+    fn cache_eviction_follows_exact_global_recency_order() {
+        const CAP: usize = 4;
+        let cache = ModuleScanCache::with_limits(CAP, 256);
+        let mods: Vec<Vec<u32>> = (0..10).map(|i| minimal_module(1000 + i, 0)).collect();
 
-        assert!(!cache.scan(&m1).unwrap().1);
-        assert!(!cache.scan(&m2).unwrap().1);
-        assert_eq!(cache.total_words(), 24);
-        assert_eq!(cache.entry_count(), 2);
+        for m in &mods[..CAP] {
+            assert!(!cache.scan(m).unwrap().1);
+        }
+        // Recency (oldest -> newest): 0 1 2 3. Touch 0 then 2: 1 3 0 2.
+        assert!(cache.scan(&mods[0]).unwrap().1);
+        assert!(cache.scan(&mods[2]).unwrap().1);
 
-        // m3 (18 words) needs both m1 and m2 evicted (12 + 18 = 30 > 24).
-        assert!(!cache.scan(&m3).unwrap().1);
-        assert_eq!(cache.entry_count(), 1);
-        assert_eq!(cache.total_words(), 18);
-        assert!(cache.scan(&m3).unwrap().1);
+        // Two inserts evict exactly 1 then 3.
+        assert!(!cache.scan(&mods[4]).unwrap().1);
+        assert!(!cache.scan(&mods[5]).unwrap().1);
+        assert_eq!(cache.entry_count(), CAP);
+        // Probe the survivors first (hits only reorder, never evict).
+        for i in [0, 2, 4, 5] {
+            assert!(cache.scan(&mods[i]).unwrap().1, "module {i} should survive");
+        }
+        assert_eq!(cache.entry_count(), CAP);
+        // Evicted entries miss (and re-insertion evicts, so check last).
+        assert!(!cache.scan(&mods[1]).unwrap().1);
+        assert!(!cache.scan(&mods[3]).unwrap().1);
+        assert_eq!(cache.entry_count(), CAP);
+    }
+
+    #[test]
+    fn cache_slab_reuses_slots_and_stays_within_cap_under_churn() {
+        let cache = ModuleScanCache::with_limits(8, 256);
+        for i in 0..500u32 {
+            let m = minimal_module(2000 + i, 0);
+            assert!(!cache.scan(&m).unwrap().1);
+            assert!(cache.entry_count() <= 8);
+        }
+        assert_eq!(cache.entry_count(), 8);
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.lru.nodes.len(), 8, "slab must recycle freed slots");
+    }
+
+    #[test]
+    fn cache_holds_thousands_of_modules_without_eviction() {
+        const N: u32 = 6_000;
+        assert!(DEFAULT_MODULE_CACHE_MAX_ENTRIES >= 16_384);
+        assert!(DEFAULT_SHADER_MODULE_CACHE_MAX_ENTRIES >= 8_192);
+        let cache = ModuleScanCache::new();
+        let mods: Vec<Vec<u32>> = (0..N).map(|i| minimal_module(3000 + i, 0)).collect();
+        let first: Vec<Arc<Module>> = mods
+            .iter()
+            .map(|m| {
+                let (module, hit) = cache.scan(m).unwrap();
+                assert!(!hit);
+                module
+            })
+            .collect();
+        assert_eq!(cache.entry_count(), N as usize);
+        for (m, expected) in mods.iter().zip(&first) {
+            let (module, hit) = cache.scan(m).unwrap();
+            assert!(hit, "no module may be evicted below the entry cap");
+            assert!(Arc::ptr_eq(&module, expected));
+        }
+        assert_eq!(cache.entry_count(), N as usize);
+    }
+
+    #[test]
+    fn cache_concurrent_lookup_and_insert_contention() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 400;
+        const CAP: usize = 16;
+        let cache = Arc::new(ModuleScanCache::with_limits(CAP, 256));
+        // More distinct modules than the cap so eviction races with hits.
+        let mods: Arc<Vec<Vec<u32>>> =
+            Arc::new((0..48).map(|i| minimal_module(4000 + i, 0)).collect());
+        let expected: Arc<Vec<Module>> =
+            Arc::new(mods.iter().map(|m| Module::scan(m).unwrap()).collect());
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let cache = Arc::clone(&cache);
+                let mods = Arc::clone(&mods);
+                let expected = Arc::clone(&expected);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for r in 0..ROUNDS {
+                        let i = (t * 7 + r * 13) % mods.len();
+                        let (module, _) = cache.scan(&mods[i]).unwrap();
+                        assert_eq!(*module, expected[i], "wrong module returned for {i}");
+                        assert!(cache.entry_count() <= CAP);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(cache.entry_count() <= CAP);
+        assert!(cache.entry_count() > 0);
     }
 
     #[test]
     fn oversized_and_malformed_modules_never_enter_cache() {
-        let cache = ModuleScanCache::with_limits(16, 1024, 8);
+        let cache = ModuleScanCache::with_limits(16, 8);
         let oversized = minimal_module(5379, 5); // 12 words > max_module_words (8)
         let (_, hit1) = cache.scan(&oversized).unwrap();
         let (_, hit2) = cache.scan(&oversized).unwrap();
         assert!(!hit1);
         assert!(!hit2);
         assert_eq!(cache.entry_count(), 0);
-        assert_eq!(cache.total_words(), 0);
 
         let bad_short = [0x0723_0203u32, 0x0001_0300];
         let bad_magic = [0x1234_5678u32, 0x0001_0300, 0, 1, 0];
@@ -1443,7 +1507,6 @@ mod tests {
             assert!(cache.scan(bad).is_err());
         }
         assert_eq!(cache.entry_count(), 0);
-        assert_eq!(cache.total_words(), 0);
     }
 
     #[test]
@@ -1520,6 +1583,30 @@ mod tests {
         assert!(keys.insert(hash_spirv_words(&mutated)));
     }
 
+    #[test]
+    fn hash_is_stable_across_chunk_boundaries_and_content_sensitive() {
+        // Lengths straddling the internal 1024-word hashing chunk.
+        let mut keys = std::collections::HashSet::new();
+        for len in [1023usize, 1024, 1025, 2047, 2048, 2049] {
+            let words: Vec<u32> = (0..len as u32).collect();
+            let key = hash_spirv_words(&words);
+            assert_eq!(key, hash_spirv_words(&words));
+            assert_eq!(key.len_words, len);
+            assert!(keys.insert(key));
+            let mut flipped = words.clone();
+            flipped[len - 1] ^= 1;
+            assert!(keys.insert(hash_spirv_words(&flipped)));
+        }
+        // Matches a one-shot BLAKE3 over the documented byte layout.
+        let words: Vec<u32> = (0..3000u32).map(|i| i.wrapping_mul(0x9e37_79b9)).collect();
+        let mut bytes = (words.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        assert_eq!(
+            hash_spirv_words(&words).digest,
+            *blake3::hash(&bytes).as_bytes()
+        );
+    }
+
     #[derive(Default)]
     struct FakeDevice {
         next_handle: AtomicU64,
@@ -1562,33 +1649,19 @@ mod tests {
     }
 
     #[test]
-    fn shader_cache_forced_collision_checks_exact_words() {
-        let cache = RawShaderModuleCache::with_limits(8, 1024, 256);
+    fn shader_cache_keys_distinct_content_separately() {
+        let cache = RawShaderModuleCache::with_limits(8, 256);
         let dev = FakeDevice::default();
         let m_a = minimal_module(5379, 0);
         let m_b = minimal_module(5284, 0);
-        let forced = ModuleHashKey {
-            len_words: m_a.len(),
-            h0: 0xDEAD_BEEF,
-            h1: 0xCAFE_BABE,
-        };
+        assert_eq!(m_a.len(), m_b.len());
 
         let (acq_a1, hit, _) = cache
-            .acquire_with_key(
-                forced,
-                &m_a,
-                |_| Ok::<_, ()>(dev.create()),
-                |h| dev.destroy(h),
-            )
+            .acquire_with(&m_a, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
             .unwrap();
         assert!(!hit);
         let (acq_b1, hit, _) = cache
-            .acquire_with_key(
-                forced,
-                &m_b,
-                |_| Ok::<_, ()>(dev.create()),
-                |h| dev.destroy(h),
-            )
+            .acquire_with(&m_b, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
             .unwrap();
         assert!(!hit);
         let ha = handle_of(&acq_a1);
@@ -1597,10 +1670,9 @@ mod tests {
         assert_eq!(cache.entry_count(), 2);
 
         let (acq_a2, hit, _) = cache
-            .acquire_with_key(
-                forced,
+            .acquire_with(
                 &m_a,
-                |_| -> Result<u64, ()> { panic!("must hit exact match for m_a") },
+                |_| -> Result<u64, ()> { panic!("must hit for m_a") },
                 |h| dev.destroy(h),
             )
             .unwrap();
@@ -1608,10 +1680,9 @@ mod tests {
         assert_eq!(handle_of(&acq_a2), ha);
 
         let (acq_b2, hit, _) = cache
-            .acquire_with_key(
-                forced,
+            .acquire_with(
                 &m_b,
-                |_| -> Result<u64, ()> { panic!("must hit exact match for m_b") },
+                |_| -> Result<u64, ()> { panic!("must hit for m_b") },
                 |h| dev.destroy(h),
             )
             .unwrap();
@@ -1630,7 +1701,7 @@ mod tests {
 
     #[test]
     fn shader_cache_lru_eviction_skips_leased_entries() {
-        let cache = RawShaderModuleCache::with_limits(2, 1024, 256);
+        let cache = RawShaderModuleCache::with_limits(2, 256);
         let dev = FakeDevice::default();
         let m1 = minimal_module(5379, 0);
         let m2 = minimal_module(5284, 0);
@@ -1647,6 +1718,7 @@ mod tests {
             .unwrap();
         assert!(!hit);
         release(&cache, &dev, a2);
+        assert_eq!(cache.leased_count(), 1);
 
         // Inserting m3 must skip leased m1 and evict unleased m2.
         let (a3, hit, evicted) = cache
@@ -1683,17 +1755,68 @@ mod tests {
         release(&cache, &dev, a1);
         release(&cache, &dev, a1_hit);
         release(&cache, &dev, a3);
+        assert_eq!(cache.leased_count(), 0);
         cache.drain_with(|h| dev.destroy(h));
         assert_eq!(cache.entry_count(), 0);
-        assert_eq!(cache.total_words(), 0);
         assert_eq!(dev.live_count(), 0);
         assert_eq!(dev.creates.load(Ordering::Relaxed), 4);
         assert_eq!(dev.destroys.load(Ordering::Relaxed), 4);
     }
 
     #[test]
+    fn shader_cache_eviction_walks_past_leased_tail_in_lru_order() {
+        let cache = RawShaderModuleCache::with_limits(4, 256);
+        let dev = FakeDevice::default();
+        let mods: Vec<Vec<u32>> = (0..8).map(|i| minimal_module(100 + i, 0)).collect();
+        let acquire = |i: usize| {
+            cache
+                .acquire_with(&mods[i], |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
+                .unwrap()
+        };
+
+        // Recency oldest -> newest: 0 1 2 3. Lease 0 and 2; release 1 and 3.
+        let a0 = acquire(0).0;
+        let a1 = acquire(1).0;
+        let a2 = acquire(2).0;
+        let a3 = acquire(3).0;
+        let h1 = handle_of(&a1);
+        let h3 = handle_of(&a3);
+        release(&cache, &dev, a1);
+        release(&cache, &dev, a3);
+        assert_eq!(cache.leased_count(), 2);
+
+        // Tail (0) is leased, so the walk must evict 1, then 3 -- not 2.
+        let (a4, _, evicted) = acquire(4);
+        assert_eq!(evicted, 1);
+        assert!(dev.live.lock().unwrap().contains(&h3));
+        assert!(!dev.live.lock().unwrap().contains(&h1));
+        let (a5, _, evicted) = acquire(5);
+        assert_eq!(evicted, 1);
+        assert!(!dev.live.lock().unwrap().contains(&h3));
+
+        // 0 and 2 (leased) plus 4 and 5 (leased) fill the cache: all pinned.
+        assert_eq!(cache.leased_count(), 4);
+        let (a6, hit, evicted) = acquire(6);
+        assert!(!hit);
+        assert_eq!(evicted, 0);
+        assert!(matches!(a6, AcquiredModule::Owned(_)));
+        assert_eq!(cache.entry_count(), 4);
+
+        for acq in [a0, a2, a4, a5, a6] {
+            release(&cache, &dev, acq);
+        }
+        assert_eq!(cache.leased_count(), 0);
+        cache.drain_with(|h| dev.destroy(h));
+        assert_eq!(dev.live_count(), 0);
+        assert_eq!(
+            dev.creates.load(Ordering::Relaxed),
+            dev.destroys.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
     fn shader_cache_oversized_and_failed_creates_never_enter_cache() {
-        let cache = RawShaderModuleCache::with_limits(8, 1024, 8);
+        let cache = RawShaderModuleCache::with_limits(8, 8);
         let dev = FakeDevice::default();
         let oversized = minimal_module(5379, 5); // 12 words > max_module_words (8)
 
@@ -1720,7 +1843,6 @@ mod tests {
         release(&cache, &dev, o2);
 
         assert_eq!(cache.entry_count(), 0);
-        assert_eq!(cache.total_words(), 0);
         assert_eq!(dev.live_count(), 0);
         assert_eq!(dev.creates.load(Ordering::Relaxed), 2);
         assert_eq!(dev.destroys.load(Ordering::Relaxed), 2);
@@ -1730,13 +1852,13 @@ mod tests {
             cache.acquire_with(&ok_mod, |_| Err("vk error"), |h| dev.destroy(h));
         assert!(failed.is_err());
         assert_eq!(cache.entry_count(), 0);
-        assert_eq!(cache.total_words(), 0);
+        assert_eq!(cache.leased_count(), 0);
         assert_eq!(dev.destroys.load(Ordering::Relaxed), 2);
     }
 
     #[test]
     fn shader_cache_concurrent_race_deduplicates_and_destroys_loser() {
-        let cache = Arc::new(RawShaderModuleCache::with_limits(8, 1024, 256));
+        let cache = Arc::new(RawShaderModuleCache::with_limits(8, 256));
         let dev = Arc::new(FakeDevice::default());
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let words = Arc::new(minimal_module(5379, 0));
@@ -1778,58 +1900,108 @@ mod tests {
         } else {
             panic!("expected cached lease");
         }
+        assert_eq!(cache.leased_count(), 1);
 
         release(&cache, &dev, acq1);
         release(&cache, &dev, acq2);
+        assert_eq!(cache.leased_count(), 0);
         cache.drain_with(|h| dev.destroy(h));
         assert_eq!(cache.entry_count(), 0);
-        assert_eq!(cache.total_words(), 0);
         assert_eq!(dev.live_count(), 0);
         assert_eq!(dev.destroys.load(Ordering::Relaxed), 2);
     }
 
     #[test]
-    fn shader_cache_word_budget_eviction_respects_leases() {
-        let m1 = minimal_module(5379, 5); // 12 words
-        let m2 = minimal_module(5284, 5); // 12 words
-        let m3 = minimal_module(45, 5); // 12 words
-        let m4 = minimal_module(44, 13); // 20 words
-        let cache = RawShaderModuleCache::with_limits(16, 24, 64);
+    fn shader_cache_holds_thousands_of_modules_without_eviction() {
+        const N: u32 = 6_000;
+        let cache = RawShaderModuleCache::with_limits(
+            DEFAULT_SHADER_MODULE_CACHE_MAX_ENTRIES,
+            DEFAULT_SHADER_MODULE_CACHE_MAX_MODULE_WORDS,
+        );
         let dev = FakeDevice::default();
-
-        // Pin m1 (12 words); leave m2 (12 words) unleased. Total = 24.
-        let (a1, _, _) = cache
-            .acquire_with(&m1, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
-            .unwrap();
-        let (a2, _, _) = cache
-            .acquire_with(&m2, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
-            .unwrap();
-        release(&cache, &dev, a2);
-
-        // m4 (20 words) cannot fit alongside pinned m1 (12 + 20 = 32 > 24).
-        // Must NOT evict m2 needlessly; returns Owned m4.
-        let (a4, _, evicted) = cache
-            .acquire_with(&m4, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
-            .unwrap();
-        assert_eq!(evicted, 0);
-        assert!(matches!(a4, AcquiredModule::Owned(_)));
-        assert_eq!(cache.entry_count(), 2);
-        assert_eq!(cache.total_words(), 24);
-        release(&cache, &dev, a4);
-
-        // m3 (12 words) CAN fit by evicting unleased m2.
-        let (a3, _, evicted) = cache
-            .acquire_with(&m3, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
-            .unwrap();
-        assert_eq!(evicted, 1);
-        assert!(matches!(a3, AcquiredModule::Cached { .. }));
-        assert_eq!(cache.entry_count(), 2);
-        assert_eq!(cache.total_words(), 24);
-
-        release(&cache, &dev, a1);
-        release(&cache, &dev, a3);
+        let mods: Vec<Vec<u32>> = (0..N).map(|i| minimal_module(3000 + i, 0)).collect();
+        let mut handles = Vec::new();
+        for m in &mods {
+            let (acq, hit, evicted) = cache
+                .acquire_with(m, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
+                .unwrap();
+            assert!(!hit);
+            assert_eq!(evicted, 0);
+            handles.push(handle_of(&acq));
+            release(&cache, &dev, acq);
+        }
+        assert_eq!(cache.entry_count(), N as usize);
+        for (m, expected) in mods.iter().zip(&handles) {
+            let (acq, hit, evicted) = cache
+                .acquire_with(
+                    m,
+                    |_| -> Result<u64, ()> { panic!("must hit below the entry cap") },
+                    |h| dev.destroy(h),
+                )
+                .unwrap();
+            assert!(hit);
+            assert_eq!(evicted, 0);
+            assert_eq!(handle_of(&acq), *expected);
+            release(&cache, &dev, acq);
+        }
+        assert_eq!(dev.destroys.load(Ordering::Relaxed), 0);
         cache.drain_with(|h| dev.destroy(h));
         assert_eq!(dev.live_count(), 0);
+    }
+
+    #[test]
+    fn shader_cache_concurrent_lookup_and_insert_contention() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 400;
+        const CAP: usize = 16;
+        let cache = Arc::new(RawShaderModuleCache::with_limits(CAP, 256));
+        let dev = Arc::new(FakeDevice::default());
+        // More distinct modules than the cap so eviction races with hits.
+        let mods: Arc<Vec<Vec<u32>>> =
+            Arc::new((0..48).map(|i| minimal_module(4000 + i, 0)).collect());
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let cache = Arc::clone(&cache);
+                let dev = Arc::clone(&dev);
+                let mods = Arc::clone(&mods);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for r in 0..ROUNDS {
+                        let i = (t * 7 + r * 13) % mods.len();
+                        let (acq, _, _) = cache
+                            .acquire_with(
+                                &mods[i],
+                                |_| Ok::<_, ()>(dev.create()),
+                                |h| dev.destroy(h),
+                            )
+                            .unwrap();
+                        assert!(cache.entry_count() <= CAP);
+                        match acq {
+                            AcquiredModule::Cached { key, id, .. } => {
+                                assert!(cache.in_use_count(key, id).unwrap() >= 1);
+                                cache.release_lease(key, id);
+                            }
+                            AcquiredModule::Owned(handle) => dev.destroy(handle),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(cache.entry_count() <= CAP);
+        assert_eq!(cache.leased_count(), 0);
+        cache.drain_with(|h| dev.destroy(h));
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(dev.live_count(), 0, "every handle must be destroyed once");
+        assert_eq!(
+            dev.creates.load(Ordering::Relaxed),
+            dev.destroys.load(Ordering::Relaxed)
+        );
     }
 
     fn fb(flags: vk::PipelineCreationFeedbackFlags, duration: u64) -> vk::PipelineCreationFeedback {
