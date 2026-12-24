@@ -4355,6 +4355,56 @@ fn scc_guarded_readfirstlane_and_widening() {
         }
     }
 
+    // Wave64 split-half s_or_b32-to-EXEC monotonic widening:
+    // Case 1 widens only exec_lo (preserving exec_hi);
+    // Case 2 chains exec_lo widening with exec_hi widening (preserving exec_lo).
+    for (label, widen_hi) in [
+        ("pc_rel_widen_or_b32_lo_w64", false),
+        ("pc_rel_widen_or_b32_lo_hi_w64", true),
+    ] {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // pc4 = 4
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+        // Capture lane-0 mask before narrowing so lane 0 is active during the compare.
+        w.push(0x7D84_0080); // v_cmp_eq_u32 vcc, 0, v0 -> {0}
+        w.push(sop1(0x04, 14, 106)); // s[14:15] = vcc ({0}, 0)
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 -> {2, 3}
+        w.push(sop1(0x24, 16, 106)); // s_and_saveexec_b64 s[16:17], vcc
+        let br = w.len();
+        w.push(0); // s_cbranch_scc0 -> end
+        // Inside guarded block, EXEC = ({2, 3}, 0) is known non-empty.
+        w.push(sop2(0x10, 126, 126, 14)); // s_or_b32 exec_lo, exec_lo, s14 -> ({0, 2, 3}, 0)
+        if widen_hi {
+            w.push(sop2(0x10, 127, 127, 15)); // s_or_b32 exec_hi, exec_hi, s15 -> ({0, 2, 3}, 0)
+        }
+        w.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v2 = s6 + v5
+        w.push(vop1(0x01, 8, 0x80)); // v8 = 0
+        w.push(vop2(0x28, 3, 7, 8)); // v3 = s7 + carry
+        w.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+        w.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+        w.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[0]
+        let end = w.len();
+        w[br] = s_cbranch_scc0((end - br - 1) as i16);
+        w.push(sop1(0x04, 126, 16)); // restore exec
+        w.push(vop1(0x01, 4, 10));
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 4, 0));
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+
+        let (_, mem) =
+            run_compute_wave_cfg(label, &w, &[OUT as u32, (OUT >> 32) as u32], 4, true);
+        for lane in 0..4u64 {
+            assert_eq!(mem[&(OUT + 4 * lane)], RODATA[0], "{label} lane {lane}");
+        }
+    }
+
     // Refusal (a): unrelated s_cmp_* clobbering SCC between s_and_saveexec and s_cbranch_scc0.
     let mut scc_clobber = Vec::new();
     scc_clobber.push(s_getpc_b64(4));
