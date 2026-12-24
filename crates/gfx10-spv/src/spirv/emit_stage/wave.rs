@@ -4577,6 +4577,7 @@ impl StageEmit<'_> {
                     || in_ty == Ty::Bool
                     || self.mask_high.contains(&v)
                     || self.root_ptrs.contains_key(&v)
+                    || self.vgpr_lane_ptrs.contains_key(&v)
                 {
                     return Err(ShaderError::Unsupported {
                         offset,
@@ -4640,6 +4641,7 @@ impl StageEmit<'_> {
             if dst_ty == Ty::Bool
                 || self.mask_high.contains(&v_out)
                 || self.root_ptrs.contains_key(&v_out)
+                || self.vgpr_lane_ptrs.contains_key(&v_out)
             {
                 return Err(ShaderError::Unsupported {
                     offset,
@@ -4657,6 +4659,7 @@ impl StageEmit<'_> {
             if dst_ty == Ty::Bool
                 || self.mask_high.contains(&v_dead)
                 || self.root_ptrs.contains_key(&v_dead)
+                || self.vgpr_lane_ptrs.contains_key(&v_dead)
             {
                 return Err(ShaderError::Unsupported {
                     offset,
