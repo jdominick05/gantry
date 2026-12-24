@@ -589,13 +589,17 @@ impl Format {
 }
 
 /// Whether a view of format `view` may be made over a texture of format
-/// `texture`: the formats are identical, or they are the linear and sRGB
-/// encodings of one layout (`R8G8B8A8`, `B8G8R8A8`, `Bc1`, `Bc2`, `Bc3`, `Bc7`).
+/// `texture`: the formats are identical, they are the linear and sRGB
+/// encodings of one layout (`R8G8B8A8`, `B8G8R8A8`, `Bc1`, `Bc2`, `Bc3`, `Bc7`),
+/// or they are the 32-bit colour pair `R32Uint <-> R9G9B9E5Ufloat`.
 ///
 /// `MockHost` and `VkHost` share this one rule. Each sRGB pair has the same
 /// block/texel size, channels and order and differs only in transfer function.
-/// A D3D12 typeless group's other members are not views of each other here
-/// (RFC 0011 section 4.2): that is a copy/cast across textures.
+/// `R32Uint <-> R9G9B9E5Ufloat` is a single 32-bit layout exception allowing
+/// packed RGB9E5 words written as `R32Uint` to be sampled as
+/// `R9G9B9E5Ufloat` (and symmetrically). Other members of a D3D12 typeless
+/// group are not views of each other here (RFC 0011 section 4.2): that is a
+/// copy/cast across textures.
 pub const fn format_compatible(texture: Format, view: Format) -> bool {
     use Format::*;
     matches!(
@@ -612,6 +616,8 @@ pub const fn format_compatible(texture: Format, view: Format) -> bool {
             | (Bc3UnormSrgb, Bc3Unorm)
             | (Bc7Unorm, Bc7UnormSrgb)
             | (Bc7UnormSrgb, Bc7Unorm)
+            | (R32Uint, R9G9B9E5Ufloat)
+            | (R9G9B9E5Ufloat, R32Uint)
     ) || texture as u32 == view as u32
 }
 
@@ -1710,15 +1716,15 @@ mod tests {
         };
         for a in ALL_FORMATS {
             for b in ALL_FORMATS {
-                let view = a == b || paired(a, b, &srgb);
+                let rgb9e5_pair = matches!(
+                    (a, b),
+                    (Format::R32Uint, Format::R9G9B9E5Ufloat)
+                        | (Format::R9G9B9E5Ufloat, Format::R32Uint)
+                );
+                let view = a == b || paired(a, b, &srgb) || rgb9e5_pair;
                 assert_eq!(format_compatible(a, b), view, "view {a:?} -> {b:?}");
                 let copy = view
                     || (typeless_group(a) != 0 && typeless_group(a) == typeless_group(b))
-                    || matches!(
-                        (a, b),
-                        (Format::R32Uint, Format::R9G9B9E5Ufloat)
-                            | (Format::R9G9B9E5Ufloat, Format::R32Uint)
-                    )
                     || size_compat(a, b);
                 assert_eq!(copy_compatible(a, b), copy, "copy {a:?} -> {b:?}");
             }
@@ -1750,8 +1756,9 @@ mod tests {
         assert!(copy_compatible(Format::Bc4Unorm, Format::R16G16B16A16Uint));
         assert!(copy_compatible(Format::R9G9B9E5Ufloat, Format::R32Uint));
         assert!(copy_compatible(Format::R32Uint, Format::R9G9B9E5Ufloat));
-        assert!(!format_compatible(Format::R9G9B9E5Ufloat, Format::R32Uint));
-        assert!(!format_compatible(Format::R32Uint, Format::R9G9B9E5Ufloat));
+        assert!(format_compatible(Format::R9G9B9E5Ufloat, Format::R32Uint));
+        assert!(format_compatible(Format::R32Uint, Format::R9G9B9E5Ufloat));
+        assert!(!format_compatible(Format::R16Float, Format::R16Uint));
         assert!(!copy_compatible(Format::R11G11B10Float, Format::R32Float));
         assert!(!copy_compatible(Format::B5G6R5Unorm, Format::B5G5R5A1Unorm));
         assert!(!copy_compatible(Format::B5G6R5Unorm, Format::R16Unorm));
