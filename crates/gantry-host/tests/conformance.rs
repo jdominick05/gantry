@@ -119,6 +119,53 @@ fn assert_validation_clean(before: usize) {
     assert_eq!(errors, 0, "{errors} Vulkan validation error(s)");
 }
 
+/// Check the pipeline-creation-feedback counters for internal consistency and
+/// return whether the host's pipeline cache should report dirty.
+///
+/// Software rasterizers may leave `VALID_BIT` clear, so only relations that hold
+/// for every driver are asserted: every valid feedback is exactly one hit or one
+/// miss, valid feedback never exceeds the successful physical pipelines, and a
+/// pipeline whose feedback is unknown or a miss dirties the cache.
+fn assert_feedback_consistent(m: &gantry_host::vkhost::PipelineMetricsSnapshot) -> bool {
+    let kinds = [
+        (
+            "graphics",
+            m.physical_graphics_ok,
+            m.feedback_valid_graphics,
+            m.feedback_cache_hit_graphics,
+            m.feedback_cache_miss_graphics,
+        ),
+        (
+            "mesh",
+            m.physical_mesh_ok,
+            m.feedback_valid_mesh,
+            m.feedback_cache_hit_mesh,
+            m.feedback_cache_miss_mesh,
+        ),
+        (
+            "compute",
+            m.physical_compute_ok,
+            m.feedback_valid_compute,
+            m.feedback_cache_hit_compute,
+            m.feedback_cache_miss_compute,
+        ),
+    ];
+    let mut dirty = false;
+    for (name, ok, valid, hit, miss) in kinds {
+        assert_eq!(valid, hit + miss, "{name}: valid != hit + miss");
+        assert!(
+            valid <= ok,
+            "{name}: {valid} valid feedback for {ok} pipelines"
+        );
+        dirty |= miss > 0 || valid < ok;
+    }
+    assert!(
+        m.feedback_base_accel_count
+            <= m.feedback_valid_graphics + m.feedback_valid_mesh + m.feedback_valid_compute
+    );
+    dirty
+}
+
 /// One push-block member's type (RFC 0008 section 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Member {
@@ -2608,9 +2655,25 @@ fn vkhost_fixed_function_ex_and_pipeline_cache_on_gpu() {
     assert!((126..=130).contains(&rgba[1]), "got {:?}", rgba);
     assert_eq!(rgba[2], 255);
 
+    // Pipeline creation feedback: counters are consistent, and the cache is
+    // dirty after compiling into an empty cache until it has been fetched.
+    let compiled = vk.pipeline_metrics();
+    assert!(compiled.physical_graphics_ok >= 1);
+    assert_eq!(compiled.physical_mesh_ok, 0);
+    let expect_dirty = assert_feedback_consistent(&compiled);
+    assert_eq!(vk.pipeline_cache_dirty(), expect_dirty);
+    assert!(
+        vk.pipeline_cache_dirty(),
+        "a fresh compile into an empty cache must dirty it"
+    );
+
     // Verify pipeline_cache_data roundtrip & corrupt bytes fallback!
     let cache_bytes = vk.pipeline_cache_data().unwrap();
     assert!(!cache_bytes.is_empty());
+    assert!(
+        !vk.pipeline_cache_dirty(),
+        "a completed fetch must leave the cache clean"
+    );
 
     vk.destroy_fence(fence);
     vk.destroy_command_list(list);
@@ -2670,6 +2733,17 @@ fn vkhost_fixed_function_ex_and_pipeline_cache_on_gpu() {
             ..pipe_desc
         })
         .unwrap();
+    // A freshly seeded host starts clean; the rebuilt pipeline is a cache hit
+    // where the driver reports feedback, and unknown feedback fails safe to dirty.
+    let rebuilt = vk2.pipeline_metrics();
+    let expect_dirty = assert_feedback_consistent(&rebuilt);
+    assert_eq!(vk2.pipeline_cache_dirty(), expect_dirty);
+    if rebuilt.feedback_valid_graphics > 0 {
+        assert_eq!(
+            rebuilt.feedback_valid_graphics,
+            rebuilt.feedback_cache_hit_graphics + rebuilt.feedback_cache_miss_graphics
+        );
+    }
     vk2.destroy_graphics_pipeline(pipe2);
     vk2.destroy_root_signature(sig2);
     drop(vk2);

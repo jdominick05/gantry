@@ -111,6 +111,22 @@ pub struct PipelineMetricsSnapshot {
     pub create_graphics_wall_ns: u64,
     pub create_compute_wall_ns: u64,
     pub create_mesh_wall_ns: u64,
+    pub physical_mesh_ok: u64,
+    pub physical_mesh_err: u64,
+    pub vk_create_mesh_pipelines_ns: u64,
+    pub feedback_valid_graphics: u64,
+    pub feedback_valid_mesh: u64,
+    pub feedback_valid_compute: u64,
+    pub feedback_cache_hit_graphics: u64,
+    pub feedback_cache_hit_mesh: u64,
+    pub feedback_cache_hit_compute: u64,
+    pub feedback_cache_miss_graphics: u64,
+    pub feedback_cache_miss_mesh: u64,
+    pub feedback_cache_miss_compute: u64,
+    pub feedback_base_accel_count: u64,
+    pub feedback_duration_ns_graphics: u64,
+    pub feedback_duration_ns_mesh: u64,
+    pub feedback_duration_ns_compute: u64,
 }
 
 impl PipelineMetricsSnapshot {
@@ -139,6 +155,25 @@ impl PipelineMetricsSnapshot {
             + self.module_scan_ns_fragment_a8_wrapper
             + self.module_scan_ns_compute
     }
+}
+
+/// Which creation entry point a `VkPipelineCreationFeedback` came from.
+///
+/// Mesh pipelines are tracked separately from vertex-first graphics ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipelineKind {
+    Graphics,
+    Mesh,
+    Compute,
+}
+
+/// Per-kind `VkPipelineCreationFeedback` counters.
+#[derive(Default)]
+struct FeedbackCounters {
+    valid: AtomicU64,
+    cache_hit: AtomicU64,
+    cache_miss: AtomicU64,
+    duration_ns: AtomicU64,
 }
 
 /// Lock-free atomic counters owned by a [`VkHost`](super::VkHost).
@@ -190,6 +225,16 @@ pub(crate) struct PipelineMetrics {
     create_graphics_wall_ns: AtomicU64,
     create_compute_wall_ns: AtomicU64,
     create_mesh_wall_ns: AtomicU64,
+    physical_mesh_ok: AtomicU64,
+    physical_mesh_err: AtomicU64,
+    vk_create_mesh_pipelines_ns: AtomicU64,
+    /// Indexed by [`PipelineKind`] (graphics, mesh, compute).
+    feedback: [FeedbackCounters; 3],
+    feedback_base_accel_count: AtomicU64,
+    /// Cache-dirty generation epoch; see [`Self::record_pipeline_feedback`].
+    cache_dirty_generation: AtomicU64,
+    /// Generation captured before the most recent completed cache fetch.
+    cache_saved_generation: AtomicU64,
 }
 
 impl PipelineMetrics {
@@ -272,6 +317,27 @@ impl PipelineMetrics {
             create_graphics_wall_ns: self.create_graphics_wall_ns.load(Ordering::Relaxed),
             create_compute_wall_ns: self.create_compute_wall_ns.load(Ordering::Relaxed),
             create_mesh_wall_ns: self.create_mesh_wall_ns.load(Ordering::Relaxed),
+            physical_mesh_ok: self.physical_mesh_ok.load(Ordering::Relaxed),
+            physical_mesh_err: self.physical_mesh_err.load(Ordering::Relaxed),
+            vk_create_mesh_pipelines_ns: self.vk_create_mesh_pipelines_ns.load(Ordering::Relaxed),
+            feedback_valid_graphics: self.feedback_load(PipelineKind::Graphics, |c| &c.valid),
+            feedback_valid_mesh: self.feedback_load(PipelineKind::Mesh, |c| &c.valid),
+            feedback_valid_compute: self.feedback_load(PipelineKind::Compute, |c| &c.valid),
+            feedback_cache_hit_graphics: self
+                .feedback_load(PipelineKind::Graphics, |c| &c.cache_hit),
+            feedback_cache_hit_mesh: self.feedback_load(PipelineKind::Mesh, |c| &c.cache_hit),
+            feedback_cache_hit_compute: self.feedback_load(PipelineKind::Compute, |c| &c.cache_hit),
+            feedback_cache_miss_graphics: self
+                .feedback_load(PipelineKind::Graphics, |c| &c.cache_miss),
+            feedback_cache_miss_mesh: self.feedback_load(PipelineKind::Mesh, |c| &c.cache_miss),
+            feedback_cache_miss_compute: self
+                .feedback_load(PipelineKind::Compute, |c| &c.cache_miss),
+            feedback_base_accel_count: self.feedback_base_accel_count.load(Ordering::Relaxed),
+            feedback_duration_ns_graphics: self
+                .feedback_load(PipelineKind::Graphics, |c| &c.duration_ns),
+            feedback_duration_ns_mesh: self.feedback_load(PipelineKind::Mesh, |c| &c.duration_ns),
+            feedback_duration_ns_compute: self
+                .feedback_load(PipelineKind::Compute, |c| &c.duration_ns),
         }
     }
 
@@ -429,14 +495,97 @@ impl PipelineMetrics {
             .fetch_add(elapsed_ns, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_vk_graphics_pipeline(&self, ok: bool, elapsed_ns: u64) {
-        self.vk_create_graphics_pipelines_ns
-            .fetch_add(elapsed_ns, Ordering::Relaxed);
-        if ok {
-            self.physical_graphics_ok.fetch_add(1, Ordering::Relaxed);
+    /// Record a physical `vkCreateGraphicsPipelines` call. `mesh` selects the
+    /// mesh-first counters so vertex and mesh physical counts and durations
+    /// stay separate.
+    pub(crate) fn record_vk_graphics_pipeline(&self, mesh: bool, ok: bool, elapsed_ns: u64) {
+        let (ns, ok_counter, err_counter) = if mesh {
+            (
+                &self.vk_create_mesh_pipelines_ns,
+                &self.physical_mesh_ok,
+                &self.physical_mesh_err,
+            )
         } else {
-            self.physical_graphics_err.fetch_add(1, Ordering::Relaxed);
+            (
+                &self.vk_create_graphics_pipelines_ns,
+                &self.physical_graphics_ok,
+                &self.physical_graphics_err,
+            )
+        };
+        ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        if ok {
+            ok_counter.fetch_add(1, Ordering::Relaxed);
+        } else {
+            err_counter.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn feedback_load(
+        &self,
+        kind: PipelineKind,
+        field: impl Fn(&FeedbackCounters) -> &AtomicU64,
+    ) -> u64 {
+        field(&self.feedback[kind as usize]).load(Ordering::Relaxed)
+    }
+
+    /// Classify the driver's pipeline-level creation feedback for a pipeline
+    /// that was created successfully.
+    ///
+    /// Only feedback with `VALID_BIT` set contributes to the valid, hit/miss,
+    /// base-acceleration and duration counters. The cache-dirty generation is
+    /// bumped for a valid non-hit and, fail-safe, whenever `VALID_BIT` is
+    /// clear (unknown), so a driver that does not populate feedback never
+    /// causes cache updates to be dropped.
+    pub(crate) fn record_pipeline_feedback(
+        &self,
+        kind: PipelineKind,
+        feedback: &vk::PipelineCreationFeedback,
+    ) {
+        let flags = feedback.flags;
+        if !flags.contains(vk::PipelineCreationFeedbackFlags::VALID) {
+            self.cache_dirty_generation.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        let counters = &self.feedback[kind as usize];
+        counters.valid.fetch_add(1, Ordering::Relaxed);
+        counters
+            .duration_ns
+            .fetch_add(feedback.duration, Ordering::Relaxed);
+        if flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT) {
+            counters.cache_hit.fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters.cache_miss.fetch_add(1, Ordering::Relaxed);
+            self.cache_dirty_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        if flags.contains(vk::PipelineCreationFeedbackFlags::BASE_PIPELINE_ACCELERATION) {
+            self.feedback_base_accel_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Current cache-dirty generation. It only ever grows; a consumer
+    /// compares it with the value it captured before reading the cache.
+    pub(crate) fn cache_dirty_generation(&self) -> u64 {
+        self.cache_dirty_generation.load(Ordering::Acquire)
+    }
+
+    /// Capture the generation to pass to [`Self::finish_cache_fetch`]. Call
+    /// this *before* reading the pipeline cache so a pipeline compiled while
+    /// the fetch is in flight leaves the cache dirty.
+    pub(crate) fn begin_cache_fetch(&self) -> u64 {
+        self.cache_dirty_generation()
+    }
+
+    /// Mark the cache as saved up to `generation` after a successful fetch.
+    pub(crate) fn finish_cache_fetch(&self, generation: u64) {
+        self.cache_saved_generation
+            .fetch_max(generation, Ordering::AcqRel);
+    }
+
+    /// Whether a pipeline may have been added to the cache since the last
+    /// completed fetch (unknown feedback counts as dirty).
+    pub(crate) fn cache_dirty(&self) -> bool {
+        self.cache_dirty_generation() != self.cache_saved_generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn record_vk_compute_pipeline(&self, ok: bool, elapsed_ns: u64) {
@@ -1297,8 +1446,8 @@ mod tests {
         metrics.record_logical_mesh(true, 800);
         metrics.record_render_targets(&[Some(RenderTargetState::new(Format::A8Unorm))], 2);
         metrics.record_render_targets(&[Some(RenderTargetState::new(Format::R8G8B8A8Unorm))], 1);
-        metrics.record_vk_graphics_pipeline(true, 300);
-        metrics.record_vk_graphics_pipeline(false, 100);
+        metrics.record_vk_graphics_pipeline(false, true, 300);
+        metrics.record_vk_graphics_pipeline(false, false, 100);
         metrics.record_vk_compute_pipeline(true, 600);
         metrics.record_shader_module_create(MetricStage::Vertex, 50);
         metrics.record_shader_module_create(MetricStage::Fragment, 60);
@@ -1671,5 +1820,172 @@ mod tests {
         release(&cache, &dev, a3);
         cache.drain_with(|h| dev.destroy(h));
         assert_eq!(dev.live_count(), 0);
+    }
+
+    fn fb(flags: vk::PipelineCreationFeedbackFlags, duration: u64) -> vk::PipelineCreationFeedback {
+        vk::PipelineCreationFeedback { flags, duration }
+    }
+
+    const VALID: vk::PipelineCreationFeedbackFlags = vk::PipelineCreationFeedbackFlags::VALID;
+    const HIT: vk::PipelineCreationFeedbackFlags =
+        vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT;
+    const BASE: vk::PipelineCreationFeedbackFlags =
+        vk::PipelineCreationFeedbackFlags::BASE_PIPELINE_ACCELERATION;
+
+    #[test]
+    fn feedback_valid_hit_counts_hit_and_keeps_cache_clean() {
+        let metrics = PipelineMetrics::new();
+        metrics.record_pipeline_feedback(PipelineKind::Graphics, &fb(VALID | HIT, 70));
+        let s = metrics.snapshot();
+        assert_eq!(s.feedback_valid_graphics, 1);
+        assert_eq!(s.feedback_cache_hit_graphics, 1);
+        assert_eq!(s.feedback_cache_miss_graphics, 0);
+        assert_eq!(s.feedback_duration_ns_graphics, 70);
+        assert_eq!(metrics.cache_dirty_generation(), 0);
+    }
+
+    #[test]
+    fn feedback_valid_miss_counts_miss_and_dirties_cache() {
+        let metrics = PipelineMetrics::new();
+        metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(VALID, 500));
+        let s = metrics.snapshot();
+        assert_eq!(s.feedback_valid_compute, 1);
+        assert_eq!(s.feedback_cache_hit_compute, 0);
+        assert_eq!(s.feedback_cache_miss_compute, 1);
+        assert_eq!(s.feedback_duration_ns_compute, 500);
+        assert_eq!(metrics.cache_dirty_generation(), 1);
+    }
+
+    #[test]
+    fn feedback_without_valid_bit_is_ignored_but_dirties_cache() {
+        let metrics = PipelineMetrics::new();
+        // Flags other than VALID are meaningless without VALID.
+        metrics.record_pipeline_feedback(PipelineKind::Mesh, &fb(HIT | BASE, 999));
+        metrics.record_pipeline_feedback(
+            PipelineKind::Graphics,
+            &vk::PipelineCreationFeedback::default(),
+        );
+        let s = metrics.snapshot();
+        assert_eq!(
+            PipelineMetricsSnapshot {
+                a8_variant_hist: s.a8_variant_hist,
+                ..PipelineMetricsSnapshot::default()
+            },
+            s
+        );
+        assert_eq!(metrics.cache_dirty_generation(), 2);
+    }
+
+    #[test]
+    fn feedback_base_acceleration_is_counted_only_when_valid() {
+        let metrics = PipelineMetrics::new();
+        metrics.record_pipeline_feedback(PipelineKind::Graphics, &fb(VALID | HIT | BASE, 1));
+        metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(VALID | BASE, 1));
+        metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(BASE, 1));
+        assert_eq!(metrics.snapshot().feedback_base_accel_count, 2);
+    }
+
+    #[test]
+    fn feedback_kinds_are_separated() {
+        let metrics = PipelineMetrics::new();
+        metrics.record_pipeline_feedback(PipelineKind::Graphics, &fb(VALID | HIT, 10));
+        metrics.record_pipeline_feedback(PipelineKind::Mesh, &fb(VALID, 20));
+        metrics.record_pipeline_feedback(PipelineKind::Mesh, &fb(VALID, 25));
+        metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(VALID | HIT, 30));
+        metrics.record_vk_graphics_pipeline(false, true, 100);
+        metrics.record_vk_graphics_pipeline(true, true, 200);
+        metrics.record_vk_graphics_pipeline(true, false, 50);
+        let s = metrics.snapshot();
+        assert_eq!(
+            (
+                s.feedback_valid_graphics,
+                s.feedback_valid_mesh,
+                s.feedback_valid_compute
+            ),
+            (1, 2, 1)
+        );
+        assert_eq!(
+            (
+                s.feedback_cache_hit_graphics,
+                s.feedback_cache_hit_mesh,
+                s.feedback_cache_hit_compute
+            ),
+            (1, 0, 1)
+        );
+        assert_eq!(
+            (
+                s.feedback_cache_miss_graphics,
+                s.feedback_cache_miss_mesh,
+                s.feedback_cache_miss_compute
+            ),
+            (0, 2, 0)
+        );
+        assert_eq!(
+            (
+                s.feedback_duration_ns_graphics,
+                s.feedback_duration_ns_mesh,
+                s.feedback_duration_ns_compute
+            ),
+            (10, 45, 30)
+        );
+        assert_eq!((s.physical_graphics_ok, s.physical_graphics_err), (1, 0));
+        assert_eq!((s.physical_mesh_ok, s.physical_mesh_err), (1, 1));
+        assert_eq!(s.vk_create_graphics_pipelines_ns, 100);
+        assert_eq!(s.vk_create_mesh_pipelines_ns, 250);
+    }
+
+    #[test]
+    fn cache_dirty_tracks_fetch_epochs() {
+        let metrics = PipelineMetrics::new();
+        assert!(!metrics.cache_dirty());
+        metrics.record_pipeline_feedback(PipelineKind::Graphics, &fb(VALID, 1));
+        assert!(metrics.cache_dirty());
+        let generation = metrics.begin_cache_fetch();
+        metrics.finish_cache_fetch(generation);
+        assert!(!metrics.cache_dirty());
+        // Hits and non-dirtying feedback leave it clean.
+        metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(VALID | HIT, 1));
+        assert!(!metrics.cache_dirty());
+        // A compile that lands while a fetch is in flight stays dirty.
+        let generation = metrics.begin_cache_fetch();
+        metrics.record_pipeline_feedback(PipelineKind::Mesh, &fb(VALID, 1));
+        metrics.finish_cache_fetch(generation);
+        assert!(metrics.cache_dirty());
+        // An unknown (VALID clear) compile fails safe to dirty.
+        let generation = metrics.begin_cache_fetch();
+        metrics.finish_cache_fetch(generation);
+        assert!(!metrics.cache_dirty());
+        metrics.record_pipeline_feedback(
+            PipelineKind::Compute,
+            &vk::PipelineCreationFeedback::default(),
+        );
+        assert!(metrics.cache_dirty());
+        // A stale, older fetch finishing late must not regress the epoch.
+        let late = generation;
+        let newest = metrics.begin_cache_fetch();
+        metrics.finish_cache_fetch(newest);
+        metrics.finish_cache_fetch(late);
+        assert!(!metrics.cache_dirty());
+    }
+
+    #[test]
+    fn cache_dirty_generation_is_an_epoch_not_a_lifetime_flag() {
+        let metrics = PipelineMetrics::new();
+        let saved = metrics.cache_dirty_generation();
+        assert_eq!(saved, metrics.cache_dirty_generation());
+        metrics.record_pipeline_feedback(PipelineKind::Graphics, &fb(VALID, 1));
+        assert_ne!(saved, metrics.cache_dirty_generation());
+        // Capturing the generation again (a completed cache fetch) is clean
+        // until the next dirtying compile, even though miss counters stay > 0.
+        let saved = metrics.cache_dirty_generation();
+        metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(VALID | HIT, 1));
+        assert_eq!(saved, metrics.cache_dirty_generation());
+        assert_eq!(metrics.snapshot().feedback_cache_miss_graphics, 1);
+        metrics.record_pipeline_feedback(PipelineKind::Compute, &fb(VALID | HIT, 1));
+        metrics.record_pipeline_feedback(
+            PipelineKind::Compute,
+            &vk::PipelineCreationFeedback::default(),
+        );
+        assert_ne!(saved, metrics.cache_dirty_generation());
     }
 }
