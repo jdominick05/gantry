@@ -1937,7 +1937,8 @@ fn non_mask_s_mov_b64_refusals_preserve_soundness_and_root_wall() {
         ),
         "raw mask read"
     );
-    // Root pointer SGPR pair copied as data via s_mov_b64 is refused.
+    // Root pointer SGPR pair copied to an ordinary SGPR pair via s_mov_b64
+    // preserves provenance per dword and is accepted.
     let root = crate::spirv::RootBlock::layout(
         &[crate::spirv::RootShape::Heap(
             crate::spirv::HeapKind::Resource,
@@ -1945,31 +1946,53 @@ fn non_mask_s_mov_b64_refusals_preserve_soundness_and_root_wall() {
         false,
     )
     .expect("root");
+    let root_bindings = [
+        (
+            0u8,
+            crate::spirv::SgprBinding::Heap(crate::spirv::HeapBinding::Lo { field: 0 }),
+        ),
+        (
+            1u8,
+            crate::spirv::SgprBinding::Heap(crate::spirv::HeapBinding::Hi { field: 0 }),
+        ),
+    ];
     let root_prog = build(&[sop1(4, 4, 0), S_ENDPGM], false);
-    let err = crate::spirv::emit_compute_root(
-        &root_prog,
-        &no_io(),
-        &root,
-        &[
-            (
-                0u8,
-                crate::spirv::SgprBinding::Heap(crate::spirv::HeapBinding::Lo { field: 0 }),
+    crate::spirv::emit_compute_root(&root_prog, &no_io(), &root, &root_bindings, [1, 1, 1], 0)
+        .expect("ordinary-destination s_mov_b64 of heap pair should succeed");
+    // Copying a root pointer pair via s_mov_b64 into EXEC, VCC, or a Bool mask
+    // destination (or later feeding the copy into EXEC) must still fail closed.
+    for (label, words) in [
+        ("exec dst", vec![sop1(4, 126, 0), S_ENDPGM]),
+        ("vcc dst", vec![sop1(4, 106, 0), S_ENDPGM]),
+        (
+            "ordinary copy then exec",
+            vec![sop1(4, 4, 0), sop1(4, 126, 4), S_ENDPGM],
+        ),
+        (
+            "ordinary copy then vcc",
+            vec![sop1(4, 4, 0), sop1(4, 106, 4), S_ENDPGM],
+        ),
+    ] {
+        let prog = build(&words, false);
+        let err = crate::spirv::emit_compute_root(
+            &prog,
+            &no_io(),
+            &root,
+            &root_bindings,
+            [1, 1, 1],
+            0,
+        );
+        assert!(
+            matches!(
+                err,
+                Err(ShaderError::Unsupported {
+                    what: "heap pointer read as data",
+                    ..
+                })
             ),
-            (
-                1u8,
-                crate::spirv::SgprBinding::Heap(crate::spirv::HeapBinding::Hi { field: 0 }),
-            ),
-        ],
-        [1, 1, 1],
-        0,
-    );
-    assert!(matches!(
-        err,
-        Err(ShaderError::Unsupported {
-            what: "heap pointer read as data",
-            ..
-        })
-    ));
+            "{label}: expected heap pointer read as data, got {err:?}"
+        );
+    }
 }
 
 #[test]

@@ -2305,11 +2305,69 @@ impl StageEmit<'_> {
                 what: "raw mask write",
             });
         }
+        if data.iter().any(|&(_, value)| self.ty(value) == Ty::Bool) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "raw mask write",
+            });
+        }
+        if let Operand::Scalar { code, dwords: 2 } = *source
+            && code != crate::gfx10::NULL
+            && !is_exec_reg(Reg::S(code))
+            && code != crate::ir::VCC + 1
+            && code.checked_add(1).is_some_and(|hi| !is_exec_reg(Reg::S(hi)))
+        {
+            let src_codes = [code, code + 1];
+            let has_root_ptr = src_codes.iter().any(|&c| {
+                inst.read(Reg::S(c))
+                    .is_some_and(|v| self.root_ptrs.contains_key(&v))
+            });
+            if has_root_ptr {
+                let mut copied: [Option<u32>; 2] = [None, None];
+                for i in 0..2 {
+                    let (dst_reg, dst_val) = data[i];
+                    if let Some(src_val) = inst.read(Reg::S(src_codes[i]))
+                        && let Some(class) = self.root_ptrs.get(&src_val)
+                    {
+                        if !defined.contains(&src_val) {
+                            return Err(ShaderError::Unsupported {
+                                offset,
+                                what: "move source is not defined",
+                            });
+                        }
+                        if !is_ordinary_root_ptr_dst(dst_reg, dst_val, self.types) {
+                            return Err(ShaderError::Unsupported {
+                                offset,
+                                what: class.read_as_data(),
+                            });
+                        }
+                    } else {
+                        let op = Operand::Scalar {
+                            code: src_codes[i],
+                            dwords: 1,
+                        };
+                        copied[i] = Some(self.operand(writer, defined, op, Ty::U32, inst)?);
+                    }
+                }
+                for i in 0..2 {
+                    let (_, dst_val) = data[i];
+                    if let Some(id) = copied[i] {
+                        let dst = self.slot(dst_val, offset)?;
+                        let dst_ty = self.ty(dst_val);
+                        self.put(writer, dst, id, Ty::U32, dst_ty);
+                    }
+                    defined.insert(dst_val);
+                }
+                return Ok(());
+            }
+        }
         let (lo, hi) = match *source {
             Operand::Literal(bits) => (self.constant(Ty::U32, bits, offset)?, self.zero),
             Operand::Scalar { code: 125, .. } => (self.zero, self.zero),
             Operand::Scalar { code, .. }
-                if is_exec_reg(Reg::S(code)) || code == crate::ir::VCC + 1 || code % 2 != 0 =>
+                if is_exec_reg(Reg::S(code))
+                    || code.checked_add(1).is_some_and(|hi| is_exec_reg(Reg::S(hi)))
+                    || code == crate::ir::VCC + 1 =>
             {
                 return Err(ShaderError::Unsupported { offset, what: name });
             }
@@ -2317,7 +2375,8 @@ impl StageEmit<'_> {
         };
         for (&(_, value), id) in data.iter().zip([lo, hi]) {
             let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, id]);
+            let dst_ty = self.ty(value);
+            self.put(writer, dst, id, Ty::U32, dst_ty);
             defined.insert(value);
         }
         Ok(())

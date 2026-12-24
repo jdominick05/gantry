@@ -1520,3 +1520,112 @@ fn heap_ptr_writelane_readlane_refusals() {
         .expect("overwrite clears HeapPtr provenance");
     assert_eq!(m.required_subgroup_size, Some(32));
 }
+
+#[test]
+fn heap_lohi_and_ptr32_scalar_wave64_unspill_via_s_mov_b64() {
+    use super::root::{s_mov_lit, v_readlane, v_writelane};
+    const DATA: u32 = 0x55AA_9911;
+    const SIZE: u32 = 64;
+
+    // 1. (HeapPtr, HeapHi) in s[8:9] spilled to adjacent inline-const lanes 0, 1
+    //    so `ir::unspill` folds them into `s_mov_b64`.
+    let mut lohi_words = Vec::new();
+    lohi_words.extend(v_writelane(5, 8, 128)); // HeapPtr (s8) -> lane 0
+    lohi_words.extend(v_writelane(5, 9, 129)); // HeapHi (s9) -> lane 1
+    lohi_words.extend(s_mov_lit(8, 0));
+    lohi_words.extend(s_mov_lit(9, 0));
+    lohi_words.extend(v_readlane(8, 5, 128));
+    lohi_words.extend(v_readlane(9, 5, 129));
+    lohi_words.extend(smem(2, 32, 8, NULL, 16));
+    lohi_words.push(v_mov_const(0, 128));
+    for j in 0..4u32 {
+        lohi_words.push(v_mov_sgpr(1, 32 + j));
+        lohi_words.extend(global_store(0, 1, 20, 4 * j));
+    }
+    lohi_words.push(0xBF81_0000);
+
+    let lohi_prog = build(&lohi_words, true);
+    assert!(
+        lohi_prog
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| inst.name() == "s_mov_b64"),
+        "expected ir::unspill to fold (HeapPtr, HeapHi) into s_mov_b64"
+    );
+    let lohi_mod = emit_compute_root(
+        &lohi_prog,
+        &no_io(),
+        &heap_root(),
+        &heap_bindings(Form::LoHi),
+        [64, 1, 1],
+        0,
+    )
+    .expect("wave64 unspilled (HeapPtr, HeapHi) s_mov_b64 must emit cleanly");
+    let mut mem: std::collections::BTreeMap<u64, u32> = heap_memory().into_iter().collect();
+    let push = [
+        HEAP_BASE as u32,
+        (HEAP_BASE >> 32) as u32,
+        SIZE,
+        0,
+        DATA,
+        OUT as u32,
+        (OUT >> 32) as u32,
+    ];
+    eval_spirv_wave(&lohi_mod.words, &push, 64, &mut mem);
+    let want = reference(16, None, 4, u64::from(SIZE));
+    let got: Vec<u32> = (0..4u64).map(|j| mem[&(OUT + 4 * j)]).collect();
+    assert_eq!(got, want, "wave64 folded (HeapPtr, HeapHi) load");
+
+    // 2. Odd-aligned (HeapPtr, ordinary scalar) pair in s[9:10] spilled to
+    //    adjacent inline-const lanes 0, 1 so `ir::unspill` folds them into
+    //    an odd `s_mov_b64`.
+    let odd_bindings = [
+        (9u8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (10u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+    let mut odd_words = Vec::new();
+    odd_words.extend(v_writelane(5, 9, 128)); // HeapPtr (s9) -> lane 0
+    odd_words.extend(v_writelane(5, 10, 129)); // scalar (s10) -> lane 1
+    odd_words.extend(s_mov_lit(9, 0));
+    odd_words.extend(s_mov_lit(10, 0));
+    odd_words.extend(v_readlane(9, 5, 128));
+    odd_words.extend(v_readlane(10, 5, 129));
+    odd_words.push(s_mov_sgpr(12, 9));
+    odd_words.push(s_mov_const(13, 128)); // hi = 0
+    odd_words.extend(smem(2, 32, 12, NULL, 16));
+    odd_words.push(v_mov_const(0, 128));
+    for j in 0..4u32 {
+        odd_words.push(v_mov_sgpr(1, 32 + j));
+        odd_words.extend(global_store(0, 1, 20, 4 * j));
+    }
+    odd_words.push(v_mov_sgpr(1, 10));
+    odd_words.extend(global_store(0, 1, 20, 16));
+    odd_words.push(0xBF81_0000);
+
+    let odd_prog = build(&odd_words, true);
+    assert!(
+        odd_prog
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| inst.name() == "s_mov_b64"),
+        "expected ir::unspill to fold odd (HeapPtr, scalar) into s_mov_b64"
+    );
+    let odd_mod = emit_compute_root(
+        &odd_prog,
+        &no_io(),
+        &heap_root(),
+        &odd_bindings,
+        [64, 1, 1],
+        0,
+    )
+    .expect("wave64 unspilled odd (HeapPtr, scalar) s_mov_b64 must emit cleanly");
+    let mut odd_mem: std::collections::BTreeMap<u64, u32> = heap_memory().into_iter().collect();
+    eval_spirv_wave(&odd_mod.words, &push, 64, &mut odd_mem);
+    let odd_got: Vec<u32> = (0..4u64).map(|j| odd_mem[&(OUT + 4 * j)]).collect();
+    assert_eq!(odd_got, want, "wave64 folded odd (HeapPtr, scalar) load");
+    assert_eq!(odd_mem[&(OUT + 16)], DATA, "wave64 folded sibling scalar");
+}

@@ -1472,6 +1472,56 @@ impl StageEmit<'_> {
             }
             return Ok(());
         }
+        if name == "s_mov_b64" {
+            if let Some(class) = inst
+                .reads
+                .iter()
+                .find_map(|(_, value)| self.vgpr_lane_class(*value))
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: class.read_as_data(),
+                });
+            }
+            let sources = operands(inst);
+            let data: Vec<(Reg, Value)> = inst
+                .writes
+                .iter()
+                .copied()
+                .filter(|(reg, _)| *reg != Reg::Scc)
+                .collect();
+            let ord_pair = data.len() == 2
+                && data
+                    .iter()
+                    .all(|&(reg, val)| is_ordinary_root_ptr_dst(reg, val, self.types));
+            let pair_codes = match sources.first().copied() {
+                Some(Operand::Scalar { code, dwords: 2 })
+                    if code != crate::gfx10::NULL
+                        && !is_exec_reg(Reg::S(code))
+                        && code != crate::ir::VCC + 1 =>
+                {
+                    code.checked_add(1)
+                        .and_then(|hi| (!is_exec_reg(Reg::S(hi))).then_some([code, hi]))
+                }
+                _ => None,
+            };
+            for &(reg, value) in &inst.reads {
+                let Some(class) = self.root_ptrs.get(&value) else {
+                    continue;
+                };
+                let exempt = ord_pair
+                    && pair_codes.is_some_and(|codes| {
+                        reg == Reg::S(codes[0]) || reg == Reg::S(codes[1])
+                    });
+                if !exempt {
+                    return Err(ShaderError::Unsupported {
+                        offset: inst.machine.offset,
+                        what: class.read_as_data(),
+                    });
+                }
+            }
+            return Ok(());
+        }
         if name == "v_writelane_b32" {
             let sources = operands(inst);
             if sources.len() < 2 {

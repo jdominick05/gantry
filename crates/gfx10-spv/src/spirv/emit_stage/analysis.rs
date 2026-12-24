@@ -631,10 +631,10 @@ fn augment_root_const_u32(
 
 /// Propagate root-block pointers (the 1-SGPR 32-bit table pointers
 /// `TablePtr32`/`SamplerTablePtr32` and the heap roots of RFC 0013) across
-/// `s_mov_b32` copies, uniform scalar phis, and constant-lane
-/// `v_writelane_b32` / `v_readlane_b32` SGPR spills (including VGPR phis) via
-/// an optimistic combined scalar+lane lattice, and collect constant SGPR/VGPR
-/// values via `collect_const_u32`.
+/// `s_mov_b32`, ordinary-destination `s_mov_b64`, uniform scalar phis, and
+/// constant-lane `v_writelane_b32` / `v_readlane_b32` SGPR spills (including
+/// VGPR phis) via an optimistic combined scalar+lane lattice, and collect
+/// constant SGPR/VGPR values via `collect_const_u32`.
 pub(super) fn analyze_root_ptrs(
     program: &Program,
     sgprs: &[(u8, Value, PushSource)],
@@ -682,6 +682,35 @@ pub(super) fn analyze_root_ptrs(
                         && inst.read(Reg::S(code)).is_some()
                     {
                         ptr_state.insert(*dst_val, PtrState::Top);
+                    }
+                }
+                "s_mov_b64" => {
+                    let data: Vec<(Reg, Value)> = inst
+                        .writes
+                        .iter()
+                        .copied()
+                        .filter(|&(reg, _)| reg != Reg::Scc)
+                        .collect();
+                    if data.len() != 2
+                        || !data
+                            .iter()
+                            .all(|&(reg, dst_val)| is_ordinary_root_ptr_dst(reg, dst_val, types))
+                    {
+                        continue;
+                    }
+                    if let Some(Operand::Scalar { code, dwords: 2 }) =
+                        operands(inst).first().copied()
+                        && code != crate::gfx10::NULL
+                        && !is_exec_reg(Reg::S(code))
+                        && code != crate::ir::VCC + 1
+                        && let Some(hi) = code.checked_add(1)
+                        && !is_exec_reg(Reg::S(hi))
+                    {
+                        for (src_code, &(_, dst_val)) in [code, hi].into_iter().zip(&data) {
+                            if inst.read(Reg::S(src_code)).is_some() {
+                                ptr_state.insert(dst_val, PtrState::Top);
+                            }
+                        }
                     }
                 }
                 "v_readlane_b32" => {
@@ -752,6 +781,47 @@ pub(super) fn analyze_root_ptrs(
                             if next != state_of(&ptr_state, *dst_val) {
                                 ptr_state.insert(*dst_val, next);
                                 changed = true;
+                            }
+                        }
+                    }
+                    "s_mov_b64" => {
+                        let data: Vec<(Reg, Value)> = inst
+                            .writes
+                            .iter()
+                            .copied()
+                            .filter(|&(reg, _)| reg != Reg::Scc)
+                            .collect();
+                        if data.len() != 2
+                            || !data.iter().all(|&(reg, dst_val)| {
+                                is_ordinary_root_ptr_dst(reg, dst_val, types)
+                            })
+                        {
+                            continue;
+                        }
+                        let Some(Operand::Scalar { code, dwords: 2 }) =
+                            operands(inst).first().copied()
+                        else {
+                            continue;
+                        };
+                        if code == crate::gfx10::NULL
+                            || is_exec_reg(Reg::S(code))
+                            || code == crate::ir::VCC + 1
+                        {
+                            continue;
+                        }
+                        let Some(hi) = code.checked_add(1) else {
+                            continue;
+                        };
+                        if is_exec_reg(Reg::S(hi)) {
+                            continue;
+                        }
+                        for (src_code, &(_, dst_val)) in [code, hi].into_iter().zip(&data) {
+                            if let Some(src_val) = inst.read(Reg::S(src_code)) {
+                                let next = state_of(&ptr_state, src_val);
+                                if next != state_of(&ptr_state, dst_val) {
+                                    ptr_state.insert(dst_val, next);
+                                    changed = true;
+                                }
                             }
                         }
                     }

@@ -3185,3 +3185,91 @@ fn table_ptr_writelane_readlane_refusals() {
         );
     }
 }
+
+#[test]
+fn table_ptr32_and_scalar_wave64_unspill_via_s_mov_b64() {
+    const TABLE_ADDR: u64 = 0x0000_0004_0000_4000;
+    const OUT_ADDR: u64 = 0x0000_0005_0000_5000;
+    const SIBLING: u32 = 0xCAFE_BABE;
+
+    // `s2` is TablePtr32, `s3` is an ordinary root constant.
+    // Inline-constant lanes 0 and 1 cause `ir::unspill` in wave64 to fold
+    // save & reload of `s[2:3]` into synthetic `s_mov_b64` instructions.
+    let root = RootBlock::layout(
+        &[
+            RootShape::Table(1),
+            RootShape::Constants(2),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("root");
+    let bindings = [
+        (2u8, SgprBinding::TablePtr32 { field: 0, range: 0 }),
+        (3u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+
+    let mut words = Vec::new();
+    words.extend(v_writelane(5, 2, 128)); // spill TablePtr32 (s2) -> lane 0
+    words.extend(v_writelane(5, 3, 129)); // spill scalar (s3) -> lane 1
+    words.extend(s_mov_lit(2, 0)); // clobber s2
+    words.extend(s_mov_lit(3, 0)); // clobber s3
+    words.extend(v_readlane(2, 5, 128)); // reload TablePtr32 (s2) <- lane 0
+    words.extend(v_readlane(3, 5, 129)); // reload scalar (s3) <- lane 1
+    words.push(s_mov_sgpr(8, 2));
+    words.push(s_mov_const(9, 128)); // hi = 0
+    words.extend(s_load(0x00, 12, 8, 0)); // s_load_dword s12, s[8:9], 0
+    words.push(v_mov_const(0, 128));
+    words.push(v_mov_sgpr(1, 12));
+    words.extend(global_store(0, 1, 20, 0)); // loaded table word
+    words.push(v_mov_sgpr(1, 3));
+    words.extend(global_store(0, 1, 20, 4)); // sibling scalar dword
+    words.push(0xBF81_0000);
+
+    let prog = build(&words, true);
+    assert!(
+        prog.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| inst.name() == "s_mov_b64"),
+        "expected ir::unspill to fold (TablePtr32, scalar) into s_mov_b64"
+    );
+    let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [64, 1, 1], 0)
+        .expect("wave64 unspilled (TablePtr32, scalar) s_mov_b64 must emit cleanly");
+    let mut mem = std::collections::BTreeMap::new();
+    mem.insert(TABLE_ADDR, 0x1234_5678);
+    let push = [
+        TABLE_ADDR as u32,
+        (TABLE_ADDR >> 32) as u32,
+        SIBLING,
+        0,
+        OUT_ADDR as u32,
+        (OUT_ADDR >> 32) as u32,
+    ];
+    eval_spirv_wave(&module.words, &push, 64, &mut mem);
+    assert_eq!(mem[&OUT_ADDR], 0x1234_5678);
+    assert_eq!(mem[&(OUT_ADDR + 4)], SIBLING);
+
+    // Refusals: s_mov_b64 copying TablePtr32 into EXEC, VCC, or via ordinary
+    // copy into EXEC/VCC must fail closed with "table pointer read as data".
+    for (label, bad_words) in [
+        ("table ptr s_mov_b64 to exec", vec![0xBEFE_0402, 0xBF81_0000]),
+        ("table ptr s_mov_b64 to vcc", vec![0xBEEA_0402, 0xBF81_0000]),
+        (
+            "table ptr s_mov_b64 ordinary then exec",
+            vec![0xBE84_0402, 0xBEFE_0404, 0xBF81_0000],
+        ),
+        (
+            "table ptr s_mov_b64 ordinary then vcc",
+            vec![0xBE84_0402, 0xBEEA_0404, 0xBF81_0000],
+        ),
+    ] {
+        assert_eq!(
+            root_refusal(&build(&bad_words, true), &no_io(), &root, &bindings),
+            "table pointer read as data",
+            "{label}"
+        );
+    }
+}
