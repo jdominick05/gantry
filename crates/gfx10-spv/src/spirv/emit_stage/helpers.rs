@@ -492,11 +492,13 @@ impl StageEmit<'_> {
         }
         for (i, storage) in storage_ids.into_iter().enumerate() {
             let coord_type = storage_coord_type(ImageShape::ALL[i]);
-            if let (Some(storage), Some(coord), Some(texel)) = (storage, coord_type, texel_type) {
+            if let (Some(storage), Some(coord), Some(texel)) = (storage, coord_type, texel_type)
+                && let Some(store) = storage.store
+            {
                 image_store_helper(
                     writer,
-                    storage.function,
-                    storage.function_type,
+                    store.function,
+                    store.function_type,
                     u32_type,
                     coord,
                     texel,
@@ -505,17 +507,18 @@ impl StageEmit<'_> {
                     storage.image,
                     storage.element,
                     storage.variable,
-                    storage.slot_param,
-                    storage.loaded_image,
+                    store.slot_param,
+                    store.loaded_image,
                 );
             }
             if let (Some(storage), Some(coord), Some(texel)) =
                 (uint_storage_ids[i], coord_type, uvec4_type)
+                && let Some(store) = storage.store
             {
                 image_store_helper(
                     writer,
-                    storage.function,
-                    storage.function_type,
+                    store.function,
+                    store.function_type,
                     u32_type,
                     coord,
                     texel,
@@ -524,17 +527,18 @@ impl StageEmit<'_> {
                     storage.image,
                     storage.element,
                     storage.variable,
-                    storage.slot_param,
-                    storage.loaded_image,
+                    store.slot_param,
+                    store.loaded_image,
                 );
             }
             if let (Some(storage), Some(coord), Some(texel)) =
                 (uint_unknown_storage_ids[i], coord_type, uvec4_type)
+                && let Some(store) = storage.store
             {
                 image_store_helper(
                     writer,
-                    storage.function,
-                    storage.function_type,
+                    store.function,
+                    store.function_type,
                     u32_type,
                     coord,
                     texel,
@@ -543,17 +547,18 @@ impl StageEmit<'_> {
                     storage.image,
                     storage.element,
                     storage.variable,
-                    storage.slot_param,
-                    storage.loaded_image,
+                    store.slot_param,
+                    store.loaded_image,
                 );
             }
             if let (Some(storage), Some(coord), Some(texel)) =
                 (sint_storage_ids[i], coord_type, ivec4_type)
+                && let Some(store) = storage.store
             {
                 image_store_helper(
                     writer,
-                    storage.function,
-                    storage.function_type,
+                    store.function,
+                    store.function_type,
                     u32_type,
                     coord,
                     texel,
@@ -562,8 +567,8 @@ impl StageEmit<'_> {
                     storage.image,
                     storage.element,
                     storage.variable,
-                    storage.slot_param,
-                    storage.loaded_image,
+                    store.slot_param,
+                    store.loaded_image,
                 );
             }
         }

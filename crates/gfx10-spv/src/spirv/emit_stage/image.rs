@@ -19,6 +19,14 @@ struct RsrcFormatFlags {
     is_any_uint: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageReadKind {
+    Float,
+    R32Uint,
+    UintUnknown,
+    Sint,
+}
+
 const OP_CONVERT_F_TO_U: u32 = 109;
 const OP_CONVERT_S_TO_F: u32 = 111;
 const OP_CONVERT_U_TO_F: u32 = 112;
@@ -3002,6 +3010,141 @@ impl StageEmit<'_> {
         )
     }
 
+    fn decode_is_storage_image(
+        &self,
+        writer: &mut Writer,
+        word1: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let mask = self.constant(Ty::U32, STORAGE_IMAGE_FLAG, offset)?;
+        let masked = writer.id();
+        writer.op(OP_BITWISE_AND, &[self.u32_type, masked, word1, mask]);
+        let is_storage = writer.id();
+        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, is_storage, masked, self.zero]);
+        Ok(is_storage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_storage_format_dispatch(
+        &self,
+        writer: &mut Writer,
+        slot_param: u32,
+        shape: ImageShape,
+        flags: RsrcFormatFlags,
+        loaded_ids: StorageHelperImageIds,
+        u4: u32,
+        emit_case: &dyn Fn(&mut Writer, u32, u32, u32, u32, StorageReadKind) -> u32,
+    ) -> (u32, u32) {
+        let i = shape.index();
+        let f_st = self.storage[i].expect("float storage image");
+        let r_st = self.atomic_images[i].expect("r32ui storage image");
+        let u_st = self.uint_unknown_storage[i].expect("uint unknown storage image");
+        let s_st = self.sint_storage[i].expect("sint storage image");
+
+        let r32ui_bb = writer.id();
+        let not_r32ui_bb = writer.id();
+        let outer_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
+        writer.op(
+            OP_BRANCH_CONDITIONAL,
+            &[flags.is_r32ui, r32ui_bb, not_r32ui_bb],
+        );
+
+        writer.op(OP_LABEL, &[r32ui_bb]);
+        let r_el = writer.id();
+        writer.op(OP_ACCESS_CHAIN, &[r_st.element, r_el, r_st.variable, slot_param]);
+        writer.op(OP_LOAD, &[r_st.image, loaded_ids.r32ui_image, r_el]);
+        let r_res = emit_case(
+            writer,
+            r_st.element,
+            r_st.variable,
+            r_st.image,
+            loaded_ids.r32ui_image,
+            StorageReadKind::R32Uint,
+        );
+        writer.op(OP_BRANCH, &[outer_merge]);
+
+        writer.op(OP_LABEL, &[not_r32ui_bb]);
+        let uint_unk_bb = writer.id();
+        let not_uint_bb = writer.id();
+        let mid_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[mid_merge, 0]);
+        writer.op(
+            OP_BRANCH_CONDITIONAL,
+            &[flags.is_uint_unknown, uint_unk_bb, not_uint_bb],
+        );
+
+        writer.op(OP_LABEL, &[uint_unk_bb]);
+        let u_el = writer.id();
+        writer.op(OP_ACCESS_CHAIN, &[u_st.element, u_el, u_st.variable, slot_param]);
+        writer.op(OP_LOAD, &[u_st.image, loaded_ids.uint_unknown_image, u_el]);
+        let u_res = emit_case(
+            writer,
+            u_st.element,
+            u_st.variable,
+            u_st.image,
+            loaded_ids.uint_unknown_image,
+            StorageReadKind::UintUnknown,
+        );
+        writer.op(OP_BRANCH, &[mid_merge]);
+
+        writer.op(OP_LABEL, &[not_uint_bb]);
+        let sint_bb = writer.id();
+        let float_bb = writer.id();
+        let inner_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[flags.is_sint, sint_bb, float_bb]);
+
+        writer.op(OP_LABEL, &[sint_bb]);
+        let s_el = writer.id();
+        writer.op(OP_ACCESS_CHAIN, &[s_st.element, s_el, s_st.variable, slot_param]);
+        writer.op(OP_LOAD, &[s_st.image, loaded_ids.sint_image, s_el]);
+        let s_res = emit_case(
+            writer,
+            s_st.element,
+            s_st.variable,
+            s_st.image,
+            loaded_ids.sint_image,
+            StorageReadKind::Sint,
+        );
+        writer.op(OP_BRANCH, &[inner_merge]);
+
+        writer.op(OP_LABEL, &[float_bb]);
+        let f_el = writer.id();
+        writer.op(OP_ACCESS_CHAIN, &[f_st.element, f_el, f_st.variable, slot_param]);
+        writer.op(OP_LOAD, &[f_st.image, loaded_ids.float_image, f_el]);
+        let f_res = emit_case(
+            writer,
+            f_st.element,
+            f_st.variable,
+            f_st.image,
+            loaded_ids.float_image,
+            StorageReadKind::Float,
+        );
+        writer.op(OP_BRANCH, &[inner_merge]);
+
+        writer.op(OP_LABEL, &[inner_merge]);
+        let sf_res = writer.id();
+        writer.op(OP_PHI, &[u4, sf_res, s_res, sint_bb, f_res, float_bb]);
+        writer.op(OP_BRANCH, &[mid_merge]);
+
+        writer.op(OP_LABEL, &[mid_merge]);
+        let not_r_res = writer.id();
+        writer.op(
+            OP_PHI,
+            &[u4, not_r_res, u_res, uint_unk_bb, sf_res, inner_merge],
+        );
+        writer.op(OP_BRANCH, &[outer_merge]);
+
+        writer.op(OP_LABEL, &[outer_merge]);
+        let out = writer.id();
+        writer.op(
+            OP_PHI,
+            &[u4, out, r_res, r32ui_bb, not_r_res, mid_merge],
+        );
+        (out, outer_merge)
+    }
+
     pub(super) fn emit_noncube_resinfo_helper(
         &self,
         writer: &mut Writer,
@@ -3046,83 +3189,146 @@ impl StageEmit<'_> {
             |s, w, _valid_bb| {
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
 
-                let emit_branch =
-                    |w: &mut Writer, bb: u32, imgs: ImageIds, loaded: u32, merge: u32| -> u32 {
-                        w.op(OP_LABEL, &[bb]);
-                        let el = w.id();
-                        w.op(
-                            OP_ACCESS_CHAIN,
-                            &[imgs.element, el, imgs.variable, helper.slot_param],
-                        );
-                        w.op(OP_LOAD, &[imgs.image, loaded, el]);
-                        let levels = w.id();
-                        w.op(OP_IMAGE_QUERY_LEVELS, &[s.u32_type, levels, loaded]);
-                        let mip_ok = s.ult_u32(w, mip, levels);
-                        let max_mip = w.id();
-                        w.op(OP_I_SUB, &[s.u32_type, max_mip, levels, s.one]);
-                        let safe_mip = s.umin_u32(w, mip, max_mip);
-                        let sz = w.id();
-                        w.op(OP_IMAGE_QUERY_SIZE_LOD, &[size_type, sz, loaded, zero]);
+                let emit_sampled = |s: &Self, w: &mut Writer| -> (u32, u32) {
+                    let emit_branch =
+                        |w: &mut Writer, bb: u32, imgs: ImageIds, loaded: u32, merge: u32| -> u32 {
+                            w.op(OP_LABEL, &[bb]);
+                            let el = w.id();
+                            w.op(
+                                OP_ACCESS_CHAIN,
+                                &[imgs.element, el, imgs.variable, helper.slot_param],
+                            );
+                            w.op(OP_LOAD, &[imgs.image, loaded, el]);
+                            let levels = w.id();
+                            w.op(OP_IMAGE_QUERY_LEVELS, &[s.u32_type, levels, loaded]);
+                            let mip_ok = s.ult_u32(w, mip, levels);
+                            let max_mip = w.id();
+                            w.op(OP_I_SUB, &[s.u32_type, max_mip, levels, s.one]);
+                            let safe_mip = s.umin_u32(w, mip, max_mip);
+                            let sz = w.id();
+                            w.op(OP_IMAGE_QUERY_SIZE_LOD, &[size_type, sz, loaded, zero]);
 
-                        let mut cols = [zero, zero, zero, levels];
-                        for (i, item) in cols.iter_mut().take(usize::from(components)).enumerate() {
-                            let raw = if components == 1 {
-                                sz
-                            } else {
-                                let id = w.id();
-                                w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, sz, i as u32]);
-                                id
-                            };
-                            let extent = if i < spatial {
-                                s.mip_spatial_extent(w, raw, safe_mip, c31)
-                            } else {
-                                raw
-                            };
-                            let gated = w.id();
-                            w.op(OP_SELECT, &[s.u32_type, gated, mip_ok, extent, zero]);
-                            *item = gated;
-                        }
-                        let res = s.construct_coord(w, u4, &cols);
-                        w.op(OP_BRANCH, &[merge]);
-                        res
-                    };
+                            let mut cols = [zero, zero, zero, levels];
+                            for (i, item) in
+                                cols.iter_mut().take(usize::from(components)).enumerate()
+                            {
+                                let raw = if components == 1 {
+                                    sz
+                                } else {
+                                    let id = w.id();
+                                    w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, sz, i as u32]);
+                                    id
+                                };
+                                let extent = if i < spatial {
+                                    s.mip_spatial_extent(w, raw, safe_mip, c31)
+                                } else {
+                                    raw
+                                };
+                                let gated = w.id();
+                                w.op(OP_SELECT, &[s.u32_type, gated, mip_ok, extent, zero]);
+                                *item = gated;
+                            }
+                            let res = s.construct_coord(w, u4, &cols);
+                            w.op(OP_BRANCH, &[merge]);
+                            res
+                        };
 
-                let uint_bb = w.id();
-                let non_uint_bb = w.id();
-                let outer_merge = w.id();
-                w.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
-                w.op(
-                    OP_BRANCH_CONDITIONAL,
-                    &[flags.is_any_uint, uint_bb, non_uint_bb],
-                );
+                    let uint_bb = w.id();
+                    let non_uint_bb = w.id();
+                    let outer_merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
+                    w.op(
+                        OP_BRANCH_CONDITIONAL,
+                        &[flags.is_any_uint, uint_bb, non_uint_bb],
+                    );
 
-                let uint_res = emit_branch(w, uint_bb, u_images, helper.uint_image, outer_merge);
+                    let uint_res =
+                        emit_branch(w, uint_bb, u_images, helper.uint_image, outer_merge);
 
-                w.op(OP_LABEL, &[non_uint_bb]);
-                let sint_bb = w.id();
-                let float_bb = w.id();
-                let inner_merge = w.id();
-                w.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
-                w.op(OP_BRANCH_CONDITIONAL, &[flags.is_sint, sint_bb, float_bb]);
+                    w.op(OP_LABEL, &[non_uint_bb]);
+                    let sint_bb = w.id();
+                    let float_bb = w.id();
+                    let inner_merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
+                    w.op(OP_BRANCH_CONDITIONAL, &[flags.is_sint, sint_bb, float_bb]);
 
-                let sint_res = emit_branch(w, sint_bb, s_images, helper.sint_image, inner_merge);
-                let float_res = emit_branch(w, float_bb, f_images, helper.float_image, inner_merge);
+                    let sint_res =
+                        emit_branch(w, sint_bb, s_images, helper.sint_image, inner_merge);
+                    let float_res =
+                        emit_branch(w, float_bb, f_images, helper.float_image, inner_merge);
 
-                w.op(OP_LABEL, &[inner_merge]);
-                let non_uint_res = w.id();
-                w.op(
-                    OP_PHI,
-                    &[u4, non_uint_res, sint_res, sint_bb, float_res, float_bb],
-                );
-                w.op(OP_BRANCH, &[outer_merge]);
+                    w.op(OP_LABEL, &[inner_merge]);
+                    let non_uint_res = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, non_uint_res, sint_res, sint_bb, float_res, float_bb],
+                    );
+                    w.op(OP_BRANCH, &[outer_merge]);
 
-                w.op(OP_LABEL, &[outer_merge]);
-                let out = w.id();
-                w.op(
-                    OP_PHI,
-                    &[u4, out, uint_res, uint_bb, non_uint_res, inner_merge],
-                );
-                Ok((out, outer_merge))
+                    w.op(OP_LABEL, &[outer_merge]);
+                    let out = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, out, uint_res, uint_bb, non_uint_res, inner_merge],
+                    );
+                    (out, outer_merge)
+                };
+
+                if let Some(storage_ids) = helper.storage {
+                    let is_storage = s.decode_is_storage_image(w, word1, 0)?;
+                    let storage_bb = w.id();
+                    let sampled_bb = w.id();
+                    let merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[merge, 0]);
+                    w.op(OP_BRANCH_CONDITIONAL, &[is_storage, storage_bb, sampled_bb]);
+
+                    w.op(OP_LABEL, &[storage_bb]);
+                    let (storage_res, storage_end) = s.emit_storage_format_dispatch(
+                        w,
+                        helper.slot_param,
+                        shape,
+                        flags,
+                        storage_ids,
+                        u4,
+                        &|w, _el_ty, _var, _img_ty, loaded, _kind| {
+                            let mip_ok = w.id();
+                            w.op(OP_I_EQUAL, &[s.bool_type, mip_ok, mip, zero]);
+                            let sz = w.id();
+                            w.op(OP_IMAGE_QUERY_SIZE, &[size_type, sz, loaded]);
+                            let mut cols = [zero, zero, zero, s.one];
+                            for (i, item) in
+                                cols.iter_mut().take(usize::from(components)).enumerate()
+                            {
+                                let raw = if components == 1 {
+                                    sz
+                                } else {
+                                    let id = w.id();
+                                    w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, sz, i as u32]);
+                                    id
+                                };
+                                let gated = w.id();
+                                w.op(OP_SELECT, &[s.u32_type, gated, mip_ok, raw, zero]);
+                                *item = gated;
+                            }
+                            s.construct_coord(w, u4, &cols)
+                        },
+                    );
+                    w.op(OP_BRANCH, &[merge]);
+
+                    w.op(OP_LABEL, &[sampled_bb]);
+                    let (sampled_res, sampled_end) = emit_sampled(s, w);
+                    w.op(OP_BRANCH, &[merge]);
+
+                    w.op(OP_LABEL, &[merge]);
+                    let out = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, out, storage_res, storage_end, sampled_res, sampled_end],
+                    );
+                    Ok((out, merge))
+                } else {
+                    Ok(emit_sampled(s, w))
+                }
             },
         )
     }
@@ -3168,105 +3374,165 @@ impl StageEmit<'_> {
             &[self.bool_type, slot_nonzero, helper.slot_param, self.zero],
         );
         let flags = self.decode_rsrc_format(writer, word1, 0, true)?;
-        let is_stencil = self.logical_and(writer, slot_nonzero, flags.is_stencil);
-        let is_uint = self.logical_and(writer, slot_nonzero, flags.is_any_uint);
-        let is_sint = self.logical_and(writer, slot_nonzero, flags.is_sint);
 
-        let uint_bb = writer.id();
-        let non_uint_bb = writer.id();
-        let outer_merge = writer.id();
-        writer.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
-        writer.op(OP_BRANCH_CONDITIONAL, &[is_uint, uint_bb, non_uint_bb]);
+        let emit_sampled = |w: &mut Writer| -> (u32, u32) {
+            let is_stencil = self.logical_and(w, slot_nonzero, flags.is_stencil);
+            let is_uint = self.logical_and(w, slot_nonzero, flags.is_any_uint);
+            let is_sint = self.logical_and(w, slot_nonzero, flags.is_sint);
 
-        writer.op(OP_LABEL, &[uint_bb]);
-        let u_el = writer.id();
-        writer.op(
-            OP_ACCESS_CHAIN,
-            &[u_images.element, u_el, u_images.variable, helper.slot_param],
-        );
-        writer.op(OP_LOAD, &[u_images.image, helper.uint_image, u_el]);
-        let u_fetched = writer.id();
-        writer.op(
-            OP_IMAGE_FETCH,
-            &[
+            let uint_bb = w.id();
+            let non_uint_bb = w.id();
+            let outer_merge = w.id();
+            w.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
+            w.op(OP_BRANCH_CONDITIONAL, &[is_uint, uint_bb, non_uint_bb]);
+
+            w.op(OP_LABEL, &[uint_bb]);
+            let u_el = w.id();
+            w.op(
+                OP_ACCESS_CHAIN,
+                &[u_images.element, u_el, u_images.variable, helper.slot_param],
+            );
+            w.op(OP_LOAD, &[u_images.image, helper.uint_image, u_el]);
+            let u_fetched = w.id();
+            w.op(
+                OP_IMAGE_FETCH,
+                &[
+                    u4,
+                    u_fetched,
+                    helper.uint_image,
+                    clamped_coord,
+                    IMAGE_OPERAND_LOD,
+                    self.zero,
+                ],
+            );
+            let uint_res = self.swizzle_stencil_uvec4(w, is_stencil, u_fetched);
+            w.op(OP_BRANCH, &[outer_merge]);
+
+            w.op(OP_LABEL, &[non_uint_bb]);
+            let sint_bb = w.id();
+            let float_bb = w.id();
+            let inner_merge = w.id();
+            w.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
+            w.op(OP_BRANCH_CONDITIONAL, &[is_sint, sint_bb, float_bb]);
+
+            w.op(OP_LABEL, &[sint_bb]);
+            let s_el = w.id();
+            w.op(
+                OP_ACCESS_CHAIN,
+                &[s_images.element, s_el, s_images.variable, helper.slot_param],
+            );
+            w.op(OP_LOAD, &[s_images.image, helper.sint_image, s_el]);
+            let s_fetched = w.id();
+            w.op(
+                OP_IMAGE_FETCH,
+                &[
+                    i4,
+                    s_fetched,
+                    helper.sint_image,
+                    clamped_coord,
+                    IMAGE_OPERAND_LOD,
+                    self.zero,
+                ],
+            );
+            let sint_res = w.id();
+            w.op(OP_BITCAST, &[u4, sint_res, s_fetched]);
+            w.op(OP_BRANCH, &[inner_merge]);
+
+            w.op(OP_LABEL, &[float_bb]);
+            let f_el = w.id();
+            w.op(
+                OP_ACCESS_CHAIN,
+                &[f_images.element, f_el, f_images.variable, helper.slot_param],
+            );
+            w.op(OP_LOAD, &[f_images.image, helper.float_image, f_el]);
+            let f_fetched = w.id();
+            w.op(
+                OP_IMAGE_FETCH,
+                &[
+                    v4,
+                    f_fetched,
+                    helper.float_image,
+                    clamped_coord,
+                    IMAGE_OPERAND_LOD,
+                    self.zero,
+                ],
+            );
+            let float_res = w.id();
+            w.op(OP_BITCAST, &[u4, float_res, f_fetched]);
+            w.op(OP_BRANCH, &[inner_merge]);
+
+            w.op(OP_LABEL, &[inner_merge]);
+            let non_uint_res = w.id();
+            w.op(
+                OP_PHI,
+                &[u4, non_uint_res, sint_res, sint_bb, float_res, float_bb],
+            );
+            w.op(OP_BRANCH, &[outer_merge]);
+
+            w.op(OP_LABEL, &[outer_merge]);
+            let out = w.id();
+            w.op(
+                OP_PHI,
+                &[u4, out, uint_res, uint_bb, non_uint_res, inner_merge],
+            );
+            (out, outer_merge)
+        };
+
+        let out = if let Some(storage_ids) = helper.storage {
+            let is_storage_bit = self.decode_is_storage_image(writer, word1, 0)?;
+            let is_storage = self.logical_and(writer, slot_nonzero, is_storage_bit);
+            let storage_bb = writer.id();
+            let sampled_bb = writer.id();
+            let merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[is_storage, storage_bb, sampled_bb]);
+
+            writer.op(OP_LABEL, &[storage_bb]);
+            let (storage_res, storage_end) = self.emit_storage_format_dispatch(
+                writer,
+                helper.slot_param,
+                shape,
+                flags,
+                storage_ids,
                 u4,
-                u_fetched,
-                helper.uint_image,
-                clamped_coord,
-                IMAGE_OPERAND_LOD,
-                self.zero,
-            ],
-        );
-        let uint_res = self.swizzle_stencil_uvec4(writer, is_stencil, u_fetched);
-        writer.op(OP_BRANCH, &[outer_merge]);
+                &|w, _el_ty, _var, _img_ty, loaded, kind| match kind {
+                    StorageReadKind::R32Uint | StorageReadKind::UintUnknown => {
+                        let read = w.id();
+                        w.op(OP_IMAGE_READ, &[u4, read, loaded, clamped_coord]);
+                        read
+                    }
+                    StorageReadKind::Sint => {
+                        let read = w.id();
+                        w.op(OP_IMAGE_READ, &[i4, read, loaded, clamped_coord]);
+                        let cast = w.id();
+                        w.op(OP_BITCAST, &[u4, cast, read]);
+                        cast
+                    }
+                    StorageReadKind::Float => {
+                        let read = w.id();
+                        w.op(OP_IMAGE_READ, &[v4, read, loaded, clamped_coord]);
+                        let cast = w.id();
+                        w.op(OP_BITCAST, &[u4, cast, read]);
+                        cast
+                    }
+                },
+            );
+            writer.op(OP_BRANCH, &[merge]);
 
-        writer.op(OP_LABEL, &[non_uint_bb]);
-        let sint_bb = writer.id();
-        let float_bb = writer.id();
-        let inner_merge = writer.id();
-        writer.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
-        writer.op(OP_BRANCH_CONDITIONAL, &[is_sint, sint_bb, float_bb]);
+            writer.op(OP_LABEL, &[sampled_bb]);
+            let (sampled_res, sampled_end) = emit_sampled(writer);
+            writer.op(OP_BRANCH, &[merge]);
 
-        writer.op(OP_LABEL, &[sint_bb]);
-        let s_el = writer.id();
-        writer.op(
-            OP_ACCESS_CHAIN,
-            &[s_images.element, s_el, s_images.variable, helper.slot_param],
-        );
-        writer.op(OP_LOAD, &[s_images.image, helper.sint_image, s_el]);
-        let s_fetched = writer.id();
-        writer.op(
-            OP_IMAGE_FETCH,
-            &[
-                i4,
-                s_fetched,
-                helper.sint_image,
-                clamped_coord,
-                IMAGE_OPERAND_LOD,
-                self.zero,
-            ],
-        );
-        let sint_res = writer.id();
-        writer.op(OP_BITCAST, &[u4, sint_res, s_fetched]);
-        writer.op(OP_BRANCH, &[inner_merge]);
-
-        writer.op(OP_LABEL, &[float_bb]);
-        let f_el = writer.id();
-        writer.op(
-            OP_ACCESS_CHAIN,
-            &[f_images.element, f_el, f_images.variable, helper.slot_param],
-        );
-        writer.op(OP_LOAD, &[f_images.image, helper.float_image, f_el]);
-        let f_fetched = writer.id();
-        writer.op(
-            OP_IMAGE_FETCH,
-            &[
-                v4,
-                f_fetched,
-                helper.float_image,
-                clamped_coord,
-                IMAGE_OPERAND_LOD,
-                self.zero,
-            ],
-        );
-        let float_res = writer.id();
-        writer.op(OP_BITCAST, &[u4, float_res, f_fetched]);
-        writer.op(OP_BRANCH, &[inner_merge]);
-
-        writer.op(OP_LABEL, &[inner_merge]);
-        let non_uint_res = writer.id();
-        writer.op(
-            OP_PHI,
-            &[u4, non_uint_res, sint_res, sint_bb, float_res, float_bb],
-        );
-        writer.op(OP_BRANCH, &[outer_merge]);
-
-        writer.op(OP_LABEL, &[outer_merge]);
-        let out = writer.id();
-        writer.op(
-            OP_PHI,
-            &[u4, out, uint_res, uint_bb, non_uint_res, inner_merge],
-        );
+            writer.op(OP_LABEL, &[merge]);
+            let out = writer.id();
+            writer.op(
+                OP_PHI,
+                &[u4, out, storage_res, storage_end, sampled_res, sampled_end],
+            );
+            out
+        } else {
+            emit_sampled(writer).0
+        };
         writer.op(OP_RETURN_VALUE, &[out]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
@@ -3320,146 +3586,238 @@ impl StageEmit<'_> {
             |s, w, _valid_bb| {
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
 
-                let emit_branch = |w: &mut Writer,
-                                   bb: u32,
-                                   imgs: ImageIds,
-                                   loaded: u32,
-                                   fetch_ty: u32,
-                                   convert: &dyn Fn(&mut Writer, u32) -> u32,
-                                   merge: u32|
-                 -> u32 {
-                    w.op(OP_LABEL, &[bb]);
-                    let el = w.id();
-                    w.op(
-                        OP_ACCESS_CHAIN,
-                        &[imgs.element, el, imgs.variable, helper.slot_param],
-                    );
-                    w.op(OP_LOAD, &[imgs.image, loaded, el]);
-                    let levels = w.id();
-                    w.op(OP_IMAGE_QUERY_LEVELS, &[s.u32_type, levels, loaded]);
-                    let mut inside = s.ult_u32(w, mip, levels);
-                    let max_mip = w.id();
-                    w.op(OP_I_SUB, &[s.u32_type, max_mip, levels, s.one]);
-                    let safe_mip = s.umin_u32(w, mip, max_mip);
-                    let size = w.id();
-                    w.op(OP_IMAGE_QUERY_SIZE_LOD, &[coord_ty, size, loaded, s.zero]);
+                let emit_sampled = |s: &Self, w: &mut Writer| -> (u32, u32) {
+                    let emit_branch = |w: &mut Writer,
+                                       bb: u32,
+                                       imgs: ImageIds,
+                                       loaded: u32,
+                                       fetch_ty: u32,
+                                       convert: &dyn Fn(&mut Writer, u32) -> u32,
+                                       merge: u32|
+                     -> u32 {
+                        w.op(OP_LABEL, &[bb]);
+                        let el = w.id();
+                        w.op(
+                            OP_ACCESS_CHAIN,
+                            &[imgs.element, el, imgs.variable, helper.slot_param],
+                        );
+                        w.op(OP_LOAD, &[imgs.image, loaded, el]);
+                        let levels = w.id();
+                        w.op(OP_IMAGE_QUERY_LEVELS, &[s.u32_type, levels, loaded]);
+                        let mut inside = s.ult_u32(w, mip, levels);
+                        let max_mip = w.id();
+                        w.op(OP_I_SUB, &[s.u32_type, max_mip, levels, s.one]);
+                        let safe_mip = s.umin_u32(w, mip, max_mip);
+                        let size = w.id();
+                        w.op(OP_IMAGE_QUERY_SIZE_LOD, &[coord_ty, size, loaded, s.zero]);
 
-                    let mut clamped = Vec::with_capacity(usize::from(components));
-                    for i in 0..usize::from(components) {
-                        let c = if components == 1 {
-                            raw_coord
-                        } else {
-                            let id = w.id();
-                            w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, raw_coord, i as u32]);
-                            id
-                        };
-                        let base_extent = if components == 1 {
-                            size
-                        } else {
-                            let id = w.id();
-                            w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, size, i as u32]);
-                            id
-                        };
-                        let dim_extent = if i < spatial {
-                            s.mip_spatial_extent(w, base_extent, safe_mip, c31)
-                        } else {
-                            base_extent
-                        };
-                        let max_c = w.id();
-                        w.op(OP_I_SUB, &[s.u32_type, max_c, dim_extent, s.one]);
-                        clamped.push(s.umin_u32(w, c, max_c));
-                        let c_ok = s.ult_u32(w, c, dim_extent);
-                        inside = s.logical_and(w, inside, c_ok);
-                    }
+                        let mut clamped = Vec::with_capacity(usize::from(components));
+                        for i in 0..usize::from(components) {
+                            let c = if components == 1 {
+                                raw_coord
+                            } else {
+                                let id = w.id();
+                                w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, raw_coord, i as u32]);
+                                id
+                            };
+                            let base_extent = if components == 1 {
+                                size
+                            } else {
+                                let id = w.id();
+                                w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, size, i as u32]);
+                                id
+                            };
+                            let dim_extent = if i < spatial {
+                                s.mip_spatial_extent(w, base_extent, safe_mip, c31)
+                            } else {
+                                base_extent
+                            };
+                            let max_c = w.id();
+                            w.op(OP_I_SUB, &[s.u32_type, max_c, dim_extent, s.one]);
+                            clamped.push(s.umin_u32(w, c, max_c));
+                            let c_ok = s.ult_u32(w, c, dim_extent);
+                            inside = s.logical_and(w, inside, c_ok);
+                        }
 
-                    let coordinates = s.construct_coord(w, coord_ty, &clamped);
-                    let fetched = w.id();
+                        let coordinates = s.construct_coord(w, coord_ty, &clamped);
+                        let fetched = w.id();
+                        w.op(
+                            OP_IMAGE_FETCH,
+                            &[
+                                fetch_ty,
+                                fetched,
+                                loaded,
+                                coordinates,
+                                IMAGE_OPERAND_LOD,
+                                safe_mip,
+                            ],
+                        );
+                        let texel = convert(w, fetched);
+                        let res = w.id();
+                        w.op(OP_SELECT, &[u4, res, inside, texel, u4_zero]);
+                        w.op(OP_BRANCH, &[merge]);
+                        res
+                    };
+
+                    let uint_bb = w.id();
+                    let non_uint_bb = w.id();
+                    let outer_merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
                     w.op(
-                        OP_IMAGE_FETCH,
-                        &[
-                            fetch_ty,
-                            fetched,
-                            loaded,
-                            coordinates,
-                            IMAGE_OPERAND_LOD,
-                            safe_mip,
-                        ],
+                        OP_BRANCH_CONDITIONAL,
+                        &[flags.is_any_uint, uint_bb, non_uint_bb],
                     );
-                    let texel = convert(w, fetched);
-                    let res = w.id();
-                    w.op(OP_SELECT, &[u4, res, inside, texel, u4_zero]);
-                    w.op(OP_BRANCH, &[merge]);
-                    res
+
+                    let uint_res = emit_branch(
+                        w,
+                        uint_bb,
+                        u_images,
+                        helper.uint_image,
+                        u4,
+                        &|w, fetched| s.swizzle_stencil_uvec4(w, flags.is_stencil, fetched),
+                        outer_merge,
+                    );
+
+                    w.op(OP_LABEL, &[non_uint_bb]);
+                    let sint_bb = w.id();
+                    let float_bb = w.id();
+                    let inner_merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
+                    w.op(OP_BRANCH_CONDITIONAL, &[flags.is_sint, sint_bb, float_bb]);
+
+                    let sint_res = emit_branch(
+                        w,
+                        sint_bb,
+                        s_images,
+                        helper.sint_image,
+                        i4,
+                        &|w, fetched| {
+                            let id = w.id();
+                            w.op(OP_BITCAST, &[u4, id, fetched]);
+                            id
+                        },
+                        inner_merge,
+                    );
+                    let float_res = emit_branch(
+                        w,
+                        float_bb,
+                        f_images,
+                        helper.float_image,
+                        v4,
+                        &|w, fetched| {
+                            let id = w.id();
+                            w.op(OP_BITCAST, &[u4, id, fetched]);
+                            id
+                        },
+                        inner_merge,
+                    );
+
+                    w.op(OP_LABEL, &[inner_merge]);
+                    let non_uint_res = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, non_uint_res, sint_res, sint_bb, float_res, float_bb],
+                    );
+                    w.op(OP_BRANCH, &[outer_merge]);
+
+                    w.op(OP_LABEL, &[outer_merge]);
+                    let out = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, out, uint_res, uint_bb, non_uint_res, inner_merge],
+                    );
+                    (out, outer_merge)
                 };
 
-                let uint_bb = w.id();
-                let non_uint_bb = w.id();
-                let outer_merge = w.id();
-                w.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
-                w.op(
-                    OP_BRANCH_CONDITIONAL,
-                    &[flags.is_any_uint, uint_bb, non_uint_bb],
-                );
+                if let Some(storage_ids) = helper.storage {
+                    let is_storage = s.decode_is_storage_image(w, word1, 0)?;
+                    let storage_bb = w.id();
+                    let sampled_bb = w.id();
+                    let merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[merge, 0]);
+                    w.op(OP_BRANCH_CONDITIONAL, &[is_storage, storage_bb, sampled_bb]);
 
-                let uint_res = emit_branch(
-                    w,
-                    uint_bb,
-                    u_images,
-                    helper.uint_image,
-                    u4,
-                    &|w, fetched| s.swizzle_stencil_uvec4(w, flags.is_stencil, fetched),
-                    outer_merge,
-                );
+                    w.op(OP_LABEL, &[storage_bb]);
+                    let (storage_res, storage_end) = s.emit_storage_format_dispatch(
+                        w,
+                        helper.slot_param,
+                        shape,
+                        flags,
+                        storage_ids,
+                        u4,
+                        &|w, _el_ty, _var, _img_ty, loaded, kind| {
+                            let mut inside = w.id();
+                            w.op(OP_I_EQUAL, &[s.bool_type, inside, mip, s.zero]);
+                            let size = w.id();
+                            w.op(OP_IMAGE_QUERY_SIZE, &[coord_ty, size, loaded]);
+                            let mut clamped = Vec::with_capacity(usize::from(components));
+                            for i in 0..usize::from(components) {
+                                let c = if components == 1 {
+                                    raw_coord
+                                } else {
+                                    let id = w.id();
+                                    w.op(
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[s.u32_type, id, raw_coord, i as u32],
+                                    );
+                                    id
+                                };
+                                let dim_extent = if components == 1 {
+                                    size
+                                } else {
+                                    let id = w.id();
+                                    w.op(OP_COMPOSITE_EXTRACT, &[s.u32_type, id, size, i as u32]);
+                                    id
+                                };
+                                let max_c = w.id();
+                                w.op(OP_I_SUB, &[s.u32_type, max_c, dim_extent, s.one]);
+                                clamped.push(s.umin_u32(w, c, max_c));
+                                let c_ok = s.ult_u32(w, c, dim_extent);
+                                inside = s.logical_and(w, inside, c_ok);
+                            }
+                            let coordinates = s.construct_coord(w, coord_ty, &clamped);
+                            let texel = match kind {
+                                StorageReadKind::R32Uint | StorageReadKind::UintUnknown => {
+                                    let read = w.id();
+                                    w.op(OP_IMAGE_READ, &[u4, read, loaded, coordinates]);
+                                    read
+                                }
+                                StorageReadKind::Sint => {
+                                    let read = w.id();
+                                    w.op(OP_IMAGE_READ, &[i4, read, loaded, coordinates]);
+                                    let cast = w.id();
+                                    w.op(OP_BITCAST, &[u4, cast, read]);
+                                    cast
+                                }
+                                StorageReadKind::Float => {
+                                    let read = w.id();
+                                    w.op(OP_IMAGE_READ, &[v4, read, loaded, coordinates]);
+                                    let cast = w.id();
+                                    w.op(OP_BITCAST, &[u4, cast, read]);
+                                    cast
+                                }
+                            };
+                            let res = w.id();
+                            w.op(OP_SELECT, &[u4, res, inside, texel, u4_zero]);
+                            res
+                        },
+                    );
+                    w.op(OP_BRANCH, &[merge]);
 
-                w.op(OP_LABEL, &[non_uint_bb]);
-                let sint_bb = w.id();
-                let float_bb = w.id();
-                let inner_merge = w.id();
-                w.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
-                w.op(OP_BRANCH_CONDITIONAL, &[flags.is_sint, sint_bb, float_bb]);
+                    w.op(OP_LABEL, &[sampled_bb]);
+                    let (sampled_res, sampled_end) = emit_sampled(s, w);
+                    w.op(OP_BRANCH, &[merge]);
 
-                let sint_res = emit_branch(
-                    w,
-                    sint_bb,
-                    s_images,
-                    helper.sint_image,
-                    i4,
-                    &|w, fetched| {
-                        let id = w.id();
-                        w.op(OP_BITCAST, &[u4, id, fetched]);
-                        id
-                    },
-                    inner_merge,
-                );
-                let float_res = emit_branch(
-                    w,
-                    float_bb,
-                    f_images,
-                    helper.float_image,
-                    v4,
-                    &|w, fetched| {
-                        let id = w.id();
-                        w.op(OP_BITCAST, &[u4, id, fetched]);
-                        id
-                    },
-                    inner_merge,
-                );
-
-                w.op(OP_LABEL, &[inner_merge]);
-                let non_uint_res = w.id();
-                w.op(
-                    OP_PHI,
-                    &[u4, non_uint_res, sint_res, sint_bb, float_res, float_bb],
-                );
-                w.op(OP_BRANCH, &[outer_merge]);
-
-                w.op(OP_LABEL, &[outer_merge]);
-                let out = w.id();
-                w.op(
-                    OP_PHI,
-                    &[u4, out, uint_res, uint_bb, non_uint_res, inner_merge],
-                );
-                Ok((out, outer_merge))
+                    w.op(OP_LABEL, &[merge]);
+                    let out = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, out, storage_res, storage_end, sampled_res, sampled_end],
+                    );
+                    Ok((out, merge))
+                } else {
+                    Ok(emit_sampled(s, w))
+                }
             },
         )
     }
@@ -4810,14 +5168,29 @@ impl StageEmit<'_> {
         let allowed_sint = self.logical_and(writer, allowed, flags.is_sint);
 
         for (helper_fn, texel, guard) in [
-            (storage.function, texel_f32, allowed_float),
-            (uint_storage.function, texel_u32, allowed_r32ui),
             (
-                uint_unknown_storage.function,
+                storage.store.expect("float store helper").function,
+                texel_f32,
+                allowed_float,
+            ),
+            (
+                uint_storage.store.expect("r32ui store helper").function,
+                texel_u32,
+                allowed_r32ui,
+            ),
+            (
+                uint_unknown_storage
+                    .store
+                    .expect("uint unknown store helper")
+                    .function,
                 texel_u32,
                 allowed_uint_unknown,
             ),
-            (sint_storage.function, texel_i32, allowed_sint),
+            (
+                sint_storage.store.expect("sint store helper").function,
+                texel_i32,
+                allowed_sint,
+            ),
         ] {
             let call_id = writer.id();
             writer.op(

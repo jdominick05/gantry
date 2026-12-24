@@ -1049,7 +1049,10 @@ fn load_module() -> Result<SpirvModule> {
     texture_module(
         &LOAD_PROGRAM,
         LOAD_PUSH_DWORDS,
-        TextureReflection::image_only(),
+        TextureReflection {
+            uses_storage_images: true,
+            ..TextureReflection::image_only()
+        },
     )
 }
 

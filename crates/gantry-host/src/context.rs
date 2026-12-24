@@ -83,6 +83,9 @@ pub struct Features {
     /// `shaderStorageImageArrayNonUniformIndexing`, so a UAV T# slot may
     /// differ per invocation.
     pub shader_storage_image_array_non_uniform_indexing: bool,
+    /// `shaderStorageImageReadWithoutFormat`, so an `OpTypeImage` with
+    /// `Unknown` format may read storage images (RFC 0005 binding 2).
+    pub shader_storage_image_read_without_format: bool,
     /// `shaderStorageImageWriteWithoutFormat`, so an `OpTypeImage` with
     /// `Unknown` format may write storage images (RFC 0005 binding 2).
     pub shader_storage_image_write_without_format: bool,
@@ -1801,6 +1804,8 @@ impl Context {
                 == vk::TRUE,
             shader_storage_image_array_non_uniform_indexing: s12
                 .shader_storage_image_array_non_uniform_indexing
+                == vk::TRUE,
+            shader_storage_image_read_without_format: core.shader_storage_image_read_without_format
                 == vk::TRUE,
             shader_storage_image_write_without_format: core
                 .shader_storage_image_write_without_format

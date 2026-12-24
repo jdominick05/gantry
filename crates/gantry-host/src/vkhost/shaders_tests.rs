@@ -1905,3 +1905,34 @@ fn compute_modules_refuse_position_output_capabilities() {
         );
     }
 }
+
+#[test]
+fn storage_image_read_without_format_capability_is_scanned_and_gated() {
+    let with_cap = Module::scan(&build_pos_module(&PosModuleSpec {
+        model: COMPUTE_MODEL,
+        caps: vec![55],
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!(with_cap.uses_storage_image_read_without_format);
+    assert_eq!(
+        with_cap.check_image_caps(true, true, true, true, false),
+        Err(GpuError::Unsupported("storage image read without format"))
+    );
+    assert_eq!(
+        with_cap.check_image_caps(true, true, true, true, true),
+        Ok(())
+    );
+
+    let without_cap = Module::scan(&build_pos_module(&PosModuleSpec {
+        model: COMPUTE_MODEL,
+        caps: vec![],
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!(!without_cap.uses_storage_image_read_without_format);
+    assert_eq!(
+        without_cap.check_image_caps(true, true, true, true, false),
+        Ok(())
+    );
+}

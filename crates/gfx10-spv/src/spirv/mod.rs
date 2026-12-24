@@ -787,6 +787,7 @@ const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 // RFC 0005's fixed texture set and the S5e1/S5e2/storage image shapes.
 const CAPABILITY_SAMPLED_1D: u32 = 43;
 const CAPABILITY_IMAGE_1D: u32 = 44;
+const CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAPABILITY_SHADER_NON_UNIFORM: u32 = 5301;
 const CAPABILITY_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
@@ -805,6 +806,7 @@ const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
 const OP_TYPE_ARRAY: u32 = 28;
 const OP_IMAGE_TEXEL_POINTER: u32 = 60;
 const OP_IMAGE_FETCH: u32 = 95;
+const OP_IMAGE_READ: u32 = 98;
 const OP_IMAGE_WRITE: u32 = 99;
 const OP_SAMPLED_IMAGE: u32 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 87;
@@ -814,6 +816,7 @@ const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
 const OP_IMAGE_GATHER: u32 = 96;
 const OP_IMAGE_DREF_GATHER: u32 = 97;
 const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
+const OP_IMAGE_QUERY_SIZE: u32 = 104;
 const OP_IMAGE_QUERY_LOD: u32 = 105;
 const OP_IMAGE_QUERY_LEVELS: u32 = 106;
 const OP_ATOMIC_EXCHANGE: u32 = 229;
@@ -833,6 +836,10 @@ const FORMAT_UINT_UNKNOWN: u32 = 0x3C;
 const FORMAT_STENCIL_UINT: u32 = 0x05;
 /// GFX10 `SQ_IMG_RSRC_WORD1` `FORMAT` [28:20] for signed integer formats (`IMG_FORMAT_32_SINT`).
 const FORMAT_SINT_UNKNOWN: u32 = 0x15;
+/// Bit 29 of `SQ_IMG_RSRC_WORD1`, set on storage (`binding 2`) T# records so
+/// `image_load`, `image_load_mip`, and `image_get_resinfo` dispatch to binding 2.
+/// `FORMAT` occupies `[28:20]` and `WIDTH_LO` occupies `[31:30]`.
+const STORAGE_IMAGE_FLAG: u32 = 1 << 29;
 /// S# `word 1` bit 0: set when sampler state is float-only (border, linear, aniso, compare).
 pub(super) const SAMPLER_FLOAT_ONLY: u32 = 1;
 const STORAGE_CLASS_IMAGE: u32 = 11;
@@ -2101,6 +2108,7 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                         FORMAT_UINT_UNKNOWN,
                         FORMAT_STENCIL_UINT,
                         FORMAT_SINT_UNKNOWN,
+                        STORAGE_IMAGE_FLAG,
                     ]);
                     if let Fields::Image { dim, a16, d16, .. } = &inst.fields {
                         if *d16 {
@@ -2151,6 +2159,7 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                         FORMAT_UINT_UNKNOWN,
                         FORMAT_STENCIL_UINT,
                         FORMAT_SINT_UNKNOWN,
+                        STORAGE_IMAGE_FLAG,
                     ]);
                     if let Fields::Image { dim, a16, d16, .. } = &inst.fields {
                         if *a16 && ImageShape::from_mimg_dim(*dim).is_some() {
@@ -2218,6 +2227,7 @@ fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u32>, Vec<u6
                         FORMAT_UINT_UNKNOWN,
                         FORMAT_STENCIL_UINT,
                         FORMAT_SINT_UNKNOWN,
+                        STORAGE_IMAGE_FLAG,
                     ]);
                     if let Fields::Image { dim, .. } = &inst.fields
                         && u32::from(*dim) == IMAGE_DIM_CUBE

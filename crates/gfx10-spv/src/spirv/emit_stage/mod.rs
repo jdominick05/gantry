@@ -50,7 +50,7 @@ use header::{
     AtomicImageFnIds, AtomicStorageImageIds, CubeResinfoHelperIds, CubeSampleHelperKey,
     CubeSampleIds, HeaderIds, ImageIds, LdsIds, LoadHelperIds, LoadMipHelperIds,
     NonCubeResinfoHelperIds, ReservedHeader, SampleHelperKey, SampleIds, SamplerIds,
-    StorageHelperIds, StorageImageIds,
+    StorageHelperIds, StorageHelperImageIds, StorageImageIds, StorageStoreIds,
 };
 use helpers::{HelperTypes, storage_coord_type};
 use mesh::{MeshEmit, MeshPlan, MeshTypes};

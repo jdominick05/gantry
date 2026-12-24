@@ -2331,6 +2331,9 @@ impl VkHost {
             self.gather_extended,
             self.min_lod,
             self.context.features.shader_image_int64_atomics,
+            self.context
+                .features
+                .shader_storage_image_read_without_format,
         )?;
         fragment_module.check_position_output_caps(
             FRAGMENT_MODEL,
@@ -4401,6 +4404,9 @@ impl HostGpu for VkHost {
                 self.gather_extended,
                 self.min_lod,
                 self.context.features.shader_image_int64_atomics,
+                self.context
+                    .features
+                    .shader_storage_image_read_without_format,
             )?;
             vertex_module.check_position_output_caps(
                 VERTEX_MODEL,
@@ -4481,6 +4487,9 @@ impl HostGpu for VkHost {
                 self.gather_extended,
                 self.min_lod,
                 self.context.features.shader_image_int64_atomics,
+                self.context
+                    .features
+                    .shader_storage_image_read_without_format,
             )?;
             module.check_position_output_caps(
                 COMPUTE_MODEL,
@@ -4586,6 +4595,9 @@ impl HostGpu for VkHost {
                 self.gather_extended,
                 self.min_lod,
                 self.context.features.shader_image_int64_atomics,
+                self.context
+                    .features
+                    .shader_storage_image_read_without_format,
             )?;
             mesh_module.check_position_output_caps(
                 MESH_MODEL,

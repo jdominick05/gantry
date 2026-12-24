@@ -99,6 +99,8 @@ pub(super) fn reserve_and_write_header(
     let mut sample_texture_slots: BTreeSet<u32> = BTreeSet::new();
     let mut sample_sampler_slots: BTreeSet<u32> = BTreeSet::new();
     let mut uses_storage = [false; ImageShape::COUNT];
+    let mut uses_storage_read = [false; ImageShape::COUNT];
+    let mut uses_storage_write = [false; ImageShape::COUNT];
     let mut uses_atomic = [false; ImageShape::COUNT];
     let mut uses_atomic64 = [false; ImageShape::COUNT];
     let mut storage_slots: BTreeSet<u32> = BTreeSet::new();
@@ -203,6 +205,10 @@ pub(super) fn reserve_and_write_header(
                     uses_load[shape.index()] = true;
                     uses_typed_image[shape.index()] = true;
                     uses_image_load[shape.index()] = true;
+                    if shape.is_storage_supported() {
+                        uses_storage[shape.index()] = true;
+                        uses_storage_read[shape.index()] = true;
+                    }
                     if let Some(slot) = rsrc_slot {
                         image_load_slots.insert(slot);
                     }
@@ -213,6 +219,10 @@ pub(super) fn reserve_and_write_header(
                     uses_typed_image[shape.index()] = true;
                     uses_load_mip[shape.index()] = true;
                     uses_image_query = true;
+                    if shape.is_storage_supported() {
+                        uses_storage[shape.index()] = true;
+                        uses_storage_read[shape.index()] = true;
+                    }
                     if let Some(slot) = rsrc_slot {
                         load_mip_slots.insert(slot);
                     }
@@ -230,6 +240,9 @@ pub(super) fn reserve_and_write_header(
                         uses_load[shape.index()] = true;
                         uses_typed_image[shape.index()] = true;
                         uses_noncube_resinfo[shape.index()] = true;
+                        if shape.is_storage_supported() {
+                            uses_storage[shape.index()] = true;
+                        }
                         if let Some(slot) = rsrc_slot {
                             noncube_resinfo_slots.insert(slot);
                         }
@@ -238,6 +251,7 @@ pub(super) fn reserve_and_write_header(
                 MimgOp::Store { .. } => {
                     let shape = shape_opt.expect("non-cube store");
                     uses_storage[shape.index()] = true;
+                    uses_storage_write[shape.index()] = true;
                     if let Some(slot) = rsrc_slot {
                         storage_slots.insert(slot);
                     }
@@ -463,6 +477,19 @@ pub(super) fn reserve_and_write_header(
         uint_arr_image: writer.id(),
         sint_arr_image: writer.id(),
     });
+    fn alloc_storage_helper_images(
+        writer: &mut Writer,
+        i: usize,
+    ) -> Option<StorageHelperImageIds> {
+        ImageShape::ALL[i]
+            .is_storage_supported()
+            .then(|| StorageHelperImageIds {
+                float_image: writer.id(),
+                r32ui_image: writer.id(),
+                uint_unknown_image: writer.id(),
+                sint_image: writer.id(),
+            })
+    }
     let noncube_resinfo_helpers: [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT] =
         std::array::from_fn(|i| {
             uses_noncube_resinfo[i].then(|| NonCubeResinfoHelperIds {
@@ -472,6 +499,7 @@ pub(super) fn reserve_and_write_header(
                 float_image: writer.id(),
                 uint_image: writer.id(),
                 sint_image: writer.id(),
+                storage: alloc_storage_helper_images(writer, i),
             })
         });
     let load_helpers: [Option<LoadHelperIds>; ImageShape::COUNT] = std::array::from_fn(|i| {
@@ -482,6 +510,7 @@ pub(super) fn reserve_and_write_header(
             float_image: writer.id(),
             uint_image: writer.id(),
             sint_image: writer.id(),
+            storage: alloc_storage_helper_images(writer, i),
         })
     });
     let load_mip_helpers: [Option<LoadMipHelperIds>; ImageShape::COUNT] =
@@ -493,6 +522,7 @@ pub(super) fn reserve_and_write_header(
                 float_image: writer.id(),
                 uint_image: writer.id(),
                 sint_image: writer.id(),
+                storage: alloc_storage_helper_images(writer, i),
             })
         });
     let images_vars: [Option<u32>; ImageShape::COUNT] =
@@ -509,7 +539,7 @@ pub(super) fn reserve_and_write_header(
     let sint_storage_vars: [Option<u32>; ImageShape::COUNT] =
         std::array::from_fn(|i| uses_storage[i].then(|| writer.id()));
     let storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT] = std::array::from_fn(|i| {
-        uses_storage[i].then(|| StorageHelperIds {
+        uses_storage_write[i].then(|| StorageHelperIds {
             function: writer.id(),
             slot_param: writer.id(),
             loaded_image: writer.id(),
@@ -517,7 +547,7 @@ pub(super) fn reserve_and_write_header(
     });
     let uint_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT] =
         std::array::from_fn(|i| {
-            uses_storage[i].then(|| StorageHelperIds {
+            uses_storage_write[i].then(|| StorageHelperIds {
                 function: writer.id(),
                 slot_param: writer.id(),
                 loaded_image: writer.id(),
@@ -525,7 +555,7 @@ pub(super) fn reserve_and_write_header(
         });
     let uint_unknown_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT] =
         std::array::from_fn(|i| {
-            uses_storage[i].then(|| StorageHelperIds {
+            uses_storage_write[i].then(|| StorageHelperIds {
                 function: writer.id(),
                 slot_param: writer.id(),
                 loaded_image: writer.id(),
@@ -533,7 +563,7 @@ pub(super) fn reserve_and_write_header(
         });
     let sint_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT] =
         std::array::from_fn(|i| {
-            uses_storage[i].then(|| StorageHelperIds {
+            uses_storage_write[i].then(|| StorageHelperIds {
                 function: writer.id(),
                 slot_param: writer.id(),
                 loaded_image: writer.id(),
@@ -630,6 +660,8 @@ pub(super) fn reserve_and_write_header(
             uses_image_query,
             uses_min_lod,
             uses_f64: setup.uses_f64,
+            has_storage_read: uses_storage_read.iter().any(|&on| on),
+            has_storage_write: uses_storage_write.iter().any(|&on| on),
             images: images_vars,
             uint_images: uint_images_vars,
             sint_images: sint_images_vars,
@@ -801,6 +833,14 @@ pub(super) struct CubeResinfoHelperIds {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct StorageHelperImageIds {
+    pub(super) float_image: u32,
+    pub(super) r32ui_image: u32,
+    pub(super) uint_unknown_image: u32,
+    pub(super) sint_image: u32,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct NonCubeResinfoHelperIds {
     pub(super) function: u32,
     pub(super) function_type: u32,
@@ -808,6 +848,7 @@ pub(super) struct NonCubeResinfoHelperIds {
     pub(super) float_image: u32,
     pub(super) uint_image: u32,
     pub(super) sint_image: u32,
+    pub(super) storage: Option<StorageHelperImageIds>,
 }
 
 #[derive(Clone, Copy)]
@@ -818,6 +859,7 @@ pub(super) struct LoadHelperIds {
     pub(super) float_image: u32,
     pub(super) uint_image: u32,
     pub(super) sint_image: u32,
+    pub(super) storage: Option<StorageHelperImageIds>,
 }
 
 #[derive(Clone, Copy)]
@@ -828,6 +870,7 @@ pub(super) struct LoadMipHelperIds {
     pub(super) float_image: u32,
     pub(super) uint_image: u32,
     pub(super) sint_image: u32,
+    pub(super) storage: Option<StorageHelperImageIds>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -878,6 +921,8 @@ struct HeaderDeclarations<'a> {
     uses_image_query: bool,
     uses_min_lod: bool,
     uses_f64: bool,
+    has_storage_read: bool,
+    has_storage_write: bool,
     images: [Option<u32>; ImageShape::COUNT],
     uint_images: [Option<u32>; ImageShape::COUNT],
     sint_images: [Option<u32>; ImageShape::COUNT],
@@ -962,6 +1007,8 @@ fn write_header(
         uses_image_query,
         uses_min_lod,
         uses_f64,
+        has_storage_read,
+        has_storage_write,
         images,
         uint_images,
         sint_images,
@@ -1076,7 +1123,13 @@ fn write_header(
     if has_sampled_1d {
         writer.op(OP_CAPABILITY, &[CAPABILITY_SAMPLED_1D]);
     }
-    if has_storage {
+    if has_storage_read {
+        writer.op(
+            OP_CAPABILITY,
+            &[CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT],
+        );
+    }
+    if has_storage_write {
         writer.op(
             OP_CAPABILITY,
             &[CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT],
@@ -1277,6 +1330,16 @@ fn write_header(
             ] {
                 writer.op(OP_DECORATE, &[id, DECORATION_NON_UNIFORM]);
             }
+            if let Some(s) = helper.storage {
+                for id in [
+                    s.float_image,
+                    s.r32ui_image,
+                    s.uint_unknown_image,
+                    s.sint_image,
+                ] {
+                    writer.op(OP_DECORATE, &[id, DECORATION_NON_UNIFORM]);
+                }
+            }
         }
         for sample in image_samples.values() {
             for id in [
@@ -1318,6 +1381,16 @@ fn write_header(
             ] {
                 writer.op(OP_DECORATE, &[id, DECORATION_NON_UNIFORM]);
             }
+            if let Some(s) = helper.storage {
+                for id in [
+                    s.float_image,
+                    s.r32ui_image,
+                    s.uint_unknown_image,
+                    s.sint_image,
+                ] {
+                    writer.op(OP_DECORATE, &[id, DECORATION_NON_UNIFORM]);
+                }
+            }
         }
         for helper in load_mip_helpers.iter().flatten() {
             for id in [
@@ -1327,6 +1400,16 @@ fn write_header(
                 helper.sint_image,
             ] {
                 writer.op(OP_DECORATE, &[id, DECORATION_NON_UNIFORM]);
+            }
+            if let Some(s) = helper.storage {
+                for id in [
+                    s.float_image,
+                    s.r32ui_image,
+                    s.uint_unknown_image,
+                    s.sint_image,
+                ] {
+                    writer.op(OP_DECORATE, &[id, DECORATION_NON_UNIFORM]);
+                }
             }
         }
         for site in cube_samples.values() {
@@ -1498,17 +1581,24 @@ pub(super) struct SamplerIds {
     pub(super) sint_sampled: [Option<u32>; ImageShape::COUNT],
 }
 
-/// RFC 0005 binding 2's storage-image types, variable and guarded helper.
+/// RFC 0005 binding 2's storage-image store helper ids (present only when
+/// `image_store` is emitted for that shape).
+#[derive(Clone, Copy)]
+pub(super) struct StorageStoreIds {
+    pub(super) function: u32,
+    pub(super) function_type: u32,
+    pub(super) slot_param: u32,
+    pub(super) loaded_image: u32,
+}
+
+/// RFC 0005 binding 2's storage-image types, variable and optional store helper.
 #[derive(Clone, Copy)]
 pub(super) struct StorageImageIds {
     pub(super) variable: u32,
     pub(super) image: u32,
     pub(super) element: u32,
     pub(super) array_pointer: u32,
-    pub(super) function: u32,
-    pub(super) function_type: u32,
-    pub(super) slot_param: u32,
-    pub(super) loaded_image: u32,
+    pub(super) store: Option<StorageStoreIds>,
 }
 
 /// Semantic key identifying one deduplicated non-cube sampling helper.

@@ -1451,6 +1451,16 @@ pub(super) struct WaveImages {
     pub sampled_2d_mips: HashMap<u32, Vec<(u32, u32, Vec<[u32; 4]>)>>,
     /// `slot -> (width, height, words)` for 2D `R32Uint` storage image atomics.
     pub storage_2d: HashMap<u32, (u32, u32, Vec<u32>)>,
+    /// `(dim, arrayed, slot) -> (width, height, depth_or_layers, texels)` for
+    /// binding-2 `OpImageRead` (98) and `OpImageQuerySize` (104).
+    /// Texels are stored as 4 raw 32-bit words (linear x, then y, then z/layer).
+    pub storage_images: HashMap<(u32, u32, u32), (u32, u32, u32, Vec<[u32; 4]>)>,
+    /// `(lane, binding, slot, dim, arrayed, img_format, coords)` of every
+    /// `OpImageRead`, in execution order.
+    pub storage_reads: Vec<(usize, u32, u32, u32, u32, u32, Vec<u32>)>,
+    /// `(lane, binding, slot, dim, arrayed, img_format)` of every
+    /// `OpImageQuerySize`, in execution order.
+    pub storage_queries: Vec<(usize, u32, u32, u32, u32, u32)>,
     /// `slot -> (width, height, layers)` for `OpImageQuerySizeLod` on `2DArray`.
     pub sampled_2d_array: HashMap<u32, (u32, u32, u32)>,
     /// `slot -> (width, height, depth)` for `OpImageQuerySizeLod` on `3D`.
@@ -1702,9 +1712,9 @@ fn eval_spirv_inner(
         Var(u32, Vec<u32>),
         LocalVar(usize, u32, Vec<u32>),
         Phys(u64),
-        /// An element of the sampled-image (binding 0) or sampler (binding 1)
-        /// array, by slot, plus `(dim, arrayed)` from `OpTypeImage`.
-        ImageElem(u32, u32, u32, u32),
+        /// An element of the sampled-image (binding 0), sampler (binding 1),
+        /// or storage-image (binding 2) array: `(binding, slot, dim, arrayed, format)`.
+        ImageElem(u32, u32, u32, u32, u32),
         /// `OpSampledImage`: image slot and sampler slot.
         SampledImage(u32, u32),
         /// `OpImageTexelPointer`: `(slot, x, y)` in a 2D `R32Uint` storage image.
@@ -1721,7 +1731,7 @@ fn eval_spirv_inner(
         RuntimeArray(u32),
         Struct(Vec<u32>),
         Pointer(u32),
-        Image(u32, u32),
+        Image(u32, u32, u32),
         Other,
     }
 
@@ -1752,7 +1762,7 @@ fn eval_spirv_inner(
                     .collect(),
             ),
             Type::Pointer(_) => Val::Phys(0),
-            Type::Void | Type::Image(_, _) | Type::RuntimeArray(_) | Type::Other => {
+            Type::Void | Type::Image(_, _, _) | Type::RuntimeArray(_) | Type::Other => {
                 Val::Comp(Vec::new())
             }
         }
@@ -1864,7 +1874,7 @@ fn eval_spirv_inner(
         memory: &'a mut std::collections::BTreeMap<u64, u32>,
         steps: usize,
         /// Descriptor-array variables by id, with `(binding, dim, arrayed)`.
-        image_vars: HashMap<u32, (u32, u32, u32)>,
+        image_vars: HashMap<u32, (u32, u32, u32, u32)>,
         images: Option<&'a mut WaveImages>,
         /// Per-lane sample coordinates of the `OpFunctionCall` currently
         /// executing in `call_wave`, for an `OpImageSampleImplicitLod` in
@@ -2650,7 +2660,7 @@ fn eval_spirv_inner(
             if self.initial_helpers[lane] || self.demoted[lane] {
                 return;
             }
-            let Val::ImageElem(_, slot, _, _) = self.get_lane(locals, a[0], lane) else {
+            let Val::ImageElem(_, slot, _, _, _) = self.get_lane(locals, a[0], lane) else {
                 panic!("image_write image");
             };
             let Val::Comp(coords) = self.get_lane(locals, a[1], lane) else {
@@ -2795,8 +2805,8 @@ fn eval_spirv_inner(
                 }
                 61 => match self.get_lane(locals, a[2], lane) {
                     Val::Var(var, path) if self.image_vars.contains_key(&var) => {
-                        let (binding, dim, arrayed) = self.image_vars[&var];
-                        Val::ImageElem(binding, path[0], dim, arrayed)
+                        let (binding, dim, arrayed, format) = self.image_vars[&var];
+                        Val::ImageElem(binding, path[0], dim, arrayed, format)
                     }
                     Val::Var(var, _) if Some(var) == self.helper_invocation_var => {
                         let init = self.lane_vars[lane]
@@ -2893,7 +2903,7 @@ fn eval_spirv_inner(
                         .unwrap_or_else(|| Val::Comp(Vec::new()))
                 }
                 86 => {
-                    let (Val::ImageElem(_, image, _, _), Val::ImageElem(_, sampler, _, _)) =
+                    let (Val::ImageElem(_, image, _, _, _), Val::ImageElem(_, sampler, _, _, _)) =
                         (self.get(locals, a[2]), self.get(locals, a[3]))
                     else {
                         panic!("OpSampledImage operands");
@@ -3057,30 +3067,43 @@ fn eval_spirv_inner(
                     }
                 }
                 95 => {
-                    let Val::ImageElem(0, image, _, _) = self.get(locals, a[2]) else {
+                    let Val::ImageElem(0, image, _, _, _) = self.get(locals, a[2]) else {
                         panic!("OpImageFetch operand");
                     };
-                    let Val::Comp(coords) = self.get(locals, a[3]) else {
-                        panic!("OpImageFetch coordinate");
+                    let (x, y) = match self.get(locals, a[3]) {
+                        Val::Int(x, _) => (x as u32, 0),
+                        Val::Comp(coords) => {
+                            let Val::Int(x, _) = &coords[0] else {
+                                panic!("OpImageFetch coordinate type");
+                            };
+                            let y = match coords.get(1) {
+                                Some(Val::Int(y, _)) => *y as u32,
+                                None => 0,
+                                _ => panic!("OpImageFetch coordinate type"),
+                            };
+                            (*x as u32, y)
+                        }
+                        _ => panic!("OpImageFetch coordinate"),
                     };
-                    let (Val::Int(x, _), Val::Int(y, _)) = (&coords[0], &coords[1]) else {
-                        panic!("OpImageFetch coordinate type");
-                    };
-                    let (x, y) = (*x as u32, *y as u32);
                     let mip = if a.get(4) == Some(&2) {
                         self.int(locals, a[5]).0 as usize
                     } else {
                         0
                     };
                     let images = self.images.as_mut().expect("images");
-                    let (w, h, texels) = if let Some(chain) = images.sampled_2d_mips.get(&image) {
-                        &chain[mip]
-                    } else {
+                    let texel = if let Some(chain) = images.sampled_2d_mips.get(&image) {
+                        let (w, h, texels) = &chain[mip];
+                        assert!(x < *w && y < *h, "fetch ({x}, {y}) outside {w}x{h}");
+                        texels[(y * *w + x) as usize]
+                    } else if let Some((w, h, texels)) = images.sampled_2d.get(&image) {
                         assert_eq!(mip, 0, "OpImageFetch mip {mip} has no mip chain");
-                        &images.sampled_2d[&image]
+                        assert!(x < *w && y < *h, "fetch ({x}, {y}) outside {w}x{h}");
+                        texels[(y * *w + x) as usize]
+                    } else if image == 0 {
+                        [0; 4]
+                    } else {
+                        panic!("missing sampled image {image} for OpImageFetch");
                     };
-                    assert!(x < *w && y < *h, "fetch ({x}, {y}) outside {w}x{h}");
-                    let texel = texels[(y * *w + x) as usize];
                     images.fetches.push((lane, image, x, y));
                     Val::Comp(texel.iter().map(|&b| Val::Int(u64::from(b), 32)).collect())
                 }
@@ -3135,8 +3158,112 @@ fn eval_spirv_inner(
                     };
                     Val::Comp(gathered.to_vec())
                 }
+                98 => {
+                    let Val::ImageElem(binding, image, dim, arrayed, format) =
+                        self.get_lane(locals, a[2], lane)
+                    else {
+                        panic!("OpImageRead operand");
+                    };
+                    assert_eq!(binding, 2, "OpImageRead must target binding 2");
+                    let coords: Vec<u32> = match self.get_lane(locals, a[3], lane) {
+                        Val::Int(x, _) => vec![x as u32],
+                        Val::Comp(cs) => cs
+                            .iter()
+                            .map(|v| match v {
+                                Val::Int(c, _) => *c as u32,
+                                _ => panic!("OpImageRead coordinate type"),
+                            })
+                            .collect(),
+                        _ => panic!("OpImageRead coordinate"),
+                    };
+                    let images = self.images.as_mut().expect("images");
+                    let texel = if let Some((w, h, d, texels)) =
+                        images.storage_images.get(&(dim, arrayed, image))
+                    {
+                        let x = coords[0];
+                        let y = coords.get(1).copied().unwrap_or(0);
+                        let z = coords.get(2).copied().unwrap_or(0);
+                        match (dim, arrayed) {
+                            (0, 0) => assert!(x < *w, "storage read 1D ({x}) outside {w}"),
+                            (0, 1) => assert!(
+                                x < *w && y < *d,
+                                "storage read 1DArray ({x}, {y}) outside {w}x{d}"
+                            ),
+                            (1, 0) => assert!(
+                                x < *w && y < *h,
+                                "storage read 2D ({x}, {y}) outside {w}x{h}"
+                            ),
+                            (1, 1) | (2, 0) => assert!(
+                                x < *w && y < *h && z < *d,
+                                "storage read 3D/2DArray ({x}, {y}, {z}) outside {w}x{h}x{d}"
+                            ),
+                            other => panic!("OpImageRead dim/arrayed {other:?}"),
+                        }
+                        let idx = match (dim, arrayed) {
+                            (0, 0) => x,
+                            (0, 1) => y * *w + x,
+                            (1, 0) => y * *w + x,
+                            (1, 1) | (2, 0) => (z * *h + y) * *w + x,
+                            _ => unreachable!(),
+                        } as usize;
+                        texels[idx]
+                    } else if (dim, arrayed) == (1, 0)
+                        && let Some((w, h, words)) = images.storage_2d.get(&image)
+                    {
+                        let (x, y) = (coords[0], coords[1]);
+                        assert!(x < *w && y < *h, "storage read ({x}, {y}) outside {w}x{h}");
+                        [words[(y * *w + x) as usize], 0, 0, 1]
+                    } else {
+                        panic!("missing storage image ({dim}, {arrayed}, {image}) for OpImageRead");
+                    };
+                    images
+                        .storage_reads
+                        .push((lane, binding, image, dim, arrayed, format, coords));
+                    Val::Comp(texel.iter().map(|&b| Val::Int(u64::from(b), 32)).collect())
+                }
+                104 => {
+                    let Val::ImageElem(binding, image, dim, arrayed, format) =
+                        self.get_lane(locals, a[2], lane)
+                    else {
+                        panic!("OpImageQuerySize operand");
+                    };
+                    assert_eq!(binding, 2, "OpImageQuerySize must target binding 2");
+                    let images = self.images.as_mut().expect("images");
+                    let dims: Vec<u32> = if let Some((w, h, d, _)) =
+                        images.storage_images.get(&(dim, arrayed, image))
+                    {
+                        match (dim, arrayed) {
+                            (0, 0) => vec![*w],
+                            (0, 1) => vec![*w, *d],
+                            (1, 0) => vec![*w, *h],
+                            (1, 1) | (2, 0) => vec![*w, *h, *d],
+                            other => panic!("OpImageQuerySize dim/arrayed {other:?}"),
+                        }
+                    } else if (dim, arrayed) == (1, 0)
+                        && let Some((w, h, _)) = images.storage_2d.get(&image)
+                    {
+                        vec![*w, *h]
+                    } else {
+                        panic!(
+                            "missing storage image ({dim}, {arrayed}, {image}) for OpImageQuerySize"
+                        );
+                    };
+                    images
+                        .storage_queries
+                        .push((lane, binding, image, dim, arrayed, format));
+                    match self.types[&ty] {
+                        Type::Int(_) => Val::Int(u64::from(dims[0]), 32),
+                        Type::Vector(_, n) => Val::Comp(
+                            dims.into_iter()
+                                .take(n as usize)
+                                .map(|d| Val::Int(u64::from(d), 32))
+                                .collect(),
+                        ),
+                        _ => panic!("OpImageQuerySize type"),
+                    }
+                }
                 103 => {
-                    let Val::ImageElem(0, image, dim, arrayed) = self.get(locals, a[2]) else {
+                    let Val::ImageElem(0, image, dim, arrayed, _) = self.get(locals, a[2]) else {
                         panic!("OpImageQuerySizeLod operand");
                     };
                     let mip = self.int(locals, a[3]).0 as usize;
@@ -3183,7 +3310,7 @@ fn eval_spirv_inner(
                     }
                 }
                 106 => {
-                    let Val::ImageElem(0, image, dim, arrayed) = self.get(locals, a[2]) else {
+                    let Val::ImageElem(0, image, dim, arrayed, _) = self.get(locals, a[2]) else {
                         panic!("OpImageQueryLevels operand");
                     };
                     let images = self.images.as_ref().expect("images");
@@ -3752,7 +3879,7 @@ fn eval_spirv_inner(
     let mut subgroup_lane_is_hardware = false;
     let mut helper_invocation_var = None;
     let mut bindings: HashMap<u32, u32> = HashMap::new();
-    let mut image_vars: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+    let mut image_vars: HashMap<u32, (u32, u32, u32, u32)> = HashMap::new();
     let mut io_decs: HashMap<u32, (u32, u32)> = HashMap::new();
     // Input variables `(var, decoration key, pointee type)` a per-lane
     // input entry can replace.
@@ -3798,7 +3925,7 @@ fn eval_spirv_inner(
             }
             30 => _ = types.insert(a[0], Type::Struct(a[1..].to_vec())),
             32 => _ = types.insert(a[0], Type::Pointer(a[2])),
-            25 => _ = types.insert(a[0], Type::Image(a[2], a[4])),
+            25 => _ = types.insert(a[0], Type::Image(a[2], a[4], a[7])),
             29 => _ = types.insert(a[0], Type::RuntimeArray(a[1])),
             24 | 26..=27 | 33 | 39 => _ = types.insert(a[0], Type::Other),
             41 => _ = globals.insert(a[1], Val::Bool(true)),
@@ -3834,16 +3961,16 @@ fn eval_spirv_inner(
                 };
                 if a[2] == 0 {
                     // UniformConstant: a descriptor array.
-                    let (dim, arrayed) = match types.get(&pointee) {
+                    let (dim, arrayed, format) = match types.get(&pointee) {
                         Some(Type::Array(elem, _) | Type::RuntimeArray(elem)) => {
                             match types.get(elem) {
-                                Some(&Type::Image(dim, arrayed)) => (dim, arrayed),
-                                _ => (0, 0),
+                                Some(&Type::Image(dim, arrayed, format)) => (dim, arrayed, format),
+                                _ => (0, 0, 0),
                             }
                         }
-                        _ => (0, 0),
+                        _ => (0, 0, 0),
                     };
-                    image_vars.insert(a[1], (bindings[&a[1]], dim, arrayed));
+                    image_vars.insert(a[1], (bindings[&a[1]], dim, arrayed, format));
                 }
                 if matches!(a[2], 2 | 12) {
                     storage_var_ids.insert(a[1]);

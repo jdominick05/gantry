@@ -104,6 +104,7 @@ const STORAGE_PRIVATE: u32 = 6;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
 
 const CAPABILITY_INT64_IMAGE_EXT: u32 = 5016;
+const CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAPABILITY_CLIP_DISTANCE: u32 = 32;
 const CAPABILITY_CULL_DISTANCE: u32 = 33;
 const CAPABILITY_MULTI_VIEWPORT: u32 = 57;
@@ -302,6 +303,8 @@ pub(crate) struct Module {
     pub(crate) uses_min_lod: bool,
     /// Whether the module declares `Capability Int64ImageEXT` (5016).
     pub(crate) uses_image_int64_atomics: bool,
+    /// Whether the module declares `Capability StorageImageReadWithoutFormat` (55).
+    pub(crate) uses_storage_image_read_without_format: bool,
     /// Whether the module declares `Capability ClipDistance` (32).
     pub(crate) uses_clip_distance: bool,
     /// Whether the module declares `Capability CullDistance` (33).
@@ -463,6 +466,9 @@ impl Module {
                         25 => module.uses_gather_extended = true,
                         42 => module.uses_min_lod = true,
                         CAPABILITY_INT64_IMAGE_EXT => module.uses_image_int64_atomics = true,
+                        CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT => {
+                            module.uses_storage_image_read_without_format = true;
+                        }
                         CAPABILITY_CLIP_DISTANCE => module.uses_clip_distance = true,
                         CAPABILITY_CULL_DISTANCE => module.uses_cull_distance = true,
                         CAPABILITY_MULTI_VIEWPORT => module.uses_multi_viewport = true,
@@ -1271,6 +1277,7 @@ impl Module {
         gather_extended: bool,
         min_lod: bool,
         image_int64_atomics: bool,
+        storage_image_read_without_format: bool,
     ) -> GpuResult<()> {
         if self.uses_cube_array && !cube_array {
             return Err(GpuError::Unsupported("cube array"));
@@ -1283,6 +1290,9 @@ impl Module {
         }
         if self.uses_image_int64_atomics && !image_int64_atomics {
             return Err(GpuError::Unsupported("image int64 atomics"));
+        }
+        if self.uses_storage_image_read_without_format && !storage_image_read_without_format {
+            return Err(GpuError::Unsupported("storage image read without format"));
         }
         Ok(())
     }
