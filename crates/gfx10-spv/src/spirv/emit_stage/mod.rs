@@ -42,8 +42,9 @@ use super::*;
 pub(super) use alu::{f64_unsupported_modifier, is_f64_op};
 pub(super) use analysis::valu_plain_no_mods;
 use analysis::{
-    PtrClass, analyze_root_ptrs, analyze_scratch, augment_all_active, check_static_sampler_reads,
-    is_root_ptr_arithmetic,
+    LanePtrState, PtrClass, VgprLanePtrs, analyze_root_ptrs, analyze_scratch, augment_all_active,
+    check_static_sampler_reads, is_ordinary_root_ptr_dst, is_root_ptr_arithmetic,
+    resolve_const_lane,
 };
 use graphics::{GraphicsPlan, emit_demote_helper};
 use header::{
@@ -441,6 +442,7 @@ pub(super) fn emit_stage_with_emit_options(
         sgprs: &setup.sgprs,
         push_members: &setup.push_members,
         root_ptrs: &setup.root_ptrs,
+        vgpr_lane_ptrs: &setup.vgpr_lane_ptrs,
         pc_rel: &setup.pc_rel,
         const_u32: &setup.const_u32,
         table_addr_parts: &decls.table_addr_parts,
@@ -689,6 +691,7 @@ pub(super) struct StageEmit<'a> {
     sgprs: &'a [(u8, Value, PushSource)],
     push_members: &'a [(u32, RootMember)],
     root_ptrs: &'a HashMap<Value, PtrClass>,
+    vgpr_lane_ptrs: &'a VgprLanePtrs,
     pc_rel: &'a crate::spirv::pc_rel::PcRelPlan,
     const_u32: &'a HashMap<Value, u32>,
     table_addr_parts: &'a BTreeMap<usize, (u32, u32)>,
@@ -1421,8 +1424,30 @@ impl StageEmit<'_> {
         Ok(())
     }
 
+    fn vgpr_lane_class(&self, value: Value) -> Option<PtrClass> {
+        self.vgpr_lane_ptrs
+            .get(&value)
+            .and_then(|lanes| lanes.values().next().map(|s| s.class()))
+    }
+
+    fn operand_ptr_class(&self, inst: &Inst, op: &Operand) -> Option<PtrClass> {
+        match *op {
+            Operand::Scalar { code, dwords } => (0..dwords).find_map(|i| {
+                code.checked_add(i)
+                    .and_then(|c| inst.read(Reg::S(c)))
+                    .and_then(|v| self.root_ptrs.get(&v).copied())
+            }),
+            Operand::Vector { reg, dwords } => (0..dwords).find_map(|i| {
+                reg.checked_add(i)
+                    .and_then(|r| inst.read(Reg::V(r)))
+                    .and_then(|v| self.vgpr_lane_class(v))
+            }),
+            _ => None,
+        }
+    }
+
     fn check_root_ptr_reads(&self, inst: &Inst) -> Result<(), ShaderError> {
-        if self.root_ptrs.is_empty() {
+        if self.root_ptrs.is_empty() && self.vgpr_lane_ptrs.is_empty() {
             return Ok(());
         }
         let name = inst.name();
@@ -1435,6 +1460,159 @@ impl StageEmit<'_> {
                 | "s_load_dwordx8"
                 | "s_load_dwordx16"
         ) {
+            if let Some(class) = inst
+                .reads
+                .iter()
+                .find_map(|(_, value)| self.vgpr_lane_class(*value))
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: class.read_as_data(),
+                });
+            }
+            return Ok(());
+        }
+        if name == "v_writelane_b32" {
+            let sources = operands(inst);
+            if sources.len() < 2 {
+                return Ok(());
+            }
+            let const_lane =
+                resolve_const_lane(inst, &sources[1], self.const_u32, self.program.wave64);
+            // Never allow a root pointer or pointer-bearing VGPR as lane index.
+            if let Some(class) = self.operand_ptr_class(inst, &sources[1]) {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: class.read_as_data(),
+                });
+            }
+            // Root pointer as sources[0] is allowed only for a 1-SGPR root
+            // pointer written into a known constant lane.
+            if let Some(class) = self.operand_ptr_class(inst, &sources[0]) {
+                let scalar_root = matches!(sources[0], Operand::Scalar { dwords: 1, .. });
+                if !scalar_root || const_lane.is_none() {
+                    return Err(ShaderError::Unsupported {
+                        offset: inst.machine.offset,
+                        what: class.read_as_data(),
+                    });
+                }
+            }
+            let dst_vgpr = inst.writes.iter().find_map(|&(reg, _)| match reg {
+                Reg::V(v) => Some(v),
+                _ => None,
+            });
+            // Disallow dynamic-lane writes onto a VGPR with live pointer/mixed lanes.
+            if const_lane.is_none()
+                && let Some(v) = dst_vgpr
+                && let Some(old_val) = inst.read(Reg::V(v))
+                && let Some(class) = self.vgpr_lane_class(old_val)
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: class.read_as_data(),
+                });
+            }
+            let src0_reg = match sources[0] {
+                Operand::Scalar { code, dwords: 1 } => Some(Reg::S(code)),
+                _ => None,
+            };
+            let old_reg = dst_vgpr.map(Reg::V);
+            for &(reg, val) in &inst.reads {
+                if let Some(class) = self.root_ptrs.get(&val) {
+                    if Some(reg) == src0_reg && const_lane.is_some() {
+                        continue;
+                    }
+                    return Err(ShaderError::Unsupported {
+                        offset: inst.machine.offset,
+                        what: class.read_as_data(),
+                    });
+                }
+                if let Some(class) = self.vgpr_lane_class(val) {
+                    if Some(reg) == old_reg && const_lane.is_some() {
+                        continue;
+                    }
+                    return Err(ShaderError::Unsupported {
+                        offset: inst.machine.offset,
+                        what: class.read_as_data(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+        if name == "v_readlane_b32" {
+            let sources = operands(inst);
+            if sources.len() < 2 {
+                return Ok(());
+            }
+            let const_lane =
+                resolve_const_lane(inst, &sources[1], self.const_u32, self.program.wave64);
+            // Never allow a root pointer or pointer-bearing VGPR as lane index.
+            if let Some(class) = self.operand_ptr_class(inst, &sources[1]) {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: class.read_as_data(),
+                });
+            }
+            let src0_vgpr_lanes = match sources[0] {
+                Operand::Vector { reg, dwords: 1 } => inst
+                    .read(Reg::V(reg))
+                    .and_then(|v| self.vgpr_lane_ptrs.get(&v)),
+                _ => None,
+            };
+            if let Some(lanes) = src0_vgpr_lanes {
+                let Some(k) = const_lane else {
+                    let class = lanes.values().next().expect("non-empty lane map").class();
+                    return Err(ShaderError::Unsupported {
+                        offset: inst.machine.offset,
+                        what: class.read_as_data(),
+                    });
+                };
+                if let Some(&lane_state) = lanes.get(&k) {
+                    match lane_state {
+                        LanePtrState::Mixed(class) => {
+                            return Err(ShaderError::Unsupported {
+                                offset: inst.machine.offset,
+                                what: class.read_as_data(),
+                            });
+                        }
+                        LanePtrState::Ptr(class) => {
+                            let has_dst = inst.writes.iter().any(|&(reg, _)| reg != Reg::Scc);
+                            if !has_dst
+                                || inst.writes.iter().any(|&(reg, dst_val)| {
+                                    reg != Reg::Scc
+                                        && !is_ordinary_root_ptr_dst(reg, dst_val, self.types)
+                                })
+                            {
+                                return Err(ShaderError::Unsupported {
+                                    offset: inst.machine.offset,
+                                    what: class.read_as_data(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let src0_reg = match sources[0] {
+                Operand::Vector { reg, dwords: 1 } => Some(Reg::V(reg)),
+                _ => None,
+            };
+            for &(reg, val) in &inst.reads {
+                if let Some(class) = self.root_ptrs.get(&val) {
+                    return Err(ShaderError::Unsupported {
+                        offset: inst.machine.offset,
+                        what: class.read_as_data(),
+                    });
+                }
+                if let Some(class) = self.vgpr_lane_class(val) {
+                    if Some(reg) == src0_reg {
+                        continue;
+                    }
+                    return Err(ShaderError::Unsupported {
+                        offset: inst.machine.offset,
+                        what: class.read_as_data(),
+                    });
+                }
+            }
             return Ok(());
         }
         if let Some(class) = inst
@@ -1449,6 +1627,16 @@ impl StageEmit<'_> {
                 } else {
                     class.read_as_data()
                 },
+            });
+        }
+        if let Some(class) = inst
+            .reads
+            .iter()
+            .find_map(|(_, value)| self.vgpr_lane_class(*value))
+        {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: class.read_as_data(),
             });
         }
         Ok(())

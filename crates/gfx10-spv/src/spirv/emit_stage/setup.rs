@@ -48,6 +48,7 @@ pub(super) struct PreparedStage {
     pub(super) static_sampler_sites: BTreeMap<(usize, usize), (usize, u32)>,
     pub(super) push_members: Vec<(u32, RootMember)>,
     pub(super) root_ptrs: HashMap<Value, PtrClass>,
+    pub(super) vgpr_lane_ptrs: analysis::VgprLanePtrs,
     pub(super) pc_rel: crate::spirv::pc_rel::PcRelPlan,
     pub(super) const_u32: HashMap<Value, u32>,
     pub(super) uses_runtime_add_tid: bool,
@@ -762,10 +763,11 @@ pub(super) fn prepare_stage(
             _ => None,
         })
         .collect();
-    let (root_ptrs, const_u32) = analyze_root_ptrs(
+    let (root_ptrs, vgpr_lane_ptrs, const_u32) = analyze_root_ptrs(
         program,
         &sgprs,
         &uninit_entry_sgprs,
+        &types,
         plan.entry_preheader,
         uses_exec,
     );
@@ -1428,6 +1430,7 @@ pub(super) fn prepare_stage(
         static_sampler_sites,
         push_members,
         root_ptrs,
+        vgpr_lane_ptrs,
         pc_rel,
         const_u32,
         uses_runtime_add_tid,

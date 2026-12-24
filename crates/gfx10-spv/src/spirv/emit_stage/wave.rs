@@ -3321,6 +3321,16 @@ impl StageEmit<'_> {
                 what: "v_readlane lane",
             });
         }
+        let mut root_ptr_dst = false;
+        for &(reg, value) in &inst.writes {
+            if reg != Reg::Scc && self.root_ptrs.contains_key(&value) {
+                defined.insert(value);
+                root_ptr_dst = true;
+            }
+        }
+        if root_ptr_dst {
+            return Ok(());
+        }
         let value = self.operand(writer, defined, sources[0], Ty::U32, inst)?;
         let lane = self.operand(writer, defined, sources[1], Ty::U32, inst)?;
         // The ISA indexes the wave's lanes; a wave32 value has 32.
@@ -3373,9 +3383,34 @@ impl StageEmit<'_> {
                 what: "v_writelane lane",
             });
         }
-        let val = self.operand(writer, defined, sources[0], Ty::U32, inst)?;
+        let root_ptr_src = match sources[0] {
+            Operand::Scalar { code, dwords: 1 } => inst
+                .read(Reg::S(code))
+                .filter(|src_val| self.root_ptrs.contains_key(src_val)),
+            _ => None,
+        };
+        let val = if let Some(src_val) = root_ptr_src {
+            if !defined.contains(&src_val) {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "move source is not defined",
+                });
+            }
+            self.zero
+        } else {
+            self.operand(writer, defined, sources[0], Ty::U32, inst)?
+        };
         let lane_src = self.operand(writer, defined, sources[1], Ty::U32, inst)?;
-        let old = self.old_dst(writer, defined, inst, dst_vgpr)?;
+        let old = if root_ptr_src.is_some() {
+            match inst.read(Reg::V(dst_vgpr)) {
+                Some(ov) if defined.contains(&ov) => {
+                    self.coerce(writer, self.slot(ov, offset)?, self.ty(ov), Ty::U32)
+                }
+                _ => self.zero,
+            }
+        } else {
+            self.old_dst(writer, defined, inst, dst_vgpr)?
+        };
         let lane = self.subgroup_lane_id(writer, offset)?;
         let mask = self.constant(Ty::U32, if self.program.wave64 { 63 } else { 31 }, offset)?;
         let target_lane = writer.id();
@@ -4542,6 +4577,7 @@ impl StageEmit<'_> {
                     || in_ty == Ty::Bool
                     || self.mask_high.contains(&v)
                     || self.root_ptrs.contains_key(&v)
+                    || self.vgpr_lane_ptrs.contains_key(&v)
                 {
                     return Err(ShaderError::Unsupported {
                         offset,
@@ -4605,6 +4641,7 @@ impl StageEmit<'_> {
             if dst_ty == Ty::Bool
                 || self.mask_high.contains(&v_out)
                 || self.root_ptrs.contains_key(&v_out)
+                || self.vgpr_lane_ptrs.contains_key(&v_out)
             {
                 return Err(ShaderError::Unsupported {
                     offset,
@@ -4622,6 +4659,7 @@ impl StageEmit<'_> {
             if dst_ty == Ty::Bool
                 || self.mask_high.contains(&v_dead)
                 || self.root_ptrs.contains_key(&v_dead)
+                || self.vgpr_lane_ptrs.contains_key(&v_dead)
             {
                 return Err(ShaderError::Unsupported {
                     offset,

@@ -1234,3 +1234,289 @@ fn heap_high_half_canonical_address_reads_and_bounds() {
         .iter()
         .all(|addr| *addr >= HIGH_HEAP && *addr < HIGH_HEAP + 64));
 }
+
+#[test]
+fn heap_ptr32_and_lohi_spill_via_writelane_wave32_and_wave64() {
+    use super::root::{s_mov_lit, v_readlane, v_writelane};
+    const DATA: u32 = 0x55AA_1234;
+    const SIZE: u32 = 64;
+
+    // 1. Ptr32 form spilled to lane K alongside ordinary data in lane L != K.
+    for (wave64, ptr_lane, reload_lane, data_lane) in [
+        (false, 4u32, 36u32, 9u32),
+        (true, 40u32, 104u32, 8u32),
+    ] {
+        let width = if wave64 { 64 } else { 32 };
+        let mut words = Vec::new();
+        words.extend(s_mov_lit(12, ptr_lane));
+        words.extend(s_mov_lit(13, reload_lane));
+        words.extend(s_mov_lit(14, data_lane));
+        words.extend(v_writelane(5, 8, 12)); // spill HeapPtr (s8)
+        words.extend(v_writelane(5, 16, 14)); // spill root constant (s16)
+        words.extend(v_readlane(10, 5, 13)); // reload HeapPtr via wrapped lane
+        words.push(s_mov_const(11, 128)); // high dword 0
+        words.extend(smem(2, 32, 10, NULL, 16)); // s_load_dwordx4 from offset 16
+        words.extend(v_readlane(15, 5, 14)); // reload sibling data lane
+        words.push(v_mov_const(0, 128));
+        for j in 0..4u32 {
+            words.push(v_mov_sgpr(1, 32 + j));
+            words.extend(global_store(0, 1, 20, 4 * j));
+        }
+        words.push(v_mov_sgpr(1, 15));
+        words.extend(global_store(0, 1, 20, 16));
+        words.push(0xBF81_0000);
+
+        let prog = build(&words, wave64);
+        let module = emit_compute_root(
+            &prog,
+            &no_io(),
+            &heap_root(),
+            &heap_bindings(Form::Ptr32),
+            [width, 1, 1],
+            0,
+        )
+        .unwrap_or_else(|e| panic!("heap Ptr32 wave64={wave64}: {e:?}"));
+        assert_eq!(module.required_subgroup_size, Some(width));
+        let mut mem: std::collections::BTreeMap<u64, u32> =
+            heap_memory().into_iter().collect();
+        let push = [
+            HEAP_BASE as u32,
+            (HEAP_BASE >> 32) as u32,
+            SIZE,
+            0,
+            DATA,
+            OUT as u32,
+            (OUT >> 32) as u32,
+        ];
+        eval_spirv_wave(&module.words, &push, width as usize, &mut mem);
+        let want = reference(16, None, 4, u64::from(SIZE));
+        let got: Vec<u32> = (0..4u64).map(|j| mem[&(OUT + 4 * j)]).collect();
+        assert_eq!(got, want, "heap Ptr32 wave64={wave64} load");
+        assert_eq!(mem[&(OUT + 16)], DATA, "heap Ptr32 wave64={wave64} sibling");
+    }
+
+    // 2. LoHi form: HeapPtr (s8) and HeapHi (s9) spilled to distinct lanes of v5
+    //    alongside ordinary data in a third lane, then reloaded and dereferenced.
+    //    Use const SGPRs (s12/s13/s14) so `ir::unspill` leaves real lane ops in IR.
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        let (lo_lane, hi_lane, data_lane) = if wave64 { (33, 34, 1) } else { (1, 2, 5) };
+        let mut words = Vec::new();
+        words.extend(s_mov_lit(12, lo_lane));
+        words.extend(s_mov_lit(13, hi_lane));
+        words.extend(s_mov_lit(14, data_lane));
+        words.extend(v_writelane(5, 8, 12));
+        words.extend(v_writelane(5, 9, 13));
+        words.extend(v_writelane(5, 16, 14));
+        words.extend(v_readlane(10, 5, 12));
+        words.extend(v_readlane(11, 5, 13));
+        words.extend(smem(2, 32, 10, NULL, 16));
+        words.extend(v_readlane(15, 5, 14));
+        words.push(v_mov_const(0, 128));
+        for j in 0..4u32 {
+            words.push(v_mov_sgpr(1, 32 + j));
+            words.extend(global_store(0, 1, 20, 4 * j));
+        }
+        words.push(v_mov_sgpr(1, 15));
+        words.extend(global_store(0, 1, 20, 16));
+        words.push(0xBF81_0000);
+
+        let prog = build(&words, wave64);
+        let module = emit_compute_root(
+            &prog,
+            &no_io(),
+            &heap_root(),
+            &heap_bindings(Form::LoHi),
+            [width, 1, 1],
+            0,
+        )
+        .unwrap_or_else(|e| panic!("heap LoHi wave64={wave64}: {e:?}"));
+        assert_eq!(module.required_subgroup_size, Some(width));
+        let mut mem: std::collections::BTreeMap<u64, u32> =
+            heap_memory().into_iter().collect();
+        let push = [
+            HEAP_BASE as u32,
+            (HEAP_BASE >> 32) as u32,
+            SIZE,
+            0,
+            DATA,
+            OUT as u32,
+            (OUT >> 32) as u32,
+        ];
+        eval_spirv_wave(&module.words, &push, width as usize, &mut mem);
+        let want = reference(16, None, 4, u64::from(SIZE));
+        let got: Vec<u32> = (0..4u64).map(|j| mem[&(OUT + 4 * j)]).collect();
+        assert_eq!(got, want, "heap LoHi wave64={wave64} load");
+        assert_eq!(mem[&(OUT + 16)], DATA, "heap LoHi wave64={wave64} sibling");
+    }
+}
+
+#[test]
+fn heap_ptr_writelane_readlane_refusals() {
+    use super::root::{s_mov_lit, v_readlane, v_writelane};
+    let root = heap_root();
+    let ptr32 = heap_bindings(Form::Ptr32);
+    let lohi = heap_bindings(Form::LoHi);
+    let l2 = s_mov_lit(12, 2);
+    let l3 = s_mov_lit(13, 3);
+    let spill_heap = v_writelane(5, 8, 12);
+    let spill_hi = v_writelane(5, 9, 13);
+
+    let cases: Vec<(&str, Vec<u32>, &[(u8, SgprBinding)])> = vec![
+        (
+            "HeapPtr writelane with dynamic lane",
+            vec![v_writelane(5, 8, 16)[0], v_writelane(5, 8, 16)[1], 0xBF81_0000],
+            &ptr32,
+        ),
+        (
+            "HeapHi writelane with dynamic lane",
+            vec![v_writelane(5, 9, 16)[0], v_writelane(5, 9, 16)[1], 0xBF81_0000],
+            &lohi,
+        ),
+        (
+            "HeapPtr as lane index",
+            vec![v_writelane(5, 16, 8)[0], v_writelane(5, 16, 8)[1], 0xBF81_0000],
+            &ptr32,
+        ),
+        (
+            "HeapHi as lane index",
+            vec![v_writelane(5, 16, 9)[0], v_writelane(5, 16, 9)[1], 0xBF81_0000],
+            &lohi,
+        ),
+        (
+            "readlane dynamic lane on HeapPtr VGPR",
+            vec![
+                l2[0],
+                l2[1],
+                spill_heap[0],
+                spill_heap[1],
+                v_readlane(10, 5, 16)[0],
+                v_readlane(10, 5, 16)[1],
+                0xBF81_0000,
+            ],
+            &ptr32,
+        ),
+        (
+            "readlane HeapPtr into VCC",
+            vec![
+                l2[0],
+                l2[1],
+                spill_heap[0],
+                spill_heap[1],
+                v_readlane(crate::ir::VCC as u32, 5, 12)[0],
+                v_readlane(crate::ir::VCC as u32, 5, 12)[1],
+                0xBF81_0000,
+            ],
+            &ptr32,
+        ),
+        (
+            "readlane HeapHi into EXEC",
+            vec![
+                l3[0],
+                l3[1],
+                spill_hi[0],
+                spill_hi[1],
+                v_readlane(crate::ir::EXEC as u32, 5, 13)[0],
+                v_readlane(crate::ir::EXEC as u32, 5, 13)[1],
+                0xBF81_0000,
+            ],
+            &lohi,
+        ),
+        (
+            "readlane HeapPtr into M0",
+            vec![
+                l2[0],
+                l2[1],
+                spill_heap[0],
+                spill_heap[1],
+                v_readlane(crate::ir::M0 as u32, 5, 12)[0],
+                v_readlane(crate::ir::M0 as u32, 5, 12)[1],
+                0xBF81_0000,
+            ],
+            &ptr32,
+        ),
+        (
+            "VALU reading HeapPtr-bearing VGPR",
+            vec![
+                l2[0],
+                l2[1],
+                spill_heap[0],
+                spill_heap[1],
+                0x4A0C_0A10, // v_add_nc_u32 v6, s16, v5
+                0xBF81_0000,
+            ],
+            &ptr32,
+        ),
+        (
+            "v_readfirstlane reading HeapHi-bearing VGPR",
+            vec![
+                l3[0],
+                l3[1],
+                spill_hi[0],
+                spill_hi[1],
+                0x7E14_0505, // v_readfirstlane_b32 s10, v5
+                0xBF81_0000,
+            ],
+            &lohi,
+        ),
+        (
+            "global_store reading HeapPtr-bearing VGPR",
+            vec![
+                l2[0],
+                l2[1],
+                spill_heap[0],
+                spill_heap[1],
+                v_mov_const(0, 128),
+                global_store(0, 5, 20, 0)[0],
+                global_store(0, 5, 20, 0)[1],
+                0xBF81_0000,
+            ],
+            &ptr32,
+        ),
+        (
+            "mixed HeapPtr/data branch VGPR phi read by readlane",
+            vec![
+                l2[0],
+                l2[1],
+                0xBF00_8010, // s_cmp_eq_u32 s16, 0
+                0xBF84_0003, // s_cbranch_scc0 +3
+                spill_heap[0],
+                spill_heap[1],
+                0xBF82_0002, // s_branch +2
+                v_writelane(5, 16, 12)[0],
+                v_writelane(5, 16, 12)[1],
+                v_readlane(10, 5, 12)[0],
+                v_readlane(10, 5, 12)[1],
+                0xBF81_0000,
+            ],
+            &ptr32,
+        ),
+    ];
+
+    for (label, words, bindings) in cases {
+        assert_eq!(
+            root_refusal(&build(&words, false), &no_io(), &root, bindings),
+            "heap pointer read as data",
+            "{label}"
+        );
+    }
+
+    // Overwriting lane 2 with ordinary data clears HeapPtr provenance so VALU succeeds.
+    let overwrite_words = [
+        l2[0],
+        l2[1],
+        spill_heap[0],
+        spill_heap[1],
+        v_writelane(5, 16, 12)[0],
+        v_writelane(5, 16, 12)[1],
+        0x4A0C_0A10, // v_add_nc_u32 v6, s16, v5
+        v_mov_const(0, 128),
+        global_store(0, 6, 20, 0)[0],
+        global_store(0, 6, 20, 0)[1],
+        0xBF81_0000,
+    ];
+    let prog = build(&overwrite_words, false);
+    let m = emit_compute_root(&prog, &no_io(), &root, &ptr32, [32, 1, 1], 0)
+        .expect("overwrite clears HeapPtr provenance");
+    assert_eq!(m.required_subgroup_size, Some(32));
+}
