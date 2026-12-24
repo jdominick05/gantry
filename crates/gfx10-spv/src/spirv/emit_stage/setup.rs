@@ -962,13 +962,14 @@ pub(super) fn prepare_stage(
         &hi_all_active,
     )?;
     pc_rel.collect_literals(program, &mut u32_bits, &mut u64_bits);
-    if !pc_rel.dead_pc_old_dst().is_empty() {
+    if !pc_rel.dead_pc_old_dst().is_empty() || !pc_rel.disjoint_mixed_phis().is_empty() {
         live = live_values_with_dead_old_dst(
             program,
             uses_exec,
             keeps_old,
             &raw_static_sites,
             pc_rel.dead_pc_old_dst(),
+            pc_rel.disjoint_mixed_phis(),
         );
     }
     let base_fragment_classes = (stage == Stage::Fragment)

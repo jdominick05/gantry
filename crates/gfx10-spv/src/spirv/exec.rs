@@ -1612,7 +1612,8 @@ pub(super) fn live_values(
         uses_exec,
         keeps_old,
         static_sampler_sites,
-        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
@@ -1621,7 +1622,8 @@ pub(super) fn live_values_with_dead_old_dst(
     uses_exec: bool,
     keeps_old: bool,
     static_sampler_sites: &HashSet<(usize, usize)>,
-    dead_old_dst: &HashSet<(usize, usize, u8)>,
+    dead_old_dst: &HashMap<(usize, usize, u8), Option<Value>>,
+    disjoint_mixed_phis: &HashMap<Value, HashMap<Value, Value>>,
 ) -> HashSet<Value> {
     let mut live = HashSet::new();
     let operand_uses_sgpr = |operand: &Operand, sgpr: u8| {
@@ -1688,14 +1690,29 @@ pub(super) fn live_values_with_dead_old_dst(
                                     && !addr.iter().any(|op| operand_uses_sgpr(op, code))
                             }) => {}
                     Reg::V(reg)
-                        if (!keeps_old || dead_old_dst.contains(&(bi, ii, reg)))
+                        if (!keeps_old || dead_old_dst.contains_key(&(bi, ii, reg)))
                             && !uses_destination(program, inst, reg)
                             && inst
                                 .writes
                                 .iter()
-                                .any(|(w, _)| matches!(w, Reg::V(written) if *written == reg)) => {}
+                                .any(|(w, _)| matches!(w, Reg::V(written) if *written == reg)) =>
+                    {
+                        if keeps_old && let Some(Some(repl)) = dead_old_dst.get(&(bi, ii, reg)) {
+                            live.insert(*repl);
+                        }
+                    }
                     _ => {
                         live.insert(*value);
+                        if keeps_old
+                            && let Reg::V(reg) = *reg
+                            && let Some(Some(repl)) = dead_old_dst.get(&(bi, ii, reg))
+                            && inst
+                                .writes
+                                .iter()
+                                .any(|(w, _)| matches!(w, Reg::V(written) if *written == reg))
+                        {
+                            live.insert(*repl);
+                        }
                     }
                 }
             }
@@ -1707,8 +1724,10 @@ pub(super) fn live_values_with_dead_old_dst(
         for block in &program.blocks {
             for phi in &block.phis {
                 if live.contains(&phi.value) {
+                    let repls = disjoint_mixed_phis.get(&phi.value);
                     for &arg in &phi.args {
-                        changed |= live.insert(arg);
+                        let effective = repls.and_then(|m| m.get(&arg).copied()).unwrap_or(arg);
+                        changed |= live.insert(effective);
                     }
                 }
             }

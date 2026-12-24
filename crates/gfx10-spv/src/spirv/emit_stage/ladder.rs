@@ -38,7 +38,7 @@ impl StageEmit<'_> {
                 what: class.read_as_data(),
             });
         }
-        if self.pc_rel.is_mixed_phi(phi.value) {
+        if self.pc_rel.is_mixed_phi(phi.value) && !self.pc_rel.is_disjoint_mixed_phi(phi.value) {
             return Err(ShaderError::Unsupported {
                 offset: block.offset,
                 what: "pc pointer read as data",
@@ -48,7 +48,8 @@ impl StageEmit<'_> {
             return Err(ShaderError::Malformed("phi without matching predecessors"));
         }
         for (pos, &arg) in phi.args.iter().enumerate() {
-            if arg != phi.value && !self.phi_mask_arm_allowed(phi, block, pos, arg) {
+            let eff_arg = self.pc_rel.mixed_phi_arg(phi.value, arg);
+            if eff_arg != phi.value && !self.phi_mask_arm_allowed(phi, block, pos, eff_arg) {
                 return Err(ShaderError::Unsupported {
                     offset: block.offset,
                     what: "phi mask",

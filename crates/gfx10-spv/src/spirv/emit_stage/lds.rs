@@ -79,14 +79,14 @@ impl StageEmit<'_> {
             self.put(writer, slot, target, Ty::U32, ty);
         }
         // On the unconditional path the helper or `put` has already
-        // defined the destination; `finish_vector` only masks the write
+        // defined the destination; `finish_vector_pc_safe` only masks the write
         // when EXEC is modelled.
         let loaded = if self.uses_exec {
             self.coerce(writer, target, Ty::U32, ty)
         } else {
             target
         };
-        self.finish_vector(writer, defined, inst, value, loaded, ty)
+        self.finish_vector_pc_safe(writer, defined, inst, value, loaded, ty)
     }
 
     /// Perform one guarded LDS dword (or multi-dword `b64`/`b96`/`b128`) load

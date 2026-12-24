@@ -1488,9 +1488,20 @@ impl StageEmit<'_> {
         };
         let dst = self.slot(value, offset)?;
         let old_id = if let Reg::V(r) = reg
-            && self.pc_rel.is_dead_pc_old_dst(self.current_site.get(), r)
+            && let Some(repl_opt) = self.pc_rel.dead_pc_old_dst_repl(self.current_site.get(), r)
         {
-            self.coerce(writer, self.zero, Ty::U32, ty)
+            match repl_opt {
+                Some(repl) => {
+                    if !defined.contains(&repl) {
+                        return Err(ShaderError::Unsupported {
+                            offset,
+                            what: "old value is not defined",
+                        });
+                    }
+                    self.coerce(writer, self.slot(repl, offset)?, self.ty(repl), ty)
+                }
+                None => self.coerce(writer, self.zero, Ty::U32, ty),
+            }
         } else {
             let old = inst.read(reg).ok_or(ShaderError::Unsupported {
                 offset,

@@ -420,7 +420,7 @@ impl StageEmit<'_> {
     }
 
     /// Pack/insert `d16` 16-bit half values (`halves[0..op.comps]`) into
-    /// destination VGPRs and finish each write through `finish_vector`.
+    /// destination VGPRs and finish each write through `finish_vector_pc_safe`.
     #[allow(clippy::too_many_arguments)]
     fn write_d16_load_outputs(
         &self,
@@ -460,7 +460,7 @@ impl StageEmit<'_> {
                 let dst = self.slot(value, at)?;
                 writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, word]);
             }
-            self.finish_vector(writer, defined, inst, value, word, Ty::U32)?;
+            self.finish_vector_pc_safe(writer, defined, inst, value, word, Ty::U32)?;
         }
         Ok(())
     }
@@ -553,7 +553,7 @@ impl StageEmit<'_> {
                         let dst = self.slot(value, at)?;
                         writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, bits_id]);
                     }
-                    self.finish_vector(writer, defined, inst, value, bits_id, Ty::U32)?;
+                    self.finish_vector_pc_safe(writer, defined, inst, value, bits_id, Ty::U32)?;
                 }
                 return Ok(());
             }
@@ -1298,7 +1298,7 @@ impl StageEmit<'_> {
                         let dst = self.slot(value, offset)?;
                         writer.op(OP_COPY_OBJECT, &[u, dst, bits_id]);
                     }
-                    self.finish_vector(writer, defined, inst, value, bits_id, Ty::U32)?;
+                    self.finish_vector_pc_safe(writer, defined, inst, value, bits_id, Ty::U32)?;
                 }
                 return Ok(());
             }
