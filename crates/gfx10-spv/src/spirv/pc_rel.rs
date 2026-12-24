@@ -15,7 +15,9 @@
 
 use super::alu_spec::{Ty, alu_spec};
 use super::emit_stage::{is_permlane, valu_plain_no_mods};
-use super::exec::{dpp_of, reads_old_destination_reg};
+use super::exec::{
+    SaveExecOp, UnlaunchedMaskState, dpp_of, reads_old_destination_reg, saveexec_op,
+};
 use super::memory_helpers::{
     GlobalOp, LdsAccess, LdsKind, MubufOp, ScratchOp, is_ds_wave_shuffle, lds_access, parse_global,
     parse_scratch,
@@ -501,12 +503,65 @@ fn exec_dominates_with(
         }
 }
 
+fn is_scc_exec_mask_op(name: &str) -> bool {
+    saveexec_op(name).is_some()
+        || matches!(
+            name,
+            "s_and_b32"
+                | "s_and_b64"
+                | "s_or_b32"
+                | "s_or_b64"
+                | "s_xor_b32"
+                | "s_xor_b64"
+                | "s_andn2_b32"
+                | "s_andn2_b64"
+                | "s_orn2_b32"
+                | "s_orn2_b64"
+                | "s_nand_b32"
+                | "s_nand_b64"
+                | "s_nor_b32"
+                | "s_nor_b64"
+                | "s_xnor_b32"
+                | "s_xnor_b64"
+                | "s_not_b32"
+                | "s_not_b64"
+                | "s_wqm_b32"
+                | "s_wqm_b64"
+                | "s_andn1_wrexec_b32"
+                | "s_andn1_wrexec_b64"
+                | "s_andn2_wrexec_b32"
+                | "s_andn2_wrexec_b64"
+        )
+}
+
+fn written_exec_state(program: &Program, inst: &Inst) -> Option<ExecState> {
+    let exec_lo = Reg::S(crate::ir::EXEC);
+    let exec_hi = Reg::S(crate::ir::EXEC + 1);
+    let lo = inst
+        .writes
+        .iter()
+        .rev()
+        .find_map(|&(r, v)| (r == exec_lo).then_some(v))?;
+    let hi = if program.wave64 {
+        Some(
+            inst.writes
+                .iter()
+                .rev()
+                .find_map(|&(r, v)| (r == exec_hi).then_some(v))?,
+        )
+    } else {
+        None
+    };
+    Some(ExecState { lo, hi })
+}
+
 fn compute_nonempty_exec(
     program: &Program,
     uses_exec: bool,
     all_active: &HashSet<Value>,
     hi_all_active: &HashSet<Value>,
     exec_alias: &HashMap<Value, Value>,
+    unlaunched_masks: &UnlaunchedMaskState,
 ) -> Vec<HashSet<ExecState>> {
     let n = program.blocks.len();
     if !uses_exec || n == 0 {
@@ -536,46 +591,50 @@ fn compute_nonempty_exec(
         }
     }
 
-    let mut entry_set = HashSet::new();
-    if let Some(&(_, lo_in)) = program
-        .inputs
-        .iter()
-        .find(|&&(r, _)| r == Reg::S(crate::ir::EXEC))
-        && all_active.contains(&lo_in)
-    {
-        if program.wave64 {
-            if let Some(&(_, hi_in)) = program
-                .inputs
-                .iter()
-                .find(|&&(r, _)| r == Reg::S(crate::ir::EXEC + 1))
-                && hi_all_active.contains(&hi_in)
-            {
-                entry_set.insert(canon_exec_state(
-                    exec_alias,
-                    ExecState {
-                        lo: lo_in,
-                        hi: Some(hi_in),
-                    },
-                ));
-            }
-        } else {
-            entry_set.insert(canon_exec_state(
-                exec_alias,
-                ExecState {
-                    lo: lo_in,
-                    hi: None,
-                },
-            ));
-        }
-    }
-    let mut in_sets: Vec<Option<HashSet<ExecState>>> = vec![None; n];
-    let mut out_sets: Vec<HashSet<ExecState>> = vec![HashSet::new(); n];
-    let mut edge_sets: HashMap<(usize, usize), HashSet<ExecState>> = HashMap::new();
-    in_sets[0] = Some(entry_set.clone());
     let exec_lo = Reg::S(crate::ir::EXEC);
     let exec_hi = Reg::S(crate::ir::EXEC + 1);
+    let entry_exec = program
+        .inputs
+        .iter()
+        .find(|&&(r, _)| r == exec_lo)
+        .and_then(|&(_, lo)| {
+            let hi = if program.wave64 {
+                Some(
+                    program
+                        .inputs
+                        .iter()
+                        .find(|&&(r, _)| r == exec_hi)
+                        .map(|&(_, h)| h)?,
+                )
+            } else {
+                None
+            };
+            Some(ExecState { lo, hi })
+        });
+    let mut entry_set = HashSet::new();
+    if let Some(es) = entry_exec
+        && all_active.contains(&es.lo)
+        && es.hi.is_none_or(|h| hi_all_active.contains(&h))
+    {
+        entry_set.insert(canon_exec_state(exec_alias, es));
+    }
+    let mut in_sets: Vec<Option<HashSet<ExecState>>> = vec![None; n];
+    let mut in_exec: Vec<Option<Option<ExecState>>> = vec![None; n];
+    let mut out_sets: Vec<HashSet<ExecState>> = vec![HashSet::new(); n];
+    let mut edge_sets: HashMap<(usize, usize), HashSet<ExecState>> = HashMap::new();
+    let mut edge_exec: HashMap<(usize, usize), Option<ExecState>> = HashMap::new();
+    in_sets[0] = Some(entry_set.clone());
+    in_exec[0] = Some(entry_exec);
     let state_all_active = |lo: Value, hi: Option<Value>| {
         all_active.contains(&lo) && hi.is_none_or(|hv| hi_all_active.contains(&hv))
+    };
+    let is_zero_op = |op: &Operand| -> bool {
+        matches!(*op, Operand::Const(128) | Operand::Literal(0))
+            || matches!(*op, Operand::Scalar { code, .. } if code == NULL)
+    };
+    let is_all_ones_op = |op: &Operand| -> bool {
+        matches!(*op, Operand::Const(193))
+            || (!program.wave64 && matches!(*op, Operand::Literal(u32::MAX)))
     };
     let mut changed = true;
     while changed {
@@ -587,11 +646,27 @@ fn compute_nonempty_exec(
             let Some(mut out_set) = in_sets[bi].clone() else {
                 continue;
             };
+            let mut cur_exec = in_exec[bi].flatten();
             let phi_lo = block.phis.iter().find(|p| p.reg == exec_lo);
             let phi_hi = program
                 .wave64
                 .then(|| block.phis.iter().find(|p| p.reg == exec_hi))
                 .flatten();
+            if let Some(pl) = phi_lo {
+                cur_exec = Some(ExecState {
+                    lo: pl.value,
+                    hi: if program.wave64 {
+                        phi_hi.map(|p| p.value).or_else(|| cur_exec.and_then(|e| e.hi))
+                    } else {
+                        None
+                    },
+                });
+            } else if let Some(ph) = phi_hi {
+                cur_exec = cur_exec.map(|e| ExecState {
+                    lo: e.lo,
+                    hi: Some(ph.value),
+                });
+            }
             if let Some(pl) = phi_lo
                 && !pl.args.is_empty()
                 && pl.args.len() == block.preds.len()
@@ -643,6 +718,141 @@ fn compute_nonempty_exec(
                     out_set.insert(canon_exec_state(exec_alias, phi_state));
                 }
             }
+            // Same-block monotonic widening of EXEC.
+            for inst in &block.insts {
+                let new_lo = inst
+                    .writes
+                    .iter()
+                    .rev()
+                    .find_map(|&(r, v)| (r == exec_lo).then_some(v));
+                let new_hi = if program.wave64 {
+                    inst.writes
+                        .iter()
+                        .rev()
+                        .find_map(|&(r, v)| (r == exec_hi).then_some(v))
+                } else {
+                    None
+                };
+                if new_lo.is_none() && new_hi.is_none() {
+                    continue;
+                }
+                let old_exec = cur_exec.or_else(|| cur_exec_of_inst(program, inst));
+                let next_exec = match old_exec {
+                    Some(old) => new_lo.or(Some(old.lo)).and_then(|lo| {
+                        let hi = if program.wave64 {
+                            Some(new_hi.or(old.hi)?)
+                        } else {
+                            None
+                        };
+                        Some(ExecState { lo, hi })
+                    }),
+                    None => new_lo.and_then(|lo| {
+                        let hi = if program.wave64 { Some(new_hi?) } else { None };
+                        Some(ExecState { lo, hi })
+                    }),
+                };
+                let old_nz = old_exec.is_some_and(|old| {
+                    state_all_active(old.lo, old.hi)
+                        || out_set.contains(&canon_exec_state(exec_alias, old))
+                });
+                if let (Some(old), Some(ne)) = (old_exec, next_exec)
+                    && let Fields::Sop { src, .. } = &inst.fields
+                {
+                    let name = inst.name();
+                    let widen_nz = if let Some((op, is_b32)) = saveexec_op(name) {
+                        match op {
+                            SaveExecOp::Or => old_nz,
+                            SaveExecOp::OrN1 => {
+                                old_nz
+                                    || ((!program.wave64 || !is_b32)
+                                        && src.first().is_some_and(is_zero_op))
+                            }
+                            SaveExecOp::And => {
+                                old_nz
+                                    && (!program.wave64 || !is_b32)
+                                    && src.first().is_some_and(is_all_ones_op)
+                            }
+                            _ => false,
+                        }
+                    } else if matches!(name, "s_or_b32" | "s_or_b64") {
+                        let is_b32 = name.ends_with("_b32");
+                        let op_proves_nz = |op: &Operand| -> bool {
+                            if is_b32 {
+                                match *op {
+                                    Operand::Scalar { code, dwords: 1 } if code != NULL => {
+                                        let Some(v) = inst.read(Reg::S(code)) else {
+                                            return false;
+                                        };
+                                        if new_lo.is_some()
+                                            && new_hi.is_none()
+                                            && (v == old.lo
+                                                || canon_exec(exec_alias, v)
+                                                    == canon_exec(exec_alias, old.lo))
+                                        {
+                                            old_nz
+                                        } else if program.wave64
+                                            && new_hi.is_some()
+                                            && new_lo.is_none()
+                                            && old.hi.is_some_and(|oh| {
+                                                v == oh
+                                                    || canon_exec(exec_alias, v)
+                                                        == canon_exec(exec_alias, oh)
+                                            })
+                                        {
+                                            old_nz
+                                        } else if !program.wave64 && new_lo.is_some() {
+                                            all_active.contains(&v)
+                                                || out_set.contains(&canon_exec_state(
+                                                    exec_alias,
+                                                    ExecState { lo: v, hi: None },
+                                                ))
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                let (code, dwords) = match *op {
+                                    Operand::Scalar { code, dwords } if code != NULL => {
+                                        (code, dwords)
+                                    }
+                                    Operand::Const(252) => (crate::ir::EXEC, 2),
+                                    _ => return false,
+                                };
+                                if program.wave64 && dwords != 2 {
+                                    return false;
+                                }
+                                let Some(lo) = inst.read(Reg::S(code)) else {
+                                    return false;
+                                };
+                                let hi = if program.wave64 {
+                                    let Some(h) =
+                                        code.checked_add(1).and_then(|c| inst.read(Reg::S(c)))
+                                    else {
+                                        return false;
+                                    };
+                                    Some(h)
+                                } else {
+                                    None
+                                };
+                                let op_ce = canon_exec_state(exec_alias, ExecState { lo, hi });
+                                (old_nz && op_ce == canon_exec_state(exec_alias, old))
+                                    || state_all_active(lo, hi)
+                                    || out_set.contains(&op_ce)
+                            }
+                        };
+                        src.first().is_some_and(op_proves_nz)
+                            || src.get(1).is_some_and(op_proves_nz)
+                    } else {
+                        false
+                    };
+                    if widen_nz {
+                        out_set.insert(canon_exec_state(exec_alias, ne));
+                    }
+                }
+                cur_exec = next_exec;
+            }
             if out_sets[bi] != out_set {
                 out_sets[bi] = out_set.clone();
                 changed = true;
@@ -651,11 +861,13 @@ fn compute_nonempty_exec(
                 |pred: usize,
                  succ: usize,
                  edge_set: &HashSet<ExecState>,
+                 out_e: Option<ExecState>,
                  sets: &mut [Option<HashSet<ExecState>>],
-                 edge_sets: &mut HashMap<(usize, usize), HashSet<ExecState>>| {
+                 in_exec: &mut [Option<Option<ExecState>>],
+                 edge_sets: &mut HashMap<(usize, usize), HashSet<ExecState>>,
+                 edge_exec: &mut HashMap<(usize, usize), Option<ExecState>>| {
                     let mut did_change = false;
-                    let entry = edge_sets.entry((pred, succ));
-                    let edge_updated = match entry {
+                    let edge_updated = match edge_sets.entry((pred, succ)) {
                         std::collections::hash_map::Entry::Vacant(v) => {
                             v.insert(edge_set.clone());
                             true
@@ -663,6 +875,20 @@ fn compute_nonempty_exec(
                         std::collections::hash_map::Entry::Occupied(mut o) => {
                             if o.get() != edge_set {
                                 o.insert(edge_set.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    let exec_updated = match edge_exec.entry((pred, succ)) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(out_e);
+                            true
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            if *o.get() != out_e {
+                                o.insert(out_e);
                                 true
                             } else {
                                 false
@@ -687,11 +913,39 @@ fn compute_nonempty_exec(
                             sets[succ] = next_in;
                         }
                     }
+                    if exec_updated {
+                        let mut next_exec: Option<Option<ExecState>> =
+                            (succ == 0).then_some(entry_exec);
+                        for p in 0..n {
+                            if reachable[p]
+                                && let Some(&ee) = edge_exec.get(&(p, succ))
+                            {
+                                next_exec = match next_exec {
+                                    None => Some(ee),
+                                    Some(cur) if cur == ee => Some(cur),
+                                    Some(_) => Some(None),
+                                };
+                            }
+                        }
+                        if in_exec[succ] != next_exec {
+                            in_exec[succ] = next_exec;
+                            did_change = true;
+                        }
+                    }
                     did_change
                 };
             match block.exit {
                 crate::ir::Exit::Jump(succ) => {
-                    changed |= merge_edge(bi, succ, &out_set, &mut in_sets, &mut edge_sets);
+                    changed |= merge_edge(
+                        bi,
+                        succ,
+                        &out_set,
+                        cur_exec,
+                        &mut in_sets,
+                        &mut in_exec,
+                        &mut edge_sets,
+                        &mut edge_exec,
+                    );
                 }
                 crate::ir::Exit::Branch { taken, not_taken } => {
                     let last = block.insts.last();
@@ -705,18 +959,135 @@ fn compute_nonempty_exec(
                         let mut z_set = out_set;
                         z_set.remove(&ce);
                         if inst.name() == "s_cbranch_execz" {
-                            changed |= merge_edge(bi, taken, &z_set, &mut in_sets, &mut edge_sets);
-                            changed |=
-                                merge_edge(bi, not_taken, &nz_set, &mut in_sets, &mut edge_sets);
+                            changed |= merge_edge(
+                                bi,
+                                taken,
+                                &z_set,
+                                cur_exec,
+                                &mut in_sets,
+                                &mut in_exec,
+                                &mut edge_sets,
+                                &mut edge_exec,
+                            );
+                            changed |= merge_edge(
+                                bi,
+                                not_taken,
+                                &nz_set,
+                                cur_exec,
+                                &mut in_sets,
+                                &mut in_exec,
+                                &mut edge_sets,
+                                &mut edge_exec,
+                            );
                         } else {
-                            changed |= merge_edge(bi, taken, &nz_set, &mut in_sets, &mut edge_sets);
-                            changed |=
-                                merge_edge(bi, not_taken, &z_set, &mut in_sets, &mut edge_sets);
+                            changed |= merge_edge(
+                                bi,
+                                taken,
+                                &nz_set,
+                                cur_exec,
+                                &mut in_sets,
+                                &mut in_exec,
+                                &mut edge_sets,
+                                &mut edge_exec,
+                            );
+                            changed |= merge_edge(
+                                bi,
+                                not_taken,
+                                &z_set,
+                                cur_exec,
+                                &mut in_sets,
+                                &mut in_exec,
+                                &mut edge_sets,
+                                &mut edge_exec,
+                            );
+                        }
+                    } else if let Some(br) = last
+                        && matches!(br.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                        && let Some(scc_val) = br.read(Reg::Scc)
+                        && let Some((def_ii, def)) = block
+                            .insts
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, i)| i.write(Reg::Scc) == Some(scc_val))
+                        && matches!(&def.fields, Fields::Sop { .. })
+                        && is_scc_exec_mask_op(def.name())
+                        && !(program.wave64 && def.name().ends_with("_b32"))
+                        && unlaunched_masks.mask_write_unlaunched_zero(program, def, (bi, def_ii))
+                        && let Some(written_exec) = written_exec_state(program, def)
+                        && !block.insts[def_ii + 1..]
+                            .iter()
+                            .any(|i| i.writes.iter().any(|&(r, _)| is_exec_reg(r)))
+                    {
+                        let ce = canon_exec_state(exec_alias, written_exec);
+                        let mut nz_set = out_set.clone();
+                        nz_set.insert(ce);
+                        let mut z_set = out_set;
+                        z_set.remove(&ce);
+                        if br.name() == "s_cbranch_scc1" {
+                            changed |= merge_edge(
+                                bi,
+                                taken,
+                                &nz_set,
+                                cur_exec,
+                                &mut in_sets,
+                                &mut in_exec,
+                                &mut edge_sets,
+                                &mut edge_exec,
+                            );
+                            changed |= merge_edge(
+                                bi,
+                                not_taken,
+                                &z_set,
+                                cur_exec,
+                                &mut in_sets,
+                                &mut in_exec,
+                                &mut edge_sets,
+                                &mut edge_exec,
+                            );
+                        } else {
+                            changed |= merge_edge(
+                                bi,
+                                taken,
+                                &z_set,
+                                cur_exec,
+                                &mut in_sets,
+                                &mut in_exec,
+                                &mut edge_sets,
+                                &mut edge_exec,
+                            );
+                            changed |= merge_edge(
+                                bi,
+                                not_taken,
+                                &nz_set,
+                                cur_exec,
+                                &mut in_sets,
+                                &mut in_exec,
+                                &mut edge_sets,
+                                &mut edge_exec,
+                            );
                         }
                     } else {
-                        changed |= merge_edge(bi, taken, &out_set, &mut in_sets, &mut edge_sets);
-                        changed |=
-                            merge_edge(bi, not_taken, &out_set, &mut in_sets, &mut edge_sets);
+                        changed |= merge_edge(
+                            bi,
+                            taken,
+                            &out_set,
+                            cur_exec,
+                            &mut in_sets,
+                            &mut in_exec,
+                            &mut edge_sets,
+                            &mut edge_exec,
+                        );
+                        changed |= merge_edge(
+                            bi,
+                            not_taken,
+                            &out_set,
+                            cur_exec,
+                            &mut in_sets,
+                            &mut in_exec,
+                            &mut edge_sets,
+                            &mut edge_exec,
+                        );
                     }
                 }
                 crate::ir::Exit::End | crate::ir::Exit::Indirect => {}
@@ -724,6 +1095,32 @@ fn compute_nonempty_exec(
         }
     }
     out_sets
+}
+
+#[cfg(test)]
+pub(super) fn block_has_nonempty_exec_for_test(
+    program: &Program,
+    entry_preheader: bool,
+    uses_exec: bool,
+    all_active: &HashSet<Value>,
+    hi_all_active: &HashSet<Value>,
+    unlaunched_masks: &UnlaunchedMaskState,
+    bi: usize,
+    lo: Value,
+    hi: Option<Value>,
+) -> bool {
+    let exec_dom = build_exec_dom(program, uses_exec, entry_preheader);
+    let nonempty = compute_nonempty_exec(
+        program,
+        uses_exec,
+        all_active,
+        hi_all_active,
+        &exec_dom.alias,
+        unlaunched_masks,
+    );
+    nonempty
+        .get(bi)
+        .is_some_and(|set| set.contains(&canon_exec_state(&exec_dom.alias, ExecState { lo, hi })))
 }
 
 fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> ExecDom {
@@ -2490,6 +2887,7 @@ impl PcRelPlan {
         uses_exec: bool,
         all_active: &HashSet<Value>,
         hi_all_active: &HashSet<Value>,
+        unlaunched_masks: &UnlaunchedMaskState,
     ) -> Result<Self, ShaderError> {
         let has_getpc = program
             .blocks
@@ -2551,6 +2949,7 @@ impl PcRelPlan {
             all_active,
             hi_all_active,
             &exec_dom.alias,
+            unlaunched_masks,
         );
         let (local_const_u32, low16_zero) = analyze_local_consts_and_low16_zero(
             program,
