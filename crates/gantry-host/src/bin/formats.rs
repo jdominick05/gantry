@@ -87,26 +87,32 @@ use gantry_host::texture::{self, TranslatedImageDescriptor, FORMAT_RGBA8_UNORM};
 use gantry_host::vkhost::{A8Hook, VkHost};
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferRange, BufferTextureCopy, ColorAttachment, CommandListKind,
-    DispatchArgs, DrawArgs, Extent3, Offset3, RenderPassDesc, RootConstants, ScissorRect,
-    SubmitDesc, TextureCopy, TextureSubresource, VertexBufferView, Viewport,
+    DescriptorTable, DispatchArgs, DrawArgs, Extent3, Offset3, RenderPassDesc, RootConstants,
+    ScissorRect, SubmitDesc, TextureCopy, TextureSubresource, VertexBufferView, Viewport,
 };
-use gantry_host_api::descriptor::{AddressMode, Filter, SamplerDesc};
+use gantry_host_api::descriptor::{
+    AddressMode, Descriptor, DescriptorHeapDesc, DescriptorKind, DescriptorRange, Filter,
+    SamplerDesc,
+};
 use gantry_host_api::device::{A8Path, A8Support};
 use gantry_host_api::pipeline::{
     BlendFactor, BlendOp, BlendState, ComputePipelineDesc, DepthState, GraphicsPipelineDesc,
     PrimitiveTopology, RasterState, RenderTargetState, RootParameter, RootSignatureDesc,
-    ShaderCode, ShaderDesc, ShaderStage, VertexElement, VertexFormat,
+    ShaderCode, ShaderDesc, ShaderStage, TableRange, VertexElement, VertexFormat,
 };
 use gantry_host_api::resource::{
-    format_compatible, BufferDesc, BufferUsage, Format, MemoryClass, ResourceState,
-    SubresourceRange, TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
+    BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, ResourceState, SubresourceRange,
+    TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::{
     BufferId, CommandListId, ComputePipelineId, FenceId, GpuError, GpuResult, HostGpu,
     RootSignatureId, TextureId,
 };
 use gfx10_spv::io::{Input, Io};
-use gfx10_spv::spirv::{emit_compute, SpirvModule, TextureReflection};
+use gfx10_spv::spirv::{
+    emit_compute, emit_compute_root, RootBlock, RootShape, SgprBinding, SpirvModule,
+    TextureReflection,
+};
 
 // The dual-path oracle (F2b, RFC 0011 section 10.3). Cargo's bin discovery
 // would take `src/bin/oracle.rs` for a binary of its own, so the file lives
@@ -711,10 +717,11 @@ fn check(host: &VkHost, physical: &Physical) -> Result<String> {
     let refusals = refusals(&run, &rule)?;
     let native = a8_native(&run, physical, &rule)?;
     let sweep = format_and_bc_sweep(&run)?;
+    let rgb9e5_views = rgb9e5_mutable_views(&run)?;
 
     gpu.destroy_fence(run.fence);
     Ok(format!(
-        "formats: {rule_line} | round trips 13x7 pitch 256 byte-exact: {} | image_load {reads} | draws {drawn} | clears {cleared} | copy groups {groups} | block copies {block_copies} | depth-color copies {depth_color} | usages {usages} | refused by name: {refusals} ({loaded} texels read) | native A8: {native} | sweep: {sweep}",
+        "formats: {rule_line} | round trips 13x7 pitch 256 byte-exact: {} | image_load {reads} | draws {drawn} | clears {cleared} | copy groups {groups} | block copies {block_copies} | depth-color copies {depth_color} | usages {usages} | refused by name: {refusals} ({loaded} texels read) | native A8: {native} | sweep: {sweep} | rgb9e5 mutable views: {rgb9e5_views}",
         trips.join(", "),
     ))
 }
@@ -3859,12 +3866,29 @@ fn usage_matrix(run: &Run<'_>, physical: &Physical) -> Result<String> {
             // exercises (sampling, a colour attachment, storage): the image is
             // created mutable-format and extended-usage. A copy acts on the
             // image itself, so a transfer usage is the format's own.
+            // View-only mutable pairs (such as `R32Uint <-> R9G9B9E5Ufloat`)
+            // never borrow creation usages from their partner.
+            let is_srgb_partner = |a: Format, b: Format| {
+                matches!(
+                    (a, b),
+                    (Format::R8G8B8A8Unorm, Format::R8G8B8A8UnormSrgb)
+                        | (Format::R8G8B8A8UnormSrgb, Format::R8G8B8A8Unorm)
+                        | (Format::B8G8R8A8Unorm, Format::B8G8R8A8UnormSrgb)
+                        | (Format::B8G8R8A8UnormSrgb, Format::B8G8R8A8Unorm)
+                        | (Format::Bc1Unorm, Format::Bc1UnormSrgb)
+                        | (Format::Bc1UnormSrgb, Format::Bc1Unorm)
+                        | (Format::Bc2Unorm, Format::Bc2UnormSrgb)
+                        | (Format::Bc2UnormSrgb, Format::Bc2Unorm)
+                        | (Format::Bc3Unorm, Format::Bc3UnormSrgb)
+                        | (Format::Bc3UnormSrgb, Format::Bc3Unorm)
+                        | (Format::Bc7Unorm, Format::Bc7UnormSrgb)
+                        | (Format::Bc7UnormSrgb, Format::Bc7Unorm)
+                )
+            };
             let partner_carries = || {
                 matches!(name, "sampled" | "render target" | "storage")
                     && MAPPED.iter().any(|&(other, _)| {
-                        other != format
-                            && format_compatible(format, other)
-                            && physical.features(other).contains(feature)
+                        is_srgb_partner(format, other) && physical.features(other).contains(feature)
                     })
             };
             let own = physical.features(format).contains(feature);
@@ -5218,6 +5242,327 @@ fn format_and_bc_sweep(run: &Run<'_>) -> Result<String> {
     Ok(format!(
         "{} uncompressed sampled + B5G6R5/B5G5R5A1/R32Sint round-trip/clear + {bc_summary}",
         uncompressed_cases.len()
+    ))
+}
+
+/// End-to-end GPU proof for `R32Uint <-> R9G9B9E5Ufloat` mutable views:
+/// writes packed HDR RGB9E5 words through an `R32Uint` UAV (both committed and
+/// placed textures) via a UAV descriptor heap slot, binds an `R9G9B9E5Ufloat`
+/// view in an SRV descriptor heap slot, samples it with linear filtering,
+/// verifies exact decoded HDR floats (including bilinear midpoints), verifies
+/// binding the `R9G9B9E5Ufloat` view as a UAV is refused, checks the reverse
+/// `R9G9B9E5Ufloat -> R32Uint` view, and checks multisampled cross-format view
+/// refusal.
+fn rgb9e5_mutable_views(run: &Run<'_>) -> Result<String> {
+    let gpu = run.gpu();
+    let host = run.host;
+
+    // Pack exact HDR values using shared exponent e=18 (scale = 2^(18-15-9) = 1/64).
+    let pack = |r: u32, g: u32, b: u32, e: u32| r | (g << 9) | (b << 18) | (e << 27);
+    let w00 = pack(128, 64, 32, 18); // (2.0, 1.0, 0.5, 1.0)
+    let w10 = pack(256, 128, 64, 18); // (4.0, 2.0, 1.0, 1.0)
+    let w01 = pack(64, 192, 128, 18); // (1.0, 3.0, 2.0, 1.0)
+    let w11 = pack(192, 256, 160, 18); // (3.0, 4.0, 2.5, 1.0)
+
+    // GFX10 compute shader: load UAV T# from TablePtr32(field=0, range=0) and
+    // store the four packed RGB9E5 words into a 2x2 R32Uint texture.
+    let mimg_w0 = |opcode: u32, dim: u32, dmask: u32| {
+        0xF000_0000 | (opcode << 18) | (dim << 3) | (dmask << 8)
+    };
+    let mimg_w1 = |vdata: u8, vaddr: u8, rsrc: u8| {
+        (vaddr as u32) | ((vdata as u32) << 8) | (((rsrc as u32) >> 2) << 16)
+    };
+    let mut store_words = Vec::new();
+    let mov_lit = |w: &mut Vec<u32>, v: u32, imm: u32| {
+        w.extend([0x7E00_02FF | (v << 17), imm]);
+    };
+    let emit_store = |w: &mut Vec<u32>, x: u32, y: u32, word: u32| {
+        mov_lit(w, 0, x);
+        mov_lit(w, 1, y);
+        mov_lit(w, 4, word);
+        mov_lit(w, 5, 0);
+        mov_lit(w, 6, 0);
+        mov_lit(w, 7, 1);
+        w.extend([mimg_w0(0x008, 1, 0xF), mimg_w1(4, 0, 16)]);
+    };
+    store_words.push(0xBE8A_0300); // s_mov_b32 s10, s0
+    store_words.push(0xBE8B_0380); // s_mov_b32 s11, 0
+    store_words.extend([0xF40C_0405, 0xFA00_0000]); // s_load_dwordx8 s[16:23], s[10:11], 0
+    emit_store(&mut store_words, 0, 0, w00);
+    emit_store(&mut store_words, 1, 0, w10);
+    emit_store(&mut store_words, 0, 1, w01);
+    emit_store(&mut store_words, 1, 1, w11);
+    store_words.push(0xBF81_0000); // s_endpgm
+
+    let store_code: Vec<u8> = store_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let store_ir = gfx10_spv::ir::build(&store_code, false, 32)?;
+    let root_block = RootBlock::layout(&[RootShape::Table(1)], false)?;
+    let store_module = emit_compute_root(
+        &store_ir,
+        &Io::default(),
+        &root_block,
+        &[(0, SgprBinding::TablePtr32 { field: 0, range: 0 })],
+        [1, 1, 1],
+        0,
+    )?;
+    let uav_ranges = [TableRange::new(DescriptorKind::UnorderedAccessView, 1)];
+    let store_params = [RootParameter::Table {
+        shader_register: 0,
+        register_space: 0,
+        ranges: &uav_ranges,
+    }];
+    let store_sig = gpu.create_root_signature(&RootSignatureDesc::new(&store_params))?;
+    let store_pipe = gpu.create_compute_pipeline(&ComputePipelineDesc::new(
+        store_sig,
+        ShaderDesc::new(
+            ShaderStage::Compute,
+            ShaderCode::Spirv(&store_module.words),
+            "main",
+        ),
+    ))?;
+
+    let sample_module = texture_module(
+        &SAMPLE_PROGRAM,
+        SAMPLE_PUSH_DWORDS,
+        TextureReflection::image_and_sampler(),
+    )?;
+    let (sample_sig, sample_pipe) = compute_pipeline(gpu, &sample_module, SAMPLE_PUSH_DWORDS)?;
+    let linear = SamplerDesc {
+        filter: Filter::Linear,
+        address_u: AddressMode::Clamp,
+        address_v: AddressMode::Clamp,
+        address_w: AddressMode::Clamp,
+        ..SamplerDesc::default()
+    };
+    let sampler_slot = host.acquire_sampler_slot(&linear)?;
+
+    // 4 texel centers + horizontal midpoint (0.5, 0.25) + 4-texel center (0.5, 0.5).
+    let probes: [([f32; 2], [f32; 4]); 6] = [
+        ([0.25, 0.25], [2.0, 1.0, 0.5, 1.0]),
+        ([0.75, 0.25], [4.0, 2.0, 1.0, 1.0]),
+        ([0.25, 0.75], [1.0, 3.0, 2.0, 1.0]),
+        ([0.75, 0.75], [3.0, 4.0, 2.5, 1.0]),
+        ([0.50, 0.25], [3.0, 1.5, 0.75, 1.0]),
+        ([0.50, 0.50], [2.5, 2.5, 1.5, 1.0]),
+    ];
+    let mut coords = Vec::with_capacity(LOAD_INVOCATIONS as usize * 8);
+    for i in 0..LOAD_INVOCATIONS as usize {
+        let uv = probes.get(i).map_or(probes[0].0, |p| p.0);
+        coords.extend_from_slice(&uv[0].to_le_bytes());
+        coords.extend_from_slice(&uv[1].to_le_bytes());
+    }
+    let shader_read = BufferUsage {
+        shader_read: true,
+        ..BufferUsage::NONE
+    };
+    let coord_buf = buffer(gpu, coords.len() as u64, shader_read, MemoryClass::Upload)?;
+    fill(gpu, coord_buf, &coords)?;
+    let clear = buffer(gpu, LOAD_OUTPUT_BYTES, COPY_SOURCE, MemoryClass::Upload)?;
+    fill(gpu, clear, &vec![0xCC; LOAD_OUTPUT_BYTES as usize])?;
+    let output = buffer(
+        gpu,
+        LOAD_OUTPUT_BYTES,
+        BufferUsage {
+            unordered_access: true,
+            copy_source: true,
+            copy_dest: true,
+            ..BufferUsage::NONE
+        },
+        MemoryClass::Device,
+    )?;
+    let readback = buffer(
+        gpu,
+        LOAD_OUTPUT_BYTES,
+        BufferUsage::STAGING,
+        MemoryClass::Readback,
+    )?;
+    let uav_heap = gpu.create_descriptor_heap(&DescriptorHeapDesc::new(
+        DescriptorKind::UnorderedAccessView,
+        1,
+    ))?;
+    let srv_heap = gpu.create_descriptor_heap(&DescriptorHeapDesc::new(
+        DescriptorKind::ShaderResourceView,
+        1,
+    ))?;
+
+    let tex_desc = TextureDesc::texture_2d(
+        2,
+        2,
+        Format::R32Uint,
+        TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            copy_source: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let committed = gpu.create_texture(&tex_desc)?;
+    let reqs = gpu.texture_memory_requirements(&tex_desc)?;
+    let heap = gpu.create_heap(&MemoryHeapDesc::new(
+        reqs.size.max(reqs.alignment),
+        MemoryClass::Device,
+    ))?;
+    let placed = gpu.create_placed_texture(heap, 0, &tex_desc)?;
+
+    for (label, tex) in [("committed", committed), ("placed", placed)] {
+        let uav_view =
+            gpu.create_texture_view(&TextureViewDesc::level_zero(tex, Format::R32Uint))?;
+        let rgb_view =
+            gpu.create_texture_view(&TextureViewDesc::level_zero(tex, Format::R9G9B9E5Ufloat))?;
+
+        // Binding the R9G9B9E5Ufloat view as a UAV must be refused.
+        refused(
+            &format!("{label} R9G9B9E5Ufloat storage_image_slot"),
+            host.storage_image_slot(rgb_view),
+            GpuError::InvalidArgument("storage slot needs a storage view"),
+        )?;
+
+        gpu.write_descriptors(uav_heap, 0, &[Descriptor::StorageTexture(uav_view)])?;
+        gpu.descriptors_written(DescriptorRange::new(uav_heap, 0, 1));
+        gpu.write_descriptors(srv_heap, 0, &[Descriptor::Texture(rgb_view)])?;
+        gpu.descriptors_written(DescriptorRange::new(srv_heap, 0, 1));
+
+        let rgb_slot = host.image_slot(rgb_view)?;
+        let table = [
+            image_table(rgb_slot)?,
+            [sampler_slot, 0, 0, 0]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+        ]
+        .concat();
+        let table_buf = buffer(gpu, table.len() as u64, shader_read, MemoryClass::Upload)?;
+        fill(gpu, table_buf, &table)?;
+
+        run.exec(CommandListKind::Compute, |gpu, list| {
+            use ResourceState::{Common, CopyDest, CopySource, ShaderResource, UnorderedAccess};
+            gpu.barriers(
+                list,
+                &[
+                    Barrier::texture(tex, colour(), Common, UnorderedAccess),
+                    Barrier::buffer(output, Common, CopyDest),
+                ],
+            )?;
+            gpu.bind_compute_pipeline(list, store_pipe)?;
+            gpu.set_descriptor_table(
+                list,
+                DescriptorTable::new(0, &[DescriptorRange::new(uav_heap, 0, 1)]),
+            )?;
+            gpu.dispatch(list, DispatchArgs::new(1, 1, 1))?;
+            gpu.copy_buffer(
+                list,
+                &BufferCopy::new(BufferRange::new(clear, 0, LOAD_OUTPUT_BYTES), output, 0),
+            )?;
+            gpu.barriers(
+                list,
+                &[
+                    Barrier::texture(tex, colour(), UnorderedAccess, ShaderResource),
+                    Barrier::buffer(output, CopyDest, UnorderedAccess),
+                ],
+            )?;
+            gpu.bind_compute_pipeline(list, sample_pipe)?;
+            let mut push = Vec::with_capacity(6);
+            for buf in [table_buf, output, coord_buf] {
+                let addr = gpu.buffer_address(buf)?;
+                push.extend([addr as u32, (addr >> 32) as u32]);
+            }
+            gpu.set_root_constants(list, RootConstants::new(0, &push))?;
+            gpu.dispatch(list, DispatchArgs::new(1, 1, 1))?;
+            gpu.barriers(
+                list,
+                &[
+                    Barrier::buffer(output, UnorderedAccess, CopySource),
+                    Barrier::buffer(readback, Common, CopyDest),
+                ],
+            )?;
+            gpu.copy_buffer(
+                list,
+                &BufferCopy::new(BufferRange::new(output, 0, LOAD_OUTPUT_BYTES), readback, 0),
+            )?;
+            Ok(())
+        })?;
+
+        let got = read(gpu, readback, LOAD_OUTPUT_BYTES)?;
+        for (i, (_, want)) in probes.iter().enumerate() {
+            let base = i * 16;
+            let decoded = [
+                f32::from_bits(u32::from_le_bytes(got[base..base + 4].try_into().unwrap())),
+                f32::from_bits(u32::from_le_bytes(
+                    got[base + 4..base + 8].try_into().unwrap(),
+                )),
+                f32::from_bits(u32::from_le_bytes(
+                    got[base + 8..base + 12].try_into().unwrap(),
+                )),
+                f32::from_bits(u32::from_le_bytes(
+                    got[base + 12..base + 16].try_into().unwrap(),
+                )),
+            ];
+            ensure!(
+                decoded == *want,
+                "{label} RGB9E5 probe {i}: got {decoded:?}, expected {want:?}"
+            );
+        }
+
+        gpu.destroy_buffer(table_buf);
+        gpu.destroy_texture_view(rgb_view);
+        gpu.destroy_texture_view(uav_view);
+    }
+
+    // Reverse direction: R9G9B9E5Ufloat texture viewed as R32Uint.
+    let rgb_tex = gpu.create_texture(&TextureDesc::texture_2d(
+        2,
+        2,
+        Format::R9G9B9E5Ufloat,
+        TextureUsage::SAMPLED,
+    ))?;
+    let rev_view =
+        gpu.create_texture_view(&TextureViewDesc::level_zero(rgb_tex, Format::R32Uint))?;
+    let _rev_slot = host.image_slot(rev_view)?;
+    refused(
+        "reverse R32Uint over R9G9B9E5Ufloat storage_image_slot",
+        host.storage_image_slot(rev_view),
+        GpuError::InvalidArgument("storage slot needs a storage view"),
+    )?;
+    gpu.destroy_texture_view(rev_view);
+    gpu.destroy_texture(rgb_tex);
+
+    // Multisampled cross-format view must be refused by name.
+    let mut msaa_desc = TextureDesc::texture_2d(2, 2, Format::R32Uint, TextureUsage::SAMPLED);
+    msaa_desc.sample_count = 4;
+    let msaa_note = match gpu.create_texture(&msaa_desc) {
+        Ok(msaa_tex) => {
+            refused(
+                "multisampled R32Uint as R9G9B9E5Ufloat view",
+                gpu.create_texture_view(&TextureViewDesc::level_zero(
+                    msaa_tex,
+                    Format::R9G9B9E5Ufloat,
+                )),
+                GpuError::Unsupported("multisampled format reinterpretation"),
+            )?;
+            gpu.destroy_texture(msaa_tex);
+            "msaa refused"
+        }
+        Err(GpuError::Unsupported(_)) => "msaa unsupported by device",
+        Err(other) => return Err(other.into()),
+    };
+
+    gpu.destroy_texture(placed);
+    gpu.destroy_heap(heap);
+    gpu.destroy_texture(committed);
+    gpu.destroy_descriptor_heap(srv_heap);
+    gpu.destroy_descriptor_heap(uav_heap);
+    gpu.destroy_buffer(readback);
+    gpu.destroy_buffer(output);
+    gpu.destroy_buffer(clear);
+    gpu.destroy_buffer(coord_buf);
+    host.release_sampler_slot(sampler_slot);
+    gpu.destroy_compute_pipeline(sample_pipe);
+    gpu.destroy_root_signature(sample_sig);
+    gpu.destroy_compute_pipeline(store_pipe);
+    gpu.destroy_root_signature(store_sig);
+
+    Ok(format!(
+        "committed+placed R32Uint UAV -> R9G9B9E5Ufloat linear HDR exact (6 probes), storage slot refused, reverse view ok, {msaa_note}"
     ))
 }
 

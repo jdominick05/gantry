@@ -274,6 +274,11 @@ pub(crate) const FALLBACK_SLOT_SWIZZLE: vk::ComponentMapping = vk::ComponentMapp
 };
 
 /// The other transfer function of an sRGB/linear layout pair.
+///
+/// Used where transfer-function equivalence matters (usage borrowing in
+/// [`check_format_usage_via_partner`] and swapchain format selection). For
+/// general mutable image view creation (including `R32Uint <-> R9G9B9E5Ufloat`),
+/// see [`view_format_partner`].
 pub(crate) fn srgb_partner(format: Format) -> Option<Format> {
     match format {
         Format::R8G8B8A8Unorm => Some(Format::R8G8B8A8UnormSrgb),
@@ -289,6 +294,84 @@ pub(crate) fn srgb_partner(format: Format) -> Option<Format> {
         Format::Bc7Unorm => Some(Format::Bc7UnormSrgb),
         Format::Bc7UnormSrgb => Some(Format::Bc7Unorm),
         _ => None,
+    }
+}
+
+/// The mutable view partner format for a single-sampled texture: the six
+/// sRGB/linear pairs from [`srgb_partner`] plus `R32Uint <-> R9G9B9E5Ufloat`.
+///
+/// Multisampled images return `None` so they are never created mutable in
+/// either direction. Unlike [`srgb_partner`], `R32Uint <-> R9G9B9E5Ufloat`
+/// does not borrow creation usages through [`check_format_usage_via_partner`].
+pub(crate) fn view_format_partner(desc: &TextureDesc) -> Option<Format> {
+    if desc.sample_count != 1 {
+        return None;
+    }
+    srgb_partner(desc.format).or(match desc.format {
+        Format::R32Uint => Some(Format::R9G9B9E5Ufloat),
+        Format::R9G9B9E5Ufloat => Some(Format::R32Uint),
+        _ => None,
+    })
+}
+
+/// Whether `E5B9G9R9_UFLOAT_PACK32` supports sampling and linear filtering so
+/// an `R32Uint` image may list it as a mutable view format.
+pub(crate) fn rgb9e5_view_partner_supported(features: vk::FormatFeatureFlags) -> bool {
+    features.contains(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    )
+}
+
+/// Named refusal when an `R9G9B9E5Ufloat` view over an `R32Uint` texture cannot
+/// be created because the device's `E5B9G9R9_UFLOAT_PACK32` lacks sampling or
+/// linear filtering.
+pub(crate) fn rgb9e5_view_partner_refusal(features: vk::FormatFeatureFlags) -> GpuError {
+    if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+        GpuError::Unsupported("texture format usage: R9G9B9E5Ufloat sampled")
+    } else {
+        GpuError::Unsupported("texture slot filter")
+    }
+}
+
+/// Whether any requested view-exercised usage bit lacks support in
+/// `partner_features`, requiring `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`.
+pub(crate) fn partner_lacks_view_usage(
+    usage: TextureUsage,
+    partner_features: vk::FormatFeatureFlags,
+) -> bool {
+    use vk::FormatFeatureFlags as F;
+    (usage.sampled && !partner_features.contains(F::SAMPLED_IMAGE))
+        || (usage.render_target && !partner_features.contains(F::COLOR_ATTACHMENT))
+        || (usage.depth_stencil && !partner_features.contains(F::DEPTH_STENCIL_ATTACHMENT))
+        || (usage.unordered_access && !partner_features.contains(F::STORAGE_IMAGE))
+}
+
+/// Plans `R32Uint <-> R9G9B9E5Ufloat` mutability for `desc`.
+///
+/// Returns `(allow_partner, needs_extended_usage)`. Non-pair formats return
+/// `(true, false)` so sRGB and plain formats follow their existing rules.
+/// Single-sampled `R32Uint` enables the partner only when
+/// `E5B9G9R9_UFLOAT_PACK32` supports `SAMPLED_IMAGE | SAMPLED_IMAGE_FILTER_LINEAR`,
+/// and sets `EXTENDED_USAGE` only when `desc.usage` includes a view usage the
+/// partner lacks (such as `unordered_access` or `render_target`).
+pub(crate) fn rgb9e5_partner_plan(
+    desc: &TextureDesc,
+    reinterpret: bool,
+    rgb9e5_features: vk::FormatFeatureFlags,
+) -> (bool, bool) {
+    if !matches!(desc.format, Format::R32Uint | Format::R9G9B9E5Ufloat) {
+        return (true, false);
+    }
+    if !reinterpret || desc.sample_count != 1 {
+        return (false, false);
+    }
+    match desc.format {
+        Format::R32Uint if rgb9e5_view_partner_supported(rgb9e5_features) => {
+            (true, partner_lacks_view_usage(desc.usage, rgb9e5_features))
+        }
+        Format::R32Uint => (false, false),
+        Format::R9G9B9E5Ufloat => (true, false),
+        _ => unreachable!(),
     }
 }
 
@@ -340,9 +423,28 @@ pub(crate) fn view_usage(
     .fold(U::empty(), |flags, (view, _)| flags | view)
 }
 
-/// Cube-compatible when a cube view can exist; mutable when an sRGB/linear
-/// view can; extended-usage when `extended` says a usage comes from the
-/// partner format (see [`check_format_usage_via_partner`]).
+/// View usages for a view of `view_format` over a texture of `texture_format`.
+///
+/// Keeps only usages supported by `features`, and always strips `STORAGE` and
+/// `COLOR_ATTACHMENT` from a reinterpreted `R9G9B9E5Ufloat` view over
+/// `R32Uint` so UAV binding refusal is consistent even on drivers (such as
+/// RDNA3) that advertise them on `E5B9G9R9_UFLOAT_PACK32`.
+pub(crate) fn view_usage_for(
+    texture_format: Format,
+    view_format: Format,
+    usage: vk::ImageUsageFlags,
+    features: vk::FormatFeatureFlags,
+) -> vk::ImageUsageFlags {
+    let mut out = view_usage(usage, features);
+    if texture_format == Format::R32Uint && view_format == Format::R9G9B9E5Ufloat {
+        out &= !(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT);
+    }
+    out
+}
+
+/// Cube-compatible when a cube view can exist; mutable when a single-sampled
+/// view partner exists ([`view_format_partner`]); extended-usage when
+/// `extended` says a usage comes from or is unsupported by the partner format.
 pub(crate) fn image_flags(desc: &TextureDesc, extended: bool) -> vk::ImageCreateFlags {
     let mut flags = vk::ImageCreateFlags::empty();
     if desc.dimension == TextureDimension::D2
@@ -352,7 +454,7 @@ pub(crate) fn image_flags(desc: &TextureDesc, extended: bool) -> vk::ImageCreate
     {
         flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
     }
-    if srgb_partner(desc.format).is_some() {
+    if view_format_partner(desc).is_some() {
         flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
         if extended {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
@@ -361,12 +463,13 @@ pub(crate) fn image_flags(desc: &TextureDesc, extended: bool) -> vk::ImageCreate
     flags
 }
 
-/// The formats an sRGB/linear pair's image is created with
+/// The formats a mutable single-sampled pair's image is created with
 /// (`VkImageFormatListCreateInfo`): the texture's own and its partner's,
 /// which are the only formats `create_texture_view` makes views in
-/// (`format_compatible`). `None` for a format with no partner.
+/// (`format_compatible`). `None` for a multisampled texture or a format with
+/// no partner.
 pub(crate) fn image_view_formats(desc: &TextureDesc) -> Option<[vk::Format; 2]> {
-    let partner = srgb_partner(desc.format)?;
+    let partner = view_format_partner(desc)?;
     Some([vk_format(desc.format)?, vk_format(partner)?])
 }
 
@@ -690,6 +793,11 @@ pub(crate) fn check_view(
     )?;
     if !format_compatible(desc.format, view.format) {
         return invalid("view format is incompatible with the texture");
+    }
+    if desc.format != view.format && desc.sample_count > 1 {
+        return Err(GpuError::Unsupported(
+            "multisampled format reinterpretation",
+        ));
     }
     if !aspect_compatible(desc.format, view.aspect) {
         return invalid("view aspect does not match the format");

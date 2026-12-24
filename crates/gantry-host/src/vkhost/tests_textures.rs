@@ -18,10 +18,12 @@ use super::collect_due;
 use super::commands::{check_barriers, Checked, Commands, Fences, Retired, Used};
 use super::textures::{
     block_staging_plan, check_buffer_texture_copy, check_clear_color_texture, check_format_usage,
-    check_format_usage_via_partner, check_image_limits, check_texture_barrier, check_texture_copy,
-    check_texture_desc, check_texture_resolve, check_view, image_flags, image_format_list,
-    image_query_error, image_usage, image_view_formats, texture_state, view_usage, vk_format,
-    TextureBarrier, TextureTable, MAPPED_FORMATS,
+    check_format_usage_via_partner, check_image_limits, check_storage_image_slot,
+    check_texture_barrier, check_texture_copy, check_texture_desc, check_texture_resolve,
+    check_view, image_flags, image_format_list, image_query_error, image_usage, image_view_formats,
+    rgb9e5_partner_plan, rgb9e5_view_partner_refusal, rgb9e5_view_partner_supported, srgb_partner,
+    texture_state, view_format_partner, view_usage, view_usage_for, vk_format, TextureBarrier,
+    TextureTable, MAPPED_FORMATS,
 };
 use crate::barriers::{Barriers, ImageWindow, ResourceState as VkState};
 
@@ -3570,5 +3572,263 @@ fn depth_color_bit_copies_plan_staging_and_keep_public_rules_strict() {
     assert_eq!(
         check_pair(d32, r32_3d, Depth, Color, 1, 1, ext4),
         invalid("copy dimensions are incompatible")
+    );
+}
+
+#[test]
+fn rgb9e5_r32uint_mutable_view_pair_and_refusals() {
+    use vk::FormatFeatureFlags as F;
+    use vk::ImageCreateFlags as C;
+    use vk::ImageUsageFlags as U;
+
+    let sampled = TextureUsage::SAMPLED;
+    let sampled_uav = TextureUsage {
+        sampled: true,
+        unordered_access: true,
+        ..TextureUsage::NONE
+    };
+    let sampled_rt = TextureUsage {
+        sampled: true,
+        render_target: true,
+        ..TextureUsage::NONE
+    };
+
+    // Split between sRGB transfer-function partners and general view partners.
+    assert_eq!(srgb_partner(Format::R32Uint), None);
+    assert_eq!(srgb_partner(Format::R9G9B9E5Ufloat), None);
+    assert_eq!(
+        srgb_partner(Format::R8G8B8A8UnormSrgb),
+        Some(Format::R8G8B8A8Unorm)
+    );
+
+    let r32_desc = texture_2d(8, 8, Format::R32Uint, sampled);
+    let r32_uav_desc = texture_2d(8, 8, Format::R32Uint, sampled_uav);
+    let r32_rt_desc = texture_2d(8, 8, Format::R32Uint, sampled_rt);
+    let rgb9e5_desc = texture_2d(8, 8, Format::R9G9B9E5Ufloat, sampled);
+    let mut r32_msaa = texture_2d(8, 8, Format::R32Uint, sampled);
+    r32_msaa.sample_count = 4;
+    let mut rgb9e5_msaa = texture_2d(8, 8, Format::R9G9B9E5Ufloat, sampled);
+    rgb9e5_msaa.sample_count = 4;
+    let mut srgb_msaa = texture_2d(8, 8, Format::R8G8B8A8UnormSrgb, sampled);
+    srgb_msaa.sample_count = 4;
+
+    assert_eq!(view_format_partner(&r32_desc), Some(Format::R9G9B9E5Ufloat));
+    assert_eq!(view_format_partner(&rgb9e5_desc), Some(Format::R32Uint));
+    assert_eq!(view_format_partner(&r32_msaa), None);
+    assert_eq!(view_format_partner(&rgb9e5_msaa), None);
+    assert_eq!(view_format_partner(&srgb_msaa), None);
+    assert_eq!(
+        view_format_partner(&texture_2d(8, 8, Format::R16Float, sampled)),
+        None
+    );
+
+    // Flags and format lists for both single-sampled directions.
+    assert_eq!(image_flags(&r32_desc, false), C::MUTABLE_FORMAT);
+    assert_eq!(
+        image_flags(&r32_uav_desc, true),
+        C::MUTABLE_FORMAT | C::EXTENDED_USAGE
+    );
+    assert_eq!(image_flags(&rgb9e5_desc, false), C::MUTABLE_FORMAT);
+    assert_eq!(
+        image_view_formats(&r32_desc),
+        Some([vk::Format::R32_UINT, vk::Format::E5B9G9R9_UFLOAT_PACK32])
+    );
+    assert_eq!(
+        image_view_formats(&rgb9e5_desc),
+        Some([vk::Format::E5B9G9R9_UFLOAT_PACK32, vk::Format::R32_UINT])
+    );
+
+    // Multisampled textures are never created mutable or given format lists.
+    assert_eq!(image_flags(&r32_msaa, true), C::empty());
+    assert_eq!(image_flags(&rgb9e5_msaa, true), C::empty());
+    assert_eq!(image_flags(&srgb_msaa, true), C::empty());
+    assert_eq!(image_view_formats(&r32_msaa), None);
+    assert_eq!(image_view_formats(&rgb9e5_msaa), None);
+    assert_eq!(image_view_formats(&srgb_msaa), None);
+
+    // Mutability planner: EXTENDED_USAGE only when partner lacks a requested view usage.
+    let rgb9e5_ok = F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR | F::TRANSFER_SRC;
+    assert_eq!(rgb9e5_view_partner_supported(rgb9e5_ok), true);
+    assert_eq!(
+        rgb9e5_partner_plan(&r32_desc, true, rgb9e5_ok),
+        (true, false)
+    );
+    assert_eq!(
+        rgb9e5_partner_plan(&r32_uav_desc, true, rgb9e5_ok),
+        (true, true)
+    );
+    assert_eq!(
+        rgb9e5_partner_plan(&r32_rt_desc, true, rgb9e5_ok),
+        (true, true)
+    );
+    assert_eq!(
+        rgb9e5_partner_plan(&rgb9e5_desc, true, rgb9e5_ok),
+        (true, false)
+    );
+
+    // Portability subset disables reinterpretation in both directions.
+    assert_eq!(
+        rgb9e5_partner_plan(&r32_desc, false, rgb9e5_ok),
+        (false, false)
+    );
+    assert_eq!(
+        rgb9e5_partner_plan(&rgb9e5_desc, false, rgb9e5_ok),
+        (false, false)
+    );
+
+    // Multisampled images stay non-mutable even with reinterpret enabled.
+    assert_eq!(
+        rgb9e5_partner_plan(&r32_msaa, true, rgb9e5_ok),
+        (false, false)
+    );
+    assert_eq!(
+        rgb9e5_partner_plan(&rgb9e5_msaa, true, rgb9e5_ok),
+        (false, false)
+    );
+
+    // Missing SAMPLED_IMAGE or SAMPLED_IMAGE_FILTER_LINEAR omits partner from R32Uint
+    // creation and produces a named refusal at view creation.
+    assert!(!rgb9e5_view_partner_supported(F::SAMPLED_IMAGE));
+    assert!(!rgb9e5_view_partner_supported(
+        F::SAMPLED_IMAGE_FILTER_LINEAR
+    ));
+    assert_eq!(
+        rgb9e5_partner_plan(&r32_uav_desc, true, F::SAMPLED_IMAGE),
+        (false, false)
+    );
+    assert_eq!(
+        rgb9e5_partner_plan(&r32_uav_desc, true, F::empty()),
+        (false, false)
+    );
+    assert_eq!(
+        rgb9e5_view_partner_refusal(F::empty()),
+        GpuError::Unsupported("texture format usage: R9G9B9E5Ufloat sampled")
+    );
+    assert_eq!(
+        rgb9e5_view_partner_refusal(F::SAMPLED_IMAGE),
+        GpuError::Unsupported("texture slot filter")
+    );
+
+    // Non-pair formats keep (true, false) so sRGB and plain paths are untouched.
+    assert_eq!(
+        rgb9e5_partner_plan(
+            &texture_2d(8, 8, Format::R8G8B8A8UnormSrgb, sampled),
+            false,
+            F::empty()
+        ),
+        (true, false)
+    );
+
+    // Creation refusals for R9G9B9E5Ufloat storage and render target are preserved
+    // because srgb_partner(R9G9B9E5Ufloat) is None.
+    let rgb9e5_uav_desc = texture_2d(8, 8, Format::R9G9B9E5Ufloat, sampled_uav);
+    let rgb9e5_rt_desc = texture_2d(8, 8, Format::R9G9B9E5Ufloat, sampled_rt);
+    let all_partner_features = F::SAMPLED_IMAGE
+        | F::COLOR_ATTACHMENT
+        | F::STORAGE_IMAGE
+        | F::TRANSFER_SRC
+        | F::TRANSFER_DST;
+    assert_eq!(
+        check_format_usage_via_partner(
+            rgb9e5_uav_desc.format,
+            rgb9e5_uav_desc.usage,
+            rgb9e5_ok,
+            srgb_partner(rgb9e5_uav_desc.format).map(|_| all_partner_features),
+        ),
+        unsupported("texture format usage: R9G9B9E5Ufloat storage")
+    );
+    assert_eq!(
+        check_format_usage_via_partner(
+            rgb9e5_rt_desc.format,
+            rgb9e5_rt_desc.usage,
+            rgb9e5_ok,
+            srgb_partner(rgb9e5_rt_desc.format).map(|_| all_partner_features),
+        ),
+        unsupported("texture format usage: R9G9B9E5Ufloat render target")
+    );
+
+    // View checks accept single-sampled pairs symmetrically, refuse multisampled
+    // cross-format views by name, and keep unrelated typeless pairs refused.
+    let id = TextureId::new(0, 0);
+    assert!(check_view(
+        &TextureViewDesc::level_zero(id, Format::R9G9B9E5Ufloat),
+        |_| Ok(r32_uav_desc),
+        true
+    )
+    .is_ok());
+    assert!(check_view(
+        &TextureViewDesc::level_zero(id, Format::R32Uint),
+        |_| Ok(rgb9e5_desc),
+        true
+    )
+    .is_ok());
+    assert_eq!(
+        check_view(
+            &TextureViewDesc::level_zero(id, Format::R9G9B9E5Ufloat),
+            |_| Ok(r32_msaa),
+            true
+        ),
+        unsupported("multisampled format reinterpretation")
+    );
+    assert_eq!(
+        check_view(
+            &TextureViewDesc::level_zero(id, Format::R32Uint),
+            |_| Ok(rgb9e5_msaa),
+            true
+        ),
+        unsupported("multisampled format reinterpretation")
+    );
+    assert_eq!(
+        check_view(
+            &TextureViewDesc::level_zero(id, Format::R8G8B8A8Unorm),
+            |_| Ok(srgb_msaa),
+            true
+        ),
+        unsupported("multisampled format reinterpretation")
+    );
+    // Same-format views over multisampled textures stay accepted.
+    assert!(check_view(
+        &TextureViewDesc::level_zero(id, Format::R32Uint),
+        |_| Ok(r32_msaa),
+        true
+    )
+    .is_ok());
+    assert_eq!(
+        check_view(
+            &TextureViewDesc::level_zero(id, Format::R8Uint),
+            |_| Ok(texture_2d(8, 8, Format::R8Unorm, sampled)),
+            true
+        ),
+        invalid("view format is incompatible with the texture")
+    );
+    assert_eq!(
+        check_view(
+            &TextureViewDesc::level_zero(id, Format::R16Uint),
+            |_| Ok(texture_2d(8, 8, Format::R16Float, sampled)),
+            true
+        ),
+        invalid("view format is incompatible with the texture")
+    );
+
+    // Stripped STORAGE/COLOR_ATTACHMENT usage causes check_storage_image_slot to
+    // reject binding the reinterpreted R9G9B9E5Ufloat view as a UAV, even when
+    // the driver advertises those features on E5B9G9R9_UFLOAT_PACK32 (RDNA3).
+    let rdna3_like = rgb9e5_ok | F::STORAGE_IMAGE | F::COLOR_ATTACHMENT;
+    let stripped = view_usage_for(
+        r32_uav_desc.format,
+        Format::R9G9B9E5Ufloat,
+        image_usage(r32_uav_desc.usage) | U::COLOR_ATTACHMENT,
+        rdna3_like,
+    );
+    assert_eq!(stripped, U::SAMPLED);
+    let rgb9e5_view = TextureViewDesc::level_zero(id, Format::R9G9B9E5Ufloat);
+    assert_eq!(
+        check_storage_image_slot(
+            &rgb9e5_view,
+            &r32_uav_desc,
+            stripped.contains(U::STORAGE),
+            true,
+        ),
+        invalid("storage slot needs a storage view")
     );
 }

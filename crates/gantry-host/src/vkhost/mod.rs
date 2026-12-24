@@ -218,8 +218,9 @@ use textures::{
     check_format_usage_via_partner, check_image_limits, check_image_slot, check_storage_image_slot,
     check_texture_copy, check_texture_desc_with_portability, check_texture_resolve, check_view,
     full_aspect, image_flags, image_format_list, image_query_error, image_usage,
-    image_view_formats, srgb_partner, texture_state, view_usage, view_vk_format, vk_format,
-    TextureTable, FALLBACK_SLOT_SWIZZLE,
+    image_view_formats, rgb9e5_partner_plan, rgb9e5_view_partner_refusal,
+    rgb9e5_view_partner_supported, srgb_partner, texture_state, view_usage_for, view_vk_format,
+    vk_format, TextureTable, FALLBACK_SLOT_SWIZZLE,
 };
 pub use textures::{a8_support, A8Hook};
 
@@ -1673,23 +1674,33 @@ impl VkHost {
             .features
             .portability_subset
             .allows_image_view_format_reinterpretation();
-        let partner = if reinterpret {
+        let partner = if reinterpret && desc.sample_count == 1 {
             srgb_partner(desc.format)
                 .and_then(vk_format)
                 .map(|partner| self.format_features(partner))
         } else {
             None
         };
-        let extended = check_format_usage_via_partner(desc.format, desc.usage, offered, partner)?;
+        let srgb_extended =
+            check_format_usage_via_partner(desc.format, desc.usage, offered, partner)?;
         let r64_atomic = desc.format == Format::R32G32Uint
             && desc.usage.unordered_access
             && self.r64_storage_atomic_supported()
             && reinterpret;
+        let rgb9e5_features =
+            if reinterpret && desc.sample_count == 1 && desc.format == Format::R32Uint {
+                self.format_features(vk::Format::E5B9G9R9_UFLOAT_PACK32)
+            } else {
+                vk::FormatFeatureFlags::empty()
+            };
+        let (allow_partner, rgb9e5_extended) =
+            rgb9e5_partner_plan(desc, reinterpret, rgb9e5_features);
+        let extended = srgb_extended || rgb9e5_extended;
         let (usage, mut flags) = (
             image_usage(desc.usage),
             image_flags(desc, extended) | extra_flags,
         );
-        if !reinterpret {
+        if !reinterpret || !allow_partner {
             flags &= !(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
         }
         if r64_atomic {
@@ -1703,7 +1714,7 @@ impl VkHost {
         let tiling = vk::ImageTiling::OPTIMAL;
         let view_formats = if r64_atomic {
             Some([vk::Format::R32G32_UINT, vk::Format::R64_UINT])
-        } else if reinterpret {
+        } else if reinterpret && allow_partner {
             image_view_formats(desc)
         } else {
             None
@@ -1724,7 +1735,7 @@ impl VkHost {
         unsafe {
             instance.get_physical_device_image_format_properties2(pd, &query, &mut properties)
         }
-        .map_err(|result| image_query_error(result, extended, desc, offered))?;
+        .map_err(|result| image_query_error(result, srgb_extended, desc, offered))?;
         let limits = properties.image_format_properties;
         check_image_limits(desc, &limits)?;
         Ok(ImageSpec {
@@ -4219,10 +4230,23 @@ impl HostGpu for VkHost {
             {
                 return Err(GpuError::Unsupported("image view format reinterpretation"));
             }
+            if texture.desc.format == Format::R32Uint && desc.format == Format::R9G9B9E5Ufloat {
+                let rgb9e5_features = self.format_features(vk::Format::E5B9G9R9_UFLOAT_PACK32);
+                if !rgb9e5_view_partner_supported(rgb9e5_features) {
+                    return Err(rgb9e5_view_partner_refusal(rgb9e5_features));
+                }
+            }
             // A view of the sRGB/linear partner keeps only the usages its format
-            // supports (storage, typically, is linear only).
+            // supports (storage, typically, is linear only); a reinterpreted
+            // `R9G9B9E5Ufloat` view over `R32Uint` also strips `STORAGE` and
+            // `COLOR_ATTACHMENT` across all drivers.
             let features = self.format_features(format);
-            let usage = view_usage(image_usage(texture.desc.usage), features);
+            let usage = view_usage_for(
+                texture.desc.format,
+                desc.format,
+                image_usage(texture.desc.usage),
+                features,
+            );
             if usage.is_empty() {
                 return Err(GpuError::Unsupported("view format"));
             }
