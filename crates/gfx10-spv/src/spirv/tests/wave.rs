@@ -4341,3 +4341,72 @@ fn phi_mask_vcc_const_arm_and_wave64_missing_partner_lift_cleanly() {
         assert_eq!(mem[&OUT], want);
     }
 }
+
+#[test]
+fn wave64_unspill_odd_typed_f32_u32_pair_via_s_mov_b64() {
+    use super::root::{v_readlane, v_writelane};
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+    }
+    const fn sop1_lit(sdst: u32, lit: u32) -> [u32; 2] {
+        [0xBE80_03FF | (sdst << 16), lit]
+    }
+    const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [0xD500_0000 | (op << 16) | vdst, (src2 << 18) | (src1 << 9) | src0]
+    }
+    const OUT: u64 = 0x1_0000_0000;
+
+    // Odd SGPR pair s[3:4]: s3 holds f32 (2.5), s4 holds u32 (0x1357_9BDF).
+    // Spilled to adjacent inline-constant lanes 0 and 1 of v5 so `ir::unspill`
+    // folds both save and reload into synthetic `s_mov_b64` instructions on
+    // odd-aligned pairs.
+    let f_a: f32 = 2.5;
+    let f_b: f32 = 3.0;
+    let f_c: f32 = 1.25;
+    let tag: u32 = 0x1357_9BDF;
+    let mut words = Vec::new();
+    words.extend(sop1_lit(3, f_a.to_bits())); // s3 = 2.5f32
+    words.extend(sop1_lit(4, tag)); // s4 = 0x1357_9BDF
+    words.extend(v_writelane(5, 3, 128)); // spill s3 -> v5 lane 0
+    words.extend(v_writelane(5, 4, 129)); // spill s4 -> v5 lane 1
+    words.extend(sop1_lit(3, 0)); // clobber s3
+    words.extend(sop1_lit(4, 0)); // clobber s4
+    words.extend(v_readlane(3, 5, 128)); // reload s3 <- v5 lane 0
+    words.extend(v_readlane(4, 5, 129)); // reload s4 <- v5 lane 1
+    words.push(vop1(1, 0, 255)); // v0 = 3.0f32
+    words.push(f_b.to_bits());
+    words.push(vop1(1, 1, 255)); // v1 = 1.25f32
+    words.push(f_c.to_bits());
+    words.extend(vop3(0x14B, 2, 3, 256 + 0, 256 + 1)); // v_fma_f32 v2, s3, v0, v1
+    words.push(vop1(1, 6, 128)); // v6 = 0 (addr offset)
+    words.push(0xDC70_8000); // global_store_dword v6, v2, s[0:1] offset:0
+    words.push(0x0000_0206);
+    words.push(vop1(1, 7, 4)); // v7 = s4 (u32 sibling)
+    words.push(0xDC70_8004); // global_store_dword v6, v7, s[0:1] offset:4
+    words.push(0x0000_0706);
+    words.push(0xBF81_0000); // s_endpgm
+
+    let prog = build(&words, true);
+    let has_folded_pair = prog
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| inst.name() == "s_mov_b64");
+    assert!(
+        has_folded_pair,
+        "expected ir::unspill to fold adjacent lanes into s_mov_b64"
+    );
+    let module = emit_compute(&prog, &no_io(), 2, [64, 1, 1])
+        .expect("odd typed s_mov_b64 unspill pair must emit cleanly");
+    assert_eq!(module.required_subgroup_size, None);
+    let mut mem = std::collections::BTreeMap::new();
+    eval_spirv_wave(
+        &module.words,
+        &[OUT as u32, (OUT >> 32) as u32],
+        64,
+        &mut mem,
+    );
+    let want_f = f_a * f_b + f_c;
+    assert_eq!(f32::from_bits(mem[&OUT]), want_f);
+    assert_eq!(mem[&(OUT + 4)], tag);
+}
