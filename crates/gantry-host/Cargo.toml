@@ -14,6 +14,7 @@ publish = false
 [dependencies]
 ash = { version = "0.38", features = ["loaded"] }
 anyhow = "1"
+blake3 = "1"
 naga = { version = "30", features = ["wgsl-in", "spv-out"], optional = true }
 gfx10-spv = { path = "../gfx10-spv" }
 gantry-host-api = { path = "../gantry-host-api" }
