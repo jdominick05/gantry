@@ -2736,3 +2736,452 @@ fn initialized_sgprs_scratch_pointer_deref_refuses() {
         "unexpected SMEM soffset error: {err:?}"
     );
 }
+
+pub(super) const fn v_writelane(vdst: u32, ssrc0: u32, ssrc1: u32) -> [u32; 2] {
+    [
+        0xD761_0000 | (vdst & 0xFF),
+        ((ssrc1 & 0x1FF) << 9) | (ssrc0 & 0x1FF),
+    ]
+}
+
+pub(super) const fn v_readlane(sdst: u32, vsrc0: u32, ssrc1: u32) -> [u32; 2] {
+    [
+        0xD760_0000 | (sdst & 0xFF),
+        ((ssrc1 & 0x1FF) << 9) | ((256 + vsrc0) & 0x1FF),
+    ]
+}
+
+const fn v_add_nc_u32(vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+    0x4A00_0000 | ((vdst & 0xFF) << 17) | ((vsrc1 & 0xFF) << 9) | (src0 & 0x1FF)
+}
+
+const fn s_cmp_eq_u32(src0: u32, src1: u32) -> u32 {
+    0xBF00_0000 | ((src1 & 0xFF) << 8) | (src0 & 0xFF)
+}
+
+const fn s_cbranch_scc0(rel: i16) -> u32 {
+    0xBF84_0000 | ((rel as u16) as u32)
+}
+
+const fn s_cbranch_scc1(rel: i16) -> u32 {
+    0xBF85_0000 | ((rel as u16) as u32)
+}
+
+const fn s_branch(rel: i16) -> u32 {
+    0xBF82_0000 | ((rel as u16) as u32)
+}
+
+fn spill_table_root() -> RootBlock {
+    RootBlock::layout(
+        &[
+            RootShape::Table(1),
+            RootShape::Constants(2),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("layout")
+}
+
+fn spill_table_bindings() -> Vec<(u8, SgprBinding)> {
+    vec![
+        (0, SgprBinding::TablePtr32 { field: 0, range: 0 }),
+        (1, SgprBinding::Constant { field: 1, dword: 0 }),
+        (2, SgprBinding::Constant { field: 1, dword: 1 }),
+        (20, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21, SgprBinding::TableHi { field: 2, range: 0 }),
+    ]
+}
+
+#[test]
+fn table_ptr_spilled_via_writelane_preserves_sibling_lane_wave32_and_wave64() {
+    const TABLE: u64 = 0x0000_0001_0000_2000;
+    const OUT: u64 = 0x0000_0002_0000_4000;
+    const DATA: u32 = 0xDEAD_BEEF;
+    const EXPECTED_TABLE_WORD: u32 = 0xCAFE_BABE;
+
+    for (wave64, ptr_lane, reload_lane, data_lane) in [
+        // Wave32: spill to lane 3, reload with wrapped constant 35 (35 & 31 == 3).
+        (false, 3u32, 35u32, 7u32),
+        // Wave64: lane 35 does NOT collide with lane 3; reload wraps 99 & 63 == 35.
+        (true, 35u32, 99u32, 3u32),
+    ] {
+        let width = if wave64 { 64 } else { 32 };
+        let mut words = Vec::new();
+        words.extend(s_mov_lit(6, ptr_lane));
+        words.extend(s_mov_lit(7, reload_lane));
+        words.extend(s_mov_lit(8, data_lane));
+        // Spill TablePtr32 (s0) into ptr_lane of uninitialized entry VGPR v5.
+        words.extend(v_writelane(5, 0, 6));
+        // Spill ordinary scalar data (s1) into sibling data_lane of the same v5.
+        words.extend(v_writelane(5, 1, 8));
+        // Reload TablePtr32 using wrapped constant SGPR s7 -> s10, zero high word s11.
+        words.extend(v_readlane(10, 5, 7));
+        words.push(s_mov_const(11, 128));
+        words.extend(s_load(0, 12, 10, 0));
+        // Reload ordinary sibling data lane -> s13.
+        words.extend(v_readlane(13, 5, 8));
+        words.push(v_mov_const(0, 128));
+        words.push(v_mov_sgpr(1, 12));
+        words.extend(global_store(0, 1, 20, 0));
+        words.push(v_mov_sgpr(1, 13));
+        words.extend(global_store(0, 1, 20, 4));
+        words.push(0xBF81_0000);
+
+        let prog = build(&words, wave64);
+        let module = emit_compute_root(
+            &prog,
+            &no_io(),
+            &spill_table_root(),
+            &spill_table_bindings(),
+            [width, 1, 1],
+            0,
+        )
+        .unwrap_or_else(|e| panic!("wave64={wave64} emit failed: {e:?}"));
+        assert_eq!(module.required_subgroup_size, Some(width));
+
+        let mut mem = std::collections::BTreeMap::new();
+        mem.insert(TABLE, EXPECTED_TABLE_WORD);
+        let push = [
+            TABLE as u32,
+            (TABLE >> 32) as u32,
+            DATA,
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+        ];
+        eval_spirv_wave(&module.words, &push, width as usize, &mut mem);
+        assert_eq!(mem[&OUT], EXPECTED_TABLE_WORD, "wave64={wave64} table load");
+        assert_eq!(mem[&(OUT + 4)], DATA, "wave64={wave64} sibling lane data");
+    }
+
+    // Also test constant-SGPR lane indices (k = 2, data = 5) and overwrite
+    // clearing provenance so subsequent ordinary VALU on v5 succeeds.
+    // Using const SGPRs keeps `v_writelane_b32`/`v_readlane_b32` in the IR
+    // (bypassing `ir::unspill`).
+    let mut overwrite_words = Vec::new();
+    overwrite_words.extend(s_mov_lit(6, 2));
+    overwrite_words.extend(s_mov_lit(7, 5));
+    overwrite_words.extend(v_writelane(5, 0, 6)); // spill s0 into lane 2
+    overwrite_words.extend(v_writelane(5, 1, 7)); // spill s1 into lane 5
+    overwrite_words.extend(v_writelane(5, 1, 6)); // overwrite lane 2 with ordinary data s1
+    overwrite_words.push(v_add_nc_u32(6, 1, 5)); // now legal: no live pointer lane in v5
+    overwrite_words.extend(v_readlane(13, 6, 6));
+    overwrite_words.push(v_mov_const(0, 128));
+    overwrite_words.push(v_mov_sgpr(1, 13));
+    overwrite_words.extend(global_store(0, 1, 20, 0));
+    overwrite_words.push(0xBF81_0000);
+    let prog = build(&overwrite_words, false);
+    let module = emit_compute_root(
+        &prog,
+        &no_io(),
+        &spill_table_root(),
+        &spill_table_bindings(),
+        [32, 1, 1],
+        0,
+    )
+    .expect("overwrite clears lane provenance");
+    assert_eq!(module.required_subgroup_size, Some(32));
+    let mut mem = std::collections::BTreeMap::new();
+    let push = [
+        TABLE as u32,
+        (TABLE >> 32) as u32,
+        123,
+        0,
+        OUT as u32,
+        (OUT >> 32) as u32,
+    ];
+    eval_spirv_wave(&module.words, &push, 32, &mut mem);
+    assert_eq!(mem[&OUT], 246);
+}
+
+#[test]
+fn table_ptr_spill_across_branch_and_loop_vgpr_phi() {
+    const TABLE: u64 = 0x0000_0001_0000_3000;
+    const OUT: u64 = 0x0000_0002_0000_5000;
+    const TABLE_WORD: u32 = 0x1357_9BDF;
+
+    // 1. Branch diamond: both arms spill TablePtr32 to lane 2 and distinct data to lane 5.
+    // Using const SGPRs (s6 = 2, s7 = 5) keeps `v_writelane_b32`/`v_readlane_b32` in the IR.
+    let mut branch_words = Vec::new();
+    branch_words.extend(s_mov_lit(6, 2));
+    branch_words.extend(s_mov_lit(7, 5));
+    branch_words.push(s_cmp_eq_u32(1, 128)); // if s1 == 0
+    branch_words.push(s_cbranch_scc0(7)); // jump to else (+7 dwords)
+    // then:
+    branch_words.extend(v_writelane(5, 0, 6)); // spill s0 into lane 2
+    branch_words.extend(s_mov_lit(9, 0x1111_2222));
+    branch_words.extend(v_writelane(5, 9, 7)); // spill 0x1111_2222 into lane 5
+    branch_words.push(s_branch(6)); // jump to merge (+6 dwords)
+    // else:
+    branch_words.extend(v_writelane(5, 0, 6)); // spill s0 into lane 2
+    branch_words.extend(s_mov_lit(9, 0x3333_4444));
+    branch_words.extend(v_writelane(5, 9, 7)); // spill 0x3333_4444 into lane 5
+    // merge: VGPR phi for v5 preserves Ptr(Table(0)) at lane 2
+    branch_words.extend(v_readlane(10, 5, 6));
+    branch_words.push(s_mov_const(11, 128));
+    branch_words.extend(s_load(0, 12, 10, 0));
+    branch_words.extend(v_readlane(13, 5, 7));
+    branch_words.push(v_mov_const(0, 128));
+    branch_words.push(v_mov_sgpr(1, 12));
+    branch_words.extend(global_store(0, 1, 20, 0));
+    branch_words.push(v_mov_sgpr(1, 13));
+    branch_words.extend(global_store(0, 1, 20, 4));
+    branch_words.push(0xBF81_0000);
+    let prog = build(&branch_words, false);
+    let module = emit_compute_root(
+        &prog,
+        &no_io(),
+        &spill_table_root(),
+        &spill_table_bindings(),
+        [32, 1, 1],
+        0,
+    )
+    .expect("branch VGPR phi spill");
+    assert_eq!(module.required_subgroup_size, Some(32));
+    for (cond, want_data) in [(0u32, 0x1111_2222u32), (1u32, 0x3333_4444u32)] {
+        let mut mem = std::collections::BTreeMap::new();
+        mem.insert(TABLE, TABLE_WORD);
+        let push = [
+            TABLE as u32,
+            (TABLE >> 32) as u32,
+            cond,
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+        ];
+        eval_spirv_wave(&module.words, &push, 32, &mut mem);
+        assert_eq!(mem[&OUT], TABLE_WORD, "branch cond={cond} table load");
+        assert_eq!(mem[&(OUT + 4)], want_data, "branch cond={cond} data lane");
+    }
+
+    // 2. Loop: spill TablePtr32 into lane 2 before loop; loop increments lane 5
+    //    three times and reloads TablePtr32 inside the loop body & after exit.
+    let mut loop_words = Vec::new();
+    loop_words.extend(s_mov_lit(6, 2));
+    loop_words.extend(s_mov_lit(7, 5));
+    loop_words.extend(v_writelane(5, 0, 6)); // spill s0 into lane 2
+    loop_words.push(s_mov_const(9, 128)); // s9 = 0 (counter)
+    loop_words.extend(v_writelane(5, 9, 7)); // spill counter into lane 5
+    // loop header:
+    loop_words.extend(v_readlane(14, 5, 7));
+    loop_words.push(0x800E_810E); // s_add_u32 s14, s14, 1
+    loop_words.extend(v_writelane(5, 14, 7));
+    loop_words.push(s_cmp_eq_u32(14, 128 + 3)); // until counter == 3
+    loop_words.push(s_cbranch_scc0(-7)); // back to loop header (rel = -7 dwords)
+    // exit: reload pointer from lane 2 and counter from lane 5
+    loop_words.extend(v_readlane(10, 5, 6));
+    loop_words.push(s_mov_const(11, 128));
+    loop_words.extend(s_load(0, 12, 10, 0));
+    loop_words.extend(v_readlane(13, 5, 7));
+    loop_words.push(v_mov_const(0, 128));
+    loop_words.push(v_mov_sgpr(1, 12));
+    loop_words.extend(global_store(0, 1, 20, 0));
+    loop_words.push(v_mov_sgpr(1, 13));
+    loop_words.extend(global_store(0, 1, 20, 4));
+    loop_words.push(0xBF81_0000);
+    let loop_prog = build(&loop_words, true);
+    let loop_mod = emit_compute_root(
+        &loop_prog,
+        &no_io(),
+        &spill_table_root(),
+        &spill_table_bindings(),
+        [64, 1, 1],
+        0,
+    )
+    .expect("loop VGPR phi spill wave64");
+    assert_eq!(loop_mod.required_subgroup_size, Some(64));
+    let mut mem = std::collections::BTreeMap::new();
+    mem.insert(TABLE, TABLE_WORD);
+    let push = [
+        TABLE as u32,
+        (TABLE >> 32) as u32,
+        0,
+        0,
+        OUT as u32,
+        (OUT >> 32) as u32,
+    ];
+    eval_spirv_wave(&loop_mod.words, &push, 64, &mut mem);
+    assert_eq!(mem[&OUT], TABLE_WORD, "loop table load");
+    assert_eq!(mem[&(OUT + 4)], 3, "loop counter lane");
+}
+
+#[test]
+fn table_ptr_writelane_readlane_refusals() {
+    let root = spill_table_root();
+    let bindings = spill_table_bindings();
+
+    let lane_sgpr = s_mov_lit(6, 2);
+    let spill_v5 = v_writelane(5, 0, 6);
+    let mixed_branch = |tail: &[u32]| -> Vec<u32> {
+        let mut w = vec![
+            lane_sgpr[0],
+            lane_sgpr[1],
+            s_cmp_eq_u32(1, 128),
+            s_cbranch_scc0(3),
+            spill_v5[0],
+            spill_v5[1],
+            s_branch(2),
+            v_writelane(5, 1, 6)[0],
+            v_writelane(5, 1, 6)[1],
+        ];
+        w.extend_from_slice(tail);
+        w.push(0xBF81_0000);
+        w
+    };
+
+    let mut cases: Vec<(&str, Vec<u32>)> = vec![
+        (
+            "writelane root pointer with dynamic lane",
+            vec![
+                v_writelane(5, 0, 1)[0],
+                v_writelane(5, 0, 1)[1],
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "writelane root pointer as lane index",
+            vec![
+                v_writelane(5, 1, 0)[0],
+                v_writelane(5, 1, 0)[1],
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "writelane dynamic lane onto pointer-bearing VGPR",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_writelane(5, 1, 1)[0],
+                v_writelane(5, 1, 1)[1],
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "readlane dynamic lane from pointer-bearing VGPR",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_readlane(10, 5, 1)[0],
+                v_readlane(10, 5, 1)[1],
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "readlane mixed lane from branch VGPR phi",
+            mixed_branch(&[v_readlane(10, 5, 6)[0], v_readlane(10, 5, 6)[1]]),
+        ),
+        (
+            "VALU reading mixed branch VGPR phi",
+            mixed_branch(&[v_add_nc_u32(6, 128 + 1, 5)]),
+        ),
+        (
+            "readlane pointer into VCC_LO",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_readlane(crate::ir::VCC as u32, 5, 6)[0],
+                v_readlane(crate::ir::VCC as u32, 5, 6)[1],
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "readlane pointer into EXEC_LO",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_readlane(crate::ir::EXEC as u32, 5, 6)[0],
+                v_readlane(crate::ir::EXEC as u32, 5, 6)[1],
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "readlane pointer into M0",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_readlane(crate::ir::M0 as u32, 5, 6)[0],
+                v_readlane(crate::ir::M0 as u32, 5, 6)[1],
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "readlane pointer into Ty::Bool SGPR",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_readlane(10, 5, 6)[0],
+                v_readlane(10, 5, 6)[1],
+                s_mov_const(11, 128),
+                0xBEFE_040A, // s_mov_b64 exec, s[10:11] -> promotes s10 to Ty::Bool
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "v_add_nc_u32 reading pointer-bearing VGPR",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_add_nc_u32(7, 128 + 1, 5),
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "v_mov_b32 reading pointer-bearing VGPR",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_mov_sgpr(7, 256 + 5),
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "global_store reading pointer-bearing VGPR",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                v_mov_const(0, 128),
+                global_store(0, 5, 20, 0)[0],
+                global_store(0, 5, 20, 0)[1],
+                0xBF81_0000,
+            ],
+        ),
+        (
+            "v_readfirstlane_b32 reading pointer-bearing VGPR",
+            vec![
+                lane_sgpr[0],
+                lane_sgpr[1],
+                spill_v5[0],
+                spill_v5[1],
+                0x7E14_0505, // v_readfirstlane_b32 s10, v5
+                0xBF81_0000,
+            ],
+        ),
+    ];
+
+    for (label, words) in cases.drain(..) {
+        assert_eq!(
+            root_refusal(&build(&words, false), &no_io(), &root, &bindings),
+            "table pointer read as data",
+            "{label}"
+        );
+    }
+}

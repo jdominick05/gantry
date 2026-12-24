@@ -72,6 +72,174 @@ enum PtrState {
     Bottom,
 }
 
+/// Per-constant-lane root-pointer provenance inside a VGPR SSA value.
+/// `Ptr(class)` means every reaching path placed the same root pointer `class`
+/// in lane `k`; `Mixed(class)` means lane `k` may hold a root pointer on some
+/// path and ordinary data or a different pointer class on another path, or a
+/// dynamic-lane write touched this VGPR while a lane was pointer-bearing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LanePtrState {
+    Ptr(PtrClass),
+    Mixed(PtrClass),
+}
+
+impl LanePtrState {
+    pub(super) fn class(self) -> PtrClass {
+        match self {
+            LanePtrState::Ptr(c) | LanePtrState::Mixed(c) => c,
+        }
+    }
+}
+
+pub(super) type VgprLanePtrs = HashMap<Value, BTreeMap<u32, LanePtrState>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LaneLat {
+    Top,
+    Ptr(PtrClass),
+    Data,
+    Mixed(PtrClass),
+}
+
+fn ptr_class_key(c: PtrClass) -> (u8, usize) {
+    match c {
+        PtrClass::Table(m) => (0, m),
+        PtrClass::Heap(m) => (1, m),
+        PtrClass::HeapHi(m) => (2, m),
+    }
+}
+
+fn min_ptr_class(a: PtrClass, b: PtrClass) -> PtrClass {
+    if ptr_class_key(a) <= ptr_class_key(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn meet_lane(a: LaneLat, b: LaneLat) -> LaneLat {
+    match (a, b) {
+        (LaneLat::Top, x) | (x, LaneLat::Top) => x,
+        (LaneLat::Data, LaneLat::Data) => LaneLat::Data,
+        (LaneLat::Ptr(c1), LaneLat::Ptr(c2)) if c1 == c2 => LaneLat::Ptr(c1),
+        (LaneLat::Mixed(c1), LaneLat::Mixed(c2)) => LaneLat::Mixed(min_ptr_class(c1, c2)),
+        (LaneLat::Mixed(c1), LaneLat::Ptr(c2)) | (LaneLat::Ptr(c2), LaneLat::Mixed(c1)) => {
+            LaneLat::Mixed(min_ptr_class(c1, c2))
+        }
+        (LaneLat::Mixed(c), _) | (_, LaneLat::Mixed(c)) => LaneLat::Mixed(c),
+        (LaneLat::Ptr(c1), LaneLat::Ptr(c2)) => LaneLat::Mixed(min_ptr_class(c1, c2)),
+        (LaneLat::Ptr(c), _) | (_, LaneLat::Ptr(c)) => LaneLat::Mixed(c),
+    }
+}
+
+fn ptr_to_lane(state: PtrState) -> LaneLat {
+    match state {
+        PtrState::Top => LaneLat::Top,
+        PtrState::Ptr(c) => LaneLat::Ptr(c),
+        PtrState::Bottom => LaneLat::Data,
+    }
+}
+
+fn lane_to_ptr(state: LaneLat) -> PtrState {
+    match state {
+        LaneLat::Top => PtrState::Top,
+        LaneLat::Ptr(c) => PtrState::Ptr(c),
+        LaneLat::Data | LaneLat::Mixed(_) => PtrState::Bottom,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct VgprLat {
+    default: LaneLat,
+    lanes: BTreeMap<u32, LaneLat>,
+}
+
+impl VgprLat {
+    fn top() -> Self {
+        Self {
+            default: LaneLat::Top,
+            lanes: BTreeMap::new(),
+        }
+    }
+
+    fn data() -> Self {
+        Self {
+            default: LaneLat::Data,
+            lanes: BTreeMap::new(),
+        }
+    }
+
+    fn get(&self, lane: u32) -> LaneLat {
+        self.lanes.get(&lane).copied().unwrap_or(self.default)
+    }
+
+    fn set(&mut self, lane: u32, state: LaneLat) {
+        if state == self.default {
+            self.lanes.remove(&lane);
+        } else {
+            self.lanes.insert(lane, state);
+        }
+    }
+
+    fn meet(&self, other: &Self) -> Self {
+        let default = meet_lane(self.default, other.default);
+        let mut lanes = BTreeMap::new();
+        for &k in self.lanes.keys().chain(other.lanes.keys()) {
+            let m = meet_lane(self.get(k), other.get(k));
+            if m != default {
+                lanes.insert(k, m);
+            }
+        }
+        Self { default, lanes }
+    }
+
+    fn promote_all_ptr_to_mixed(&mut self) {
+        for state in self.lanes.values_mut() {
+            if let LaneLat::Ptr(c) = *state {
+                *state = LaneLat::Mixed(c);
+            }
+        }
+    }
+}
+
+/// Whether `reg`/`dst_val` is an ordinary scalar destination that may hold a
+/// root pointer (not VCC, EXEC, M0, or a `Ty::Bool` mask value).
+pub(super) fn is_ordinary_root_ptr_dst(
+    reg: Reg,
+    dst_val: Value,
+    types: &HashMap<Value, Ty>,
+) -> bool {
+    matches!(
+        reg,
+        Reg::S(dst) if !is_vcc_reg(Reg::S(dst)) && !is_exec_reg(Reg::S(dst)) && dst != crate::ir::M0
+    ) && types.get(&dst_val).copied().unwrap_or(Ty::U32) != Ty::Bool
+}
+
+/// Resolve a constant scalar lane index `c & (W - 1)` for `v_writelane_b32`
+/// and `v_readlane_b32` from an inline constant, literal, NULL, or `const_u32`.
+pub(super) fn resolve_const_lane(
+    inst: &Inst,
+    op: &Operand,
+    const_u32: &HashMap<Value, u32>,
+    wave64: bool,
+) -> Option<u32> {
+    let raw = inline_bits(op).or_else(|| match *op {
+        Operand::Literal(bits) => Some(bits),
+        Operand::Scalar { code, .. } if code == crate::gfx10::NULL => Some(0),
+        Operand::Scalar { code, dwords: 1 }
+            if !is_vcc_reg(Reg::S(code))
+                && !is_exec_reg(Reg::S(code))
+                && code != crate::ir::M0 =>
+        {
+            inst.read(Reg::S(code))
+                .and_then(|v| const_u32.get(&v).copied())
+        }
+        _ => None,
+    })?;
+    let mask = if wave64 { 63 } else { 31 };
+    Some(raw & mask)
+}
+
 fn meet_ptr(a: PtrState, b: PtrState) -> PtrState {
     match (a, b) {
         (PtrState::Top, x) | (x, PtrState::Top) => x,
@@ -462,16 +630,21 @@ fn augment_root_const_u32(
 }
 
 /// Propagate root-block pointers (the 1-SGPR 32-bit table pointers
-/// `TablePtr32`/`SamplerTablePtr32` and the heap roots of RFC 0013) across `s_mov_b32` copies and uniform phis via an optimistic lattice, and
-/// collect constant SGPR/VGPR values via `collect_const_u32`.
+/// `TablePtr32`/`SamplerTablePtr32` and the heap roots of RFC 0013) across
+/// `s_mov_b32` copies, uniform scalar phis, and constant-lane
+/// `v_writelane_b32` / `v_readlane_b32` SGPR spills (including VGPR phis) via
+/// an optimistic combined scalar+lane lattice, and collect constant SGPR/VGPR
+/// values via `collect_const_u32`.
 pub(super) fn analyze_root_ptrs(
     program: &Program,
     sgprs: &[(u8, Value, PushSource)],
     uninit_entry_sgprs: &std::collections::HashSet<Value>,
+    types: &HashMap<Value, Ty>,
     entry_preheader: bool,
     uses_exec: bool,
-) -> (HashMap<Value, PtrClass>, HashMap<Value, u32>) {
+) -> (HashMap<Value, PtrClass>, VgprLanePtrs, HashMap<Value, u32>) {
     let mut ptr_state: HashMap<Value, PtrState> = HashMap::new();
+    let mut vgpr_state: HashMap<Value, VgprLat> = HashMap::new();
     let mut const_u32 = collect_const_u32(program, uses_exec);
     augment_root_const_u32(program, &mut const_u32, uninit_entry_sgprs);
     for &(_, value, source) in sgprs {
@@ -487,22 +660,63 @@ pub(super) fn analyze_root_ptrs(
     }
     for block in &program.blocks {
         for phi in &block.phis {
-            ptr_state.insert(phi.value, PtrState::Top);
+            if matches!(phi.reg, Reg::V(_)) {
+                vgpr_state.insert(phi.value, VgprLat::top());
+            } else {
+                ptr_state.insert(phi.value, PtrState::Top);
+            }
         }
         for inst in &block.insts {
-            if inst.name() != "s_mov_b32" {
-                continue;
-            }
-            let [(Reg::S(dst), dst_val)] = inst.writes.as_slice() else {
-                continue;
-            };
-            if is_vcc_reg(Reg::S(*dst)) || is_exec_reg(Reg::S(*dst)) || *dst == crate::ir::M0 {
-                continue;
-            }
-            if let Some(Operand::Scalar { code, .. }) = operands(inst).first().copied()
-                && inst.read(Reg::S(code)).is_some()
-            {
-                ptr_state.insert(*dst_val, PtrState::Top);
+            match inst.name() {
+                "s_mov_b32" => {
+                    let [(Reg::S(dst), dst_val)] = inst.writes.as_slice() else {
+                        continue;
+                    };
+                    if is_vcc_reg(Reg::S(*dst))
+                        || is_exec_reg(Reg::S(*dst))
+                        || *dst == crate::ir::M0
+                    {
+                        continue;
+                    }
+                    if let Some(Operand::Scalar { code, .. }) = operands(inst).first().copied()
+                        && inst.read(Reg::S(code)).is_some()
+                    {
+                        ptr_state.insert(*dst_val, PtrState::Top);
+                    }
+                }
+                "v_readlane_b32" => {
+                    let sources = operands(inst);
+                    if sources.len() < 2
+                        || resolve_const_lane(inst, &sources[1], &const_u32, program.wave64)
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    let Operand::Vector { reg, dwords: 1 } = sources[0] else {
+                        continue;
+                    };
+                    if inst.read(Reg::V(reg)).is_none() {
+                        continue;
+                    }
+                    let [(dst_reg, dst_val)] = inst.writes.as_slice() else {
+                        continue;
+                    };
+                    if is_ordinary_root_ptr_dst(*dst_reg, *dst_val, types) {
+                        ptr_state.insert(*dst_val, PtrState::Top);
+                    }
+                }
+                "v_writelane_b32" => {
+                    let sources = operands(inst);
+                    if sources.len() < 2 {
+                        continue;
+                    }
+                    if let Some((_, dst_val)) =
+                        inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                    {
+                        vgpr_state.insert(*dst_val, VgprLat::top());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -510,48 +724,142 @@ pub(super) fn analyze_root_ptrs(
     let state_of = |states: &HashMap<Value, PtrState>, value: Value| {
         states.get(&value).copied().unwrap_or(PtrState::Bottom)
     };
+    let vgpr_state_of = |states: &HashMap<Value, VgprLat>, value: Value| {
+        states.get(&value).cloned().unwrap_or_else(VgprLat::data)
+    };
     let mut changed = true;
     while changed {
         changed = false;
         for block in &program.blocks {
             for inst in &block.insts {
-                if inst.name() != "s_mov_b32" {
-                    continue;
-                }
-                let [(Reg::S(dst), dst_val)] = inst.writes.as_slice() else {
-                    continue;
-                };
-                if is_vcc_reg(Reg::S(*dst)) || is_exec_reg(Reg::S(*dst)) || *dst == crate::ir::M0 {
-                    continue;
-                }
-                let Some(Operand::Scalar { code, .. }) = operands(inst).first().copied() else {
-                    continue;
-                };
-                if let Some(src_val) = inst.read(Reg::S(code)) {
-                    let next = state_of(&ptr_state, src_val);
-                    if next != state_of(&ptr_state, *dst_val) {
-                        ptr_state.insert(*dst_val, next);
-                        changed = true;
+                match inst.name() {
+                    "s_mov_b32" => {
+                        let [(Reg::S(dst), dst_val)] = inst.writes.as_slice() else {
+                            continue;
+                        };
+                        if is_vcc_reg(Reg::S(*dst))
+                            || is_exec_reg(Reg::S(*dst))
+                            || *dst == crate::ir::M0
+                        {
+                            continue;
+                        }
+                        let Some(Operand::Scalar { code, .. }) = operands(inst).first().copied()
+                        else {
+                            continue;
+                        };
+                        if let Some(src_val) = inst.read(Reg::S(code)) {
+                            let next = state_of(&ptr_state, src_val);
+                            if next != state_of(&ptr_state, *dst_val) {
+                                ptr_state.insert(*dst_val, next);
+                                changed = true;
+                            }
+                        }
                     }
+                    "v_writelane_b32" => {
+                        let sources = operands(inst);
+                        if sources.len() < 2 {
+                            continue;
+                        }
+                        let Some(&(Reg::V(dst_vgpr), dst_val)) =
+                            inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                        else {
+                            continue;
+                        };
+                        let mut next = inst
+                            .read(Reg::V(dst_vgpr))
+                            .map_or_else(VgprLat::data, |old| vgpr_state_of(&vgpr_state, old));
+                        if let Some(k) =
+                            resolve_const_lane(inst, &sources[1], &const_u32, program.wave64)
+                        {
+                            let src_state = match sources[0] {
+                                Operand::Scalar { code, dwords: 1 } => inst
+                                    .read(Reg::S(code))
+                                    .map_or(LaneLat::Data, |sv| {
+                                        ptr_to_lane(state_of(&ptr_state, sv))
+                                    }),
+                                _ => LaneLat::Data,
+                            };
+                            next.set(k, src_state);
+                        } else {
+                            // Dynamic lane index: preserve and taint any live
+                            // pointer provenance so downstream reads fail closed.
+                            next.promote_all_ptr_to_mixed();
+                        }
+                        if next != vgpr_state_of(&vgpr_state, dst_val) {
+                            vgpr_state.insert(dst_val, next);
+                            changed = true;
+                        }
+                    }
+                    "v_readlane_b32" => {
+                        let sources = operands(inst);
+                        if sources.len() < 2 {
+                            continue;
+                        }
+                        let Some(k) =
+                            resolve_const_lane(inst, &sources[1], &const_u32, program.wave64)
+                        else {
+                            continue;
+                        };
+                        let Operand::Vector { reg, dwords: 1 } = sources[0] else {
+                            continue;
+                        };
+                        let Some(src_val) = inst.read(Reg::V(reg)) else {
+                            continue;
+                        };
+                        let [(dst_reg, dst_val)] = inst.writes.as_slice() else {
+                            continue;
+                        };
+                        if !is_ordinary_root_ptr_dst(*dst_reg, *dst_val, types) {
+                            continue;
+                        }
+                        let next = lane_to_ptr(vgpr_state_of(&vgpr_state, src_val).get(k));
+                        if next != state_of(&ptr_state, *dst_val) {
+                            ptr_state.insert(*dst_val, next);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             let is_entry = entry_preheader && std::ptr::eq(block, &program.blocks[0]);
             for phi in &block.phis {
-                let mut next = PtrState::Top;
-                if is_entry {
-                    let entry_state = program
-                        .inputs
-                        .iter()
-                        .find(|(reg, _)| *reg == phi.reg)
-                        .map_or(PtrState::Bottom, |&(_, val)| state_of(&ptr_state, val));
-                    next = meet_ptr(next, entry_state);
-                }
-                for &arg in &phi.args {
-                    next = meet_ptr(next, state_of(&ptr_state, arg));
-                }
-                if next != state_of(&ptr_state, phi.value) {
-                    ptr_state.insert(phi.value, next);
-                    changed = true;
+                if matches!(phi.reg, Reg::V(_)) {
+                    let mut next = VgprLat::top();
+                    if is_entry {
+                        let entry_state = program
+                            .inputs
+                            .iter()
+                            .find(|(reg, _)| *reg == phi.reg)
+                            .map_or_else(VgprLat::data, |&(_, val)| {
+                                vgpr_state_of(&vgpr_state, val)
+                            });
+                        next = next.meet(&entry_state);
+                    }
+                    for &arg in &phi.args {
+                        let arg_state = vgpr_state_of(&vgpr_state, arg);
+                        next = next.meet(&arg_state);
+                    }
+                    if next != vgpr_state_of(&vgpr_state, phi.value) {
+                        vgpr_state.insert(phi.value, next);
+                        changed = true;
+                    }
+                } else {
+                    let mut next = PtrState::Top;
+                    if is_entry {
+                        let entry_state = program
+                            .inputs
+                            .iter()
+                            .find(|(reg, _)| *reg == phi.reg)
+                            .map_or(PtrState::Bottom, |&(_, val)| state_of(&ptr_state, val));
+                        next = meet_ptr(next, entry_state);
+                    }
+                    for &arg in &phi.args {
+                        next = meet_ptr(next, state_of(&ptr_state, arg));
+                    }
+                    if next != state_of(&ptr_state, phi.value) {
+                        ptr_state.insert(phi.value, next);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -563,7 +871,23 @@ pub(super) fn analyze_root_ptrs(
             PtrState::Top | PtrState::Bottom => None,
         })
         .collect();
-    (root_ptrs, const_u32)
+    let vgpr_lane_ptrs = vgpr_state
+        .into_iter()
+        .filter_map(|(value, lat)| {
+            debug_assert!(matches!(lat.default, LaneLat::Top | LaneLat::Data));
+            let lanes: BTreeMap<u32, LanePtrState> = lat
+                .lanes
+                .into_iter()
+                .filter_map(|(k, s)| match s {
+                    LaneLat::Ptr(c) => Some((k, LanePtrState::Ptr(c))),
+                    LaneLat::Mixed(c) => Some((k, LanePtrState::Mixed(c))),
+                    LaneLat::Top | LaneLat::Data => None,
+                })
+                .collect();
+            (!lanes.is_empty()).then_some((value, lanes))
+        })
+        .collect();
+    (root_ptrs, vgpr_lane_ptrs, const_u32)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
