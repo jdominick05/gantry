@@ -536,6 +536,7 @@ fn s5_adversarial_refusals_keep_exact_names() {
         dispatch_merge: None,
         dispatch_x: false,
         to_return: false,
+        to_unreachable: false,
         from_dispatch: false,
         carried: Vec::new(),
         selection_x: false,

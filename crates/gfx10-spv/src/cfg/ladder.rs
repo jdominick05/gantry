@@ -1120,7 +1120,9 @@ pub(super) fn check_ladder_loops_post_dispatch(
                             .selection_header
                             .is_some_and(|h| plan.loop_step_owns_block(c, h))
                         && ((mm.to_return && multi_exit && c_join.is_none())
+                            || mm.to_unreachable
                             || (!mm.to_return
+                                && !mm.to_unreachable
                                 && mm.after < n
                                 && (plan.loop_step_owns_block(c, mm.after)
                                     || c_join == Some(mm.after)))))

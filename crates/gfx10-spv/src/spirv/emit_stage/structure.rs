@@ -674,6 +674,10 @@ impl StageEmit<'_> {
             writer.op(OP_RETURN, &[]);
             return Ok(());
         }
+        if merge.to_unreachable {
+            writer.op(OP_UNREACHABLE, &[]);
+            return Ok(());
+        }
         let after = merge.after;
         let after_block = &self.program.blocks[after];
         for phi in &after_block.phis {

@@ -863,6 +863,7 @@ fn arm_ladder_retargeted_to_selection_x_and_kept_refusals_in_cfg() {
         dispatch_merge: None,
         dispatch_x: false,
         to_return: false,
+        to_unreachable: false,
         from_dispatch: false,
         carried: Vec::new(),
         selection_x: true,
@@ -1470,4 +1471,442 @@ fn allocate_refuses_a_virtual_exit_merge_for_a_header_inside_a_loop() {
         other => panic!("expected the nest refusal, got {other:?}"),
     }
     assert!(plan.merges.is_empty(), "nothing was allocated");
+}
+
+#[test]
+fn in_loop_all_exit_selection_with_inner_multi_exit_loop_plans() {
+    // Issue #81 acceptance test 1:
+    // Outer synthetic multi-exit loop L (header = 1, latches = [3, 7],
+    // successors = [8, 9], join = 10).
+    // Selection header 2 inside L.body branches to 4 and 3:
+    // - 3 exits to Continue(L) (1) or Merge(L) (8)
+    // - 4 enters inner multi-exit loop 5..6 (exits 11, 12 -> join 7 inside L.body),
+    //   and 7 exits to Continue(L) (1) or Merge(L) (9).
+    let p = graph(&[
+        Exit::Jump(1), // 0: entry
+        Exit::Branch {
+            // 1: outer loop header L
+            taken: 2,
+            not_taken: 8,
+        },
+        Exit::Branch {
+            // 2: selection header H inside L.body
+            taken: 4,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            // 3: arm A -> Continue(L) or Merge(L)
+            taken: 1,
+            not_taken: 8,
+        },
+        Exit::Jump(5), // 4: arm B -> inner loop header
+        Exit::Branch {
+            // 5: inner multi-exit loop header
+            taken: 6,
+            not_taken: 11,
+        },
+        Exit::Branch {
+            // 6: inner multi-exit loop latch
+            taken: 5,
+            not_taken: 12,
+        },
+        Exit::Branch {
+            // 7: inner loop join (still in L.body) -> Continue(L) or Merge(L)
+            taken: 1,
+            not_taken: 9,
+        },
+        Exit::Jump(10), // 8: outer exit 1
+        Exit::Jump(10), // 9: outer exit 2
+        Exit::End,      // 10: outer join
+        Exit::Jump(7),  // 11: inner exit 1
+        Exit::Jump(7),  // 12: inner exit 2
+    ]);
+    let n = p.blocks.len();
+    let structured = plan(&p).expect("in-loop all-exit selection must plan");
+    let merge = structured
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(2))
+        .expect("selection header 2 gets a synthetic merge");
+    assert!(merge.to_unreachable, "expected to_unreachable: {merge:?}");
+    assert!(!merge.to_return);
+    assert_eq!(merge.after, n);
+    assert_eq!(merge.join, None);
+    assert!(merge.from_blocks.is_empty());
+    assert!(merge.from_merges.is_empty());
+    assert_eq!(structured.selection[2], Some(merge.node));
+    let outer = structured.loops.iter().find(|lp| lp.header == 1).expect("outer loop");
+    assert!(outer.synthetic);
+    let pos = |node: Node| {
+        structured
+            .nodes
+            .iter()
+            .position(|&x| x == node)
+            .unwrap_or_else(|| panic!("node {node:?} missing from {:?}", structured.nodes))
+    };
+    let h_pos = pos(Node::Block(2));
+    let m_pos = pos(Node::Merge(merge.node));
+    assert!(h_pos < m_pos, "header precedes unreachable merge");
+    for &b in &merge.selection_region {
+        let b_pos = pos(Node::Block(b));
+        assert!(
+            h_pos < b_pos && b_pos < m_pos,
+            "region block {b} should lie between header and merge"
+        );
+    }
+    assert!(
+        m_pos < pos(Node::Continue(0)),
+        "unreachable merge precedes outer continue"
+    );
+    assert!(
+        m_pos < pos(Node::Merge(outer.merge)),
+        "unreachable merge precedes outer merge"
+    );
+}
+
+#[test]
+fn in_loop_all_exit_selection_in_ordinary_loop_plans() {
+    // Issue #81 acceptance test 2:
+    // Ordinary single-exit outer loop L (header = 1, single exit = 5).
+    // Selection header 2 inside L.body:
+    //   arm 3 -> Continue(L) (1)
+    //   arm 4 -> Continue(L) (1) or Merge(L) (5)
+    let p = graph(&[
+        Exit::Jump(1), // 0
+        Exit::Branch {
+            // 1: ordinary outer loop header
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            // 2: selection header H
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Jump(1), // 3: continue L
+        Exit::Branch {
+            // 4: continue L or break L (stays inside L.body)
+            taken: 1,
+            not_taken: 5,
+        },
+        Exit::End, // 5: outer merge (single exit)
+    ]);
+    let structured = plan(&p).expect("ordinary-loop all-exit selection must plan");
+    let outer = &structured.loops[0];
+    assert!(!outer.synthetic, "outer loop must stay ordinary");
+    assert_eq!(outer.merge, 5);
+}
+
+#[test]
+fn in_loop_all_exit_selection_in_ordinary_loop_allocates_unreachable_merge() {
+    // Ordinary single-exit outer loop L (header = 1, single exit = 9)
+    // where selection header 2 has an inner multi-exit loop in arm 3
+    // and arm 8 continues L. Both arms leave L.body; H gets a
+    // `to_unreachable` synthetic merge.
+    let p = graph(&[
+        Exit::Jump(1), // 0
+        Exit::Branch {
+            // 1: ordinary outer loop header
+            taken: 2,
+            not_taken: 9,
+        },
+        Exit::Branch {
+            // 2: selection header H
+            taken: 3,
+            not_taken: 8,
+        },
+        Exit::Branch {
+            // 3: inner multi-exit loop header
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            // 4: inner multi-exit loop latch
+            taken: 3,
+            not_taken: 6,
+        },
+        Exit::Jump(7), // 5: inner exit 1
+        Exit::Jump(7), // 6: inner exit 2
+        Exit::Branch {
+            // 7: inner join in L.body -> Continue(L) or Merge(L)
+            taken: 1,
+            not_taken: 9,
+        },
+        Exit::Jump(1), // 8: arm B -> Continue(L)
+        Exit::End,     // 9: ordinary outer loop merge
+    ]);
+    let n = p.blocks.len();
+    let structured = plan(&p).expect("ordinary-loop all-exit selection must plan");
+    let outer = &structured.loops[0];
+    assert!(!outer.synthetic, "outer loop stays ordinary");
+    assert_eq!(outer.merge, 9);
+    let merge = structured
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(2))
+        .expect("selection header 2 gets a synthetic merge");
+    assert!(merge.to_unreachable);
+    assert_eq!(merge.after, n);
+    let pos = |node: Node| structured.nodes.iter().position(|&x| x == node).unwrap();
+    assert!(pos(Node::Block(2)) < pos(Node::Merge(merge.node)));
+    assert!(pos(Node::Merge(merge.node)) < pos(Node::Continue(0)));
+    assert!(pos(Node::Merge(merge.node)) < pos(Node::Block(9)));
+}
+
+#[test]
+fn nested_all_exit_selections_inside_loop_plan() {
+    // Issue #81 acceptance test 3:
+    // Outer synthetic multi-exit loop L (header = 1, successors = [11, 12], join = 13).
+    // H_outer (2) -> H_inner (3), arm_c (10 -> Continue(L) or Merge(L)).
+    // H_inner (3) -> arm_b (4 -> Continue(L)), arm_a (5 -> inner multi-exit loop 6..7
+    //   exiting to 8, 9 -> join 14 inside L.body -> Continue(L) or Merge(L)).
+    let p = graph(&[
+        Exit::Jump(1), // 0: entry
+        Exit::Branch {
+            // 1: outer loop header L
+            taken: 2,
+            not_taken: 11,
+        },
+        Exit::Branch {
+            // 2: H_outer
+            taken: 3,
+            not_taken: 10,
+        },
+        Exit::Branch {
+            // 3: H_inner
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Jump(1), // 4: arm_b -> Continue(L)
+        Exit::Jump(6), // 5: arm_a -> inner multi-exit loop
+        Exit::Branch {
+            // 6: inner loop header
+            taken: 7,
+            not_taken: 8,
+        },
+        Exit::Branch {
+            // 7: inner loop latch
+            taken: 6,
+            not_taken: 9,
+        },
+        Exit::Jump(14), // 8: inner exit 1
+        Exit::Jump(14), // 9: inner exit 2
+        Exit::Branch {
+            // 10: arm_c -> Continue(L) or Merge(L)
+            taken: 1,
+            not_taken: 11,
+        },
+        Exit::Jump(13), // 11: outer exit 1
+        Exit::Jump(13), // 12: outer exit 2
+        Exit::End,      // 13: outer join
+        Exit::Branch {
+            // 14: inner join inside L.body -> Continue(L) or Merge(L)
+            taken: 1,
+            not_taken: 12,
+        },
+    ]);
+    let structured = plan(&p).expect("nested all-exit selections must plan");
+    let m_outer = structured
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(2))
+        .expect("H_outer gets to_unreachable merge");
+    let m_inner = structured
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(3))
+        .expect("H_inner gets to_unreachable merge");
+    assert!(m_outer.to_unreachable && m_inner.to_unreachable);
+    let outer = structured.loops.iter().find(|lp| lp.header == 1).unwrap();
+    let pos = |node: Node| structured.nodes.iter().position(|&x| x == node).unwrap();
+    assert!(pos(Node::Block(2)) < pos(Node::Block(3)));
+    assert!(pos(Node::Block(3)) < pos(Node::Merge(m_inner.node)));
+    assert!(pos(Node::Merge(m_inner.node)) < pos(Node::Merge(m_outer.node)));
+    assert!(pos(Node::Merge(m_outer.node)) < pos(Node::Continue(0)));
+    assert!(pos(Node::Merge(m_outer.node)) < pos(Node::Merge(outer.merge)));
+}
+
+#[test]
+fn in_loop_all_exit_selection_refuses_shared_arm_and_escaping_inner_loop() {
+    // Issue #81 acceptance test 4 (negative):
+    // (a) Shared arm: block 1 branches to H (2) and to arm_a (3) directly,
+    //     so arm_a is entered from outside H.
+    let shared = graph(&[
+        Exit::Jump(1), // 0
+        Exit::Branch {
+            // 1: outer loop header
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            // 2: H inside L
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            // 3: shared arm (inner loop header)
+            taken: 3,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            // 4: continue L or break L (so pdom(3, 5) == 7, outside L.body)
+            taken: 1,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            // 5: arm_b (inner loop header)
+            taken: 5,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            // 6: continue L or break L (stays in L.body)
+            taken: 1,
+            not_taken: 7,
+        },
+        Exit::End, // 7: outer merge
+    ]);
+    let blocks = &shared.blocks;
+    let n = blocks.len();
+    let pdom = post_dominators(blocks).expect("pdom");
+    let order = ir::reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let idom = ir::idoms(blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        let parent = idom[b];
+        if parent == b || parent == usize::MAX {
+            return false;
+        }
+        b = parent;
+    };
+    let loops::DiscoveredLoops {
+        loops,
+        enclosing,
+        back,
+        exit,
+        exit_parent,
+        merges,
+    } = loops::discover_loops(blocks, false, &index, &dominates).expect("loops");
+    let mut shared_plan = Plan {
+        nodes: Vec::new(),
+        loops,
+        entry_preheader: false,
+        selection: vec![None; n],
+        header_body: vec![None; n],
+        ladders: Vec::new(),
+        ladder_at: vec![None; n],
+        in_ladder: vec![None; n],
+        loop_nodes: Vec::new(),
+        back,
+        enclosing,
+        exit,
+        exit_parent,
+        merges,
+        retarget: HashMap::new(),
+        idom: idom.clone(),
+    };
+    let err = allocate_selection_merge(&mut shared_plan, blocks, &pdom, &dominates, 2)
+        .expect_err("shared arm must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "selection merge is shared",
+                ..
+            }
+        ),
+        "unexpected error for shared arm: {err:?}"
+    );
+
+    // (b) Escaping inner loop: H (2) inside outer loop L (1) enters inner
+    //     loop (3..4) that exits directly to 7 (outside L.body) while 5
+    //     continues L.
+    let escaping = graph(&[
+        Exit::Jump(1), // 0
+        Exit::Branch {
+            // 1: outer loop header L
+            taken: 2,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            // 2: H inside L
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            // 3: inner loop header (exits straight to 7 outside L.body)
+            taken: 4,
+            not_taken: 7,
+        },
+        Exit::Jump(3), // 4: inner loop latch
+        Exit::Branch {
+            // 5: arm_b
+            taken: 5,
+            not_taken: 6,
+        },
+        Exit::Jump(1), // 6: continue L
+        Exit::End,     // 7: outer merge
+    ]);
+    let blocks = &escaping.blocks;
+    let n = blocks.len();
+    let pdom = post_dominators(blocks).expect("pdom");
+    let order = ir::reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let idom = ir::idoms(blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        let parent = idom[b];
+        if parent == b || parent == usize::MAX {
+            return false;
+        }
+        b = parent;
+    };
+    let loops::DiscoveredLoops {
+        loops,
+        enclosing,
+        back,
+        exit,
+        exit_parent,
+        merges,
+    } = loops::discover_loops(blocks, false, &index, &dominates).expect("loops");
+    let mut esc_plan = Plan {
+        nodes: Vec::new(),
+        loops,
+        entry_preheader: false,
+        selection: vec![None; n],
+        header_body: vec![None; n],
+        ladders: Vec::new(),
+        ladder_at: vec![None; n],
+        in_ladder: vec![None; n],
+        loop_nodes: Vec::new(),
+        back,
+        enclosing,
+        exit,
+        exit_parent,
+        merges,
+        retarget: HashMap::new(),
+        idom: idom.clone(),
+    };
+    let err = allocate_selection_merge(&mut esc_plan, blocks, &pdom, &dominates, 2)
+        .expect_err("escaping inner loop must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "selection merge does not nest",
+                ..
+            }
+        ),
+        "unexpected error for escaping inner loop: {err:?}"
+    );
 }
