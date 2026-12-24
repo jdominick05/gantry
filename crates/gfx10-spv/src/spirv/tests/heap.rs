@@ -1186,13 +1186,13 @@ fn a_zero_record_from_a_heap_feeds_image_load_and_image_sample() {
     let module = emit_compute_root(&program, &no_inputs_io(), &root, &bindings, [1, 1, 1], 0)
         .expect("a heap-loaded T# and S# translate");
     dump_module("heap_sentinel", &module.words);
-    // The structure is the invariant: both halves of RFC 0005's fixed set are
-    // declared (binding 0 for the T#, binding 1 for the S#), and nothing
-    // reads binding 2, which is why the storage sentinel has no program here.
+    // The structure is the invariant: bindings 0, 1, and 2 of RFC 0005's fixed
+    // set are declared (binding 0/2 for the T# image_load dispatch, binding 1
+    // for the S#).
     let texture = module.texture.expect("the module declares set 0");
     assert_eq!(texture.set, 0);
     assert!(texture.uses_images && texture.uses_samplers);
-    assert!(!texture.uses_storage_images);
+    assert!(texture.uses_storage_images);
 }
 
 #[test]

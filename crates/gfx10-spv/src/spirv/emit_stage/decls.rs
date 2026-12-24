@@ -439,7 +439,6 @@ pub(super) fn emit_declarations(
     let mut declare_storage = |shape: ImageShape| -> Option<StorageImageIds> {
         let i = shape.index();
         let variable = storage_vars[i]?;
-        let helper = storage_helpers[i]?;
         let coord_type = storage_coord_type(shape)?;
         let (dim, arrayed) = shape.spirv_dim_arrayed();
         let texel = texel_type.expect("vec4 for storage image");
@@ -454,20 +453,25 @@ pub(super) fn emit_declarations(
         );
         let element = writer.id();
         writer.op(OP_TYPE_POINTER, &[element, STORAGE_UNIFORM_CONSTANT, image]);
-        let function_type = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[function_type, void, u32_type, coord_type, texel, bool_type],
-        );
+        let store = storage_helpers[i].map(|helper| {
+            let function_type = writer.id();
+            writer.op(
+                OP_TYPE_FUNCTION,
+                &[function_type, void, u32_type, coord_type, texel, bool_type],
+            );
+            StorageStoreIds {
+                function: helper.function,
+                function_type,
+                slot_param: helper.slot_param,
+                loaded_image: helper.loaded_image,
+            }
+        });
         Some(StorageImageIds {
             variable,
             image,
             element,
             array_pointer,
-            function: helper.function,
-            function_type,
-            slot_param: helper.slot_param,
-            loaded_image: helper.loaded_image,
+            store,
         })
     };
     let storage_ids: [Option<StorageImageIds>; ImageShape::COUNT] =
@@ -554,10 +558,12 @@ pub(super) fn emit_declarations(
             image: atomic.image,
             element: atomic.element,
             array_pointer: atomic.array_pointer,
-            function: helper.function,
-            function_type,
-            slot_param: helper.slot_param,
-            loaded_image: helper.loaded_image,
+            store: Some(StorageStoreIds {
+                function: helper.function,
+                function_type,
+                slot_param: helper.slot_param,
+                loaded_image: helper.loaded_image,
+            }),
         })
     });
     let mut declare_unknown_storage = |var_opt: Option<u32>,
@@ -567,7 +573,6 @@ pub(super) fn emit_declarations(
                                        vec_ty: Option<u32>|
      -> Option<StorageImageIds> {
         let variable = var_opt?;
-        let helper = helper_opt?;
         let coord_type = storage_coord_type(shape)?;
         let scalar_ty = scalar_ty?;
         let texel = vec_ty?;
@@ -583,16 +588,22 @@ pub(super) fn emit_declarations(
         );
         let element = writer.id();
         writer.op(OP_TYPE_POINTER, &[element, STORAGE_UNIFORM_CONSTANT, image]);
-        let function_type = fn_type_id(writer, vec![void, u32_type, coord_type, texel, bool_type]);
+        let store = helper_opt.map(|helper| {
+            let function_type =
+                fn_type_id(writer, vec![void, u32_type, coord_type, texel, bool_type]);
+            StorageStoreIds {
+                function: helper.function,
+                function_type,
+                slot_param: helper.slot_param,
+                loaded_image: helper.loaded_image,
+            }
+        });
         Some(StorageImageIds {
             variable,
             image,
             element,
             array_pointer,
-            function: helper.function,
-            function_type,
-            slot_param: helper.slot_param,
-            loaded_image: helper.loaded_image,
+            store,
         })
     };
     let uint_unknown_storage_ids: [Option<StorageImageIds>; ImageShape::COUNT] =

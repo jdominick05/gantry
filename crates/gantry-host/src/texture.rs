@@ -49,6 +49,12 @@ pub(crate) const FORMAT_STENCIL_UINT: u32 = 0x05;
 /// (`IMG_FORMAT_32_SINT`).
 pub(crate) const FORMAT_SINT_UNKNOWN: u32 = 0x15;
 
+/// Bit 29 of `SQ_IMG_RSRC_WORD1`, set on `VkHost` storage (`binding 2`) T#
+/// records so `gfx10-spv` routes `image_load`, `image_load_mip`, and
+/// `image_get_resinfo` to binding 2 instead of sampled binding 0.
+/// `FORMAT` occupies bits `[28:20]` and `WIDTH_LO` occupies bits `[31:30]`.
+pub(crate) const STORAGE_IMAGE_FLAG: u32 = 1 << 29;
+
 /// GFX10 `SQ_IMG_RSRC_WORD3` for the supported form: identity `DST_SEL` 4/5/6/7,
 /// base and last level 0, `SW_MODE` 0 (linear), and `TYPE` 9 (2D).
 const WORD3_2D_LINEAR: u32 = 0x9000_0FAC;

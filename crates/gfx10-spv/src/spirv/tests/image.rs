@@ -25,18 +25,22 @@ fn texload_demo_program_declares_the_fixed_texture_set() {
     );
     assert_eq!(
         module.texture,
-        Some(TextureReflection::image_only()),
-        "the image half of the fixed ABI"
+        Some(TextureReflection {
+            uses_storage_images: true,
+            ..TextureReflection::image_only()
+        }),
+        "the image and storage-read halves of the fixed ABI"
     );
     assert_eq!(module.texture.expect("texture").set, 0);
     assert_eq!(module.texture.expect("texture").sampler_binding, 1);
     assert_eq!(module.texture.expect("texture").storage_image_binding, 2);
-    assert!(!module.texture.expect("texture").uses_storage_images);
+    assert!(module.texture.expect("texture").uses_storage_images);
     assert_eq!(TextureReflection::STORAGE_IMAGE_BINDING, 2);
 
     let insts = instructions(&module.words);
-    // The three capabilities RFC 0005 section 4.3 requires for this shape.
-    for capability in [5301, 5302, 5307] {
+    // The capabilities RFC 0005 section 4.3 requires for this shape (including
+    // binding-2 storage image read support for storage T# records).
+    for capability in [55, 5301, 5302, 5307, 5309] {
         assert!(
             insts.iter().any(|(op, operands)| {
                 *op == OP_CAPABILITY && operands.first() == Some(&capability)
@@ -44,8 +48,15 @@ fn texload_demo_program_declares_the_fixed_texture_set() {
             "capability {capability}"
         );
     }
-    // Aliased binding-0 image array variables (%float, %uint, %int) are
-    // UniformConstant, decorated DescriptorSet 0/Binding 0, and listed in OpEntryPoint.
+    assert!(
+        !insts
+            .iter()
+            .any(|(op, operands)| { *op == OP_CAPABILITY && operands.first() == Some(&56) }),
+        "image_load alone must not declare StorageImageWriteWithoutFormat"
+    );
+    // Aliased binding-0 sampled image arrays (%float, %uint, %int) and binding-2
+    // storage image arrays are UniformConstant, decorated DescriptorSet 0 and
+    // Binding 0 or 2, and listed in OpEntryPoint.
     let variables: Vec<u32> = insts
         .iter()
         .filter(|(op, operands)| {
@@ -62,11 +73,18 @@ fn texload_demo_program_declares_the_fixed_texture_set() {
                 && value.is_none_or(|value| operands.get(2) == Some(&value))
         })
     };
+    let mut saw_binding_0 = false;
+    let mut saw_binding_2 = false;
     for &variable in &variables {
         assert!(decorated(variable, 34, Some(0)), "DescriptorSet 0");
-        assert!(decorated(variable, 33, Some(0)), "Binding 0");
+        let b0 = decorated(variable, 33, Some(0));
+        let b2 = decorated(variable, 33, Some(2));
+        assert!(b0 || b2, "variable {variable} must have Binding 0 or 2");
+        saw_binding_0 |= b0;
+        saw_binding_2 |= b2;
     }
-    // NonUniform sits on every loaded image and T# slot indexing a binding-0 array.
+    assert!(saw_binding_0 && saw_binding_2, "both binding 0 and 2");
+    // NonUniform sits on every loaded image and T# slot indexing a binding-0/2 array.
     let non_uniform: HashSet<u32> = insts
         .iter()
         .filter(|(op, operands)| *op == OP_DECORATE && operands.get(1) == Some(&5300))
@@ -76,7 +94,7 @@ fn texload_demo_program_declares_the_fixed_texture_set() {
         if *op == OP_ACCESS_CHAIN && variables.contains(&operands[2]) {
             assert!(
                 non_uniform.contains(&operands[3]),
-                "binding-0 index {} must be NonUniform",
+                "image array index {} must be NonUniform",
                 operands[3]
             );
         }
@@ -84,6 +102,13 @@ fn texload_demo_program_declares_the_fixed_texture_set() {
             assert!(
                 non_uniform.contains(&operands[2]),
                 "fetched image {} must be NonUniform",
+                operands[2]
+            );
+        }
+        if *op == 98 {
+            assert!(
+                non_uniform.contains(&operands[2]),
+                "read storage image {} must be NonUniform",
                 operands[2]
             );
         }
@@ -100,7 +125,7 @@ fn texload_demo_program_declares_the_fixed_texture_set() {
 
     let ops = opcodes(&module.words);
     assert!(ops.contains(&OP_IMAGE_FETCH), "OpImageFetch");
-    assert!(!ops.contains(&98), "OpImageRead must not appear");
+    assert!(ops.contains(&98), "OpImageRead for storage T# branch");
     assert!(!ops.contains(&86), "OpSampledImage must not appear");
     assert!(!ops.contains(&106), "Capability ImageQuery ops must not appear in image_load");
     dump_module("texload_demo", &module.words);
@@ -3396,7 +3421,13 @@ fn texsample_partial_dmask_demo_program_emits_and_executes() {
         initialized_sgprs: None,
     };
     let module = emit_compute(&program, &io, 6, [48, 1, 1]).expect("emit");
-    assert_eq!(module.texture, Some(TextureReflection::image_and_sampler()));
+    assert_eq!(
+        module.texture,
+        Some(TextureReflection {
+            uses_storage_images: true,
+            ..TextureReflection::image_and_sampler()
+        })
+    );
     dump_module("texsample_partial_dmask_demo", &module.words);
 
     let mut memory = HashMap::new();
@@ -4389,7 +4420,13 @@ fn image_load_1d_1darray_2darray_3d_execute_and_clamp_oob() {
         words.extend_from_slice(&store);
         let module = emit_compute(&build(&words, false), &no_io(), 12, [1, 1, 1]).expect(tag);
         dump_module(tag, &module.words);
-        assert_eq!(module.texture, Some(TextureReflection::image_only()));
+        assert_eq!(
+            module.texture,
+            Some(TextureReflection {
+                uses_storage_images: true,
+                ..TextureReflection::image_only()
+            })
+        );
         let mut push = t_sharp(1, x_limit, 1, 0, 0).to_vec();
         push.extend([0, 0, 0x1000, 0]);
         let texels: Vec<[u32; 4]> = (0..x_limit).map(texel).collect();
@@ -4932,7 +4969,13 @@ fn demo_dimension_programs_mirror_and_execute() {
     let load_mod = emit_compute_root(&load_prog, &load_io, &load_root, &load_binds, [6, 1, 1], 0)
         .expect("emit load_dims");
     dump_module("demo_load_dims", &load_mod.words);
-    assert_eq!(load_mod.texture, Some(TextureReflection::image_only()));
+    assert_eq!(
+        load_mod.texture,
+        Some(TextureReflection {
+            uses_storage_images: true,
+            ..TextureReflection::image_only()
+        })
+    );
     {
         let mut memory = HashMap::new();
         let table = 0x1000u64;
@@ -11030,4 +11073,395 @@ fn image_get_resinfo_queries_lod0_and_scales_spatial_extents_across_all_shapes()
     )
     .expect("gather4_l");
     assert_all_query_size_lod_zero(&gather_mod.words, "gather4_4tap");
+}
+
+#[test]
+fn storage_image_load_dispatches_to_binding2_across_shapes_and_formats() {
+    let store_s16 = |w: &mut Vec<u32>, src_base: u32, off: u32| {
+        for i in 0..4u32 {
+            w.extend([
+                0x7E00_02FF,
+                off + i * 4,
+                0xDC70_8000,
+                ((src_base + i) << 8) | (16 << 16),
+            ]);
+        }
+    };
+    let mov_v_s = |w: &mut Vec<u32>, v: u32, s: u32| {
+        w.push(0x7E00_0200 | (v << 17) | s);
+    };
+
+    let shapes: &[(&str, u32, u32, u32, u32, u32, u32)] = &[
+        // (tag, mimg_dim, spirv_dim, arrayed, width, height, depth_or_layers)
+        ("1d", 0, 0, 0, 4, 1, 1),
+        ("1d_array", 4, 0, 1, 4, 1, 3),
+        ("2d", 1, 1, 0, 4, 3, 1),
+        ("2d_array", 5, 1, 1, 4, 3, 2),
+        ("3d", 2, 2, 0, 4, 3, 2),
+    ];
+    let formats: &[(&str, u32, u32)] = &[
+        // (tag, word1 format field, expected SPIR-V OpTypeImage format)
+        ("float", 0, 0),
+        ("r32ui", FORMAT_R32_UINT, 33),
+        ("uint_unk", FORMAT_UINT_UNKNOWN, 0),
+        ("sint", FORMAT_SINT_UNKNOWN, 0),
+    ];
+
+    for &(shape_tag, mimg_dim, spv_dim, arrayed, width, height, depth) in shapes {
+        let mut w = Vec::new();
+        mov_v_s(&mut w, 1, 8);
+        mov_v_s(&mut w, 2, 9);
+        mov_v_s(&mut w, 3, 10);
+        w.extend([
+            mimg_word0_op(0x000, mimg_dim, 0xF, false),
+            mimg_word1(4, 1, 0, false),
+        ]);
+        store_s16(&mut w, 4, 0);
+        w.push(0xBF81_0000);
+        let module = emit_compute(&build(&w, false), &no_io(), 18, [1, 1, 1])
+            .unwrap_or_else(|e| panic!("image_load {shape_tag}: {e:?}"));
+        dump_module(&format!("storage_load_{shape_tag}"), &module.words);
+
+        let insts = instructions(&module.words);
+        let has_cap = |cap: u32| {
+            insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&cap))
+        };
+        assert!(has_cap(55), "{shape_tag}: StorageImageReadWithoutFormat");
+        assert!(!has_cap(56), "{shape_tag}: must not emit WriteWithoutFormat");
+        assert!(has_cap(5309), "{shape_tag}: StorageImageArrayNonUniform");
+        if spv_dim == 0 {
+            assert!(has_cap(44), "{shape_tag}: Image1D");
+        }
+        let non_uniform: HashSet<u32> = insts
+            .iter()
+            .filter(|(op, ops)| *op == OP_DECORATE && ops.get(1) == Some(&5300))
+            .map(|(_, ops)| ops[0])
+            .collect();
+        for (op, ops) in &insts {
+            if *op == 98 {
+                assert!(
+                    non_uniform.contains(&ops[2]),
+                    "{shape_tag}: OpImageRead image id {} must be NonUniform",
+                    ops[2]
+                );
+            }
+        }
+        assert!(
+            module.texture.is_some_and(|t| t.uses_images && t.uses_storage_images),
+            "{shape_tag}: reflection must report both images and storage images"
+        );
+
+        let storage_texel = [0x1111_2222u32, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+        let sampled_texel = [0xAAAA_BBBBu32, 0xCCCC_DDDD, 0xEEEE_FFFF, 0x9999_0000];
+        let total = (width * height * depth) as usize;
+        let mut storage_data = vec![[0u32; 4]; total];
+        let target_x = 1u32;
+        let target_y = if matches!(mimg_dim, 1 | 2 | 5) { 1u32 } else { 0u32 };
+        let target_z = if matches!(mimg_dim, 2 | 5) {
+            1u32
+        } else if mimg_dim == 4 {
+            1u32
+        } else {
+            0u32
+        };
+        let storage_idx = match (spv_dim, arrayed) {
+            (0, 0) => target_x,
+            (0, 1) => target_z * width + target_x,
+            (1, 0) => target_y * width + target_x,
+            (1, 1) | (2, 0) => (target_z * height + target_y) * width + target_x,
+            _ => unreachable!(),
+        } as usize;
+        storage_data[storage_idx] = storage_texel;
+
+        let make_push = |slot: u32, fmt: u32, is_storage: bool, x: u32, y: u32, z: u32| {
+            let wm1 = width - 1;
+            let hm1 = height - 1;
+            let dm1 = depth - 1;
+            let mut push = vec![0u32; 18];
+            push[0] = slot;
+            push[1] = ((wm1 & 3) << 30) | ((fmt & 0x1FF) << 20) | if is_storage { STORAGE_IMAGE_FLAG } else { 0 };
+            push[2] = ((wm1 >> 2) & 0xFFF) | (hm1 << 14) | (1 << 31);
+            push[4] = dm1;
+            push[8] = x;
+            push[9] = if mimg_dim == 4 { z } else { y };
+            push[10] = z;
+            push[16] = 0x4000;
+            push
+        };
+
+        for &(fmt_tag, fmt_field, want_spv_fmt) in formats {
+            // Storage bit SET -> binding 2 OpImageRead
+            let push = make_push(1, fmt_field, true, target_x, target_y, target_z);
+            let mut mem = std::collections::BTreeMap::new();
+            let mut imgs = WaveImages::default();
+            imgs.storage_images
+                .insert((spv_dim, arrayed, 1), (width, height, depth, storage_data.clone()));
+            eval_spirv_wave_images(&module.words, &push, 1, &mut mem, &mut imgs);
+            let got = [mem[&0x4000], mem[&0x4004], mem[&0x4008], mem[&0x400C]];
+            assert_eq!(got, storage_texel, "{shape_tag}/{fmt_tag} storage load");
+            assert_eq!(imgs.storage_reads.len(), 1, "{shape_tag}/{fmt_tag} read count");
+            assert_eq!(imgs.storage_reads[0].1, 2, "{shape_tag}/{fmt_tag} binding 2");
+            assert_eq!(imgs.storage_reads[0].2, 1, "{shape_tag}/{fmt_tag} slot 1");
+            assert_eq!(imgs.storage_reads[0].5, want_spv_fmt, "{shape_tag}/{fmt_tag} spv format");
+            assert!(imgs.fetches.is_empty(), "{shape_tag}/{fmt_tag} must not fetch binding 0");
+
+            // OOB coordinate with storage bit SET -> zeros
+            let push_oob = make_push(1, fmt_field, true, width, target_y, target_z);
+            let mut mem_oob = std::collections::BTreeMap::new();
+            let mut imgs_oob = WaveImages::default();
+            imgs_oob
+                .storage_images
+                .insert((spv_dim, arrayed, 1), (width, height, depth, storage_data.clone()));
+            eval_spirv_wave_images(&module.words, &push_oob, 1, &mut mem_oob, &mut imgs_oob);
+            let got_oob = [
+                mem_oob[&0x4000],
+                mem_oob[&0x4004],
+                mem_oob[&0x4008],
+                mem_oob[&0x400C],
+            ];
+            assert_eq!(got_oob, [0, 0, 0, 0], "{shape_tag}/{fmt_tag} OOB storage load");
+
+            // Null slot 0 with storage bit SET -> zeros, no binding-2 read
+            let push_null = make_push(0, fmt_field, true, target_x, target_y, target_z);
+            let mut mem_null = std::collections::BTreeMap::new();
+            let mut imgs_null = WaveImages::default();
+            eval_spirv_wave_images(&module.words, &push_null, 1, &mut mem_null, &mut imgs_null);
+            let got_null = [
+                mem_null[&0x4000],
+                mem_null[&0x4004],
+                mem_null[&0x4008],
+                mem_null[&0x400C],
+            ];
+            assert_eq!(got_null, [0, 0, 0, 0], "{shape_tag}/{fmt_tag} null slot");
+            assert!(imgs_null.storage_reads.is_empty(), "{shape_tag}/{fmt_tag} null slot must not read binding 2");
+        }
+
+        // For 2D, also verify bit 29 CLEAR stays on binding 0 OpImageFetch (with sentinel!)
+        if mimg_dim == 1 {
+            let push_sampled = make_push(1, 0, false, target_x, target_y, 0);
+            let mut mem = std::collections::BTreeMap::new();
+            let mut imgs = WaveImages::default();
+            let mut sampled_data = vec![[0u32; 4]; total];
+            sampled_data[storage_idx] = sampled_texel;
+            imgs.sampled_2d.insert(1, (width, height, sampled_data));
+            imgs.storage_images
+                .insert((spv_dim, arrayed, 1), (width, height, depth, storage_data));
+            eval_spirv_wave_images(&module.words, &push_sampled, 1, &mut mem, &mut imgs);
+            let got = [mem[&0x4000], mem[&0x4004], mem[&0x4008], mem[&0x400C]];
+            assert_eq!(got, sampled_texel, "2d bit-29 clear must read binding 0 sentinel");
+            assert!(imgs.storage_reads.is_empty(), "2d bit-29 clear must not read binding 2");
+            assert_eq!(imgs.fetches.len(), 1, "2d bit-29 clear must fetch binding 0");
+        }
+    }
+}
+
+#[test]
+fn storage_image_load_mip_and_resinfo_dispatch_to_binding2() {
+    let store_s16 = |w: &mut Vec<u32>, src_base: u32, off: u32| {
+        for i in 0..4u32 {
+            w.extend([
+                0x7E00_02FF,
+                off + i * 4,
+                0xDC70_8000,
+                ((src_base + i) << 8) | (16 << 16),
+            ]);
+        }
+    };
+    let mov_v_s = |w: &mut Vec<u32>, v: u32, s: u32| {
+        w.push(0x7E00_0200 | (v << 17) | s);
+    };
+
+    // 1. image_load_mip on 2D: bit 29 set vs clear, mip 0 vs mip 1, OOB, slot 0
+    let mut lm = Vec::new();
+    mov_v_s(&mut lm, 1, 8);
+    mov_v_s(&mut lm, 2, 9);
+    mov_v_s(&mut lm, 3, 10);
+    lm.extend([
+        mimg_word0_op(0x001, 1, 0xF, false),
+        mimg_word1(4, 1, 0, false),
+    ]);
+    store_s16(&mut lm, 4, 0);
+    lm.push(0xBF81_0000);
+    let lm_mod = emit_compute(&build(&lm, false), &no_io(), 18, [1, 1, 1]).expect("load_mip");
+    dump_module("storage_load_mip_2d", &lm_mod.words);
+    let lm_insts = instructions(&lm_mod.words);
+    assert!(lm_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&55)));
+    assert!(!lm_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&56)));
+    assert!(lm_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&5309)));
+
+    let storage_texel = [0x1234_5678u32, 0x9ABC_DEF0, 0x0102_0304, 0x0506_0708];
+    let sampled_texel = [0xDEAD_BEEFu32, 0xCAFE_BABE, 0xFEED_FACE, 0x1337_0000];
+    let mut st_data = vec![[0u32; 4]; 6];
+    st_data[1 * 3 + 2] = storage_texel;
+    let mut smp_data = vec![[0u32; 4]; 6];
+    smp_data[1 * 3 + 2] = sampled_texel;
+
+    for (tag, slot, is_storage, fmt, x, y, mip, want, want_b2) in [
+        ("sampled", 1, false, 0, 2, 1, 0, sampled_texel, false),
+        ("float_m0", 1, true, 0, 2, 1, 0, storage_texel, true),
+        ("r32ui_m0", 1, true, FORMAT_R32_UINT, 2, 1, 0, storage_texel, true),
+        ("sint_m0", 1, true, FORMAT_SINT_UNKNOWN, 2, 1, 0, storage_texel, true),
+        ("float_m1", 1, true, 0, 2, 1, 1, [0; 4], true),
+        ("float_oob", 1, true, 0, 3, 1, 0, [0; 4], true),
+        ("null_slot", 0, true, 0, 2, 1, 0, [0; 4], false),
+    ] {
+        let mut push = vec![0u32; 18];
+        push[0] = slot;
+        push[1] = (fmt << 20) | if is_storage { STORAGE_IMAGE_FLAG } else { 0 };
+        push[8] = x;
+        push[9] = y;
+        push[10] = mip;
+        push[16] = 0x4000;
+        let mut mem = std::collections::BTreeMap::new();
+        let mut imgs = WaveImages::default();
+        imgs.sampled_2d.insert(1, (3, 2, smp_data.clone()));
+        imgs.storage_images.insert((1, 0, 1), (3, 2, 1, st_data.clone()));
+        eval_spirv_wave_images(&lm_mod.words, &push, 1, &mut mem, &mut imgs);
+        let got = [mem[&0x4000], mem[&0x4004], mem[&0x4008], mem[&0x400C]];
+        assert_eq!(got, want, "load_mip {tag}");
+        assert_eq!(!imgs.storage_reads.is_empty(), want_b2, "load_mip {tag} binding-2 read");
+        assert_eq!(!imgs.storage_queries.is_empty(), want_b2, "load_mip {tag} OpImageQuerySize");
+    }
+
+    // 2. image_get_resinfo across all 5 storage-capable shapes: no cap 55, no cap 56!
+    let resinfo_shapes: &[(&str, u32, u32, u32, u32, u32, u32, [u32; 4])] = &[
+        ("1d", 0, 0, 0, 5, 1, 1, [5, 0, 0, 1]),
+        ("1d_array", 4, 0, 1, 5, 1, 7, [5, 7, 0, 1]),
+        ("2d", 1, 1, 0, 5, 6, 1, [5, 6, 0, 1]),
+        ("2d_array", 5, 1, 1, 5, 6, 7, [5, 6, 7, 1]),
+        ("3d", 2, 2, 0, 5, 6, 7, [5, 6, 7, 1]),
+    ];
+    for &(tag, mimg_dim, spv_dim, arrayed, width, height, depth, want_m0) in resinfo_shapes {
+        let mut ri = Vec::new();
+        mov_v_s(&mut ri, 1, 8);
+        ri.extend([
+            mimg_word0_op(0x00E, mimg_dim, 0xF, false),
+            mimg_word1(4, 1, 0, false),
+        ]);
+        store_s16(&mut ri, 4, 0);
+        ri.push(0xBF81_0000);
+        let ri_mod = emit_compute(&build(&ri, false), &no_io(), 18, [1, 1, 1])
+            .unwrap_or_else(|e| panic!("resinfo {tag}: {e:?}"));
+        dump_module(&format!("storage_resinfo_{tag}"), &ri_mod.words);
+        let ri_insts = instructions(&ri_mod.words);
+        assert!(
+            !ri_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&55)),
+            "resinfo {tag} must not require StorageImageReadWithoutFormat"
+        );
+        assert!(
+            !ri_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&56)),
+            "resinfo {tag} must not require StorageImageWriteWithoutFormat"
+        );
+        assert!(
+            ri_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&5309)),
+            "resinfo {tag} must declare StorageImageArrayNonUniform"
+        );
+        if spv_dim == 0 {
+            assert!(
+                ri_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&44)),
+                "resinfo {tag} must declare Image1D"
+            );
+        }
+
+        // mip 0 -> (w, h, d_or_layers, 1)
+        let mut push0 = vec![0u32; 18];
+        push0[0] = 1;
+        push0[1] = STORAGE_IMAGE_FLAG;
+        push0[8] = 0;
+        push0[16] = 0x4000;
+        let mut mem0 = std::collections::BTreeMap::new();
+        let mut imgs0 = WaveImages::default();
+        imgs0
+            .storage_images
+            .insert((spv_dim, arrayed, 1), (width, height, depth, Vec::new()));
+        eval_spirv_wave_images(&ri_mod.words, &push0, 1, &mut mem0, &mut imgs0);
+        assert_eq!(
+            [mem0[&0x4000], mem0[&0x4004], mem0[&0x4008], mem0[&0x400C]],
+            want_m0,
+            "resinfo {tag} mip 0"
+        );
+        assert_eq!(imgs0.storage_queries.len(), 1, "resinfo {tag} mip 0 queried binding 2");
+
+        // mip 1 -> (0, 0, 0, 1)
+        let mut push1 = push0.clone();
+        push1[8] = 1;
+        let mut mem1 = std::collections::BTreeMap::new();
+        let mut imgs1 = WaveImages::default();
+        imgs1
+            .storage_images
+            .insert((spv_dim, arrayed, 1), (width, height, depth, Vec::new()));
+        eval_spirv_wave_images(&ri_mod.words, &push1, 1, &mut mem1, &mut imgs1);
+        assert_eq!(
+            [mem1[&0x4000], mem1[&0x4004], mem1[&0x4008], mem1[&0x400C]],
+            [0, 0, 0, 1],
+            "resinfo {tag} mip 1"
+        );
+
+        // slot 0 -> (0, 0, 0, 0)
+        let mut push_null = push0.clone();
+        push_null[0] = 0;
+        let mut mem_n = std::collections::BTreeMap::new();
+        let mut imgs_n = WaveImages::default();
+        eval_spirv_wave_images(&ri_mod.words, &push_null, 1, &mut mem_n, &mut imgs_n);
+        assert_eq!(
+            [mem_n[&0x4000], mem_n[&0x4004], mem_n[&0x4008], mem_n[&0x400C]],
+            [0, 0, 0, 0],
+            "resinfo {tag} slot 0"
+        );
+        assert!(imgs_n.storage_queries.is_empty(), "resinfo {tag} slot 0 must not query binding 2");
+    }
+
+    // 3. image_store alone emits cap 56, NOT cap 55
+    let store_words = [
+        0x7E02_0280,
+        0x7E04_0280,
+        0x7E08_0280,
+        0x7E0A_0280,
+        0x7E0C_0280,
+        0x7E0E_0280,
+        mimg_word0_op(0x008, 1, 0xF, false),
+        mimg_word1(4, 1, 0, false),
+        0xBF81_0000,
+    ];
+    let store_mod = emit_compute(&build(&store_words, false), &no_io(), 8, [1, 1, 1]).expect("store");
+    let store_insts = instructions(&store_mod.words);
+    assert!(store_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&56)));
+    assert!(!store_insts.iter().any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&55)));
+}
+
+#[test]
+fn storage_image_load_d16_with_storage_flag() {
+    let words = [
+        0x7E02_0280, // v1 = 0 (x)
+        0x7E04_0280, // v2 = 0 (y)
+        mimg_word0_op(0x000, 1, 0x3, false),
+        mimg_word1(4, 1, 0, false) | (1 << 31), // d16=1
+        0x7E00_02FF,
+        0x0000,
+        0xDC70_8000,
+        (4 << 8) | (16 << 16),
+        0xBF81_0000,
+    ];
+    let module = emit_compute(&build(&words, false), &no_io(), 18, [1, 1, 1]).expect("d16 storage load");
+    dump_module("storage_load_d16", &module.words);
+
+    for (tag, fmt, texel, want) in [
+        ("float", 0, [1.0f32.to_bits(), (-2.0f32).to_bits(), 0, 0], 0xC000_3C00u32),
+        ("r32ui", FORMAT_R32_UINT, [0x1_2345, 7, 0, 0], 0x0007_FFFFu32),
+        ("sint", FORMAT_SINT_UNKNOWN, [(-42i32) as u32, 0x7FFF_FFFF, 0, 0], 0x7FFF_FFD6u32),
+    ] {
+        let mut push = vec![0u32; 18];
+        push[0] = 1;
+        push[1] = (fmt << 20) | STORAGE_IMAGE_FLAG;
+        push[2] = 1 << 31;
+        push[16] = 0x4000;
+        let mut mem = std::collections::BTreeMap::new();
+        let mut imgs = WaveImages::default();
+        imgs.storage_images.insert((1, 0, 1), (1, 1, 1, vec![texel]));
+        eval_spirv_wave_images(&module.words, &push, 1, &mut mem, &mut imgs);
+        assert_eq!(mem[&0x4000], want, "d16 storage load {tag}");
+        assert_eq!(imgs.storage_reads.len(), 1, "d16 storage load {tag} hit binding 2");
+    }
 }

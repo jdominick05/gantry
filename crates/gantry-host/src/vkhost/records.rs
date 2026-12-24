@@ -372,6 +372,9 @@ impl VkHost {
                             height,
                             depth_or_layers,
                         );
+                        if storage {
+                            record.words[1] |= crate::texture::STORAGE_IMAGE_FLAG;
+                        }
                         record.words[7] = slot64;
                         record
                     })

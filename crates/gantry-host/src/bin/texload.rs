@@ -274,7 +274,11 @@ fn run(context: &Context) -> Result<()> {
         .texture
         .ok_or_else(|| anyhow!("the texture module declares no fixed set"))?;
     ensure!(
-        reflection == TextureReflection::image_only(),
+        reflection
+            == TextureReflection {
+                uses_storage_images: true,
+                ..TextureReflection::image_only()
+            },
         "unexpected texture reflection {reflection:?}"
     );
 
@@ -578,7 +582,11 @@ fn verify_vkhost_dimensions(context: Context) -> Result<String> {
     ];
     let module = emit_compute_root(&program, &io, &root_block, &bindings, [THREADS, 1, 1], 0)?;
     ensure!(
-        module.texture == Some(TextureReflection::image_only()),
+        module.texture
+            == Some(TextureReflection {
+                uses_storage_images: true,
+                ..TextureReflection::image_only()
+            }),
         "unexpected reflection: {:?}",
         module.texture
     );
