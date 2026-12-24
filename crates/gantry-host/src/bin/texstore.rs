@@ -81,6 +81,8 @@ fn main() -> Result<()> {
         .and_then(|window| window[1].parse::<usize>().ok());
 
     let context = Context::new(validation, device, None)?;
+    // RFC 0005 section 6: refuse cleanly when a required feature is missing.
+    texture::check_features(&context)?;
     let name = context.name.clone();
     let host = VkHost::new(context)?;
     let summary = verify(&host)?;
@@ -89,20 +91,6 @@ fn main() -> Result<()> {
     let errors = validation_errors();
     ensure!(errors == 0, "{errors} Vulkan validation error(s)");
     println!("device: {name} | {summary} | {rmw_summary}");
-    Ok(())
-}
-
-#[allow(dead_code)]
-fn run(context: Context) -> Result<()> {
-    // RFC 0005 section 6: refuse cleanly when a required feature is missing.
-    texture::check_features(&context)?;
-    let name = context.name.clone();
-    let host = VkHost::new(context)?;
-    let summary = verify(&host)?;
-    drop(host);
-    let errors = validation_errors();
-    ensure!(errors == 0, "{errors} Vulkan validation error(s)");
-    println!("device: {name} | {summary}");
     Ok(())
 }
 

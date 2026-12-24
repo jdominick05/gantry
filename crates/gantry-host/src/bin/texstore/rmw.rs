@@ -77,13 +77,17 @@ fn store_vec4_to_out(w: &mut Vec<u32>, src_base: u32, off: u32) {
 /// - offset 96:  `R16G16B16A16Float` 3D (2x2x2)
 /// - offset 128: UAV-only `R32Uint` 2D (2x2)
 ///
-/// Output buffer VA at `s[2:3]` (copied to `s[12:13]`): 12 x uvec4 (192 bytes):
-/// - 0..4:    resinfo mip 0 of float 2D, r32ui 2D, r32si 2D, float 3D, uav-only r32ui 2D
-/// - 5:       resinfo mip 1 of float 2D (expect 0, 0, 0, 1)
-/// - 6:       load_mip float 2D at (1, 0), mip 0
+/// Output buffer VA at `s[2:3]` (copied to `s[12:13]`): 10 x uvec4 (160 bytes):
+/// - 0:       resinfo mip 0 of float 2D (expect 2, 2, 0, 1)
+/// - 1:       resinfo mip 1 of float 2D (expect 0, 0, 0, 1)
+/// - 2:       resinfo mip 0 of r32ui 2D (expect 2, 2, 0, 1)
+/// - 3:       resinfo mip 0 of r32si 2D (expect 2, 2, 0, 1)
+/// - 4:       resinfo mip 0 of float 3D (expect 2, 2, 2, 1)
+/// - 5:       resinfo mip 0 of uav-only r32ui 2D (expect 2, 2, 0, 1)
+/// - 6:       load_mip float 2D at (1, 0), mip 0 (post-RMW value)
 /// - 7:       load_mip float 2D at (1, 0), mip 1 (expect 0, 0, 0, 0)
 /// - 8:       load_mip float 2D at (9, 0), mip 0 (OOB, expect 0, 0, 0, 0)
-/// - 9:       resinfo mip 0 of float 3D (duplicate slot removed -> 0..10 = 11 uvec4 = 176 B)
+/// - 9:       load_mip r32ui 2D at (0, 1), mip 0 (post-RMW value)
 const OUT_WORDS: usize = 40;
 const OUT_BYTES: u64 = (OUT_WORDS * 4) as u64;
 

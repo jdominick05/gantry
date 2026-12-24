@@ -374,10 +374,10 @@ fn main() -> Result<()> {
 /// The program's module, with the fixed set from its reflection rather than
 /// the demo's constants.
 fn program_module() -> Result<SpirvModule> {
-    compile_program(&PROGRAM)
+    compile_program(&PROGRAM, TextureReflection::image_and_sampler())
 }
 
-fn compile_program(words: &[u32]) -> Result<SpirvModule> {
+fn compile_program(words: &[u32], expected: TextureReflection) -> Result<SpirvModule> {
     let program = {
         let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         gfx10_spv::ir::build(&code, false, 4)?
@@ -399,7 +399,7 @@ fn compile_program(words: &[u32]) -> Result<SpirvModule> {
         .texture
         .ok_or_else(|| anyhow!("the texture module declares no fixed set"))?;
     ensure!(
-        reflection == TextureReflection::image_and_sampler(),
+        reflection == expected,
         "unexpected texture reflection {reflection:?}"
     );
     Ok(module)
@@ -919,7 +919,13 @@ fn check_partial_dmask(
 ) -> Result<(usize, usize)> {
     const PARTIAL_BYTES: u64 = INVOCATIONS as u64 * 16;
     let device = &context.device;
-    let module = compile_program(&PARTIAL_DMASK_PROGRAM)?;
+    let module = compile_program(
+        &PARTIAL_DMASK_PROGRAM,
+        TextureReflection {
+            uses_storage_images: true,
+            ..TextureReflection::image_and_sampler()
+        },
+    )?;
     let pipeline = ComputePipeline::new(
         context,
         Some(fixed.layout_handle()),
@@ -1070,7 +1076,10 @@ fn check_masked_gather(
 ) -> Result<(usize, usize)> {
     const MASKED_BYTES: u64 = INVOCATIONS as u64 * 16;
     let device = &context.device;
-    let module = compile_program(&MASKED_GATHER_LZ_PROGRAM)?;
+    let module = compile_program(
+        &MASKED_GATHER_LZ_PROGRAM,
+        TextureReflection::image_and_sampler(),
+    )?;
     ensure!(
         module.required_subgroup_size.is_none(),
         "masked gather4_lz unexpectedly required subgroup size {:?}",
