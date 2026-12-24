@@ -1716,7 +1716,8 @@ pub(super) fn emit_declarations(
             }
             let want = types.get(&phi.value).copied().unwrap_or(Ty::U32);
             for (pred, arg) in block.preds.iter().zip(&phi.args) {
-                let have = types.get(arg).copied().unwrap_or(Ty::U32);
+                let eff_arg = pc_rel.mixed_phi_arg(phi.value, *arg);
+                let have = types.get(&eff_arg).copied().unwrap_or(Ty::U32);
                 if have != want {
                     casts
                         .entry((*pred, succ, phi.value))

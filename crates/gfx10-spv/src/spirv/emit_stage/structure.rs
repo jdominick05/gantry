@@ -1146,6 +1146,7 @@ impl StageEmit<'_> {
         arg: Value,
         offset: usize,
     ) -> Result<u32, ShaderError> {
+        let arg = self.pc_rel.mixed_phi_arg(phi.value, arg);
         if let Some(&PtrClass::Table(member_index)) = self.root_ptrs.get(&arg)
             && let Some(&(lo_id, _)) = self.table_addr_parts.get(&member_index)
         {
@@ -1195,7 +1196,7 @@ impl StageEmit<'_> {
                 what: class.read_as_data(),
             });
         }
-        if self.pc_rel.is_mixed_phi(phi.value) {
+        if self.pc_rel.is_mixed_phi(phi.value) && !self.pc_rel.is_disjoint_mixed_phi(phi.value) {
             return Err(ShaderError::Unsupported {
                 offset: block.offset,
                 what: "pc pointer read as data",
@@ -1241,7 +1242,8 @@ impl StageEmit<'_> {
             });
         }
         for (pos, &arg) in phi.args.iter().enumerate() {
-            if arg != phi.value && !self.phi_mask_arm_allowed(phi, block, pos, arg) {
+            let eff_arg = self.pc_rel.mixed_phi_arg(phi.value, arg);
+            if eff_arg != phi.value && !self.phi_mask_arm_allowed(phi, block, pos, eff_arg) {
                 return Err(ShaderError::Unsupported {
                     offset: block.offset,
                     what: "phi mask",
@@ -1351,7 +1353,7 @@ impl StageEmit<'_> {
             let Some(position) = block.preds.iter().position(|&pred| pred == index) else {
                 return Err(ShaderError::Malformed("phi predecessor"));
             };
-            let arg = phi.args[position];
+            let arg = self.pc_rel.mixed_phi_arg(phi.value, phi.args[position]);
             if !defined.contains(&arg) {
                 return Err(ShaderError::Unsupported {
                     offset: block.offset,

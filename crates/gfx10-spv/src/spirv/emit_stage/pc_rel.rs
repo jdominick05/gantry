@@ -71,16 +71,27 @@ impl StageEmit<'_> {
             return Ok(());
         };
         let old_id = if let Reg::V(r) = reg
-            && self.pc_rel.is_dead_pc_old_dst(self.current_site.get(), r)
+            && let Some(repl_opt) = self.pc_rel.dead_pc_old_dst_repl(self.current_site.get(), r)
         {
-            match ty {
-                Ty::U32 => self.zero,
-                Ty::F32 => self
-                    .f32_constants
-                    .get(&0)
-                    .copied()
-                    .unwrap_or_else(|| self.coerce(writer, self.zero, Ty::U32, Ty::F32)),
-                Ty::Bool => self.coerce(writer, self.zero, Ty::U32, Ty::Bool),
+            match repl_opt {
+                Some(repl) => {
+                    if !defined.contains(&repl) {
+                        return Err(ShaderError::Unsupported {
+                            offset,
+                            what: "old value is not defined",
+                        });
+                    }
+                    self.coerce(writer, self.slot(repl, offset)?, self.ty(repl), ty)
+                }
+                None => match ty {
+                    Ty::U32 => self.zero,
+                    Ty::F32 => self
+                        .f32_constants
+                        .get(&0)
+                        .copied()
+                        .unwrap_or_else(|| self.coerce(writer, self.zero, Ty::U32, Ty::F32)),
+                    Ty::Bool => self.coerce(writer, self.zero, Ty::U32, Ty::Bool),
+                },
             }
         } else {
             let old = inst.read(reg).ok_or(ShaderError::Unsupported {

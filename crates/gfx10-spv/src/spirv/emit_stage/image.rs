@@ -599,7 +599,7 @@ impl StageEmit<'_> {
                 );
                 writer.op(OP_BITCAST, &[self.u32_type, target, extracted]);
             }
-            self.finish_vector(writer, defined, inst, value, target, Ty::U32)?;
+            self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
         }
         Ok(())
     }
@@ -629,7 +629,7 @@ impl StageEmit<'_> {
             } else {
                 writer.op(OP_COPY_OBJECT, &[self.u32_type, target, lo]);
             }
-            self.finish_vector(writer, defined, inst, value, target, Ty::U32)?;
+            self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
         }
         Ok(())
     }
@@ -1669,7 +1669,7 @@ impl StageEmit<'_> {
                         let dst = self.slot(value, offset)?;
                         let target = if self.uses_exec { writer.id() } else { dst };
                         writer.op(OP_BITCAST, &[self.u32_type, target, src]);
-                        self.finish_vector(writer, defined, inst, value, target, Ty::U32)?;
+                        self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
                     }
                     Ok(())
                 }
@@ -1688,7 +1688,7 @@ impl StageEmit<'_> {
                     let dst = self.slot(value, offset)?;
                     let target = if self.uses_exec { writer.id() } else { dst };
                     writer.op(OP_BITCAST, &[self.u32_type, target, src]);
-                    self.finish_vector(writer, defined, inst, value, target, Ty::U32)?;
+                    self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
                 }
                 Ok(())
             }
@@ -4081,7 +4081,7 @@ impl StageEmit<'_> {
             let dst = self.slot(value, offset)?;
             let target = if self.uses_exec { writer.id() } else { dst };
             writer.op(OP_COPY_OBJECT, &[self.u32_type, target, cols[channel]]);
-            self.finish_vector(writer, defined, inst, value, target, Ty::U32)?;
+            self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
         }
         Ok(())
     }

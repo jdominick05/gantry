@@ -17,7 +17,8 @@ use super::alu_spec::{Ty, alu_spec};
 use super::emit_stage::{is_permlane, valu_plain_no_mods};
 use super::exec::{dpp_of, reads_old_destination_reg};
 use super::memory_helpers::{
-    GlobalOp, MubufOp, ScratchOp, is_ds_wave_shuffle, parse_global, parse_scratch,
+    GlobalOp, LdsAccess, LdsKind, MubufOp, ScratchOp, is_ds_wave_shuffle, lds_access, parse_global,
+    parse_scratch,
 };
 use super::typed_buffer::{mubuf_op, typed_access};
 use super::{MimgOp, inline_bits, is_exec_reg, is_vcc_reg, operands, parse_mimg};
@@ -87,7 +88,8 @@ pub(super) struct PcRelPlan {
     values: HashMap<Value, PcVal>,
     mixed_phis: HashSet<Value>,
     used_vgpr_pc: HashSet<Value>,
-    dead_pc_old_dst: HashSet<(usize, usize, u8)>,
+    dead_pc_old_dst: HashMap<(usize, usize, u8), Option<Value>>,
+    disjoint_mixed_phis: HashMap<Value, HashMap<Value, Value>>,
     vgpr_write_exec: HashMap<Value, ExecState>,
     exec_sub_of: HashMap<Value, HashSet<Value>>,
     exec_alias: HashMap<Value, Value>,
@@ -305,8 +307,16 @@ fn half_src(inst: &Inst, op: Operand, i: usize) -> HalfSrc {
     HalfSrc::Other
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ExecBitOp {
+    Not(Value),
+    AndNot(Value, Value),
+    Xor(Value, Value),
+}
+
 struct ExecDom {
     defs: HashMap<Value, ExecDef>,
+    bit_ops: HashMap<Value, ExecBitOp>,
     alias: HashMap<Value, Value>,
     def_block: HashMap<Value, Option<usize>>,
     dom: Vec<Vec<bool>>,
@@ -394,6 +404,73 @@ impl ExecDom {
                 _ => false,
             }
     }
+
+    fn dword_side_disjoint(&mut self, x: Value, y: Value, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let xc = canon_exec(&self.alias, x);
+        let yc = canon_exec(&self.alias, y);
+        if matches!(self.defs.get(&xc), Some(ExecDef::Zero)) {
+            return true;
+        }
+        if let Some(&op) = self.bit_ops.get(&xc) {
+            match op {
+                ExecBitOp::Not(inner) => {
+                    if self.dword_dominates(inner, yc) {
+                        return true;
+                    }
+                }
+                ExecBitOp::AndNot(p, q) => {
+                    if self.dword_dominates(q, yc) || self.dword_disjoint(p, yc, depth - 1) {
+                        return true;
+                    }
+                }
+                ExecBitOp::Xor(p, q) => {
+                    if (self.dword_dominates(p, q) && self.dword_dominates(q, yc))
+                        || (self.dword_dominates(q, p) && self.dword_dominates(p, yc))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        match self.defs.get(&xc).cloned() {
+            Some(ExecDef::And(parents)) => parents
+                .into_iter()
+                .any(|p| self.dword_disjoint(p, yc, depth - 1)),
+            Some(ExecDef::All { args, .. }) => {
+                let mut saw_non_self = false;
+                for a in args {
+                    if canon_exec(&self.alias, a) == xc {
+                        continue;
+                    }
+                    saw_non_self = true;
+                    if !self.dword_disjoint(a, yc, depth - 1) {
+                        return false;
+                    }
+                }
+                saw_non_self
+            }
+            _ => false,
+        }
+    }
+
+    fn dword_disjoint(&mut self, a: Value, b: Value, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        self.dword_side_disjoint(a, b, depth) || self.dword_side_disjoint(b, a, depth)
+    }
+
+    fn exec_disjoint(&mut self, a: ExecState, b: ExecState) -> bool {
+        self.dword_disjoint(a.lo, b.lo, 8)
+            && match (a.hi, b.hi) {
+                (None, None) => true,
+                (Some(ah), Some(bh)) => self.dword_disjoint(ah, bh, 8),
+                _ => false,
+            }
+    }
 }
 
 fn dword_dominates_with(
@@ -431,10 +508,34 @@ fn compute_nonempty_exec(
     hi_all_active: &HashSet<Value>,
     exec_alias: &HashMap<Value, Value>,
 ) -> Vec<HashSet<ExecState>> {
-    let mut in_sets: Vec<Option<HashSet<ExecState>>> = vec![None; program.blocks.len()];
-    if !uses_exec || program.blocks.is_empty() {
-        return vec![HashSet::new(); program.blocks.len()];
+    let n = program.blocks.len();
+    if !uses_exec || n == 0 {
+        return vec![HashSet::new(); n];
     }
+    let mut reachable = vec![false; n];
+    let mut q = VecDeque::new();
+    reachable[0] = true;
+    q.push_back(0usize);
+    while let Some(bi) = q.pop_front() {
+        match program.blocks[bi].exit {
+            crate::ir::Exit::Jump(succ) => {
+                if succ < n && !reachable[succ] {
+                    reachable[succ] = true;
+                    q.push_back(succ);
+                }
+            }
+            crate::ir::Exit::Branch { taken, not_taken } => {
+                for succ in [taken, not_taken] {
+                    if succ < n && !reachable[succ] {
+                        reachable[succ] = true;
+                        q.push_back(succ);
+                    }
+                }
+            }
+            crate::ir::Exit::End | crate::ir::Exit::Indirect => {}
+        }
+    }
+
     let mut entry_set = HashSet::new();
     if let Some(&(_, lo_in)) = program
         .inputs
@@ -467,7 +568,10 @@ fn compute_nonempty_exec(
             ));
         }
     }
-    in_sets[0] = Some(entry_set);
+    let mut in_sets: Vec<Option<HashSet<ExecState>>> = vec![None; n];
+    let mut out_sets: Vec<HashSet<ExecState>> = vec![HashSet::new(); n];
+    let mut edge_sets: HashMap<(usize, usize), HashSet<ExecState>> = HashMap::new();
+    in_sets[0] = Some(entry_set.clone());
     let exec_lo = Reg::S(crate::ir::EXEC);
     let exec_hi = Reg::S(crate::ir::EXEC + 1);
     let state_all_active = |lo: Value, hi: Option<Value>| {
@@ -477,6 +581,9 @@ fn compute_nonempty_exec(
     while changed {
         changed = false;
         for (bi, block) in program.blocks.iter().enumerate() {
+            if !reachable[bi] {
+                continue;
+            }
             let Some(mut out_set) = in_sets[bi].clone() else {
                 continue;
             };
@@ -487,6 +594,7 @@ fn compute_nonempty_exec(
                 .flatten();
             if let Some(pl) = phi_lo
                 && !pl.args.is_empty()
+                && pl.args.len() == block.preds.len()
             {
                 let phi_state = ExecState {
                     lo: pl.value,
@@ -494,26 +602,40 @@ fn compute_nonempty_exec(
                 };
                 let ok = if let Some(ph) = phi_hi {
                     pl.args.len() == ph.args.len()
-                        && pl.args.iter().zip(&ph.args).all(|(&al, &ah)| {
-                            (al == pl.value && ah == ph.value)
-                                || state_all_active(al, Some(ah))
-                                || out_set.contains(&canon_exec_state(
-                                    exec_alias,
-                                    ExecState {
-                                        lo: al,
-                                        hi: Some(ah),
-                                    },
-                                ))
-                        })
+                        && block
+                            .preds
+                            .iter()
+                            .zip(pl.args.iter().zip(&ph.args))
+                            .filter(|&(&pred, _)| reachable[pred])
+                            .all(|(&pred, (&al, &ah))| {
+                                (al == pl.value && ah == ph.value)
+                                    || state_all_active(al, Some(ah))
+                                    || edge_sets.get(&(pred, bi)).is_some_and(|es| {
+                                        es.contains(&canon_exec_state(
+                                            exec_alias,
+                                            ExecState {
+                                                lo: al,
+                                                hi: Some(ah),
+                                            },
+                                        ))
+                                    })
+                            })
                 } else if !program.wave64 {
-                    pl.args.iter().all(|&a| {
-                        a == pl.value
-                            || all_active.contains(&a)
-                            || out_set.contains(&canon_exec_state(
-                                exec_alias,
-                                ExecState { lo: a, hi: None },
-                            ))
-                    })
+                    block
+                        .preds
+                        .iter()
+                        .zip(&pl.args)
+                        .filter(|&(&pred, _)| reachable[pred])
+                        .all(|(&pred, &a)| {
+                            a == pl.value
+                                || all_active.contains(&a)
+                                || edge_sets.get(&(pred, bi)).is_some_and(|es| {
+                                    es.contains(&canon_exec_state(
+                                        exec_alias,
+                                        ExecState { lo: a, hi: None },
+                                    ))
+                                })
+                        })
                 } else {
                     false
                 };
@@ -521,21 +643,55 @@ fn compute_nonempty_exec(
                     out_set.insert(canon_exec_state(exec_alias, phi_state));
                 }
             }
+            if out_sets[bi] != out_set {
+                out_sets[bi] = out_set.clone();
+                changed = true;
+            }
             let merge_edge =
-                |succ: usize,
+                |pred: usize,
+                 succ: usize,
                  edge_set: &HashSet<ExecState>,
-                 sets: &mut [Option<HashSet<ExecState>>]| {
-                    let Some(existing) = sets[succ].as_mut() else {
-                        sets[succ] = Some(edge_set.clone());
-                        return true;
+                 sets: &mut [Option<HashSet<ExecState>>],
+                 edge_sets: &mut HashMap<(usize, usize), HashSet<ExecState>>| {
+                    let mut did_change = false;
+                    let entry = edge_sets.entry((pred, succ));
+                    let edge_updated = match entry {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(edge_set.clone());
+                            true
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            if o.get() != edge_set {
+                                o.insert(edge_set.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        }
                     };
-                    let before = existing.len();
-                    existing.retain(|v| edge_set.contains(v));
-                    existing.len() != before
+                    if edge_updated {
+                        did_change = true;
+                        let mut next_in: Option<HashSet<ExecState>> =
+                            (succ == 0).then(|| entry_set.clone());
+                        for p in 0..n {
+                            if reachable[p]
+                                && let Some(es) = edge_sets.get(&(p, succ))
+                            {
+                                match next_in.as_mut() {
+                                    None => next_in = Some(es.clone()),
+                                    Some(cur) => cur.retain(|v| es.contains(v)),
+                                }
+                            }
+                        }
+                        if sets[succ] != next_in {
+                            sets[succ] = next_in;
+                        }
+                    }
+                    did_change
                 };
             match block.exit {
                 crate::ir::Exit::Jump(succ) => {
-                    changed |= merge_edge(succ, &out_set, &mut in_sets);
+                    changed |= merge_edge(bi, succ, &out_set, &mut in_sets, &mut edge_sets);
                 }
                 crate::ir::Exit::Branch { taken, not_taken } => {
                     let last = block.insts.last();
@@ -549,32 +705,37 @@ fn compute_nonempty_exec(
                         let mut z_set = out_set;
                         z_set.remove(&ce);
                         if inst.name() == "s_cbranch_execz" {
-                            changed |= merge_edge(taken, &z_set, &mut in_sets);
-                            changed |= merge_edge(not_taken, &nz_set, &mut in_sets);
+                            changed |= merge_edge(bi, taken, &z_set, &mut in_sets, &mut edge_sets);
+                            changed |=
+                                merge_edge(bi, not_taken, &nz_set, &mut in_sets, &mut edge_sets);
                         } else {
-                            changed |= merge_edge(taken, &nz_set, &mut in_sets);
-                            changed |= merge_edge(not_taken, &z_set, &mut in_sets);
+                            changed |= merge_edge(bi, taken, &nz_set, &mut in_sets, &mut edge_sets);
+                            changed |=
+                                merge_edge(bi, not_taken, &z_set, &mut in_sets, &mut edge_sets);
                         }
                     } else {
-                        changed |= merge_edge(taken, &out_set, &mut in_sets);
-                        changed |= merge_edge(not_taken, &out_set, &mut in_sets);
+                        changed |= merge_edge(bi, taken, &out_set, &mut in_sets, &mut edge_sets);
+                        changed |=
+                            merge_edge(bi, not_taken, &out_set, &mut in_sets, &mut edge_sets);
                     }
                 }
                 crate::ir::Exit::End | crate::ir::Exit::Indirect => {}
             }
         }
     }
-    in_sets.into_iter().map(|s| s.unwrap_or_default()).collect()
+    out_sets
 }
 
 fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> ExecDom {
     let mut defs: HashMap<Value, ExecDef> = HashMap::new();
+    let mut bit_ops: HashMap<Value, ExecBitOp> = HashMap::new();
     let mut alias: HashMap<Value, Value> = HashMap::new();
     let mut def_block: HashMap<Value, Option<usize>> = HashMap::new();
     let dom = compute_dominators(program);
     if !uses_exec {
         return ExecDom {
             defs,
+            bit_ops,
             alias,
             def_block,
             dom,
@@ -608,6 +769,12 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                 }
             }
             if !args.is_empty() {
+                let first_canon = canon_exec(&alias, args[0]);
+                if args.iter().all(|&a| canon_exec(&alias, a) == first_canon)
+                    && first_canon != phi.value
+                {
+                    alias.insert(phi.value, first_canon);
+                }
                 defs.insert(
                     phi.value,
                     ExecDef::All {
@@ -667,7 +834,7 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                     .then(|| inst.write(exec_hi))
                     .flatten();
                 let src = ops.first().copied();
-                let record_saveexec =
+                let mut record_saveexec =
                     |i: usize,
                      new_v: Option<Value>,
                      old_v: Option<Value>,
@@ -694,6 +861,9 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                             crate::spirv::exec::SaveExecOp::AndN1 => {
                                 if let Some(ov) = old_v {
                                     defs.insert(nv, ExecDef::And(vec![ov]));
+                                    if let HalfSrc::Val(sv) = s {
+                                        bit_ops.insert(nv, ExecBitOp::AndNot(ov, sv));
+                                    }
                                 }
                             }
                             crate::spirv::exec::SaveExecOp::AndN2 => match s {
@@ -702,6 +872,9 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                                 }
                                 HalfSrc::Val(sv) => {
                                     defs.insert(nv, ExecDef::And(vec![sv]));
+                                    if let Some(ov) = old_v {
+                                        bit_ops.insert(nv, ExecBitOp::AndNot(sv, ov));
+                                    }
                                 }
                                 HalfSrc::Other => {}
                             },
@@ -726,6 +899,9 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                                                     args: vec![sv, ov],
                                                 },
                                             );
+                                            if matches!(op, crate::spirv::exec::SaveExecOp::Xor) {
+                                                bit_ops.insert(nv, ExecBitOp::Xor(sv, ov));
+                                            }
                                         }
                                         HalfSrc::Other => {}
                                     }
@@ -769,11 +945,16 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                     .then(|| inst.read(exec_hi))
                     .flatten();
                 let src = ops.first().copied();
-                let record_wrexec =
+                let mut record_wrexec =
                     |i: usize, dst_val: Value, defs: &mut HashMap<Value, ExecDef>| {
                         if is_andn1 {
                             if let Some(ov) = if i == 0 { old_lo } else { old_hi } {
                                 defs.insert(dst_val, ExecDef::And(vec![ov]));
+                                if let Some(op) = src
+                                    && let HalfSrc::Val(sv) = half_src(inst, op, i)
+                                {
+                                    bit_ops.insert(dst_val, ExecBitOp::AndNot(ov, sv));
+                                }
                             }
                         } else if let Some(op) = src {
                             match half_src(inst, op, i) {
@@ -782,6 +963,9 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                                 }
                                 HalfSrc::Val(sv) => {
                                     defs.insert(dst_val, ExecDef::And(vec![sv]));
+                                    if let Some(ov) = if i == 0 { old_lo } else { old_hi } {
+                                        bit_ops.insert(dst_val, ExecBitOp::AndNot(sv, ov));
+                                    }
                                 }
                                 HalfSrc::Other => {}
                             }
@@ -809,6 +993,22 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                     && let Some((_, sv_hi)) = saved.next()
                 {
                     record_wrexec(1, sv_hi, &mut defs);
+                }
+                continue;
+            }
+            if matches!(name, "s_not_b32" | "s_not_b64")
+                && let Some(&src) = ops.first()
+            {
+                let writes: Vec<(Reg, Value)> = inst
+                    .writes
+                    .iter()
+                    .copied()
+                    .filter(|&(reg, _)| matches!(reg, Reg::S(_)) && reg != Reg::Scc)
+                    .collect();
+                for (i, (_, dst_val)) in writes.into_iter().enumerate() {
+                    if let HalfSrc::Val(sv) = half_src(inst, src, i) {
+                        bit_ops.insert(dst_val, ExecBitOp::Not(sv));
+                    }
                 }
                 continue;
             }
@@ -858,6 +1058,9 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                             }
                             HalfSrc::Val(v0) => {
                                 defs.insert(dst_val, ExecDef::And(vec![v0]));
+                                if let HalfSrc::Val(v1) = s1 {
+                                    bit_ops.insert(dst_val, ExecBitOp::AndNot(v0, v1));
+                                }
                             }
                             HalfSrc::Other => {}
                         },
@@ -882,6 +1085,9 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
                                         args: vec![v0, v1],
                                     },
                                 );
+                                if matches!(name, "s_xor_b32" | "s_xor_b64") {
+                                    bit_ops.insert(dst_val, ExecBitOp::Xor(v0, v1));
+                                }
                             }
                             _ => {}
                         },
@@ -903,6 +1109,7 @@ fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader: bool) -> 
     }
     ExecDom {
         defs,
+        bit_ops,
         alias,
         def_block,
         dom,
@@ -1357,7 +1564,7 @@ fn compute_dominators(program: &Program) -> Vec<Vec<bool>> {
     dom
 }
 
-fn is_cross_lane_reader(inst: &Inst) -> bool {
+fn is_cross_lane_old_dst_reader(inst: &Inst) -> bool {
     let name = inst.name();
     dpp_of(inst).is_some()
         || is_ds_wave_shuffle(name)
@@ -1376,7 +1583,11 @@ fn is_cross_lane_reader(inst: &Inst) -> bool {
                 | "v_swap_b32"
                 | "v_swaprel_b32"
         )
-        || parse_mimg(name).is_some_and(|op| {
+}
+
+fn is_cross_lane_reader(inst: &Inst) -> bool {
+    is_cross_lane_old_dst_reader(inst)
+        || parse_mimg(inst.name()).is_some_and(|op| {
             matches!(op, MimgOp::GetLod) || matches!(op, MimgOp::Sample(m) if m.is_implicit_lod())
         })
 }
@@ -1396,7 +1607,7 @@ fn is_unbased_global_load(inst: &Inst) -> bool {
 
 fn eligible_dead_old_dst_inst(inst: &Inst, reg: u8) -> bool {
     let name = inst.name();
-    if is_cross_lane_reader(inst) || reads_old_destination_reg(inst, reg) {
+    if is_cross_lane_old_dst_reader(inst) || reads_old_destination_reg(inst, reg) {
         return false;
     }
     if matches!(inst.fields, Fields::Vintrp { .. })
@@ -1423,6 +1634,36 @@ fn eligible_dead_old_dst_inst(inst: &Inst, reg: u8) -> bool {
     {
         return true;
     }
+    if let Some((op, _)) = typed_access(inst)
+        && !op.store
+        && matches!(&inst.fields, Fields::Buffer { tfe: false, .. })
+    {
+        return true;
+    }
+    if matches!(
+        parse_mimg(name),
+        Some(MimgOp::Load { .. } | MimgOp::Sample(_) | MimgOp::Gather4(_) | MimgOp::GetLod)
+    ) && matches!(
+        &inst.fields,
+        Fields::Image {
+            tfe: false,
+            lwe: false,
+            ..
+        }
+    ) {
+        return true;
+    }
+    if matches!(
+        lds_access(name),
+        Some(LdsAccess {
+            store: false,
+            kind: LdsKind::Dwords(_) | LdsKind::Subword(_),
+            d16_high: None,
+            ..
+        })
+    ) {
+        return true;
+    }
     if matches!(
         parse_scratch(name),
         Some(ScratchOp::LoadDwords(_) | ScratchOp::LoadSubword(_))
@@ -1445,24 +1686,197 @@ fn eligible_dead_old_dst_inst(inst: &Inst, reg: u8) -> bool {
     ) || alu_spec(name).is_some()
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PcDefSite {
+    Entry,
+    Phi(usize, usize),
+    Inst(usize, usize),
+}
+
+#[derive(Clone, Debug)]
+struct PcLaneOrigin {
+    write_execs: Vec<ExecState>,
+    has_all_active: bool,
+    pre_pc: Option<Value>,
+}
+
+fn push_unique_exec(list: &mut Vec<ExecState>, alias: &HashMap<Value, Value>, es: ExecState) {
+    let ce = canon_exec_state(alias, es);
+    if !list.iter().any(|&x| canon_exec_state(alias, x) == ce) {
+        list.push(es);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_pc_lane_origin(
+    program: &Program,
+    uses_exec: bool,
+    all_active: &HashSet<Value>,
+    hi_all_active: &HashSet<Value>,
+    plan: &PcRelPlan,
+    def_site: &HashMap<Value, PcDefSite>,
+    is_loop_header: &[bool],
+    val: Value,
+    visiting: &mut HashSet<Value>,
+) -> Option<PcLaneOrigin> {
+    if !plan.is_pc(val) && !plan.is_mixed_phi(val) {
+        return Some(PcLaneOrigin {
+            write_execs: Vec::new(),
+            has_all_active: false,
+            pre_pc: Some(val),
+        });
+    }
+    if !visiting.insert(val) {
+        return None;
+    }
+    let result = match def_site.get(&val).copied() {
+        Some(PcDefSite::Entry) | None => None,
+        Some(PcDefSite::Inst(dbi, dii)) => {
+            let def_inst = &program.blocks[dbi].insts[dii];
+            let write_reg = def_inst
+                .writes
+                .iter()
+                .find(|&&(_, wv)| wv == val)
+                .map(|&(r, _)| r)?;
+            if !matches!(write_reg, Reg::V(_)) {
+                None
+            } else if !uses_exec {
+                Some(PcLaneOrigin {
+                    write_execs: Vec::new(),
+                    has_all_active: true,
+                    pre_pc: None,
+                })
+            } else if let Some(es) = cur_exec_of_inst(program, def_inst) {
+                if all_active.contains(&es.lo) && es.hi.is_none_or(|h| hi_all_active.contains(&h)) {
+                    Some(PcLaneOrigin {
+                        write_execs: Vec::new(),
+                        has_all_active: true,
+                        pre_pc: None,
+                    })
+                } else {
+                    let old_v = def_inst.read(write_reg)?;
+                    let mut orig = resolve_pc_lane_origin(
+                        program,
+                        uses_exec,
+                        all_active,
+                        hi_all_active,
+                        plan,
+                        def_site,
+                        is_loop_header,
+                        old_v,
+                        visiting,
+                    )?;
+                    push_unique_exec(&mut orig.write_execs, &plan.exec_alias, es);
+                    Some(orig)
+                }
+            } else {
+                None
+            }
+        }
+        Some(PcDefSite::Phi(pbi, ppi)) => {
+            if is_loop_header[pbi] {
+                None
+            } else {
+                let phi = &program.blocks[pbi].phis[ppi];
+                if !matches!(phi.reg, Reg::V(_)) {
+                    None
+                } else {
+                    let mut write_execs = Vec::new();
+                    let mut has_all_active = false;
+                    let mut pre_pc: Option<Value> = None;
+                    let mut saw_arm = false;
+                    let mut ok = true;
+                    for &arg in &phi.args {
+                        if arg == phi.value {
+                            continue;
+                        }
+                        saw_arm = true;
+                        let Some(arm) = resolve_pc_lane_origin(
+                            program,
+                            uses_exec,
+                            all_active,
+                            hi_all_active,
+                            plan,
+                            def_site,
+                            is_loop_header,
+                            arg,
+                            visiting,
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        has_all_active |= arm.has_all_active;
+                        for we in arm.write_execs {
+                            push_unique_exec(&mut write_execs, &plan.exec_alias, we);
+                        }
+                        if !arm.has_all_active {
+                            let Some(ap) = arm.pre_pc else {
+                                ok = false;
+                                break;
+                            };
+                            match pre_pc {
+                                None => pre_pc = Some(ap),
+                                Some(prev) if prev == ap => {}
+                                Some(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ok && saw_arm {
+                        Some(PcLaneOrigin {
+                            write_execs,
+                            has_all_active,
+                            pre_pc: if has_all_active { None } else { pre_pc },
+                        })
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    };
+    visiting.remove(&val);
+    result
+}
+
 fn compute_dead_pc_old_dst(
     program: &Program,
+    types: &HashMap<Value, Ty>,
     uses_exec: bool,
     all_active: &HashSet<Value>,
     hi_all_active: &HashSet<Value>,
     nonempty_exec: &[HashSet<ExecState>],
     plan: &PcRelPlan,
     exec_dom: &mut ExecDom,
-) -> HashSet<(usize, usize, u8)> {
-    let mut out = HashSet::new();
+) -> (
+    HashMap<(usize, usize, u8), Option<Value>>,
+    HashMap<Value, HashMap<Value, Value>>,
+) {
+    let mut out = HashMap::new();
+    let mut disjoint_phis = HashMap::new();
     if plan.values.is_empty() && plan.mixed_phis.is_empty() {
-        return out;
+        return (out, disjoint_phis);
     }
     let exec_reg = Reg::S(crate::ir::EXEC);
     let dom = compute_dominators(program);
+    let is_loop_header: Vec<bool> = program
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, block)| {
+            block
+                .preds
+                .iter()
+                .any(|&p| p < dom.len() && bi < dom[p].len() && dom[p][bi])
+        })
+        .collect();
     let mut def_block: HashMap<Value, Option<usize>> = HashMap::new();
+    let mut def_site: HashMap<Value, PcDefSite> = HashMap::new();
     for &(_, val) in &program.inputs {
         def_block.insert(val, None);
+        def_site.insert(val, PcDefSite::Entry);
     }
     let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
     let mut inst_uses: HashMap<Value, Vec<(usize, usize, Reg)>> = HashMap::new();
@@ -1470,6 +1884,7 @@ fn compute_dead_pc_old_dst(
     for (bi, block) in program.blocks.iter().enumerate() {
         for (pi, phi) in block.phis.iter().enumerate() {
             def_block.insert(phi.value, Some(bi));
+            def_site.insert(phi.value, PcDefSite::Phi(bi, pi));
             for &arg in &phi.args {
                 if arg != phi.value {
                     phi_uses.entry(arg).or_default().push((bi, pi));
@@ -1480,6 +1895,7 @@ fn compute_dead_pc_old_dst(
         for (ii, inst) in block.insts.iter().enumerate() {
             for &(_, val) in &inst.writes {
                 def_block.insert(val, Some(bi));
+                def_site.insert(val, PcDefSite::Inst(bi, ii));
             }
             for &(reg, val) in &inst.reads {
                 if matches!(reg, Reg::V(_)) {
@@ -1490,6 +1906,24 @@ fn compute_dead_pc_old_dst(
         }
         op_reads.push(block_reads);
     }
+
+    let value_dominates_inst = |val: Value, bi: usize, ii: usize| -> bool {
+        match def_site.get(&val).copied() {
+            Some(PcDefSite::Entry) => true,
+            Some(PcDefSite::Phi(pbi, _)) => dom[bi][pbi],
+            Some(PcDefSite::Inst(dbi, dii)) => {
+                (dbi != bi && dom[bi][dbi]) || (dbi == bi && dii < ii)
+            }
+            None => false,
+        }
+    };
+    let value_dominates_block_end = |val: Value, pred_bi: usize| -> bool {
+        match def_site.get(&val).copied() {
+            Some(PcDefSite::Entry) => true,
+            Some(PcDefSite::Phi(pbi, _)) | Some(PcDefSite::Inst(pbi, _)) => dom[pred_bi][pbi],
+            None => false,
+        }
+    };
 
     let dword_strictly_dominates_block = |val: Value, phi_bi: usize| -> bool {
         let canon = canon_exec(&plan.exec_alias, val);
@@ -1506,10 +1940,11 @@ fn compute_dead_pc_old_dst(
                 .is_none_or(|wh| dword_strictly_dominates_block(wh, phi_bi))
     };
 
-    let mut dead_outside = |root: Value,
-                            write_exec: ExecState,
-                            old_val: Value,
-                            site: (usize, usize, u8)|
+    let dead_outside = |exec_dom: &mut ExecDom,
+                        root: Value,
+                        write_exec: ExecState,
+                        old_val: Value,
+                        site: (usize, usize, u8)|
      -> bool {
         if !uses_exec {
             return true;
@@ -1521,8 +1956,9 @@ fn compute_dead_pc_old_dst(
         }
         let old_only_used_here = phi_uses.get(&old_val).is_none_or(Vec::is_empty)
             && inst_uses.get(&old_val).is_some_and(|ius| {
-                ius.iter()
-                    .all(|&(ubi, uii, ureg)| ubi == site.0 && uii == site.1 && ureg == Reg::V(site.2))
+                ius.iter().all(|&(ubi, uii, ureg)| {
+                    ubi == site.0 && uii == site.1 && ureg == Reg::V(site.2)
+                })
             });
         let mut queue = VecDeque::new();
         let mut seen = HashSet::new();
@@ -1607,13 +2043,177 @@ fn compute_dead_pc_old_dst(
                 if op_reads[bi][ii].contains(&reg) && !is_unbased_global_load(inst) {
                     continue;
                 }
-                if dead_outside(dst_val, write_exec, old, (bi, ii, r)) {
-                    out.insert((bi, ii, r));
+                if dead_outside(exec_dom, dst_val, write_exec, old, (bi, ii, r)) {
+                    out.insert((bi, ii, r), None);
+                } else if uses_exec {
+                    let mut visiting = HashSet::new();
+                    if let Some(orig) = resolve_pc_lane_origin(
+                        program,
+                        uses_exec,
+                        all_active,
+                        hi_all_active,
+                        plan,
+                        &def_site,
+                        &is_loop_header,
+                        old,
+                        &mut visiting,
+                    ) && !orig.has_all_active
+                        && !orig.write_execs.is_empty()
+                        && orig
+                            .write_execs
+                            .iter()
+                            .all(|&we| exec_dom.exec_dominates(write_exec, we))
+                        && let Some(prev) = orig.pre_pc
+                        && !plan.is_pc(prev)
+                        && !plan.is_mixed_phi(prev)
+                        && types.get(&prev).copied().unwrap_or(Ty::U32) != Ty::Bool
+                        && value_dominates_inst(prev, bi, ii)
+                    {
+                        out.insert((bi, ii, r), Some(prev));
+                    }
                 }
             }
         }
     }
-    out
+
+    // Disjoint-lane VGPR mixed phis: when every PC/mixed arm of a non-loop-header
+    // VGPR mixed phi originates from narrowed write_exec(s) provably disjoint from
+    // every downstream data read's EXEC (and no cross-lane reader observes it),
+    // substitute the arm's pre-PC non-PC value on that edge.
+    if uses_exec && !plan.mixed_phis.is_empty() {
+        for (bi, block) in program.blocks.iter().enumerate() {
+            if is_loop_header[bi] {
+                continue;
+            }
+            for phi in &block.phis {
+                if !plan.mixed_phis.contains(&phi.value) || !matches!(phi.reg, Reg::V(_)) {
+                    continue;
+                }
+                let phi_is_bool = types.get(&phi.value).copied().unwrap_or(Ty::U32) == Ty::Bool;
+                if phi_is_bool || block.preds.len() != phi.args.len() {
+                    continue;
+                }
+                let mut repls: HashMap<Value, Value> = HashMap::new();
+                let mut all_write_execs: Vec<ExecState> = Vec::new();
+                let mut ok = true;
+                for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
+                    if arg == phi.value {
+                        continue;
+                    }
+                    if plan.is_pc(arg) || plan.is_mixed_phi(arg) {
+                        let mut visiting = HashSet::new();
+                        let Some(orig) = resolve_pc_lane_origin(
+                            program,
+                            uses_exec,
+                            all_active,
+                            hi_all_active,
+                            plan,
+                            &def_site,
+                            &is_loop_header,
+                            arg,
+                            &mut visiting,
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(prev) = orig.pre_pc else {
+                            ok = false;
+                            break;
+                        };
+                        if orig.has_all_active
+                            || orig.write_execs.is_empty()
+                            || plan.is_pc(prev)
+                            || plan.is_mixed_phi(prev)
+                            || types.get(&prev).copied().unwrap_or(Ty::U32) == Ty::Bool
+                            || !value_dominates_block_end(prev, pred)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        for we in orig.write_execs {
+                            push_unique_exec(&mut all_write_execs, &plan.exec_alias, we);
+                        }
+                        repls.insert(arg, prev);
+                    }
+                }
+                if !ok || repls.is_empty() || all_write_execs.is_empty() {
+                    continue;
+                }
+                let mut queue = VecDeque::new();
+                let mut seen = HashSet::new();
+                seen.insert(phi.value);
+                queue.push_back(phi.value);
+                while let Some(v) = queue.pop_front() {
+                    if let Some(pus) = phi_uses.get(&v) {
+                        for &(pbi, ppi) in pus {
+                            if is_loop_header[pbi] {
+                                ok = false;
+                                break;
+                            }
+                            let pval = program.blocks[pbi].phis[ppi].value;
+                            if !matches!(program.blocks[pbi].phis[ppi].reg, Reg::V(_)) {
+                                ok = false;
+                                break;
+                            }
+                            if seen.insert(pval) {
+                                queue.push_back(pval);
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if let Some(ius) = inst_uses.get(&v) {
+                        for &(ubi, uii, ureg) in ius {
+                            let inst = &program.blocks[ubi].insts[uii];
+                            let is_op_read = op_reads[ubi][uii].contains(&ureg);
+                            let writes_ureg = inst.writes.iter().any(|&(wr, _)| wr == ureg);
+                            let is_dead_old = !is_op_read
+                                && matches!(ureg, Reg::V(r) if out.contains_key(&(ubi, uii, r)));
+                            if is_dead_old {
+                                continue;
+                            }
+                            if is_cross_lane_reader(inst) {
+                                ok = false;
+                                break;
+                            }
+                            let Some(use_exec) = cur_exec_of_inst(program, inst) else {
+                                ok = false;
+                                break;
+                            };
+                            if is_op_read
+                                && !all_write_execs
+                                    .iter()
+                                    .all(|&we| exec_dom.exec_disjoint(we, use_exec))
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if writes_ureg
+                                && !all_write_execs
+                                    .iter()
+                                    .all(|&we| exec_dom.exec_dominates(use_exec, we))
+                            {
+                                for &(wr, dst2) in &inst.writes {
+                                    if wr == ureg && seen.insert(dst2) {
+                                        queue.push_back(dst2);
+                                    }
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    disjoint_phis.insert(phi.value, repls);
+                }
+            }
+        }
+    }
+
+    (out, disjoint_phis)
 }
 
 pub(super) fn smem_load_dwords(name: &str) -> Option<usize> {
@@ -1679,12 +2279,35 @@ impl PcRelPlan {
         self.used_vgpr_pc.contains(&value)
     }
 
-    pub(super) fn dead_pc_old_dst(&self) -> &HashSet<(usize, usize, u8)> {
+    pub(super) fn dead_pc_old_dst(&self) -> &HashMap<(usize, usize, u8), Option<Value>> {
         &self.dead_pc_old_dst
     }
 
+    pub(super) fn dead_pc_old_dst_repl(
+        &self,
+        site: (usize, usize),
+        reg: u8,
+    ) -> Option<Option<Value>> {
+        self.dead_pc_old_dst.get(&(site.0, site.1, reg)).copied()
+    }
+
     pub(super) fn is_dead_pc_old_dst(&self, site: (usize, usize), reg: u8) -> bool {
-        self.dead_pc_old_dst.contains(&(site.0, site.1, reg))
+        self.dead_pc_old_dst.contains_key(&(site.0, site.1, reg))
+    }
+
+    pub(super) fn disjoint_mixed_phis(&self) -> &HashMap<Value, HashMap<Value, Value>> {
+        &self.disjoint_mixed_phis
+    }
+
+    pub(super) fn is_disjoint_mixed_phi(&self, value: Value) -> bool {
+        self.disjoint_mixed_phis.contains_key(&value)
+    }
+
+    pub(super) fn mixed_phi_arg(&self, phi_value: Value, arg: Value) -> Value {
+        self.disjoint_mixed_phis
+            .get(&phi_value)
+            .and_then(|m| m.get(&arg).copied())
+            .unwrap_or(arg)
     }
 
     pub(super) fn all_pc_reads_dead_old_dst(
@@ -1947,7 +2570,8 @@ impl PcRelPlan {
             values: HashMap::new(),
             mixed_phis: HashSet::new(),
             used_vgpr_pc: HashSet::new(),
-            dead_pc_old_dst: HashSet::new(),
+            dead_pc_old_dst: HashMap::new(),
+            disjoint_mixed_phis: HashMap::new(),
             vgpr_write_exec: HashMap::new(),
             exec_sub_of: HashMap::new(),
             exec_alias: exec_dom.alias.clone(),
@@ -3252,7 +3876,8 @@ impl PcRelPlan {
                             v.and_then(|val| plan.vgpr_write_exec.get(&val).copied())
                                 .is_none_or(|we| {
                                     uses_exec
-                                        && cur_exec.is_some_and(|ce| exec_dom.exec_dominates(we, ce))
+                                        && cur_exec
+                                            .is_some_and(|ce| exec_dom.exec_dominates(we, ce))
                                 })
                         };
                         (
@@ -3305,8 +3930,9 @@ impl PcRelPlan {
             plan.rodata_span = Some((min_ilo, max_ihi));
         }
 
-        plan.dead_pc_old_dst = compute_dead_pc_old_dst(
+        let (dead_pc_old_dst, disjoint_mixed_phis) = compute_dead_pc_old_dst(
             program,
+            types,
             uses_exec,
             all_active,
             hi_all_active,
@@ -3314,6 +3940,8 @@ impl PcRelPlan {
             &plan,
             &mut exec_dom,
         );
+        plan.dead_pc_old_dst = dead_pc_old_dst;
+        plan.disjoint_mixed_phis = disjoint_mixed_phis;
         plan.exec_sub_of = exec_dom.cache;
 
         Ok(plan)

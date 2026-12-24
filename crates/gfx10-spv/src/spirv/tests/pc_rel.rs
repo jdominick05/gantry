@@ -3367,3 +3367,789 @@ fn wave64_split_half_exec_trap1_and_pc_rel_preservation() {
     cross_and_pc[6] = 0x877F_817E; // s_and_b32 exec_hi, exec_lo, 1
     assert_refusal_cfg(&cross_and_pc, 0, true, "rodata base not constant");
 }
+
+#[test]
+fn shadowed_pc_global_load_dword_and_x4_escape_preserve_v_prev() {
+    const RODATA: [u32; 8] = [
+        0xA100_0000,
+        0xA100_0001,
+        0xA100_0002,
+        0xA100_0003,
+        0xA100_0004,
+        0xA100_0005,
+        0xA100_0006,
+        0xA100_0007,
+    ];
+    for wave64 in [false, true] {
+        // 1) global_load_dword v2, v[2:3], off inside s_cbranch_execz-guarded if (exec_if = {1, 3})
+        //    with v2 escaping .L_join and read under all-active EXEC.
+        //    Inactive lanes {0, 2} MUST preserve v_prev (0xCAFE_1001), NOT zero!
+        let mut words = Vec::new();
+        words.extend([0x7E04_02FF, 0xCAFE_1001]); // 0..1: v2 = v_prev
+        words.extend([0x7E06_02FF, 0xCAFE_1002]); // 2..3: v3 = v_prev_hi
+        words.push(s_getpc_b64(4)); // 4: pc4 = 20
+        let add_lit = words.len() + 1;
+        words.extend([0x8006_FF04, 0]); // 5..6: s6 = &RODATA[0]
+        words.push(0x8207_8005); // 7: s7 = hi
+        words.push(vop2(0x1B, 1, 0x81, 0)); // 8: v1 = v0 & 1
+        words.push(0x7D84_0281); // 9: vcc = (v1 == 1) -> {1, 3}
+        words.push(0xBE90_246A); // 10: s_and_saveexec_b64 s[16:17], vcc
+        let branch_idx = words.len();
+        words.push(0xBF88_0000); // 11: s_cbranch_execz -> .L_join
+        words.push(vop2(0x1A, 8, 0x82, 0)); // v8 = tid * 4
+        words.extend(vop3(0x30F, 2, 106, 6, 256 + 8, 0)); // v_add_co_u32 v2, vcc, s6, v8 (clobbers v2!)
+        words.push(vop1(0x01, 9, 0x80)); // v9 = 0
+        words.push(vop2(0x28, 3, 7, 9)); // v_add_co_ci_u32 v3, vcc, s7, v9 (clobbers v3!)
+        words.extend(global_load(0x0C, 2, 2, NULL, 0)); // global_load_dword v2, v[2:3], off
+        let join_idx = words.len();
+        words[branch_idx] = 0xBF88_0000 | (((join_idx - branch_idx - 1) as u32) & 0xFFFF);
+        words.push(0xBEFE_0410); // .L_join: s_mov_b64 exec, s[16:17]
+        words.push(vop2(0x1A, 8, 0x82, 0)); // v8 = tid * 4
+        words.extend(global_store(8, 2, 0)); // store v2 under all-active EXEC
+        words.push(S_ENDPGM);
+        let rodata_off = words.len() * 4;
+        words[add_lit] = (rodata_off - 20) as u32;
+        words.extend(RODATA);
+
+        let name = if wave64 {
+            "pc_rel_shadowed_global_d1_w64"
+        } else {
+            "pc_rel_shadowed_global_d1_w32"
+        };
+        let (module, mem) =
+            run_compute_wave_cfg(name, &words, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&module.words, 20);
+        for lane in 0..4usize {
+            let expected = match lane {
+                1 | 3 => RODATA[lane],
+                _ => 0xCAFE_1001,
+            };
+            assert_eq!(
+                mem[&(OUT + 4 * lane as u64)],
+                expected,
+                "d1 wave64={wave64} lane {lane}"
+            );
+        }
+
+        // 2) global_load_dwordx4 v[2:5], v[2:3], off inside guarded if (exec_if = {1, 3})
+        //    escaping .L_join. Inactive lanes preserve all 4 v_prev sentinels!
+        let mut x4 = Vec::new();
+        x4.extend([0x7E04_02FF, 0xCAFE_1001]); // 0..1: v2
+        x4.extend([0x7E06_02FF, 0xCAFE_1002]); // 2..3: v3
+        x4.extend([0x7E08_02FF, 0xCAFE_1003]); // 4..5: v4
+        x4.extend([0x7E0A_02FF, 0xCAFE_1004]); // 6..7: v5
+        x4.push(s_getpc_b64(4)); // 8: pc4 = 36
+        let x4_lit = x4.len() + 1;
+        x4.extend([0x8006_FF04, 0]); // 9..10: s6 = &RODATA[0]
+        x4.push(0x8207_8005); // 11: s7 = hi
+        x4.push(vop2(0x1B, 1, 0x81, 0)); // v1 = v0 & 1
+        x4.push(0x7D84_0281); // vcc = (v1 == 1)
+        x4.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+        let x4_br = x4.len();
+        x4.push(0xBF88_0000); // s_cbranch_execz -> .L_join
+        x4.push(vop2(0x1A, 8, 0x84, 0)); // v8 = tid * 16 (lane 1 -> 16, lane 3 -> 48 -> out, so use 0/16)
+        x4.pop();
+        x4.push(vop2(0x1A, 8, 0x82, 0)); // v8 = tid * 4 (lane 1 -> 4, lane 3 -> 12)
+        x4.extend(vop3(0x30F, 2, 106, 6, 256 + 8, 0)); // v2 = s6 + v8
+        x4.push(vop1(0x01, 9, 0x80)); // v9 = 0
+        x4.push(vop2(0x28, 3, 7, 9)); // v3 = s7 + carry
+        x4.extend(global_load(0x0E, 2, 2, NULL, 0)); // global_load_dwordx4 v[2:5], v[2:3], off
+        let x4_join = x4.len();
+        x4[x4_br] = 0xBF88_0000 | (((x4_join - x4_br - 1) as u32) & 0xFFFF);
+        x4.push(0xBEFE_0410); // s_mov_b64 exec, s[16:17]
+        x4.push(vop2(0x1A, 8, 0x84, 0)); // v8 = tid * 16
+        for k in 0..4u32 {
+            x4.extend([0xDC70_8000 | (4 * k), ((2 + k) << 8) | 8]);
+        }
+        x4.push(S_ENDPGM);
+        let x4_rodata = x4.len() * 4;
+        x4[x4_lit] = (x4_rodata - 36) as u32;
+        x4.extend(RODATA);
+
+        let name4 = if wave64 {
+            "pc_rel_shadowed_global_x4_w64"
+        } else {
+            "pc_rel_shadowed_global_x4_w32"
+        };
+        let (mod4, mem4) =
+            run_compute_wave_cfg(name4, &x4, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&mod4.words, 36);
+        for lane in 0..4usize {
+            let base = OUT + 16 * lane as u64;
+            let expected = match lane {
+                1 => [RODATA[1], RODATA[2], RODATA[3], RODATA[4]],
+                3 => [RODATA[3], RODATA[4], RODATA[5], RODATA[6]],
+                _ => [0xCAFE_1001, 0xCAFE_1002, 0xCAFE_1003, 0xCAFE_1004],
+            };
+            for k in 0..4usize {
+                assert_eq!(
+                    mem4[&(base + 4 * k as u64)],
+                    expected[k],
+                    "x4 wave64={wave64} lane {lane} word {k}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shadowed_pc_buffer_x3_ds_and_v_sub_f32_escape_preserve_v_prev() {
+    const RODATA: [u32; 4] = [0xB200_0000, 0xB200_0001, 0xB200_0002, 0xB200_0003];
+    for wave64 in [false, true] {
+        // 1) buffer_load_dwordx3 + v_sub_f32 overwriting dead PcVal VGPRs inside if (exec_if)
+        //    with results escaping .L_join.
+        let mut words = Vec::new();
+        words.extend([0x7E04_02FF, 0xAAA1_0001]); // 0..1: v2 = prev2
+        words.extend([0x7E06_02FF, 0xAAA1_0002]); // 2..3: v3 = prev3
+        words.extend([0x7E08_02FF, 0xAAA1_0003]); // 4..5: v4 = prev4
+        words.extend([0x7E0A_02FF, 0xAAA1_0004]); // 6..7: v5 = prev5
+        words.push(s_getpc_b64(4)); // 8: pc4 = 36
+        let add_lit = words.len() + 1;
+        words.extend([0x8008_FF04, 0]); // 9..10: s8 = &RODATA[0]
+        words.push(0x8209_8005); // 11: s9 = hi
+        words.push(0xBE8A_0390); // 12: s10 = 16 (NUM_RECORDS = 4 dwords)
+        words.push(0xBE8B_0380); // 13: s11 = 0
+        words.push(vop2(0x1B, 1, 0x81, 0)); // v1 = v0 & 1
+        words.push(0x7D84_0281); // vcc = (v1 == 1) -> {1, 3}
+        words.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+        let br = words.len();
+        words.push(0xBF88_0000); // s_cbranch_execz -> .L_join
+        words.push(vop1(0x01, 2, 8)); // v2 = s8 (PC lo)
+        words.push(vop1(0x01, 3, 9)); // v3 = s9 (PC hi)
+        words.push(vop1(0x01, 4, 8)); // v4 = s8 (PC lo)
+        words.push(vop1(0x01, 5, 8)); // v5 = s8 (PC lo)
+        words.push(vop1(0x01, 8, 0x80)); // v8 = 0 (offset)
+        words.extend(buf_load(0x00F, 2, 8, 8, 0, true, false)); // buffer_load_dwordx3 v[2:4], v8, s[8:11], 0 offen
+        words.push(vop2(0x04, 5, 0xF4, 0)); // v_sub_f32 v5, 2.0, v0 (overwrites dead PC v5!)
+        let join = words.len();
+        words[br] = 0xBF88_0000 | (((join - br - 1) as u32) & 0xFFFF);
+        words.push(0xBEFE_0410); // s_mov_b64 exec, s[16:17]
+        words.push(vop2(0x1A, 8, 0x84, 0)); // v8 = tid * 16
+        for k in 0..4u32 {
+            words.extend([0xDC70_8000 | (4 * k), ((2 + k) << 8) | 8]);
+        }
+        words.push(S_ENDPGM);
+        let rodata_off = words.len() * 4;
+        words[add_lit] = (rodata_off - 36) as u32;
+        words.extend(RODATA);
+
+        let name = if wave64 {
+            "pc_rel_shadowed_buf_x3_sub_w64"
+        } else {
+            "pc_rel_shadowed_buf_x3_sub_w32"
+        };
+        let (module, mem) =
+            run_compute_wave_cfg(name, &words, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&module.words, 36);
+        for lane in 0..4usize {
+            let base = OUT + 16 * lane as u64;
+            let expected = match lane {
+                1 | 3 => [
+                    RODATA[0],
+                    RODATA[1],
+                    RODATA[2],
+                    (2.0f32 - f32::from_bits(lane as u32)).to_bits(),
+                ],
+                _ => [0xAAA1_0001, 0xAAA1_0002, 0xAAA1_0003, 0xAAA1_0004],
+            };
+            for k in 0..4usize {
+                assert_eq!(
+                    mem[&(base + 4 * k as u64)],
+                    expected[k],
+                    "buf_x3 wave64={wave64} lane {lane} word {k}"
+                );
+            }
+        }
+
+        // 2) ds_read_b32 overwriting dead PcVal VGPR inside if (exec_if) with escaping result.
+        let mut ds_words = Vec::new();
+        ds_words.extend([0x7E04_02FF, 0xCCC1_0001]); // 0..1: v2 = prev
+        ds_words.extend([0x7E0C_02FF, 0x55AA_1234]); // 2..3: v6 = LDS value
+        ds_words.push(vop1(0x01, 7, 0x80)); // 4: v7 = 0 (LDS addr)
+        ds_words.extend([0xD834_0000, 0x0000_0607]); // 5..6: ds_write_b32 v7, v6
+        ds_words.push(s_getpc_b64(4)); // 7: pc4 = 32
+        ds_words.push(vop2(0x1B, 1, 0x81, 0)); // v1 = v0 & 1
+        ds_words.push(0x7D84_0281); // vcc = (v1 == 1)
+        ds_words.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+        let ds_br = ds_words.len();
+        ds_words.push(0xBF88_0000); // s_cbranch_execz -> .L_join
+        ds_words.push(vop1(0x01, 2, 4)); // v2 = s4 (PC lo)
+        ds_words.extend([0xD8D8_0000, 0x0200_0007]); // ds_read_b32 v2, v7 (overwrites dead PC v2!)
+        let ds_join = ds_words.len();
+        ds_words[ds_br] = 0xBF88_0000 | (((ds_join - ds_br - 1) as u32) & 0xFFFF);
+        ds_words.push(0xBEFE_0410); // s_mov_b64 exec, s[16:17]
+        ds_words.push(vop2(0x1A, 8, 0x82, 0)); // v8 = tid * 4
+        ds_words.extend(global_store(8, 2, 0));
+        ds_words.push(S_ENDPGM);
+
+        let ds_name = if wave64 {
+            "pc_rel_shadowed_ds_read_w64"
+        } else {
+            "pc_rel_shadowed_ds_read_w32"
+        };
+        let ds_prog = crate::ir::build(&code_bytes(&ds_words), wave64, 2).expect("build ds");
+        let ds_thread = ds_prog
+            .inputs
+            .iter()
+            .find(|(reg, _)| *reg == Reg::V(0))
+            .map(|(_, value)| *value)
+            .expect("v0 is thread id");
+        let ds_io = Io {
+            inputs: vec![(ds_thread, crate::io::Input::ThreadIdInGroup(0))],
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        };
+        let ds_mod = emit_compute_with_lds(
+            &ds_prog,
+            &ds_io,
+            2,
+            [if wave64 { 64 } else { 32 }, 1, 1],
+            1024,
+        )
+        .expect("emit ds");
+        dump_module(ds_name, &ds_mod.words);
+        assert_no_pc_const_in_select_old_dst(&ds_mod.words, 32);
+        let mut ds_mem = BTreeMap::new();
+        eval_spirv_wave(
+            &ds_mod.words,
+            &[OUT as u32, (OUT >> 32) as u32],
+            4,
+            &mut ds_mem,
+        );
+        for lane in 0..4usize {
+            let expected = match lane {
+                1 | 3 => 0x55AA_1234,
+                _ => 0xCCC1_0001,
+            };
+            assert_eq!(
+                ds_mem[&(OUT + 4 * lane as u64)],
+                expected,
+                "ds_read wave64={wave64} lane {lane}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shadowed_pc_image_load_sample_and_typed_mubuf_compile_clean() {
+    // 1) image_load overwriting dead PcVal VGPR inside narrowed EXEC.
+    let img_load_words = [
+        0x7E0C_02FF,
+        0xCAFE_5555,     // v6 = v_prev
+        s_getpc_b64(12), // s[12:13] = PC
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,         // vcc = (tid & 1) == 1
+        0xBE90_246A,         // s_and_saveexec_b64 s[16:17], vcc
+        vop1(0x01, 6, 12),   // v6 = PC lo (dead!)
+        vop1(0x01, 4, 0x80), // v4 = 0
+        vop1(0x01, 5, 0x80), // v5 = 0
+        0xF000_0F08,         // image_load v[6:9], v[4:5], s[0:7] dmask:0xf dim:2D
+        0x0000_0604,
+        0xBEFE_0410, // restore exec
+        vop2(0x1A, 10, 0x82, 0),
+        global_store(10, 6, 0)[0],
+        global_store(10, 6, 0)[1],
+        S_ENDPGM,
+    ];
+    for wave64 in [false, true] {
+        let prog = crate::ir::build(&code_bytes(&img_load_words), wave64, 2).expect("build img");
+        let m = emit_compute(&prog, &no_io(), 8, [if wave64 { 64 } else { 32 }, 1, 1])
+            .expect("image_load shadowed pc");
+        dump_module(
+            if wave64 {
+                "pc_rel_shadowed_image_load_w64"
+            } else {
+                "pc_rel_shadowed_image_load_w32"
+            },
+            &m.words,
+        );
+        assert_no_pc_const_in_select_old_dst(&m.words, 12);
+    }
+
+    // 2) image_sample (implicit LOD) overwriting dead PcVal VGPR inside narrowed EXEC (fragment).
+    //    Use s_wqm_b64 to preserve quad helper-lane faithfulness for the implicit-LOD sample.
+    let img_sample_words = [
+        0x7E0C_02FF,
+        0xCAFE_6666,     // v6 = v_prev
+        s_getpc_b64(12), // s[12:13] = PC
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,         // narrow exec
+        0xBEFE_0A7E,         // s_wqm_b64 exec, exec (valid quad derivatives)
+        vop1(0x01, 6, 12),   // v6 = PC lo (dead!)
+        vop1(0x01, 4, 0x80), // v4 = 0
+        vop1(0x01, 5, 0x80), // v5 = 0
+        0xF080_0F08,         // image_sample v[6:9], v[4:5], s[0:7], s[8:11] dmask:0xf dim:2D
+        0x0040_0604,
+        0xBEFE_0410, // restore exec
+        0xF800_000F, // exp mrt0, v6, v7, v8, v9 done
+        0x0908_0706,
+        S_ENDPGM,
+    ];
+    let samp_prog = crate::ir::build(&code_bytes(&img_sample_words), false, 2).expect("build samp");
+    let root = RootBlock::layout(&[RootShape::Constants(12)], false).expect("root layout");
+    let bindings: Vec<(u8, SgprBinding)> = (0..12)
+        .map(|i| (i as u8, SgprBinding::Constant { field: 0, dword: i }))
+        .collect();
+    let sm = emit_fragment_root(&samp_prog, &no_io(), &root, &bindings)
+        .expect("image_sample shadowed pc");
+    dump_module("pc_rel_shadowed_image_sample_w32", &sm.words);
+    assert_no_pc_const_in_select_old_dst(&sm.words, 12);
+
+    // 3) buffer_load_format_x overwriting dead PcVal VGPR inside narrowed EXEC.
+    let typed_words = [
+        0x7E0C_02FF,
+        0xCAFE_7777,     // v6 = v_prev
+        s_getpc_b64(12), // s[12:13] = PC
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,         // narrow exec
+        vop1(0x01, 6, 12),   // v6 = PC lo (dead!)
+        vop1(0x01, 4, 0x80), // v4 = 0
+        0xE000_1000,         // buffer_load_format_x v6, v4, s[0:3], 0 offen
+        0x8000_0604,
+        0xBEFE_0410, // restore exec
+        vop2(0x1A, 10, 0x82, 0),
+        global_store(10, 6, 0)[0],
+        global_store(10, 6, 0)[1],
+        S_ENDPGM,
+    ];
+    let t_prog = crate::ir::build(&code_bytes(&typed_words), false, 2).expect("build typed");
+    let tm =
+        emit_compute(&t_prog, &no_io(), 4, [32, 1, 1]).expect("buffer_load_format_x shadowed pc");
+    dump_module("pc_rel_shadowed_typed_mubuf_w32", &tm.words);
+    assert_no_pc_const_in_select_old_dst(&tm.words, 12);
+}
+
+#[test]
+fn disjoint_lane_and_overwrite_covered_vgpr_mixed_phi_at_join() {
+    const RODATA: [u32; 4] = [0xC300_0000, 0xC300_0001, 0xC300_0002, 0xC300_0003];
+    for wave64 in [false, true] {
+        // (a) Overwrite-covered join mixed_phi: v2 holds v_prev before inner if (W),
+        //     temporary PcVal inside inner if (W) used by global_load into v8,
+        //     joined at .L_inner_join under enclosing E_outer >= W, then overwritten by
+        //     v_sub_f32 under E_outer and escaping .L_outer_join!
+        let mut cov = Vec::new();
+        cov.extend([0x7E04_02FF, 0xDEAD_AAAA]); // 0..1: v2 = v_prev
+        cov.extend([0x7E10_02FF, 0xDEAD_BBBB]); // 2..3: v8 = load sentinel
+        cov.push(s_getpc_b64(4)); // 4: pc4 = 20
+        let add_lit = cov.len() + 1;
+        cov.extend([0x8006_FF04, 0]); // 5..6: s6 = &RODATA[0]
+        cov.push(0x8207_8005); // 7: s7 = hi
+        cov.push(0x7D86_0081); // vcc = (1 <= v0) -> E_outer = {1, 2, 3}
+        cov.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+        let outer_br = cov.len();
+        cov.push(0xBF88_0000); // s_cbranch_execz -> .L_outer_join
+        cov.push(vop2(0x1B, 1, 0x81, 0)); // v1 = v0 & 1
+        cov.push(0x7D84_0281); // vcc = (v1 == 1) -> W = {1, 3} <= E_outer
+        cov.push(0xBE92_246A); // s_and_saveexec_b64 s[18:19], vcc
+        let inner_br = cov.len();
+        cov.push(0xBF88_0000); // s_cbranch_execz -> .L_inner_join
+        cov.push(vop1(0x01, 2, 6)); // v2 = s6 (PC lo)
+        cov.push(vop1(0x01, 3, 7)); // v3 = s7 (PC hi)
+        cov.extend(global_load(0x0C, 8, 2, NULL, 0)); // v8 = RODATA[0] (uses v[2:3])
+        let inner_join = cov.len();
+        cov[inner_br] = 0xBF88_0000 | (((inner_join - inner_br - 1) as u32) & 0xFFFF);
+        cov.push(0xBEFE_0412); // .L_inner_join: s_mov_b64 exec, s[18:19] (E_outer >= W!)
+        cov.push(vop2(0x04, 2, 0xF6, 0)); // v_sub_f32 v2, 4.0, v0 (overwrites mixed_phi v2!)
+        let outer_join = cov.len();
+        cov[outer_br] = 0xBF88_0000 | (((outer_join - outer_br - 1) as u32) & 0xFFFF);
+        cov.push(0xBEFE_0410); // .L_outer_join: s_mov_b64 exec, s[16:17]
+        cov.push(vop2(0x1A, 9, 0x83, 0)); // v9 = tid * 8
+        cov.extend(global_store(9, 2, 0));
+        cov.extend([0xDC70_8004, (8 << 8) | 9]);
+        cov.push(S_ENDPGM);
+        let rodata_off = cov.len() * 4;
+        cov[add_lit] = (rodata_off - 20) as u32;
+        cov.extend(RODATA);
+
+        let name = if wave64 {
+            "pc_rel_mixed_phi_overwrite_w64"
+        } else {
+            "pc_rel_mixed_phi_overwrite_w32"
+        };
+        let (module, mem) =
+            run_compute_wave_cfg(name, &cov, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&module.words, 20);
+        for lane in 0..4usize {
+            let base = OUT + 8 * lane as u64;
+            let exp_v2 = match lane {
+                0 => 0xDEAD_AAAA,
+                _ => (4.0f32 - f32::from_bits(lane as u32)).to_bits(),
+            };
+            let exp_v8 = match lane {
+                1 | 3 => RODATA[0],
+                _ => 0xDEAD_BBBB,
+            };
+            assert_eq!(mem[&base], exp_v2, "cov wave64={wave64} lane {lane} v2");
+            assert_eq!(
+                mem[&(base + 4)],
+                exp_v8,
+                "cov wave64={wave64} lane {lane} v8"
+            );
+        }
+
+        // (b) Disjoint-lane else-branch read via s_xor_b64 exec, exec, s[16:17].
+        //     v2 holds 0x1122_3344 before if (W = {1, 3}); inside if (W), v2 holds PC lo
+        //     (used by global_load into v8); at .L_else, s_xor_b64 flips exec to {0, 2}
+        //     disjoint from W, and stores v2 to output!
+        let mut disj = Vec::new();
+        disj.extend([0x7E04_02FF, 0x1122_3344]); // 0..1: v2 = v_prev
+        disj.extend([0x7E10_02FF, 0x7777_8888]); // 2..3: v8 = load sentinel
+        disj.extend([0x7E12_02FF, 0x9999_AAAA]); // 4..5: v9 = else output sentinel
+        disj.push(s_getpc_b64(4)); // 6: pc4 = 28
+        let d_lit = disj.len() + 1;
+        disj.extend([0x8006_FF04, 0]); // 7..8: s6 = &RODATA[0]
+        disj.push(0x8207_8005); // 9: s7 = hi
+        disj.push(vop2(0x1B, 1, 0x81, 0)); // v1 = v0 & 1
+        disj.push(0x7D84_0281); // vcc = (v1 == 1) -> W = {1, 3}
+        disj.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+        let d_br = disj.len();
+        disj.push(0xBF88_0000); // s_cbranch_execz -> .L_else
+        disj.push(vop1(0x01, 2, 6)); // v2 = s6 (PC lo)
+        disj.push(vop1(0x01, 3, 7)); // v3 = s7 (PC hi)
+        disj.extend(global_load(0x0C, 8, 2, NULL, 0)); // v8 = RODATA[0]
+        let d_else = disj.len();
+        disj[d_br] = 0xBF88_0000 | (((d_else - d_br - 1) as u32) & 0xFFFF);
+        disj.push(sop2(0x13, 126, 126, 16)); // s_xor_b64 exec, exec, s[16:17] -> {0, 2}!
+        disj.push(vop1(0x01, 9, 256 + 2)); // v9 = v2 (reads mixed_phi on disjoint else lanes!)
+        disj.push(0xBEFE_0410); // s_mov_b64 exec, s[16:17]
+        disj.push(vop2(0x1A, 10, 0x83, 0)); // v10 = tid * 8
+        disj.extend(global_store(10, 9, 0));
+        disj.extend([0xDC70_8004, (8 << 8) | 10]);
+        disj.push(S_ENDPGM);
+        let d_rodata = disj.len() * 4;
+        disj[d_lit] = (d_rodata - 28) as u32;
+        disj.extend(RODATA);
+
+        let dname = if wave64 {
+            "pc_rel_mixed_phi_disjoint_xor_w64"
+        } else {
+            "pc_rel_mixed_phi_disjoint_xor_w32"
+        };
+        let (dmod, dmem) =
+            run_compute_wave_cfg(dname, &disj, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&dmod.words, 28);
+        for lane in 0..4usize {
+            let base = OUT + 8 * lane as u64;
+            let exp_v9 = match lane {
+                0 | 2 => 0x1122_3344,
+                _ => 0x9999_AAAA,
+            };
+            let exp_v8 = match lane {
+                1 | 3 => RODATA[0],
+                _ => 0x7777_8888,
+            };
+            assert_eq!(dmem[&base], exp_v9, "disj wave64={wave64} lane {lane} v9");
+            assert_eq!(
+                dmem[&(base + 4)],
+                exp_v8,
+                "disj wave64={wave64} lane {lane} v8"
+            );
+        }
+    }
+
+    // (c) Disjoint-lane else-branch read via s_andn2_b32 exec_lo, s16, exec_lo (wave32).
+    let mut andn2 = Vec::new();
+    andn2.extend([0x7E04_02FF, 0x2233_4455]); // 0..1: v2 = v_prev
+    andn2.extend([0x7E10_02FF, 0x6666_7777]); // 2..3: v8 = load sentinel
+    andn2.extend([0x7E12_02FF, 0x8888_9999]); // 4..5: v9 = else output sentinel
+    andn2.push(s_getpc_b64(4)); // 6: pc4 = 28
+    let a2_lit = andn2.len() + 1;
+    andn2.extend([0x8006_FF04, 0]); // 7..8: s6 = &RODATA[0]
+    andn2.push(0x8207_8005); // 9: s7 = hi
+    andn2.push(vop2(0x1B, 1, 0x81, 0)); // v1 = v0 & 1
+    andn2.push(0x7D84_0281); // vcc = (v1 == 1) -> W = {1, 3}
+    andn2.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    let a2_br = andn2.len();
+    andn2.push(0xBF88_0000); // s_cbranch_execz -> .L_else
+    andn2.push(vop1(0x01, 2, 6)); // v2 = s6 (PC lo)
+    andn2.push(vop1(0x01, 3, 7)); // v3 = s7 (PC hi)
+    andn2.extend(global_load(0x0C, 8, 2, NULL, 0)); // v8 = RODATA[0]
+    let a2_else = andn2.len();
+    andn2[a2_br] = 0xBF88_0000 | (((a2_else - a2_br - 1) as u32) & 0xFFFF);
+    andn2.push(sop2(0x14, 126, 16, 126)); // s_andn2_b32 exec_lo, s16, exec_lo -> {0, 2}
+    andn2.push(vop1(0x01, 9, 256 + 2)); // v9 = v2 (reads mixed_phi on disjoint else lanes!)
+    andn2.push(sop1(0x03, 126, 16)); // s_mov_b32 exec_lo, s16
+    andn2.push(vop2(0x1A, 10, 0x83, 0)); // v10 = tid * 8
+    andn2.extend(global_store(10, 9, 0));
+    andn2.extend([0xDC70_8004, (8 << 8) | 10]);
+    andn2.push(S_ENDPGM);
+    let a2_rodata = andn2.len() * 4;
+    andn2[a2_lit] = (a2_rodata - 28) as u32;
+    andn2.extend(RODATA);
+
+    let (a2_mod, a2_mem) = run_compute_wave_cfg(
+        "pc_rel_mixed_phi_disjoint_andn2_w32",
+        &andn2,
+        &[OUT as u32, (OUT >> 32) as u32],
+        4,
+        false,
+    );
+    assert_no_pc_const_in_select_old_dst(&a2_mod.words, 28);
+    for lane in 0..4usize {
+        let base = OUT + 8 * lane as u64;
+        let exp_v9 = match lane {
+            0 | 2 => 0x2233_4455,
+            _ => 0x8888_9999,
+        };
+        let exp_v8 = match lane {
+            1 | 3 => RODATA[0],
+            _ => 0x6666_7777,
+        };
+        assert_eq!(a2_mem[&base], exp_v9, "andn2 lane {lane} v9");
+        assert_eq!(a2_mem[&(base + 4)], exp_v8, "andn2 lane {lane} v8");
+    }
+}
+
+#[test]
+fn shadowed_pc_and_mixed_phi_negative_controls() {
+    // 1) Overwrite under E NOT covering W when dst is read on W \ E lanes -> MUST refuse!
+    let uncovered = [
+        0x7E04_02FF,
+        0xCAFE_0001,    // v2 = v_prev
+        s_getpc_b64(4), // s[4:5] = PC
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,      // vcc = {1, 3}
+        0xBE90_246A,      // W = {1, 3}
+        vop1(0x01, 2, 4), // v2 = PC lo under W
+        vop2(0x1B, 8, 0x82, 0),
+        0x7D84_1082,              // vcc = {3}
+        0xBE92_246A,              // E = {3} (does NOT cover lane 1 in W!)
+        vop1(0x01, 2, 0x85),      // v2 = 5 under E
+        0xBEFE_0412,              // restore W = {1, 3}
+        global_store(0, 2, 0)[0], // read v2 on W \ E (lane 1 still holds PC!)
+        global_store(0, 2, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&uncovered, 2, false, "pc pointer read as data");
+
+    // 2) Disagreeing non-PC arms in join mixed_phi -> MUST refuse!
+    let disagree = [
+        0x7E04_02FF,
+        0x1111_1111, // v2 = arm A
+        s_getpc_b64(4),
+        0xBF06_8002, // s_cmp_eq_i32 s2, 0
+        0xBF85_0005, // if s2 == 0 jump to PC branch
+        0x7E04_02FF,
+        0x2222_2222,      // v2 = arm B (different pre_pc!)
+        s_branch(3),      // -> join
+        0x7D84_0081,      // PC branch
+        0xBE90_246A,      // narrow exec
+        vop1(0x01, 2, 4), // v2 = PC lo (old = arm A)
+        0xBEFE_0410,      // restore exec
+        // join: v2 = phi(arm B, select(W, pc, arm A)) -> arms disagree!
+        vop1(0x01, 2, 0x89),
+        global_store(0, 2, 0)[0],
+        global_store(0, 2, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&disagree, 4, false, "pc pointer read as data");
+
+    // 3) Live SGPR mixed phi reading a PC pointer as data -> MUST refuse!
+    let sgpr_mixed = [
+        s_getpc_b64(4),
+        0xBF06_8002,         // s_cmp_eq_i32 s2, 0
+        0xBF85_0002,         // s_cbranch_scc1 +2
+        sop1(0x03, 6, 0x81), // s6 = 1
+        s_branch(1),
+        sop1(0x03, 6, 4), // s6 = PC lo
+        vop1(0x01, 2, 6), // v2 = mixed SGPR phi s6
+        global_store(0, 2, 0)[0],
+        global_store(0, 2, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&sgpr_mixed, 4, false, "pc pointer read as data");
+
+    // 4) Reading mixed_phi in non-disjoint (then) branch -> MUST refuse!
+    let non_disjoint_phi = [
+        0x7E04_02FF,
+        0x1122_3344,
+        s_getpc_b64(4),
+        vop2(0x1B, 1, 0x81, 0),
+        0x7D84_0281,
+        0xBE90_246A,      // W = {1, 3}
+        0xBF88_0001,      // s_cbranch_execz -> join
+        vop1(0x01, 2, 4), // v2 = PC lo
+        // join: v2 = phi(v_prev, pc_lo), read under exec = W (NOT disjoint!)
+        global_store(0, 2, 0)[0],
+        global_store(0, 2, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal_cfg(&non_disjoint_phi, 2, false, "pc pointer read as data");
+}
+
+#[test]
+fn guarded_readfirstlane_rejoined_and_execnz() {
+    const RODATA: [u32; 4] = [0xD400_0000, 0xD400_0001, 0xD400_0002, 0xD400_0003];
+
+    // Case A: wave32 s_and_saveexec_b32 + s_cbranch_execz fallthrough with
+    //         v_add_co_u32 + v_add_co_ci_u32 + v_readfirstlane_b32.
+    let mut a = Vec::new();
+    a.push(s_getpc_b64(4)); // pc4 = 4
+    let a_lit = a.len() + 1;
+    a.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+    a.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+    a.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+    a.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 -> {2, 3}
+    a.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    let a_br = a.len();
+    a.push(0xBF88_0000); // s_cbranch_execz -> end
+    a.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+    a.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v_add_co_u32 v2, vcc, s6, v5
+    a.push(vop1(0x01, 8, 0x80)); // v8 = 0
+    a.push(vop2(0x28, 3, 7, 8)); // v_add_co_ci_u32 v3, vcc, s7, v8
+    a.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+    a.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+    a.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[2]
+    let a_end = a.len();
+    a[a_br] = 0xBF88_0000 | (((a_end - a_br - 1) as u32) & 0xFFFF);
+    a.push(sop1(0x03, 126, 16)); // s_mov_b32 exec_lo, s16
+    a.push(vop1(0x01, 4, 10));
+    a.push(vop2(0x1A, 9, 0x82, 0));
+    a.extend(global_store(9, 4, 0));
+    a.push(S_ENDPGM);
+    let a_rodata = a.len() * 4;
+    a[a_lit] = (a_rodata - 4) as u32;
+    a.extend(RODATA);
+
+    let a_mem = run_compute_wave(
+        "pc_rel_guarded_rfl_w32_b32",
+        &a,
+        &[OUT as u32, (OUT >> 32) as u32],
+        4,
+    );
+    for lane in 0..4u64 {
+        assert_eq!(a_mem[&(OUT + 4 * lane)], RODATA[2], "case A lane {lane}");
+    }
+
+    // Case B: rejoined block where exec_phi = phi(W1 [B1], W2 [B2]) joins two
+    //         s_cbranch_execz-guarded nonempty branches, then computes and lifts
+    //         VGPR PcVal with v_readfirstlane_b32 under exec_phi.
+    let mut b = Vec::new();
+    b.push(s_getpc_b64(4)); // pc4 = 4
+    let b_lit = b.len() + 1;
+    b.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+    b.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+    b.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+    b.push(0xBF06_8002); // s_cmp_eq_i32 s2, 0
+    let b_if = b.len();
+    b.push(0xBF85_0000); // s_cbranch_scc1 -> branch 2
+    // Branch 1: W1 = {1, 2, 3}
+    b.push(0x7D86_0081); // vcc = (1 <= v0)
+    b.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    let b_br1 = b.len();
+    b.push(0xBF88_0000); // s_cbranch_execz -> restore_exit
+    let b_j1 = b.len();
+    b.push(0); // s_branch -> rejoin
+    // Branch 2: W2 = {2, 3}
+    let b_br2_lbl = b.len();
+    b[b_if] = 0xBF85_0000 | (((b_br2_lbl - b_if - 1) as u32) & 0xFFFF);
+    b.push(0x7D86_0082); // vcc = (2 <= v0)
+    b.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    let b_br2 = b.len();
+    b.push(0xBF88_0000); // s_cbranch_execz -> restore_exit
+    // Rejoin: exec_phi = phi(W1, W2), both nonempty!
+    let b_rejoin = b.len();
+    b[b_j1] = s_branch((b_rejoin - b_j1 - 1) as i16);
+    b.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+    b.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v2 = s6 + v5
+    b.push(vop1(0x01, 8, 0x80)); // v8 = 0
+    b.push(vop2(0x28, 3, 7, 8)); // v3 = s7 + carry
+    b.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+    b.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+    b.extend(s_load(0, 10, 12, NULL, 0));
+    let b_exit = b.len();
+    b[b_br1] = 0xBF88_0000 | (((b_exit - b_br1 - 1) as u32) & 0xFFFF);
+    b[b_br2] = 0xBF88_0000 | (((b_exit - b_br2 - 1) as u32) & 0xFFFF);
+    b.push(sop1(0x03, 126, 16)); // restore exec
+    b.push(vop1(0x01, 4, 10));
+    b.push(vop2(0x1A, 9, 0x82, 0));
+    b.extend(global_store(9, 4, 0));
+    b.push(S_ENDPGM);
+    let b_rodata = b.len() * 4;
+    b[b_lit] = (b_rodata - 4) as u32;
+    b.extend(RODATA);
+
+    for (s2, expected) in [(0u32, RODATA[2]), (1u32, RODATA[1])] {
+        let b_mem = run_compute_wave(
+            "pc_rel_guarded_rfl_rejoin",
+            &b,
+            &[OUT as u32, (OUT >> 32) as u32, s2],
+            4,
+        );
+        for lane in 0..4u64 {
+            assert_eq!(
+                b_mem[&(OUT + 4 * lane)],
+                expected,
+                "case B s2={s2} lane {lane}"
+            );
+        }
+    }
+
+    // Case C: s_cbranch_execnz taken edge proves nonemptiness.
+    let mut c = Vec::new();
+    c.push(s_getpc_b64(4)); // pc4 = 4
+    let c_lit = c.len() + 1;
+    c.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+    c.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+    c.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+    c.push(0x7D86_0082); // vcc = (2 <= v0) -> {2, 3}
+    c.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    let c_nz = c.len();
+    c.push(0); // s_cbranch_execnz -> body
+    let c_skip = c.len();
+    c.push(0); // s_branch -> exit
+    let c_body = c.len();
+    c[c_nz] = s_cbranch_execnz((c_body - c_nz - 1) as i16);
+    c.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+    c.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v2 = s6 + v5
+    c.push(vop1(0x01, 8, 0x80)); // v8 = 0
+    c.push(vop2(0x28, 3, 7, 8)); // v3 = s7 + carry
+    c.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+    c.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+    c.extend(s_load(0, 10, 12, NULL, 0));
+    let c_exit = c.len();
+    c[c_skip] = s_branch((c_exit - c_skip - 1) as i16);
+    c.push(sop1(0x03, 126, 16)); // restore exec
+    c.push(vop1(0x01, 4, 10));
+    c.push(vop2(0x1A, 9, 0x82, 0));
+    c.extend(global_store(9, 4, 0));
+    c.push(S_ENDPGM);
+    let c_rodata = c.len() * 4;
+    c[c_lit] = (c_rodata - 4) as u32;
+    c.extend(RODATA);
+
+    let c_mem = run_compute_wave(
+        "pc_rel_guarded_rfl_execnz",
+        &c,
+        &[OUT as u32, (OUT >> 32) as u32],
+        4,
+    );
+    for lane in 0..4u64 {
+        assert_eq!(c_mem[&(OUT + 4 * lane)], RODATA[2], "case C lane {lane}");
+    }
+
+    // Case D: unguarded potentially-empty EXEC with v_add_co_u32 + v_add_co_ci_u32
+    //         + v_readfirstlane_b32 MUST stay strictly refused!
+    let mut d = Vec::new();
+    d.push(s_getpc_b64(4)); // pc4 = 4
+    let d_lit = d.len() + 1;
+    d.extend([sop2(0x00, 6, 4, 255), 0]);
+    d.push(sop2(0x04, 7, 5, 0x80));
+    d.push(0x7D86_0082); // vcc = (2 <= v0)
+    d.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo (NO execz guard!)
+    d.push(vop2(0x1A, 5, 0x82, 0));
+    d.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+    d.push(vop1(0x01, 8, 0x80));
+    d.push(vop2(0x28, 3, 7, 8));
+    d.push(vop1(0x02, 12, 256 + 2)); // unguarded v_readfirstlane_b32
+    d.push(vop1(0x02, 13, 256 + 3));
+    d.extend(s_load(0, 10, 12, NULL, 0));
+    d.push(S_ENDPGM);
+    let d_rodata = d.len() * 4;
+    d[d_lit] = (d_rodata - 4) as u32;
+    d.extend(RODATA);
+    assert_refusal(&d, 2, "pc pointer read as data");
+}
