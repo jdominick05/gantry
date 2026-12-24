@@ -133,6 +133,12 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
                 }
             }
         };
+        if let Some(m) = plan.selection[block]
+            && m >= n + loops
+            && plan.merge_block(m).to_unreachable
+        {
+            list.push(m);
+        }
         list.sort_by_key(|&node| !is_merge[node]);
         list.dedup();
         successors[block] = list;
@@ -155,6 +161,20 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
             list
         } else if merge.to_return {
             Vec::new()
+        } else if merge.to_unreachable {
+            // Ordering-only edges so RPO places this unreachable merge
+            // after its arms and before the enclosing loop's continue/merge.
+            if let Some(outer_idx) = merge
+                .selection_header
+                .and_then(|h| plan.enclosing[h].last().copied())
+            {
+                let outer = &plan.loops[outer_idx];
+                let mut list = vec![outer.merge, outer.continue_node];
+                list.dedup();
+                list
+            } else {
+                Vec::new()
+            }
         } else {
             vec![merge.next.node(n)]
         };
@@ -267,7 +287,9 @@ pub(crate) fn order_loop_nodes(
             || (merge.selection_x
                 && merge.selection_header.is_some_and(|h| owned[h])
                 && ((merge.to_return && multi_exit && join.is_none())
+                    || merge.to_unreachable
                     || (!merge.to_return
+                        && !merge.to_unreachable
                         && merge.after < n
                         && (owned[merge.after] || (multi_exit && join == Some(merge.after))))))
             || (!merge.selection_x
@@ -369,6 +391,32 @@ pub(crate) fn order_loop_nodes(
                     return list;
                 } else if merge.to_return {
                     return Vec::new();
+                } else if merge.to_unreachable {
+                    let Some(outer_idx) = merge
+                        .selection_header
+                        .and_then(|h| plan.enclosing[h].last().copied())
+                    else {
+                        return Vec::new();
+                    };
+                    let outer = &plan.loops[outer_idx];
+                    let mut list = Vec::new();
+                    for s in [outer.merge, outer.continue_node] {
+                        if s == stop_node || list.contains(&s) {
+                            continue;
+                        }
+                        let in_loop_order = if s < n {
+                            owned[s]
+                        } else if s < n + plan.loops.len() {
+                            let d = s - n;
+                            d == which || owned[plan.loops[d].header]
+                        } else {
+                            qualifying[s]
+                        };
+                        if in_loop_order {
+                            list.push(s);
+                        }
+                    }
+                    return list;
                 } else {
                     let next = merge.next.node(n);
                     return if next == stop_node {
@@ -429,6 +477,13 @@ pub(crate) fn order_loop_nodes(
             }
             list
         };
+        if let Some(m) = plan.selection[node]
+            && m >= n + plan.loops.len()
+            && qualifying[m]
+            && plan.merge_block(m).to_unreachable
+        {
+            list.push(m);
+        }
         list.sort_by_key(|&s| !is_merge[s]);
         list.dedup();
         list

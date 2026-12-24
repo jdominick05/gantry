@@ -409,7 +409,7 @@ pub(super) fn plan_multi_exit_dispatches(
             continue;
         }
         let is_owned_in_arm = |mb: &MergeBlock, succ: usize| -> bool {
-            if mb.successors.len() > 1 || mb.to_return {
+            if mb.successors.len() > 1 || mb.to_return || mb.to_unreachable {
                 return false;
             }
             let owner_header = if mb.selection_x {
@@ -443,6 +443,7 @@ pub(super) fn plan_multi_exit_dispatches(
                                 curr = next_m;
                             } else if next_mb.selection_x
                                 && !next_mb.to_return
+                                && !next_mb.to_unreachable
                                 && next_mb.after == j
                                 && next_mb.selection_region.contains(&lp_header)
                             {
@@ -514,6 +515,7 @@ pub(super) fn plan_multi_exit_dispatches(
                                     && dominates(succ, plan.loops[mb.which].header))
                                     || (mb.selection_x
                                         && !mb.to_return
+                                        && !mb.to_unreachable
                                         && mb.selection_header.is_some_and(|h| dominates(succ, h)))
                                 {
                                     let (inner_out, osel) =
@@ -524,6 +526,7 @@ pub(super) fn plan_multi_exit_dispatches(
                                     }
                                 } else if mb.selection_x
                                     && !mb.to_return
+                                    && !mb.to_unreachable
                                     && mb.after == j
                                     && mb.selection_region.contains(&lp_header)
                                 {
@@ -659,6 +662,7 @@ pub(super) fn plan_multi_exit_dispatches(
             dispatch_merge: Some(Target::Merge(x_node)),
             dispatch_x: true,
             to_return: join.is_none(),
+            to_unreachable: false,
             from_dispatch,
             carried: Vec::new(),
             selection_x: false,

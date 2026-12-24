@@ -6174,6 +6174,7 @@ fn a_single_exit_nested_synthetic_loop_escaping_ladder_step_is_refused_as_not_do
         dispatch_merge: None,
         dispatch_x: false,
         to_return: false,
+        to_unreachable: false,
         from_dispatch: false,
         carried: Vec::new(),
         selection_x: false,
@@ -9589,4 +9590,154 @@ fn fragment_wqm_waterfall_grant_feeds_masked_image_sample() {
             "{label}: unexpected error {err:?}"
         );
     }
+}
+
+#[test]
+fn in_loop_all_exit_selection_with_inner_multi_exit_loop_executes() {
+    // Issue #81: all-exit selection inside a synthetic multi-exit outer loop
+    // where arm A exits to Continue(outer)/Merge(outer) and arm B contains an
+    // inner multi-exit loop whose join exits to Continue(outer)/Merge(outer).
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: s4 = 0 (outer counter)
+        s_mov_imm(5, 0),         //  1: s5 = 0 (accumulator)
+        s_mov_imm(6, 0),         //  2: s6 = 0 (inner counter)
+        s_add_u32_imm(4, 4, 1),  //  3: H: s4 += 1
+        s_cmp_eq_imm(4, 3),      //  4: if s4 == 3 goto E1
+        s_cbranch_scc1(22),      //  5: -> E1 (28)
+        s_cmp_eq_imm(0, 0),      //  6: SelH: if s0 == 0 goto ArmB else ArmA
+        s_cbranch_scc1(4),       //  7: -> ArmB (12)
+        s_add_u32_imm(5, 5, 1),  //  8: ArmA: s5 += 1
+        s_cmp_eq_imm(1, 0),      //  9: if s1 == 0 goto E1
+        s_cbranch_scc1(17),      // 10: -> E1 (28)
+        s_branch(-9),            // 11: -> H (3)
+        s_mov_imm(6, 0),         // 12: ArmB: s6 = 0
+        s_add_u32_imm(6, 6, 1),  // 13: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      // 14: if s6 == 2 goto I1
+        s_cbranch_scc1(4),       // 15: -> I1 (20)
+        s_add_u32_imm(5, 5, 10), // 16: IL: s5 += 10
+        s_cmp_eq_imm(1, 0),      // 17: if s1 == 0 goto I2
+        s_cbranch_scc1(3),       // 18: -> I2 (22)
+        s_branch(-7),            // 19: -> IH (13)
+        s_add_u32_imm(5, 5, 2),  // 20: I1: s5 += 2
+        s_branch(2),             // 21: -> IJ (24)
+        s_add_u32_imm(5, 5, 5),  // 22: I2: s5 += 5
+        s_branch(0),             // 23: -> IJ (24)
+        s_add_u32_imm(5, 5, 3),  // 24: IJ: s5 += 3
+        s_cmp_eq_imm(4, 2),      // 25: if s4 == 2 goto E2
+        s_cbranch_scc1(3),       // 26: -> E2 (30)
+        s_branch(-25),           // 27: -> H (3)
+        s_add_u32_imm(5, 5, 40), // 28: E1: s5 += 40
+        s_branch(2),             // 29: -> J (32)
+        s_add_u32_imm(5, 5, 60), // 30: E2: s5 += 60
+        s_branch(0),             // 31: -> J (32)
+    ];
+    words.extend(STORE_S5); // 32..36
+    words.push(S_ENDPGM); // 36
+    let prog = build(&words, false);
+    let plan = crate::cfg::plan(&prog).expect("plan must succeed");
+    assert!(
+        plan.merges.iter().any(|m| m.selection_x && m.to_unreachable),
+        "expected to_unreachable synthetic selection merge: {:?}",
+        plan.merges
+    );
+    let module = emit_split("in_loop_all_exit_sel_inner_multi_exit", &prog);
+    assert!(
+        opcodes(&module.words).contains(&OP_UNREACHABLE),
+        "expected OpUnreachable for synthetic selection merge"
+    );
+    assert_eq!(run_cfg_shader(&module, 1, 0), Some(41));
+    assert_eq!(run_cfg_shader(&module, 1, 1), Some(42));
+    assert_eq!(run_cfg_shader(&module, 0, 0), Some(96));
+    assert_eq!(run_cfg_shader(&module, 0, 1), Some(90));
+}
+
+#[test]
+fn in_loop_all_exit_selection_in_ordinary_loop_executes() {
+    // Issue #81: all-exit selection inside an ordinary single-exit loop.
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: s4 = 0
+        s_mov_imm(5, 0),         //  1: s5 = 0
+        s_add_u32_imm(4, 4, 1),  //  2: H: s4 += 1
+        s_cmp_eq_imm(4, 3),      //  3: if s4 == 3 goto M
+        s_cbranch_scc1(8),       //  4: -> M (13)
+        s_cmp_eq_imm(0, 0),      //  5: SelH: if s0 == 0 goto ArmB else ArmA
+        s_cbranch_scc1(2),       //  6: -> ArmB (9)
+        s_add_u32_imm(5, 5, 1),  //  7: ArmA: s5 += 1; continue
+        s_branch(-7),            //  8: -> H (2)
+        s_add_u32_imm(5, 5, 10), //  9: ArmB: s5 += 10; if s1 == 0 break else continue
+        s_cmp_eq_imm(1, 0),      // 10
+        s_cbranch_scc1(1),       // 11: -> M (13)
+        s_branch(-11),           // 12: -> H (2)
+    ];
+    words.extend(STORE_S5); // 13..17
+    words.push(S_ENDPGM); // 17
+    let prog = build(&words, false);
+    let plan = crate::cfg::plan(&prog).expect("plan must succeed");
+    assert!(!plan.loops[0].synthetic, "outer loop must remain ordinary");
+    let module = emit_split("in_loop_all_exit_sel_ordinary_loop", &prog);
+    assert_eq!(run_cfg_shader(&module, 1, 0), Some(2));
+    assert_eq!(run_cfg_shader(&module, 0, 0), Some(10));
+    assert_eq!(run_cfg_shader(&module, 0, 1), Some(20));
+}
+
+#[test]
+fn nested_all_exit_selections_inside_loop_execute() {
+    // Issue #81: nested all-exit selections inside a synthetic multi-exit loop.
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: s4 = 0
+        s_mov_imm(5, 0),         //  1: s5 = 0
+        s_mov_imm(6, 0),         //  2: s6 = 0
+        s_add_u32_imm(4, 4, 1),  //  3: H: s4 += 1
+        s_cmp_eq_imm(4, 3),      //  4: if s4 == 3 goto E1
+        s_cbranch_scc1(26),      //  5: -> E1 (32)
+        s_cmp_eq_imm(0, 0),      //  6: SelOuter: if s0 == 0 goto ArmC else SelInner
+        s_cbranch_scc1(20),      //  7: -> ArmC (28)
+        s_cmp_eq_imm(1, 0),      //  8: SelInner: if s1 == 0 goto ArmA else ArmB
+        s_cbranch_scc1(2),       //  9: -> ArmA (12)
+        s_add_u32_imm(5, 5, 1),  // 10: ArmB: s5 += 1; continue H
+        s_branch(-9),            // 11: -> H (3)
+        s_mov_imm(6, 0),         // 12: ArmA: inner multi-exit loop
+        s_add_u32_imm(6, 6, 1),  // 13: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      // 14: if s6 == 2 goto I1
+        s_cbranch_scc1(4),       // 15: -> I1 (20)
+        s_add_u32_imm(5, 5, 10), // 16: IL: s5 += 10
+        s_cmp_eq_imm(4, 1),      // 17: if s4 == 1 goto I2
+        s_cbranch_scc1(3),       // 18: -> I2 (22)
+        s_branch(-7),            // 19: -> IH (13)
+        s_add_u32_imm(5, 5, 2),  // 20: I1: s5 += 2
+        s_branch(2),             // 21: -> IJ (24)
+        s_add_u32_imm(5, 5, 5),  // 22: I2: s5 += 5
+        s_branch(0),             // 23: -> IJ (24)
+        s_add_u32_imm(5, 5, 3),  // 24: IJ: s5 += 3
+        s_cmp_eq_imm(4, 2),      // 25: if s4 == 2 goto E2
+        s_cbranch_scc1(7),       // 26: -> E2 (34)
+        s_branch(-25),           // 27: -> H (3)
+        s_add_u32_imm(5, 5, 20), // 28: ArmC: s5 += 20; if s1 == 0 break E1 else continue H
+        s_cmp_eq_imm(1, 0),      // 29
+        s_cbranch_scc1(1),       // 30: -> E1 (32)
+        s_branch(-29),           // 31: -> H (3)
+        s_add_u32_imm(5, 5, 40), // 32: E1: s5 += 40
+        s_branch(2),             // 33: -> J (36)
+        s_add_u32_imm(5, 5, 60), // 34: E2: s5 += 60
+        s_branch(0),             // 35: -> J (36)
+    ];
+    words.extend(STORE_S5); // 36..40
+    words.push(S_ENDPGM); // 40
+    let prog = build(&words, false);
+    let plan = crate::cfg::plan(&prog).expect("plan must succeed");
+    let unreach_count = plan
+        .merges
+        .iter()
+        .filter(|m| m.selection_x && m.to_unreachable)
+        .count();
+    assert_eq!(
+        unreach_count, 2,
+        "expected both SelOuter and SelInner to get to_unreachable merges: {:?}",
+        plan.merges
+    );
+    let module = emit_split("nested_all_exit_sel_inside_loop", &prog);
+    assert_eq!(run_cfg_shader(&module, 1, 1), Some(42));
+    assert_eq!(run_cfg_shader(&module, 1, 0), Some(93));
+    assert_eq!(run_cfg_shader(&module, 0, 0), Some(60));
+    assert_eq!(run_cfg_shader(&module, 0, 1), Some(80));
 }

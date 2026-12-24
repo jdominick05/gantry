@@ -204,6 +204,7 @@ pub(super) fn deepest_failing_selection(
     deferred_headers: &[bool],
 ) -> usize {
     let n = blocks.len();
+    let scope_lp = scope_loop.map(|l| &plan.loops[l]);
     let region_of = |header: usize| -> Vec<bool> {
         let mut region = vec![false; n];
         let Exit::Branch { taken, not_taken } = blocks[header].exit else {
@@ -223,9 +224,15 @@ pub(super) fn deepest_failing_selection(
             if block == merge || block == header || region[block] {
                 continue;
             }
+            if scope_lp.is_some_and(|lp| block == lp.header || !lp.body[block]) {
+                continue;
+            }
             region[block] = true;
             for successor in blocks[block].exit.successors() {
-                if successor != merge && successor != header {
+                if successor != merge
+                    && successor != header
+                    && !scope_lp.is_some_and(|lp| successor == lp.header || !lp.body[successor])
+                {
                     stack.push(successor);
                 }
             }
@@ -322,6 +329,125 @@ pub(super) fn allocate_selection_merge(
     }
     let n = blocks.len();
     let merge = common_postdominator(pdom, first, second);
+    // In-loop all-exit selection (#81): when `header` sits inside an
+    // enclosing loop `outer` and its global post-dominator lies outside
+    // `outer.body` (or at `outer.header`, or at the virtual exit `n`),
+    // every arm path leaves `outer` via `Continue(outer)`, `Merge(outer)`,
+    // or `Exit::End`. Give it an unreachable synthetic selection merge
+    // with zero predecessors that emits `OpUnreachable`.
+    let outer_idx = plan.enclosing[header].last().copied();
+    if let Some(outer_idx) = outer_idx {
+        let outer = &plan.loops[outer_idx];
+        if merge == n || !outer.body[merge] || merge == outer.header {
+            let mut region = vec![false; n];
+            let mut stack = vec![first, second];
+            while let Some(block) = stack.pop() {
+                if block == outer.header || !outer.body[block] {
+                    continue;
+                }
+                if block == header {
+                    return Err(unsupported(offset, nest));
+                }
+                if region[block] {
+                    continue;
+                }
+                region[block] = true;
+                for successor in blocks[block].exit.successors() {
+                    if successor == outer.header || !outer.body[successor] {
+                        continue;
+                    }
+                    if successor == header {
+                        return Err(unsupported(offset, nest));
+                    }
+                    stack.push(successor);
+                }
+            }
+            if !region[first] || !region[second] {
+                return Err(unsupported(offset, nest));
+            }
+            for u in 0..n {
+                if !region[u] {
+                    continue;
+                }
+                for v in blocks[u].exit.successors() {
+                    if region[v] {
+                        continue;
+                    }
+                    if v == outer.header {
+                        continue;
+                    }
+                    if !outer.body[v] && plan.target(u, v).node(n) == outer.merge {
+                        continue;
+                    }
+                    return Err(unsupported(offset, nest));
+                }
+            }
+            for block in 0..n {
+                if region[block]
+                    && blocks[block]
+                        .preds
+                        .iter()
+                        .any(|&pred| pred != header && !region[pred])
+                {
+                    return Err(unsupported(offset, "selection merge is shared"));
+                }
+            }
+            for inner in &plan.loops {
+                if inner.body[header] {
+                    continue;
+                }
+                let intersects = (0..n).any(|block| region[block] && inner.body[block]);
+                if !intersects {
+                    continue;
+                }
+                if !region[inner.header]
+                    || !inner
+                        .body
+                        .iter()
+                        .zip(&region)
+                        .all(|(&in_body, &in_region)| !in_body || in_region)
+                    || !inner.successors.iter().all(|&succ| region[succ])
+                {
+                    return Err(unsupported(offset, nest));
+                }
+                if inner.successors.len() > 1 {
+                    let join = plan
+                        .merges
+                        .iter()
+                        .find(|m| m.node == inner.merge)
+                        .and_then(|m| m.join);
+                    if join.is_some_and(|j| j >= n || !region[j]) {
+                        return Err(unsupported(offset, nest));
+                    }
+                }
+            }
+            let region_blocks: Vec<usize> = (0..n).filter(|&b| region[b]).collect();
+            let node = plan.label_count();
+            plan.merges.push(MergeBlock {
+                which: usize::MAX,
+                node,
+                after: n,
+                next: Target::Block(0),
+                from_blocks: Vec::new(),
+                from_merges: Vec::new(),
+                successors: Vec::new(),
+                edges: Vec::new(),
+                join: None,
+                dispatch_targets: Vec::new(),
+                dispatch_merge: None,
+                dispatch_x: false,
+                to_return: false,
+                to_unreachable: true,
+                from_dispatch: false,
+                carried: Vec::new(),
+                selection_x: true,
+                selection_header: Some(header),
+                selection_region: region_blocks,
+            });
+            plan.selection[header] = Some(node);
+            return Ok(());
+        }
+    }
     // The virtual exit (#369): the arms never reconverge at a real
     // block, so there is no merge block to stand in front of. The
     // synthetic merge returns instead (the `to_return` form), and a
@@ -915,6 +1041,7 @@ pub(super) fn allocate_selection_merge(
         dispatch_merge: None,
         dispatch_x: false,
         to_return,
+        to_unreachable: false,
         from_dispatch: false,
         carried: Vec::new(),
         selection_x: true,
@@ -992,7 +1119,9 @@ pub(super) fn allocate_selection_merge(
 /// non-exempt selection-DAG ladders. A ladder wholly contained inside
 /// `merge.selection_region` (#434) — directly, inside an ordinary or
 /// synthetic loop in the region, 0-exit, or exiting to `merge.node`
-/// (when `!merge.to_return`) — is exempt.
+/// (when `!merge.to_return && !merge.to_unreachable`) — is exempt; for
+/// a `to_unreachable` merge (#81), exits to its enclosing loop's continue
+/// or merge target are also allowed.
 pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<(), ShaderError> {
     let n = blocks.len();
     for merge in &plan.merges {
@@ -1000,6 +1129,11 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
             continue;
         };
         let offset = blocks[header].offset;
+        let no_after = merge.to_return || merge.to_unreachable;
+        let outer_loop = merge
+            .to_unreachable
+            .then(|| plan.enclosing[header].last().map(|&l| &plan.loops[l]))
+            .flatten();
         let in_step =
             |block: usize| plan.in_ladder[block].is_some() || plan.ladder_at[block].is_some();
         let mut in_region = vec![false; n];
@@ -1017,24 +1151,23 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
                 && if !lp.synthetic {
                     lp.merge < n && in_region[lp.merge]
                 } else if lp.successors.len() == 1 {
-                    in_region[lp.after] || (!merge.to_return && lp.after == merge.after)
+                    in_region[lp.after] || (!no_after && lp.after == merge.after)
                 } else {
                     lp.successors
                         .iter()
-                        .all(|&s| in_region[s] || (!merge.to_return && s == merge.after))
+                        .all(|&s| in_region[s] || (!no_after && s == merge.after))
                         && match plan.merge_block(lp.merge).join {
-                            None => merge.to_return,
-                            Some(j) => {
-                                (j < n && in_region[j]) || (!merge.to_return && j == merge.after)
-                            }
+                            None => no_after,
+                            Some(j) => (j < n && in_region[j]) || (!no_after && j == merge.after),
                         }
                 }
         };
         let sel_x_in_region = |node: usize| -> bool {
-            (!merge.to_return && node == merge.node) || {
+            (!no_after && node == merge.node) || {
                 let mb = plan.merge_block(node);
                 mb.selection_x
                     && !mb.to_return
+                    && !mb.to_unreachable
                     && mb.selection_header.is_some_and(|h| in_region[h])
                     && mb.selection_region.iter().all(|&b| in_region[b])
             }
@@ -1060,12 +1193,22 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
                         LadderStep::Return(_) => true,
                     })
                     && ladder.exits.iter().all(|exit| match *exit {
-                        Target::Block(b) => b < n && in_region[b],
-                        Target::Continue(c) => loop_in_region(c),
+                        Target::Block(b) => {
+                            (b < n && in_region[b])
+                                || (merge.to_unreachable
+                                    && outer_loop.is_some_and(|ol| !ol.synthetic && ol.merge == b))
+                        }
+                        Target::Continue(c) => {
+                            loop_in_region(c)
+                                || (merge.to_unreachable
+                                    && plan.enclosing[header].last() == Some(&c))
+                        }
                         Target::Merge(node) => {
                             plan.loops.iter().enumerate().any(|(w, lp)| {
                                 lp.synthetic && lp.merge == node && loop_in_region(w)
-                            }) || sel_x_in_region(node)
+                            }) || (merge.to_unreachable
+                                && outer_loop.is_some_and(|ol| ol.synthetic && ol.merge == node))
+                                || sel_x_in_region(node)
                         }
                     })
             })
@@ -1076,11 +1219,13 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
                     LadderStep::Loop(c) => {
                         let lp = &plan.loops[*c];
                         let inside = lp.body[header]
-                            && !merge.to_return
-                            && merge.after < n
-                            && lp.body[merge.after]
-                            && merge.selection_region.iter().all(|&b| lp.body[b]);
-                        lp.merge == merge.after
+                            && ((merge.to_unreachable
+                                && merge.selection_region.iter().all(|&b| lp.body[b]))
+                                || (!no_after
+                                    && merge.after < n
+                                    && lp.body[merge.after]
+                                    && merge.selection_region.iter().all(|&b| lp.body[b])));
+                        (!no_after && lp.merge == merge.after)
                             || (lp.body[header] && !inside)
                             || (!lp.body[header]
                                 && merge.selection_region.iter().any(|&b| lp.body[b]))
@@ -1105,7 +1250,7 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
             })
             || merge.from_blocks.iter().any(|&b| {
                 in_step(b)
-                    && (merge.to_return
+                    && (no_after
                         || !plan.ladders.iter().zip(&exempt).any(|(l, &ex)| {
                             ex && l.blocks[b]
                                 && l.exits.as_slice() == [Target::Merge(merge.node)]
