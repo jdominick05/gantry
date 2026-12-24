@@ -297,20 +297,33 @@ pub(crate) fn srgb_partner(format: Format) -> Option<Format> {
     }
 }
 
-/// The mutable view partner format for a single-sampled texture: the six
-/// sRGB/linear pairs from [`srgb_partner`] plus `R32Uint <-> R9G9B9E5Ufloat`.
+/// Whether `(a, b)` is the cross-format 32-bit view pair
+/// `R32Uint <-> R9G9B9E5Ufloat`.
+pub(crate) fn is_rgb9e5_pair(a: Format, b: Format) -> bool {
+    matches!(
+        (a, b),
+        (Format::R32Uint, Format::R9G9B9E5Ufloat) | (Format::R9G9B9E5Ufloat, Format::R32Uint)
+    )
+}
+
+/// The mutable view partner format for a texture: the six sRGB/linear pairs
+/// from [`srgb_partner`] (for any sample count, preserving existing sRGB
+/// behaviour) plus single-sampled `R32Uint <-> R9G9B9E5Ufloat`.
 ///
-/// Multisampled images return `None` so they are never created mutable in
-/// either direction. Unlike [`srgb_partner`], `R32Uint <-> R9G9B9E5Ufloat`
-/// does not borrow creation usages through [`check_format_usage_via_partner`].
+/// Multisampled `R32Uint` and `R9G9B9E5Ufloat` images return `None` so they
+/// are never created mutable in either direction. Unlike [`srgb_partner`],
+/// `R32Uint <-> R9G9B9E5Ufloat` does not borrow creation usages through
+/// [`check_format_usage_via_partner`].
 pub(crate) fn view_format_partner(desc: &TextureDesc) -> Option<Format> {
-    if desc.sample_count != 1 {
-        return None;
-    }
-    srgb_partner(desc.format).or(match desc.format {
-        Format::R32Uint => Some(Format::R9G9B9E5Ufloat),
-        Format::R9G9B9E5Ufloat => Some(Format::R32Uint),
-        _ => None,
+    srgb_partner(desc.format).or_else(|| {
+        if desc.sample_count != 1 {
+            return None;
+        }
+        match desc.format {
+            Format::R32Uint => Some(Format::R9G9B9E5Ufloat),
+            Format::R9G9B9E5Ufloat => Some(Format::R32Uint),
+            _ => None,
+        }
     })
 }
 
@@ -442,9 +455,9 @@ pub(crate) fn view_usage_for(
     out
 }
 
-/// Cube-compatible when a cube view can exist; mutable when a single-sampled
-/// view partner exists ([`view_format_partner`]); extended-usage when
-/// `extended` says a usage comes from or is unsupported by the partner format.
+/// Cube-compatible when a cube view can exist; mutable when a view partner
+/// exists ([`view_format_partner`]); extended-usage when `extended` says a
+/// usage comes from or is unsupported by the partner format.
 pub(crate) fn image_flags(desc: &TextureDesc, extended: bool) -> vk::ImageCreateFlags {
     let mut flags = vk::ImageCreateFlags::empty();
     if desc.dimension == TextureDimension::D2
@@ -463,11 +476,11 @@ pub(crate) fn image_flags(desc: &TextureDesc, extended: bool) -> vk::ImageCreate
     flags
 }
 
-/// The formats a mutable single-sampled pair's image is created with
+/// The formats a mutable pair's image is created with
 /// (`VkImageFormatListCreateInfo`): the texture's own and its partner's,
 /// which are the only formats `create_texture_view` makes views in
-/// (`format_compatible`). `None` for a multisampled texture or a format with
-/// no partner.
+/// (`format_compatible`). `None` for a format with no partner (including
+/// multisampled `R32Uint`/`R9G9B9E5Ufloat`).
 pub(crate) fn image_view_formats(desc: &TextureDesc) -> Option<[vk::Format; 2]> {
     let partner = view_format_partner(desc)?;
     Some([vk_format(desc.format)?, vk_format(partner)?])
@@ -794,7 +807,7 @@ pub(crate) fn check_view(
     if !format_compatible(desc.format, view.format) {
         return invalid("view format is incompatible with the texture");
     }
-    if desc.format != view.format && desc.sample_count > 1 {
+    if is_rgb9e5_pair(desc.format, view.format) && desc.sample_count > 1 {
         return Err(GpuError::Unsupported(
             "multisampled format reinterpretation",
         ));

@@ -3616,7 +3616,8 @@ fn rgb9e5_r32uint_mutable_view_pair_and_refusals() {
     assert_eq!(view_format_partner(&rgb9e5_desc), Some(Format::R32Uint));
     assert_eq!(view_format_partner(&r32_msaa), None);
     assert_eq!(view_format_partner(&rgb9e5_msaa), None);
-    assert_eq!(view_format_partner(&srgb_msaa), None);
+    // Multisampled sRGB/linear pairs stay intact.
+    assert_eq!(view_format_partner(&srgb_msaa), Some(Format::R8G8B8A8Unorm));
     assert_eq!(
         view_format_partner(&texture_2d(8, 8, Format::R16Float, sampled)),
         None
@@ -3638,13 +3639,20 @@ fn rgb9e5_r32uint_mutable_view_pair_and_refusals() {
         Some([vk::Format::E5B9G9R9_UFLOAT_PACK32, vk::Format::R32_UINT])
     );
 
-    // Multisampled textures are never created mutable or given format lists.
+    // Multisampled R32Uint/R9G9B9E5Ufloat textures are never created mutable
+    // or given format lists; multisampled sRGB/linear pairs keep theirs.
     assert_eq!(image_flags(&r32_msaa, true), C::empty());
     assert_eq!(image_flags(&rgb9e5_msaa, true), C::empty());
-    assert_eq!(image_flags(&srgb_msaa, true), C::empty());
+    assert_eq!(
+        image_flags(&srgb_msaa, true),
+        C::MUTABLE_FORMAT | C::EXTENDED_USAGE
+    );
     assert_eq!(image_view_formats(&r32_msaa), None);
     assert_eq!(image_view_formats(&rgb9e5_msaa), None);
-    assert_eq!(image_view_formats(&srgb_msaa), None);
+    assert_eq!(
+        image_view_formats(&srgb_msaa),
+        Some([vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_UNORM])
+    );
 
     // Mutability planner: EXTENDED_USAGE only when partner lacks a requested view usage.
     let rgb9e5_ok = F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR | F::TRANSFER_SRC;
@@ -3778,14 +3786,12 @@ fn rgb9e5_r32uint_mutable_view_pair_and_refusals() {
         ),
         unsupported("multisampled format reinterpretation")
     );
-    assert_eq!(
-        check_view(
-            &TextureViewDesc::level_zero(id, Format::R8G8B8A8Unorm),
-            |_| Ok(srgb_msaa),
-            true
-        ),
-        unsupported("multisampled format reinterpretation")
-    );
+    assert!(check_view(
+        &TextureViewDesc::level_zero(id, Format::R8G8B8A8Unorm),
+        |_| Ok(srgb_msaa),
+        true
+    )
+    .is_ok());
     // Same-format views over multisampled textures stay accepted.
     assert!(check_view(
         &TextureViewDesc::level_zero(id, Format::R32Uint),

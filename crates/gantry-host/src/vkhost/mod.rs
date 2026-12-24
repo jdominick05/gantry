@@ -1674,7 +1674,7 @@ impl VkHost {
             .features
             .portability_subset
             .allows_image_view_format_reinterpretation();
-        let partner = if reinterpret && desc.sample_count == 1 {
+        let partner = if reinterpret {
             srgb_partner(desc.format)
                 .and_then(vk_format)
                 .map(|partner| self.format_features(partner))
