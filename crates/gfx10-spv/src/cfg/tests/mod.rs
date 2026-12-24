@@ -970,6 +970,315 @@ fn a_loop_whose_exits_are_all_owned_by_a_nested_loop_is_refused() {
 }
 
 #[test]
+fn in_loop_multi_exit_inner_in_synthetic_outer_plans() {
+    // Issue #82 acceptance test 1:
+    // Outer loop L_outer (header = 1, synthetic multi-exit to [9, 6, 8] -> join = 10).
+    // Inner loop L_inner (header = 3, latch = 4, successors = [7, 5] both in L_outer.body).
+    // Both dispatch arms (5, 7) branch to Continue(outer) (1) or Merge(outer) (6 / 8).
+    let p = graph(&[
+        Exit::Jump(1), // 0: entry
+        Exit::Branch {
+            // 1: outer loop header
+            taken: 2,
+            not_taken: 9,
+        },
+        Exit::Branch {
+            // 2: outer body -> Continue(outer) or inner header 3
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            // 3: inner loop header -> inner exit 7 or inner latch 4
+            taken: 7,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            // 4: inner loop latch -> Continue(inner) or inner exit 5
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            // 5: inner dispatch arm A -> Continue(outer) or outer exit 6
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::Jump(10), // 6: outer exit -> outer join 10
+        Exit::Branch {
+            // 7: inner dispatch arm B -> Continue(outer) or outer exit 8
+            taken: 1,
+            not_taken: 8,
+        },
+        Exit::Jump(10), // 8: outer exit -> outer join 10
+        Exit::Jump(10), // 9: outer exit -> outer join 10
+        Exit::End,      // 10: outer join
+    ]);
+    let n = p.blocks.len();
+    let structured = plan(&p).expect("in-loop multi-exit inner loop must plan");
+    let outer_idx = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 1)
+        .expect("outer loop");
+    let inner_idx = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 3)
+        .expect("inner loop");
+    let outer = &structured.loops[outer_idx];
+    let inner = &structured.loops[inner_idx];
+    assert!(outer.synthetic);
+    assert_eq!(outer.successors.len(), 3);
+    assert!(inner.synthetic);
+    assert_eq!(inner.successors, [7, 5]);
+    let inner_merge = structured.merge_block(inner.merge);
+    assert!(inner_merge.to_unreachable);
+    assert_eq!(inner_merge.join, None);
+    let Some(Target::Merge(x_inner)) = inner_merge.dispatch_merge else {
+        panic!("expected unreachable dispatch_x: {inner_merge:?}");
+    };
+    let xm = structured.merge_block(x_inner);
+    assert!(xm.dispatch_x);
+    assert!(xm.to_unreachable);
+    assert!(!xm.to_return);
+    assert_eq!(xm.join, None);
+    assert_eq!(xm.after, n);
+
+    let arms = structured.loop_dispatch_arms(inner_idx);
+    assert!(arms[5] && arms[7]);
+    assert!(!arms[6] && !arms[8] && !arms[9] && !arms[10]);
+    for b in 0..n {
+        assert_eq!(
+            structured.block_in_loop_dispatch_arms(inner_idx, b),
+            arms[b],
+            "arm membership mismatch at block {b}"
+        );
+    }
+
+    let pos = |node: Node| {
+        structured
+            .nodes
+            .iter()
+            .position(|&x| x == node)
+            .unwrap_or_else(|| panic!("node {node:?} missing from {:?}", structured.nodes))
+    };
+    assert!(pos(Node::Merge(inner.merge)) < pos(Node::Block(5)));
+    assert!(pos(Node::Merge(inner.merge)) < pos(Node::Block(7)));
+    assert!(pos(Node::Block(5)) < pos(Node::Merge(x_inner)));
+    assert!(pos(Node::Block(7)) < pos(Node::Merge(x_inner)));
+    assert!(pos(Node::Merge(x_inner)) < pos(Node::Continue(outer_idx)));
+    assert!(pos(Node::Merge(x_inner)) < pos(Node::Merge(outer.merge)));
+    assert!(pos(Node::Merge(outer.merge)) < pos(Node::Block(6)));
+    assert!(pos(Node::Merge(outer.merge)) < pos(Node::Block(8)));
+    assert!(pos(Node::Merge(outer.merge)) < pos(Node::Block(9)));
+    assert!(pos(Node::Block(6)) < pos(Node::Block(10)));
+}
+
+#[test]
+fn in_loop_multi_exit_inner_in_ordinary_outer_plans() {
+    // Issue #82 acceptance test 2:
+    // Ordinary single-exit outer loop (header = 1, merge = 6).
+    // Inner multi-exit loop (header = 2, latch = 3, successors = [4, 5]).
+    let p = graph(&[
+        Exit::Jump(1), // 0: entry
+        Exit::Branch {
+            // 1: ordinary outer header
+            taken: 2,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            // 2: inner header
+            taken: 4,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            // 3: inner latch
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            // 4: arm A -> Continue(outer) or Merge(outer)
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            // 5: arm B -> Continue(outer) or Merge(outer)
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::End, // 6: ordinary outer merge
+    ]);
+    let n = p.blocks.len();
+    let structured = plan(&p).expect("ordinary outer with all-exit inner must plan");
+    let outer_idx = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 1)
+        .expect("outer loop");
+    let inner_idx = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 2)
+        .expect("inner loop");
+    assert!(!structured.loops[outer_idx].synthetic);
+    assert_eq!(structured.loops[outer_idx].merge, 6);
+    let inner_merge = structured.merge_block(structured.loops[inner_idx].merge);
+    assert!(inner_merge.to_unreachable);
+    let Some(Target::Merge(x_inner)) = inner_merge.dispatch_merge else {
+        panic!("expected unreachable dispatch_x: {inner_merge:?}");
+    };
+    let xm = structured.merge_block(x_inner);
+    assert!(xm.dispatch_x && xm.to_unreachable && !xm.to_return);
+    assert_eq!(xm.join, None);
+    assert_eq!(xm.after, n);
+    let pos = |node: Node| structured.nodes.iter().position(|&x| x == node).unwrap();
+    assert!(pos(Node::Block(4)) < pos(Node::Merge(x_inner)));
+    assert!(pos(Node::Block(5)) < pos(Node::Merge(x_inner)));
+    assert!(pos(Node::Merge(x_inner)) < pos(Node::Continue(outer_idx)));
+    assert!(pos(Node::Merge(x_inner)) < pos(Node::Block(6)));
+}
+
+#[test]
+fn in_loop_multi_exit_inner_refuses_bad_arm_exit_and_non_enclosing_escape() {
+    // Issue #82 negative test (a): inner dispatch arm branches to an unrelated
+    // block (9) inside outer.body (not outer.header, not in region, not exit).
+    let unrelated_in_body = graph(&[
+        Exit::Jump(1), // 0: entry
+        Exit::Branch {
+            // 1: outer header
+            taken: 2,
+            not_taken: 8,
+        },
+        Exit::Branch {
+            // 2: outer body -> inner header 3 or unrelated block 9
+            taken: 3,
+            not_taken: 9,
+        },
+        Exit::Branch {
+            // 3: inner header
+            taken: 7,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            // 4: inner latch
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            // 5: arm A -> Continue(outer) or unrelated block 9 inside outer.body
+            taken: 1,
+            not_taken: 9,
+        },
+        Exit::Jump(10), // 6: outer exit
+        Exit::Branch {
+            // 7: arm B -> Continue(outer) or outer exit 6
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::Jump(10), // 8: outer exit
+        Exit::Jump(1),  // 9: unrelated block in outer.body (shared with 2 and 5)
+        Exit::End,      // 10: outer join
+    ]);
+    assert_eq!(refusal(&unrelated_in_body), "loop exit dispatch does not nest");
+
+    // Issue #82 negative test (b): inner dispatch arm contains a nested loop
+    // (6..=7) inside outer.body, and a block inside that nested loop escapes
+    // directly out of outer.body (leaving the non-enclosing loop boundary 6).
+    let escaping_nested = graph(&[
+        Exit::Jump(1), // 0: entry
+        Exit::Branch {
+            // 1: outer header
+            taken: 2,
+            not_taken: 9,
+        },
+        Exit::Branch {
+            // 2: outer body -> Continue(outer) or inner header 3
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            // 3: inner header
+            taken: 5,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            // 4: inner latch
+            taken: 3,
+            not_taken: 8,
+        },
+        Exit::Jump(6), // 5: arm A enters nested loop 6..=7
+        Exit::Branch {
+            // 6: nested loop header (leaves directly to 10 outside outer.body!)
+            taken: 7,
+            not_taken: 10,
+        },
+        Exit::Branch {
+            // 7: nested loop latch -> 6 or 10 (outside outer.body)
+            taken: 6,
+            not_taken: 10,
+        },
+        Exit::Branch {
+            // 8: arm B -> Continue(outer) or outer exit 9
+            taken: 1,
+            not_taken: 9,
+        },
+        Exit::Jump(11), // 9: outer exit
+        Exit::Jump(11), // 10: outer exit
+        Exit::End,      // 11: outer join
+    ]);
+    assert_eq!(refusal(&escaping_nested), "loop exit dispatch does not nest");
+
+    // Issue #82 negative test (c): a value defined in an inner dispatch arm
+    // (block 5) is used in an unrelated block inside outer.body (block 1 =
+    // outer header instruction read, not a phi arg for a region_any pred).
+    let mut bad_liveness = graph(&[
+        Exit::Jump(1), // 0: entry
+        Exit::Branch {
+            // 1: outer header (reads v_arm directly!)
+            taken: 2,
+            not_taken: 8,
+        },
+        Exit::Branch {
+            // 2: outer body -> Continue(outer) or inner header 3
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            // 3: inner header
+            taken: 7,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            // 4: inner latch
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            // 5: arm A defines Value(10)
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::Jump(9), // 6: outer exit
+        Exit::Branch {
+            // 7: arm B -> Continue(outer) or outer exit 8
+            taken: 1,
+            not_taken: 8,
+        },
+        Exit::Jump(9), // 8: outer exit
+        Exit::End,     // 9: outer join
+    ]);
+    let v_arm = Value(10);
+    let mut def_inst = program(&[0xBE85_0380, 0xBF81_0000]).blocks[0].insts[0].clone();
+    def_inst.reads.clear();
+    def_inst.writes = vec![(Reg::S(5), v_arm)];
+    bad_liveness.blocks[5].insts.push(def_inst);
+    let mut use_inst = program(&[0xBE85_0305, 0xBF81_0000]).blocks[0].insts[0].clone();
+    use_inst.reads = vec![(Reg::S(5), v_arm)];
+    use_inst.writes.clear();
+    bad_liveness.blocks[1].insts.push(use_inst);
+    assert_eq!(refusal(&bad_liveness), "loop exit dispatch does not nest");
+}
+
+#[test]
 fn a_zero_trip_preheader_that_bypasses_the_header_gets_a_synthetic_merge() {
     // 0 tests the loop before entering it (1) and jumps straight to the
     // block after it (4). That leaves 1 not dominating 4, which

@@ -67,7 +67,31 @@ pub(super) fn analyze_multi_exit_loops(
             }
         }
         let join = join.filter(|&j| j < n);
-        merge.join = join;
+        // In-loop all-exit multi-exit dispatch (#82): when `lp` sits inside an
+        // enclosing loop `outer_idx` (ordinary or synthetic, including
+        // multi-exit synthetic), every attributed successor lies in
+        // `outer.body`, and the global join is not strictly inside `outer.body`
+        // (i.e. `None`, `outer.header`, or outside `outer.body`), the dispatch
+        // arms can exit `outer` directly and the dispatch selection merges at
+        // an unreachable `dispatch_x` block (`OpUnreachable`).
+        let outer_loop = enclosing[lp.header]
+            .iter()
+            .rev()
+            .find(|&&l| l != merge.which)
+            .copied();
+        let in_loop_all_exit = outer_loop.is_some_and(|outer_idx| {
+            let outer = &loops[outer_idx];
+            merge.successors.iter().all(|&succ| outer.body[succ])
+                && join.is_none_or(|j| j == outer.header || !outer.body[j])
+        });
+        let join = if in_loop_all_exit {
+            merge.join = None;
+            merge.to_unreachable = true;
+            None
+        } else {
+            merge.join = join;
+            join
+        };
         // A dispatch merge never feeds another merge: an inner merge
         // branching to this one would have to be named in this merge's
         // selector phi from a block that is not its predecessor, and this
@@ -91,6 +115,12 @@ pub(super) fn analyze_multi_exit_loops(
                 if !dominates(succ, block) {
                     continue;
                 }
+                if in_loop_all_exit
+                    && let Some(outer_idx) = outer_loop
+                    && !loops[outer_idx].body[block]
+                {
+                    continue;
+                }
                 if let Some(j) = join
                     && (block == j || dominates(j, block))
                 {
@@ -99,6 +129,24 @@ pub(super) fn analyze_multi_exit_loops(
                 region[block] = true;
             }
             region
+        };
+        let is_outer_exit = |block: usize, s2: usize| -> bool {
+            if !in_loop_all_exit {
+                return false;
+            }
+            let Some(outer_idx) = outer_loop else {
+                return false;
+            };
+            let outer = &loops[outer_idx];
+            if s2 == outer.header {
+                return true;
+            }
+            !outer.body[s2]
+                && enclosing[block]
+                    .iter()
+                    .rev()
+                    .find(|&&l| !loops[l].body[s2])
+                    == Some(&outer_idx)
         };
         let mut carried: Vec<Value> = Vec::new();
         let mut region_any = vec![false; n];
@@ -112,7 +160,7 @@ pub(super) fn analyze_multi_exit_loops(
             for (block, &in_region) in region.iter().enumerate() {
                 if in_region {
                     for s2 in blocks[block].exit.successors() {
-                        if !region[s2] && Some(s2) != join {
+                        if !region[s2] && Some(s2) != join && !is_outer_exit(block, s2) {
                             return Err(unsupported(
                                 header_offset,
                                 "loop exit dispatch does not nest",
@@ -255,20 +303,43 @@ pub(super) fn analyze_multi_exit_loops(
                     exempt.extend(phi.args.iter().copied());
                 }
             }
+            let outer_for_unreach = outer_loop
+                .filter(|_| in_loop_all_exit)
+                .map(|outer_idx| &loops[outer_idx]);
             for block in 0..n {
                 if lp.body[block] || region_any[block] {
                     continue;
                 }
-                let refuse = |value: Value, exempt: &std::collections::HashSet<Value>| {
+                let refuse = |value: Value,
+                              exempt: &std::collections::HashSet<Value>,
+                              phi_pred: Option<usize>| {
                     def_block.get(&value).is_some_and(|&def| {
-                        (lp.body[def] || region_any[def])
-                            && def != lp.header
-                            && !exempt.contains(&value)
+                        if !(lp.body[def] || region_any[def])
+                            || def == lp.header
+                            || exempt.contains(&value)
+                        {
+                            return false;
+                        }
+                        if region_any[def]
+                            && let Some(outer) = outer_for_unreach
+                        {
+                            if !outer.body[block] {
+                                return false;
+                            }
+                            if block == outer.header
+                                && let Some(pred) = phi_pred
+                                && region_any[pred]
+                                && dominates(def, pred)
+                            {
+                                return false;
+                            }
+                        }
+                        true
                     })
                 };
                 for inst in &blocks[block].insts {
                     for &(_, value) in &inst.reads {
-                        if refuse(value, &exempt) {
+                        if refuse(value, &exempt, None) {
                             return Err(unsupported(
                                 header_offset,
                                 "loop exit dispatch does not nest",
@@ -277,8 +348,9 @@ pub(super) fn analyze_multi_exit_loops(
                     }
                 }
                 for phi in &blocks[block].phis {
-                    for &arg in &phi.args {
-                        if refuse(arg, &exempt) {
+                    for (i, &arg) in phi.args.iter().enumerate() {
+                        let pred = blocks[block].preds.get(i).copied();
+                        if refuse(arg, &exempt, pred) {
                             return Err(unsupported(
                                 header_offset,
                                 "loop exit dispatch does not nest",
@@ -368,13 +440,14 @@ pub(super) fn plan_multi_exit_dispatches(
         }
     }
     for index in multi {
-        let (join, which, successors, edges) = {
+        let (join, which, successors, edges, to_unreachable) = {
             let merge = &plan.merges[index];
             (
                 merge.join,
                 merge.which,
                 merge.successors.clone(),
                 merge.edges.clone(),
+                merge.to_unreachable,
             )
         };
         let header_offset = blocks[plan.loops[which].header].offset;
@@ -512,6 +585,7 @@ pub(super) fn plan_multi_exit_dispatches(
                                 let mb = plan.merge_block(m);
                                 if (mb.dispatch_x
                                     && !mb.to_return
+                                    && !mb.to_unreachable
                                     && dominates(succ, plan.loops[mb.which].header))
                                     || (mb.selection_x
                                         && !mb.to_return
@@ -651,7 +725,7 @@ pub(super) fn plan_multi_exit_dispatches(
         plan.merges.push(MergeBlock {
             which,
             node: x_node,
-            after: join.unwrap_or(0),
+            after: if to_unreachable { n } else { join.unwrap_or(0) },
             next,
             from_blocks: tails.clone(),
             from_merges: arm_from_merges.clone(),
@@ -661,8 +735,8 @@ pub(super) fn plan_multi_exit_dispatches(
             dispatch_targets: Vec::new(),
             dispatch_merge: Some(Target::Merge(x_node)),
             dispatch_x: true,
-            to_return: join.is_none(),
-            to_unreachable: false,
+            to_return: !to_unreachable && join.is_none(),
+            to_unreachable,
             from_dispatch,
             carried: Vec::new(),
             selection_x: false,
@@ -761,8 +835,18 @@ impl Plan {
         if !lp.synthetic || lp.successors.len() <= 1 {
             return false;
         }
-        let join = self.merge_block(lp.merge).join;
+        let merge = self.merge_block(lp.merge);
+        let join = merge.join;
         if join.is_some_and(|j| block == j || self.block_dominates(j, block)) {
+            return false;
+        }
+        if merge.to_unreachable
+            && let Some(&outer_idx) = self.enclosing[lp.header]
+                .iter()
+                .rev()
+                .find(|&&l| l != which)
+            && !self.loops[outer_idx].body[block]
+        {
             return false;
         }
         lp.successors
@@ -780,7 +864,17 @@ impl Plan {
         if !lp.synthetic || lp.successors.len() <= 1 {
             return vec![false; n];
         }
-        let join = self.merge_block(lp.merge).join;
+        let merge = self.merge_block(lp.merge);
+        let join = merge.join;
+        let outer_body = if merge.to_unreachable {
+            self.enclosing[lp.header]
+                .iter()
+                .rev()
+                .find(|&&l| l != which)
+                .map(|&outer_idx| &self.loops[outer_idx].body)
+        } else {
+            None
+        };
         // state: 0 = unvisited, 1 = not in arm, 2 = in private dispatch arm.
         let mut state = vec![0u8; n];
         if let Some(j) = join {
@@ -813,7 +907,11 @@ impl Plan {
                 state[node] = result;
             }
         }
-        state.into_iter().map(|s| s == 2).collect()
+        state
+            .into_iter()
+            .enumerate()
+            .map(|(b, s)| s == 2 && outer_body.is_none_or(|body| body[b]))
+            .collect()
     }
 
     /// Whether `LadderStep::Loop(which)` owns `block` (its loop body, or a

@@ -1,5 +1,21 @@
 use super::*;
 
+fn unreachable_merge_outer(plan: &Plan, merge: &MergeBlock) -> Option<usize> {
+    if merge.selection_x {
+        merge
+            .selection_header
+            .and_then(|h| plan.enclosing[h].last().copied())
+    } else if merge.dispatch_x && merge.which < plan.loops.len() {
+        plan.enclosing[plan.loops[merge.which].header]
+            .iter()
+            .rev()
+            .find(|&&l| l != merge.which)
+            .copied()
+    } else {
+        None
+    }
+}
+
 pub(super) fn build_loop_nodes(plan: &mut Plan, blocks: &[Block]) -> Result<(), ShaderError> {
     let mut need_loop_nodes = vec![false; plan.loops.len()];
     for ladder in &plan.ladders {
@@ -154,7 +170,11 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
             let mut list: Vec<usize> = merge.dispatch_targets.iter().map(|t| t.node(n)).collect();
             if let Some(dm) = merge.dispatch_merge {
                 let node = dm.node(n);
-                if !list.contains(&node) {
+                let front = matches!(dm, Target::Merge(_)) && plan.merge_block(node).to_unreachable;
+                if front {
+                    list.retain(|&s| s != node);
+                    list.insert(0, node);
+                } else if !list.contains(&node) {
                     list.push(node);
                 }
             }
@@ -164,10 +184,7 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
         } else if merge.to_unreachable {
             // Ordering-only edges so RPO places this unreachable merge
             // after its arms and before the enclosing loop's continue/merge.
-            if let Some(outer_idx) = merge
-                .selection_header
-                .and_then(|h| plan.enclosing[h].last().copied())
-            {
+            if let Some(outer_idx) = unreachable_merge_outer(plan, merge) {
                 let outer = &plan.loops[outer_idx];
                 let mut list = vec![outer.merge, outer.continue_node];
                 list.dedup();
@@ -383,7 +400,12 @@ pub(crate) fn order_loop_nodes(
                         merge.dispatch_targets.iter().map(|t| t.node(n)).collect();
                     if let Some(dm) = merge.dispatch_merge {
                         let dm_node = dm.node(n);
-                        if !list.contains(&dm_node) {
+                        let front = matches!(dm, Target::Merge(_))
+                            && plan.merge_block(dm_node).to_unreachable;
+                        if front {
+                            list.retain(|&s| s != dm_node);
+                            list.insert(0, dm_node);
+                        } else if !list.contains(&dm_node) {
                             list.push(dm_node);
                         }
                     }
@@ -392,10 +414,7 @@ pub(crate) fn order_loop_nodes(
                 } else if merge.to_return {
                     return Vec::new();
                 } else if merge.to_unreachable {
-                    let Some(outer_idx) = merge
-                        .selection_header
-                        .and_then(|h| plan.enclosing[h].last().copied())
-                    else {
+                    let Some(outer_idx) = unreachable_merge_outer(plan, merge) else {
                         return Vec::new();
                     };
                     let outer = &plan.loops[outer_idx];
