@@ -315,11 +315,11 @@ pub(crate) struct MergeBlock {
     /// (#369), whose region end blocks branch here instead of
     /// returning and which returns with no phis.
     pub to_return: bool,
-    /// This merge is an unreachable synthetic selection merge inside an
-    /// enclosing loop (#81): every arm path exits the enclosing loop via
-    /// its continue target, its merge, or `Exit::End`. It has zero
-    /// predecessors, no phis, `after = blocks.len()`, `join = None`, and
-    /// emits `OpUnreachable`.
+    /// This merge is an unreachable synthetic merge inside an enclosing loop:
+    /// either a selection merge (#81) or a multi-exit dispatch merge (#82)
+    /// whose arm paths all exit the enclosing loop via its continue target,
+    /// its merge, or `Exit::End`. It has zero predecessors, no phis,
+    /// `after = blocks.len()`, `join = None`, and emits `OpUnreachable`.
     pub to_unreachable: bool,
     /// Whether an arm-exit edge that would go to the join can instead go
     /// to this dispatch merge: set when a successor is the join itself, so

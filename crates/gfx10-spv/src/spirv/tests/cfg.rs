@@ -9741,3 +9741,159 @@ fn nested_all_exit_selections_inside_loop_execute() {
     assert_eq!(run_cfg_shader(&module, 0, 0), Some(60));
     assert_eq!(run_cfg_shader(&module, 0, 1), Some(80));
 }
+
+#[test]
+fn in_loop_multi_exit_inner_in_synthetic_outer_executes() {
+    // Issue #82 acceptance test 1: multi-exit inner loop inside a multi-exit
+    // synthetic outer loop where both inner dispatch arms branch to BOTH
+    // Continue(outer) and Merge(outer), with live SSA values defined in the
+    // inner loop body (s7, not inner header) AND in the inner dispatch arms
+    // (s5) feeding outer's header phis AND outer's post-loop exit blocks.
+    const fn s_add_u32(dst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | ((dst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+    }
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: entry: s4 = 0 (outer counter)
+        s_mov_imm(5, 0),         //  1: s5 = 0 (accumulator)
+        s_mov_imm(7, 3),         //  2: s7 = 3 (live value updated in inner body)
+        s_add_u32_imm(4, 4, 1),  //  3: OH: s4 += 1
+        s_cmp_eq_imm(4, 3),      //  4: if s4 == 3 goto E0
+        s_cbranch_scc1(18),      //  5: -> E0 (24)
+        s_mov_imm(6, 0),         //  6: B2: s6 = 0 (inner counter)
+        s_add_u32_imm(6, 6, 1),  //  7: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      //  8: if s6 == 2 goto ArmB
+        s_cbranch_scc1(4),       //  9: -> ArmB (14)
+        s_add_u32(7, 7, 4),      // 10: IL: s7 = s7 + s4 (defined in inner body, NOT IH!)
+        s_cmp_eq_imm(0, 0),      // 11: if s0 == 0 goto ArmA
+        s_cbranch_scc1(6),       // 12: -> ArmA (19)
+        s_branch(-7),            // 13: -> IH (7)
+        s_add_u32(5, 5, 7),      // 14: ArmB: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 10), // 15: s5 += 10
+        s_cmp_eq_imm(1, 0),      // 16: if s1 == 0 goto E2
+        s_cbranch_scc1(11),      // 17: -> E2 (29)
+        s_branch(-16),           // 18: -> OH (3) = Continue(outer)
+        s_add_u32(5, 5, 7),      // 19: ArmA: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 20), // 20: s5 += 20
+        s_cmp_eq_imm(1, 1),      // 21: if s1 == 1 goto E1
+        s_cbranch_scc1(3),       // 22: -> E1 (26)
+        s_branch(-21),           // 23: -> OH (3) = Continue(outer)
+        s_add_u32_imm(5, 5, 40), // 24: E0: s5 += 40
+        s_branch(6),             // 25: -> J (32)
+        s_add_u32(5, 5, 7),      // 26: E1: s5 = s5 + s7 (uses s7 from IL and s5 from ArmA)
+        s_add_u32_imm(5, 5, 55), // 27: s5 += 55
+        s_branch(3),             // 28: -> J (32)
+        s_add_u32(5, 5, 7),      // 29: E2: s5 = s5 + s7 (uses s7 from IL and s5 from ArmB)
+        s_add_u32_imm(5, 5, 60), // 30: s5 += 60
+        s_branch(0),             // 31: -> J (32)
+    ];
+    words.extend(STORE_S5); // 32..36
+    words.push(S_ENDPGM); // 36
+    let prog = build(&words, false);
+    let plan = crate::cfg::plan(&prog).expect("plan must succeed");
+    assert!(
+        plan.loops.iter().any(|lp| lp.synthetic && lp.successors.len() >= 2),
+        "expected synthetic multi-exit outer loop: {:?}",
+        plan.loops
+    );
+    let dispatch_unreach = plan
+        .merges
+        .iter()
+        .find(|m| m.dispatch_x && m.to_unreachable)
+        .expect("expected to_unreachable dispatch_x");
+    assert!(!dispatch_unreach.to_return);
+    assert_eq!(dispatch_unreach.join, None);
+    let module = emit_split("in_loop_multi_exit_inner_in_synthetic_outer", &prog);
+    assert!(
+        opcodes(&module.words).contains(&OP_UNREACHABLE),
+        "expected OpUnreachable for unreachable dispatch_x merge"
+    );
+    validate_vulkan_spirv(
+        "in_loop_multi_exit_inner_in_synthetic_outer",
+        &module.words,
+    );
+    const BASE: u64 = 0x1000_0000;
+    for (s0, s1, expected) in [(0, 1, 83), (0, 0, 90), (1, 0, 78), (1, 1, 70)] {
+        let mut memory = std::collections::BTreeMap::new();
+        let push = [s0, s1, BASE as u32, (BASE >> 32) as u32];
+        eval_spirv_wave(&module.words, &push, 1, &mut memory);
+        assert_eq!(
+            memory.get(&BASE).copied(),
+            Some(expected),
+            "wave result mismatch for s0={s0} s1={s1}"
+        );
+    }
+}
+
+#[test]
+fn in_loop_multi_exit_inner_in_ordinary_outer_executes() {
+    // Issue #82 acceptance test 2: multi-exit inner loop inside an ordinary
+    // single-exit outer loop where both inner dispatch arms branch to
+    // Continue(outer) and Merge(outer).
+    const fn s_add_u32(dst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | ((dst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+    }
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: entry: s4 = 0
+        s_mov_imm(5, 0),         //  1: s5 = 0
+        s_mov_imm(7, 3),         //  2: s7 = 3
+        s_add_u32_imm(4, 4, 1),  //  3: OH: s4 += 1
+        s_cmp_eq_imm(4, 3),      //  4: if s4 == 3 goto M
+        s_cbranch_scc1(18),      //  5: -> M (24)
+        s_mov_imm(6, 0),         //  6: B2: s6 = 0
+        s_add_u32_imm(6, 6, 1),  //  7: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      //  8: if s6 == 2 goto ArmB
+        s_cbranch_scc1(4),       //  9: -> ArmB (14)
+        s_add_u32(7, 7, 4),      // 10: IL: s7 = s7 + s4
+        s_cmp_eq_imm(0, 0),      // 11: if s0 == 0 goto ArmA
+        s_cbranch_scc1(6),       // 12: -> ArmA (19)
+        s_branch(-7),            // 13: -> IH (7)
+        s_add_u32(5, 5, 7),      // 14: ArmB: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 10), // 15: s5 += 10
+        s_cmp_eq_imm(1, 0),      // 16: if s1 == 0 goto M
+        s_cbranch_scc1(6),       // 17: -> M (24)
+        s_branch(-16),           // 18: -> OH (3)
+        s_add_u32(5, 5, 7),      // 19: ArmA: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 20), // 20: s5 += 20
+        s_cmp_eq_imm(1, 1),      // 21: if s1 == 1 goto M
+        s_cbranch_scc1(1),       // 22: -> M (24)
+        s_branch(-21),           // 23: -> OH (3)
+        s_add_u32(5, 5, 7),      // 24: M: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 40), // 25: s5 += 40
+    ];
+    words.extend(STORE_S5); // 26..30
+    words.push(S_ENDPGM); // 30
+    let prog = build(&words, false);
+    let plan = crate::cfg::plan(&prog).expect("plan must succeed");
+    assert!(
+        !plan.loops[0].synthetic,
+        "outer loop must remain ordinary: {:?}",
+        plan.loops
+    );
+    let dispatch_unreach = plan
+        .merges
+        .iter()
+        .find(|m| m.dispatch_x && m.to_unreachable)
+        .expect("expected to_unreachable dispatch_x");
+    assert!(!dispatch_unreach.to_return);
+    assert_eq!(dispatch_unreach.join, None);
+    let module = emit_split("in_loop_multi_exit_inner_in_ordinary_outer", &prog);
+    assert!(
+        opcodes(&module.words).contains(&OP_UNREACHABLE),
+        "expected OpUnreachable for unreachable dispatch_x merge"
+    );
+    validate_vulkan_spirv(
+        "in_loop_multi_exit_inner_in_ordinary_outer",
+        &module.words,
+    );
+    const BASE: u64 = 0x1000_0000;
+    for (s0, s1, expected) in [(0, 1, 68), (0, 0, 96), (1, 0, 58), (1, 1, 76)] {
+        let mut memory = std::collections::BTreeMap::new();
+        let push = [s0, s1, BASE as u32, (BASE >> 32) as u32];
+        eval_spirv_wave(&module.words, &push, 1, &mut memory);
+        assert_eq!(
+            memory.get(&BASE).copied(),
+            Some(expected),
+            "wave result mismatch for s0={s0} s1={s1}"
+        );
+    }
+}
