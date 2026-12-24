@@ -3273,3 +3273,356 @@ fn table_ptr32_and_scalar_wave64_unspill_via_s_mov_b64() {
         );
     }
 }
+
+fn has_inst(program: &Program, name: &str) -> bool {
+    program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| inst.name() == name)
+}
+
+#[test]
+fn table_ptr_pair_const_hi_spilled_across_branch_and_loop_phi() {
+    const TABLE: u64 = 0x0000_0001_0000_6000;
+    const OUT: u64 = 0x0000_0002_0000_7000;
+    const TABLE_WORD: u32 = 0x2468_ACE0;
+
+    // 1. Branch diamond: both arms spill (s0: TablePtr32, s4: const 0) into lanes
+    //    2 and 3 of v5, and write distinct values into lane 5. Const SGPR lanes
+    //    (s6 = 2, s7 = 3, s8 = 5) keep v_writelane_b32/v_readlane_b32 in the IR.
+    let mut branch_words = Vec::new();
+    branch_words.extend(s_mov_lit(6, 2));
+    branch_words.extend(s_mov_lit(7, 3));
+    branch_words.extend(s_mov_lit(8, 5));
+    branch_words.push(s_mov_const(4, 128)); // s4 = 0 (high word)
+    branch_words.push(s_cmp_eq_u32(1, 128)); // if s1 == 0
+    branch_words.push(s_cbranch_scc0(9)); // jump to else (+9 dwords)
+    // then (+9 dwords):
+    branch_words.extend(v_writelane(5, 0, 6)); // 2: spill lo -> lane 2
+    branch_words.extend(v_writelane(5, 4, 7)); // 2: spill hi (0) -> lane 3
+    branch_words.extend(s_mov_lit(9, 0xAAAA_1111)); // 2
+    branch_words.extend(v_writelane(5, 9, 8)); // 2: spill data -> lane 5
+    branch_words.push(s_branch(8)); // 1: jump to merge (+8 dwords)
+    // else (+8 dwords):
+    branch_words.extend(v_writelane(5, 0, 6)); // 2: spill lo -> lane 2
+    branch_words.extend(v_writelane(5, 4, 7)); // 2: spill hi (0) -> lane 3
+    branch_words.extend(s_mov_lit(9, 0xBBBB_2222)); // 2
+    branch_words.extend(v_writelane(5, 9, 8)); // 2: spill data -> lane 5
+    // merge: reload (s10, s11) via v_readlane_b32 and consume via s_load_dwordx8
+    branch_words.extend(v_readlane(10, 5, 6));
+    branch_words.extend(v_readlane(11, 5, 7));
+    branch_words.extend(s_load(0x03, 12, 10, 0));
+    branch_words.extend(v_readlane(22, 5, 8));
+    branch_words.push(v_mov_const(0, 128));
+    branch_words.push(v_mov_sgpr(1, 12));
+    branch_words.extend(global_store(0, 1, 20, 0));
+    branch_words.push(v_mov_sgpr(1, 22));
+    branch_words.extend(global_store(0, 1, 20, 4));
+    branch_words.push(0xBF81_0000);
+
+    let branch_prog = build(&branch_words, false);
+    assert!(has_inst(&branch_prog, "v_writelane_b32"));
+    assert!(has_inst(&branch_prog, "v_readlane_b32"));
+    let branch_mod = emit_compute_root(
+        &branch_prog,
+        &no_io(),
+        &spill_table_root(),
+        &spill_table_bindings(),
+        [32, 1, 1],
+        0,
+    )
+    .expect("branch VGPR phi const hi spill");
+    validate_vulkan_spirv("table_ptr_pair_const_hi_branch_phi", &branch_mod.words);
+    for (cond, want_data) in [(0u32, 0xAAAA_1111u32), (1u32, 0xBBBB_2222u32)] {
+        let mut mem = std::collections::BTreeMap::new();
+        mem.insert(TABLE, TABLE_WORD);
+        let push = [
+            TABLE as u32,
+            (TABLE >> 32) as u32,
+            cond,
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+        ];
+        eval_spirv_wave(&branch_mod.words, &push, 32, &mut mem);
+        assert_eq!(mem[&OUT], TABLE_WORD, "branch cond={cond} s_load_dwordx8[0]");
+        assert_eq!(mem[&(OUT + 4)], want_data, "branch cond={cond} data lane");
+    }
+
+    // 2. Loop VGPR phi: spill (s0: TablePtr32, s4: const 0) into lanes 2 and 3
+    //    before the loop; loop writes a dynamic counter to lane 5 (a DIFFERENT
+    //    lane of v5); exit reloads (s10, s11) via v_readlane_b32 and consumes
+    //    them in s_load_dwordx8.
+    let mut loop_words = Vec::new();
+    loop_words.extend(s_mov_lit(6, 2));
+    loop_words.extend(s_mov_lit(7, 3));
+    loop_words.extend(s_mov_lit(8, 5));
+    loop_words.push(s_mov_const(4, 128)); // s4 = 0 (high word)
+    loop_words.extend(v_writelane(5, 0, 6)); // spill lo -> lane 2
+    loop_words.extend(v_writelane(5, 4, 7)); // spill hi (0) -> lane 3
+    loop_words.push(s_mov_const(9, 128)); // s9 = 0 (counter)
+    loop_words.extend(v_writelane(5, 9, 8)); // spill counter -> lane 5
+    // loop header:
+    loop_words.extend(v_readlane(14, 5, 8)); // 2
+    loop_words.push(0x800E_810E); // 1: s_add_u32 s14, s14, 1
+    loop_words.extend(v_writelane(5, 14, 8)); // 2: dynamic write to lane 5 only
+    loop_words.push(s_cmp_eq_u32(14, 128 + 3)); // 1: until counter == 3
+    loop_words.push(s_cbranch_scc0(-7)); // 1: back to loop header (-7 dwords)
+    // exit: reload (s10, s11) and execute s_load_dwordx8
+    loop_words.extend(v_readlane(10, 5, 6));
+    loop_words.extend(v_readlane(11, 5, 7));
+    loop_words.extend(s_load(0x03, 12, 10, 0));
+    loop_words.extend(v_readlane(22, 5, 8));
+    loop_words.push(v_mov_const(0, 128));
+    loop_words.push(v_mov_sgpr(1, 12));
+    loop_words.extend(global_store(0, 1, 20, 0));
+    loop_words.push(v_mov_sgpr(1, 22));
+    loop_words.extend(global_store(0, 1, 20, 4));
+    loop_words.push(0xBF81_0000);
+
+    let loop_prog = build(&loop_words, true);
+    assert!(has_inst(&loop_prog, "v_writelane_b32"));
+    assert!(has_inst(&loop_prog, "v_readlane_b32"));
+    let loop_mod = emit_compute_root(
+        &loop_prog,
+        &no_io(),
+        &spill_table_root(),
+        &spill_table_bindings(),
+        [64, 1, 1],
+        0,
+    )
+    .expect("loop VGPR phi const hi spill wave64");
+    validate_vulkan_spirv("table_ptr_pair_const_hi_loop_phi", &loop_mod.words);
+    let mut mem = std::collections::BTreeMap::new();
+    mem.insert(TABLE, TABLE_WORD);
+    let push = [
+        TABLE as u32,
+        (TABLE >> 32) as u32,
+        0,
+        0,
+        OUT as u32,
+        (OUT >> 32) as u32,
+    ];
+    eval_spirv_wave(&loop_mod.words, &push, 64, &mut mem);
+    assert_eq!(mem[&OUT], TABLE_WORD, "loop s_load_dwordx8[0]");
+    assert_eq!(mem[&(OUT + 4)], 3, "loop counter lane");
+}
+
+#[test]
+fn table_ptr_pair_const_hi_chained_reload_and_s_mov_forwarding() {
+    const TABLE: u64 = 0x0000_0001_0000_8000;
+    const OUT: u64 = 0x0000_0002_0000_9000;
+    const TABLE_WORD: u32 = 0x1122_3344;
+
+    // Spill (s0, s4=0) -> v5 lanes 2,3; reload -> s10,s11; forward via s_mov_b32
+    // -> s14,s15; spill s15 -> v6 lane 4; reload -> s17; forward pair via
+    // s_mov_b64 s[18:19], s[16:17]; consume s[18:19] in s_load_dwordx8.
+    let mut words = Vec::new();
+    words.extend(s_mov_lit(6, 2));
+    words.extend(s_mov_lit(7, 3));
+    words.extend(s_mov_lit(8, 4));
+    words.push(s_mov_const(4, 128)); // s4 = 0
+    words.extend(v_writelane(5, 0, 6)); // spill lo -> v5 lane 2
+    words.extend(v_writelane(5, 4, 7)); // spill hi (0) -> v5 lane 3
+    words.extend(v_readlane(10, 5, 6)); // reload lo -> s10
+    words.extend(v_readlane(11, 5, 7)); // reload hi -> s11
+    words.push(s_mov_sgpr(14, 10)); // s_mov_b32 s14, s10
+    words.push(s_mov_sgpr(15, 11)); // s_mov_b32 s15, s11
+    words.extend(v_writelane(6, 15, 8)); // chained spill hi -> v6 lane 4
+    words.push(s_mov_sgpr(16, 14)); // s_mov_b32 s16, s14
+    words.extend(v_readlane(17, 6, 8)); // chained reload hi -> s17
+    words.push(0xBE92_0410); // s_mov_b64 s[18:19], s[16:17]
+    words.extend(s_load(0x03, 12, 18, 0));
+    words.push(v_mov_const(0, 128));
+    words.push(v_mov_sgpr(1, 12));
+    words.extend(global_store(0, 1, 20, 0));
+    words.push(0xBF81_0000);
+
+    let prog = build(&words, false);
+    assert!(has_inst(&prog, "v_writelane_b32"));
+    assert!(has_inst(&prog, "v_readlane_b32"));
+    assert!(has_inst(&prog, "s_mov_b64"));
+    let module = emit_compute_root(
+        &prog,
+        &no_io(),
+        &spill_table_root(),
+        &spill_table_bindings(),
+        [32, 1, 1],
+        0,
+    )
+    .expect("chained reload and s_mov_b32/s_mov_b64 forwarding");
+    validate_vulkan_spirv("table_ptr_pair_const_hi_chained_fwd", &module.words);
+    let mut mem = std::collections::BTreeMap::new();
+    mem.insert(TABLE, TABLE_WORD);
+    let push = [
+        TABLE as u32,
+        (TABLE >> 32) as u32,
+        0,
+        0,
+        OUT as u32,
+        (OUT >> 32) as u32,
+    ];
+    eval_spirv_wave(&module.words, &push, 32, &mut mem);
+    assert_eq!(mem[&OUT], TABLE_WORD);
+}
+
+#[test]
+fn table_ptr_pair_const_hi_spill_refusals() {
+    let root = spill_table_root();
+    let bindings = spill_table_bindings();
+
+    let preamble = |mut w: Vec<u32>| -> Vec<u32> {
+        let mut out = Vec::new();
+        out.extend(s_mov_lit(6, 2)); // lo lane
+        out.extend(s_mov_lit(7, 3)); // hi lane
+        out.extend(s_mov_lit(8, 5)); // aux lane
+        out.push(s_mov_const(4, 128)); // s4 = 0
+        out.append(&mut w);
+        out.push(0xBF81_0000);
+        out
+    };
+
+    // 1. Dynamic-lane v_writelane_b32 clobbering the high-word spill VGPR v5.
+    //    Keep lo in a separate VGPR v4 so the dynamic-lane write does not taint
+    //    the TablePtr32 provenance first (which would refuse as read-as-data).
+    let dyn_lane_clobber = preamble({
+        let mut w = Vec::new();
+        w.extend(v_writelane(4, 0, 6)); // spill lo -> v4 lane 2
+        w.extend(v_writelane(5, 4, 7)); // spill hi (0) -> v5 lane 3
+        w.extend(v_writelane(5, 2, 1)); // dynamic lane s1 clobbers v5
+        w.extend(v_readlane(10, 4, 6));
+        w.extend(v_readlane(11, 5, 7));
+        w.extend(s_load(0x03, 12, 10, 0));
+        w
+    });
+
+    // 2. Conflicting constants (0 vs 1) on a VGPR phi merge for the hi lane.
+    let conflicting_consts = preamble({
+        let mut w = Vec::new();
+        w.push(s_cmp_eq_u32(1, 128));
+        w.push(s_cbranch_scc0(5)); // jump to else (+5 dwords)
+        // then:
+        w.extend(v_writelane(5, 0, 6)); // 2
+        w.extend(v_writelane(5, 4, 7)); // 2: hi = 0
+        w.push(s_branch(5)); // 1: jump to merge (+5 dwords)
+        // else:
+        w.push(s_mov_const(9, 129)); // 1: s9 = 1
+        w.extend(v_writelane(5, 0, 6)); // 2
+        w.extend(v_writelane(5, 9, 7)); // 2: hi = 1
+        // merge:
+        w.extend(v_readlane(10, 5, 6));
+        w.extend(v_readlane(11, 5, 7));
+        w.extend(s_load(0x03, 12, 10, 0));
+        w
+    });
+
+    // 3. Constant (0) vs dynamic (s1) on a VGPR phi merge for the hi lane.
+    let const_vs_dyn = preamble({
+        let mut w = Vec::new();
+        w.push(s_cmp_eq_u32(1, 128));
+        w.push(s_cbranch_scc0(5)); // jump to else (+5 dwords)
+        // then:
+        w.extend(v_writelane(5, 0, 6)); // 2
+        w.extend(v_writelane(5, 4, 7)); // 2: hi = 0
+        w.push(s_branch(4)); // 1: jump to merge (+4 dwords)
+        // else:
+        w.extend(v_writelane(5, 0, 6)); // 2
+        w.extend(v_writelane(5, 1, 7)); // 2: hi = dynamic s1
+        // merge:
+        w.extend(v_readlane(10, 5, 6));
+        w.extend(v_readlane(11, 5, 7));
+        w.extend(s_load(0x03, 12, 10, 0));
+        w
+    });
+
+    // 4. Loop backedge overwriting the spilled hi lane (lane 3) with a dynamic value.
+    //    If intermediate Const(0) leaked into `consts` before lane fixpoint converged,
+    //    reload inside/after the loop would falsely accept.
+    let loop_clobber_hi = preamble({
+        let mut w = Vec::new();
+        w.extend(v_writelane(5, 0, 6)); // spill lo -> lane 2
+        w.extend(v_writelane(5, 4, 7)); // spill hi (0) -> lane 3
+        w.push(s_mov_const(9, 128)); // counter = 0
+        // loop header:
+        w.push(0x8009_8109); // 1: s_add_u32 s9, s9, 1
+        w.extend(v_writelane(5, 9, 7)); // 2: overwrite hi lane (3) with dynamic counter!
+        w.push(s_cmp_eq_u32(9, 128 + 3)); // 1
+        w.push(s_cbranch_scc0(-5)); // 1: back to loop header (-5 dwords)
+        // exit:
+        w.extend(v_readlane(10, 5, 6));
+        w.extend(v_readlane(11, 5, 7));
+        w.extend(s_load(0x03, 12, 10, 0));
+        w
+    });
+
+    // 5. Same as (4), except reloading (s10, s11) and consuming them INSIDE the
+    //    loop header BEFORE the backedge overwrites lane 3.
+    let loop_header_reload_before_clobber = preamble({
+        let mut w = Vec::new();
+        w.extend(v_writelane(5, 0, 6)); // spill lo -> lane 2
+        w.extend(v_writelane(5, 4, 7)); // spill hi (0) -> lane 3
+        w.push(s_mov_const(9, 128)); // counter = 0
+        // loop header:
+        w.extend(v_readlane(10, 5, 6)); // 2: reload lo
+        w.extend(v_readlane(11, 5, 7)); // 2: reload hi BEFORE backedge clobber
+        w.extend(s_load(0x03, 12, 10, 0)); // 2: must refuse with table pointer high word
+        w.push(0x8009_8109); // 1: s_add_u32 s9, s9, 1
+        w.extend(v_writelane(5, 9, 7)); // 2: overwrite hi lane (3) with dynamic counter!
+        w.push(s_cmp_eq_u32(9, 128 + 3)); // 1
+        w.push(s_cbranch_scc0(-11)); // 1: back to loop header (-11 dwords)
+        w
+    });
+
+    for (label, words) in [
+        ("dynamic-lane writelane clobber", dyn_lane_clobber),
+        ("conflicting constants 0 vs 1 phi", conflicting_consts),
+        ("constant 0 vs dynamic phi", const_vs_dyn),
+        ("loop backedge clobbers hi lane", loop_clobber_hi),
+        (
+            "loop header reload before backedge clobber",
+            loop_header_reload_before_clobber,
+        ),
+    ] {
+        let prog = build(&words, false);
+        assert!(has_inst(&prog, "v_writelane_b32"), "{label}");
+        assert!(has_inst(&prog, "v_readlane_b32"), "{label}");
+        assert_eq!(
+            root_refusal(&prog, &no_io(), &root, &bindings),
+            "table pointer high word",
+            "{label}"
+        );
+    }
+
+    // 6. Block-0 entry_preheader VGPR phi: the backedge writes Const(0) into
+    //    lane 3 of v5, while block 0 enters from the uninitialized program input
+    //    v5 (Bottom). Without threading `entry_preheader` into
+    //    `augment_root_const_u32`, the phi would falsely see only the backedge
+    //    Const(0) and accept.
+    let entry_preheader_words = [
+        s_mov_sgpr(9, 1), // 0: stripped entry pre-block
+        // loop header (promoted to block 0):
+        s_mov_lit(7, 3)[0], // 4: hi lane = 3 (const SGPR keeps readlane/writelane)
+        s_mov_lit(7, 3)[1],
+        s_mov_const(4, 128),        // 12: s4 = 0
+        s_mov_sgpr(10, 0),          // 16: s10 = TablePtr32 (s0)
+        v_readlane(11, 5, 7)[0],    // 20: reads v5 phi (entry input is Bottom!)
+        v_readlane(11, 5, 7)[1],
+        s_load(0x03, 12, 10, 0)[0], // 28: must refuse with table pointer high word
+        s_load(0x03, 12, 10, 0)[1],
+        v_writelane(5, 4, 7)[0],    // 36: backedge writes Const(0) to lane 3
+        v_writelane(5, 4, 7)[1],
+        s_cmp_eq_u32(1, 128),       // 44
+        s_cbranch_scc0(-12),        // 48: back to loop header (offset 4)
+        0xBF81_0000,                // 52
+    ];
+    let entry_prog = promote_loop_header_to_entry(build(&entry_preheader_words, false));
+    assert!(crate::cfg::plan(&entry_prog).expect("plan").entry_preheader);
+    assert!(has_inst(&entry_prog, "v_writelane_b32"));
+    assert!(has_inst(&entry_prog, "v_readlane_b32"));
+    assert_eq!(
+        root_refusal(&entry_prog, &no_io(), &root, &bindings),
+        "table pointer high word",
+        "entry_preheader VGPR phi must meet Bottom program input"
+    );
+}

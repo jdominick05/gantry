@@ -202,6 +202,74 @@ impl VgprLat {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LaneConstLat {
+    Top,
+    Const(u32),
+    Bottom,
+}
+
+fn meet_lane_const(a: LaneConstLat, b: LaneConstLat) -> LaneConstLat {
+    match (a, b) {
+        (LaneConstLat::Top, x) | (x, LaneConstLat::Top) => x,
+        (LaneConstLat::Const(x), LaneConstLat::Const(y)) if x == y => LaneConstLat::Const(x),
+        _ => LaneConstLat::Bottom,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct VgprConstLat {
+    default: LaneConstLat,
+    lanes: BTreeMap<u32, LaneConstLat>,
+}
+
+impl VgprConstLat {
+    fn top() -> Self {
+        Self {
+            default: LaneConstLat::Top,
+            lanes: BTreeMap::new(),
+        }
+    }
+
+    fn uniform(bits: u32) -> Self {
+        Self {
+            default: LaneConstLat::Const(bits),
+            lanes: BTreeMap::new(),
+        }
+    }
+
+    fn bottom() -> Self {
+        Self {
+            default: LaneConstLat::Bottom,
+            lanes: BTreeMap::new(),
+        }
+    }
+
+    fn get(&self, lane: u32) -> LaneConstLat {
+        self.lanes.get(&lane).copied().unwrap_or(self.default)
+    }
+
+    fn set(&mut self, lane: u32, state: LaneConstLat) {
+        if state == self.default {
+            self.lanes.remove(&lane);
+        } else {
+            self.lanes.insert(lane, state);
+        }
+    }
+
+    fn meet(&self, other: &Self) -> Self {
+        let default = meet_lane_const(self.default, other.default);
+        let mut lanes = BTreeMap::new();
+        for &k in self.lanes.keys().chain(other.lanes.keys()) {
+            let m = meet_lane_const(self.get(k), other.get(k));
+            if m != default {
+                lanes.insert(k, m);
+            }
+        }
+        Self { default, lanes }
+    }
+}
+
 /// Whether `reg`/`dst_val` is an ordinary scalar destination that may hold a
 /// root pointer (not VCC, EXEC, M0, or a `Ty::Bool` mask value).
 pub(super) fn is_ordinary_root_ptr_dst(
@@ -334,6 +402,7 @@ fn augment_root_const_u32(
     program: &Program,
     consts: &mut HashMap<Value, u32>,
     uninit_entry_sgprs: &std::collections::HashSet<Value>,
+    entry_preheader: bool,
 ) {
     let is_ord = |reg: Reg| -> bool {
         matches!(reg, Reg::S(code) if !is_vcc_reg(reg) && !is_exec_reg(reg) && code != crate::ir::M0)
@@ -626,6 +695,148 @@ fn augment_root_const_u32(
                 }
             }
         }
+        // Per-VGPR constant-lane lattice: run to fixpoint before committing any
+        // `v_readlane_b32` result into `consts` so speculative intermediate loop
+        // values can never leak into `consts`.
+        let mut vgpr_consts: HashMap<Value, VgprConstLat> = HashMap::new();
+        for block in &program.blocks {
+            for phi in &block.phis {
+                if matches!(phi.reg, Reg::V(_)) {
+                    vgpr_consts.insert(phi.value, VgprConstLat::top());
+                }
+            }
+            for inst in &block.insts {
+                if inst.name() == "v_writelane_b32" {
+                    let sources = operands(inst);
+                    if sources.len() < 2 {
+                        continue;
+                    }
+                    if let Some((_, dst_val)) =
+                        inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                    {
+                        vgpr_consts.insert(*dst_val, VgprConstLat::top());
+                    }
+                }
+            }
+        }
+        let vgpr_state_of = |states: &HashMap<Value, VgprConstLat>,
+                             c: &HashMap<Value, u32>,
+                             value: Value| {
+            if let Some(state) = states.get(&value) {
+                state.clone()
+            } else if let Some(&bits) = c.get(&value) {
+                VgprConstLat::uniform(bits)
+            } else {
+                VgprConstLat::bottom()
+            }
+        };
+        if !vgpr_consts.is_empty() {
+            let mut lane_changed = true;
+            while lane_changed {
+                lane_changed = false;
+                for (bi, block) in program.blocks.iter().enumerate() {
+                    let is_entry = entry_preheader && bi == 0;
+                    for phi in &block.phis {
+                        if !matches!(phi.reg, Reg::V(_)) {
+                            continue;
+                        }
+                        let mut next = VgprConstLat::top();
+                        if is_entry {
+                            let entry_state = program
+                                .inputs
+                                .iter()
+                                .find(|(reg, _)| *reg == phi.reg)
+                                .map_or_else(VgprConstLat::bottom, |&(_, val)| {
+                                    vgpr_state_of(&vgpr_consts, consts, val)
+                                });
+                            next = next.meet(&entry_state);
+                        }
+                        for &arg in &phi.args {
+                            let arg_state = vgpr_state_of(&vgpr_consts, consts, arg);
+                            next = next.meet(&arg_state);
+                        }
+                        if next != vgpr_state_of(&vgpr_consts, consts, phi.value) {
+                            vgpr_consts.insert(phi.value, next);
+                            lane_changed = true;
+                        }
+                    }
+                    for inst in &block.insts {
+                        if inst.name() != "v_writelane_b32" {
+                            continue;
+                        }
+                        let sources = operands(inst);
+                        if sources.len() < 2 {
+                            continue;
+                        }
+                        let Some(&(Reg::V(dst_vgpr), dst_val)) =
+                            inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                        else {
+                            continue;
+                        };
+                        let mut next = inst
+                            .read(Reg::V(dst_vgpr))
+                            .map_or_else(VgprConstLat::bottom, |old| {
+                                vgpr_state_of(&vgpr_consts, consts, old)
+                            });
+                        if let Some(k) =
+                            resolve_const_lane(inst, &sources[1], consts, program.wave64)
+                        {
+                            let src_state = if valu_plain_no_mods(inst) {
+                                read_s32(inst, sources[0], consts)
+                                    .map_or(LaneConstLat::Bottom, LaneConstLat::Const)
+                            } else {
+                                LaneConstLat::Bottom
+                            };
+                            next.set(k, src_state);
+                        } else {
+                            // Dynamic lane index may overwrite any lane: demote all lanes.
+                            next = VgprConstLat::bottom();
+                        }
+                        if next != vgpr_state_of(&vgpr_consts, consts, dst_val) {
+                            vgpr_consts.insert(dst_val, next);
+                            lane_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut pending: Vec<(Value, u32)> = Vec::new();
+        for block in &program.blocks {
+            for inst in &block.insts {
+                if inst.name() != "v_readlane_b32" || !valu_plain_no_mods(inst) {
+                    continue;
+                }
+                let sources = operands(inst);
+                if sources.len() < 2 {
+                    continue;
+                }
+                let Some(k) = resolve_const_lane(inst, &sources[1], consts, program.wave64) else {
+                    continue;
+                };
+                let Operand::Vector { reg, dwords: 1 } = sources[0] else {
+                    continue;
+                };
+                let Some(src_val) = inst.read(Reg::V(reg)) else {
+                    continue;
+                };
+                let [(dst_reg, dst_val)] = inst.writes.as_slice() else {
+                    continue;
+                };
+                if !is_ord(*dst_reg) {
+                    continue;
+                }
+                if let LaneConstLat::Const(bits) =
+                    vgpr_state_of(&vgpr_consts, consts, src_val).get(k)
+                {
+                    pending.push((*dst_val, bits));
+                }
+            }
+        }
+        for (dst_val, bits) in pending {
+            if consts.insert(dst_val, bits) != Some(bits) {
+                changed = true;
+            }
+        }
     }
 }
 
@@ -646,7 +857,7 @@ pub(super) fn analyze_root_ptrs(
     let mut ptr_state: HashMap<Value, PtrState> = HashMap::new();
     let mut vgpr_state: HashMap<Value, VgprLat> = HashMap::new();
     let mut const_u32 = collect_const_u32(program, uses_exec);
-    augment_root_const_u32(program, &mut const_u32, uninit_entry_sgprs);
+    augment_root_const_u32(program, &mut const_u32, uninit_entry_sgprs, entry_preheader);
     for &(_, value, source) in sgprs {
         let class = match source {
             PushSource::TablePtr { member_index } => PtrClass::Table(member_index),
