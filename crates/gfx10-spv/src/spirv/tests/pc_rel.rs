@@ -4153,3 +4153,378 @@ fn guarded_readfirstlane_rejoined_and_execnz() {
     d.extend(RODATA);
     assert_refusal(&d, 2, "pc pointer read as data");
 }
+
+#[test]
+fn scc_guarded_readfirstlane_and_widening() {
+    const RODATA: [u32; 4] = [0xD500_0000, 0xD500_0001, 0xD500_0002, 0xD500_0003];
+    const fn s_cbranch_scc0(simm16: i16) -> u32 {
+        0xBF84_0000 | (simm16 as u16 as u32)
+    }
+
+    // Helper: wave32 or wave64 s_and_saveexec_b{32,64} + s_cbranch_scc0 (fallthrough)
+    //         or s_cbranch_scc1 (inverted taken edge) guarding VGPR PC-rel + rfl.
+    let build_scc_guard = |wave64: bool, use_scc1: bool| {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // pc4 = 4
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 -> {2, 3}
+        let saveexec_op = if wave64 { 0x24 } else { 0x3C };
+        let mov_exec_op = if wave64 { 0x04 } else { 0x03 };
+        w.push(sop1(saveexec_op, 16, 106)); // s_and_saveexec_b{32,64} s16/s[16:17], vcc
+        let br = w.len();
+        w.push(0);
+        let skip = if use_scc1 {
+            let s = w.len();
+            w.push(0);
+            Some(s)
+        } else {
+            None
+        };
+        let body = w.len();
+        w.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v_add_co_u32 v2, vcc, s6, v5
+        w.push(vop1(0x01, 8, 0x80)); // v8 = 0
+        w.push(vop2(0x28, 3, 7, 8)); // v_add_co_ci_u32 v3, vcc, s7, v8
+        w.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+        w.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+        w.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[2]
+        let end = w.len();
+        if let Some(s) = skip {
+            w[br] = s_cbranch_scc1((body - br - 1) as i16);
+            w[s] = s_branch((end - s - 1) as i16);
+        } else {
+            w[br] = s_cbranch_scc0((end - br - 1) as i16);
+        }
+        w.push(sop1(mov_exec_op, 126, 16)); // restore exec
+        w.push(vop1(0x01, 4, 10));
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 4, 0));
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+        w
+    };
+
+    for (label, wave64, use_scc1) in [
+        ("pc_rel_scc0_w32", false, false),
+        ("pc_rel_scc1_w32", false, true),
+        ("pc_rel_scc0_w64", true, false),
+        ("pc_rel_scc1_w64", true, true),
+    ] {
+        let words = build_scc_guard(wave64, use_scc1);
+        let (_, mem) = run_compute_wave_cfg(
+            label,
+            &words,
+            &[OUT as u32, (OUT >> 32) as u32],
+            4,
+            wave64,
+        );
+        for lane in 0..4u64 {
+            assert_eq!(mem[&(OUT + 4 * lane)], RODATA[2], "{label} lane {lane}");
+        }
+    }
+
+    // Waterfall loop (wave32 & wave64): s_andn2_b{32,64} exec, ... + s_cbranch_scc1
+    // backedge proves non-empty EXEC at the loop header phi for v_readfirstlane_b32.
+    let build_waterfall = |wave64: bool| {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // pc4 = 4
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v2 = s6 + v5
+        w.push(vop1(0x01, 8, 0x80)); // v8 = 0
+        w.push(vop2(0x28, 3, 7, 8)); // v3 = s7 + carry
+        w.push(vop1(0x01, 4, 0x80)); // v4 = 0 output
+        if wave64 {
+            w.push(sop1(0x04, 16, 126)); // save initial exec
+        } else {
+            w.push(sop1(0x03, 16, 126)); // save initial exec_lo
+        }
+        let header = w.len();
+        w.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+        w.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+        w.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[first_lane]
+        if wave64 {
+            w.push(sop1(0x14, 18, 126)); // s_ff1_i32_b64 s18, exec
+            w.push(sop2(0x1F, 18, 0x81, 18)); // s_lshl_b64 s[18:19], 1, s18
+            w.push(sop1(0x24, 20, 18)); // s_and_saveexec_b64 s[20:21], s[18:19]
+            w.push(vop1(0x01, 4, 10)); // v4 = s10 on first lane
+            w.push(sop1(0x04, 126, 20)); // restore exec
+            w.push(sop2(0x15, 126, 126, 18)); // s_andn2_b64 exec, exec, s[18:19]
+        } else {
+            w.push(sop1(0x13, 18, 126)); // s_ff1_i32_b32 s18, exec_lo
+            w.push(sop2(0x1E, 19, 0x81, 18)); // s_lshl_b32 s19, 1, s18
+            w.push(sop1(0x3C, 20, 19)); // s_and_saveexec_b32 s20, s19
+            w.push(vop1(0x01, 4, 10)); // v4 = s10 on first lane
+            w.push(sop1(0x03, 126, 20)); // restore exec
+            w.push(sop2(0x14, 126, 126, 19)); // s_andn2_b32 exec_lo, exec_lo, s19
+        }
+        let back = w.len();
+        w.push(s_cbranch_scc1((header as isize - back as isize - 1) as i16));
+        if wave64 {
+            w.push(sop1(0x04, 126, 16)); // restore initial exec
+        } else {
+            w.push(sop1(0x03, 126, 16)); // restore initial exec_lo
+        }
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 4, 0));
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+        w
+    };
+
+    for (label, wave64) in [
+        ("pc_rel_waterfall_w32", false),
+        ("pc_rel_waterfall_w64", true),
+    ] {
+        let words = build_waterfall(wave64);
+        let (_, mem) = run_compute_wave_cfg(
+            label,
+            &words,
+            &[OUT as u32, (OUT >> 32) as u32],
+            4,
+            wave64,
+        );
+        for lane in 0..4u64 {
+            assert_eq!(
+                mem[&(OUT + 4 * lane)],
+                RODATA[lane as usize],
+                "{label} lane {lane}"
+            );
+        }
+    }
+
+    // Same-block monotonic widening via s_or_saveexec_b32 and s_or_b32 writing EXEC.
+    let build_widen = |use_saveexec: bool| {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // pc4 = 4
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+        // Capture lane-0 mask before narrowing so lane 0 is active during the compare.
+        w.push(0x7D84_0080); // v_cmp_eq_u32 vcc, 0, v0 -> {0}
+        w.push(sop1(0x03, 14, 106)); // s14 = vcc_lo ({0})
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 -> {2, 3}
+        w.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+        let br = w.len();
+        w.push(0); // s_cbranch_scc0 -> end
+        // Inside guarded block, EXEC = {2, 3} is known non-empty.
+        // Widen to {0, 2, 3} so readfirstlane picks lane 0 (RODATA[0]).
+        if use_saveexec {
+            w.push(sop1(0x3D, 17, 14)); // s_or_saveexec_b32 s17, s14
+        } else {
+            w.push(sop2(0x10, 126, 126, 14)); // s_or_b32 exec_lo, exec_lo, s14
+        }
+        w.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v2 = s6 + v5
+        w.push(vop1(0x01, 8, 0x80)); // v8 = 0
+        w.push(vop2(0x28, 3, 7, 8)); // v3 = s7 + carry
+        w.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+        w.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+        w.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[0]
+        let end = w.len();
+        w[br] = s_cbranch_scc0((end - br - 1) as i16);
+        w.push(sop1(0x03, 126, 16)); // restore exec
+        w.push(vop1(0x01, 4, 10));
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 4, 0));
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+        w
+    };
+
+    for (label, use_saveexec) in [
+        ("pc_rel_widen_or_saveexec_w32", true),
+        ("pc_rel_widen_or_b32_w32", false),
+    ] {
+        let words = build_widen(use_saveexec);
+        let mem = run_compute_wave(label, &words, &[OUT as u32, (OUT >> 32) as u32], 4);
+        for lane in 0..4u64 {
+            assert_eq!(mem[&(OUT + 4 * lane)], RODATA[0], "{label} lane {lane}");
+        }
+    }
+
+    // Refusal (a): unrelated s_cmp_* clobbering SCC between s_and_saveexec and s_cbranch_scc0.
+    let mut scc_clobber = Vec::new();
+    scc_clobber.push(s_getpc_b64(4));
+    let cl_lit = scc_clobber.len() + 1;
+    scc_clobber.extend([sop2(0x00, 6, 4, 255), 0]);
+    scc_clobber.push(sop2(0x04, 7, 5, 0x80));
+    scc_clobber.push(0x7D86_0082); // vcc = (2 <= v0)
+    scc_clobber.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    scc_clobber.push(0xBF06_8002); // s_cmp_eq_i32 s2, 0 (clobbers SCC!)
+    let cl_br = scc_clobber.len();
+    scc_clobber.push(0);
+    scc_clobber.push(vop2(0x1A, 5, 0x82, 0));
+    scc_clobber.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+    scc_clobber.push(vop1(0x01, 8, 0x80));
+    scc_clobber.push(vop2(0x28, 3, 7, 8));
+    scc_clobber.push(vop1(0x02, 12, 256 + 2));
+    scc_clobber.push(vop1(0x02, 13, 256 + 3));
+    scc_clobber.extend(s_load(0, 10, 12, NULL, 0));
+    let cl_end = scc_clobber.len();
+    scc_clobber[cl_br] = s_cbranch_scc0((cl_end - cl_br - 1) as i16);
+    scc_clobber.push(S_ENDPGM);
+    let cl_rodata = scc_clobber.len() * 4;
+    scc_clobber[cl_lit] = (cl_rodata - 4) as u32;
+    scc_clobber.extend(RODATA);
+    assert_refusal_cfg(&scc_clobber, 3, false, "pc pointer read as data");
+
+    // Refusal (b): intervening s_and_b32 exec narrowing EXEC after s_cbranch_scc0.
+    let mut narrow_after = Vec::new();
+    narrow_after.push(s_getpc_b64(4));
+    let na_lit = narrow_after.len() + 1;
+    narrow_after.extend([sop2(0x00, 6, 4, 255), 0]);
+    narrow_after.push(sop2(0x04, 7, 5, 0x80));
+    narrow_after.push(0x7D86_0082); // vcc = (2 <= v0)
+    narrow_after.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    let na_br = narrow_after.len();
+    narrow_after.push(0);
+    narrow_after.push(sop2(0x0E, 126, 126, 2)); // s_and_b32 exec_lo, exec_lo, s2 (narrows!)
+    narrow_after.push(vop2(0x1A, 5, 0x82, 0));
+    narrow_after.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+    narrow_after.push(vop1(0x01, 8, 0x80));
+    narrow_after.push(vop2(0x28, 3, 7, 8));
+    narrow_after.push(vop1(0x02, 12, 256 + 2));
+    narrow_after.push(vop1(0x02, 13, 256 + 3));
+    narrow_after.extend(s_load(0, 10, 12, NULL, 0));
+    let na_end = narrow_after.len();
+    narrow_after[na_br] = s_cbranch_scc0((na_end - na_br - 1) as i16);
+    narrow_after.push(S_ENDPGM);
+    let na_rodata = narrow_after.len() * 4;
+    narrow_after[na_lit] = (na_rodata - 4) as u32;
+    narrow_after.extend(RODATA);
+    assert_refusal_cfg(&narrow_after, 3, false, "pc pointer read as data");
+
+    // Refusal (c): mask_write_unlaunched_zero failure in partial wave32 (s_xor_saveexec_b64
+    //              with arbitrary push SGPR pair s[2:3] pollutes upper/unlaunched bits).
+    //              End-to-end emission refuses live SCC in wave.rs ("scc after arithmetic"),
+    //              and compute_nonempty_exec independently refuses to prove the SCC==1 edge.
+    let mut unlaunched_dirty = Vec::new();
+    unlaunched_dirty.push(s_getpc_b64(4));
+    let ud_lit = unlaunched_dirty.len() + 1;
+    unlaunched_dirty.extend([sop2(0x00, 6, 4, 255), 0]);
+    unlaunched_dirty.push(sop2(0x04, 7, 5, 0x80));
+    unlaunched_dirty.push(sop1(0x26, 16, 2)); // s_xor_saveexec_b64 s[16:17], s[2:3]
+    let ud_br = unlaunched_dirty.len();
+    unlaunched_dirty.push(0);
+    unlaunched_dirty.push(vop2(0x1A, 5, 0x82, 0));
+    unlaunched_dirty.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+    unlaunched_dirty.push(vop1(0x01, 8, 0x80));
+    unlaunched_dirty.push(vop2(0x28, 3, 7, 8));
+    unlaunched_dirty.push(vop1(0x02, 12, 256 + 2));
+    unlaunched_dirty.push(vop1(0x02, 13, 256 + 3));
+    unlaunched_dirty.extend(s_load(0, 10, 12, NULL, 0));
+    let ud_end = unlaunched_dirty.len();
+    unlaunched_dirty[ud_br] = s_cbranch_scc0((ud_end - ud_br - 1) as i16);
+    unlaunched_dirty.push(S_ENDPGM);
+    let ud_rodata = unlaunched_dirty.len() * 4;
+    unlaunched_dirty[ud_lit] = (ud_rodata - 4) as u32;
+    unlaunched_dirty.extend(RODATA);
+    assert_refusal_cfg(&unlaunched_dirty, 4, false, "scc after arithmetic");
+    {
+        let prog = crate::ir::build(&code_bytes(&unlaunched_dirty), false, 1).expect("build");
+        let const_u32 = crate::spirv::exec::collect_const_u32(&prog, true);
+        let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            Some([4, 1, 1]),
+            crate::spirv::Stage::Compute,
+        );
+        let xor_exec_lo = prog.blocks[0]
+            .insts
+            .iter()
+            .find(|i| i.name() == "s_xor_saveexec_b64")
+            .and_then(|i| i.write(Reg::S(crate::ir::EXEC)))
+            .expect("xor exec write");
+        let all_active = std::collections::HashSet::new();
+        let hi_all_active = std::collections::HashSet::new();
+        assert!(
+            !crate::spirv::pc_rel::block_has_nonempty_exec_for_test(
+                &prog,
+                false,
+                true,
+                &all_active,
+                &hi_all_active,
+                &unlaunched,
+                1,
+                xor_exec_lo,
+                None,
+            ),
+            "mask_write_unlaunched_zero failure must not prove post-xor EXEC nonempty"
+        );
+    }
+
+    // Refusal (d): wave64 _b32 partial write with s_cbranch_scc0 MUST fail closed.
+    let mut w64_b32 = Vec::new();
+    w64_b32.push(s_getpc_b64(4));
+    let wb_lit = w64_b32.len() + 1;
+    w64_b32.extend([sop2(0x00, 6, 4, 255), 0]);
+    w64_b32.push(sop2(0x04, 7, 5, 0x80));
+    w64_b32.push(0x7D86_0082); // vcc = (2 <= v0)
+    w64_b32.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 in wave64 (partial write!)
+    let wb_br = w64_b32.len();
+    w64_b32.push(0);
+    w64_b32.push(vop2(0x1A, 5, 0x82, 0));
+    w64_b32.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+    w64_b32.push(vop1(0x01, 8, 0x80));
+    w64_b32.push(vop2(0x28, 3, 7, 8));
+    w64_b32.push(vop1(0x02, 12, 256 + 2));
+    w64_b32.push(vop1(0x02, 13, 256 + 3));
+    w64_b32.extend(s_load(0, 10, 12, NULL, 0));
+    let wb_end = w64_b32.len();
+    w64_b32[wb_br] = s_cbranch_scc0((wb_end - wb_br - 1) as i16);
+    w64_b32.push(S_ENDPGM);
+    let wb_rodata = w64_b32.len() * 4;
+    w64_b32[wb_lit] = (wb_rodata - 4) as u32;
+    w64_b32.extend(RODATA);
+    assert_refusal_cfg(&w64_b32, 2, true, "wave64 saveexec b32");
+    {
+        let prog = crate::ir::build(&code_bytes(&w64_b32), true, 1).expect("build");
+        let const_u32 = crate::spirv::exec::collect_const_u32(&prog, true);
+        let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            Some([4, 1, 1]),
+            crate::spirv::Stage::Compute,
+        );
+        let save_inst = prog.blocks[0]
+            .insts
+            .iter()
+            .find(|i| i.name() == "s_and_saveexec_b32")
+            .expect("saveexec b32");
+        let lo = save_inst.write(Reg::S(crate::ir::EXEC)).expect("exec lo");
+        let hi = save_inst
+            .read(Reg::S(crate::ir::EXEC + 1))
+            .expect("exec hi");
+        let all_active = std::collections::HashSet::new();
+        let hi_all_active = std::collections::HashSet::new();
+        assert!(
+            !crate::spirv::pc_rel::block_has_nonempty_exec_for_test(
+                &prog,
+                false,
+                true,
+                &all_active,
+                &hi_all_active,
+                &unlaunched,
+                1,
+                lo,
+                Some(hi),
+            ),
+            "wave64 _b32 partial write must fail closed in compute_nonempty_exec"
+        );
+    }
+}
