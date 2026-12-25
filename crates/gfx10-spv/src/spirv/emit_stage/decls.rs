@@ -1502,7 +1502,7 @@ pub(super) fn emit_declarations(
         writer.op(
             OP_TYPE_FUNCTION,
             &[
-                id, u32_type, u64_type, u64_type, u64_type, bool_type, u64_type,
+                id, u32_type, u64_type, u64_type, u64_type, bool_type, u64_type, bool_type,
             ],
         );
         id

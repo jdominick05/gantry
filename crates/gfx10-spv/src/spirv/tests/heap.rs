@@ -5,11 +5,12 @@
 //! SPIR-V interpreter in `root.rs` and its stored dwords are compared with an
 //! independent CPU model of RFC 0013 section 7.2 (the byte window
 //! `[offset, offset + 4 * dwords)` against the field's size, per dword), and
-//! every physical address the module loaded is checked to be a dword that lies
-//! inside the field's size: an out-of-range index or zero heap base skips the
-//! physical load via the conditional branch guard, while an inner safe-address
-//! select keeps software masked-load speculation inside the heap. Refusals are
-//! asserted by their `Unsupported { what }` names.
+//! every physical address the module loaded is checked to be the heap's own
+//! base or a dword that lies inside the field's size: a zero or empty heap
+//! field skips the physical load via the wave-uniform outer branch, while a
+//! bound heap keeps per-dword bounds/wrap checks branchless via a safe-address
+//! select so Lavapipe masked-load lowering never dereferences unmapped memory.
+//! Refusals are asserted by their `Unsupported { what }` names.
 
 use super::root::{
     global_store, root_interp, root_refusal, s_load_soffset, s_mov_const, s_mov_sgpr, v_mov_const,
@@ -168,12 +169,13 @@ fn run_load(form: Form, op: u32, dwords: usize, imm: i32, soffset: Option<u32>, 
     }
 }
 
-/// Every loaded address is a dword that ends inside `size` and lies in the
-/// heap backing memory.
+/// Every loaded address is the heap's base or a dword that ends inside `size`,
+/// and lies in the heap backing memory.
 fn assert_loads_in_heap(run: &Run, size: u32, what: &str) {
     for &address in &run.loads {
         assert!(
-            address >= HEAP_BASE && address + 4 <= HEAP_BASE + u64::from(size),
+            address == HEAP_BASE
+                || (address >= HEAP_BASE && address + 4 <= HEAP_BASE + u64::from(size)),
             "{what}: loaded {address:#x} outside the heap [{HEAP_BASE:#x}, +{size})"
         );
         assert!(
@@ -287,10 +289,11 @@ fn heap_field_with_size_zero_reads_zero_without_leaving_the_heap() {
 #[test]
 fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
     // 1. Structural check + spirv-val --target-env vulkan1.3:
-    //    `smem_heap_load_dword_helper` must place `OpConvertUToPtr` and `OpLoad`
-    //    strictly inside the conditional `load` block (with the inner
-    //    safe-address `OpSelect`) and merge via `OpPhi` (no trailing result
-    //    `OpSelect`).
+    //    `smem_heap_load_dword_helper` must branch ONLY on the wave-uniform
+    //    `heap_valid` parameter (`heap != 0 && size >= 4`), and inside `load`
+    //    keep the per-dword `allowed` guard strictly branchless via
+    //    `OpSelect(allowed, target, heap)` -> `OpConvertUToPtr` -> `OpLoad` ->
+    //    `OpSelect(allowed, loaded, zero)`, merged via `OpPhi`.
     let program = build(&load_words(Form::Ptr32, 2, 4, 0, true), false);
     let module = emit_compute_root(
         &program,
@@ -310,7 +313,9 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
         .map(|(_, ops)| ops[1])
         .expect("entry point");
 
-    // Extract the basic blocks of the non-entry `smem_heap_load_dword_helper` function.
+    // Extract the parameters and basic blocks of the non-entry
+    // `smem_heap_load_dword_helper` function.
+    let mut helper_params: Vec<u32> = Vec::new();
     let mut helper_blocks: Vec<(u32, Vec<(u32, &[u32])>)> = Vec::new();
     let mut in_helper = false;
     let mut cur_label: Option<u32> = None;
@@ -331,6 +336,10 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
             }
             break;
         }
+        if op == OP_FUNCTION_PARAMETER {
+            helper_params.push(ops[1]);
+            continue;
+        }
         if op == OP_LABEL {
             if let Some(label) = cur_label.take() {
                 helper_blocks.push((label, std::mem::take(&mut cur_insts)));
@@ -342,6 +351,14 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
     }
 
     assert_eq!(
+        helper_params.len(),
+        6,
+        "expected 6 params (heap, offset, available, in_range, step, heap_valid)"
+    );
+    let heap_param = helper_params[0];
+    let heap_valid_param = helper_params[5];
+
+    assert_eq!(
         helper_blocks.len(),
         4,
         "expected entry, load, out, merge blocks in smem_heap_load_dword_helper"
@@ -351,17 +368,13 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
     let (out_lbl, out_insts) = &helper_blocks[2];
     let (merge_lbl, merge_insts) = &helper_blocks[3];
 
-    // Entry block: computes predicates (including heap != 0 and target >= heap)
-    // and branches conditionally to (load_lbl, out_lbl) with selection merge at merge_lbl.
+    // Entry block: no memory ops, branches conditionally ONLY on wave-uniform
+    // `heap_valid_param` to (load_lbl, out_lbl) with selection merge at merge_lbl.
     assert!(
         !entry_insts
             .iter()
             .any(|(op, _)| *op == OP_CONVERT_U_TO_PTR || *op == OP_LOAD),
         "entry block must not execute OpConvertUToPtr or OpLoad"
-    );
-    assert!(
-        entry_insts.iter().any(|(op, _)| *op == OP_I_NOT_EQUAL),
-        "entry block must check heap != 0"
     );
     let sel_merge = entry_insts
         .iter()
@@ -370,16 +383,35 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
     assert_eq!(sel_merge.1[0], *merge_lbl);
     let branch_cond = entry_insts.last().expect("entry terminator");
     assert_eq!(branch_cond.0, OP_BRANCH_CONDITIONAL);
-    let allowed_id = branch_cond.1[0];
+    assert_eq!(
+        branch_cond.1[0], heap_valid_param,
+        "outer branch must test only the wave-uniform heap_valid parameter"
+    );
     assert_eq!(branch_cond.1[1], *load_lbl);
     assert_eq!(branch_cond.1[2], *out_lbl);
 
-    // Load block: safe-address OpSelect(allowed, target, heap) -> OpConvertUToPtr -> OpLoad -> OpBranch(merge).
-    let addr_select = load_insts
+    // Load block: branchless per-dword guard `allowed` (distinct from
+    // `heap_valid_param`), safe-address OpSelect(allowed, target, heap) ->
+    // OpConvertUToPtr -> OpLoad -> result OpSelect(allowed, loaded, zero) ->
+    // OpBranch(merge).
+    let selects: Vec<&(u32, &[u32])> = load_insts
         .iter()
-        .find(|(op, _)| *op == OP_SELECT)
-        .expect("safe-address OpSelect inside load block");
-    assert_eq!(addr_select.1[2], allowed_id);
+        .filter(|(op, _)| *op == OP_SELECT)
+        .collect();
+    assert_eq!(
+        selects.len(),
+        2,
+        "expected address OpSelect and value OpSelect inside load block"
+    );
+    let addr_select = selects[0];
+    let val_select = selects[1];
+    let allowed_id = addr_select.1[2];
+    assert_ne!(
+        allowed_id, heap_valid_param,
+        "per-dword allowed predicate must not be the outer branch condition"
+    );
+    assert_eq!(addr_select.1[4], heap_param);
+    assert_eq!(val_select.1[2], allowed_id);
     let convert = load_insts
         .iter()
         .find(|(op, _)| *op == OP_CONVERT_U_TO_PTR)
@@ -390,6 +422,7 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
         .find(|(op, _)| *op == OP_LOAD)
         .expect("OpLoad inside load block");
     assert_eq!(load.1[2], convert.1[1]);
+    assert_eq!(val_select.1[3], load.1[1]);
     assert_eq!(load_insts.last().unwrap().0, OP_BRANCH);
     assert_eq!(load_insts.last().unwrap().1[0], *merge_lbl);
 
@@ -403,7 +436,7 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
     assert_eq!(out_insts.last().unwrap().0, OP_BRANCH);
     assert_eq!(out_insts.last().unwrap().1[0], *merge_lbl);
 
-    // Merge block: OpPhi(loaded from load, zero from out) -> OpReturnValue, no trailing OpSelect.
+    // Merge block: OpPhi(val_select from load, zero from out) -> OpReturnValue.
     assert!(
         !merge_insts
             .iter()
@@ -414,15 +447,15 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
         .iter()
         .find(|(op, _)| *op == OP_PHI)
         .expect("OpPhi in merge block");
-    assert_eq!(phi.1[2], load.1[1]);
+    assert_eq!(phi.1[2], val_select.1[1]);
     assert_eq!(phi.1[3], *load_lbl);
     assert_eq!(phi.1[5], *out_lbl);
     assert_eq!(merge_insts.last().unwrap().0, OP_RETURN_VALUE);
     assert_eq!(merge_insts.last().unwrap().1[0], phi.1[1]);
 
-    // 2. Interpreter check: zeroed push field [0, 0, 0, 0] and inconsistent
-    //    [0, 0, 256, 0] must return 0 across both forms and all widths without
-    //    ever dereferencing address 0.
+    // 2. Interpreter check: zeroed push field [0, 0, 0, 0], inconsistent
+    //    [0, 0, 256, 0], and sub-dword size [HEAP_BASE, 3, 0] must return 0
+    //    across both forms and all widths without ever dereferencing memory.
     for form in [Form::Ptr32, Form::LoHi] {
         for (op, dwords) in WIDTHS {
             let prog = build(&load_words(form, op, dwords, 0, true), false);
@@ -438,6 +471,10 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
             for (label, field) in [
                 ("zeroed [0, 0, 0, 0]", [0u32, 0, 0, 0]),
                 ("zero base with nonzero size [0, 0, 256, 0]", [0, 0, 256, 0]),
+                (
+                    "non-zero base with size 3 (< 4)",
+                    [HEAP_BASE as u32, (HEAP_BASE >> 32) as u32, 3, 0],
+                ),
             ] {
                 let mut env = root_interp::Env {
                     push: vec![
@@ -450,9 +487,9 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
                         OUT as u32,
                         (OUT >> 32) as u32,
                     ],
-                    // Poison address 0 in the interpreter map so an unguarded
-                    // load would return non-zero and record address 0 in env.loads.
-                    memory: HashMap::from([(0u64, 0xDEAD_BEEF)]),
+                    // Poison address 0 and HEAP_BASE so an unguarded load
+                    // would return non-zero and record a physical load.
+                    memory: HashMap::from([(0u64, 0xDEAD_BEEF), (HEAP_BASE, 0xCAFE_BABE)]),
                     ..Default::default()
                 };
                 root_interp::run(&m.words, &mut env);
@@ -470,8 +507,9 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
     }
 
     // 3. Wrap-around guard check: a high-half base 0xFFFF_FFFF_FFFF_FFF0 with
-    //    size 256 reads the 4 non-wrapping dwords and returns 0 (with no load)
-    //    for the 4 dwords that would wrap past u64::MAX into address 0..12.
+    //    size 256 reads the 4 non-wrapping dwords and returns 0 for the 4
+    //    dwords that would wrap past u64::MAX into 0..12, redirecting those
+    //    loads safely to `wrap_base` via the inner OpSelect.
     let wrap_base: u64 = 0xFFFF_FFFF_FFFF_FFF0;
     let wrap_prog = build(&load_words(Form::LoHi, 3, 8, 0, false), false);
     let wrap_mod = emit_compute_root(
@@ -508,7 +546,16 @@ fn smem_heap_load_dword_helper_guards_load_in_branch_and_handles_zero_base() {
     assert_eq!(wrap_got, [0xC000, 0xC001, 0xC002, 0xC003, 0, 0, 0, 0]);
     assert_eq!(
         wrap_env.loads,
-        vec![wrap_base, wrap_base + 4, wrap_base + 8, wrap_base + 12]
+        vec![
+            wrap_base,
+            wrap_base + 4,
+            wrap_base + 8,
+            wrap_base + 12,
+            wrap_base,
+            wrap_base,
+            wrap_base,
+            wrap_base,
+        ]
     );
 }
 

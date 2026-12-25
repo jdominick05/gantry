@@ -26,8 +26,10 @@
 //! base is non-zero and its four bytes end inside the size, and zero otherwise
 //! (also for every dword of a negative immediate). The cases include the byte
 //! offset `0xFFFF_FFE0` (index `0x07FF_FFFF`), about 4 GiB past the base, and
-//! zero bases, which no module may dereference: `OpConvertUToPtr` and `OpLoad`
-//! sit inside a conditional branch with an inner safe-address select.
+//! zero bases, which no module may dereference: a wave-uniform outer branch
+//! skips the load when `base == 0 || size < 4`, and the per-dword bounds/wrap
+//! guard inside stays branchless via a safe-address select back to the heap
+//! base.
 
 use anyhow::{anyhow, Result};
 use ash::vk;

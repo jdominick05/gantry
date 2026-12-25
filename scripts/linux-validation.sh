@@ -277,13 +277,15 @@ else
 fi
 run_demo execmem --validation
 run_demo smem --validation
-# (RFC 0013 G1) guarded s_load_dword* through a descriptor-heap root: reads at,
-# past and before a heap's size against a CPU model, one- and two-SGPR forms,
-# including a byte offset about 4 GiB past the base. The guard is a select, not
-# a branch, so the unmapped read is never dereferenced; AGENTS.md records that
-# lavapipe's masked load faults on a guarded out-of-space address under
-# GALLIUM_OVERRIDE_CPU_CAPS=avx or sse2 (RFC 0013 section 16), so the demo is
-# repeated under both, five runs each.
+# (RFC 0013 G1 / #191) guarded s_load_dword* through a descriptor-heap root:
+# reads at, past and before a heap's size against a CPU model, one- and
+# two-SGPR forms, including a byte offset about 4 GiB past the base and zeroed
+# fields ({base=0, size=0} and {base=0, size=256}). A wave-uniform outer branch
+# skips loads when base == 0 or size < 4, while the per-dword bounds/wrap guard
+# inside stays branchless via a safe-address select so lavapipe's masked-load
+# lowering (RFC 0004 / RFC 0017 / Mesa issue 16515) never dereferences an
+# unmapped out-of-range lane under GALLIUM_OVERRIDE_CPU_CAPS=avx or sse2
+# (RFC 0013 section 16); the demo is repeated under both, five runs each.
 run_demo smem --heap --validation
 for cpu_caps in avx sse2; do
     for run in 1 2 3 4 5; do

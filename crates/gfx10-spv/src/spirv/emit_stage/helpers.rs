@@ -209,7 +209,6 @@ impl StageEmit<'_> {
                 bool_type,
                 value_pointer,
                 zero,
-                u64_constants[&0],
                 u64_constants[&4],
             );
         }
