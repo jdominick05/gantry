@@ -77,8 +77,18 @@ fn write_memory(buffer: &Buffer, offset: u64, len: usize, bytes: Option<&[u8]>) 
     }
     // SAFETY: a shader-visible heap's buffer is upload memory, persistently
     // mapped and at least `count * stride` bytes long, and `offset + len` was
-    // checked against its size above. The caller holds the submission lock,
-    // which every heap write takes, so no other host thread writes the range.
+    // checked against its size above. Exclusive host access to `[offset,
+    // offset + len)` is guaranteed by the caller:
+    // - `create_heap_now` writes a brand-new buffer not yet published to
+    //   `heaps` or `Scrub`;
+    // - the pure-buffer fast path in `write_heap_now` holds `heaps_write()`
+    //   (excluding every other heap write/copy/destroy) and only enters when
+    //   every overwritten slot holds a buffer/empty record (`!has_non_buffer`),
+    //   so no slot in the range is indexed in `Scrub` and `Scrub::scrub`
+    //   cannot touch any byte in `[offset, offset + len)`;
+    // - every other path in `write_heap_now` and `copy_heap_now` holds
+    //   `submission`, `heaps_write()`, and `texture_set` (when present),
+    //   excluding both other heap writers and `Scrub::scrub`.
     // A submission reading the range while it runs is the caller's race, as
     // on D3D12, where a descriptor in use must not be rewritten.
     unsafe {
@@ -201,31 +211,35 @@ impl VkHost {
                 records.push(Some(buffer_record(view, kind)?));
             }
             let count = records.len() as u32;
+            if !entry.has_non_buffer(first, count) {
+                let entry = heaps.get_mut(heap)?;
+                let _ = entry.store(first, records);
+                return write_slots(entry, first, count);
+            }
+            // At least one replaced slot holds a T# or S#: drop `heaps` and
+            // re-enter in strict lock order (`submission -> heaps -> texture_set`)
+            // so `Scrub::scrub` cannot race `write_slots` and replaced sampler
+            // slots retire against a live `submission` snapshot.
+            drop(heaps);
+            let submission = self.submission();
+            let (last, completed) = (submission.timeline.value(), self.completed(&submission));
+            let mut heaps = self.heaps_write();
             let entry = heaps.get_mut(heap)?;
+            let mut set = self.texture_set.as_ref().map(write_set);
             let replaced = entry.store(first, records);
             let written = write_slots(entry, first, count);
-            let had_non_buffer = replaced.iter().any(|r| r.names != Names::Buffer);
-            if had_non_buffer {
+            if let Some(set) = set.as_deref_mut() {
                 let memory = heap_memory(entry);
-                drop(heaps);
-                let (last, completed) = {
-                    let submission = self.submission();
-                    (submission.timeline.value(), self.completed(&submission))
-                };
-                if let Some(set) = self.texture_set.as_ref().map(write_set).as_deref_mut() {
-                    for at in 0..count {
-                        set.note_record(heap, first + at, None, memory);
-                    }
-                    let uses = replaced.iter().filter_map(Record::sampler_slot);
-                    set.retire(device, uses.map(SetSlot::Record), last, completed);
+                for at in 0..count {
+                    set.note_record(heap, first + at, None, memory);
                 }
+                let uses = replaced.iter().filter_map(Record::sampler_slot);
+                set.retire(device, uses.map(SetSlot::Record), last, completed);
             }
             return written;
         }
-        let (last, completed) = {
-            let submission = self.submission();
-            (submission.timeline.value(), self.completed(&submission))
-        };
+        let submission = self.submission();
+        let (last, completed) = (submission.timeline.value(), self.completed(&submission));
         let mut heaps = self.heaps_write();
         let mut textures = self.textures_write();
         let entry = heaps.get(heap)?;

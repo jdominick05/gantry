@@ -27,7 +27,9 @@ use super::textures::{
     block_staging_plan, check_buffer_texture_copy, check_clear_color_texture, check_texture_copy,
     check_texture_resolve,
 };
-use super::{begin_recording, lock_list, lock_list_live, record_visible, VkHost, VkListEntry};
+use super::{
+    begin_recording, lock_list, lock_list_live, record_visible, OwnedSemaphore, VkHost, VkListEntry,
+};
 use crate::barriers::Barriers;
 use crate::command::record_buffer_copy;
 use crate::resources::MemoryKind;
@@ -390,7 +392,8 @@ impl VkHost {
     pub(super) fn create_fence_now(&self, initial_value: u64) -> GpuResult<FenceId> {
         let semaphore =
             timeline_semaphore(&self.context.device, initial_value).map_err(vk_error)?;
-        Ok(self.fences_write().create_fence(semaphore, initial_value))
+        let owned = Arc::new(OwnedSemaphore::new(self.context.device.clone(), semaphore));
+        Ok(self.fences_write().create_fence(owned, initial_value))
     }
 
     pub(super) fn destroy_fence_now(&self, fence: FenceId) {
@@ -407,11 +410,16 @@ impl VkHost {
     }
 
     pub(super) fn fence_value_now(&self, fence: FenceId) -> GpuResult<u64> {
-        // Only the semaphore handle is copied out of the registry; the query
-        // runs without it, as `timeline_semaphore`'s lock-free query does.
+        // Clone the device-owning `Arc` under the registry read lock and drop
+        // the lock before querying Vulkan so a concurrent `destroy_fence`
+        // cannot destroy the semaphore while this call is in flight.
         let semaphore = self.fences_read().fence(fence)?;
-        unsafe { self.context.device.get_semaphore_counter_value(semaphore) }
-            .map_err(|e| self.map_vk_error("fence_value", e))
+        unsafe {
+            self.context
+                .device
+                .get_semaphore_counter_value(semaphore.raw())
+        }
+        .map_err(|e| self.map_vk_error("fence_value", e))
     }
 
     pub(super) fn submit_now(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
@@ -459,7 +467,9 @@ impl VkHost {
         }
         let (wait, signal) = self.fences_read().plan_fences(
             desc,
-            |semaphore| unsafe { device.get_semaphore_counter_value(semaphore) }.map_err(vk_error),
+            |semaphore| {
+                unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(vk_error)
+            },
             self.max_fence_step,
         )?;
         drop(tables);
@@ -475,14 +485,14 @@ impl VkHost {
         };
         let waits: Vec<_> = wait
             .iter()
-            .map(|&(semaphore, value)| semaphore_info(semaphore, value))
+            .map(|(semaphore, value)| semaphore_info(semaphore.raw(), *value))
             .collect();
         // The host timeline's value is committed only after the submit
         // succeeds; otherwise a later wait for it would never return.
         let value = submission.timeline.next();
         let mut signals: Vec<_> = signal
             .iter()
-            .map(|&(semaphore, value)| semaphore_info(semaphore, value))
+            .map(|(semaphore, value)| semaphore_info(semaphore.raw(), *value))
             .collect();
         signals.push(semaphore_info(submission.timeline.semaphore(), value));
         let lists: Vec<_> = plan_lists
@@ -517,10 +527,11 @@ impl VkHost {
         value: u64,
         timeout_ns: Option<u64>,
     ) -> GpuResult<()> {
-        // The registry lock is released before the wait, so another thread
-        // can submit the signal this one waits for.
+        // Release the registry lock before waiting so another thread can
+        // submit the signal, while keeping the `Arc` alive so a concurrent
+        // `destroy_fence` cannot destroy the semaphore until the wait returns.
         let semaphore = self.fences_read().fence(fence)?;
-        let semaphores = [semaphore];
+        let semaphores = [semaphore.raw()];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
