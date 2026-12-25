@@ -320,3 +320,213 @@ pub(crate) fn check_resolve<Q>(
         record: range.count > 0,
     })
 }
+
+impl super::VkHost {
+    pub(super) fn create_query_heap_now(&self, desc: &QueryHeapDesc) -> GpuResult<QueryHeapId> {
+        check_heap_desc(desc, self.features.queries, self.features.timestamps)?;
+        let query_type = match desc.kind {
+            QueryKind::Occlusion => ash::vk::QueryType::OCCLUSION,
+            QueryKind::Timestamp => ash::vk::QueryType::TIMESTAMP,
+            _ => return Err(GpuError::Unsupported("query kind")),
+        };
+        let info = ash::vk::QueryPoolCreateInfo::default()
+            .query_type(query_type)
+            .query_count(desc.count);
+        let pool = unsafe { self.context.device.create_query_pool(&info, None) }
+            .map_err(super::vk_error)?;
+        Ok(self.queries_write().insert(*desc, pool))
+    }
+
+    pub(super) fn destroy_query_heap_now(&self, heap: QueryHeapId) {
+        let submission = self.submission();
+        let completed = self.completed(&submission);
+        let last = submission.timeline.value();
+        let released = {
+            let mut queries = self.queries_write();
+            let out = queries.destroy(heap, last, completed);
+            self.bump_destroy_epoch();
+            out
+        };
+        self.release_due(submission, completed);
+        if let Some(pool) = released {
+            unsafe { self.context.device.destroy_query_pool(pool, None) };
+        }
+    }
+
+    pub(super) fn reset_queries_now(
+        &self,
+        list: gantry_host_api::CommandListId,
+        range: QueryRange,
+    ) -> GpuResult<()> {
+        let entry_arc = self.list_entry(list)?;
+        let mut entry = super::lock_list_live(&entry_arc)?;
+        let vk_list = self.recording_live(&entry.list)?;
+        if entry.list.kind == gantry_host_api::command::CommandListKind::Copy {
+            return Err(super::commands::WRONG_KIND);
+        }
+        let queries = self.queries_read();
+        let state = &entry.list.draw;
+        let plan = check_reset(
+            &queries,
+            self.features.queries,
+            self.features.timestamps,
+            state.pass.is_some(),
+            state.active_query,
+            range,
+        )?;
+        if !plan.record {
+            return Ok(());
+        }
+        let pool = queries.get(plan.heap)?.payload;
+        unsafe {
+            self.context
+                .device
+                .cmd_reset_query_pool(vk_list.cmd, pool, plan.first, plan.count);
+        }
+        entry
+            .list
+            .uses(&[super::commands::Used::QueryHeap(plan.heap)]);
+        Ok(())
+    }
+
+    pub(super) fn begin_query_now(
+        &self,
+        list: gantry_host_api::CommandListId,
+        heap: QueryHeapId,
+        index: u32,
+    ) -> GpuResult<()> {
+        let entry_arc = self.list_entry(list)?;
+        let mut entry = super::lock_list_live(&entry_arc)?;
+        let vk_list = self.recording_live(&entry.list)?;
+        if entry.list.kind != gantry_host_api::command::CommandListKind::Graphics {
+            return Err(super::commands::WRONG_KIND);
+        }
+        let queries = self.queries_read();
+        let active = check_begin_query(
+            &queries,
+            self.features.queries,
+            entry.list.draw.active_query,
+            entry.list.draw.pass.is_some(),
+            heap,
+            index,
+        )?;
+        let pool = queries.get(heap)?.payload;
+        unsafe {
+            self.context.device.cmd_begin_query(
+                vk_list.cmd,
+                pool,
+                index,
+                ash::vk::QueryControlFlags::PRECISE,
+            );
+        }
+        entry.list.draw.active_query = Some(active);
+        entry.list.uses(&[super::commands::Used::QueryHeap(heap)]);
+        Ok(())
+    }
+
+    pub(super) fn end_query_now(
+        &self,
+        list: gantry_host_api::CommandListId,
+        heap: QueryHeapId,
+        index: u32,
+    ) -> GpuResult<()> {
+        let entry_arc = self.list_entry(list)?;
+        let mut entry = super::lock_list_live(&entry_arc)?;
+        let vk_list = self.recording_live(&entry.list)?;
+        if entry.list.kind != gantry_host_api::command::CommandListKind::Graphics {
+            return Err(super::commands::WRONG_KIND);
+        }
+        let queries = self.queries_read();
+        check_end_query(
+            &queries,
+            self.features.queries,
+            entry.list.draw.active_query,
+            entry.list.draw.pass.is_some(),
+            heap,
+            index,
+        )?;
+        let pool = queries.get(heap)?.payload;
+        unsafe {
+            self.context.device.cmd_end_query(vk_list.cmd, pool, index);
+        }
+        entry.list.draw.active_query = None;
+        entry.list.uses(&[super::commands::Used::QueryHeap(heap)]);
+        Ok(())
+    }
+
+    pub(super) fn resolve_queries_now(
+        &self,
+        list: gantry_host_api::CommandListId,
+        range: QueryRange,
+        destination: gantry_host_api::resource::GpuAddress,
+    ) -> GpuResult<()> {
+        let entry_arc = self.list_entry(list)?;
+        let mut entry = super::lock_list_live(&entry_arc)?;
+        let vk_list = self.recording_live(&entry.list)?;
+        if entry.list.kind == gantry_host_api::command::CommandListKind::Copy {
+            return Err(super::commands::WRONG_KIND);
+        }
+        let queries = self.queries_read();
+        let buffers = self.buffers_read();
+        let state = &entry.list.draw;
+        let plan = check_resolve(
+            &queries,
+            self.features.queries,
+            self.features.timestamps,
+            state.pass.is_some(),
+            state.active_query,
+            range,
+            destination,
+            |addr| buffers.resolve_address(addr),
+        )?;
+        if !plan.record {
+            return Ok(());
+        }
+        let pool = queries.get(plan.heap)?.payload;
+        let dst_buffer = buffers.payload(plan.dst_buffer)?.buffer;
+        unsafe {
+            self.context.device.cmd_copy_query_pool_results(
+                vk_list.cmd,
+                pool,
+                plan.first,
+                plan.count,
+                dst_buffer,
+                plan.dst_offset,
+                QueryRange::RESULT_BYTES,
+                ash::vk::QueryResultFlags::TYPE_64 | ash::vk::QueryResultFlags::WAIT,
+            );
+        }
+        entry.list.uses(&[
+            super::commands::Used::QueryHeap(plan.heap),
+            super::commands::Used::Buffer(plan.dst_buffer),
+        ]);
+        Ok(())
+    }
+
+    pub(super) fn write_timestamp_now(
+        &self,
+        list: gantry_host_api::CommandListId,
+        heap: QueryHeapId,
+        index: u32,
+    ) -> GpuResult<()> {
+        let entry_arc = self.list_entry(list)?;
+        let mut entry = super::lock_list_live(&entry_arc)?;
+        let vk_list = self.recording_live(&entry.list)?;
+        if entry.list.kind == gantry_host_api::command::CommandListKind::Copy {
+            return Err(super::commands::WRONG_KIND);
+        }
+        let queries = self.queries_read();
+        check_write_timestamp(&queries, self.features.timestamps, heap, index)?;
+        let pool = queries.get(heap)?.payload;
+        unsafe {
+            self.context.device.cmd_write_timestamp2(
+                vk_list.cmd,
+                ash::vk::PipelineStageFlags2::ALL_COMMANDS,
+                pool,
+                index,
+            );
+        }
+        entry.list.uses(&[super::commands::Used::QueryHeap(heap)]);
+        Ok(())
+    }
+}
