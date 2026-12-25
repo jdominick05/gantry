@@ -1150,9 +1150,6 @@ impl HostGpu for MockHost {
         if !crate::device::is_supported_sample_count(desc.sample_count) {
             return Err(GpuError::InvalidArgument("unsupported sample count"));
         }
-        if desc.render_targets.is_empty() && desc.depth_format.is_none() {
-            return Err(GpuError::InvalidArgument("pipeline has no attachments"));
-        }
         if let Some(format) = desc.depth_format
             && !format.is_depth()
         {
@@ -1511,7 +1508,7 @@ impl HostGpu for MockHost {
         if get(&mut state.lists, list)?.in_pass {
             return Err(GpuError::InvalidArgument("render pass already active"));
         }
-        if desc.is_empty() {
+        if desc.is_empty() && desc.area.is_none() {
             return Err(GpuError::InvalidArgument("render pass has no attachments"));
         }
         let mut samples = None;
@@ -1618,7 +1615,7 @@ impl HostGpu for MockHost {
         }
         let slot = get(&mut state.lists, list)?;
         slot.in_pass = true;
-        slot.pass_samples = samples;
+        slot.pass_samples = Some(samples.unwrap_or(1));
         slot.pass_colors = pass_colors;
         slot.pass_depth = pass_depth;
         slot.pass_depth_read_only = pass_depth_read_only;

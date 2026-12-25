@@ -260,20 +260,29 @@ pub fn check(host: &VkHost) -> Result<String> {
         },
     )?;
 
-    // The pipeline needs an attachment: the check-only description has none,
-    // so a host that can build one refuses it by that row, and a host below
-    // the floor by row 1.
-    let created = HostGpu::create_mesh_pipeline_ex(host, &base);
-    ensure!(
-        matches!(
-            (&created, usable),
-            (
-                Err(GpuError::InvalidArgument("pipeline has no attachments")),
-                true
-            ) | (Err(GpuError::Unsupported("mesh shaders")), false)
-        ),
-        "create_mesh_pipeline_ex without an attachment: {created:?}"
-    );
+    // Attachment-less mesh pipelines are permitted on hosts meeting the mesh
+    // floor, while a host below the floor refuses by row 1.
+    let params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 1,
+    }];
+    let sig = HostGpu::create_root_signature(host, &RootSignatureDesc::new(&params))?;
+    let words = module(64);
+    let fragment = spirv::passthrough_colour(&[(0, 1)]);
+    let attachmentless = MeshPipelineDescEx::new(pipeline_desc(sig, &words, &fragment, &[], None));
+    let created = HostGpu::create_mesh_pipeline_ex(host, &attachmentless);
+    match (&created, usable) {
+        (Ok(pipeline), true) => {
+            HostGpu::destroy_graphics_pipeline(host, *pipeline);
+        }
+        (Err(GpuError::Unsupported("mesh shaders")), false) => {}
+        _ => {
+            HostGpu::destroy_root_signature(host, sig);
+            anyhow::bail!("create_mesh_pipeline_ex without an attachment: {created:?}");
+        }
+    }
+    HostGpu::destroy_root_signature(host, sig);
     Ok(format!(
         "mesh {} floor {} | check_mesh_pipeline refusals by name (task, module, counts, size, pin {}) | flag {}",
         fresh.summary(),

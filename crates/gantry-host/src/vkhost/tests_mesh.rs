@@ -1182,6 +1182,7 @@ fn graphics_caps() -> GraphicsCaps {
         color_samples: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
         depth_samples: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
         stencil_samples: vk::SampleCountFlags::TYPE_1,
+        no_attachments_samples: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
         depth_clamp: true,
         fill_mode_non_solid: true,
         independent_blend: true,
@@ -1410,17 +1411,18 @@ fn the_pass_shape_rows_are_the_graphics_pipelines_in_its_order() {
         check_pass_shape(3, &target, None),
         Err(GpuError::InvalidArgument("unsupported sample count"))
     );
-    assert_eq!(
-        check_pass_shape(1, &[], None),
-        Err(GpuError::InvalidArgument("pipeline has no attachments"))
-    );
+    assert_eq!(check_pass_shape(1, &[], None), Ok(()));
     assert_eq!(
         check_pass_shape(1, &target, Some(Format::R8G8B8A8Unorm)),
         Err(GpuError::InvalidArgument("depth format is not depth"))
     );
-    // The sample count is the first row, the attachments the second.
+    // The sample count is the first row, before depth format validation.
     assert_eq!(
         check_pass_shape(3, &[], None),
+        Err(GpuError::InvalidArgument("unsupported sample count"))
+    );
+    assert_eq!(
+        check_pass_shape(3, &[], Some(Format::R8G8B8A8Unorm)),
         Err(GpuError::InvalidArgument("unsupported sample count"))
     );
 }
@@ -1537,5 +1539,50 @@ fn mesh_block_clip_and_cull_enforce_position_output_caps() {
         Err(GpuError::Unsupported(
             "combined clip and cull distance limit"
         ))
+    );
+}
+
+#[test]
+fn attachmentless_graphics_state_checks_no_attachments_sample_counts() {
+    use gantry_host_api::pipeline::GraphicsPipelineDesc;
+    let words = [0x0723_0203u32, 0x0001_0000];
+    let base = GraphicsPipelineDesc {
+        root_signature: RootSignatureId::new(0, 0),
+        vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&words), "main"),
+        fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&words), "main"),
+        vertices: &[],
+        topology: PrimitiveTopology::TriangleList,
+        render_targets: &[],
+        depth_format: None,
+        depth: DepthState::disabled(),
+        raster: RasterState::default(),
+        sample_count: 1,
+    };
+    let state = graphics_state(&base, &graphics_caps(), every_format_renders).unwrap();
+    assert!(state.targets.is_empty());
+    assert_eq!(state.depth_format, vk::Format::UNDEFINED);
+    assert_eq!(state.stencil_format, vk::Format::UNDEFINED);
+    assert_eq!(state.samples, vk::SampleCountFlags::TYPE_1);
+
+    let four = GraphicsPipelineDesc {
+        sample_count: 4,
+        ..base
+    };
+    assert!(graphics_state(&four, &graphics_caps(), every_format_renders).is_ok());
+    let single_only = GraphicsCaps {
+        no_attachments_samples: vk::SampleCountFlags::TYPE_1,
+        ..graphics_caps()
+    };
+    assert_eq!(
+        graphics_state(&four, &single_only, every_format_renders),
+        Err(GpuError::Unsupported("sample count"))
+    );
+    let eight = GraphicsPipelineDesc {
+        sample_count: 8,
+        ..base
+    };
+    assert_eq!(
+        graphics_state(&eight, &graphics_caps(), every_format_renders),
+        Err(GpuError::Unsupported("sample count"))
     );
 }

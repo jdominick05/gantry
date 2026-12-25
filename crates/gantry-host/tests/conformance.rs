@@ -4711,3 +4711,481 @@ fn a_signal_only_submission_signals_after_earlier_work() {
     drop(vk);
     assert_validation_clean(before);
 }
+
+/// Fullscreen triangle vertex shader matching `[RootParameter::Uav, RootParameter::Constants(1)]`.
+fn build_fullscreen_vs() -> Vec<u32> {
+    let mut w = Words {
+        words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
+        next: 1,
+    };
+    let (main, vidx, pos, push_var, push_blk) = (w.id(), w.id(), w.id(), w.id(), w.id());
+    w.op(17, &[1]); // Shader
+    w.op(14, &[0, 1]); // Logical GLSL450
+    let mut ep = vec![0, main];
+    ep.extend(str_to_spirv(ENTRY_POINT));
+    ep.extend_from_slice(&[vidx, pos, push_var]);
+    w.op(15, &ep);
+    w.op(71, &[vidx, 11, 42]); // BuiltIn VertexIndex
+    w.op(71, &[pos, 11, 0]); // BuiltIn Position
+    w.op(71, &[push_blk, 2]);
+    w.op(72, &[push_blk, 0, 35, 0]);
+    w.op(72, &[push_blk, 1, 35, 16]);
+    let void = w.id();
+    let fn_ty = w.id();
+    let bool_ty = w.id();
+    let uint = w.id();
+    let uvec4 = w.id();
+    let float = w.id();
+    let vec4 = w.id();
+    let ptr_in_u = w.id();
+    let ptr_out_v4 = w.id();
+    let ptr_push_blk = w.id();
+    w.op(19, &[void]);
+    w.op(33, &[fn_ty, void]);
+    w.op(20, &[bool_ty]);
+    w.op(21, &[uint, 32, 0]);
+    w.op(23, &[uvec4, uint, 4]);
+    w.op(22, &[float, 32]);
+    w.op(23, &[vec4, float, 4]);
+    w.op(30, &[push_blk, uvec4, uint]);
+    w.op(32, &[ptr_in_u, 1, uint]);
+    w.op(32, &[ptr_out_v4, 3, vec4]);
+    w.op(32, &[ptr_push_blk, 9, push_blk]);
+    let (c1, c2, fm1, f0, f1, f3) = (w.id(), w.id(), w.id(), w.id(), w.id(), w.id());
+    w.op(43, &[uint, c1, 1]);
+    w.op(43, &[uint, c2, 2]);
+    w.op(43, &[float, fm1, (-1.0f32).to_bits()]);
+    w.op(43, &[float, f0, 0.0f32.to_bits()]);
+    w.op(43, &[float, f1, 1.0f32.to_bits()]);
+    w.op(43, &[float, f3, 3.0f32.to_bits()]);
+    w.op(59, &[ptr_in_u, vidx, 1]);
+    w.op(59, &[ptr_out_v4, pos, 3]);
+    w.op(59, &[ptr_push_blk, push_var, 9]);
+    let label = w.id();
+    w.op(54, &[void, main, 0, fn_ty]);
+    w.op(248, &[label]);
+    let idx = w.value(61, uint, &[vidx]);
+    let is1 = w.value(170, bool_ty, &[idx, c1]);
+    let is2 = w.value(170, bool_ty, &[idx, c2]);
+    let x = w.value(169, float, &[is1, f3, fm1]);
+    let y = w.value(169, float, &[is2, f3, fm1]);
+    let out_v = w.value(80, vec4, &[x, y, f0, f1]);
+    w.op(62, &[pos, out_v]);
+    w.op(253, &[]);
+    w.op(56, &[]);
+    w.words[3] = w.next;
+    w.words
+}
+
+/// Fragment shader with zero attachment outputs that writes push constant `tag`
+/// to the 64-bit buffer device address in `out_desc.xy` (`RootParameter::Uav`).
+fn build_uav_write_fs() -> Vec<u32> {
+    let mut w = Words {
+        words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
+        next: 1,
+    };
+    let (main, push_var, push_blk, elem_blk) = (w.id(), w.id(), w.id(), w.id());
+    w.op(17, &[1]); // Shader
+    w.op(17, &[5347]); // PhysicalStorageBufferAddresses
+    w.op(14, &[5348, 1]); // PhysicalStorageBuffer64 GLSL450
+    let mut ep = vec![4, main]; // Fragment
+    ep.extend(str_to_spirv(ENTRY_POINT));
+    ep.push(push_var);
+    w.op(15, &ep);
+    w.op(16, &[main, 7]); // OriginUpperLeft
+    w.op(71, &[push_blk, 2]);
+    w.op(72, &[push_blk, 0, 35, 0]); // uvec4 out_desc
+    w.op(72, &[push_blk, 1, 35, 16]); // u32 tag
+    w.op(71, &[elem_blk, 2]);
+    w.op(72, &[elem_blk, 0, 35, 0]);
+    let void = w.id();
+    let fn_ty = w.id();
+    let uint = w.id();
+    let uvec2 = w.id();
+    let uvec4 = w.id();
+    let ptr_push_blk = w.id();
+    let ptr_push_uv4 = w.id();
+    let ptr_push_u32 = w.id();
+    let ptr_psb_elem = w.id();
+    let ptr_psb_u32 = w.id();
+    w.op(19, &[void]);
+    w.op(33, &[fn_ty, void]);
+    w.op(21, &[uint, 32, 0]);
+    w.op(23, &[uvec2, uint, 2]);
+    w.op(23, &[uvec4, uint, 4]);
+    w.op(30, &[push_blk, uvec4, uint]);
+    w.op(30, &[elem_blk, uint]);
+    w.op(32, &[ptr_push_blk, 9, push_blk]);
+    w.op(32, &[ptr_push_uv4, 9, uvec4]);
+    w.op(32, &[ptr_push_u32, 9, uint]);
+    w.op(32, &[ptr_psb_elem, 5349, elem_blk]);
+    w.op(32, &[ptr_psb_u32, 5349, uint]);
+    let (c0, c1) = (w.id(), w.id());
+    w.op(43, &[uint, c0, 0]);
+    w.op(43, &[uint, c1, 1]);
+    w.op(59, &[ptr_push_blk, push_var, 9]);
+    let label = w.id();
+    w.op(54, &[void, main, 0, fn_ty]);
+    w.op(248, &[label]);
+    let pa = w.value(65, ptr_push_uv4, &[push_var, c0]);
+    let desc = w.value(61, uvec4, &[pa]);
+    let pt = w.value(65, ptr_push_u32, &[push_var, c1]);
+    let tag = w.value(61, uint, &[pt]);
+    let lo = w.value(81, uint, &[desc, 0]);
+    let hi = w.value(81, uint, &[desc, 1]);
+    let addr_uv2 = w.value(80, uvec2, &[lo, hi]);
+    let p_elem = w.value(124, ptr_psb_elem, &[addr_uv2]);
+    let p_u32 = w.value(65, ptr_psb_u32, &[p_elem, c0]);
+    w.op(62, &[p_u32, tag, 2, 4]);
+    w.op(253, &[]);
+    w.op(56, &[]);
+    w.words[3] = w.next;
+    w.words
+}
+
+/// Fullscreen triangle `MeshEXT` shader (`LocalSize 1 1 1`, 3 vertices, 1 triangle)
+/// matching `[RootParameter::Uav, RootParameter::Constants(1)]`.
+fn build_fullscreen_mesh() -> Vec<u32> {
+    let mut w = Words {
+        words: vec![0x0723_0203, 0x0001_0600, 0, 0, 0],
+        next: 1,
+    };
+    let (main, verts, indices, block, push_var, push_blk) =
+        (w.id(), w.id(), w.id(), w.id(), w.id(), w.id());
+    w.op(17, &[1]); // Shader
+    w.op(17, &[5283]); // MeshShadingEXT
+    w.op(10, &str_to_spirv("SPV_EXT_mesh_shader"));
+    w.op(14, &[0, 1]); // Logical GLSL450
+    let mut ep = vec![5365, main]; // MeshEXT
+    ep.extend(str_to_spirv(ENTRY_POINT));
+    ep.extend_from_slice(&[verts, indices, push_var]);
+    w.op(15, &ep);
+    w.op(16, &[main, 17, 1, 1, 1]); // LocalSize 1 1 1
+    w.op(16, &[main, 26, 3]); // OutputVertices 3
+    w.op(16, &[main, 5270, 1]); // OutputPrimitivesEXT 1
+    w.op(16, &[main, 5298]); // OutputTrianglesEXT
+    w.op(71, &[block, 2]); // Block
+    w.op(72, &[block, 0, 11, 0]); // BuiltIn Position
+    w.op(71, &[indices, 11, 5296]); // BuiltIn PrimitiveTriangleIndicesEXT
+    w.op(71, &[push_blk, 2]);
+    w.op(72, &[push_blk, 0, 35, 0]);
+    w.op(72, &[push_blk, 1, 35, 16]);
+    let void = w.id();
+    let fn_ty = w.id();
+    let uint = w.id();
+    let uvec3 = w.id();
+    let uvec4 = w.id();
+    let float = w.id();
+    let vec4 = w.id();
+    let block_arr = w.id();
+    let idx_arr = w.id();
+    let ptr_out_verts = w.id();
+    let ptr_out_indices = w.id();
+    let ptr_out_vec4 = w.id();
+    let ptr_out_uvec3 = w.id();
+    let ptr_push_blk = w.id();
+    w.op(19, &[void]);
+    w.op(33, &[fn_ty, void]);
+    w.op(21, &[uint, 32, 0]);
+    w.op(22, &[float, 32]);
+    w.op(23, &[uvec3, uint, 3]);
+    w.op(23, &[uvec4, uint, 4]);
+    w.op(23, &[vec4, float, 4]);
+    let (c0, c1, c2, c3) = (w.id(), w.id(), w.id(), w.id());
+    w.op(43, &[uint, c0, 0]);
+    w.op(43, &[uint, c1, 1]);
+    w.op(43, &[uint, c2, 2]);
+    w.op(43, &[uint, c3, 3]);
+    let (fm1, f0, f1, f3) = (w.id(), w.id(), w.id(), w.id());
+    w.op(43, &[float, fm1, (-1.0f32).to_bits()]);
+    w.op(43, &[float, f0, 0.0f32.to_bits()]);
+    w.op(43, &[float, f1, 1.0f32.to_bits()]);
+    w.op(43, &[float, f3, 3.0f32.to_bits()]);
+    let (v0, v1, v2, tri0) = (w.id(), w.id(), w.id(), w.id());
+    w.op(44, &[vec4, v0, fm1, fm1, f0, f1]);
+    w.op(44, &[vec4, v1, f3, fm1, f0, f1]);
+    w.op(44, &[vec4, v2, fm1, f3, f0, f1]);
+    w.op(44, &[uvec3, tri0, c0, c1, c2]);
+    w.op(30, &[block, vec4]);
+    w.op(30, &[push_blk, uvec4, uint]);
+    w.op(28, &[block_arr, block, c3]);
+    w.op(28, &[idx_arr, uvec3, c1]);
+    w.op(32, &[ptr_out_verts, 3, block_arr]);
+    w.op(32, &[ptr_out_indices, 3, idx_arr]);
+    w.op(32, &[ptr_out_vec4, 3, vec4]);
+    w.op(32, &[ptr_out_uvec3, 3, uvec3]);
+    w.op(32, &[ptr_push_blk, 9, push_blk]);
+    w.op(59, &[ptr_out_verts, verts, 3]);
+    w.op(59, &[ptr_out_indices, indices, 3]);
+    w.op(59, &[ptr_push_blk, push_var, 9]);
+    let label = w.id();
+    w.op(54, &[void, main, 0, fn_ty]);
+    w.op(248, &[label]);
+    w.op(5295, &[c3, c1]); // OpSetMeshOutputsEXT(3, 1)
+    let p0 = w.value(65, ptr_out_vec4, &[verts, c0, c0]);
+    w.op(62, &[p0, v0]);
+    let p1 = w.value(65, ptr_out_vec4, &[verts, c1, c0]);
+    w.op(62, &[p1, v1]);
+    let p2 = w.value(65, ptr_out_vec4, &[verts, c2, c0]);
+    w.op(62, &[p2, v2]);
+    let pi = w.value(65, ptr_out_uvec3, &[indices, c0]);
+    w.op(62, &[pi, tri0]);
+    w.op(253, &[]);
+    w.op(56, &[]);
+    w.words[3] = w.next;
+    w.words
+}
+
+#[test]
+fn attachmentless_graphics_and_mesh_pipelines_on_vkhost_and_mock() {
+    use gantry_host_api::command::{
+        Barrier, BufferCopy, BufferRange, CommandListKind, DispatchArgs, DrawArgs, Rect,
+        RenderPassDesc, RootConstants, RootDescriptor, ScissorRect, SubmitDesc, Viewport,
+    };
+    use gantry_host_api::pipeline::{
+        DepthState, GraphicsPipelineDesc, MeshPipelineDesc, PrimitiveTopology, RasterState,
+        ShaderCode, ShaderDesc,
+    };
+    use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
+    use gantry_host_api::GpuError;
+
+    let Some(device) = device() else {
+        return;
+    };
+    let _device = lock();
+    let before = validation_errors();
+
+    // 1. Run the portable contract case on both MockHost and VkHost.
+    for make in [(|| Box::new(MockHost::new()) as Box<dyn HostGpu>) as fn() -> Box<dyn HostGpu>] {
+        conformance_case_with_fixtures(
+            make,
+            &Fixtures::new(&RootFields),
+            "attachmentless_pipelines_and_passes_require_an_explicit_area",
+        );
+    }
+    conformance_case_with_fixtures(
+        || Box::new(vkhost(device)) as Box<dyn HostGpu>,
+        &Fixtures::new(&RootFields),
+        "attachmentless_pipelines_and_passes_require_an_explicit_area",
+    );
+
+    // 2. End-to-end UAV write + readback inside an attachment-less render pass
+    //    for both a graphics pipeline and (when supported) a mesh pipeline.
+    let vk = vkhost(device);
+    let params = [
+        RootParameter::Uav {
+            shader_register: 0,
+            register_space: 0,
+        },
+        RootParameter::Constants {
+            shader_register: 0,
+            register_space: 0,
+            dword_count: 1,
+        },
+    ];
+    let sig = vk
+        .create_root_signature(&RootSignatureDesc::new(&params))
+        .unwrap();
+    let vs_words = build_fullscreen_vs();
+    let fs_words = build_uav_write_fs();
+    let gfx_desc = GraphicsPipelineDesc {
+        root_signature: sig,
+        vertex: ShaderDesc::new(
+            ShaderStage::Vertex,
+            ShaderCode::Spirv(&vs_words),
+            ENTRY_POINT,
+        ),
+        fragment: ShaderDesc::new(
+            ShaderStage::Fragment,
+            ShaderCode::Spirv(&fs_words),
+            ENTRY_POINT,
+        ),
+        vertices: &[],
+        topology: PrimitiveTopology::TriangleList,
+        render_targets: &[],
+        depth_format: None,
+        depth: DepthState::disabled(),
+        raster: RasterState::default(),
+        sample_count: 1,
+    };
+    let gfx_pipe = vk.create_graphics_pipeline(&gfx_desc).unwrap();
+
+    // 4-sample attachment-less pipeline: either accepted (and refused at draw
+    // time against the 1-sample pass) or refused cleanly as unsupported sample
+    // count, with zero validation errors either way.
+    let gfx_pipe_4 = match vk.create_graphics_pipeline(&GraphicsPipelineDesc {
+        sample_count: 4,
+        ..gfx_desc
+    }) {
+        Ok(pipe) => Some(pipe),
+        Err(GpuError::Unsupported("sample count")) => None,
+        Err(other) => panic!("unexpected 4-sample attachmentless pipeline error: {other:?}"),
+    };
+
+    let mesh_words = build_fullscreen_mesh();
+    let mesh_pipe = if vk.features().mesh_shaders {
+        Some(
+            vk.create_mesh_pipeline(&MeshPipelineDesc {
+                root_signature: sig,
+                task: None,
+                mesh: ShaderDesc::new(
+                    ShaderStage::Mesh,
+                    ShaderCode::Spirv(&mesh_words),
+                    ENTRY_POINT,
+                ),
+                fragment: ShaderDesc::new(
+                    ShaderStage::Fragment,
+                    ShaderCode::Spirv(&fs_words),
+                    ENTRY_POINT,
+                ),
+                render_targets: &[],
+                depth_format: None,
+                depth: DepthState::disabled(),
+                raster: RasterState::default(),
+                sample_count: 1,
+            })
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+
+    let out_buf = vk
+        .create_buffer(&BufferDesc::new(
+            16,
+            BufferUsage {
+                unordered_access: true,
+                copy_source: true,
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        ))
+        .unwrap();
+    let readback = vk
+        .create_buffer(&BufferDesc::new(16, BufferUsage::STAGING).in_memory(MemoryClass::Readback))
+        .unwrap();
+    let out_addr = vk.buffer_address(out_buf).unwrap();
+    let list = vk.create_command_list(CommandListKind::Graphics).unwrap();
+    let fence = vk.create_fence(0).unwrap();
+
+    let run_pass = |fence_val: u64,
+                    tag: u32,
+                    pipe: gantry_host_api::GraphicsPipelineId,
+                    is_mesh: bool|
+     -> u32 {
+        vk.begin_command_list(list).unwrap();
+        vk.barriers(
+            list,
+            &[Barrier::buffer(
+                out_buf,
+                if fence_val == 1 {
+                    ResourceState::Common
+                } else {
+                    ResourceState::CopySource
+                },
+                ResourceState::UnorderedAccess,
+            )],
+        )
+        .unwrap();
+        vk.begin_render_pass(
+            list,
+            &RenderPassDesc::color(&[]).in_area(Rect::new(0, 0, 64, 64)),
+        )
+        .unwrap();
+        vk.set_viewports(list, &[Viewport::new(0.0, 0.0, 64.0, 64.0)])
+            .unwrap();
+        vk.set_scissors(list, &[ScissorRect::new(0, 0, 64, 64)])
+            .unwrap();
+        if fence_val == 1 {
+            if let Some(pipe4) = gfx_pipe_4 {
+                vk.bind_graphics_pipeline(list, pipe4).unwrap();
+                assert_eq!(
+                    vk.draw(list, DrawArgs::new(3)),
+                    Err(GpuError::InvalidArgument(
+                        "draw sample count does not match the pass"
+                    ))
+                );
+            }
+        }
+        vk.bind_graphics_pipeline(list, pipe).unwrap();
+        vk.set_root_descriptor(
+            list,
+            RootDescriptor {
+                parameter: 0,
+                address: out_addr,
+                size: 16,
+            },
+        )
+        .unwrap();
+        vk.set_root_constants(list, RootConstants::new(1, &[tag]))
+            .unwrap();
+        if is_mesh {
+            vk.draw_mesh_tasks(list, DispatchArgs::new(1, 1, 1))
+                .unwrap();
+        } else {
+            vk.draw(list, DrawArgs::new(3)).unwrap();
+        }
+        vk.end_render_pass(list).unwrap();
+        vk.barriers(
+            list,
+            &[
+                Barrier::buffer(
+                    out_buf,
+                    ResourceState::UnorderedAccess,
+                    ResourceState::CopySource,
+                ),
+                Barrier::buffer(
+                    readback,
+                    if fence_val == 1 {
+                        ResourceState::Common
+                    } else {
+                        ResourceState::CopyDest
+                    },
+                    ResourceState::CopyDest,
+                ),
+            ],
+        )
+        .unwrap();
+        vk.copy_buffer(
+            list,
+            &BufferCopy::new(BufferRange::new(out_buf, 0, 16), readback, 0),
+        )
+        .unwrap();
+        vk.end_command_list(list).unwrap();
+        vk.submit(&SubmitDesc::new(&[list]).signalling(fence, fence_val))
+            .unwrap();
+        vk.wait_fence(fence, fence_val, Some(10_000_000_000))
+            .unwrap();
+        let mut out = [0u8; 4];
+        let mut map = vk.map_buffer(readback, 0, 16).unwrap();
+        map.read(0, &mut out).unwrap();
+        vk.unmap_buffer(map);
+        u32::from_le_bytes(out)
+    };
+
+    assert_eq!(run_pass(1, 0xCAFE_BABE, gfx_pipe, false), 0xCAFE_BABE);
+    if let Some(mesh_pipe) = mesh_pipe {
+        assert_eq!(run_pass(2, 0xDEAD_BEEF, mesh_pipe, true), 0xDEAD_BEEF);
+        println!("attachmentless: graphics + mesh UAV readback passed (mesh_shaders=true)");
+    } else {
+        println!(
+            "attachmentless: graphics UAV readback passed (mesh_shaders=false, mesh draw skipped)"
+        );
+    }
+
+    vk.wait_idle().unwrap();
+    vk.destroy_fence(fence);
+    vk.destroy_command_list(list);
+    vk.destroy_buffer(readback);
+    vk.destroy_buffer(out_buf);
+    if let Some(mesh_pipe) = mesh_pipe {
+        vk.destroy_graphics_pipeline(mesh_pipe);
+    }
+    if let Some(pipe4) = gfx_pipe_4 {
+        vk.destroy_graphics_pipeline(pipe4);
+    }
+    vk.destroy_graphics_pipeline(gfx_pipe);
+    vk.destroy_root_signature(sig);
+    drop(vk);
+    assert_validation_clean(before);
+}

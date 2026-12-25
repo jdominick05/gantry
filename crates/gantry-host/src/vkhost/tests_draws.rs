@@ -3205,3 +3205,128 @@ fn dispatch_indirect_ex_checks_alignment_stride_count_and_count_address() {
     assert_eq!(ok.count, 4);
     assert_eq!(ok.count_buffer, Some((BufferId::new(1, 0), 0)));
 }
+
+#[test]
+fn attachmentless_render_pass_requires_explicit_non_empty_area_and_single_sample_match() {
+    use gantry_host_api::command::RenderPassDescEx;
+    let empty_views: [Attached; 0] = [];
+    // No attachments and no explicit area stays refused.
+    assert_eq!(
+        plan(&RenderPassDesc::color(&[]), &empty_views),
+        invalid("render pass has no attachments")
+    );
+    assert_eq!(
+        super::draws::pass_plan_ex(&RenderPassDescEx::new(&[None, None]), &caps(), |_| {
+            Err(GpuError::InvalidHandle)
+        }),
+        invalid("render pass has no attachments")
+    );
+    // Zero-dimension explicit areas are refused.
+    assert_eq!(
+        plan(
+            &RenderPassDesc::color(&[]).in_area(Rect::new(0, 0, 0, 64)),
+            &empty_views
+        ),
+        invalid("empty render area")
+    );
+    assert_eq!(
+        plan(
+            &RenderPassDesc::color(&[]).in_area(Rect::new(0, 0, 64, 0)),
+            &empty_views
+        ),
+        invalid("empty render area")
+    );
+    // An explicit area exceeding framebuffer limits is refused.
+    let small_fb = DrawCaps {
+        max_framebuffer: [64, 64, 1],
+        ..caps()
+    };
+    assert_eq!(
+        super::draws::pass_plan(
+            &RenderPassDesc::color(&[]).in_area(Rect::new(32, 0, 33, 16)),
+            &small_fb,
+            |_| Err(GpuError::InvalidHandle),
+        ),
+        unsupported("render area exceeds the framebuffer limits")
+    );
+    // Non-empty explicit area succeeds with sample count 1 and 1 layer.
+    let planned = plan(
+        &RenderPassDesc::color(&[]).in_area(Rect::new(0, 0, 64, 64)),
+        &empty_views,
+    )
+    .unwrap();
+    assert!(planned.pass.colors.is_empty());
+    assert_eq!(planned.pass.depth, None);
+    assert_eq!(planned.pass.samples, 1);
+    assert_eq!(planned.area, Rect::new(0, 0, 64, 64));
+    assert_eq!(planned.layers, 1);
+
+    // Sparse all-None slots with an explicit area also succeed with sample count 1.
+    let sparse_planned = super::draws::pass_plan_ex(
+        &RenderPassDescEx::new(&[None, None]).with_area(Rect::new(0, 0, 32, 16)),
+        &caps(),
+        |_| Err(GpuError::InvalidHandle),
+    )
+    .unwrap();
+    assert_eq!(sparse_planned.pass.colors, vec![None, None]);
+    assert_eq!(sparse_planned.pass.depth, None);
+    assert_eq!(sparse_planned.pass.samples, 1);
+
+    // Draw validation against the attachment-less pass: 1-sample empty pipeline passes;
+    // 4-sample or colour-target pipelines are refused.
+    let mut state = DrawState {
+        pass: Some(planned.pass),
+        viewports: 1,
+        scissors: 1,
+        ..DrawState::default()
+    };
+    let bound = Bound {
+        pipeline: BoundPipeline::Graphics(GraphicsPipelineId::new(0, 0)),
+        signature: RootSignatureId::new(0, 0),
+        layout: layout(constants_only()),
+        tables: 0,
+        heaps: Default::default(),
+    };
+    let empty_1 = Outputs {
+        colors: Vec::new(),
+        depth: None,
+        writes_depth: false,
+        writes_stencil: false,
+        samples: 1,
+        reads: Vec::new(),
+    };
+    let empty_4 = Outputs {
+        samples: 4,
+        ..empty_1.clone()
+    };
+    let color_1 = Outputs {
+        colors: vec![Some(Format::R8G8B8A8Unorm)],
+        ..empty_1.clone()
+    };
+    let draw_with = |outputs: &Outputs, state: &DrawState| {
+        check_draw(
+            state,
+            Some(&bound),
+            |_| {
+                Ok(Target {
+                    outputs,
+                    texture_set: false,
+                    mesh: false,
+                })
+            },
+            Draw::Plain(DrawArgs::new(3)),
+            &caps(),
+            |_| Err(GpuError::InvalidHandle),
+        )
+    };
+    assert!(draw_with(&empty_1, &state).is_ok());
+    assert_eq!(
+        draw_with(&empty_4, &state),
+        invalid("draw sample count does not match the pass")
+    );
+    assert_eq!(
+        draw_with(&color_1, &state),
+        invalid("draw attachments do not match the pipeline")
+    );
+    state.pass = None;
+}
