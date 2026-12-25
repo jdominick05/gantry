@@ -132,11 +132,30 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
     };
     for block in 0..n {
         let mut list = if let Some(l_idx) = plan.ladder_at[block] {
-            plan.ladders[l_idx]
+            let mut list: Vec<usize> = plan.ladders[l_idx]
                 .exits
                 .iter()
                 .map(|t| t.node(n))
-                .collect()
+                .collect();
+            for &step in &plan.ladders[l_idx].steps {
+                if let LadderStep::Loop(c) = step {
+                    let lp = &plan.loops[c];
+                    if lp.synthetic && lp.successors.len() > 1 {
+                        let mb = plan.merge_block(lp.merge);
+                        if mb.to_unreachable
+                            && !mb.to_return
+                            && let Some(Target::Merge(x_c)) = mb.dispatch_merge
+                            && let Some(outer_idx) =
+                                unreachable_merge_outer(plan, plan.merge_block(x_c))
+                        {
+                            let outer = &plan.loops[outer_idx];
+                            list.push(outer.merge);
+                            list.push(outer.continue_node);
+                        }
+                    }
+                }
+            }
+            list
         } else {
             match blocks[block].exit {
                 // An end block in front of the virtual exit (#369)
@@ -391,6 +410,19 @@ pub(crate) fn order_loop_nodes(
     let mut post = Vec::new();
     seen[lp.header] = true;
     let mut stack = vec![(lp.header, 0usize)];
+    let in_loop_order = |s: usize| -> bool {
+        if s == stop_node {
+            return false;
+        }
+        if s < n {
+            owned[s]
+        } else if s < n + plan.loops.len() {
+            let d = s - n;
+            d == which || owned[plan.loops[d].header]
+        } else {
+            qualifying[s]
+        }
+    };
     let succs_of = |node: usize| -> Vec<usize> {
         if node >= n + plan.loops.len() {
             if qualifying[node] {
@@ -409,7 +441,7 @@ pub(crate) fn order_loop_nodes(
                             list.push(dm_node);
                         }
                     }
-                    list.retain(|&s| s != stop_node);
+                    list.retain(|&s| in_loop_order(s));
                     return list;
                 } else if merge.to_return {
                     return Vec::new();
@@ -420,25 +452,14 @@ pub(crate) fn order_loop_nodes(
                     let outer = &plan.loops[outer_idx];
                     let mut list = Vec::new();
                     for s in [outer.merge, outer.continue_node] {
-                        if s == stop_node || list.contains(&s) {
-                            continue;
-                        }
-                        let in_loop_order = if s < n {
-                            owned[s]
-                        } else if s < n + plan.loops.len() {
-                            let d = s - n;
-                            d == which || owned[plan.loops[d].header]
-                        } else {
-                            qualifying[s]
-                        };
-                        if in_loop_order {
+                        if !list.contains(&s) && in_loop_order(s) {
                             list.push(s);
                         }
                     }
                     return list;
                 } else {
                     let next = merge.next.node(n);
-                    return if next == stop_node {
+                    return if !in_loop_order(next) {
                         Vec::new()
                     } else {
                         vec![next]
@@ -463,17 +484,35 @@ pub(crate) fn order_loop_nodes(
                 .iter()
                 .map(|t| t.node(n))
                 .collect();
-            list.retain(|&s| s != stop_node);
+            for &step in &plan.ladders[l_idx].steps {
+                if let LadderStep::Loop(c) = step {
+                    let lp = &plan.loops[c];
+                    if lp.synthetic && lp.successors.len() > 1 {
+                        let mb = plan.merge_block(lp.merge);
+                        if mb.to_unreachable
+                            && !mb.to_return
+                            && let Some(Target::Merge(x_c)) = mb.dispatch_merge
+                            && let Some(outer_idx) =
+                                unreachable_merge_outer(plan, plan.merge_block(x_c))
+                        {
+                            let outer = &plan.loops[outer_idx];
+                            list.push(outer.merge);
+                            list.push(outer.continue_node);
+                        }
+                    }
+                }
+            }
+            list.retain(|&s| in_loop_order(s));
             list
         } else {
             let push_succ = |list: &mut Vec<usize>, to: usize| {
                 if let Some(&ret) = plan.retarget.get(&(node, to)) {
-                    if ret != stop_node && qualifying[ret] {
+                    if in_loop_order(ret) {
                         list.push(ret);
                     }
                 } else {
                     let orig = plan.target(node, to).node(n);
-                    if orig != stop_node {
+                    if in_loop_order(orig) {
                         list.push(orig);
                     }
                 }

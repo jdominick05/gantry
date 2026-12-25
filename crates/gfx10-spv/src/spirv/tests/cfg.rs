@@ -9994,3 +9994,217 @@ fn outer_selection_x_with_in_loop_multi_exit_inner_executes() {
         );
     }
 }
+
+#[test]
+fn in_loop_ladder_with_unreachable_multi_exit_inner_executes() {
+    // Issue #92 acceptance test 1: synthetic multi-exit L_outer containing an
+    // acyclic selection diamond H whose arms share B_done (exits to E1 and
+    // Continue(L_outer)) and B_run -> L_inner (to_unreachable multi-exit inner
+    // loop), plus an ordinary inner loop in arm B. Diamond steps feed L_inner's
+    // header phis (s7, s8), and L_inner + its arms feed L_outer's header phis
+    // and exit blocks (E1 shared with B_done, E2).
+    const fn s_add_u32(dst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | ((dst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+    }
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: entry: s4 = 0 (outer counter)
+        s_mov_imm(5, 0),         //  1: s5 = 0 (acc)
+        s_mov_imm(7, 3),         //  2: s7 = 3 (live value updated in diamond & inner)
+        s_mov_imm(8, 0),         //  3: s8 = 0 (diamond -> inner header phi)
+        s_add_u32_imm(4, 4, 1),  //  4: OH: s4 += 1
+        s_cmp_eq_imm(4, 3),      //  5: if s4 == 3 goto E0 (50)
+        s_cbranch_scc1(43),      //  6: -> E0 (50)
+        s_cmp_eq_imm(0, 0),      //  7: H: if s0 == 0 goto A (19); else B (9)
+        s_cbranch_scc1(10),      //  8: -> A (19)
+        s_mov_imm(9, 0),         //  9: B: s9 = 0
+        s_add_u32_imm(9, 9, 1),  // 10: OL: s9 += 1
+        s_add_u32_imm(7, 7, 1),  // 11: s7 += 1
+        s_cmp_eq_imm(9, 2),      // 12: if s9 == 2 goto B_after (15)
+        s_cbranch_scc1(1),       // 13: -> B_after (15)
+        s_branch(-5),            // 14: -> OL (10)
+        s_add_u32_imm(8, 4, 3),  // 15: B_after: s8 = s4 + 3
+        s_cmp_eq_imm(1, 0),      // 16: if s1 == 0 goto B_run (29); else B_done (24)
+        s_cbranch_scc1(11),      // 17: -> B_run (29)
+        s_branch(5),             // 18: -> B_done (24)
+        s_add_u32_imm(7, 7, 2),  // 19: A: s7 += 2
+        s_add_u32_imm(8, 4, 1),  // 20: s8 = s4 + 1
+        s_cmp_eq_imm(1, 0),      // 21: if s1 == 0 goto B_run (29); else B_done (24)
+        s_cbranch_scc1(6),       // 22: -> B_run (29)
+        s_branch(0),             // 23: -> B_done (24)
+        s_add_u32(5, 5, 7),      // 24: B_done: s5 += s7
+        s_add_u32_imm(5, 5, 5),  // 25: s5 += 5
+        s_cmp_eq_imm(0, 0),      // 26: if s0 == 0 goto E1 (52); else OH (4)
+        s_cbranch_scc1(24),      // 27: -> E1 (52)
+        s_branch(-25),           // 28: -> OH (4)
+        s_mov_imm(6, 0),         // 29: B_run: s6 = 0
+        s_add_u32_imm(6, 6, 1),  // 30: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      // 31: if s6 == 2 goto ArmB (38)
+        s_cbranch_scc1(5),       // 32: -> ArmB (38)
+        s_add_u32(7, 7, 4),      // 33: IL: s7 += s4
+        s_add_u32(8, 8, 6),      // 34: s8 += s6
+        s_cmp_eq_imm(0, 0),      // 35: if s0 == 0 goto ArmA (44)
+        s_cbranch_scc1(7),       // 36: -> ArmA (44)
+        s_branch(-8),            // 37: -> IH (30)
+        s_add_u32(5, 5, 7),      // 38: ArmB: s5 += s7
+        s_add_u32(5, 5, 8),      // 39: s5 += s8
+        s_add_u32_imm(5, 5, 10), // 40: s5 += 10
+        s_cmp_eq_imm(4, 2),      // 41: if s4 == 2 goto E2 (55)
+        s_cbranch_scc1(12),      // 42: -> E2 (55)
+        s_branch(-40),           // 43: -> OH (4)
+        s_add_u32(5, 5, 7),      // 44: ArmA: s5 += s7
+        s_add_u32(5, 5, 8),      // 45: s5 += s8
+        s_add_u32_imm(5, 5, 20), // 46: s5 += 20
+        s_cmp_eq_imm(4, 2),      // 47: if s4 == 2 goto E1 (52)
+        s_cbranch_scc1(3),       // 48: -> E1 (52)
+        s_branch(-46),           // 49: -> OH (4)
+        s_add_u32_imm(5, 5, 40), // 50: E0: s5 += 40
+        s_branch(6),             // 51: -> J (58)
+        s_add_u32(5, 5, 7),      // 52: E1: s5 += s7
+        s_add_u32_imm(5, 5, 55), // 53: s5 += 55
+        s_branch(3),             // 54: -> J (58)
+        s_add_u32(5, 5, 7),      // 55: E2: s5 += s7
+        s_add_u32_imm(5, 5, 60), // 56: s5 += 60
+        s_branch(0),             // 57: -> J (58)
+    ];
+    words.extend(STORE_S5); // 58..62
+    words.push(S_ENDPGM); // 62
+    let prog = build(&words, false);
+    let plan = crate::cfg::plan(&prog).expect("plan must succeed");
+    assert!(
+        plan.ladders.iter().any(|l| l
+            .steps
+            .iter()
+            .any(|s| matches!(*s, crate::cfg::LadderStep::Loop(c) if plan.loops[c].synthetic && plan.loops[c].successors.len() > 1))),
+        "expected synthetic multi-exit loop as LadderStep::Loop: {:?}",
+        plan.ladders
+    );
+    let dispatch_unreach = plan
+        .merges
+        .iter()
+        .find(|m| m.dispatch_x && m.to_unreachable)
+        .expect("expected to_unreachable dispatch_x");
+    assert!(!dispatch_unreach.to_return);
+    assert_eq!(dispatch_unreach.join, None);
+    let module = emit_split("in_loop_ladder_with_unreachable_multi_exit_inner", &prog);
+    assert!(
+        opcodes(&module.words).contains(&OP_UNREACHABLE),
+        "expected OpUnreachable for unreachable dispatch_x merge"
+    );
+    validate_vulkan_spirv(
+        "in_loop_ladder_with_unreachable_multi_exit_inner",
+        &module.words,
+    );
+    const BASE: u64 = 0x1000_0000;
+    for (s0, s1, expected) in [(0, 0, 128), (0, 1, 70), (1, 0, 117), (1, 1, 62)] {
+        let mut memory = std::collections::BTreeMap::new();
+        let push = [s0, s1, BASE as u32, (BASE >> 32) as u32];
+        eval_spirv_wave(&module.words, &push, 1, &mut memory);
+        assert_eq!(
+            memory.get(&BASE).copied(),
+            Some(expected),
+            "wave result mismatch for s0={s0} s1={s1}"
+        );
+    }
+}
+
+#[test]
+fn in_loop_ladder_sole_path_unreachable_multi_exit_inner_executes() {
+    // Issue #92 acceptance test 2: sole-path case where two to_unreachable
+    // multi-exit inner loops inside a 0-exit ladder H are the ONLY paths from
+    // L_outer reaching Continue(L_outer) / Merge(L_outer).
+    const fn s_add_u32(dst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | ((dst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+    }
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: entry: s4 = 0
+        s_mov_imm(5, 0),         //  1: s5 = 0
+        s_mov_imm(7, 3),         //  2: s7 = 3
+        s_add_u32_imm(4, 4, 1),  //  3: OH/H: s4 += 1
+        s_cmp_eq_imm(0, 0),      //  4: if s0 == 0 goto A (10); else B (6)
+        s_cbranch_scc1(4),       //  5: -> A (10)
+        s_add_u32_imm(7, 7, 5),  //  6: B: s7 += 5
+        s_cmp_eq_imm(1, 0),      //  7: if s1 == 0 goto Run1 (14); else Run2 (32)
+        s_cbranch_scc1(5),       //  8: -> Run1 (14)
+        s_branch(22),            //  9: -> Run2 (32)
+        s_add_u32_imm(7, 7, 2),  // 10: A: s7 += 2
+        s_cmp_eq_imm(1, 0),      // 11: if s1 == 0 goto Run1 (14); else Run2 (32)
+        s_cbranch_scc1(1),       // 12: -> Run1 (14)
+        s_branch(18),            // 13: -> Run2 (32)
+        s_mov_imm(6, 0),         // 14: Run1: s6 = 0
+        s_add_u32_imm(6, 6, 1),  // 15: IH1: s6 += 1
+        s_cmp_eq_imm(6, 2),      // 16: if s6 == 2 goto B1 (22)
+        s_cbranch_scc1(4),       // 17: -> B1 (22)
+        s_add_u32(7, 7, 4),      // 18: IL1: s7 += s4
+        s_cmp_eq_imm(0, 0),      // 19: if s0 == 0 goto A1 (27)
+        s_cbranch_scc1(6),       // 20: -> A1 (27)
+        s_branch(-7),            // 21: -> IH1 (15)
+        s_add_u32(5, 5, 7),      // 22: B1: s5 += s7
+        s_add_u32_imm(5, 5, 10), // 23: s5 += 10
+        s_cmp_eq_imm(4, 2),      // 24: if s4 == 2 goto E2 (52)
+        s_cbranch_scc1(26),      // 25: -> E2 (52)
+        s_branch(-24),           // 26: -> OH (3)
+        s_add_u32(5, 5, 7),      // 27: A1: s5 += s7
+        s_add_u32_imm(5, 5, 20), // 28: s5 += 20
+        s_cmp_eq_imm(4, 2),      // 29: if s4 == 2 goto E1 (50)
+        s_cbranch_scc1(19),      // 30: -> E1 (50)
+        s_branch(-29),           // 31: -> OH (3)
+        s_mov_imm(6, 0),         // 32: Run2: s6 = 0
+        s_add_u32_imm(6, 6, 1),  // 33: IH2: s6 += 1
+        s_cmp_eq_imm(6, 2),      // 34: if s6 == 2 goto B2 (40)
+        s_cbranch_scc1(4),       // 35: -> B2 (40)
+        s_add_u32(7, 7, 4),      // 36: IL2: s7 += s4
+        s_cmp_eq_imm(0, 0),      // 37: if s0 == 0 goto A2 (45)
+        s_cbranch_scc1(6),       // 38: -> A2 (45)
+        s_branch(-7),            // 39: -> IH2 (33)
+        s_add_u32(5, 5, 7),      // 40: B2: s5 += s7
+        s_add_u32_imm(5, 5, 30), // 41: s5 += 30
+        s_cmp_eq_imm(4, 2),      // 42: if s4 == 2 goto E2 (52)
+        s_cbranch_scc1(8),       // 43: -> E2 (52)
+        s_branch(-42),           // 44: -> OH (3)
+        s_add_u32(5, 5, 7),      // 45: A2: s5 += s7
+        s_add_u32_imm(5, 5, 40), // 46: s5 += 40
+        s_cmp_eq_imm(4, 2),      // 47: if s4 == 2 goto E1 (50)
+        s_cbranch_scc1(1),       // 48: -> E1 (50)
+        s_branch(-47),           // 49: -> OH (3)
+        s_add_u32_imm(5, 5, 55), // 50: E1: s5 += 55
+        s_branch(2),             // 51: -> J (54)
+        s_add_u32_imm(5, 5, 60), // 52: E2: s5 += 60
+        s_branch(0),             // 53: -> J (54)
+    ];
+    words.extend(STORE_S5); // 54..58
+    words.push(S_ENDPGM); // 58
+    let prog = build(&words, false);
+    let plan = crate::cfg::plan(&prog).expect("plan must succeed");
+    assert!(
+        plan.ladders.iter().any(|l| l.exits.is_empty()
+            && l.steps
+                .iter()
+                .any(|s| matches!(*s, crate::cfg::LadderStep::Loop(c) if plan.loops[c].synthetic && plan.loops[c].successors.len() > 1))),
+        "expected 0-exit ladder with unreachable multi-exit loop: {:?}",
+        plan.ladders
+    );
+    let module = emit_split("in_loop_ladder_sole_path_unreachable_multi_exit_inner", &prog);
+    assert!(
+        opcodes(&module.words).contains(&OP_UNREACHABLE),
+        "expected OpUnreachable for unreachable dispatch_x merge"
+    );
+    validate_vulkan_spirv(
+        "in_loop_ladder_sole_path_unreachable_multi_exit_inner",
+        &module.words,
+    );
+    const BASE: u64 = 0x1000_0000;
+    // (0,0): s4=1: s7=5->6, A1: s5=26; s4=2: s7=8->10, A1: s5=56; E1: 111
+    // (0,1): s4=1: s7=5->6, A2: s5=46; s4=2: s7=8->10, A2: s5=96; E1: 151
+    // (1,0): s4=1: s7=8->9, B1: s5=19; s4=2: s7=14->16, B1: s5=45; E2: 105
+    // (1,1): s4=1: s7=8->9, B2: s5=39; s4=2: s7=14->16, B2: s5=85; E2: 145
+    for (s0, s1, expected) in [(0, 0, 111), (0, 1, 151), (1, 0, 105), (1, 1, 145)] {
+        let mut memory = std::collections::BTreeMap::new();
+        let push = [s0, s1, BASE as u32, (BASE >> 32) as u32];
+        eval_spirv_wave(&module.words, &push, 1, &mut memory);
+        assert_eq!(
+            memory.get(&BASE).copied(),
+            Some(expected),
+            "wave result mismatch for s0={s0} s1={s1}"
+        );
+    }
+}

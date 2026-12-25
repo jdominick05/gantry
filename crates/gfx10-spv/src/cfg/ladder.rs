@@ -32,7 +32,20 @@ pub(super) fn is_allowed_multi_exit_ladder_loop(
         return false;
     }
     let mb = plan.merge_block(lp.merge);
-    if !(mb.join.is_some_and(|j| j < n) || (mb.join.is_none() && scope_loop.is_none())) {
+    let in_scope_unreachable = mb.join.is_none()
+        && mb.to_unreachable
+        && !mb.to_return
+        && scope_loop.is_some()
+        && plan.enclosing[lp.header]
+            .iter()
+            .rev()
+            .find(|&&l| l != which)
+            .copied()
+            == scope_loop;
+    if !(mb.join.is_some_and(|j| j < n)
+        || (mb.join.is_none() && scope_loop.is_none())
+        || in_scope_unreachable)
+    {
         return false;
     }
     for &succ in &lp.successors {
@@ -1131,10 +1144,12 @@ pub(super) fn check_ladder_loops_post_dispatch(
                 let lpm = plan.merge_block(lpc.merge);
                 let xm = plan.merge_block(x_c);
                 let x_ok = xm.dispatch_x
-                    && xm.to_return == lpm.join.is_none()
                     && match lpm.join {
-                        Some(j) => !xm.to_return && xm.next == Target::Block(j),
-                        None => true,
+                        Some(j) => !xm.to_return && !xm.to_unreachable && xm.next == Target::Block(j),
+                        None if lpm.to_unreachable && !lpm.to_return => {
+                            xm.to_unreachable && !xm.to_return
+                        }
+                        None => xm.to_return && !xm.to_unreachable,
                     }
                     && xm.from_merges.iter().all(|&m| qualifying_in_c(m));
                 if !x_ok {
@@ -1175,10 +1190,13 @@ pub(super) fn check_ladder_loops_post_dispatch(
                         match (om.join, om.dispatch_merge) {
                             (None, Some(Target::Merge(x))) => {
                                 let xm = plan.merge_block(x);
+                                let to_return_ok = xm.to_return && multi_exit && c_join.is_none();
+                                let to_unreach_ok = om.to_unreachable
+                                    && !om.to_return
+                                    && xm.to_unreachable
+                                    && !xm.to_return;
                                 xm.dispatch_x
-                                    && xm.to_return
-                                    && multi_exit
-                                    && c_join.is_none()
+                                    && (to_return_ok || to_unreach_ok)
                                     && xm.from_merges.iter().all(|&m| qualifying_in_c(m))
                             }
                             (Some(j), Some(Target::Block(b))) => b == j && in_c_or_exit(j),

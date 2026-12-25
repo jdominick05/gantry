@@ -477,14 +477,29 @@ impl StageEmit<'_> {
                             });
                         }
                         let ladder = &self.plan.ladders[*l_idx];
-                        let in_ladder_scope = ladder.blocks[def]
-                            || ladder.steps.iter().any(|s| {
-                                matches!(
-                                    *s,
-                                    crate::cfg::LadderStep::Loop(c)
-                                        if self.plan.loops[c].body[def]
-                                )
-                            });
+                        let in_joinless_multi_exit_loop = |s: &crate::cfg::LadderStep| {
+                            matches!(
+                                *s,
+                                crate::cfg::LadderStep::Loop(c)
+                                    if self.plan.loops[c].body[def]
+                                        && self.plan.loops[c].synthetic
+                                        && self.plan.loops[c].successors.len() > 1
+                                        && self
+                                            .plan
+                                            .merge_block(self.plan.loops[c].merge)
+                                            .join
+                                            .is_none()
+                            )
+                        };
+                        let in_ladder_scope = !ladder.steps.iter().any(in_joinless_multi_exit_loop)
+                            && (ladder.blocks[def]
+                                || ladder.steps.iter().any(|s| {
+                                    matches!(
+                                        *s,
+                                        crate::cfg::LadderStep::Loop(c)
+                                            if self.plan.loops[c].body[def]
+                                    )
+                                }));
                         let operand = if self
                             .ladder_lifted
                             .borrow()

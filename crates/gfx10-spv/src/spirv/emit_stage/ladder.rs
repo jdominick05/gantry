@@ -254,7 +254,8 @@ impl StageEmit<'_> {
                     matches!(
                         step,
                         crate::cfg::LadderStep::Loop(c)
-                            if self.plan.loops[c].synthetic
+                            if !step_is_end(step)
+                                && self.plan.loops[c].synthetic
                                 && self.plan.loop_step_owns_block(c, pred)
                     )
                 })
