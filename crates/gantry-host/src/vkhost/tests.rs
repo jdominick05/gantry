@@ -632,7 +632,9 @@ fn vkhost_is_an_object_safe_send_sync_host() {
 
 // ── command lists, fences and submission (#155) ─────────────────────────────
 
-use super::commands::{buffer_state, Begin, Fences, ListState, Plan, Registry, NOT_RECORDING};
+use super::commands::{
+    buffer_state, Begin, Fences, ListState, Plan, Registry, SignalPath, NOT_RECORDING,
+};
 use crate::barriers::ResourceState as VkState;
 use gantry_host_api::command::BufferRange;
 use gantry_host_api::handle::CommandListTag;
@@ -701,6 +703,171 @@ fn list_and_fence_ids_are_generational() {
     let next = registry.insert("next");
     assert_ne!(next.index(), last.index());
     assert_eq!(registry.get(at_max).err(), Some(GpuError::InvalidHandle));
+}
+
+#[test]
+fn registry_reuses_freed_slots_from_free_stack_and_skips_retired() {
+    let mut registry: Registry<CommandListTag, u32> = Registry::new();
+    let a = registry.insert(1);
+    let b = registry.insert(2);
+    let c = registry.insert(3);
+    let d = registry.insert(4);
+    assert_eq!((a.index(), b.index(), c.index(), d.index()), (0, 1, 2, 3));
+
+    // Freeing via `remove` pushes to the free stack; double-remove does not
+    // duplicate the slot.
+    assert_eq!(registry.remove(b), Some(2));
+    assert_eq!(registry.remove(b), None);
+    assert_eq!(registry.remove(d), Some(4));
+
+    // Inserts pop from the free stack in O(1) LIFO order with bumped generations.
+    let reused_d = registry.insert(40);
+    let reused_b = registry.insert(20);
+    assert_eq!(reused_d.index(), d.index());
+    assert_eq!(reused_d.generation(), d.generation() + 1);
+    assert_eq!(reused_b.index(), b.index());
+    assert_eq!(reused_b.generation(), b.generation() + 1);
+    assert_eq!(registry.get(d).err(), Some(GpuError::InvalidHandle));
+    assert_eq!(registry.get(b).err(), Some(GpuError::InvalidHandle));
+
+    // `remove_matching` pushes reusable freed slots and skips `u32::MAX`-retired slots.
+    registry.retire_slot_for_test(c.index());
+    let removed = registry.remove_matching(|&v| v == 1 || v == 3);
+    assert_eq!(removed, vec![1, 3]);
+    let reused_a = registry.insert(10);
+    assert_eq!(reused_a.index(), a.index());
+    assert_eq!(reused_a.generation(), a.generation() + 1);
+    // Slot `c` reached `u32::MAX`, so the next insert allocates a fresh slot.
+    let fresh = registry.insert(50);
+    assert_eq!(fresh.index(), 4);
+    assert_eq!(fresh.generation(), 0);
+
+    // `drain` empties every live slot and returns non-retired slots to the free stack.
+    let mut drained: Vec<u32> = registry.drain().collect();
+    drained.sort_unstable();
+    assert_eq!(drained, vec![10, 20, 40, 50]);
+    for _ in 0..4 {
+        let id = registry.insert(99);
+        assert_ne!(id.index(), c.index(), "retired slot must never be reused");
+        assert!(
+            id.index() < 5,
+            "drained slots must be reused before growing"
+        );
+    }
+    let grown = registry.insert(100);
+    assert_eq!(grown.index(), 5);
+}
+
+#[test]
+fn fences_signal_fence_checks_scheduled_and_max_step() {
+    let mut fences = TestFences::new();
+    let fence = fences.create_fence(42, 5);
+
+    // Non-advancing (`<= scheduled`) is a no-op and never queries or signals.
+    for value in [0, 4, 5] {
+        let mut queried = false;
+        let mut signalled = false;
+        assert_eq!(
+            fences.signal_fence(
+                fence,
+                value,
+                |_| {
+                    queried = true;
+                    Ok(5)
+                },
+                100,
+                |_, _, _| {
+                    signalled = true;
+                    Ok(None)
+                },
+            ),
+            Ok(())
+        );
+        assert!(!queried);
+        assert!(!signalled);
+        assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 5);
+    }
+
+    // Distance past `max_step` fails cleanly without signalling or updating `scheduled`.
+    let mut signalled = false;
+    assert_eq!(
+        fences.signal_fence(
+            fence,
+            106,
+            |&sem| {
+                assert_eq!(sem, 42);
+                Ok(5)
+            },
+            100,
+            |_, _, _| {
+                signalled = true;
+                Ok(None)
+            },
+        ),
+        Err(TOO_FAR)
+    );
+    assert!(!signalled);
+    assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 5);
+
+    // A failing signal callback leaves `scheduled` and `last_use` unchanged.
+    assert_eq!(
+        fences.signal_fence(
+            fence,
+            10,
+            |_| Ok(5),
+            100,
+            |_, _, _| Err(GpuError::DeviceLost),
+        ),
+        Err(GpuError::DeviceLost)
+    );
+    assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 5);
+    assert_eq!(fences.fence_entry(fence).unwrap().last_use, 0);
+
+    // When `counter >= scheduled` (no pending queue signal), takes `SignalPath::Host`.
+    let mut seen = None;
+    assert_eq!(
+        fences.signal_fence(
+            fence,
+            105,
+            |_| Ok(5),
+            100,
+            |&sem, val, path| {
+                seen = Some((sem, val, path));
+                Ok(None)
+            },
+        ),
+        Ok(())
+    );
+    assert_eq!(seen, Some((42, 105, SignalPath::Host)));
+    assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 105);
+    assert_eq!(fences.fence_entry(fence).unwrap().last_use, 0);
+
+    // When `counter < scheduled` (pending queue signal in flight), takes
+    // `SignalPath::Queue` and records the returned host-timeline use.
+    let mut queue_seen = None;
+    assert_eq!(
+        fences.signal_fence(
+            fence,
+            110,
+            |_| Ok(50),
+            100,
+            |&sem, val, path| {
+                queue_seen = Some((sem, val, path));
+                Ok(Some(77))
+            },
+        ),
+        Ok(())
+    );
+    assert_eq!(queue_seen, Some((42, 110, SignalPath::Queue)));
+    assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 110);
+    assert_eq!(fences.fence_entry(fence).unwrap().last_use, 77);
+
+    // Destroyed fence returns `InvalidHandle`.
+    fences.destroy_fence(fence);
+    assert_eq!(
+        fences.signal_fence(fence, 111, |_| Ok(110), 100, |_, _, _| Ok(None)),
+        Err(GpuError::InvalidHandle)
+    );
 }
 
 /// Whether `used` is a buffer `table` still holds.

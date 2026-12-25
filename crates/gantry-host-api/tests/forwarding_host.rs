@@ -970,6 +970,10 @@ impl HostGpu for Probe {
         self.reword(self.inner.wait_fence(fence, value, timeout_ns))
     }
 
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        self.reword(self.inner.signal_fence(fence, value))
+    }
+
     fn wait_idle(&self) -> GpuResult<()> {
         self.reword(self.inner.wait_idle())
     }
