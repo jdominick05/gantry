@@ -2,14 +2,14 @@
 //! [`BvhMode`], [`BvhSpec`], [`StaticSamplerSite`], [`ReadOnlyResource`],
 //! [`ColorOutputKind`]) and `*_with_options` stage entry wrappers.
 
+use super::{
+    MeshOptions, MeshShape, ParamWidths, RootBlock, SgprBinding, SpirvModule, StageRoot,
+    VertexOptions, emit_stage, setreg,
+};
 #[cfg(doc)]
 use super::{
     emit_compute_root, emit_compute_with_lds, emit_fragment_root_with, emit_mesh_root_with,
     emit_vertex_root_with,
-};
-use super::{
-    MeshOptions, MeshShape, ParamWidths, RootBlock, SgprBinding, SpirvModule, StageRoot,
-    VertexOptions, emit_stage, setreg,
 };
 use crate::ShaderError;
 use crate::io::Io;
@@ -42,9 +42,10 @@ pub enum HelperLanePolicy {
 /// Node-layout and semantic table for software BVH lowering (RFC 0017 §5.1).
 ///
 /// Every cell is `Option<...>` and starts empty (`None`) in [`Self::EMPTY`]
-/// (RFC 0017 D4 / BV1): no layout constants are populated here until an
-/// authority fills them under OD-1. Every field is `Copy` so [`BvhMode`]
-/// remains `Copy + Eq`.
+/// (RFC 0017 D4 / BV1). [`Self::rdna2_public_spec`] populates the OD-1
+/// verified `PublicSpec` (`box16`, `box32`, triangle layouts, pointer encoding,
+/// miss sentinel) and `Model` (`model_only`) cells from RFC 0017 §5.1. Every
+/// field is `Copy` so [`BvhMode`] remains `Copy + Eq`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct BvhSpec {
     /// Bytes per pointer unit (`granule`, RFC 0017 §5.1 / §5.2).
@@ -56,9 +57,11 @@ pub struct BvhSpec {
     pub type_mask: Option<u32>,
     /// Bit shift extracting the node type tag from a pointer (`type_of(ptr)`).
     pub type_shift: Option<u8>,
-    /// Encoded node-type tag for a box node (`type_of(ptr)`).
+    /// Encoded node-type tag for a 64-byte `box16` node (`type_of(ptr)`).
+    pub box16_node_type: Option<u32>,
+    /// Encoded node-type tag for a 128-byte `box32` node (`type_of(ptr)`).
     pub box_node_type: Option<u32>,
-    /// Encoded node-type tag for a triangle node (`type_of(ptr)`).
+    /// Encoded base node-type tag for a triangle node (`type_of(ptr)`).
     pub tri_node_type: Option<u32>,
     /// Bit shift of the pointer's address part (`addr_of(ptr)`).
     pub addr_shift: Option<u8>,
@@ -68,15 +71,23 @@ pub struct BvhSpec {
     /// Sentinel value marking an unused child slot in a box node
     /// (`empty_child(i)`, Q-21).
     pub empty_child: Option<u32>,
-    /// Byte size of a box node (`box_size`).
+    /// Byte size of a `box16` node (`box_size`).
+    pub box16_size: Option<u32>,
+    /// Byte offsets of the four child pointers inside a `box16` node
+    /// (`box_child(i)`).
+    pub box16_child_offsets: Option<[u32; 4]>,
+    /// Byte offsets of the four packed-f16 child bounding boxes inside a
+    /// `box16` node (`box_bounds(i)`).
+    pub box16_bounds_offsets: Option<[u32; 4]>,
+    /// Byte size of a `box32` node (`box_size`).
     pub box_size: Option<u32>,
-    /// Byte offsets of the four child pointers inside a box node
+    /// Byte offsets of the four child pointers inside a `box32` node
     /// (`box_child(i)`).
     pub box_child_offsets: Option<[u32; 4]>,
-    /// Byte offsets of the four child bounding boxes inside a box node
+    /// Byte offsets of the four child bounding boxes inside a `box32` node
     /// (`box_bounds(i)`).
     pub box_bounds_offsets: Option<[u32; 4]>,
-    /// Bit width per coordinate of a child's bounds in a box node
+    /// Bit width per coordinate of a child's bounds in a `box32` node
     /// (`box_bounds(i)`).
     pub box_bounds_bits: Option<u8>,
     /// Byte size of a triangle node (`tri_size`).
@@ -92,7 +103,7 @@ pub struct BvhSpec {
     pub tie_rule: Option<u8>,
     /// Result ordering when T# box sorting is disabled (`unsorted_order`, Q-5).
     pub unsorted_order: Option<u8>,
-    /// Growing rule and fixed allowance steps (`grow_rule`, Q-6).
+    /// Growing rule fixed allowance steps `A` (`grow_rule`, Q-6).
     pub grow_allowance_steps: Option<u32>,
     /// Triangle intersection formula selector (`tri_formula`, Q-7).
     pub tri_formula: Option<u8>,
@@ -108,11 +119,15 @@ impl BvhSpec {
         pointer_base_relative: None,
         type_mask: None,
         type_shift: None,
+        box16_node_type: None,
         box_node_type: None,
         tri_node_type: None,
         addr_shift: None,
         index_shift: None,
         empty_child: None,
+        box16_size: None,
+        box16_child_offsets: None,
+        box16_bounds_offsets: None,
         box_size: None,
         box_child_offsets: None,
         box_bounds_offsets: None,
@@ -133,17 +148,61 @@ impl BvhSpec {
         Self::EMPTY
     }
 
+    /// RFC 0017 §5.1 RDNA 2 / GFX10 (`PublicSpec` + `Model`) node-layout
+    /// specification recorded under OD-1 / OD-2 / OD-3.
+    ///
+    /// Populates `box16` (tag `4`, 64 B), `box32` (tag `5`, 128 B), and
+    /// `triangle` (tags `0..=3`, 64 B) layouts with 64-byte pointer granules,
+    /// `0xFFFF_FFFF` empty/miss/invalid sentinels, ascending child-index
+    /// tie-breaking and unsorted ordering, and fixed growth allowance `A = 4`.
+    /// Note: BV2 lowers `box16` and `box32` nodes; triangle nodes (`0..=3`)
+    /// are wired in BV3.
+    pub const fn rdna2_public_spec() -> Self {
+        Self {
+            granule_bytes: Some(64),
+            pointer_base_relative: Some(true),
+            type_mask: Some(0x7),
+            type_shift: Some(0),
+            box16_node_type: Some(4),
+            box_node_type: Some(5),
+            tri_node_type: Some(0),
+            addr_shift: Some(3),
+            index_shift: Some(3),
+            empty_child: Some(u32::MAX),
+            box16_size: Some(64),
+            box16_child_offsets: Some([0, 4, 8, 12]),
+            box16_bounds_offsets: Some([16, 28, 40, 52]),
+            box_size: Some(128),
+            box_child_offsets: Some([0, 4, 8, 12]),
+            box_bounds_offsets: Some([16, 40, 64, 88]),
+            box_bounds_bits: Some(32),
+            tri_size: Some(64),
+            tri_vertex_offsets: Some([0, 12, 24]),
+            tri_id_offset: Some(60),
+            miss_pointer: Some(u32::MAX),
+            tie_rule: Some(0),
+            unsorted_order: Some(0),
+            grow_allowance_steps: Some(4),
+            tri_formula: Some(0),
+            invalid: Some([u32::MAX; 4]),
+        }
+    }
+
     /// Whether every RFC 0017 §5.1 cell in this specification is populated.
     pub const fn is_complete(&self) -> bool {
         self.granule_bytes.is_some()
             && self.pointer_base_relative.is_some()
             && self.type_mask.is_some()
             && self.type_shift.is_some()
+            && self.box16_node_type.is_some()
             && self.box_node_type.is_some()
             && self.tri_node_type.is_some()
             && self.addr_shift.is_some()
             && self.index_shift.is_some()
             && self.empty_child.is_some()
+            && self.box16_size.is_some()
+            && self.box16_child_offsets.is_some()
+            && self.box16_bounds_offsets.is_some()
             && self.box_size.is_some()
             && self.box_child_offsets.is_some()
             && self.box_bounds_offsets.is_some()
@@ -179,9 +238,12 @@ pub enum BvhMode {
     /// (RFC 0017).
     ///
     /// Validates all public RDNA 2 §8.2.10 static restrictions and operand
-    /// definitions. In BV1 (before BV2/BV3 software arithmetic lands), every
-    /// validated site fails closed with `"bvh node spec"` rather than falling
-    /// through to [`Self::StubMiss`].
+    /// definitions. Incomplete specifications (such as [`BvhSpec::EMPTY`]) fail
+    /// closed with `"bvh node spec"` rather than falling through to
+    /// [`Self::StubMiss`]. Complete specifications (such as
+    /// [`BvhSpec::rdna2_public_spec`]) emit a single out-of-line `DontInline`
+    /// software helper per module for `box16` / `box32` nodes (triangle nodes
+    /// `0..=3` are wired in BV3).
     Software(BvhSpec),
 }
 

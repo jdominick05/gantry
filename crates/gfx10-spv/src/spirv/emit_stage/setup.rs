@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct PreparedStage {
     pub(super) rtz_interp_p2: std::collections::HashSet<(usize, usize)>,
     pub(super) bvh_mode: BvhMode,
+    pub(super) bvh_spec: Option<bvh::ResolvedBvhSpec>,
     pub(super) helper_lane_policy: HelperLanePolicy,
     pub(super) stage: Stage,
     pub(super) uses_lds: bool,
@@ -406,6 +407,15 @@ pub(super) fn prepare_stage(
     let packed_float = program_uses_packed_float(program);
     let lane_varying = lane_varying_values(program, &types, &mask_high);
     let (mut u32_bits, mut f32_bits, mut u64_bits) = literals(program, is_graphics);
+    let bvh_spec = match options.bvh_mode() {
+        BvhMode::Software(spec) if bvh::program_uses_bvh(program) => {
+            bvh::ResolvedBvhSpec::from_spec(spec)
+        }
+        _ => None,
+    };
+    if let Some(spec) = bvh_spec {
+        bvh::collect_bvh_constants(spec, &mut u32_bits, &mut f32_bits, &mut u64_bits);
+    }
     if graphics.uses_half_export || mesh_plan.as_ref().is_some_and(MeshPlan::uses_half_export) {
         // The exact f16 widening of a half-row export (RFC 0015 section 8).
         u32_bits.extend(MIX_U32S);
@@ -1388,6 +1398,7 @@ pub(super) fn prepare_stage(
     Ok(PreparedStage {
         rtz_interp_p2,
         bvh_mode: options.bvh_mode(),
+        bvh_spec,
         helper_lane_policy: options.helper_lane_policy(),
         stage,
         uses_lds,

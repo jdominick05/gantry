@@ -500,6 +500,7 @@ pub(super) fn emit_stage_with_emit_options(
         merge_phis: std::cell::RefCell::new(HashMap::new()),
         continue_phis: std::cell::RefCell::new(HashMap::new()),
         continue_ladder_preds: std::cell::RefCell::new(HashMap::new()),
+        continue_trampolines: std::cell::RefCell::new(HashMap::new()),
         v4float_type: decls.texel_type,
         v2float_type: decls.v2float_type,
         flip_y: vertex_options.flip_y,
@@ -511,6 +512,8 @@ pub(super) fn emit_stage_with_emit_options(
         graphics: &setup.graphics,
         rtz_interp_p2: &setup.rtz_interp_p2,
         bvh_mode: setup.bvh_mode,
+        bvh_spec: setup.bvh_spec,
+        bvh_helper: decls.bvh_helper,
         helper_lane_policy: setup.helper_lane_policy,
         mesh: decls.mesh.as_ref(),
         mesh_counts: std::cell::Cell::new(None),
@@ -796,6 +799,10 @@ pub(super) struct StageEmit<'a> {
     /// Ladder-collapsed phi inputs for a multi-latch loop's continue edge,
     /// keyed by `(which, ir_latch_block, header_phi_value)` -> `(acc_id, h_last_label)`.
     continue_ladder_preds: std::cell::RefCell<HashMap<(usize, usize, Value), (u32, u32)>>,
+    /// Trampoline labels emitted inside a multi-exit `OpSwitch` for
+    /// `Target::Continue(outer)` cases so the continue block is not a switch
+    /// case construct, keyed by `(merge_node, outer_loop)`.
+    continue_trampolines: std::cell::RefCell<HashMap<(usize, usize), u32>>,
     v4float_type: Option<u32>,
     v2float_type: Option<u32>,
     flip_y: bool,
@@ -812,6 +819,8 @@ pub(super) struct StageEmit<'a> {
     /// tracked `MODE.FP_ROUND[3:2] = 3` (RTZ).
     rtz_interp_p2: &'a std::collections::HashSet<(usize, usize)>,
     bvh_mode: BvhMode,
+    bvh_spec: Option<bvh::ResolvedBvhSpec>,
+    bvh_helper: Option<bvh::BvhHelperIds>,
     helper_lane_policy: HelperLanePolicy,
     /// RFC 0014: the mesh stage's plan and ids, when the stage is `Mesh`.
     mesh: Option<&'a MeshEmit>,
