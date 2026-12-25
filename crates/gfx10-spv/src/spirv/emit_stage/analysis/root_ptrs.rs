@@ -316,11 +316,15 @@ fn meet_ptr(a: PtrState, b: PtrState) -> PtrState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn augment_root_const_u32(
     program: &Program,
     consts: &mut HashMap<Value, u32>,
     uninit_entry_sgprs: &std::collections::HashSet<Value>,
     entry_preheader: bool,
+    uses_exec: bool,
+    lo_all_active: &std::collections::HashSet<Value>,
+    hi_all_active: &std::collections::HashSet<Value>,
 ) {
     let is_ord = |reg: Reg| -> bool {
         matches!(reg, Reg::S(code) if !is_vcc_reg(reg) && !is_exec_reg(reg) && code != crate::ir::M0)
@@ -374,7 +378,8 @@ fn augment_root_const_u32(
     while changed {
         changed = false;
         for (bi, block) in program.blocks.iter().enumerate() {
-            if bi > 0 {
+            if bi > 0 || entry_preheader {
+                let is_entry = entry_preheader && bi == 0;
                 for phi in &block.phis {
                     if !is_ord(phi.reg) {
                         continue;
@@ -382,6 +387,25 @@ fn augment_root_const_u32(
                     let mut common: Option<u32> = None;
                     let mut saw_real = false;
                     let mut ok = !phi.args.is_empty();
+                    if is_entry {
+                        if let Some(&(_, entry_val)) =
+                            program.inputs.iter().find(|(reg, _)| *reg == phi.reg)
+                        {
+                            if let Some(&bits) = consts.get(&entry_val) {
+                                saw_real = true;
+                                common = Some(bits);
+                            } else if uninit_entry_sgprs.contains(&entry_val) {
+                                common = Some(0);
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            common = Some(0);
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
                     for &arg in &phi.args {
                         if arg == phi.value {
                             continue;
@@ -498,7 +522,11 @@ fn augment_root_const_u32(
                                 {
                                     Some(0)
                                 }
+                                "s_or_b64" if c0 == Some(u32::MAX) || c1 == Some(u32::MAX) => {
+                                    Some(u32::MAX)
+                                }
                                 "s_xor_b64" if same_val => Some(0),
+                                "s_cselect_b64" if same_val => c0.or(c1),
                                 _ => None,
                             },
                         };
@@ -599,7 +627,20 @@ fn augment_root_const_u32(
                                 {
                                     Some(0)
                                 }
+                                "s_or_b32" if c0 == Some(u32::MAX) || c1 == Some(u32::MAX) => {
+                                    Some(u32::MAX)
+                                }
+                                "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" if c0 == Some(0) => {
+                                    Some(0)
+                                }
+                                "s_bfe_u32" | "s_bfe_i32"
+                                    if c0 == Some(0)
+                                        || c1.is_some_and(|b| ((b >> 16) & 0x7F) == 0) =>
+                                {
+                                    Some(0)
+                                }
                                 "s_xor_b32" | "s_sub_u32" | "s_sub_i32" if same_val => Some(0),
+                                "s_cselect_b32" if same_val => c0.or(c1),
                                 _ => None,
                             },
                         };
@@ -614,8 +655,9 @@ fn augment_root_const_u32(
             }
         }
         // Per-VGPR constant-lane lattice: run to fixpoint before committing any
-        // `v_readlane_b32` result into `consts` so speculative intermediate loop
-        // values can never leak into `consts`.
+        // `v_readlane_b32` or uniform all-active `v_mov_b32` result into
+        // `consts` so speculative intermediate loop values can never leak into
+        // `consts`.
         let mut vgpr_consts: HashMap<Value, VgprConstLat> = HashMap::new();
         for block in &program.blocks {
             for phi in &block.phis {
@@ -624,16 +666,33 @@ fn augment_root_const_u32(
                 }
             }
             for inst in &block.insts {
-                if inst.name() == "v_writelane_b32" {
-                    let sources = operands(inst);
-                    if sources.len() < 2 {
-                        continue;
+                match inst.name() {
+                    "v_writelane_b32" => {
+                        let sources = operands(inst);
+                        if sources.len() < 2 {
+                            continue;
+                        }
+                        if let Some((_, dst_val)) =
+                            inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                        {
+                            vgpr_consts.insert(*dst_val, VgprConstLat::top());
+                        }
                     }
-                    if let Some((_, dst_val)) =
-                        inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                    "v_mov_b32"
+                        if valu_plain_no_mods(inst)
+                            && exec_is_all_active(
+                                program,
+                                inst,
+                                uses_exec,
+                                lo_all_active,
+                                hi_all_active,
+                            ) =>
                     {
-                        vgpr_consts.insert(*dst_val, VgprConstLat::top());
+                        if let [(Reg::V(_), dst_val)] = inst.writes.as_slice() {
+                            vgpr_consts.insert(*dst_val, VgprConstLat::top());
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -679,46 +738,96 @@ fn augment_root_const_u32(
                         }
                     }
                     for inst in &block.insts {
-                        if inst.name() != "v_writelane_b32" {
-                            continue;
-                        }
-                        let sources = operands(inst);
-                        if sources.len() < 2 {
-                            continue;
-                        }
-                        let Some(&(Reg::V(dst_vgpr), dst_val)) =
-                            inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
-                        else {
-                            continue;
-                        };
-                        let mut next = inst
-                            .read(Reg::V(dst_vgpr))
-                            .map_or_else(VgprConstLat::bottom, |old| {
-                                vgpr_state_of(&vgpr_consts, consts, old)
-                            });
-                        if let Some(k) =
-                            resolve_const_lane(inst, &sources[1], consts, program.wave64)
-                        {
-                            let src_state = if valu_plain_no_mods(inst) {
-                                read_s32(inst, sources[0], consts)
-                                    .map_or(LaneConstLat::Bottom, LaneConstLat::Const)
-                            } else {
-                                LaneConstLat::Bottom
-                            };
-                            next.set(k, src_state);
-                        } else {
-                            // Dynamic lane index may overwrite any lane: demote all lanes.
-                            next = VgprConstLat::bottom();
-                        }
-                        if next != vgpr_state_of(&vgpr_consts, consts, dst_val) {
-                            vgpr_consts.insert(dst_val, next);
-                            lane_changed = true;
+                        match inst.name() {
+                            "v_writelane_b32" => {
+                                let sources = operands(inst);
+                                if sources.len() < 2 {
+                                    continue;
+                                }
+                                let Some(&(Reg::V(dst_vgpr), dst_val)) =
+                                    inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                                else {
+                                    continue;
+                                };
+                                let mut next = inst
+                                    .read(Reg::V(dst_vgpr))
+                                    .map_or_else(VgprConstLat::bottom, |old| {
+                                        vgpr_state_of(&vgpr_consts, consts, old)
+                                    });
+                                if let Some(k) =
+                                    resolve_const_lane(inst, &sources[1], consts, program.wave64)
+                                {
+                                    let src_state = if valu_plain_no_mods(inst) {
+                                        read_s32(inst, sources[0], consts)
+                                            .map_or(LaneConstLat::Bottom, LaneConstLat::Const)
+                                    } else {
+                                        LaneConstLat::Bottom
+                                    };
+                                    next.set(k, src_state);
+                                } else {
+                                    // Dynamic lane index may overwrite any lane: demote all lanes.
+                                    next = VgprConstLat::bottom();
+                                }
+                                if next != vgpr_state_of(&vgpr_consts, consts, dst_val) {
+                                    vgpr_consts.insert(dst_val, next);
+                                    lane_changed = true;
+                                }
+                            }
+                            "v_mov_b32"
+                                if valu_plain_no_mods(inst)
+                                    && exec_is_all_active(
+                                        program,
+                                        inst,
+                                        uses_exec,
+                                        lo_all_active,
+                                        hi_all_active,
+                                    ) =>
+                            {
+                                let [(Reg::V(_), dst_val)] = inst.writes.as_slice() else {
+                                    continue;
+                                };
+                                let next = operands(inst).first().copied().map_or_else(
+                                    VgprConstLat::bottom,
+                                    |src| match src {
+                                        Operand::Vector { reg, dwords: 1 } => inst
+                                            .read(Reg::V(reg))
+                                            .map_or_else(VgprConstLat::bottom, |sv| {
+                                                let st = vgpr_state_of(&vgpr_consts, consts, sv);
+                                                match st.default {
+                                                    LaneConstLat::Top => VgprConstLat::top(),
+                                                    LaneConstLat::Const(bits)
+                                                        if st.lanes.is_empty() =>
+                                                    {
+                                                        VgprConstLat::uniform(bits)
+                                                    }
+                                                    _ => VgprConstLat::bottom(),
+                                                }
+                                            }),
+                                        _ => read_s32(inst, src, consts).map_or_else(
+                                            VgprConstLat::bottom,
+                                            VgprConstLat::uniform,
+                                        ),
+                                    },
+                                );
+                                if next != vgpr_state_of(&vgpr_consts, consts, *dst_val) {
+                                    vgpr_consts.insert(*dst_val, next);
+                                    lane_changed = true;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
             }
         }
         let mut pending: Vec<(Value, u32)> = Vec::new();
+        for (&val, lat) in &vgpr_consts {
+            if let LaneConstLat::Const(bits) = lat.default
+                && lat.lanes.is_empty()
+            {
+                pending.push((val, bits));
+            }
+        }
         for block in &program.blocks {
             for inst in &block.insts {
                 if inst.name() != "v_readlane_b32" || !valu_plain_no_mods(inst) {
@@ -764,6 +873,7 @@ fn augment_root_const_u32(
 /// constant-lane `v_writelane_b32` / `v_readlane_b32` SGPR spills (including
 /// VGPR phis) via an optimistic combined scalar+lane lattice, and collect
 /// constant SGPR/VGPR values via `collect_const_u32`.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::spirv::emit_stage) fn analyze_root_ptrs(
     program: &Program,
     sgprs: &[(u8, Value, PushSource)],
@@ -771,11 +881,21 @@ pub(in crate::spirv::emit_stage) fn analyze_root_ptrs(
     types: &HashMap<Value, Ty>,
     entry_preheader: bool,
     uses_exec: bool,
+    lo_all_active: &std::collections::HashSet<Value>,
+    hi_all_active: &std::collections::HashSet<Value>,
 ) -> (HashMap<Value, PtrClass>, VgprLanePtrs, HashMap<Value, u32>) {
     let mut ptr_state: HashMap<Value, PtrState> = HashMap::new();
     let mut vgpr_state: HashMap<Value, VgprLat> = HashMap::new();
     let mut const_u32 = collect_const_u32(program, uses_exec);
-    augment_root_const_u32(program, &mut const_u32, uninit_entry_sgprs, entry_preheader);
+    augment_root_const_u32(
+        program,
+        &mut const_u32,
+        uninit_entry_sgprs,
+        entry_preheader,
+        uses_exec,
+        lo_all_active,
+        hi_all_active,
+    );
     for &(_, value, source) in sgprs {
         let class = match source {
             PushSource::TablePtr { member_index } => PtrClass::Table(member_index),

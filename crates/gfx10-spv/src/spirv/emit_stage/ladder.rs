@@ -31,7 +31,7 @@ impl StageEmit<'_> {
             .position(|b| std::ptr::eq(b, block))
             .unwrap_or(usize::MAX);
         if let Some(class) = phi.args.iter().find_map(|arg| self.root_ptrs.get(arg))
-            && !self.table_ptr_data_phi_allowed(block_idx, phi)
+            && !self.root_ptr_data_phi_allowed(block_idx, phi)
         {
             return Err(ShaderError::Unsupported {
                 offset: block.offset,

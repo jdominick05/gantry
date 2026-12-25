@@ -335,7 +335,7 @@ impl PcRelPlan {
                         changed = true;
                     }
                 }
-                for inst in &block.insts {
+                for (ii, inst) in block.insts.iter().enumerate() {
                     let cur_exec_of = |inst: &Inst| -> Option<ExecState> {
                         uses_exec
                             .then(|| cur_exec_of_inst(program, inst))
@@ -798,8 +798,11 @@ impl PcRelPlan {
                                 (Some(se), Some(ce)) => {
                                     exec_dom.exec_dominates(se, ce)
                                         && (is_state_all_active(ce)
-                                            || nonempty_exec[bi]
-                                                .contains(&canon_exec_state(&exec_dom.alias, ce)))
+                                            || nonempty_exec.is_nonempty_at(
+                                                bi,
+                                                ii,
+                                                canon_exec_state(&exec_dom.alias, ce),
+                                            ))
                                 }
                                 (Some(_), None) => false,
                             };
@@ -848,39 +851,87 @@ impl PcRelPlan {
                             if sources.len() < 3 {
                                 continue;
                             }
-                            let cur_exec = cur_exec_of(inst);
+                            let raw_cur_exec =
+                                uses_exec.then(|| cur_exec_of_inst(program, inst)).flatten();
+                            let cur_all_active =
+                                !uses_exec || raw_cur_exec.is_some_and(is_state_all_active);
+                            let cur_narrowed = raw_cur_exec.filter(|es| !is_state_all_active(*es));
                             let mask_is_pc = operand_any_pc(inst, sources[2], &state);
-                            let exec_ok = [sources[0], sources[1]]
-                                .into_iter()
-                                .filter_map(|op| {
-                                    operand_value(inst, op)
-                                        .and_then(|v| vgpr_exec.get(&v).copied().flatten())
-                                })
-                                .all(|se| {
-                                    cur_exec.is_some_and(|ce| exec_dom.exec_dominates(se, ce))
-                                });
-                            let computed = if !mask_is_pc
-                                && exec_ok
+                            let se0 = operand_value(inst, sources[0])
+                                .and_then(|v| vgpr_exec.get(&v).copied().flatten());
+                            let se1 = operand_value(inst, sources[1])
+                                .and_then(|v| vgpr_exec.get(&v).copied().flatten());
+                            let compat_exec: Option<Option<ExecState>> =
+                                if let Some(ce) = cur_narrowed {
+                                    (se0.is_none_or(|se| exec_dom.exec_dominates(se, ce))
+                                        && se1.is_none_or(|se| exec_dom.exec_dominates(se, ce)))
+                                    .then_some(Some(ce))
+                                } else if cur_all_active {
+                                    match (se0, se1) {
+                                        (None, None) => Some(None),
+                                        (Some(e), None) | (None, Some(e)) => {
+                                            Some(Some(canon_exec_state(&exec_dom.alias, e)))
+                                        }
+                                        (Some(e0), Some(e1)) => {
+                                            let c0 = canon_exec_state(&exec_dom.alias, e0);
+                                            let c1 = canon_exec_state(&exec_dom.alias, e1);
+                                            if c0 == c1 {
+                                                Some(Some(c0))
+                                            } else {
+                                                let d01 = exec_dom.exec_dominates(c0, c1);
+                                                let d10 = exec_dom.exec_dominates(c1, c0);
+                                                match (d01, d10) {
+                                                    (true, true) => {
+                                                        let k0 = (c0.lo.0, c0.hi.map(|h| h.0));
+                                                        let k1 = (c1.lo.0, c1.hi.map(|h| h.0));
+                                                        Some(Some(if k0 <= k1 { c0 } else { c1 }))
+                                                    }
+                                                    (true, false) => Some(Some(c1)),
+                                                    (false, true) => Some(Some(c0)),
+                                                    (false, false) => None,
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                            let (next, next_exec) = if !mask_is_pc
+                                && let Some(dst_exec) = compat_exec
                                 && !is_mask_op(inst, sources[0], types)
                                 && !is_mask_op(inst, sources[1], types)
                                 && let (Some(p0), Some(p1)) = (
                                     operand_pc_val(inst, sources[0], &state),
                                     operand_pc_val(inst, sources[1], &state),
                                 ) {
-                                meet_pc(p0, p1)
+                                let met = meet_pc(p0, p1);
+                                match met {
+                                    PcVal::Top => (PcVal::Top, None),
+                                    PcVal::PcLo {
+                                        exact_lo,
+                                        base_delta,
+                                        island,
+                                        ..
+                                    } if island.is_some()
+                                        || exact_lo.is_some()
+                                        || base_delta.is_some() =>
+                                    {
+                                        (met, dst_exec)
+                                    }
+                                    PcVal::PcHi { .. } => (met, dst_exec),
+                                    _ => (PcVal::Bottom, None),
+                                }
                             } else {
-                                PcVal::Bottom
+                                (PcVal::Bottom, None)
                             };
-                            apply_vgpr(
-                                inst,
-                                dst_val,
-                                computed,
-                                None,
-                                &mut state,
-                                &mut vgpr_exec,
-                                &mut exec_dom,
-                                &mut changed,
-                            );
+                            if state_of(&state, dst_val) != next {
+                                state.insert(dst_val, next);
+                                changed = true;
+                            }
+                            if vgpr_exec.get(&dst_val).copied().flatten() != next_exec {
+                                vgpr_exec.insert(dst_val, next_exec);
+                                changed = true;
+                            }
                         }
                         "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" => {
                             let (Some(dst_val), sources) = (vgpr_dst(inst), operands(inst)) else {
