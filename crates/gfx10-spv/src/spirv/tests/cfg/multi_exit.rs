@@ -701,11 +701,12 @@ fn a_carried_operand_from_a_dead_scc_stays_refused_by_name() {
 }
 
 #[test]
-fn a_successor_shared_outside_the_join_stays_refused_by_name() {
+fn a_successor_shared_outside_the_join_splits_and_executes() {
     // if (s0 == 0) goto A ; do { if (s1 == 0) goto A; s5 += 2; s4 += 1 }
     // while (s4 != 3) ; J: store ; A: s5 += 7 -> J
-    // A is a successor and is also reached from before the loop, but A is
-    // not the join: the dispatch cannot own it.
+    // A is a non-join loop exit successor also reached from before the loop,
+    // exiting solely to J: pre-SSA tail-splitting clones A for the loop exit
+    // while keeping the pre-loop edge on original A.
     let mut words = vec![
         s_mov_imm(5, 0),        // 0
         s_mov_imm(4, 0),        // 1
@@ -723,6 +724,113 @@ fn a_successor_shared_outside_the_join_stays_refused_by_name() {
     words.extend([
         s_add_u32_imm(5, 5, 7), // 15: A
         s_branch(-7),           // 16: -> J (10)
+    ]);
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("tail-split shared successor plans");
+    assert_eq!(plan.loops[0].successors.len(), 2);
+    let module = emit_split("loop_multi_exit_shared_succ", &program);
+    assert_eq!(run_cfg_shader(&module, 0, 1), Some(7), "pre-loop P -> A -> J");
+    assert_eq!(run_cfg_shader(&module, 1, 0), Some(7), "loop break H -> A' -> J");
+    assert_eq!(run_cfg_shader(&module, 1, 1), Some(6), "loop latch -> J");
+}
+
+#[test]
+fn pre_loop_shared_exit_topology_splits_and_executes_all_three_paths() {
+    // Observed #157 topology:
+    //   b30 -> {b33 (split loop header), b31}
+    //   b31 -> b56
+    //   b33 -> {b37, b34} -> b39
+    //   b39 -> {b32 (latch), b40}
+    //   b32 -> {b56, b33}
+    //   b40 -> b41 ; b56 -> b41 ; b41: store s5 ; end
+    let mut words = vec![
+        s_mov_imm(5, 10),        // 0:  b30: s5 = 10
+        s_mov_imm(4, 0),         // 1:       s4 = 0
+        s_cmp_eq_imm(0, 0),      // 2:       scc = (s0 == 0)
+        s_cbranch_scc1(14),      // 3:       -> b31 (18), fallthrough -> b33 (4)
+        s_cmp_eq_imm(1, 0),      // 4:  b33: loop header: scc = (s1 == 0)
+        s_cbranch_scc1(2),       // 5:       -> b37 (8), fallthrough -> b34 (6)
+        s_add_u32_imm(5, 5, 3),  // 6:  b34: s5 += 3
+        s_branch(1),             // 7:       -> b39 (9)
+        s_add_u32_imm(5, 5, 5),  // 8:  b37: s5 += 5 (falls through to b39 at 9)
+        s_add_u32_imm(4, 4, 1),  // 9:  b39: s4 += 1
+        s_cmp_eq_imm(0, 1),      // 10:      scc = (s0 == 1)
+        s_cbranch_scc1(4),       // 11:      -> b40 (16), fallthrough -> b32 (12)
+        s_cmp_lg_imm(4, 3),      // 12: b32: scc = (s4 != 3)
+        s_cbranch_scc1(-10),     // 13:      -> b33 (4), fallthrough -> b56 (14)
+        s_add_u32_imm(5, 5, 7),  // 14: b56: s5 += 7
+        s_branch(4),             // 15:      -> b41 (20)
+        s_add_u32_imm(5, 5, 20), // 16: b40: s5 += 20
+        s_branch(2),             // 17:      -> b41 (20)
+        s_mov_imm(5, 60),        // 18: b31: s5 = 60
+        s_branch(-6),            // 19:      -> b56 (14)
+    ];
+    words.extend(STORE_S5); // 20..23: b41: store s5
+    words.push(S_ENDPGM); // 24
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("pre-loop shared exit must plan");
+    assert_eq!(plan.loops.len(), 1);
+    assert_eq!(plan.loops[0].successors.len(), 2);
+    assert!(
+        plan.merges.iter().any(|merge| merge.dispatch_x),
+        "loop dispatches through a private dispatch_x before b41"
+    );
+    let module = emit_split("loop_multi_exit_pre_loop_shared_g157", &program);
+    assert_split_headers(&module);
+    assert_eq!(
+        run_cfg_shader(&module, 0, 0),
+        Some(67),
+        "b31 -> b56 -> b41"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 1, 0),
+        Some(35),
+        "b33 -> b37 -> b39 -> b40 -> b41"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 1, 1),
+        Some(33),
+        "b33 -> b34 -> b39 -> b40 -> b41"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 2, 0),
+        Some(32),
+        "(b33 -> b37 -> b39 -> b32)*3 -> b56' -> b41"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 2, 1),
+        Some(26),
+        "(b33 -> b34 -> b39 -> b32)*3 -> b56' -> b41"
+    );
+}
+
+#[test]
+fn an_unclonable_shared_successor_stays_refused_by_name() {
+    // if (s0 == 0) goto A ; do { if (s1 == 0) goto A; s5 += 2; s4 += 1 }
+    // while (s4 != 3) ; J: store ; end ; A: do { s5 += 7; s6 += 1 } while (s6 != 2) ; -> J
+    // A is itself a loop header (contains a back-edge), so pre-SSA tail-splitting
+    // leaves it untouched and cfg::plan refuses it as "loop exit successor is shared".
+    let mut words = vec![
+        s_mov_imm(5, 0),        // 0
+        s_mov_imm(4, 0),        // 1
+        s_mov_imm(6, 0),        // 2
+        s_cmp_eq_imm(0, 0),     // 3: P
+        s_cbranch_scc1(11),     // 4: -> A (16)
+        s_cmp_eq_imm(1, 0),     // 5: H
+        s_cbranch_scc1(9),      // 6: -> A (16)
+        s_add_u32_imm(5, 5, 2), // 7
+        s_add_u32_imm(4, 4, 1), // 8
+        s_cmp_lg_imm(4, 3),     // 9
+        s_cbranch_scc1(-6),     // 10: -> H (5)
+    ];
+    words.extend(STORE_S5); // 11..14: J
+    words.push(S_ENDPGM); // 15
+    words.extend([
+        s_add_u32_imm(5, 5, 7), // 16: A (self-loop header)
+        s_add_u32_imm(6, 6, 1), // 17
+        s_cmp_lg_imm(6, 2),     // 18
+        s_cbranch_scc1(-4),     // 19: -> A (16)
+        s_branch(-10),          // 20: -> J (11)
     ]);
     let program = build(&words, false);
     assert_eq!(

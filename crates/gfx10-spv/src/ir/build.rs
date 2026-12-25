@@ -5,6 +5,7 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
 use super::cfg::{
     NONE, contains, idoms, link, liveness, rename, reverse_postorder, split_irreducible,
+    split_shared_loop_exits,
 };
 use super::effects::effects;
 use super::types::{Block, Exit, Inst, PARKED, Program, Reg};
@@ -258,6 +259,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         }
     }
     split_irreducible(&mut blocks)?;
+    split_shared_loop_exits(&mut blocks);
 
     Ok(rename(blocks, wave64, vgprs, code.to_vec(), code_intervals))
 }

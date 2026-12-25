@@ -1480,30 +1480,71 @@ fn part_2c_adversarial_refusals_keep_exact_names() {
     // 2) Multi-exit loop inside a `selection_x` arm whose non-join successor `A`
     //    is also branched to directly from `H_sel` outside the loop:
     //    `0 -> {M, 1}`; `1 -> {LH, A}`; `LH -> {A, M}`; `A -> M`.
-    //    (Note: `record_outer_sel`'s mixed-`outer_sel` mismatch in `cfg.rs` is an
-    //    internal defensive invariant unreachable in a reducible CFG without
-    //    hitting `"selection merge is shared"`.)
-    let words_shared_arm_succ = vec![
+    //    Pre-SSA tail-splitting (#157) clones `A` for the loop exit so the shape
+    //    now plans, emits, and executes cleanly across all paths.
+    let mut words_shared_arm_succ = vec![
         s_mov_imm(5, 0),         // 0
         s_mov_imm(4, 0),         // 1
         s_cmp_eq_imm(0, 0),      // 2: 0
-        s_cbranch_scc1(10),      // 3: -> M (14)
+        s_cbranch_scc1(11),      // 3: -> M (15)
         s_cmp_eq_imm(1, 0),      // 4: 1 (H_sel)
-        s_cbranch_scc1(6),       // 5: -> A (12)
-        s_add_u32_imm(4, 4, 1),  // 6: LH
-        s_cmp_eq_imm(0, 1),      // 7
-        s_cbranch_scc1(3),       // 8: -> A (12)
-        s_cmp_lg_imm(4, 3),      // 9: latch
-        s_cbranch_scc1(-5),      // 10: -> LH (6)
-        s_branch(2),             // 11: -> M (14)
-        s_add_u32_imm(5, 5, 7),  // 12: A
-        s_branch(0),             // 13: -> M (14)
-        s_add_u32_imm(5, 5, 50), // 14: M
-        S_ENDPGM,                // 15
+        s_cbranch_scc1(7),       // 5: -> A (13)
+        s_add_u32_imm(5, 5, 2),  // 6: LH
+        s_add_u32_imm(4, 4, 1),  // 7
+        s_cmp_eq_imm(0, 1),      // 8
+        s_cbranch_scc1(3),       // 9: -> A (13)
+        s_cmp_lg_imm(4, 3),      // 10: latch
+        s_cbranch_scc1(-6),      // 11: -> LH (6)
+        s_branch(2),             // 12: -> M (15)
+        s_add_u32_imm(5, 5, 7),  // 13: A
+        s_branch(0),             // 14: -> M (15)
+        s_add_u32_imm(5, 5, 50), // 15: M
     ];
+    words_shared_arm_succ.extend(STORE_S5);
+    words_shared_arm_succ.push(S_ENDPGM);
     let prog_shared_arm_succ = build(&words_shared_arm_succ, false);
+    let module = emit_split("part_2c_shared_arm_succ_split", &prog_shared_arm_succ);
+    assert_eq!(run_cfg_shader(&module, 0, 0), Some(50), "0 -> M");
+    assert_eq!(run_cfg_shader(&module, 2, 0), Some(57), "0 -> 1 -> A -> M");
     assert_eq!(
-        compute_refusal(&prog_shared_arm_succ, 4),
+        run_cfg_shader(&module, 1, 1),
+        Some(59),
+        "0 -> 1 -> LH -> A' -> M"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 2, 1),
+        Some(56),
+        "0 -> 1 -> LH*3 -> M"
+    );
+
+    // 3) Unclonable variant of (2): `A` roots a 17-block tail exceeding the
+    //    pre-SSA tail-split block cap, so it stays refused as
+    //    "loop exit successor is shared".
+    let mut words_unclonable_shared_arm_succ = vec![
+        s_mov_imm(5, 0),        // 0
+        s_mov_imm(4, 0),        // 1
+        s_cmp_eq_imm(0, 0),     // 2: 0
+        s_cbranch_scc1(25),     // 3: -> M (29)
+        s_cmp_eq_imm(1, 0),     // 4: 1 (H_sel)
+        s_cbranch_scc1(6),      // 5: -> A (12)
+        s_add_u32_imm(4, 4, 1), // 6: LH
+        s_cmp_eq_imm(0, 1),     // 7
+        s_cbranch_scc1(3),      // 8: -> A (12)
+        s_cmp_lg_imm(4, 3),     // 9: latch
+        s_cbranch_scc1(-5),     // 10: -> LH (6)
+        s_branch(17),           // 11: -> M (29)
+    ];
+    // 12..28: 17 single-instruction jump blocks forming an over-cap tail to M (29).
+    for _ in 0..17 {
+        words_unclonable_shared_arm_succ.push(s_branch(0));
+    }
+    words_unclonable_shared_arm_succ.extend([
+        s_add_u32_imm(5, 5, 50), // 29: M
+        S_ENDPGM,                // 30
+    ]);
+    let prog_unclonable = build(&words_unclonable_shared_arm_succ, false);
+    assert_eq!(
+        compute_refusal(&prog_unclonable, 4),
         "loop exit successor is shared"
     );
 }
