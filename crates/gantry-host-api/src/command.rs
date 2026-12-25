@@ -527,7 +527,9 @@ pub struct RenderPassDesc<'a> {
     pub colors: &'a [ColorAttachment],
     /// The depth/stencil attachment, or none.
     pub depth: Option<DepthAttachment>,
-    /// The area rendered; `None` means the whole of the first attachment.
+    /// The area rendered; `None` means the whole of the first attachment, and
+    /// `Some` with a non-empty rectangle is required when the pass has no
+    /// attachments.
     pub area: Option<Rect>,
 }
 
@@ -567,7 +569,9 @@ pub struct RenderPassDescEx<'a> {
     pub colors: &'a [Option<ColorAttachment>],
     /// Optional depth/stencil attachment.
     pub depth: Option<DepthAttachment>,
-    /// Render area in texels, or `None` for the whole first present attachment.
+    /// Render area in texels, or `None` for the whole first present attachment;
+    /// `Some` with a non-empty rectangle is required when the pass has no
+    /// attachments.
     pub area: Option<Rect>,
 }
 

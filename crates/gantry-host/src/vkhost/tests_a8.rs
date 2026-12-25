@@ -755,6 +755,7 @@ fn caps() -> GraphicsCaps {
         color_samples: vk::SampleCountFlags::TYPE_1,
         depth_samples: vk::SampleCountFlags::TYPE_1,
         stencil_samples: vk::SampleCountFlags::TYPE_1,
+        no_attachments_samples: vk::SampleCountFlags::TYPE_1,
         depth_clamp: true,
         fill_mode_non_solid: true,
         independent_blend: true,

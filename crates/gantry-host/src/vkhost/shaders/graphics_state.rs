@@ -24,6 +24,7 @@ pub(crate) struct GraphicsCaps {
     pub(crate) color_samples: vk::SampleCountFlags,
     pub(crate) depth_samples: vk::SampleCountFlags,
     pub(crate) stencil_samples: vk::SampleCountFlags,
+    pub(crate) no_attachments_samples: vk::SampleCountFlags,
     pub(crate) depth_clamp: bool,
     pub(crate) fill_mode_non_solid: bool,
     pub(crate) independent_blend: bool,
@@ -567,6 +568,12 @@ pub(crate) fn graphics_state_with_ex(
         }
         None => (vk::Format::UNDEFINED, vk::Format::UNDEFINED),
     };
+    if active_target_count == 0
+        && base.depth_format.is_none()
+        && !caps.no_attachments_samples.contains(samples)
+    {
+        return Err(GpuError::Unsupported("sample count"));
+    }
 
     // Rasteriser. D3D12 clamps depth when it does not clip it.
     let polygon_mode = match base.raster.fill {

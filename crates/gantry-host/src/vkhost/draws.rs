@@ -376,11 +376,12 @@ fn same_subresource(a: &Attached, b: &Attached) -> bool {
 /// Check render pass `desc`, resolving each view through `lookup` (a stale
 /// view is its `InvalidHandle`), and plan its rendering instance.
 ///
-/// `MockHost`'s rows come first, in its order and words: some attachment,
-/// each colour view colour and of a render target, the depth view depth and
-/// of a depth target, one sample count, a non-empty render area inside every
-/// attachment's mip. Then Vulkan's: the colour attachment count, each
-/// attachment's shape, usage and operations, no read-only depth, both planes of a stencil format, a depth clear inside
+/// `MockHost`'s rows come first, in its order and words: some attachment or
+/// an explicit render area, each colour view colour and of a render target,
+/// the depth view depth and of a depth target, one sample count, a non-empty
+/// render area inside every attachment's mip. Then Vulkan's: the colour
+/// attachment count, each attachment's shape, usage and operations, no
+/// read-only depth, both planes of a stencil format, a depth clear inside
 /// `0..=1`, and each subresource in one attachment only.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pass_plan(
@@ -403,7 +404,7 @@ pub(crate) fn pass_plan_ex(
     caps: &DrawCaps,
     lookup: impl Fn(TextureViewId) -> GpuResult<Attached>,
 ) -> GpuResult<PassPlan> {
-    if desc.is_empty() {
+    if desc.is_empty() && desc.area.is_none() {
         return invalid("render pass has no attachments");
     }
     let mut samples = None;
@@ -475,6 +476,20 @@ pub(crate) fn pass_plan_ex(
     // Vulkan's rows.
     if desc.colors.len() > caps.max_color_attachments as usize {
         return unsupported("render target count");
+    }
+    if all.is_empty() {
+        let [max_width, max_height, _] = caps.max_framebuffer;
+        let in_bounds = area
+            .x
+            .checked_add(area.width)
+            .is_some_and(|end| end <= max_width)
+            && area
+                .y
+                .checked_add(area.height)
+                .is_some_and(|end| end <= max_height);
+        if !in_bounds {
+            return unsupported("render area exceeds the framebuffer limits");
+        }
     }
     let mut color_ops = Vec::with_capacity(colors.len());
     for slot in &colors {
