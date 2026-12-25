@@ -66,7 +66,7 @@ use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
     SamplerDesc,
 };
-use gantry_host_api::device::{AdapterInfo, Api, DeviceInfo, Features};
+use gantry_host_api::device::{AdapterInfo, Api, DeviceInfo, Features, MemoryBudgetUsage};
 use gantry_host_api::mock::MockHost;
 use gantry_host_api::pipeline::{
     ComputePipelineDesc, DepthState, GraphicsPipelineDesc, GraphicsPipelineDescEx,
@@ -78,6 +78,7 @@ use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SurfaceTarget, SwapchainDesc};
+use gantry_host_api::trace::RecordingHost;
 use gantry_host_api::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GpuAddress, GpuError,
     GpuResult, GraphicsPipelineId, HostGpu, MappedRange, RootSignatureId, SwapchainId,
@@ -391,6 +392,9 @@ struct Probe {
     /// Whether the probe implements `create_graphics_pipeline_ex` (false keeps
     /// the trait's default `Unsupported("subgroup size")`).
     graphics_subgroup_sizes: bool,
+    /// Optional live memory budget usage override for testing the `Some` path
+    /// through forwarding wrappers (`None` forwards to `self.inner`).
+    memory_budget_usage: Option<MemoryBudgetUsage>,
 }
 
 impl Probe {
@@ -432,6 +436,7 @@ impl Probe {
             lists: Mutex::new(HashMap::new()),
             meshes: None,
             graphics_subgroup_sizes: false,
+            memory_budget_usage: None,
         }
     }
 
@@ -448,6 +453,12 @@ impl Probe {
     /// widths 32 and 64, refusing invalid arguments and unsupported widths).
     fn with_graphics_subgroup_sizes(mut self) -> Self {
         self.graphics_subgroup_sizes = true;
+        self
+    }
+
+    /// The same host returning a live `MemoryBudgetUsage` snapshot.
+    fn with_memory_budget_usage(mut self, usage: MemoryBudgetUsage) -> Self {
+        self.memory_budget_usage = Some(usage);
         self
     }
 
@@ -585,6 +596,11 @@ impl HostGpu for Probe {
 
     fn features(&self) -> &Features {
         &self.features
+    }
+
+    fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        self.memory_budget_usage
+            .or_else(|| self.inner.memory_budget_usage())
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
@@ -1910,4 +1926,36 @@ fn the_graphics_subgroup_size_case_runs_on_default_and_opted_in_probes() {
         "graphics_subgroup_size_is_validated_and_optional",
     );
     assert_eq!(Requests::get(&seen_opt_in.refused_modules), 0);
+}
+
+#[test]
+fn memory_budget_usage_forwards_none_and_some_through_wrappers() {
+    // MockHost inherits the trait default (`None`).
+    let mock = MockHost::new();
+    assert_eq!(mock.memory_budget_usage(), None);
+
+    // Without an override, Probe forwards `None` from its inner MockHost.
+    let seen = Arc::new(Requests::default());
+    let plain = Probe::new(strict(Api::Vulkan, false), &seen);
+    assert_eq!(plain.memory_budget_usage(), None);
+    let plain_dyn: Box<dyn HostGpu> = Box::new(plain);
+    assert_eq!(plain_dyn.memory_budget_usage(), None);
+
+    // With an override, Probe exposes `Some(...)` directly, through
+    // `Box<dyn HostGpu>`, and through `RecordingHost` without marking the
+    // recording unrepresentable.
+    let expected = MemoryBudgetUsage {
+        device_local_usage: 3 << 30,
+        device_local_budget: 12 << 30,
+    };
+    let configured =
+        Probe::new(strict(Api::Vulkan, false), &seen).with_memory_budget_usage(expected);
+    assert_eq!(configured.memory_budget_usage(), Some(expected));
+
+    let boxed: Box<dyn HostGpu> = Box::new(configured);
+    assert_eq!(boxed.memory_budget_usage(), Some(expected));
+
+    let recorder = RecordingHost::new(boxed);
+    assert_eq!(recorder.memory_budget_usage(), Some(expected));
+    assert!(recorder.trace().is_ok());
 }
