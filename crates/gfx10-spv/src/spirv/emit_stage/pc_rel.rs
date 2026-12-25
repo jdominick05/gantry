@@ -176,6 +176,24 @@ impl StageEmit<'_> {
         self.check_pc_rel_reads_inner(inst, offset, name)
     }
 
+    pub(super) fn zero_pc_hi_move_src(&self, inst: &Inst) -> Option<Value> {
+        let &Operand::Scalar { code, dwords: 1 } = operands(inst).first()? else {
+            return None;
+        };
+        if code == crate::gfx10::NULL {
+            return None;
+        }
+        let sv = inst.read(Reg::S(code))?;
+        matches!(
+            self.pc_rel.get(sv),
+            Some(PcVal::PcHi {
+                exact_hi: Some(0),
+                vsharp_flags: false,
+            })
+        )
+        .then_some(sv)
+    }
+
     fn check_pc_rel_reads_inner(
         &self,
         inst: &Inst,
@@ -191,11 +209,15 @@ impl StageEmit<'_> {
                 });
             }
             "s_mov_b32" => {
-                if let [(reg, val)] = inst.writes.as_slice()
-                    && is_ordinary_scalar(*reg)
-                    && self.ty(*val) != Ty::Bool
-                {
-                    return Ok(());
+                if let [(reg, val)] = inst.writes.as_slice() {
+                    if is_ordinary_scalar(*reg) && self.ty(*val) != Ty::Bool {
+                        return Ok(());
+                    }
+                    if (is_exec_reg(*reg) || is_vcc_reg(*reg) || self.ty(*val) == Ty::Bool)
+                        && self.zero_pc_hi_move_src(inst).is_some()
+                    {
+                        return Ok(());
+                    }
                 }
                 return Err(ShaderError::Unsupported {
                     offset,
