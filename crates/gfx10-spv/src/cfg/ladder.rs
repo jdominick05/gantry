@@ -14,6 +14,9 @@ pub(super) fn is_allowed_synthetic_loop(plan: &Plan, which: usize) -> bool {
     lp.synthetic
         && lp.successors.len() == 1
         && lp.merge >= plan.enclosing.len()
+        && !plan
+            .immediate_outer_loop(which)
+            .is_some_and(|outer_idx| !plan.loops[outer_idx].body[lp.after])
         && plan
             .merges
             .iter()
@@ -31,10 +34,10 @@ pub(super) fn is_allowed_multi_exit_ladder_loop(
     if !lp.synthetic || lp.successors.len() <= 1 || lp.merge < n {
         return false;
     }
-    if plan
-        .immediate_outer_loop(which)
-        .is_some_and(|outer_idx| lp.successors.contains(&plan.loops[outer_idx].header))
-    {
+    if plan.immediate_outer_loop(which).is_some_and(|outer_idx| {
+        let outer = &plan.loops[outer_idx];
+        lp.successors.contains(&outer.header) || lp.successors.iter().any(|&s| !outer.body[s])
+    }) {
         return false;
     }
     let mb = plan.merge_block(lp.merge);
@@ -340,6 +343,35 @@ pub(super) fn plan_ladders_and_selections(
             return Err(unsupported(
                 blocks[outer_header].offset,
                 "loop continue from nested loop",
+            ));
+        }
+    }
+
+    // Scope escaping inner-loop exits outside ladders (#188, mirroring #164):
+    // refuse fail-closed when an inner loop with a successor outside its
+    // immediate outer loop sits inside a ladder or inside a `LadderStep::Loop`.
+    for (inner_idx, inner_lp) in plan.loops.iter().enumerate() {
+        let Some(outer_idx) = plan.immediate_outer_loop(inner_idx) else {
+            continue;
+        };
+        let outer_lp = &plan.loops[outer_idx];
+        if !inner_lp.successors.iter().any(|&s| !outer_lp.body[s]) {
+            continue;
+        }
+        let in_any_ladder = (0..n).any(|b| {
+            inner_lp.body[b]
+                && (plan.in_ladder[b].is_some()
+                    || plan.ladder_at[b].is_some()
+                    || plan.ladders.iter().any(|ladder| {
+                        ladder.steps.iter().any(|step| {
+                            matches!(*step, LadderStep::Loop(c) if plan.loop_step_owns_block(c, b))
+                        })
+                    }))
+        });
+        if in_any_ladder {
+            return Err(unsupported(
+                blocks[outer_lp.header].offset,
+                "loop exit owned by a nested loop",
             ));
         }
     }

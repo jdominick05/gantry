@@ -501,6 +501,7 @@ pub(super) fn emit_stage_with_emit_options(
         continue_phis: std::cell::RefCell::new(HashMap::new()),
         continue_ladder_preds: std::cell::RefCell::new(HashMap::new()),
         continue_trampolines: std::cell::RefCell::new(HashMap::new()),
+        exit_trampolines: std::cell::RefCell::new(HashMap::new()),
         v4float_type: decls.texel_type,
         v2float_type: decls.v2float_type,
         flip_y: vertex_options.flip_y,
@@ -804,6 +805,11 @@ pub(super) struct StageEmit<'a> {
     /// `Target::Continue(outer)` cases so the continue block is not a switch
     /// case construct, keyed by `(merge_node, outer_loop)`.
     continue_trampolines: std::cell::RefCell<HashMap<(usize, usize), u32>>,
+    /// Trampoline labels emitted inside a multi-exit `OpSwitch` for direct
+    /// outer-loop merge exits (`Target::Block(outer.after)` or
+    /// `Target::Merge(outer.merge)`) so the outer merge block is not named as
+    /// a switch case construct, keyed by `(merge_node, target_node)`.
+    exit_trampolines: std::cell::RefCell<HashMap<(usize, usize), u32>>,
     v4float_type: Option<u32>,
     v2float_type: Option<u32>,
     flip_y: bool,

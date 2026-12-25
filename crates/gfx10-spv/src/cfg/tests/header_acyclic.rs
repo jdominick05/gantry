@@ -504,10 +504,7 @@ fn loop_header_and_unstructured_safety_refusals_keep_exact_names() {
         Exit::Jump(1), // 6 -> 1 (H)
         Exit::End,     // 7
     ]);
-    assert_eq!(
-        refusal(&unladderable_hdr),
-        "loop exit dispatch does not nest"
-    );
+    assert_eq!(refusal(&unladderable_hdr), "selection in a loop header");
 
     // 4. Irreducible control flow stays refused by exact name.
     let irreducible = graph(&[

@@ -1606,6 +1606,6 @@ fn deferred_loop_header_and_shared_bare_end_execute() {
     let prog_h_refuse = build(&unladderable_hdr_words, false);
     assert_eq!(
         compute_refusal(&prog_h_refuse, 2),
-        "loop exit dispatch does not nest"
+        "selection in a loop header"
     );
 }

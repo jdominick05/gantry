@@ -1001,10 +1001,10 @@ fn an_arm_tail_that_is_another_loops_exit_chains_into_dispatch_x() {
 }
 
 #[test]
-fn an_arm_tail_that_is_another_loops_exit_is_refused_under_an_enclosing_loop() {
-    // Finding 1 variant: an enclosing loop Lp (merge T = 8) replaces
-    // the `if` as the construct declaring T; L and N nest inside it
-    // as above, with N's latch falling through to Lp's latch (9).
+fn sequential_inner_loops_exiting_enclosing_loop_plan_while_multi_exit_outer_stays_refused() {
+    // Two sequential inner loops L (header 2) and N (header 5) inside an
+    // ordinary single-exit enclosing loop Lp (merge T = 8) now plan cleanly
+    // under #188: both route their outer exit directly to Lp.merge (8).
     let p = graph(&[
         Exit::Jump(1),
         Exit::Branch {
@@ -1032,7 +1032,58 @@ fn an_arm_tail_that_is_another_loops_exit_is_refused_under_an_enclosing_loop() {
         Exit::End,
         Exit::Jump(1),
     ]);
-    assert_eq!(refusal(&p), "loop exit dispatch does not nest");
+    let structured = plan(&p).expect("sequential 2-level outer-exit loops plan");
+    assert_eq!(structured.loops.len(), 3);
+    assert_eq!(
+        structured
+            .merge_block(structured.loops[1].merge)
+            .dispatch_targets,
+        vec![Target::Block(8), Target::Block(5)]
+    );
+    assert_eq!(
+        structured
+            .merge_block(structured.loops[2].merge)
+            .dispatch_targets,
+        vec![Target::Block(8), Target::Block(9)]
+    );
+
+    // Multi-exit synthetic enclosing loop stays refused fail-closed when an
+    // inner loop escapes directly to one of the outer loop's exits.
+    let multi_exit_outer = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 10,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 3,
+        },
+        Exit::Jump(4),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 6,
+        },
+        Exit::Jump(7),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 9,
+        },
+        Exit::End,
+        Exit::Branch {
+            taken: 1,
+            not_taken: 8,
+        },
+        Exit::End,
+    ]);
+    assert_eq!(
+        refusal(&multi_exit_outer),
+        "loop exit dispatch does not nest"
+    );
 }
 
 #[test]
@@ -1087,11 +1138,11 @@ fn two_multi_exit_loops_sharing_a_join_nest_with_inner_dispatch_x() {
 }
 
 #[test]
-fn a_loop_whose_exits_are_all_owned_by_a_nested_loop_is_refused() {
+fn a_2_level_loop_whose_sole_exit_is_owned_by_an_inner_loop_plans() {
     // 0 -> 1 (outer header) -> 2 (inner header); 2 -> {4 end, 3};
     // 3 (inner latch) -> {2 back, 5}; 5 -> 1 (outer latch). The
-    // outer loop's only raw exit (2 -> 4) is attributed to the inner
-    // loop, so the outer loop has no exit of its own.
+    // outer loop's only raw exit (2 -> 4) originates in an immediate
+    // child loop and targets one unique outside block `4`.
     let p = graph(&[
         Exit::Jump(1),
         Exit::Jump(2),
@@ -1106,7 +1157,330 @@ fn a_loop_whose_exits_are_all_owned_by_a_nested_loop_is_refused() {
         Exit::End,
         Exit::Jump(1),
     ]);
+    let structured = plan(&p).expect("2-level nested exit must plan");
+    assert_eq!(structured.loops.len(), 2);
+    let outer = &structured.loops[0];
+    let inner = &structured.loops[1];
+    assert_eq!(outer.header, 1);
+    assert!(!outer.synthetic);
+    assert_eq!(outer.merge, 4);
+    assert_eq!(outer.after, 4);
+    assert_eq!(outer.successors, vec![4]);
+    assert_eq!(inner.header, 2);
+    assert!(inner.synthetic);
+    assert_eq!(inner.successors, vec![4, 5]);
+    let inner_merge = structured.merge_block(inner.merge);
+    assert_eq!(
+        inner_merge.dispatch_targets,
+        vec![Target::Block(4), Target::Block(5)]
+    );
+}
+
+#[test]
+fn a_3_level_loop_whose_exit_is_owned_by_a_depth_3_inner_loop_is_refused() {
+    // 0 -> 1 (L0) -> 2 (L1) -> 3 (L2); 3 -> {5 (End), 4}; 4 -> {3, 6};
+    // 6 -> {2, 7}; 7 -> 1. L0's sole raw exit (3 -> 5) originates at
+    // depth 3 (not an immediate child of L0) and must stay fail-closed.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Jump(2),
+        Exit::Jump(3),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 6,
+        },
+        Exit::End,
+        Exit::Branch {
+            taken: 2,
+            not_taken: 7,
+        },
+        Exit::Jump(1),
+    ]);
     assert_eq!(refusal(&p), "loop exit owned by a nested loop");
+}
+
+#[test]
+fn a_2_level_loop_with_multiple_inherited_exits_is_refused() {
+    // 0 -> 1 (outer) -> 2 (inner); 2 -> {4 (End), 3}; 3 -> {5 (End), 6};
+    // 6 -> {2, 7}; 7 -> 1. Both raw outer exits originate in L_inner but
+    // target two distinct outside blocks (4 and 5) -> fail-closed.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Jump(2),
+        Exit::Branch {
+            taken: 4,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 5,
+            not_taken: 6,
+        },
+        Exit::End,
+        Exit::End,
+        Exit::Branch {
+            taken: 2,
+            not_taken: 7,
+        },
+        Exit::Jump(1),
+    ]);
+    assert_eq!(refusal(&p), "loop exit owned by a nested loop");
+}
+
+#[test]
+fn an_infinite_nested_loop_without_exits_is_refused_as_no_exit() {
+    // 0 -> 1 (outer) -> 2 (inner); 2 -> {2, 3}; 3 -> 1. Zero raw exits.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Jump(2),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Jump(1),
+    ]);
+    assert_eq!(refusal(&p), "loop without one exit");
+}
+
+#[test]
+fn escaping_inner_loop_in_in_loop_selection_plans_with_unreachable_selection_merge() {
+    // Shape 1B: 0 -> 1 (outer) -> 2 (gate) -> {3 (inner), 5 (outer latch)};
+    // 3 -> {6 (End), 4}; 4 -> {3 (inner back), 7 (inner done)};
+    // 7 -> 1 (outer latch); 5 -> 1 (outer latch); 6: End.
+    // L_inner is nested inside L_outer.body inside gate's arm, owns L_outer's
+    // sole raw exit (3 -> 6), and gets a synthetic merge distinct from L_outer's.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Jump(2),
+        Exit::Branch {
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 7,
+        },
+        Exit::Jump(1),
+        Exit::End,
+        Exit::Jump(1),
+    ]);
+    let structured = plan(&p).expect("Shape 1B must plan");
+    assert_eq!(structured.loops.len(), 2);
+    let outer = &structured.loops[0];
+    let inner = &structured.loops[1];
+    assert_eq!(outer.header, 1);
+    assert!(!outer.synthetic);
+    assert_eq!(outer.merge, 6);
+    assert!(outer.body[3] && outer.body[4]);
+    assert_eq!(inner.header, 3);
+    assert!(inner.synthetic);
+    assert_ne!(inner.merge, outer.merge);
+    assert_eq!(inner.successors, vec![6, 7]);
+    let sel_node = structured.selection[2].expect("gate needs selection merge");
+    assert!(structured.merge_block(sel_node).to_unreachable);
+}
+
+#[test]
+fn single_successor_escaping_inner_loop_is_forced_synthetic_and_wired() {
+    // Any 2-level natural inner loop inside `L_outer.body` must have a path back
+    // to `L_outer`'s latch, so a single-successor escaping inner loop arises
+    // only when a depth-3 child loop owns that back-path while `L_inner` owns
+    // the sole edge `(2, 6)` leaving `L_outer`. Test `discover_loops` directly
+    // to pin the forced `inner.synthetic = true` guard (`VUID-StandaloneSpirv-
+    // OpLoopMerge-04651`) and `next`/`from_merges`/`exit_parent` wiring for
+    // both ordinary and preheader-bypass synthetic outer loops.
+    let discover = |p: &Program| {
+        let blocks = &p.blocks;
+        let n = blocks.len();
+        let entry_preheader = blocks.iter().any(|b| b.exit.successors().contains(&0));
+        let order = crate::ir::reverse_postorder(blocks);
+        let mut index = vec![usize::MAX; n];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        let idom = crate::ir::idoms(blocks, &order, &index);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            let parent = idom[b];
+            if parent == b || parent == usize::MAX {
+                return false;
+            }
+            b = parent;
+        };
+        loops::discover_loops(blocks, entry_preheader, &index, &dominates)
+            .expect("discover_loops must succeed")
+    };
+
+    // 1. Ordinary outer loop (header 1, merge 6) enclosing single-successor
+    //    inner loop (header 2, sole attributed exit 6, dominates(2, 6) == true).
+    let ordinary = graph(&[
+        Exit::Jump(1),
+        Exit::Jump(2),
+        Exit::Branch {
+            taken: 6,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 2,
+        },
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let disc = discover(&ordinary);
+    assert_eq!(disc.loops.len(), 3);
+    let outer = &disc.loops[0];
+    let inner = &disc.loops[1];
+    assert_eq!(outer.header, 1);
+    assert!(!outer.synthetic);
+    assert_eq!(outer.merge, 6);
+    assert_eq!(outer.successors, vec![6]);
+    assert_eq!(inner.header, 2);
+    assert_eq!(inner.successors, vec![6]);
+    assert!(inner.synthetic, "single-exit escaping inner must be forced synthetic");
+    assert_ne!(inner.merge, outer.merge);
+    let s_inner = disc
+        .merges
+        .iter()
+        .find(|m| m.node == inner.merge)
+        .expect("S_inner merge");
+    assert_eq!(s_inner.next, Target::Block(6));
+    assert_eq!(disc.exit_parent.get(&(2, 6)), Some(&inner.merge));
+
+    // 2. Preheader-bypass synthetic single-exit outer loop (`0 -> {1, 6}`):
+    //    `S_inner.next` chains into `Target::Merge(S_outer)`, `S_outer.from_merges`
+    //    contains `S_inner`, and `exit_parent[(2, 6)]` resolves to `S_outer`.
+    let synthetic_outer = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::Jump(2),
+        Exit::Branch {
+            taken: 6,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 2,
+        },
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let disc_syn = discover(&synthetic_outer);
+    let outer_syn = &disc_syn.loops[0];
+    let inner_syn = &disc_syn.loops[1];
+    assert!(outer_syn.synthetic);
+    assert_eq!(outer_syn.successors, vec![6]);
+    assert!(inner_syn.synthetic);
+    assert_eq!(inner_syn.successors, vec![6]);
+    assert_ne!(inner_syn.merge, outer_syn.merge);
+    let s_outer = disc_syn
+        .merges
+        .iter()
+        .find(|m| m.node == outer_syn.merge)
+        .expect("S_outer merge");
+    let s_inner_syn = disc_syn
+        .merges
+        .iter()
+        .find(|m| m.node == inner_syn.merge)
+        .expect("S_inner merge");
+    assert_eq!(s_inner_syn.next, Target::Merge(outer_syn.merge));
+    assert_eq!(s_outer.from_merges, vec![inner_syn.merge]);
+    assert_eq!(disc_syn.exit_parent.get(&(2, 6)), Some(&outer_syn.merge));
+}
+
+#[test]
+fn single_successor_escaping_inner_under_multi_exit_outer_is_refused() {
+    // Multi-exit outer loop (header 1, exits [7, 6]) enclosing a single-
+    // successor inner loop (header 2, sole attributed exit [6], dominates(2, 6)
+    // == true): `discover_loops` forces `L_inner.synthetic = true` and wires
+    // `S_inner` into `S_outer.from_merges`, and `analyze_multi_exit_loops`
+    // refuses `S_outer` at header 1 (offset 4) as `"loop exit dispatch does not nest"`.
+    let p = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 7,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 6,
+        },
+        Exit::End,
+        Exit::End,
+    ]);
+    let blocks = &p.blocks;
+    let n = blocks.len();
+    let order = crate::ir::reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let idom = crate::ir::idoms(blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        let parent = idom[b];
+        if parent == b || parent == usize::MAX {
+            return false;
+        }
+        b = parent;
+    };
+    let disc = loops::discover_loops(blocks, false, &index, &dominates)
+        .expect("discover_loops succeeds before dispatch refusal");
+    assert!(disc.loops[0].synthetic);
+    assert_eq!(disc.loops[0].successors, vec![7, 6]);
+    assert!(disc.loops[1].synthetic);
+    assert_eq!(disc.loops[1].successors, vec![6]);
+    let s_outer = disc
+        .merges
+        .iter()
+        .find(|m| m.node == disc.loops[0].merge)
+        .expect("S_outer");
+    assert_eq!(s_outer.from_merges, vec![disc.loops[1].merge]);
+
+    let err = plan(&p).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                offset: 4,
+                what: "loop exit dispatch does not nest",
+            }
+        ),
+        "expected S_outer (offset 4) refusal, got {err:?}"
+    );
 }
 
 #[test]
