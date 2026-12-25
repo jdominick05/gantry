@@ -230,6 +230,15 @@ fn placements_need_a_mapping_and_a_dword_aligned_address() {
     let device = BufferDesc::new(16, BufferUsage::VERTEX);
     assert_eq!(check_placement(&device, 0x1000, None), Ok(()));
     assert_eq!(check_placement(&upload(16), 0x1000, Some(BASE)), Ok(()));
+    // Canonical low-half and sign-extended high-half 48-bit ranges are accepted.
+    assert_eq!(
+        check_placement(&device, 0x0000_7FFF_FFFF_FFF0, None),
+        Ok(())
+    );
+    assert_eq!(
+        check_placement(&device, 0xFFFF_8000_0000_1000, None),
+        Ok(())
+    );
     assert_eq!(
         check_placement(&upload(16), 0x1000, None),
         Err(GpuError::Unsupported("host-visible memory"))
@@ -238,6 +247,20 @@ fn placements_need_a_mapping_and_a_dword_aligned_address() {
         assert_eq!(
             check_placement(&device, address, None),
             Err(GpuError::Unsupported("dword-aligned buffer address"))
+        );
+    }
+    // Non-canonical 48-bit addresses and ranges crossing the VA hole or u64::MAX are rejected.
+    let wide = BufferDesc::new(32, BufferUsage::VERTEX);
+    for (desc, address) in [
+        (&device, 0x0001_0000_0000_1000),
+        (&device, 0x0000_8000_0000_0000),
+        (&wide, 0x0000_7FFF_FFFF_FFF0),
+        (&wide, 0xFFFF_FFFF_FFFF_FFF0),
+    ] {
+        assert_eq!(
+            check_placement(desc, address, None),
+            Err(GpuError::Unsupported("buffer address above 48 bits")),
+            "address {address:#018x}"
         );
     }
 }
@@ -1301,8 +1324,91 @@ fn buffer_table_resolves_live_addresses_and_drops_destroyed() {
     assert_ne!(c, a);
     assert_eq!(table.resolve_address(0x1004), Some((c, 4, upload(32))));
 
+    // Same-base placed aliases coexist: destroying one keeps the other resolvable,
+    // and a shorter alias never shadows a longer one past the shorter alias's end.
+    let alias_long = table.insert_with_address(upload(128), None, 0x1000, "alias_long");
+    assert_eq!(table.resolve_address(0x1004), Some((c, 4, upload(32))));
+    assert_eq!(
+        table.resolve_address(0x1050),
+        Some((alias_long, 0x50, upload(128)))
+    );
+    assert_eq!(table.destroy(c), Some("c"));
+    assert_eq!(
+        table.resolve_address(0x1004),
+        Some((alias_long, 4, upload(128)))
+    );
+    assert_eq!(
+        table.resolve_address(0x1050),
+        Some((alias_long, 0x50, upload(128)))
+    );
+    assert_eq!(table.destroy(alias_long), Some("alias_long"));
+    assert_eq!(table.resolve_address(0x1000), None);
+    assert!(!table.by_address.contains_key(&0x1000));
+
+    // Nested placed buffer inside a larger outer buffer: addresses inside the
+    // nested span resolve to the nested buffer, while addresses past the nested
+    // buffer's end still fall back to the enclosing outer buffer.
+    let outer = table.insert_with_address(upload(0x400), None, 0x3000, "outer");
+    let inner = table.insert_with_address(upload(0x80), None, 0x3100, "inner");
+    assert_eq!(
+        table.resolve_address(0x3050),
+        Some((outer, 0x50, upload(0x400)))
+    );
+    assert_eq!(
+        table.resolve_address(0x3120),
+        Some((inner, 0x20, upload(0x80)))
+    );
+    assert_eq!(
+        table.resolve_address(0x3180),
+        Some((outer, 0x180, upload(0x400)))
+    );
+    assert_eq!(
+        table.resolve_address(0x33FF),
+        Some((outer, 0x3FF, upload(0x400)))
+    );
+    assert_eq!(table.resolve_address(0x3400), None);
+    assert_eq!(table.destroy(inner), Some("inner"));
+    assert_eq!(
+        table.resolve_address(0x3120),
+        Some((outer, 0x120, upload(0x400)))
+    );
+
     table.drain();
     assert_eq!(table.resolve_address(0x2010), None);
+    assert_eq!(table.resolve_address(0x3050), None);
+}
+
+#[test]
+fn buffer_table_reuses_freed_slots_in_constant_time_and_skips_retired() {
+    let mut table = table();
+    let s0 = table.insert(upload(16), Some(BASE), "s0");
+    let s1 = table.insert(upload(16), Some(BASE), "s1");
+    let s2 = table.insert(upload(16), Some(BASE), "s2");
+    assert_eq!(table.slots.len(), 3);
+
+    // Free s1 then s0; LIFO reuse pops s0 then s1 without growing `slots`.
+    assert_eq!(table.destroy(s1), Some("s1"));
+    assert_eq!(table.destroy(s0), Some("s0"));
+    let r0 = table.insert(upload(32), Some(BASE), "r0");
+    let r1 = table.insert(upload(32), Some(BASE), "r1");
+    assert_eq!(table.slots.len(), 3);
+    assert_eq!(r0.index(), s0.index());
+    assert_eq!(r0.generation(), s0.generation() + 1);
+    assert_eq!(r1.index(), s1.index());
+    assert_eq!(r1.generation(), s1.generation() + 1);
+
+    // Retire s2 at u32::MAX, drain everything, and confirm reused inserts never
+    // reclaim s2 while reusing r0/r1's slots.
+    table.slots[s2.index() as usize].generation = u32::MAX;
+    let drained = table.drain();
+    assert_eq!(drained.len(), 3);
+    let a = table.insert(upload(8), Some(BASE), "a");
+    let b = table.insert(upload(8), Some(BASE), "b");
+    let c = table.insert(upload(8), Some(BASE), "c");
+    assert_ne!(a.index(), s2.index());
+    assert_ne!(b.index(), s2.index());
+    assert_ne!(c.index(), s2.index());
+    assert_eq!(table.slots.len(), 4);
 }
 
 #[test]

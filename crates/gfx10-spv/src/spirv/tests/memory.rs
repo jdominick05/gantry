@@ -5315,3 +5315,324 @@ fn aliased_buffer_store_short_preserves_high_half_address() {
     assert_eq!(mem[&(BUF_BASE + 0x4000)], 0xAAAA_BBBB);
     assert_eq!(mem[&(BUF_BASE + 0x1_4000)], 0x0000_4000);
 }
+
+#[test]
+fn memory_u8_register_pair_and_index_overflow_returns_unsupported() {
+    // Regression test (gantry#122): register-pair / multi-register index
+    // calculations in `emit_stage/memory.rs` must use `checked_add` and fail
+    // closed with `Err(ShaderError::Unsupported { .. })` instead of panicking
+    // in debug builds or wrapping around to register 0 in release builds.
+
+    // 1. 64-bit VGPR pair at v255 (`global_load_dword v2, v[255:256], off`).
+    // Both v0 and v255 are defined so a release wrap to v0 would silently emit.
+    {
+        let mut prog = build(
+            &[
+                0x7E00_0280u32, // v_mov_b32 v0, 0
+                0x7E02_0280,    // v_mov_b32 v1, 0
+                0xDC30_8000,    // global_load_dword v2, v[0:1], off
+                0x027D_0000,
+                0xBF81_0000, // s_endpgm
+            ],
+            false,
+        );
+        let v0_val = prog.blocks[0].insts[0].writes[0].1;
+        let load = &mut prog.blocks[0].insts[2];
+        assert_eq!(load.name(), "global_load_dword");
+        if let Fields::Flat { addr, .. } = &mut load.fields {
+            *addr = Some(Operand::Vector { reg: 255, dwords: 2 });
+        } else {
+            panic!("expected Flat fields");
+        }
+        load.reads.push((Reg::V(255), v0_val));
+        let err = emit_compute(&prog, &no_io(), 4, [1, 1, 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "address component",
+                    ..
+                }
+            ),
+            "expected Unsupported(address component) for v255 flat pair, got {err:?}"
+        );
+    }
+
+    // 2. 64-bit SGPR base pair at s255 (`global_load_dword v2, v0, s[255:256]`).
+    // Both s0 and s255 are defined so a release wrap to s0 would silently emit.
+    {
+        let mut prog = build(
+            &[
+                0x7E00_0280u32, // v_mov_b32 v0, 0
+                0xDC30_8000,    // global_load_dword v2, v0, s[0:1]
+                0x0200_0000,
+                0xBF81_0000, // s_endpgm
+            ],
+            false,
+        );
+        let s0_val = prog.blocks[0].insts[1].read(Reg::S(0)).expect("s0");
+        let load = &mut prog.blocks[0].insts[1];
+        assert_eq!(load.name(), "global_load_dword");
+        if let Fields::Flat { saddr, .. } = &mut load.fields {
+            *saddr = Some(Operand::Scalar {
+                code: 255,
+                dwords: 2,
+            });
+        } else {
+            panic!("expected Flat fields");
+        }
+        load.reads.push((Reg::S(255), s0_val));
+        let err = emit_compute(&prog, &no_io(), 4, [1, 1, 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "address component",
+                    ..
+                }
+            ),
+            "expected Unsupported(address component) for s255 global base, got {err:?}"
+        );
+    }
+
+    // 3. SMEM 64-bit scalar base at s255 (`s_load_dword s4, s[255:256], null`).
+    {
+        let mut prog = build(
+            &[
+                0xF400_0100u32, // s_load_dword s4, s[0:1], null
+                0xFA00_0000,
+                0xBF81_0000, // s_endpgm
+            ],
+            false,
+        );
+        let s0_val = prog.blocks[0].insts[0].read(Reg::S(0)).expect("s0");
+        let load = &mut prog.blocks[0].insts[0];
+        assert_eq!(load.name(), "s_load_dword");
+        if let Fields::Smem { base, .. } = &mut load.fields {
+            *base = Operand::Scalar {
+                code: 255,
+                dwords: 2,
+            };
+        } else {
+            panic!("expected Smem fields");
+        }
+        load.reads.push((Reg::S(255), s0_val));
+        let err = emit_compute(&prog, &no_io(), 4, [1, 1, 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "address component",
+                    ..
+                }
+            ),
+            "expected Unsupported(address component) for s255 smem base, got {err:?}"
+        );
+    }
+
+    // 4. `s_buffer_load_dword` with descriptor base at s254 (`base + 2` overflow).
+    {
+        let mut prog = build(
+            &[
+                0xF420_0100u32, // s_buffer_load_dword s4, s[0:3], null
+                0xFA00_0000,
+                0xBF81_0000, // s_endpgm
+            ],
+            false,
+        );
+        let s0_val = prog.blocks[0].insts[0].read(Reg::S(0)).expect("s0");
+        let s1_val = prog.blocks[0].insts[0].read(Reg::S(1)).expect("s1");
+        let load = &mut prog.blocks[0].insts[0];
+        assert_eq!(load.name(), "s_buffer_load_dword");
+        if let Fields::Smem { base, .. } = &mut load.fields {
+            *base = Operand::Scalar {
+                code: 254,
+                dwords: 4,
+            };
+        } else {
+            panic!("expected Smem fields");
+        }
+        load.reads.push((Reg::S(254), s0_val));
+        load.reads.push((Reg::S(255), s1_val));
+        let err = emit_compute(&prog, &no_io(), 4, [1, 1, 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "buffer size",
+                    ..
+                }
+            ),
+            "expected Unsupported(buffer size) for s254 s_buffer_load_dword, got {err:?}"
+        );
+    }
+
+    // 5. MUBUF `idxen + offen` with `addr = v255` (`addr_reg + u8::from(idxen)` overflow).
+    {
+        let mut words = vec![
+            0x7E00_0280u32, // v_mov_b32 v0, 0
+            0x7E02_0280,    // v_mov_b32 v1, 0
+        ];
+        words.extend(enc_mubuf(
+            0x00C, // buffer_load_dword v2, v[0:1], s[0:3], null idxen offen
+            2,
+            0,
+            0,
+            crate::gfx10::NULL,
+            0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+        ));
+        words.push(0xBF81_0000);
+        let mut prog = build(&words, false);
+        let v0_val = prog.blocks[0].insts[0].writes[0].1;
+        let load = &mut prog.blocks[0].insts[2];
+        assert_eq!(load.name(), "buffer_load_dword");
+        if let Fields::Buffer { addr, .. } = &mut load.fields {
+            *addr = Operand::Vector { reg: 255, dwords: 2 };
+        } else {
+            panic!("expected Buffer fields");
+        }
+        load.reads.push((Reg::V(255), v0_val));
+        let err = emit_compute(&prog, &no_io(), 4, [1, 1, 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "buffer address",
+                    ..
+                }
+            ),
+            "expected Unsupported(buffer address) for v255 idxen+offen mubuf, got {err:?}"
+        );
+    }
+
+    // 6. MUBUF descriptor at s253 (`*rsrc + 3` overflow).
+    {
+        let mut words = vec![0x7E00_0280u32]; // v_mov_b32 v0, 0
+        words.extend(enc_mubuf(
+            0x00C, // buffer_load_dword v2, v0, s[0:3], null
+            2,
+            0,
+            0,
+            crate::gfx10::NULL,
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ));
+        words.push(0xBF81_0000);
+        let mut prog = build(&words, false);
+        let s0_val = prog.blocks[0].insts[1].read(Reg::S(0)).expect("s0");
+        let s1_val = prog.blocks[0].insts[1].read(Reg::S(1)).expect("s1");
+        let s2_val = prog.blocks[0].insts[1].read(Reg::S(2)).expect("s2");
+        let load = &mut prog.blocks[0].insts[1];
+        if let Fields::Buffer { rsrc, .. } = &mut load.fields {
+            *rsrc = Operand::Scalar {
+                code: 253,
+                dwords: 4,
+            };
+        } else {
+            panic!("expected Buffer fields");
+        }
+        load.reads.push((Reg::S(253), s0_val));
+        load.reads.push((Reg::S(254), s1_val));
+        load.reads.push((Reg::S(255), s2_val));
+        let err = emit_compute(&prog, &no_io(), 4, [1, 1, 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "buffer descriptor",
+                    ..
+                }
+            ),
+            "expected Unsupported(buffer descriptor) for s253 mubuf rsrc, got {err:?}"
+        );
+    }
+
+    // 7. MUBUF `buffer_store_dwordx2` with `data = v255` (`reg + i` overflow).
+    {
+        let mut words = vec![
+            0x7E00_0280u32, // v_mov_b32 v0, 0
+            0x7E02_0281,    // v_mov_b32 v1, 1
+        ];
+        words.extend(enc_mubuf(
+            0x01D, // buffer_store_dwordx2 v[0:1], v0, s[0:3], null
+            0,
+            0,
+            0,
+            crate::gfx10::NULL,
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ));
+        words.push(0xBF81_0000);
+        let mut prog = build(&words, false);
+        let v0_val = prog.blocks[0].insts[0].writes[0].1;
+        let store = &mut prog.blocks[0].insts[2];
+        assert_eq!(store.name(), "buffer_store_dwordx2");
+        if let Fields::Buffer { data, .. } = &mut store.fields {
+            *data = Some(Operand::Vector { reg: 255, dwords: 2 });
+        } else {
+            panic!("expected Buffer fields");
+        }
+        store.reads.push((Reg::V(255), v0_val));
+        let err = emit_compute(&prog, &no_io(), 4, [1, 1, 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "store data",
+                    ..
+                }
+            ),
+            "expected Unsupported(store data) for v255 buffer_store_dwordx2, got {err:?}"
+        );
+    }
+
+    // 8. `global_atomic_cmpswap` with `data = v255` (`data_reg + 1` comparator overflow).
+    {
+        let mut prog = build(
+            &[
+                0x7E00_0280u32, // v_mov_b32 v0, 0
+                0x7E02_0281,    // v_mov_b32 v1, 1
+                0xDCC4_8000,    // global_atomic_cmpswap v0, v[0:1], s[0:1]
+                0x0000_0000,
+                0xBF81_0000, // s_endpgm
+            ],
+            false,
+        );
+        let v0_val = prog.blocks[0].insts[0].writes[0].1;
+        let atomic = &mut prog.blocks[0].insts[2];
+        assert_eq!(atomic.name(), "global_atomic_cmpswap");
+        if let Fields::Flat { data, .. } = &mut atomic.fields {
+            *data = Some(Operand::Vector { reg: 255, dwords: 2 });
+        } else {
+            panic!("expected Flat fields");
+        }
+        atomic.reads.push((Reg::V(255), v0_val));
+        let err = emit_compute(&prog, &no_io(), 4, [1, 1, 1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "atomic comparator",
+                    ..
+                }
+            ),
+            "expected Unsupported(atomic comparator) for v255 global_atomic_cmpswap, got {err:?}"
+        );
+    }
+}

@@ -102,7 +102,11 @@ impl StageEmit<'_> {
                 });
             };
             let low = read(writer, Reg::V(*reg))?;
-            let high = read(writer, Reg::V(*reg + 1))?;
+            let high_reg = reg.checked_add(1).ok_or(ShaderError::Unsupported {
+                offset: at,
+                what: "address component",
+            })?;
+            let high = read(writer, Reg::V(high_reg))?;
             self.pack_u64(writer, low, high)
         } else {
             let low = read(writer, Reg::S(saddr))?;
@@ -110,7 +114,11 @@ impl StageEmit<'_> {
                 Some(bits) => self.mask_dword(writer, low, bits, at)?,
                 None => low,
             };
-            let high = read(writer, Reg::S(saddr + 1))?;
+            let high_reg = saddr.checked_add(1).ok_or(ShaderError::Unsupported {
+                offset: at,
+                what: "address component",
+            })?;
+            let high = read(writer, Reg::S(high_reg))?;
             let high = match high_mask {
                 Some(bits) => self.mask_dword(writer, high, bits, at)?,
                 None => high,
@@ -205,9 +213,13 @@ impl StageEmit<'_> {
                 what: class.read_as_data(),
             });
         }
+        let base_hi = base.checked_add(1).ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "address component",
+        })?;
         let address = if let Some(PtrClass::Table(member_index)) = base_class {
             let hi_val = inst
-                .read(Reg::S(base + 1))
+                .read(Reg::S(base_hi))
                 .ok_or(ShaderError::Unsupported {
                     offset: at,
                     what: "address component",
@@ -247,7 +259,7 @@ impl StageEmit<'_> {
             self.pack_u64(writer, lo, hi)
         } else {
             if let Some(class) = inst
-                .read(Reg::S(base + 1))
+                .read(Reg::S(base_hi))
                 .and_then(|value| self.root_ptrs.get(&value))
             {
                 return Err(ShaderError::Unsupported {
@@ -542,10 +554,14 @@ impl StageEmit<'_> {
         base: u8,
         at: usize,
     ) -> Result<u32, ShaderError> {
+        let high_reg = base.checked_add(1).ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "buffer descriptor",
+        })?;
         let high = self.read_scalar_u32(
             defined,
             inst,
-            base + 1,
+            high_reg,
             at,
             "buffer descriptor",
             "buffer descriptor is not defined",
@@ -638,7 +654,13 @@ impl StageEmit<'_> {
             zero64
         };
         let voffset64 = if offen {
-            self.read_mubuf_vgpr64(writer, defined, inst, addr_reg + u8::from(idxen), at)?
+            let voff_reg = addr_reg
+                .checked_add(u8::from(idxen))
+                .ok_or(ShaderError::Unsupported {
+                    offset: at,
+                    what: "buffer address",
+                })?;
+            self.read_mubuf_vgpr64(writer, defined, inst, voff_reg, at)?
         } else {
             zero64
         };
@@ -821,10 +843,14 @@ impl StageEmit<'_> {
             "address component",
             "address component is not defined",
         )?;
+        let high_reg = base.checked_add(1).ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "address component",
+        })?;
         let high_raw = self.read_scalar_u32(
             defined,
             inst,
-            base + 1,
+            high_reg,
             at,
             "address component",
             "address component is not defined",
@@ -882,7 +908,13 @@ impl StageEmit<'_> {
         };
 
         let voffset64 = if offen {
-            self.read_mubuf_vgpr64(writer, defined, inst, addr_reg + u8::from(idxen), at)?
+            let voff_reg = addr_reg
+                .checked_add(u8::from(idxen))
+                .ok_or(ShaderError::Unsupported {
+                    offset: at,
+                    what: "buffer address",
+                })?;
+            self.read_mubuf_vgpr64(writer, defined, inst, voff_reg, at)?
         } else {
             zero64
         };
@@ -1041,6 +1073,10 @@ impl StageEmit<'_> {
                 what: "smem alignment",
             });
         }
+        let base_hi = base.checked_add(1).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "address component",
+        })?;
         if let Some(&PtrClass::Heap(member_index)) = inst
             .read(Reg::S(*base))
             .and_then(|value| self.root_ptrs.get(&value))
@@ -1062,7 +1098,7 @@ impl StageEmit<'_> {
                 .and_then(|v| self.root_ptrs.get(&v)),
             Some(PtrClass::Table(_))
         ) && matches!(
-            inst.read(Reg::S(*base + 1))
+            inst.read(Reg::S(base_hi))
                 .and_then(|v| self.pc_rel.get(v)),
             Some(crate::spirv::pc_rel::PcVal::PcHi {
                 exact_hi: Some(0),
@@ -1197,10 +1233,14 @@ impl StageEmit<'_> {
         // The third descriptor dword is NUM_RECORDS. For stride == 0 it is
         // the byte bound; for stride > 0 (structured) the byte bound is
         // u64(num_records) * u64(stride).
+        let size_reg = base.checked_add(2).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer size",
+        })?;
         let size = self.read_scalar_u32(
             defined,
             inst,
-            *base + 2,
+            size_reg,
             offset,
             "buffer size",
             "buffer size is not defined",
@@ -1553,11 +1593,15 @@ impl StageEmit<'_> {
         let src_val =
             self.read_vdata_u32(writer, defined, inst, data_reg, false, "atomic data", at)?;
         let cmp_val = if spec.compare_exchange {
+            let cmp_reg = data_reg.checked_add(1).ok_or(ShaderError::Unsupported {
+                offset: at,
+                what: "atomic comparator",
+            })?;
             Some(self.read_vdata_u32(
                 writer,
                 defined,
                 inst,
-                data_reg + 1,
+                cmp_reg,
                 false,
                 "atomic comparator",
                 at,
@@ -1792,18 +1836,26 @@ impl StageEmit<'_> {
             soffset_slot,
             offset,
         )?;
+        let size_reg = rsrc.checked_add(2).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer size",
+        })?;
         let size = self.read_scalar_u32(
             defined,
             inst,
-            *rsrc + 2,
+            size_reg,
             offset,
             "buffer size",
             "buffer size is not defined",
         )?;
+        let word3_reg = rsrc.checked_add(3).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer descriptor",
+        })?;
         let word3 = self.read_scalar_u32(
             defined,
             inst,
-            *rsrc + 3,
+            word3_reg,
             offset,
             "buffer descriptor",
             "buffer descriptor is not defined",
@@ -1957,11 +2009,15 @@ impl StageEmit<'_> {
                     });
                 };
                 for i in 0..dwords as usize {
+                    let data_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                        offset,
+                        what: "store data",
+                    })?;
                     let stored = self.read_vdata_u32(
                         writer,
                         defined,
                         inst,
-                        reg + i as u8,
+                        data_reg,
                         false,
                         "store value",
                         offset,
@@ -2389,10 +2445,14 @@ impl StageEmit<'_> {
                     }
                     let mut idx = word_idx;
                     for i in 0..dwords as usize {
+                        let dst_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "load destination",
+                        })?;
                         let (_, value) = inst
                             .writes
                             .iter()
-                            .find(|(r, _)| *r == Reg::V(*reg + i as u8))
+                            .find(|(r, _)| *r == Reg::V(dst_reg))
                             .copied()
                             .ok_or(ShaderError::Unsupported {
                                 offset,
@@ -2424,11 +2484,15 @@ impl StageEmit<'_> {
                     };
                     let mut idx = word_idx;
                     for i in 0..dwords as usize {
+                        let data_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "store data",
+                        })?;
                         let stored = self.read_vdata_u32(
                             writer,
                             defined,
                             inst,
-                            *reg + i as u8,
+                            data_reg,
                             false,
                             "store value",
                             offset,

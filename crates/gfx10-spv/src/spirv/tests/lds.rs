@@ -1656,3 +1656,263 @@ fn aliased_ds_write_b16_preserves_high_half_address() {
     eval_spirv(&module.words, &push, &mut mem);
     assert_eq!(mem[&OUT_BASE], 0xCAFE_BABE);
 }
+
+#[test]
+fn lds_wrapping_dynamic_address_plus_offset_is_treated_as_oob() {
+    // Regression test (gantry#122): dynamic addresses near `u32::MAX` (e.g.
+    // `0xFFFF_FFFC` + offset 4 -> 0, `0xFFFF_FFF8` + offset 8 -> 0,
+    // `0xFFFF_FFFE` + offset 2 -> 0) must NOT wrap into live workgroup memory.
+    // Both stores/atomics (dropped) and loads (return 0, or zero target half
+    // for d16) are tested across a 4-lane wave on dword, multi-dword, atomic,
+    // subword, and addtid forms, validated with `spirv-val --target-env vulkan1.3`
+    // and executed with `eval_spirv_wave`.
+    const OUT_BASE: u64 = 0x1000_0000;
+    const SENTINEL0: u32 = 0x1111_2222;
+    const SENTINEL1: u32 = 0x3333_4444;
+    const SENTINEL2: u32 = 0x5555_6666;
+    const SENTINEL3: u32 = 0x7777_8888;
+    const POISON0: u32 = 0xDEAD_BEEF;
+    const POISON1: u32 = 0xBAD0_CAFE;
+
+    let mut words = vec![
+        // Lane 0 initializes LDS[0..4] (bytes 0, 4, 8, 12) with sentinels.
+        0x7D84_0080u32, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A,    // s_and_saveexec_b64 s[12:13], vcc
+        0x7E02_0280,    // v_mov_b32 v1, 0
+        0x7E04_02FF,
+        SENTINEL0, // v2 = SENTINEL0
+        0x7E06_02FF,
+        SENTINEL1, // v3 = SENTINEL1
+        0x7E08_02FF,
+        SENTINEL2, // v4 = SENTINEL2
+        0x7E0A_02FF,
+        SENTINEL3, // v5 = SENTINEL3
+    ];
+    words.extend(enc_ds(0x00D, 0, 1, 2, 0, 0, 0, false)); // ds_write_b32 LDS[0] = SENTINEL0
+    words.extend(enc_ds(0x00D, 0, 1, 3, 0, 4, 0, false)); // ds_write_b32 LDS[4] = SENTINEL1
+    words.extend(enc_ds(0x00D, 0, 1, 4, 0, 8, 0, false)); // ds_write_b32 LDS[8] = SENTINEL2
+    words.extend(enc_ds(0x00D, 0, 1, 5, 0, 12, 0, false)); // ds_write_b32 LDS[12] = SENTINEL3
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    words.push(0xBF8A_0000); // s_barrier
+
+    // Dynamic per-lane addresses:
+    // v6 = 0xFFFF_FFFC (wraps to 0 with offset:4, to 4 with offset:8)
+    // v7 = 0xFFFF_FFF8 (wraps to 0 with offset:8)
+    // v8 = 0xFFFF_FFFE (wraps to 0 with offset:2)
+    // v9 = lane == 0 ? 0 : 0xFFFF_FFFC (mixed in-bounds + wrapping lane in one wave)
+    words.extend([
+        0x7E0C_02FF,
+        0xFFFF_FFFC, // v6 = 0xFFFF_FFFC
+        0x7E0E_02FF,
+        0xFFFF_FFF8, // v7 = 0xFFFF_FFF8
+        0x7E10_02FF,
+        0xFFFF_FFFE, // v8 = 0xFFFF_FFFE
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0x0212_0C80, // v_cndmask_b32 v9, v6, 0, vcc (wait: src0=0x80=0, src1=v6 -> vcc?v6:0!)
+    ]);
+    // Fix v9: we want lane 0 -> 0, lanes 1..3 -> v6 (0xFFFF_FFFC).
+    // v_cndmask_b32 vdst, src0, vsrc1, vcc computes vcc ? vsrc1 : src0.
+    // With v_cmp_ne_u32 vcc, 0, v0 (0x7D8A_0080): lane 0 has vcc=0 -> src0 (0); lanes 1..3 have vcc=1 -> vsrc1 (v6).
+    words.pop();
+    words.pop();
+    words.extend([
+        0x7D8A_0080, // v_cmp_ne_u32 vcc, 0, v0
+        0x0212_0C80, // v_cndmask_b32 v9, 0, v6, vcc (lane 0: 0, lanes 1..3: 0xFFFF_FFFC)
+        0x7E14_02FF,
+        POISON0, // v10 = POISON0
+        0x7E16_02FF,
+        POISON1, // v11 = POISON1
+        0x7E02_0280, // v1 = 0 (all lanes)
+    ]);
+
+    // Attempt wrapping stores and atomic across all lanes: ALL must be dropped!
+    words.extend(enc_ds(0x00D, 0, 6, 10, 0, 4, 0, false)); // ds_write_b32 v6(0xFFFF_FFFC), v10 offset:4 -> wraps to 0
+    words.extend(enc_ds(0x00D, 0, 7, 10, 0, 8, 0, false)); // ds_write_b32 v7(0xFFFF_FFF8), v10 offset:8 -> wraps to 0
+    words.extend(enc_ds(0x00D, 0, 6, 10, 0, 8, 0, false)); // ds_write_b32 v6(0xFFFF_FFFC), v10 offset:8 -> wraps to 4
+    words.extend(enc_ds(0x04D, 0, 7, 10, 0, 8, 0, false)); // ds_write_b64 v7(0xFFFF_FFF8), v[10:11] offset:8 -> wraps to 0..4
+    words.extend(enc_ds(0x01E, 0, 6, 10, 0, 4, 0, false)); // ds_write_b8 v6(0xFFFF_FFFC), v10 offset:4 -> wraps to byte 0
+    words.extend(enc_ds(0x01F, 0, 8, 10, 0, 2, 0, false)); // ds_write_b16 v8(0xFFFF_FFFE), v10 offset:2 -> wraps to byte 0
+    words.extend(enc_ds(0x01F, 0, 7, 10, 0, 8, 0, false)); // ds_write_b16 v7(0xFFFF_FFF8), v10 offset:8 -> wraps to byte 0
+    words.extend(enc_ds(0x020, 12, 6, 10, 0, 4, 0, false)); // ds_add_rtn_u32 v12, v6(0xFFFF_FFFC), v10 offset:4 -> wraps to 0
+    words.push(0xBF8A_0000); // s_barrier
+
+    // Attempt wrapping loads: ALL wrapping lanes must observe 0; lane 0 on v9 reads LDS[4] = SENTINEL1.
+    words.extend(enc_ds(0x036, 13, 6, 0, 0, 4, 0, false)); // ds_read_b32 v13, v6(0xFFFF_FFFC) offset:4 -> OOB (0)
+    words.extend(enc_ds(0x036, 14, 7, 0, 0, 8, 0, false)); // ds_read_b32 v14, v7(0xFFFF_FFF8) offset:8 -> OOB (0)
+    words.extend(enc_ds(0x076, 15, 7, 0, 0, 8, 0, false)); // ds_read_b64 v[15:16], v7(0xFFFF_FFF8) offset:8 -> OOB ([0, 0])
+    words.extend(enc_ds(0x03A, 17, 6, 0, 0, 4, 0, false)); // ds_read_u8 v17, v6(0xFFFF_FFFC) offset:4 -> OOB (0)
+    words.extend(enc_ds(0x03C, 18, 8, 0, 0, 2, 0, false)); // ds_read_u16 v18, v8(0xFFFF_FFFE) offset:2 -> OOB (0)
+    words.extend([0x7E26_02FF, 0xAAAA_BBBB]); // v19 = 0xAAAA_BBBB
+    words.extend(enc_ds(0x0A7, 19, 7, 0, 0, 8, 0, false)); // ds_read_u16_d16_hi v19, v7(0xFFFF_FFF8) offset:8 -> OOB (0x0000_BBBB)
+    words.extend(enc_ds(0x036, 20, 9, 0, 0, 4, 0, false)); // ds_read_b32 v20, v9 offset:4 (lane 0: SENTINEL1, lanes 1..3: 0)
+
+    // Read back LDS[0] and LDS[4] at valid address 0 to confirm no wrapping write/atomic corrupted LDS!
+    words.extend(enc_ds(0x036, 21, 1, 0, 0, 0, 0, false)); // ds_read_b32 v21, v1(0) offset:0 (must stay SENTINEL0)
+    words.extend(enc_ds(0x036, 22, 1, 0, 0, 4, 0, false)); // ds_read_b32 v22, v1(0) offset:4 (must stay SENTINEL1)
+
+    // Store per-lane results (stride 64 bytes/lane):
+    words.extend([
+        0x3430_0086, // v_lshlrev_b32 v24, 6, v0
+        0xDC70_8000,
+        0x0000_0C18, // +0:  v12 (ds_add_rtn_u32 wrapping)
+        0xDC70_8004,
+        0x0000_0D18, // +4:  v13 (ds_read_b32 0xFFFF_FFFC+4)
+        0xDC70_8008,
+        0x0000_0E18, // +8:  v14 (ds_read_b32 0xFFFF_FFF8+8)
+        0xDC70_800C,
+        0x0000_0F18, // +12: v15 (ds_read_b64 lo)
+        0xDC70_8010,
+        0x0000_1018, // +16: v16 (ds_read_b64 hi)
+        0xDC70_8014,
+        0x0000_1118, // +20: v17 (ds_read_u8 0xFFFF_FFFC+4)
+        0xDC70_8018,
+        0x0000_1218, // +24: v18 (ds_read_u16 0xFFFF_FFFE+2)
+        0xDC70_801C,
+        0x0000_1318, // +28: v19 (ds_read_u16_d16_hi 0xFFFF_FFF8+8)
+        0xDC70_8020,
+        0x0000_1418, // +32: v20 (mixed lane 0 in-bounds, lanes 1..3 wrap)
+        0xDC70_8024,
+        0x0000_1518, // +36: v21 (LDS[0] integrity)
+        0xDC70_8028,
+        0x0000_1618, // +40: v22 (LDS[4] integrity)
+        0xBF81_0000, // s_endpgm
+    ]);
+
+    let program = build(&words, false);
+    let tid = program
+        .inputs
+        .iter()
+        .find(|(r, _)| *r == Reg::V(0))
+        .map(|&(_, v)| v)
+        .expect("tid");
+    let io = Io {
+        inputs: vec![(tid, crate::io::Input::ThreadIdInGroup(0))],
+        ..Io::default()
+    };
+    let module = emit_compute_with_lds(&program, &io, 2, [4, 1, 1], 64)
+        .expect("emit lds wrap guard");
+    dump_module("lds_wrap_guard", &module.words);
+    validate_vulkan_spirv("lds_wrap_guard", &module.words);
+
+    let mut mem = std::collections::BTreeMap::new();
+    let push = [OUT_BASE as u32, (OUT_BASE >> 32) as u32];
+    eval_spirv_wave(&module.words, &push, 4, &mut mem);
+    for lane in 0u32..4 {
+        let base = OUT_BASE + u64::from(lane) * 64;
+        assert_eq!(mem[&base], 0, "lane {lane}: wrapping ds_add_rtn_u32");
+        assert_eq!(mem[&(base + 4)], 0, "lane {lane}: wrapping ds_read_b32 +4");
+        assert_eq!(mem[&(base + 8)], 0, "lane {lane}: wrapping ds_read_b32 +8");
+        assert_eq!(mem[&(base + 12)], 0, "lane {lane}: wrapping ds_read_b64 lo");
+        assert_eq!(mem[&(base + 16)], 0, "lane {lane}: wrapping ds_read_b64 hi");
+        assert_eq!(mem[&(base + 20)], 0, "lane {lane}: wrapping ds_read_u8 +4");
+        assert_eq!(mem[&(base + 24)], 0, "lane {lane}: wrapping ds_read_u16 +2");
+        assert_eq!(
+            mem[&(base + 28)],
+            0x0000_BBBB,
+            "lane {lane}: wrapping ds_read_u16_d16_hi +8"
+        );
+        let expected_mixed = if lane == 0 { SENTINEL1 } else { 0 };
+        assert_eq!(
+            mem[&(base + 32)],
+            expected_mixed,
+            "lane {lane}: mixed valid/wrap ds_read_b32 +4"
+        );
+        assert_eq!(
+            mem[&(base + 36)],
+            SENTINEL0,
+            "lane {lane}: LDS[0] untouched by wrapping writes/atomic"
+        );
+        assert_eq!(
+            mem[&(base + 40)],
+            SENTINEL1,
+            "lane {lane}: LDS[4] untouched by wrapping writes"
+        );
+    }
+
+    // Also verify `ds_write_addtid_b32` / `ds_read_addtid_b32` with `m0 = 0xFFFF_FFFC`
+    // cannot wrap into LDS[0] (either via `m0 + 4*lane` for lane 1 or `+ offset:4` for lane 0).
+    let mut addtid_words = vec![
+        0x7D84_0080u32, // lane 0 initializes LDS[0] = SENTINEL0
+        0xBE8C_246A,
+        0x7E02_0280,
+        0x7E04_02FF,
+        SENTINEL0,
+    ];
+    addtid_words.extend(enc_ds(0x00D, 0, 1, 2, 0, 0, 0, false));
+    addtid_words.extend([
+        0xBEFE_040C,
+        0xBF8A_0000, // s_barrier
+        0x7E06_02FF,
+        POISON0, // v3 = POISON0
+        0xBEFC_03FF,
+        0xFFFF_FFFC, // s_mov_b32 m0, 0xFFFF_FFFC
+        0xDAC0_0004, // ds_write_addtid_b32 v3 offset:4
+        0x0000_0300,
+        0xBF8A_0000, // s_barrier
+        0xDAC4_0004, // ds_read_addtid_b32 v4 offset:4
+        0x0400_0000,
+        0x7E02_0280, // v1 = 0
+    ]);
+    addtid_words.extend(enc_ds(0x036, 5, 1, 0, 0, 0, 0, false)); // ds_read_b32 v5, v1(0)
+    addtid_words.extend([
+        0x340C_0084, // v_lshlrev_b32 v6, 4, v0
+        0xDC70_8000,
+        0x0000_0406, // +0: v4 (addtid read)
+        0xDC70_8004,
+        0x0000_0506, // +4: v5 (LDS[0] integrity)
+        0xBF81_0000,
+    ]);
+    let addtid_prog = build(&addtid_words, false);
+    let addtid_tid = addtid_prog
+        .inputs
+        .iter()
+        .find(|(r, _)| *r == Reg::V(0))
+        .map(|&(_, v)| v)
+        .expect("tid");
+    let addtid_io = Io {
+        inputs: vec![(addtid_tid, crate::io::Input::ThreadIdInGroup(0))],
+        ..Io::default()
+    };
+    let addtid_mod = emit_compute_with_lds(&addtid_prog, &addtid_io, 2, [4, 1, 1], 64)
+        .expect("emit addtid wrap guard");
+    dump_module("lds_addtid_wrap_guard", &addtid_mod.words);
+    validate_vulkan_spirv("lds_addtid_wrap_guard", &addtid_mod.words);
+    let mut addtid_mem = std::collections::BTreeMap::new();
+    eval_spirv_wave(&addtid_mod.words, &push, 4, &mut addtid_mem);
+    for lane in 0u32..4 {
+        let base = OUT_BASE + u64::from(lane) * 16;
+        assert_eq!(addtid_mem[&base], 0, "lane {lane}: wrapping addtid read");
+        assert_eq!(
+            addtid_mem[&(base + 4)],
+            SENTINEL0,
+            "lane {lane}: LDS[0] untouched by wrapping addtid write"
+        );
+    }
+
+    // Also verify `ds_write_b64` with `data = v255` fails closed instead of
+    // panicking/wrapping `reg + w as u8` in `lds_dwords_access`.
+    let mut wide_words = vec![0x7E00_0280u32, 0x7E02_0281, 0x7E04_0282];
+    wide_words.extend(enc_ds(0x04D, 0, 0, 1, 0, 0, 0, false));
+    wide_words.push(0xBF81_0000);
+    let mut wide_prog = build(&wide_words, false);
+    let v1_val = wide_prog.blocks[0].insts[1].writes[0].1;
+    let ds_write = &mut wide_prog.blocks[0].insts[3];
+    assert_eq!(ds_write.name(), "ds_write_b64");
+    if let Fields::Ds { data, .. } = &mut ds_write.fields {
+        data[0] = Operand::Vector { reg: 255, dwords: 2 };
+    } else {
+        panic!("expected Ds fields");
+    }
+    ds_write.reads.push((Reg::V(255), v1_val));
+    let err = emit_compute_with_lds(&wide_prog, &no_io(), 0, [1, 1, 1], 64).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "store value",
+                ..
+            }
+        ),
+        "expected Unsupported(store value) for v255 ds_write_b64, got {err:?}"
+    );
+}
