@@ -1,999 +1,80 @@
-//! Fragment helper-lane analyses (`ExecClass`, `helper_faithful` coupled
-//! mask/half dataflow, `helper_uniform`, quad-local `v_permlane16_b32` /
-//! DPP / `ds_swizzle` classification, and DPP helper-lane refusal checking).
+//! Coupled mask/half helper-lane faithfulness analysis (`HalfFaithful`,
+//! `HelperFaithful`, `FaithfulMeta`, and `compute_helper_faithful`).
 
-use super::alu_spec::Ty;
-use super::exec::{
+use super::exec_classes::{ExecClass, HelperUniform, last_write};
+use super::quad::{ds_swizzle_quad_perm, permlane_quad_local};
+use super::queries::fragment_needs_quad_rf_prop;
+use super::valu_halves::{
+    reads_mask_as_data_strict, valu_data_and_mask_halves_ok, valu_dpp_operands_ok,
+    valu_single_op_ok,
+};
+use super::super::alu_spec::Ty;
+use super::super::exec::{
     ExecKnownNonZero, SaveExecOp, UnlaunchedBits, UnlaunchedMaskState, dpp_of, exec_known_nonzero,
     is_exec_write_form, is_quad_local_dpp, is_vcc_compare, mask_high_values,
-    pruned_greatest_fixpoint, readlane_only_tainted_values_excluding,
-    readlane_tainted_values_excluding, reads_old_destination_reg, saveexec_op,
-    scalar_operand_value, uniform_mov_k, unlaunched_mask_state, uses_destination,
+    readlane_only_tainted_values_excluding, reads_old_destination_reg, saveexec_op,
+    scalar_operand_value, uses_destination,
 };
-use super::half::{HalfOp, half_op};
-use super::memory_helpers::{GlobalOp, MubufOp, ScratchOp, parse_global, parse_scratch};
-use super::typed_buffer::mubuf_op;
-use super::wqm::WqmState;
-use super::{ImageShape, MimgOp, is_exec_reg, is_vcc_reg, parse_mimg};
+use super::super::half::{HalfOp, half_op};
+use super::super::memory_helpers::{GlobalOp, MubufOp, ScratchOp, parse_global, parse_scratch};
+use super::super::typed_buffer::mubuf_op;
+use super::super::wqm::WqmState;
+use super::super::{ImageShape, MimgOp, is_exec_reg, is_vcc_reg, parse_mimg};
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-
-/// The class of one EXEC-pair value for pixel helper-lane checks (RFC 0007
-/// section 6.5): `HelperOff` when the helper lanes' bit is provably clear on
-/// the console, `WqmWide` when the value is an `s_wqm` result (or a copy or
-/// phi of one) whose source `wave_wqm` replaces with `OpConstantTrue`, and
-/// `Unsafe` for everything else (inverted masks, unknown states, any
-/// instruction the class pass does not model).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ExecClass {
-    HelperOff,
-    WqmWide,
-    Unsafe,
-}
-
-/// Wave-uniform constant or SSA value provably held identically across all
-/// initial helper lanes of a Fragment wave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum HelperUniform {
-    Const(u32),
-    Value(Value),
-}
-
-/// Static quad-local `v_permlane16_b32` selector classification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PermlaneQuadLocal {
-    pub(super) s1: u32,
-    pub(super) s2: u32,
-    pub(super) quad_uniform: bool,
-}
-
-impl PermlaneQuadLocal {
-    /// Within-quad source lane index `0..4` for `place` in `0..16`.
-    pub(super) fn lane_in_quad(self, place: u32) -> u32 {
-        let word = if place < 8 { self.s1 } else { self.s2 };
-        ((word >> (4 * (place & 7))) & 0xF) & 3
-    }
-
-    /// Whether `OpGroupNonUniformQuadBroadcast` lowering needs
-    /// `SubgroupLocalInvocationId` (false when every lane reads the same
-    /// within-quad lane).
-    pub(super) fn needs_lane(self) -> bool {
-        if !self.quad_uniform {
-            return true;
-        }
-        let q0 = self.lane_in_quad(0);
-        (1..4).any(|p| self.lane_in_quad(p) != q0)
-    }
-}
-
-fn static_permlane_selector(
-    inst: &Inst,
-    op: Operand,
-    const_u32: &HashMap<Value, u32>,
-) -> Option<u32> {
-    match op {
-        Operand::Scalar { code, .. } if code == crate::gfx10::NULL => Some(0),
-        Operand::Scalar { code, dwords: 1 } => inst
-            .read(Reg::S(code))
-            .and_then(|v| const_u32.get(&v).copied()),
-        _ => super::inline_bits(&op),
-    }
-}
-
-/// Last SSA value written to `reg` by `inst` (instructions like
-/// `s_andn2_wrexec_b64` push `EXEC` twice and SSA forwards the last write).
-fn last_write(inst: &Inst, reg: Reg) -> Option<Value> {
-    inst.writes
-        .iter()
-        .rev()
-        .find_map(|&(r, v)| (r == reg).then_some(v))
-}
-
-/// Classify `v_permlane16_b32` with static `u32` selectors whose lanes never
-/// cross a 4-lane quad boundary: `forall i in 0..16, (nib(i) >> 2) == (i >> 2)`.
-/// `v_permlanex16_b32` always swaps across 16-lane rows and returns `None`.
-pub(super) fn permlane_quad_local(
-    inst: &Inst,
-    const_u32: &HashMap<Value, u32>,
-) -> Option<PermlaneQuadLocal> {
-    if inst.name() != "v_permlane16_b32" {
-        return None;
-    }
-    let Fields::Valu(v) = &inst.fields else {
-        return None;
-    };
-    if v.src.len() != 3 {
-        return None;
-    }
-    let s1 = static_permlane_selector(inst, v.src[1], const_u32)?;
-    let s2 = static_permlane_selector(inst, v.src[2], const_u32)?;
-    let nib = |i: u32| -> u32 {
-        let word = if i < 8 { s1 } else { s2 };
-        (word >> (4 * (i & 7))) & 0xF
-    };
-    if !(0..16).all(|i| (nib(i) >> 2) == (i >> 2)) {
-        return None;
-    }
-    let quad_uniform = (0..16).all(|i| (nib(i) & 3) == (nib(i & 3) & 3));
-    Some(PermlaneQuadLocal {
-        s1,
-        s2,
-        quad_uniform,
-    })
-}
-
-/// Precomputed per-value, per-block-entry EXEC classes, and helper-uniform
-/// VGPR tracking for `Stage::Fragment`.
-pub(super) struct FragmentExecClasses {
-    classes: HashMap<Value, ExecClass>,
-    entry_classes: Vec<ExecClass>,
-    helper_uniform: HashMap<Value, HelperUniform>,
-}
-
-impl FragmentExecClasses {
-    pub(super) fn new(program: &Program, wqm: &WqmState, entry_preheader: bool) -> Self {
-        let classes = exec_classes(program, wqm, entry_preheader);
-        let entry_classes = exec_entry_classes(program, &classes);
-        Self {
-            classes,
-            entry_classes,
-            helper_uniform: HashMap::new(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn with_helper_uniform_exempt(
-        mut self,
-        program: &Program,
-        entry_preheader: bool,
-        const_u32: &HashMap<Value, u32>,
-        lane_varying: &HashSet<Value>,
-        defined: &HashSet<Value>,
-        types: &HashMap<Value, Ty>,
-        mask_high: &HashSet<Value>,
-        fill_writes: &HashMap<Value, (HelperUniform, bool)>,
-        exempt_readlane: &HashSet<(usize, usize)>,
-    ) -> Self {
-        self.helper_uniform = compute_helper_uniform(
-            program,
-            &self.classes,
-            &self.entry_classes,
-            entry_preheader,
-            const_u32,
-            lane_varying,
-            defined,
-            types,
-            mask_high,
-            fill_writes,
-            exempt_readlane,
-        );
-        self
-    }
-
-    pub(super) fn exec_class_at(&self, program: &Program, site: (usize, usize)) -> ExecClass {
-        exec_class_at(program, &self.classes, &self.entry_classes, site.0, site.1)
-    }
-
-    pub(super) fn is_helper_off(&self, value: Value) -> bool {
-        self.classes.get(&value) == Some(&ExecClass::HelperOff)
-    }
-
-    pub(super) fn class_of(&self, value: Value) -> ExecClass {
-        self.classes
-            .get(&value)
-            .copied()
-            .unwrap_or(ExecClass::Unsafe)
-    }
-
-    pub(super) fn helper_uniform(&self, value: Value) -> Option<HelperUniform> {
-        self.helper_uniform.get(&value).copied()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn helper_faithful_with(
-        &self,
-        program: &Program,
-        wqm: &WqmState,
-        entry_preheader: bool,
-        uses_exec: bool,
-        faithful_vgpr_seeds: &HashSet<Value>,
-        const_u32: &HashMap<Value, u32>,
-        static_sampler_groups: &BTreeMap<u8, (usize, u32)>,
-        static_sampler_sites: &BTreeMap<(usize, usize), (usize, u32)>,
-        promoted_interp: &HashSet<(usize, usize)>,
-        bary_center: &HashSet<Value>,
-        fill_writes: &HashMap<Value, (HelperUniform, bool)>,
-        pc_rel: &super::pc_rel::PcRelPlan,
-        sgpr_bindings: &[(Value, super::root::SgprBinding)],
-        readonly_resources: &[super::ReadOnlyResource],
-        unlaunched_masks: &UnlaunchedMaskState,
-    ) -> HelperFaithful {
-        let empty_sites = HashSet::new();
-        let empty_vals = HashSet::new();
-        self.helper_faithful_with_wave_reduce(
-            program,
-            wqm,
-            entry_preheader,
-            uses_exec,
-            faithful_vgpr_seeds,
-            const_u32,
-            static_sampler_groups,
-            static_sampler_sites,
-            promoted_interp,
-            bary_center,
-            fill_writes,
-            pc_rel,
-            sgpr_bindings,
-            readonly_resources,
-            unlaunched_masks,
-            &empty_sites,
-            &empty_vals,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn helper_faithful_with_wave_reduce(
-        &self,
-        program: &Program,
-        wqm: &WqmState,
-        entry_preheader: bool,
-        uses_exec: bool,
-        faithful_vgpr_seeds: &HashSet<Value>,
-        const_u32: &HashMap<Value, u32>,
-        static_sampler_groups: &BTreeMap<u8, (usize, u32)>,
-        static_sampler_sites: &BTreeMap<(usize, usize), (usize, u32)>,
-        promoted_interp: &HashSet<(usize, usize)>,
-        bary_center: &HashSet<Value>,
-        fill_writes: &HashMap<Value, (HelperUniform, bool)>,
-        pc_rel: &super::pc_rel::PcRelPlan,
-        sgpr_bindings: &[(Value, super::root::SgprBinding)],
-        readonly_resources: &[super::ReadOnlyResource],
-        unlaunched_masks: &UnlaunchedMaskState,
-        exempt_readlane: &HashSet<(usize, usize)>,
-        extra_faithful_values: &HashSet<Value>,
-    ) -> HelperFaithful {
-        compute_helper_faithful(
-            program,
-            wqm,
-            &self.classes,
-            &self.entry_classes,
-            entry_preheader,
-            uses_exec,
-            faithful_vgpr_seeds,
-            const_u32,
-            static_sampler_groups,
-            static_sampler_sites,
-            promoted_interp,
-            bary_center,
-            fill_writes,
-            pc_rel,
-            sgpr_bindings,
-            readonly_resources,
-            unlaunched_masks,
-            exempt_readlane,
-            extra_faithful_values,
-        )
-    }
-
-    pub(super) fn helper_exact_data_values(
-        &self,
-        program: &Program,
-        wqm: &WqmState,
-        entry_preheader: bool,
-        defined: &HashSet<Value>,
-    ) -> HashSet<Value> {
-        let empty_sites = HashSet::new();
-        let empty_vals = HashSet::new();
-        self.helper_exact_data_values_with(
-            program,
-            wqm,
-            entry_preheader,
-            defined,
-            &empty_sites,
-            &empty_vals,
-        )
-    }
-
-    pub(super) fn helper_exact_data_values_with(
-        &self,
-        program: &Program,
-        wqm: &WqmState,
-        entry_preheader: bool,
-        defined: &HashSet<Value>,
-        promoted_interp: &HashSet<(usize, usize)>,
-        bary_center: &HashSet<Value>,
-    ) -> HashSet<Value> {
-        let uses_exec = super::exec::program_uses_exec(program);
-        let empty_u32 = HashMap::new();
-        let empty_samplers = BTreeMap::new();
-        let empty_static_sites = BTreeMap::new();
-        let empty_fills = HashMap::new();
-        let empty_pc_rel = super::pc_rel::PcRelPlan::default();
-        let unlaunched_masks = unlaunched_mask_state(
-            program,
-            &empty_u32,
-            entry_preheader,
-            None,
-            super::Stage::Fragment,
-        );
-        self.helper_faithful_with(
-            program,
-            wqm,
-            entry_preheader,
-            uses_exec,
-            defined,
-            &empty_u32,
-            &empty_samplers,
-            &empty_static_sites,
-            promoted_interp,
-            bary_center,
-            &empty_fills,
-            &empty_pc_rel,
-            &[],
-            &[],
-            &unlaunched_masks,
-        )
-        .full_values()
-    }
-}
-
-/// Lattice for CFG-level EXEC class propagation across blocks without EXEC
-/// phis/writes: `Top > { HelperOff, WqmWide } > Unsafe`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CfgClass {
-    Top,
-    Class(ExecClass),
-}
-
-fn meet_cfg_class(a: CfgClass, b: CfgClass) -> CfgClass {
-    match (a, b) {
-        (CfgClass::Top, x) | (x, CfgClass::Top) => x,
-        (CfgClass::Class(x), CfgClass::Class(y)) if x == y => CfgClass::Class(x),
-        _ => CfgClass::Class(ExecClass::Unsafe),
-    }
-}
-
-/// Per-block entry EXEC class via CFG dataflow over `Block::preds` (never
-/// `Exit::successors()`, since `Exit::Indirect` has none):
-/// - if `bi` has an EXEC phi `phi`, `entry_class[bi] = classes[phi.value]`;
-/// - otherwise meet `exit_class[p]` over all `p` in `block.preds`, and for
-///   `bi == 0` also meet with `classes[entry_exec]` (so a block-0 loop header /
-///   `entry_preheader` meets both entry EXEC and any back-edge predecessor);
-/// - `exit_class[bi]` is `classes[last_exec_write]` if `bi` writes `EXEC_LO`,
-///   else `entry_class[bi]`.
-/// Residual `Top` (unreachable blocks) maps to `Unsafe`.
-fn exec_entry_classes(program: &Program, classes: &HashMap<Value, ExecClass>) -> Vec<ExecClass> {
-    let exec_lo = Reg::S(crate::ir::EXEC);
-    let class_of = |v: Value| classes.get(&v).copied().unwrap_or(ExecClass::Unsafe);
-    let entry_exec_class = program
-        .inputs
-        .iter()
-        .find(|(reg, _)| *reg == exec_lo)
-        .map(|&(_, v)| class_of(v))
-        .unwrap_or(ExecClass::Unsafe);
-    let n = program.blocks.len();
-    let mut entry_class = vec![CfgClass::Top; n];
-    let mut exit_class = vec![CfgClass::Top; n];
-    loop {
-        let mut changed = false;
-        for (bi, block) in program.blocks.iter().enumerate() {
-            let new_entry = if let Some(phi) = block.phis.iter().find(|p| p.reg == exec_lo) {
-                CfgClass::Class(class_of(phi.value))
-            } else {
-                let mut c = if bi == 0 {
-                    CfgClass::Class(entry_exec_class)
-                } else {
-                    CfgClass::Top
-                };
-                for &p in &block.preds {
-                    c = meet_cfg_class(c, exit_class[p]);
-                }
-                c
-            };
-            let new_exit = if let Some(v) = block
-                .insts
-                .iter()
-                .rev()
-                .find_map(|i| last_write(i, exec_lo))
-            {
-                CfgClass::Class(class_of(v))
-            } else {
-                new_entry
-            };
-            if new_entry != entry_class[bi] || new_exit != exit_class[bi] {
-                entry_class[bi] = new_entry;
-                exit_class[bi] = new_exit;
-                changed = true;
-            }
-        }
-        if !changed {
-            return entry_class
-                .into_iter()
-                .map(|c| match c {
-                    CfgClass::Top => ExecClass::Unsafe,
-                    CfgClass::Class(x) => x,
-                })
-                .collect();
-        }
-    }
-}
-
-/// The class of the EXEC in force at block `bi`, instruction `ii`: the value
-/// the instruction reads, or — for SOP/SMEM instructions the IR records no
-/// EXEC read on — the last EXEC write before it in the block, or the
-/// CFG-propagated block entry class `entry_classes[bi]`.
-fn exec_class_at(
-    program: &Program,
-    classes: &HashMap<Value, ExecClass>,
-    entry_classes: &[ExecClass],
-    bi: usize,
-    ii: usize,
-) -> ExecClass {
-    let block = &program.blocks[bi];
-    let exec_lo = Reg::S(crate::ir::EXEC);
-    if let Some(v) = block.insts[ii].read(exec_lo) {
-        return classes.get(&v).copied().unwrap_or(ExecClass::Unsafe);
-    }
-    for prev in block.insts[..ii].iter().rev() {
-        if let Some(v) = last_write(prev, exec_lo) {
-            return classes.get(&v).copied().unwrap_or(ExecClass::Unsafe);
-        }
-    }
-    entry_classes[bi]
-}
-
-/// One class per EXEC SSA value, computed by independent closed pruned greatest
-/// fixpoints for `HelperOff` and `WqmWide`; any value absent from both sets is
-/// `Unsafe`.
-fn exec_classes(
-    program: &Program,
-    wqm: &WqmState,
-    entry_preheader: bool,
-) -> HashMap<Value, ExecClass> {
-    let exec_lo = Reg::S(crate::ir::EXEC);
-    let helper_off_seeds: HashSet<Value> = program
-        .inputs
-        .iter()
-        .filter(|(reg, _)| is_exec_reg(*reg))
-        .map(|&(_, v)| v)
-        .collect();
-    let helper_off_set = pruned_greatest_fixpoint(
-        program,
-        entry_preheader,
-        &helper_off_seeds,
-        |inst, premise, out| {
-            let name = inst.name();
-            let helper_exec_in = inst.read(exec_lo).is_some_and(|v| premise.contains(&v))
-                && (!program.wave64
-                    || inst
-                        .read(Reg::S(crate::ir::EXEC + 1))
-                        .is_some_and(|v| premise.contains(&v)));
-            if name.starts_with("v_cmpx_") || is_vcc_compare(inst) || super::wide::is_carry_op(name)
-            {
-                if helper_exec_in {
-                    for &(reg, written) in &inst.writes {
-                        if matches!(reg, Reg::S(_)) {
-                            out.push(written);
-                        }
-                    }
-                }
-                return;
-            }
-            let Fields::Sop { src, .. } = &inst.fields else {
-                return;
-            };
-            let helper_src_in = |i: usize| {
-                let (code, dwords) = match src.get(i).copied() {
-                    Some(Operand::Scalar { code, dwords }) => (code, dwords),
-                    Some(Operand::Const(251)) => {
-                        (crate::ir::VCC, if program.wave64 { 2 } else { 1 })
-                    }
-                    Some(Operand::Const(252)) => {
-                        (crate::ir::EXEC, if program.wave64 { 2 } else { 1 })
-                    }
-                    _ => return false,
-                };
-                let lo_ok = inst
-                    .read(Reg::S(code))
-                    .is_some_and(|v| premise.contains(&v));
-                let hi_ok = !program.wave64
-                    || dwords != 2
-                    || code
-                        .checked_add(1)
-                        .and_then(|c| inst.read(Reg::S(c)))
-                        .is_some_and(|v| premise.contains(&v));
-                lo_ok && hi_ok
-            };
-            let is_zero = |i: usize| matches!(src.get(i), Some(Operand::Const(128)));
-            let is_all_ones = |i: usize| matches!(src.get(i), Some(Operand::Const(193)));
-            match name {
-                "s_mov_b32" | "s_mov_b64" => {
-                    if helper_src_in(0) || is_zero(0) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_and_b32" | "s_and_b64" => {
-                    if is_zero(0) || is_zero(1) || helper_src_in(0) || helper_src_in(1) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_or_b32" | "s_or_b64" | "s_xor_b32" | "s_xor_b64" | "s_cselect_b32"
-                | "s_cselect_b64" => {
-                    if (helper_src_in(0) || is_zero(0)) && (helper_src_in(1) || is_zero(1)) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_andn2_b32" | "s_andn2_b64" => {
-                    if is_zero(0) || is_all_ones(1) || helper_src_in(0) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_orn2_b32" | "s_orn2_b64" => {
-                    if (helper_src_in(0) || is_zero(0)) && is_all_ones(1) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                _ if super::exec::saveexec_op(inst.name()).is_some() => {
-                    let (op, _) = super::exec::saveexec_op(inst.name()).expect("checked above");
-                    let exec_new = match op {
-                        super::exec::SaveExecOp::And => {
-                            helper_exec_in || helper_src_in(0) || is_zero(0)
-                        }
-                        super::exec::SaveExecOp::Or | super::exec::SaveExecOp::Xor => {
-                            helper_exec_in && (helper_src_in(0) || is_zero(0))
-                        }
-                        super::exec::SaveExecOp::AndN1 => helper_exec_in || is_all_ones(0),
-                        super::exec::SaveExecOp::AndN2 => helper_src_in(0) || is_zero(0),
-                        super::exec::SaveExecOp::OrN2
-                        | super::exec::SaveExecOp::Nand
-                        | super::exec::SaveExecOp::Nor
-                        | super::exec::SaveExecOp::Xnor
-                        | super::exec::SaveExecOp::OrN1 => false,
-                    };
-                    for &(reg, written) in &inst.writes {
-                        if reg == Reg::Scc {
-                            continue;
-                        }
-                        if is_exec_reg(reg) {
-                            if exec_new {
-                                out.push(written);
-                            }
-                        } else if helper_exec_in {
-                            out.push(written);
-                        }
-                    }
-                }
-                "s_andn1_wrexec_b32" | "s_andn1_wrexec_b64" => {
-                    if helper_exec_in || is_all_ones(0) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64" => {
-                    if helper_src_in(0) || is_zero(0) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        },
-    );
-
-    let is_wqm_seed = |inst: &Inst| {
-        matches!(inst.name(), "s_wqm_b32" | "s_wqm_b64")
-            && matches!(
-                &inst.fields,
-                Fields::Sop { src, .. }
-                    if src
-                        .first()
-                        .and_then(|op| scalar_operand_value(inst, op))
-                        .is_some_and(|v| wqm.all_active.contains(&v))
-            )
-    };
-    let wqm_wide_seeds: HashSet<Value> = program
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter(|inst| is_wqm_seed(inst))
-        .flat_map(|inst| {
-            inst.writes
-                .iter()
-                .filter(|&&(r, _)| r != Reg::Scc)
-                .map(|&(_, v)| v)
-        })
-        .collect();
-    let wqm_wide_set = pruned_greatest_fixpoint(
-        program,
-        entry_preheader,
-        &wqm_wide_seeds,
-        |inst, premise, out| {
-            let Fields::Sop { src, .. } = &inst.fields else {
-                return;
-            };
-            let src_in = |i: usize| {
-                src.get(i)
-                    .and_then(|op| scalar_operand_value(inst, op))
-                    .is_some_and(|v| premise.contains(&v))
-            };
-            let helper_src_in = |i: usize| {
-                src.get(i)
-                    .and_then(|op| scalar_operand_value(inst, op))
-                    .is_some_and(|v| helper_off_set.contains(&v))
-            };
-            let is_zero = |i: usize| matches!(src.get(i), Some(Operand::Const(128)));
-            let is_all_ones = |i: usize| matches!(src.get(i), Some(Operand::Const(193)));
-            let old_in = inst.read(exec_lo).is_some_and(|v| premise.contains(&v));
-            match inst.name() {
-                "s_wqm_b32" | "s_wqm_b64" => {
-                    if is_wqm_seed(inst) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_mov_b32" | "s_mov_b64" => {
-                    if src_in(0) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_cselect_b32" | "s_cselect_b64" => {
-                    if src_in(0) && src_in(1) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_and_b32" | "s_and_b64" => {
-                    if (src_in(0) && src_in(1))
-                        || (src_in(0) && is_all_ones(1))
-                        || (src_in(1) && is_all_ones(0))
-                    {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_or_b32" | "s_or_b64" => {
-                    if (src_in(0) && (src_in(1) || is_zero(1) || helper_src_in(1)))
-                        || (src_in(1) && (is_zero(0) || helper_src_in(0)))
-                    {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_xor_b32" | "s_xor_b64" => {
-                    if (src_in(0) && is_zero(1)) || (src_in(1) && is_zero(0)) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                "s_andn2_b32" | "s_andn2_b64" => {
-                    if src_in(0) && is_zero(1) {
-                        for &(reg, written) in &inst.writes {
-                            if reg != Reg::Scc {
-                                out.push(written);
-                            }
-                        }
-                    }
-                }
-                _ if super::exec::saveexec_op(inst.name()).is_some() => {
-                    let (op, _) = super::exec::saveexec_op(inst.name()).expect("checked above");
-                    let exec_new = op == super::exec::SaveExecOp::And
-                        && old_in
-                        && (src_in(0) || is_all_ones(0));
-                    for &(reg, written) in &inst.writes {
-                        if reg == Reg::Scc {
-                            continue;
-                        }
-                        if is_exec_reg(reg) {
-                            if exec_new {
-                                out.push(written);
-                            }
-                        } else if old_in {
-                            out.push(written);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        },
-    );
-
-    let mut classes = HashMap::new();
-    for v in wqm_wide_set {
-        classes.insert(v, ExecClass::WqmWide);
-    }
-    for v in helper_off_set {
-        classes.insert(v, ExecClass::HelperOff);
-    }
-    classes
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UniformState {
-    Top,
-    Uniform(HelperUniform),
-    Bottom,
-}
-
-fn meet_uniform(a: UniformState, b: UniformState) -> UniformState {
-    match (a, b) {
-        (UniformState::Top, x) | (x, UniformState::Top) => x,
-        (UniformState::Uniform(x), UniformState::Uniform(y)) if x == y => UniformState::Uniform(x),
-        _ => UniformState::Bottom,
-    }
-}
-
-/// VGPRs provably holding a single wave-uniform constant or SGPR SSA value
-/// identically across all initial helper lanes of a Fragment wave (e.g.,
-/// `v_mov_b32 v, K` under `WqmWide` followed only by `HelperOff` writes,
-/// propagating through moves and phis).
-#[allow(clippy::too_many_arguments)]
-fn compute_helper_uniform(
-    program: &Program,
-    classes: &HashMap<Value, ExecClass>,
-    entry_classes: &[ExecClass],
-    entry_preheader: bool,
-    const_u32: &HashMap<Value, u32>,
-    lane_varying: &HashSet<Value>,
-    defined: &HashSet<Value>,
-    types: &HashMap<Value, Ty>,
-    mask_high: &HashSet<Value>,
-    fill_writes: &HashMap<Value, (HelperUniform, bool)>,
-    exempt_readlane: &HashSet<(usize, usize)>,
-) -> HashMap<Value, HelperUniform> {
-    // Lane-read SGPR producers (`v_readfirstlane_b32`, `v_readlane_b32`) can
-    // inspect helper lanes if executed under WQM when Vulkan excludes helpers.
-    // Exclude them and phis fed by them from wave-uniform fallback values.
-    let readlane_tainted = readlane_tainted_values_excluding(
-        program,
-        |v| classes.get(&v) == Some(&ExecClass::HelperOff),
-        exempt_readlane,
-    );
-
-    let is_uniform_sgpr = |v: Value| -> bool {
-        defined.contains(&v)
-            && !lane_varying.contains(&v)
-            && types.get(&v).copied() != Some(Ty::Bool)
-            && !mask_high.contains(&v)
-            && !readlane_tainted.contains(&v)
-    };
-
-    let mut states: HashMap<Value, UniformState> = HashMap::new();
-    for &(_, v) in &program.inputs {
-        states.insert(v, UniformState::Bottom);
-    }
-    for block in &program.blocks {
-        for phi in &block.phis {
-            if matches!(phi.reg, Reg::V(_)) {
-                states.insert(phi.value, UniformState::Top);
-            }
-        }
-        for inst in &block.insts {
-            for &(reg, v) in &inst.writes {
-                if matches!(reg, Reg::V(_)) {
-                    states.insert(v, UniformState::Top);
-                }
-            }
-        }
-    }
-
-    let state_of = |states: &HashMap<Value, UniformState>, v: Value| {
-        states.get(&v).copied().unwrap_or(UniformState::Bottom)
-    };
-
-    loop {
-        let mut changed = false;
-        for (bi, block) in program.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                if !matches!(phi.reg, Reg::V(_)) {
-                    continue;
-                }
-                let next = if (entry_preheader && bi == 0) || phi.args.is_empty() {
-                    UniformState::Bottom
-                } else {
-                    let mut acc = UniformState::Top;
-                    for &arg in &phi.args {
-                        if arg != phi.value {
-                            acc = meet_uniform(acc, state_of(&states, arg));
-                        }
-                    }
-                    acc
-                };
-                if next != state_of(&states, phi.value) {
-                    states.insert(phi.value, next);
-                    changed = true;
-                }
-            }
-            for (ii, inst) in block.insts.iter().enumerate() {
-                if !inst.writes.iter().any(|(r, _)| matches!(r, Reg::V(_))) {
-                    continue;
-                }
-                let exec_class = exec_class_at(program, classes, entry_classes, bi, ii);
-                match exec_class {
-                    ExecClass::HelperOff => {
-                        let ignores_exec = inst.name() == "v_writelane_b32";
-                        for &(reg, written) in &inst.writes {
-                            if !matches!(reg, Reg::V(_)) {
-                                continue;
-                            }
-                            let next = if let Some(&(k, _)) = fill_writes.get(&written) {
-                                UniformState::Uniform(k)
-                            } else if ignores_exec {
-                                UniformState::Bottom
-                            } else {
-                                inst.read(reg)
-                                    .map_or(UniformState::Bottom, |old| state_of(&states, old))
-                            };
-                            if next != state_of(&states, written) {
-                                states.insert(written, next);
-                                changed = true;
-                            }
-                        }
-                    }
-                    ExecClass::WqmWide => {
-                        let mov_state = if let Some(k) =
-                            uniform_mov_k(inst, const_u32, &is_uniform_sgpr)
-                        {
-                            UniformState::Uniform(k)
-                        } else if inst.name() == "v_mov_b32"
-                            && !super::valu_unsupported_modifier(inst)
-                            && matches!(
-                                &inst.fields,
-                                Fields::Valu(v)
-                                    if v.sdwa.is_none()
-                                        && v.dpp.is_none()
-                                        && v.abs == 0
-                                        && v.neg == 0
-                                        && !v.clamp
-                                        && v.omod == 0
-                                        && (v.opsel & 0xF) == 0
-                            )
-                            && let Fields::Valu(v) = &inst.fields
-                            && let Some(Operand::Vector { reg, dwords: 1 }) = v.src.first().copied()
-                        {
-                            inst.read(Reg::V(reg))
-                                .map_or(UniformState::Bottom, |vv| state_of(&states, vv))
-                        } else {
-                            UniformState::Bottom
-                        };
-                        for &(reg, written) in &inst.writes {
-                            if !matches!(reg, Reg::V(_)) {
-                                continue;
-                            }
-                            let next = fill_writes
-                                .get(&written)
-                                .map_or(mov_state, |&(k, _)| UniformState::Uniform(k));
-                            if next != state_of(&states, written) {
-                                states.insert(written, next);
-                                changed = true;
-                            }
-                        }
-                    }
-                    ExecClass::Unsafe => {
-                        for &(reg, written) in &inst.writes {
-                            if !matches!(reg, Reg::V(_)) {
-                                continue;
-                            }
-                            let next = fill_writes
-                                .get(&written)
-                                .map_or(UniformState::Bottom, |&(k, _)| UniformState::Uniform(k));
-                            if next != state_of(&states, written) {
-                                states.insert(written, next);
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !changed {
-            return states
-                .into_iter()
-                .filter_map(|(v, st)| match st {
-                    UniformState::Uniform(k) => Some((v, k)),
-                    UniformState::Top | UniformState::Bottom => None,
-                })
-                .collect();
-        }
-    }
-}
 
 /// Per-half helper-lane faithfulness bitmask (`LO = 1, HI = 2, FULL = 3`).
 /// A value's half is faithful when EFEM's translation and RDNA 2 hardware
 /// hold the exact same 16 bits on every lane of every launched 2x2 quad
 /// (covered AND initial helper).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub(super) struct HalfFaithful(u8);
+pub(in crate::spirv) struct HalfFaithful(u8);
 
 impl HalfFaithful {
-    pub(super) const NONE: Self = Self(0);
-    pub(super) const LO: Self = Self(1);
-    pub(super) const HI: Self = Self(2);
-    pub(super) const FULL: Self = Self(3);
+    pub(in crate::spirv) const NONE: Self = Self(0);
+    pub(in crate::spirv) const LO: Self = Self(1);
+    pub(in crate::spirv) const HI: Self = Self(2);
+    pub(in crate::spirv) const FULL: Self = Self(3);
 
-    pub(super) fn contains(self, need: Self) -> bool {
+    pub(in crate::spirv) fn contains(self, need: Self) -> bool {
         (self.0 & need.0) == need.0
     }
 
-    pub(super) fn is_empty(self) -> bool {
+    pub(in crate::spirv) fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    pub(super) fn is_full(self) -> bool {
+    pub(in crate::spirv) fn is_full(self) -> bool {
         self.0 == Self::FULL.0
     }
 
-    pub(super) fn union(self, other: Self) -> Self {
+    pub(in crate::spirv) fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
-    pub(super) fn intersect(self, other: Self) -> Self {
+    pub(in crate::spirv) fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
 
-    pub(super) fn complement(self) -> Self {
+    pub(in crate::spirv) fn complement(self) -> Self {
         Self((!self.0) & Self::FULL.0)
     }
 
-    pub(super) fn from_high(high: bool) -> Self {
+    pub(in crate::spirv) fn from_high(high: bool) -> Self {
         if high { Self::HI } else { Self::LO }
     }
 
-    pub(super) fn from_lo_hi(lo: bool, hi: bool) -> Self {
+    pub(in crate::spirv) fn from_lo_hi(lo: bool, hi: bool) -> Self {
         Self(u8::from(lo) | (u8::from(hi) << 1))
     }
 
-    pub(super) fn from_half_mask(mask: super::half_live::HalfMask) -> Self {
+    pub(in crate::spirv) fn from_half_mask(mask: super::super::half_live::HalfMask) -> Self {
         Self(mask.raw())
     }
 
-    pub(super) fn to_half_mask(self) -> super::half_live::HalfMask {
-        super::half_live::HalfMask::from_lo_hi(self.contains(Self::LO), self.contains(Self::HI))
+    pub(in crate::spirv) fn to_half_mask(self) -> super::super::half_live::HalfMask {
+        super::super::half_live::HalfMask::from_lo_hi(self.contains(Self::LO), self.contains(Self::HI))
     }
 }
 
@@ -1005,28 +86,28 @@ impl HalfFaithful {
 ///   faithful) on which `v`'s LO / HI 16-bit half matches hardware bit-for-bit;
 /// - `wqm_sources`: `LaneBool` `s_wqm` destination -> source mask (`src <= dst`).
 #[derive(Clone, Debug, Default)]
-pub(super) struct HelperFaithful {
-    pub(super) values: HashMap<Value, HalfFaithful>,
-    pub(super) masks: HashSet<Value>,
-    pub(super) scoped_lo: HashMap<Value, Value>,
-    pub(super) scoped_hi: HashMap<Value, Value>,
-    pub(super) wqm_sources: HashMap<Value, Value>,
-    pub(super) canonical_mask: HashMap<Value, Value>,
-    pub(super) entry_exec_canon: Vec<Option<Value>>,
+pub(in crate::spirv) struct HelperFaithful {
+    pub(in crate::spirv) values: HashMap<Value, HalfFaithful>,
+    pub(in crate::spirv) masks: HashSet<Value>,
+    pub(in crate::spirv) scoped_lo: HashMap<Value, Value>,
+    pub(in crate::spirv) scoped_hi: HashMap<Value, Value>,
+    pub(in crate::spirv) wqm_sources: HashMap<Value, Value>,
+    pub(in crate::spirv) canonical_mask: HashMap<Value, Value>,
+    pub(in crate::spirv) entry_exec_canon: Vec<Option<Value>>,
     /// Post-loop faithfulness grants from waterfall-loop partition invariants:
     /// `v_next -> (loop_blocks, scope_opt, halves)` valid outside `loop_blocks`.
-    pub(super) waterfall_grants: HashMap<Value, (HashSet<usize>, Option<Value>, HalfFaithful)>,
+    pub(in crate::spirv) waterfall_grants: HashMap<Value, (HashSet<usize>, Option<Value>, HalfFaithful)>,
 }
 
 impl HelperFaithful {
-    pub(super) fn get(&self, value: Value) -> HalfFaithful {
+    pub(in crate::spirv) fn get(&self, value: Value) -> HalfFaithful {
         self.values
             .get(&value)
             .copied()
             .unwrap_or(HalfFaithful::NONE)
     }
 
-    pub(super) fn get_at(&self, value: Value, bi: usize) -> HalfFaithful {
+    pub(in crate::spirv) fn get_at(&self, value: Value, bi: usize) -> HalfFaithful {
         let mut out = self.get(value);
         if let Some((loop_blocks, None, halves)) = self.waterfall_grants.get(&value)
             && !loop_blocks.contains(&bi)
@@ -1036,34 +117,34 @@ impl HelperFaithful {
         out
     }
 
-    pub(super) fn has(&self, value: Value, need: HalfFaithful) -> bool {
+    pub(in crate::spirv) fn has(&self, value: Value, need: HalfFaithful) -> bool {
         self.get(value).contains(need)
     }
 
-    pub(super) fn has_at(&self, value: Value, need: HalfFaithful, bi: usize) -> bool {
+    pub(in crate::spirv) fn has_at(&self, value: Value, need: HalfFaithful, bi: usize) -> bool {
         self.get_at(value, bi).contains(need)
     }
 
-    pub(super) fn is_full(&self, value: Value) -> bool {
+    pub(in crate::spirv) fn is_full(&self, value: Value) -> bool {
         self.get(value).is_full()
     }
 
-    pub(super) fn is_full_at(&self, value: Value, bi: usize) -> bool {
+    pub(in crate::spirv) fn is_full_at(&self, value: Value, bi: usize) -> bool {
         self.get_at(value, bi).is_full()
     }
 
-    pub(super) fn is_mask(&self, value: Value) -> bool {
+    pub(in crate::spirv) fn is_mask(&self, value: Value) -> bool {
         self.masks.contains(&value)
     }
 
-    pub(super) fn full_values(&self) -> HashSet<Value> {
+    pub(in crate::spirv) fn full_values(&self) -> HashSet<Value> {
         self.values
             .iter()
             .filter_map(|(&v, &bits)| bits.is_full().then_some(v))
             .collect()
     }
 
-    pub(super) fn mask_sub_of(&self, x: Value, target: Value, wqm: &WqmState) -> bool {
+    pub(in crate::spirv) fn mask_sub_of(&self, x: Value, target: Value, wqm: &WqmState) -> bool {
         if wqm.sub_of(x, target) {
             return true;
         }
@@ -1080,7 +161,7 @@ impl HelperFaithful {
         false
     }
 
-    pub(super) fn scoped_of(&self, half: HalfFaithful, value: Value) -> Option<Value> {
+    pub(in crate::spirv) fn scoped_of(&self, half: HalfFaithful, value: Value) -> Option<Value> {
         if half == HalfFaithful::LO {
             self.scoped_lo.get(&value).copied()
         } else if half == HalfFaithful::HI {
@@ -1090,7 +171,7 @@ impl HelperFaithful {
         }
     }
 
-    pub(super) fn waterfall_grant_scope(
+    pub(in crate::spirv) fn waterfall_grant_scope(
         &self,
         half: HalfFaithful,
         value: Value,
@@ -1105,7 +186,7 @@ impl HelperFaithful {
         None
     }
 
-    pub(super) fn scoped_of_at(
+    pub(in crate::spirv) fn scoped_of_at(
         &self,
         half: HalfFaithful,
         value: Value,
@@ -1128,7 +209,7 @@ impl HelperFaithful {
         }
     }
 
-    pub(super) fn is_faithful_on(
+    pub(in crate::spirv) fn is_faithful_on(
         &self,
         value: Value,
         need: HalfFaithful,
@@ -1150,7 +231,7 @@ impl HelperFaithful {
         lo_ok && hi_ok
     }
 
-    pub(super) fn is_faithful_on_at(
+    pub(in crate::spirv) fn is_faithful_on_at(
         &self,
         value: Value,
         need: HalfFaithful,
@@ -1171,7 +252,7 @@ impl HelperFaithful {
         half_ok(HalfFaithful::LO) && half_ok(HalfFaithful::HI)
     }
 
-    pub(super) fn faithful_halves_on(
+    pub(in crate::spirv) fn faithful_halves_on(
         &self,
         value: Value,
         req_mask: Option<Value>,
@@ -1199,7 +280,7 @@ impl HelperFaithful {
         out
     }
 
-    pub(super) fn faithful_halves_on_at(
+    pub(in crate::spirv) fn faithful_halves_on_at(
         &self,
         value: Value,
         req_mask: Option<Value>,
@@ -1224,7 +305,7 @@ impl HelperFaithful {
         out
     }
 
-    pub(super) fn enclosing_quad_uniform_on(
+    pub(in crate::spirv) fn enclosing_quad_uniform_on(
         &self,
         value: Value,
         need: HalfFaithful,
@@ -1239,7 +320,7 @@ impl HelperFaithful {
             })
     }
 
-    pub(super) fn enclosing_quad_uniform_on_at(
+    pub(in crate::spirv) fn enclosing_quad_uniform_on_at(
         &self,
         value: Value,
         need: HalfFaithful,
@@ -1255,7 +336,7 @@ impl HelperFaithful {
             })
     }
 
-    fn exec_scope_key(&self, program: &Program, wqm: &WqmState, raw_ev: Value) -> Value {
+    pub(super) fn exec_scope_key(&self, program: &Program, wqm: &WqmState, raw_ev: Value) -> Value {
         let c = self.canonical_mask.get(&raw_ev).copied().unwrap_or(raw_ev);
         if !program.wave64 || wqm.sub_of(raw_ev, c) {
             c
@@ -1264,7 +345,7 @@ impl HelperFaithful {
         }
     }
 
-    pub(super) fn exec_scope_at(
+    pub(in crate::spirv) fn exec_scope_at(
         &self,
         program: &Program,
         wqm: &WqmState,
@@ -1293,22 +374,6 @@ impl HelperFaithful {
     }
 }
 
-/// If `inst` is `ds_swizzle_b32` in valid quad mode (`(offset16 & 0xFF00) == 0x8000`),
-/// returns the 8-bit quad permutation control word.
-pub(super) fn ds_swizzle_quad_perm(inst: &Inst) -> Option<u32> {
-    if inst.name() != "ds_swizzle_b32" {
-        return None;
-    }
-    let Fields::Ds {
-        offset0, offset1, ..
-    } = &inst.fields
-    else {
-        return None;
-    };
-    let offset16 = (u32::from(*offset1) << 8) | u32::from(*offset0);
-    ((offset16 & 0xFF00) == 0x8000).then_some(offset16 & 0xFF)
-}
-
 struct WaterfallTarget {
     block_idx: usize,
     inst_idx: usize,
@@ -1326,32 +391,32 @@ struct WaterfallLoop {
 }
 
 /// Precomputed program-wide metadata used by [`compute_helper_faithful`].
-struct FaithfulMeta<'a> {
-    program: &'a Program,
-    wqm: &'a WqmState,
+pub(super) struct FaithfulMeta<'a> {
+    pub(super) program: &'a Program,
+    pub(super) wqm: &'a WqmState,
     classes: &'a HashMap<Value, ExecClass>,
     entry_preheader: bool,
-    uses_exec: bool,
-    const_u32: &'a HashMap<Value, u32>,
+    pub(super) uses_exec: bool,
+    pub(super) const_u32: &'a HashMap<Value, u32>,
     static_sampler_groups: &'a BTreeMap<u8, (usize, u32)>,
     static_sampler_sites: &'a BTreeMap<(usize, usize), (usize, u32)>,
     promoted_interp: &'a HashSet<(usize, usize)>,
     bary_center: &'a HashSet<Value>,
-    types: HashMap<Value, Ty>,
+    pub(super) types: HashMap<Value, Ty>,
     mask_high: HashSet<Value>,
-    readlane_tainted: HashSet<Value>,
-    resource_prov: super::resource_prov::ResourceProvenance,
+    pub(super) readlane_tainted: HashSet<Value>,
+    resource_prov: super::super::resource_prov::ResourceProvenance,
     canonical_mask: HashMap<Value, Value>,
-    and_pairs: HashMap<(Value, Value), Value>,
-    not_mask: HashMap<Value, Value>,
-    complement_pair: HashMap<Value, Vec<(Value, Value)>>,
+    pub(super) and_pairs: HashMap<(Value, Value), Value>,
+    pub(super) not_mask: HashMap<Value, Value>,
+    pub(super) complement_pair: HashMap<Value, Vec<(Value, Value)>>,
     wqm_sources: HashMap<Value, Value>,
     entry_exec_canon: Vec<Option<Value>>,
     execz_skip_edges: HashMap<(usize, usize), Value>,
     unlaunched_masks: &'a UnlaunchedMaskState,
     exec_nonzero: ExecKnownNonZero,
     waterfall_loops: Vec<WaterfallLoop>,
-    pc_rel: &'a super::pc_rel::PcRelPlan,
+    pc_rel: &'a super::super::pc_rel::PcRelPlan,
 }
 
 impl<'a> FaithfulMeta<'a> {
@@ -1367,21 +432,21 @@ impl<'a> FaithfulMeta<'a> {
         static_sampler_sites: &'a BTreeMap<(usize, usize), (usize, u32)>,
         promoted_interp: &'a HashSet<(usize, usize)>,
         bary_center: &'a HashSet<Value>,
-        pc_rel: &'a super::pc_rel::PcRelPlan,
-        sgpr_bindings: &[(Value, super::root::SgprBinding)],
-        readonly_resources: &[super::ReadOnlyResource],
+        pc_rel: &'a super::super::pc_rel::PcRelPlan,
+        sgpr_bindings: &[(Value, super::super::root::SgprBinding)],
+        readonly_resources: &[super::super::ReadOnlyResource],
         unlaunched_masks: &'a UnlaunchedMaskState,
         exempt_readlane: &HashSet<(usize, usize)>,
     ) -> Self {
         let mask_high = mask_high_values(program, true);
-        let types = super::alu_spec::value_types(program, &HashSet::new(), true, &mask_high);
+        let types = super::super::alu_spec::value_types(program, &HashSet::new(), true, &mask_high);
         let readlane_tainted = readlane_only_tainted_values_excluding(
             program,
             |v| classes.get(&v) == Some(&ExecClass::HelperOff),
             exempt_readlane,
         );
         let exec_nonzero = exec_known_nonzero(program, wqm, entry_preheader, unlaunched_masks);
-        let resource_prov = super::resource_prov::ResourceProvenance::build(
+        let resource_prov = super::super::resource_prov::ResourceProvenance::build(
             program,
             entry_preheader,
             const_u32,
@@ -1589,8 +654,8 @@ impl<'a> FaithfulMeta<'a> {
         for block in &program.blocks {
             for inst in &block.insts {
                 if (inst.name() == "s_wqm_b64" || (!program.wave64 && inst.name() == "s_wqm_b32"))
-                    && super::wqm::wqm_mode(inst, program, &types, &mask_high)
-                        == super::wqm::WqmMode::LaneBool
+                    && super::super::wqm::wqm_mode(inst, program, &types, &mask_high)
+                        == super::super::wqm::WqmMode::LaneBool
                     && let Fields::Sop { src, .. } = &inst.fields
                     && let Some(op0) = src.first()
                     && let Some(sv) = scalar_operand_value(inst, op0)
@@ -2311,14 +1376,14 @@ impl<'a> FaithfulMeta<'a> {
         }
     }
 
-    fn valu_src_need(
+    pub(super) fn valu_src_need(
         &self,
         inst: &Inst,
         v: &crate::gfx10::Valu,
         src_idx: usize,
         dst_need: HalfFaithful,
     ) -> HalfFaithful {
-        HalfFaithful::from_half_mask(super::half_live::valu_src_half_demand(
+        HalfFaithful::from_half_mask(super::super::half_live::valu_src_half_demand(
             inst,
             v,
             src_idx,
@@ -2484,7 +1549,7 @@ fn compute_entry_exec_faithful(
     }
 }
 
-fn scalar_op_in_masks(
+pub(super) fn scalar_op_in_masks(
     meta: &FaithfulMeta<'_>,
     inst: &Inst,
     op: &Operand,
@@ -2505,7 +1570,7 @@ fn scalar_op_in_masks(
             let dwords = if wave64 { 2 } else { 1 };
             reg_pair_in_masks(inst, crate::ir::EXEC, dwords, wave64, masks)
         }
-        Operand::Const(_) => super::inline_bits(op).is_some(),
+        Operand::Const(_) => super::super::inline_bits(op).is_some(),
         Operand::Literal(bits) => {
             if bits == 0 {
                 zero_ok
@@ -2534,7 +1599,7 @@ fn scalar_op_in_masks(
     }
 }
 
-fn reg_pair_in_masks(
+pub(super) fn reg_pair_in_masks(
     inst: &Inst,
     code: u8,
     dwords: u8,
@@ -2551,7 +1616,7 @@ fn reg_pair_in_masks(
     lo_ok && hi_ok
 }
 
-fn is_mask_operand(inst: &Inst, op: &Operand, types: &HashMap<Value, Ty>) -> bool {
+pub(super) fn is_mask_operand(inst: &Inst, op: &Operand, types: &HashMap<Value, Ty>) -> bool {
     matches!(
         op,
         Operand::Scalar {
@@ -2567,7 +1632,7 @@ fn is_mask_operand(inst: &Inst, op: &Operand, types: &HashMap<Value, Ty>) -> boo
     }))
 }
 
-fn is_wave_reduction_op(name: &str) -> bool {
+pub(super) fn is_wave_reduction_op(name: &str) -> bool {
     matches!(name, "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32")
         || name.starts_with("s_bcnt1")
         || name.starts_with("s_ff1")
@@ -2576,7 +1641,7 @@ fn is_wave_reduction_op(name: &str) -> bool {
 
 /// Checks whether a scalar operand (SGPR or Const or inline) is faithful,
 /// returning `None` if not a scalar/const operand or `Some(bool)`.
-fn scalar_data_ok(
+pub(super) fn scalar_data_ok(
     inst: &Inst,
     op: &Operand,
     readlane_tainted: &HashSet<Value>,
@@ -2602,7 +1667,7 @@ fn scalar_data_ok(
 /// Which halves a VALU instruction overwrites (under full WQM write), and
 /// whether unused halves / bytes preserve `old_dst`.
 /// Returns `(written_halves, preserves_other_half, subhalf_preserves_written)`.
-fn valu_write_shape(name: &str, v: &crate::gfx10::Valu) -> (HalfFaithful, bool, bool) {
+pub(super) fn valu_write_shape(name: &str, v: &crate::gfx10::Valu) -> (HalfFaithful, bool, bool) {
     if let Some(sdwa) = v.sdwa {
         if sdwa.dst_sel == 6 || sdwa.dst_unused != 2 {
             return (HalfFaithful::FULL, false, false);
@@ -2638,7 +1703,7 @@ fn valu_write_shape(name: &str, v: &crate::gfx10::Valu) -> (HalfFaithful, bool, 
 /// Required `HalfFaithful` bits for packed coordinate VGPR `i`: under `a16`,
 /// an odd trailing coordinate dword needs only `LO` unless `lod` or `clamp`
 /// shares its `HI` half (`2 * i + 1 == mimg_coords && has_lod_or_clamp`).
-pub(super) fn coord_half_need(
+pub(in crate::spirv) fn coord_half_need(
     a16: bool,
     mimg_coords: u8,
     has_lod_or_clamp: bool,
@@ -2720,7 +1785,7 @@ fn image_load_operands_faithful(
     if !desc_ok(rsrc, false) || !sampler.as_ref().is_none_or(|s| desc_ok(s, true)) {
         return false;
     }
-    let shape = if u32::from(*dim) == super::IMAGE_DIM_CUBE {
+    let shape = if u32::from(*dim) == super::super::IMAGE_DIM_CUBE {
         if !mimg_op.allows_cube() || *unorm {
             return false;
         }
@@ -2848,7 +1913,7 @@ fn mem_load_vgpr_write_shape(
     vreg: u8,
     default_shape: (HalfFaithful, bool),
 ) -> (HalfFaithful, bool) {
-    let Some(op) = super::typed_buffer::parse_typed_buffer(inst.name()) else {
+    let Some(op) = super::super::typed_buffer::parse_typed_buffer(inst.name()) else {
         return default_shape;
     };
     if op.store || !op.d16 {
@@ -3126,7 +2191,7 @@ fn eval_vgpr_phi_scope(
     })
 }
 
-pub(super) fn insert_scoped(
+pub(in crate::spirv) fn insert_scoped(
     state: &mut HelperFaithful,
     visited: &mut HashMap<(Value, HalfFaithful), HashSet<Value>>,
     half: HalfFaithful,
@@ -3177,7 +2242,7 @@ pub(super) fn insert_scoped(
 /// Computes coupled helper-faithful masks and per-half VGPR/SGPR values using
 /// a pruned greatest fixpoint for cyclic phis and scoped mask tracking.
 #[allow(clippy::too_many_arguments)]
-fn compute_helper_faithful(
+pub(super) fn compute_helper_faithful(
     program: &Program,
     wqm: &WqmState,
     classes: &HashMap<Value, ExecClass>,
@@ -3191,9 +2256,9 @@ fn compute_helper_faithful(
     promoted_interp: &HashSet<(usize, usize)>,
     bary_center: &HashSet<Value>,
     fill_writes: &HashMap<Value, (HelperUniform, bool)>,
-    pc_rel: &super::pc_rel::PcRelPlan,
-    sgpr_bindings: &[(Value, super::root::SgprBinding)],
-    readonly_resources: &[super::ReadOnlyResource],
+    pc_rel: &super::super::pc_rel::PcRelPlan,
+    sgpr_bindings: &[(Value, super::super::root::SgprBinding)],
+    readonly_resources: &[super::super::ReadOnlyResource],
     unlaunched_masks: &UnlaunchedMaskState,
     exempt_readlane: &HashSet<(usize, usize)>,
     extra_faithful_values: &HashSet<Value>,
@@ -3606,7 +2671,7 @@ fn compute_helper_faithful(
                     // 1. Mask producers (`helper_faithful_mask`) & scalar/SCC ops.
                     if name.starts_with("v_cmpx_")
                         || is_vcc_compare(inst)
-                        || super::wide::is_carry_op(name)
+                        || super::super::wide::is_carry_op(name)
                     {
                         let ops_ok = if ec == ExecClass::HelperOff {
                             true
@@ -3929,7 +2994,7 @@ fn compute_helper_faithful(
                             && valu.omod == 0
                             && exec_faithful
                             && !reads_mask_as_data_strict(inst, &meta.types)
-                            && !super::exec::may_have_demote_at(
+                            && !super::super::exec::may_have_demote_at(
                                 program,
                                 uses_exec,
                                 meta.wqm,
@@ -4108,7 +3173,7 @@ fn compute_helper_faithful(
                         } else {
                             None
                         }
-                    } else if super::emit_stage::is_permlane(name) {
+                    } else if super::super::emit_stage::is_permlane(name) {
                         let fi = matches!(&inst.fields, Fields::Valu(v) if (v.opsel & 1) != 0);
                         if permlane_quad_local(inst, meta.const_u32).is_some() {
                             let Fields::Valu(v) = &inst.fields else {
@@ -4732,933 +3797,4 @@ fn compute_helper_faithful(
             return conv;
         }
     }
-}
-
-fn valu_single_op_halves(
-    meta: &FaithfulMeta<'_>,
-    inst: &Inst,
-    op: &Operand,
-    get_val: &dyn Fn(Value) -> HalfFaithful,
-) -> HalfFaithful {
-    match *op {
-        Operand::Const(_) | Operand::Literal(_) => HalfFaithful::FULL,
-        Operand::Scalar { code, .. } if code == NULL => HalfFaithful::FULL,
-        Operand::Scalar { .. } => {
-            if scalar_data_ok(
-                inst,
-                op,
-                &meta.readlane_tainted,
-                &meta.types,
-                get_val,
-                false,
-            ) {
-                HalfFaithful::FULL
-            } else {
-                HalfFaithful::NONE
-            }
-        }
-        Operand::Vector { reg, dwords: 1 } => inst
-            .read(Reg::V(reg))
-            .filter(|v| !meta.readlane_tainted.contains(v))
-            .map(get_val)
-            .unwrap_or(HalfFaithful::NONE),
-        Operand::Vector { reg, dwords } => {
-            if (0..dwords).all(|k| {
-                inst.read(Reg::V(reg + k))
-                    .is_some_and(|v| !meta.readlane_tainted.contains(&v) && get_val(v).is_full())
-            }) {
-                HalfFaithful::FULL
-            } else {
-                HalfFaithful::NONE
-            }
-        }
-        Operand::Attr { .. } => HalfFaithful::NONE,
-    }
-}
-
-/// Returns `(false_scopes, true_scopes)` on which `op0` (`pred == 0`) and `op1` (`pred == 1`)
-/// suffice when `v_cndmask_b32`'s predicate mask is in `state.masks`.
-fn cndmask_pred_branch_scopes(
-    meta: &FaithfulMeta<'_>,
-    inst: &Inst,
-    v: &crate::gfx10::Valu,
-    exec_m: Option<Value>,
-    state: &HelperFaithful,
-) -> (Vec<Value>, Vec<Value>) {
-    let pred_val = match v.src.get(2) {
-        Some(Operand::Scalar { code, dwords }) => (!meta.program.wave64 || *dwords == 2)
-            .then(|| inst.read(Reg::S(*code)))
-            .flatten()
-            .filter(|&lo| {
-                !meta.program.wave64
-                    || code
-                        .checked_add(1)
-                        .and_then(|c| inst.read(Reg::S(c)))
-                        .is_some_and(|hi| meta.wqm.pair_hi.get(&lo) == Some(&hi))
-            }),
-        Some(Operand::Const(251)) => inst.read(Reg::S(crate::ir::VCC)).filter(|&lo| {
-            !meta.program.wave64
-                || inst
-                    .read(Reg::S(crate::ir::VCC + 1))
-                    .is_some_and(|hi| meta.wqm.pair_hi.get(&lo) == Some(&hi))
-        }),
-        Some(Operand::Const(252)) => inst.read(Reg::S(crate::ir::EXEC)).filter(|&lo| {
-            !meta.program.wave64
-                || inst
-                    .read(Reg::S(crate::ir::EXEC + 1))
-                    .is_some_and(|hi| meta.wqm.pair_hi.get(&lo) == Some(&hi))
-        }),
-        Some(_) => None,
-        None => inst.read(Reg::S(crate::ir::VCC)).filter(|&lo| {
-            !meta.program.wave64
-                || inst
-                    .read(Reg::S(crate::ir::VCC + 1))
-                    .is_some_and(|hi| meta.wqm.pair_hi.get(&lo) == Some(&hi))
-        }),
-    };
-    let mut false_scopes = Vec::new();
-    let mut true_scopes = Vec::new();
-    if let Some(em) = exec_m {
-        false_scopes.push(em);
-        true_scopes.push(em);
-    }
-    let Some(pv) = pred_val else {
-        return (false_scopes, true_scopes);
-    };
-    let pred_c = state.exec_scope_key(meta.program, meta.wqm, pv);
-    let exec_c = exec_m.map(|em| state.exec_scope_key(meta.program, meta.wqm, em));
-
-    let push_comp_of = |key: Value, ec: Value, dst: &mut Vec<Value>| {
-        if let Some(pairs) = meta.complement_pair.get(&key) {
-            for &(m2, p) in pairs {
-                if state.mask_sub_of(ec, p, meta.wqm) {
-                    dst.push(m2);
-                }
-            }
-        }
-    };
-
-    true_scopes.push(pred_c);
-    if let Some(ec) = exec_c {
-        if let Some(&and_p) = meta.and_pairs.get(&(ec, pred_c)) {
-            true_scopes.push(and_p);
-        }
-        if let Some(&inner) = meta.not_mask.get(&pred_c) {
-            push_comp_of(inner, ec, &mut true_scopes);
-            if let Some(&and_p) = meta.and_pairs.get(&(ec, inner)) {
-                push_comp_of(and_p, ec, &mut true_scopes);
-            }
-        }
-    }
-
-    if let Some(ec) = exec_c {
-        push_comp_of(pred_c, ec, &mut false_scopes);
-        if let Some(&and_p) = meta.and_pairs.get(&(ec, pred_c)) {
-            push_comp_of(and_p, ec, &mut false_scopes);
-        }
-    }
-    if let Some(&inner) = meta.not_mask.get(&pred_c) {
-        false_scopes.push(inner);
-        if let Some(ec) = exec_c
-            && let Some(&and_p) = meta.and_pairs.get(&(ec, inner))
-        {
-            false_scopes.push(and_p);
-        }
-    }
-    (false_scopes, true_scopes)
-}
-
-fn cndmask_op_halves_on(
-    meta: &FaithfulMeta<'_>,
-    inst: &Inst,
-    op: &Operand,
-    scopes: &[Value],
-    state: &HelperFaithful,
-    bi: usize,
-) -> HalfFaithful {
-    let mut acc = {
-        let get_global = |val: Value| state.faithful_halves_on_at(val, None, meta.wqm, bi);
-        valu_single_op_halves(meta, inst, op, &get_global)
-    };
-    for &s in scopes {
-        let get_s = |val: Value| state.faithful_halves_on_at(val, Some(s), meta.wqm, bi);
-        acc = acc.union(valu_single_op_halves(meta, inst, op, &get_s));
-    }
-    acc
-}
-
-fn cndmask_op_ok_on(
-    meta: &FaithfulMeta<'_>,
-    inst: &Inst,
-    op: &Operand,
-    need: HalfFaithful,
-    scopes: &[Value],
-    state: &HelperFaithful,
-    bi: usize,
-) -> bool {
-    let get_global = |val: Value| state.faithful_halves_on_at(val, None, meta.wqm, bi);
-    valu_single_op_ok(meta, inst, op, need, &get_global)
-        || scopes.iter().any(|&s| {
-            let get_s = |val: Value| state.faithful_halves_on_at(val, Some(s), meta.wqm, bi);
-            valu_single_op_ok(meta, inst, op, need, &get_s)
-        })
-}
-
-/// Checks whether non-mask VALU operands have required halves (with per-half
-/// propagation through plain `v_mov_b32` and `v_cndmask_b32`) AND any mask
-/// operand (on `v_cndmask_b32` or carry-in ops) is in `state.masks`.
-/// Returns `(ops_ok, (written_halves, preserves_other_half, subhalf_preserves_written))`.
-fn valu_data_and_mask_halves_ok(
-    meta: &FaithfulMeta<'_>,
-    inst: &Inst,
-    state: &HelperFaithful,
-    exec_m: Option<Value>,
-    bi: usize,
-) -> (bool, (HalfFaithful, bool, bool)) {
-    let name = inst.name();
-    let Fields::Valu(v) = &inst.fields else {
-        return (false, (HalfFaithful::NONE, false, false));
-    };
-    if is_wave_reduction_op(name) {
-        return (false, (HalfFaithful::NONE, false, false));
-    }
-    let get_val = |val: Value| state.faithful_halves_on_at(val, exec_m, meta.wqm, bi);
-
-    if super::half_live::is_plain_mov_no_mods(inst) {
-        let Some(op0) = v.src.first() else {
-            return (false, (HalfFaithful::NONE, false, false));
-        };
-        if is_mask_operand(inst, op0, &meta.types) {
-            return (false, (HalfFaithful::NONE, false, false));
-        }
-        let halves = valu_single_op_halves(meta, inst, op0, &get_val);
-        return (!halves.is_empty(), (halves, false, false));
-    }
-
-    if name == "v_cndmask_b32" {
-        let (Some(op0), Some(op1)) = (v.src.first(), v.src.get(1)) else {
-            return (false, (HalfFaithful::NONE, false, false));
-        };
-        if is_mask_operand(inst, op0, &meta.types) || is_mask_operand(inst, op1, &meta.types) {
-            return (false, (HalfFaithful::NONE, false, false));
-        }
-        let pred_ok = if let Some(pred) = v.src.get(2) {
-            scalar_op_in_masks(meta, inst, pred, &state.masks, &get_val, true, true)
-        } else {
-            reg_pair_in_masks(
-                inst,
-                crate::ir::VCC,
-                if meta.program.wave64 { 2 } else { 1 },
-                meta.program.wave64,
-                &state.masks,
-            )
-        };
-        if !pred_ok {
-            return (false, (HalfFaithful::NONE, false, false));
-        }
-        let (false_scopes, true_scopes) = cndmask_pred_branch_scopes(meta, inst, v, exec_m, state);
-        if v.abs == 0 && v.neg == 0 && !v.clamp && v.omod == 0 && v.sdwa.is_none() {
-            let h0 = cndmask_op_halves_on(meta, inst, op0, &false_scopes, state, bi);
-            let h1 = cndmask_op_halves_on(meta, inst, op1, &true_scopes, state, bi);
-            let halves = h0.intersect(h1);
-            return (!halves.is_empty(), (halves, false, false));
-        }
-        let ok = cndmask_op_ok_on(
-            meta,
-            inst,
-            op0,
-            meta.valu_src_need(inst, v, 0, HalfFaithful::FULL),
-            &false_scopes,
-            state,
-            bi,
-        ) && cndmask_op_ok_on(
-            meta,
-            inst,
-            op1,
-            meta.valu_src_need(inst, v, 1, HalfFaithful::FULL),
-            &true_scopes,
-            state,
-            bi,
-        );
-        return (ok, valu_write_shape(name, v));
-    }
-
-    if matches!(
-        name,
-        "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32"
-    ) {
-        let ok = (0..2).all(|i| {
-            v.src.get(i).is_some_and(|op| {
-                !is_mask_operand(inst, op, &meta.types)
-                    && valu_single_op_ok(
-                        meta,
-                        inst,
-                        op,
-                        meta.valu_src_need(inst, v, i, HalfFaithful::FULL),
-                        &get_val,
-                    )
-            })
-        }) && if let Some(pred) = v.src.get(2) {
-            scalar_op_in_masks(meta, inst, pred, &state.masks, &get_val, true, true)
-        } else {
-            reg_pair_in_masks(
-                inst,
-                crate::ir::VCC,
-                if meta.program.wave64 { 2 } else { 1 },
-                meta.program.wave64,
-                &state.masks,
-            )
-        };
-        return (ok, valu_write_shape(name, v));
-    }
-
-    if let Some(res) = valu_forward_halves(meta, inst, v, &get_val) {
-        return res;
-    }
-
-    let ok = v.src.iter().enumerate().all(|(idx, op)| {
-        !is_mask_operand(inst, op, &meta.types)
-            && valu_single_op_ok(
-                meta,
-                inst,
-                op,
-                meta.valu_src_need(inst, v, idx, HalfFaithful::FULL),
-                &get_val,
-            )
-    });
-    (ok, valu_write_shape(name, v))
-}
-
-fn valu_forward_halves(
-    meta: &FaithfulMeta<'_>,
-    inst: &Inst,
-    v: &crate::gfx10::Valu,
-    get_val: &dyn Fn(Value) -> HalfFaithful,
-) -> Option<(bool, (HalfFaithful, bool, bool))> {
-    if !super::half_live::valu_no_mods_no_dpp(v) {
-        return None;
-    }
-    let name = inst.name();
-    let check_no_masks = || {
-        !v.src
-            .iter()
-            .any(|op| is_mask_operand(inst, op, &meta.types))
-    };
-    let const_of = |idx: usize| {
-        v.src.get(idx).and_then(|op| {
-            super::half_live::static_const_u32(inst, op, meta.const_u32, !meta.uses_exec)
-        })
-    };
-    let op_halves = |idx: usize| valu_single_op_halves(meta, inst, &v.src[idx], get_val);
-    let demand = |idx: usize, dst_need: HalfFaithful| meta.valu_src_need(inst, v, idx, dst_need);
-    let bits_half = |b: u32| HalfFaithful::from_half_mask(super::half_live::bits_to_half(b));
-
-    let out = match name {
-        "v_and_b32" if v.src.len() >= 2 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            if let Some(m) = const_of(1) {
-                op_halves(0).union(bits_half(m).complement())
-            } else if let Some(m) = const_of(0) {
-                op_halves(1).union(bits_half(m).complement())
-            } else {
-                op_halves(0).intersect(op_halves(1))
-            }
-        }
-        "v_or_b32" if v.src.len() >= 2 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            if let Some(m) = const_of(1) {
-                op_halves(0).union(bits_half(!m).complement())
-            } else if let Some(m) = const_of(0) {
-                op_halves(1).union(bits_half(!m).complement())
-            } else {
-                op_halves(0).intersect(op_halves(1))
-            }
-        }
-        "v_xor_b32" if v.src.len() >= 2 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            op_halves(0).intersect(op_halves(1))
-        }
-        "v_not_b32" if !v.src.is_empty() => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            op_halves(0)
-        }
-        "v_lshrrev_b32" | "v_ashrrev_i32" | "v_lshlrev_b32" if v.src.len() >= 2 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            if const_of(0).is_some() {
-                let h1 = op_halves(1);
-                HalfFaithful::from_lo_hi(
-                    h1.contains(demand(1, HalfFaithful::LO)),
-                    h1.contains(demand(1, HalfFaithful::HI)),
-                )
-            } else if op_halves(0).is_full() && op_halves(1).is_full() {
-                HalfFaithful::FULL
-            } else {
-                HalfFaithful::NONE
-            }
-        }
-        "v_bfe_u32" | "v_bfe_i32" if v.src.len() >= 3 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            if const_of(1).is_some() && const_of(2).is_some() {
-                let h0 = op_halves(0);
-                HalfFaithful::from_lo_hi(
-                    h0.contains(demand(0, HalfFaithful::LO)),
-                    h0.contains(demand(0, HalfFaithful::HI)),
-                )
-            } else if op_halves(0).is_full() && op_halves(1).is_full() && op_halves(2).is_full() {
-                HalfFaithful::FULL
-            } else {
-                HalfFaithful::NONE
-            }
-        }
-        "v_perm_b32" | "v_alignbit_b32" | "v_alignbyte_b32" if v.src.len() >= 3 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            if const_of(2).is_some() {
-                let (h0, h1) = (op_halves(0), op_halves(1));
-                let lo = h0.contains(demand(0, HalfFaithful::LO))
-                    && h1.contains(demand(1, HalfFaithful::LO));
-                let hi = h0.contains(demand(0, HalfFaithful::HI))
-                    && h1.contains(demand(1, HalfFaithful::HI));
-                HalfFaithful::from_lo_hi(lo, hi)
-            } else if op_halves(0).is_full() && op_halves(1).is_full() && op_halves(2).is_full() {
-                HalfFaithful::FULL
-            } else {
-                HalfFaithful::NONE
-            }
-        }
-        "v_bfi_b32" if v.src.len() >= 3 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            if const_of(0).is_some() {
-                let (h1, h2) = (op_halves(1), op_halves(2));
-                let lo = h1.contains(demand(1, HalfFaithful::LO))
-                    && h2.contains(demand(2, HalfFaithful::LO));
-                let hi = h1.contains(demand(1, HalfFaithful::HI))
-                    && h2.contains(demand(2, HalfFaithful::HI));
-                HalfFaithful::from_lo_hi(lo, hi)
-            } else {
-                op_halves(0).intersect(op_halves(1)).intersect(op_halves(2))
-            }
-        }
-        "v_and_or_b32" if v.src.len() >= 3 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            let and_out = if let Some(m) = const_of(1) {
-                op_halves(0).union(bits_half(m).complement())
-            } else if let Some(m) = const_of(0) {
-                op_halves(1).union(bits_half(m).complement())
-            } else {
-                op_halves(0).intersect(op_halves(1))
-            };
-            if let Some(c2) = const_of(2) {
-                and_out.union(bits_half(!c2).complement())
-            } else {
-                and_out.intersect(op_halves(2))
-            }
-        }
-        "v_lshl_or_b32" if v.src.len() >= 3 => {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            let shl_out = if const_of(1).is_some() {
-                let h0 = op_halves(0);
-                HalfFaithful::from_lo_hi(
-                    h0.contains(demand(0, HalfFaithful::LO)),
-                    h0.contains(demand(0, HalfFaithful::HI)),
-                )
-            } else if op_halves(0).is_full() && op_halves(1).is_full() {
-                HalfFaithful::FULL
-            } else {
-                HalfFaithful::NONE
-            };
-            if let Some(c2) = const_of(2) {
-                shl_out.union(bits_half(!c2).complement())
-            } else {
-                shl_out.intersect(op_halves(2))
-            }
-        }
-        "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3"
-            if !v.src.is_empty() =>
-        {
-            if !check_no_masks() {
-                return Some((false, (HalfFaithful::NONE, false, false)));
-            }
-            let need = demand(0, HalfFaithful::FULL);
-            if op_halves(0).contains(need) {
-                HalfFaithful::FULL
-            } else {
-                HalfFaithful::NONE
-            }
-        }
-        _ => return None,
-    };
-    Some((!out.is_empty(), (out, false, false)))
-}
-
-fn valu_single_op_ok(
-    meta: &FaithfulMeta<'_>,
-    inst: &Inst,
-    op: &Operand,
-    need: HalfFaithful,
-    get_val: &dyn Fn(Value) -> HalfFaithful,
-) -> bool {
-    match *op {
-        Operand::Const(_) | Operand::Literal(_) => true,
-        Operand::Scalar { code, .. } if code == NULL => true,
-        Operand::Scalar { .. } => scalar_data_ok(
-            inst,
-            op,
-            &meta.readlane_tainted,
-            &meta.types,
-            get_val,
-            false,
-        ),
-        Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
-            let n = if dwords > 1 { HalfFaithful::FULL } else { need };
-            inst.read(Reg::V(reg + k))
-                .is_some_and(|v| !meta.readlane_tainted.contains(&v) && get_val(v).contains(n))
-        }),
-        Operand::Attr { .. } => false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn valu_dpp_operands_ok(
-    program: &Program,
-    meta: &FaithfulMeta<'_>,
-    inst: &Inst,
-    dpp: Dpp,
-    dst_reg: u8,
-    state: &HelperFaithful,
-    exec_m: Option<Value>,
-    bi: usize,
-) -> (bool, (HalfFaithful, bool, bool)) {
-    let name = inst.name();
-    if super::emit_stage::dpp_base(name).is_none() {
-        return (false, (HalfFaithful::NONE, false, false));
-    }
-    let Fields::Valu(v) = &inst.fields else {
-        return (false, (HalfFaithful::NONE, false, false));
-    };
-    let Some(Operand::Vector { reg: s0, .. }) = v.src.first().copied() else {
-        return (false, (HalfFaithful::NONE, false, false));
-    };
-    let Some(sv) = inst.read(Reg::V(s0)) else {
-        return (false, (HalfFaithful::NONE, false, false));
-    };
-    if meta.readlane_tainted.contains(&sv) {
-        return (false, (HalfFaithful::NONE, false, false));
-    }
-    let fi = matches!(dpp, Dpp::Row { fi: true, .. } | Dpp::Lanes { fi: true, .. });
-    let bc = matches!(
-        dpp,
-        Dpp::Row {
-            bound_ctrl: true,
-            ..
-        }
-    );
-    let old_flows = match dpp {
-        Dpp::Row {
-            row_mask,
-            bank_mask,
-            ..
-        } => {
-            let rows: u8 = if program.wave64 { 0xF } else { 0x3 };
-            (row_mask & rows) != rows || bank_mask != 0xF
-        }
-        Dpp::Lanes { .. } => false,
-    };
-    let get_val = |val: Value| state.faithful_halves_on_at(val, exec_m, meta.wqm, bi);
-    let src0_ok_for = |need: HalfFaithful| -> bool {
-        if fi {
-            state.has_at(sv, need, bi)
-                || exec_m.is_some_and(|em| {
-                    state.enclosing_quad_uniform_on_at(sv, need, em, meta.wqm, bi)
-                })
-        } else {
-            get_val(sv).contains(need)
-        }
-    };
-    let old_needed_base = old_flows || (!fi && !bc);
-    if super::half_live::is_plain_mov_no_mods(inst) {
-        let mut out = HalfFaithful::NONE;
-        for half in [HalfFaithful::LO, HalfFaithful::HI] {
-            let old_ok = !old_needed_base
-                || inst
-                    .read(Reg::V(dst_reg))
-                    .is_some_and(|ov| get_val(ov).contains(half));
-            if src0_ok_for(half) && old_ok {
-                out = out.union(half);
-            }
-        }
-        return (!out.is_empty(), (out, false, false));
-    }
-
-    let need0 = meta.valu_src_need(inst, v, 0, HalfFaithful::FULL);
-    let (wh, pres, sub_pres) = valu_write_shape(name, v);
-    if !src0_ok_for(need0) {
-        return (false, (wh, pres, sub_pres));
-    }
-    let is_fmac = matches!(
-        name,
-        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
-    );
-    if (old_needed_base || is_fmac)
-        && !inst
-            .read(Reg::V(dst_reg))
-            .is_some_and(|ov| get_val(ov).contains(if pres { wh } else { HalfFaithful::FULL }))
-    {
-        return (false, (wh, pres, sub_pres));
-    }
-    let rest_ok = if name == "v_cndmask_b32" {
-        let pred_ok = if let Some(pred) = v.src.get(2) {
-            scalar_op_in_masks(meta, inst, pred, &state.masks, &get_val, true, true)
-        } else {
-            reg_pair_in_masks(
-                inst,
-                crate::ir::VCC,
-                if program.wave64 { 2 } else { 1 },
-                program.wave64,
-                &state.masks,
-            )
-        };
-        let (_, true_scopes) = cndmask_pred_branch_scopes(meta, inst, v, exec_m, state);
-        let s1_ok = v.src.get(1).is_some_and(|op| {
-            !is_mask_operand(inst, op, &meta.types)
-                && cndmask_op_ok_on(meta, inst, op, HalfFaithful::FULL, &true_scopes, state, bi)
-        });
-        s1_ok && pred_ok
-    } else {
-        v.src[1..].iter().enumerate().all(|(idx, op)| {
-            !is_mask_operand(inst, op, &meta.types)
-                && valu_single_op_ok(
-                    meta,
-                    inst,
-                    op,
-                    meta.valu_src_need(inst, v, idx + 1, HalfFaithful::FULL),
-                    &get_val,
-                )
-        })
-    };
-    (rest_ok, (wh, pres, sub_pres))
-}
-
-fn reads_mask_as_data_strict(inst: &Inst, types: &HashMap<Value, Ty>) -> bool {
-    let mut ops: Vec<&Operand> = Vec::new();
-    match &inst.fields {
-        Fields::Sop { src, .. } => ops.extend(src.iter()),
-        Fields::Valu(valu) => ops.extend(valu.src.iter()),
-        _ => {}
-    }
-    ops.iter().any(|op| is_mask_operand(inst, op, types))
-}
-
-/// The helper-exact (`HalfFaithful::FULL`) data values for unit tests.
-pub(super) fn helper_exact_data_values(
-    program: &Program,
-    wqm: &WqmState,
-    entry_preheader: bool,
-    defined: &HashSet<Value>,
-) -> HashSet<Value> {
-    FragmentExecClasses::new(program, wqm, entry_preheader).helper_exact_data_values(
-        program,
-        wqm,
-        entry_preheader,
-        defined,
-    )
-}
-
-/// The offset of the first pixel-stage DPP (`fi = 1` or `fi = 0`) the
-/// helper-lane rule refuses (RFC 0007 section 6.5, #345, #469, #505), given
-/// precomputed `classes`, `faithful`, `half_live`, and `wqm`.
-pub(super) fn fragment_dpp_helper_refusal_with(
-    program: &Program,
-    classes: &FragmentExecClasses,
-    faithful: &HelperFaithful,
-    half_live: &super::half_live::HalfLive,
-    wqm: &WqmState,
-    unlaunched_uniform: Option<&HashMap<Value, HelperUniform>>,
-    unlaunched_masks: &UnlaunchedMaskState,
-) -> Option<usize> {
-    fragment_dpp_helper_refusal_with_exempt(
-        program,
-        classes,
-        faithful,
-        half_live,
-        wqm,
-        unlaunched_uniform,
-        unlaunched_masks,
-        |_, _| false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fragment_dpp_helper_refusal_with_exempt(
-    program: &Program,
-    classes: &FragmentExecClasses,
-    faithful: &HelperFaithful,
-    half_live: &super::half_live::HalfLive,
-    wqm: &WqmState,
-    unlaunched_uniform: Option<&HashMap<Value, HelperUniform>>,
-    unlaunched_masks: &UnlaunchedMaskState,
-    exempt: impl Fn(usize, usize) -> bool,
-) -> Option<usize> {
-    let exec_lo = Reg::S(crate::ir::EXEC);
-    for (bi, block) in program.blocks.iter().enumerate() {
-        for (ii, inst) in block.insts.iter().enumerate() {
-            if exempt(bi, ii) {
-                continue;
-            }
-            let Some(dpp) = dpp_of(inst) else {
-                continue;
-            };
-            let offset = inst.machine.offset;
-            let fi = matches!(dpp, Dpp::Row { fi: true, .. } | Dpp::Lanes { fi: true, .. });
-            let Fields::Valu(valu) = &inst.fields else {
-                return Some(offset);
-            };
-            let need = if super::half_live::is_plain_mov_no_mods(inst) {
-                let dst_v = inst
-                    .writes
-                    .iter()
-                    .find(|(r, _)| matches!(r, Reg::V(_)))
-                    .map(|&(_, w)| w);
-                match dst_v.map(|v| half_live.needed(v)) {
-                    Some(super::half_live::HalfMask::LO) => HalfFaithful::LO,
-                    Some(super::half_live::HalfMask::HI) => HalfFaithful::HI,
-                    _ => HalfFaithful::FULL,
-                }
-            } else {
-                HalfFaithful::from_half_mask(super::half_live::valu_src_half_demand(
-                    inst,
-                    valu,
-                    0,
-                    super::half_live::HalfMask::FULL,
-                    &HashMap::new(),
-                    false,
-                ))
-            };
-            let exec_m = faithful.exec_scope_at(program, wqm, bi, ii);
-            if fi {
-                let Some(Operand::Vector { reg, .. }) = valu.src.first() else {
-                    return Some(offset);
-                };
-                let Some(src0_ir) = inst.read(Reg::V(*reg)) else {
-                    return Some(offset);
-                };
-                if !is_quad_local_dpp(dpp) {
-                    let allowed = classes.helper_uniform(src0_ir).is_some_and(|k| {
-                        unlaunched_uniform.is_some_and(|uu| uu.get(&src0_ir) == Some(&k))
-                    });
-                    if !allowed {
-                        return Some(offset);
-                    }
-                } else {
-                    let ok = faithful.has_at(src0_ir, need, bi)
-                        || exec_m.is_some_and(|em| {
-                            faithful.enclosing_quad_uniform_on_at(src0_ir, need, em, wqm, bi)
-                        });
-                    if !ok {
-                        return Some(offset);
-                    }
-                }
-            } else {
-                let ec = classes.exec_class_at(program, (bi, ii));
-                if !is_quad_local_dpp(dpp) {
-                    // Cross-quad `fi = 0` DPP is sound ONLY under `ExecClass::HelperOff`
-                    // (EFEM keeps helper `EXEC` bits clear). Under `WqmWide` or
-                    // `Unsafe`, `Ballot(EXEC)` may exclude never-covered helper lanes (#345).
-                    if ec != ExecClass::HelperOff {
-                        return Some(offset);
-                    }
-                } else if ec != ExecClass::HelperOff {
-                    let exec_faithful =
-                        inst.read(exec_lo).is_some_and(|v_lo| {
-                            faithful.is_mask(v_lo)
-                                && (!program.wave64
-                                    || inst
-                                        .read(Reg::S(crate::ir::EXEC + 1))
-                                        .is_some_and(|v_hi| faithful.is_mask(v_hi)))
-                        }) && unlaunched_masks.read_exec_unlaunched_zero(program, inst, (bi, ii));
-                    let src0_ok = match valu.src.first() {
-                        Some(Operand::Vector { reg, .. }) => {
-                            inst.read(Reg::V(*reg)).is_some_and(|v| {
-                                faithful.has_at(v, need, bi)
-                                    || exec_m.is_some_and(|em| {
-                                        faithful.is_faithful_on_at(v, need, em, wqm, bi)
-                                    })
-                            })
-                        }
-                        _ => false,
-                    };
-                    if !(exec_faithful && src0_ok) {
-                        return Some(offset);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Lowering mode for `v_readfirstlane_b32`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum ReadfirstlaneMode {
-    /// Non-fragment stages: standard subgroup ballot / lane 0 broadcast.
-    Standard,
-    /// Fragment `HelperOff` without WQM/DPP/quad/sample consumers: emits zero
-    /// `GroupNonUniformQuad` ops (ballot `!HelperInvocation` if `!uses_exec`)
-    /// and stays untrusted in `helper_lane`.
-    HelperOffNoQuad,
-    /// Fragment `HelperOff` in a shader with WQM/DPP/quad/sample consumers:
-    /// ballots covered lanes and propagates the covered result across each
-    /// quad via `OpGroupNonUniformQuadBroadcast`.
-    HelperOffQuad,
-    /// Fragment `WqmWide` or non-`HelperOff` sites: helper-only active quads are
-    /// supported via `OpGroupNonUniformQuadBroadcast` in both gather and propagation.
-    QuadSafeWqm,
-}
-
-/// Whether a fragment program has WQM, quad/DPP/permlane, or image-sampling
-/// consumers that require covered-to-helper quad propagation on `v_readfirstlane_b32`.
-pub(super) fn fragment_needs_quad_rf_prop(program: &Program, wqm: &WqmState) -> bool {
-    wqm.uses_quad_wqm
-        || program.blocks.iter().any(|b| {
-            b.insts.iter().any(|inst| {
-                dpp_of(inst).is_some()
-                    || super::emit_stage::is_permlane(inst.name())
-                    || ds_swizzle_quad_perm(inst).is_some()
-                    || matches!(
-                        parse_mimg(inst.name()),
-                        Some(MimgOp::Sample(_) | MimgOp::GetLod | MimgOp::Gather4(_))
-                    )
-            })
-        })
-}
-
-/// Classifies the `v_readfirstlane_b32` lowering mode for `stage` at `site`.
-pub(super) fn fragment_readfirstlane_mode(
-    stage: super::Stage,
-    program: &Program,
-    wqm: &WqmState,
-    classes: Option<&FragmentExecClasses>,
-    site: (usize, usize),
-) -> ReadfirstlaneMode {
-    if stage != super::Stage::Fragment {
-        return ReadfirstlaneMode::Standard;
-    }
-    match classes {
-        Some(cls) if cls.exec_class_at(program, site) == ExecClass::HelperOff => {
-            if fragment_needs_quad_rf_prop(program, wqm) {
-                ReadfirstlaneMode::HelperOffQuad
-            } else {
-                ReadfirstlaneMode::HelperOffNoQuad
-            }
-        }
-        _ => ReadfirstlaneMode::QuadSafeWqm,
-    }
-}
-
-/// Whether the program has any `v_readfirstlane_b32` instruction.
-pub(super) fn program_has_fragment_readfirstlane(program: &Program) -> bool {
-    program
-        .blocks
-        .iter()
-        .any(|b| b.insts.iter().any(|i| i.name() == "v_readfirstlane_b32"))
-}
-
-/// Whether any `v_readfirstlane_b32` in the fragment program emits quad propagation.
-pub(super) fn program_has_fragment_readfirstlane_quad(
-    program: &Program,
-    wqm: &WqmState,
-    classes: Option<&FragmentExecClasses>,
-) -> bool {
-    for (bi, block) in program.blocks.iter().enumerate() {
-        for (ii, inst) in block.insts.iter().enumerate() {
-            if inst.name() == "v_readfirstlane_b32"
-                && matches!(
-                    fragment_readfirstlane_mode(
-                        super::Stage::Fragment,
-                        program,
-                        wqm,
-                        classes,
-                        (bi, ii)
-                    ),
-                    ReadfirstlaneMode::HelperOffQuad | ReadfirstlaneMode::QuadSafeWqm
-                )
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// The offset of the first pixel-stage DPP (`fi = 1` or `fi = 0`) the
-/// helper-lane rule refuses (RFC 0007 section 6.5, #345, #469, #505), if any.
-#[cfg(test)]
-pub(super) fn fragment_dpp_helper_refusal(
-    program: &Program,
-    wqm: &WqmState,
-    entry_preheader: bool,
-    defined: &HashSet<Value>,
-) -> Option<usize> {
-    let classes = FragmentExecClasses::new(program, wqm, entry_preheader);
-    let empty_u32 = HashMap::new();
-    let empty_samplers = BTreeMap::new();
-    let empty_static_sites = BTreeMap::new();
-    let empty_sites = HashSet::new();
-    let empty_vals = HashSet::new();
-    let uses_exec = super::exec::program_uses_exec(program);
-    let empty_fills = HashMap::new();
-    let empty_pc_rel = super::pc_rel::PcRelPlan::default();
-    let unlaunched_masks = unlaunched_mask_state(
-        program,
-        &empty_u32,
-        entry_preheader,
-        None,
-        super::Stage::Fragment,
-    );
-    let faithful = classes.helper_faithful_with(
-        program,
-        wqm,
-        entry_preheader,
-        uses_exec,
-        defined,
-        &empty_u32,
-        &empty_samplers,
-        &empty_static_sites,
-        &empty_sites,
-        &empty_vals,
-        &empty_fills,
-        &empty_pc_rel,
-        &[],
-        &[],
-        &unlaunched_masks,
-    );
-    let half_live = super::half_live::HalfLive::build(program, uses_exec, defined, &HashSet::new());
-    fragment_dpp_helper_refusal_with(
-        program,
-        &classes,
-        &faithful,
-        &half_live,
-        wqm,
-        None,
-        &unlaunched_masks,
-    )
 }
