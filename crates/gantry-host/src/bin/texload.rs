@@ -19,8 +19,10 @@
 //! (`texload/waterfall.rs`).
 //! `--bvh-stub` runs opt-in `BvhMode::StubMiss` for `image_bvh*_intersect_ray`
 //! (`texload/bvh_stub.rs`).
+//! `--bvh` runs RFC 0017 BV2 software `box16`/`box32` BVH lowering
+//! (`texload/bvh.rs`).
 //!
-//! `cargo run --release --bin texload -- [--waterfall | --bvh-stub] [--device N] [--validation]`
+//! `cargo run --release --bin texload -- [--waterfall | --bvh-stub | --bvh] [--device N] [--validation]`
 
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
@@ -134,6 +136,8 @@ const PROGRAM: [u32; 21] = [
     0xBF81_0000,
 ];
 
+#[path = "texload/bvh.rs"]
+mod bvh;
 #[path = "texload/bvh_stub.rs"]
 mod bvh_stub;
 #[path = "texload/waterfall.rs"]
@@ -153,6 +157,9 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|arg| arg == "--bvh-stub") {
         return bvh_stub::run(context);
+    }
+    if args.iter().any(|arg| arg == "--bvh") {
+        return bvh::run(context);
     }
     run(&context)?;
     context.finish()?;

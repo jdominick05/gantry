@@ -670,6 +670,9 @@ impl StageEmit<'_> {
                 u64_constants[&2],
             );
         }
+        if let (Some(helper), Some(spec)) = (self.bvh_helper, self.bvh_spec) {
+            self.emit_bvh_helper(writer, helper, spec)?;
+        }
         Ok(())
     }
 }
