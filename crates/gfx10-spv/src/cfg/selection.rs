@@ -576,11 +576,8 @@ pub(super) fn allocate_selection_merge(
             return Err(unsupported(offset, nest));
         }
         if lp.successors.len() > 1 {
-            let join = plan
-                .merges
-                .iter()
-                .find(|merge| merge.node == lp.merge)
-                .and_then(|merge| merge.join);
+            let lp_merge = plan.merge_block(lp.merge);
+            let join = lp_merge.join;
             if header_in
                 && body_in
                 && lp.successors.iter().all(|&s| s == merge || region[s])
@@ -596,6 +593,21 @@ pub(super) fn allocate_selection_merge(
                 && body_in
                 && lp.successors.iter().all(|&succ| region[succ])
                 && join.is_some_and(|join| join < n && region[join])
+            {
+                continue;
+            }
+            if header_in
+                && body_in
+                && lp.successors.iter().all(|&succ| region[succ])
+                && join.is_none()
+                && lp_merge.to_unreachable
+                && !lp_merge.to_return
+                && plan.enclosing[lp.header]
+                    .iter()
+                    .rev()
+                    .find(|&&l| l != which)
+                    .copied()
+                    .is_some_and(|outer| !plan.loops[outer].body[header])
             {
                 continue;
             }
@@ -1140,7 +1152,15 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
         for &b in &merge.selection_region {
             in_region[b] = true;
         }
-        let loop_in_region = |which: usize| -> bool {
+        fn loop_in_region_rec(
+            plan: &Plan,
+            n: usize,
+            header: usize,
+            after: usize,
+            no_after: bool,
+            in_region: &[bool],
+            which: usize,
+        ) -> bool {
             let lp = &plan.loops[which];
             in_region[lp.header]
                 && lp
@@ -1151,16 +1171,36 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
                 && if !lp.synthetic {
                     lp.merge < n && in_region[lp.merge]
                 } else if lp.successors.len() == 1 {
-                    in_region[lp.after] || (!no_after && lp.after == merge.after)
+                    in_region[lp.after] || (!no_after && lp.after == after)
                 } else {
+                    let lp_merge = plan.merge_block(lp.merge);
                     lp.successors
                         .iter()
-                        .all(|&s| in_region[s] || (!no_after && s == merge.after))
-                        && match plan.merge_block(lp.merge).join {
-                            None => no_after,
-                            Some(j) => (j < n && in_region[j]) || (!no_after && j == merge.after),
+                        .all(|&s| in_region[s] || (!no_after && s == after))
+                        && match lp_merge.join {
+                            None => {
+                                no_after
+                                    || (lp_merge.to_unreachable
+                                        && !lp_merge.to_return
+                                        && plan.enclosing[lp.header]
+                                            .iter()
+                                            .rev()
+                                            .find(|&&l| l != which)
+                                            .copied()
+                                            .is_some_and(|outer| {
+                                                !plan.loops[outer].body[header]
+                                                    && loop_in_region_rec(
+                                                        plan, n, header, after, no_after,
+                                                        in_region, outer,
+                                                    )
+                                            }))
+                            }
+                            Some(j) => (j < n && in_region[j]) || (!no_after && j == after),
                         }
                 }
+        }
+        let loop_in_region = |which: usize| -> bool {
+            loop_in_region_rec(plan, n, header, merge.after, no_after, &in_region, which)
         };
         let sel_x_in_region = |node: usize| -> bool {
             (!no_after && node == merge.node) || {

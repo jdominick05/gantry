@@ -9897,3 +9897,100 @@ fn in_loop_multi_exit_inner_in_ordinary_outer_executes() {
         );
     }
 }
+
+#[test]
+fn outer_selection_x_with_in_loop_multi_exit_inner_executes() {
+    // Issue #88: guard chain b0 -> exit, b1; b1 -> exit, b2; b2 -> exit, b3
+    // with synthetic selection_x in front of exit, whose b3 body contains a
+    // synthetic multi-exit L_outer with an in-loop all-exit L_inner (#82).
+    const fn s_add_u32(dst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | ((dst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+    }
+    let mut words = vec![
+        s_mov_imm(5, 0),         //  0: b0: s5 = 0
+        s_cmp_eq_imm(0, 1),      //  1: if s0 == 1 goto exit (42)
+        s_cbranch_scc1(39),      //  2: -> exit (42)
+        s_add_u32_imm(5, 5, 1),  //  3: b1: s5 = 1
+        s_cmp_eq_imm(0, 2),      //  4: if s0 == 2 goto exit (42)
+        s_cbranch_scc1(36),      //  5: -> exit (42)
+        s_add_u32_imm(5, 5, 2),  //  6: b2: s5 = 3
+        s_cmp_eq_imm(0, 3),      //  7: if s0 == 3 goto exit (42)
+        s_cbranch_scc1(33),      //  8: -> exit (42)
+        s_mov_imm(4, 0),         //  9: b3: s4 = 0 (outer counter)
+        s_mov_imm(7, 3),         // 10: s7 = 3 (live value updated in inner body)
+        s_add_u32_imm(4, 4, 1),  // 11: OH: s4 += 1
+        s_cmp_eq_imm(4, 3),      // 12: if s4 == 3 goto E0 (32)
+        s_cbranch_scc1(18),      // 13: -> E0 (32)
+        s_mov_imm(6, 0),         // 14: B_in: s6 = 0 (inner counter)
+        s_add_u32_imm(6, 6, 1),  // 15: IH: s6 += 1
+        s_cmp_eq_imm(6, 2),      // 16: if s6 == 2 goto ArmB (22)
+        s_cbranch_scc1(4),       // 17: -> ArmB (22)
+        s_add_u32(7, 7, 4),      // 18: IL: s7 = s7 + s4
+        s_cmp_eq_imm(0, 0),      // 19: if s0 == 0 goto ArmA (27)
+        s_cbranch_scc1(6),       // 20: -> ArmA (27)
+        s_branch(-7),            // 21: -> IH (15)
+        s_add_u32(5, 5, 7),      // 22: ArmB: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 10), // 23: s5 += 10
+        s_cmp_eq_imm(1, 0),      // 24: if s1 == 0 goto E2 (37)
+        s_cbranch_scc1(11),      // 25: -> E2 (37)
+        s_branch(-16),           // 26: -> OH (11)
+        s_add_u32(5, 5, 7),      // 27: ArmA: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 20), // 28: s5 += 20
+        s_cmp_eq_imm(1, 1),      // 29: if s1 == 1 goto E1 (34)
+        s_cbranch_scc1(3),       // 30: -> E1 (34)
+        s_branch(-21),           // 31: -> OH (11)
+        s_add_u32_imm(5, 5, 40), // 32: E0: s5 += 40
+        s_branch(6),             // 33: -> J (40)
+        s_add_u32(5, 5, 7),      // 34: E1: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 55), // 35: s5 += 55
+        s_branch(3),             // 36: -> J (40)
+        s_add_u32(5, 5, 7),      // 37: E2: s5 = s5 + s7
+        s_add_u32_imm(5, 5, 60), // 38: s5 += 60
+        s_branch(0),             // 39: -> J (40)
+        s_add_u32_imm(5, 5, 5),  // 40: J: s5 += 5
+        s_branch(0),             // 41: -> exit (42)
+    ];
+    words.extend(STORE_S5); // 42..46
+    words.push(S_ENDPGM); // 46
+    let prog = build(&words, false);
+    let plan = crate::cfg::plan(&prog).expect("plan must succeed");
+    assert!(
+        plan.merges
+            .iter()
+            .any(|m| m.selection_x && !m.to_return && !m.to_unreachable),
+        "expected non-to_return, non-to_unreachable outer selection_x: {:?}",
+        plan.merges
+    );
+    let dispatch_unreach = plan
+        .merges
+        .iter()
+        .find(|m| m.dispatch_x && m.to_unreachable)
+        .expect("expected to_unreachable dispatch_x");
+    assert!(!dispatch_unreach.to_return);
+    assert_eq!(dispatch_unreach.join, None);
+    let module = emit_split("outer_selx_in_loop_multi_exit_inner", &prog);
+    assert!(
+        opcodes(&module.words).contains(&OP_UNREACHABLE),
+        "expected OpUnreachable for unreachable dispatch_x merge"
+    );
+    validate_vulkan_spirv("outer_selx_in_loop_multi_exit_inner", &module.words);
+    const BASE: u64 = 0x1000_0000;
+    for (s0, s1, expected) in [
+        (1, 0, 0),
+        (2, 0, 1),
+        (3, 0, 3),
+        (0, 1, 91),
+        (0, 0, 98),
+        (4, 0, 86),
+        (4, 1, 78),
+    ] {
+        let mut memory = std::collections::BTreeMap::new();
+        let push = [s0, s1, BASE as u32, (BASE >> 32) as u32];
+        eval_spirv_wave(&module.words, &push, 1, &mut memory);
+        assert_eq!(
+            memory.get(&BASE).copied(),
+            Some(expected),
+            "wave result mismatch for s0={s0} s1={s1}"
+        );
+    }
+}
