@@ -20,7 +20,9 @@ use super::queries::Queries;
 use super::roots::Roots;
 use super::swapchain::Swapchains;
 use super::textures::TextureTable;
-use super::{SignaturePayload, Submission, VkHost, VkList, VkListEntry, VkTexture, VkView};
+use super::{
+    OwnedSemaphore, SignaturePayload, Submission, VkHost, VkList, VkListEntry, VkTexture, VkView,
+};
 use crate::resources::Buffer;
 
 /// Generational buffer ids and the mapping state behind them.
@@ -327,13 +329,13 @@ impl VkHost {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    pub(super) fn fences_read(&self) -> RwLockReadGuard<'_, Fences<vk::Semaphore>> {
+    pub(super) fn fences_read(&self) -> RwLockReadGuard<'_, Fences<Arc<OwnedSemaphore>>> {
         self.fences
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    pub(super) fn fences_write(&self) -> RwLockWriteGuard<'_, Fences<vk::Semaphore>> {
+    pub(super) fn fences_write(&self) -> RwLockWriteGuard<'_, Fences<Arc<OwnedSemaphore>>> {
         self.fences
             .write()
             .unwrap_or_else(|poison| poison.into_inner())

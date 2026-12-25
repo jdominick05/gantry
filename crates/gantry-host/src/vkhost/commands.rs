@@ -530,7 +530,7 @@ pub(crate) struct Commands<P, S> {
     retired: Vec<(u64, Retired<P, S>)>,
 }
 
-impl<P: Copy, S: Copy> Commands<P, S> {
+impl<P: Copy, S: Clone> Commands<P, S> {
     pub(crate) fn new() -> Self {
         Self {
             lists: Registry::new(),
@@ -775,7 +775,7 @@ pub(crate) struct Fences<S> {
     fences: Registry<FenceTag, Fence<S>>,
 }
 
-impl<S: Copy> Fences<S> {
+impl<S: Clone> Fences<S> {
     pub(crate) fn new() -> Self {
         Self {
             fences: Registry::new(),
@@ -795,10 +795,17 @@ impl<S: Copy> Fences<S> {
         self.fences.get(fence)
     }
 
-    /// The semaphore of a live fence, which a caller copies out so it can
+    #[cfg(test)]
+    pub(crate) fn schedule_for_test(&mut self, fence: FenceId, value: u64) {
+        if let Ok(entry) = self.fences.get_mut(fence) {
+            entry.scheduled = value;
+        }
+    }
+
+    /// The semaphore of a live fence, which a caller clones out so it can
     /// query or wait on it without holding the registry.
     pub(crate) fn fence(&self, fence: FenceId) -> GpuResult<S> {
-        Ok(self.fences.get(fence)?.semaphore)
+        Ok(self.fences.get(fence)?.semaphore.clone())
     }
 
     /// Remove `fence`. Returns the host-timeline value of its last use and
@@ -826,7 +833,7 @@ impl<S: Copy> Fences<S> {
                         "submission waits on a value that was never signalled",
                     ));
                 }
-                Some((fence.semaphore, wait.value))
+                Some((fence.semaphore.clone(), wait.value))
             }
             None => None,
         };
@@ -840,19 +847,25 @@ impl<S: Copy> Fences<S> {
                 }
                 // The counter never passes `scheduled`, so this is the real
                 // distance; one above the device's limit is invalid usage.
-                if signal.value.saturating_sub(counter(fence.semaphore)?) > max_step {
+                if signal
+                    .value
+                    .saturating_sub(counter(fence.semaphore.clone())?)
+                    > max_step
+                {
                     return Err(GpuError::InvalidArgument(
                         "fence signal is too far ahead of the fence",
                     ));
                 }
-                Some((fence.semaphore, signal.value))
+                Some((fence.semaphore.clone(), signal.value))
             }
             None => None,
         };
         // A value the fence already reached needs no queue wait, and leaving
         // it out keeps every waited value within `max_step` of the counter.
         let wait = match wait {
-            Some((semaphore, value)) if counter(semaphore)? < value => Some((semaphore, value)),
+            Some((semaphore, value)) if counter(semaphore.clone())? < value => {
+                Some((semaphore, value))
+            }
             _ => None,
         };
         Ok((wait, signal))

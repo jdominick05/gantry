@@ -1899,9 +1899,25 @@ impl<I, V> TextureTable<I, V> {
     /// Remove `texture` and every view over it. Returns the image to release
     /// now, or `None` when the id is stale or the initial transition has not
     /// completed by `completed` (the image is then retired against it), and
-    /// the views, which no submission uses. A swapchain image is not the
-    /// caller's to destroy: it stays, with its views.
+    /// the views. A swapchain image is not the caller's to destroy: it stays,
+    /// with its views.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn destroy(&mut self, texture: TextureId, completed: u64) -> (Option<I>, Vec<V>) {
+        self.destroy_at(texture, 0, completed)
+    }
+
+    /// Remove `texture` and every view over it, retiring the image against
+    /// `entry.ready.max(last)` whenever that value has not completed by
+    /// `completed`. This covers both a pending initial transition and any
+    /// later in-flight submission that may still refer to the image or its
+    /// views (`VUID-vkDestroyImage-image-01000`). A swapchain image is not
+    /// the caller's to destroy: it stays, with its views.
+    pub(crate) fn destroy_at(
+        &mut self,
+        texture: TextureId,
+        last: u64,
+        completed: u64,
+    ) -> (Option<I>, Vec<V>) {
         let owned = self
             .textures
             .get(texture)
@@ -1912,8 +1928,9 @@ impl<I, V> TextureTable<I, V> {
         let Some((entry, views)) = self.remove(texture) else {
             return (None, Vec::new());
         };
-        if entry.ready > completed {
-            self.retired.push((entry.ready, entry.payload));
+        let gate = entry.ready.max(last);
+        if gate > completed {
+            self.retired.push((gate, entry.payload));
             (None, views)
         } else {
             (Some(entry.payload), views)

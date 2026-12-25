@@ -1876,3 +1876,30 @@ fn typed_buffer_view_rows_enforce_exact_rfc_0012_order_and_match_mock() {
         assert!(buffer_record(&view, kind).is_ok(), "{kind:?} {view:?}");
     }
 }
+
+#[test]
+fn heap_has_non_buffer_detects_texture_and_sampler_records() {
+    let mut srv = heap(SRV, 4, 0x1000);
+    assert!(!srv.has_non_buffer(0, 4));
+
+    srv.store(
+        0,
+        vec![Some(v_sharp(0x2000, 32)), Some(v_sharp(0x3000, 32))],
+    );
+    assert!(!srv.has_non_buffer(0, 4));
+    assert!(!srv.has_non_buffer(0, 0));
+
+    let view = TextureViewId::new(1, 0);
+    srv.store(2, vec![Some(texture_record(view, 7, 4, 4))]);
+    assert!(!srv.has_non_buffer(0, 2));
+    assert!(srv.has_non_buffer(2, 1));
+    assert!(srv.has_non_buffer(0, 4));
+    assert!(!srv.has_non_buffer(3, 1));
+
+    let mut samp = heap(SAMPLER, 2, 0x4000);
+    assert!(!samp.has_non_buffer(0, 2));
+    samp.store(1, vec![Some(sampler_record(3))]);
+    assert!(!samp.has_non_buffer(0, 1));
+    assert!(samp.has_non_buffer(1, 1));
+    assert!(samp.has_non_buffer(0, 2));
+}
