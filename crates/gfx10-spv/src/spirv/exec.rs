@@ -1945,6 +1945,7 @@ pub(super) fn lane_varying_values(
                         | "s_nand_b32"
                         | "s_nor_b32"
                         | "s_xnor_b32"
+                        | "s_not_b32"
                         | "s_and_b64"
                         | "s_or_b64"
                         | "s_xor_b64"

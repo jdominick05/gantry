@@ -3432,6 +3432,7 @@ impl StageEmit<'_> {
                 | "s_nand_b32"
                 | "s_nor_b32"
                 | "s_xnor_b32"
+                | "s_not_b32"
                 | "s_ff1_i32_b32"
                 | "s_bcnt1_i32_b32"
                 | "s_flbit_i32_b32"

@@ -2180,3 +2180,167 @@ fn wave64_split_half_exec_all_ops_readers_half_scc_and_partial_waves() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn s_not_b32_reads_mask_dwords_in_wave32_wave64_and_refuses_partial_unlaunched() {
+    let check_s_not_u32_uniform = |program: &Program, label: &str| {
+        let mask_high = super::super::exec::mask_high_values(program, false);
+        let values = super::super::exec::defined_values(program, &[], &[], &[]);
+        let types = value_types(program, &values, false, &mask_high);
+        let varying = super::super::exec::lane_varying_values(program, &types, &mask_high);
+        let mut found = 0usize;
+        for block in &program.blocks {
+            for inst in &block.insts {
+                if inst.name() == "s_not_b32" {
+                    let Some(&(_, val)) = inst.writes.iter().find(|(reg, _)| *reg != Reg::Scc)
+                    else {
+                        continue;
+                    };
+                    assert!(
+                        types.get(&val).copied() == Some(Ty::U32),
+                        "{label}: s_not_b32 dst must be Ty::U32"
+                    );
+                    assert!(
+                        !varying.contains(&val),
+                        "{label}: s_not_b32 ballot-derived dst must be wave-uniform"
+                    );
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 0, "{label}: expected at least one s_not_b32");
+    };
+
+    // 1. Wave32: v_cmp_eq_u32 vcc, v0, s2 -> s_not_b32 s6, vcc_lo -> s_cselect_b32 s7, 1, 0
+    //    (live SCC) -> s_and_b32 s8, s6, s3; plus all-true v_cmp_eq_u32 vcc, v0, v0 ->
+    //    s_not_b32 s10, vcc_lo (= 0) -> s_cselect_b32 s11, 1, 0 (SCC = 0).
+    let mut w32 = Vec::new();
+    w32.extend(vop3(0xC2, VCC_LO, 0, [256, 2, 0])); // v_cmp_eq_u32 vcc, v0, s2
+    w32.push(sop1(0x07, 6, VCC_LO)); // s_not_b32 s6, vcc_lo
+    w32.push(sop2(0x0A, 7, 129, 128)); // s_cselect_b32 s7, 1, 0 (live SCC of s_not_b32)
+    w32.push(sop2(0x0E, 8, 6, 3)); // s_and_b32 s8, s6, s3
+    w32.extend(vop3(0xC2, VCC_LO, 0, [256, 256, 0])); // v_cmp_eq_u32 vcc, v0, v0 (all ones)
+    w32.push(sop1(0x07, 10, VCC_LO)); // s_not_b32 s10, vcc_lo (= 0)
+    w32.push(sop2(0x0A, 11, 129, 128)); // s_cselect_b32 s11, 1, 0 (SCC = 0)
+    w32.push(vop1(1, 0, 128)); // v0 = 0
+    for (i, s) in [6u32, 7, 8, 10, 11].into_iter().enumerate() {
+        w32.push(vop1(1, 1, s));
+        w32.extend(store(0, 1, 4 * i as u32));
+    }
+    w32.push(S_ENDPGM);
+    let p32 = build(&w32, false);
+    check_s_not_u32_uniform(&p32, "w32");
+    let m32 = emit_compute(&p32, &thread_id_io(&p32), 4, [32, 1, 1]).expect("w32 s_not_b32");
+    dump_module("mask_dwords_s_not_b32_w32", &m32.words);
+    validate_vulkan_spirv("mask_dwords_s_not_b32_w32", &m32.words);
+    assert_eq!(m32.required_subgroup_size, Some(32));
+    assert!(m32.uses_subgroup_ballot);
+    for (target, mask_s3) in [(5u32, 0x00FF_00FFu32), (99, 0x1234_5678), (0, 0x0000_0001)] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &m32.words,
+            &[OUT as u32, (OUT >> 32) as u32, target, mask_s3],
+            32,
+            &mut mem,
+        );
+        let vcc = if target < 32 { 1u32 << target } else { 0 };
+        let not_vcc = !vcc;
+        assert_eq!(mem[&OUT], not_vcc, "w32 target={target} s6");
+        assert_eq!(
+            mem[&(OUT + 4)],
+            u32::from(not_vcc != 0),
+            "w32 target={target} scc"
+        );
+        assert_eq!(
+            mem[&(OUT + 8)],
+            not_vcc & mask_s3,
+            "w32 target={target} s_and"
+        );
+        assert_eq!(mem[&(OUT + 12)], 0, "w32 target={target} all-true !vcc");
+        assert_eq!(mem[&(OUT + 16)], 0, "w32 target={target} all-true scc");
+    }
+
+    // 2. Wave64: s_not_b32 complementing low and high ballot dwords (vcc_lo / vcc_hi) with live SCC.
+    let mut w64 = Vec::new();
+    w64.extend(vop3(0xC4, VCC_LO, 0, [2, 256, 0])); // v_cmp_gt_u32 vcc, s2, v0 (lanes < s2)
+    w64.push(sop1(0x07, 14, VCC_LO)); // s_not_b32 s14, vcc_lo
+    w64.push(sop2(0x0A, 15, 129, 128)); // s_cselect_b32 s15, 1, 0 (live SCC of lo)
+    w64.push(sop1(0x07, 16, VCC_HI)); // s_not_b32 s16, vcc_hi
+    w64.push(sop2(0x0A, 17, 129, 128)); // s_cselect_b32 s17, 1, 0 (live SCC of hi)
+    w64.push(vop1(1, 0, 128)); // v0 = 0
+    for (i, s) in (14..=17).enumerate() {
+        w64.push(vop1(1, 1, s));
+        w64.extend(store(0, 1, 4 * i as u32));
+    }
+    w64.push(S_ENDPGM);
+    let p64 = build(&w64, true);
+    check_s_not_u32_uniform(&p64, "w64");
+    let m64 = emit_compute(&p64, &thread_id_io(&p64), 3, [64, 1, 1]).expect("w64 s_not_b32");
+    dump_module("mask_dwords_s_not_b32_w64", &m64.words);
+    validate_vulkan_spirv("mask_dwords_s_not_b32_w64", &m64.words);
+    assert_eq!(m64.required_subgroup_size, Some(64));
+    assert!(m64.uses_subgroup_ballot);
+    for thresh in [0u32, 1, 32, 37, 64] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &m64.words,
+            &[OUT as u32, (OUT >> 32) as u32, thresh],
+            64,
+            &mut mem,
+        );
+        let full64 = if thresh >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << thresh) - 1
+        };
+        let want_lo = !(full64 as u32);
+        let want_hi = !((full64 >> 32) as u32);
+        assert_eq!(mem[&OUT], want_lo, "w64 thresh={thresh} !vcc_lo");
+        assert_eq!(
+            mem[&(OUT + 4)],
+            u32::from(want_lo != 0),
+            "w64 thresh={thresh} scc_lo"
+        );
+        assert_eq!(mem[&(OUT + 8)], want_hi, "w64 thresh={thresh} !vcc_hi");
+        assert_eq!(
+            mem[&(OUT + 12)],
+            u32::from(want_hi != 0),
+            "w64 thresh={thresh} scc_hi"
+        );
+    }
+
+    // 3. Partial-wave refusal: s_not_b32 reading a mask dword with indeterminate unlaunched
+    //    bits in a partial wave ([20, 1, 1]) fails closed via check_partial_unlaunched.
+    for (label, words) in [
+        (
+            "partial_vcc_lo",
+            vec![
+                sop1(0x03, EXEC_LO, 193),    // s_mov_b32 exec_lo, -1 (Unknown unlaunched bits)
+                sop1(0x03, VCC_LO, EXEC_LO), // s_mov_b32 vcc_lo, exec_lo (Ty::Bool, Unknown)
+                sop1(0x07, 6, VCC_LO),       // s_not_b32 s6, vcc_lo
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "partial_exec_lo",
+            vec![
+                sop1(0x03, EXEC_LO, 2), // s_mov_b32 exec_lo, s2 (Unknown unlaunched bits)
+                sop1(0x07, 6, EXEC_LO), // s_not_b32 s6, exec_lo
+                S_ENDPGM,
+            ],
+        ),
+    ] {
+        let p = build(&words, false);
+        let err = emit_compute(&p, &empty_io(), 3, [20, 1, 1]).expect_err(label);
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "unlaunched mask bits",
+                    ..
+                }
+            ),
+            "{label}: expected unlaunched mask bits, got {err:?}"
+        );
+    }
+}
