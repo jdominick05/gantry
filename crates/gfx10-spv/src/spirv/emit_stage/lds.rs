@@ -130,8 +130,12 @@ impl StageEmit<'_> {
                              reg: u8,
                              w: u32|
          -> Result<u32, ShaderError> {
+            let word_reg = reg.checked_add(w as u8).ok_or(ShaderError::Unsupported {
+                offset,
+                what: "store value",
+            })?;
             let value = inst
-                .read(Reg::V(reg + w as u8))
+                .read(Reg::V(word_reg))
                 .ok_or(ShaderError::Unsupported {
                     offset,
                     what: "store value",
@@ -382,13 +386,21 @@ impl StageEmit<'_> {
         let two = self.constant(Ty::U32, 2, offset)?;
         let guard = self.memory_guard(writer, defined, inst)?;
         if let LdsKind::Subword(sub) = access.kind {
-            let byte_addr = if single_byte != 0 {
+            let (byte_addr, no_wrap) = if single_byte != 0 {
                 let addend = self.constant(Ty::U32, single_byte, offset)?;
                 let sum = writer.id();
                 writer.op(OP_IADD, &[self.u32_type, sum, address, addend]);
-                sum
+                // Unsigned 32-bit `address + single_byte` does not wrap iff
+                // `sum >= address` (algebraically `address <= u32::MAX - single_byte`),
+                // preventing near-`u32::MAX` dynamic addresses from wrapping into LDS.
+                let no_wrap = writer.id();
+                writer.op(
+                    OP_U_GREATER_THAN_EQUAL,
+                    &[self.bool_type, no_wrap, sum, address],
+                );
+                (sum, Some(no_wrap))
             } else {
-                address
+                (address, None)
             };
             let max_byte =
                 (self.lds_dwords * 4)
@@ -403,7 +415,17 @@ impl StageEmit<'_> {
                 OP_U_LESS_THAN_EQUAL,
                 &[self.bool_type, in_range, byte_addr, max_byte_c],
             );
-            let allowed = match guard {
+            let access_guard = match (guard, no_wrap) {
+                (Some(mask), Some(ok)) => {
+                    let id = writer.id();
+                    writer.op(OP_LOGICAL_AND, &[self.bool_type, id, mask, ok]);
+                    Some(id)
+                }
+                (Some(mask), None) => Some(mask),
+                (None, Some(ok)) => Some(ok),
+                (None, None) => None,
+            };
+            let allowed = match access_guard {
                 Some(mask) => {
                     let id = writer.id();
                     writer.op(OP_LOGICAL_AND, &[self.bool_type, id, in_range, mask]);
@@ -553,12 +575,12 @@ impl StageEmit<'_> {
             if i == 1 && !access.pair {
                 break;
             }
-            let index = match pair_base {
+            let (index, access_guard) = match pair_base {
                 Some(base) => {
                     let addend = self.constant(Ty::U32, pair_offsets[i], offset)?;
                     let id = writer.id();
                     writer.op(OP_IADD, &[self.u32_type, id, base, addend]);
-                    id
+                    (id, guard)
                 }
                 None => {
                     let addend = self.constant(Ty::U32, single_byte, offset)?;
@@ -566,7 +588,29 @@ impl StageEmit<'_> {
                     writer.op(OP_IADD, &[self.u32_type, sum, address, addend]);
                     let id = writer.id();
                     writer.op(OP_SHIFT_RIGHT_LOGICAL, &[self.u32_type, id, sum, two]);
-                    id
+                    let access_guard = if single_byte != 0 {
+                        // Unsigned 32-bit `address + single_byte` does not wrap iff
+                        // `sum >= address` (algebraically `address <= u32::MAX - single_byte`).
+                        let no_wrap = writer.id();
+                        writer.op(
+                            OP_U_GREATER_THAN_EQUAL,
+                            &[self.bool_type, no_wrap, sum, address],
+                        );
+                        match guard {
+                            Some(mask) => {
+                                let combined = writer.id();
+                                writer.op(
+                                    OP_LOGICAL_AND,
+                                    &[self.bool_type, combined, mask, no_wrap],
+                                );
+                                Some(combined)
+                            }
+                            None => Some(no_wrap),
+                        }
+                    } else {
+                        guard
+                    };
+                    (id, access_guard)
                 }
             };
             match access.kind {
@@ -574,7 +618,7 @@ impl StageEmit<'_> {
                     // The atomic sits inside its guard: a masked-off or
                     // out-of-range lane performs no atomic at all
                     // (RFC 0007 section 5.5).
-                    let (at, allowed) = self.lds_guard(writer, index, lds.bound, guard);
+                    let (at, allowed) = self.lds_guard(writer, index, lds.bound, access_guard);
                     self.lds_atomic_call(writer, defined, inst, atomic, at, allowed)?;
                 }
                 LdsKind::Dwords(dwords) => {
@@ -584,7 +628,7 @@ impl StageEmit<'_> {
                         inst,
                         index,
                         lds.bound,
-                        guard,
+                        access_guard,
                         access.store,
                         dwords,
                         i,
@@ -677,6 +721,11 @@ impl StageEmit<'_> {
         );
         let base = writer.id();
         writer.op(OP_IADD, &[self.u32_type, base, m0, lane_bytes]);
+        let base_no_wrap = writer.id();
+        writer.op(
+            OP_U_GREATER_THAN_EQUAL,
+            &[self.bool_type, base_no_wrap, base, m0],
+        );
         let single_byte = u32::from(*offset1) << 8 | u32::from(*offset0);
         if single_byte >> 2 >= self.lds_dwords {
             return Err(ShaderError::Unsupported {
@@ -687,9 +736,31 @@ impl StageEmit<'_> {
         let addend = self.constant(Ty::U32, single_byte, offset)?;
         let sum = writer.id();
         writer.op(OP_IADD, &[self.u32_type, sum, base, addend]);
+        let no_wrap = if single_byte != 0 {
+            let sum_no_wrap = writer.id();
+            writer.op(
+                OP_U_GREATER_THAN_EQUAL,
+                &[self.bool_type, sum_no_wrap, sum, base],
+            );
+            let combined = writer.id();
+            writer.op(
+                OP_LOGICAL_AND,
+                &[self.bool_type, combined, base_no_wrap, sum_no_wrap],
+            );
+            combined
+        } else {
+            base_no_wrap
+        };
         let index = writer.id();
         writer.op(OP_SHIFT_RIGHT_LOGICAL, &[self.u32_type, index, sum, two]);
-        let guard = self.memory_guard(writer, defined, inst)?;
+        let guard = match self.memory_guard(writer, defined, inst)? {
+            Some(mask) => {
+                let combined = writer.id();
+                writer.op(OP_LOGICAL_AND, &[self.bool_type, combined, mask, no_wrap]);
+                Some(combined)
+            }
+            None => Some(no_wrap),
+        };
         self.lds_dwords_access(writer, defined, inst, index, lds.bound, guard, store, 1, 0)?;
         Ok(())
     }

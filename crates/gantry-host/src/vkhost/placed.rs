@@ -92,24 +92,36 @@ fn find_memory_type(
 /// Choose a Vulkan memory type index and whether it is `HOST_COHERENT` for a
 /// placed-resource heap of `class`.
 ///
-/// For `MemoryClass::Device`, prefers a `DEVICE_LOCAL` type compatible with both
-/// buffers (`buffer_bits`) and optimal-tiling images (`image_bits`) so a single
-/// device heap can alias buffers and textures together.
+/// For `MemoryClass::Device`, prefers a `DEVICE_LOCAL` type compatible with
+/// buffers (`buffer_bits`), optimal-tiling color images (`image_bits`), and
+/// optimal-tiling depth images (`depth_bits`), then falls back to
+/// `buffer_bits & image_bits` and finally `buffer_bits` so split-heap drivers
+/// keep working without failing heap creation.
 pub(crate) fn select_heap_memory_type(
     mem: &vk::PhysicalDeviceMemoryProperties,
     class: MemoryClass,
     buffer_bits: u32,
     image_bits: u32,
+    depth_bits: u32,
 ) -> Option<(u32, bool)> {
     match class {
         MemoryClass::Device => {
-            let shared = buffer_bits & image_bits;
+            let shared_all = buffer_bits & image_bits & depth_bits;
+            let shared_color = buffer_bits & image_bits;
             find_memory_type(
                 mem,
-                shared,
+                shared_all,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 vk::MemoryPropertyFlags::empty(),
             )
+            .or_else(|| {
+                find_memory_type(
+                    mem,
+                    shared_color,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    vk::MemoryPropertyFlags::empty(),
+                )
+            })
             .or_else(|| {
                 find_memory_type(
                     mem,
@@ -121,7 +133,15 @@ pub(crate) fn select_heap_memory_type(
             .or_else(|| {
                 find_memory_type(
                     mem,
-                    shared,
+                    shared_all,
+                    vk::MemoryPropertyFlags::empty(),
+                    vk::MemoryPropertyFlags::empty(),
+                )
+            })
+            .or_else(|| {
+                find_memory_type(
+                    mem,
+                    shared_color,
                     vk::MemoryPropertyFlags::empty(),
                     vk::MemoryPropertyFlags::empty(),
                 )
@@ -184,8 +204,10 @@ pub(crate) fn select_heap_memory_type(
     }
 }
 
-/// Probe `memoryTypeBits` for a general-purpose buffer and an optimal-tiling 2D image.
-pub(crate) fn probe_memory_type_bits(device: &ash::Device) -> GpuResult<(u32, u32)> {
+/// Probe `memoryTypeBits` for a general-purpose buffer, an optimal-tiling 2D
+/// color image, and an optimal-tiling 2D depth image using core Vulkan 1.3
+/// device memory requirements (no throwaway `VkBuffer`/`VkImage` objects).
+pub(crate) fn probe_memory_type_bits(device: &ash::Device) -> (u32, u32, u32) {
     let buf_info = vk::BufferCreateInfo::default()
         .size(256)
         .usage(
@@ -196,9 +218,11 @@ pub(crate) fn probe_memory_type_bits(device: &ash::Device) -> GpuResult<(u32, u3
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         )
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let buffer = unsafe { device.create_buffer(&buf_info, None) }.map_err(super::vk_error)?;
-    let buf_req = unsafe { device.get_buffer_memory_requirements(buffer) };
-    unsafe { device.destroy_buffer(buffer, None) };
+    let buf_req_info = vk::DeviceBufferMemoryRequirements::default().create_info(&buf_info);
+    let mut buf_req2 = vk::MemoryRequirements2::default();
+    unsafe {
+        device.get_device_buffer_memory_requirements(&buf_req_info, &mut buf_req2);
+    }
 
     let img_info = vk::ImageCreateInfo::default()
         .flags(vk::ImageCreateFlags::ALIAS)
@@ -221,11 +245,46 @@ pub(crate) fn probe_memory_type_bits(device: &ash::Device) -> GpuResult<(u32, u3
         )
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
-    let image = unsafe { device.create_image(&img_info, None) }.map_err(super::vk_error)?;
-    let img_req = unsafe { device.get_image_memory_requirements(image) };
-    unsafe { device.destroy_image(image, None) };
+    let img_req_info = vk::DeviceImageMemoryRequirements::default().create_info(&img_info);
+    let mut img_req2 = vk::MemoryRequirements2::default();
+    unsafe {
+        device.get_device_image_memory_requirements(&img_req_info, &mut img_req2);
+    }
 
-    Ok((buf_req.memory_type_bits, img_req.memory_type_bits))
+    // `VK_FORMAT_D32_SFLOAT` with sampled/transfer/depth-stencil usage is
+    // mandated across all Vulkan 1.3 implementations.
+    let depth_info = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::ALIAS)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::D32_SFLOAT)
+        .extent(vk::Extent3D {
+            width: 64,
+            height: 64,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(
+            vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        )
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let depth_req_info = vk::DeviceImageMemoryRequirements::default().create_info(&depth_info);
+    let mut depth_req2 = vk::MemoryRequirements2::default();
+    unsafe {
+        device.get_device_image_memory_requirements(&depth_req_info, &mut depth_req2);
+    }
+
+    (
+        buf_req2.memory_requirements.memory_type_bits,
+        img_req2.memory_requirements.memory_type_bits,
+        depth_req2.memory_requirements.memory_type_bits,
+    )
 }
 
 /// Allocate a `VkDeviceMemory` heap and persistently map it when `desc.memory`
@@ -245,9 +304,9 @@ pub(crate) fn allocate_heap_backing(
         ));
     }
 
-    let (buffer_bits, image_bits) = probe_memory_type_bits(&device)?;
+    let (buffer_bits, image_bits, depth_bits) = probe_memory_type_bits(&device);
     let (memory_type_index, host_coherent) =
-        select_heap_memory_type(mem, desc.memory, buffer_bits, image_bits).ok_or(
+        select_heap_memory_type(mem, desc.memory, buffer_bits, image_bits, depth_bits).ok_or(
             GpuError::Unsupported("no compatible Vulkan memory type for heap"),
         )?;
 
@@ -336,10 +395,14 @@ impl super::VkHost {
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let device = &self.context.device;
-        let buffer = unsafe { device.create_buffer(&info, None) }.map_err(super::vk_error)?;
-        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-        unsafe { device.destroy_buffer(buffer, None) };
+        let req_info = vk::DeviceBufferMemoryRequirements::default().create_info(&info);
+        let mut req2 = vk::MemoryRequirements2::default();
+        unsafe {
+            self.context
+                .device
+                .get_device_buffer_memory_requirements(&req_info, &mut req2);
+        }
+        let req = req2.memory_requirements;
         let granularity = self.context.limits.buffer_image_granularity.max(1);
         Ok(gantry_host_api::resource::MemoryRequirements {
             size: req.size,
@@ -374,10 +437,14 @@ impl super::VkHost {
         } else {
             info
         };
-        let device = &self.context.device;
-        let image = unsafe { device.create_image(&info, None) }.map_err(super::vk_error)?;
-        let req = unsafe { device.get_image_memory_requirements(image) };
-        unsafe { device.destroy_image(image, None) };
+        let req_info = vk::DeviceImageMemoryRequirements::default().create_info(&info);
+        let mut req2 = vk::MemoryRequirements2::default();
+        unsafe {
+            self.context
+                .device
+                .get_device_image_memory_requirements(&req_info, &mut req2);
+        }
+        let req = req2.memory_requirements;
         let granularity = self.context.limits.buffer_image_granularity.max(1);
         Ok(gantry_host_api::resource::MemoryRequirements {
             size: req.size,
@@ -610,20 +677,72 @@ mod tests {
     #[test]
     fn select_heap_memory_type_prefers_shared_device_local_and_host_classes() {
         let mem = discrete_gpu_mem_props();
-        // Type 1 is DEVICE_LOCAL and supported by both buffers and images.
+        // Type 1 is DEVICE_LOCAL and supported by buffers, color images, and depth images.
         assert_eq!(
-            select_heap_memory_type(&mem, MemoryClass::Device, 0b1111, 0b0010),
+            select_heap_memory_type(&mem, MemoryClass::Device, 0b1111, 0b0010, 0b0010),
             Some((1, false))
         );
         // Upload avoids DEVICE_LOCAL (skips type 2 if type 0 is available).
         assert_eq!(
-            select_heap_memory_type(&mem, MemoryClass::Upload, 0b1111, 0b0010),
+            select_heap_memory_type(&mem, MemoryClass::Upload, 0b1111, 0b0010, 0b0010),
             Some((0, true))
         );
         // Readback prefers HOST_CACHED.
         assert_eq!(
-            select_heap_memory_type(&mem, MemoryClass::Readback, 0b1111, 0b0010),
+            select_heap_memory_type(&mem, MemoryClass::Readback, 0b1111, 0b0010, 0b0010),
             Some((3, true))
+        );
+    }
+
+    #[test]
+    fn select_heap_memory_type_depth_tier_and_split_heap_fallbacks() {
+        let mut mem = vk::PhysicalDeviceMemoryProperties::default();
+        mem.memory_type_count = 4;
+        // 0: HOST_VISIBLE only
+        mem.memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        // 1: DEVICE_LOCAL (buffers only)
+        mem.memory_types[1].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        // 2: DEVICE_LOCAL (buffers + color)
+        mem.memory_types[2].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        // 3: DEVICE_LOCAL (buffers + color + depth)
+        mem.memory_types[3].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+
+        // Tier 1: prefers DEVICE_LOCAL compatible with buffer & color & depth (type 3).
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Device, 0b1111, 0b1101, 0b1001),
+            Some((3, false))
+        );
+        // Tier 2: split-heap driver where depth cannot share DEVICE_LOCAL with buffers;
+        // falls back to buffer & color DEVICE_LOCAL (type 2), not host-visible type 0.
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Device, 0b0111, 0b0101, 0b0001),
+            Some((2, false))
+        );
+        // Tier 3: neither depth nor color shares DEVICE_LOCAL with buffers;
+        // falls back to buffer-only DEVICE_LOCAL (type 1).
+        assert_eq!(
+            select_heap_memory_type(&mem, MemoryClass::Device, 0b0011, 0b0001, 0b0001),
+            Some((1, false))
+        );
+
+        // Non-DEVICE_LOCAL fallback tiers (e.g. CPU/host-only memory types):
+        // prefer buffer & color & depth -> buffer & color -> buffer.
+        let mut host_only = vk::PhysicalDeviceMemoryProperties::default();
+        host_only.memory_type_count = 3;
+        for i in 0..3 {
+            host_only.memory_types[i].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        }
+        assert_eq!(
+            select_heap_memory_type(&host_only, MemoryClass::Device, 0b111, 0b110, 0b100),
+            Some((2, false))
+        );
+        assert_eq!(
+            select_heap_memory_type(&host_only, MemoryClass::Device, 0b111, 0b010, 0b000),
+            Some((1, false))
+        );
+        assert_eq!(
+            select_heap_memory_type(&host_only, MemoryClass::Device, 0b001, 0b000, 0b000),
+            Some((0, false))
         );
     }
 
@@ -633,19 +752,19 @@ mod tests {
         mem.memory_type_count = 1;
         mem.memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
         assert_eq!(
-            select_heap_memory_type(&mem, MemoryClass::Device, 0b1, 0b1),
+            select_heap_memory_type(&mem, MemoryClass::Device, 0b1, 0b1, 0b1),
             Some((0, false))
         );
         assert_eq!(
-            select_heap_memory_type(&mem, MemoryClass::Upload, 0b1, 0b1),
+            select_heap_memory_type(&mem, MemoryClass::Upload, 0b1, 0b1, 0b1),
             Some((0, false))
         );
         assert_eq!(
-            select_heap_memory_type(&mem, MemoryClass::Readback, 0b1, 0b1),
+            select_heap_memory_type(&mem, MemoryClass::Readback, 0b1, 0b1, 0b1),
             Some((0, false))
         );
         assert_eq!(
-            select_heap_memory_type(&mem, MemoryClass::Device, 0, 0),
+            select_heap_memory_type(&mem, MemoryClass::Device, 0, 0, 0),
             None
         );
     }
