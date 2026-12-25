@@ -1,5 +1,5 @@
 //! Stage-neutral emitter options ([`EmitOptions`], [`HelperLanePolicy`],
-//! [`BvhMode`], [`StaticSamplerSite`], [`ReadOnlyResource`],
+//! [`BvhMode`], [`BvhSpec`], [`StaticSamplerSite`], [`ReadOnlyResource`],
 //! [`ColorOutputKind`]) and `*_with_options` stage entry wrappers.
 
 #[cfg(doc)]
@@ -39,11 +39,131 @@ pub enum HelperLanePolicy {
     Approximate,
 }
 
+/// Node-layout and semantic table for software BVH lowering (RFC 0017 §5.1).
+///
+/// Every cell is `Option<...>` and starts empty (`None`) in [`Self::EMPTY`]
+/// (RFC 0017 D4 / BV1): no layout constants are populated here until an
+/// authority fills them under OD-1. Every field is `Copy` so [`BvhMode`]
+/// remains `Copy + Eq`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BvhSpec {
+    /// Bytes per pointer unit (`granule`, RFC 0017 §5.1 / §5.2).
+    pub granule_bytes: Option<u32>,
+    /// Whether the pointer's address part is relative to the T# base
+    /// (`granule`, RFC 0017 §5.1 / Q-3).
+    pub pointer_base_relative: Option<bool>,
+    /// Bit mask extracting the node type tag from a pointer (`type_of(ptr)`).
+    pub type_mask: Option<u32>,
+    /// Bit shift extracting the node type tag from a pointer (`type_of(ptr)`).
+    pub type_shift: Option<u8>,
+    /// Encoded node-type tag for a box node (`type_of(ptr)`).
+    pub box_node_type: Option<u32>,
+    /// Encoded node-type tag for a triangle node (`type_of(ptr)`).
+    pub tri_node_type: Option<u32>,
+    /// Bit shift of the pointer's address part (`addr_of(ptr)`).
+    pub addr_shift: Option<u8>,
+    /// Bit shift mapping a pointer to the node index bounded by T# `Size`
+    /// (`index_of(ptr)`, Q-21).
+    pub index_shift: Option<u8>,
+    /// Sentinel value marking an unused child slot in a box node
+    /// (`empty_child(i)`, Q-21).
+    pub empty_child: Option<u32>,
+    /// Byte size of a box node (`box_size`).
+    pub box_size: Option<u32>,
+    /// Byte offsets of the four child pointers inside a box node
+    /// (`box_child(i)`).
+    pub box_child_offsets: Option<[u32; 4]>,
+    /// Byte offsets of the four child bounding boxes inside a box node
+    /// (`box_bounds(i)`).
+    pub box_bounds_offsets: Option<[u32; 4]>,
+    /// Bit width per coordinate of a child's bounds in a box node
+    /// (`box_bounds(i)`).
+    pub box_bounds_bits: Option<u8>,
+    /// Byte size of a triangle node (`tri_size`).
+    pub tri_size: Option<u32>,
+    /// Byte offsets of the three vertices inside a triangle node
+    /// (`tri_vertex(k)`).
+    pub tri_vertex_offsets: Option<[u32; 3]>,
+    /// Byte offset of `triangle_id` inside a triangle node (`tri_id`).
+    pub tri_id_offset: Option<u32>,
+    /// Pointer value returned for a missed child (`miss_pointer`, Q-4).
+    pub miss_pointer: Option<u32>,
+    /// Tie-breaking rule for children at equal distance (`tie_rule`, Q-5).
+    pub tie_rule: Option<u8>,
+    /// Result ordering when T# box sorting is disabled (`unsorted_order`, Q-5).
+    pub unsorted_order: Option<u8>,
+    /// Growing rule and fixed allowance steps (`grow_rule`, Q-6).
+    pub grow_allowance_steps: Option<u32>,
+    /// Triangle intersection formula selector (`tri_formula`, Q-7).
+    pub tri_formula: Option<u8>,
+    /// Four dwords returned for an out-of-range pointer, unknown node type,
+    /// or wrong runtime descriptor type (`invalid`, OD-3).
+    pub invalid: Option<[u32; 4]>,
+}
+
+impl BvhSpec {
+    /// Empty specification with every RFC 0017 §5.1 cell unset.
+    pub const EMPTY: Self = Self {
+        granule_bytes: None,
+        pointer_base_relative: None,
+        type_mask: None,
+        type_shift: None,
+        box_node_type: None,
+        tri_node_type: None,
+        addr_shift: None,
+        index_shift: None,
+        empty_child: None,
+        box_size: None,
+        box_child_offsets: None,
+        box_bounds_offsets: None,
+        box_bounds_bits: None,
+        tri_size: None,
+        tri_vertex_offsets: None,
+        tri_id_offset: None,
+        miss_pointer: None,
+        tie_rule: None,
+        unsorted_order: None,
+        grow_allowance_steps: None,
+        tri_formula: None,
+        invalid: None,
+    };
+
+    /// Construct an empty specification with every RFC 0017 §5.1 cell unset.
+    pub const fn new() -> Self {
+        Self::EMPTY
+    }
+
+    /// Whether every RFC 0017 §5.1 cell in this specification is populated.
+    pub const fn is_complete(&self) -> bool {
+        self.granule_bytes.is_some()
+            && self.pointer_base_relative.is_some()
+            && self.type_mask.is_some()
+            && self.type_shift.is_some()
+            && self.box_node_type.is_some()
+            && self.tri_node_type.is_some()
+            && self.addr_shift.is_some()
+            && self.index_shift.is_some()
+            && self.empty_child.is_some()
+            && self.box_size.is_some()
+            && self.box_child_offsets.is_some()
+            && self.box_bounds_offsets.is_some()
+            && self.box_bounds_bits.is_some()
+            && self.tri_size.is_some()
+            && self.tri_vertex_offsets.is_some()
+            && self.tri_id_offset.is_some()
+            && self.miss_pointer.is_some()
+            && self.tie_rule.is_some()
+            && self.unsorted_order.is_some()
+            && self.grow_allowance_steps.is_some()
+            && self.tri_formula.is_some()
+            && self.invalid.is_some()
+    }
+}
+
 /// How `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` are lowered.
 ///
 /// The default is [`Self::Refuse`], preserving exact opcode-name refusals and
-/// zero SPIR-V changes for existing callers. Future RFC 0017 software
-/// traversal (BV2–BV4) can add a dedicated variant without breaking callers.
+/// zero SPIR-V changes for existing callers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BvhMode {
     /// Refuse `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` by
@@ -55,6 +175,14 @@ pub enum BvhMode {
     /// (`INVALID_NODE`) to all 4 destination VGPRs (EXEC-masked), with zero
     /// node-layout assumptions and zero RT extensions.
     StubMiss,
+    /// Explicit opt-in software BVH lowering parameterized by a [`BvhSpec`]
+    /// (RFC 0017).
+    ///
+    /// Validates all public RDNA 2 §8.2.10 static restrictions and operand
+    /// definitions. In BV1 (before BV2/BV3 software arithmetic lands), every
+    /// validated site fails closed with `"bvh node spec"` rather than falling
+    /// through to [`Self::StubMiss`].
+    Software(BvhSpec),
 }
 
 /// Per-instruction-site static sampler binding (RFC 0008 §5).

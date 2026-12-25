@@ -1,5 +1,6 @@
-//! Unit and interpreter tests for explicit opt-in `BvhMode::{Refuse, StubMiss}`
-//! lowering of `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
+//! Unit and interpreter tests for explicit opt-in
+//! `BvhMode::{Refuse, StubMiss, Software}` lowering of
+//! `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
 
 use super::*;
 use crate::io::{Input, Io};
@@ -160,6 +161,47 @@ fn global_store_x4(words: &mut Vec<u32>, vaddr: u32, vdata: u32) {
 
 fn stub_options() -> EmitOptions {
     EmitOptions::default().with_bvh_mode(BvhMode::StubMiss)
+}
+
+fn software_options(spec: BvhSpec) -> EmitOptions {
+    EmitOptions::default().with_bvh_mode(BvhMode::Software(spec))
+}
+
+fn check_refusal(words: &[u32], options: EmitOptions, expected: &'static str) {
+    let prog = build(words);
+    match emit_compute_with_options(&prog, &no_io(), 0, [1, 1, 1], 0, options) {
+        Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, expected),
+        other => panic!("expected Unsupported({expected:?}), got {other:?}"),
+    }
+}
+
+/// Synthetic non-empty placeholder `BvhSpec` for testing completeness and
+/// BV1's fail-closed guarantee (contains no hardware node-layout constants).
+fn nominal_complete_bvh_spec() -> BvhSpec {
+    BvhSpec {
+        granule_bytes: Some(1),
+        pointer_base_relative: Some(true),
+        type_mask: Some(1),
+        type_shift: Some(0),
+        box_node_type: Some(0),
+        tri_node_type: Some(1),
+        addr_shift: Some(0),
+        index_shift: Some(0),
+        empty_child: Some(u32::MAX),
+        box_size: Some(1),
+        box_child_offsets: Some([0, 4, 8, 12]),
+        box_bounds_offsets: Some([16, 40, 64, 88]),
+        box_bounds_bits: Some(32),
+        tri_size: Some(1),
+        tri_vertex_offsets: Some([0, 12, 24]),
+        tri_id_offset: Some(36),
+        miss_pointer: Some(u32::MAX),
+        tie_rule: Some(0),
+        unsorted_order: Some(0),
+        grow_allowance_steps: Some(0),
+        tri_formula: Some(0),
+        invalid: Some([u32::MAX; 4]),
+    }
 }
 
 fn dump(name: &str, words: &[u32]) {
@@ -1101,11 +1143,7 @@ fn stub_miss_refuses_all_static_and_operand_restrictions_by_name() {
     };
 
     let check_refusal = |words: &[u32], expected: &'static str| {
-        let prog = build(words);
-        match emit_compute_with_options(&prog, &no_io(), 0, [1, 1, 1], 0, stub_options()) {
-            Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, expected),
-            other => panic!("expected Unsupported({expected:?}), got {other:?}"),
-        }
+        check_refusal(words, stub_options(), expected);
     };
 
     // 1. bvh dmask
@@ -1444,5 +1482,429 @@ fn bvh_stub_demo_shader_matches_interpreter_for_active_and_inactive_lanes() {
                 .unwrap()
         });
         assert_eq!(got_bvh64, want_bvh64, "lane {lane} bvh64");
+    }
+}
+
+#[test]
+fn bvh_spec_empty_and_completeness_contract() {
+    assert_eq!(BvhSpec::new(), BvhSpec::EMPTY);
+    assert_eq!(BvhSpec::default(), BvhSpec::EMPTY);
+    assert!(!BvhSpec::EMPTY.is_complete());
+    assert_eq!(BvhMode::default(), BvhMode::Refuse);
+    assert_eq!(EmitOptions::default().bvh_mode(), BvhMode::Refuse);
+    assert_eq!(
+        software_options(BvhSpec::EMPTY).bvh_mode(),
+        BvhMode::Software(BvhSpec::EMPTY)
+    );
+
+    let full = nominal_complete_bvh_spec();
+    assert!(full.is_complete());
+
+    // Clearing any single RFC 0017 §5.1 cell makes the spec incomplete.
+    let clear_one: [fn(&mut BvhSpec); 22] = [
+        |s| s.granule_bytes = None,
+        |s| s.pointer_base_relative = None,
+        |s| s.type_mask = None,
+        |s| s.type_shift = None,
+        |s| s.box_node_type = None,
+        |s| s.tri_node_type = None,
+        |s| s.addr_shift = None,
+        |s| s.index_shift = None,
+        |s| s.empty_child = None,
+        |s| s.box_size = None,
+        |s| s.box_child_offsets = None,
+        |s| s.box_bounds_offsets = None,
+        |s| s.box_bounds_bits = None,
+        |s| s.tri_size = None,
+        |s| s.tri_vertex_offsets = None,
+        |s| s.tri_id_offset = None,
+        |s| s.miss_pointer = None,
+        |s| s.tie_rule = None,
+        |s| s.unsorted_order = None,
+        |s| s.grow_allowance_steps = None,
+        |s| s.tri_formula = None,
+        |s| s.invalid = None,
+    ];
+    for (idx, clear) in clear_one.into_iter().enumerate() {
+        let mut partial = full;
+        clear(&mut partial);
+        assert!(
+            !partial.is_complete(),
+            "clearing field {idx} must make is_complete() return false"
+        );
+    }
+
+    // Non-BVH shaders remain word-identical under BvhMode::Software.
+    let prog = super::constant_shader();
+    let baseline = emit_compute(&prog, &no_io(), 0, [1, 1, 1]).expect("baseline");
+    let under_sw = emit_compute_with_options(
+        &prog,
+        &no_io(),
+        0,
+        [1, 1, 1],
+        0,
+        software_options(BvhSpec::EMPTY),
+    )
+    .expect("software non-bvh");
+    assert_eq!(baseline, under_sw);
+}
+
+#[test]
+fn software_mode_valid_sequential_and_nsa_forms_fail_closed_with_bvh_node_spec() {
+    let specs = [
+        ("empty", BvhSpec::EMPTY),
+        ("nominal_complete", nominal_complete_bvh_spec()),
+    ];
+
+    for (spec_name, spec) in specs {
+        // Sequential encodings for both 0x0e6 and 0x0e7, A32 and A16.
+        let seq_cases = [
+            (BVH_OP, false, 11u32),
+            (BVH_OP, true, 8),
+            (BVH64_OP, false, 12),
+            (BVH64_OP, true, 9),
+        ];
+        for (op, a16, addr_dwords) in seq_cases {
+            let mut words = Vec::new();
+            init_tsharp_s4_to_7(&mut words, [0x1000, 0, 3, 0x8000_0000]);
+            init_vgprs_zero(&mut words, 1, addr_dwords);
+            words.extend(mimg_bvh(op, 16, 1, 4, a16));
+            words.push(0xBF81_0000);
+            check_refusal(&words, software_options(spec), "bvh node spec");
+        }
+
+        // NSA encodings for both 0x0e6 and 0x0e7, A32 and A16.
+        let nsa_cases = [
+            (BVH_OP, false, 11usize),
+            (BVH_OP, true, 8usize),
+            (BVH64_OP, false, 12usize),
+            (BVH64_OP, true, 9usize),
+        ];
+        for (op, a16, addr_dwords) in nsa_cases {
+            let nsize = (addr_dwords - 1).div_ceil(4).min(3);
+            let mut extra = vec![0u32; nsize];
+            let vaddr0 = 2u32;
+            let regs: Vec<u32> = (0..addr_dwords).map(|i| 2 + 2 * i as u32).collect();
+            for (idx, &reg) in regs.iter().skip(1).enumerate() {
+                let w_idx = idx / 4;
+                let shift = 8 * (idx % 4);
+                if w_idx < nsize {
+                    extra[w_idx] |= reg << shift;
+                }
+            }
+            let max_reg = *regs.last().unwrap() + 1;
+            let mut words = Vec::new();
+            init_tsharp_s4_to_7(&mut words, [0x1000, 0, 3, 0x8000_0000]);
+            init_vgprs_zero(&mut words, 1, max_reg);
+            words.extend(mimg_bvh_raw(
+                op,
+                nsize as u32,
+                0,
+                0xF,
+                true,
+                true,
+                false,
+                false,
+                a16,
+                false,
+                26,
+                vaddr0,
+                4,
+                &extra,
+            ));
+            words.push(0xBF81_0000);
+            check_refusal(&words, software_options(spec), "bvh node spec");
+        }
+
+        // Across all four stage entry points (compute, vertex, fragment, mesh).
+        let root = RootBlock::layout(&[RootShape::Descriptor], false).expect("root");
+        let bindings: Vec<(u8, SgprBinding)> = (0..4)
+            .map(|d| (d as u8, SgprBinding::Descriptor { field: 0, dword: d }))
+            .collect();
+        let mut base = Vec::new();
+        init_tsharp_s4_to_7(&mut base, [0x1000, 0, 3, 0x8000_0000]);
+        init_vgprs_zero(&mut base, 1, 11);
+        base.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
+
+        let mut comp_words = base.clone();
+        comp_words.push(0xBF81_0000);
+        assert_eq!(
+            emit_compute_root_with(
+                &build(&comp_words),
+                &no_io(),
+                &root,
+                &bindings,
+                [1, 1, 1],
+                0,
+                software_options(spec),
+            )
+            .unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 76,
+                what: "bvh node spec"
+            },
+            "{spec_name} compute_root"
+        );
+
+        let mut vs_words = base.clone();
+        vs_words.extend([0xF800_08CF, 0x0F0E_0D0C, 0xBF81_0000]);
+        assert_eq!(
+            emit_vertex_root_with_options(
+                &build(&vs_words),
+                &no_io(),
+                &root,
+                &bindings,
+                VertexOptions::default(),
+                &ParamWidths::default(),
+                software_options(spec),
+            )
+            .unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 76,
+                what: "bvh node spec"
+            },
+            "{spec_name} vertex_root"
+        );
+
+        let mut fs_words = base.clone();
+        fs_words.extend([0xF800_080F, 0x0F0E_0D0C, 0xBF81_0000]);
+        assert_eq!(
+            emit_fragment_root_with_options(
+                &build(&fs_words),
+                &no_io(),
+                &root,
+                &bindings,
+                &ParamWidths::default(),
+                software_options(spec),
+            )
+            .unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 76,
+                what: "bvh node spec"
+            },
+            "{spec_name} fragment_root"
+        );
+
+        let mut mesh_words = vec![0xBE80_0380 | (124 << 16), 0xBF90_0009];
+        mesh_words.extend_from_slice(&base);
+        mesh_words.push(0xBF81_0000);
+        let shape = MeshShape {
+            group_size: 32,
+            max_vertices: 3,
+            max_primitives: 1,
+            topology: MeshTopology::Triangles,
+            lds_bytes: 0,
+        };
+        assert_eq!(
+            emit_mesh_root_with_options(
+                &build(&mesh_words),
+                &no_io(),
+                &root,
+                &bindings,
+                shape,
+                MeshOptions::default(),
+                &ParamWidths::default(),
+                software_options(spec),
+            )
+            .unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 84,
+                what: "bvh node spec"
+            },
+            "{spec_name} mesh_root"
+        );
+    }
+}
+
+#[test]
+fn software_mode_refuses_d5_static_and_operand_violations_by_specific_name() {
+    for spec in [BvhSpec::EMPTY, nominal_complete_bvh_spec()] {
+        let base_prefix = |words: &mut Vec<u32>, count: u32| {
+            init_tsharp_s4_to_7(words, [0x1000, 0, 3, 0x8000_0000]);
+            init_vgprs_zero(words, 1, count);
+        };
+
+        // 1. bvh dmask (both 0x0e6 and 0x0e7)
+        for (op, count) in [(BVH_OP, 11), (BVH64_OP, 12)] {
+            let mut w = Vec::new();
+            base_prefix(&mut w, count);
+            w.extend(mimg_bvh_raw(
+                op,
+                0,
+                0,
+                0x7,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                16,
+                1,
+                4,
+                &[],
+            ));
+            w.push(0xBF81_0000);
+            check_refusal(&w, software_options(spec), "bvh dmask");
+        }
+
+        // 2. bvh d16
+        let mut w = Vec::new();
+        base_prefix(&mut w, 11);
+        w.extend(mimg_bvh_raw(
+            BVH_OP,
+            0,
+            0,
+            0xF,
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            12,
+            1,
+            4,
+            &[],
+        ));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "bvh d16");
+
+        // 3. bvh r128
+        let mut w = Vec::new();
+        init_tsharp_s4_to_7(&mut w, [0x1000, 0, 3, 0x8000_0000]);
+        for s in 8..12u32 {
+            w.push(0xBE80_0380 | (s << 16));
+        }
+        init_vgprs_zero(&mut w, 1, 11);
+        w.extend(mimg_bvh_raw(
+            BVH_OP,
+            0,
+            0,
+            0xF,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            12,
+            1,
+            4,
+            &[],
+        ));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "bvh r128");
+
+        // 4. bvh unorm
+        let mut w = Vec::new();
+        base_prefix(&mut w, 11);
+        w.extend(mimg_bvh_raw(
+            BVH_OP,
+            0,
+            0,
+            0xF,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            12,
+            1,
+            4,
+            &[],
+        ));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "bvh unorm");
+
+        // 5. bvh dim
+        let mut w = Vec::new();
+        base_prefix(&mut w, 11);
+        w.extend(mimg_bvh_raw(
+            BVH_OP,
+            0,
+            1,
+            0xF,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            12,
+            1,
+            4,
+            &[],
+        ));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "bvh dim");
+
+        // 6. bvh tfe lwe
+        for (tfe, lwe) in [(true, false), (false, true)] {
+            let mut w = Vec::new();
+            base_prefix(&mut w, 11);
+            w.extend(mimg_bvh_raw(
+                BVH_OP,
+                0,
+                0,
+                0xF,
+                true,
+                true,
+                tfe,
+                lwe,
+                false,
+                false,
+                12,
+                1,
+                4,
+                &[],
+            ));
+            w.push(0xBF81_0000);
+            check_refusal(&w, software_options(spec), "bvh tfe lwe");
+        }
+
+        // 7. bvh masked descriptor
+        let mut w = Vec::new();
+        init_tsharp_s4_to_7(&mut w, [0x1000, 0, 3, 0x8000_0000]);
+        init_vgprs_zero(&mut w, 1, 11);
+        w.push(0x7D84_0080); // v_cmp_eq_u32 vcc, 0, v0
+        w.push(0xBE84_036A); // s_mov_b32 s4, vcc_lo (lane-varying)
+        w.push(0x7DA4_0080); // v_cmpx_eq_u32 0, v0 (narrowed EXEC)
+        w.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "bvh masked descriptor");
+
+        // 8. bvh descriptor type (constant T# with TYPE != 8)
+        let mut w = Vec::new();
+        init_tsharp_s4_to_7(&mut w, [0x1000, 0, 3, 0x4000_0000]);
+        init_vgprs_zero(&mut w, 1, 11);
+        w.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "bvh descriptor type");
+
+        // 9. bvh descriptor is not defined
+        let mut w = Vec::new();
+        init_vgprs_zero(&mut w, 1, 11);
+        w.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "bvh descriptor is not defined");
+
+        // 10. raw mask read
+        let mut w = Vec::new();
+        w.push(0xBE80_0380 | (104 << 16));
+        w.push(0xBE80_0380 | (105 << 16));
+        init_vgprs_zero(&mut w, 1, 11);
+        w.push(0x7D84_0280);
+        w.extend(mimg_bvh(BVH_OP, 12, 1, 104, false));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "raw mask read");
+
+        // 11. image address is not defined
+        let mut w = Vec::new();
+        init_tsharp_s4_to_7(&mut w, [0x1000, 0, 3, 0x8000_0000]);
+        w.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
+        w.push(0xBF81_0000);
+        check_refusal(&w, software_options(spec), "image address is not defined");
     }
 }
