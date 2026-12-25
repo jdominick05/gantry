@@ -1,0 +1,759 @@
+use crate::ShaderError;
+
+use super::cfg::{link, remove_trivial_phis_steps, split_irreducible};
+use super::*;
+
+const S_ENDPGM: u32 = 0xBF81_0000;
+
+fn build_words(words: &[u32], wave64: bool) -> Program {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    build(&code, wave64, 256).unwrap()
+}
+
+/// Scalar destination codes can name constants rather than registers.
+/// The parking search must handle them without indexing past its table.
+#[test]
+fn scalar_codes_past_the_registers_do_not_panic() {
+    // v_writelane_b32 v1, s0, 0: make the scalar parking search run.
+    const PARK: [u32; 2] = [0xD761_0001, 0x0001_0000];
+    for (words, wave64) in [
+        ([0xD4C5_A8D7, 0x9342_BFA0], true),
+        ([0xD401_53FF, 0x0509_8D04], false),
+        ([0xD4EC_FE8B, 0x1234_5678], false),
+    ] {
+        let words = [&PARK[..], &words[..], &[S_ENDPGM]].concat();
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let _ = build(&code, wave64, 256);
+    }
+}
+
+fn input(p: &Program, reg: Reg) -> Value {
+    p.inputs.iter().find(|i| i.0 == reg).expect("input").1
+}
+
+/// `if (v0 < s0) { ... }` whose body changes s6: `body` are its words, `after` what
+/// follows the join.
+fn skip(body: &[u32], after: &[u32]) -> Program {
+    let mut w = vec![
+        0xBE94_0306,                     // s_mov_b32 s20, s6
+        0x7D88_0000,                     // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,                     // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | body.len() as u32, // s_cbranch_execz past the body
+    ];
+    w.extend_from_slice(body);
+    w.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    w.extend_from_slice(after);
+    w.push(S_ENDPGM);
+    build_words(&w, true)
+}
+
+fn skips(p: &Program) -> usize {
+    p.blocks
+        .iter()
+        .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .count()
+}
+
+#[test]
+fn a_skip_is_left_out_when_the_scalars_it_changes_come_back_or_are_not_read() {
+    const SET: u32 = 0xBE86_0385; // s_mov_b32 s6, 5
+    const USE: u32 = 0x7E02_0206; // v_mov_b32 v1, s6
+    const BACK: u32 = 0xBE86_0314; // s_mov_b32 s6, s20
+    const READ: u32 = 0x7E04_0206; // v_mov_b32 v2, s6
+    // s6 is changed in the body and read after the join: the branch stays
+    let kept = skip(&[SET, USE], &[READ]);
+    assert_eq!(skips(&kept), 1);
+    assert!(without_skips(&kept, false).is_none());
+    assert!(without_skips(&kept, true).is_none());
+    // ... put back by a copy of what it held (as a scalar parked in a VGPR lane comes
+    // back): every lane may walk the body
+    let back = skip(&[SET, USE, BACK], &[READ]);
+    assert!(without_skips(&back, false).is_none());
+    assert_eq!(skips(&without_skips(&back, true).expect("left out")), 0);
+    // ... or not read after the join at all
+    let unread = skip(&[SET, USE], &[]);
+    assert_eq!(skips(&without_skips(&unread, false).expect("left out")), 0);
+    assert_eq!(skips(&without_skips(&unread, true).expect("left out")), 0);
+    // ... or read only by a restore of EXEC that nothing uses before the next one
+    // (s_mov_b64 exec, s[6:7]; s_mov_b64 exec, s[12:13]; v_mov_b32 v2, s0)
+    let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
+    assert!(without_skips(&idle, false).is_none());
+    assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+}
+
+#[test]
+fn joins_get_phis_only_where_values_differ() {
+    let code = [
+        0xBF06_0100, // s_cmp_eq_u32 s0, s1
+        0xBF85_0001, // s_cbranch_scc1 -> 12
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0x7E00_0202, // 12: v_mov_b32 v0, s2
+        0x7E02_0200, // v_mov_b32 v1, s0
+        S_ENDPGM,
+    ];
+    for wave64 in [false, true] {
+        let p = build_words(&code, wave64);
+        let [b0, b1, b2] = &p.blocks[..] else {
+            panic!("{:?}", p.blocks)
+        };
+        assert_eq!(
+            b0.exit,
+            Exit::Branch {
+                taken: 2,
+                not_taken: 1
+            }
+        );
+        assert_eq!(b1.exit, Exit::Jump(2));
+        assert_eq!(b2.preds, [0, 1]);
+        assert_eq!(b0.insts[1].read(Reg::Scc), b0.insts[0].write(Reg::Scc));
+
+        // s2 differs per path; s0, EXEC, v0 and v1 do not.
+        let [phi] = &b2.phis[..] else {
+            panic!("{:?}", b2.phis)
+        };
+        assert_eq!(phi.reg, Reg::S(2));
+        assert_eq!(
+            phi.args,
+            [input(&p, Reg::S(2)), b1.insts[0].write(Reg::S(2)).unwrap()]
+        );
+        let [mov0, mov1, end] = &b2.insts[..] else {
+            panic!()
+        };
+        assert_eq!(mov0.read(Reg::S(2)), Some(phi.value));
+        assert_eq!(mov1.read(Reg::S(0)), Some(input(&p, Reg::S(0))));
+        // The old v1 is read: lanes outside EXEC keep it.
+        assert_eq!(mov1.read(Reg::V(1)), Some(input(&p, Reg::V(1))));
+        assert_eq!(mov1.read(Reg::S(EXEC)), Some(input(&p, Reg::S(EXEC))));
+        assert_eq!(mov1.read(Reg::S(EXEC + 1)).is_some(), wave64);
+        assert_eq!((end.name(), b2.exit), ("s_endpgm", Exit::End));
+    }
+}
+
+#[test]
+fn in_place_scalar_ops_read_their_destination() {
+    let p = build_words(
+        &[
+            0xBE8D_1D94, // s_bitset1_b32 s13, 20
+            0xB78E_0010, // s_addk_i32 s14, 0x10
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            S_ENDPGM,
+        ],
+        false,
+    );
+    let [bitset, addk, mov, _] = &p.blocks[0].insts[..] else {
+        panic!("{:?}", p.blocks[0].insts)
+    };
+    assert_eq!(bitset.read(Reg::S(13)), Some(input(&p, Reg::S(13))));
+    assert_eq!(addk.read(Reg::S(14)), Some(input(&p, Reg::S(14))));
+    assert_eq!(mov.read(Reg::S(15)), None);
+}
+
+#[test]
+fn loops_carry_values_through_phis() {
+    let p = build_words(
+        &[
+            0xBE80_0380, // s_mov_b32 s0, 0
+            0x8000_8100, // 4: s_add_u32 s0, s0, 1
+            0xBF07_8400, // s_cmp_lg_u32 s0, 4
+            0xBF85_FFFD, // s_cbranch_scc1 -> 4
+            S_ENDPGM,
+        ],
+        true,
+    );
+    assert!(p.inputs.is_empty(), "{:?}", p.inputs);
+    let [b0, b1, b2] = &p.blocks[..] else {
+        panic!()
+    };
+    assert_eq!(b1.preds, [0, 1]);
+    assert_eq!(
+        b1.exit,
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2
+        }
+    );
+    let [phi] = &b1.phis[..] else {
+        panic!("{:?}", b1.phis)
+    };
+    let add = &b1.insts[0];
+    assert_eq!(phi.reg, Reg::S(0));
+    assert_eq!(
+        phi.args,
+        [
+            b0.insts[0].write(Reg::S(0)).unwrap(),
+            add.write(Reg::S(0)).unwrap()
+        ]
+    );
+    assert_eq!(add.read(Reg::S(0)), Some(phi.value));
+    assert_eq!(b1.insts[1].read(Reg::S(0)), add.write(Reg::S(0)));
+    assert_eq!(b2.insts[0].name(), "s_endpgm");
+}
+
+#[test]
+fn drops_scheduling_and_follows_far_jumps() {
+    let p = build_words(
+        &[
+            0xBF80_0000, // s_nop 0
+            0xBE88_1F00, // s_getpc_b64 s[8:9]
+            0x8008_FF08,
+            20,          // s_add_u32 s8, s8, 20  -> 8 + 20 = 28
+            0x8209_8009, // s_addc_u32 s9, s9, 0
+            0xBE80_2008, // s_setpc_b64 s[8:9]
+            0xFFFF_FFFF, // not code
+            S_ENDPGM,
+        ],
+        false,
+    );
+    let names: Vec<_> = p.blocks[0].insts.iter().map(Inst::name).collect();
+    assert_eq!(
+        names,
+        ["s_getpc_b64", "s_add_u32", "s_addc_u32", "s_setpc_b64"]
+    );
+    assert_eq!(p.blocks[0].exit, Exit::Jump(1));
+    assert_eq!(p.blocks[1].offset, 28);
+    // s_addc_u32 reads the carry s_add_u32 left in SCC.
+    let i = &p.blocks[0].insts;
+    assert_eq!(i[2].read(Reg::Scc), i[1].write(Reg::Scc));
+}
+
+#[test]
+fn reports_what_it_cannot_express() {
+    let code: Vec<u8> = [0xBE80_2E01_u32, S_ENDPGM] // s_movrels_b32 s0, s1
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    assert_eq!(
+        build(&code, false, 256),
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "s_movrels_b32"
+        })
+    );
+}
+
+#[test]
+fn relative_vgpr_access_spans_up_to_the_vgpr_count() {
+    let code: Vec<u8> = [
+        0x7E04_8501_u32, // v_movreld_b32 v2, v1: v[2 + m0] = v1
+        0x7E00_8704,     // v_movrels_b32 v0, v4: v0 = v[4 + m0]
+        S_ENDPGM,
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let p = build(&code, false, 6).unwrap();
+    let [movreld, movrels, _] = &p.blocks[0].insts[..] else {
+        panic!()
+    };
+    let vgprs = |regs: &[(Reg, Value)]| -> Vec<u8> {
+        regs.iter()
+            .filter_map(|r| match r.0 {
+                Reg::V(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(vgprs(&movreld.writes), [2, 3, 4, 5]);
+    // v1 is the source; v2-v5 are read for the lanes and indices not written.
+    assert_eq!(vgprs(&movreld.reads), [1, 2, 3, 4, 5]);
+    assert!(movreld.read(Reg::S(M0)).is_some());
+    assert_eq!(vgprs(&movrels.writes), [0]);
+    assert_eq!(vgprs(&movrels.reads), [4, 5, 0]);
+    assert_eq!(movrels.read(Reg::V(4)), movreld.write(Reg::V(4)));
+    assert!(build(&code, false, 4).is_err(), "v4 is past 4 VGPRs");
+}
+
+const fn s_branch(simm16: i16) -> u32 {
+    0xBF82_0000 | simm16 as u16 as u32
+}
+
+const fn s_cbranch_scc1(simm16: i16) -> u32 {
+    0xBF85_0000 | simm16 as u16 as u32
+}
+
+#[test]
+fn reverse_order_diamond_chain_eliminates_trivial_phis() {
+    const LAYERS: usize = 4096;
+    let mut reverse = vec![
+        0xBE81_0381, // s_mov_b32 s1, 1
+        0xBE82_0382, // s_mov_b32 s2, 2
+        s_branch(((LAYERS - 1) * 4) as i16),
+    ];
+    for k in 0..LAYERS {
+        reverse.extend([
+            0xBF06_0201, // s_cmp_eq_u32 s1, s2
+            s_cbranch_scc1(1),
+            0xBF80_0000, // s_nop 0
+            if k == 0 {
+                s_branch((LAYERS * 4 - 4) as i16)
+            } else {
+                s_branch(-8)
+            },
+        ]);
+    }
+    reverse.extend([0x8000_0201, S_ENDPGM]); // s_add_u32 s0, s1, s2
+
+    let mut forward = vec![
+        0xBE81_0381, // s_mov_b32 s1, 1
+        0xBE82_0382, // s_mov_b32 s2, 2
+        s_branch(0),
+    ];
+    for _ in 0..LAYERS {
+        forward.extend([
+            0xBF06_0201, // s_cmp_eq_u32 s1, s2
+            s_cbranch_scc1(1),
+            0xBF80_0000, // s_nop 0
+            s_branch(0),
+        ]);
+    }
+    forward.extend([0x8000_0201, S_ENDPGM]); // s_add_u32 s0, s1, s2
+
+    let rev = build_words(&reverse, false);
+    let fwd = build_words(&forward, false);
+    assert!(rev.inputs.is_empty(), "{:?}", rev.inputs);
+    assert!(fwd.inputs.is_empty(), "{:?}", fwd.inputs);
+    assert!(rev.blocks.iter().all(|b| b.phis.is_empty()));
+    assert!(fwd.blocks.iter().all(|b| b.phis.is_empty()));
+    assert_eq!(rev.blocks.len(), fwd.blocks.len());
+
+    let rev_s1 = rev.blocks[0].insts[0].write(Reg::S(1)).unwrap();
+    let rev_s2 = rev.blocks[0].insts[1].write(Reg::S(2)).unwrap();
+    let rev_exit = rev.blocks.last().unwrap();
+    assert_eq!(rev_exit.insts[0].name(), "s_add_u32");
+    assert_eq!(rev_exit.insts[0].read(Reg::S(1)), Some(rev_s1));
+    assert_eq!(rev_exit.insts[0].read(Reg::S(2)), Some(rev_s2));
+
+    let fwd_s1 = fwd.blocks[0].insts[0].write(Reg::S(1)).unwrap();
+    let fwd_s2 = fwd.blocks[0].insts[1].write(Reg::S(2)).unwrap();
+    let fwd_exit = fwd.blocks.last().unwrap();
+    assert_eq!(fwd_exit.insts[0].name(), "s_add_u32");
+    assert_eq!(fwd_exit.insts[0].read(Reg::S(1)), Some(fwd_s1));
+    assert_eq!(fwd_exit.insts[0].read(Reg::S(2)), Some(fwd_s2));
+}
+
+#[test]
+fn remove_trivial_phis_compresses_reverse_chain_in_bounded_steps() {
+    const CHAIN: usize = 4096;
+    let mut template = build_words(&[0xBE80_0380, S_ENDPGM], false).blocks[0].insts[0].clone();
+    template.writes.clear();
+    let mut blocks = Vec::with_capacity(CHAIN);
+    for k in 0..CHAIN {
+        let v1 = Value(2 + 2 * k as u32);
+        let v2 = Value(3 + 2 * k as u32);
+        let (n1, n2) = if k + 1 < CHAIN {
+            (Value(2 + 2 * (k + 1) as u32), Value(3 + 2 * (k + 1) as u32))
+        } else {
+            (Value(0), Value(1))
+        };
+        let mut inst = template.clone();
+        inst.reads = vec![(Reg::S(1), v1), (Reg::S(2), v2)];
+        blocks.push(Block {
+            offset: k * 4,
+            preds: vec![],
+            phis: vec![
+                Phi {
+                    reg: Reg::S(1),
+                    value: v1,
+                    args: vec![n1, n1],
+                },
+                Phi {
+                    reg: Reg::S(2),
+                    value: v2,
+                    args: vec![n2, n2],
+                },
+            ],
+            insts: vec![inst],
+            exit: Exit::End,
+        });
+    }
+    let steps = remove_trivial_phis_steps(&mut blocks, 2 + 2 * CHAIN as u32);
+    assert!(blocks.iter().all(|b| b.phis.is_empty()));
+    assert!(
+        blocks
+            .iter()
+            .all(|b| b.insts[0].reads == [(Reg::S(1), Value(0)), (Reg::S(2), Value(1))])
+    );
+    assert!(steps < 100_000, "steps = {steps}");
+}
+
+#[test]
+fn non_trivial_phis_preserve_compressed_representatives() {
+    const LAYERS: usize = 4;
+    let mut code = vec![
+        0xBE81_0381, // s_mov_b32 s1, 1
+        0xBE82_0382, // s_mov_b32 s2, 2
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        s_cbranch_scc1((2 + (LAYERS - 1) * 4) as i16),
+        0xBE81_0383, // s_mov_b32 s1, 3
+        s_branch((LAYERS * 4) as i16),
+    ];
+    for k in 0..LAYERS {
+        code.extend([
+            0xBF06_0201, // s_cmp_eq_u32 s1, s2
+            s_cbranch_scc1(1),
+            0xBF80_0000, // s_nop 0
+            if k == 0 {
+                s_branch((LAYERS * 4 - 4) as i16)
+            } else {
+                s_branch(-8)
+            },
+        ]);
+    }
+    code.extend([0x8000_0201, S_ENDPGM]); // s_add_u32 s0, s1, s2
+
+    let p = build_words(&code, false);
+    let entry_s1 = p.blocks[0].insts[0].write(Reg::S(1)).unwrap();
+    let entry_s2 = p.blocks[0].insts[1].write(Reg::S(2)).unwrap();
+    let arm_s1 = p.blocks[1].insts[0].write(Reg::S(1)).unwrap();
+    let merge = p.blocks.last().unwrap();
+    for b in &p.blocks[..p.blocks.len() - 1] {
+        assert!(b.phis.is_empty(), "{:?}", b.phis);
+    }
+    let [phi] = &merge.phis[..] else {
+        panic!("{:?}", merge.phis)
+    };
+    assert_eq!(phi.reg, Reg::S(1));
+    assert_eq!(phi.args, [arm_s1, entry_s1]);
+    assert_eq!(merge.insts[0].read(Reg::S(1)), Some(phi.value));
+    assert_eq!(merge.insts[0].read(Reg::S(2)), Some(entry_s2));
+
+    let mut loop_code = vec![
+        0xBE81_0381, // s_mov_b32 s1, 1
+        0xBE82_0382, // s_mov_b32 s2, 2
+        s_branch(((LAYERS - 1) * 4) as i16),
+    ];
+    for k in 0..LAYERS {
+        loop_code.extend([
+            0xBF06_0201, // s_cmp_eq_u32 s1, s2
+            s_cbranch_scc1(1),
+            0xBF80_0000, // s_nop 0
+            if k == 0 {
+                s_branch((LAYERS * 4 - 4) as i16)
+            } else {
+                s_branch(-8)
+            },
+        ]);
+    }
+    loop_code.extend([
+        0x8001_0201, // s_add_u32 s1, s1, s2
+        0xBF07_8401, // s_cmp_lg_u32 s1, 4
+        s_cbranch_scc1(-3),
+        0x8000_0201, // s_add_u32 s0, s1, s2
+        S_ENDPGM,
+    ]);
+
+    let lp = build_words(&loop_code, false);
+    let lp_s1 = lp.blocks[0].insts[0].write(Reg::S(1)).unwrap();
+    let lp_s2 = lp.blocks[0].insts[1].write(Reg::S(2)).unwrap();
+    let header = &lp.blocks[lp.blocks.len() - 2];
+    let exit = lp.blocks.last().unwrap();
+    for b in &lp.blocks[..lp.blocks.len() - 2] {
+        assert!(b.phis.is_empty(), "{:?}", b.phis);
+    }
+    assert!(exit.phis.is_empty(), "{:?}", exit.phis);
+    let [loop_phi] = &header.phis[..] else {
+        panic!("{:?}", header.phis)
+    };
+    let next_s1 = header.insts[0].write(Reg::S(1)).unwrap();
+    assert_eq!(loop_phi.reg, Reg::S(1));
+    assert_eq!(loop_phi.args, [lp_s1, next_s1]);
+    assert_eq!(header.insts[0].read(Reg::S(1)), Some(loop_phi.value));
+    assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
+    assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
+    assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+}
+
+#[test]
+fn bounded_jump_table_lowers_to_balanced_branch_tree_and_preserves_code_intervals() {
+    // 8-case .rodata displacement jump table with `s_nop` before case 0.
+    let mut words = vec![
+        0xBF09_8800, // 0: s_cmp_ge_u32 s0, 8
+        s_cbranch_scc1(11), // 1 -> default (word 13)
+        0x8F04_8200, // 2: s_lshl_b32 s4, s0, 2
+        0xBE86_1F00, // 3: s_getpc_b64 s[6:7] (pc4 = 16)
+        0x8006_FF06,
+        0,           // 4..5: s_add_u32 s6, s6, <table_rel>
+        0x8207_8007, // 6: s_addc_u32 s7, s7, 0
+        0xF400_0203,
+        0x0800_0000, // 7..8: s_load_dword s8, s[6:7], s4
+        0xBE8A_1F00, // 9: s_getpc_b64 s[10:11] (pc4 = 40)
+        0x800A_080A, // 10: s_add_u32 s10, s10, s8
+        0x820B_090B, // 11: s_addc_u32 s11, s11, s9 (placeholder: fix to 0!)
+        0xBE80_200A, // 12: s_setpc_b64 s[10:11]
+        0xBE85_03BF, // 13: default: s_mov_b32 s5, 63
+        S_ENDPGM,    // 14
+    ];
+    words[11] = 0x820B_800B; // s_addc_u32 s11, s11, 0
+    let pc4_base = 10 * 4;
+    let mut case_offsets = Vec::new();
+    for k in 0..8u32 {
+        if k == 0 {
+            words.push(0xBF80_0000); // s_nop 0 inside case 0!
+        }
+        case_offsets.push((words.len() * 4 - if k == 0 { 4 } else { 0 }) as i32 - pc4_base);
+        words.push(0xBE85_0380 | (128 + k)); // s_mov_b32 s5, k
+        words.push(S_ENDPGM);
+    }
+    let table_off = words.len() * 4;
+    words[5] = (table_off - 16) as u32;
+    for d in &case_offsets {
+        words.push(*d as u32);
+    }
+
+    let p = build_words(&words, false);
+    assert!(
+        p.blocks
+            .iter()
+            .all(|b| b.insts.iter().all(|i| i.name() != "s_setpc_b64")),
+        "s_setpc_b64 must be lowered out of IR"
+    );
+    // Switch root is block 1 (after guard block 0); verify max tree depth == 3 (`ceil(log2(8))`).
+    fn max_tree_depth(blocks: &[Block], b: usize) -> usize {
+        if blocks[b]
+            .insts
+            .last()
+            .is_some_and(|i| i.name() == "s_cbranch_scc1")
+            && blocks[b].insts.len() >= 2
+            && blocks[b].insts[blocks[b].insts.len() - 2].name() == "s_cmp_lt_u32"
+            && blocks[b].offset == 12 * 4
+            && let Exit::Branch { taken, not_taken } = blocks[b].exit
+        {
+            return 1 + max_tree_depth(blocks, taken).max(max_tree_depth(blocks, not_taken));
+        }
+        0
+    }
+    let switch_root = p
+        .blocks
+        .iter()
+        .position(|b| b.offset == 2 * 4)
+        .expect("switch root");
+    // Root block starts at offset 8, while synthetic children start at offset 48 (`12 * 4`).
+    let Exit::Branch { taken, not_taken } = p.blocks[switch_root].exit else {
+        panic!("expected branch at switch root");
+    };
+    let depth = 1 + max_tree_depth(&p.blocks, taken).max(max_tree_depth(&p.blocks, not_taken));
+    assert_eq!(depth, 3);
+    // `code_intervals` must cover all instructions (including `s_nop`) and exclude the .rodata table.
+    assert_eq!(p.code_intervals, vec![(0, table_off)]);
+    assert!(crate::cfg::plan(&p).is_ok());
+
+    // Uniform subtree collapse: [A, A, B, B] produces a single branch `s0 < 2`.
+    let mut collapsed = vec![
+        0x8704_8300, // 0: s_and_b32 s4, s0, 3
+        0x8F04_8204, // 1: s_lshl_b32 s4, s4, 2
+        0xBE86_1F00, // 2: s_getpc_b64 s[6:7] (pc4 = 12)
+        0x8006_FF06,
+        0,           // 3..4: s_add_u32 s6, s6, <table_rel>
+        0x8207_8007, // 5: s_addc_u32 s7, s7, 0
+        0xF400_0203,
+        0x0800_0000, // 6..7: s_load_dword s8, s[6:7], s4
+        0xBE8A_1F00, // 8: s_getpc_b64 s[10:11] (pc4 = 36)
+        0x800A_080A, // 9: s_add_u32 s10, s10, s8
+        0x820B_800B, // 10: s_addc_u32 s11, s11, 0
+        0xBE80_200A, // 11: s_setpc_b64 s[10:11]
+        0xBE85_0381, // 12 (byte 48): A: s_mov_b32 s5, 1
+        S_ENDPGM,    // 13
+        0xBE85_0382, // 14 (byte 56): B: s_mov_b32 s5, 2
+        S_ENDPGM,    // 15
+    ];
+    let ctable = collapsed.len() * 4;
+    collapsed[4] = (ctable - 12) as u32;
+    collapsed.extend([12u32, 12, 20, 20]); // relative to pc4 = 36 -> 48, 48, 56, 56
+    let cp = build_words(&collapsed, false);
+    assert_eq!(cp.blocks.len(), 3, "collapsed [A, A, B, B] needs only root + A + B");
+}
+
+#[test]
+fn split_preserves_rpo_on_tie_conflict_and_entry_block_zero() {
+    let dummy_inst = build_words(&[0xBE84_0380, S_ENDPGM], false).blocks[0].insts[0].clone();
+    let make_blocks = |specs: Vec<(usize, Exit)>| {
+        let mut blocks: Vec<Block> = specs
+            .into_iter()
+            .enumerate()
+            .map(|(offset, (n_insts, exit))| Block {
+                offset,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: vec![dummy_inst.clone(); n_insts],
+                exit,
+            })
+            .collect();
+        link(&mut blocks);
+        blocks
+    };
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+
+    // 1. Tie (1 block / 1 inst each): preserve RPO choice (clone entry 2).
+    let mut tie = make_blocks(vec![
+        (0, branch(1, 2)),
+        (1, Exit::Jump(2)),
+        (1, branch(1, 3)),
+        (0, Exit::End),
+    ]);
+    split_irreducible(&mut tie).unwrap();
+    assert_eq!(tie.len(), 5);
+    assert_eq!(tie[0].exit, branch(1, 4));
+    assert_eq!(tie[4].offset, 2);
+
+    // 2. Conflict (fewer blocks vs fewer instructions): preserve RPO choice (clone [2, 3]).
+    let mut conflict = make_blocks(vec![
+        (0, branch(1, 2)),
+        (3, Exit::Jump(2)),
+        (1, Exit::Jump(3)),
+        (1, branch(1, 4)),
+        (0, Exit::End),
+    ]);
+    split_irreducible(&mut conflict).unwrap();
+    assert_eq!(conflict.len(), 7);
+    assert_eq!(conflict[0].exit, branch(1, 5));
+    assert_eq!(conflict[5].offset, 2);
+    assert_eq!(conflict[6].offset, 3);
+
+    // 3. Equal block count, strictly fewer instructions: clone cheaper entry 1.
+    let mut fewer_insts = make_blocks(vec![
+        (0, branch(1, 2)),
+        (1, Exit::Jump(2)),
+        (2, branch(1, 3)),
+        (0, Exit::End),
+    ]);
+    split_irreducible(&mut fewer_insts).unwrap();
+    assert_eq!(fewer_insts.len(), 5);
+    assert_eq!(fewer_insts[0].exit, branch(4, 2));
+    assert_eq!(fewer_insts[4].offset, 1);
+
+    // 4. `entries[0] == 0` guard: entry block 0 is never cloned even when strictly cheaper.
+    //    Blocks 4..=7 add a reachable irreducible loop so `irreducible_edge` triggers
+    //    `multi_entry_loop`, which finds `{0, 1, 2}` first (entered from unreachable block 3).
+    let mut entry_zero = make_blocks(vec![
+        (0, Exit::Jump(1)),
+        (1, Exit::Jump(2)),
+        (1, branch(0, 4)),
+        (0, branch(0, 1)),
+        (0, branch(5, 6)),
+        (1, Exit::Jump(6)),
+        (1, branch(5, 7)),
+        (0, Exit::End),
+    ]);
+    split_irreducible(&mut entry_zero).unwrap();
+    assert_eq!(entry_zero[3].exit, branch(0, 8));
+    assert_eq!(entry_zero[8].offset, 1);
+    assert_eq!(entry_zero[9].offset, 2);
+    assert!(entry_zero[8..].iter().all(|b| b.offset != 0));
+}
+
+#[test]
+fn jump_table_refuses_live_scc_non_dominated_and_invalid_targets() {
+    let check_unsupported = |words: &[u32], expected: &'static str| {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let err = match build(&code, false, 256) {
+            Ok(program) => crate::cfg::plan(&program).unwrap_err(),
+            Err(e) => e,
+        };
+        match err {
+            ShaderError::Unsupported { what, .. } => assert_eq!(what, expected),
+            other => panic!("expected Unsupported({expected:?}), got {other:?}"),
+        }
+    };
+    let check_isa = |words: &[u32], reason_expected: &'static str| {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        match build(&code, false, 256) {
+            Err(ShaderError::Isa { reason, .. }) => assert_eq!(reason, reason_expected),
+            other => panic!("expected Isa({reason_expected:?}), got {other:?}"),
+        }
+    };
+
+    // 1. Live SCC across jump table -> "indirect branch".
+    let live_scc = [
+        0x8704_8100, // 0: s_and_b32 s4, s0, 1
+        0x8F04_8304, // 1: s_lshl_b32 s4, s4, 3 (stride 8)
+        0xBE86_1F00, // 2: s_getpc_b64 s[6:7] (pc4 = 12)
+        0x8006_9406, // 3: s_add_u32 s6, s6, 20 -> 32 (word 8)
+        0x8207_8007, // 4: s_addc_u32 s7, s7, 0
+        0x8006_0406, // 5: s_add_u32 s6, s6, s4
+        0x8207_8007, // 6: s_addc_u32 s7, s7, 0
+        0xBE80_2006, // 7: s_setpc_b64 s[6:7]
+        s_cbranch_scc1(1), // 8: case 0 reads SCC across the jump table!
+        S_ENDPGM,    // 9
+        S_ENDPGM,    // 10: case 1
+        S_ENDPGM,    // 11
+    ];
+    check_unsupported(&live_scc, "indirect branch");
+
+    // 2. Non-dominated guard (an unguarded branch jumps into jt, bypassing guard) -> "indirect branch".
+    let non_dom = [
+        0xBF06_8001, // 0: s_cmp_eq_u32 s1, 0
+        s_cbranch_scc1(2), // 1 -> jt (word 4)
+        0xBF09_8200, // 2: s_cmp_ge_u32 s0, 2
+        s_cbranch_scc1(8), // 3 -> default (word 12)
+        0x8F04_8300, // 4: jt: s_lshl_b32 s4, s0, 3
+        0xBE86_1F00, // 5: s_getpc_b64 s[6:7] (pc4 = 24)
+        0x8006_9C06, // 6: s_add_u32 s6, s6, 28 -> 52 (word 13)
+        0x8207_8007, // 7: s_addc_u32 s7, s7, 0
+        0x8006_0406, // 8: s_add_u32 s6, s6, s4
+        0x8207_8007, // 9: s_addc_u32 s7, s7, 0
+        0xBE80_2006, // 10: s_setpc_b64 s[6:7]
+        S_ENDPGM,    // 11
+        S_ENDPGM,    // 12: default
+        S_ENDPGM,    // 13: case 0
+        S_ENDPGM,    // 14
+        S_ENDPGM,    // 15: case 1
+    ];
+    check_unsupported(&non_dom, "indirect branch");
+
+    // 3. OOB .rodata jump table target -> Isa("far jump target outside the code").
+    let oob_entry = [
+        0x8704_8100, // 0: s_and_b32 s4, s0, 1
+        0x8F04_8204, // 1: s_lshl_b32 s4, s4, 2
+        0xBE86_1F00, // 2: s_getpc_b64 s[6:7] (pc4 = 12)
+        0x8006_A006, // 3: s_add_u32 s6, s6, 32 -> byte 44 (word 11)
+        0x8207_8007, // 4: s_addc_u32 s7, s7, 0
+        0xF400_0203,
+        0x0800_0000, // 5..6: s_load_dword s8, s[6:7], s4
+        0xBE8A_1F00, // 7: s_getpc_b64 s[10:11] (pc4 = 32)
+        0x800A_080A, // 8: s_add_u32 s10, s10, s8
+        0x820B_800B, // 9: s_addc_u32 s11, s11, 0
+        0xBE80_200A, // 10: s_setpc_b64 s[10:11]
+        20,          // 11: table[0] -> 32 + 20 = 52 (word 13)
+        0x1000,      // 12: table[1] -> OOB!
+        S_ENDPGM,    // 13
+    ];
+    check_isa(&oob_entry, "far jump target outside the code");
+
+    // 4. Mid-instruction table entry (lands inside a 2-dword s_load_dword or unaligned) -> Isa.
+    let mid_inst_word = [
+        0x8704_8100, // 0: s_and_b32 s4, s0, 1
+        0x8F04_8204, // 1: s_lshl_b32 s4, s4, 2
+        0xBE86_1F00, // 2: s_getpc_b64 s[6:7] (pc4 = 12)
+        0x8006_A406, // 3: s_add_u32 s6, s6, 36 -> byte 48 (word 12)
+        0x8207_8007, // 4: s_addc_u32 s7, s7, 0
+        0xF400_0203,
+        0x0800_0000, // 5..6: 2-word instruction at bytes 20..28
+        0xBE8A_1F00, // 7: s_getpc_b64 s[10:11] (pc4 = 32)
+        0x9109_9F08, // 8: s_ashr_i32 s9, s8, 31
+        0x800A_080A, // 9: s_add_u32 s10, s10, s8
+        0x820B_090B, // 10: s_addc_u32 s11, s11, s9
+        0xBE80_200A, // 11: s_setpc_b64 s[10:11]
+        24,          // 12: table[0] -> 32 + 24 = 56 (word 14)
+        (-8i32) as u32, // 13: table[1] -> 32 - 8 = 24 (word 6, mid-instruction!)
+        S_ENDPGM,    // 14
+    ];
+    check_isa(&mid_inst_word, "a branch lands inside an instruction");
+
+    let mid_inst_unaligned = [
+        0x8704_8100, // 0: s_and_b32 s4, s0, 1
+        0x8F04_8204, // 1: s_lshl_b32 s4, s4, 2
+        0xBE86_1F00, // 2: s_getpc_b64 s[6:7] (pc4 = 12)
+        0x8006_A006, // 3: s_add_u32 s6, s6, 32 -> byte 44 (word 11)
+        0x8207_8007, // 4: s_addc_u32 s7, s7, 0
+        0xF400_0203,
+        0x0800_0000, // 5..6: s_load_dword
+        0xBE8A_1F00, // 7: s_getpc_b64 s[10:11] (pc4 = 32)
+        0x800A_080A, // 8: s_add_u32 s10, s10, s8
+        0x820B_800B, // 9: s_addc_u32 s11, s11, 0
+        0xBE80_200A, // 10: s_setpc_b64 s[10:11]
+        20,          // 11: table[0] -> 52
+        22,          // 12: table[1] -> 54 (unaligned!)
+        S_ENDPGM,    // 13
+    ];
+    check_isa(&mid_inst_unaligned, "a branch lands inside an instruction");
+}
