@@ -1,12 +1,12 @@
 //! RFC 0009 and RFC 0010: the frozen required surface and the
 //! default-`Unsupported` growth.
 //!
-//! `MockHost` implements every required method and none of the growth
-//! methods, so every call below reaches the trait's default body. The checks
-//! run twice, through `Box<dyn HostGpu>` and statically on `MockHost`, and each
-//! asserts the capability's stable `Unsupported` name. `tests/forwarding_host.rs`
-//! is the second implementor that compiles without them: its probe forwards
-//! the required methods only.
+//! `MockHost` implements every required method (plus `signal_fence`) and none
+//! of the other growth methods, so every call below reaches the trait's default
+//! body. The checks run twice, through `Box<dyn HostGpu>` and statically on
+//! `MockHost`, and each asserts the capability's stable `Unsupported` name.
+//! `tests/forwarding_host.rs` is the second implementor that compiles without
+//! them: its probe forwards the required methods only.
 //!
 //! `the_required_methods_are_frozen` reads the trait's source and pins the 63
 //! required names and the defaulted names, so adding a required method, or a
@@ -524,6 +524,9 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
     // Live memory budget & usage: default reports unavailable (`None`).
     assert_eq!(host.memory_budget_usage(), None);
 
+    // Host-side fence signalling (`signal_fence`): exempted from the
+    // `MockHost` default-`Unsupported` sweep because `MockHost` overrides it.
+
     // A refused call recorded nothing and left the lists recording: all three
     // close and submit, and the host's required surface works as before.
     host.end_command_list(graphics).unwrap();
@@ -682,8 +685,9 @@ const FROZEN_REQUIRED: [&str; 63] = [
 ];
 
 /// The default methods, in declaration order. A new one is appended here and
-/// called in `every_default_answers_its_capability` in the same change.
-const DEFAULTED: [&str; 44] = [
+/// called in `every_default_answers_its_capability` in the same change
+/// (unless `MockHost` overrides it).
+const DEFAULTED: [&str; 45] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -740,6 +744,8 @@ const DEFAULTED: [&str; 44] = [
     "clear_color_texture",
     // Live memory budget & usage, appended in declaration order.
     "memory_budget_usage",
+    // Host-side fence signalling, appended in declaration order.
+    "signal_fence",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether

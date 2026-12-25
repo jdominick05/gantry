@@ -2040,6 +2040,15 @@ impl HostGpu for MockHost {
         Ok(get(&mut self.lock().fences, fence)?.value)
     }
 
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        let mut state = self.lock();
+        let slot = get(&mut state.fences, fence)?;
+        slot.value = slot.value.max(value);
+        drop(state);
+        self.progress.notify_all();
+        Ok(())
+    }
+
     fn submit(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
         let mut state = self.lock();
         if desc.is_empty() {
@@ -3416,5 +3425,41 @@ mod tests {
         host.destroy_texture(depth_only_tex);
         host.destroy_texture(ds_copy_dst);
         host.destroy_texture(ds_tex);
+    }
+
+    #[test]
+    fn signal_fence_wakes_waiter_and_ignores_non_advancing_values() {
+        use std::sync::{Arc, mpsc};
+
+        let host = Arc::new(MockHost::new());
+        let fence = host.create_fence(2).unwrap();
+
+        // Non-advancing signals (`<= current`) are no-ops and leave the value intact.
+        assert_eq!(host.signal_fence(fence, 0), Ok(()));
+        assert_eq!(host.signal_fence(fence, 2), Ok(()));
+        assert_eq!(host.fence_value(fence), Ok(2));
+
+        // A thread blocked in `wait_fence` wakes when the CPU signals past the target.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let other = Arc::clone(&host);
+        let waiter = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            other.wait_fence(fence, 5, Some(5_000_000_000))
+        });
+        entered_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+
+        assert_eq!(host.signal_fence(fence, 5), Ok(()));
+        assert_eq!(waiter.join().unwrap(), Ok(()));
+        assert_eq!(host.fence_value(fence), Ok(5));
+
+        // Non-advancing after an advance is still a no-op.
+        assert_eq!(host.signal_fence(fence, 3), Ok(()));
+        assert_eq!(host.signal_fence(fence, 5), Ok(()));
+        assert_eq!(host.fence_value(fence), Ok(5));
+
+        // Stale or destroyed fence returns InvalidHandle.
+        host.destroy_fence(fence);
+        assert_eq!(host.signal_fence(fence, 6), Err(GpuError::InvalidHandle));
     }
 }
