@@ -1,0 +1,630 @@
+//! Lowering for `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`
+//! (RFC 0017).
+//!
+//! Under the default [`BvhMode::Refuse`], both opcodes refuse by their exact
+//! ISA name so existing callers and SPIR-V outputs stay unchanged. Under
+//! explicit opt-in [`BvhMode::StubMiss`] and [`BvhMode::Software`], the emitter
+//! runs the shared public RDNA 2 §8.2.10 static restriction checks, T#
+//! descriptor checks (including `TYPE = 8` when constant), and sequential/NSA
+//! address VGPR checks. [`BvhMode::StubMiss`] writes `0xFFFF_FFFF` into all
+//! four destination VGPRs (EXEC-masked). [`BvhMode::Software`] fails closed
+//! with `"bvh node spec"` when its [`BvhSpec`] is incomplete or unsupported,
+//! and otherwise emits a single out-of-line `DontInline` SPIR-V helper per
+//! module for `box16` / `box32` 4-child intersection, growth, sorting, and
+//! `Size`-guarded `PhysicalStorageBuffer64` loads (triangle nodes `0..=3` are
+//! reserved for BV3).
+
+mod helper;
+
+use super::*;
+
+/// Number of `NoContraction` float ops in the shared BVH helper (3 axes × 2
+/// bounds × (`OpFAdd` + `OpFMul`) = 12).
+pub(super) const BVH_NO_CONTRACTION_COUNT: usize = 12;
+
+/// Validated, concrete copy of a complete [`BvhSpec`] ready for codegen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedBvhSpec {
+    pub(super) granule_shift: u8,
+    pub(super) pointer_base_relative: bool,
+    pub(super) type_mask: u32,
+    pub(super) type_shift: u8,
+    pub(super) box16_node_type: u32,
+    pub(super) box32_node_type: u32,
+    pub(super) index_shift: u8,
+    pub(super) empty_child: u32,
+    pub(super) box16_size: u32,
+    pub(super) box16_granules: u32,
+    pub(super) box16_child_offsets: [u32; 4],
+    pub(super) box16_bounds_offsets: [u32; 4],
+    pub(super) box32_size: u32,
+    pub(super) box32_granules: u32,
+    pub(super) box32_child_offsets: [u32; 4],
+    pub(super) box32_bounds_offsets: [u32; 4],
+    pub(super) miss_pointer: u32,
+    pub(super) grow_allowance_steps: u32,
+    pub(super) invalid: [u32; 4],
+}
+
+impl ResolvedBvhSpec {
+    /// Validate and unpack `spec`, returning `None` when any RFC 0017 §5.1
+    /// cell is unset or outside the layout contracts supported by BV2.
+    pub(super) fn from_spec(spec: BvhSpec) -> Option<Self> {
+        let granule_bytes = spec.granule_bytes?;
+        let pointer_base_relative = spec.pointer_base_relative?;
+        let type_mask = spec.type_mask?;
+        let type_shift = spec.type_shift?;
+        let box16_node_type = spec.box16_node_type?;
+        let box32_node_type = spec.box_node_type?;
+        let _tri_node_type = spec.tri_node_type?;
+        let addr_shift = spec.addr_shift?;
+        let index_shift = spec.index_shift?;
+        let empty_child = spec.empty_child?;
+        let box16_size = spec.box16_size?;
+        let box16_child_offsets = spec.box16_child_offsets?;
+        let box16_bounds_offsets = spec.box16_bounds_offsets?;
+        let box32_size = spec.box_size?;
+        let box32_child_offsets = spec.box_child_offsets?;
+        let box32_bounds_offsets = spec.box_bounds_offsets?;
+        let box_bounds_bits = spec.box_bounds_bits?;
+        let _tri_size = spec.tri_size?;
+        let _tri_vertex_offsets = spec.tri_vertex_offsets?;
+        let _tri_id_offset = spec.tri_id_offset?;
+        let miss_pointer = spec.miss_pointer?;
+        let tie_rule = spec.tie_rule?;
+        let unsorted_order = spec.unsorted_order?;
+        let grow_allowance_steps = spec.grow_allowance_steps?;
+        let _tri_formula = spec.tri_formula?;
+        let invalid = spec.invalid?;
+
+        if !granule_bytes.is_power_of_two() || granule_bytes < 4 {
+            return None;
+        }
+        let granule_shift = granule_bytes.trailing_zeros() as u8;
+        if type_shift >= 32
+            || index_shift >= 64
+            || granule_shift < index_shift
+            || granule_shift - index_shift != addr_shift
+            || box16_node_type == box32_node_type
+            || box_bounds_bits != 32
+            || tie_rule != 0
+            || unsorted_order != 0
+        {
+            return None;
+        }
+        if box16_size == 0
+            || box16_size % granule_bytes != 0
+            || box32_size == 0
+            || box32_size % granule_bytes != 0
+        {
+            return None;
+        }
+        let offsets_ok = |offs: [u32; 4], width: u32, size: u32| {
+            offs.iter()
+                .all(|&o| o % 4 == 0 && o.checked_add(width).is_some_and(|end| end <= size))
+        };
+        if !offsets_ok(box16_child_offsets, 4, box16_size)
+            || !offsets_ok(box16_bounds_offsets, 12, box16_size)
+            || !offsets_ok(box32_child_offsets, 4, box32_size)
+            || !offsets_ok(box32_bounds_offsets, 24, box32_size)
+        {
+            return None;
+        }
+        Some(Self {
+            granule_shift,
+            pointer_base_relative,
+            type_mask,
+            type_shift,
+            box16_node_type,
+            box32_node_type,
+            index_shift,
+            empty_child,
+            box16_size,
+            box16_granules: box16_size / granule_bytes,
+            box16_child_offsets,
+            box16_bounds_offsets,
+            box32_size,
+            box32_granules: box32_size / granule_bytes,
+            box32_child_offsets,
+            box32_bounds_offsets,
+            miss_pointer,
+            grow_allowance_steps,
+            invalid,
+        })
+    }
+}
+
+/// Reserved SPIR-V IDs for the single per-module `DontInline` BVH helper.
+#[derive(Clone, Copy)]
+pub(super) struct BvhHelperIds {
+    pub(super) function: u32,
+    pub(super) function_type: u32,
+    pub(super) result_struct: u32,
+    pub(super) no_contraction: [u32; BVH_NO_CONTRACTION_COUNT],
+}
+
+/// Whether `program` contains any BVH node-test instruction.
+pub(super) fn program_uses_bvh(program: &Program) -> bool {
+    program.blocks.iter().any(|block| {
+        block.insts.iter().any(|inst| {
+            matches!(
+                inst.name(),
+                "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+            )
+        })
+    })
+}
+
+/// Push all `u32`, `f32`, and `u64` constants required by the software BVH
+/// helper and A16/box16 half widening. Called only when software BVH emission
+/// is active so non-BVH modules remain byte-identical.
+pub(super) fn collect_bvh_constants(
+    spec: ResolvedBvhSpec,
+    u32_bits: &mut Vec<u32>,
+    f32_bits: &mut Vec<u32>,
+    u64_bits: &mut Vec<u64>,
+) {
+    u32_bits.extend(MIX_U32S);
+    f32_bits.push(MIX_SUBNORMAL_SCALE);
+    u32_bits.extend([
+        0,
+        1,
+        2,
+        3,
+        4,
+        8,
+        23,
+        28,
+        31,
+        127,
+        128,
+        252,
+        253,
+        380,
+        381,
+        0xFF,
+        0x3FF,
+        0x3F80_0000,
+        0x7F80_0000,
+        0x7FC0_0000,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xFF80_0000,
+        0xFFFF_FFFF,
+        spec.type_mask,
+        u32::from(spec.type_shift),
+        spec.box16_node_type,
+        spec.box32_node_type,
+        spec.empty_child,
+        spec.miss_pointer,
+        spec.grow_allowance_steps,
+    ]);
+    u32_bits.extend(spec.invalid);
+    u32_bits.extend(spec.box16_child_offsets);
+    u32_bits.extend(spec.box16_bounds_offsets);
+    u32_bits.extend(spec.box32_child_offsets);
+    u32_bits.extend(spec.box32_bounds_offsets);
+
+    u64_bits.extend([
+        0,
+        1,
+        2,
+        3,
+        4,
+        8,
+        12,
+        16,
+        20,
+        32,
+        u64::from(spec.index_shift),
+        u64::from(spec.granule_shift),
+        u64::from(spec.box16_granules - 1),
+        u64::from(spec.box32_granules - 1),
+        u64::from(spec.box16_size),
+        u64::from(spec.box32_size),
+        1u64 << 48,
+    ]);
+}
+
+impl StageEmit<'_> {
+    pub(super) fn image_bvh_intersect(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+        wide: bool,
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let name = inst.name();
+        match self.bvh_mode {
+            BvhMode::Refuse => {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            }
+            BvhMode::StubMiss | BvhMode::Software(_) => {}
+        }
+        let Fields::Image {
+            data,
+            addr,
+            rsrc,
+            dmask,
+            dim,
+            unorm,
+            r128,
+            a16,
+            d16,
+            tfe,
+            lwe,
+            ..
+        } = &inst.fields
+        else {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        };
+
+        if *dmask != 0xF {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh dmask",
+            });
+        }
+        if *d16 {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh d16",
+            });
+        }
+        if !*r128 {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh r128",
+            });
+        }
+        if !*unorm {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh unorm",
+            });
+        }
+        if *dim != 0 {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh dim",
+            });
+        }
+        if *tfe || *lwe {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh tfe lwe",
+            });
+        }
+
+        let Operand::Scalar {
+            code: rsrc_base,
+            dwords: 4,
+        } = *rsrc
+        else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh descriptor",
+            });
+        };
+        if self.masked_bvh_refused(inst, rsrc_base) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh masked descriptor",
+            });
+        }
+
+        let mut const_words = [0u32; 4];
+        let mut all_const = true;
+        let mut tsharp_values = [Value(0); 4];
+        for i in 0..4u8 {
+            let code = rsrc_base.checked_add(i).ok_or(ShaderError::Unsupported {
+                offset,
+                what: "bvh descriptor",
+            })?;
+            let value = self.check_bvh_sgpr(defined, inst, code, offset)?;
+            tsharp_values[usize::from(i)] = value;
+            if let Some(&bits) = self.const_u32.get(&value) {
+                const_words[usize::from(i)] = bits;
+            } else {
+                all_const = false;
+            }
+        }
+        if all_const && (const_words[3] >> 28) != 8 {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh descriptor type",
+            });
+        }
+
+        let expected_addr_dwords = match (wide, *a16) {
+            (false, false) => 11,
+            (false, true) => 8,
+            (true, false) => 12,
+            (true, true) => 9,
+        };
+        let addr_regs = flatten_bvh_addr(addr, expected_addr_dwords, offset)?;
+        let mut addr_values = Vec::with_capacity(addr_regs.len());
+        for reg in addr_regs {
+            let value = inst.read(Reg::V(reg)).ok_or(ShaderError::Unsupported {
+                offset,
+                what: "image address",
+            })?;
+            if !defined.contains(&value) {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "image address is not defined",
+                });
+            }
+            if self.ty(value) == Ty::Bool {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "raw mask read",
+                });
+            }
+            let _ = self.slot(value, offset)?;
+            addr_values.push(value);
+        }
+
+        let Operand::Vector {
+            reg: vdst,
+            dwords: 4,
+        } = *data
+        else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh destination",
+            });
+        };
+        if inst.writes.len() != 4 {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh destination",
+            });
+        }
+
+        let mut dst_values = [None; 4];
+        for (i, slot) in dst_values.iter_mut().enumerate() {
+            let dst_reg = Reg::V(vdst.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                offset,
+                what: "bvh destination",
+            })?);
+            let Some(&(_, value)) = inst.writes.iter().find(|&&(reg, _)| reg == dst_reg) else {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "bvh destination",
+                });
+            };
+            *slot = Some(value);
+        }
+
+        if let BvhMode::Software(spec) = self.bvh_mode {
+            let Some(_resolved) = ResolvedBvhSpec::from_spec(spec) else {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "bvh node spec",
+                });
+            };
+            let Some(helper) = self.bvh_helper else {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "bvh node spec",
+                });
+            };
+            return self.call_bvh_helper(
+                writer,
+                defined,
+                inst,
+                helper,
+                wide,
+                *a16,
+                &addr_values,
+                tsharp_values,
+                dst_values.map(|v| v.expect("validated dst")),
+            );
+        }
+
+        let miss = self.constant(Ty::U32, u32::MAX, offset)?;
+        for value in dst_values.into_iter().flatten() {
+            let ty = self.ty(value);
+            let dst = self.slot(value, offset)?;
+            let typed_miss = self.coerce(writer, miss, Ty::U32, ty);
+            if !self.uses_exec {
+                self.put(writer, dst, typed_miss, ty, ty);
+            }
+            self.finish_vector(writer, defined, inst, value, typed_miss, ty)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_bvh_helper(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+        helper: BvhHelperIds,
+        wide: bool,
+        a16: bool,
+        addr_values: &[Value],
+        tsharp_values: [Value; 4],
+        dst_values: [Value; 4],
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let read_u32 = |writer: &mut Writer, v: Value| -> Result<u32, ShaderError> {
+            Ok(self.coerce(writer, self.slot(v, offset)?, self.ty(v), Ty::U32))
+        };
+
+        let mut a = Vec::with_capacity(addr_values.len());
+        for &v in addr_values {
+            a.push(read_u32(writer, v)?);
+        }
+        let mut t = [0u32; 4];
+        for i in 0..4 {
+            t[i] = read_u32(writer, tsharp_values[i])?;
+        }
+
+        let ptr64 = if wide {
+            let lo64 = writer.id();
+            writer.op(OP_U_CONVERT, &[self.u64_type, lo64, a[0]]);
+            let hi64 = writer.id();
+            writer.op(OP_U_CONVERT, &[self.u64_type, hi64, a[1]]);
+            let hi_shifted = writer.id();
+            writer.op(
+                OP_SHIFT_LEFT_LOGICAL,
+                &[self.u64_type, hi_shifted, hi64, self.u64_constants[&32]],
+            );
+            let full = writer.id();
+            writer.op(OP_BITWISE_OR, &[self.u64_type, full, lo64, hi_shifted]);
+            full
+        } else {
+            let p = writer.id();
+            writer.op(OP_U_CONVERT, &[self.u64_type, p, a[0]]);
+            p
+        };
+
+        let base = usize::from(wide);
+        let extent = a[base + 1];
+        let orig = [a[base + 2], a[base + 3], a[base + 4]];
+        let (dir, inv) = if a16 {
+            let half_u32 =
+                |writer: &mut Writer, word: u32, high: bool| -> Result<u32, ShaderError> {
+                    let f = self.half_to_f32(writer, word, high, offset)?;
+                    let bits = writer.id();
+                    writer.op(OP_BITCAST, &[self.u32_type, bits, f]);
+                    Ok(bits)
+                };
+            let w0 = a[base + 5];
+            let w1 = a[base + 6];
+            let w2 = a[base + 7];
+            (
+                [
+                    half_u32(writer, w0, false)?,
+                    half_u32(writer, w0, true)?,
+                    half_u32(writer, w1, false)?,
+                ],
+                [
+                    half_u32(writer, w1, true)?,
+                    half_u32(writer, w2, false)?,
+                    half_u32(writer, w2, true)?,
+                ],
+            )
+        } else {
+            (
+                [a[base + 5], a[base + 6], a[base + 7]],
+                [a[base + 8], a[base + 9], a[base + 10]],
+            )
+        };
+
+        let active = self
+            .memory_guard(writer, defined, inst)?
+            .unwrap_or(self.true_id);
+        let call_res = writer.id();
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[
+                helper.result_struct,
+                call_res,
+                helper.function,
+                ptr64,
+                extent,
+                orig[0],
+                orig[1],
+                orig[2],
+                dir[0],
+                dir[1],
+                dir[2],
+                inv[0],
+                inv[1],
+                inv[2],
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                active,
+            ],
+        );
+
+        for (i, value) in dst_values.into_iter().enumerate() {
+            let ty = self.ty(value);
+            let dst = self.slot(value, offset)?;
+            let word = writer.id();
+            writer.op(
+                OP_COMPOSITE_EXTRACT,
+                &[self.u32_type, word, call_res, i as u32],
+            );
+            let typed = self.coerce(writer, word, Ty::U32, ty);
+            if !self.uses_exec {
+                self.put(writer, dst, typed, ty, ty);
+            }
+            self.finish_vector(writer, defined, inst, value, typed, ty)?;
+        }
+        Ok(())
+    }
+
+    fn masked_bvh_refused(&self, inst: &Inst, rsrc_base: u8) -> bool {
+        if !self.uses_exec || !memory_guard_needed(self.program, inst) {
+            return false;
+        }
+        (0..4u8).any(|i| {
+            rsrc_base
+                .checked_add(i)
+                .and_then(|c| inst.read(Reg::S(c)))
+                .is_none_or(|value| self.lane_varying.contains(&value))
+        })
+    }
+
+    fn check_bvh_sgpr(
+        &self,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        code: u8,
+        offset: usize,
+    ) -> Result<Value, ShaderError> {
+        let value = inst.read(Reg::S(code)).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "bvh descriptor",
+        })?;
+        if !defined.contains(&value) || self.scratch_undef_sgprs.contains(&value) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh descriptor is not defined",
+            });
+        }
+        if self.ty(value) == Ty::Bool {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "raw mask read",
+            });
+        }
+        let _ = self.slot(value, offset)?;
+        Ok(value)
+    }
+}
+
+fn flatten_bvh_addr(
+    addr: &[Operand],
+    expected_dwords: u8,
+    offset: usize,
+) -> Result<Vec<u8>, ShaderError> {
+    let bad = || ShaderError::Unsupported {
+        offset,
+        what: "image address",
+    };
+    let mut regs = Vec::with_capacity(usize::from(expected_dwords));
+    for op in addr {
+        let Operand::Vector { reg, dwords } = *op else {
+            return Err(bad());
+        };
+        if dwords == 0 {
+            return Err(bad());
+        }
+        for i in 0..dwords {
+            regs.push(reg.checked_add(i).ok_or_else(bad)?);
+        }
+    }
+    if regs.len() != usize::from(expected_dwords) {
+        return Err(bad());
+    }
+    Ok(regs)
+}
