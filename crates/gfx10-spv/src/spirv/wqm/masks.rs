@@ -81,7 +81,11 @@ pub(super) fn mask_src_value(
     }
 }
 
-pub(super) fn mask_exec_in(inst: &Inst, wave64: bool, pair_hi: &HashMap<Value, Value>) -> Option<Value> {
+pub(super) fn mask_exec_in(
+    inst: &Inst,
+    wave64: bool,
+    pair_hi: &HashMap<Value, Value>,
+) -> Option<Value> {
     let lo = inst.read(Reg::S(crate::ir::EXEC))?;
     if wave64 {
         let hi = inst.read(Reg::S(crate::ir::EXEC + 1))?;

@@ -2,7 +2,6 @@
 //! [`WqmOrigin`] analysis for `Stage::Fragment` side-effect gating and
 //! lowering.
 
-
 mod analyze;
 mod masks;
 mod origins;
@@ -22,8 +21,7 @@ pub(super) use analyze::analyze_wqm;
 pub(super) use analyze::analyze_wqm_with;
 #[cfg(test)]
 pub(super) use sub_of::{
-    test_build_rev_sub_defs, test_compute_dag_sub_of_target, test_dag_sub_of_with,
-    test_dom_info,
+    test_build_rev_sub_defs, test_compute_dag_sub_of_target, test_dag_sub_of_with, test_dom_info,
 };
 
 pub(super) const MAX_WQM_CHAIN: usize = 8;

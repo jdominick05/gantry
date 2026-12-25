@@ -1,9 +1,9 @@
-//! Top-level WQM analysis entrypoints (nalyze_wqm, nalyze_wqm_with)
+//! Top-level WQM analysis entrypoints (`analyze_wqm`, `analyze_wqm_with`)
 //! and returning-atomic exactness checks.
 
 use super::masks::{
-    compute_const_all_ones, compute_const_zeros, compute_pair_hi, is_b32_sop,
-    is_modeled_mask_sop, low_mask_write_allowed, mask_exec_in, mask_src_value, write_pairs,
+    compute_const_all_ones, compute_const_zeros, compute_pair_hi, is_b32_sop, is_modeled_mask_sop,
+    low_mask_write_allowed, mask_exec_in, mask_src_value, write_pairs,
 };
 use super::origins::compute_wqm_origins;
 use super::quad_zero::{compute_exec_known_zero_sites, compute_quad_uniform};
