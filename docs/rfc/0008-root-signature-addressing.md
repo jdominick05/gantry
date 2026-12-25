@@ -417,11 +417,13 @@ list's offsets, and lowers each console user-data read through the map:
   half of an SMEM base pair whose high SGPR the program sets to a constant, like
   a table pointer) or two (`Lo` and `Hi`); any other count is `"root heap
   width"`. The only accepted use of the pointer is the base of
-  `s_load_dword{,x2,x4,x8,x16}` with an immediate and a register offset, and each
-  dword is read through a select, never a branch: with `o` the sum of the two
+  `s_load_dword{,x2,x4,x8,x16}` with an immediate and a register offset, guarded
+  by a wave-uniform outer branch on `base != 0 && size >= 4` and a branchless
+  per-dword safe-address select inside it (#191): with `o` the sum of the two
   offsets (low two bits cleared) and `size` the field's word 2, dword `i` is
-  read when the immediate is non-negative, `o < size` and `size - o >= 4 * i +
-  4`, and is 0 otherwise, so no access dereferences an address outside the heap.
+  read when the base is non-zero, the immediate is non-negative, `o < size`,
+  `size - o >= 4 * i + 4`, and `base + o + 4 * i >= base`, and is 0 otherwise,
+  so no access dereferences a zero base or unmapped address outside the heap.
   Arithmetic or a compare on the pointer is `"heap pointer arithmetic"`, any
   other read `"heap pointer read as data"`, and a pair whose high dword is not
   a program constant `"heap pointer high word"`. This is the one `s_load_*`

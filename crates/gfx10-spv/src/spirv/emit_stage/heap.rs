@@ -4,9 +4,11 @@
 //! address, word 2 its size in bytes. The program's SMEM base is the heap
 //! pointer SGPR (the value itself is never read); the access is
 //! `base + (immediate + soffset)` with every component's low two bits ignored.
-//! Every dword is checked against the size, and the load is made through a
-//! select, never a branch, so no module dereferences an address outside the
-//! heap, whatever index the program computes.
+//! A wave-uniform outer branch checks `heap != 0 && size >= 4` so a zeroed or
+//! empty heap field skips the physical load entirely. Inside the non-empty
+//! branch, each dword's bounds and address-wrap check stays branchless via a
+//! safe-address `OpSelect` back to the heap base (so software masked-load
+//! lowering never dereferences an unmapped out-of-range lane).
 use super::*;
 
 impl StageEmit<'_> {
@@ -61,8 +63,9 @@ impl StageEmit<'_> {
     /// `s_load_dword{,x2,x4,x8,x16}` whose base pair starts at a heap pointer
     /// (RFC 0013 section 7.2). With `o` the 64-bit sum of the aligned
     /// immediate and the aligned register offset, dword `i` is read when
-    /// `!neg && o < size && size - o >= 4 * i + 4` and is zero otherwise; a
-    /// negative immediate is out of range whatever the register adds back.
+    /// `!neg && o < size && size - o >= 4 * i + 4` with a non-zero base and no
+    /// address wrap, and is zero otherwise; a negative immediate is out of
+    /// range whatever the register adds back.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn smem_heap_load(
         &self,
@@ -149,6 +152,20 @@ impl StageEmit<'_> {
         );
         let size64 = writer.id();
         writer.op(OP_U_CONVERT, &[self.u64_type, size64, size]);
+        let zero64 = self.heap_u64_constant(0, at)?;
+        let four64 = self.heap_u64_constant(4, at)?;
+        let heap_nz = writer.id();
+        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, heap_nz, heap, zero64]);
+        let has_dword = writer.id();
+        writer.op(
+            OP_U_GREATER_THAN_EQUAL,
+            &[self.bool_type, has_dword, size64, four64],
+        );
+        let heap_valid = writer.id();
+        writer.op(
+            OP_LOGICAL_AND,
+            &[self.bool_type, heap_valid, heap_nz, has_dword],
+        );
 
         let aligned_immediate = self.heap_u64_constant(u64::from((immediate & !3) as u32), at)?;
         let offset = match register_offset {
@@ -191,6 +208,7 @@ impl StageEmit<'_> {
                     available,
                     in_range,
                     step,
+                    heap_valid,
                 ],
             );
             let dst = self.slot(value, at)?;

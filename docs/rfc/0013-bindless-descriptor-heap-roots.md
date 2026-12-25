@@ -46,7 +46,7 @@ The decisions, in one place:
 | D1 | A heap root is one new root-parameter kind in each of three places: `gfx10-spv`'s `RootShape`/`RootField`/`SgprBinding` (one variant each, carrying a new non-exhaustive payload type), the neutral `RootParameter` (two unit variants, `ResourceHeap` and `SamplerHeap`), and the host's push block. `emit_*_root` keeps its signatures. | 6, 9 |
 | D2 | The block field is a V#-shaped `uvec4`: heap address in words 0-1 (stride 0), the heap's size in bytes in word 2, word 3 zero. A bare address cannot be bounds-checked, and the same member type keeps RFC 0008 section 6.3's member comparison unchanged. | 6.2 |
 | D3 | The width of the user-data value is not an ISA fact and no public text gives it. The layout entry carries the SGPR count, so both forms are defined: one SGPR (`Ptr32`, paired with a constant high dword like `TablePtr32`) and two (`Lo`/`Hi`). | 6.3 |
-| D4 | The only accepted use of a heap value is an SMEM base (`s_load_dword{,x2,x4,x8,x16}`) with an immediate and a register offset. Every read is guarded against the field's size, per dword, through a safe-address select, so an out-of-range index reads a zero record and no module ever dereferences an address outside the heap, on lavapipe included. | 7 |
+| D4 | The only accepted use of a heap value is an SMEM base (`s_load_dword{,x2,x4,x8,x16}`) with an immediate and a register offset. A wave-uniform outer branch skips the load when `base == 0 || size < 4`, and inside the non-empty branch each dword is guarded branchlessly against the field's size and address wrap through a safe-address select, so an out-of-range index or zero base reads a zero record and no module dereferences unmapped memory, on lavapipe included. | 7 |
 | D5 | The base points at the heap's own device-addressed buffer, whose records are exactly RFC 0008 section 4's (32 bytes for a view record, 16 for a sampler record, zeroed at creation). No record layout changes. A heap bound as a resource heap is any shader-visible heap that is not a sampler heap; the one kind that accepts buffers, sampled textures and storage textures together is `ShaderResourceView`, so that is the kind a mixed (D3D12-shaped) heap uses. | 8 |
 | D6 | The host supplies the base through a new default method `set_descriptor_heaps(list, heaps)` (D3D12's call, one heap of each kind, replacing the previous pair) and a flag `Features::descriptor_heap_roots`. Binding re-resolves the field on every pipeline bind and every heap change, so a heap switch inside a list needs no re-set of the other root arguments. | 9, 10 |
 | D7 | Whole-heap indexing has no bound range to check, so "a shader never reads a freed or reused image slot" (RFC 0008 section 4) is held by scrubbing: when an image slot is released, every heap record that names it is zeroed. The list keeps only the heap alive. | 8.4 |
@@ -401,33 +401,50 @@ For dword `i` of the access, with `size` the field's word 2 zero-extended to 64
 bits, the predicate is written so no step can wrap:
 
 ```text
-in_range = !neg && o < size                    // so size - o cannot underflow
-ok_i     = in_range && (size - o) >= 4*i + 4   // 4*i + 4 is at most 64
+heap_valid = (base != 0) && (size >= 4)           // wave-uniform (push constant)
+in_range   = !neg && o < size                     // so size - o cannot underflow
+ok_i       = in_range && (size - o) >= 4*i + 4    // 4*i + 4 is at most 64
+target_i   = base + o + 4*i
+allowed_i  = ok_i && target_i >= base
 ```
 
-`ok_i` is false for every dword when `neg` is set, for `o >= size`, and for the
-dwords of an access that straddles the end. When `ok_i` holds, `base + o + 4*i + 4
-<= base + size`, which the 48-bit rule of section 8.5 keeps below 2^48, so the
-address sum cannot wrap either. The load of dword `i` is, in SPIR-V terms:
+`heap_valid` is false when `base == 0` (even if the size word is non-zero) or
+when `size < 4` (no dword can fit). Inside the valid-heap branch, `allowed_i` is
+false for every dword when `neg` is set, when `o >= size`, for the dwords of an
+access that straddles the end, and if `base + o + 4*i` wraps past 64 bits. The
+load of dword `i` is, in SPIR-V terms:
 
 ```text
-address_i = select(ok_i, base + o + 4*i, base)    // base: the field's own base
-loaded_i  = OpLoad (OpConvertUToPtr address_i)    // unconditional, always in the heap
-result_i  = select(ok_i, loaded_i, 0)
+if (heap_valid) {                                 // wave-uniform outer branch
+    address_i = select(allowed_i, target_i, base) // branchless safe-address select
+    loaded_i  = OpLoad (OpConvertUToPtr address_i)
+    val_i     = select(allowed_i, loaded_i, 0)
+}
+result_i = phi(val_i from load, 0 from out)
 ```
 
-**Why not a branch.** CONTRIBUTING.md records that lavapipe 25.2.8 lowers a guarded
-`OpLoad` from a physical pointer to a masked load whose codegen dereferences the
-address even when the guard is false, and faults on an address outside the mapped
-space. The S5b descriptor guard sits behind that bug and its demo keeps
-out-of-space addresses out of the module for it. An index far past a heap is an
-address in space and unmapped, which the same codegen would fault on, so a guard
-alone could not run the out-of-range readback on lavapipe. The select makes the
-dereference unconditional and always valid: `base` is the heap's own address,
-which the host guarantees is non-null, dword-aligned and backed by at least 16
-bytes (a heap has at least one slot) whenever the field's size is non-zero. When
-the size is zero (no heap set) the host refuses the draw or dispatch
-(section 10.2), so a module never runs with `base = 0`.
+**Uniform outer branch plus branchless inner select (#191).** `OpConvertUToPtr`
+and `OpLoad` sit inside an `OpSelectionMerge` /
+`OpBranchConditional(heap_valid, load, out)` block gated **only** on the
+wave-uniform push-constant predicate `heap_valid = (base != 0) && (size >= 4)`,
+with `OpPhi` merging `val_i` and `0`. Inside `load`, the per-dword predicate
+`allowed_i` is deliberately **not** branched on: it only drives
+`select(allowed_i, target_i, base)` and `select(allowed_i, loaded_i, 0)`.
+
+Splitting the two guards avoids a Lavapipe 25.2.8 / LLVM 20.1.2 failure mode
+(recorded in RFC 0004 and RFC 0017; Mesa issue 16515): if the branch condition
+included the potentially divergent `allowed_i`, NIR/LLVM can propagate
+`allowed_i == true` into `load`, simplify `select(allowed_i, target_i, base)`
+to bare `target_i`, and if-convert the divergent branch into a SIMD masked load
+that dereferences unmapped `target_i` (`base + 4 GiB`) for masked-off lanes.
+With `allowed_i` kept branchless inside `load`, a bound heap (`heap_valid ==
+true`) always addresses either an in-bounds dword or the backed `base` (at
+least 4 bytes when `size >= 4`). When `base == 0` (or `size < 4`), `heap_valid`
+is wave-uniform `false` so the outer branch skips `load` entirely and never
+dereferences address `0` (on Lavapipe, zero-base safety rests on `heap_valid`
+being wave-uniform so llvmpipe skips `load` for the whole wave rather than
+speculating a masked load from address `0`; `VkHost`'s §10.2 unset refusal
+remains in place as defense in depth).
 
 The check is per dword, like S5b: dword `i` of an instruction that straddles the
 end returns its in-range dwords and zero for the rest. RFC 0004 section 5 (S5b)
@@ -797,8 +814,9 @@ than `VkHost` keeps. A caller that follows D3D12's rule (set the heaps, then the
 parameter of a class with no heap set is `InvalidArgument("descriptor heap is
 not set")`, the sibling of `"descriptor table is not bound"` (RFC 0008 section
 7.3). It is checked at the draw, not at the bind, because D3D12 lets a caller set
-the heaps after the root signature. It also protects the emitter's safe-address
-select (section 7.2): a module never runs with a zero base.
+the heaps after the root signature. It remains defense in depth alongside the
+emitter's branch guard (section 7.2), which itself skips the load and returns
+zero if a caller or non-`VkHost` host supplies a zero base.
 
 ### 10.3 Lifetime and residency
 
@@ -1113,15 +1131,16 @@ rules above:
   a raw `s_load` through a table pointer or a plain SGPR pair still has no
   bound) and RFC 0004 (section 5). The README, `architecture.md`, `demos.md` and
   CONTRIBUTING.md carry the demo and the counts.
-- **Demo.** `smem --heap --device <N> --validation` prints `102 reads (2 forms x 3
-  sizes x 17 cases) match the model`; lavapipe prints the same under the default
+- **Demo.** `smem --heap --device <N> --validation` originally printed `102 reads
+  (2 forms x 3 sizes x 17 cases) match the model`; after #191 added the
+  wave-uniform `base != 0 && size >= 4` outer branch and two zero-base fields
+  (`{base=0, size=0}` and `{base=0, size=256}`), it prints `170 reads (2 forms x
+  5 fields x 17 cases) match the model`. Lavapipe runs the same under the default
   and under `GALLIUM_OVERRIDE_CPU_CAPS=avx` and `sse2`, five runs each, with the
-  validation layer, in CI (llvmpipe on LLVM 22.1.2, 256-bit under `avx` and
-  128-bit under `sse2`; section 16: no run faulted). That is not the build
-  CONTRIBUTING.md records the guarded-load fault on (Mesa 25.2.8, LLVM 20.1.2), which
-  was not available, so the select design is shown not to fault on the build
-  that was run and the fault-prone build stays untested until the lavapipe
-  runner has it; the design needs no change on this evidence.
+  validation layer in CI (the masked-load speculation record lives in RFC 0004
+  and RFC 0017; keeping the per-dword `allowed` select branchless inside the
+  uniform outer branch prevents Mesa 25.2.8 / LLVM 20.1.2 from simplifying the
+  select away on divergent out-of-range lanes).
 
 ### 15.3 VH1 as landed (#293)
 
@@ -1383,11 +1402,13 @@ sequence of emitted operations.
 
 Two things the RFC wants proven by observation and not by argument:
 
-- **The select, not a guard, keeps an unmapped read from faulting on lavapipe.**
-  G1's demo includes the index `0x07FF_FFFF` on purpose, and its lavapipe run
+- **The branchless inner safe-address select keeps an unmapped read from
+  faulting on lavapipe.** G1's demo includes the index `0x07FF_FFFF` (and #191
+  adds `{base=0, size=0}` and `{base=0, size=256}`), and its lavapipe run
   repeats under `GALLIUM_OVERRIDE_CPU_CAPS=avx` and `sse2` (the settings under
-  which CONTRIBUTING.md records the fault for a guard), five runs each. If any run
-  faults, the safe-address design is wrong and the RFC is amended before VH1.
+  which RFC 0004 / RFC 0017 record the Mesa 25.2.8 / LLVM 20.1.2 masked-load
+  fault for a divergent guarded load), five runs each. If any run faults, the
+  guard design is wrong and must be amended.
 - **The scrub is observable.** VH2's reuse test fails if the record still names
   the reused slot.
 

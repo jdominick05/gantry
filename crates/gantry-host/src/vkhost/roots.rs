@@ -1019,10 +1019,10 @@ impl Bound {
     }
 
     /// (RFC 0013 section 10.2) Whether the signature has a heap root whose
-    /// class has no heap set, so its field is zero and the emitter's
-    /// safe-address select would have no base. The draw or dispatch is
-    /// refused instead, not the bind: D3D12 lets a caller set the heaps after
-    /// the root signature.
+    /// class has no heap set, so its field is zero. Kept as defense in depth
+    /// alongside the emitter's uniform zero-base branch guard (section 7.2):
+    /// the draw or dispatch is refused rather than the bind, because D3D12
+    /// lets a caller set the heaps after the root signature.
     pub(crate) fn unset_heap(&self) -> bool {
         self.layout.fields.iter().any(
             |field| matches!(field, Field::Heap { class, .. } if self.heaps.of(*class).is_none()),

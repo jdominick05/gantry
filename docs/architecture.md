@@ -531,9 +531,12 @@ through that register onto the field's full 64-bit address. A heap root
 address and size in bytes; its binding is one SGPR (`Ptr32`, the low half of a
 base pair whose high SGPR the program sets to a constant) or two (`Lo`, `Hi`),
 and the only accepted use of the pointer is the base of an `s_load_dword*`.
-`emit_stage/heap.rs` reads each dword through a select against the field's size
-(never a branch), so an index past the heap, a negative immediate or a size of
-zero reads zeros and no module dereferences an address outside the heap. On the host side
+`emit_stage/heap.rs` gates the load behind a wave-uniform outer branch on
+`heap != 0 && size >= 4` (so a zeroed or empty heap field skips the load) and
+guards each dword inside that branch via a branchless safe-address select
+against the field's size and address wrap, so an index past the heap, a
+negative immediate, a zero base, or a size below four bytes reads zeros without
+dereferencing unmapped memory. On the host side
 `vkhost/shaders.rs` (`Module::check`) compares the module's `PushConstant`
 members, by byte offset and type, with the signature's layout and refuses a
 mismatch by name.

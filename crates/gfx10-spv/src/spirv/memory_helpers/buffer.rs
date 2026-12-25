@@ -412,7 +412,24 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
 
 /// Shared module-level helper for one bounds-guarded dword read from a
 /// descriptor heap root (RFC 0013 §7.2):
-/// `u32 heap_load_dword(u64 heap, u64 offset, u64 available, bool in_range, u64 step)`.
+/// `u32 heap_load_dword(u64 heap, u64 offset, u64 available, bool in_range, u64 step, bool heap_valid)`.
+///
+/// The outer `OpSelectionMerge` + `OpBranchConditional(heap_valid, load, out)`
+/// branches only on the wave-uniform push-constant predicate
+/// `heap_valid = (heap != 0) && (size >= 4)`, skipping the physical load
+/// completely for zeroed or empty heap fields so address 0 is never
+/// dereferenced.
+///
+/// Inside `load`, the per-dword bounds and wrap check
+/// (`allowed = in_range && available >= step + 4 && target >= heap`) is kept
+/// branchless via `address = OpSelect(allowed, target, heap)` feeding
+/// `OpConvertUToPtr` + `OpLoad` and `val = OpSelect(allowed, loaded, zero)`.
+/// Keeping `allowed` out of any branch condition prevents NIR/LLVM from
+/// simplifying `OpSelect(allowed, target, heap)` into bare `target` and
+/// lowering a divergent branch into a Lavapipe 25.2.8 / LLVM 20.1.2 masked
+/// vector load that faults on unmapped out-of-range lanes (`index = 0x07FF_FFFF`).
+/// Zero-base safety under Lavapipe relies on `heap_valid` being wave-uniform so
+/// the outer branch skips `load` for the whole wave when `heap == 0`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::spirv) fn smem_heap_load_dword_helper(
     writer: &mut Writer,
@@ -439,10 +456,19 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
     writer.op(OP_FUNCTION_PARAMETER, &[bool_type, in_range]);
     let step = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, step]);
+    let heap_valid = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, heap_valid]);
 
     let entry = writer.id();
     writer.op(OP_LABEL, &[entry]);
 
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[heap_valid, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
     let end = writer.id();
     writer.op(OP_IADD, &[u64_type, end, step, four64]);
     let fits = writer.id();
@@ -453,8 +479,12 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
     writer.op(OP_IADD, &[u64_type, displaced, offset, step]);
     let target = writer.id();
     writer.op(OP_IADD, &[u64_type, target, heap, displaced]);
+    let no_wrap = writer.id();
+    writer.op(OP_U_GREATER_THAN_EQUAL, &[bool_type, no_wrap, target, heap]);
+    let allowed = writer.id();
+    writer.op(OP_LOGICAL_AND, &[bool_type, allowed, ok, no_wrap]);
     let address = writer.id();
-    writer.op(OP_SELECT, &[u64_type, address, ok, target, heap]);
+    writer.op(OP_SELECT, &[u64_type, address, allowed, target, heap]);
     let pointer = writer.id();
     writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
     let loaded = writer.id();
@@ -462,9 +492,16 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
         OP_LOAD,
         &[u32_type, loaded, pointer, MEMORY_ACCESS_ALIGNED, 4],
     );
-    let result = writer.id();
-    writer.op(OP_SELECT, &[u32_type, result, ok, loaded, zero]);
+    let val = writer.id();
+    writer.op(OP_SELECT, &[u32_type, val, allowed, loaded, zero]);
+    writer.op(OP_BRANCH, &[merge]);
 
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[u32_type, result, val, load, zero, out]);
     writer.op(OP_RETURN_VALUE, &[result]);
     writer.op(OP_FUNCTION_END, &[]);
 }
