@@ -59,6 +59,22 @@ pub struct DeviceInfo {
     pub memory_budget: u64,
 }
 
+/// Live process-scoped device-local memory usage and budget snapshot.
+///
+/// Both fields are the process-scoped sums over all `DEVICE_LOCAL` memory heaps
+/// reported by the underlying GPU API (for example `VK_EXT_memory_budget`):
+/// `device_local_budget` is the operating-system budget for this process rather
+/// than total physical VRAM, and
+/// `device_local_budget.saturating_sub(device_local_usage)` is an advisory
+/// headroom signal rather than a promised free allocation size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MemoryBudgetUsage {
+    /// Estimated bytes of `DEVICE_LOCAL` memory currently used by this process.
+    pub device_local_usage: u64,
+    /// Estimated bytes of `DEVICE_LOCAL` memory budgeted to this process.
+    pub device_local_budget: u64,
+}
+
 /// Optional features and hard limits.
 ///
 /// The first fields are the ones the boot/menu path asks about. Adding a field

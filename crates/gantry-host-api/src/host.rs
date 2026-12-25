@@ -65,7 +65,7 @@ use crate::command::{
     TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use crate::descriptor::{Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange};
-use crate::device::{AdapterInfo, DeviceInfo, Features};
+use crate::device::{AdapterInfo, DeviceInfo, Features, MemoryBudgetUsage};
 use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
 use crate::handle::{
@@ -1139,5 +1139,22 @@ pub trait HostGpu: Send + Sync {
     ) -> GpuResult<()> {
         let _ = (list, texture, subresource, color);
         Err(crate::GpuError::Unsupported("transfer clears and resolve"))
+    }
+
+    // ── live memory budget & usage ───────────────────────────────────────────
+
+    /// Query live process-scoped device-local memory usage and budget
+    /// (`VK_EXT_memory_budget`), or `None` when the host cannot report live
+    /// memory budget information.
+    ///
+    /// Both fields of [`MemoryBudgetUsage`] are process-scoped sums over all
+    /// `DEVICE_LOCAL` heaps, so `device_local_budget` is not total physical
+    /// VRAM and `device_local_budget - device_local_usage` is not a promised
+    /// free allocation size. A host that supports the query on a device with
+    /// no `DEVICE_LOCAL` heap returns
+    /// `Some(MemoryBudgetUsage { device_local_usage: 0, device_local_budget: 0 })`;
+    /// `None` means the query is unavailable.
+    fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        None
     }
 }
