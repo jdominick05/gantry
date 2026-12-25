@@ -1,0 +1,537 @@
+//! Lock accessors, invalidation epochs, recording table guards, and the
+//! generational [`BufferTable`] for [`VkHost`].
+
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
+
+use ash::vk;
+use gantry_host_api::handle::{BufferId, CommandListId, CommandListTag};
+use gantry_host_api::resource::{BufferDesc, HostToken, MappedRange};
+use gantry_host_api::{GpuError, GpuResult};
+
+use super::commands::{Fences, List, Registry, Used};
+use super::heaps::{range_live, Heaps};
+use super::pipelines::{TextureSet, VkPipeline};
+use super::placed::VkBuffer;
+use super::present::VkSwapchain;
+use super::queries::Queries;
+use super::roots::Roots;
+use super::swapchain::Swapchains;
+use super::textures::TextureTable;
+use super::{SignaturePayload, Submission, VkHost, VkList, VkListEntry, VkTexture, VkView};
+use crate::resources::Buffer;
+
+/// Generational buffer ids and the mapping state behind them.
+///
+/// Generic over the payload so the whole lifecycle - stale ids, one window per
+/// buffer, the host token on every unmap, deferred release of a buffer
+/// destroyed while mapped - is unit-tested without a device. `VkHost` stores
+/// [`Buffer`]s; every method that returns a payload hands it back for the
+/// caller to release outside the lock.
+pub(crate) struct BufferTable<T> {
+    token: HostToken,
+    pub(super) slots: Vec<Slot<T>>,
+    pub(super) by_address: BTreeMap<u64, BufferId>,
+}
+
+pub(super) struct Slot<T> {
+    pub(super) generation: u32,
+    entry: Option<Entry<T>>,
+}
+
+pub(super) struct Entry<T> {
+    pub(super) desc: BufferDesc,
+    payload: T,
+    gpu_address: u64,
+    /// Host address of byte 0, kept only for a host-visible class.
+    host_base: Option<u64>,
+    /// The live window as `(offset, len)`.
+    mapped: Option<(u64, u64)>,
+    /// Set by a destroy while mapped; the unmap releases the payload, so the
+    /// window never points at freed memory.
+    destroy_on_unmap: bool,
+}
+
+impl<T> BufferTable<T> {
+    pub(crate) fn new(token: HostToken) -> Self {
+        Self {
+            token,
+            slots: Vec::new(),
+            by_address: BTreeMap::new(),
+        }
+    }
+
+    /// The token every range from [`BufferTable::map`] must carry.
+    pub(crate) fn token(&self) -> HostToken {
+        self.token
+    }
+
+    /// Store a buffer and mint its id. A free slot is reused with the next
+    /// generation; a slot whose generation reached `u32::MAX` is never reused,
+    /// so a stale id can never alias a later buffer.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn insert(
+        &mut self,
+        desc: BufferDesc,
+        host_base: Option<u64>,
+        payload: T,
+    ) -> BufferId {
+        self.insert_with_address(desc, host_base, 0, payload)
+    }
+
+    /// Store a buffer along with its GPU device address and mint its id.
+    pub(crate) fn insert_with_address(
+        &mut self,
+        desc: BufferDesc,
+        host_base: Option<u64>,
+        gpu_address: u64,
+        payload: T,
+    ) -> BufferId {
+        let entry = Entry {
+            desc,
+            payload,
+            gpu_address,
+            host_base: host_base.filter(|_| desc.memory.is_host_visible()),
+            mapped: None,
+            destroy_on_unmap: false,
+        };
+        let free = self
+            .slots
+            .iter()
+            .position(|slot| slot.entry.is_none() && slot.generation < u32::MAX);
+        let id = match free {
+            Some(index) => {
+                let slot = &mut self.slots[index];
+                slot.generation += 1;
+                slot.entry = Some(entry);
+                BufferId::new(index as u32, slot.generation)
+            }
+            None => {
+                self.slots.push(Slot {
+                    generation: 0,
+                    entry: Some(entry),
+                });
+                BufferId::new((self.slots.len() - 1) as u32, 0)
+            }
+        };
+        if gpu_address != 0 {
+            self.by_address.insert(gpu_address, id);
+        }
+        id
+    }
+
+    /// Resolve a GPU device address back to `(id, offset, desc)` when it lies
+    /// inside a live buffer.
+    pub(crate) fn resolve_address(&self, address: u64) -> Option<(BufferId, u64, BufferDesc)> {
+        if address == 0 {
+            return None;
+        }
+        let (&base, &id) = self.by_address.range(..=address).next_back()?;
+        let entry = self.entry(id).ok()?;
+        let offset = address - base;
+        (offset < entry.desc.size).then_some((id, offset, entry.desc))
+    }
+
+    pub(super) fn entry(&self, id: BufferId) -> GpuResult<&Entry<T>> {
+        let slot = self
+            .slots
+            .get(id.index() as usize)
+            .filter(|slot| slot.generation == id.generation())
+            .ok_or(GpuError::InvalidHandle)?;
+        slot.entry.as_ref().ok_or(GpuError::InvalidHandle)
+    }
+
+    fn entry_mut(&mut self, id: BufferId) -> GpuResult<&mut Entry<T>> {
+        let slot = self
+            .slots
+            .get_mut(id.index() as usize)
+            .filter(|slot| slot.generation == id.generation())
+            .ok_or(GpuError::InvalidHandle)?;
+        slot.entry.as_mut().ok_or(GpuError::InvalidHandle)
+    }
+
+    pub(crate) fn desc(&self, id: BufferId) -> GpuResult<BufferDesc> {
+        Ok(self.entry(id)?.desc)
+    }
+
+    pub(crate) fn payload(&self, id: BufferId) -> GpuResult<&T> {
+        Ok(&self.entry(id)?.payload)
+    }
+
+    /// Open the one window of a host-visible buffer and return the host
+    /// address of its first byte.
+    pub(crate) fn map(&mut self, id: BufferId, offset: u64, size: u64) -> GpuResult<u64> {
+        if size == 0 {
+            return Err(GpuError::InvalidArgument("zero-size mapping"));
+        }
+        let entry = self.entry_mut(id)?;
+        if !entry.desc.memory.is_host_visible() {
+            return Err(GpuError::Unsupported("device-local memory is not mappable"));
+        }
+        let end = offset.checked_add(size).ok_or(GpuError::OutOfRange)?;
+        if end > entry.desc.size {
+            return Err(GpuError::OutOfRange);
+        }
+        if entry.mapped.is_some() {
+            return Err(GpuError::InvalidArgument("buffer is already mapped"));
+        }
+        let base = entry
+            .host_base
+            .ok_or(GpuError::Unsupported("host-visible memory"))?;
+        let address = base.checked_add(offset).ok_or(GpuError::OutOfRange)?;
+        entry.mapped = Some((offset, size));
+        Ok(address)
+    }
+
+    /// Close the window `range` names. A range with another host's token, a
+    /// stale id or a different window is ignored. Returns the payload when a
+    /// destroy was waiting for this unmap.
+    pub(crate) fn unmap(&mut self, range: &MappedRange<'_>) -> Option<T> {
+        if range.host() != self.token {
+            return None;
+        }
+        let id = range.buffer();
+        let entry = self.entry_mut(id).ok()?;
+        if entry.mapped != Some((range.offset(), range.len())) {
+            return None;
+        }
+        entry.mapped = None;
+        if entry.destroy_on_unmap {
+            self.take(id)
+        } else {
+            None
+        }
+    }
+
+    /// Destroy `id`: return its payload to release now, or `None` when the id
+    /// is unknown, already destroyed, or mapped (the unmap releases it).
+    pub(crate) fn destroy(&mut self, id: BufferId) -> Option<T> {
+        let entry = self.entry_mut(id).ok()?;
+        if entry.mapped.is_some() {
+            entry.destroy_on_unmap = true;
+            return None;
+        }
+        self.take(id)
+    }
+
+    fn take(&mut self, id: BufferId) -> Option<T> {
+        let slot = self.slots.get_mut(id.index() as usize)?;
+        slot.entry.take().map(|entry| {
+            if entry.gpu_address != 0 {
+                self.by_address.remove(&entry.gpu_address);
+            }
+            entry.payload
+        })
+    }
+
+    /// Every payload still stored, mapped or not, for the host's teardown.
+    pub(crate) fn drain(&mut self) -> Vec<T> {
+        self.by_address.clear();
+        self.slots
+            .iter_mut()
+            .filter_map(|slot| slot.entry.take().map(|entry| entry.payload))
+            .collect()
+    }
+}
+
+pub(super) fn lock_list(entry: &Mutex<VkListEntry>) -> MutexGuard<'_, VkListEntry> {
+    entry.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+pub(super) fn lock_list_live(entry: &Mutex<VkListEntry>) -> GpuResult<MutexGuard<'_, VkListEntry>> {
+    let guard = lock_list(entry);
+    if guard.destroyed {
+        return Err(GpuError::InvalidHandle);
+    }
+    Ok(guard)
+}
+
+pub(super) fn write_set(set: &Mutex<TextureSet>) -> MutexGuard<'_, TextureSet> {
+    set.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Shared read locks on all resource registries, acquired in strict ascending
+/// order (Levels 4 -> 5 -> 6 -> 7 -> 8) so no resource can die between a
+/// list's liveness check and its recording, while allowing all worker threads
+/// to record into distinct command lists concurrently.
+pub(super) struct RecordTables<'a> {
+    roots: RwLockReadGuard<'a, Roots<SignaturePayload, VkPipeline>>,
+    heaps: RwLockReadGuard<'a, Heaps<Buffer>>,
+    queries: RwLockReadGuard<'a, Queries<vk::QueryPool>>,
+    buffers: RwLockReadGuard<'a, BufferTable<VkBuffer>>,
+    textures: RwLockReadGuard<'a, TextureTable<VkTexture, VkView>>,
+    pub(super) epochs: (u64, u64, u64),
+}
+
+impl RecordTables<'_> {
+    pub(super) fn live(&self, used: Used) -> bool {
+        let roots = &*self.roots;
+        match used {
+            Used::Buffer(buffer) => self.buffers.desc(buffer).is_ok(),
+            Used::Texture(texture) => self.textures.desc(texture).is_ok(),
+            Used::View(view) => self.textures.view_texture(view).is_ok(),
+            Used::Signature(signature) => roots.signatures.get(signature).is_ok(),
+            Used::Graphics(pipeline) => roots.graphics.get(pipeline).is_ok(),
+            Used::Compute(pipeline) => roots.compute.get(pipeline).is_ok(),
+            // (#177) The range's current records, not the ones it was bound
+            // with: the shader reads the heap when the list runs.
+            Used::Range(range) => range_live(&self.heaps, &range, |view| {
+                self.textures.view_texture(view).is_ok()
+            }),
+            Used::Heap(heap) => self.heaps.get(heap).is_ok(),
+            Used::QueryHeap(heap) => self.queries.is_live(heap),
+        }
+    }
+
+    /// The payload of a recording list whose recorded resources all live.
+    pub(super) fn recording(&self, list: &List<VkList>) -> GpuResult<VkList> {
+        list.recording_at(self.epochs, |used| self.live(used))
+    }
+}
+
+impl VkHost {
+    pub(super) fn submission(&self) -> MutexGuard<'_, Submission> {
+        self.submission
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn fences_read(&self) -> RwLockReadGuard<'_, Fences<vk::Semaphore>> {
+        self.fences
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn fences_write(&self) -> RwLockWriteGuard<'_, Fences<vk::Semaphore>> {
+        self.fences
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn swapchains_read(
+        &self,
+    ) -> RwLockReadGuard<'_, Swapchains<VkSwapchain, vk::Semaphore>> {
+        self.swapchains
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn swapchains_write(
+        &self,
+    ) -> RwLockWriteGuard<'_, Swapchains<VkSwapchain, vk::Semaphore>> {
+        self.swapchains
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// `vkQueueSubmit2` on the host's queue, which is externally
+    /// synchronised by `queue_lock`. The caller holds `submission` when the
+    /// submit carries a host-timeline value, so those reach the queue in order.
+    pub(super) fn queue_submit(&self, info: vk::SubmitInfo2<'_>) -> Result<(), vk::Result> {
+        let _queue = self
+            .queue_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        unsafe {
+            self.context
+                .device
+                .queue_submit2(self.context.queue, &[info], vk::Fence::null())
+        }
+    }
+
+    /// `vkDeviceWaitIdle`, which needs every queue externally synchronised,
+    /// under `queue_lock`.
+    pub(super) fn device_idle(&self) -> Result<(), vk::Result> {
+        let _queue = self
+            .queue_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        unsafe { self.context.device.device_wait_idle() }
+    }
+
+    pub(super) fn lists_read(
+        &self,
+    ) -> RwLockReadGuard<'_, Registry<CommandListTag, Arc<Mutex<VkListEntry>>>> {
+        self.lists
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn lists_write(
+        &self,
+    ) -> RwLockWriteGuard<'_, Registry<CommandListTag, Arc<Mutex<VkListEntry>>>> {
+        self.lists
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn list_entry(&self, list: CommandListId) -> GpuResult<Arc<Mutex<VkListEntry>>> {
+        self.lists_read().get(list).cloned()
+    }
+
+    pub(super) fn roots_read(&self) -> RwLockReadGuard<'_, Roots<SignaturePayload, VkPipeline>> {
+        self.roots
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn roots_write(&self) -> RwLockWriteGuard<'_, Roots<SignaturePayload, VkPipeline>> {
+        self.roots
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn heaps_read(&self) -> RwLockReadGuard<'_, Heaps<Buffer>> {
+        self.heaps
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn heaps_write(&self) -> RwLockWriteGuard<'_, Heaps<Buffer>> {
+        self.heaps
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn queries_read(&self) -> RwLockReadGuard<'_, Queries<vk::QueryPool>> {
+        self.queries
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn queries_write(&self) -> RwLockWriteGuard<'_, Queries<vk::QueryPool>> {
+        self.queries
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn buffers_read(&self) -> RwLockReadGuard<'_, BufferTable<VkBuffer>> {
+        self.buffers
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn buffers_write(&self) -> RwLockWriteGuard<'_, BufferTable<VkBuffer>> {
+        self.buffers
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn textures_read(&self) -> RwLockReadGuard<'_, TextureTable<VkTexture, VkView>> {
+        self.textures
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn textures_write(&self) -> RwLockWriteGuard<'_, TextureTable<VkTexture, VkView>> {
+        self.textures
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Bump `destroy_epoch` by 2 (always odd, never 0) while holding the write
+    /// lock that removed the object so any subsequent `read_tables()` observes it.
+    pub(super) fn bump_destroy_epoch(&self) {
+        self.destroy_epoch
+            .fetch_add(2, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Bump `buf_destroy_epoch` by 2 (always odd, never 0) while holding
+    /// `buffers.write()` when a buffer is destroyed.
+    pub(super) fn bump_buf_destroy_epoch(&self) {
+        self.buf_destroy_epoch
+            .fetch_add(2, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Bump `range_epoch` by 2 (always odd, never 0) while holding `heaps.write()`
+    /// when `copy_descriptors` mutates descriptor slots.
+    pub(super) fn bump_range_epoch(&self) {
+        self.range_epoch
+            .fetch_add(2, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Verify `list` is recording and live. Fast path takes ZERO table locks
+    /// when no relevant epoch changed since last check; if only `buf_destroy_epoch`
+    /// moved, takes only `buffers_read()` and verifies only `Used::Buffer` entries.
+    #[inline]
+    pub(super) fn recording_live(&self, list: &List<VkList>) -> GpuResult<VkList> {
+        let epochs = (
+            self.destroy_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.buf_destroy_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.range_epoch.load(std::sync::atomic::Ordering::Acquire),
+        );
+        if let Some(vk_list) = list.is_recording_fast(epochs) {
+            return Ok(vk_list);
+        }
+        {
+            let buffers = self.buffers_read();
+            let buf_epochs = (
+                self.destroy_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                self.buf_destroy_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                self.range_epoch.load(std::sync::atomic::Ordering::Acquire),
+            );
+            if let Some(res) =
+                list.verify_buffers_only(buf_epochs, |buffer| buffers.desc(buffer).is_ok())
+            {
+                return res;
+            }
+        }
+        self.read_tables().recording(list)
+    }
+
+    /// Acquire shared read locks on all resource registries in strict ascending
+    /// order (Levels 4 -> 5 -> 6 -> 7 -> 8) and capture the invalidation epochs.
+    /// Zero contention between concurrent recording workers on distinct lists.
+    pub(super) fn read_tables(&self) -> RecordTables<'_> {
+        let roots = self.roots_read();
+        let heaps = self.heaps_read();
+        let queries = self.queries_read();
+        let buffers = self.buffers_read();
+        let textures = self.textures_read();
+        let epochs = (
+            self.destroy_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.buf_destroy_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.range_epoch.load(std::sync::atomic::Ordering::Acquire),
+        );
+        RecordTables {
+            roots,
+            heaps,
+            queries,
+            buffers,
+            textures,
+            epochs,
+        }
+    }
+
+    /// Lock-free query of the host-timeline value the GPU has finished.
+    /// Per Vulkan spec, `vkGetSemaphoreCounterValue` needs no external
+    /// synchronization on the semaphore.
+    pub(super) fn poll_timeline_completed(&self) -> u64 {
+        let observed = unsafe {
+            self.context
+                .device
+                .get_semaphore_counter_value(self.timeline_semaphore)
+        }
+        .unwrap_or(0);
+        let prev = self.last_completed.fetch_max(observed, Ordering::AcqRel);
+        prev.max(observed)
+    }
+
+    /// The host-timeline value the GPU has finished, or 0 when the device
+    /// cannot say; a 0 only keeps a retired object waiting longer.
+    pub(super) fn completed(&self, submission: &Submission) -> u64 {
+        let observed = submission
+            .timeline
+            .completed(&self.context.device)
+            .unwrap_or(0);
+        let prev = self.last_completed.fetch_max(observed, Ordering::AcqRel);
+        prev.max(observed)
+    }
+}
