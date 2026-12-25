@@ -521,6 +521,9 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
         );
     }
 
+    // Live memory budget & usage: default reports unavailable (`None`).
+    assert_eq!(host.memory_budget_usage(), None);
+
     // A refused call recorded nothing and left the lists recording: all three
     // close and submit, and the host's required surface works as before.
     host.end_command_list(graphics).unwrap();
@@ -680,7 +683,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change.
-const DEFAULTED: [&str; 43] = [
+const DEFAULTED: [&str; 44] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -735,6 +738,8 @@ const DEFAULTED: [&str; 43] = [
     "resolve_texture",
     "fill_buffer",
     "clear_color_texture",
+    // Live memory budget & usage, appended in declaration order.
+    "memory_budget_usage",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether
