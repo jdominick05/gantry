@@ -2,6 +2,7 @@
 //! mapping helpers for [`VkHost`](super::VkHost).
 
 use ash::vk;
+use gantry_host_api::descriptor::BufferView;
 use gantry_host_api::device::{A8Support, Features as HostFeatures, MemoryBudgetUsage};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{GpuError, GpuResult};
@@ -257,9 +258,10 @@ pub(super) fn check_buffer_desc(desc: &BufferDesc, max_bytes: u64) -> GpuResult<
 
 /// What the allocator returned must serve the description: a host-visible
 /// class needs a host mapping, and the buffer's GPU base address must be
-/// dword-aligned so untyped and dword-granularity V#s never drop low address
-/// bits (RFC 0004; sub-4-byte typed views at byte/halfword offsets sit inside
-/// a dword-aligned allocation).
+/// dword-aligned and stay within one canonical 48-bit range so untyped and
+/// dword-granularity V#s never drop low or high address bits (RFC 0004;
+/// sub-4-byte typed views at byte/halfword offsets sit inside a dword-aligned
+/// allocation).
 pub(super) fn check_placement(
     desc: &BufferDesc,
     address: u64,
@@ -270,6 +272,9 @@ pub(super) fn check_placement(
     }
     if address == 0 || address % 4 != 0 {
         return Err(GpuError::Unsupported("dword-aligned buffer address"));
+    }
+    if !BufferView::is_canonical_48bit_range(address, desc.size) {
+        return Err(GpuError::Unsupported("buffer address above 48 bits"));
     }
     Ok(())
 }
@@ -315,29 +320,47 @@ impl VkHost {
             if addr == 0 {
                 continue;
             }
-            if let Some((&base, &id)) = buffers.by_address.range(..=addr).next_back() {
-                if let Ok(entry) = buffers.entry(id) {
-                    let end = base.saturating_add(entry.desc.size);
-                    let relation = if addr < end {
-                        format!("INSIDE +{:#x}", addr - base)
-                    } else {
-                        format!("AFTER_END +{:#x}", addr - end)
-                    };
+            let nearest_prev_base = buffers
+                .by_address
+                .range(..=addr)
+                .next_back()
+                .map(|(&base, ids)| {
+                    for &id in ids {
+                        if let Ok(entry) = buffers.entry(id) {
+                            let end = base.saturating_add(entry.desc.size);
+                            let relation = if addr < end {
+                                format!("INSIDE +{:#x}", addr - base)
+                            } else {
+                                format!("AFTER_END +{:#x}", addr - end)
+                            };
+                            eprintln!(
+                                "[vk-fault]   addr[{i}] prev buf={id:?} base={base:#018x} size={:#x} ({relation}) mem={:?} usage={:?}",
+                                entry.desc.size, entry.desc.memory, entry.desc.usage
+                            );
+                        }
+                    }
+                    base
+                });
+            if let Some((id, offset, desc)) = buffers.resolve_address(addr) {
+                let base = addr - offset;
+                if nearest_prev_base != Some(base) {
                     eprintln!(
-                        "[vk-fault]   addr[{i}] prev buf={id:?} base={base:#018x} size={:#x} ({relation}) mem={:?} usage={:?}",
-                        entry.desc.size, entry.desc.memory, entry.desc.usage
+                        "[vk-fault]   addr[{i}] enclosing buf={id:?} base={base:#018x} size={:#x} (INSIDE +{offset:#x}) mem={:?} usage={:?}",
+                        desc.size, desc.memory, desc.usage
                     );
                 }
             }
-            if let Some((&base, &id)) = buffers.by_address.range(addr..).next() {
-                if let Ok(entry) = buffers.entry(id) {
-                    eprintln!(
-                        "[vk-fault]   addr[{i}] next buf={id:?} base={base:#018x} size={:#x} (BEFORE -{:#x}) mem={:?} usage={:?}",
-                        entry.desc.size,
-                        base.saturating_sub(addr),
-                        entry.desc.memory,
-                        entry.desc.usage
-                    );
+            if let Some((&base, ids)) = buffers.by_address.range(addr..).next() {
+                for &id in ids {
+                    if let Ok(entry) = buffers.entry(id) {
+                        eprintln!(
+                            "[vk-fault]   addr[{i}] next buf={id:?} base={base:#018x} size={:#x} (BEFORE -{:#x}) mem={:?} usage={:?}",
+                            entry.desc.size,
+                            base.saturating_sub(addr),
+                            entry.desc.memory,
+                            entry.desc.usage
+                        );
+                    }
                 }
             }
         }

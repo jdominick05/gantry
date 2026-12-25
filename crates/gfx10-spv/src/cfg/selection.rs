@@ -1228,7 +1228,24 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
                             let lp = &plan.loops[c];
                             loop_in_region(c)
                                 && (!lp.synthetic
-                                    || (lp.successors.len() == 1 && in_region[lp.after]))
+                                    || (lp.successors.len() == 1 && in_region[lp.after])
+                                    || (lp.synthetic
+                                        && lp.successors.len() > 1
+                                        && {
+                                            let mb = plan.merge_block(lp.merge);
+                                            mb.join.is_none()
+                                                && mb.to_unreachable
+                                                && !mb.to_return
+                                        }
+                                        && plan.enclosing[lp.header]
+                                            .iter()
+                                            .rev()
+                                            .find(|&&l| l != c)
+                                            .copied()
+                                            .is_some_and(|outer| {
+                                                !plan.loops[outer].body[header]
+                                                    && loop_in_region(outer)
+                                            })))
                         }
                         LadderStep::Return(_) => true,
                     })
