@@ -1157,4 +1157,19 @@ pub trait HostGpu: Send + Sync {
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
         None
     }
+
+    // ── host-side fence signalling ───────────────────────────────────────────
+
+    /// Advance `fence` to `value` from the CPU without submitting GPU work.
+    ///
+    /// If `fence` is already scheduled at or above `value`, this is a no-op
+    /// and returns `Ok(())`. Otherwise it signals the timeline fence to
+    /// `value`, waking any thread blocked in [`HostGpu::wait_fence`] and
+    /// allowing later submissions to wait on values up to `value`.
+    ///
+    /// Default answers [`GpuError::Unsupported`](crate::GpuError::Unsupported)`("signal_fence")`.
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        let _ = (fence, value);
+        Err(crate::GpuError::Unsupported("signal_fence"))
+    }
 }

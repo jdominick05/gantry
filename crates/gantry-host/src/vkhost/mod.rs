@@ -1368,6 +1368,10 @@ impl HostGpu for VkHost {
         self.wait_fence_now(fence, value, timeout_ns)
     }
 
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        self.signal_fence_now(fence, value)
+    }
+
     fn wait_idle(&self) -> GpuResult<()> {
         self.wait_idle_now()
     }
