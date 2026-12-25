@@ -1820,3 +1820,51 @@ fn fill_buffer_validation_follows_rfc_0025() {
         Err(GpuError::OutOfRange)
     );
 }
+
+#[test]
+fn fences_and_commands_support_arc_pinned_semaphores() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut commands: Commands<&'static str, Arc<DropCounter>> = Commands::new();
+    let mut fences: Fences<Arc<DropCounter>> = Fences::new();
+
+    let fence = fences.create_fence(Arc::new(DropCounter(Arc::clone(&drops))), 0);
+    // Simulate an in-flight `wait_fence` / `fence_value` cloning the `Arc`.
+    let pinned = fences.fence(fence).unwrap();
+    assert_eq!(Arc::strong_count(&pinned), 2);
+
+    // Destroy while `last_use <= completed`: registry + release drop their ref,
+    // but the pinned caller keeps the semaphore alive until its call finishes.
+    let removed = fences.destroy_fence(fence);
+    let released = commands.release_fence(removed, 0);
+    assert!(released.is_some());
+    drop(released);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&pinned), 1);
+
+    drop(pinned);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // Destroy while `last_use > completed`: retired queue + caller both pin it.
+    let fence2 = fences.create_fence(Arc::new(DropCounter(Arc::clone(&drops))), 0);
+    let submit = SubmitDesc::new(&[]).signalling(fence2, 1);
+    fences.submitted_fences(&submit, 5);
+    let pinned2 = fences.fence(fence2).unwrap();
+    let removed2 = fences.destroy_fence(fence2);
+    assert!(commands.release_fence(removed2, 4).is_none());
+    // GPU completes while caller is still waiting: retired ref drops, caller keeps it alive.
+    let due = commands.due(5);
+    assert_eq!(due.len(), 1);
+    drop(due);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(pinned2);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+}

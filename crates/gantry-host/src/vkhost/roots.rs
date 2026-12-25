@@ -786,6 +786,15 @@ impl<S: Copy> TextureSlots<S> {
         std::mem::take(&mut self.freed)
     }
 
+    /// Occupied `(image, storage_image)` slot counts, including slot 0.
+    #[cfg(test)]
+    pub(crate) fn used_slots(&self) -> (usize, usize) {
+        (
+            self.images.iter().filter(|&&used| used).count(),
+            self.storage_images.iter().filter(|&&used| used).count(),
+        )
+    }
+
     /// A free image slot, which `write` fills with the view's descriptor.
     /// Slots retired at or below `completed` are collected first, destroying
     /// any sampler whose last user that was, so a full array reuses a slot

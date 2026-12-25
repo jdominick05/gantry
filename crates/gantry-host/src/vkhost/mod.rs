@@ -214,7 +214,7 @@ use placed::VkBuffer;
 use present::{Presenter, VkSwapchain};
 use queries::Queries;
 use record_draw::IndirectDraw;
-use roots::{BoundPipeline, Roots};
+use roots::{BoundPipeline, Roots, SetSlot};
 use shaders::{GraphicsCaps, SubgroupCaps};
 use swapchain::Swapchains;
 pub(crate) use tables::BufferTable;
@@ -325,6 +325,42 @@ impl VkView {
             .chain(self.slot_view)
             .chain(self.r64_view)
     }
+
+    /// Every RFC 0005 fixed-set slot this view holds.
+    fn slots(&self) -> impl Iterator<Item = SetSlot> {
+        self.slot
+            .map(SetSlot::Image)
+            .into_iter()
+            .chain(self.storage_slot.map(SetSlot::StorageImage))
+            .chain(self.storage_slot_r64.map(SetSlot::StorageImage))
+    }
+}
+
+/// Device-owning wrapper around a timeline `vk::Semaphore`.
+///
+/// Held behind an `Arc` in the fence registry, the retired queue, and any
+/// in-flight `fence_value`/`wait_fence` caller so `vkDestroySemaphore` runs
+/// only after both the GPU retirement gate and all CPU callers have released
+/// the handle (`VUID-vkDestroySemaphore-semaphore-05149`).
+pub(super) struct OwnedSemaphore {
+    device: Arc<ash::Device>,
+    semaphore: vk::Semaphore,
+}
+
+impl OwnedSemaphore {
+    pub(super) fn new(device: Arc<ash::Device>, semaphore: vk::Semaphore) -> Self {
+        Self { device, semaphore }
+    }
+
+    pub(super) fn raw(&self) -> vk::Semaphore {
+        self.semaphore
+    }
+}
+
+impl Drop for OwnedSemaphore {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_semaphore(self.semaphore, None) };
+    }
 }
 
 /// One variant of a graphics pipeline (RFC 0011 section 6.5), as
@@ -410,9 +446,9 @@ pub struct VkHost {
     /// 1. `submission` (timeline, retired pools, staging and the pending
     ///    initial texture transitions). Above `fences`: `submit` plans and
     ///    commits its fences under it.
-    /// 1b. `fences` (the fence registry; `fence_value` and `wait_fence` copy
-    ///    the semaphore out of its read lock and release it before they query
-    ///    or wait, so they never touch `submission`)
+    /// 1b. `fences` (the fence registry; `fence_value` and `wait_fence` clone
+    ///    the `Arc<OwnedSemaphore>` out of its read lock and release the lock
+    ///    before they query or wait, so they never touch `submission`)
     /// 1c. `queue` (a leaf-like lock around every `vkQueue*` call and
     ///    `vkDeviceWaitIdle`, which Vulkan makes externally synchronised;
     ///    taken inside `submission` or on its own, never above them)
@@ -431,7 +467,7 @@ pub struct VkHost {
     last_completed: AtomicU64,
     submission: Mutex<Submission>,
     /// Fence registry, split from `submission` (#62).
-    fences: RwLock<Fences<vk::Semaphore>>,
+    fences: RwLock<Fences<Arc<OwnedSemaphore>>>,
     /// (#165) Swapchains, split from `submission` (#62): acquire and present
     /// hold its write lock, which gives each swapchain the external
     /// synchronisation Vulkan asks for, without holding `submission`.
@@ -507,7 +543,7 @@ struct VkList {
 /// submission, so timeline values reach the queue in order; the queue itself
 /// is `VkHost::queue_lock`'s.
 struct Submission {
-    commands: Commands<VkList, vk::Semaphore>,
+    commands: Commands<VkList, Arc<OwnedSemaphore>>,
     /// (#62) Textures whose move out of `UNDEFINED` has not been submitted
     /// yet. Each is in the texture table with a `u64::MAX` `ready`, and
     /// [`VkHost::flush_transitions`] submits all of them at once.
@@ -516,6 +552,9 @@ struct Submission {
     /// completes their last use; released like the host's other per-list
     /// objects.
     staging_retired: Vec<(u64, Buffer)>,
+    /// Views of destroyed textures or views whose Vulkan image views must
+    /// outlive every submission made before their destruction.
+    views_retired: Vec<(u64, VkView)>,
     /// One value per successful submission; a list's last value says whether
     /// its pool may be reset, and a retired pool or fence when it may be
     /// released.
@@ -818,6 +857,7 @@ impl VkHost {
                 commands: Commands::new(),
                 pending_transitions: Vec::new(),
                 staging_retired: Vec::new(),
+                views_retired: Vec::new(),
                 timeline,
             }),
             fences: RwLock::new(Fences::new()),

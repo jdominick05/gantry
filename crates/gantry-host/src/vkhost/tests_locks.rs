@@ -9,15 +9,23 @@
 //! `GANTRY_VKHOST_CONFORMANCE=1` (and `GANTRY_VKHOST_DEVICE=N`).
 
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::Duration;
 
-use gantry_host_api::command::SubmitDesc;
-use gantry_host_api::resource::{Format, TextureDesc, TextureUsage};
-use gantry_host_api::HostGpu;
+use ash::vk;
+use gantry_host_api::command::{CommandListKind, SubmitDesc};
+use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
+    TextureViewDesc,
+};
+use gantry_host_api::{GpuError, HostGpu};
 
-use super::VkHost;
+use super::heaps::buffer_record;
+use super::tables::write_set;
+use super::{A8Hook, VkHost, VkTexture};
 use crate::context::{validation_errors, Context};
+use crate::resources::MemoryKind;
 
 /// One test on the device at a time.
 static DEVICE_LOCK: Mutex<()> = Mutex::new(());
@@ -111,6 +119,491 @@ fn submission_and_textures_do_not_wait_for_the_swapchain_registry() {
 
     host.destroy_texture(texture);
     host.destroy_fence(fence);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn fence_wait_and_value_racing_destroy_is_sound() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    // Case 1: `last_use <= completed` while another thread is blocked inside
+    // `vkWaitSemaphores`. Without `Arc` pinning, `destroy_fence` would call
+    // `vkDestroySemaphore` immediately while the waiter is still in flight.
+    {
+        let fence = host.create_fence(0).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let other = Arc::clone(&host);
+        let waiter = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            other.wait_fence(fence, 1, Some(150_000_000))
+        });
+        entered_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        host.destroy_fence(fence);
+        assert_eq!(host.fence_value(fence), Err(GpuError::InvalidHandle));
+        assert_eq!(waiter.join().unwrap(), Err(GpuError::Timeout));
+    }
+
+    // Case 2: `last_use > completed` (retired against an in-flight submission)
+    // while another thread is blocked inside `wait_fence`.
+    {
+        let gate = host.create_fence(0).unwrap();
+        let target = host.create_fence(0).unwrap();
+        let gate_sem = host.fences_read().fence(gate).unwrap();
+        host.fences_write().schedule_for_test(gate, 1);
+        host.submit(
+            &SubmitDesc::new(&[])
+                .waiting_on(gate, 1)
+                .signalling(target, 1),
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let other = Arc::clone(&host);
+        let waiter = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            other.wait_fence(target, 1, Some(5_000_000_000))
+        });
+        entered_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        host.destroy_fence(target);
+
+        let signal_info = vk::SemaphoreSignalInfo::default()
+            .semaphore(gate_sem.raw())
+            .value(1);
+        unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+        drop(gate_sem);
+        assert_eq!(waiter.join().unwrap(), Ok(()));
+        host.wait_idle().unwrap();
+        host.destroy_fence(gate);
+    }
+
+    // Case 3: Tight concurrent race between `fence_value` / `wait_fence` and
+    // `destroy_fence` across multiple threads.
+    for _ in 0..100 {
+        let fence = host.create_fence(5).unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+
+        let h1 = Arc::clone(&host);
+        let b1 = Arc::clone(&barrier);
+        let t_val = std::thread::spawn(move || {
+            b1.wait();
+            for _ in 0..8 {
+                match h1.fence_value(fence) {
+                    Ok(5) | Err(GpuError::InvalidHandle) => {}
+                    other => panic!("unexpected fence_value result: {other:?}"),
+                }
+            }
+        });
+
+        let h2 = Arc::clone(&host);
+        let b2 = Arc::clone(&barrier);
+        let t_wait = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..8 {
+                match h2.wait_fence(fence, 5, Some(0)) {
+                    Ok(()) | Err(GpuError::InvalidHandle) => {}
+                    other => panic!("unexpected wait_fence result: {other:?}"),
+                }
+            }
+        });
+
+        barrier.wait();
+        host.destroy_fence(fence);
+        t_val.join().unwrap();
+        t_wait.join().unwrap();
+    }
+
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn destroying_texture_and_view_with_inflight_submission_is_validation_clean() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    let usage = TextureUsage {
+        sampled: true,
+        render_target: true,
+        ..TextureUsage::NONE
+    };
+    let desc = TextureDesc {
+        initial_state: ResourceState::RenderTarget,
+        ..TextureDesc::texture_2d(8, 8, Format::R8G8B8A8Unorm, usage)
+    };
+    let tex1 = host.create_texture(&desc).unwrap();
+    let view1 = host
+        .create_texture_view(&TextureViewDesc::level_zero(tex1, Format::R8G8B8A8Unorm))
+        .unwrap();
+    let tex2 = host.create_texture(&desc).unwrap();
+    let view2 = host
+        .create_texture_view(&TextureViewDesc::level_zero(tex2, Format::R8G8B8A8Unorm))
+        .unwrap();
+    if host.texture_set.is_some() {
+        let _ = host.image_slot(view1).unwrap();
+        let _ = host.image_slot(view2).unwrap();
+    }
+
+    let list = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(list).unwrap();
+    // Reference `view1` directly in a dynamic-rendering clear so destroying its
+    // `VkImageView` synchronously while this submission is incomplete triggers
+    // `VUID-vkDestroyImageView-imageView-01026`.
+    host.clear_render_target(list, view1, [0.25, 0.5, 0.75, 1.0])
+        .unwrap();
+    host.end_command_list(list).unwrap();
+
+    // Hold the submission in flight behind a host-signalled timeline semaphore.
+    let gate = host.create_fence(0).unwrap();
+    let done = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    host.fences_write().schedule_for_test(gate, 1);
+
+    host.submit(
+        &SubmitDesc::new(&[list])
+            .waiting_on(gate, 1)
+            .signalling(done, 1),
+    )
+    .unwrap();
+
+    // Destroy `view1` (keeping `tex1` alive for the in-flight clear) and
+    // `tex2` (destroying `view2` alongside its texture) while `list` is still
+    // in flight. Both `VkImageView` sets must be deferred, not destroyed now.
+    host.destroy_texture_view(view1);
+    host.destroy_texture(tex2);
+    assert_eq!(
+        host.submission().views_retired.len(),
+        2,
+        "both destroyed views must be queued in views_retired while submission is in flight"
+    );
+    assert_eq!(validation_errors() - before, 0);
+
+    // Unblock the submission and verify `wait_idle` drains every retired view.
+    let signal_info = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+    drop(gate_sem);
+    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
+    host.wait_idle().unwrap();
+    assert!(
+        host.submission().views_retired.is_empty(),
+        "retired views must drain once the submission completes"
+    );
+
+    host.destroy_texture(tex1);
+    host.destroy_command_list(list);
+    host.destroy_fence(done);
+    host.destroy_fence(gate);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn swapchain_release_images_destroys_auxiliary_views_and_returns_slots_to_baseline() {
+    if std::env::var("GANTRY_VKHOST_CONFORMANCE").as_deref() != Ok("1") {
+        println!("SKIPPED: GANTRY_VKHOST_CONFORMANCE is not 1; the lock tests did not run");
+        return;
+    }
+    let device = std::env::var("GANTRY_VKHOST_DEVICE")
+        .ok()
+        .map(|index| index.parse().expect("GANTRY_VKHOST_DEVICE is an index"))
+        .or(Some(0));
+    let _guard = DEVICE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let before = validation_errors();
+    let context = Context::new(true, device, None).expect("a headless Vulkan device");
+    let host = Arc::new(
+        VkHost::with_a8_hook(context, A8Hook::Fallback).expect("a VkHost with A8 fallback"),
+    );
+    let Some(set_mutex) = host.texture_set.as_ref() else {
+        drop(host);
+        assert_eq!(validation_errors() - before, 0);
+        return;
+    };
+
+    let baseline = write_set(set_mutex).used_slots();
+    let mut swap_ids = Vec::new();
+    let mut owned_images = Vec::new();
+
+    // 1. Swapchain image with a fallback `A8Unorm` view that creates an
+    //    auxiliary `slot_view` and occupies a binding-0 image slot.
+    let a8_backing = host
+        .allocator
+        .create_image(
+            vk::Extent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            },
+            vk::Format::R8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            MemoryKind::Device,
+        )
+        .unwrap();
+    let a8_desc = TextureDesc::texture_2d(
+        4,
+        4,
+        Format::A8Unorm,
+        TextureUsage {
+            sampled: true,
+            render_target: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let a8_tex = host.textures_write().insert_swapchain_image(
+        a8_desc,
+        VkTexture {
+            image: a8_backing.image,
+            allocation: None,
+            placed_heap: None,
+        },
+    );
+    swap_ids.push(a8_tex);
+    owned_images.push(a8_backing);
+
+    let a8_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(a8_tex, Format::A8Unorm))
+        .unwrap();
+    let srv_heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            4,
+        ))
+        .unwrap();
+    host.write_descriptors(srv_heap, 0, &[Descriptor::Texture(a8_view)])
+        .unwrap();
+    assert!(
+        host.textures_read()
+            .view(a8_view)
+            .unwrap()
+            .1
+            .slot_view
+            .is_some(),
+        "A8 fallback swapchain view must own an auxiliary slot_view"
+    );
+    let mut expected_images = baseline.0 + 1;
+    let mut expected_storage = baseline.1;
+
+    // 2. When the device supports 64-bit storage atomics, also verify an
+    //    `r64_view` + `storage_slot` + `storage_slot_r64` auxiliary pair.
+    let mut r64_cleanup: Option<(vk::Image, crate::resources::Allocation)> = None;
+    let mut uav_heap = None;
+    if host.r64_storage_atomic_supported() {
+        let r64_desc = TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R32G32Uint,
+            TextureUsage {
+                unordered_access: true,
+                ..TextureUsage::NONE
+            },
+        );
+        let spec = host
+            .prepare_image_spec(&r64_desc, vk::ImageCreateFlags::empty())
+            .unwrap();
+        let mut create_list = super::textures::image_format_list(spec.view_formats.as_ref());
+        let mut info = vk::ImageCreateInfo::default()
+            .flags(spec.flags)
+            .image_type(spec.ty)
+            .format(spec.format)
+            .extent(vk::Extent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(spec.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        if spec.view_formats.is_some() {
+            info = info.push_next(&mut create_list);
+        }
+        let img = unsafe { host.context.device.create_image(&info, None) }.unwrap();
+        let reqs = unsafe { host.context.device.get_image_memory_requirements(img) };
+        let alloc = host
+            .allocator
+            .allocate(
+                reqs,
+                MemoryKind::Device,
+                crate::resources::Placement::Optimal,
+            )
+            .unwrap();
+        unsafe {
+            host.context
+                .device
+                .bind_image_memory(img, alloc.memory, alloc.offset)
+        }
+        .unwrap();
+        let r64_tex = host.textures_write().insert_swapchain_image(
+            r64_desc,
+            VkTexture {
+                image: img,
+                allocation: None,
+                placed_heap: None,
+            },
+        );
+        swap_ids.push(r64_tex);
+        r64_cleanup = Some((img, alloc));
+
+        let r64_view = host
+            .create_texture_view(&TextureViewDesc::level_zero(r64_tex, Format::R32G32Uint))
+            .unwrap();
+        let heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::UnorderedAccessView,
+                4,
+            ))
+            .unwrap();
+        host.write_descriptors(heap, 0, &[Descriptor::StorageTexture(r64_view)])
+            .unwrap();
+        let payload = *host.textures_read().view(r64_view).unwrap().1;
+        assert!(payload.r64_view.is_some());
+        assert!(payload.storage_slot.is_some());
+        assert!(payload.storage_slot_r64.is_some());
+        uav_heap = Some(heap);
+        expected_storage += 2;
+    }
+
+    assert_eq!(
+        write_set(set_mutex).used_slots(),
+        (expected_images, expected_storage)
+    );
+    let _ = &mut expected_images;
+
+    // Simulate swapchain resize / destroy releasing the old images while idle.
+    host.wait_idle().unwrap();
+    host.release_images(&swap_ids);
+
+    assert_eq!(
+        write_set(set_mutex).used_slots(),
+        baseline,
+        "release_images must return image and storage slot counts to baseline"
+    );
+    assert_eq!(
+        write_set(set_mutex).record_slot(srv_heap, 0),
+        None,
+        "releasing swapchain image slots must scrub T# records naming them"
+    );
+    assert_eq!(host.texture_desc(a8_tex), Err(GpuError::InvalidHandle));
+
+    host.destroy_descriptor_heap(srv_heap);
+    if let Some(heap) = uav_heap {
+        host.destroy_descriptor_heap(heap);
+    }
+    for img in owned_images {
+        host.allocator.destroy_image(img);
+    }
+    if let Some((img, alloc)) = r64_cleanup {
+        unsafe { host.context.device.destroy_image(img, None) };
+        host.allocator.free(alloc);
+    }
+    drop(host);
+    // Validation catches any leaked `slot_view` / `r64_view` on device teardown.
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn pure_buffer_overwrite_of_t_sharp_racing_slot_release_preserves_v_sharp() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    if host.texture_set.is_none() {
+        drop(host);
+        assert_eq!(validation_errors() - before, 0);
+        return;
+    }
+
+    let heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            8,
+        ))
+        .unwrap();
+    let buf = host
+        .create_buffer(&BufferDesc::new(256, BufferUsage::STAGING).in_memory(MemoryClass::Device))
+        .unwrap();
+    let addr = host.buffer_address(buf).unwrap();
+    let view = BufferView::raw(addr, 64);
+    let v_desc = Descriptor::Buffer(view);
+    let expected_record = buffer_record(&view, DescriptorKind::ShaderResourceView).unwrap();
+    let expected_bytes: Vec<u8> = expected_record
+        .words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    assert!(
+        expected_bytes.iter().any(|&b| b != 0),
+        "expected V# bytes must be non-zero"
+    );
+
+    let tex_desc = TextureDesc {
+        initial_state: ResourceState::Undefined,
+        ..TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED)
+    };
+
+    for iter in 0..200 {
+        let tex = host.create_texture(&tex_desc).unwrap();
+        let tex_view = host
+            .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+            .unwrap();
+        let t_descs = [Descriptor::Texture(tex_view); 4];
+        host.write_descriptors(heap, 0, &t_descs).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let h_write = Arc::clone(&host);
+        let b_write = Arc::clone(&barrier);
+        let writer = std::thread::spawn(move || {
+            b_write.wait();
+            h_write
+                .write_descriptors(heap, 0, &[v_desc, v_desc, v_desc, v_desc])
+                .unwrap();
+        });
+
+        barrier.wait();
+        // `initial_state = Undefined` means `completed == last`, so
+        // `destroy_texture` immediately triggers `retire_slots` -> `Scrub::scrub`.
+        host.destroy_texture(tex);
+        writer.join().unwrap();
+
+        // Read back the actual mapped heap memory and verify every overwritten
+        // slot retains the V# bytes intact (never zeroed by a racing scrub).
+        let heaps = host.heaps_read();
+        let entry = heaps.get(heap).unwrap();
+        let mapped = entry
+            .memory
+            .as_ref()
+            .and_then(|b| b.mapped())
+            .expect("shader-visible heap has mapped memory");
+        for slot in 0..4usize {
+            let actual = unsafe { std::slice::from_raw_parts(mapped.add(slot * 32), 32) };
+            assert_eq!(
+                actual,
+                expected_bytes.as_slice(),
+                "iter {iter} slot {slot}: V# record was corrupted/zeroed by racing Scrub::scrub"
+            );
+        }
+        drop(heaps);
+        let set = write_set(host.texture_set.as_ref().unwrap());
+        for slot in 0..4u32 {
+            assert_eq!(set.record_slot(heap, slot), None);
+        }
+    }
+
+    host.destroy_buffer(buf);
+    host.destroy_descriptor_heap(heap);
     drop(host);
     assert_eq!(validation_errors() - before, 0);
 }
