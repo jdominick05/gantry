@@ -1294,10 +1294,11 @@ fn a_destroyed_heap_waits_for_the_last_submission_and_gives_its_slots_back() {
     );
     assert_eq!(heaps.due(4), Vec::<&str>::new());
     assert_eq!(heaps.due(5), vec!["first"]);
-    // A slot is reused with a new generation; the old id stays dead.
+    // A freed slot is reused with a new generation; the old ids stay dead.
     let third = heaps.insert(visible("third"));
-    assert_eq!(third.index(), first.index());
-    assert_ne!(third, first);
+    assert_eq!(third.index(), staging.index());
+    assert_ne!(third, staging);
+    assert!(heaps.get(staging).is_err());
     assert!(heaps.get(first).is_err());
     let fourth = heaps.insert(visible("fourth"));
     heaps.destroy(fourth, 8, 0);
