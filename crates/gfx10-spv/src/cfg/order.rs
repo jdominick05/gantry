@@ -186,7 +186,20 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
     }
     for merge in &plan.merges {
         successors[merge.node] = if !merge.dispatch_targets.is_empty() {
-            let mut list: Vec<usize> = merge.dispatch_targets.iter().map(|t| t.node(n)).collect();
+            // Visit `Target::Continue(_)` before forward arms so RPO places
+            // the enclosing loop's continue block after the dispatch arms.
+            let mut list: Vec<usize> = merge
+                .dispatch_targets
+                .iter()
+                .filter(|t| matches!(t, Target::Continue(_)))
+                .chain(
+                    merge
+                        .dispatch_targets
+                        .iter()
+                        .filter(|t| !matches!(t, Target::Continue(_))),
+                )
+                .map(|t| t.node(n))
+                .collect();
             if let Some(dm) = merge.dispatch_merge {
                 let node = dm.node(n);
                 let front = matches!(dm, Target::Merge(_)) && plan.merge_block(node).to_unreachable;
@@ -428,8 +441,18 @@ pub(crate) fn order_loop_nodes(
             if qualifying[node] {
                 let merge = plan.merge_block(node);
                 if !merge.dispatch_targets.is_empty() {
-                    let mut list: Vec<usize> =
-                        merge.dispatch_targets.iter().map(|t| t.node(n)).collect();
+                    let mut list: Vec<usize> = merge
+                        .dispatch_targets
+                        .iter()
+                        .filter(|t| matches!(t, Target::Continue(_)))
+                        .chain(
+                            merge
+                                .dispatch_targets
+                                .iter()
+                                .filter(|t| !matches!(t, Target::Continue(_))),
+                        )
+                        .map(|t| t.node(n))
+                        .collect();
                     if let Some(dm) = merge.dispatch_merge {
                         let dm_node = dm.node(n);
                         let front = matches!(dm, Target::Merge(_))

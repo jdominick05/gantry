@@ -44,20 +44,32 @@ pub(super) fn analyze_multi_exit_loops(
                 ));
             }
         }
+        let outer_loop = enclosing[lp.header]
+            .iter()
+            .rev()
+            .find(|&&l| l != merge.which)
+            .copied();
+        let outer_continue_header = outer_loop
+            .map(|outer_idx| loops[outer_idx].header)
+            .filter(|&hdr| merge.successors.contains(&hdr));
+        let is_continue_succ = |succ: usize| outer_continue_header == Some(succ);
         let mut join: Option<usize> = None;
         for &succ in &merge.successors {
+            if is_continue_succ(succ) {
+                continue;
+            }
             join = Some(match join {
                 None => succ,
                 Some(j) => lca(j, succ),
             });
         }
         if join == Some(n) {
-            // No block every successor reaches (some arm ends the program
-            // on its own): the join of the successors that continue, if
+            // No block every continuing successor reaches (some arm ends the
+            // program on its own): the join of the successors that continue, if
             // they have one, is still the dispatch's meeting point.
             join = None;
             for &succ in &merge.successors {
-                if blocks[succ].exit == Exit::End {
+                if is_continue_succ(succ) || blocks[succ].exit == Exit::End {
                     continue;
                 }
                 join = Some(match join {
@@ -74,11 +86,6 @@ pub(super) fn analyze_multi_exit_loops(
         // (i.e. `None`, `outer.header`, or outside `outer.body`), the dispatch
         // arms can exit `outer` directly and the dispatch selection merges at
         // an unreachable `dispatch_x` block (`OpUnreachable`).
-        let outer_loop = enclosing[lp.header]
-            .iter()
-            .rev()
-            .find(|&&l| l != merge.which)
-            .copied();
         let in_loop_all_exit = outer_loop.is_some_and(|outer_idx| {
             let outer = &loops[outer_idx];
             merge.successors.iter().all(|&succ| outer.body[succ])
@@ -108,7 +115,7 @@ pub(super) fn analyze_multi_exit_loops(
         // name these shapes `loop exit dispatch does not nest`.
         let region_of = |succ: usize| -> Vec<bool> {
             let mut region = vec![false; n];
-            if Some(succ) == join {
+            if Some(succ) == join || is_continue_succ(succ) {
                 return region;
             }
             for block in 0..n {
@@ -320,6 +327,11 @@ pub(super) fn analyze_multi_exit_loops(
                         {
                             return false;
                         }
+                        if Some(block) == outer_continue_header
+                            && phi_pred.is_some_and(|pred| lp.body[pred])
+                        {
+                            return false;
+                        }
                         if region_any[def]
                             && let Some(outer) = outer_for_unreach
                         {
@@ -452,6 +464,12 @@ pub(super) fn plan_multi_exit_dispatches(
         };
         let header_offset = blocks[plan.loops[which].header].offset;
         let lp_header = plan.loops[which].header;
+        let outer_continue = plan
+            .immediate_outer_loop(which)
+            .filter(|&outer_idx| successors.contains(&plan.loops[outer_idx].header));
+        let is_continue_succ = |succ: usize| {
+            outer_continue.is_some_and(|outer_idx| succ == plan.loops[outer_idx].header)
+        };
         let is_ladder_step = plan
             .ladders
             .iter()
@@ -464,7 +482,7 @@ pub(super) fn plan_multi_exit_dispatches(
             let j = join.expect("a direct join");
             let lp = &plan.loops[which];
             for &succ in &successors {
-                if Some(succ) == join {
+                if Some(succ) == join || is_continue_succ(succ) {
                     continue;
                 }
                 if blocks[succ]
@@ -475,8 +493,18 @@ pub(super) fn plan_multi_exit_dispatches(
                     return Err(unsupported(header_offset, "loop exit successor is shared"));
                 }
             }
-            plan.merges[index].dispatch_targets =
-                successors.iter().map(|&succ| Target::Block(succ)).collect();
+            plan.merges[index].dispatch_targets = successors
+                .iter()
+                .map(|&succ| {
+                    if let Some(outer_idx) = outer_continue
+                        && succ == plan.loops[outer_idx].header
+                    {
+                        Target::Continue(outer_idx)
+                    } else {
+                        Target::Block(succ)
+                    }
+                })
+                .collect();
             plan.merges[index].dispatch_merge = Some(Target::Block(j));
             declared.insert(j);
             continue;
@@ -558,7 +586,7 @@ pub(super) fn plan_multi_exit_dispatches(
         let mut arm_from_merges: Vec<usize> = Vec::new();
         if let Some(j) = join {
             for &succ in &successors {
-                if Some(succ) == join {
+                if Some(succ) == join || is_continue_succ(succ) {
                     continue;
                 }
                 for block in 0..n {
@@ -662,7 +690,7 @@ pub(super) fn plan_multi_exit_dispatches(
                 .map(|m| (m.node, plan.loops[m.which].header))
                 .collect();
             for &succ in &successors {
-                if Some(succ) == join {
+                if Some(succ) == join || is_continue_succ(succ) {
                     continue;
                 }
                 for &(x2_node, x2_header) in &existing_x2 {
@@ -681,7 +709,7 @@ pub(super) fn plan_multi_exit_dispatches(
         arm_from_merges.sort_unstable();
         arm_from_merges.dedup();
         for &succ in &successors {
-            if Some(succ) == join {
+            if Some(succ) == join || is_continue_succ(succ) {
                 continue;
             }
             if blocks[succ]
@@ -746,7 +774,11 @@ pub(super) fn plan_multi_exit_dispatches(
         plan.merges[index].dispatch_targets = successors
             .iter()
             .map(|&succ| {
-                if Some(succ) == join {
+                if let Some(outer_idx) = outer_continue
+                    && succ == plan.loops[outer_idx].header
+                {
+                    Target::Continue(outer_idx)
+                } else if Some(succ) == join {
                     Target::Merge(x_node)
                 } else {
                     Target::Block(succ)
@@ -849,9 +881,14 @@ impl Plan {
         {
             return false;
         }
-        lp.successors
-            .iter()
-            .any(|&succ| Some(succ) != join && self.block_dominates(succ, block))
+        let outer_continue_header = self
+            .immediate_outer_loop(which)
+            .map(|outer_idx| self.loops[outer_idx].header);
+        lp.successors.iter().any(|&succ| {
+            Some(succ) != join
+                && Some(succ) != outer_continue_header
+                && self.block_dominates(succ, block)
+        })
     }
 
     /// Blocks in private dispatch arms of a multi-exit synthetic loop `which`:
@@ -880,8 +917,14 @@ impl Plan {
         if let Some(j) = join {
             state[j] = 1;
         }
+        let outer_continue_header = self
+            .immediate_outer_loop(which)
+            .map(|outer_idx| self.loops[outer_idx].header);
         for &succ in &lp.successors {
-            if Some(succ) != join && !join.is_some_and(|j| self.block_dominates(j, succ)) {
+            if Some(succ) != join
+                && Some(succ) != outer_continue_header
+                && !join.is_some_and(|j| self.block_dominates(j, succ))
+            {
                 state[succ] = 2;
             }
         }

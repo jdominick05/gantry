@@ -249,8 +249,11 @@ pub(crate) struct Plan {
     /// Ordered nodes for each loop (`header .. continue .. merge`), used when
     /// a loop is emitted as a `LadderStep::Loop`.
     pub loop_nodes: Vec<Vec<Node>>,
-    /// The loop a back edge (source, target) belongs to.
+    /// The loop a direct back edge (source, target) belongs to.
     back: HashMap<(usize, usize), usize>,
+    /// The enclosing loop a 2-level cross-latch back edge (source, target)
+    /// belongs to, routed through the inner loop's synthetic merge (#164).
+    cross_back: HashMap<(usize, usize), usize>,
     /// The loops containing each block, innermost last.
     enclosing: Vec<Vec<usize>>,
     /// The synthetic merge an edge that leaves a loop is retargeted to.
@@ -364,9 +367,35 @@ impl Plan {
         }
     }
 
-    /// The loop whose back edge `(from, to)` targets `to`, if any.
+    /// The loop whose direct back edge `(from, to)` targets `to`, if any.
     pub(crate) fn back_loop(&self, from: usize, to: usize) -> Option<usize> {
         self.back.get(&(from, to)).copied()
+    }
+
+    /// The enclosing loop whose cross-latch back edge `(from, to)` exits a
+    /// nested loop to continue `to`, if any.
+    pub(crate) fn cross_back_loop(&self, from: usize, to: usize) -> Option<usize> {
+        self.cross_back.get(&(from, to)).copied()
+    }
+
+    /// Whether loop `which` has any latch nested inside an immediate child loop.
+    pub(crate) fn has_cross_latches(&self, which: usize) -> bool {
+        self.cross_back.values().any(|&l| l == which)
+    }
+
+    /// Whether loop `which`'s synthetic continue block needs `OpPhi`s (either
+    /// multiple latches or any cross latch routed through an inner loop merge).
+    pub(crate) fn needs_continue_phis(&self, which: usize) -> bool {
+        self.loops[which].latches.len() > 1 || self.has_cross_latches(which)
+    }
+
+    /// The immediate enclosing loop of `which`, if any.
+    pub(crate) fn immediate_outer_loop(&self, which: usize) -> Option<usize> {
+        self.enclosing[self.loops[which].header]
+            .iter()
+            .rev()
+            .find(|&&l| l != which)
+            .copied()
     }
 
     /// The label a phi in `to` names for the value coming from `from`.
@@ -580,6 +609,7 @@ pub(crate) fn plan(program: &Program) -> Result<Plan, ShaderError> {
         loops,
         enclosing,
         back,
+        cross_back,
         exit,
         exit_parent,
         mut merges,
@@ -611,6 +641,7 @@ pub(crate) fn plan(program: &Program) -> Result<Plan, ShaderError> {
         in_ladder: vec![None; n],
         loop_nodes: Vec::new(),
         back,
+        cross_back,
         enclosing,
         exit,
         exit_parent,

@@ -1046,7 +1046,8 @@ fn multi_latch_branches_demo_and_edge_casts_execute() {
         }
     }
 
-    // 7. Kept refusal: continuing an outer loop from inside a nested loop.
+    // 7. Two-level outer continue from nested loop now emits valid SPIR-V (#164),
+    //    while a 3-level nested continue stays refused fail-closed.
     let nested_continue_words = [
         s_mov_imm(4, 0),        //  0
         s_mov_imm(5, 0),        //  1
@@ -1062,7 +1063,32 @@ fn multi_latch_branches_demo_and_edge_casts_execute() {
         s_branch(-10),          // 11: inner_exit -> outer header (2)
         S_ENDPGM,               // 12: Exit
     ];
-    let prog_nested_refuse = build(&nested_continue_words, false);
+    let prog_nested_ok = build(&nested_continue_words, false);
+    let mod_nested_ok = emit_compute(&prog_nested_ok, &no_io(), 2, [1, 1, 1])
+        .expect("2-level nested continue emits");
+    dump_module("nested_continue_two_level_ok", &mod_nested_ok.words);
+
+    let three_level_continue_words = [
+        s_mov_imm(4, 0),        //  0
+        s_mov_imm(5, 0),        //  1
+        s_mov_imm(6, 0),        //  2
+        s_add_u32_imm(4, 4, 1), //  3: outer header
+        s_cmp_eq_imm(4, 3),     //  4
+        s_cbranch_scc1(11),     //  5: -> Exit (17)
+        s_add_u32_imm(5, 5, 1), //  6: mid header
+        s_cmp_eq_imm(5, 3),     //  7
+        s_cbranch_scc1(7),      //  8: -> mid_exit (16)
+        s_add_u32_imm(6, 6, 1), //  9: inner header
+        s_cmp_eq_imm(0, 0),     // 10
+        s_cbranch_scc1(3),      // 11: -> inner_exit (15)
+        s_cmp_eq_imm(6, 2),     // 12: inner_latch
+        s_cbranch_scc1(-11),    // 13: -> outer header (3)
+        s_branch(-6),           // 14: -> inner header (9)
+        s_branch(-10),          // 15: inner_exit -> mid header (6)
+        s_branch(-14),          // 16: mid_exit -> outer header (3)
+        S_ENDPGM,               // 17: Exit
+    ];
+    let prog_nested_refuse = build(&three_level_continue_words, false);
     assert_eq!(
         compute_refusal(&prog_nested_refuse, 2),
         "loop continue from nested loop"

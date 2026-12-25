@@ -713,8 +713,10 @@ fn multi_latch_loops_and_exits_plan_correctly() {
     assert!(pos_e(Node::Block(2)) < pos_e(Node::Continue(0)));
     assert!(pos_e(Node::Continue(0)) < pos_e(Node::Block(3)));
 
-    // Kept refusal: continuing an outer loop directly from inside a nested loop
-    // violates SPIR-V structured loop-construct nesting.
+    // Two-level nested continue (#164): block 3 sits in inner loop 2 and
+    // continues directly to outer header 1, while block 2 exits normally to 4
+    // (direct outer latch). Inner loop 2 gets a synthetic multi-exit merge
+    // routing 4 -> Block(4) and 1 -> Continue(0), with direct join at 4.
     let nested_continue = graph(&[
         Exit::Jump(1),
         Exit::Branch {
@@ -732,10 +734,118 @@ fn multi_latch_loops_and_exits_plan_correctly() {
         Exit::Jump(1),
         Exit::End,
     ]);
-    assert_eq!(refusal(&nested_continue), "loop continue from nested loop");
+    let nc_plan = plan(&nested_continue).expect("2-level nested continue plans");
+    assert_eq!(nc_plan.loops.len(), 2);
+    assert_eq!(nc_plan.loops[0].header, 1);
+    assert_eq!(nc_plan.loops[0].latches, [3, 4]);
+    assert!(nc_plan.needs_continue_phis(0));
+    assert_eq!(nc_plan.cross_back_loop(3, 1), Some(0));
+    assert_eq!(nc_plan.back_loop(4, 1), Some(0));
+    assert!(nc_plan.loops[1].synthetic);
+    assert_eq!(nc_plan.loops[1].successors, [4, 1]);
+    let inner_merge = nc_plan.loops[1].merge;
+    assert_eq!(nc_plan.target(3, 1), Target::Merge(inner_merge));
+    assert_eq!(nc_plan.exit_merge(3, 1), Some(inner_merge));
+    let mb = nc_plan.merge_block(inner_merge);
+    assert_eq!(mb.dispatch_targets, [Target::Block(4), Target::Continue(0)]);
+    assert_eq!(mb.dispatch_merge, Some(Target::Block(4)));
+    let pos_nc = |node: Node| nc_plan.nodes.iter().position(|&n| n == node).unwrap();
+    assert!(pos_nc(Node::Merge(inner_merge)) < pos_nc(Node::Block(4)));
+    assert!(pos_nc(Node::Block(4)) < pos_nc(Node::Continue(0)));
+    assert!(pos_nc(Node::Continue(0)) < pos_nc(Node::Block(5)));
 
-    // Body-size inversion variant: inner loop body is larger than outer body,
-    // yet block 4 is inside inner loop 2 and continues directly to outer header 1.
+    // Single-exit inner loop whose sole exit is the immediate enclosing loop's
+    // header: single synthetic merge routes `next = Target::Continue(0)` and
+    // outer's single cross latch still allocates continue phis.
+    let single_exit_nested_continue = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 1,
+        },
+        Exit::Jump(2),
+        Exit::End,
+    ]);
+    let se_plan = plan(&single_exit_nested_continue).expect("single-exit nested continue plans");
+    assert_eq!(se_plan.loops[0].latches, [2]);
+    assert!(se_plan.needs_continue_phis(0));
+    assert_eq!(se_plan.cross_back_loop(2, 1), Some(0));
+    assert!(se_plan.loops[1].synthetic);
+    assert_eq!(se_plan.loops[1].successors, [1]);
+    let se_merge = se_plan.merge_block(se_plan.loops[1].merge);
+    assert_eq!(se_merge.next, Target::Continue(0));
+    assert_eq!(
+        se_plan.nodes,
+        vec![
+            Node::Block(0),
+            Node::Block(1),
+            Node::Block(2),
+            Node::Block(3),
+            Node::Continue(1),
+            Node::Merge(se_plan.loops[1].merge),
+            Node::Continue(0),
+            Node::Block(4),
+        ]
+    );
+
+    // Entry-preheader (`outer.header == 0`) with single-exit inner continue.
+    let entry_nested_continue = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 2,
+            not_taken: 0,
+        },
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    let enc_plan = plan(&entry_nested_continue).expect("entry-preheader nested continue plans");
+    assert!(enc_plan.entry_preheader);
+    assert_eq!(enc_plan.loops[0].header, 0);
+    assert_eq!(enc_plan.loops[0].latches, [1]);
+    assert!(enc_plan.needs_continue_phis(0));
+    assert_eq!(
+        enc_plan.merge_block(enc_plan.loops[1].merge).next,
+        Target::Continue(0)
+    );
+
+    // Split outer header (`header_body[1].is_some()`) with nested continue.
+    let split_outer_nested_continue = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        },
+        Exit::Jump(4),
+        Exit::Jump(4),
+        Exit::Branch {
+            taken: 5,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 6,
+            not_taken: 1,
+        },
+        Exit::Jump(5),
+        Exit::End,
+    ]);
+    let sonc_plan =
+        plan(&split_outer_nested_continue).expect("split outer header nested continue plans");
+    assert!(sonc_plan.header_body[1].is_some());
+    assert!(sonc_plan.needs_continue_phis(0));
+    assert_eq!(
+        sonc_plan.merge_block(sonc_plan.loops[1].merge).next,
+        Target::Continue(0)
+    );
+
+    // Kept refusal: cross latch inside a ladder step stays fail-closed (#164).
+    // Here block 4 is inside inner loop 2's ladder and continues to outer header 1.
     let nested_continue_size_inv = graph(&[
         Exit::Jump(1),
         Exit::Branch {
@@ -756,6 +866,36 @@ fn multi_latch_loops_and_exits_plan_correctly() {
     ]);
     assert_eq!(
         refusal(&nested_continue_size_inv),
+        "loop continue from nested loop"
+    );
+
+    // Kept refusal: >2-level nested continue (inner loop 3 nested inside mid
+    // loop 2 nested inside outer loop 1, continuing directly to outer header 1)
+    // stays fail-closed (#164).
+    let three_level_continue = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 4,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Jump(2),
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    assert_eq!(
+        refusal(&three_level_continue),
         "loop continue from nested loop"
     );
 

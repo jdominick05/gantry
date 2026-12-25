@@ -195,9 +195,10 @@ impl StageEmit<'_> {
                 uses.iter().any(|&(phi_b, pred)| {
                     !in_step[phi_b]
                         && (!in_step[pred]
-                            || self.loops_by_header[phi_b]
-                                .map(|c| &self.plan.loops[c])
-                                .is_some_and(|lp| lp.latches.len() == 1 && lp.latches[0] == pred))
+                            || self.loops_by_header[phi_b].is_some_and(|c| {
+                                !self.plan.needs_continue_phis(c)
+                                    && self.plan.loops[c].latches[0] == pred
+                            }))
                 })
             })
         };
@@ -268,7 +269,7 @@ impl StageEmit<'_> {
             match self.effective_target(from, to) {
                 crate::cfg::Target::Block(tb) => Some(tb),
                 crate::cfg::Target::Merge(_) => Some(to),
-                crate::cfg::Target::Continue(w) if self.plan.loops[w].latches.len() > 1 => {
+                crate::cfg::Target::Continue(w) if self.plan.needs_continue_phis(w) => {
                     Some(self.plan.loops[w].header)
                 }
                 crate::cfg::Target::Continue(_) => None,
@@ -862,7 +863,7 @@ impl StageEmit<'_> {
                                 }
                             }
                         }
-                        crate::cfg::Target::Continue(w) if self.plan.loops[w].latches.len() > 1 => {
+                        crate::cfg::Target::Continue(w) if self.plan.needs_continue_phis(w) => {
                             let c_hdr = self.plan.loops[w].header;
                             let hdr_block = &self.program.blocks[c_hdr];
                             let mut internal: Vec<usize> = Vec::new();

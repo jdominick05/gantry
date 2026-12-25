@@ -847,8 +847,13 @@ pub(super) fn allocate_selection_merge(
                         .iter()
                         .find(|merge| merge.which == which)
                         .and_then(|merge| merge.join);
+                    let outer_continue_header = plan
+                        .immediate_outer_loop(which)
+                        .map(|outer_idx| plan.loops[outer_idx].header);
                     if lp.successors.iter().any(|&succ| {
-                        dominates(succ, from) && !join.is_some_and(|j| dominates(j, from))
+                        Some(succ) != outer_continue_header
+                            && dominates(succ, from)
+                            && !join.is_some_and(|j| dominates(j, from))
                     }) {
                         inner = true;
                         break;

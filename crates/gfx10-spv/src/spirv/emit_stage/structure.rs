@@ -43,7 +43,7 @@ impl StageEmit<'_> {
         which: usize,
     ) -> Result<(), ShaderError> {
         let lp = &self.plan.loops[which];
-        if lp.latches.len() == 1 {
+        if !self.plan.needs_continue_phis(which) {
             let latch = lp.latches[0];
             if self.plan.in_ladder[latch].is_some() {
                 self.edge_casts_for_target(writer, defined, latch, lp.header)?;
@@ -55,6 +55,7 @@ impl StageEmit<'_> {
         let header = &self.program.blocks[lp.header];
         let cont_phis = self.continue_phis.borrow();
         let cont_ladder_preds = self.continue_ladder_preds.borrow();
+        let merge_phis = self.merge_phis.borrow();
         for phi in &header.phis {
             let Some(&result_id) = cont_phis.get(&(which, phi.value)) else {
                 continue;
@@ -65,6 +66,18 @@ impl StageEmit<'_> {
             let ty = self.ty(phi.value);
             let mut edges: Vec<(u32, u32)> = Vec::new();
             for &latch in &lp.latches {
+                if self.plan.cross_back_loop(latch, lp.header) == Some(which) {
+                    let merge_node = self
+                        .plan
+                        .exit_merge(latch, lp.header)
+                        .ok_or(ShaderError::Malformed("loop merge phi"))?;
+                    let val_id = merge_phis
+                        .get(&(merge_node, phi.value))
+                        .copied()
+                        .ok_or(ShaderError::Malformed("loop merge phi"))?;
+                    edges.push((val_id, self.labels[merge_node]));
+                    continue;
+                }
                 if let Some(&(acc_id, h_last_label)) =
                     cont_ladder_preds.get(&(which, latch, phi.value))
                 {
@@ -359,14 +372,11 @@ impl StageEmit<'_> {
                                 }
                             } else {
                                 match crate::cfg::value_at_end(self.program, *from, phi.reg) {
-                                    Some(rv) if dead_phis.contains(&rv) => {
-                                        return Err(ShaderError::Unsupported {
-                                            offset: header_offset,
-                                            what: "loop exit dispatch does not nest",
-                                        });
-                                    }
                                     Some(rv)
-                                        if self.ty(rv) == want
+                                        if !dead_phis.contains(&rv)
+                                            && self.values.contains(&rv)
+                                            && !self.root_ptrs.contains_key(&rv)
+                                            && self.ty(rv) == want
                                             && self.slot(rv, succ_block.offset).is_ok() =>
                                     {
                                         self.slot(rv, succ_block.offset)?
@@ -1274,8 +1284,11 @@ impl StageEmit<'_> {
         let mut seen_ladder_labels = std::collections::HashSet::new();
         for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
             let arg_id = self.phi_arg_id(phi, arg, block.offset)?;
-            if let Some(which) = self.plan.back_loop(pred, index)
-                && self.plan.loops[which].latches.len() > 1
+            if let Some(which) = self
+                .plan
+                .back_loop(pred, index)
+                .or_else(|| self.plan.cross_back_loop(pred, index))
+                && self.plan.needs_continue_phis(which)
             {
                 let label = self.labels[self.plan.loops[which].continue_node];
                 if seen_ladder_labels.insert(label) {
@@ -1347,7 +1360,7 @@ impl StageEmit<'_> {
         for successor in successors {
             if self.plan.in_ladder[index].is_some()
                 && let crate::cfg::Target::Continue(which) = self.plan.target(index, successor)
-                && self.plan.loops[which].latches.len() == 1
+                && !self.plan.needs_continue_phis(which)
             {
                 continue;
             }
