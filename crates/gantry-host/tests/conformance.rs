@@ -3352,6 +3352,155 @@ fn placed_resources_and_aliased_heaps_on_vkhost() {
 }
 
 #[test]
+fn placed_depth_texture_and_aliased_buffers_on_vkhost() {
+    use gantry_host_api::command::{
+        Barrier, BufferTextureCopy, CommandListKind, Extent3, SubmitDesc, TextureSubresource,
+    };
+    use gantry_host_api::resource::{
+        BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange,
+        TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
+    };
+    use gantry_host_api::MemoryHeapDesc;
+
+    let Some(device) = device() else {
+        return;
+    };
+    let _device = lock();
+    let before = validation_errors();
+    let vk = vkhost(device);
+    assert!(vk.features().placed_resources);
+
+    let depth_desc = TextureDesc::texture_2d(
+        4,
+        4,
+        Format::D32Float,
+        TextureUsage {
+            depth_stencil: true,
+            copy_source: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let depth_req = vk.texture_memory_requirements(&depth_desc).unwrap();
+    assert!(depth_req.size > 0);
+    assert!(depth_req.alignment.is_power_of_two());
+
+    let heap = vk
+        .create_heap(
+            &MemoryHeapDesc::new(depth_req.size.max(64 * 1024), MemoryClass::Device)
+                .with_alignment(depth_req.alignment),
+        )
+        .unwrap();
+    let placed_depth = vk.create_placed_texture(heap, 0, &depth_desc).unwrap();
+    let depth_view = vk
+        .create_texture_view(&TextureViewDesc::level_zero(placed_depth, Format::D32Float))
+        .unwrap();
+
+    // Two placed buffers aliased at the same offset on a separate upload heap:
+    // destroying one must leave the surviving alias live.
+    let alias_heap = vk
+        .create_heap(&MemoryHeapDesc::new(64 * 1024, MemoryClass::Upload))
+        .unwrap();
+    let alias_a = vk
+        .create_placed_buffer(
+            alias_heap,
+            0,
+            &BufferDesc::new(256, BufferUsage::STAGING).in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
+    let alias_b = vk
+        .create_placed_buffer(
+            alias_heap,
+            0,
+            &BufferDesc::new(512, BufferUsage::STAGING).in_memory(MemoryClass::Upload),
+        )
+        .unwrap();
+    let addr_a = vk.buffer_address(alias_a).unwrap();
+    let addr_b = vk.buffer_address(alias_b).unwrap();
+    assert_eq!(addr_a, addr_b);
+    vk.destroy_buffer(alias_a);
+    assert_eq!(vk.buffer_address(alias_b).unwrap(), addr_b);
+
+    let readback = vk
+        .create_buffer(
+            &BufferDesc::new(1024, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+    let list = vk.create_command_list(CommandListKind::Graphics).unwrap();
+    vk.begin_command_list(list).unwrap();
+    vk.barriers(
+        list,
+        &[Barrier::texture(
+            placed_depth,
+            SubresourceRange::single(TextureAspect::Depth),
+            ResourceState::Common,
+            ResourceState::DepthStencilWrite,
+        )],
+    )
+    .unwrap();
+    vk.clear_depth_stencil(list, depth_view, 0.25, 0).unwrap();
+    vk.barriers(
+        list,
+        &[
+            Barrier::texture(
+                placed_depth,
+                SubresourceRange::single(TextureAspect::Depth),
+                ResourceState::DepthStencilWrite,
+                ResourceState::CopySource,
+            ),
+            Barrier::buffer(readback, ResourceState::Common, ResourceState::CopyDest),
+        ],
+    )
+    .unwrap();
+    vk.copy_texture_to_buffer(
+        list,
+        &BufferTextureCopy {
+            buffer: readback,
+            buffer_offset: 0,
+            row_pitch: 256,
+            slice_pitch: 0,
+            texture: TextureSubresource::whole(placed_depth, TextureAspect::Depth),
+            extent: Extent3::texture_2d(4, 4),
+        },
+    )
+    .unwrap();
+    vk.end_command_list(list).unwrap();
+
+    let fence = vk.create_fence(0).unwrap();
+    vk.submit(&SubmitDesc::new(&[list]).signalling(fence, 1))
+        .unwrap();
+    vk.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+
+    let mut bytes = vec![0u8; 4 * 256];
+    {
+        let mut map = vk.map_buffer(readback, 0, bytes.len() as u64).unwrap();
+        map.read(0, &mut bytes).unwrap();
+        vk.unmap_buffer(map);
+    }
+    let expected = 0.25f32.to_le_bytes();
+    for row in 0..4 {
+        for col in 0..4 {
+            let off = row * 256 + col * 4;
+            assert_eq!(
+                &bytes[off..off + 4],
+                &expected,
+                "placed depth pixel ({col}, {row}) mismatch"
+            );
+        }
+    }
+
+    vk.destroy_fence(fence);
+    vk.destroy_command_list(list);
+    vk.destroy_buffer(readback);
+    vk.destroy_buffer(alias_b);
+    vk.destroy_heap(alias_heap);
+    vk.destroy_texture_view(depth_view);
+    vk.destroy_texture(placed_depth);
+    vk.destroy_heap(heap);
+    drop(vk);
+    assert_validation_clean(before);
+}
+
+#[test]
 fn transfer_clears_and_resolve_on_vkhost() {
     use gantry_host_api::command::{
         Barrier, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment, CommandListKind,
