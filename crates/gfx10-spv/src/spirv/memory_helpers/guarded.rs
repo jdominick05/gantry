@@ -1,0 +1,315 @@
+use super::super::*;
+#[cfg(doc)]
+use super::buffer_load_helper;
+use super::ops::PhysAtomicSpec;
+
+/// `u32 load(u64 address, bool allowed)`: one dword of a raw MUBUF or
+/// predicated global access, or 0 when the caller's guard is false.
+///
+/// For MUBUF the caller computes the whole-access check once per instruction
+/// (`vaddr + immediate` and the access width against the descriptor's byte
+/// size, with a zero stride), so all dwords of an `x2`/`x4` share one answer,
+/// as the ISA checks the access as a unit. S4c folds EXEC into the same
+/// boolean, so a lane outside a narrowed mask performs no load. The load sits
+/// inside the guarded block rather than after an unconditional read, so a
+/// null descriptor's base or a masked-off lane's address is never
+/// dereferenced.
+///
+/// Like [`buffer_load_helper`], this is a function so its selection does not
+/// split the IR block whose successor phis name.
+pub(in crate::spirv) fn guarded_load_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    zero: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
+    let value = writer.id();
+    writer.op(
+        OP_LOAD,
+        &[u32_type, value, pointer, MEMORY_ACCESS_ALIGNED, 4],
+    );
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[u32_type, result, value, load, zero, out]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `void store(u64 address, u32 value, bool allowed)`: one dword of a raw
+/// MUBUF or predicated global store, dropped when the caller's guard is false.
+///
+/// The write is inside the guarded block, so a lane outside a narrowed EXEC
+/// mask (S4c) or an out-of-bounds MUBUF access never touches memory, and the
+/// selection does not split the caller's block.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn guarded_store_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    void_type: u32,
+    value_pointer: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let value = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, value]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let store = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, store, merge]);
+
+    writer.op(OP_LABEL, &[store]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
+    writer.op(OP_STORE, &[pointer, value, MEMORY_ACCESS_ALIGNED, 4]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    writer.op(OP_RETURN, &[]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `void image_store(u32 slot, uvec2/uvec3 coord, vec4 texel, bool allowed)`:
+/// write one texel to RFC 0005 binding 2 inside a guard so inactive lanes
+/// (`EXEC == false`) and null/sentinel slot 0 (`slot == 0`) never execute
+/// `OpAccessChain`, `OpLoad` or `OpImageWrite`, and the selection never splits
+/// the caller's block.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn image_store_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    u32_type: u32,
+    coord_type: u32,
+    texel_type: u32,
+    bool_type: u32,
+    void_type: u32,
+    image_type: u32,
+    element_ptr: u32,
+    variable: u32,
+    slot_param: u32,
+    loaded_image: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
+    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, slot_param]);
+    let coord = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[coord_type, coord]);
+    let texel = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[texel_type, texel]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let store = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, store, merge]);
+
+    writer.op(OP_LABEL, &[store]);
+    let element = writer.id();
+    writer.op(
+        OP_ACCESS_CHAIN,
+        &[element_ptr, element, variable, slot_param],
+    );
+    writer.op(OP_LOAD, &[image_type, loaded_image, element]);
+    writer.op(OP_IMAGE_WRITE, &[loaded_image, coord, texel]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    writer.op(OP_RETURN, &[]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `val_type image_atomic(u32 slot, coord, val_type value, [val_type cmp], bool allowed)`:
+/// one `R32ui` or `R64ui` storage-image atomic inside an `allowed` guard (`EXEC && slot != 0`),
+/// returning the old texel value (or `zero_val` when inactive).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn image_atomic_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    u32_type: u32,
+    val_type: u32,
+    coord_type: u32,
+    bool_type: u32,
+    element_ptr: u32,
+    texel_ptr_type: u32,
+    variable: u32,
+    slot_param: u32,
+    element_id: u32,
+    zero_sample: u32,
+    zero_val: u32,
+    scope: u32,
+    semantics: u32,
+    spirv_op: u32,
+    compare_exchange: bool,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[val_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
+    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, slot_param]);
+    let coord = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[coord_type, coord]);
+    let value = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[val_type, value]);
+    let compare = compare_exchange.then(|| {
+        let id = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[val_type, id]);
+        id
+    });
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let operate = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, operate, merge]);
+
+    writer.op(OP_LABEL, &[operate]);
+    writer.op(
+        OP_ACCESS_CHAIN,
+        &[element_ptr, element_id, variable, slot_param],
+    );
+    let texel_ptr = writer.id();
+    writer.op(
+        OP_IMAGE_TEXEL_POINTER,
+        &[texel_ptr_type, texel_ptr, element_id, coord, zero_sample],
+    );
+    let old = writer.id();
+    if let Some(compare) = compare {
+        // MIMG image_atomic_cmpswap: vdata[0] is src (value), vdata[1] is cmp.
+        writer.op(
+            spirv_op,
+            &[
+                val_type, old, texel_ptr, scope, semantics, semantics, value, compare,
+            ],
+        );
+    } else {
+        writer.op(
+            spirv_op,
+            &[val_type, old, texel_ptr, scope, semantics, value],
+        );
+    }
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[val_type, result, old, operate, zero_val, entry]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `u32 phys_atomic(u64 address, u32 value[, u32 comparator], bool allowed)`:
+/// one 32-bit `PhysicalStorageBuffer` integer atomic inside an `allowed`
+/// guard (`EXEC && bounds`), returning the old value (or `0` when inactive).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn guarded_phys_atomic_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    zero: u32,
+    scope: u32,
+    semantics: u32,
+    atomic: PhysAtomicSpec,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let value = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, value]);
+    let compare = atomic.compare_exchange.then(|| {
+        let id = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[u32_type, id]);
+        id
+    });
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let operate = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, operate, merge]);
+
+    writer.op(OP_LABEL, &[operate]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
+    let old = writer.id();
+    if let Some(compare) = compare {
+        // GFX10 MUBUF/GLOBAL *_cmpswap: vdata[0] is src (value), vdata[1] is cmp.
+        writer.op(
+            atomic.spirv_op,
+            &[
+                u32_type, old, pointer, scope, semantics, semantics, value, compare,
+            ],
+        );
+    } else {
+        writer.op(
+            atomic.spirv_op,
+            &[u32_type, old, pointer, scope, semantics, value],
+        );
+    }
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[u32_type, result, old, operate, zero, entry]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
