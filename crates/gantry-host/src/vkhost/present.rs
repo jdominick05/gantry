@@ -317,15 +317,24 @@ impl VkHost {
 
     /// Release image ids of a swapchain whose queue is idle, and the views
     /// over them.
-    fn release_images(&self, images: &[TextureId]) {
-        let mut textures = self.textures_write();
-        for &image in images {
-            let (_, views) = textures.release_swapchain_image(image);
-            for view in views {
-                unsafe { self.context.device.destroy_image_view(view.view, None) };
+    pub(super) fn release_images(&self, images: &[TextureId]) {
+        let mut released_views = Vec::new();
+        {
+            let mut textures = self.textures_write();
+            for &image in images {
+                let (_, views) = textures.release_swapchain_image(image);
+                released_views.extend(views);
             }
+            self.bump_destroy_epoch();
         }
-        self.bump_destroy_epoch();
+        let mut slots = Vec::new();
+        for view in &released_views {
+            for owned in view.views() {
+                unsafe { self.context.device.destroy_image_view(owned, None) };
+            }
+            slots.extend(view.slots());
+        }
+        self.retire_slots(slots);
     }
 
     /// Destroy a swapchain's semaphores (a pending acquire's too), chain and

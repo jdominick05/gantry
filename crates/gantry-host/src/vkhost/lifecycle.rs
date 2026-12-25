@@ -1,7 +1,7 @@
 //! Resource creation, mapping, initial layout transition flushing, and
 //! deferred release/retirement for [`VkHost`].
 
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
 
 use ash::vk;
 use gantry_host_api::handle::{BufferId, TextureId, TextureViewId};
@@ -30,8 +30,8 @@ use super::textures::{
     vk_format,
 };
 use super::{
-    lock_list, write_set, ImageSpec, PendingTransition, SignaturePayload, Submission, VkHost,
-    VkList, VkTexture, VkView, TRANSITION_PENDING,
+    lock_list, write_set, ImageSpec, OwnedSemaphore, PendingTransition, SignaturePayload,
+    Submission, VkHost, VkList, VkTexture, VkView, TRANSITION_PENDING,
 };
 use crate::barriers::{Barriers, ImageWindow, ResourceState as VkState};
 use crate::resources::{Buffer, Placement};
@@ -41,7 +41,7 @@ use crate::sync::barrier as memory_barrier;
 /// `completed`, a host-timeline value the caller observed. The caller holds
 /// the submission lock, so neither queue can grow while this runs.
 #[cfg(test)]
-pub(super) fn collect_due<P: Copy, S: Copy, I, V>(
+pub(super) fn collect_due<P: Copy, S: Clone, I, V>(
     commands: &mut Commands<P, S>,
     textures: &mut TextureTable<I, V>,
     completed: u64,
@@ -98,12 +98,15 @@ impl VkHost {
         }
     }
 
-    pub(super) fn release(&self, item: Retired<VkList, vk::Semaphore>) {
+    pub(super) fn release(&self, item: Retired<VkList, Arc<OwnedSemaphore>>) {
         let device = &self.context.device;
         match item {
             // Destroying the pool frees its command buffer.
             Retired::List(list) => unsafe { device.destroy_command_pool(list.pool, None) },
-            Retired::Fence(semaphore) => unsafe { device.destroy_semaphore(semaphore, None) },
+            // Dropping the `Arc` destroys the semaphore once both the GPU
+            // retirement gate and any in-flight `fence_value`/`wait_fence`
+            // caller have released their handle.
+            Retired::Fence(semaphore) => drop(semaphore),
         }
     }
 
@@ -261,12 +264,21 @@ impl VkHost {
             .into_iter()
             .partition(|(value, _)| *value <= completed);
         submission.staging_retired = keep;
+        let (views, keep_views) = std::mem::take(&mut submission.views_retired)
+            .into_iter()
+            .partition(|(value, _)| *value <= completed);
+        submission.views_retired = keep_views;
         drop(submission);
         for (_, buffer) in staging {
             self.allocator.destroy_buffer(buffer);
         }
         for item in due {
             self.release(item);
+        }
+        for (_, view) in views {
+            for owned in view.views() {
+                unsafe { self.context.device.destroy_image_view(owned, None) };
+            }
         }
         for texture in textures {
             self.release_texture(texture);
@@ -629,29 +641,29 @@ impl VkHost {
         submission
             .pending_transitions
             .retain(|pending| pending.texture != texture);
+        let last = submission.timeline.value();
         let completed = self.completed(&submission);
         let (image, views) = {
             let mut textures = self.textures_write();
-            let out = textures.destroy(texture, completed);
+            let out = textures.destroy_at(texture, last, completed);
             self.bump_destroy_epoch();
             out
         };
-        for view in views.iter().flat_map(VkView::views) {
-            unsafe { self.context.device.destroy_image_view(view, None) };
-        }
+        let slots: Vec<SetSlot> = views.iter().flat_map(VkView::slots).collect();
+        // Defer Vulkan image view destruction on the same `last` timeline gate
+        // as the image (`VUID-vkDestroyImageView-imageView-01026`,
+        // `VUID-vkDestroyImage-image-01000`); `release_due` destroys due views
+        // before due textures.
+        submission
+            .views_retired
+            .extend(views.into_iter().map(|view| (last, view)));
+        self.release_due(submission, completed);
         if let Some(image) = image {
             self.release_texture(image);
         }
-        self.release_due(submission, completed);
         // (#168, #210) Each view's image and storage slots go with it, once no
         // submission made so far can read them.
-        self.retire_slots(views.iter().flat_map(|view| {
-            view.slot
-                .map(SetSlot::Image)
-                .into_iter()
-                .chain(view.storage_slot.map(SetSlot::StorageImage))
-                .chain(view.storage_slot_r64.map(SetSlot::StorageImage))
-        }));
+        self.retire_slots(slots);
     }
 
     pub(super) fn create_texture_view_now(
@@ -743,27 +755,28 @@ impl VkHost {
     }
 
     pub(super) fn destroy_texture_view_now(&self, view: TextureViewId) {
-        // The texture lock is released before `retire_slots` takes the
-        // submission lock, which comes first in the lock order.
+        // Lock order: `submission` (Level 1) before `textures` (Level 8).
+        let mut submission = self.submission();
+        let last = submission.timeline.value();
+        let completed = self.completed(&submission);
         let destroyed = {
             let mut textures = self.textures_write();
             let out = textures.destroy_view(view);
             self.bump_destroy_epoch();
             out
         };
-        if let Some(view) = destroyed {
-            for owned in view.views() {
-                unsafe { self.context.device.destroy_image_view(owned, None) };
-            }
-            // (#168, #210) The view's image and storage slots go with it.
-            self.retire_slots(
-                view.slot
-                    .map(SetSlot::Image)
-                    .into_iter()
-                    .chain(view.storage_slot.map(SetSlot::StorageImage))
-                    .chain(view.storage_slot_r64.map(SetSlot::StorageImage)),
-            );
-        }
+        let slots: Vec<SetSlot> = if let Some(view) = destroyed {
+            let slots = view.slots().collect();
+            // Defer Vulkan image view destruction until every submission made
+            // so far has completed (`VUID-vkDestroyImageView-imageView-01026`).
+            submission.views_retired.push((last, view));
+            slots
+        } else {
+            Vec::new()
+        };
+        self.release_due(submission, completed);
+        // (#168, #210) The view's image and storage slots go with it.
+        self.retire_slots(slots);
     }
 }
 
@@ -790,12 +803,26 @@ impl Drop for VkHost {
         for buffer in leaked {
             self.release_buffer(buffer);
         }
+        let retired_views: Vec<VkView> = std::mem::take(
+            &mut self
+                .submission
+                .get_mut()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .views_retired,
+        )
+        .into_iter()
+        .map(|(_, view)| view)
+        .collect();
         let (images, views) = self
             .textures
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner())
             .drain();
-        for view in views.iter().flat_map(VkView::views) {
+        for view in views
+            .iter()
+            .chain(retired_views.iter())
+            .flat_map(VkView::views)
+        {
             unsafe { self.context.device.destroy_image_view(view, None) };
         }
         for texture in images {
