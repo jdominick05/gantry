@@ -1,0 +1,217 @@
+//! Legacy float helpers: denormal flushing and legacy multiply/multiply-add.
+use super::*;
+
+pub(in crate::spirv::emit_stage) fn uses_legacy_mul(name: &str) -> bool {
+    matches!(name, "v_mul_legacy_f32" | "v_mad_legacy_f32")
+}
+
+pub(in crate::spirv::emit_stage) fn uses_flush_denormal(name: &str) -> bool {
+    uses_legacy_mul(name)
+        || matches!(
+            name,
+            "v_mad_f32"
+                | "v_madmk_f32"
+                | "v_madak_f32"
+                | "v_mac_f32"
+                | "v_rcp_f32"
+                | "v_rcp_iflag_f32"
+        )
+}
+
+/// Shared module-level helper: `f32 flush_denormal(f32 x)`.
+///
+/// `abs(x) < 2^-126` is true for a denormal and for either zero, and false
+/// for a normal, an infinity and a NaN. A zero maps to itself once the sign
+/// is rebuilt from the bit pattern, so the test needs no case for it.
+/// Comparing the absolute value is safe whether the device keeps denormals
+/// or flushes them: in both cases the test is true for them.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv::emit_stage) fn flush_denormal_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    f32_type: u32,
+    u32_type: u32,
+    bool_type: u32,
+    glsl: u32,
+    min_normal: u32,
+    sign_bit: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[f32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
+    let x = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[f32_type, x]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    // GLSL FAbs=4.
+    let abs = writer.id();
+    writer.op(OP_EXT_INST, &[f32_type, abs, glsl, 4, x]);
+    let denormal = writer.id();
+    writer.op(OP_F_ORD_LESS_THAN, &[bool_type, denormal, abs, min_normal]);
+    let bits = writer.id();
+    writer.op(OP_BITCAST, &[u32_type, bits, x]);
+    let sign = writer.id();
+    writer.op(OP_BITWISE_AND, &[u32_type, sign, bits, sign_bit]);
+    let flushed = writer.id();
+    writer.op(OP_SELECT, &[u32_type, flushed, denormal, sign, bits]);
+    let result = writer.id();
+    writer.op(OP_BITCAST, &[f32_type, result, flushed]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// Shared module-level helper: `f32 legacy_mul(f32 left, f32 right)`.
+///
+/// Flushes both operands to signed zero, multiplies into `product_id`
+/// (decorated `NoContraction` in the header so a driver cannot fuse or
+/// re-associate across it), flushes a denormal product, and replaces
+/// `0.0 * anything` (including `±inf` and `NaN`) with `+0.0`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    f32_type: u32,
+    u32_type: u32,
+    bool_type: u32,
+    flush_denormal_fn: u32,
+    product_id: u32,
+    abs_mask: u32,
+    zero: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[f32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+    );
+    let left_in = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[f32_type, left_in]);
+    let right_in = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[f32_type, right_in]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let left = writer.id();
+    writer.op(
+        OP_FUNCTION_CALL,
+        &[f32_type, left, flush_denormal_fn, left_in],
+    );
+    let right = writer.id();
+    writer.op(
+        OP_FUNCTION_CALL,
+        &[f32_type, right, flush_denormal_fn, right_in],
+    );
+    writer.op(OP_FMUL, &[f32_type, product_id, left, right]);
+    let flushed = writer.id();
+    writer.op(
+        OP_FUNCTION_CALL,
+        &[f32_type, flushed, flush_denormal_fn, product_id],
+    );
+    let left_bits = writer.id();
+    writer.op(OP_BITCAST, &[u32_type, left_bits, left]);
+    let left_abs = writer.id();
+    writer.op(OP_BITWISE_AND, &[u32_type, left_abs, left_bits, abs_mask]);
+    let left_zero = writer.id();
+    writer.op(OP_I_EQUAL, &[bool_type, left_zero, left_abs, zero]);
+    let right_bits = writer.id();
+    writer.op(OP_BITCAST, &[u32_type, right_bits, right]);
+    let right_abs = writer.id();
+    writer.op(OP_BITWISE_AND, &[u32_type, right_abs, right_bits, abs_mask]);
+    let right_zero = writer.id();
+    writer.op(OP_I_EQUAL, &[bool_type, right_zero, right_abs, zero]);
+    let any_zero = writer.id();
+    writer.op(OP_LOGICAL_OR, &[bool_type, any_zero, left_zero, right_zero]);
+    let flushed_bits = writer.id();
+    writer.op(OP_BITCAST, &[u32_type, flushed_bits, flushed]);
+    let res_bits = writer.id();
+    writer.op(
+        OP_SELECT,
+        &[u32_type, res_bits, any_zero, zero, flushed_bits],
+    );
+    let out = writer.id();
+    writer.op(OP_BITCAST, &[f32_type, out, res_bits]);
+    writer.op(OP_RETURN_VALUE, &[out]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+impl StageEmit<'_> {
+    /// Flush a denormal to signed zero the way the legacy float ops do.
+    ///
+    /// `abs(x) < 2^-126` is true for a denormal and for either zero, and
+    /// false for a normal, an infinity and a NaN. A zero maps to itself once
+    /// the sign is rebuilt from the bit pattern, so the test needs no case
+    /// for it. Comparing the absolute value is safe whether the device keeps
+    /// denormals or flushes them: in both cases the test is true for them.
+    pub(super) fn flush_denormal(
+        &self,
+        writer: &mut Writer,
+        id: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let flushed = writer.id();
+        self.flush_denormal_to(writer, id, flushed, offset)?;
+        Ok(flushed)
+    }
+
+    /// [`Self::flush_denormal`] into an id the caller already has.
+    pub(super) fn flush_denormal_to(
+        &self,
+        writer: &mut Writer,
+        id: u32,
+        target: u32,
+        offset: usize,
+    ) -> Result<(), ShaderError> {
+        let helper = self.flush_denormal_fn.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "flush denormal helper",
+        })?;
+        writer.op(OP_FUNCTION_CALL, &[self.f32_type, target, helper, id]);
+        Ok(())
+    }
+
+    /// Legacy f32 multiply (`v_mul_legacy_f32`, and the product of
+    /// `v_mad_legacy_f32`): calls the shared `legacy_mul` helper.
+    pub(super) fn emit_legacy_mul(
+        &self,
+        writer: &mut Writer,
+        left: u32,
+        right: u32,
+        target: Option<u32>,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let helper = self.legacy_mul_fn.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "legacy mul helper",
+        })?;
+        let out = target.unwrap_or_else(|| writer.id());
+        writer.op(OP_FUNCTION_CALL, &[self.f32_type, out, helper, left, right]);
+        Ok(out)
+    }
+
+    /// The legacy multiply-add: flush its three operands, round the product,
+    /// flush it, add, and flush the sum. `product` and `sum` are the ids the
+    /// annotation section decorated `NoContraction`; the final (flushed) sum
+    /// is written to `target`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::spirv::emit_stage) fn legacy_mad(
+        &self,
+        writer: &mut Writer,
+        left: u32,
+        right: u32,
+        addend: u32,
+        product: u32,
+        sum: u32,
+        target: u32,
+        offset: usize,
+    ) -> Result<(), ShaderError> {
+        let left = self.flush_denormal(writer, left, offset)?;
+        let right = self.flush_denormal(writer, right, offset)?;
+        let addend = self.flush_denormal(writer, addend, offset)?;
+        writer.op(OP_FMUL, &[self.f32_type, product, left, right]);
+        let rounded = self.flush_denormal(writer, product, offset)?;
+        writer.op(OP_FADD, &[self.f32_type, sum, rounded, addend]);
+        self.flush_denormal_to(writer, sum, target, offset)
+    }
+}
