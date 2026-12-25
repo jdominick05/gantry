@@ -9,7 +9,7 @@ use super::uniformity::{canonical_scalar_map, readlane_tainted_values, uniform_m
 use super::{is_exec_reg, is_vcc_reg};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Abstract state of unlaunched mask bits (either wave32 upper 32 bits `32..64`
 /// or unlaunched lanes `t..wave_width` in a partial wave). `SCC = (mask != 0)`
@@ -235,6 +235,80 @@ fn join_unlaunched(a: Option<UnlaunchedBits>, b: Option<UnlaunchedBits>) -> Opti
     }
 }
 
+fn join_hi_valid(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(true), Some(true)) => Some(true),
+        _ => Some(false),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VgprLaneLat<T: Copy + PartialEq> {
+    default: Option<T>,
+    lanes: BTreeMap<u32, Option<T>>,
+}
+
+impl<T: Copy + PartialEq> VgprLaneLat<T> {
+    fn top() -> Self {
+        Self {
+            default: None,
+            lanes: BTreeMap::new(),
+        }
+    }
+
+    fn bottom(bot: T) -> Self {
+        Self {
+            default: Some(bot),
+            lanes: BTreeMap::new(),
+        }
+    }
+
+    fn get(&self, lane: u32) -> Option<T> {
+        self.lanes.get(&lane).copied().unwrap_or(self.default)
+    }
+
+    fn set(&mut self, lane: u32, val: Option<T>) {
+        if val == self.default {
+            self.lanes.remove(&lane);
+        } else {
+            self.lanes.insert(lane, val);
+        }
+    }
+
+    fn join(&self, other: &Self, join_fn: fn(Option<T>, Option<T>) -> Option<T>) -> Self {
+        let default = join_fn(self.default, other.default);
+        let mut lanes = BTreeMap::new();
+        for &k in self.lanes.keys().chain(other.lanes.keys()) {
+            let joined = join_fn(self.get(k), other.get(k));
+            if joined != default {
+                lanes.insert(k, joined);
+            }
+        }
+        Self { default, lanes }
+    }
+}
+
+fn resolve_const_lane(
+    inst: &Inst,
+    op: &Operand,
+    const_u32: &HashMap<Value, u32>,
+    wave64: bool,
+) -> Option<u32> {
+    let raw = super::inline_bits(op).or_else(|| match *op {
+        Operand::Scalar { code, .. } if code == NULL => Some(0),
+        Operand::Scalar { code, dwords: 1 }
+            if !is_vcc_reg(Reg::S(code)) && !is_exec_reg(Reg::S(code)) && code != crate::ir::M0 =>
+        {
+            inst.read(Reg::S(code))
+                .and_then(|v| const_u32.get(&v).copied())
+        }
+        _ => None,
+    })?;
+    let mask = if wave64 { 63 } else { 31 };
+    Some(raw & mask)
+}
+
 fn not_unlaunched(a: UnlaunchedBits) -> UnlaunchedBits {
     match a {
         UnlaunchedBits::Zero => UnlaunchedBits::AllOnes,
@@ -362,7 +436,8 @@ fn is_modeled_unlaunched_inst(inst: &Inst, pass: UnlaunchedPass, wave64: bool) -
                         | "s_cselect_b32"
                         | "s_bitset0_b32"
                 ))
-            || (wave64 && writes_exec && name == "s_bitset1_b32"))
+            || (wave64 && writes_exec && name == "s_bitset1_b32")
+            || name == "v_readlane_b32")
             && matches!(pass, UnlaunchedPass::PartialActive { .. }))
         || name.starts_with("v_cmpx_")
         || is_vcc_compare_name(name)
@@ -424,6 +499,12 @@ fn run_unlaunched_pass(
         };
         state.insert(value, known);
     }
+    let track_vgpr_lanes = matches!(pass, UnlaunchedPass::PartialActive { .. });
+    let has_writelane = track_vgpr_lanes
+        && program
+            .blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| i.name() == "v_writelane_b32"));
     let track_hi_valid = program.wave64 && matches!(pass, UnlaunchedPass::PartialActive { .. });
     let hi_valid: HashSet<Value> = if track_hi_valid {
         let mut hi_seeds: HashSet<Value> = const_u32.keys().copied().collect();
@@ -432,97 +513,254 @@ fn run_unlaunched_pass(
                 hi_seeds.insert(value);
             }
         }
-        pruned_greatest_fixpoint(program, entry_preheader, &hi_seeds, |inst, premise, out| {
-            let name = inst.name();
-            if name.starts_with("v_cmpx_") {
-                for &(reg, val) in &inst.writes {
-                    if reg == Reg::S(crate::ir::EXEC + 1) {
-                        out.push(val);
-                    }
-                }
-                return;
-            }
-            if is_vcc_compare_name(name) || super::wide::is_carry_op(name) {
-                if let Some((_, val)) = inst
-                    .writes
-                    .iter()
-                    .copied()
-                    .filter(|(reg, _)| matches!(reg, Reg::S(_)))
-                    .nth(1)
-                {
-                    out.push(val);
-                }
-                return;
-            }
-            let Fields::Sop { src, .. } = &inst.fields else {
-                return;
-            };
-            match name {
-                "s_mov_b32" => {
-                    if let [(Reg::S(dst), dst_val)] = inst.writes.as_slice() {
-                        if *dst == crate::ir::EXEC + 1 {
-                            out.push(*dst_val);
-                        } else if !is_exec_reg(Reg::S(*dst))
-                            && !is_vcc_reg(Reg::S(*dst))
-                            && let Some(Operand::Scalar { code, .. }) = src.first()
-                            && let Some(src_val) = inst.read(Reg::S(*code))
-                            && premise.contains(&src_val)
-                        {
-                            out.push(*dst_val);
-                        }
-                    }
-                }
-                "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
-                | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" | "s_not_b32" | "s_cselect_b32"
-                | "s_bitset0_b32" => {
-                    for &(reg, val) in &inst.writes {
-                        if reg == Reg::S(crate::ir::EXEC + 1) {
-                            out.push(val);
-                        }
-                    }
-                }
-                "s_mov_b64" | "s_wqm_b64" | "s_not_b64" | "s_and_b64" | "s_or_b64"
-                | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64" | "s_nand_b64" | "s_nor_b64"
-                | "s_xnor_b64" | "s_cselect_b64" => {
-                    if !matches!(
-                        name,
-                        "s_xor_b64" | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" | "s_cselect_b64"
-                    ) || writes_mask_pair_result(inst, &types)
-                        || cselect_const_form(inst, &types, const_u32)
-                        || xor_mixed_form(inst, &types)
+        let mut active_readlanes: HashSet<Value> = HashSet::new();
+        if has_writelane {
+            for block in &program.blocks {
+                for inst in &block.insts {
+                    if inst.name() != "v_readlane_b32"
+                        || !super::emit_stage::valu_plain_no_mods(inst)
                     {
+                        continue;
+                    }
+                    let sources = super::operands(inst);
+                    if sources.len() >= 2
+                        && resolve_const_lane(inst, &sources[1], const_u32, program.wave64)
+                            .is_some()
+                        && let Operand::Vector { reg, dwords: 1 } = sources[0]
+                        && inst.read(Reg::V(reg)).is_some()
+                    {
+                        for &(dst_reg, dst_val) in &inst.writes {
+                            if matches!(dst_reg, Reg::S(_)) && !is_exec_reg(dst_reg) {
+                                active_readlanes.insert(dst_val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        loop {
+            let seeds: HashSet<Value> = hi_seeds
+                .iter()
+                .chain(active_readlanes.iter())
+                .copied()
+                .collect();
+            let valid =
+                pruned_greatest_fixpoint(program, entry_preheader, &seeds, |inst, premise, out| {
+                    let name = inst.name();
+                    if name.starts_with("v_cmpx_") {
+                        for &(reg, val) in &inst.writes {
+                            if reg == Reg::S(crate::ir::EXEC + 1) {
+                                out.push(val);
+                            }
+                        }
+                        return;
+                    }
+                    if is_vcc_compare_name(name) || super::wide::is_carry_op(name) {
                         if let Some((_, val)) = inst
                             .writes
                             .iter()
                             .copied()
-                            .filter(|(reg, _)| *reg != Reg::Scc)
+                            .filter(|(reg, _)| matches!(reg, Reg::S(_)))
                             .nth(1)
                         {
                             out.push(val);
                         }
+                        return;
+                    }
+                    let Fields::Sop { src, .. } = &inst.fields else {
+                        return;
+                    };
+                    match name {
+                        "s_mov_b32" => {
+                            if let [(Reg::S(dst), dst_val)] = inst.writes.as_slice() {
+                                if *dst == crate::ir::EXEC + 1 {
+                                    out.push(*dst_val);
+                                } else if !is_exec_reg(Reg::S(*dst))
+                                    && !is_vcc_reg(Reg::S(*dst))
+                                    && let Some(Operand::Scalar { code, .. }) = src.first()
+                                    && let Some(src_val) = inst.read(Reg::S(*code))
+                                    && premise.contains(&src_val)
+                                {
+                                    out.push(*dst_val);
+                                }
+                            }
+                        }
+                        "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
+                        | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" | "s_not_b32"
+                        | "s_cselect_b32" | "s_bitset0_b32" => {
+                            for &(reg, val) in &inst.writes {
+                                if reg == Reg::S(crate::ir::EXEC + 1) {
+                                    out.push(val);
+                                }
+                            }
+                        }
+                        "s_mov_b64" | "s_wqm_b64" | "s_not_b64" | "s_and_b64" | "s_or_b64"
+                        | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64" | "s_nand_b64"
+                        | "s_nor_b64" | "s_xnor_b64" | "s_cselect_b64" => {
+                            if !matches!(
+                                name,
+                                "s_xor_b64"
+                                    | "s_nand_b64"
+                                    | "s_nor_b64"
+                                    | "s_xnor_b64"
+                                    | "s_cselect_b64"
+                            ) || writes_mask_pair_result(inst, &types)
+                                || cselect_const_form(inst, &types, const_u32)
+                                || xor_mixed_form(inst, &types)
+                            {
+                                if let Some((_, val)) = inst
+                                    .writes
+                                    .iter()
+                                    .copied()
+                                    .filter(|(reg, _)| *reg != Reg::Scc)
+                                    .nth(1)
+                                {
+                                    out.push(val);
+                                }
+                            }
+                        }
+                        name if matches!(saveexec_op(name), Some((_, false)))
+                            || matches!(name, "s_andn1_wrexec_b64" | "s_andn2_wrexec_b64") =>
+                        {
+                            if let Some((_, val)) = inst
+                                .writes
+                                .iter()
+                                .copied()
+                                .filter(|(reg, _)| *reg != Reg::Scc && !is_exec_reg(*reg))
+                                .nth(1)
+                            {
+                                out.push(val);
+                            }
+                            for &(reg, val) in &inst.writes {
+                                if reg == Reg::S(crate::ir::EXEC + 1) {
+                                    out.push(val);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            if active_readlanes.is_empty() {
+                break valid;
+            }
+            let mut vgpr_hi: HashMap<Value, VgprLaneLat<bool>> = HashMap::new();
+            for block in &program.blocks {
+                for phi in &block.phis {
+                    if matches!(phi.reg, Reg::V(_)) {
+                        vgpr_hi.insert(phi.value, VgprLaneLat::top());
                     }
                 }
-                name if matches!(saveexec_op(name), Some((_, false)))
-                    || matches!(name, "s_andn1_wrexec_b64" | "s_andn2_wrexec_b64") =>
-                {
-                    if let Some((_, val)) = inst
-                        .writes
-                        .iter()
-                        .copied()
-                        .filter(|(reg, _)| *reg != Reg::Scc && !is_exec_reg(*reg))
-                        .nth(1)
+                for inst in &block.insts {
+                    if inst.name() == "v_writelane_b32"
+                        && let Some((_, dst_val)) =
+                            inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
                     {
-                        out.push(val);
+                        vgpr_hi.insert(*dst_val, VgprLaneLat::top());
                     }
-                    for &(reg, val) in &inst.writes {
-                        if reg == Reg::S(crate::ir::EXEC + 1) {
-                            out.push(val);
+                }
+            }
+            let vgpr_hi_of = |map: &HashMap<Value, VgprLaneLat<bool>>, val: Value| {
+                map.get(&val)
+                    .cloned()
+                    .unwrap_or_else(|| VgprLaneLat::bottom(false))
+            };
+            let mut lane_changed = true;
+            while lane_changed {
+                lane_changed = false;
+                for (block_idx, block) in program.blocks.iter().enumerate() {
+                    let is_entry = entry_preheader && block_idx == 0;
+                    for phi in &block.phis {
+                        if !matches!(phi.reg, Reg::V(_)) {
+                            continue;
+                        }
+                        let mut next = if is_entry || phi.args.is_empty() {
+                            VgprLaneLat::bottom(false)
+                        } else {
+                            VgprLaneLat::top()
+                        };
+                        for &arg in &phi.args {
+                            if arg != phi.value {
+                                next = next.join(&vgpr_hi_of(&vgpr_hi, arg), join_hi_valid);
+                            }
+                        }
+                        if vgpr_hi.get(&phi.value) != Some(&next) {
+                            vgpr_hi.insert(phi.value, next);
+                            lane_changed = true;
+                        }
+                    }
+                    for inst in &block.insts {
+                        if inst.name() != "v_writelane_b32" {
+                            continue;
+                        }
+                        let Some(&(Reg::V(dst_vgpr), dst_val)) =
+                            inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                        else {
+                            continue;
+                        };
+                        let sources = super::operands(inst);
+                        let next = if super::emit_stage::valu_plain_no_mods(inst)
+                            && sources.len() >= 2
+                            && let Some(k) =
+                                resolve_const_lane(inst, &sources[1], const_u32, program.wave64)
+                        {
+                            let mut lat = inst.read(Reg::V(dst_vgpr)).map_or_else(
+                                || VgprLaneLat::bottom(false),
+                                |old| vgpr_hi_of(&vgpr_hi, old),
+                            );
+                            let src_valid = if super::inline_bits(&sources[0]).is_some()
+                                || matches!(sources[0], Operand::Scalar { code, .. } if code == NULL)
+                            {
+                                Some(true)
+                            } else if let Operand::Scalar { code, .. } = sources[0] {
+                                Some(inst.read(Reg::S(code)).is_some_and(|v| valid.contains(&v)))
+                            } else {
+                                Some(false)
+                            };
+                            lat.set(k, src_valid);
+                            lat
+                        } else {
+                            VgprLaneLat::bottom(false)
+                        };
+                        if vgpr_hi.get(&dst_val) != Some(&next) {
+                            vgpr_hi.insert(dst_val, next);
+                            lane_changed = true;
                         }
                     }
                 }
-                _ => {}
             }
-        })
+            let mut pruned = false;
+            for block in &program.blocks {
+                for inst in &block.insts {
+                    if inst.name() != "v_readlane_b32"
+                        || !super::emit_stage::valu_plain_no_mods(inst)
+                    {
+                        continue;
+                    }
+                    let sources = super::operands(inst);
+                    if sources.len() < 2 {
+                        continue;
+                    }
+                    let Some(k) = resolve_const_lane(inst, &sources[1], const_u32, program.wave64)
+                    else {
+                        continue;
+                    };
+                    let Operand::Vector { reg, dwords: 1 } = sources[0] else {
+                        continue;
+                    };
+                    let Some(src_val) = inst.read(Reg::V(reg)) else {
+                        continue;
+                    };
+                    if vgpr_hi_of(&vgpr_hi, src_val).get(k) != Some(true) {
+                        for &(_, dst_val) in &inst.writes {
+                            pruned |= active_readlanes.remove(&dst_val);
+                        }
+                    }
+                }
+            }
+            if !pruned {
+                break valid;
+            }
+        }
     } else {
         HashSet::new()
     };
@@ -636,6 +874,9 @@ fn run_unlaunched_pass(
                 _ => UnlaunchedBits::Unknown,
             });
         }
+        if matches!(*op, Operand::Scalar { code, .. } if code == NULL) {
+            return Some(UnlaunchedBits::Zero);
+        }
         if let Some(hi) = exec_hi_override
             && matches!(*op, Operand::Scalar { code, .. } if code == crate::ir::EXEC + 1)
         {
@@ -647,8 +888,36 @@ fn run_unlaunched_pass(
             Operand::Const(251) => inst.read(Reg::S(crate::ir::VCC)),
             _ => return Some(UnlaunchedBits::Unknown),
         };
-        reg.and_then(|val| state.get(&val).copied())
-            .or(Some(UnlaunchedBits::Unknown))
+        reg.map_or(Some(UnlaunchedBits::Unknown), |val| {
+            state.get(&val).copied()
+        })
+    };
+    // Reads the tracked `UnlaunchedBits` of a scalar source spilled into a VGPR
+    // lane via `v_writelane_b32` without short-circuiting `lo_unlaunched == false`,
+    // so Wave64 high-half values keep their actual unlaunched state across spill/reload.
+    let read_spill_dword_unlaunched = |state: &HashMap<Value, UnlaunchedBits>,
+                                       inst: &Inst,
+                                       op: &Operand|
+     -> Option<UnlaunchedBits> {
+        if let Some(bits) = super::inline_bits(op) {
+            return Some(match bits {
+                0 => UnlaunchedBits::Zero,
+                u32::MAX => UnlaunchedBits::AllOnes,
+                _ => UnlaunchedBits::Unknown,
+            });
+        }
+        match *op {
+            Operand::Scalar { code, .. } if code == NULL => Some(UnlaunchedBits::Zero),
+            Operand::Scalar { code, .. } if !program.wave64 && code == crate::ir::EXEC + 1 => {
+                Some(UnlaunchedBits::Unknown)
+            }
+            Operand::Scalar { code, .. } => inst
+                .read(Reg::S(code))
+                .map_or(Some(UnlaunchedBits::Unknown), |val| {
+                    state.get(&val).copied()
+                }),
+            _ => Some(UnlaunchedBits::Unknown),
+        }
     };
     let read_w64_half_unlaunched = |state: &HashMap<Value, UnlaunchedBits>,
                                     inst: &Inst,
@@ -890,16 +1159,9 @@ fn run_unlaunched_pass(
                                             && (*dst == crate::ir::EXEC
                                                 || *dst == crate::ir::VCC) =>
                                     {
-                                        src.first()
-                                            .and_then(|s| {
-                                                read_dword_unlaunched(
-                                                    &state,
-                                                    exec_hi_override,
-                                                    inst,
-                                                    s,
-                                                )
-                                            })
-                                            .or(Some(UnlaunchedBits::Unknown))
+                                        src.first().map_or(Some(UnlaunchedBits::Unknown), |s| {
+                                            read_dword_unlaunched(&state, exec_hi_override, inst, s)
+                                        })
                                     }
                                     _ => Some(UnlaunchedBits::Unknown),
                                 };
@@ -987,7 +1249,9 @@ fn run_unlaunched_pass(
                                     "s_xnor_b32" => {
                                         a.zip(b).map(|(x, y)| not_unlaunched(xor_unlaunched(x, y)))
                                     }
-                                    _ => join_unlaunched(a, b),
+                                    _ => a.zip(b).map(|(x, y)| {
+                                        if x == y { x } else { UnlaunchedBits::Unknown }
+                                    }),
                                 }
                             };
                             for &(reg, val) in &inst.writes {
@@ -1187,6 +1451,7 @@ fn run_unlaunched_pass(
                         // drops EXEC. The result goes to the destination
                         // and to EXEC alike; the b32 forms leave the high
                         // dword alone.
+                        let is_b32 = name.ends_with("b32");
                         let old_exec_lo = inst
                             .read(Reg::S(crate::ir::EXEC))
                             .and_then(|v| state.get(&v).copied());
@@ -1196,11 +1461,19 @@ fn run_unlaunched_pass(
                                 .and_then(|v| state.get(&v).copied())
                         });
                         let src_lo = src.first().and_then(|s| {
-                            read_pair_dword(&state, exec_hi_override, inst, s, false).flatten()
+                            if is_b32 {
+                                read_dword_unlaunched(&state, exec_hi_override, inst, s)
+                            } else {
+                                read_pair_dword(&state, exec_hi_override, inst, s, false).flatten()
+                            }
                         });
-                        let src_hi = src.first().and_then(|s| {
-                            read_pair_dword(&state, exec_hi_override, inst, s, true).flatten()
-                        });
+                        let src_hi = if is_b32 {
+                            None
+                        } else {
+                            src.first().and_then(|s| {
+                                read_pair_dword(&state, exec_hi_override, inst, s, true).flatten()
+                            })
+                        };
                         let combine = |kept: Option<UnlaunchedBits>,
                                        dropped: Option<UnlaunchedBits>|
                          -> Option<UnlaunchedBits> {
@@ -1208,9 +1481,23 @@ fn run_unlaunched_pass(
                                 .map(|(k, d)| and_unlaunched(k, not_unlaunched(d)))
                         };
                         let (result_lo, result_hi) = if name.starts_with("s_andn1_") {
-                            (combine(old_exec_lo, src_lo), combine(old_exec_hi, src_hi))
+                            (
+                                combine(old_exec_lo, src_lo),
+                                if is_b32 {
+                                    old_exec_hi
+                                } else {
+                                    combine(old_exec_hi, src_hi)
+                                },
+                            )
                         } else {
-                            (combine(src_lo, old_exec_lo), combine(src_hi, old_exec_hi))
+                            (
+                                combine(src_lo, old_exec_lo),
+                                if is_b32 {
+                                    old_exec_hi
+                                } else {
+                                    combine(src_hi, old_exec_hi)
+                                },
+                            )
                         };
                         let result_lo = match pass {
                             UnlaunchedPass::Wave32Upper => Some(UnlaunchedBits::Unknown),
@@ -1222,11 +1509,6 @@ fn run_unlaunched_pass(
                                 lo_unlaunched: true,
                                 ..
                             } => result_lo,
-                        };
-                        let result_hi = if name.ends_with("b32") {
-                            old_exec_hi
-                        } else {
-                            result_hi
                         };
                         let dest: Vec<Value> = inst
                             .writes
@@ -1411,6 +1693,123 @@ fn run_unlaunched_pass(
             if track_exec_hi && exec_hi_out[block_idx] != cur_exec_hi_opt {
                 exec_hi_out[block_idx] = cur_exec_hi_opt;
                 changed = true;
+            }
+        }
+        if track_vgpr_lanes {
+            // Per-VGPR constant-lane spill/reload lattice (`PartialActive`
+            // only): run the VGPR lane maps (including VGPR phis) to fixpoint
+            // before committing any `v_readlane_b32` result to `state` so
+            // loop-carried spills cannot leak speculative optimistic bits.
+            let mut vgpr_lanes: HashMap<Value, VgprLaneLat<UnlaunchedBits>> = HashMap::new();
+            if has_writelane {
+                for block in &program.blocks {
+                    for phi in &block.phis {
+                        if matches!(phi.reg, Reg::V(_)) {
+                            vgpr_lanes.insert(phi.value, VgprLaneLat::top());
+                        }
+                    }
+                    for inst in &block.insts {
+                        if inst.name() == "v_writelane_b32"
+                            && let Some((_, dst_val)) =
+                                inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                        {
+                            vgpr_lanes.insert(*dst_val, VgprLaneLat::top());
+                        }
+                    }
+                }
+            }
+            let vgpr_state_of = |map: &HashMap<Value, VgprLaneLat<UnlaunchedBits>>, val: Value| {
+                map.get(&val)
+                    .cloned()
+                    .unwrap_or_else(|| VgprLaneLat::bottom(UnlaunchedBits::Unknown))
+            };
+            if !vgpr_lanes.is_empty() {
+                let mut lane_changed = true;
+                while lane_changed {
+                    lane_changed = false;
+                    for (block_idx, block) in program.blocks.iter().enumerate() {
+                        let is_entry = entry_preheader && block_idx == 0;
+                        for phi in &block.phis {
+                            if !matches!(phi.reg, Reg::V(_)) {
+                                continue;
+                            }
+                            let mut next = if is_entry || phi.args.is_empty() {
+                                VgprLaneLat::bottom(UnlaunchedBits::Unknown)
+                            } else {
+                                VgprLaneLat::top()
+                            };
+                            for &arg in &phi.args {
+                                if arg != phi.value {
+                                    next = next
+                                        .join(&vgpr_state_of(&vgpr_lanes, arg), join_unlaunched);
+                                }
+                            }
+                            if vgpr_lanes.get(&phi.value) != Some(&next) {
+                                vgpr_lanes.insert(phi.value, next);
+                                lane_changed = true;
+                            }
+                        }
+                        for inst in &block.insts {
+                            if inst.name() != "v_writelane_b32" {
+                                continue;
+                            }
+                            let Some(&(Reg::V(dst_vgpr), dst_val)) =
+                                inst.writes.iter().find(|(reg, _)| matches!(reg, Reg::V(_)))
+                            else {
+                                continue;
+                            };
+                            let sources = super::operands(inst);
+                            let next = if super::emit_stage::valu_plain_no_mods(inst)
+                                && sources.len() >= 2
+                                && let Some(k) =
+                                    resolve_const_lane(inst, &sources[1], const_u32, program.wave64)
+                            {
+                                let mut lat = inst.read(Reg::V(dst_vgpr)).map_or_else(
+                                    || VgprLaneLat::bottom(UnlaunchedBits::Unknown),
+                                    |old| vgpr_state_of(&vgpr_lanes, old),
+                                );
+                                let src_bits =
+                                    read_spill_dword_unlaunched(&state, inst, &sources[0]);
+                                lat.set(k, src_bits);
+                                lat
+                            } else {
+                                // Dynamic lane or modified form demotes all lanes to Unknown.
+                                VgprLaneLat::bottom(UnlaunchedBits::Unknown)
+                            };
+                            if vgpr_lanes.get(&dst_val) != Some(&next) {
+                                vgpr_lanes.insert(dst_val, next);
+                                lane_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for block in &program.blocks {
+                for inst in &block.insts {
+                    if inst.name() != "v_readlane_b32" {
+                        continue;
+                    }
+                    let sources = super::operands(inst);
+                    let next = if super::emit_stage::valu_plain_no_mods(inst)
+                        && sources.len() >= 2
+                        && let Some(k) =
+                            resolve_const_lane(inst, &sources[1], const_u32, program.wave64)
+                        && let Operand::Vector { reg, dwords: 1 } = sources[0]
+                        && let Some(src_val) = inst.read(Reg::V(reg))
+                    {
+                        vgpr_state_of(&vgpr_lanes, src_val).get(k)
+                    } else {
+                        Some(UnlaunchedBits::Unknown)
+                    };
+                    for &(reg, dst_val) in &inst.writes {
+                        let val_next = if matches!(reg, Reg::S(_)) && !is_exec_reg(reg) {
+                            next
+                        } else {
+                            Some(UnlaunchedBits::Unknown)
+                        };
+                        set_state(&mut state, dst_val, val_next, &mut changed);
+                    }
+                }
             }
         }
     }
