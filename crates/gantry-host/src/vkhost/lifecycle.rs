@@ -1,0 +1,911 @@
+//! Resource creation, mapping, initial layout transition flushing, and
+//! deferred release/retirement for [`VkHost`].
+
+use std::sync::MutexGuard;
+
+use ash::vk;
+use gantry_host_api::handle::{BufferId, TextureId, TextureViewId};
+use gantry_host_api::resource::{
+    BufferDesc, Format, MappedRange, TextureDesc, TextureDimension, TextureViewDesc,
+};
+use gantry_host_api::{GpuError, GpuResult};
+
+#[cfg(test)]
+use super::commands::Commands;
+use super::commands::Retired;
+use super::device::{
+    allocation_error, buffer_usage, check_buffer_desc, check_placement, memory_kind, vk_error,
+};
+use super::pipelines::{drain_pipeline_layouts, StaticSamplers, VkPipeline};
+use super::placed::{self, VkBuffer};
+use super::roots::{RetiredRoot, SetSlot};
+use super::swapchain::check_swapchain_view;
+#[cfg(test)]
+use super::textures::TextureTable;
+use super::textures::{
+    check_format_usage_via_partner, check_image_limits, check_texture_desc_with_portability,
+    check_view, full_aspect, image_flags, image_format_list, image_query_error, image_usage,
+    image_view_formats, rgb9e5_partner_plan, rgb9e5_view_partner_refusal,
+    rgb9e5_view_partner_supported, srgb_partner, texture_state, view_usage_for, view_vk_format,
+    vk_format,
+};
+use super::{
+    lock_list, write_set, ImageSpec, PendingTransition, SignaturePayload, Submission, VkHost,
+    VkList, VkTexture, VkView, TRANSITION_PENDING,
+};
+use crate::barriers::{Barriers, ImageWindow, ResourceState as VkState};
+use crate::resources::{Buffer, Placement};
+use crate::sync::barrier as memory_barrier;
+
+/// Every retired list, fence and texture whose submission is at or below
+/// `completed`, a host-timeline value the caller observed. The caller holds
+/// the submission lock, so neither queue can grow while this runs.
+#[cfg(test)]
+pub(super) fn collect_due<P: Copy, S: Copy, I, V>(
+    commands: &mut Commands<P, S>,
+    textures: &mut TextureTable<I, V>,
+    completed: u64,
+) -> (Vec<Retired<P, S>>, Vec<I>) {
+    (commands.due(completed), textures.due(completed))
+}
+
+/// Make every write recorded so far available, and visible to the host and to
+/// later submissions; every host command buffer ends with it.
+pub(super) fn record_visible(device: &ash::Device, cmd: vk::CommandBuffer) {
+    let barriers = [memory_barrier(
+        vk::PipelineStageFlags2::ALL_COMMANDS,
+        vk::AccessFlags2::MEMORY_WRITE,
+        vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+        vk::AccessFlags2::MEMORY_READ
+            | vk::AccessFlags2::MEMORY_WRITE
+            | vk::AccessFlags2::HOST_READ,
+    )];
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&barriers),
+        )
+    };
+}
+
+/// Start a one-time-submit recording in a command buffer in the initial
+/// state.
+pub(super) fn begin_recording(device: &ash::Device, cmd: vk::CommandBuffer) -> GpuResult<()> {
+    let info =
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    unsafe { device.begin_command_buffer(cmd, &info) }.map_err(vk_error)
+}
+
+impl VkHost {
+    /// A command pool on the queue's family and one primary buffer from it.
+    pub(super) fn create_vk_list(&self) -> GpuResult<VkList> {
+        let device = &self.context.device;
+        let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.context.family);
+        let pool = unsafe { device.create_command_pool(&info, None) }.map_err(vk_error)?;
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        match unsafe { device.allocate_command_buffers(&info) } {
+            Ok(buffers) => Ok(VkList {
+                pool,
+                cmd: buffers[0],
+            }),
+            Err(result) => {
+                unsafe { device.destroy_command_pool(pool, None) };
+                Err(vk_error(result))
+            }
+        }
+    }
+
+    pub(super) fn release(&self, item: Retired<VkList, vk::Semaphore>) {
+        let device = &self.context.device;
+        match item {
+            // Destroying the pool frees its command buffer.
+            Retired::List(list) => unsafe { device.destroy_command_pool(list.pool, None) },
+            Retired::Fence(semaphore) => unsafe { device.destroy_semaphore(semaphore, None) },
+        }
+    }
+
+    pub(super) fn prepare_image_spec(
+        &self,
+        desc: &TextureDesc,
+        extra_flags: vk::ImageCreateFlags,
+    ) -> GpuResult<ImageSpec> {
+        let format = check_texture_desc_with_portability(
+            desc,
+            &self.features,
+            &self.context.features.portability_subset,
+        )?;
+        let (instance, pd) = (&self.context.instance, self.context.pd);
+        // RFC 0011 section 6.3: the format's own features answer for each
+        // requested usage first, so a refusal names the format and the usage.
+        // An sRGB/linear pair also lets the partner carry a usage a view
+        // exercises (storage, typically, is linear only): the image is then
+        // created extended-usage, with both formats listed.
+        let offered = self.format_features(format);
+        let reinterpret = self
+            .context
+            .features
+            .portability_subset
+            .allows_image_view_format_reinterpretation();
+        let partner = if reinterpret {
+            srgb_partner(desc.format)
+                .and_then(vk_format)
+                .map(|partner| self.format_features(partner))
+        } else {
+            None
+        };
+        let srgb_extended =
+            check_format_usage_via_partner(desc.format, desc.usage, offered, partner)?;
+        let r64_atomic = desc.format == Format::R32G32Uint
+            && desc.usage.unordered_access
+            && self.r64_storage_atomic_supported()
+            && reinterpret;
+        let rgb9e5_features =
+            if reinterpret && desc.sample_count == 1 && desc.format == Format::R32Uint {
+                self.format_features(vk::Format::E5B9G9R9_UFLOAT_PACK32)
+            } else {
+                vk::FormatFeatureFlags::empty()
+            };
+        let (allow_partner, rgb9e5_extended) =
+            rgb9e5_partner_plan(desc, reinterpret, rgb9e5_features);
+        let extended = srgb_extended || rgb9e5_extended;
+        let (usage, mut flags) = (
+            image_usage(desc.usage),
+            image_flags(desc, extended) | extra_flags,
+        );
+        if !reinterpret || !allow_partner {
+            flags &= !(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
+        }
+        if r64_atomic {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+        }
+        let ty = match desc.dimension {
+            TextureDimension::D1 => vk::ImageType::TYPE_1D,
+            TextureDimension::D2 => vk::ImageType::TYPE_2D,
+            TextureDimension::D3 => vk::ImageType::TYPE_3D,
+        };
+        let tiling = vk::ImageTiling::OPTIMAL;
+        let view_formats = if r64_atomic {
+            Some([vk::Format::R32G32_UINT, vk::Format::R64_UINT])
+        } else if reinterpret && allow_partner {
+            image_view_formats(desc)
+        } else {
+            None
+        };
+        // The query carries the creation's flags and format list, so the
+        // limits are those of the image about to be made.
+        let mut query_list = image_format_list(view_formats.as_ref());
+        let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(ty)
+            .tiling(tiling)
+            .usage(usage)
+            .flags(flags);
+        if view_formats.is_some() {
+            query = query.push_next(&mut query_list);
+        }
+        let mut properties = vk::ImageFormatProperties2::default();
+        unsafe {
+            instance.get_physical_device_image_format_properties2(pd, &query, &mut properties)
+        }
+        .map_err(|result| image_query_error(result, srgb_extended, desc, offered))?;
+        let limits = properties.image_format_properties;
+        check_image_limits(desc, &limits)?;
+        Ok(ImageSpec {
+            format,
+            ty,
+            usage,
+            flags,
+            view_formats,
+        })
+    }
+
+    pub(super) fn release_buffer(&self, buffer: VkBuffer) {
+        if buffer.placed_heap.is_some() {
+            unsafe {
+                self.context
+                    .device
+                    .destroy_buffer(buffer.inner.buffer, None)
+            };
+            // `buffer.placed_heap` drops here, freeing the heap memory once
+            // every bound resource and the HeapId itself are gone.
+        } else {
+            self.allocator.destroy_buffer(buffer.inner);
+        }
+    }
+
+    pub(super) fn release_texture(&self, texture: VkTexture) {
+        // A swapchain image is its swapchain's to destroy.
+        if let Some(allocation) = texture.allocation {
+            unsafe { self.context.device.destroy_image(texture.image, None) };
+            self.allocator.free(allocation);
+        } else if texture.placed_heap.is_some() {
+            unsafe { self.context.device.destroy_image(texture.image, None) };
+        }
+    }
+
+    /// Release every retired list, fence and texture whose submission is at
+    /// or below `completed`. Both queues are collected before the submission
+    /// lock is dropped: every submission and every retirement takes it, so
+    /// nothing submitted after the caller observed `completed` joins a queue
+    /// in between. The objects are released outside the locks.
+    pub(super) fn release_due(&self, mut submission: MutexGuard<'_, Submission>, completed: u64) {
+        // Check under shared read locks first so common submits with empty retired
+        // queues never take exclusive write locks on `roots`/`heaps`/`queries`/`textures`.
+        let roots = if self.roots_read().has_retired() {
+            self.roots_write().due(completed)
+        } else {
+            Vec::new()
+        };
+        let heaps = if self.heaps_read().has_retired() {
+            self.heaps_write().due(completed)
+        } else {
+            Vec::new()
+        };
+        let query_pools = if self.queries_read().has_retired() {
+            self.queries_write().due(completed)
+        } else {
+            Vec::new()
+        };
+        let due = submission.commands.due(completed);
+        let textures = if self.textures_read().has_retired() {
+            self.textures_write().due(completed)
+        } else {
+            Vec::new()
+        };
+        // (RFC 0011 section 6.7) Cross-path copy staging whose submission
+        // has completed.
+        let (staging, keep) = std::mem::take(&mut submission.staging_retired)
+            .into_iter()
+            .partition(|(value, _)| *value <= completed);
+        submission.staging_retired = keep;
+        drop(submission);
+        for (_, buffer) in staging {
+            self.allocator.destroy_buffer(buffer);
+        }
+        for item in due {
+            self.release(item);
+        }
+        for texture in textures {
+            self.release_texture(texture);
+        }
+        for item in roots {
+            self.release_root(item);
+        }
+        // (#177) The memory of heaps destroyed while a submission could read
+        // them.
+        for buffer in heaps {
+            self.allocator.destroy_buffer(buffer);
+        }
+        for pool in query_pools {
+            unsafe { self.context.device.destroy_query_pool(pool, None) };
+        }
+        // (#168) The set's slots retired at or below `completed`, after the
+        // signatures above gave their static samplers back.
+        if let Some(set) = &self.texture_set {
+            write_set(set).due(&self.context.device, completed);
+        }
+    }
+
+    pub(super) fn release_root(&self, item: RetiredRoot<SignaturePayload, VkPipeline>) {
+        let device = &self.context.device;
+        match item {
+            RetiredRoot::Pipeline(pipeline) => unsafe {
+                // Every variant of a graphics pipeline (RFC 0011 section 6.5).
+                // Its layout is shared through `pipeline_layouts` and
+                // destroyed with the host.
+                for variant in pipeline.pipelines() {
+                    device.destroy_pipeline(variant, None);
+                }
+            },
+            RetiredRoot::Signature(Some(samplers)) => self.release_samplers(samplers),
+            RetiredRoot::Signature(None) => {}
+        }
+    }
+
+    /// Let a signature's sampler slots go and destroy its S# table.
+    pub(super) fn release_samplers(&self, samplers: StaticSamplers) {
+        if let Some(set) = &self.texture_set {
+            let mut set = write_set(set);
+            for slot in samplers.slots {
+                set.release_sampler(&self.context.device, slot);
+            }
+        }
+        self.allocator.destroy_buffer(samplers.table);
+    }
+
+    /// Insert `texture` into the table. When it must leave `UNDEFINED` for
+    /// `state` (`None`: it stays there), its barrier is queued instead of
+    /// submitted: the texture carries the never-complete [`TRANSITION_PENDING`]
+    /// `ready` until [`VkHost::flush_transitions`] submits every queued
+    /// barrier at once, so the first barrier's `before` is true by the time
+    /// any later submission runs.
+    pub(super) fn insert_texture(
+        &self,
+        desc: &TextureDesc,
+        texture: VkTexture,
+        state: Option<VkState>,
+    ) -> TextureId {
+        let Some(state) = state else {
+            return self.textures_write().insert(*desc, texture, 0);
+        };
+        let image = texture.image;
+        // The table entry and the queue entry appear together, under the lock
+        // every flush and every destroy takes.
+        let mut submission = self.submission();
+        let id = self
+            .textures_write()
+            .insert(*desc, texture, TRANSITION_PENDING);
+        submission.pending_transitions.push(PendingTransition {
+            texture: id,
+            image,
+            aspect: full_aspect(desc.format),
+            window: ImageWindow {
+                mip_count: desc.mip_levels,
+                layer_count: desc.array_layers,
+                ..ImageWindow::FIRST
+            },
+            state,
+        });
+        id
+    }
+
+    /// Submit every queued initial transition as one standalone submission
+    /// that signals the host timeline, without waiting. Each texture's
+    /// `ready` becomes that value, and the one command list is retired
+    /// against it. Nothing is queued after a failure, so a later flush
+    /// retries the same transitions. A caller holding `submission` calls this
+    /// before anything that makes a texture's image visible to the queue:
+    /// `submit`, `wait_idle` and `destroy_texture`.
+    pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
+        if submission.pending_transitions.is_empty() {
+            return Ok(());
+        }
+        let device = &self.context.device;
+        let list = self.create_vk_list()?;
+        let mut batch = Barriers::new();
+        for pending in &submission.pending_transitions {
+            batch.transition_window(
+                pending.image,
+                pending.aspect,
+                pending.window,
+                None,
+                pending.state,
+            );
+        }
+        let recorded = begin_recording(device, list.cmd).and_then(|()| {
+            batch.record(device, list.cmd);
+            record_visible(device, list.cmd);
+            unsafe { device.end_command_buffer(list.cmd) }.map_err(vk_error)
+        });
+        // The host timeline's value is committed only after the submit
+        // succeeds; otherwise a later wait for it would never return.
+        let value = submission.timeline.next();
+        let submitted = recorded.and_then(|()| {
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(submission.timeline.semaphore())
+                .value(value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let lists = [vk::CommandBufferSubmitInfo::default().command_buffer(list.cmd)];
+            let info = vk::SubmitInfo2::default()
+                .command_buffer_infos(&lists)
+                .signal_semaphore_infos(&signals);
+            self.queue_submit(info)
+                .map_err(|error| self.map_vk_error("initial_transition", error))
+        });
+        if let Err(error) = submitted {
+            // Never submitted, so it can go at once.
+            self.release(Retired::List(list));
+            return Err(error);
+        }
+        submission.timeline.commit(value);
+        submission.commands.retire(value, Retired::List(list));
+        let pending = std::mem::take(&mut submission.pending_transitions);
+        let mut textures = self.textures_write();
+        for pending in pending {
+            textures.set_ready(pending.texture, value);
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_buffer_now(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
+        check_buffer_desc(desc, self.features.max_buffer_bytes)?;
+        let buffer = self
+            .allocator
+            .create_buffer(
+                desc.size,
+                buffer_usage(desc.usage),
+                memory_kind(desc.memory),
+            )
+            .map_err(|error| allocation_error(&error))?;
+        let host_base = buffer.allocation.mapped;
+        if let Err(error) = check_placement(desc, buffer.address, host_base) {
+            self.allocator.destroy_buffer(buffer);
+            return Err(error);
+        }
+        Ok(self.buffers_write().insert_with_address(
+            *desc,
+            host_base,
+            buffer.address,
+            VkBuffer {
+                inner: buffer,
+                placed_heap: None,
+            },
+        ))
+    }
+
+    pub(super) unsafe fn import_host_buffer_now(
+        &self,
+        desc: &BufferDesc,
+        host_ptr: usize,
+    ) -> GpuResult<BufferId> {
+        let Some(align) = self.context.features.external_memory_host_alignment else {
+            return Err(GpuError::Unsupported("host memory import"));
+        };
+        let Some(ext) = self.context.external_memory_host.as_ref() else {
+            return Err(GpuError::Unsupported("host memory import"));
+        };
+        check_buffer_desc(desc, self.features.max_buffer_bytes)?;
+        if host_ptr == 0
+            || !(host_ptr as u64).is_multiple_of(align)
+            || !desc.size.is_multiple_of(align)
+        {
+            return Err(GpuError::InvalidArgument(
+                "host buffer pointer or size is not aligned to minImportedHostPointerAlignment",
+            ));
+        }
+        let buffer = unsafe {
+            self.allocator
+                .import_host_buffer(ext, desc.size, buffer_usage(desc.usage), host_ptr)
+        }
+        .map_err(|error| allocation_error(&error))?;
+        let host_base = buffer.allocation.mapped;
+        if let Err(error) = check_placement(desc, buffer.address, host_base) {
+            self.allocator.destroy_buffer(buffer);
+            return Err(error);
+        }
+        Ok(self.buffers_write().insert_with_address(
+            *desc,
+            host_base,
+            buffer.address,
+            VkBuffer {
+                inner: buffer,
+                placed_heap: None,
+            },
+        ))
+    }
+
+    pub(super) fn destroy_buffer_now(&self, buffer: BufferId) {
+        let released = {
+            let mut buffers = self.buffers_write();
+            let released = buffers.destroy(buffer);
+            self.bump_buf_destroy_epoch();
+            released
+        };
+        if let Some(buffer) = released {
+            self.release_buffer(buffer);
+        }
+    }
+
+    pub(super) fn map_buffer_now(
+        &self,
+        buffer: BufferId,
+        offset: u64,
+        size: u64,
+    ) -> GpuResult<MappedRange<'_>> {
+        let mut table = self.buffers_write();
+        let address = table.map(buffer, offset, size)?;
+        if let Ok(vk_buf) = table.payload(buffer) {
+            if let Some(heap) = vk_buf.placed_heap.as_ref() {
+                if !heap.host_coherent {
+                    let range = placed::mapped_memory_range(
+                        heap.memory,
+                        vk_buf.inner.allocation.offset + offset,
+                        size,
+                        heap.size,
+                        self.context.limits.non_coherent_atom_size,
+                    );
+                    let _ = unsafe {
+                        self.context
+                            .device
+                            .invalidate_mapped_memory_ranges(&[range])
+                    };
+                }
+            }
+        }
+        let token = table.token();
+        // SAFETY: `address` is `offset` bytes into the persistent mapping of
+        // the buffer's allocation, which holds at least `desc.size` bytes, and
+        // `map` checked `offset + size <= desc.size`. The memory is device
+        // memory, not a Rust value. It stays mapped until the matching unmap:
+        // a destroy while mapped is deferred to it, and the range borrows the
+        // host, which releases buffers only in `Drop`. `map` refuses a second
+        // window, so the range is the only one, and it carries this host's
+        // token, which `BufferTable::unmap` checks.
+        Ok(unsafe { MappedRange::new(buffer, offset, size, address as usize, token) })
+    }
+
+    pub(super) fn unmap_buffer_now(&self, range: MappedRange<'_>) {
+        // Coherent memory: the writes are already visible to the device and
+        // device writes to the host, so the unmap is bookkeeping.
+        let released = {
+            let mut buffers = self.buffers_write();
+            if let Ok(vk_buf) = buffers.payload(range.buffer()) {
+                if let Some(heap) = vk_buf.placed_heap.as_ref() {
+                    if !heap.host_coherent {
+                        let flush_range = placed::mapped_memory_range(
+                            heap.memory,
+                            vk_buf.inner.allocation.offset + range.offset(),
+                            range.len(),
+                            heap.size,
+                            self.context.limits.non_coherent_atom_size,
+                        );
+                        let _ = unsafe {
+                            self.context
+                                .device
+                                .flush_mapped_memory_ranges(&[flush_range])
+                        };
+                    }
+                }
+            }
+            let released = buffers.unmap(&range);
+            if released.is_some() {
+                self.bump_buf_destroy_epoch();
+            }
+            released
+        };
+        if let Some(buffer) = released {
+            self.release_buffer(buffer);
+        }
+    }
+
+    pub(super) fn create_texture_now(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        let spec = self.prepare_image_spec(desc, vk::ImageCreateFlags::empty())?;
+        let mut create_list = image_format_list(spec.view_formats.as_ref());
+        let info = vk::ImageCreateInfo::default()
+            .flags(spec.flags)
+            .image_type(spec.ty)
+            .format(spec.format)
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: desc.depth,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(vk::SampleCountFlags::from_raw(desc.sample_count))
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(spec.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let info = if spec.view_formats.is_some() {
+            info.push_next(&mut create_list)
+        } else {
+            info
+        };
+        let device = &self.context.device;
+        let image = unsafe { device.create_image(&info, None) }.map_err(vk_error)?;
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let kind = memory_kind(desc.memory);
+        let allocation = match self
+            .allocator
+            .allocate(requirements, kind, Placement::Optimal)
+        {
+            Ok(allocation) => allocation,
+            Err(error) => {
+                unsafe { device.destroy_image(image, None) };
+                return Err(allocation_error(&error));
+            }
+        };
+        let bound =
+            unsafe { device.bind_image_memory(image, allocation.memory, allocation.offset) };
+        let texture = VkTexture {
+            image,
+            allocation: Some(allocation),
+            placed_heap: None,
+        };
+        let state = bound
+            .map_err(vk_error)
+            .and_then(|()| texture_state(desc.initial_state, desc));
+        match state {
+            Ok(state) => Ok(self.insert_texture(desc, texture, state)),
+            Err(error) => {
+                self.release_texture(texture);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn destroy_texture_now(&self, texture: TextureId) {
+        let mut submission = self.submission();
+        // (#62) A queued transition of this image must reach the queue before
+        // the image goes, or never reach it. When the flush fails, the
+        // transition is dropped here instead: the image then retires against
+        // its pending `ready` (a leak until the host drops, never a use after
+        // free), and no later flush records a barrier on it.
+        let _ = self.flush_transitions(&mut submission);
+        submission
+            .pending_transitions
+            .retain(|pending| pending.texture != texture);
+        let completed = self.completed(&submission);
+        let (image, views) = {
+            let mut textures = self.textures_write();
+            let out = textures.destroy(texture, completed);
+            self.bump_destroy_epoch();
+            out
+        };
+        for view in views.iter().flat_map(VkView::views) {
+            unsafe { self.context.device.destroy_image_view(view, None) };
+        }
+        if let Some(image) = image {
+            self.release_texture(image);
+        }
+        self.release_due(submission, completed);
+        // (#168, #210) Each view's image and storage slots go with it, once no
+        // submission made so far can read them.
+        self.retire_slots(views.iter().flat_map(|view| {
+            view.slot
+                .map(SetSlot::Image)
+                .into_iter()
+                .chain(view.storage_slot.map(SetSlot::StorageImage))
+                .chain(view.storage_slot_r64.map(SetSlot::StorageImage))
+        }));
+    }
+
+    pub(super) fn create_texture_view_now(
+        &self,
+        desc: &TextureViewDesc,
+    ) -> GpuResult<TextureViewId> {
+        let (view, usage) = {
+            let textures = self.textures_read();
+            let (view_type, aspect) = check_view(desc, |id| textures.desc(id), self.cube_arrays)?;
+            let texture = textures.get(desc.texture)?;
+            if texture.swapchain {
+                check_swapchain_view(texture.desc.format, desc.format)?;
+            }
+            // An `A8Unorm` view has the format its texture's path stores, so no
+            // image has views of both paths (RFC 0011 section 6.2).
+            let format = view_vk_format(&texture.desc, desc.format, &self.features.a8)?;
+            // A format different from the image's storage format is format
+            // reinterpretation; portability subset drivers may forbid it.
+            let storage_format = check_texture_desc_with_portability(
+                &texture.desc,
+                &self.features,
+                &self.context.features.portability_subset,
+            )?;
+            if format != storage_format
+                && !self
+                    .context
+                    .features
+                    .portability_subset
+                    .allows_image_view_format_reinterpretation()
+            {
+                return Err(GpuError::Unsupported("image view format reinterpretation"));
+            }
+            if texture.desc.format == Format::R32Uint && desc.format == Format::R9G9B9E5Ufloat {
+                let rgb9e5_features = self.format_features(vk::Format::E5B9G9R9_UFLOAT_PACK32);
+                if !rgb9e5_view_partner_supported(rgb9e5_features) {
+                    return Err(rgb9e5_view_partner_refusal(rgb9e5_features));
+                }
+            }
+            // A view of the sRGB/linear partner keeps only the usages its format
+            // supports (storage, typically, is linear only); a reinterpreted
+            // `R9G9B9E5Ufloat` view over `R32Uint` also strips `STORAGE` and
+            // `COLOR_ATTACHMENT` across all drivers.
+            let features = self.format_features(format);
+            let usage = view_usage_for(
+                texture.desc.format,
+                desc.format,
+                image_usage(texture.desc.usage),
+                features,
+            );
+            if usage.is_empty() {
+                return Err(GpuError::Unsupported("view format"));
+            }
+            let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: desc.base_mip,
+                level_count: desc.mip_count,
+                base_array_layer: desc.base_layer,
+                layer_count: desc.layer_count,
+            };
+            let info = vk::ImageViewCreateInfo::default()
+                .image(texture.payload.image)
+                .view_type(view_type)
+                .format(format)
+                .subresource_range(range)
+                .push_next(&mut usage_info);
+            // Hold only the shared read lock across `vkCreateImageView` so concurrent
+            // readers are never blocked while the image remains guaranteed live.
+            let view =
+                unsafe { self.context.device.create_image_view(&info, None) }.map_err(vk_error)?;
+            (view, usage)
+        };
+        let payload = VkView {
+            view,
+            usage,
+            slot: None,
+            storage_slot: None,
+            slot_view: None,
+            r64_view: None,
+            storage_slot_r64: None,
+        };
+        let mut textures = self.textures_write();
+        if textures.get(desc.texture).is_err() {
+            drop(textures);
+            unsafe { self.context.device.destroy_image_view(view, None) };
+            return Err(GpuError::InvalidHandle);
+        }
+        Ok(textures.insert_view(*desc, payload))
+    }
+
+    pub(super) fn destroy_texture_view_now(&self, view: TextureViewId) {
+        // The texture lock is released before `retire_slots` takes the
+        // submission lock, which comes first in the lock order.
+        let destroyed = {
+            let mut textures = self.textures_write();
+            let out = textures.destroy_view(view);
+            self.bump_destroy_epoch();
+            out
+        };
+        if let Some(view) = destroyed {
+            for owned in view.views() {
+                unsafe { self.context.device.destroy_image_view(owned, None) };
+            }
+            // (#168, #210) The view's image and storage slots go with it.
+            self.retire_slots(
+                view.slot
+                    .map(SetSlot::Image)
+                    .into_iter()
+                    .chain(view.storage_slot.map(SetSlot::StorageImage))
+                    .chain(view.storage_slot_r64.map(SetSlot::StorageImage)),
+            );
+        }
+    }
+}
+
+impl Drop for VkHost {
+    fn drop(&mut self) {
+        // A caller destroys its objects itself; this releases what it leaked
+        // (or what a forgotten range kept mapped) once the device is idle, so
+        // the context never destroys the device under a live object.
+        unsafe {
+            let _ = self.context.device.device_wait_idle();
+        }
+        // (RFC 0013 VH2) The scrub holds each heap's mapping: forget them all
+        // before any heap buffer is released below.
+        if let Some(set) = self.texture_set.as_mut() {
+            set.get_mut()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .forget_heaps();
+        }
+        let leaked = self
+            .buffers
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain();
+        for buffer in leaked {
+            self.release_buffer(buffer);
+        }
+        let (images, views) = self
+            .textures
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain();
+        for view in views.iter().flat_map(VkView::views) {
+            unsafe { self.context.device.destroy_image_view(view, None) };
+        }
+        for texture in images {
+            self.release_texture(texture);
+        }
+        // Placed heaps drop after all buffers and textures bound to them are destroyed.
+        let _placed_heaps: Vec<_> = self
+            .placed_heaps
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain()
+            .collect();
+        let submission = self
+            .submission
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut leaked = submission.commands.drain();
+        // (#62) The device is idle, and every texture below is released
+        // whatever it waited for, so a queued transition is just dropped.
+        submission.pending_transitions.clear();
+        leaked.extend(
+            self.fences
+                .get_mut()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .drain()
+                .into_iter()
+                .map(Retired::Fence),
+        );
+        let mut staging: Vec<Buffer> = std::mem::take(&mut submission.staging_retired)
+            .into_iter()
+            .map(|(_, buffer)| buffer)
+            .collect();
+        for entry_arc in self
+            .lists
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain()
+        {
+            let mut entry = lock_list(&entry_arc);
+            leaked.push(Retired::List(entry.list.payload));
+            staging.extend(entry.staging.drain(..));
+        }
+        let roots = self
+            .roots
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain();
+        let swapchains: Vec<_> = self
+            .swapchains
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain()
+            .collect();
+        // (#177) Heap memory, live or retired; the set's teardown below
+        // destroys the samplers their S#s used.
+        let heaps = self
+            .heaps
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain();
+        let query_pools = self
+            .queries
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain();
+        let clamp_dispatch = self
+            .clamp_dispatch
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        let timeline = submission.timeline.semaphore();
+        for item in leaked {
+            self.release(item);
+        }
+        for buffer in staging {
+            self.allocator.destroy_buffer(buffer);
+        }
+        for buffer in heaps {
+            self.allocator.destroy_buffer(buffer);
+        }
+        for pool in query_pools {
+            unsafe { self.context.device.destroy_query_pool(pool, None) };
+        }
+        // The views over swapchain images went with the texture table above.
+        if let Some(presenter) = &self.presenter {
+            for swapchain in swapchains {
+                self.destroy_vk_swapchain(presenter, swapchain);
+            }
+        }
+        // Signatures give their sampler slots back before the set goes.
+        for item in roots {
+            self.release_root(item);
+        }
+        if let Some(clamp) = clamp_dispatch {
+            clamp.destroy(&self.context.device);
+        }
+        if let Some(set) = self.texture_set.take() {
+            let set = set
+                .into_inner()
+                .unwrap_or_else(|poison| poison.into_inner());
+            set.destroy(&self.context.device, &self.allocator);
+        }
+        self.shader_module_cache.drain(&self.context.device);
+        // Every pipeline is released above, so the shared layouts can go.
+        drain_pipeline_layouts(&mut self.pipeline_layouts, &self.context.device);
+        unsafe {
+            self.context
+                .device
+                .destroy_pipeline_cache(self.pipeline_cache, None);
+            self.context.device.destroy_semaphore(timeline, None);
+        }
+    }
+}

@@ -322,6 +322,268 @@ pub(crate) fn mapped_memory_range(
         .size(range_size)
 }
 
+impl super::VkHost {
+    pub(super) fn buffer_memory_requirements_now(
+        &self,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> GpuResult<gantry_host_api::resource::MemoryRequirements> {
+        super::device::check_buffer_desc(desc, self.features.max_buffer_bytes)?;
+        let size = desc.size.max(1);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(
+                super::device::buffer_usage(desc.usage)
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let device = &self.context.device;
+        let buffer = unsafe { device.create_buffer(&info, None) }.map_err(super::vk_error)?;
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        unsafe { device.destroy_buffer(buffer, None) };
+        let granularity = self.context.limits.buffer_image_granularity.max(1);
+        Ok(gantry_host_api::resource::MemoryRequirements {
+            size: req.size,
+            alignment: req.alignment.max(granularity).max(1),
+        })
+    }
+
+    pub(super) fn texture_memory_requirements_now(
+        &self,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> GpuResult<gantry_host_api::resource::MemoryRequirements> {
+        let spec = self.prepare_image_spec(desc, vk::ImageCreateFlags::ALIAS)?;
+        let mut create_list = super::textures::image_format_list(spec.view_formats.as_ref());
+        let info = vk::ImageCreateInfo::default()
+            .flags(spec.flags)
+            .image_type(spec.ty)
+            .format(spec.format)
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: desc.depth,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(vk::SampleCountFlags::from_raw(desc.sample_count))
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(spec.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let info = if spec.view_formats.is_some() {
+            info.push_next(&mut create_list)
+        } else {
+            info
+        };
+        let device = &self.context.device;
+        let image = unsafe { device.create_image(&info, None) }.map_err(super::vk_error)?;
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        unsafe { device.destroy_image(image, None) };
+        let granularity = self.context.limits.buffer_image_granularity.max(1);
+        Ok(gantry_host_api::resource::MemoryRequirements {
+            size: req.size,
+            alignment: req.alignment.max(granularity).max(1),
+        })
+    }
+
+    pub(super) fn create_placed_heap_now(
+        &self,
+        desc: &MemoryHeapDesc,
+    ) -> GpuResult<gantry_host_api::HeapId> {
+        let mem = unsafe {
+            self.context
+                .instance
+                .get_physical_device_memory_properties(self.context.pd)
+        };
+        let backing = allocate_heap_backing(Arc::clone(&self.context.device), &mem, desc, true)?;
+        Ok(self
+            .placed_heaps
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(backing))
+    }
+
+    pub(super) fn destroy_placed_heap_now(&self, heap: gantry_host_api::HeapId) {
+        let _removed = self
+            .placed_heaps
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(heap);
+    }
+
+    pub(super) fn create_placed_buffer_now(
+        &self,
+        heap: gantry_host_api::HeapId,
+        offset: u64,
+        desc: &gantry_host_api::resource::BufferDesc,
+    ) -> GpuResult<gantry_host_api::BufferId> {
+        let backing = Arc::clone(
+            self.placed_heaps
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(heap)?,
+        );
+        super::device::check_buffer_desc(desc, self.features.max_buffer_bytes)?;
+        if desc.memory != backing.memory_class {
+            return Err(GpuError::InvalidArgument(
+                "placed buffer memory class mismatch",
+            ));
+        }
+        let size = desc.size.max(1);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(
+                super::device::buffer_usage(desc.usage)
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let device = &self.context.device;
+        let vk_buf = unsafe { device.create_buffer(&info, None) }.map_err(super::vk_error)?;
+        let req = unsafe { device.get_buffer_memory_requirements(vk_buf) };
+        if backing.memory_type_index >= 32
+            || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
+        {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(GpuError::InvalidArgument(
+                "placed buffer is incompatible with heap memory type",
+            ));
+        }
+        let granularity = self.context.limits.buffer_image_granularity.max(1);
+        let align = req.alignment.max(granularity).max(1);
+        if offset % align != 0 {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(GpuError::InvalidArgument(
+                "placed buffer offset is not aligned",
+            ));
+        }
+        let Some(end) = offset.checked_add(req.size) else {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(GpuError::OutOfRange);
+        };
+        if end > backing.size {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(GpuError::OutOfRange);
+        }
+        if let Err(err) = unsafe { device.bind_buffer_memory(vk_buf, backing.memory, offset) } {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(super::vk_error(err));
+        }
+        let address = unsafe {
+            device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(vk_buf))
+        };
+        let host_base = backing.mapped.map(|base| base + offset);
+        if let Err(err) = super::device::check_placement(desc, address, host_base) {
+            unsafe { device.destroy_buffer(vk_buf, None) };
+            return Err(err);
+        }
+        let buffer = Buffer {
+            buffer: vk_buf,
+            allocation: crate::resources::Allocation {
+                block: u32::MAX,
+                offset,
+                size: req.size,
+                memory: backing.memory,
+                mapped: host_base,
+            },
+            size,
+            address,
+        };
+        Ok(self.buffers_write().insert_with_address(
+            *desc,
+            host_base,
+            address,
+            VkBuffer {
+                inner: buffer,
+                placed_heap: Some(backing),
+            },
+        ))
+    }
+
+    pub(super) fn create_placed_texture_now(
+        &self,
+        heap: gantry_host_api::HeapId,
+        offset: u64,
+        desc: &gantry_host_api::resource::TextureDesc,
+    ) -> GpuResult<gantry_host_api::TextureId> {
+        let backing = Arc::clone(
+            self.placed_heaps
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(heap)?,
+        );
+        if desc.memory != backing.memory_class {
+            return Err(GpuError::InvalidArgument(
+                "placed texture memory class mismatch",
+            ));
+        }
+        let spec = self.prepare_image_spec(desc, vk::ImageCreateFlags::ALIAS)?;
+        let mut create_list = super::textures::image_format_list(spec.view_formats.as_ref());
+        let info = vk::ImageCreateInfo::default()
+            .flags(spec.flags)
+            .image_type(spec.ty)
+            .format(spec.format)
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: desc.depth,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(vk::SampleCountFlags::from_raw(desc.sample_count))
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(spec.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let info = if spec.view_formats.is_some() {
+            info.push_next(&mut create_list)
+        } else {
+            info
+        };
+        let device = &self.context.device;
+        let image = unsafe { device.create_image(&info, None) }.map_err(super::vk_error)?;
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        if backing.memory_type_index >= 32
+            || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
+        {
+            unsafe { device.destroy_image(image, None) };
+            return Err(GpuError::InvalidArgument(
+                "placed texture is incompatible with heap memory type",
+            ));
+        }
+        let granularity = self.context.limits.buffer_image_granularity.max(1);
+        let align = req.alignment.max(granularity).max(1);
+        if offset % align != 0 {
+            unsafe { device.destroy_image(image, None) };
+            return Err(GpuError::InvalidArgument(
+                "placed texture offset is not aligned",
+            ));
+        }
+        let Some(end) = offset.checked_add(req.size) else {
+            unsafe { device.destroy_image(image, None) };
+            return Err(GpuError::OutOfRange);
+        };
+        if end > backing.size {
+            unsafe { device.destroy_image(image, None) };
+            return Err(GpuError::OutOfRange);
+        }
+        let bound = unsafe { device.bind_image_memory(image, backing.memory, offset) };
+        let texture = super::VkTexture {
+            image,
+            allocation: None,
+            placed_heap: Some(backing),
+        };
+        let state = bound
+            .map_err(super::vk_error)
+            .and_then(|()| super::textures::texture_state(desc.initial_state, desc));
+        match state {
+            Ok(state) => Ok(self.insert_texture(desc, texture, state)),
+            Err(error) => {
+                self.release_texture(texture);
+                Err(error)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
