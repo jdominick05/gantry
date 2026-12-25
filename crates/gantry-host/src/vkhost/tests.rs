@@ -507,6 +507,12 @@ fn the_budget_sums_device_local_heaps_only() {
     };
     memory.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
     memory.memory_heaps[2].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    let mut usage = [0u64; vk::MAX_MEMORY_HEAPS];
+    usage[0] = 4 << 30;
+    usage[1] = 10 << 30;
+    usage[2] = 64 << 20;
+    // A heap past the count is not a heap.
+    usage[3] = 1 << 40;
     let mut budget = [0u64; vk::MAX_MEMORY_HEAPS];
     budget[0] = 16 << 30;
     budget[1] = 32 << 30;
@@ -515,8 +521,47 @@ fn the_budget_sums_device_local_heaps_only() {
     budget[3] = 1 << 40;
     memory.memory_heaps[3].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
     assert_eq!(
-        device_local_budget(&memory, &budget),
-        (16 << 30) + (256 << 20)
+        device_local_memory_budget_usage(&memory, &usage, &budget),
+        MemoryBudgetUsage {
+            device_local_usage: (4 << 30) + (64 << 20),
+            device_local_budget: (16 << 30) + (256 << 20),
+        }
+    );
+
+    // A device with no DEVICE_LOCAL heaps sums to (0, 0).
+    let mut host_only = vk::PhysicalDeviceMemoryProperties {
+        memory_heap_count: 2,
+        ..Default::default()
+    };
+    host_only.memory_heaps[0].flags = vk::MemoryHeapFlags::empty();
+    host_only.memory_heaps[1].flags = vk::MemoryHeapFlags::MULTI_INSTANCE;
+    assert_eq!(
+        device_local_memory_budget_usage(&host_only, &usage, &budget),
+        MemoryBudgetUsage {
+            device_local_usage: 0,
+            device_local_budget: 0,
+        }
+    );
+
+    // Saturating addition prevents overflow across multiple DEVICE_LOCAL heaps.
+    let mut saturating = vk::PhysicalDeviceMemoryProperties {
+        memory_heap_count: 2,
+        ..Default::default()
+    };
+    saturating.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    saturating.memory_heaps[1].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    let mut large_usage = [0u64; vk::MAX_MEMORY_HEAPS];
+    large_usage[0] = u64::MAX - 10;
+    large_usage[1] = 100;
+    let mut large_budget = [0u64; vk::MAX_MEMORY_HEAPS];
+    large_budget[0] = u64::MAX - 5;
+    large_budget[1] = 50;
+    assert_eq!(
+        device_local_memory_budget_usage(&saturating, &large_usage, &large_budget),
+        MemoryBudgetUsage {
+            device_local_usage: u64::MAX,
+            device_local_budget: u64::MAX,
+        }
     );
 }
 
