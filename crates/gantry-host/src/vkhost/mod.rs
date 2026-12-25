@@ -741,6 +741,7 @@ impl VkHost {
             color_samples: limits.framebuffer_color_sample_counts,
             depth_samples: limits.framebuffer_depth_sample_counts,
             stencil_samples: limits.framebuffer_stencil_sample_counts,
+            no_attachments_samples: limits.framebuffer_no_attachments_sample_counts,
             depth_clamp: enabled.depth_clamp == vk::TRUE,
             fill_mode_non_solid: enabled.fill_mode_non_solid == vk::TRUE,
             independent_blend: enabled.independent_blend == vk::TRUE,

@@ -356,11 +356,9 @@ pub(crate) fn check_pass_shape_slots(
     render_targets: &[Option<RenderTargetState>],
     depth_format: Option<Format>,
 ) -> GpuResult<()> {
+    let _ = render_targets;
     if !is_supported_sample_count(sample_count) {
         return Err(GpuError::InvalidArgument("unsupported sample count"));
-    }
-    if !render_targets.iter().any(Option::is_some) && depth_format.is_none() {
-        return Err(GpuError::InvalidArgument("pipeline has no attachments"));
     }
     if depth_format.is_some_and(|format| !format.is_depth()) {
         return Err(GpuError::InvalidArgument("depth format is not depth"));

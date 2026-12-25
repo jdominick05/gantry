@@ -2892,10 +2892,7 @@ fn the_mock_rows_run_first_in_its_order() {
         render_targets: &[],
         ..desc
     };
-    assert_eq!(
-        check_graphics(&bare),
-        invalid("pipeline has no attachments")
-    );
+    assert_eq!(check_graphics(&bare), Ok(()));
     let not_depth = GraphicsPipelineDesc {
         depth_format: Some(Format::R32Float),
         ..desc
@@ -2948,6 +2945,7 @@ fn caps() -> GraphicsCaps {
         color_samples: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
         depth_samples: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
         stencil_samples: vk::SampleCountFlags::TYPE_1,
+        no_attachments_samples: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
         depth_clamp: true,
         fill_mode_non_solid: true,
         independent_blend: true,

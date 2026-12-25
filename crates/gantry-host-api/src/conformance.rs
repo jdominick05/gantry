@@ -552,6 +552,7 @@ const CASES: &[Entry] = &cases![
     Contract read_only_depth_attachment_rules,
     Contract placed_resources_follow_their_flag,
     Contract transfer_clears_and_resolve_follow_their_flag,
+    Contract attachmentless_pipelines_and_passes_require_an_explicit_area,
 ];
 
 /// Run each case the profile covers on its own fresh host, printing its name
@@ -8901,6 +8902,136 @@ fn transfer_clears_and_resolve_follow_their_flag(cx: &Cx<'_>) {
     host.destroy_buffer(buf);
 }
 
+/// Attachment-less graphics pipelines and render passes (#163): a pipeline
+/// with no colour or depth attachments is accepted, an attachment-less render
+/// pass requires a non-empty explicit render area and defaults to 1 sample,
+/// and mismatched sample counts or attachments are refused at draw time.
+fn attachmentless_pipelines_and_passes_require_an_explicit_area(cx: &Cx<'_>) {
+    let host = cx.host;
+    let sig_desc = RootSignatureDesc::new(&[]);
+    let sig = host.create_root_signature(&sig_desc).unwrap();
+    let dxil: [u8; 4] = *b"DXBC";
+    let vs = cx.shader(
+        ShaderStage::Vertex,
+        ShaderCode::Dxil(&dxil),
+        "vs",
+        &sig_desc,
+    );
+    let fs = cx.shader(
+        ShaderStage::Fragment,
+        ShaderCode::Dxil(&dxil),
+        "ps",
+        &sig_desc,
+    );
+    let base = GraphicsPipelineDesc {
+        root_signature: sig,
+        vertex: vs.desc(),
+        fragment: fs.desc(),
+        vertices: &[],
+        topology: PrimitiveTopology::TriangleList,
+        render_targets: &[],
+        depth_format: None,
+        depth: DepthState::disabled(),
+        raster: RasterState::default(),
+        sample_count: 1,
+    };
+
+    // Sample count validation still runs first even without attachments.
+    cx.refused(
+        host.create_graphics_pipeline(&GraphicsPipelineDesc {
+            sample_count: 3,
+            ..base
+        }),
+        GpuError::InvalidArgument("unsupported sample count"),
+    );
+
+    let pipe1 = cx.supported(host.create_graphics_pipeline(&base));
+    let pipe4 = cx.supported(host.create_graphics_pipeline(&GraphicsPipelineDesc {
+        sample_count: 4,
+        ..base
+    }));
+    let color_targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+    let pipe_color = cx.supported(host.create_graphics_pipeline(&GraphicsPipelineDesc {
+        render_targets: &color_targets,
+        ..base
+    }));
+
+    let list = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(list).unwrap();
+
+    // No attachments without an explicit area stays refused.
+    cx.refused_as(
+        host.begin_render_pass(list, &RenderPassDesc::color(&[])),
+        GpuError::InvalidArgument("render pass has no attachments"),
+    );
+    // Zero-width or zero-height explicit areas stay refused.
+    cx.refused_as(
+        host.begin_render_pass(
+            list,
+            &RenderPassDesc::color(&[]).in_area(Rect::new(0, 0, 0, 64)),
+        ),
+        GpuError::InvalidArgument("empty render area"),
+    );
+    cx.refused_as(
+        host.begin_render_pass(
+            list,
+            &RenderPassDesc::color(&[]).in_area(Rect::new(0, 0, 64, 0)),
+        ),
+        GpuError::InvalidArgument("empty render area"),
+    );
+
+    // An explicit non-empty render area starts a 1-sample attachment-less pass.
+    host.begin_render_pass(
+        list,
+        &RenderPassDesc::color(&[]).in_area(Rect::new(0, 0, 64, 64)),
+    )
+    .unwrap();
+    host.set_viewports(list, &[Viewport::new(0.0, 0.0, 64.0, 64.0)])
+        .unwrap();
+    host.set_scissors(list, &[ScissorRect::new(0, 0, 64, 64)])
+        .unwrap();
+
+    if let Some(pipe4) = pipe4 {
+        host.bind_graphics_pipeline(list, pipe4).unwrap();
+        cx.refused_as(
+            host.draw(list, DrawArgs::new(3)),
+            GpuError::InvalidArgument("draw sample count does not match the pass"),
+        );
+    }
+    if let Some(pipe_color) = pipe_color {
+        host.bind_graphics_pipeline(list, pipe_color).unwrap();
+        cx.refused_as(
+            host.draw(list, DrawArgs::new(3)),
+            GpuError::InvalidArgument("draw attachments do not match the pipeline"),
+        );
+    }
+    if let Some(pipe1) = pipe1 {
+        host.bind_graphics_pipeline(list, pipe1).unwrap();
+        host.draw(list, DrawArgs::new(3)).unwrap();
+    }
+
+    host.end_render_pass(list).unwrap();
+    host.end_command_list(list).unwrap();
+
+    let fence = host.create_fence(0).unwrap();
+    host.submit(&SubmitDesc::new(&[list]).signalling(fence, 1))
+        .unwrap();
+    host.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+
+    host.destroy_fence(fence);
+    host.destroy_command_list(list);
+    if let Some(pipe_color) = pipe_color {
+        host.destroy_graphics_pipeline(pipe_color);
+    }
+    if let Some(pipe4) = pipe4 {
+        host.destroy_graphics_pipeline(pipe4);
+    }
+    if let Some(pipe1) = pipe1 {
+        host.destroy_graphics_pipeline(pipe1);
+    }
+    host.destroy_root_signature(sig);
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -9154,7 +9285,7 @@ mod tests {
     /// blending, #227, standard vertex formats, #229, and optional compute
     /// subgroup size, #238, the sampler mirror-once flag, #274, and the
     /// mesh-shader group, RFC 0014 H1).
-    const EVERY_CASE: [&str; 49] = [
+    const EVERY_CASE: [&str; 50] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -9204,6 +9335,7 @@ mod tests {
         "read_only_depth_attachment_rules",
         "placed_resources_follow_their_flag",
         "transfer_clears_and_resolve_follow_their_flag",
+        "attachmentless_pipelines_and_passes_require_an_explicit_area",
     ];
 
     /// The cases the portable profile runs: the documented contract.
@@ -9215,7 +9347,7 @@ mod tests {
     /// optional compute subgroup size, optional graphics subgroup size,
     /// structured buffer views, extended uncompressed and BC1-BC7 formats,
     /// and RFC 0014's mesh-shader group.
-    const PORTABLE: [&str; 37] = [
+    const PORTABLE: [&str; 38] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -9253,6 +9385,7 @@ mod tests {
         "read_only_depth_attachment_rules",
         "placed_resources_follow_their_flag",
         "transfer_clears_and_resolve_follow_their_flag",
+        "attachmentless_pipelines_and_passes_require_an_explicit_area",
     ];
 
     #[test]
