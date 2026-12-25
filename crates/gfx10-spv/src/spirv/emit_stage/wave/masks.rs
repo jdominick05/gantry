@@ -413,6 +413,13 @@ impl StageEmit<'_> {
                 what: "pc pointer read as data",
             });
         }
+        let resolve_u32 = |val: Value| -> Result<u32, ShaderError> {
+            if self.is_uninit_entry_ordinary_sgpr(val) {
+                Ok(self.zero)
+            } else {
+                self.slot(val, offset)
+            }
+        };
         let lo_is_bool = self.ty(arm_lo) == Ty::Bool;
         let hi_is_bool = arm_hi.is_some_and(|hi| self.ty(hi) == Ty::Bool);
         if self.program.wave64 && (lo_is_bool || hi_is_bool) {
@@ -442,7 +449,7 @@ impl StageEmit<'_> {
                         return Ok(self.true_id);
                     }
                 }
-                let word = self.slot(val, offset)?;
+                let word = resolve_u32(val)?;
                 let shifted = writer.id();
                 writer.op(
                     OP_SHIFT_RIGHT_LOGICAL,
@@ -479,13 +486,13 @@ impl StageEmit<'_> {
             writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, id]);
             return Ok(());
         }
-        let lo_id = self.slot(arm_lo, offset)?;
+        let lo_id = resolve_u32(arm_lo)?;
         let hi_id = if self.program.wave64 {
             let hi = arm_hi.ok_or(ShaderError::Unsupported {
                 offset,
                 what: "phi mask",
             })?;
-            self.slot(hi, offset)?
+            resolve_u32(hi)?
         } else {
             lo_id
         };

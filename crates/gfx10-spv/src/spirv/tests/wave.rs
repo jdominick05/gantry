@@ -915,7 +915,13 @@ fn high_mask_halves_and_cross_half_moves_are_refused() {
     // v0 = 0 ; vcc = (0 == v0) ; v_mov_b32 v1, 0 ; v_add_nc_u32 v1, vcc_hi, v1:
     // lane 32-63's bits (wave64 defines the high half), not this invocation's.
     let program = build(
-        &[0x7E00_0280, 0x7D84_0080, 0x7E02_0280, 0x4A02_026B, 0xBF81_0000],
+        &[
+            0x7E00_0280,
+            0x7D84_0080,
+            0x7E02_0280,
+            0x4A02_026B,
+            0xBF81_0000,
+        ],
         true,
     );
     assert_eq!(compute_refusal(&program, 0), "raw mask read");
@@ -4356,7 +4362,10 @@ fn wave64_unspill_odd_typed_f32_u32_pair_via_s_mov_b64() {
         [0xBE80_03FF | (sdst << 16), lit]
     }
     const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
-        [0xD500_0000 | (op << 16) | vdst, (src2 << 18) | (src1 << 9) | src0]
+        [
+            0xD500_0000 | (op << 16) | vdst,
+            (src2 << 18) | (src1 << 9) | src0,
+        ]
     }
     const OUT: u64 = 0x1_0000_0000;
 
@@ -4413,4 +4422,479 @@ fn wave64_unspill_odd_typed_f32_u32_pair_via_s_mov_b64() {
     let want_f = f_a * f_b + f_c;
     assert_eq!(f32::from_bits(mem[&OUT]), want_f);
     assert_eq!(mem[&(OUT + 4)], tag);
+}
+
+#[test]
+fn entry_scc_phi_merges_with_scc_writer_across_wave_widths() {
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+    }
+    const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0
+    }
+    const OUT: u64 = 0x1_0000_0000;
+
+    // 1. Live `Reg::Scc` phi joining an entry-reaching path (branches on VCC
+    //    without writing SCC) with a path writing SCC (`s_cmp_eq_u32 s3, 1`),
+    //    consumed by `s_cselect_b32`.
+    let cselect_words = [
+        vop1(1, 0, 128),                   // v0 = 0
+        0x7D84_0002,                       // v_cmp_eq_u32 vcc, s2, v0 (true iff s2 == 0)
+        0xBF86_0001,                       // s_cbranch_vccz -> merge (skip s_cmp_eq_u32)
+        sopc(6, 3, 129),                   // s_cmp_eq_u32 s3, 1 (writes SCC)
+        sop2(0x0A, 4, 128 + 10, 128 + 20), // s_cselect_b32 s4, 10, 20
+        vop1(1, 1, 4),                     // v1 = s4
+        0xDC70_8000,                       // global_store_dword v0, v1, s[0:1]
+        0x0000_0100,
+        0xBF81_0000,
+    ];
+    // 2. Same entry-reaching `Reg::Scc` phi consumed by `s_cbranch_scc1`.
+    let cbranch_words = [
+        vop1(1, 0, 128),      // v0 = 0
+        vop1(1, 1, 128 + 7),  // v1 = 7
+        0x7D84_0002,          // v_cmp_eq_u32 vcc, s2, v0
+        0xBF86_0001,          // s_cbranch_vccz -> merge
+        sopc(6, 3, 129),      // s_cmp_eq_u32 s3, 1
+        0xBF85_0001,          // s_cbranch_scc1 -> taken (+1 -> v1 = 42)
+        0xBF82_0001,          // s_branch -> store (+1)
+        vop1(1, 1, 128 + 42), // v1 = 42
+        0xDC70_8000,          // global_store_dword v0, v1, s[0:1]
+        0x0000_0100,
+        0xBF81_0000,
+    ];
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        let prog_sel = build(&cselect_words, wave64);
+        let mod_sel = emit_compute(&prog_sel, &no_io(), 4, [width, 1, 1])
+            .expect("entry SCC phi + s_cselect_b32 must emit cleanly");
+        dump_module(&format!("entry_scc_phi_cselect_w{width}"), &mod_sel.words);
+        for (s2, s3, want) in [(0u32, 1u32, 10u32), (0, 0, 20), (1, 1, 20)] {
+            let mut mem = std::collections::BTreeMap::new();
+            eval_spirv_wave(
+                &mod_sel.words,
+                &[OUT as u32, (OUT >> 32) as u32, s2, s3],
+                width as usize,
+                &mut mem,
+            );
+            assert_eq!(mem[&OUT], want, "cselect w{width} s2={s2} s3={s3}");
+        }
+
+        let prog_br = build(&cbranch_words, wave64);
+        let mod_br = emit_compute(&prog_br, &no_io(), 4, [width, 1, 1])
+            .expect("entry SCC phi + s_cbranch_scc1 must emit cleanly");
+        dump_module(&format!("entry_scc_phi_cbranch_w{width}"), &mod_br.words);
+        for (s2, s3, want) in [(0u32, 1u32, 42u32), (0, 0, 7), (1, 1, 7)] {
+            let mut mem = std::collections::BTreeMap::new();
+            eval_spirv_wave(
+                &mod_br.words,
+                &[OUT as u32, (OUT >> 32) as u32, s2, s3],
+                width as usize,
+                &mut mem,
+            );
+            assert_eq!(mem[&OUT], want, "cbranch w{width} s2={s2} s3={s3}");
+        }
+    }
+
+    // 3. Negative control: directly reading uninitialized entry SCC without a
+    //    phi must still refuse cleanly.
+    let direct_uninit_scc = [
+        vop1(1, 0, 128),
+        sop2(0x0A, 4, 128 + 10, 128 + 20), // s_cselect_b32 reading uninit SCC
+        vop1(1, 1, 4),
+        0xDC70_8000,
+        0x0000_0100,
+        0xBF81_0000,
+    ];
+    assert_eq!(
+        compute_refusal(&build(&direct_uninit_scc, false), 2),
+        "scc operand is not defined"
+    );
+}
+
+#[test]
+fn compute_vcc_bool_phi_accepts_non_constant_u32_arm_while_graphics_refuses() {
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+    }
+    const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+    }
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0
+    }
+    const OUT: u64 = 0x1_0000_0000;
+
+    // 1. Wave32 compute: VCC Ty::Bool phi joining `v_cmp_gt_u32 vcc, 4, v0`
+    //    and non-constant `s_mov_b32 vcc_lo, s3`, lowered via per-lane bit
+    //    extraction (`put_int_to_mask_phi_arm`) with zero subgroup ballots.
+    let w32_words = [
+        vop1(1, 1, 128 + 10),      // v1 = 10
+        vop1(1, 2, 128 + 20),      // v2 = 20
+        sopc(6, 2, 128),           // s_cmp_eq_u32 s2, 0
+        0xBF84_0002,               // s_cbranch_scc0 -> else (+2)
+        0x7D88_0084,               // v_cmp_gt_u32 vcc, 4, v0 (lanes < 4)
+        0xBF82_0001,               // s_branch -> merge (+1)
+        sop1(3, 106, 3),           // s_mov_b32 vcc_lo, s3 (non-constant U32)
+        vop2(0x01, 3, 256 + 1, 2), // v_cndmask_b32 v3, v1, v2, vcc
+        0x3408_0082,               // v_lshlrev_b32 v4, 2, v0
+        0xDC70_8000,               // global_store_dword v4, v3, s[0:1]
+        0x0000_0304,
+        0xBF81_0000,
+    ];
+    let p32 = build(&w32_words, false);
+    let m32 = emit_compute(&p32, &thread_id_io(&p32), 4, [32, 1, 1])
+        .expect("wave32 compute VCC phi with non-constant s3 must emit");
+    assert!(!m32.uses_subgroup_ballot);
+    assert_eq!(m32.required_subgroup_size, Some(32));
+    dump_module("compute_vcc_nonconst_phi_w32", &m32.words);
+    let mask_lo = 0x5555_AAAAu32;
+    for (s2, want_mask) in [(0u32, 0x0000_000Fu32), (1, mask_lo)] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &m32.words,
+            &[OUT as u32, (OUT >> 32) as u32, s2, mask_lo],
+            32,
+            &mut mem,
+        );
+        for lane in 0..32u32 {
+            let want = if ((want_mask >> lane) & 1) != 0 {
+                20
+            } else {
+                10
+            };
+            assert_eq!(
+                mem[&(OUT + u64::from(lane * 4))],
+                want,
+                "w32 s2={s2} lane={lane}"
+            );
+        }
+    }
+
+    // 2. Wave64 compute: VCC Ty::Bool phi joining `v_cmp_gt_u32 vcc, 4, v0`
+    //    and non-constant `(vcc_lo = s3, vcc_hi = s4)`.
+    let w64_words = [
+        vop1(1, 1, 128 + 10),      // v1 = 10
+        vop1(1, 2, 128 + 20),      // v2 = 20
+        sopc(6, 2, 128),           // s_cmp_eq_u32 s2, 0
+        0xBF84_0002,               // s_cbranch_scc0 -> else (+2)
+        0x7D88_0084,               // v_cmp_gt_u32 vcc, 4, v0 (lanes < 4)
+        0xBF82_0002,               // s_branch -> merge (+2)
+        sop1(3, 106, 3),           // s_mov_b32 vcc_lo, s3
+        sop1(3, 107, 4),           // s_mov_b32 vcc_hi, s4
+        vop2(0x01, 3, 256 + 1, 2), // v_cndmask_b32 v3, v1, v2, vcc
+        0x3408_0082,               // v_lshlrev_b32 v4, 2, v0
+        0xDC70_8000,               // global_store_dword v4, v3, s[0:1]
+        0x0000_0304,
+        0xBF81_0000,
+    ];
+    let p64 = build(&w64_words, true);
+    let m64 = emit_compute(&p64, &thread_id_io(&p64), 5, [64, 1, 1])
+        .expect("wave64 compute VCC phi with non-constant s3/s4 must emit");
+    assert!(!m64.uses_subgroup_ballot);
+    assert_eq!(m64.required_subgroup_size, Some(64));
+    dump_module("compute_vcc_nonconst_phi_w64", &m64.words);
+    let lo64 = 0x1234_5678u32;
+    let hi64 = 0x9ABC_DEF0u32;
+    for (s2, want_bits) in [
+        (0u32, 0x0000_000Fu64),
+        (1, u64::from(lo64) | (u64::from(hi64) << 32)),
+    ] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &m64.words,
+            &[OUT as u32, (OUT >> 32) as u32, s2, lo64, hi64],
+            64,
+            &mut mem,
+        );
+        for lane in 0..64u32 {
+            let want = if ((want_bits >> lane) & 1) != 0 {
+                20
+            } else {
+                10
+            };
+            assert_eq!(
+                mem[&(OUT + u64::from(lane * 4))],
+                want,
+                "w64 s2={s2} lane={lane}"
+            );
+        }
+    }
+
+    // 3. Negative controls: graphics stages (Fragment & Vertex) must still
+    //    refuse a non-constant Ty::U32 arm into a Ty::Bool VCC phi as "phi mask",
+    //    while continuing to accept a constant-0 arm cleanly.
+    let gfx_root = RootBlock::layout(&[RootShape::Constants(2)], false).expect("root");
+    let gfx_bind = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+    ];
+    let frag_nonconst_words = [
+        vop1(1, 0, 128),           // v0 = 0
+        vop1(1, 1, 242),           // v1 = 1.0
+        vop1(1, 2, 128),           // v2 = 0.0
+        sopc(6, 0, 128),           // s_cmp_eq_u32 s0, 0
+        0xBF84_0002,               // s_cbranch_scc0 -> else (+2)
+        0x7D84_0080,               // v_cmp_eq_u32 vcc, 0, v0
+        0xBF82_0001,               // s_branch -> merge (+1)
+        sop1(3, 106, 1),           // s_mov_b32 vcc_lo, s1 (non-constant!)
+        vop2(0x01, 3, 256 + 1, 2), // v_cndmask_b32 v3, v1, v2, vcc
+        0xF800_180F,               // exp mrt0 v3, v3, v3, v3 done vm
+        0x0303_0303,
+        0xBF81_0000,
+    ];
+    let frag_nonconst = build(&frag_nonconst_words, false);
+    let frag_err = emit_fragment_root(&frag_nonconst, &no_io(), &gfx_root, &gfx_bind)
+        .expect_err("fragment must still refuse non-constant VCC phi arm");
+    assert!(
+        matches!(
+            frag_err,
+            ShaderError::Unsupported {
+                what: "phi mask",
+                ..
+            }
+        ),
+        "expected phi mask in fragment, got {frag_err:?}"
+    );
+
+    let vert_nonconst_words = [
+        vop1(1, 0, 128),
+        vop1(1, 1, 242),
+        vop1(1, 2, 128),
+        sopc(6, 0, 128),
+        0xBF84_0002,
+        0x7D84_0080,
+        0xBF82_0001,
+        sop1(3, 106, 1),
+        vop2(0x01, 3, 256 + 1, 2),
+        0xF800_08CF, // exp pos0 v3, v3, v3, v3 done
+        0x0303_0303,
+        0xBF81_0000,
+    ];
+    let vert_nonconst = build(&vert_nonconst_words, false);
+    let vert_err = emit_vertex_root(
+        &vert_nonconst,
+        &no_io(),
+        &gfx_root,
+        &gfx_bind,
+        VertexOptions::default(),
+    )
+    .expect_err("vertex must still refuse non-constant VCC phi arm");
+    assert!(
+        matches!(
+            vert_err,
+            ShaderError::Unsupported {
+                what: "phi mask",
+                ..
+            }
+        ),
+        "expected phi mask in vertex, got {vert_err:?}"
+    );
+
+    // Positive control in Fragment: `s_mov_b64 vcc, 0` (inline constant 0
+    // mask) still emits cleanly with zero subgroup reads/ballots.
+    let mut frag_const_words = frag_nonconst_words;
+    frag_const_words[7] = sop1(4, 106, 128); // s_mov_b64 vcc, 0
+    let frag_const = build(&frag_const_words, false);
+    let frag_const_mod = emit_fragment_root(&frag_const, &no_io(), &gfx_root, &gfx_bind)
+        .expect("fragment constant-0 VCC phi arm must emit cleanly");
+    assert!(!frag_const_mod.uses_subgroup_ballot);
+    assert_eq!(frag_const_mod.required_subgroup_size, None);
+    dump_module("fragment_vcc_const_zero_phi_w32", &frag_const_mod.words);
+}
+
+#[test]
+fn wave64_mask_phi_uninit_entry_sgpr_partner_resolves_to_zero_and_negatives_refuse() {
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+    }
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0
+    }
+    const OUT: u64 = 0x1_0000_0000;
+
+    // 1. Positive (even defined, odd partner uninitialized entry SGPR s5 -> 0u).
+    let lo_def_hi_uninit = [
+        vop1(1, 1, 128 + 10), // v1 = 10
+        vop1(1, 2, 128 + 20), // v2 = 20
+        sopc(6, 2, 128),      // s_cmp_eq_u32 s2, 0
+        0xBF84_0003,          // s_cbranch_scc0 -> else (+3)
+        0xD4C4_0004,          // v_cmp_gt_u32 s[4:5], 5, v0 (lanes < 5)
+        0x0002_0085,
+        0xBF82_0001,   // s_branch -> merge (+1)
+        sop1(3, 4, 3), // s_mov_b32 s4, s3 (s5 left uninitialized from entry!)
+        0xD501_0003,   // v_cndmask_b32 v3, v1, v2, s[4:5]
+        (4 << 18) | (258 << 9) | 257,
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xDC70_8000, // global_store_dword v4, v3, s[0:1]
+        0x0000_0304,
+        0xBF81_0000,
+    ];
+    let prog_hi_uninit = build(&lo_def_hi_uninit, true);
+    let mod_hi_uninit = emit_compute(
+        &prog_hi_uninit,
+        &thread_id_io(&prog_hi_uninit),
+        4,
+        [64, 1, 1],
+    )
+    .expect("wave64 mask phi with uninit entry s5 partner must emit cleanly");
+    dump_module("wave64_mask_phi_uninit_entry_hi", &mod_hi_uninit.words);
+    let mask_lo = 0xA5A5_000Fu32;
+    for (s2, want_bits) in [(0u32, 0x0000_001Fu64), (1, u64::from(mask_lo))] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &mod_hi_uninit.words,
+            &[OUT as u32, (OUT >> 32) as u32, s2, mask_lo],
+            64,
+            &mut mem,
+        );
+        for lane in 0..64u32 {
+            let want = if ((want_bits >> lane) & 1) != 0 {
+                20
+            } else {
+                10
+            };
+            assert_eq!(
+                mem[&(OUT + u64::from(lane * 4))],
+                want,
+                "hi_uninit s2={s2} lane={lane}"
+            );
+        }
+    }
+
+    // 2. Positive (odd defined, even partner uninitialized entry SGPR s4 -> 0u).
+    let mut hi_def_lo_uninit = lo_def_hi_uninit;
+    hi_def_lo_uninit[7] = sop1(3, 5, 3); // s_mov_b32 s5, s3 (s4 left uninitialized from entry!)
+    let prog_lo_uninit = build(&hi_def_lo_uninit, true);
+    let mod_lo_uninit = emit_compute(
+        &prog_lo_uninit,
+        &thread_id_io(&prog_lo_uninit),
+        4,
+        [64, 1, 1],
+    )
+    .expect("wave64 mask phi with uninit entry s4 partner must emit cleanly");
+    dump_module("wave64_mask_phi_uninit_entry_lo", &mod_lo_uninit.words);
+    let mask_hi = 0x00F0_5A5Au32;
+    for (s2, want_bits) in [(0u32, 0x0000_001Fu64), (1, u64::from(mask_hi) << 32)] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &mod_lo_uninit.words,
+            &[OUT as u32, (OUT >> 32) as u32, s2, mask_hi],
+            64,
+            &mut mem,
+        );
+        for lane in 0..64u32 {
+            let want = if ((want_bits >> lane) & 1) != 0 {
+                20
+            } else {
+                10
+            };
+            assert_eq!(
+                mem[&(OUT + u64::from(lane * 4))],
+                want,
+                "lo_uninit s2={s2} lane={lane}"
+            );
+        }
+    }
+
+    // 3. Negative: both halves uninitialized on the else path must refuse.
+    let mut both_uninit = lo_def_hi_uninit;
+    both_uninit[7] = sop1(3, 6, 3); // s_mov_b32 s6, s3 (neither s4 nor s5 written!)
+    let prog_both_uninit = build(&both_uninit, true);
+    let both_err = emit_compute(
+        &prog_both_uninit,
+        &thread_id_io(&prog_both_uninit),
+        4,
+        [64, 1, 1],
+    )
+    .expect_err("wave64 mask phi with both halves uninitialized must refuse");
+    assert!(
+        matches!(
+            both_err,
+            ShaderError::Unsupported {
+                what: "phi argument is not defined",
+                ..
+            }
+        ),
+        "expected phi argument is not defined, got {both_err:?}"
+    );
+
+    // 4. Negative: non-entry undefined partner half must refuse.
+    let merge_idx = prog_hi_uninit
+        .blocks
+        .iter()
+        .position(|b| b.phis.iter().any(|p| p.reg == Reg::S(4)))
+        .expect("merge block");
+    let mut non_entry_partner = build(&lo_def_hi_uninit, true);
+    for phi in &mut non_entry_partner.blocks[merge_idx].phis {
+        if phi.reg == Reg::S(5) {
+            let entry_s5 = non_entry_partner
+                .inputs
+                .iter()
+                .find(|&&(r, _)| r == Reg::S(5))
+                .map(|&(_, v)| v)
+                .expect("entry s5");
+            for arg in &mut phi.args {
+                if *arg == entry_s5 {
+                    *arg = crate::ir::Value(999_999);
+                }
+            }
+        }
+    }
+    let non_entry_err = emit_compute(
+        &non_entry_partner,
+        &thread_id_io(&non_entry_partner),
+        4,
+        [64, 1, 1],
+    )
+    .expect_err("non-entry undefined partner half must refuse");
+    assert!(
+        matches!(
+            non_entry_err,
+            ShaderError::Unsupported {
+                what: "phi argument is not defined",
+                ..
+            }
+        ),
+        "expected phi argument is not defined, got {non_entry_err:?}"
+    );
+
+    // 5. Negative: root pointer partner half (`TablePtr32`) must refuse as
+    //    "table pointer read as data".
+    let ptr_root =
+        RootBlock::layout(&[RootShape::Constants(4), RootShape::Table(1)], false).expect("root");
+    let ptr_bind = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+        (2u8, SgprBinding::Constant { field: 0, dword: 2 }),
+        (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
+        (5u8, SgprBinding::TablePtr32 { field: 1, range: 0 }),
+    ];
+    let ptr_err = emit_compute_root(
+        &prog_hi_uninit,
+        &thread_id_io(&prog_hi_uninit),
+        &ptr_root,
+        &ptr_bind,
+        [64, 1, 1],
+        0,
+    )
+    .expect_err("root pointer partner half must refuse");
+    assert!(
+        matches!(
+            ptr_err,
+            ShaderError::Unsupported {
+                what: "table pointer read as data",
+                ..
+            }
+        ),
+        "expected table pointer read as data, got {ptr_err:?}"
+    );
 }

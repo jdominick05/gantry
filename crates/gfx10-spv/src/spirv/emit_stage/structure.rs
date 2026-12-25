@@ -93,10 +93,9 @@ impl StageEmit<'_> {
                     return Err(ShaderError::Malformed("phi predecessor"));
                 };
                 let arg = phi.args[position];
-                let arg_id = self.phi_arg_id(phi, arg, header.offset)?;
                 let val_id = match self.casts.get(&(latch, lp.header, phi.value)) {
                     Some(&cast) => cast,
-                    None => arg_id,
+                    None => self.phi_arg_id(phi, arg, header.offset)?,
                 };
                 let pred_label = self.labels[self.plan.header_body[latch].unwrap_or(latch)];
                 edges.push((val_id, pred_label));
@@ -172,10 +171,9 @@ impl StageEmit<'_> {
                     continue;
                 }
                 let arg = phi.args[position];
-                let arg_id = self.phi_arg_id(phi, arg, after.offset)?;
                 let value = match self.casts.get(&(from, merge.after, phi.value)) {
                     Some(&cast) => cast,
-                    None => arg_id,
+                    None => self.phi_arg_id(phi, arg, after.offset)?,
                 };
                 // A split loop header branches from its body label.
                 let from_label = self.plan.header_body[from].unwrap_or(from);
@@ -370,10 +368,9 @@ impl StageEmit<'_> {
                                     return Err(ShaderError::Malformed("phi predecessor"));
                                 };
                                 let arg = phi.args[position];
-                                let arg_id = self.phi_arg_id(phi, arg, succ_block.offset)?;
                                 match self.casts.get(&(*from, succ, phi.value)) {
                                     Some(&cast) => cast,
-                                    None => arg_id,
+                                    None => self.phi_arg_id(phi, arg, succ_block.offset)?,
                                 }
                             } else {
                                 match crate::cfg::value_at_end(self.program, *from, phi.reg) {
@@ -660,10 +657,9 @@ impl StageEmit<'_> {
                     return Err(ShaderError::Malformed("phi predecessor"));
                 };
                 let arg = phi.args[position];
-                let arg_id = self.phi_arg_id(phi, arg, join_block.offset)?;
                 let value = match self.casts.get(&(from, join, phi.value)) {
                     Some(&cast) => cast,
-                    None => arg_id,
+                    None => self.phi_arg_id(phi, arg, join_block.offset)?,
                 };
                 let from_label = self.plan.header_body[from].unwrap_or(from);
                 operands.push((value, self.labels[from_label]));
@@ -759,10 +755,9 @@ impl StageEmit<'_> {
                     continue;
                 }
                 let arg = phi.args[position];
-                let arg_id = self.phi_arg_id(phi, arg, after_block.offset)?;
                 let value = match self.casts.get(&(from, after, phi.value)) {
                     Some(&cast) => cast,
-                    None => arg_id,
+                    None => self.phi_arg_id(phi, arg, after_block.offset)?,
                 };
                 let from_label = self.plan.header_body[from].unwrap_or(from);
                 operands.push((value, self.labels[from_label]));
@@ -1211,8 +1206,22 @@ impl StageEmit<'_> {
         true
     }
 
+    /// Whether `val` is an uninitialized entry ordinary SGPR (`s0..s105`) with
+    /// `Ty::U32` and no root pointer class.
+    pub(in crate::spirv::emit_stage) fn is_uninit_entry_ordinary_sgpr(&self, val: Value) -> bool {
+        !self.values.contains(&val)
+            && !self.root_ptrs.contains_key(&val)
+            && self.ty(val) == Ty::U32
+            && self
+                .program
+                .inputs
+                .iter()
+                .any(|&(reg, v)| v == val && matches!(reg, Reg::S(code) if code < crate::ir::VCC))
+    }
+
     /// Resolve a phi arm operand to its SPIR-V id, substituting `0u` for an
-    /// uninitialized entry `program.inputs` ordinary GPR in a non-mask phi.
+    /// uninitialized entry `program.inputs` ordinary GPR in a non-mask phi or
+    /// `false` for an uninitialized entry `Reg::Scc` input in a `Ty::Bool` SCC phi.
     pub(super) fn phi_arg_id(
         &self,
         phi: &crate::ir::Phi,
@@ -1242,16 +1251,28 @@ impl StageEmit<'_> {
             return self.slot(arg, offset);
         }
         let is_uninit_entry_gpr = !self.root_ptrs.contains_key(&phi.value)
-            && !self.root_ptrs.contains_key(&arg)
             && self.ty(phi.value) == Ty::U32
-            && self.ty(arg) == Ty::U32
-            && self.program.inputs.iter().any(|&(reg, val)| {
-                val == arg
-                    && (matches!(reg, Reg::V(_))
-                        || matches!(reg, Reg::S(code) if code < crate::ir::VCC))
-            });
+            && (self.is_uninit_entry_ordinary_sgpr(arg)
+                || (!self.root_ptrs.contains_key(&arg)
+                    && self.ty(arg) == Ty::U32
+                    && self
+                        .program
+                        .inputs
+                        .iter()
+                        .any(|&(reg, val)| val == arg && matches!(reg, Reg::V(_)))));
         if is_uninit_entry_gpr {
             return Ok(self.zero);
+        }
+        let is_uninit_entry_scc = phi.reg == Reg::Scc
+            && self.ty(phi.value) == Ty::Bool
+            && self.ty(arg) == Ty::Bool
+            && self
+                .program
+                .inputs
+                .iter()
+                .any(|&(reg, val)| reg == Reg::Scc && val == arg);
+        if is_uninit_entry_scc {
+            return Ok(self.false_id);
         }
         Err(ShaderError::Unsupported {
             offset,
@@ -1340,7 +1361,6 @@ impl StageEmit<'_> {
         let ladder_preds = self.ladder_preds.borrow();
         let mut seen_ladder_labels = std::collections::HashSet::new();
         for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
-            let arg_id = self.phi_arg_id(phi, arg, block.offset)?;
             if let Some(which) = self
                 .plan
                 .back_loop(pred, index)
@@ -1382,7 +1402,7 @@ impl StageEmit<'_> {
                 let parent = self.plan.phi_parent(pred, index);
                 let id = match self.casts.get(&(pred, index, phi.value)) {
                     Some(&id) => id,
-                    None => arg_id,
+                    None => self.phi_arg_id(phi, arg, block.offset)?,
                 };
                 operands.push(id);
                 operands.push(self.labels[parent]);
@@ -1443,7 +1463,22 @@ impl StageEmit<'_> {
                 return Err(ShaderError::Malformed("phi predecessor"));
             };
             let arg = self.pc_rel.mixed_phi_arg(phi.value, phi.args[position]);
-            if !defined.contains(&arg) {
+            let wave64_uninit_partner_arm = self.program.wave64
+                && self.ty(phi.value) == Ty::Bool
+                && self.is_uninit_entry_ordinary_sgpr(arg)
+                && matches!(phi.reg, Reg::S(code) if code < crate::ir::VCC && {
+                    let partner_code = if code % 2 == 0 { code + 1 } else { code - 1 };
+                    let partner = block
+                        .phis
+                        .iter()
+                        .find(|p| p.reg == Reg::S(partner_code))
+                        .and_then(|p| p.args.get(position).copied())
+                        .or_else(|| {
+                            crate::cfg::value_at_end(self.program, index, Reg::S(partner_code))
+                        });
+                    partner.is_some_and(|p| defined.contains(&p))
+                });
+            if !defined.contains(&arg) && !wave64_uninit_partner_arm {
                 return Err(ShaderError::Unsupported {
                     offset: block.offset,
                     what: "phi argument is not defined",
@@ -1488,6 +1523,7 @@ impl StageEmit<'_> {
                             });
                         if let Some(hi) = arm_hi
                             && !defined.contains(&hi)
+                            && !self.is_uninit_entry_ordinary_sgpr(hi)
                         {
                             return Err(ShaderError::Unsupported {
                                 offset: block.offset,
@@ -1523,7 +1559,7 @@ impl StageEmit<'_> {
                 .and_then(|p_lo| p_lo.args.get(position).copied())
                 .or_else(|| crate::cfg::value_at_end(self.program, index, Reg::S(code - 1)))
             {
-                if !defined.contains(&arm_lo) {
+                if !defined.contains(&arm_lo) && !self.is_uninit_entry_ordinary_sgpr(arm_lo) {
                     return Err(ShaderError::Unsupported {
                         offset: block.offset,
                         what: "phi argument is not defined",
