@@ -147,7 +147,9 @@ use gantry_host_api::descriptor::{
 };
 #[cfg(test)]
 use gantry_host_api::device::A8Support;
-use gantry_host_api::device::{A8Path, AdapterInfo, Api, DeviceInfo, Features as HostFeatures};
+use gantry_host_api::device::{
+    A8Path, AdapterInfo, Api, DeviceInfo, Features as HostFeatures, MemoryBudgetUsage,
+};
 use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::handle::{
     BufferId, CommandListId, CommandListTag, ComputePipelineId, DescriptorHeapId, FenceId,
@@ -181,12 +183,14 @@ use crate::sync::Timeline;
 use commands::{check_copy, check_fill_buffer, Checked, Retired, Used};
 use commands::{Commands, Fences, List, Registry};
 use device::{
-    allocation_error, api_version, driver_version, host_features, max_buffer_bytes, memory_budget,
-    timestamp_support, unified_memory, vk_error,
+    allocation_error, api_version, driver_version, host_features, max_buffer_bytes,
+    memory_budget_supported, query_memory_budget_usage, timestamp_support, unified_memory,
+    vk_error,
 };
 #[cfg(test)]
 use device::{
-    buffer_usage, check_buffer_desc, check_placement, device_local_budget, memory_kind, mip_levels,
+    buffer_usage, check_buffer_desc, check_placement, device_local_memory_budget_usage,
+    memory_kind, mip_levels,
 };
 use draws::{Clear, Draw, DrawCaps};
 use heaps::Heaps;
@@ -353,6 +357,12 @@ pub struct VkHost {
     adapter: AdapterInfo,
     device: DeviceInfo,
     features: HostFeatures,
+    /// Cached `VK_EXT_memory_budget` availability for live
+    /// [`HostGpu::memory_budget_usage`] queries.
+    memory_budget_supported: bool,
+    /// Cached physical device memory heap metadata for live
+    /// [`HostGpu::memory_budget_usage`] queries.
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// `maxTimelineSemaphoreValueDifference`: how far a fence signal may run
     /// ahead of the fence's counter.
     max_fence_step: u64,
@@ -573,6 +583,10 @@ impl VkHost {
             .push_next(&mut v13);
         unsafe { instance.get_physical_device_properties2(pd, &mut properties2) };
         let memory = unsafe { instance.get_physical_device_memory_properties(pd) };
+        let memory_budget_supported = memory_budget_supported(&context);
+        let initial_memory_budget =
+            query_memory_budget_usage(&context, &memory, memory_budget_supported)
+                .map_or(0, |usage| usage.device_local_budget);
 
         let adapter = AdapterInfo::new(
             context.name.clone(),
@@ -584,7 +598,7 @@ impl VkHost {
             api_version: api_version(properties.api_version),
             driver_version: driver_version(properties.vendor_id, properties.driver_version),
             unified_memory: unified_memory(properties.device_type),
-            memory_budget: memory_budget(&context, &memory),
+            memory_budget: initial_memory_budget,
         };
         let presenter = Presenter::new(&context);
         // RFC 0011 section 6.2: the A8 rule is read once, from the
@@ -777,6 +791,8 @@ impl VkHost {
             adapter,
             device,
             features,
+            memory_budget_supported,
+            memory_properties: memory,
             max_fence_step: v12.max_timeline_semaphore_value_difference,
             cube_arrays: context.features.image_cube_array,
             gather_extended: context.features.shader_image_gather_extended,
@@ -928,6 +944,14 @@ impl HostGpu for VkHost {
 
     fn features(&self) -> &HostFeatures {
         &self.features
+    }
+
+    fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        query_memory_budget_usage(
+            &self.context,
+            &self.memory_properties,
+            self.memory_budget_supported,
+        )
     }
 
     // ── buffers ─────────────────────────────────────────────────────────────

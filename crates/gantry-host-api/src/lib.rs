@@ -194,6 +194,7 @@ pub use command::{BufferFill, ClearColor, RenderPassDescEx, TextureResolve};
 pub use conformance::{
     Counters, conformance, conformance_with_counters, conformance_with_fixtures,
 };
+pub use device::MemoryBudgetUsage;
 pub use error::{GpuError, GpuResult};
 pub use handle::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,

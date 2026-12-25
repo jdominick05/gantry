@@ -2,7 +2,7 @@
 //! mapping helpers for [`VkHost`](super::VkHost).
 
 use ash::vk;
-use gantry_host_api::device::{A8Support, Features as HostFeatures};
+use gantry_host_api::device::{A8Support, Features as HostFeatures, MemoryBudgetUsage};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{GpuError, GpuResult};
 
@@ -38,10 +38,9 @@ pub(super) fn unified_memory(device_type: vk::PhysicalDeviceType) -> bool {
     )
 }
 
-/// Device-local bytes the process may use, from `VK_EXT_memory_budget` when the
-/// device has it, and the documented "cannot report" 0 otherwise.
-pub(super) fn memory_budget(context: &Context, memory: &vk::PhysicalDeviceMemoryProperties) -> u64 {
-    let supported = unsafe {
+/// Whether the physical device offers `VK_EXT_memory_budget`.
+pub(super) fn memory_budget_supported(context: &Context) -> bool {
+    unsafe {
         context
             .instance
             .enumerate_device_extension_properties(context.pd)
@@ -51,9 +50,23 @@ pub(super) fn memory_budget(context: &Context, memory: &vk::PhysicalDeviceMemory
             extension.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME)
         })
     })
-    .unwrap_or(false);
+    .unwrap_or(false)
+}
+
+/// Live process-scoped device-local memory usage and budget from
+/// `VK_EXT_memory_budget`, or `None` when the physical device does not offer
+/// the extension.
+///
+/// When the extension is available on a device with no `DEVICE_LOCAL` heap,
+/// this returns `Some(MemoryBudgetUsage { device_local_usage: 0,
+/// device_local_budget: 0 })`.
+pub(super) fn query_memory_budget_usage(
+    context: &Context,
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    supported: bool,
+) -> Option<MemoryBudgetUsage> {
     if !supported {
-        return 0;
+        return None;
     }
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut memory2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
@@ -62,21 +75,41 @@ pub(super) fn memory_budget(context: &Context, memory: &vk::PhysicalDeviceMemory
             .instance
             .get_physical_device_memory_properties2(context.pd, &mut memory2)
     };
-    device_local_budget(memory, &budget.heap_budget)
+    Some(device_local_memory_budget_usage(
+        memory,
+        &budget.heap_usage,
+        &budget.heap_budget,
+    ))
 }
 
-/// The budget of every device-local heap, summed.
-pub(super) fn device_local_budget(
+/// Sum `heap_usage` and `heap_budget` over every `DEVICE_LOCAL` heap,
+/// saturating on overflow.
+///
+/// A device with no `DEVICE_LOCAL` heap sums to zero usage and zero budget.
+pub(super) fn device_local_memory_budget_usage(
     memory: &vk::PhysicalDeviceMemoryProperties,
+    heap_usage: &[u64],
     heap_budget: &[u64],
-) -> u64 {
-    memory
-        .memory_heaps
-        .iter()
-        .take(memory.memory_heap_count as usize)
-        .zip(heap_budget)
-        .filter(|(heap, _)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-        .fold(0, |total, (_, budget)| total.saturating_add(*budget))
+) -> MemoryBudgetUsage {
+    let heap_count = (memory.memory_heap_count as usize)
+        .min(memory.memory_heaps.len())
+        .min(heap_usage.len())
+        .min(heap_budget.len());
+    let mut device_local_usage = 0u64;
+    let mut device_local_budget = 0u64;
+    for i in 0..heap_count {
+        if memory.memory_heaps[i]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            device_local_usage = device_local_usage.saturating_add(heap_usage[i]);
+            device_local_budget = device_local_budget.saturating_add(heap_budget[i]);
+        }
+    }
+    MemoryBudgetUsage {
+        device_local_usage,
+        device_local_budget,
+    }
 }
 
 /// The largest buffer this host creates. `Allocator` gives a buffer that does
