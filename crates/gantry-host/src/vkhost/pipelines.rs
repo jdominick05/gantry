@@ -436,6 +436,12 @@ impl TextureSet {
         self.counts
     }
 
+    /// Occupied `(image, storage_image)` slot counts, including slot 0.
+    #[cfg(test)]
+    pub(crate) fn used_slots(&self) -> (usize, usize) {
+        self.slots.used_slots()
+    }
+
     /// (RFC 0013 VH2) Heap record `record` of `heap` now names `slot` (or no
     /// image slot), replacing what it named; `memory` is the heap's mapping.
     pub(crate) fn note_record(

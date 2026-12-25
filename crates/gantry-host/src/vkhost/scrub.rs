@@ -25,9 +25,10 @@
 //! the set's lock, because the slots are released there; it holds each
 //! shader-visible heap's mapped base so the scrub needs no other lock. The
 //! base is valid until the heap is destroyed, and the host removes the heap
-//! from the index first ([`Scrub::forget_heap`]); every write to a heap's
-//! records, the host's own and the scrub's, runs under that one lock, so none
-//! overlaps another.
+//! from the index first ([`Scrub::forget_heap`]); every write that creates,
+//! copies, or overwrites an indexed record runs under that one lock, so the
+//! scrub never overlaps a host write (pure-buffer writes over buffer/empty
+//! slots touch only records absent from the index).
 
 use std::collections::{HashMap, HashSet};
 
@@ -167,9 +168,11 @@ fn zero_record(memory: &HeapMemory, record: u32) {
     }
     // SAFETY: `HeapMemory::new`'s contract: `len` writable bytes at `base`,
     // and the range was checked against it above. The caller holds the
-    // texture set's lock, which every other write to a heap's records holds
-    // too, so no other host thread writes it; a submission reading the record
-    // while it is zeroed is the torn read RFC 0013 R-4 accepts.
+    // texture set's lock, which every host write touching an indexed T# slot
+    // holds too (the pure-buffer fast path in `write_heap_now` only writes
+    // slots not in the index), so no other host thread writes this record; a
+    // submission reading the record while it is zeroed is the torn read
+    // RFC 0013 R-4 accepts.
     unsafe { std::ptr::write_bytes(memory.base.add(offset as usize), 0, memory.stride as usize) };
 }
 
