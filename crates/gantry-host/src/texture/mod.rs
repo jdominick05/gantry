@@ -28,8 +28,10 @@ mod slots;
 mod tests;
 
 pub use binding::{check_features, select_binding, TextureBindingCaps, TextureBindingPath};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use image::image_words;
 pub(crate) use image::{
-    image_words, image_words_shaped, FORMAT_R32_UINT, FORMAT_SINT_UNKNOWN, FORMAT_STENCIL_UINT,
+    image_words_shaped, FORMAT_R32_UINT, FORMAT_SINT_UNKNOWN, FORMAT_STENCIL_UINT,
     FORMAT_UINT_UNKNOWN, STORAGE_IMAGE_FLAG,
 };
 pub use image::{TranslatedImageDescriptor, FORMAT_RGBA8_UNORM, NULL_SLOT};
