@@ -26,16 +26,20 @@
 //! the last bytes of a 4 KiB page whose pair crosses the page, and a base with
 //! its low two bits set.
 //!
-//! The 48-bit carry descriptor is hardware evidence: AMD/RADV and every other
-//! non-software driver run the real out-of-space base and the readback proves
-//! the guard returned 0. lavapipe's llvmpipe JIT dereferences the
-//! non-canonical `base + 8` address even though the bounds check guards the
-//! load, so on a device named `llvmpipe`/`lavapipe` the demo substitutes a
-//! size-0, in-space descriptor (the same dropped load and the same readback)
-//! and prints a line naming
+//! The 48-bit carry descriptor and the negative-offset cases (`v_mov_b32 v2, -4`
+//! in `run()` and inline `soffset` `Const(208)` / `-16` in
+//! `run_inline_soffset()`, both zero-extended to `+4 GiB` by `mubuf_address`)
+//! are hardware evidence: AMD/RADV and every other non-software driver run the
+//! real out-of-space addresses and the readback proves the guard returned 0 and
+//! dropped the OOB store/atomic. lavapipe's llvmpipe JIT speculatively
+//! dereferences those out-of-space addresses behind the bounds guard, so on a
+//! device named `llvmpipe`/`lavapipe` the demo substitutes in-space OOB cases
+//! (a size-0 descriptor for the 48-bit carry and `Const(192)` / `+64` inside
+//! the 256-byte backing table for `-4` and `-16`, producing the same dropped
+//! accesses and the same readback) and prints lines naming
 //! <https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16515>. The
-//! emitted-module guard stays asserted by
-//! `a_wrapped_mubuf_address_is_out_of_bounds` on every platform.
+//! emitted-module guards stay asserted by `gfx10-spv` unit tests (including
+//! `a_wrapped_mubuf_address_is_out_of_bounds`) on every platform.
 //!
 //! The stores overwrite 0..5 with 200..206 and 6..8 with 207..209 (via
 //! `buffer_store_dwordx3`); a pair at 60, `x3` partial-OOB stores at
@@ -68,6 +72,11 @@ mod tbuffer;
 
 const TABLE_WORDS: usize = 16;
 const TABLE_BYTES: u32 = TABLE_WORDS as u32 * 4;
+/// Backing allocation size for `table` in `run()` so small positive OOB
+/// accesses (and lavapipe's `+64` substitute) stay strictly inside the buffer
+/// while the V# size and readback stay at `TABLE_BYTES` (64 B).
+const TABLE_BACKING_WORDS: usize = 64;
+const TABLE_BACKING_BYTES: u64 = TABLE_BACKING_WORDS as u64 * 4;
 const LOAD_WORDS: usize = 40;
 const EDGE_WORDS: usize = 1088;
 const EDGE_BYTES: usize = EDGE_WORDS * 4;
@@ -156,9 +165,10 @@ fn vsharp(base: u64, stride: u32, size: u32, word3: u32) -> [u32; 4] {
 }
 
 /// True for the software Vulkan driver: lavapipe reports itself as
-/// `llvmpipe (LLVM ..., ... bits)`. Its JIT dereferences the 48-bit carry
-/// address behind the MUBUF bounds guard, so the demo keeps that one
-/// descriptor in-space on it (Mesa issue 16515).
+/// `llvmpipe (LLVM ..., ... bits)`. Its JIT speculatively dereferences
+/// out-of-space addresses (the 48-bit carry base and `+4 GiB` zero-extended
+/// negative offsets `-4`/`-16`) behind the MUBUF bounds guard, so the demo
+/// substitutes in-space OOB cases on it (Mesa issue 16515).
 fn is_lavapipe(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.contains("llvmpipe") || name.contains("lavapipe")
@@ -169,7 +179,7 @@ fn run(context: &Context) -> Result<()> {
     let lavapipe = is_lavapipe(&context.name);
     if lavapipe {
         println!(
-            "lavapipe: skipping the V# 48-bit carry case (llvmpipe dereferences the out-of-space address behind the guard; https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16515)"
+            "lavapipe: substituting in-space OOB cases for V# 48-bit carry and vaddr -4 (Const(192) = +64 inside 256 B backing table; llvmpipe dereferences out-of-space addresses behind the guard; https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16515)"
         );
     }
     let mem = unsafe {
@@ -185,7 +195,7 @@ fn run(context: &Context) -> Result<()> {
     let mut frames = Frames::new(device, context.family, 2)?;
 
     let table = allocator.create_buffer(
-        TABLE_BYTES as u64,
+        TABLE_BACKING_BYTES,
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
         MemoryKind::Upload,
     )?;
@@ -212,7 +222,7 @@ fn run(context: &Context) -> Result<()> {
         MemoryKind::Readback,
     )?;
 
-    let values: Vec<u8> = (0..TABLE_WORDS as u32)
+    let values: Vec<u8> = (0..TABLE_BACKING_WORDS as u32)
         .flat_map(|value| value.to_ne_bytes())
         .collect();
     unsafe { table.allocation.write(&values) }
@@ -286,7 +296,14 @@ fn run(context: &Context) -> Result<()> {
     words.push(0x7E04_0280); // v_mov_b32 v2, 0
     words.extend(buffer_io(BUFFER_LOAD_DWORD, 12, 2, 8, 60));
     words.extend(buffer_io(BUFFER_LOAD_DWORD, 13, 2, 8, 64));
-    words.push(0x7E04_02C4); // v_mov_b32 v2, -4
+    if lavapipe {
+        // Const(192) (+64): OOB against V# size 64, strictly inside the 256 B
+        // backing table, exercising the voffset guard without a +4 GiB
+        // speculative dereference on llvmpipe (Mesa issue 16515).
+        words.push(0x7E04_02C0); // v_mov_b32 v2, 64
+    } else {
+        words.push(0x7E04_02C4); // v_mov_b32 v2, -4
+    }
     words.extend(buffer_io(BUFFER_LOAD_DWORD, 14, 2, 8, 0));
     words.push(0x7E04_02BC); // v_mov_b32 v2, 60
     words.extend(buffer_io(BUFFER_LOAD_DWORDX2, 15, 2, 8, 0));
@@ -501,8 +518,10 @@ fn run_sweep(context: &Context, allocator: &Allocator, frames: &mut Frames) -> R
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
         MemoryKind::Upload,
     )?;
+    // Over-allocate sweep_ro to 16 B while keeping its V# size at 8 B so the
+    // OOB ubyte read at offset 8 stays strictly inside the backing buffer.
     let sweep_ro =
-        allocator.create_buffer(8, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryKind::Upload)?;
+        allocator.create_buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryKind::Upload)?;
     let sweep_desc =
         allocator.create_buffer(32, vk::BufferUsageFlags::STORAGE_BUFFER, MemoryKind::Upload)?;
     let sweep_out = allocator.create_buffer(
@@ -528,7 +547,7 @@ fn run_sweep(context: &Context, allocator: &Allocator, frames: &mut Frames) -> R
         .flat_map(u32::to_ne_bytes)
         .collect();
     unsafe { sweep_glb.allocation.write(&init_glb) }.ok_or_else(|| anyhow!("sweep_glb"))?;
-    let init_ro: Vec<u8> = [0x80F1_7F12u32, 0x9080_4455]
+    let init_ro: Vec<u8> = [0x80F1_7F12u32, 0x9080_4455, 0xA5A5_A5A5, 0xA5A5_A5A5]
         .into_iter()
         .flat_map(u32::to_ne_bytes)
         .collect();
@@ -978,12 +997,23 @@ fn run_soffset(context: &Context, allocator: &Allocator, frames: &mut Frames) ->
 
 /// #415's inline integer constant `soffset` section: `Const(128)` (`0`),
 /// `Const(132)` (`4`), `Const(144)` (`16`), and `Const(208)` (`-16` /
-/// `0xFFFF_FFF0`, OOB under raw `OOB_SELECT = 3`) across MUBUF load/store/
-/// atomic, runtime-format `buffer_load_format_x`, and MTBUF
-/// `tbuffer_store_format_x`.
+/// `0xFFFF_FFF0`, OOB under raw `OOB_SELECT = 3`; substituted on lavapipe with
+/// `Const(192)` / `+64` inside the 256-byte backing table for Mesa issue 16515)
+/// across MUBUF load/store/atomic, runtime-format `buffer_load_format_x`, and
+/// MTBUF `tbuffer_store_format_x`.
 fn run_inline_soffset(context: &Context, allocator: &Allocator, frames: &mut Frames) -> Result<()> {
     const BUFFER_LOAD_FORMAT_X: u32 = 0x000;
     const BUFFER_ATOMIC_ADD: u32 = 0x032;
+
+    let lavapipe = is_lavapipe(&context.name);
+    let oob_soff = if lavapipe {
+        println!(
+            "lavapipe: substituting inline soffset Const(192) (+64) for Const(208) (-16) in run_inline_soffset (llvmpipe dereferences out-of-space addresses behind the guard; https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16515)"
+        );
+        192
+    } else {
+        208
+    };
 
     let table = allocator.create_buffer(
         256,
@@ -1017,21 +1047,21 @@ fn run_inline_soffset(context: &Context, allocator: &Allocator, frames: &mut Fra
     words.extend(buffer_io_soff(BUFFER_LOAD_DWORD, 4, 2, 0, 128, 0)); // soff = 0 -> 1000
     words.extend(buffer_io_soff(BUFFER_LOAD_DWORD, 5, 2, 0, 132, 0)); // soff = 4 -> 1001
     words.extend(buffer_io_soff(BUFFER_LOAD_DWORD, 6, 2, 0, 144, 0)); // soff = 16 -> 1004
-    words.extend(buffer_io_soff(BUFFER_LOAD_DWORD, 7, 2, 0, 208, 0)); // soff = -16 -> 0 (OOB)
+    words.extend(buffer_io_soff(BUFFER_LOAD_DWORD, 7, 2, 0, oob_soff, 0)); // soff = -16 (or +64 on lavapipe) -> 0 (OOB)
     words.extend(buffer_io_soff(BUFFER_LOAD_FORMAT_X, 8, 2, 0, 144, 0)); // fmt load soff = 16 -> 1004
     for (reg, value) in [(10u32, 91u32), (11, 5), (12, 7), (13, 77)] {
         words.push(0x7E00_0200 | (reg << 17) | 0x2FF);
         words.push(value);
     }
     words.extend(buffer_io_soff(BUFFER_STORE_DWORD, 10, 2, 0, 132, 0)); // table[1] = 91
-    words.extend(buffer_io_soff(BUFFER_STORE_DWORD, 10, 2, 0, 208, 0)); // OOB dropped
+    words.extend(buffer_io_soff(BUFFER_STORE_DWORD, 10, 2, 0, oob_soff, 0)); // OOB dropped
     words.extend([
         0xE000_0000 | (BUFFER_ATOMIC_ADD << 18) | (1 << 14) | (1 << 12),
         (132 << 24) | (11 << 8) | 2, // atomic_add v11, soff=4 glc -> old 91, table[1] = 96
     ]);
     words.extend([
         0xE000_0000 | (BUFFER_ATOMIC_ADD << 18) | (1 << 14) | (1 << 12),
-        (208 << 24) | (12 << 8) | 2, // OOB atomic_add -> returns 0
+        (oob_soff << 24) | (12 << 8) | 2, // OOB atomic_add -> returns 0
     ]);
     // tbuffer_store_format_x v13, v2, s[0:3], 16 offen format:[32_UINT] (op=4, fmt=20)
     words.extend([
@@ -1077,6 +1107,11 @@ fn run_inline_soffset(context: &Context, allocator: &Allocator, frames: &mut Fra
     );
     assert_eq!(got[7 + 1], 96, "store 91 + atomic_add 5 at soffset 4");
     assert_eq!(got[7 + 4], 77, "tbuffer_store_format_x at soffset 16");
+    assert_eq!(
+        got[7 + 16],
+        1016,
+        "OOB inline soffset store/atomic at +64 dropped"
+    );
     println!(
         "device: {} | mubuf inline soffset loads {:?} table[1]={} table[4]={} PASS",
         context.name,

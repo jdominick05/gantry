@@ -298,6 +298,16 @@ done
 run_demo smem --rodata --validation
 run_demo cbuffer --validation
 run_demo mubuf --validation
+# (#187) Repeat mubuf --validation under avx and sse2 CPU caps so llvmpipe's
+# vector-load lowering is exercised repeatedly with zero crashes (Mesa issue
+# 16515).
+for cpu_caps in avx sse2; do
+    for run in 1 2 3 4 5; do
+        echo "mubuf: GALLIUM_OVERRIDE_CPU_CAPS=$cpu_caps run $run"
+        [[ -x "$bin_dir/mubuf" ]] || die "missing built binary: $bin_dir/mubuf"
+        GALLIUM_OVERRIDE_CPU_CAPS="$cpu_caps" "$bin_dir/mubuf" --validation
+    done
+done
 # (#278, RFC 0012 TV1) tbuffer_{load,store}_format_* with a static FORMAT:
 # stores, loads and raw bytes against an independent CPU reference.
 run_demo mubuf --tbuffer --validation
