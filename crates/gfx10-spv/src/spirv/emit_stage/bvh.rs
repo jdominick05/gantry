@@ -2,12 +2,13 @@
 //!
 //! Under the default [`BvhMode::Refuse`], both opcodes refuse by their exact
 //! ISA name so existing callers and SPIR-V outputs stay unchanged. Under
-//! explicit opt-in [`BvhMode::StubMiss`], the emitter validates all public
-//! RDNA 2 §8.2.10 static restrictions, T# descriptor operands (including
-//! `TYPE = 8` when constant), and sequential/NSA address VGPRs, then writes
-//! `0xFFFF_FFFF` (`INVALID_NODE`) into all four destination VGPRs (EXEC-masked
-//! when EXEC is modelled), with zero ray-tracing extensions or node-layout
-//! assumptions.
+//! explicit opt-in [`BvhMode::StubMiss`] and [`BvhMode::Software`], the emitter
+//! runs the shared public RDNA 2 §8.2.10 static restriction checks, T#
+//! descriptor checks (including `TYPE = 8` when constant), and sequential/NSA
+//! address VGPR checks. [`BvhMode::StubMiss`] then writes `0xFFFF_FFFF`
+//! (`INVALID_NODE`) into all four destination VGPRs (EXEC-masked when EXEC is
+//! modelled), while [`BvhMode::Software`] fails closed with `"bvh node spec"`
+//! in RFC 0017 BV1 (never falling through to `StubMiss`).
 
 use super::*;
 
@@ -21,8 +22,11 @@ impl StageEmit<'_> {
     ) -> Result<(), ShaderError> {
         let offset = inst.machine.offset;
         let name = inst.name();
-        if self.bvh_mode == BvhMode::Refuse {
-            return Err(ShaderError::Unsupported { offset, what: name });
+        match self.bvh_mode {
+            BvhMode::Refuse => {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            }
+            BvhMode::StubMiss | BvhMode::Software(_) => {}
         }
         let Fields::Image {
             data,
@@ -161,9 +165,9 @@ impl StageEmit<'_> {
             });
         }
 
-        let miss = self.constant(Ty::U32, u32::MAX, offset)?;
-        for i in 0..4u8 {
-            let dst_reg = Reg::V(vdst.checked_add(i).ok_or(ShaderError::Unsupported {
+        let mut dst_values = [None; 4];
+        for (i, slot) in dst_values.iter_mut().enumerate() {
+            let dst_reg = Reg::V(vdst.checked_add(i as u8).ok_or(ShaderError::Unsupported {
                 offset,
                 what: "bvh destination",
             })?);
@@ -173,6 +177,22 @@ impl StageEmit<'_> {
                     what: "bvh destination",
                 });
             };
+            *slot = Some(value);
+        }
+
+        if let BvhMode::Software(_spec) = self.bvh_mode {
+            // BV1 fails closed for every statically valid site (even when a
+            // caller passes a nominally populated BvhSpec) until BV2/BV3
+            // software node-test arithmetic lands; never fall through to
+            // StubMiss.
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "bvh node spec",
+            });
+        }
+
+        let miss = self.constant(Ty::U32, u32::MAX, offset)?;
+        for value in dst_values.into_iter().flatten() {
             let ty = self.ty(value);
             let dst = self.slot(value, offset)?;
             if !self.uses_exec {
