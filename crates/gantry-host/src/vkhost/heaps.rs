@@ -545,6 +545,15 @@ impl<B> Heap<B> {
         self.records[first as usize..(first + count) as usize].to_vec()
     }
 
+    /// Whether any slot in `first..first + count` holds a non-buffer record
+    /// (a T# or an S#). The caller has checked `first + count <= desc.count`.
+    pub(crate) fn has_non_buffer(&self, first: u32, count: u32) -> bool {
+        self.records[first as usize..(first + count) as usize]
+            .iter()
+            .flatten()
+            .any(|record| record.names != Names::Buffer)
+    }
+
     /// Store `records` from slot `first`, which the caller checked. An
     /// unwritten source slot leaves the destination unwritten (its bytes
     /// zero), as a copy of an unwritten slot does. Returns the written
