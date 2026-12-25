@@ -176,18 +176,23 @@ fn check_refusal(words: &[u32], options: EmitOptions, expected: &'static str) {
 }
 
 /// Synthetic non-empty placeholder `BvhSpec` for testing completeness and
-/// BV1's fail-closed guarantee (contains no hardware node-layout constants).
+/// invalid-layout fail-closed behavior (contains no hardware node-layout
+/// constants).
 fn nominal_complete_bvh_spec() -> BvhSpec {
     BvhSpec {
         granule_bytes: Some(1),
         pointer_base_relative: Some(true),
         type_mask: Some(1),
         type_shift: Some(0),
+        box16_node_type: Some(2),
         box_node_type: Some(0),
         tri_node_type: Some(1),
         addr_shift: Some(0),
         index_shift: Some(0),
         empty_child: Some(u32::MAX),
+        box16_size: Some(1),
+        box16_child_offsets: Some([0, 4, 8, 12]),
+        box16_bounds_offsets: Some([16, 28, 40, 52]),
         box_size: Some(1),
         box_child_offsets: Some([0, 4, 8, 12]),
         box_bounds_offsets: Some([16, 40, 64, 88]),
@@ -308,6 +313,20 @@ struct Env {
     push: Vec<u32>,
     tid: [u32; 3],
     memory: BTreeMap<u64, u32>,
+    phys_loads: Vec<u64>,
+    float_ops_checked: usize,
+}
+
+impl Env {
+    fn new(push: Vec<u32>, tid: [u32; 3], memory: BTreeMap<u64, u32>) -> Self {
+        Self {
+            push,
+            tid,
+            memory,
+            phys_loads: Vec::new(),
+            float_ops_checked: 0,
+        }
+    }
 }
 
 fn default_val(ty: &Type, types: &HashMap<u32, Type>) -> Val {
@@ -499,6 +518,7 @@ fn exec_fn(
                         }
                     }
                     Ptr::Phys(addr) => {
+                        env.phys_loads.push(*addr);
                         let word = env.memory.get(addr).copied().unwrap_or(0);
                         Val::Bits(u64::from(word), 32)
                     }
@@ -531,6 +551,12 @@ fn exec_fn(
                 regs.insert(a[1], elems[a[3] as usize].clone());
             }
             83 | 124 => _ = regs.insert(a[1], regs[&a[2]].clone()),
+            112 => {
+                // OpConvertUToF %float %id %u32
+                let f = regs[&a[2]].u32() as f32;
+                assert!(f.is_finite(), "OpConvertUToF produced non-finite {f}");
+                regs.insert(a[1], Val::Bits(u64::from(f.to_bits()), 32));
+            }
             113 => {
                 let w = match types[&a[0]] {
                     Type::Int(w) => w,
@@ -558,6 +584,24 @@ fn exec_fn(
                 let v = regs[&a[2]].u64().wrapping_add(regs[&a[3]].u64()) & mask;
                 regs.insert(a[1], Val::Bits(v, w));
             }
+            129 => {
+                // OpFAdd %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion.
+                let lhs = f32::from_bits(regs[&a[2]].u32());
+                let rhs = f32::from_bits(regs[&a[3]].u32());
+                assert!(
+                    lhs.is_finite() && rhs.is_finite(),
+                    "OpFAdd received non-finite operand: lhs={lhs:?} (0x{:08X}) rhs={rhs:?} (0x{:08X})",
+                    regs[&a[2]].u32(),
+                    regs[&a[3]].u32()
+                );
+                let out = lhs + rhs;
+                assert!(
+                    out.is_finite(),
+                    "OpFAdd produced non-finite result: {lhs} + {rhs} = {out:?}"
+                );
+                env.float_ops_checked += 1;
+                regs.insert(a[1], Val::Bits(u64::from(out.to_bits()), 32));
+            }
             130 => {
                 let w = match types[&a[0]] {
                     Type::Int(w) => w,
@@ -567,6 +611,22 @@ fn exec_fn(
                 let v = regs[&a[2]].u64().wrapping_sub(regs[&a[3]].u64()) & mask;
                 regs.insert(a[1], Val::Bits(v, w));
             }
+            131 => {
+                // OpFSub %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion.
+                let lhs = f32::from_bits(regs[&a[2]].u32());
+                let rhs = f32::from_bits(regs[&a[3]].u32());
+                assert!(
+                    lhs.is_finite() && rhs.is_finite(),
+                    "OpFSub received non-finite operand: lhs={lhs:?} rhs={rhs:?}"
+                );
+                let out = lhs - rhs;
+                assert!(
+                    out.is_finite(),
+                    "OpFSub produced non-finite result: {lhs} - {rhs} = {out:?}"
+                );
+                env.float_ops_checked += 1;
+                regs.insert(a[1], Val::Bits(u64::from(out.to_bits()), 32));
+            }
             132 => {
                 let w = match types[&a[0]] {
                     Type::Int(w) => w,
@@ -575,6 +635,24 @@ fn exec_fn(
                 let mask = if w == 64 { u64::MAX } else { 0xFFFF_FFFF };
                 let v = regs[&a[2]].u64().wrapping_mul(regs[&a[3]].u64()) & mask;
                 regs.insert(a[1], Val::Bits(v, w));
+            }
+            133 => {
+                // OpFMul %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion.
+                let lhs = f32::from_bits(regs[&a[2]].u32());
+                let rhs = f32::from_bits(regs[&a[3]].u32());
+                assert!(
+                    lhs.is_finite() && rhs.is_finite(),
+                    "OpFMul received non-finite operand: lhs={lhs:?} (0x{:08X}) rhs={rhs:?} (0x{:08X})",
+                    regs[&a[2]].u32(),
+                    regs[&a[3]].u32()
+                );
+                let out = lhs * rhs;
+                assert!(
+                    out.is_finite(),
+                    "OpFMul produced non-finite result: {lhs} * {rhs} = {out:?}"
+                );
+                env.float_ops_checked += 1;
+                regs.insert(a[1], Val::Bits(u64::from(out.to_bits()), 32));
             }
             165 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].bool() != regs[&a[3]].bool())),
             166 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].bool() || regs[&a[3]].bool())),
@@ -600,8 +678,8 @@ fn exec_fn(
                     _ => 32,
                 };
                 let mask = if w == 64 { u64::MAX } else { 0xFFFF_FFFF };
-                let s = regs[&a[3]].u32();
-                let v = if s >= w {
+                let s = regs[&a[3]].u64();
+                let v = if s >= u64::from(w) {
                     0
                 } else {
                     (regs[&a[2]].u64() >> s) & mask
@@ -613,7 +691,7 @@ fn exec_fn(
                     Type::Int(w) => w,
                     _ => 32,
                 };
-                let s = regs[&a[3]].u32().min(w - 1);
+                let s = (regs[&a[3]].u64().min(u64::from(w - 1))) as u32;
                 let v = if w == 64 {
                     ((regs[&a[2]].u64() as i64) >> s) as u64
                 } else {
@@ -627,8 +705,8 @@ fn exec_fn(
                     _ => 32,
                 };
                 let mask = if w == 64 { u64::MAX } else { 0xFFFF_FFFF };
-                let s = regs[&a[3]].u32();
-                let v = if s >= w {
+                let s = regs[&a[3]].u64();
+                let v = if s >= u64::from(w) {
                     0
                 } else {
                     (regs[&a[2]].u64() << s) & mask
@@ -743,11 +821,7 @@ fn run_compute(name: &str, words: &[u32], push: &[u32], lane: u32) -> BTreeMap<u
     .unwrap_or_else(|e| panic!("{name}: emit failed: {e:?}"));
     dump(name, &module.words);
     assert!(module.texture.is_none());
-    let mut env = Env {
-        push: push.to_vec(),
-        tid: [lane, 0, 0],
-        memory: BTreeMap::new(),
-    };
+    let mut env = Env::new(push.to_vec(), [lane, 0, 0], BTreeMap::new());
     run_spirv(&module.words, &mut env);
     env.memory
 }
@@ -1453,11 +1527,7 @@ fn bvh_stub_demo_shader_matches_interpreter_for_active_and_inactive_lanes() {
     ];
     let tsharp = [0x0000_1000u32, 0x0000_0000, 0x0000_0003, 0x8000_0000];
     for lane in 0..4u32 {
-        let mut env = Env {
-            push: push.to_vec(),
-            tid: [lane, 0, 0],
-            memory: BTreeMap::new(),
-        };
+        let mut env = Env::new(push.to_vec(), [lane, 0, 0], BTreeMap::new());
         for (i, &w) in tsharp.iter().enumerate() {
             env.memory.insert(TSHARP_ADDR + 4 * i as u64, w);
         }
@@ -1497,20 +1567,25 @@ fn bvh_spec_empty_and_completeness_contract() {
         BvhMode::Software(BvhSpec::EMPTY)
     );
 
-    let full = nominal_complete_bvh_spec();
+    let full = BvhSpec::rdna2_public_spec();
     assert!(full.is_complete());
+    assert!(nominal_complete_bvh_spec().is_complete());
 
     // Clearing any single RFC 0017 §5.1 cell makes the spec incomplete.
-    let clear_one: [fn(&mut BvhSpec); 22] = [
+    let clear_one: [fn(&mut BvhSpec); 26] = [
         |s| s.granule_bytes = None,
         |s| s.pointer_base_relative = None,
         |s| s.type_mask = None,
         |s| s.type_shift = None,
+        |s| s.box16_node_type = None,
         |s| s.box_node_type = None,
         |s| s.tri_node_type = None,
         |s| s.addr_shift = None,
         |s| s.index_shift = None,
         |s| s.empty_child = None,
+        |s| s.box16_size = None,
+        |s| s.box16_child_offsets = None,
+        |s| s.box16_bounds_offsets = None,
         |s| s.box_size = None,
         |s| s.box_child_offsets = None,
         |s| s.box_bounds_offsets = None,
@@ -1534,19 +1609,16 @@ fn bvh_spec_empty_and_completeness_contract() {
         );
     }
 
-    // Non-BVH shaders remain word-identical under BvhMode::Software.
+    // Non-BVH shaders remain byte-identical under BvhMode::Software (both EMPTY
+    // and rdna2_public_spec).
     let prog = super::constant_shader();
     let baseline = emit_compute(&prog, &no_io(), 0, [1, 1, 1]).expect("baseline");
-    let under_sw = emit_compute_with_options(
-        &prog,
-        &no_io(),
-        0,
-        [1, 1, 1],
-        0,
-        software_options(BvhSpec::EMPTY),
-    )
-    .expect("software non-bvh");
-    assert_eq!(baseline, under_sw);
+    for spec in [BvhSpec::EMPTY, BvhSpec::rdna2_public_spec()] {
+        let under_sw =
+            emit_compute_with_options(&prog, &no_io(), 0, [1, 1, 1], 0, software_options(spec))
+                .expect("software non-bvh");
+        assert_eq!(baseline, under_sw);
+    }
 }
 
 #[test]
@@ -1718,7 +1790,11 @@ fn software_mode_valid_sequential_and_nsa_forms_fail_closed_with_bvh_node_spec()
 
 #[test]
 fn software_mode_refuses_d5_static_and_operand_violations_by_specific_name() {
-    for spec in [BvhSpec::EMPTY, nominal_complete_bvh_spec()] {
+    for spec in [
+        BvhSpec::EMPTY,
+        nominal_complete_bvh_spec(),
+        BvhSpec::rdna2_public_spec(),
+    ] {
         let base_prefix = |words: &mut Vec<u32>, count: u32| {
             init_tsharp_s4_to_7(words, [0x1000, 0, 3, 0x8000_0000]);
             init_vgprs_zero(words, 1, count);
@@ -1906,5 +1982,1582 @@ fn software_mode_refuses_d5_static_and_operand_violations_by_specific_name() {
         w.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
         w.push(0xBF81_0000);
         check_refusal(&w, software_options(spec), "image address is not defined");
+    }
+}
+
+// ============================================================================
+// RFC 0017 BV2: Pure-Rust reference oracle, independent naive cross-check,
+// structural checks, spirv-val validation, and full differential test suite.
+// ============================================================================
+
+const BVH_ZERO_BITS: u32 = 0x0000_0000;
+const BVH_NAN_BITS: u32 = 0x7FC0_0000;
+const BVH_POS_INF: u32 = 0x7F80_0000;
+const BVH_KEY_POS_ZERO: u32 = 0x8000_0000;
+const BVH_KEY_POS_INF: u32 = 0xFF80_0000;
+
+fn ref_is_nan(x: u32) -> bool {
+    (x & 0x7FFF_FFFF) > BVH_POS_INF
+}
+
+fn ref_is_inf(x: u32) -> bool {
+    (x & 0x7FFF_FFFF) == BVH_POS_INF
+}
+
+fn ref_is_zero(x: u32) -> bool {
+    (x & 0x7F80_0000) == 0
+}
+
+fn ref_canon(x: u32) -> u32 {
+    if ref_is_zero(x) { BVH_ZERO_BITS } else { x }
+}
+
+fn ref_key(c: u32) -> u32 {
+    if (c & 0x8000_0000) != 0 {
+        !c
+    } else {
+        c | 0x8000_0000
+    }
+}
+
+/// Pure-Rust RFC 0017 §5.6 checked `add(a, b)`.
+fn ref_checked_add(a: u32, b: u32) -> u32 {
+    let a_nan = ref_is_nan(a);
+    let b_nan = ref_is_nan(b);
+    if a_nan || b_nan {
+        return BVH_NAN_BITS;
+    }
+    let a_inf = ref_is_inf(a);
+    let b_inf = ref_is_inf(b);
+    let a_sign = a & 0x8000_0000;
+    let b_sign = b & 0x8000_0000;
+    if a_inf && b_inf {
+        return if a_sign == b_sign { a } else { BVH_NAN_BITS };
+    }
+    if a_inf {
+        return a;
+    }
+    if b_inf {
+        return b;
+    }
+    let a_zero = ref_is_zero(a);
+    let b_zero = ref_is_zero(b);
+    if a_zero && b_zero {
+        return BVH_ZERO_BITS;
+    }
+    if a_zero {
+        return b;
+    }
+    if b_zero {
+        return a;
+    }
+    let a_exp = (a >> 23) & 0xFF;
+    let b_exp = (b >> 23) & 0xFF;
+    if a_exp >= 253 || b_exp >= 253 {
+        let sign = if b_exp > a_exp { b_sign } else { a_sign };
+        return sign | BVH_POS_INF;
+    }
+    let sum = f32::from_bits(a) + f32::from_bits(b);
+    assert!(sum.is_finite());
+    ref_canon(sum.to_bits())
+}
+
+fn ref_checked_sub(a: u32, b: u32) -> u32 {
+    ref_checked_add(a, b ^ 0x8000_0000)
+}
+
+/// Pure-Rust RFC 0017 §5.6 checked `mul(a, b)`.
+fn ref_checked_mul(a: u32, b: u32) -> u32 {
+    let a_nan = ref_is_nan(a);
+    let b_nan = ref_is_nan(b);
+    if a_nan || b_nan {
+        return BVH_NAN_BITS;
+    }
+    let a_inf = ref_is_inf(a);
+    let b_inf = ref_is_inf(b);
+    let a_zero = ref_is_zero(a);
+    let b_zero = ref_is_zero(b);
+    if (a_zero && b_inf) || (a_inf && b_zero) {
+        return BVH_NAN_BITS;
+    }
+    let sign = (a ^ b) & 0x8000_0000;
+    if a_inf || b_inf {
+        return sign | BVH_POS_INF;
+    }
+    if a_zero || b_zero {
+        return BVH_ZERO_BITS;
+    }
+    let a_exp = (a >> 23) & 0xFF;
+    let b_exp = (b >> 23) & 0xFF;
+    let exp_sum = a_exp + b_exp;
+    if exp_sum >= 381 {
+        return sign | BVH_POS_INF;
+    }
+    if exp_sum <= 127 {
+        return BVH_ZERO_BITS;
+    }
+    let prod = f32::from_bits(a) * f32::from_bits(b);
+    assert!(prod.is_finite());
+    prod.to_bits()
+}
+
+/// Exact integer binary16 -> binary32 widening (matches `half_to_f32`).
+fn ref_f16_to_f32_bits(h: u16) -> u32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1F;
+    let mant = h & 0x03FF;
+    if exp == 31 {
+        if mant == 0 {
+            sign | 0x7F80_0000
+        } else {
+            sign | 0x7FC0_0000
+        }
+    } else if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let v = f32::from(mant) * f32::from_bits(0x3380_0000);
+            sign | v.to_bits()
+        }
+    } else {
+        sign | ((u32::from(exp) + 112) << 23) | (u32::from(mant) << 13)
+    }
+}
+
+/// Exact round-to-nearest-even binary32 -> binary16 encoder for test builders.
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00
+        };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - e);
+        return sign | (m as u16);
+    }
+    sign | ((e as u16) << 10) | ((mant >> 13) as u16)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TestRay {
+    extent: u32,
+    orig: [u32; 3],
+    dir: [u32; 3],
+    inv: [u32; 3],
+}
+
+impl TestRay {
+    fn from_f32(extent: f32, orig: [f32; 3], dir: [f32; 3]) -> Self {
+        Self::from_f32_with_inv(
+            extent,
+            orig,
+            dir,
+            [1.0 / dir[0], 1.0 / dir[1], 1.0 / dir[2]],
+        )
+    }
+
+    fn from_f32_with_inv(extent: f32, orig: [f32; 3], dir: [f32; 3], inv: [f32; 3]) -> Self {
+        Self {
+            extent: extent.to_bits(),
+            orig: orig.map(f32::to_bits),
+            dir: dir.map(f32::to_bits),
+            inv: inv.map(f32::to_bits),
+        }
+    }
+}
+
+fn make_bvh_tsharp(base_addr: u64, size_42: u64, grow: u8, sort: bool, ty: u8) -> [u32; 4] {
+    assert_eq!(base_addr & 0xFF, 0, "T# base must be 256-byte aligned");
+    let base_40 = base_addr >> 8;
+    let w0 = base_40 as u32;
+    let w1 = (((base_40 >> 32) as u32) & 0xFF) | (u32::from(grow) << 23) | (u32::from(sort) << 31);
+    let w2 = size_42 as u32;
+    let w3 = (((size_42 >> 32) as u32) & 0x3FF) | (u32::from(ty & 0xF) << 28);
+    [w0, w1, w2, w3]
+}
+
+fn write_box32(
+    mem: &mut BTreeMap<u64, u32>,
+    base_addr: u64,
+    granule_idx: u64,
+    children: [u32; 4],
+    bounds: [([u32; 3], [u32; 3]); 4],
+) -> u64 {
+    let addr = base_addr + granule_idx * 64;
+    for (i, &c) in children.iter().enumerate() {
+        mem.insert(addr + (i * 4) as u64, c);
+    }
+    for (i, &(lo, hi)) in bounds.iter().enumerate() {
+        let off = 16 + i * 24;
+        for a in 0..3 {
+            mem.insert(addr + (off + a * 4) as u64, lo[a]);
+            mem.insert(addr + (off + 12 + a * 4) as u64, hi[a]);
+        }
+    }
+    for pad in 0..4 {
+        mem.insert(addr + (112 + pad * 4) as u64, 0);
+    }
+    (granule_idx << 3) | 5
+}
+
+fn write_box16(
+    mem: &mut BTreeMap<u64, u32>,
+    base_addr: u64,
+    granule_idx: u64,
+    children: [u32; 4],
+    bounds_f16: [([u16; 3], [u16; 3]); 4],
+) -> u64 {
+    let addr = base_addr + granule_idx * 64;
+    for (i, &c) in children.iter().enumerate() {
+        mem.insert(addr + (i * 4) as u64, c);
+    }
+    for (i, &(lo, hi)) in bounds_f16.iter().enumerate() {
+        let off = 16 + i * 12;
+        let w0 = u32::from(lo[0]) | (u32::from(lo[1]) << 16);
+        let w1 = u32::from(lo[2]) | (u32::from(hi[0]) << 16);
+        let w2 = u32::from(hi[1]) | (u32::from(hi[2]) << 16);
+        mem.insert(addr + off as u64, w0);
+        mem.insert(addr + (off + 4) as u64, w1);
+        mem.insert(addr + (off + 8) as u64, w2);
+    }
+    (granule_idx << 3) | 4
+}
+
+fn f32_aabb(lo: [f32; 3], hi: [f32; 3]) -> ([u32; 3], [u32; 3]) {
+    (lo.map(f32::to_bits), hi.map(f32::to_bits))
+}
+
+fn f16_aabb(lo: [f32; 3], hi: [f32; 3]) -> ([u16; 3], [u16; 3]) {
+    (lo.map(f32_to_f16), hi.map(f32_to_f16))
+}
+
+/// Pure-Rust RFC 0017 §5 reference oracle for `box16` / `box32`.
+fn ref_box_intersect(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let invalid = spec.invalid.unwrap();
+    if (tsharp[3] >> 28) != 8 {
+        return invalid;
+    }
+    let base_40 = u64::from(tsharp[0]) | (u64::from(tsharp[1] & 0xFF) << 32);
+    let base_addr = base_40 << 8;
+    let grow = (tsharp[1] >> 23) & 0xFF;
+    let sort_enable = (tsharp[1] >> 31) != 0;
+    let size_42 = u64::from(tsharp[2]) | (u64::from(tsharp[3] & 0x3FF) << 32);
+
+    let ty = ((ptr as u32) >> spec.type_shift.unwrap()) & spec.type_mask.unwrap();
+    let is_box16 = ty == spec.box16_node_type.unwrap();
+    let is_box32 = ty == spec.box_node_type.unwrap();
+    if !is_box16 && !is_box32 {
+        return invalid;
+    }
+    let granule = u64::from(spec.granule_bytes.unwrap());
+    let node_size = u64::from(if is_box32 {
+        spec.box_size.unwrap()
+    } else {
+        spec.box16_size.unwrap()
+    });
+    let granules = node_size / granule;
+    let gran_idx = ptr >> spec.index_shift.unwrap();
+    let Some(last_idx) = gran_idx.checked_add(granules - 1) else {
+        return invalid;
+    };
+    if last_idx > size_42 {
+        return invalid;
+    }
+    let byte_off = gran_idx * granule;
+    let Some(node_addr) = (if spec.pointer_base_relative.unwrap() {
+        base_addr.checked_add(byte_off)
+    } else {
+        Some(byte_off)
+    }) else {
+        return invalid;
+    };
+    let Some(end_addr) = node_addr.checked_add(node_size) else {
+        return invalid;
+    };
+    if end_addr > (1u64 << 48) {
+        return invalid;
+    }
+
+    let ray_bad = ref_is_nan(ray.extent)
+        || ray.orig.iter().any(|&o| ref_is_nan(o) || ref_is_inf(o))
+        || ray.inv.iter().any(|&iv| ref_is_nan(iv));
+    let ext_key = ref_key(ref_canon(ray.extent));
+    let steps = grow + spec.grow_allowance_steps.unwrap();
+    let empty = spec.empty_child.unwrap();
+    let miss_ptr = spec.miss_pointer.unwrap();
+
+    let mut out_ptrs = [miss_ptr; 4];
+    let mut out_keys = [u32::MAX; 4];
+    for c in 0..4 {
+        let c_off = if is_box32 {
+            spec.box_child_offsets.unwrap()[c]
+        } else {
+            spec.box16_child_offsets.unwrap()[c]
+        };
+        let child_ptr = mem
+            .get(&(node_addr + u64::from(c_off)))
+            .copied()
+            .unwrap_or(0);
+        if child_ptr == empty {
+            continue;
+        }
+        let bounds: [u32; 6] = if is_box32 {
+            let bo = spec.box_bounds_offsets.unwrap()[c];
+            std::array::from_fn(|k| {
+                mem.get(&(node_addr + u64::from(bo + 4 * k as u32)))
+                    .copied()
+                    .unwrap_or(0)
+            })
+        } else {
+            let bo = spec.box16_bounds_offsets.unwrap()[c];
+            let w0 = mem.get(&(node_addr + u64::from(bo))).copied().unwrap_or(0);
+            let w1 = mem
+                .get(&(node_addr + u64::from(bo + 4)))
+                .copied()
+                .unwrap_or(0);
+            let w2 = mem
+                .get(&(node_addr + u64::from(bo + 8)))
+                .copied()
+                .unwrap_or(0);
+            [
+                ref_f16_to_f32_bits((w0 & 0xFFFF) as u16),
+                ref_f16_to_f32_bits((w0 >> 16) as u16),
+                ref_f16_to_f32_bits((w1 & 0xFFFF) as u16),
+                ref_f16_to_f32_bits((w1 >> 16) as u16),
+                ref_f16_to_f32_bits((w2 & 0xFFFF) as u16),
+                ref_f16_to_f32_bits((w2 >> 16) as u16),
+            ]
+        };
+        if ray_bad || bounds.iter().any(|&b| ref_is_nan(b)) {
+            continue;
+        }
+        let mut tnear = BVH_KEY_POS_ZERO;
+        let mut tfar = BVH_KEY_POS_INF;
+        for a in 0..3 {
+            let t0 = ref_checked_mul(ref_checked_sub(bounds[a], ray.orig[a]), ray.inv[a]);
+            let t1 = ref_checked_mul(ref_checked_sub(bounds[a + 3], ray.orig[a]), ray.inv[a]);
+            if ref_is_nan(t0) || ref_is_nan(t1) {
+                continue;
+            }
+            let k0 = ref_key(t0);
+            let k1 = ref_key(t1);
+            tnear = tnear.max(k0.min(k1));
+            tfar = tfar.min(k0.max(k1));
+        }
+        let tnear_g = if tnear - BVH_KEY_POS_ZERO <= steps {
+            BVH_KEY_POS_ZERO
+        } else {
+            tnear - steps
+        };
+        let tfar_g = if BVH_KEY_POS_INF - tfar <= steps {
+            BVH_KEY_POS_INF
+        } else {
+            tfar + steps
+        };
+        if tnear_g <= tfar_g.min(ext_key) {
+            out_ptrs[c] = child_ptr;
+            out_keys[c] = tnear;
+        }
+    }
+    if !sort_enable {
+        return out_ptrs;
+    }
+    let mut pairs: [(u64, u32); 4] =
+        std::array::from_fn(|i| ((u64::from(out_keys[i]) << 2) | (i as u64), out_ptrs[i]));
+    for &(a, b) in &[(0usize, 1usize), (2, 3), (0, 2), (1, 3), (1, 2)] {
+        if pairs[a].0 > pairs[b].0 {
+            pairs.swap(a, b);
+        }
+    }
+    pairs.map(|(_, p)| p)
+}
+
+/// Independent naive implementation per RFC 0017 §8.3: reversed axis loop
+/// order and 4-way insertion sort instead of a comparator network.
+fn naive_box_intersect(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let invalid = spec.invalid.unwrap();
+    if (tsharp[3] >> 28) != 8 {
+        return invalid;
+    }
+    let base_addr = (u64::from(tsharp[0]) | (u64::from(tsharp[1] & 0xFF) << 32)) << 8;
+    let grow = (tsharp[1] >> 23) & 0xFF;
+    let sort_enable = (tsharp[1] >> 31) != 0;
+    let size_42 = u64::from(tsharp[2]) | (u64::from(tsharp[3] & 0x3FF) << 32);
+    let ty = (ptr & 7) as u32;
+    let is_box16 = ty == 4;
+    let is_box32 = ty == 5;
+    if !is_box16 && !is_box32 {
+        return invalid;
+    }
+    let gran_idx = ptr >> 3;
+    let node_size: u64 = if is_box32 { 128 } else { 64 };
+    if gran_idx
+        .checked_add(node_size / 64 - 1)
+        .is_none_or(|l| l > size_42)
+    {
+        return invalid;
+    }
+    let Some(node_addr) = base_addr.checked_add(gran_idx * 64) else {
+        return invalid;
+    };
+    if node_addr
+        .checked_add(node_size)
+        .is_none_or(|e| e > (1u64 << 48))
+    {
+        return invalid;
+    }
+
+    let steps = grow + spec.grow_allowance_steps.unwrap();
+    let ext_key = ref_key(ref_canon(ray.extent));
+    let mut entries: Vec<(bool, u32, usize, u32)> = Vec::with_capacity(4);
+    for c in 0..4 {
+        let child_ptr = mem.get(&(node_addr + (c * 4) as u64)).copied().unwrap_or(0);
+        if child_ptr == u32::MAX {
+            entries.push((false, u32::MAX, c, u32::MAX));
+            continue;
+        }
+        let bounds: [u32; 6] = if is_box32 {
+            let off = 16 + c * 24;
+            std::array::from_fn(|k| {
+                mem.get(&(node_addr + (off + k * 4) as u64))
+                    .copied()
+                    .unwrap_or(0)
+            })
+        } else {
+            let off = 16 + c * 12;
+            let w: [u32; 3] = std::array::from_fn(|k| {
+                mem.get(&(node_addr + (off + k * 4) as u64))
+                    .copied()
+                    .unwrap_or(0)
+            });
+            [
+                ref_f16_to_f32_bits(w[0] as u16),
+                ref_f16_to_f32_bits((w[0] >> 16) as u16),
+                ref_f16_to_f32_bits(w[1] as u16),
+                ref_f16_to_f32_bits((w[1] >> 16) as u16),
+                ref_f16_to_f32_bits(w[2] as u16),
+                ref_f16_to_f32_bits((w[2] >> 16) as u16),
+            ]
+        };
+        let bad = ref_is_nan(ray.extent)
+            || ray.orig.iter().any(|&v| ref_is_nan(v) || ref_is_inf(v))
+            || ray.inv.iter().any(|&v| ref_is_nan(v))
+            || bounds.iter().any(|&v| ref_is_nan(v));
+        if bad {
+            entries.push((false, u32::MAX, c, u32::MAX));
+            continue;
+        }
+        let mut nears = Vec::new();
+        let mut fars = Vec::new();
+        for a in (0..3).rev() {
+            let t0 = ref_checked_mul(ref_checked_sub(bounds[a], ray.orig[a]), ray.inv[a]);
+            let t1 = ref_checked_mul(ref_checked_sub(bounds[a + 3], ray.orig[a]), ray.inv[a]);
+            if !ref_is_nan(t0) && !ref_is_nan(t1) {
+                let k0 = ref_key(t0);
+                let k1 = ref_key(t1);
+                nears.push(k0.min(k1));
+                fars.push(k0.max(k1));
+            }
+        }
+        let tnear = nears.into_iter().fold(BVH_KEY_POS_ZERO, u32::max);
+        let tfar = fars.into_iter().fold(BVH_KEY_POS_INF, u32::min);
+        let tnear_g = tnear.saturating_sub(steps).max(BVH_KEY_POS_ZERO);
+        let tfar_g = tfar.saturating_add(steps).min(BVH_KEY_POS_INF);
+        if tnear_g <= tfar_g.min(ext_key) {
+            entries.push((true, tnear, c, child_ptr));
+        } else {
+            entries.push((false, u32::MAX, c, u32::MAX));
+        }
+    }
+    if sort_enable {
+        // Plain insertion sort on (!hit, tnear, child_idx).
+        for i in 1..entries.len() {
+            let mut j = i;
+            while j > 0 {
+                let a = (!entries[j - 1].0, entries[j - 1].1, entries[j - 1].2);
+                let b = (!entries[j].0, entries[j].1, entries[j].2);
+                if a > b {
+                    entries.swap(j - 1, j);
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    [entries[0].3, entries[1].3, entries[2].3, entries[3].3]
+}
+
+/// Build a single-lane compute shader that loads T# from push `s[4:7]`
+/// (4-SGPR aligned as required by MIMG `srsrc`), ray+ptr from push `s[8..]`
+/// into VGPRs, issues one BVH op, and stores the 4 result dwords to `s[0:1]`.
+fn build_single_bvh_shader(wide: bool, a16: bool, nsa: bool, wave64: bool) -> Program {
+    let addr_dwords: u32 = match (wide, a16) {
+        (false, false) => 11,
+        (false, true) => 8,
+        (true, false) => 12,
+        (true, true) => 9,
+    };
+    let mut words = Vec::new();
+    // Load addr operands from push SGPRs s[8 .. 8 + addr_dwords] into VGPRs.
+    let v_regs: Vec<u32> = if nsa {
+        (0..addr_dwords).map(|i| 2 + 2 * i).collect()
+    } else {
+        (0..addr_dwords).map(|i| 1 + i).collect()
+    };
+    for (i, &vr) in v_regs.iter().enumerate() {
+        let sgpr = 8 + i as u32;
+        // v_mov_b32 v[vr], s[sgpr]
+        words.push(0x7E00_0200 | (vr << 17) | sgpr);
+    }
+    let op = if wide { BVH64_OP } else { BVH_OP };
+    let vdst = 32u32;
+    if nsa {
+        let nsize = (addr_dwords as usize - 1).div_ceil(4).min(3);
+        let mut extra = vec![0u32; nsize];
+        for (idx, &reg) in v_regs.iter().skip(1).enumerate() {
+            let w_idx = idx / 4;
+            let shift = 8 * (idx % 4);
+            if w_idx < nsize {
+                extra[w_idx] |= reg << shift;
+            }
+        }
+        words.extend(mimg_bvh_raw(
+            op,
+            nsize as u32,
+            0,
+            0xF,
+            true,
+            true,
+            false,
+            false,
+            a16,
+            false,
+            vdst,
+            v_regs[0],
+            4,
+            &extra,
+        ));
+    } else {
+        words.extend(mimg_bvh(op, vdst, v_regs[0], 4, a16));
+    }
+    // v_mov_b32 v36, 0 (byte offset 0 into s[0:1] output)
+    words.push(0x7E00_0280 | (36 << 17));
+    for i in 0..4u32 {
+        // global_store_dword v36, v[vdst+i], s[0:1] offset:(4*i)
+        words.push(0xDC70_8000 | (4 * i));
+        words.push(((vdst + i) << 8) | 36);
+    }
+    words.push(0xBF81_0000);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    crate::ir::build(&code, wave64, 40).expect("decode single bvh")
+}
+
+fn pack_bvh_push(
+    out_addr: u64,
+    tsharp: [u32; 4],
+    ptr: u64,
+    ray: TestRay,
+    wide: bool,
+    a16: bool,
+) -> Vec<u32> {
+    // s[0:1] = out_addr, s[2:3] = 0 padding, s[4:7] = T#, s[8..] = ptr+ray.
+    let mut push = vec![out_addr as u32, (out_addr >> 32) as u32, 0, 0];
+    push.extend_from_slice(&tsharp);
+    push.push(ptr as u32);
+    if wide {
+        push.push((ptr >> 32) as u32);
+    }
+    push.push(ray.extent);
+    push.extend_from_slice(&ray.orig);
+    if a16 {
+        let d = ray.dir.map(|b| f32_to_f16(f32::from_bits(b)));
+        let iv = ray.inv.map(|b| f32_to_f16(f32::from_bits(b)));
+        push.push(u32::from(d[0]) | (u32::from(d[1]) << 16));
+        push.push(u32::from(d[2]) | (u32::from(iv[0]) << 16));
+        push.push(u32::from(iv[1]) | (u32::from(iv[2]) << 16));
+    } else {
+        push.extend_from_slice(&ray.dir);
+        push.extend_from_slice(&ray.inv);
+    }
+    push
+}
+
+fn eval_software_module(
+    words: &[u32],
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+    wide: bool,
+    a16: bool,
+) -> ([u32; 4], Vec<u64>, usize) {
+    let out_addr = 0x0000_0003_0000_0000u64;
+    let push = pack_bvh_push(out_addr, tsharp, ptr, ray, wide, a16);
+    let mut env = Env::new(push, [0, 0, 0], mem.clone());
+    run_spirv(words, &mut env);
+    let res: [u32; 4] = std::array::from_fn(|i| {
+        env.memory
+            .get(&(out_addr + 4 * i as u64))
+            .copied()
+            .expect("bvh store")
+    });
+    (res, env.phys_loads, env.float_ops_checked)
+}
+
+#[test]
+fn software_bvh_structural_single_dontinline_helper_and_clean_capabilities() {
+    // Emit a module with 4 BVH call sites mixing 32-bit, 64-bit, A16, and A32.
+    let mut words = Vec::new();
+    init_tsharp_s4_to_7(&mut words, [0x1000, 0, 15, 0x8000_0000]);
+    init_vgprs_zero(&mut words, 1, 12);
+    words.extend(mimg_bvh(BVH_OP, 16, 1, 4, false));
+    words.extend(mimg_bvh(BVH_OP, 20, 1, 4, true));
+    words.extend(mimg_bvh(BVH64_OP, 24, 1, 4, false));
+    words.extend(mimg_bvh(BVH64_OP, 28, 1, 4, true));
+    words.push(0xBF81_0000);
+    let prog = build(&words);
+    let spec = BvhSpec::rdna2_public_spec();
+    let module =
+        emit_compute_with_options(&prog, &no_io(), 0, [32, 1, 1], 0, software_options(spec))
+            .expect("emit 4-site software bvh");
+    validate_vulkan_spirv("bvh_sw_4sites", &module.words);
+    assert!(module.texture.is_none());
+    assert!(module.required_subgroup_size.is_none());
+
+    let mut fn_controls = Vec::new();
+    let mut caps = Vec::new();
+    let mut exec_modes = Vec::new();
+    let mut call_targets = Vec::new();
+    let mut at = 5;
+    while at < module.words.len() {
+        let count = (module.words[at] >> 16) as usize;
+        let op = module.words[at] & 0xFFFF;
+        let args = &module.words[at + 1..at + count];
+        match op {
+            17 => caps.push(args[0]),         // OpCapability
+            16 => exec_modes.push(args[1]),   // OpExecutionMode
+            54 => fn_controls.push(args[2]),  // OpFunction
+            57 => call_targets.push(args[2]), // OpFunctionCall
+            _ => {}
+        }
+        at += count;
+    }
+    assert_eq!(
+        fn_controls,
+        vec![FN_CONTROL_DONT_INLINE, 0],
+        "expected exactly one DontInline helper + main"
+    );
+    assert_eq!(call_targets.len(), 4, "4 sites should emit 4 calls");
+    assert!(
+        call_targets.iter().all(|&t| t == call_targets[0]),
+        "all 4 sites must share the single BVH helper"
+    );
+    // Zero RT capabilities, zero Float16 (9), zero SignedZeroInfNanPreserve (4461),
+    // zero DenormPreserve (4464), zero DenormFlushToZero (4460).
+    for forbidden in [9u32, 4460, 4461, 4464, 4478, 4479, 4481, 4482] {
+        assert!(
+            !caps.contains(&forbidden),
+            "forbidden capability {forbidden} declared: {caps:?}"
+        );
+    }
+    for forbidden_mode in 4459u32..=4466 {
+        assert!(
+            !exec_modes.contains(&forbidden_mode),
+            "forbidden float-control execution mode {forbidden_mode} declared"
+        );
+    }
+
+    // All four stages (compute, vertex, fragment, mesh) accept software BVH and pass spirv-val.
+    let root = RootBlock::layout(&[RootShape::Descriptor], false).expect("root");
+    let bindings: Vec<(u8, SgprBinding)> = (0..4)
+        .map(|d| (d as u8, SgprBinding::Descriptor { field: 0, dword: d }))
+        .collect();
+    let mut base = Vec::new();
+    init_tsharp_s4_to_7(&mut base, [0x1000, 0, 3, 0x8000_0000]);
+    init_vgprs_zero(&mut base, 1, 11);
+    base.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
+
+    let mut comp = base.clone();
+    comp.push(0xBF81_0000);
+    let m_comp = emit_compute_root_with(
+        &build(&comp),
+        &no_io(),
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+        software_options(spec),
+    )
+    .expect("compute sw bvh");
+    validate_vulkan_spirv("bvh_sw_stage_compute", &m_comp.words);
+
+    let mut vs = base.clone();
+    vs.extend([0xF800_08CF, 0x0F0E_0D0C, 0xBF81_0000]);
+    let m_vs = emit_vertex_root_with_options(
+        &build(&vs),
+        &no_io(),
+        &root,
+        &bindings,
+        VertexOptions::default(),
+        &ParamWidths::default(),
+        software_options(spec),
+    )
+    .expect("vertex sw bvh");
+    validate_vulkan_spirv("bvh_sw_stage_vertex", &m_vs.words);
+
+    let mut fs = base.clone();
+    fs.extend([0xF800_080F, 0x0F0E_0D0C, 0xBF81_0000]);
+    let m_fs = emit_fragment_root_with_options(
+        &build(&fs),
+        &no_io(),
+        &root,
+        &bindings,
+        &ParamWidths::default(),
+        software_options(spec),
+    )
+    .expect("fragment sw bvh");
+    validate_vulkan_spirv("bvh_sw_stage_fragment", &m_fs.words);
+
+    let mut mesh_w = vec![0xBE80_0380 | (124 << 16), 0xBF90_0009];
+    mesh_w.extend_from_slice(&base);
+    mesh_w.push(0xBF81_0000);
+    let shape = MeshShape {
+        group_size: 32,
+        max_vertices: 3,
+        max_primitives: 1,
+        topology: MeshTopology::Triangles,
+        lds_bytes: 0,
+    };
+    let m_mesh = emit_mesh_root_with_options(
+        &build(&mesh_w),
+        &no_io(),
+        &root,
+        &bindings,
+        shape,
+        MeshOptions::default(),
+        &ParamWidths::default(),
+        software_options(spec),
+    )
+    .expect("mesh sw bvh");
+    validate_vulkan_spirv("bvh_sw_stage_mesh", &m_mesh.words);
+}
+
+#[test]
+fn software_bvh_box32_and_box16_differential_matrix() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let module =
+        emit_compute_with_options(&prog, &no_io(), 19, [1, 1, 1], 0, software_options(spec))
+            .expect("emit box differential");
+    validate_vulkan_spirv("bvh_sw_box_diff", &module.words);
+
+    let bvh_base = 0x0000_0001_0000_1000u64;
+    let mut mem = BTreeMap::new();
+
+    // Node 0 (box32 at granules 0..2): 4 boxes along +z out of order with high-bit pointers.
+    let c0 = 0x8000_0105u32;
+    let c1 = 0xDEAD_BEE5u32;
+    let c2 = 0xCAFE_BAB5u32;
+    let c3 = 0x1234_5674u32;
+    let node_four = write_box32(
+        &mut mem,
+        bvh_base,
+        0,
+        [c0, c1, c2, c3],
+        [
+            f32_aabb([-1.0, -1.0, 10.0], [1.0, 1.0, 12.0]),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]),
+            f32_aabb([-1.0, -1.0, 6.0], [1.0, 1.0, 8.0]),
+            f32_aabb([-1.0, -1.0, 4.0], [1.0, 1.0, 5.0]),
+        ],
+    );
+    // Node 1 (box32 at granules 2..4): reversed order of the same 4 boxes.
+    let node_rev = write_box32(
+        &mut mem,
+        bvh_base,
+        2,
+        [c3, c2, c1, c0],
+        [
+            f32_aabb([-1.0, -1.0, 4.0], [1.0, 1.0, 5.0]),
+            f32_aabb([-1.0, -1.0, 6.0], [1.0, 1.0, 8.0]),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]),
+            f32_aabb([-1.0, -1.0, 10.0], [1.0, 1.0, 12.0]),
+        ],
+    );
+    // Node 2 (box32 at granules 4..6): tie + miss between tied hits.
+    // Input keys will be [t=5, miss, t=5, t=2] — exercises stability on non-adjacent ties!
+    let node_tie = write_box32(
+        &mut mem,
+        bvh_base,
+        4,
+        [0x1005, 0x2005, 0x3005, 0x4005],
+        [
+            f32_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 7.0]),
+            f32_aabb([10.0, 10.0, 5.0], [11.0, 11.0, 7.0]),
+            f32_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 8.0]),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 3.0]),
+        ],
+    );
+    // Node 3 (box32 at granules 6..8): two ties [10, 10, 1, 20] — the tricky
+    // stability permutation that breaks a naive key-only 5-comparator network!
+    let node_tie_tricky = write_box32(
+        &mut mem,
+        bvh_base,
+        6,
+        [0xA005, 0xB005, 0xC005, 0xD005],
+        [
+            f32_aabb([-1.0, -1.0, 10.0], [1.0, 1.0, 12.0]),
+            f32_aabb([-1.0, -1.0, 10.0], [1.0, 1.0, 13.0]),
+            f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            f32_aabb([-1.0, -1.0, 20.0], [1.0, 1.0, 21.0]),
+        ],
+    );
+    // Node 4 (box32 at granules 8..10): special cases — one hit, empty child (with
+    // overlapping bounds that must NOT be read!), NaN bound child, zero-thickness box.
+    let node_special = write_box32(
+        &mut mem,
+        bvh_base,
+        8,
+        [0x1115, u32::MAX, 0x3335, 0x4445],
+        [
+            f32_aabb([-1.0, -1.0, 3.0], [1.0, 1.0, 5.0]),
+            f32_aabb([-100.0, -100.0, -100.0], [100.0, 100.0, 100.0]), // empty child
+            (
+                [0x7FC0_0001, 0, 0],
+                [1.0f32.to_bits(), 1.0f32.to_bits(), 5.0f32.to_bits()],
+            ), // NaN bound
+            f32_aabb([-1.0, -1.0, 6.0], [1.0, 1.0, 6.0]),              // zero-thickness in z
+        ],
+    );
+    // Node 5 (box32 at granules 10..12): infinite bounds, behind origin, ray-inside, tight box.
+    let node_edge = write_box32(
+        &mut mem,
+        bvh_base,
+        10,
+        [0x5005, 0x6005, 0x7005, 0x8005],
+        [
+            f32_aabb([f32::NEG_INFINITY, -1.0, 2.0], [f32::INFINITY, 1.0, 4.0]), // half-space/inf
+            f32_aabb([-1.0, -1.0, -5.0], [1.0, 1.0, -1.0]),                      // behind origin
+            f32_aabb([-2.0, -2.0, -2.0], [2.0, 2.0, 2.0]),                       // contains origin
+            f32_aabb([3.0, 7.0, 47.0], [4.0, 8.0, 47.0]),                        // tight box
+        ],
+    );
+    // Node 6 (box32 at granules 12..14): range-class & denormal bounds.
+    let node_range = write_box32(
+        &mut mem,
+        bvh_base,
+        12,
+        [0x9005, 0x9105, 0x9205, 0x9305],
+        [
+            // e(lo)=64 (2^64), e(inv)=63 (2^63) -> e_sum=127 (mul Row 5 overflow -> +inf)
+            f32_aabb(
+                [-1.0, -1.0, f32::from_bits(0x5F80_0000)],
+                [1.0, 1.0, f32::from_bits(0x6000_0000)],
+            ),
+            // e(lo)=-64 (2^-64), e(inv)=-63 (2^-63) -> e_sum=-127 (mul Row 6 underflow -> +0)
+            f32_aabb(
+                [-1.0, -1.0, f32::from_bits(0x1F80_0000)],
+                [1.0, 1.0, f32::from_bits(0x2000_0000)],
+            ),
+            // e(hi)=126 (2^126 = 0x7E80_0000) -> sub Row 6 range class -> +inf
+            f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, f32::from_bits(0x7E80_0000)]),
+            // Denormal bounds (flushed to +0)
+            (
+                [0x0000_0001, 0x8000_0001, 0x0000_0001],
+                [0x0000_0002, 0x0000_0002, 1.0f32.to_bits()],
+            ),
+        ],
+    );
+    // Node 7 (box16 at granule 14): 4 packed f16 boxes (hits, empty, subnormal, f16 NaN).
+    let node_b16 = write_box16(
+        &mut mem,
+        bvh_base,
+        14,
+        [0xB160, 0xB161, u32::MAX, 0xB163],
+        [
+            f16_aabb([-1.0, -1.0, 6.0], [1.0, 1.0, 8.0]),
+            f16_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]),
+            f16_aabb([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0]), // empty child
+            (
+                [0x0001, 0x8001, f32_to_f16(1.0)],
+                [f32_to_f16(1.0), f32_to_f16(1.0), f32_to_f16(3.0)],
+            ),
+        ],
+    );
+    // Node 8 (box16 at granule 15): f16 NaN bound on child 0, valid hit on child 1.
+    let node_b16_nan = write_box16(
+        &mut mem,
+        bvh_base,
+        15,
+        [0xB170, 0xB171, u32::MAX, u32::MAX],
+        [
+            ([0x7E01, 0x0000, 0x0000], [0x3C00, 0x3C00, 0x4400]), // f16 NaN in min.x
+            f16_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            ([0; 3], [0; 3]),
+            ([0; 3], [0; 3]),
+        ],
+    );
+
+    let t_sort = make_bvh_tsharp(bvh_base, 15, 0, true, 8);
+    let t_unsort = make_bvh_tsharp(bvh_base, 15, 0, false, 8);
+    let z_ray = TestRay::from_f32(100.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+
+    let mut cases: Vec<(&str, u64, TestRay, [u32; 4], Option<[u32; 4]>)> = vec![
+        // Four hits sorted & reversed produce identical sorted pointers.
+        (
+            "four_hits_ordered",
+            node_four,
+            z_ray,
+            t_sort,
+            Some([c1, c3, c2, c0]),
+        ),
+        (
+            "four_hits_reversed",
+            node_rev,
+            z_ray,
+            t_sort,
+            Some([c1, c3, c2, c0]),
+        ),
+        // Unsorted flag preserves slot order.
+        (
+            "four_hits_unsorted",
+            node_four,
+            z_ray,
+            t_unsort,
+            Some([c0, c1, c2, c3]),
+        ),
+        // Ties broken stably by child index; miss sorts last.
+        (
+            "tie_with_miss",
+            node_tie,
+            z_ray,
+            t_sort,
+            Some([0x4005, 0x1005, 0x3005, u32::MAX]),
+        ),
+        // Tricky permutation [10, 10, 1, 20]: must preserve 0xA005 before 0xB005!
+        (
+            "tie_tricky_stable",
+            node_tie_tricky,
+            z_ray,
+            t_sort,
+            Some([0xC005, 0xA005, 0xB005, 0xD005]),
+        ),
+        // All miss (ray off-axis).
+        (
+            "all_miss",
+            node_four,
+            TestRay::from_f32(100.0, [5.0, 5.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        // Extent clipping: extent=4.0 hits c1 (t=2) and c3 (t=4 == extent), misses c2 (t=6) and c0 (t=10).
+        (
+            "extent_boundary",
+            node_four,
+            TestRay::from_f32(4.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([c1, c3, u32::MAX, u32::MAX]),
+        ),
+        // Special node: child 0 hits, child 1 empty (skipped), child 2 NaN bound (miss), child 3 zero-thickness hit.
+        (
+            "special_empty_nan_zerothick",
+            node_special,
+            z_ray,
+            t_sort,
+            Some([0x1115, 0x4445, u32::MAX, u32::MAX]),
+        ),
+        // Parallel to zero-thickness box off-plane -> miss.
+        (
+            "zero_thick_parallel_off",
+            node_special,
+            TestRay::from_f32(100.0, [0.0, 0.0, 5.5], [1.0, 0.0, 0.0]),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        // Axis-parallel ray on slab boundary (x = -1.0, dir.x = 0 -> 0 * inf = NaN -> R3 skip -> hit!).
+        (
+            "axis_parallel_on_boundary",
+            node_four,
+            TestRay::from_f32(100.0, [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([c1, c3, c2, c0]),
+        ),
+        // Axis-parallel ray off slab (x = -1.5, dir.x = 0 -> miss).
+        (
+            "axis_parallel_off_slab",
+            node_four,
+            TestRay::from_f32(100.0, [-1.5, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        // Negative-inf reciprocal with origin inside & outside.
+        (
+            "neg_inf_inv_inside",
+            node_four,
+            TestRay::from_f32_with_inv(
+                100.0,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [f32::NEG_INFINITY, f32::INFINITY, 1.0],
+            ),
+            t_sort,
+            Some([c1, c3, c2, c0]),
+        ),
+        (
+            "neg_inf_inv_outside",
+            node_four,
+            TestRay::from_f32_with_inv(
+                100.0,
+                [2.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [f32::NEG_INFINITY, f32::INFINITY, 1.0],
+            ),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        // All 3 axes skipped (dir=0, origin on corner of child 1) -> [0, extent] hit!
+        (
+            "all_axes_skipped",
+            node_four,
+            TestRay::from_f32_with_inv(
+                10.0,
+                [-1.0, -1.0, 2.0],
+                [0.0, 0.0, 0.0],
+                [f32::INFINITY, f32::INFINITY, f32::INFINITY],
+            ),
+            t_sort,
+            None,
+        ),
+        // R1: NaN extent, NaN origin, NaN inv -> all miss.
+        (
+            "nan_extent",
+            node_four,
+            TestRay::from_f32(f32::NAN, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        (
+            "nan_origin",
+            node_four,
+            TestRay::from_f32(100.0, [f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        (
+            "nan_inv",
+            node_four,
+            TestRay::from_f32_with_inv(
+                100.0,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [f32::NAN, 1.0, 1.0],
+            ),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        // R2: Inf origin -> all miss.
+        (
+            "inf_origin",
+            node_four,
+            TestRay::from_f32(100.0, [f32::INFINITY, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        // Edge node: inf bound half-space (0x5005) + origin inside (0x7005, tnear=0); behind (0x6005) misses.
+        (
+            "edge_inf_inside_behind",
+            node_edge,
+            TestRay::from_f32(10.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([0x7005, 0x5005, u32::MAX, u32::MAX]),
+        ),
+        // Infinite extent (+inf) is legal.
+        (
+            "inf_extent",
+            node_four,
+            TestRay::from_f32(f32::INFINITY, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([c1, c3, c2, c0]),
+        ),
+        // Denormal / -0 extent flushes to +0: only ray-inside box hits!
+        (
+            "neg_zero_extent",
+            node_edge,
+            TestRay::from_f32(-0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([0x7005, u32::MAX, u32::MAX, u32::MAX]),
+        ),
+        (
+            "denorm_extent",
+            node_edge,
+            TestRay::from_f32(f32::from_bits(1), [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([0x7005, u32::MAX, u32::MAX, u32::MAX]),
+        ),
+        // Negative extent -> all miss.
+        (
+            "neg_extent",
+            node_edge,
+            TestRay::from_f32(-1.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([u32::MAX; 4]),
+        ),
+        // Range classes (mul Row 5 overflow, mul Row 6 underflow, sub Row 6 range class, denormals).
+        (
+            "range_overflow_mul",
+            node_range,
+            TestRay::from_f32_with_inv(
+                f32::INFINITY,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [f32::INFINITY, f32::INFINITY, f32::from_bits(0x5F00_0000)],
+            ),
+            t_sort,
+            None,
+        ),
+        (
+            "range_underflow_mul",
+            node_range,
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [f32::INFINITY, f32::INFINITY, f32::from_bits(0x2000_0000)],
+            ),
+            t_sort,
+            None,
+        ),
+        (
+            "range_sub_exp126_denorm",
+            node_range,
+            TestRay::from_f32(
+                f32::INFINITY,
+                [f32::from_bits(1), f32::from_bits(0x8000_0001), 0.0],
+                [0.0, 0.0, 1.0],
+            ),
+            t_sort,
+            None,
+        ),
+        // box16 cases: sorted, unsorted, subnormal bounds, f16 NaN bound.
+        (
+            "box16_sorted",
+            node_b16,
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+            t_sort,
+            Some([0xB163, 0xB161, 0xB160, u32::MAX]),
+        ),
+        (
+            "box16_unsorted",
+            node_b16,
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+            t_unsort,
+            Some([0xB160, 0xB161, u32::MAX, 0xB163]),
+        ),
+        (
+            "box16_nan_bound",
+            node_b16_nan,
+            z_ray,
+            t_sort,
+            Some([0xB171, u32::MAX, u32::MAX, u32::MAX]),
+        ),
+    ];
+
+    // Tight box around triangle (3,7,47)-(4,7,47)-(3,8,47) from RFC 0017 §8.2:
+    // With A=0 it misses; with A=4 (rdna2_public_spec) it MUST hit!
+    let tight_ray = TestRay::from_f32(2.0, [0.0, 0.0, 0.0], [3.0, 7.0, 47.0]);
+    let mut spec_a0 = spec;
+    spec_a0.grow_allowance_steps = Some(0);
+    let tight_a0 = ref_box_intersect(spec_a0, &mem, node_edge, tight_ray, t_sort);
+    assert!(
+        !tight_a0.contains(&0x8005),
+        "RFC 0017 §8.2 tight-box regression must miss at A=0, got {tight_a0:08X?}"
+    );
+    let tight_a4 = ref_box_intersect(spec, &mem, node_edge, tight_ray, t_sort);
+    assert!(
+        tight_a4.contains(&0x8005),
+        "RFC 0017 §8.2 tight-box regression must hit at A=4, got {tight_a4:08X?}"
+    );
+    cases.push(("tight_box_a4", node_edge, tight_ray, t_sort, Some(tight_a4)));
+
+    // Growth amount tests: g = 0, 1, 255 at exact gap g+A, g+A+1, g+A+2 beyond extent,
+    // plus ray inside box with g=255 keeping tnear at +0.
+    let base_tnear_key = ref_key(2.0f32.to_bits());
+    for g in [0u8, 1, 255] {
+        let steps = u32::from(g) + 4;
+        let t_grow = make_bvh_tsharp(bvh_base, 15, g, true, 8);
+        for (delta, expect_hit) in [(steps, true), (steps + 1, false), (steps + 2, false)] {
+            let ext_bits = (base_tnear_key - delta) & 0x7FFF_FFFF; // key->f32 for positive normal
+            let ray = TestRay::from_f32(f32::from_bits(ext_bits), [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            let want = if expect_hit {
+                [c1, u32::MAX, u32::MAX, u32::MAX]
+            } else {
+                [u32::MAX; 4]
+            };
+            let (got, _, _) =
+                eval_software_module(&module.words, &mem, node_four, ray, t_grow, false, false);
+            assert_eq!(got, want, "growth g={g} delta={delta}");
+            assert_eq!(got, ref_box_intersect(spec, &mem, node_four, ray, t_grow));
+            assert_eq!(got, naive_box_intersect(spec, &mem, node_four, ray, t_grow));
+        }
+    }
+    let t_g255 = make_bvh_tsharp(bvh_base, 15, 255, true, 8);
+    cases.push((
+        "growth_255_inside_clamps_zero",
+        node_edge,
+        TestRay::from_f32(0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        t_g255,
+        Some([0x7005, u32::MAX, u32::MAX, u32::MAX]),
+    ));
+
+    for (name, ptr, ray, tsharp, explicit_want) in cases {
+        let ref_res = ref_box_intersect(spec, &mem, ptr, ray, tsharp);
+        let naive_res = naive_box_intersect(spec, &mem, ptr, ray, tsharp);
+        assert_eq!(
+            ref_res, naive_res,
+            "{name}: reference oracle and naive oracle disagreed!"
+        );
+        if let Some(want) = explicit_want {
+            assert_eq!(ref_res, want, "{name}: oracle vs explicit expected");
+        }
+        let (got, loads, float_ops) =
+            eval_software_module(&module.words, &mem, ptr, ray, tsharp, false, false);
+        assert_eq!(
+            got, ref_res,
+            "{name}: SPIR-V interpreter vs reference oracle"
+        );
+        assert!(float_ops > 0, "{name}: expected checked float ops to run");
+        // Verify empty_child bounds were NEVER loaded on node_special or node_b16!
+        if ptr == node_special {
+            let empty_bounds_start = bvh_base + 8 * 64 + 40;
+            let empty_bounds_end = empty_bounds_start + 24;
+            assert!(
+                !loads
+                    .iter()
+                    .any(|&a| (empty_bounds_start..empty_bounds_end).contains(&a)),
+                "{name}: empty child bounds were loaded! loads={loads:X?}"
+            );
+        }
+        if ptr == node_b16 {
+            let empty_bounds_start = bvh_base + 14 * 64 + 40;
+            let empty_bounds_end = empty_bounds_start + 12;
+            assert!(
+                !loads
+                    .iter()
+                    .any(|&a| (empty_bounds_start..empty_bounds_end).contains(&a)),
+                "{name}: box16 empty child bounds were loaded! loads={loads:X?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn software_bvh_a16_wide64_nsa_and_wave64_equivalence() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let bvh_base = 0x0000_0001_0000_2000u64;
+    let mut mem = BTreeMap::new();
+    let ptr32 = write_box32(
+        &mut mem,
+        bvh_base,
+        0,
+        [0x1015, 0x2025, 0x3035, u32::MAX],
+        [
+            f32_aabb([-1.0, -1.0, 4.0], [1.0, 1.0, 6.0]),
+            f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            f32_aabb([-1.0, -1.0, 8.0], [1.0, 1.0, 9.0]),
+            f32_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ],
+    );
+    let ptr16 = write_box16(
+        &mut mem,
+        bvh_base,
+        2,
+        [0xA160, 0xA161, 0xA162, u32::MAX],
+        [
+            f16_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 6.0]),
+            f16_aabb([-1.0, -1.0, 1.5], [1.0, 1.0, 3.0]),
+            f16_aabb([-1.0, -1.0, 3.0], [1.0, 1.0, 4.0]),
+            ([0; 3], [0; 3]),
+        ],
+    );
+    let tsharp = make_bvh_tsharp(bvh_base, 3, 0, true, 8);
+    // Exact binary16 direction & reciprocal: dir=(0.5, 0.0, 1.0), inv=(2.0, +inf, 1.0).
+    let ray = TestRay::from_f32_with_inv(
+        10.0,
+        [-0.5, 0.0, 0.0],
+        [0.5, 0.0, 1.0],
+        [2.0, f32::INFINITY, 1.0],
+    );
+
+    for (wide, a16, nsa, wave64, tag) in [
+        (false, false, false, false, "bvh32_a32_seq"),
+        (false, true, false, false, "bvh32_a16_seq"),
+        (false, false, true, false, "bvh32_a32_nsa"),
+        (false, true, true, false, "bvh32_a16_nsa"),
+        (true, false, false, false, "bvh64_a32_seq"),
+        (true, true, false, false, "bvh64_a16_seq"),
+        (true, false, true, false, "bvh64_a32_nsa"),
+        (true, true, true, false, "bvh64_a16_nsa"),
+        (false, false, false, true, "bvh32_wave64"),
+        (true, true, false, true, "bvh64_a16_wave64"),
+    ] {
+        let prog = build_single_bvh_shader(wide, a16, nsa, wave64);
+        let push_dwords = 8 + match (wide, a16) {
+            (false, false) => 11,
+            (false, true) => 8,
+            (true, false) => 12,
+            (true, true) => 9,
+        };
+        let module = emit_compute_with_options(
+            &prog,
+            &no_io(),
+            push_dwords,
+            [if wave64 { 64 } else { 32 }, 1, 1],
+            0,
+            software_options(spec),
+        )
+        .unwrap_or_else(|e| panic!("{tag}: emit failed: {e:?}"));
+        validate_vulkan_spirv(tag, &module.words);
+
+        for ptr in [ptr32, ptr16] {
+            let want = ref_box_intersect(spec, &mem, ptr, ray, tsharp);
+            let (got, _, _) =
+                eval_software_module(&module.words, &mem, ptr, ray, tsharp, wide, a16);
+            assert_eq!(got, want, "{tag} ptr=0x{ptr:X}");
+        }
+    }
+
+    // 64-bit absolute addressing with T#.base_address == 0 (RFC 0017 §5.2):
+    // ptr = (bvh_va >> 3) + ptr32.
+    let prog64 = build_single_bvh_shader(true, false, false, false);
+    let mod64 =
+        emit_compute_with_options(&prog64, &no_io(), 20, [32, 1, 1], 0, software_options(spec))
+            .expect("emit bvh64 abs");
+    let t_abs = make_bvh_tsharp(0, (1u64 << 42) - 1, 0, true, 8);
+    let abs_ptr32 = (bvh_base >> 3) + ptr32;
+    let abs_ptr16 = (bvh_base >> 3) + ptr16;
+    for (p_rel, p_abs) in [(ptr32, abs_ptr32), (ptr16, abs_ptr16)] {
+        let want = ref_box_intersect(spec, &mem, p_rel, ray, tsharp);
+        let (got, _, _) = eval_software_module(&mod64.words, &mem, p_abs, ray, t_abs, true, false);
+        assert_eq!(got, want, "bvh64 base=0 absolute ptr 0x{p_abs:X}");
+    }
+}
+
+#[test]
+fn software_bvh_oob_size_va48_bad_type_nonbox_and_exec_emit_zero_loads() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let prog64 = build_single_bvh_shader(true, false, false, false);
+    let mod64 =
+        emit_compute_with_options(&prog64, &no_io(), 20, [32, 1, 1], 0, software_options(spec))
+            .expect("emit bvh64 guard");
+    validate_vulkan_spirv("bvh_sw_guards", &mod64.words);
+
+    let bvh_base = 0x0000_0001_0000_3000u64;
+    let mut mem = BTreeMap::new();
+    let ptr_b32 = write_box32(
+        &mut mem,
+        bvh_base,
+        4,
+        [0x1115, u32::MAX, u32::MAX, u32::MAX],
+        [
+            f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            f32_aabb([0.0; 3], [0.0; 3]),
+            f32_aabb([0.0; 3], [0.0; 3]),
+            f32_aabb([0.0; 3], [0.0; 3]),
+        ],
+    );
+    let ptr_b16 = write_box16(
+        &mut mem,
+        bvh_base,
+        2,
+        [0x2224, u32::MAX, u32::MAX, u32::MAX],
+        [
+            f16_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            ([0; 3], [0; 3]),
+            ([0; 3], [0; 3]),
+            ([0; 3], [0; 3]),
+        ],
+    );
+    let ray = TestRay::from_f32(10.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+
+    // Size = 2: box16 at granule 2 is in-bounds (1 granule: index 2 <= 2),
+    // while box32 at granule 2 (index 2 + 1 = 3 > 2) straddles past Size -> OOB, ZERO loads!
+    let t_size2 = make_bvh_tsharp(bvh_base, 2, 0, true, 8);
+    let (got_b16, loads_b16, _) =
+        eval_software_module(&mod64.words, &mem, ptr_b16, ray, t_size2, true, false);
+    assert_eq!(got_b16, [0x2224, u32::MAX, u32::MAX, u32::MAX]);
+    assert!(!loads_b16.is_empty());
+
+    let ptr_b32_straddle = (2u64 << 3) | 5;
+    let (got_b32_oob, loads_b32_oob, _) = eval_software_module(
+        &mod64.words,
+        &mem,
+        ptr_b32_straddle,
+        ray,
+        t_size2,
+        true,
+        false,
+    );
+    assert_eq!(got_b32_oob, [u32::MAX; 4]);
+    assert!(
+        loads_b32_oob.is_empty(),
+        "straddling box32 past Size must execute zero loads, saw {loads_b32_oob:X?}"
+    );
+
+    // Every OOB / bad-descriptor / non-box / 48-bit-wrap case MUST return invalid
+    // with ZERO physical memory loads!
+    let zero_load_cases: [(&str, u64, [u32; 4]); 10] = [
+        ("box16_past_size", (3u64 << 3) | 4, t_size2),
+        ("ptr64_u64_overflow_idx", 0xFFFF_FFFF_FFFF_FFF5, t_size2),
+        (
+            "va48_wrap",
+            (3u64 << 3) | 5,
+            make_bvh_tsharp((1u64 << 48) - 256, 16, 0, true, 8),
+        ),
+        (
+            "runtime_bad_tsharp_type",
+            ptr_b16,
+            make_bvh_tsharp(bvh_base, 16, 0, true, 4),
+        ),
+        (
+            "tri_tag_0_bv3",
+            (2u64 << 3) | 0,
+            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
+        ),
+        (
+            "tri_tag_1_bv3",
+            (2u64 << 3) | 1,
+            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
+        ),
+        (
+            "tri_tag_2_bv3",
+            (2u64 << 3) | 2,
+            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
+        ),
+        (
+            "tri_tag_3_bv3",
+            (2u64 << 3) | 3,
+            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
+        ),
+        (
+            "user_instance_tag_6",
+            (2u64 << 3) | 6,
+            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
+        ),
+        (
+            "user_procedural_tag_7",
+            (2u64 << 3) | 7,
+            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
+        ),
+    ];
+    for (name, ptr, tsharp) in zero_load_cases {
+        let (got, loads, _) =
+            eval_software_module(&mod64.words, &mem, ptr, ray, tsharp, true, false);
+        assert_eq!(got, [u32::MAX; 4], "{name}: expected invalid");
+        assert!(
+            loads.is_empty(),
+            "{name}: expected zero physical loads, saw {loads:X?}"
+        );
+        assert_eq!(
+            got,
+            ref_box_intersect(spec, &mem, ptr, ray, tsharp),
+            "{name}"
+        );
+    }
+
+    // EXEC-masked test: even lanes active (execute box32 hit), odd lanes inactive
+    // (preserve SENTINELS and perform ZERO physical loads!).
+    let mut exec_words = Vec::new();
+    // Load addr from push s[8:18] into v[1:11].
+    for i in 0..11u32 {
+        exec_words.push(0x7E00_0200 | ((1 + i) << 17) | (8 + i));
+    }
+    // Prefill v[16:19] with SENTINELS.
+    for (i, &s) in SENTINELS.iter().enumerate() {
+        exec_words.push(0x7E00_02FF | ((16 + i as u32) << 17));
+        exec_words.push(s);
+    }
+    // Save EXEC, mask to even lanes (tid & 1 == 0), issue BVH, restore EXEC.
+    exec_words.push(0xBE80_047E | (20 << 16)); // s_mov_b64 s[20:21], exec
+    exec_words.push(0x3628_0081); // v_and_b32 v20, 1, v0
+    exec_words.push(0x7DA4_2880); // v_cmpx_eq_u32 0, v20
+    exec_words.extend(mimg_bvh(BVH_OP, 16, 1, 4, false));
+    exec_words.push(0xBEFE_0414); // s_mov_b64 exec, s[20:21]
+    exec_words.push(0x7E00_0280 | (21 << 17)); // v_mov_b32 v21, 0
+    for i in 0..4u32 {
+        exec_words.push(0xDC70_8000 | (4 * i));
+        exec_words.push(((16 + i) << 8) | 21);
+    }
+    exec_words.push(0xBF81_0000);
+    let exec_prog = build(&exec_words);
+    let exec_mod = emit_compute_with_options(
+        &exec_prog,
+        &tid_io(&exec_prog),
+        19,
+        [32, 1, 1],
+        0,
+        software_options(spec),
+    )
+    .expect("emit exec masked software bvh");
+    validate_vulkan_spirv("bvh_sw_exec_masked", &exec_mod.words);
+
+    let t_ok = make_bvh_tsharp(bvh_base, 16, 0, true, 8);
+    let out_addr = 0x0000_0003_0000_0000u64;
+    let push = pack_bvh_push(out_addr, t_ok, ptr_b32, ray, false, false);
+    for lane in 0..4u32 {
+        let mut env = Env::new(push.clone(), [lane, 0, 0], mem.clone());
+        run_spirv(&exec_mod.words, &mut env);
+        let got: [u32; 4] = std::array::from_fn(|i| {
+            env.memory
+                .get(&(out_addr + 4 * i as u64))
+                .copied()
+                .expect("exec store")
+        });
+        if lane % 2 == 0 {
+            assert_eq!(
+                got,
+                [0x1115, u32::MAX, u32::MAX, u32::MAX],
+                "active lane {lane}"
+            );
+            assert!(
+                !env.phys_loads.is_empty(),
+                "active lane {lane} must load node"
+            );
+        } else {
+            assert_eq!(
+                got, SENTINELS,
+                "inactive lane {lane} must preserve sentinels"
+            );
+            assert!(
+                env.phys_loads.is_empty(),
+                "inactive lane {lane} must execute zero physical loads, saw {:X?}",
+                env.phys_loads
+            );
+        }
     }
 }
