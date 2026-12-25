@@ -1,6 +1,6 @@
 use crate::ShaderError;
 
-use super::cfg::{link, remove_trivial_phis_steps, split_irreducible};
+use super::cfg::{link, remove_trivial_phis_steps, split_irreducible, split_shared_loop_exits};
 use super::*;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
@@ -639,6 +639,141 @@ fn split_preserves_rpo_on_tie_conflict_and_entry_block_zero() {
     assert_eq!(entry_zero[8].offset, 1);
     assert_eq!(entry_zero[9].offset, 2);
     assert!(entry_zero[8..].iter().all(|b| b.offset != 0));
+}
+
+#[test]
+fn split_shared_loop_exits_clones_bounded_tail_and_skips_unclonable() {
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+    let make_blocks = |exits: &[Exit]| -> Vec<Block> {
+        let mut blocks: Vec<Block> = exits
+            .iter()
+            .enumerate()
+            .map(|(offset, &exit)| Block {
+                offset,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit,
+            })
+            .collect();
+        link(&mut blocks);
+        blocks
+    };
+
+    // 1. Observed live G-buffer multi-exit loop shape (#157):
+    //    0(b30) -> {2(b33), 1(b31)}; 1(b31) -> 7(b56);
+    //    2(b33) -> {3(b34), 4(b37)}; 3 -> 5(b39); 4 -> 5(b39);
+    //    5(b39) -> {6(b32), 8(b40)}; 6(b32) -> {7(b56), 2(b33)};
+    //    7(b56) -> 9(b41); 8(b40) -> 9(b41); 9(b41) end.
+    let mut gbuf = make_blocks(&[
+        branch(2, 1),
+        Exit::Jump(7),
+        branch(3, 4),
+        Exit::Jump(5),
+        Exit::Jump(5),
+        branch(6, 8),
+        branch(7, 2),
+        Exit::Jump(9),
+        Exit::Jump(9),
+        Exit::End,
+    ]);
+    split_shared_loop_exits(&mut gbuf);
+    assert_eq!(gbuf.len(), 11);
+    assert_eq!(gbuf[1].exit, Exit::Jump(7), "outside edge stays on original");
+    assert_eq!(
+        gbuf[6].exit,
+        branch(10, 2),
+        "in-loop exit retargets to clone"
+    );
+    assert_eq!(gbuf[10].offset, 7);
+    assert_eq!(gbuf[10].exit, Exit::Jump(9));
+    assert_eq!(gbuf[7].preds, vec![1]);
+    assert_eq!(gbuf[10].preds, vec![6]);
+    assert_eq!(gbuf[9].preds, vec![7, 8, 10]);
+
+    // 2. Bounded multi-block acyclic diamond tail `S(3) -> {4, 5} -> J(6)`.
+    let mut diamond_tail = make_blocks(&[
+        branch(1, 3), // 0: P -> {H(1), S(3)}
+        branch(2, 3), // 1: H -> {body(2), S(3)}
+        branch(1, 6), // 2: body -> {H(1), J(6)}
+        branch(4, 5), // 3: S -> {4, 5}
+        Exit::Jump(6),
+        Exit::Jump(6),
+        Exit::End,
+    ]);
+    split_shared_loop_exits(&mut diamond_tail);
+    assert_eq!(diamond_tail.len(), 10, "3-block diamond tail cloned");
+    assert_eq!(diamond_tail[0].exit, branch(1, 3));
+    assert_eq!(diamond_tail[1].exit, branch(2, 7));
+    assert_eq!(diamond_tail[3].preds, vec![0]);
+    assert_eq!(diamond_tail[7].preds, vec![1]);
+    assert_eq!(diamond_tail[7].offset, 3);
+    let cloned_succs = diamond_tail[7].exit.successors();
+    assert!(cloned_succs.iter().all(|&s| s >= 8));
+    for s in cloned_succs {
+        assert_eq!(diamond_tail[s].exit, Exit::Jump(6));
+    }
+
+    // 3. Unclonable: shared successor is `Exit::End` -> left untouched.
+    let mut end_succ = make_blocks(&[
+        branch(1, 3),
+        branch(2, 3),
+        branch(1, 4),
+        Exit::End,
+        Exit::End,
+    ]);
+    let end_before: Vec<Exit> = end_succ.iter().map(|b| b.exit).collect();
+    split_shared_loop_exits(&mut end_succ);
+    assert_eq!(
+        end_succ.iter().map(|b| b.exit).collect::<Vec<_>>(),
+        end_before
+    );
+
+    // 4. Unclonable: shared successor is itself a loop header -> left untouched.
+    let mut loop_succ = make_blocks(&[
+        branch(1, 3),
+        branch(2, 3),
+        branch(1, 4),
+        branch(3, 4), // 3 has self back-edge
+        Exit::End,
+    ]);
+    let loop_before: Vec<Exit> = loop_succ.iter().map(|b| b.exit).collect();
+    split_shared_loop_exits(&mut loop_succ);
+    assert_eq!(
+        loop_succ.iter().map(|b| b.exit).collect::<Vec<_>>(),
+        loop_before
+    );
+
+    // 5. Unclonable: tail exceeds `MAX_SHARED_EXIT_CLONE_BLOCKS` (17-block chain).
+    let mut long_exits = vec![
+        branch(1, 3),  // 0: P -> {H, S(3)}
+        branch(2, 3),  // 1: H -> {body, S(3)}
+        branch(1, 20), // 2: body -> {H, J(20)}
+    ];
+    for i in 3..20 {
+        long_exits.push(Exit::Jump(i + 1));
+    }
+    long_exits.push(Exit::End); // 20: J
+    let mut long_tail = make_blocks(&long_exits);
+    let long_len = long_tail.len();
+    split_shared_loop_exits(&mut long_tail);
+    assert_eq!(long_tail.len(), long_len);
+
+    // 6. Past-the-join arm exit (`P -> Z`, `H -> A -> Z -> J`): A is not shared -> untouched.
+    let mut past_join = make_blocks(&[
+        branch(1, 4), // 0: P -> {H(1), Z(4)}
+        branch(2, 3), // 1: H -> {body(2), A(3)}
+        branch(1, 5), // 2: body -> {H(1), J(5)}
+        Exit::Jump(4),
+        Exit::Jump(5),
+        Exit::End,
+    ]);
+    let past_before: Vec<Exit> = past_join.iter().map(|b| b.exit).collect();
+    split_shared_loop_exits(&mut past_join);
+    assert_eq!(
+        past_join.iter().map(|b| b.exit).collect::<Vec<_>>(),
+        past_before
+    );
 }
 
 #[test]

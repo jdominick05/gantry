@@ -628,6 +628,441 @@ pub(super) fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderErr
     }
 }
 
+/// Maximum number of blocks in a single cloned shared-exit tail region.
+const MAX_SHARED_EXIT_CLONE_BLOCKS: usize = 16;
+
+/// Post-dominators of `blocks`, with virtual exit at `blocks.len()`.
+/// Returns `None` if any block never reaches an `End`/`Indirect` exit.
+fn post_dominators(blocks: &[Block]) -> Option<Vec<usize>> {
+    let n = blocks.len();
+    let exit = n;
+    let mut reverse_successors: Vec<Vec<usize>> =
+        blocks.iter().map(|block| block.preds.clone()).collect();
+    reverse_successors.push(
+        blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| matches!(block.exit, Exit::End | Exit::Indirect))
+            .map(|(b, _)| b)
+            .collect(),
+    );
+
+    let mut seen = vec![false; n + 1];
+    let mut post = Vec::with_capacity(n + 1);
+    seen[exit] = true;
+    let mut stack = vec![(exit, 0usize)];
+    while let Some(top) = stack.last_mut() {
+        let (block, next) = *top;
+        if let Some(&successor) = reverse_successors[block].get(next) {
+            top.1 = next + 1;
+            if !seen[successor] {
+                seen[successor] = true;
+                stack.push((successor, 0));
+            }
+        } else {
+            post.push(block);
+            stack.pop();
+        }
+    }
+    if post.len() != n + 1 {
+        return None;
+    }
+    post.reverse();
+    let mut index = vec![usize::MAX; n + 1];
+    for (i, &block) in post.iter().enumerate() {
+        index[block] = i;
+    }
+
+    let mut reverse_predecessors: Vec<Vec<usize>> = blocks
+        .iter()
+        .map(|block| {
+            let mut successors = block.exit.successors();
+            if matches!(block.exit, Exit::End | Exit::Indirect) {
+                successors.push(exit);
+            }
+            successors
+        })
+        .collect();
+    reverse_predecessors.push(Vec::new());
+
+    let mut pdom = vec![usize::MAX; n + 1];
+    pdom[exit] = exit;
+    let intersect = |pdom: &[usize], mut a: usize, mut b: usize| {
+        while a != b {
+            while index[a] > index[b] {
+                a = pdom[a];
+            }
+            while index[b] > index[a] {
+                b = pdom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &block in &post[1..] {
+            let mut candidate = usize::MAX;
+            for &pred in &reverse_predecessors[block] {
+                if pdom[pred] == usize::MAX {
+                    continue;
+                }
+                candidate = if candidate == usize::MAX {
+                    pred
+                } else {
+                    intersect(&pdom, pred, candidate)
+                };
+            }
+            if candidate != usize::MAX && pdom[block] != candidate {
+                pdom[block] = candidate;
+                changed = true;
+            }
+        }
+    }
+    Some(pdom)
+}
+
+/// Depth in the post-dominator tree (virtual exit `n` has depth 0).
+fn pdom_depths(pdom: &[usize], n: usize) -> Vec<usize> {
+    let mut depth = vec![usize::MAX; n + 1];
+    depth[n] = 0;
+    let mut path = Vec::new();
+    for start in 0..=n {
+        if depth[start] != usize::MAX {
+            continue;
+        }
+        let mut block = start;
+        path.clear();
+        while depth[block] == usize::MAX {
+            path.push(block);
+            block = pdom[block];
+        }
+        let mut d = depth[block];
+        for &p in path.iter().rev() {
+            d += 1;
+            depth[p] = d;
+        }
+    }
+    depth
+}
+
+/// Collect the bounded acyclic tail region rooted at `succ` whose exits all
+/// target `join`, with no loop headers, no back-edges, no overlap with
+/// `lp_body`, and no `End`/`Indirect` exits.
+fn collect_shared_exit_tail(
+    blocks: &[Block],
+    succ: usize,
+    join: usize,
+    lp_body: &[bool],
+    is_header: &[bool],
+    index: &[usize],
+) -> Option<Vec<usize>> {
+    let mut region = Vec::new();
+    let mut in_region = vec![false; blocks.len()];
+    let mut stack = vec![succ];
+    while let Some(b) = stack.pop() {
+        if b == join || in_region[b] {
+            continue;
+        }
+        if b == 0 || lp_body[b] || is_header[b] {
+            return None;
+        }
+        if region.len() >= MAX_SHARED_EXIT_CLONE_BLOCKS {
+            return None;
+        }
+        match blocks[b].exit {
+            Exit::End | Exit::Indirect => return None,
+            Exit::Branch { taken, not_taken } if taken == not_taken => return None,
+            _ => {}
+        }
+        in_region[b] = true;
+        region.push(b);
+        for s in blocks[b].exit.successors() {
+            if s != join {
+                if index[s] <= index[b] {
+                    return None;
+                }
+                stack.push(s);
+            }
+        }
+    }
+    if region.is_empty() {
+        return None;
+    }
+    Some(region)
+}
+
+/// Split shared non-join exit successors of natural multi-exit loops before SSA.
+///
+/// When a natural multi-exit loop `L` has an attributed exit successor `S` that
+/// is not the successors' common join `J` and also has an outside-loop
+/// predecessor not dominated by `S`, `cfg::plan` cannot own `S` as a dispatch
+/// arm (`loop exit successor is shared`). When `S` roots a bounded acyclic tail
+/// region whose exits all reach `J` (no back-edge, no loop header, no
+/// `End`/`Indirect`), clone that tail region, retarget only `L`'s attributed
+/// exit edges to the clone, keep outside-loop edges on original `S`, and
+/// re-`link` so `rename` mints distinct SSA definitions and join phis at `J`.
+/// Unclonable shapes are left untouched so `cfg::plan` keeps its named refusals.
+pub(crate) fn split_shared_loop_exits(blocks: &mut Vec<Block>) {
+    if blocks.is_empty() {
+        return;
+    }
+    let limit = 2 * blocks.len() + 64;
+    loop {
+        let n = blocks.len();
+        let order = reverse_postorder(blocks);
+        if order.len() != n {
+            return;
+        }
+        let mut index = vec![usize::MAX; n];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        let idom = idoms(blocks, &order, &index);
+        let dominates = |a: usize, mut b: usize| -> bool {
+            loop {
+                if a == b {
+                    return true;
+                }
+                let parent = idom[b];
+                if parent == b || parent == usize::MAX {
+                    return false;
+                }
+                b = parent;
+            }
+        };
+
+        let mut latches = vec![Vec::new(); n];
+        let mut is_header = vec![false; n];
+        let mut any_loop = false;
+        for from in 0..n {
+            for to in blocks[from].exit.successors() {
+                if dominates(to, from) {
+                    if !latches[to].contains(&from) {
+                        latches[to].push(from);
+                    }
+                    is_header[to] = true;
+                    any_loop = true;
+                } else if index[to] <= index[from] {
+                    return;
+                }
+            }
+        }
+        if !any_loop {
+            return;
+        }
+
+        struct NatLoop {
+            header: usize,
+            body: Vec<bool>,
+            attributed: Vec<usize>,
+        }
+        let mut loops: Vec<NatLoop> = Vec::new();
+        for header in 0..n {
+            if latches[header].is_empty() {
+                continue;
+            }
+            let mut body = vec![false; n];
+            body[header] = true;
+            let mut stack = latches[header].clone();
+            while let Some(block) = stack.pop() {
+                if body[block] {
+                    continue;
+                }
+                body[block] = true;
+                for &pred in &blocks[block].preds {
+                    if pred != header && dominates(header, pred) {
+                        stack.push(pred);
+                    }
+                }
+            }
+            loops.push(NatLoop {
+                header,
+                body,
+                attributed: Vec::new(),
+            });
+        }
+
+        let mut enclosing = vec![Vec::new(); n];
+        for (l, lp) in loops.iter().enumerate() {
+            for block in 0..n {
+                if lp.body[block] {
+                    enclosing[block].push(l);
+                }
+            }
+        }
+        for list in &mut enclosing {
+            list.sort_by_key(|&l| index[loops[l].header]);
+        }
+
+        let mut any_multi_exit = false;
+        for which in 0..loops.len() {
+            let mut attributed = Vec::new();
+            for from in (0..n).filter(|&b| loops[which].body[b]) {
+                for to in blocks[from].exit.successors() {
+                    let leaving = enclosing[from].iter().rev().find(|&&l| !loops[l].body[to]);
+                    if leaving == Some(&which) && !attributed.contains(&to) {
+                        attributed.push(to);
+                    }
+                }
+            }
+            if attributed.len() > 1 {
+                any_multi_exit = true;
+            }
+            loops[which].attributed = attributed;
+        }
+        if !any_multi_exit {
+            return;
+        }
+
+        let Some(pdom) = post_dominators(blocks) else {
+            return;
+        };
+        let depth = pdom_depths(&pdom, n);
+        let lca = |mut a: usize, mut b: usize| {
+            while a != b {
+                if depth[a] >= depth[b] {
+                    a = pdom[a];
+                } else {
+                    b = pdom[b];
+                }
+            }
+            a
+        };
+
+        let mut split_done = false;
+        'search: for which in 0..loops.len() {
+            let lp = &loops[which];
+            if lp.attributed.len() <= 1 {
+                continue;
+            }
+            let multi_exit_block = (0..n).filter(|&b| lp.body[b]).any(|from| {
+                let mut first: Option<usize> = None;
+                for to in blocks[from].exit.successors() {
+                    let leaving = enclosing[from].iter().rev().find(|&&l| !loops[l].body[to]);
+                    if leaving == Some(&which) {
+                        if let Some(prev) = first {
+                            if prev != to {
+                                return true;
+                            }
+                        } else {
+                            first = Some(to);
+                        }
+                    }
+                }
+                false
+            });
+            if multi_exit_block {
+                continue;
+            }
+
+            let mut join: Option<usize> = None;
+            for &succ in &lp.attributed {
+                join = Some(match join {
+                    None => succ,
+                    Some(j) => lca(j, succ),
+                });
+            }
+            if join == Some(n) {
+                join = None;
+                for &succ in &lp.attributed {
+                    if blocks[succ].exit == Exit::End {
+                        continue;
+                    }
+                    join = Some(match join {
+                        None => succ,
+                        Some(j) => lca(j, succ),
+                    });
+                }
+            }
+            let join = join.filter(|&j| j < n);
+            let outer_loop = enclosing[lp.header]
+                .iter()
+                .rev()
+                .find(|&&l| l != which)
+                .copied();
+            let in_loop_all_exit = outer_loop.is_some_and(|outer_idx| {
+                let outer = &loops[outer_idx];
+                lp.attributed.iter().all(|&succ| outer.body[succ])
+                    && join.is_none_or(|j| j == outer.header || !outer.body[j])
+            });
+            if in_loop_all_exit {
+                continue;
+            }
+            let Some(j) = join else {
+                continue;
+            };
+
+            for &succ in &lp.attributed {
+                if succ == j || succ == 0 {
+                    continue;
+                }
+                let is_shared = blocks[succ]
+                    .preds
+                    .iter()
+                    .any(|&pred| !lp.body[pred] && !dominates(succ, pred));
+                if !is_shared {
+                    continue;
+                }
+                let has_inner_loop_exit = blocks[succ].preds.iter().any(|&pred| {
+                    lp.body[pred]
+                        && enclosing[pred].iter().rev().find(|&&l| !loops[l].body[succ])
+                            != Some(&which)
+                });
+                if has_inner_loop_exit {
+                    continue;
+                }
+
+                let Some(region) =
+                    collect_shared_exit_tail(blocks, succ, j, &lp.body, &is_header, &index)
+                else {
+                    continue;
+                };
+                if blocks.len() + region.len() > limit {
+                    continue;
+                }
+
+                let mut copy = vec![usize::MAX; n];
+                for (i, &b) in region.iter().enumerate() {
+                    copy[b] = n + i;
+                }
+                let retarget = |exit: &mut Exit, map: &dyn Fn(usize) -> usize| match exit {
+                    Exit::Jump(s) => *s = map(*s),
+                    Exit::Branch { taken, not_taken } => {
+                        *taken = map(*taken);
+                        *not_taken = map(*not_taken);
+                    }
+                    Exit::End | Exit::Indirect => {}
+                };
+                for &b in &region {
+                    let mut cloned = blocks[b].clone();
+                    cloned.preds.clear();
+                    cloned.phis.clear();
+                    retarget(&mut cloned.exit, &|s| {
+                        if copy[s] != usize::MAX { copy[s] } else { s }
+                    });
+                    blocks.push(cloned);
+                }
+                let clone_root = copy[succ];
+                for from in (0..n).filter(|&b| lp.body[b]) {
+                    let leaving = enclosing[from].iter().rev().find(|&&l| !loops[l].body[succ]);
+                    if leaving == Some(&which) {
+                        retarget(&mut blocks[from].exit, &|s| {
+                            if s == succ { clone_root } else { s }
+                        });
+                    }
+                }
+                link(blocks);
+                split_done = true;
+                break 'search;
+            }
+        }
+        if !split_done {
+            return;
+        }
+    }
+}
+
 #[test]
 fn split_copies_shorter_path_and_preserves_loop_edges() {
     let branch = |taken, not_taken| Exit::Branch { taken, not_taken };

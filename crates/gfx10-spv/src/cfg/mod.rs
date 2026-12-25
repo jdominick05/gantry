@@ -1,7 +1,9 @@
 //! S4: structured-control-flow planning for the SPIR-V emitter.
 //!
 //! [`crate::ir`] keeps the console's control-flow graph, which is reducible
-//! (`ir::split_irreducible`). SPIR-V for Vulkan is stricter: every conditional
+//! (`ir::split_irreducible`) and pre-SSA tail-splits shared non-join exit
+//! successors of natural multi-exit loops when bounded and acyclic
+//! (`ir::split_shared_loop_exits`). SPIR-V for Vulkan is stricter: every conditional
 //! branch must be part of a selection (`OpSelectionMerge`) or a loop
 //! (`OpLoopMerge`), and every loop and selection has one merge block. This
 //! module computes that structure and the order in which blocks are emitted.
@@ -28,8 +30,11 @@
 //!   the selector to the successors. The dispatch is a selection whose
 //!   merge is the successors' common join (or a synthetic block in front
 //!   of it when that join is already another construct's merge, or the
-//!   program end when no join exists); a successor or arm exit that
-//!   cannot nest that way is refused by name;
+//!   program end when no join exists); a shared non-join successor whose
+//!   bounded acyclic tail exits solely to that join is tail-split pre-SSA
+//!   (`ir::split_shared_loop_exits`), while any remaining shared successor
+//!   (unclonable shapes or hand-built `Program`s) or arm exit that cannot
+//!   nest that way is refused by name;
 //! - a selection whose post-dominator `M` is also reached from outside
 //!   it, so the header does not dominate `M`, and no ladder structures
 //!   it because every ladder would have to cross a synthetic multi-exit

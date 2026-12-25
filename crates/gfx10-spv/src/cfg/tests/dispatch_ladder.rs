@@ -356,6 +356,8 @@ fn s5_adversarial_refusals_keep_exact_names() {
     // 0(P) -> {1(H), 5(S)}; 1(H) -> {2(LH), 4(E1)};
     // 2(LH) -> {6(M), 3(body)}; 3(body) -> {2(LH), 4(E1)};
     // 4(E1) -> 6(M); 5(S) -> 6(M); 6 end.
+    // On a hand-built unsplit `Program`, `cfg::plan` keeps its invariant guard;
+    // once `ir::split_shared_loop_exits` privatizes `E1`, the same graph plans.
     let shared_succ = graph(&[
         Exit::Branch {
             taken: 1,
@@ -378,6 +380,11 @@ fn s5_adversarial_refusals_keep_exact_names() {
         Exit::End,
     ]);
     assert_eq!(refusal(&shared_succ), "loop exit successor is shared");
+    let mut split_shared = shared_succ.clone();
+    crate::ir::split_shared_loop_exits(&mut split_shared.blocks);
+    assert_eq!(split_shared.blocks.len(), 8);
+    let split_plan = plan(&split_shared).expect("split shared successor must plan");
+    assert_eq!(split_plan.loops[0].successors.len(), 2);
 
     // 2) Arm ladder exiting directly to `J == M`.
     let arm_ladder_to_m = graph(&[

@@ -684,10 +684,13 @@ device proof, and `spirv-val` plus `--validation` are the module proof.
   exit that its header does not dominate (the block after the loop also
   reached from before it) is lifted by #342 (a synthetic merge block in
   front of that successor), as RFC 0003 S4 describes, and a loop with
-  several exits now dispatches from one synthetic merge (#349) unless a
-  successor is shared outside the successors' join or an arm leaves past
-  that join (`loop exit successor is shared`, `loop exit dispatch does
-  not nest`); a loop with no exit at all stays refused (`loop without
+  several exits now dispatches from one synthetic merge (#349); a
+  non-join exit successor also entered from outside the loop is
+  tail-split pre-SSA (`ir::split_shared_loop_exits`, #157) when it roots
+  a bounded acyclic tail exiting solely to the successors' join, while
+  unclonable shared successors (or hand-built unsplit `Program`s) and
+  arms leaving past that join stay refused (`loop exit successor is
+  shared`, `loop exit dispatch does not nest`); a loop with no exit at all stays refused (`loop without
   one exit`), a loop whose every exit belongs to a nested loop is
   `loop exit owned by a nested loop`, a ladder through a synthetic-merge
   loop stays refused as `loop exit not dominated by its header`, a ladder
