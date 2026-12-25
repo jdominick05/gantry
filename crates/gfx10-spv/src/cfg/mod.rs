@@ -1,9 +1,10 @@
 //! S4: structured-control-flow planning for the SPIR-V emitter.
 //!
 //! [`crate::ir`] keeps the console's control-flow graph, which is reducible
-//! (`ir::split_irreducible`) and pre-SSA tail-splits shared non-join exit
+//! (`ir::split_irreducible`), pre-SSA tail-splits shared non-join exit
 //! successors of natural multi-exit loops when bounded and acyclic
-//! (`ir::split_shared_loop_exits`). SPIR-V for Vulkan is stricter: every conditional
+//! (`ir::split_shared_loop_exits`), and pre-SSA duplicates bounded acyclic
+//! shared early-exit selection guards (`ir::split_shared_selection_guards`). SPIR-V for Vulkan is stricter: every conditional
 //! branch must be part of a selection (`OpSelectionMerge`) or a loop
 //! (`OpLoopMerge`), and every loop and selection has one merge block. This
 //! module computes that structure and the order in which blocks are emitted.

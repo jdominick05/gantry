@@ -2629,3 +2629,104 @@ fn check_selection_merges_refuses_non_exempt_in_loop_ladder_loop_step() {
     mb.to_unreachable = false;
     assert_refused(&inner_plain, "plain join-less L_inner (to_return outer)");
 }
+
+#[test]
+fn shared_early_exit_guard_tail_plans_after_pre_ssa_split_and_caps_safely() {
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+    let dummy_inst = || -> crate::ir::Inst {
+        let words = [0xBE80_0380u32, 0xBF81_0000u32]; // s_mov_b32 s0, 0; s_endpgm
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let machine = crate::gfx10::decode(&code).expect("decode").remove(0);
+        let fields = machine.fields(false);
+        crate::ir::Inst {
+            machine,
+            fields,
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    };
+
+    // 1. Reduced issue #158 graph compressing `b9..b38` into one block (`9`):
+    //    b0->{b5,b1}, b1->{b8,b2}, b2->b3, b3->{b40,b4}, b4->b8,
+    //    b5->{b9,b6}, b6->{b8,b7}, b7->b3, b8->b9, b9->{b40,b39},
+    //    b39->end, b40->end.
+    let reduced = graph(&[
+        branch(5, 1),   // 0: b0
+        branch(8, 2),   // 1: b1
+        Exit::Jump(3),  // 2: b2
+        branch(11, 4),  // 3: b3 (shared guard)
+        Exit::Jump(8),  // 4: b4
+        branch(9, 6),   // 5: b5
+        branch(8, 7),   // 6: b6
+        Exit::Jump(3),  // 7: b7
+        Exit::Jump(9),  // 8: b8
+        branch(11, 10), // 9: compressed b9..b38
+        Exit::End,      // 10: b39
+        Exit::End,      // 11: b40
+    ]);
+    let mut reduced_bare = reduced.clone();
+    crate::ir::split_shared_selection_guards(&mut reduced_bare.blocks);
+    assert_eq!(reduced_bare.blocks.len(), 14);
+    plan(&reduced_bare).expect("reduced bare-end shared guard must plan");
+
+    let mut reduced_insts = reduced;
+    reduced_insts.blocks[11].insts.push(dummy_inst());
+    crate::ir::split_shared_selection_guards(&mut reduced_insts.blocks);
+    assert_eq!(reduced_insts.blocks.len(), 16);
+    plan(&reduced_insts).expect("reduced instruction-bearing exit shared guard must plan");
+
+    // 2. Observed shape with non-bare `b40` AND a multi-exit loop in `b9..b38`
+    //    that also exits to `b40`: unsplit `cfg::plan` refuses `b3` with
+    //    `selection merge is shared`; pre-SSA splitting unlocks planning while
+    //    keeping `cfg/selection.rs` refusal guards intact.
+    let mut with_loop = graph(&[
+        branch(5, 1),   // 0: b0
+        branch(8, 2),   // 1: b1
+        Exit::Jump(3),  // 2: b2
+        branch(12, 4),  // 3: b3 (shared guard)
+        Exit::Jump(8),  // 4: b4
+        branch(9, 6),   // 5: b5
+        branch(8, 7),   // 6: b6
+        Exit::Jump(3),  // 7: b7
+        Exit::Jump(9),  // 8: b8
+        branch(12, 10), // 9: loop header exiting to b40(12) or latch(10)
+        branch(9, 11),  // 10: loop latch -> header(9) or b39(11)
+        Exit::End,      // 11: b39
+        Exit::End,      // 12: b40 (shared early exit)
+    ]);
+    with_loop.blocks[12].insts.push(dummy_inst());
+    assert_eq!(refusal(&with_loop), "selection merge is shared");
+
+    let mut split_loop = with_loop.clone();
+    crate::ir::split_shared_selection_guards(&mut split_loop.blocks);
+    assert_eq!(split_loop.blocks.len(), 17);
+    plan(&split_loop).expect("split shared guard with post-merge loop must plan");
+
+    // 3. Fail-closed over cap: 17-block continuation chain exceeds per-guard cap,
+    //    so the pre-SSA pass leaves it untouched and `cfg::plan` keeps its
+    //    `selection merge is shared` refusal.
+    let mut over_cap_exits = vec![
+        branch(5, 1),  // 0: b0
+        branch(24, 2), // 1: b1
+        Exit::Jump(3), // 2: b2
+        branch(28, 4), // 3: b3 (shared guard)
+        Exit::Jump(8), // 4: cont[0]
+        branch(25, 6), // 5: b5
+        branch(24, 7), // 6: b6
+        Exit::Jump(3), // 7: b7
+    ];
+    for i in 8..24 {
+        over_cap_exits.push(Exit::Jump(i + 1)); // cont[1..=16] -> 24 (17 blocks)
+    }
+    over_cap_exits.push(Exit::Jump(25)); // 24: b8
+    over_cap_exits.push(branch(28, 26)); // 25: loop header
+    over_cap_exits.push(branch(25, 27)); // 26: loop latch
+    over_cap_exits.push(Exit::End); // 27: b39
+    over_cap_exits.push(Exit::End); // 28: b40
+    let mut over_cap = graph(&over_cap_exits);
+    over_cap.blocks[28].insts.push(dummy_inst());
+    let before_len = over_cap.blocks.len();
+    crate::ir::split_shared_selection_guards(&mut over_cap.blocks);
+    assert_eq!(over_cap.blocks.len(), before_len);
+    assert_eq!(refusal(&over_cap), "selection merge is shared");
+}

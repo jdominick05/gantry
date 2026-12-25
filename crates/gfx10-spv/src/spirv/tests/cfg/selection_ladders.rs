@@ -720,3 +720,245 @@ fn nested_chained_selection_x_and_ladder_loop_selection_x_arm_ladders_execute() 
         "Loop -> H_sel -> P -> F -> T2 -> M2 -> M_in (2 iters): (30+20+1)*2 + 40 + 50"
     );
 }
+
+#[test]
+fn shared_early_exit_guard_tail_seven_paths_validate_and_execute() {
+    // Issue #158: two sibling arms of `b0` (`b1 -> b2` and `b5 -> b6 -> b7`)
+    // both enter shared guard `b3 -> {b40, b4}`, where `b4 -> b8 -> b9` joins
+    // the shared continuation and `b40` is a shared early-exit epilogue also
+    // reached from `b9..b38`.
+    const S_CMP_GE_U32_S0_2: u32 = 0xBF09_8200;
+
+    // 1. Instruction-bearing `b40` (non-bare shared exit): pre-SSA clones
+    //    `b3`, `b4`, and private copies of `b40` (12 -> 16 blocks).
+    let mut words = vec![
+        s_mov_imm(5, 0),         //  0: b0
+        S_CMP_GE_U32_S0_2,       //  1: s0 >= 2
+        s_cbranch_scc1(10),      //  2: -> b5 (13)
+        s_add_u32_imm(5, 5, 1),  //  3: b1
+        s_cmp_eq_imm(0, 0),      //  4
+        s_cbranch_scc1(15),      //  5: -> b8 (21)
+        s_add_u32_imm(5, 5, 2),  //  6: b2
+        s_branch(0),             //  7: -> b3 (8)
+        s_add_u32_imm(5, 5, 4),  //  8: b3 (shared guard)
+        s_cmp_eq_imm(1, 1),      //  9
+        s_cbranch_scc1(21),      // 10: -> b40 (32)
+        s_add_u32_imm(5, 5, 8),  // 11: b4 (exclusive continuation)
+        s_branch(8),             // 12: -> b8 (21)
+        s_add_u32_imm(5, 5, 10), // 13: b5
+        s_cmp_eq_imm(0, 2),      // 14
+        s_cbranch_scc1(7),       // 15: -> b9 (23)
+        s_add_u32_imm(5, 5, 20), // 16: b6
+        s_cmp_eq_imm(0, 3),      // 17
+        s_cbranch_scc1(2),       // 18: -> b8 (21)
+        s_add_u32_imm(5, 5, 30), // 19: b7
+        s_branch(-13),           // 20: -> b3 (8)
+        s_add_u32_imm(5, 5, 3),  // 21: b8 (shared merge)
+        s_branch(0),             // 22: -> b9 (23)
+        s_add_u32_imm(5, 5, 5),  // 23: b9 (compressed b9..b38)
+        s_cmp_eq_imm(1, 2),      // 24
+        s_cbranch_scc1(6),       // 25: -> b40 (32)
+        s_add_u32_imm(5, 5, 7),  // 26: b39
+    ];
+    words.extend(STORE_S5); // 27..30
+    words.push(S_ENDPGM); // 31
+    words.push(s_add_u32_imm(5, 5, 41)); // 32: b40 (shared early exit)
+    words.extend(STORE_S5); // 33..36
+    words.push(S_ENDPGM); // 37
+
+    let program = build(&words, false);
+    assert_eq!(program.blocks.len(), 16, "pre-SSA split added 4 blocks");
+    crate::cfg::plan(&program).expect("structured");
+    let module = emit_split("shared_early_exit_guard_tail_seven_paths", &program);
+    validate_vulkan_spirv("shared_early_exit_guard_tail_seven_paths", &module.words);
+
+    assert_eq!(
+        run_cfg_shader(&module, 0, 0),
+        Some(16),
+        "b0->b1->b8->b9->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 1, 1),
+        Some(48),
+        "b0->b1->b2->b3->b40"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 1, 0),
+        Some(30),
+        "b0->b1->b2->b3->b4->b8->b9->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 2, 0),
+        Some(22),
+        "b0->b5->b9->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 3, 0),
+        Some(45),
+        "b0->b5->b6->b8->b9->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 4, 1),
+        Some(105),
+        "b0->b5->b6->b7->b3->b40"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 4, 0),
+        Some(87),
+        "b0->b5->b6->b7->b3->b4->b8->b9->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 2, 2),
+        Some(56),
+        "b0->b5->b9->b40"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 0, 2),
+        Some(50),
+        "b0->b1->b8->b9->b40"
+    );
+    assert_eq!(
+        run_cfg_shader(&module, 1, 2),
+        Some(64),
+        "b0->b1->b2->b3->b4->b8->b9->b40"
+    );
+
+    // 2. Bare `s_endpgm` `b40`: pre-SSA clones only `b3` and `b4` (12 -> 14)
+    //    and leaves bare `b40` shared for Tier 1 privatization.
+    let mut bare_words = words[..32].to_vec();
+    bare_words.push(S_ENDPGM); // 32: bare b40
+    let bare_prog = build(&bare_words, false);
+    assert_eq!(bare_prog.blocks.len(), 14, "bare exit stays shared");
+    crate::cfg::plan(&bare_prog).expect("structured");
+    let bare_mod = emit_split("shared_early_exit_guard_tail_bare_end", &bare_prog);
+    validate_vulkan_spirv("shared_early_exit_guard_tail_bare_end", &bare_mod.words);
+
+    assert_eq!(
+        run_cfg_shader(&bare_mod, 0, 0),
+        Some(16),
+        "bare: b0->b1->b8->b9"
+    );
+    assert_eq!(
+        run_cfg_shader(&bare_mod, 1, 1),
+        None,
+        "bare: b0->b1->b2->b3->b40"
+    );
+    assert_eq!(
+        run_cfg_shader(&bare_mod, 1, 0),
+        Some(30),
+        "bare: b0->b1->b2->b3->b4->b8->b9"
+    );
+    assert_eq!(
+        run_cfg_shader(&bare_mod, 2, 0),
+        Some(22),
+        "bare: b0->b5->b9"
+    );
+    assert_eq!(
+        run_cfg_shader(&bare_mod, 3, 0),
+        Some(45),
+        "bare: b0->b5->b6->b8->b9"
+    );
+    assert_eq!(
+        run_cfg_shader(&bare_mod, 4, 1),
+        None,
+        "bare: b0->b5->b6->b7->b3->b40"
+    );
+    assert_eq!(
+        run_cfg_shader(&bare_mod, 4, 0),
+        Some(87),
+        "bare: b0->b5->b6->b7->b3->b4->b8->b9"
+    );
+    assert_eq!(
+        run_cfg_shader(&bare_mod, 2, 2),
+        None,
+        "bare: b0->b5->b9->b40"
+    );
+
+    // 3. Non-bare `b40` + multi-exit loop at `b9..b10` exiting to `{b39, b40}`
+    //    (would refuse `b3` with `selection merge is shared` without pre-SSA split).
+    let mut loop_words = vec![
+        s_mov_imm(5, 0),         //  0: b0
+        s_mov_imm(4, 0),         //  1
+        S_CMP_GE_U32_S0_2,       //  2: s0 >= 2
+        s_cbranch_scc1(10),      //  3: -> b5 (14)
+        s_add_u32_imm(5, 5, 1),  //  4: b1
+        s_cmp_eq_imm(0, 0),      //  5
+        s_cbranch_scc1(15),      //  6: -> b8 (22)
+        s_add_u32_imm(5, 5, 2),  //  7: b2
+        s_branch(0),             //  8: -> b3 (9)
+        s_add_u32_imm(5, 5, 4),  //  9: b3 (shared guard)
+        s_cmp_eq_imm(1, 1),      // 10
+        s_cbranch_scc1(24),      // 11: -> b40 (36)
+        s_add_u32_imm(5, 5, 8),  // 12: b4 (exclusive continuation)
+        s_branch(8),             // 13: -> b8 (22)
+        s_add_u32_imm(5, 5, 10), // 14: b5
+        s_cmp_eq_imm(0, 2),      // 15
+        s_cbranch_scc1(7),       // 16: -> b9 (24)
+        s_add_u32_imm(5, 5, 20), // 17: b6
+        s_cmp_eq_imm(0, 3),      // 18
+        s_cbranch_scc1(2),       // 19: -> b8 (22)
+        s_add_u32_imm(5, 5, 30), // 20: b7
+        s_branch(-13),           // 21: -> b3 (9)
+        s_add_u32_imm(5, 5, 3),  // 22: b8 (shared merge)
+        s_branch(0),             // 23: -> b9 (24)
+        s_add_u32_imm(5, 5, 5),  // 24: b9 (multi-exit loop header)
+        s_cmp_eq_imm(1, 2),      // 25
+        s_cbranch_scc1(9),       // 26: -> b40 (36)
+        s_add_u32_imm(4, 4, 1),  // 27: b10 (loop latch)
+        s_cmp_lg_imm(4, 2),      // 28
+        s_cbranch_scc1(-6),      // 29: -> b9 (24)
+        s_add_u32_imm(5, 5, 7),  // 30: b39
+    ];
+    loop_words.extend(STORE_S5); // 31..34
+    loop_words.push(S_ENDPGM); // 35
+    loop_words.push(s_add_u32_imm(5, 5, 41)); // 36: b40 (shared early exit)
+    loop_words.extend(STORE_S5); // 37..40
+    loop_words.push(S_ENDPGM); // 41
+
+    let loop_prog = build(&loop_words, false);
+    assert_eq!(loop_prog.blocks.len(), 17, "pre-SSA split added 4 blocks");
+    crate::cfg::plan(&loop_prog).expect("structured");
+    let loop_mod = emit_split("shared_early_exit_guard_tail_with_loop", &loop_prog);
+    validate_vulkan_spirv("shared_early_exit_guard_tail_with_loop", &loop_mod.words);
+
+    assert_eq!(
+        run_cfg_shader(&loop_mod, 0, 0),
+        Some(21),
+        "loop: b0->b1->b8->L->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&loop_mod, 1, 1),
+        Some(48),
+        "loop: b0->b1->b2->b3->b40"
+    );
+    assert_eq!(
+        run_cfg_shader(&loop_mod, 1, 0),
+        Some(35),
+        "loop: b0->b1->b2->b3->b4->b8->L->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&loop_mod, 2, 0),
+        Some(27),
+        "loop: b0->b5->L->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&loop_mod, 3, 0),
+        Some(50),
+        "loop: b0->b5->b6->b8->L->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&loop_mod, 4, 1),
+        Some(105),
+        "loop: b0->b5->b6->b7->b3->b40"
+    );
+    assert_eq!(
+        run_cfg_shader(&loop_mod, 4, 0),
+        Some(92),
+        "loop: b0->b5->b6->b7->b3->b4->b8->L->b39"
+    );
+    assert_eq!(
+        run_cfg_shader(&loop_mod, 2, 2),
+        Some(56),
+        "loop: b0->b5->L->b40"
+    );
+}
