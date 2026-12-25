@@ -1085,21 +1085,30 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    /// Resolve a phi arm operand to its SPIR-V id, substituting `0u` for an
-    /// uninitialized entry `program.inputs` ordinary GPR in a non-mask phi.
-    pub(super) fn table_ptr_data_phi_allowed(&self, index: usize, phi: &crate::ir::Phi) -> bool {
+    /// Whether a mixed root-pointer / non-pointer `Ty::U32` phi is safe to
+    /// materialize as ordinary `u32` data (the pointer arm uses the root's
+    /// push-block address word, and neither the phi nor any transitive
+    /// copy/phi derived from it is ever used as an SMEM base or promoted to
+    /// `Ty::Bool`).
+    pub(super) fn root_ptr_data_phi_allowed(&self, index: usize, phi: &crate::ir::Phi) -> bool {
         if self.ty(phi.value) != Ty::U32 {
             return false;
         }
-        let mut saw_table = false;
+        let is_materializable_ptr = |class: PtrClass| match class {
+            PtrClass::Table(member) => self.table_addr_parts.contains_key(&member),
+            PtrClass::Heap(member) | PtrClass::HeapHi(member) => {
+                self.heap_parts.contains_key(&member)
+            }
+        };
+        let mut saw_ptr = false;
         let mut saw_non_ptr = false;
         for &arg in &phi.args {
             if arg == phi.value {
                 continue;
             }
             match self.root_ptrs.get(&arg) {
-                Some(&PtrClass::Table(member)) if self.table_addr_parts.contains_key(&member) => {
-                    saw_table = true;
+                Some(&class) if is_materializable_ptr(class) => {
+                    saw_ptr = true;
                 }
                 Some(_) => return false,
                 None => saw_non_ptr = true,
@@ -1108,10 +1117,8 @@ impl StageEmit<'_> {
         if index == 0 && self.plan.entry_preheader {
             if let Some(&(_, arg)) = self.program.inputs.iter().find(|(reg, _)| *reg == phi.reg) {
                 match self.root_ptrs.get(&arg) {
-                    Some(&PtrClass::Table(member))
-                        if self.table_addr_parts.contains_key(&member) =>
-                    {
-                        saw_table = true;
+                    Some(&class) if is_materializable_ptr(class) => {
+                        saw_ptr = true;
                     }
                     Some(_) => return false,
                     None => saw_non_ptr = true,
@@ -1120,7 +1127,7 @@ impl StageEmit<'_> {
                 saw_non_ptr = true;
             }
         }
-        if !saw_table || !saw_non_ptr {
+        if !saw_ptr || !saw_non_ptr {
             return false;
         }
         // Refuse if the phi (or any copy/phi derived from it) is ever used as an
@@ -1158,8 +1165,13 @@ impl StageEmit<'_> {
                     }
                     if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
                         for &(wreg, wv) in &inst.writes {
-                            if wreg != Reg::Scc && seen.insert(wv) {
-                                queue.push_back(wv);
+                            if wreg != Reg::Scc {
+                                if self.ty(wv) == Ty::Bool {
+                                    return false;
+                                }
+                                if seen.insert(wv) {
+                                    queue.push_back(wv);
+                                }
                             }
                         }
                     }
@@ -1169,6 +1181,8 @@ impl StageEmit<'_> {
         true
     }
 
+    /// Resolve a phi arm operand to its SPIR-V id, substituting `0u` for an
+    /// uninitialized entry `program.inputs` ordinary GPR in a non-mask phi.
     pub(super) fn phi_arg_id(
         &self,
         phi: &crate::ir::Phi,
@@ -1176,10 +1190,23 @@ impl StageEmit<'_> {
         offset: usize,
     ) -> Result<u32, ShaderError> {
         let arg = self.pc_rel.mixed_phi_arg(phi.value, arg);
-        if let Some(&PtrClass::Table(member_index)) = self.root_ptrs.get(&arg)
-            && let Some(&(lo_id, _)) = self.table_addr_parts.get(&member_index)
-        {
-            return Ok(lo_id);
+        match self.root_ptrs.get(&arg) {
+            Some(&PtrClass::Table(member_index)) => {
+                if let Some(&(lo_id, _)) = self.table_addr_parts.get(&member_index) {
+                    return Ok(lo_id);
+                }
+            }
+            Some(&PtrClass::Heap(member_index)) => {
+                if let Some(&(lo_id, _, _)) = self.heap_parts.get(&member_index) {
+                    return Ok(lo_id);
+                }
+            }
+            Some(&PtrClass::HeapHi(member_index)) => {
+                if let Some(&(_, hi_id, _)) = self.heap_parts.get(&member_index) {
+                    return Ok(hi_id);
+                }
+            }
+            None => {}
         }
         if self.values.contains(&arg) {
             return self.slot(arg, offset);
@@ -1218,7 +1245,7 @@ impl StageEmit<'_> {
             return Ok(());
         }
         if let Some(class) = phi.args.iter().find_map(|arg| self.root_ptrs.get(arg))
-            && !self.table_ptr_data_phi_allowed(index, phi)
+            && !self.root_ptr_data_phi_allowed(index, phi)
         {
             return Err(ShaderError::Unsupported {
                 offset: block.offset,
@@ -1233,7 +1260,7 @@ impl StageEmit<'_> {
         }
         if index == 0
             && self.plan.entry_preheader
-            && !self.table_ptr_data_phi_allowed(index, phi)
+            && !self.root_ptr_data_phi_allowed(index, phi)
             && let Some(class) = self
                 .program
                 .inputs

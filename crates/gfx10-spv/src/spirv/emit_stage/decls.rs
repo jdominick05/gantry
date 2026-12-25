@@ -1756,13 +1756,19 @@ pub(super) fn emit_declarations(
                 // or EXEC/VCC); it is the value before the loop.
                 Some(&(_, arg)) if values.contains(&arg) => {
                     let have = types.get(&arg).copied().unwrap_or(Ty::U32);
-                    let id = if let Some(&PtrClass::Table(member_index)) = root_ptrs.get(&arg)
-                        && have == want
-                        && let Some(&(lo_id, _)) = table_addr_parts.get(&member_index)
-                    {
-                        lo_id
-                    } else if have == want {
-                        slots[&arg]
+                    let id = if have == want {
+                        match root_ptrs.get(&arg) {
+                            Some(&PtrClass::Table(member_index)) => table_addr_parts
+                                .get(&member_index)
+                                .map_or(slots[&arg], |&(lo_id, _)| lo_id),
+                            Some(&PtrClass::Heap(member_index)) => heap_parts
+                                .get(&member_index)
+                                .map_or(slots[&arg], |&(lo_id, _, _)| lo_id),
+                            Some(&PtrClass::HeapHi(member_index)) => heap_parts
+                                .get(&member_index)
+                                .map_or(slots[&arg], |&(_, hi_id, _)| hi_id),
+                            None => slots[&arg],
+                        }
                     } else {
                         *casts
                             .entry((entry_node, 0, phi.value))

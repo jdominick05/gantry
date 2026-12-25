@@ -770,6 +770,8 @@ pub(super) fn prepare_stage(
         &types,
         plan.entry_preheader,
         uses_exec,
+        &all_active,
+        &hi_all_active,
     );
     let uses_runtime_add_tid = matches!(stage, Stage::Compute | Stage::Mesh)
         && program_uses_runtime_add_tid(program, &const_u32);
