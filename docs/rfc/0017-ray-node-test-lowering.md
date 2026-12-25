@@ -1,13 +1,15 @@
 # RFC 0017 - Lowering the ray node-test instructions
 
-Status: proposed. Lands with issue #339 as a design record only: no code, no
+Status: proposed (BV0 owner decisions OD-1–OD-5 and verified clean-room
+`PublicSpec` node-layout cells recorded 2026-12-25; BV1–BV4 remain
+unimplemented). Lands with issue #339 as a design record only: no code, no
 test, no demo and no `Features` field changes in this change. Each slice in
 section 11 is a separate issue that opens after this RFC merges, and the
 slices that emit arithmetic (BV2 and BV3) open only after owner decision OD-1
 (section 13) names the authority for the node layout. (#457 adds an explicit
 opt-in pre-traversal `BvhMode::StubMiss` via `EmitOptions` and
 `emit_*_with_options` in `emit_stage/bvh.rs`, exercised by `texload --bvh-stub`,
-while leaving default `BvhMode::Refuse` and BV0–BV4 untouched.)
+while leaving default `BvhMode::Refuse` and BV1–BV4 untouched.)
 
 GFX10.3 (RDNA2) has hardware for ray tracing, and the way AMD exposes it is
 unusual: there is no traversal unit. Traversal is an ordinary loop in the
@@ -51,8 +53,8 @@ The decisions, in one place:
 |---:|---|---|
 | D1 | The lowering is software: both opcodes become integer and `f32` arithmetic on node bytes read from memory. It needs no ray-tracing extension, so it runs wherever the module's other requirements are met (Vulkan 1.3 and the `PhysicalStorageBuffer64` path every global access already uses). | 6 |
 | D2 | A native `VK_KHR_ray_query` mapping is out of scope. A program that traverses its own BVH has no acceleration-structure build to intercept; the Vulkan structure is opaque; and a traversal loop would have to be recognised and its nodes rebuilt as geometry. That is a separate RFC, and section 12 names its open problems. | 12 |
-| D3 | Only what the public guide states is normative. Every behaviour it does not state is either a **model** choice, written here, labelled `model` and never claimed as hardware behaviour, or a **refusal** by name. The vocabulary is `Guide`, `Inferred`, `Model` and `Silent` (section 2). | 2, 13 |
-| D4 | The node layout, the pointer encoding and the other silent facts are collected in one table, `BvhSpec` (section 5.1), whose cells are empty until an authority fills them. BV1 (which translates nothing) does not need a filled cell; BV2 and BV3 do. Which source may fill a cell is an owner decision (OD-1). No cell is filled from memory, from a third-party driver tree or from any title's data. | 5.1, 13 |
+| D3 | Only what AMD's public ISA guides state is normative ISA behaviour (`Guide`). Architectural data-layout facts verified from an OD-1-approved MIT-licensed public AMD specification are tagged `PublicSpec`. Every remaining behaviour is either an `Inferred` consequence, a **model** choice written here (`Model`, labelled `model_only` per OD-2 and never claimed as silicon behaviour), or `Silent` / refused by name (section 2). | 2, 13 |
+| D4 | The node layout, the pointer encoding and the other facts omitted by the ISA guides are collected in one table, `BvhSpec` (section 5.1). BV0 records OD-1 (2026-12-25) and populates only the cells pinned by a verified, citable public AMD source (`PublicSpec`), satisfying section 5.2's 32 GiB constraint; unpinned cells stay `Model` or `Silent`. No cell is filled from memory, from a third-party driver or emulator tree, from proprietary SDK material or from any title's data. | 5.1, 13 |
 | D5 | The instruction restrictions of section 8.2.10 are refused at translation time by name: `dmask` other than `0xf`, `d16`, `r128` clear, `unorm` clear, `dim` other than 0, `tfe` and `lwe`. A T# loaded under a narrowed EXEC with lane-varying words is refused, as for `image_load`. | 4.2, 6.8 |
 | D6 | One lowering for all four forms. `image_bvh64_intersect_ray` and the A16 forms differ only in how the operands are read (section 4.1); the node test is one helper over a 64-bit pointer, a ray and a descriptor. An A16 direction widens exactly from f16 to f32 before the test; whether the hardware tests in f16 is open question Q-8. | 4.1, 6.2 |
 | D7 | No float operation of the node test ever sees, or produces, a NaN, an infinity or a zero whose sign matters. Vulkan lets a module that does not declare `SignedZeroInfNanPreserve` assume, for every float operation including `OpFAdd`, `OpFSub` and `OpFMul`, that its operands and its result are not NaN or infinity and that the sign of a zero is insignificant, and `NoContraction` does not lift that. So each add, subtract and multiply of the model is a **checked primitive** (section 5.6): the special operand classes and the ranges in which the result could overflow or underflow are decided by integer operations on the bit patterns, the result words of those cases are integer constants, and the float operation itself runs, on operands the integer rule has already made safe, only where its exact result is a finite normal number (or, for an add, a finite value whose zero or denormal result is mapped to `+0` by its bits). The float operations are `OpFAdd`, `OpFSub`, `OpFMul` decorated `NoContraction`. The result is then reproducible bit for bit by a Rust model with no float-control mode declared, and the lowering needs no device property beyond Vulkan 1.3. | 5.6, 6.5 |
@@ -120,15 +122,33 @@ a design document may settle by recollection.
 ## 2. Rules
 
 1. **Provenance.** The ISA text is AMD's public documentation, cited by
-   section and printed page, paraphrased here, with the few short quotations marked as such. No third-party
-   driver, runtime or emulator source is read to fill a gap, and none is
-   copied. Where a fact is missing, the RFC says it is missing.
-2. **Four strengths of statement.** `Guide`: the public guide says it, and the
-   citation follows. `Inferred`: it follows from guide text by a stated step,
-   and the step is shown. `Model`: this RFC chooses it so that a lowering and a
-   test can agree, and the hardware may differ. `Silent`: the guide does not say
-   and the RFC does not choose; the item is refused, or sits in the register
-   (section 13) with its handling.
+   section and printed page, paraphrased here, with the few short quotations
+   marked as such. Under owner decision OD-1 (2026-12-25), where AMD's public
+   RDNA2 and RDNA3 ISA guides are silent on BVH node byte layouts and pointer
+   encodings, architectural data-layout facts may be verified from AMD's
+   MIT-licensed public GPUOpen Ray Tracing Library (`GPUOpen-Drivers/gpurt`,
+   pinned commit and files cited in section 3 and `THIRD_PARTY.md`), read for
+   facts only and transcribed here strictly in own-words prose and tables with
+   **zero copied code**. No third-party driver, runtime, emulator, proprietary
+   SDK or title source is read to fill a gap, and none is copied. Where a fact
+   is still unpinned by those public AMD sources, the RFC says so explicitly.
+2. **Five strengths of statement.**
+   - `Guide`: AMD's public RDNA2 or RDNA3 ISA reference guide states it, and
+     the section/table/page citation follows.
+   - `PublicSpec`: an architectural data-layout, pointer-encoding or sentinel
+     fact verified from AMD's MIT-licensed public GPUOpen specification source
+     approved under OD-1 (`GPUOpen-Drivers/gpurt`, pinned commit cited in
+     section 3), transcribed as own-words prose and tables with exact file
+     citations and zero copied code. `PublicSpec` distinguishes AMD-published
+     hardware-interface layouts from both normative ISA-guide text (`Guide`)
+     and this RFC's chosen software arithmetic (`Model`).
+   - `Inferred`: it follows from `Guide` or `PublicSpec` text by a stated step,
+     and the step is shown.
+   - `Model`: this RFC chooses it so that a lowering and a test can agree, and
+     the hardware may differ.
+   - `Silent`: neither `Guide` nor `PublicSpec` pins it and this RFC does not
+     claim it as hardware behaviour; the item is refused or sits in the
+     register (section 13) with its handling.
 3. **A `Model` is never described as the ISA.** The PR bodies of BV2 and BV3,
    the demo's printed line and the interpreter record all say `model`.
 4. **Refusals are by name** and are `ShaderError::Unsupported { what }`
@@ -144,10 +164,31 @@ a design document may settle by recollection.
 ISA text is AMD's public *"RDNA 2" Instruction Set Architecture* reference
 guide (30 November 2020, 283 pages), the document RFC 0016 cites. "p. N" is
 the guide's printed page. Vulkan text is the Vulkan specification, cited by
-section name. The RDNA3 guide (February 2023) is the other public document
-that carries these opcodes; its text was **not** available while this RFC was
-written, so no RDNA3 section number appears here and every statement about
-RDNA3 is unverified (Q-13). BV0 reads it.
+section name.
+
+BV0 (2026-12-25) also verified two additional public AMD sources under OD-1:
+
+1. **OD-1(a) — AMD *"RDNA3" Instruction Set Architecture* Reference Guide**
+   (February 2023, AMD GPUOpen public PDF:
+   `https://gpuopen.com/download/rdna3-shader-instruction-set-architecture-feb-2023.pdf`).
+   Verified for Q-13: section 10.9 (*Ray Tracing*, subsections 10.9.1–10.9.3)
+   carries both opcodes, confirms the same encoding restrictions, explicitly
+   documents BVH with NSA (10.9.2), and preserves the 128-bit T# layout while
+   assigning former reserved bit 119 to `Pointer Flags` on RDNA3 (10.9.3;
+   remains reserved `0` on GFX10.3/RDNA2). Like the RDNA2 guide, the RDNA3
+   guide contains **no BVH node byte-layout tables, pointer bit-field tables,
+   or miss-sentinel values**, exhausting option (a) for section 5.1's empty
+   cells.
+2. **OD-1(b) — AMD GPUOpen Ray Tracing Library (`GPUOpen-Drivers/gpurt`)**
+   (archived read-only public GitHub repository:
+   `https://github.com/GPUOpen-Drivers/gpurt`, `dev` branch commit
+   `7b226d48b46b7e92fec3b9ecc5712e5bf2bf3dd9`, 2025-04-29). **License:**
+   MIT License (`LICENSE`: `Copyright (c) 2022 GPUOpen Drivers`; per-file
+   notices `Copyright (c) 2018-2025` / `Copyright (c) 2024-2025 Advanced Micro
+   Devices, Inc.`). Fully compatible with Gantry's MIT license; consulted
+   strictly for GFX10 (RTIP 1.0/1.1) architectural data-layout facts
+   (`PublicSpec`), transcribed below in own-words prose and tables with zero
+   copied code, and recorded in [`THIRD_PARTY.md`](../../THIRD_PARTY.md).
 
 | Fact | Where |
 |---|---|
@@ -167,6 +208,11 @@ RDNA3 is unverified (Q-13). BV0 reads it.
 | `NoContraction` forbids fusing an add and a multiply | SPIR-V specification, decorations |
 | `PhysicalStorageBuffer64` loads are not bounds checked | Vulkan, *Shader Out-of-Bounds Memory Access*; RFC 0004 |
 | Console descriptors are memory and translated shaders receive device addresses | RFC 0004 sections 1 and 3; CONTRIBUTING.md, "The decision that ties the two crates together" |
+| RDNA3 carries `IMAGE_BVH_INTERSECT_RAY` and `IMAGE_BVH64_INTERSECT_RAY` with the same 4-dword return and static restrictions (`DMASK` 0xf, `D16` 0, `R128` 1, `UNRM` 1, `DIM` 0, `LWE` 0, `TFE` 0, `SSAMP` 0), lists `IMAGE_BVH` as an instruction clause type, documents NSA with 5 VGPR groups (`A16=0`) or 4 VGPR groups (`A16=1`), and preserves Table 49's T# layout while assigning bit 119 to `Pointer Flags` on RDNA3 (`118:106` and `122:121` reserved); no node byte-layout tables are included | RDNA3 ISA guide (Feb 2023), section 5.2 and section 10.9 (10.9.1–10.9.3) |
+| GFX10 (RTIP 1.0/1.1) node pointer encoding: low 3 bits `ptr[2:0]` hold the node type (`0..3` triangle, `4` box16, `5` box32, `6` user instance, `7` user procedural); `ptr[31:3]` (32-bit) / `ptr[63:3]` (64-bit) index 64-byte granules relative to `T#.base_address * 256` (`fetch_addr = base_address * 256 + node_addr * 64`); `BOX_EXPANSION_DEFAULT_AMOUNT = 6` | `GPUOpen-Drivers/gpurt` (`7b226d48`), `src/shadersClean/common/ShaderDefs.hlsli` (`PublicSpec`) |
+| GFX10 box node layouts: `box32` is 128 bytes (4 `u32` child pointers at offsets `0..12`, four `f32` AABBs of `min.xyz`/`max.xyz` at offsets `16..111`, 4 trailing metadata/padding dwords at `112..127`); `box16` is 64 bytes (4 `u32` child pointers at `0..12`, four 12-byte packed `f16` AABBs at `16, 28, 40, 52`, each 3 dwords storing `(min.x, min.y)`, `(min.z, max.x)`, `(max.y, max.z)` low-half first) | `GPUOpen-Drivers/gpurt` (`7b226d48`), `src/shadersClean/common/gfx10/BoxNode1_0.hlsli`, `BoxNode1_0.hlsl`, `src/shadersClean/common/BoundingBox.hlsl` (`PublicSpec`) |
+| GFX10 triangle node layout: 64 bytes (`v0..v3` `f32` triples at offsets `0, 12, 24, 36`; sideband dwords at `48, 52, 56`; `triangle_id` `u32` at offset `60` holding four 8-bit per-triangle fields with 2-bit `I_SRC` `[1:0]` and `J_SRC` `[3:2]` barycentric selectors); `triangle 0` uses `(v0, v1, v2)`, `triangle 1` uses `(v1, v3, v2)` | `GPUOpen-Drivers/gpurt` (`7b226d48`), `src/shadersClean/common/gfx10/TriangleNode1_0.hlsli`, `src/shadersClean/common/Common.hlsl` (`PublicSpec`) |
+| GFX10 user-defined nodes (`6` instance, 128 B; `7` procedural, 64 B), missed-child / empty-child sentinel `0xFFFF_FFFF` (`INVALID_NODE`), 32-bit child pointer width (`NODE_PTR_SIZE = 4`) returned for box nodes under 64-bit traversal, RTIP 1.1 user-node return `[-1, -1, -1, -1]` (`0xFFFF_FFFF`), and mode-1 barycentric swizzle via `triangle_id` `I_SRC`/`J_SRC` | `GPUOpen-Drivers/gpurt` (`7b226d48`), `src/shadersClean/common/NodePointers.hlsli`, `Common.hlsli`, `gfx10/InstanceNode1_0.hlsli`, `gfx10/ProceduralNode1_0.hlsli`, `src/shaders/BuildQBVH.hlsl`, `src/shaders/IntersectCommon.hlsl` (`PublicSpec`) |
 
 ### 3.1 What the public guide does not say
 
@@ -217,14 +263,17 @@ RDNA2 guide does **not** say:
     relative to something, or the form returns less than it takes; the guide
     gives only the input side.
 
-A note on the extract. The text extract of Table 49 interleaves its columns:
-field names, bit ranges, sizes and descriptions are printed in an order that
-does not line up row by row. Section 4.3's table was rebuilt by pairing the
-ten names, the ten bit ranges and the ten descriptions in order, and the
-pairing is checked by the widths (40, 15, 8, 1, 42, 14, 1, 2, 1, 4) summing
-to 128 and by each description matching its field's meaning. BV0 re-checks the
-pairing against the printed table, because a wrong pairing here would be a
-shared mistake no differential could catch (RFC 0016 section 7.6).
+A note on the extract and BV0 verification. The text extract of RDNA2 Table 49
+interleaves its columns: field names, bit ranges, sizes and descriptions are
+printed in an order that does not line up row by row. Section 4.3's table was
+rebuilt by pairing the ten names, the ten bit ranges and the ten descriptions
+in order, and BV0 (2026-12-25) re-checked that pairing against RDNA2 Table 49
+(pp. 81–82), RDNA2 Tables 48 and 50, `gfx10/fields.rs` address counts
+(11, 8, 12, 9), and RDNA3 section 10.9.3 (where bit 119 becomes `Pointer Flags`
+and the remaining nine ranges match verbatim; widths 40, 15, 8, 1, 42, 14, 1,
+2, 1, 4 sum to 128). Section 3.1 above continues to catalogue what the **ISA
+guides alone** omit; section 5.1 records which of those items are now pinned as
+`PublicSpec` under OD-1(b) and which remain `Model` or `Silent`.
 
 ## 4. The instruction
 
@@ -258,9 +307,13 @@ The destination is four consecutive VGPRs, always four: `dmask` is 0xf by
 restriction, and the decoder's result width, `dmask.count_ones()`, is then 4.
 
 **The non-sequential-address form.** The decoder also produces the NSA form
-of MIMG (RFC 0005, #236). The guide does not forbid it for these opcodes and
-does not mention it (Q-15). The lowering reads each slot through the operand
-list, so a program in NSA form needs nothing extra, and it is accepted.
+of MIMG (RFC 0005, #236). The RDNA2 guide does not forbid it for these opcodes
+and does not mention it; the RDNA3 guide (section 10.9.2, *Using BVH with NSA*)
+documents it explicitly as 5 VGPR groups when `A16 = 0` (`node_pointer`,
+`ray_extent`, `ray_origin`, `ray_dir`, `ray_inv_dir`) and 4 VGPR groups when
+`A16 = 1` (packing `ray_dir` and `ray_inv_dir` together; Q-15, with Q-16 open
+for console parity). The lowering reads each slot through the operand list, so
+a program in NSA form needs nothing extra, and it is accepted.
 
 **`ray_inv_dir` is an operand, not computed.** The instruction takes both the
 direction and its reciprocal. `Inferred`: the box test uses the reciprocal
@@ -293,8 +346,10 @@ defined when the instruction issues.
 
 ### 4.3 The T#
 
-Table 49 (pp. 81-82), rebuilt as section 3.1 describes. The resource is four
-SGPRs, 128 bits.
+Table 49 (pp. 81-82), rebuilt and verified in BV0 against RDNA2 Table 49 and
+RDNA3 section 10.9.3 (where bit 119 becomes `Pointer Flags`; on GFX10.3/RDNA2
+bits `119:106` remain reserved and set to zero). The resource is four SGPRs,
+128 bits.
 
 | Bits | Width | Field | What the guide says |
 |---|---:|---|---|
@@ -330,13 +385,16 @@ Table 50 (p. 82). Dwords are `u32` or `f32` as shown.
 | 2 | `triangle_id` (u32) | `I_num` (f32) |
 | 3 | `hit_status` (u32, "boolean value") | `J_num` (f32) |
 
-For a box node the four dwords are the four child pointers, in sorted order
-(section 5.3); for the 64-bit opcode what a 32-bit dword can hold of a 64-bit
-pointer is open (section 3.1 item 11, Q-20). Which form the four dwords have is the node's type, not an
-operand, so the same instruction yields either. How a pointer encodes its node's
-type is `Silent` (section 3.1 item 2): a program knows which form to expect from
-how it built the node, and the lowering learns the type from the `type_of` cell
-of section 5.1, not from anything the guide says.
+For a box node the four dwords are the four 32-bit child pointers, in sorted
+order (section 5.3); for the 64-bit opcode, `PublicSpec` (`BoxNode1_0.hlsli`,
+`NodePointers.hlsli`, `IntersectCommon.hlsl`) confirms that box nodes store
+32-bit child pointers (`NODE_PTR_SIZE = 4`), so `image_bvh64_intersect_ray`
+returns those same four 32-bit child pointers (or `0xFFFF_FFFF` for misses) in
+its four destination dwords (Q-20). Which form the four dwords have is the
+node's type, not an operand, so the same instruction yields either. The ISA
+guides do not state how a pointer encodes its node's type (section 3.1 item 2);
+under OD-1(b), `PublicSpec` (`ShaderDefs.hlsli`) supplies the low 3-bit
+`type_of(ptr)` tag in section 5.1.
 
 ## 5. The model
 
@@ -344,55 +402,131 @@ This section defines what the lowering computes. Every item is labelled by
 section 2's four strengths. Nothing here is a claim about silicon beyond a
 `Guide` line.
 
-### 5.1 `BvhSpec`: the cells that are empty
+### 5.1 `BvhSpec`: populated and remaining cells
 
-The lowering and the model take one record of the facts the guide does not
-state. Each cell names its authority status. A cell with no authority is
-**empty**, and an emitting slice needs its cells filled.
+The lowering and the model take one record of the facts the ISA guides do not
+state. Each cell names its provenance strength (section 2) and exact verified
+citation. Under OD-1 (2026-12-25), BV0 populates only the architectural
+data-layout, pointer-encoding and miss-sentinel cells pinned by
+`GPUOpen-Drivers/gpurt` (`7b226d48b46b7e92fec3b9ecc5712e5bf2bf3dd9`, MIT,
+`PublicSpec`); unpinned arithmetic, bounds-comparison and provisional sentinel
+cells remain explicitly `Model` (labelled `model_only` per OD-2).
 
-| Cell | Meaning | Status | Needed by |
+| Cell | Meaning / BV0 specification | Status | Needed by |
 |---|---|---|---|
-| `granule` | bytes per pointer unit, and whether the pointer is relative to the T# base | `Silent`; constraint in 5.2 | BV2 |
-| `type_of(ptr)` | the node type a pointer encodes (box, triangle, others) and how | `Silent` | BV2 |
-| `addr_of(ptr)` | the pointer's address part | `Silent` | BV2 |
-| `index_of(ptr)` | the node number that the T# `Size` bound (nodes minus 1) is compared with; it may differ from `addr_of(ptr)` divided by a node size, since nodes of different types may have different sizes | `Silent`; Q-21 | BV2 |
-| `empty_child(i)` | how a box node stores a child slot that has no child (a node with fewer than four children), and whether the test, the sort and the result treat it as a miss | `Silent`; Q-21; model default in 5.3 | BV2 |
-| `box_size`, `box_child(i)`, `box_bounds(i)` | the size of a box node, where child `i`'s pointer and bounds sit, the bounds' number format | `Silent` | BV2 |
-| `tri_size`, `tri_vertex(k)`, `tri_id` | the size of a triangle node, vertex positions, the id field | `Silent` | BV3 |
-| `miss_pointer` | what a child that is not hit is returned as | `Silent` | BV2 |
-| `tie_rule` | the order of two children at equal distance | `Silent`; model default in 5.3 | BV2 |
-| `unsorted_order` | the order when sorting is off | `Silent`; model default in 5.3 | BV2 |
-| `grow_rule` | what the growing amount is added to, and whether an allowance beyond it is added (the model's `A`, section 5.3) | `Silent`; model default in 5.3 | BV2 |
-| `tri_formula` | the triangle test and the meaning of `t_num`, `t_denom`, `I_num`, `J_num`, `hit_status` | `Silent`; model default in 5.4 | BV3 |
-| `invalid` | the four dwords returned for a pointer past `Size`, a pointer of an unknown type, or a descriptor of a wrong type | `Silent`; OD-3 | BV2 |
+| `granule` | **64 bytes** per pointer address unit; relative to `T#.base_address * 256` (`fetch_addr = (base_address << 8) + ((ptr >> 3) << 6)`). Satisfies section 5.2's 32 GiB constraint (`2^29 * 64 B = 32 GiB`). | `PublicSpec` (`ShaderDefs.hlsli`) | BV2 |
+| `type_of(ptr)` | Low 3 bits `ptr[2:0]`: `0` = triangle 0, `1` = triangle 1, `2` = triangle 2, `3` = triangle 3, `4` = `box16`, `5` = `box32`, `6` = user instance, `7` = user procedural. **Scope (Q-12):** tags `6` and `7` are recorded here for decoding only and **explicitly return `invalid` in BV2/BV3** (matching RTIP 1.1 hardware note in `IntersectCommon.hlsl`); BV2/BV3 implement only `box16`, `box32` and triangle nodes. | `PublicSpec` (`ShaderDefs.hlsli`, `Common.hlsli`, `IntersectCommon.hlsl`) | BV2 |
+| `addr_of(ptr)` | Byte offset from `T#.base_address * 256`: `(ptr & !0x7) << 3` (29 address bits `ptr[31:3]` for `image_bvh_intersect_ray`; 61 address bits `ptr[63:3]` for `image_bvh64_intersect_ray`). When `T#.base_address == 0` in the 64-bit form, `(bvh_va >> 3) + ptr32` addresses the node directly. | `PublicSpec` (`ShaderDefs.hlsli`, `IntersectCommon.hlsl`) | BV2 |
+| `index_of(ptr)` | 64-byte granule index `ptr >> 3` compared against T# `Size` (42-bit "number of nodes minus 1", matching `48 - 6 = 42` bits of 64-byte granules in a 48-bit VA space). For 128-byte `box32` nodes spanning two 64-byte granules, the software guard checks that both `index_of(ptr)` and `index_of(ptr) + 1` do not exceed `Size` (with overflow checked) so no half-node read can cross the end of the BVH. | `Model`, constrained by `Guide` (Table 49) + `PublicSpec` (`NodePointers.hlsli`); exact silicon comparator unverified (Q-21) | BV2 |
+| `empty_child(i)` | Unused child slot stores pointer `0xFFFF_FFFF` (`INVALID_NODE`); builders may leave its bounds zeroed rather than inverted (`BuildQBVH.hlsl`). Treated as a miss without reading/testing its bounds, outputting `miss_pointer` (`0xFFFF_FFFF`) and sorting after all hits. | `PublicSpec` (`Common.hlsli`, `BuildQBVH.hlsl`) + `Model` for skip-bounds rule (Q-21) | BV2 |
+| `box_size`, `box_child(i)`, `box_bounds(i)` | Two formats (detailed tables below): `box32` (tag `5`) is **128 bytes** — four `u32` child pointers at `0, 4, 8, 12`, four `f32` `(min.xyz, max.xyz)` AABBs of 24 bytes each at `16, 40, 64, 88`, and 4 trailing metadata/padding dwords at `112..127` (ignored on RDNA2). `box16` (tag `4`) is **64 bytes** — four `u32` child pointers at `0, 4, 8, 12` and four 12-byte packed `f16` AABBs at `16, 28, 40, 52` (`w0 = [min.x, min.y]`, `w1 = [min.z, max.x]`, `w2 = [max.y, max.z]`, low 16 bits first, widened exactly to `f32`). | `PublicSpec` (`gfx10/BoxNode1_0.hlsli`, `BoxNode1_0.hlsl`, `BoundingBox.hlsl`) | BV2 |
+| `tri_size`, `tri_vertex(k)`, `tri_id` | **64 bytes** total (detailed table below): `v0..v3` (`f32` triples, 12 bytes each) at offsets `0, 12, 24, 36`; sideband dwords at `48, 52, 56` (or `v4` at `48..59` for 4-triangle compression, see note below); `triangle_id` `u32` at offset `60` holding four 8-bit per-triangle fields (`[1:0] = I_SRC`, `[3:2] = J_SRC` per triangle `0..3`). Tag `0` tests `(v0, v1, v2)`; tag `1` tests `(v1, v3, v2)`; tags `2`/`3` map `(v2, v3, v4)` / `(v2, v4, v0)` (`Inferred` from `Common.hlsl` vertex table; see Q-7). | `PublicSpec` (`gfx10/TriangleNode1_0.hlsli`, `Common.hlsl`); tags `2`/`3` `v4` usage `Inferred`/`Model` (Q-7) | BV3 |
+| `miss_pointer` | **`0xFFFF_FFFF`** (`INVALID_NODE`), written into missed child slots of a box-node result. Distinct cell from `invalid`. | `PublicSpec` (`Common.hlsli`, `IntersectCommon.hlsl`) | BV2 |
+| `tie_rule` | Ascending child index `0..3` (stable compare-exchange network on `(key, index)`). | `Model` (unpinned by ISA guides; `IntersectCommon.hlsl` software sort uses strict `<`, Q-5) | BV2 |
+| `unsorted_order` | Child index order `0..3`, hits and `0xFFFF_FFFF` misses in place. | `Model` (`Guide` omits order; `ShaderDefs.hlsli` marks disabled sort order undefined, Q-5) | BV2 |
+| `grow_rule` | Key-space widening by `g + A` (`A = 4`, section 5.3), clipped by `[+0, extent]`. | `Model` (`Guide` states 8-bit ULP count; `ShaderDefs.hlsli` notes `BOX_EXPANSION_DEFAULT_AMOUNT = 6` and `IntersectCommon.hlsl` uses `1 + g * 2^-24` in software fallback, not a silicon spec, Q-6) | BV2 |
+| `tri_formula` | Checked watertight test (section 5.4), no culling, mode-1 barycentric swizzle by `triangle_id` byte `ptr[2:0]` (`I_SRC`/`J_SRC` selecting from `{t_denom - I - J, I, J}`), front-face `t_denom >= 0`, mode-0 `triangle_id` from offset 60. | `PublicSpec` for mode-1 `I_SRC`/`J_SRC` swizzle and sign convention (`IntersectCommon.hlsl`, `TraceRay1_1.hlsl`); `Model` for watertight arithmetic, rounding, NaN and miss dwords (Q-7) | BV3 |
+| `invalid` | **`[0xFFFF_FFFF; 4]`** for out-of-range pointer (`index_of(ptr) > Size`), wrong runtime descriptor type (`type != 8`), or out-of-scope node types (`6` instance, `7` procedural). Distinct from `miss_pointer`. | `Model` (**provisional**, OD-3; `PublicSpec` corroborates `[-1; 4]` for user-defined nodes `6`/`7` in `IntersectCommon.hlsl`; triangle mode-0 `hit_status` hazard remains open for BV2/BV3) | BV2 |
 
-The record is a `const` table in `gfx10-spv` (BV1 adds the type with every cell empty; the
-values come with the authority). A second `BvhSpec` can exist for a different
+#### Clean-room byte layouts (`PublicSpec`, GFX10 / RTIP 1.0–1.1)
+
+Transcribed in prose and tables from the verified `GPUOpen-Drivers/gpurt`
+(`7b226d48`) headers cited above, with zero copied code. All multi-byte fields
+are little-endian.
+
+**`box32` (tag `5`, 128 bytes):**
+
+| Byte offset | Size | Field | Type |
+|---:|---:|---|---|
+| `0` | 4 | `child0` | `u32` child node pointer (`0xFFFF_FFFF` if empty) |
+| `4` | 4 | `child1` | `u32` child node pointer |
+| `8` | 4 | `child2` | `u32` child node pointer |
+| `12` | 4 | `child3` | `u32` child node pointer |
+| `16` | 12 | `bbox0_min` | `[f32; 3]` (`x, y, z`) |
+| `28` | 12 | `bbox0_max` | `[f32; 3]` (`x, y, z`) |
+| `40` | 12 | `bbox1_min` | `[f32; 3]` (`x, y, z`) |
+| `52` | 12 | `bbox1_max` | `[f32; 3]` (`x, y, z`) |
+| `64` | 12 | `bbox2_min` | `[f32; 3]` (`x, y, z`) |
+| `76` | 12 | `bbox2_max` | `[f32; 3]` (`x, y, z`) |
+| `88` | 12 | `bbox3_min` | `[f32; 3]` (`x, y, z`) |
+| `100` | 12 | `bbox3_max` | `[f32; 3]` (`x, y, z`) |
+| `112` | 16 | metadata / padding | 4 `u32` dwords (`flags` reserved on RDNA2, `num_primitives`, 2 padding dwords; ignored by RDNA2 box test) |
+
+**`box16` (tag `4`, 64 bytes):**
+
+| Byte offset | Size | Field | Type |
+|---:|---:|---|---|
+| `0` | 4 | `child0` | `u32` child node pointer (`0xFFFF_FFFF` if empty) |
+| `4` | 4 | `child1` | `u32` child node pointer |
+| `8` | 4 | `child2` | `u32` child node pointer |
+| `12` | 4 | `child3` | `u32` child node pointer |
+| `16` | 12 | `bbox0` | 3 packed `u32` dwords (`f16` pairs, low 16 bits first) |
+| `28` | 12 | `bbox1` | 3 packed `u32` dwords |
+| `40` | 12 | `bbox2` | 3 packed `u32` dwords |
+| `52` | 12 | `bbox3` | 3 packed `u32` dwords |
+
+Each 12-byte `box16` bounding box packs six IEEE 754 binary16 values across
+three `u32` dwords: word 0 holds `min.x` in `[15:0]` and `min.y` in `[31:16]`;
+word 1 holds `min.z` in `[15:0]` and `max.x` in `[31:16]`; word 2 holds `max.y`
+in `[15:0]` and `max.z` in `[31:16]`. Every `f16` bound widens exactly to `f32`
+by integer bit conversion (section 6.2).
+
+**`triangle` (tags `0..3`, 64 bytes):**
+
+| Byte offset | Size | Field | Type |
+|---:|---:|---|---|
+| `0` | 12 | `v0` | `[f32; 3]` (`x, y, z`) |
+| `12` | 12 | `v1` | `[f32; 3]` (`x, y, z`) |
+| `24` | 12 | `v2` | `[f32; 3]` (`x, y, z`) |
+| `36` | 12 | `v3` | `[f32; 3]` (`x, y, z`) |
+| `48` | 12 | sideband / `v4` | In GPURT 2-triangle compression: `geometry_index_and_flags` (`48`), `primitive_index_0` (`52`), `primitive_index_1` (`56`), unused by the hardware test; in 4-triangle compression (`Common.hlsl` vertex table), `v4` (`[f32; 3]`) occupies `48..59` for tags `2` and `3` |
+| `60` | 4 | `triangle_id` | `u32` carrying four 8-bit fields, byte `t = ptr[2:0]` at `[8t+7 : 8t]`: `[1:0] = I_SRC`, `[3:2] = J_SRC`, `[7:4]` = RDNA3/RTIP 2.0 culling flags (unused on RDNA2) |
+
+Vertex triples by node type tag `ptr[2:0]`: tag `0` tests `(v0, v1, v2)` and
+tag `1` tests `(v1, v3, v2)` (`PublicSpec`, `Common.hlsl`); tags `2` and `3`
+correspond to `(v2, v3, v4)` and `(v2, v4, v0)` in `Common.hlsl`'s packed
+vertex-mapping table (`Inferred` for hardware 4-triangle nodes, while GPURT's
+RTIP 1.1 builder emits only tags `0` and `1`).
+
+The record is a `const` table in `gfx10-spv` (BV1 adds the type with every cell empty; BV2 and BV3 populate it from this table). A second `BvhSpec` can exist for a different
 authority reading, and the interpreter record (section 7) selects one by a
 `variant` exactly as RFC 0016 selects among contested slots. The point of the
 table is that a wrong cell is a one-line, reviewable change in one place.
 
-### 5.2 The pointer, and the one constraint the guide gives
+### 5.2 The pointer, and the 32 GiB constraint
 
-`Silent` in full. Two statements in the guide constrain any authority:
+`Guide` gives two constraints on any pointer authority:
 
-1. The T# size counts nodes, so a pointer names a node by an index in units
-   the hardware can bound against `Size` (`Inferred` from "Number of nodes
-   minus 1 ... bounds checking").
+1. The T# `Size` field (42 bits, bits `105:64`) counts nodes minus 1 for bounds
+   checking (`Inferred`: a pointer names a node by a granule index the hardware
+   can bound against `Size`).
 2. The 64-bit opcode exists for BVHs "larger than 32 GBs" (p. 223), and the
-   32-bit opcode reaches a smaller range. `Inferred`: a 32-bit pointer reaches
-   at most 32 GiB, which is 2^35 bytes. A pointer that is a plain unit index
-   over 2^32 units would make the unit 8 bytes. A pointer that spends its low
-   bits on a type tag and indexes the rest would make the unit larger by the
-   tag's range. Both readings are consistent with the text and neither follows.
+   32-bit opcode reaches a smaller range (`Inferred`: a 32-bit pointer reaches
+   at most 32 GiB = `2^35` bytes).
 
-Any source offered under OD-1 must satisfy both, and a lowering that computes
-`base + addr_of(ptr)` with a unit that does not reach 32 GiB from a 32-bit
-pointer is, by the `Inferred` step above, inconsistent with the guide, and a reviewer should ask the source to explain it. The 64-bit opcode's
-pointer is `u64` in two VGPRs and uses the same fields (`Inferred` from "This
-instruction allows support for very large BVHs ... See IMAGE_BVH_INTERSECT_RAY
-for basic information"); whether its high half is relative to the same base is
-Q-3.
+`PublicSpec` (`ShaderDefs.hlsli`, `NodePointers.hlsli`, `IntersectCommon.hlsl`)
+pins the pointer encoding and satisfies both constraints exactly:
+
+- **32-bit opcode (`image_bvh_intersect_ray`):** `ptr[2:0]` is the 3-bit node
+  type tag (`0..7`), and `ptr[31:3]` is a 29-bit index in 64-byte (`2^6`-byte)
+  granules relative to `T#.base_address * 256`:
+  `fetch_addr = (T#.base_address << 8) + ((ptr & !0x7) << 3)`.
+  Maximum reachable span from a 32-bit pointer:
+  `2^29 granules * 64 bytes/granule = 2^35 bytes = 32 GiB` — an exact match
+  for the guide's 32 GiB boundary.
+- **64-bit opcode (`image_bvh64_intersect_ray`):** `ptr[2:0]` is the same 3-bit
+  type tag, and `ptr[63:3]` is a 61-bit index in 64-byte granules added to
+  `T#.base_address * 256`:
+  `fetch_addr = (T#.base_address << 8) + ((ptr & !0x7) << 3)`. When a program
+  sets `T#.base_address = 0`, forming `ptr = (bvh_va >> 3) + ptr32` produces an
+  absolute 64-bit node pointer directly.
+- **42-bit `Size` width check (`Inferred`/`Model`, Q-21):** A 48-bit GPU
+  virtual address space divided by the 64-byte granule contains
+  `2^48 / 2^6 = 2^42` granules — matching the exact 42-bit width of T# `Size`
+  (`105:64`). The software model therefore bounds `index_of(ptr) = ptr >> 3`
+  (and `index_of(ptr) + 1` for 128-byte `box32` nodes) against `Size`, while
+  marking the exact silicon comparator `Model` because neither the ISA guide
+  nor `gpurt` states it directly.
 
 ### 5.3 The box node
 
@@ -464,11 +598,12 @@ order, hits and misses in place (`Model`; the guide says only "need to be
 sorted"). A slot that holds no child (`empty_child`, section 5.1) is a miss: its
 bounds are not read and it takes no part in the test.
 
-**Result (Model).** The four dwords are, in order, the child pointers of the
-sorted children, with a missed child replaced by `miss_pointer`. The model's
-`miss_pointer` is `0xFFFFFFFF` (OD-3's recommendation, the same value as
-`invalid`), and the guide says only that the result carries "child pointers
-and hit status".
+**Result (`PublicSpec` + `Model`).** The four dwords are, in order, the 32-bit
+child pointers of the sorted children, with a missed or empty child replaced by
+`miss_pointer` (`0xFFFF_FFFF`, `PublicSpec`, `Common.hlsli` /
+`IntersectCommon.hlsl`). `miss_pointer` is a separate cell from `invalid`
+(section 5.7, OD-3), even though both currently use `0xFFFF_FFFF`. The ISA
+guide says only that the result carries "child pointers and hit status".
 
 ### 5.4 The triangle node
 
@@ -510,14 +645,21 @@ published algorithm's rare double-precision fallback for an edge function that
 is exactly zero is **not** modelled (it is an accuracy aid; section 5.6 and
 Q-7 carry it). The input rules T1 and T2 of section 5.6 run first.
 
-**Result (Model).** `triangle_id` is the id field of the node (`tri_id`,
-Silent). The four result words are `u32` values: the primitives' words, so a
-zero is `0x00000000` (never `0x80000000`), a NaN is the one canonical NaN
-`0x7FC00000`, an infinity is `0x7F800000` or `0xFF800000`, and every other
-word is a finite normal `f32`'s bits. A miss returns the computed words with
-`hit_status = 0`, except that a miss decided by T1 or T2 returns `0x00000000`
-in the `t_num`, `t_denom`, `I_num` and `J_num` positions; the guide does not
-say a miss defines any of them (Q-7).
+**Result (`PublicSpec` + `Model`).** `triangle_id` is the `u32` at byte offset
+60 of the triangle node (`tri_id`, `PublicSpec`, `TriangleNode1_0.hlsli`),
+returned in dword 2 under return mode 0. Under return mode 1, `PublicSpec`
+(`IntersectCommon.hlsl`) selects the two barycentric numerators returned in
+dwords 2 and 3 from `{t_denom - I_num - J_num, I_num, J_num}` using the 2-bit
+`I_SRC` (`[1:0]`) and `J_SRC` (`[3:2]`) fields inside byte `ptr[2:0]` of
+`triangle_id` (an identity swizzle is `I_SRC = 1, J_SRC = 2`; selector `3` is
+out-of-range and treated as `Model` zero or clamped in BV3). The four result
+words are `u32` values: the primitives' words, so a zero is `0x00000000` (never
+`0x80000000`), a NaN is the one canonical NaN `0x7FC00000`, an infinity is
+`0x7F800000` or `0xFF800000`, and every other word is a finite normal `f32`'s
+bits. A miss returns the computed words with `hit_status = 0`, except that a
+miss decided by T1 or T2 returns `0x00000000` in the `t_num`, `t_denom`,
+`I_num` and `J_num` positions; the guide does not say a miss defines any of
+them (Q-7).
 
 ### 5.5 Rounding and precision
 
@@ -637,13 +779,19 @@ reproducible, not that they match the silicon.
 ### 5.7 An out-of-range or unrecognised node
 
 `Guide`: `Size` "is used to enforce bounds checking". `Silent`: what is
-returned. `Model`: if `index_of(ptr) > Size` (the `index_of` cell of section 5.1), the instruction reads no memory
-and writes `invalid`; if the pointer's type is one the table does not define,
-it writes `invalid`; so does a descriptor whose type nibble is not 8 (a
-runtime check, since the words are values; the static form is section 4.2's
-refusal). `invalid` is four dwords of `0xFFFFFFFF` (OD-3, and the section's
-trap: in return mode 0, dword 3 is `hit_status`, and an all-ones dword reads
-as true; BV2 decides between all-ones and a per-mode value before it ships).
+returned. `Model` (**provisional**, OD-3): if `index_of(ptr) > Size` (or, for a
+128-byte `box32` node, `index_of(ptr) + 1 > Size` or overflows), the
+instruction reads no memory and writes `invalid`; if the pointer's type is an
+out-of-scope user node (`6` instance or `7` procedural, Q-12) or otherwise
+unimplemented, it writes `invalid` (`PublicSpec` in `IntersectCommon.hlsl`
+likewise records that RTIP 1.1 hardware returns all-ones for user-defined
+nodes); so does a descriptor whose type nibble is not 8 (a runtime check, since
+the words are values; the static form is section 4.2's refusal). `invalid` is
+provisionally four dwords of `0xFFFF_FFFF` (OD-3), distinct from box
+`miss_pointer` (`PublicSpec`, `0xFFFF_FFFF`), with the explicit hazard that in
+triangle return mode 0 dword 3 is `hit_status` and an all-ones dword reads as
+true; BV2/BV3 keep OD-3 provisional until revisited or adjudicated against
+hardware.
 
 A pointer inside `Size` that names memory the caller never mapped is not
 bounds-checked by Vulkan (RFC 0004; Vulkan, *Shader Out-of-Bounds Memory
@@ -775,7 +923,7 @@ section 5.2:
 |---|---|
 | name | `image_bvh_intersect_ray`, `image_bvh64_intersect_ray` |
 | guide reference | section 8.2.10, Tables 48 to 50 (pp. 80-82); section 12.16, opcodes 230 and 231 (pp. 222-223) |
-| authority | `Guide` for the operand layout, the restrictions, the T# fields and the result forms; `GuideSilent` for everything in section 5, each with its `BvhSpec` cell and the decision that filled it |
+| authority | `Guide` for the operand layout, the restrictions, the T# fields and the result forms; `GuideSilent` for everything in section 5, citing the `PublicSpec` (`GPUOpen-Drivers/gpurt`, OD-1) or `Model` (`model_only`, OD-2) cell and the decision that filled it |
 | variant | the `BvhSpec` the case names |
 | memory | a declared read-only region holding the node bytes; the descriptor is four SGPRs the case supplies; an access outside a region is a `Fault`, except `Size` |
 | outcome | an out-of-range pointer is the `invalid` result and not a `Fault` |
@@ -990,7 +1138,7 @@ and `src/bin/` demo code do not). Sizes are estimates.
 
 | Slice | Content | Size (est.) | Split point |
 |---|---|---:|---|
-| BV0 | Not code. The owner names the authority for the cells (OD-1) and the `invalid` policy (OD-3). A docs PR transcribes the RDNA2 tables of section 4 against the printed pages, re-checks section 4.3's pairing, reads the RDNA3 guide and records each of Q-1 to Q-21 as `Guide`, `Inferred`, `Model` or still `Silent`, and fills the `BvhSpec` cells that the authority pins. The PR also asks for the shape-only count of programs in the owner's suite that contain either opcode, so BV2 is prioritised against RFC 0013 and RFC 0014's census counts. | 0 | |
+| BV0 | **Recorded (2026-12-25, docs only).** Owner decisions OD-1 through OD-5 recorded in section 13. RDNA2 Tables 48–50 and `gfx10/fields.rs` address counts verified; RDNA3 ISA guide (Feb 2023, §5.2 and §10.9.1–10.9.3) verified for Q-13/Q-15 (confirming OD-1(a) has no node layouts); MIT-licensed `GPUOpen-Drivers/gpurt` (`7b226d48`) verified under OD-1(b) and recorded in `THIRD_PARTY.md` and section 3; `PublicSpec` cells populated in section 5.1 (satisfying section 5.2's 32 GiB constraint), Q-1..Q-21 updated, and unpinned cells kept explicitly `Model` (`model_only`, OD-2) or provisional (`invalid`, OD-3). | 0 | |
 | BV1 | `MimgOp::BvhIntersect` in `parse_mimg` and its dispatch arm, the static refusals of section 4.2, the `BvhSpec` type with every cell empty and `bvh node spec` for every site that passes the checks. Tests assert each refusal by name, that an accepted shape is refused as `bvh node spec`, and that modules without the opcode keep their words. No node semantics, no helper. | 150 | |
 | BV2 | The first emitting slice; needs OD-1 for the pointer cells and the box cells. The operand reader for all four forms with the exact A16 widening, the T# decode, the per-module helper with the `Size` guard, the EXEC merge and the `invalid` policy (OD-3), the node reader, the four slab tests, growth, the sort network and `miss_pointer`; the model, the builders and the box cases of section 8.2; `texload --bvh`'s box half. | 900 | growth and the unsorted order to BV2b; the A16 form to BV2c |
 | BV3 | The triangle node: the watertight model, both return modes, the NaN and degenerate rules; the triangle cases; the demo's triangle half and its traversal stage. Needs OD-1. | 700 | return mode 1 to BV3b |
@@ -1038,64 +1186,74 @@ with.
 
 ## 13. Ambiguity register and owner decisions
 
-| # | What is open | Where | What this RFC does | What settles it |
+| # | What is open | Where | BV0 status & handling (2026-12-25) | What settles remaining gap |
 |---:|---|---|---|---|
-| Q-1 | The node layouts: sizes, child pointer and bound positions, bound format, vertex layout, id field | 3.1(1), 5.1 | empty `BvhSpec` cells; BV2/BV3 blocked | OD-1 |
-| Q-2 | The node pointer: type bits, address part, granule, base-relative | 3.1(2), 5.2 | empty cells; the 32 GiB constraint | OD-1 |
-| Q-3 | The T# base: that the 40-bit field holds `address >> 8`; whether the 64-bit pointer is base-relative | 4.3, 5.2 | `Inferred`; a cell | OD-1 |
-| Q-4 | The missed-child marker and where box "hit status" lives | 5.3 | `Model`: `0xFFFFFFFF` | OD-1, OD-3 |
-| Q-5 | The tie rule and the unsorted order | 5.3 | `Model`: stable by index; index order | OD-1 |
-| Q-6 | The box test's exact form: clipping to `[0, extent]`, the growth's target and direction, the model's allowance `A`, NaN handling | 5.3, 5.6 | `Model`: slab, 5.3 | OD-1 |
-| Q-7 | The triangle formula, the meaning of the numerators, culling, miss values, edge and degenerate handling | 5.4 | `Model`: a watertight test, no culling | OD-1 |
-| Q-8 | Whether A16 changes the arithmetic's precision | 5.5 | exact widening; same as A32 | OD-1 |
-| Q-9 | The denormal behaviour of the unit and the `MODE` fields' effect; the range at which a product or a sum overflows or underflows | 5.6 | `Model`: a denormal is zero and zero results are `+0`; the range classes of 5.6 | OD-1 |
-| Q-10 | A zero direction, a direction inconsistent with its reciprocal, infinite origin | 4.1, 5.6 | `Model`: no consistency check | OD-1 |
-| Q-11 | The result of an out-of-range pointer; a pointer into unmapped memory | 5.7 | `invalid`; the `Size` guard only | OD-3 |
-| Q-12 | Node types beyond box and triangle | 5.1, 5.7 | `invalid` for any other type | OD-1 |
-| Q-13 | What the RDNA3 guide adds or changes, and whether it carries these opcodes at all; the RDNA3 text was unavailable | 3 | unverified; BV0 reads it | BV0 |
-| Q-14 | Whether wave64 issue order is observable | 6.3 | none: no cross-lane effect | none known |
-| Q-15 | Whether the NSA form is legal for these opcodes | 4.1 | accepted | OD-1 |
-| Q-16 | Whether the console part matches the PC guide | 3.1(10) | the guide is read as the console's (RFC 0016 A-2) | an owner-trusted source |
-| Q-17 | Whether the lowering needs `SignedZeroInfNanPreserve` (Vulkan lets a module that does not declare it assume no NaN, no infinity and an insignificant zero sign for every float operation, add, subtract and multiply included) | 5.6, 6.5 | no mode is declared and none is needed: each operation is a checked primitive whose special and out-of-range cases are decided on integers and whose float operation sees only safe operands (D7). The alternative, declaring the mode where `shaderSignedZeroInfNanPreserveFloat32` holds, is recorded and not chosen (section 10) | none; revisit if the cost in R2 is too high |
-| Q-18 | Visibility of a BVH written earlier in the same dispatch | 6.4 | the same as other loads; a race on hardware too | none |
-| Q-19 | The `box growing amount` default a program uses | 5.3 | `g` = 0 in the demo | the program's own descriptor |
-| Q-20 | What the 64-bit opcode returns for a box node, whose pointers cannot fit four dwords at 64 bits | 3.1(11), 4.4 | `Model`: 32-bit child pointers | OD-1 |
-| Q-21 | The number a pointer is bounded by (`index_of`, against T# `Size`), and how a box node stores a child slot with no child | 5.1, 5.3, 5.7 | `Model`: an empty slot is a miss; `index_of` an empty cell | OD-1 |
+| Q-1 | The node layouts: sizes, child pointer and bound positions, bound format, vertex layout, id field | 3.1(1), 5.1 | **`PublicSpec`** (`BoxNode1_0.hlsli`, `BoundingBox.hlsl`, `TriangleNode1_0.hlsli`): `box32` (128 B), `box16` (64 B, packed `f16` pairs), `triangle` (64 B, `v0..v3`, `tri_id` at offset 60) populated in §5.1. | Hardware oracle for silicon confirmation (Q-16) |
+| Q-2 | The node pointer: type bits, address part, granule, base-relative | 3.1(2), 5.2 | **`PublicSpec`** (`ShaderDefs.hlsli`): `ptr[2:0]` = 3-bit type tag, `ptr[31:3]` / `ptr[63:3]` = 64-byte granule index relative to `T#.base_address * 256`; satisfies §5.2 32 GiB constraint (`2^29 * 64 B = 32 GiB`). | Hardware oracle |
+| Q-3 | The T# base: that the 40-bit field holds `address >> 8`; whether the 64-bit pointer is base-relative | 4.3, 5.2 | **`PublicSpec`** (`ShaderDefs.hlsli`, `IntersectCommon.hlsl`): `fetch_addr = (T#.base_address << 8) + ((ptr & !0x7) << 3)` for both 32-bit and 64-bit forms; with `base_address = 0`, 64-bit `ptr = (bvh_va >> 3) + ptr32` addresses memory directly. | Hardware oracle |
+| Q-4 | The missed-child marker and where box "hit status" lives | 5.3 | **`PublicSpec`** (`Common.hlsli`, `IntersectCommon.hlsl`): missed box child returns `miss_pointer = 0xFFFF_FFFF` (`INVALID_NODE`). Distinct from provisional `invalid` (OD-3). | Settled for `miss_pointer`; OD-3 revisits `invalid` |
+| Q-5 | The tie rule and the unsorted order | 5.3 | **`Model`** (stable ascending child index `0..3` on ties; slot index order `0..3` when sort disabled). Unpinned by ISA guides (`ShaderDefs.hlsli` marks disabled order undefined; `IntersectCommon.hlsl` uses `<` software sort). | Hardware oracle |
+| Q-6 | The box test's exact form: clipping to `[0, extent]`, the growth's target and direction, the model's allowance `A`, NaN handling | 5.3, 5.6 | **`Model`** (checked slab test clipped to `[+0, extent]`, key-space growth `g + A` with `A = 4`; `gpurt` software fallback uses `1 + g * 2^-24` and `BOX_EXPANSION_DEFAULT_AMOUNT = 6`, not a normative silicon formula). | Hardware oracle |
+| Q-7 | The triangle formula, the meaning of the numerators, culling, miss values, edge and degenerate handling | 5.4 | **`PublicSpec` + `Model`**: `PublicSpec` pins `v0..v3`, tags `0`/`1` vertex triples, mode-1 `I_SRC`/`J_SRC` barycentric swizzle, and front-face `t_denom >= 0` (`Common.hlsl`, `IntersectCommon.hlsl`, `TraceRay1_1.hlsl`); watertight arithmetic, no-culling default, miss words, edge/degenerate handling, and `Inferred` `v4` layout for tags `2`/`3` remain **`Model`**. | Hardware oracle |
+| Q-8 | Whether A16 changes the arithmetic's precision | 5.5 | **`Model`**: exact f16-to-f32 integer widening, same result as A32; unpinned by ISA guides and `gpurt`. | Hardware oracle |
+| Q-9 | The denormal behaviour of the unit and the `MODE` fields' effect; the range at which a product or a sum overflows or underflows | 5.6 | **`Model`**: denormals flush to `+0`, zero results canonical `+0`, checked range classes of §5.6; unpinned. | Hardware oracle |
+| Q-10 | A zero direction, a direction inconsistent with its reciprocal, infinite origin | 4.1, 5.6 | **`Model`**: no consistency check between `dir` and `inv_dir`; infinite origin misses; unpinned. | Hardware oracle |
+| Q-11 | The result of an out-of-range pointer; a pointer into unmapped memory | 5.7 | **`Model` (provisional, OD-3)**: `[0xFFFF_FFFF; 4]` on `index_of(ptr) > Size`, guarded by `Size` only; triangle return mode 0 `hit_status` hazard remains open. | Hardware oracle / OD-3 revisit |
+| Q-12 | Node types beyond box and triangle | 5.1, 5.7 | **`PublicSpec` + explicit scope decision**: tags `6` (user instance, 128 B) and `7` (user procedural, 64 B) are recorded (`ShaderDefs.hlsli`, `InstanceNode1_0.hlsli`, `ProceduralNode1_0.hlsli`), and **explicitly return `invalid` (`[0xFFFF_FFFF; 4]`) in BV2/BV3** (matching RTIP 1.1 hardware note in `IntersectCommon.hlsl`) so BV2/BV3 remain scoped strictly to `box16`, `box32` and triangle nodes. | Separate future RFC if instance/procedural traversal is ever lowered |
+| Q-13 | What the RDNA3 guide adds or changes, and whether it carries these opcodes at all | 3 | **Resolved (`Guide`)**: RDNA3 ISA guide (Feb 2023, §5.2, §10.9.1–10.9.3) carries both opcodes with identical restrictions and operand counts, documents NSA (§10.9.2), assigns T# bit 119 to `Pointer Flags` on RDNA3 (§10.9.3; remains reserved `0` on GFX10.3/RDNA2), and contains no node byte-layout tables (exhausting OD-1(a)). | Closed |
+| Q-14 | Whether wave64 issue order is observable | 6.3 | **`Model`**: none (no cross-lane effect). | None known |
+| Q-15 | Whether the NSA form is legal for these opcodes | 4.1 | **`Guide`** (RDNA3 §10.9.2 explicitly documents BVH with NSA in 5 groups for `A16=0` and 4 groups for `A16=1`); accepted by the lowering. | Q-16 for console parity |
+| Q-16 | Whether the console part matches the PC guide | 3.1(10) | **Open**: PC guides and `PublicSpec` are read as the GFX10.3 target (RFC 0016 A-2). | An owner-trusted console source or hardware oracle |
+| Q-17 | Whether the lowering needs `SignedZeroInfNanPreserve` (Vulkan lets a module that does not declare it assume no NaN, no infinity and an insignificant zero sign for every float operation, add, subtract and multiply included) | 5.6, 6.5 | **Resolved (D7)**: no mode is declared and none is needed; each operation is a checked primitive whose special and out-of-range cases are decided on integers and whose float operation sees only safe operands. The alternative (`shaderSignedZeroInfNanPreserveFloat32`) is recorded and not chosen (§10). | Revisit only if R2 cost is too high |
+| Q-18 | Visibility of a BVH written earlier in the same dispatch | 6.4 | **`Model`**: plain loads like other memory accesses; a same-dispatch race on hardware too. | None |
+| Q-19 | The `box growing amount` default a program uses | 5.3 | **`PublicSpec` note + `Model`**: `ShaderDefs.hlsli` defines `BOX_EXPANSION_DEFAULT_AMOUNT = 6`; lowering reads T# bits `62:55` dynamically, and the demo's first sweep uses `g = 0` alongside explicit growth cases (`0, 1, 255`). | Each program's own T# |
+| Q-20 | What the 64-bit opcode returns for a box node, whose pointers cannot fit four dwords at 64 bits | 3.1(11), 4.4 | **Resolved (`PublicSpec`)**: `box16` and `box32` store 32-bit child pointers (`NODE_PTR_SIZE = 4` in `NodePointers.hlsli`, `BoxNode1_0.hlsli`), so `image_bvh64_intersect_ray` on a box node returns those four 32-bit child pointers (with `0xFFFF_FFFF` for misses) in its four destination dwords (`IntersectCommon.hlsl`). | Closed |
+| Q-21 | The number a pointer is bounded by (`index_of`, against T# `Size`), and how a box node stores a child slot with no child | 5.1, 5.3, 5.7 | **`Model` (`index_of`) + `PublicSpec`/`Model` (`empty_child`)**: `index_of(ptr) = ptr >> 3` (matching 42-bit T# `Size` = `48 - 6` bits of 64-byte granule indices, checking both granules for 128-byte `box32`); empty child slot stores `0xFFFF_FFFF` (`PublicSpec`, `BuildQBVH.hlsl`) and is treated as a miss without testing its bounds, sorting after hits (`Model`). | Hardware oracle for exact `Size` comparator |
 
-Owner decisions.
+Owner decisions (recorded **2026-12-25**, BV0 / issue #167):
 
-- **OD-1: the authority for the empty cells.** The cells of section 5.1 need
-  a source this repository may rely on. The candidates, none chosen here:
-  (a) a later AMD document, for example the RDNA3 guide's text if it carries
-  node tables, which BV0 reads first and which would be cited like the RDNA2
-  guide; (b) AMD-published open-source ray-tracing runtime code, if the owner
-  decides it is a permitted source, in which case the decision should record
-  that it is read for facts only, that the node tables are written in this
-  RFC in its own words, and that no code is copied (the project's provenance
-  rule: design observations go in an RFC as prose); (c) a measurement on hardware, which no
-  Vulkan path provides on a PC device and which the owner would have to arrange
-  outside the repository; (d) shape-only observations of console programs,
-  which can say how a program uses node values (counts of node-type bits, stack
-  depths) and cannot say what the instruction does. The RFC recommends (a)
-  first and a recorded decision on (b) only if (a) is empty. Third-party
-  drivers, emulators and runtime reimplementations are not candidates: their
-  sources are not read, per the provenance rules.
-- **OD-2: what the claim is.** Whether the lowering ships as
-  **model-conformant** (D10: reproducible against this RFC's model, labelled
-  `model_only`) or waits until an authority fills the cells so it can claim
-  hardware equivalence for the documented ordinary cases. The RFC recommends
-  the first, with the label, because a traversal loop's correctness needs the
-  ordinary box and triangle cases right and the degenerate ones defined.
-- **OD-3: the `invalid` result.** All-ones in every mode, or a per-mode value
-  with `hit_status` 0 (section 5.7). The RFC recommends a per-mode value for
-  triangle return mode 0's dword 3 only if the node's type can be known before
-  the check; since it cannot for a bad pointer, the recommendation is all-ones
-  and a documented hazard, to be revisited when OD-1 supplies the box
-  marker.
-- **OD-4: the demo's home.** `texload --bvh` (recommended, keeping the demo
-  binary list compact) or a new binary.
-- **OD-5: the census question.** Whether the shape-only count BV0 asks for is
-  worth running before BV2 (it orders the work against RFC 0013 and 0014).
+- **OD-1 (Decided 2026-12-25): clean-room authority for `BvhSpec` cells.**
+  Adopted in two ordered steps:
+  - **(a) Public AMD ISA guides first (`Guide`):** AMD *"RDNA 2" Instruction
+    Set Architecture* (30 November 2020, §8.2.10, Tables 48–50, §12.16) and AMD
+    *"RDNA3" Instruction Set Architecture* (February 2023,
+    `https://gpuopen.com/download/rdna3-shader-instruction-set-architecture-feb-2023.pdf`,
+    §5.2 and §10.9.1–10.9.3). Both are verified and confirmed empty for BVH
+    node byte layouts, pointer bit fields, and miss sentinels (Q-13).
+  - **(b) Conditional fallback to AMD-published MIT-licensed GPURT
+    specification (`PublicSpec`):** Because (a) is empty for node layouts,
+    AMD's archived public repository `https://github.com/GPUOpen-Drivers/gpurt`
+    at commit `7b226d48b46b7e92fec3b9ecc5712e5bf2bf3dd9` (`dev` branch,
+    2025-04-29; MIT License, `Copyright (c) 2022 GPUOpen Drivers` /
+    `Copyright (c) 2018-2025` and `2024-2025 Advanced Micro Devices, Inc.`) is
+    approved strictly as a **facts-only** reference for GFX10 (RTIP 1.0/1.1)
+    architectural data layouts, pointer encodings, and sentinels. All facts are
+    transcribed in this RFC's own-words prose and tables with exact file
+    citations and **zero copied code**, and recorded in `THIRD_PARTY.md` and
+    section 3.
+  - **Excluded:** Options (c) hardware measurement and (d) shape-only program
+    observations remain excluded as cell authorities. Third-party drivers,
+    emulators, runtime reimplementations, proprietary SDKs, and title data are
+    strictly forbidden and were not consulted.
+- **OD-2 (Decided 2026-12-25): claim and labeling (`model_only`).** The
+  lowering ships as **model-conformant** (D10), explicitly labelled
+  `model_only=true` in PR bodies, demo output lines, and interpreter records
+  until a hardware oracle verifies silicon behaviour for the `Model` cells
+  (arithmetic, rounding, growth, tie-breaking, NaN/denormal rules, `Size`
+  comparator).
+- **OD-3 (Decided 2026-12-25, provisional): the `invalid` result.** All-ones
+  (`[0xFFFF_FFFF; 4]`) is recorded as **provisional** for out-of-range
+  pointers, runtime wrong descriptor types, and out-of-scope user node types
+  `6`/`7`. It is kept explicitly separate from box-node `miss_pointer`
+  (`0xFFFF_FFFF`, `PublicSpec`), and the triangle return mode 0 hazard (dword 3
+  `hit_status` reading `0xFFFF_FFFF` as true on an out-of-range pointer or bad
+  descriptor) remains documented and open to revisit in BV2/BV3 or against a
+  hardware oracle.
+- **OD-4 (Decided 2026-12-25): demo home.** `texload --bvh`, keeping the demo
+  binary list compact (alongside the already-landed `texload --bvh-stub`).
+- **OD-5 (Decided 2026-12-25): census disposition.** **Closed — no title-suite
+  census is required before BV2.** BV1–BV4 proceed on the clean-room schedule
+  without gating on external shader-suite counts.
 
 ## 14. Risks
 
@@ -1105,15 +1263,18 @@ Owner decisions.
 | R2 | The emitted module is large and slow: a node test is several hundred operations (each checked primitive of 5.6 is some tens of integer operations) and a traversal makes millions of calls. | One helper per module (6.3); the cost is unmeasured and no speed is claimed. BV4 may print the demo's wall time on `--device <N>` as information, never as a gate. A native path is the later RFC. |
 | R3 | A lane-varying T# (a waterfall) is refused, so a program that selects the BVH per lane fails. | `bvh masked descriptor` is by name and the waterfall of RFC 0013 G3 is the precedent for lifting it; the synthetic suite count of section 11 says whether it matters. |
 | R4 | A driver treats `NoContraction` or the integer-key compares differently, or uses its `NotInf`/`NotNaN`/`NSZ` latitude. | The compares are integer; the float ops are only `OpFAdd`, `OpFSub` and `OpFMul`, and they never see a special value or an overflowing pair (5.6), so the latitude has nothing to act on; the demo reads back bit for bit on two drivers (AMD RX 7900 XT/XTX (RDNA3) and lavapipe), and the interpreter check of 8.2 asserts the operand property directly. |
-| R5 | The decoder's operand counts or field bits are wrong for a form (the same shared-convention risk). | BV0 re-checks them against the printed tables; the guide's A16 forms are the only source for the counts, which RFC 0016's agreement tests (section 4.1 there) will also pin when they exist. |
+| R5 | The decoder's operand counts or field bits are wrong for a form (the same shared-convention risk). | BV0 verified `gfx10/fields.rs` counts (11, 8, 12, 9) against RDNA2 Tables 48–50 and RDNA3 §10.9; RFC 0016's agreement tests (section 4.1 there) will also pin field bits independently when they exist. |
 | R6 | A `PhysicalStorageBuffer` load of a bad pointer faults the device (lavapipe does; a GPU may). | The guard is a branch on `Size` (6.4); a pointer inside `Size` that names unmapped memory is the program's fatal violation on hardware too. |
 | R7 | The model's flush and NaN rules differ from the unit's on inputs a real scene produces (a ray along an axis). | Those cases are tested explicitly (8.2) and are the first thing a hardware oracle or authority would check; they are cells. |
-| R8 | The RDNA3 guide changes the layout of the instruction for a part the console does not have. | The console is GFX10.3-class; RDNA3 is read for additions only (BV0), and Q-16 stays open. |
+| R8 | The RDNA3 guide changes the layout of the instruction for a part the console does not have. | BV0 verified RDNA3 §10.9.3 changes only bit 119 (`Pointer Flags`), which stays reserved `0` for GFX10.3/RDNA2; Q-16 stays open for console parity. |
 
 ## 15. Documents this change updates
 
-Docs only: no `.rs` file changes. The README's RFC range (`0002-0017`) and a
-status row for ray node tests; the architecture document's RFC table; one
-sentence in RFC 0016's section 15 where ray tracing is listed as deferred,
-pointing here. CONTRIBUTING.md is not edited here: its demo table
-changes in the slices that make it untrue (BV1 to BV4).
+Docs only: no `.rs` file changes. Initial RFC landing updated the README's RFC
+range (`0002-0017`), the architecture document's RFC table, and RFC 0016's
+section 15 ray-tracing bullet. BV0 (issue #167, 2026-12-25) updates this RFC,
+`THIRD_PARTY.md` (adding the MIT-licensed `GPUOpen-Drivers/gpurt` facts-only
+provenance row), the RFC 0017 row of `docs/architecture.md`, and the ray
+tracing bullet of RFC 0016 section 15 to record that BV0 owner decisions are
+recorded while BV1–BV4 have not yet landed. CONTRIBUTING.md is not edited here:
+its demo table changes in the slices that make it untrue (BV1 to BV4).

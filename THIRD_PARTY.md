@@ -18,6 +18,15 @@ No source code was copied from third-party GPU emulators, translation layers, or
 
 Adapted from the author's `caminus` tooling and licensed under the MIT License by the copyright holder.
 
+## Reference Specifications (Facts Only — No Code Copied)
+
+### AMD GPUOpen Ray Tracing Library (`GPUOpen-Drivers/gpurt`) — MIT
+
+- **Repository:** `https://github.com/GPUOpen-Drivers/gpurt` (archived read-only AMD GPUOpen repository)
+- **Pinned commit:** `7b226d48b46b7e92fec3b9ecc5712e5bf2bf3dd9` (`dev` branch, 2025-04-29)
+- **License:** MIT License (`LICENSE`: `Copyright (c) 2022 GPUOpen Drivers`; per-file headers `Copyright (c) 2018-2025` / `Copyright (c) 2024-2025 Advanced Micro Devices, Inc.`)
+- **Scope & clean-room boundary:** Consulted strictly for GFX10 (RTIP 1.0/1.1) BVH architectural data-layout facts (64-byte granule, 3-bit node type tags, `box16`/`box32`/`triangle` byte layouts, `0xFFFF_FFFF` miss sentinel, and mode-1 `triangle_id` barycentric swizzle fields) recorded as own-words prose and tables (`PublicSpec`) in [`docs/rfc/0017-ray-node-test-lowering.md`](docs/rfc/0017-ray-node-test-lowering.md) under owner decision OD-1. **Zero source code or shader code is copied into this repository.**
+
 ## Direct Crate Dependencies
 
 | Crate | Manifest | Resolved (`Cargo.lock`) | License | Used By / Scope |
