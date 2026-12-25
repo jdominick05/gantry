@@ -4578,3 +4578,742 @@ fn scc_guarded_readfirstlane_and_widening() {
         );
     }
 }
+
+#[test]
+fn per_inst_nonempty_exec_snapshot_readfirstlane() {
+    const RODATA: [u32; 4] = [0xE100_0000, 0xE100_0001, 0xE100_0002, 0xE100_0003];
+
+    // Positive: inside a guarded block (EXEC = {1, 2, 3}, known non-empty, not all-active),
+    // narrow EXEC in-block to {2, 3} (not known non-empty), then widen back in-block via
+    // s_or_saveexec_b32 with the saved non-empty mask BEFORE v_readfirstlane_b32.
+    let mut ok_words = Vec::new();
+    ok_words.push(s_getpc_b64(4)); // pc4 = 4
+    let ok_lit = ok_words.len() + 1;
+    ok_words.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+    ok_words.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+    ok_words.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+    ok_words.push(0x7D86_0081); // v_cmp_le_u32 vcc, 1, v0 -> {1, 2, 3}
+    ok_words.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+    let ok_br = ok_words.len();
+    ok_words.push(0xBF88_0000); // s_cbranch_execz -> exit
+    // Block 1: EXEC = {1, 2, 3} proven non-empty.
+    ok_words.push(sop1(0x03, 17, 126)); // s17 = exec_lo ({1, 2, 3}, aliases non-empty EXEC)
+    ok_words.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 -> {2, 3}
+    ok_words.push(sop1(0x3C, 18, 106)); // s_and_saveexec_b32 s18, vcc_lo -> EXEC = {2, 3}
+    ok_words.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4 (exec = {2, 3}, NOT proven non-empty)
+    ok_words.push(sop1(0x3D, 19, 17)); // s_or_saveexec_b32 s19, s17 -> EXEC = {1, 2, 3} (widened!)
+    ok_words.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4 under widened EXEC
+    ok_words.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v_add_co_u32 v2, vcc, s6, v5
+    ok_words.push(vop1(0x01, 8, 0x80)); // v8 = 0
+    ok_words.push(vop2(0x28, 3, 7, 8)); // v_add_co_ci_u32 v3, vcc, s7, v8
+    ok_words.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2 (picks lane 1!)
+    ok_words.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+    ok_words.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[1]
+    let ok_exit = ok_words.len();
+    ok_words[ok_br] = 0xBF88_0000 | (((ok_exit - ok_br - 1) as u32) & 0xFFFF);
+    ok_words.push(sop1(0x03, 126, 16)); // restore exec
+    ok_words.push(vop1(0x01, 4, 10));
+    ok_words.push(vop2(0x1A, 9, 0x82, 0));
+    ok_words.extend(global_store(9, 4, 0));
+    ok_words.push(S_ENDPGM);
+    let ok_rodata = ok_words.len() * 4;
+    ok_words[ok_lit] = (ok_rodata - 4) as u32;
+    ok_words.extend(RODATA);
+
+    let ok_mem = run_compute_wave(
+        "pc_rel_per_inst_nonempty_widen_ok",
+        &ok_words,
+        &[OUT as u32, (OUT >> 32) as u32],
+        4,
+    );
+    for lane in 0..4u64 {
+        assert_eq!(ok_mem[&(OUT + 4 * lane)], RODATA[1], "lane {lane}");
+    }
+
+    // Verify per-instruction snapshot directly: pre-widening site is false, post-widening site is true.
+    {
+        let prog = build_with_code(&ok_words).expect("build");
+        let const_u32 = crate::spirv::exec::collect_const_u32(&prog, true);
+        let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            Some([4, 1, 1]),
+            crate::spirv::Stage::Compute,
+        );
+        let b1 = &prog.blocks[1];
+        let pre_ii = b1
+            .insts
+            .iter()
+            .position(|i| i.name() == "v_lshlrev_b32")
+            .expect("pre-widening v_lshlrev_b32");
+        let pre_exec = b1.insts[pre_ii]
+            .read(Reg::S(crate::ir::EXEC))
+            .expect("pre exec");
+        let rfl_ii = b1
+            .insts
+            .iter()
+            .position(|i| i.name() == "v_readfirstlane_b32")
+            .expect("post-widening v_readfirstlane_b32");
+        let rfl_exec = b1.insts[rfl_ii]
+            .read(Reg::S(crate::ir::EXEC))
+            .expect("rfl exec");
+        let all_active = std::collections::HashSet::new();
+        let hi_all_active = std::collections::HashSet::new();
+        assert!(
+            !crate::spirv::pc_rel::inst_has_nonempty_exec_for_test(
+                &prog,
+                false,
+                true,
+                &all_active,
+                &hi_all_active,
+                &unlaunched,
+                1,
+                pre_ii,
+                pre_exec,
+                None,
+            ),
+            "pre-widening instruction must not be credited as non-empty"
+        );
+        assert!(
+            crate::spirv::pc_rel::inst_has_nonempty_exec_for_test(
+                &prog,
+                false,
+                true,
+                &all_active,
+                &hi_all_active,
+                &unlaunched,
+                1,
+                rfl_ii,
+                rfl_exec,
+                None,
+            ),
+            "post-widening v_readfirstlane_b32 must see non-empty EXEC snapshot"
+        );
+    }
+
+    // Negative: unguarded v_readfirstlane_b32 BEFORE a same-block widening MUST refuse!
+    let mut bad_before_widen = Vec::new();
+    bad_before_widen.push(s_getpc_b64(4));
+    let bw_lit = bad_before_widen.len() + 1;
+    bad_before_widen.extend([sop2(0x00, 6, 4, 255), 0]);
+    bad_before_widen.push(sop2(0x04, 7, 5, 0x80));
+    bad_before_widen.push(sop1(0x03, 10, 0x80));
+    bad_before_widen.push(0x7D86_0081); // {1, 2, 3}
+    bad_before_widen.push(sop1(0x3C, 16, 106));
+    let bw_br = bad_before_widen.len();
+    bad_before_widen.push(0xBF88_0000);
+    bad_before_widen.push(sop1(0x03, 17, 126)); // saved non-empty EXEC
+    bad_before_widen.push(0x7D86_0082); // {2, 3}
+    bad_before_widen.push(sop1(0x3C, 18, 106)); // narrow without guard!
+    bad_before_widen.push(vop2(0x1A, 5, 0x82, 0));
+    bad_before_widen.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+    bad_before_widen.push(vop1(0x01, 8, 0x80));
+    bad_before_widen.push(vop2(0x28, 3, 7, 8));
+    bad_before_widen.push(vop1(0x02, 12, 256 + 2)); // BEFORE widening -> MUST refuse!
+    bad_before_widen.push(vop1(0x02, 13, 256 + 3));
+    bad_before_widen.push(sop1(0x3D, 19, 17)); // widening occurs AFTER the read!
+    bad_before_widen.extend(s_load(0, 10, 12, NULL, 0));
+    let bw_exit = bad_before_widen.len();
+    bad_before_widen[bw_br] = 0xBF88_0000 | (((bw_exit - bw_br - 1) as u32) & 0xFFFF);
+    bad_before_widen.push(sop1(0x03, 126, 16));
+    bad_before_widen.push(vop1(0x01, 4, 10));
+    bad_before_widen.push(vop2(0x1A, 9, 0x82, 0));
+    bad_before_widen.extend(global_store(9, 4, 0));
+    bad_before_widen.push(S_ENDPGM);
+    let bw_rodata = bad_before_widen.len() * 4;
+    bad_before_widen[bw_lit] = (bw_rodata - 4) as u32;
+    bad_before_widen.extend(RODATA);
+    assert_refusal_cfg(&bad_before_widen, 2, false, "pc pointer read as data");
+}
+
+#[test]
+fn cndmask_all_active_compat_exec_and_refusals() {
+    const RODATA: [u32; 4] = [0xE200_0000, 0xE200_0001, 0xE200_0002, 0xE200_0003];
+
+    // Positive A (wave32 & wave64): both PC pairs written under the same narrowed EXEC E1,
+    // EXEC restored to all-active, v_cndmask_b32 selects between them under all-active EXEC,
+    // recording E1 (not all-active) as destination EXEC, then consumed under E1.
+    for wave64 in [false, true] {
+        let save_op = if wave64 { 0x24 } else { 0x3C };
+        let mov_op = if wave64 { 0x04 } else { 0x03 };
+        let mut w = Vec::new();
+        w.extend([0x7E0C_02FF, 0xCAFE_1111]); // 0..1: v6 = sentinel
+        w.push(s_getpc_b64(4)); // 2: pc4 = 12
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(vop2(0x1B, 1, 0x81, 0)); // v1 = tid & 1
+        w.push(0x7D84_0281); // vcc = {1, 3}
+        w.push(sop1(save_op, 16, 106)); // E1 = {1, 3}, saved all-active in s16/s[16:17]
+        w.push(sop1(mov_op, 18, 126)); // s18/s[18:19] = E1
+        w.push(vop1(0x01, 2, 6)); // v2 = &RODATA[0] (vgpr_exec = E1)
+        w.push(vop1(0x01, 3, 7)); // v3 = hi (vgpr_exec = E1)
+        w.push(vop2(0x25, 4, 0x88, 2)); // v4 = &RODATA[2] (vgpr_exec = E1)
+        w.push(vop1(0x01, 5, 256 + 3)); // v5 = hi (vgpr_exec = E1)
+        w.push(sop1(mov_op, 126, 16)); // restore ALL-ACTIVE EXEC!
+        w.push(vop2(0x1B, 8, 0x82, 0)); // v8 = tid & 2
+        w.push(0x7D84_1082); // vcc = {2, 3} (lane 3 -> true, lane 1 -> false)
+        w.push(vop2(0x01, 10, 256 + 2, 4)); // v_cndmask_b32 v10, v2, v4, vcc (under all-active!)
+        w.push(vop2(0x01, 11, 256 + 3, 5)); // v_cndmask_b32 v11, v3, v5, vcc (under all-active!)
+        w.push(sop1(mov_op, 126, 18)); // re-enter E1!
+        w.extend(global_load(0x0C, 6, 10, NULL, 0)); // global_load_dword v6, v[10:11], off
+        w.push(sop1(mov_op, 126, 16)); // restore all-active
+        w.push(vop2(0x1A, 9, 0x82, 0)); // v9 = tid * 4
+        w.extend(global_store(9, 6, 0));
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit] = (rodata_off - 12) as u32;
+        w.extend(RODATA);
+
+        let name = if wave64 {
+            "pc_rel_cndmask_all_active_w64"
+        } else {
+            "pc_rel_cndmask_all_active_w32"
+        };
+        let (_, mem) = run_compute_wave_cfg(name, &w, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_eq!(mem[&OUT], 0xCAFE_1111, "{name} lane 0");
+        assert_eq!(mem[&(OUT + 4)], RODATA[0], "{name} lane 1");
+        assert_eq!(mem[&(OUT + 8)], 0xCAFE_1111, "{name} lane 2");
+        assert_eq!(mem[&(OUT + 12)], RODATA[2], "{name} lane 3");
+    }
+
+    // Positive B: one all-active PC operand + one narrowed-EXEC PC operand selected under
+    // all-active EXEC, consumed under the narrowed EXEC.
+    {
+        let mut w = Vec::new();
+        w.extend([0x7E0C_02FF, 0xCAFE_2222]); // 0..1: v6 = sentinel
+        w.push(s_getpc_b64(4)); // 2: pc4 = 12
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(vop1(0x01, 2, 6)); // v2 = &RODATA[0] (ALL-ACTIVE)
+        w.push(vop1(0x01, 3, 7)); // v3 = hi (ALL-ACTIVE)
+        w.push(vop2(0x1B, 1, 0x81, 0));
+        w.push(0x7D84_0281); // vcc = {1, 3}
+        w.push(sop1(0x3C, 16, 106)); // E1 = {1, 3}
+        w.push(sop1(0x03, 18, 126)); // s18 = E1
+        w.push(vop2(0x25, 4, 0x8C, 2)); // v4 = &RODATA[3] (vgpr_exec = E1)
+        w.push(vop1(0x01, 5, 256 + 3)); // v5 = hi (vgpr_exec = E1)
+        w.push(sop1(0x03, 126, 16)); // restore ALL-ACTIVE
+        w.push(vop2(0x1B, 8, 0x82, 0));
+        w.push(0x7D84_1082); // vcc = {2, 3}
+        w.push(vop2(0x01, 10, 256 + 2, 4)); // v10 = mix(all-active, E1) -> records E1!
+        w.push(vop2(0x01, 11, 256 + 3, 5)); // v11 = mix(all-active, E1) -> records E1!
+        w.push(sop1(0x03, 126, 18)); // re-enter E1
+        w.extend(global_load(0x0C, 6, 10, NULL, 0));
+        w.push(sop1(0x03, 126, 16));
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 6, 0));
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit] = (rodata_off - 12) as u32;
+        w.extend(RODATA);
+
+        let mem = run_compute_wave(
+            "pc_rel_cndmask_mixed_all_active_and_narrowed",
+            &w,
+            &[OUT as u32, (OUT >> 32) as u32],
+            4,
+        );
+        assert_eq!(mem[&OUT], 0xCAFE_2222);
+        assert_eq!(mem[&(OUT + 4)], RODATA[0]);
+        assert_eq!(mem[&(OUT + 8)], 0xCAFE_2222);
+        assert_eq!(mem[&(OUT + 12)], RODATA[3]);
+    }
+
+    // Negative A: consuming all-active v_cndmask_b32 output (whose sources were narrowed E1)
+    // under ALL-ACTIVE EXEC MUST refuse ("rodata base not constant") — proves destination
+    // recorded E1, not all-active!
+    {
+        let mut w = Vec::new();
+        w.push(vop1(0x01, 2, 0x80)); // init v2..v5 so old_dst is defined
+        w.push(vop1(0x01, 3, 0x80));
+        w.push(vop1(0x01, 4, 0x80));
+        w.push(vop1(0x01, 5, 0x80));
+        w.push(s_getpc_b64(4)); // pc4 = 20
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(vop2(0x1B, 1, 0x81, 0));
+        w.push(0x7D84_0281); // {1, 3}
+        w.push(sop1(0x3C, 16, 106)); // E1
+        w.push(vop1(0x01, 2, 6));
+        w.push(vop1(0x01, 3, 7));
+        w.push(vop2(0x25, 4, 0x88, 2));
+        w.push(vop1(0x01, 5, 256 + 3));
+        w.push(sop1(0x03, 126, 16)); // restore ALL-ACTIVE
+        w.push(vop2(0x1B, 8, 0x82, 0));
+        w.push(0x7D84_1082);
+        w.push(vop2(0x01, 10, 256 + 2, 4));
+        w.push(vop2(0x01, 11, 256 + 3, 5));
+        // Still under ALL-ACTIVE EXEC (does NOT re-enter E1!) -> MUST refuse!
+        w.extend(global_load(0x0C, 6, 10, NULL, 0));
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 6, 0));
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit] = (rodata_off - 20) as u32;
+        w.extend(RODATA);
+        assert_refusal_cfg(&w, 2, false, "rodata base not constant");
+    }
+
+    // Negative B: incompatible narrowed EXECs (E1 = {1, 3} vs E2 = {0, 2}) selected under
+    // all-active EXEC MUST refuse ("pc pointer read as data")!
+    {
+        let mut w = Vec::new();
+        w.push(vop1(0x01, 2, 0x80));
+        w.push(vop1(0x01, 3, 0x80));
+        w.push(vop1(0x01, 4, 0x80));
+        w.push(vop1(0x01, 5, 0x80));
+        w.push(s_getpc_b64(4)); // pc4 = 20
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(vop2(0x1B, 1, 0x81, 0));
+        w.push(0x7D84_0281); // {1, 3}
+        w.push(sop1(0x3C, 16, 106)); // E1 = {1, 3}
+        w.push(vop1(0x01, 2, 6));
+        w.push(vop1(0x01, 3, 7));
+        w.push(sop2(0x12, 126, 126, 16)); // s_xor_b32 exec_lo, exec_lo, s16 -> E2 = {0, 2}!
+        w.push(vop1(0x01, 4, 6));
+        w.push(vop1(0x01, 5, 7));
+        w.push(sop1(0x03, 126, 16)); // restore ALL-ACTIVE
+        w.push(vop2(0x01, 10, 256 + 2, 4)); // incompatible E1 vs E2 -> MUST refuse!
+        w.push(vop2(0x01, 11, 256 + 3, 5));
+        w.extend(global_load(0x0C, 6, 10, NULL, 0));
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit] = (rodata_off - 20) as u32;
+        w.extend(RODATA);
+        assert_refusal_cfg(&w, 2, false, "pc pointer read as data");
+    }
+
+    // Negative C: PC + non-PC mixing in v_cndmask_b32 under all-active EXEC MUST refuse!
+    {
+        let mut w = Vec::new();
+        w.push(vop1(0x01, 2, 0x80));
+        w.push(vop1(0x01, 3, 0x80));
+        w.push(s_getpc_b64(4)); // pc4 = 12
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(vop1(0x01, 4, 0x85)); // non-PC!
+        w.push(vop2(0x1B, 1, 0x81, 0));
+        w.push(0x7D84_0281);
+        w.push(sop1(0x3C, 16, 106)); // E1
+        w.push(vop1(0x01, 2, 6));
+        w.push(vop1(0x01, 3, 7));
+        w.push(sop1(0x03, 126, 16)); // restore ALL-ACTIVE
+        w.push(vop2(0x01, 10, 256 + 2, 4)); // PC + non-PC -> MUST refuse!
+        w.push(vop1(0x01, 11, 7));
+        w.extend(global_load(0x0C, 6, 10, NULL, 0));
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit] = (rodata_off - 12) as u32;
+        w.extend(RODATA);
+        assert_refusal_cfg(&w, 2, false, "pc pointer read as data");
+    }
+
+    // Negative D: v_cndmask_b32 selecting between two PC pointers from DIFFERENT .rodata islands
+    // MUST refuse ("pc pointer read as data")!
+    {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // 0: pc4 = 4
+        let br_over_isl1 = w.len();
+        w.push(0); // 1: s_branch -> after island 1
+        let isl1_off = w.len() * 4;
+        w.extend([0xAAAA_0000, 0xAAAA_0001]); // Island 1
+        let resume = w.len();
+        w[br_over_isl1] = s_branch((resume - br_over_isl1 - 1) as i16);
+        let lit1 = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 -> Island 1
+        w.push(sop2(0x04, 7, 5, 0x80));
+        let lit2 = w.len() + 1;
+        w.extend([sop2(0x00, 8, 4, 255), 0]); // s8 -> Island 2
+        w.push(sop2(0x04, 9, 5, 0x80));
+        w.push(vop1(0x01, 2, 6));
+        w.push(vop1(0x01, 3, 7));
+        w.push(vop1(0x01, 4, 8));
+        w.push(vop1(0x01, 5, 9));
+        w.push(vop1(0x01, 0, 0x81)); // v0 = 1 (defined when uses_exec == false)
+        w.push(0x7D84_0081); // vcc
+        w.push(vop2(0x01, 10, 256 + 2, 4)); // Island 1 vs Island 2 -> MUST refuse!
+        w.push(vop2(0x01, 11, 256 + 3, 5));
+        w.extend(global_load(0x0C, 12, 10, NULL, 0));
+        w.push(S_ENDPGM);
+        let isl2_off = w.len() * 4;
+        w[lit1] = (isl1_off - 4) as u32;
+        w[lit2] = (isl2_off - 4) as u32;
+        w.extend([0xBBBB_0000, 0xBBBB_0001]); // Island 2
+        assert_refusal_cfg(&w, 2, false, "pc pointer read as data");
+    }
+}
+
+#[test]
+fn dead_old_dst_mubuf_based_global_and_loop_body_reuse() {
+    const RODATA: [u32; 4] = [0xE300_0000, 0xE300_0001, 0xE300_0002, 0xE300_0003];
+
+    // Positive A (wave32 & wave64): planned PC-relative MUBUF (buffer_load_dword) and
+    // based global_load_dword (saddr != NULL) overwriting dead PC VGPRs under narrowed EXEC.
+    for wave64 in [false, true] {
+        let save_op = if wave64 { 0x24 } else { 0x3C };
+        let mov_op = if wave64 { 0x04 } else { 0x03 };
+        let mut w = Vec::new();
+        w.extend([0x7E04_02FF, 0xCAFE_1111]); // 0..1: v2 = sentinel
+        w.extend([0x7E06_02FF, 0xCAFE_2222]); // 2..3: v3 = sentinel
+        w.extend([0x7E10_02FF, 0xCAFE_3333]); // 4..5: v8 = sentinel
+        w.push(s_getpc_b64(4)); // 6: pc4 = 28
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        // Build V# in s[8:11] pointing to RODATA (16 bytes, format/flags in s11)
+        w.push(sop1(0x03, 8, 6)); // s8 = lo
+        w.push(sop1(0x03, 9, 7)); // s9 = hi
+        w.push(sop1(0x03, 10, 0x90)); // s10 = 16 bytes
+        w.extend([sop1(0x03, 11, 255), 0x0002_0000]); // s11 = V# word3
+        w.push(vop1(0x01, 4, 0x84)); // v4 = byte offset 4 (RODATA[1])
+        w.push(vop1(0x01, 5, 0x88)); // v5 = byte offset 8 (RODATA[2])
+        w.push(vop2(0x1B, 1, 0x81, 0));
+        w.push(0x7D84_0281); // vcc = {1, 3}
+        w.push(sop1(save_op, 16, 106)); // W = {1, 3}
+        w.push(vop1(0x01, 2, 6)); // v2 = PC lo (under W, old = 0xCAFE_1111)
+        w.push(vop1(0x01, 3, 7)); // v3 = PC hi (under W, old = 0xCAFE_2222)
+        w.extend(global_load(0x0C, 8, 2, NULL, 0)); // v8 = RODATA[0] (consumes v[2:3])
+        // Overwrite dead PC v2 via planned PC-relative MUBUF buffer_load_dword:
+        w.extend(buf_load(0x00C, 2, 4, 8, 0, true, false)); // v2 = RODATA[1]
+        // Overwrite dead PC v3 via planned PC-relative saddr!=NULL global_load_dword:
+        w.extend(global_load(0x0C, 3, 5, 6, 0)); // v3 = RODATA[2]
+        w.push(sop1(mov_op, 126, 16)); // restore EXEC
+        w.push(vop2(0x1A, 9, 0x84, 0)); // v9 = tid * 16
+        w.extend(global_store(9, 2, 0));
+        w.extend([0xDC70_8004, (3 << 8) | 9]);
+        w.extend([0xDC70_8008, (8 << 8) | 9]);
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit] = (rodata_off - 28) as u32;
+        w.extend(RODATA);
+
+        let name = if wave64 {
+            "pc_rel_dead_old_dst_mubuf_based_global_w64"
+        } else {
+            "pc_rel_dead_old_dst_mubuf_based_global_w32"
+        };
+        let (module, mem) =
+            run_compute_wave_cfg(name, &w, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&module.words, 28);
+        for lane in 0..4usize {
+            let base = OUT + 16 * lane as u64;
+            let (e2, e3, e8) = if lane == 1 || lane == 3 {
+                (RODATA[1], RODATA[2], RODATA[0])
+            } else {
+                (0xCAFE_1111, 0xCAFE_2222, 0xCAFE_3333)
+            };
+            assert_eq!(mem[&base], e2, "{name} lane {lane} v2");
+            assert_eq!(mem[&(base + 4)], e3, "{name} lane {lane} v3");
+            assert_eq!(mem[&(base + 8)], e8, "{name} lane {lane} v8");
+        }
+    }
+
+    // Positive B: loop-body inst-defined PC origin overwritten under narrowed EXEC by
+    // in-place global_load_dword and buffer_load_dword, where v2/v3 held PC values before
+    // the loop (making loop-header phis mixed_phis) and the overwritten values are dead
+    // outside the write EXEC.
+    {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // 0: pc4 = 4
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(sop1(0x03, 8, 6)); // V# in s[8:11]
+        w.push(sop1(0x03, 9, 7));
+        w.push(sop1(0x03, 10, 0x90)); // 16 bytes
+        w.extend([sop1(0x03, 11, 255), 0x0002_0000]);
+        w.push(sop1(0x03, 12, 0x80)); // s12 = 0 loop counter
+        w.push(vop1(0x01, 4, 0x84)); // v4 = 4 (RODATA[1])
+        w.push(vop1(0x01, 10, 0x80)); // v10 = 0 accumulator
+        // Pre-loop PC use leaving v2/v3 holding PcLo/PcHi entering loop header:
+        w.push(vop1(0x01, 2, 6));
+        w.push(vop1(0x01, 3, 7));
+        w.extend(global_load(0x0C, 9, 2, NULL, 0)); // v9 = RODATA[0]
+        let loop_hdr = w.len();
+        w.push(vop2(0x1B, 1, 0x81, 0));
+        w.push(0x7D84_0281); // vcc = {1, 3}
+        w.push(sop1(0x3C, 16, 106)); // W = {1, 3} (defined in loop body)
+        w.push(vop1(0x01, 2, 6)); // loop-body inst-defined PC lo (old = v2_phi)
+        w.push(vop1(0x01, 3, 7)); // loop-body inst-defined PC hi (old = v3_phi)
+        w.extend(global_load(0x0C, 2, 2, NULL, 0)); // overwrites v2 in-place -> RODATA[0]
+        w.push(vop2(0x25, 10, 256 + 10, 2)); // v10 += v2 (under W)
+        w.extend(buf_load(0x00C, 3, 4, 8, 0, true, false)); // overwrites v3 -> RODATA[1]
+        w.push(vop2(0x25, 10, 256 + 10, 3)); // v10 += v3 (under W)
+        w.push(sop1(0x03, 126, 16)); // restore EXEC
+        w.push(sop2(0x00, 12, 12, 0x81)); // s12 += 1
+        w.push(0xBF0A_820C); // s_cmp_lt_u32 s12, 2
+        let back = w.len();
+        w.push(s_cbranch_scc1(
+            (loop_hdr as isize - back as isize - 1) as i16,
+        ));
+        w.push(vop2(0x1A, 11, 0x83, 0)); // v11 = tid * 8
+        w.extend(global_store(11, 10, 0));
+        w.extend([0xDC70_8004, (9 << 8) | 11]);
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit] = (rodata_off - 4) as u32;
+        w.extend(RODATA);
+
+        let (module, mem) = run_compute_wave_cfg(
+            "pc_rel_dead_old_dst_loop_body_inst_origin",
+            &w,
+            &[OUT as u32, (OUT >> 32) as u32],
+            4,
+            false,
+        );
+        assert_no_pc_const_in_select_old_dst(&module.words, 4);
+        let expected_acc = RODATA[0].wrapping_add(RODATA[1]).wrapping_mul(2);
+        for lane in 0..4usize {
+            let base = OUT + 8 * lane as u64;
+            let exp_v10 = if lane == 1 || lane == 3 {
+                expected_acc
+            } else {
+                0
+            };
+            assert_eq!(mem[&base], exp_v10, "loop lane {lane} v10");
+            assert_eq!(mem[&(base + 4)], RODATA[0], "loop lane {lane} v9");
+        }
+    }
+
+    // Negative A: live explicit-address reuse — v2 holds all-active PC, overwritten in-place
+    // under narrowed EXEC, then read outside write EXEC -> MUST refuse!
+    {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4));
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(vop1(0x01, 2, 6)); // all-active PC lo!
+        w.push(vop1(0x01, 3, 7)); // all-active PC hi!
+        w.push(vop2(0x1B, 1, 0x81, 0));
+        w.push(0x7D84_0281);
+        w.push(sop1(0x3C, 16, 106)); // W = {1, 3}
+        w.extend(global_load(0x0C, 2, 2, NULL, 0)); // overwrites v2 only on {1, 3}
+        w.push(sop1(0x03, 126, 16)); // restore ALL-ACTIVE
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 2, 0)); // reads v2 on {0, 2} where it's still PC!
+        w.push(S_ENDPGM);
+        let rodata_off = w.len() * 4;
+        w[lit] = (rodata_off - 4) as u32;
+        w.extend(RODATA);
+        assert_refusal_cfg(&w, 2, false, "pc pointer read as data");
+    }
+
+    // Negative B: explicit PC offset read in MUBUF / based global_load MUST refuse!
+    {
+        let mut mubuf_bad_addr = Vec::new();
+        mubuf_bad_addr.push(s_getpc_b64(4));
+        let lit = mubuf_bad_addr.len() + 1;
+        mubuf_bad_addr.extend([sop2(0x00, 6, 4, 255), 0]);
+        mubuf_bad_addr.push(sop2(0x04, 7, 5, 0x80));
+        mubuf_bad_addr.push(sop1(0x03, 8, 6));
+        mubuf_bad_addr.push(sop1(0x03, 9, 7));
+        mubuf_bad_addr.push(sop1(0x03, 10, 0x90));
+        mubuf_bad_addr.extend([sop1(0x03, 11, 255), 0x0002_0000]);
+        mubuf_bad_addr.push(vop1(0x01, 2, 6)); // v2 = PC lo
+        mubuf_bad_addr.extend(buf_load(0x00C, 2, 2, 8, 0, true, false)); // v2 as offset!
+        mubuf_bad_addr.push(S_ENDPGM);
+        let rodata_off = mubuf_bad_addr.len() * 4;
+        mubuf_bad_addr[lit] = (rodata_off - 4) as u32;
+        mubuf_bad_addr.extend(RODATA);
+        assert_refusal(&mubuf_bad_addr, 2, "pc pointer arithmetic");
+
+        let mut global_bad_addr = Vec::new();
+        global_bad_addr.push(s_getpc_b64(4));
+        let glit = global_bad_addr.len() + 1;
+        global_bad_addr.extend([sop2(0x00, 6, 4, 255), 0]);
+        global_bad_addr.push(sop2(0x04, 7, 5, 0x80));
+        global_bad_addr.push(vop1(0x01, 2, 6)); // v2 = PC lo
+        global_bad_addr.extend(global_load(0x0C, 2, 2, 6, 0)); // saddr!=NULL, v2 as offset!
+        global_bad_addr.push(S_ENDPGM);
+        let grodata_off = global_bad_addr.len() * 4;
+        global_bad_addr[glit] = (grodata_off - 4) as u32;
+        global_bad_addr.extend(RODATA);
+        assert_refusal(&global_bad_addr, 2, "pc pointer arithmetic");
+    }
+
+    // Negative C: loop-header-phi origin live outside write EXEC (both direct phi origin and
+    // loop-body inst whose old_v traces to loop-header phi) MUST strictly refuse!
+    {
+        let mut phi_origin = Vec::new();
+        phi_origin.push(s_getpc_b64(4));
+        let lit = phi_origin.len() + 1;
+        phi_origin.extend([sop2(0x00, 6, 4, 255), 0]);
+        phi_origin.push(sop2(0x04, 7, 5, 0x80));
+        phi_origin.push(sop1(0x03, 8, 6));
+        phi_origin.push(sop1(0x03, 9, 7));
+        phi_origin.push(sop1(0x03, 10, 0x90));
+        phi_origin.extend([sop1(0x03, 11, 255), 0x0002_0000]);
+        phi_origin.push(sop1(0x03, 12, 0x80));
+        phi_origin.push(vop1(0x01, 4, 0x84));
+        phi_origin.push(vop1(0x01, 2, 6)); // PC lo entering loop header!
+        let hdr = phi_origin.len();
+        phi_origin.push(vop2(0x1B, 1, 0x81, 0));
+        phi_origin.push(0x7D84_0281);
+        phi_origin.push(sop1(0x3C, 16, 106)); // W = {1, 3}
+        // Directly overwrites loop-header phi v2_phi under W:
+        phi_origin.extend(buf_load(0x00C, 2, 4, 8, 0, true, false));
+        phi_origin.push(sop1(0x03, 126, 16));
+        phi_origin.push(sop2(0x00, 12, 12, 0x81));
+        phi_origin.push(0xBF0A_820C);
+        let back = phi_origin.len();
+        phi_origin.push(s_cbranch_scc1((hdr as isize - back as isize - 1) as i16));
+        // Read v2 OUTSIDE W -> inactive lanes still hold PC!
+        phi_origin.push(vop2(0x1A, 9, 0x82, 0));
+        phi_origin.extend(global_store(9, 2, 0));
+        phi_origin.push(S_ENDPGM);
+        let rodata_off = phi_origin.len() * 4;
+        phi_origin[lit] = (rodata_off - 4) as u32;
+        phi_origin.extend(RODATA);
+        assert_refusal_cfg(&phi_origin, 2, false, "pc pointer read as data");
+    }
+    {
+        let mut loop_body_live_outside = Vec::new();
+        loop_body_live_outside.push(s_getpc_b64(4));
+        let lit = loop_body_live_outside.len() + 1;
+        loop_body_live_outside.extend([sop2(0x00, 6, 4, 255), 0]);
+        loop_body_live_outside.push(sop2(0x04, 7, 5, 0x80));
+        loop_body_live_outside.push(sop1(0x03, 12, 0x80));
+        loop_body_live_outside.push(vop1(0x01, 2, 6));
+        loop_body_live_outside.push(vop1(0x01, 3, 7));
+        let hdr = loop_body_live_outside.len();
+        loop_body_live_outside.push(vop2(0x1B, 1, 0x81, 0));
+        loop_body_live_outside.push(0x7D84_0281);
+        loop_body_live_outside.push(sop1(0x3C, 16, 106)); // W = {1, 3}
+        loop_body_live_outside.push(vop1(0x01, 2, 6));
+        loop_body_live_outside.push(vop1(0x01, 3, 7));
+        loop_body_live_outside.extend(global_load(0x0C, 2, 2, NULL, 0));
+        loop_body_live_outside.push(sop1(0x03, 126, 16));
+        loop_body_live_outside.push(sop2(0x00, 12, 12, 0x81));
+        loop_body_live_outside.push(0xBF0A_820C);
+        let back = loop_body_live_outside.len();
+        loop_body_live_outside.push(s_cbranch_scc1((hdr as isize - back as isize - 1) as i16));
+        // Read v2 OUTSIDE W after loop -> MUST refuse!
+        loop_body_live_outside.push(vop2(0x1A, 9, 0x82, 0));
+        loop_body_live_outside.extend(global_store(9, 2, 0));
+        loop_body_live_outside.push(S_ENDPGM);
+        let rodata_off = loop_body_live_outside.len() * 4;
+        loop_body_live_outside[lit] = (rodata_off - 4) as u32;
+        loop_body_live_outside.extend(RODATA);
+        assert_refusal_cfg(&loop_body_live_outside, 2, false, "pc pointer read as data");
+    }
+}
+
+#[test]
+fn zero_pchi_s_mov_b32_exec_bool_and_refusals() {
+    // Positive A: s_mov_b32 exec_lo, s5 (where s5 is PcHi { exact_hi: Some(0), vsharp_flags: false })
+    // in wave32 and wave64 (exec_lo + exec_hi).
+    for wave64 in [false, true] {
+        let mov_op = if wave64 { 0x04 } else { 0x03 };
+        let mut w = Vec::new();
+        w.extend([0x7E02_02FF, 0xCAFE_5555]); // v1 = sentinel
+        w.push(s_getpc_b64(4)); // s5 = PcHi(0)
+        w.push(sop1(mov_op, 16, 126)); // save exec
+        w.push(sop1(0x03, 126, 5)); // s_mov_b32 exec_lo, s5 -> false!
+        if wave64 {
+            w.push(sop1(0x03, 127, 5)); // s_mov_b32 exec_hi, s5 -> false!
+        }
+        w.extend([0x7E02_02FF, 0xDEAD_BEEF]); // must NOT overwrite v1 under EXEC = 0
+        w.push(sop1(mov_op, 126, 16)); // restore exec
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 1, 0));
+        w.push(S_ENDPGM);
+
+        let name = if wave64 {
+            "pc_rel_zero_pchi_mov_exec_w64"
+        } else {
+            "pc_rel_zero_pchi_mov_exec_w32"
+        };
+        let (_, mem) = run_compute_wave_cfg(name, &w, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        for lane in 0..4u64 {
+            assert_eq!(mem[&(OUT + 4 * lane)], 0xCAFE_5555, "{name} lane {lane}");
+        }
+    }
+
+    // Positive B: chaining zero-PcHi through vcc_lo and ordinary SGPR into exec_lo,
+    // verifying false_id materialization without copying a U32 slot or extracting lane bits.
+    for (label, mid_reg) in [
+        ("pc_rel_zero_pchi_via_vcc_to_exec", 106u32),
+        ("pc_rel_zero_pchi_via_sgpr_to_exec", 10u32),
+    ] {
+        let mut w = Vec::new();
+        w.extend([0x7E02_02FF, 0xCAFE_6666]); // v1 = sentinel
+        w.push(s_getpc_b64(4)); // s5 = PcHi { exact_hi: Some(0), vsharp_flags: false }
+        w.push(sop1(0x03, mid_reg, 5)); // s_mov_b32 vcc_lo/s10, s5
+        w.push(sop1(0x03, 16, 126)); // save exec_lo
+        w.push(sop1(0x03, 126, mid_reg)); // s_mov_b32 exec_lo, vcc_lo/s10 -> false_id!
+        w.extend([0x7E02_02FF, 0xDEAD_BEEF]); // skipped under EXEC = 0
+        w.push(sop1(0x03, 126, 16)); // restore exec_lo
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 1, 0));
+        w.push(S_ENDPGM);
+
+        let (module, mem) =
+            run_compute_wave_cfg(label, &w, &[OUT as u32, (OUT >> 32) as u32], 4, false);
+        for lane in 0..4u64 {
+            assert_eq!(mem[&(OUT + 4 * lane)], 0xCAFE_6666, "{label} lane {lane}");
+        }
+        // Confirm s_mov_b32 exec_lo materialized false_id directly (no int_pair_bit shift).
+        let has_shift_right = instructions(&module.words)
+            .into_iter()
+            .any(|(op, _)| op == OP_SHIFT_RIGHT_LOGICAL);
+        assert!(
+            !has_shift_right,
+            "{label}: zero PcHi move to exec_lo must materialize false_id directly"
+        );
+    }
+
+    // Negative A: s_mov_b32 exec_lo, s4 (PcLo!) MUST refuse!
+    let pclo_exec = [
+        s_getpc_b64(4),
+        sop1(0x03, 126, 4), // s_mov_b32 exec_lo, s4 (PcLo!)
+        S_ENDPGM,
+    ];
+    assert_refusal(&pclo_exec, 2, "pc pointer read as data");
+
+    // Negative B: s_mov_b32 exec_lo, s5 where s5 is non-zero PcHi { exact_hi: Some(1) } MUST refuse!
+    let nonzero_pchi_exec = [
+        s_getpc_b64(4),
+        sop2(0x00, 4, 4, 0x80), // s_add_u32 s4, s4, 0 (scc = 0)
+        sop2(0x04, 5, 5, 0x81), // s_addc_u32 s5, s5, 1 -> PcHi { exact_hi: Some(1), vsharp_flags: false }
+        sop1(0x03, 126, 5),     // non-zero PcHi -> MUST refuse!
+        S_ENDPGM,
+    ];
+    assert_refusal(&nonzero_pchi_exec, 2, "pc pointer read as data");
+
+    // Negative C: s_mov_b32 exec_lo, s5 where s5 has vsharp_flags: true MUST refuse!
+    let flagged_pchi_exec = [
+        s_getpc_b64(4),
+        sop2(0x10, 5, 5, 255),
+        0x0002_0000, // s_or_b32 s5, s5, 0x0002_0000 -> PcHi { exact_hi: Some(0), vsharp_flags: true }
+        sop1(0x03, 126, 5), // flagged PcHi -> MUST refuse!
+        S_ENDPGM,
+    ];
+    assert_refusal(&flagged_pchi_exec, 2, "pc pointer read as data");
+
+    // Negative D: flagged PcHi copied via vcc_lo into exec_lo MUST refuse!
+    let flagged_via_vcc = [
+        s_getpc_b64(4),
+        sop2(0x10, 5, 5, 255),
+        0x0002_0000,          // vsharp_flags: true
+        sop1(0x03, 106, 5),   // vcc_lo = flagged PcHi
+        sop1(0x03, 126, 106), // s_mov_b32 exec_lo, vcc_lo -> MUST refuse!
+        S_ENDPGM,
+    ];
+    assert_refusal(&flagged_via_vcc, 2, "pc pointer read as data");
+
+    // Negative E: s_mov_b32 m0, s5 (non-exec/vcc/Bool destination) MUST refuse!
+    let zero_pchi_m0 = [
+        s_getpc_b64(4),
+        sop1(0x03, 124, 5), // s_mov_b32 m0, s5 -> MUST refuse!
+        S_ENDPGM,
+    ];
+    assert_refusal(&zero_pchi_m0, 2, "pc pointer read as data");
+}

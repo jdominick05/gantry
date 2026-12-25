@@ -21,7 +21,7 @@ mod validate;
 use crate::ir::Value;
 use exec::ExecState;
 #[cfg(test)]
-pub(super) use exec::block_has_nonempty_exec_for_test;
+pub(super) use exec::{block_has_nonempty_exec_for_test, inst_has_nonempty_exec_for_test};
 pub(super) use plan::smem_load_dwords;
 use std::collections::{HashMap, HashSet};
 
