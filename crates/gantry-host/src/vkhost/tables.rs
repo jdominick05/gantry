@@ -1,6 +1,7 @@
 //! Lock accessors, invalidation epochs, recording table guards, and the
 //! generational [`BufferTable`] for [`VkHost`].
 
+use std::collections::btree_map::Entry as MapEntry;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
@@ -32,7 +33,8 @@ use crate::resources::Buffer;
 pub(crate) struct BufferTable<T> {
     token: HostToken,
     pub(super) slots: Vec<Slot<T>>,
-    pub(super) by_address: BTreeMap<u64, BufferId>,
+    free_slots: Vec<u32>,
+    pub(super) by_address: BTreeMap<u64, Vec<BufferId>>,
 }
 
 pub(super) struct Slot<T> {
@@ -58,6 +60,7 @@ impl<T> BufferTable<T> {
         Self {
             token,
             slots: Vec::new(),
+            free_slots: Vec::new(),
             by_address: BTreeMap::new(),
         }
     }
@@ -96,41 +99,51 @@ impl<T> BufferTable<T> {
             mapped: None,
             destroy_on_unmap: false,
         };
-        let free = self
-            .slots
-            .iter()
-            .position(|slot| slot.entry.is_none() && slot.generation < u32::MAX);
-        let id = match free {
+        let id = match self.free_slots.pop() {
             Some(index) => {
-                let slot = &mut self.slots[index];
+                let slot = &mut self.slots[index as usize];
+                debug_assert!(slot.entry.is_none() && slot.generation < u32::MAX);
                 slot.generation += 1;
                 slot.entry = Some(entry);
-                BufferId::new(index as u32, slot.generation)
+                BufferId::new(index, slot.generation)
             }
             None => {
+                let index =
+                    u32::try_from(self.slots.len()).expect("buffer table capacity overflow");
                 self.slots.push(Slot {
                     generation: 0,
                     entry: Some(entry),
                 });
-                BufferId::new((self.slots.len() - 1) as u32, 0)
+                BufferId::new(index, 0)
             }
         };
         if gpu_address != 0 {
-            self.by_address.insert(gpu_address, id);
+            self.by_address.entry(gpu_address).or_default().push(id);
         }
         id
     }
 
     /// Resolve a GPU device address back to `(id, offset, desc)` when it lies
     /// inside a live buffer.
+    ///
+    /// Walks bases at or below `address` from nearest to furthest so a smaller
+    /// nested placed buffer never shadows a larger outer buffer past the nested
+    /// buffer's end, and aliased buffers sharing one base coexist.
     pub(crate) fn resolve_address(&self, address: u64) -> Option<(BufferId, u64, BufferDesc)> {
         if address == 0 {
             return None;
         }
-        let (&base, &id) = self.by_address.range(..=address).next_back()?;
-        let entry = self.entry(id).ok()?;
-        let offset = address - base;
-        (offset < entry.desc.size).then_some((id, offset, entry.desc))
+        for (&base, ids) in self.by_address.range(..=address).rev() {
+            let offset = address - base;
+            for &id in ids {
+                if let Ok(entry) = self.entry(id) {
+                    if offset < entry.desc.size {
+                        return Some((id, offset, entry.desc));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn entry(&self, id: BufferId) -> GpuResult<&Entry<T>> {
@@ -217,21 +230,38 @@ impl<T> BufferTable<T> {
 
     fn take(&mut self, id: BufferId) -> Option<T> {
         let slot = self.slots.get_mut(id.index() as usize)?;
-        slot.entry.take().map(|entry| {
-            if entry.gpu_address != 0 {
-                self.by_address.remove(&entry.gpu_address);
+        if slot.generation != id.generation() {
+            return None;
+        }
+        let entry = slot.entry.take()?;
+        if slot.generation < u32::MAX {
+            self.free_slots.push(id.index());
+        }
+        if entry.gpu_address != 0 {
+            if let MapEntry::Occupied(mut occupied) = self.by_address.entry(entry.gpu_address) {
+                occupied.get_mut().retain(|&candidate| candidate != id);
+                if occupied.get().is_empty() {
+                    occupied.remove();
+                }
             }
-            entry.payload
-        })
+        }
+        Some(entry.payload)
     }
 
     /// Every payload still stored, mapped or not, for the host's teardown.
     pub(crate) fn drain(&mut self) -> Vec<T> {
         self.by_address.clear();
-        self.slots
-            .iter_mut()
-            .filter_map(|slot| slot.entry.take().map(|entry| entry.payload))
-            .collect()
+        self.free_slots.clear();
+        let mut drained = Vec::new();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(entry) = slot.entry.take() {
+                drained.push(entry.payload);
+            }
+            if slot.generation < u32::MAX {
+                self.free_slots.push(index as u32);
+            }
+        }
+        drained
     }
 }
 
