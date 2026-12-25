@@ -1187,4 +1187,9 @@ impl HostGpu for RecordingHost {
         self.inner
             .clear_color_texture(list, texture, subresource, color)
     }
+
+    fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        self.outside("signal_fence");
+        self.inner.signal_fence(fence, value)
+    }
 }

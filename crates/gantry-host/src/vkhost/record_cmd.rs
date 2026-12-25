@@ -396,6 +396,47 @@ impl VkHost {
         Ok(self.fences_write().create_fence(owned, initial_value))
     }
 
+    pub(super) fn signal_fence_now(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        // `submission` first (the lock order, matching `destroy_fence_now`),
+        // then `fences_write()` held across the check, `vkSignalSemaphore`,
+        // and `scheduled` update so a concurrent `submit` cannot overwrite
+        // `scheduled` downwards.
+        let device_lost = std::cell::Cell::new(false);
+        let result = {
+            let _submission = self.submission();
+            let mut fences = self.fences_write();
+            let device = &self.context.device;
+            fences.signal_fence(
+                fence,
+                value,
+                |semaphore| {
+                    unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(|e| {
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            device_lost.set(true);
+                        }
+                        vk_error(e)
+                    })
+                },
+                self.max_fence_step,
+                |semaphore, value| {
+                    let info = vk::SemaphoreSignalInfo::default()
+                        .semaphore(semaphore.raw())
+                        .value(value);
+                    unsafe { device.signal_semaphore(&info) }.map_err(|e| {
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            device_lost.set(true);
+                        }
+                        vk_error(e)
+                    })
+                },
+            )
+        };
+        if device_lost.get() {
+            self.report_device_lost("signal_fence");
+        }
+        result
+    }
+
     pub(super) fn destroy_fence_now(&self, fence: FenceId) {
         // `submission` first (the lock order), so the retire decision sees
         // every submission made so far.

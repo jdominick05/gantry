@@ -700,3 +700,103 @@ fn pure_buffer_overwrite_of_t_sharp_racing_slot_release_preserves_v_sharp() {
     drop(host);
     assert_eq!(validation_errors() - before, 0);
 }
+
+#[test]
+fn signal_fence_releases_wait_fence_and_later_submission_cleanly() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    let fence = host.create_fence(0).unwrap();
+    let done = host.create_fence(0).unwrap();
+
+    // Before the CPU signals 5, a submission waiting on 5 is refused.
+    assert_eq!(
+        host.submit(
+            &SubmitDesc::new(&[])
+                .waiting_on(fence, 5)
+                .signalling(done, 1)
+        ),
+        Err(GpuError::InvalidArgument(
+            "submission waits on a value that was never signalled",
+        ))
+    );
+
+    // Spawn a thread blocked in `wait_fence(fence, 5, ...)`.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let other = Arc::clone(&host);
+    let waiter = std::thread::spawn(move || {
+        let _ = entered_tx.send(());
+        other.wait_fence(fence, 5, Some(5_000_000_000))
+    });
+    entered_rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+
+    // CPU `signal_fence` advances the timeline semaphore and wakes `wait_fence`.
+    host.signal_fence(fence, 5).unwrap();
+    assert_eq!(waiter.join().unwrap(), Ok(()));
+    assert_eq!(host.fence_value(fence), Ok(5));
+
+    // A later GPU submission waiting on `fence` at 5 now succeeds and completes.
+    host.submit(
+        &SubmitDesc::new(&[])
+            .waiting_on(fence, 5)
+            .signalling(done, 1),
+    )
+    .unwrap();
+    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
+    assert_eq!(host.fence_value(done), Ok(1));
+
+    // Non-advancing signals (`<= scheduled`) are no-ops with zero validation errors.
+    host.signal_fence(fence, 5).unwrap();
+    host.signal_fence(fence, 3).unwrap();
+    host.signal_fence(fence, 0).unwrap();
+    assert_eq!(host.fence_value(fence), Ok(5));
+
+    // If the device's real `max_fence_step` leaves room inside `u64`, verify
+    // `> max_fence_step` directly on this host.
+    if let Some(too_far) = 5u64
+        .checked_add(host.max_fence_step)
+        .and_then(|v| v.checked_add(1))
+    {
+        assert_eq!(
+            host.signal_fence(fence, too_far),
+            Err(GpuError::InvalidArgument(
+                "fence signal is too far ahead of the fence",
+            ))
+        );
+        assert_eq!(host.fence_value(fence), Ok(5));
+    }
+
+    // Stale/destroyed fence returns `InvalidHandle`.
+    host.destroy_fence(done);
+    host.destroy_fence(fence);
+    assert_eq!(host.signal_fence(fence, 6), Err(GpuError::InvalidHandle));
+    drop(host);
+
+    // Also verify the `> max_fence_step` guard unconditionally on a fresh
+    // `VkHost` with a bounded step limit, even on drivers whose hardware limit
+    // is `u64::MAX`.
+    let device = std::env::var("GANTRY_VKHOST_DEVICE")
+        .ok()
+        .map(|index| index.parse().expect("GANTRY_VKHOST_DEVICE is an index"))
+        .or(Some(0));
+    let context = Context::new(true, device, None).expect("a headless Vulkan device");
+    let mut bounded = VkHost::new(context).expect("a VkHost");
+    bounded.max_fence_step = 10;
+    let bounded_fence = bounded.create_fence(2).unwrap();
+    assert_eq!(
+        bounded.signal_fence(bounded_fence, 13),
+        Err(GpuError::InvalidArgument(
+            "fence signal is too far ahead of the fence",
+        ))
+    );
+    assert_eq!(bounded.fence_value(bounded_fence), Ok(2));
+    bounded.signal_fence(bounded_fence, 12).unwrap();
+    assert_eq!(bounded.fence_value(bounded_fence), Ok(12));
+    bounded.destroy_fence(bounded_fence);
+    drop(bounded);
+
+    assert_eq!(validation_errors() - before, 0);
+}
