@@ -645,13 +645,15 @@ impl VkHost {
         let completed = self.completed(&submission);
         let (image, views) = {
             let mut textures = self.textures_write();
-            let out = textures.destroy(texture, completed);
+            let out = textures.destroy_at(texture, last, completed);
             self.bump_destroy_epoch();
             out
         };
         let slots: Vec<SetSlot> = views.iter().flat_map(VkView::slots).collect();
-        // Defer Vulkan image view destruction until every submission made so
-        // far has completed (`VUID-vkDestroyImageView-imageView-01026`).
+        // Defer Vulkan image view destruction on the same `last` timeline gate
+        // as the image (`VUID-vkDestroyImageView-imageView-01026`,
+        // `VUID-vkDestroyImage-image-01000`); `release_due` destroys due views
+        // before due textures.
         submission
             .views_retired
             .extend(views.into_iter().map(|view| (last, view)));

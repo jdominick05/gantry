@@ -1401,6 +1401,30 @@ fn a_queued_transition_keeps_its_texture_pending_until_the_flush_patches_it() {
     // Teardown releases what stayed pending.
     assert_eq!(table.drain(), (vec!["other"], vec![]));
 }
+
+#[test]
+fn destroy_at_defers_image_until_post_transition_submission_completes() {
+    let desc = texture_2d(4, 4, Format::R8Unorm, TextureUsage::SAMPLED);
+    let mut table = TestTable::new();
+    // Initial transition completed at timeline value 2, while a later
+    // submission using the texture is still in flight at value 5.
+    let used = table.insert(desc, "used", 2);
+    let idle = table.insert(desc, "idle", 2);
+    let pending = table.insert(desc, "pending", u64::MAX);
+
+    // `ready (2) <= completed (3) < last (5)`: image must retire at 5.
+    assert_eq!(table.destroy_at(used, 5, 3), (None, vec![]));
+    assert!(table.due(4).is_empty());
+    assert_eq!(table.due(5), ["used"]);
+
+    // When `last <= completed`, image releases immediately.
+    assert_eq!(table.destroy_at(idle, 3, 3), (Some("idle"), vec![]));
+
+    // A never-flushed pending transition stays pinned at `u64::MAX`.
+    assert_eq!(table.destroy_at(pending, 5, 5), (None, vec![]));
+    assert!(table.due(u64::MAX - 1).is_empty());
+    assert_eq!(table.drain(), (vec!["pending"], vec![]));
+}
 #[test]
 fn an_idle_wait_releases_only_what_its_watermark_covers() {
     // `wait_idle` saw host-timeline value 3 under the submission lock. Once

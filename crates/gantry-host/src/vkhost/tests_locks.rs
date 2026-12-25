@@ -307,6 +307,99 @@ fn destroying_texture_and_view_with_inflight_submission_is_validation_clean() {
 }
 
 #[test]
+fn destroying_texture_after_transition_with_post_transition_inflight_submission_is_validation_clean(
+) {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    let usage = TextureUsage {
+        sampled: true,
+        render_target: true,
+        ..TextureUsage::NONE
+    };
+    let desc = TextureDesc {
+        initial_state: ResourceState::RenderTarget,
+        ..TextureDesc::texture_2d(8, 8, Format::R8G8B8A8Unorm, usage)
+    };
+    let tex = host.create_texture(&desc).unwrap();
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+        .unwrap();
+    if host.texture_set.is_some() {
+        let _ = host.image_slot(view).unwrap();
+    }
+
+    // Complete the initial layout transition first so `entry.ready <= completed`
+    // before the post-transition submission is even submitted.
+    host.wait_idle().unwrap();
+    let ready = host.textures_read().get(tex).unwrap().ready;
+    assert!(
+        ready <= host.poll_timeline_completed(),
+        "initial transition must already be complete before post-transition submit"
+    );
+
+    let list = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(list).unwrap();
+    // Reference `tex` via `view` in a post-transition submission. Destroying
+    // the `VkImage` synchronously while this submission is in flight would
+    // violate `VUID-vkDestroyImage-image-01000`.
+    host.clear_render_target(list, view, [0.1, 0.2, 0.3, 1.0])
+        .unwrap();
+    host.end_command_list(list).unwrap();
+
+    let gate = host.create_fence(0).unwrap();
+    let done = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    host.fences_write().schedule_for_test(gate, 1);
+
+    host.submit(
+        &SubmitDesc::new(&[list])
+            .waiting_on(gate, 1)
+            .signalling(done, 1),
+    )
+    .unwrap();
+
+    // `ready <= completed < last`: destroying the texture must defer BOTH its
+    // `VkImage` and its `VkImageView` until `last` completes.
+    host.destroy_texture(tex);
+    assert_eq!(
+        host.submission().views_retired.len(),
+        1,
+        "destroyed texture view must stay queued while post-transition submission is in flight"
+    );
+    assert!(
+        host.textures_read().has_retired(),
+        "destroyed texture VkImage must stay queued while post-transition submission is in flight"
+    );
+    assert_eq!(validation_errors() - before, 0);
+
+    // Unblock the submission and confirm both view and image drain cleanly.
+    let signal_info = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+    drop(gate_sem);
+    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
+    host.wait_idle().unwrap();
+    assert!(
+        host.submission().views_retired.is_empty(),
+        "retired views must drain once post-transition submission completes"
+    );
+    assert!(
+        !host.textures_read().has_retired(),
+        "retired VkImage must drain once post-transition submission completes"
+    );
+
+    host.destroy_command_list(list);
+    host.destroy_fence(done);
+    host.destroy_fence(gate);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
 fn swapchain_release_images_destroys_auxiliary_views_and_returns_slots_to_baseline() {
     if std::env::var("GANTRY_VKHOST_CONFORMANCE").as_deref() != Ok("1") {
         println!("SKIPPED: GANTRY_VKHOST_CONFORMANCE is not 1; the lock tests did not run");
