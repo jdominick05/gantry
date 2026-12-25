@@ -593,8 +593,22 @@ pub(super) mod root_interp {
                     };
                     regs.insert(a[1], chosen);
                 }
-                170 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u32() == regs[&a[3]].u32())),
-                171 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u32() != regs[&a[3]].u32())),
+                170 => {
+                    let r = match regs[&a[2]] {
+                        Val::Bits(v, 64) => v == regs[&a[3]].u64(),
+                        Val::Bits(v, 32) => (v as u32) == regs[&a[3]].u32(),
+                        _ => panic!(),
+                    };
+                    regs.insert(a[1], Val::Bool(r));
+                }
+                171 => {
+                    let r = match regs[&a[2]] {
+                        Val::Bits(v, 64) => v != regs[&a[3]].u64(),
+                        Val::Bits(v, 32) => (v as u32) != regs[&a[3]].u32(),
+                        _ => panic!(),
+                    };
+                    regs.insert(a[1], Val::Bool(r));
+                }
                 172 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u32() > regs[&a[3]].u32())),
                 174 => {
                     let r = match regs[&a[2]] {

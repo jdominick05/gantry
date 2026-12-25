@@ -413,6 +413,14 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
 /// Shared module-level helper for one bounds-guarded dword read from a
 /// descriptor heap root (RFC 0013 §7.2):
 /// `u32 heap_load_dword(u64 heap, u64 offset, u64 available, bool in_range, u64 step)`.
+///
+/// The `OpConvertUToPtr` and `OpLoad` sit strictly inside a conditional branch
+/// (`allowed = in_range && available >= step + 4 && heap != 0 && target >= heap`)
+/// so a zero heap base or wrapped address never dereferences memory. Inside the
+/// guarded load block, `address = OpSelect(allowed, target, heap)` is kept for
+/// software masked-load speculation safety (Lavapipe): if a partially active
+/// branch is if-converted to a masked load with a bound heap, inactive lanes
+/// still address the backed heap base rather than an unmapped target.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::spirv) fn smem_heap_load_dword_helper(
     writer: &mut Writer,
@@ -423,6 +431,7 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
     bool_type: u32,
     value_pointer: u32,
     zero: u32,
+    zero64: u32,
     four64: u32,
 ) {
     writer.op(
@@ -453,8 +462,24 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
     writer.op(OP_IADD, &[u64_type, displaced, offset, step]);
     let target = writer.id();
     writer.op(OP_IADD, &[u64_type, target, heap, displaced]);
+    let heap_nz = writer.id();
+    writer.op(OP_I_NOT_EQUAL, &[bool_type, heap_nz, heap, zero64]);
+    let no_wrap = writer.id();
+    writer.op(OP_U_GREATER_THAN_EQUAL, &[bool_type, no_wrap, target, heap]);
+    let base_ok = writer.id();
+    writer.op(OP_LOGICAL_AND, &[bool_type, base_ok, heap_nz, no_wrap]);
+    let allowed = writer.id();
+    writer.op(OP_LOGICAL_AND, &[bool_type, allowed, ok, base_ok]);
+
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
     let address = writer.id();
-    writer.op(OP_SELECT, &[u64_type, address, ok, target, heap]);
+    writer.op(OP_SELECT, &[u64_type, address, allowed, target, heap]);
     let pointer = writer.id();
     writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
     let loaded = writer.id();
@@ -462,9 +487,14 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
         OP_LOAD,
         &[u32_type, loaded, pointer, MEMORY_ACCESS_ALIGNED, 4],
     );
-    let result = writer.id();
-    writer.op(OP_SELECT, &[u32_type, result, ok, loaded, zero]);
+    writer.op(OP_BRANCH, &[merge]);
 
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[u32_type, result, loaded, load, zero, out]);
     writer.op(OP_RETURN_VALUE, &[result]);
     writer.op(OP_FUNCTION_END, &[]);
 }

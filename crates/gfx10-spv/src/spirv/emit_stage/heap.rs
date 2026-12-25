@@ -4,9 +4,11 @@
 //! address, word 2 its size in bytes. The program's SMEM base is the heap
 //! pointer SGPR (the value itself is never read); the access is
 //! `base + (immediate + soffset)` with every component's low two bits ignored.
-//! Every dword is checked against the size, and the load is made through a
-//! select, never a branch, so no module dereferences an address outside the
-//! heap, whatever index the program computes.
+//! Every dword is checked against the size, a non-null heap base, and address
+//! wrap; the physical load sits inside a conditional branch whose address also
+//! safe-selects back to the heap base (for software masked-load speculation
+//! safety), so neither a zero base nor an out-of-range index ever dereferences
+//! unmapped memory.
 use super::*;
 
 impl StageEmit<'_> {
@@ -61,8 +63,9 @@ impl StageEmit<'_> {
     /// `s_load_dword{,x2,x4,x8,x16}` whose base pair starts at a heap pointer
     /// (RFC 0013 section 7.2). With `o` the 64-bit sum of the aligned
     /// immediate and the aligned register offset, dword `i` is read when
-    /// `!neg && o < size && size - o >= 4 * i + 4` and is zero otherwise; a
-    /// negative immediate is out of range whatever the register adds back.
+    /// `!neg && o < size && size - o >= 4 * i + 4` with a non-zero base and no
+    /// address wrap, and is zero otherwise; a negative immediate is out of
+    /// range whatever the register adds back.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn smem_heap_load(
         &self,

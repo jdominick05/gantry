@@ -19,13 +19,15 @@
 //! ```
 //!
 //! Every read is run in both forms of RFC 0013 section 6.3 (one SGPR, and two)
-//! against three field sizes: the whole heap, none, and 100 bytes (not a
-//! multiple of four). The readback is compared with a CPU model of the rule
-//! written here independently of the emitter: dword `i` of a read at `offset`
-//! is the heap's word when its four bytes end inside the size, and zero
-//! otherwise (also for every dword of a negative immediate). The cases include
-//! the byte offset `0xFFFF_FFE0` (index `0x07FF_FFFF`), about 4 GiB past the
-//! base, which no module may dereference: the guard is a select, not a branch.
+//! against five heap fields: the whole heap (256 bytes), size 0, 100 bytes
+//! (not a multiple of four), `{base=0, size=0}`, and `{base=0, size=256}`. The
+//! readback is compared with a CPU model of the rule written here independently
+//! of the emitter: dword `i` of a read at `offset` is the heap's word when the
+//! base is non-zero and its four bytes end inside the size, and zero otherwise
+//! (also for every dword of a negative immediate). The cases include the byte
+//! offset `0xFFFF_FFE0` (index `0x07FF_FFFF`), about 4 GiB past the base, and
+//! zero bases, which no module may dereference: `OpConvertUToPtr` and `OpLoad`
+//! sit inside a conditional branch with an inner safe-address select.
 
 use anyhow::{anyhow, Result};
 use ash::vk;
@@ -255,10 +257,17 @@ pub fn run(context: &Context) -> Result<()> {
             false,
         )?;
 
-        for size in [HEAP_BYTES, 0, 100] {
+        let fields = [
+            ("size 256", heap.address, HEAP_BYTES),
+            ("size 0", heap.address, 0),
+            ("size 100", heap.address, 100),
+            ("base 0, size 0", 0u64, 0),
+            ("base 0, size 256", 0u64, HEAP_BYTES),
+        ];
+        for (field_label, base, size) in fields {
             let mut push = vec![0u32; push_words];
-            push[0] = heap.address as u32;
-            push[1] = (heap.address >> 32) as u32;
+            push[0] = base as u32;
+            push[1] = (base >> 32) as u32;
             push[2] = size;
             for (k, value) in constants.iter().enumerate() {
                 push[4 + k] = *value;
@@ -337,18 +346,22 @@ pub fn run(context: &Context) -> Result<()> {
                 .collect();
             let mut at = 0;
             for case in &cases {
-                let expected = model(case, size);
+                let expected = if base == 0 {
+                    vec![0; case.dwords]
+                } else {
+                    model(case, size)
+                };
                 let slice = &got[at..at + case.dwords];
                 if slice != expected.as_slice() {
                     return Err(anyhow!(
-                        "{form:?}, field size {size}, {}: read {slice:x?}, expected {expected:x?}",
+                        "{form:?}, field {field_label}, {}: read {slice:x?}, expected {expected:x?}",
                         case.what
                     ));
                 }
                 at += case.dwords;
                 checked += 1;
             }
-            if size == HEAP_BYTES && form == Form::Ptr32 {
+            if base != 0 && size == HEAP_BYTES && form == Form::Ptr32 {
                 summary = got.clone();
             }
         }
@@ -358,7 +371,7 @@ pub fn run(context: &Context) -> Result<()> {
     // The first loads, as the demo prints them: record 3, the last record and
     // the straddle (eight dwords, then eight zeros).
     println!(
-        "device: {} | smem --heap: {checked} reads (2 forms x 3 sizes x {} cases) match the model; \
+        "device: {} | smem --heap: {checked} reads (2 forms x 5 fields x {} cases) match the model; \
          index 3 x4 {:x?}, index 7 x8 {:x?}, index 7 x16 {:x?}, index 8 {:x?}, index 0x07FF_FFFF {:x?}",
         context.name,
         cases.len(),
