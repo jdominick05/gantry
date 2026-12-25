@@ -216,6 +216,21 @@ pub(in crate::spirv) fn integer_mask_use(program: &Program, is_graphics: bool) -
                     mark_ballot(&mut result);
                 }
             }
+            "v_or3_b32" | "v_and_or_b32" | "v_and_b32" | "v_or_b32" | "v_xor_b32" => {
+                let count = if matches!(name, "v_or3_b32" | "v_and_or_b32") {
+                    3
+                } else {
+                    2
+                };
+                if super::emit_stage::valu_plain_no_mods(inst)
+                    && sources
+                        .iter()
+                        .take(count)
+                        .any(|source| is_mask_dword_any(inst, source))
+                {
+                    mark_ballot(&mut result);
+                }
+            }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" | "s_not_b32" | "s_ff1_i32_b32"
             | "s_bcnt1_i32_b32" | "s_flbit_i32_b32" => {
