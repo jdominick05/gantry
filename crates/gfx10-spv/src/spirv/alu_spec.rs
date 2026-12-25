@@ -756,14 +756,15 @@ pub(super) fn value_types(
 ) -> HashMap<Value, Ty> {
     let mut types: HashMap<Value, Ty> = HashMap::new();
     for (reg, value) in &program.inputs {
-        // EXEC enters true; unbound VCC enters as an undefined boolean per
-        // invocation; externally bound inputs and VGPRs enter as untyped dwords.
+        // EXEC enters true; SCC is always a scalar boolean flag; unbound VCC
+        // enters as an undefined boolean per invocation; externally bound
+        // inputs and VGPRs enter as untyped dwords.
         let unbound_mask = !defined_inputs.contains(value)
             && (*reg == Reg::S(crate::ir::VCC)
                 || (program.wave64 && *reg == Reg::S(crate::ir::VCC + 1)));
         types.insert(
             *value,
-            if is_exec_reg(*reg) || unbound_mask {
+            if is_exec_reg(*reg) || *reg == Reg::Scc || unbound_mask {
                 Ty::Bool
             } else {
                 Ty::U32
@@ -869,7 +870,10 @@ fn promote_mask_phis(
             let Reg::S(code) = phi.reg else {
                 continue;
             };
-            if code >= crate::ir::VCC || ty_of(types, phi.value) != Ty::U32 || phi.args.is_empty() {
+            if (code >= crate::ir::VCC && !is_vcc_reg(phi.reg))
+                || ty_of(types, phi.value) != Ty::U32
+                || phi.args.is_empty()
+            {
                 continue;
             }
             let all_bool_or_u32 = phi
@@ -880,7 +884,7 @@ fn promote_mask_phis(
                 continue;
             }
             if program.wave64 {
-                if code % 2 != 0 || code + 1 >= crate::ir::VCC {
+                if code % 2 != 0 || code > crate::ir::VCC {
                     continue;
                 }
                 let Some(phi_hi) = block.phis.iter().find(|p| p.reg == Reg::S(code + 1)) else {
@@ -912,7 +916,7 @@ fn promote_mask_phis(
                 cand_lo.insert(phi.value);
                 cand_pairs.insert(phi.value, phi_hi.value);
                 pair_lo_of_hi.insert(phi_hi.value, phi.value);
-            } else if !mask_high.contains(&phi.value) {
+            } else if code != crate::ir::VCC + 1 && !mask_high.contains(&phi.value) {
                 cand_lo.insert(phi.value);
             }
         }
@@ -1057,7 +1061,7 @@ fn promote_mask_phis(
                         continue;
                     };
                     if code_hi % 2 != 1
-                        || code_hi >= crate::ir::VCC
+                        || (code_hi >= crate::ir::VCC && code_hi != crate::ir::VCC + 1)
                         || w32_b64_hi.contains_key(&phi_hi.value)
                     {
                         continue;
@@ -1221,7 +1225,7 @@ fn promote_mask_phis(
                                 .find(|p| p.reg == Reg::S(crate::ir::EXEC))
                                 .is_some_and(|p_lo| p_lo.args.get(pos).copied() == Some(v_lo))
                     } else if let Reg::S(c) = phi.reg
-                        && c <= crate::ir::VCC
+                        && (c < crate::ir::VCC || is_vcc_reg(phi.reg))
                     {
                         let base = c & !1;
                         let p_lo = block.phis.iter().find(|p| p.reg == Reg::S(base));
