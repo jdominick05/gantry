@@ -1,0 +1,344 @@
+//! Scalar memory loads (s_load_dwordx*, s_buffer_load_dword*).
+use super::*;
+
+impl StageEmit<'_> {
+    pub(in crate::spirv::emit_stage) fn smem_load(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let name = inst.name();
+        // Loaded dwords in EXEC are a raw wave mask, like an
+        // integer moved there.
+        if inst.writes.iter().any(|&(reg, _)| is_exec_reg(reg)) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "raw mask write",
+            });
+        }
+        let Fields::Smem {
+            base,
+            offset: smem,
+            soffset,
+            ..
+        } = &inst.fields
+        else {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        };
+        let Operand::Scalar { code: base, .. } = base else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "smem base",
+            });
+        };
+        let dwords = match name {
+            "s_load_dword" => 1,
+            "s_load_dwordx2" => 2,
+            "s_load_dwordx4" => 4,
+            "s_load_dwordx8" => 8,
+            _ => 16,
+        };
+        if inst.writes.len() != dwords {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "smem write count",
+            });
+        }
+        // The ISA aligns x2 destinations to 2 SGPRs and x4/x8/x16 to 4 SGPRs.
+        let Some(Reg::S(dest)) = inst.writes.first().map(|(reg, _)| *reg) else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "smem destination",
+            });
+        };
+        if u32::from(dest) % (dwords as u32).min(4) != 0 {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "smem alignment",
+            });
+        }
+        let base_hi = base.checked_add(1).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "address component",
+        })?;
+        if let Some(&PtrClass::Heap(member_index)) = inst
+            .read(Reg::S(*base))
+            .and_then(|value| self.root_ptrs.get(&value))
+        {
+            return self.smem_heap_load(
+                writer,
+                defined,
+                inst,
+                member_index,
+                *base,
+                soffset,
+                *smem,
+                dwords,
+                offset,
+            );
+        }
+        let table_with_pc_zero_hi = matches!(
+            inst.read(Reg::S(*base))
+                .and_then(|v| self.root_ptrs.get(&v)),
+            Some(PtrClass::Table(_))
+        ) && matches!(
+            inst.read(Reg::S(base_hi))
+                .and_then(|v| self.pc_rel.get(v)),
+            Some(crate::spirv::pc_rel::PcVal::PcHi {
+                exact_hi: Some(0),
+                vsharp_flags: false,
+            })
+        );
+        if !table_with_pc_zero_hi && self.pc_rel.is_pc_smem_base(inst, *base) {
+            return self
+                .smem_pc_rel_load(writer, defined, inst, *base, soffset, *smem, dwords, offset);
+        }
+        let mut address =
+            self.smem_address(writer, defined, inst, *base, soffset, *smem, offset)?;
+        let four = *self.u32_constants.get(&4).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "four",
+        })?;
+        let four64 = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
+        for i in 0..dwords {
+            let pointer = writer.id();
+            writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
+            let loaded = writer.id();
+            writer.op(OP_LOAD, &[self.u32_type, loaded, pointer, 2, 4]);
+            let (_, value) = inst.writes[i];
+            let dst = self.slot(value, offset)?;
+            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, loaded]);
+            defined.insert(value);
+            // Every dword is its own load, so each destination is a
+            // distinct SSA value and a later read picks the right one.
+            if i + 1 < dwords {
+                let next = writer.id();
+                writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                address = next;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::spirv::emit_stage) fn smem_buffer_load(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let name = inst.name();
+        // Loaded dwords in EXEC are a raw wave mask, like an
+        // integer moved there.
+        if inst.writes.iter().any(|&(reg, _)| is_exec_reg(reg)) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "raw mask write",
+            });
+        }
+        let Fields::Smem {
+            base,
+            offset: smem,
+            soffset,
+            ..
+        } = &inst.fields
+        else {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        };
+        let Operand::Scalar { code: base, .. } = base else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "smem base",
+            });
+        };
+        // A real soffset is an unsigned byte offset: section 7.2.1 defines
+        // the checked offset as "offset = OFFSET + SOFFSET", so the
+        // per-dword check below uses imm + (soffset & !3) + 4i (a negative
+        // immediate stays out of bounds whatever the soffset), and the
+        // register joins the aligned address.
+        let soffset_slot = self.buffer_soffset_slot(
+            writer,
+            defined,
+            inst,
+            soffset,
+            "smem soffset",
+            "smem soffset is not defined",
+            offset,
+        )?;
+        let dwords = buffer_load_dwords(name);
+        if inst.writes.len() != dwords as usize {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "smem write count",
+            });
+        }
+        // The ISA aligns x2 destinations to 2 SGPRs and x4/x8/x16 to 4 SGPRs.
+        let Some(Reg::S(dest)) = inst.writes.first().map(|(reg, _)| *reg) else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "smem destination",
+            });
+        };
+        if u32::from(dest) % dwords.min(4) != 0 {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "smem alignment",
+            });
+        }
+        let (address, base_address, stride) =
+            self.buffer_address(writer, defined, inst, *base, *smem, offset)?;
+        let soffset64 = match soffset_slot {
+            None => None,
+            Some(slot) => {
+                let mask =
+                    *self
+                        .u32_constants
+                        .get(&0xFFFF_FFFC)
+                        .ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "smem soffset",
+                        })?;
+                let aligned = writer.id();
+                writer.op(OP_BITWISE_AND, &[self.u32_type, aligned, slot, mask]);
+                let wide = writer.id();
+                writer.op(OP_U_CONVERT, &[self.u64_type, wide, aligned]);
+                Some(wide)
+            }
+        };
+        let address = match soffset64 {
+            Some(wide) => {
+                let sum = writer.id();
+                writer.op(OP_IADD, &[self.u64_type, sum, address, wide]);
+                sum
+            }
+            None => address,
+        };
+        // The third descriptor dword is NUM_RECORDS. For stride == 0 it is
+        // the byte bound; for stride > 0 (structured) the byte bound is
+        // u64(num_records) * u64(stride).
+        let size_reg = base.checked_add(2).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer size",
+        })?;
+        let size = self.read_scalar_u32(
+            defined,
+            inst,
+            size_reg,
+            offset,
+            "buffer size",
+            "buffer size is not defined",
+        )?;
+        let num_records64 = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u64_type, num_records64, size]);
+        let stride64 = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u64_type, stride64, stride]);
+        let structured_limit = writer.id();
+        writer.op(
+            OP_IMUL,
+            &[self.u64_type, structured_limit, num_records64, stride64],
+        );
+        let constant_buffer = writer.id();
+        writer.op(
+            OP_I_EQUAL,
+            &[self.bool_type, constant_buffer, stride, self.zero],
+        );
+        let byte_limit = writer.id();
+        writer.op(
+            OP_SELECT,
+            &[
+                self.u64_type,
+                byte_limit,
+                constant_buffer,
+                num_records64,
+                structured_limit,
+            ],
+        );
+        if self.pc_rel.is_pc_smem_base(inst, *base) {
+            return self.smem_pc_rel_buffer_load(
+                writer,
+                defined,
+                inst,
+                *base,
+                *smem,
+                soffset64,
+                address,
+                base_address,
+                byte_limit,
+                dwords,
+                offset,
+            );
+        }
+        let function = self.buffer_load.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer load helper",
+        })?;
+        let address_limit =
+            *self
+                .u64_constants
+                .get(&VSHARP_HALF_LIMIT)
+                .ok_or(ShaderError::Unsupported {
+                    offset,
+                    what: "buffer address limit",
+                })?;
+        // The ISA ignores the immediate's low two bits for the
+        // address but checks each dword's raw byte offset against the
+        // byte limit. A size that is not a multiple of 4 therefore
+        // makes an unaligned offset at or past the size out of bounds
+        // even though its aligned address is below the size. With a real
+        // soffset the checked offset is imm + (soffset & !3) + 4i
+        // (section 7.2.1); a negative immediate keeps its out-of-bounds
+        // sign-extended offset and never gains the soffset.
+        let mut address = address;
+        let four = *self.u32_constants.get(&4).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "four",
+        })?;
+        let four64 = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
+        for i in 0..dwords {
+            let at = s_buffer_dword_offset(*smem, i);
+            let at = *self
+                .u64_constants
+                .get(&at)
+                .ok_or(ShaderError::Unsupported {
+                    offset,
+                    what: "buffer offset",
+                })?;
+            let at = match soffset64 {
+                Some(wide) if *smem >= 0 => {
+                    let sum = writer.id();
+                    writer.op(OP_IADD, &[self.u64_type, sum, at, wide]);
+                    sum
+                }
+                _ => at,
+            };
+            let loaded = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.u32_type,
+                    loaded,
+                    function,
+                    address,
+                    at,
+                    byte_limit,
+                    base_address,
+                    address_limit,
+                ],
+            );
+            let (_, value) = inst.writes[i as usize];
+            let dst = self.slot(value, offset)?;
+            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, loaded]);
+            defined.insert(value);
+            if i + 1 < dwords {
+                let next = writer.id();
+                writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                address = next;
+            }
+        }
+        Ok(())
+    }
+}
