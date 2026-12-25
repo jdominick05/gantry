@@ -1819,6 +1819,7 @@ fn result_type(
             };
             inst.read(source)
                 .and_then(|value| types.get(&value).copied())
+                .filter(|&ty| ty != Ty::Bool)
                 .unwrap_or(Ty::U32)
         }
         "s_mov_b32" => {

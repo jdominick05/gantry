@@ -688,16 +688,31 @@ fn wqm_scc_and_mandatory_refusals() {
         "unlaunched lane side effect"
     );
 
-    // 6. `"raw mask read"` when reading high half `s5` of wave32 `s_wqm_b64 s[4:5], exec`.
-    let mut read_hi = vec![
+    // 6. High half `s5` of wave32 `s_wqm_b64 s[4:5], exec`: plain `v_mov_b32 v0, s5`
+    //    materialises `wave32_upper_bits` (0), while `v_add_nc_u32` refuses as `"raw mask read"`.
+    let mut read_hi_mov = vec![
+        vop1(1, 1, 128),        // v1 = 0
+        sop1(0x0A, 4, EXEC_LO), // s_wqm_b64 s[4:5], exec (s5 is Ty::Bool, upper bits Zero)
+        vop1(1, 0, 5),          // v0 = s5 -> 0
+    ];
+    read_hi_mov.extend(store(1, 0, 0));
+    read_hi_mov.push(S_ENDPGM);
+    let p_hi_mov = build(&read_hi_mov, false);
+    let m_hi_mov = emit_compute(&p_hi_mov, &empty_io(), 2, [32, 1, 1])
+        .expect("wave32 v_mov_b32 s5 materialises wave32_upper_bits");
+    let mut mem = std::collections::BTreeMap::new();
+    eval_spirv_wave(&m_hi_mov.words, &[OUT as u32, 0], 32, &mut mem);
+    assert_eq!(mem[&OUT], 0);
+
+    let mut read_hi_bad = vec![
         vop1(1, 1, 128),        // v1 = 0
         sop1(0x0A, 4, EXEC_LO), // s_wqm_b64 s[4:5], exec (s5 is Ty::Bool)
-        vop1(1, 0, 5),          // v0 = s5 -> raw mask read!
+        0x4A00_0205,            // v_add_nc_u32 v0, s5, v1 -> raw mask read!
     ];
-    read_hi.extend(store(1, 0, 0));
-    read_hi.push(S_ENDPGM);
+    read_hi_bad.extend(store(1, 0, 0));
+    read_hi_bad.push(S_ENDPGM);
     assert_eq!(
-        compute_refusal(&read_hi, false, 2, [32, 1, 1]),
+        compute_refusal(&read_hi_bad, false, 2, [32, 1, 1]),
         "raw mask read"
     );
 

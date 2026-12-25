@@ -945,12 +945,13 @@ fn b32_all_refusals_in_fragment_and_vertex() {
             "s_and_b32"
         );
 
-        // 3. Plain integer consumers of `s4: Ty::Bool` -> `"raw mask read"`.
+        // 3. Plain integer consumers and modified v_mov_b32 of `s4: Ty::Bool` -> `"raw mask read"`.
         for words in [
             vec![
                 CMP_LG_S2,
                 sop2(0x0A, 4, EXEC_LO, 128),
-                vop1(1, 0, 4), // v_mov_b32 v0, s4
+                0xD581_0100, // v_mov_b32_e64 v0, |s4| (src0 abs modifier)
+                4,
                 S_ENDPGM,
             ],
             vec![
