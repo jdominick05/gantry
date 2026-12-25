@@ -15,8 +15,9 @@
 //!   stable `(key, index)` sorting network;
 //! - Triangle nodes (`0..=3`, 64 B) delegated to [`super::tri`].
 
-use super::{BvhHelperIds, ResolvedBvhSpec};
+use super::{BvhHelperIds, BvhVaHookIds, ResolvedBvhSpec};
 use crate::ShaderError;
+use crate::spirv::BvhFloatMode;
 use crate::spirv::emit_stage::StageEmit;
 use crate::spirv::writer::*;
 
@@ -31,6 +32,49 @@ struct F32Class {
 }
 
 impl StageEmit<'_> {
+    /// Emit the opt-in `DontInline` hook function
+    /// `gantry_bvh_translate_va(guest_va: u64, byte_len: u32) -> u64`
+    /// (`BvhAddressMode::GuestVaHook`).
+    ///
+    /// Default clean-room body returns `guest_va` when non-zero and
+    /// `[guest_va, guest_va + byte_len]` stays non-empty and within 48-bit
+    /// canonical range (`<= 2^48`), or `0` on out-of-range/overflow.
+    pub(in crate::spirv::emit_stage) fn emit_bvh_va_hook(
+        &self,
+        writer: &mut Writer,
+        hook: BvhVaHookIds,
+    ) {
+        let ku64 = |v: u64| self.u64_constants[&v];
+        writer.op(
+            OP_FUNCTION,
+            &[
+                self.u64_type,
+                hook.function,
+                FN_CONTROL_DONT_INLINE,
+                hook.function_type,
+            ],
+        );
+        let guest_va = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u64_type, guest_va]);
+        let byte_len = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, byte_len]);
+        let entry = writer.id();
+        writer.op(OP_LABEL, &[entry]);
+
+        let len64 = self.bvh_u64_from_u32(writer, byte_len);
+        let end_va = self.bvh_u64(writer, OP_IADD, guest_va, len64);
+        let va_nz = self.bvh_cmp(writer, OP_I_NOT_EQUAL, guest_va, ku64(0));
+        let len_nz = self.bvh_cmp(writer, OP_I_NOT_EQUAL, len64, ku64(0));
+        let no_wrap = self.bvh_cmp(writer, OP_U_GREATER_THAN_EQUAL, end_va, guest_va);
+        let under_va48 = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, end_va, ku64(1u64 << 48));
+        let ok0 = self.bvh_bool(writer, OP_LOGICAL_AND, va_nz, len_nz);
+        let ok1 = self.bvh_bool(writer, OP_LOGICAL_AND, no_wrap, under_va48);
+        let valid = self.bvh_bool(writer, OP_LOGICAL_AND, ok0, ok1);
+        let res = self.bvh_sel(writer, self.u64_type, valid, guest_va, ku64(0));
+        writer.op(OP_RETURN_VALUE, &[res]);
+        writer.op(OP_FUNCTION_END, &[]);
+    }
+
     pub(in crate::spirv::emit_stage) fn emit_bvh_helper(
         &self,
         writer: &mut Writer,
@@ -221,10 +265,16 @@ impl StageEmit<'_> {
         let g2 = self.bvh_bool(writer, OP_LOGICAL_AND, g1, in_size);
         let valid_node = self.bvh_bool(writer, OP_LOGICAL_AND, g2, in_va48);
 
+        let va_hook_blocks = ids
+            .va_hook
+            .map(|hook| (hook, writer.id(), writer.id(), writer.id()));
+        let valid_entry = va_hook_blocks.map_or(valid_dispatch, |(_, tb, _, _)| tb);
+        let post_dispatch_target = va_hook_blocks.map_or(fn_merge, |(_, _, _, tm)| tm);
+
         writer.op(OP_SELECTION_MERGE, &[fn_merge, 0]);
         writer.op(
             OP_BRANCH_CONDITIONAL,
-            &[valid_node, valid_dispatch, invalid_blk],
+            &[valid_node, valid_entry, invalid_blk],
         );
 
         // --- Invalid branch: zero loads, return provisional OD-3 invalid ---
@@ -242,6 +292,53 @@ impl StageEmit<'_> {
             ],
         );
         writer.op(OP_BRANCH, &[fn_merge]);
+
+        let (eff_node_addr, hook_invalid_res) =
+            if let Some((hook, translate_blk, translate_invalid_blk, translate_merge)) =
+                va_hook_blocks
+            {
+                writer.op(OP_LABEL, &[translate_blk]);
+                let node_bytes_u32 = writer.id();
+                writer.op(OP_U_CONVERT, &[u32_ty, node_bytes_u32, node_bytes]);
+                let translated_addr = writer.id();
+                writer.op(
+                    OP_FUNCTION_CALL,
+                    &[
+                        u64_ty,
+                        translated_addr,
+                        hook.function,
+                        node_addr,
+                        node_bytes_u32,
+                    ],
+                );
+                let translated_ok = self.bvh_cmp(writer, OP_I_NOT_EQUAL, translated_addr, ku64(0));
+                writer.op(OP_SELECTION_MERGE, &[translate_merge, 0]);
+                writer.op(
+                    OP_BRANCH_CONDITIONAL,
+                    &[translated_ok, valid_dispatch, translate_invalid_blk],
+                );
+
+                writer.op(OP_LABEL, &[translate_invalid_blk]);
+                let trans_invalid_res = writer.id();
+                writer.op(
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[
+                        ids.result_struct,
+                        trans_invalid_res,
+                        ku32(spec.invalid[0]),
+                        ku32(spec.invalid[1]),
+                        ku32(spec.invalid[2]),
+                        ku32(spec.invalid[3]),
+                    ],
+                );
+                writer.op(OP_BRANCH, &[translate_merge]);
+                (
+                    translated_addr,
+                    Some((trans_invalid_res, translate_invalid_blk, translate_merge)),
+                )
+            } else {
+                (node_addr, None)
+            };
 
         // --- Valid dispatch: box16/box32 vs triangle (0..=3) ---
         writer.op(OP_LABEL, &[valid_dispatch]);
@@ -302,7 +399,7 @@ impl StageEmit<'_> {
             self.bvh_sel(writer, u32_ty, is_box32, off32, off16)
         };
         let child_off64 = self.bvh_u64_from_u32(writer, child_off);
-        let child_ptr_addr = self.bvh_u64(writer, OP_IADD, node_addr, child_off64);
+        let child_ptr_addr = self.bvh_u64(writer, OP_IADD, eff_node_addr, child_off64);
         let child_ptr = self.bvh_phys_load(writer, child_ptr_addr);
         let non_empty = self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(spec.empty_child));
         writer.op(OP_SELECTION_MERGE, &[child_merge, 0]);
@@ -322,7 +419,7 @@ impl StageEmit<'_> {
         writer.op(OP_LABEL, &[load_b32]);
         let b32_off = self.bvh_select4(writer, idx, spec.box32_bounds_offsets);
         let b32_off64 = self.bvh_u64_from_u32(writer, b32_off);
-        let b32_base = self.bvh_u64(writer, OP_IADD, node_addr, b32_off64);
+        let b32_base = self.bvh_u64(writer, OP_IADD, eff_node_addr, b32_off64);
         let mut b32 = [0u32; 6];
         for k in 0..6 {
             let addr = if k == 0 {
@@ -337,7 +434,7 @@ impl StageEmit<'_> {
         writer.op(OP_LABEL, &[load_b16]);
         let b16_off = self.bvh_select4(writer, idx, spec.box16_bounds_offsets);
         let b16_off64 = self.bvh_u64_from_u32(writer, b16_off);
-        let b16_base = self.bvh_u64(writer, OP_IADD, node_addr, b16_off64);
+        let b16_base = self.bvh_u64(writer, OP_IADD, eff_node_addr, b16_off64);
         let w0 = self.bvh_phys_load(writer, b16_base);
         let a1 = self.bvh_u64(writer, OP_IADD, b16_base, ku64(4));
         let w1 = self.bvh_phys_load(writer, a1);
@@ -380,20 +477,26 @@ impl StageEmit<'_> {
         let (mut tnear, mut tfar) = (key_pos_zero, key_pos_inf);
         for axis in 0..3 {
             let nc = axis * 4;
-            let d0 = self.bvh_checked_sub(writer, bounds[axis], orig[axis], ids.no_contraction[nc]);
-            let t0_val = self.bvh_checked_mul(writer, d0, inv[axis], ids.no_contraction[nc + 1]);
-            let d1 = self.bvh_checked_sub(
+            let d0 = self.bvh_fsub(writer, bounds[axis], orig[axis], ids.no_contraction[nc]);
+            let t0_val = self.bvh_fmul(writer, d0, inv[axis], ids.no_contraction[nc + 1]);
+            let d1 = self.bvh_fsub(
                 writer,
                 bounds[axis + 3],
                 orig[axis],
                 ids.no_contraction[nc + 2],
             );
-            let t1_val = self.bvh_checked_mul(writer, d1, inv[axis], ids.no_contraction[nc + 3]);
+            let t1_val = self.bvh_fmul(writer, d1, inv[axis], ids.no_contraction[nc + 3]);
 
             let t0_nan = self.bvh_is_nan(writer, t0_val);
             let t1_nan = self.bvh_is_nan(writer, t1_val);
             let skip = self.bvh_bool(writer, OP_LOGICAL_OR, t0_nan, t1_nan);
-            let (k0, k1) = (self.bvh_key(writer, t0_val), self.bvh_key(writer, t1_val));
+            let (k0, k1) = if self.bvh_float_mode == BvhFloatMode::NativeFloatPreserve {
+                let c0 = self.bvh_canon(writer, t0_val);
+                let c1 = self.bvh_canon(writer, t1_val);
+                (self.bvh_key(writer, c0), self.bvh_key(writer, c1))
+            } else {
+                (self.bvh_key(writer, t0_val), self.bvh_key(writer, t1_val))
+            };
             let (kmin, kmax) = (self.bvh_umin(writer, k0, k1), self.bvh_umax(writer, k0, k1));
             let near_a = self.bvh_sel(writer, u32_ty, skip, key_pos_zero, kmin);
             let far_a = self.bvh_sel(writer, u32_ty, skip, key_pos_inf, kmax);
@@ -501,7 +604,7 @@ impl StageEmit<'_> {
             spec,
             tri_entry,
             dispatch_merge,
-            node_addr,
+            eff_node_addr,
             tri_idx,
             tri_mode1,
             extent,
@@ -523,7 +626,30 @@ impl StageEmit<'_> {
                 tri_done,
             ],
         );
-        writer.op(OP_BRANCH, &[fn_merge]);
+        writer.op(OP_BRANCH, &[post_dispatch_target]);
+
+        let (valid_out_res, valid_out_blk) =
+            if let Some((trans_invalid_res, translate_invalid_blk, translate_merge)) =
+                hook_invalid_res
+            {
+                writer.op(OP_LABEL, &[translate_merge]);
+                let translated_res = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[
+                        ids.result_struct,
+                        translated_res,
+                        dispatch_res,
+                        dispatch_merge,
+                        trans_invalid_res,
+                        translate_invalid_blk,
+                    ],
+                );
+                writer.op(OP_BRANCH, &[fn_merge]);
+                (translated_res, translate_merge)
+            } else {
+                (dispatch_res, dispatch_merge)
+            };
 
         writer.op(OP_LABEL, &[fn_merge]);
         let final_res = writer.id();
@@ -532,8 +658,8 @@ impl StageEmit<'_> {
             &[
                 ids.result_struct,
                 final_res,
-                dispatch_res,
-                dispatch_merge,
+                valid_out_res,
+                valid_out_blk,
                 invalid_res,
                 invalid_blk,
             ],
@@ -670,6 +796,60 @@ impl StageEmit<'_> {
         writer.op(OP_NOT, &[self.u32_type, neg_k, c]);
         let pos_k = self.bvh_u32(writer, OP_BITWISE_OR, c, ku32(0x8000_0000));
         self.bvh_sel(writer, self.u32_type, is_neg, neg_k, pos_k)
+    }
+
+    /// Dispatch `add(a, b)` according to [`BvhFloatMode`].
+    pub(super) fn bvh_fadd(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
+        match self.bvh_float_mode {
+            BvhFloatMode::CheckedPortable => self.bvh_checked_add(writer, a, b, nc_id),
+            BvhFloatMode::NativeFloatPreserve => {
+                let fa = self.bvh_bitcast(writer, self.f32_type, a);
+                let fb = self.bvh_bitcast(writer, self.f32_type, b);
+                writer.op(OP_FADD, &[self.f32_type, nc_id, fa, fb]);
+                self.bvh_bitcast(writer, self.u32_type, nc_id)
+            }
+        }
+    }
+
+    /// Dispatch `sub(a, b)` according to [`BvhFloatMode`].
+    pub(super) fn bvh_fsub(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
+        match self.bvh_float_mode {
+            BvhFloatMode::CheckedPortable => self.bvh_checked_sub(writer, a, b, nc_id),
+            BvhFloatMode::NativeFloatPreserve => {
+                let fa = self.bvh_bitcast(writer, self.f32_type, a);
+                let fb = self.bvh_bitcast(writer, self.f32_type, b);
+                writer.op(OP_FSUB, &[self.f32_type, nc_id, fa, fb]);
+                self.bvh_bitcast(writer, self.u32_type, nc_id)
+            }
+        }
+    }
+
+    /// Dispatch `mul(a, b)` according to [`BvhFloatMode`].
+    pub(super) fn bvh_fmul(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
+        match self.bvh_float_mode {
+            BvhFloatMode::CheckedPortable => self.bvh_checked_mul(writer, a, b, nc_id),
+            BvhFloatMode::NativeFloatPreserve => {
+                let fa = self.bvh_bitcast(writer, self.f32_type, a);
+                let fb = self.bvh_bitcast(writer, self.f32_type, b);
+                writer.op(OP_FMUL, &[self.f32_type, nc_id, fa, fb]);
+                self.bvh_bitcast(writer, self.u32_type, nc_id)
+            }
+        }
+    }
+
+    /// Canonicalize `-0.0`/subnormal (`+0.0`) and NaN (`0x7FC0_0000`) on final
+    /// `NativeFloatPreserve` triangle outputs so sign/zero tests and miss words
+    /// stay deterministic across FTZ and non-FTZ implementations.
+    pub(super) fn bvh_native_post(&self, writer: &mut Writer, x: u32) -> u32 {
+        let c = self.bvh_canon(writer, x);
+        let is_nan = self.bvh_is_nan(writer, c);
+        self.bvh_sel(
+            writer,
+            self.u32_type,
+            is_nan,
+            self.u32_constants[&0x7FC0_0000],
+            c,
+        )
     }
 
     /// RFC 0017 §5.6 checked `sub(a, b) = add(a, b ^ 0x8000_0000)`.

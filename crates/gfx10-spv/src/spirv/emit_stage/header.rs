@@ -42,6 +42,7 @@ pub(super) struct ReservedHeader {
     pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
     pub(super) legacy_mul_product: Option<u32>,
     pub(super) bvh_no_contraction: Option<[u32; bvh::BVH_NO_CONTRACTION_COUNT]>,
+    pub(super) bvh_va_hook_fn: Option<u32>,
     pub(super) ids: HeaderIds,
 }
 
@@ -368,8 +369,8 @@ pub(super) fn reserve_and_write_header(
                     } else {
                         0
                     };
-                    let is_gather_g = matches!(mimg, MimgOp::Gather4(m) if !m.compare)
-                        && gather_comp == 1;
+                    let is_gather_g =
+                        matches!(mimg, MimgOp::Gather4(m) if !m.compare) && gather_comp == 1;
                     if is_cube {
                         uses_sample[ImageShape::Cube.index()] = true;
                         uses_sample[ImageShape::CubeArray.index()] = true;
@@ -478,10 +479,7 @@ pub(super) fn reserve_and_write_header(
         uint_arr_image: writer.id(),
         sint_arr_image: writer.id(),
     });
-    fn alloc_storage_helper_images(
-        writer: &mut Writer,
-        i: usize,
-    ) -> Option<StorageHelperImageIds> {
+    fn alloc_storage_helper_images(writer: &mut Writer, i: usize) -> Option<StorageHelperImageIds> {
         ImageShape::ALL[i]
             .is_storage_supported()
             .then(|| StorageHelperImageIds {
@@ -635,9 +633,12 @@ pub(super) fn reserve_and_write_header(
         }
     }
 
-    let bvh_no_contraction = setup
-        .bvh_spec
-        .map(|_| std::array::from_fn(|_| writer.id()));
+    let bvh_no_contraction = setup.bvh_spec.map(|_| std::array::from_fn(|_| writer.id()));
+    let bvh_va_hook_fn = (setup.bvh_spec.is_some()
+        && setup.bvh_address_mode == BvhAddressMode::GuestVaHook)
+        .then(|| writer.id());
+    let bvh_native_float_preserve =
+        setup.bvh_spec.is_some() && setup.bvh_float_mode == BvhFloatMode::NativeFloatPreserve;
 
     let ids = write_header(
         writer,
@@ -698,6 +699,8 @@ pub(super) fn reserve_and_write_header(
             legacy_mads: &legacy_mads,
             legacy_mul_product,
             bvh_no_contraction: bvh_no_contraction.as_ref(),
+            bvh_va_hook_fn,
+            bvh_native_float_preserve,
             graphics: &setup.graphics,
             mesh: mesh.as_ref(),
         },
@@ -745,6 +748,7 @@ pub(super) fn reserve_and_write_header(
         legacy_mads,
         legacy_mul_product,
         bvh_no_contraction,
+        bvh_va_hook_fn,
         ids,
     }
 }
@@ -961,6 +965,8 @@ struct HeaderDeclarations<'a> {
     legacy_mads: &'a BTreeMap<(usize, usize), (Option<u32>, u32)>,
     legacy_mul_product: Option<u32>,
     bvh_no_contraction: Option<&'a [u32; bvh::BVH_NO_CONTRACTION_COUNT]>,
+    bvh_va_hook_fn: Option<u32>,
+    bvh_native_float_preserve: bool,
     graphics: &'a GraphicsPlan,
     mesh: Option<&'a MeshEmit>,
 }
@@ -1048,6 +1054,8 @@ fn write_header(
         legacy_mads,
         legacy_mul_product,
         bvh_no_contraction,
+        bvh_va_hook_fn,
+        bvh_native_float_preserve,
         graphics,
         mesh,
     } = declarations;
@@ -1106,8 +1114,8 @@ fn write_header(
     }
     let has_images = images.iter().any(Option::is_some);
     let has_storage = storage.iter().any(Option::is_some);
-    let has_atomic_storage = atomic_vars.iter().any(Option::is_some)
-        || atomic64_vars.iter().any(Option::is_some);
+    let has_atomic_storage =
+        atomic_vars.iter().any(Option::is_some) || atomic64_vars.iter().any(Option::is_some);
     let has_atomic64_storage = atomic64_vars.iter().any(Option::is_some);
     let has_sampled_1d = ImageShape::ALL
         .iter()
@@ -1149,6 +1157,9 @@ fn write_header(
     }
     if has_storage_1d {
         writer.op(OP_CAPABILITY, &[CAPABILITY_IMAGE_1D]);
+    }
+    if bvh_native_float_preserve {
+        writer.op(OP_CAPABILITY, &[CAPABILITY_SIGNED_ZERO_INF_NAN_PRESERVE]);
     }
     let extension = writer.string("SPV_KHR_physical_storage_buffer");
     writer.op(10, &extension);
@@ -1263,6 +1274,17 @@ fn write_header(
         }
         StageConfig::Vertex => {}
         StageConfig::Mesh(_) => mesh.expect("mesh ids").execution_modes(writer, main),
+    }
+    if bvh_native_float_preserve {
+        writer.op(
+            OP_EXECUTION_MODE,
+            &[main, EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE, 32],
+        );
+    }
+    if let Some(va_hook_fn) = bvh_va_hook_fn {
+        let mut name_ops = vec![va_hook_fn];
+        name_ops.extend(writer.string(bvh::BVH_TRANSLATE_VA_NAME));
+        writer.op(OP_NAME, &name_ops);
     }
 
     let push_type = writer.id();

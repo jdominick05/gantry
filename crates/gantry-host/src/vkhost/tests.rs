@@ -461,6 +461,9 @@ fn features_report_limits_and_only_implemented_capabilities() {
     assert!(!features.conservative_rasterization);
     // (#373) `VK_KHR_fragment_shader_barycentric` likewise.
     assert!(!features.fragment_shader_barycentric);
+    // (RFC 0017 D7) `shaderSignedZeroInfNanPreserveFloat32` is read from
+    // `VkPhysicalDeviceVulkan12Properties` in the constructor.
+    assert!(!features.shader_signed_zero_inf_nan_preserve_float32);
 
     // RFC 0008 section 2.3: the push-constant block when it is the smaller.
     let small = vk::PhysicalDeviceLimits {

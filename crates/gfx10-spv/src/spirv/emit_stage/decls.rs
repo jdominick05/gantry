@@ -185,6 +185,7 @@ pub(super) fn emit_declarations(
         legacy_mads,
         legacy_mul_product,
         bvh_no_contraction,
+        bvh_va_hook_fn,
         ids,
     } = header;
     let HeaderIds {
@@ -1563,11 +1564,23 @@ pub(super) fn emit_declarations(
                 bool_type,
             ],
         );
+        let va_hook = bvh_va_hook_fn.map(|function| {
+            let va_hook_ty = writer.id();
+            writer.op(
+                OP_TYPE_FUNCTION,
+                &[va_hook_ty, u64_type, u64_type, u32_type],
+            );
+            bvh::BvhVaHookIds {
+                function,
+                function_type: va_hook_ty,
+            }
+        });
         bvh::BvhHelperIds {
             function: writer.id(),
             function_type,
             result_struct,
             no_contraction,
+            va_hook,
         }
     });
     let input_pointer = (local_invocation.is_some() || workgroup_id.is_some() || mesh.is_some())

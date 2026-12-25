@@ -1,6 +1,7 @@
 //! SPIR-V binary encoding constants and word-stream [`Writer`].
 
 // SPIR-V opcodes used by this slice.
+pub(super) const OP_NAME: u32 = 5;
 pub(super) const OP_CAPABILITY: u32 = 17;
 pub(super) const OP_MEMORY_MODEL: u32 = 14;
 pub(super) const OP_ENTRY_POINT: u32 = 15;
@@ -35,6 +36,9 @@ pub(super) const DECORATION_LOCATION: u32 = 30;
 pub(super) const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 /// SPIR-V ExecutionMode LocalSize.
 pub(super) const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
+/// SPIR-V Capability & ExecutionMode SignedZeroInfNanPreserve (core in SPIR-V 1.4+ / Vulkan 1.2+).
+pub(super) const CAPABILITY_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
+pub(super) const EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
 pub(super) const STORAGE_OUTPUT: u32 = 3;
 
 pub(super) const MAGIC: u32 = 0x0723_0203;

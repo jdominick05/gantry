@@ -143,6 +143,7 @@ impl MockHost {
                 // and enforces the shared rows 1-9, as for texture_compression_bc.
                 typed_buffer_views: true,
                 transfer_clears_and_resolve: false,
+                shader_signed_zero_inf_nan_preserve_float32: false,
                 ..Features::minimal()
             },
             token: HostToken::new(NEXT_HOST_TOKEN.fetch_add(1, Ordering::Relaxed)),

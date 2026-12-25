@@ -26,9 +26,15 @@ use gantry_host_api::HostGpu;
 use gfx10_spv::io::{Input, Io};
 use gfx10_spv::ir::Reg;
 use gfx10_spv::spirv::{
-    emit_compute_root_with, BvhMode, BvhSpec, EmitOptions, RootBlock, RootShape, SgprBinding,
+    emit_compute_root_with, BvhFloatMode, BvhMode, BvhSpec, EmitOptions, RootBlock, RootShape,
+    SgprBinding,
 };
 use std::collections::BTreeMap;
+
+pub(super) struct BvhCli {
+    pub(super) float_mode: BvhFloatMode,
+    pub(super) bench: bool,
+}
 
 pub(super) const DEADLINE_NS: u64 = 10_000_000_000;
 pub(super) const LANES: u32 = 64;
@@ -116,7 +122,7 @@ const BVH64_WIDE_WORDS: [u32; 31] = [
     0xBF81_0000, // s_endpgm
 ];
 
-pub fn run(context: Context) -> Result<()> {
+pub fn run(context: Context, cli: BvhCli) -> Result<()> {
     let device_name = context.name.clone();
     let spec = BvhSpec::rdna2_public_spec();
     let root = RootBlock::layout(
@@ -137,7 +143,7 @@ pub fn run(context: Context) -> Result<()> {
         }
     }
 
-    let compile = |words: &[u32]| -> Result<Vec<u32>> {
+    let compile = |words: &[u32], float_mode: BvhFloatMode| -> Result<Vec<u32>> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let program = gfx10_spv::ir::build(&code, false, 32)?;
         let tid = program
@@ -159,7 +165,9 @@ pub fn run(context: Context) -> Result<()> {
             &bindings,
             [LANES, 1, 1],
             0,
-            EmitOptions::default().with_bvh_mode(BvhMode::Software(spec)),
+            EmitOptions::default()
+                .with_bvh_mode(BvhMode::Software(spec))
+                .with_bvh_float_mode(float_mode),
         )?;
         ensure!(
             module.texture.is_none(),
@@ -172,27 +180,128 @@ pub fn run(context: Context) -> Result<()> {
         Ok(module.words)
     };
 
-    let spv_a32 = compile(&BVH32_A32_WORDS)?;
-    let spv_a16 = compile(&BVH32_A16_WORDS)?;
-    let spv_wide = compile(&BVH64_WIDE_WORDS)?;
-    let walk_words = walk::build_walk_words();
-    let spv_walk = compile(&walk_words)?;
-
     let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
-    run_suite(&*host, spec, &spv_a32, &spv_a16, &spv_wide, &spv_walk)?;
+    let features = host.features();
+    let effective_float_mode = match cli.float_mode {
+        BvhFloatMode::CheckedPortable => BvhFloatMode::CheckedPortable,
+        BvhFloatMode::NativeFloatPreserve => {
+            if features.shader_signed_zero_inf_nan_preserve_float32 {
+                BvhFloatMode::NativeFloatPreserve
+            } else {
+                println!(
+                    "SKIPPED: bvh native float mode: device lacks shaderSignedZeroInfNanPreserveFloat32; falling back to CheckedPortable"
+                );
+                BvhFloatMode::CheckedPortable
+            }
+        }
+    };
+
+    let spv_a32 = compile(&BVH32_A32_WORDS, effective_float_mode)?;
+    let spv_a16 = compile(&BVH32_A16_WORDS, effective_float_mode)?;
+    let spv_wide = compile(&BVH64_WIDE_WORDS, effective_float_mode)?;
+    let walk_words = walk::build_walk_words();
+    let spv_walk = compile(&walk_words, effective_float_mode)?;
+
+    run_suite(
+        &*host,
+        spec,
+        effective_float_mode,
+        &spv_a32,
+        &spv_a16,
+        &spv_wide,
+        &spv_walk,
+    )?;
+
+    if cli.bench {
+        if !features.timestamps || features.timestamp_frequency == 0 {
+            println!("SKIPPED: bvh bench: device lacks GPU timestamp queries");
+        } else {
+            let bench_sig = host.create_root_signature(&RootSignatureDesc::new(&[
+                RootParameter::Uav {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                RootParameter::Srv {
+                    shader_register: 0,
+                    register_space: 0,
+                },
+                RootParameter::Srv {
+                    shader_register: 1,
+                    register_space: 0,
+                },
+            ]))?;
+            let spv_walk_checked = if effective_float_mode == BvhFloatMode::CheckedPortable {
+                spv_walk.clone()
+            } else {
+                compile(&walk_words, BvhFloatMode::CheckedPortable)?
+            };
+            let (checked_batch_us, checked_disp_us) = walk::bench_walk(
+                &*host,
+                spec,
+                BvhFloatMode::CheckedPortable,
+                bench_sig,
+                &spv_walk_checked,
+            )?;
+            if features.shader_signed_zero_inf_nan_preserve_float32 {
+                let spv_walk_native = if effective_float_mode == BvhFloatMode::NativeFloatPreserve {
+                    spv_walk.clone()
+                } else {
+                    compile(&walk_words, BvhFloatMode::NativeFloatPreserve)?
+                };
+                let (native_batch_us, native_disp_us) = walk::bench_walk(
+                    &*host,
+                    spec,
+                    BvhFloatMode::NativeFloatPreserve,
+                    bench_sig,
+                    &spv_walk_native,
+                )?;
+                let ratio = if native_batch_us > 0.0 {
+                    checked_batch_us / native_batch_us
+                } else {
+                    0.0
+                };
+                println!(
+                    "device: {device_name} | bvh_bench (2-level walk, {LANES} lanes x {} dispatches, {} samples, warmup={}, freq={}Hz): checked_median={checked_batch_us:.2}us ({checked_disp_us:.3}us/dispatch) native_median={native_batch_us:.2}us ({native_disp_us:.3}us/dispatch) ratio={ratio:.2}x (informational)",
+                    walk::BENCH_BATCH,
+                    walk::BENCH_SAMPLES,
+                    walk::BENCH_WARMUP,
+                    features.timestamp_frequency,
+                );
+            } else {
+                println!(
+                    "SKIPPED: bvh bench native: device lacks shaderSignedZeroInfNanPreserveFloat32"
+                );
+                println!(
+                    "device: {device_name} | bvh_bench (2-level walk, {LANES} lanes x {} dispatches, {} samples, warmup={}, freq={}Hz): checked_median={checked_batch_us:.2}us ({checked_disp_us:.3}us/dispatch) (informational)",
+                    walk::BENCH_BATCH,
+                    walk::BENCH_SAMPLES,
+                    walk::BENCH_WARMUP,
+                    features.timestamp_frequency,
+                );
+            }
+            host.wait_idle()?;
+            host.destroy_root_signature(bench_sig);
+        }
+    }
     drop(host);
 
     let errors = validation_errors();
     ensure!(errors == 0, "{errors} Vulkan validation error(s)");
-    println!(
-        "device: {device_name} | bvh model=rdna2_public_spec exact={LANES}/{LANES} a16={LANES}/{LANES} wide={LANES}/{LANES} walk={LANES}/{LANES} model_only=true"
-    );
+    match effective_float_mode {
+        BvhFloatMode::CheckedPortable => println!(
+            "device: {device_name} | bvh model=rdna2_public_spec exact={LANES}/{LANES} a16={LANES}/{LANES} wide={LANES}/{LANES} walk={LANES}/{LANES} model_only=true"
+        ),
+        BvhFloatMode::NativeFloatPreserve => println!(
+            "device: {device_name} | bvh model=rdna2_public_spec float_mode=native exact={LANES}/{LANES} a16={LANES}/{LANES} wide={LANES}/{LANES} walk={LANES}/{LANES} model_only=true"
+        ),
+    }
     Ok(())
 }
 
 fn run_suite(
     host: &dyn HostGpu,
     spec: BvhSpec,
+    float_mode: BvhFloatMode,
     spv_a32: &[u32],
     spv_a16: &[u32],
     spv_wide: &[u32],
@@ -318,12 +427,10 @@ fn run_suite(
         }
         let got = dispatch_and_readback(host, pipe_a32, tsharp, &ray_words, OUT_BYTES_16)?;
         for (lane, &(ptr, ray)) in rays_a32.iter().enumerate() {
-            let want = ref_bvh_intersect(spec, &mem_map, ptr, ray, tsharp);
             let actual = &got[lane * 4..lane * 4 + 4];
-            ensure!(
-                actual == want,
-                "{label} lane {lane} ptr=0x{ptr:X}: got {actual:08X?}, expected {want:08X?}"
-            );
+            ensure_matches_oracle(
+                label, lane, ptr, actual, spec, float_mode, &mem_map, ray, tsharp,
+            )?;
         }
     }
 
@@ -345,12 +452,10 @@ fn run_suite(
         let t_a16 = make_tsharp(bvh_base, 19, 0, true, tri_mode1, 8);
         let got_a16 = dispatch_and_readback(host, pipe_a16, t_a16, &a16_words, OUT_BYTES_16)?;
         for (lane, &(ptr, ray)) in rays_a16.iter().enumerate() {
-            let want = ref_bvh_intersect(spec, &mem_map, ptr, ray, t_a16);
             let actual = &got_a16[lane * 4..lane * 4 + 4];
-            ensure!(
-                actual == want,
-                "{label} lane {lane} ptr=0x{ptr:X}: got {actual:08X?}, expected {want:08X?}"
-            );
+            ensure_matches_oracle(
+                label, lane, ptr, actual, spec, float_mode, &mem_map, ray, t_a16,
+            )?;
         }
     }
 
@@ -373,24 +478,28 @@ fn run_suite(
         let got_wide = dispatch_and_readback(host, pipe_wide, t_abs, &wide_words, OUT_BYTES_32)?;
         for (lane, &(_, ray)) in rays_a32.iter().enumerate() {
             let ptr64 = wide_ptrs[lane];
-            let want = ref_bvh_intersect(spec, &mem_map, ptr64, ray, t_abs);
             let base = lane * 8;
             let full = &got_wide[base..base + 4];
-            ensure!(
-                full == want,
-                "{label} full lane {lane} ptr=0x{ptr64:X}: got {full:08X?}, expected {want:08X?}"
-            );
+            ensure_matches_oracle(
+                label, lane, ptr64, full, spec, float_mode, &mem_map, ray, t_abs,
+            )?;
             let masked = &got_wide[base + 4..base + 8];
-            let want_masked = if lane % 2 == 0 { want } else { SENTINELS };
-            ensure!(
-                masked == want_masked,
-                "{label} masked lane {lane}: got {masked:08X?}, expected {want_masked:08X?}"
-            );
+            if lane % 2 == 0 {
+                ensure!(
+                    masked == full,
+                    "{label} masked even lane {lane}: got {masked:08X?}, expected {full:08X?}"
+                );
+            } else {
+                ensure!(
+                    masked == SENTINELS,
+                    "{label} masked odd lane {lane}: got {masked:08X?}, expected {SENTINELS:08X?}"
+                );
+            }
         }
     }
 
     // 4. 2-level synthetic BVH stack-walk proof (5 boxes + 16 triangles, 64 rays).
-    walk::run_walk_proof(host, spec, sig, spv_walk)?;
+    walk::run_walk_proof(host, spec, float_mode, sig, spv_walk)?;
 
     host.wait_idle()?;
     host.destroy_command_list(init_list);
@@ -1274,8 +1383,120 @@ fn f32_to_f16(v: f32) -> u16 {
     sign | ((e as u16) << 10) | ((mant >> 13) as u16)
 }
 
+fn ftz_bits(x: u32) -> u32 {
+    if (x & 0x7F80_0000) == 0 {
+        x & 0x8000_0000
+    } else {
+        x
+    }
+}
+
+fn ref_fadd(mode: BvhFloatMode, ftz: bool, a: u32, b: u32) -> u32 {
+    match mode {
+        BvhFloatMode::CheckedPortable => ref_checked_add(a, b),
+        BvhFloatMode::NativeFloatPreserve => {
+            let (a, b) = if ftz {
+                (ftz_bits(a), ftz_bits(b))
+            } else {
+                (a, b)
+            };
+            let out = (f32::from_bits(a) + f32::from_bits(b)).to_bits();
+            if ftz {
+                ftz_bits(out)
+            } else {
+                out
+            }
+        }
+    }
+}
+
+fn ref_fsub(mode: BvhFloatMode, ftz: bool, a: u32, b: u32) -> u32 {
+    match mode {
+        BvhFloatMode::CheckedPortable => ref_checked_sub(a, b),
+        BvhFloatMode::NativeFloatPreserve => {
+            let (a, b) = if ftz {
+                (ftz_bits(a), ftz_bits(b))
+            } else {
+                (a, b)
+            };
+            let out = (f32::from_bits(a) - f32::from_bits(b)).to_bits();
+            if ftz {
+                ftz_bits(out)
+            } else {
+                out
+            }
+        }
+    }
+}
+
+fn ref_fmul(mode: BvhFloatMode, ftz: bool, a: u32, b: u32) -> u32 {
+    match mode {
+        BvhFloatMode::CheckedPortable => ref_checked_mul(a, b),
+        BvhFloatMode::NativeFloatPreserve => {
+            let (a, b) = if ftz {
+                (ftz_bits(a), ftz_bits(b))
+            } else {
+                (a, b)
+            };
+            let out = (f32::from_bits(a) * f32::from_bits(b)).to_bits();
+            if ftz {
+                ftz_bits(out)
+            } else {
+                out
+            }
+        }
+    }
+}
+
+fn ref_native_post(x: u32) -> u32 {
+    let c = ref_canon(x);
+    if ref_is_nan(c) {
+        NAN_BITS
+    } else {
+        c
+    }
+}
+
+/// Under Vulkan `SignedZeroInfNanPreserve 32` without `DenormPreserve` or
+/// `DenormFlushToZero`, a device may legally flush f32 denormals (for example
+/// AMD RDNA3) or preserve them (for example CPU / Lavapipe); accept either
+/// exact IEEE 754 model in `NativeFloatPreserve`, while `CheckedPortable`
+/// always requires one single bit-exact result.
+#[allow(clippy::too_many_arguments)]
+fn ensure_matches_oracle(
+    label: &str,
+    lane: usize,
+    ptr: u64,
+    actual: &[u32],
+    spec: BvhSpec,
+    mode: BvhFloatMode,
+    mem: &BTreeMap<u64, u32>,
+    ray: Ray,
+    tsharp: [u32; 4],
+) -> Result<()> {
+    let want_preserve = ref_bvh_intersect(spec, mode, false, mem, ptr, ray, tsharp);
+    match mode {
+        BvhFloatMode::CheckedPortable => {
+            ensure!(
+                actual == want_preserve,
+                "{label} lane {lane} ptr=0x{ptr:X}: got {actual:08X?}, expected {want_preserve:08X?}"
+            );
+        }
+        BvhFloatMode::NativeFloatPreserve => {
+            let want_ftz = ref_bvh_intersect(spec, mode, true, mem, ptr, ray, tsharp);
+            ensure!(
+                actual == want_preserve || actual == want_ftz,
+                "{label} lane {lane} ptr=0x{ptr:X}: got {actual:08X?}, expected preserve={want_preserve:08X?} or ftz={want_ftz:08X?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn ref_box_intersect(
     spec: BvhSpec,
+    mode: BvhFloatMode,
+    ftz: bool,
     mem: &BTreeMap<u64, u32>,
     ptr: u64,
     ray: Ray,
@@ -1375,12 +1596,27 @@ fn ref_box_intersect(
         let mut tnear = KEY_POS_ZERO;
         let mut tfar = KEY_POS_INF;
         for a in 0..3 {
-            let t0 = ref_checked_mul(ref_checked_sub(bounds[a], ray.orig[a]), ray.inv[a]);
-            let t1 = ref_checked_mul(ref_checked_sub(bounds[a + 3], ray.orig[a]), ray.inv[a]);
+            let t0 = ref_fmul(
+                mode,
+                ftz,
+                ref_fsub(mode, ftz, bounds[a], ray.orig[a]),
+                ray.inv[a],
+            );
+            let t1 = ref_fmul(
+                mode,
+                ftz,
+                ref_fsub(mode, ftz, bounds[a + 3], ray.orig[a]),
+                ray.inv[a],
+            );
             if ref_is_nan(t0) || ref_is_nan(t1) {
                 continue;
             }
-            let (k0, k1) = (ref_key(t0), ref_key(t1));
+            let (k0, k1) = match mode {
+                BvhFloatMode::CheckedPortable => (ref_key(t0), ref_key(t1)),
+                BvhFloatMode::NativeFloatPreserve => {
+                    (ref_key(ref_canon(t0)), ref_key(ref_canon(t1)))
+                }
+            };
             tnear = tnear.max(k0.min(k1));
             tfar = tfar.min(k0.max(k1));
         }
@@ -1414,6 +1650,19 @@ fn ref_box_intersect(
 
 pub(super) fn ref_tri_intersect(
     spec: BvhSpec,
+    mode: BvhFloatMode,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: Ray,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    ref_tri_intersect_ftz(spec, mode, false, mem, ptr, ray, tsharp)
+}
+
+fn ref_tri_intersect_ftz(
+    spec: BvhSpec,
+    mode: BvhFloatMode,
+    ftz: bool,
     mem: &BTreeMap<u64, u32>,
     ptr: u64,
     ray: Ray,
@@ -1509,33 +1758,69 @@ pub(super) fn ref_tri_intersect(
     }
 
     let inv_z = ray.inv[kz];
-    let sx = ref_checked_mul(ray.dir[kx], inv_z);
-    let sy = ref_checked_mul(ray.dir[ky], inv_z);
+    let sx = ref_fmul(mode, ftz, ray.dir[kx], inv_z);
+    let sy = ref_fmul(mode, ftz, ray.dir[ky], inv_z);
     let shear = |v: [u32; 3]| -> [u32; 3] {
-        let tx = ref_checked_sub(v[kx], ray.orig[kx]);
-        let ty = ref_checked_sub(v[ky], ray.orig[ky]);
-        let tz = ref_checked_sub(v[kz], ray.orig[kz]);
+        let tx = ref_fsub(mode, ftz, v[kx], ray.orig[kx]);
+        let ty = ref_fsub(mode, ftz, v[ky], ray.orig[ky]);
+        let tz = ref_fsub(mode, ftz, v[kz], ray.orig[kz]);
         [
-            ref_checked_sub(tx, ref_checked_mul(sx, tz)),
-            ref_checked_sub(ty, ref_checked_mul(sy, tz)),
-            ref_checked_mul(inv_z, tz),
+            ref_fsub(mode, ftz, tx, ref_fmul(mode, ftz, sx, tz)),
+            ref_fsub(mode, ftz, ty, ref_fmul(mode, ftz, sy, tz)),
+            ref_fmul(mode, ftz, inv_z, tz),
         ]
     };
     let a = shear(va);
     let b = shear(vb);
     let c = shear(vc);
 
-    let u = ref_checked_sub(ref_checked_mul(b[0], c[1]), ref_checked_mul(b[1], c[0]));
-    let v = ref_checked_sub(ref_checked_mul(c[0], a[1]), ref_checked_mul(c[1], a[0]));
-    let w = ref_checked_sub(ref_checked_mul(a[0], b[1]), ref_checked_mul(a[1], b[0]));
-
-    let t_denom = ref_checked_add(ref_checked_add(u, v), w);
-    let t_num = ref_checked_add(
-        ref_checked_add(ref_checked_mul(u, a[2]), ref_checked_mul(v, b[2])),
-        ref_checked_mul(w, c[2]),
+    let u = ref_fsub(
+        mode,
+        ftz,
+        ref_fmul(mode, ftz, b[0], c[1]),
+        ref_fmul(mode, ftz, b[1], c[0]),
     );
+    let v = ref_fsub(
+        mode,
+        ftz,
+        ref_fmul(mode, ftz, c[0], a[1]),
+        ref_fmul(mode, ftz, c[1], a[0]),
+    );
+    let w = ref_fsub(
+        mode,
+        ftz,
+        ref_fmul(mode, ftz, a[0], b[1]),
+        ref_fmul(mode, ftz, a[1], b[0]),
+    );
+
+    let t_denom_raw = ref_fadd(mode, ftz, ref_fadd(mode, ftz, u, v), w);
+    let t_num_raw = ref_fadd(
+        mode,
+        ftz,
+        ref_fadd(
+            mode,
+            ftz,
+            ref_fmul(mode, ftz, u, a[2]),
+            ref_fmul(mode, ftz, v, b[2]),
+        ),
+        ref_fmul(mode, ftz, w, c[2]),
+    );
+    let (u, v, w, t_denom, t_num) = match mode {
+        BvhFloatMode::CheckedPortable => (u, v, w, t_denom_raw, t_num_raw),
+        BvhFloatMode::NativeFloatPreserve => (
+            ref_native_post(u),
+            ref_native_post(v),
+            ref_native_post(w),
+            ref_native_post(t_denom_raw),
+            ref_native_post(t_num_raw),
+        ),
+    };
     let ext_canon = ref_canon(ray.extent);
-    let max_t_num = ref_checked_mul(ext_canon, t_denom & 0x7FFF_FFFF);
+    let max_t_num_raw = ref_fmul(mode, ftz, ext_canon, t_denom & 0x7FFF_FFFF);
+    let max_t_num = match mode {
+        BvhFloatMode::CheckedPortable => max_t_num_raw,
+        BvhFloatMode::NativeFloatPreserve => ref_canon(max_t_num_raw),
+    };
 
     let is_fin = |x: u32| (x & 0x7FFF_FFFF) < POS_INF;
     let all_fin = is_fin(u)
@@ -1569,6 +1854,8 @@ pub(super) fn ref_tri_intersect(
 
 fn ref_bvh_intersect(
     spec: BvhSpec,
+    mode: BvhFloatMode,
+    ftz: bool,
     mem: &BTreeMap<u64, u32>,
     ptr: u64,
     ray: Ray,
@@ -1576,9 +1863,9 @@ fn ref_bvh_intersect(
 ) -> [u32; 4] {
     let ty = ((ptr as u32) >> spec.type_shift.unwrap()) & spec.type_mask.unwrap();
     if ty == spec.box16_node_type.unwrap() || ty == spec.box_node_type.unwrap() {
-        ref_box_intersect(spec, mem, ptr, ray, tsharp)
+        ref_box_intersect(spec, mode, ftz, mem, ptr, ray, tsharp)
     } else if ty.wrapping_sub(spec.tri_node_type.unwrap()) < 4 {
-        ref_tri_intersect(spec, mem, ptr, ray, tsharp)
+        ref_tri_intersect_ftz(spec, mode, ftz, mem, ptr, ray, tsharp)
     } else {
         spec.invalid.unwrap()
     }

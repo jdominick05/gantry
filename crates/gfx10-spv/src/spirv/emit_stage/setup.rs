@@ -4,6 +4,8 @@ use super::*;
 pub(super) struct PreparedStage {
     pub(super) rtz_interp_p2: std::collections::HashSet<(usize, usize)>,
     pub(super) bvh_mode: BvhMode,
+    pub(super) bvh_address_mode: BvhAddressMode,
+    pub(super) bvh_float_mode: BvhFloatMode,
     pub(super) bvh_spec: Option<bvh::ResolvedBvhSpec>,
     pub(super) helper_lane_policy: HelperLanePolicy,
     pub(super) stage: Stage,
@@ -904,7 +906,8 @@ pub(super) fn prepare_stage(
     let (movrel_vgprs, movrel_regs) = collect_movrel_plan(program);
     if let Some(vgprs) = movrel_vgprs {
         u32_bits.extend([0, vgprs]);
-        let bound_inputs: std::collections::HashSet<Value> = io.inputs.iter().map(|&(v, _)| v).collect();
+        let bound_inputs: std::collections::HashSet<Value> =
+            io.inputs.iter().map(|&(v, _)| v).collect();
         for &(reg, value) in &program.inputs {
             if let Reg::V(r) = reg
                 && movrel_regs[usize::from(r)]
@@ -1398,6 +1401,8 @@ pub(super) fn prepare_stage(
     Ok(PreparedStage {
         rtz_interp_p2,
         bvh_mode: options.bvh_mode(),
+        bvh_address_mode: options.bvh_address_mode(),
+        bvh_float_mode: options.bvh_float_mode(),
         bvh_spec,
         helper_lane_policy: options.helper_lane_policy(),
         stage,

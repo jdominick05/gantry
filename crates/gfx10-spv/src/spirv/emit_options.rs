@@ -1,6 +1,7 @@
 //! Stage-neutral emitter options ([`EmitOptions`], [`HelperLanePolicy`],
-//! [`BvhMode`], [`BvhSpec`], [`StaticSamplerSite`], [`ReadOnlyResource`],
-//! [`ColorOutputKind`]) and `*_with_options` stage entry wrappers.
+//! [`BvhMode`], [`BvhAddressMode`], [`BvhFloatMode`], [`BvhSpec`],
+//! [`StaticSamplerSite`], [`ReadOnlyResource`], [`ColorOutputKind`]) and
+//! `*_with_options` stage entry wrappers.
 
 use super::{
     MeshOptions, MeshShape, ParamWidths, RootBlock, SgprBinding, SpirvModule, StageRoot,
@@ -245,6 +246,53 @@ pub enum BvhMode {
     Software(BvhSpec),
 }
 
+/// How software BVH node virtual addresses are resolved before
+/// `PhysicalStorageBuffer64` loads (RFC 0017 D8 / §6.4).
+///
+/// The default is [`Self::Direct`], preserving byte-identical SPIR-V output for
+/// existing callers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BvhAddressMode {
+    /// Dereference the guarded `base + addr_of(ptr)` device address directly
+    /// (default).
+    #[default]
+    Direct,
+    /// Emit one `DontInline` hook function named `"gantry_bvh_translate_va"`
+    /// (via `OpName`) with signature `(guest_va: u64, byte_len: u32) -> u64`.
+    ///
+    /// Applied only when [`BvhMode::Software`] emits a BVH helper. The T#
+    /// `Size` and 48-bit canonical checks run before calling the hook; a `0`
+    /// return value maps to [`BvhSpec::invalid`] with zero physical loads. The
+    /// default clean-room body returns `guest_va` when non-zero and
+    /// `[guest_va, guest_va + byte_len]` stays within 48-bit canonical range,
+    /// or `0` on out-of-range/overflow. Downstream runtimes or SPIR-V passes
+    /// may replace this single function's body to perform dynamic per-ray
+    /// guest-VA to host-BDA lookup for 2-level child BLAS pointers that static
+    /// T#-base rebasing cannot express.
+    GuestVaHook,
+}
+
+/// Floating-point lowering mode for software BVH node tests (RFC 0017 D7).
+///
+/// The default is [`Self::CheckedPortable`], preserving byte-identical SPIR-V
+/// output and requiring zero float-control device properties beyond Vulkan 1.3.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BvhFloatMode {
+    /// Integer-guarded checked `add`/`sub`/`mul` primitives (RFC 0017 §5.6)
+    /// with zero float-control execution modes (default).
+    #[default]
+    CheckedPortable,
+    /// Opt-in native `f32` `OpFAdd`/`OpFSub`/`OpFMul` (`NoContraction`) under
+    /// SPIR-V `SignedZeroInfNanPreserve` (32-bit).
+    ///
+    /// Callers must gate selection on
+    /// `shaderSignedZeroInfNanPreserveFloat32` (exposed as
+    /// `Features::shader_signed_zero_inf_nan_preserve_float32` on `HostGpu`).
+    /// Preserves all `Size`/EXEC/type guards and `box16`/`box32`/triangle
+    /// semantics while dropping the §5.6 checked range classes.
+    NativeFloatPreserve,
+}
+
 /// Per-instruction-site static sampler binding (RFC 0008 §5).
 ///
 /// Directs the emitter to resolve the sampler operand of the `image_sample*`,
@@ -329,6 +377,8 @@ pub enum ColorOutputKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmitOptions {
     bvh_mode: BvhMode,
+    bvh_address_mode: BvhAddressMode,
+    bvh_float_mode: BvhFloatMode,
     initial_half_round: u8,
     static_sampler_sites: Vec<StaticSamplerSite>,
     readonly_resources: Vec<ReadOnlyResource>,
@@ -340,6 +390,8 @@ impl Default for EmitOptions {
     fn default() -> Self {
         Self {
             bvh_mode: BvhMode::Refuse,
+            bvh_address_mode: BvhAddressMode::Direct,
+            bvh_float_mode: BvhFloatMode::CheckedPortable,
             initial_half_round: setreg::FP_ROUND_RNE,
             static_sampler_sites: Vec::new(),
             readonly_resources: Vec::new(),
@@ -360,6 +412,29 @@ impl EmitOptions {
     /// Configured BVH lowering mode.
     pub fn bvh_mode(&self) -> BvhMode {
         self.bvh_mode
+    }
+
+    /// Select how software BVH node virtual addresses are resolved before
+    /// `PhysicalStorageBuffer64` loads.
+    pub fn with_bvh_address_mode(mut self, mode: BvhAddressMode) -> Self {
+        self.bvh_address_mode = mode;
+        self
+    }
+
+    /// Configured software BVH address resolution mode.
+    pub fn bvh_address_mode(&self) -> BvhAddressMode {
+        self.bvh_address_mode
+    }
+
+    /// Select the floating-point lowering mode for software BVH node tests.
+    pub fn with_bvh_float_mode(mut self, mode: BvhFloatMode) -> Self {
+        self.bvh_float_mode = mode;
+        self
+    }
+
+    /// Configured software BVH floating-point mode.
+    pub fn bvh_float_mode(&self) -> BvhFloatMode {
+        self.bvh_float_mode
     }
 
     /// Override the initial double/half `FP_ROUND[3:2]` mode at wave launch.

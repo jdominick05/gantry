@@ -16,6 +16,7 @@
 //!   `{t_num, t_denom, I_num, J_num}` swizzled by `I_SRC`/`J_SRC`.
 
 use super::{BVH_BOX_NO_CONTRACTION, BVH_NO_CONTRACTION_COUNT, BvhHelperIds, ResolvedBvhSpec};
+use crate::spirv::BvhFloatMode;
 use crate::spirv::emit_stage::StageEmit;
 use crate::spirv::writer::*;
 
@@ -116,8 +117,8 @@ impl StageEmit<'_> {
         };
 
         // Shear constants: Sx = dx * inv_z, Sy = dy * inv_z, Sz = inv_z.
-        let sx = self.bvh_checked_mul(writer, dx, inv_z, next_nc());
-        let sy = self.bvh_checked_mul(writer, dy, inv_z, next_nc());
+        let sx = self.bvh_fmul(writer, dx, inv_z, next_nc());
+        let sy = self.bvh_fmul(writer, dy, inv_z, next_nc());
 
         // Translate and shear the three vertices.
         let a_s = self.bvh_translate_shear(writer, va_p, o_p, sx, sy, inv_z, &mut next_nc);
@@ -125,33 +126,54 @@ impl StageEmit<'_> {
         let c_s = self.bvh_translate_shear(writer, vc_p, o_p, sx, sy, inv_z, &mut next_nc);
 
         // Edge functions U (weight of v0), V (weight of v1), W (weight of v2).
-        let u_p0 = self.bvh_checked_mul(writer, b_s[0], c_s[1], next_nc());
-        let u_p1 = self.bvh_checked_mul(writer, b_s[1], c_s[0], next_nc());
-        let u_val = self.bvh_checked_sub(writer, u_p0, u_p1, next_nc());
+        let u_p0 = self.bvh_fmul(writer, b_s[0], c_s[1], next_nc());
+        let u_p1 = self.bvh_fmul(writer, b_s[1], c_s[0], next_nc());
+        let u_val = self.bvh_fsub(writer, u_p0, u_p1, next_nc());
 
-        let v_p0 = self.bvh_checked_mul(writer, c_s[0], a_s[1], next_nc());
-        let v_p1 = self.bvh_checked_mul(writer, c_s[1], a_s[0], next_nc());
-        let v_val = self.bvh_checked_sub(writer, v_p0, v_p1, next_nc());
+        let v_p0 = self.bvh_fmul(writer, c_s[0], a_s[1], next_nc());
+        let v_p1 = self.bvh_fmul(writer, c_s[1], a_s[0], next_nc());
+        let v_val = self.bvh_fsub(writer, v_p0, v_p1, next_nc());
 
-        let w_p0 = self.bvh_checked_mul(writer, a_s[0], b_s[1], next_nc());
-        let w_p1 = self.bvh_checked_mul(writer, a_s[1], b_s[0], next_nc());
-        let w_val = self.bvh_checked_sub(writer, w_p0, w_p1, next_nc());
+        let w_p0 = self.bvh_fmul(writer, a_s[0], b_s[1], next_nc());
+        let w_p1 = self.bvh_fmul(writer, a_s[1], b_s[0], next_nc());
+        let w_val = self.bvh_fsub(writer, w_p0, w_p1, next_nc());
 
         // Denominator t_denom = (U + V) + W.
-        let uv_sum = self.bvh_checked_add(writer, u_val, v_val, next_nc());
-        let t_denom = self.bvh_checked_add(writer, uv_sum, w_val, next_nc());
+        let uv_sum = self.bvh_fadd(writer, u_val, v_val, next_nc());
+        let t_denom_raw = self.bvh_fadd(writer, uv_sum, w_val, next_nc());
 
         // Scaled hit distance t_num = (U * Az' + V * Bz') + W * Cz'.
-        let t_p0 = self.bvh_checked_mul(writer, u_val, a_s[2], next_nc());
-        let t_p1 = self.bvh_checked_mul(writer, v_val, b_s[2], next_nc());
-        let t_p2 = self.bvh_checked_mul(writer, w_val, c_s[2], next_nc());
-        let t_s01 = self.bvh_checked_add(writer, t_p0, t_p1, next_nc());
-        let t_num = self.bvh_checked_add(writer, t_s01, t_p2, next_nc());
+        let t_p0 = self.bvh_fmul(writer, u_val, a_s[2], next_nc());
+        let t_p1 = self.bvh_fmul(writer, v_val, b_s[2], next_nc());
+        let t_p2 = self.bvh_fmul(writer, w_val, c_s[2], next_nc());
+        let t_s01 = self.bvh_fadd(writer, t_p0, t_p1, next_nc());
+        let t_num_raw = self.bvh_fadd(writer, t_s01, t_p2, next_nc());
+
+        // Under NativeFloatPreserve, canonicalize -0/subnormals/NaN on the
+        // five final triangle scalars before sign/zero/distance checks so
+        // watertightness and miss outputs stay deterministic across GPUs.
+        let (u_val, v_val, w_val, t_denom, t_num) =
+            if self.bvh_float_mode == BvhFloatMode::NativeFloatPreserve {
+                (
+                    self.bvh_native_post(writer, u_val),
+                    self.bvh_native_post(writer, v_val),
+                    self.bvh_native_post(writer, w_val),
+                    self.bvh_native_post(writer, t_denom_raw),
+                    self.bvh_native_post(writer, t_num_raw),
+                )
+            } else {
+                (u_val, v_val, w_val, t_denom_raw, t_num_raw)
+            };
 
         // Distance upper bound max_t_num = extent * |t_denom|.
         let ext_canon = self.bvh_canon(writer, extent);
         let abs_t_denom = self.bvh_u32(writer, OP_BITWISE_AND, t_denom, ku32(0x7FFF_FFFF));
-        let max_t_num = self.bvh_checked_mul(writer, ext_canon, abs_t_denom, next_nc());
+        let max_t_num_raw = self.bvh_fmul(writer, ext_canon, abs_t_denom, next_nc());
+        let max_t_num = if self.bvh_float_mode == BvhFloatMode::NativeFloatPreserve {
+            self.bvh_canon(writer, max_t_num_raw)
+        } else {
+            max_t_num_raw
+        };
         debug_assert_eq!(nc, BVH_NO_CONTRACTION_COUNT);
 
         // --- T3 decision predicates (all integer/key operations) ---
@@ -299,14 +321,14 @@ impl StageEmit<'_> {
         inv_z: u32,
         next_nc: &mut impl FnMut() -> u32,
     ) -> [u32; 3] {
-        let tx = self.bvh_checked_sub(writer, v[0], o[0], next_nc());
-        let ty = self.bvh_checked_sub(writer, v[1], o[1], next_nc());
-        let tz = self.bvh_checked_sub(writer, v[2], o[2], next_nc());
-        let sx_z = self.bvh_checked_mul(writer, sx, tz, next_nc());
-        let x_s = self.bvh_checked_sub(writer, tx, sx_z, next_nc());
-        let sy_z = self.bvh_checked_mul(writer, sy, tz, next_nc());
-        let y_s = self.bvh_checked_sub(writer, ty, sy_z, next_nc());
-        let z_s = self.bvh_checked_mul(writer, inv_z, tz, next_nc());
+        let tx = self.bvh_fsub(writer, v[0], o[0], next_nc());
+        let ty = self.bvh_fsub(writer, v[1], o[1], next_nc());
+        let tz = self.bvh_fsub(writer, v[2], o[2], next_nc());
+        let sx_z = self.bvh_fmul(writer, sx, tz, next_nc());
+        let x_s = self.bvh_fsub(writer, tx, sx_z, next_nc());
+        let sy_z = self.bvh_fmul(writer, sy, tz, next_nc());
+        let y_s = self.bvh_fsub(writer, ty, sy_z, next_nc());
+        let z_s = self.bvh_fmul(writer, inv_z, tz, next_nc());
         [x_s, y_s, z_s]
     }
 }

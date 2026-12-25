@@ -278,6 +278,17 @@ pub struct Features {
     /// supported ("transfer clears and resolve"). `false` in both presets and on
     /// `MockHost` until a host opts in.
     pub transfer_clears_and_resolve: bool,
+    /// Whether shaders may declare SPIR-V `ExecutionMode
+    /// SignedZeroInfNanPreserve` for 32-bit floats
+    /// (`VkPhysicalDeviceFloatControlsProperties::shaderSignedZeroInfNanPreserveFloat32`
+    /// / Vulkan 1.2 core `VkPhysicalDeviceVulkan12Properties`). A flag with no
+    /// method of its own (RFC 0009 section 2.3): callers gate opt-in
+    /// `BvhFloatMode::NativeFloatPreserve` (RFC 0017 D7) on this flag, and a
+    /// host that reports `false` refuses a SPIR-V module declaring 32-bit
+    /// `SignedZeroInfNanPreserve` with
+    /// `Unsupported("signed zero inf nan preserve float32")`. `false` in both
+    /// presets and on `MockHost` until a host opts in.
+    pub shader_signed_zero_inf_nan_preserve_float32: bool,
 }
 
 /// Which [`Format::A8Unorm`](crate::resource::Format::A8Unorm) textures a
@@ -427,6 +438,7 @@ impl Features {
             separate_depth_stencil_layouts: false,
             placed_resources: false,
             transfer_clears_and_resolve: false,
+            shader_signed_zero_inf_nan_preserve_float32: false,
         }
     }
 
@@ -525,6 +537,7 @@ mod tests {
             assert!(!features.indirect_dispatch_count);
             assert!(!features.placed_resources);
             assert!(!features.transfer_clears_and_resolve);
+            assert!(!features.shader_signed_zero_inf_nan_preserve_float32);
         }
         assert_eq!(A8Support::default(), A8Support::NONE);
         assert_eq!(A8Support::NONE.native, TextureUsage::NONE);
