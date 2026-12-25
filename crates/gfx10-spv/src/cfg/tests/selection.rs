@@ -2341,3 +2341,291 @@ fn check_selection_merges_refuses_partial_outer_for_unreachable_inner_loop() {
         "unexpected error for partial outer loop: {err:?}"
     );
 }
+
+#[test]
+fn outer_selection_x_chain_exempts_in_loop_ladder_with_unreachable_multi_exit_inner() {
+    // Issue #118: top-level multi-guard early-return chain
+    // (b0 -> exit, b1; b1 -> exit, b2; b2 -> exit, OH) forming outer
+    // selection_x regions enclosing L_outer (header 3, synthetic multi-exit
+    // with join 16 -> exit 17), which contains a ladder at H (4) stepping
+    // through an in-loop to_unreachable multi-exit LadderStep::Loop(L_inner)
+    // (header 9) and exiting to Continue(L_outer) / Merge(L_outer).
+    let p = graph(&[
+        Exit::Branch {
+            // 0 (b0) -> exit (17) or b1 (1)
+            taken: 17,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            // 1 (b1) -> exit (17) or b2 (2)
+            taken: 17,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            // 2 (b2) -> exit (17) or OH (3)
+            taken: 17,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            // 3 (OH): L_outer header -> E0 (13) or H (4)
+            taken: 13,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            // 4 (H): ladder diamond entry -> A (5) or B (6)
+            taken: 5,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            // 5 (A) -> B_run (8) or B_done (7)
+            taken: 8,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            // 6 (B) -> B_run (8) or B_done (7)
+            taken: 8,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            // 7 (B_done) -> E1 (14) or OH (3)
+            taken: 14,
+            not_taken: 3,
+        },
+        Exit::Jump(9), // 8 (B_run) -> IH (9)
+        Exit::Branch {
+            // 9 (IH): L_inner header -> ArmB (11) or IL (10)
+            taken: 11,
+            not_taken: 10,
+        },
+        Exit::Branch {
+            // 10 (IL): L_inner latch -> ArmA (12) or IH (9)
+            taken: 12,
+            not_taken: 9,
+        },
+        Exit::Branch {
+            // 11 (ArmB) -> E2 (15) or OH (3)
+            taken: 15,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            // 12 (ArmA) -> E1 (14) or OH (3)
+            taken: 14,
+            not_taken: 3,
+        },
+        Exit::Jump(16), // 13 (E0) -> J (16)
+        Exit::Jump(16), // 14 (E1) -> J (16)
+        Exit::Jump(16), // 15 (E2) -> J (16)
+        Exit::Jump(17), // 16 (J) -> exit (17)
+        Exit::End,      // 17 (exit)
+    ]);
+    let structured = plan(&p).expect("outer selection_x chain enclosing in-loop ladder must plan");
+    for header in [1usize, 2] {
+        assert!(
+            structured.merges.iter().any(|m| m.selection_x
+                && m.selection_header == Some(header)
+                && !m.to_return
+                && !m.to_unreachable),
+            "expected outer non-to_return selection_x for header {header}: {:?}",
+            structured.merges
+        );
+    }
+    let outer_idx = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 3)
+        .expect("L_outer at 3");
+    let inner_idx = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 9)
+        .expect("L_inner at 9");
+    let inner_lp = &structured.loops[inner_idx];
+    assert!(inner_lp.synthetic && inner_lp.successors.len() > 1);
+    let inner_mb = structured.merge_block(inner_lp.merge);
+    assert!(inner_mb.join.is_none() && inner_mb.to_unreachable && !inner_mb.to_return);
+    let ladder = structured
+        .ladders
+        .iter()
+        .find(|l| l.steps.contains(&LadderStep::Loop(inner_idx)))
+        .expect("ladder containing LadderStep::Loop(L_inner)");
+    assert!(
+        ladder.exits.contains(&Target::Continue(outer_idx))
+            && ladder
+                .exits
+                .contains(&Target::Merge(structured.loops[outer_idx].merge)),
+        "expected ladder exits to target L_outer continue and merge: {:?}",
+        ladder.exits
+    );
+}
+
+#[test]
+fn check_selection_merges_refuses_non_exempt_in_loop_ladder_loop_step() {
+    // Issue #118 negative tests:
+    // (a) outer selection_x whose selection_region only partially contains L_outer
+    //     (header in region, join block 16 omitted) stays refused, for BOTH
+    //     non-to_return and to_return (no_after short-circuit) outer selection_x.
+    // (b) LadderStep::Loop(L_inner) whose merge is join.is_none() but NOT
+    //     (to_unreachable && !to_return) stays refused, even when L_outer is
+    //     wholly in selection_region and outer selection_x has to_return = true.
+    let p = graph(&[
+        Exit::Branch {
+            taken: 17,
+            not_taken: 1,
+        },
+        Exit::Branch {
+            taken: 17,
+            not_taken: 2,
+        },
+        Exit::Branch {
+            taken: 17,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 13,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 5,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 8,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 14,
+            not_taken: 3,
+        },
+        Exit::Jump(9),
+        Exit::Branch {
+            taken: 11,
+            not_taken: 10,
+        },
+        Exit::Branch {
+            taken: 12,
+            not_taken: 9,
+        },
+        Exit::Branch {
+            taken: 15,
+            not_taken: 3,
+        },
+        Exit::Branch {
+            taken: 14,
+            not_taken: 3,
+        },
+        Exit::Jump(16),
+        Exit::Jump(16),
+        Exit::Jump(16),
+        Exit::Jump(17),
+        Exit::End,
+    ]);
+    let make_base = || plan(&p).expect("baseline plan");
+    let make_to_ret_sel = || {
+        let mut pl = make_base();
+        pl.merges
+            .iter_mut()
+            .find(|m| m.selection_x && m.selection_header == Some(2))
+            .expect("selection_x at 2")
+            .to_return = true;
+        pl
+    };
+    let base = make_base();
+    check_selection_merges(&base, &p.blocks).expect("baseline must pass");
+    let inner_idx = base
+        .loops
+        .iter()
+        .position(|lp| lp.header == 9)
+        .expect("L_inner");
+    let inner_merge = base.loops[inner_idx].merge;
+    assert!(
+        base.ladders
+            .iter()
+            .any(|l| l.steps.contains(&LadderStep::Loop(inner_idx)))
+    );
+
+    let assert_refused = |candidate: &Plan, label: &str| {
+        let err = check_selection_merges(candidate, &p.blocks)
+            .expect_err(&format!("{label} must refuse"));
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "selection merge is a ladder step",
+                    ..
+                }
+            ),
+            "{label}: unexpected error: {err:?}"
+        );
+    };
+
+    // (a1) Partial L_outer containment on ordinary (!no_after) selection_x:
+    // drop L_outer's join block (16) from header 2's selection_region.
+    let mut partial_ordinary = make_base();
+    partial_ordinary
+        .merges
+        .iter_mut()
+        .find(|m| m.selection_x && m.selection_header == Some(2))
+        .expect("selection_x at 2")
+        .selection_region
+        .retain(|&b| b != 16);
+    assert_refused(&partial_ordinary, "partial L_outer (!no_after)");
+
+    // Baseline sanity: turning header 2's selection_x into to_return while
+    // keeping L_outer wholly contained still passes when L_inner is to_unreachable.
+    let to_ret_sel_base = make_to_ret_sel();
+    check_selection_merges(&to_ret_sel_base, &p.blocks)
+        .expect("to_return outer selection_x with wholly-contained L_outer must pass");
+
+    // (a2) Partial L_outer containment on to_return (no_after = true) selection_x:
+    // loop_in_region(inner) short-circuits on no_after, so the explicit
+    // loop_in_region(outer) check in exempt must still refuse.
+    let mut partial_to_ret = make_to_ret_sel();
+    partial_to_ret
+        .merges
+        .iter_mut()
+        .find(|m| m.selection_x && m.selection_header == Some(2))
+        .expect("selection_x at 2")
+        .selection_region
+        .retain(|&b| b != 16);
+    assert_refused(&partial_to_ret, "partial L_outer (to_return outer)");
+
+    // (b1) L_inner with join.is_none() and to_return = true (not to_unreachable)
+    // inside ordinary (!no_after) selection_x.
+    let mut inner_to_ret = make_base();
+    let mb = inner_to_ret
+        .merges
+        .iter_mut()
+        .find(|m| m.node == inner_merge)
+        .expect("inner merge");
+    mb.to_return = true;
+    mb.to_unreachable = false;
+    assert_refused(&inner_to_ret, "to_return L_inner (!no_after outer)");
+
+    // (b2) Same to_return L_inner inside to_return outer selection_x (where
+    // loop_in_region(inner) passes via no_after).
+    let mut inner_to_ret_in_to_ret_sel = make_to_ret_sel();
+    let mb = inner_to_ret_in_to_ret_sel
+        .merges
+        .iter_mut()
+        .find(|m| m.node == inner_merge)
+        .expect("inner merge");
+    mb.to_return = true;
+    mb.to_unreachable = false;
+    assert_refused(&inner_to_ret_in_to_ret_sel, "to_return L_inner (to_return outer)");
+
+    // (b3) L_inner with join.is_none() and both to_unreachable and to_return false
+    // inside to_return outer selection_x.
+    let mut inner_plain = make_to_ret_sel();
+    let mb = inner_plain
+        .merges
+        .iter_mut()
+        .find(|m| m.node == inner_merge)
+        .expect("inner merge");
+    mb.to_return = false;
+    mb.to_unreachable = false;
+    assert_refused(&inner_plain, "plain join-less L_inner (to_return outer)");
+}
