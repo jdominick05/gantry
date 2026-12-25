@@ -1,18 +1,19 @@
-//! Out-of-line `DontInline` SPIR-V software BVH helper (RFC 0017 BV2).
+//! Out-of-line `DontInline` SPIR-V software BVH helper (RFC 0017 BV2/BV3).
 //!
 //! Emits exactly one `DontInline` helper function per module implementing:
 //! - T# decode (`base_40 << 8`, `box_growing_amount`, `box_sorting_enable`,
-//!   `size_42`, `type == 8`);
+//!   `size_42`, `triangle_return_mode`, `type == 8`);
 //! - Explicit control-flow `Size` + 48-bit VA + node-type + `active` guard
 //!   before any `PhysicalStorageBuffer64` load (zero loads on OOB, inactive
-//!   lanes, wrong descriptor type, or non-box nodes);
+//!   lanes, wrong descriptor type, or out-of-scope user nodes `6`/`7`);
 //! - Checked `add` / `sub` / `mul` primitives (RFC 0017 §5.6) decorated
 //!   `NoContraction` with integer operand guards so no float op ever sees or
 //!   produces NaN, Inf, or overflow;
 //! - `box16` (64 B packed f16 bounds widened via exact integer `half_to_f32`)
 //!   and `box32` (128 B f32 bounds) 4-child slab intersection with R1–R5,
 //!   `[+0, extent]` clipping, `g + A` key-space growth, and a 5-comparator
-//!   stable `(key, index)` sorting network.
+//!   stable `(key, index)` sorting network;
+//! - Triangle nodes (`0..=3`, 64 B) delegated to [`super::tri`].
 
 use super::{BvhHelperIds, ResolvedBvhSpec};
 use crate::ShaderError;
@@ -61,7 +62,7 @@ impl StageEmit<'_> {
             param(writer, u32_ty),
             param(writer, u32_ty),
         ];
-        let _dir = [
+        let dir = [
             param(writer, u32_ty),
             param(writer, u32_ty),
             param(writer, u32_ty),
@@ -79,8 +80,15 @@ impl StageEmit<'_> {
         );
         let active = param(writer, bool_ty);
 
-        let (entry, box_prep, invalid_blk, fn_merge) =
-            (writer.id(), writer.id(), writer.id(), writer.id());
+        let (entry, valid_dispatch, box_prep, tri_entry, dispatch_merge, invalid_blk, fn_merge) = (
+            writer.id(),
+            writer.id(),
+            writer.id(),
+            writer.id(),
+            writer.id(),
+            writer.id(),
+            writer.id(),
+        );
         let (loop_header, loop_body, child_load_branch, load_b32, load_b16) = (
             writer.id(),
             writer.id(),
@@ -119,6 +127,9 @@ impl StageEmit<'_> {
         let size_hi = self.bvh_u64_from_u32(writer, t3_hi10);
         let size_hi_sh = self.bvh_u64(writer, OP_SHIFT_LEFT_LOGICAL, size_hi, ku64(32));
         let size_42 = self.bvh_u64(writer, OP_BITWISE_OR, size_lo, size_hi_sh);
+        let tri_mode_sh = self.bvh_u32(writer, OP_SHIFT_RIGHT_LOGICAL, t3, ku32(24));
+        let tri_mode_bit = self.bvh_u32(writer, OP_BITWISE_AND, tri_mode_sh, ku32(1));
+        let tri_mode1 = self.bvh_cmp(writer, OP_I_NOT_EQUAL, tri_mode_bit, ku32(0));
 
         let ptr_lo = writer.id();
         writer.op(OP_U_CONVERT, &[u32_ty, ptr_lo, ptr]);
@@ -136,6 +147,13 @@ impl StageEmit<'_> {
         let is_box16 = self.bvh_cmp(writer, OP_I_EQUAL, node_type, ku32(spec.box16_node_type));
         let is_box32 = self.bvh_cmp(writer, OP_I_EQUAL, node_type, ku32(spec.box32_node_type));
         let is_box = self.bvh_bool(writer, OP_LOGICAL_OR, is_box16, is_box32);
+        let tri_idx = if spec.tri_node_type == 0 {
+            node_type
+        } else {
+            self.bvh_u32(writer, OP_I_SUB, node_type, ku32(spec.tri_node_type))
+        };
+        let is_tri = self.bvh_cmp(writer, OP_U_LESS_THAN, tri_idx, ku32(4));
+        let is_known = self.bvh_bool(writer, OP_LOGICAL_OR, is_box, is_tri);
 
         let gran_idx = self.bvh_u64(
             writer,
@@ -143,12 +161,19 @@ impl StageEmit<'_> {
             ptr,
             ku64(u64::from(spec.index_shift)),
         );
+        let b16_or_tri_gran = self.bvh_sel(
+            writer,
+            u64_ty,
+            is_box16,
+            ku64(u64::from(spec.box16_granules - 1)),
+            ku64(u64::from(spec.tri_granules - 1)),
+        );
         let extra_gran = self.bvh_sel(
             writer,
             u64_ty,
             is_box32,
             ku64(u64::from(spec.box32_granules - 1)),
-            ku64(u64::from(spec.box16_granules - 1)),
+            b16_or_tri_gran,
         );
         let last_idx = self.bvh_u64(writer, OP_IADD, gran_idx, extra_gran);
         let no_idx_wrap = self.bvh_cmp(writer, OP_U_GREATER_THAN_EQUAL, last_idx, gran_idx);
@@ -166,12 +191,19 @@ impl StageEmit<'_> {
         } else {
             byte_off
         };
+        let b16_or_tri_bytes = self.bvh_sel(
+            writer,
+            u64_ty,
+            is_box16,
+            ku64(u64::from(spec.box16_size)),
+            ku64(u64::from(spec.tri_size)),
+        );
         let node_bytes = self.bvh_sel(
             writer,
             u64_ty,
             is_box32,
             ku64(u64::from(spec.box32_size)),
-            ku64(u64::from(spec.box16_size)),
+            b16_or_tri_bytes,
         );
         let end_addr = self.bvh_u64(writer, OP_IADD, node_addr, node_bytes);
         let no_base_wrap = if spec.pointer_base_relative {
@@ -185,12 +217,15 @@ impl StageEmit<'_> {
         let in_va48 = self.bvh_bool(writer, OP_LOGICAL_AND, wrap_ok, under_va48);
 
         let g0 = self.bvh_bool(writer, OP_LOGICAL_AND, active, type_ok);
-        let g1 = self.bvh_bool(writer, OP_LOGICAL_AND, g0, is_box);
+        let g1 = self.bvh_bool(writer, OP_LOGICAL_AND, g0, is_known);
         let g2 = self.bvh_bool(writer, OP_LOGICAL_AND, g1, in_size);
-        let valid_box = self.bvh_bool(writer, OP_LOGICAL_AND, g2, in_va48);
+        let valid_node = self.bvh_bool(writer, OP_LOGICAL_AND, g2, in_va48);
 
         writer.op(OP_SELECTION_MERGE, &[fn_merge, 0]);
-        writer.op(OP_BRANCH_CONDITIONAL, &[valid_box, box_prep, invalid_blk]);
+        writer.op(
+            OP_BRANCH_CONDITIONAL,
+            &[valid_node, valid_dispatch, invalid_blk],
+        );
 
         // --- Invalid branch: zero loads, return provisional OD-3 invalid ---
         writer.op(OP_LABEL, &[invalid_blk]);
@@ -207,6 +242,11 @@ impl StageEmit<'_> {
             ],
         );
         writer.op(OP_BRANCH, &[fn_merge]);
+
+        // --- Valid dispatch: box16/box32 vs triangle (0..=3) ---
+        writer.op(OP_LABEL, &[valid_dispatch]);
+        writer.op(OP_SELECTION_MERGE, &[dispatch_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[is_box, box_prep, tri_entry]);
 
         // --- Valid box preparation ---
         writer.op(OP_LABEL, &[box_prep]);
@@ -452,6 +492,37 @@ impl StageEmit<'_> {
                 out_ptrs[3],
             ],
         );
+        writer.op(OP_BRANCH, &[dispatch_merge]);
+
+        // --- Triangle branch (tags 0..=3, delegated to tri.rs) ---
+        let (tri_res, tri_done) = self.emit_bvh_tri_branch(
+            writer,
+            ids,
+            spec,
+            tri_entry,
+            dispatch_merge,
+            node_addr,
+            tri_idx,
+            tri_mode1,
+            extent,
+            orig,
+            dir,
+            inv,
+        );
+
+        writer.op(OP_LABEL, &[dispatch_merge]);
+        let dispatch_res = writer.id();
+        writer.op(
+            OP_PHI,
+            &[
+                ids.result_struct,
+                dispatch_res,
+                box_res,
+                loop_merge,
+                tri_res,
+                tri_done,
+            ],
+        );
         writer.op(OP_BRANCH, &[fn_merge]);
 
         writer.op(OP_LABEL, &[fn_merge]);
@@ -461,8 +532,8 @@ impl StageEmit<'_> {
             &[
                 ids.result_struct,
                 final_res,
-                box_res,
-                loop_merge,
+                dispatch_res,
+                dispatch_merge,
                 invalid_res,
                 invalid_blk,
             ],
@@ -472,43 +543,43 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    fn bvh_u32(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
+    pub(super) fn bvh_u32(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
         let id = writer.id();
         writer.op(op, &[self.u32_type, id, a, b]);
         id
     }
 
-    fn bvh_u64(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
+    pub(super) fn bvh_u64(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
         let id = writer.id();
         writer.op(op, &[self.u64_type, id, a, b]);
         id
     }
 
-    fn bvh_u64_from_u32(&self, writer: &mut Writer, a: u32) -> u32 {
+    pub(super) fn bvh_u64_from_u32(&self, writer: &mut Writer, a: u32) -> u32 {
         let id = writer.id();
         writer.op(OP_U_CONVERT, &[self.u64_type, id, a]);
         id
     }
 
-    fn bvh_cmp(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
+    pub(super) fn bvh_cmp(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
         let id = writer.id();
         writer.op(op, &[self.bool_type, id, a, b]);
         id
     }
 
-    fn bvh_bool(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
+    pub(super) fn bvh_bool(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
         let id = writer.id();
         writer.op(op, &[self.bool_type, id, a, b]);
         id
     }
 
-    fn bvh_not(&self, writer: &mut Writer, a: u32) -> u32 {
+    pub(super) fn bvh_not(&self, writer: &mut Writer, a: u32) -> u32 {
         let id = writer.id();
         writer.op(OP_LOGICAL_NOT, &[self.bool_type, id, a]);
         id
     }
 
-    fn bvh_sel(&self, writer: &mut Writer, ty: u32, cond: u32, t: u32, f: u32) -> u32 {
+    pub(super) fn bvh_sel(&self, writer: &mut Writer, ty: u32, cond: u32, t: u32, f: u32) -> u32 {
         let id = writer.id();
         writer.op(OP_SELECT, &[ty, id, cond, t, f]);
         id
@@ -538,7 +609,7 @@ impl StageEmit<'_> {
         id
     }
 
-    fn bvh_phys_load(&self, writer: &mut Writer, addr: u32) -> u32 {
+    pub(super) fn bvh_phys_load(&self, writer: &mut Writer, addr: u32) -> u32 {
         let ptr = writer.id();
         writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, ptr, addr]);
         let val = writer.id();
@@ -549,7 +620,7 @@ impl StageEmit<'_> {
         val
     }
 
-    fn bvh_select4(&self, writer: &mut Writer, idx: u32, vals: [u32; 4]) -> u32 {
+    pub(super) fn bvh_select4(&self, writer: &mut Writer, idx: u32, vals: [u32; 4]) -> u32 {
         let ku32 = |v: u32| self.u32_constants[&v];
         let is0 = self.bvh_cmp(writer, OP_I_EQUAL, idx, ku32(0));
         let is2 = self.bvh_cmp(writer, OP_I_EQUAL, idx, ku32(2));
@@ -559,7 +630,7 @@ impl StageEmit<'_> {
         self.bvh_sel(writer, self.u32_type, lt2, s01, s23)
     }
 
-    fn bvh_is_nan(&self, writer: &mut Writer, x: u32) -> u32 {
+    pub(super) fn bvh_is_nan(&self, writer: &mut Writer, x: u32) -> u32 {
         let ku32 = |v: u32| self.u32_constants[&v];
         let abs = self.bvh_u32(writer, OP_BITWISE_AND, x, ku32(0x7FFF_FFFF));
         self.bvh_cmp(writer, OP_U_GREATER_THAN, abs, ku32(0x7F80_0000))
@@ -584,14 +655,14 @@ impl StageEmit<'_> {
         }
     }
 
-    fn bvh_canon(&self, writer: &mut Writer, x: u32) -> u32 {
+    pub(super) fn bvh_canon(&self, writer: &mut Writer, x: u32) -> u32 {
         let ku32 = |v: u32| self.u32_constants[&v];
         let exp_masked = self.bvh_u32(writer, OP_BITWISE_AND, x, ku32(0x7F80_0000));
         let is_zero = self.bvh_cmp(writer, OP_I_EQUAL, exp_masked, ku32(0));
         self.bvh_sel(writer, self.u32_type, is_zero, ku32(0), x)
     }
 
-    fn bvh_key(&self, writer: &mut Writer, c: u32) -> u32 {
+    pub(super) fn bvh_key(&self, writer: &mut Writer, c: u32) -> u32 {
         let ku32 = |v: u32| self.u32_constants[&v];
         let sign = self.bvh_u32(writer, OP_BITWISE_AND, c, ku32(0x8000_0000));
         let is_neg = self.bvh_cmp(writer, OP_I_NOT_EQUAL, sign, ku32(0));
@@ -602,13 +673,13 @@ impl StageEmit<'_> {
     }
 
     /// RFC 0017 §5.6 checked `sub(a, b) = add(a, b ^ 0x8000_0000)`.
-    fn bvh_checked_sub(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
+    pub(super) fn bvh_checked_sub(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
         let neg_b = self.bvh_u32(writer, OP_BITWISE_XOR, b, self.u32_constants[&0x8000_0000]);
         self.bvh_checked_add(writer, a, neg_b, nc_id)
     }
 
     /// RFC 0017 §5.6 checked `add(a, b)`.
-    fn bvh_checked_add(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
+    pub(super) fn bvh_checked_add(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
         let ku32 = |v: u32| self.u32_constants[&v];
         let (u32_ty, f32_ty) = (self.u32_type, self.f32_type);
         let (ca, cb) = (self.bvh_classify(writer, a), self.bvh_classify(writer, b));
@@ -652,7 +723,7 @@ impl StageEmit<'_> {
     }
 
     /// RFC 0017 §5.6 checked `mul(a, b)`.
-    fn bvh_checked_mul(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
+    pub(super) fn bvh_checked_mul(&self, writer: &mut Writer, a: u32, b: u32, nc_id: u32) -> u32 {
         let ku32 = |v: u32| self.u32_constants[&v];
         let (u32_ty, f32_ty) = (self.u32_type, self.f32_type);
         let (ca, cb) = (self.bvh_classify(writer, a), self.bvh_classify(writer, b));

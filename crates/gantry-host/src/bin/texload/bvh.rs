@@ -1,11 +1,16 @@
-//! RFC 0017 BV2 GPU proof (`texload --bvh`): software `box16` + `box32`
-//! `image_bvh_intersect_ray` (A32 and A16) and `image_bvh64_intersect_ray`
-//! (wide + narrowed EXEC) across a 64-ray synthetic suite, verified bit for bit
+//! RFC 0017 BV2/BV3 GPU proof (`texload --bvh`): software `box16` + `box32` +
+//! watertight `triangle` (`0..=3`, return modes `0` and `1`)
+//! `image_bvh_intersect_ray` (A32 and A16), `image_bvh64_intersect_ray`
+//! (wide + narrowed EXEC), and a 2-level synthetic BVH stack-walk shader
+//! (5 boxes + 16 triangles) across 64-ray suites, verified bit for bit
 //! against the RFC 0017 §5 pure-Rust model with zero Vulkan validation errors.
 //!
 //! All OOB `Size` test pointers stay strictly inside the allocated BVH buffer's
 //! trailing poison granules so the proof is safe on Mesa lavapipe as well as
 //! discrete GPUs (RFC 0017 §8.2).
+
+#[path = "bvh_walk.rs"]
+mod walk;
 
 use anyhow::{anyhow, ensure, Result};
 use gantry_host::context::{validation_errors, Context};
@@ -25,13 +30,13 @@ use gfx10_spv::spirv::{
 };
 use std::collections::BTreeMap;
 
-const DEADLINE_NS: u64 = 10_000_000_000;
-const LANES: u32 = 64;
+pub(super) const DEADLINE_NS: u64 = 10_000_000_000;
+pub(super) const LANES: u32 = 64;
 const RAY_STRIDE: usize = 64; // 16 dwords per ray record
 const RAY_BUF_BYTES: u64 = (LANES as usize * RAY_STRIDE) as u64;
-const OUT_BYTES_16: u64 = LANES as u64 * 16;
+pub(super) const OUT_BYTES_16: u64 = LANES as u64 * 16;
 const OUT_BYTES_32: u64 = LANES as u64 * 32;
-const BVH_ALLOC_BYTES: u64 = 24 * 64 + 256;
+const BVH_ALLOC_BYTES: u64 = 28 * 64 + 256;
 const SENTINELS: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
 
 /// Hand-encoded wave32 compute shader for `image_bvh_intersect_ray` (A32):
@@ -170,15 +175,17 @@ pub fn run(context: Context) -> Result<()> {
     let spv_a32 = compile(&BVH32_A32_WORDS)?;
     let spv_a16 = compile(&BVH32_A16_WORDS)?;
     let spv_wide = compile(&BVH64_WIDE_WORDS)?;
+    let walk_words = walk::build_walk_words();
+    let spv_walk = compile(&walk_words)?;
 
     let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
-    run_suite(&*host, spec, &spv_a32, &spv_a16, &spv_wide)?;
+    run_suite(&*host, spec, &spv_a32, &spv_a16, &spv_wide, &spv_walk)?;
     drop(host);
 
     let errors = validation_errors();
     ensure!(errors == 0, "{errors} Vulkan validation error(s)");
     println!(
-        "device: {device_name} | bvh model=rdna2_public_spec exact={LANES}/{LANES} a16={LANES}/{LANES} wide={LANES}/{LANES} walk=0/0 model_only=true"
+        "device: {device_name} | bvh model=rdna2_public_spec exact={LANES}/{LANES} a16={LANES}/{LANES} wide={LANES}/{LANES} walk={LANES}/{LANES} model_only=true"
     );
     Ok(())
 }
@@ -189,6 +196,7 @@ fn run_suite(
     spv_a32: &[u32],
     spv_a16: &[u32],
     spv_wide: &[u32],
+    spv_walk: &[u32],
 ) -> Result<()> {
     use ResourceState::{Common, CopyDest, ShaderResource};
 
@@ -274,14 +282,30 @@ fn run_suite(
         ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(spv_wide), "main"),
     ))?;
 
-    // 1. A32 64-ray suite across sorted g=0, unsorted g=0, and growth g=1 / g=255.
+    // 1. A32 64-ray suite across sorted/unsorted, growth g=0/1/255, and triangle return modes 0 & 1.
     let rays_a32 = build_64_a32_rays(&nodes);
     for (label, tsharp) in [
-        ("a32_sorted_g0", make_tsharp(bvh_base, 15, 0, true, 8)),
-        ("a32_unsorted_g0", make_tsharp(bvh_base, 15, 0, false, 8)),
-        ("a32_sorted_g1", make_tsharp(bvh_base, 15, 1, true, 8)),
-        ("a32_sorted_g255", make_tsharp(bvh_base, 15, 255, true, 8)),
-        ("a32_bad_type", make_tsharp(bvh_base, 15, 0, true, 4)),
+        (
+            "a32_sorted_g0_m0",
+            make_tsharp(bvh_base, 19, 0, true, false, 8),
+        ),
+        (
+            "a32_sorted_g0_m1",
+            make_tsharp(bvh_base, 19, 0, true, true, 8),
+        ),
+        (
+            "a32_unsorted_g0",
+            make_tsharp(bvh_base, 19, 0, false, false, 8),
+        ),
+        (
+            "a32_sorted_g1",
+            make_tsharp(bvh_base, 19, 1, true, false, 8),
+        ),
+        (
+            "a32_sorted_g255",
+            make_tsharp(bvh_base, 19, 255, true, false, 8),
+        ),
+        ("a32_bad_type", make_tsharp(bvh_base, 19, 0, true, false, 4)),
     ] {
         let mut ray_words = vec![0u32; LANES as usize * 16];
         for (lane, &(ptr, ray)) in rays_a32.iter().enumerate() {
@@ -294,7 +318,7 @@ fn run_suite(
         }
         let got = dispatch_and_readback(host, pipe_a32, tsharp, &ray_words, OUT_BYTES_16)?;
         for (lane, &(ptr, ray)) in rays_a32.iter().enumerate() {
-            let want = ref_box_intersect(spec, &mem_map, ptr, ray, tsharp);
+            let want = ref_bvh_intersect(spec, &mem_map, ptr, ray, tsharp);
             let actual = &got[lane * 4..lane * 4 + 4];
             ensure!(
                 actual == want,
@@ -303,9 +327,8 @@ fn run_suite(
         }
     }
 
-    // 2. A16 64-ray suite (all f16-exact directions & reciprocals).
+    // 2. A16 64-ray suite (all f16-exact directions & reciprocals, modes 0 & 1).
     let rays_a16 = build_64_a16_rays(&nodes);
-    let t_a16 = make_tsharp(bvh_base, 15, 0, true, 8);
     let mut a16_words = vec![0u32; LANES as usize * 16];
     for (lane, &(ptr, ray)) in rays_a16.iter().enumerate() {
         let base = lane * 16;
@@ -318,18 +341,20 @@ fn run_suite(
         a16_words[base + 6] = u32::from(d[2]) | (u32::from(iv[0]) << 16);
         a16_words[base + 7] = u32::from(iv[1]) | (u32::from(iv[2]) << 16);
     }
-    let got_a16 = dispatch_and_readback(host, pipe_a16, t_a16, &a16_words, OUT_BYTES_16)?;
-    for (lane, &(ptr, ray)) in rays_a16.iter().enumerate() {
-        let want = ref_box_intersect(spec, &mem_map, ptr, ray, t_a16);
-        let actual = &got_a16[lane * 4..lane * 4 + 4];
-        ensure!(
-            actual == want,
-            "a16 lane {lane} ptr=0x{ptr:X}: got {actual:08X?}, expected {want:08X?}"
-        );
+    for (label, tri_mode1) in [("a16_m0", false), ("a16_m1", true)] {
+        let t_a16 = make_tsharp(bvh_base, 19, 0, true, tri_mode1, 8);
+        let got_a16 = dispatch_and_readback(host, pipe_a16, t_a16, &a16_words, OUT_BYTES_16)?;
+        for (lane, &(ptr, ray)) in rays_a16.iter().enumerate() {
+            let want = ref_bvh_intersect(spec, &mem_map, ptr, ray, t_a16);
+            let actual = &got_a16[lane * 4..lane * 4 + 4];
+            ensure!(
+                actual == want,
+                "{label} lane {lane} ptr=0x{ptr:X}: got {actual:08X?}, expected {want:08X?}"
+            );
+        }
     }
 
-    // 3. Wide 64-bit suite (base=0 absolute VA pointers + narrowed EXEC check).
-    let t_abs = make_tsharp(0, (bvh_base >> 6) + 15, 0, true, 8);
+    // 3. Wide 64-bit suite (base=0 absolute VA pointers + narrowed EXEC check, modes 0 & 1).
     let mut wide_words = vec![0u32; LANES as usize * 16];
     let mut wide_ptrs = Vec::with_capacity(LANES as usize);
     for (lane, &(ptr32, ray)) in rays_a32.iter().enumerate() {
@@ -343,23 +368,29 @@ fn run_suite(
         wide_words[base + 6..base + 9].copy_from_slice(&ray.dir);
         wide_words[base + 9..base + 12].copy_from_slice(&ray.inv);
     }
-    let got_wide = dispatch_and_readback(host, pipe_wide, t_abs, &wide_words, OUT_BYTES_32)?;
-    for (lane, &(_, ray)) in rays_a32.iter().enumerate() {
-        let ptr64 = wide_ptrs[lane];
-        let want = ref_box_intersect(spec, &mem_map, ptr64, ray, t_abs);
-        let base = lane * 8;
-        let full = &got_wide[base..base + 4];
-        ensure!(
-            full == want,
-            "wide64 full lane {lane} ptr=0x{ptr64:X}: got {full:08X?}, expected {want:08X?}"
-        );
-        let masked = &got_wide[base + 4..base + 8];
-        let want_masked = if lane % 2 == 0 { want } else { SENTINELS };
-        ensure!(
-            masked == want_masked,
-            "wide64 masked lane {lane}: got {masked:08X?}, expected {want_masked:08X?}"
-        );
+    for (label, tri_mode1) in [("wide64_m0", false), ("wide64_m1", true)] {
+        let t_abs = make_tsharp(0, (bvh_base >> 6) + 19, 0, true, tri_mode1, 8);
+        let got_wide = dispatch_and_readback(host, pipe_wide, t_abs, &wide_words, OUT_BYTES_32)?;
+        for (lane, &(_, ray)) in rays_a32.iter().enumerate() {
+            let ptr64 = wide_ptrs[lane];
+            let want = ref_bvh_intersect(spec, &mem_map, ptr64, ray, t_abs);
+            let base = lane * 8;
+            let full = &got_wide[base..base + 4];
+            ensure!(
+                full == want,
+                "{label} full lane {lane} ptr=0x{ptr64:X}: got {full:08X?}, expected {want:08X?}"
+            );
+            let masked = &got_wide[base + 4..base + 8];
+            let want_masked = if lane % 2 == 0 { want } else { SENTINELS };
+            ensure!(
+                masked == want_masked,
+                "{label} masked lane {lane}: got {masked:08X?}, expected {want_masked:08X?}"
+            );
+        }
     }
+
+    // 4. 2-level synthetic BVH stack-walk proof (5 boxes + 16 triangles, 64 rays).
+    walk::run_walk_proof(host, spec, sig, spv_walk)?;
 
     host.wait_idle()?;
     host.destroy_command_list(init_list);
@@ -373,7 +404,7 @@ fn run_suite(
     Ok(())
 }
 
-fn dispatch_and_readback(
+pub(super) fn dispatch_and_readback(
     host: &dyn HostGpu,
     pipe: gantry_host_api::handle::ComputePipelineId,
     tsharp: [u32; 4],
@@ -542,21 +573,26 @@ struct Nodes {
     range: u64,
     b16: u64,
     b16_nan: u64,
+    tri_quad: [u64; 4],
+    tri_degen: u64,
+    tri_nan: u64,
+    tri_oblique: u64,
     oob_b32_straddle: u64,
     oob_b16_in_space: u64,
+    oob_tri_in_space: u64,
     oob_b32_in_space: u64,
 }
 
 #[derive(Clone, Copy)]
-struct Ray {
-    extent: u32,
-    orig: [u32; 3],
-    dir: [u32; 3],
-    inv: [u32; 3],
+pub(super) struct Ray {
+    pub(super) extent: u32,
+    pub(super) orig: [u32; 3],
+    pub(super) dir: [u32; 3],
+    pub(super) inv: [u32; 3],
 }
 
 impl Ray {
-    fn new(extent: f32, orig: [f32; 3], dir: [f32; 3]) -> Self {
+    pub(super) fn new(extent: f32, orig: [f32; 3], dir: [f32; 3]) -> Self {
         Self::with_inv(
             extent,
             orig,
@@ -565,7 +601,7 @@ impl Ray {
         )
     }
 
-    fn with_inv(extent: f32, orig: [f32; 3], dir: [f32; 3], inv: [f32; 3]) -> Self {
+    pub(super) fn with_inv(extent: f32, orig: [f32; 3], dir: [f32; 3], inv: [f32; 3]) -> Self {
         Self {
             extent: extent.to_bits(),
             orig: orig.map(f32::to_bits),
@@ -575,17 +611,26 @@ impl Ray {
     }
 }
 
-fn make_tsharp(base_addr: u64, size_42: u64, grow: u8, sort: bool, ty: u8) -> [u32; 4] {
+pub(super) fn make_tsharp(
+    base_addr: u64,
+    size_42: u64,
+    grow: u8,
+    sort: bool,
+    tri_mode1: bool,
+    ty: u8,
+) -> [u32; 4] {
     let base_40 = base_addr >> 8;
     [
         base_40 as u32,
         (((base_40 >> 32) as u32) & 0xFF) | (u32::from(grow) << 23) | (u32::from(sort) << 31),
         size_42 as u32,
-        (((size_42 >> 32) as u32) & 0x3FF) | (u32::from(ty & 0xF) << 28),
+        (((size_42 >> 32) as u32) & 0x3FF)
+            | (u32::from(tri_mode1) << 24)
+            | (u32::from(ty & 0xF) << 28),
     ]
 }
 
-fn f32_aabb(lo: [f32; 3], hi: [f32; 3]) -> ([u32; 3], [u32; 3]) {
+pub(super) fn f32_aabb(lo: [f32; 3], hi: [f32; 3]) -> ([u32; 3], [u32; 3]) {
     (lo.map(f32::to_bits), hi.map(f32::to_bits))
 }
 
@@ -593,7 +638,7 @@ fn f16_aabb(lo: [f32; 3], hi: [f32; 3]) -> ([u16; 3], [u16; 3]) {
     (lo.map(f32_to_f16), hi.map(f32_to_f16))
 }
 
-fn put_box32(
+pub(super) fn put_box32(
     words: &mut [u32],
     gran: usize,
     children: [u32; 4],
@@ -627,8 +672,17 @@ fn put_box16(
     ((gran as u64) << 3) | 4
 }
 
+fn put_tri_node(words: &mut [u32], gran: usize, verts: [[u32; 3]; 5], tri_id: u32) -> [u64; 4] {
+    let off = gran * 16;
+    for (vi, v) in verts.iter().enumerate() {
+        words[off + vi * 3..off + vi * 3 + 3].copy_from_slice(v);
+    }
+    words[off + 15] = tri_id;
+    std::array::from_fn(|tag| ((gran as u64) << 3) | tag as u64)
+}
+
 fn build_synthetic_bvh(bvh_base: u64) -> (Vec<u8>, BTreeMap<u64, u32>, Nodes) {
-    let mut words = vec![0x5A5A_5A5Au32; 24 * 16];
+    let mut words = vec![0x5A5A_5A5Au32; 28 * 16];
 
     let four = put_box32(
         &mut words,
@@ -745,6 +799,55 @@ fn build_synthetic_bvh(bvh_base: u64) -> (Vec<u8>, BTreeMap<u64, u32>, Nodes) {
         ],
     );
 
+    let tri_quad = put_tri_node(
+        &mut words,
+        16,
+        [
+            [0.0f32, 0.0, 1.0].map(f32::to_bits),
+            [2.0f32, 0.0, 1.0].map(f32::to_bits),
+            [0.0f32, 2.0, 1.0].map(f32::to_bits),
+            [2.0f32, 2.0, 1.0].map(f32::to_bits),
+            [-2.0f32, 2.0, 1.0].map(f32::to_bits),
+        ],
+        0x0F_04_06_09,
+    );
+    let tri_degen = put_tri_node(
+        &mut words,
+        17,
+        [
+            [0.0f32, 0.0, 1.0].map(f32::to_bits),
+            [1.0f32, 1.0, 1.0].map(f32::to_bits),
+            [2.0f32, 2.0, 1.0].map(f32::to_bits),
+            [0; 3],
+            [0; 3],
+        ],
+        0x0909_0909,
+    )[0];
+    let tri_nan = put_tri_node(
+        &mut words,
+        18,
+        [
+            [0x7FC0_0001, 0, 1.0f32.to_bits()],
+            [2.0f32.to_bits(), 0, 1.0f32.to_bits()],
+            [0, 2.0f32.to_bits(), 1.0f32.to_bits()],
+            [0; 3],
+            [0; 3],
+        ],
+        0x1234_5678,
+    )[0];
+    let tri_oblique = put_tri_node(
+        &mut words,
+        19,
+        [
+            [3.0f32, 7.0, 47.0].map(f32::to_bits),
+            [4.0f32, 7.0, 47.0].map(f32::to_bits),
+            [3.0f32, 8.0, 47.0].map(f32::to_bits),
+            [0; 3],
+            [0; 3],
+        ],
+        0x0000_0009,
+    )[0];
+
     let mut mem = BTreeMap::new();
     for (i, &w) in words.iter().enumerate() {
         mem.insert(bvh_base + (i * 4) as u64, w);
@@ -760,9 +863,14 @@ fn build_synthetic_bvh(bvh_base: u64) -> (Vec<u8>, BTreeMap<u64, u32>, Nodes) {
         range,
         b16,
         b16_nan,
-        oob_b32_straddle: (15u64 << 3) | 5,
-        oob_b16_in_space: (16u64 << 3) | 4,
-        oob_b32_in_space: (18u64 << 3) | 5,
+        tri_quad,
+        tri_degen,
+        tri_nan,
+        tri_oblique,
+        oob_b32_straddle: (19u64 << 3) | 5,
+        oob_b16_in_space: (20u64 << 3) | 4,
+        oob_tri_in_space: (20u64 << 3) | 0,
+        oob_b32_in_space: (22u64 << 3) | 5,
     };
     (bytes, mem, nodes)
 }
@@ -907,16 +1015,67 @@ fn build_64_a32_rays(n: &Nodes) -> Vec<(u64, Ray)> {
                 [0.0, 0.0, 1.0],
             ),
         ),
-        // In-space OOB Size & non-box node types (all return invalid [0xFFFF_FFFF; 4]).
+        // In-space OOB Size & out-of-scope user node types (return invalid [0xFFFF_FFFF; 4]).
         (n.oob_b32_straddle, z),
         (n.oob_b16_in_space, z),
+        (n.oob_tri_in_space, z),
         (n.oob_b32_in_space, z),
-        ((0u64 << 3) | 0, z),
-        ((0u64 << 3) | 1, z),
-        ((0u64 << 3) | 2, z),
-        ((0u64 << 3) | 3, z),
         ((0u64 << 3) | 6, z),
         ((0u64 << 3) | 7, z),
+        // Triangle nodes (tags 0..=3, front/back, shared edge, degenerate, T1/T2, +inf extent, oblique).
+        (
+            n.tri_quad[0],
+            Ray::new(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            n.tri_quad[1],
+            Ray::new(10.0, [1.5, 1.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            n.tri_quad[2],
+            Ray::new(10.0, [0.5, 1.9, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            n.tri_quad[3],
+            Ray::new(10.0, [-0.5, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            n.tri_quad[0],
+            Ray::new(10.0, [0.5, 0.5, 2.0], [0.0, 0.0, -1.0]),
+        ),
+        (
+            n.tri_quad[0],
+            Ray::new(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            n.tri_quad[1],
+            Ray::new(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            n.tri_quad[0],
+            Ray::new(f32::INFINITY, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            n.tri_quad[0],
+            Ray::new(0.5, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            n.tri_quad[0],
+            Ray::new(10.0, [0.5, 0.5, 1.0], [1.0, 0.0, 0.0]),
+        ),
+        (
+            n.tri_degen,
+            Ray::new(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (n.tri_nan, Ray::new(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0])),
+        (
+            n.tri_quad[0],
+            Ray::with_inv(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+        ),
+        (
+            n.tri_oblique,
+            Ray::new(2.0, [0.0, 0.0, 0.0], [3.0, 7.0, 47.0]),
+        ),
     ];
     // Fill remaining slots up to 64 with varied oblique rays across box32 & box16.
     let mut k = 0usize;
@@ -953,10 +1112,10 @@ fn build_64_a16_rays(n: &Nodes) -> Vec<(u64, Ray)> {
         n.four,
         n.rev,
         n.tie,
-        n.tie_tricky,
-        n.special,
-        n.edge,
         n.b16,
+        n.tri_quad[0],
+        n.tri_quad[1],
+        n.tri_quad[2],
         n.oob_b16_in_space,
     ];
     for lane in 0..LANES as usize {
@@ -1251,4 +1410,176 @@ fn ref_box_intersect(
         }
     }
     pairs.map(|(_, p)| p)
+}
+
+pub(super) fn ref_tri_intersect(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: Ray,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let invalid = spec.invalid.unwrap();
+    if (tsharp[3] >> 28) != 8 {
+        return invalid;
+    }
+    let base_addr = (u64::from(tsharp[0]) | (u64::from(tsharp[1] & 0xFF) << 32)) << 8;
+    let size_42 = u64::from(tsharp[2]) | (u64::from(tsharp[3] & 0x3FF) << 32);
+    let tri_mode1 = ((tsharp[3] >> 24) & 1) != 0;
+
+    let ty = ((ptr as u32) >> spec.type_shift.unwrap()) & spec.type_mask.unwrap();
+    let tri_idx = ty.wrapping_sub(spec.tri_node_type.unwrap());
+    if tri_idx >= 4 {
+        return invalid;
+    }
+    let granule = u64::from(spec.granule_bytes.unwrap());
+    let node_size = u64::from(spec.tri_size.unwrap());
+    let gran_idx = ptr >> spec.index_shift.unwrap();
+    let Some(last_idx) = gran_idx.checked_add(node_size / granule - 1) else {
+        return invalid;
+    };
+    if last_idx > size_42 {
+        return invalid;
+    }
+    let Some(node_addr) = base_addr.checked_add(gran_idx * granule) else {
+        return invalid;
+    };
+    if node_addr
+        .checked_add(node_size)
+        .is_none_or(|e| e > (1u64 << 48))
+    {
+        return invalid;
+    }
+
+    let v_base = spec.tri_vertex_offsets.unwrap();
+    let v_all = [
+        v_base[0],
+        v_base[1],
+        v_base[2],
+        v_base[2] + 12,
+        v_base[2] + 24,
+    ];
+    let tri_offs = match tri_idx {
+        0 => [v_all[0], v_all[1], v_all[2]],
+        1 => [v_all[1], v_all[3], v_all[2]],
+        2 => [v_all[2], v_all[3], v_all[4]],
+        _ => [v_all[2], v_all[4], v_all[0]],
+    };
+    let load_v = |off: u32| -> [u32; 3] {
+        std::array::from_fn(|a| {
+            mem.get(&(node_addr + u64::from(off + 4 * a as u32)))
+                .copied()
+                .unwrap_or(0)
+        })
+    };
+    let va = load_v(tri_offs[0]);
+    let vb = load_v(tri_offs[1]);
+    let vc = load_v(tri_offs[2]);
+    let tri_id_word = mem
+        .get(&(node_addr + u64::from(spec.tri_id_offset.unwrap())))
+        .copied()
+        .unwrap_or(0);
+
+    let abs_d = ray.dir.map(|d| ref_canon(d) & 0x7FFF_FFFF);
+    let mut kz = 0usize;
+    if abs_d[1] > abs_d[kz] {
+        kz = 1;
+    }
+    if abs_d[2] > abs_d[kz] {
+        kz = 2;
+    }
+    let mut kx = (kz + 1) % 3;
+    let mut ky = (kz + 2) % 3;
+    if (ref_canon(ray.dir[kz]) & 0x8000_0000) != 0 {
+        std::mem::swap(&mut kx, &mut ky);
+    }
+
+    let non_fin = |x: u32| (x & 0x7FFF_FFFF) >= POS_INF;
+    let t12_bad = ref_is_nan(ray.extent)
+        || ray.orig.iter().any(|&x| non_fin(x))
+        || ray.dir.iter().any(|&x| non_fin(x))
+        || va.iter().any(|&x| non_fin(x))
+        || vb.iter().any(|&x| non_fin(x))
+        || vc.iter().any(|&x| non_fin(x))
+        || ref_is_zero(ray.dir[kz])
+        || non_fin(ray.inv[kz])
+        || ref_is_zero(ray.inv[kz]);
+    if t12_bad {
+        return [0; 4];
+    }
+
+    let inv_z = ray.inv[kz];
+    let sx = ref_checked_mul(ray.dir[kx], inv_z);
+    let sy = ref_checked_mul(ray.dir[ky], inv_z);
+    let shear = |v: [u32; 3]| -> [u32; 3] {
+        let tx = ref_checked_sub(v[kx], ray.orig[kx]);
+        let ty = ref_checked_sub(v[ky], ray.orig[ky]);
+        let tz = ref_checked_sub(v[kz], ray.orig[kz]);
+        [
+            ref_checked_sub(tx, ref_checked_mul(sx, tz)),
+            ref_checked_sub(ty, ref_checked_mul(sy, tz)),
+            ref_checked_mul(inv_z, tz),
+        ]
+    };
+    let a = shear(va);
+    let b = shear(vb);
+    let c = shear(vc);
+
+    let u = ref_checked_sub(ref_checked_mul(b[0], c[1]), ref_checked_mul(b[1], c[0]));
+    let v = ref_checked_sub(ref_checked_mul(c[0], a[1]), ref_checked_mul(c[1], a[0]));
+    let w = ref_checked_sub(ref_checked_mul(a[0], b[1]), ref_checked_mul(a[1], b[0]));
+
+    let t_denom = ref_checked_add(ref_checked_add(u, v), w);
+    let t_num = ref_checked_add(
+        ref_checked_add(ref_checked_mul(u, a[2]), ref_checked_mul(v, b[2])),
+        ref_checked_mul(w, c[2]),
+    );
+    let ext_canon = ref_canon(ray.extent);
+    let max_t_num = ref_checked_mul(ext_canon, t_denom & 0x7FFF_FFFF);
+
+    let is_fin = |x: u32| (x & 0x7FFF_FFFF) < POS_INF;
+    let all_fin = is_fin(u)
+        && is_fin(v)
+        && is_fin(w)
+        && is_fin(t_denom)
+        && is_fin(t_num)
+        && !ref_is_nan(max_t_num);
+    let ge0 = |x: u32| (x & 0x8000_0000) == 0;
+    let le0 = |x: u32| (x & 0x8000_0000) != 0 || x == 0;
+    let edges_ok = (ge0(u) && ge0(v) && ge0(w)) || (le0(u) && le0(v) && le0(w));
+    let denom_nz = t_denom != 0;
+    let t_sign_ok = t_num == 0 || ((t_num & 0x8000_0000) == (t_denom & 0x8000_0000));
+    let ext_nonneg = (ext_canon & 0x8000_0000) == 0;
+    let dist_ok = ref_key(t_num & 0x7FFF_FFFF) <= ref_key(max_t_num);
+
+    let hit = all_fin && edges_ok && denom_nz && t_sign_ok && ext_nonneg && dist_ok;
+    if tri_mode1 {
+        let byte = (tri_id_word >> (8 * tri_idx)) & 0xFF;
+        let sel = |src: u32| match src & 3 {
+            0 => u,
+            1 => v,
+            2 => w,
+            _ => 0,
+        };
+        [t_num, t_denom, sel(byte), sel(byte >> 2)]
+    } else {
+        [t_num, t_denom, tri_id_word, u32::from(hit)]
+    }
+}
+
+fn ref_bvh_intersect(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: Ray,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let ty = ((ptr as u32) >> spec.type_shift.unwrap()) & spec.type_mask.unwrap();
+    if ty == spec.box16_node_type.unwrap() || ty == spec.box_node_type.unwrap() {
+        ref_box_intersect(spec, mem, ptr, ray, tsharp)
+    } else if ty.wrapping_sub(spec.tri_node_type.unwrap()) < 4 {
+        ref_tri_intersect(spec, mem, ptr, ray, tsharp)
+    } else {
+        spec.invalid.unwrap()
+    }
 }

@@ -155,8 +155,6 @@ impl BvhSpec {
     /// `triangle` (tags `0..=3`, 64 B) layouts with 64-byte pointer granules,
     /// `0xFFFF_FFFF` empty/miss/invalid sentinels, ascending child-index
     /// tie-breaking and unsorted ordering, and fixed growth allowance `A = 4`.
-    /// Note: BV2 lowers `box16` and `box32` nodes; triangle nodes (`0..=3`)
-    /// are wired in BV3.
     pub const fn rdna2_public_spec() -> Self {
         Self {
             granule_bytes: Some(64),
@@ -242,8 +240,8 @@ pub enum BvhMode {
     /// closed with `"bvh node spec"` rather than falling through to
     /// [`Self::StubMiss`]. Complete specifications (such as
     /// [`BvhSpec::rdna2_public_spec`]) emit a single out-of-line `DontInline`
-    /// software helper per module for `box16` / `box32` nodes (triangle nodes
-    /// `0..=3` are wired in BV3).
+    /// software helper per module for `box16` / `box32` and triangle (`0..=3`)
+    /// nodes.
     Software(BvhSpec),
 }
 

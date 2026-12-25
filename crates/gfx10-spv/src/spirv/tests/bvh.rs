@@ -295,6 +295,7 @@ enum Ptr {
     Push(Vec<u32>),
     Input(u32),
     Phys(u64),
+    Scratch(Option<u32>),
 }
 
 #[derive(Clone, Debug)]
@@ -313,6 +314,7 @@ struct Env {
     push: Vec<u32>,
     tid: [u32; 3],
     memory: BTreeMap<u64, u32>,
+    scratch: HashMap<u32, u32>,
     phys_loads: Vec<u64>,
     float_ops_checked: usize,
 }
@@ -323,6 +325,7 @@ impl Env {
             push,
             tid,
             memory,
+            scratch: HashMap::new(),
             phys_loads: Vec::new(),
             float_ops_checked: 0,
         }
@@ -391,6 +394,9 @@ fn run_spirv(words: &[u32], env: &mut Env) {
                 }
             }
             59 => {
+                if a[2] == 7 {
+                    continue;
+                }
                 let val = match a[2] {
                     9 => {
                         let Type::Pointer(9, st) = types[&a[0]] else {
@@ -489,6 +495,11 @@ fn exec_fn(
                     regs.insert(a[1], ret);
                 }
             }
+            59 => {
+                // Function-scope OpVariable (scratch array).
+                assert_eq!(a[2], 7, "unsupported function OpVariable storage class");
+                regs.insert(a[1], Val::Ptr(Ptr::Scratch(None)));
+            }
             61 => {
                 let Val::Ptr(ptr) = &regs[&a[2]] else {
                     panic!("load non-ptr");
@@ -522,24 +533,36 @@ fn exec_fn(
                         let word = env.memory.get(addr).copied().unwrap_or(0);
                         Val::Bits(u64::from(word), 32)
                     }
+                    Ptr::Scratch(Some(idx)) => {
+                        let word = env.scratch.get(idx).copied().unwrap_or(0);
+                        Val::Bits(u64::from(word), 32)
+                    }
+                    Ptr::Scratch(None) => panic!("load whole scratch array"),
                 };
                 regs.insert(a[1], v);
             }
-            62 => {
-                let Val::Ptr(Ptr::Phys(addr)) = regs[&a[0]] else {
-                    panic!("store non-phys");
-                };
-                env.memory.insert(addr, regs[&a[1]].u32());
-            }
-            65 => {
-                let Val::Ptr(Ptr::Push(mut path)) = regs[&a[2]].clone() else {
-                    panic!("access chain non-push");
-                };
-                for idx_id in &a[3..] {
-                    path.push(regs[idx_id].u32());
+            62 => match regs[&a[0]] {
+                Val::Ptr(Ptr::Phys(addr)) => {
+                    env.memory.insert(addr, regs[&a[1]].u32());
                 }
-                regs.insert(a[1], Val::Ptr(Ptr::Push(path)));
-            }
+                Val::Ptr(Ptr::Scratch(Some(idx))) => {
+                    env.scratch.insert(idx, regs[&a[1]].u32());
+                }
+                _ => panic!("store non-phys/scratch"),
+            },
+            65 => match regs[&a[2]].clone() {
+                Val::Ptr(Ptr::Push(mut path)) => {
+                    for idx_id in &a[3..] {
+                        path.push(regs[idx_id].u32());
+                    }
+                    regs.insert(a[1], Val::Ptr(Ptr::Push(path)));
+                }
+                Val::Ptr(Ptr::Scratch(None)) => {
+                    let idx = regs[&a[3]].u32();
+                    regs.insert(a[1], Val::Ptr(Ptr::Scratch(Some(idx))));
+                }
+                _ => panic!("access chain non-push/scratch"),
+            },
             80 => {
                 let elems = a[2..].iter().map(|id| regs[id].clone()).collect();
                 regs.insert(a[1], Val::Comp(elems));
@@ -3429,10 +3452,14 @@ fn software_bvh_oob_size_va48_bad_type_nonbox_and_exec_emit_zero_loads() {
         "straddling box32 past Size must execute zero loads, saw {loads_b32_oob:X?}"
     );
 
-    // Every OOB / bad-descriptor / non-box / 48-bit-wrap case MUST return invalid
-    // with ZERO physical memory loads!
+    // Every OOB / bad-descriptor / out-of-scope user node / 48-bit-wrap case
+    // MUST return invalid with ZERO physical memory loads!
     let zero_load_cases: [(&str, u64, [u32; 4]); 10] = [
         ("box16_past_size", (3u64 << 3) | 4, t_size2),
+        ("tri_tag0_past_size", (3u64 << 3) | 0, t_size2),
+        ("tri_tag1_past_size", (3u64 << 3) | 1, t_size2),
+        ("tri_tag2_past_size", (3u64 << 3) | 2, t_size2),
+        ("tri_tag3_past_size", (3u64 << 3) | 3, t_size2),
         ("ptr64_u64_overflow_idx", 0xFFFF_FFFF_FFFF_FFF5, t_size2),
         (
             "va48_wrap",
@@ -3443,26 +3470,6 @@ fn software_bvh_oob_size_va48_bad_type_nonbox_and_exec_emit_zero_loads() {
             "runtime_bad_tsharp_type",
             ptr_b16,
             make_bvh_tsharp(bvh_base, 16, 0, true, 4),
-        ),
-        (
-            "tri_tag_0_bv3",
-            (2u64 << 3) | 0,
-            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
-        ),
-        (
-            "tri_tag_1_bv3",
-            (2u64 << 3) | 1,
-            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
-        ),
-        (
-            "tri_tag_2_bv3",
-            (2u64 << 3) | 2,
-            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
-        ),
-        (
-            "tri_tag_3_bv3",
-            (2u64 << 3) | 3,
-            make_bvh_tsharp(bvh_base, 16, 0, true, 8),
         ),
         (
             "user_instance_tag_6",
@@ -3485,7 +3492,7 @@ fn software_bvh_oob_size_va48_bad_type_nonbox_and_exec_emit_zero_loads() {
         );
         assert_eq!(
             got,
-            ref_box_intersect(spec, &mem, ptr, ray, tsharp),
+            ref_bvh_intersect(spec, &mem, ptr, ray, tsharp),
             "{name}"
         );
     }
@@ -3559,5 +3566,1349 @@ fn software_bvh_oob_size_va48_bad_type_nonbox_and_exec_emit_zero_loads() {
                 env.phys_loads
             );
         }
+    }
+    // Same EXEC-masked check on a triangle node: even lanes hit, odd lanes keep
+    // SENTINELS and execute ZERO physical memory loads!
+    let ptr_tri = write_tri_node(
+        &mut mem,
+        bvh_base,
+        6,
+        [
+            [-1.0, -1.0, 1.0],
+            [2.0, -1.0, 1.0],
+            [-1.0, 2.0, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x0000_0709,
+    )[0];
+    let push_tri = pack_bvh_push(out_addr, t_ok, ptr_tri, ray, false, false);
+    let want_tri = ref_tri_intersect(spec, &mem, ptr_tri, ray, t_ok);
+    assert_eq!(want_tri[3], 1, "active triangle lane must hit");
+    for lane in 0..4u32 {
+        let mut env = Env::new(push_tri.clone(), [lane, 0, 0], mem.clone());
+        run_spirv(&exec_mod.words, &mut env);
+        let got: [u32; 4] = std::array::from_fn(|i| {
+            env.memory
+                .get(&(out_addr + 4 * i as u64))
+                .copied()
+                .expect("exec tri store")
+        });
+        if lane % 2 == 0 {
+            assert_eq!(got, want_tri, "active tri lane {lane}");
+            assert!(
+                !env.phys_loads.is_empty(),
+                "active tri lane {lane} must load node"
+            );
+        } else {
+            assert_eq!(
+                got, SENTINELS,
+                "inactive tri lane {lane} must preserve sentinels"
+            );
+            assert!(
+                env.phys_loads.is_empty(),
+                "inactive tri lane {lane} must execute zero physical loads, saw {:X?}",
+                env.phys_loads
+            );
+        }
+    }
+}
+
+// ============================================================================
+// RFC 0017 BV3: Watertight triangle oracle, independent naive cross-check,
+// differential tests (modes 0 & 1, tags 0..=3, T1-T3), 4,096-ray shared-edge
+// watertightness fan, and 2-level BVH stack-walk proof.
+// ============================================================================
+
+fn make_bvh_tsharp_mode(
+    base_addr: u64,
+    size_42: u64,
+    grow: u8,
+    sort: bool,
+    tri_mode1: bool,
+    ty: u8,
+) -> [u32; 4] {
+    let mut t = make_bvh_tsharp(base_addr, size_42, grow, sort, ty);
+    if tri_mode1 {
+        t[3] |= 1u32 << 24;
+    }
+    t
+}
+
+fn write_tri_node(
+    mem: &mut BTreeMap<u64, u32>,
+    base_addr: u64,
+    granule_idx: u64,
+    verts: [[f32; 3]; 5],
+    tri_id: u32,
+) -> [u64; 4] {
+    let addr = base_addr + granule_idx * 64;
+    for (vi, v) in verts.iter().enumerate() {
+        for (a, &c) in v.iter().enumerate() {
+            mem.insert(addr + (vi * 12 + a * 4) as u64, c.to_bits());
+        }
+    }
+    mem.insert(addr + 60, tri_id);
+    std::array::from_fn(|tag| (granule_idx << 3) | tag as u64)
+}
+
+fn write_tri_node_bits(
+    mem: &mut BTreeMap<u64, u32>,
+    base_addr: u64,
+    granule_idx: u64,
+    verts: [[u32; 3]; 5],
+    tri_id: u32,
+) -> [u64; 4] {
+    let addr = base_addr + granule_idx * 64;
+    for (vi, v) in verts.iter().enumerate() {
+        for (a, &bits) in v.iter().enumerate() {
+            mem.insert(addr + (vi * 12 + a * 4) as u64, bits);
+        }
+    }
+    mem.insert(addr + 60, tri_id);
+    std::array::from_fn(|tag| (granule_idx << 3) | tag as u64)
+}
+
+/// Pure-Rust RFC 0017 §5.4–§5.6 triangle intersection oracle.
+fn ref_tri_intersect(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let invalid = spec.invalid.unwrap();
+    if (tsharp[3] >> 28) != 8 {
+        return invalid;
+    }
+    let base_40 = u64::from(tsharp[0]) | (u64::from(tsharp[1] & 0xFF) << 32);
+    let base_addr = base_40 << 8;
+    let size_42 = u64::from(tsharp[2]) | (u64::from(tsharp[3] & 0x3FF) << 32);
+    let tri_mode1 = ((tsharp[3] >> 24) & 1) != 0;
+
+    let ty = ((ptr as u32) >> spec.type_shift.unwrap()) & spec.type_mask.unwrap();
+    let tri_idx = ty.wrapping_sub(spec.tri_node_type.unwrap());
+    if tri_idx >= 4 {
+        return invalid;
+    }
+    let granule = u64::from(spec.granule_bytes.unwrap());
+    let node_size = u64::from(spec.tri_size.unwrap());
+    let granules = node_size / granule;
+    let gran_idx = ptr >> spec.index_shift.unwrap();
+    let Some(last_idx) = gran_idx.checked_add(granules - 1) else {
+        return invalid;
+    };
+    if last_idx > size_42 {
+        return invalid;
+    }
+    let byte_off = gran_idx * granule;
+    let Some(node_addr) = (if spec.pointer_base_relative.unwrap() {
+        base_addr.checked_add(byte_off)
+    } else {
+        Some(byte_off)
+    }) else {
+        return invalid;
+    };
+    if node_addr
+        .checked_add(node_size)
+        .is_none_or(|e| e > (1u64 << 48))
+    {
+        return invalid;
+    }
+
+    let v_base = spec.tri_vertex_offsets.unwrap();
+    let v_all = [
+        v_base[0],
+        v_base[1],
+        v_base[2],
+        v_base[2] + 12,
+        v_base[2] + 24,
+    ];
+    let tri_offs = match tri_idx {
+        0 => [v_all[0], v_all[1], v_all[2]],
+        1 => [v_all[1], v_all[3], v_all[2]],
+        2 => [v_all[2], v_all[3], v_all[4]],
+        _ => [v_all[2], v_all[4], v_all[0]],
+    };
+    let load_v = |off: u32| -> [u32; 3] {
+        std::array::from_fn(|a| {
+            mem.get(&(node_addr + u64::from(off + 4 * a as u32)))
+                .copied()
+                .unwrap_or(0)
+        })
+    };
+    let va = load_v(tri_offs[0]);
+    let vb = load_v(tri_offs[1]);
+    let vc = load_v(tri_offs[2]);
+    let tri_id_word = mem
+        .get(&(node_addr + u64::from(spec.tri_id_offset.unwrap())))
+        .copied()
+        .unwrap_or(0);
+
+    // Dominant axis kz on |dir| keys (lowest index on tie).
+    let abs_d = ray.dir.map(|d| ref_canon(d) & 0x7FFF_FFFF);
+    let mut kz = 0usize;
+    if abs_d[1] > abs_d[kz] {
+        kz = 1;
+    }
+    if abs_d[2] > abs_d[kz] {
+        kz = 2;
+    }
+    let mut kx = (kz + 1) % 3;
+    let mut ky = (kz + 2) % 3;
+    if (ref_canon(ray.dir[kz]) & 0x8000_0000) != 0 {
+        std::mem::swap(&mut kx, &mut ky);
+    }
+
+    // T1 & T2 guards.
+    let non_fin = |x: u32| (x & 0x7FFF_FFFF) >= BVH_POS_INF;
+    let t12_bad = ref_is_nan(ray.extent)
+        || ray.orig.iter().any(|&x| non_fin(x))
+        || ray.dir.iter().any(|&x| non_fin(x))
+        || va.iter().any(|&x| non_fin(x))
+        || vb.iter().any(|&x| non_fin(x))
+        || vc.iter().any(|&x| non_fin(x))
+        || ref_is_zero(ray.dir[kz])
+        || non_fin(ray.inv[kz])
+        || ref_is_zero(ray.inv[kz]);
+    if t12_bad {
+        return [0, 0, 0, 0];
+    }
+
+    let inv_z = ray.inv[kz];
+    let sx = ref_checked_mul(ray.dir[kx], inv_z);
+    let sy = ref_checked_mul(ray.dir[ky], inv_z);
+
+    let shear = |v: [u32; 3]| -> [u32; 3] {
+        let tx = ref_checked_sub(v[kx], ray.orig[kx]);
+        let ty = ref_checked_sub(v[ky], ray.orig[ky]);
+        let tz = ref_checked_sub(v[kz], ray.orig[kz]);
+        let xs = ref_checked_sub(tx, ref_checked_mul(sx, tz));
+        let ys = ref_checked_sub(ty, ref_checked_mul(sy, tz));
+        let zs = ref_checked_mul(inv_z, tz);
+        [xs, ys, zs]
+    };
+    let a = shear(va);
+    let b = shear(vb);
+    let c = shear(vc);
+
+    let u = ref_checked_sub(ref_checked_mul(b[0], c[1]), ref_checked_mul(b[1], c[0]));
+    let v = ref_checked_sub(ref_checked_mul(c[0], a[1]), ref_checked_mul(c[1], a[0]));
+    let w = ref_checked_sub(ref_checked_mul(a[0], b[1]), ref_checked_mul(a[1], b[0]));
+
+    let t_denom = ref_checked_add(ref_checked_add(u, v), w);
+    let t_num = ref_checked_add(
+        ref_checked_add(ref_checked_mul(u, a[2]), ref_checked_mul(v, b[2])),
+        ref_checked_mul(w, c[2]),
+    );
+
+    let ext_canon = ref_canon(ray.extent);
+    let abs_t_denom = t_denom & 0x7FFF_FFFF;
+    let max_t_num = ref_checked_mul(ext_canon, abs_t_denom);
+
+    let is_fin = |x: u32| (x & 0x7FFF_FFFF) < BVH_POS_INF;
+    let all_fin = is_fin(u)
+        && is_fin(v)
+        && is_fin(w)
+        && is_fin(t_denom)
+        && is_fin(t_num)
+        && !ref_is_nan(max_t_num);
+    let ge0 = |x: u32| (x & 0x8000_0000) == 0;
+    let le0 = |x: u32| (x & 0x8000_0000) != 0 || x == 0;
+    let edges_ok = (ge0(u) && ge0(v) && ge0(w)) || (le0(u) && le0(v) && le0(w));
+    let denom_nz = t_denom != 0;
+    let t_sign_ok = t_num == 0 || ((t_num & 0x8000_0000) == (t_denom & 0x8000_0000));
+    let ext_nonneg = (ext_canon & 0x8000_0000) == 0;
+    let dist_ok = ref_key(t_num & 0x7FFF_FFFF) <= ref_key(max_t_num);
+
+    let hit = all_fin && edges_ok && denom_nz && t_sign_ok && ext_nonneg && dist_ok;
+    if tri_mode1 {
+        let byte = (tri_id_word >> (8 * tri_idx)) & 0xFF;
+        let sel = |src: u32| match src & 3 {
+            0 => u,
+            1 => v,
+            2 => w,
+            _ => 0,
+        };
+        [t_num, t_denom, sel(byte), sel(byte >> 2)]
+    } else {
+        [t_num, t_denom, tri_id_word, u32::from(hit)]
+    }
+}
+
+/// Unified RFC 0017 §5 BVH oracle covering `box16`, `box32`, and `triangle` (`0..=3`).
+fn ref_bvh_intersect(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let ty = ((ptr as u32) >> spec.type_shift.unwrap()) & spec.type_mask.unwrap();
+    if ty == spec.box16_node_type.unwrap() || ty == spec.box_node_type.unwrap() {
+        ref_box_intersect(spec, mem, ptr, ray, tsharp)
+    } else if ty.wrapping_sub(spec.tri_node_type.unwrap()) < 4 {
+        ref_tri_intersect(spec, mem, ptr, ray, tsharp)
+    } else {
+        spec.invalid.unwrap()
+    }
+}
+
+/// Independent naive triangle oracle (RFC 0017 §8.3) written with explicit
+/// axis-table lookup and float-sign checks on finite values to cross-check
+/// `ref_tri_intersect`.
+fn naive_tri_intersect(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let invalid = spec.invalid.unwrap();
+    if (tsharp[3] >> 28) != 8 {
+        return invalid;
+    }
+    let tag = (ptr & 7) as usize;
+    if tag >= 4 {
+        return invalid;
+    }
+    let base_addr = (u64::from(tsharp[0]) | (u64::from(tsharp[1] & 0xFF) << 32)) << 8;
+    let size_42 = u64::from(tsharp[2]) | (u64::from(tsharp[3] & 0x3FF) << 32);
+    let gran_idx = ptr >> 3;
+    if gran_idx > size_42 {
+        return invalid;
+    }
+    let Some(node_addr) = base_addr.checked_add(gran_idx * 64) else {
+        return invalid;
+    };
+    if node_addr.checked_add(64).is_none_or(|e| e > (1u64 << 48)) {
+        return invalid;
+    }
+
+    let verts5: [[u32; 3]; 5] = std::array::from_fn(|vi| {
+        std::array::from_fn(|a| {
+            mem.get(&(node_addr + (vi * 12 + a * 4) as u64))
+                .copied()
+                .unwrap_or(0)
+        })
+    });
+    let tri_table = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
+    let [i0, i1, i2] = tri_table[tag];
+    let tris = [verts5[i0], verts5[i1], verts5[i2]];
+    let tri_id = mem.get(&(node_addr + 60)).copied().unwrap_or(0);
+
+    // Dominant axis via key comparison.
+    let k = ray.dir.map(|d| ref_key(ref_canon(d) & 0x7FFF_FFFF));
+    let kz = if k[0] >= k[1] && k[0] >= k[2] {
+        0
+    } else if k[1] >= k[2] {
+        1
+    } else {
+        2
+    };
+    let (kx, ky) = match (kz, (ref_canon(ray.dir[kz]) & 0x8000_0000) != 0) {
+        (0, false) => (1, 2),
+        (0, true) => (2, 1),
+        (1, false) => (2, 0),
+        (1, true) => (0, 2),
+        (_, false) => (0, 1),
+        (_, true) => (1, 0),
+    };
+
+    let any_bad_t12 = ref_is_nan(ray.extent)
+        || ray.orig.iter().any(|&x| ref_is_nan(x) || ref_is_inf(x))
+        || ray.dir.iter().any(|&x| ref_is_nan(x) || ref_is_inf(x))
+        || tris
+            .iter()
+            .flatten()
+            .any(|&x| ref_is_nan(x) || ref_is_inf(x))
+        || ref_is_zero(ray.dir[kz])
+        || ref_is_nan(ray.inv[kz])
+        || ref_is_inf(ray.inv[kz])
+        || ref_is_zero(ray.inv[kz]);
+    if any_bad_t12 {
+        return [0; 4];
+    }
+
+    let inv_z = ray.inv[kz];
+    let sx = ref_checked_mul(ray.dir[kx], inv_z);
+    let sy = ref_checked_mul(ray.dir[ky], inv_z);
+
+    let mut p = [[0u32; 3]; 3];
+    for (ti, v) in tris.iter().enumerate() {
+        let dx = ref_checked_sub(v[kx], ray.orig[kx]);
+        let dy = ref_checked_sub(v[ky], ray.orig[ky]);
+        let dz = ref_checked_sub(v[kz], ray.orig[kz]);
+        p[ti][0] = ref_checked_sub(dx, ref_checked_mul(sx, dz));
+        p[ti][1] = ref_checked_sub(dy, ref_checked_mul(sy, dz));
+        p[ti][2] = ref_checked_mul(inv_z, dz);
+    }
+
+    let e0 = ref_checked_sub(
+        ref_checked_mul(p[1][0], p[2][1]),
+        ref_checked_mul(p[1][1], p[2][0]),
+    );
+    let e1 = ref_checked_sub(
+        ref_checked_mul(p[2][0], p[0][1]),
+        ref_checked_mul(p[2][1], p[0][0]),
+    );
+    let e2 = ref_checked_sub(
+        ref_checked_mul(p[0][0], p[1][1]),
+        ref_checked_mul(p[0][1], p[1][0]),
+    );
+    let det = ref_checked_add(ref_checked_add(e0, e1), e2);
+    let t_scaled = ref_checked_add(
+        ref_checked_add(ref_checked_mul(e0, p[0][2]), ref_checked_mul(e1, p[1][2])),
+        ref_checked_mul(e2, p[2][2]),
+    );
+    let ext_c = ref_canon(ray.extent);
+    let upper = ref_checked_mul(ext_c, det & 0x7FFF_FFFF);
+
+    let hit = if [e0, e1, e2, det, t_scaled]
+        .iter()
+        .any(|&x| ref_is_nan(x) || ref_is_inf(x))
+        || ref_is_nan(upper)
+        || det == 0
+        || f32::from_bits(ext_c) < 0.0
+    {
+        false
+    } else {
+        let (f0, f1, f2) = (f32::from_bits(e0), f32::from_bits(e1), f32::from_bits(e2));
+        let (fd, ft) = (f32::from_bits(det), f32::from_bits(t_scaled));
+        let edges = (f0 >= 0.0 && f1 >= 0.0 && f2 >= 0.0) || (f0 <= 0.0 && f1 <= 0.0 && f2 <= 0.0);
+        let sign = ft == 0.0 || (ft > 0.0) == (fd > 0.0);
+        let dist = ft.abs() <= f32::from_bits(upper);
+        edges && sign && dist
+    };
+
+    if ((tsharp[3] >> 24) & 1) != 0 {
+        let b = (tri_id >> (tag * 8)) & 0xFF;
+        let pick = |s: u32| [e0, e1, e2, 0][(s & 3) as usize];
+        [t_scaled, det, pick(b), pick(b >> 2)]
+    } else {
+        [t_scaled, det, tri_id, u32::from(hit)]
+    }
+}
+
+#[test]
+fn software_bvh_triangle_spec_incomplete_or_invalid_fails_closed() {
+    let mut words = Vec::new();
+    init_tsharp_s4_to_7(&mut words, [0x1000, 0, 3, 0x8000_0000]);
+    init_vgprs_zero(&mut words, 1, 11);
+    words.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
+    words.push(0xBF81_0000);
+
+    let full = BvhSpec::rdna2_public_spec();
+    let bad_specs: [(&str, fn(&mut BvhSpec)); 11] = [
+        ("missing_tri_node_type", |s| s.tri_node_type = None),
+        ("missing_tri_size", |s| s.tri_size = None),
+        ("missing_tri_vertex_offsets", |s| {
+            s.tri_vertex_offsets = None
+        }),
+        ("missing_tri_id_offset", |s| s.tri_id_offset = None),
+        ("missing_tri_formula", |s| s.tri_formula = None),
+        ("tri_size_not_granule_multiple", |s| s.tri_size = Some(32)),
+        ("tri_vertex_oob", |s| {
+            s.tri_vertex_offsets = Some([0, 12, 40])
+        }),
+        ("tri_vertex_unaligned", |s| {
+            s.tri_vertex_offsets = Some([2, 12, 24])
+        }),
+        ("tri_id_oob", |s| s.tri_id_offset = Some(64)),
+        ("tri_formula_unsupported", |s| s.tri_formula = Some(1)),
+        ("tri_tag_collides_box16", |s| s.tri_node_type = Some(2)),
+    ];
+    for (name, mutate) in bad_specs {
+        let mut s = full;
+        mutate(&mut s);
+        let prog = build(&words);
+        match emit_compute_with_options(&prog, &no_io(), 0, [1, 1, 1], 0, software_options(s)) {
+            Err(ShaderError::Unsupported { what, .. }) => {
+                assert_eq!(what, "bvh node spec", "{name}");
+            }
+            other => panic!("{name}: expected bvh node spec, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn software_bvh_triangle_differential_matrix_modes_0_and_1() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let module =
+        emit_compute_with_options(&prog, &no_io(), 19, [1, 1, 1], 0, software_options(spec))
+            .expect("emit tri differential");
+    validate_vulkan_spirv("bvh_sw_tri_diff", &module.words);
+
+    // Verify ZERO OpFDiv (136) in emitted module!
+    let mut at = 5;
+    while at < module.words.len() {
+        let count = (module.words[at] >> 16) as usize;
+        let op = module.words[at] & 0xFFFF;
+        assert_ne!(op, 136, "software BVH helper must emit ZERO OpFDiv!");
+        at += count;
+    }
+
+    let bvh_base = 0x0000_0001_0000_4000u64;
+    let mut mem = BTreeMap::new();
+
+    // Node 0: 4 compressed triangles (tags 0..=3) sharing v0..v4 with distinct
+    // per-tag swizzles in triangle_id:
+    //   byte 0 (tag 0): 0x09 (I_SRC=1 -> V, J_SRC=2 -> W, identity)
+    //   byte 1 (tag 1): 0x06 (I_SRC=2 -> W, J_SRC=1 -> V, swapped)
+    //   byte 2 (tag 2): 0x04 (I_SRC=0 -> U, J_SRC=1 -> V)
+    //   byte 3 (tag 3): 0x0F (I_SRC=3 -> 0, J_SRC=3 -> 0, out-of-range clamp)
+    let tri_id_swiz = 0x0F_04_06_09u32;
+    let t_quad = write_tri_node(
+        &mut mem,
+        bvh_base,
+        0,
+        [
+            [0.0, 0.0, 1.0],  // v0
+            [2.0, 0.0, 1.0],  // v1
+            [0.0, 2.0, 1.0],  // v2
+            [2.0, 2.0, 1.0],  // v3
+            [-2.0, 2.0, 1.0], // v4
+        ],
+        tri_id_swiz,
+    );
+    // Node 1: Degenerate (collinear) triangle on tag 0, zero-area coincident on tag 1.
+    let t_degen = write_tri_node(
+        &mut mem,
+        bvh_base,
+        1,
+        [
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [2.0, 2.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ],
+        0x0909_0909,
+    );
+    // Node 2: NaN vertex (tag 0) and Inf vertex (tag 1 -> uses v3).
+    let t_special_v = write_tri_node_bits(
+        &mut mem,
+        bvh_base,
+        2,
+        [
+            [0x7FC0_0001, 0, 1.0f32.to_bits()],
+            [2.0f32.to_bits(), 0, 1.0f32.to_bits()],
+            [0, 2.0f32.to_bits(), 1.0f32.to_bits()],
+            [f32::INFINITY.to_bits(), 2.0f32.to_bits(), 1.0f32.to_bits()],
+            [0; 3],
+        ],
+        0x1234_5678,
+    );
+    // Node 3: Huge coordinates triggering T3 product overflow (mul Row 5 -> Inf, hit_status=0).
+    let huge = f32::from_bits(0x6000_0000); // 2^65 -> huge*huge overflows Row 5!
+    let t_overflow = write_tri_node(
+        &mut mem,
+        bvh_base,
+        3,
+        [
+            [0.0, 0.0, 1.0],
+            [huge, 0.0, 1.0],
+            [0.0, huge, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x0909_0909,
+    );
+    // Node 4: Tilted 3D triangle for oblique / negative dominant-axis tests.
+    let t_oblique = write_tri_node(
+        &mut mem,
+        bvh_base,
+        4,
+        [
+            [3.0, 7.0, 47.0],
+            [4.0, 7.0, 47.0],
+            [3.0, 8.0, 47.0],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x0000_0009,
+    );
+
+    let t_m0 = make_bvh_tsharp_mode(bvh_base, 15, 0, true, false, 8);
+    let t_m1 = make_bvh_tsharp_mode(bvh_base, 15, 0, true, true, 8);
+
+    let cases: Vec<(&str, u64, TestRay)> = vec![
+        // Interior hit on tag 0 (RFC 0017 §8.2 canonical triangle).
+        (
+            "interior_tag0",
+            t_quad[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        // Tag 1 (v1, v3, v2), tag 2 (v2, v3, v4), tag 3 (v2, v4, v0).
+        (
+            "interior_tag1_swapped_swizzle",
+            t_quad[1],
+            TestRay::from_f32(10.0, [1.5, 1.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "interior_tag2_u_swizzle",
+            t_quad[2],
+            TestRay::from_f32(10.0, [0.5, 1.9, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "interior_tag3_oob_swizzle_zero",
+            t_quad[3],
+            TestRay::from_f32(10.0, [-0.5, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        // Miss past each of the three edges.
+        (
+            "miss_past_e0",
+            t_quad[0],
+            TestRay::from_f32(10.0, [1.5, 1.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "miss_past_e1",
+            t_quad[0],
+            TestRay::from_f32(10.0, [-0.25, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "miss_past_e2",
+            t_quad[0],
+            TestRay::from_f32(10.0, [0.5, -0.25, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        // Back face (opposite direction): MUST hit with negated t_denom!
+        (
+            "back_face_hit",
+            t_quad[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 2.0], [0.0, 0.0, -1.0]),
+        ),
+        // Ray on exact edge -> edge function cancels to canonical 0x0000_0000 (never -0.0)!
+        (
+            "exact_edge_zero_canonical",
+            t_quad[0],
+            TestRay::from_f32(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        // Ray at origin (t == 0) on both front face and back face!
+        (
+            "at_origin_front",
+            t_quad[0],
+            TestRay::from_f32(0.0, [0.5, 0.5, 1.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "at_origin_back",
+            t_quad[0],
+            TestRay::from_f32(0.0, [0.5, 0.5, 1.0], [0.0, 0.0, -1.0]),
+        ),
+        // Behind origin (t < 0), exact extent (t == 1), beyond extent (t > extent).
+        (
+            "behind_origin",
+            t_quad[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 2.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "at_exact_extent",
+            t_quad[0],
+            TestRay::from_f32(1.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "beyond_extent",
+            t_quad[0],
+            TestRay::from_f32(0.999, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "negative_extent",
+            t_quad[0],
+            TestRay::from_f32(-1.0, [0.5, 0.5, 1.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "neg_zero_extent_at_plane",
+            t_quad[0],
+            TestRay::from_f32(-0.0, [0.5, 0.5, 1.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "denorm_extent_at_plane",
+            t_quad[0],
+            TestRay::from_f32(f32::from_bits(1), [0.5, 0.5, 1.0], [0.0, 0.0, 1.0]),
+        ),
+        // Infinite extent (+inf): hits inside, misses outside, misses parallel!
+        (
+            "inf_extent_hit",
+            t_quad[0],
+            TestRay::from_f32(f32::INFINITY, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "inf_extent_miss",
+            t_quad[0],
+            TestRay::from_f32(f32::INFINITY, [3.0, 3.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        // Parallel ray (t_denom == 0) & degenerate triangles.
+        (
+            "parallel_ray",
+            t_quad[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 1.0], [1.0, 0.0, 0.0]),
+        ),
+        (
+            "parallel_ray_inf_extent",
+            t_quad[0],
+            TestRay::from_f32(f32::INFINITY, [0.5, 0.5, 1.0], [1.0, 0.0, 0.0]),
+        ),
+        (
+            "degenerate_collinear",
+            t_degen[0],
+            TestRay::from_f32(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "degenerate_coincident",
+            t_degen[1],
+            TestRay::from_f32(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        // T1 & T2: NaN / Inf / zero direction / zero or Inf dominant inv -> [0; 4].
+        (
+            "t1_nan_extent",
+            t_quad[0],
+            TestRay::from_f32(f32::NAN, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "t1_nan_origin",
+            t_quad[0],
+            TestRay::from_f32(10.0, [f32::NAN, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "t1_nan_dir",
+            t_quad[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, f32::NAN, 1.0]),
+        ),
+        (
+            "t1_nan_dom_inv",
+            t_quad[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.5, 0.5, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 1.0, f32::NAN],
+            ),
+        ),
+        (
+            "t1_nan_vertex",
+            t_special_v[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "t2_inf_origin",
+            t_quad[0],
+            TestRay::from_f32(10.0, [f32::INFINITY, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "t2_inf_dir",
+            t_quad[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, f32::INFINITY]),
+        ),
+        (
+            "t2_inf_vertex",
+            t_special_v[1],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "t2_zero_dir",
+            t_quad[0],
+            TestRay::from_f32_with_inv(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+        ),
+        (
+            "t2_denorm_dir",
+            t_quad[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.5, 0.5, 0.0],
+                [f32::from_bits(1), 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+            ),
+        ),
+        (
+            "t2_inf_dom_inv",
+            t_quad[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.5, 0.5, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 1.0, f32::INFINITY],
+            ),
+        ),
+        (
+            "t2_zero_dom_inv",
+            t_quad[0],
+            TestRay::from_f32_with_inv(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0]),
+        ),
+        // Non-dominant inv_dir with NaN/Inf/0 MUST be ignored (still hits!).
+        (
+            "nondom_inv_nan_inf_ignored",
+            t_quad[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.5, 0.5, 0.0],
+                [0.0, 0.0, 1.0],
+                [f32::NAN, f32::NEG_INFINITY, 1.0],
+            ),
+        ),
+        // T3 overflow in intermediate chain -> Inf word, hit_status=0.
+        (
+            "t3_chain_overflow",
+            t_overflow[0],
+            TestRay::from_f32(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        // T3 max_t_num overflow (finite large extent) passes finite |t_num|!
+        (
+            "t3_max_t_num_overflow_hits",
+            t_quad[0],
+            TestRay::from_f32(
+                f32::from_bits(0x7E00_0000),
+                [0.5, 0.5, 0.0],
+                [0.0, 0.0, 1.0],
+            ),
+        ),
+        // Dominant axis ties & negative dominant axes (-x, -y, +x, +y).
+        (
+            "dom_tie_xyz",
+            t_quad[0],
+            TestRay::from_f32(10.0, [-0.5, -0.5, 0.0], [1.0, 1.0, 1.0]),
+        ),
+        (
+            "dom_neg_x",
+            t_quad[0],
+            TestRay::from_f32(10.0, [2.5, 0.5, 0.0], [-2.0, 0.0, 1.0]),
+        ),
+        (
+            "dom_neg_y",
+            t_quad[0],
+            TestRay::from_f32(10.0, [0.5, 2.5, 0.0], [0.0, -2.0, 1.0]),
+        ),
+        // RFC 0017 §8.2 tight-box triangle (3,7,47)-(4,7,47)-(3,8,47).
+        (
+            "tight_box_triangle",
+            t_oblique[0],
+            TestRay::from_f32(2.0, [0.0, 0.0, 0.0], [3.0, 7.0, 47.0]),
+        ),
+    ];
+
+    for (name, ptr, ray) in &cases {
+        for (mode_label, tsharp) in [("mode0", t_m0), ("mode1", t_m1)] {
+            let ref_res = ref_tri_intersect(spec, &mem, *ptr, *ray, tsharp);
+            let naive_res = naive_tri_intersect(spec, &mem, *ptr, *ray, tsharp);
+            assert_eq!(
+                ref_res, naive_res,
+                "{name}/{mode_label}: ref vs naive oracle disagreed"
+            );
+            let (got, _, float_ops) =
+                eval_software_module(&module.words, &mem, *ptr, *ray, tsharp, false, false);
+            assert_eq!(got, ref_res, "{name}/{mode_label}: SPIR-V vs oracle");
+            assert!(float_ops > 0, "{name}/{mode_label}: expected float ops");
+        }
+    }
+
+    // Explicit semantic checks on key cases:
+    // 1. Interior hit front vs back face: both hit, opposite t_denom sign, exact t=1.0, I=0.25, J=0.25.
+    let front_m0 = ref_tri_intersect(spec, &mem, t_quad[0], cases[0].2, t_m0);
+    let front_m1 = ref_tri_intersect(spec, &mem, t_quad[0], cases[0].2, t_m1);
+    let back_m0 = ref_tri_intersect(spec, &mem, t_quad[0], cases[7].2, t_m0);
+    assert_eq!(front_m0[2], tri_id_swiz);
+    assert_eq!(front_m0[3], 1);
+    assert_eq!(back_m0[3], 1);
+    assert!(f32::from_bits(front_m0[1]) > 0.0);
+    assert!(f32::from_bits(back_m0[1]) < 0.0);
+    assert_eq!(
+        f32::from_bits(front_m0[0]) / f32::from_bits(front_m0[1]),
+        1.0
+    );
+    assert_eq!(f32::from_bits(back_m0[0]) / f32::from_bits(back_m0[1]), 1.0);
+    assert_eq!(
+        f32::from_bits(front_m1[2]) / f32::from_bits(front_m1[1]),
+        0.25
+    );
+    assert_eq!(
+        f32::from_bits(front_m1[3]) / f32::from_bits(front_m1[1]),
+        0.25
+    );
+    // Third barycentric coordinate = (t_denom - I_num - J_num) / t_denom = 0.5.
+    let third =
+        (f32::from_bits(front_m1[1]) - f32::from_bits(front_m1[2]) - f32::from_bits(front_m1[3]))
+            / f32::from_bits(front_m1[1]);
+    assert_eq!(third, 0.5);
+
+    // 2. Exact edge hit produces canonical 0x0000_0000 (never 0x8000_0000) for U (edge opposite v0).
+    let edge_m0 = ref_tri_intersect(spec, &mem, t_quad[0], cases[8].2, t_m0);
+    assert_eq!(edge_m0[3], 1, "edge hit must succeed");
+    // Using tag 2's U-swizzle check on edge: verify canonical zero on mode 1 too.
+    let edge_u_ray = TestRay::from_f32(10.0, [0.5, 0.0, 0.0], [0.0, 0.0, 1.0]); // W == 0 (edge v0-v1)
+    let edge_u_m1 = ref_tri_intersect(spec, &mem, t_quad[0], edge_u_ray, t_m1);
+    assert_eq!(
+        edge_u_m1[3], 0x0000_0000,
+        "cancelled edge function must be +0 (0x0000_0000), never -0"
+    );
+
+    // 3. Infinite extent hit matches finite extent bit-for-bit!
+    let inf_m0 = ref_tri_intersect(spec, &mem, t_quad[0], cases[17].2, t_m0);
+    assert_eq!(inf_m0, front_m0);
+    let inf_miss = ref_tri_intersect(spec, &mem, t_quad[0], cases[18].2, t_m0);
+    assert_eq!(inf_miss[3], 0);
+
+    // 4. T1/T2 cases return exact [0, 0, 0, 0] in BOTH modes.
+    for &(name, ptr, ray) in &cases {
+        if name.starts_with("t1_") || name.starts_with("t2_") {
+            assert_eq!(
+                ref_tri_intersect(spec, &mem, ptr, ray, t_m0),
+                [0; 4],
+                "{name} mode0"
+            );
+            assert_eq!(
+                ref_tri_intersect(spec, &mem, ptr, ray, t_m1),
+                [0; 4],
+                "{name} mode1"
+            );
+        }
+    }
+
+    // 5. Out-of-range mode-1 selector `3` on tag 3 produces 0x0000_0000 in dwords 2 & 3.
+    let tag3_m1 = ref_tri_intersect(spec, &mem, t_quad[3], cases[3].2, t_m1);
+    assert_eq!((tag3_m1[2], tag3_m1[3]), (0, 0));
+
+    // 6. A16 == A32, wide 64-bit == 32-bit, NSA, and wave64 equivalence on triangles.
+    let f16_ray =
+        TestRay::from_f32_with_inv(10.0, [0.25, 0.25, 0.0], [0.5, 0.25, 1.0], [2.0, 4.0, 1.0]);
+    for (wide, a16, nsa, wave64, tag) in [
+        (false, true, false, false, "tri_bvh32_a16"),
+        (true, false, false, false, "tri_bvh64_a32"),
+        (true, true, true, false, "tri_bvh64_a16_nsa"),
+        (false, false, false, true, "tri_bvh32_wave64"),
+    ] {
+        let p = build_single_bvh_shader(wide, a16, nsa, wave64);
+        let push_dwords = 8 + match (wide, a16) {
+            (false, false) => 11,
+            (false, true) => 8,
+            (true, false) => 12,
+            (true, true) => 9,
+        };
+        let m = emit_compute_with_options(
+            &p,
+            &no_io(),
+            push_dwords,
+            [if wave64 { 64 } else { 32 }, 1, 1],
+            0,
+            software_options(spec),
+        )
+        .expect("emit tri variant");
+        validate_vulkan_spirv(tag, &m.words);
+        for tsharp in [t_m0, t_m1] {
+            let want = ref_tri_intersect(spec, &mem, t_quad[0], f16_ray, tsharp);
+            let (got, _, _) =
+                eval_software_module(&m.words, &mem, t_quad[0], f16_ray, tsharp, wide, a16);
+            assert_eq!(got, want, "{tag}");
+        }
+    }
+}
+
+#[test]
+fn software_bvh_triangle_4096_ray_watertight_shared_edge_fan() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let module =
+        emit_compute_with_options(&prog, &no_io(), 19, [1, 1, 1], 0, software_options(spec))
+            .expect("emit watertight test");
+    validate_vulkan_spirv("bvh_sw_tri_watertight", &module.words);
+
+    let bvh_base = 0x0000_0001_0000_5000u64;
+    let mut mem = BTreeMap::new();
+
+    // Two adjacent coplanar triangles on an oblique plane sharing diagonal edge (v1, v2):
+    //   tag 0: (v0, v1, v2)
+    //   tag 1: (v1, v3, v2)
+    // Non-power-of-two tilted coordinates stress IEEE 754 rounding along the shared edge.
+    let v0 = [-1.37f32, -1.19, 3.11];
+    let v1 = [1.43, -1.07, 3.83];
+    let v2 = [-1.13, 1.51, 4.19];
+    let v3 = [1.67, 1.63, 4.91]; // v1 + v2 - v0 -> strictly coplanar parallelogram!
+    let ptrs = write_tri_node(
+        &mut mem,
+        bvh_base,
+        0,
+        [v0, v1, v2, v3, [0.0; 3]],
+        0x0909_0909,
+    );
+    let tsharp = make_bvh_tsharp_mode(bvh_base, 15, 0, true, false, 8);
+
+    // 64 x 64 = 4,096 rays sweeping across the shared diagonal edge (v1 -> v2)
+    // from a 2D grid of origins with sub-ULP perturbations across the edge.
+    let mut total_hits = 0usize;
+    let mut spv_checked = 0usize;
+    for oi in 0..64usize {
+        let ox = -0.31 + 0.01 * (oi as f32);
+        let oy = -0.27 + 0.009 * (oi as f32);
+        let oz = -0.13 + 0.004 * (oi as f32);
+        for ej in 0..64usize {
+            // Parameter s in (0.05 .. 0.95) strictly inside the shared edge segment (v1, v2),
+            // with tiny alternating +/- perturbations across the edge in the plane.
+            let s = 0.05 + 0.90 * ((ej as f32 + 0.5) / 64.0);
+            let eps = match ej % 4 {
+                0 => 0.0f32,
+                1 => 1.0e-7,
+                2 => -1.0e-7,
+                _ => 5.0e-8,
+            };
+            let target = [
+                v1[0] + s * (v2[0] - v1[0]) + eps * (v3[0] - v0[0]),
+                v1[1] + s * (v2[1] - v1[1]) + eps * (v3[1] - v0[1]),
+                v1[2] + s * (v2[2] - v1[2]) + eps * (v3[2] - v0[2]),
+            ];
+            let dir = [target[0] - ox, target[1] - oy, target[2] - oz];
+            let ray = TestRay::from_f32(100.0, [ox, oy, oz], dir);
+            let r0 = ref_tri_intersect(spec, &mem, ptrs[0], ray, tsharp);
+            let r1 = ref_tri_intersect(spec, &mem, ptrs[1], ray, tsharp);
+            let h0 = r0[3] == 1;
+            let h1 = r1[3] == 1;
+            assert!(
+                h0 || h1,
+                "WATER LEAK at ray ({oi}, {ej}) s={s} eps={eps}: both triangles missed! r0={r0:08X?} r1={r1:08X?}"
+            );
+            total_hits += usize::from(h0) + usize::from(h1);
+
+            // Cross-check SPIR-V interpreter bit-for-bit on 256 evenly spaced rays
+            // across all 64 origins and edge positions (including all eps=0 exact edge rays).
+            if (oi + ej) % 16 == 0 {
+                let (g0, _, _) =
+                    eval_software_module(&module.words, &mem, ptrs[0], ray, tsharp, false, false);
+                let (g1, _, _) =
+                    eval_software_module(&module.words, &mem, ptrs[1], ray, tsharp, false, false);
+                assert_eq!(g0, r0, "spv tri0 mismatch at ({oi},{ej})");
+                assert_eq!(g1, r1, "spv tri1 mismatch at ({oi},{ej})");
+                spv_checked += 1;
+            }
+        }
+    }
+    assert!(total_hits >= 4096);
+    assert_eq!(spv_checked, 256);
+
+    // 6-triangle fan sharing a central vertex (RFC 0017 §8.2 vertex hit):
+    // ray directly through the shared center vertex must hit at least one triangle.
+    let center = [0.37f32, -0.41, 2.73];
+    let ring: [[f32; 3]; 6] = std::array::from_fn(|k| {
+        let ang = (k as f32) * std::f32::consts::TAU / 6.0 + 0.17;
+        [center[0] + ang.cos(), center[1] + ang.sin(), center[2]]
+    });
+    let mut fan_ptrs = [0u64; 6];
+    for k in 0..6 {
+        let p = write_tri_node(
+            &mut mem,
+            bvh_base,
+            1 + k as u64,
+            [center, ring[k], ring[(k + 1) % 6], [0.0; 3], [0.0; 3]],
+            k as u32,
+        );
+        fan_ptrs[k] = p[0];
+    }
+    let v_ray = TestRay::from_f32(
+        10.0,
+        [0.11, -0.19, 0.0],
+        [center[0] - 0.11, center[1] + 0.19, center[2]],
+    );
+    let mut fan_hits = 0usize;
+    for &fp in &fan_ptrs {
+        let r = ref_tri_intersect(spec, &mem, fp, v_ray, tsharp);
+        let (g, _, _) = eval_software_module(&module.words, &mem, fp, v_ray, tsharp, false, false);
+        assert_eq!(g, r);
+        if r[3] == 1 {
+            fan_hits += 1;
+        }
+    }
+    assert!(fan_hits >= 1, "shared vertex of 6-triangle fan leaked!");
+}
+
+/// Build the lane-local wave32 2-level BVH stack-walk compute shader using
+/// bounded per-lane `scratch_store_dword` / `scratch_load_dword` and
+/// `image_bvh_intersect_ray` (exact mirror of `texload/bvh_walk.rs`).
+fn build_bvh_walk_words() -> Vec<u32> {
+    let scratch_op = |op: u32, vdst: u8, vaddr: u8, vdata: u8| -> [u32; 2] {
+        [
+            0xDC00_0000 | ((op & 0x7F) << 18) | (1 << 14),
+            (u32::from(vdst) << 24)
+                | (u32::from(crate::gfx10::NULL) << 16)
+                | (u32::from(vdata) << 8)
+                | u32::from(vaddr),
+        ]
+    };
+
+    let mut w: Vec<u32> = vec![
+        // s_buffer_load_dwordx4 s[12:15], s[4:7], null
+        0xF428_0302,
+        0xFA00_0000,
+        // v_lshlrev_b32 v1, 6, v0 (64 B ray stride)
+        0x3402_0086,
+        // Load ray+root_ptr (11 dwords) into v[16:26]
+        0xE038_1000,
+        0x7D02_1001, // buffer_load_dwordx4 v[16:19], v1, s[8:11], null offen offset:0
+        0xE038_1010,
+        0x7D02_1401, // buffer_load_dwordx4 v[20:23], v1, s[8:11], null offen offset:16
+        0xE038_1020,
+        0x7D02_1801, // buffer_load_dwordx4 v[24:27], v1, s[8:11], null offen offset:32
+        // Push root_ptr (v16) to scratch[0]
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E16_0280, // v_mov_b32 v11, 0
+    ];
+    w.extend(scratch_op(0x01C, 0, 2, 16)); // scratch_store_dword v2, v16, off
+    w.extend([
+        0x7E08_0281, // v_mov_b32 v4, 1 (sp = 1)
+        0x7E0A_0280, // v_mov_b32 v5, 0 (hit_mask = 0)
+        0x7E0C_0280, // v_mov_b32 v6, 0 (hit_count = 0)
+        0x7E0E_0280, // v_mov_b32 v7, 0 (xor_t = 0)
+        0x7E10_0280, // v_mov_b32 v8, 0 (nodes_visited = 0)
+        0x7E14_0281, // v_mov_b32 v10, 1 (const 1 for v_cndmask / shift)
+        0xBE90_037E, // s_mov_b32 s16, exec_lo (save initial EXEC)
+        0xBE94_0395, // s_mov_b32 s20, 21 (max iterations: 1 root + 4 boxes + 16 tris)
+    ]);
+
+    let loop_top = w.len();
+    w.extend([
+        0x7DAA_0880, // v_cmpx_ne_u32 0, v4 (mask off finished lanes where sp == 0)
+        0x4A08_08C1, // v_add_nc_u32 v4, -1, v4 (sp -= 1)
+        0x3616_088F, // v_and_b32 v11, 15, v4 (idx = sp & 15, bounded [0..15])
+        0x3404_1682, // v_lshlrev_b32 v2, 2, v11 (byte_off = idx << 2, bounded [0..60])
+    ]);
+    w.extend(scratch_op(0x00C, 16, 2, 0)); // scratch_load_dword v16, v2, off
+    w.extend([
+        0x4A10_1081, // v_add_nc_u32 v8, 1, v8 (nodes_visited += 1)
+        0xF198_9F01,
+        0x0003_0C10, // image_bvh_intersect_ray v[12:15], v[16:26], s[12:15] dmask:0xf unorm r128
+        0x3606_2087, // v_and_b32 v3, 7, v16 (tag = ptr & 7)
+        0x7D86_0684, // v_cmp_le_u32 vcc_lo, 4, v3 (is_box: 4 <= tag)
+        0xBE92_036A, // s_mov_b32 s18, vcc_lo (s18 = is_box)
+    ]);
+
+    // Push up to 4 children far-to-near (v15, v14, v13, v12) into scratch[sp].
+    for r in [15u8, 14, 13, 12] {
+        w.extend([
+            0x3616_088F, // v_and_b32 v11, 15, v4
+            0x3404_1682, // v_lshlrev_b32 v2, 2, v11
+        ]);
+        w.extend(scratch_op(0x01C, 0, 2, r)); // scratch_store_dword v2, v[r], off
+        w.extend([
+            0x7D8A_00C1 | (u32::from(r) << 9), // v_cmp_ne_u32 vcc_lo, -1, v[r]
+            0x876A_126A,                       // s_and_b32 vcc_lo, vcc_lo, s18
+            0x0212_1480,                       // v_cndmask_b32 v9, 0, v10, vcc_lo
+            0x4A08_0909,                       // v_add_nc_u32 v4, v9, v4 (sp += push)
+        ]);
+    }
+
+    // Record triangle hit: is_hit = !is_box && (v15 != 0).
+    w.extend([
+        0x7D8A_1E80, // v_cmp_ne_u32 vcc_lo, 0, v15 (hit_status != 0)
+        0x8A6A_126A, // s_andn2_b32 vcc_lo, vcc_lo, s18 (vcc = hit_status && !is_box)
+        0x2C12_1C88, // v_lshrrev_b32 v9, 8, v14 (tri_index = tri_id >> 8)
+        0x3412_1509, // v_lshlrev_b32 v9, v9, v10 (bit = 1 << tri_index)
+        0x0212_1280, // v_cndmask_b32 v9, 0, v9, vcc_lo
+        0x380A_0B09, // v_or_b32 v5, v9, v5 (hit_mask |= hit_bit)
+        0x0212_1480, // v_cndmask_b32 v9, 0, v10, vcc_lo
+        0x4A0C_0D09, // v_add_nc_u32 v6, v9, v6 (hit_count += is_hit)
+        0x3A12_1B0C, // v_xor_b32 v9, v12, v13 (t_num ^ t_denom)
+        0x0212_1280, // v_cndmask_b32 v9, 0, v9, vcc_lo
+        0x3A0E_0F09, // v_xor_b32 v7, v9, v7 (xor_t ^= is_hit ? (t_num ^ t_denom) : 0)
+        0x8094_8114, // s_sub_u32 s20, s20, 1
+        0xBF08_8014, // s_cmp_gt_u32 s20, 0
+    ]);
+    let rel = (loop_top as i32 - (w.len() as i32 + 1)) as u16 as u32;
+    w.extend([
+        0xBF85_0000 | rel, // s_cbranch_scc1 loop_top
+        0xBEFE_0310,       // s_mov_b32 exec_lo, s16 (restore EXEC)
+        0x3404_0084,       // v_lshlrev_b32 v2, 4, v0 (out = tid * 16)
+        0xE078_1000,
+        0x7D00_0502, // buffer_store_dwordx4 v[5:8], v2, s[0:3], null offen offset:0
+        0xBF81_0000, // s_endpgm
+    ]);
+    w
+}
+
+#[test]
+fn software_bvh_two_level_stack_walk_matches_direct_triangle_oracle() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let walk_words = build_bvh_walk_words();
+    let prog = build(&walk_words);
+    let root = RootBlock::layout(
+        &[
+            RootShape::Descriptor,
+            RootShape::Descriptor,
+            RootShape::Descriptor,
+        ],
+        false,
+    )
+    .expect("root");
+    let mut bindings = Vec::new();
+    for f in 0..3usize {
+        for d in 0..4u32 {
+            bindings.push((
+                (f * 4 + d as usize) as u8,
+                SgprBinding::Descriptor { field: f, dword: d },
+            ));
+        }
+    }
+    let module = emit_compute_root_with(
+        &prog,
+        &tid_io(&prog),
+        &root,
+        &bindings,
+        [64, 1, 1],
+        0,
+        software_options(spec),
+    )
+    .expect("emit 2-level walk shader");
+    validate_vulkan_spirv("bvh_sw_2level_walk", &module.words);
+    assert!(module.texture.is_none());
+    assert!(
+        module.required_subgroup_size.is_none(),
+        "2-level stack walk must remain lane-local"
+    );
+
+    // Build a 2-level BVH: 1 root box32 + 4 child box32 + 16 triangle nodes (26 granules).
+    let bvh_base = 0x0000_0001_0000_6000u64;
+    let out_base = 0x0000_0003_0000_0000u64;
+    let tsharp_addr = 0x0000_0002_0000_0000u64;
+    let ray_base = 0x0000_0004_0000_0000u64;
+
+    let mut mem = BTreeMap::new();
+    let mut tri_ptrs = Vec::new();
+    let mut tri_aabbs = Vec::new();
+    // 4 clusters of 4 triangles each:
+    //   Cluster 0: 2 shared-edge quads at z=2, z=4
+    //   Cluster 1: 4 stacked triangles along +z at x in [3..5]
+    //   Cluster 2: 2 tilted coplanar triangles + 2 back-facing triangles
+    //   Cluster 3: includes RFC 0017 §8.2 tight-box triangle (3,7,47)-(4,7,47)-(3,8,47)
+    let tris: [[[f32; 3]; 3]; 16] = [
+        [[0.0, 0.0, 2.0], [2.0, 0.0, 2.0], [0.0, 2.0, 2.0]],
+        [[2.0, 0.0, 2.0], [2.0, 2.0, 2.0], [0.0, 2.0, 2.0]],
+        [[0.0, 0.0, 4.0], [2.0, 0.0, 4.0], [0.0, 2.0, 4.0]],
+        [[2.0, 0.0, 4.0], [2.0, 2.0, 4.0], [0.0, 2.0, 4.0]],
+        [[3.0, 0.0, 2.0], [5.0, 0.0, 2.0], [3.0, 2.0, 2.0]],
+        [[3.0, 0.0, 3.0], [5.0, 0.0, 3.0], [3.0, 2.0, 3.0]],
+        [[3.0, 0.0, 5.0], [5.0, 0.0, 5.0], [3.0, 2.0, 5.0]],
+        [[3.0, 0.0, 7.0], [5.0, 0.0, 7.0], [3.0, 2.0, 7.0]],
+        [[-3.0, 0.0, 2.5], [-1.0, 0.0, 2.8], [-3.0, 2.0, 3.1]],
+        [[-1.0, 0.0, 2.8], [-1.0, 2.0, 3.4], [-3.0, 2.0, 3.1]],
+        [[-3.0, 0.0, 5.0], [-3.0, 2.0, 5.0], [-1.0, 0.0, 5.0]], // back-facing
+        [[-1.0, 0.0, 5.0], [-3.0, 2.0, 5.0], [-1.0, 2.0, 5.0]], // back-facing
+        [[3.0, 7.0, 47.0], [4.0, 7.0, 47.0], [3.0, 8.0, 47.0]], // tight-box pair
+        [[3.0, 7.0, 50.0], [4.0, 7.0, 50.0], [3.0, 8.0, 50.0]],
+        [[0.0, -3.0, 3.0], [2.0, -3.0, 3.0], [0.0, -1.0, 3.0]],
+        [[2.0, -3.0, 3.0], [2.0, -1.0, 3.0], [0.0, -1.0, 3.0]],
+    ];
+    let tri_aabb = |t: [[f32; 3]; 3]| -> ([f32; 3], [f32; 3]) {
+        let lo = std::array::from_fn(|a| t[0][a].min(t[1][a]).min(t[2][a]));
+        let hi = std::array::from_fn(|a| t[0][a].max(t[1][a]).max(t[2][a]));
+        (lo, hi)
+    };
+    let union_aabb = |a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])| -> ([f32; 3], [f32; 3]) {
+        (
+            std::array::from_fn(|k| a.0[k].min(b.0[k])),
+            std::array::from_fn(|k| a.1[k].max(b.1[k])),
+        )
+    };
+
+    for (i, &t) in tris.iter().enumerate() {
+        let gran = 10 + i as u64;
+        let ptrs = write_tri_node(
+            &mut mem,
+            bvh_base,
+            gran,
+            [t[0], t[1], t[2], [0.0; 3], [0.0; 3]],
+            ((i as u32) << 8) | 0x09,
+        );
+        tri_ptrs.push(ptrs[0]);
+        tri_aabbs.push(tri_aabb(t));
+    }
+
+    let mut l1_ptrs = [0u32; 4];
+    let mut l1_aabbs = [([0.0f32; 3], [0.0f32; 3]); 4];
+    for c in 0..4usize {
+        let base_t = c * 4;
+        let children: [u32; 4] = std::array::from_fn(|k| tri_ptrs[base_t + k] as u32);
+        let bounds: [([u32; 3], [u32; 3]); 4] =
+            std::array::from_fn(|k| f32_aabb(tri_aabbs[base_t + k].0, tri_aabbs[base_t + k].1));
+        l1_ptrs[c] = write_box32(&mut mem, bvh_base, 2 + (c as u64) * 2, children, bounds) as u32;
+        let mut u = tri_aabbs[base_t];
+        for k in 1..4 {
+            u = union_aabb(u, tri_aabbs[base_t + k]);
+        }
+        l1_aabbs[c] = u;
+    }
+    let root_ptr = write_box32(
+        &mut mem,
+        bvh_base,
+        0,
+        l1_ptrs,
+        std::array::from_fn(|c| f32_aabb(l1_aabbs[c].0, l1_aabbs[c].1)),
+    );
+    let tsharp = make_bvh_tsharp_mode(bvh_base, 25, 0, true, false, 8);
+    for (i, &w) in tsharp.iter().enumerate() {
+        mem.insert(tsharp_addr + 4 * i as u64, w);
+    }
+
+    let test_rays = [
+        TestRay::from_f32(10.0, [10.0, 10.0, 0.0], [0.0, 0.0, 1.0]), // miss all
+        TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),   // hits tri 0 & 2
+        TestRay::from_f32(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]), // shared diagonal edge (0,1,2,3)
+        TestRay::from_f32(10.0, [3.5, 0.5, 0.0], [0.0, 0.0, 1.0]), // hits 4 stacked tris (4..7)
+        TestRay::from_f32(10.0, [-2.0, 1.0, 0.0], [0.0, 0.0, 1.0]), // tilted + back-face (8..11)
+        TestRay::from_f32(2.0, [0.0, 0.0, 0.0], [3.0, 7.0, 47.0]), // tight-box regression (tri 12)!
+        TestRay::from_f32(10.0, [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]), // box slab plane x=0
+    ];
+    for (lane, &ray) in test_rays.iter().enumerate() {
+        let base = ray_base + (lane as u64) * 64;
+        let words = [
+            root_ptr as u32,
+            ray.extent,
+            ray.orig[0],
+            ray.orig[1],
+            ray.orig[2],
+            ray.dir[0],
+            ray.dir[1],
+            ray.dir[2],
+            ray.inv[0],
+            ray.inv[1],
+            ray.inv[2],
+        ];
+        for (k, &w) in words.iter().enumerate() {
+            mem.insert(base + 4 * k as u64, w);
+        }
+    }
+
+    let push = vec![
+        out_base as u32,
+        (out_base >> 32) as u32,
+        1024,
+        0,
+        tsharp_addr as u32,
+        (tsharp_addr >> 32) as u32,
+        16,
+        0,
+        ray_base as u32,
+        (ray_base >> 32) as u32,
+        4096,
+        0,
+    ];
+    for (lane, &ray) in test_rays.iter().enumerate() {
+        let mut env = Env::new(push.clone(), [lane as u32, 0, 0], mem.clone());
+        run_spirv(&module.words, &mut env);
+        let out = out_base + (lane as u64) * 16;
+        let got_mask = env.memory[&out];
+        let got_count = env.memory[&(out + 4)];
+        let got_xor = env.memory[&(out + 8)];
+        let got_visited = env.memory[&(out + 12)];
+
+        // Direct triangle-only oracle over all 16 triangles (no boxes, no stack!).
+        let mut want_mask = 0u32;
+        let mut want_count = 0u32;
+        let mut want_xor = 0u32;
+        for (i, &tp) in tri_ptrs.iter().enumerate() {
+            let r = ref_tri_intersect(spec, &mem, tp, ray, tsharp);
+            if r[3] == 1 {
+                want_mask |= 1u32 << i;
+                want_count += 1;
+                want_xor ^= r[0] ^ r[1];
+            }
+        }
+        assert_eq!(got_mask, want_mask, "walk lane {lane} hit_mask");
+        assert_eq!(got_count, want_count, "walk lane {lane} hit_count");
+        assert_eq!(got_xor, want_xor, "walk lane {lane} xor_t");
+        assert!(got_visited >= 1, "walk lane {lane} must visit root");
     }
 }
