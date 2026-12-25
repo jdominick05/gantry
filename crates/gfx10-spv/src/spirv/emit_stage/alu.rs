@@ -620,9 +620,17 @@ impl StageEmit<'_> {
                 }
             }
         }
+        let vmov_mask_dword = name == "v_mov_b32"
+            && valu_plain_no_mods(inst)
+            && matches!(source, Operand::Scalar { code, dwords: 1 }
+                if is_exec_reg(Reg::S(code))
+                    || inst
+                        .read(Reg::S(code))
+                        .is_some_and(|v| self.ty(v) == Ty::Bool));
         // EXEC as a dword is the whole wave's bits, not this
         // invocation's boolean.
-        if let Operand::Scalar { code, .. } = source
+        if !vmov_mask_dword
+            && let Operand::Scalar { code, .. } = source
             && is_exec_reg(Reg::S(code))
         {
             return Err(ShaderError::Unsupported {
@@ -631,7 +639,10 @@ impl StageEmit<'_> {
             });
         }
         let mut source_reg = None;
-        let (source_id, source_ty) = if let Some(reg) = mask_operand(&source) {
+        let (source_id, source_ty) = if vmov_mask_dword {
+            let u32_id = self.operand_int_or_mask_dword(writer, defined, inst, &source)?;
+            (u32_id, Ty::U32)
+        } else if let Some(reg) = mask_operand(&source) {
             let value = inst.read(reg).ok_or(ShaderError::Unsupported {
                 offset,
                 what: "move source",

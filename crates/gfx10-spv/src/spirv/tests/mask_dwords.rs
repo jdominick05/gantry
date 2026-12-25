@@ -2344,3 +2344,253 @@ fn s_not_b32_reads_mask_dwords_in_wave32_wave64_and_refuses_partial_unlaunched()
         );
     }
 }
+
+#[test]
+fn v_mov_b32_reads_mask_dwords_in_wave32_wave64_and_refuses_mods_and_partial() {
+    // 1. Wave32: v_cmp_eq_u32 s3, v0, s2 -> v_mov_b32 v34, s3 under BOTH full EXEC
+    //    and narrowed EXEC (verifying inactive lanes keep old VGPR value while
+    //    active lanes get the exact 32-bit ballot mask, and v34 is typed Ty::U32).
+    let mut w32 = vec![
+        vop1(1, 34, 128), // v34 = 0
+        vop1(1, 35, 128), // v35 = 0
+    ];
+    w32.extend(vop3(0xC2, 3, 0, [256, 2, 0])); // v_cmp_eq_u32 s3, v0, s2
+    w32.push(vop1(1, 34, 3)); // v_mov_b32 v34, s3 (full EXEC)
+    w32.push(vop1(1, 35, 0x80 + 55)); // v35 = 55 (sentinel for inactive lanes)
+    w32.push(sop1(0x03, 10, EXEC_LO)); // s_mov_b32 s10, exec_lo
+    w32.extend(vop3(0xD1, 0, 0, [256, 4, 0])); // v_cmpx_lt_u32 v0, s4 (lanes < s4 active)
+    w32.push(vop1(1, 35, 3)); // v_mov_b32 v35, s3 (narrowed EXEC)
+    w32.push(sop1(0x03, EXEC_LO, 10)); // restore exec_lo
+    w32.push(vop1(1, 36, EXEC_HI)); // v_mov_b32 v36, exec_hi (wave32 upper bits -> 0)
+    w32.push(vop1(1, 7, 256));
+    w32.push(vop1(1, 0, 263));
+    w32.push(0x3400_0082); // v0 = lane * 4
+    w32.extend(store(0, 34, 0));
+    w32.extend(store(0, 35, 128));
+    w32.extend(store(0, 36, 256));
+    w32.push(S_ENDPGM);
+    let p32 = build(&w32, false);
+    {
+        let mask_high = super::super::exec::mask_high_values(&p32, false);
+        let values = super::super::exec::defined_values(&p32, &[], &[], &[]);
+        let types = value_types(&p32, &values, false, &mask_high);
+        let mut saw_v34 = false;
+        let mut saw_v35 = false;
+        for inst in p32.blocks.iter().flat_map(|b| &b.insts) {
+            if inst.name() == "v_mov_b32"
+                && let Some(&(_, dst_val)) = inst.writes.first()
+            {
+                if inst.writes[0].0 == Reg::V(34) {
+                    assert!(types.get(&dst_val).copied() == Some(Ty::U32));
+                    saw_v34 = true;
+                }
+                if inst.writes[0].0 == Reg::V(35) {
+                    assert!(types.get(&dst_val).copied() == Some(Ty::U32));
+                    saw_v35 = true;
+                }
+            }
+        }
+        assert!(saw_v34 && saw_v35);
+    }
+    let m32 = emit_compute(&p32, &thread_id_io(&p32), 5, [32, 1, 1]).expect("w32 v_mov_b32 mask");
+    dump_module("mask_dwords_v_mov_b32_w32", &m32.words);
+    validate_vulkan_spirv("mask_dwords_v_mov_b32_w32", &m32.words);
+    assert_eq!(m32.required_subgroup_size, Some(32));
+    assert!(m32.uses_subgroup_ballot);
+    for (target, active_cnt) in [(5u32, 8u32), (0, 3), (31, 16), (99, 4)] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &m32.words,
+            &[OUT as u32, (OUT >> 32) as u32, target, 0, active_cnt],
+            32,
+            &mut mem,
+        );
+        let want_mask = if target < 32 { 1u32 << target } else { 0 };
+        for lane in 0..32u64 {
+            assert_eq!(
+                mem[&(OUT + 4 * lane)],
+                want_mask,
+                "w32 full target={target} lane={lane}"
+            );
+            let want_narrow = if (lane as u32) < active_cnt {
+                want_mask
+            } else {
+                55
+            };
+            assert_eq!(
+                mem[&(OUT + 128 + 4 * lane)],
+                want_narrow,
+                "w32 narrow target={target} active={active_cnt} lane={lane}"
+            );
+            assert_eq!(mem[&(OUT + 256 + 4 * lane)], 0, "w32 exec_hi lane={lane}");
+        }
+    }
+
+    // 2. Wave64: v_mov_b32 reading vcc_lo, vcc_hi, exec_lo, exec_hi under narrowed EXEC
+    //    (inactive lanes retain sentinels 41..=44, active lanes get exact 32-bit halves).
+    let mut w64 = vec![
+        vop1(1, 1, 0x80 + 41), // v1 = 41
+        vop1(1, 2, 0x80 + 42), // v2 = 42
+        vop1(1, 3, 0x80 + 43), // v3 = 43
+        vop1(1, 4, 0x80 + 44), // v4 = 44
+    ];
+    w64.extend(vop3(0xC4, VCC_LO, 0, [2, 256, 0])); // v_cmp_gt_u32 vcc, s2, v0 (lanes < s2)
+    w64.push(sop1(0x24, 12, VCC_LO)); // s_and_saveexec_b64 s[12:13], vcc
+    w64.push(vop1(1, 1, VCC_LO)); // v1 = vcc_lo
+    w64.push(vop1(1, 2, VCC_HI)); // v2 = vcc_hi
+    w64.push(vop1(1, 3, EXEC_LO)); // v3 = exec_lo
+    w64.push(vop1(1, 4, EXEC_HI)); // v4 = exec_hi
+    w64.push(sop1(0x04, EXEC_LO, 12)); // restore exec
+    w64.push(vop1(1, 7, 256));
+    w64.push(vop1(1, 0, 263));
+    w64.push(0x3400_0082); // v0 = lane * 4
+    w64.extend(store(0, 1, 0));
+    w64.extend(store(0, 2, 256));
+    w64.extend(store(0, 3, 512));
+    w64.extend(store(0, 4, 768));
+    w64.push(S_ENDPGM);
+    let p64 = build(&w64, true);
+    let m64 = emit_compute(&p64, &thread_id_io(&p64), 3, [64, 1, 1]).expect("w64 v_mov_b32 masks");
+    dump_module("mask_dwords_v_mov_b32_w64", &m64.words);
+    validate_vulkan_spirv("mask_dwords_v_mov_b32_w64", &m64.words);
+    assert_eq!(m64.required_subgroup_size, Some(64));
+    assert!(m64.uses_subgroup_ballot);
+    for thresh in [1u32, 37, 64] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &m64.words,
+            &[OUT as u32, (OUT >> 32) as u32, thresh],
+            64,
+            &mut mem,
+        );
+        let full64 = if thresh >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << thresh) - 1
+        };
+        let lo = full64 as u32;
+        let hi = (full64 >> 32) as u32;
+        for lane in 0..64u64 {
+            let active = (lane as u32) < thresh;
+            assert_eq!(
+                mem[&(OUT + 4 * lane)],
+                if active { lo } else { 41 },
+                "w64 vcc_lo thresh={thresh} lane={lane}"
+            );
+            assert_eq!(
+                mem[&(OUT + 256 + 4 * lane)],
+                if active { hi } else { 42 },
+                "w64 vcc_hi thresh={thresh} lane={lane}"
+            );
+            assert_eq!(
+                mem[&(OUT + 512 + 4 * lane)],
+                if active { lo } else { 43 },
+                "w64 exec_lo thresh={thresh} lane={lane}"
+            );
+            assert_eq!(
+                mem[&(OUT + 768 + 4 * lane)],
+                if active { hi } else { 44 },
+                "w64 exec_hi thresh={thresh} lane={lane}"
+            );
+        }
+    }
+
+    // 3. Negative tests: modified / SDWA v_mov_b32 on mask SGPR fails closed with "raw mask read".
+    for (label, words) in [
+        (
+            "neg_s3",
+            vec![
+                vop3(0xC2, 3, 0, [256, 2, 0])[0],
+                vop3(0xC2, 3, 0, [256, 2, 0])[1],
+                0xD581_0000, // v_mov_b32_e64 v0, -s3
+                0x2000_0003,
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "abs_exec_lo",
+            vec![
+                0xD581_0100, // v_mov_b32_e64 v0, |exec_lo|
+                EXEC_LO,
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "clamp_vcc_lo",
+            vec![
+                vop3(0xC2, VCC_LO, 0, [256, 2, 0])[0],
+                vop3(0xC2, VCC_LO, 0, [256, 2, 0])[1],
+                0xD581_8000, // v_mov_b32_e64 v0, vcc_lo clamp
+                VCC_LO,
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "sdwa_s3",
+            vec![
+                vop3(0xC2, 3, 0, [256, 2, 0])[0],
+                vop3(0xC2, 3, 0, [256, 2, 0])[1],
+                vop1(1, 0, 0xF9), // v_mov_b32_sdwa v0, s3 src0_sel:BYTE_0 dst_sel:DWORD
+                0x0080_0603,
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "sdwa_exec_lo",
+            vec![
+                vop1(1, 0, 0xF9), // v_mov_b32_sdwa v0, exec_lo src0_sel:BYTE_0 dst_sel:DWORD
+                0x0080_0600 | EXEC_LO,
+                S_ENDPGM,
+            ],
+        ),
+    ] {
+        let p = build(&words, false);
+        let io = thread_id_io(&p);
+        let err = emit_compute(&p, &io, 3, [32, 1, 1]).expect_err(label);
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "raw mask read",
+                    ..
+                }
+            ),
+            "{label}: expected raw mask read, got {err:?}"
+        );
+    }
+
+    // 4. Partial-wave refusal: [20, 1, 1] v_mov_b32 v0, vcc_lo / exec_lo with
+    //    indeterminate unlaunched bits fails closed via check_partial_unlaunched.
+    for (label, words) in [
+        (
+            "partial_vcc_lo",
+            vec![
+                sop1(0x03, EXEC_LO, 193),    // s_mov_b32 exec_lo, -1 (Unknown unlaunched bits)
+                sop1(0x03, VCC_LO, EXEC_LO), // s_mov_b32 vcc_lo, exec_lo (Ty::Bool, Unknown)
+                vop1(1, 0, VCC_LO),          // v_mov_b32 v0, vcc_lo
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "partial_exec_lo",
+            vec![
+                sop1(0x03, EXEC_LO, 2), // s_mov_b32 exec_lo, s2 (Unknown unlaunched bits)
+                vop1(1, 0, EXEC_LO),    // v_mov_b32 v0, exec_lo
+                S_ENDPGM,
+            ],
+        ),
+    ] {
+        let p = build(&words, false);
+        let err = emit_compute(&p, &empty_io(), 3, [20, 1, 1]).expect_err(label);
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "unlaunched mask bits",
+                    ..
+                }
+            ),
+            "{label}: expected unlaunched mask bits, got {err:?}"
+        );
+    }
+}

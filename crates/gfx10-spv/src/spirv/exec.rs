@@ -1192,6 +1192,15 @@ pub(super) fn integer_mask_use(program: &Program, is_graphics: bool) -> IntegerM
                     mark_ballot(&mut result);
                 }
             }
+            "v_mov_b32" => {
+                if super::emit_stage::valu_plain_no_mods(inst)
+                    && sources
+                        .first()
+                        .is_some_and(|source| is_mask_dword_any(inst, source))
+                {
+                    mark_ballot(&mut result);
+                }
+            }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" | "s_not_b32" | "s_ff1_i32_b32"
             | "s_bcnt1_i32_b32" | "s_flbit_i32_b32" => {
