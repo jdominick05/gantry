@@ -3041,3 +3041,406 @@ fn valu_bitwise_ops_read_mask_dwords_in_wave32_wave64_and_refuse_mods_and_partia
         );
     }
 }
+
+#[test]
+fn fragment_vgpr_spilled_exec_waterfall_and_b32_wrexec_operands() {
+    let has_inst = |p: &crate::ir::Program, name: &str| {
+        p.blocks
+            .iter()
+            .any(|b| b.insts.iter().any(|i| i.name() == name))
+    };
+    let cbranch_execnz = |target: usize, at: usize| -> u32 {
+        let rel = (target as isize - (at as isize + 1)) as i16;
+        0xBF89_0000 | u32::from(rel as u16)
+    };
+
+    // 1. Positive: Stage::Fragment wave32 waterfall loop with spilled Zero
+    //    saved-EXEC (v_writelane_b32 -> v_readlane_b32 -> s_andn2_wrexec_b32 -> s_cbranch_execnz)
+    //    and a loop-carried VGPR spill phi. Const SGPR s6 = 2 keeps
+    //    v_writelane_b32 / v_readlane_b32 in the IR past scalar unspilling.
+    let mut w32_wf = vec![
+        vop1(1, 0, 128),           // v0 = 0
+        vop1(1, 1, 128),           // v1 = 0
+        vop1(1, 5, 128),           // v5 = 0 (spill VGPR)
+        sop1(0x03, 3, 193),        // s3 = -1 (u32 all-ones mask)
+        sop1(0x03, 6, 128 + 2),    // s6 = 2 (const lane index)
+        sop2(0x0E, 4, EXEC_LO, 3), // s_and_b32 s4, exec_lo, s3 (u32, Zero unlaunched bits)
+    ];
+    w32_wf.extend(vop3(0x361, 5, 0, [4, 6, 0])); // v_writelane_b32 v5, s4, s6
+    let w32_loop = w32_wf.len();
+    w32_wf.push(vop1(0x02, 8, 256)); // v_readfirstlane_b32 s8, v0
+    w32_wf.push(vopc(0xD2, 8, 0)); // v_cmpx_eq_u32 s8, v0
+    w32_wf.push(vop2(0x25, 1, 129, 1)); // v_add_nc_u32 v1, 1, v1
+    w32_wf.extend(vop3(0x360, 9, 0, [256 + 5, 6, 0])); // v_readlane_b32 s9, v5, s6
+    w32_wf.push(sop1(0x47, 10, 9)); // s_andn2_wrexec_b32 s10, s9
+    w32_wf.push(sop2(0x0E, 11, 9, 3)); // s_and_b32 s11, s9, s3 (u32, Zero)
+    w32_wf.extend(vop3(0x361, 5, 0, [11, 6, 0])); // v_writelane_b32 v5, s11, s6 (loop-carried spill)
+    let br_at = w32_wf.len();
+    w32_wf.push(cbranch_execnz(w32_loop, br_at));
+    w32_wf.push(sop1(0x03, EXEC_LO, 4)); // restore exec_lo
+    w32_wf.push(S_ENDPGM);
+    let p_w32 = build(&w32_wf, false);
+    assert!(has_inst(&p_w32, "v_writelane_b32"));
+    assert!(has_inst(&p_w32, "v_readlane_b32"));
+    let m_w32 = emit_stage(
+        &p_w32,
+        &empty_io(),
+        RootMode::Legacy(0),
+        StageConfig::Fragment,
+    )
+    .expect("wave32 fragment spilled-EXEC waterfall must emit");
+    dump_module("mask_dwords_frag_spilled_exec_wf_w32", &m_w32.words);
+    validate_vulkan_spirv("mask_dwords_frag_spilled_exec_wf_w32", &m_w32.words);
+
+    // 2. Positive: Stage::Fragment wave64 waterfall loop with both halves of
+    //    saved-EXEC spilled to constant VGPR lanes (s6 = 2, s7 = 3) and reloaded
+    //    into s_andn2_wrexec_b64 -> s_cbranch_execnz.
+    let mut w64_wf = vec![
+        vop1(1, 0, 128),         // v0 = 0
+        vop1(1, 1, 128),         // v1 = 0
+        vop1(1, 5, 128),         // v5 = 0
+        sop1(0x03, 6, 128 + 2),  // s6 = 2
+        sop1(0x03, 7, 128 + 3),  // s7 = 3
+        sop1(0x03, 12, EXEC_LO), // s12 = exec_lo (u32, Zero)
+        sop1(0x03, 13, EXEC_HI), // s13 = exec_hi (u32, Zero, hi_valid)
+    ];
+    w64_wf.extend(vop3(0x361, 5, 0, [12, 6, 0])); // v_writelane_b32 v5, s12, s6
+    w64_wf.extend(vop3(0x361, 5, 0, [13, 7, 0])); // v_writelane_b32 v5, s13, s7
+    let w64_loop = w64_wf.len();
+    w64_wf.push(vop1(0x02, 8, 256)); // v_readfirstlane_b32 s8, v0
+    w64_wf.push(vopc(0xD2, 8, 0)); // v_cmpx_eq_u32 s8, v0
+    w64_wf.push(vop2(0x25, 1, 129, 1)); // v_add_nc_u32 v1, 1, v1
+    w64_wf.extend(vop3(0x360, 14, 0, [256 + 5, 6, 0])); // v_readlane_b32 s14, v5, s6
+    w64_wf.extend(vop3(0x360, 15, 0, [256 + 5, 7, 0])); // v_readlane_b32 s15, v5, s7
+    w64_wf.push(sop1(0x3A, 16, 14)); // s_andn2_wrexec_b64 s[16:17], s[14:15]
+    w64_wf.push(sop1(0x03, 18, 14)); // s18 = s14 (u32, Zero)
+    w64_wf.push(sop1(0x03, 19, 15)); // s19 = s15 (u32, Zero, hi_valid)
+    w64_wf.extend(vop3(0x361, 5, 0, [18, 6, 0])); // v_writelane_b32 v5, s18, s6
+    w64_wf.extend(vop3(0x361, 5, 0, [19, 7, 0])); // v_writelane_b32 v5, s19, s7
+    let br64_at = w64_wf.len();
+    w64_wf.push(cbranch_execnz(w64_loop, br64_at));
+    w64_wf.push(S_ENDPGM);
+    let p_w64 = build(&w64_wf, true);
+    assert!(has_inst(&p_w64, "v_writelane_b32"));
+    assert!(has_inst(&p_w64, "v_readlane_b32"));
+    let m_w64 = emit_stage(
+        &p_w64,
+        &empty_io(),
+        RootMode::Legacy(0),
+        StageConfig::Fragment,
+    )
+    .expect("wave64 fragment spilled-EXEC waterfall must emit");
+    dump_module("mask_dwords_frag_spilled_exec_wf_w64", &m_w64.words);
+    validate_vulkan_spirv("mask_dwords_frag_spilled_exec_wf_w64", &m_w64.words);
+
+    // 3. Positive: literal 0 and SGPR_NULL (code 125) operands on
+    //    s_andn{1,2}_wrexec_b32 -> s_cbranch_execnz in Stage::Fragment.
+    for (label, words) in [
+        (
+            "mask_dwords_frag_wrexec_b32_lit0_andn2",
+            vec![
+                sop1(0x47, 6, LIT), // s_andn2_wrexec_b32 s6, lit(0)
+                0x0000_0000,
+                0xBF89_0001, // s_cbranch_execnz +1
+                vop1(1, 0, 129),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "mask_dwords_frag_wrexec_b32_null_andn2",
+            vec![
+                sop1(0x47, 6, 125), // s_andn2_wrexec_b32 s6, null
+                0xBF89_0001,
+                vop1(1, 0, 129),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "mask_dwords_frag_wrexec_b32_lit0_andn1",
+            vec![
+                sop1(0x46, 6, LIT), // s_andn1_wrexec_b32 s6, lit(0)
+                0x0000_0000,
+                0xBF89_0001,
+                vop1(1, 0, 129),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "mask_dwords_frag_wrexec_b32_null_andn1",
+            vec![
+                sop1(0x46, 6, 125), // s_andn1_wrexec_b32 s6, null
+                0xBF89_0001,
+                vop1(1, 0, 129),
+                S_ENDPGM,
+            ],
+        ),
+    ] {
+        let p = build(&words, false);
+        let m = emit_stage(&p, &empty_io(), RootMode::Legacy(0), StageConfig::Fragment)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        dump_module(label, &m.words);
+        validate_vulkan_spirv(label, &m.words);
+    }
+
+    // 4. Negative fail-closed tests in Stage::Fragment (MUST refuse "unlaunched lane branch"):
+    // (a) All-ones spill (-1) reloaded into s_andn2_wrexec_b32.
+    let mut neg_all_ones = vec![
+        vop1(1, 5, 128),
+        sop1(0x03, 6, 128 + 2), // s6 = 2
+        sop1(0x03, 4, 193),     // s4 = -1 (AllOnes)
+    ];
+    neg_all_ones.extend(vop3(0x361, 5, 0, [4, 6, 0])); // v_writelane_b32 v5, s4, s6
+    neg_all_ones.extend(vop3(0x360, 9, 0, [256 + 5, 6, 0])); // v_readlane_b32 s9, v5, s6
+    neg_all_ones.push(sop1(0x47, 10, 9)); // s_andn2_wrexec_b32 s10, s9
+    neg_all_ones.push(0xBF89_0001);
+    neg_all_ones.push(vop1(1, 0, 129));
+    neg_all_ones.push(S_ENDPGM);
+    assert!(has_inst(&build(&neg_all_ones, false), "v_writelane_b32"));
+    assert_eq!(
+        graphics_refusal(&neg_all_ones, false, StageConfig::Fragment),
+        "unlaunched lane branch",
+        "all-ones spill"
+    );
+
+    // (b) Dynamic-lane clobber after spilling Zero into lane 2.
+    let mut neg_dyn_lane = vec![
+        vop1(1, 5, 128),
+        sop1(0x03, 3, 193),        // s3 = -1
+        sop1(0x03, 6, 128 + 2),    // s6 = 2
+        sop2(0x0E, 4, EXEC_LO, 3), // s4 = exec_lo & s3 (u32, Zero)
+    ];
+    neg_dyn_lane.extend(vop3(0x361, 5, 0, [4, 6, 0])); // v_writelane_b32 v5, s4, s6
+    neg_dyn_lane.extend(vop3(0x361, 5, 0, [4, 2, 0])); // v_writelane_b32 v5, s4, s2 (dynamic lane!)
+    neg_dyn_lane.extend(vop3(0x360, 9, 0, [256 + 5, 6, 0])); // v_readlane_b32 s9, v5, s6
+    neg_dyn_lane.push(sop1(0x47, 10, 9));
+    neg_dyn_lane.push(0xBF89_0001);
+    neg_dyn_lane.push(vop1(1, 0, 129));
+    neg_dyn_lane.push(S_ENDPGM);
+    assert_eq!(
+        graphics_refusal(&neg_dyn_lane, false, StageConfig::Fragment),
+        "unlaunched lane branch",
+        "dynamic-lane clobber"
+    );
+
+    // (c) VALU clobber (v_add_nc_u32) on spill VGPR between writelane and readlane.
+    let mut neg_valu_clobber = vec![
+        vop1(1, 5, 128),
+        sop1(0x03, 3, 193),
+        sop1(0x03, 6, 128 + 2),
+        sop2(0x0E, 4, EXEC_LO, 3),
+    ];
+    neg_valu_clobber.extend(vop3(0x361, 5, 0, [4, 6, 0]));
+    neg_valu_clobber.push(vop2(0x25, 5, 128, 5)); // v_add_nc_u32 v5, 0, v5 (clobbers spill!)
+    neg_valu_clobber.extend(vop3(0x360, 9, 0, [256 + 5, 6, 0]));
+    neg_valu_clobber.push(sop1(0x47, 10, 9));
+    neg_valu_clobber.push(0xBF89_0001);
+    neg_valu_clobber.push(vop1(1, 0, 129));
+    neg_valu_clobber.push(S_ENDPGM);
+    assert_eq!(
+        graphics_refusal(&neg_valu_clobber, false, StageConfig::Fragment),
+        "unlaunched lane branch",
+        "VALU clobber"
+    );
+
+    // (d) Conflicting VGPR phi (diamond: arm 1 spills Zero, arm 2 spills AllOnes).
+    let mut neg_phi = vec![
+        vop1(1, 5, 128),
+        sop1(0x03, 3, 193),        // s3 = -1
+        sop1(0x03, 6, 128 + 2),    // s6 = 2
+        sop2(0x0E, 4, EXEC_LO, 3), // s4 = Zero
+        sop1(0x03, 5, 193),        // s5 = AllOnes
+        sopc(0x06, 2, 128),        // s_cmp_eq_u32 s2, 0
+        0xBF85_0003,               // s_cbranch_scc1 +3 -> alt
+    ];
+    neg_phi.extend(vop3(0x361, 5, 0, [4, 6, 0])); // arm 1: Zero
+    neg_phi.push(0xBF82_0002); // s_branch +2 -> join
+    neg_phi.extend(vop3(0x361, 5, 0, [5, 6, 0])); // arm 2: AllOnes
+    neg_phi.extend(vop3(0x360, 9, 0, [256 + 5, 6, 0])); // join: reload lane 2 (Unknown)
+    neg_phi.push(sop1(0x47, 10, 9));
+    neg_phi.push(0xBF89_0001);
+    neg_phi.push(vop1(1, 0, 129));
+    neg_phi.push(S_ENDPGM);
+    assert_eq!(
+        graphics_refusal(&neg_phi, false, StageConfig::Fragment),
+        "unlaunched lane branch",
+        "conflicting VGPR phi"
+    );
+
+    // (e) Loop-carried conflicting VGPR phi: preheader spills Zero, loop body
+    //     clobbers the same lane with AllOnes on backedge (verifies lane map
+    //     reaches fixpoint rather than leaking a speculative optimistic Zero).
+    let mut neg_loop_phi = vec![
+        vop1(1, 5, 128),
+        sop1(0x03, 3, 193),
+        sop1(0x03, 6, 128 + 2),
+        sop2(0x0E, 4, EXEC_LO, 3), // Zero
+        sop1(0x03, 5, 193),        // AllOnes
+    ];
+    neg_loop_phi.extend(vop3(0x361, 5, 0, [4, 6, 0])); // preheader: lane 2 = Zero
+    let neg_loop = neg_loop_phi.len();
+    neg_loop_phi.extend(vop3(0x360, 9, 0, [256 + 5, 6, 0])); // reload lane 2
+    neg_loop_phi.push(sop1(0x47, 10, 9)); // s_andn2_wrexec_b32 s10, s9
+    neg_loop_phi.extend(vop3(0x361, 5, 0, [5, 6, 0])); // backedge: lane 2 = AllOnes!
+    let neg_br_at = neg_loop_phi.len();
+    neg_loop_phi.push(cbranch_execnz(neg_loop, neg_br_at));
+    neg_loop_phi.push(S_ENDPGM);
+    assert_eq!(
+        graphics_refusal(&neg_loop_phi, false, StageConfig::Fragment),
+        "unlaunched lane branch",
+        "loop-carried conflicting VGPR phi"
+    );
+
+    // (e2) Block-0 loop header (entry_preheader) VGPR phi: block 0 reads lane 2
+    //      before writing Zero on the backedge; entry arm is Unknown so it must
+    //      refuse rather than propagating Zero from the backedge alone.
+    let mut neg_entry_phi = vec![
+        sop1(0x03, 7, 128), // stripped entry pre-block (offset 0)
+    ];
+    let entry_loop = neg_entry_phi.len();
+    neg_entry_phi.push(sop1(0x03, 6, 128 + 2)); // s6 = 2 (const SGPR keeps writelane/readlane)
+    neg_entry_phi.extend(vop3(0x360, 9, 0, [256 + 5, 6, 0])); // v_readlane_b32 s9, v5, s6
+    neg_entry_phi.push(sop1(0x47, 10, 9)); // s_andn2_wrexec_b32 s10, s9
+    neg_entry_phi.extend(vop3(0x361, 5, 0, [128, 6, 0])); // v_writelane_b32 v5, 0, s6
+    let entry_br_at = neg_entry_phi.len();
+    neg_entry_phi.push(cbranch_execnz(entry_loop, entry_br_at)); // branch back to loop header
+    neg_entry_phi.push(S_ENDPGM);
+    let mut entry_prog = build(&neg_entry_phi, false);
+    entry_prog.blocks.remove(0);
+    for block in &mut entry_prog.blocks {
+        let mut kept_preds = Vec::with_capacity(block.preds.len());
+        let mut kept_pos = Vec::with_capacity(block.preds.len());
+        for (pos, &pred) in block.preds.iter().enumerate() {
+            if pred != 0 {
+                kept_preds.push(pred - 1);
+                kept_pos.push(pos);
+            }
+        }
+        block.preds = kept_preds;
+        for phi in &mut block.phis {
+            phi.args = kept_pos.iter().map(|&pos| phi.args[pos]).collect();
+        }
+        block.exit = match block.exit {
+            crate::ir::Exit::Jump(t) => crate::ir::Exit::Jump(t - 1),
+            crate::ir::Exit::Branch { taken, not_taken } => crate::ir::Exit::Branch {
+                taken: taken - 1,
+                not_taken: not_taken - 1,
+            },
+            other => other,
+        };
+    }
+    assert!(crate::cfg::plan(&entry_prog).expect("plan").entry_preheader);
+    assert!(has_inst(&entry_prog, "v_writelane_b32"));
+    assert!(has_inst(&entry_prog, "v_readlane_b32"));
+    let err = emit_stage(
+        &entry_prog,
+        &empty_io(),
+        RootMode::Legacy(0),
+        StageConfig::Fragment,
+    )
+    .expect_err("entry_preheader block-0 VGPR phi must fail closed");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "unlaunched lane branch",
+                ..
+            }
+        ),
+        "entry_preheader block-0 VGPR phi: got {err:?}"
+    );
+
+    // (f) Literal 0xFFFF_FFFF on s_andn2_wrexec_b32 -> s_cbranch_execnz.
+    let neg_lit_ones = [
+        sop1(0x47, 6, LIT), // s_andn2_wrexec_b32 s6, lit(0xFFFF_FFFF)
+        0xFFFF_FFFF,
+        0xBF89_0001,
+        vop1(1, 0, 129),
+        S_ENDPGM,
+    ];
+    assert_eq!(
+        graphics_refusal(&neg_lit_ones, false, StageConfig::Fragment),
+        "unlaunched lane branch",
+        "literal 0xFFFF_FFFF wrexec_b32"
+    );
+
+    // (g) Wave64 partial [40, 1, 1] (lo_unlaunched == false):
+    //     1) Spilling AllOnes high half (`-1`) must NOT turn into Zero.
+    //     2) Spilling low half (`exec_lo`, not hi_valid) and reloading as high half must fail closed.
+    let mut w64_hi_allones = vec![
+        vop1(1, 5, 128),
+        sop1(0x03, 6, 128 + 2),
+        sop1(0x03, 13, 193), // s13 = -1 (AllOnes, hi_valid)
+        sop1(0x03, 14, 128), // s14 = 0
+    ];
+    w64_hi_allones.extend(vop3(0x361, 5, 0, [13, 6, 0])); // spill AllOnes hi
+    w64_hi_allones.extend(vop3(0x360, 15, 0, [256 + 5, 6, 0])); // reload into s15 (hi)
+    w64_hi_allones.push(sop1(0x3A, 16, 14)); // s_andn2_wrexec_b64 s[16:17], s[14:15]
+    w64_hi_allones.push(0xBF89_0001);
+    w64_hi_allones.push(vop1(1, 0, 129));
+    w64_hi_allones.push(S_ENDPGM);
+    let err = emit_compute(&build(&w64_hi_allones, true), &empty_io(), 2, [40, 1, 1])
+        .expect_err("w64 [40,1,1] AllOnes hi spill");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "unlaunched lane branch",
+                ..
+            }
+        ),
+        "w64 [40,1,1] AllOnes hi spill: got {err:?}"
+    );
+
+    let mut w64_cross_half = vec![
+        vop1(1, 5, 128),
+        sop1(0x03, 6, 128 + 2),
+        sop1(0x03, 12, EXEC_LO), // exec_lo (NOT hi_valid!)
+        sop1(0x03, 14, 128),     // s14 = 0
+    ];
+    w64_cross_half.extend(vop3(0x361, 5, 0, [12, 6, 0])); // spill exec_lo
+    w64_cross_half.extend(vop3(0x360, 15, 0, [256 + 5, 6, 0])); // reload into s15 (high dword!)
+    w64_cross_half.push(sop1(0x3A, 16, 14)); // s_andn2_wrexec_b64 s[16:17], s[14:15]
+    w64_cross_half.push(0xBF89_0001);
+    w64_cross_half.push(vop1(1, 0, 129));
+    w64_cross_half.push(S_ENDPGM);
+    let err = emit_compute(&build(&w64_cross_half, true), &empty_io(), 2, [40, 1, 1])
+        .expect_err("w64 [40,1,1] cross-half exec_lo -> hi spill");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "unlaunched lane branch",
+                ..
+            }
+        ),
+        "w64 [40,1,1] cross-half exec_lo -> hi spill: got {err:?}"
+    );
+
+    // (h) Wave32Upper stays fail-closed: spilling exec_hi (Zero in Wave32Upper)
+    //     through v_writelane_b32 -> v_readlane_b32 into s3 and feeding s[2:3]
+    //     to s_xor_b64 with live SCC must NOT be promoted in Wave32Upper.
+    let mut w32_upper_spill = vec![
+        vop1(1, 5, 128),
+        sop1(0x03, 6, 128 + 2),
+        sop1(0x03, 2, 193),     // s2 = -1
+        sop1(0x03, 7, EXEC_HI), // s7 = exec_hi (Zero in Wave32Upper)
+    ];
+    w32_upper_spill.extend(vop3(0x361, 5, 0, [7, 6, 0]));
+    w32_upper_spill.extend(vop3(0x360, 3, 0, [256 + 5, 6, 0])); // s3 stays Unknown in Wave32Upper
+    w32_upper_spill.push(sop2(0x13, 4, EXEC_LO, 2)); // s_xor_b64 s[4:5], exec, s[2:3]
+    w32_upper_spill.push(0xBF84_0001); // s_cbranch_scc0 +1 (live SCC!)
+    w32_upper_spill.push(vop1(1, 0, 128));
+    w32_upper_spill.push(S_ENDPGM);
+    let err = emit_compute(&build(&w32_upper_spill, false), &empty_io(), 2, [32, 1, 1])
+        .expect_err("Wave32Upper spill must stay fail-closed");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "scc after arithmetic" | "unlaunched mask bits",
+                ..
+            }
+        ),
+        "Wave32Upper spill: got {err:?}"
+    );
+}
