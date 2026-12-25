@@ -1,6 +1,9 @@
 use crate::ShaderError;
 
-use super::cfg::{link, remove_trivial_phis_steps, split_irreducible, split_shared_loop_exits};
+use super::cfg::{
+    link, remove_trivial_phis_steps, split_irreducible, split_shared_loop_exits,
+    split_shared_selection_guards,
+};
 use super::*;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
@@ -773,6 +776,257 @@ fn split_shared_loop_exits_clones_bounded_tail_and_skips_unclonable() {
     assert_eq!(
         past_join.iter().map(|b| b.exit).collect::<Vec<_>>(),
         past_before
+    );
+}
+
+#[test]
+fn split_shared_selection_guards_clones_bounded_shape_and_fails_closed() {
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+    let make_blocks = |exits: &[Exit]| -> Vec<Block> {
+        let mut blocks: Vec<Block> = exits
+            .iter()
+            .enumerate()
+            .map(|(offset, &exit)| Block {
+                offset,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit,
+            })
+            .collect();
+        link(&mut blocks);
+        blocks
+    };
+    let dummy_inst = || -> Inst {
+        let words = [0xBE80_0380u32, S_ENDPGM]; // s_mov_b32 s0, 0
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let machine = crate::gfx10::decode(&code).expect("decode").remove(0);
+        let fields = machine.fields(false);
+        Inst {
+            machine,
+            fields,
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    };
+
+    // 1. Issue #158 shape with bare `Exit::End` at `b40` (11):
+    //    b0->{b5,b1}, b1->{b8,b2}, b2->b3, b3->{b40,b4}, b4->b8,
+    //    b5->{b9,b6}, b6->{b8,b7}, b7->b3, b8->b9, b9->{b40,b39},
+    //    b39->end, b40->end.
+    //    `b3` and `b4` are cloned for `b7`; bare `b40` stays shared.
+    let mut bare = make_blocks(&[
+        branch(5, 1),  // 0: b0
+        branch(8, 2),  // 1: b1
+        Exit::Jump(3), // 2: b2
+        branch(11, 4), // 3: b3 (shared guard)
+        Exit::Jump(8), // 4: b4 (exclusive continuation)
+        branch(9, 6),  // 5: b5
+        branch(8, 7),  // 6: b6
+        Exit::Jump(3), // 7: b7
+        Exit::Jump(9), // 8: b8 (shared continuation)
+        branch(11, 10), // 9: b9..b38
+        Exit::End,     // 10: b39
+        Exit::End,     // 11: b40 (bare End)
+    ]);
+    split_shared_selection_guards(&mut bare);
+    assert_eq!(bare.len(), 14, "guard + continuation cloned, bare exit shared");
+    assert_eq!(bare[2].exit, Exit::Jump(3));
+    assert_eq!(bare[3].exit, branch(11, 4));
+    assert_eq!(bare[4].exit, Exit::Jump(8));
+    assert_eq!(bare[7].exit, Exit::Jump(12));
+    assert_eq!(bare[12].offset, 3);
+    assert_eq!(bare[12].exit, branch(11, 13));
+    assert_eq!(bare[13].offset, 4);
+    assert_eq!(bare[13].exit, Exit::Jump(8));
+    assert_eq!(bare[3].preds, vec![2]);
+    assert_eq!(bare[12].preds, vec![7]);
+    assert_eq!(bare[11].preds, vec![3, 9, 12], "bare exit stays shared");
+    assert_eq!(bare[8].preds, vec![1, 4, 6, 13]);
+
+    // 2. Same topology with instruction-bearing `b40` (11):
+    //    `b40` is cloned once per guard copy while original `b40` remains on `b9`.
+    let mut non_bare = make_blocks(&[
+        branch(5, 1),
+        branch(8, 2),
+        Exit::Jump(3),
+        branch(11, 4),
+        Exit::Jump(8),
+        branch(9, 6),
+        branch(8, 7),
+        Exit::Jump(3),
+        Exit::Jump(9),
+        branch(11, 10),
+        Exit::End,
+        Exit::End,
+    ]);
+    non_bare[11].insts.push(dummy_inst());
+    split_shared_selection_guards(&mut non_bare);
+    assert_eq!(non_bare.len(), 16, "guard + cont + 2 private exit copies");
+    assert_eq!(non_bare[3].exit, branch(12, 4));
+    assert_eq!(non_bare[12].offset, 11);
+    assert_eq!(non_bare[12].insts.len(), 1);
+    assert_eq!(non_bare[12].preds, vec![3]);
+    assert_eq!(non_bare[7].exit, Exit::Jump(13));
+    assert_eq!(non_bare[13].offset, 3);
+    assert_eq!(non_bare[13].exit, branch(14, 15));
+    assert_eq!(non_bare[14].offset, 11);
+    assert_eq!(non_bare[14].insts.len(), 1);
+    assert_eq!(non_bare[14].preds, vec![13]);
+    assert_eq!(non_bare[15].offset, 4);
+    assert_eq!(non_bare[15].exit, Exit::Jump(8));
+    assert_eq!(non_bare[11].preds, vec![9], "external pred stays on original");
+
+    // 3. Reversed polarity (`taken = cont, not_taken = early_exit`) + direct
+    //    continuation (empty `cont_chain`: `b3 -> {b8, b40}`).
+    let mut direct = make_blocks(&[
+        branch(4, 1),  // 0: b0
+        branch(7, 2),  // 1: b1
+        Exit::Jump(3), // 2: b2
+        branch(7, 10), // 3: b3 -> {b8(7), b40(10)}
+        branch(8, 5),  // 4: b5
+        branch(7, 6),  // 5: b6
+        Exit::Jump(3), // 6: b7
+        Exit::Jump(8), // 7: b8
+        branch(10, 9), // 8: b9
+        Exit::End,     // 9: b39
+        Exit::End,     // 10: b40
+    ]);
+    split_shared_selection_guards(&mut direct);
+    assert_eq!(direct.len(), 12);
+    assert_eq!(direct[6].exit, Exit::Jump(11));
+    assert_eq!(direct[11].exit, branch(7, 10));
+
+    // 4. Multi-block exclusive jump-only continuation chain (`b4 -> b4b -> b8`).
+    let mut two_hop = make_blocks(&[
+        branch(6, 1),   // 0: b0
+        branch(9, 2),   // 1: b1
+        Exit::Jump(3),  // 2: b2
+        branch(12, 4),  // 3: b3
+        Exit::Jump(5),  // 4: b4
+        Exit::Jump(9),  // 5: b4b
+        branch(10, 7),  // 6: b5
+        branch(9, 8),   // 7: b6
+        Exit::Jump(3),  // 8: b7
+        Exit::Jump(10), // 9: b8
+        branch(12, 11), // 10: b9
+        Exit::End,      // 11: b39
+        Exit::End,      // 12: b40
+    ]);
+    split_shared_selection_guards(&mut two_hop);
+    assert_eq!(two_hop.len(), 16, "guard + 2-block continuation cloned");
+    assert_eq!(two_hop[8].exit, Exit::Jump(13));
+    assert_eq!(two_hop[13].exit, branch(12, 14));
+    assert_eq!(two_hop[14].exit, Exit::Jump(15));
+    assert_eq!(two_hop[15].exit, Exit::Jump(9));
+
+    // 5a. Cap/fail-closed: continuation chain exceeds `MAX_SHARED_GUARD_CONT_BLOCKS` (17).
+    let mut long_exits = vec![
+        branch(5, 1),   // 0
+        branch(24, 2),  // 1
+        Exit::Jump(3),  // 2
+        branch(27, 4),  // 3: guard
+        Exit::Jump(8),  // 4: cont[0]
+        branch(25, 6),  // 5
+        branch(24, 7),  // 6
+        Exit::Jump(3),  // 7
+    ];
+    for i in 8..24 {
+        long_exits.push(Exit::Jump(i + 1)); // cont[1..=16] -> 24 (17 blocks total)
+    }
+    long_exits.push(Exit::Jump(25)); // 24: shared_cont
+    long_exits.push(branch(27, 26)); // 25: b9
+    long_exits.push(Exit::End); // 26: b39
+    long_exits.push(Exit::End); // 27: b40
+    let mut long_chain = make_blocks(&long_exits);
+    let long_before = long_chain.len();
+    split_shared_selection_guards(&mut long_chain);
+    assert_eq!(long_chain.len(), long_before, "over-cap continuation untouched");
+
+    // 5b. Cap/fail-closed: high fan-in exceeding `MAX_SHARED_GUARD_ADDED_BLOCKS` (64).
+    //     Build a binary-like chain producing 35 independent arm predecessors of `g`,
+    //     so cloning `g + cont` would need 34 * 2 = 68 > 64 blocks.
+    let arms = 35usize;
+    let g_idx = 2 * arms;
+    let cont_idx = g_idx + 1;
+    let shared_idx = g_idx + 2;
+    let tail_idx = g_idx + 3;
+    let end_a = g_idx + 4;
+    let end_b = g_idx + 5;
+    let mut fan_exits = Vec::new();
+    for i in 0..arms {
+        let leaf = arms + i;
+        let next = if i + 1 < arms { i + 1 } else { shared_idx };
+        fan_exits.push(branch(leaf, next));
+    }
+    for _ in 0..arms {
+        fan_exits.push(Exit::Jump(g_idx));
+    }
+    fan_exits.push(branch(end_b, cont_idx)); // g_idx
+    fan_exits.push(Exit::Jump(shared_idx)); // cont_idx
+    fan_exits.push(Exit::Jump(tail_idx)); // shared_idx
+    fan_exits.push(branch(end_b, end_a)); // tail_idx
+    fan_exits.push(Exit::End); // end_a
+    fan_exits.push(Exit::End); // end_b
+    let mut fan_in = make_blocks(&fan_exits);
+    let fan_before = fan_in.len();
+    split_shared_selection_guards(&mut fan_in);
+    assert_eq!(fan_in.len(), fan_before, "over-cap fan-in untouched");
+
+    // 6a. Cyclic shape untouched: guard inside a loop.
+    let mut cyclic = make_blocks(&[
+        Exit::Jump(1),  // 0
+        branch(5, 2),   // 1: loop header
+        branch(8, 3),   // 2
+        Exit::Jump(4),  // 3
+        branch(11, 10), // 4: guard inside loop
+        branch(8, 6),   // 5
+        Exit::Jump(4),  // 6
+        Exit::Jump(1),  // 7
+        branch(1, 9),   // 8: loop latch -> header(1) or exit(9)
+        branch(11, 12), // 9
+        Exit::Jump(8),  // 10: cont -> latch
+        Exit::End,      // 11: shared exit
+        Exit::End,      // 12
+    ]);
+    let cyclic_before = cyclic.len();
+    split_shared_selection_guards(&mut cyclic);
+    assert_eq!(cyclic.len(), cyclic_before, "cyclic guard untouched");
+
+    // 6b. Dominating predecessor (short-circuit `0 -> {1, 2}, 1 -> 2`): untouched.
+    let mut dom_pred = make_blocks(&[
+        branch(2, 1),  // 0 dominates 1 and 2
+        Exit::Jump(2), // 1
+        branch(6, 3),  // 2
+        Exit::Jump(4), // 3
+        branch(6, 5),  // 4
+        Exit::End,     // 5
+        Exit::End,     // 6
+    ]);
+    let dom_before = dom_pred.len();
+    split_shared_selection_guards(&mut dom_pred);
+    assert_eq!(dom_pred.len(), dom_before, "dominated guard untouched");
+
+    // 6c. Unshared early exit (`b40` has only `g` as predecessor): untouched.
+    let mut unshared_exit = make_blocks(&[
+        branch(5, 1),
+        branch(8, 2),
+        Exit::Jump(3),
+        branch(10, 4), // 3 -> {10 (unshared End), 4}
+        Exit::Jump(8),
+        branch(9, 6),
+        branch(8, 7),
+        Exit::Jump(3),
+        Exit::Jump(9),
+        Exit::End, // 9
+        Exit::End, // 10: only pred is 3
+    ]);
+    let unshared_before = unshared_exit.len();
+    split_shared_selection_guards(&mut unshared_exit);
+    assert_eq!(
+        unshared_exit.len(),
+        unshared_before,
+        "unshared early exit untouched"
     );
 }
 

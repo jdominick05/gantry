@@ -1063,6 +1063,344 @@ pub(crate) fn split_shared_loop_exits(blocks: &mut Vec<Block>) {
     }
 }
 
+/// Maximum number of exclusive jump-only continuation blocks cloned per shared
+/// selection guard.
+const MAX_SHARED_GUARD_CONT_BLOCKS: usize = 16;
+
+/// Maximum total number of blocks added across all shared selection guard
+/// splits.
+const MAX_SHARED_GUARD_ADDED_BLOCKS: usize = 64;
+
+/// Whether `block` is a bare terminal `Exit::End` block (no non-`s_endpgm*`
+/// instructions), matching `cfg::ladder`'s Tier 1 `LadderStep::Return` test.
+fn is_bare_end(block: &Block) -> bool {
+    block.exit == Exit::End
+        && block.phis.is_empty()
+        && block
+            .insts
+            .iter()
+            .all(|inst| inst.name().starts_with("s_endpgm"))
+}
+
+/// Duplicate bounded acyclic shared early-exit selection guards before SSA.
+///
+/// When an acyclic branch block `G` (a shared guard) has at least two
+/// predecessors with no single predecessor dominating `G`, and its two
+/// successors go to (a) a shared early-exit block `E` (not dominated by `G`)
+/// and (b) an exclusive jump-only continuation chain `C*` leading to a shared
+/// continuation `M` (not dominated by `G`), `cfg::plan` refuses `G` with
+/// `selection merge is shared`.
+///
+/// Cloning `G` plus its exclusive jump-only continuation chain once per
+/// incoming predecessor — and cloning `E` per guard copy when `E` carries
+/// instructions and has predecessors outside the cloned set, while leaving
+/// bare `Exit::End` blocks shared for Tier 1 ladder privatization — privatizes
+/// each arm pre-SSA so `rename` produces fresh SSA values and phis. Cyclic
+/// shapes and graphs exceeding the hard clone cap are left untouched so
+/// `cfg::plan` keeps its exact refusal.
+pub(crate) fn split_shared_selection_guards(blocks: &mut Vec<Block>) {
+    if blocks.is_empty() {
+        return;
+    }
+    let max_blocks = blocks.len().saturating_add(MAX_SHARED_GUARD_ADDED_BLOCKS);
+    loop {
+        let n = blocks.len();
+        let order = reverse_postorder(blocks);
+        if order.len() != n {
+            return;
+        }
+        let mut index = vec![usize::MAX; n];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        let idom = idoms(blocks, &order, &index);
+        let dominates = |a: usize, mut b: usize| -> bool {
+            loop {
+                if a == b {
+                    return true;
+                }
+                let parent = idom[b];
+                if parent == b || parent == usize::MAX {
+                    return false;
+                }
+                b = parent;
+            }
+        };
+
+        // Mark blocks belonging to any natural loop; bail on irreducibility.
+        let mut latches = vec![Vec::new(); n];
+        for from in 0..n {
+            for to in blocks[from].exit.successors() {
+                if dominates(to, from) {
+                    if !latches[to].contains(&from) {
+                        latches[to].push(from);
+                    }
+                } else if index[to] <= index[from] {
+                    return;
+                }
+            }
+        }
+        let mut in_loop = vec![false; n];
+        for header in 0..n {
+            if latches[header].is_empty() {
+                continue;
+            }
+            let mut body = vec![false; n];
+            body[header] = true;
+            let mut stack = latches[header].clone();
+            while let Some(block) = stack.pop() {
+                if body[block] {
+                    continue;
+                }
+                body[block] = true;
+                for &pred in &blocks[block].preds {
+                    if pred != header && dominates(header, pred) {
+                        stack.push(pred);
+                    }
+                }
+            }
+            for (b, &member) in body.iter().enumerate() {
+                if member {
+                    in_loop[b] = true;
+                }
+            }
+        }
+
+        let mut pdom_cache: Option<Option<Vec<usize>>> = None;
+        let mut split_done = false;
+
+        'search: for g in 1..n {
+            if in_loop[g] {
+                continue;
+            }
+            let Exit::Branch { taken, not_taken } = blocks[g].exit else {
+                continue;
+            };
+            if taken == not_taken {
+                continue;
+            }
+
+            let mut preds: Vec<usize> = Vec::new();
+            for &p in &blocks[g].preds {
+                if !preds.contains(&p) {
+                    preds.push(p);
+                }
+            }
+            if preds.len() < 2 {
+                continue;
+            }
+            if preds
+                .iter()
+                .any(|&p| in_loop[p] || index[p] >= index[g] || dominates(p, g))
+            {
+                continue;
+            }
+
+            let mut matched = None;
+            for (early_exit, cont_succ, early_is_taken) in
+                [(taken, not_taken, true), (not_taken, taken, false)]
+            {
+                if early_exit == 0
+                    || early_exit == g
+                    || in_loop[early_exit]
+                    || index[early_exit] <= index[g]
+                    || dominates(g, early_exit)
+                {
+                    continue;
+                }
+                if !blocks[early_exit].preds.iter().any(|&p| p != g) {
+                    continue;
+                }
+                let is_direct_end = blocks[early_exit].exit == Exit::End;
+                let is_jump_to_bare_end = matches!(
+                    blocks[early_exit].exit,
+                    Exit::Jump(end) if end != early_exit && end != g && is_bare_end(&blocks[end])
+                );
+                if !is_direct_end && !is_jump_to_bare_end {
+                    continue;
+                }
+                if !is_direct_end {
+                    let pdom_opt = pdom_cache.get_or_insert_with(|| post_dominators(blocks));
+                    let Some(pdom) = pdom_opt.as_ref() else {
+                        continue;
+                    };
+                    let mut x = cont_succ;
+                    let mut post_doms = false;
+                    while x < n {
+                        if x == early_exit {
+                            post_doms = true;
+                            break;
+                        }
+                        let parent = pdom[x];
+                        if parent == x || parent == usize::MAX {
+                            break;
+                        }
+                        x = parent;
+                    }
+                    if post_doms {
+                        continue;
+                    }
+                }
+
+                let mut cont_chain = Vec::new();
+                let mut cur = cont_succ;
+                let mut prev = g;
+                let mut shared_cont = None;
+                loop {
+                    if cur == 0 || cur == g || cur == early_exit || index[cur] <= index[prev] {
+                        break;
+                    }
+                    if blocks[cur]
+                        .preds
+                        .iter()
+                        .any(|&p| p != prev && !dominates(cur, p))
+                    {
+                        let cur_is_terminal = matches!(
+                            blocks[cur].exit,
+                            Exit::End | Exit::Indirect
+                        ) || matches!(
+                            blocks[cur].exit,
+                            Exit::Jump(end) if end != cur && is_bare_end(&blocks[end])
+                        );
+                        if !cur_is_terminal && !dominates(g, cur) {
+                            shared_cont = Some(cur);
+                        }
+                        break;
+                    }
+                    if blocks[cur].preds.len() != 1
+                        || in_loop[cur]
+                        || cont_chain.len() >= MAX_SHARED_GUARD_CONT_BLOCKS
+                    {
+                        break;
+                    }
+                    let Exit::Jump(next) = blocks[cur].exit else {
+                        break;
+                    };
+                    cont_chain.push(cur);
+                    prev = cur;
+                    cur = next;
+                }
+
+                if let Some(target_cont) = shared_cont {
+                    matched = Some((early_exit, early_is_taken, cont_chain, target_cont));
+                    break;
+                }
+            }
+
+            let Some((early_exit, early_is_taken, cont_chain, shared_cont)) = matched else {
+                continue;
+            };
+
+            let has_external_exit_pred = blocks[early_exit]
+                .preds
+                .iter()
+                .any(|&p| p != g && !cont_chain.contains(&p));
+            let clone_early_exit = !is_bare_end(&blocks[early_exit]) && has_external_exit_pred;
+
+            let k = preds.len();
+            let added = (k - 1)
+                .saturating_mul(1 + cont_chain.len())
+                .saturating_add(if clone_early_exit { k } else { 0 });
+            if blocks.len().saturating_add(added) > max_blocks {
+                continue;
+            }
+
+            let guard_template = blocks[g].clone();
+            let early_template = clone_early_exit.then(|| blocks[early_exit].clone());
+
+            if let Some(ref ee_tmpl) = early_template {
+                let ee_0 = blocks.len();
+                let mut ee = ee_tmpl.clone();
+                ee.preds.clear();
+                ee.phis.clear();
+                blocks.push(ee);
+                if let Exit::Branch { taken, not_taken } = &mut blocks[g].exit {
+                    if early_is_taken {
+                        *taken = ee_0;
+                    } else {
+                        *not_taken = ee_0;
+                    }
+                }
+            }
+
+            for &pred in &preds[1..] {
+                let g_copy_idx = blocks.len();
+                let mut g_copy = guard_template.clone();
+                g_copy.preds.clear();
+                g_copy.phis.clear();
+                blocks.push(g_copy);
+
+                let ee_i = if let Some(ref ee_tmpl) = early_template {
+                    let idx = blocks.len();
+                    let mut ee = ee_tmpl.clone();
+                    ee.preds.clear();
+                    ee.phis.clear();
+                    blocks.push(ee);
+                    idx
+                } else {
+                    early_exit
+                };
+
+                let first_cont_i = if cont_chain.is_empty() {
+                    shared_cont
+                } else {
+                    let first = blocks.len();
+                    for (j, &cb) in cont_chain.iter().enumerate() {
+                        let mut c_copy = blocks[cb].clone();
+                        c_copy.preds.clear();
+                        c_copy.phis.clear();
+                        let next_target = if j + 1 < cont_chain.len() {
+                            blocks.len() + 1
+                        } else {
+                            shared_cont
+                        };
+                        c_copy.exit = Exit::Jump(next_target);
+                        blocks.push(c_copy);
+                    }
+                    first
+                };
+
+                blocks[g_copy_idx].exit = if early_is_taken {
+                    Exit::Branch {
+                        taken: ee_i,
+                        not_taken: first_cont_i,
+                    }
+                } else {
+                    Exit::Branch {
+                        taken: first_cont_i,
+                        not_taken: ee_i,
+                    }
+                };
+
+                match &mut blocks[pred].exit {
+                    Exit::Jump(s) => {
+                        if *s == g {
+                            *s = g_copy_idx;
+                        }
+                    }
+                    Exit::Branch { taken, not_taken } => {
+                        if *taken == g {
+                            *taken = g_copy_idx;
+                        }
+                        if *not_taken == g {
+                            *not_taken = g_copy_idx;
+                        }
+                    }
+                    Exit::End | Exit::Indirect => {}
+                }
+            }
+
+            link(blocks);
+            split_done = true;
+            break 'search;
+        }
+
+        if !split_done {
+            return;
+        }
+    }
+}
+
 #[test]
 fn split_copies_shorter_path_and_preserves_loop_edges() {
     let branch = |taken, not_taken| Exit::Branch { taken, not_taken };

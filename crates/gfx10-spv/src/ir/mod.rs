@@ -28,7 +28,8 @@ pub use build::build;
 pub(crate) use cfg::{idoms, reverse_postorder};
 #[allow(unused_imports)]
 pub(crate) use cfg::{
-    irreducible_edge, split_shared_loop_exits, thread_edges, without_early_outs, without_skips,
+    irreducible_edge, split_shared_loop_exits, split_shared_selection_guards, thread_edges,
+    without_early_outs, without_skips,
 };
 pub(crate) use effects::operand_reads;
 pub use types::{Block, EXEC, Exit, Inst, M0, PARKED, Phi, Program, Reg, VCC, Value};
