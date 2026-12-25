@@ -17,7 +17,7 @@ use gantry_host_api::{GpuError, GpuResult};
 use super::a8;
 use super::commands::{
     check_barriers_with_separate, check_copy, check_fill_buffer, Begin, Checked, List, ListState,
-    Retired, Used, WRONG_KIND,
+    Retired, SignalPath, Used, WRONG_KIND,
 };
 use super::device::{allocation_error, vk_error};
 use super::draws::{PASS_STILL_OPEN, TRANSFER_IN_PASS};
@@ -394,6 +394,77 @@ impl VkHost {
             timeline_semaphore(&self.context.device, initial_value).map_err(vk_error)?;
         let owned = Arc::new(OwnedSemaphore::new(self.context.device.clone(), semaphore));
         Ok(self.fences_write().create_fence(owned, initial_value))
+    }
+
+    pub(super) fn signal_fence_now(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        // `submission` first (the lock order, matching `destroy_fence_now`),
+        // then `fences_write()` held across the check, signal, and `scheduled`
+        // update so a concurrent `submit` cannot overwrite `scheduled`
+        // downwards or race on pending queue signals.
+        let device_lost = std::cell::Cell::new(false);
+        let result = {
+            let mut submission = self.submission();
+            let mut fences = self.fences_write();
+            let device = &self.context.device;
+            fences.signal_fence(
+                fence,
+                value,
+                |semaphore| {
+                    unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(|e| {
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            device_lost.set(true);
+                        }
+                        vk_error(e)
+                    })
+                },
+                self.max_fence_step,
+                |semaphore, value, path| match path {
+                    SignalPath::Host => {
+                        let info = vk::SemaphoreSignalInfo::default()
+                            .semaphore(semaphore.raw())
+                            .value(value);
+                        unsafe { device.signal_semaphore(&info) }.map_err(|e| {
+                            if e == vk::Result::ERROR_DEVICE_LOST {
+                                device_lost.set(true);
+                            }
+                            vk_error(e)
+                        })?;
+                        Ok(None)
+                    }
+                    SignalPath::Queue => {
+                        // A queue signal is still in flight on this fence;
+                        // calling `vkSignalSemaphore` directly would violate
+                        // `VUID-VkSemaphoreSignalInfo-value-03259`. Enqueue a
+                        // signal-only submission so FIFO queue order advances
+                        // the semaphore strictly after the pending signal.
+                        let timeline_value = submission.timeline.next();
+                        let signals = [
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(semaphore.raw())
+                                .value(value)
+                                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(submission.timeline.semaphore())
+                                .value(timeline_value)
+                                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                        ];
+                        let info = vk::SubmitInfo2::default().signal_semaphore_infos(&signals);
+                        self.queue_submit(info).map_err(|e| {
+                            if e == vk::Result::ERROR_DEVICE_LOST {
+                                device_lost.set(true);
+                            }
+                            vk_error(e)
+                        })?;
+                        submission.timeline.commit(timeline_value);
+                        Ok(Some(timeline_value))
+                    }
+                },
+            )
+        };
+        if device_lost.get() {
+            self.report_device_lost("signal_fence");
+        }
+        result
     }
 
     pub(super) fn destroy_fence_now(&self, fence: FenceId) {

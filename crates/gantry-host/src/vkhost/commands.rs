@@ -148,10 +148,12 @@ pub(crate) const WRONG_KIND: GpuError =
     GpuError::InvalidArgument("command list kind does not allow this");
 
 /// Generational slots for one kind of id. A free slot is reused with the next
-/// generation, and a slot whose generation reached `u32::MAX` never is, so a
-/// stale id can never alias a later object.
+/// generation in `O(1)` time via a free-index stack, and a slot whose
+/// generation reached `u32::MAX` never is, so a stale id can never alias a
+/// later object.
 pub(crate) struct Registry<K, T> {
     slots: Vec<RegistrySlot<T>>,
+    free_slots: Vec<u32>,
     kind: PhantomData<fn() -> K>,
 }
 
@@ -164,30 +166,26 @@ impl<K, T> Registry<K, T> {
     pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),
+            free_slots: Vec::new(),
             kind: PhantomData,
         }
     }
 
     pub(crate) fn insert(&mut self, value: T) -> Id<K> {
-        let free = self
-            .slots
-            .iter()
-            .position(|slot| slot.value.is_none() && slot.generation < u32::MAX);
-        match free {
-            Some(index) => {
-                let slot = &mut self.slots[index];
+        while let Some(index) = self.free_slots.pop() {
+            let slot = &mut self.slots[index as usize];
+            if slot.value.is_none() && slot.generation < u32::MAX {
                 slot.generation += 1;
                 slot.value = Some(value);
-                Id::new(index as u32, slot.generation)
-            }
-            None => {
-                self.slots.push(RegistrySlot {
-                    generation: 0,
-                    value: Some(value),
-                });
-                Id::new((self.slots.len() - 1) as u32, 0)
+                return Id::new(index, slot.generation);
             }
         }
+        let index = u32::try_from(self.slots.len()).expect("registry capacity overflow");
+        self.slots.push(RegistrySlot {
+            generation: 0,
+            value: Some(value),
+        });
+        Id::new(index, 0)
     }
 
     fn slot_mut(&mut self, id: Id<K>) -> Option<&mut RegistrySlot<T>> {
@@ -211,26 +209,49 @@ impl<K, T> Registry<K, T> {
     }
 
     pub(crate) fn remove(&mut self, id: Id<K>) -> Option<T> {
-        self.slot_mut(id)?.value.take()
+        let index = id.index();
+        let slot = self.slot_mut(id)?;
+        let value = slot.value.take()?;
+        if slot.generation < u32::MAX {
+            self.free_slots.push(index);
+        }
+        Some(value)
     }
 
     /// Remove every value `matches` selects, in place, so later ids keep
     /// their slots.
     pub(crate) fn remove_matching(&mut self, matches: impl Fn(&T) -> bool) -> Vec<T> {
-        self.slots
-            .iter_mut()
-            .filter(|slot| slot.value.as_ref().is_some_and(&matches))
-            .filter_map(|slot| slot.value.take())
-            .collect()
+        let mut removed = Vec::new();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.value.as_ref().is_some_and(&matches) {
+                if let Some(value) = slot.value.take() {
+                    if slot.generation < u32::MAX {
+                        self.free_slots.push(index as u32);
+                    }
+                    removed.push(value);
+                }
+            }
+        }
+        removed
     }
 
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
-        self.slots.iter_mut().filter_map(|slot| slot.value.take())
+        let Self {
+            slots, free_slots, ..
+        } = self;
+        slots.iter_mut().enumerate().filter_map(|(index, slot)| {
+            let value = slot.value.take()?;
+            if slot.generation < u32::MAX {
+                free_slots.push(index as u32);
+            }
+            Some(value)
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn retire_slot_for_test(&mut self, index: u32) {
         self.slots[index as usize].generation = u32::MAX;
+        self.free_slots.retain(|&free| free != index);
     }
 }
 
@@ -775,6 +796,14 @@ pub(crate) struct Fences<S> {
     fences: Registry<FenceTag, Fence<S>>,
 }
 
+/// Whether [`Fences::signal_fence`] can signal directly from the host or must
+/// enqueue a signal-only queue submission to order behind a pending GPU signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignalPath {
+    Host,
+    Queue,
+}
+
 impl<S: Clone> Fences<S> {
     pub(crate) fn new() -> Self {
         Self {
@@ -869,6 +898,47 @@ impl<S: Clone> Fences<S> {
             _ => None,
         };
         Ok((wait, signal))
+    }
+
+    /// How [`Fences::signal_fence`] signals the underlying semaphore.
+    ///
+    /// - [`SignalPath::Host`]: no queue signal is pending (`counter >= scheduled`),
+    ///   so calling `vkSignalSemaphore` directly from the host is valid.
+    /// - [`SignalPath::Queue`]: a queue signal is still in flight
+    ///   (`counter < scheduled`), so the caller must enqueue a signal-only
+    ///   submission to preserve FIFO ordering and avoid
+    ///   `VUID-VkSemaphoreSignalInfo-value-03259`.
+    pub(crate) fn signal_fence(
+        &mut self,
+        fence: FenceId,
+        value: u64,
+        counter: impl FnOnce(&S) -> GpuResult<u64>,
+        max_step: u64,
+        signal: impl FnOnce(&S, u64, SignalPath) -> GpuResult<Option<u64>>,
+    ) -> GpuResult<()> {
+        let entry = self.fences.get_mut(fence)?;
+        if value <= entry.scheduled {
+            return Ok(());
+        }
+        let current = counter(&entry.semaphore)?;
+        // The counter never passes `scheduled`, so this is the real distance;
+        // one above the device's limit is invalid usage.
+        if value.saturating_sub(current) > max_step {
+            return Err(GpuError::InvalidArgument(
+                "fence signal is too far ahead of the fence",
+            ));
+        }
+        let path = if current < entry.scheduled {
+            SignalPath::Queue
+        } else {
+            SignalPath::Host
+        };
+        let timeline_use = signal(&entry.semaphore, value, path)?;
+        entry.scheduled = value;
+        if let Some(use_value) = timeline_use {
+            entry.last_use = use_value;
+        }
+        Ok(())
     }
 
     /// Commit the fence side of a planned submission that `vkQueueSubmit2`
