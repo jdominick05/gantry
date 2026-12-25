@@ -89,6 +89,7 @@ pub(super) struct StageDecls {
     pub(super) guarded_store_fn: Option<u32>,
     pub(super) flush_denormal_fn: Option<u32>,
     pub(super) legacy_mul_fn: Option<u32>,
+    pub(super) bvh_helper: Option<bvh::BvhHelperIds>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
     pub(super) merge_undefs: Option<(u32, u32, u32)>,
     pub(super) labels: Vec<u32>,
@@ -183,6 +184,7 @@ pub(super) fn emit_declarations(
         atomic64_fns,
         legacy_mads,
         legacy_mul_product,
+        bvh_no_contraction,
         ids,
     } = header;
     let HeaderIds {
@@ -1531,6 +1533,43 @@ pub(super) fn emit_declarations(
     };
     let guarded_load_fn = guarded_load.then(|| writer.id());
     let guarded_store_fn = guarded_store.then(|| writer.id());
+    let bvh_helper = bvh_no_contraction.map(|no_contraction| {
+        let result_struct = writer.id();
+        writer.op(
+            OP_TYPE_STRUCT,
+            &[result_struct, u32_type, u32_type, u32_type, u32_type],
+        );
+        let function_type = writer.id();
+        writer.op(
+            OP_TYPE_FUNCTION,
+            &[
+                function_type,
+                result_struct,
+                u64_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                u32_type,
+                bool_type,
+            ],
+        );
+        bvh::BvhHelperIds {
+            function: writer.id(),
+            function_type,
+            result_struct,
+            no_contraction,
+        }
+    });
     let input_pointer = (local_invocation.is_some() || workgroup_id.is_some() || mesh.is_some())
         .then(|| {
             let id = writer.id();
@@ -1756,13 +1795,19 @@ pub(super) fn emit_declarations(
                 // or EXEC/VCC); it is the value before the loop.
                 Some(&(_, arg)) if values.contains(&arg) => {
                     let have = types.get(&arg).copied().unwrap_or(Ty::U32);
-                    let id = if let Some(&PtrClass::Table(member_index)) = root_ptrs.get(&arg)
-                        && have == want
-                        && let Some(&(lo_id, _)) = table_addr_parts.get(&member_index)
-                    {
-                        lo_id
-                    } else if have == want {
-                        slots[&arg]
+                    let id = if have == want {
+                        match root_ptrs.get(&arg) {
+                            Some(&PtrClass::Table(member_index)) => table_addr_parts
+                                .get(&member_index)
+                                .map_or(slots[&arg], |&(lo_id, _)| lo_id),
+                            Some(&PtrClass::Heap(member_index)) => heap_parts
+                                .get(&member_index)
+                                .map_or(slots[&arg], |&(lo_id, _, _)| lo_id),
+                            Some(&PtrClass::HeapHi(member_index)) => heap_parts
+                                .get(&member_index)
+                                .map_or(slots[&arg], |&(_, hi_id, _)| hi_id),
+                            None => slots[&arg],
+                        }
                     } else {
                         *casts
                             .entry((entry_node, 0, phi.value))
@@ -1882,6 +1927,7 @@ pub(super) fn emit_declarations(
         guarded_store_fn,
         flush_denormal_fn,
         legacy_mul_fn,
+        bvh_helper,
         ladder_undefs,
         merge_undefs,
         labels,

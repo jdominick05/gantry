@@ -125,7 +125,13 @@ fn multi_exit_inner_normal_exit_and_outer_continue_executes_wave32_and_wave64() 
             mb.dispatch_targets
                 .contains(&crate::cfg::Target::Continue(0))
         );
+        assert_eq!(
+            mb.dispatch_targets.last(),
+            Some(&crate::cfg::Target::Continue(0)),
+            "existing 3-way test exercises Target::Continue(0) in the default slot"
+        );
         let module = emit_split(name, &prog);
+        validate_vulkan_spirv(name, &module.words);
         for (s0, s1) in [(1, 1), (3, 9), (3, 2), (4, 1), (4, 4)] {
             assert_eq!(
                 run_cfg_shader(&module, s0, s1),
@@ -184,7 +190,13 @@ fn multi_exit_three_way_switch_and_cross_latch_edge_cast_execute_wave32_and_wave
             mb.dispatch_targets
                 .contains(&crate::cfg::Target::Continue(0))
         );
+        assert_eq!(
+            mb.dispatch_targets.last(),
+            Some(&crate::cfg::Target::Continue(0)),
+            "existing 3-way test exercises Target::Continue(0) in the default slot"
+        );
         let module = emit_split(name, &prog);
+        validate_vulkan_spirv(name, &module.words);
         assert!(
             opcodes(&module.words).contains(&OP_BITCAST),
             "cross-latch f32->u32 edge cast must emit OpBitcast"
@@ -359,6 +371,233 @@ fn wave_exec_nested_continue_executes_wave32_and_wave64() {
                 mem.get(&(0x1000 + lane * 4)),
                 Some(&expected),
                 "wave64={wave64} lane={lane}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_exit_three_way_switch_continue_in_literal_slot_wave32_and_wave64() {
+    // 3-way `OpSwitch` inner dispatch where `Target::Continue(0)` lands in a
+    // literal case slot (`dispatch_targets[0]`) rather than the default slot,
+    // verifying the continue-case trampoline and `OpPhi` predecessor rewrite
+    // under `spirv-val --target-env vulkan1.3` on wave32 and wave64.
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: s4 = 0 (outer counter)
+        s_mov_imm(5, 0),         //  1: s5 = 0 (accumulator)
+        s_add_u32_imm(4, 4, 1),  //  2: outer_header: s4 += 1
+        s_cmp_eq_imm(4, 4),      //  3: s4 == 4? (runs s4 = 1, 2, 3)
+        s_cbranch_scc1(16),      //  4: -> Exit (21)
+        s_mov_imm(6, 0),         //  5: s6 = 0 (inner counter)
+        s_add_u32_imm(6, 6, 1),  //  6: inner_header: s6 += 1
+        s_add_u32_imm(5, 5, 10), //  7: s5 += 10
+        s_cmp_eq_s(4, 1),        //  8: s4 == s1?
+        s_cbranch_scc1(-8),      //  9: -> outer_header (2) [cross latch FIRST -> literal slot 0]
+        s_cmp_eq_imm(0, 1),      // 10: inner_mid: s0 == 1?
+        s_cbranch_scc1(4),       // 11: -> arm_a (16)
+        s_cmp_eq_imm(6, 2),      // 12: inner_body: s6 == 2?
+        s_cbranch_scc1(4),       // 13: -> arm_b (18)
+        s_add_u32_imm(5, 5, 2),  // 14: inner_latch: s5 += 2
+        s_branch(-10),           // 15: -> inner_header (6)
+        s_add_u32_imm(5, 5, 1),  // 16: arm_a: s5 += 1
+        s_branch(1),             // 17: -> join_blk (19)
+        s_add_u32_imm(5, 5, 3),  // 18: arm_b: s5 += 3 (falls through to join_blk)
+        s_add_u32_imm(5, 5, 5),  // 19: join_blk: s5 += 5
+        s_branch(-19),           // 20: -> outer_header (2)
+    ];
+    words.extend(STORE_S5); // 21..25
+    words.push(S_ENDPGM); // 25
+
+    let model = |s0: u32, s1: u32| -> u32 {
+        let mut s4 = 0u32;
+        let mut s5 = 0u32;
+        'outer: loop {
+            s4 += 1;
+            if s4 == 4 {
+                break;
+            }
+            let mut s6 = 0u32;
+            loop {
+                s6 += 1;
+                s5 += 10;
+                if s4 == s1 {
+                    continue 'outer;
+                }
+                if s0 == 1 {
+                    s5 += 1;
+                    break;
+                }
+                if s6 == 2 {
+                    s5 += 3;
+                    break;
+                }
+                s5 += 2;
+            }
+            s5 += 5;
+        }
+        s5
+    };
+
+    for (wave64, name) in [
+        (false, "nested_continue_three_way_literal_slot_wave32"),
+        (true, "nested_continue_three_way_literal_slot_wave64"),
+    ] {
+        let prog = build(&words, wave64);
+        let plan = crate::cfg::plan(&prog).expect("literal-slot 3-way nested continue plans");
+        assert_eq!(plan.loops.len(), 2);
+        assert!(plan.has_cross_latches(0));
+        assert_eq!(plan.loops[1].successors.len(), 3);
+        let mb = plan.merge_block(plan.loops[1].merge);
+        assert_eq!(mb.dispatch_targets.len(), 3);
+        assert_eq!(
+            mb.dispatch_targets[0],
+            crate::cfg::Target::Continue(0),
+            "Target::Continue(0) must occupy literal case slot 0"
+        );
+        let module = emit_split(name, &prog);
+        validate_vulkan_spirv(name, &module.words);
+        assert!(
+            opcodes(&module.words).contains(&OP_SWITCH),
+            "3-way inner dispatch must emit OpSwitch"
+        );
+        for (s0, s1) in [(1, 9), (0, 9), (1, 2), (0, 1)] {
+            assert_eq!(
+                run_cfg_shader(&module, s0, s1),
+                Some(model(s0, s1)),
+                "wave64={wave64} s0={s0} s1={s1}"
+            );
+        }
+    }
+}
+
+#[test]
+fn in_loop_all_exit_three_way_switch_with_preceding_direct_latch_wave32_and_wave64() {
+    // Outer loop has a direct latch (`outer_header` continuing directly to
+    // itself on `s4 == 1`) visited before the inner multi-exit loop, while the
+    // inner loop has 3 attributed successors inside `outer.body` whose join is
+    // `Exit` outside `outer.body` (`in_loop_all_exit` -> unreachable
+    // `dispatch_x` + 3-way `OpSwitch` with `Target::Continue(0)`).
+    // Verifies `header .. continue .. merge` ordering in `cfg/order.rs` and
+    // `spirv-val --target-env vulkan1.3` on both wave32 and wave64.
+    let mut words = vec![
+        s_mov_imm(4, 0),         //  0: s4 = 0 (outer counter)
+        s_mov_imm(5, 0),         //  1: s5 = 0 (accumulator)
+        s_add_u32_imm(4, 4, 1),  //  2: outer_header: s4 += 1
+        s_add_u32_imm(5, 5, 1),  //  3: s5 += 1
+        s_cmp_eq_imm(4, 1),      //  4: s4 == 1?
+        s_cbranch_scc1(-4),      //  5: -> outer_header (2) [preceding direct outer latch]
+        s_mov_imm(6, 0),         //  6: inner_pre: s6 = 0
+        s_add_u32_imm(6, 6, 1),  //  7: inner_header: s6 += 1
+        s_cmp_eq_imm(0, 1),      //  8: s0 == 1?
+        s_cbranch_scc1(8),       //  9: -> arm_a (18)
+        s_cmp_eq_imm(0, 2),      // 10: inner_mid: s0 == 2?
+        s_cbranch_scc1(10),      // 11: -> arm_b (22)
+        s_add_u32_imm(5, 5, 10), // 12: inner_body: s5 += 10
+        s_cmp_eq_s(4, 1),        // 13: s4 == s1?
+        s_cbranch_scc1(-13),     // 14: -> outer_header (2) [cross latch]
+        s_cmp_eq_imm(6, 2),      // 15: inner_check: s6 == 2?
+        s_cbranch_scc1(1),       // 16: -> arm_a (18)
+        s_branch(-11),           // 17: inner_latch: -> inner_header (7)
+        s_add_u32_imm(5, 5, 20), // 18: arm_a: s5 += 20
+        s_cmp_eq_imm(4, 4),      // 19: s4 == 4?
+        s_cbranch_scc1(5),       // 20: -> Exit (26)
+        s_branch(-20),           // 21: -> outer_header (2)
+        s_add_u32_imm(5, 5, 40), // 22: arm_b: s5 += 40
+        s_cmp_eq_imm(4, 4),      // 23: s4 == 4?
+        s_cbranch_scc1(1),       // 24: -> Exit (26)
+        s_branch(-24),           // 25: -> outer_header (2)
+    ];
+    words.extend(STORE_S5); // 26..30
+    words.push(S_ENDPGM); // 30
+
+    let model = |s0: u32, s1: u32| -> u32 {
+        let mut s4 = 0u32;
+        let mut s5 = 0u32;
+        'outer: loop {
+            s4 += 1;
+            s5 += 1;
+            if s4 == 1 {
+                continue 'outer;
+            }
+            let mut s6 = 0u32;
+            loop {
+                s6 += 1;
+                if s0 == 1 {
+                    s5 += 20;
+                    if s4 == 4 {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+                if s0 == 2 {
+                    s5 += 40;
+                    if s4 == 4 {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+                s5 += 10;
+                if s4 == s1 {
+                    continue 'outer;
+                }
+                if s6 == 2 {
+                    s5 += 20;
+                    if s4 == 4 {
+                        break 'outer;
+                    }
+                    continue 'outer;
+                }
+            }
+        }
+        s5
+    };
+
+    for (wave64, name) in [
+        (
+            false,
+            "nested_continue_in_loop_all_exit_direct_latch_wave32",
+        ),
+        (true, "nested_continue_in_loop_all_exit_direct_latch_wave64"),
+    ] {
+        let prog = build(&words, wave64);
+        let plan = crate::cfg::plan(&prog).expect("in_loop_all_exit nested continue plans");
+        assert_eq!(plan.loops.len(), 2);
+        assert!(plan.has_cross_latches(0));
+        assert_eq!(plan.loops[1].successors.len(), 3);
+        let inner_merge = plan.merge_block(plan.loops[1].merge);
+        assert!(inner_merge.to_unreachable);
+        assert!(
+            inner_merge
+                .dispatch_targets
+                .contains(&crate::cfg::Target::Continue(0))
+        );
+        assert!(
+            plan.merges.iter().any(|m| m.dispatch_x && m.to_unreachable),
+            "expected unreachable dispatch_x merge"
+        );
+        let n = prog.blocks.len();
+        let loops = plan.loops.len();
+        let pos = |id: usize| {
+            plan.nodes
+                .iter()
+                .position(|node| node.id(n, loops) == id)
+                .expect("node in plan.nodes")
+        };
+        for lp in &plan.loops {
+            assert!(
+                pos(lp.header) < pos(lp.continue_node) && pos(lp.continue_node) < pos(lp.merge),
+                "header .. continue .. merge violated for loop {lp:?}"
+            );
+        }
+        let module = emit_split(name, &prog);
+        validate_vulkan_spirv(name, &module.words);
+        assert!(opcodes(&module.words).contains(&OP_SWITCH));
+        assert!(opcodes(&module.words).contains(&OP_UNREACHABLE));
+        for (s0, s1) in [(0, 2), (0, 3), (1, 9), (2, 9)] {
+            assert_eq!(
+                run_cfg_shader(&module, s0, s1),
+                Some(model(s0, s1)),
+                "wave64={wave64} s0={s0} s1={s1}"
             );
         }
     }
