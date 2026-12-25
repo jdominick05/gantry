@@ -1417,7 +1417,7 @@ in the slice that makes them untrue (RI0 and the migration slices).
 - **Tiled and compressed images.** Only linear `SW_MODE` (section 5.10).
 - **Geometry shaders and amplification shaders.** The census has 195 geometry
   records (0.74%) and no amplification shader.
-- **Ray tracing** (`image_bvh_*`, section 8.2.10). [RFC 0017](0017-ray-node-test-lowering.md) designs the lowering of both node-test opcodes and the interpreter record they would need (its section 7); BV0 owner decisions (OD-1–OD-5) and verified `PublicSpec` node-layout cells are recorded while BV1–BV4 have not yet landed, and the interpreter record lands with RI3 and RT1 (`Guide` for operand/descriptor encoding, `PublicSpec` for node layouts, `Model` / `GuideSilent` for unpinned node semantics).
+- **Ray tracing** (`image_bvh_*`, section 8.2.10). [RFC 0017](0017-ray-node-test-lowering.md) BV0–BV4 software lowering (`BvhMode::Software(BvhSpec::rdna2_public_spec())`, `BvhAddressMode`, `BvhFloatMode`, and `texload --bvh` with 2-level stack walk) has landed (`model_only=true`), while the RFC 0016 reference interpreter record (RFC 0017 section 7) lands with RI3 and RT1 (`Guide` for operand/descriptor encoding, `PublicSpec` for node layouts, `Model` / `GuideSilent` for unpinned node semantics).
 - **Trap handlers, GDS, GWS, ordered counters.**
 - **A self-check against a second interpreter written by someone else.** The
   hardware oracle is the practical form of it.

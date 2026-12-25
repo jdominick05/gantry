@@ -168,6 +168,18 @@ impl ResolvedBvhSpec {
     }
 }
 
+/// Exact `OpName` exported for the opt-in `BvhAddressMode::GuestVaHook`
+/// translation function `(guest_va: u64, byte_len: u32) -> u64`.
+pub(super) const BVH_TRANSLATE_VA_NAME: &str = "gantry_bvh_translate_va";
+
+/// Reserved SPIR-V IDs for the opt-in `DontInline` VA-translation hook
+/// (`BvhAddressMode::GuestVaHook`).
+#[derive(Clone, Copy)]
+pub(super) struct BvhVaHookIds {
+    pub(super) function: u32,
+    pub(super) function_type: u32,
+}
+
 /// Reserved SPIR-V IDs for the single per-module `DontInline` BVH helper.
 #[derive(Clone, Copy)]
 pub(super) struct BvhHelperIds {
@@ -175,6 +187,7 @@ pub(super) struct BvhHelperIds {
     pub(super) function_type: u32,
     pub(super) result_struct: u32,
     pub(super) no_contraction: [u32; BVH_NO_CONTRACTION_COUNT],
+    pub(super) va_hook: Option<BvhVaHookIds>,
 }
 
 /// Whether `program` contains any BVH node-test instruction.

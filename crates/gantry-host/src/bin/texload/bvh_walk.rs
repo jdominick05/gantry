@@ -7,16 +7,24 @@ use super::{
     LANES, OUT_BYTES_16,
 };
 use anyhow::{ensure, Result};
-use gantry_host_api::command::{Barrier, BufferCopy, BufferRange, CommandListKind, SubmitDesc};
+use gantry_host_api::command::{
+    Barrier, BufferCopy, BufferRange, CommandListKind, DispatchArgs, RootDescriptor, SubmitDesc,
+};
 use gantry_host_api::handle::RootSignatureId;
 use gantry_host_api::pipeline::{ComputePipelineDesc, ShaderCode, ShaderDesc, ShaderStage};
+use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass, ResourceState};
 use gantry_host_api::HostGpu;
-use gfx10_spv::spirv::BvhSpec;
+use gfx10_spv::spirv::{BvhFloatMode, BvhSpec};
 use std::collections::BTreeMap;
 
 const WALK_GRANULES: usize = 26; // 1 root box32 (2) + 4 child box32 (8) + 16 tri nodes (16)
 const WALK_ALLOC_BYTES: u64 = (WALK_GRANULES * 64 + 256) as u64;
+const RAY_BUF_BYTES: u64 = (LANES as usize * 64) as u64;
+
+pub(super) const BENCH_WARMUP: usize = 8;
+pub(super) const BENCH_SAMPLES: usize = 31;
+pub(super) const BENCH_BATCH: usize = 64;
 
 /// Build the lane-local wave32 2-level BVH stack-walk compute shader using
 /// bounded per-lane `scratch_store_dword` / `scratch_load_dword` and
@@ -118,6 +126,7 @@ pub(super) fn build_walk_words() -> Vec<u32> {
 pub(super) fn run_walk_proof(
     host: &dyn HostGpu,
     spec: BvhSpec,
+    float_mode: BvhFloatMode,
     sig: RootSignatureId,
     spv_walk: &[u32],
 ) -> Result<()> {
@@ -207,7 +216,7 @@ pub(super) fn run_walk_proof(
         let mut want_count = 0u32;
         let mut want_xor = 0u32;
         for (i, &tp) in tri_ptrs.iter().enumerate() {
-            let r = ref_tri_intersect(spec, &mem_map, tp, ray, tsharp);
+            let r = ref_tri_intersect(spec, float_mode, &mem_map, tp, ray, tsharp);
             if r[3] == 1 {
                 want_mask |= 1u32 << i;
                 want_count += 1;
@@ -231,6 +240,306 @@ pub(super) fn run_walk_proof(
     host.destroy_buffer(bvh_buf);
     host.destroy_buffer(bvh_up);
     Ok(())
+}
+
+/// Informational GPU timestamp benchmark (RFC 0017 R2) over the 2-level walk
+/// workload: runs `BENCH_WARMUP` warmup batches + `BENCH_SAMPLES` timed batches
+/// of `BENCH_BATCH` sequential 64-lane dispatches measured via
+/// `QueryKind::Timestamp` and `Features::timestamp_frequency`. Returns
+/// `(median_batch_us, median_per_dispatch_us)` and verifies final readback
+/// bit-for-bit against the direct 16-triangle oracle.
+pub(super) fn bench_walk(
+    host: &dyn HostGpu,
+    spec: BvhSpec,
+    float_mode: BvhFloatMode,
+    sig: RootSignatureId,
+    spv_walk: &[u32],
+) -> Result<(f64, f64)> {
+    use ResourceState::{Common, CopyDest, CopySource, ShaderResource, UnorderedAccess};
+
+    let freq = host.features().timestamp_frequency;
+    ensure!(
+        host.features().timestamps && freq > 0,
+        "GPU timestamp queries unavailable"
+    );
+
+    let bvh_buf = host.create_buffer(&BufferDesc::new(
+        WALK_ALLOC_BYTES,
+        BufferUsage {
+            shader_read: true,
+            copy_dest: true,
+            ..BufferUsage::NONE
+        },
+    ))?;
+    let raw_va = host.buffer_address(bvh_buf)?;
+    let align_pad = (256 - (raw_va & 0xFF)) & 0xFF;
+    let bvh_base = raw_va + align_pad;
+    let (bvh_bytes, mem_map, root_ptr, tri_ptrs) = build_two_level_bvh(bvh_base);
+    let mut upload_bytes = vec![0x5Au8; WALK_ALLOC_BYTES as usize];
+    upload_bytes[align_pad as usize..align_pad as usize + bvh_bytes.len()]
+        .copy_from_slice(&bvh_bytes);
+
+    let tsharp = make_tsharp(bvh_base, (WALK_GRANULES - 1) as u64, 0, true, false, 8);
+    let tsharp_bytes: Vec<u8> = tsharp.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let walk_rays = build_64_walk_rays();
+    let mut ray_words = vec![0u32; LANES as usize * 16];
+    for (lane, &ray) in walk_rays.iter().enumerate() {
+        let base = lane * 16;
+        ray_words[base] = root_ptr as u32;
+        ray_words[base + 1] = ray.extent;
+        ray_words[base + 2..base + 5].copy_from_slice(&ray.orig);
+        ray_words[base + 5..base + 8].copy_from_slice(&ray.dir);
+        ray_words[base + 8..base + 11].copy_from_slice(&ray.inv);
+    }
+    let ray_bytes: Vec<u8> = ray_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let bvh_up = host.create_buffer(
+        &BufferDesc::new(
+            WALK_ALLOC_BYTES,
+            BufferUsage {
+                copy_source: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Upload),
+    )?;
+    let mut bmap = host.map_buffer(bvh_up, 0, WALK_ALLOC_BYTES)?;
+    bmap.write(0, &upload_bytes)?;
+    host.unmap_buffer(bmap);
+
+    let tsharp_up = host.create_buffer(
+        &BufferDesc::new(
+            16,
+            BufferUsage {
+                copy_source: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Upload),
+    )?;
+    let mut tm = host.map_buffer(tsharp_up, 0, 16)?;
+    tm.write(0, &tsharp_bytes)?;
+    host.unmap_buffer(tm);
+
+    let ray_up = host.create_buffer(
+        &BufferDesc::new(
+            RAY_BUF_BYTES,
+            BufferUsage {
+                copy_source: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Upload),
+    )?;
+    let mut rm = host.map_buffer(ray_up, 0, RAY_BUF_BYTES)?;
+    rm.write(0, &ray_bytes)?;
+    host.unmap_buffer(rm);
+
+    let tsharp_buf = host.create_buffer(&BufferDesc::new(
+        16,
+        BufferUsage {
+            shader_read: true,
+            copy_dest: true,
+            ..BufferUsage::NONE
+        },
+    ))?;
+    let ray_buf = host.create_buffer(&BufferDesc::new(
+        RAY_BUF_BYTES,
+        BufferUsage {
+            shader_read: true,
+            copy_dest: true,
+            ..BufferUsage::NONE
+        },
+    ))?;
+    let out_buf = host.create_buffer(&BufferDesc::new(
+        OUT_BYTES_16,
+        BufferUsage {
+            unordered_access: true,
+            copy_source: true,
+            ..BufferUsage::NONE
+        },
+    ))?;
+    let readback = host.create_buffer(
+        &BufferDesc::new(OUT_BYTES_16, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+    )?;
+    let ts_buf = host.create_buffer(
+        &BufferDesc::new(16, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+    )?;
+    let ts_addr = host.buffer_address(ts_buf)?;
+    let qheap = host.create_query_heap(&QueryHeapDesc::new(QueryKind::Timestamp, 2))?;
+
+    let pipe = host.create_compute_pipeline(&ComputePipelineDesc::new(
+        sig,
+        ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(spv_walk), "main"),
+    ))?;
+
+    let list = host.create_command_list(CommandListKind::Compute)?;
+    let fence = host.create_fence(0)?;
+    let mut fence_val = 0u64;
+
+    // Upload static inputs once and move output/timestamp buffers to steady states.
+    host.begin_command_list(list)?;
+    host.barriers(
+        list,
+        &[
+            Barrier::buffer(bvh_buf, Common, CopyDest),
+            Barrier::buffer(tsharp_buf, Common, CopyDest),
+            Barrier::buffer(ray_buf, Common, CopyDest),
+            Barrier::buffer(out_buf, Common, UnorderedAccess),
+            Barrier::buffer(readback, Common, CopyDest),
+            Barrier::buffer(ts_buf, Common, CopyDest),
+        ],
+    )?;
+    host.copy_buffer(
+        list,
+        &BufferCopy::new(BufferRange::new(bvh_up, 0, WALK_ALLOC_BYTES), bvh_buf, 0),
+    )?;
+    host.copy_buffer(
+        list,
+        &BufferCopy::new(BufferRange::new(tsharp_up, 0, 16), tsharp_buf, 0),
+    )?;
+    host.copy_buffer(
+        list,
+        &BufferCopy::new(BufferRange::new(ray_up, 0, RAY_BUF_BYTES), ray_buf, 0),
+    )?;
+    host.barriers(
+        list,
+        &[
+            Barrier::buffer(bvh_buf, CopyDest, ShaderResource),
+            Barrier::buffer(tsharp_buf, CopyDest, ShaderResource),
+            Barrier::buffer(ray_buf, CopyDest, ShaderResource),
+        ],
+    )?;
+    host.end_command_list(list)?;
+    fence_val += 1;
+    host.submit(&SubmitDesc::new(&[list]).signalling(fence, fence_val))?;
+    host.wait_fence(fence, fence_val, Some(DEADLINE_NS))?;
+
+    let out_addr = host.buffer_address(out_buf)?;
+    let tsharp_addr = host.buffer_address(tsharp_buf)?;
+    let ray_addr = host.buffer_address(ray_buf)?;
+
+    let total_iters = BENCH_WARMUP + BENCH_SAMPLES;
+    let mut samples_us = Vec::with_capacity(BENCH_SAMPLES);
+    for iter in 0..total_iters {
+        let is_last = iter + 1 == total_iters;
+        host.reset_command_list(list)?;
+        host.begin_command_list(list)?;
+        host.reset_queries(list, QueryRange::new(qheap, 0, 2))?;
+        host.bind_compute_pipeline(list, pipe)?;
+        host.set_root_descriptor(
+            list,
+            RootDescriptor {
+                parameter: 0,
+                address: out_addr,
+                size: OUT_BYTES_16,
+            },
+        )?;
+        host.set_root_descriptor(
+            list,
+            RootDescriptor {
+                parameter: 1,
+                address: tsharp_addr,
+                size: 16,
+            },
+        )?;
+        host.set_root_descriptor(
+            list,
+            RootDescriptor {
+                parameter: 2,
+                address: ray_addr,
+                size: RAY_BUF_BYTES,
+            },
+        )?;
+        host.write_timestamp(list, qheap, 0)?;
+        for d in 0..BENCH_BATCH {
+            if d > 0 {
+                host.barriers(
+                    list,
+                    &[Barrier::buffer(out_buf, UnorderedAccess, UnorderedAccess)],
+                )?;
+            }
+            host.dispatch(list, DispatchArgs::new(1, 1, 1))?;
+        }
+        host.write_timestamp(list, qheap, 1)?;
+        host.resolve_queries(list, QueryRange::new(qheap, 0, 2), ts_addr)?;
+        if is_last {
+            host.barriers(
+                list,
+                &[Barrier::buffer(out_buf, UnorderedAccess, CopySource)],
+            )?;
+            host.copy_buffer(
+                list,
+                &BufferCopy::new(BufferRange::new(out_buf, 0, OUT_BYTES_16), readback, 0),
+            )?;
+        }
+        host.end_command_list(list)?;
+
+        fence_val += 1;
+        host.submit(&SubmitDesc::new(&[list]).signalling(fence, fence_val))?;
+        host.wait_fence(fence, fence_val, Some(DEADLINE_NS))?;
+
+        if iter >= BENCH_WARMUP {
+            let mut raw_ts = [0u8; 16];
+            let mut ts_map = host.map_buffer(ts_buf, 0, 16)?;
+            ts_map.read(0, &mut raw_ts)?;
+            host.unmap_buffer(ts_map);
+            let t0 = u64::from_le_bytes(raw_ts[0..8].try_into().unwrap());
+            let t1 = u64::from_le_bytes(raw_ts[8..16].try_into().unwrap());
+            let delta_ticks = t1.saturating_sub(t0);
+            let us = (delta_ticks as f64) * 1_000_000.0 / (freq as f64);
+            samples_us.push(us);
+        }
+    }
+
+    // Verify final benchmark readback matches the direct 16-triangle oracle.
+    let mut raw_out = vec![0u8; OUT_BYTES_16 as usize];
+    let mut omap = host.map_buffer(readback, 0, OUT_BYTES_16)?;
+    omap.read(0, &mut raw_out)?;
+    host.unmap_buffer(omap);
+    let got: Vec<u32> = raw_out
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    for (lane, &ray) in walk_rays.iter().enumerate() {
+        let mut want_mask = 0u32;
+        let mut want_count = 0u32;
+        let mut want_xor = 0u32;
+        for (i, &tp) in tri_ptrs.iter().enumerate() {
+            let r = ref_tri_intersect(spec, float_mode, &mem_map, tp, ray, tsharp);
+            if r[3] == 1 {
+                want_mask |= 1u32 << i;
+                want_count += 1;
+                want_xor ^= r[0] ^ r[1];
+            }
+        }
+        ensure!(
+            got[lane * 4] == want_mask
+                && got[lane * 4 + 1] == want_count
+                && got[lane * 4 + 2] == want_xor,
+            "bench_walk ({float_mode:?}) lane {lane} mismatch"
+        );
+    }
+
+    samples_us.sort_by(|a, b| a.total_cmp(b));
+    let median_batch_us = samples_us[samples_us.len() / 2];
+
+    host.wait_idle()?;
+    host.destroy_query_heap(qheap);
+    host.destroy_compute_pipeline(pipe);
+    host.destroy_command_list(list);
+    host.destroy_fence(fence);
+    host.destroy_buffer(ts_buf);
+    host.destroy_buffer(readback);
+    host.destroy_buffer(out_buf);
+    host.destroy_buffer(ray_buf);
+    host.destroy_buffer(tsharp_buf);
+    host.destroy_buffer(ray_up);
+    host.destroy_buffer(tsharp_up);
+    host.destroy_buffer(bvh_buf);
+    host.destroy_buffer(bvh_up);
+
+    Ok((median_batch_us, median_batch_us / (BENCH_BATCH as f64)))
 }
 
 fn build_two_level_bvh(bvh_base: u64) -> (Vec<u8>, BTreeMap<u64, u32>, u64, [u64; 16]) {

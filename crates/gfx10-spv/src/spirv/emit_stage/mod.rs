@@ -512,6 +512,7 @@ pub(super) fn emit_stage_with_emit_options(
         graphics: &setup.graphics,
         rtz_interp_p2: &setup.rtz_interp_p2,
         bvh_mode: setup.bvh_mode,
+        bvh_float_mode: setup.bvh_float_mode,
         bvh_spec: setup.bvh_spec,
         bvh_helper: decls.bvh_helper,
         helper_lane_policy: setup.helper_lane_policy,
@@ -819,6 +820,7 @@ pub(super) struct StageEmit<'a> {
     /// tracked `MODE.FP_ROUND[3:2] = 3` (RTZ).
     rtz_interp_p2: &'a std::collections::HashSet<(usize, usize)>,
     bvh_mode: BvhMode,
+    bvh_float_mode: BvhFloatMode,
     bvh_spec: Option<bvh::ResolvedBvhSpec>,
     bvh_helper: Option<bvh::BvhHelperIds>,
     helper_lane_policy: HelperLanePolicy,
@@ -1522,9 +1524,8 @@ impl StageEmit<'_> {
                     continue;
                 };
                 let exempt = ord_pair
-                    && pair_codes.is_some_and(|codes| {
-                        reg == Reg::S(codes[0]) || reg == Reg::S(codes[1])
-                    });
+                    && pair_codes
+                        .is_some_and(|codes| reg == Reg::S(codes[0]) || reg == Reg::S(codes[1]));
                 if !exempt {
                     return Err(ShaderError::Unsupported {
                         offset: inst.machine.offset,

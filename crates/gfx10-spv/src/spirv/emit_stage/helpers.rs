@@ -671,6 +671,9 @@ impl StageEmit<'_> {
             );
         }
         if let (Some(helper), Some(spec)) = (self.bvh_helper, self.bvh_spec) {
+            if let Some(va_hook) = helper.va_hook {
+                self.emit_bvh_va_hook(writer, va_hook);
+            }
             self.emit_bvh_helper(writer, helper, spec)?;
         }
         Ok(())

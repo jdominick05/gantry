@@ -316,7 +316,9 @@ struct Env {
     memory: BTreeMap<u64, u32>,
     scratch: HashMap<u32, u32>,
     phys_loads: Vec<u64>,
+    fn_calls: Vec<u32>,
     float_ops_checked: usize,
+    signed_zero_inf_nan_preserve_f32: bool,
 }
 
 impl Env {
@@ -327,7 +329,9 @@ impl Env {
             memory,
             scratch: HashMap::new(),
             phys_loads: Vec::new(),
+            fn_calls: Vec::new(),
             float_ops_checked: 0,
+            signed_zero_inf_nan_preserve_f32: false,
         }
     }
 }
@@ -361,6 +365,11 @@ fn run_spirv(words: &[u32], env: &mut Env) {
     for (idx, (op, a)) in insts.iter().enumerate() {
         match *op {
             15 => entry = a[1],
+            16 => {
+                if a.len() >= 3 && a[1] == 4461 && a[2] == 32 {
+                    env.signed_zero_inf_nan_preserve_f32 = true;
+                }
+            }
             19 => _ = types.insert(a[0], Type::Void),
             20 => _ = types.insert(a[0], Type::Bool),
             21 => _ = types.insert(a[0], Type::Int(a[1])),
@@ -479,6 +488,7 @@ fn exec_fn(
                 other => panic!("unsupported GLSL ext inst {other}"),
             },
             57 => {
+                env.fn_calls.push(a[2]);
                 let call_args: Vec<Val> = a[3..].iter().map(|id| regs[id].clone()).collect();
                 if let Some(ret) = exec_fn(
                     a[2],
@@ -608,20 +618,23 @@ fn exec_fn(
                 regs.insert(a[1], Val::Bits(v, w));
             }
             129 => {
-                // OpFAdd %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion.
+                // OpFAdd %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion
+                // when SignedZeroInfNanPreserve(32) is not declared.
                 let lhs = f32::from_bits(regs[&a[2]].u32());
                 let rhs = f32::from_bits(regs[&a[3]].u32());
-                assert!(
-                    lhs.is_finite() && rhs.is_finite(),
-                    "OpFAdd received non-finite operand: lhs={lhs:?} (0x{:08X}) rhs={rhs:?} (0x{:08X})",
-                    regs[&a[2]].u32(),
-                    regs[&a[3]].u32()
-                );
                 let out = lhs + rhs;
-                assert!(
-                    out.is_finite(),
-                    "OpFAdd produced non-finite result: {lhs} + {rhs} = {out:?}"
-                );
+                if !env.signed_zero_inf_nan_preserve_f32 {
+                    assert!(
+                        lhs.is_finite() && rhs.is_finite(),
+                        "OpFAdd received non-finite operand: lhs={lhs:?} (0x{:08X}) rhs={rhs:?} (0x{:08X})",
+                        regs[&a[2]].u32(),
+                        regs[&a[3]].u32()
+                    );
+                    assert!(
+                        out.is_finite(),
+                        "OpFAdd produced non-finite result: {lhs} + {rhs} = {out:?}"
+                    );
+                }
                 env.float_ops_checked += 1;
                 regs.insert(a[1], Val::Bits(u64::from(out.to_bits()), 32));
             }
@@ -635,18 +648,21 @@ fn exec_fn(
                 regs.insert(a[1], Val::Bits(v, w));
             }
             131 => {
-                // OpFSub %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion.
+                // OpFSub %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion
+                // when SignedZeroInfNanPreserve(32) is not declared.
                 let lhs = f32::from_bits(regs[&a[2]].u32());
                 let rhs = f32::from_bits(regs[&a[3]].u32());
-                assert!(
-                    lhs.is_finite() && rhs.is_finite(),
-                    "OpFSub received non-finite operand: lhs={lhs:?} rhs={rhs:?}"
-                );
                 let out = lhs - rhs;
-                assert!(
-                    out.is_finite(),
-                    "OpFSub produced non-finite result: {lhs} - {rhs} = {out:?}"
-                );
+                if !env.signed_zero_inf_nan_preserve_f32 {
+                    assert!(
+                        lhs.is_finite() && rhs.is_finite(),
+                        "OpFSub received non-finite operand: lhs={lhs:?} rhs={rhs:?}"
+                    );
+                    assert!(
+                        out.is_finite(),
+                        "OpFSub produced non-finite result: {lhs} - {rhs} = {out:?}"
+                    );
+                }
                 env.float_ops_checked += 1;
                 regs.insert(a[1], Val::Bits(u64::from(out.to_bits()), 32));
             }
@@ -660,20 +676,23 @@ fn exec_fn(
                 regs.insert(a[1], Val::Bits(v, w));
             }
             133 => {
-                // OpFMul %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion.
+                // OpFMul %float %id %a %b — RFC 0017 D7 / §8.2 finite-only assertion
+                // when SignedZeroInfNanPreserve(32) is not declared.
                 let lhs = f32::from_bits(regs[&a[2]].u32());
                 let rhs = f32::from_bits(regs[&a[3]].u32());
-                assert!(
-                    lhs.is_finite() && rhs.is_finite(),
-                    "OpFMul received non-finite operand: lhs={lhs:?} (0x{:08X}) rhs={rhs:?} (0x{:08X})",
-                    regs[&a[2]].u32(),
-                    regs[&a[3]].u32()
-                );
                 let out = lhs * rhs;
-                assert!(
-                    out.is_finite(),
-                    "OpFMul produced non-finite result: {lhs} * {rhs} = {out:?}"
-                );
+                if !env.signed_zero_inf_nan_preserve_f32 {
+                    assert!(
+                        lhs.is_finite() && rhs.is_finite(),
+                        "OpFMul received non-finite operand: lhs={lhs:?} (0x{:08X}) rhs={rhs:?} (0x{:08X})",
+                        regs[&a[2]].u32(),
+                        regs[&a[3]].u32()
+                    );
+                    assert!(
+                        out.is_finite(),
+                        "OpFMul produced non-finite result: {lhs} * {rhs} = {out:?}"
+                    );
+                }
                 env.float_ops_checked += 1;
                 regs.insert(a[1], Val::Bits(u64::from(out.to_bits()), 32));
             }
@@ -4911,4 +4930,1100 @@ fn software_bvh_two_level_stack_walk_matches_direct_triangle_oracle() {
         assert_eq!(got_xor, want_xor, "walk lane {lane} xor_t");
         assert!(got_visited >= 1, "walk lane {lane} must visit root");
     }
+}
+
+// ============================================================================
+// RFC 0017 BV4: BvhAddressMode::GuestVaHook and BvhFloatMode::NativeFloatPreserve
+// ============================================================================
+
+fn decode_spirv_string(words: &[u32]) -> String {
+    let mut bytes = Vec::new();
+    for &w in words {
+        for b in w.to_le_bytes() {
+            if b == 0 {
+                return String::from_utf8(bytes).expect("utf8 spirv string");
+            }
+            bytes.push(b);
+        }
+    }
+    String::from_utf8(bytes).expect("utf8 spirv string")
+}
+
+/// Find the SPIR-V function ID decorated with `OpName <id> name`.
+fn find_named_id(words: &[u32], name: &str) -> Option<u32> {
+    let mut at = 5usize;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let op = words[at] & 0xFFFF;
+        if op == 5 && count >= 3 {
+            let target = words[at + 1];
+            if decode_spirv_string(&words[at + 2..at + count]) == name {
+                return Some(target);
+            }
+        }
+        at += count;
+    }
+    None
+}
+
+/// Synthetic downstream SPIR-V rewriter pass for `BvhAddressMode::GuestVaHook`:
+/// locates `gantry_bvh_translate_va(guest_va: u64, byte_len: u32) -> u64` via
+/// `OpName`, replaces its body with a window rebaser mapping
+/// `[guest_base, guest_base + window_bytes]` to `host_base + (guest_va - guest_base)`
+/// (returning `0` outside the mapped window), and updates the SPIR-V ID bound.
+fn rewrite_va_hook_rebase(
+    words: &[u32],
+    guest_base: u64,
+    window_bytes: u64,
+    host_base: u64,
+) -> Vec<u32> {
+    let hook_fn = find_named_id(words, "gantry_bvh_translate_va")
+        .expect("module must export OpName gantry_bvh_translate_va");
+
+    let mut insts: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        insts.push((words[at] & 0xFFFF, words[at + 1..at + count].to_vec()));
+        at += count;
+    }
+
+    let mut u64_ty = None;
+    let mut bool_ty = None;
+    let mut first_fn_idx = None;
+    let mut hook_start = None;
+    let mut hook_end = None;
+    let mut hook_fn_type = None;
+    for (idx, (op, a)) in insts.iter().enumerate() {
+        match *op {
+            20 => bool_ty = Some(a[0]),
+            21 if a[1] == 64 && a[2] == 0 => u64_ty = Some(a[0]),
+            54 => {
+                if first_fn_idx.is_none() {
+                    first_fn_idx = Some(idx);
+                }
+                if a[1] == hook_fn {
+                    hook_start = Some(idx);
+                    hook_fn_type = Some(a[3]);
+                }
+            }
+            56 if hook_start.is_some() && hook_end.is_none() => {
+                hook_end = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    let u64_ty = u64_ty.expect("u64 type");
+    let bool_ty = bool_ty.expect("bool type");
+    let first_fn_idx = first_fn_idx.expect("first function");
+    let hook_start = hook_start.expect("hook start");
+    let hook_end = hook_end.expect("hook end");
+    let hook_fn_type = hook_fn_type.expect("hook fn type");
+    assert_eq!(insts[hook_start + 1].0, 55, "param 0");
+    assert_eq!(insts[hook_start + 2].0, 55, "param 1");
+    let p_va = insts[hook_start + 1].1[1];
+    let p_len = insts[hook_start + 2].1[1];
+    let p_len_ty = insts[hook_start + 2].1[0];
+
+    let mut next_id = words[3];
+    let mut alloc = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
+    // Add 64-bit constants for guest_base, guest_end, host_base, and 0 before the first OpFunction.
+    let k_guest_base = alloc();
+    let k_guest_end = alloc();
+    let k_host_base = alloc();
+    let k_zero = alloc();
+    let guest_end = guest_base + window_bytes;
+    let new_consts = vec![
+        (
+            43u32,
+            vec![
+                u64_ty,
+                k_guest_base,
+                guest_base as u32,
+                (guest_base >> 32) as u32,
+            ],
+        ),
+        (
+            43u32,
+            vec![
+                u64_ty,
+                k_guest_end,
+                guest_end as u32,
+                (guest_end >> 32) as u32,
+            ],
+        ),
+        (
+            43u32,
+            vec![
+                u64_ty,
+                k_host_base,
+                host_base as u32,
+                (host_base >> 32) as u32,
+            ],
+        ),
+        (43u32, vec![u64_ty, k_zero, 0, 0]),
+    ];
+
+    let lbl = alloc();
+    let len64 = alloc();
+    let end_va = alloc();
+    let ge_base = alloc();
+    let no_wrap = alloc();
+    let le_end = alloc();
+    let in0 = alloc();
+    let in_window = alloc();
+    let rel_off = alloc();
+    let host_va = alloc();
+    let res = alloc();
+    let new_hook = vec![
+        (54u32, vec![u64_ty, hook_fn, 2, hook_fn_type]),
+        (55, vec![u64_ty, p_va]),
+        (55, vec![p_len_ty, p_len]),
+        (248, vec![lbl]),
+        (113, vec![u64_ty, len64, p_len]),
+        (128, vec![u64_ty, end_va, p_va, len64]),
+        (174, vec![bool_ty, ge_base, p_va, k_guest_base]),
+        (174, vec![bool_ty, no_wrap, end_va, p_va]),
+        (178, vec![bool_ty, le_end, end_va, k_guest_end]),
+        (167, vec![bool_ty, in0, ge_base, no_wrap]),
+        (167, vec![bool_ty, in_window, in0, le_end]),
+        (130, vec![u64_ty, rel_off, p_va, k_guest_base]),
+        (128, vec![u64_ty, host_va, k_host_base, rel_off]),
+        (169, vec![u64_ty, res, in_window, host_va, k_zero]),
+        (254, vec![res]),
+        (56, vec![]),
+    ];
+
+    let mut out_insts = Vec::new();
+    for (idx, inst) in insts.into_iter().enumerate() {
+        if idx == first_fn_idx {
+            out_insts.extend(new_consts.iter().cloned());
+        }
+        if idx == hook_start {
+            out_insts.extend(new_hook.iter().cloned());
+        } else if idx > hook_start && idx <= hook_end {
+            continue;
+        } else {
+            out_insts.push(inst);
+        }
+    }
+
+    let mut out = vec![words[0], words[1], words[2], next_id, words[4]];
+    for (op, args) in out_insts {
+        out.push((((args.len() + 1) as u32) << 16) | op);
+        out.extend(args);
+    }
+    out
+}
+
+/// Pure-Rust `BvhFloatMode::NativeFloatPreserve` oracle for differential testing
+/// against `CheckedPortable` (RFC 0017 D7).
+fn ref_native_post(x: u32) -> u32 {
+    let c = ref_canon(x);
+    if ref_is_nan(c) { 0x7FC0_0000 } else { c }
+}
+
+fn ref_box_intersect_native(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let invalid = spec.invalid.unwrap();
+    if (tsharp[3] >> 28) != 8 {
+        return invalid;
+    }
+    let base_addr = (u64::from(tsharp[0]) | (u64::from(tsharp[1] & 0xFF) << 32)) << 8;
+    let grow = (tsharp[1] >> 23) & 0xFF;
+    let sort_enable = (tsharp[1] >> 31) != 0;
+    let size_42 = u64::from(tsharp[2]) | (u64::from(tsharp[3] & 0x3FF) << 32);
+
+    let ty = ((ptr as u32) >> spec.type_shift.unwrap()) & spec.type_mask.unwrap();
+    let is_box16 = ty == spec.box16_node_type.unwrap();
+    let is_box32 = ty == spec.box_node_type.unwrap();
+    if !is_box16 && !is_box32 {
+        return invalid;
+    }
+    let granule = u64::from(spec.granule_bytes.unwrap());
+    let node_size = u64::from(if is_box32 {
+        spec.box_size.unwrap()
+    } else {
+        spec.box16_size.unwrap()
+    });
+    let gran_idx = ptr >> spec.index_shift.unwrap();
+    let Some(last_idx) = gran_idx.checked_add(node_size / granule - 1) else {
+        return invalid;
+    };
+    if last_idx > size_42 {
+        return invalid;
+    }
+    let Some(node_addr) = base_addr.checked_add(gran_idx * granule) else {
+        return invalid;
+    };
+    if node_addr
+        .checked_add(node_size)
+        .is_none_or(|e| e > (1u64 << 48))
+    {
+        return invalid;
+    }
+
+    let ray_bad = ref_is_nan(ray.extent)
+        || ray.orig.iter().any(|&o| ref_is_nan(o) || ref_is_inf(o))
+        || ray.inv.iter().any(|&iv| ref_is_nan(iv));
+    let ext_key = ref_key(ref_canon(ray.extent));
+    let steps = grow + spec.grow_allowance_steps.unwrap();
+    let empty = spec.empty_child.unwrap();
+    let miss_ptr = spec.miss_pointer.unwrap();
+
+    let mut out_ptrs = [miss_ptr; 4];
+    let mut out_keys = [u32::MAX; 4];
+    for c in 0..4 {
+        let c_off = if is_box32 {
+            spec.box_child_offsets.unwrap()[c]
+        } else {
+            spec.box16_child_offsets.unwrap()[c]
+        };
+        let child_ptr = mem
+            .get(&(node_addr + u64::from(c_off)))
+            .copied()
+            .unwrap_or(0);
+        if child_ptr == empty {
+            continue;
+        }
+        let bounds: [u32; 6] = if is_box32 {
+            let bo = spec.box_bounds_offsets.unwrap()[c];
+            std::array::from_fn(|k| {
+                mem.get(&(node_addr + u64::from(bo + 4 * k as u32)))
+                    .copied()
+                    .unwrap_or(0)
+            })
+        } else {
+            let bo = spec.box16_bounds_offsets.unwrap()[c];
+            let w0 = mem.get(&(node_addr + u64::from(bo))).copied().unwrap_or(0);
+            let w1 = mem
+                .get(&(node_addr + u64::from(bo + 4)))
+                .copied()
+                .unwrap_or(0);
+            let w2 = mem
+                .get(&(node_addr + u64::from(bo + 8)))
+                .copied()
+                .unwrap_or(0);
+            [
+                ref_f16_to_f32_bits(w0 as u16),
+                ref_f16_to_f32_bits((w0 >> 16) as u16),
+                ref_f16_to_f32_bits(w1 as u16),
+                ref_f16_to_f32_bits((w1 >> 16) as u16),
+                ref_f16_to_f32_bits(w2 as u16),
+                ref_f16_to_f32_bits((w2 >> 16) as u16),
+            ]
+        };
+        if ray_bad || bounds.iter().any(|&b| ref_is_nan(b)) {
+            continue;
+        }
+        let mut tnear = 0x8000_0000u32;
+        let mut tfar = 0xFF80_0000u32;
+        for a in 0..3 {
+            let t0 = ((f32::from_bits(bounds[a]) - f32::from_bits(ray.orig[a]))
+                * f32::from_bits(ray.inv[a]))
+            .to_bits();
+            let t1 = ((f32::from_bits(bounds[a + 3]) - f32::from_bits(ray.orig[a]))
+                * f32::from_bits(ray.inv[a]))
+            .to_bits();
+            if ref_is_nan(t0) || ref_is_nan(t1) {
+                continue;
+            }
+            let (k0, k1) = (ref_key(ref_canon(t0)), ref_key(ref_canon(t1)));
+            tnear = tnear.max(k0.min(k1));
+            tfar = tfar.min(k0.max(k1));
+        }
+        let tnear_g = if tnear - 0x8000_0000 <= steps {
+            0x8000_0000
+        } else {
+            tnear - steps
+        };
+        let tfar_g = if 0xFF80_0000 - tfar <= steps {
+            0xFF80_0000
+        } else {
+            tfar + steps
+        };
+        if tnear_g <= tfar_g.min(ext_key) {
+            out_ptrs[c] = child_ptr;
+            out_keys[c] = tnear;
+        }
+    }
+    if !sort_enable {
+        return out_ptrs;
+    }
+    let mut pairs: [(u64, u32); 4] =
+        std::array::from_fn(|i| ((u64::from(out_keys[i]) << 2) | (i as u64), out_ptrs[i]));
+    for &(a, b) in &[(0usize, 1usize), (2, 3), (0, 2), (1, 3), (1, 2)] {
+        if pairs[a].0 > pairs[b].0 {
+            pairs.swap(a, b);
+        }
+    }
+    pairs.map(|(_, p)| p)
+}
+
+fn ref_tri_intersect_native(
+    spec: BvhSpec,
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+) -> [u32; 4] {
+    let invalid = spec.invalid.unwrap();
+    if (tsharp[3] >> 28) != 8 {
+        return invalid;
+    }
+    let base_addr = (u64::from(tsharp[0]) | (u64::from(tsharp[1] & 0xFF) << 32)) << 8;
+    let size_42 = u64::from(tsharp[2]) | (u64::from(tsharp[3] & 0x3FF) << 32);
+    let tri_mode1 = ((tsharp[3] >> 24) & 1) != 0;
+
+    let ty = ((ptr as u32) >> spec.type_shift.unwrap()) & spec.type_mask.unwrap();
+    let tri_idx = ty.wrapping_sub(spec.tri_node_type.unwrap());
+    if tri_idx >= 4 {
+        return invalid;
+    }
+    let granule = u64::from(spec.granule_bytes.unwrap());
+    let node_size = u64::from(spec.tri_size.unwrap());
+    let gran_idx = ptr >> spec.index_shift.unwrap();
+    let Some(last_idx) = gran_idx.checked_add(node_size / granule - 1) else {
+        return invalid;
+    };
+    if last_idx > size_42 {
+        return invalid;
+    }
+    let Some(node_addr) = base_addr.checked_add(gran_idx * granule) else {
+        return invalid;
+    };
+    if node_addr
+        .checked_add(node_size)
+        .is_none_or(|e| e > (1u64 << 48))
+    {
+        return invalid;
+    }
+
+    let v_base = spec.tri_vertex_offsets.unwrap();
+    let v_all = [
+        v_base[0],
+        v_base[1],
+        v_base[2],
+        v_base[2] + 12,
+        v_base[2] + 24,
+    ];
+    let tri_offs = match tri_idx {
+        0 => [v_all[0], v_all[1], v_all[2]],
+        1 => [v_all[1], v_all[3], v_all[2]],
+        2 => [v_all[2], v_all[3], v_all[4]],
+        _ => [v_all[2], v_all[4], v_all[0]],
+    };
+    let load_v = |off: u32| -> [u32; 3] {
+        std::array::from_fn(|a| {
+            mem.get(&(node_addr + u64::from(off + 4 * a as u32)))
+                .copied()
+                .unwrap_or(0)
+        })
+    };
+    let va = load_v(tri_offs[0]);
+    let vb = load_v(tri_offs[1]);
+    let vc = load_v(tri_offs[2]);
+    let tri_id_word = mem
+        .get(&(node_addr + u64::from(spec.tri_id_offset.unwrap())))
+        .copied()
+        .unwrap_or(0);
+
+    let abs_d = ray.dir.map(|d| ref_canon(d) & 0x7FFF_FFFF);
+    let mut kz = 0usize;
+    if abs_d[1] > abs_d[kz] {
+        kz = 1;
+    }
+    if abs_d[2] > abs_d[kz] {
+        kz = 2;
+    }
+    let mut kx = (kz + 1) % 3;
+    let mut ky = (kz + 2) % 3;
+    if (ref_canon(ray.dir[kz]) & 0x8000_0000) != 0 {
+        std::mem::swap(&mut kx, &mut ky);
+    }
+
+    let non_fin = |x: u32| (x & 0x7FFF_FFFF) >= 0x7F80_0000;
+    let t12_bad = ref_is_nan(ray.extent)
+        || ray.orig.iter().any(|&x| non_fin(x))
+        || ray.dir.iter().any(|&x| non_fin(x))
+        || va.iter().any(|&x| non_fin(x))
+        || vb.iter().any(|&x| non_fin(x))
+        || vc.iter().any(|&x| non_fin(x))
+        || ref_is_zero(ray.dir[kz])
+        || non_fin(ray.inv[kz])
+        || ref_is_zero(ray.inv[kz]);
+    if t12_bad {
+        return [0; 4];
+    }
+
+    let f = f32::from_bits;
+    let inv_z = f(ray.inv[kz]);
+    let sx = f(ray.dir[kx]) * inv_z;
+    let sy = f(ray.dir[ky]) * inv_z;
+    let shear = |v: [u32; 3]| -> [f32; 3] {
+        let tx = f(v[kx]) - f(ray.orig[kx]);
+        let ty = f(v[ky]) - f(ray.orig[ky]);
+        let tz = f(v[kz]) - f(ray.orig[kz]);
+        [tx - sx * tz, ty - sy * tz, inv_z * tz]
+    };
+    let a = shear(va);
+    let b = shear(vb);
+    let c = shear(vc);
+
+    let u = ref_native_post((b[0] * c[1] - b[1] * c[0]).to_bits());
+    let v = ref_native_post((c[0] * a[1] - c[1] * a[0]).to_bits());
+    let w = ref_native_post((a[0] * b[1] - a[1] * b[0]).to_bits());
+    let t_denom = ref_native_post(((f(u) + f(v)) + f(w)).to_bits());
+    let t_num = ref_native_post(((f(u) * a[2] + f(v) * b[2]) + f(w) * c[2]).to_bits());
+    let ext_canon = ref_canon(ray.extent);
+    let max_t_num = ref_canon((f(ext_canon) * f(t_denom & 0x7FFF_FFFF)).to_bits());
+
+    let is_fin = |x: u32| (x & 0x7FFF_FFFF) < 0x7F80_0000;
+    let all_fin = is_fin(u)
+        && is_fin(v)
+        && is_fin(w)
+        && is_fin(t_denom)
+        && is_fin(t_num)
+        && !ref_is_nan(max_t_num);
+    let ge0 = |x: u32| (x & 0x8000_0000) == 0;
+    let le0 = |x: u32| (x & 0x8000_0000) != 0 || x == 0;
+    let edges_ok = (ge0(u) && ge0(v) && ge0(w)) || (le0(u) && le0(v) && le0(w));
+    let denom_nz = t_denom != 0;
+    let t_sign_ok = t_num == 0 || ((t_num & 0x8000_0000) == (t_denom & 0x8000_0000));
+    let ext_nonneg = (ext_canon & 0x8000_0000) == 0;
+    let dist_ok = ref_key(t_num & 0x7FFF_FFFF) <= ref_key(max_t_num);
+
+    let hit = all_fin && edges_ok && denom_nz && t_sign_ok && ext_nonneg && dist_ok;
+    if tri_mode1 {
+        let byte = (tri_id_word >> (8 * tri_idx)) & 0xFF;
+        let sel = |src: u32| match src & 3 {
+            0 => u,
+            1 => v,
+            2 => w,
+            _ => 0,
+        };
+        [t_num, t_denom, sel(byte), sel(byte >> 2)]
+    } else {
+        [t_num, t_denom, tri_id_word, u32::from(hit)]
+    }
+}
+
+#[test]
+fn bvh_address_and_float_mode_defaults_preserve_byte_identical_modules() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let implicit =
+        emit_compute_with_options(&prog, &no_io(), 19, [1, 1, 1], 0, software_options(spec))
+            .expect("emit default software");
+    let explicit = emit_compute_with_options(
+        &prog,
+        &no_io(),
+        19,
+        [1, 1, 1],
+        0,
+        software_options(spec)
+            .with_bvh_address_mode(BvhAddressMode::Direct)
+            .with_bvh_float_mode(BvhFloatMode::CheckedPortable),
+    )
+    .expect("emit explicit Direct + CheckedPortable");
+    assert_eq!(implicit.words, explicit.words);
+    assert!(find_named_id(&implicit.words, "gantry_bvh_translate_va").is_none());
+
+    // Non-BVH modules must remain byte-identical even when BVH modes are set.
+    let plain = build(&[
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0xBF81_0000, // s_endpgm
+    ]);
+    let plain_default =
+        emit_compute_with_options(&plain, &no_io(), 0, [1, 1, 1], 0, EmitOptions::default())
+            .expect("plain default");
+    let plain_opts = emit_compute_with_options(
+        &plain,
+        &no_io(),
+        0,
+        [1, 1, 1],
+        0,
+        EmitOptions::default()
+            .with_bvh_mode(BvhMode::Software(spec))
+            .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
+            .with_bvh_float_mode(BvhFloatMode::NativeFloatPreserve),
+    )
+    .expect("plain with BVH modes");
+    assert_eq!(plain_default.words, plain_opts.words);
+
+    // StubMiss must also remain byte-identical regardless of BVH address/float modes.
+    let stub_prog = build(&BVH_STUB_WORDS);
+    let stub_base = emit_compute_with_options(
+        &stub_prog,
+        &tid_io(&stub_prog),
+        8,
+        [64, 1, 1],
+        0,
+        stub_options(),
+    )
+    .expect("stub default");
+    let stub_opts = emit_compute_with_options(
+        &stub_prog,
+        &tid_io(&stub_prog),
+        8,
+        [64, 1, 1],
+        0,
+        stub_options()
+            .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
+            .with_bvh_float_mode(BvhFloatMode::NativeFloatPreserve),
+    )
+    .expect("stub with BVH modes");
+    assert_eq!(stub_base.words, stub_opts.words);
+}
+
+#[test]
+fn software_bvh_guest_va_hook_signature_guards_and_custom_rewriter() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let module = emit_compute_with_options(
+        &prog,
+        &no_io(),
+        19,
+        [1, 1, 1],
+        0,
+        software_options(spec).with_bvh_address_mode(BvhAddressMode::GuestVaHook),
+    )
+    .expect("emit GuestVaHook");
+    validate_vulkan_spirv("bvh_sw_guest_va_hook_default", &module.words);
+
+    // Verify exact OpName, DontInline, and signature `(u64, u32) -> u64`.
+    let hook_fn = find_named_id(&module.words, "gantry_bvh_translate_va")
+        .expect("GuestVaHook must emit OpName gantry_bvh_translate_va");
+    let mut types = HashMap::new();
+    let mut fn_types = HashMap::new();
+    let mut hook_found = false;
+    let mut at = 5usize;
+    while at < module.words.len() {
+        let count = (module.words[at] >> 16) as usize;
+        let op = module.words[at] & 0xFFFF;
+        let a = &module.words[at + 1..at + count];
+        match op {
+            21 => _ = types.insert(a[0], (a[1], a[2])),
+            33 => _ = fn_types.insert(a[0], a[1..].to_vec()),
+            54 if a[1] == hook_fn => {
+                assert_eq!(a[2], 2, "gantry_bvh_translate_va must be DontInline");
+                let sig = &fn_types[&a[3]];
+                assert_eq!(sig.len(), 3, "expected (u64, u32) -> u64");
+                assert_eq!(types[&sig[0]], (64, 0), "return type must be u64");
+                assert_eq!(types[&sig[1]], (64, 0), "param 0 must be guest_va: u64");
+                assert_eq!(types[&sig[2]], (32, 0), "param 1 must be byte_len: u32");
+                hook_found = true;
+            }
+            _ => {}
+        }
+        at += count;
+    }
+    assert!(hook_found, "gantry_bvh_translate_va OpFunction missing");
+
+    // 1. Default clean-room body: matches Direct mode on valid addresses, and
+    //    pre-hook Size guard prevents calling the hook or issuing any loads.
+    let direct_base = 0x0000_0001_0000_8000u64;
+    let mut direct_mem = BTreeMap::new();
+    let box_ptr = write_box32(
+        &mut direct_mem,
+        direct_base,
+        0,
+        [0x1005, 0x2005, u32::MAX, u32::MAX],
+        [
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]),
+            f32_aabb([-1.0, -1.0, 6.0], [1.0, 1.0, 8.0]),
+            f32_aabb([0.0; 3], [0.0; 3]),
+            f32_aabb([0.0; 3], [0.0; 3]),
+        ],
+    );
+    let tri_ptrs = write_tri_node(
+        &mut direct_mem,
+        direct_base,
+        2,
+        [
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [0.0, 2.0, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0xCAFE_0009,
+    );
+    let tsharp_direct = make_bvh_tsharp_mode(direct_base, 2, 0, true, false, 8);
+    let ray = TestRay::from_f32(20.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+
+    let (got_box, _, _) = eval_software_module(
+        &module.words,
+        &direct_mem,
+        box_ptr,
+        ray,
+        tsharp_direct,
+        false,
+        false,
+    );
+    assert_eq!(
+        got_box,
+        ref_box_intersect(spec, &direct_mem, box_ptr, ray, tsharp_direct)
+    );
+    let (got_tri, _, _) = eval_software_module(
+        &module.words,
+        &direct_mem,
+        tri_ptrs[0],
+        ray,
+        tsharp_direct,
+        false,
+        false,
+    );
+    assert_eq!(
+        got_tri,
+        ref_tri_intersect(spec, &direct_mem, tri_ptrs[0], ray, tsharp_direct)
+    );
+
+    // Pre-hook Size guard: OOB pointer must NOT invoke gantry_bvh_translate_va and must issue 0 loads.
+    let oob_ptr = (10u64 << 3) | 5;
+    let oob_out_addr = 0x0000_0003_0000_0000u64;
+    let mut env_oob = Env::new(
+        pack_bvh_push(oob_out_addr, tsharp_direct, oob_ptr, ray, false, false),
+        [0, 0, 0],
+        direct_mem.clone(),
+    );
+    run_spirv(&module.words, &mut env_oob);
+    let oob_out = [
+        env_oob.memory[&oob_out_addr],
+        env_oob.memory[&(oob_out_addr + 4)],
+        env_oob.memory[&(oob_out_addr + 8)],
+        env_oob.memory[&(oob_out_addr + 12)],
+    ];
+    assert_eq!(oob_out, spec.invalid.unwrap());
+    assert!(
+        !env_oob.fn_calls.contains(&hook_fn),
+        "OOB Size guard must run BEFORE calling gantry_bvh_translate_va"
+    );
+    assert!(
+        env_oob.phys_loads.is_empty(),
+        "OOB Size must issue zero BVH physical loads: {:?}",
+        env_oob.phys_loads
+    );
+
+    // 2. Custom rewriter pass: rebase synthetic guest VA window -> completely
+    //    separate host BDA, and verify unmapped VA (returning 0) yields
+    //    invalid with ZERO physical loads!
+    let guest_base = 0x0000_0020_0000_0000u64;
+    let host_base = 0x0000_0005_4000_0000u64;
+    let mapped_bytes = 3 * 64u64; // covers box32 at gran 0..2 + tri at gran 2
+    let rewritten = rewrite_va_hook_rebase(&module.words, guest_base, mapped_bytes, host_base);
+    validate_vulkan_spirv("bvh_sw_guest_va_hook_rewritten", &rewritten);
+
+    // Populate BVH node data ONLY at host_base (guest_base memory is completely empty!).
+    let mut host_mem = BTreeMap::new();
+    let g_box_ptr = write_box32(
+        &mut host_mem,
+        host_base,
+        0,
+        [0xAAAA_0005, 0xBBBB_0005, u32::MAX, u32::MAX],
+        [
+            f32_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 7.0]),
+            f32_aabb([-1.0, -1.0, 1.5], [1.0, 1.0, 3.0]),
+            f32_aabb([0.0; 3], [0.0; 3]),
+            f32_aabb([0.0; 3], [0.0; 3]),
+        ],
+    );
+    let g_tri_ptrs = write_tri_node(
+        &mut host_mem,
+        host_base,
+        2,
+        [
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [0.0, 2.0, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x1357_0009,
+    );
+    // T# points to guest_base with Size = 7 (so gran 4 is in-Size for T# but
+    // outside the rewriter's mapped_bytes window -> hook returns 0!).
+    let tsharp_guest = make_bvh_tsharp_mode(guest_base, 7, 0, true, false, 8);
+    let tsharp_host_ref = make_bvh_tsharp_mode(host_base, 7, 0, true, false, 8);
+
+    // Mapped box32: hook translates guest_base -> host_base, loads from host_base!
+    let (got_gbox, loads_gbox, _) = eval_software_module(
+        &rewritten,
+        &host_mem,
+        g_box_ptr,
+        ray,
+        tsharp_guest,
+        false,
+        false,
+    );
+    assert_eq!(
+        got_gbox,
+        ref_box_intersect(spec, &host_mem, g_box_ptr, ray, tsharp_host_ref)
+    );
+    let bvh_loads_gbox: Vec<u64> = loads_gbox
+        .into_iter()
+        .filter(|a| !(TSHARP_ADDR..TSHARP_ADDR + 16).contains(a))
+        .collect();
+    assert!(!bvh_loads_gbox.is_empty());
+    assert!(
+        bvh_loads_gbox
+            .iter()
+            .all(|&a| (host_base..host_base + 128).contains(&a)),
+        "all rewritten box loads must target host_base: {bvh_loads_gbox:016X?}"
+    );
+
+    // Mapped triangle: hook translates guest_base + 128 -> host_base + 128!
+    let (got_gtri, loads_gtri, _) = eval_software_module(
+        &rewritten,
+        &host_mem,
+        g_tri_ptrs[0],
+        ray,
+        tsharp_guest,
+        false,
+        false,
+    );
+    assert_eq!(
+        got_gtri,
+        ref_tri_intersect(spec, &host_mem, g_tri_ptrs[0], ray, tsharp_host_ref)
+    );
+    let bvh_loads_gtri: Vec<u64> = loads_gtri
+        .into_iter()
+        .filter(|a| !(TSHARP_ADDR..TSHARP_ADDR + 16).contains(a))
+        .collect();
+    assert!(!bvh_loads_gtri.is_empty());
+    assert!(
+        bvh_loads_gtri
+            .iter()
+            .all(|&a| (host_base + 128..host_base + 192).contains(&a)),
+        "all rewritten tri loads must target host_base + 128: {bvh_loads_gtri:016X?}"
+    );
+
+    // Unmapped guest VA (in T# Size=7, outside rewriter window -> hook returns 0):
+    // must return invalid with ZERO BVH physical loads!
+    let unmapped_ptr = (4u64 << 3) | 5;
+    let (got_unmapped, loads_unmapped, _) = eval_software_module(
+        &rewritten,
+        &host_mem,
+        unmapped_ptr,
+        ray,
+        tsharp_guest,
+        false,
+        false,
+    );
+    assert_eq!(got_unmapped, spec.invalid.unwrap());
+    assert!(
+        loads_unmapped
+            .iter()
+            .all(|&a| (TSHARP_ADDR..TSHARP_ADDR + 16).contains(&a)),
+        "hook returning 0 must perform ZERO physical loads: {loads_unmapped:016X?}"
+    );
+}
+
+#[test]
+fn software_bvh_native_float_preserve_header_and_differential_model() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let checked_mod =
+        emit_compute_with_options(&prog, &no_io(), 19, [1, 1, 1], 0, software_options(spec))
+            .expect("emit CheckedPortable");
+    let native_mod = emit_compute_with_options(
+        &prog,
+        &no_io(),
+        19,
+        [1, 1, 1],
+        0,
+        software_options(spec).with_bvh_float_mode(BvhFloatMode::NativeFloatPreserve),
+    )
+    .expect("emit NativeFloatPreserve");
+    validate_vulkan_spirv("bvh_sw_native_float_preserve", &native_mod.words);
+
+    // NativeFloatPreserve must emit Capability 4466 + ExecutionMode 4461 32,
+    // zero extra OpExtension beyond SPV_KHR_physical_storage_buffer, and be
+    // significantly smaller than CheckedPortable.
+    let mut has_cap_4466 = false;
+    let mut has_mode_4461_32 = false;
+    let mut extensions = Vec::new();
+    let mut at = 5usize;
+    while at < native_mod.words.len() {
+        let count = (native_mod.words[at] >> 16) as usize;
+        let op = native_mod.words[at] & 0xFFFF;
+        let a = &native_mod.words[at + 1..at + count];
+        match op {
+            17 if a[0] == 4466 => has_cap_4466 = true,
+            16 if a.len() >= 3 && a[1] == 4461 && a[2] == 32 => has_mode_4461_32 = true,
+            10 => extensions.push(decode_spirv_string(a)),
+            _ => {}
+        }
+        at += count;
+    }
+    assert!(
+        has_cap_4466,
+        "missing Capability SignedZeroInfNanPreserve (4466)"
+    );
+    assert!(
+        has_mode_4461_32,
+        "missing ExecutionMode SignedZeroInfNanPreserve 32"
+    );
+    assert_eq!(
+        extensions,
+        vec!["SPV_KHR_physical_storage_buffer".to_string()],
+        "SPIR-V 1.6 SignedZeroInfNanPreserve needs zero extra extensions"
+    );
+    assert!(
+        native_mod.words.len() < checked_mod.words.len() / 2,
+        "NativeFloatPreserve ({} words) should be less than half of CheckedPortable ({} words)",
+        native_mod.words.len(),
+        checked_mod.words.len()
+    );
+
+    // Differential tests against the separate NativeFloatPreserve Rust model.
+    let bvh_base = 0x0000_0001_0000_9000u64;
+    let mut mem = BTreeMap::new();
+    // Node 0: box32 with ordinary children + range-class boundary children!
+    // Child 0: lo.z = 2^64 (0x5F80_0000), hi.z = 2^65 (0x6000_0000).
+    //   With inv.z = 2^63 (0x5F00_0000):
+    //   - CheckedPortable hits mul row 5 (e(a)+e(b) = 127 -> +Inf), missing extent = 2^127.5!
+    //   - NativeFloatPreserve computes exact finite 2^127, HITTING extent = 2^127.5!
+    // Child 1: lo.z = 2^126 (0x7E80_0000), hi.z = 2^126 + 2^104.
+    //   With orig.z = 1.0, inv.z = 1.0, extent = 2^127:
+    //   - CheckedPortable hits add row 6 (e(a) >= 126 -> +Inf), missing extent = 2^127!
+    //   - NativeFloatPreserve computes exact finite 2^126 - 1.0 = 2^126, HITTING extent = 2^127!
+    // Child 2: ordinary box z in [2.0, 4.0]
+    // Child 3: zero-thickness slab at z = 0.0 (tests -0.0 canonicalization when inv.z = -1.0!)
+    let box_range = write_box32(
+        &mut mem,
+        bvh_base,
+        0,
+        [0x1005, 0x2005, 0x3005, 0x4005],
+        [
+            f32_aabb(
+                [-1.0, -1.0, f32::from_bits(0x5F80_0000)],
+                [1.0, 1.0, f32::from_bits(0x6000_0000)],
+            ),
+            f32_aabb(
+                [-1.0, -1.0, f32::from_bits(0x7E80_0000)],
+                [1.0, 1.0, f32::from_bits(0x7E80_0001)],
+            ),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]),
+            f32_aabb([-1.0, -1.0, 0.0], [1.0, 1.0, 0.0]),
+        ],
+    );
+    let box16_ptr = write_box16(
+        &mut mem,
+        bvh_base,
+        2,
+        [0xB004, 0xB104, u32::MAX, u32::MAX],
+        [
+            f16_aabb([-1.0, -1.0, 4.0], [1.0, 1.0, 6.0]),
+            f16_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            ([0; 3], [0; 3]),
+            ([0; 3], [0; 3]),
+        ],
+    );
+    let tri_ptrs = write_tri_node(
+        &mut mem,
+        bvh_base,
+        3,
+        [
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [0.0, 2.0, 1.0],
+            [2.0, 2.0, 1.0],
+            [-2.0, 2.0, 1.0],
+        ],
+        0x0F_04_06_09,
+    );
+    let tsharp_m0 = make_bvh_tsharp_mode(bvh_base, 15, 0, true, false, 8);
+    let tsharp_m1 = make_bvh_tsharp_mode(bvh_base, 15, 0, true, true, 8);
+
+    // 1. Differential range-class case A: mul e(a)+e(b) = 127 (2^64 * 2^63 = 2^127).
+    let ray_mul_diff = TestRay::from_f32_with_inv(
+        f32::from_bits(0x7F40_0000), // 1.5 * 2^127 (finite, > 2^127)
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [f32::INFINITY, f32::INFINITY, f32::from_bits(0x5F00_0000)],
+    );
+    let (got_checked_a, _, _) = eval_software_module(
+        &checked_mod.words,
+        &mem,
+        box_range,
+        ray_mul_diff,
+        tsharp_m0,
+        false,
+        false,
+    );
+    let (got_native_a, _, _) = eval_software_module(
+        &native_mod.words,
+        &mem,
+        box_range,
+        ray_mul_diff,
+        tsharp_m0,
+        false,
+        false,
+    );
+    assert_eq!(
+        got_checked_a,
+        ref_box_intersect(spec, &mem, box_range, ray_mul_diff, tsharp_m0)
+    );
+    assert_eq!(
+        got_native_a,
+        ref_box_intersect_native(spec, &mem, box_range, ray_mul_diff, tsharp_m0)
+    );
+    // Child 0 (0x1005) misses in CheckedPortable (row 5 overflow -> +Inf > finite extent)
+    // and hits in NativeFloatPreserve (exact 2^127 <= 1.5 * 2^127)!
+    assert!(!got_checked_a.contains(&0x1005));
+    assert!(got_native_a.contains(&0x1005));
+
+    // 2. Differential range-class case B: sub e(a) = 126 (2^126 - 1.0 = 2^126).
+    let ray_add_diff = TestRay::from_f32(
+        f32::from_bits(0x7F00_0000), // 2^127
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+    );
+    let (got_checked_b, _, _) = eval_software_module(
+        &checked_mod.words,
+        &mem,
+        box_range,
+        ray_add_diff,
+        tsharp_m0,
+        false,
+        false,
+    );
+    let (got_native_b, _, _) = eval_software_module(
+        &native_mod.words,
+        &mem,
+        box_range,
+        ray_add_diff,
+        tsharp_m0,
+        false,
+        false,
+    );
+    assert_eq!(
+        got_checked_b,
+        ref_box_intersect(spec, &mem, box_range, ray_add_diff, tsharp_m0)
+    );
+    assert_eq!(
+        got_native_b,
+        ref_box_intersect_native(spec, &mem, box_range, ray_add_diff, tsharp_m0)
+    );
+    // Child 1 (0x2005) misses in CheckedPortable (row 6 -> +Inf) and hits in NativeFloatPreserve!
+    assert!(!got_checked_b.contains(&0x2005));
+    assert!(got_native_b.contains(&0x2005));
+
+    // 3. Special cases where NativeFloatPreserve matches CheckedPortable:
+    //    -0.0 product canonicalization, 0*Inf axis skip (R3), NaN ray (R1),
+    //    box16 widening, and triangles (tags 0..=3, modes 0 & 1, shared edge, back face).
+    for (ptr, ray, tsharp) in [
+        // -0.0 product: (0.0 - 0.0) * (-1.0) = -0.0 -> canonicalized to +0.0 before key!
+        (
+            box_range,
+            TestRay::from_f32(0.0, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            tsharp_m0,
+        ),
+        // R3 axis-parallel ray on slab boundary (0 * Inf = NaN -> skip axis).
+        (
+            box_range,
+            TestRay::from_f32(10.0, [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m0,
+        ),
+        // R1 NaN ray -> all miss.
+        (
+            box_range,
+            TestRay::from_f32(f32::NAN, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m0,
+        ),
+        // box16 ordinary hit.
+        (
+            box16_ptr,
+            TestRay::from_f32(10.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m0,
+        ),
+    ] {
+        let (gn, _, _) =
+            eval_software_module(&native_mod.words, &mem, ptr, ray, tsharp, false, false);
+        assert_eq!(gn, ref_box_intersect_native(spec, &mem, ptr, ray, tsharp));
+        assert_eq!(gn, ref_box_intersect(spec, &mem, ptr, ray, tsharp));
+    }
+
+    for (ptr, ray, tsharp) in [
+        (
+            tri_ptrs[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m0,
+        ),
+        (
+            tri_ptrs[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m1,
+        ),
+        (
+            tri_ptrs[1],
+            TestRay::from_f32(10.0, [1.5, 1.5, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m1,
+        ),
+        (
+            tri_ptrs[0],
+            TestRay::from_f32(10.0, [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m0,
+        ),
+        (
+            tri_ptrs[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 2.0], [0.0, 0.0, -1.0]),
+            tsharp_m0,
+        ),
+        (
+            tri_ptrs[0],
+            TestRay::from_f32(f32::INFINITY, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m0,
+        ),
+    ] {
+        let (gn, _, _) =
+            eval_software_module(&native_mod.words, &mem, ptr, ray, tsharp, false, false);
+        assert_eq!(gn, ref_tri_intersect_native(spec, &mem, ptr, ray, tsharp));
+        assert_eq!(gn, ref_tri_intersect(spec, &mem, ptr, ray, tsharp));
+    }
+
+    // 4. Combined GuestVaHook + NativeFloatPreserve passes spirv-val and interpreter.
+    let combined = emit_compute_with_options(
+        &prog,
+        &no_io(),
+        19,
+        [1, 1, 1],
+        0,
+        software_options(spec)
+            .with_bvh_address_mode(BvhAddressMode::GuestVaHook)
+            .with_bvh_float_mode(BvhFloatMode::NativeFloatPreserve),
+    )
+    .expect("emit combined GuestVaHook + NativeFloatPreserve");
+    validate_vulkan_spirv("bvh_sw_guest_va_hook_native_float", &combined.words);
+    assert!(find_named_id(&combined.words, "gantry_bvh_translate_va").is_some());
+    let (gc, _, _) = eval_software_module(
+        &combined.words,
+        &mem,
+        tri_ptrs[0],
+        TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        tsharp_m0,
+        false,
+        false,
+    );
+    assert_eq!(
+        gc,
+        ref_tri_intersect_native(
+            spec,
+            &mem,
+            tri_ptrs[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+            tsharp_m0
+        )
+    );
 }

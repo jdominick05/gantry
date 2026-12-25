@@ -136,6 +136,7 @@ const EXECUTION_MODE_LOCAL_SIZE_ID: u32 = 38;
 const EXECUTION_MODE_OUTPUT_VERTICES: u32 = 26;
 const EXECUTION_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
 const EXECUTION_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
+const EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
 const BUILTIN_WORKGROUP_SIZE: u32 = 25;
 
 const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u32 = 336;
@@ -244,6 +245,9 @@ pub(crate) struct Module {
     pub(crate) uses_demote: bool,
     /// Whether the module declares `Capability FragmentBarycentricKHR` (5284).
     pub(crate) uses_fragment_barycentric: bool,
+    /// Whether the module declares `ExecutionMode SignedZeroInfNanPreserve` (4461)
+    /// for 32-bit floats.
+    pub(crate) uses_signed_zero_inf_nan_preserve_f32: bool,
     /// Whether the module declares `Capability SampledCubeArray` (42).
     pub(crate) uses_cube_array: bool,
     /// Whether the module declares `Capability ImageGatherExtended` (25).

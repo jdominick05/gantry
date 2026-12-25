@@ -773,7 +773,11 @@ impl VkHost {
                 .portability_subset
                 .allows_constant_alpha_color_blend_factors(),
         };
-        let subgroup_caps = SubgroupCaps::from_features(&context.features);
+        let mut subgroup_caps = SubgroupCaps::from_features(&context.features);
+        let shader_signed_zero_inf_nan_preserve_float32 =
+            v12.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE;
+        subgroup_caps.shader_signed_zero_inf_nan_preserve_float32 =
+            shader_signed_zero_inf_nan_preserve_float32;
         let draw_caps = DrawCaps {
             max_color_attachments: limits.max_color_attachments,
             max_framebuffer: [
@@ -819,6 +823,8 @@ impl VkHost {
             context.features.dual_src_blend && limits.max_fragment_dual_src_attachments > 0;
         features.separate_depth_stencil_layouts = context.features.separate_depth_stencil_layouts;
         features.placed_resources = true;
+        features.shader_signed_zero_inf_nan_preserve_float32 =
+            shader_signed_zero_inf_nan_preserve_float32;
         let mesh_loader = context
             .features
             .mesh_shader

@@ -84,6 +84,7 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
     assert!(!features.indirect_dispatch_multi);
     assert!(!features.indirect_dispatch_count);
     assert!(!features.transfer_clears_and_resolve);
+    assert!(!features.shader_signed_zero_inf_nan_preserve_float32);
 
     let arguments = host
         .create_buffer(&BufferDesc::new(

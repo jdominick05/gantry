@@ -19,10 +19,11 @@
 //! (`texload/waterfall.rs`).
 //! `--bvh-stub` runs opt-in `BvhMode::StubMiss` for `image_bvh*_intersect_ray`
 //! (`texload/bvh_stub.rs`).
-//! `--bvh` runs RFC 0017 BV2/BV3 software `box16`/`box32`/triangle BVH
-//! lowering and the 2-level stack-walk proof (`texload/bvh.rs`).
+//! `--bvh` runs RFC 0017 BV2–BV4 software `box16`/`box32`/triangle BVH
+//! lowering and the 2-level stack-walk proof (`texload/bvh.rs`), with optional
+//! `--bvh-float-mode <checked|native>` and `--bvh-bench` GPU timestamp timing.
 //!
-//! `cargo run --release --bin texload -- [--waterfall | --bvh-stub | --bvh] [--device N] [--validation]`
+//! `cargo run --release --bin texload -- [--waterfall | --bvh-stub | --bvh [--bvh-float-mode checked|native] [--bvh-bench]] [--device N] [--validation]`
 
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
@@ -159,7 +160,29 @@ fn main() -> Result<()> {
         return bvh_stub::run(context);
     }
     if args.iter().any(|arg| arg == "--bvh") {
-        return bvh::run(context);
+        let mut float_mode = gfx10_spv::spirv::BvhFloatMode::CheckedPortable;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--bvh-float-mode" {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("--bvh-float-mode requires <checked|native>"))?;
+                float_mode = match value.as_str() {
+                    "checked" => gfx10_spv::spirv::BvhFloatMode::CheckedPortable,
+                    "native" => gfx10_spv::spirv::BvhFloatMode::NativeFloatPreserve,
+                    other => {
+                        return Err(anyhow!(
+                            "unknown --bvh-float-mode {other:?} (expected checked or native)"
+                        ));
+                    }
+                };
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        let bench = args.iter().any(|arg| arg == "--bvh-bench");
+        return bvh::run(context, bvh::BvhCli { float_mode, bench });
     }
     run(&context)?;
     context.finish()?;

@@ -1,15 +1,17 @@
 # RFC 0017 - Lowering the ray node-test instructions
 
-Status: proposed (BV0 owner decisions OD-1–OD-5 and verified clean-room
-`PublicSpec` node-layout cells recorded 2026-12-25; BV1–BV4 remain
-unimplemented). Lands with issue #339 as a design record only: no code, no
-test, no demo and no `Features` field changes in this change. Each slice in
-section 11 is a separate issue that opens after this RFC merges, and the
-slices that emit arithmetic (BV2 and BV3) open only after owner decision OD-1
-(section 13) names the authority for the node layout. (#457 adds an explicit
-opt-in pre-traversal `BvhMode::StubMiss` via `EmitOptions` and
-`emit_*_with_options` in `emit_stage/bvh.rs`, exercised by `texload --bvh-stub`,
-while leaving default `BvhMode::Refuse` and BV1–BV4 untouched.)
+Status: implemented (`model_only=true`, BV0–BV4 landed; BV0 owner decisions
+OD-1–OD-5 and verified clean-room `PublicSpec` node-layout cells recorded
+2026-12-25; BV1–BV3 landed `BvhSpec::rdna2_public_spec()`, software
+`box16`/`box32`/triangle lowering, and `texload --bvh` with 2-level walk; BV4
+amended D7/D8 with opt-in `BvhAddressMode::GuestVaHook`, opt-in
+`BvhFloatMode::NativeFloatPreserve` gated on
+`Features::shader_signed_zero_inf_nan_preserve_float32`, `--bvh-bench`
+informational GPU timestamp measurement, and Lavapipe CI gating).
+Default `BvhMode::Refuse` preserves exact opcode-name refusals for existing
+callers; `BvhMode::StubMiss` (`texload --bvh-stub`) and
+`BvhMode::Software(BvhSpec)` (`texload --bvh`) remain explicit opt-ins via
+`EmitOptions`.
 
 GFX10.3 (RDNA2) has hardware for ray tracing, and the way AMD exposes it is
 unusual: there is no traversal unit. Traversal is an ordinary loop in the
@@ -57,8 +59,8 @@ The decisions, in one place:
 | D4 | The node layout, the pointer encoding and the other facts omitted by the ISA guides are collected in one table, `BvhSpec` (section 5.1). BV0 records OD-1 (2026-12-25) and populates only the cells pinned by a verified, citable public AMD source (`PublicSpec`), satisfying section 5.2's 32 GiB constraint; unpinned cells stay `Model` or `Silent`. No cell is filled from memory, from a third-party driver or emulator tree, from proprietary SDK material or from any title's data. | 5.1, 13 |
 | D5 | The instruction restrictions of section 8.2.10 are refused at translation time by name: `dmask` other than `0xf`, `d16`, `r128` clear, `unorm` clear, `dim` other than 0, `tfe` and `lwe`. A T# loaded under a narrowed EXEC with lane-varying words is refused, as for `image_load`. | 4.2, 6.8 |
 | D6 | One lowering for all four forms. `image_bvh64_intersect_ray` and the A16 forms differ only in how the operands are read (section 4.1); the node test is one helper over a 64-bit pointer, a ray and a descriptor. An A16 direction widens exactly from f16 to f32 before the test; whether the hardware tests in f16 is open question Q-8. | 4.1, 6.2 |
-| D7 | No float operation of the node test ever sees, or produces, a NaN, an infinity or a zero whose sign matters. Vulkan lets a module that does not declare `SignedZeroInfNanPreserve` assume, for every float operation including `OpFAdd`, `OpFSub` and `OpFMul`, that its operands and its result are not NaN or infinity and that the sign of a zero is insignificant, and `NoContraction` does not lift that. So each add, subtract and multiply of the model is a **checked primitive** (section 5.6): the special operand classes and the ranges in which the result could overflow or underflow are decided by integer operations on the bit patterns, the result words of those cases are integer constants, and the float operation itself runs, on operands the integer rule has already made safe, only where its exact result is a finite normal number (or, for an add, a finite value whose zero or denormal result is mapped to `+0` by its bits). The float operations are `OpFAdd`, `OpFSub`, `OpFMul` decorated `NoContraction`. The result is then reproducible bit for bit by a Rust model with no float-control mode declared, and the lowering needs no device property beyond Vulkan 1.3. | 5.6, 6.5 |
-| D8 | Memory is read only, per lane, through a guarded `PhysicalStorageBuffer64` load at `base + node offset`, guarded by the T# `Size` field. A pointer past `Size` takes no access and writes the model's invalid result (OD-3). A lane outside EXEC reads nothing and keeps its destination. | 6.4 |
+| D7 | **Default (`BvhFloatMode::CheckedPortable`):** No float operation of the node test ever sees, or produces, a NaN, an infinity or a zero whose sign matters. Vulkan lets a module that does not declare `SignedZeroInfNanPreserve` assume, for every float operation including `OpFAdd`, `OpFSub` and `OpFMul`, that its operands and its result are not NaN or infinity and that the sign of a zero is insignificant, and `NoContraction` does not lift that. So each add, subtract and multiply of the default model is a **checked primitive** (section 5.6) decorated `NoContraction`, reproducible bit for bit by a Rust model with no float-control mode declared and requiring no device property beyond Vulkan 1.3. **BV4 amendment — opt-in `BvhFloatMode::NativeFloatPreserve`:** revisiting Q-17 per R2, callers may opt in when `HostGpu::features().shader_signed_zero_inf_nan_preserve_float32` holds (`VkPhysicalDeviceFloatControlsProperties::shaderSignedZeroInfNanPreserveFloat32`). In that mode the module declares core SPIR-V 1.6 `Capability SignedZeroInfNanPreserve` and `ExecutionMode SignedZeroInfNanPreserve <entry> 32` (zero extra SPIR-V extensions in Vulkan 1.2+/1.3) and emits direct `NoContraction` `OpFAdd`/`OpFSub`/`OpFMul` (dropping section 5.6's checked range classes while keeping all `Size`/EXEC/type guards, R1–R5/T1–T3 rules, `-0`/subnormal key canonicalization, and `box16`/`box32`/triangle layouts intact). | 5.6, 6.5 |
+| D8 | **Default (`BvhAddressMode::Direct`):** Memory is read only, per lane, through a guarded `PhysicalStorageBuffer64` load at `base + node offset`, guarded by the T# `Size` field and a 48-bit canonical range check. A pointer past `Size` takes no access and writes the model's invalid result (OD-3). A lane outside EXEC reads nothing and keeps its destination. **BV4 amendment — opt-in `BvhAddressMode::GuestVaHook`:** when a shader chases dynamic 2-level child BLAS pointers stored in GPU memory that host-side static T#-base rebasing cannot express, callers may opt in to emit one `DontInline` `OpFunction` named `"gantry_bvh_translate_va"` (via `OpName`) with exact signature `(guest_va: u64, byte_len: u32) -> u64`. The default clean-room body returns `guest_va` when non-zero and `[guest_va, guest_va + byte_len]` stays within 48-bit canonical range, or `0` on out-of-range/overflow; a downstream runtime or SPIR-V pass replaces only this single function's body to perform per-ray guest-VA to host-BDA lookup. The T# `Size` and 48-bit canonical checks run **before** calling `gantry_bvh_translate_va(node_byte_addr, node_byte_size)`, and a `0` return value branches to `invalid` (`[0xFFFF_FFFF; 4]`) with **zero physical loads**. | 6.4 |
 | D9 | Wave semantics: none. A lane's four results depend on that lane's operands and the bytes it reads, and on nothing from another lane, so the instruction needs neither the wave-state mode of RFC 0006 nor a subgroup size. | 6.3 |
 | D10 | The proof is a model written in this RFC (section 5), a Rust implementation of it beside the tests, hand-built BVHs of known answers, and a demo, `texload --bvh`, which reads results back bit for bit. It proves the lowering equals the model. It does not prove the model equals the hardware, and the PR text and the demo's printed line say so until an authority or a hardware oracle exists. | 8 |
 | D11 | The slices are BV0 to BV4. BV0 is not code: it is the authority decision and the transcription of the guide's tables. BV1 is the dispatch, the static refusals and the empty `BvhSpec`: it translates nothing. BV2 (the helper, the guard and the box node) and BV3 (the triangle node) each stay under 1,000 production lines. The demo is a flag on an existing binary, so the demo binary list is not expanded. | 11 |
@@ -864,6 +866,23 @@ The address arithmetic is `u64` and uses `OpIAdd` on the pair, no `f32`; a
 pointer whose `addr_of` plus `base` wraps the 48-bit space is treated like the
 V# wrap RFC 0004 guards (out of range, `invalid`).
 
+**Dynamic VA-translation hook (`BvhAddressMode::GuestVaHook`, BV4 amendment to D8).**
+Host-side static T#-base rebasing handles single-allocation BVHs, but cannot
+express dynamic per-ray child BLAS pointers stored in GPU memory during 2-level
+traversal. Under opt-in `EmitOptions::with_bvh_address_mode(BvhAddressMode::GuestVaHook)`
+(active only when `BvhMode::Software` emits a BVH helper; `Direct` stays
+byte-identical), the emitter declares one `DontInline` `OpFunction` named
+`"gantry_bvh_translate_va"` (via `OpName`) with exact signature
+`(guest_va: u64, byte_len: u32) -> u64`. Its default clean-room body returns
+`guest_va` when non-zero and `[guest_va, guest_va + byte_len]` stays non-empty
+and within 48-bit canonical range (`<= 2^48`), or `0` on out-of-range/overflow.
+The T# `Size`, 48-bit canonical, node-type, descriptor-type, and EXEC guards
+execute **before** calling `gantry_bvh_translate_va(node_addr, node_bytes)`,
+and the helper branches on `translated_addr != 0` **after** the call: if the
+hook returns `0` (unmapped/OOB sentinel), the helper returns `invalid`
+(`[0xFFFF_FFFF; 4]`) with zero physical loads. Downstream hosts replace only
+this single function's body rather than patching `OpConvertUToPtr` sites.
+
 ### 6.5 Float exactness
 
 The helper's only float operations are the `OpFAdd`, `OpFSub` and `OpFMul`
@@ -879,16 +898,35 @@ unspecified. The words are exact, so the Rust model reproduces them bit for
 bit, which is what the tests assert, on a device that follows the specification
 and with no float-control mode.
 
-Capabilities: `Int64` and `PhysicalStorageBuffer64` (already declared by
-every module with a global access) and nothing else; in particular not
-`Float16`, `SignedZeroInfNanPreserve`, `DenormPreserve` or a ray-tracing
-capability, and no float-control execution mode. The alternative, declaring
-`SignedZeroInfNanPreserve` for 32-bit floats where
-`shaderSignedZeroInfNanPreserveFloat32` holds, would let the range classes go
-but would make the lowering a device requirement and refuse it elsewhere; it is
-recorded in Q-17 and not chosen. The one structural assertion BV2 makes is that
-the module declares no float-control mode, because that absence is what the
-checked primitives exist to make safe.
+Capabilities: under default `BvhFloatMode::CheckedPortable`, `Int64` and
+`PhysicalStorageBuffer64` (already declared by every module with a global
+access) and nothing else; in particular not `Float16`,
+`SignedZeroInfNanPreserve`, `DenormPreserve` or a ray-tracing capability, and
+no float-control execution mode. Under opt-in
+`BvhFloatMode::NativeFloatPreserve` (BV4 amendment to D7/Q-17), the module
+declares core SPIR-V 1.6 `Capability SignedZeroInfNanPreserve` (`4466`) and
+`ExecutionMode SignedZeroInfNanPreserve <entry> 32` (`4461`, requiring zero
+extra SPIR-V extensions in Vulkan 1.2+/1.3), replaces the checked integer
+wrappers
+with direct `NoContraction` `OpFAdd`/`OpFSub`/`OpFMul`, canonicalizes
+`-0`/subnormal key inputs in box tests and `-0`/subnormal/NaN final triangle
+scalars so watertightness and miss words remain deterministic across FTZ and
+non-FTZ GPUs, and leaves all `Size`/EXEC/type guards and `box16`/`box32`/triangle
+layouts unchanged. Because `gfx10-spv` knows neither host crate, callers gate
+`NativeFloatPreserve` on `HostGpu::features().shader_signed_zero_inf_nan_preserve_float32`
+(populated by `VkHost` from
+`VkPhysicalDeviceVulkan12Properties::shaderSignedZeroInfNanPreserveFloat32`,
+`false` on `MockHost`), and `VkHost` refuses any SPIR-V module declaring 32-bit
+`SignedZeroInfNanPreserve` with
+`GpuError::Unsupported("signed zero inf nan preserve float32")` when the device
+lacks it. Because `NativeFloatPreserve` declares `SignedZeroInfNanPreserve 32`
+without `DenormPreserve` or `DenormFlushToZero`, subnormal inputs follow the
+device's native f32 denormal policy (for example FTZ on AMD RDNA3 vs. preserved
+denormals on CPU/Lavapipe), whereas default `CheckedPortable` guarantees
+identical cross-driver bits on subnormal and range-boundary inputs alike.
+`texload --bvh --bvh-float-mode native` prints a named `SKIPPED:`
+line and falls back to `CheckedPortable` where absent, so Lavapipe CI stays
+gated on `CheckedPortable`.
 
 ### 6.6 The destination
 
@@ -1117,10 +1155,11 @@ OD-1(c). Section 13's OD-1 is the way out.
   behaviour depends on `SignedZeroInfNanPreserve`, which a module that does not
   declare it gives up and a Vulkan 1.3 device may not offer.
 - **Declare `SignedZeroInfNanPreserve` and drop the range classes.** Not chosen
-  (Q-17): it needs `shaderSignedZeroInfNanPreserveFloat32` on the device, which
-  makes the lowering a device requirement, against D1. The integer rules cost
-  operations (R2) and no device property. The two can coexist later: a
-  declared mode would only let the range classes go.
+  as the default (Q-17): it needs `shaderSignedZeroInfNanPreserveFloat32` on the
+  device, which would break D1's zero-feature baseline. Adopted in BV4 as an
+  **opt-in** `BvhFloatMode::NativeFloatPreserve` gated on
+  `Features::shader_signed_zero_inf_nan_preserve_float32`, while keeping
+  `BvhFloatMode::CheckedPortable` as the byte-identical default.
 - **Use `Float16` for the A16 form.** Rejected (6.2): an exact integer widening
   needs no capability and settles the rounding question.
 - **Wait for the authority and write nothing.** Rejected in part: BV1 carries the
@@ -1139,10 +1178,10 @@ and `src/bin/` demo code do not). Sizes are estimates.
 | Slice | Content | Size (est.) | Split point |
 |---|---|---:|---|
 | BV0 | **Recorded (2026-12-25, docs only).** Owner decisions OD-1 through OD-5 recorded in section 13. RDNA2 Tables 48–50 and `gfx10/fields.rs` address counts verified; RDNA3 ISA guide (Feb 2023, §5.2 and §10.9.1–10.9.3) verified for Q-13/Q-15 (confirming OD-1(a) has no node layouts); MIT-licensed `GPUOpen-Drivers/gpurt` (`7b226d48`) verified under OD-1(b) and recorded in `THIRD_PARTY.md` and section 3; `PublicSpec` cells populated in section 5.1 (satisfying section 5.2's 32 GiB constraint), Q-1..Q-21 updated, and unpinned cells kept explicitly `Model` (`model_only`, OD-2) or provisional (`invalid`, OD-3). | 0 | |
-| BV1 | `MimgOp::BvhIntersect` in `parse_mimg` and its dispatch arm, the static refusals of section 4.2, the `BvhSpec` type with every cell empty and `bvh node spec` for every site that passes the checks. Tests assert each refusal by name, that an accepted shape is refused as `bvh node spec`, and that modules without the opcode keep their words. No node semantics, no helper. | 150 | |
-| BV2 | The first emitting slice; needs OD-1 for the pointer cells and the box cells. The operand reader for all four forms with the exact A16 widening, the T# decode, the per-module helper with the `Size` guard, the EXEC merge and the `invalid` policy (OD-3), the node reader, the four slab tests, growth, the sort network and `miss_pointer`; the model, the builders and the box cases of section 8.2; `texload --bvh`'s box half. | 900 | growth and the unsorted order to BV2b; the A16 form to BV2c |
-| BV3 | The triangle node: the watertight model, both return modes, the NaN and degenerate rules; the triangle cases; the demo's triangle half and its traversal stage. Needs OD-1. | 700 | return mode 1 to BV3b |
-| BV4 | The device proof and the documents: the demo's final form and its `scripts/linux-validation.sh` entry, `CONTRIBUTING.md`'s demo-table row, the README status row and `docs/architecture.md` row updated from "proposed", RFC 0016 section 15 lifted, `docs/demos.md`. | 250 | |
+| BV1 | **Landed.** `MimgOp::BvhIntersect` in `parse_mimg` and its dispatch arm, the static refusals of section 4.2, the `BvhSpec` type with every cell empty and `bvh node spec` for every site that passes the checks. Tests assert each refusal by name, that an accepted shape is refused as `bvh node spec`, and that modules without the opcode keep their words. No node semantics, no helper. | 150 | |
+| BV2 | **Landed.** The first emitting slice; needs OD-1 for the pointer cells and the box cells. The operand reader for all four forms with the exact A16 widening, the T# decode, the per-module helper with the `Size` guard, the EXEC merge and the `invalid` policy (OD-3), the node reader, the four slab tests, growth, the sort network and `miss_pointer`; the model, the builders and the box cases of section 8.2; `texload --bvh`'s box half. | 900 | growth and the unsorted order to BV2b; the A16 form to BV2c |
+| BV3 | **Landed.** The triangle node: the watertight model, both return modes, the NaN and degenerate rules; the triangle cases; the demo's triangle half and its traversal stage. Needs OD-1. | 700 | return mode 1 to BV3b |
+| BV4 | **Landed.** Final CI wiring (`scripts/linux-validation.sh` gating `texload --bvh --validation`), `BvhAddressMode::GuestVaHook` (`gantry_bvh_translate_va` hook with pre-hook `Size`/48-bit guards and `0 -> invalid` zero-load check), opt-in `BvhFloatMode::NativeFloatPreserve` gated on `Features::shader_signed_zero_inf_nan_preserve_float32` (`VkHost` + `MockHost` + growth tests), `texload --bvh --bvh-float-mode <checked|native>` and `--bvh-bench` GPU timestamp benchmark, and status updates across `README.md`, `docs/architecture.md`, `docs/demos.md`, and RFC 0016 §15. | 250 | |
 
 Order. BV0 first and BV1 in parallel with it (BV1 needs no authority; BV0 does
 not need BV1). BV2 needs both. BV3 needs BV2's helper and a filled triangle
@@ -1204,7 +1243,7 @@ with.
 | Q-14 | Whether wave64 issue order is observable | 6.3 | **`Model`**: none (no cross-lane effect). | None known |
 | Q-15 | Whether the NSA form is legal for these opcodes | 4.1 | **`Guide`** (RDNA3 §10.9.2 explicitly documents BVH with NSA in 5 groups for `A16=0` and 4 groups for `A16=1`); accepted by the lowering. | Q-16 for console parity |
 | Q-16 | Whether the console part matches the PC guide | 3.1(10) | **Open**: PC guides and `PublicSpec` are read as the GFX10.3 target (RFC 0016 A-2). | An owner-trusted console source or hardware oracle |
-| Q-17 | Whether the lowering needs `SignedZeroInfNanPreserve` (Vulkan lets a module that does not declare it assume no NaN, no infinity and an insignificant zero sign for every float operation, add, subtract and multiply included) | 5.6, 6.5 | **Resolved (D7)**: no mode is declared and none is needed; each operation is a checked primitive whose special and out-of-range cases are decided on integers and whose float operation sees only safe operands. The alternative (`shaderSignedZeroInfNanPreserveFloat32`) is recorded and not chosen (§10). | Revisit only if R2 cost is too high |
+| Q-17 | Whether the lowering needs `SignedZeroInfNanPreserve` (Vulkan lets a module that does not declare it assume no NaN, no infinity and an insignificant zero sign for every float operation, add, subtract and multiply included) | 5.6, 6.5 | **Resolved (D7, amended BV4)**: default `BvhFloatMode::CheckedPortable` declares no float-control mode and requires zero device features beyond Vulkan 1.3; opt-in `BvhFloatMode::NativeFloatPreserve` emits SPIR-V 1.6 `SignedZeroInfNanPreserve 32` when `Features::shader_signed_zero_inf_nan_preserve_float32` holds and drops section 5.6's range classes, with differential interpreter tests and `--bvh-bench` timestamp measurement. | Closed |
 | Q-18 | Visibility of a BVH written earlier in the same dispatch | 6.4 | **`Model`**: plain loads like other memory accesses; a same-dispatch race on hardware too. | None |
 | Q-19 | The `box growing amount` default a program uses | 5.3 | **`PublicSpec` note + `Model`**: `ShaderDefs.hlsli` defines `BOX_EXPANSION_DEFAULT_AMOUNT = 6`; lowering reads T# bits `62:55` dynamically, and the demo's first sweep uses `g = 0` alongside explicit growth cases (`0, 1, 255`). | Each program's own T# |
 | Q-20 | What the 64-bit opcode returns for a box node, whose pointers cannot fit four dwords at 64 bits | 3.1(11), 4.4 | **Resolved (`PublicSpec`)**: `box16` and `box32` store 32-bit child pointers (`NODE_PTR_SIZE = 4` in `NodePointers.hlsli`, `BoxNode1_0.hlsli`), so `image_bvh64_intersect_ray` on a box node returns those four 32-bit child pointers (with `0xFFFF_FFFF` for misses) in its four destination dwords (`IntersectCommon.hlsl`). | Closed |
@@ -1260,7 +1299,7 @@ Owner decisions (recorded **2026-12-25**, BV0 / issue #167):
 | # | Risk | Mitigation |
 |---:|---|---|
 | R1 | The model is wrong and the readback is exact against it. | D10 and `model_only` in every PR and in the demo's line; the cells are one table; OD-1 for the authority. A wrong model produces a wrong picture, which is the only oracle available (8.5). |
-| R2 | The emitted module is large and slow: a node test is several hundred operations (each checked primitive of 5.6 is some tens of integer operations) and a traversal makes millions of calls. | One helper per module (6.3); the cost is unmeasured and no speed is claimed. BV4 may print the demo's wall time on `--device <N>` as information, never as a gate. A native path is the later RFC. |
+| R2 | The emitted module is large and slow: a node test is several hundred operations (each checked primitive of 5.6 is some tens of integer operations) and a traversal makes millions of calls. | One helper per module (6.3) plus opt-in `BvhFloatMode::NativeFloatPreserve` (BV4, gated on `shader_signed_zero_inf_nan_preserve_float32`). `texload --bvh --bvh-bench` prints median GPU microseconds for both modes as information, never as a CI gate. A native path is the later RFC. |
 | R3 | A lane-varying T# (a waterfall) is refused, so a program that selects the BVH per lane fails. | `bvh masked descriptor` is by name and the waterfall of RFC 0013 G3 is the precedent for lifting it; the synthetic suite count of section 11 says whether it matters. |
 | R4 | A driver treats `NoContraction` or the integer-key compares differently, or uses its `NotInf`/`NotNaN`/`NSZ` latitude. | The compares are integer; the float ops are only `OpFAdd`, `OpFSub` and `OpFMul`, and they never see a special value or an overflowing pair (5.6), so the latitude has nothing to act on; the demo reads back bit for bit on two drivers (AMD RX 7900 XT/XTX (RDNA3) and lavapipe), and the interpreter check of 8.2 asserts the operand property directly. |
 | R5 | The decoder's operand counts or field bits are wrong for a form (the same shared-convention risk). | BV0 verified `gfx10/fields.rs` counts (11, 8, 12, 9) against RDNA2 Tables 48–50 and RDNA3 §10.9; RFC 0016's agreement tests (section 4.1 there) will also pin field bits independently when they exist. |
