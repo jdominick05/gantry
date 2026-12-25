@@ -1170,6 +1170,9 @@ impl StageEmit<'_> {
                 return true;
             }
             if ty == Ty::Bool && arg_ty == Ty::U32 {
+                if self.stage == Stage::Compute {
+                    return true;
+                }
                 let is_all_mask_const =
                     |v: Value| matches!(self.const_u32.get(&v).copied(), Some(0 | u32::MAX));
                 if !is_all_mask_const(arg) {
