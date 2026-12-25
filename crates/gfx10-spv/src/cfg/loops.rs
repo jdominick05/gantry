@@ -133,17 +133,65 @@ pub(super) fn discover_loops(
         if attributed.is_empty() {
             // Every raw exit edge leaves an inner loop first, so this
             // loop has no exit of its own (distinct from having no exit
-            // at all, refused above).
-            return Err(unsupported(
-                blocks[loops[which].header].offset,
-                "loop exit owned by a nested loop",
-            ));
+            // at all, refused above). Accept 2-level nesting only when
+            // every raw exiting edge originates in an immediate child
+            // loop (`pos + 2 == enclosing[from].len()`) and targets one
+            // unique outside block `after`; keep deeper (>2-level)
+            // escapes and multi-target inherited exits fail-closed.
+            let mut inherited: Vec<usize> = Vec::new();
+            let mut all_immediate_child = true;
+            for from in (0..n).filter(|&b| loops[which].body[b]) {
+                for to in blocks[from].exit.successors() {
+                    if !loops[which].body[to] {
+                        let pos = enclosing[from]
+                            .iter()
+                            .position(|&l| l == which)
+                            .expect("from is in loop body");
+                        if pos + 2 != enclosing[from].len() {
+                            all_immediate_child = false;
+                            break;
+                        }
+                        if !inherited.contains(&to) {
+                            inherited.push(to);
+                        }
+                    }
+                }
+                if !all_immediate_child {
+                    break;
+                }
+            }
+            if !all_immediate_child || inherited.len() != 1 {
+                return Err(unsupported(
+                    blocks[loops[which].header].offset,
+                    "loop exit owned by a nested loop",
+                ));
+            }
+            attributed = inherited;
         }
         let lp = &mut loops[which];
         lp.after = attributed[0];
         lp.merge = lp.after;
         lp.synthetic = attributed.len() > 1 || !dominates(lp.header, lp.after);
         lp.successors = attributed;
+    }
+    // A single-successor inner loop whose sole exit lies outside its immediate
+    // enclosing loop cannot share that enclosing loop's `OpLoopMerge` block
+    // (SPIR-V §2.11.1, VUID-StandaloneSpirv-OpLoopMerge-04651). Force a fresh
+    // synthetic merge inside the outer loop; multi-successor inner loops are
+    // already synthetic above.
+    for which in 0..loops.len() {
+        if loops[which].successors.len() == 1 && !loops[which].synthetic {
+            let immediate_outer = enclosing[loops[which].header]
+                .iter()
+                .rev()
+                .find(|&&l| l != which)
+                .copied();
+            if let Some(outer_idx) = immediate_outer
+                && !loops[outer_idx].body[loops[which].after]
+            {
+                loops[which].synthetic = true;
+            }
+        }
     }
     // The synthetic merges take node ids after the entry's (when there is one).
     let first_merge = n + loops.len() + usize::from(entry_preheader);

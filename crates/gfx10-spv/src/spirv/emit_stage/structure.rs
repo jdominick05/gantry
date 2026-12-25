@@ -182,7 +182,13 @@ impl StageEmit<'_> {
             for &inner in &merge.from_merges {
                 let value = self.merge_phis.borrow().get(&(inner, phi.value)).copied();
                 let value = value.ok_or(ShaderError::Malformed("loop merge phi"))?;
-                edges.push((value, self.labels[inner]));
+                let label = self
+                    .exit_trampolines
+                    .borrow()
+                    .get(&(inner, id))
+                    .copied()
+                    .unwrap_or(self.labels[inner]);
+                edges.push((value, label));
             }
             // Several ladder edges to this merge are one emitted
             // predecessor (the ladder's last header), so they are one phi
@@ -580,11 +586,18 @@ impl StageEmit<'_> {
             // Every non-merge target of `OpSwitch` (literal or default) defines
             // a case construct that cannot be entered from outside the switch
             // (SPIR-V §2.11.1, VUID-StandaloneSpirv-None-04642). Route each
-            // distinct `Target::Continue(outer)` through a fresh trampoline
-            // block inside the switch construct that branches to the continue
-            // target.
+            // distinct `Target::Continue(outer)` and each direct outer-loop
+            // merge exit (`Target::Block(outer.after)` or
+            // `Target::Merge(outer.merge)`) through a fresh trampoline block
+            // inside the switch construct that branches to the enclosing
+            // loop's continue or merge target.
+            let outer_merge_node = self
+                .plan
+                .immediate_outer_loop(merge.which)
+                .map(|outer_idx| self.plan.loops[outer_idx].merge);
             let mut trampolines: Vec<(u32, u32)> = Vec::new();
             let mut by_outer: HashMap<usize, u32> = HashMap::new();
+            let mut by_exit: HashMap<usize, u32> = HashMap::new();
             for (slot, target) in targets.iter_mut().zip(&merge.dispatch_targets) {
                 if let crate::cfg::Target::Continue(outer) = *target {
                     let trampoline = *by_outer.entry(outer).or_insert_with(|| {
@@ -593,6 +606,18 @@ impl StageEmit<'_> {
                         self.continue_trampolines
                             .borrow_mut()
                             .insert((id, outer), label);
+                        label
+                    });
+                    *slot = trampoline;
+                } else if let Some(outer_merge) = outer_merge_node
+                    && target.node(n) == outer_merge
+                {
+                    let trampoline = *by_exit.entry(outer_merge).or_insert_with(|| {
+                        let label = writer.id();
+                        trampolines.push((label, *slot));
+                        self.exit_trampolines
+                            .borrow_mut()
+                            .insert((id, outer_merge), label);
                         label
                     });
                     *slot = trampoline;
@@ -1387,7 +1412,12 @@ impl StageEmit<'_> {
             } else if let Some(merge) = self.plan.exit_merge(pred, index) {
                 // The loop's exits reach this block through its synthetic
                 // merge: one operand from it, whatever the number of edges.
-                let label = self.labels[merge];
+                let label = self
+                    .exit_trampolines
+                    .borrow()
+                    .get(&(merge, index))
+                    .copied()
+                    .unwrap_or(self.labels[merge]);
                 if seen_ladder_labels.insert(label) {
                     let id = self
                         .merge_phis

@@ -227,18 +227,20 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
     }
     for merge in &plan.merges {
         successors[merge.node] = if !merge.dispatch_targets.is_empty() {
-            // Visit `Target::Continue(_)` before forward arms so RPO places
-            // the enclosing loop's continue block after the dispatch arms.
+            // Visit `Target::Continue(_)` and direct outer-merge exit targets
+            // before forward arms so RPO places the enclosing loop's continue
+            // and merge blocks after the dispatch arms.
+            let outer_merge_node = plan
+                .immediate_outer_loop(merge.which)
+                .map(|outer_idx| plan.loops[outer_idx].merge);
+            let is_outer_exit = |t: &Target| {
+                matches!(t, Target::Continue(_)) || outer_merge_node.is_some_and(|m| t.node(n) == m)
+            };
             let mut list: Vec<usize> = merge
                 .dispatch_targets
                 .iter()
-                .filter(|t| matches!(t, Target::Continue(_)))
-                .chain(
-                    merge
-                        .dispatch_targets
-                        .iter()
-                        .filter(|t| !matches!(t, Target::Continue(_))),
-                )
+                .filter(|t| is_outer_exit(t))
+                .chain(merge.dispatch_targets.iter().filter(|t| !is_outer_exit(t)))
                 .map(|t| t.node(n))
                 .collect();
             if let Some(dm) = merge.dispatch_merge {
@@ -484,16 +486,18 @@ pub(crate) fn order_loop_nodes(
             if qualifying[node] {
                 let merge = plan.merge_block(node);
                 if !merge.dispatch_targets.is_empty() {
+                    let outer_merge_node = plan
+                        .immediate_outer_loop(merge.which)
+                        .map(|outer_idx| plan.loops[outer_idx].merge);
+                    let is_outer_exit = |t: &Target| {
+                        matches!(t, Target::Continue(_))
+                            || outer_merge_node.is_some_and(|m| t.node(n) == m)
+                    };
                     let mut list: Vec<usize> = merge
                         .dispatch_targets
                         .iter()
-                        .filter(|t| matches!(t, Target::Continue(_)))
-                        .chain(
-                            merge
-                                .dispatch_targets
-                                .iter()
-                                .filter(|t| !matches!(t, Target::Continue(_))),
-                        )
+                        .filter(|t| is_outer_exit(t))
+                        .chain(merge.dispatch_targets.iter().filter(|t| !is_outer_exit(t)))
                         .map(|t| t.node(n))
                         .collect();
                     if let Some(dm) = merge.dispatch_merge {

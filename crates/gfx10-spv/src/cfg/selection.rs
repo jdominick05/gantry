@@ -338,7 +338,11 @@ pub(super) fn allocate_selection_merge(
     let outer_idx = plan.enclosing[header].last().copied();
     if let Some(outer_idx) = outer_idx {
         let outer = &plan.loops[outer_idx];
-        if merge == n || !outer.body[merge] || merge == outer.header {
+        if merge == n
+            || !outer.body[merge]
+            || merge == outer.header
+            || !selection_is_contained(blocks, outer, header, merge, [first, second])
+        {
             let mut region = vec![false; n];
             let mut stack = vec![first, second];
             while let Some(block) = stack.pop() {
@@ -376,8 +380,31 @@ pub(super) fn allocate_selection_merge(
                     if v == outer.header {
                         continue;
                     }
-                    if !outer.body[v] && plan.target(u, v).node(n) == outer.merge {
-                        continue;
+                    if !outer.body[v] {
+                        let target = plan.target(u, v);
+                        if target.node(n) == outer.merge {
+                            continue;
+                        }
+                        if let Target::Merge(m) = target {
+                            let mb = plan.merge_block(m);
+                            let escaping_inner = !mb.selection_x
+                                && !mb.dispatch_x
+                                && !mb.to_return
+                                && mb.which < plan.loops.len()
+                                && plan.immediate_outer_loop(mb.which) == Some(outer_idx)
+                                && (!outer.synthetic || outer.successors.len() == 1)
+                                && v == outer.after
+                                && if mb.successors.is_empty() {
+                                    !mb.to_unreachable
+                                        && mb.after == outer.after
+                                        && mb.next.node(n) == outer.merge
+                                } else {
+                                    mb.successors.contains(&outer.after)
+                                };
+                            if escaping_inner {
+                                continue;
+                            }
+                        }
                     }
                     return Err(unsupported(offset, nest));
                 }
@@ -392,7 +419,7 @@ pub(super) fn allocate_selection_merge(
                     return Err(unsupported(offset, "selection merge is shared"));
                 }
             }
-            for inner in &plan.loops {
+            for (inner_idx, inner) in plan.loops.iter().enumerate() {
                 if inner.body[header] {
                     continue;
                 }
@@ -400,13 +427,25 @@ pub(super) fn allocate_selection_merge(
                 if !intersects {
                     continue;
                 }
+                let is_direct_outer_exit = |succ: usize| {
+                    inner.synthetic
+                        && plan.immediate_outer_loop(inner_idx) == Some(outer_idx)
+                        && (!outer.synthetic || outer.successors.len() == 1)
+                        && succ == outer.after
+                        && !outer.body[succ]
+                        && (inner.successors.len() > 1
+                            || plan.merge_block(inner.merge).next.node(n) == outer.merge)
+                };
                 if !region[inner.header]
                     || !inner
                         .body
                         .iter()
                         .zip(&region)
                         .all(|(&in_body, &in_region)| !in_body || in_region)
-                    || !inner.successors.iter().all(|&succ| region[succ])
+                    || !inner
+                        .successors
+                        .iter()
+                        .all(|&succ| region[succ] || is_direct_outer_exit(succ))
                 {
                     return Err(unsupported(offset, nest));
                 }
@@ -850,8 +889,17 @@ pub(super) fn allocate_selection_merge(
                     let outer_continue_header = plan
                         .immediate_outer_loop(which)
                         .map(|outer_idx| plan.loops[outer_idx].header);
+                    let outer_exit_after = plan
+                        .immediate_outer_loop(which)
+                        .filter(|&outer_idx| {
+                            let outer = &plan.loops[outer_idx];
+                            (!outer.synthetic || outer.successors.len() == 1)
+                                && !outer.body[outer.after]
+                        })
+                        .map(|outer_idx| plan.loops[outer_idx].after);
                     if lp.successors.iter().any(|&succ| {
                         Some(succ) != outer_continue_header
+                            && Some(succ) != outer_exit_after
                             && dominates(succ, from)
                             && !join.is_some_and(|j| dominates(j, from))
                     }) {
