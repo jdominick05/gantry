@@ -3626,3 +3626,581 @@ fn table_ptr_pair_const_hi_spill_refusals() {
         "entry_preheader VGPR phi must meet Bottom program input"
     );
 }
+
+const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+    0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+}
+
+const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+    0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+}
+
+const fn v_readfirstlane(sdst: u32, vsrc: u32) -> u32 {
+    0x7E00_0400 | (sdst << 17) | (256 + vsrc)
+}
+
+#[test]
+fn mixed_heap_and_heap_hi_data_phi_wave32_and_wave64() {
+    use crate::spirv::{HeapBinding, HeapKind};
+
+    const HEAP_BASE: u64 = 0x0000_0003_0000_2000;
+    const OUT_ADDR: u64 = 0x0000_0004_0000_6000;
+    const HEAP_WORD: u32 = 0x55AA_1234;
+
+    let root = RootBlock::layout(
+        &[
+            RootShape::Heap(HeapKind::Resource),
+            RootShape::Constants(1),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("root");
+    let bindings_ptr32 = [
+        (8u8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+    let bindings_lohi = [
+        (8u8, SgprBinding::Heap(HeapBinding::Lo { field: 0 })),
+        (9u8, SgprBinding::Heap(HeapBinding::Hi { field: 0 })),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+
+    // 1. Positive (1-SGPR HeapPtr32, wave32 & wave64):
+    //    `then` uses s12 as Heap(0) SMEM base (s_load_dwordx4), while `else`
+    //    reuses s12 for ordinary data `42`. At the merge block s12 is a live
+    //    mixed Heap(0)/data phi that is never dereferenced or promoted to Bool.
+    let mut ptr32_words = Vec::new();
+    ptr32_words.push(s_cmp_eq_u32(1, 128)); // if s1 == 0
+    ptr32_words.push(s_cbranch_scc0(5)); // jump to else (+5 dwords)
+    // then (+5 dwords):
+    ptr32_words.push(s_mov_sgpr(12, 8)); // 1: s12 = HeapPtr32
+    ptr32_words.push(s_mov_const(13, 128)); // 1: s13 = 0
+    ptr32_words.extend(s_load(0x02, 16, 12, 0)); // 2: s_load_dwordx4 s[16:19], s[12:13], null
+    ptr32_words.push(s_branch(2)); // 1: jump to merge (+2 dwords)
+    // else (+2 dwords):
+    ptr32_words.push(s_mov_const(12, 128 + 42)); // 1: s12 = 42
+    ptr32_words.push(s_mov_const(16, 128 + 7)); // 1: s16 = 7
+    // merge: read mixed phi s12 as ordinary data (never SMEM base / Bool).
+    ptr32_words.push(sop2(0x00, 14, 12, 129)); // s_add_u32 s14, s12, 1
+    ptr32_words.push(v_mov_const(0, 128));
+    ptr32_words.push(v_mov_sgpr(1, 16));
+    ptr32_words.extend(global_store(0, 1, 20, 0));
+    ptr32_words.push(v_mov_sgpr(1, 14));
+    ptr32_words.extend(global_store(0, 1, 20, 4));
+    ptr32_words.push(0xBF81_0000);
+
+    for wave64 in [false, true] {
+        let lanes = if wave64 { 64 } else { 32 };
+        let prog = build(&ptr32_words, wave64);
+        let module = emit_compute_root(
+            &prog,
+            &no_io(),
+            &root,
+            &bindings_ptr32,
+            [lanes as u32, 1, 1],
+            0,
+        )
+        .unwrap_or_else(|e| panic!("mixed HeapPtr32 data phi wave64={wave64}: {e:?}"));
+        validate_vulkan_spirv(
+            if wave64 {
+                "mixed_heap_ptr32_data_phi_w64"
+            } else {
+                "mixed_heap_ptr32_data_phi_w32"
+            },
+            &module.words,
+        );
+        for (cond, want0, want1) in [
+            (0u32, HEAP_WORD, (HEAP_BASE as u32).wrapping_add(1)),
+            (1u32, 7, 43),
+        ] {
+            let mut memory = HashMap::new();
+            memory.insert(HEAP_BASE, HEAP_WORD);
+            let mut env = root_interp::Env {
+                push: vec![
+                    HEAP_BASE as u32,
+                    (HEAP_BASE >> 32) as u32,
+                    256,
+                    0,
+                    cond,
+                    0,
+                    OUT_ADDR as u32,
+                    (OUT_ADDR >> 32) as u32,
+                ],
+                memory,
+                ..Default::default()
+            };
+            root_interp::run(&module.words, &mut env);
+            assert_eq!(
+                env.memory[&OUT_ADDR], want0,
+                "ptr32 wave64={wave64} cond={cond} w0"
+            );
+            assert_eq!(
+                env.memory[&(OUT_ADDR + 4)],
+                want1,
+                "ptr32 wave64={wave64} cond={cond} w1"
+            );
+        }
+    }
+
+    // 2. Positive (2-SGPR HeapLo + HeapHi, wave32 & wave64):
+    //    `then` puts Heap(0) in s12 and HeapHi(0) in s13 and loads through
+    //    s[12:13]; `else` writes ordinary data into both s12 and s13. After
+    //    merge both mixed phis (Heap and HeapHi) are read as ordinary data.
+    let mut lohi_words = Vec::new();
+    lohi_words.push(s_cmp_eq_u32(1, 128));
+    lohi_words.push(s_cbranch_scc0(5)); // jump to else (+5 dwords)
+    // then (+5 dwords):
+    lohi_words.push(s_mov_sgpr(12, 8)); // 1: s12 = HeapLo
+    lohi_words.push(s_mov_sgpr(13, 9)); // 1: s13 = HeapHi
+    lohi_words.extend(s_load(0x02, 16, 12, 0)); // 2: s_load_dwordx4 s[16:19], s[12:13], null
+    lohi_words.push(s_branch(3)); // 1: jump to merge (+3 dwords)
+    // else (+3 dwords):
+    lohi_words.push(s_mov_const(12, 128 + 10)); // 1: s12 = 10
+    lohi_words.push(s_mov_const(13, 128 + 20)); // 1: s13 = 20
+    lohi_words.push(s_mov_const(16, 128 + 9)); // 1: s16 = 9
+    // merge:
+    lohi_words.push(sop2(0x00, 14, 12, 13)); // s_add_u32 s14, s12, s13
+    lohi_words.push(v_mov_const(0, 128));
+    lohi_words.push(v_mov_sgpr(1, 16));
+    lohi_words.extend(global_store(0, 1, 20, 0));
+    lohi_words.push(v_mov_sgpr(1, 14));
+    lohi_words.extend(global_store(0, 1, 20, 4));
+    lohi_words.push(0xBF81_0000);
+
+    for wave64 in [false, true] {
+        let lanes = if wave64 { 64 } else { 32 };
+        let prog = build(&lohi_words, wave64);
+        let module = emit_compute_root(
+            &prog,
+            &no_io(),
+            &root,
+            &bindings_lohi,
+            [lanes as u32, 1, 1],
+            0,
+        )
+        .unwrap_or_else(|e| panic!("mixed HeapLo/HeapHi data phi wave64={wave64}: {e:?}"));
+        validate_vulkan_spirv(
+            if wave64 {
+                "mixed_heap_lohi_data_phi_w64"
+            } else {
+                "mixed_heap_lohi_data_phi_w32"
+            },
+            &module.words,
+        );
+        for (cond, want0, want1) in [
+            (
+                0u32,
+                HEAP_WORD,
+                (HEAP_BASE as u32).wrapping_add((HEAP_BASE >> 32) as u32),
+            ),
+            (1u32, 9, 30),
+        ] {
+            let mut memory = HashMap::new();
+            memory.insert(HEAP_BASE, HEAP_WORD);
+            let mut env = root_interp::Env {
+                push: vec![
+                    HEAP_BASE as u32,
+                    (HEAP_BASE >> 32) as u32,
+                    256,
+                    0,
+                    cond,
+                    0,
+                    OUT_ADDR as u32,
+                    (OUT_ADDR >> 32) as u32,
+                ],
+                memory,
+                ..Default::default()
+            };
+            root_interp::run(&module.words, &mut env);
+            assert_eq!(
+                env.memory[&OUT_ADDR], want0,
+                "lohi wave64={wave64} cond={cond} w0"
+            );
+            assert_eq!(
+                env.memory[&(OUT_ADDR + 4)],
+                want1,
+                "lohi wave64={wave64} cond={cond} w1"
+            );
+        }
+    }
+
+    // 3. Positive (entry_preheader block-0 mixed Heap + HeapHi phis):
+    //    Entry input is Heap(0)/HeapHi(0) in s8/s9; loop backedge writes
+    //    ordinary constants into s8/s9; never dereferenced as SMEM base.
+    let entry_heap_phi_words = [
+        s_mov_sgpr(15, 1), // 0: stripped entry pre-block
+        // loop header (promoted to block 0):
+        sop2(0x00, 14, 8, 9), // 4: s_add_u32 s14, s8, s9 (reads entry/backedge phis)
+        s_mov_const(8, 128 + 11), // 8: overwrite s8 with data 11
+        s_mov_const(9, 128 + 22), // 12: overwrite s9 with data 22
+        s_cmp_eq_u32(1, 128), // 16
+        s_cbranch_scc0(-5),   // 20: back to offset 4
+        v_mov_const(0, 128),  // 24
+        v_mov_sgpr(1, 14),    // 28
+        global_store(0, 1, 20, 0)[0], // 32
+        global_store(0, 1, 20, 0)[1], // 36
+        0xBF81_0000,          // 40
+    ];
+    let entry_prog = promote_loop_header_to_entry(build(&entry_heap_phi_words, false));
+    assert!(crate::cfg::plan(&entry_prog).expect("plan").entry_preheader);
+    let entry_mod = emit_compute_root(&entry_prog, &no_io(), &root, &bindings_lohi, [32, 1, 1], 0)
+        .expect("entry_preheader mixed Heap/HeapHi data phi must emit cleanly");
+    validate_vulkan_spirv("mixed_heap_entry_preheader_phi", &entry_mod.words);
+
+    // 4. Negative controls (all must stay fail-closed):
+    // 4a. Dereferenced mixed Heap(0) + data phi as SMEM base.
+    let mut deref_heap = Vec::new();
+    deref_heap.push(s_cmp_eq_u32(1, 128));
+    deref_heap.push(s_cbranch_scc0(2));
+    deref_heap.push(s_mov_sgpr(12, 8));
+    deref_heap.push(s_branch(1));
+    deref_heap.push(s_mov_const(12, 128 + 42));
+    deref_heap.push(s_mov_const(13, 128));
+    deref_heap.extend(s_load(0x02, 16, 12, 0));
+    deref_heap.push(0xBF81_0000);
+
+    // 4b. Dereferenced mixed HeapHi(0) + data phi as SMEM high word.
+    let mut deref_heap_hi = Vec::new();
+    deref_heap_hi.push(s_cmp_eq_u32(1, 128));
+    deref_heap_hi.push(s_cbranch_scc0(2));
+    deref_heap_hi.push(s_mov_sgpr(13, 9));
+    deref_heap_hi.push(s_branch(1));
+    deref_heap_hi.push(s_mov_const(13, 128 + 42));
+    deref_heap_hi.push(s_mov_sgpr(12, 8));
+    deref_heap_hi.extend(s_load(0x02, 16, 12, 0));
+    deref_heap_hi.push(0xBF81_0000);
+
+    // 4c. Mixed Heap(0) phi copied via s_mov_b32 then dereferenced as SMEM base.
+    let mut copied_deref_heap = Vec::new();
+    copied_deref_heap.push(s_cmp_eq_u32(1, 128));
+    copied_deref_heap.push(s_cbranch_scc0(2));
+    copied_deref_heap.push(s_mov_sgpr(12, 8));
+    copied_deref_heap.push(s_branch(1));
+    copied_deref_heap.push(s_mov_const(12, 128 + 42));
+    copied_deref_heap.push(s_mov_sgpr(14, 12));
+    copied_deref_heap.push(s_mov_const(15, 128));
+    copied_deref_heap.extend(s_load(0x02, 16, 14, 0));
+    copied_deref_heap.push(0xBF81_0000);
+
+    // 4d. Mixed Heap(0) phi promoted to Ty::Bool via s_mov_b32 exec_lo.
+    let mut bool_promoted_heap = Vec::new();
+    bool_promoted_heap.push(s_cmp_eq_u32(1, 128));
+    bool_promoted_heap.push(s_cbranch_scc0(2));
+    bool_promoted_heap.push(s_mov_sgpr(12, 8));
+    bool_promoted_heap.push(s_branch(1));
+    bool_promoted_heap.push(s_mov_const(12, 128 + 1));
+    bool_promoted_heap.push(s_mov_sgpr(crate::ir::EXEC as u32, 12));
+    bool_promoted_heap.push(0xBF81_0000);
+
+    // 4e. Pure Heap(0) and HeapHi(0) reads as data, plus pure Heap arithmetic.
+    let pure_heap_read = vec![v_mov_sgpr(0, 8), 0xBF81_0000];
+    let pure_heap_hi_read = vec![v_mov_sgpr(0, 9), 0xBF81_0000];
+    let pure_heap_arith = vec![sop2(0x00, 10, 8, 128 + 4), 0xBF81_0000];
+
+    for (label, words, bindings, expected) in [
+        (
+            "dereferenced mixed Heap phi",
+            deref_heap,
+            &bindings_ptr32[..],
+            "heap pointer read as data",
+        ),
+        (
+            "dereferenced mixed HeapHi phi",
+            deref_heap_hi,
+            &bindings_lohi[..],
+            "heap pointer read as data",
+        ),
+        (
+            "copied then dereferenced mixed Heap phi",
+            copied_deref_heap,
+            &bindings_ptr32[..],
+            "heap pointer read as data",
+        ),
+        (
+            "mixed Heap phi promoted to Ty::Bool",
+            bool_promoted_heap,
+            &bindings_ptr32[..],
+            "heap pointer read as data",
+        ),
+        (
+            "pure Heap read as data",
+            pure_heap_read,
+            &bindings_ptr32[..],
+            "heap pointer read as data",
+        ),
+        (
+            "pure HeapHi read as data",
+            pure_heap_hi_read,
+            &bindings_lohi[..],
+            "heap pointer read as data",
+        ),
+        (
+            "pure Heap arithmetic",
+            pure_heap_arith,
+            &bindings_ptr32[..],
+            "heap pointer arithmetic",
+        ),
+    ] {
+        assert_eq!(
+            root_refusal(&build(&words, false), &no_io(), &root, bindings),
+            expected,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn table_ptr32_const_hi_restored_exec_entry_phi_and_algebraic_folds() {
+    const TABLE: u64 = 0x0000_0001_0000_A000;
+    const OUT: u64 = 0x0000_0002_0000_B000;
+    const TABLE_WORD: u32 = 0xCAFE_1357;
+
+    let root = spill_table_root();
+    let bindings = spill_table_bindings();
+
+    let run_ok = |label: &str, prog: &Program, wave64: bool| {
+        let lanes = if wave64 { 64 } else { 32 };
+        let module = emit_compute_root(prog, &no_io(), &root, &bindings, [lanes as u32, 1, 1], 0)
+            .unwrap_or_else(|e| panic!("{label} (wave64={wave64}): {e:?}"));
+        validate_vulkan_spirv(label, &module.words);
+        let mut mem = std::collections::BTreeMap::new();
+        mem.insert(TABLE, TABLE_WORD);
+        let push = [
+            TABLE as u32,
+            (TABLE >> 32) as u32,
+            7, // dynamic push constant s1
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+        ];
+        eval_spirv_wave(&module.words, &push, lanes, &mut mem);
+        assert_eq!(mem[&OUT], TABLE_WORD, "{label}");
+    };
+
+    // 1. Restored-EXEC v_mov_b32 + v_readfirstlane_b32 (wave32 and wave64):
+    //    Narrow EXEC, restore EXEC to all-active, write v5 = 0, readfirstlane -> s11.
+    for wave64 in [false, true] {
+        let mut w = Vec::new();
+        w.push(v_mov_const(2, 128)); // v2 = 0
+        w.push(0x7D84_0401); // v_cmp_eq_u32_e32 vcc, s1, v2 (sets vcc)
+        if wave64 {
+            w.push(sop1(0x24, 16, crate::ir::VCC as u32)); // s_and_saveexec_b64 s[16:17], vcc
+            w.push(sop1(0x04, crate::ir::EXEC as u32, 16)); // s_mov_b64 exec, s[16:17] (restored all-active)
+        } else {
+            w.push(sop1(0x3C, 16, crate::ir::VCC as u32)); // s_and_saveexec_b32 s16, vcc_lo
+            w.push(s_mov_sgpr(crate::ir::EXEC as u32, 16)); // s_mov_b32 exec_lo, s16 (restored all-active)
+        }
+        w.push(v_mov_const(5, 128)); // v5 = 0 under restored all-active EXEC
+        w.push(s_mov_sgpr(10, 0)); // s10 = TablePtr32
+        w.push(v_readfirstlane(11, 5)); // s11 = v_readfirstlane_b32(v5) == 0
+        w.extend(s_load(0x03, 12, 10, 0));
+        w.push(v_mov_const(0, 128));
+        w.push(v_mov_sgpr(1, 12));
+        w.extend(global_store(0, 1, 20, 0));
+        w.push(0xBF81_0000);
+        let prog = build(&w, wave64);
+        run_ok(
+            if wave64 {
+                "table_hi_restored_exec_vmov_readfirstlane_w64"
+            } else {
+                "table_hi_restored_exec_vmov_readfirstlane_w32"
+            },
+            &prog,
+            wave64,
+        );
+    }
+
+    // 2. Restored-EXEC v_mov_b32 + v_writelane_b32 (other lane) + v_readlane_b32:
+    //    Initialize v5 uniformly to 0 under restored all-active EXEC, overwrite
+    //    lane 5 with dynamic s1, and read untouched lane 3 as TablePtr32 high word.
+    {
+        let mut w = Vec::new();
+        w.extend(s_mov_lit(6, 5)); // dynamic-write lane = 5
+        w.extend(s_mov_lit(7, 3)); // hi-word lane = 3
+        w.push(v_mov_const(2, 128));
+        w.push(0x7D84_0401); // v_cmp_eq_u32_e32 vcc, s1, v2
+        w.push(sop1(0x3C, 16, crate::ir::VCC as u32)); // narrow EXEC
+        w.push(s_mov_sgpr(crate::ir::EXEC as u32, 16)); // restore all-active EXEC
+        w.push(v_mov_const(5, 128)); // v5 = uniform 0
+        w.extend(v_writelane(5, 1, 6)); // clobber lane 5 only with dynamic s1
+        w.push(s_mov_sgpr(10, 0));
+        w.extend(v_readlane(11, 5, 7)); // lane 3 is still Const(0)!
+        w.extend(s_load(0x03, 12, 10, 0));
+        w.push(v_mov_const(0, 128));
+        w.push(v_mov_sgpr(1, 12));
+        w.extend(global_store(0, 1, 20, 0));
+        w.push(0xBF81_0000);
+        let prog = build(&w, false);
+        assert!(has_inst(&prog, "v_writelane_b32"));
+        assert!(has_inst(&prog, "v_readlane_b32"));
+        run_ok(
+            "table_hi_restored_exec_vmov_writelane_readlane",
+            &prog,
+            false,
+        );
+    }
+
+    // 3. Block-0 entry_preheader scalar phi (uninitialized entry SGPR + const 0 backedge):
+    {
+        let entry_words = [
+            s_mov_sgpr(9, 1), // 0: stripped entry pre-block
+            // loop header (promoted to block 0):
+            s_mov_sgpr(10, 0),            // 4: s10 = TablePtr32
+            s_load(0x03, 12, 10, 0)[0],   // 8: s11 is block-0 scalar phi (uninit entry, 0 backedge)
+            s_load(0x03, 12, 10, 0)[1],   // 12
+            s_mov_const(11, 128),         // 16: backedge sets s11 = 0
+            s_cmp_eq_u32(1, 128),         // 20
+            s_cbranch_scc0(-6),           // 24: back to offset 4
+            v_mov_const(0, 128),          // 28
+            v_mov_sgpr(1, 12),            // 32
+            global_store(0, 1, 20, 0)[0], // 36
+            global_store(0, 1, 20, 0)[1], // 40
+            0xBF81_0000,                  // 44
+        ];
+        let entry_prog = promote_loop_header_to_entry(build(&entry_words, false));
+        assert!(crate::cfg::plan(&entry_prog).expect("plan").entry_preheader);
+        let module = emit_compute_root(&entry_prog, &no_io(), &root, &bindings, [32, 1, 1], 0)
+            .expect("entry_preheader uninit+const0 scalar phi must emit cleanly");
+        validate_vulkan_spirv("table_hi_entry_preheader_scalar_phi", &module.words);
+    }
+
+    // 4. Unknown-operand algebraic folds feeding TablePtr32 high word:
+    let fold_cases: [(&str, Vec<u32>); 8] = [
+        (
+            "table_hi_fold_lshl_zero",
+            vec![sop2(0x1E, 11, 128, 1)], // s_lshl_b32 s11, 0, s1 -> 0
+        ),
+        (
+            "table_hi_fold_lshr_zero",
+            vec![sop2(0x20, 11, 128, 1)], // s_lshr_b32 s11, 0, s1 -> 0
+        ),
+        (
+            "table_hi_fold_ashr_zero",
+            vec![sop2(0x22, 11, 128, 1)], // s_ashr_i32 s11, 0, s1 -> 0
+        ),
+        (
+            "table_hi_fold_bfe_u32_width0",
+            vec![sop2(0x27, 11, 1, 128)], // s_bfe_u32 s11, s1, 0 -> 0
+        ),
+        (
+            "table_hi_fold_bfe_i32_width0",
+            vec![sop2(0x28, 11, 1, 128 + 5)], // s_bfe_i32 s11, s1, 5 (width=0) -> 0
+        ),
+        (
+            "table_hi_fold_or_b32_all_ones",
+            vec![sop2(0x10, 11, 1, 193)], // s_or_b32 s11, s1, -1 -> u32::MAX
+        ),
+        (
+            "table_hi_fold_or_b64_all_ones",
+            vec![
+                s_mov_sgpr(4, 1),
+                s_mov_sgpr(5, 1),
+                sop2(0x11, 6, 4, 193), // s_or_b64 s[6:7], s[4:5], -1 -> (u32::MAX, u32::MAX)
+                s_mov_sgpr(11, 7),
+            ],
+        ),
+        (
+            "table_hi_fold_cselect_same_const",
+            vec![
+                s_mov_const(4, 128),  // s4 = 0
+                s_cmp_eq_u32(1, 128), // dynamic scc
+                sop2(0x0A, 11, 4, 4), // s_cselect_b32 s11, s4, s4 -> 0
+            ],
+        ),
+    ];
+    for (label, hi_insts) in fold_cases {
+        let mut w = Vec::new();
+        w.push(s_mov_sgpr(10, 0));
+        w.extend(hi_insts);
+        w.extend(s_load(0x03, 12, 10, 0));
+        w.push(v_mov_const(0, 128));
+        w.push(v_mov_sgpr(1, 12));
+        w.extend(global_store(0, 1, 20, 0));
+        w.push(0xBF81_0000);
+        run_ok(label, &build(&w, false), false);
+    }
+
+    // 5. Negative fail-closed controls (must refuse "table pointer high word"):
+    // 5a. v_mov_b32 under NARROWED (not all-active) EXEC + v_readfirstlane_b32.
+    let narrowed_vmov = vec![
+        v_mov_const(2, 128),
+        0x7D84_0401,                           // v_cmp_eq_u32_e32 vcc, s1, v2
+        sop1(0x3C, 16, crate::ir::VCC as u32), // narrow EXEC (not restored!)
+        v_mov_const(5, 128),                   // v5 = 0 under narrowed EXEC
+        s_mov_sgpr(10, 0),
+        v_readfirstlane(11, 5),
+        s_load(0x03, 12, 10, 0)[0],
+        s_load(0x03, 12, 10, 0)[1],
+        0xBF81_0000,
+    ];
+    // 5b. s_lshr_b32 with dynamic LHS shifted by 0 (NOT 0 >> x).
+    let dyn_lshr = vec![
+        s_mov_sgpr(10, 0),
+        sop2(0x20, 11, 1, 128),
+        s_load(0x03, 12, 10, 0)[0],
+        s_load(0x03, 12, 10, 0)[1],
+        0xBF81_0000,
+    ];
+    // 5c. s_bfe_u32 with non-zero width (width = 1, offset = 0 => 0x0001_0000).
+    let nonzero_bfe = vec![
+        s_mov_sgpr(10, 0),
+        s_mov_lit(4, 0x0001_0000)[0],
+        s_mov_lit(4, 0x0001_0000)[1],
+        sop2(0x27, 11, 1, 4),
+        s_load(0x03, 12, 10, 0)[0],
+        s_load(0x03, 12, 10, 0)[1],
+        0xBF81_0000,
+    ];
+    // 5d. s_cselect_b32(s1, s1) where s1 is non-constant.
+    let nonconst_cselect = vec![
+        s_mov_sgpr(10, 0),
+        s_cmp_eq_u32(1, 128),
+        sop2(0x0A, 11, 1, 1),
+        s_load(0x03, 12, 10, 0)[0],
+        s_load(0x03, 12, 10, 0)[1],
+        0xBF81_0000,
+    ];
+    for (label, words) in [
+        ("narrowed-EXEC v_mov_b32 + v_readfirstlane", narrowed_vmov),
+        ("s_lshr_b32 dynamic LHS", dyn_lshr),
+        ("s_bfe_u32 width 1", nonzero_bfe),
+        ("s_cselect_b32 non-const same_val", nonconst_cselect),
+    ] {
+        assert_eq!(
+            root_refusal(&build(&words, false), &no_io(), &root, &bindings),
+            "table pointer high word",
+            "{label}"
+        );
+    }
+
+    // 5e. Block-0 entry_preheader scalar phi where entry SGPR is a bound push
+    //     constant (s1) and backedge writes 0: must refuse "table pointer high word".
+    let entry_bound_words = [
+        s_mov_sgpr(9, 1), // 0: stripped entry pre-block
+        // loop header (promoted to block 0):
+        s_mov_sgpr(10, 0),          // 4: s10 = TablePtr32
+        s_mov_sgpr(11, 1),          // 8: s11 = s1 (bound Constant entry input vs 0 backedge!)
+        s_load(0x03, 12, 10, 0)[0], // 12
+        s_load(0x03, 12, 10, 0)[1], // 16
+        s_mov_const(1, 128),        // 20: backedge overwrites s1 = 0
+        s_cmp_eq_u32(9, 128),       // 24
+        s_cbranch_scc0(-7),         // 28: back to offset 4
+        0xBF81_0000,                // 32
+    ];
+    let entry_bound_prog = promote_loop_header_to_entry(build(&entry_bound_words, false));
+    assert!(
+        crate::cfg::plan(&entry_bound_prog)
+            .expect("plan")
+            .entry_preheader
+    );
+    assert_eq!(
+        root_refusal(&entry_bound_prog, &no_io(), &root, &bindings),
+        "table pointer high word",
+        "entry_preheader scalar phi with bound Constant entry input must refuse"
+    );
+}
