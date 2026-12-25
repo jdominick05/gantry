@@ -601,6 +601,10 @@ impl HostGpu for Probe {
     ) -> GpuResult<()> {
         Err(self.grew())
     }
+
+    fn signal_fence(&self, _: FenceId, _: u64) -> GpuResult<()> {
+        Err(self.grew())
+    }
 }
 
 fn fixture() -> Trace {
@@ -906,6 +910,7 @@ fn the_recording_host_forwards_every_growth_method() {
             SubresourceRange::single(TextureAspect::Color),
             ClearColor::Float([0.0; 4]),
         ),
+        host.signal_fence(FenceId::new(0, 0), 1),
     ];
     for refusal in refusals {
         assert_eq!(refusal, Err(PROBE_GROWTH));
@@ -921,7 +926,7 @@ fn the_recording_host_forwards_every_growth_method() {
     ));
     assert_eq!(
         grown.load(Ordering::Relaxed),
-        35,
+        36,
         "every growth method reached the probe"
     );
 }
