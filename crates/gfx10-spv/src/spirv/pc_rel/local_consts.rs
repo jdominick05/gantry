@@ -1,4 +1,6 @@
-use super::exec::{ExecDom, ExecState, canon_exec, canon_exec_state, cur_exec_of_inst};
+use super::exec::{
+    ExecDom, ExecState, NonemptyExec, canon_exec, canon_exec_state, cur_exec_of_inst,
+};
 use super::{PcRelPlan, PcVal};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, M0, Program, Reg, Value};
@@ -583,17 +585,39 @@ fn is_cross_lane_reader(inst: &Inst) -> bool {
         })
 }
 
-fn is_unbased_global_load(inst: &Inst) -> bool {
-    matches!(
-        parse_global(inst.name()),
-        Some(GlobalOp::LoadDwords(_) | GlobalOp::LoadSubword(_))
-    ) && matches!(
-        inst.fields,
-        Fields::Flat {
-            saddr: Some(Operand::Scalar { code, .. }),
+fn is_planned_pc_load_addr_reg(plan: &PcRelPlan, site: (usize, usize), inst: &Inst, r: u8) -> bool {
+    if plan.global_island(site).is_some()
+        && matches!(
+            parse_global(inst.name()),
+            Some(GlobalOp::LoadDwords(_) | GlobalOp::LoadSubword(_))
+        )
+        && let Fields::Flat {
+            addr: Some(Operand::Vector { reg, dwords }),
+            data: None,
             ..
-        } if code == NULL
-    )
+        } = &inst.fields
+    {
+        return r >= *reg && r < reg.saturating_add(*dwords);
+    }
+    if plan.mubuf_island(site).is_some()
+        && typed_access(inst).is_none()
+        && matches!(
+            mubuf_op(inst),
+            Some(MubufOp::LoadDwords(_) | MubufOp::LoadSubword(_))
+        )
+        && let Fields::Buffer {
+            addr: Operand::Vector { reg, dwords },
+            offen,
+            idxen,
+            lds: false,
+            tfe: false,
+            ..
+        } = &inst.fields
+        && (*offen || *idxen)
+    {
+        return r >= *reg && r < reg.saturating_add(*dwords);
+    }
+    false
 }
 
 fn eligible_dead_old_dst_inst(inst: &Inst, reg: u8) -> bool {
@@ -838,7 +862,7 @@ pub(super) fn compute_dead_pc_old_dst(
     uses_exec: bool,
     all_active: &HashSet<Value>,
     hi_all_active: &HashSet<Value>,
-    nonempty_exec: &[HashSet<ExecState>],
+    nonempty_exec: &NonemptyExec,
     plan: &PcRelPlan,
     exec_dom: &mut ExecDom,
 ) -> (
@@ -945,12 +969,118 @@ pub(super) fn compute_dead_pc_old_dst(
         {
             return true;
         }
-        let old_only_used_here = phi_uses.get(&old_val).is_none_or(Vec::is_empty)
-            && inst_uses.get(&old_val).is_some_and(|ius| {
-                ius.iter().all(|&(ubi, uii, ureg)| {
-                    ubi == site.0 && uii == site.1 && ureg == Reg::V(site.2)
-                })
-            });
+        let collect_dead_phi_closure = |start_phi: Value,
+                                        only_use: (usize, usize, u8)|
+         -> HashSet<Value> {
+            if op_reads[only_use.0][only_use.1].contains(&Reg::V(only_use.2)) {
+                return HashSet::new();
+            }
+            let mut closure = HashSet::new();
+            let mut q = VecDeque::new();
+            closure.insert(start_phi);
+            q.push_back(start_phi);
+            while let Some(pv) = q.pop_front() {
+                if let Some(ius) = inst_uses.get(&pv) {
+                    for &(ubi, uii, ureg) in ius {
+                        if ubi != only_use.0 || uii != only_use.1 || ureg != Reg::V(only_use.2) {
+                            return HashSet::new();
+                        }
+                    }
+                }
+                if let Some(pus) = phi_uses.get(&pv) {
+                    for &(pbi, ppi) in pus {
+                        let next_phi = &program.blocks[pbi].phis[ppi];
+                        if !matches!(next_phi.reg, Reg::V(_)) {
+                            return HashSet::new();
+                        }
+                        if closure.insert(next_phi.value) {
+                            q.push_back(next_phi.value);
+                        }
+                    }
+                }
+            }
+            closure
+        };
+        let mut dead_backedge_phis = HashSet::new();
+        if matches!(def_site.get(&old_val), Some(PcDefSite::Phi(_, _))) {
+            dead_backedge_phis.extend(collect_dead_phi_closure(old_val, site));
+        } else {
+            // Walk backward through loop-body inst-defined writes of `Reg::V(site.2)`
+            // whose inactive lanes are never observed outside their own write EXEC.
+            let mut cur = old_val;
+            let mut consumer_site = (site.0, site.1);
+            let mut consumer_exec = write_exec;
+            let mut chain_seen = HashSet::new();
+            while chain_seen.insert(cur)
+                && let Some(PcDefSite::Inst(dbi, dii)) = def_site.get(&cur).copied()
+            {
+                let def_inst = &program.blocks[dbi].insts[dii];
+                let reg_v = Reg::V(site.2);
+                if !def_inst.writes.iter().any(|&(w, v)| w == reg_v && v == cur)
+                    || !eligible_dead_old_dst_inst(def_inst, site.2)
+                    || op_reads[dbi][dii].contains(&reg_v)
+                {
+                    break;
+                }
+                let Some(def_exec) = cur_exec_of_inst(program, def_inst) else {
+                    break;
+                };
+                let def_all_active = all_active.contains(&def_exec.lo)
+                    && def_exec.hi.is_none_or(|h| hi_all_active.contains(&h));
+                if !def_all_active && !exec_dom.exec_dominates(def_exec, consumer_exec) {
+                    break;
+                }
+                if phi_uses.get(&cur).is_some_and(|pus| !pus.is_empty()) {
+                    break;
+                }
+                let uses_safe = inst_uses.get(&cur).is_none_or(|ius| {
+                    ius.iter().all(|&(ubi, uii, ureg)| {
+                        if ubi == consumer_site.0 && uii == consumer_site.1 && ureg == reg_v {
+                            return true;
+                        }
+                        let uinst = &program.blocks[ubi].insts[uii];
+                        if uinst.writes.iter().any(|&(wr, _)| wr == ureg) {
+                            return false;
+                        }
+                        let Some(use_exec) = cur_exec_of_inst(program, uinst) else {
+                            return false;
+                        };
+                        if !def_all_active && !exec_dom.exec_dominates(def_exec, use_exec) {
+                            return false;
+                        }
+                        if is_cross_lane_reader(uinst) {
+                            let use_all_active = all_active.contains(&use_exec.lo)
+                                && use_exec.hi.is_none_or(|h| hi_all_active.contains(&h));
+                            if !(uinst.name() == "v_readfirstlane_b32"
+                                && (use_all_active
+                                    || nonempty_exec.is_nonempty_at(
+                                        ubi,
+                                        uii,
+                                        canon_exec_state(&plan.exec_alias, use_exec),
+                                    )))
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                });
+                if !uses_safe {
+                    break;
+                }
+                let Some(prev_old) = def_inst.read(reg_v) else {
+                    break;
+                };
+                if matches!(def_site.get(&prev_old), Some(PcDefSite::Phi(_, _))) {
+                    dead_backedge_phis
+                        .extend(collect_dead_phi_closure(prev_old, (dbi, dii, site.2)));
+                    break;
+                }
+                cur = prev_old;
+                consumer_site = (dbi, dii);
+                consumer_exec = def_exec;
+            }
+        }
         let mut queue = VecDeque::new();
         let mut seen = HashSet::new();
         seen.insert(root);
@@ -959,7 +1089,7 @@ pub(super) fn compute_dead_pc_old_dst(
             if let Some(pus) = phi_uses.get(&v) {
                 for &(phi_bi, phi_idx) in pus {
                     let phi = &program.blocks[phi_bi].phis[phi_idx];
-                    if old_only_used_here && phi.value == old_val {
+                    if dead_backedge_phis.contains(&phi.value) {
                         continue;
                     }
                     if !matches!(phi.reg, Reg::V(_))
@@ -987,8 +1117,11 @@ pub(super) fn compute_dead_pc_old_dst(
                             && use_exec.hi.is_none_or(|h| hi_all_active.contains(&h));
                         if !(inst.name() == "v_readfirstlane_b32"
                             && (use_all_active
-                                || nonempty_exec[bi]
-                                    .contains(&canon_exec_state(&plan.exec_alias, use_exec))))
+                                || nonempty_exec.is_nonempty_at(
+                                    bi,
+                                    ii,
+                                    canon_exec_state(&plan.exec_alias, use_exec),
+                                )))
                         {
                             return false;
                         }
@@ -1031,7 +1164,9 @@ pub(super) fn compute_dead_pc_old_dst(
                 if !eligible_dead_old_dst_inst(inst, r) {
                     continue;
                 }
-                if op_reads[bi][ii].contains(&reg) && !is_unbased_global_load(inst) {
+                if op_reads[bi][ii].contains(&reg)
+                    && !is_planned_pc_load_addr_reg(plan, (bi, ii), inst, r)
+                {
                     continue;
                 }
                 if dead_outside(exec_dom, dst_val, write_exec, old, (bi, ii, r)) {

@@ -54,9 +54,19 @@ impl StageEmit<'_> {
                         return Err(ShaderError::Unsupported { offset, what });
                     }
                     let is_hi = reg == Reg::S(crate::ir::EXEC + 1);
-                    let bool_id = self.int_dword_mask_bool_for_half(
-                        writer, defined, inst, &source, is_hi, what,
-                    )?;
+                    let bool_id = if let Some(src_val) = self.zero_pc_hi_move_src(inst) {
+                        if !defined.contains(&src_val) {
+                            return Err(ShaderError::Unsupported {
+                                offset,
+                                what: "move source is not defined",
+                            });
+                        }
+                        self.false_id
+                    } else {
+                        self.int_dword_mask_bool_for_half(
+                            writer, defined, inst, &source, is_hi, what,
+                        )?
+                    };
                     let dst = self.slot(value, offset)?;
                     writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, bool_id]);
                     defined.insert(value);
@@ -80,6 +90,18 @@ impl StageEmit<'_> {
                 }
                 let want = self.ty(value);
                 if want == Ty::Bool {
+                    if let Some(src_val) = self.zero_pc_hi_move_src(inst) {
+                        if !defined.contains(&src_val) {
+                            return Err(ShaderError::Unsupported {
+                                offset,
+                                what: "move source is not defined",
+                            });
+                        }
+                        let dst = self.slot(value, offset)?;
+                        writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, self.false_id]);
+                        defined.insert(value);
+                        return Ok(());
+                    }
                     let Operand::Scalar { code, .. } = source else {
                         return Err(ShaderError::Unsupported {
                             offset,
