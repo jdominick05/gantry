@@ -345,9 +345,10 @@ fn non_empty_shared_epilogue_and_s1_pdom_walk_enforce_closure() {
 
 #[test]
 fn loop_header_and_unstructured_safety_refusals_keep_exact_names() {
-    // 1. Nested header continuing directly to outer header is refused by
-    //    loops pass (`"loop continue from nested loop"`), verified alongside
-    //    `unladderable_hdr` (`"selection in a loop header"`).
+    // 1. Two-level inner header continuing to its immediate enclosing outer
+    //    header now plans cleanly (#164), while a 3-level nested header
+    //    continuing to the outermost header stays refused by the loops pass
+    //    (`"loop continue from nested loop"`).
     let site_h2 = graph(&[
         Exit::Jump(1),
         Exit::Branch {
@@ -365,7 +366,39 @@ fn loop_header_and_unstructured_safety_refusals_keep_exact_names() {
         Exit::Jump(1),
         Exit::End,
     ]);
-    assert_eq!(refusal(&site_h2), "loop continue from nested loop");
+    let site_h2_plan = plan(&site_h2).expect("2-level inner header continue plans");
+    assert_eq!(
+        site_h2_plan
+            .merge_block(site_h2_plan.loops[1].merge)
+            .dispatch_targets,
+        [Target::Continue(0), Target::Block(4)]
+    );
+    let site_h2_three_level = graph(&[
+        Exit::Jump(1),
+        Exit::Branch {
+            taken: 2,
+            not_taken: 7,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 6,
+        },
+        Exit::Branch {
+            taken: 1,
+            not_taken: 4,
+        },
+        Exit::Branch {
+            taken: 3,
+            not_taken: 5,
+        },
+        Exit::Jump(2),
+        Exit::Jump(1),
+        Exit::End,
+    ]);
+    assert_eq!(
+        refusal(&site_h2_three_level),
+        "loop continue from nested loop"
+    );
 
     // 2. Site H1: `allocate_selection_merge` directly refuses a loop header.
     let site_h1 = graph(&[
@@ -421,6 +454,7 @@ fn loop_header_and_unstructured_safety_refusals_keep_exact_names() {
         in_ladder: vec![None; n],
         loop_nodes: Vec::new(),
         back: HashMap::new(),
+        cross_back: HashMap::new(),
         enclosing: vec![vec![], vec![0], vec![0], vec![0], vec![0], vec![]],
         exit: HashMap::new(),
         exit_parent: HashMap::new(),

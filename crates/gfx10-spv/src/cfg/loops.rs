@@ -4,6 +4,7 @@ pub(super) struct DiscoveredLoops {
     pub(super) loops: Vec<Loop>,
     pub(super) enclosing: Vec<Vec<usize>>,
     pub(super) back: HashMap<(usize, usize), usize>,
+    pub(super) cross_back: HashMap<(usize, usize), usize>,
     pub(super) exit: HashMap<(usize, usize), usize>,
     pub(super) exit_parent: HashMap<(usize, usize), usize>,
     pub(super) merges: Vec<MergeBlock>,
@@ -83,23 +84,29 @@ pub(super) fn discover_loops(
     for list in &mut enclosing {
         list.sort_by_key(|&l| index[loops[l].header]);
     }
-    for (which, lp) in loops.iter().enumerate() {
-        if lp
-            .latches
-            .iter()
-            .any(|&latch| enclosing[latch].last() != Some(&which))
-        {
-            return Err(unsupported(
-                blocks[lp.header].offset,
-                "loop continue from nested loop",
-            ));
-        }
-    }
-
+    // Classify back edges: a direct latch sits immediately in `which`, while a
+    // 2-level cross latch sits in an immediate child loop of `which` and routes
+    // through that inner loop's synthetic merge to `Target::Continue(which)`.
+    // Deeper (>2-level) cross chains remain refused fail-closed.
     let mut back = HashMap::new();
-    for (l, lp) in loops.iter().enumerate() {
+    let mut cross_back = HashMap::new();
+    for (which, lp) in loops.iter().enumerate() {
         for &latch in &lp.latches {
-            back.insert((latch, lp.header), l);
+            if enclosing[latch].last() == Some(&which) {
+                back.insert((latch, lp.header), which);
+            } else {
+                let pos = enclosing[latch]
+                    .iter()
+                    .position(|&l| l == which)
+                    .expect("latch is in loop body");
+                if pos + 2 != enclosing[latch].len() {
+                    return Err(unsupported(
+                        blocks[lp.header].offset,
+                        "loop continue from nested loop",
+                    ));
+                }
+                cross_back.insert((latch, lp.header), which);
+            }
         }
     }
     // Attribute each exit target to the innermost loop its edge leaves:
@@ -169,15 +176,26 @@ pub(super) fn discover_loops(
         .iter()
         .map(|&which| {
             let lp = &loops[which];
+            let immediate_outer = enclosing[lp.header]
+                .iter()
+                .rev()
+                .find(|&&l| l != which)
+                .copied();
             let outer = enclosing[lp.header]
                 .iter()
                 .rev()
                 .find(|&&l| l != which && loops[l].body[lp.header] && !loops[l].body[lp.after]);
             // A multi-exit merge dispatches to its successors itself; it
             // never branches on to an enclosing merge, so it is never
-            // another merge's inner predecessor (#349 round 2).
+            // another merge's inner predecessor (#349 round 2). A single-exit
+            // merge whose sole successor is the immediate enclosing loop's
+            // header routes directly to that loop's continue target (#164).
             let next = if lp.successors.len() > 1 {
                 Target::Block(lp.after)
+            } else if let Some(outer_idx) = immediate_outer
+                && lp.after == loops[outer_idx].header
+            {
+                Target::Continue(outer_idx)
             } else {
                 match outer {
                     Some(&l) if loops[l].synthetic => Target::Merge(loops[l].merge),
@@ -245,7 +263,10 @@ pub(super) fn discover_loops(
     // is public and `Program` can be built by hand.
     for from in 0..n {
         for to in blocks[from].exit.successors() {
-            if index[to] <= index[from] && !back.contains_key(&(from, to)) {
+            if index[to] <= index[from]
+                && !back.contains_key(&(from, to))
+                && !cross_back.contains_key(&(from, to))
+            {
                 return Err(unsupported(blocks[from].offset, "irreducible control flow"));
             }
         }
@@ -254,6 +275,7 @@ pub(super) fn discover_loops(
         loops,
         enclosing,
         back,
+        cross_back,
         exit,
         exit_parent,
         merges,

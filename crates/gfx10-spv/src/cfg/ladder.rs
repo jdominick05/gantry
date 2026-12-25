@@ -31,6 +31,12 @@ pub(super) fn is_allowed_multi_exit_ladder_loop(
     if !lp.synthetic || lp.successors.len() <= 1 || lp.merge < n {
         return false;
     }
+    if plan
+        .immediate_outer_loop(which)
+        .is_some_and(|outer_idx| lp.successors.contains(&plan.loops[outer_idx].header))
+    {
+        return false;
+    }
     let mb = plan.merge_block(lp.merge);
     let in_scope_unreachable = mb.join.is_none()
         && mb.to_unreachable
@@ -317,6 +323,25 @@ pub(super) fn plan_ladders_and_selections(
             break;
         }
         assert!(tier_ok, "tier loop either succeeds or returns");
+    }
+
+    // Scope cross-latch continues outside ladders (#164): keep the fail-closed
+    // refusal whenever a cross latch sits inside a ladder or inside a
+    // `LadderStep::Loop`.
+    for (&(latch, outer_header), _) in &plan.cross_back {
+        let in_any_ladder = plan.in_ladder[latch].is_some()
+            || plan.ladder_at[latch].is_some()
+            || plan.ladders.iter().any(|ladder| {
+                ladder.steps.iter().any(|step| {
+                    matches!(*step, LadderStep::Loop(c) if plan.loop_step_owns_block(c, latch))
+                })
+            });
+        if in_any_ladder {
+            return Err(unsupported(
+                blocks[outer_header].offset,
+                "loop continue from nested loop",
+            ));
+        }
     }
 
     for ladder in &plan.ladders {

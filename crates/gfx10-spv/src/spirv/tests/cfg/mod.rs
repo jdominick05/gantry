@@ -6,6 +6,7 @@ mod cfg_interp;
 mod ladder_loops;
 mod masks_and_wqm;
 mod multi_exit;
+mod nested_continue;
 mod non_dominated;
 mod selection_ladders;
 mod selection_merges;
