@@ -19,8 +19,8 @@
 //! (`texload/waterfall.rs`).
 //! `--bvh-stub` runs opt-in `BvhMode::StubMiss` for `image_bvh*_intersect_ray`
 //! (`texload/bvh_stub.rs`).
-//! `--bvh` runs RFC 0017 BV2 software `box16`/`box32` BVH lowering
-//! (`texload/bvh.rs`).
+//! `--bvh` runs RFC 0017 BV2/BV3 software `box16`/`box32`/triangle BVH
+//! lowering and the 2-level stack-walk proof (`texload/bvh.rs`).
 //!
 //! `cargo run --release --bin texload -- [--waterfall | --bvh-stub | --bvh] [--device N] [--validation]`
 

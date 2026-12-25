@@ -10,17 +10,26 @@
 //! four destination VGPRs (EXEC-masked). [`BvhMode::Software`] fails closed
 //! with `"bvh node spec"` when its [`BvhSpec`] is incomplete or unsupported,
 //! and otherwise emits a single out-of-line `DontInline` SPIR-V helper per
-//! module for `box16` / `box32` 4-child intersection, growth, sorting, and
-//! `Size`-guarded `PhysicalStorageBuffer64` loads (triangle nodes `0..=3` are
-//! reserved for BV3).
+//! module for `box16` / `box32` 4-child intersection, growth, sorting,
+//! watertight triangle (`0..=3`) intersection in both return modes, and
+//! `Size`-guarded `PhysicalStorageBuffer64` loads.
 
 mod helper;
+mod tri;
 
 use super::*;
 
-/// Number of `NoContraction` float ops in the shared BVH helper (3 axes × 2
-/// bounds × (`OpFAdd` + `OpFMul`) = 12).
-pub(super) const BVH_NO_CONTRACTION_COUNT: usize = 12;
+/// Number of `NoContraction` float ops in the box half of the BVH helper
+/// (3 axes × 2 bounds × (`OpFAdd` + `OpFMul`) = 12).
+pub(super) const BVH_BOX_NO_CONTRACTION: usize = 12;
+
+/// Number of `NoContraction` float ops in the triangle half of the BVH helper
+/// (2 shear muls + 9 translate subs + 15 shear ops + 9 edge ops + 2 denom adds
+/// + 5 distance ops + 1 extent bound mul = 43).
+pub(super) const BVH_TRI_NO_CONTRACTION: usize = 43;
+
+/// Total number of `NoContraction` float ops in the shared BVH helper.
+pub(super) const BVH_NO_CONTRACTION_COUNT: usize = BVH_BOX_NO_CONTRACTION + BVH_TRI_NO_CONTRACTION;
 
 /// Validated, concrete copy of a complete [`BvhSpec`] ready for codegen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +40,7 @@ pub(super) struct ResolvedBvhSpec {
     pub(super) type_shift: u8,
     pub(super) box16_node_type: u32,
     pub(super) box32_node_type: u32,
+    pub(super) tri_node_type: u32,
     pub(super) index_shift: u8,
     pub(super) empty_child: u32,
     pub(super) box16_size: u32,
@@ -41,6 +51,10 @@ pub(super) struct ResolvedBvhSpec {
     pub(super) box32_granules: u32,
     pub(super) box32_child_offsets: [u32; 4],
     pub(super) box32_bounds_offsets: [u32; 4],
+    pub(super) tri_size: u32,
+    pub(super) tri_granules: u32,
+    pub(super) tri_vertex_offsets: [u32; 5],
+    pub(super) tri_id_offset: u32,
     pub(super) miss_pointer: u32,
     pub(super) grow_allowance_steps: u32,
     pub(super) invalid: [u32; 4],
@@ -48,7 +62,7 @@ pub(super) struct ResolvedBvhSpec {
 
 impl ResolvedBvhSpec {
     /// Validate and unpack `spec`, returning `None` when any RFC 0017 §5.1
-    /// cell is unset or outside the layout contracts supported by BV2.
+    /// cell is unset or outside the layout contracts supported by BV2/BV3.
     pub(super) fn from_spec(spec: BvhSpec) -> Option<Self> {
         let granule_bytes = spec.granule_bytes?;
         let pointer_base_relative = spec.pointer_base_relative?;
@@ -56,7 +70,7 @@ impl ResolvedBvhSpec {
         let type_shift = spec.type_shift?;
         let box16_node_type = spec.box16_node_type?;
         let box32_node_type = spec.box_node_type?;
-        let _tri_node_type = spec.tri_node_type?;
+        let tri_node_type = spec.tri_node_type?;
         let addr_shift = spec.addr_shift?;
         let index_shift = spec.index_shift?;
         let empty_child = spec.empty_child?;
@@ -67,28 +81,33 @@ impl ResolvedBvhSpec {
         let box32_child_offsets = spec.box_child_offsets?;
         let box32_bounds_offsets = spec.box_bounds_offsets?;
         let box_bounds_bits = spec.box_bounds_bits?;
-        let _tri_size = spec.tri_size?;
-        let _tri_vertex_offsets = spec.tri_vertex_offsets?;
-        let _tri_id_offset = spec.tri_id_offset?;
+        let tri_size = spec.tri_size?;
+        let tri_v = spec.tri_vertex_offsets?;
+        let tri_id_offset = spec.tri_id_offset?;
         let miss_pointer = spec.miss_pointer?;
         let tie_rule = spec.tie_rule?;
         let unsorted_order = spec.unsorted_order?;
         let grow_allowance_steps = spec.grow_allowance_steps?;
-        let _tri_formula = spec.tri_formula?;
+        let tri_formula = spec.tri_formula?;
         let invalid = spec.invalid?;
 
         if !granule_bytes.is_power_of_two() || granule_bytes < 4 {
             return None;
         }
         let granule_shift = granule_bytes.trailing_zeros() as u8;
+        let tri_end_type = tri_node_type.checked_add(3)?;
+        let tri_range = tri_node_type..=tri_end_type;
         if type_shift >= 32
             || index_shift >= 64
             || granule_shift < index_shift
             || granule_shift - index_shift != addr_shift
             || box16_node_type == box32_node_type
+            || tri_range.contains(&box16_node_type)
+            || tri_range.contains(&box32_node_type)
             || box_bounds_bits != 32
             || tie_rule != 0
             || unsorted_order != 0
+            || tri_formula != 0
         {
             return None;
         }
@@ -96,17 +115,27 @@ impl ResolvedBvhSpec {
             || box16_size % granule_bytes != 0
             || box32_size == 0
             || box32_size % granule_bytes != 0
+            || tri_size == 0
+            || tri_size % granule_bytes != 0
         {
             return None;
         }
-        let offsets_ok = |offs: [u32; 4], width: u32, size: u32| {
+        let offsets_ok = |offs: &[u32], width: u32, size: u32| {
             offs.iter()
                 .all(|&o| o % 4 == 0 && o.checked_add(width).is_some_and(|end| end <= size))
         };
-        if !offsets_ok(box16_child_offsets, 4, box16_size)
-            || !offsets_ok(box16_bounds_offsets, 12, box16_size)
-            || !offsets_ok(box32_child_offsets, 4, box32_size)
-            || !offsets_ok(box32_bounds_offsets, 24, box32_size)
+        let v3 = tri_v[2].checked_add(12)?;
+        let v4 = v3.checked_add(12)?;
+        let tri_vertex_offsets = [tri_v[0], tri_v[1], tri_v[2], v3, v4];
+        if !offsets_ok(&box16_child_offsets, 4, box16_size)
+            || !offsets_ok(&box16_bounds_offsets, 12, box16_size)
+            || !offsets_ok(&box32_child_offsets, 4, box32_size)
+            || !offsets_ok(&box32_bounds_offsets, 24, box32_size)
+            || !offsets_ok(&tri_vertex_offsets, 12, tri_size)
+            || tri_id_offset % 4 != 0
+            || !tri_id_offset
+                .checked_add(4)
+                .is_some_and(|end| end <= tri_size)
         {
             return None;
         }
@@ -117,6 +146,7 @@ impl ResolvedBvhSpec {
             type_shift,
             box16_node_type,
             box32_node_type,
+            tri_node_type,
             index_shift,
             empty_child,
             box16_size,
@@ -127,6 +157,10 @@ impl ResolvedBvhSpec {
             box32_granules: box32_size / granule_bytes,
             box32_child_offsets,
             box32_bounds_offsets,
+            tri_size,
+            tri_granules: tri_size / granule_bytes,
+            tri_vertex_offsets,
+            tri_id_offset,
             miss_pointer,
             grow_allowance_steps,
             invalid,
@@ -174,6 +208,7 @@ pub(super) fn collect_bvh_constants(
         4,
         8,
         23,
+        24,
         28,
         31,
         127,
@@ -195,6 +230,8 @@ pub(super) fn collect_bvh_constants(
         u32::from(spec.type_shift),
         spec.box16_node_type,
         spec.box32_node_type,
+        spec.tri_node_type,
+        spec.tri_id_offset,
         spec.empty_child,
         spec.miss_pointer,
         spec.grow_allowance_steps,
@@ -204,6 +241,7 @@ pub(super) fn collect_bvh_constants(
     u32_bits.extend(spec.box16_bounds_offsets);
     u32_bits.extend(spec.box32_child_offsets);
     u32_bits.extend(spec.box32_bounds_offsets);
+    u32_bits.extend(spec.tri_vertex_offsets);
 
     u64_bits.extend([
         0,
@@ -220,8 +258,11 @@ pub(super) fn collect_bvh_constants(
         u64::from(spec.granule_shift),
         u64::from(spec.box16_granules - 1),
         u64::from(spec.box32_granules - 1),
+        u64::from(spec.tri_granules - 1),
         u64::from(spec.box16_size),
         u64::from(spec.box32_size),
+        u64::from(spec.tri_size),
+        u64::from(spec.tri_id_offset),
         1u64 << 48,
     ]);
 }
