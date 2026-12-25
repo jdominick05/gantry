@@ -16,6 +16,38 @@ fn unreachable_merge_outer(plan: &Plan, merge: &MergeBlock) -> Option<usize> {
     }
 }
 
+/// Verify the explicit `header .. continue .. merge` positional invariant for
+/// every in-scope loop after reverse-postorder layout, failing closed if any
+/// shape cannot be safely ordered.
+fn verify_loop_order(
+    plan: &Plan,
+    blocks: &[Block],
+    nodes: &[Node],
+    in_scope: impl Fn(usize) -> bool,
+) -> Result<(), ShaderError> {
+    let n = blocks.len();
+    let loops = plan.loops.len();
+    let mut pos = vec![usize::MAX; plan.node_count()];
+    for (i, &node) in nodes.iter().enumerate() {
+        pos[node.id(n, loops)] = i;
+    }
+    for (c, lp) in plan.loops.iter().enumerate() {
+        if !in_scope(c) {
+            continue;
+        }
+        let h = pos[lp.header];
+        let cont = pos[lp.continue_node];
+        let m = pos[lp.merge];
+        if h == usize::MAX || cont == usize::MAX || m == usize::MAX || !(h < cont && cont < m) {
+            return Err(unsupported(
+                blocks[lp.header].offset,
+                "unstructured control flow",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn build_loop_nodes(plan: &mut Plan, blocks: &[Block]) -> Result<(), ShaderError> {
     let mut need_loop_nodes = vec![false; plan.loops.len()];
     for ladder in &plan.ladders {
@@ -179,7 +211,16 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
         successors[block] = list;
     }
     for (c, lp) in plan.loops.iter().enumerate() {
-        successors[n + c] = vec![lp.header];
+        // Ordering-only edge `Continue(c) -> lp.merge` ensures DFS visits the
+        // loop's merge before finishing its continue block, so reverse
+        // postorder preserves `header .. continue .. merge` even when a direct
+        // latch precedes an inner loop or non-direct dispatch.
+        let mut list = Vec::new();
+        if !skipped[n + c] && !skipped[lp.merge] {
+            list.push(lp.merge);
+        }
+        list.push(lp.header);
+        successors[n + c] = list;
     }
     if plan.entry_preheader {
         successors[entry_node] = vec![0];
@@ -275,7 +316,7 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
         return Err(unsupported(blocks[0].offset, "unstructured control flow"));
     }
     post.reverse();
-    Ok(post
+    let nodes: Vec<Node> = post
         .into_iter()
         .map(|node| {
             if plan.entry_preheader && node == entry_node {
@@ -288,7 +329,9 @@ pub(super) fn order_nodes(plan: &Plan, blocks: &[Block]) -> Result<Vec<Node>, Sh
                 Node::Merge(node)
             }
         })
-        .collect())
+        .collect();
+    verify_loop_order(plan, blocks, &nodes, |c| !skipped[plan.loops[c].header])?;
+    Ok(nodes)
 }
 
 /// Ordered emission nodes for loop `which` (`header .. continue .. merge`),
@@ -495,11 +538,15 @@ pub(crate) fn order_loop_nodes(
         }
         if node >= n {
             let l_idx = node - n;
-            return if l_idx == which {
-                Vec::new()
-            } else {
-                vec![plan.loops[l_idx].header]
-            };
+            let mut list = Vec::new();
+            let merge_node = plan.loops[l_idx].merge;
+            if in_loop_order(merge_node) && !skipped[merge_node] {
+                list.push(merge_node);
+            }
+            if l_idx != which {
+                list.push(plan.loops[l_idx].header);
+            }
+            return list;
         }
         let mut list: Vec<usize> = if let Some(l_idx) = plan.ladder_at[node] {
             let mut list: Vec<usize> = plan.ladders[l_idx]
@@ -632,5 +679,8 @@ pub(crate) fn order_loop_nodes(
     } else {
         Node::Block(stop_node)
     });
+    verify_loop_order(plan, blocks, &nodes, |d| {
+        (d == which || owned[plan.loops[d].header]) && !skipped[n + d]
+    })?;
     Ok(nodes)
 }

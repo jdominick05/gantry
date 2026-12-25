@@ -56,6 +56,7 @@ impl StageEmit<'_> {
         let cont_phis = self.continue_phis.borrow();
         let cont_ladder_preds = self.continue_ladder_preds.borrow();
         let merge_phis = self.merge_phis.borrow();
+        let cont_trampolines = self.continue_trampolines.borrow();
         for phi in &header.phis {
             let Some(&result_id) = cont_phis.get(&(which, phi.value)) else {
                 continue;
@@ -75,7 +76,11 @@ impl StageEmit<'_> {
                         .get(&(merge_node, phi.value))
                         .copied()
                         .ok_or(ShaderError::Malformed("loop merge phi"))?;
-                    edges.push((val_id, self.labels[merge_node]));
+                    let pred_label = cont_trampolines
+                        .get(&(merge_node, which))
+                        .copied()
+                        .unwrap_or(self.labels[merge_node]);
+                    edges.push((val_id, pred_label));
                     continue;
                 }
                 if let Some(&(acc_id, h_last_label)) =
@@ -563,7 +568,7 @@ impl StageEmit<'_> {
         }
         // The dispatch: one selection in this block on the selector.
         let merge_label = self.labels[merge.dispatch_merge.expect("a dispatch merge").node(n)];
-        let targets: Vec<u32> = merge
+        let mut targets: Vec<u32> = merge
             .dispatch_targets
             .iter()
             .map(|target| self.labels[target.node(n)])
@@ -575,6 +580,27 @@ impl StageEmit<'_> {
             writer.op(OP_SELECTION_MERGE, &[merge_label, 0]);
             writer.op(OP_BRANCH_CONDITIONAL, &[cond, targets[0], targets[1]]);
         } else {
+            // Every non-merge target of `OpSwitch` (literal or default) defines
+            // a case construct that cannot be entered from outside the switch
+            // (SPIR-V §2.11.1, VUID-StandaloneSpirv-None-04642). Route each
+            // distinct `Target::Continue(outer)` through a fresh trampoline
+            // block inside the switch construct that branches to the continue
+            // target.
+            let mut trampolines: Vec<(u32, u32)> = Vec::new();
+            let mut by_outer: HashMap<usize, u32> = HashMap::new();
+            for (slot, target) in targets.iter_mut().zip(&merge.dispatch_targets) {
+                if let crate::cfg::Target::Continue(outer) = *target {
+                    let trampoline = *by_outer.entry(outer).or_insert_with(|| {
+                        let label = writer.id();
+                        trampolines.push((label, *slot));
+                        self.continue_trampolines
+                            .borrow_mut()
+                            .insert((id, outer), label);
+                        label
+                    });
+                    *slot = trampoline;
+                }
+            }
             writer.op(OP_SELECTION_MERGE, &[merge_label, 0]);
             let mut words = vec![selector, targets[targets.len() - 1]];
             for (index, &target) in targets.iter().enumerate().take(targets.len() - 1) {
@@ -582,6 +608,10 @@ impl StageEmit<'_> {
                 words.push(target);
             }
             writer.op(OP_SWITCH, &words);
+            for (trampoline_label, continue_label) in trampolines {
+                writer.op(OP_LABEL, &[trampoline_label]);
+                writer.op(OP_BRANCH, &[continue_label]);
+            }
         }
         Ok(())
     }
