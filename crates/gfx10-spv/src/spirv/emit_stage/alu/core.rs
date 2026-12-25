@@ -398,7 +398,11 @@ impl StageEmit<'_> {
                 | "s_ff1_i32_b32"
                 | "s_bcnt1_i32_b32"
                 | "s_flbit_i32_b32"
-        );
+        ) || (valu_plain_no_mods(inst)
+            && matches!(
+                name,
+                "v_or3_b32" | "v_and_or_b32" | "v_and_b32" | "v_or_b32" | "v_xor_b32"
+            ));
         for (i, (source, want)) in sources.iter().zip(spec.args).enumerate() {
             let arg = if mask_dword_reader {
                 self.operand_int_or_mask_dword(writer, defined, inst, source)?
