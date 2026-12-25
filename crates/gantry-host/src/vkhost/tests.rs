@@ -632,7 +632,9 @@ fn vkhost_is_an_object_safe_send_sync_host() {
 
 // ── command lists, fences and submission (#155) ─────────────────────────────
 
-use super::commands::{buffer_state, Begin, Fences, ListState, Plan, Registry, NOT_RECORDING};
+use super::commands::{
+    buffer_state, Begin, Fences, ListState, Plan, Registry, SignalPath, NOT_RECORDING,
+};
 use crate::barriers::ResourceState as VkState;
 use gantry_host_api::command::BufferRange;
 use gantry_host_api::handle::CommandListTag;
@@ -774,9 +776,9 @@ fn fences_signal_fence_checks_scheduled_and_max_step() {
                     Ok(5)
                 },
                 100,
-                |_, _| {
+                |_, _, _| {
                     signalled = true;
-                    Ok(())
+                    Ok(None)
                 },
             ),
             Ok(())
@@ -797,9 +799,9 @@ fn fences_signal_fence_checks_scheduled_and_max_step() {
                 Ok(5)
             },
             100,
-            |_, _| {
+            |_, _, _| {
                 signalled = true;
-                Ok(())
+                Ok(None)
             },
         ),
         Err(TOO_FAR)
@@ -807,14 +809,21 @@ fn fences_signal_fence_checks_scheduled_and_max_step() {
     assert!(!signalled);
     assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 5);
 
-    // A failing signal callback leaves `scheduled` unchanged.
+    // A failing signal callback leaves `scheduled` and `last_use` unchanged.
     assert_eq!(
-        fences.signal_fence(fence, 10, |_| Ok(5), 100, |_, _| Err(GpuError::DeviceLost),),
+        fences.signal_fence(
+            fence,
+            10,
+            |_| Ok(5),
+            100,
+            |_, _, _| Err(GpuError::DeviceLost),
+        ),
         Err(GpuError::DeviceLost)
     );
     assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 5);
+    assert_eq!(fences.fence_entry(fence).unwrap().last_use, 0);
 
-    // A valid advance invokes `signal` with the exact semaphore and value and updates `scheduled`.
+    // When `counter >= scheduled` (no pending queue signal), takes `SignalPath::Host`.
     let mut seen = None;
     assert_eq!(
         fences.signal_fence(
@@ -822,20 +831,41 @@ fn fences_signal_fence_checks_scheduled_and_max_step() {
             105,
             |_| Ok(5),
             100,
-            |&sem, val| {
-                seen = Some((sem, val));
-                Ok(())
+            |&sem, val, path| {
+                seen = Some((sem, val, path));
+                Ok(None)
             },
         ),
         Ok(())
     );
-    assert_eq!(seen, Some((42, 105)));
+    assert_eq!(seen, Some((42, 105, SignalPath::Host)));
     assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 105);
+    assert_eq!(fences.fence_entry(fence).unwrap().last_use, 0);
+
+    // When `counter < scheduled` (pending queue signal in flight), takes
+    // `SignalPath::Queue` and records the returned host-timeline use.
+    let mut queue_seen = None;
+    assert_eq!(
+        fences.signal_fence(
+            fence,
+            110,
+            |_| Ok(50),
+            100,
+            |&sem, val, path| {
+                queue_seen = Some((sem, val, path));
+                Ok(Some(77))
+            },
+        ),
+        Ok(())
+    );
+    assert_eq!(queue_seen, Some((42, 110, SignalPath::Queue)));
+    assert_eq!(fences.fence_entry(fence).unwrap().scheduled, 110);
+    assert_eq!(fences.fence_entry(fence).unwrap().last_use, 77);
 
     // Destroyed fence returns `InvalidHandle`.
     fences.destroy_fence(fence);
     assert_eq!(
-        fences.signal_fence(fence, 106, |_| Ok(105), 100, |_, _| Ok(())),
+        fences.signal_fence(fence, 111, |_| Ok(110), 100, |_, _, _| Ok(None)),
         Err(GpuError::InvalidHandle)
     );
 }

@@ -800,3 +800,50 @@ fn signal_fence_releases_wait_fence_and_later_submission_cleanly() {
 
     assert_eq!(validation_errors() - before, 0);
 }
+
+#[test]
+fn signal_fence_with_pending_gpu_signal_is_validation_clean() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    let gate = host.create_fence(0).unwrap();
+    let fence = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    host.fences_write().schedule_for_test(gate, 1);
+
+    // Enqueue a pending GPU signal `fence = 1` gated behind `gate = 1`.
+    host.submit(
+        &SubmitDesc::new(&[])
+            .waiting_on(gate, 1)
+            .signalling(fence, 1),
+    )
+    .unwrap();
+    assert_eq!(host.fence_value(fence), Ok(0));
+
+    // While `fence = 1` is still pending on the queue, CPU calls
+    // `signal_fence(fence, 2)` and `signal_fence(fence, 3)`. Must route
+    // through a signal-only queue submission (avoiding
+    // `VUID-VkSemaphoreSignalInfo-value-03259`) without blocking the CPU.
+    host.signal_fence(fence, 2).unwrap();
+    host.signal_fence(fence, 3).unwrap();
+    // Non-advancing signal while still pending stays a no-op.
+    host.signal_fence(fence, 2).unwrap();
+
+    // Unblock `gate = 1`; the queue executes `fence = 1 -> 2 -> 3` in FIFO order.
+    let signal_info = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+    drop(gate_sem);
+
+    host.wait_fence(fence, 3, Some(10_000_000_000)).unwrap();
+    assert_eq!(host.fence_value(fence), Ok(3));
+
+    host.wait_idle().unwrap();
+    host.destroy_fence(fence);
+    host.destroy_fence(gate);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}

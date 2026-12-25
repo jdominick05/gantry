@@ -796,6 +796,14 @@ pub(crate) struct Fences<S> {
     fences: Registry<FenceTag, Fence<S>>,
 }
 
+/// Whether [`Fences::signal_fence`] can signal directly from the host or must
+/// enqueue a signal-only queue submission to order behind a pending GPU signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignalPath {
+    Host,
+    Queue,
+}
+
 impl<S: Clone> Fences<S> {
     pub(crate) fn new() -> Self {
         Self {
@@ -892,33 +900,44 @@ impl<S: Clone> Fences<S> {
         Ok((wait, signal))
     }
 
-    /// Host-side signal of `fence` to `value`.
+    /// How [`Fences::signal_fence`] signals the underlying semaphore.
     ///
-    /// Returns `Ok(())` without signalling when `value <= scheduled` (a
-    /// non-advancing host signal is invalid Vulkan usage), enforces the same
-    /// `max_step` distance from the live counter as [`Fences::plan_fences`],
-    /// and updates `scheduled` only after `signal` succeeds.
+    /// - [`SignalPath::Host`]: no queue signal is pending (`counter >= scheduled`),
+    ///   so calling `vkSignalSemaphore` directly from the host is valid.
+    /// - [`SignalPath::Queue`]: a queue signal is still in flight
+    ///   (`counter < scheduled`), so the caller must enqueue a signal-only
+    ///   submission to preserve FIFO ordering and avoid
+    ///   `VUID-VkSemaphoreSignalInfo-value-03259`.
     pub(crate) fn signal_fence(
         &mut self,
         fence: FenceId,
         value: u64,
         counter: impl FnOnce(&S) -> GpuResult<u64>,
         max_step: u64,
-        signal: impl FnOnce(&S, u64) -> GpuResult<()>,
+        signal: impl FnOnce(&S, u64, SignalPath) -> GpuResult<Option<u64>>,
     ) -> GpuResult<()> {
         let entry = self.fences.get_mut(fence)?;
         if value <= entry.scheduled {
             return Ok(());
         }
+        let current = counter(&entry.semaphore)?;
         // The counter never passes `scheduled`, so this is the real distance;
         // one above the device's limit is invalid usage.
-        if value.saturating_sub(counter(&entry.semaphore)?) > max_step {
+        if value.saturating_sub(current) > max_step {
             return Err(GpuError::InvalidArgument(
                 "fence signal is too far ahead of the fence",
             ));
         }
-        signal(&entry.semaphore, value)?;
+        let path = if current < entry.scheduled {
+            SignalPath::Queue
+        } else {
+            SignalPath::Host
+        };
+        let timeline_use = signal(&entry.semaphore, value, path)?;
         entry.scheduled = value;
+        if let Some(use_value) = timeline_use {
+            entry.last_use = use_value;
+        }
         Ok(())
     }
 
