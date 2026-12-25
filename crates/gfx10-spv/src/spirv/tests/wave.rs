@@ -160,13 +160,14 @@ fn a_vccz_operand_is_refused() {
 
 #[test]
 fn a_compare_into_an_ordinary_sgpr_is_refused() {
-    // v_cmp_eq_u32 s[2:3], 0, 0 ; v_mov_b32 v0, s2
+    // v_cmp_eq_u32 s[2:3], 0, 0 ; v_mov_b32 v0, 0 ; v_add_nc_u32 v0, s2, v0
     // A VOP3 compare's aligned SGPR pair destination is a wave mask, so reading
-    // its low dword as an ordinary integer via v_mov_b32 is refused.
+    // its low dword as an ordinary integer via v_add_nc_u32 is refused.
     let words = [
         0xD4C2_0002u32, // v_cmp_eq_u32 s[2:3], 0, 0
         0x0001_0080,    // src0 = 0, src1 = 0
-        0x7E00_0202,    // v_mov_b32 v0, s2
+        0x7E00_0280,    // v_mov_b32 v0, 0
+        0x4A00_0002,    // v_add_nc_u32 v0, s2, v0
         0xBF81_0000,
     ];
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -447,9 +448,9 @@ fn a_vcc_compare_under_exec_zeroes_inactive_lanes() {
 
 #[test]
 fn a_saved_mask_dword_is_refused() {
-    // s_mov_b64 s[12:13], exec ; v_mov_b32 v0, s12 ; s_endpgm
+    // s_mov_b64 s[12:13], exec ; v_mov_b32 v0, 0 ; v_add_nc_u32 v0, s12, v0 ; s_endpgm
     // s12 holds a wave-wide bitmask on the hardware, not one boolean.
-    let program = build(&[0xBE8C_047E, 0x7E00_020C, 0xBF81_0000], false);
+    let program = build(&[0xBE8C_047E, 0x7E00_0280, 0x4A00_000C, 0xBF81_0000], false);
     assert_eq!(compute_refusal(&program, 0), "raw mask read");
 }
 
@@ -907,13 +908,16 @@ fn high_mask_halves_and_cross_half_moves_are_refused() {
     let program = build(&[0xBEFF_0380, 0xBF81_0000], false);
     assert_eq!(compute_refusal(&program, 0), "write to exec");
 
-    // v_mov_b32 v1, exec_hi: a raw mask dword, not a value.
-    let program = build(&[0x7E02_027F, 0xBF81_0000], false);
+    // v_mov_b32 v1, 0 ; v_add_nc_u32 v1, exec_hi, v1: a raw mask dword, not a value.
+    let program = build(&[0x7E02_0280, 0x4A02_027F, 0xBF81_0000], false);
     assert_eq!(compute_refusal(&program, 0), "raw mask read");
 
-    // v0 = 0 ; vcc = (0 == v0) ; v_mov_b32 v1, vcc_hi: lane 32-63's bits
-    // (wave64 defines the high half), not this invocation's.
-    let program = build(&[0x7E00_0280, 0x7D84_0080, 0x7E02_026B, 0xBF81_0000], true);
+    // v0 = 0 ; vcc = (0 == v0) ; v_mov_b32 v1, 0 ; v_add_nc_u32 v1, vcc_hi, v1:
+    // lane 32-63's bits (wave64 defines the high half), not this invocation's.
+    let program = build(
+        &[0x7E00_0280, 0x7D84_0080, 0x7E02_0280, 0x4A02_026B, 0xBF81_0000],
+        true,
+    );
     assert_eq!(compute_refusal(&program, 0), "raw mask read");
 
     // Wave32 s_mov_b32 vcc_hi, s0 lowers as ordinary Ty::U32 (#486), while

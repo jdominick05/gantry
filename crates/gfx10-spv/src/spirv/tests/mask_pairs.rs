@@ -1005,9 +1005,10 @@ fn cselect_b64_mask_with_inline_zero_or_minus_one_matches_per_lane_bits() {
     );
     assert_eq!(
         g_refusal(&[
+            vop1(1, 1, 128), // v_mov_b32 v1, 0
             CMP_LG_S2,
             sop2(0x0B, 4, 126, 128),
-            vop1(1, 1, 4), // v_mov_b32 v1, s4 (integer consumer)
+            0x4A02_0204, // v_add_nc_u32 v1, s4, v1 (integer consumer)
             S_ENDPGM,
         ]),
         "raw mask read"
