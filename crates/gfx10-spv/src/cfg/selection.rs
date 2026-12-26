@@ -319,10 +319,24 @@ pub(super) fn allocate_selection_merge(
     if plan.loops.iter().any(|lp| lp.header == header) {
         return Err(unsupported(offset, "selection in a loop header"));
     }
-    let (Target::Block(first), Target::Block(second)) =
-        (plan.target(header, taken), plan.target(header, not_taken))
-    else {
-        return Err(unsupported(offset, nest));
+    let target_first = plan.target(header, taken);
+    let target_second = plan.target(header, not_taken);
+    let (first, second) = match (target_first, target_second) {
+        (Target::Block(first), Target::Block(second)) => (first, second),
+        (Target::Continue(lp), Target::Block(other))
+        | (Target::Block(other), Target::Continue(lp))
+            if plan.enclosing[header].last() == Some(&lp)
+                && common_postdominator(pdom, plan.loops[lp].header, other)
+                    == plan.loops[lp].header =>
+        {
+            let h = plan.loops[lp].header;
+            if matches!(target_first, Target::Continue(_)) {
+                (h, other)
+            } else {
+                (other, h)
+            }
+        }
+        _ => return Err(unsupported(offset, nest)),
     };
     if first == second {
         return Err(unsupported(offset, nest));
@@ -331,17 +345,20 @@ pub(super) fn allocate_selection_merge(
     let merge = common_postdominator(pdom, first, second);
     // In-loop all-exit selection (#81): when `header` sits inside an
     // enclosing loop `outer` and its global post-dominator lies outside
-    // `outer.body` (or at `outer.header`, or at the virtual exit `n`),
-    // every arm path leaves `outer` via `Continue(outer)`, `Merge(outer)`,
-    // or `Exit::End`. Give it an unreachable synthetic selection merge
-    // with zero predecessors that emits `OpUnreachable`.
+    // `outer.body` (or at the virtual exit `n`), every arm path leaves
+    // `outer` via `Continue(outer)`, `Merge(outer)`, or `Exit::End`. Give
+    // it an unreachable synthetic selection merge with zero predecessors
+    // that emits `OpUnreachable`. When `merge == outer.header`, every arm
+    // path returns to `outer.header` via backedges instead, so route it
+    // through the synthetic selection merge path below with
+    // `next = Target::Continue(outer_idx)` (#202).
     let outer_idx = plan.enclosing[header].last().copied();
     if let Some(outer_idx) = outer_idx {
         let outer = &plan.loops[outer_idx];
-        if merge == n
-            || !outer.body[merge]
-            || merge == outer.header
-            || !selection_is_contained(blocks, outer, header, merge, [first, second])
+        if merge != outer.header
+            && (merge == n
+                || !outer.body[merge]
+                || !selection_is_contained(blocks, outer, header, merge, [first, second]))
         {
             let mut region = vec![false; n];
             let mut stack = vec![first, second];
@@ -500,11 +517,36 @@ pub(super) fn allocate_selection_merge(
     } else if merge == header || dominates(header, merge) {
         return Err(unsupported(offset, nest));
     }
-    if !to_return && plan.exits_of(header).contains(&merge) {
+    // Classify a loop-header merge (#202):
+    // - Case A (`header` outside `target_loop`): arm edges enter the loop
+    //   header (`Target::Block(merge)`), so the synthetic merge branches
+    //   unconditionally to `Target::Block(merge)`.
+    // - Case B (`header` directly inside `target_loop`): arm edges are
+    //   backedges (`Target::Continue(tl)`), so the synthetic merge branches
+    //   to `Target::Continue(tl)` (matching #164 in `loops.rs`) so backedges
+    //   never bypass the loop's continue block.
+    // A selection nested inside a deeper inner loop whose merge is an outer
+    // loop's header stays refused here (handled by #81 when applicable).
+    let target_loop = if to_return {
+        None
+    } else {
+        plan.loops.iter().position(|lp| lp.header == merge)
+    };
+    let target_loop_continue = match target_loop {
+        Some(tl) if plan.loops[tl].body[header] => {
+            if plan.enclosing[header].last() != Some(&tl) {
+                return Err(unsupported(offset, nest));
+            }
+            Some(tl)
+        }
+        _ => None,
+    };
+    let target_next = match target_loop_continue {
+        Some(tl) => Target::Continue(tl),
+        None => Target::Block(merge),
+    };
+    if !to_return && target_loop_continue.is_none() && plan.exits_of(header).contains(&merge) {
         return Err(unsupported(offset, "selection merge is a loop exit"));
-    }
-    if !to_return && plan.loops.iter().any(|lp| lp.header == merge) {
-        return Err(unsupported(offset, "selection merge is a loop header"));
     }
     if !to_return && plan.loops.iter().any(|lp| lp.merge == merge) {
         return Err(unsupported(offset, "selection merge is a loop merge"));
@@ -589,7 +631,7 @@ pub(super) fn allocate_selection_merge(
             }
             continue;
         }
-        if lp.body[merge] && !lp.body[header] {
+        if lp.body[merge] && lp.header != merge && !lp.body[header] {
             return Err(unsupported(offset, nest));
         }
         let entered = (0..n).any(|block| region[block] && lp.body[block]);
@@ -701,7 +743,7 @@ pub(super) fn allocate_selection_merge(
                 return Err(unsupported(offset, nest));
             };
             match next {
-                Target::Block(block) if block == merge => {
+                target if target == target_next => {
                     outermost = Some(node);
                     break;
                 }
@@ -795,7 +837,7 @@ pub(super) fn allocate_selection_merge(
                 return None;
             }
             match existing.next {
-                Target::Block(block) if block == merge => return Some(node),
+                target if target == target_next => return Some(node),
                 Target::Merge(next_node) => node = next_node,
                 _ => return None,
             }
@@ -828,7 +870,7 @@ pub(super) fn allocate_selection_merge(
                 return false;
             }
             match existing.next {
-                Target::Block(block) if block == merge => return true,
+                target if target == target_next => return true,
                 Target::Merge(next_node) => node = next_node,
                 _ => return false,
             }
@@ -950,7 +992,7 @@ pub(super) fn allocate_selection_merge(
                 continue;
             }
             match plan.target(from, merge) {
-                Target::Block(block) if block == merge => {
+                target if target == target_next => {
                     match (
                         plan.retarget.get(&(from, merge)),
                         plan.exit_parent.get(&(from, merge)),
@@ -1014,7 +1056,7 @@ pub(super) fn allocate_selection_merge(
                             return Err(unsupported(offset, "selection merge is shared"));
                         }
                         match plan.merge_block(outermost).next {
-                            Target::Block(block) if block == merge => {
+                            target if target == target_next => {
                                 b1_fresh_edges.push(from);
                                 if !b1_fresh_merges.contains(&outermost) {
                                     b1_fresh_merges.push(outermost);
@@ -1182,7 +1224,7 @@ pub(super) fn allocate_selection_merge(
         } else {
             match chain_before {
                 Some(imm) => Target::Merge(imm),
-                None => Target::Block(merge),
+                None => target_next,
             }
         },
         from_blocks: from_blocks.clone(),

@@ -83,6 +83,18 @@ impl StageEmit<'_> {
                     edges.push((val_id, pred_label));
                     continue;
                 }
+                if let Some(merge_node) = self.plan.exit_merge(latch, lp.header) {
+                    let val_id = merge_phis
+                        .get(&(merge_node, phi.value))
+                        .copied()
+                        .ok_or(ShaderError::Malformed("loop merge phi"))?;
+                    let pred_label = cont_trampolines
+                        .get(&(merge_node, which))
+                        .copied()
+                        .unwrap_or(self.labels[merge_node]);
+                    edges.push((val_id, pred_label));
+                    continue;
+                }
                 if let Some(&(acc_id, h_last_label)) =
                     cont_ladder_preds.get(&(which, latch, phi.value))
                 {
