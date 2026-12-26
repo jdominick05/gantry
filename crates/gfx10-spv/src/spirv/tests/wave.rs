@@ -234,7 +234,10 @@ fn a_vector_compare_writes_exec() {
     // v_cmpx_eq_u32 0, v0 ; v_mov_b32 v1, 7 ; s_endpgm
     let compare = 0x7DA4_0080;
     for wave64 in [false, true] {
-        let program = build(&[compare, 0x7E02_0287, 0xBF81_0000], wave64);
+        let program = build(
+            &[compare, 0x7E02_0287, 0xDC70_8000, 0x0000_0100, 0xBF81_0000],
+            wave64,
+        );
         let instruction = &program.blocks[0].insts[0];
         assert_eq!(instruction.name(), "v_cmpx_eq_u32");
         assert!(instruction.write(Reg::S(crate::ir::EXEC)).is_some());
@@ -242,7 +245,7 @@ fn a_vector_compare_writes_exec() {
             instruction.write(Reg::S(crate::ir::EXEC + 1)).is_some(),
             wave64
         );
-        let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+        let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
         let ops = opcodes(&module.words);
         assert!(ops.contains(&OP_I_EQUAL), "the compare");
         assert!(ops.contains(&OP_SELECT), "the masked v1 write");
@@ -333,11 +336,15 @@ fn a_mask_pair_move_round_trips() {
     let program = build(&[0x7D84_0080, 0xBE8C_047E, 0xBEFE_040C, 0xBF81_0000], false);
     assert_eq!(program.blocks[0].insts[1].name(), "s_mov_b64");
     let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    validate_vulkan_spirv("mask_pair_move_round_trips", &module.words);
     let copies = opcodes(&module.words)
         .iter()
         .filter(|&&op| op == OP_COPY_OBJECT)
         .count();
-    assert!(copies >= 4, "save and restore both dwords: {copies}");
+    assert_eq!(
+        copies, 2,
+        "save and restore alias directly (only the 2 entry EXEC copies remain): {copies}"
+    );
 }
 
 #[test]
@@ -356,9 +363,20 @@ fn a_shift_under_exec_selects_its_result() {
     // The shift's own result is a temporary; the masked write selects it
     // into v6. (The shift, sin/cos and saturating-convert arms write their
     // own result, so they must write the temporary, not the slot.)
-    let program = build(&[0x7DA4_0080, 0x340C_0EA1, 0xBF81_0000], false);
+    let program = build(
+        &[
+            0x7DA4_0080,
+            0x340C_0EA1,
+            0xDC70_8000,
+            0x0000_0600,
+            0xBF81_0000,
+        ],
+        false,
+    );
     assert_eq!(program.blocks[0].insts[1].name(), "v_lshlrev_b32");
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
+    let insts = instructions(&module.words);
+    let u32_type = type_32(&insts, 21);
     let mut shift_result = None;
     let mut selected = Vec::new();
     let mut index = 5;
@@ -366,7 +384,7 @@ fn a_shift_under_exec_selects_its_result() {
         let word = module.words[index];
         let count = (word >> 16) as usize;
         let op = word & 0xffff;
-        if op == 196 {
+        if op == 196 && module.words[index + 1] == u32_type {
             shift_result = Some(module.words[index + 2]);
         }
         if op == OP_SELECT {
@@ -504,7 +522,9 @@ fn an_exec_restore_observed_after_the_guard_emits() {
             0xDC70_8000, // 44: global_store_dword v0, v1, s[0:1]
             0x0000_0100,
             0x7E04_0281, // 52: v_mov_b32 v2, 1 (uses the merged EXEC)
-            0xBF81_0000, // 56: s_endpgm
+            0xDC70_8000, // 56: global_store_dword v0, v2, s[0:1]
+            0x0000_0200,
+            0xBF81_0000, // 64: s_endpgm
         ],
         false,
     );
@@ -513,7 +533,7 @@ fn an_exec_restore_observed_after_the_guard_emits() {
     assert_wave_branch(&module);
     let insts = instructions(&module.words);
     let calls = function_calls(&insts);
-    assert_eq!(calls.len(), 1, "one guarded store call");
+    assert_eq!(calls.len(), 2, "two guarded store calls");
     let guard = calls[0][5];
     assert!(
         defined_by(&insts, OP_PHI, guard).is_some(),
@@ -726,15 +746,18 @@ fn a_restored_mask_consumed_by_a_vgpr_in_the_terminal_arm_emits() {
             0x7E02_0280, // v_mov_b32 v1, 0
             0x7D88_0088, // v_cmp_gt_u32 vcc, 8, v0
             0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
-            0xBF88_0002, // s_cbranch_execz -> 24
-            0x7E02_0289, // 16: v_mov_b32 v1, 9
-            0xBF82_0005, // 20: s_branch -> 44
-            0xBEFE_040C, // 24: s_mov_b64 exec, s[12:13]
-            0x7E02_0285, // 28: v_mov_b32 v1, 5
-            0xBF81_0000, // 32: s_endpgm
-            0xBF81_0000, // 36: s_endpgm
-            0xBF80_0000, // 40: s_nop
-            0xBF81_0000, // 44: s_endpgm
+            0xBF88_0004, // s_cbranch_execz -> 32
+            0x7E02_0289, // 16: v_mov_b32 v1, 9 (under narrowed EXEC)
+            0xDC70_8000, // 20: global_store_dword v0, v1, s[0:1]
+            0x0000_0100,
+            0xBF82_0005, // 28: s_branch -> 52
+            0xBEFE_040C, // 32: s_mov_b64 exec, s[12:13]
+            0x7E02_0285, // 36: v_mov_b32 v1, 5
+            0xDC70_8000, // 40: global_store_dword v0, v1, s[0:1]
+            0x0000_0100,
+            0xBF81_0000, // 48: s_endpgm
+            0xBF80_0000, // 52: s_nop
+            0xBF81_0000, // 56: s_endpgm
         ],
         false,
     );
@@ -1164,8 +1187,18 @@ fn mbcnt_pops_the_lane_mask_and_uses_the_lane_index() {
 fn readfirstlane_broadcasts_lane_zero_without_a_mask() {
     // v_mov_b32 v0, 7 ; v_readfirstlane_b32 s4, v0 ; s_endpgm
     // No EXEC is modelled, so every lane is active and the first lane is 0.
-    let program = build(&[0x7E00_0287, 0x7E08_0500, 0xBF81_0000], false);
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let program = build(
+        &[
+            0x7E00_0287,
+            0x7E08_0500,
+            0x7E04_0204,
+            0xDC70_8000,
+            0x0000_0200,
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     dump_module("readfirstlane_full", &module.words);
     assert_eq!(module.required_subgroup_size, Some(32));
     let insts = instructions(&module.words);
@@ -1186,10 +1219,10 @@ fn readfirstlane_broadcasts_lane_zero_without_a_mask() {
             .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BALLOT),
         "a full mask needs no ballot"
     );
-    assert!(
-        insts
-            .iter()
-            .any(|(op, operands)| *op == OP_COPY_OBJECT && operands[2] == broadcasts[0].1[1]),
+    let (_, store) = insts.iter().find(|(op, _)| *op == OP_STORE).expect("store");
+    assert_eq!(
+        copy_source(&insts, store[1]),
+        broadcasts[0].1[1],
         "the scalar destination receives the broadcast"
     );
 }
@@ -1321,6 +1354,9 @@ fn readlane_broadcasts_an_explicit_lane() {
             0x7E02_0300, // v_mov_b32 v1, v0
             0xD760_0004, // v_readlane_b32 s4, v1, 2
             0x0001_0501,
+            0x7E04_0204, // v_mov_b32 v2, s4
+            0xDC70_8000, // global_store_dword v0, v2, s[0:1]
+            0x0000_0200,
             0xBF81_0000, // s_endpgm
         ],
         false,
@@ -1330,7 +1366,7 @@ fn readlane_broadcasts_an_explicit_lane() {
         "v_readlane_b32",
         "the parking pass must not rewrite an ordinary VGPR use"
     );
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     dump_module("readlane_explicit", &module.words);
     assert_eq!(module.required_subgroup_size, Some(32));
     let insts = instructions(&module.words);
@@ -1355,10 +1391,10 @@ fn readlane_broadcasts_an_explicit_lane() {
         31,
         "a wave32 lane index is masked to five bits"
     );
-    assert!(
-        insts
-            .iter()
-            .any(|(op, operands)| *op == OP_COPY_OBJECT && operands[2] == broadcast[1]),
+    let (_, store) = insts.iter().find(|(op, _)| *op == OP_STORE).expect("store");
+    assert_eq!(
+        copy_source(&insts, store[1]),
+        broadcast[1],
         "the scalar destination receives the broadcast"
     );
 }
@@ -5325,7 +5361,10 @@ fn compute_exec_phi_nonconst_u32_arm_and_graphics_refusals() {
         rewire_exec_arm(&mut fc_prog, 40, EXEC_LO, 32, fc_s10);
         let fc_mod = emit_fragment_root(&fc_prog, &no_io(), &gfx_root, &gfx_bind)
             .unwrap_or_else(|e| panic!("fragment constant-{label} EXEC phi must emit: {e:?}"));
-        validate_vulkan_spirv(&format!("fragment_exec_const_{label}_phi_w32"), &fc_mod.words);
+        validate_vulkan_spirv(
+            &format!("fragment_exec_const_{label}_phi_w32"),
+            &fc_mod.words,
+        );
         assert!(!fc_mod.uses_subgroup_ballot);
     }
 

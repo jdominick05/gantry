@@ -309,15 +309,12 @@ impl StageEmit<'_> {
             None => new,
         };
 
-        let dst = self.slot(dst_value, offset)?;
-        if self.uses_exec {
-            self.finish_vector(writer, defined, inst, dst_value, new, dst_ty)?;
-        } else {
+        if !self.uses_exec {
             // `finish_vector` only adds the EXEC select; without a modelled
             // mask the copy is the write itself.
-            writer.op(OP_COPY_OBJECT, &[self.type_id(dst_ty), dst, new]);
-            self.finish_vector(writer, defined, inst, dst_value, new, dst_ty)?;
+            self.copy_value(writer, dst_value, new, dst_ty, offset)?;
         }
+        self.finish_vector(writer, defined, inst, dst_value, new, dst_ty)?;
         Ok(())
     }
 

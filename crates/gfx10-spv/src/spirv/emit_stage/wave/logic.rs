@@ -38,8 +38,7 @@ impl StageEmit<'_> {
                 if reg == Reg::Scc {
                     continue;
                 }
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, source]);
+                self.copy_value(writer, value, source, Ty::Bool, offset)?;
                 defined.insert(value);
             }
             return Ok(());
@@ -53,8 +52,7 @@ impl StageEmit<'_> {
         if data.first().is_some_and(|&(_, v)| self.ty(v) == Ty::Bool) {
             let source = self.mask_pair_ids(writer, inst, source, 2, defined, name)?;
             for &(_, value) in &data {
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, source[0]]);
+                self.copy_value(writer, value, source[0], Ty::Bool, offset)?;
                 defined.insert(value);
             }
             return Ok(());
@@ -79,7 +77,9 @@ impl StageEmit<'_> {
             && code != crate::gfx10::NULL
             && !is_exec_reg(Reg::S(code))
             && code != crate::ir::VCC + 1
-            && code.checked_add(1).is_some_and(|hi| !is_exec_reg(Reg::S(hi)))
+            && code
+                .checked_add(1)
+                .is_some_and(|hi| !is_exec_reg(Reg::S(hi)))
         {
             let src_codes = [code, code + 1];
             let has_root_ptr = src_codes.iter().any(|&c| {
@@ -116,9 +116,8 @@ impl StageEmit<'_> {
                 for i in 0..2 {
                     let (_, dst_val) = data[i];
                     if let Some(id) = copied[i] {
-                        let dst = self.slot(dst_val, offset)?;
                         let dst_ty = self.ty(dst_val);
-                        self.put(writer, dst, id, Ty::U32, dst_ty);
+                        self.put_value(writer, dst_val, id, Ty::U32, dst_ty, offset)?;
                     }
                     defined.insert(dst_val);
                 }
@@ -130,7 +129,9 @@ impl StageEmit<'_> {
             Operand::Scalar { code: 125, .. } => (self.zero, self.zero),
             Operand::Scalar { code, .. }
                 if is_exec_reg(Reg::S(code))
-                    || code.checked_add(1).is_some_and(|hi| is_exec_reg(Reg::S(hi)))
+                    || code
+                        .checked_add(1)
+                        .is_some_and(|hi| is_exec_reg(Reg::S(hi)))
                     || code == crate::ir::VCC + 1 =>
             {
                 return Err(ShaderError::Unsupported { offset, what: name });
@@ -138,9 +139,8 @@ impl StageEmit<'_> {
             _ => self.wide_pair(writer, defined, inst, *source)?,
         };
         for (&(_, value), id) in data.iter().zip([lo, hi]) {
-            let dst = self.slot(value, offset)?;
             let dst_ty = self.ty(value);
-            self.put(writer, dst, id, Ty::U32, dst_ty);
+            self.put_value(writer, value, id, Ty::U32, dst_ty, offset)?;
             defined.insert(value);
         }
         Ok(())
@@ -200,8 +200,7 @@ impl StageEmit<'_> {
             writer.op(OP_LOGICAL_NOT, &[self.bool_type, result, source]);
             self.write_mask_scc(writer, defined, inst, result, offset)?;
             for &(_, value) in &data {
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, result]);
+                self.copy_value(writer, value, result, Ty::Bool, offset)?;
                 defined.insert(value);
             }
             return Ok(());
@@ -222,8 +221,7 @@ impl StageEmit<'_> {
         let res_hi = writer.id();
         writer.op(OP_NOT, &[self.u32_type, res_hi, hi]);
         for (&(_, value), &id) in data.iter().zip(&[res_lo, res_hi]) {
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, id]);
+            self.copy_value(writer, value, id, Ty::U32, offset)?;
             defined.insert(value);
         }
         if let Some(&(_, scc)) = inst.writes.iter().find(|(reg, _)| *reg == Reg::Scc)
@@ -298,8 +296,7 @@ impl StageEmit<'_> {
                 let result = self.emit_bool_logic(writer, name, left_id, right_id);
                 self.write_mask_scc(writer, defined, inst, result, offset)?;
                 for &(_, value) in &data {
-                    let dst = self.slot(value, offset)?;
-                    writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, result]);
+                    self.copy_value(writer, value, result, Ty::Bool, offset)?;
                     defined.insert(value);
                 }
                 return Ok(());
@@ -343,8 +340,7 @@ impl StageEmit<'_> {
                 .unwrap_or(Ty::U32);
             if dest_ty == Ty::Bool {
                 for &(_, value) in &data {
-                    let dst = self.slot(value, offset)?;
-                    writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, result]);
+                    self.copy_value(writer, value, result, Ty::Bool, offset)?;
                     defined.insert(value);
                 }
             } else if dest_ty == Ty::U32 && matches!(data.len(), 1 | 2) {
@@ -386,13 +382,12 @@ impl StageEmit<'_> {
                     None
                 };
                 for (index, &(_, value)) in data.iter().enumerate() {
-                    let dst = self.slot(value, offset)?;
                     let id = if index == 0 {
                         lo
                     } else {
                         hi.expect("two writes")
                     };
-                    writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, id]);
+                    self.copy_value(writer, value, id, Ty::U32, offset)?;
                     defined.insert(value);
                 }
             } else {
@@ -408,8 +403,7 @@ impl StageEmit<'_> {
             if reg == Reg::Scc {
                 continue;
             }
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, result]);
+            self.copy_value(writer, value, result, Ty::Bool, offset)?;
             defined.insert(value);
         }
         Ok(())
@@ -480,8 +474,7 @@ impl StageEmit<'_> {
             results.push(id);
         }
         for (&(_, value), &id) in data.iter().zip(&results) {
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, id]);
+            self.copy_value(writer, value, id, Ty::U32, offset)?;
             defined.insert(value);
         }
         if let Some(&(_, scc)) = inst.writes.iter().find(|(reg, _)| *reg == Reg::Scc)

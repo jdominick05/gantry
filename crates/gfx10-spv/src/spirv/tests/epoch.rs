@@ -333,13 +333,13 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
     GoldenFixture {
         name: "compute",
         epoch_const: "SPIRV_COMPILER_EPOCH",
-        expected_digest: 0xd842_3b63_5018_884c,
+        expected_digest: 0xa7d7_7380_4659_d682,
         emit: emit_compute_fixture,
     },
     GoldenFixture {
         name: "vertex",
         epoch_const: "SPIRV_COMPILER_EPOCH",
-        expected_digest: 0x4a2e_274f_0b21_c00f,
+        expected_digest: 0x9708_fc7b_2945_9b3f,
         emit: emit_vertex_fixture,
     },
     GoldenFixture {
@@ -351,19 +351,19 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
     GoldenFixture {
         name: "mesh",
         epoch_const: "SPIRV_COMPILER_EPOCH",
-        expected_digest: 0x69df_0069_9a35_97a9,
+        expected_digest: 0x29d1_3a92_a3b6_f7e6,
         emit: emit_mesh_fixture,
     },
     GoldenFixture {
         name: "bvh_stub",
         epoch_const: "SPIRV_BVH_EPOCH",
-        expected_digest: 0x6396_6619_d5f3_0adc,
+        expected_digest: 0xe966_4940_6b61_59b1,
         emit: emit_bvh_stub_fixture,
     },
     GoldenFixture {
         name: "bvh_software",
         epoch_const: "SPIRV_BVH_EPOCH",
-        expected_digest: 0x7393_b218_bee9_81c6,
+        expected_digest: 0x76e9_32c0_6971_4fe4,
         emit: emit_bvh_software_fixture,
     },
 ];

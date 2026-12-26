@@ -280,9 +280,8 @@ impl StageEmit<'_> {
                 write_scalar_half(writer, half, None)?
             }
         };
-        let dst = self.slot(result, offset)?;
         if !self.uses_exec {
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, bits]);
+            self.copy_value(writer, result, bits, Ty::U32, offset)?;
         }
         self.finish_vector(writer, defined, inst, result, bits, Ty::U32)
     }
@@ -351,13 +350,8 @@ impl StageEmit<'_> {
                 what: "16-bit source",
             });
         };
-        let h = self.apply_f16_abs_neg(
-            writer,
-            h,
-            value.abs & 1 != 0,
-            value.neg & 1 != 0,
-            offset,
-        )?;
+        let h =
+            self.apply_f16_abs_neg(writer, h, value.abs & 1 != 0, value.neg & 1 != 0, offset)?;
         let h16 = self.mask16(writer, h, offset)?;
         let exact = match op {
             HalfOp::Rcp => self.f16_rcp_exact(writer, h16, offset)?,
@@ -474,13 +468,8 @@ impl StageEmit<'_> {
                 what: "16-bit source",
             });
         };
-        let h = self.apply_f16_abs_neg(
-            writer,
-            h,
-            value.abs & 1 != 0,
-            value.neg & 1 != 0,
-            offset,
-        )?;
+        let h =
+            self.apply_f16_abs_neg(writer, h, value.abs & 1 != 0, value.neg & 1 != 0, offset)?;
         let f = self.half_to_f32(writer, h, false, offset)?;
         self.f16_to_int16(writer, f, signed, offset)
     }
@@ -740,7 +729,9 @@ impl StageEmit<'_> {
         };
         let mut args = Vec::with_capacity(count);
         for i in 0..count {
-            let h = if i == 0 && let Some(s0) = dpp_src0 {
+            let h = if i == 0
+                && let Some(s0) = dpp_src0
+            {
                 s0
             } else {
                 self.src_half(writer, defined, inst, i, sel >> i & 1 != 0)?

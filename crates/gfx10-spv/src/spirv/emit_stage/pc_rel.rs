@@ -64,7 +64,7 @@ impl StageEmit<'_> {
         defined: &std::collections::HashSet<Value>,
         inst: &Inst,
         reg: Reg,
-        dst: u32,
+        value: Value,
         new_id: u32,
         ty: Ty,
     ) -> Result<(), ShaderError> {
@@ -73,8 +73,7 @@ impl StageEmit<'_> {
             return Ok(());
         }
         if self.can_elide_exec_select(inst) {
-            self.put(writer, dst, new_id, ty, ty);
-            return Ok(());
+            return self.copy_value(writer, value, new_id, ty, offset);
         }
         let Some(exec) = self.exec_mask(writer, defined, inst)? else {
             return Ok(());
@@ -126,9 +125,9 @@ impl StageEmit<'_> {
             }
         };
         if new_id == old_id {
-            self.put(writer, dst, new_id, ty, ty);
-            return Ok(());
+            return self.copy_value(writer, value, new_id, ty, offset);
         }
+        let dst = self.slot(value, offset)?;
         writer.op(OP_SELECT, &[self.type_id(ty), dst, exec, new_id, old_id]);
         Ok(())
     }
@@ -157,8 +156,7 @@ impl StageEmit<'_> {
                 what: "vector write",
             });
         };
-        let dst = self.slot(value, offset)?;
-        self.select_write_pc_safe(writer, defined, inst, reg, dst, new_id, ty)
+        self.select_write_pc_safe(writer, defined, inst, reg, value, new_id, ty)
     }
 
     pub(super) fn check_pc_rel_reads(&self, inst: &Inst) -> Result<(), ShaderError> {

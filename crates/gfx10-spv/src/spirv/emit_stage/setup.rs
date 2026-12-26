@@ -57,6 +57,7 @@ pub(super) struct PreparedStage {
     pub(super) vgpr_lane_ptrs: analysis::VgprLanePtrs,
     pub(super) pc_rel: crate::spirv::pc_rel::PcRelPlan,
     pub(super) const_u32: HashMap<Value, u32>,
+    pub(super) scalar_const_u32: HashMap<Value, u32>,
     pub(super) uses_runtime_add_tid: bool,
     pub(super) uses_lane_id: bool,
     pub(super) scratch_dwords: u32,
@@ -810,6 +811,7 @@ pub(super) fn prepare_stage(
             _ => None,
         })
         .collect();
+    let scalar_const_u32 = collect_const_u32(program, uses_exec);
     let (root_ptrs, vgpr_lane_ptrs, const_u32) = analyze_root_ptrs(
         program,
         &sgprs,
@@ -1525,6 +1527,7 @@ pub(super) fn prepare_stage(
         vgpr_lane_ptrs,
         pc_rel,
         const_u32,
+        scalar_const_u32,
         uses_runtime_add_tid,
         uses_lane_id,
         scratch_dwords,

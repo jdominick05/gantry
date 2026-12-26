@@ -121,6 +121,14 @@ fn ubyte_converts_extract_an_unsigned_byte() {
             0xDEAD_BEEF,
             0x7E08_28FF,
             0xDEAD_BEEF,
+            0xDC70_8000,
+            0x0000_0101,
+            0xDC70_8000,
+            0x0000_0201,
+            0xDC70_8000,
+            0x0000_0301,
+            0xDC70_8000,
+            0x0000_0401,
             0xBF81_0000,
         ],
         false,
@@ -136,7 +144,7 @@ fn ubyte_converts_extract_an_unsigned_byte() {
     {
         assert_eq!(program.blocks[0].insts[index].name(), *name);
     }
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     let u32_type = type_32(&insts, 21);
     let f32_type = type_32(&insts, OP_TYPE_FLOAT);
@@ -196,12 +204,20 @@ fn bfe_uses_five_bit_fields_and_shift_then_mask() {
             0xD548_0010,
             0x0281_08FF,
             0x8000_0000,
+            0xDC70_8000,
+            0x0000_0D0D,
+            0xDC70_8000,
+            0x0000_0E0D,
+            0xDC70_8000,
+            0x0000_0F0D,
+            0xDC70_8000,
+            0x0000_100D,
             0xBF81_0000,
         ],
         false,
     );
     assert_eq!(program.blocks[0].insts[1].name(), "v_bfe_u32");
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     let value_of = |id: u32| -> u32 {
         insts
@@ -228,7 +244,11 @@ fn bfe_uses_five_bit_fields_and_shift_then_mask() {
     );
     let shifts = of(OP_SHIFT_RIGHT_LOGICAL);
     assert_eq!(shifts.len(), 4, "one source shift per instruction");
-    let masks = of(196);
+    let u32_type = type_32(&insts, 21);
+    let masks: Vec<&[u32]> = of(196)
+        .into_iter()
+        .filter(|operands| operands[0] == u32_type)
+        .collect();
     assert_eq!(masks.len(), 4, "(1 << width) per instruction");
     assert_eq!(of(130).len(), 4, "(1 << width) - 1 per instruction");
     // Both fields are 5 bits: the offset and the width are masked with
@@ -255,12 +275,14 @@ fn mad_u32_u24_masks_only_the_products() {
             0x00FF_FFFF,
             0xD543_0007,
             0x0202_0D06,
+            0xDC70_8000,
+            0x0000_0707,
             0xBF81_0000,
         ],
         false,
     );
     assert_eq!(program.blocks[0].insts[1].name(), "v_mad_u32_u24");
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     let value_of = |id: u32| -> u32 {
         insts
@@ -291,10 +313,15 @@ fn mad_u32_u24_masks_only_the_products() {
 
 #[test]
 fn fma_mix_converts_the_selected_f16_half() {
-    let program = build(&MIX_WORDS, false);
+    let mut words = MIX_WORDS[..MIX_WORDS.len() - 1].to_vec();
+    for reg in [9u32, 10, 11, 12] {
+        words.extend([0xDC70_8000, (reg << 8) | reg]);
+    }
+    words.push(0xBF81_0000);
+    let program = build(&words, false);
     assert_eq!(program.blocks[0].insts[1].name(), "v_fma_mix_f32");
     assert_eq!(program.blocks[0].insts[4].name(), "v_fma_mix_f32");
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     let u32_type = type_32(&insts, 21);
     let ext = |code: u32| {
@@ -349,12 +376,14 @@ fn an_all_f32_mix_is_a_plain_fma() {
             0x7E04_02F6,
             0xCC20_0000,
             0x040A_0300,
+            0xDC70_8000,
+            0x0000_0000,
             0xBF81_0000,
         ],
         false,
     );
     assert_eq!(program.blocks[0].insts[3].name(), "v_fma_mix_f32");
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     assert_eq!(
         insts
@@ -781,21 +810,27 @@ fn inline_float_constants_follow_the_isa() {
         let program = build(&words, false);
         let sp3 = program.blocks[0].insts[0].machine.text(false);
         assert_eq!(sp3, format!("v_mov_b32 v0, {text}"));
-        // The stored dword is a copy of the u32 constant with those bits.
+        // The stored dword is the u32 constant with those bits (aliased
+        // directly, or copied when a slot cannot be aliased).
         let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
         let insts = instructions(&module.words);
         let constant = constant_id(&insts, type_32(&insts, 21), bits);
         let (_, store) = insts.iter().find(|(op, _)| *op == OP_STORE).expect("store");
-        let copy = defined_by(&insts, 83, store[1]).expect("OpCopyObject");
-        assert_eq!(copy[2], constant, "{sp3}");
+        assert_eq!(copy_source(&insts, store[1]), constant, "{sp3}");
     }
     assert_eq!(inline_bits(&Operand::Const(249)), None, "249 is reserved");
 }
 
 #[test]
 fn scalar_add_emits_iadd() {
-    // s_add_i32 s0, s0, s1 ; s_endpgm
-    let words = [0x8100_0100u32, 0xBF81_0000];
+    // s_add_i32 s0, s0, s1 ; v_mov_b32 v0, s0 ; global_store_dword v0, v0, s[2:3] ; s_endpgm
+    let words = [
+        0x8100_0100u32,
+        0x7E00_0200,
+        0xDC70_8000,
+        0x0002_0000,
+        0xBF81_0000,
+    ];
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let program = crate::ir::build(&code, false, 1).expect("decode");
     assert_eq!(program.blocks[0].insts[0].name(), "s_add_i32");
@@ -805,7 +840,7 @@ fn scalar_add_emits_iadd() {
         exports: Vec::new(),
         initialized_sgprs: None,
     };
-    let module = emit_compute(&program, &io, 2, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &io, 4, [1, 1, 1]).expect("emit");
     assert!(opcodes(&module.words).contains(&128), "OpIAdd");
 }
 
@@ -877,13 +912,17 @@ fn sin_and_cos_reduce_revolutions_before_scaling() {
             0x3E80_0000,
             0x7E02_6CFF,
             0x3E80_0000,
+            0xDC70_8000,
+            0x0000_0000,
+            0xDC70_8000,
+            0x0000_0100,
             0xBF81_0000,
         ],
         false,
     );
     let text = program.blocks[0].insts[1].machine.text(false);
     assert_eq!(text, "v_cos_f32 v1, lit(0x3e800000)");
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     dump_module("sin_cos", &module.words);
     let f32_type = type_32(&insts, OP_TYPE_FLOAT);
@@ -961,6 +1000,21 @@ fn variable_shifts_mask_the_amount_to_five_bits() {
             0x8000_0003,
             0x9106_A1FF,
             0x8000_0003,
+            0xDC70_8000,
+            0x0000_0000,
+            0xDC70_8000,
+            0x0000_0100,
+            0xDC70_8000,
+            0x0000_0200,
+            0x7E06_0204,
+            0xDC70_8000,
+            0x0000_0303,
+            0x7E06_0205,
+            0xDC70_8000,
+            0x0000_0303,
+            0x7E06_0206,
+            0xDC70_8000,
+            0x0000_0303,
             0xBF81_0000,
         ],
         false,
@@ -968,14 +1022,14 @@ fn variable_shifts_mask_the_amount_to_five_bits() {
     let text = |index: usize| program.blocks[0].insts[index].machine.text(false);
     assert_eq!(text(1), "v_lshlrev_b32 v0, 33, v7");
     assert_eq!(text(6), "s_ashr_i32 s6, lit(0x80000003), 33");
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     let u32_type = type_32(&insts, 21);
     let amount = constant_id(&insts, u32_type, 33);
     let mask = constant_id(&insts, u32_type, SHIFT_MASK);
     let mut shifts = Vec::new();
     for (op, operands) in &insts {
-        if !matches!(op, 194..=196) {
+        if !matches!(op, 194..=196) || operands[0] != u32_type {
             continue;
         }
         shifts.push(*op);
@@ -1000,13 +1054,17 @@ fn float_to_int_converts_saturate() {
             0x7FC0_0000,
             0x7E02_10FF,
             0x4F32_D05E,
+            0xDC70_8000,
+            0x0000_0000,
+            0xDC70_8000,
+            0x0000_0100,
             0xBF81_0000,
         ],
         false,
     );
     let text = program.blocks[0].insts[1].machine.text(false);
     assert_eq!(text, "v_cvt_i32_f32 v1, lit(0x4f32d05e)");
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     let u32_type = type_32(&insts, 21);
     let f32_type = type_32(&insts, OP_TYPE_FLOAT);
@@ -1060,12 +1118,14 @@ fn legacy_multiply_flushes_denormals() {
             0x0000_0001,
             0x7E04_02F6,
             0x0E00_0501,
+            0xDC70_8000,
+            0x0000_0000,
             0xBF81_0000,
         ],
         false,
     );
     assert_eq!(legacy.blocks[0].insts[2].name(), "v_mul_legacy_f32");
-    let module = emit_compute(&legacy, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&legacy, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     let f32_type = type_32(&insts, OP_TYPE_FLOAT);
     let u32_type = type_32(&insts, 21);
@@ -1117,12 +1177,14 @@ fn legacy_multiply_flushes_denormals() {
             0x0000_0001,
             0x7E04_02F6,
             0x1000_0501,
+            0xDC70_8000,
+            0x0000_0000,
             0xBF81_0000,
         ],
         false,
     );
     assert_eq!(plain.blocks[0].insts[2].name(), "v_mul_f32");
-    let module = emit_compute(&plain, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&plain, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     assert_eq!(
         insts
@@ -1206,12 +1268,14 @@ fn mad_is_unfused_and_flushes_denormals() {
             0xBF80_0000,
             0xD54B_0000,
             0x040E_0501,
+            0xDC70_8000,
+            0x0000_0000,
             0xBF81_0000,
         ],
         false,
     );
     assert_eq!(fused.blocks[0].insts[3].name(), "v_fma_f32");
-    let module = emit_compute(&fused, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&fused, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     assert_eq!(no_contraction_ids(&insts).len(), 0);
     assert_eq!(
@@ -1265,12 +1329,14 @@ fn mac_is_unfused_legacy_and_fmac_is_fused() {
             0x7E04_02FF,
             0x3F7F_FFFF,
             0x5600_0501,
+            0xDC70_8000,
+            0x0000_0000,
             0xBF81_0000,
         ],
         false,
     );
     assert_eq!(fused.blocks[0].insts[3].name(), "v_fmac_f32");
-    let module = emit_compute(&fused, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&fused, &no_io(), 2, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
     assert_eq!(no_contraction_ids(&insts).len(), 0);
     assert_eq!(

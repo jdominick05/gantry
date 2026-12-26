@@ -466,3 +466,173 @@ fn ladder_keeps_old_dst_carry_for_returning_atomic_with_copied_exec() {
     let module = emit_compute(&program, &no_io(), 4, [64, 1, 1]).expect("emit ladder atomic");
     validate_vulkan_spirv("ssa_opt_ladder_atomic_copied_exec", &module.words);
 }
+
+#[test]
+fn copy_object_eliminated_via_slot_aliasing_in_straight_line_and_ladder() {
+    // Straight-line chain of scalar/vector moves + saveexec/restore aliases
+    // directly instead of emitting OpCopyObject.
+    let mut straight = vec![
+        vop1(0x01, 0, 0x80),    // v0 = 0
+        vop1(0x01, 1, 0x85),    // v1 = 5
+        vop1(0x01, 2, 256 + 1), // v2 = v1
+        vop1(0x01, 3, 256 + 2), // v3 = v2
+        sop1(0x03, 4, 0x87),    // s4 = 7
+        sop1(0x03, 5, 4),       // s5 = s4
+        vop2(0x25, 4, 5, 3),    // v4 = s5 + v3
+        S_MOV_B64_S12_EXEC,     // save exec
+        S_MOV_B64_EXEC_S12,     // restore exec
+    ];
+    straight.extend(global_store(0, 4, 0));
+    straight.push(S_ENDPGM);
+    let m_straight = emit_cs(&straight, false);
+    validate_vulkan_spirv("ssa_opt_copy_alias_straight", &m_straight.words);
+    assert_eq!(
+        count_op(&m_straight.words, OP_COPY_OBJECT),
+        2,
+        "only the 2 entry EXEC copies should remain; move/saveexec chains alias directly"
+    );
+
+    // Loop back-edge with `s_mov_b32` + `v_mov_b32` ensures `slot_pre_referenced`
+    // stays dominance-safe under `spirv-val`.
+    let mut loop_words = vec![
+        vop1(0x01, 0, 0x80),       // 0: v0 = 0
+        vop1(0x01, 1, 0x81),       // 1: v1 = 1
+        sop1(0x03, 4, 0x80),       // 2: s4 = 0
+        sop1(0x03, 5, 4),          // 3: loop: s5 = s4 (aliased inside loop body)
+        0x8004_8105,               // 4: s_add_u32 s4, s5, 1
+        vop1(0x01, 2, 256 + 1),    // 5: v2 = v1
+        vop2(0x25, 1, 256 + 2, 0), // 6: v1 = v2 + v0
+        sopc(0x04, 4, 0x84),       // 7: s_cmp_lt_u32 s4, 4
+        s_cbranch_scc1(-6),        // 8: -> 3 (loop)
+    ];
+    loop_words.extend(global_store(0, 1, 0));
+    loop_words.push(S_ENDPGM);
+    let m_loop = emit_cs(&loop_words, false);
+    validate_vulkan_spirv("ssa_opt_copy_alias_loop", &m_loop.words);
+}
+
+#[test]
+fn scalar_const_prop_folds_sgpr_in_operand_and_preserves_vgpr_bits() {
+    // s4 = 7; s5 = s4; v1 = s5 + v0; store v1 -> OpIAdd reads OpConstant 7 directly.
+    let mut words = vec![
+        vop1(0x01, 0, 0x80), // v0 = 0
+        sop1(0x03, 4, 0x87), // s4 = 7
+        sop1(0x03, 5, 4),    // s5 = s4
+        vop2(0x25, 1, 5, 0), // v1 = s5 + v0
+    ];
+    words.extend(global_store(0, 1, 0));
+    words.push(S_ENDPGM);
+    let m = emit_cs(&words, false);
+    validate_vulkan_spirv("ssa_opt_scalar_const_prop", &m.words);
+    let insts = instructions(&m.words);
+    let u32_ty = type_32(&insts, 21);
+    let c7 = constant_id(&insts, u32_ty, 7);
+    let (_, add) = insts
+        .iter()
+        .find(|(op, ops)| *op == OP_IADD && ops[0] == u32_ty)
+        .expect("OpIAdd for v1 = s5 + v0");
+    assert_eq!(
+        add[2], c7,
+        "scalar constant propagation must substitute OpConstant 7 directly into operand()"
+    );
+
+    // Bit-exact -0.0f32 (0x8000_0000) scalar constant must never collapse to +0.0.
+    let mut neg0 = vec![
+        vop1(0x01, 0, 0x80), // v0 = 0
+        sop1(0x03, 4, 0xFF), // s4 = lit(-0.0f32)
+        0x8000_0000,
+        vop2(0x03, 1, 4, 0), // v1 = f32(s4) + f32(v0)
+    ];
+    neg0.extend(global_store(0, 1, 0));
+    neg0.push(S_ENDPGM);
+    let m_neg0 = emit_cs(&neg0, false);
+    validate_vulkan_spirv("ssa_opt_scalar_const_prop_neg_zero", &m_neg0.words);
+    let neg0_insts = instructions(&m_neg0.words);
+    let neg0_u32 = type_32(&neg0_insts, 21);
+    let c_neg0 = constant_id(&neg0_insts, neg0_u32, 0x8000_0000);
+    let (_, store) = neg0_insts
+        .iter()
+        .find(|(op, _)| *op == OP_STORE)
+        .expect("store");
+    let (_, fadd) = neg0_insts
+        .iter()
+        .find(|(op, _)| *op == OP_FADD)
+        .expect("OpFAdd");
+    assert_ne!(store[1], 0);
+    assert!(
+        fadd[2] == c_neg0
+            || neg0_insts
+                .iter()
+                .any(|(op, ops)| *op == OP_BITCAST && ops[1] == fadd[2] && ops[2] == c_neg0),
+        "-0.0 bit pattern 0x8000_0000 must be preserved exactly"
+    );
+
+    // Negative guard: VGPR copy under narrowed EXEC must NOT be unfolded to a constant.
+    let mut vgpr_narrow = vec![
+        vop1(0x01, 0, 0x80),        // v0 = 0
+        vop1(0x01, 1, 0x83),        // v1 = 3
+        V_CMP_GT_U32_VCC_8_V0,      // vcc = 8 > v0
+        S_AND_SAVEEXEC_B64_S12_VCC, // narrowed EXEC
+        vop1(0x01, 1, 0x87),        // v1 = 7 (under narrowed EXEC -> keep OpSelect!)
+        vop2(0x25, 2, 256 + 1, 0),  // v2 = v1 + v0
+        S_MOV_B64_EXEC_S12,         // restore
+    ];
+    vgpr_narrow.extend(global_store(0, 2, 0));
+    vgpr_narrow.push(S_ENDPGM);
+    let m_vgpr = emit_cs(&vgpr_narrow, false);
+    validate_vulkan_spirv("ssa_opt_vgpr_narrow_not_unfolded", &m_vgpr.words);
+    assert_eq!(
+        count_op(&m_vgpr.words, OP_SELECT),
+        2,
+        "VGPR writes (v1, v2) under narrowed EXEC must not be unfolded to constant"
+    );
+}
+
+#[test]
+fn dead_pure_alu_skipped_while_side_effects_preserved() {
+    // Dead pure ALU ops (`v_xor_b32`, `s_add_u32`, `v_cmp_gt_u32 vcc, ...`)
+    // must be skipped while live store, `s_barrier`, and `EXEC` save/restore
+    // remain emitted and valid.
+    let mut words = vec![
+        vop1(0x01, 0, 0x80),       // v0 = 0 (live addr)
+        vop1(0x01, 1, 0x89),       // v1 = 9 (live data)
+        vop2(0x16, 5, 256 + 1, 0), // v_xor_b32 v5, v1, v0 (DEAD -> skipped!)
+        0x8006_8302,               // s_add_u32 s6, s2, 3 (DEAD -> skipped!)
+        V_CMP_GT_U32_VCC_8_V0,     // v_cmp_gt_u32 vcc, 8, v0 (DEAD -> skipped!)
+        S_MOV_B64_S12_EXEC,        // EXEC write (NOT skipped!)
+        0xBF8A_0000,               // s_barrier (side effect -> NOT skipped!)
+        S_MOV_B64_EXEC_S12,        // EXEC write (NOT skipped!)
+    ];
+    words.extend(global_store(0, 1, 0));
+    words.push(S_ENDPGM);
+
+    let m = emit_cs(&words, false);
+    validate_vulkan_spirv("ssa_opt_dead_pure_alu_dce", &m.words);
+    const OP_BITWISE_XOR: u32 = 198;
+    const OP_CONTROL_BARRIER: u32 = 224;
+    assert_eq!(
+        count_op(&m.words, OP_BITWISE_XOR),
+        0,
+        "dead v_xor_b32 must be skipped by pure-ALU DCE"
+    );
+    let insts = instructions(&m.words);
+    let u32_ty = type_32(&insts, 21);
+    let u32_iadds = insts
+        .iter()
+        .filter(|(op, ops)| *op == OP_IADD && ops[0] == u32_ty)
+        .count();
+    assert_eq!(
+        u32_iadds, 0,
+        "dead s_add_u32 must be skipped by pure-ALU DCE"
+    );
+    assert_eq!(
+        count_op(&m.words, OP_CONTROL_BARRIER),
+        1,
+        "s_barrier side effect must be preserved"
+    );
+    assert_eq!(
+        count_op(&m.words, OP_STORE),
+        1,
+        "live global_store_dword must be preserved"
+    );
+}

@@ -8,7 +8,11 @@ impl StageEmit<'_> {
     /// does not hold, in a partial wave (#379 review). False in a provably
     /// whole wave, when the analysis proves the value's unlaunched bits
     /// zero, and when no EXEC value reaches the instruction.
-    pub(in crate::spirv::emit_stage) fn exec_may_enable_unlaunched_at(&self, inst: &Inst, site: (usize, usize)) -> bool {
+    pub(in crate::spirv::emit_stage) fn exec_may_enable_unlaunched_at(
+        &self,
+        inst: &Inst,
+        site: (usize, usize),
+    ) -> bool {
         let Some(partial) = &self.unlaunched_masks.partial_active else {
             return false;
         };
@@ -364,8 +368,7 @@ impl StageEmit<'_> {
                 continue;
             }
             let id = if is_exec_reg(reg) { next } else { old_id };
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, id]);
+            self.copy_value(writer, value, id, Ty::Bool, offset)?;
             defined.insert(value);
         }
         Ok(())
@@ -418,8 +421,7 @@ impl StageEmit<'_> {
             if reg == Reg::Scc {
                 continue;
             }
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, next]);
+            self.copy_value(writer, value, next, Ty::Bool, offset)?;
             defined.insert(value);
         }
         Ok(())

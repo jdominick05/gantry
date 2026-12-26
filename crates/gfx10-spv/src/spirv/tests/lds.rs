@@ -68,7 +68,10 @@ fn lds_demo_program_emits_one_workgroup_array() {
         3,
         "the LDS load and store helpers and main"
     );
-    assert_eq!(assert_function_controls("lds_load_store", &module.words), (1, 2));
+    assert_eq!(
+        assert_function_controls("lds_load_store", &module.words),
+        (1, 2)
+    );
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_STORE).count(),
         4,
@@ -739,7 +742,10 @@ fn lds_each_dword_atomic_maps_to_its_spirv_opcode() {
         13,
         "ten atomic helpers, S7a's load and store helpers, and main"
     );
-    assert_eq!(assert_function_controls("lds_atomics", &module.words), (1, 12));
+    assert_eq!(
+        assert_function_controls("lds_atomics", &module.words),
+        (1, 12)
+    );
     assert_eq!(
         function_calls(&insts).len(),
         20,
@@ -801,11 +807,14 @@ fn lds_compare_exchange_uses_gfx10_cmp_swap_order() {
         // GFX10 is (cmp, swap) = (DATA0, DATA1); SPIR-V's Value is DATA1 and
         // Comparator is DATA0. The no-return form passes both even though it
         // discards the helper's old value.
-        let value = defined_by(&insts, OP_COPY_OBJECT, call[4]).expect("the swap is a copy");
-        let compare =
-            defined_by(&insts, OP_COPY_OBJECT, call[5]).expect("the comparator is a copy");
-        assert_eq!(u32_constant_value(&insts, u32_type, value[2]), 0x222);
-        assert_eq!(u32_constant_value(&insts, u32_type, compare[2]), 0x111);
+        assert_eq!(
+            u32_constant_value(&insts, u32_type, copy_source(&insts, call[4])),
+            0x222
+        );
+        assert_eq!(
+            u32_constant_value(&insts, u32_type, copy_source(&insts, call[5])),
+            0x111
+        );
     }
     let atomic = insts
         .iter()
@@ -995,9 +1004,8 @@ fn lds_addtid_uses_m0_plus_four_lanes_and_requests_the_width() {
             })
         })
         .expect("the m0 operand");
-    let m0_copy = defined_by(&insts, OP_COPY_OBJECT, m0).expect("m0 is a scalar copy");
     assert_eq!(
-        u32_constant_value(&insts, u32_type, m0_copy[2]),
+        u32_constant_value(&insts, u32_type, copy_source(&insts, m0)),
         1024,
         "m0 is one scalar value, not a per-lane one"
     );
@@ -1602,9 +1610,14 @@ fn lds_d16_subword_loads_and_stores_preserve_halves_and_enforce_guards() {
     non_compute.extend(enc_ds(0x0A0, 0, 0, 0, 0, 0, 0, false));
     non_compute.push(0xBF81_0000);
     let vert_root = RootBlock::layout(&[], false).unwrap();
-    let vert_err =
-        emit_vertex_root(&build(&non_compute, false), &no_io(), &vert_root, &[], VertexOptions { flip_y: false })
-            .unwrap_err();
+    let vert_err = emit_vertex_root(
+        &build(&non_compute, false),
+        &no_io(),
+        &vert_root,
+        &[],
+        VertexOptions { flip_y: false },
+    )
+    .unwrap_err();
     assert!(
         matches!(
             vert_err,
@@ -1721,7 +1734,7 @@ fn lds_wrapping_dynamic_address_plus_offset_is_treated_as_oob() {
         0x7E14_02FF,
         POISON0, // v10 = POISON0
         0x7E16_02FF,
-        POISON1, // v11 = POISON1
+        POISON1,     // v11 = POISON1
         0x7E02_0280, // v1 = 0 (all lanes)
     ]);
 
@@ -1789,8 +1802,8 @@ fn lds_wrapping_dynamic_address_plus_offset_is_treated_as_oob() {
         inputs: vec![(tid, crate::io::Input::ThreadIdInGroup(0))],
         ..Io::default()
     };
-    let module = emit_compute_with_lds(&program, &io, 2, [4, 1, 1], 64)
-        .expect("emit lds wrap guard");
+    let module =
+        emit_compute_with_lds(&program, &io, 2, [4, 1, 1], 64).expect("emit lds wrap guard");
     dump_module("lds_wrap_guard", &module.words);
     validate_vulkan_spirv("lds_wrap_guard", &module.words);
 
@@ -1899,7 +1912,10 @@ fn lds_wrapping_dynamic_address_plus_offset_is_treated_as_oob() {
     let ds_write = &mut wide_prog.blocks[0].insts[3];
     assert_eq!(ds_write.name(), "ds_write_b64");
     if let Fields::Ds { data, .. } = &mut ds_write.fields {
-        data[0] = Operand::Vector { reg: 255, dwords: 2 };
+        data[0] = Operand::Vector {
+            reg: 255,
+            dwords: 2,
+        };
     } else {
         panic!("expected Ds fields");
     }

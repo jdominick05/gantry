@@ -1701,11 +1701,9 @@ fn a_narrowed_exec_guards_a_global_store() {
     );
     let calls = function_calls(&insts);
     assert_eq!(calls.len(), 1, "one guarded store call");
-    let copy = defined_by(&insts, OP_COPY_OBJECT, calls[0][5])
-        .expect("the guard is the EXEC slot the saveexec writes");
-    assert_eq!(copy[0], bool_type_id(&insts));
+    let guard = copy_source(&insts, calls[0][5]);
     assert!(
-        defined_by(&insts, OP_LOGICAL_AND, copy[2]).is_some(),
+        defined_by(&insts, OP_LOGICAL_AND, guard).is_some(),
         "the saveexec AND defines the narrowed mask"
     );
     assert_eq!(
@@ -1775,10 +1773,9 @@ fn a_load_under_a_narrowed_exec_keeps_the_old_destination() {
         .find(|(op, operands)| *op == OP_SELECT && operands[3] == loaded)
         .expect("the loaded dword is selected against the old value");
     assert_ne!(select.1[4], loaded, "the false arm is the old destination");
-    let copy = defined_by(&insts, OP_COPY_OBJECT, calls[0][4])
-        .expect("the call's guard is the EXEC slot the saveexec writes");
+    let guard = copy_source(&insts, calls[0][4]);
     assert!(
-        defined_by(&insts, OP_LOGICAL_AND, copy[2]).is_some(),
+        defined_by(&insts, OP_LOGICAL_AND, guard).is_some(),
         "the call's guard is the saveexec result"
     );
 }
@@ -1904,9 +1901,12 @@ fn execmem_demo_program_predicates_each_access() {
     assert_eq!(stores[0][2], stores[1][2], "one guarded store helper");
     let guards = [load[4], stores[0][5], stores[1][5]];
     assert_eq!(
-        guards.iter().collect::<HashSet<_>>().len(),
-        3,
-        "each access has its own mask"
+        guards[1], guards[2],
+        "restoring s[14:15] reuses the first saveexec mask"
+    );
+    assert_ne!(
+        guards[0], guards[1],
+        "the inner saveexec narrows to a distinct mask"
     );
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_STORE).count(),
@@ -2290,9 +2290,9 @@ fn a_mubuf_store_of_four_dwords_under_a_mask_is_guarded() {
         and[2], bounds_call[1],
         "the shared mubuf_bounds result is ANDed with the EXEC mask in force"
     );
-    let exec = defined_by(&insts, OP_COPY_OBJECT, and[3]).expect("the EXEC slot copy");
+    let exec = copy_source(&insts, and[3]);
     assert!(
-        defined_by(&insts, OP_LOGICAL_AND, exec[2]).is_some(),
+        defined_by(&insts, OP_LOGICAL_AND, exec).is_some(),
         "the mask is the saveexec's AND"
     );
 }
@@ -5304,7 +5304,8 @@ fn aliased_buffer_store_short_preserves_high_half_address() {
     words.push(0xBF81_0000);
 
     let program = build(&words, false);
-    let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("aliased buffer_store_short");
+    let module =
+        emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("aliased buffer_store_short");
     dump_module("mubuf_aliased_store_short_half_live", &module.words);
 
     let mut mem = std::collections::BTreeMap::new();
@@ -5340,7 +5341,10 @@ fn memory_u8_register_pair_and_index_overflow_returns_unsupported() {
         let load = &mut prog.blocks[0].insts[2];
         assert_eq!(load.name(), "global_load_dword");
         if let Fields::Flat { addr, .. } = &mut load.fields {
-            *addr = Some(Operand::Vector { reg: 255, dwords: 2 });
+            *addr = Some(Operand::Vector {
+                reg: 255,
+                dwords: 2,
+            });
         } else {
             panic!("expected Flat fields");
         }
@@ -5493,7 +5497,10 @@ fn memory_u8_register_pair_and_index_overflow_returns_unsupported() {
         let load = &mut prog.blocks[0].insts[2];
         assert_eq!(load.name(), "buffer_load_dword");
         if let Fields::Buffer { addr, .. } = &mut load.fields {
-            *addr = Operand::Vector { reg: 255, dwords: 2 };
+            *addr = Operand::Vector {
+                reg: 255,
+                dwords: 2,
+            };
         } else {
             panic!("expected Buffer fields");
         }
@@ -5584,7 +5591,10 @@ fn memory_u8_register_pair_and_index_overflow_returns_unsupported() {
         let store = &mut prog.blocks[0].insts[2];
         assert_eq!(store.name(), "buffer_store_dwordx2");
         if let Fields::Buffer { data, .. } = &mut store.fields {
-            *data = Some(Operand::Vector { reg: 255, dwords: 2 });
+            *data = Some(Operand::Vector {
+                reg: 255,
+                dwords: 2,
+            });
         } else {
             panic!("expected Buffer fields");
         }
@@ -5618,7 +5628,10 @@ fn memory_u8_register_pair_and_index_overflow_returns_unsupported() {
         let atomic = &mut prog.blocks[0].insts[2];
         assert_eq!(atomic.name(), "global_atomic_cmpswap");
         if let Fields::Flat { data, .. } = &mut atomic.fields {
-            *data = Some(Operand::Vector { reg: 255, dwords: 2 });
+            *data = Some(Operand::Vector {
+                reg: 255,
+                dwords: 2,
+            });
         } else {
             panic!("expected Flat fields");
         }

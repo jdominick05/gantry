@@ -316,8 +316,7 @@ impl StageEmit<'_> {
                     what: "raw mask write",
                 });
             }
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, result]);
+            self.copy_value(writer, value, result, Ty::U32, offset)?;
             defined.insert(value);
             wrote = true;
         }
@@ -592,14 +591,10 @@ impl StageEmit<'_> {
         let Some(&(reg, result)) = inst.writes.iter().find(|(reg, _)| *reg != Reg::Scc) else {
             return Err(ShaderError::Unsupported { offset, what: name });
         };
-        let dst = self.slot(result, offset)?;
-        let target = if matches!(reg, Reg::V(_)) && self.uses_exec {
-            writer.id()
-        } else {
-            dst
-        };
-        writer.op(OP_COPY_OBJECT, &[self.u32_type, target, sum]);
-        self.finish_vector(writer, defined, inst, result, target, Ty::U32)?;
+        if !(matches!(reg, Reg::V(_)) && self.uses_exec) {
+            self.copy_value(writer, result, sum, Ty::U32, offset)?;
+        }
+        self.finish_vector(writer, defined, inst, result, sum, Ty::U32)?;
         Ok(())
     }
 
