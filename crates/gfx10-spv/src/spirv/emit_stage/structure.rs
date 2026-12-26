@@ -1224,6 +1224,19 @@ impl StageEmit<'_> {
                                 }
                             }
                         }
+                    } else if matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                        // Follow ALU/copy descendants (e.g. `s_and_b32`, `s_add_u32`,
+                        // `s_cselect_b32`, `v_readfirstlane_b32`) so a mixed root-pointer
+                        // phi cannot slip into an SMEM base after arithmetic/masking.
+                        for &(wreg, wv) in &inst.writes {
+                            if matches!(wreg, Reg::S(_) | Reg::V(_))
+                                && !is_exec_reg(wreg)
+                                && self.ty(wv) != Ty::Bool
+                                && seen.insert(wv)
+                            {
+                                queue.push_back(wv);
+                            }
+                        }
                     }
                 }
             }

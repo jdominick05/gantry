@@ -988,6 +988,7 @@ pub(super) fn prepare_stage(
         &wqm,
         plan.entry_preheader,
         &unlaunched_masks,
+        stage,
     );
     let pc_rel = crate::spirv::pc_rel::PcRelPlan::build(
         program,

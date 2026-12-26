@@ -5409,7 +5409,13 @@ fn cmp_u32_and_vcc_branch_nonzero_exec_readfirstlane() {
             Some([4, 1, 1]),
             crate::spirv::Stage::Compute,
         );
-        let exec_nz = crate::spirv::exec::exec_known_nonzero(&prog, &wqm, false, &unlaunched);
+        let exec_nz = crate::spirv::exec::exec_known_nonzero(
+            &prog,
+            &wqm,
+            false,
+            &unlaunched,
+            crate::spirv::Stage::Compute,
+        );
         let (rbi, rii) = prog
             .blocks
             .iter()
@@ -5618,7 +5624,13 @@ fn cmp_u32_and_vcc_branch_nonzero_exec_readfirstlane() {
             Some([2, 1, 1]),
             crate::spirv::Stage::Compute,
         );
-        let exec_nz = crate::spirv::exec::exec_known_nonzero(&prog, &wqm, false, &unlaunched);
+        let exec_nz = crate::spirv::exec::exec_known_nonzero(
+            &prog,
+            &wqm,
+            false,
+            &unlaunched,
+            crate::spirv::Stage::Compute,
+        );
         let (rbi, rii) = prog
             .blocks
             .iter()
@@ -5682,7 +5694,13 @@ fn cmp_u32_and_vcc_branch_nonzero_exec_readfirstlane() {
             Some([2, 1, 1]),
             crate::spirv::Stage::Compute,
         );
-        let exec_nz = crate::spirv::exec::exec_known_nonzero(&prog, &wqm, false, &unlaunched);
+        let exec_nz = crate::spirv::exec::exec_known_nonzero(
+            &prog,
+            &wqm,
+            false,
+            &unlaunched,
+            crate::spirv::Stage::Compute,
+        );
         let (rbi, rii) = prog
             .blocks
             .iter()
@@ -5747,7 +5765,13 @@ fn cmp_u32_and_vcc_branch_nonzero_exec_readfirstlane() {
             Some([4, 1, 1]),
             crate::spirv::Stage::Compute,
         );
-        let exec_nz = crate::spirv::exec::exec_known_nonzero(&prog, &wqm, false, &unlaunched);
+        let exec_nz = crate::spirv::exec::exec_known_nonzero(
+            &prog,
+            &wqm,
+            false,
+            &unlaunched,
+            crate::spirv::Stage::Compute,
+        );
         let (rbi, rii) = prog
             .blocks
             .iter()
@@ -5795,6 +5819,109 @@ fn cmp_u32_and_vcc_branch_nonzero_exec_readfirstlane() {
         w[lit] = (rodata - 4) as u32;
         w.extend(RODATA);
         assert_refusal_cfg(&w, 2, wave64, "pc pointer read as data");
+    }
+
+    // Negative F: in Fragment shaders, `wqm.all_active` is HelperOff (covered lanes only),
+    // while `s_cbranch_vccnz` can prove a helper-only mask nonzero; `s_and_saveexec` with
+    // all-active EXEC MUST NOT prove post-op EXEC nonzero in Fragment (for both wave32 & wave64).
+    for (wave64, saveexec_op) in [(false, 0x3C), (true, 0x24)] {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4));
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0
+        let br = w.len();
+        w.push(0);
+        let skip = w.len();
+        w.push(0);
+        let body = w.len();
+        w.push(sop1(saveexec_op, 16, 106)); // s_and_saveexec_b{32,64} with entry EXEC (HelperOff!)
+        w.push(vop2(0x1A, 5, 0x82, 0));
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+        w.push(vop1(0x01, 8, 0x80));
+        w.push(vop2(0x28, 3, 7, 8));
+        w.push(vop1(0x02, 12, 256 + 2));
+        w.push(vop1(0x02, 13, 256 + 3));
+        w.extend(s_load(0, 10, 12, NULL, 0));
+        let end = w.len();
+        w[br] = s_cbranch_vccnz((body - br - 1) as i16);
+        w[skip] = s_branch((end - skip - 1) as i16);
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+
+        let prog = crate::ir::build(&code_bytes(&w), wave64, 1).expect("build");
+        let const_u32 = crate::spirv::exec::collect_const_u32(&prog, true);
+        let types = std::collections::HashMap::new();
+        let mask_high = std::collections::HashSet::new();
+        let frag_wqm = crate::spirv::wqm::analyze_wqm_with(
+            &prog,
+            crate::spirv::Stage::Fragment,
+            false,
+            None,
+            &mask_high,
+            &types,
+        )
+        .expect("frag wqm");
+        let frag_unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            None,
+            crate::spirv::Stage::Fragment,
+        );
+        let frag_nz = crate::spirv::exec::exec_known_nonzero(
+            &prog,
+            &frag_wqm,
+            false,
+            &frag_unlaunched,
+            crate::spirv::Stage::Fragment,
+        );
+        let (rbi, rii) = prog
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.insts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, i)| i.name() == "v_readfirstlane_b32")
+                    .map(|(ii, _)| (bi, ii))
+            })
+            .expect("rfl site");
+        assert!(
+            !frag_nz.is_nonzero_at(rbi, rii),
+            "Fragment s_cbranch_vccnz + s_and_saveexec (wave64={wave64}) must not prove EXEC nonzero"
+        );
+        let comp_wqm = crate::spirv::wqm::analyze_wqm_with(
+            &prog,
+            crate::spirv::Stage::Compute,
+            false,
+            Some([4, 1, 1]),
+            &mask_high,
+            &types,
+        )
+        .expect("compute wqm");
+        let comp_unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            Some([4, 1, 1]),
+            crate::spirv::Stage::Compute,
+        );
+        let comp_nz = crate::spirv::exec::exec_known_nonzero(
+            &prog,
+            &comp_wqm,
+            false,
+            &comp_unlaunched,
+            crate::spirv::Stage::Compute,
+        );
+        assert!(
+            comp_nz.is_nonzero_at(rbi, rii),
+            "Compute s_cbranch_vccnz + s_and_saveexec (wave64={wave64}) must prove EXEC nonzero"
+        );
     }
 
     // Negative E: unguarded v_readfirstlane_b32 after s_and_saveexec_b32 MUST refuse.
@@ -5938,4 +6065,56 @@ fn generalized_zero_pchi_smem_base_and_refusals() {
         S_ENDPGM,
     ];
     assert_refusal(&pc_soffset, 2, "pc pointer arithmetic");
+
+    // Negative F: mixed Heap/Table + data phi masked with `s_and_b32` and paired with
+    // `PcHi { exact_hi: Some(0), vsharp_flags: false }` MUST refuse (must not slip past
+    // `root_ptr_data_phi_allowed` into the plain physical SMEM load).
+    let mut mixed_root_words = Vec::new();
+    mixed_root_words.push(sopc(0x06, 1, 0x80)); // 0: s_cmp_eq_u32 s1, 0
+    mixed_root_words.push(s_cbranch_scc1(2)); // 1: -> arm_ptr (word 4)
+    mixed_root_words.push(sop1(0x03, 2, 1)); // 2: s2 = data (s1)
+    mixed_root_words.push(s_branch(1)); // 3: -> join (word 5)
+    mixed_root_words.push(sop1(0x03, 2, 0)); // 4: s2 = Heap/Table ptr (s0)
+    mixed_root_words.extend([sop2(0x0E, 6, 2, 255), 0xFFFF_FFFC]); // 5-6: s_and_b32 s6, s2, 0xFFFF_FFFC
+    mixed_root_words.push(s_getpc_b64(4)); // 7: s5 = PcHi(0)
+    mixed_root_words.push(sop1(0x03, 7, 5)); // 8: s7 = PcHi(0)
+    mixed_root_words.extend(s_load(0, 8, 6, NULL, 0)); // 9-10: s_load_dword s8, s[6:7], null
+    mixed_root_words.push(S_ENDPGM); // 11
+    let mixed_prog = crate::ir::build(&code_bytes(&mixed_root_words), false, 1).expect("build");
+
+    let heap_root = RootBlock::layout(
+        &[
+            RootShape::Heap(crate::spirv::HeapKind::Resource),
+            RootShape::Constants(1),
+        ],
+        false,
+    )
+    .expect("heap root");
+    let heap_refused = super::root::root_refusal(
+        &mixed_prog,
+        &no_io(),
+        &heap_root,
+        &[
+            (
+                0,
+                SgprBinding::Heap(crate::spirv::HeapBinding::Ptr32 { field: 0 }),
+            ),
+            (1, SgprBinding::Constant { field: 1, dword: 0 }),
+        ],
+    );
+    assert_eq!(heap_refused, "heap pointer read as data");
+
+    let table_root =
+        RootBlock::layout(&[RootShape::Table(1), RootShape::Constants(1)], false)
+            .expect("table root");
+    let table_refused = super::root::root_refusal(
+        &mixed_prog,
+        &no_io(),
+        &table_root,
+        &[
+            (0, SgprBinding::TablePtr32 { field: 0, range: 0 }),
+            (1, SgprBinding::Constant { field: 1, dword: 0 }),
+        ],
+    );
+    assert_eq!(table_refused, "table pointer read as data");
 }

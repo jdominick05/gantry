@@ -85,7 +85,13 @@ impl<'a> FaithfulMeta<'a> {
             |v| classes.get(&v) == Some(&ExecClass::HelperOff),
             exempt_readlane,
         );
-        let exec_nonzero = exec_known_nonzero(program, wqm, entry_preheader, unlaunched_masks);
+        let exec_nonzero = exec_known_nonzero(
+            program,
+            wqm,
+            entry_preheader,
+            unlaunched_masks,
+            super::super::super::Stage::Fragment,
+        );
         let resource_prov = super::super::super::resource_prov::ResourceProvenance::build(
             program,
             entry_preheader,

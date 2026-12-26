@@ -50,6 +50,7 @@ pub(in crate::spirv) fn exec_known_nonzero(
     wqm: &WqmState,
     entry_preheader: bool,
     unlaunched_masks: &UnlaunchedMaskState,
+    stage: super::Stage,
 ) -> ExecKnownNonZero {
     let n = program.blocks.len();
     if n == 0 {
@@ -58,6 +59,10 @@ pub(in crate::spirv) fn exec_known_nonzero(
         };
     }
     let wave64 = program.wave64;
+    // In Fragment shaders `wqm.all_active` is seeded from entry EXEC (covered lanes
+    // only, HelperOff), while `s_cbranch_vccnz` can prove a helper-only mask nonzero;
+    // ANDing the two yields hardware EXEC == 0, so gate the all-active AND clause out.
+    let all_active_is_full_wave = stage != super::Stage::Fragment;
     let exec_lo = Reg::S(crate::ir::EXEC);
     let exec_hi = Reg::S(crate::ir::EXEC + 1);
 
@@ -318,7 +323,7 @@ pub(in crate::spirv) fn exec_known_nonzero(
                             SaveExecOp::Or => exec_in_nz || first_op_nz,
                             SaveExecOp::And => {
                                 (exec_in_nz && src.first().is_some_and(is_all_ones_op))
-                                    || (exec_in_all_active && first_op_nz)
+                                    || (all_active_is_full_wave && exec_in_all_active && first_op_nz)
                             }
                             SaveExecOp::OrN1 => exec_in_nz || src.first().is_some_and(is_zero_op),
                             _ => false,
