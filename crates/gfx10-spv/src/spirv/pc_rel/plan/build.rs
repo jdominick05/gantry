@@ -11,14 +11,508 @@ use super::super::{MAX_RODATA_DWORDS, PcRelPlan, PcVal, SmemPcLoad};
 use super::smem_load_dwords;
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
-use crate::ir::{Inst, Program, Reg, Value};
+use crate::ir::{Inst, M0, Program, Reg, Value};
 use crate::spirv::alu_spec::Ty;
 use crate::spirv::emit_stage::valu_plain_no_mods;
 use crate::spirv::exec::{ExecKnownNonZero, UnlaunchedMaskState};
 use crate::spirv::memory_helpers::{GlobalOp, MubufOp, parse_global};
 use crate::spirv::typed_buffer::{mubuf_op, typed_access};
 use crate::spirv::{is_exec_reg, is_vcc_reg, operands};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+fn strip_exact(pc: PcVal) -> PcVal {
+    match pc {
+        PcVal::PcLo {
+            base_delta, island, ..
+        } => PcVal::PcLo {
+            exact_lo: None,
+            base_delta,
+            has_dyn: true,
+            island,
+        },
+        PcVal::PcHi { vsharp_flags, .. } => PcVal::PcHi {
+            exact_hi: None,
+            vsharp_flags,
+        },
+        other => other,
+    }
+}
+
+fn is_dynamic_pc_val(pc: PcVal) -> bool {
+    matches!(
+        pc,
+        PcVal::PcLo {
+            exact_lo: None,
+            has_dyn: true,
+            ..
+        } | PcVal::PcHi { exact_hi: None, .. }
+    )
+}
+
+fn is_scalar_pc_prop_op(name: &str) -> bool {
+    matches!(
+        name,
+        "s_mov_b32"
+            | "s_mov_b64"
+            | "s_or_b32"
+            | "s_and_b32"
+            | "s_andn2_b32"
+            | "s_bitset0_b32"
+            | "s_bitset1_b32"
+            | "s_add_u32"
+            | "s_sub_u32"
+            | "s_addc_u32"
+            | "s_subb_u32"
+            | "s_add_i32"
+            | "s_sub_i32"
+            | "s_addk_i32"
+            | "s_lshl1_add_u32"
+            | "s_lshl2_add_u32"
+            | "s_lshl3_add_u32"
+            | "s_lshl4_add_u32"
+            | "s_cselect_b32"
+            | "s_cselect_b64"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GuardedUseKind {
+    Pc,
+    PcCarry,
+    LoadedData,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_guarded_rfl_site(
+    program: &Program,
+    types: &HashMap<Value, Ty>,
+    plan: &PcRelPlan,
+    state: &HashMap<Value, PcVal>,
+    vgpr_exec: &HashMap<Value, Option<ExecState>>,
+    inst_uses: &HashMap<Value, Vec<(usize, usize, Reg)>>,
+    phi_uses: &HashMap<Value, Vec<(usize, usize)>>,
+    exec_dom: &mut ExecDom,
+    uses_exec: bool,
+    rfl_dst: Value,
+    ce: ExecState,
+) -> bool {
+    if !uses_exec {
+        return false;
+    }
+    let Some(dst_pc) = state.get(&rfl_dst).copied() else {
+        return false;
+    };
+    if !is_dynamic_pc_val(dst_pc) {
+        return false;
+    }
+    let exec_ok = |uinst: &Inst, exec_dom: &mut ExecDom| -> bool {
+        cur_exec_of_inst(program, uinst).is_some_and(|ue| exec_dom.exec_dominates(ce, ue))
+    };
+    let check_island_pair = |lo_val: Option<PcVal>, hi_val: Option<PcVal>, imm: i32| -> bool {
+        let (
+            Some(PcVal::PcLo {
+                exact_lo,
+                base_delta,
+                island,
+                ..
+            }),
+            Some(PcVal::PcHi {
+                exact_hi,
+                vsharp_flags,
+            }),
+        ) = (lo_val, hi_val)
+        else {
+            return false;
+        };
+        !vsharp_flags
+            && plan
+                .resolve_dynamic_island(exact_lo, exact_hi, base_delta, island, imm)
+                .is_ok()
+    };
+    let mut queue = VecDeque::new();
+    let mut seen = HashSet::new();
+    let mut saw_obs_sink = false;
+    seen.insert((rfl_dst, GuardedUseKind::Pc));
+    queue.push_back((rfl_dst, GuardedUseKind::Pc));
+
+    while let Some((v, kind)) = queue.pop_front() {
+        if let Some(pus) = phi_uses.get(&v) {
+            for &(phi_bi, phi_idx) in pus {
+                let phi = &program.blocks[phi_bi].phis[phi_idx];
+                if is_exec_reg(phi.reg)
+                    || is_vcc_reg(phi.reg)
+                    || phi.reg == Reg::Scc
+                    || phi.reg == Reg::S(M0)
+                {
+                    return false;
+                }
+                if types.get(&phi.value).copied().unwrap_or(Ty::U32) == Ty::Bool {
+                    return false;
+                }
+                match kind {
+                    GuardedUseKind::PcCarry => return false,
+                    GuardedUseKind::Pc => {
+                        let Some(ppc) = state.get(&phi.value).copied() else {
+                            return false;
+                        };
+                        if !is_dynamic_pc_val(ppc) {
+                            return false;
+                        }
+                        if matches!(phi.reg, Reg::V(_)) {
+                            let Some(pe) = vgpr_exec.get(&phi.value).copied().flatten() else {
+                                return false;
+                            };
+                            if !exec_dom.exec_dominates(ce, pe) {
+                                return false;
+                            }
+                        }
+                        if seen.insert((phi.value, GuardedUseKind::Pc)) {
+                            queue.push_back((phi.value, GuardedUseKind::Pc));
+                        }
+                    }
+                    GuardedUseKind::LoadedData => {
+                        if seen.insert((phi.value, GuardedUseKind::LoadedData)) {
+                            queue.push_back((phi.value, GuardedUseKind::LoadedData));
+                        }
+                    }
+                }
+            }
+        }
+        let Some(ius) = inst_uses.get(&v) else {
+            continue;
+        };
+        for &(ubi, uii, ureg) in ius {
+            let uinst = &program.blocks[ubi].insts[uii];
+            let uname = uinst.name();
+            if uname == "s_setpc_b64"
+                || uname == "v_writelane_b32"
+                || uname.starts_with("s_cbranch_")
+                || uinst
+                    .writes
+                    .iter()
+                    .any(|&(r, _)| is_exec_reg(r) || r == Reg::S(M0))
+            {
+                return false;
+            }
+            match kind {
+                GuardedUseKind::PcCarry => {
+                    if ureg != Reg::Scc
+                        || !matches!(uname, "s_addc_u32" | "s_subb_u32")
+                        || uinst.writes.iter().any(|&(r, _)| r == Reg::S(M0))
+                    {
+                        return false;
+                    }
+                    let Some(&(_, dst_val)) = uinst.writes.iter().find(|(r, _)| *r != Reg::Scc)
+                    else {
+                        return false;
+                    };
+                    if !matches!(
+                        state.get(&dst_val).copied(),
+                        Some(PcVal::PcHi { exact_hi: None, .. })
+                    ) {
+                        return false;
+                    }
+                    if seen.insert((dst_val, GuardedUseKind::Pc)) {
+                        queue.push_back((dst_val, GuardedUseKind::Pc));
+                    }
+                }
+                GuardedUseKind::Pc => {
+                    if is_exec_reg(ureg) || is_vcc_reg(ureg) || ureg == Reg::Scc || ureg == Reg::S(M0)
+                    {
+                        return false;
+                    }
+                    if is_scalar_pc_prop_op(uname) {
+                        let v_is_lo = matches!(state.get(&v).copied(), Some(PcVal::PcLo { .. }));
+                        let same_kind = |pc: PcVal| {
+                            if v_is_lo {
+                                matches!(pc, PcVal::PcLo { .. })
+                            } else {
+                                matches!(pc, PcVal::PcHi { .. })
+                            }
+                        };
+                        let writes_dyn_same = uinst
+                            .writes
+                            .iter()
+                            .filter(|(r, _)| *r != Reg::Scc)
+                            .any(|&(_, wv)| {
+                                state
+                                    .get(&wv)
+                                    .copied()
+                                    .is_some_and(|wpc| same_kind(wpc) && is_dynamic_pc_val(wpc))
+                            });
+                        if !writes_dyn_same {
+                            return false;
+                        }
+                        for &(wr, wv) in &uinst.writes {
+                            if wr == Reg::Scc {
+                                if seen.insert((wv, GuardedUseKind::PcCarry)) {
+                                    queue.push_back((wv, GuardedUseKind::PcCarry));
+                                }
+                            } else if let Some(wpc) = state.get(&wv).copied()
+                                && same_kind(wpc)
+                            {
+                                if !is_dynamic_pc_val(wpc) {
+                                    return false;
+                                }
+                                if seen.insert((wv, GuardedUseKind::Pc)) {
+                                    queue.push_back((wv, GuardedUseKind::Pc));
+                                }
+                            }
+                        }
+                    } else if is_vgpr_pc_op(uname) && valu_plain_no_mods(uinst) {
+                        if !exec_ok(uinst, exec_dom) {
+                            return false;
+                        }
+                        let Some(&(_, dst_val)) =
+                            uinst.writes.iter().find(|(r, _)| matches!(r, Reg::V(_)))
+                        else {
+                            return false;
+                        };
+                        if !state
+                            .get(&dst_val)
+                            .copied()
+                            .is_some_and(is_dynamic_pc_val)
+                        {
+                            return false;
+                        }
+                        if seen.insert((dst_val, GuardedUseKind::Pc)) {
+                            queue.push_back((dst_val, GuardedUseKind::Pc));
+                        }
+                    } else if uname == "v_readfirstlane_b32" && valu_plain_no_mods(uinst) {
+                        if !exec_ok(uinst, exec_dom) {
+                            return false;
+                        }
+                        let [(wr, wv)] = uinst.writes.as_slice() else {
+                            return false;
+                        };
+                        if !is_ordinary_scalar_val(*wr, *wv, types)
+                            || !state.get(wv).copied().is_some_and(is_dynamic_pc_val)
+                        {
+                            return false;
+                        }
+                        if seen.insert((*wv, GuardedUseKind::Pc)) {
+                            queue.push_back((*wv, GuardedUseKind::Pc));
+                        }
+                    } else if smem_load_dwords(uname).is_some() {
+                        let Fields::Smem {
+                            base: Operand::Scalar { code: base, .. },
+                            offset: imm,
+                            ..
+                        } = &uinst.fields
+                        else {
+                            return false;
+                        };
+                        if ureg != Reg::S(*base) && ureg != Reg::S(*base + 1) {
+                            return false;
+                        }
+                        let lo_val = uinst.read(Reg::S(*base)).and_then(|val| state.get(&val).copied());
+                        let hi_val = uinst
+                            .read(Reg::S(*base + 1))
+                            .and_then(|val| state.get(&val).copied());
+                        if !matches!(
+                            lo_val,
+                            Some(PcVal::PcLo {
+                                exact_lo: None,
+                                has_dyn: true,
+                                ..
+                            })
+                        ) && !matches!(hi_val, Some(PcVal::PcHi { exact_hi: None, .. }))
+                        {
+                            return false;
+                        }
+                        if !check_island_pair(lo_val, hi_val, *imm & !3) {
+                            return false;
+                        }
+                        for &(_, wv) in &uinst.writes {
+                            if seen.insert((wv, GuardedUseKind::LoadedData)) {
+                                queue.push_back((wv, GuardedUseKind::LoadedData));
+                            }
+                        }
+                    } else if crate::spirv::buffer_load_dwords(uname) != 0 {
+                        let Fields::Smem {
+                            base: Operand::Scalar { code: base, .. },
+                            offset: imm,
+                            ..
+                        } = &uinst.fields
+                        else {
+                            return false;
+                        };
+                        if ureg != Reg::S(*base) && ureg != Reg::S(*base + 1) {
+                            return false;
+                        }
+                        let lo_val = uinst.read(Reg::S(*base)).and_then(|val| state.get(&val).copied());
+                        let hi_val = uinst
+                            .read(Reg::S(*base + 1))
+                            .and_then(|val| state.get(&val).copied());
+                        let (Some(PcVal::PcLo {
+                            exact_lo,
+                            base_delta,
+                            island,
+                            ..
+                        }), Some(PcVal::PcHi { exact_hi, .. })) = (lo_val, hi_val)
+                        else {
+                            return false;
+                        };
+                        if plan
+                            .resolve_dynamic_island(exact_lo, exact_hi, base_delta, island, *imm)
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        for &(_, wv) in &uinst.writes {
+                            if seen.insert((wv, GuardedUseKind::LoadedData)) {
+                                queue.push_back((wv, GuardedUseKind::LoadedData));
+                            }
+                        }
+                    } else if let Some(op) = mubuf_op(uinst)
+                        && typed_access(uinst).is_none()
+                        && matches!(
+                            op,
+                            MubufOp::LoadDwords(_)
+                                | MubufOp::LoadSubword(_)
+                                | MubufOp::LoadSubwordD16 { .. }
+                        )
+                    {
+                        if !exec_ok(uinst, exec_dom) {
+                            return false;
+                        }
+                        let Fields::Buffer {
+                            rsrc: Operand::Scalar { code: rsrc, .. },
+                            offset: imm,
+                            lds: false,
+                            tfe: false,
+                            cache,
+                            ..
+                        } = &uinst.fields
+                        else {
+                            return false;
+                        };
+                        if cache.slc || (ureg != Reg::S(*rsrc) && ureg != Reg::S(*rsrc + 1)) {
+                            return false;
+                        }
+                        let lo_val = uinst
+                            .read(Reg::S(*rsrc))
+                            .and_then(|val| state.get(&val).copied());
+                        let hi_val = uinst
+                            .read(Reg::S(*rsrc + 1))
+                            .and_then(|val| state.get(&val).copied());
+                        let (Some(PcVal::PcLo {
+                            exact_lo,
+                            base_delta,
+                            island,
+                            ..
+                        }), Some(PcVal::PcHi { exact_hi, .. })) = (lo_val, hi_val)
+                        else {
+                            return false;
+                        };
+                        if plan
+                            .resolve_dynamic_island(
+                                exact_lo,
+                                exact_hi,
+                                base_delta,
+                                island,
+                                i32::from(*imm),
+                            )
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        saw_obs_sink = true;
+                        for &(_, wv) in &uinst.writes {
+                            if seen.insert((wv, GuardedUseKind::LoadedData)) {
+                                queue.push_back((wv, GuardedUseKind::LoadedData));
+                            }
+                        }
+                    } else if let Some(op) = parse_global(uname)
+                        && matches!(op, GlobalOp::LoadDwords(_) | GlobalOp::LoadSubword(_))
+                    {
+                        if !exec_ok(uinst, exec_dom) {
+                            return false;
+                        }
+                        let Fields::Flat {
+                            addr,
+                            saddr: Some(Operand::Scalar { code: saddr, .. }),
+                            offset: imm,
+                            lds: false,
+                            cache,
+                            ..
+                        } = &uinst.fields
+                        else {
+                            return false;
+                        };
+                        if cache.slc {
+                            return false;
+                        }
+                        let (lo_val, hi_val, reg_ok) = if *saddr != NULL {
+                            (
+                                uinst
+                                    .read(Reg::S(*saddr))
+                                    .and_then(|val| state.get(&val).copied()),
+                                uinst
+                                    .read(Reg::S(*saddr + 1))
+                                    .and_then(|val| state.get(&val).copied()),
+                                ureg == Reg::S(*saddr) || ureg == Reg::S(*saddr + 1),
+                            )
+                        } else if let Some(Operand::Vector { reg, dwords: 2 }) = *addr {
+                            (
+                                uinst
+                                    .read(Reg::V(reg))
+                                    .and_then(|val| state.get(&val).copied()),
+                                uinst
+                                    .read(Reg::V(reg + 1))
+                                    .and_then(|val| state.get(&val).copied()),
+                                ureg == Reg::V(reg) || ureg == Reg::V(reg + 1),
+                            )
+                        } else {
+                            return false;
+                        };
+                        if !reg_ok || !check_island_pair(lo_val, hi_val, i32::from(*imm)) {
+                            return false;
+                        }
+                        saw_obs_sink = true;
+                        for &(_, wv) in &uinst.writes {
+                            if seen.insert((wv, GuardedUseKind::LoadedData)) {
+                                queue.push_back((wv, GuardedUseKind::LoadedData));
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                GuardedUseKind::LoadedData => {
+                    if let Some(ue) = cur_exec_of_inst(program, uinst) {
+                        if !exec_dom.exec_dominates(ce, ue) {
+                            return false;
+                        }
+                        saw_obs_sink = true;
+                        // Vector instructions writing scalars (e.g. v_cmp_* or
+                        // v_readfirstlane_b32) may feed branches or EXEC ops.
+                        for &(wr, wv) in &uinst.writes {
+                            if matches!(wr, Reg::S(_) | Reg::Scc)
+                                && seen.insert((wv, GuardedUseKind::LoadedData))
+                            {
+                                queue.push_back((wv, GuardedUseKind::LoadedData));
+                            }
+                        }
+                    } else if matches!(uinst.fields, Fields::Sop { .. }) {
+                        // Pure scalar ALU/copy/compare: propagate to all scalar
+                        // outputs (including SCC, so any branch/EXEC use fails).
+                        for &(_, wv) in &uinst.writes {
+                            if seen.insert((wv, GuardedUseKind::LoadedData)) {
+                                queue.push_back((wv, GuardedUseKind::LoadedData));
+                            }
+                        }
+                    } else {
+                        // Non-dynamic/non-PC scalar memory, branch, sendmsg, or
+                        // unguarded export.
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    saw_obs_sink
+}
 
 fn meet_pc(a: PcVal, b: PcVal) -> PcVal {
     match (a, b) {
@@ -74,6 +568,7 @@ impl PcRelPlan {
         hi_all_active: &HashSet<Value>,
         unlaunched_masks: &UnlaunchedMaskState,
         exec_known_nonzero: &ExecKnownNonZero,
+        uninit_entry_sgprs: &HashSet<Value>,
     ) -> Result<Self, ShaderError> {
         let has_getpc = program
             .blocks
@@ -157,6 +652,7 @@ impl PcRelPlan {
             used_vgpr_pc: HashSet::new(),
             dead_pc_old_dst: HashMap::new(),
             disjoint_mixed_phis: HashMap::new(),
+            guarded_rfl_sites: HashSet::new(),
             vgpr_write_exec: HashMap::new(),
             exec_sub_of: HashMap::new(),
             exec_alias: exec_dom.alias.clone(),
@@ -167,10 +663,29 @@ impl PcRelPlan {
             rodata_span: None,
         };
 
-        let mut state: HashMap<Value, PcVal> = HashMap::new();
-        let mut scc_carry: HashMap<Value, Option<u32>> = HashMap::new();
-        let mut vec_carry: HashMap<Value, Option<(u32, Option<ExecState>)>> = HashMap::new();
-        let mut vgpr_exec: HashMap<Value, Option<ExecState>> = HashMap::new();
+        let mut inst_uses: HashMap<Value, Vec<(usize, usize, Reg)>> = HashMap::new();
+        let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+        for (bi, block) in program.blocks.iter().enumerate() {
+            for (pi, phi) in block.phis.iter().enumerate() {
+                for &arg in &phi.args {
+                    phi_uses.entry(arg).or_default().push((bi, pi));
+                }
+            }
+            for (ii, inst) in block.insts.iter().enumerate() {
+                for &(reg, val) in &inst.reads {
+                    inst_uses.entry(val).or_default().push((bi, ii, reg));
+                }
+            }
+        }
+
+        let mut rejected_guarded_rfl: HashSet<(usize, usize)> = HashSet::new();
+        let (state, vgpr_exec, guarded_rfl_sites) = loop {
+            let mut state: HashMap<Value, PcVal> = HashMap::new();
+            let mut scc_carry: HashMap<Value, Option<u32>> = HashMap::new();
+            let mut vec_carry: HashMap<Value, Option<(u32, Option<ExecState>)>> = HashMap::new();
+            let mut vgpr_exec: HashMap<Value, Option<ExecState>> = HashMap::new();
+            let mut guarded_rfl_candidates: HashMap<(usize, usize), (Value, ExecState)> =
+                HashMap::new();
 
         for block in &program.blocks {
             for phi in &block.phis {
@@ -279,45 +794,64 @@ impl PcRelPlan {
             changed = false;
             for (bi, block) in program.blocks.iter().enumerate() {
                 for phi in &block.phis {
+                    let is_scalar_u32_ordinary_phi =
+                        matches!(phi.reg, Reg::S(code) if code < crate::ir::VCC)
+                            && types.get(&phi.value).copied().unwrap_or(Ty::U32) == Ty::U32;
                     let mut next = PcVal::Top;
                     let mut phi_exec: Option<Option<ExecState>> = None;
                     let mut exec_conflict = false;
+                    let mut saw_uninit = false;
+                    let mut saw_pc = false;
+                    let mut saw_top = false;
+                    let mut saw_other_non_pc = false;
+                    let mut join_arm = |arg: Value,
+                                        next: &mut PcVal,
+                                        phi_exec: &mut Option<Option<ExecState>>,
+                                        exec_conflict: &mut bool| {
+                        let arg_pc = state_of(&state, arg);
+                        if is_scalar_u32_ordinary_phi
+                            && arg_pc == PcVal::Bottom
+                            && uninit_entry_sgprs.contains(&arg)
+                        {
+                            saw_uninit = true;
+                            return;
+                        }
+                        match arg_pc {
+                            PcVal::Top => saw_top = true,
+                            PcVal::PcLo { .. } | PcVal::PcHi { .. } => saw_pc = true,
+                            PcVal::Bottom => saw_other_non_pc = true,
+                        }
+                        *next = meet_pc(*next, arg_pc);
+                        if matches!(arg_pc, PcVal::PcLo { .. } | PcVal::PcHi { .. }) {
+                            let ae = vgpr_exec
+                                .get(&arg)
+                                .copied()
+                                .flatten()
+                                .map(|es| canon_exec_state(&exec_dom.alias, es));
+                            match *phi_exec {
+                                None => *phi_exec = Some(ae),
+                                Some(prev) if prev == ae => {}
+                                Some(_) => *exec_conflict = true,
+                            }
+                        }
+                    };
                     if entry_preheader
                         && bi == 0
                         && let Some((_, entry_arg)) =
                             program.inputs.iter().find(|(reg, _)| *reg == phi.reg)
                     {
-                        let arg_pc = state_of(&state, *entry_arg);
-                        next = meet_pc(next, arg_pc);
-                        if matches!(arg_pc, PcVal::PcLo { .. } | PcVal::PcHi { .. }) {
-                            let ae = vgpr_exec
-                                .get(entry_arg)
-                                .copied()
-                                .flatten()
-                                .map(|es| canon_exec_state(&exec_dom.alias, es));
-                            match phi_exec {
-                                None => phi_exec = Some(ae),
-                                Some(prev) if prev == ae => {}
-                                Some(_) => exec_conflict = true,
-                            }
-                        }
+                        join_arm(*entry_arg, &mut next, &mut phi_exec, &mut exec_conflict);
                     }
                     for &arg in &phi.args {
                         if arg != phi.value {
-                            let arg_pc = state_of(&state, arg);
-                            next = meet_pc(next, arg_pc);
-                            if matches!(arg_pc, PcVal::PcLo { .. } | PcVal::PcHi { .. }) {
-                                let ae = vgpr_exec
-                                    .get(&arg)
-                                    .copied()
-                                    .flatten()
-                                    .map(|es| canon_exec_state(&exec_dom.alias, es));
-                                match phi_exec {
-                                    None => phi_exec = Some(ae),
-                                    Some(prev) if prev == ae => {}
-                                    Some(_) => exec_conflict = true,
-                                }
-                            }
+                            join_arm(arg, &mut next, &mut phi_exec, &mut exec_conflict);
+                        }
+                    }
+                    if is_scalar_u32_ordinary_phi && saw_uninit && !saw_other_non_pc {
+                        if saw_pc {
+                            next = strip_exact(next);
+                        } else if !saw_top {
+                            next = PcVal::Bottom;
                         }
                     }
                     if exec_conflict {
@@ -794,26 +1328,53 @@ impl PcRelPlan {
                             let cur_exec = cur_exec_of(inst);
                             let src_exec = operand_value(inst, src)
                                 .and_then(|v| vgpr_exec.get(&v).copied().flatten());
-                            let exec_ok = match (src_exec, cur_exec) {
-                                (None, _) => true,
+                            let (exec_ok, try_guarded_exec) = match (src_exec, cur_exec) {
+                                (None, _) => (true, None),
                                 (Some(se), Some(ce)) => {
-                                    exec_dom.exec_dominates(se, ce)
-                                        && (is_state_all_active(ce)
-                                            || nonempty_exec.is_nonempty_at(
-                                                bi,
-                                                ii,
-                                                canon_exec_state(&exec_dom.alias, ce),
-                                            )
-                                            || exec_known_nonzero.is_nonzero_at(bi, ii))
+                                    if !exec_dom.exec_dominates(se, ce) {
+                                        (false, None)
+                                    } else if is_state_all_active(ce)
+                                        || nonempty_exec.is_nonempty_at(
+                                            bi,
+                                            ii,
+                                            canon_exec_state(&exec_dom.alias, ce),
+                                        )
+                                        || exec_known_nonzero.is_nonzero_at(bi, ii)
+                                    {
+                                        (true, None)
+                                    } else {
+                                        (false, Some(ce))
+                                    }
                                 }
-                                (Some(_), None) => false,
+                                (Some(_), None) => (false, None),
                             };
                             let next = if exec_ok
                                 && !is_mask_op(inst, src, types)
                                 && let Some(pc) = operand_pc_val(inst, src, &state)
                             {
+                                guarded_rfl_candidates.remove(&(bi, ii));
                                 pc
+                            } else if let Some(ce) = try_guarded_exec
+                                && !rejected_guarded_rfl.contains(&(bi, ii))
+                                && !is_mask_op(inst, src, types)
+                                && let Some(pc) = operand_pc_val(inst, src, &state)
+                            {
+                                match pc {
+                                    PcVal::PcLo { .. } | PcVal::PcHi { .. } => {
+                                        guarded_rfl_candidates.insert((bi, ii), (*dst_val, ce));
+                                        strip_exact(pc)
+                                    }
+                                    PcVal::Top => {
+                                        guarded_rfl_candidates.remove(&(bi, ii));
+                                        PcVal::Top
+                                    }
+                                    PcVal::Bottom => {
+                                        guarded_rfl_candidates.remove(&(bi, ii));
+                                        PcVal::Bottom
+                                    }
+                                }
                             } else {
+                                guarded_rfl_candidates.remove(&(bi, ii));
                                 PcVal::Bottom
                             };
                             set_scalar(*dst_val, next, &mut state, &mut changed);
@@ -1208,10 +1769,38 @@ impl PcRelPlan {
             }
         }
 
+            let mut any_rejected = false;
+            let mut validated_guarded = HashSet::new();
+            for (&site, &(rfl_dst, ce)) in &guarded_rfl_candidates {
+                if validate_guarded_rfl_site(
+                    program,
+                    types,
+                    &plan,
+                    &state,
+                    &vgpr_exec,
+                    &inst_uses,
+                    &phi_uses,
+                    &mut exec_dom,
+                    uses_exec,
+                    rfl_dst,
+                    ce,
+                ) {
+                    validated_guarded.insert(site);
+                } else {
+                    rejected_guarded_rfl.insert(site);
+                    any_rejected = true;
+                }
+            }
+            if !any_rejected {
+                break (state, vgpr_exec, validated_guarded);
+            }
+        };
+
         plan.values = state
             .into_iter()
             .filter(|&(_, v)| matches!(v, PcVal::PcLo { .. } | PcVal::PcHi { .. }))
             .collect();
+        plan.guarded_rfl_sites = guarded_rfl_sites;
         plan.vgpr_write_exec = vgpr_exec
             .into_iter()
             .filter_map(|(k, v)| v.filter(|_| plan.values.contains_key(&k)).map(|ev| (k, ev)))

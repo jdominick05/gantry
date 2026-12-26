@@ -1285,6 +1285,12 @@ impl StageEmit<'_> {
             }
             None => {}
         }
+        if self.pc_rel.is_pc(phi.value)
+            && self.ty(phi.value) == Ty::U32
+            && self.scratch_undef_sgprs.contains(&arg)
+        {
+            return Ok(self.zero);
+        }
         if self.values.contains(&arg) {
             return self.slot(arg, offset);
         }

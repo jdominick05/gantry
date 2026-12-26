@@ -68,6 +68,7 @@ pub(super) struct PcRelPlan {
     used_vgpr_pc: HashSet<Value>,
     dead_pc_old_dst: HashMap<(usize, usize, u8), Option<Value>>,
     disjoint_mixed_phis: HashMap<Value, HashMap<Value, Value>>,
+    guarded_rfl_sites: HashSet<(usize, usize)>,
     vgpr_write_exec: HashMap<Value, ExecState>,
     exec_sub_of: HashMap<Value, HashSet<Value>>,
     exec_alias: HashMap<Value, Value>,
