@@ -1171,8 +1171,8 @@ impl StageEmit<'_> {
         if code < crate::ir::VCC {
             return (ty == Ty::U32 && arg_ty == Ty::Bool) || (ty == Ty::Bool && arg_ty == Ty::U32);
         }
-        if is_vcc_reg(phi.reg) {
-            if ty == Ty::U32 && arg_ty == Ty::Bool {
+        if is_vcc_reg(phi.reg) || is_exec_reg(phi.reg) {
+            if is_vcc_reg(phi.reg) && ty == Ty::U32 && arg_ty == Ty::Bool {
                 return true;
             }
             if ty == Ty::Bool && arg_ty == Ty::U32 {
@@ -1185,11 +1185,7 @@ impl StageEmit<'_> {
                     return false;
                 }
                 if self.program.wave64 {
-                    let partner_code = if code == crate::ir::VCC {
-                        crate::ir::VCC + 1
-                    } else {
-                        crate::ir::VCC
-                    };
+                    let partner_code = code ^ 1;
                     let partner = block
                         .phis
                         .iter()

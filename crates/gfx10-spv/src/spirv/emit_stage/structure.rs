@@ -1570,7 +1570,7 @@ impl StageEmit<'_> {
             } else if self.ty(arg) == Ty::U32
                 && self.ty(phi.value) == Ty::Bool
                 && let Reg::S(code) = phi.reg
-                && (code < crate::ir::VCC || is_vcc_reg(phi.reg))
+                && (code < crate::ir::VCC || is_vcc_reg(phi.reg) || is_exec_reg(phi.reg))
             {
                 if self.program.wave64 {
                     if code % 2 == 0 {
