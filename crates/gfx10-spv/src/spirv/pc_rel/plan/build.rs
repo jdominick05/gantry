@@ -14,7 +14,7 @@ use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
 use crate::spirv::alu_spec::Ty;
 use crate::spirv::emit_stage::valu_plain_no_mods;
-use crate::spirv::exec::UnlaunchedMaskState;
+use crate::spirv::exec::{ExecKnownNonZero, UnlaunchedMaskState};
 use crate::spirv::memory_helpers::{GlobalOp, MubufOp, parse_global};
 use crate::spirv::typed_buffer::{mubuf_op, typed_access};
 use crate::spirv::{is_exec_reg, is_vcc_reg, operands};
@@ -73,6 +73,7 @@ impl PcRelPlan {
         all_active: &HashSet<Value>,
         hi_all_active: &HashSet<Value>,
         unlaunched_masks: &UnlaunchedMaskState,
+        exec_known_nonzero: &ExecKnownNonZero,
     ) -> Result<Self, ShaderError> {
         let has_getpc = program
             .blocks
@@ -802,7 +803,8 @@ impl PcRelPlan {
                                                 bi,
                                                 ii,
                                                 canon_exec_state(&exec_dom.alias, ce),
-                                            ))
+                                            )
+                                            || exec_known_nonzero.is_nonzero_at(bi, ii))
                                 }
                                 (Some(_), None) => false,
                             };
@@ -1572,6 +1574,7 @@ impl PcRelPlan {
             all_active,
             hi_all_active,
             &nonempty_exec,
+            exec_known_nonzero,
             &plan,
             &mut exec_dom,
         );

@@ -233,13 +233,7 @@ impl StageEmit<'_> {
                     what: "address component is not defined",
                 });
             }
-            let hi_is_pc_zero = matches!(
-                self.pc_rel.get(hi_val),
-                Some(crate::spirv::pc_rel::PcVal::PcHi {
-                    exact_hi: Some(0),
-                    vsharp_flags: false,
-                })
-            );
+            let hi_is_pc_zero = self.is_pc_zero_hi(hi_val);
             if !hi_is_pc_zero {
                 if let Some(class) = self.root_ptrs.get(&hi_val) {
                     return Err(ShaderError::Unsupported {
@@ -260,6 +254,37 @@ impl StageEmit<'_> {
                 .ok_or(ShaderError::Malformed("table pointer missing push address"))?;
             let lo = self.mask_dword(writer, lo, 0xFFFF_FFFC, at)?;
             self.pack_u64(writer, lo, hi)
+        } else if self.is_non_pc_base_with_pc_zero_hi(inst, base) {
+            let hi_val = inst.read(Reg::S(base_hi)).ok_or(ShaderError::Unsupported {
+                offset: at,
+                what: "address component",
+            })?;
+            if !defined.contains(&hi_val) || self.scratch_undef_sgprs.contains(&hi_val) {
+                return Err(ShaderError::Unsupported {
+                    offset: at,
+                    what: "address component is not defined",
+                });
+            }
+            let lo_val = inst.read(Reg::S(base)).ok_or(ShaderError::Unsupported {
+                offset: at,
+                what: "address component",
+            })?;
+            if !defined.contains(&lo_val) || self.scratch_undef_sgprs.contains(&lo_val) {
+                return Err(ShaderError::Unsupported {
+                    offset: at,
+                    what: "address component is not defined",
+                });
+            }
+            if self.ty(lo_val) == Ty::Bool {
+                return Err(ShaderError::Unsupported {
+                    offset: at,
+                    what: "raw mask read",
+                });
+            }
+            let low = self.slot(lo_val, at)?;
+            let low = self.coerce(writer, low, self.ty(lo_val), Ty::U32);
+            let low = self.mask_dword(writer, low, 0xFFFF_FFFC, at)?;
+            self.pack_u64(writer, low, self.zero)
         } else {
             if let Some(class) = inst
                 .read(Reg::S(base_hi))
