@@ -69,6 +69,13 @@ impl StageEmit<'_> {
         ty: Ty,
     ) -> Result<(), ShaderError> {
         let offset = inst.machine.offset;
+        if !self.uses_exec {
+            return Ok(());
+        }
+        if self.can_elide_exec_select(inst) {
+            self.put(writer, dst, new_id, ty, ty);
+            return Ok(());
+        }
         let Some(exec) = self.exec_mask(writer, defined, inst)? else {
             return Ok(());
         };
@@ -118,6 +125,10 @@ impl StageEmit<'_> {
                 self.coerce(writer, self.slot(old, offset)?, self.ty(old), ty)
             }
         };
+        if new_id == old_id {
+            self.put(writer, dst, new_id, ty, ty);
+            return Ok(());
+        }
         writer.op(OP_SELECT, &[self.type_id(ty), dst, exec, new_id, old_id]);
         Ok(())
     }

@@ -2913,6 +2913,60 @@ fn assert_no_pc_const_in_select_old_dst(words: &[u32], pc4_lit: u32) {
     }
 }
 
+/// Like [`assert_no_pc_const_in_select_old_dst`], scoped to `OpSelect`s whose
+/// true arm is a load call result (for tests that legitimately pass a live PC
+/// pointer through `v_cndmask_b32` before an in-place load).
+fn assert_no_pc_const_in_load_select_old_dst(words: &[u32], pc4_lit: u32) {
+    const OP_TYPE_INT: u32 = 21;
+    let mut u32_ty = None;
+    let mut f32_ty = None;
+    let mut pc_ids = std::collections::HashSet::new();
+    let mut call_ids = std::collections::HashSet::new();
+    let mut saw_load_select = 0usize;
+    for (op, ops) in instructions(words) {
+        match op {
+            OP_TYPE_INT if ops.get(1) == Some(&32) && ops.get(2) == Some(&0) => {
+                u32_ty = ops.first().copied();
+            }
+            OP_TYPE_FLOAT if ops.get(1) == Some(&32) => {
+                f32_ty = ops.first().copied();
+            }
+            OP_CONSTANT if Some(ops[0]) == u32_ty && ops.len() >= 3 && ops[2] == pc4_lit => {
+                pc_ids.insert(ops[1]);
+            }
+            OP_COPY_OBJECT if ops.len() >= 3 && pc_ids.contains(&ops[2]) => {
+                pc_ids.insert(ops[1]);
+            }
+            OP_IADD if ops.len() >= 4 && (pc_ids.contains(&ops[2]) || pc_ids.contains(&ops[3])) => {
+                pc_ids.insert(ops[1]);
+            }
+            OP_BITCAST if ops.len() >= 3 && pc_ids.contains(&ops[2]) => {
+                pc_ids.insert(ops[1]);
+            }
+            OP_FUNCTION_CALL if ops.len() >= 3 => {
+                call_ids.insert(ops[1]);
+            }
+            OP_SELECT
+                if (Some(ops[0]) == u32_ty || Some(ops[0]) == f32_ty)
+                    && ops.len() >= 5
+                    && call_ids.contains(&ops[3]) =>
+            {
+                saw_load_select += 1;
+                assert!(
+                    !pc_ids.contains(&ops[4]),
+                    "synthetic PC SSA value {} leaked into load OpSelect old_dst operand",
+                    ops[4]
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_load_select >= 2,
+        "expected load OpSelects for global_load_dwordx2"
+    );
+}
+
 #[test]
 fn dead_old_dst_inplace_global_load_wave32_and_wave64() {
     const RODATA: [u32; 6] = [
@@ -2961,7 +3015,7 @@ fn dead_old_dst_inplace_global_load_wave32_and_wave64() {
         };
         let (module, mem) =
             run_compute_wave_cfg(name, &words, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
-        assert_no_pc_const_in_select_old_dst(&module.words, 20);
+        assert_no_pc_const_in_load_select_old_dst(&module.words, 20);
         for lane in 0..4usize {
             let base = OUT + 8 * lane as u64;
             let (exp_lo, exp_hi) = match lane {

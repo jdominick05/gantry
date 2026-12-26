@@ -173,6 +173,10 @@ impl StageEmit<'_> {
             });
         };
         let dst = self.slot(value, offset)?;
+        if mask_id == self.true_id {
+            self.put(writer, dst, new_id, ty, ty);
+            return Ok(());
+        }
         let old_id = if let Reg::V(r) = reg
             && let Some(repl_opt) = self.pc_rel.dead_pc_old_dst_repl(self.current_site.get(), r)
         {
@@ -211,6 +215,10 @@ impl StageEmit<'_> {
                 self.coerce(writer, self.slot(old, offset)?, self.ty(old), ty)
             }
         };
+        if new_id == old_id {
+            self.put(writer, dst, new_id, ty, ty);
+            return Ok(());
+        }
         writer.op(OP_SELECT, &[self.type_id(ty), dst, mask_id, new_id, old_id]);
         Ok(())
     }

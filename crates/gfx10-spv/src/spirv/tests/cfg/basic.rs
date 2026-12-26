@@ -381,8 +381,8 @@ fn a_break_and_continue_under_a_mask_structure() {
     let ops = opcodes(&module.words);
     assert_eq!(ops.iter().filter(|&&op| op == OP_LOOP_MERGE).count(), 1);
     assert!(
-        ops.iter().filter(|&&op| op == OP_SELECT).count() >= 3,
-        "the loop-carried v1 and the two masked writes"
+        ops.iter().filter(|&&op| op == OP_SELECT).count() >= 2,
+        "the two masked writes under the narrowed EXEC mask (entry v1 = 0 elides OpSelect)"
     );
     // The loop-carried v1 phi and the loop counter phi.
     assert_eq!(ops.iter().filter(|&&op| op == OP_PHI).count(), 3);

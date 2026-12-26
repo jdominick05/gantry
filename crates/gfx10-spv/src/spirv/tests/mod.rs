@@ -44,6 +44,7 @@ mod pos_outputs;
 mod root;
 mod scc;
 mod setreg;
+mod ssa_opt;
 mod stage;
 mod static_sampler;
 mod tbuffer;

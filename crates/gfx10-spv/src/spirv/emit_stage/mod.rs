@@ -326,11 +326,44 @@ pub(super) fn emit_stage_with_emit_options(
     let header = header::reserve_and_write_header(&mut writer, program, config, &mut setup);
     let decls = decls::emit_declarations(&mut writer, program, &setup, header);
 
+    let (all_active, hi_all_active) = augment_all_active(
+        program,
+        &setup.wqm.all_active,
+        &setup.mask_high,
+        setup.plan.entry_preheader,
+    );
     let mut read_blocks: HashMap<Value, Vec<usize>> = HashMap::new();
     let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
     for (bi, block) in program.blocks.iter().enumerate() {
         for inst in &block.insts {
-            for &(_, v) in &inst.reads {
+            let elide_old = !setup.keeps_old
+                || (!setup.efem_entry_exec
+                    && dpp_of(inst).is_none()
+                    && exec_is_all_active(
+                        program,
+                        inst,
+                        setup.uses_exec,
+                        &all_active,
+                        &hi_all_active,
+                    )
+                    && !old_value_flows(
+                        program,
+                        inst,
+                        setup.uses_exec,
+                        &all_active,
+                        &hi_all_active,
+                    ));
+            for &(reg, v) in &inst.reads {
+                if !setup.uses_exec && is_exec_reg(reg) {
+                    continue;
+                }
+                if elide_old
+                    && let Reg::V(r) = reg
+                    && !uses_destination(program, inst, r)
+                    && inst.writes.iter().any(|(w, _)| *w == Reg::V(r))
+                {
+                    continue;
+                }
                 let list = read_blocks.entry(v).or_default();
                 if list.last() != Some(&bi) {
                     list.push(bi);
@@ -343,6 +376,29 @@ pub(super) fn emit_stage_with_emit_options(
             }
             for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
                 phi_uses.entry(arg).or_default().push((bi, pred));
+            }
+        }
+    }
+
+    let mut slot_pre_referenced: std::collections::HashSet<Value> =
+        std::collections::HashSet::new();
+    for (i, lp) in setup.plan.loops.iter().enumerate() {
+        if setup.plan.needs_continue_phis(i) {
+            continue;
+        }
+        let latch = lp.latches[0];
+        let header = &program.blocks[lp.header];
+        for phi in &header.phis {
+            if !setup.live.contains(&phi.value) || setup.root_ptrs.contains_key(&phi.value) {
+                continue;
+            }
+            if decls.casts.contains_key(&(latch, lp.header, phi.value)) {
+                continue;
+            }
+            for (&pred, &arg) in header.preds.iter().zip(&phi.args) {
+                if pred == latch && arg != phi.value {
+                    slot_pre_referenced.insert(setup.pc_rel.mixed_phi_arg(phi.value, arg));
+                }
             }
         }
     }
@@ -473,6 +529,7 @@ pub(super) fn emit_stage_with_emit_options(
         false_id: decls.false_id,
         vec3_type: decls.vec3_type,
         live: &setup.live,
+        slot_pre_referenced: &slot_pre_referenced,
         read_blocks: &read_blocks,
         phi_uses: &phi_uses,
         values: &setup.values,
@@ -486,6 +543,10 @@ pub(super) fn emit_stage_with_emit_options(
         subgroup_lane: decls.header.subgroup_lane,
         helper_invocation: decls.header.helper_invocation,
         uses_exec: setup.uses_exec,
+        all_active: &all_active,
+        hi_all_active: &hi_all_active,
+        bitcast_cache: std::cell::RefCell::new(HashMap::new()),
+        phi_dedup_cache: std::cell::RefCell::new(HashMap::new()),
         split_wave64_exec: setup.split_wave64_exec,
         efem_entry_exec: setup.efem_entry_exec,
         entry_exec_id: std::cell::Cell::new(None),
@@ -716,6 +777,10 @@ pub(super) struct StageEmit<'a> {
     group_ids: &'a [(Value, u8)],
     index_constants: &'a [u32],
     live: &'a std::collections::HashSet<Value>,
+    /// Values whose pre-allocated `slot` id is already referenced by a
+    /// single-latch loop header's `OpPhi` before their defining block is
+    /// emitted; collapsing them must not skip defining that slot id.
+    slot_pre_referenced: &'a std::collections::HashSet<Value>,
     read_blocks: &'a HashMap<Value, Vec<usize>>,
     phi_uses: &'a HashMap<Value, Vec<(usize, usize)>>,
     values: &'a std::collections::HashSet<Value>,
@@ -762,6 +827,14 @@ pub(super) struct StageEmit<'a> {
     /// Whether any instruction changes or tests EXEC. When none does, entry's
     /// `true` is the only value it has, so vector writes stay unconditional.
     uses_exec: bool,
+    all_active: &'a std::collections::HashSet<Value>,
+    hi_all_active: &'a std::collections::HashSet<Value>,
+    /// Per-block `OpBitcast` cache cleared at every `OpLabel` (and after
+    /// instructions that emit inline labels), keyed by `(src_id, dst_type_id)`.
+    bitcast_cache: std::cell::RefCell<HashMap<(u32, u32), u32>>,
+    /// Per-block `OpPhi` deduplication cache cleared at every `OpLabel`,
+    /// keyed by `(result_type_id, sorted (pred_label, val_id) edges)`.
+    phi_dedup_cache: std::cell::RefCell<HashMap<(u32, Vec<(u32, u32)>), u32>>,
     /// Wave64 non-Fragment split-half 32-bit `EXEC_LO` / `EXEC_HI` mode.
     split_wave64_exec: bool,
     /// Exact Fragment Entry-EXEC Mode: entry EXEC is `!HelperInvocation`.
@@ -997,14 +1070,75 @@ impl StageEmit<'_> {
         Ok(self.coerce(writer, self.slot(value, offset)?, self.ty(value), want))
     }
 
+    pub(super) fn reset_block_caches(&self) {
+        self.bitcast_cache.borrow_mut().clear();
+        self.phi_dedup_cache.borrow_mut().clear();
+    }
+
+    pub(super) fn can_elide_exec_select(&self, inst: &Inst) -> bool {
+        !self.efem_entry_exec
+            && exec_is_all_active(
+                self.program,
+                inst,
+                self.uses_exec,
+                self.all_active,
+                self.hi_all_active,
+            )
+            && !old_value_flows(
+                self.program,
+                inst,
+                self.uses_exec,
+                self.all_active,
+                self.hi_all_active,
+            )
+    }
+
+    pub(super) fn trivial_phi_value(self_id: Option<u32>, edges: &[(u32, u32)]) -> Option<u32> {
+        let mut unique: Option<u32> = None;
+        for &(val, _) in edges {
+            if Some(val) == self_id {
+                continue;
+            }
+            match unique {
+                None => unique = Some(val),
+                Some(prev) if prev == val => {}
+                Some(_) => return None,
+            }
+        }
+        unique
+    }
+
+    pub(super) fn lookup_cached_phi(&self, ty_id: u32, edges: &[(u32, u32)]) -> Option<u32> {
+        let mut key_edges = edges.to_vec();
+        key_edges.sort_unstable_by_key(|&(v, lbl)| (lbl, v));
+        self.phi_dedup_cache
+            .borrow()
+            .get(&(ty_id, key_edges))
+            .copied()
+    }
+
+    pub(super) fn record_cached_phi(&self, ty_id: u32, edges: &[(u32, u32)], result: u32) {
+        let mut key_edges = edges.to_vec();
+        key_edges.sort_unstable_by_key(|&(v, lbl)| (lbl, v));
+        self.phi_dedup_cache
+            .borrow_mut()
+            .entry((ty_id, key_edges))
+            .or_insert(result);
+    }
+
     fn coerce(&self, writer: &mut Writer, id: u32, from: Ty, to: Ty) -> u32 {
         if from == to {
             return id;
         }
         match (from, to) {
             (Ty::U32, Ty::F32) | (Ty::F32, Ty::U32) => {
+                let to_ty = self.type_id(to);
+                if let Some(&cached) = self.bitcast_cache.borrow().get(&(id, to_ty)) {
+                    return cached;
+                }
                 let result = writer.id();
-                writer.op(OP_BITCAST, &[self.type_id(to), result, id]);
+                writer.op(OP_BITCAST, &[to_ty, result, id]);
+                self.bitcast_cache.borrow_mut().insert((id, to_ty), result);
                 result
             }
             (Ty::U32, Ty::Bool) => {
@@ -1108,6 +1242,13 @@ impl StageEmit<'_> {
         ty: Ty,
     ) -> Result<(), ShaderError> {
         let offset = inst.machine.offset;
+        if !self.uses_exec {
+            return Ok(());
+        }
+        if self.can_elide_exec_select(inst) {
+            self.put(writer, dst, new_id, ty, ty);
+            return Ok(());
+        }
         let Some(exec) = self.exec_mask(writer, defined, inst)? else {
             return Ok(());
         };
@@ -1129,6 +1270,10 @@ impl StageEmit<'_> {
         } else {
             self.coerce(writer, self.slot(old, offset)?, self.ty(old), ty)
         };
+        if new_id == old_id {
+            self.put(writer, dst, new_id, ty, ty);
+            return Ok(());
+        }
         writer.op(OP_SELECT, &[self.type_id(ty), dst, exec, new_id, old_id]);
         Ok(())
     }
@@ -1279,6 +1424,9 @@ impl StageEmit<'_> {
     ) -> Result<(), ShaderError> {
         self.current_site.set(site);
         self.body_dispatch(writer, defined, inst, site)?;
+        if parse_mimg(inst.name()).is_some() || inst.name() == "exp" {
+            self.bitcast_cache.borrow_mut().clear();
+        }
         if self.movrel_var.is_some() && inst.name() != "v_movreld_b32" {
             self.sync_movrel_writes(writer, defined, inst)?;
         }
