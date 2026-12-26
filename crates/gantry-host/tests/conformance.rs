@@ -5275,8 +5275,11 @@ fn vkhost_concurrent_compute_pipeline_create_in_flight_invariants() {
         s.vk_create_max_ns_compute,
         s.vk_create_duration_hist_compute,
     );
-    // Strict driver-independent invariants only: a driver may legitimately
-    // serialize vkCreateComputePipelines calls internally.
+    // Strict scheduling-independent invariants only: the host guard sits outside
+    // the driver call (so internal driver serialization would still allow
+    // `peak >= 2`), but `peak >= 1` avoids flakiness from pre-guard thread skew
+    // on single-core or heavily loaded hosts. Deterministic overlap (`peak >= 2`,
+    // `overlapping_calls >= 1`) is enforced by the barrier unit tests.
     assert_eq!(s.physical_compute_ok, THREADS as u64);
     assert_eq!(s.physical_compute_err, 0);
     assert_eq!(s.vk_create_in_flight_compute, 0);
