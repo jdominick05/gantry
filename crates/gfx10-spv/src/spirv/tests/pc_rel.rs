@@ -6940,10 +6940,15 @@ fn pattern2_loop_header_uninit_vgpr_and_post_branch_merge() {
     // where v44/v45 hold PC addresses in the inner guarded branch and merge with
     // uninitialized entry VGPRs at b351, then are overwritten on BOTH arms of a
     // following scalar if/else (multi-site dead-old-dst under non-all-active E0!).
-    for (label, wave64, save_op, mov_exec_op) in [
-        ("pc_rel_g204_pat2_post_merge_w32", false, 0x3C, 0x03),
-        ("pc_rel_g204_pat2_post_merge_w64", true, 0x24, 0x04),
-    ] {
+    #[derive(Clone, Copy)]
+    enum Pat2bVariant {
+        Clean,
+        NegReadUnderE0AfterMerge,
+        NegElseReadsWithoutOverwrite,
+        NegElseOverwriteEscapesWiderExec,
+    }
+    let build_pat2b = |wave64: bool, save_op: u32, mov_exec_op: u32, variant: Pat2bVariant| {
+        let _ = wave64;
         let mut w = Vec::new();
         w.push(s_getpc_b64(40));
         let pc4 = w.len() as u32 * 4;
@@ -6973,6 +6978,11 @@ fn pattern2_loop_header_uninit_vgpr_and_post_branch_merge() {
         let b351 = w.len();
         w[br_b351] = 0xBF88_0000 | (((b351 - br_b351 - 1) as u32) & 0xFFFF);
         w.push(sop1(mov_exec_op, 126, 18)); // s_mov_b{32,64} exec, s18/s[18:19]
+        if matches!(variant, Pat2bVariant::NegReadUnderE0AfterMerge) {
+            w.push(vop1(0x01, 9, 256 + 44)); // real data read of mixed phi v44 under E0!
+            w.push(vop2(0x1A, 11, 0x82, 0));
+            w.extend(global_store(11, 9, 0));
+        }
         // Scalar if/else where BOTH arms overwrite v44/v45 under E0 (multi-site!)
         w.push(S_CMP_GT_U32 | (0x81 << 8) | 2); // s_cmp_gt_u32 s2, 1
         let br_else2 = w.len();
@@ -6983,15 +6993,45 @@ fn pattern2_loop_header_uninit_vgpr_and_post_branch_merge() {
         w.push(0);
         let else2 = w.len();
         w[br_else2] = s_cbranch_scc1((else2 - br_else2 - 1) as i16);
-        w.push(vop1(0x01, 44, 0x83));
-        w.push(vop1(0x01, 45, 0x84));
+        match variant {
+            Pat2bVariant::NegElseReadsWithoutOverwrite => {
+                w.push(vop1(0x01, 9, 256 + 44)); // ELSE reads v44 without overwriting!
+                w.push(vop2(0x1A, 11, 0x82, 0));
+                w.extend(global_store(11, 9, 0));
+            }
+            Pat2bVariant::NegElseOverwriteEscapesWiderExec => {
+                // Narrow to E2 (lane == 1, which does NOT dominate E1 = lane >= s2),
+                // overwrite under E2, restore E0 (which overlaps E1), and read v44:
+                // neither disjoint_mixed_phis nor dead_sites may accept this, and
+                // pruning W_else must cascade to prune W_then.
+                w.push(0x7D84_0081); // v_cmp_eq_u32 vcc, 1, v0
+                w.push(sop1(save_op, 20, 106)); // E2 = E0 & (lane == 1)
+                w.push(vop1(0x01, 44, 0x83)); // ELSE overwrites under E2...
+                w.push(vop1(0x01, 45, 0x84));
+                w.push(sop1(mov_exec_op, 126, 20)); // ...then widens back to E0 (overlaps E1!)...
+                w.push(vop1(0x01, 9, 256 + 44)); // ...and observes v44 under E0!
+                w.push(vop2(0x1A, 11, 0x82, 0));
+                w.extend(global_store(11, 9, 0));
+            }
+            Pat2bVariant::Clean | Pat2bVariant::NegReadUnderE0AfterMerge => {
+                w.push(vop1(0x01, 44, 0x83));
+                w.push(vop1(0x01, 45, 0x84));
+            }
+        }
         let end_lbl = w.len();
         w[br_end] = s_branch((end_lbl - br_end - 1) as i16);
         w.push(S_ENDPGM);
         let rodata = w.len() * 4;
         w[lit_a] = rodata as u32 - pc4;
         w.extend(RODATA);
+        w
+    };
 
+    for (label, wave64, save_op, mov_exec_op) in [
+        ("pc_rel_g204_pat2_post_merge_w32", false, 0x3C, 0x03),
+        ("pc_rel_g204_pat2_post_merge_w64", true, 0x24, 0x04),
+    ] {
+        let w = build_pat2b(wave64, save_op, mov_exec_op, Pat2bVariant::Clean);
         let (module, mem) =
             run_compute_wave_cfg(label, &w, &[OUT as u32, (OUT >> 32) as u32, 2], 4, wave64);
         validate_vulkan_spirv(label, &module.words);
@@ -7000,5 +7040,14 @@ fn pattern2_loop_header_uninit_vgpr_and_post_branch_merge() {
         assert_eq!(mem.get(&(OUT + 4)), None);
         assert_eq!(mem.get(&(OUT + 8)).copied(), Some(RODATA[2]));
         assert_eq!(mem.get(&(OUT + 12)).copied(), Some(RODATA[2]));
+
+        for neg in [
+            Pat2bVariant::NegReadUnderE0AfterMerge,
+            Pat2bVariant::NegElseReadsWithoutOverwrite,
+            Pat2bVariant::NegElseOverwriteEscapesWiderExec,
+        ] {
+            let neg_w = build_pat2b(wave64, save_op, mov_exec_op, neg);
+            assert_refusal_cfg(&neg_w, 3, wave64, "pc pointer read as data");
+        }
     }
 }
