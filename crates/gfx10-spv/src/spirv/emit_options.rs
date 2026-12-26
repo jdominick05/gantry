@@ -419,9 +419,13 @@ pub enum F32DenormMode {
     /// falls back to [`Self::Software`] when the program contains no
     /// `flush_denormal` ops, emits a software BVH helper (including
     /// [`BvhFloatMode::NativeFloatPreserve`]), uses `s_denorm_mode` or
-    /// `s_setreg*` touching `MODE.FP_DENORM`, uses `f64` operations, or uses
-    /// denormal-sensitive `f32` ops (`v_ldexp_f32`, `v_frexp_*_f32`,
-    /// `v_cmp[x]_class_f32`, `v_div_{scale,fmas,fixup}_f32`).
+    /// `s_setreg*` touching `MODE.FP_DENORM`, uses `f64` operations, uses
+    /// `v_ldexp_f32` with `omod != 0` (whose post-op `OpFMul` can flush
+    /// subnormal results), or uses denormal-sensitive `f32` ops
+    /// (`v_cmp[x]_class_f32`, `v_div_{scale,fmas,fixup}_f32`).
+    ///
+    /// Pure integer bit-manipulation ops (`v_ldexp_f32` with `omod == 0`,
+    /// `v_frexp_mant_f32`, `v_frexp_exp_i32_f32`) do not trigger fallback.
     ///
     /// Under `HardwareFtz32`, `legacy_mul`'s integer zero check tests
     /// `(bits & 0x7FFF_FFFF) < 0x0080_0000` so `±denorm * ±inf/NaN` still

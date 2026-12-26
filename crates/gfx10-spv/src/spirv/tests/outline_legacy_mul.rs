@@ -658,13 +658,13 @@ fn plain_mul_hw_ftz_does_not_emit_capability_and_matches_default() {
 
 #[test]
 fn hw_ftz_falls_back_to_software_for_denormal_sensitive_ops_end_to_end() {
-    // v_ldexp_f32 alongside v_mul_legacy_f32 must fall back to Software.
+    // v_ldexp_f32 (omod == 0) alongside v_mul_legacy_f32 now emits HardwareFtz32.
     let ldexp_prog = build(
         &[
             v_mov_sgpr(1, 2),
             v_mov_sgpr(2, 3),
             v_mul_legacy_f32(3, 257, 2),
-            0xD762_0004, // v_ldexp_f32 v4, v3, v2
+            0xD762_0004, // v_ldexp_f32 v4, v3, s2 (omod=0)
             0x0000_0503,
             v_mov_const(0, 0x80),
             global_store(0, 4, 0, 0)[0],
@@ -691,11 +691,91 @@ fn hw_ftz_falls_back_to_software_for_denormal_sensitive_ops_end_to_end() {
     .unwrap();
     let hw =
         emit_compute_with_options(&ldexp_prog, &no_io(), 4, [1, 1, 1], 0, hw_ftz_opts()).unwrap();
-    assert_eq!(has_denorm_ftz32(&instructions(&hw.words)), (false, false));
+    validate_vulkan_spirv("ldexp_omod0_hw_ftz", &hw.words);
     assert_eq!(
-        sw.words, hw.words,
-        "fallback must emit identical Software module"
+        has_denorm_ftz32(&instructions(&hw.words)),
+        (true, true),
+        "v_ldexp_f32 with omod == 0 must emit HardwareFtz32"
     );
+    assert!(hw.words.len() < sw.words.len());
+
+    // v_ldexp_f32 with omod != 0 alongside v_mul_legacy_f32 must fall back to Software
+    // because apply_valu_post emits OpFMul by 2.0/4.0/0.5.
+    let ldexp_omod_prog = build(
+        &[
+            v_mov_sgpr(1, 2),
+            v_mov_sgpr(2, 3),
+            v_mul_legacy_f32(3, 257, 2),
+            0xD762_0004, // v_ldexp_f32 v4, v3, s2 div:2 (omod=3)
+            0x1800_0503,
+            v_mov_const(0, 0x80),
+            global_store(0, 4, 0, 0)[0],
+            global_store(0, 4, 0, 0)[1],
+            0xBF81_0000,
+        ],
+        false,
+    );
+    assert!(
+        ldexp_omod_prog.blocks[0]
+            .insts
+            .iter()
+            .any(|i| i.name() == "v_ldexp_f32"),
+        "expected v_ldexp_f32"
+    );
+    let sw_o = emit_compute_with_options(
+        &ldexp_omod_prog,
+        &no_io(),
+        4,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .unwrap();
+    let hw_o =
+        emit_compute_with_options(&ldexp_omod_prog, &no_io(), 4, [1, 1, 1], 0, hw_ftz_opts())
+            .unwrap();
+    assert_eq!(has_denorm_ftz32(&instructions(&hw_o.words)), (false, false));
+    assert_eq!(
+        sw_o.words, hw_o.words,
+        "v_ldexp_f32 omod != 0 fallback must emit identical Software module"
+    );
+
+    // v_frexp_mant_f32 and v_frexp_exp_i32_f32 alongside v_mul_legacy_f32 emit HardwareFtz32.
+    let frexp_prog = build(
+        &[
+            v_mov_sgpr(1, 2),
+            v_mov_sgpr(2, 3),
+            v_mul_legacy_f32(3, 257, 2),
+            0x7E08_8103, // v_frexp_mant_f32 v4, v3
+            0x7E0A_7F03, // v_frexp_exp_i32_f32 v5, v3
+            v_mov_const(0, 0x80),
+            global_store(0, 4, 0, 0)[0],
+            global_store(0, 4, 0, 0)[1],
+            v_mov_const(0, 0x84),
+            global_store(0, 5, 0, 0)[0],
+            global_store(0, 5, 0, 0)[1],
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let sw_f = emit_compute_with_options(
+        &frexp_prog,
+        &no_io(),
+        4,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .unwrap();
+    let hw_f =
+        emit_compute_with_options(&frexp_prog, &no_io(), 4, [1, 1, 1], 0, hw_ftz_opts()).unwrap();
+    validate_vulkan_spirv("frexp_hw_ftz", &hw_f.words);
+    assert_eq!(
+        has_denorm_ftz32(&instructions(&hw_f.words)),
+        (true, true),
+        "v_frexp_*_f32 must emit HardwareFtz32"
+    );
+    assert!(hw_f.words.len() < sw_f.words.len());
 
     // v_cmp_class_f32 alongside v_mul_legacy_f32 must fall back to Software.
     let class_prog = build(

@@ -951,5 +951,329 @@ fn run_hw_ftz_suite(
         sw_mod.words.len(),
         hw_mod.words.len(),
     );
+
+    run_ldexp_frexp_hw_ftz_diff(context, allocator, frames)?;
+    Ok(())
+}
+
+fn dispatch_with_pipeline(
+    context: &Context,
+    frames: &mut Frames,
+    pipeline: &ComputePipeline,
+    zeros: &gantry_host::resources::Buffer,
+    target: &gantry_host::resources::Buffer,
+    readback: &gantry_host::resources::Buffer,
+    push_dwords: &[u32],
+    out_dwords: usize,
+) -> Result<Vec<u32>> {
+    let device = &context.device;
+    let bytes = (out_dwords * 4) as u64;
+    let mut full_push = vec![0u8; 8 + push_dwords.len() * 4];
+    full_push[0..4].copy_from_slice(&(target.address as u32).to_ne_bytes());
+    full_push[4..8].copy_from_slice(&((target.address >> 32) as u32).to_ne_bytes());
+    for (i, w) in push_dwords.iter().enumerate() {
+        full_push[8 + i * 4..12 + i * 4].copy_from_slice(&w.to_ne_bytes());
+    }
+
+    let frame = frames.begin(device)?;
+    let cmd = frame.cmd;
+    unsafe {
+        device.cmd_copy_buffer(
+            cmd,
+            zeros.buffer,
+            target.buffer,
+            &[vk::BufferCopy::default().size(bytes)],
+        );
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            )]),
+        );
+    }
+    pipeline.bind_only(device, cmd, &full_push)?;
+    unsafe {
+        device.cmd_dispatch(cmd, 1, 1, 1);
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            )]),
+        );
+        device.cmd_copy_buffer(
+            cmd,
+            target.buffer,
+            readback.buffer,
+            &[vk::BufferCopy::default().size(bytes)],
+        );
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            )]),
+        );
+    }
+    let value = frames.submit(device, context.queue, &[], &[])?;
+    frames.timeline().wait(device, value)?;
+
+    let out_bytes = unsafe { readback.allocation.read(bytes as usize) }
+        .ok_or_else(|| anyhow!("readback buffer is not mapped"))?;
+    Ok(out_bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect())
+}
+
+/// Differential `Software` vs `HardwareFtz32` GPU check for `v_ldexp_f32`
+/// (`omod == 0`), `v_frexp_mant_f32`, and `v_frexp_exp_i32_f32`.
+///
+/// Paired with a live `v_mul_legacy_f32` so `has_flush_op == true`, and asserts
+/// that `OpExecutionMode DenormFlushToZero 32` is actually emitted in the
+/// `HardwareFtz32` SPIR-V module.
+fn run_ldexp_frexp_hw_ftz_diff(
+    context: &Context,
+    allocator: &Allocator,
+    frames: &mut Frames,
+) -> Result<()> {
+    use gfx10_spv::spirv::{emit_compute_with_options, EmitOptions, F32DenormMode};
+
+    // Push layout: s[0:1] = output BDA, s2 = x (f32 bits), s3 = exp (i32 bits).
+    // Outputs:
+    //   [0] v_ldexp_f32(x, exp)        (omod == 0)
+    //   [1] v_frexp_mant_f32(x)
+    //   [2] v_frexp_exp_i32_f32(x)
+    //   [3] v_mul_legacy_f32(x, exp)   (keeps flush op live so has_flush_op == true)
+    let words: [u32; 20] = [
+        0x7E02_0202, // v_mov_b32 v1, s2
+        0x7E04_0203, // v_mov_b32 v2, s3
+        // [0] v_ldexp_f32 v0, v1, v2 (VOP3 0x362, src0=257, src1=258, omod=0)
+        0xD762_0000,
+        (258u32 << 9) | 257,
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xDC70_8000, // global_store_dword v5, v0, s[0:1]
+        0x0000_0005,
+        // [1] v_frexp_mant_f32 v0, v1 (VOP1 0x40, src0=257)
+        0x7E00_8101,
+        0x7E0A_0284, // v_mov_b32 v5, 4
+        0xDC70_8000,
+        0x0000_0005,
+        // [2] v_frexp_exp_i32_f32 v0, v1 (VOP1 0x3F, src0=257)
+        0x7E00_7F01,
+        0x7E0A_0288, // v_mov_b32 v5, 8
+        0xDC70_8000,
+        0x0000_0005,
+        // [3] v_mul_legacy_f32 v4, v1, v2
+        0x0E08_0501,
+        0x7E0A_028C, // v_mov_b32 v5, 12
+        0xDC70_8000,
+        0x0000_0405,
+        0xBF81_0000, // s_endpgm
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let program = gfx10_spv::ir::build(&code, false, 8)?;
+    let io = gfx10_spv::io::Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let sw_mod = emit_compute_with_options(&program, &io, 4, [1, 1, 1], 0, EmitOptions::default())?;
+    let hw_mod = emit_compute_with_options(
+        &program,
+        &io,
+        4,
+        [1, 1, 1],
+        0,
+        EmitOptions::default().with_f32_denorm_mode(F32DenormMode::HardwareFtz32),
+    )?;
+    let has_ftz_mode = |spirv: &[u32]| {
+        spirv
+            .windows(4)
+            .any(|w| w[0] == ((4 << 16) | 16) && w[2] == 4460 && w[3] == 32)
+    };
+    if has_ftz_mode(&sw_mod.words) {
+        return Err(anyhow!(
+            "ldexp/frexp Software module unexpectedly emitted DenormFlushToZero 32"
+        ));
+    }
+    if !has_ftz_mode(&hw_mod.words) {
+        return Err(anyhow!(
+            "ldexp/frexp HardwareFtz32 module missing OpExecutionMode DenormFlushToZero 32"
+        ));
+    }
+
+    const OUT_DWORDS: usize = 4;
+    const OUT_BYTES: u64 = (OUT_DWORDS * 4) as u64;
+    let zeros = allocator.create_buffer(
+        OUT_BYTES,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        MemoryKind::Upload,
+    )?;
+    let target = allocator.create_buffer(
+        OUT_BYTES,
+        vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::TRANSFER_SRC,
+        MemoryKind::Device,
+    )?;
+    let readback = allocator.create_buffer(
+        OUT_BYTES,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        MemoryKind::Readback,
+    )?;
+    unsafe { zeros.allocation.write(&[0u8; OUT_BYTES as usize]) }
+        .ok_or_else(|| anyhow!("zero buffer is not mapped"))?;
+
+    let sw_pipe = ComputePipeline::new(
+        context,
+        None,
+        &sw_mod.words,
+        16,
+        context.limits.max_push_constants_size,
+        None,
+        0,
+        false,
+    )?;
+    let hw_pipe = ComputePipeline::new(
+        context,
+        None,
+        &hw_mod.words,
+        16,
+        context.limits.max_push_constants_size,
+        None,
+        0,
+        false,
+    )?;
+
+    // (label, x_bits, exp_i32)
+    let cases: &[(&str, u32, i32)] = &[
+        // Zeros, subnormals, normals, Inf, NaN payloads
+        ("+0.0, 0", 0x0000_0000, 0),
+        ("-0.0, 0", 0x8000_0000, 0),
+        ("+0.0, 300", 0x0000_0000, 300),
+        ("-0.0, 300", 0x8000_0000, 300),
+        ("+min_denorm, 0", 0x0000_0001, 0),
+        ("-min_denorm, 0", 0x8000_0001, 0),
+        ("+min_denorm, 1", 0x0000_0001, 1),
+        ("+min_denorm, 23", 0x0000_0001, 23),
+        ("+max_denorm, 0", 0x007F_FFFF, 0),
+        ("-max_denorm, 0", 0x807F_FFFF, 0),
+        ("+max_denorm, 1", 0x007F_FFFF, 1),
+        ("+min_normal, 0", 0x0080_0000, 0),
+        ("-min_normal, -1", 0x8080_0000, -1),
+        ("+1.0, 0", 0x3F80_0000, 0),
+        ("-3.5, 3", 0xC060_0000, 3),
+        ("+max_float, 0", 0x7F7F_FFFF, 0),
+        ("+Inf, -300", 0x7F80_0000, -300),
+        ("-Inf, -300", 0xFF80_0000, -300),
+        ("qNaN payload, 10", 0x7FC1_2345, 10),
+        ("sNaN payload, -50", 0x7F80_0001, -50),
+        ("-qNaN payload, 300", 0xFFC0_0001, 300),
+        // ldexp underflow / overflow / clamp boundary exponents
+        ("1.5, -151 (underflow)", 0x3FC0_0000, -151),
+        ("1.0, -150 (tie-to-even -> +0)", 0x3F80_0000, -150),
+        ("1.5, -150 (round up -> 0x1)", 0x3FC0_0000, -150),
+        ("-1.5, -150 (round up -> -0x1)", 0xBFC0_0000, -150),
+        ("1.0, -149 (-> 0x1)", 0x3F80_0000, -149),
+        ("-1.0, -149 (-> -0x1)", 0xBF80_0000, -149),
+        ("1.0, -126 (min_normal)", 0x3F80_0000, -126),
+        ("1.0, 127 (2^127)", 0x3F80_0000, 127),
+        ("1.0, 128 (+Inf)", 0x3F80_0000, 128),
+        ("-1.0, 128 (-Inf)", 0xBF80_0000, 128),
+        ("1.0, -300 (clamp lo)", 0x3F80_0000, -300),
+        ("1.0, 300 (clamp hi)", 0x3F80_0000, 300),
+        ("1.0, -1000 (beyond clamp lo)", 0x3F80_0000, -1000),
+        ("1.0, 1000 (beyond clamp hi)", 0x3F80_0000, 1000),
+        ("2^-127, -1 (subnormal halve)", 0x0040_0000, -1),
+        ("2^-127, -126 (subnormal underflow)", 0x0040_0000, -126),
+    ];
+
+    let mut result = Ok(());
+    for &(label, x_bits, exp) in cases {
+        let push = [x_bits, exp as u32];
+        let sw_got = match dispatch_with_pipeline(
+            context, frames, &sw_pipe, &zeros, &target, &readback, &push, OUT_DWORDS,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        let hw_got = match dispatch_with_pipeline(
+            context, frames, &hw_pipe, &zeros, &target, &readback, &push, OUT_DWORDS,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        for (idx, op) in ["v_ldexp_f32", "v_frexp_mant_f32", "v_frexp_exp_i32_f32"]
+            .into_iter()
+            .enumerate()
+        {
+            if sw_got[idx] != hw_got[idx] {
+                result = Err(anyhow!(
+                    "ldexp/frexp diff mismatch [{label}] {op}: sw={:#010x} hw_ftz={:#010x}",
+                    sw_got[idx],
+                    hw_got[idx]
+                ));
+                break;
+            }
+        }
+        if result.is_err() {
+            break;
+        }
+        // Spot-check key boundary expectations directly.
+        let want_ldexp = match (x_bits, exp) {
+            (0x3FC0_0000, -151) | (0x3F80_0000, -150) => Some(0x0000_0000),
+            (0x3FC0_0000, -150) | (0x3F80_0000, -149) => Some(0x0000_0001),
+            (0xBFC0_0000, -150) | (0xBF80_0000, -149) => Some(0x8000_0001),
+            (0x3F80_0000, -126) => Some(0x0080_0000),
+            (0x3F80_0000, 127) => Some(0x7F00_0000),
+            (0x3F80_0000, 128) | (0x3F80_0000, 300) | (0x3F80_0000, 1000) => Some(0x7F80_0000),
+            (0xBF80_0000, 128) => Some(0xFF80_0000),
+            (0x3F80_0000, -300) | (0x3F80_0000, -1000) => Some(0x0000_0000),
+            (0x7FC1_2345, _) => Some(0x7FC1_2345),
+            (0x7F80_0001, _) => Some(0x7F80_0001),
+            (0xFFC0_0001, _) => Some(0xFFC0_0001),
+            _ => None,
+        };
+        if let Some(want) = want_ldexp {
+            if hw_got[0] != want {
+                result = Err(anyhow!(
+                    "ldexp boundary mismatch [{label}]: got {:#010x}, expected {want:#010x}",
+                    hw_got[0]
+                ));
+                break;
+            }
+        }
+    }
+
+    let device = &context.device;
+    sw_pipe.destroy(device);
+    hw_pipe.destroy(device);
+    allocator.destroy_buffer(readback);
+    allocator.destroy_buffer(target);
+    allocator.destroy_buffer(zeros);
+
+    result?;
+    println!(
+        "hw_ftz32 ldexp/frexp diff: {}/{} cases bit-exact (sw={} words, hw_ftz={} words)",
+        cases.len(),
+        cases.len(),
+        sw_mod.words.len(),
+        hw_mod.words.len(),
+    );
     Ok(())
 }

@@ -1711,9 +1711,14 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
 ///   launch mode (default Vulkan 1.3 without `DenormPreserve` already permits
 ///   flushing).
 /// - **Pure integer bit-manipulation ops** (`v_med3_f32`, `v_cvt_f32_f16`,
-///   `v_cvt_f16_f32`, `v_cvt_pkrtz_f16_f32`, `v_pack_b32_f16`) are unaffected by
-///   `DenormFlushToZero 32` (`half_to_f32`'s subnormal path scales by `2^-24`,
-///   which is well above f32 `MIN_NORMAL = 2^-126`).
+///   `v_cvt_f16_f32`, `v_cvt_pkrtz_f16_f32`, `v_pack_b32_f16`,
+///   `v_frexp_mant_f32`, `v_frexp_exp_i32_f32`, and `v_ldexp_f32` with
+///   `omod == 0`) are unaffected by `DenormFlushToZero 32` (`half_to_f32`'s
+///   subnormal path scales by `2^-24`, which is well above f32
+///   `MIN_NORMAL = 2^-126`; `v_frexp_mant_f32` outputs normalized `[0.5, 1)`
+///   or passes through `0`/`±Inf`/`NaN`, so even with `omod != 0` its post
+///   `OpFMul` never sees or produces a subnormal; `v_frexp_exp_i32_f32` outputs
+///   `u32`).
 /// - **Forced `Software` fallback:**
 ///   - No `flush_denormal` ops in the program (avoid unnecessary mode/cap).
 ///   - Software BVH helper emitted (including `BvhFloatMode::NativeFloatPreserve`,
@@ -1721,8 +1726,9 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
 ///   - `s_denorm_mode` or `s_setreg*` touching `MODE.FP_DENORM` (bits `[7:4]` of
 ///     `hwRegId == 1`).
 ///   - `f64` ops (`is_f64_op`, including `v_cvt_f32_f64` / `v_cvt_f64_f32`).
+///   - `v_ldexp_f32` with `omod != 0` (`apply_valu_post` emits `OpFMul` by
+///     `2.0`/`4.0`/`0.5`, which is subject to FTZ on subnormal `ldexp` results).
 ///   - Explicitly denormal-sensitive or subnormal-preserving f32 ops:
-///     `v_ldexp_f32`, `v_frexp_mant_f32`, `v_frexp_exp_i32_f32`,
 ///     `v_cmp_class_f32`, `v_cmpx_class_f32`, `v_div_scale_f32`,
 ///     `v_div_fmas_f32`, `v_div_fixup_f32`.
 fn resolve_hw_ftz32(program: &Program, requested: F32DenormMode, has_bvh_helper: bool) -> bool {
@@ -1748,12 +1754,10 @@ fn resolve_hw_ftz32(program: &Program, requested: F32DenormMode, has_bvh_helper:
                 }
             }
             if is_f64_op(name)
+                || (name == "v_ldexp_f32" && matches!(&inst.fields, Fields::Valu(v) if v.omod != 0))
                 || matches!(
                     name,
-                    "v_ldexp_f32"
-                        | "v_frexp_mant_f32"
-                        | "v_frexp_exp_i32_f32"
-                        | "v_cmp_class_f32"
+                    "v_cmp_class_f32"
                         | "v_cmpx_class_f32"
                         | "v_div_scale_f32"
                         | "v_div_fmas_f32"
@@ -1804,11 +1808,33 @@ mod hw_ftz_tests {
             false
         ));
 
-        let cases: &[(&str, &[u32])] = &[
-            ("s_denorm_mode", &[0x0E00_0501, 0xBFA5_0000]),
+        let allowed_cases: &[(&str, &[u32])] = &[
             ("v_ldexp_f32", &[0x0E00_0501, 0xD762_0004, 0x0000_0503]),
             ("v_frexp_mant_f32", &[0x0E00_0501, 0x7E04_8101]),
             ("v_frexp_exp_i32_f32", &[0x0E00_0501, 0x7E04_7F01]),
+        ];
+        for &(expected_name, words) in allowed_cases {
+            let p = prog_from_words(words);
+            assert!(
+                p.blocks[0].insts.iter().any(|i| i.name() == expected_name),
+                "expected decoded opcode {expected_name}, got {:?}",
+                p.blocks[0]
+                    .insts
+                    .iter()
+                    .map(|i| i.name())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                resolve_hw_ftz32(&p, F32DenormMode::HardwareFtz32, false),
+                "expected HardwareFtz32 allowed for {expected_name}"
+            );
+        }
+
+        let cases: &[(&str, &[u32])] = &[
+            ("s_denorm_mode", &[0x0E00_0501, 0xBFA5_0000]),
+            ("v_ldexp_f32", &[0x0E00_0501, 0xD762_0004, 0x0800_0503]), // omod=1 (*2.0)
+            ("v_ldexp_f32", &[0x0E00_0501, 0xD762_0004, 0x1000_0503]), // omod=2 (*4.0)
+            ("v_ldexp_f32", &[0x0E00_0501, 0xD762_0004, 0x1800_0503]), // omod=3 (*0.5)
             ("v_cmp_class_f32", &[0x0E00_0501, 0x7D10_0501]),
             ("v_cmpx_class_f32", &[0x0E00_0501, 0x7D30_0501]),
             ("v_div_fixup_f32", &[0x0E00_0501, 0xD55F_0000, 0x040E_0501]),
