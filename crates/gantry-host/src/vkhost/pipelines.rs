@@ -929,6 +929,10 @@ fn pipeline_layout(
     set: Option<vk::DescriptorSetLayout>,
     metrics: Option<&PipelineMetrics>,
 ) -> GpuResult<vk::PipelineLayout> {
+    // Lock-scope note: `PipelineLayoutCache` is held across
+    // `vkCreatePipelineLayout` on a cache miss only, so distinct first-time
+    // layouts serialize briefly against each other. The lock is always released
+    // before returning and never spans any `vkCreate*Pipelines` call.
     let mut layouts = cache.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some(&layout) = layouts.get(&(stages, push_bytes, set)) {
         return Ok(layout);
@@ -956,8 +960,11 @@ fn pipeline_layout(
 pub(crate) type PipelineLayoutKey = (vk::ShaderStageFlags, u32, Option<vk::DescriptorSetLayout>);
 
 /// Pipeline layouts shared by every pipeline of the same key (a leaf lock).
-/// A layout outlives the pipelines made with it: it is destroyed once, by
-/// [`drain_pipeline_layouts`], when the host drops.
+/// On a cache miss, the mutex stays held across `vkCreatePipelineLayout` so
+/// distinct first-time layouts serialize briefly against each other, but it is
+/// released before any `vkCreate*Pipelines` call. A layout outlives the
+/// pipelines made with it: it is destroyed once, by [`drain_pipeline_layouts`],
+/// when the host drops.
 pub(crate) type PipelineLayoutCache = Mutex<HashMap<PipelineLayoutKey, vk::PipelineLayout>>;
 
 /// Destroy every cached layout. The caller has released every pipeline.
@@ -1053,11 +1060,14 @@ pub(crate) fn create_compute(
     if metrics.is_some() {
         info = info.push_next(&mut feedback_info);
     }
-    let started = metrics.map(PipelineMetrics::start_timer);
+    // No host or cache lock is held across `vkCreateComputePipelines`.
+    let guard = metrics.map(|m| m.begin_vk_create(PipelineKind::Compute));
     let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };
-    if let (Some(metrics), Some(started)) = (metrics, started) {
-        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        metrics.record_vk_compute_pipeline(created.is_ok(), elapsed_ns);
+    // End the guard immediately after the driver call returns, before feedback processing.
+    if let Some(guard) = guard {
+        guard.finish(created.is_ok());
+    }
+    if let Some(metrics) = metrics {
         if created.is_ok() {
             metrics.record_pipeline_feedback(PipelineKind::Compute, &feedback);
         }
@@ -1436,17 +1446,20 @@ fn create_variant(
         info = info.push_next(&mut feedback_info);
     }
     let is_mesh = matches!(first, FirstStage::Mesh { .. });
-    let started = metrics.map(PipelineMetrics::start_timer);
+    let kind = if is_mesh {
+        PipelineKind::Mesh
+    } else {
+        PipelineKind::Graphics
+    };
+    // No host or cache lock is held across `vkCreateGraphicsPipelines`.
+    let guard = metrics.map(|m| m.begin_vk_create(kind));
     let created = unsafe { device.create_graphics_pipelines(cache, &[info], None) };
-    if let (Some(metrics), Some(started)) = (metrics, started) {
-        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        metrics.record_vk_graphics_pipeline(is_mesh, created.is_ok(), elapsed_ns);
+    // End the guard immediately after the driver call returns, before feedback processing.
+    if let Some(guard) = guard {
+        guard.finish(created.is_ok());
+    }
+    if let Some(metrics) = metrics {
         if created.is_ok() {
-            let kind = if is_mesh {
-                PipelineKind::Mesh
-            } else {
-                PipelineKind::Graphics
-            };
             metrics.record_pipeline_feedback(kind, &feedback);
         }
     }
@@ -1522,11 +1535,19 @@ impl ClampDispatchPipeline {
         if metrics.is_some() {
             info = info.push_next(&mut feedback_info);
         }
-        let started = metrics.map(PipelineMetrics::start_timer);
+        // Internal clamp dispatch pipeline counts under `PipelineKind::Compute`.
+        // Lock scope: the caller in `record_draw.rs` holds the leaf
+        // `clamp_dispatch` mutex across this one-time lazy init (so concurrent
+        // first-time indirect draws initialize it once). No `roots`,
+        // `module_cache`, `shader_module_cache`, or `pipeline_layouts` lock is
+        // held here.
+        let guard = metrics.map(|m| m.begin_vk_create(PipelineKind::Compute));
         let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };
-        if let (Some(metrics), Some(started)) = (metrics, started) {
-            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            metrics.record_vk_compute_pipeline(created.is_ok(), elapsed_ns);
+        // End the guard immediately after the driver call returns, before feedback processing.
+        if let Some(guard) = guard {
+            guard.finish(created.is_ok());
+        }
+        if let Some(metrics) = metrics {
             if created.is_ok() {
                 metrics.record_pipeline_feedback(PipelineKind::Compute, &feedback);
             }

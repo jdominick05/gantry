@@ -176,7 +176,9 @@ impl<M: Copy> RawShaderModuleCache<M> {
                 return Ok((AcquiredModule::Cached { handle, key, id }, true, 0));
             }
         }
-        // Create outside the lock so concurrent cache misses do not serialize.
+        // Lock scope: create outside the lock so concurrent cache misses do not
+        // serialize, and no cache lock is held across `vkCreateShaderModule` or
+        // any subsequent `vkCreate*Pipelines` call.
         let candidate = create(words)?;
         let (acquired, evicted, duplicate) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());

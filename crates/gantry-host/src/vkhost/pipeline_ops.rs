@@ -461,6 +461,9 @@ impl VkHost {
                 fragment,
                 desc.fragment_subgroup_size,
             )?;
+            // Lock scope: `roots_write()` is taken only after `graphics_payload`
+            // (and every `vkCreateGraphicsPipelines` call) has completed, solely
+            // to insert the finished pipeline handle.
             Ok(self.roots_write().graphics.insert(Pipeline {
                 payload,
                 signature: base.root_signature,
@@ -548,6 +551,9 @@ impl VkHost {
                 Some(&self.metrics),
                 Some(&self.shader_module_cache),
             )?;
+            // Lock scope: `roots_write()` is taken only after `create_compute`
+            // (and `vkCreateComputePipelines`) has completed, solely to insert
+            // the finished pipeline handle.
             Ok(self.roots_write().compute.insert(Pipeline {
                 payload,
                 signature: desc.root_signature,
@@ -644,6 +650,9 @@ impl VkHost {
                 fragment,
                 desc.fragment_subgroup_size,
             )?;
+            // Lock scope: `roots_write()` is taken only after `graphics_payload`
+            // (and every `vkCreateGraphicsPipelines` call) has completed, solely
+            // to insert the finished mesh pipeline handle.
             Ok(self.roots_write().graphics.insert(Pipeline {
                 payload,
                 signature: base.root_signature,

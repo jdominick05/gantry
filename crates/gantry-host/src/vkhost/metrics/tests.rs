@@ -7,6 +7,7 @@ use gantry_host_api::resource::Format;
 
 use super::super::shaders::Module;
 use super::lru::hash_spirv_words;
+use super::pipeline::vk_create_duration_bucket;
 use super::shader_module_cache::{AcquiredModule, RawShaderModuleCache};
 use super::*;
 
@@ -895,4 +896,263 @@ fn cache_dirty_generation_is_an_epoch_not_a_lifetime_flag() {
         &vk::PipelineCreationFeedback::default(),
     );
     assert_ne!(saved, metrics.cache_dirty_generation());
+}
+
+#[test]
+fn vk_create_guard_normal_and_error_return() {
+    let metrics = PipelineMetrics::new();
+
+    // Graphics success.
+    let g = metrics.begin_vk_create(PipelineKind::Graphics);
+    let mid = metrics.snapshot();
+    assert_eq!(mid.vk_create_in_flight_graphics, 1);
+    assert_eq!(mid.vk_create_in_flight_total, 1);
+    assert_eq!(mid.vk_create_peak_in_flight_graphics, 1);
+    assert_eq!(mid.vk_create_peak_in_flight_total, 1);
+    assert_eq!(mid.vk_create_overlapping_calls_graphics, 0);
+    assert_eq!(mid.vk_create_overlapping_calls_total, 0);
+    g.finish(true);
+
+    // Mesh error.
+    let m = metrics.begin_vk_create(PipelineKind::Mesh);
+    let mid = metrics.snapshot();
+    assert_eq!(mid.vk_create_in_flight_mesh, 1);
+    assert_eq!(mid.vk_create_in_flight_total, 1);
+    assert_eq!(mid.vk_create_peak_in_flight_mesh, 1);
+    assert_eq!(mid.vk_create_peak_in_flight_total, 1);
+    assert_eq!(mid.vk_create_overlapping_calls_mesh, 0);
+    assert_eq!(mid.vk_create_overlapping_calls_total, 0);
+    m.finish(false);
+
+    // Compute success.
+    let c = metrics.begin_vk_create(PipelineKind::Compute);
+    let mid = metrics.snapshot();
+    assert_eq!(mid.vk_create_in_flight_compute, 1);
+    assert_eq!(mid.vk_create_in_flight_total, 1);
+    assert_eq!(mid.vk_create_peak_in_flight_compute, 1);
+    assert_eq!(mid.vk_create_peak_in_flight_total, 1);
+    assert_eq!(mid.vk_create_overlapping_calls_compute, 0);
+    assert_eq!(mid.vk_create_overlapping_calls_total, 0);
+    c.finish(true);
+
+    let s = metrics.snapshot();
+    assert_eq!(s.vk_create_in_flight_graphics, 0);
+    assert_eq!(s.vk_create_in_flight_mesh, 0);
+    assert_eq!(s.vk_create_in_flight_compute, 0);
+    assert_eq!(s.vk_create_in_flight_total, 0);
+    // Peaks are monotonic and never reset.
+    assert_eq!(s.vk_create_peak_in_flight_graphics, 1);
+    assert_eq!(s.vk_create_peak_in_flight_mesh, 1);
+    assert_eq!(s.vk_create_peak_in_flight_compute, 1);
+    assert_eq!(s.vk_create_peak_in_flight_total, 1);
+    // Sequential calls never increment overlapping counters.
+    assert_eq!(s.vk_create_overlapping_calls_graphics, 0);
+    assert_eq!(s.vk_create_overlapping_calls_mesh, 0);
+    assert_eq!(s.vk_create_overlapping_calls_compute, 0);
+    assert_eq!(s.vk_create_overlapping_calls_total, 0);
+    // Existing physical ok/err counters are recorded once per finished guard.
+    assert_eq!((s.physical_graphics_ok, s.physical_graphics_err), (1, 0));
+    assert_eq!((s.physical_mesh_ok, s.physical_mesh_err), (0, 1));
+    assert_eq!((s.physical_compute_ok, s.physical_compute_err), (1, 0));
+    assert_eq!(s.vk_create_duration_hist_graphics.iter().sum::<u64>(), 1);
+    assert_eq!(s.vk_create_duration_hist_mesh.iter().sum::<u64>(), 1);
+    assert_eq!(s.vk_create_duration_hist_compute.iter().sum::<u64>(), 1);
+}
+
+#[test]
+fn vk_create_guard_panic_unwind_decrements_in_flight() {
+    for kind in [
+        PipelineKind::Graphics,
+        PipelineKind::Mesh,
+        PipelineKind::Compute,
+    ] {
+        let metrics = PipelineMetrics::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = metrics.begin_vk_create(kind);
+            let mid = metrics.snapshot();
+            assert_eq!(mid.vk_create_in_flight_total, 1);
+            panic!("simulated driver panic");
+        }));
+        assert!(caught.is_err());
+
+        let s = metrics.snapshot();
+        assert_eq!(s.vk_create_in_flight_graphics, 0);
+        assert_eq!(s.vk_create_in_flight_mesh, 0);
+        assert_eq!(s.vk_create_in_flight_compute, 0);
+        assert_eq!(s.vk_create_in_flight_total, 0);
+        assert_eq!(s.vk_create_peak_in_flight_total, 1);
+        assert_eq!(s.vk_create_overlapping_calls_total, 0);
+        // Unwind records no synthetic ok/err outcome, but still records the duration bucket.
+        assert_eq!(s.physical_graphics_ok + s.physical_graphics_err, 0);
+        assert_eq!(s.physical_mesh_ok + s.physical_mesh_err, 0);
+        assert_eq!(s.physical_compute_ok + s.physical_compute_err, 0);
+        let hist_total: u64 = s.vk_create_duration_hist_graphics.iter().sum::<u64>()
+            + s.vk_create_duration_hist_mesh.iter().sum::<u64>()
+            + s.vk_create_duration_hist_compute.iter().sum::<u64>();
+        assert_eq!(hist_total, 1);
+    }
+}
+
+#[test]
+fn vk_create_guard_concurrent_same_kind_overlap_barrier() {
+    let metrics = Arc::new(PipelineMetrics::new());
+    let entered = Arc::new(std::sync::Barrier::new(3));
+    let release = Arc::new(std::sync::Barrier::new(3));
+
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let metrics = Arc::clone(&metrics);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        handles.push(std::thread::spawn(move || {
+            let guard = metrics.begin_vk_create(PipelineKind::Compute);
+            entered.wait();
+            release.wait();
+            guard.finish(true);
+        }));
+    }
+
+    entered.wait();
+    let during = metrics.snapshot();
+    assert_eq!(during.vk_create_in_flight_compute, 2);
+    assert_eq!(during.vk_create_in_flight_total, 2);
+    assert!(during.vk_create_peak_in_flight_compute >= 2);
+    assert!(during.vk_create_peak_in_flight_total >= 2);
+    assert!(during.vk_create_overlapping_calls_compute >= 1);
+    assert!(during.vk_create_overlapping_calls_total >= 1);
+    release.wait();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let after = metrics.snapshot();
+    assert_eq!(after.vk_create_in_flight_compute, 0);
+    assert_eq!(after.vk_create_in_flight_total, 0);
+    assert_eq!(after.vk_create_peak_in_flight_compute, 2);
+    assert_eq!(after.vk_create_peak_in_flight_total, 2);
+    assert_eq!(after.vk_create_overlapping_calls_compute, 1);
+    assert_eq!(after.vk_create_overlapping_calls_total, 1);
+    assert_eq!(after.physical_compute_ok, 2);
+    assert_eq!(after.physical_compute_err, 0);
+    assert_eq!(after.vk_create_duration_hist_compute.iter().sum::<u64>(), 2);
+}
+
+#[test]
+fn vk_create_guard_concurrent_cross_kind_overlap_barrier() {
+    let metrics = Arc::new(PipelineMetrics::new());
+    let entered = Arc::new(std::sync::Barrier::new(3));
+    let release = Arc::new(std::sync::Barrier::new(3));
+
+    let mut handles = Vec::new();
+    for kind in [PipelineKind::Graphics, PipelineKind::Mesh] {
+        let metrics = Arc::clone(&metrics);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        handles.push(std::thread::spawn(move || {
+            let guard = metrics.begin_vk_create(kind);
+            entered.wait();
+            release.wait();
+            guard.finish(true);
+        }));
+    }
+
+    entered.wait();
+    let during = metrics.snapshot();
+    assert_eq!(during.vk_create_in_flight_graphics, 1);
+    assert_eq!(during.vk_create_in_flight_mesh, 1);
+    assert_eq!(during.vk_create_in_flight_total, 2);
+    assert_eq!(during.vk_create_peak_in_flight_graphics, 1);
+    assert_eq!(during.vk_create_peak_in_flight_mesh, 1);
+    assert_eq!(during.vk_create_peak_in_flight_total, 2);
+    assert_eq!(during.vk_create_overlapping_calls_graphics, 0);
+    assert_eq!(during.vk_create_overlapping_calls_mesh, 0);
+    assert_eq!(during.vk_create_overlapping_calls_total, 1);
+    release.wait();
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let after = metrics.snapshot();
+    assert_eq!(after.vk_create_in_flight_total, 0);
+    assert_eq!(after.vk_create_peak_in_flight_graphics, 1);
+    assert_eq!(after.vk_create_peak_in_flight_mesh, 1);
+    assert_eq!(after.vk_create_peak_in_flight_total, 2);
+    assert_eq!(after.vk_create_overlapping_calls_total, 1);
+    assert_eq!(after.physical_graphics_ok, 1);
+    assert_eq!(after.physical_mesh_ok, 1);
+}
+
+#[test]
+fn vk_create_guard_duration_histogram_and_max_ns() {
+    let cases = [
+        (0u64, 0usize),
+        (999_999, 0),
+        (1_000_000, 1),
+        (9_999_999, 1),
+        (10_000_000, 2),
+        (99_999_999, 2),
+        (100_000_000, 3),
+        (999_999_999, 3),
+        (1_000_000_000, 4),
+        (4_999_999_999, 4),
+        (5_000_000_000, 5),
+        (19_999_999_999, 5),
+        (20_000_000_000, 6),
+        (u64::MAX, 6),
+    ];
+    for (ns, expected_bucket) in cases {
+        assert_eq!(
+            vk_create_duration_bucket(ns),
+            expected_bucket,
+            "unexpected bucket for {ns} ns"
+        );
+    }
+
+    let metrics = PipelineMetrics::new();
+    // Graphics: one sample per bucket, plus verify max_ns does not shrink.
+    let samples = [
+        500_000u64,
+        2_000_000,
+        50_000_000,
+        250_000_000,
+        2_000_000_000,
+        10_000_000_000,
+        25_000_000_000,
+        100_000,
+    ];
+    for ns in samples {
+        metrics
+            .begin_vk_create(PipelineKind::Graphics)
+            .finish_with_elapsed_for_test(true, ns);
+    }
+    metrics
+        .begin_vk_create(PipelineKind::Mesh)
+        .finish_with_elapsed_for_test(true, 12_000_000);
+    metrics
+        .begin_vk_create(PipelineKind::Mesh)
+        .finish_with_elapsed_for_test(false, 4_000_000);
+    metrics
+        .begin_vk_create(PipelineKind::Compute)
+        .finish_with_elapsed_for_test(true, 6_000_000_000);
+
+    let s = metrics.snapshot();
+    assert_eq!(s.vk_create_duration_hist_graphics, [2, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(s.vk_create_max_ns_graphics, 25_000_000_000);
+    assert_eq!(
+        s.vk_create_graphics_pipelines_ns,
+        samples.iter().sum::<u64>()
+    );
+    assert_eq!(s.physical_graphics_ok, samples.len() as u64);
+
+    assert_eq!(s.vk_create_duration_hist_mesh, [0, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(s.vk_create_max_ns_mesh, 12_000_000);
+    assert_eq!(s.vk_create_mesh_pipelines_ns, 16_000_000);
+    assert_eq!((s.physical_mesh_ok, s.physical_mesh_err), (1, 1));
+
+    assert_eq!(s.vk_create_duration_hist_compute, [0, 0, 0, 0, 0, 1, 0]);
+    assert_eq!(s.vk_create_max_ns_compute, 6_000_000_000);
+    assert_eq!(s.vk_create_compute_pipelines_ns, 6_000_000_000);
+    assert_eq!(s.physical_compute_ok, 1);
 }

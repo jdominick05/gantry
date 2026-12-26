@@ -5189,3 +5189,109 @@ fn attachmentless_graphics_and_mesh_pipelines_on_vkhost_and_mock() {
     drop(vk);
     assert_validation_clean(before);
 }
+
+#[test]
+fn vkhost_concurrent_compute_pipeline_create_in_flight_invariants() {
+    let Some(index) = device() else {
+        return;
+    };
+    let _guard = lock();
+    let before = validation_errors();
+
+    use gantry_host_api::pipeline::{ComputePipelineDesc, ShaderCode, ShaderDesc};
+
+    const THREADS: usize = 4;
+    let modules: Vec<Vec<u32>> = (1..=THREADS as u32)
+        .map(|local_x| {
+            let mut w = Words {
+                words: vec![0x0723_0203, 0x0001_0500, 0, 0, 0],
+                next: 1,
+            };
+            let (entry, push, block) = (w.id(), w.id(), w.id());
+            w.op(17, &[1]); // OpCapability Shader
+            w.op(14, &[0, 1]); // OpMemoryModel Logical GLSL450
+            let mut ep = vec![5, entry];
+            ep.extend(str_to_spirv("main"));
+            ep.push(push);
+            w.op(15, &ep);
+            w.op(16, &[entry, 17, local_x, 1, 1]); // LocalSize local_x 1 1
+            w.op(71, &[block, 2]); // Block
+            w.op(72, &[block, 0, 35, 0]); // MemberDecorate 0 Offset 0
+            let (void, fn_ty, uint, ptr_push_blk) = (w.id(), w.id(), w.id(), w.id());
+            w.op(19, &[void]);
+            w.op(33, &[fn_ty, void]);
+            w.op(21, &[uint, 32, 0]);
+            w.op(30, &[block, uint]);
+            w.op(32, &[ptr_push_blk, 9, block]); // PushConstant
+            w.op(59, &[ptr_push_blk, push, 9]);
+            let lbl = w.id();
+            w.op(54, &[void, entry, 0, fn_ty]);
+            w.op(248, &[lbl]);
+            w.op(253, &[]);
+            w.op(56, &[]);
+            w.words[3] = w.next;
+            w.words
+        })
+        .collect();
+
+    let vk = std::sync::Arc::new(vkhost(index));
+    let params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 1,
+    }];
+    let sig = vk
+        .create_root_signature(&RootSignatureDesc::new(&params))
+        .unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+
+    let pipes: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = modules
+            .iter()
+            .map(|words| {
+                let vk = std::sync::Arc::clone(&vk);
+                let barrier = std::sync::Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    vk.create_compute_pipeline(&ComputePipelineDesc::new(
+                        sig,
+                        ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(words), "main"),
+                    ))
+                    .unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let s = vk.pipeline_metrics();
+    println!(
+        "concurrent compute metrics: physical_ok={} peak_compute={} peak_total={} overlap_compute={} overlap_total={} max_ns_compute={} hist={:?}",
+        s.physical_compute_ok,
+        s.vk_create_peak_in_flight_compute,
+        s.vk_create_peak_in_flight_total,
+        s.vk_create_overlapping_calls_compute,
+        s.vk_create_overlapping_calls_total,
+        s.vk_create_max_ns_compute,
+        s.vk_create_duration_hist_compute,
+    );
+    // Strict driver-independent invariants only: a driver may legitimately
+    // serialize vkCreateComputePipelines calls internally.
+    assert_eq!(s.physical_compute_ok, THREADS as u64);
+    assert_eq!(s.physical_compute_err, 0);
+    assert_eq!(s.vk_create_in_flight_compute, 0);
+    assert_eq!(s.vk_create_in_flight_total, 0);
+    assert!(s.vk_create_peak_in_flight_compute >= 1);
+    assert!(s.vk_create_peak_in_flight_total >= 1);
+    assert_eq!(
+        s.vk_create_duration_hist_compute.iter().sum::<u64>(),
+        THREADS as u64
+    );
+
+    for pipe in pipes {
+        vk.destroy_compute_pipeline(pipe);
+    }
+    vk.destroy_root_signature(sig);
+    drop(vk);
+    assert_validation_clean(before);
+}

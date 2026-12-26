@@ -98,7 +98,9 @@ impl ModuleScanCache {
                 return Ok((hit, true));
             }
         }
-        // Scan outside the lock so concurrent cache misses do not serialize.
+        // Lock scope: scan outside the lock so concurrent cache misses do not
+        // serialize, and no cache lock is held across `Module::scan` or any
+        // subsequent `vkCreate*Pipelines` call.
         let scanned = Arc::new(Module::scan(words)?);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let stored = inner.insert(key, scanned, self.max_entries);

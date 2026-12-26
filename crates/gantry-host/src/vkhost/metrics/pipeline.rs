@@ -16,7 +16,38 @@ pub(crate) enum MetricStage {
     Internal,
 }
 
+/// Number of log-scaled duration buckets for physical `vkCreate*Pipelines` calls.
+///
+/// Buckets cover: `<1ms`, `1..10ms`, `10..100ms`, `100ms..1s`, `1..5s`, `5..20s`,
+/// and `>=20s`.
+pub const VK_CREATE_DURATION_BUCKETS: usize = 7;
+
+/// Map a physical `vkCreate*Pipelines` duration in nanoseconds to a bucket index
+/// in `0..VK_CREATE_DURATION_BUCKETS`.
+pub(crate) fn vk_create_duration_bucket(elapsed_ns: u64) -> usize {
+    if elapsed_ns < 1_000_000 {
+        0
+    } else if elapsed_ns < 10_000_000 {
+        1
+    } else if elapsed_ns < 100_000_000 {
+        2
+    } else if elapsed_ns < 1_000_000_000 {
+        3
+    } else if elapsed_ns < 5_000_000_000 {
+        4
+    } else if elapsed_ns < 20_000_000_000 {
+        5
+    } else {
+        6
+    }
+}
+
 /// Snapshot of lock-free pipeline-creation counters and cumulative CPU durations.
+///
+/// All fields are sampled independently with `Ordering::Relaxed`, so cross-field
+/// sums read while calls are active may be momentarily skewed. Peak, overlap,
+/// max-duration, and histogram counters are monotonic and never reset over the
+/// lifetime of the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipelineMetricsSnapshot {
     pub logical_graphics_ok: u64,
@@ -82,6 +113,35 @@ pub struct PipelineMetricsSnapshot {
     pub feedback_duration_ns_graphics: u64,
     pub feedback_duration_ns_mesh: u64,
     pub feedback_duration_ns_compute: u64,
+    /// Current in-flight physical `vkCreate*Pipelines` calls.
+    pub vk_create_in_flight_graphics: u64,
+    pub vk_create_in_flight_mesh: u64,
+    pub vk_create_in_flight_compute: u64,
+    pub vk_create_in_flight_total: u64,
+    /// Monotonic high-water mark of concurrent physical `vkCreate*Pipelines` calls.
+    /// Peaks never reset.
+    pub vk_create_peak_in_flight_graphics: u64,
+    pub vk_create_peak_in_flight_mesh: u64,
+    pub vk_create_peak_in_flight_compute: u64,
+    pub vk_create_peak_in_flight_total: u64,
+    /// Count of physical `vkCreate*Pipelines` calls entered while another call
+    /// of the same kind (or any kind for `total`) was already in flight.
+    /// Monotonic and never reset.
+    pub vk_create_overlapping_calls_graphics: u64,
+    pub vk_create_overlapping_calls_mesh: u64,
+    pub vk_create_overlapping_calls_compute: u64,
+    pub vk_create_overlapping_calls_total: u64,
+    /// Monotonic maximum single-call wall duration in nanoseconds for physical
+    /// `vkCreate*Pipelines` calls. Never resets.
+    pub vk_create_max_ns_graphics: u64,
+    pub vk_create_max_ns_mesh: u64,
+    pub vk_create_max_ns_compute: u64,
+    /// Log-bucketed wall-duration histogram (`<1ms`, `1..10ms`, `10..100ms`,
+    /// `100ms..1s`, `1..5s`, `5..20s`, `>=20s`) for physical `vkCreate*Pipelines`
+    /// calls. Monotonic and never resets.
+    pub vk_create_duration_hist_graphics: [u64; VK_CREATE_DURATION_BUCKETS],
+    pub vk_create_duration_hist_mesh: [u64; VK_CREATE_DURATION_BUCKETS],
+    pub vk_create_duration_hist_compute: [u64; VK_CREATE_DURATION_BUCKETS],
 }
 
 impl PipelineMetricsSnapshot {
@@ -129,6 +189,77 @@ struct FeedbackCounters {
     cache_hit: AtomicU64,
     cache_miss: AtomicU64,
     duration_ns: AtomicU64,
+}
+
+/// Per-kind in-flight concurrency and duration telemetry for physical
+/// `vkCreate*Pipelines` calls.
+#[derive(Default)]
+struct VkCreateCounters {
+    in_flight: AtomicU64,
+    peak_in_flight: AtomicU64,
+    overlapping_calls: AtomicU64,
+    max_ns: AtomicU64,
+    duration_hist: [AtomicU64; VK_CREATE_DURATION_BUCKETS],
+}
+
+/// RAII guard bracketing a single physical `vkCreate*Pipelines` driver call.
+///
+/// Entry increments per-kind and total in-flight gauges, updates monotonic
+/// high-water marks (which never reset), and increments the overlapping-call
+/// counter when another call was already in flight. Completion via
+/// [`Self::finish`] records both concurrency telemetry and the existing physical
+/// ok/err and cumulative duration counters once using this guard's timer; panic
+/// unwind through [`Drop`] still decrements both gauges and updates `max_ns`
+/// and the duration histogram without fabricating a Vulkan ok/err outcome.
+///
+/// Overhead is a few relaxed atomics per physical driver call (zero on cache
+/// hits or validation failures that never reach `vkCreate*Pipelines`).
+pub(crate) struct VkCreateInFlightGuard<'a> {
+    metrics: &'a PipelineMetrics,
+    kind: PipelineKind,
+    started: Instant,
+    finished: bool,
+}
+
+impl VkCreateInFlightGuard<'_> {
+    /// Complete the call using this guard's elapsed wall time and fold it into
+    /// the existing physical `vkCreate*Pipelines` counters without double-counting.
+    pub(crate) fn finish(mut self, ok: bool) {
+        let elapsed_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.finish_with_elapsed(ok, elapsed_ns);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_with_elapsed_for_test(mut self, ok: bool, elapsed_ns: u64) {
+        self.finish_with_elapsed(ok, elapsed_ns);
+    }
+
+    fn finish_with_elapsed(&mut self, ok: bool, elapsed_ns: u64) {
+        self.finished = true;
+        self.metrics.record_vk_pipeline_exit(self.kind, elapsed_ns);
+        match self.kind {
+            PipelineKind::Graphics => {
+                self.metrics
+                    .record_vk_graphics_pipeline(false, ok, elapsed_ns);
+            }
+            PipelineKind::Mesh => {
+                self.metrics
+                    .record_vk_graphics_pipeline(true, ok, elapsed_ns);
+            }
+            PipelineKind::Compute => {
+                self.metrics.record_vk_compute_pipeline(ok, elapsed_ns);
+            }
+        }
+    }
+}
+
+impl Drop for VkCreateInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let elapsed_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.metrics.record_vk_pipeline_exit(self.kind, elapsed_ns);
+        }
+    }
 }
 
 /// Lock-free atomic counters owned by a [`VkHost`](super::super::VkHost).
@@ -185,6 +316,11 @@ pub(crate) struct PipelineMetrics {
     vk_create_mesh_pipelines_ns: AtomicU64,
     /// Indexed by [`PipelineKind`] (graphics, mesh, compute).
     feedback: [FeedbackCounters; 3],
+    /// Indexed by [`PipelineKind`] (graphics, mesh, compute).
+    vk_create: [VkCreateCounters; 3],
+    vk_create_in_flight_total: AtomicU64,
+    vk_create_peak_in_flight_total: AtomicU64,
+    vk_create_overlapping_calls_total: AtomicU64,
     feedback_base_accel_count: AtomicU64,
     /// Cache-dirty generation epoch; see [`Self::record_pipeline_feedback`].
     cache_dirty_generation: AtomicU64,
@@ -293,6 +429,36 @@ impl PipelineMetrics {
             feedback_duration_ns_mesh: self.feedback_load(PipelineKind::Mesh, |c| &c.duration_ns),
             feedback_duration_ns_compute: self
                 .feedback_load(PipelineKind::Compute, |c| &c.duration_ns),
+            vk_create_in_flight_graphics: self
+                .vk_create_load(PipelineKind::Graphics, |c| &c.in_flight),
+            vk_create_in_flight_mesh: self.vk_create_load(PipelineKind::Mesh, |c| &c.in_flight),
+            vk_create_in_flight_compute: self
+                .vk_create_load(PipelineKind::Compute, |c| &c.in_flight),
+            vk_create_in_flight_total: self.vk_create_in_flight_total.load(Ordering::Relaxed),
+            vk_create_peak_in_flight_graphics: self
+                .vk_create_load(PipelineKind::Graphics, |c| &c.peak_in_flight),
+            vk_create_peak_in_flight_mesh: self
+                .vk_create_load(PipelineKind::Mesh, |c| &c.peak_in_flight),
+            vk_create_peak_in_flight_compute: self
+                .vk_create_load(PipelineKind::Compute, |c| &c.peak_in_flight),
+            vk_create_peak_in_flight_total: self
+                .vk_create_peak_in_flight_total
+                .load(Ordering::Relaxed),
+            vk_create_overlapping_calls_graphics: self
+                .vk_create_load(PipelineKind::Graphics, |c| &c.overlapping_calls),
+            vk_create_overlapping_calls_mesh: self
+                .vk_create_load(PipelineKind::Mesh, |c| &c.overlapping_calls),
+            vk_create_overlapping_calls_compute: self
+                .vk_create_load(PipelineKind::Compute, |c| &c.overlapping_calls),
+            vk_create_overlapping_calls_total: self
+                .vk_create_overlapping_calls_total
+                .load(Ordering::Relaxed),
+            vk_create_max_ns_graphics: self.vk_create_load(PipelineKind::Graphics, |c| &c.max_ns),
+            vk_create_max_ns_mesh: self.vk_create_load(PipelineKind::Mesh, |c| &c.max_ns),
+            vk_create_max_ns_compute: self.vk_create_load(PipelineKind::Compute, |c| &c.max_ns),
+            vk_create_duration_hist_graphics: self.vk_create_hist_load(PipelineKind::Graphics),
+            vk_create_duration_hist_mesh: self.vk_create_hist_load(PipelineKind::Mesh),
+            vk_create_duration_hist_compute: self.vk_create_hist_load(PipelineKind::Compute),
         }
     }
 
@@ -481,6 +647,65 @@ impl PipelineMetrics {
         field: impl Fn(&FeedbackCounters) -> &AtomicU64,
     ) -> u64 {
         field(&self.feedback[kind as usize]).load(Ordering::Relaxed)
+    }
+
+    fn vk_create_load(
+        &self,
+        kind: PipelineKind,
+        field: impl Fn(&VkCreateCounters) -> &AtomicU64,
+    ) -> u64 {
+        field(&self.vk_create[kind as usize]).load(Ordering::Relaxed)
+    }
+
+    fn vk_create_hist_load(&self, kind: PipelineKind) -> [u64; VK_CREATE_DURATION_BUCKETS] {
+        let mut hist = [0u64; VK_CREATE_DURATION_BUCKETS];
+        for (i, slot) in self.vk_create[kind as usize]
+            .duration_hist
+            .iter()
+            .enumerate()
+        {
+            hist[i] = slot.load(Ordering::Relaxed);
+        }
+        hist
+    }
+
+    /// Enter a physical `vkCreate*Pipelines` call and return an RAII guard that
+    /// tracks in-flight count, monotonic peak, overlap, max duration, and the
+    /// duration histogram until dropped or finished.
+    pub(crate) fn begin_vk_create(&self, kind: PipelineKind) -> VkCreateInFlightGuard<'_> {
+        let counters = &self.vk_create[kind as usize];
+        let prev_kind = counters.in_flight.fetch_add(1, Ordering::Relaxed);
+        counters
+            .peak_in_flight
+            .fetch_max(prev_kind + 1, Ordering::Relaxed);
+        if prev_kind >= 1 {
+            counters.overlapping_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        let prev_total = self
+            .vk_create_in_flight_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.vk_create_peak_in_flight_total
+            .fetch_max(prev_total + 1, Ordering::Relaxed);
+        if prev_total >= 1 {
+            self.vk_create_overlapping_calls_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        VkCreateInFlightGuard {
+            metrics: self,
+            kind,
+            started: Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn record_vk_pipeline_exit(&self, kind: PipelineKind, elapsed_ns: u64) {
+        let counters = &self.vk_create[kind as usize];
+        counters.max_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+        counters.duration_hist[vk_create_duration_bucket(elapsed_ns)]
+            .fetch_add(1, Ordering::Relaxed);
+        counters.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.vk_create_in_flight_total
+            .fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Classify the driver's pipeline-level creation feedback for a pipeline
