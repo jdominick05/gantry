@@ -369,10 +369,9 @@ fn cpu_expected(case: BenchCase, inputs: &[u32], salt: u32) -> (Vec<u32>, Vec<bo
                     out[salt_idx] = salt;
                     checked[salt_idx] = true;
                 } else {
-                    for i in 0..mem_ops {
-                        checked[lane * STRIDE_DWORDS + i] = true;
+                    for slot in 0..STRIDE_DWORDS {
+                        checked[lane * STRIDE_DWORDS + slot] = true;
                     }
-                    checked[lane * STRIDE_DWORDS + SALT_DWORD_INDEX] = true;
                 }
             }
         }
@@ -855,6 +854,19 @@ fn main() -> Result<()> {
                     let cmd = frame.cmd;
                     unsafe {
                         if d == 0 || is_last {
+                            device.cmd_pipeline_barrier2(
+                                cmd,
+                                &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                                        | vk::PipelineStageFlags2::TRANSFER,
+                                    vk::AccessFlags2::SHADER_READ
+                                        | vk::AccessFlags2::SHADER_WRITE
+                                        | vk::AccessFlags2::TRANSFER_READ
+                                        | vk::AccessFlags2::TRANSFER_WRITE,
+                                    vk::PipelineStageFlags2::TRANSFER,
+                                    vk::AccessFlags2::TRANSFER_WRITE,
+                                )]),
+                            );
                             device.cmd_copy_buffer(
                                 cmd,
                                 in_upload.buffer,
@@ -872,6 +884,16 @@ fn main() -> Result<()> {
                                 &vk::DependencyInfo::default().memory_barriers(&[barrier(
                                     vk::PipelineStageFlags2::TRANSFER,
                                     vk::AccessFlags2::TRANSFER_WRITE,
+                                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                                )]),
+                            );
+                        } else {
+                            device.cmd_pipeline_barrier2(
+                                cmd,
+                                &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                    vk::AccessFlags2::SHADER_WRITE,
                                     vk::PipelineStageFlags2::COMPUTE_SHADER,
                                     vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
                                 )]),
@@ -911,10 +933,15 @@ fn main() -> Result<()> {
                             device.cmd_pipeline_barrier2(
                                 cmd,
                                 &vk::DependencyInfo::default().memory_barriers(&[barrier(
-                                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                                    vk::AccessFlags2::SHADER_WRITE,
+                                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                                        | vk::PipelineStageFlags2::TRANSFER
+                                        | vk::PipelineStageFlags2::HOST,
+                                    vk::AccessFlags2::SHADER_WRITE
+                                        | vk::AccessFlags2::TRANSFER_WRITE
+                                        | vk::AccessFlags2::HOST_READ,
                                     vk::PipelineStageFlags2::TRANSFER,
-                                    vk::AccessFlags2::TRANSFER_READ,
+                                    vk::AccessFlags2::TRANSFER_READ
+                                        | vk::AccessFlags2::TRANSFER_WRITE,
                                 )]),
                             );
                             device.cmd_copy_buffer(
