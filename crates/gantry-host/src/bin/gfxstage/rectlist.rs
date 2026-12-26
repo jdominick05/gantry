@@ -12,6 +12,7 @@
 //! - `draw_indirect` with `PrimitiveTopology::RectList`
 
 use anyhow::{ensure, Result};
+use ash::vk;
 use gantry_host::context::{validation_errors, Context};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
@@ -372,6 +373,108 @@ fn rect_list_fs() -> Vec<u32> {
     s.finish()
 }
 
+/// Variant of [`rect_list_fs`] that also reads `BuiltIn SubgroupLocalInvocationId`
+/// decorated with `Flat` and no `Location`, matching what `gfx10-spv` emits for
+/// fragment shaders accessing the subgroup lane ID.
+fn rect_list_fs_subgroup_lane(max_subgroup_size: u32) -> Vec<u32> {
+    let mut s = Spv::new();
+    Spv::op(&mut s.caps, 17, &[1]); // Shader
+    Spv::op(&mut s.caps, 17, &[61]); // GroupNonUniform
+
+    let main_id = s.id();
+    let void_ty = s.id();
+    let fn_ty = s.id();
+    let bool_ty = s.id();
+    let u32_ty = s.id();
+    let f32_ty = s.id();
+    let vec2_ty = s.id();
+    let vec4_ty = s.id();
+    let in_u32_ptr = s.id();
+    let in_vec2_ptr = s.id();
+    let out_vec4_ptr = s.id();
+    let push_st = s.id();
+    let push_st_ptr = s.id();
+
+    Spv::op(&mut s.types, 19, &[void_ty]);
+    Spv::op(&mut s.types, 33, &[fn_ty, void_ty]);
+    Spv::op(&mut s.types, 20, &[bool_ty]);
+    Spv::op(&mut s.types, 21, &[u32_ty, 32, 0]);
+    Spv::op(&mut s.types, 22, &[f32_ty, 32]);
+    Spv::op(&mut s.types, 23, &[vec2_ty, f32_ty, 2]);
+    Spv::op(&mut s.types, 23, &[vec4_ty, f32_ty, 4]);
+    Spv::op(&mut s.types, 30, &[push_st, u32_ty, u32_ty, u32_ty, u32_ty]);
+    Spv::op(&mut s.types, 32, &[in_u32_ptr, 1, u32_ty]);
+    Spv::op(&mut s.types, 32, &[in_vec2_ptr, 1, vec2_ty]);
+    Spv::op(&mut s.types, 32, &[out_vec4_ptr, 3, vec4_ty]);
+    Spv::op(&mut s.types, 32, &[push_st_ptr, 9, push_st]);
+
+    Spv::op(&mut s.decs, 71, &[push_st, 2]); // Block
+    for i in 0..4u32 {
+        Spv::op(&mut s.decs, 72, &[push_st, i, 35, i * 4]); // Offset
+    }
+
+    let c_max_sg = s.id();
+    let c_255 = s.id();
+    let c_0 = s.id();
+    let c_1 = s.id();
+    Spv::op(&mut s.types, 43, &[u32_ty, c_max_sg, max_subgroup_size]);
+    Spv::op(&mut s.types, 43, &[f32_ty, c_255, 255.0f32.to_bits()]);
+    Spv::op(&mut s.types, 43, &[f32_ty, c_0, 0.0f32.to_bits()]);
+    Spv::op(&mut s.types, 43, &[f32_ty, c_1, 1.0f32.to_bits()]);
+
+    let v_uv = s.id();
+    let v_tag = s.id();
+    let v_lane = s.id();
+    let v_col = s.id();
+    let v_push = s.id();
+    Spv::op(&mut s.vars, 59, &[in_vec2_ptr, v_uv, 1]);
+    Spv::op(&mut s.vars, 59, &[in_u32_ptr, v_tag, 1]);
+    Spv::op(&mut s.vars, 59, &[in_u32_ptr, v_lane, 1]);
+    Spv::op(&mut s.vars, 59, &[out_vec4_ptr, v_col, 3]);
+    Spv::op(&mut s.vars, 59, &[push_st_ptr, v_push, 9]);
+
+    Spv::op(&mut s.decs, 71, &[v_uv, 30, 0]); // Location 0
+    Spv::op(&mut s.decs, 71, &[v_tag, 30, 1]); // Location 1
+    Spv::op(&mut s.decs, 71, &[v_tag, 14]); // Flat
+    Spv::op(&mut s.decs, 71, &[v_lane, 11, 41]); // BuiltIn SubgroupLocalInvocationId
+    Spv::op(&mut s.decs, 71, &[v_lane, 14]); // Flat
+    Spv::op(&mut s.decs, 71, &[v_col, 30, 0]); // Location 0
+
+    let mut ep = vec![4, main_id];
+    ep.extend(Spv::pack_str("main"));
+    ep.extend([v_uv, v_tag, v_lane, v_col, v_push]);
+    Spv::op(&mut s.eps, 15, &ep);
+    Spv::op(&mut s.modes, 16, &[main_id, 7]); // OriginUpperLeft
+
+    Spv::op(&mut s.body, 54, &[void_ty, main_id, 0, fn_ty]);
+    let lbl = s.id();
+    Spv::op(&mut s.body, 248, &[lbl]);
+    let uv = s.id();
+    let u = s.id();
+    let v = s.id();
+    let tag = s.id();
+    let tag_f = s.id();
+    let b = s.id();
+    let lane = s.id();
+    let lane_ok = s.id();
+    let a = s.id();
+    let col = s.id();
+    Spv::op(&mut s.body, 61, &[vec2_ty, uv, v_uv]);
+    Spv::op(&mut s.body, 81, &[f32_ty, u, uv, 0]);
+    Spv::op(&mut s.body, 81, &[f32_ty, v, uv, 1]);
+    Spv::op(&mut s.body, 61, &[u32_ty, tag, v_tag]);
+    Spv::op(&mut s.body, 112, &[f32_ty, tag_f, tag]); // ConvertUToF
+    Spv::op(&mut s.body, 136, &[f32_ty, b, tag_f, c_255]); // FDiv
+    Spv::op(&mut s.body, 61, &[u32_ty, lane, v_lane]);
+    Spv::op(&mut s.body, 176, &[bool_ty, lane_ok, lane, c_max_sg]); // ULessThan
+    Spv::op(&mut s.body, 169, &[f32_ty, a, lane_ok, c_1, c_0]); // Select
+    Spv::op(&mut s.body, 80, &[vec4_ty, col, u, v, b, a]);
+    Spv::op(&mut s.body, 62, &[v_col, col]);
+    Spv::op(&mut s.body, 253, &[]);
+    Spv::op(&mut s.body, 56, &[]);
+    s.finish()
+}
+
 pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
     let context = Context::new(validation, device, None)?;
     let device_name = context.name.clone();
@@ -415,6 +518,45 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
     // Debug: verify with CullMode::None first!
     let pipe_cw = make_pipe(FrontFace::Clockwise)?;
     let pipe_ccw = make_pipe(FrontFace::CounterClockwise)?;
+    let (can_frag_subgroup, max_subgroup_size) = {
+        let f = &host.context().features;
+        (
+            f.subgroup_supported_stages
+                .contains(vk::ShaderStageFlags::FRAGMENT)
+                && f.subgroup_supported_operations
+                    .contains(vk::SubgroupFeatureFlags::BASIC)
+                && f.max_subgroup_size > 0,
+            f.max_subgroup_size,
+        )
+    };
+    let pipe_subgroup_lane = if can_frag_subgroup {
+        let fs_lane_words = rect_list_fs_subgroup_lane(max_subgroup_size);
+        Some(gpu.create_graphics_pipeline(&GraphicsPipelineDesc {
+            root_signature: sig,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&vs_words), "main"),
+            fragment: ShaderDesc::new(
+                ShaderStage::Fragment,
+                ShaderCode::Spirv(&fs_lane_words),
+                "main",
+            ),
+            vertices: &[],
+            topology: PrimitiveTopology::RectList,
+            render_targets: &targets,
+            depth_format: None,
+            depth: DepthState::disabled(),
+            raster: RasterState {
+                cull: CullMode::Back,
+                front_face: FrontFace::Clockwise,
+                ..RasterState::default()
+            },
+            sample_count: 1,
+        })?)
+    } else {
+        println!(
+            "SKIPPED: rect list subgroup_lane: device {device_name} lacks fragment BASIC subgroup support"
+        );
+        None
+    };
 
     let rt = gpu.create_texture(&TextureDesc::texture_2d(
         SIZE,
@@ -657,6 +799,19 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
         true,
         true,
     )?;
+    // FS declaring Flat BuiltIn SubgroupLocalInvocationId (no Location).
+    if let Some(pipe_lane) = pipe_subgroup_lane {
+        run_case(
+            "subgroup_lane perm=1 cw_pipe",
+            pipe_lane,
+            1,
+            0,
+            223,
+            false,
+            false,
+            true,
+        )?;
+    }
 
     gpu.wait_idle()?;
     gpu.destroy_fence(fence);
@@ -665,6 +820,9 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
     gpu.destroy_buffer(readback);
     gpu.destroy_texture_view(rt_view);
     gpu.destroy_texture(rt);
+    if let Some(pipe_lane) = pipe_subgroup_lane {
+        gpu.destroy_graphics_pipeline(pipe_lane);
+    }
     gpu.destroy_graphics_pipeline(pipe_ccw);
     gpu.destroy_graphics_pipeline(pipe_cw);
     gpu.destroy_root_signature(sig);
@@ -672,8 +830,13 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
 
     let errors = validation_errors();
     ensure!(errors == 0, "{errors} Vulkan validation error(s)");
+    let lane_note = if can_frag_subgroup {
+        " + subgroup_lane"
+    } else {
+        " + subgroup_lane(SKIPPED)"
+    };
     println!(
-        "device: {device_name} | gfxstage --rect-list PASS | 3 perms x CW/CCW cull + UV4Q + flat v[0] + varying_w + draw_indirect"
+        "device: {device_name} | gfxstage --rect-list PASS | 3 perms x CW/CCW cull + UV4Q + flat v[0] + varying_w + draw_indirect{lane_note}"
     );
     Ok(())
 }

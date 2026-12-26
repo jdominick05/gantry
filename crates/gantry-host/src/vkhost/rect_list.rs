@@ -583,9 +583,11 @@ pub(crate) fn extract_rect_list_gs_key_and_vs(
         };
         let dec = fs.decorations.get(&var_id);
         if let Some(members) = fs.structs.get(&pointee) {
-            let var_flat = dec.is_some_and(|d| d.interp.flat);
-            let any_member_flat =
-                (0..members.len()).any(|idx| fs.member_flat.contains(&(pointee, idx as u32)));
+            let var_flat = dec.is_some_and(|d| d.interp.flat && d.built_in.is_none());
+            let any_member_flat = (0..members.len()).any(|idx| {
+                fs.member_flat.contains(&(pointee, idx as u32))
+                    && !fs.member_built_ins.contains_key(&(pointee, idx as u32))
+            });
             if var_flat || any_member_flat {
                 return Err(GpuError::Unsupported("rect list"));
             }
@@ -597,7 +599,7 @@ pub(crate) fn extract_rect_list_gs_key_and_vs(
                     _ => return Err(GpuError::Unsupported("rect list unsupported builtin")),
                 };
                 fs_primitive_id = Some(signed);
-            } else if d.interp.flat {
+            } else if d.interp.flat && d.built_in.is_none() {
                 if let Some(loc) = d.location {
                     fs_flat.push((loc, d.component));
                 } else {
@@ -2568,6 +2570,265 @@ mod tests {
         assert_eq!(
             extract_rect_list_gs_key_and_vs(&b2.finish(), "main", &fs, "main"),
             Err(GpuError::Unsupported("rect list block layer/viewport"))
+        );
+    }
+
+    #[test]
+    fn extractor_allows_flat_fs_builtins_and_rejects_flat_non_builtins() {
+        const CAP_GROUP_NON_UNIFORM: u32 = 61;
+        const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+
+        let smooth_loc0_vs = minimal_vs_words(
+            false,
+            None,
+            &[(
+                0,
+                RectListValueType {
+                    scalar: RectListScalar::F32,
+                    components: 4,
+                },
+                RectListInterp::default(),
+            )],
+        );
+
+        // 1. FS with BuiltIn SubgroupLocalInvocationId (41) + Flat (14) and no Location.
+        let fs_subgroup_lane = {
+            let mut b = SpvBuilder::new();
+            SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+            SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+            let main_id = b.id();
+            let void_ty = b.id();
+            let fn_ty = b.id();
+            let u32_ty = b.id();
+            let ptr_ty = b.id();
+            let var_id = b.id();
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VOID, &[void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_INT, &[u32_ty, 32, 0]);
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[ptr_ty, STORAGE_INPUT, u32_ty],
+            );
+            SpvBuilder::emit(
+                &mut b.globals,
+                OP_VARIABLE,
+                &[ptr_ty, var_id, STORAGE_INPUT],
+            );
+            SpvBuilder::emit(
+                &mut b.decorations,
+                OP_DECORATE,
+                &[var_id, DEC_BUILT_IN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
+            );
+            SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
+            let mut ep = vec![MODEL_FRAGMENT, main_id];
+            ep.extend(SpvBuilder::pack_str("main"));
+            ep.push(var_id);
+            SpvBuilder::emit(&mut b.entry_points, OP_ENTRY_POINT, &ep);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION, &[void_ty, main_id, 0, fn_ty]);
+            let lbl = b.id();
+            SpvBuilder::emit(&mut b.body, OP_LABEL, &[lbl]);
+            SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
+            b.finish()
+        };
+        let key_lane =
+            extract_rect_list_gs_key(&smooth_loc0_vs, "main", &fs_subgroup_lane, "main").unwrap();
+        assert!(key_lane.fs_primitive_id.is_none());
+        assert!(!key_lane.locations[0].interp.flat);
+        validate_with_spirv_val(
+            "gs_for_fs_flat_subgroup_lane",
+            &synthesize_rect_list_gs(&key_lane),
+        );
+
+        // 2. FS with BuiltIn Layer (9) + Flat alongside a smooth Location 0 float input.
+        let fs_layer_and_smooth = {
+            let mut b = SpvBuilder::new();
+            SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+            SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_GEOMETRY]);
+            let main_id = b.id();
+            let void_ty = b.id();
+            let fn_ty = b.id();
+            let i32_ty = b.id();
+            let f32_ty = b.id();
+            let vec4_ty = b.id();
+            let layer_ptr = b.id();
+            let col_ptr = b.id();
+            let layer_var = b.id();
+            let col_var = b.id();
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VOID, &[void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_INT, &[i32_ty, 32, 1]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[f32_ty, 32]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[layer_ptr, STORAGE_INPUT, i32_ty],
+            );
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[col_ptr, STORAGE_INPUT, vec4_ty],
+            );
+            SpvBuilder::emit(
+                &mut b.globals,
+                OP_VARIABLE,
+                &[layer_ptr, layer_var, STORAGE_INPUT],
+            );
+            SpvBuilder::emit(
+                &mut b.globals,
+                OP_VARIABLE,
+                &[col_ptr, col_var, STORAGE_INPUT],
+            );
+            SpvBuilder::emit(
+                &mut b.decorations,
+                OP_DECORATE,
+                &[layer_var, DEC_BUILT_IN, BUILTIN_LAYER],
+            );
+            SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[layer_var, DEC_FLAT]);
+            SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[col_var, DEC_LOCATION, 0]);
+            let mut ep = vec![MODEL_FRAGMENT, main_id];
+            ep.extend(SpvBuilder::pack_str("main"));
+            ep.extend_from_slice(&[layer_var, col_var]);
+            SpvBuilder::emit(&mut b.entry_points, OP_ENTRY_POINT, &ep);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION, &[void_ty, main_id, 0, fn_ty]);
+            let lbl = b.id();
+            SpvBuilder::emit(&mut b.body, OP_LABEL, &[lbl]);
+            SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
+            b.finish()
+        };
+        let key_layer =
+            extract_rect_list_gs_key(&smooth_loc0_vs, "main", &fs_layer_and_smooth, "main")
+                .unwrap();
+        assert_eq!(key_layer.locations.len(), 1);
+        assert!(
+            !key_layer.locations[0].interp.flat,
+            "Flat BuiltIn Layer must not mark Location 0 as Flat"
+        );
+        validate_with_spirv_val(
+            "gs_for_fs_flat_layer_and_smooth",
+            &synthesize_rect_list_gs(&key_layer),
+        );
+
+        // 3. FS BuiltIn struct with a Flat BuiltIn member succeeds; mixing in a Flat
+        // non-BuiltIn member still fails closed.
+        let make_fs_struct = |mixed_flat_loc: bool| {
+            let mut b = SpvBuilder::new();
+            SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+            SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_GEOMETRY]);
+            let main_id = b.id();
+            let void_ty = b.id();
+            let fn_ty = b.id();
+            let i32_ty = b.id();
+            let f32_ty = b.id();
+            let vec4_ty = b.id();
+            let st_ty = b.id();
+            let ptr_ty = b.id();
+            let var_id = b.id();
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VOID, &[void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_INT, &[i32_ty, 32, 1]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[f32_ty, 32]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_STRUCT,
+                &[st_ty, i32_ty, vec4_ty],
+            );
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[ptr_ty, STORAGE_INPUT, st_ty],
+            );
+            SpvBuilder::emit(
+                &mut b.globals,
+                OP_VARIABLE,
+                &[ptr_ty, var_id, STORAGE_INPUT],
+            );
+            SpvBuilder::emit(
+                &mut b.decorations,
+                OP_MEMBER_DECORATE,
+                &[st_ty, 0, DEC_BUILT_IN, BUILTIN_LAYER],
+            );
+            SpvBuilder::emit(
+                &mut b.decorations,
+                OP_MEMBER_DECORATE,
+                &[st_ty, 0, DEC_FLAT],
+            );
+            SpvBuilder::emit(
+                &mut b.decorations,
+                OP_MEMBER_DECORATE,
+                &[st_ty, 1, DEC_LOCATION, 0],
+            );
+            if mixed_flat_loc {
+                SpvBuilder::emit(
+                    &mut b.decorations,
+                    OP_MEMBER_DECORATE,
+                    &[st_ty, 1, DEC_FLAT],
+                );
+            }
+            let mut ep = vec![MODEL_FRAGMENT, main_id];
+            ep.extend(SpvBuilder::pack_str("main"));
+            ep.push(var_id);
+            SpvBuilder::emit(&mut b.entry_points, OP_ENTRY_POINT, &ep);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION, &[void_ty, main_id, 0, fn_ty]);
+            let lbl = b.id();
+            SpvBuilder::emit(&mut b.body, OP_LABEL, &[lbl]);
+            SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
+            b.finish()
+        };
+        let key_struct_ok =
+            extract_rect_list_gs_key(&smooth_loc0_vs, "main", &make_fs_struct(false), "main")
+                .unwrap();
+        assert!(!key_struct_ok.locations[0].interp.flat);
+        assert_eq!(
+            extract_rect_list_gs_key(&smooth_loc0_vs, "main", &make_fs_struct(true), "main"),
+            Err(GpuError::Unsupported("rect list"))
+        );
+
+        // 4. Bare non-BuiltIn FS Input with Flat and no Location still fails closed.
+        let fs_bare_flat_no_loc = {
+            let mut b = SpvBuilder::new();
+            SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+            let main_id = b.id();
+            let void_ty = b.id();
+            let fn_ty = b.id();
+            let f32_ty = b.id();
+            let vec4_ty = b.id();
+            let ptr_ty = b.id();
+            let var_id = b.id();
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VOID, &[void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[f32_ty, 32]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[ptr_ty, STORAGE_INPUT, vec4_ty],
+            );
+            SpvBuilder::emit(
+                &mut b.globals,
+                OP_VARIABLE,
+                &[ptr_ty, var_id, STORAGE_INPUT],
+            );
+            SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
+            let mut ep = vec![MODEL_FRAGMENT, main_id];
+            ep.extend(SpvBuilder::pack_str("main"));
+            ep.push(var_id);
+            SpvBuilder::emit(&mut b.entry_points, OP_ENTRY_POINT, &ep);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION, &[void_ty, main_id, 0, fn_ty]);
+            let lbl = b.id();
+            SpvBuilder::emit(&mut b.body, OP_LABEL, &[lbl]);
+            SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
+            b.finish()
+        };
+        assert_eq!(
+            extract_rect_list_gs_key(&smooth_loc0_vs, "main", &fs_bare_flat_no_loc, "main"),
+            Err(GpuError::Unsupported("rect list"))
         );
     }
 }
