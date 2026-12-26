@@ -1402,6 +1402,8 @@ mod nestexit;
 mod permlane;
 #[path = "gfxstage/posoutputs.rs"]
 mod posoutputs;
+#[path = "gfxstage/rectlist.rs"]
+mod rectlist;
 #[path = "gfxstage/subgroupsize.rs"]
 mod subgroupsize;
 #[path = "gfxstage/wqmside.rs"]
@@ -1818,6 +1820,9 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--int-mask") {
         return intmask::run(device, validation);
+    }
+    if args.iter().any(|a| a == "--rect-list") {
+        return rectlist::run(device, validation);
     }
     if args.iter().any(|a| a == "--f16io") {
         return f16io::run(device, validation, native);

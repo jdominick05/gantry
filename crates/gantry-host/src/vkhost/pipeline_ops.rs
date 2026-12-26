@@ -12,8 +12,8 @@ use gantry_host_api::handle::{
 };
 use gantry_host_api::pipeline::{
     check_depth_bias, check_depth_bounds_format, check_render_target_slots, check_stencil_format,
-    ComputePipelineDesc, GraphicsPipelineDescEx, MeshPipelineDescEx, RootSignatureDesc,
-    RootSignatureDescEx,
+    ComputePipelineDesc, GraphicsPipelineDescEx, MeshPipelineDescEx, PrimitiveTopology,
+    RootSignatureDesc, RootSignatureDescEx,
 };
 use gantry_host_api::{GpuError, GpuResult};
 
@@ -27,6 +27,7 @@ use super::metrics::MetricStage;
 use super::pipelines::{
     create_compute, create_graphics, push, FirstStage, StaticSamplers, VariantSpec, VkPipeline,
 };
+use super::rect_list::{extract_rect_list_gs_key_and_vs, get_or_create_gs_module};
 use super::roots::{
     self, check_sampler_for_device, root_layout, root_layout_ex, BoundPipeline, Pipeline,
     RootLayout, RootState, Signature,
@@ -251,6 +252,7 @@ impl VkHost {
         desc: &GraphicsPipelineDescEx<'_>,
         layout: &RootLayout,
         first: FirstStage<'_>,
+        geometry: Option<vk::ShaderModule>,
         first_texture_set: bool,
         fragment_module: &Module,
         fragment: &[u32],
@@ -337,6 +339,7 @@ impl VkHost {
             self.context.features.pipeline_stages(),
             &specs,
             first,
+            geometry,
             base.fragment.entry_point,
             fragment_plan,
             4 * layout.push_dwords(),
@@ -447,8 +450,24 @@ impl VkHost {
                 )?),
                 None => None,
             };
+            let (geometry, patched_vs) = if base.topology == PrimitiveTopology::RectList {
+                if !self.features.rect_list || !self.context.features.geometry_shader {
+                    return Err(GpuError::Unsupported("rect list"));
+                }
+                let (key, patched_vs) = extract_rect_list_gs_key_and_vs(
+                    vertex,
+                    base.vertex.entry_point,
+                    fragment,
+                    base.fragment.entry_point,
+                )?;
+                let gs =
+                    get_or_create_gs_module(&self.context.device, &self.rect_list_gs_cache, &key)?;
+                (Some(gs), patched_vs)
+            } else {
+                (None, None)
+            };
             let first = FirstStage::Vertex {
-                words: vertex,
+                words: patched_vs.as_deref().unwrap_or(vertex),
                 entry_point: base.vertex.entry_point,
                 subgroup_size: vertex_plan,
             };
@@ -456,6 +475,7 @@ impl VkHost {
                 desc,
                 &layout,
                 first,
+                geometry,
                 vertex_module.texture_set,
                 &fragment_module,
                 fragment,
@@ -645,6 +665,7 @@ impl VkHost {
                 &as_gfx,
                 &layout,
                 first,
+                None,
                 mesh_module.texture_set,
                 &fragment_module,
                 fragment,

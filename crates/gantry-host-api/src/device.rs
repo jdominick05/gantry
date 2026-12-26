@@ -289,6 +289,13 @@ pub struct Features {
     /// `Unsupported("signed zero inf nan preserve float32")`. `false` in both
     /// presets and on `MockHost` until a host opts in.
     pub shader_signed_zero_inf_nan_preserve_float32: bool,
+    /// Whether pipelines may use
+    /// [`PrimitiveTopology::RectList`](crate::pipeline::PrimitiveTopology::RectList)
+    /// (expanded to a four-vertex triangle strip on hosts with geometry shader
+    /// support). A host that reports `false` refuses a `RectList` pipeline with
+    /// `Unsupported("rect list")`. `false` in both presets and on `MockHost`
+    /// until a host opts in.
+    pub rect_list: bool,
 }
 
 /// Which [`Format::A8Unorm`](crate::resource::Format::A8Unorm) textures a
@@ -439,6 +446,7 @@ impl Features {
             placed_resources: false,
             transfer_clears_and_resolve: false,
             shader_signed_zero_inf_nan_preserve_float32: false,
+            rect_list: false,
         }
     }
 
@@ -538,6 +546,7 @@ mod tests {
             assert!(!features.placed_resources);
             assert!(!features.transfer_clears_and_resolve);
             assert!(!features.shader_signed_zero_inf_nan_preserve_float32);
+            assert!(!features.rect_list);
         }
         assert_eq!(A8Support::default(), A8Support::NONE);
         assert_eq!(A8Support::NONE.native, TextureUsage::NONE);

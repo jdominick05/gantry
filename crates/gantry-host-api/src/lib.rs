@@ -141,6 +141,7 @@
 //! | Multi / counted indirect dispatch | `dispatch_indirect_ex` | `"indirect dispatch multi"` / `"indirect dispatch count"` | `indirect_dispatch_multi` / `indirect_dispatch_count` |
 //! | Transfer clears and resolve | `resolve_texture`, `fill_buffer`, `clear_color_texture` | `"transfer clears and resolve"` | `transfer_clears_and_resolve` |
 //! | Float32 signed-zero / Inf / NaN preserve | — (shaders declaring `ExecutionMode SignedZeroInfNanPreserve <entry> 32`, RFC 0017 D7) | `"signed zero inf nan preserve float32"` | `shader_signed_zero_inf_nan_preserve_float32` |
+//! | Rect list topology | — (`PrimitiveTopology::RectList` in `create_graphics_pipeline` / `create_graphics_pipeline_ex`) | `"rect list"` | `rect_list` |
 //!
 //! [RFC 0009]: https://github.com/jdominick05/gantry/blob/main/docs/rfc/0009-hostgpu-api-growth.md
 //!

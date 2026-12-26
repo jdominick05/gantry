@@ -196,6 +196,9 @@ pub struct Features {
     pub external_memory_host_alignment: Option<u64>,
     /// `VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT::shaderImageInt64Atomics`.
     pub shader_image_int64_atomics: bool,
+    /// `VkPhysicalDeviceFeatures::geometryShader`: enables geometry shaders
+    /// (used for `PrimitiveTopology::RectList` expansion).
+    pub geometry_shader: bool,
     /// `VkPhysicalDeviceVulkan12Features::separateDepthStencilLayouts`: allows
     /// independent image layouts for the depth and stencil aspects of a
     /// combined depth/stencil image.

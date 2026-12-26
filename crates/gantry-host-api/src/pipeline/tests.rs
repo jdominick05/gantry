@@ -324,6 +324,10 @@ fn topology_and_blend_defaults_are_the_boot_path() {
         Some(3)
     );
     assert_eq!(
+        PrimitiveTopology::RectList.vertices_per_primitive(),
+        Some(3)
+    );
+    assert_eq!(
         PrimitiveTopology::TriangleStrip.vertices_per_primitive(),
         None
     );

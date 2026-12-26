@@ -1152,6 +1152,7 @@ pub(crate) fn create_graphics(
     stages: vk::ShaderStageFlags,
     variants: &[VariantSpec<'_>],
     first: FirstStage<'_>,
+    geometry: Option<vk::ShaderModule>,
     fragment_entry: &str,
     fragment_subgroup_size: Option<SubgroupSizePlan>,
     push_bytes: u32,
@@ -1188,6 +1189,7 @@ pub(crate) fn create_graphics(
             variant,
             &head,
             first,
+            geometry,
             fragment_entry,
             fragment_subgroup_size,
             layout,
@@ -1302,6 +1304,7 @@ fn create_variant(
     variant: &VariantSpec<'_>,
     head: &Stage<'_>,
     first: FirstStage<'_>,
+    geometry: Option<vk::ShaderModule>,
     fragment_entry: &str,
     fragment_subgroup_size: Option<SubgroupSizePlan>,
     layout: vk::PipelineLayout,
@@ -1356,7 +1359,17 @@ fn create_variant(
     if let Some(req) = frag_req_size.as_mut() {
         frag_info = frag_info.push_next(req);
     }
-    let stages = [head_info, frag_info];
+    let mut stages = Vec::with_capacity(if geometry.is_some() { 3 } else { 2 });
+    stages.push(head_info);
+    if let Some(gs_module) = geometry {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::GEOMETRY)
+                .module(gs_module)
+                .name(c"main"),
+        );
+    }
+    stages.push(frag_info);
     // The stride is dynamic state, so the description's 0 is never used.
     let bindings: Vec<_> = state
         .bindings

@@ -1204,6 +1204,7 @@ fn graphics_caps() -> GraphicsCaps {
         depth_bias_clamp: true,
         dual_src_blend: true,
         max_fragment_dual_src_attachments: 1,
+        geometry_shader: true,
         constant_alpha_color_blend_factors: true,
     }
 }
