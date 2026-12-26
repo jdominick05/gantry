@@ -408,6 +408,45 @@ pub(super) fn emit_stage_with_emit_options(
         }
     }
 
+    let mut dce_protected: std::collections::HashSet<Value> = std::collections::HashSet::new();
+    if program.wave64 {
+        for (succ, block) in program.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                if !setup.live.contains(&phi.value) {
+                    continue;
+                }
+                let Reg::S(code) = phi.reg else {
+                    continue;
+                };
+                if setup.types.get(&phi.value).copied() != Some(Ty::Bool)
+                    || (code >= crate::ir::VCC && !is_vcc_reg(phi.reg) && !is_exec_reg(phi.reg))
+                {
+                    continue;
+                }
+                let partner_code = if code % 2 == 0 { code + 1 } else { code - 1 };
+                for (pos, (&pred, &raw_arg)) in block.preds.iter().zip(&phi.args).enumerate() {
+                    if !decls.casts.contains_key(&(pred, succ, phi.value)) {
+                        continue;
+                    }
+                    let arg = setup.pc_rel.mixed_phi_arg(phi.value, raw_arg);
+                    let arg_ty = setup.types.get(&arg).copied().unwrap_or(Ty::U32);
+                    if arg_ty != Ty::U32 {
+                        continue;
+                    }
+                    let partner = block
+                        .phis
+                        .iter()
+                        .find(|p| p.reg == Reg::S(partner_code))
+                        .and_then(|p| p.args.get(pos).copied())
+                        .or_else(|| crate::cfg::value_at_end(program, pred, Reg::S(partner_code)));
+                    if let Some(p_val) = partner {
+                        dce_protected.insert(p_val);
+                    }
+                }
+            }
+        }
+    }
+
     let mut loops_by_header = vec![None; program.blocks.len()];
     for (i, lp) in setup.plan.loops.iter().enumerate() {
         loops_by_header[lp.header] = Some(i);
@@ -537,6 +576,7 @@ pub(super) fn emit_stage_with_emit_options(
         live: &setup.live,
         slot_pre_referenced: &slot_pre_referenced,
         decorated_slot_ids: &decls.decorated_slot_ids,
+        dce_protected: &dce_protected,
         skipped_dead_values: std::cell::RefCell::new(std::collections::HashSet::new()),
         read_blocks: &read_blocks,
         phi_uses: &phi_uses,
@@ -797,6 +837,9 @@ pub(super) struct StageEmit<'a> {
     /// `NonUniform` on T#/S# slots); aliasing must never leave these ids
     /// undefined.
     decorated_slot_ids: &'a BTreeSet<u32>,
+    /// Values read implicitly by `edge_casts_for_target` (Wave64 `U32 -> Bool`
+    /// phi partner-arm reaching values) that pure-ALU DCE must not skip.
+    dce_protected: &'a std::collections::HashSet<Value>,
     /// Dead values whose pure-ALU defining instruction was skipped by
     /// emission-level DCE (`can_skip_dead_pure_alu`).
     skipped_dead_values: std::cell::RefCell<std::collections::HashSet<Value>>,
@@ -1754,6 +1797,7 @@ impl StageEmit<'_> {
         for &(reg, value) in &inst.writes {
             if self.live.contains(&value)
                 || self.slot_pre_referenced.contains(&value)
+                || self.dce_protected.contains(&value)
                 || is_exec_reg(reg)
                 || reg == Reg::S(crate::ir::M0)
             {

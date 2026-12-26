@@ -1514,7 +1514,7 @@ impl StageEmit<'_> {
             ));
         }
         if !has_continue_phi
-            && !self.slot_pre_referenced.contains(&phi.value)
+            && self.can_alias_slot(phi.value, self_id)
             && let Some(canon) = Self::trivial_phi_value(Some(self_id), &edges)
                 .or_else(|| self.lookup_cached_phi(ty_id, &edges))
         {

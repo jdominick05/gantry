@@ -636,3 +636,112 @@ fn dead_pure_alu_skipped_while_side_effects_preserved() {
         "live global_store_dword must be preserved"
     );
 }
+
+#[test]
+fn decorated_phi_slot_not_collapsed_by_trivial_or_cached_phi() {
+    // Diamond CFG where a T# word 0 value (`s4`, decorated `NonUniform` in
+    // `header.rs`) flows through a trivial `OpPhi` into `image_load`.
+    // Collapsing that phi via slot aliasing would leave `OpDecorate %id
+    // NonUniform` targeting an undefined ID.
+    let mut words = vec![
+        vop1(0x01, 0, 0x80),  // 0: v0 = 0 (addr)
+        vop1(0x01, 1, 0x80),  // 1: v1 = 0 (x)
+        vop1(0x01, 2, 0x80),  // 2: v2 = 0 (y)
+        sop1(0x03, 4, 0x80),  // 3: s4 = 0 (T# word 0)
+        sopc(0x00, 2, 0x80),  // 4: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(2),    // 5: -> 8 (else)
+        sop1(0x03, 10, 0x81), // 6: then: s10 = 1 (unrelated)
+        s_branch(1),          // 7: -> 9 (merge)
+        sop1(0x03, 10, 0x82), // 8: else: s10 = 2 (unrelated)
+        0xF000_0F00,          // 9..=10: image_load v[8:11], v[1:2], s[4:7] dmask:0xf dim:2D
+        0x0001_0801,
+    ];
+    words.extend(global_store(0, 8, 0));
+    words.push(S_ENDPGM);
+
+    let mut prog = build(&words, false);
+    // Insert a fresh trivial phi for `s4` in the merge block (block 3) and
+    // point `image_load`'s `s4` read at it so `header.rs` decorates the phi's
+    // pre-allocated slot ID with `NonUniform`.
+    let s4_def = prog.blocks[0].insts[3].writes[0].1;
+    let next_val = prog
+        .inputs
+        .iter()
+        .map(|(_, v)| v.0)
+        .chain(prog.blocks.iter().flat_map(|b| {
+            b.phis.iter().map(|p| p.value.0).chain(
+                b.insts
+                    .iter()
+                    .flat_map(|i| i.writes.iter().map(|(_, v)| v.0)),
+            )
+        }))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let s4_phi_val = Value(next_val);
+    prog.blocks[3].phis.push(crate::ir::Phi {
+        reg: Reg::S(4),
+        value: s4_phi_val,
+        args: vec![s4_def, s4_def],
+    });
+    for (reg, val) in &mut prog.blocks[3].insts[0].reads {
+        if *reg == Reg::S(4) {
+            *val = s4_phi_val;
+        }
+    }
+    let module = emit_compute(&prog, &no_io(), 8, [64, 1, 1]).expect("emit decorated phi");
+    validate_vulkan_spirv("ssa_opt_decorated_phi_not_collapsed", &module.words);
+    // Confirm the `NonUniform`-decorated phi slot ID is actually defined by an OpPhi.
+    let insts = instructions(&module.words);
+    const DECORATION_NON_UNIFORM: u32 = 5300;
+    let decorated: Vec<u32> = insts
+        .iter()
+        .filter(|(op, ops)| {
+            *op == OP_DECORATE && ops.len() == 2 && ops[1] == DECORATION_NON_UNIFORM
+        })
+        .map(|(_, ops)| ops[0])
+        .collect();
+    assert!(!decorated.is_empty(), "expected NonUniform-decorated ids");
+    assert!(
+        insts
+            .iter()
+            .any(|(op, ops)| *op == OP_PHI && decorated.contains(&ops[1])),
+        "decorated phi slot ID must remain defined by OpPhi (not collapsed)"
+    );
+}
+
+#[test]
+fn wave64_partner_arm_reaching_value_not_skipped_by_dce() {
+    // Wave64 diamond merging a pure-integer `s[12:13]` arm with a `Bool`
+    // mask arm into `s12` (`Bool`), where `s13` is written by `s_mov_b32 s13, 0`
+    // and has NO direct live read except `edge_casts_for_target`'s Wave64
+    // partner-arm check (`defined.contains(&hi)`).
+    let mut words = vec![
+        vop1(0x01, 0, 0x80),   // 0: v0 = 0
+        vop1(0x01, 1, 0x80),   // 1: v1 = 0
+        sopc(0x00, 2, 0x80),   // 2: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(3),     // 3: -> 7 (else)
+        sop1(0x03, 12, 0x80),  // 4: then: s12 = 0 (U32)
+        sop1(0x03, 13, 0x80),  // 5: then: s13 = 0 (U32, partner arm — no direct live read!)
+        s_branch(1),           // 6: -> 8 (merge)
+        V_CMP_GT_U32_VCC_8_V0, // 7: else: vcc = 8 > v0 (Bool)
+        sop1(0x03, 126, 12),   // 8: merge: s_mov_b32 exec_lo, s12
+        vop1(0x01, 1, 0x85),   // 9: v1 = 5 (under merged exec)
+    ];
+    words.extend(global_store(0, 1, 0));
+    words.push(S_ENDPGM);
+
+    let mut prog = build(&words, true);
+    let s12_then = prog.blocks[1].insts[0].writes[0].1;
+    let vcc_lo_else = prog.blocks[2].insts[0].writes[0].1;
+    let s12_phi = prog.blocks[3].insts[0].read(Reg::S(12)).unwrap();
+    // Only s12 has a Bool phi (s13 is reached implicitly via `value_at_end` as
+    // the Wave64 partner arm in `edge_casts_for_target`).
+    prog.blocks[3].phis = vec![crate::ir::Phi {
+        reg: Reg::S(12),
+        value: s12_phi,
+        args: vec![s12_then, vcc_lo_else],
+    }];
+    let module = emit_compute(&prog, &no_io(), 4, [64, 1, 1]).expect("emit wave64 partner arm");
+    validate_vulkan_spirv("ssa_opt_wave64_partner_arm_dce", &module.words);
+}

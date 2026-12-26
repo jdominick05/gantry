@@ -683,7 +683,7 @@ impl StageEmit<'_> {
                     let undef = self.ladder_undef(ty);
                     let step_val_id = self.slots.borrow().get(&v).copied().unwrap_or(inner_id);
                     let edges = [(step_val_id, step_pred_label), (undef, prev_header_label)];
-                    let final_id = if !self.slot_pre_referenced.contains(&v)
+                    let final_id = if self.can_alias_slot(v, outer_id)
                         && let Some(canon) = Self::trivial_phi_value(Some(outer_id), &edges)
                             .or_else(|| self.lookup_cached_phi(ty_id, &edges))
                     {
@@ -750,8 +750,12 @@ impl StageEmit<'_> {
                             ];
                             let is_final =
                                 is_step_block[tb] && last_pred_in_ladder.get(&tb) == Some(&i);
-                            let can_skip =
-                                !is_final || !self.slot_pre_referenced.contains(&phi.value);
+                            let can_skip = if is_final {
+                                let dst_id = self.slot(phi.value, target_block.offset)?;
+                                self.can_alias_slot(phi.value, dst_id)
+                            } else {
+                                true
+                            };
                             let res_id = if can_skip
                                 && let Some(canon) = Self::trivial_phi_value(None, &edges)
                                     .or_else(|| self.lookup_cached_phi(ty_id, &edges))
@@ -822,8 +826,12 @@ impl StageEmit<'_> {
                             ];
                             let is_final =
                                 is_step_block[tb] && last_pred_in_ladder.get(&tb) == Some(&i);
-                            let can_skip =
-                                !is_final || !self.slot_pre_referenced.contains(&phi.value);
+                            let can_skip = if is_final {
+                                let dst_id = self.slot(phi.value, target_block.offset)?;
+                                self.can_alias_slot(phi.value, dst_id)
+                            } else {
+                                true
+                            };
                             let res_id = if can_skip
                                 && let Some(canon) = Self::trivial_phi_value(None, &edges)
                                     .or_else(|| self.lookup_cached_phi(ty_id, &edges))
