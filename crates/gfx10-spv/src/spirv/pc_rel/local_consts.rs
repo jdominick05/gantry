@@ -993,7 +993,10 @@ pub(super) fn compute_dead_pc_old_dst(
         let collect_dead_phi_closure = |start_phi: Value,
                                         only_use: (usize, usize, u8)|
          -> HashSet<Value> {
-            if op_reads[only_use.0][only_use.1].contains(&Reg::V(only_use.2)) {
+            let Some(PcDefSite::Phi(sbi, spi)) = def_site.get(&start_phi).copied() else {
+                return HashSet::new();
+            };
+            if !matches!(program.blocks[sbi].phis[spi].reg, Reg::V(_)) {
                 return HashSet::new();
             }
             let mut closure = HashSet::new();
@@ -1142,6 +1145,13 @@ pub(super) fn compute_dead_pc_old_dst(
                         || plan.mixed_phis.contains(&phi.value)
                         || !exec_strictly_dominates_block(write_exec, phi_bi)
                     {
+                        if matches!(phi.reg, Reg::V(_)) {
+                            let fwd_closure = collect_dead_phi_closure(phi.value, site);
+                            if !fwd_closure.is_empty() {
+                                dead_backedge_phis.extend(fwd_closure);
+                                continue;
+                            }
+                        }
                         return false;
                     }
                     if seen.insert(phi.value) {
