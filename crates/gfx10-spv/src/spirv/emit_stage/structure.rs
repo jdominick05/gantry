@@ -12,14 +12,17 @@ impl StageEmit<'_> {
         match node {
             crate::cfg::Node::Entry => {
                 writer.op(OP_LABEL, &[self.labels[node.id(n, loops)]]);
+                self.reset_block_caches();
                 self.entry(writer, defined)
             }
             crate::cfg::Node::Continue(which) => {
                 writer.op(OP_LABEL, &[self.labels[node.id(n, loops)]]);
+                self.reset_block_caches();
                 self.emit_continue_block(writer, defined, which)
             }
             crate::cfg::Node::Merge(id) => {
                 writer.op(OP_LABEL, &[self.labels[id]]);
+                self.reset_block_caches();
                 self.merge_block(writer, id)
             }
             crate::cfg::Node::Block(block) => {
@@ -27,6 +30,7 @@ impl StageEmit<'_> {
                     self.emit_ladder(writer, defined, l_idx)
                 } else {
                     writer.op(OP_LABEL, &[self.labels[node.id(n, loops)]]);
+                    self.reset_block_caches();
                     self.block(writer, defined, block)
                 }
             }
@@ -210,16 +214,20 @@ impl StageEmit<'_> {
             if edges.is_empty() {
                 return Err(ShaderError::Malformed("loop merge phi"));
             }
-            let value = if edges.len() == 1 {
-                edges[0].0
+            let ty_id = self.type_id(self.ty(phi.value));
+            let value = if let Some(canon) = Self::trivial_phi_value(None, &edges)
+                .or_else(|| self.lookup_cached_phi(ty_id, &edges))
+            {
+                canon
             } else {
                 let result = writer.id();
-                let mut operands = vec![self.type_id(self.ty(phi.value)), result];
+                let mut operands = vec![ty_id, result];
                 for &(value, label) in &edges {
                     operands.push(value);
                     operands.push(label);
                 }
                 writer.op(OP_PHI, &operands);
+                self.record_cached_phi(ty_id, &edges, result);
                 result
             };
             self.merge_phis.borrow_mut().insert((id, phi.value), value);
@@ -348,8 +356,10 @@ impl StageEmit<'_> {
                     }
                 }
             }
-            if operands.len() == 1 {
-                operands[0].0
+            if let Some(canon) = Self::trivial_phi_value(None, &operands)
+                .or_else(|| self.lookup_cached_phi(self.u32_type, &operands))
+            {
+                canon
             } else {
                 let result = writer.id();
                 let mut words = vec![self.u32_type, result];
@@ -358,6 +368,7 @@ impl StageEmit<'_> {
                     words.push(label);
                 }
                 writer.op(OP_PHI, &words);
+                self.record_cached_phi(self.u32_type, &operands, result);
                 result
             }
         };
@@ -422,16 +433,20 @@ impl StageEmit<'_> {
                         }
                     }
                 }
-                let value = if operands.len() == 1 {
-                    operands[0].0
+                let ty_id = self.type_id(want);
+                let value = if let Some(canon) = Self::trivial_phi_value(None, &operands)
+                    .or_else(|| self.lookup_cached_phi(ty_id, &operands))
+                {
+                    canon
                 } else {
                     let result = writer.id();
-                    let mut words = vec![self.type_id(want), result];
+                    let mut words = vec![ty_id, result];
                     for &(value, label) in &operands {
                         words.push(value);
                         words.push(label);
                     }
                     writer.op(OP_PHI, &words);
+                    self.record_cached_phi(ty_id, &operands, result);
                     result
                 };
                 self.merge_phis.borrow_mut().insert((id, phi.value), value);
@@ -560,16 +575,20 @@ impl StageEmit<'_> {
                     }
                 }
             }
-            let result = if operands.len() == 1 {
-                operands[0].0
+            let ty_id = self.type_id(want);
+            let result = if let Some(canon) = Self::trivial_phi_value(None, &operands)
+                .or_else(|| self.lookup_cached_phi(ty_id, &operands))
+            {
+                canon
             } else {
                 let result = writer.id();
-                let mut words = vec![self.type_id(want), result];
+                let mut words = vec![ty_id, result];
                 for &(operand, label) in &operands {
                     words.push(operand);
                     words.push(label);
                 }
                 writer.op(OP_PHI, &words);
+                self.record_cached_phi(ty_id, &operands, result);
                 result
             };
             self.merge_phis.borrow_mut().insert((id, value), result);
@@ -644,6 +663,7 @@ impl StageEmit<'_> {
             writer.op(OP_SWITCH, &words);
             for (trampoline_label, continue_label) in trampolines {
                 writer.op(OP_LABEL, &[trampoline_label]);
+                self.reset_block_caches();
                 writer.op(OP_BRANCH, &[continue_label]);
             }
         }
@@ -726,16 +746,20 @@ impl StageEmit<'_> {
                     what: "loop exit dispatch does not nest",
                 });
             }
-            let value = if operands.len() == 1 {
-                operands[0].0
+            let ty_id = self.type_id(self.ty(phi.value));
+            let value = if let Some(canon) = Self::trivial_phi_value(None, &operands)
+                .or_else(|| self.lookup_cached_phi(ty_id, &operands))
+            {
+                canon
             } else {
                 let result = writer.id();
-                let mut words = vec![self.type_id(self.ty(phi.value)), result];
+                let mut words = vec![ty_id, result];
                 for &(value, label) in &operands {
                     words.push(value);
                     words.push(label);
                 }
                 writer.op(OP_PHI, &words);
+                self.record_cached_phi(ty_id, &operands, result);
                 result
             };
             self.merge_phis.borrow_mut().insert((id, phi.value), value);
@@ -820,16 +844,20 @@ impl StageEmit<'_> {
                     what: "selection merge does not nest",
                 });
             }
-            let value = if operands.len() == 1 {
-                operands[0].0
+            let ty_id = self.type_id(self.ty(phi.value));
+            let value = if let Some(canon) = Self::trivial_phi_value(None, &operands)
+                .or_else(|| self.lookup_cached_phi(ty_id, &operands))
+            {
+                canon
             } else {
                 let result = writer.id();
-                let mut words = vec![self.type_id(self.ty(phi.value)), result];
+                let mut words = vec![ty_id, result];
                 for &(value, label) in &operands {
                     words.push(value);
                     words.push(label);
                 }
                 writer.op(OP_PHI, &words);
+                self.record_cached_phi(ty_id, &operands, result);
                 result
             };
             self.merge_phis.borrow_mut().insert((id, phi.value), value);
@@ -864,6 +892,7 @@ impl StageEmit<'_> {
             self.loop_merge(writer, which.expect("a split header heads a loop"));
             writer.op(OP_BRANCH, &[self.labels[body]]);
             writer.op(OP_LABEL, &[self.labels[body]]);
+            self.reset_block_caches();
         }
         self.mesh_join(writer, index)?;
         for (inst_index, inst) in block.insts.iter().enumerate() {
@@ -1413,7 +1442,10 @@ impl StageEmit<'_> {
                 });
             }
         }
-        let mut operands = vec![self.type_id(ty), self.slot(phi.value, block.offset)?];
+        let ty_id = self.type_id(ty);
+        let self_id = self.slot(phi.value, block.offset)?;
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        let mut has_continue_phi = false;
         let ladder_preds = self.ladder_preds.borrow();
         let mut seen_ladder_labels = std::collections::HashSet::new();
         for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
@@ -1430,15 +1462,14 @@ impl StageEmit<'_> {
                         .borrow_mut()
                         .entry((which, phi.value))
                         .or_insert_with(|| writer.id());
-                    operands.push(id);
-                    operands.push(label);
+                    edges.push((id, label));
+                    has_continue_phi = true;
                 }
                 continue;
             }
             if let Some(&(acc_id, pred_label)) = ladder_preds.get(&(index, pred, phi.value)) {
                 if seen_ladder_labels.insert(pred_label) {
-                    operands.push(acc_id);
-                    operands.push(pred_label);
+                    edges.push((acc_id, pred_label));
                 }
             } else if let Some(merge) = self.plan.exit_merge(pred, index) {
                 // The loop's exits reach this block through its synthetic
@@ -1456,8 +1487,7 @@ impl StageEmit<'_> {
                         .get(&(merge, phi.value))
                         .copied()
                         .ok_or(ShaderError::Malformed("loop merge phi"))?;
-                    operands.push(id);
-                    operands.push(label);
+                    edges.push((id, label));
                 }
             } else {
                 let parent = self.plan.phi_parent(pred, index);
@@ -1465,8 +1495,7 @@ impl StageEmit<'_> {
                     Some(&id) => id,
                     None => self.phi_arg_id(phi, arg, block.offset)?,
                 };
-                operands.push(id);
-                operands.push(self.labels[parent]);
+                edges.push((id, self.labels[parent]));
             }
         }
         if index == 0 && self.plan.entry_preheader {
@@ -1474,13 +1503,32 @@ impl StageEmit<'_> {
             // loop header. Its value is the register before the loop: a
             // program input, or an OpUndef written in the entry block.
             let id = *self.entry_args.get(&phi.value).expect("entry phi operand");
-            operands.push(id);
-            operands.push(
+            edges.push((
+                id,
                 self.labels
                     [crate::cfg::Node::Entry.id(self.program.blocks.len(), self.plan.loops.len())],
-            );
+            ));
+        }
+        if !has_continue_phi
+            && !self.slot_pre_referenced.contains(&phi.value)
+            && let Some(canon) = Self::trivial_phi_value(Some(self_id), &edges)
+                .or_else(|| self.lookup_cached_phi(ty_id, &edges))
+        {
+            self.slots.borrow_mut().insert(phi.value, canon);
+            defined.insert(phi.value);
+            return Ok(());
+        }
+        let mut operands = Vec::with_capacity(2 + edges.len() * 2);
+        operands.push(ty_id);
+        operands.push(self_id);
+        for &(id, label) in &edges {
+            operands.push(id);
+            operands.push(label);
         }
         writer.op(OP_PHI, &operands);
+        if !has_continue_phi {
+            self.record_cached_phi(ty_id, &edges, self_id);
+        }
         defined.insert(phi.value);
         Ok(())
     }

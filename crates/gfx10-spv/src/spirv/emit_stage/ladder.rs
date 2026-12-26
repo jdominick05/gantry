@@ -123,6 +123,8 @@ impl StageEmit<'_> {
     fn step_defined_live_after(
         &self,
         step: crate::cfg::LadderStep,
+        step_stage: usize,
+        block_stage: &[Option<usize>],
         multi_exit_mid: Option<usize>,
     ) -> Vec<Value> {
         let n = self.program.blocks.len();
@@ -184,11 +186,11 @@ impl StageEmit<'_> {
             if carried_needed.as_ref().is_some_and(|s| s.contains(v)) {
                 return true;
             }
-            if self
-                .read_blocks
-                .get(v)
-                .is_some_and(|blocks| blocks.iter().any(|&b| !in_step[b]))
-            {
+            if self.read_blocks.get(v).is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|&b| !in_step[b] && block_stage[b].is_none_or(|st| st > step_stage))
+            }) {
                 return true;
             }
             self.phi_uses.get(v).is_some_and(|uses| {
@@ -379,9 +381,37 @@ impl StageEmit<'_> {
             })
             .transpose()?;
 
+        let mut block_stage: Vec<Option<usize>> = vec![None; n];
+        block_stage[ladder.entry] = Some(0);
+        for (i, &step) in ladder.steps.iter().enumerate() {
+            let st = i + 1;
+            match step {
+                crate::cfg::LadderStep::Block(b) | crate::cfg::LadderStep::Return(b) => {
+                    block_stage[b] = Some(st);
+                }
+                crate::cfg::LadderStep::Loop(c) => {
+                    let lp = &self.plan.loops[c];
+                    for (b, &in_body) in lp.body.iter().enumerate() {
+                        if in_body {
+                            block_stage[b] = Some(st);
+                        }
+                    }
+                    for (b, &in_arm) in self.plan.loop_dispatch_arms(c).iter().enumerate() {
+                        if in_arm {
+                            block_stage[b] = Some(st);
+                        }
+                    }
+                    if !lp.synthetic {
+                        block_stage[lp.merge] = Some(st);
+                    }
+                }
+            }
+        }
+
         // Emit `ladder.entry` (`b0`).
         let b0 = ladder.entry;
         writer.op(OP_LABEL, &[self.labels[b0]]);
+        self.reset_block_caches();
         if b0 == 0 && !self.plan.entry_preheader {
             self.inputs(writer, defined)?;
         }
@@ -393,6 +423,7 @@ impl StageEmit<'_> {
             self.loop_merge(writer, which.expect("a split header heads a loop"));
             writer.op(OP_BRANCH, &[self.labels[body]]);
             writer.op(OP_LABEL, &[self.labels[body]]);
+            self.reset_block_caches();
         }
         self.mesh_join(writer, b0)?;
         for (inst_index, inst) in self.program.blocks[b0].insts.iter().enumerate() {
@@ -461,7 +492,7 @@ impl StageEmit<'_> {
 
             let mut swapped: Vec<(Value, u32, u32)> = Vec::new();
             if !is_end {
-                for v in self.step_defined_live_after(step, multi_exit_mid) {
+                for v in self.step_defined_live_after(step, i + 1, &block_stage, multi_exit_mid) {
                     let outer_id = self.slot(v, step_offset)?;
                     let inner_id = writer.id();
                     swapped.push((v, outer_id, inner_id));
@@ -472,6 +503,7 @@ impl StageEmit<'_> {
             match step {
                 crate::cfg::LadderStep::Block(b) => {
                     writer.op(OP_LABEL, &[self.labels[b]]);
+                    self.reset_block_caches();
                     let block = &self.program.blocks[b];
                     for phi in &block.phis {
                         self.validate_ladder_phi(defined, block, phi)?;
@@ -515,6 +547,7 @@ impl StageEmit<'_> {
                         };
                         debug_assert_eq!(c_merge, out_node);
                         writer.op(OP_LABEL, &[self.labels[c_merge]]);
+                        self.reset_block_caches();
                         if self.plan.loops[c].successors.len() > 1 {
                             self.emit_dispatch_x_phis(writer, c_merge)?;
                         } else {
@@ -526,6 +559,7 @@ impl StageEmit<'_> {
                         };
                         debug_assert_eq!(c_merge, out_node);
                         writer.op(OP_LABEL, &[self.labels[c_merge]]);
+                        self.reset_block_caches();
                         let merge_block = &self.program.blocks[c_merge];
                         for phi in &merge_block.phis {
                             self.phi(writer, defined, c_merge, phi)?;
@@ -547,6 +581,7 @@ impl StageEmit<'_> {
                         });
                     }
                     writer.op(OP_LABEL, &[step_labels[i]]);
+                    self.reset_block_caches();
                 }
             }
 
@@ -583,22 +618,34 @@ impl StageEmit<'_> {
             }
 
             writer.op(OP_LABEL, &[h_labels[i]]);
+            self.reset_block_caches();
             if let Some(next_state_step) = next_state_step {
                 let step_pred_label = self.labels[out_node];
                 if !(i == m - 1 && ladder.exits.len() == 1) {
-                    let s = writer.id();
-                    writer.op(
-                        OP_PHI,
-                        &[
-                            self.u32_type,
-                            s,
-                            prev_state,
-                            prev_header_label,
-                            next_state_step,
-                            step_pred_label,
-                        ],
-                    );
-                    prev_state = s;
+                    let edges = [
+                        (prev_state, prev_header_label),
+                        (next_state_step, step_pred_label),
+                    ];
+                    prev_state = if let Some(canon) = Self::trivial_phi_value(None, &edges)
+                        .or_else(|| self.lookup_cached_phi(self.u32_type, &edges))
+                    {
+                        canon
+                    } else {
+                        let s = writer.id();
+                        writer.op(
+                            OP_PHI,
+                            &[
+                                self.u32_type,
+                                s,
+                                prev_state,
+                                prev_header_label,
+                                next_state_step,
+                                step_pred_label,
+                            ],
+                        );
+                        self.record_cached_phi(self.u32_type, &edges, s);
+                        s
+                    };
                 }
                 if multi_sel
                     && !is_synth
@@ -606,35 +653,57 @@ impl StageEmit<'_> {
                 {
                     let prev_sel = sel_acc.unwrap_or_else(|| self.ladder_undef(Ty::U32));
                     let k_id = self.constant(Ty::U32, k, step_offset)?;
-                    let sel_id = writer.id();
-                    writer.op(
-                        OP_PHI,
-                        &[
-                            self.u32_type,
-                            sel_id,
-                            prev_sel,
-                            prev_header_label,
-                            k_id,
-                            step_pred_label,
-                        ],
-                    );
+                    let edges = [(prev_sel, prev_header_label), (k_id, step_pred_label)];
+                    let sel_id = if let Some(canon) = Self::trivial_phi_value(None, &edges)
+                        .or_else(|| self.lookup_cached_phi(self.u32_type, &edges))
+                    {
+                        canon
+                    } else {
+                        let sel_id = writer.id();
+                        writer.op(
+                            OP_PHI,
+                            &[
+                                self.u32_type,
+                                sel_id,
+                                prev_sel,
+                                prev_header_label,
+                                k_id,
+                                step_pred_label,
+                            ],
+                        );
+                        self.record_cached_phi(self.u32_type, &edges, sel_id);
+                        sel_id
+                    };
                     sel_acc = Some(sel_id);
                 }
+                let mut restored_swapped: Vec<(Value, u32)> = Vec::with_capacity(swapped.len());
                 for &(v, outer_id, inner_id) in &swapped {
                     let ty = self.ty(v);
+                    let ty_id = self.type_id(ty);
                     let undef = self.ladder_undef(ty);
                     let step_val_id = self.slots.borrow().get(&v).copied().unwrap_or(inner_id);
-                    writer.op(
-                        OP_PHI,
-                        &[
-                            self.type_id(ty),
-                            outer_id,
-                            step_val_id,
-                            step_pred_label,
-                            undef,
-                            prev_header_label,
-                        ],
-                    );
+                    let edges = [(step_val_id, step_pred_label), (undef, prev_header_label)];
+                    let final_id = if !self.slot_pre_referenced.contains(&v)
+                        && let Some(canon) = Self::trivial_phi_value(Some(outer_id), &edges)
+                            .or_else(|| self.lookup_cached_phi(ty_id, &edges))
+                    {
+                        canon
+                    } else {
+                        writer.op(
+                            OP_PHI,
+                            &[
+                                ty_id,
+                                outer_id,
+                                step_val_id,
+                                step_pred_label,
+                                undef,
+                                prev_header_label,
+                            ],
+                        );
+                        self.record_cached_phi(ty_id, &edges, outer_id);
+                        outer_id
+                    };
+                    restored_swapped.push((v, final_id));
                 }
                 if !swapped.is_empty() {
                     let mut lifted = self.ladder_lifted.borrow_mut();
@@ -670,27 +739,47 @@ impl StageEmit<'_> {
                                 .copied()
                                 .ok_or(ShaderError::Malformed("loop merge phi"))?;
                             let ty = self.ty(phi.value);
+                            let ty_id = self.type_id(ty);
                             let prev_acc_id = acc
                                 .get(&(tb, phi.value))
                                 .copied()
                                 .unwrap_or_else(|| self.ladder_undef(ty));
-                            let res_id =
-                                if is_step_block[tb] && last_pred_in_ladder.get(&tb) == Some(&i) {
+                            let edges = [
+                                (prev_acc_id, prev_header_label),
+                                (step_arg_id, step_pred_label),
+                            ];
+                            let is_final =
+                                is_step_block[tb] && last_pred_in_ladder.get(&tb) == Some(&i);
+                            let can_skip =
+                                !is_final || !self.slot_pre_referenced.contains(&phi.value);
+                            let res_id = if can_skip
+                                && let Some(canon) = Self::trivial_phi_value(None, &edges)
+                                    .or_else(|| self.lookup_cached_phi(ty_id, &edges))
+                            {
+                                if is_final {
+                                    self.slots.borrow_mut().insert(phi.value, canon);
+                                }
+                                canon
+                            } else {
+                                let res_id = if is_final {
                                     self.slot(phi.value, target_block.offset)?
                                 } else {
                                     writer.id()
                                 };
-                            writer.op(
-                                OP_PHI,
-                                &[
-                                    self.type_id(ty),
-                                    res_id,
-                                    prev_acc_id,
-                                    prev_header_label,
-                                    step_arg_id,
-                                    step_pred_label,
-                                ],
-                            );
+                                writer.op(
+                                    OP_PHI,
+                                    &[
+                                        ty_id,
+                                        res_id,
+                                        prev_acc_id,
+                                        prev_header_label,
+                                        step_arg_id,
+                                        step_pred_label,
+                                    ],
+                                );
+                                self.record_cached_phi(ty_id, &edges, res_id);
+                                res_id
+                            };
                             acc.insert((tb, phi.value), res_id);
                         }
                     }
@@ -722,33 +811,53 @@ impl StageEmit<'_> {
                                 None => arg_id,
                             };
                             let ty = self.ty(phi.value);
+                            let ty_id = self.type_id(ty);
                             let prev_acc_id = acc
                                 .get(&(tb, phi.value))
                                 .copied()
                                 .unwrap_or_else(|| self.ladder_undef(ty));
-                            let res_id =
-                                if is_step_block[tb] && last_pred_in_ladder.get(&tb) == Some(&i) {
+                            let edges = [
+                                (prev_acc_id, prev_header_label),
+                                (step_arg_id, step_pred_label),
+                            ];
+                            let is_final =
+                                is_step_block[tb] && last_pred_in_ladder.get(&tb) == Some(&i);
+                            let can_skip =
+                                !is_final || !self.slot_pre_referenced.contains(&phi.value);
+                            let res_id = if can_skip
+                                && let Some(canon) = Self::trivial_phi_value(None, &edges)
+                                    .or_else(|| self.lookup_cached_phi(ty_id, &edges))
+                            {
+                                if is_final {
+                                    self.slots.borrow_mut().insert(phi.value, canon);
+                                }
+                                canon
+                            } else {
+                                let res_id = if is_final {
                                     self.slot(phi.value, target_block.offset)?
                                 } else {
                                     writer.id()
                                 };
-                            writer.op(
-                                OP_PHI,
-                                &[
-                                    self.type_id(ty),
-                                    res_id,
-                                    prev_acc_id,
-                                    prev_header_label,
-                                    step_arg_id,
-                                    step_pred_label,
-                                ],
-                            );
+                                writer.op(
+                                    OP_PHI,
+                                    &[
+                                        ty_id,
+                                        res_id,
+                                        prev_acc_id,
+                                        prev_header_label,
+                                        step_arg_id,
+                                        step_pred_label,
+                                    ],
+                                );
+                                self.record_cached_phi(ty_id, &edges, res_id);
+                                res_id
+                            };
                             acc.insert((tb, phi.value), res_id);
                         }
                     }
                 }
-                for &(v, outer_id, _) in &swapped {
-                    self.slots.borrow_mut().insert(v, outer_id);
+                for (v, final_id) in restored_swapped {
+                    self.slots.borrow_mut().insert(v, final_id);
                 }
             }
 

@@ -345,7 +345,7 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
     GoldenFixture {
         name: "fragment",
         epoch_const: "SPIRV_COMPILER_EPOCH",
-        expected_digest: 0x3526_1b72_b007_0ce7,
+        expected_digest: 0x0571_c1d1_0bec_c1ab,
         emit: emit_fragment_fixture,
     },
     GoldenFixture {
