@@ -521,3 +521,261 @@ fn loop_header_and_unstructured_safety_refusals_keep_exact_names() {
     ]);
     assert_eq!(refusal(&irreducible), "irreducible control flow");
 }
+
+#[test]
+fn allocate_selection_merge_accepts_loop_header_entry_and_continue_and_refuses_invalid_shapes() {
+    let build_ctx = |p: &Program| {
+        let blocks = &p.blocks;
+        let n = blocks.len();
+        let pdom = super::super::dom::post_dominators(blocks).expect("pdom");
+        let order = crate::ir::reverse_postorder(blocks);
+        let mut index = vec![usize::MAX; n];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        let idom = crate::ir::idoms(blocks, &order, &index);
+        let dominates = move |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            let parent = idom[b];
+            if parent == b || parent == usize::MAX {
+                return false;
+            }
+            b = parent;
+        };
+        let disc = super::super::loops::discover_loops(blocks, false, &index, &dominates)
+            .expect("discover_loops");
+        let st = Plan {
+            nodes: Vec::new(),
+            loops: disc.loops,
+            entry_preheader: false,
+            selection: vec![None; n],
+            header_body: vec![None; n],
+            ladders: Vec::new(),
+            ladder_at: vec![None; n],
+            in_ladder: vec![None; n],
+            loop_nodes: Vec::new(),
+            back: disc.back,
+            cross_back: disc.cross_back,
+            enclosing: disc.enclosing,
+            exit: disc.exit,
+            exit_parent: disc.exit_parent,
+            merges: disc.merges,
+            retarget: HashMap::new(),
+            idom: crate::ir::idoms(blocks, &order, &index),
+        };
+        (pdom, dominates, st)
+    };
+
+    // 1. Accepted Case A: `header` outside loop 3 merges at loop header 3 via
+    //    `Target::Block(3)`.
+    let case_a = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        }, // 0 -> {1 (sel), 3 (H)}
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        }, // 1 -> {2, 3 (H)}
+        Exit::Jump(3), // 2 -> H
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        }, // 3 (H) -> {3, 4}
+        Exit::End,     // 4
+    ]);
+    let (pdom, dominates, mut st) = build_ctx(&case_a);
+    super::super::selection::allocate_selection_merge(&mut st, &case_a.blocks, &pdom, &dominates, 1)
+        .expect("Case A entry-edge synthetic merge must succeed");
+    let sel_a = st.merges.iter().find(|m| m.selection_x).expect("sel_a");
+    assert_eq!(sel_a.after, 3);
+    assert_eq!(sel_a.next, Target::Block(3));
+    assert_eq!(sel_a.from_blocks, vec![1, 2]);
+
+    // 2. Accepted Case B (direct Continue arm): `header` directly inside loop 0
+    //    branches to `Target::Continue(0)` and `body -> Target::Continue(0)`.
+    let case_b_direct = graph(&[
+        Exit::Jump(1), // 0 -> 1 (H)
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        }, // 1 (H) -> {2 (sel), 4}
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        }, // 2 (sel) -> {1 (Continue(0)), 3}
+        Exit::Jump(1), // 3 -> 1 (Continue(0))
+        Exit::End,     // 4
+    ]);
+    let (pdom, dominates, mut st) = build_ctx(&case_b_direct);
+    super::super::selection::allocate_selection_merge(
+        &mut st,
+        &case_b_direct.blocks,
+        &pdom,
+        &dominates,
+        2,
+    )
+    .expect("Case B direct-continue synthetic merge must succeed");
+    let sel_b = st.merges.iter().find(|m| m.selection_x).expect("sel_b");
+    assert_eq!(sel_b.after, 1);
+    assert_eq!(sel_b.next, Target::Continue(0));
+    assert_eq!(sel_b.from_blocks, vec![2, 3]);
+
+    // 3. Refused negative control: shared arm entered from outside `header`
+    //    while merging at a loop header.
+    let shared_arm = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 2,
+        }, // 0 -> {1 (sel), 2 (arm entered directly!)}
+        Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        }, // 1 -> {2, 3 (H)}
+        Exit::Jump(3), // 2 -> H
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        }, // 3 (H) -> {3, 4}
+        Exit::End,     // 4
+    ]);
+    let (pdom, dominates, mut st) = build_ctx(&shared_arm);
+    match super::super::selection::allocate_selection_merge(
+        &mut st,
+        &shared_arm.blocks,
+        &pdom,
+        &dominates,
+        1,
+    ) {
+        Err(ShaderError::Unsupported {
+            what: "selection merge is shared",
+            ..
+        }) => {}
+        other => panic!("expected shared refusal, got {other:?}"),
+    }
+
+    // 4. Refused negative control: synthetic plan where an arm enters a loop
+    //    body whose header sits outside `header` (would enter the outer loop
+    //    past its header).
+    let enter_outer_past_header = graph(&[
+        Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        }, // 0 -> {1 (sel), 3}
+        Exit::Branch {
+            taken: 2,
+            not_taken: 4,
+        }, // 1 -> {2, 4}
+        Exit::Jump(4), // 2 -> 4
+        Exit::Jump(4), // 3 -> 4
+        Exit::Branch {
+            taken: 4,
+            not_taken: 5,
+        }, // 4 -> {4, 5}
+        Exit::End,     // 5
+    ]);
+    let blocks = &enter_outer_past_header.blocks;
+    let n = blocks.len();
+    let pdom = super::super::dom::post_dominators(blocks).expect("pdom");
+    let order = crate::ir::reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let idom = crate::ir::idoms(blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        let parent = idom[b];
+        if parent == b || parent == usize::MAX {
+            return false;
+        }
+        b = parent;
+    };
+    let mut fake_plan = Plan {
+        nodes: Vec::new(),
+        loops: vec![Loop {
+            header: 3,
+            latches: vec![4],
+            merge: 5,
+            after: 5,
+            successors: vec![5],
+            synthetic: false,
+            continue_node: n,
+            // Pretend block 4 (the selection merge) lies strictly inside loop
+            // 3 while selection header 1 lies outside loop 3.
+            body: vec![false, false, false, true, true, false],
+        }],
+        entry_preheader: false,
+        selection: vec![None; n],
+        header_body: vec![None; n],
+        ladders: Vec::new(),
+        ladder_at: vec![None; n],
+        in_ladder: vec![None; n],
+        loop_nodes: Vec::new(),
+        back: HashMap::new(),
+        cross_back: HashMap::new(),
+        enclosing: vec![vec![], vec![], vec![], vec![0], vec![0], vec![]],
+        exit: HashMap::new(),
+        exit_parent: HashMap::new(),
+        merges: Vec::new(),
+        retarget: HashMap::new(),
+        idom: idom.clone(),
+    };
+    match super::super::selection::allocate_selection_merge(
+        &mut fake_plan,
+        blocks,
+        &pdom,
+        &dominates,
+        1,
+    ) {
+        Err(ShaderError::Unsupported {
+            what: "selection merge does not nest",
+            ..
+        }) => {}
+        other => panic!("expected does-not-nest refusal, got {other:?}"),
+    }
+
+    // 5. Refused negative control: selection nested strictly inside an inner
+    //    loop (`enclosing[header].last() != Some(&outer)`) cannot target
+    //    `outer`'s header directly with a synthetic continue merge.
+    let nested_inner_to_outer = graph(&[
+        Exit::Jump(1), // 0 -> 1 (outer H)
+        Exit::Branch {
+            taken: 2,
+            not_taken: 6,
+        }, // 1 -> {2 (inner H), 6}
+        Exit::Branch {
+            taken: 3,
+            not_taken: 4,
+        }, // 2 -> {3 (sel inside inner), 4}
+        Exit::Branch {
+            taken: 1,
+            not_taken: 5,
+        }, // 3 -> {1 (outer H, leaves inner!), 5}
+        Exit::Jump(2), // 4 -> 2 (inner latch)
+        Exit::Branch {
+            taken: 2,
+            not_taken: 1,
+        }, // 5 -> {2 (inner latch!), 1 (outer H)}
+        Exit::End,     // 6
+    ]);
+    let (pdom, dominates, mut st) = build_ctx(&nested_inner_to_outer);
+    assert_eq!(st.enclosing[3].len(), 2, "block 3 must sit inside inner loop");
+    match super::super::selection::allocate_selection_merge(
+        &mut st,
+        &nested_inner_to_outer.blocks,
+        &pdom,
+        &dominates,
+        3,
+    ) {
+        Err(ShaderError::Unsupported {
+            what: "selection merge does not nest",
+            ..
+        }) => {}
+        other => panic!("expected does-not-nest refusal, got {other:?}"),
+    }
+}

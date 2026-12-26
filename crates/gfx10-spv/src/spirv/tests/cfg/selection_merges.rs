@@ -1797,3 +1797,357 @@ fn to_unreachable_inner_dispatch_via_outer_b1_executes_all_paths() {
         );
     }
 }
+
+/// Tiny two-pass assembler for clean-room CFG tests with branch labels.
+struct Asm {
+    words: Vec<u32>,
+    labels: std::collections::HashMap<&'static str, usize>,
+    fixups: Vec<(usize, &'static str, fn(i16) -> u32)>,
+}
+
+impl Asm {
+    fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            labels: std::collections::HashMap::new(),
+            fixups: Vec::new(),
+        }
+    }
+    fn label(&mut self, name: &'static str) {
+        self.labels.insert(name, self.words.len());
+    }
+    fn push(&mut self, word: u32) {
+        self.words.push(word);
+    }
+    fn extend(&mut self, words: &[u32]) {
+        self.words.extend_from_slice(words);
+    }
+    fn branch(&mut self, target: &'static str, enc: fn(i16) -> u32) {
+        self.fixups.push((self.words.len(), target, enc));
+        self.words.push(0);
+    }
+    fn finish(mut self) -> Vec<u32> {
+        for (idx, target, enc) in self.fixups {
+            let dst = self.labels[target] as isize;
+            let rel = dst - (idx as isize + 1);
+            let simm16 = i16::try_from(rel).expect("branch offset fits i16");
+            self.words[idx] = enc(simm16);
+        }
+        self.words
+    }
+}
+
+#[test]
+fn selection_merge_targeting_loop_header_case_a_validates_and_executes() {
+    // Issue #202 Case A: selection at B1 outside loop H merges at H via
+    // Target::Block(H). B0 also branches directly to H so B1 does not dominate
+    // H, and multi-exit inner loop B2..B3 forces the synthetic selection merge
+    // path in front of H with live distinct `s5` values on every incoming path.
+    let mut a = Asm::new();
+    a.push(s_mov_imm(5, 0)); // s5 = 0
+    a.push(s_mov_imm(4, 0)); // s4 = 0 (inner loop counter)
+    a.push(s_mov_imm(6, 0)); // s6 = 0 (target loop counter)
+    a.push(s_cmp_eq_imm(0, 0)); // B0: if s0 == 0 -> H (direct outside entry)
+    a.branch("h", s_cbranch_scc1);
+    a.label("b1");
+    a.push(s_add_u32_imm(5, 5, 10)); // B1: selection header
+    a.push(s_cmp_eq_imm(1, 0)); // if s1 == 0 -> H (direct arm)
+    a.branch("h", s_cbranch_scc1);
+    a.label("b2");
+    a.push(s_cmp_eq_imm(1, 1)); // B2: inner multi-exit loop header
+    a.branch("e1", s_cbranch_scc1);
+    a.push(s_add_u32_imm(5, 5, 3)); // B3: latch
+    a.push(s_add_u32_imm(4, 4, 1));
+    a.push(s_cmp_lg_imm(4, 2));
+    a.branch("b2", s_cbranch_scc1);
+    a.branch("e2", s_branch);
+    a.label("e1");
+    a.push(s_add_u32_imm(5, 5, 20));
+    a.branch("h", s_branch);
+    a.label("e2");
+    a.push(s_add_u32_imm(5, 5, 30));
+    a.branch("h", s_branch);
+    a.label("h");
+    a.push(s_add_u32_imm(5, 5, 1)); // target loop header H
+    a.push(s_add_u32_imm(6, 6, 1));
+    a.push(s_cmp_lg_imm(6, 2));
+    a.branch("h", s_cbranch_scc1);
+    a.extend(&STORE_S5);
+    a.push(S_ENDPGM);
+
+    let model = |s0: u32, s1: u32| -> u32 {
+        let mut s5 = 0u32;
+        if s0 != 0 {
+            s5 += 10;
+            if s1 == 1 {
+                s5 += 20;
+            } else if s1 != 0 {
+                s5 += 6 + 30;
+            }
+        }
+        s5 + 2
+    };
+
+    let program = build(&a.finish(), false);
+    let plan = crate::cfg::plan(&program).expect("Case A plans");
+    let sel = plan
+        .merges
+        .iter()
+        .find(|m| m.selection_x)
+        .expect("Case A gets synthetic selection merge");
+    assert_eq!(sel.next, crate::cfg::Target::Block(sel.after));
+    assert!(
+        plan.loops.iter().any(|lp| lp.header == sel.after),
+        "synthetic selection merge targets a loop header"
+    );
+    let module = emit_split("g202_case_a_loop_header", &program);
+    validate_vulkan_spirv("g202_case_a_loop_header", &module.words);
+    for (s0, s1) in [(0, 0), (1, 0), (1, 1), (1, 2)] {
+        assert_eq!(
+            run_cfg_shader(&module, s0, s1),
+            Some(model(s0, s1)),
+            "s0={s0} s1={s1}"
+        );
+    }
+}
+
+#[test]
+fn selection_merge_targeting_loop_header_case_b_validates_and_executes() {
+    // Issue #202 Case B: selection directly inside loop H merges at H via
+    // `next = Target::Continue(0)`. One arm is a direct latch, the other runs
+    // an inner single-exit loop exiting to H; both carry distinct live `s5`
+    // and `s4` values through the synthetic selection merge into `continue`.
+    let mut b = Asm::new();
+    b.push(s_mov_imm(5, 0));
+    b.push(s_mov_imm(4, 0));
+    b.label("h");
+    b.push(s_cmp_eq_imm(4, 3));
+    b.branch("end", s_cbranch_scc1);
+    b.push(s_cmp_eq_imm(0, 0)); // if s0 == 0 -> inner loop arm
+    b.branch("arm_b", s_cbranch_scc1);
+    b.push(s_add_u32_imm(5, 5, 10)); // ARM_A
+    b.push(s_add_u32_imm(4, 4, 1));
+    b.branch("h", s_branch);
+    b.label("arm_b");
+    b.push(s_mov_imm(6, 0));
+    b.push(s_add_u32_imm(4, 4, 1));
+    b.label("inner");
+    b.push(s_add_u32_imm(5, 5, 7));
+    b.push(s_add_u32_imm(6, 6, 1));
+    b.push(s_cmp_lg_imm(6, 2));
+    b.branch("h", s_cbranch_scc0);
+    b.branch("inner", s_branch);
+    b.label("end");
+    b.extend(&STORE_S5);
+    b.push(S_ENDPGM);
+
+    let program = build(&b.finish(), false);
+    let plan = crate::cfg::plan(&program).expect("Case B plans");
+    let sel = plan
+        .merges
+        .iter()
+        .find(|m| m.selection_x)
+        .expect("Case B gets synthetic selection merge");
+    assert_eq!(sel.next, crate::cfg::Target::Continue(0));
+    assert_eq!(sel.after, plan.loops[0].header);
+    let module = emit_split("g202_case_b_continue_header", &program);
+    validate_vulkan_spirv("g202_case_b_continue_header", &module.words);
+    assert_eq!(
+        run_cfg_shader(&module, 0, 0),
+        Some(3 * 14),
+        "inner loop arm"
+    );
+    assert_eq!(run_cfg_shader(&module, 1, 0), Some(3 * 10), "direct arm");
+}
+
+#[test]
+fn selection_merge_targeting_loop_header_b47_74_validates_and_executes() {
+    // Issue #202: exact b47..b74 CFG in machine code with distinct prime
+    // increments in every block so any misrouted edge or phi fails immediately.
+    let mut a = Asm::new();
+    // b47: s4 = 0 (outer iter count), s5 = 0 (accumulator)
+    a.push(s_mov_imm(4, 0));
+    a.push(s_mov_imm(5, 0));
+    a.push(s_cmp_eq_imm(0, 0));
+    a.branch("b48", s_cbranch_scc1);
+    a.branch("b50", s_branch);
+    // b48 -> end
+    a.label("b48");
+    a.push(s_add_u32_imm(5, 5, 1));
+    a.extend(&STORE_S5);
+    a.push(S_ENDPGM);
+    // b49 -> 73, 50 (falls through directly to b50 so no extra jump block sits
+    // between loop(b73) and loop(b50)).
+    a.label("b49");
+    a.push(s_add_u32_imm(5, 5, 2));
+    a.push(s_cmp_eq_imm(4, 2));
+    a.branch("b73", s_cbranch_scc1);
+    // b50 -> 73, 51
+    a.label("b50");
+    a.push(s_add_u32_imm(5, 5, 3));
+    a.push(s_add_u32_imm(4, 4, 1));
+    a.push(s_cmp_eq_imm(0, 1));
+    a.branch("b73", s_cbranch_scc1);
+    // b51 -> 60, 52
+    a.label("b51");
+    a.push(s_add_u32_imm(5, 5, 5));
+    a.push(s_cmp_eq_imm(0, 2));
+    a.branch("b60", s_cbranch_scc1);
+    // b52 -> 59, 53
+    a.label("b52");
+    a.push(s_add_u32_imm(5, 5, 7));
+    a.push(s_cmp_eq_imm(0, 3));
+    a.branch("b59", s_cbranch_scc1);
+    // b53 -> 55, 54
+    a.label("b53");
+    a.push(s_add_u32_imm(5, 5, 11));
+    a.push(s_cmp_eq_imm(0, 4));
+    a.branch("b55", s_cbranch_scc1);
+    // b54 -> 55
+    a.label("b54");
+    a.push(s_add_u32_imm(5, 5, 13));
+    // b55 -> 60, 56
+    a.label("b55");
+    a.push(s_add_u32_imm(5, 5, 17));
+    a.push(s_cmp_eq_imm(0, 5));
+    a.branch("b60", s_cbranch_scc1);
+    // b56 -> 57
+    a.label("b56");
+    a.push(s_add_u32_imm(5, 5, 19));
+    a.push(s_mov_imm(6, 0));
+    // b57 -> 57, 58
+    a.label("b57");
+    a.push(s_add_u32_imm(5, 5, 23));
+    a.push(s_add_u32_imm(6, 6, 1));
+    a.push(s_cmp_lg_imm(6, 2));
+    a.branch("b57", s_cbranch_scc1);
+    // b58 -> 60
+    a.label("b58");
+    a.push(s_add_u32_imm(5, 5, 29));
+    a.branch("b60", s_branch);
+    // b59 -> 60
+    a.label("b59");
+    a.push(s_add_u32_imm(5, 5, 31));
+    // b60 -> 73, 61
+    a.label("b60");
+    a.push(s_add_u32_imm(5, 5, 37));
+    a.push(s_cmp_eq_imm(1, 0));
+    a.branch("b73", s_cbranch_scc1);
+    // b61 -> 62
+    a.label("b61");
+    a.push(s_add_u32_imm(5, 5, 41));
+    a.push(s_mov_imm(7, 0));
+    // b62 -> 71, 63
+    a.label("b62");
+    a.push(s_add_u32_imm(5, 5, 43));
+    a.push(s_cmp_eq_imm(1, 1));
+    a.branch("b71", s_cbranch_scc1);
+    // b63 -> 71
+    a.label("b63");
+    a.push(s_add_u32_imm(5, 5, 47));
+    // b71 -> 62, 72
+    a.label("b71");
+    a.push(s_add_u32_imm(5, 5, 53));
+    a.push(s_add_u32_imm(7, 7, 1));
+    a.push(s_cmp_lg_imm(7, 2));
+    a.branch("b62", s_cbranch_scc1);
+    // b72 -> 73
+    a.label("b72");
+    a.push(s_add_u32_imm(5, 5, 59));
+    // b73 -> 49, 74
+    a.label("b73");
+    a.push(s_add_u32_imm(5, 5, 61));
+    a.push(s_cmp_lg_imm(4, 2));
+    a.branch("b49", s_cbranch_scc1);
+    // b74 -> end
+    a.label("b74");
+    a.extend(&STORE_S5);
+    a.push(S_ENDPGM);
+
+    let model = |s0: u32, s1: u32| -> u32 {
+        let mut s4 = 0u32;
+        let mut s5 = 0u32;
+        if s0 == 0 {
+            return 1;
+        }
+        enum State {
+            B50,
+            B73,
+        }
+        let mut st = State::B50;
+        loop {
+            match st {
+                State::B50 => {
+                    s5 += 3;
+                    s4 += 1;
+                    if s0 == 1 {
+                        st = State::B73;
+                        continue;
+                    }
+                    s5 += 5;
+                    if s0 != 2 {
+                        s5 += 7;
+                        if s0 == 3 {
+                            s5 += 31;
+                        } else {
+                            s5 += 11;
+                            if s0 != 4 {
+                                s5 += 13;
+                            }
+                            s5 += 17;
+                            if s0 != 5 {
+                                s5 += 19;
+                                for _ in 0..2 {
+                                    s5 += 23;
+                                }
+                                s5 += 29;
+                            }
+                        }
+                    }
+                    s5 += 37;
+                    if s1 != 0 {
+                        s5 += 41;
+                        for _ in 0..2 {
+                            s5 += 43;
+                            if s1 != 1 {
+                                s5 += 47;
+                            }
+                            s5 += 53;
+                        }
+                        s5 += 59;
+                    }
+                    st = State::B73;
+                }
+                State::B73 => {
+                    s5 += 61;
+                    if s4 != 2 {
+                        s5 += 2;
+                        st = if s4 == 2 { State::B73 } else { State::B50 };
+                    } else {
+                        return s5;
+                    }
+                }
+            }
+        }
+    };
+
+    let program = build(&a.finish(), false);
+    let plan = crate::cfg::plan(&program).expect("b47..b74 plans");
+    assert!(
+        plan.merges
+            .iter()
+            .any(|m| m.selection_x && m.next == crate::cfg::Target::Block(m.after)),
+        "b60 gets synthetic selection merge targeting b73"
+    );
+    let module = emit_split("g202_b47_74_shape", &program);
+    validate_vulkan_spirv("g202_b47_74_shape", &module.words);
+    for s0 in 0..=6 {
+        for s1 in 0..=2 {
+            assert_eq!(
+                run_cfg_shader(&module, s0, s1),
+                Some(model(s0, s1)),
+                "s0={s0} s1={s1}"
+            );
+        }
+    }
+}

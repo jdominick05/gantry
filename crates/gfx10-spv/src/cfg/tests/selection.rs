@@ -3033,3 +3033,187 @@ fn to_unreachable_dispatch_guard_predicates_fail_closed() {
         "GFX10 code at 0x8: loop exit dispatch does not nest is not supported"
     );
 }
+
+#[test]
+fn selection_merge_targeting_loop_header_b47_74_shape() {
+    // Issue #202: observed b47..b74 shape (remapped 0..=20):
+    // b47->50,48; b48->end; b49->73,50; b50->73,51; b51->60,52; b52->59,53;
+    // b53->55,54; b54->55; b55->60,56; b56->57; b57->57,58; b58->60; b59->60;
+    // *b60->73,61; b61->62; b62->71,63; b63->71; b71->62,72; b72->73;
+    // b73->49,74; b74->end.
+    //
+    // Classification:
+    // - loop 0: header=3(b50), latches=[2(b49)], after=20(b74), synthetic=false
+    // - loop 1: header=10(b57), latches=[10(b57)], after=11(b58), synthetic=false
+    // - loop 2: header=15(b62), latches=[17(b71)], after=19(b73), synthetic=true
+    // - loop 3: header=19(b73), latches=[2(b49)], after=3(b50), succs=[3, 20], synthetic=true
+    // - enclosing[b60] = [0], enclosing[b73] = [0, 3], enclosing[b49] = [0, 3]
+    // - b60 -> b73 and b72 -> b73 are Target::Block(19) entries into loop 3's header
+    //   (Case A relative to loop 3, inside enclosing loop 0).
+    let b47_74 = graph(&[
+        Exit::Branch { taken: 3, not_taken: 1 },   // 0: b47 -> 50, 48
+        Exit::End,                                  // 1: b48 -> end
+        Exit::Branch { taken: 19, not_taken: 3 },  // 2: b49 -> 73, 50
+        Exit::Branch { taken: 19, not_taken: 4 },  // 3: b50 -> 73, 51
+        Exit::Branch { taken: 13, not_taken: 5 },  // 4: b51 -> 60, 52
+        Exit::Branch { taken: 12, not_taken: 6 },  // 5: b52 -> 59, 53
+        Exit::Branch { taken: 8, not_taken: 7 },   // 6: b53 -> 55, 54
+        Exit::Jump(8),                              // 7: b54 -> 55
+        Exit::Branch { taken: 13, not_taken: 9 },  // 8: b55 -> 60, 56
+        Exit::Jump(10),                             // 9: b56 -> 57
+        Exit::Branch { taken: 10, not_taken: 11 }, // 10: b57 -> 57, 58
+        Exit::Jump(13),                             // 11: b58 -> 60
+        Exit::Jump(13),                             // 12: b59 -> 60
+        Exit::Branch { taken: 19, not_taken: 14 }, // 13: b60 -> 73, 61
+        Exit::Jump(15),                             // 14: b61 -> 62
+        Exit::Branch { taken: 17, not_taken: 16 }, // 15: b62 -> 71, 63
+        Exit::Jump(17),                             // 16: b63 -> 71
+        Exit::Branch { taken: 15, not_taken: 18 }, // 17: b71 -> 62, 72
+        Exit::Jump(19),                             // 18: b72 -> 73
+        Exit::Branch { taken: 2, not_taken: 20 },  // 19: b73 -> 49, 74
+        Exit::End,                                  // 20: b74 -> end
+    ]);
+    let structured = plan(&b47_74).expect("b47..b74 shape must plan");
+    let loop_73 = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 19)
+        .expect("loop headed at b73");
+    let loop_50 = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 3)
+        .expect("outer loop headed at b50");
+    assert_eq!(structured.target(13, 19), Target::Block(19));
+    assert_eq!(structured.target(18, 19), Target::Block(19));
+    assert_eq!(structured.cross_back_loop(2, 3), Some(loop_50));
+    assert_eq!(structured.back_loop(2, 19), Some(loop_73));
+    let sel = structured
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(13))
+        .expect("b60 gets synthetic selection merge in front of b73");
+    assert_eq!(sel.after, 19);
+    assert_eq!(sel.next, Target::Block(19));
+    assert_eq!(structured.selection[13], Some(sel.node));
+    assert_eq!(structured.retarget.get(&(13, 19)), Some(&sel.node));
+    assert_eq!(structured.exit_merge(13, 19), Some(sel.node));
+    assert_eq!(structured.retarget.get(&(18, 19)), Some(&sel.node));
+    assert_eq!(structured.exit_merge(18, 19), Some(sel.node));
+    let pos = |node: Node| {
+        structured
+            .nodes
+            .iter()
+            .position(|&x| x == node)
+            .expect("emitted node")
+    };
+    assert!(pos(Node::Block(3)) < pos(Node::Block(13)));
+    assert!(pos(Node::Block(13)) < pos(Node::Merge(sel.node)));
+    assert!(pos(Node::Block(18)) < pos(Node::Merge(sel.node)));
+    assert!(pos(Node::Merge(sel.node)) < pos(Node::Block(19)));
+    assert!(pos(Node::Block(19)) < pos(Node::Continue(loop_73)));
+    assert!(pos(Node::Continue(loop_73)) < pos(Node::Continue(loop_50)));
+
+    // Also verify the variant where b62..b71 is multi-exit joining at b73.
+    let b47_74_me = graph(&[
+        Exit::Branch { taken: 3, not_taken: 1 },   // 0: b47 -> 50, 48
+        Exit::End,                                  // 1: b48 -> end
+        Exit::Branch { taken: 19, not_taken: 3 },  // 2: b49 -> 73, 50
+        Exit::Branch { taken: 19, not_taken: 4 },  // 3: b50 -> 73, 51
+        Exit::Branch { taken: 13, not_taken: 5 },  // 4: b51 -> 60, 52
+        Exit::Branch { taken: 12, not_taken: 6 },  // 5: b52 -> 59, 53
+        Exit::Branch { taken: 8, not_taken: 7 },   // 6: b53 -> 55, 54
+        Exit::Jump(8),                              // 7: b54 -> 55
+        Exit::Branch { taken: 13, not_taken: 9 },  // 8: b55 -> 60, 56
+        Exit::Jump(10),                             // 9: b56 -> 57
+        Exit::Branch { taken: 10, not_taken: 11 }, // 10: b57 -> 57, 58
+        Exit::Jump(13),                             // 11: b58 -> 60
+        Exit::Jump(13),                             // 12: b59 -> 60
+        Exit::Branch { taken: 19, not_taken: 14 }, // 13: b60 -> 73, 61
+        Exit::Jump(15),                             // 14: b61 -> 62
+        Exit::Branch { taken: 17, not_taken: 16 }, // 15: b62 -> 71, 63
+        Exit::Branch { taken: 17, not_taken: 19 }, // 16: b63 -> 71, 73
+        Exit::Branch { taken: 15, not_taken: 18 }, // 17: b71 -> 62, 72
+        Exit::Jump(19),                             // 18: b72 -> 73
+        Exit::Branch { taken: 2, not_taken: 20 },  // 19: b73 -> 49, 74
+        Exit::End,                                  // 20: b74 -> end
+    ]);
+    let structured_me = plan(&b47_74_me).expect("b47..b74 multi-exit variant must plan");
+    let sel_me = structured_me
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(13))
+        .expect("b60 gets synthetic selection merge in multi-exit variant");
+    assert_eq!(sel_me.after, 19);
+    assert_eq!(sel_me.next, Target::Block(19));
+}
+
+#[test]
+fn selection_merge_targeting_loop_header_case_a_and_case_b() {
+    // Minimal Case A: selection outside loop 6 merging at loop header 6 via
+    // Target::Block(6). Block 0 also enters 6 directly so 1 does not dominate 6,
+    // and the multi-exit inner loop 2..3 prevents a ladder from structuring 1.
+    let case_a = graph(&[
+        Exit::Branch { taken: 1, not_taken: 6 }, // 0 -> {1 (sel), 6 (H)}
+        Exit::Branch { taken: 2, not_taken: 6 }, // 1 -> {2 (in H), 6 (H)}
+        Exit::Branch { taken: 3, not_taken: 4 }, // 2 -> {3 (latch), 4 (exit1)}
+        Exit::Branch { taken: 2, not_taken: 5 }, // 3 -> {2, 5 (exit2)}
+        Exit::Jump(6),                           // 4 -> H
+        Exit::Jump(6),                           // 5 -> H
+        Exit::Branch { taken: 6, not_taken: 7 }, // 6 (H) -> {6, 7}
+        Exit::End,                               // 7
+    ]);
+    let plan_a = plan(&case_a).expect("minimal Case A must plan");
+    let sel_a = plan_a
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(1))
+        .expect("Case A synthetic selection merge");
+    assert_eq!(sel_a.after, 6);
+    assert_eq!(sel_a.next, Target::Block(6));
+    assert_eq!(plan_a.target(1, 6), Target::Block(6));
+    assert_eq!(plan_a.retarget.get(&(1, 6)), Some(&sel_a.node));
+    assert_eq!(plan_a.exit_merge(1, 6), Some(sel_a.node));
+    let pos_a = |node: Node| plan_a.nodes.iter().position(|&x| x == node).unwrap();
+    assert!(pos_a(Node::Block(1)) < pos_a(Node::Merge(sel_a.node)));
+    assert!(pos_a(Node::Merge(sel_a.node)) < pos_a(Node::Block(6)));
+
+    // Minimal Case B: selection directly inside loop 0 (header 1) whose arms
+    // converge at enclosing loop header 1 via backedges (Target::Continue(0)).
+    // Both indirect-block arms (3 -> 1, 5 -> 1) and an inner single-exit loop
+    // arm exiting to 1 (4 -> {4, 1}) route through `next = Target::Continue(0)`.
+    let case_b = graph(&[
+        Exit::Jump(1),                           // 0 -> 1 (H)
+        Exit::Branch { taken: 2, not_taken: 5 }, // 1 -> {2 (sel), 5}
+        Exit::Branch { taken: 3, not_taken: 4 }, // 2 -> {3, 4 (in H)}
+        Exit::Jump(1),                           // 3 -> H (direct latch)
+        Exit::Branch { taken: 4, not_taken: 1 }, // 4 -> {4, H} (inner loop exiting to H)
+        Exit::End,                               // 5
+    ]);
+    let plan_b = plan(&case_b).expect("minimal Case B must plan");
+    let inner_b = plan_b
+        .loops
+        .iter()
+        .position(|lp| lp.header == 4)
+        .expect("inner loop at 4");
+    assert_eq!(plan_b.target(3, 1), Target::Continue(0));
+    assert_eq!(plan_b.target(4, 1), Target::Merge(plan_b.loops[inner_b].merge));
+    let sel_b = plan_b
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(2))
+        .expect("Case B synthetic selection merge");
+    assert_eq!(sel_b.after, 1);
+    assert_eq!(sel_b.next, Target::Continue(0));
+    assert_eq!(plan_b.retarget.get(&(3, 1)), Some(&sel_b.node));
+    assert_eq!(plan_b.exit_merge(3, 1), Some(sel_b.node));
+    assert_eq!(plan_b.exit_merge(4, 1), Some(sel_b.node));
+    assert_eq!(
+        plan_b.merge_block(plan_b.loops[inner_b].merge).next,
+        Target::Merge(sel_b.node)
+    );
+    let pos_b = |node: Node| plan_b.nodes.iter().position(|&x| x == node).unwrap();
+    assert!(pos_b(Node::Block(1)) < pos_b(Node::Block(2)));
+    assert!(pos_b(Node::Block(2)) < pos_b(Node::Merge(sel_b.node)));
+    assert!(pos_b(Node::Merge(sel_b.node)) < pos_b(Node::Continue(0)));
+}
