@@ -587,13 +587,65 @@ pub(super) fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderErr
             }
             (entry, copy, copied, insts)
         };
+        let creates_shared_header_loop = |header: usize, copy: &[usize], copied: &[usize]| {
+            let base = blocks.len();
+            if !blocks[header].preds.iter().any(|&p| !region[p]) {
+                return false;
+            }
+            let exits_region = copied
+                .iter()
+                .any(|&b| blocks[b].exit.successors().into_iter().any(|s| !region[s]));
+            let enters_header = copied
+                .iter()
+                .any(|&b| blocks[b].exit.successors().into_iter().any(|s| s == header));
+            if !exits_region || !enters_header {
+                return false;
+            }
+            // Iterative 3-color DFS over the induced subgraph on `copied`.
+            let mut state = vec![0u8; copied.len()];
+            let mut stack: Vec<(usize, usize)> = Vec::new();
+            for start in 0..copied.len() {
+                if state[start] != 0 {
+                    continue;
+                }
+                state[start] = 1;
+                stack.push((start, 0));
+                while let Some((ci, next)) = stack.last_mut() {
+                    let succs = blocks[copied[*ci]].exit.successors();
+                    if let Some(&s) = succs.get(*next) {
+                        *next += 1;
+                        if copy[s] == usize::MAX {
+                            continue;
+                        }
+                        let si = copy[s] - base;
+                        if state[si] == 1 {
+                            return true;
+                        }
+                        if state[si] == 0 {
+                            state[si] = 1;
+                            stack.push((si, 0));
+                        }
+                    } else {
+                        state[*ci] = 2;
+                        stack.pop();
+                    }
+                }
+            }
+            false
+        };
         let (mut entry, mut copy, mut copied, insts) = plan(entries[0], entries[1]);
         if entries.len() == 2 && entries[0] != 0 && index[entries[1]] != usize::MAX {
             let (other_entry, other_copy, other_blocks, other_insts) = plan(entries[1], entries[0]);
-            // Preserve the original choice on ties or conflicting costs.
-            if other_blocks.len() <= copied.len()
-                && other_insts <= insts
-                && (other_blocks.len() < copied.len() || other_insts < insts)
+            let risk = creates_shared_header_loop(entries[0], &copy, &copied);
+            let other_risk = creates_shared_header_loop(entries[1], &other_copy, &other_blocks);
+            // Avoid cloning a cyclic exit-bearing latch that re-enters the
+            // other entry (creating a shared-header multi-exit dispatch loop).
+            // Otherwise preserve the original choice on ties or conflicting costs.
+            if (!other_risk && risk)
+                || (other_risk == risk
+                    && other_blocks.len() <= copied.len()
+                    && other_insts <= insts
+                    && (other_blocks.len() < copied.len() || other_insts < insts))
             {
                 (entry, copy, copied) = (other_entry, other_copy, other_blocks);
             }

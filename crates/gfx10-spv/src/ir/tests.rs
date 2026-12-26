@@ -642,6 +642,27 @@ fn split_preserves_rpo_on_tie_conflict_and_entry_block_zero() {
     assert_eq!(entry_zero[8].offset, 1);
     assert_eq!(entry_zero[9].offset, 2);
     assert!(entry_zero[8..].iter().all(|b| b.offset != 0));
+
+    // 5. Shared-header cyclic latch avoidance (gantry#201): cloning the smaller
+    //    {latch(3), back(4)} cycle would exit the region (to 5) and re-enter
+    //    entry 2 (shared with 0 -> 2). Prefer cloning the larger acyclic
+    //    {2, 6, 7} path instead so the split yields a single-exit loop at 3.
+    let mut mirror = make_blocks(vec![
+        (0, branch(2, 1)), // 0
+        (0, Exit::Jump(3)), // 1 -> entry 3
+        (1, Exit::Jump(6)), // 2 (entry 2)
+        (1, branch(4, 5)), // 3 (entry 3, exits region to 5)
+        (1, branch(3, 2)), // 4 (forms cycle with 3, re-enters 2)
+        (0, Exit::End),    // 5
+        (1, Exit::Jump(7)), // 6
+        (1, Exit::Jump(3)), // 7
+    ]);
+    split_irreducible(&mut mirror).unwrap();
+    assert_eq!(mirror.len(), 11);
+    assert_eq!(mirror[0].exit, branch(8, 1));
+    assert_eq!(mirror[8].offset, 2);
+    assert_eq!(mirror[9].offset, 6);
+    assert_eq!(mirror[10].offset, 7);
 }
 
 #[test]
