@@ -385,7 +385,7 @@ impl StageEmit<'_> {
             &[
                 u4,
                 helper.function,
-                FN_CONTROL_DONT_INLINE,
+                self.helper_fn_control(HelperClass::Heavy),
                 helper.function_type,
             ],
         );
@@ -594,7 +594,7 @@ impl StageEmit<'_> {
             &[
                 u4,
                 helper.function,
-                FN_CONTROL_DONT_INLINE,
+                self.helper_fn_control(HelperClass::Heavy),
                 helper.function_type,
             ],
         );

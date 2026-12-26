@@ -263,10 +263,8 @@ impl StageEmit<'_> {
         ty: u32,
         packed_float: bool,
     ) -> Result<(), ShaderError> {
-        writer.op(
-            OP_FUNCTION,
-            &[self.u32_type, function, FN_CONTROL_DONT_INLINE, ty],
-        );
+        let fn_control = self.helper_fn_control(HelperClass::Heavy);
+        writer.op(OP_FUNCTION, &[self.u32_type, function, fn_control, ty]);
         let mut params = [0u32; 8];
         for param in &mut params {
             *param = writer.id();
@@ -340,10 +338,8 @@ impl StageEmit<'_> {
         ty: u32,
         packed_float: bool,
     ) -> Result<(), ShaderError> {
-        writer.op(
-            OP_FUNCTION,
-            &[self.u32_type, function, FN_CONTROL_DONT_INLINE, ty],
-        );
+        let fn_control = self.helper_fn_control(HelperClass::Heavy);
+        writer.op(OP_FUNCTION, &[self.u32_type, function, fn_control, ty]);
         let mut params = [0u32; 3];
         for param in &mut params {
             *param = writer.id();
@@ -739,10 +735,8 @@ impl StageEmit<'_> {
                     what: "buffer offset",
                 })?;
 
-        writer.op(
-            OP_FUNCTION,
-            &[uvec4_type, function, FN_CONTROL_DONT_INLINE, ty],
-        );
+        let fn_control = self.helper_fn_control(HelperClass::Heavy);
+        writer.op(OP_FUNCTION, &[uvec4_type, function, fn_control, ty]);
         let mut param = |pty: u32| -> u32 {
             let id = writer.id();
             writer.op(OP_FUNCTION_PARAMETER, &[pty, id]);
@@ -1037,10 +1031,8 @@ impl StageEmit<'_> {
         })?;
         let at = 0;
 
-        writer.op(
-            OP_FUNCTION,
-            &[u, function, FN_CONTROL_DONT_INLINE, ty],
-        );
+        let fn_control = self.helper_fn_control(HelperClass::SmallBranchless);
+        writer.op(OP_FUNCTION, &[u, function, fn_control, ty]);
         let bits_id = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[u, bits_id]);
         let word3 = writer.id();

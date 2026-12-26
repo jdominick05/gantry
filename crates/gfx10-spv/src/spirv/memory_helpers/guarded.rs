@@ -17,10 +17,12 @@ use super::ops::PhysAtomicSpec;
 ///
 /// Like [`buffer_load_helper`], this is a function so its selection does not
 /// split the IR block whose successor phis name.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::spirv) fn guarded_load_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     u64_type: u32,
     bool_type: u32,
@@ -29,7 +31,7 @@ pub(in crate::spirv) fn guarded_load_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[u32_type, function, fn_control, function_type],
     );
     let address = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
@@ -75,6 +77,7 @@ pub(in crate::spirv) fn guarded_store_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     u64_type: u32,
     bool_type: u32,
@@ -83,7 +86,7 @@ pub(in crate::spirv) fn guarded_store_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[void_type, function, fn_control, function_type],
     );
     let address = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
@@ -120,6 +123,7 @@ pub(in crate::spirv) fn image_store_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     coord_type: u32,
     texel_type: u32,
@@ -133,7 +137,7 @@ pub(in crate::spirv) fn image_store_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[void_type, function, fn_control, function_type],
     );
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, slot_param]);
     let coord = writer.id();
@@ -173,6 +177,7 @@ pub(in crate::spirv) fn image_atomic_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     val_type: u32,
     coord_type: u32,
@@ -191,7 +196,7 @@ pub(in crate::spirv) fn image_atomic_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[val_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[val_type, function, fn_control, function_type],
     );
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, slot_param]);
     let coord = writer.id();
@@ -255,6 +260,7 @@ pub(in crate::spirv) fn guarded_phys_atomic_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     u64_type: u32,
     bool_type: u32,
@@ -266,7 +272,7 @@ pub(in crate::spirv) fn guarded_phys_atomic_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[u32_type, function, fn_control, function_type],
     );
     let address = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);

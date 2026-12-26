@@ -132,14 +132,24 @@ impl MeshEmit {
 
     /// The helper functions (section 5.4's initialisation loop and the guarded
     /// stores of 5.5 and 5.6), emitted before the entry function.
-    pub(in crate::spirv::emit_stage) fn emit_helpers(&self, w: &mut Writer, t: &MeshTypes<'_>) {
+    pub(in crate::spirv::emit_stage) fn emit_helpers(
+        &self,
+        w: &mut Writer,
+        t: &MeshTypes<'_>,
+        policy: HelperInlinePolicy,
+    ) {
         let ids = &self.ids;
         let g = t.constants[&self.plan.shape.group_size];
         let c = |n: u32| t.constants[&n];
         // for (i = thread; i < primitives; i += g) { indices[i] = (0, 0, 0) }
         w.op(
             OP_FUNCTION,
-            &[t.void, ids.init_fn, FN_CONTROL_DONT_INLINE, ids.init_ty],
+            &[
+                t.void,
+                ids.init_fn,
+                policy.function_control(HelperClass::Heavy),
+                ids.init_ty,
+            ],
         );
         let primitives = w.id();
         w.op(OP_FUNCTION_PARAMETER, &[t.u32_type, primitives]);
@@ -212,9 +222,10 @@ impl MeshEmit {
         w.op(OP_FUNCTION_END, &[]);
 
         // The primitive store: the indices of one slot.
+        let small_mesh_ctl = policy.function_control(HelperClass::SmallGuarded { sites: 1 });
         w.op(
             OP_FUNCTION,
-            &[t.void, ids.prim_fn, FN_CONTROL_DONT_INLINE, ids.prim_ty],
+            &[t.void, ids.prim_fn, small_mesh_ctl, ids.prim_ty],
         );
         let allowed = w.id();
         w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
@@ -241,12 +252,7 @@ impl MeshEmit {
         if self.plan.join.is_some() {
             w.op(
                 OP_FUNCTION,
-                &[
-                    t.void,
-                    ids.publish_fn,
-                    FN_CONTROL_DONT_INLINE,
-                    ids.publish_ty,
-                ],
+                &[t.void, ids.publish_fn, small_mesh_ctl, ids.publish_ty],
             );
             let (allowed, m0) = (w.id(), w.id());
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
@@ -263,12 +269,7 @@ impl MeshEmit {
         if ids.arm_shared != 0 {
             w.op(
                 OP_FUNCTION,
-                &[
-                    t.void,
-                    ids.arm_publish_fn,
-                    FN_CONTROL_DONT_INLINE,
-                    ids.publish_ty,
-                ],
+                &[t.void, ids.arm_publish_fn, small_mesh_ctl, ids.publish_ty],
             );
             let (allowed, word) = (w.id(), w.id());
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
@@ -288,12 +289,7 @@ impl MeshEmit {
         if ids.arm_init_fn != 0 {
             w.op(
                 OP_FUNCTION,
-                &[
-                    t.void,
-                    ids.arm_init_fn,
-                    FN_CONTROL_DONT_INLINE,
-                    ids.publish_ty,
-                ],
+                &[t.void, ids.arm_init_fn, small_mesh_ctl, ids.publish_ty],
             );
             let (allowed, _word) = (w.id(), w.id());
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
@@ -306,12 +302,7 @@ impl MeshEmit {
         if ids.arm_load_fn != 0 {
             w.op(
                 OP_FUNCTION,
-                &[
-                    t.u32_type,
-                    ids.arm_load_fn,
-                    FN_CONTROL_DONT_INLINE,
-                    ids.arm_load_ty,
-                ],
+                &[t.u32_type, ids.arm_load_fn, small_mesh_ctl, ids.arm_load_ty],
             );
             let allowed = w.id();
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
@@ -343,7 +334,7 @@ impl MeshEmit {
         for &((out, en), function) in &ids.stores {
             w.op(
                 OP_FUNCTION,
-                &[t.void, function, FN_CONTROL_DONT_INLINE, ids.store_ty],
+                &[t.void, function, small_mesh_ctl, ids.store_ty],
             );
             let allowed = w.id();
             w.op(OP_FUNCTION_PARAMETER, &[t.bool_type, allowed]);
@@ -363,13 +354,8 @@ impl MeshEmit {
                         }
                         VertexOut::PosAux(_) => unreachable!(),
                     };
-                    let single_store = self
-                        .plan
-                        .stores
-                        .iter()
-                        .filter(|&&(o, _)| o == out)
-                        .count()
-                        == 1;
+                    let single_store =
+                        self.plan.stores.iter().filter(|&&(o, _)| o == out).count() == 1;
                     if en == 0xF || (single_store && en != 0) {
                         let fill = if en == 0xF {
                             t.zero
@@ -380,13 +366,12 @@ impl MeshEmit {
                             w.op(OP_BITCAST, &[t.f32_type, z, t.zero]);
                             z
                         };
-                        let parts: [u32; 4] = std::array::from_fn(|i| {
-                            if (en >> i) & 1 != 0 {
-                                values[i]
-                            } else {
-                                fill
-                            }
-                        });
+                        let parts: [u32; 4] =
+                            std::array::from_fn(
+                                |i| {
+                                    if (en >> i) & 1 != 0 { values[i] } else { fill }
+                                },
+                            );
                         let vec_id = w.id();
                         w.op(
                             OP_COMPOSITE_CONSTRUCT,
@@ -394,10 +379,9 @@ impl MeshEmit {
                         );
                         let ptr = w.id();
                         match out {
-                            VertexOut::Position => w.op(
-                                OP_ACCESS_CHAIN,
-                                &[ids.v4float_out, ptr, var, slot, t.zero],
-                            ),
+                            VertexOut::Position => {
+                                w.op(OP_ACCESS_CHAIN, &[ids.v4float_out, ptr, var, slot, t.zero])
+                            }
                             VertexOut::Param(_) => {
                                 w.op(OP_ACCESS_CHAIN, &[ids.v4float_out, ptr, var, slot])
                             }

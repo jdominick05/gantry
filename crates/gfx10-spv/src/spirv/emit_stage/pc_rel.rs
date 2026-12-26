@@ -13,10 +13,12 @@ fn is_ordinary_scalar(reg: Reg) -> bool {
     matches!(reg, Reg::S(code) if !is_exec_reg(reg) && code != crate::ir::M0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rodata_load_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     u64_type: u32,
     bool_type: u32,
@@ -39,7 +41,7 @@ pub(super) fn rodata_load_helper(
 
     writer.op(
         OP_FUNCTION,
-        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[u32_type, function, fn_control, function_type],
     );
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, addr64]);
     writer.op(OP_FUNCTION_PARAMETER, &[bool_type, ok]);

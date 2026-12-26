@@ -44,6 +44,86 @@ pub(super) struct HelperTypes {
     pub(super) subgroup_lane_pointer: Option<u32>,
 }
 
+#[derive(Default)]
+struct GuardedSiteCounts {
+    buffer_load: usize,
+    heap_load_dword: usize,
+    guarded_load: usize,
+    guarded_store: usize,
+    lds_load: usize,
+    lds_store: usize,
+    scratch_load: usize,
+    scratch_store: usize,
+    demote: usize,
+}
+
+impl GuardedSiteCounts {
+    fn count(program: &Program) -> Self {
+        let mut c = Self::default();
+        for block in &program.blocks {
+            for inst in &block.insts {
+                let name = inst.name();
+                let buf_dwords = buffer_load_dwords(name) as usize;
+                if buf_dwords > 0 {
+                    c.buffer_load += buf_dwords;
+                    continue;
+                }
+                if let Some(d) = crate::spirv::pc_rel::smem_load_dwords(name) {
+                    c.heap_load_dword += d;
+                    continue;
+                }
+                if let Some(g) = parse_global(name) {
+                    match g {
+                        GlobalOp::LoadDwords(d) => c.guarded_load += d as usize,
+                        GlobalOp::StoreDwords(d) => c.guarded_store += d as usize,
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let Some(m) = mubuf_op(inst) {
+                    match m {
+                        MubufOp::LoadDwords(d) => c.guarded_load += d as usize,
+                        MubufOp::StoreDwords(d) => c.guarded_store += d as usize,
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let Some(lds) = lds_access(name) {
+                    if let LdsKind::Dwords(d) = lds.kind {
+                        let calls = d as usize * if lds.pair { 2 } else { 1 };
+                        if lds.store {
+                            c.lds_store += calls;
+                        } else {
+                            c.lds_load += calls;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(is_store) = lds_addtid(name) {
+                    if is_store {
+                        c.lds_store += 1;
+                    } else {
+                        c.lds_load += 1;
+                    }
+                    continue;
+                }
+                if let Some(sc) = parse_scratch(name) {
+                    match sc {
+                        ScratchOp::LoadDwords(d) => c.scratch_load += d as usize,
+                        ScratchOp::StoreDwords(d) => c.scratch_store += d as usize,
+                        _ => {}
+                    }
+                    continue;
+                }
+                if name == "exp" {
+                    c.demote += 1;
+                }
+            }
+        }
+        c
+    }
+}
+
 impl StageEmit<'_> {
     pub(super) fn emit_helpers(
         &self,
@@ -51,6 +131,15 @@ impl StageEmit<'_> {
         helpers: &HelperTypes,
         packed_float: bool,
     ) -> Result<(), ShaderError> {
+        let sites = if self.helper_inline_policy == HelperInlinePolicy::InlineEligible {
+            GuardedSiteCounts::count(self.program)
+        } else {
+            GuardedSiteCounts::default()
+        };
+        let small_branchless = self.helper_fn_control(HelperClass::SmallBranchless);
+        let heavy = self.helper_fn_control(HelperClass::Heavy);
+        let small_guarded =
+            |n: usize| self.helper_fn_control(HelperClass::SmallGuarded { sites: n });
         let &HelperTypes {
             buffer_load_type,
             mubuf_byte_off_type,
@@ -153,13 +242,14 @@ impl StageEmit<'_> {
                 f32_zero: self.f32_constants.get(&0).copied(),
                 true_id,
             };
-            mesh.emit_helpers(writer, &types);
+            mesh.emit_helpers(writer, &types, self.helper_inline_policy);
         }
         if let (Some(function), Some(ty)) = (buffer_load_fn, buffer_load_type) {
             buffer_load_helper(
                 writer,
                 function,
                 ty,
+                small_guarded(sites.buffer_load),
                 u32_type,
                 u64_type,
                 bool_type,
@@ -172,6 +262,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_branchless,
                 u32_type,
                 u64_type,
                 bool_type,
@@ -187,6 +278,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_branchless,
                 u32_type,
                 u64_type,
                 bool_type,
@@ -204,6 +296,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_guarded(sites.heap_load_dword),
                 u32_type,
                 u64_type,
                 bool_type,
@@ -217,6 +310,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_guarded(sites.guarded_load),
                 u32_type,
                 u64_type,
                 bool_type,
@@ -229,6 +323,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_guarded(sites.guarded_store),
                 u32_type,
                 u64_type,
                 bool_type,
@@ -241,6 +336,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_branchless,
                 f32_type,
                 u32_type,
                 bool_type,
@@ -258,6 +354,7 @@ impl StageEmit<'_> {
                     writer,
                     function,
                     ty,
+                    small_branchless,
                     f32_type,
                     u32_type,
                     bool_type,
@@ -274,6 +371,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_guarded(sites.lds_load),
                 u32_type,
                 bool_type,
                 lds.element,
@@ -286,6 +384,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_guarded(sites.lds_store),
                 u32_type,
                 bool_type,
                 void,
@@ -305,6 +404,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                heavy,
                 u32_type,
                 bool_type,
                 lds.element,
@@ -341,6 +441,7 @@ impl StageEmit<'_> {
                         writer,
                         function,
                         ty,
+                        heavy,
                         u32_type,
                         u64_type,
                         bool_type,
@@ -361,6 +462,7 @@ impl StageEmit<'_> {
                         writer,
                         function,
                         ty,
+                        heavy,
                         u32_type,
                         u64_type,
                         bool_type,
@@ -382,6 +484,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                heavy,
                 u32_type,
                 u64_type,
                 bool_type,
@@ -398,6 +501,7 @@ impl StageEmit<'_> {
                     writer,
                     function,
                     ty,
+                    heavy,
                     u32_type,
                     u64_type,
                     bool_type,
@@ -418,6 +522,7 @@ impl StageEmit<'_> {
                     writer,
                     function,
                     ty,
+                    heavy,
                     u32_type,
                     u64_type,
                     bool_type,
@@ -445,12 +550,28 @@ impl StageEmit<'_> {
         if let (Some(arr_ptr), Some(elem_ptr)) = (scratch_array_ptr, scratch_elem_ptr) {
             if let (Some(function), Some(ty)) = (scratch_load_fn, scratch_load_type) {
                 scratch_load_helper(
-                    writer, function, ty, u32_type, bool_type, arr_ptr, elem_ptr, zero,
+                    writer,
+                    function,
+                    ty,
+                    small_guarded(sites.scratch_load),
+                    u32_type,
+                    bool_type,
+                    arr_ptr,
+                    elem_ptr,
+                    zero,
                 );
             }
             if let (Some(function), Some(ty)) = (scratch_store_fn, scratch_store_type) {
                 scratch_store_helper(
-                    writer, function, ty, u32_type, bool_type, void, arr_ptr, elem_ptr,
+                    writer,
+                    function,
+                    ty,
+                    small_guarded(sites.scratch_store),
+                    u32_type,
+                    bool_type,
+                    void,
+                    arr_ptr,
+                    elem_ptr,
                 );
             }
             for (i, slot) in scratch_subword_loads.iter().enumerate() {
@@ -459,6 +580,7 @@ impl StageEmit<'_> {
                         writer,
                         function,
                         ty,
+                        heavy,
                         u32_type,
                         u64_type,
                         bool_type,
@@ -477,6 +599,7 @@ impl StageEmit<'_> {
                         writer,
                         function,
                         ty,
+                        heavy,
                         u32_type,
                         u64_type,
                         bool_type,
@@ -500,6 +623,7 @@ impl StageEmit<'_> {
                     writer,
                     store.function,
                     store.function_type,
+                    heavy,
                     u32_type,
                     coord,
                     texel,
@@ -520,6 +644,7 @@ impl StageEmit<'_> {
                     writer,
                     store.function,
                     store.function_type,
+                    heavy,
                     u32_type,
                     coord,
                     texel,
@@ -540,6 +665,7 @@ impl StageEmit<'_> {
                     writer,
                     store.function,
                     store.function_type,
+                    heavy,
                     u32_type,
                     coord,
                     texel,
@@ -560,6 +686,7 @@ impl StageEmit<'_> {
                     writer,
                     store.function,
                     store.function_type,
+                    heavy,
                     u32_type,
                     coord,
                     texel,
@@ -581,6 +708,7 @@ impl StageEmit<'_> {
                 writer,
                 func.function,
                 func.function_type,
+                heavy,
                 u32_type,
                 u32_type,
                 coord_type,
@@ -606,6 +734,7 @@ impl StageEmit<'_> {
                 writer,
                 func.function,
                 func.function_type,
+                heavy,
                 u32_type,
                 u64_type,
                 coord_type,
@@ -648,7 +777,14 @@ impl StageEmit<'_> {
             self.emit_cube_sample_helper(writer, key, sample)?;
         }
         if let (Some(function), Some(ty)) = (graphics.demote_helper, demote_helper_type) {
-            emit_demote_helper(writer, function, ty, void, bool_type);
+            emit_demote_helper(
+                writer,
+                function,
+                ty,
+                small_guarded(sites.demote),
+                void,
+                bool_type,
+            );
         }
         if let (Some(var), Some(elem_ptr), Some(function), Some(ty)) = (
             rodata_var,
@@ -661,6 +797,7 @@ impl StageEmit<'_> {
                 writer,
                 function,
                 ty,
+                small_branchless,
                 u32_type,
                 u64_type,
                 bool_type,

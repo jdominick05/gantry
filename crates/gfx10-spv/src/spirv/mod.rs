@@ -126,11 +126,12 @@ use alu_spec::Ty;
 use memory_helpers::{VSHARP_HALF_LIMIT, buffer_load_dwords};
 use std::collections::HashMap;
 
+pub(in crate::spirv) use emit_options::HelperClass;
 pub use emit_options::{
     BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, BvhTelemetry, ColorOutputKind, EmitOptions,
-    F32DenormMode, HelperLanePolicy, ReadOnlyResource, StaticSamplerSite, emit_compute_root_with,
-    emit_compute_with_options, emit_fragment_root_with_options, emit_mesh_root_with_options,
-    emit_vertex_root_with_options,
+    F32DenormMode, HelperInlinePolicy, HelperLanePolicy, ReadOnlyResource, StaticSamplerSite,
+    emit_compute_root_with, emit_compute_with_options, emit_fragment_root_with_options,
+    emit_mesh_root_with_options, emit_vertex_root_with_options,
 };
 pub use emit_stage::{MeshOptions, MeshShape, MeshTopology, emit_mesh_root, emit_mesh_root_with};
 pub use emit_stage::{
@@ -204,10 +205,10 @@ use writer::{
     CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT, DECORATION_BINDING, DECORATION_DESCRIPTOR_SET,
     DECORATION_LOCATION, DECORATION_NON_UNIFORM, EXECUTION_MODE_DENORM_FLUSH_TO_ZERO,
     EXECUTION_MODE_LOCAL_SIZE, EXECUTION_MODE_ORIGIN_UPPER_LEFT,
-    EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE, FN_CONTROL_DONT_INLINE, FORMAT_R32_UINT,
-    FORMAT_SINT_UNKNOWN, FORMAT_STENCIL_UINT, FORMAT_UINT_UNKNOWN, GLSL_U_MIN, GROUP_OP_REDUCE,
-    IMAGE_DIM_1D, IMAGE_DIM_1D_ARRAY, IMAGE_DIM_2D, IMAGE_DIM_2D_ARRAY, IMAGE_DIM_3D,
-    IMAGE_DIM_CUBE, IMAGE_FORMAT_R32UI, IMAGE_FORMAT_R64UI, IMAGE_OPERAND_BIAS,
+    EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE, FN_CONTROL_DONT_INLINE, FN_CONTROL_NONE,
+    FORMAT_R32_UINT, FORMAT_SINT_UNKNOWN, FORMAT_STENCIL_UINT, FORMAT_UINT_UNKNOWN, GLSL_U_MIN,
+    GROUP_OP_REDUCE, IMAGE_DIM_1D, IMAGE_DIM_1D_ARRAY, IMAGE_DIM_2D, IMAGE_DIM_2D_ARRAY,
+    IMAGE_DIM_3D, IMAGE_DIM_CUBE, IMAGE_FORMAT_R32UI, IMAGE_FORMAT_R64UI, IMAGE_OPERAND_BIAS,
     IMAGE_OPERAND_CONST_OFFSET, IMAGE_OPERAND_GRAD, IMAGE_OPERAND_LOD, IMAGE_OPERAND_MIN_LOD,
     MEMORY_ACCESS_ALIGNED, MEMORY_MODEL_LOGICAL, MEMORY_SEMANTICS_RELAXED,
     MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE, OP_ACCESS_CHAIN, OP_ATOMIC_AND,

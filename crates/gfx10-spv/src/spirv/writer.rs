@@ -9,6 +9,8 @@ pub(super) const OP_EXECUTION_MODE: u32 = 16;
 pub(super) const OP_TYPE_VOID: u32 = 19;
 pub(super) const OP_TYPE_FUNCTION: u32 = 33;
 pub(super) const OP_FUNCTION: u32 = 54;
+/// SPIR-V FunctionControl::None (`0x0`).
+pub(super) const FN_CONTROL_NONE: u32 = 0x0;
 /// SPIR-V FunctionControl::DontInline (`0x2`): emit on outlined helpers so
 /// compilers that honor the hint avoid re-inlining them into the entry point.
 pub(super) const FN_CONTROL_DONT_INLINE: u32 = 0x2;
