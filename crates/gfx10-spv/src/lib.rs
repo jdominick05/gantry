@@ -15,7 +15,10 @@ pub mod ir;
 pub mod spirv;
 pub(crate) mod cfg;
 
-pub use spirv::{ColorOutputKind, HelperLanePolicy, PosChannel, PosSemantic, PositionOutputs};
+pub use spirv::{
+    ColorOutputKind, HelperLanePolicy, PosChannel, PosSemantic, PositionOutputs, SPIRV_BVH_EPOCH,
+    SPIRV_COMPILER_EPOCH,
+};
 
 /// A site is (block, instruction index) inside a program.
 pub type Site = (usize, usize);
