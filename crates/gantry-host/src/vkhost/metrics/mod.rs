@@ -27,8 +27,8 @@ pub(crate) use module_scan_cache::ModuleScanCache;
 pub(crate) use module_scan_cache::{
     DEFAULT_MODULE_CACHE_MAX_ENTRIES, DEFAULT_MODULE_CACHE_MAX_MODULE_WORDS,
 };
-pub use pipeline::PipelineMetricsSnapshot;
 pub(crate) use pipeline::{MetricStage, PipelineKind, PipelineMetrics};
+pub use pipeline::{PipelineMetricsSnapshot, VK_CREATE_DURATION_BUCKETS};
 pub(crate) use shader_module_cache::{ShaderModuleCache, ShaderModuleLease};
 #[allow(unused_imports)]
 pub(crate) use shader_module_cache::{

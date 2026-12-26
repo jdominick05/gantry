@@ -197,8 +197,8 @@ use heaps::Heaps;
 #[cfg(test)]
 use lifecycle::collect_due;
 use lifecycle::{begin_recording, record_visible};
-pub use metrics::PipelineMetricsSnapshot;
 use metrics::{ModuleScanCache, PipelineMetrics, ShaderModuleCache};
+pub use metrics::{PipelineMetricsSnapshot, VK_CREATE_DURATION_BUCKETS};
 use pipeline_cache::create_pipeline_cache;
 #[cfg(test)]
 use pipeline_cache::{
