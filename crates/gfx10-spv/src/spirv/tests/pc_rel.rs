@@ -7051,3 +7051,189 @@ fn pattern2_loop_header_uninit_vgpr_and_post_branch_merge() {
         }
     }
 }
+
+#[test]
+fn dead_forward_vgpr_phi_closure_and_controls() {
+    const RODATA: [u32; 6] = [
+        0xF300_0000,
+        0xF300_0001,
+        0xF300_0002,
+        0xF300_0003,
+        0xF300_0004,
+        0xF300_0005,
+    ];
+    const S_CMP_EQ_U32: u32 = 0xBF06_0000;
+    const S_CMP_LT_U32: u32 = 0xBF0A_0000;
+
+    // Loop + skip edge merging into an exit block that forms a dead mixed VGPR
+    // phi `v44_exit = phi(in(v44), v44_pc)` (and `v45_exit` for PosA):
+    // - Outer EXEC E0 = (lane >= 1); skip edge jumps directly to exit_merge under E0.
+    // - Loop preheader saves E0 and narrows to E1 = E0 & (lane >= s2).
+    // - Loop body computes PC addr in v[44:45] and loads .rodata via global_load_dword.
+    // - After the loop, EXEC is restored to E0 before falling into exit_merge.
+    #[derive(Clone, Copy)]
+    enum Variant {
+        PosAZeroUse,
+        PosAOverwritten,
+        PosBInPlaceLoad,
+        NegAReadExitPhi,
+        NegBNarrowOverwriteEscapes,
+        NegCCrossLaneReaderExitPhi,
+    }
+
+    let build = |wave64: bool, variant: Variant| {
+        let save_op = if wave64 { 0x24 } else { 0x3C };
+        let mov_exec_op = if wave64 { 0x04 } else { 0x03 };
+        let in_place = matches!(variant, Variant::PosBInPlaceLoad);
+        let mut w = Vec::new();
+        // s[42:43] = &RODATA[0]
+        w.push(s_getpc_b64(40));
+        let pc4 = w.len() as u32 * 4;
+        let lit_a = w.len() + 1;
+        w.extend([sop2(0x00, 42, 40, 255), 0]); // s42 = s40 + rel
+        w.push(sop2(0x04, 43, 41, 0x80)); // s43 = s41 + carry
+        // Outer narrowed EXEC E0: lane >= 1
+        w.push(0x7D86_0081); // v_cmp_le_u32 vcc, 1, v0
+        w.push(sop1(save_op, 16, 106)); // s_and_saveexec_b{32,64} s16/s[16:17], vcc
+        // Skip edge when s3 == 0: merges in(v44)/in(v45) with loop-exit v44/v45.
+        w.push(S_CMP_EQ_U32 | (0x80 << 8) | 3); // s_cmp_eq_u32 s3, 0
+        let br_exit = w.len();
+        w.push(0); // s_cbranch_scc1 -> exit_merge
+
+        // Loop preheader: save E0 into s18/s[18:19]; PosB keeps the loop at E0
+        // and narrows to E2 inside the conditional in-place load so
+        // `resolve_pc_lane_origin` cannot satisfy `global_load_dword` and
+        // `dead_outside` must call `collect_dead_phi_closure` with `reads_op == true`.
+        if !in_place {
+            w.push(0x7D86_0002); // v_cmp_le_u32 vcc, s2, v0
+            w.push(sop1(save_op, 18, 106));
+        }
+        w.push(sop1(0x03, 20, 0x80)); // s20 = 0
+
+        // Loop header (v44/v45 uninitialized at entry -> mixed phi with PC addr)
+        let hdr = w.len();
+        w.push(vop2(0x1A, 44, 0x82, 0)); // v44 = lane * 4
+        w.push(vop1(0x01, 45, 0x80)); // v45 = 0
+        w.extend(vop3(0x30F, 44, 106, 42, 256 + 44, 0)); // v44 = s42 + v44 (PcLo)
+        w.push(vop2(0x28, 45, 43, 45)); // v45 = s43 + v45 + carry (PcHi)
+        w.push(vop2(0x1A, 10, 0x82, 0)); // v10 = lane * 4
+        if in_place {
+            w.push(S_CMP_EQ_U32 | (0x80 << 8) | 20); // s_cmp_eq_u32 s20, 0
+            let br_skip_load = w.len();
+            w.push(0); // s_cbranch_scc1 -> merge (forms mixed phi with v44_pc)
+            w.push(0x7D86_0002); // v_cmp_le_u32 vcc, s2, v0
+            w.push(sop1(save_op, 18, 106)); // E2 = E0 & (lane >= s2)
+            // In-place load (reads_op == true for v44) under narrower E2 flowing
+            // into mixed merge, loop-hdr, and exit phis.
+            w.extend(global_load(0x0C, 44, 44, NULL, 0));
+            w.extend(global_store(10, 44, 0));
+            w.push(sop1(mov_exec_op, 126, 18)); // restore E0
+            let merge_lbl = w.len();
+            w[br_skip_load] = s_cbranch_scc1((merge_lbl - br_skip_load - 1) as i16);
+        } else {
+            w.extend(global_load(0x0C, 8, 44, NULL, 0));
+            w.extend(global_store(10, 8, 0));
+        }
+        w.push(sop2(0x00, 20, 20, 0x81)); // s20 += 1
+        w.push(S_CMP_LT_U32 | (0x82 << 8) | 20); // s_cmp_lt_u32 s20, 2
+        let back = w.len();
+        w.push(s_cbranch_scc1((hdr as isize - back as isize - 1) as i16));
+
+        // Restore outer EXEC E0 before merging with skip edge.
+        if !in_place {
+            w.push(sop1(mov_exec_op, 126, 18));
+        }
+
+        // Exit merge block (reached by skip edge and loop exit, both under E0).
+        let exit_lbl = w.len();
+        w[br_exit] = s_cbranch_scc1((exit_lbl - br_exit - 1) as i16);
+        match variant {
+            Variant::PosAZeroUse | Variant::PosBInPlaceLoad => {}
+            Variant::PosAOverwritten => {
+                // Dead-old-dst overwrite under non-all-active outer EXEC E0.
+                w.push(vop1(0x01, 44, 0x80));
+                w.push(vop1(0x01, 45, 0x80));
+            }
+            Variant::NegAReadExitPhi => {
+                w.push(vop1(0x01, 9, 256 + 44));
+                w.push(vop2(0x1A, 10, 0x82, 0));
+                w.extend(global_store(10, 9, 0));
+            }
+            Variant::NegBNarrowOverwriteEscapes => {
+                // Overwrite under narrower E2 = E0 & (lane == 1), widen back to E0, read v44.
+                w.push(0x7D84_0081); // v_cmp_eq_u32 vcc, 1, v0
+                w.push(sop1(save_op, 22, 106));
+                w.push(vop1(0x01, 44, 0x81));
+                w.push(vop1(0x01, 45, 0x82));
+                w.push(sop1(mov_exec_op, 126, 22));
+                w.push(vop1(0x01, 9, 256 + 44));
+                w.push(vop2(0x1A, 10, 0x82, 0));
+                w.extend(global_store(10, 9, 0));
+            }
+            Variant::NegCCrossLaneReaderExitPhi => {
+                w.push(vop1(0x02, 22, 256 + 44)); // v_readfirstlane_b32 s22, v44
+                w.push(vop1(0x01, 9, 22));
+                w.push(vop2(0x1A, 10, 0x82, 0));
+                w.extend(global_store(10, 9, 0));
+            }
+        }
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit_a] = rodata as u32 - pc4;
+        w.extend(RODATA);
+        w
+    };
+
+    for (label, wave64, variant) in [
+        ("pc_rel_g215_pos_a_zero_w32", false, Variant::PosAZeroUse),
+        ("pc_rel_g215_pos_a_zero_w64", true, Variant::PosAZeroUse),
+        ("pc_rel_g215_pos_a_ow_w32", false, Variant::PosAOverwritten),
+        ("pc_rel_g215_pos_a_ow_w64", true, Variant::PosAOverwritten),
+        (
+            "pc_rel_g215_pos_b_inplace_w32",
+            false,
+            Variant::PosBInPlaceLoad,
+        ),
+        (
+            "pc_rel_g215_pos_b_inplace_w64",
+            true,
+            Variant::PosBInPlaceLoad,
+        ),
+    ] {
+        let words = build(wave64, variant);
+        let (module, mem) = run_compute_wave_cfg(
+            label,
+            &words,
+            &[OUT as u32, (OUT >> 32) as u32, 2, 1],
+            4,
+            wave64,
+        );
+        validate_vulkan_spirv(label, &module.words);
+        assert_eq!(private_var_count(&module), 1, "{label}: dynamic rodata");
+        for lane in 0..2u64 {
+            assert_eq!(
+                mem.get(&(OUT + 4 * lane)),
+                None,
+                "{label} lane {lane} inactive"
+            );
+        }
+        for lane in 2..4u64 {
+            assert_eq!(
+                mem.get(&(OUT + 4 * lane)).copied(),
+                Some(RODATA[lane as usize]),
+                "{label} lane {lane}"
+            );
+        }
+    }
+
+    for neg in [
+        Variant::NegAReadExitPhi,
+        Variant::NegBNarrowOverwriteEscapes,
+        Variant::NegCCrossLaneReaderExitPhi,
+    ] {
+        for wave64 in [false, true] {
+            let words = build(wave64, neg);
+            assert_refusal_cfg(&words, 4, wave64, "pc pointer read as data");
+        }
+    }
+}
