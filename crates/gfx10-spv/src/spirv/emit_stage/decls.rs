@@ -1814,11 +1814,6 @@ pub(super) fn emit_declarations(
                 {
                     entry_args.insert(phi.value, zero);
                 }
-                None if is_pc_u32_phi
-                    && matches!(phi.reg, Reg::S(code) if code < crate::ir::VCC) =>
-                {
-                    entry_args.insert(phi.value, zero);
-                }
                 // The emitter defines this input (a push SGPR, a thread id,
                 // or EXEC/VCC); it is the value before the loop.
                 Some(&(_, arg)) if values.contains(&arg) => {

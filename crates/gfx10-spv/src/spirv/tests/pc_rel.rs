@@ -6358,6 +6358,33 @@ fn dominated_exec_guarded_readfirstlane_and_refusals() {
         w.extend(RODATA);
         assert_refusal_cfg(&w, 3, false, "pc pointer read as data");
     }
+
+    // Negative E: v_writelane_b32 writes a VGPR lane ignoring EXEC, so a loaded
+    // .rodata scalar written via v_writelane_b32 under narrowed EXEC could escape!
+    for (wave64, save_op) in [(false, 0x3C), (true, 0x24)] {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4));
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(0x7D86_0002); // v_cmp_le_u32 vcc, s2, v0 (no execz guard)
+        w.push(sop1(save_op, 16, 106));
+        w.push(vop2(0x1A, 5, 0x82, 0));
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+        w.push(vop1(0x01, 8, 0x80));
+        w.push(vop2(0x28, 3, 7, 8));
+        w.push(vop1(0x02, 12, 256 + 2));
+        w.push(vop1(0x02, 13, 256 + 3));
+        w.extend(s_load(0, 10, 12, NULL, 0));
+        w.extend(vop3(0x361, 4, 0, 10, 0x80, 0)); // v_writelane_b32 v4, s10, 0 (ignores EXEC!)
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 4, 0));
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+        assert_refusal_cfg(&w, 3, wave64, "pc pointer read as data");
+    }
 }
 
 #[test]

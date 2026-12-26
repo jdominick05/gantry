@@ -185,6 +185,7 @@ fn validate_guarded_rfl_site(
             let uinst = &program.blocks[ubi].insts[uii];
             let uname = uinst.name();
             if uname == "s_setpc_b64"
+                || uname == "v_writelane_b32"
                 || uname.starts_with("s_cbranch_")
                 || uinst
                     .writes
