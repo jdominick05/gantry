@@ -37,7 +37,8 @@ use crate::handle::{
 use crate::host::HostGpu;
 use crate::pipeline::{
     BlendState, ColorWriteMask, ComputePipelineDesc, ConservativeRaster, GraphicsPipelineDesc,
-    RootSignatureDesc, ShaderStage, StencilFaceState, StencilOp, StencilState, TableRange,
+    PrimitiveTopology, RootSignatureDesc, ShaderStage, StencilFaceState, StencilOp, StencilState,
+    TableRange,
 };
 use crate::resource::{
     BufferDesc, Format, GpuAddress, HostToken, MappedRange, MemoryClass, ResourceState,
@@ -1162,6 +1163,9 @@ impl HostGpu for MockHost {
         // reports it false, so any mode but off is refused by name.
         if desc.raster.conservative_raster != ConservativeRaster::Off {
             return Err(GpuError::Unsupported("conservative rasterization"));
+        }
+        if desc.topology == PrimitiveTopology::RectList && !self.features.rect_list {
+            return Err(GpuError::Unsupported("rect list"));
         }
         for (index, element) in desc.vertices.iter().enumerate() {
             if desc.vertices[..index]
@@ -2872,6 +2876,22 @@ mod tests {
         );
         assert!(!host.features().depth_bounds);
         assert!(!host.features().conservative_rasterization);
+        assert!(!host.features().rect_list);
+        assert_eq!(
+            host.create_graphics_pipeline(&GraphicsPipelineDesc {
+                root_signature,
+                vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Dxil(&dxil), "vs"),
+                fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Dxil(&dxil), "ps"),
+                vertices: &[],
+                topology: PrimitiveTopology::RectList,
+                render_targets: &TARGET,
+                depth_format: None,
+                depth: DepthState::disabled(),
+                raster: RasterState::default(),
+                sample_count: 1,
+            }),
+            Err(GpuError::Unsupported("rect list"))
+        );
 
         host.destroy_root_signature(root_signature);
     }

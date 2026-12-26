@@ -14,6 +14,9 @@ pub enum PrimitiveTopology {
     TriangleList,
     /// Every vertex continues a triangle strip.
     TriangleStrip,
+    /// Every three vertices `(v0, v1, v2)` define an axis-aligned or
+    /// parallelogram rectangle expanded to four vertices.
+    RectList,
 }
 
 impl PrimitiveTopology {
@@ -22,7 +25,7 @@ impl PrimitiveTopology {
         match self {
             PrimitiveTopology::PointList => Some(1),
             PrimitiveTopology::LineList => Some(2),
-            PrimitiveTopology::TriangleList => Some(3),
+            PrimitiveTopology::TriangleList | PrimitiveTopology::RectList => Some(3),
             PrimitiveTopology::LineStrip | PrimitiveTopology::TriangleStrip => None,
         }
     }

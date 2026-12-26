@@ -3017,6 +3017,7 @@ fn caps() -> GraphicsCaps {
         depth_bias_clamp: true,
         dual_src_blend: true,
         max_fragment_dual_src_attachments: 1,
+        geometry_shader: true,
         constant_alpha_color_blend_factors: true,
     }
 }
@@ -4177,6 +4178,12 @@ fn fragment_barycentric_capability_is_gated_by_feature_and_strip_order() {
             "barycentric triangle strip vertex order"
         ))
     );
+    assert_eq!(
+        module.check_fragment_barycentric(PrimitiveTopology::RectList, &indep),
+        Err(GpuError::Unsupported(
+            "barycentric triangle strip vertex order"
+        ))
+    );
     for topology in [
         PrimitiveTopology::PointList,
         PrimitiveTopology::LineList,
@@ -4189,6 +4196,54 @@ fn fragment_barycentric_capability_is_gated_by_feature_and_strip_order() {
             "{topology:?}"
         );
     }
+}
+
+#[test]
+fn rect_list_requires_geometry_shader_and_maps_to_triangle_list() {
+    use super::shaders::{check_graphics_ex, graphics_state_with_ex};
+    use gantry_host_api::pipeline::{ConservativeRaster, GraphicsPipelineDescEx};
+    let vs = ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&[1]), "main");
+    let fs = ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&[1]), "main");
+    let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+    let desc = GraphicsPipelineDescEx::new(GraphicsPipelineDesc {
+        root_signature: RootSignatureId::new(0, 0),
+        vertex: vs,
+        fragment: fs,
+        vertices: &[],
+        topology: PrimitiveTopology::RectList,
+        render_targets: &targets,
+        depth_format: None,
+        depth: DepthState::disabled(),
+        raster: RasterState {
+            conservative_raster: ConservativeRaster::Overestimate,
+            ..RasterState::default()
+        },
+        sample_count: 1,
+    });
+    let no_gs = GraphicsCaps {
+        geometry_shader: false,
+        ..caps()
+    };
+    assert_eq!(
+        check_graphics_ex(&desc, &no_gs),
+        Err(GpuError::Unsupported("rect list"))
+    );
+    let with_gs = GraphicsCaps {
+        geometry_shader: true,
+        conservative_rasterization: true,
+        conservative_point_and_line_rasterization: false,
+        ..caps()
+    };
+    assert_eq!(check_graphics_ex(&desc, &with_gs), Ok(()));
+    let state = graphics_state_with_ex(
+        &desc,
+        &with_gs,
+        |_| vk::FormatFeatureFlags::COLOR_ATTACHMENT,
+        None,
+    )
+    .unwrap();
+    assert_eq!(state.topology, vk::PrimitiveTopology::TRIANGLE_LIST);
+    assert!(state.conservative_overestimate);
 }
 
 #[test]

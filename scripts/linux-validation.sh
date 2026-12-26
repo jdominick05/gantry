@@ -376,6 +376,7 @@ run_demo gfxstage --barycentric --validation
 # CullDistance, PointSize, Layer, ViewportIndex via RDNA 2 side-bus): prints a
 # named `SKIPPED:` line for any missing optional device feature or limit.
 run_demo gfxstage --pos-outputs --validation
+run_demo gfxstage --rect-list --validation
 run_demo gfxstage --f16io --native --validation
 run_demo gfxstage --mesh --validation
 # (RFC 0014 S8d) the LDS/barrier mesh programs are lane-local (no subgroup

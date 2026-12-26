@@ -115,7 +115,11 @@ impl Module {
         if !caps.fragment_shader_barycentric {
             return Err(GpuError::Unsupported("fragment shader barycentric"));
         }
-        if topology == PrimitiveTopology::TriangleStrip && caps.barycentric_tri_strip_independent {
+        if matches!(
+            topology,
+            PrimitiveTopology::TriangleStrip | PrimitiveTopology::RectList
+        ) && caps.barycentric_tri_strip_independent
+        {
             return Err(GpuError::Unsupported(
                 "barycentric triangle strip vertex order",
             ));
@@ -342,7 +346,11 @@ pub(crate) fn check_graphics_ex(
     check_stencil_format(desc.base.depth_format, &desc.base.depth)?;
     check_depth_bounds_format(desc.base.depth_format, &desc.base.depth)?;
     check_depth_bias(desc.depth_bias, caps.depth_bias_clamp)?;
-    check_vertex_bindings(desc.vertex_bindings, caps.max_vertex_bindings)
+    check_vertex_bindings(desc.vertex_bindings, caps.max_vertex_bindings)?;
+    if desc.base.topology == PrimitiveTopology::RectList && !caps.geometry_shader {
+        return Err(GpuError::Unsupported("rect list"));
+    }
+    Ok(())
 }
 
 /// `MockHost`'s rows for the attachments and samples of a graphics or mesh

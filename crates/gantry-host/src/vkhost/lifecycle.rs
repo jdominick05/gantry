@@ -18,6 +18,7 @@ use super::device::{
 };
 use super::pipelines::{drain_pipeline_layouts, StaticSamplers, VkPipeline};
 use super::placed::{self, VkBuffer};
+use super::rect_list::drain_rect_list_gs_cache;
 use super::roots::{RetiredRoot, SetSlot};
 use super::swapchain::check_swapchain_view;
 #[cfg(test)]
@@ -926,7 +927,8 @@ impl Drop for VkHost {
             set.destroy(&self.context.device, &self.allocator);
         }
         self.shader_module_cache.drain(&self.context.device);
-        // Every pipeline is released above, so the shared layouts can go.
+        // Every pipeline is released above, so the synthetic RectList GS modules and shared layouts can go.
+        drain_rect_list_gs_cache(&mut self.rect_list_gs_cache, &self.context.device);
         drain_pipeline_layouts(&mut self.pipeline_layouts, &self.context.device);
         unsafe {
             self.context

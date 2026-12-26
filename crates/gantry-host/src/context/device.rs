@@ -694,6 +694,7 @@ impl Context {
                 && ext_host_mem_properties.min_imported_host_pointer_alignment > 0)
                 .then_some(ext_host_mem_properties.min_imported_host_pointer_alignment),
             shader_image_int64_atomics: image_atomic_int64_enabled,
+            geometry_shader: core.geometry_shader == vk::TRUE,
             separate_depth_stencil_layouts: enabled12.separate_depth_stencil_layouts == vk::TRUE,
             portability_subset,
         };

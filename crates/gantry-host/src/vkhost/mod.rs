@@ -214,6 +214,7 @@ use placed::VkBuffer;
 use present::{Presenter, VkSwapchain};
 use queries::Queries;
 use record_draw::IndirectDraw;
+use rect_list::RectListGsCache;
 use roots::{BoundPipeline, Roots, SetSlot};
 use shaders::{GraphicsCaps, SubgroupCaps};
 use swapchain::Swapchains;
@@ -240,6 +241,7 @@ mod queries;
 mod record_cmd;
 mod record_draw;
 mod records;
+mod rect_list;
 mod roots;
 mod scrub;
 mod shaders;
@@ -459,7 +461,7 @@ pub struct VkHost {
     /// 6. `queries`
     /// 7. `buffers`
     /// 8. `textures`
-    /// 9. `texture_set` / `clamp_dispatch` / `pipeline_layouts` (leaf locks)
+    /// 9. `texture_set` / `clamp_dispatch` / `rect_list_gs_cache` / `pipeline_layouts` (leaf locks)
     /// Immutable handle to `Submission::timeline`'s semaphore (destroyed in `Drop`),
     /// allowing lock-free `vkGetSemaphoreCounterValue` queries without taking `submission`.
     timeline_semaphore: vk::Semaphore,
@@ -484,6 +486,8 @@ pub struct VkHost {
     placed_heaps: RwLock<Registry<HeapTag, Arc<placed::HeapBacking>>>,
     /// Lazily compiled compute clamp pass for GPU-counted `dispatch_indirect_ex` (leaf lock).
     clamp_dispatch: Mutex<Option<ClampDispatchPipeline>>,
+    /// Synthesized geometry shader modules for `PrimitiveTopology::RectList` (leaf lock).
+    rect_list_gs_cache: RectListGsCache,
     /// Host-owned Vulkan pipeline cache shared across graphics, compute, and
     /// internal helper pipelines; destroyed before `Context` drops the device.
     pipeline_cache: vk::PipelineCache,
@@ -768,6 +772,7 @@ impl VkHost {
             depth_bias_clamp: context.features.depth_bias_clamp,
             dual_src_blend: context.features.dual_src_blend,
             max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
+            geometry_shader: context.features.geometry_shader,
             constant_alpha_color_blend_factors: context
                 .features
                 .portability_subset
@@ -825,6 +830,7 @@ impl VkHost {
         features.placed_resources = true;
         features.shader_signed_zero_inf_nan_preserve_float32 =
             shader_signed_zero_inf_nan_preserve_float32;
+        features.rect_list = context.features.geometry_shader;
         let mesh_loader = context
             .features
             .mesh_shader
@@ -878,6 +884,7 @@ impl VkHost {
             textures: RwLock::new(TextureTable::new()),
             placed_heaps: RwLock::new(Registry::new()),
             clamp_dispatch: Mutex::new(None),
+            rect_list_gs_cache: Mutex::new(HashMap::new()),
             pipeline_cache,
             pipeline_cache_init_status,
             metrics: PipelineMetrics::new(),

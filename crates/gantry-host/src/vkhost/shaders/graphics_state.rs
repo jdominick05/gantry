@@ -71,6 +71,8 @@ pub(crate) struct GraphicsCaps {
     pub(crate) dual_src_blend: bool,
     /// `VkPhysicalDeviceLimits::maxFragmentDualSrcAttachments`.
     pub(crate) max_fragment_dual_src_attachments: u32,
+    /// `VkPhysicalDeviceFeatures::geometryShader`, enabled: `RectList` pipelines need it.
+    pub(crate) geometry_shader: bool,
     /// Constant blend factors are supported when
     /// `VK_KHR_portability_subset` advertises them, or always when the
     /// extension is not present.
@@ -476,7 +478,9 @@ pub(crate) fn graphics_state_with_ex(
         PrimitiveTopology::PointList => vk::PrimitiveTopology::POINT_LIST,
         PrimitiveTopology::LineList => vk::PrimitiveTopology::LINE_LIST,
         PrimitiveTopology::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
-        PrimitiveTopology::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
+        PrimitiveTopology::TriangleList | PrimitiveTopology::RectList => {
+            vk::PrimitiveTopology::TRIANGLE_LIST
+        }
         PrimitiveTopology::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
     };
 
@@ -600,7 +604,9 @@ pub(crate) fn graphics_state_with_ex(
         ConservativeRaster::Overestimate => {
             let triangles = matches!(
                 base.topology,
-                PrimitiveTopology::TriangleList | PrimitiveTopology::TriangleStrip
+                PrimitiveTopology::TriangleList
+                    | PrimitiveTopology::TriangleStrip
+                    | PrimitiveTopology::RectList
             );
             if !caps.conservative_rasterization
                 || (!triangles && !caps.conservative_point_and_line_rasterization)
