@@ -436,6 +436,21 @@ hardware validation evidence is on Apple Silicon). It is not general
 subgroup-size pinning without `requiredSubgroupSizeStages`, and documentation
 must not claim otherwise.
 
+#### 4.4.2 Compiler epochs
+
+`gfx10_spv` exports two `u32` semantic epoch constants from both `spirv` and
+the crate root: `SPIRV_COMPILER_EPOCH` and `SPIRV_BVH_EPOCH`. Bump
+`SPIRV_COMPILER_EPOCH` for any change that can alter a `SpirvModule`'s emitted
+words or derived fields under default `EmitOptions` (IR/CFG/ALU/memory/stage
+lowering, or refusal-to-success changes), and bump `SPIRV_BVH_EPOCH`
+additionally when `BvhMode::{StubMiss, Software}` lowering changes; host-only,
+doc-only, test-only, and refusal-message-only changes bump neither. Downstream
+caches must never use an epoch as a standalone key: always combine it with the
+input shader bytes, `Io`, `RootBlock`/bindings, wave/local-size/LDS parameters,
+and all `EmitOptions` values. `crates/gfx10-spv/src/spirv/tests/epoch.rs` pins
+golden FNV-1a-64 digests across representative stages and BVH modes to catch
+unbumped semantic drift.
+
 ### 4.5 How the writer is ordered
 
 The `Writer` appends words in call order with no per-section buffers, so

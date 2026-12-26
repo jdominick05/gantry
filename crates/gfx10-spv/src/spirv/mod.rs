@@ -145,6 +145,42 @@ pub use root::{
     StageRoot,
 };
 
+/// Semantic epoch for emitted SPIR-V under default [`EmitOptions`].
+///
+/// # Consumer contract
+///
+/// - Bump this constant for any change that can alter a [`SpirvModule`]'s
+///   emitted words or derived reflection fields under default [`EmitOptions`]
+///   (including IR, CFG, ALU, memory, or stage lowering, and refusal-to-success
+///   changes).
+/// - Bump [`SPIRV_BVH_EPOCH`] additionally when
+///   [`BvhMode::StubMiss`] or [`BvhMode::Software`] lowering changes.
+/// - Host-only, doc-only, test-only, or refusal-message-only changes bump
+///   neither constant.
+/// - Downstream caches must **never** use this epoch as a standalone key:
+///   always combine it with the input shader bytes, [`Io`],
+///   [`RootBlock`]/bindings, wave/local-size/LDS parameters, and all
+///   [`EmitOptions`] values.
+pub const SPIRV_COMPILER_EPOCH: u32 = 1;
+
+/// Semantic epoch for opt-in BVH lowering ([`BvhMode::StubMiss`] and
+/// [`BvhMode::Software`]).
+///
+/// # Consumer contract
+///
+/// - Bump this constant whenever [`BvhMode::StubMiss`] or
+///   [`BvhMode::Software`] lowering changes a [`SpirvModule`]'s emitted words
+///   or derived reflection fields (including refusal-to-success changes).
+/// - Bump [`SPIRV_COMPILER_EPOCH`] whenever default-mode emission changes;
+///   bump both if a shared change alters both default and BVH lowering.
+/// - Host-only, doc-only, test-only, or refusal-message-only changes bump
+///   neither constant.
+/// - Downstream caches must **never** use this epoch as a standalone key:
+///   always combine it with [`SPIRV_COMPILER_EPOCH`], the input shader bytes,
+///   [`Io`], [`RootBlock`]/bindings, wave/local-size/LDS parameters, and all
+///   [`EmitOptions`] values.
+pub const SPIRV_BVH_EPOCH: u32 = 1;
+
 pub(super) use entry::inline_int;
 pub(super) use writer::SAMPLER_FLOAT_ONLY;
 

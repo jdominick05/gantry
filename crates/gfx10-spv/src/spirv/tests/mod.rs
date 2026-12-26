@@ -12,6 +12,7 @@ mod cselect_bool;
 mod dedup_outline;
 mod dpp_partial;
 mod efem;
+mod epoch;
 mod gfx_int_masks;
 mod graphics;
 mod half;
