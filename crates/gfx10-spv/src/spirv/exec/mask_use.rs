@@ -559,7 +559,9 @@ pub(in crate::spirv) fn integer_mask_use(program: &Program, is_graphics: bool) -
             let Reg::S(code) = phi.reg else {
                 continue;
             };
-            if !live.contains(&phi.value) || (code >= crate::ir::VCC && !is_vcc_reg(phi.reg)) {
+            if !live.contains(&phi.value)
+                || (code >= crate::ir::VCC && !is_vcc_reg(phi.reg) && !is_exec_reg(phi.reg))
+            {
                 continue;
             }
             if ty_of(phi.value) == Ty::U32 {
