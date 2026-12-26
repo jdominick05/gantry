@@ -161,15 +161,24 @@ fn rect_list_vs() -> Vec<u32> {
     let cf1 = c_f(&mut s, 1.0);
     let cfm = c_f(&mut s, -0.5);
     let cfp = c_f(&mut s, 0.5);
+    let cfm_w10 = c_f(&mut s, -5.0);
+    let cfp_w10 = c_f(&mut s, 5.0);
+    let cf10 = c_f(&mut s, 10.0);
 
     let pos_c = s.id();
     let pos_a = s.id();
+    let pos_a_w10 = s.id();
     let pos_b = s.id();
     let uv_c = s.id();
     let uv_a = s.id();
     let uv_b = s.id();
     Spv::op(&mut s.types, 44, &[vec4_ty, pos_c, cfm, cfm, cf0, cf1]);
     Spv::op(&mut s.types, 44, &[vec4_ty, pos_a, cfp, cfm, cf0, cf1]);
+    Spv::op(
+        &mut s.types,
+        44,
+        &[vec4_ty, pos_a_w10, cfp_w10, cfm_w10, cf0, cf10],
+    );
     Spv::op(&mut s.types, 44, &[vec4_ty, pos_b, cfm, cfp, cf0, cf1]);
     Spv::op(&mut s.types, 44, &[vec2_ty, uv_c, cf0, cf0]);
     Spv::op(&mut s.types, 44, &[vec2_ty, uv_a, cf1, cf0]);
@@ -211,6 +220,7 @@ fn rect_list_vs() -> Vec<u32> {
     let perm = load_push(&mut s, c0);
     let flip = load_push(&mut s, c1);
     let flat_v0 = load_push(&mut s, c2);
+    let vary_w = load_push(&mut s, c3);
 
     let vid = s.id();
     Spv::op(&mut s.body, 61, &[u32_ty, vid, v_vid]);
@@ -240,9 +250,21 @@ fn rect_list_vs() -> Vec<u32> {
     Spv::op(&mut s.body, 170, &[bool_ty, c_eq_0, corner, c0]);
     Spv::op(&mut s.body, 170, &[bool_ty, c_eq_1, corner, c1]);
 
+    let vary_w_on = s.id();
+    let pos_a_sel = s.id();
     let pos_12 = s.id();
     let pos = s.id();
-    Spv::op(&mut s.body, 169, &[vec4_ty, pos_12, c_eq_1, pos_a, pos_b]);
+    Spv::op(&mut s.body, 171, &[bool_ty, vary_w_on, vary_w, c0]); // INotEqual
+    Spv::op(
+        &mut s.body,
+        169,
+        &[vec4_ty, pos_a_sel, vary_w_on, pos_a_w10, pos_a],
+    );
+    Spv::op(
+        &mut s.body,
+        169,
+        &[vec4_ty, pos_12, c_eq_1, pos_a_sel, pos_b],
+    );
     Spv::op(&mut s.body, 169, &[vec4_ty, pos, c_eq_0, pos_c, pos_12]);
 
     let uv_12 = s.id();
@@ -456,6 +478,7 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
                         perm: u32,
                         flip: u32,
                         flat_v0: u32,
+                        vary_w: bool,
                         indirect: bool,
                         expect_drawn: bool|
      -> Result<()> {
@@ -479,7 +502,10 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
         gpu.set_viewports(list, &[Viewport::new(0.0, 0.0, SIZE as f32, SIZE as f32)])?;
         gpu.set_scissors(list, &[ScissorRect::new(0, 0, SIZE, SIZE)])?;
         gpu.bind_graphics_pipeline(list, pipe)?;
-        gpu.set_root_constants(list, RootConstants::new(0, &[perm, flip, flat_v0, 0]))?;
+        gpu.set_root_constants(
+            list,
+            RootConstants::new(0, &[perm, flip, flat_v0, u32::from(vary_w)]),
+        )?;
         if indirect {
             gpu.draw_indirect(list, IndirectArgs::draws(indirect_addr, 1))?;
         } else {
@@ -543,6 +569,13 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
                     p == CLEAR_RGBA,
                     "{label} {qname}: expected culled clear color {CLEAR_RGBA:?}, got {p:?}"
                 );
+            } else if vary_w {
+                // Under varying w (corner A scaled by w=10), verify full NDC coverage
+                // including the extrapolated corner V3, plus flat provoking tag v[0].
+                ensure!(
+                    p[2] == flat_v0 as u8 && p[3] == 255,
+                    "{label} {qname} at ({x},{y}): got {p:?}, want b={flat_v0} a=255"
+                );
             } else {
                 let u_want = (((x as f32 + 0.5) / SIZE as f32) * 2.0 - 1.0 + 0.5) * 255.0;
                 let v_want = (((y as f32 + 0.5) / SIZE as f32) * 2.0 - 1.0 + 0.5) * 255.0;
@@ -568,6 +601,7 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
             0,
             tag,
             false,
+            false,
             true,
         )?;
         run_case(
@@ -578,6 +612,7 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
             tag,
             false,
             false,
+            false,
         )?;
         run_case(
             &format!("perm={perm} ccw_pipe flipped(drawn)"),
@@ -585,6 +620,7 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
             perm,
             1,
             tag,
+            false,
             false,
             true,
         )?;
@@ -596,10 +632,31 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
             tag,
             false,
             false,
+            false,
         )?;
     }
+    // Varying-w case: C=(-0.5,-0.5,0,1), A=(5,-5,0,10), B=(-0.5,0.5,0,1) -> V3 must land at NDC (0.5,0.5).
+    run_case(
+        "varying_w perm=0 cw_pipe",
+        pipe_cw,
+        0,
+        0,
+        219,
+        true,
+        false,
+        true,
+    )?;
     // Indirect draw with RectList.
-    run_case("indirect perm=2 cw_pipe", pipe_cw, 2, 0, 211, true, true)?;
+    run_case(
+        "indirect perm=2 cw_pipe",
+        pipe_cw,
+        2,
+        0,
+        211,
+        false,
+        true,
+        true,
+    )?;
 
     gpu.wait_idle()?;
     gpu.destroy_fence(fence);
@@ -616,7 +673,7 @@ pub(crate) fn run(device: Option<usize>, validation: bool) -> Result<()> {
     let errors = validation_errors();
     ensure!(errors == 0, "{errors} Vulkan validation error(s)");
     println!(
-        "device: {device_name} | gfxstage --rect-list PASS | 3 perms x CW/CCW cull + UV4Q + flat v[0] + draw_indirect"
+        "device: {device_name} | gfxstage --rect-list PASS | 3 perms x CW/CCW cull + UV4Q + flat v[0] + varying_w + draw_indirect"
     );
     Ok(())
 }

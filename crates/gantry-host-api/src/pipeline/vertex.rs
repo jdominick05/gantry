@@ -14,8 +14,11 @@ pub enum PrimitiveTopology {
     TriangleList,
     /// Every vertex continues a triangle strip.
     TriangleStrip,
-    /// Every three vertices `(v0, v1, v2)` define an axis-aligned or
-    /// parallelogram rectangle expanded to four vertices.
+    /// Every three vertices `(v0, v1, v2)` define a rectangle expanded to a
+    /// four-vertex strip. The right-angle corner `c` opposite the longest
+    /// projected 2D edge is emitted first, and the fourth corner is computed in
+    /// NDC as `(pos_a.xyz / pos_a.w) + (pos_b.xyz / pos_b.w) - (pos_c.xyz / pos_c.w)`
+    /// with `w = 1.0` (guarding `abs(w) > 0.0` with fallback to `pos.xyz`).
     RectList,
 }
 

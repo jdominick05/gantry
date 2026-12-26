@@ -50,15 +50,14 @@ const OP_GROUP_DECORATE: u32 = 74;
 const OP_VECTOR_SHUFFLE: u32 = 79;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_COMPOSITE_EXTRACT: u32 = 81;
-const OP_F_CONVERT: u32 = 115;
 const OP_F_ADD: u32 = 129;
 const OP_F_SUB: u32 = 131;
 const OP_F_DIV: u32 = 136;
 const OP_DOT: u32 = 148;
 const OP_LOGICAL_AND: u32 = 167;
 const OP_SELECT: u32 = 169;
-const OP_F_ORD_GREATER_THAN: u32 = 184;
-const OP_F_ORD_GREATER_THAN_EQUAL: u32 = 186;
+const OP_F_ORD_GREATER_THAN: u32 = 186;
+const OP_F_ORD_GREATER_THAN_EQUAL: u32 = 190;
 const OP_EMIT_VERTEX: u32 = 218;
 const OP_END_PRIMITIVE: u32 = 219;
 const OP_LABEL: u32 = 248;
@@ -68,12 +67,10 @@ const GLSL_STD_450_FABS: u32 = 4;
 
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
-const CAP_FLOAT16: u32 = 9;
 const CAP_CLIP_DISTANCE: u32 = 32;
 const CAP_CULL_DISTANCE: u32 = 33;
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_MULTI_VIEWPORT: u32 = 57;
-const CAP_STORAGE_INPUT_OUTPUT_16: u32 = 4433;
 
 const ADDRESSING_LOGICAL: u32 = 0;
 const MEMORY_MODEL_GLSL450: u32 = 1;
@@ -149,7 +146,6 @@ pub(crate) fn get_or_create_gs_module(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum RectListScalar {
     F32,
-    F16,
     U32,
     I32,
 }
@@ -273,6 +269,7 @@ struct ParsedModule {
     decorations: HashMap<u32, VarDecorations>,
     member_built_ins: HashMap<(u32, u32), u32>,
     member_locations: HashSet<(u32, u32)>,
+    member_flat: HashSet<(u32, u32)>,
     entry_points: Vec<ParsedEntryPoint>,
 }
 
@@ -418,6 +415,9 @@ fn parse_module(words: &[u32]) -> GpuResult<ParsedModule> {
                     DEC_LOCATION => {
                         m.member_locations.insert((st, member));
                     }
+                    DEC_FLAT => {
+                        m.member_flat.insert((st, member));
+                    }
                     _ => {}
                 }
             }
@@ -457,7 +457,6 @@ fn parse_module(words: &[u32]) -> GpuResult<ParsedModule> {
 fn classify_value_type(m: &ParsedModule, ty_id: u32) -> Option<RectListValueType> {
     let classify_scalar = |id: u32| match m.types.get(&id)? {
         ParsedType::Float { width: 32 } => Some(RectListScalar::F32),
-        ParsedType::Float { width: 16 } => Some(RectListScalar::F16),
         ParsedType::Int {
             width: 32,
             signed: false,
@@ -480,6 +479,14 @@ fn classify_value_type(m: &ParsedModule, ty_id: u32) -> Option<RectListValueType
             components: 1,
         }),
     }
+}
+
+fn is_f16_value_type(m: &ParsedModule, ty_id: u32) -> bool {
+    let scalar = match m.types.get(&ty_id) {
+        Some(&ParsedType::Vector { component, .. }) => component,
+        _ => ty_id,
+    };
+    matches!(m.types.get(&scalar), Some(&ParsedType::Float { width: 16 }))
 }
 
 fn classify_builtin(m: &ParsedModule, built_in: u32, ty_id: u32) -> GpuResult<RectListBuiltin> {
@@ -575,6 +582,14 @@ pub(crate) fn extract_rect_list_gs_key_and_vs(
             continue;
         };
         let dec = fs.decorations.get(&var_id);
+        if let Some(members) = fs.structs.get(&pointee) {
+            let var_flat = dec.is_some_and(|d| d.interp.flat);
+            let any_member_flat =
+                (0..members.len()).any(|idx| fs.member_flat.contains(&(pointee, idx as u32)));
+            if var_flat || any_member_flat {
+                return Err(GpuError::Unsupported("rect list"));
+            }
+        }
         if let Some(d) = dec {
             if d.built_in == Some(BUILTIN_PRIMITIVE_ID) {
                 let signed = match fs.types.get(&pointee) {
@@ -585,6 +600,8 @@ pub(crate) fn extract_rect_list_gs_key_and_vs(
             } else if d.interp.flat {
                 if let Some(loc) = d.location {
                     fs_flat.push((loc, d.component));
+                } else {
+                    return Err(GpuError::Unsupported("rect list"));
                 }
             }
         }
@@ -625,24 +642,34 @@ pub(crate) fn extract_rect_list_gs_key_and_vs(
             continue;
         }
         if let Some(loc) = dec.and_then(|d| d.location) {
+            if is_f16_value_type(&vs, pointee) {
+                return Err(GpuError::Unsupported("rect list"));
+            }
             let ty = classify_value_type(&vs, pointee)
                 .ok_or(GpuError::Unsupported("rect list unsupported output"))?;
             let component = dec.and_then(|d| d.component);
             if component.is_some_and(|c| c >= 4 || c + ty.components > 4) {
                 return Err(GpuError::Unsupported("rect list unsupported output"));
             }
-            let mut interp = dec.map(|d| d.interp).unwrap_or_default();
+            let vs_interp = dec.map(|d| d.interp).unwrap_or_default();
             let fs_is_flat = fs_flat.iter().any(|&(fs_loc, fs_comp)| {
                 fs_loc == loc && (fs_comp.is_none() || component.is_none() || fs_comp == component)
             });
-            if ty.scalar.is_int() || fs_is_flat {
-                interp = RectListInterp {
+            // Key Flat broadcasting to the FS input decoration (plus integer
+            // outputs, which Vulkan requires to be Flat).
+            let interp = if ty.scalar.is_int() || fs_is_flat {
+                RectListInterp {
                     flat: true,
                     no_perspective: false,
                     centroid: false,
                     sample: false,
-                };
-            }
+                }
+            } else {
+                RectListInterp {
+                    flat: false,
+                    ..vs_interp
+                }
+            };
             locations.push(RectListLocationOutput {
                 location: loc,
                 component,
@@ -851,8 +878,8 @@ struct CoreTypes {
     u32_ty: u32,
     i32_ty: u32,
     f32_ty: u32,
-    f16_ty: Option<u32>,
     vec2f_ty: u32,
+    vec3f_ty: u32,
     vec4f_ty: u32,
     c_u32: [u32; 4],
     c_f32_0: u32,
@@ -917,7 +944,6 @@ impl TypeCache {
     fn value_ty(&mut self, b: &mut SpvBuilder, core: CoreTypes, vt: RectListValueType) -> u32 {
         let scalar = match vt.scalar {
             RectListScalar::F32 => core.f32_ty,
-            RectListScalar::F16 => core.f16_ty.expect("f16 type allocated"),
             RectListScalar::U32 => core.u32_ty,
             RectListScalar::I32 => core.i32_ty,
         };
@@ -1039,23 +1065,11 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
     let uses_viewport = all_builtins
         .clone()
         .any(|k| matches!(k, RectListBuiltin::ViewportIndex { .. }));
-    let uses_f16 = key
-        .locations
-        .iter()
-        .any(|o| o.ty.scalar == RectListScalar::F16);
     let uses_sample = key.locations.iter().any(|o| o.interp.sample);
 
     // Capabilities
     SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
     SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_GEOMETRY]);
-    if uses_f16 {
-        SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_FLOAT16]);
-        SpvBuilder::emit(
-            &mut b.capabilities,
-            OP_CAPABILITY,
-            &[CAP_STORAGE_INPUT_OUTPUT_16],
-        );
-    }
     if uses_clip {
         SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_CLIP_DISTANCE]);
     }
@@ -1092,12 +1106,8 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_INT, &[u32_ty, 32, 0]);
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_INT, &[i32_ty, 32, 1]);
     SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[f32_ty, 32]);
-    let f16_ty = uses_f16.then(|| {
-        let id = b.id();
-        SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[id, 16]);
-        id
-    });
     let vec2f_ty = tc.vector(&mut b, f32_ty, 2);
+    let vec3f_ty = tc.vector(&mut b, f32_ty, 3);
     let vec4f_ty = tc.vector(&mut b, f32_ty, 4);
     let c_u32 = [
         tc.u32_const(&mut b, u32_ty, 0),
@@ -1121,8 +1131,8 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
         u32_ty,
         i32_ty,
         f32_ty,
-        f16_ty,
         vec2f_ty,
+        vec3f_ty,
         vec4f_ty,
         c_u32,
         c_f32_0,
@@ -1352,12 +1362,6 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
     let in_f32_ptr = tc.pointer(&mut b, STORAGE_INPUT, core.f32_ty);
     let out_f32_ptr = tc.pointer(&mut b, STORAGE_OUTPUT, core.f32_ty);
     let out_vec4_ptr = tc.pointer(&mut b, STORAGE_OUTPUT, core.vec4f_ty);
-    let f32_vec_tys: [u32; 4] = [
-        core.f32_ty,
-        core.vec2f_ty,
-        tc.vector(&mut b, core.f32_ty, 3),
-        core.vec4f_ty,
-    ];
 
     // Function header
     SpvBuilder::emit(
@@ -1406,15 +1410,19 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
         }
     }
 
-    // Project p_i = pos_i.xy / (abs(pos_i.w) > 0.0 ? pos_i.w : 1.0).
+    // Project ndc_i = pos_i.xyz / (abs(pos_i.w) > 0.0 ? pos_i.w : 1.0), and
+    // use proj_i = ndc_i.xy for corner selection so both corner choice and the
+    // fourth-corner Position are consistent when w varies across vertices.
+    let mut ndc = [0u32; 3];
     let mut proj = [0u32; 3];
     for i in 0..3 {
         let w = b.id();
         let abs_w = b.id();
         let w_ok = b.id();
         let safe_w = b.id();
-        let w_vec = b.id();
-        let xy = b.id();
+        let w_vec3 = b.id();
+        let xyz = b.id();
+        let ndc_i = b.id();
         let p = b.id();
         SpvBuilder::emit(
             &mut b.body,
@@ -1439,14 +1447,20 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
         SpvBuilder::emit(
             &mut b.body,
             OP_COMPOSITE_CONSTRUCT,
-            &[core.vec2f_ty, w_vec, safe_w, safe_w],
+            &[core.vec3f_ty, w_vec3, safe_w, safe_w, safe_w],
         );
         SpvBuilder::emit(
             &mut b.body,
             OP_VECTOR_SHUFFLE,
-            &[core.vec2f_ty, xy, pos_in[i], pos_in[i], 0, 1],
+            &[core.vec3f_ty, xyz, pos_in[i], pos_in[i], 0, 1, 2],
         );
-        SpvBuilder::emit(&mut b.body, OP_F_DIV, &[core.vec2f_ty, p, xy, w_vec]);
+        SpvBuilder::emit(&mut b.body, OP_F_DIV, &[core.vec3f_ty, ndc_i, xyz, w_vec3]);
+        SpvBuilder::emit(
+            &mut b.body,
+            OP_VECTOR_SHUFFLE,
+            &[core.vec2f_ty, p, ndc_i, ndc_i, 0, 1],
+        );
+        ndc[i] = ndc_i;
         proj[i] = p;
     }
 
@@ -1490,6 +1504,43 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
         &[core.bool_ty, cond1, d02, d01],
     );
 
+    // Keep original clip-space positions for (c, a, b) and place the fourth
+    // corner at NDC (ndc_a + ndc_b - ndc_c, 1.0) so varying w stays exact.
+    let [pos_c, pos_a, pos_b] = emit_select_corners(&mut b, core.vec4f_ty, cond0, cond1, pos_in);
+    let [_, _, _, ndc_3] = emit_extrapolate_float(&mut b, core.vec3f_ty, cond0, cond1, ndc);
+    let pos_3_x = b.id();
+    let pos_3_y = b.id();
+    let pos_3_z = b.id();
+    let pos_3 = b.id();
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[core.f32_ty, pos_3_x, ndc_3, 0],
+    );
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[core.f32_ty, pos_3_y, ndc_3, 1],
+    );
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[core.f32_ty, pos_3_z, ndc_3, 2],
+    );
+    SpvBuilder::emit(
+        &mut b.body,
+        OP_COMPOSITE_CONSTRUCT,
+        &[
+            core.vec4f_ty,
+            pos_3,
+            pos_3_x,
+            pos_3_y,
+            pos_3_z,
+            core.c_f32_1,
+        ],
+    );
+    let pos_values = [pos_c, pos_a, pos_b, pos_3];
+
     let mut emits: Vec<OutEmit> = Vec::new();
 
     // Prepare block built-ins.
@@ -1497,13 +1548,11 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
         for (idx_c, kind, mty) in members {
             match kind {
                 RectListBuiltin::Position => {
-                    let values =
-                        emit_extrapolate_float(&mut b, core.vec4f_ty, cond0, cond1, pos_in);
                     emits.push(OutEmit::ScalarOrVec {
                         target: out_var,
                         member: Some(idx_c),
                         ptr_ty: out_vec4_ptr,
-                        values,
+                        values: pos_values,
                     });
                 }
                 RectListBuiltin::Layer { .. } | RectListBuiltin::ViewportIndex { .. } => {
@@ -1557,12 +1606,11 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
     for (kind, in_var, out_var, val_ty) in bare_vars {
         match kind {
             RectListBuiltin::Position => {
-                let values = emit_extrapolate_float(&mut b, core.vec4f_ty, cond0, cond1, pos_in);
                 emits.push(OutEmit::ScalarOrVec {
                     target: out_var,
                     member: None,
                     ptr_ty: out_vec4_ptr,
-                    values,
+                    values: pos_values,
                 });
             }
             RectListBuiltin::Layer { .. } | RectListBuiltin::ViewportIndex { .. } => {
@@ -1654,26 +1702,7 @@ pub(crate) fn synthesize_rect_list_gs(key: &RectListGsKey) -> Vec<u32> {
                 SpvBuilder::emit(&mut b.body, OP_LOAD, &[val_ty, val, ptr]);
                 v[i] = val;
             }
-            let values = if loc.ty.scalar == RectListScalar::F16 {
-                // Keep exact original f16 values for (c, a, b), extrapolate v3 in f32.
-                let [vc, va, vb] = emit_select_corners(&mut b, val_ty, cond0, cond1, v);
-                let f32_ty = f32_vec_tys[(loc.ty.components - 1) as usize];
-                let mut conv = [0u32; 3];
-                for (dst, src) in conv.iter_mut().zip([vc, va, vb]) {
-                    let id = b.id();
-                    SpvBuilder::emit(&mut b.body, OP_F_CONVERT, &[f32_ty, id, src]);
-                    *dst = id;
-                }
-                let ab = b.id();
-                let v3_f32 = b.id();
-                let v3_f16 = b.id();
-                SpvBuilder::emit(&mut b.body, OP_F_ADD, &[f32_ty, ab, conv[1], conv[2]]);
-                SpvBuilder::emit(&mut b.body, OP_F_SUB, &[f32_ty, v3_f32, ab, conv[0]]);
-                SpvBuilder::emit(&mut b.body, OP_F_CONVERT, &[val_ty, v3_f16, v3_f32]);
-                [vc, va, vb, v3_f16]
-            } else {
-                emit_extrapolate_float(&mut b, val_ty, cond0, cond1, v)
-            };
+            let values = emit_extrapolate_float(&mut b, val_ty, cond0, cond1, v);
             emits.push(OutEmit::ScalarOrVec {
                 target: out_var,
                 member: None,
@@ -1871,14 +1900,6 @@ mod tests {
         SpvBuilder::emit(&mut b.types_consts, OP_TYPE_INT, &[i32_ty, 32, 1]);
         SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[f32_ty, 32]);
         SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
-        let f16_ty = loc_outputs
-            .iter()
-            .any(|o| o.1.scalar == RectListScalar::F16)
-            .then(|| {
-                let id = b.id();
-                SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[id, 16]);
-                id
-            });
         let core = CoreTypes {
             void_ty,
             fn_ty,
@@ -1886,8 +1907,8 @@ mod tests {
             u32_ty,
             i32_ty,
             f32_ty,
-            f16_ty,
             vec2f_ty: 0,
+            vec3f_ty: 0,
             vec4f_ty: vec4_ty,
             c_u32: [0; 4],
             c_f32_0: 0,
@@ -2031,7 +2052,7 @@ mod tests {
                 },
             ),
             (
-                "flat_u32_and_i32_and_f16",
+                "flat_u32_and_i32",
                 RectListGsKey {
                     block_builtins: vec![RectListBuiltin::Position],
                     bare_builtins: vec![],
@@ -2059,15 +2080,6 @@ mod tests {
                                 flat: true,
                                 ..Default::default()
                             },
-                        },
-                        RectListLocationOutput {
-                            location: 2,
-                            component: None,
-                            ty: RectListValueType {
-                                scalar: RectListScalar::F16,
-                                components: 2,
-                            },
-                            interp: RectListInterp::default(),
                         },
                     ],
                     fs_primitive_id: None,
@@ -2184,6 +2196,153 @@ mod tests {
         let key_block = extract_rect_list_gs_key(&vs_block, "main", &fs, "main").unwrap();
         assert_eq!(key_block.block_builtins, vec![RectListBuiltin::Position]);
         assert!(key_block.bare_builtins.is_empty());
+
+        // VS-only Flat on float with non-Flat FS must NOT force flat broadcast.
+        let fs_smooth = minimal_fs_words(None, None);
+        let vs_flat_float = minimal_vs_words(
+            false,
+            None,
+            &[(
+                0,
+                RectListValueType {
+                    scalar: RectListScalar::F32,
+                    components: 4,
+                },
+                RectListInterp {
+                    flat: true,
+                    ..Default::default()
+                },
+            )],
+        );
+        let key_smooth =
+            extract_rect_list_gs_key(&vs_flat_float, "main", &fs_smooth, "main").unwrap();
+        assert!(
+            !key_smooth.locations[0].interp.flat,
+            "Flat broadcast must be keyed to FS input decoration for floats"
+        );
+    }
+
+    #[test]
+    fn extractor_fails_closed_on_f16_outputs_and_fs_flat_struct() {
+        let fs = minimal_fs_words(None, None);
+        // F16 scalar and vector location outputs must fail closed with Unsupported("rect list").
+        for components in [1u32, 2] {
+            let mut b = SpvBuilder::new();
+            SpvBuilder::emit(&mut b.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+            let main_id = b.id();
+            let void_ty = b.id();
+            let fn_ty = b.id();
+            let f32_ty = b.id();
+            let f16_ty = b.id();
+            let vec4_ty = b.id();
+            let out_ty = if components == 1 {
+                f16_ty
+            } else {
+                let id = b.id();
+                SpvBuilder::emit(
+                    &mut b.types_consts,
+                    OP_TYPE_VECTOR,
+                    &[id, f16_ty, components],
+                );
+                id
+            };
+            let pos_ptr = b.id();
+            let out_ptr = b.id();
+            let pos_var = b.id();
+            let out_var = b.id();
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VOID, &[void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[f32_ty, 32]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_FLOAT, &[f16_ty, 16]);
+            SpvBuilder::emit(&mut b.types_consts, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[pos_ptr, STORAGE_OUTPUT, vec4_ty],
+            );
+            SpvBuilder::emit(
+                &mut b.types_consts,
+                OP_TYPE_POINTER,
+                &[out_ptr, STORAGE_OUTPUT, out_ty],
+            );
+            SpvBuilder::emit(
+                &mut b.globals,
+                OP_VARIABLE,
+                &[pos_ptr, pos_var, STORAGE_OUTPUT],
+            );
+            SpvBuilder::emit(
+                &mut b.globals,
+                OP_VARIABLE,
+                &[out_ptr, out_var, STORAGE_OUTPUT],
+            );
+            SpvBuilder::emit(
+                &mut b.decorations,
+                OP_DECORATE,
+                &[pos_var, DEC_BUILT_IN, BUILTIN_POSITION],
+            );
+            SpvBuilder::emit(&mut b.decorations, OP_DECORATE, &[out_var, DEC_LOCATION, 0]);
+            let mut ep = vec![MODEL_VERTEX, main_id];
+            ep.extend(SpvBuilder::pack_str("main"));
+            ep.extend_from_slice(&[pos_var, out_var]);
+            SpvBuilder::emit(&mut b.entry_points, OP_ENTRY_POINT, &ep);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION, &[void_ty, main_id, 0, fn_ty]);
+            let lbl = b.id();
+            SpvBuilder::emit(&mut b.body, OP_LABEL, &[lbl]);
+            SpvBuilder::emit(&mut b.body, OP_RETURN, &[]);
+            SpvBuilder::emit(&mut b.body, OP_FUNCTION_END, &[]);
+            assert_eq!(
+                extract_rect_list_gs_key(&b.finish(), "main", &fs, "main"),
+                Err(GpuError::Unsupported("rect list")),
+                "F16 components={components} must fail closed"
+            );
+        }
+
+        // FS input struct member with Flat decoration must fail closed.
+        let vs = minimal_vs_words(false, None, &[]);
+        let mut fb = SpvBuilder::new();
+        SpvBuilder::emit(&mut fb.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+        let main_id = fb.id();
+        let void_ty = fb.id();
+        let fn_ty = fb.id();
+        let f32_ty = fb.id();
+        let vec4_ty = fb.id();
+        let st_ty = fb.id();
+        let ptr_ty = fb.id();
+        let var_id = fb.id();
+        SpvBuilder::emit(&mut fb.types_consts, OP_TYPE_VOID, &[void_ty]);
+        SpvBuilder::emit(&mut fb.types_consts, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+        SpvBuilder::emit(&mut fb.types_consts, OP_TYPE_FLOAT, &[f32_ty, 32]);
+        SpvBuilder::emit(&mut fb.types_consts, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
+        SpvBuilder::emit(&mut fb.types_consts, OP_TYPE_STRUCT, &[st_ty, vec4_ty]);
+        SpvBuilder::emit(
+            &mut fb.types_consts,
+            OP_TYPE_POINTER,
+            &[ptr_ty, STORAGE_INPUT, st_ty],
+        );
+        SpvBuilder::emit(
+            &mut fb.globals,
+            OP_VARIABLE,
+            &[ptr_ty, var_id, STORAGE_INPUT],
+        );
+        SpvBuilder::emit(&mut fb.decorations, OP_DECORATE, &[var_id, DEC_LOCATION, 0]);
+        SpvBuilder::emit(
+            &mut fb.decorations,
+            OP_MEMBER_DECORATE,
+            &[st_ty, 0, DEC_FLAT],
+        );
+        let mut ep = vec![MODEL_FRAGMENT, main_id];
+        ep.extend(SpvBuilder::pack_str("main"));
+        ep.push(var_id);
+        SpvBuilder::emit(&mut fb.entry_points, OP_ENTRY_POINT, &ep);
+        SpvBuilder::emit(&mut fb.body, OP_FUNCTION, &[void_ty, main_id, 0, fn_ty]);
+        let lbl = fb.id();
+        SpvBuilder::emit(&mut fb.body, OP_LABEL, &[lbl]);
+        SpvBuilder::emit(&mut fb.body, OP_RETURN, &[]);
+        SpvBuilder::emit(&mut fb.body, OP_FUNCTION_END, &[]);
+        assert_eq!(
+            extract_rect_list_gs_key(&vs, "main", &fb.finish(), "main"),
+            Err(GpuError::Unsupported("rect list"))
+        );
     }
 
     #[test]
