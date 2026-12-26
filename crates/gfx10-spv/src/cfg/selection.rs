@@ -573,6 +573,7 @@ pub(super) fn allocate_selection_merge(
     // branch into the loop past its header.
     let mut b1_loops: Vec<usize> = Vec::new();
     let mut b1_dispatch_loops: Vec<usize> = Vec::new();
+    let mut b1_dispatch_via_outer: Vec<(usize, usize)> = Vec::new();
     for (which, lp) in plan.loops.iter().enumerate() {
         if to_return {
             // In front of the virtual exit a loop wholly inside the
@@ -623,6 +624,31 @@ pub(super) fn allocate_selection_merge(
                 && join == Some(merge)
             {
                 b1_dispatch_loops.push(which);
+                continue;
+            }
+            if header_in
+                && body_in
+                && join.is_none()
+                && lp_merge.to_unreachable
+                && !lp_merge.to_return
+                && let Some(outer_idx) = plan.immediate_outer_loop(which)
+                && {
+                    let outer = &plan.loops[outer_idx];
+                    (!outer.synthetic || outer.successors.len() == 1)
+                        && !outer.body[outer.after]
+                        && outer.after == merge
+                        && region[outer.header]
+                        && outer
+                            .body
+                            .iter()
+                            .zip(&region)
+                            .all(|(&in_body, &in_region)| !in_body || in_region)
+                        && lp.successors.iter().all(|&s| {
+                            s == merge || region[s] || s == outer.header || s == outer.after
+                        })
+                }
+            {
+                b1_dispatch_via_outer.push((which, outer_idx));
                 continue;
             }
             if lp.successors.contains(&merge) || join == Some(merge) {
@@ -730,6 +756,12 @@ pub(super) fn allocate_selection_merge(
             return Err(unsupported(offset, nest));
         }
         b1_outermost.push((which, node));
+    }
+    for &(which, outer_idx) in &b1_dispatch_via_outer {
+        let Some(&(_, outermost)) = b1_outermost.iter().find(|&&(w, _)| w == outer_idx) else {
+            return Err(unsupported(offset, "loop exit dispatch does not nest"));
+        };
+        b1_outermost.push((which, outermost));
     }
     // The arm edges to the merge (the header's own direct edge
     // included): each must branch straight to the merge block today,
@@ -974,6 +1006,62 @@ pub(super) fn allocate_selection_merge(
                     };
                     if plan.retarget.contains_key(&(from, merge)) {
                         return Err(unsupported(offset, "selection merge is shared"));
+                    }
+                    let via_outer = b1_dispatch_via_outer.iter().any(|&(w, _)| w == which);
+                    if via_outer {
+                        let expected_node = plan.loops[which].merge;
+                        if plan.exit_parent.get(&(from, merge)) != Some(&expected_node) {
+                            return Err(unsupported(offset, "selection merge is shared"));
+                        }
+                        match plan.merge_block(outermost).next {
+                            Target::Block(block) if block == merge => {
+                                b1_fresh_edges.push(from);
+                                if !b1_fresh_merges.contains(&outermost) {
+                                    b1_fresh_merges.push(outermost);
+                                }
+                                if !from_merges.contains(&outermost) {
+                                    from_merges.push(outermost);
+                                }
+                            }
+                            Target::Merge(imm) => {
+                                let Some(before) = chaining(imm) else {
+                                    return Err(unsupported(offset, "selection merge is shared"));
+                                };
+                                let Some(last) = chain_last(imm) else {
+                                    return Err(unsupported(offset, "selection merge is shared"));
+                                };
+                                if before {
+                                    if !chain_after.is_empty()
+                                        || chain_before.is_some_and(|existing| existing != imm)
+                                    {
+                                        return Err(unsupported(
+                                            offset,
+                                            "selection merge is shared",
+                                        ));
+                                    }
+                                    chain_before = Some(imm);
+                                    if !descendant_b1_merges.contains(&outermost) {
+                                        descendant_b1_merges.push(outermost);
+                                    }
+                                    if !from_merges.contains(&outermost) {
+                                        from_merges.push(outermost);
+                                    }
+                                } else {
+                                    if chain_before.is_some() || !chain_descends_from(imm) {
+                                        return Err(unsupported(
+                                            offset,
+                                            "selection merge is shared",
+                                        ));
+                                    }
+                                    ancestor_edges.push(from);
+                                    if !chain_after.contains(&last) {
+                                        chain_after.push(last);
+                                    }
+                                }
+                            }
+                            _ => return Err(unsupported(offset, "selection merge is shared")),
+                        }
+                        continue;
                     }
                     match plan.exit_parent.get(&(from, merge)) {
                         Some(&last) if last == outermost => {

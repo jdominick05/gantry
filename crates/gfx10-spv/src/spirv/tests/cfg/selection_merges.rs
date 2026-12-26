@@ -1415,3 +1415,383 @@ fn a_virtual_exit_selection_with_a_multi_exit_loop_in_its_arm_executes() {
         );
     }
 }
+
+#[test]
+fn mirrored_latch_unsplit_machine_code_executes_all_paths() {
+    // gantry#201: unsplit 16-block CFG (b4 == b17, b11 == b16 before
+    // `ir::split_irreducible`). With the cyclic-latch avoidance heuristic in
+    // `split_irreducible`, the acyclic b5..b10 path is cloned instead of
+    // {b11, b4}, producing one single-exit loop at b11 and valid SPIR-V.
+    const S_CMP_LT_U32_S7_S1: u32 = 0xBF0A_0107;
+    let mut words: Vec<u32> = Vec::new();
+    let mut marks: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut patches: Vec<(usize, &'static str, fn(i16) -> u32)> = Vec::new();
+    let emit_br = |words: &mut Vec<u32>,
+                   patches: &mut Vec<(usize, &'static str, fn(i16) -> u32)>,
+                   label: &'static str,
+                   enc: fn(i16) -> u32| {
+        let pos = words.len();
+        words.push(0);
+        patches.push((pos, label, enc));
+    };
+
+    // b0: init s5=0, s6=0, s7=0; if s0 == 0 -> b15
+    marks.insert("b0", words.len());
+    words.extend([
+        s_mov_imm(5, 0),
+        s_mov_imm(6, 0),
+        s_mov_imm(7, 0),
+        s_cmp_eq_imm(0, 0),
+    ]);
+    emit_br(&mut words, &mut patches, "b15", s_cbranch_scc1);
+
+    // b1: s5 += 1; if s0 == 1 -> b12
+    marks.insert("b1", words.len());
+    words.extend([s_add_u32_imm(5, 5, 1), s_cmp_eq_imm(0, 1)]);
+    emit_br(&mut words, &mut patches, "b12", s_cbranch_scc1);
+
+    // b2: if s0 == 2 -> b5 (direct outer body)
+    marks.insert("b2", words.len());
+    words.push(s_cmp_eq_imm(0, 2));
+    emit_br(&mut words, &mut patches, "b5", s_cbranch_scc1);
+
+    // b3: s5 += 4; -> b11
+    marks.insert("b3", words.len());
+    words.push(s_add_u32_imm(5, 5, 4));
+    emit_br(&mut words, &mut patches, "b11", s_branch);
+
+    // b4: s7 += 1; s5 += 10; if s7 == 1 -> b11; else -> b5
+    marks.insert("b4", words.len());
+    words.extend([
+        s_add_u32_imm(7, 7, 1),
+        s_add_u32_imm(5, 5, 10),
+        s_cmp_eq_imm(7, 1),
+    ]);
+    emit_br(&mut words, &mut patches, "b11", s_cbranch_scc1);
+    emit_br(&mut words, &mut patches, "b5", s_branch);
+
+    // b5..b9 -> b10 -> b11 (matching the issue's 5-block chain topology)
+    marks.insert("b5", words.len());
+    words.extend([s_add_u32_imm(6, 6, 1), s_cmp_eq_imm(6, 1)]);
+    emit_br(&mut words, &mut patches, "b10", s_cbranch_scc1);
+    marks.insert("b6", words.len());
+    words.extend([s_add_u32_imm(5, 5, 2), s_cmp_eq_imm(6, 2)]);
+    emit_br(&mut words, &mut patches, "b10", s_cbranch_scc1);
+    marks.insert("b7", words.len());
+    words.extend([s_add_u32_imm(5, 5, 3), s_cmp_eq_imm(6, 3)]);
+    emit_br(&mut words, &mut patches, "b10", s_cbranch_scc1);
+    marks.insert("b8", words.len());
+    words.extend([s_add_u32_imm(5, 5, 5), s_cmp_eq_imm(6, 4)]);
+    emit_br(&mut words, &mut patches, "b10", s_cbranch_scc1);
+    marks.insert("b9", words.len());
+    words.push(s_add_u32_imm(5, 5, 7));
+    emit_br(&mut words, &mut patches, "b10", s_branch);
+
+    // b10: s5 += 1; -> b11
+    marks.insert("b10", words.len());
+    words.push(s_add_u32_imm(5, 5, 1));
+    emit_br(&mut words, &mut patches, "b11", s_branch);
+
+    // b11: if s7 < s1 -> b4; else -> b12
+    marks.insert("b11", words.len());
+    words.push(S_CMP_LT_U32_S7_S1);
+    emit_br(&mut words, &mut patches, "b4", s_cbranch_scc1);
+
+    // b12: if s0 == 3 -> b13 (s5 += 100); else -> b14
+    marks.insert("b12", words.len());
+    words.push(s_cmp_lg_imm(0, 3));
+    emit_br(&mut words, &mut patches, "b14", s_cbranch_scc1);
+
+    marks.insert("b13", words.len());
+    words.push(s_add_u32_imm(5, 5, 50));
+
+    marks.insert("b14", words.len());
+    words.push(s_add_u32_imm(5, 5, 0));
+
+    marks.insert("b15", words.len());
+    words.extend(STORE_S5);
+    words.push(S_ENDPGM);
+
+    for (pos, label, enc) in patches {
+        let target = marks[label] as i16;
+        words[pos] = enc(target - (pos as i16 + 1));
+    }
+
+    let model = |s0: u32, s1: u32| -> u32 {
+        let (mut s5, mut s6, mut s7) = (0u32, 0u32, 0u32);
+        if s0 == 0 {
+            return s5;
+        }
+        s5 += 1;
+        if s0 == 1 {
+            return s5;
+        }
+        let mut go_b5 = s0 == 2;
+        if !go_b5 {
+            s5 += 4;
+        }
+        loop {
+            if go_b5 {
+                s6 += 1;
+                if s6 != 1 {
+                    s5 += 2;
+                    if s6 != 2 {
+                        s5 += 3;
+                        if s6 != 3 {
+                            s5 += 5;
+                            if s6 != 4 {
+                                s5 += 7;
+                            }
+                        }
+                    }
+                }
+                s5 += 1;
+                go_b5 = false;
+            }
+            if s7 < s1 {
+                s7 += 1;
+                s5 += 10;
+                if s7 == 1 {
+                    continue;
+                }
+                go_b5 = true;
+                continue;
+            }
+            break;
+        }
+        if s0 == 3 {
+            s5 += 50;
+        }
+        s5
+    };
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("structured");
+    assert_eq!(plan.loops.len(), 1, "single-exit natural loop at b11");
+    let module = emit_split("mirrored_latch_unsplit_g201", &program);
+    for (s0, s1) in [
+        (0u32, 0u32),
+        (1, 0),
+        (2, 0), // b2 -> b5 -> ... -> b11 -> b12
+        (2, 1), // b2 -> b5 -> ... -> b11 -> b4 -> b11 -> b12
+        (2, 2), // b2 -> b5 -> ... -> b11 -> b4 -> b5 -> ... -> b12
+        (3, 0), // b2 -> b3 -> b11 -> b12
+        (3, 1), // b2 -> b3 -> b11 -> b4 -> b11 -> b12
+        (3, 2), // b2 -> b3 -> b11 -> b4 -> b5 -> ... -> b11 -> b12
+        (3, 3), // b2 -> b3 -> b11 -> b4 -> b11 -> b4 -> b5 -> ... -> b4 -> b5 -> ... -> b12
+    ] {
+        assert_eq!(
+            run_cfg_shader(&module, s0, s1),
+            Some(model(s0, s1)),
+            "s0={s0} s1={s1}"
+        );
+    }
+}
+
+#[test]
+fn to_unreachable_inner_dispatch_via_outer_b1_executes_all_paths() {
+    // Directly exercises the `cfg/selection.rs` `b1_dispatch_via_outer` path
+    // and `cfg/dispatch.rs` `exit_parent` chain walk: `b2`'s selection region
+    // contains a single-exit synthetic outer loop `b5` (`after == b12`) wrapping
+    // a `to_unreachable` multi-exit inner loop `b11` (`successors = [b5, b12]`),
+    // plus a mirrored multi-exit loop `b16` whose second exit enters a private
+    // copy `b5'` of the same outer/inner loop pair.
+    const S_CMP_LT_U32_S7_S1: u32 = 0xBF0A_0107;
+    let mut words: Vec<u32> = Vec::new();
+    let mut marks: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut patches: Vec<(usize, &'static str, fn(i16) -> u32)> = Vec::new();
+    let emit_br = |words: &mut Vec<u32>,
+                   patches: &mut Vec<(usize, &'static str, fn(i16) -> u32)>,
+                   label: &'static str,
+                   enc: fn(i16) -> u32| {
+        let pos = words.len();
+        words.push(0);
+        patches.push((pos, label, enc));
+    };
+
+    // b0: init s5=0, s6=0, s7=0; if s0 == 0 -> b15
+    words.extend([
+        s_mov_imm(5, 0),
+        s_mov_imm(6, 0),
+        s_mov_imm(7, 0),
+        s_cmp_eq_imm(0, 0),
+    ]);
+    emit_br(&mut words, &mut patches, "b15", s_cbranch_scc1);
+
+    // b1: s5 += 1; if s0 == 1 -> b12
+    words.extend([s_add_u32_imm(5, 5, 1), s_cmp_eq_imm(0, 1)]);
+    emit_br(&mut words, &mut patches, "b12", s_cbranch_scc1);
+
+    // b2: if s0 == 2 -> b5, else b3
+    marks.insert("b2", words.len());
+    words.push(s_cmp_eq_imm(0, 2));
+    emit_br(&mut words, &mut patches, "b5", s_cbranch_scc1);
+
+    // b3: s5 += 4; -> b16
+    words.push(s_add_u32_imm(5, 5, 4));
+    emit_br(&mut words, &mut patches, "b16", s_branch);
+
+    // b4: s7 += 1; s5 += 10; if s7 == 1 -> b11; fallthrough -> b5
+    marks.insert("b4", words.len());
+    words.extend([
+        s_add_u32_imm(7, 7, 1),
+        s_add_u32_imm(5, 5, 10),
+        s_cmp_eq_imm(7, 1),
+    ]);
+    emit_br(&mut words, &mut patches, "b11", s_cbranch_scc1);
+
+    // b5 (outer loop 1): s6 += 1; s5 += 3; -> b11
+    marks.insert("b5", words.len());
+    words.extend([s_add_u32_imm(6, 6, 1), s_add_u32_imm(5, 5, 3)]);
+    emit_br(&mut words, &mut patches, "b11", s_branch);
+
+    // b16 (mirrored loop): if !(s7 < s1) -> b12; fallthrough -> b17
+    marks.insert("b16", words.len());
+    words.push(S_CMP_LT_U32_S7_S1);
+    emit_br(&mut words, &mut patches, "b12", s_cbranch_scc0);
+
+    // b17: s7 += 1; s5 += 10; if s7 == 1 -> b16; fallthrough -> b5_priv
+    marks.insert("b17", words.len());
+    words.extend([
+        s_add_u32_imm(7, 7, 1),
+        s_add_u32_imm(5, 5, 10),
+        s_cmp_eq_imm(7, 1),
+    ]);
+    emit_br(&mut words, &mut patches, "b16", s_cbranch_scc1);
+
+    // b5_priv (private outer loop): s6 += 1; s5 += 3; -> b11_priv
+    marks.insert("b5_priv", words.len());
+    words.extend([s_add_u32_imm(6, 6, 1), s_add_u32_imm(5, 5, 3)]);
+    emit_br(&mut words, &mut patches, "b11_priv", s_branch);
+
+    // b11_priv: if !(s7 < s1) -> b12; fallthrough -> b4_priv
+    marks.insert("b11_priv", words.len());
+    words.push(S_CMP_LT_U32_S7_S1);
+    emit_br(&mut words, &mut patches, "b12", s_cbranch_scc0);
+
+    // b4_priv: s7 += 1; s5 += 10; -> b5_priv (since s7 >= 2 after b17)
+    marks.insert("b4_priv", words.len());
+    words.extend([s_add_u32_imm(7, 7, 1), s_add_u32_imm(5, 5, 10)]);
+    emit_br(&mut words, &mut patches, "b5_priv", s_branch);
+
+    // b11 (to_unreachable inner loop 1): if s7 < s1 -> b4; fallthrough -> b12
+    marks.insert("b11", words.len());
+    words.push(S_CMP_LT_U32_S7_S1);
+    emit_br(&mut words, &mut patches, "b4", s_cbranch_scc1);
+
+    // b12: if s0 == 3 -> b13 (s5 += 50); else -> b14 -> b15
+    marks.insert("b12", words.len());
+    words.push(s_cmp_lg_imm(0, 3));
+    emit_br(&mut words, &mut patches, "b14", s_cbranch_scc1);
+    words.push(s_add_u32_imm(5, 5, 50));
+
+    marks.insert("b14", words.len());
+    words.push(s_add_u32_imm(5, 5, 0));
+
+    marks.insert("b15", words.len());
+    words.extend(STORE_S5);
+    words.push(S_ENDPGM);
+
+    for (pos, label, enc) in patches {
+        let target = marks[label] as i16;
+        words[pos] = enc(target - (pos as i16 + 1));
+    }
+
+    let model = |s0: u32, s1: u32| -> u32 {
+        let (mut s5, mut s7) = (0u32, 0u32);
+        if s0 == 0 {
+            return s5;
+        }
+        s5 += 1;
+        if s0 == 1 {
+            return s5;
+        }
+        let mut go_b5 = s0 == 2;
+        if !go_b5 {
+            s5 += 4;
+        }
+        loop {
+            if go_b5 {
+                s5 += 3;
+                go_b5 = false;
+            }
+            if s7 < s1 {
+                s7 += 1;
+                s5 += 10;
+                if s7 == 1 {
+                    continue;
+                }
+                go_b5 = true;
+                continue;
+            }
+            break;
+        }
+        if s0 == 3 {
+            s5 += 50;
+        }
+        s5
+    };
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("structured");
+    let at = |byte_off: usize| {
+        program
+            .blocks
+            .iter()
+            .position(|b| b.offset == byte_off)
+            .expect("block offset")
+    };
+    let b2 = at(marks["b2"] * 4);
+    let b5 = at(marks["b5"] * 4);
+    let b11 = at(marks["b11"] * 4);
+    let b12 = at(marks["b12"] * 4);
+    let sel = plan
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(b2) && m.after == b12)
+        .expect("synthetic selection merge at b2");
+    let outer_merge = plan
+        .loops
+        .iter()
+        .find(|lp| lp.header == b5)
+        .expect("outer")
+        .merge;
+    let inner_merge = plan
+        .loops
+        .iter()
+        .find(|lp| lp.header == b11)
+        .expect("inner")
+        .merge;
+    assert!(plan.merge_block(inner_merge).to_unreachable);
+    assert!(sel.from_merges.contains(&outer_merge));
+    assert!(!sel.from_merges.contains(&inner_merge));
+    assert_eq!(
+        plan.merge_block(outer_merge).next,
+        crate::cfg::Target::Merge(sel.node)
+    );
+    assert!(
+        plan.merge_block(outer_merge)
+            .from_merges
+            .contains(&inner_merge)
+    );
+    assert_eq!(plan.exit_merge(b11, b12), Some(sel.node));
+
+    let module = emit_split("to_unreachable_inner_dispatch_via_outer_b1", &program);
+    for (s0, s1) in [
+        (0u32, 0u32),
+        (1, 0),
+        (2, 0), // b2 -> b5 -> b11 -> b12
+        (2, 1), // b2 -> b5 -> b11 -> b4 -> b11 -> b12
+        (2, 2), // b2 -> b5 -> b11 -> b4 -> b5 -> b11 -> b12
+        (3, 0), // b2 -> b3 -> b16 -> b12
+        (3, 1), // b2 -> b3 -> b16 -> b17 -> b16 -> b12
+        (3, 2), // b2 -> b3 -> b16 -> b17 -> b5_priv -> b11_priv -> b12
+        (3, 3), // b2 -> b3 -> b16 -> b17 -> b5_priv -> b11_priv -> b4_priv -> b5_priv -> ... -> b12
+    ] {
+        assert_eq!(
+            run_cfg_shader(&module, s0, s1),
+            Some(model(s0, s1)),
+            "s0={s0} s1={s1}"
+        );
+    }
+}

@@ -566,7 +566,15 @@ pub(super) fn plan_multi_exit_dispatches(
                 }
                 for &(from, to) in &edges {
                     if to == outer_after {
-                        plan.exit_parent.insert((from, to), outer_merge);
+                        let mut last = outer_merge;
+                        while let Target::Merge(next) = plan.merge_block(last).next {
+                            let next_mb = plan.merge_block(next);
+                            if next_mb.to_return || next_mb.to_unreachable {
+                                break;
+                            }
+                            last = next;
+                        }
+                        plan.exit_parent.insert((from, to), last);
                     }
                 }
             }
@@ -871,7 +879,15 @@ pub(super) fn plan_multi_exit_dispatches(
             }
             for &(from, to) in &edges {
                 if to == outer_after {
-                    plan.exit_parent.insert((from, to), outer_merge);
+                    let mut last = outer_merge;
+                    while let Target::Merge(next) = plan.merge_block(last).next {
+                        let next_mb = plan.merge_block(next);
+                        if next_mb.to_return || next_mb.to_unreachable {
+                            break;
+                        }
+                        last = next;
+                    }
+                    plan.exit_parent.insert((from, to), last);
                 }
             }
         }

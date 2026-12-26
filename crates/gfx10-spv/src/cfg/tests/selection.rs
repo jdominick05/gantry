@@ -2738,3 +2738,150 @@ fn shared_early_exit_guard_tail_plans_after_pre_ssa_split_and_caps_safely() {
     assert_eq!(over_cap.blocks.len(), before_len);
     assert_eq!(refusal(&over_cap), "selection merge is shared");
 }
+
+#[test]
+fn mirrored_latch_multi_exit_loop_dispatch_nests_in_selection() {
+    // gantry#201: 18-block mirrored-latch CFG after irreducible-loop splitting.
+    // b0->15,1; b1->12,2; b2->5,3; b3->16; b4->11,5; b5->10,6; b6->10,7;
+    // b7->10,8; b8->10,9; b9->10; b10->11; b11->4,12; b12->14,13; b13->14;
+    // b14->15; b15->end; b16->17,12; b17->16,5.
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+    let p = graph(&[
+        branch(15, 1),  // 0
+        branch(12, 2),  // 1
+        branch(5, 3),   // 2
+        Exit::Jump(16), // 3
+        branch(11, 5),  // 4
+        branch(10, 6),  // 5
+        branch(10, 7),  // 6
+        branch(10, 8),  // 7
+        branch(10, 9),  // 8
+        Exit::Jump(10), // 9
+        Exit::Jump(11), // 10
+        branch(4, 12),  // 11
+        branch(14, 13), // 12
+        Exit::Jump(14), // 13
+        Exit::Jump(15), // 14
+        Exit::End,      // 15
+        branch(17, 12), // 16
+        branch(16, 5),  // 17
+    ]);
+    let structured = plan(&p);
+    assert_eq!(
+        structured.unwrap_err().to_string(),
+        "GFX10 code at 0x40: loop exit successor is shared is not supported"
+    );
+
+    // Same shape with `b5..b11, b4` privatized for `b17 -> b5'` so `b16`'s
+    // exit successor is no longer shared with `b2 -> b5`: exercises the
+    // full `to_unreachable` inner-loop dispatch chaining through `b2`'s
+    // synthetic selection merge all the way through `order_nodes`.
+    let p_priv = graph(&[
+        branch(15, 1),  // 0
+        branch(12, 2),  // 1
+        branch(5, 3),   // 2
+        Exit::Jump(16), // 3
+        branch(11, 5),  // 4
+        branch(10, 6),  // 5
+        branch(10, 7),  // 6
+        branch(10, 8),  // 7
+        branch(10, 9),  // 8
+        Exit::Jump(10), // 9
+        Exit::Jump(11), // 10
+        branch(4, 12),  // 11
+        branch(14, 13), // 12
+        Exit::Jump(14), // 13
+        Exit::Jump(15), // 14
+        Exit::End,      // 15
+        branch(17, 12), // 16
+        branch(16, 18), // 17 -> private copy b5' (18)
+        Exit::Jump(19), // 18: b5' -> b11'
+        branch(20, 12), // 19: b11' -> {b4', b12}
+        branch(19, 18), // 20: b4' -> {b11', b5'}
+    ]);
+    let structured = plan(&p_priv).expect("privatized structured");
+    let sel = structured
+        .merges
+        .iter()
+        .find(|m| m.selection_x && m.selection_header == Some(2) && m.after == 12)
+        .expect("expected synthetic selection merge at b2 with after=b12");
+    let outer_idx = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 5)
+        .expect("outer loop at b5");
+    let inner_idx = structured
+        .loops
+        .iter()
+        .position(|lp| lp.header == 11)
+        .expect("inner loop at b11");
+    let outer_merge = structured.loops[outer_idx].merge;
+    let inner_merge = structured.loops[inner_idx].merge;
+    assert!(sel.from_merges.contains(&outer_merge));
+    assert!(!sel.from_merges.contains(&inner_merge));
+    assert_eq!(
+        structured.merge_block(outer_merge).next,
+        Target::Merge(sel.node)
+    );
+    assert!(
+        structured
+            .merge_block(outer_merge)
+            .from_merges
+            .contains(&inner_merge)
+    );
+    assert_eq!(structured.exit_parent.get(&(11, 12)), Some(&sel.node));
+}
+
+#[test]
+fn to_unreachable_dispatch_in_selection_negative_controls() {
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+
+    // 1. Multi-exit outer loop (`outer.successors.len() > 1`) -> refused.
+    let multi_exit_outer = graph(&[
+        branch(7, 1),  // 0: -> end(7), 1
+        branch(6, 2),  // 1: -> merge(6), sel(2)
+        branch(3, 6),  // 2: sel header -> outer(3), merge(6)
+        branch(4, 8),  // 3: outer header -> inner(4), extra exit(8)
+        branch(5, 6),  // 4: inner header -> latch(5), merge(6)
+        branch(4, 3),  // 5: inner latch -> inner(4), outer(3)
+        Exit::Jump(7), // 6: merge
+        Exit::End,     // 7: end
+        Exit::Jump(6), // 8: extra outer exit -> merge(6)
+    ]);
+    assert_eq!(refusal(&multi_exit_outer), "loop exit dispatch does not nest");
+
+    // 2. Inner to_unreachable dispatch exits to a block outside `region` other
+    //    than `outer.header` or `outer.after` (and `outer` is multi-exit) -> refused.
+    let outside_succ = graph(&[
+        branch(8, 1),  // 0: -> end(8), 1
+        branch(6, 2),  // 1: -> merge(6), sel(2)
+        branch(3, 6),  // 2: sel header -> outer(3), merge(6)
+        Exit::Jump(4), // 3: outer header -> inner(4)
+        branch(5, 6),  // 4: inner header -> latch(5), merge(6)
+        branch(7, 3),  // 5: inner latch -> sub(7), outer(3)
+        Exit::Jump(8), // 6: merge -> end(8)
+        branch(4, 8),  // 7: inner sub -> inner(4), end(8) (outside region)
+        Exit::End,     // 8: end
+    ]);
+    assert_eq!(refusal(&outside_succ), "loop exit owned by a nested loop");
+
+    // 3. Single-exit outer loop whose `after` is NOT the selection merge
+    //    while the inner dispatch exits to `merge` is impossible unless
+    //    `outer` has a second exit (`outer.after != merge`, `outer.merge == 7`
+    //    or `merge == 6`) -> refused.
+    let outer_after_ne_merge = graph(&[
+        branch(8, 1),  // 0: -> end(8), 1
+        branch(6, 2),  // 1: -> merge(6), sel(2)
+        branch(3, 6),  // 2: sel header -> outer(3), merge(6)
+        branch(4, 7),  // 3: outer header -> inner(4), 7
+        branch(5, 6),  // 4: inner header -> latch(5), merge(6)
+        branch(4, 3),  // 5: inner latch -> inner(4), outer(3)
+        Exit::Jump(8), // 6: merge -> end(8)
+        Exit::Jump(8), // 7: outer other exit -> end(8)
+        Exit::End,     // 8: end
+    ]);
+    assert_eq!(
+        refusal(&outer_after_ne_merge),
+        "loop exit dispatch does not nest"
+    );
+}
