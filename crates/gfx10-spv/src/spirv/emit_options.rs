@@ -1,6 +1,6 @@
 //! Stage-neutral emitter options ([`EmitOptions`], [`HelperLanePolicy`],
 //! [`BvhMode`], [`BvhAddressMode`], [`BvhFloatMode`], [`BvhTelemetry`], [`BvhSpec`],
-//! [`StaticSamplerSite`], [`ReadOnlyResource`], [`ColorOutputKind`]) and
+//! [`F32DenormMode`], [`StaticSamplerSite`], [`ReadOnlyResource`], [`ColorOutputKind`]) and
 //! `*_with_options` stage entry wrappers.
 
 use super::{
@@ -399,6 +399,36 @@ pub enum ColorOutputKind {
     Sint,
 }
 
+/// How legacy f32 denormal-flushing instructions (`v_mul_legacy_f32`,
+/// `v_mad_legacy_f32`, `v_mad_f32`, `v_madmk_f32`, `v_madak_f32`, `v_mac_f32`,
+/// `v_rcp_f32`, `v_rcp_iflag_f32`) enforce flush-to-zero semantics.
+///
+/// The default is [`Self::Software`], preserving byte-identical SPIR-V output
+/// and requiring zero float-control device properties beyond Vulkan 1.3.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum F32DenormMode {
+    /// Emit the outlined `flush_denormal` software helper (default).
+    #[default]
+    Software,
+    /// Opt-in hardware FTZ via SPIR-V `DenormFlushToZero 32`
+    /// (`OpCapability DenormFlushToZero` / `OpExecutionMode DenormFlushToZero 32`).
+    ///
+    /// Callers must gate selection on
+    /// `Features::shader_denorm_flush_to_zero_float32`. Because
+    /// `DenormFlushToZero 32` is entry-point-wide, the emitter automatically
+    /// falls back to [`Self::Software`] when the program contains no
+    /// `flush_denormal` ops, emits a software BVH helper (including
+    /// [`BvhFloatMode::NativeFloatPreserve`]), uses `s_denorm_mode` or
+    /// `s_setreg*` touching `MODE.FP_DENORM`, uses `f64` operations, or uses
+    /// denormal-sensitive `f32` ops (`v_ldexp_f32`, `v_frexp_*_f32`,
+    /// `v_cmp[x]_class_f32`, `v_div_{scale,fmas,fixup}_f32`).
+    ///
+    /// Under `HardwareFtz32`, `legacy_mul`'s integer zero check tests
+    /// `(bits & 0x7FFF_FFFF) < 0x0080_0000` so `±denorm * ±inf/NaN` still
+    /// produces exact `+0.0` without calling `flush_denormal`.
+    HardwareFtz32,
+}
+
 /// Stage-neutral emitter options (private fields + builder methods so future
 /// knobs stay non-breaking).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,6 +437,7 @@ pub struct EmitOptions {
     bvh_address_mode: BvhAddressMode,
     bvh_float_mode: BvhFloatMode,
     bvh_telemetry: BvhTelemetry,
+    f32_denorm_mode: F32DenormMode,
     initial_half_round: u8,
     static_sampler_sites: Vec<StaticSamplerSite>,
     readonly_resources: Vec<ReadOnlyResource>,
@@ -421,6 +452,7 @@ impl Default for EmitOptions {
             bvh_address_mode: BvhAddressMode::Direct,
             bvh_float_mode: BvhFloatMode::CheckedPortable,
             bvh_telemetry: BvhTelemetry::Off,
+            f32_denorm_mode: F32DenormMode::Software,
             initial_half_round: setreg::FP_ROUND_RNE,
             static_sampler_sites: Vec::new(),
             readonly_resources: Vec::new(),
@@ -475,6 +507,17 @@ impl EmitOptions {
     /// Configured software BVH telemetry mode.
     pub fn bvh_telemetry(&self) -> BvhTelemetry {
         self.bvh_telemetry
+    }
+
+    /// Select how legacy f32 denormal-flushing ops enforce flush-to-zero.
+    pub fn with_f32_denorm_mode(mut self, mode: F32DenormMode) -> Self {
+        self.f32_denorm_mode = mode;
+        self
+    }
+
+    /// Configured f32 denormal-flushing mode.
+    pub fn f32_denorm_mode(&self) -> F32DenormMode {
+        self.f32_denorm_mode
     }
 
     /// Override the initial double/half `FP_ROUND[3:2]` mode at wave launch.

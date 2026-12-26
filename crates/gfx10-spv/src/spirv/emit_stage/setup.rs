@@ -8,6 +8,7 @@ pub(super) struct PreparedStage {
     pub(super) bvh_float_mode: BvhFloatMode,
     pub(super) bvh_spec: Option<bvh::ResolvedBvhSpec>,
     pub(super) bvh_telemetry_members: Option<(usize, usize)>,
+    pub(super) hw_ftz32: bool,
     pub(super) helper_lane_policy: HelperLanePolicy,
     pub(super) stage: Stage,
     pub(super) uses_lds: bool,
@@ -418,6 +419,18 @@ pub(super) fn prepare_stage(
     };
     if let Some(spec) = bvh_spec {
         bvh::collect_bvh_constants(spec, &mut u32_bits, &mut f32_bits, &mut u64_bits);
+    }
+    let hw_ftz32 = resolve_hw_ftz32(program, options.f32_denorm_mode(), bvh_spec.is_some());
+    if hw_ftz32
+        && program
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .any(|inst| alu::uses_legacy_mul(inst.name()))
+    {
+        // Under HardwareFtz32, legacy_mul tests `(bits & ABS_MASK) < MIN_NORMAL`
+        // as an unsigned integer compare so denormals are treated as zero.
+        u32_bits.push(MIN_NORMAL);
     }
     if graphics.uses_half_export || mesh_plan.as_ref().is_some_and(MeshPlan::uses_half_export) {
         // The exact f16 widening of a half-row export (RFC 0015 section 8).
@@ -1021,8 +1034,7 @@ pub(super) fn prepare_stage(
             || group_ids.iter().any(|&(v, _)| v == value)
             || io.inputs.iter().any(|&(v, _)| v == value)
     };
-    let mut uninit_entry_sgprs: std::collections::HashSet<Value> =
-        std::collections::HashSet::new();
+    let mut uninit_entry_sgprs: std::collections::HashSet<Value> = std::collections::HashSet::new();
     for &(reg, value) in &program.inputs {
         let Reg::S(code) = reg else { continue };
         if code >= crate::ir::VCC {
@@ -1463,6 +1475,7 @@ pub(super) fn prepare_stage(
         bvh_float_mode: options.bvh_float_mode(),
         bvh_spec,
         bvh_telemetry_members,
+        hw_ftz32,
         helper_lane_policy: options.helper_lane_policy(),
         stage,
         uses_lds,
@@ -1671,4 +1684,175 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
         *reg = true;
     }
     (Some(vgprs), regs)
+}
+
+/// Resolve whether entry-point-wide SPIR-V `DenormFlushToZero 32` can be emitted.
+///
+/// Per AMD RDNA2 ISA §3.12 / Table 6 ("Float Mode Values"):
+/// - **Legacy always-FTZ ops** (`alu::uses_flush_denormal`: `v_mul_legacy_f32`,
+///   `v_mad_legacy_f32`, `v_mad_f32`, `v_madmk_f32`, `v_madak_f32`, `v_mac_f32`,
+///   `v_rcp_f32`, `v_rcp_iflag_f32`) flush f32 denormal inputs and outputs to
+///   signed zero regardless of `MODE.FP_DENORM[1:0]`. These are exact under
+///   `DenormFlushToZero 32` (with `legacy_mul`'s integer zero check widened to
+///   `(bits & ABS_MASK) < MIN_NORMAL`).
+/// - **Standard f32 ALU & transcendental ops** (`v_add_f32`, `v_sub_f32`,
+///   `v_subrev_f32`, `v_mul_f32`, `v_div_f32`, `v_fma_f32`, `v_fmaak_f32`,
+///   `v_fmamk_f32`, `v_fmac_f32`, `v_fma_mix_f32`, `v_min_f32`, `v_max_f32`,
+///   `v_min3_f32`, `v_max3_f32`, `v_sqrt_f32`, `v_rsq_f32`, `v_rsqrt_f32`,
+///   `v_exp_f32`, `v_log_f32`, `v_sin_f32`, `v_cos_f32`, `v_floor_f32`,
+///   `v_ceil_f32`, `v_trunc_f32`, `v_rndne_f32`, `v_fract_f32`, `v_cube*_f32`,
+///   `v_cmp*_f32`, `v_cvt_f32_{u32,i32,ubyte*}`, `v_cvt_{u32,i32,flr_i32,rpi_i32,pk_u8}_f32`)
+///   obey `MODE.FP_DENORM[1:0]`; opting into `HardwareFtz32` asserts an FTZ32
+///   launch mode (default Vulkan 1.3 without `DenormPreserve` already permits
+///   flushing).
+/// - **Pure integer bit-manipulation ops** (`v_med3_f32`, `v_cvt_f32_f16`,
+///   `v_cvt_f16_f32`, `v_cvt_pkrtz_f16_f32`, `v_pack_b32_f16`) are unaffected by
+///   `DenormFlushToZero 32` (`half_to_f32`'s subnormal path scales by `2^-24`,
+///   which is well above f32 `MIN_NORMAL = 2^-126`).
+/// - **Forced `Software` fallback:**
+///   - No `flush_denormal` ops in the program (avoid unnecessary mode/cap).
+///   - Software BVH helper emitted (including `BvhFloatMode::NativeFloatPreserve`,
+///     since RFC 0017 §5.6 / D7 requires exact IEEE denormal/signed-zero rules).
+///   - `s_denorm_mode` or `s_setreg*` touching `MODE.FP_DENORM` (bits `[7:4]` of
+///     `hwRegId == 1`).
+///   - `f64` ops (`is_f64_op`, including `v_cvt_f32_f64` / `v_cvt_f64_f32`).
+///   - Explicitly denormal-sensitive or subnormal-preserving f32 ops:
+///     `v_ldexp_f32`, `v_frexp_mant_f32`, `v_frexp_exp_i32_f32`,
+///     `v_cmp_class_f32`, `v_cmpx_class_f32`, `v_div_scale_f32`,
+///     `v_div_fmas_f32`, `v_div_fixup_f32`.
+fn resolve_hw_ftz32(program: &Program, requested: F32DenormMode, has_bvh_helper: bool) -> bool {
+    if requested != F32DenormMode::HardwareFtz32 || has_bvh_helper {
+        return false;
+    }
+    let mut has_flush_op = false;
+    for block in &program.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            if name == "s_denorm_mode" {
+                return false;
+            }
+            if matches!(name, "s_setreg_b32" | "s_setreg_imm32_b32")
+                && let Fields::Sop { imm: Some(imm), .. } = &inst.fields
+            {
+                let id = u32::from(imm & 0x3F);
+                let offset = u32::from((imm >> 6) & 0x1F);
+                let size = u32::from((imm >> 11) & 0x1F) + 1;
+                // MODE (hwRegId == 1) FP_DENORM occupies bits [7:4].
+                if id == 1 && offset < 8 && offset + size > 4 {
+                    return false;
+                }
+            }
+            if is_f64_op(name)
+                || matches!(
+                    name,
+                    "v_ldexp_f32"
+                        | "v_frexp_mant_f32"
+                        | "v_frexp_exp_i32_f32"
+                        | "v_cmp_class_f32"
+                        | "v_cmpx_class_f32"
+                        | "v_div_scale_f32"
+                        | "v_div_fmas_f32"
+                        | "v_div_fixup_f32"
+                )
+            {
+                return false;
+            }
+            has_flush_op |= alu::uses_flush_denormal(name);
+        }
+    }
+    has_flush_op
+}
+
+#[cfg(test)]
+mod hw_ftz_tests {
+    use super::*;
+
+    fn prog_from_words(words: &[u32]) -> Program {
+        let mut bytes = Vec::with_capacity((words.len() + 1) * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0xBF81_0000u32.to_le_bytes()); // s_endpgm
+        crate::ir::build(&bytes, false, 8).expect("decode test program")
+    }
+
+    #[test]
+    fn resolve_hw_ftz32_fallback_rules() {
+        let legacy = prog_from_words(&[0x0E00_0501]); // v_mul_legacy_f32 v0, v1, v2
+        assert_eq!(legacy.blocks[0].insts[0].name(), "v_mul_legacy_f32");
+        assert!(!resolve_hw_ftz32(&legacy, F32DenormMode::Software, false));
+        assert!(resolve_hw_ftz32(
+            &legacy,
+            F32DenormMode::HardwareFtz32,
+            false
+        ));
+        assert!(!resolve_hw_ftz32(
+            &legacy,
+            F32DenormMode::HardwareFtz32,
+            true
+        ));
+
+        let no_legacy = prog_from_words(&[0x1006_0501]); // v_mul_f32 v3, v1, v2
+        assert!(!resolve_hw_ftz32(
+            &no_legacy,
+            F32DenormMode::HardwareFtz32,
+            false
+        ));
+
+        let cases: &[(&str, &[u32])] = &[
+            ("s_denorm_mode", &[0x0E00_0501, 0xBFA5_0000]),
+            ("v_ldexp_f32", &[0x0E00_0501, 0xD762_0004, 0x0000_0503]),
+            ("v_frexp_mant_f32", &[0x0E00_0501, 0x7E04_8101]),
+            ("v_frexp_exp_i32_f32", &[0x0E00_0501, 0x7E04_7F01]),
+            ("v_cmp_class_f32", &[0x0E00_0501, 0x7D10_0501]),
+            ("v_cmpx_class_f32", &[0x0E00_0501, 0x7D30_0501]),
+            ("v_div_fixup_f32", &[0x0E00_0501, 0xD55F_0000, 0x040E_0501]),
+            ("v_div_scale_f32", &[0x0E00_0501, 0xD56D_0000, 0x040E_0501]),
+            ("v_div_fmas_f32", &[0x0E00_0501, 0xD56F_0000, 0x040E_0501]),
+            ("v_add_f64", &[0x0E00_0501, 0xD564_0000, 0x0002_0902]),
+            ("v_cvt_f32_f64", &[0x0E00_0501, 0x7E00_1F02]),
+        ];
+        for &(expected_name, words) in cases {
+            let p = prog_from_words(words);
+            assert!(
+                p.blocks[0].insts.iter().any(|i| i.name() == expected_name),
+                "expected decoded opcode {expected_name}, got {:?}",
+                p.blocks[0]
+                    .insts
+                    .iter()
+                    .map(|i| i.name())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !resolve_hw_ftz32(&p, F32DenormMode::HardwareFtz32, false),
+                "expected Software fallback for {expected_name}"
+            );
+        }
+
+        // `s_setreg_imm32_b32` touching MODE (id=1) FP_DENORM (offset=4, size=2 -> imm=(1<<11)|(4<<6)|1).
+        let p_denorm = prog_from_words(&[
+            0x0E00_0501,
+            0xBA80_0000 | (1 << 11) | (4 << 6) | 1,
+            0x0000_0000,
+        ]);
+        assert_eq!(p_denorm.blocks[0].insts[1].name(), "s_setreg_imm32_b32");
+        assert!(!resolve_hw_ftz32(
+            &p_denorm,
+            F32DenormMode::HardwareFtz32,
+            false
+        ));
+
+        // `s_setreg_imm32_b32` touching MODE FP_ROUND[3:2] (offset=2, size=2) does NOT touch FP_DENORM[7:4].
+        let p_round = prog_from_words(&[
+            0x0E00_0501,
+            0xBA80_0000 | (1 << 11) | (2 << 6) | 1,
+            0x0000_0000,
+        ]);
+        assert_eq!(p_round.blocks[0].insts[1].name(), "s_setreg_imm32_b32");
+        assert!(resolve_hw_ftz32(
+            &p_round,
+            F32DenormMode::HardwareFtz32,
+            false
+        ));
+    }
 }

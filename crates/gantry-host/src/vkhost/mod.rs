@@ -783,6 +783,10 @@ impl VkHost {
             v12.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE;
         subgroup_caps.shader_signed_zero_inf_nan_preserve_float32 =
             shader_signed_zero_inf_nan_preserve_float32;
+        let shader_denorm_flush_to_zero_float32 = v12.shader_denorm_flush_to_zero_float32
+            == vk::TRUE
+            && v12.denorm_behavior_independence != vk::ShaderFloatControlsIndependence::NONE;
+        subgroup_caps.shader_denorm_flush_to_zero_float32 = shader_denorm_flush_to_zero_float32;
         let draw_caps = DrawCaps {
             max_color_attachments: limits.max_color_attachments,
             max_framebuffer: [
@@ -830,6 +834,7 @@ impl VkHost {
         features.placed_resources = true;
         features.shader_signed_zero_inf_nan_preserve_float32 =
             shader_signed_zero_inf_nan_preserve_float32;
+        features.shader_denorm_flush_to_zero_float32 = shader_denorm_flush_to_zero_float32;
         features.rect_list = context.features.geometry_shader;
         let mesh_loader = context
             .features

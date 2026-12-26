@@ -137,6 +137,7 @@ pub(super) fn emit_declarations(
         ref root_ptrs,
         ref pc_rel,
         bvh_telemetry_members,
+        hw_ftz32,
         scratch_dwords,
         movrel_vgprs,
         ref values,
@@ -1212,7 +1213,7 @@ pub(super) fn emit_declarations(
         for inst in &block.insts {
             let name = inst.name();
             need_legacy_mul |= alu::uses_legacy_mul(name);
-            need_flush_denormal |= alu::uses_flush_denormal(name);
+            need_flush_denormal |= !hw_ftz32 && alu::uses_flush_denormal(name);
             buffer_load |= buffer_load_dwords(name) != 0;
             heap_load_dword |=
                 has_heap_root && crate::spirv::pc_rel::smem_load_dwords(name).is_some();

@@ -240,7 +240,10 @@ fn legacy_mul_32_outlines_to_shared_helpers() {
     let module = legacy_mul_32_module();
     let insts = instructions(&module.words);
     validate_vulkan_spirv("legacy_mul_32", &module.words);
-    assert_eq!(assert_function_controls("legacy_mul_32", &module.words), (1, 2));
+    assert_eq!(
+        assert_function_controls("legacy_mul_32", &module.words),
+        (1, 2)
+    );
     let fn_count = insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count();
     let call_count = insts
         .iter()
@@ -331,4 +334,392 @@ fn plain_mul_emits_no_legacy_helpers() {
         0
     );
     assert_eq!(no_contraction_ids(&insts).len(), 0);
+}
+
+const OP_CAPABILITY: u32 = 17;
+const OP_EXECUTION_MODE: u32 = 16;
+const OP_U_LESS_THAN: u32 = 176;
+const OP_I_EQUAL: u32 = 170;
+const OP_CONSTANT: u32 = 43;
+const CAP_DENORM_FTZ: u32 = 4465;
+const EXEC_MODE_DENORM_FTZ: u32 = 4460;
+
+fn has_denorm_ftz32(insts: &[(u32, &[u32])]) -> (bool, bool) {
+    let has_cap = insts
+        .iter()
+        .any(|(op, ops)| *op == OP_CAPABILITY && ops == &[CAP_DENORM_FTZ]);
+    let has_mode = insts.iter().any(|(op, ops)| {
+        *op == OP_EXECUTION_MODE && ops.len() == 3 && ops[1] == EXEC_MODE_DENORM_FTZ && ops[2] == 32
+    });
+    (has_cap, has_mode)
+}
+
+fn hw_ftz_opts() -> EmitOptions {
+    EmitOptions::default().with_f32_denorm_mode(F32DenormMode::HardwareFtz32)
+}
+
+#[test]
+fn legacy_mul_32_hw_ftz_elides_flush_and_uses_min_normal_check() {
+    let mut cw = Vec::new();
+    cw.push(v_mov_sgpr(1, 2)); // v1 = s2
+    cw.push(v_mov_sgpr(2, 3)); // v2 = s3
+    for i in 0..32u32 {
+        let dst = 4 + (i % 8);
+        let lhs = if i % 2 == 0 { 256 + 1 } else { 256 + 2 };
+        let rhs = if i % 2 == 0 { 2 } else { 1 };
+        cw.push(v_mul_legacy_f32(dst, lhs, rhs));
+    }
+    cw.push(v_mov_const(0, 0x80)); // v0 = 0
+    cw.extend(global_store(0, 4, 0, 0));
+    cw.push(0xBF81_0000);
+    let program = build(&cw, false);
+
+    let default_mod = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit default");
+    let sw_mod =
+        emit_compute_with_options(&program, &no_io(), 4, [1, 1, 1], 0, EmitOptions::default())
+            .expect("emit sw");
+    assert_eq!(
+        default_mod.words, sw_mod.words,
+        "default must match Software byte-for-byte"
+    );
+
+    let hw_mod = emit_compute_with_options(&program, &no_io(), 4, [1, 1, 1], 0, hw_ftz_opts())
+        .expect("emit hw_ftz32");
+    validate_vulkan_spirv("legacy_mul_32_hw_ftz", &hw_mod.words);
+    assert_eq!(
+        assert_function_controls("legacy_mul_32_hw_ftz", &hw_mod.words),
+        (1, 1)
+    );
+
+    let sw_insts = instructions(&sw_mod.words);
+    let hw_insts = instructions(&hw_mod.words);
+    assert_eq!(has_denorm_ftz32(&sw_insts), (false, false));
+    assert_eq!(has_denorm_ftz32(&hw_insts), (true, true));
+    assert_eq!(
+        hw_insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
+        2,
+        "main + legacy_mul only"
+    );
+    assert_eq!(
+        hw_insts
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION_CALL)
+            .count(),
+        32,
+        "32 legacy_mul calls only (0 flush_denormal)"
+    );
+    let nc = no_contraction_ids(&hw_insts);
+    assert_eq!(nc.len(), 1);
+    assert!(defined_by(&hw_insts, OP_F_MUL, nc[0]).is_some());
+
+    // Confirm legacy_mul uses OpULessThan against 0x0080_0000 (not OpIEqual against 0).
+    let min_normal_ids: Vec<u32> = hw_insts
+        .iter()
+        .filter(|(op, ops)| *op == OP_CONSTANT && ops.len() == 3 && ops[2] == MIN_NORMAL)
+        .map(|(_, ops)| ops[1])
+        .collect();
+    assert!(
+        hw_insts.iter().any(|(op, ops)| *op == OP_U_LESS_THAN
+            && ops.len() == 4
+            && min_normal_ids.contains(&ops[3])),
+        "HardwareFtz32 legacy_mul must compare (bits & ABS_MASK) < MIN_NORMAL"
+    );
+    assert!(
+        !hw_insts.iter().any(|(op, _)| *op == OP_I_EQUAL),
+        "HardwareFtz32 legacy_mul must not use OpIEqual zero check"
+    );
+    assert!(
+        hw_mod.words.len() < sw_mod.words.len(),
+        "expected hw_ftz ({}) < sw ({})",
+        hw_mod.words.len(),
+        sw_mod.words.len()
+    );
+    eprintln!(
+        "legacy_mul_32: sw_words={} hw_ftz_words={} delta={}",
+        sw_mod.words.len(),
+        hw_mod.words.len(),
+        sw_mod.words.len() as isize - hw_mod.words.len() as isize
+    );
+}
+
+#[test]
+fn legacy_mul_hw_ftz_denorm_times_special_returns_pos_zero_via_root_interp() {
+    const OUT: u64 = 0x1000_0000;
+    let cw = [
+        v_mov_sgpr(1, 2),
+        v_mov_sgpr(2, 3),
+        v_mul_legacy_f32(3, 257, 2),
+        v_mov_const(0, 0x80),
+        global_store(0, 3, 0, 0)[0],
+        global_store(0, 3, 0, 0)[1],
+        0xBF81_0000,
+    ];
+    let program = build(&cw, false);
+    let module = emit_compute_with_options(&program, &no_io(), 4, [1, 1, 1], 0, hw_ftz_opts())
+        .expect("emit v_mul_legacy_f32 hw_ftz32");
+    validate_vulkan_spirv("legacy_mul_hw_ftz_edge", &module.words);
+
+    // Every (±0, ±denorm) operand paired with every edge value (including ±inf and NaN)
+    // must return exact +0.0 because of `(bits & 0x7FFF_FFFF) < 0x0080_0000`.
+    let zero_or_denorm: &[u32] = &[
+        0x0000_0000,
+        0x8000_0000,
+        0x0000_0001,
+        0x007F_FFFF,
+        0x8000_0001,
+        0x807F_FFFF,
+    ];
+    for &a in zero_or_denorm {
+        for &(b, b_name) in EDGE_VALUES {
+            let mut env = root_interp::Env {
+                push: vec![OUT as u32, (OUT >> 32) as u32, a, b],
+                ..Default::default()
+            };
+            root_interp::run(&module.words, &mut env);
+            assert_eq!(
+                env.memory[&OUT], 0,
+                "hw_ftz legacy_mul({a:#010x}, {b_name}={b:#010x}) must be +0.0"
+            );
+
+            let mut env_rev = root_interp::Env {
+                push: vec![OUT as u32, (OUT >> 32) as u32, b, a],
+                ..Default::default()
+            };
+            root_interp::run(&module.words, &mut env_rev);
+            assert_eq!(
+                env_rev.memory[&OUT], 0,
+                "hw_ftz legacy_mul({b_name}={b:#010x}, {a:#010x}) must be +0.0"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_mad_rcp_and_mad_f32_hw_ftz_stats_and_validation() {
+    // 1. v_mad_legacy_f32
+    let [mad0, mad1] = v_mad_legacy_f32(4, 257, 258, 259);
+    let mad_legacy_prog = build(
+        &[
+            v_mov_sgpr(1, 2),
+            v_mov_sgpr(2, 3),
+            v_mov_sgpr(3, 4),
+            mad0,
+            mad1,
+            v_mov_const(0, 0x80),
+            global_store(0, 4, 0, 0)[0],
+            global_store(0, 4, 0, 0)[1],
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let sw = emit_compute_with_options(
+        &mad_legacy_prog,
+        &no_io(),
+        5,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .unwrap();
+    let hw = emit_compute_with_options(&mad_legacy_prog, &no_io(), 5, [1, 1, 1], 0, hw_ftz_opts())
+        .unwrap();
+    validate_vulkan_spirv("mad_legacy_hw_ftz", &hw.words);
+    let hw_insts = instructions(&hw.words);
+    assert_eq!(has_denorm_ftz32(&hw_insts), (true, true));
+    assert_eq!(
+        hw_insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
+        2
+    );
+    assert_eq!(
+        hw_insts
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION_CALL)
+            .count(),
+        1
+    );
+    assert_eq!(no_contraction_ids(&hw_insts).len(), 2);
+    assert!(hw.words.len() < sw.words.len());
+    eprintln!(
+        "mad_legacy: sw_words={} hw_ftz_words={} delta={}",
+        sw.words.len(),
+        hw.words.len(),
+        sw.words.len() as isize - hw.words.len() as isize
+    );
+
+    // 2. v_rcp_f32
+    let rcp_prog = build(
+        &[
+            v_mov_sgpr(1, 2),
+            v_rcp_f32(2, 257),
+            v_mov_const(0, 0x80),
+            global_store(0, 2, 0, 0)[0],
+            global_store(0, 2, 0, 0)[1],
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let sw =
+        emit_compute_with_options(&rcp_prog, &no_io(), 3, [1, 1, 1], 0, EmitOptions::default())
+            .unwrap();
+    let hw =
+        emit_compute_with_options(&rcp_prog, &no_io(), 3, [1, 1, 1], 0, hw_ftz_opts()).unwrap();
+    validate_vulkan_spirv("rcp_hw_ftz", &hw.words);
+    let hw_insts = instructions(&hw.words);
+    assert_eq!(has_denorm_ftz32(&hw_insts), (true, true));
+    assert_eq!(
+        hw_insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
+        1
+    );
+    assert_eq!(
+        hw_insts
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION_CALL)
+            .count(),
+        0
+    );
+    assert!(hw.words.len() < sw.words.len());
+    eprintln!(
+        "rcp_only: sw_words={} hw_ftz_words={} delta={}",
+        sw.words.len(),
+        hw.words.len(),
+        sw.words.len() as isize - hw.words.len() as isize
+    );
+
+    // 3. v_mad_f32
+    let mad_prog = build(
+        &[
+            v_mov_sgpr(1, 2),
+            v_mov_sgpr(2, 3),
+            v_mov_sgpr(3, 4),
+            0xD541_0004, // v_mad_f32 v4, v1, v2, v3
+            0x040E_0501,
+            v_mov_const(0, 0x80),
+            global_store(0, 4, 0, 0)[0],
+            global_store(0, 4, 0, 0)[1],
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let sw =
+        emit_compute_with_options(&mad_prog, &no_io(), 5, [1, 1, 1], 0, EmitOptions::default())
+            .unwrap();
+    let hw =
+        emit_compute_with_options(&mad_prog, &no_io(), 5, [1, 1, 1], 0, hw_ftz_opts()).unwrap();
+    validate_vulkan_spirv("mad_f32_hw_ftz", &hw.words);
+    let hw_insts = instructions(&hw.words);
+    assert_eq!(has_denorm_ftz32(&hw_insts), (true, true));
+    assert_eq!(
+        hw_insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
+        1
+    );
+    assert_eq!(
+        hw_insts
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION_CALL)
+            .count(),
+        0
+    );
+    assert_eq!(no_contraction_ids(&hw_insts).len(), 2);
+    assert!(hw.words.len() < sw.words.len());
+    eprintln!(
+        "mad_f32: sw_words={} hw_ftz_words={} delta={}",
+        sw.words.len(),
+        hw.words.len(),
+        sw.words.len() as isize - hw.words.len() as isize
+    );
+}
+
+#[test]
+fn plain_mul_hw_ftz_does_not_emit_capability_and_matches_default() {
+    let cw = [
+        v_mov_sgpr(1, 2),
+        v_mov_sgpr(2, 3),
+        0x1006_0501, // v_mul_f32 v3, v1, v2
+        v_mov_const(0, 0x80),
+        global_store(0, 3, 0, 0)[0],
+        global_store(0, 3, 0, 0)[1],
+        0xBF81_0000,
+    ];
+    let program = build(&cw, false);
+    let sw = emit_compute_with_options(&program, &no_io(), 4, [1, 1, 1], 0, EmitOptions::default())
+        .unwrap();
+    let hw = emit_compute_with_options(&program, &no_io(), 4, [1, 1, 1], 0, hw_ftz_opts()).unwrap();
+    assert_eq!(sw.words, hw.words);
+    assert_eq!(has_denorm_ftz32(&instructions(&hw.words)), (false, false));
+}
+
+#[test]
+fn hw_ftz_falls_back_to_software_for_denormal_sensitive_ops_end_to_end() {
+    // v_ldexp_f32 alongside v_mul_legacy_f32 must fall back to Software.
+    let ldexp_prog = build(
+        &[
+            v_mov_sgpr(1, 2),
+            v_mov_sgpr(2, 3),
+            v_mul_legacy_f32(3, 257, 2),
+            0xD762_0004, // v_ldexp_f32 v4, v3, v2
+            0x0000_0503,
+            v_mov_const(0, 0x80),
+            global_store(0, 4, 0, 0)[0],
+            global_store(0, 4, 0, 0)[1],
+            0xBF81_0000,
+        ],
+        false,
+    );
+    assert!(
+        ldexp_prog.blocks[0]
+            .insts
+            .iter()
+            .any(|i| i.name() == "v_ldexp_f32"),
+        "expected v_ldexp_f32"
+    );
+    let sw = emit_compute_with_options(
+        &ldexp_prog,
+        &no_io(),
+        4,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .unwrap();
+    let hw =
+        emit_compute_with_options(&ldexp_prog, &no_io(), 4, [1, 1, 1], 0, hw_ftz_opts()).unwrap();
+    assert_eq!(has_denorm_ftz32(&instructions(&hw.words)), (false, false));
+    assert_eq!(
+        sw.words, hw.words,
+        "fallback must emit identical Software module"
+    );
+
+    // v_cmp_class_f32 alongside v_mul_legacy_f32 must fall back to Software.
+    let class_prog = build(
+        &[
+            v_mov_sgpr(1, 2),
+            v_mul_legacy_f32(2, 257, 1),
+            0x7D10_0501, // v_cmp_class_f32 vcc, v1, v2
+            v_mov_const(0, 0x80),
+            global_store(0, 2, 0, 0)[0],
+            global_store(0, 2, 0, 0)[1],
+            0xBF81_0000,
+        ],
+        false,
+    );
+    assert!(
+        class_prog.blocks[0]
+            .insts
+            .iter()
+            .any(|i| i.name() == "v_cmp_class_f32"),
+        "expected v_cmp_class_f32"
+    );
+    let sw_c = emit_compute_with_options(
+        &class_prog,
+        &no_io(),
+        3,
+        [1, 1, 1],
+        0,
+        EmitOptions::default(),
+    )
+    .unwrap();
+    let hw_c =
+        emit_compute_with_options(&class_prog, &no_io(), 3, [1, 1, 1], 0, hw_ftz_opts()).unwrap();
+    assert_eq!(has_denorm_ftz32(&instructions(&hw_c.words)), (false, false));
+    assert_eq!(sw_c.words, hw_c.words);
 }

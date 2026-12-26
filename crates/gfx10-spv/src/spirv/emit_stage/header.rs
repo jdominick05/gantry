@@ -701,6 +701,7 @@ pub(super) fn reserve_and_write_header(
             bvh_no_contraction: bvh_no_contraction.as_ref(),
             bvh_va_hook_fn,
             bvh_native_float_preserve,
+            hw_ftz32: setup.hw_ftz32,
             graphics: &setup.graphics,
             mesh: mesh.as_ref(),
         },
@@ -967,6 +968,7 @@ struct HeaderDeclarations<'a> {
     bvh_no_contraction: Option<&'a [u32; bvh::BVH_NO_CONTRACTION_COUNT]>,
     bvh_va_hook_fn: Option<u32>,
     bvh_native_float_preserve: bool,
+    hw_ftz32: bool,
     graphics: &'a GraphicsPlan,
     mesh: Option<&'a MeshEmit>,
 }
@@ -1056,6 +1058,7 @@ fn write_header(
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_native_float_preserve,
+        hw_ftz32,
         graphics,
         mesh,
     } = declarations;
@@ -1160,6 +1163,9 @@ fn write_header(
     }
     if bvh_native_float_preserve {
         writer.op(OP_CAPABILITY, &[CAPABILITY_SIGNED_ZERO_INF_NAN_PRESERVE]);
+    }
+    if hw_ftz32 {
+        writer.op(OP_CAPABILITY, &[CAPABILITY_DENORM_FLUSH_TO_ZERO]);
     }
     let extension = writer.string("SPV_KHR_physical_storage_buffer");
     writer.op(10, &extension);
@@ -1279,6 +1285,12 @@ fn write_header(
         writer.op(
             OP_EXECUTION_MODE,
             &[main, EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE, 32],
+        );
+    }
+    if hw_ftz32 {
+        writer.op(
+            OP_EXECUTION_MODE,
+            &[main, EXECUTION_MODE_DENORM_FLUSH_TO_ZERO, 32],
         );
     }
     if let Some(va_hook_fn) = bvh_va_hook_fn {

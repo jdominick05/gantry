@@ -432,6 +432,24 @@ fn run(context: &Context) -> Result<()> {
         initialized_sgprs: None,
     };
     let spirv = gfx10_spv::spirv::emit_compute(&program, &io, 2, [1, 1, 1])?;
+    let spirv_hw_ftz = gfx10_spv::spirv::emit_compute_with_options(
+        &program,
+        &io,
+        2,
+        [1, 1, 1],
+        0,
+        gfx10_spv::spirv::EmitOptions::default()
+            .with_f32_denorm_mode(gfx10_spv::spirv::F32DenormMode::HardwareFtz32),
+    )?;
+    let has_ftz_mode = spirv_hw_ftz
+        .words
+        .windows(4)
+        .any(|w| w[0] == ((4 << 16) | 16) && w[2] == 4460 && w[3] == 32);
+    if !has_ftz_mode {
+        return Err(anyhow!(
+            "fidelity HardwareFtz32 module missing OpExecutionMode DenormFlushToZero 32"
+        ));
+    }
 
     let pipeline = ComputePipeline::new(
         context,
@@ -543,16 +561,395 @@ fn run(context: &Context) -> Result<()> {
         .map(|bits| format!("{bits:#010x}"))
         .collect();
     println!(
-        "device: {} | denorm/mad [{}] | sin/cos {revolutions:?} | mad_legacy [{}] | timeline value {value}",
+        "device: {} | denorm/mad [{}] | sin/cos {revolutions:?} | mad_legacy [{}] | timeline value {value} | words sw={} hw_ftz={}",
         context.name,
         arithmetic.join(", "),
-        mad_legacy.join(", ")
+        mad_legacy.join(", "),
+        spirv.words.len(),
+        spirv_hw_ftz.words.len(),
     );
 
     pipeline.destroy(device);
     allocator.destroy_buffer(readback);
     allocator.destroy_buffer(target);
     allocator.destroy_buffer(zeros);
+
+    // Check Vulkan 1.2 shaderDenormFlushToZeroFloat32 and run HardwareFtz32 verification.
+    let mut v12_props = vk::PhysicalDeviceVulkan12Properties::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v12_props);
+    unsafe {
+        context
+            .instance
+            .get_physical_device_properties2(context.pd, &mut props2);
+    }
+    let hw_ftz_supported = v12_props.shader_denorm_flush_to_zero_float32 == vk::TRUE
+        && v12_props.denorm_behavior_independence != vk::ShaderFloatControlsIndependence::NONE;
+    if hw_ftz_supported {
+        run_hw_ftz_suite(context, &allocator, &mut frames, &spirv_hw_ftz.words)?;
+    } else {
+        println!(
+            "SKIPPED: HardwareFtz32 (shaderDenormFlushToZeroFloat32={}, denormBehaviorIndependence={:?})",
+            v12_props.shader_denorm_flush_to_zero_float32 == vk::TRUE,
+            v12_props.denorm_behavior_independence
+        );
+    }
+
     frames.destroy(device);
+    Ok(())
+}
+
+fn dispatch_and_readback(
+    context: &Context,
+    allocator: &Allocator,
+    frames: &mut Frames,
+    spirv_words: &[u32],
+    push_dwords: &[u32],
+    out_dwords: usize,
+) -> Result<Vec<u32>> {
+    let device = &context.device;
+    let bytes = (out_dwords * 4) as u64;
+    let zeros = allocator.create_buffer(
+        bytes,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        MemoryKind::Upload,
+    )?;
+    let target = allocator.create_buffer(
+        bytes,
+        vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::TRANSFER_SRC,
+        MemoryKind::Device,
+    )?;
+    let readback = allocator.create_buffer(
+        bytes,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        MemoryKind::Readback,
+    )?;
+    let zero_bytes = vec![0u8; bytes as usize];
+    unsafe { zeros.allocation.write(&zero_bytes) }
+        .ok_or_else(|| anyhow!("zero buffer is not mapped"))?;
+
+    let push_bytes: Vec<u8> = push_dwords.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let mut full_push = vec![0u8; 8 + push_bytes.len()];
+    full_push[0..4].copy_from_slice(&(target.address as u32).to_ne_bytes());
+    full_push[4..8].copy_from_slice(&((target.address >> 32) as u32).to_ne_bytes());
+    full_push[8..].copy_from_slice(&push_bytes);
+
+    let pipeline = ComputePipeline::new(
+        context,
+        None,
+        spirv_words,
+        full_push.len() as u32,
+        context.limits.max_push_constants_size,
+        None,
+        0,
+        false,
+    )?;
+
+    let frame = frames.begin(device)?;
+    let cmd = frame.cmd;
+    unsafe {
+        device.cmd_copy_buffer(
+            cmd,
+            zeros.buffer,
+            target.buffer,
+            &[vk::BufferCopy::default().size(bytes)],
+        );
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            )]),
+        );
+    }
+    pipeline.bind_only(device, cmd, &full_push)?;
+    unsafe {
+        device.cmd_dispatch(cmd, 1, 1, 1);
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            )]),
+        );
+        device.cmd_copy_buffer(
+            cmd,
+            target.buffer,
+            readback.buffer,
+            &[vk::BufferCopy::default().size(bytes)],
+        );
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            )]),
+        );
+    }
+    let value = frames.submit(device, context.queue, &[], &[])?;
+    frames.timeline().wait(device, value)?;
+
+    let out_bytes = unsafe { readback.allocation.read(bytes as usize) }
+        .ok_or_else(|| anyhow!("readback buffer is not mapped"))?;
+    let got: Vec<u32> = out_bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+
+    pipeline.destroy(device);
+    allocator.destroy_buffer(readback);
+    allocator.destroy_buffer(target);
+    allocator.destroy_buffer(zeros);
+    Ok(got)
+}
+
+fn run_hw_ftz_suite(
+    context: &Context,
+    allocator: &Allocator,
+    frames: &mut Frames,
+    fidelity_hw_ftz_words: &[u32],
+) -> Result<()> {
+    use gfx10_spv::spirv::{emit_compute_with_options, EmitOptions, F32DenormMode};
+
+    // 1. Re-run all 36 original fidelity cases under HardwareFtz32.
+    let got = dispatch_and_readback(
+        context,
+        allocator,
+        frames,
+        fidelity_hw_ftz_words,
+        &[],
+        EXPECTED.len(),
+    )?;
+    for (index, (&bits, (name, want))) in got.iter().zip(EXPECTED).enumerate() {
+        let ok = if matches!(index, 27 | 28) {
+            (f32::from_bits(bits) - f32::from_bits(want)).abs() <= SIN_COS_ERROR
+        } else {
+            bits == want
+        };
+        if !ok {
+            return Err(anyhow!(
+                "hw_ftz fidelity mismatch on {name}: got {bits:#010x}, expected {want:#010x}"
+            ));
+        }
+    }
+
+    // 2. Runtime-input legacy ops + rcp + add shader tested under both Software and HardwareFtz32.
+    // Push layout: s[0:1] = output BDA, s2 = a, s3 = b, s4 = c.
+    // Outputs:
+    //   [0] v_mul_legacy_f32(a, b)
+    //   [1] v_mad_legacy_f32(a, b, c)
+    //   [2] v_mad_f32(a, b, c)
+    //   [3] v_rcp_f32(a)
+    //   [4] v_add_f32(a, b)
+    let rt_words: [u32; 25] = [
+        0x7E02_0202, // v_mov_b32 v1, s2
+        0x7E04_0203, // v_mov_b32 v2, s3
+        0x7E06_0204, // v_mov_b32 v3, s4
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        // [0] v_mul_legacy_f32 v0, v1, v2
+        0x0E00_0501,
+        0xDC70_8000, // global_store_dword v5, v0, s[0:1]
+        0x0000_0005,
+        // [1] v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000,
+        0x040E_0501,
+        0x7E0A_0284, // v_mov_b32 v5, 4
+        0xDC70_8000,
+        0x0000_0005,
+        // [2] v_mad_f32 v0, v1, v2, v3
+        0xD541_0000,
+        0x040E_0501,
+        0x7E0A_0288, // v_mov_b32 v5, 8
+        0xDC70_8000,
+        0x0000_0005,
+        // [3] v_rcp_f32 v0, v1
+        0x7E00_5501,
+        0x7E0A_028C, // v_mov_b32 v5, 12
+        0xDC70_8000,
+        0x0000_0005,
+        // [4] v_add_f32 v0, v1, v2
+        0x0600_0501,
+        0x7E0A_0290, // v_mov_b32 v5, 16
+        0xDC70_8000,
+        0x0000_0005,
+    ];
+    let mut full_words = rt_words.to_vec();
+    full_words.push(0xBF81_0000); // s_endpgm
+    let code: Vec<u8> = full_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let program = gfx10_spv::ir::build(&code, false, 8)?;
+    let io = gfx10_spv::io::Io {
+        inputs: Vec::new(),
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let sw_mod = emit_compute_with_options(&program, &io, 5, [1, 1, 1], 0, EmitOptions::default())?;
+    let hw_mod = emit_compute_with_options(
+        &program,
+        &io,
+        5,
+        [1, 1, 1],
+        0,
+        EmitOptions::default().with_f32_denorm_mode(F32DenormMode::HardwareFtz32),
+    )?;
+
+    // (label, a, b, c, want_mul_leg, want_mad_leg, want_mad, want_rcp, want_add_hw_ftz)
+    let cases: &[(&str, u32, u32, u32, u32, u32, u32, u32, u32)] = &[
+        (
+            "+denorm_min * +inf + -0",
+            0x0000_0001,
+            0x7F80_0000,
+            0x8000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x7FC0_0000,
+            0x7F80_0000,
+            0x7F80_0000,
+        ),
+        (
+            "-denorm_max * -inf + -0",
+            0x807F_FFFF,
+            0xFF80_0000,
+            0x8000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x7FC0_0000,
+            0xFF80_0000,
+            0xFF80_0000,
+        ),
+        (
+            "+denorm_min * qNaN + -0",
+            0x0000_0001,
+            0x7FC0_0000,
+            0x8000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x7FC0_0000,
+            0x7F80_0000,
+            0x7FC0_0000,
+        ),
+        (
+            "-denorm_min * sNaN + +1.0",
+            0x8000_0001,
+            0x7F80_0001,
+            0x3F80_0000,
+            0x0000_0000,
+            0x3F80_0000,
+            0x7FC0_0000,
+            0xFF80_0000,
+            0x7FC0_0000,
+        ),
+        (
+            "+denorm_min * 2.0 + +0",
+            0x0000_0001,
+            0x4000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x7F80_0000,
+            0x4000_0000,
+        ),
+        (
+            "+denorm_min + +denorm_min",
+            0x0000_0001,
+            0x0000_0001,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x7F80_0000,
+            0x0000_0000,
+        ),
+        (
+            "+denorm_min + +1.0",
+            0x0000_0001,
+            0x3F80_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x7F80_0000,
+            0x3F80_0000,
+        ),
+        (
+            "-min_normal * 0.5 + -0",
+            0x8080_0000,
+            0x3F00_0000,
+            0x8000_0000,
+            0x8000_0000,
+            0x8000_0000,
+            0x8000_0000,
+            0xFE80_0000,
+            0x3F00_0000,
+        ),
+        (
+            "FLT_MAX rcp (+0)",
+            0x7F7F_FFFF,
+            0x3F80_0000,
+            0x0000_0000,
+            0x7F7F_FFFF,
+            0x7F7F_FFFF,
+            0x7F7F_FFFF,
+            0x0000_0000,
+            0x7F7F_FFFF,
+        ),
+        (
+            "-FLT_MAX rcp (-0)",
+            0xFF7F_FFFF,
+            0x3F80_0000,
+            0x0000_0000,
+            0xFF7F_FFFF,
+            0xFF7F_FFFF,
+            0xFF7F_FFFF,
+            0x8000_0000,
+            0xFF7F_FFFF,
+        ),
+    ];
+
+    let check_eq = |label: &str, mode: &str, op: &str, got: u32, want: u32| -> Result<()> {
+        if f32::from_bits(want).is_nan() {
+            if !f32::from_bits(got).is_nan() {
+                return Err(anyhow!(
+                    "{mode} {label} {op}: got {got:#010x} (non-NaN), expected NaN"
+                ));
+            }
+        } else if got != want {
+            return Err(anyhow!(
+                "{mode} {label} {op}: got {got:#010x}, expected {want:#010x}"
+            ));
+        }
+        Ok(())
+    };
+
+    for &(label, a, b, c, w_ml, w_madl, w_mad, w_rcp, w_add) in cases {
+        let sw_got =
+            dispatch_and_readback(context, allocator, frames, &sw_mod.words, &[a, b, c], 5)?;
+        let hw_got =
+            dispatch_and_readback(context, allocator, frames, &hw_mod.words, &[a, b, c], 5)?;
+        for (mode, got) in [("sw", &sw_got), ("hw_ftz", &hw_got)] {
+            check_eq(label, mode, "mul_legacy", got[0], w_ml)?;
+            check_eq(label, mode, "mad_legacy", got[1], w_madl)?;
+            check_eq(label, mode, "mad_f32", got[2], w_mad)?;
+            check_eq(label, mode, "rcp_f32", got[3], w_rcp)?;
+            if mode == "hw_ftz" {
+                check_eq(label, mode, "add_f32", got[4], w_add)?;
+            }
+        }
+    }
+    println!(
+        "hw_ftz32: 36/36 fidelity exact | {}/{} runtime edge cases exact (sw={} words, hw_ftz={} words)",
+        cases.len(),
+        cases.len(),
+        sw_mod.words.len(),
+        hw_mod.words.len(),
+    );
     Ok(())
 }

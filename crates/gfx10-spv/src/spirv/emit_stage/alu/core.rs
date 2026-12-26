@@ -529,7 +529,6 @@ impl StageEmit<'_> {
                 // like `rcp(±0)`) and a denormal quotient (from a huge
                 // finite operand such as FLT_MAX) flushes to signed zero.
                 // Infinities, NaNs and zeros pass the flush unchanged.
-                let src = self.flush_denormal(writer, args[0], offset)?;
                 let one =
                     *self
                         .f32_constants
@@ -538,9 +537,14 @@ impl StageEmit<'_> {
                             offset,
                             what: "one",
                         })?;
-                let quotient = writer.id();
-                writer.op(136, &[self.f32_type, quotient, one, src]);
-                self.flush_denormal_to(writer, quotient, op_target, offset)?;
+                if self.hw_ftz32 {
+                    writer.op(136, &[self.f32_type, op_target, one, args[0]]);
+                } else {
+                    let src = self.flush_denormal(writer, args[0], offset)?;
+                    let quotient = writer.id();
+                    writer.op(136, &[self.f32_type, quotient, one, src]);
+                    self.flush_denormal_to(writer, quotient, op_target, offset)?;
+                }
             }
             AluOp::LegacyMul => {
                 self.emit_legacy_mul(writer, args[0], args[1], Some(op_target), offset)?;
@@ -554,9 +558,14 @@ impl StageEmit<'_> {
                 };
                 let legacy_product =
                     self.emit_legacy_mul(writer, args[0], args[1], None, offset)?;
-                let addend = self.flush_denormal(writer, args[2], offset)?;
-                writer.op(OP_FADD, &[self.f32_type, sum, legacy_product, addend]);
-                self.flush_denormal_to(writer, sum, op_target, offset)?;
+                if self.hw_ftz32 {
+                    writer.op(OP_FADD, &[self.f32_type, sum, legacy_product, args[2]]);
+                    writer.op(OP_COPY_OBJECT, &[self.f32_type, op_target, sum]);
+                } else {
+                    let addend = self.flush_denormal(writer, args[2], offset)?;
+                    writer.op(OP_FADD, &[self.f32_type, sum, legacy_product, addend]);
+                    self.flush_denormal_to(writer, sum, op_target, offset)?;
+                }
             }
             AluOp::UnfusedMad => {
                 let Some(&(Some(product), sum)) = self.legacy_mads.get(&site) else {

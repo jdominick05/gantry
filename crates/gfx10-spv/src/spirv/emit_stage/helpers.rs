@@ -249,24 +249,25 @@ impl StageEmit<'_> {
                 u32_constants[&SIGN_BIT],
             );
         }
-        if let (Some(function), Some(ty), Some(flush_fn), Some(product_id)) = (
-            legacy_mul_fn,
-            legacy_mul_type,
-            flush_denormal_fn,
-            legacy_mul_product,
-        ) {
-            alu::legacy_mul_helper(
-                writer,
-                function,
-                ty,
-                f32_type,
-                u32_type,
-                bool_type,
-                flush_fn,
-                product_id,
-                u32_constants[&ABS_MASK],
-                zero,
-            );
+        if let (Some(function), Some(ty), Some(product_id)) =
+            (legacy_mul_fn, legacy_mul_type, legacy_mul_product)
+        {
+            let min_normal_u32 = self.hw_ftz32.then(|| u32_constants[&MIN_NORMAL]);
+            if self.hw_ftz32 || flush_denormal_fn.is_some() {
+                alu::legacy_mul_helper(
+                    writer,
+                    function,
+                    ty,
+                    f32_type,
+                    u32_type,
+                    bool_type,
+                    flush_denormal_fn,
+                    product_id,
+                    u32_constants[&ABS_MASK],
+                    min_normal_u32,
+                    zero,
+                );
+            }
         }
         if let (Some(lds), Some(function), Some(ty)) = (lds, lds_load, lds_load_type) {
             lds_load_helper(

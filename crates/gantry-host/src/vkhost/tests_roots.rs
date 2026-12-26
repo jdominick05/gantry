@@ -1701,6 +1701,7 @@ fn full_subgroup_caps() -> SubgroupCaps {
         shader_subgroup_extended_types: true,
         shader_demote_to_helper_invocation: true,
         shader_signed_zero_inf_nan_preserve_float32: false,
+        shader_denorm_flush_to_zero_float32: false,
         subgroup_size_control: true,
         compute_full_subgroups: true,
         subgroup_size: 0,
@@ -2831,6 +2832,7 @@ fn signed_zero_inf_nan_preserve_f32_follows_feature_flag() {
     };
     let unsupported_caps = SubgroupCaps {
         shader_signed_zero_inf_nan_preserve_float32: false,
+        shader_denorm_flush_to_zero_float32: false,
         ..full_subgroup_caps()
     };
     let mut words = build(&Shape {
@@ -2869,6 +2871,56 @@ fn signed_zero_inf_nan_preserve_f32_follows_feature_flag() {
             "signed zero inf nan preserve float32"
         ))
     );
+}
+
+#[test]
+fn denorm_flush_to_zero_f32_follows_feature_flag() {
+    let layout = layout_of(&[], &[]);
+    let supported = SubgroupCaps {
+        shader_denorm_flush_to_zero_float32: true,
+        ..full_subgroup_caps()
+    };
+    let unsupported_caps = SubgroupCaps {
+        shader_denorm_flush_to_zero_float32: false,
+        ..full_subgroup_caps()
+    };
+    let mut words = build(&Shape {
+        model: COMPUTE_MODEL,
+        capability: Some(4465),
+        ..Shape::default()
+    });
+    let mut at = 5usize;
+    let mut insert_at = 5usize;
+    let mut entry_id = 0u32;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let opcode = words[at] & 0xFFFF;
+        if opcode == 15 {
+            entry_id = words[at + 2];
+            insert_at = at + count;
+            break;
+        }
+        at += count;
+    }
+    assert_ne!(entry_id, 0);
+    let mode_inst = [(4u32 << 16) | 16, entry_id, 4460, 32];
+    words.splice(insert_at..insert_at, mode_inst);
+
+    let scanned = Module::scan(&words).expect("scan denorm-ftz module");
+    assert!(scanned.uses_denorm_flush_to_zero_f32);
+    assert_eq!(
+        scanned.check(COMPUTE_MODEL, "main", &layout, &supported),
+        Ok(())
+    );
+    assert_eq!(
+        scanned.check(COMPUTE_MODEL, "main", &layout, &unsupported_caps),
+        Err(GpuError::Unsupported("denorm flush to zero float32"))
+    );
+
+    // 64-bit DenormFlushToZero does not set the 32-bit flag.
+    words[insert_at + 3] = 64;
+    let scanned64 = Module::scan(&words).expect("scan denorm-ftz-64 module");
+    assert!(!scanned64.uses_denorm_flush_to_zero_f32);
 }
 
 #[test]
