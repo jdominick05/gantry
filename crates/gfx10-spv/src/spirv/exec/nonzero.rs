@@ -288,6 +288,10 @@ pub(in crate::spirv) fn exec_known_nonzero(
                     let hi = if wave64 { inst.read(exec_hi) } else { None };
                     (!wave64 || hi.is_some()) && is_mask_nz(&masks, MaskKey { lo, hi })
                 });
+            let exec_in_all_active = inst.read(exec_lo).is_some_and(|lo| {
+                let hi = if wave64 { inst.read(exec_hi) } else { None };
+                (!wave64 || hi.is_some()) && key_all_active(MaskKey { lo, hi })
+            });
 
             let op_is_nz = |op: &Operand| -> bool {
                 is_all_ones_op(op) || read_pair_key(inst, op).is_some_and(|k| {
@@ -313,7 +317,8 @@ pub(in crate::spirv) fn exec_known_nonzero(
                         match op {
                             SaveExecOp::Or => exec_in_nz || first_op_nz,
                             SaveExecOp::And => {
-                                exec_in_nz && src.first().is_some_and(is_all_ones_op)
+                                (exec_in_nz && src.first().is_some_and(is_all_ones_op))
+                                    || (exec_in_all_active && first_op_nz)
                             }
                             SaveExecOp::OrN1 => exec_in_nz || src.first().is_some_and(is_zero_op),
                             _ => false,
@@ -556,6 +561,30 @@ pub(in crate::spirv) fn exec_known_nonzero(
                                 not_taken_masks.to_mut().remove(&ek);
                             }
                         }
+                    } else if matches!(bname, "s_cbranch_vccz" | "s_cbranch_vccnz") {
+                        let vcc_lo = Reg::S(crate::ir::VCC);
+                        let vcc_hi = Reg::S(crate::ir::VCC + 1);
+                        let br_vk = br.read(vcc_lo).and_then(|lo| {
+                            let hi = if wave64 { br.read(vcc_hi) } else { None };
+                            (!wave64 || hi.is_some()).then_some(MaskKey { lo, hi })
+                        });
+                        if let Some(vk) = br_vk
+                            && unlaunched_masks.pair_values_unlaunched_zero(program, vk.lo, vk.hi)
+                        {
+                            if bname == "s_cbranch_vccz" {
+                                taken_masks.to_mut().remove(&vk);
+                                not_taken_masks.to_mut().insert(vk);
+                                if out_ek == Some(vk) {
+                                    not_taken_nz = ExecNz::NonZero;
+                                }
+                            } else {
+                                taken_masks.to_mut().insert(vk);
+                                if out_ek == Some(vk) {
+                                    taken_nz = ExecNz::NonZero;
+                                }
+                                not_taken_masks.to_mut().remove(&vk);
+                            }
+                        }
                     } else if matches!(bname, "s_cbranch_scc0" | "s_cbranch_scc1")
                         && let Some(scc_val) = br.read(Reg::Scc)
                         && let Some((def_ii, def)) = block
@@ -567,7 +596,10 @@ pub(in crate::spirv) fn exec_known_nonzero(
                     {
                         let dname = def.name();
                         let scc1_is_taken = bname == "s_cbranch_scc1";
-                        if matches!(dname, "s_cmp_eq_u64" | "s_cmp_lg_u64")
+                        let is_cmp_u64 = matches!(dname, "s_cmp_eq_u64" | "s_cmp_lg_u64");
+                        let is_w32_cmp_u32 =
+                            !wave64 && matches!(dname, "s_cmp_eq_u32" | "s_cmp_lg_u32");
+                        if (is_cmp_u64 || is_w32_cmp_u32)
                             && let Fields::Sop { src, .. } = &def.fields
                             && src.len() >= 2
                         {
@@ -579,19 +611,26 @@ pub(in crate::spirv) fn exec_known_nonzero(
                                 None
                             };
                             if let Some((code, dwords, mk)) = cmp_pair
-                                && dwords == 2
-                                && {
-                                    let hi = code.checked_add(1).and_then(|c| def.read(Reg::S(c)));
-                                    unlaunched_masks.pair_is_unlaunched_zero(
-                                        program,
-                                        (bi, def_ii),
-                                        code,
-                                        mk.lo,
-                                        hi,
-                                    )
+                                && if is_cmp_u64 {
+                                    dwords == 2 && {
+                                        let hi =
+                                            code.checked_add(1).and_then(|c| def.read(Reg::S(c)));
+                                        unlaunched_masks.pair_is_unlaunched_zero(
+                                            program,
+                                            (bi, def_ii),
+                                            code,
+                                            mk.lo,
+                                            hi,
+                                        )
+                                    }
+                                } else {
+                                    dwords == 1
+                                        && unlaunched_masks
+                                            .pair_values_unlaunched_zero(program, mk.lo, None)
                                 }
                             {
-                                let nz_on_taken = (dname == "s_cmp_lg_u64") == scc1_is_taken;
+                                let is_lg = matches!(dname, "s_cmp_lg_u64" | "s_cmp_lg_u32");
+                                let nz_on_taken = is_lg == scc1_is_taken;
                                 if nz_on_taken {
                                     taken_masks.to_mut().insert(mk);
                                     if out_ek == Some(mk) {

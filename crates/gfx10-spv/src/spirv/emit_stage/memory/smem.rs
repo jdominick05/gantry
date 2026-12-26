@@ -59,7 +59,7 @@ impl StageEmit<'_> {
                 what: "smem alignment",
             });
         }
-        let base_hi = base.checked_add(1).ok_or(ShaderError::Unsupported {
+        let _ = base.checked_add(1).ok_or(ShaderError::Unsupported {
             offset,
             what: "address component",
         })?;
@@ -79,19 +79,9 @@ impl StageEmit<'_> {
                 offset,
             );
         }
-        let table_with_pc_zero_hi = matches!(
-            inst.read(Reg::S(*base))
-                .and_then(|v| self.root_ptrs.get(&v)),
-            Some(PtrClass::Table(_))
-        ) && matches!(
-            inst.read(Reg::S(base_hi))
-                .and_then(|v| self.pc_rel.get(v)),
-            Some(crate::spirv::pc_rel::PcVal::PcHi {
-                exact_hi: Some(0),
-                vsharp_flags: false,
-            })
-        );
-        if !table_with_pc_zero_hi && self.pc_rel.is_pc_smem_base(inst, *base) {
+        if !self.is_non_pc_base_with_pc_zero_hi(inst, *base)
+            && self.pc_rel.is_pc_smem_base(inst, *base)
+        {
             return self
                 .smem_pc_rel_load(writer, defined, inst, *base, soffset, *smem, dwords, offset);
         }

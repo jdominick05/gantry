@@ -863,6 +863,7 @@ pub(super) fn compute_dead_pc_old_dst(
     all_active: &HashSet<Value>,
     hi_all_active: &HashSet<Value>,
     nonempty_exec: &NonemptyExec,
+    exec_known_nonzero: &crate::spirv::exec::ExecKnownNonZero,
     plan: &PcRelPlan,
     exec_dom: &mut ExecDom,
 ) -> (
@@ -1057,7 +1058,8 @@ pub(super) fn compute_dead_pc_old_dst(
                                         ubi,
                                         uii,
                                         canon_exec_state(&plan.exec_alias, use_exec),
-                                    )))
+                                    )
+                                    || exec_known_nonzero.is_nonzero_at(ubi, uii)))
                             {
                                 return false;
                             }
@@ -1121,7 +1123,8 @@ pub(super) fn compute_dead_pc_old_dst(
                                     bi,
                                     ii,
                                     canon_exec_state(&plan.exec_alias, use_exec),
-                                )))
+                                )
+                                || exec_known_nonzero.is_nonzero_at(bi, ii)))
                         {
                             return false;
                         }

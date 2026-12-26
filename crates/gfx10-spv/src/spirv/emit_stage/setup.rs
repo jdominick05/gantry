@@ -983,6 +983,12 @@ pub(super) fn prepare_stage(
         &types,
         &mask_high,
     );
+    let exec_known_nonzero = crate::spirv::exec::exec_known_nonzero(
+        program,
+        &wqm,
+        plan.entry_preheader,
+        &unlaunched_masks,
+    );
     let pc_rel = crate::spirv::pc_rel::PcRelPlan::build(
         program,
         &const_u32,
@@ -992,6 +998,7 @@ pub(super) fn prepare_stage(
         &all_active,
         &hi_all_active,
         &unlaunched_masks,
+        &exec_known_nonzero,
     )?;
     pc_rel.collect_literals(program, &mut u32_bits, &mut u64_bits);
     if !pc_rel.dead_pc_old_dst().is_empty() || !pc_rel.disjoint_mixed_phis().is_empty() {

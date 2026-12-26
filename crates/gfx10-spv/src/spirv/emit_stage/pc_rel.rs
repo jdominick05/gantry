@@ -176,6 +176,39 @@ impl StageEmit<'_> {
         self.check_pc_rel_reads_inner(inst, offset, name)
     }
 
+    pub(in crate::spirv::emit_stage) fn is_pc_zero_hi(&self, value: Value) -> bool {
+        matches!(
+            self.pc_rel.get(value),
+            Some(PcVal::PcHi {
+                exact_hi: Some(0),
+                vsharp_flags: false,
+            })
+        )
+    }
+
+    pub(in crate::spirv::emit_stage) fn is_non_pc_base_with_pc_zero_hi(
+        &self,
+        inst: &Inst,
+        base: u8,
+    ) -> bool {
+        let Some(base_hi) = base.checked_add(1) else {
+            return false;
+        };
+        let Some(lo) = inst.read(Reg::S(base)) else {
+            return false;
+        };
+        let Some(hi) = inst.read(Reg::S(base_hi)) else {
+            return false;
+        };
+        !self.pc_rel.is_pc(lo)
+            && !self.pc_rel.is_mixed_phi(lo)
+            && !matches!(
+                self.root_ptrs.get(&lo),
+                Some(PtrClass::Heap(_) | PtrClass::HeapHi(_))
+            )
+            && self.is_pc_zero_hi(hi)
+    }
+
     pub(super) fn zero_pc_hi_move_src(&self, inst: &Inst) -> Option<Value> {
         let &Operand::Scalar { code, dwords: 1 } = operands(inst).first()? else {
             return None;
@@ -184,14 +217,7 @@ impl StageEmit<'_> {
             return None;
         }
         let sv = inst.read(Reg::S(code))?;
-        matches!(
-            self.pc_rel.get(sv),
-            Some(PcVal::PcHi {
-                exact_hi: Some(0),
-                vsharp_flags: false,
-            })
-        )
-        .then_some(sv)
+        self.is_pc_zero_hi(sv).then_some(sv)
     }
 
     fn check_pc_rel_reads_inner(
@@ -402,13 +428,16 @@ impl StageEmit<'_> {
                         what: "pc pointer arithmetic",
                     });
                 }
-                if let Operand::Scalar { code, .. } = *base
-                    && !self.pc_rel.is_pc_smem_base(inst, code)
-                {
-                    return Err(ShaderError::Unsupported {
-                        offset,
-                        what: "pc pointer read as data",
-                    });
+                if let Operand::Scalar { code, .. } = *base {
+                    if self.is_non_pc_base_with_pc_zero_hi(inst, code) {
+                        return Ok(());
+                    }
+                    if !self.pc_rel.is_pc_smem_base(inst, code) {
+                        return Err(ShaderError::Unsupported {
+                            offset,
+                            what: "pc pointer read as data",
+                        });
+                    }
                 }
                 return Ok(());
             }

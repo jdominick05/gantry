@@ -5317,3 +5317,625 @@ fn zero_pchi_s_mov_b32_exec_bool_and_refusals() {
     ];
     assert_refusal(&zero_pchi_m0, 2, "pc pointer read as data");
 }
+
+#[test]
+fn cmp_u32_and_vcc_branch_nonzero_exec_readfirstlane() {
+    const RODATA: [u32; 4] = [0xF200_0000, 0xF200_0001, 0xF200_0002, 0xF200_0003];
+    const fn s_cbranch_scc0(simm16: i16) -> u32 {
+        0xBF84_0000 | (simm16 as u16 as u32)
+    }
+    const fn s_cbranch_vccz(simm16: i16) -> u32 {
+        0xBF86_0000 | (simm16 as u16 as u32)
+    }
+    const fn s_cbranch_vccnz(simm16: i16) -> u32 {
+        0xBF87_0000 | (simm16 as u16 as u32)
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0
+    }
+
+    // Positive A/B: wave32 s_cmp_eq_u32 / s_cmp_lg_u32 against zero on saved SGPR
+    // restored via s_mov_b32 exec_lo, s17 (and direct s_cmp_{eq,lg}_u32 exec_lo, 0).
+    // Check exec_known_nonzero directly (since emit_stage rejects raw Ty::Bool reads in
+    // s_cmp_*_u32 with "raw mask read"), and also run an end-to-end full-wave32 Ty::U32
+    // mask compare + s_mov_b32 exec_lo, s2 through eval_spirv_wave and spirv-val.
+    for (use_lg, direct_exec) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // pc4 = 4
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 -> {2, 3}
+        w.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+        let cmp_reg = if direct_exec {
+            126
+        } else {
+            w.push(sop1(0x03, 17, 126)); // s17 = exec_lo
+            17
+        };
+        w.push(sopc(if use_lg { 0x07 } else { 0x06 }, cmp_reg, 0x80)); // s_cmp_{lg,eq}_u32 reg, 0
+        let br = w.len();
+        w.push(0);
+        let skip = if use_lg {
+            let s = w.len();
+            w.push(0);
+            Some(s)
+        } else {
+            None
+        };
+        let body = w.len();
+        if !direct_exec {
+            w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+        }
+        w.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v2 = s6 + v5
+        w.push(vop1(0x01, 8, 0x80)); // v8 = 0
+        w.push(vop2(0x28, 3, 7, 8)); // v3 = s7 + carry
+        w.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+        w.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+        w.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[2]
+        let end = w.len();
+        if let Some(s) = skip {
+            w[br] = s_cbranch_scc1((body - br - 1) as i16);
+            w[s] = s_branch((end - s - 1) as i16);
+        } else {
+            // s_cmp_eq_u32 reg, 0: SCC == 1 iff reg == 0, so skip body on scc1.
+            w[br] = s_cbranch_scc1((end - br - 1) as i16);
+        }
+        w.push(sop1(0x03, 126, 16)); // restore exec
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+
+        let prog = crate::ir::build(&code_bytes(&w), false, 1).expect("build");
+        let const_u32 = crate::spirv::exec::collect_const_u32(&prog, true);
+        let types = std::collections::HashMap::new();
+        let mask_high = std::collections::HashSet::new();
+        let wqm = crate::spirv::wqm::analyze_wqm_with(
+            &prog,
+            crate::spirv::Stage::Compute,
+            false,
+            Some([4, 1, 1]),
+            &mask_high,
+            &types,
+        )
+        .expect("wqm");
+        let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            Some([4, 1, 1]),
+            crate::spirv::Stage::Compute,
+        );
+        let exec_nz = crate::spirv::exec::exec_known_nonzero(&prog, &wqm, false, &unlaunched);
+        let (rbi, rii) = prog
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.insts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, i)| i.name() == "v_readfirstlane_b32")
+                    .map(|(ii, _)| (bi, ii))
+            })
+            .expect("rfl site");
+        assert!(
+            exec_nz.is_nonzero_at(rbi, rii),
+            "wave32 s_cmp_{}_u32 (direct_exec={direct_exec}) must prove EXEC nonzero",
+            if use_lg { "lg" } else { "eq" }
+        );
+    }
+
+    // End-to-end full-wave32 s_cmp_{eq,lg}_u32 on Ty::U32 push mask s2 -> s_mov_b32 exec_lo, s2
+    // -> v_readfirstlane_b32 -> s_load_dword.
+    for (label, use_lg) in [
+        ("pc_rel_w32_cmp_eq_u32_push_mask_rfl", false),
+        ("pc_rel_w32_cmp_lg_u32_push_mask_rfl", true),
+    ] {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // pc4 = 4
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+        w.push(sopc(if use_lg { 0x07 } else { 0x06 }, 2, 0x80)); // s_cmp_{lg,eq}_u32 s2, 0
+        let br = w.len();
+        w.push(0);
+        let skip = if use_lg {
+            let s = w.len();
+            w.push(0);
+            Some(s)
+        } else {
+            None
+        };
+        let body = w.len();
+        w.push(sop1(0x03, 16, 126)); // save exec_lo
+        w.push(sop1(0x03, 126, 2)); // s_mov_b32 exec_lo, s2 (proven nonzero!)
+        w.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v2 = s6 + v5
+        w.push(vop1(0x01, 8, 0x80)); // v8 = 0
+        w.push(vop2(0x28, 3, 7, 8)); // v3 = s7 + carry
+        w.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+        w.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+        w.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[2]
+        w.push(sop1(0x03, 126, 16)); // restore exec_lo
+        let end = w.len();
+        if let Some(s) = skip {
+            w[br] = s_cbranch_scc1((body - br - 1) as i16);
+            w[s] = s_branch((end - s - 1) as i16);
+        } else {
+            // s_cmp_eq_u32 s2, 0: SCC == 1 iff s2 == 0, so skip body on scc1.
+            w[br] = s_cbranch_scc1((end - br - 1) as i16);
+        }
+        w.push(vop1(0x01, 4, 10));
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 4, 0));
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+
+        let prog = crate::ir::build(&code_bytes(&w), false, 1).expect("build");
+        let tid = prog
+            .inputs
+            .iter()
+            .find(|(reg, _)| *reg == Reg::V(0))
+            .map(|&(_, v)| v)
+            .expect("v0 tid");
+        let io = crate::io::Io {
+            inputs: vec![(tid, crate::io::Input::ThreadIdInGroup(0))],
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        };
+        let module = emit_compute(&prog, &io, 3, [32, 1, 1]).expect("emit");
+        dump_module(label, &module.words);
+        let mut mem = BTreeMap::new();
+        eval_spirv_wave(
+            &module.words,
+            &[OUT as u32, (OUT >> 32) as u32, 0x0000_000C],
+            4,
+            &mut mem,
+        );
+        for lane in 0..4u64 {
+            assert_eq!(mem[&(OUT + 4 * lane)], RODATA[2], "{label} lane {lane}");
+        }
+    }
+
+    // Positive C/D/E: wave32 & wave64 s_cbranch_vccz / s_cbranch_vccnz guarding
+    // either s_and_saveexec_b32/b64 narrowing all-active EXEC or s_mov_b32/b64 exec, vcc.
+    for (label, wave64, use_vccnz, use_mov) in [
+        ("pc_rel_w32_vccz_saveexec_rfl", false, false, false),
+        ("pc_rel_w32_vccnz_saveexec_rfl", false, true, false),
+        ("pc_rel_w32_vccz_movexec_rfl", false, false, true),
+        ("pc_rel_w32_vccnz_movexec_rfl", false, true, true),
+        ("pc_rel_w64_vccz_saveexec_rfl", true, false, false),
+        ("pc_rel_w64_vccnz_saveexec_rfl", true, true, false),
+        ("pc_rel_w64_vccz_movexec_rfl", true, false, true),
+        ("pc_rel_w64_vccnz_movexec_rfl", true, true, true),
+    ] {
+        let saveexec_op = if wave64 { 0x24 } else { 0x3C };
+        let mov_exec_op = if wave64 { 0x04 } else { 0x03 };
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // pc4 = 4
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]); // s6 = &RODATA[0]
+        w.push(sop2(0x04, 7, 5, 0x80)); // s7 = hi
+        w.push(sop1(0x03, 10, 0x80)); // s10 = 0 fallback
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 -> {2, 3}
+        let br = w.len();
+        w.push(0);
+        let skip = if use_vccnz {
+            let s = w.len();
+            w.push(0);
+            Some(s)
+        } else {
+            None
+        };
+        let body = w.len();
+        if use_mov {
+            w.push(sop1(mov_exec_op, 16, 126)); // save exec
+            w.push(sop1(mov_exec_op, 126, 106)); // s_mov_b{32,64} exec, vcc
+        } else {
+            w.push(sop1(saveexec_op, 16, 106)); // s_and_saveexec_b{32,64} s16/s[16:17], vcc
+        }
+        w.push(vop2(0x1A, 5, 0x82, 0)); // v5 = tid * 4
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0)); // v2 = s6 + v5
+        w.push(vop1(0x01, 8, 0x80)); // v8 = 0
+        w.push(vop2(0x28, 3, 7, 8)); // v3 = s7 + carry
+        w.push(vop1(0x02, 12, 256 + 2)); // v_readfirstlane_b32 s12, v2
+        w.push(vop1(0x02, 13, 256 + 3)); // v_readfirstlane_b32 s13, v3
+        w.extend(s_load(0, 10, 12, NULL, 0)); // s10 = RODATA[2]
+        w.push(sop1(mov_exec_op, 126, 16)); // restore exec
+        let end = w.len();
+        if let Some(s) = skip {
+            w[br] = s_cbranch_vccnz((body - br - 1) as i16);
+            w[s] = s_branch((end - s - 1) as i16);
+        } else {
+            w[br] = s_cbranch_vccz((end - br - 1) as i16);
+        }
+        w.push(vop1(0x01, 4, 10));
+        w.push(vop2(0x1A, 9, 0x82, 0));
+        w.extend(global_store(9, 4, 0));
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+
+        let (_, mem) =
+            run_compute_wave_cfg(label, &w, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        for lane in 0..4u64 {
+            assert_eq!(mem[&(OUT + 4 * lane)], RODATA[2], "{label} lane {lane}");
+        }
+    }
+
+    // Negative A: wave32 s_cmp_lg_u32 with dirty unlaunched bit in partial wave MUST NOT prove nonzero.
+    {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4));
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.extend([sop1(0x03, 17, 255), 0x0010_0000]); // s17 = unlaunched bit 20
+        w.push(sopc(0x07, 17, 0x80)); // s_cmp_lg_u32 s17, 0
+        let br = w.len();
+        w.push(0);
+        w.push(sop1(0x03, 126, 17)); // s_mov_b32 exec_lo, s17
+        w.push(vop2(0x1A, 5, 0x82, 0));
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+        w.push(vop1(0x01, 8, 0x80));
+        w.push(vop2(0x28, 3, 7, 8));
+        w.push(vop1(0x02, 12, 256 + 2));
+        w.push(vop1(0x02, 13, 256 + 3));
+        w.extend(s_load(0, 10, 12, NULL, 0));
+        let end = w.len();
+        w[br] = s_cbranch_scc0((end - br - 1) as i16);
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+
+        let prog = crate::ir::build(&code_bytes(&w), false, 1).expect("build");
+        let const_u32 = crate::spirv::exec::collect_const_u32(&prog, true);
+        let types = std::collections::HashMap::new();
+        let mask_high = std::collections::HashSet::new();
+        let wqm = crate::spirv::wqm::analyze_wqm_with(
+            &prog,
+            crate::spirv::Stage::Compute,
+            false,
+            Some([2, 1, 1]),
+            &mask_high,
+            &types,
+        )
+        .expect("wqm");
+        let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            Some([2, 1, 1]),
+            crate::spirv::Stage::Compute,
+        );
+        let exec_nz = crate::spirv::exec::exec_known_nonzero(&prog, &wqm, false, &unlaunched);
+        let (rbi, rii) = prog
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.insts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, i)| i.name() == "v_readfirstlane_b32")
+                    .map(|(ii, _)| (bi, ii))
+            })
+            .expect("rfl site");
+        assert!(
+            !exec_nz.is_nonzero_at(rbi, rii),
+            "unlaunched dirty s_cmp_lg_u32 must not prove EXEC nonzero"
+        );
+    }
+
+    // Negative B: wave32 s_cbranch_vccnz with dirty unlaunched bit in partial wave MUST NOT prove nonzero.
+    {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4));
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.extend([sop1(0x03, 106, 255), 0x0010_0000]); // vcc_lo = unlaunched bit 20
+        let br = w.len();
+        w.push(0);
+        w.push(sop1(0x3C, 16, 106)); // s_and_saveexec_b32 s16, vcc_lo
+        w.push(vop2(0x1A, 5, 0x82, 0));
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+        w.push(vop1(0x01, 8, 0x80));
+        w.push(vop2(0x28, 3, 7, 8));
+        w.push(vop1(0x02, 12, 256 + 2));
+        w.push(vop1(0x02, 13, 256 + 3));
+        w.extend(s_load(0, 10, 12, NULL, 0));
+        let end = w.len();
+        w[br] = s_cbranch_vccz((end - br - 1) as i16);
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+
+        let prog = crate::ir::build(&code_bytes(&w), false, 1).expect("build");
+        let const_u32 = crate::spirv::exec::collect_const_u32(&prog, true);
+        let types = std::collections::HashMap::new();
+        let mask_high = std::collections::HashSet::new();
+        let wqm = crate::spirv::wqm::analyze_wqm_with(
+            &prog,
+            crate::spirv::Stage::Compute,
+            false,
+            Some([2, 1, 1]),
+            &mask_high,
+            &types,
+        )
+        .expect("wqm");
+        let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            Some([2, 1, 1]),
+            crate::spirv::Stage::Compute,
+        );
+        let exec_nz = crate::spirv::exec::exec_known_nonzero(&prog, &wqm, false, &unlaunched);
+        let (rbi, rii) = prog
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.insts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, i)| i.name() == "v_readfirstlane_b32")
+                    .map(|(ii, _)| (bi, ii))
+            })
+            .expect("rfl site");
+        assert!(
+            !exec_nz.is_nonzero_at(rbi, rii),
+            "unlaunched dirty s_cbranch_vccz must not prove EXEC nonzero"
+        );
+    }
+
+    // Negative C: wave64 s_cmp_lg_u32 against zero MUST NOT prove nonzero (low 32 bits only).
+    {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4));
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0
+        w.push(sop1(0x24, 16, 106)); // s_and_saveexec_b64 s[16:17], vcc
+        w.push(sopc(0x07, 126, 0x80)); // s_cmp_lg_u32 exec_lo, 0 (wave64 partial!)
+        let br = w.len();
+        w.push(0);
+        w.push(vop2(0x1A, 5, 0x82, 0));
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+        w.push(vop1(0x01, 8, 0x80));
+        w.push(vop2(0x28, 3, 7, 8));
+        w.push(vop1(0x02, 12, 256 + 2));
+        w.push(vop1(0x02, 13, 256 + 3));
+        w.extend(s_load(0, 10, 12, NULL, 0));
+        let end = w.len();
+        w[br] = s_cbranch_scc0((end - br - 1) as i16);
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+
+        let prog = crate::ir::build(&code_bytes(&w), true, 1).expect("build");
+        let const_u32 = crate::spirv::exec::collect_const_u32(&prog, true);
+        let types = std::collections::HashMap::new();
+        let mask_high = std::collections::HashSet::new();
+        let wqm = crate::spirv::wqm::analyze_wqm_with(
+            &prog,
+            crate::spirv::Stage::Compute,
+            false,
+            Some([4, 1, 1]),
+            &mask_high,
+            &types,
+        )
+        .expect("wqm");
+        let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+            &prog,
+            &const_u32,
+            false,
+            Some([4, 1, 1]),
+            crate::spirv::Stage::Compute,
+        );
+        let exec_nz = crate::spirv::exec::exec_known_nonzero(&prog, &wqm, false, &unlaunched);
+        let (rbi, rii) = prog
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.insts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, i)| i.name() == "v_readfirstlane_b32")
+                    .map(|(ii, _)| (bi, ii))
+            })
+            .expect("rfl site");
+        assert!(
+            !exec_nz.is_nonzero_at(rbi, rii),
+            "wave64 s_cmp_lg_u32 must not prove EXEC nonzero"
+        );
+        assert_refusal_cfg(&w, 2, true, "raw mask read");
+    }
+
+    // Negative D: s_and_saveexec_b32/b64 with VCC proven nonzero under ALREADY-narrowed EXEC
+    // MUST refuse (EXEC & VCC may be empty).
+    for (wave64, saveexec_op) in [(false, 0x3C), (true, 0x24)] {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4));
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(0x7D82_0081); // v_cmp_gt_u32 vcc, 1, v0 -> {0} (narrows EXEC)
+        w.push(sop1(saveexec_op, 16, 106)); // EXEC is no longer all-active!
+        w.push(0x7D86_0082); // v_cmp_le_u32 vcc, 2, v0 -> {2, 3}
+        let br = w.len();
+        w.push(0);
+        w.push(sop1(saveexec_op, 18, 106)); // narrowed EXEC & vcc -> may be empty!
+        w.push(vop2(0x1A, 5, 0x82, 0));
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+        w.push(vop1(0x01, 8, 0x80));
+        w.push(vop2(0x28, 3, 7, 8));
+        w.push(vop1(0x02, 12, 256 + 2));
+        w.push(vop1(0x02, 13, 256 + 3));
+        w.extend(s_load(0, 10, 12, NULL, 0));
+        let end = w.len();
+        w[br] = s_cbranch_vccz((end - br - 1) as i16);
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+        assert_refusal_cfg(&w, 2, wave64, "pc pointer read as data");
+    }
+
+    // Negative E: unguarded v_readfirstlane_b32 after s_and_saveexec_b32 MUST refuse.
+    {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4));
+        let lit = w.len() + 1;
+        w.extend([sop2(0x00, 6, 4, 255), 0]);
+        w.push(sop2(0x04, 7, 5, 0x80));
+        w.push(0x7D86_0082);
+        w.push(sop1(0x3C, 16, 106));
+        w.push(vop2(0x1A, 5, 0x82, 0));
+        w.extend(vop3(0x30F, 2, 106, 6, 256 + 5, 0));
+        w.push(vop1(0x01, 8, 0x80));
+        w.push(vop2(0x28, 3, 7, 8));
+        w.push(vop1(0x02, 12, 256 + 2));
+        w.push(vop1(0x02, 13, 256 + 3));
+        w.extend(s_load(0, 10, 12, NULL, 0));
+        w.push(S_ENDPGM);
+        let rodata = w.len() * 4;
+        w[lit] = (rodata - 4) as u32;
+        w.extend(RODATA);
+        assert_refusal_cfg(&w, 2, false, "pc pointer read as data");
+    }
+}
+
+#[test]
+fn generalized_zero_pchi_smem_base_and_refusals() {
+    const LOW_DATA_ADDR: u32 = 0x0000_2000;
+    const SENTINEL_0: u32 = 0xCAFE_1234;
+    const SENTINEL_1: u32 = 0xBEEF_5678;
+
+    // Positive A: wave32 & wave64 s_load_dword / s_load_dwordx2 with non-PC, non-Table, non-Heap
+    // low SGPR (push s2 = LOW_DATA_ADDR) paired with CSE-reused PcHi { exact_hi: Some(0), vsharp_flags: false }.
+    for (label, wave64, x2) in [
+        ("pc_rel_zero_pchi_smem_x1_w32", false, false),
+        ("pc_rel_zero_pchi_smem_x2_w32", false, true),
+        ("pc_rel_zero_pchi_smem_x1_w64", true, false),
+    ] {
+        let mut w = Vec::new();
+        w.push(s_getpc_b64(4)); // s5 = PcHi { exact_hi: Some(0), vsharp_flags: false }
+        w.push(sop1(0x03, 6, 2)); // s6 = non-PC low addr (from push s2)
+        w.push(sop1(0x03, 7, 5)); // s7 = PcHi(0)
+        w.extend(s_load(if x2 { 1 } else { 0 }, 8, 6, NULL, 0)); // s_load_dword[x2] s8[..], s[6:7], null
+        w.push(vop1(0x01, 1, 8)); // v1 = s8
+        w.push(vop1(0x01, 0, 0x80)); // v0 = 0
+        w.extend(global_store(0, 1, 0)); // OUT[0] = s8
+        if x2 {
+            w.push(vop1(0x01, 1, 9)); // v1 = s9
+            w.push(vop1(0x01, 0, 0x84)); // v0 = 4
+            w.extend(global_store(0, 1, 0)); // OUT[1] = s9
+        }
+        w.push(S_ENDPGM);
+
+        let program = crate::ir::build(&code_bytes(&w), wave64, 1).expect("build");
+        let module = emit_compute(&program, &no_io(), 3, [1, 1, 1]).expect("emit");
+        dump_module(label, &module.words);
+        let mut mem = BTreeMap::new();
+        mem.insert(u64::from(LOW_DATA_ADDR), SENTINEL_0);
+        mem.insert(u64::from(LOW_DATA_ADDR) + 4, SENTINEL_1);
+        eval_spirv(
+            &module.words,
+            &[OUT as u32, (OUT >> 32) as u32, LOW_DATA_ADDR],
+            &mut mem,
+        );
+        assert_eq!(mem.get(&OUT).copied(), Some(SENTINEL_0), "{label} word 0");
+        if x2 {
+            assert_eq!(
+                mem.get(&(OUT + 4)).copied(),
+                Some(SENTINEL_1),
+                "{label} word 1"
+            );
+        }
+    }
+
+    // Negative A: (data, PcHi { exact_hi: Some(1), vsharp_flags: false }) MUST refuse!
+    let nonzero_hi = [
+        s_getpc_b64(4),
+        sop2(0x00, 4, 4, 0x80), // scc = 0
+        sop2(0x04, 5, 5, 0x81), // s5 = PcHi { exact_hi: Some(1), vsharp_flags: false }
+        sop1(0x03, 6, 0),       // s6 = non-PC low addr
+        sop1(0x03, 7, 5),       // s7 = PcHi(1)
+        s_load(0, 8, 6, NULL, 0)[0],
+        s_load(0, 8, 6, NULL, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal(&nonzero_hi, 2, "pc pointer read as data");
+
+    // Negative B: (data, PcHi { exact_hi: Some(0), vsharp_flags: true }) MUST refuse!
+    let flagged_hi = [
+        s_getpc_b64(4),
+        sop2(0x10, 5, 5, 255),
+        0x0002_0000,      // s5 = PcHi { exact_hi: Some(0), vsharp_flags: true }
+        sop1(0x03, 6, 0), // s6 = non-PC low addr
+        sop1(0x03, 7, 5), // s7 = flagged PcHi
+        s_load(0, 8, 6, NULL, 0)[0],
+        s_load(0, 8, 6, NULL, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal(&flagged_hi, 2, "pc pointer read as data");
+
+    // Negative C: (PcLo, PcHi { exact_hi: Some(0), vsharp_flags: false }) with dynamic PcLo
+    // MUST stay on smem_pc_rel_load and refuse (never bypassed as data!).
+    let pclo_zero_hi = [
+        s_getpc_b64(4),
+        sop2(0x00, 6, 4, 0), // s6 = PcLo + dynamic s0
+        sop1(0x03, 7, 5),    // s7 = PcHi(0)
+        s_load(0, 8, 6, NULL, 0)[0],
+        s_load(0, 8, 6, NULL, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal(&pclo_zero_hi, 2, "rodata base not constant");
+
+    // Negative D: (data, PcHi { exact_hi: None, vsharp_flags: false }) (phi of PcHi(0) and PcHi(1))
+    // MUST refuse!
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0
+    }
+    let mut unknown_hi = Vec::new();
+    unknown_hi.push(s_getpc_b64(4)); // s5 = PcHi(0)
+    unknown_hi.push(sopc(0x06, 0, 0x80)); // s_cmp_eq_u32 s0, 0
+    let br = unknown_hi.len();
+    unknown_hi.push(0);
+    unknown_hi.push(sop2(0x00, 4, 4, 0x80)); // scc = 0
+    unknown_hi.push(sop2(0x04, 5, 5, 0x81)); // s5 = PcHi(1)
+    let join = unknown_hi.len();
+    unknown_hi[br] = s_cbranch_scc1((join - br - 1) as i16);
+    unknown_hi.push(sop1(0x03, 6, 1)); // s6 = non-PC low addr
+    unknown_hi.push(sop1(0x03, 7, 5)); // s7 = PcHi { exact_hi: None }
+    unknown_hi.extend(s_load(0, 8, 6, NULL, 0));
+    unknown_hi.push(S_ENDPGM);
+    assert_refusal(&unknown_hi, 2, "pc pointer read as data");
+
+    // Negative E: (data, PcHi(0)) with PC soffset MUST refuse "pc pointer arithmetic"!
+    let pc_soffset = [
+        s_getpc_b64(4),
+        sop1(0x03, 6, 0),
+        sop1(0x03, 7, 5),
+        s_load(0, 8, 6, 4, 0)[0], // soffset = s4 (PcLo!)
+        s_load(0, 8, 6, 4, 0)[1],
+        S_ENDPGM,
+    ];
+    assert_refusal(&pc_soffset, 2, "pc pointer arithmetic");
+}
