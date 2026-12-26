@@ -1569,6 +1569,7 @@ fn mirrored_latch_unsplit_machine_code_executes_all_paths() {
     let plan = crate::cfg::plan(&program).expect("structured");
     assert_eq!(plan.loops.len(), 1, "single-exit natural loop at b11");
     let module = emit_split("mirrored_latch_unsplit_g201", &program);
+    validate_vulkan_spirv("mirrored_latch_unsplit_g201", &module.words);
     for (s0, s1) in [
         (0u32, 0u32),
         (1, 0),
@@ -1777,6 +1778,7 @@ fn to_unreachable_inner_dispatch_via_outer_b1_executes_all_paths() {
     assert_eq!(plan.exit_merge(b11, b12), Some(sel.node));
 
     let module = emit_split("to_unreachable_inner_dispatch_via_outer_b1", &program);
+    validate_vulkan_spirv("to_unreachable_inner_dispatch_via_outer_b1", &module.words);
     for (s0, s1) in [
         (0u32, 0u32),
         (1, 0),

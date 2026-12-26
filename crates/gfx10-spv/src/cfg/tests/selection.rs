@@ -2850,8 +2850,10 @@ fn to_unreachable_dispatch_in_selection_negative_controls() {
     ]);
     assert_eq!(refusal(&multi_exit_outer), "loop exit dispatch does not nest");
 
-    // 2. Inner to_unreachable dispatch exits to a block outside `region` other
-    //    than `outer.header` or `outer.after` (and `outer` is multi-exit) -> refused.
+    // 2. Inner loop exiting past `outer` to a block outside `region` (b8):
+    //    `loops.rs` rejects it even earlier as `"loop exit owned by a nested loop"`
+    //    (see `to_unreachable_dispatch_guard_predicates_fail_closed` below for
+    //    direct pinning of `selection.rs`'s `b1_dispatch_via_outer` guards).
     let outside_succ = graph(&[
         branch(8, 1),  // 0: -> end(8), 1
         branch(6, 2),  // 1: -> merge(6), sel(2)
@@ -2865,11 +2867,8 @@ fn to_unreachable_dispatch_in_selection_negative_controls() {
     ]);
     assert_eq!(refusal(&outside_succ), "loop exit owned by a nested loop");
 
-    // 3. Single-exit outer loop whose `after` is NOT the selection merge
-    //    while the inner dispatch exits to `merge` is impossible unless
-    //    `outer` has a second exit (`outer.after != merge`, `outer.merge == 7`
-    //    or `merge == 6`) -> refused.
-    let outer_after_ne_merge = graph(&[
+    // 3. Multi-exit outer loop reaching both merge(6) and block(7) -> refused.
+    let outer_two_exits = graph(&[
         branch(8, 1),  // 0: -> end(8), 1
         branch(6, 2),  // 1: -> merge(6), sel(2)
         branch(3, 6),  // 2: sel header -> outer(3), merge(6)
@@ -2881,7 +2880,156 @@ fn to_unreachable_dispatch_in_selection_negative_controls() {
         Exit::End,     // 8: end
     ]);
     assert_eq!(
-        refusal(&outer_after_ne_merge),
+        refusal(&outer_two_exits),
         "loop exit dispatch does not nest"
+    );
+}
+
+#[test]
+fn to_unreachable_dispatch_guard_predicates_fail_closed() {
+    // Directly pin each predicate in `allocate_selection_merge`'s
+    // `b1_dispatch_via_outer` guard (some of which are also enforced earlier by
+    // `loops.rs` / `dispatch.rs` for full `plan()` runs).
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+    let p_priv = graph(&[
+        branch(15, 1),  // 0
+        branch(12, 2),  // 1
+        branch(5, 3),   // 2: selection header (merge = 12)
+        Exit::Jump(16), // 3
+        branch(11, 5),  // 4
+        branch(10, 6),  // 5: outer loop header (after = 12)
+        branch(10, 7),  // 6
+        branch(10, 8),  // 7
+        branch(10, 9),  // 8
+        Exit::Jump(10), // 9
+        Exit::Jump(11), // 10
+        branch(4, 12),  // 11: inner to_unreachable dispatch header
+        branch(14, 13), // 12: merge
+        Exit::Jump(14), // 13: outside selection region
+        Exit::Jump(15), // 14
+        Exit::End,      // 15
+        branch(17, 12), // 16
+        branch(16, 18), // 17
+        Exit::Jump(19), // 18
+        branch(20, 12), // 19
+        branch(19, 18), // 20
+    ]);
+    let blocks = &p_priv.blocks;
+    let n = blocks.len();
+    let order = ir::reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let idom = ir::idoms(blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| loop {
+        if a == b {
+            return true;
+        }
+        let parent = idom[b];
+        if parent == b || parent == usize::MAX {
+            return false;
+        }
+        b = parent;
+    };
+    let pdom = post_dominators(blocks).expect("pdom");
+    let depth = depths(&pdom, n);
+    let lca = |mut a: usize, mut b: usize| {
+        while a != b {
+            if depth[a] >= depth[b] {
+                a = pdom[a];
+            } else {
+                b = pdom[b];
+            }
+        }
+        a
+    };
+    let build_state = || {
+        let loops::DiscoveredLoops {
+            loops,
+            enclosing,
+            back,
+            cross_back,
+            exit,
+            exit_parent,
+            mut merges,
+        } = loops::discover_loops(blocks, false, &index, &dominates).expect("loops");
+        dispatch::analyze_multi_exit_loops(
+            blocks,
+            &loops,
+            &enclosing,
+            &mut merges,
+            &dominates,
+            &lca,
+        )
+        .expect("dispatch analysis");
+        let mut st = Plan {
+            nodes: Vec::new(),
+            loops,
+            entry_preheader: false,
+            selection: vec![None; n],
+            header_body: vec![None; n],
+            ladders: Vec::new(),
+            ladder_at: vec![None; n],
+            in_ladder: vec![None; n],
+            loop_nodes: Vec::new(),
+            back,
+            cross_back,
+            enclosing,
+            exit,
+            exit_parent,
+            merges,
+            retarget: HashMap::new(),
+            idom: idom.clone(),
+        };
+        selection::plan_plain_selections(&mut st, blocks, &dominates, &lca)
+            .expect("plain selections");
+        let outer_idx = st.loops.iter().position(|lp| lp.header == 5).expect("outer");
+        let inner_idx = st.loops.iter().position(|lp| lp.header == 11).expect("inner");
+        (st, outer_idx, inner_idx)
+    };
+
+    // Baseline passes `allocate_selection_merge` at b2.
+    let (mut baseline, _, _) = build_state();
+    selection::allocate_selection_merge(&mut baseline, blocks, &pdom, &dominates, 2)
+        .expect("baseline allocates selection merge");
+
+    // Guard 1: outer loop with several successors (passing `b1_dispatch_loops`
+    // with `join = Some(12)` so evaluation reaches `inner`) -> refused at
+    // `selection.rs:637`.
+    let (mut multi_outer, outer_idx, _) = build_state();
+    multi_outer.loops[outer_idx].successors.push(10);
+    let outer_merge = multi_outer.loops[outer_idx].merge;
+    if let Some(mb) = multi_outer.merges.iter_mut().find(|m| m.node == outer_merge) {
+        mb.join = Some(12);
+    }
+    assert_eq!(
+        selection::allocate_selection_merge(&mut multi_outer, blocks, &pdom, &dominates, 2)
+            .unwrap_err()
+            .to_string(),
+        "GFX10 code at 0x8: loop exit dispatch does not nest is not supported"
+    );
+
+    // Guard 2: outer loop `after != merge` -> refused (at `outer` itself, since
+    // `outer.successors.len() == 1 && outer.after != merge` and `outer` precedes
+    // `inner` in `loops`).
+    let (mut wrong_after, outer_idx, _) = build_state();
+    wrong_after.loops[outer_idx].after = 13;
+    assert_eq!(
+        selection::allocate_selection_merge(&mut wrong_after, blocks, &pdom, &dominates, 2)
+            .unwrap_err()
+            .to_string(),
+        "GFX10 code at 0x8: selection merge does not nest is not supported"
+    );
+
+    // Guard 3: inner dispatch successor outside region, != merge, != outer.header,
+    // != outer.after -> refused at `selection.rs:646`.
+    let (mut bad_succ, _, inner_idx) = build_state();
+    bad_succ.loops[inner_idx].successors.push(13);
+    assert_eq!(
+        selection::allocate_selection_merge(&mut bad_succ, blocks, &pdom, &dominates, 2)
+            .unwrap_err()
+            .to_string(),
+        "GFX10 code at 0x8: loop exit dispatch does not nest is not supported"
     );
 }
