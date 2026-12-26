@@ -36,6 +36,7 @@ impl StageEmit<'_> {
         orig: [u32; 3],
         dir: [u32; 3],
         inv: [u32; 3],
+        telem_ctx: Option<((u32, u32), u32)>,
     ) -> (u32, u32) {
         let u32_ty = self.u32_type;
         let ku32 = |v: u32| self.u32_constants[&v];
@@ -215,6 +216,11 @@ impl StageEmit<'_> {
         let h3 = self.bvh_bool(writer, OP_LOGICAL_AND, h2, t_sign_ok);
         let h4 = self.bvh_bool(writer, OP_LOGICAL_AND, h3, ext_nonneg);
         let hit = self.bvh_bool(writer, OP_LOGICAL_AND, h4, dist_ok);
+        if let Some(((add_fn, bda), ok)) = telem_ctx {
+            self.bvh_telem_inc(writer, add_fn, bda, ku64(8), ok);
+            let tri_hit_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, hit);
+            self.bvh_telem_inc(writer, add_fn, bda, ku64(12), tri_hit_ok);
+        }
         let hit_u32 = self.bvh_sel(writer, u32_ty, hit, ku32(1), ku32(0));
 
         // --- Return mode 0 vs mode 1 (T# bit 120) with I_SRC/J_SRC swizzle ---

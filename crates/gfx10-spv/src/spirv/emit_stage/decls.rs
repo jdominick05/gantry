@@ -136,6 +136,7 @@ pub(super) fn emit_declarations(
         ref push_members,
         ref root_ptrs,
         ref pc_rel,
+        bvh_telemetry_members,
         scratch_dwords,
         movrel_vgprs,
         ref values,
@@ -1534,6 +1535,26 @@ pub(super) fn emit_declarations(
     };
     let guarded_load_fn = guarded_load.then(|| writer.id());
     let guarded_store_fn = guarded_store.then(|| writer.id());
+    let bvh_telem_add_fn = bvh_telemetry_members.map(|_| {
+        let spec = PhysAtomicSpec {
+            spirv_op: OP_ATOMIC_I_ADD,
+            compare_exchange: false,
+        };
+        phys_atomic_fns
+            .entry(spec)
+            .or_insert_with(|| {
+                let ty = *phys_atomic_plain_ty.get_or_insert_with(|| {
+                    let id = writer.id();
+                    writer.op(
+                        OP_TYPE_FUNCTION,
+                        &[id, u32_type, u64_type, u32_type, bool_type],
+                    );
+                    id
+                });
+                (writer.id(), ty)
+            })
+            .0
+    });
     let bvh_helper = bvh_no_contraction.map(|no_contraction| {
         let result_struct = writer.id();
         writer.op(
@@ -1541,29 +1562,56 @@ pub(super) fn emit_declarations(
             &[result_struct, u32_type, u32_type, u32_type, u32_type],
         );
         let function_type = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[
-                function_type,
-                result_struct,
-                u64_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                u32_type,
-                bool_type,
-            ],
-        );
+        if bvh_telem_add_fn.is_some() {
+            writer.op(
+                OP_TYPE_FUNCTION,
+                &[
+                    function_type,
+                    result_struct,
+                    u64_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    bool_type,
+                    u64_type,
+                ],
+            );
+        } else {
+            writer.op(
+                OP_TYPE_FUNCTION,
+                &[
+                    function_type,
+                    result_struct,
+                    u64_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    u32_type,
+                    bool_type,
+                ],
+            );
+        }
         let va_hook = bvh_va_hook_fn.map(|function| {
             let va_hook_ty = writer.id();
             writer.op(
@@ -1581,6 +1629,7 @@ pub(super) fn emit_declarations(
             result_struct,
             no_contraction,
             va_hook,
+            telem_add_fn: bvh_telem_add_fn,
         }
     });
     let input_pointer = (local_invocation.is_some() || workgroup_id.is_some() || mesh.is_some())

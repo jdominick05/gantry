@@ -1317,3 +1317,40 @@ provenance row), the RFC 0017 row of `docs/architecture.md`, and the ray
 tracing bullet of RFC 0016 section 15 to record that BV0 owner decisions are
 recorded while BV1–BV4 have not yet landed. CONTRIBUTING.md is not edited here:
 its demo table changes in the slices that make it untrue (BV1 to BV4).
+
+## 16. Opt-in diagnostic telemetry (`BvhTelemetry`, #218)
+
+A sibling default-off `BvhTelemetry` mode on `EmitOptions` (separate from
+`BvhSpec` so node-layout completeness and `rdna2_public_spec()` remain
+untouched, and requiring no `gantry-host-api` change) exposes opt-in
+per-module software BVH intersection counters:
+
+- `BvhTelemetry::Off` (default): emitted SPIR-V is byte-identical to output
+  without telemetry (no extra helper parameter, no atomic helper, zero runtime
+  cost). Non-BVH modules and `BvhMode::{Refuse, StubMiss}` also stay
+  byte-identical even if `CountersAt` is set.
+- `BvhTelemetry::CountersAt { field, lo_dword }`: reads a 64-bit buffer device
+  address from `RootField::Constants` field `field` at dwords
+  `[lo_dword, lo_dword + 1]` at each `call_bvh_helper` site and passes it as a
+  trailing `u64` parameter to the software BVH helper.
+
+When `bda != 0` and the lane is EXEC-active, the helper increments a fixed
+`u32[8]` counter block via Device-scope relaxed `OpAtomicIAdd` (reusing
+`guarded_phys_atomic_helper`):
+
+| Slot | Byte offset | Meaning |
+|---:|---:|---|
+| 0 | 0 | `box16_tests`: non-empty `box16` child slab tests (empty `u32::MAX` slots skipped) |
+| 1 | 4 | `box32_tests`: non-empty `box32` child slab tests (empty `u32::MAX` slots skipped) |
+| 2 | 8 | `tri_tests`: triangle node tests entered (including T1/T2 bad-ray entries) |
+| 3 | 12 | `tri_hits`: triangle node tests where `hit` is true |
+| 4 | 16 | `box_hits`: non-empty box child slab tests that hit |
+| 5 | 20 | `invalid_nodes`: active lanes reaching `invalid_blk` (OOB, wrong T# type, tags `6`/`7`) or `GuestVaHook` returning `0` |
+| 6 | 24 | `reserved0` (deferred traversal depth slot) |
+| 7 | 28 | `reserved1` (deferred traversal depth slot) |
+
+Passing a `0` BDA is a strict no-op (zero atomic writes). Masked-off EXEC lanes
+never increment any counter. `texload --bvh --bvh-telemetry` verifies exact
+GPU counter readbacks against synthetic `box16`, `box32`, triangle hit/miss/NaN,
+invalid tag `6`/`7`, OOB, wrong T# type, and zero-BDA cases with zero Vulkan
+validation errors.

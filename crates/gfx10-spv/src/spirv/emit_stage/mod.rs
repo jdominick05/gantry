@@ -515,6 +515,7 @@ pub(super) fn emit_stage_with_emit_options(
         bvh_mode: setup.bvh_mode,
         bvh_float_mode: setup.bvh_float_mode,
         bvh_spec: setup.bvh_spec,
+        bvh_telemetry_members: setup.bvh_telemetry_members,
         bvh_helper: decls.bvh_helper,
         helper_lane_policy: setup.helper_lane_policy,
         mesh: decls.mesh.as_ref(),
@@ -828,6 +829,7 @@ pub(super) struct StageEmit<'a> {
     bvh_mode: BvhMode,
     bvh_float_mode: BvhFloatMode,
     bvh_spec: Option<bvh::ResolvedBvhSpec>,
+    bvh_telemetry_members: Option<(usize, usize)>,
     bvh_helper: Option<bvh::BvhHelperIds>,
     helper_lane_policy: HelperLanePolicy,
     /// RFC 0014: the mesh stage's plan and ids, when the stage is `Mesh`.

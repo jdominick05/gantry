@@ -123,6 +123,7 @@ impl StageEmit<'_> {
             param(writer, u32_ty),
         );
         let active = param(writer, bool_ty);
+        let telem = ids.telem_add_fn.map(|add_fn| (add_fn, param(writer, u64_ty)));
 
         let (entry, valid_dispatch, box_prep, tri_entry, dispatch_merge, invalid_blk, fn_merge) = (
             writer.id(),
@@ -150,6 +151,11 @@ impl StageEmit<'_> {
 
         // --- Entry: T# decode, pointer type/bounds/48-bit VA guard ---
         writer.op(OP_LABEL, &[entry]);
+        let telem_ctx = telem.map(|(add_fn, bda)| {
+            let nz = self.bvh_cmp(writer, OP_I_NOT_EQUAL, bda, ku64(0));
+            let ok = self.bvh_bool(writer, OP_LOGICAL_AND, nz, active);
+            ((add_fn, bda), ok)
+        });
 
         let t3_type = self.bvh_u32(writer, OP_SHIFT_RIGHT_LOGICAL, t3, ku32(28));
         let type_ok = self.bvh_cmp(writer, OP_I_EQUAL, t3_type, ku32(8));
@@ -279,6 +285,9 @@ impl StageEmit<'_> {
 
         // --- Invalid branch: zero loads, return provisional OD-3 invalid ---
         writer.op(OP_LABEL, &[invalid_blk]);
+        if let Some(((add_fn, bda), ok)) = telem_ctx {
+            self.bvh_telem_inc(writer, add_fn, bda, ku64(20), ok);
+        }
         let invalid_res = writer.id();
         writer.op(
             OP_COMPOSITE_CONSTRUCT,
@@ -319,6 +328,9 @@ impl StageEmit<'_> {
                 );
 
                 writer.op(OP_LABEL, &[translate_invalid_blk]);
+                if let Some(((add_fn, bda), ok)) = telem_ctx {
+                    self.bvh_telem_inc(writer, add_fn, bda, ku64(20), ok);
+                }
                 let trans_invalid_res = writer.id();
                 writer.op(
                     OP_COMPOSITE_CONSTRUCT,
@@ -518,6 +530,12 @@ impl StageEmit<'_> {
         let slab_hit = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tnear_g, upper);
         let not_bad = self.bvh_not(writer, child_bad);
         let hit = self.bvh_bool(writer, OP_LOGICAL_AND, not_bad, slab_hit);
+        if let Some(((add_fn, bda), ok)) = telem_ctx {
+            let box_off = self.bvh_sel(writer, u64_ty, is_box32, ku64(4), ku64(0));
+            self.bvh_telem_inc(writer, add_fn, bda, box_off, ok);
+            let box_hit_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, hit);
+            self.bvh_telem_inc(writer, add_fn, bda, ku64(16), box_hit_ok);
+        }
         let tested_ptr = self.bvh_sel(writer, u32_ty, hit, child_ptr, miss_ptr);
         let tested_key = self.bvh_sel(writer, u32_ty, hit, tnear, key_miss);
         writer.op(OP_BRANCH, &[child_merge]);
@@ -611,6 +629,7 @@ impl StageEmit<'_> {
             orig,
             dir,
             inv,
+            telem_ctx,
         );
 
         writer.op(OP_LABEL, &[dispatch_merge]);
@@ -744,6 +763,29 @@ impl StageEmit<'_> {
             &[self.u32_type, val, ptr, MEMORY_ACCESS_ALIGNED, 4],
         );
         val
+    }
+
+    pub(super) fn bvh_telem_inc(
+        &self,
+        writer: &mut Writer,
+        telem_add_fn: u32,
+        telem_bda: u32,
+        byte_off: u32,
+        cond: u32,
+    ) {
+        let addr = self.bvh_u64(writer, OP_IADD, telem_bda, byte_off);
+        let old = writer.id();
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[
+                self.u32_type,
+                old,
+                telem_add_fn,
+                addr,
+                self.u32_constants[&1],
+                cond,
+            ],
+        );
     }
 
     pub(super) fn bvh_select4(&self, writer: &mut Writer, idx: u32, vals: [u32; 4]) -> u32 {

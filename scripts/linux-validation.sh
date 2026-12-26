@@ -242,7 +242,7 @@ echo "running headless demos with --validation"
 run_demo compute --descriptor-buffer --validation
 run_demo texload --validation
 run_demo texload --bvh-stub --validation
-run_demo texload --bvh --validation
+run_demo texload --bvh --bvh-telemetry --validation
 run_demo texsample --validation
 run_demo texsample --vkhost --validation
 run_demo texsample --vkhost --heap --validation
