@@ -153,8 +153,7 @@ impl StageEmit<'_> {
         }
         defined.insert(low);
         for &(_, high) in writes {
-            let high_id = self.slot(high, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, high_id, low_id]);
+            self.copy_value(writer, high, low_id, Ty::Bool, offset)?;
             defined.insert(high);
         }
         Ok(())
@@ -185,8 +184,7 @@ impl StageEmit<'_> {
         if let Some(result) =
             self.try_mask_cmp_u64(writer, defined, inst, name, &sources, offset)?
         {
-            let dst = self.slot(*scc, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, result]);
+            self.copy_value(writer, *scc, result, Ty::Bool, offset)?;
             defined.insert(*scc);
             return Ok(());
         }
@@ -205,8 +203,7 @@ impl StageEmit<'_> {
         } else {
             eq
         };
-        let dst = self.slot(*scc, offset)?;
-        writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, result]);
+        self.copy_value(writer, *scc, result, Ty::Bool, offset)?;
         defined.insert(*scc);
         Ok(())
     }

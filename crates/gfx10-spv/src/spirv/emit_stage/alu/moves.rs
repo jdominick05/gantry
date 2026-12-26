@@ -67,8 +67,7 @@ impl StageEmit<'_> {
                             writer, defined, inst, &source, is_hi, what,
                         )?
                     };
-                    let dst = self.slot(value, offset)?;
-                    writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, bool_id]);
+                    self.copy_value(writer, value, bool_id, Ty::Bool, offset)?;
                     defined.insert(value);
                     return Ok(());
                 }
@@ -97,8 +96,7 @@ impl StageEmit<'_> {
                                 what: "move source is not defined",
                             });
                         }
-                        let dst = self.slot(value, offset)?;
-                        writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, self.false_id]);
+                        self.copy_value(writer, value, self.false_id, Ty::Bool, offset)?;
                         defined.insert(value);
                         return Ok(());
                     }
@@ -118,11 +116,8 @@ impl StageEmit<'_> {
                             what: "move source is not defined",
                         });
                     }
-                    let dst = self.slot(value, offset)?;
-                    writer.op(
-                        OP_COPY_OBJECT,
-                        &[self.bool_type, dst, self.slot(src_val, offset)?],
-                    );
+                    let src_id = self.slot(src_val, offset)?;
+                    self.copy_value(writer, value, src_id, Ty::Bool, offset)?;
                     defined.insert(value);
                     return Ok(());
                 }
@@ -134,8 +129,7 @@ impl StageEmit<'_> {
                 {
                     let u32_id = self.operand_int_or_mask_dword(writer, defined, inst, &source)?;
                     let converted = self.coerce(writer, u32_id, Ty::U32, want);
-                    let dst = self.slot(value, offset)?;
-                    writer.op(OP_COPY_OBJECT, &[self.type_id(want), dst, converted]);
+                    self.copy_value(writer, value, converted, want, offset)?;
                     defined.insert(value);
                     return Ok(());
                 }
@@ -289,10 +283,10 @@ impl StageEmit<'_> {
             }
             let converted = self.coerce(writer, source_id, source_ty, want);
             if matches!(reg, Reg::V(_)) && self.uses_exec {
-                self.select_write_pc_safe(writer, defined, inst, reg, dst, converted, want)?;
+                self.select_write_pc_safe(writer, defined, inst, reg, value, converted, want)?;
                 defined.insert(value);
             } else {
-                writer.op(OP_COPY_OBJECT, &[self.type_id(want), dst, converted]);
+                self.copy_value(writer, value, converted, want, offset)?;
                 defined.insert(value);
             }
         }
@@ -368,11 +362,10 @@ impl StageEmit<'_> {
         let offset = inst.machine.offset;
         let want = self.ty(value);
         let converted = self.coerce(writer, new_u32, Ty::U32, want);
-        let dst = self.slot(value, offset)?;
         if matches!(reg, Reg::V(_)) && self.uses_exec {
-            self.select_write(writer, defined, inst, reg, dst, converted, want)?;
+            self.select_write(writer, defined, inst, reg, value, converted, want)?;
         } else {
-            writer.op(OP_COPY_OBJECT, &[self.type_id(want), dst, converted]);
+            self.copy_value(writer, value, converted, want, offset)?;
         }
         defined.insert(value);
         Ok(())

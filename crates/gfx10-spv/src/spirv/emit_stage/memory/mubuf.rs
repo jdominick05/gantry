@@ -48,13 +48,10 @@ impl StageEmit<'_> {
             .ok_or(ShaderError::Malformed("mubuf bounds helper missing"))?;
         let soff = match soffset64 {
             Some(id) => id,
-            None => *self
-                .u64_constants
-                .get(&0)
-                .ok_or(ShaderError::Unsupported {
-                    offset,
-                    what: "buffer offset",
-                })?,
+            None => *self.u64_constants.get(&0).ok_or(ShaderError::Unsupported {
+                offset,
+                what: "buffer offset",
+            })?,
         };
         let in_bounds = writer.id();
         writer.op(
@@ -352,8 +349,7 @@ impl StageEmit<'_> {
                 let half = self.mask16(writer, loaded, offset)?;
                 let combined = self.insert_half(writer, old, half, high, offset)?;
                 if !self.uses_exec {
-                    let dst = self.slot(value, offset)?;
-                    writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, combined]);
+                    self.copy_value(writer, value, combined, Ty::U32, offset)?;
                 }
                 self.finish_vector_pc_safe(writer, defined, inst, value, combined, Ty::U32)?;
             }

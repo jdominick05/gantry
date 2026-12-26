@@ -174,8 +174,7 @@ impl StageEmit<'_> {
         };
         let dst = self.slot(value, offset)?;
         if mask_id == self.true_id {
-            self.put(writer, dst, new_id, ty, ty);
-            return Ok(());
+            return self.copy_value(writer, value, new_id, ty, offset);
         }
         let old_id = if let Reg::V(r) = reg
             && let Some(repl_opt) = self.pc_rel.dead_pc_old_dst_repl(self.current_site.get(), r)
@@ -216,8 +215,7 @@ impl StageEmit<'_> {
             }
         };
         if new_id == old_id {
-            self.put(writer, dst, new_id, ty, ty);
-            return Ok(());
+            return self.copy_value(writer, value, new_id, ty, offset);
         }
         writer.op(OP_SELECT, &[self.type_id(ty), dst, mask_id, new_id, old_id]);
         Ok(())

@@ -885,8 +885,7 @@ impl StageEmit<'_> {
             let bool_res = self.int_pair_bit(writer, *lo, *hi, offset)?;
             self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
             for &(_, value) in &data {
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, bool_res]);
+                self.copy_value(writer, value, bool_res, Ty::Bool, offset)?;
                 defined.insert(value);
             }
             return Ok(());
@@ -898,8 +897,7 @@ impl StageEmit<'_> {
             });
         }
         for (&(_, value), &id) in data.iter().zip(&result) {
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, id]);
+            self.copy_value(writer, value, id, Ty::U32, offset)?;
             defined.insert(value);
         }
         if let Some(scc) = scc {
@@ -964,13 +962,12 @@ impl StageEmit<'_> {
         writer.op(op, &[self.u64_type, shifted, val64, shift64]);
         let (res_lo, res_hi) = self.wide_split(writer, shifted)?;
         for (val, res) in [(lo_val, res_lo), (hi_val, res_hi)] {
-            let target = if self.uses_exec {
-                writer.id()
+            if self.uses_exec {
+                self.finish_vector(writer, defined, inst, val, res, Ty::U32)?;
             } else {
-                self.slot(val, offset)?
-            };
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, target, res]);
-            self.finish_vector(writer, defined, inst, val, target, Ty::U32)?;
+                self.copy_value(writer, val, res, Ty::U32, offset)?;
+                self.finish_vector(writer, defined, inst, val, res, Ty::U32)?;
+            }
         }
         Ok(())
     }

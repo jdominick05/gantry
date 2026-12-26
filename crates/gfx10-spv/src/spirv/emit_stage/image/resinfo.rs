@@ -633,10 +633,10 @@ impl StageEmit<'_> {
 
         let channels = (0..4usize).filter(|&ch| (*dmask >> ch) & 1 != 0);
         for (channel, &(_, value)) in channels.zip(inst.writes.iter()) {
-            let dst = self.slot(value, offset)?;
-            let target = if self.uses_exec { writer.id() } else { dst };
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, target, cols[channel]]);
-            self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
+            if !self.uses_exec {
+                self.copy_value(writer, value, cols[channel], Ty::U32, offset)?;
+            }
+            self.finish_vector_pc_safe(writer, defined, inst, value, cols[channel], Ty::U32)?;
         }
         Ok(())
     }

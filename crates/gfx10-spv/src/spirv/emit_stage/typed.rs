@@ -453,8 +453,7 @@ impl StageEmit<'_> {
         for (i, word) in out_words.into_iter().enumerate() {
             let (_, value) = inst.writes[i];
             if !self.uses_exec {
-                let dst = self.slot(value, at)?;
-                writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, word]);
+                self.copy_value(writer, value, word, Ty::U32, at)?;
             }
             self.finish_vector_pc_safe(writer, defined, inst, value, word, Ty::U32)?;
         }
@@ -546,8 +545,7 @@ impl StageEmit<'_> {
                     };
                     let (_, value) = inst.writes[usize::from(index)];
                     if !self.uses_exec {
-                        let dst = self.slot(value, at)?;
-                        writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, bits_id]);
+                        self.copy_value(writer, value, bits_id, Ty::U32, at)?;
                     }
                     self.finish_vector_pc_safe(writer, defined, inst, value, bits_id, Ty::U32)?;
                 }

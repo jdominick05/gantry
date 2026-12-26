@@ -43,6 +43,7 @@ pub(super) struct ReservedHeader {
     pub(super) legacy_mul_product: Option<u32>,
     pub(super) bvh_no_contraction: Option<[u32; bvh::BVH_NO_CONTRACTION_COUNT]>,
     pub(super) bvh_va_hook_fn: Option<u32>,
+    pub(super) decorated_slot_ids: BTreeSet<u32>,
     pub(super) ids: HeaderIds,
 }
 
@@ -707,6 +708,14 @@ pub(super) fn reserve_and_write_header(
         },
     );
 
+    let mut decorated_slot_ids: BTreeSet<u32> = image_load_slots.iter().copied().collect();
+    decorated_slot_ids.extend(sample_texture_slots.iter().copied());
+    decorated_slot_ids.extend(cube_resinfo_sites.values().filter_map(|&slot| slot));
+    decorated_slot_ids.extend(noncube_resinfo_slots.iter().copied());
+    decorated_slot_ids.extend(load_mip_slots.iter().copied());
+    decorated_slot_ids.extend(storage_slots.iter().copied());
+    decorated_slot_ids.extend(sample_sampler_slots.iter().copied());
+
     ReservedHeader {
         slots,
         mesh,
@@ -750,6 +759,7 @@ pub(super) fn reserve_and_write_header(
         legacy_mul_product,
         bvh_no_contraction,
         bvh_va_hook_fn,
+        decorated_slot_ids,
         ids,
     }
 }

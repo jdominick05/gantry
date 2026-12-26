@@ -125,8 +125,7 @@ impl StageEmit<'_> {
         // zero for every dword, so nothing is loaded.
         if immediate < 0 {
             for &(_, value) in &inst.writes {
-                let dst = self.slot(value, at)?;
-                writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, self.zero]);
+                self.copy_value(writer, value, self.zero, Ty::U32, at)?;
                 defined.insert(value);
             }
             return Ok(());
@@ -211,8 +210,7 @@ impl StageEmit<'_> {
                     heap_valid,
                 ],
             );
-            let dst = self.slot(value, at)?;
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, result]);
+            self.copy_value(writer, value, result, Ty::U32, at)?;
             defined.insert(value);
         }
         debug_assert_eq!(inst.writes.len(), dwords);

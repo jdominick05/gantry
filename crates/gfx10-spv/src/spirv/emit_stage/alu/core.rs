@@ -34,7 +34,7 @@ impl StageEmit<'_> {
         let dst = self.slot(result, offset)?;
         match name {
             "s_movk_i32" => {
-                writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, imm_id]);
+                self.copy_value(writer, result, imm_id, Ty::U32, offset)?;
             }
             "s_addk_i32" | "s_mulk_i32" => {
                 let old_id = self.operand(writer, defined, *dst_op, Ty::U32, inst)?;
@@ -154,8 +154,7 @@ impl StageEmit<'_> {
                 &[self.bool_type, new_bool, is_target, bit_val, old_bool],
             );
             for &(_, value) in &data {
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, new_bool]);
+                self.copy_value(writer, value, new_bool, Ty::Bool, offset)?;
                 defined.insert(value);
             }
             return Ok(());
@@ -204,8 +203,7 @@ impl StageEmit<'_> {
             let hi_out = writer.id();
             writer.op(OP_SELECT, &[self.u32_type, hi_out, in_hi, hi_new, old_hi]);
             for (&(_, value), id) in data.iter().zip([lo_out, hi_out]) {
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, id]);
+                self.copy_value(writer, value, id, Ty::U32, offset)?;
                 defined.insert(value);
             }
             return Ok(());
@@ -221,8 +219,7 @@ impl StageEmit<'_> {
         }
         let old = self.operand(writer, defined, *dst_op, Ty::U32, inst)?;
         let out = update_dword(writer, old);
-        let dst = self.slot(result, offset)?;
-        writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, out]);
+        self.copy_value(writer, result, out, Ty::U32, offset)?;
         defined.insert(result);
         Ok(())
     }
@@ -327,8 +324,7 @@ impl StageEmit<'_> {
             } else {
                 self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
             }
-            let dst = self.slot(result, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, bool_res]);
+            self.copy_value(writer, result, bool_res, Ty::Bool, offset)?;
             defined.insert(result);
             return Ok(());
         }
@@ -372,8 +368,7 @@ impl StageEmit<'_> {
             } else {
                 self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
             }
-            let dst = self.slot(result, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, bool_res]);
+            self.copy_value(writer, result, bool_res, Ty::Bool, offset)?;
             defined.insert(result);
             return Ok(());
         }
@@ -438,11 +433,12 @@ impl StageEmit<'_> {
         };
         let old_u32 = self.read_old_dst_u32(writer, defined, inst, offset)?;
         let dst = self.slot(result, offset)?;
-        let target = if matches!(reg, Reg::V(_)) && self.uses_exec {
-            writer.id()
-        } else {
-            dst
-        };
+        let target =
+            if matches!(reg, Reg::V(_)) && self.uses_exec && !self.can_elide_exec_select(inst) {
+                writer.id()
+            } else {
+                dst
+            };
         let valu = match &inst.fields {
             Fields::Valu(v) => Some(v),
             _ => None,

@@ -99,8 +99,7 @@ impl StageEmit<'_> {
             let loaded = writer.id();
             writer.op(OP_LOAD, &[self.u32_type, loaded, pointer, 2, 4]);
             let (_, value) = inst.writes[i];
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, loaded]);
+            self.copy_value(writer, value, loaded, Ty::U32, offset)?;
             defined.insert(value);
             // Every dword is its own load, so each destination is a
             // distinct SSA value and a later read picks the right one.
@@ -320,8 +319,7 @@ impl StageEmit<'_> {
                 ],
             );
             let (_, value) = inst.writes[i as usize];
-            let dst = self.slot(value, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, loaded]);
+            self.copy_value(writer, value, loaded, Ty::U32, offset)?;
             defined.insert(value);
             if i + 1 < dwords {
                 let next = writer.id();

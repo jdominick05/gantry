@@ -90,12 +90,16 @@ fn legacy_mul_32_module() -> SpirvModule {
     cw.push(v_mov_sgpr(2, 3)); // v2 = s3
     for i in 0..32u32 {
         let dst = 4 + (i % 8);
-        let lhs = if i % 2 == 0 { 256 + 1 } else { 256 + 2 };
+        let lhs = if i == 0 {
+            256 + 1
+        } else {
+            256 + (4 + ((i - 1) % 8))
+        };
         let rhs = if i % 2 == 0 { 2 } else { 1 };
         cw.push(v_mul_legacy_f32(dst, lhs, rhs));
     }
     cw.push(v_mov_const(0, 0x80)); // v0 = 0
-    cw.extend(global_store(0, 4, 0, 0));
+    cw.extend(global_store(0, 4 + 7, 0, 0));
     cw.push(0xBF81_0000);
     let program = build(&cw, false);
     assert_eq!(
@@ -365,12 +369,16 @@ fn legacy_mul_32_hw_ftz_elides_flush_and_uses_min_normal_check() {
     cw.push(v_mov_sgpr(2, 3)); // v2 = s3
     for i in 0..32u32 {
         let dst = 4 + (i % 8);
-        let lhs = if i % 2 == 0 { 256 + 1 } else { 256 + 2 };
+        let lhs = if i == 0 {
+            256 + 1
+        } else {
+            256 + (4 + ((i - 1) % 8))
+        };
         let rhs = if i % 2 == 0 { 2 } else { 1 };
         cw.push(v_mul_legacy_f32(dst, lhs, rhs));
     }
     cw.push(v_mov_const(0, 0x80)); // v0 = 0
-    cw.extend(global_store(0, 4, 0, 0));
+    cw.extend(global_store(0, 4 + 7, 0, 0));
     cw.push(0xBF81_0000);
     let program = build(&cw, false);
 

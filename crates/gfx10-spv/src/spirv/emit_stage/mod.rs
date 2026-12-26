@@ -408,6 +408,45 @@ pub(super) fn emit_stage_with_emit_options(
         }
     }
 
+    let mut dce_protected: std::collections::HashSet<Value> = std::collections::HashSet::new();
+    if program.wave64 {
+        for (succ, block) in program.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                if !setup.live.contains(&phi.value) {
+                    continue;
+                }
+                let Reg::S(code) = phi.reg else {
+                    continue;
+                };
+                if setup.types.get(&phi.value).copied() != Some(Ty::Bool)
+                    || (code >= crate::ir::VCC && !is_vcc_reg(phi.reg) && !is_exec_reg(phi.reg))
+                {
+                    continue;
+                }
+                let partner_code = if code % 2 == 0 { code + 1 } else { code - 1 };
+                for (pos, (&pred, &raw_arg)) in block.preds.iter().zip(&phi.args).enumerate() {
+                    if !decls.casts.contains_key(&(pred, succ, phi.value)) {
+                        continue;
+                    }
+                    let arg = setup.pc_rel.mixed_phi_arg(phi.value, raw_arg);
+                    let arg_ty = setup.types.get(&arg).copied().unwrap_or(Ty::U32);
+                    if arg_ty != Ty::U32 {
+                        continue;
+                    }
+                    let partner = block
+                        .phis
+                        .iter()
+                        .find(|p| p.reg == Reg::S(partner_code))
+                        .and_then(|p| p.args.get(pos).copied())
+                        .or_else(|| crate::cfg::value_at_end(program, pred, Reg::S(partner_code)));
+                    if let Some(p_val) = partner {
+                        dce_protected.insert(p_val);
+                    }
+                }
+            }
+        }
+    }
+
     let mut loops_by_header = vec![None; program.blocks.len()];
     for (i, lp) in setup.plan.loops.iter().enumerate() {
         loops_by_header[lp.header] = Some(i);
@@ -506,6 +545,7 @@ pub(super) fn emit_stage_with_emit_options(
         vgpr_lane_ptrs: &setup.vgpr_lane_ptrs,
         pc_rel: &setup.pc_rel,
         const_u32: &setup.const_u32,
+        scalar_const_u32: &setup.scalar_const_u32,
         table_addr_parts: &decls.table_addr_parts,
         static_sampler_groups: &setup.static_sampler_groups,
         static_sampler_sites: &setup.static_sampler_sites,
@@ -535,6 +575,9 @@ pub(super) fn emit_stage_with_emit_options(
         vec3_type: decls.vec3_type,
         live: &setup.live,
         slot_pre_referenced: &slot_pre_referenced,
+        decorated_slot_ids: &decls.decorated_slot_ids,
+        dce_protected: &dce_protected,
+        skipped_dead_values: std::cell::RefCell::new(std::collections::HashSet::new()),
         read_blocks: &read_blocks,
         phi_uses: &phi_uses,
         values: &setup.values,
@@ -768,6 +811,10 @@ pub(super) struct StageEmit<'a> {
     vgpr_lane_ptrs: &'a VgprLanePtrs,
     pc_rel: &'a crate::spirv::pc_rel::PcRelPlan,
     const_u32: &'a HashMap<Value, u32>,
+    /// Pure `collect_const_u32` map (without `augment_root_const_u32`
+    /// uninitialized-SGPR-to-zero assumptions), used for scalar constant
+    /// propagation in `operand()`.
+    scalar_const_u32: &'a HashMap<Value, u32>,
     table_addr_parts: &'a BTreeMap<usize, (u32, u32)>,
     /// #372: static-sampler S# groups by first SGPR, `(sampler-table
     /// member_index, table index)`.
@@ -786,6 +833,16 @@ pub(super) struct StageEmit<'a> {
     /// single-latch loop header's `OpPhi` before their defining block is
     /// emitted; collapsing them must not skip defining that slot id.
     slot_pre_referenced: &'a std::collections::HashSet<Value>,
+    /// Pre-allocated slot ids targeted by `OpDecorate` in the header (e.g.
+    /// `NonUniform` on T#/S# slots); aliasing must never leave these ids
+    /// undefined.
+    decorated_slot_ids: &'a BTreeSet<u32>,
+    /// Values read implicitly by `edge_casts_for_target` (Wave64 `U32 -> Bool`
+    /// phi partner-arm reaching values) that pure-ALU DCE must not skip.
+    dce_protected: &'a std::collections::HashSet<Value>,
+    /// Dead values whose pure-ALU defining instruction was skipped by
+    /// emission-level DCE (`can_skip_dead_pure_alu`).
+    skipped_dead_values: std::cell::RefCell<std::collections::HashSet<Value>>,
     read_blocks: &'a HashMap<Value, Vec<usize>>,
     phi_uses: &'a HashMap<Value, Vec<(usize, usize)>>,
     values: &'a std::collections::HashSet<Value>,
@@ -1072,6 +1129,26 @@ impl StageEmit<'_> {
                 what: "raw mask read",
             });
         }
+        // Scalar constant propagation (gantry#221 Part B): substitute
+        // provably constant ordinary SGPRs when a matching bit-exact constant
+        // id is already declared. Never unfold VGPR copies (const_prop.rs:79),
+        // EXEC/VCC/M0, bool masks, root pointers, or pc_rel values.
+        if let Reg::S(code) = reg
+            && !is_exec_reg(Reg::S(code))
+            && !is_vcc_reg(Reg::S(code))
+            && code != crate::ir::M0
+            && self.ty(value) != Ty::Bool
+            && !self.root_ptrs.contains_key(&value)
+            && !self.pc_rel.is_pc(value)
+            && let Some(&bits) = self.scalar_const_u32.get(&value)
+            && let Some(const_id) = match want {
+                Ty::U32 => self.u32_constants.get(&bits).copied(),
+                Ty::F32 => self.f32_constants.get(&bits).copied(),
+                Ty::Bool => None,
+            }
+        {
+            return Ok(const_id);
+        }
         Ok(self.coerce(writer, self.slot(value, offset)?, self.ty(value), want))
     }
 
@@ -1196,10 +1273,59 @@ impl StageEmit<'_> {
         Ok(())
     }
 
+    /// Whether `value`'s current slot id may be rebound to alias another
+    /// already-dominating SPIR-V id instead of emitting `OpCopyObject`.
+    ///
+    /// Never alias when `value` is pre-referenced by a single-latch loop
+    /// header `OpPhi` or when its current slot id is decorated in the header.
+    pub(super) fn can_alias_slot(&self, value: Value, current_dst_id: u32) -> bool {
+        !self.slot_pre_referenced.contains(&value)
+            && !self.decorated_slot_ids.contains(&current_dst_id)
+    }
+
+    /// Write `src` into `value`'s slot, aliasing `self.slots[value] = src`
+    /// instead of emitting `OpCopyObject` when `from == to` and the slot is
+    /// neither pre-referenced nor header-decorated.
+    pub(super) fn put_value(
+        &self,
+        writer: &mut Writer,
+        value: Value,
+        src: u32,
+        from: Ty,
+        to: Ty,
+        offset: usize,
+    ) -> Result<(), ShaderError> {
+        let dst = self.slot(value, offset)?;
+        if from == to && src == dst {
+            return Ok(());
+        }
+        if from == to && self.can_alias_slot(value, dst) {
+            self.slots.borrow_mut().insert(value, src);
+            return Ok(());
+        }
+        self.put(writer, dst, src, from, to);
+        Ok(())
+    }
+
+    /// Alias `value` to same-type `src` instead of emitting `OpCopyObject`
+    /// when safe; otherwise emit `OpCopyObject` into `self.slot(value)`.
+    pub(super) fn copy_value(
+        &self,
+        writer: &mut Writer,
+        value: Value,
+        src: u32,
+        ty: Ty,
+        offset: usize,
+    ) -> Result<(), ShaderError> {
+        self.put_value(writer, value, src, ty, ty, offset)
+    }
+
     /// Write `src` into the existing id `dst`, converting from `from` to `to`.
     fn put(&self, writer: &mut Writer, dst: u32, src: u32, from: Ty, to: Ty) {
         if from == to {
-            writer.op(OP_COPY_OBJECT, &[self.type_id(to), dst, src]);
+            if dst != src {
+                writer.op(OP_COPY_OBJECT, &[self.type_id(to), dst, src]);
+            }
             return;
         }
         match (from, to) {
@@ -1242,7 +1368,7 @@ impl StageEmit<'_> {
         defined: &std::collections::HashSet<Value>,
         inst: &Inst,
         reg: Reg,
-        dst: u32,
+        value: Value,
         new_id: u32,
         ty: Ty,
     ) -> Result<(), ShaderError> {
@@ -1251,8 +1377,7 @@ impl StageEmit<'_> {
             return Ok(());
         }
         if self.can_elide_exec_select(inst) {
-            self.put(writer, dst, new_id, ty, ty);
-            return Ok(());
+            return self.copy_value(writer, value, new_id, ty, offset);
         }
         let Some(exec) = self.exec_mask(writer, defined, inst)? else {
             return Ok(());
@@ -1276,9 +1401,9 @@ impl StageEmit<'_> {
             self.coerce(writer, self.slot(old, offset)?, self.ty(old), ty)
         };
         if new_id == old_id {
-            self.put(writer, dst, new_id, ty, ty);
-            return Ok(());
+            return self.copy_value(writer, value, new_id, ty, offset);
         }
+        let dst = self.slot(value, offset)?;
         writer.op(OP_SELECT, &[self.type_id(ty), dst, exec, new_id, old_id]);
         Ok(())
     }
@@ -1309,8 +1434,7 @@ impl StageEmit<'_> {
                 what: "vector write",
             });
         };
-        let dst = self.slot(value, offset)?;
-        self.select_write(writer, defined, inst, reg, dst, new_id, ty)
+        self.select_write(writer, defined, inst, reg, value, new_id, ty)
     }
 
     pub(super) fn phi_mask_arm_allowed(
@@ -1497,6 +1621,13 @@ impl StageEmit<'_> {
                 what: "unlaunched lane side effect",
             });
         }
+        if self.can_skip_dead_pure_alu(defined, inst, site) {
+            let mut skipped = self.skipped_dead_values.borrow_mut();
+            for &(_, v) in &inst.writes {
+                skipped.insert(v);
+            }
+            return Ok(());
+        }
         match name {
             "v_mov_b32" | "s_mov_b32" => self.alu_move(writer, defined, inst)?,
             "s_movk_i32" | "s_addk_i32" | "s_mulk_i32" => self.alu_sopk(writer, defined, inst)?,
@@ -1601,6 +1732,133 @@ impl StageEmit<'_> {
             _ => return Err(ShaderError::Unsupported { offset, what: name }),
         }
         Ok(())
+    }
+
+    /// Conservative emission-level DCE gate for pure scalar/vector ALU and
+    /// compare instructions whose every written value is dead (`!self.live`).
+    /// Called only after all static soundness checks (`valu_unsupported_modifier`,
+    /// `check_root_ptr_reads`, `check_pc_rel_reads`, `check_fragment_side_effect`,
+    /// and DPP handling) have already passed.
+    fn can_skip_dead_pure_alu(
+        &self,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        site: (usize, usize),
+    ) -> bool {
+        if self.movrel_var.is_some()
+            || inst.writes.is_empty()
+            || self.legacy_mads.contains_key(&site)
+        {
+            return false;
+        }
+        let name = inst.name();
+        let ops = operands(inst);
+        let is_pure_compare = compare_spec(name).is_some()
+            && !name.starts_with("v_cmpx_")
+            && ops.len() >= 2
+            && (!name.starts_with("v_cmp_")
+                || (matches!(inst.writes.first(), Some(&(Reg::S(crate::ir::VCC), _)))
+                    && inst
+                        .writes
+                        .iter()
+                        .all(|&(reg, _)| is_vcc_reg(reg) || reg == Reg::Scc)
+                    && (!self.program.wave64
+                        || inst.writes.iter().filter(|&&(r, _)| is_vcc_reg(r)).count() == 2)));
+        let is_pure_op = match name {
+            "v_mov_b32" | "s_mov_b32" => !ops.is_empty(),
+            "s_movk_i32" | "s_addk_i32" | "s_mulk_i32" => matches!(
+                &inst.fields,
+                Fields::Sop {
+                    dst: Some(_),
+                    imm: Some(_),
+                    ..
+                }
+            ),
+            "s_bitset0_b32" | "s_bitset1_b32" | "s_bitset0_b64" | "s_bitset1_b64" => {
+                matches!(&inst.fields, Fields::Sop { dst: Some(_), .. }) && !ops.is_empty()
+            }
+            "v_cndmask_b32" | "v_fma_mix_f32" => ops.len() >= 3,
+            "s_cselect_b32" | "s_cselect_b64" => {
+                ops.len() >= 2
+                    && inst.read(Reg::Scc).is_some_and(|v| defined.contains(&v))
+                    && (name != "s_cselect_b64"
+                        || ops
+                            .iter()
+                            .take(2)
+                            .all(|op| !matches!(op, Operand::Literal(_))))
+            }
+            "v_fmac_f32" | "v_mac_f32" | "s_cmp_eq_u64" | "s_cmp_lg_u64" => ops.len() >= 2,
+            _ if is_pure_compare => true,
+            _ => alu_spec(name).is_some_and(|spec| ops.len() >= spec.args.len()),
+        };
+        if !is_pure_op {
+            return false;
+        }
+        for &(reg, value) in &inst.writes {
+            if self.live.contains(&value)
+                || self.slot_pre_referenced.contains(&value)
+                || self.dce_protected.contains(&value)
+                || is_exec_reg(reg)
+                || reg == Reg::S(crate::ir::M0)
+            {
+                return false;
+            }
+            if !is_pure_compare && is_vcc_reg(reg) {
+                return false;
+            }
+            if let Some(&slot_id) = self.slots.borrow().get(&value)
+                && self.decorated_slot_ids.contains(&slot_id)
+            {
+                return false;
+            }
+        }
+        // Keep instructions whose lowering would perform a static refusal on
+        // mask operands, raw mask reads, VCC/EXEC sources, or undefined
+        // source operands.
+        for op in ops {
+            if mask_flag(op) {
+                return false;
+            }
+            if let Some(reg) = mask_operand(op) {
+                if reg != Reg::Scc || inst.read(reg).is_none_or(|v| !defined.contains(&v)) {
+                    return false;
+                }
+                continue;
+            }
+            match *op {
+                Operand::Scalar { code, dwords } if code != crate::gfx10::NULL => {
+                    for i in 0..dwords {
+                        let Some(c) = code.checked_add(i) else {
+                            return false;
+                        };
+                        if is_exec_reg(Reg::S(c)) || is_vcc_reg(Reg::S(c)) {
+                            return false;
+                        }
+                        let Some(v) = inst.read(Reg::S(c)) else {
+                            return false;
+                        };
+                        if !defined.contains(&v) || self.ty(v) == Ty::Bool {
+                            return false;
+                        }
+                    }
+                }
+                Operand::Vector { reg, dwords } => {
+                    for i in 0..dwords {
+                        let Some(r) = reg.checked_add(i) else {
+                            return false;
+                        };
+                        let Some(v) = inst.read(Reg::V(r)) else {
+                            return false;
+                        };
+                        if !defined.contains(&v) || self.ty(v) == Ty::Bool {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn vgpr_lane_class(&self, value: Value) -> Option<PtrClass> {

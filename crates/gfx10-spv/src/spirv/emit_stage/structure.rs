@@ -405,6 +405,7 @@ impl StageEmit<'_> {
                                 match crate::cfg::value_at_end(self.program, *from, phi.reg) {
                                     Some(rv)
                                         if !dead_phis.contains(&rv)
+                                            && !self.skipped_dead_values.borrow().contains(&rv)
                                             && self.values.contains(&rv)
                                             && !self.root_ptrs.contains_key(&rv)
                                             && self.ty(rv) == want
@@ -503,6 +504,9 @@ impl StageEmit<'_> {
                                         what: "loop exit dispatch does not nest",
                                     });
                                 }
+                            }
+                            Some(rv) if self.skipped_dead_values.borrow().contains(&rv) => {
+                                self.merge_undef(want)
                             }
                             Some(rv) if self.ty(rv) == want => {
                                 match self.slots.borrow().get(&rv).copied() {
@@ -1510,7 +1514,7 @@ impl StageEmit<'_> {
             ));
         }
         if !has_continue_phi
-            && !self.slot_pre_referenced.contains(&phi.value)
+            && self.can_alias_slot(phi.value, self_id)
             && let Some(canon) = Self::trivial_phi_value(Some(self_id), &edges)
                 .or_else(|| self.lookup_cached_phi(ty_id, &edges))
         {

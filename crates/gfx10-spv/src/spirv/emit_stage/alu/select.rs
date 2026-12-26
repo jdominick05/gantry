@@ -298,8 +298,7 @@ impl StageEmit<'_> {
                 OP_SELECT,
                 &[self.bool_type, selected, condition, left, right],
             );
-            let dst = self.slot(result, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, selected]);
+            self.copy_value(writer, result, selected, Ty::Bool, offset)?;
             defined.insert(result);
             return Ok(());
         }
@@ -318,8 +317,7 @@ impl StageEmit<'_> {
                 OP_SELECT,
                 &[self.bool_type, selected, condition, left, right],
             );
-            let dst = self.slot(result, offset)?;
-            writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, selected]);
+            self.copy_value(writer, result, selected, Ty::Bool, offset)?;
             defined.insert(result);
             return Ok(());
         }
@@ -567,8 +565,7 @@ impl StageEmit<'_> {
                 &[self.u32_type, sel_hi, condition, src0_hi, src1_hi],
             );
             for (&(_, value), id) in data.iter().zip([sel_lo, sel_hi]) {
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, id]);
+                self.copy_value(writer, value, id, Ty::U32, offset)?;
                 defined.insert(value);
             }
             return Ok(());
@@ -665,12 +662,10 @@ impl StageEmit<'_> {
                 let hi1 = hi_for_op(&sources[1])?;
                 let sel_hi = writer.id();
                 writer.op(OP_SELECT, &[self.u32_type, sel_hi, condition, hi0, hi1]);
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.u32_type, dst, sel_hi]);
+                self.copy_value(writer, value, sel_hi, Ty::U32, offset)?;
                 defined.insert(value);
             } else {
-                let dst = self.slot(value, offset)?;
-                writer.op(OP_COPY_OBJECT, &[self.bool_type, dst, result]);
+                self.copy_value(writer, value, result, Ty::Bool, offset)?;
                 defined.insert(value);
             }
         }

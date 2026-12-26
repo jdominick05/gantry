@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct StageDecls {
     pub(super) header: HeaderIds,
     pub(super) slots: HashMap<Value, u32>,
+    pub(super) decorated_slot_ids: BTreeSet<u32>,
     pub(super) mesh: Option<MeshEmit>,
     pub(super) const_offsets: BTreeMap<(usize, usize), [i32; 3]>,
     pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
@@ -147,6 +148,7 @@ pub(super) fn emit_declarations(
     } = setup;
     let ReservedHeader {
         slots,
+        decorated_slot_ids,
         mesh,
         uses_typed_image,
         uses_image_load,
@@ -189,6 +191,7 @@ pub(super) fn emit_declarations(
         bvh_no_contraction,
         bvh_va_hook_fn,
         ids,
+        ..
     } = header;
     let HeaderIds {
         main,
@@ -1914,6 +1917,7 @@ pub(super) fn emit_declarations(
             push_type,
         },
         slots,
+        decorated_slot_ids,
         mesh,
         const_offsets,
         legacy_mads,

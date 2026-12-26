@@ -76,7 +76,10 @@ fn parse_interp_f16(inst: &Inst) -> Result<InterpF16, ShaderError> {
 /// (section 9.5: `neg`, `abs`, `clamp`, `omod`, `op_sel[0..2]`, and `op_sel[3]`
 /// on the p1, whose result is a whole f32 dword), and a channel past dword 1
 /// of a half row (section 7.1).
-pub(super) fn parse_interp_f16_with(inst: &Inst, raw_barycentrics: bool) -> Result<InterpF16, ShaderError> {
+pub(super) fn parse_interp_f16_with(
+    inst: &Inst,
+    raw_barycentrics: bool,
+) -> Result<InterpF16, ShaderError> {
     let (off, name) = (inst.machine.offset, inst.name());
     let p1lv = name == "v_interp_p1lv_f16";
     need(!p1lv || raw_barycentrics, off, "interp p1lv")?;
@@ -423,7 +426,10 @@ pub(super) fn propagate_bary_copies(
     copies
 }
 
-pub(super) fn is_bary_copy_inst(inst: &Inst, bary_copies: &HashMap<Value, (Barycentric, u8)>) -> bool {
+pub(super) fn is_bary_copy_inst(
+    inst: &Inst,
+    bary_copies: &HashMap<Value, (Barycentric, u8)>,
+) -> bool {
     matches!(inst.name(), "v_mov_b32" | "v_cndmask_b32")
         && valu_plain_no_mods(inst).is_some()
         && inst
@@ -517,8 +523,7 @@ impl StageEmit<'_> {
         let hi = self.f32_to_f16_bits(w, c1, false, off)?;
         let packed = self.pack(w, lo, hi, off)?;
         if !self.uses_exec {
-            let slot = self.slot(dst, off)?;
-            w.op(OP_COPY_OBJECT, &[self.u32_type, slot, packed]);
+            self.copy_value(w, dst, packed, Ty::U32, off)?;
         }
         self.finish_vector(w, def, inst, dst, packed, Ty::U32)
     }
@@ -583,8 +588,7 @@ impl StageEmit<'_> {
         }
         if name == "v_interp_p1_f32" {
             if !self.uses_exec && self.live.contains(&dst) {
-                let slot = self.slot(dst, off)?;
-                w.op(OP_COPY_OBJECT, &[self.u32_type, slot, self.zero]);
+                self.copy_value(w, dst, self.zero, Ty::U32, off)?;
             }
             return self.finish_vector(w, def, inst, dst, self.zero, Ty::U32);
         }
@@ -692,8 +696,7 @@ impl StageEmit<'_> {
             };
             let bits = self.insert_half(w, old, half, f.high, off)?;
             if !self.uses_exec {
-                let slot = self.slot(dst, off)?;
-                w.op(OP_COPY_OBJECT, &[self.u32_type, slot, bits]);
+                self.copy_value(w, dst, bits, Ty::U32, off)?;
             }
             return self.finish_vector(w, def, inst, dst, bits, Ty::U32);
         }
@@ -732,8 +735,7 @@ impl StageEmit<'_> {
             self.insert_half(w, old, half, f.high, off)?
         };
         if !self.uses_exec {
-            let slot = self.slot(dst, off)?;
-            w.op(OP_COPY_OBJECT, &[self.u32_type, slot, bits]);
+            self.copy_value(w, dst, bits, Ty::U32, off)?;
         }
         self.finish_vector(w, def, inst, dst, bits, Ty::U32)
     }
