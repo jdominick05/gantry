@@ -1824,19 +1824,29 @@ impl PcRelPlan {
             }
         }
 
-        for (bi, block) in program.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                if plan.values.contains_key(&phi.value) {
-                    continue;
-                }
-                let entry_has_pc = entry_preheader
-                    && bi == 0
-                    && program
-                        .inputs
-                        .iter()
-                        .any(|(reg, arg)| *reg == phi.reg && plan.values.contains_key(arg));
-                if entry_has_pc || phi.args.iter().any(|arg| plan.values.contains_key(arg)) {
-                    plan.mixed_phis.insert(phi.value);
+        let mut mixed_changed = true;
+        while mixed_changed {
+            mixed_changed = false;
+            for (bi, block) in program.blocks.iter().enumerate() {
+                for phi in &block.phis {
+                    if plan.values.contains_key(&phi.value) || plan.mixed_phis.contains(&phi.value)
+                    {
+                        continue;
+                    }
+                    let entry_has_pc = entry_preheader
+                        && bi == 0
+                        && program
+                            .inputs
+                            .iter()
+                            .any(|(reg, arg)| *reg == phi.reg && plan.values.contains_key(arg));
+                    if entry_has_pc
+                        || phi.args.iter().any(|arg| {
+                            *arg != phi.value
+                                && (plan.values.contains_key(arg) || plan.mixed_phis.contains(arg))
+                        })
+                    {
+                        mixed_changed |= plan.mixed_phis.insert(phi.value);
+                    }
                 }
             }
         }

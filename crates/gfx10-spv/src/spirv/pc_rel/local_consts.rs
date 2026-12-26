@@ -956,18 +956,38 @@ pub(super) fn compute_dead_pc_old_dst(
                 .is_none_or(|wh| dword_strictly_dominates_block(wh, phi_bi))
     };
 
+    let is_exec_all_active = |es: ExecState| -> bool {
+        !uses_exec
+            || (all_active.contains(&es.lo) && es.hi.is_none_or(|h| hi_all_active.contains(&h)))
+    };
+
+    let is_dead_killer_site = |ubi: usize,
+                               uii: usize,
+                               ureg: Reg,
+                               only_use: (usize, usize, u8),
+                               dead_sites: &HashSet<(usize, usize, u8)>|
+     -> bool {
+        let Reg::V(r) = ureg else {
+            return false;
+        };
+        let key = (ubi, uii, r);
+        if key == only_use {
+            return !op_reads[ubi][uii].contains(&ureg)
+                && eligible_dead_old_dst_inst(&program.blocks[ubi].insts[uii], r);
+        }
+        dead_sites.contains(&key)
+            && !op_reads[ubi][uii].contains(&ureg)
+            && eligible_dead_old_dst_inst(&program.blocks[ubi].insts[uii], r)
+    };
+
     let dead_outside = |exec_dom: &mut ExecDom,
                         root: Value,
                         write_exec: ExecState,
                         old_val: Value,
-                        site: (usize, usize, u8)|
+                        site: (usize, usize, u8),
+                        dead_sites: &HashSet<(usize, usize, u8)>|
      -> bool {
-        if !uses_exec {
-            return true;
-        }
-        if all_active.contains(&write_exec.lo)
-            && write_exec.hi.is_none_or(|h| hi_all_active.contains(&h))
-        {
+        if is_exec_all_active(write_exec) {
             return true;
         }
         let collect_dead_phi_closure = |start_phi: Value,
@@ -983,7 +1003,7 @@ pub(super) fn compute_dead_pc_old_dst(
             while let Some(pv) = q.pop_front() {
                 if let Some(ius) = inst_uses.get(&pv) {
                     for &(ubi, uii, ureg) in ius {
-                        if ubi != only_use.0 || uii != only_use.1 || ureg != Reg::V(only_use.2) {
+                        if !is_dead_killer_site(ubi, uii, ureg, only_use, dead_sites) {
                             return HashSet::new();
                         }
                     }
@@ -1012,6 +1032,7 @@ pub(super) fn compute_dead_pc_old_dst(
             let mut consumer_site = (site.0, site.1);
             let mut consumer_exec = write_exec;
             let mut chain_seen = HashSet::new();
+            let mut pending_phi_uses: Vec<Value> = Vec::new();
             while chain_seen.insert(cur)
                 && let Some(PcDefSite::Inst(dbi, dii)) = def_site.get(&cur).copied()
             {
@@ -1031,12 +1052,32 @@ pub(super) fn compute_dead_pc_old_dst(
                 if !def_all_active && !exec_dom.exec_dominates(def_exec, consumer_exec) {
                     break;
                 }
-                if phi_uses.get(&cur).is_some_and(|pus| !pus.is_empty()) {
-                    break;
+                if let Some(pus) = phi_uses.get(&cur) {
+                    let mut bad_phi = false;
+                    for &(pbi, ppi) in pus {
+                        let next_phi = &program.blocks[pbi].phis[ppi];
+                        if !matches!(next_phi.reg, Reg::V(_)) {
+                            bad_phi = true;
+                            break;
+                        }
+                        pending_phi_uses.push(next_phi.value);
+                    }
+                    if bad_phi {
+                        break;
+                    }
                 }
                 let uses_safe = inst_uses.get(&cur).is_none_or(|ius| {
                     ius.iter().all(|&(ubi, uii, ureg)| {
                         if ubi == consumer_site.0 && uii == consumer_site.1 && ureg == reg_v {
+                            return true;
+                        }
+                        if is_dead_killer_site(
+                            ubi,
+                            uii,
+                            ureg,
+                            (consumer_site.0, consumer_site.1, site.2),
+                            dead_sites,
+                        ) {
                             return true;
                         }
                         let uinst = &program.blocks[ubi].insts[uii];
@@ -1059,7 +1100,8 @@ pub(super) fn compute_dead_pc_old_dst(
                                         uii,
                                         canon_exec_state(&plan.exec_alias, use_exec),
                                     )
-                                    || exec_known_nonzero.is_nonzero_at(ubi, uii)))
+                                    || exec_known_nonzero.is_nonzero_at(ubi, uii)
+                                    || plan.is_guarded_rfl((ubi, uii))))
                             {
                                 return false;
                             }
@@ -1074,8 +1116,10 @@ pub(super) fn compute_dead_pc_old_dst(
                     break;
                 };
                 if matches!(def_site.get(&prev_old), Some(PcDefSite::Phi(_, _))) {
-                    dead_backedge_phis
-                        .extend(collect_dead_phi_closure(prev_old, (dbi, dii, site.2)));
+                    let closure = collect_dead_phi_closure(prev_old, (dbi, dii, site.2));
+                    if pending_phi_uses.iter().all(|pv| closure.contains(pv)) {
+                        dead_backedge_phis.extend(closure);
+                    }
                     break;
                 }
                 cur = prev_old;
@@ -1124,7 +1168,8 @@ pub(super) fn compute_dead_pc_old_dst(
                                     ii,
                                     canon_exec_state(&plan.exec_alias, use_exec),
                                 )
-                                || exec_known_nonzero.is_nonzero_at(bi, ii)))
+                                || exec_known_nonzero.is_nonzero_at(bi, ii)
+                                || plan.is_guarded_rfl((bi, ii))))
                         {
                             return false;
                         }
@@ -1141,6 +1186,15 @@ pub(super) fn compute_dead_pc_old_dst(
     };
 
     let _ = exec_reg;
+    struct DeadCandidate {
+        site: (usize, usize, u8),
+        dst_val: Value,
+        old: Value,
+        write_exec: ExecState,
+        all_active_write: bool,
+        reads_op: bool,
+    }
+    let mut candidates = Vec::new();
     for (bi, block) in program.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             let write_exec = if uses_exec {
@@ -1167,40 +1221,94 @@ pub(super) fn compute_dead_pc_old_dst(
                 if !eligible_dead_old_dst_inst(inst, r) {
                     continue;
                 }
-                if op_reads[bi][ii].contains(&reg)
-                    && !is_planned_pc_load_addr_reg(plan, (bi, ii), inst, r)
-                {
+                let reads_op = op_reads[bi][ii].contains(&reg);
+                if reads_op && !is_planned_pc_load_addr_reg(plan, (bi, ii), inst, r) {
                     continue;
                 }
-                if dead_outside(exec_dom, dst_val, write_exec, old, (bi, ii, r)) {
-                    out.insert((bi, ii, r), None);
-                } else if uses_exec {
-                    let mut visiting = HashSet::new();
-                    if let Some(orig) = resolve_pc_lane_origin(
-                        program,
-                        uses_exec,
-                        all_active,
-                        hi_all_active,
-                        plan,
-                        &def_site,
-                        &is_loop_header,
-                        old,
-                        &mut visiting,
-                    ) && !orig.has_all_active
-                        && !orig.write_execs.is_empty()
-                        && orig
-                            .write_execs
-                            .iter()
-                            .all(|&we| exec_dom.exec_dominates(write_exec, we))
-                        && let Some(prev) = orig.pre_pc
-                        && !plan.is_pc(prev)
-                        && !plan.is_mixed_phi(prev)
-                        && types.get(&prev).copied().unwrap_or(Ty::U32) != Ty::Bool
-                        && value_dominates_inst(prev, bi, ii)
-                    {
-                        out.insert((bi, ii, r), Some(prev));
-                    }
+                candidates.push(DeadCandidate {
+                    site: (bi, ii, r),
+                    dst_val,
+                    old,
+                    write_exec,
+                    all_active_write: is_exec_all_active(write_exec),
+                    reads_op,
+                });
+            }
+        }
+    }
+
+    // Greatest-fixed-point pruning for multi-site dead-old-dst phi closures:
+    // only non-op-read sites may act as killers inside a dead phi closure, and
+    // all-active writes are unconditionally dead.
+    let mut dead_sites: HashSet<(usize, usize, u8)> = candidates
+        .iter()
+        .filter(|c| !c.reads_op)
+        .map(|c| c.site)
+        .collect();
+    if uses_exec {
+        let mut pruned = true;
+        while pruned {
+            pruned = false;
+            for cand in &candidates {
+                if cand.reads_op || cand.all_active_write || !dead_sites.contains(&cand.site) {
+                    continue;
                 }
+                if !dead_outside(
+                    exec_dom,
+                    cand.dst_val,
+                    cand.write_exec,
+                    cand.old,
+                    cand.site,
+                    &dead_sites,
+                ) {
+                    dead_sites.remove(&cand.site);
+                    pruned = true;
+                }
+            }
+        }
+    }
+
+    for cand in &candidates {
+        let (bi, ii, r) = cand.site;
+        let is_dead = if !cand.reads_op {
+            dead_sites.contains(&cand.site)
+        } else {
+            dead_outside(
+                exec_dom,
+                cand.dst_val,
+                cand.write_exec,
+                cand.old,
+                cand.site,
+                &dead_sites,
+            )
+        };
+        if is_dead {
+            out.insert(cand.site, None);
+        } else if uses_exec {
+            let mut visiting = HashSet::new();
+            if let Some(orig) = resolve_pc_lane_origin(
+                program,
+                uses_exec,
+                all_active,
+                hi_all_active,
+                plan,
+                &def_site,
+                &is_loop_header,
+                cand.old,
+                &mut visiting,
+            ) && !orig.has_all_active
+                && !orig.write_execs.is_empty()
+                && orig
+                    .write_execs
+                    .iter()
+                    .all(|&we| exec_dom.exec_dominates(cand.write_exec, we))
+                && let Some(prev) = orig.pre_pc
+                && !plan.is_pc(prev)
+                && !plan.is_mixed_phi(prev)
+                && types.get(&prev).copied().unwrap_or(Ty::U32) != Ty::Bool
+                && value_dominates_inst(prev, bi, ii)
+            {
+                out.insert((bi, ii, r), Some(prev));
             }
         }
     }
