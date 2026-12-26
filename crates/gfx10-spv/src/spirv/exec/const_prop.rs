@@ -140,32 +140,39 @@ pub(in crate::spirv) fn collect_const_u32(program: &Program, uses_exec: bool) ->
                     && *dst_hi == dst_lo.saturating_add(1)
                     && let Some(src) = super::operands(inst).first().copied()
                 {
-                    let pair = super::wide::inline_int64(&src).or_else(|| match src {
-                        Operand::Literal(bits) => Some((bits, 0)),
-                        Operand::Scalar { code: 125, .. } => Some((0, 0)),
-                        Operand::Scalar { code, dwords: 2 }
-                            if code % 2 == 0
-                                && !is_exec_reg(Reg::S(code))
-                                && code != crate::ir::VCC + 1 =>
-                        {
-                            let lo = inst
-                                .read(Reg::S(code))
-                                .and_then(|v| const_u32.get(&v).copied());
-                            let hi = code
-                                .checked_add(1)
-                                .and_then(|c| inst.read(Reg::S(c)))
-                                .and_then(|v| const_u32.get(&v).copied());
-                            lo.zip(hi)
+                    let (lo_bits, hi_bits) = if let Some((lo, hi)) = super::wide::inline_int64(&src)
+                    {
+                        (Some(lo), Some(hi))
+                    } else {
+                        match src {
+                            Operand::Literal(bits) => (Some(bits), Some(0)),
+                            Operand::Scalar { code: 125, .. } => (Some(0), Some(0)),
+                            Operand::Scalar { code, dwords: 2 } => {
+                                // Guard each half independently as an ordinary scalar register
+                                // (matching `s_mov_b32`). Odd source pairs are accepted to match
+                                // `augment_root_const_u32` and root-pointer propagation.
+                                let read_const = |c: u8| {
+                                    (!is_exec_reg(Reg::S(c))
+                                        && !is_vcc_reg(Reg::S(c))
+                                        && c != crate::ir::M0)
+                                        .then(|| inst.read(Reg::S(c)))
+                                        .flatten()
+                                        .and_then(|v| const_u32.get(&v).copied())
+                                };
+                                (read_const(code), code.checked_add(1).and_then(read_const))
+                            }
+                            _ => (None, None),
                         }
-                        _ => None,
-                    });
-                    if let Some((lo_bits, hi_bits)) = pair {
-                        if const_u32.insert(*lo_val, lo_bits) != Some(lo_bits) {
-                            changed = true;
-                        }
-                        if const_u32.insert(*hi_val, hi_bits) != Some(hi_bits) {
-                            changed = true;
-                        }
+                    };
+                    if let Some(bits) = lo_bits
+                        && const_u32.insert(*lo_val, bits) != Some(bits)
+                    {
+                        changed = true;
+                    }
+                    if let Some(bits) = hi_bits
+                        && const_u32.insert(*hi_val, bits) != Some(bits)
+                    {
+                        changed = true;
                     }
                 }
             }

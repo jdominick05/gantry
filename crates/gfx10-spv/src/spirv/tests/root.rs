@@ -4218,3 +4218,217 @@ fn table_ptr32_const_hi_restored_exec_entry_phi_and_algebraic_folds() {
         "entry_preheader scalar phi with bound Constant entry input must refuse"
     );
 }
+
+#[test]
+fn collect_const_u32_smov_b64_propagates_halves_independently() {
+    let words = [
+        s_mov_sgpr(4, 0),         // s4 = dynamic
+        s_mov_const(5, 128 + 17), // s5 = 17
+        sop1(0x04, 10, 4),        // s_mov_b64 s[10:11], s[4:5] (dyn lo, const hi)
+        s_mov_const(6, 128 + 34), // s6 = 34
+        s_mov_sgpr(7, 1),         // s7 = dynamic
+        sop1(0x04, 12, 6),        // s_mov_b64 s[12:13], s[6:7] (const lo, dyn hi)
+        sop1(0x04, 14, 255),      // s_mov_b64 s[14:15], literal
+        0x1234_5678,              // literal
+        sop1(0x04, 16, 193),      // s_mov_b64 s[16:17], -1 (inline_int64)
+        sop1(0x04, 18, 125),      // s_mov_b64 s[18:19], null
+        s_mov_const(20, 128 + 7), // s20 = 7 (reused in synthetic special-reg reads below)
+        0xBF81_0000,              // s_endpgm
+    ];
+    let mut prog = build(&words, false);
+    let const_u32 = super::exec::collect_const_u32(&prog, false);
+
+    let mov64_writes = |p: &Program, dst_lo: u8| -> (Value, Value) {
+        let inst = p.blocks[0]
+            .insts
+            .iter()
+            .find(|i| {
+                i.name() == "s_mov_b64"
+                    && matches!(
+                        i.writes.as_slice(),
+                        [(Reg::S(lo), _), (Reg::S(hi), _)] if *lo == dst_lo && *hi == dst_lo + 1
+                    )
+            })
+            .unwrap_or_else(|| panic!("missing s_mov_b64 writing s[{dst_lo}:{}]", dst_lo + 1));
+        (inst.writes[0].1, inst.writes[1].1)
+    };
+
+    // Even pairs: each known half propagates independently without requiring the other.
+    let (s10, s11) = mov64_writes(&prog, 10);
+    assert_eq!(
+        const_u32.get(&s10),
+        None,
+        "non-const lo must stay non-const"
+    );
+    assert_eq!(const_u32.get(&s11), Some(&17), "const hi must propagate");
+
+    let (s12, s13) = mov64_writes(&prog, 12);
+    assert_eq!(const_u32.get(&s12), Some(&34), "const lo must propagate");
+    assert_eq!(
+        const_u32.get(&s13),
+        None,
+        "non-const hi must stay non-const"
+    );
+
+    // Existing pair-constant forms remain unchanged.
+    let (s14, s15) = mov64_writes(&prog, 14);
+    assert_eq!(const_u32.get(&s14), Some(&0x1234_5678));
+    assert_eq!(const_u32.get(&s15), Some(&0));
+
+    let (s16, s17) = mov64_writes(&prog, 16);
+    assert_eq!(const_u32.get(&s16), Some(&u32::MAX));
+    assert_eq!(const_u32.get(&s17), Some(&u32::MAX));
+
+    let (s18, s19) = mov64_writes(&prog, 18);
+    assert_eq!(const_u32.get(&s18), Some(&0));
+    assert_eq!(const_u32.get(&s19), Some(&0));
+
+    // Synthetic IR checks: odd ordinary pair and special-register guards
+    // (feeding a known constant Value into VCC/EXEC/M0 reads so the guards are
+    // actually exercised rather than passing vacuously).
+    let dyn_val = input_reg(&prog, Reg::S(0));
+    let const_val = prog.blocks[0]
+        .insts
+        .iter()
+        .find(|i| i.name() == "s_mov_b32" && i.writes == [(Reg::S(20), i.writes[0].1)])
+        .expect("s20 = 7")
+        .writes[0]
+        .1;
+    let template = prog.blocks[0]
+        .insts
+        .iter()
+        .find(|i| i.name() == "s_mov_b64")
+        .expect("s_mov_b64 template")
+        .clone();
+    let mut next_val = Value(
+        prog.blocks[0]
+            .insts
+            .iter()
+            .flat_map(|i| i.writes.iter().map(|&(_, v)| v.0))
+            .max()
+            .unwrap_or(0)
+            + 100,
+    );
+    let mut push_syn = |dst_lo: u8, src_code: u8, lo_v: Value, hi_v: Value| -> (Value, Value) {
+        let mut inst = template.clone();
+        inst.fields = crate::gfx10::Fields::Sop {
+            dst: Some(crate::gfx10::Operand::Scalar {
+                code: dst_lo,
+                dwords: 2,
+            }),
+            src: vec![crate::gfx10::Operand::Scalar {
+                code: src_code,
+                dwords: 2,
+            }],
+            imm: None,
+        };
+        inst.reads = vec![(Reg::S(src_code), lo_v), (Reg::S(src_code + 1), hi_v)];
+        let out_lo = next_val;
+        next_val = Value(next_val.0 + 1);
+        let out_hi = next_val;
+        next_val = Value(next_val.0 + 1);
+        inst.writes = vec![(Reg::S(dst_lo), out_lo), (Reg::S(dst_lo + 1), out_hi)];
+        prog.blocks[0].insts.push(inst);
+        (out_lo, out_hi)
+    };
+
+    let (odd_lo, odd_hi) = push_syn(30, 15, dyn_val, const_val);
+    let (vcc_lo, vcc_hi) = push_syn(32, crate::ir::VCC, const_val, const_val);
+    let (exec_lo, exec_hi) = push_syn(34, crate::ir::EXEC, const_val, const_val);
+    let (m0_lo_dst, m0_lo_hi_dst) = push_syn(36, crate::ir::M0, const_val, dyn_val);
+    let (m0_hi_lo_dst, m0_hi_dst) = push_syn(38, crate::ir::M0 - 1, dyn_val, const_val);
+    let (ord_vcc_lo, ord_vcc_hi) = push_syn(40, crate::ir::VCC - 1, const_val, const_val);
+    let (vcc_ord_lo, vcc_ord_hi) = push_syn(42, crate::ir::VCC + 1, const_val, const_val);
+
+    let const_u32 = super::exec::collect_const_u32(&prog, false);
+    assert_eq!(const_u32.get(&odd_lo), None);
+    assert_eq!(const_u32.get(&odd_hi), Some(&7), "odd pair const hi");
+    assert_eq!(const_u32.get(&vcc_lo), None, "VCC lo must not propagate");
+    assert_eq!(const_u32.get(&vcc_hi), None, "VCC hi must not propagate");
+    assert_eq!(const_u32.get(&exec_lo), None, "EXEC lo must not propagate");
+    assert_eq!(const_u32.get(&exec_hi), None, "EXEC hi must not propagate");
+    assert_eq!(const_u32.get(&m0_lo_dst), None, "M0 lo must not propagate");
+    assert_eq!(const_u32.get(&m0_lo_hi_dst), None);
+    assert_eq!(const_u32.get(&m0_hi_lo_dst), None);
+    assert_eq!(const_u32.get(&m0_hi_dst), None, "M0 hi must not propagate");
+    assert_eq!(const_u32.get(&ord_vcc_lo), Some(&7), "s105 lo is ordinary");
+    assert_eq!(
+        const_u32.get(&ord_vcc_hi),
+        None,
+        "VCC_LO hi must not propagate"
+    );
+    assert_eq!(
+        const_u32.get(&vcc_ord_lo),
+        None,
+        "VCC_HI lo must not propagate"
+    );
+    assert_eq!(const_u32.get(&vcc_ord_hi), Some(&7), "s108 hi is ordinary");
+}
+
+#[test]
+fn table_ptr_pair_smov_b64_const_hi_phi_and_dynamic_hi_refusal() {
+    const TABLE: u64 = 0x0000_0001_0000_C000;
+    const OUT: u64 = 0x0000_0002_0000_D000;
+    const TABLE_WORD: u32 = 0x55AA_33CC;
+    let root = spill_table_root();
+    let bindings = spill_table_bindings();
+
+    // Branch diamond: each arm copies (TablePtr32, const 0) via s_mov_b64
+    // into s[10:11]; merge phis s[10:11] and consumes it in s_load_dwordx8.
+    let mut words = Vec::new();
+    words.push(s_mov_sgpr(4, 0)); // 0: s4 = TablePtr32
+    words.push(s_mov_sgpr(6, 0)); // 1: s6 = TablePtr32
+    words.push(s_cmp_eq_u32(1, 128)); // 2: if s1 == 0
+    words.push(s_cbranch_scc0(3)); // 3: jump to else (+3 dwords -> 7)
+    // then (3 dwords: 4..7):
+    words.push(s_mov_const(5, 128)); // 4: s5 = 0
+    words.push(sop1(0x04, 10, 4)); // 5: s_mov_b64 s[10:11], s[4:5]
+    words.push(s_branch(2)); // 6: jump to merge (+2 dwords -> 9)
+    // else (2 dwords: 7..9):
+    words.push(s_mov_const(7, 128)); // 7: s7 = 0
+    words.push(sop1(0x04, 10, 6)); // 8: s_mov_b64 s[10:11], s[6:7]
+    // merge (9):
+    words.extend(s_load(0x03, 12, 10, 0));
+    words.push(v_mov_const(0, 128));
+    words.push(v_mov_sgpr(1, 12));
+    words.extend(global_store(0, 1, 20, 0));
+    words.push(0xBF81_0000);
+
+    let prog = build(&words, false);
+    assert!(
+        prog.blocks
+            .iter()
+            .any(|b| b.phis.iter().any(|p| p.reg == Reg::S(11))),
+        "expected phi for s11 high word at branch merge"
+    );
+    let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [32, 1, 1], 0)
+        .expect("s_mov_b64 (table_lo, const_hi) phi must emit cleanly");
+    validate_vulkan_spirv("table_ptr_pair_smov_b64_const_hi_phi", &module.words);
+    for cond in [0u32, 1u32] {
+        let mut mem = std::collections::BTreeMap::new();
+        mem.insert(TABLE, TABLE_WORD);
+        let push = [
+            TABLE as u32,
+            (TABLE >> 32) as u32,
+            cond,
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+        ];
+        eval_spirv_wave(&module.words, &push, 32, &mut mem);
+        assert_eq!(mem[&OUT], TABLE_WORD, "cond={cond}");
+    }
+
+    // Negative control: s_mov_b64 of (table_lo, dynamic_hi) must still refuse.
+    let mut dyn_words = Vec::new();
+    dyn_words.push(s_mov_sgpr(4, 0)); // s4 = TablePtr32
+    dyn_words.push(s_mov_sgpr(5, 1)); // s5 = dynamic constant s1
+    dyn_words.push(sop1(0x04, 10, 4)); // s_mov_b64 s[10:11], s[4:5]
+    dyn_words.extend(s_load(0x03, 12, 10, 0));
+    dyn_words.push(0xBF81_0000);
+    assert_eq!(
+        root_refusal(&build(&dyn_words, false), &no_io(), &root, &bindings),
+        "table pointer high word",
+        "s_mov_b64 with dynamic hi word must refuse"
+    );
+}
