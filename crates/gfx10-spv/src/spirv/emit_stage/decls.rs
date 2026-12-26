@@ -1803,7 +1803,22 @@ pub(super) fn emit_declarations(
                 continue;
             }
             let want = types.get(&phi.value).copied().unwrap_or(Ty::U32);
+            let is_pc_u32_phi = pc_rel.is_pc(phi.value) && want == Ty::U32;
             match program.inputs.iter().find(|(reg, _)| *reg == phi.reg) {
+                // An uninitialized ordinary entry SGPR feeding a scalar pc_rel
+                // phi materializes as 0u instead of OpUndef.
+                Some(&(_, arg))
+                    if is_pc_u32_phi
+                        && matches!(phi.reg, Reg::S(code) if code < crate::ir::VCC)
+                        && (!values.contains(&arg) || scratch_undef_sgprs.contains(&arg)) =>
+                {
+                    entry_args.insert(phi.value, zero);
+                }
+                None if is_pc_u32_phi
+                    && matches!(phi.reg, Reg::S(code) if code < crate::ir::VCC) =>
+                {
+                    entry_args.insert(phi.value, zero);
+                }
                 // The emitter defines this input (a push SGPR, a thread id,
                 // or EXEC/VCC); it is the value before the loop.
                 Some(&(_, arg)) if values.contains(&arg) => {

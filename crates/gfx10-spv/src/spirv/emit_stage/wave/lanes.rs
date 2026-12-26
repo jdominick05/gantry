@@ -7,20 +7,20 @@ impl StageEmit<'_> {
     /// fragment `HelperOff` ballots `!HelperInvocation`; otherwise the EXEC
     /// ballot's lowest set bit. The ISA reads the first active lane, not literal
     /// lane 0, and a narrowed wave must agree.
-    fn first_active_lane(
+    fn first_active_lane_with_nonzero(
         &self,
         writer: &mut Writer,
         defined: &std::collections::HashSet<Value>,
         inst: &Inst,
         mode: ReadfirstlaneMode,
-    ) -> Result<u32, ShaderError> {
+    ) -> Result<(u32, Option<u32>), ShaderError> {
         const MEMORY_OPERAND_VOLATILE: u32 = 0x0001;
         let is_fragment_helper_off = matches!(
             mode,
             ReadfirstlaneMode::HelperOffNoQuad | ReadfirstlaneMode::HelperOffQuad
         );
         if !self.uses_exec && !is_fragment_helper_off {
-            return Ok(self.zero);
+            return Ok((self.zero, None));
         }
         let offset = inst.machine.offset;
         let lane = if !self.uses_exec {
@@ -62,7 +62,19 @@ impl StageEmit<'_> {
             OP_SELECT,
             &[self.u32_type, selected, nonzero, first, self.zero],
         );
-        Ok(selected)
+        Ok((selected, Some(nonzero)))
+    }
+
+    fn first_active_lane(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        mode: ReadfirstlaneMode,
+    ) -> Result<u32, ShaderError> {
+        Ok(self
+            .first_active_lane_with_nonzero(writer, defined, inst, mode)?
+            .0)
     }
 
     /// Quad-safe WQM `v_readfirstlane_b32`: extracts each active quad's first
@@ -339,6 +351,13 @@ impl StageEmit<'_> {
             self.fragment_exec_classes,
             site,
         );
+        let guarded_zero = self.pc_rel.is_guarded_rfl(site);
+        if guarded_zero && (!matches!(mode, ReadfirstlaneMode::Standard) || !self.uses_exec) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "pc pointer read as data",
+            });
+        }
         let value = self.operand(writer, defined, source, Ty::U32, inst)?;
         let broadcast = match mode {
             ReadfirstlaneMode::QuadSafeWqm => {
@@ -355,7 +374,8 @@ impl StageEmit<'_> {
                 self.propagate_covered_to_quad(writer, id, offset)?
             }
             ReadfirstlaneMode::Standard | ReadfirstlaneMode::HelperOffNoQuad => {
-                let lane = self.first_active_lane(writer, defined, inst, mode)?;
+                let (lane, nonzero) =
+                    self.first_active_lane_with_nonzero(writer, defined, inst, mode)?;
                 let scope = self.subgroup_scope(offset)?;
                 // RFC 0006 S6b: broadcast the value of the first active lane.
                 // With full EXEC that is lane 0; under a narrowed EXEC it is
@@ -365,7 +385,17 @@ impl StageEmit<'_> {
                     OP_GROUP_NON_UNIFORM_BROADCAST,
                     &[self.u32_type, id, scope, value, lane],
                 );
-                id
+                if guarded_zero {
+                    let active = nonzero.ok_or(ShaderError::Unsupported {
+                        offset,
+                        what: "pc pointer read as data",
+                    })?;
+                    let guarded = writer.id();
+                    writer.op(OP_SELECT, &[self.u32_type, guarded, active, id, self.zero]);
+                    guarded
+                } else {
+                    id
+                }
             }
         };
         self.scalar_write(writer, defined, inst, broadcast)?;

@@ -69,6 +69,10 @@ impl PcRelPlan {
         self.used_vgpr_pc.contains(&value)
     }
 
+    pub(in crate::spirv) fn is_guarded_rfl(&self, site: (usize, usize)) -> bool {
+        self.guarded_rfl_sites.contains(&site)
+    }
+
     pub(in crate::spirv) fn dead_pc_old_dst(&self) -> &HashMap<(usize, usize, u8), Option<Value>> {
         &self.dead_pc_old_dst
     }

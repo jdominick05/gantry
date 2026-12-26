@@ -990,6 +990,30 @@ pub(super) fn prepare_stage(
         &unlaunched_masks,
         stage,
     );
+    let is_bound_entry_sgpr = |value: Value| {
+        sgprs.iter().any(|&(_, v, _)| v == value)
+            || thread_ids.iter().any(|&(v, _)| v == value)
+            || group_ids.iter().any(|&(v, _)| v == value)
+            || io.inputs.iter().any(|&(v, _)| v == value)
+    };
+    let mut uninit_entry_sgprs: std::collections::HashSet<Value> =
+        std::collections::HashSet::new();
+    for &(reg, value) in &program.inputs {
+        let Reg::S(code) = reg else { continue };
+        if code >= crate::ir::VCC {
+            continue;
+        }
+        if io.initialized_sgprs.is_some_and(|n| code < n) {
+            continue;
+        }
+        if values.contains(&value) || is_bound_entry_sgpr(value) {
+            continue;
+        }
+        if types.get(&value).copied().unwrap_or(Ty::U32) != Ty::U32 {
+            continue;
+        }
+        uninit_entry_sgprs.insert(value);
+    }
     let pc_rel = crate::spirv::pc_rel::PcRelPlan::build(
         program,
         &const_u32,
@@ -1000,6 +1024,7 @@ pub(super) fn prepare_stage(
         &hi_all_active,
         &unlaunched_masks,
         &exec_known_nonzero,
+        &uninit_entry_sgprs,
     )?;
     pc_rel.collect_literals(program, &mut u32_bits, &mut u64_bits);
     if !pc_rel.dead_pc_old_dst().is_empty() || !pc_rel.disjoint_mixed_phis().is_empty() {
