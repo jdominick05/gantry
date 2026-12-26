@@ -180,6 +180,7 @@ plain_bins=(
     formats
     gfxstage
     global
+    inline_bench
     mubuf
     placed_resources
     raymarch
@@ -398,6 +399,7 @@ run_demo alu --validation
 run_demo alu2 --validation
 run_demo scc --validation
 run_demo fidelity --validation
+run_demo inline_bench --validation --runs 1
 run_demo select --validation
 run_demo branches --validation
 run_demo descriptor --validation

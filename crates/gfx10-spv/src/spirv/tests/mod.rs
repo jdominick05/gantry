@@ -25,6 +25,7 @@ mod heap_image;
 mod heap_waterfall;
 mod helper_lane_policy;
 mod image;
+mod inline_policy;
 mod lds;
 mod loop_split;
 mod mask_dwords;
@@ -230,10 +231,15 @@ pub(super) fn bool_type_id(insts: &[(u32, &[u32])]) -> u32 {
         .expect("the bool type")
 }
 
-/// Assert every entry point carries `FunctionControl = 0` (`None`) and every
-/// outlined helper function carries `FN_CONTROL_DONT_INLINE` (`0x2`).
-/// Returns `(entry_count, helper_count)`.
-pub(super) fn assert_function_controls(label: &str, words: &[u32]) -> (usize, usize) {
+/// Return `(entry_ids, function_controls)` for every `OpFunction` in `words`.
+/// Each entry of `function_controls` is `(fn_id, fn_control, optional_op_name)`.
+pub(super) fn function_controls(
+    label: &str,
+    words: &[u32],
+) -> (
+    std::collections::HashSet<u32>,
+    Vec<(u32, u32, Option<String>)>,
+) {
     let insts = instructions(words);
     let entries: std::collections::HashSet<u32> = insts
         .iter()
@@ -241,8 +247,22 @@ pub(super) fn assert_function_controls(label: &str, words: &[u32]) -> (usize, us
         .map(|(_, ops)| ops[1])
         .collect();
     assert!(!entries.is_empty(), "{label}: missing OpEntryPoint");
-    let mut entry_count = 0usize;
-    let mut helper_count = 0usize;
+    let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    for &(op, ops) in &insts {
+        if op == OP_NAME && ops.len() >= 2 {
+            let mut bytes = Vec::with_capacity((ops.len() - 1) * 4);
+            for &w in &ops[1..] {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            if let Some(end) = bytes.iter().position(|&b| b == 0) {
+                bytes.truncate(end);
+            }
+            if let Ok(name) = String::from_utf8(bytes) {
+                names.insert(ops[0], name);
+            }
+        }
+    }
+    let mut fns = Vec::new();
     for &(op, ops) in &insts {
         if op != OP_FUNCTION {
             continue;
@@ -250,17 +270,58 @@ pub(super) fn assert_function_controls(label: &str, words: &[u32]) -> (usize, us
         assert_eq!(ops.len(), 4, "{label}: malformed OpFunction");
         let fn_id = ops[1];
         let fn_control = ops[2];
+        fns.push((fn_id, fn_control, names.get(&fn_id).cloned()));
+    }
+    (entries, fns)
+}
+
+/// Assert every entry point carries `FunctionControl::None` (`0`) and every
+/// outlined helper function carries the control mask required by `policy`:
+/// - `DontInlineAll`: every helper is `FN_CONTROL_DONT_INLINE` (`0x2`).
+/// - `InlineEligible`: every helper is `0x0` or `0x2`, and any named
+///   `gantry_bvh_translate_va` hook is `0x2`.
+/// - `InlineAll`: every helper is `FN_CONTROL_NONE` (`0x0`) except the named
+///   `gantry_bvh_translate_va` hook, which MUST remain `FN_CONTROL_DONT_INLINE`.
+/// Returns `(entry_count, helper_count, dont_inline_helper_count)`.
+pub(super) fn assert_function_controls_for_policy(
+    label: &str,
+    words: &[u32],
+    policy: HelperInlinePolicy,
+) -> (usize, usize, usize) {
+    let (entries, fns) = function_controls(label, words);
+    let mut entry_count = 0usize;
+    let mut helper_count = 0usize;
+    let mut dont_inline_count = 0usize;
+    for (fn_id, fn_control, name) in fns {
         if entries.contains(&fn_id) {
             assert_eq!(
-                fn_control, 0,
+                fn_control, FN_CONTROL_NONE,
                 "{label}: entry point %{fn_id} must use FunctionControl::None (0), got {fn_control:#x}"
             );
             entry_count += 1;
         } else {
-            assert_eq!(
-                fn_control, FN_CONTROL_DONT_INLINE,
-                "{label}: helper %{fn_id} must use FunctionControl::DontInline (0x2), got {fn_control:#x}"
-            );
+            let is_va_hook = name.as_deref() == Some("gantry_bvh_translate_va");
+            match (policy, is_va_hook) {
+                (_, true) => assert_eq!(
+                    fn_control, FN_CONTROL_DONT_INLINE,
+                    "{label}: gantry_bvh_translate_va (%{fn_id}) MUST stay DontInline (0x2) under {policy:?}, got {fn_control:#x}"
+                ),
+                (HelperInlinePolicy::DontInlineAll, false) => assert_eq!(
+                    fn_control, FN_CONTROL_DONT_INLINE,
+                    "{label}: helper %{fn_id} must use FunctionControl::DontInline (0x2), got {fn_control:#x}"
+                ),
+                (HelperInlinePolicy::InlineAll, false) => assert_eq!(
+                    fn_control, FN_CONTROL_NONE,
+                    "{label}: helper %{fn_id} must use FunctionControl::None (0) under InlineAll, got {fn_control:#x}"
+                ),
+                (HelperInlinePolicy::InlineEligible, false) => assert!(
+                    fn_control == FN_CONTROL_NONE || fn_control == FN_CONTROL_DONT_INLINE,
+                    "{label}: helper %{fn_id} must use 0x0 or 0x2 under InlineEligible, got {fn_control:#x}"
+                ),
+            }
+            if fn_control == FN_CONTROL_DONT_INLINE {
+                dont_inline_count += 1;
+            }
             helper_count += 1;
         }
     }
@@ -269,7 +330,16 @@ pub(super) fn assert_function_controls(label: &str, words: &[u32]) -> (usize, us
         entries.len(),
         "{label}: expected all entry points to be defined"
     );
-    (entry_count, helper_count)
+    (entry_count, helper_count, dont_inline_count)
+}
+
+/// Assert every entry point carries `FunctionControl = 0` (`None`) and every
+/// outlined helper function carries `FN_CONTROL_DONT_INLINE` (`0x2`).
+/// Returns `(entry_count, helper_count)`.
+pub(super) fn assert_function_controls(label: &str, words: &[u32]) -> (usize, usize) {
+    let (entries, helpers, _) =
+        assert_function_controls_for_policy(label, words, HelperInlinePolicy::DontInlineAll);
+    (entries, helpers)
 }
 
 /// Run `spirv-val --target-env vulkan1.3` on `words`. Skips only when

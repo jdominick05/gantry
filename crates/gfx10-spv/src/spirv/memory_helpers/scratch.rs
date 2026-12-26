@@ -7,6 +7,7 @@ pub(in crate::spirv) fn scratch_load_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     bool_type: u32,
     array_pointer: u32,
@@ -15,7 +16,7 @@ pub(in crate::spirv) fn scratch_load_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[u32_type, function, fn_control, function_type],
     );
     let array = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[array_pointer, array]);
@@ -55,6 +56,7 @@ pub(in crate::spirv) fn scratch_store_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     bool_type: u32,
     void_type: u32,
@@ -63,7 +65,7 @@ pub(in crate::spirv) fn scratch_store_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[void_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[void_type, function, fn_control, function_type],
     );
     let array = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[array_pointer, array]);

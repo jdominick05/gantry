@@ -518,6 +518,7 @@ pub(super) fn emit_stage_with_emit_options(
         bvh_telemetry_members: setup.bvh_telemetry_members,
         bvh_helper: decls.bvh_helper,
         hw_ftz32: setup.hw_ftz32,
+        helper_inline_policy: setup.helper_inline_policy,
         helper_lane_policy: setup.helper_lane_policy,
         mesh: decls.mesh.as_ref(),
         mesh_counts: std::cell::Cell::new(None),
@@ -833,6 +834,7 @@ pub(super) struct StageEmit<'a> {
     bvh_telemetry_members: Option<(usize, usize)>,
     bvh_helper: Option<bvh::BvhHelperIds>,
     hw_ftz32: bool,
+    helper_inline_policy: HelperInlinePolicy,
     helper_lane_policy: HelperLanePolicy,
     /// RFC 0014: the mesh stage's plan and ids, when the stage is `Mesh`.
     mesh: Option<&'a MeshEmit>,
@@ -878,6 +880,10 @@ fn is_side_effecting_inst(name: &str) -> bool {
 }
 
 impl StageEmit<'_> {
+    pub(super) fn helper_fn_control(&self, class: HelperClass) -> u32 {
+        self.helper_inline_policy.function_control(class)
+    }
+
     fn ty(&self, value: Value) -> Ty {
         self.types.get(&value).copied().unwrap_or(Ty::U32)
     }

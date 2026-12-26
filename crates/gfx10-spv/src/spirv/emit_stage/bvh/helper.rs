@@ -17,9 +17,9 @@
 
 use super::{BvhHelperIds, BvhVaHookIds, ResolvedBvhSpec};
 use crate::ShaderError;
-use crate::spirv::BvhFloatMode;
 use crate::spirv::emit_stage::StageEmit;
 use crate::spirv::writer::*;
+use crate::spirv::{BvhFloatMode, HelperClass};
 
 const GLSL_U_MAX: u32 = 41;
 
@@ -50,7 +50,8 @@ impl StageEmit<'_> {
             &[
                 self.u64_type,
                 hook.function,
-                FN_CONTROL_DONT_INLINE,
+                // Always DontInline under every policy: downstream callers replace by name.
+                self.helper_fn_control(HelperClass::NamedHook),
                 hook.function_type,
             ],
         );
@@ -90,7 +91,7 @@ impl StageEmit<'_> {
             &[
                 ids.result_struct,
                 ids.function,
-                FN_CONTROL_DONT_INLINE,
+                self.helper_fn_control(HelperClass::Heavy),
                 ids.function_type,
             ],
         );
@@ -123,7 +124,9 @@ impl StageEmit<'_> {
             param(writer, u32_ty),
         );
         let active = param(writer, bool_ty);
-        let telem = ids.telem_add_fn.map(|add_fn| (add_fn, param(writer, u64_ty)));
+        let telem = ids
+            .telem_add_fn
+            .map(|add_fn| (add_fn, param(writer, u64_ty)));
 
         let (entry, valid_dispatch, box_prep, tri_entry, dispatch_merge, invalid_blk, fn_merge) = (
             writer.id(),

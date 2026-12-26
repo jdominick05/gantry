@@ -1,11 +1,11 @@
 //! Stage-neutral emitter options ([`EmitOptions`], [`HelperLanePolicy`],
-//! [`BvhMode`], [`BvhAddressMode`], [`BvhFloatMode`], [`BvhTelemetry`], [`BvhSpec`],
-//! [`F32DenormMode`], [`StaticSamplerSite`], [`ReadOnlyResource`], [`ColorOutputKind`]) and
-//! `*_with_options` stage entry wrappers.
+//! [`HelperInlinePolicy`], [`BvhMode`], [`BvhAddressMode`], [`BvhFloatMode`],
+//! [`BvhTelemetry`], [`BvhSpec`], [`F32DenormMode`], [`StaticSamplerSite`],
+//! [`ReadOnlyResource`], [`ColorOutputKind`]) and `*_with_options` stage entry wrappers.
 
 use super::{
-    MeshOptions, MeshShape, ParamWidths, RootBlock, SgprBinding, SpirvModule, StageRoot,
-    VertexOptions, emit_stage, setreg,
+    FN_CONTROL_DONT_INLINE, FN_CONTROL_NONE, MeshOptions, MeshShape, ParamWidths, RootBlock,
+    SgprBinding, SpirvModule, StageRoot, VertexOptions, emit_stage, setreg,
 };
 #[cfg(doc)]
 use super::{
@@ -429,6 +429,90 @@ pub enum F32DenormMode {
     HardwareFtz32,
 }
 
+/// Call-site fanout threshold above which [`HelperClass::SmallGuarded`]
+/// helpers remain `DontInline` under [`HelperInlinePolicy::InlineEligible`].
+pub(in crate::spirv) const SMALL_GUARDED_HIGH_FANOUT_SITES: usize = 8;
+
+/// Structural size and safety class of an outlined SPIR-V helper function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::spirv) enum HelperClass {
+    /// Small branchless ALU, pure bounds, or read-only helpers:
+    /// `flush_denormal`, `legacy_mul`, `mubuf_byte_off`, `mubuf_bounds`,
+    /// `rodata_load`, and `rt_load_d16_half`.
+    SmallBranchless,
+    /// Single-branch guarded load/store/stage helpers: `buffer_load`,
+    /// `smem_heap_load_dword`, `guarded_load`, `guarded_store`, `lds_load`,
+    /// `lds_store`, `scratch_load`, `scratch_store`, `demote`, and mesh
+    /// primitive/publish/arm/vertex stores. `sites` is the static number of
+    /// instruction sites / dword calls targeting that helper family; values
+    /// `<= SMALL_GUARDED_HIGH_FANOUT_SITES` (`8`) are eligible for inlining
+    /// under [`HelperInlinePolicy::InlineEligible`].
+    SmallGuarded { sites: usize },
+    /// Heavy, looping, atomic, subword, typed-format, image-dispatch, mesh
+    /// init, or software BVH traversal helpers. Always `DontInline` under
+    /// [`HelperInlinePolicy::InlineEligible`].
+    Heavy,
+    /// Named hook function (`gantry_bvh_translate_va`) whose body downstream
+    /// callers may replace by `OpName`. **Always** `DontInline` under every
+    /// [`HelperInlinePolicy`] (including [`HelperInlinePolicy::InlineAll`]).
+    NamedHook,
+}
+
+/// Function-control policy (`DontInline` vs `None`) emitted on outlined SPIR-V
+/// helper functions.
+///
+/// Entry points (`main`) always emit `FunctionControl::None` (`0x0`). The named
+/// `gantry_bvh_translate_va` hook (`BvhAddressMode::GuestVaHook`) **always**
+/// emits `FunctionControl::DontInline` (`0x2`) under every policy because
+/// downstream callers replace its body by name.
+///
+/// **Safety invariant:** All bounds checks, EXEC masks, canonical 48-bit VA
+/// checks, descriptor-heap guards, LDS guards, and BVH `Size`/type guards
+/// remain intact and unconditionally enforced inside every helper body under
+/// every policy. This option changes only the SPIR-V `OpFunction` control mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HelperInlinePolicy {
+    /// Emit `FunctionControl::DontInline` (`0x2`) on every outlined helper
+    /// function (default). Preserves byte-identical output with prior releases.
+    #[default]
+    DontInlineAll,
+    /// Emit `FunctionControl::None` (`0x0`) on small branchless helpers
+    /// (`flush_denormal`, `legacy_mul`, `mubuf_byte_off`, `mubuf_bounds`,
+    /// `rodata_load`, `rt_load_d16_half`) and on single-branch guarded
+    /// memory/stage helpers (`buffer_load`, `smem_heap_load_dword`,
+    /// `guarded_load`, `guarded_store`, `lds_load`, `lds_store`,
+    /// `scratch_load`, `scratch_store`, `demote`, mesh scalar/vertex stores)
+    /// when their static call-site density is at most `8`. Heavy, looping,
+    /// atomic, subword, typed-format, image-dispatch, high-fanout guarded
+    /// (`> 8` sites), and software BVH helpers remain `DontInline`.
+    /// `gantry_bvh_translate_va` always remains `DontInline`.
+    InlineEligible,
+    /// Emit `FunctionControl::None` (`0x0`) on every outlined helper function
+    /// **except** `gantry_bvh_translate_va`, which always remains `DontInline`.
+    InlineAll,
+}
+
+impl HelperInlinePolicy {
+    /// Resolve the SPIR-V `OpFunction` `FunctionControl` bitmask for a helper
+    /// of the given [`HelperClass`].
+    pub(in crate::spirv) const fn function_control(self, class: HelperClass) -> u32 {
+        match (self, class) {
+            (_, HelperClass::NamedHook) => FN_CONTROL_DONT_INLINE,
+            (Self::DontInlineAll, _) => FN_CONTROL_DONT_INLINE,
+            (Self::InlineAll, _) => FN_CONTROL_NONE,
+            (Self::InlineEligible, HelperClass::SmallBranchless) => FN_CONTROL_NONE,
+            (Self::InlineEligible, HelperClass::SmallGuarded { sites }) => {
+                if sites <= SMALL_GUARDED_HIGH_FANOUT_SITES {
+                    FN_CONTROL_NONE
+                } else {
+                    FN_CONTROL_DONT_INLINE
+                }
+            }
+            (Self::InlineEligible, HelperClass::Heavy) => FN_CONTROL_DONT_INLINE,
+        }
+    }
+}
+
 /// Stage-neutral emitter options (private fields + builder methods so future
 /// knobs stay non-breaking).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -438,6 +522,7 @@ pub struct EmitOptions {
     bvh_float_mode: BvhFloatMode,
     bvh_telemetry: BvhTelemetry,
     f32_denorm_mode: F32DenormMode,
+    helper_inline_policy: HelperInlinePolicy,
     initial_half_round: u8,
     static_sampler_sites: Vec<StaticSamplerSite>,
     readonly_resources: Vec<ReadOnlyResource>,
@@ -453,6 +538,7 @@ impl Default for EmitOptions {
             bvh_float_mode: BvhFloatMode::CheckedPortable,
             bvh_telemetry: BvhTelemetry::Off,
             f32_denorm_mode: F32DenormMode::Software,
+            helper_inline_policy: HelperInlinePolicy::DontInlineAll,
             initial_half_round: setreg::FP_ROUND_RNE,
             static_sampler_sites: Vec::new(),
             readonly_resources: Vec::new(),
@@ -518,6 +604,18 @@ impl EmitOptions {
     /// Configured f32 denormal-flushing mode.
     pub fn f32_denorm_mode(&self) -> F32DenormMode {
         self.f32_denorm_mode
+    }
+
+    /// Select the SPIR-V `FunctionControl` inlining policy for outlined helper
+    /// functions.
+    pub fn with_helper_inline_policy(mut self, policy: HelperInlinePolicy) -> Self {
+        self.helper_inline_policy = policy;
+        self
+    }
+
+    /// Configured outlined helper function inlining policy.
+    pub fn helper_inline_policy(&self) -> HelperInlinePolicy {
+        self.helper_inline_policy
     }
 
     /// Override the initial double/half `FP_ROUND[3:2]` mode at wave launch.

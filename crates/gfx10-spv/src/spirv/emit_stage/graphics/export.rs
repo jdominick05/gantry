@@ -139,9 +139,16 @@ impl GraphicsPlan {
     }
 }
 
-pub(in crate::spirv::emit_stage) fn emit_demote_helper(w: &mut Writer, f: u32, fty: u32, void: u32, bool_ty: u32) {
+pub(in crate::spirv::emit_stage) fn emit_demote_helper(
+    w: &mut Writer,
+    f: u32,
+    fty: u32,
+    fn_control: u32,
+    void: u32,
+    bool_ty: u32,
+) {
     let (k, e, d, m) = (w.id(), w.id(), w.id(), w.id());
-    w.op(OP_FUNCTION, &[void, f, FN_CONTROL_DONT_INLINE, fty]);
+    w.op(OP_FUNCTION, &[void, f, fn_control, fty]);
     w.op(OP_FUNCTION_PARAMETER, &[bool_ty, k]);
     w.op(OP_LABEL, &[e]);
     w.op(OP_SELECTION_MERGE, &[m, 0]);
@@ -315,7 +322,10 @@ impl StageEmit<'_> {
                                     let shl = w.id();
                                     w.op(OP_SHIFT_LEFT_LOGICAL, &[self.u32_type, shl, pk, c16]);
                                     let sar = w.id();
-                                    w.op(OP_SHIFT_RIGHT_ARITHMETIC, &[self.u32_type, sar, shl, c16]);
+                                    w.op(
+                                        OP_SHIFT_RIGHT_ARITHMETIC,
+                                        &[self.u32_type, sar, shl, c16],
+                                    );
                                     sar
                                 };
                                 cu[p * 2] = lo;
@@ -342,7 +352,10 @@ impl StageEmit<'_> {
                 let var = self.graphics.vars[&key].id;
                 let u4 = self.uvec4_type.expect("uvec4 out");
                 let out_u4 = w.id();
-                w.op(OP_COMPOSITE_CONSTRUCT, &[u4, out_u4, cu[0], cu[1], cu[2], cu[3]]);
+                w.op(
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[u4, out_u4, cu[0], cu[1], cu[2], cu[3]],
+                );
                 let store_val = if out_kind == crate::ColorOutputKind::Sint {
                     let i4 = self.ivec4_type.expect("ivec4 out");
                     let out_i4 = w.id();

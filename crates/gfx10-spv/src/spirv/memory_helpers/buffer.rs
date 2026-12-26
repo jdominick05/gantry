@@ -67,6 +67,7 @@ pub(in crate::spirv) fn buffer_load_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     u64_type: u32,
     bool_type: u32,
@@ -75,7 +76,7 @@ pub(in crate::spirv) fn buffer_load_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[u32_type, function, fn_control, function_type],
     );
     let address = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
@@ -100,10 +101,7 @@ pub(in crate::spirv) fn buffer_load_helper(
     let xor = writer.id();
     writer.op(OP_BITWISE_XOR, &[u64_type, xor, base, address]);
     let in_width = writer.id();
-    writer.op(
-        OP_U_LESS_THAN,
-        &[bool_type, in_width, xor, half_limit],
-    );
+    writer.op(OP_U_LESS_THAN, &[bool_type, in_width, xor, half_limit]);
     let ok = writer.id();
     writer.op(OP_LOGICAL_AND, &[bool_type, ok, in_bounds, no_wrap]);
     let allowed = writer.id();
@@ -142,6 +140,7 @@ pub(in crate::spirv) fn mubuf_byte_off_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     u64_type: u32,
     bool_type: u32,
@@ -153,7 +152,7 @@ pub(in crate::spirv) fn mubuf_byte_off_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[u64_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[u64_type, function, fn_control, function_type],
     );
     let word3 = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, word3]);
@@ -195,7 +194,10 @@ pub(in crate::spirv) fn mubuf_byte_off_helper(
         &[u64_type, idx_stride64, c1_u64, idx_stride_shift64],
     );
     let idx_stride_mask64 = writer.id();
-    writer.op(OP_I_SUB, &[u64_type, idx_stride_mask64, idx_stride64, c1_u64]);
+    writer.op(
+        OP_I_SUB,
+        &[u64_type, idx_stride_mask64, idx_stride64, c1_u64],
+    );
     let index_msb = writer.id();
     writer.op(
         OP_SHIFT_RIGHT_LOGICAL,
@@ -219,7 +221,10 @@ pub(in crate::spirv) fn mubuf_byte_off_helper(
     writer.op(OP_IADD, &[u64_type, linear, elem_off, in_elem]);
 
     let off_msb = writer.id();
-    writer.op(OP_SHIFT_RIGHT_LOGICAL, &[u64_type, off_msb, in_elem, c2_u64]);
+    writer.op(
+        OP_SHIFT_RIGHT_LOGICAL,
+        &[u64_type, off_msb, in_elem, c2_u64],
+    );
     let off_msb_bytes = writer.id();
     writer.op(
         OP_SHIFT_LEFT_LOGICAL,
@@ -261,6 +266,7 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     u64_type: u32,
     bool_type: u32,
@@ -274,7 +280,7 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[bool_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[bool_type, function, fn_control, function_type],
     );
     let size = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u32_type, size]);
@@ -313,7 +319,10 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
     let nonzero_records = writer.id();
     writer.op(OP_I_NOT_EQUAL, &[bool_type, nonzero_records, size, zero]);
     let index_ok = writer.id();
-    writer.op(OP_U_LESS_THAN, &[bool_type, index_ok, vindex64, num_records64]);
+    writer.op(
+        OP_U_LESS_THAN,
+        &[bool_type, index_ok, vindex64, num_records64],
+    );
     let in_elem_end = writer.id();
     writer.op(OP_IADD, &[u64_type, in_elem_end, in_elem_off64, access]);
     let in_elem_ok = writer.id();
@@ -322,7 +331,10 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
         &[bool_type, in_elem_ok, in_elem_end, stride64],
     );
     let struct0_ok = writer.id();
-    writer.op(OP_LOGICAL_AND, &[bool_type, struct0_ok, index_ok, in_elem_ok]);
+    writer.op(
+        OP_LOGICAL_AND,
+        &[bool_type, struct0_ok, index_ok, in_elem_ok],
+    );
     let is_oob_0 = writer.id();
     writer.op(OP_I_EQUAL, &[bool_type, is_oob_0, oob_select, zero]);
     let is_oob_1 = writer.id();
@@ -348,7 +360,13 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
     let struct_bounds = writer.id();
     writer.op(
         OP_SELECT,
-        &[bool_type, struct_bounds, is_oob_0, struct0_ok, struct_1_to_3],
+        &[
+            bool_type,
+            struct_bounds,
+            is_oob_0,
+            struct0_ok,
+            struct_1_to_3,
+        ],
     );
     let raw = writer.id();
     writer.op(OP_I_EQUAL, &[bool_type, raw, stride, zero]);
@@ -393,14 +411,20 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
         &[bool_type, end_no_wrap, last_byte, address],
     );
     let end_xor = writer.id();
-    writer.op(OP_BITWISE_XOR, &[u64_type, end_xor, base_address, last_byte]);
+    writer.op(
+        OP_BITWISE_XOR,
+        &[u64_type, end_xor, base_address, last_byte],
+    );
     let end_in_width = writer.id();
     writer.op(
         OP_U_LESS_THAN,
         &[bool_type, end_in_width, end_xor, half_limit64],
     );
     let in_width = writer.id();
-    writer.op(OP_LOGICAL_AND, &[bool_type, in_width, end_no_wrap, end_in_width]);
+    writer.op(
+        OP_LOGICAL_AND,
+        &[bool_type, in_width, end_no_wrap, end_in_width],
+    );
     let space_ok = writer.id();
     writer.op(OP_LOGICAL_AND, &[bool_type, space_ok, no_wrap, in_width]);
     let in_bounds = writer.id();
@@ -435,6 +459,7 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
     writer: &mut Writer,
     function: u32,
     function_type: u32,
+    fn_control: u32,
     u32_type: u32,
     u64_type: u32,
     bool_type: u32,
@@ -444,7 +469,7 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
 ) {
     writer.op(
         OP_FUNCTION,
-        &[u32_type, function, FN_CONTROL_DONT_INLINE, function_type],
+        &[u32_type, function, fn_control, function_type],
     );
     let heap = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[u64_type, heap]);

@@ -26,7 +26,7 @@ impl StageEmit<'_> {
             &[
                 u4,
                 helper.function,
-                FN_CONTROL_DONT_INLINE,
+                self.helper_fn_control(HelperClass::Heavy),
                 helper.function_type,
             ],
         );
@@ -194,7 +194,10 @@ impl StageEmit<'_> {
         let masked = writer.id();
         writer.op(OP_BITWISE_AND, &[self.u32_type, masked, word1, mask]);
         let is_storage = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, is_storage, masked, self.zero]);
+        writer.op(
+            OP_I_NOT_EQUAL,
+            &[self.bool_type, is_storage, masked, self.zero],
+        );
         Ok(is_storage)
     }
 
@@ -226,7 +229,10 @@ impl StageEmit<'_> {
 
         writer.op(OP_LABEL, &[r32ui_bb]);
         let r_el = writer.id();
-        writer.op(OP_ACCESS_CHAIN, &[r_st.element, r_el, r_st.variable, slot_param]);
+        writer.op(
+            OP_ACCESS_CHAIN,
+            &[r_st.element, r_el, r_st.variable, slot_param],
+        );
         writer.op(OP_LOAD, &[r_st.image, loaded_ids.r32ui_image, r_el]);
         let r_res = emit_case(
             writer,
@@ -250,7 +256,10 @@ impl StageEmit<'_> {
 
         writer.op(OP_LABEL, &[uint_unk_bb]);
         let u_el = writer.id();
-        writer.op(OP_ACCESS_CHAIN, &[u_st.element, u_el, u_st.variable, slot_param]);
+        writer.op(
+            OP_ACCESS_CHAIN,
+            &[u_st.element, u_el, u_st.variable, slot_param],
+        );
         writer.op(OP_LOAD, &[u_st.image, loaded_ids.uint_unknown_image, u_el]);
         let u_res = emit_case(
             writer,
@@ -271,7 +280,10 @@ impl StageEmit<'_> {
 
         writer.op(OP_LABEL, &[sint_bb]);
         let s_el = writer.id();
-        writer.op(OP_ACCESS_CHAIN, &[s_st.element, s_el, s_st.variable, slot_param]);
+        writer.op(
+            OP_ACCESS_CHAIN,
+            &[s_st.element, s_el, s_st.variable, slot_param],
+        );
         writer.op(OP_LOAD, &[s_st.image, loaded_ids.sint_image, s_el]);
         let s_res = emit_case(
             writer,
@@ -285,7 +297,10 @@ impl StageEmit<'_> {
 
         writer.op(OP_LABEL, &[float_bb]);
         let f_el = writer.id();
-        writer.op(OP_ACCESS_CHAIN, &[f_st.element, f_el, f_st.variable, slot_param]);
+        writer.op(
+            OP_ACCESS_CHAIN,
+            &[f_st.element, f_el, f_st.variable, slot_param],
+        );
         writer.op(OP_LOAD, &[f_st.image, loaded_ids.float_image, f_el]);
         let f_res = emit_case(
             writer,
@@ -312,10 +327,7 @@ impl StageEmit<'_> {
 
         writer.op(OP_LABEL, &[outer_merge]);
         let out = writer.id();
-        writer.op(
-            OP_PHI,
-            &[u4, out, r_res, r32ui_bb, not_r_res, mid_merge],
-        );
+        writer.op(OP_PHI, &[u4, out, r_res, r32ui_bb, not_r_res, mid_merge]);
         (out, outer_merge)
     }
 
@@ -344,7 +356,7 @@ impl StageEmit<'_> {
             &[
                 u4,
                 helper.function,
-                FN_CONTROL_DONT_INLINE,
+                self.helper_fn_control(HelperClass::Heavy),
                 helper.function_type,
             ],
         );

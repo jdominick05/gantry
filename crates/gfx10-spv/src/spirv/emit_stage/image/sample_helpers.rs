@@ -61,7 +61,11 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    pub(super) fn emit_zero_float_ret(&self, writer: &mut Writer, ret_ty: u32) -> Result<u32, ShaderError> {
+    pub(super) fn emit_zero_float_ret(
+        &self,
+        writer: &mut Writer,
+        ret_ty: u32,
+    ) -> Result<u32, ShaderError> {
         let fzero = self.constant(Ty::F32, 0, 0)?;
         if ret_ty == self.f32_type {
             return Ok(fzero);
@@ -75,7 +79,11 @@ impl StageEmit<'_> {
         Ok(self.construct_coord(writer, ret_ty, &vals))
     }
 
-    pub(super) fn emit_zero_ret(&self, writer: &mut Writer, ret_ty: u32) -> Result<u32, ShaderError> {
+    pub(super) fn emit_zero_ret(
+        &self,
+        writer: &mut Writer,
+        ret_ty: u32,
+    ) -> Result<u32, ShaderError> {
         if Some(ret_ty) == self.uvec4_type {
             return Ok(self.uvec4_zero.expect("uvec4_zero"));
         }
@@ -117,7 +125,7 @@ impl StageEmit<'_> {
             &[
                 ret_ty,
                 sample.function,
-                FN_CONTROL_DONT_INLINE,
+                self.helper_fn_control(HelperClass::Heavy),
                 sample.function_type,
             ],
         );
@@ -180,11 +188,13 @@ impl StageEmit<'_> {
             _ => {}
         }
 
-        let const_off_id = key.const_off.map(|xyz| match key.shape.offset_components() {
-            1 => self.i32_constants[&xyz[0]],
-            2 => self.ivec2_constants[&[xyz[0], xyz[1]]],
-            _ => self.ivec3_constants[&xyz],
-        });
+        let const_off_id = key
+            .const_off
+            .map(|xyz| match key.shape.offset_components() {
+                1 => self.i32_constants[&xyz[0]],
+                2 => self.ivec2_constants[&[xyz[0], xyz[1]]],
+                _ => self.ivec3_constants[&xyz],
+            });
 
         self.emit_null_guard_fn(
             writer,
@@ -280,7 +290,7 @@ impl StageEmit<'_> {
             &[
                 ret_ty,
                 site.function,
-                FN_CONTROL_DONT_INLINE,
+                self.helper_fn_control(HelperClass::Heavy),
                 site.function_type,
             ],
         );
