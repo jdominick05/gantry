@@ -65,10 +65,18 @@ pub(in crate::spirv::emit_stage) fn flush_denormal_helper(
 
 /// Shared module-level helper: `f32 legacy_mul(f32 left, f32 right)`.
 ///
-/// Flushes both operands to signed zero, multiplies into `product_id`
-/// (decorated `NoContraction` in the header so a driver cannot fuse or
-/// re-associate across it), flushes a denormal product, and replaces
-/// `0.0 * anything` (including `±inf` and `NaN`) with `+0.0`.
+/// Under `Software` (`flush_denormal_fn = Some(fn)`): flushes both operands to
+/// signed zero, multiplies into `product_id` (decorated `NoContraction` in the
+/// header so a driver cannot fuse or re-associate across it), flushes a
+/// denormal product, and replaces `0.0 * anything` (including `±inf` and `NaN`)
+/// with `+0.0`.
+///
+/// Under `HardwareFtz32` (`flush_denormal_fn = None`, `min_normal_u32 = Some(c)`):
+/// omits `flush_denormal` calls because `OpExecutionMode DenormFlushToZero 32`
+/// flushes inputs and output of `OpFMul`, and replaces the integer zero check
+/// `(bits & 0x7FFF_FFFF) == 0` with `(bits & 0x7FFF_FFFF) < 0x0080_0000`
+/// (`OpULessThan`) because `OpBitcast` does not flush denorms — ensuring
+/// `±denorm * ±inf/NaN` still returns exact `+0.0`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
     writer: &mut Writer,
@@ -77,9 +85,10 @@ pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
     f32_type: u32,
     u32_type: u32,
     bool_type: u32,
-    flush_denormal_fn: u32,
+    flush_denormal_fn: Option<u32>,
     product_id: u32,
     abs_mask: u32,
+    min_normal_u32: Option<u32>,
     zero: u32,
 ) {
     writer.op(
@@ -93,34 +102,33 @@ pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
 
     let entry = writer.id();
     writer.op(OP_LABEL, &[entry]);
-    let left = writer.id();
-    writer.op(
-        OP_FUNCTION_CALL,
-        &[f32_type, left, flush_denormal_fn, left_in],
-    );
-    let right = writer.id();
-    writer.op(
-        OP_FUNCTION_CALL,
-        &[f32_type, right, flush_denormal_fn, right_in],
-    );
-    writer.op(OP_FMUL, &[f32_type, product_id, left, right]);
-    let flushed = writer.id();
-    writer.op(
-        OP_FUNCTION_CALL,
-        &[f32_type, flushed, flush_denormal_fn, product_id],
-    );
+    let (left, right, flushed, zero_cmp_op, zero_bound) = if let Some(flush_fn) = flush_denormal_fn
+    {
+        let left = writer.id();
+        writer.op(OP_FUNCTION_CALL, &[f32_type, left, flush_fn, left_in]);
+        let right = writer.id();
+        writer.op(OP_FUNCTION_CALL, &[f32_type, right, flush_fn, right_in]);
+        writer.op(OP_FMUL, &[f32_type, product_id, left, right]);
+        let flushed = writer.id();
+        writer.op(OP_FUNCTION_CALL, &[f32_type, flushed, flush_fn, product_id]);
+        (left, right, flushed, OP_I_EQUAL, zero)
+    } else {
+        let min_normal = min_normal_u32.expect("MIN_NORMAL u32 constant for HardwareFtz32");
+        writer.op(OP_FMUL, &[f32_type, product_id, left_in, right_in]);
+        (left_in, right_in, product_id, OP_U_LESS_THAN, min_normal)
+    };
     let left_bits = writer.id();
     writer.op(OP_BITCAST, &[u32_type, left_bits, left]);
     let left_abs = writer.id();
     writer.op(OP_BITWISE_AND, &[u32_type, left_abs, left_bits, abs_mask]);
     let left_zero = writer.id();
-    writer.op(OP_I_EQUAL, &[bool_type, left_zero, left_abs, zero]);
+    writer.op(zero_cmp_op, &[bool_type, left_zero, left_abs, zero_bound]);
     let right_bits = writer.id();
     writer.op(OP_BITCAST, &[u32_type, right_bits, right]);
     let right_abs = writer.id();
     writer.op(OP_BITWISE_AND, &[u32_type, right_abs, right_bits, abs_mask]);
     let right_zero = writer.id();
-    writer.op(OP_I_EQUAL, &[bool_type, right_zero, right_abs, zero]);
+    writer.op(zero_cmp_op, &[bool_type, right_zero, right_abs, zero_bound]);
     let any_zero = writer.id();
     writer.op(OP_LOGICAL_OR, &[bool_type, any_zero, left_zero, right_zero]);
     let flushed_bits = writer.id();
@@ -206,6 +214,12 @@ impl StageEmit<'_> {
         target: u32,
         offset: usize,
     ) -> Result<(), ShaderError> {
+        if self.hw_ftz32 {
+            writer.op(OP_FMUL, &[self.f32_type, product, left, right]);
+            writer.op(OP_FADD, &[self.f32_type, sum, product, addend]);
+            writer.op(OP_COPY_OBJECT, &[self.f32_type, target, sum]);
+            return Ok(());
+        }
         let left = self.flush_denormal(writer, left, offset)?;
         let right = self.flush_denormal(writer, right, offset)?;
         let addend = self.flush_denormal(writer, addend, offset)?;

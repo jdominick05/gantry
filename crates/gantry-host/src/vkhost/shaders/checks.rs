@@ -95,6 +95,10 @@ impl Module {
                 "signed zero inf nan preserve float32",
             ));
         }
+        if self.uses_denorm_flush_to_zero_f32 && !subgroup_caps.shader_denorm_flush_to_zero_float32
+        {
+            return Err(GpuError::Unsupported("denorm flush to zero float32"));
+        }
         Ok(())
     }
 
@@ -408,6 +412,7 @@ pub(crate) struct SubgroupCaps {
     pub(crate) shader_subgroup_extended_types: bool,
     pub(crate) shader_demote_to_helper_invocation: bool,
     pub(crate) shader_signed_zero_inf_nan_preserve_float32: bool,
+    pub(crate) shader_denorm_flush_to_zero_float32: bool,
     pub(crate) subgroup_size_control: bool,
     pub(crate) compute_full_subgroups: bool,
     /// The device's reported default subgroup width
@@ -431,6 +436,7 @@ impl SubgroupCaps {
             shader_subgroup_extended_types: features.shader_subgroup_extended_types,
             shader_demote_to_helper_invocation: features.shader_demote_to_helper_invocation,
             shader_signed_zero_inf_nan_preserve_float32: false,
+            shader_denorm_flush_to_zero_float32: false,
             subgroup_size_control: features.subgroup_size_control,
             compute_full_subgroups: features.compute_full_subgroups,
             subgroup_size: features.subgroup_size,

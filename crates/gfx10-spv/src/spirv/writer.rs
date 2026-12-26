@@ -39,6 +39,9 @@ pub(super) const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
 /// SPIR-V Capability & ExecutionMode SignedZeroInfNanPreserve (core in SPIR-V 1.4+ / Vulkan 1.2+).
 pub(super) const CAPABILITY_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
 pub(super) const EXECUTION_MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461;
+/// SPIR-V Capability & ExecutionMode DenormFlushToZero (core in SPIR-V 1.4+ / Vulkan 1.2+).
+pub(super) const CAPABILITY_DENORM_FLUSH_TO_ZERO: u32 = 4465;
+pub(super) const EXECUTION_MODE_DENORM_FLUSH_TO_ZERO: u32 = 4460;
 pub(super) const STORAGE_OUTPUT: u32 = 3;
 
 pub(super) const MAGIC: u32 = 0x0723_0203;

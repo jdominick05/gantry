@@ -464,6 +464,7 @@ fn features_report_limits_and_only_implemented_capabilities() {
     // (RFC 0017 D7) `shaderSignedZeroInfNanPreserveFloat32` is read from
     // `VkPhysicalDeviceVulkan12Properties` in the constructor.
     assert!(!features.shader_signed_zero_inf_nan_preserve_float32);
+    assert!(!features.shader_denorm_flush_to_zero_float32);
 
     // RFC 0008 section 2.3: the push-constant block when it is the smaller.
     let small = vk::PhysicalDeviceLimits {
