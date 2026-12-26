@@ -4898,3 +4898,470 @@ fn wave64_mask_phi_uninit_entry_sgpr_partner_resolves_to_zero_and_negatives_refu
         "expected table pointer read as data, got {ptr_err:?}"
     );
 }
+
+#[test]
+fn compute_exec_phi_nonconst_u32_arm_and_graphics_refusals() {
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+    }
+    const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+        (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+    }
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0
+    }
+    const OUT: u64 = 0x1_0000_0000;
+    const EXEC_LO: Reg = Reg::S(crate::ir::EXEC);
+    const EXEC_HI: Reg = Reg::S(crate::ir::EXEC + 1);
+
+    let rewire_exec_arm = |prog: &mut crate::ir::Program,
+                           merge_off: usize,
+                           exec_reg: Reg,
+                           else_off: usize,
+                           new_arm: crate::ir::Value| {
+        let else_idx = prog
+            .blocks
+            .iter()
+            .position(|b| b.offset == else_off)
+            .expect("else block");
+        let merge = prog
+            .blocks
+            .iter_mut()
+            .find(|b| b.offset == merge_off)
+            .expect("merge block");
+        let pos = merge
+            .preds
+            .iter()
+            .position(|&p| p == else_idx)
+            .expect("else pred");
+        let phi = merge
+            .phis
+            .iter_mut()
+            .find(|p| p.reg == exec_reg)
+            .expect("exec phi");
+        phi.args[pos] = new_arm;
+    };
+
+    let find_written = |prog: &crate::ir::Program, block_off: usize, reg: Reg| {
+        prog.blocks
+            .iter()
+            .find(|b| b.offset == block_off)
+            .expect("block")
+            .insts
+            .iter()
+            .rev()
+            .find_map(|inst| {
+                inst.writes
+                    .iter()
+                    .find_map(|&(r, v)| (r == reg).then_some(v))
+            })
+            .expect("written value")
+    };
+
+    // 1. Wave32 compute: EXEC_LO phi joining `s_and_saveexec_b32` (Ty::Bool)
+    //    and a non-constant Ty::U32 arm (`s10` copied from `s3`), with masked
+    //    `v_add_nc_u32` and `v_readlane_b32` in the join body.
+    let w32_words = [
+        vop1(1, 1, 128 + 10),      // 0: v1 = 10
+        sopc(6, 2, 128),           // 4: s_cmp_eq_u32 s2, 0
+        0xBF84_0003,               // 8: s_cbranch_scc0 -> 24 (else)
+        0x7D88_0084,               // 12: v_cmp_gt_u32 vcc, 4, v0 (lanes < 4)
+        0xBE8C_3C6A,               // 16: s_and_saveexec_b32 s12, vcc
+        0xBF82_0002,               // 20: s_branch -> 32 (merge)
+        sop1(3, 10, 3),            // 24: s_mov_b32 s10, s3 (Ty::U32)
+        sop1(3, 126, 3),           // 28: s_mov_b32 exec_lo, s3 (rewired to s10)
+        vop2(0x25, 1, 1, 128 + 5), // 32: v_add_nc_u32 v1, 5, v1 (masked)
+        0xD760_000E,               // 36: v_readlane_b32 s14, v1, 0
+        (128 << 9) | (256 + 1),    //
+        sop1(3, 126, 193),         // 44: s_mov_b32 exec_lo, -1 (restore for store)
+        vop1(1, 3, 14),            // 48: v_mov_b32 v3, s14
+        0x3408_0082,               // 52: v_lshlrev_b32 v4, 2, v0
+        0xDC70_8000,               // 56: global_store_dword v4, v1, s[0:1]
+        0x0000_0104,               //
+        0xDC70_8100,               // 64: global_store_dword v4+256, v3, s[0:1]
+        0x0000_0304,               //
+        0xBF81_0000,               // 72: s_endpgm
+    ];
+    let mut p32 = build(&w32_words, false);
+    let s10_val = find_written(&p32, 24, Reg::S(10));
+    rewire_exec_arm(&mut p32, 32, EXEC_LO, 24, s10_val);
+    let types32 = super::alu_spec::value_types(
+        &p32,
+        &std::collections::HashSet::new(),
+        false,
+        &std::collections::HashSet::new(),
+    );
+    let exec_phi32 = p32
+        .blocks
+        .iter()
+        .find(|b| b.offset == 32)
+        .expect("merge")
+        .phis
+        .iter()
+        .find(|p| p.reg == EXEC_LO)
+        .expect("exec phi")
+        .value;
+    assert!(
+        matches!(types32.get(&exec_phi32), Some(super::alu_spec::Ty::Bool)),
+        "EXEC_LO phi with mixed Bool/U32 arms must stay pinned to Ty::Bool"
+    );
+    let m32 = emit_compute(&p32, &thread_id_io(&p32), 4, [32, 1, 1])
+        .expect("wave32 compute EXEC phi with non-constant Ty::U32 arm must emit");
+    validate_vulkan_spirv("compute_exec_nonconst_phi_w32", &m32.words);
+    assert!(
+        !opcodes(&m32.words).contains(&OP_GROUP_NON_UNIFORM_BALLOT),
+        "wave32 EXEC phi edge cast must not emit OpGroupNonUniformBallot"
+    );
+    assert_eq!(m32.required_subgroup_size, Some(32));
+    dump_module("compute_exec_nonconst_phi_w32", &m32.words);
+    let mask_lo = 0x5555_AAABu32;
+    for (s2, want_mask) in [(0u32, 0x0000_000Fu32), (1, mask_lo)] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &m32.words,
+            &[OUT as u32, (OUT >> 32) as u32, s2, mask_lo],
+            32,
+            &mut mem,
+        );
+        for lane in 0..32u32 {
+            let want = if ((want_mask >> lane) & 1) != 0 {
+                15
+            } else {
+                10
+            };
+            assert_eq!(
+                mem.get(&(OUT + u64::from(lane * 4))).copied(),
+                Some(want),
+                "w32 s2={s2} lane={lane}"
+            );
+        }
+        assert_eq!(
+            mem.get(&(OUT + 256)).copied(),
+            Some(15),
+            "w32 readlane0 s2={s2}"
+        );
+    }
+
+    // 2. Wave64 compute: EXEC_LO/EXEC_HI phis joining `s_and_saveexec_b64`
+    //    (Ty::Bool pair) with non-constant Ty::U32 arms `(s10, s11)` copied
+    //    from `(s3, s4)`, plus masked `v_add_nc_u32` and `v_readlane_b32`.
+    let w64_words = [
+        vop1(1, 1, 128 + 10),      // 0: v1 = 10
+        sopc(6, 2, 128),           // 4: s_cmp_eq_u32 s2, 0
+        0xBF84_0003,               // 8: s_cbranch_scc0 -> 24 (else)
+        0x7D88_0084,               // 12: v_cmp_gt_u32 vcc, 4, v0 (lanes < 4)
+        0xBE8C_246A,               // 16: s_and_saveexec_b64 s[12:13], vcc
+        0xBF82_0004,               // 20: s_branch -> 40 (merge)
+        sop1(3, 10, 3),            // 24: s_mov_b32 s10, s3 (Ty::U32)
+        sop1(3, 11, 4),            // 28: s_mov_b32 s11, s4 (Ty::U32)
+        sop1(3, 126, 3),           // 32: s_mov_b32 exec_lo, s3 (rewired to s10)
+        sop1(3, 127, 4),           // 36: s_mov_b32 exec_hi, s4 (rewired to s11)
+        vop2(0x25, 1, 1, 128 + 5), // 40: v_add_nc_u32 v1, 5, v1 (masked)
+        0xD760_000E,               // 44: v_readlane_b32 s14, v1, 0
+        (128 << 9) | (256 + 1),    //
+        sop1(4, 126, 193),         // 52: s_mov_b64 exec, -1 (restore for store)
+        vop1(1, 3, 14),            // 56: v_mov_b32 v3, s14
+        0x3408_0082,               // 60: v_lshlrev_b32 v4, 2, v0
+        0xDC70_8000,               // 64: global_store_dword v4, v1, s[0:1]
+        0x0000_0104,               //
+        0xDC70_8100,               // 72: global_store_dword v4+256, v3, s[0:1]
+        0x0000_0304,               //
+        0xBF81_0000,               // 80: s_endpgm
+    ];
+    let mut p64 = build(&w64_words, true);
+    let s10_64 = find_written(&p64, 24, Reg::S(10));
+    let s11_64 = find_written(&p64, 24, Reg::S(11));
+    rewire_exec_arm(&mut p64, 40, EXEC_LO, 24, s10_64);
+    rewire_exec_arm(&mut p64, 40, EXEC_HI, 24, s11_64);
+    let m64 = emit_compute(&p64, &thread_id_io(&p64), 5, [64, 1, 1])
+        .expect("wave64 compute EXEC phi with non-constant Ty::U32 pair must emit");
+    validate_vulkan_spirv("compute_exec_nonconst_phi_w64", &m64.words);
+    assert!(
+        !opcodes(&m64.words).contains(&OP_GROUP_NON_UNIFORM_BALLOT),
+        "wave64 EXEC phi edge cast must not emit OpGroupNonUniformBallot"
+    );
+    assert_eq!(m64.required_subgroup_size, Some(64));
+    dump_module("compute_exec_nonconst_phi_w64", &m64.words);
+    let lo64 = 0x1234_5679u32;
+    let hi64 = 0x9ABC_DEF0u32;
+    for (s2, want_bits) in [
+        (0u32, 0x0000_000Fu64),
+        (1, u64::from(lo64) | (u64::from(hi64) << 32)),
+    ] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv_wave(
+            &m64.words,
+            &[OUT as u32, (OUT >> 32) as u32, s2, lo64, hi64],
+            64,
+            &mut mem,
+        );
+        for lane in 0..64u32 {
+            let want = if ((want_bits >> lane) & 1) != 0 {
+                15
+            } else {
+                10
+            };
+            assert_eq!(
+                mem.get(&(OUT + u64::from(lane * 4))).copied(),
+                Some(want),
+                "w64 s2={s2} lane={lane}"
+            );
+        }
+        assert_eq!(
+            mem.get(&(OUT + 256)).copied(),
+            Some(15),
+            "w64 readlane0 s2={s2}"
+        );
+    }
+
+    // 3. Wave64 partner-less EXEC_HI Ty::U32 -> Ty::Bool phi must refuse as "phi mask".
+    let partnerless_words = [
+        sopc(6, 2, 128),     // 0: s_cmp_eq_u32 s2, 0
+        0xBF84_0002,         // 4: s_cbranch_scc0 -> 16 (else)
+        sop1(3, 127, 193),   // 8: s_mov_b32 exec_hi, -1
+        0xBF82_0002,         // 12: s_branch -> 24 (merge)
+        sop1(3, 11, 4),      // 16: s_mov_b32 s11, s4 (Ty::U32)
+        sop1(3, 127, 4),     // 20: s_mov_b32 exec_hi, s4 (rewired to s11)
+        vop1(1, 1, 128 + 1), // 24: v_mov_b32 v1, 1 (keeps EXEC_HI phi live)
+        0xBF81_0000,         // 28: s_endpgm
+    ];
+    let mut partnerless = build(&partnerless_words, true);
+    let p_s11 = find_written(&partnerless, 16, Reg::S(11));
+    rewire_exec_arm(&mut partnerless, 24, EXEC_HI, 16, p_s11);
+    partnerless.inputs.retain(|&(r, _)| r != EXEC_LO);
+    let err = emit_compute(&partnerless, &no_io(), 5, [64, 1, 1])
+        .expect_err("partner-less Wave64 EXEC_HI Ty::U32 arm must refuse");
+    assert!(
+        matches!(
+            err,
+            ShaderError::Unsupported {
+                what: "phi mask",
+                ..
+            }
+        ),
+        "expected phi mask for partner-less EXEC_HI, got {err:?}"
+    );
+
+    // 4. Wave32 compute loop header (entry_preheader path): EXEC_LO phi merges
+    //    entry EXEC (Ty::Bool) with a non-constant Ty::U32 latch arm.
+    let loop_words = [
+        vop1(1, 1, 128 + 10),      // 0: v1 = 10
+        sop1(3, 10, 3),            // 4: s_mov_b32 s10, s3 (Ty::U32)
+        sop1(3, 11, 128),          // 8: s_mov_b32 s11, 0 (counter)
+        vop2(0x25, 1, 1, 128 + 1), // 12: loop header: v_add_nc_u32 v1, 1, v1
+        sop1(3, 126, 3),           // 16: s_mov_b32 exec_lo, s3 (rewired to s10)
+        0x800B_810B,               // 20: s_add_u32 s11, s11, 1
+        sopc(6, 11, 128 + 2),      // 24: s_cmp_eq_u32 s11, 2
+        0xBF84_FFFB,               // 28: s_cbranch_scc0 -> 12
+        sop1(3, 126, 193),         // 32: s_mov_b32 exec_lo, -1 (restore for store)
+        0x3408_0082,               // 36: v_lshlrev_b32 v4, 2, v0
+        0xDC70_8000,               // 40: global_store_dword v4, v1, s[0:1]
+        0x0000_0104,               //
+        0xBF81_0000,               // 48: s_endpgm
+    ];
+    let mut loop_prog = build(&loop_words, false);
+    let loop_s10 = find_written(&loop_prog, 0, Reg::S(10));
+    let hdr_idx = loop_prog
+        .blocks
+        .iter()
+        .position(|b| b.offset == 12)
+        .expect("header");
+    let latch_pos = loop_prog.blocks[hdr_idx]
+        .preds
+        .iter()
+        .position(|&p| p == hdr_idx)
+        .expect("self latch");
+    loop_prog.blocks[hdr_idx]
+        .phis
+        .iter_mut()
+        .find(|p| p.reg == EXEC_LO)
+        .expect("exec phi")
+        .args[latch_pos] = loop_s10;
+    let loop_mod = emit_compute(&loop_prog, &thread_id_io(&loop_prog), 4, [32, 1, 1])
+        .expect("wave32 loop EXEC phi with non-constant Ty::U32 arm must emit");
+    validate_vulkan_spirv("compute_exec_nonconst_loop_w32", &loop_mod.words);
+    assert!(!loop_mod.uses_subgroup_ballot);
+    let mut loop_mem = std::collections::BTreeMap::new();
+    eval_spirv_wave(
+        &loop_mod.words,
+        &[OUT as u32, (OUT >> 32) as u32, 0, 0x0000_00F0],
+        32,
+        &mut loop_mem,
+    );
+    for lane in 0..32u32 {
+        let want = if (4..8).contains(&lane) { 12 } else { 11 };
+        assert_eq!(
+            loop_mem.get(&(OUT + u64::from(lane * 4))).copied(),
+            Some(want),
+            "loop w32 lane={lane}"
+        );
+    }
+
+    // 5. Negative controls: Fragment, Vertex, and Mesh must still refuse a
+    //    non-constant Ty::U32 arm into an EXEC phi as "phi mask", while
+    //    constant 0/-1 arms emit validly.
+    let gfx_root = RootBlock::layout(&[RootShape::Constants(2)], false).expect("root");
+    let gfx_bind = [
+        (0u8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1u8, SgprBinding::Constant { field: 0, dword: 1 }),
+    ];
+    let frag_words = [
+        vop1(1, 0, 128),           // 0: v0 = 0
+        vop1(1, 1, 242),           // 4: v1 = 1.0
+        sopc(6, 0, 128),           // 8: s_cmp_eq_u32 s0, 0
+        0xBF84_0003,               // 12: s_cbranch_scc0 -> 28 (else)
+        0x7D84_0080,               // 16: v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_3C6A,               // 20: s_and_saveexec_b32 s12, vcc
+        0xBF82_0002,               // 24: s_branch -> 36 (merge)
+        sop1(3, 10, 1),            // 28: s_mov_b32 s10, s1 (non-constant Ty::U32)
+        sop1(3, 126, 1),           // 32: s_mov_b32 exec_lo, s1 (rewired to s10)
+        vop2(0x25, 1, 1, 128 + 1), // 36: v_add_nc_u32 v1, 1, v1
+        0xF800_180F,               // 40: exp mrt0 v1, v1, v1, v1 done vm
+        0x0101_0101,               //
+        0xBF81_0000,               // 48: s_endpgm
+    ];
+    let mut frag_nonconst = build(&frag_words, false);
+    let frag_s10 = find_written(&frag_nonconst, 28, Reg::S(10));
+    rewire_exec_arm(&mut frag_nonconst, 36, EXEC_LO, 28, frag_s10);
+    let frag_err = emit_fragment_root(&frag_nonconst, &no_io(), &gfx_root, &gfx_bind)
+        .expect_err("fragment must refuse non-constant EXEC phi arm");
+    assert!(
+        matches!(
+            frag_err,
+            ShaderError::Unsupported {
+                what: "phi mask",
+                ..
+            }
+        ),
+        "expected phi mask in fragment, got {frag_err:?}"
+    );
+
+    let mut vert_words = frag_words;
+    vert_words[10] = 0xF800_08CF; // exp pos0 v1, v1, v1, v1 done
+    let mut vert_nonconst = build(&vert_words, false);
+    let vert_s10 = find_written(&vert_nonconst, 28, Reg::S(10));
+    rewire_exec_arm(&mut vert_nonconst, 36, EXEC_LO, 28, vert_s10);
+    let vert_err = emit_vertex_root(
+        &vert_nonconst,
+        &no_io(),
+        &gfx_root,
+        &gfx_bind,
+        VertexOptions::default(),
+    )
+    .expect_err("vertex must refuse non-constant EXEC phi arm");
+    assert!(
+        matches!(
+            vert_err,
+            ShaderError::Unsupported {
+                what: "phi mask",
+                ..
+            }
+        ),
+        "expected phi mask in vertex, got {vert_err:?}"
+    );
+
+    let mroot = RootBlock::layout(&[RootShape::Constants(2)], true).expect("mesh root");
+    let mut mesh_words = vec![0xBEFC_0380, 0xBF90_0009]; // 0: s_mov_b32 m0, 0; s_sendmsg 9
+    mesh_words.extend_from_slice(&frag_words[..10]); // 8..48
+    mesh_words.push(0xBF81_0000); // 48: s_endpgm
+    let mut mesh_nonconst = build(&mesh_words, false);
+    let mesh_s10 = find_written(&mesh_nonconst, 36, Reg::S(10));
+    rewire_exec_arm(&mut mesh_nonconst, 44, EXEC_LO, 36, mesh_s10);
+    let mshape = MeshShape {
+        group_size: 32,
+        max_vertices: 3,
+        max_primitives: 1,
+        topology: MeshTopology::Triangles,
+        lds_bytes: 0,
+    };
+    let mesh_err = emit_mesh_root(
+        &mesh_nonconst,
+        &no_io(),
+        &mroot,
+        &gfx_bind,
+        mshape,
+        MeshOptions::default(),
+    )
+    .expect_err("mesh must refuse non-constant EXEC phi arm");
+    assert!(
+        matches!(
+            mesh_err,
+            ShaderError::Unsupported {
+                what: "phi mask",
+                ..
+            }
+        ),
+        "expected phi mask in mesh, got {mesh_err:?}"
+    );
+
+    // Positive controls: constant-0 and constant--1 Ty::U32 arms in Fragment
+    // emit validly (saving entry EXEC and ANDing it back before `exp` keeps
+    // unlaunched lanes inactive for the side-effect check).
+    let const_frag_words = [
+        sop1(3, 13, 126),          // 0: s_mov_b32 s13, exec_lo (save entry EXEC)
+        vop1(1, 0, 128),           // 4: v0 = 0
+        vop1(1, 1, 242),           // 8: v1 = 1.0
+        sopc(6, 0, 128),           // 12: s_cmp_eq_u32 s0, 0
+        0xBF84_0003,               // 16: s_cbranch_scc0 -> 32 (else)
+        0x7D84_0080,               // 20: v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_3C6A,               // 24: s_and_saveexec_b32 s12, vcc
+        0xBF82_0002,               // 28: s_branch -> 40 (merge)
+        sop1(3, 10, 128),          // 32: s_mov_b32 s10, 0 (or -1)
+        sop1(3, 126, 128),         // 36: s_mov_b32 exec_lo, 0 (rewired to s10)
+        0x877E_0D7E,               // 40: s_and_b32 exec_lo, exec_lo, s13
+        vop2(0x25, 1, 1, 128 + 1), // 44: v_add_nc_u32 v1, 1, v1
+        0xF800_180F,               // 48: exp mrt0 v1, v1, v1, v1 done vm
+        0x0101_0101,               //
+        0xBF81_0000,               // 56: s_endpgm
+    ];
+    for (label, imm) in [("zero", 128u32), ("all_ones", 193u32)] {
+        let mut fc_words = const_frag_words;
+        fc_words[8] = sop1(3, 10, imm); // s_mov_b32 s10, 0 or -1
+        let mut fc_prog = build(&fc_words, false);
+        let fc_s10 = find_written(&fc_prog, 32, Reg::S(10));
+        rewire_exec_arm(&mut fc_prog, 40, EXEC_LO, 32, fc_s10);
+        let fc_mod = emit_fragment_root(&fc_prog, &no_io(), &gfx_root, &gfx_bind)
+            .unwrap_or_else(|e| panic!("fragment constant-{label} EXEC phi must emit: {e:?}"));
+        validate_vulkan_spirv(&format!("fragment_exec_const_{label}_phi_w32"), &fc_mod.words);
+        assert!(!fc_mod.uses_subgroup_ballot);
+    }
+
+    // 6. Negative control: Wave64 Fragment with constant-0 EXEC_LO and
+    //    non-constant Ty::U32 EXEC_HI partner must refuse as "phi mask".
+    let frag_w64_words = [
+        vop1(1, 0, 128),           // 0: v0 = 0
+        vop1(1, 1, 242),           // 4: v1 = 1.0
+        sopc(6, 0, 128),           // 8: s_cmp_eq_u32 s0, 0
+        0xBF84_0003,               // 12: s_cbranch_scc0 -> 28 (else)
+        0x7D84_0080,               // 16: v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A,               // 20: s_and_saveexec_b64 s[12:13], vcc
+        0xBF82_0003,               // 24: s_branch -> 40 (merge)
+        sop1(3, 10, 128),          // 28: s_mov_b32 s10, 0 (const Ty::U32)
+        sop1(3, 11, 1),            // 32: s_mov_b32 s11, s1 (non-const Ty::U32)
+        sop1(4, 126, 128),         // 36: s_mov_b64 exec, 0 (rewired to s10/s11)
+        vop2(0x25, 1, 1, 128 + 1), // 40: v_add_nc_u32 v1, 1, v1
+        0xF800_180F,               // 44: exp mrt0 v1, v1, v1, v1 done vm
+        0x0101_0101,               //
+        0xBF81_0000,               // 52: s_endpgm
+    ];
+    let mut frag_w64 = build(&frag_w64_words, true);
+    let f64_s10 = find_written(&frag_w64, 28, Reg::S(10));
+    let f64_s11 = find_written(&frag_w64, 28, Reg::S(11));
+    rewire_exec_arm(&mut frag_w64, 40, EXEC_LO, 28, f64_s10);
+    rewire_exec_arm(&mut frag_w64, 40, EXEC_HI, 28, f64_s11);
+    let f64_err = emit_fragment_root(&frag_w64, &no_io(), &gfx_root, &gfx_bind)
+        .expect_err("wave64 fragment with non-const EXEC_HI partner must refuse");
+    assert!(
+        matches!(
+            f64_err,
+            ShaderError::Unsupported {
+                what: "phi mask",
+                ..
+            }
+        ),
+        "expected phi mask in wave64 fragment, got {f64_err:?}"
+    );
+}

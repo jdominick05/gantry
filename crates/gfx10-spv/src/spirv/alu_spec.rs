@@ -821,7 +821,7 @@ fn converge_forward_types(
                 }
             }
             for phi in &block.phis {
-                if pinned_bool.contains(&phi.value) {
+                if is_exec_reg(phi.reg) || pinned_bool.contains(&phi.value) {
                     continue;
                 }
                 let ty = phi_type(phi, types);
@@ -1870,6 +1870,9 @@ fn result_type(
 }
 
 fn phi_type(phi: &crate::ir::Phi, types: &HashMap<Value, Ty>) -> Ty {
+    if is_exec_reg(phi.reg) {
+        return Ty::Bool;
+    }
     let mut any = false;
     let mut all_bool = true;
     let mut all_f32 = true;
