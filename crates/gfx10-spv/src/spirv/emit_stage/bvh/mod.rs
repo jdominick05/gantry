@@ -188,6 +188,7 @@ pub(super) struct BvhHelperIds {
     pub(super) result_struct: u32,
     pub(super) no_contraction: [u32; BVH_NO_CONTRACTION_COUNT],
     pub(super) va_hook: Option<BvhVaHookIds>,
+    pub(super) telem_add_fn: Option<u32>,
 }
 
 /// Whether `program` contains any BVH node-test instruction.
@@ -574,30 +575,95 @@ impl StageEmit<'_> {
             .memory_guard(writer, defined, inst)?
             .unwrap_or(self.true_id);
         let call_res = writer.id();
-        writer.op(
-            OP_FUNCTION_CALL,
-            &[
-                helper.result_struct,
-                call_res,
-                helper.function,
-                ptr64,
-                extent,
-                orig[0],
-                orig[1],
-                orig[2],
-                dir[0],
-                dir[1],
-                dir[2],
-                inv[0],
-                inv[1],
-                inv[2],
-                t[0],
-                t[1],
-                t[2],
-                t[3],
-                active,
-            ],
-        );
+        if let Some((lo_member, hi_member)) = self.bvh_telemetry_members
+            && helper.telem_add_fn.is_some()
+        {
+            let lo_ptr = writer.id();
+            writer.op(
+                OP_ACCESS_CHAIN,
+                &[
+                    self.push_member_pointer,
+                    lo_ptr,
+                    self.push,
+                    self.index_constants[lo_member],
+                ],
+            );
+            let lo = writer.id();
+            writer.op(OP_LOAD, &[self.u32_type, lo, lo_ptr]);
+            let hi_ptr = writer.id();
+            writer.op(
+                OP_ACCESS_CHAIN,
+                &[
+                    self.push_member_pointer,
+                    hi_ptr,
+                    self.push,
+                    self.index_constants[hi_member],
+                ],
+            );
+            let hi = writer.id();
+            writer.op(OP_LOAD, &[self.u32_type, hi, hi_ptr]);
+            let lo64 = writer.id();
+            writer.op(OP_U_CONVERT, &[self.u64_type, lo64, lo]);
+            let hi64 = writer.id();
+            writer.op(OP_U_CONVERT, &[self.u64_type, hi64, hi]);
+            let hi_shifted = writer.id();
+            writer.op(
+                OP_SHIFT_LEFT_LOGICAL,
+                &[self.u64_type, hi_shifted, hi64, self.u64_constants[&32]],
+            );
+            let telem_bda = writer.id();
+            writer.op(OP_BITWISE_OR, &[self.u64_type, telem_bda, lo64, hi_shifted]);
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    helper.result_struct,
+                    call_res,
+                    helper.function,
+                    ptr64,
+                    extent,
+                    orig[0],
+                    orig[1],
+                    orig[2],
+                    dir[0],
+                    dir[1],
+                    dir[2],
+                    inv[0],
+                    inv[1],
+                    inv[2],
+                    t[0],
+                    t[1],
+                    t[2],
+                    t[3],
+                    active,
+                    telem_bda,
+                ],
+            );
+        } else {
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    helper.result_struct,
+                    call_res,
+                    helper.function,
+                    ptr64,
+                    extent,
+                    orig[0],
+                    orig[1],
+                    orig[2],
+                    dir[0],
+                    dir[1],
+                    dir[2],
+                    inv[0],
+                    inv[1],
+                    inv[2],
+                    t[0],
+                    t[1],
+                    t[2],
+                    t[3],
+                    active,
+                ],
+            );
+        }
 
         for (i, value) in dst_values.into_iter().enumerate() {
             let ty = self.ty(value);

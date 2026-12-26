@@ -9,6 +9,8 @@
 //! trailing poison granules so the proof is safe on Mesa lavapipe as well as
 //! discrete GPUs (RFC 0017 §8.2).
 
+#[path = "bvh_telemetry.rs"]
+mod telemetry;
 #[path = "bvh_walk.rs"]
 mod walk;
 
@@ -34,12 +36,13 @@ use std::collections::BTreeMap;
 pub(super) struct BvhCli {
     pub(super) float_mode: BvhFloatMode,
     pub(super) bench: bool,
+    pub(super) telemetry: bool,
 }
 
 pub(super) const DEADLINE_NS: u64 = 10_000_000_000;
 pub(super) const LANES: u32 = 64;
 const RAY_STRIDE: usize = 64; // 16 dwords per ray record
-const RAY_BUF_BYTES: u64 = (LANES as usize * RAY_STRIDE) as u64;
+pub(super) const RAY_BUF_BYTES: u64 = (LANES as usize * RAY_STRIDE) as u64;
 pub(super) const OUT_BYTES_16: u64 = LANES as u64 * 16;
 const OUT_BYTES_32: u64 = LANES as u64 * 32;
 const BVH_ALLOC_BYTES: u64 = 28 * 64 + 256;
@@ -49,7 +52,7 @@ const SENTINELS: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444]
 /// - `s[0:3]` = root UAV output (`16` bytes/lane)
 /// - `s[4:7]` = root SRV T# buffer (`16` bytes)
 /// - `s[8:11]` = root SRV ray input (`64` bytes/lane: 11 addr dwords in `[0..11]`)
-const BVH32_A32_WORDS: [u32; 15] = [
+pub(super) const BVH32_A32_WORDS: [u32; 15] = [
     0xF428_0302,
     0xFA00_0000, // s_buffer_load_dwordx4 s[12:15], s[4:7], null
     0x3402_0086, // v_lshlrev_b32 v1, 6, v0
@@ -211,6 +214,10 @@ pub fn run(context: Context, cli: BvhCli) -> Result<()> {
         &spv_wide,
         &spv_walk,
     )?;
+
+    if cli.telemetry {
+        telemetry::run_telemetry_proof(&*host, &device_name, spec, effective_float_mode)?;
+    }
 
     if cli.bench {
         if !features.timestamps || features.timestamp_frequency == 0 {
@@ -743,7 +750,7 @@ pub(super) fn f32_aabb(lo: [f32; 3], hi: [f32; 3]) -> ([u32; 3], [u32; 3]) {
     (lo.map(f32::to_bits), hi.map(f32::to_bits))
 }
 
-fn f16_aabb(lo: [f32; 3], hi: [f32; 3]) -> ([u16; 3], [u16; 3]) {
+pub(super) fn f16_aabb(lo: [f32; 3], hi: [f32; 3]) -> ([u16; 3], [u16; 3]) {
     (lo.map(f32_to_f16), hi.map(f32_to_f16))
 }
 
@@ -764,7 +771,7 @@ pub(super) fn put_box32(
     ((gran as u64) << 3) | 5
 }
 
-fn put_box16(
+pub(super) fn put_box16(
     words: &mut [u32],
     gran: usize,
     children: [u32; 4],
@@ -781,7 +788,12 @@ fn put_box16(
     ((gran as u64) << 3) | 4
 }
 
-fn put_tri_node(words: &mut [u32], gran: usize, verts: [[u32; 3]; 5], tri_id: u32) -> [u64; 4] {
+pub(super) fn put_tri_node(
+    words: &mut [u32],
+    gran: usize,
+    verts: [[u32; 3]; 5],
+    tri_id: u32,
+) -> [u64; 4] {
     let off = gran * 16;
     for (vi, v) in verts.iter().enumerate() {
         words[off + vi * 3..off + vi * 3 + 3].copy_from_slice(v);

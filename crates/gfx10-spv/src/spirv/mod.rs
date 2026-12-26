@@ -127,7 +127,7 @@ use memory_helpers::{VSHARP_HALF_LIMIT, buffer_load_dwords};
 use std::collections::HashMap;
 
 pub use emit_options::{
-    BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, ColorOutputKind, EmitOptions, HelperLanePolicy,
+    BvhAddressMode, BvhFloatMode, BvhMode, BvhSpec, BvhTelemetry, ColorOutputKind, EmitOptions, HelperLanePolicy,
     ReadOnlyResource, StaticSamplerSite, emit_compute_root_with, emit_compute_with_options,
     emit_fragment_root_with_options, emit_mesh_root_with_options, emit_vertex_root_with_options,
 };

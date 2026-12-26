@@ -370,6 +370,28 @@ impl RootBlock {
         Some(member_index)
     }
 
+    /// Member indices `(lo, hi)` of a 64-bit constant pointer stored in a
+    /// [`RootField::Constants`] field at `[lo_dword, lo_dword + 1]`.
+    pub(super) fn constant_member_pair(&self, field: u32, lo_dword: u32) -> Option<(usize, usize)> {
+        let target = field as usize;
+        let RootField::Constants { count, .. } = *self.fields.get(target)? else {
+            return None;
+        };
+        if lo_dword.checked_add(2).is_none_or(|end| end > count) {
+            return None;
+        }
+        let mut member_index = 0usize;
+        for root_field in &self.fields[..target] {
+            match *root_field {
+                RootField::Constants { count, .. } => member_index += count as usize,
+                RootField::Descriptor { .. } | RootField::Heap { .. } => member_index += 1,
+                RootField::Table { ranges, .. } => member_index += ranges as usize,
+            }
+        }
+        let lo = member_index + lo_dword as usize;
+        Some((lo, lo + 1))
+    }
+
     /// Resolve every `SgprBinding` against `self` and check for duplicates or
     /// invalid SGPR indices.
     pub(super) fn resolve_bindings(

@@ -1,5 +1,5 @@
 //! Stage-neutral emitter options ([`EmitOptions`], [`HelperLanePolicy`],
-//! [`BvhMode`], [`BvhAddressMode`], [`BvhFloatMode`], [`BvhSpec`],
+//! [`BvhMode`], [`BvhAddressMode`], [`BvhFloatMode`], [`BvhTelemetry`], [`BvhSpec`],
 //! [`StaticSamplerSite`], [`ReadOnlyResource`], [`ColorOutputKind`]) and
 //! `*_with_options` stage entry wrappers.
 
@@ -293,6 +293,33 @@ pub enum BvhFloatMode {
     NativeFloatPreserve,
 }
 
+/// Opt-in diagnostic counter telemetry for software BVH node tests.
+///
+/// The default is [`Self::Off`], preserving byte-identical SPIR-V output and
+/// zero runtime overhead for existing callers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BvhTelemetry {
+    /// Do not emit BVH telemetry counters (default).
+    #[default]
+    Off,
+    /// Atomically increment a fixed `u32[8]` counter block located at the
+    /// 64-bit buffer device address stored in `RootField::Constants` field
+    /// `field` at dwords `[lo_dword, lo_dword + 1]`.
+    ///
+    /// Counter layout (each `u32`, incremented via Device-scope relaxed
+    /// `OpAtomicIAdd` when `bda != 0` and the lane is EXEC-active):
+    /// - `[0]`: `box16_tests` (non-empty `box16` child slab tests)
+    /// - `[1]`: `box32_tests` (non-empty `box32` child slab tests)
+    /// - `[2]`: `tri_tests` (triangle node tests entered)
+    /// - `[3]`: `tri_hits` (triangle node tests where `hit` is true)
+    /// - `[4]`: `box_hits` (non-empty box child slab tests that hit)
+    /// - `[5]`: `invalid_nodes` (active lanes reaching `invalid_blk` or
+    ///   `GuestVaHook` returning `0`)
+    /// - `[6]`: `reserved0` (deferred traversal depth slot)
+    /// - `[7]`: `reserved1` (deferred traversal depth slot)
+    CountersAt { field: u32, lo_dword: u32 },
+}
+
 /// Per-instruction-site static sampler binding (RFC 0008 §5).
 ///
 /// Directs the emitter to resolve the sampler operand of the `image_sample*`,
@@ -379,6 +406,7 @@ pub struct EmitOptions {
     bvh_mode: BvhMode,
     bvh_address_mode: BvhAddressMode,
     bvh_float_mode: BvhFloatMode,
+    bvh_telemetry: BvhTelemetry,
     initial_half_round: u8,
     static_sampler_sites: Vec<StaticSamplerSite>,
     readonly_resources: Vec<ReadOnlyResource>,
@@ -392,6 +420,7 @@ impl Default for EmitOptions {
             bvh_mode: BvhMode::Refuse,
             bvh_address_mode: BvhAddressMode::Direct,
             bvh_float_mode: BvhFloatMode::CheckedPortable,
+            bvh_telemetry: BvhTelemetry::Off,
             initial_half_round: setreg::FP_ROUND_RNE,
             static_sampler_sites: Vec::new(),
             readonly_resources: Vec::new(),
@@ -435,6 +464,17 @@ impl EmitOptions {
     /// Configured software BVH floating-point mode.
     pub fn bvh_float_mode(&self) -> BvhFloatMode {
         self.bvh_float_mode
+    }
+
+    /// Select opt-in diagnostic telemetry counters for software BVH node tests.
+    pub fn with_bvh_telemetry(mut self, telemetry: BvhTelemetry) -> Self {
+        self.bvh_telemetry = telemetry;
+        self
+    }
+
+    /// Configured software BVH telemetry mode.
+    pub fn bvh_telemetry(&self) -> BvhTelemetry {
+        self.bvh_telemetry
     }
 
     /// Override the initial double/half `FP_ROUND[3:2]` mode at wave launch.

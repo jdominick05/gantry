@@ -787,6 +787,16 @@ fn exec_fn(
                 let mask = if w == 64 { u64::MAX } else { 0xFFFF_FFFF };
                 regs.insert(a[1], Val::Bits((!regs[&a[2]].u64()) & mask, w));
             }
+            234 => {
+                // OpAtomicIAdd %u32 %res %ptr %scope %semantics %value
+                let Val::Ptr(Ptr::Phys(addr)) = regs[&a[2]] else {
+                    panic!("OpAtomicIAdd non-phys ptr");
+                };
+                let old = env.memory.get(&addr).copied().unwrap_or(0);
+                let add = regs[&a[5]].u32();
+                env.memory.insert(addr, old.wrapping_add(add));
+                regs.insert(a[1], Val::Bits(u64::from(old), 32));
+            }
             246 | 247 => {}
             339 => {
                 // OpGroupNonUniformBallot %uvec4 %id %scope %pred
@@ -6026,4 +6036,381 @@ fn software_bvh_native_float_preserve_header_and_differential_model() {
             tsharp_m0
         )
     );
+}
+
+// ============================================================================
+// Opt-in BvhTelemetry counters (#218)
+// ============================================================================
+
+fn spirv_has_opcode(words: &[u32], target_op: u32) -> bool {
+    let mut i = 5;
+    while i < words.len() {
+        let len = (words[i] >> 16) as usize;
+        if (words[i] & 0xFFFF) == target_op {
+            return true;
+        }
+        i += len.max(1);
+    }
+    false
+}
+
+fn build_telemetry_root() -> (RootBlock, Vec<(u8, SgprBinding)>) {
+    // Field 0: Constants(19) for s[0..19] (out ptr, tsharp, ray addr dwords).
+    // Field 1: Constants(2) for telemetry u64 BDA (unbound to SGPRs, loaded directly).
+    let root = RootBlock::layout(&[RootShape::Constants(19), RootShape::Constants(2)], false)
+        .expect("telemetry root");
+    let bindings: Vec<(u8, SgprBinding)> = (0..19u32)
+        .map(|d| (d as u8, SgprBinding::Constant { field: 0, dword: d }))
+        .collect();
+    (root, bindings)
+}
+
+fn eval_telemetry_case(
+    words: &[u32],
+    mem: &BTreeMap<u64, u32>,
+    telem_addr: u64,
+    ptr: u64,
+    ray: TestRay,
+    tsharp: [u32; 4],
+    wide: bool,
+    a16: bool,
+) -> ([u32; 4], [u32; 8], BTreeMap<u64, u32>) {
+    let out_addr = 0x0000_0003_0000_0000u64;
+    let mut push = pack_bvh_push(out_addr, tsharp, ptr, ray, wide, a16);
+    push.resize(19, 0);
+    push.push(telem_addr as u32);
+    push.push((telem_addr >> 32) as u32);
+    let mut env = Env::new(push, [0, 0, 0], mem.clone());
+    if telem_addr != 0 {
+        for i in 0..8u64 {
+            env.memory.entry(telem_addr + i * 4).or_insert(0);
+        }
+    }
+    run_spirv(words, &mut env);
+    let res: [u32; 4] = std::array::from_fn(|i| {
+        env.memory
+            .get(&(out_addr + 4 * i as u64))
+            .copied()
+            .expect("bvh store")
+    });
+    let counters: [u32; 8] = std::array::from_fn(|i| {
+        if telem_addr == 0 {
+            env.memory.get(&(i as u64 * 4)).copied().unwrap_or(0)
+        } else {
+            env.memory
+                .get(&(telem_addr + i as u64 * 4))
+                .copied()
+                .unwrap_or(0)
+        }
+    });
+    (res, counters, env.memory)
+}
+
+#[test]
+fn bvh_telemetry_off_is_byte_identical_and_rejects_invalid_config() {
+    let spec = BvhSpec::rdna2_public_spec();
+    assert_eq!(EmitOptions::default().bvh_telemetry(), BvhTelemetry::Off);
+
+    // 1. Byte-identical when BvhTelemetry::Off is passed explicitly.
+    let (root, bindings) = build_telemetry_root();
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let implicit =
+        emit_compute_root_with(&prog, &no_io(), &root, &bindings, [1, 1, 1], 0, software_options(spec))
+            .expect("implicit off");
+    let explicit_off = emit_compute_root_with(
+        &prog,
+        &no_io(),
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+        software_options(spec).with_bvh_telemetry(BvhTelemetry::Off),
+    )
+    .expect("explicit off");
+    assert_eq!(implicit.words, explicit_off.words);
+    assert!(!spirv_has_opcode(&implicit.words, OP_ATOMIC_I_ADD));
+
+    // 2. Non-BVH shader remains byte-identical even with CountersAt set.
+    let plain = build(&[
+        0x7E00_0281, // v_mov_b32 v0, 1
+        0xBF81_0000, // s_endpgm
+    ]);
+    let plain_default =
+        emit_compute_with_options(&plain, &no_io(), 0, [1, 1, 1], 0, EmitOptions::default())
+            .expect("plain default");
+    let plain_telem = emit_compute_with_options(
+        &plain,
+        &no_io(),
+        0,
+        [1, 1, 1],
+        0,
+        EmitOptions::default()
+            .with_bvh_mode(BvhMode::Software(spec))
+            .with_bvh_telemetry(BvhTelemetry::CountersAt {
+                field: 99,
+                lo_dword: 0,
+            }),
+    )
+    .expect("plain with bvh telemetry");
+    assert_eq!(plain_default.words, plain_telem.words);
+
+    // 3. StubMiss remains byte-identical with CountersAt set.
+    let stub_prog = build(&BVH_STUB_WORDS);
+    let stub_base = emit_compute_with_options(
+        &stub_prog,
+        &tid_io(&stub_prog),
+        8,
+        [64, 1, 1],
+        0,
+        stub_options(),
+    )
+    .expect("stub default");
+    let stub_telem = emit_compute_with_options(
+        &stub_prog,
+        &tid_io(&stub_prog),
+        8,
+        [64, 1, 1],
+        0,
+        stub_options().with_bvh_telemetry(BvhTelemetry::CountersAt {
+            field: 1,
+            lo_dword: 0,
+        }),
+    )
+    .expect("stub with bvh telemetry");
+    assert_eq!(stub_base.words, stub_telem.words);
+
+    // 4. Invalid CountersAt configurations are rejected cleanly for Software BVH.
+    let err_legacy = emit_compute_with_options(
+        &prog,
+        &no_io(),
+        19,
+        [1, 1, 1],
+        0,
+        software_options(spec).with_bvh_telemetry(BvhTelemetry::CountersAt {
+            field: 0,
+            lo_dword: 0,
+        }),
+    )
+    .expect_err("legacy mode must reject bvh telemetry");
+    assert!(matches!(err_legacy, ShaderError::Unsupported { what: "bvh telemetry", .. }));
+
+    let err_oob_field = emit_compute_root_with(
+        &prog,
+        &no_io(),
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+        software_options(spec).with_bvh_telemetry(BvhTelemetry::CountersAt {
+            field: 2,
+            lo_dword: 0,
+        }),
+    )
+    .expect_err("oob field");
+    assert!(matches!(err_oob_field, ShaderError::Unsupported { what: "bvh telemetry", .. }));
+
+    let err_oob_dword = emit_compute_root_with(
+        &prog,
+        &no_io(),
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+        software_options(spec).with_bvh_telemetry(BvhTelemetry::CountersAt {
+            field: 1,
+            lo_dword: 1,
+        }),
+    )
+    .expect_err("lo_dword + 2 > count");
+    assert!(matches!(err_oob_dword, ShaderError::Unsupported { what: "bvh telemetry", .. }));
+
+    let bad_root = RootBlock::layout(&[RootShape::Constants(19), RootShape::Descriptor], false)
+        .expect("bad root");
+    let err_non_const = emit_compute_root_with(
+        &prog,
+        &no_io(),
+        &bad_root,
+        &bindings,
+        [1, 1, 1],
+        0,
+        software_options(spec).with_bvh_telemetry(BvhTelemetry::CountersAt {
+            field: 1,
+            lo_dword: 0,
+        }),
+    )
+    .expect_err("non-constants field");
+    assert!(matches!(err_non_const, ShaderError::Unsupported { what: "bvh telemetry", .. }));
+}
+
+#[test]
+fn bvh_telemetry_exact_counts_zero_bda_invalid_tags_and_exec_mask() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let (root, bindings) = build_telemetry_root();
+    let opts = software_options(spec).with_bvh_telemetry(BvhTelemetry::CountersAt {
+        field: 1,
+        lo_dword: 0,
+    });
+
+    // Wave32 & Wave64 + GuestVaHook must all pass spirv-val --target-env vulkan1.3.
+    let prog_w32 = build_single_bvh_shader(false, false, false, false);
+    let mod_w32 = emit_compute_root_with(&prog_w32, &no_io(), &root, &bindings, [32, 1, 1], 0, opts.clone())
+        .expect("emit w32 telemetry");
+    validate_vulkan_spirv("bvh_telemetry_w32", &mod_w32.words);
+    assert!(spirv_has_opcode(&mod_w32.words, OP_ATOMIC_I_ADD));
+
+    let prog_w64 = build_single_bvh_shader(false, false, false, true);
+    let mod_w64 = emit_compute_root_with(&prog_w64, &no_io(), &root, &bindings, [64, 1, 1], 0, opts.clone())
+        .expect("emit w64 telemetry");
+    validate_vulkan_spirv("bvh_telemetry_w64", &mod_w64.words);
+
+    let mod_hook = emit_compute_root_with(
+        &prog_w32,
+        &no_io(),
+        &root,
+        &bindings,
+        [32, 1, 1],
+        0,
+        opts.clone().with_bvh_address_mode(BvhAddressMode::GuestVaHook),
+    )
+    .expect("emit hook telemetry");
+    validate_vulkan_spirv("bvh_telemetry_va_hook", &mod_hook.words);
+
+    // Build synthetic BVH in memory at bvh_base.
+    let bvh_base = 0x0000_0001_0000_0000u64;
+    let telem_addr = 0x0000_0004_0000_0000u64;
+    let mut mem = BTreeMap::new();
+    // Granule 0 (box16): 2 empty children (u32::MAX) + 2 non-empty (slot 0 hits, slot 2 misses).
+    let b16_ptr = write_box16(
+        &mut mem,
+        bvh_base,
+        0,
+        [0x105, u32::MAX, 0x205, u32::MAX],
+        [
+            f16_aabb([0.0, 0.0, 1.0], [1.0, 1.0, 2.0]),
+            f16_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            f16_aabb([5.0, 5.0, 1.0], [6.0, 6.0, 2.0]),
+            f16_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ],
+    );
+    // Granule 2 (box32): 1 empty child + 3 non-empty (slots 0 and 2 hit, slot 3 misses).
+    let b32_ptr = write_box32(
+        &mut mem,
+        bvh_base,
+        2,
+        [0x100, u32::MAX, 0x200, 0x300],
+        [
+            f32_aabb([-1.0, -1.0, 1.0], [2.0, 2.0, 5.0]),
+            f32_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            f32_aabb([0.0, 0.0, 2.0], [1.0, 1.0, 4.0]),
+            f32_aabb([9.0, 9.0, 1.0], [10.0, 10.0, 2.0]),
+        ],
+    );
+    // Granule 4 (tri): simple triangle at z = 2.
+    let tri_ptrs = write_tri_node(
+        &mut mem,
+        bvh_base,
+        4,
+        [
+            [0.0, 0.0, 2.0],
+            [2.0, 0.0, 2.0],
+            [0.0, 2.0, 2.0],
+            [2.0, 2.0, 2.0],
+            [0.0, 0.0, 0.0],
+        ],
+        0x42,
+    );
+    let tsharp_ok = make_bvh_tsharp(bvh_base, 15, 0, true, 8);
+    let tsharp_bad_type = make_bvh_tsharp(bvh_base, 15, 0, true, 4);
+    let ray_hit = TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+    let ray_miss = TestRay::from_f32(10.0, [10.0, 10.0, 0.0], [0.0, 0.0, 1.0]);
+    let ray_nan = TestRay::from_f32(f32::NAN, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+
+    // [box16_tests, box32_tests, tri_tests, tri_hits, box_hits, invalid_nodes, r0, r1]
+    let (_, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, b16_ptr, ray_hit, tsharp_ok, false, false);
+    assert_eq!(c, [2, 0, 0, 0, 1, 0, 0, 0], "box16 2 non-empty, 1 hit");
+
+    let (_, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, b32_ptr, ray_hit, tsharp_ok, false, false);
+    assert_eq!(c, [0, 3, 0, 0, 2, 0, 0, 0], "box32 3 non-empty, 2 hits");
+
+    let (res_hit, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, tri_ptrs[0], ray_hit, tsharp_ok, false, false);
+    assert_eq!(res_hit[3], 1);
+    assert_eq!(c, [0, 0, 1, 1, 0, 0, 0, 0], "tri hit");
+
+    let (res_miss, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, tri_ptrs[0], ray_miss, tsharp_ok, false, false);
+    assert_eq!(res_miss[3], 0);
+    assert_eq!(c, [0, 0, 1, 0, 0, 0, 0, 0], "tri miss");
+
+    let (res_nan, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, tri_ptrs[0], ray_nan, tsharp_ok, false, false);
+    assert_eq!(res_nan, [0, 0, 0, 0]);
+    assert_eq!(c, [0, 0, 1, 0, 0, 0, 0, 0], "tri T1 NaN still counts test, 0 hit");
+
+    // Invalid tags 6 & 7, OOB pointer, and wrong T# type.
+    for (label, ptr, ts) in [
+        ("tag6", 6u64, tsharp_ok),
+        ("tag7", 7u64, tsharp_ok),
+        ("oob", (20u64 << 3) | 5, tsharp_ok),
+        ("bad_tsharp", tri_ptrs[0], tsharp_bad_type),
+    ] {
+        let (res, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, ptr, ray_hit, ts, false, false);
+        assert_eq!(res, [u32::MAX; 4], "{label} returns invalid");
+        assert_eq!(c, [0, 0, 0, 0, 0, 1, 0, 0], "{label} invalid_nodes=1");
+    }
+
+    // GuestVaHook returning 0 counts invalid_nodes=1 (bvh_base is outside the mapped window).
+    let zero_hook = rewrite_va_hook_rebase(&mod_hook.words, bvh_base + 0x0010_0000, 64, bvh_base);
+    let (res_zh, c_zh, _) = eval_telemetry_case(&zero_hook, &mem, telem_addr, tri_ptrs[0], ray_hit, tsharp_ok, false, false);
+    assert_eq!(res_zh, [u32::MAX; 4]);
+    assert_eq!(c_zh, [0, 0, 0, 0, 0, 1, 0, 0], "GuestVaHook returning 0 increments invalid_nodes");
+
+    // Zero-BDA is a strict no-op (no writes at address 0..32).
+    let (res_z, c_z, mem_z) = eval_telemetry_case(&mod_w32.words, &mem, 0, b32_ptr, ray_hit, tsharp_ok, false, false);
+    assert_eq!(res_z[0], 0x100);
+    assert_eq!(c_z, [0; 8], "zero BDA leaves counters untouched");
+    for off in 0..8u64 {
+        assert!(!mem_z.contains_key(&(off * 4)), "zero BDA must not write addr {}", off * 4);
+    }
+
+    // Masked-off EXEC lane MUST NOT increment invalid_nodes (or any counter).
+    let mut masked_words = Vec::new();
+    // s[0..19] = out_ptr (0..1), tsharp (4..7), addr (8..18)
+    for i in 0..11u32 {
+        masked_words.push(0x7E00_0200 | ((1 + i) << 17) | (8 + i));
+    }
+    // Save exec, mask off lane 0 (v0 == 0, v_cmpx_ne_u32 0, v0).
+    masked_words.extend([
+        0xBE94_037E, // s_mov_b32 s20, exec_lo
+        0x7DAA_0080, // v_cmpx_ne_u32 0, v0 (lane 0 masked off!)
+    ]);
+    masked_words.extend(mimg_bvh(BVH_OP, 16, 1, 4, false));
+    masked_words.extend([
+        0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        0xBF81_0000, // s_endpgm
+    ]);
+    let masked_prog = build(&masked_words);
+    let tid = masked_prog
+        .inputs
+        .iter()
+        .find(|(reg, _)| *reg == Reg::V(0))
+        .map(|(_, val)| *val)
+        .expect("v0 input");
+    let masked_io = Io {
+        inputs: vec![(tid, Input::ThreadIdInGroup(0))],
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let masked_mod = emit_compute_root_with(&masked_prog, &masked_io, &root, &bindings, [32, 1, 1], 0, opts)
+        .expect("emit masked telemetry");
+    validate_vulkan_spirv("bvh_telemetry_masked_exec", &masked_mod.words);
+    let mut push = pack_bvh_push(0x3_0000_0000, tsharp_ok, tri_ptrs[0], ray_hit, false, false);
+    push.resize(19, 0);
+    push.push(telem_addr as u32);
+    push.push((telem_addr >> 32) as u32);
+    let mut env = Env::new(push, [0, 0, 0], mem.clone());
+    for i in 0..8u64 {
+        env.memory.insert(telem_addr + i * 4, 0);
+    }
+    run_spirv(&masked_mod.words, &mut env);
+    let masked_counters: [u32; 8] = std::array::from_fn(|i| env.memory[&(telem_addr + i as u64 * 4)]);
+    assert_eq!(masked_counters, [0; 8], "masked-off EXEC lane must not increment any counter");
 }

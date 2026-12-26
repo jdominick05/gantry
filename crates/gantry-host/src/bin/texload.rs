@@ -21,9 +21,10 @@
 //! (`texload/bvh_stub.rs`).
 //! `--bvh` runs RFC 0017 BV2–BV4 software `box16`/`box32`/triangle BVH
 //! lowering and the 2-level stack-walk proof (`texload/bvh.rs`), with optional
-//! `--bvh-float-mode <checked|native>` and `--bvh-bench` GPU timestamp timing.
+//! `--bvh-float-mode <checked|native>`, `--bvh-bench` GPU timestamp timing, and
+//! `--bvh-telemetry` counter readback verification (`texload/bvh_telemetry.rs`).
 //!
-//! `cargo run --release --bin texload -- [--waterfall | --bvh-stub | --bvh [--bvh-float-mode checked|native] [--bvh-bench]] [--device N] [--validation]`
+//! `cargo run --release --bin texload -- [--waterfall | --bvh-stub | --bvh [--bvh-float-mode checked|native] [--bvh-bench] [--bvh-telemetry]] [--device N] [--validation]`
 
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
@@ -182,7 +183,15 @@ fn main() -> Result<()> {
             i += 1;
         }
         let bench = args.iter().any(|arg| arg == "--bvh-bench");
-        return bvh::run(context, bvh::BvhCli { float_mode, bench });
+        let telemetry = args.iter().any(|arg| arg == "--bvh-telemetry");
+        return bvh::run(
+            context,
+            bvh::BvhCli {
+                float_mode,
+                bench,
+                telemetry,
+            },
+        );
     }
     run(&context)?;
     context.finish()?;

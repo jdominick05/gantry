@@ -7,6 +7,7 @@ pub(super) struct PreparedStage {
     pub(super) bvh_address_mode: BvhAddressMode,
     pub(super) bvh_float_mode: BvhFloatMode,
     pub(super) bvh_spec: Option<bvh::ResolvedBvhSpec>,
+    pub(super) bvh_telemetry_members: Option<(usize, usize)>,
     pub(super) helper_lane_policy: HelperLanePolicy,
     pub(super) stage: Stage,
     pub(super) uses_lds: bool,
@@ -588,8 +589,17 @@ pub(super) fn prepare_stage(
     // for a root signature without a static-sampler binding.
     let mut static_sampler_groups: BTreeMap<u8, (usize, u32)> = BTreeMap::new();
     let mut static_sampler_sites: BTreeMap<(usize, usize), (usize, u32)> = BTreeMap::new();
+    let mut bvh_telemetry_members: Option<(usize, usize)> = None;
     let push_members: Vec<(u32, RootMember)> = match root_mode {
         RootMode::Legacy(push_dwords) => {
+            if bvh_spec.is_some()
+                && matches!(options.bvh_telemetry(), BvhTelemetry::CountersAt { .. })
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "bvh telemetry",
+                });
+            }
             if !options.static_sampler_sites().is_empty() {
                 return Err(ShaderError::Unsupported {
                     offset: 0,
@@ -637,6 +647,17 @@ pub(super) fn prepare_stage(
             bindings,
         }) => {
             let resolved = root.resolve_bindings(bindings)?;
+            if bvh_spec.is_some()
+                && let BvhTelemetry::CountersAt { field, lo_dword } = options.bvh_telemetry()
+            {
+                let Some(pair) = root.constant_member_pair(field, lo_dword) else {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "bvh telemetry",
+                    });
+                };
+                bvh_telemetry_members = Some(pair);
+            }
             for &res in options.readonly_resources() {
                 let valid = match res {
                     ReadOnlyResource::RootDescriptor { field } => {
@@ -894,6 +915,10 @@ pub(super) fn prepare_stage(
     }
     if uses_phys_cas {
         u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_RELAXED]);
+    }
+    if bvh_telemetry_members.is_some() {
+        u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_RELAXED, 1]);
+        u64_bits.extend([0, 4, 8, 12, 16, 20]);
     }
     if uses_subword_helper_consts {
         u32_bits.extend([0, 1, 3, 8, 16, 24, 0xFF, 0xFFFF, 0x00FF_FFFF, 0xFFFF_FF00]);
@@ -1437,6 +1462,7 @@ pub(super) fn prepare_stage(
         bvh_address_mode: options.bvh_address_mode(),
         bvh_float_mode: options.bvh_float_mode(),
         bvh_spec,
+        bvh_telemetry_members,
         helper_lane_policy: options.helper_lane_policy(),
         stage,
         uses_lds,
