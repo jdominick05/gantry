@@ -336,8 +336,13 @@ pub(super) fn emit_stage_with_emit_options(
     let mut phi_uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
     for (bi, block) in program.blocks.iter().enumerate() {
         for inst in &block.insts {
+            let may_read_masked_old = matches!(parse_mimg(inst.name()), Some(MimgOp::Atomic(_)))
+                || inst.name().starts_with("global_atomic_")
+                || inst.name().starts_with("buffer_atomic_")
+                || inst.name().starts_with("flat_atomic_");
             let elide_old = !setup.keeps_old
                 || (!setup.efem_entry_exec
+                    && !may_read_masked_old
                     && dpp_of(inst).is_none()
                     && exec_is_all_active(
                         program,

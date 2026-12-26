@@ -426,3 +426,43 @@ fn ladder_prunes_dead_overwritten_swapped_and_dedups_acc_phis() {
         }
     }
 }
+
+#[test]
+fn ladder_keeps_old_dst_carry_for_returning_atomic_with_copied_exec() {
+    // Regression test (gantry#227): `finish_vector_masked` still reads
+    // `slot(old)` whenever `side_effect_guard` yields a non-`true_id` guard
+    // (such as `s_mov_b32 exec_lo, exec_lo`). `read_blocks` must NOT elide the
+    // implicit old-dst read on returning atomics, otherwise
+    // `step_defined_live_after` drops the ladder carry for `v1` and emits a
+    // non-dominating SSA id in `OpSelect`.
+    let global_atomic_add_glc = |vdst: u32, vaddr: u32, vdata: u32, saddr: u32| -> [u32; 2] {
+        [
+            0xDC00_0000 | (0x032 << 18) | (1 << 16) | (2 << 14),
+            (vdst << 24) | (saddr << 16) | (vdata << 8) | vaddr,
+        ]
+    };
+    let mut words = vec![
+        sopc(0x00, 0, 0x80),  // 0: b0: s_cmp_eq_u32 s0, 0
+        s_cbranch_scc0(4),    // 1: -> 6 (b2)
+        vop1(0x01, 1, 0x8A),  // 2: b1: v1 = 10 (must stay carried into b3!)
+        vop1(0x01, 2, 0x81),  // 3: b1: v2 = 1
+        sopc(0x00, 1, 0x80),  // 4: b1: s_cmp_eq_u32 s1, 0
+        s_cbranch_scc1(3),    // 5: -> 9 (b3)
+        vop1(0x01, 2, 0x82),  // 6: b2: v2 = 2
+        sopc(0x00, 2, 0x80),  // 7: b2: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(3),    // 8: -> 12 (b4)
+        sop1(0x03, 126, 126), // 9: b3: s_mov_b32 exec_lo, exec_lo
+    ];
+    words.extend(global_atomic_add_glc(1, 0, 2, 0)); // 10..=11: b3: global_atomic_add v1, v0, v2, s[0:1] glc
+    words.extend(global_store(0, 1, 0)); // b4: store v1
+    words.push(S_ENDPGM);
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("cfg plan");
+    assert!(
+        !plan.ladders.is_empty(),
+        "expected ladder CFG for 2-entry shared block b3"
+    );
+    let module = emit_compute(&program, &no_io(), 4, [64, 1, 1]).expect("emit ladder atomic");
+    validate_vulkan_spirv("ssa_opt_ladder_atomic_copied_exec", &module.words);
+}
