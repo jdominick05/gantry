@@ -302,24 +302,48 @@ pub enum BvhTelemetry {
     /// Do not emit BVH telemetry counters (default).
     #[default]
     Off,
-    /// Atomically increment a fixed `u32[8]` counter block located at the
-    /// 64-bit buffer device address stored in `RootField::Constants` field
-    /// `field` at dwords `[lo_dword, lo_dword + 1]`.
+    /// Atomically increment a fixed `u32[16]` (`64`-byte) counter block located
+    /// at the 64-bit buffer device address stored in `RootField::Constants`
+    /// field `field` at dwords `[lo_dword, lo_dword + 1]`.
     ///
     /// Counter layout (each `u32`, incremented via Device-scope relaxed
     /// `OpAtomicIAdd` when `bda != 0` and the lane is EXEC-active):
-    /// - `[0]`: `box16_tests` (non-empty `box16` child slab tests)
-    /// - `[1]`: `box32_tests` (non-empty `box32` child slab tests)
-    /// - `[2]`: `tri_tests` (triangle node tests entered)
-    /// - `[3]`: `tri_hits` (triangle node tests where `hit` is true)
-    /// - `[4]`: `box_hits` (non-empty box child slab tests that hit)
-    /// - `[5]`: `invalid_nodes` (active lanes reaching `invalid_blk` or
-    ///   `GuestVaHook` returning `0`)
-    /// - `[6]`: `tri_bad_or_degenerate` (active lanes in `tri_tests` where
-    ///   T1/T2 input guards failed or `t_denom == 0.0`)
-    /// - `[7]`: `translate_invalid_nodes` (active lanes where
+    /// - `[0]` (off `0`): `box16_tests` (non-empty `box16` child slab tests)
+    /// - `[1]` (off `4`): `box32_tests` (non-empty `box32` child slab tests)
+    /// - `[2]` (off `8`): `tri_tests` (triangle node tests entered)
+    /// - `[3]` (off `12`): `tri_hits` (triangle node tests where `hit` is true)
+    /// - `[4]` (off `16`): `box_hits` (non-empty box child slab tests that hit)
+    /// - `[5]` (off `20`): `invalid_nodes` (active lanes reaching `invalid_blk`
+    ///   or `GuestVaHook` returning `0`)
+    /// - `[6]` (off `24`): `tri_bad_or_degenerate` (active lanes in `tri_tests`
+    ///   where T1/T2 input guards failed or `t_denom == 0.0`)
+    /// - `[7]` (off `28`): `translate_invalid_nodes` (active lanes where
     ///   [`BvhAddressMode::GuestVaHook`] returned `0`, a subset of
     ///   `invalid_nodes`)
+    /// - `[8]` (off `32`): `box_inverted_bounds_rejected` (non-empty box child
+    ///   tests with valid ray and non-NaN bounds where canonical `min > max` on
+    ///   at least one axis)
+    /// - `[9]` (off `36`): `box_hit_child_box` (`box_hits` whose child pointer
+    ///   tag matches `box16_node_type` or `box_node_type`)
+    /// - `[10]` (off `40`): `box_hit_child_tri` (`box_hits` whose child pointer
+    ///   tag lies in `tri_node_type..tri_node_type + 4`)
+    /// - `[11]` (off `44`): `box_hit_child_instance` (`box_hits` whose child
+    ///   pointer tag is `6`, extracted via `type_shift` and `type_mask`)
+    /// - `[12]` (off `48`): `box_hit_child_other` (`box_hits` with any other
+    ///   child pointer tag, e.g. tag `7`)
+    /// - `[13]` (off `52`): `box_nan_bounds_rejected` (non-empty box child
+    ///   tests with valid ray where at least one bound is NaN)
+    /// - `[14]` (off `56`): `box_ray_bad_rejected` (non-empty box child tests
+    ///   where the ray failed R1 input guards)
+    /// - `[15]` (off `60`): `box_miss_slab` (non-empty box child tests with
+    ///   valid ray and valid non-inverted bounds that missed the slab test)
+    ///
+    /// Exact partition invariants:
+    /// - `box_hits + box_miss_slab + box_inverted_bounds_rejected +
+    ///   box_nan_bounds_rejected + box_ray_bad_rejected == box16_tests +
+    ///   box32_tests`
+    /// - `box_hit_child_box + box_hit_child_tri + box_hit_child_instance +
+    ///   box_hit_child_other == box_hits`
     CountersAt { field: u32, lo_dword: u32 },
 }
 

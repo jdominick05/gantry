@@ -2399,7 +2399,9 @@ fn ref_box_intersect(
                 ref_f16_to_f32_bits((w2 >> 16) as u16),
             ]
         };
-        if ray_bad || bounds.iter().any(|&b| ref_is_nan(b)) {
+        let bounds_inverted = (0..3)
+            .any(|a| ref_key(ref_canon(bounds[a])) > ref_key(ref_canon(bounds[a + 3])));
+        if ray_bad || bounds.iter().any(|&b| ref_is_nan(b)) || bounds_inverted {
             continue;
         }
         let mut tnear = BVH_KEY_POS_ZERO;
@@ -2519,7 +2521,8 @@ fn naive_box_intersect(
         let bad = ref_is_nan(ray.extent)
             || ray.orig.iter().any(|&v| ref_is_nan(v) || ref_is_inf(v))
             || ray.inv.iter().any(|&v| ref_is_nan(v))
-            || bounds.iter().any(|&v| ref_is_nan(v));
+            || bounds.iter().any(|&v| ref_is_nan(v))
+            || (0..3).any(|a| ref_key(ref_canon(bounds[a])) > ref_key(ref_canon(bounds[a + 3])));
         if bad {
             entries.push((false, u32::MAX, c, u32::MAX));
             continue;
@@ -5272,7 +5275,9 @@ fn ref_box_intersect_native(
                 ref_f16_to_f32_bits((w2 >> 16) as u16),
             ]
         };
-        if ray_bad || bounds.iter().any(|&b| ref_is_nan(b)) {
+        let bounds_inverted = (0..3)
+            .any(|a| ref_key(ref_canon(bounds[a])) > ref_key(ref_canon(bounds[a + 3])));
+        if ray_bad || bounds.iter().any(|&b| ref_is_nan(b)) || bounds_inverted {
             continue;
         }
         let mut tnear = 0x8000_0000u32;
@@ -6129,7 +6134,7 @@ fn eval_telemetry_case(
     tsharp: [u32; 4],
     wide: bool,
     a16: bool,
-) -> ([u32; 4], [u32; 8], BTreeMap<u64, u32>) {
+) -> ([u32; 4], [u32; 16], BTreeMap<u64, u32>) {
     let out_addr = 0x0000_0003_0000_0000u64;
     let mut push = pack_bvh_push(out_addr, tsharp, ptr, ray, wide, a16);
     push.resize(19, 0);
@@ -6137,7 +6142,7 @@ fn eval_telemetry_case(
     push.push((telem_addr >> 32) as u32);
     let mut env = Env::new(push, [0, 0, 0], mem.clone());
     if telem_addr != 0 {
-        for i in 0..8u64 {
+        for i in 0..16u64 {
             env.memory.entry(telem_addr + i * 4).or_insert(0);
         }
     }
@@ -6148,7 +6153,7 @@ fn eval_telemetry_case(
             .copied()
             .expect("bvh store")
     });
-    let counters: [u32; 8] = std::array::from_fn(|i| {
+    let counters: [u32; 16] = std::array::from_fn(|i| {
         if telem_addr == 0 {
             env.memory.get(&(i as u64 * 4)).copied().unwrap_or(0)
         } else {
@@ -6380,24 +6385,40 @@ fn bvh_telemetry_exact_counts_zero_bda_invalid_tags_and_exec_mask() {
     let ray_miss = TestRay::from_f32(10.0, [10.0, 10.0, 0.0], [0.0, 0.0, 1.0]);
     let ray_nan = TestRay::from_f32(f32::NAN, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
 
-    // [box16_tests, box32_tests, tri_tests, tri_hits, box_hits, invalid_nodes, r0, r1]
+    // [box16_tests, box32_tests, tri_tests, tri_hits, box_hits, invalid_nodes,
+    //  tri_bad_or_degenerate, translate_invalid_nodes, box_inverted_bounds_rejected,
+    //  box_hit_child_box, box_hit_child_tri, box_hit_child_instance,
+    //  box_hit_child_other, box_nan_bounds_rejected, box_ray_bad_rejected,
+    //  box_miss_slab]
     let (_, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, b16_ptr, ray_hit, tsharp_ok, false, false);
-    assert_eq!(c, [2, 0, 0, 0, 1, 0, 0, 0], "box16 2 non-empty, 1 hit");
+    assert_eq!(
+        c,
+        [2, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1],
+        "box16 2 non-empty, 1 hit (box child 0x105), 1 slab miss"
+    );
 
     let (_, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, b32_ptr, ray_hit, tsharp_ok, false, false);
-    assert_eq!(c, [0, 3, 0, 0, 2, 0, 0, 0], "box32 3 non-empty, 2 hits");
+    assert_eq!(
+        c,
+        [0, 3, 0, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1],
+        "box32 3 non-empty, 2 hits (tri children 0x100/0x200), 1 slab miss"
+    );
 
     let (res_hit, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, tri_ptrs[0], ray_hit, tsharp_ok, false, false);
     assert_eq!(res_hit[3], 1);
-    assert_eq!(c, [0, 0, 1, 1, 0, 0, 0, 0], "tri hit");
+    assert_eq!(c, [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "tri hit");
 
     let (res_miss, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, tri_ptrs[0], ray_miss, tsharp_ok, false, false);
     assert_eq!(res_miss[3], 0);
-    assert_eq!(c, [0, 0, 1, 0, 0, 0, 0, 0], "tri miss");
+    assert_eq!(c, [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "tri miss");
 
     let (res_nan, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, tri_ptrs[0], ray_nan, tsharp_ok, false, false);
     assert_eq!(res_nan, [0, 0, 0, 0]);
-    assert_eq!(c, [0, 0, 1, 0, 0, 0, 1, 0], "tri T1 NaN counts test and tri_bad_or_degenerate");
+    assert_eq!(
+        c,
+        [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "tri T1 NaN counts test and tri_bad_or_degenerate"
+    );
 
     // Invalid tags 6 & 7, OOB pointer, and wrong T# type.
     for (label, ptr, ts) in [
@@ -6408,7 +6429,11 @@ fn bvh_telemetry_exact_counts_zero_bda_invalid_tags_and_exec_mask() {
     ] {
         let (res, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, ptr, ray_hit, ts, false, false);
         assert_eq!(res, [u32::MAX; 4], "{label} returns invalid");
-        assert_eq!(c, [0, 0, 0, 0, 0, 1, 0, 0], "{label} invalid_nodes=1, translate_invalid=0");
+        assert_eq!(
+            c,
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "{label} invalid_nodes=1, translate_invalid=0"
+        );
     }
 
     // GuestVaHook returning 0 counts both invalid_nodes=1 and translate_invalid_nodes=1.
@@ -6417,15 +6442,15 @@ fn bvh_telemetry_exact_counts_zero_bda_invalid_tags_and_exec_mask() {
     assert_eq!(res_zh, [u32::MAX; 4]);
     assert_eq!(
         c_zh,
-        [0, 0, 0, 0, 0, 1, 0, 1],
+        [0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
         "GuestVaHook returning 0 increments invalid_nodes and translate_invalid_nodes"
     );
 
-    // Zero-BDA is a strict no-op (no writes at address 0..32).
+    // Zero-BDA is a strict no-op (no writes at address 0..64).
     let (res_z, c_z, mem_z) = eval_telemetry_case(&mod_w32.words, &mem, 0, b32_ptr, ray_hit, tsharp_ok, false, false);
     assert_eq!(res_z[0], 0x100);
-    assert_eq!(c_z, [0; 8], "zero BDA leaves counters untouched");
-    for off in 0..8u64 {
+    assert_eq!(c_z, [0; 16], "zero BDA leaves counters untouched");
+    for off in 0..16u64 {
         assert!(!mem_z.contains_key(&(off * 4)), "zero BDA must not write addr {}", off * 4);
     }
 
@@ -6466,12 +6491,12 @@ fn bvh_telemetry_exact_counts_zero_bda_invalid_tags_and_exec_mask() {
     push.push(telem_addr as u32);
     push.push((telem_addr >> 32) as u32);
     let mut env = Env::new(push, [0, 0, 0], mem.clone());
-    for i in 0..8u64 {
+    for i in 0..16u64 {
         env.memory.insert(telem_addr + i * 4, 0);
     }
     run_spirv(&masked_mod.words, &mut env);
-    let masked_counters: [u32; 8] = std::array::from_fn(|i| env.memory[&(telem_addr + i as u64 * 4)]);
-    assert_eq!(masked_counters, [0; 8], "masked-off EXEC lane must not increment any counter");
+    let masked_counters: [u32; 16] = std::array::from_fn(|i| env.memory[&(telem_addr + i as u64 * 4)]);
+    assert_eq!(masked_counters, [0; 16], "masked-off EXEC lane must not increment any counter");
 }
 
 #[test]
@@ -6623,7 +6648,7 @@ fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
         assert_eq!(f32::from_bits(hit_m1[0]) / f32::from_bits(hit_m1[1]), 1.0, "{label} m1 hit t");
         assert_eq!(f32::from_bits(hit_m1[2]) / f32::from_bits(hit_m1[1]), 0.25, "{label} m1 hit u");
         assert_eq!(f32::from_bits(hit_m1[3]) / f32::from_bits(hit_m1[1]), 0.25, "{label} m1 hit v");
-        assert_eq!(c_hit, [0, 0, 1, 1, 0, 0, 0, 0], "{label} o1 hit counters");
+        assert_eq!(c_hit, [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "{label} o1 hit counters");
 
         // Geometric / behind / extent misses: mode 1 returns [+Inf, 1.0, 0, 0], slot [6] stays 0.
         for (miss_name, ray) in [
@@ -6634,7 +6659,7 @@ fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
             let (res_m1, c_m1, _) =
                 eval_telemetry_case(words, &mem, telem_addr, tri_o1[0], ray, t_m1, false, false);
             assert_eq!(res_m1, mode1_miss_sentinel, "{label} {miss_name} mode1 sentinel");
-            assert_eq!(c_m1, [0, 0, 1, 0, 0, 0, 0, 0], "{label} {miss_name} slot[6]=0");
+            assert_eq!(c_m1, [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "{label} {miss_name} slot[6]=0");
         }
 
         // Degenerate / parallel / T1 / T2 misses: mode 1 returns [+Inf, 1.0, 0, 0], slot [6] == 1!
@@ -6649,7 +6674,7 @@ fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
             assert_eq!(res_m1, mode1_miss_sentinel, "{label} {bad_name} mode1 sentinel");
             assert_eq!(
                 c_m1,
-                [0, 0, 1, 0, 0, 0, 1, 0],
+                [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 "{label} {bad_name} increments tri_bad_or_degenerate"
             );
             // Mode 0 preserves hit_status=0 and [0;4] on T1/T2.
@@ -6661,7 +6686,7 @@ fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
             }
             assert_eq!(
                 c_m0,
-                [0, 0, 1, 0, 0, 0, 1, 0],
+                [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 "{label} {bad_name} mode0 increments tri_bad_or_degenerate"
             );
         }
@@ -6713,10 +6738,10 @@ fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
             let (r_m0, c_m0, _) =
                 eval_telemetry_case(words, &mem, telem_addr, ptr, ray, t_m0, false, false);
             assert_eq!(r_m0[3], 1, "{label} {scale_name} mode0 must hit");
-            assert_eq!(c_m0, [0, 0, 1, 1, 0, 0, 0, 0], "{label} {scale_name} tri_hits=1");
+            assert_eq!(c_m0, [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "{label} {scale_name} tri_hits=1");
             let (r_m1, c_m1, _) =
                 eval_telemetry_case(words, &mem, telem_addr, ptr, ray, t_m1, false, false);
-            assert_eq!(c_m1, [0, 0, 1, 1, 0, 0, 0, 0], "{label} {scale_name} m1 tri_hits=1");
+            assert_eq!(c_m1, [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "{label} {scale_name} m1 tri_hits=1");
             let t = f32::from_bits(r_m1[0]) / f32::from_bits(r_m1[1]);
             let u = f32::from_bits(r_m1[2]) / f32::from_bits(r_m1[1]);
             let v = f32::from_bits(r_m1[3]) / f32::from_bits(r_m1[1]);
@@ -6739,7 +6764,7 @@ fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
             false,
         );
         assert_eq!(r_113_miss, mode1_miss_sentinel, "{label} 2^-113 miss sentinel");
-        assert_eq!(c_113_miss, [0, 0, 1, 0, 0, 0, 0, 0], "{label} 2^-113 miss counters");
+        assert_eq!(c_113_miss, [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "{label} 2^-113 miss counters");
 
         // Shared-edge watertightness at 2^-113 scale across tags 0 and 1 (different exp_m).
         for step in 1..16u32 {
@@ -6778,7 +6803,7 @@ fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
     assert_eq!(res_unmapped, [u32::MAX; 4]);
     assert_eq!(
         c_unmapped,
-        [0, 0, 0, 0, 0, 1, 0, 1],
+        [0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
         "unmapped VA via GuestVaHook==0 increments both invalid_nodes and translate_invalid_nodes"
     );
     let (res_tag6, c_tag6, _) =
@@ -6786,7 +6811,478 @@ fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
     assert_eq!(res_tag6, [u32::MAX; 4]);
     assert_eq!(
         c_tag6,
-        [0, 0, 0, 0, 0, 1, 0, 0],
+        [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "tag 6 hits invalid_blk only: invalid_nodes=1, translate_invalid_nodes=0"
     );
+}
+
+fn assert_bvh_telemetry_partitions(c: [u32; 16], label: &str) {
+    let box_total = c[0] + c[1];
+    let box_outcomes = c[4] + c[15] + c[8] + c[13] + c[14];
+    assert_eq!(
+        box_outcomes, box_total,
+        "{label}: box outcome partition mismatch: hits({}) + slab_miss({}) + inv({}) + nan({}) + ray_bad({}) != box16({}) + box32({})",
+        c[4], c[15], c[8], c[13], c[14], c[0], c[1]
+    );
+    let child_tags = c[9] + c[10] + c[11] + c[12];
+    assert_eq!(
+        child_tags, c[4],
+        "{label}: hit child tag partition mismatch: box({}) + tri({}) + inst({}) + other({}) != box_hits({})",
+        c[9], c[10], c[11], c[12], c[4]
+    );
+}
+
+#[test]
+fn software_bvh_inverted_aabb_slab_edges_and_telemetry_16_slots() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let (root, bindings) = build_telemetry_root();
+    let prog = build_single_bvh_shader(false, false, false, false);
+
+    let emit_pair = |float_mode: BvhFloatMode, name: &str| {
+        let base_opts = software_options(spec).with_bvh_float_mode(float_mode);
+        let mod_off = emit_compute_root_with(
+            &prog,
+            &no_io(),
+            &root,
+            &bindings,
+            [32, 1, 1],
+            0,
+            base_opts.clone(),
+        )
+        .expect("emit off");
+        let mod_explicit_off = emit_compute_root_with(
+            &prog,
+            &no_io(),
+            &root,
+            &bindings,
+            [32, 1, 1],
+            0,
+            base_opts.clone().with_bvh_telemetry(BvhTelemetry::Off),
+        )
+        .expect("emit explicit off");
+        assert_eq!(
+            mod_off.words, mod_explicit_off.words,
+            "{name}: BvhTelemetry::Off must stay byte-identical"
+        );
+        validate_vulkan_spirv(&format!("bvh_g235_{name}_off"), &mod_off.words);
+
+        let mod_on = emit_compute_root_with(
+            &prog,
+            &no_io(),
+            &root,
+            &bindings,
+            [32, 1, 1],
+            0,
+            base_opts.with_bvh_telemetry(BvhTelemetry::CountersAt {
+                field: 1,
+                lo_dword: 0,
+            }),
+        )
+        .expect("emit on");
+        validate_vulkan_spirv(&format!("bvh_g235_{name}_on"), &mod_on.words);
+        (mod_off.words, mod_on.words)
+    };
+
+    let (checked_off, checked_on) = emit_pair(BvhFloatMode::CheckedPortable, "checked");
+    let (native_off, native_on) = emit_pair(BvhFloatMode::NativeFloatPreserve, "native");
+
+    let bvh_base = 0x0000_0001_0000_0000u64;
+    let telem_addr = 0x0000_0004_0000_0000u64;
+    let mut mem = BTreeMap::new();
+
+    // Granule 0..1 (box32): all-axis inverted [+FLT_MAX, -FLT_MAX], single-axis X, Y, Z inverted.
+    let b32_inv = write_box32(
+        &mut mem,
+        bvh_base,
+        0,
+        [0x105, 0x204, 0x300, 0x406],
+        [
+            f32_aabb([f32::MAX, f32::MAX, f32::MAX], [-f32::MAX, -f32::MAX, -f32::MAX]),
+            f32_aabb([2.0, -1.0, 1.0], [-2.0, 1.0, 3.0]),
+            f32_aabb([-1.0, 2.0, 1.0], [1.0, -2.0, 3.0]),
+            f32_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 1.0]),
+        ],
+    );
+
+    // Granule 2 (box16): all-axis inverted [+65504, -65504], single-axis X, Y, Z inverted.
+    let b16_inv = write_box16(
+        &mut mem,
+        bvh_base,
+        2,
+        [0x115, 0x214, 0x310, 0x416],
+        [
+            f16_aabb([65504.0, 65504.0, 65504.0], [-65504.0, -65504.0, -65504.0]),
+            f16_aabb([2.0, -1.0, 1.0], [-2.0, 1.0, 3.0]),
+            f16_aabb([-1.0, 2.0, 1.0], [1.0, -2.0, 3.0]),
+            f16_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 1.0]),
+        ],
+    );
+
+    // Granule 4..5 (box32): degenerate zero-thickness & point boxes including [+0.0, -0.0] and [-0.0, +0.0].
+    let b32_degen = write_box32(
+        &mut mem,
+        bvh_base,
+        4,
+        [0x504, 0x501, 0x506, 0x507],
+        [
+            // Slot 0 (box16 tag 4): [+0.0, +0.0, 2.0] .. [-0.0, -0.0, 2.0] (degenerate point, NOT inverted!)
+            (
+                [0x0000_0000, 0x0000_0000, 2.0f32.to_bits()],
+                [0x8000_0000, 0x8000_0000, 2.0f32.to_bits()],
+            ),
+            // Slot 1 (tri1 tag 1): [-0.0, -1.0, 1.0] .. [+0.0, 1.0, 3.0] (zero-thickness X plane at 0)
+            (
+                [0x8000_0000, (-1.0f32).to_bits(), 1.0f32.to_bits()],
+                [0x0000_0000, 1.0f32.to_bits(), 3.0f32.to_bits()],
+            ),
+            // Slot 2 (instance tag 6): [1.0, 1.0, 2.0] .. [1.0, 1.0, 2.0] (point at (1,1,2))
+            f32_aabb([1.0, 1.0, 2.0], [1.0, 1.0, 2.0]),
+            // Slot 3 (other tag 7): [-1.0, -1.0, 3.0] .. [1.0, 1.0, 3.0] (Z plane at z=3)
+            f32_aabb([-1.0, -1.0, 3.0], [1.0, 1.0, 3.0]),
+        ],
+    );
+
+    // Granule 6 (box16): degenerate [+0.0, -0.0] & point boxes across all 4 child-tag classes.
+    let b16_degen = write_box16(
+        &mut mem,
+        bvh_base,
+        6,
+        [0x605, 0x602, 0x606, 0x607],
+        [
+            // Slot 0 (box32 tag 5): [+0.0, +0.0, 2.0] .. [-0.0, -0.0, 2.0]
+            ([0x0000, 0x0000, f32_to_f16(2.0)], [0x8000, 0x8000, f32_to_f16(2.0)]),
+            // Slot 1 (tri2 tag 2): [-0.0, -1.0, 1.0] .. [+0.0, 1.0, 3.0]
+            (
+                [0x8000, f32_to_f16(-1.0), f32_to_f16(1.0)],
+                [0x0000, f32_to_f16(1.0), f32_to_f16(3.0)],
+            ),
+            // Slot 2 (instance tag 6): [1.0, 1.0, 2.0] .. [1.0, 1.0, 2.0]
+            f16_aabb([1.0, 1.0, 2.0], [1.0, 1.0, 2.0]),
+            // Slot 3 (other tag 7): [-1.0, -1.0, 3.0] .. [1.0, 1.0, 3.0]
+            f16_aabb([-1.0, -1.0, 3.0], [1.0, 1.0, 3.0]),
+        ],
+    );
+
+    // Granule 8..9 (box32): mixed outcomes: valid hit, slab miss, inverted [+Inf, -Inf], NaN + inverted.
+    let b32_outcomes = write_box32(
+        &mut mem,
+        bvh_base,
+        8,
+        [0x705, 0x703, 0x706, 0x707],
+        [
+            // Slot 0 (box32): normal box [-1,-1,1]..[1,1,4]
+            f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 4.0]),
+            // Slot 1 (tri3): normal box [5,5,1]..[6,6,4]
+            f32_aabb([5.0, 5.0, 1.0], [6.0, 6.0, 4.0]),
+            // Slot 2 (instance): inverted [+Inf, -Inf] on X
+            f32_aabb([f32::INFINITY, -1.0, 1.0], [f32::NEG_INFINITY, 1.0, 4.0]),
+            // Slot 3 (other): NaN in min_x AND inverted in Y (2.0 > -2.0) -> MUST be nan_reject, NOT inverted_reject!
+            (
+                [0x7FC0_0001, 2.0f32.to_bits(), 1.0f32.to_bits()],
+                [1.0f32.to_bits(), (-2.0f32).to_bits(), 4.0f32.to_bits()],
+            ),
+        ],
+    );
+
+    // Granule 10 (box16): mixed outcomes: valid hit, slab miss, inverted, NaN + inverted.
+    let b16_outcomes = write_box16(
+        &mut mem,
+        bvh_base,
+        10,
+        [0x804, 0x800, 0x806, 0x807],
+        [
+            f16_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 4.0]),
+            f16_aabb([5.0, 5.0, 1.0], [6.0, 6.0, 4.0]),
+            f16_aabb([65504.0, -1.0, 1.0], [-65504.0, 1.0, 4.0]),
+            // NaN in min_x (0x7E01) AND inverted in Y (2.0 > -2.0) -> nan_reject, NOT inverted_reject!
+            (
+                [0x7E01, f32_to_f16(2.0), f32_to_f16(1.0)],
+                [f32_to_f16(1.0), f32_to_f16(-2.0), f32_to_f16(4.0)],
+            ),
+        ],
+    );
+
+    // Granule 12..13 (box32): all 4 child-tag classes hit simultaneously (box, tri, inst, other).
+    let b32_all_tags = write_box32(
+        &mut mem,
+        bvh_base,
+        12,
+        [0x904, 0x903, 0x906, 0x907],
+        [
+            f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 3.0]),
+            f32_aabb([-1.0, -1.0, 3.0], [1.0, 1.0, 4.0]),
+            f32_aabb([-1.0, -1.0, 4.0], [1.0, 1.0, 5.0]),
+        ],
+    );
+
+    let t_g0 = make_bvh_tsharp(bvh_base, 15, 0, true, 8);
+    let t_g255 = make_bvh_tsharp(bvh_base, 15, 255, true, 8);
+
+    // Ray suite covering positive, negative, parallel (+Inf / -Inf), on-plane, off-plane, and bad rays.
+    let ray_pos_z = TestRay::from_f32(10.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let ray_neg_z = TestRay::from_f32(10.0, [0.0, 0.0, 6.0], [0.0, 0.0, -1.0]);
+    let ray_neg_oblique = TestRay::from_f32(20.0, [2.0, 2.0, 6.0], [-0.5, -0.5, -1.0]);
+    let ray_par_neg_inf = TestRay::from_f32_with_inv(
+        10.0,
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [f32::NEG_INFINITY, f32::INFINITY, 1.0],
+    );
+    let ray_par_on_inv_bound = TestRay::from_f32_with_inv(
+        10.0,
+        [2.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [f32::INFINITY, f32::NEG_INFINITY, 1.0],
+    );
+    let ray_par_off_plane = TestRay::from_f32_with_inv(
+        10.0,
+        [0.5, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [f32::INFINITY, f32::INFINITY, 1.0],
+    );
+    let ray_par_off_plane_neg_inf = TestRay::from_f32_with_inv(
+        10.0,
+        [0.5, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [f32::NEG_INFINITY, f32::NEG_INFINITY, 1.0],
+    );
+    let ray_par_inside_boundary = TestRay::from_f32_with_inv(
+        10.0,
+        [-1.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [f32::INFINITY, f32::NEG_INFINITY, 1.0],
+    );
+    let ray_par_outside = TestRay::from_f32_with_inv(
+        10.0,
+        [-2.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [f32::INFINITY, f32::INFINITY, 1.0],
+    );
+    let ray_pos_miss_behind = TestRay::from_f32(10.0, [0.0, 0.0, 6.0], [0.0, 0.0, 1.0]);
+    let ray_bad_nan = TestRay::from_f32(f32::NAN, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let ray_bad_inf_orig = TestRay::from_f32(10.0, [f32::INFINITY, 0.0, 0.0], [0.0, 0.0, 1.0]);
+
+    for (mode_name, is_native, words_off, words_on) in [
+        ("checked", false, &checked_off, &checked_on),
+        ("native", true, &native_off, &native_on),
+    ] {
+        let check_case = |label: &str,
+                          ptr: u64,
+                          ray: TestRay,
+                          tsharp: [u32; 4],
+                          expected_res: [u32; 4],
+                          expected_cnt: [u32; 16]| {
+            let full_label = format!("{mode_name}/{label}");
+            let (res_on, cnt, _) =
+                eval_telemetry_case(words_on, &mem, telem_addr, ptr, ray, tsharp, false, false);
+            let (res_off, _, _) =
+                eval_telemetry_case(words_off, &mem, 0, ptr, ray, tsharp, false, false);
+            assert_eq!(res_on, res_off, "{full_label}: telemetry on/off output mismatch");
+            assert_eq!(res_on, expected_res, "{full_label}: unexpected intersection result");
+            assert_eq!(cnt, expected_cnt, "{full_label}: unexpected u32[16] counters");
+            assert_bvh_telemetry_partitions(cnt, &full_label);
+
+            let want_ref = if is_native {
+                ref_box_intersect_native(spec, &mem, ptr, ray, tsharp)
+            } else {
+                ref_box_intersect(spec, &mem, ptr, ray, tsharp)
+            };
+            assert_eq!(res_on, want_ref, "{full_label}: mismatch vs ref_box_intersect");
+            if !is_native {
+                let want_naive = naive_box_intersect(spec, &mem, ptr, ray, tsharp);
+                assert_eq!(res_on, want_naive, "{full_label}: mismatch vs naive_box_intersect");
+            }
+        };
+
+        // 1. Inverted box32 & box16 MUST reject all 4 children across positive, negative,
+        //    parallel (+Inf/-Inf, origin on bound), and max growth g=255.
+        for (ray_name, ray) in [
+            ("pos_z", ray_pos_z),
+            ("neg_z", ray_neg_z),
+            ("neg_oblique", ray_neg_oblique),
+            ("par_neg_inf", ray_par_neg_inf),
+            ("par_on_bound", ray_par_on_inv_bound),
+        ] {
+            for (g_name, ts) in [("g0", t_g0), ("g255", t_g255)] {
+                check_case(
+                    &format!("b32_inv_{ray_name}_{g_name}"),
+                    b32_inv,
+                    ray,
+                    ts,
+                    [u32::MAX; 4],
+                    [0, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0],
+                );
+                check_case(
+                    &format!("b16_inv_{ray_name}_{g_name}"),
+                    b16_inv,
+                    ray,
+                    ts,
+                    [u32::MAX; 4],
+                    [4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0],
+                );
+            }
+        }
+
+        // 2. Degenerate boxes (including [+0.0, -0.0]): on-plane parallel ray hits slots 0, 1, 3
+        //    (misses point at (1,1,2)); off-plane parallel ray (x=0.5) misses slots 0, 1, 2 and hits slot 3!
+        check_case(
+            "b32_degen_on_plane_pos",
+            b32_degen,
+            ray_pos_z,
+            t_g0,
+            [0x501, 0x504, 0x507, u32::MAX],
+            [0, 4, 0, 0, 3, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1],
+        );
+        check_case(
+            "b16_degen_on_plane_pos",
+            b16_degen,
+            ray_pos_z,
+            t_g0,
+            [0x602, 0x605, 0x607, u32::MAX],
+            [4, 0, 0, 0, 3, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1],
+        );
+        check_case(
+            "b32_degen_on_plane_neg_z",
+            b32_degen,
+            ray_neg_z,
+            t_g0,
+            [0x501, 0x507, 0x504, u32::MAX],
+            [0, 4, 0, 0, 3, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1],
+        );
+        check_case(
+            "b16_degen_on_plane_neg_z",
+            b16_degen,
+            ray_neg_z,
+            t_g0,
+            [0x602, 0x607, 0x605, u32::MAX],
+            [4, 0, 0, 0, 3, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1],
+        );
+        // Parallel ray at (0.5, 0.0): off-plane for X=0 boxes (slots 0, 1) and (1,1,2) (slot 2),
+        // inside [-1,1]x[-1,1] for slot 3 -> only slot 3 hits!
+        for (par_name, ray) in [
+            ("off_plane_pos_inf", ray_par_off_plane),
+            ("off_plane_neg_inf", ray_par_off_plane_neg_inf),
+        ] {
+            check_case(
+                &format!("b32_degen_{par_name}"),
+                b32_degen,
+                ray,
+                t_g0,
+                [0x507, u32::MAX, u32::MAX, u32::MAX],
+                [0, 4, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 3],
+            );
+            check_case(
+                &format!("b16_degen_{par_name}"),
+                b16_degen,
+                ray,
+                t_g0,
+                [0x607, u32::MAX, u32::MAX, u32::MAX],
+                [4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 3],
+            );
+        }
+        // Negative oblique ray from (2,2,6) dir (-0.5,-0.5,-1):
+        // At t=3: (0.5, 0.5, 3) -> hits slot 3 (z=3 plane); at t=4: (0,0,2) -> hits slot 0 & slot 1!
+        check_case(
+            "b32_degen_neg_oblique",
+            b32_degen,
+            ray_neg_oblique,
+            t_g0,
+            [0x507, 0x504, 0x501, u32::MAX],
+            [0, 4, 0, 0, 3, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1],
+        );
+
+        // 3. Mixed outcomes (1 hit + 1 slab miss + 1 inverted + 1 NaN-and-inverted):
+        //    verifies NaN increments slot [13], NOT slot [8]!
+        check_case(
+            "b32_outcomes_pos",
+            b32_outcomes,
+            ray_pos_z,
+            t_g0,
+            [0x705, u32::MAX, u32::MAX, u32::MAX],
+            [0, 4, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1],
+        );
+        check_case(
+            "b16_outcomes_pos",
+            b16_outcomes,
+            ray_pos_z,
+            t_g0,
+            [0x804, u32::MAX, u32::MAX, u32::MAX],
+            [4, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1],
+        );
+        // Parallel ray on slab boundary (-1, 1) hits slot 0; parallel ray outside (-2, 0) misses slot 0!
+        check_case(
+            "b32_outcomes_par_boundary",
+            b32_outcomes,
+            ray_par_inside_boundary,
+            t_g0,
+            [0x705, u32::MAX, u32::MAX, u32::MAX],
+            [0, 4, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1],
+        );
+        check_case(
+            "b32_outcomes_par_outside",
+            b32_outcomes,
+            ray_par_outside,
+            t_g0,
+            [u32::MAX; 4],
+            [0, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2],
+        );
+        // Positive ray starting behind box (z=6, dir=+z): slots 0 & 1 slab-miss, slot 2 inverted, slot 3 NaN.
+        check_case(
+            "b32_outcomes_behind",
+            b32_outcomes,
+            ray_pos_miss_behind,
+            t_g0,
+            [u32::MAX; 4],
+            [0, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2],
+        );
+        // Negative ray from z=6 looking back (-z): hits slot 0!
+        check_case(
+            "b32_outcomes_neg_z",
+            b32_outcomes,
+            ray_neg_z,
+            t_g0,
+            [0x705, u32::MAX, u32::MAX, u32::MAX],
+            [0, 4, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1],
+        );
+
+        // 4. ray_bad takes precedence over both bounds_nan and bounds_inverted!
+        for (bad_name, ray) in [("nan_ext", ray_bad_nan), ("inf_orig", ray_bad_inf_orig)] {
+            check_case(
+                &format!("b32_outcomes_ray_bad_{bad_name}"),
+                b32_outcomes,
+                ray,
+                t_g0,
+                [u32::MAX; 4],
+                [0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0],
+            );
+            check_case(
+                &format!("b16_outcomes_ray_bad_{bad_name}"),
+                b16_outcomes,
+                ray,
+                t_g0,
+                [u32::MAX; 4],
+                [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0],
+            );
+        }
+
+        // 5. All four hit child-tag classes (box, tri, instance, other) in one node.
+        check_case(
+            "b32_all_tags_pos",
+            b32_all_tags,
+            ray_pos_z,
+            t_g0,
+            [0x904, 0x903, 0x906, 0x907],
+            [0, 4, 0, 0, 4, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0],
+        );
+        // Reversed sort order for negative ray from z=6: nearest is slot 3 (z in [4,5]), farthest is slot 0!
+        check_case(
+            "b32_all_tags_neg",
+            b32_all_tags,
+            ray_neg_z,
+            t_g0,
+            [0x907, 0x906, 0x903, 0x904],
+            [0, 4, 0, 0, 4, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0],
+        );
+    }
 }

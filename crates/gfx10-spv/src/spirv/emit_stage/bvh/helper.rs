@@ -483,11 +483,29 @@ impl StageEmit<'_> {
                 &[u32_ty, bounds[k], b32[k], load_b32, b16[k], load_b16],
             );
         }
-        let mut child_bad = ray_bad;
-        for &b in &bounds {
+        let mut bounds_nan = self.bvh_is_nan(writer, bounds[0]);
+        for &b in &bounds[1..] {
             let nan = self.bvh_is_nan(writer, b);
-            child_bad = self.bvh_bool(writer, OP_LOGICAL_OR, child_bad, nan);
+            bounds_nan = self.bvh_bool(writer, OP_LOGICAL_OR, bounds_nan, nan);
         }
+        // Reject inverted AABBs (canonical min > canonical max on any axis).
+        // `bvh_canon` maps both `-0.0` and `+0.0` to `+0.0`, so zero-thickness
+        // boxes (including `[+0.0, -0.0]`) remain valid and are not inverted.
+        let mut bounds_inverted = 0u32;
+        for axis in 0..3 {
+            let bmin_c = self.bvh_canon(writer, bounds[axis]);
+            let bmin_k = self.bvh_key(writer, bmin_c);
+            let bmax_c = self.bvh_canon(writer, bounds[axis + 3]);
+            let bmax_k = self.bvh_key(writer, bmax_c);
+            let inv_axis = self.bvh_cmp(writer, OP_U_GREATER_THAN, bmin_k, bmax_k);
+            bounds_inverted = if axis == 0 {
+                inv_axis
+            } else {
+                self.bvh_bool(writer, OP_LOGICAL_OR, bounds_inverted, inv_axis)
+            };
+        }
+        let ray_or_nan = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, bounds_nan);
+        let child_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_or_nan, bounds_inverted);
 
         let (key_pos_zero, key_pos_inf) = (ku32(0x8000_0000), ku32(0xFF80_0000));
         let (mut tnear, mut tfar) = (key_pos_zero, key_pos_inf);
@@ -537,8 +555,58 @@ impl StageEmit<'_> {
         if let Some(((add_fn, bda), ok)) = telem_ctx {
             let box_off = self.bvh_sel(writer, u64_ty, is_box32, ku64(4), ku64(0));
             self.bvh_telem_inc(writer, add_fn, bda, box_off, ok);
+
+            // Mutually exclusive box-test outcomes partitioning `box16_tests + box32_tests`:
+            //   hit -> [4] (off 16), slab_miss -> [15] (off 60),
+            //   inverted_reject -> [8] (off 32), nan_reject -> [13] (off 52),
+            //   ray_bad -> [14] (off 56).
+            let not_ray_bad = self.bvh_not(writer, ray_bad);
+            let not_bounds_nan = self.bvh_not(writer, bounds_nan);
+            let nan_reject = self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_bad, bounds_nan);
+            let not_ray_or_nan = self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_bad, not_bounds_nan);
+            let inverted_reject =
+                self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_or_nan, bounds_inverted);
+            let not_slab_hit = self.bvh_not(writer, slab_hit);
+            let slab_miss = self.bvh_bool(writer, OP_LOGICAL_AND, not_bad, not_slab_hit);
+
+            let out_off0 = self.bvh_sel(writer, u64_ty, nan_reject, ku64(52), ku64(56));
+            let out_off1 = self.bvh_sel(writer, u64_ty, inverted_reject, ku64(32), out_off0);
+            let out_off2 = self.bvh_sel(writer, u64_ty, slab_miss, ku64(60), out_off1);
+            let out_off = self.bvh_sel(writer, u64_ty, hit, ku64(16), out_off2);
+            self.bvh_telem_inc(writer, add_fn, bda, out_off, ok);
+
+            // Mutually exclusive hit child-tag breakdown partitioning `box_hits`:
+            //   box -> [9] (off 36), tri -> [10] (off 40),
+            //   instance (tag 6) -> [11] (off 44), other -> [12] (off 48).
             let box_hit_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, hit);
-            self.bvh_telem_inc(writer, add_fn, bda, ku64(16), box_hit_ok);
+            let child_shifted = if spec.type_shift == 0 {
+                child_ptr
+            } else {
+                self.bvh_u32(
+                    writer,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    child_ptr,
+                    ku32(u32::from(spec.type_shift)),
+                )
+            };
+            let child_tag =
+                self.bvh_u32(writer, OP_BITWISE_AND, child_shifted, ku32(spec.type_mask));
+            let child_is_b16 =
+                self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(spec.box16_node_type));
+            let child_is_b32 =
+                self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(spec.box32_node_type));
+            let child_is_box = self.bvh_bool(writer, OP_LOGICAL_OR, child_is_b16, child_is_b32);
+            let child_tri_idx = if spec.tri_node_type == 0 {
+                child_tag
+            } else {
+                self.bvh_u32(writer, OP_I_SUB, child_tag, ku32(spec.tri_node_type))
+            };
+            let child_is_tri = self.bvh_cmp(writer, OP_U_LESS_THAN, child_tri_idx, ku32(4));
+            let child_is_inst = self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(6));
+            let child_off0 = self.bvh_sel(writer, u64_ty, child_is_inst, ku64(44), ku64(48));
+            let child_off1 = self.bvh_sel(writer, u64_ty, child_is_tri, ku64(40), child_off0);
+            let child_off = self.bvh_sel(writer, u64_ty, child_is_box, ku64(36), child_off1);
+            self.bvh_telem_inc(writer, add_fn, bda, child_off, box_hit_ok);
         }
         let tested_ptr = self.bvh_sel(writer, u32_ty, hit, child_ptr, miss_ptr);
         let tested_key = self.bvh_sel(writer, u32_ty, hit, tnear, key_miss);
