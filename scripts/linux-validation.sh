@@ -325,18 +325,7 @@ run_demo resources --vkhost --validation
 # re-bind, the unset and destroyed-heap refusals, a non-uniform waterfall
 # index (it prints SKIPPED where the device has no 32-lane subgroup with size
 # control, BALLOT and SHUFFLE) and RFC 0005's slot 0 sentinels.
-set +e
-echo "running: resources --vkhost --heap --validation"
-"$bin_dir/resources" --vkhost --heap --validation
-rc=$?
-set -e
-if [[ "$rc" != 0 ]]; then
-    echo "resources --vkhost --heap failed with rc=$rc; installing gdb and capturing backtrace..."
-    sudo apt-get install -y --no-install-recommends gdb >/dev/null 2>&1 || true
-    gdb -batch -ex "set pagination off" -ex "run" -ex "bt 40" -ex "thread apply all bt 15" -ex "info registers" -ex "x/12i \$rip-16" \
-        --args "$bin_dir/resources" --vkhost --heap --validation || true
-    exit "$rc"
-fi
+run_demo resources --vkhost --heap --validation
 # (#193, #509) RFC 0011's neutral formats through VkHost: round trips, image_load,
 # draws, clears, copy groups, size-compatible compressed <-> uncompressed block
 # copies (direct + tail-mip/edge-block staging fallback), the usage matrix and
