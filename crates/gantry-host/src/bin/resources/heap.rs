@@ -68,6 +68,15 @@ struct Wave32 {
     ok: bool,
 }
 
+/// True for the software Vulkan driver: lavapipe reports itself as
+/// `llvmpipe (LLVM ..., ... bits)`. On Mesa 25.2.8 / LLVM 20.1.2, llvmpipe
+/// can speculatively dereference a zero V#'s `base + offset` (`0x4`) behind
+/// `buffer_load_dword`'s bounds guard (Mesa issue 16515).
+fn is_lavapipe(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("llvmpipe") || name.contains("lavapipe")
+}
+
 pub fn run(context: Context) -> Result<()> {
     let f = &context.features;
     let wave32 = Wave32 {
@@ -92,8 +101,14 @@ pub fn run(context: Context) -> Result<()> {
         .device_name_as_c_str()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let lavapipe = is_lavapipe(&device);
+    if lavapipe {
+        println!(
+            "lavapipe: reading zero V# slots directly with s_load_dwordx4 instead of buffer_load_dword (llvmpipe can dereference address 0x4 behind the guard; https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16515)"
+        );
+    }
     let host: Box<dyn HostGpu> = Box::new(VkHost::new(context)?);
-    let line = format!("device: {device} | {}", check(&*host, &wave32)?);
+    let line = format!("device: {device} | {}", check(&*host, &wave32, lavapipe)?);
     drop(host);
     let errors = validation_errors();
     if errors > 0 {
@@ -261,19 +276,19 @@ fn constants_param(count: u32) -> RootParameter<'static> {
     }
 }
 
-fn check(host: &dyn HostGpu, wave32: &Wave32) -> Result<String> {
+fn check(host: &dyn HostGpu, wave32: &Wave32, lavapipe: bool) -> Result<String> {
     ensure!(
         host.features().descriptor_heap_roots,
         "Features::descriptor_heap_roots is false"
     );
-    let indexed = indexed_reads(host)?;
+    let indexed = indexed_reads(host, lavapipe)?;
     let waterfall = if wave32.ok {
         waterfall(host)?
     } else {
         "SKIPPED: waterfall: device has no 32-lane subgroup with size control, BALLOT and SHUFFLE"
             .to_string()
     };
-    let large = large_heap(host)?;
+    let large = large_heap(host, lavapipe)?;
     let sentinels = sentinels(host)?;
     host.wait_idle()?;
     Ok(format!(
@@ -333,11 +348,84 @@ fn indexed_pipeline(host: &dyn HostGpu) -> Result<(RootSignatureId, ComputePipel
     Ok((signature, compute))
 }
 
+/// SPIR-V words for `[ResourceHeap, Constants { 2 }, Uav]` that ORs all four
+/// dwords returned by `s_load_dwordx4`: `out[slot] = r0 | r1 | r2 | r3`.
+///
+/// Used on `llvmpipe`/`lavapipe` for unwritten and out-of-bounds slots so the
+/// demo still proves the heap bounds guard returns `[0, 0, 0, 0]` without
+/// feeding a zero V# (`base = 0, size = 0`) into `buffer_load_dword`, whose
+/// guarded load Mesa 25.2.8 / LLVM 20.1.2 can speculatively dereference at
+/// address `0x4` (Mesa issue 16515).
+///
+/// ```text
+///   s_mov_b32 s9, 0
+///   s_lshl_b32 s7, s16, 5            ; 32-byte records
+///   s_lshl_b32 s6, s17, 2            ; output slot, bytes
+///   s_load_dwordx4 s[24:27], s[8:9], s7
+///   v_mov_b32 v2, s6
+///   s_or_b32 s24, s24, s25
+///   s_or_b32 s26, s26, s27
+///   s_or_b32 s24, s24, s26
+///   v_mov_b32 v1, s24
+///   buffer_store_dword v1, v2, s[20:23] offen
+///   s_endpgm
+/// ```
+fn direct_read_words() -> Result<Vec<u32>> {
+    let mut code = vec![
+        0xBE89_0380u32, // s_mov_b32 s9, 0
+        0x8F07_8510,    // s_lshl_b32 s7, s16, 5
+        0x8F06_8211,    // s_lshl_b32 s6, s17, 2
+    ];
+    code.extend(s_load(2, 24, 8, 7, 0));
+    code.push(0x7E04_0206); // v_mov_b32 v2, s6
+    code.extend([
+        0x8818_1918, // s_or_b32 s24, s24, s25
+        0x881A_1B1A, // s_or_b32 s26, s26, s27
+        0x8818_1A18, // s_or_b32 s24, s24, s26
+        0x7E02_0218, // v_mov_b32 v1, s24
+    ]);
+    code.extend(mubuf(0x1C, 1, 2, 20, 0, true));
+    code.push(0xBF81_0000);
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let program = gfx10_spv::ir::build(&bytes, false, 32)?;
+    let block = RootBlock::layout(
+        &[
+            RootShape::Heap(HeapKind::Resource),
+            RootShape::Constants(2),
+            RootShape::Descriptor,
+        ],
+        false,
+    )?;
+    let bindings = [
+        (8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (16, SgprBinding::Constant { field: 1, dword: 0 }),
+        (17, SgprBinding::Constant { field: 1, dword: 1 }),
+        (20, SgprBinding::Descriptor { field: 2, dword: 0 }),
+        (21, SgprBinding::Descriptor { field: 2, dword: 1 }),
+        (22, SgprBinding::Descriptor { field: 2, dword: 2 }),
+        (23, SgprBinding::Descriptor { field: 2, dword: 3 }),
+    ];
+    Ok(emit_compute_root(&program, &io_of(&program)?, &block, &bindings, [1, 1, 1], 0)?.words)
+}
+
+fn direct_read_pipeline(
+    host: &dyn HostGpu,
+    signature: RootSignatureId,
+) -> Result<ComputePipelineId> {
+    let words = direct_read_words()?;
+    Ok(pipeline(host, signature, &words, None)?)
+}
+
 /// The eight records, the unwritten slot, the slot past the heap and the heap
 /// switches, through [`indexed_pipeline`].
-fn indexed_reads(host: &dyn HostGpu) -> Result<String> {
+fn indexed_reads(host: &dyn HostGpu, lavapipe: bool) -> Result<String> {
     use ResourceState::{Common, UnorderedAccess};
     let (signature, compute) = indexed_pipeline(host)?;
+    let direct = if lavapipe {
+        Some(direct_read_pipeline(host, signature)?)
+    } else {
+        None
+    };
 
     let (src_a, src_b) = (source(host, 0xA000)?, source(host, 0xB000)?);
     let (heap_a, heap_b) = (view_heap(host, src_a)?, view_heap(host, src_b)?);
@@ -372,8 +460,15 @@ fn indexed_reads(host: &dyn HostGpu) -> Result<String> {
     for idx in 0..WRITTEN {
         dispatch(idx, idx)?;
     }
-    dispatch(8, 8)?; // an unwritten slot
-    dispatch(SLOTS, 9)?; // one past the heap
+    if let Some(direct) = direct {
+        host.bind_compute_pipeline(list, direct)?;
+        dispatch(8, 8)?; // an unwritten slot
+        dispatch(SLOTS, 9)?; // one past the heap
+        host.bind_compute_pipeline(list, compute)?;
+    } else {
+        dispatch(8, 8)?; // an unwritten slot
+        dispatch(SLOTS, 9)?; // one past the heap
+    }
     dispatch(3, 10)?; // A
     host.set_descriptor_heaps(list, &[heap_b])?;
     host.bind_compute_pipeline(list, compute)?; // the same signature again
@@ -424,6 +519,9 @@ fn indexed_reads(host: &dyn HostGpu) -> Result<String> {
     host.wait_idle()?;
     host.destroy_command_list(list2);
     host.destroy_command_list(list);
+    if let Some(direct) = direct {
+        host.destroy_compute_pipeline(direct);
+    }
     host.destroy_compute_pipeline(compute);
     host.destroy_root_signature(signature);
     for heap in [heap_a, heap_b] {
@@ -447,7 +545,7 @@ const LARGE_SLOTS: u32 = 1_245_184;
 /// 1,000,000 cap and at the last two slots; the slots between, the one past
 /// the heap and one far past it read the zero record. A device whose buffer
 /// limit holds fewer slots is a named `SKIPPED`.
-fn large_heap(host: &dyn HostGpu) -> Result<String> {
+fn large_heap(host: &dyn HostGpu, lavapipe: bool) -> Result<String> {
     use ResourceState::{Common, UnorderedAccess};
     let limit = host.features().max_descriptor_heap_size;
     if limit < LARGE_SLOTS {
@@ -473,6 +571,11 @@ fn large_heap(host: &dyn HostGpu) -> Result<String> {
         .collect();
 
     let (signature, compute) = indexed_pipeline(host)?;
+    let direct = if lavapipe {
+        Some(direct_read_pipeline(host, signature)?)
+    } else {
+        None
+    };
     let src = source(host, 0xA000)?;
     let base = host.buffer_address(src)?;
     let heap = host.create_descriptor_heap(&DescriptorHeapDesc::new(
@@ -498,7 +601,15 @@ fn large_heap(host: &dyn HostGpu) -> Result<String> {
         },
     )?;
     host.barriers(list, &[Barrier::buffer(out, Common, UnorderedAccess)])?;
-    for (position, &slot) in probes.iter().enumerate() {
+    for (position, &(slot, _)) in written.iter().enumerate() {
+        host.set_root_constants(list, RootConstants::new(1, &[slot, position as u32]))?;
+        host.dispatch(list, DispatchArgs::new(1, 1, 1))?;
+    }
+    if let Some(direct) = direct {
+        host.bind_compute_pipeline(list, direct)?;
+    }
+    for (offset, &slot) in zero.iter().enumerate() {
+        let position = written.len() + offset;
         host.set_root_constants(list, RootConstants::new(1, &[slot, position as u32]))?;
         host.dispatch(list, DispatchArgs::new(1, 1, 1))?;
     }
@@ -528,6 +639,9 @@ fn large_heap(host: &dyn HostGpu) -> Result<String> {
     )?;
     host.wait_idle()?;
     host.destroy_command_list(list);
+    if let Some(direct) = direct {
+        host.destroy_compute_pipeline(direct);
+    }
     host.destroy_compute_pipeline(compute);
     host.destroy_root_signature(signature);
     host.destroy_descriptor_heap(heap);
@@ -890,4 +1004,24 @@ fn storage_module() -> Vec<u32> {
     w.op(56, &[]);
     w.words[3] = w.next_id;
     w.words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_lavapipe_names() {
+        assert!(is_lavapipe("llvmpipe (LLVM 20.1.2, 256 bits)"));
+        assert!(is_lavapipe("Lavapipe Software Rasterizer"));
+        assert!(!is_lavapipe("NVIDIA GeForce RTX 4090"));
+        assert!(!is_lavapipe("AMD Radeon RX 7900 XTX"));
+    }
+
+    #[test]
+    fn direct_read_module_emits_spirv() {
+        let words = direct_read_words().expect("direct_read_words builds and emits SPIR-V");
+        assert!(words.len() > 5);
+        assert_eq!(words[0], 0x0723_0203);
+    }
 }

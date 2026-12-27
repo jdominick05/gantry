@@ -5640,7 +5640,9 @@ mod vkhost {
                     views,
                     1,
                     &[Descriptor::Buffer(BufferView::structured(
-                        first_at,
+                        // Use a low synthetic address so ASLR near 2^47 cannot
+                        // trip `is_canonical_48bit_range` before the size check.
+                        0x1000,
                         (u64::from(u32::MAX) + 1) * 16,
                         16,
                     ))],
@@ -5664,7 +5666,8 @@ mod vkhost {
             ),
             (
                 "a view past u32 bytes",
-                host.write_descriptors(views, 1, &[raw(first_at, 1 << 32)]),
+                // Low synthetic address avoids ASLR tripping the 48-bit range check first.
+                host.write_descriptors(views, 1, &[raw(0x1000, 1 << 32)]),
                 GpuError::Unsupported("buffer view size"),
             ),
             (
