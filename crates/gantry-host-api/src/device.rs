@@ -307,6 +307,15 @@ pub struct Features {
     /// `Unsupported("rect list")`. `false` in both presets and on `MockHost`
     /// until a host opts in.
     pub rect_list: bool,
+    /// Whether [`MemoryClass::DeviceHostCoherent`](crate::resource::MemoryClass::DeviceHostCoherent)
+    /// buffers (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, such as ReBAR
+    /// discrete VRAM or unified APU memory) are supported. `false` in both
+    /// presets and on `MockHost` until a host opts in.
+    pub device_host_coherent_buffers: bool,
+    /// Byte size of the largest device-local heap backing a
+    /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory type; `0` when
+    /// [`Features::device_host_coherent_buffers`] is `false`.
+    pub device_host_coherent_heap_bytes: u64,
 }
 
 /// Which [`Format::A8Unorm`](crate::resource::Format::A8Unorm) textures a
@@ -459,6 +468,8 @@ impl Features {
             shader_signed_zero_inf_nan_preserve_float32: false,
             shader_denorm_flush_to_zero_float32: false,
             rect_list: false,
+            device_host_coherent_buffers: false,
+            device_host_coherent_heap_bytes: 0,
         }
     }
 
@@ -560,6 +571,8 @@ mod tests {
             assert!(!features.shader_signed_zero_inf_nan_preserve_float32);
             assert!(!features.shader_denorm_flush_to_zero_float32);
             assert!(!features.rect_list);
+            assert!(!features.device_host_coherent_buffers);
+            assert_eq!(features.device_host_coherent_heap_bytes, 0);
         }
         assert_eq!(A8Support::default(), A8Support::NONE);
         assert_eq!(A8Support::NONE.native, TextureUsage::NONE);

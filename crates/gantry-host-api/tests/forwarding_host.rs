@@ -620,6 +620,10 @@ impl HostGpu for Probe {
         self.reword(self.inner.buffer_address(buffer))
     }
 
+    fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
+        self.reword(self.inner.buffer_host_ptr(buffer))
+    }
+
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
         self.reword(self.inner.map_buffer(buffer, offset, size))
     }

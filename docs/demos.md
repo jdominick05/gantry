@@ -225,7 +225,13 @@ that group's named refusals and stale ids.
    device.
 2. **Buffers.** A 4 KiB pattern round-trips through upload and readback buffers.
    Checks: the named buffer refusals, a stale id after its slot is reused, and
-   the release of a buffer destroyed while mapped.
+   the release of a buffer destroyed while mapped. When
+   `Features::device_host_coherent_buffers` is `true`, also allocates
+   `MemoryClass::DeviceHostCoherent` buffers with all usage flags, writes inputs
+   directly via `buffer_host_ptr`, verifies `map_buffer` sees the same bytes,
+   dispatches a BDA compute shader, waits on the fence, and reads the 64/64
+   GPU-written `u32` words back directly through `buffer_host_ptr` (otherwise
+   asserts the fail-closed `Unsupported` refusal and prints `SKIPPED`).
 3. **Command lists and fences.** The pattern is copied upload to device to
    readback on a command list, submitted with a fence signal, waited for and
    compared. A second submission chains on the fence. Checks: a wait timeout, a

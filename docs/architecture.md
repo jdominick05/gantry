@@ -195,6 +195,7 @@ matching `Features` flag; the two destroys among them (`destroy_query_heap`,
 | Fragment shader barycentrics (`FragmentBarycentricKHR` / `BaryCoordKHR`) | `"fragment shader barycentric"` | `fragment_shader_barycentric` | `VkHost` where `VK_KHR_fragment_shader_barycentric` is offered; `MockHost` reports `false` |
 | Descriptor heap roots (`RootParameter::{ResourceHeap, SamplerHeap}`, `set_descriptor_heaps`; RFC 0013 HR1) | `"descriptor heap roots"` | `descriptor_heap_roots` | `VkHost` (`MockHost` answers the name) |
 | Host memory import (`host_memory_import_alignment`, `import_host_buffer`) | `"host memory import"` | — (`host_memory_import_alignment()` returns `Option<u64>`) | `VkHost` where `VK_EXT_external_memory_host` is supported |
+| Persistent host pointer & ReBAR (`buffer_host_ptr`, `MemoryClass::DeviceHostCoherent`) | `"buffer_host_ptr"` / `"device-local host-coherent memory unavailable"` | `device_host_coherent_buffers` (`device_host_coherent_heap_bytes`) | `VkHost` (`vkhost/tables.rs`, `resources.rs`) where the device exposes `DEVICE_LOCAL \| HOST_VISIBLE \| HOST_COHERENT`; `MockHost` (opt-in via `with_device_host_coherent`) |
 
 The required set is frozen: a new capability is a set of default methods, never
 a change to an existing signature.

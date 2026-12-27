@@ -43,10 +43,11 @@ const MAX_DEPTH: usize = 8;
 
 const APIS: [(Api, &str); 2] = [(Api::Vulkan, "vulkan"), (Api::D3d12, "d3d12")];
 
-const MEMORY: [(MemoryClass, &str); 3] = [
+const MEMORY: [(MemoryClass, &str); 4] = [
     (MemoryClass::Device, "device"),
     (MemoryClass::Upload, "upload"),
     (MemoryClass::Readback, "readback"),
+    (MemoryClass::DeviceHostCoherent, "device_host_coherent"),
 ];
 
 const STATES: [(ResourceState, &str); 13] = [

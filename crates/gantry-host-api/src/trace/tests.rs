@@ -239,6 +239,18 @@ fn every_op() -> Trace {
                 outcome: Err(refusal(K::InvalidArgument, "zero-size buffer")),
             },
             TraceOp::CreateBuffer {
+                desc: BufferDesc {
+                    size: 64,
+                    usage: BufferUsage::STAGING,
+                    memory: MemoryClass::DeviceHostCoherent,
+                    initial_state: ResourceState::Common,
+                },
+                outcome: Err(refusal(
+                    K::Unsupported,
+                    "device-local host-coherent memory unavailable",
+                )),
+            },
+            TraceOp::CreateBuffer {
                 desc: device,
                 outcome: Ok(2),
             },

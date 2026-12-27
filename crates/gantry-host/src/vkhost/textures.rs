@@ -30,9 +30,9 @@ use gantry_host_api::device::{
 use gantry_host_api::handle::{TextureTag, TextureViewTag};
 // The view and copy rules are `MockHost`'s own, shared (RFC 0011 section 4.2).
 use gantry_host_api::resource::{
-    aspect_compatible, copy_compatible, format_compatible, BufferDesc, Format, ResourceState,
-    SubresourceRange, TextureAspect, TextureDesc, TextureDimension, TextureUsage, TextureViewDesc,
-    TextureViewDimension,
+    aspect_compatible, copy_compatible, format_compatible, BufferDesc, Format, MemoryClass,
+    ResourceState, SubresourceRange, TextureAspect, TextureDesc, TextureDimension, TextureUsage,
+    TextureViewDesc, TextureViewDimension,
 };
 use gantry_host_api::{BufferId, GpuError, GpuResult, TextureId, TextureViewId};
 
@@ -602,6 +602,11 @@ pub(crate) fn check_texture_desc_with_portability(
     }
     if !features.accepts_texture(desc) {
         return Err(GpuError::OutOfRange);
+    }
+    if desc.memory == MemoryClass::DeviceHostCoherent {
+        return Err(GpuError::Unsupported(
+            "device-local host-coherent textures are unsupported",
+        ));
     }
     if desc.usage.render_target && desc.format.is_depth() {
         return invalid("render target usage on a depth format");

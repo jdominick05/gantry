@@ -836,6 +836,12 @@ impl VkHost {
             shader_signed_zero_inf_nan_preserve_float32;
         features.shader_denorm_flush_to_zero_float32 = shader_denorm_flush_to_zero_float32;
         features.rect_list = context.features.geometry_shader;
+        if let Some((_type_index, heap_bytes)) =
+            crate::resources::device_host_coherent_info(&memory)
+        {
+            features.device_host_coherent_buffers = true;
+            features.device_host_coherent_heap_bytes = heap_bytes;
+        }
         let mesh_loader = context
             .features
             .mesh_shader
@@ -1037,6 +1043,10 @@ impl HostGpu for VkHost {
 
     fn buffer_address(&self, buffer: BufferId) -> GpuResult<GpuAddress> {
         Ok(self.buffers_read().payload(buffer)?.address)
+    }
+
+    fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
+        self.buffers_read().host_ptr(buffer)
     }
 
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {

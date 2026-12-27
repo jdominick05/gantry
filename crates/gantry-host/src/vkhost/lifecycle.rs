@@ -6,7 +6,7 @@ use std::sync::{Arc, MutexGuard};
 use ash::vk;
 use gantry_host_api::handle::{BufferId, TextureId, TextureViewId};
 use gantry_host_api::resource::{
-    BufferDesc, Format, MappedRange, TextureDesc, TextureDimension, TextureViewDesc,
+    BufferDesc, Format, MappedRange, MemoryClass, TextureDesc, TextureDimension, TextureViewDesc,
 };
 use gantry_host_api::{GpuError, GpuResult};
 
@@ -425,6 +425,13 @@ impl VkHost {
 
     pub(super) fn create_buffer_now(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
         check_buffer_desc(desc, self.features.max_buffer_bytes)?;
+        if desc.memory == MemoryClass::DeviceHostCoherent
+            && !self.features.device_host_coherent_buffers
+        {
+            return Err(GpuError::Unsupported(
+                "device-local host-coherent memory unavailable",
+            ));
+        }
         let buffer = self
             .allocator
             .create_buffer(

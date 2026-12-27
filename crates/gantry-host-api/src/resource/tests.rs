@@ -547,6 +547,7 @@ fn memory_classes_say_whether_they_map() {
     assert!(!MemoryClass::Device.is_host_visible());
     assert!(MemoryClass::Upload.is_host_visible());
     assert!(MemoryClass::Readback.is_host_visible());
+    assert!(MemoryClass::DeviceHostCoherent.is_host_visible());
     assert_eq!(MemoryClass::default(), MemoryClass::Device);
 }
 

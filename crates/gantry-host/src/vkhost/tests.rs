@@ -295,6 +295,10 @@ fn memory_classes_pick_the_allocator_kinds() {
     assert_eq!(memory_kind(MemoryClass::Device), MemoryKind::Device);
     assert_eq!(memory_kind(MemoryClass::Upload), MemoryKind::Upload);
     assert_eq!(memory_kind(MemoryClass::Readback), MemoryKind::Readback);
+    assert_eq!(
+        memory_kind(MemoryClass::DeviceHostCoherent),
+        MemoryKind::DeviceHostCoherent
+    );
 }
 
 #[test]
@@ -465,6 +469,10 @@ fn features_report_limits_and_only_implemented_capabilities() {
     // `VkPhysicalDeviceVulkan12Properties` in the constructor.
     assert!(!features.shader_signed_zero_inf_nan_preserve_float32);
     assert!(!features.shader_denorm_flush_to_zero_float32);
+    // `device_host_coherent_*` are populated from physical device memory
+    // properties in the constructor.
+    assert!(!features.device_host_coherent_buffers);
+    assert_eq!(features.device_host_coherent_heap_bytes, 0);
 
     // RFC 0008 section 2.3: the push-constant block when it is the smaller.
     let small = vk::PhysicalDeviceLimits {

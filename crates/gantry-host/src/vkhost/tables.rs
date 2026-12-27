@@ -174,6 +174,19 @@ impl<T> BufferTable<T> {
         Ok(&self.entry(id)?.payload)
     }
 
+    /// Return the persistently-mapped CPU base pointer for a host-visible
+    /// buffer without consuming the exclusive `map_buffer` window slot.
+    pub(crate) fn host_ptr(&self, id: BufferId) -> GpuResult<*mut u8> {
+        let entry = self.entry(id)?;
+        if !entry.desc.memory.is_host_visible() {
+            return Err(GpuError::Unsupported("device-local memory is not mappable"));
+        }
+        let base = entry
+            .host_base
+            .ok_or(GpuError::Unsupported("host-visible memory"))?;
+        Ok(base as *mut u8)
+    }
+
     /// Open the one window of a host-visible buffer and return the host
     /// address of its first byte.
     pub(crate) fn map(&mut self, id: BufferId, offset: u64, size: u64) -> GpuResult<u64> {

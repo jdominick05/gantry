@@ -1192,4 +1192,9 @@ impl HostGpu for RecordingHost {
         self.outside("signal_fence");
         self.inner.signal_fence(fence, value)
     }
+
+    fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
+        self.outside("buffer_host_ptr");
+        self.inner.buffer_host_ptr(buffer)
+    }
 }
