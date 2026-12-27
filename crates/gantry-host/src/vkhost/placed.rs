@@ -201,6 +201,10 @@ pub(crate) fn select_heap_memory_type(
                 vk::MemoryPropertyFlags::empty(),
             )
         }),
+        MemoryClass::DeviceHostCoherent => {
+            crate::resources::select_device_host_coherent_type(mem, buffer_bits)
+                .map(|(index, _)| (index, true))
+        }
     }
 }
 

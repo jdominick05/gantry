@@ -153,6 +153,9 @@ pub enum MemoryKind {
     Upload,
     /// Host-visible and cached: copies the CPU reads back.
     Readback,
+    /// Device-local, host-visible, and coherent (ReBAR VRAM or unified APU
+    /// memory). Never falls back to non-device-local memory.
+    DeviceHostCoherent,
 }
 
 impl MemoryKind {
@@ -168,13 +171,18 @@ impl MemoryKind {
                     | vk::MemoryPropertyFlags::HOST_COHERENT
                     | vk::MemoryPropertyFlags::HOST_CACHED
             }
+            MemoryKind::DeviceHostCoherent => {
+                vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+            }
         }
     }
 
     /// Property flags to avoid when another type also qualifies.
     fn avoid(self) -> vk::MemoryPropertyFlags {
         match self {
-            MemoryKind::Device => vk::MemoryPropertyFlags::empty(),
+            MemoryKind::Device | MemoryKind::DeviceHostCoherent => vk::MemoryPropertyFlags::empty(),
             // Keep staging out of the small BAR window when a system-visible
             // heap is available.
             MemoryKind::Upload => vk::MemoryPropertyFlags::DEVICE_LOCAL,
@@ -184,10 +192,70 @@ impl MemoryKind {
 
     fn block_size(self) -> u64 {
         match self {
-            MemoryKind::Device | MemoryKind::Upload => 64 << 20,
+            MemoryKind::Device | MemoryKind::Upload | MemoryKind::DeviceHostCoherent => 64 << 20,
             MemoryKind::Readback => 8 << 20,
         }
     }
+}
+
+/// Select the best `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory type
+/// matching `type_bits`, returning `(type_index, heap_size_bytes)`.
+///
+/// Ranking:
+/// 1. Largest `DEVICE_LOCAL` heap backing the memory type (so a full ReBAR
+///    heap beats a small 256 MiB BAR window).
+/// 2. Prefer `HOST_CACHED` on equal heap sizes (fast CPU reads on unified APU
+///    memory).
+/// 3. Lowest memory type index as deterministic tie-breaker.
+pub(crate) fn select_device_host_coherent_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+) -> Option<(u32, u64)> {
+    let required = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let type_count = (mem.memory_type_count as usize)
+        .min(mem.memory_types.len())
+        .min(32);
+    let heap_count = (mem.memory_heap_count as usize).min(mem.memory_heaps.len());
+    let mut best: Option<(u32, u64, bool)> = None;
+    for index in 0..type_count {
+        if type_bits & (1u32 << index) == 0 {
+            continue;
+        }
+        let mt = &mem.memory_types[index];
+        if !mt.property_flags.contains(required) {
+            continue;
+        }
+        let heap_index = mt.heap_index as usize;
+        if heap_index >= heap_count {
+            continue;
+        }
+        let heap = &mem.memory_heaps[heap_index];
+        if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            continue;
+        }
+        let cached = mt
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_CACHED);
+        let better = match best {
+            None => true,
+            Some((_, best_size, best_cached)) => {
+                heap.size > best_size || (heap.size == best_size && cached && !best_cached)
+            }
+        };
+        if better {
+            best = Some((index as u32, heap.size, cached));
+        }
+    }
+    best.map(|(index, heap_size, _)| (index, heap_size))
+}
+
+/// Discover whether the device exposes any
+/// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory type and the byte size
+/// of its largest backing `DEVICE_LOCAL` heap.
+pub fn device_host_coherent_info(mem: &vk::PhysicalDeviceMemoryProperties) -> Option<(u32, u64)> {
+    select_device_host_coherent_type(mem, u32::MAX)
 }
 
 /// How a resource is laid out in memory, which decides whether it may share a
@@ -255,6 +323,10 @@ impl Allocator {
     }
 
     fn type_index(&self, bits: u32, kind: MemoryKind) -> Option<u32> {
+        if kind == MemoryKind::DeviceHostCoherent {
+            // Fail closed: never fall back to non-device-local memory.
+            return select_device_host_coherent_type(&self.mem, bits).map(|(index, _)| index);
+        }
         let required = kind.required();
         let avoid = kind.avoid();
         let mut fallback = None;
@@ -456,7 +528,7 @@ impl Allocator {
         let mut out = [(0u32, 0u64, 0u64); 3];
         for block in blocks.iter().flatten() {
             let idx = match block.kind {
-                MemoryKind::Device => 0,
+                MemoryKind::Device | MemoryKind::DeviceHostCoherent => 0,
                 MemoryKind::Upload => 1,
                 MemoryKind::Readback => 2,
             };
@@ -986,5 +1058,74 @@ mod tests {
         // The bytes are still available exactly once.
         assert_eq!(ranges.alloc(1024, 1), Some(offset));
         assert_eq!(ranges.alloc(1024, 1), Some(offset + 1024));
+    }
+
+    #[test]
+    fn device_host_coherent_selection_matrix() {
+        let make_props = |heaps: &[(u64, vk::MemoryHeapFlags)],
+                          types: &[(u32, vk::MemoryPropertyFlags)]| {
+            let mut props = vk::PhysicalDeviceMemoryProperties::default();
+            props.memory_heap_count = heaps.len() as u32;
+            for (i, &(size, flags)) in heaps.iter().enumerate() {
+                props.memory_heaps[i] = vk::MemoryHeap { size, flags };
+            }
+            props.memory_type_count = types.len() as u32;
+            for (i, &(heap_index, property_flags)) in types.iter().enumerate() {
+                props.memory_types[i] = vk::MemoryType {
+                    heap_index,
+                    property_flags,
+                };
+            }
+            props
+        };
+
+        let d = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        let hc = vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
+        let hd = vk::MemoryHeapFlags::DEVICE_LOCAL;
+
+        // 1. Discrete ReBAR GPU: 24 GiB VRAM exposed as DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT.
+        let rebar = make_props(
+            &[(24 << 30, hd), (32 << 30, vk::MemoryHeapFlags::empty())],
+            &[
+                (0, d),
+                (1, hv | hc),
+                (0, d | hv | hc),
+                (1, hv | hc | cached),
+            ],
+        );
+        assert_eq!(device_host_coherent_info(&rebar), Some((2, 24 << 30)));
+        assert_eq!(
+            select_device_host_coherent_type(&rebar, 0b0101),
+            Some((2, 24 << 30))
+        );
+        // When buffer memory_type_bits excludes the ReBAR type, refuse cleanly.
+        assert_eq!(select_device_host_coherent_type(&rebar, 0b1011), None);
+
+        // 2. Unified APU: both WC and HOST_CACHED share the same DEVICE_LOCAL heap -> pick cached.
+        let apu = make_props(
+            &[(16 << 30, hd)],
+            &[(0, d), (0, d | hv | hc), (0, d | hv | hc | cached)],
+        );
+        assert_eq!(device_host_coherent_info(&apu), Some((2, 16 << 30)));
+
+        // 3. Small 256 MiB BAR + large 24 GiB ReBAR heap -> pick the 24 GiB heap.
+        let dual_bar = make_props(
+            &[(256 << 20, hd), (24 << 30, hd)],
+            &[(0, d | hv | hc | cached), (1, d | hv | hc)],
+        );
+        assert_eq!(device_host_coherent_info(&dual_bar), Some((1, 24 << 30)));
+
+        // 4. No ReBAR: only plain DEVICE_LOCAL and system-RAM HOST_VISIBLE -> None.
+        let no_rebar = make_props(
+            &[(8 << 30, hd), (32 << 30, vk::MemoryHeapFlags::empty())],
+            &[(0, d), (1, hv | hc), (1, hv | hc | cached)],
+        );
+        assert_eq!(device_host_coherent_info(&no_rebar), None);
+
+        // 5. Missing HOST_COHERENT bit -> must not match.
+        let non_coherent = make_props(&[(8 << 30, hd)], &[(0, d | hv)]);
+        assert_eq!(device_host_coherent_info(&non_coherent), None);
     }
 }

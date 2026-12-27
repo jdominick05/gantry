@@ -146,12 +146,22 @@ impl MockHost {
                 transfer_clears_and_resolve: false,
                 shader_signed_zero_inf_nan_preserve_float32: false,
                 shader_denorm_flush_to_zero_float32: false,
+                device_host_coherent_buffers: false,
+                device_host_coherent_heap_bytes: 0,
                 ..Features::minimal()
             },
             token: HostToken::new(NEXT_HOST_TOKEN.fetch_add(1, Ordering::Relaxed)),
             state: Mutex::new(State::default()),
             progress: Condvar::new(),
         }
+    }
+
+    /// Enable [`MemoryClass::DeviceHostCoherent`] with the reported heap size
+    /// in bytes. Passing `0` leaves the capability disabled.
+    pub fn with_device_host_coherent(mut self, heap_bytes: u64) -> Self {
+        self.features.device_host_coherent_buffers = heap_bytes > 0;
+        self.features.device_host_coherent_heap_bytes = heap_bytes;
+        self
     }
 
     /// How many times [`HostGpu::descriptors_written`] has flushed `heap`.
@@ -737,6 +747,13 @@ impl HostGpu for MockHost {
         if !desc.usage.any() {
             return Err(GpuError::InvalidArgument("buffer has no usage"));
         }
+        if desc.memory == MemoryClass::DeviceHostCoherent
+            && !self.features.device_host_coherent_buffers
+        {
+            return Err(GpuError::Unsupported(
+                "device-local host-coherent memory unavailable",
+            ));
+        }
         let mut state = self.lock();
         Ok(mint::<BufferTag>(
             &mut state.buffers,
@@ -772,6 +789,15 @@ impl HostGpu for MockHost {
         // A stable, slot-derived address: enough for descriptor tests, and it
         // never looks like a host pointer.
         Ok(0x1000_0000 + buffer.index() as u64 * 0x1_0000)
+    }
+
+    fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
+        let mut state = self.lock();
+        let slot = get(&mut state.buffers, buffer)?;
+        if !slot.desc.memory.is_host_visible() {
+            return Err(GpuError::Unsupported("device-local memory is not mappable"));
+        }
+        Ok(slot.data.as_mut_ptr())
     }
 
     fn map_buffer(&self, buffer: BufferId, offset: u64, size: u64) -> GpuResult<MappedRange<'_>> {
@@ -3480,5 +3506,81 @@ mod tests {
         // Stale or destroyed fence returns InvalidHandle.
         host.destroy_fence(fence);
         assert_eq!(host.signal_fence(fence, 6), Err(GpuError::InvalidHandle));
+    }
+
+    #[test]
+    fn device_host_coherent_respects_capability_and_buffer_host_ptr() {
+        let desc = BufferDesc::new(
+            64,
+            BufferUsage {
+                shader_read: true,
+                unordered_access: true,
+                copy_source: true,
+                copy_dest: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::DeviceHostCoherent);
+
+        // Disabled by default: fails closed with Unsupported.
+        let disabled = MockHost::new();
+        assert!(!disabled.features().device_host_coherent_buffers);
+        assert_eq!(disabled.features().device_host_coherent_heap_bytes, 0);
+        assert_eq!(
+            disabled.create_buffer(&desc),
+            Err(GpuError::Unsupported(
+                "device-local host-coherent memory unavailable"
+            ))
+        );
+
+        // Enabled: supports create, buffer_address, map_buffer, and buffer_host_ptr.
+        let heap_bytes = 24u64 << 30;
+        let host = MockHost::new().with_device_host_coherent(heap_bytes);
+        assert!(host.features().device_host_coherent_buffers);
+        assert_eq!(host.features().device_host_coherent_heap_bytes, heap_bytes);
+
+        let buf = host.create_buffer(&desc).unwrap();
+        assert_eq!(host.buffer_desc(buf).unwrap(), desc);
+        assert_ne!(host.buffer_address(buf).unwrap(), 0);
+
+        let ptr = host.buffer_host_ptr(buf).unwrap();
+        assert!(!ptr.is_null());
+
+        // Growing the slot Vec with extra buffers keeps the heap Vec pointer stable.
+        let mut extras = Vec::new();
+        for _ in 0..32 {
+            extras.push(host.create_buffer(&desc).unwrap());
+        }
+        assert_eq!(host.buffer_host_ptr(buf).unwrap(), ptr);
+
+        // Write via buffer_host_ptr, read back via map_buffer.
+        let payload: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        // SAFETY: `buf` is live, 64 bytes long, and not accessed concurrently.
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+        }
+        let mut range = host.map_buffer(buf, 0, 8).unwrap();
+        // Calling buffer_host_ptr does not conflict with an active MappedRange.
+        assert_eq!(host.buffer_host_ptr(buf).unwrap(), ptr);
+        let mut back = [0u8; 8];
+        range.read(0, &mut back).unwrap();
+        assert_eq!(back, payload);
+        host.unmap_buffer(range);
+
+        // Non-host-visible Device buffer refuses buffer_host_ptr.
+        let dev = host
+            .create_buffer(&BufferDesc::new(64, BufferUsage::VERTEX))
+            .unwrap();
+        assert_eq!(
+            host.buffer_host_ptr(dev),
+            Err(GpuError::Unsupported("device-local memory is not mappable"))
+        );
+
+        for extra in extras {
+            host.destroy_buffer(extra);
+        }
+        host.destroy_buffer(dev);
+        host.destroy_buffer(buf);
+        assert_eq!(host.buffer_host_ptr(buf), Err(GpuError::InvalidHandle));
     }
 }

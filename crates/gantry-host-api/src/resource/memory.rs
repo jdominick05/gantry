@@ -17,13 +17,28 @@ pub enum MemoryClass {
     Upload,
     /// Host-visible, coherent, cached: read-back.
     Readback,
+    /// Device-local, host-visible, coherent memory (for example resizable BAR
+    /// discrete VRAM or unified APU memory).
+    ///
+    /// Supports CPU mapping ([`HostGpu::map_buffer`](crate::HostGpu::map_buffer)),
+    /// persistent CPU pointer access
+    /// ([`HostGpu::buffer_host_ptr`](crate::HostGpu::buffer_host_ptr)), and
+    /// GPU-native [`HostGpu::buffer_address`](crate::HostGpu::buffer_address)
+    /// with all [`BufferUsage`](crate::resource::BufferUsage) flags. Fails
+    /// closed with [`GpuError::Unsupported`](crate::GpuError::Unsupported) when
+    /// the device exposes no matching memory type.
+    DeviceHostCoherent,
 }
 
 impl MemoryClass {
-    /// Whether [`HostGpu::map_buffer`](crate::HostGpu::map_buffer) may succeed
-    /// for a buffer in this class.
+    /// Whether [`HostGpu::map_buffer`](crate::HostGpu::map_buffer) and
+    /// [`HostGpu::buffer_host_ptr`](crate::HostGpu::buffer_host_ptr) may
+    /// succeed for a buffer in this class.
     pub const fn is_host_visible(self) -> bool {
-        matches!(self, MemoryClass::Upload | MemoryClass::Readback)
+        matches!(
+            self,
+            MemoryClass::Upload | MemoryClass::Readback | MemoryClass::DeviceHostCoherent
+        )
     }
 }
 
@@ -32,7 +47,7 @@ impl MemoryClass {
 pub struct MemoryHeapDesc {
     /// Size of the heap in bytes.
     pub size: u64,
-    /// Memory placement class (`Device`, `Upload`, or `Readback`).
+    /// Memory placement class (`Device`, `Upload`, `Readback`, or `DeviceHostCoherent`).
     pub memory: MemoryClass,
     /// Minimum byte alignment of the heap's base allocation (advisory on hosts
     /// whose driver already aligns device memory to at least 64 KiB; defaults

@@ -1172,4 +1172,31 @@ pub trait HostGpu: Send + Sync {
         let _ = (fence, value);
         Err(crate::GpuError::Unsupported("signal_fence"))
     }
+
+    // ── persistent host pointer ──────────────────────────────────────────────
+
+    /// Return the stable, persistently-mapped CPU base pointer for a
+    /// host-visible buffer (such as
+    /// [`MemoryClass::DeviceHostCoherent`](crate::resource::MemoryClass::DeviceHostCoherent),
+    /// [`MemoryClass::Upload`](crate::resource::MemoryClass::Upload), or
+    /// [`MemoryClass::Readback`](crate::resource::MemoryClass::Readback)).
+    ///
+    /// Unlike [`HostGpu::map_buffer`], this does not borrow `&self` for the
+    /// lifetime of the pointer and does not consume the exclusive
+    /// [`MappedRange`] slot. The returned pointer remains valid until
+    /// [`HostGpu::destroy_buffer`] consumes `buffer` (or, if destroyed while
+    /// mapped, until [`HostGpu::unmap_buffer`] finishes). Callers must
+    /// synchronize CPU reads and writes with GPU submissions.
+    ///
+    /// Fails with [`GpuError::InvalidHandle`](crate::GpuError::InvalidHandle)
+    /// for an unknown or destroyed id, and with
+    /// [`GpuError::Unsupported`](crate::GpuError::Unsupported) for a
+    /// non-host-visible buffer or a host that does not expose persistent
+    /// pointers.
+    ///
+    /// Default answers [`GpuError::Unsupported`](crate::GpuError::Unsupported)`("buffer_host_ptr")`.
+    fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
+        let _ = buffer;
+        Err(crate::GpuError::Unsupported("buffer_host_ptr"))
+    }
 }

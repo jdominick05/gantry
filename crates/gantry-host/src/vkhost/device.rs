@@ -238,6 +238,7 @@ pub(super) fn memory_kind(class: MemoryClass) -> MemoryKind {
         MemoryClass::Device => MemoryKind::Device,
         MemoryClass::Upload => MemoryKind::Upload,
         MemoryClass::Readback => MemoryKind::Readback,
+        MemoryClass::DeviceHostCoherent => MemoryKind::DeviceHostCoherent,
     }
 }
 

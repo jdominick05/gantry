@@ -791,6 +791,7 @@ mod vkhost {
         let structured = structured_buffer_views(host)?;
         let barriers = global_barriers(host)?;
         let execution = execution_sweep(host)?;
+        let rebar = device_host_coherent(host)?;
 
         // (#165) A context opened without a window has no presentation
         // extensions; `present --vkhost` proves the swapchain.
@@ -819,7 +820,7 @@ mod vkhost {
         host.destroy_buffer(upload);
 
         Ok(format!(
-            "device: {} [{:04x}:{:04x}] | VkHost | Vulkan {}.{} driver {}.{} | budget {} MiB | max buffer {} MiB | 2D {} | root {} dwords | upload + readback {SIZE} B round trip | stale {device:?} -> {reused:?} rejected | deferred unmap | {commands} | {textures} | {pipelines} | {draws} | {vertex_formats} | {blends} | {masks} | {stencil} | {subgroups} | {heaps} | {structured} | {barriers} | {execution} | headless swapchain unsupported",
+            "device: {} [{:04x}:{:04x}] | VkHost | Vulkan {}.{} driver {}.{} | budget {} MiB | max buffer {} MiB | 2D {} | root {} dwords | upload + readback {SIZE} B round trip | stale {device:?} -> {reused:?} rejected | deferred unmap | {commands} | {textures} | {pipelines} | {draws} | {vertex_formats} | {blends} | {masks} | {stencil} | {subgroups} | {heaps} | {structured} | {barriers} | {execution} | {rebar} | headless swapchain unsupported",
             adapter.name,
             adapter.vendor_id,
             adapter.device_id,
@@ -6491,6 +6492,192 @@ mod vkhost {
         host.destroy_buffer(src);
         Ok(format!(
             "structured V# (stride=16, records=4): s_buffer_load + MUBUF idxen/OOB_SELECT=0/1 {got:?}"
+        ))
+    }
+
+    /// #237: `MemoryClass::DeviceHostCoherent` (ReBAR / unified APU) buffer
+    /// allocation, persistent `buffer_host_ptr`, `map_buffer` coherence, and
+    /// CPU -> GPU BDA compute -> CPU readback round-trip.
+    fn device_host_coherent(host: &dyn HostGpu) -> Result<String> {
+        use gantry_host_api::command::{DispatchArgs, RootConstants, RootDescriptor};
+        use gantry_host_api::pipeline::{
+            ComputePipelineDesc, RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc,
+            ShaderStage,
+        };
+        use ResourceState::{Common, ShaderResource, UnorderedAccess};
+
+        const BYTES: u64 = 256;
+        const WORDS: usize = (BYTES / 4) as usize;
+        let all_usage = BufferUsage {
+            copy_source: true,
+            copy_dest: true,
+            vertex: true,
+            index: true,
+            constant: true,
+            shader_read: true,
+            unordered_access: true,
+            indirect: true,
+        };
+        let desc = BufferDesc::new(BYTES, all_usage).in_memory(MemoryClass::DeviceHostCoherent);
+
+        let features = *host.features();
+        if !features.device_host_coherent_buffers {
+            ensure!(
+                features.device_host_coherent_heap_bytes == 0,
+                "heap bytes non-zero while device_host_coherent_buffers is false"
+            );
+            refused(
+                "DeviceHostCoherent when unavailable",
+                host.create_buffer(&desc),
+                GpuError::Unsupported("device-local host-coherent memory unavailable"),
+            )?;
+            return Ok("device_host_coherent SKIPPED (unsupported)".to_owned());
+        }
+
+        ensure!(
+            features.device_host_coherent_heap_bytes > 0,
+            "device_host_coherent_heap_bytes must be > 0 when supported"
+        );
+
+        let src = host.create_buffer(&desc)?;
+        let dst = host.create_buffer(&desc)?;
+        ensure!(host.buffer_desc(src)? == desc, "src desc changed");
+        let src_addr = host.buffer_address(src)?;
+        let dst_addr = host.buffer_address(dst)?;
+        ensure!(
+            src_addr != 0 && src_addr % 4 == 0 && dst_addr != 0 && dst_addr % 4 == 0,
+            "DeviceHostCoherent buffer addresses not dword-aligned"
+        );
+        ensure!(src_addr != dst_addr, "DeviceHostCoherent addresses collide");
+
+        let src_ptr = host.buffer_host_ptr(src)?;
+        let dst_ptr = host.buffer_host_ptr(dst)?;
+        ensure!(!src_ptr.is_null() && !dst_ptr.is_null(), "null host ptr");
+
+        // Write inputs directly via persistent `buffer_host_ptr` (no `map_buffer`).
+        let mut expected = [0u32; WORDS];
+        let c0: u32 = 5;
+        let c1: u32 = 11;
+        for (i, want) in expected.iter_mut().enumerate() {
+            let input = (i as u32) * 3 + 7;
+            // SAFETY: `src_ptr` and `dst_ptr` are valid for `BYTES` bytes while
+            // `src` and `dst` are live and idle on the GPU.
+            unsafe {
+                std::ptr::write_unaligned((src_ptr as *mut u32).add(i), input);
+                std::ptr::write_unaligned((dst_ptr as *mut u32).add(i), 0xCCCC_CCCCu32);
+            }
+            *want = input * c0 + c1 + (BYTES as u32);
+        }
+
+        // Verify `map_buffer` observes the same coherent contents and does not
+        // conflict with `buffer_host_ptr`.
+        let mut mapped = host.map_buffer(src, 0, BYTES)?;
+        let mut seen_bytes = [0u8; BYTES as usize];
+        mapped.read(0, &mut seen_bytes)?;
+        ensure!(
+            host.buffer_host_ptr(src)? == src_ptr,
+            "buffer_host_ptr changed while mapped"
+        );
+        host.unmap_buffer(mapped);
+        for i in 0..WORDS {
+            let word = u32::from_le_bytes(seen_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            ensure!(
+                word == (i as u32) * 3 + 7,
+                "map_buffer mismatch at word {i}: got {word}"
+            );
+        }
+
+        // Dispatch `root_views` reading `src` and writing `dst` via BDA.
+        let sig_params = [
+            RootParameter::Constants {
+                shader_register: 0,
+                register_space: 0,
+                dword_count: 2,
+            },
+            RootParameter::Srv {
+                shader_register: 0,
+                register_space: 0,
+            },
+            RootParameter::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+        ];
+        let sig = host.create_root_signature(&RootSignatureDesc::new(&sig_params))?;
+        let words = spirv::root_views();
+        let pipe = host.create_compute_pipeline(&ComputePipelineDesc::new(
+            sig,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), "main"),
+        ))?;
+
+        let list = host.create_command_list(CommandListKind::Compute)?;
+        host.begin_command_list(list)?;
+        host.barriers(
+            list,
+            &[
+                Barrier::buffer(src, Common, ShaderResource),
+                Barrier::buffer(dst, Common, UnorderedAccess),
+            ],
+        )?;
+        host.bind_compute_pipeline(list, pipe)?;
+        host.set_root_constants(
+            list,
+            RootConstants {
+                parameter: 0,
+                data: &[c0, c1],
+            },
+        )?;
+        host.set_root_descriptor(
+            list,
+            RootDescriptor {
+                parameter: 1,
+                address: src_addr,
+                size: BYTES,
+            },
+        )?;
+        host.set_root_descriptor(
+            list,
+            RootDescriptor {
+                parameter: 2,
+                address: dst_addr,
+                size: BYTES,
+            },
+        )?;
+        host.dispatch(list, DispatchArgs::new(1, 1, 1))?;
+        host.barriers(list, &[Barrier::buffer(dst, UnorderedAccess, Common)])?;
+        host.end_command_list(list)?;
+
+        let fence = host.create_fence(0)?;
+        host.submit(&SubmitDesc::new(&[list]).signalling(fence, 1))?;
+        host.wait_fence(fence, 1, Some(DEADLINE_NS))?;
+
+        // Read GPU-written results directly back via `buffer_host_ptr`.
+        for (i, &want) in expected.iter().enumerate() {
+            // SAFETY: GPU work writing `dst` has completed after `wait_fence`.
+            let got = unsafe { std::ptr::read_unaligned((dst_ptr as *const u32).add(i)) };
+            ensure!(
+                got == want,
+                "DeviceHostCoherent compute readback mismatch at word {i}: got {got:#x}, want {want:#x}"
+            );
+        }
+
+        host.destroy_fence(fence);
+        host.destroy_command_list(list);
+        host.destroy_compute_pipeline(pipe);
+        host.destroy_root_signature(sig);
+        host.destroy_buffer(dst);
+        host.destroy_buffer(src);
+
+        // Destroyed buffer rejects `buffer_host_ptr`.
+        refused(
+            "buffer_host_ptr on destroyed buffer",
+            host.buffer_host_ptr(src),
+            GpuError::InvalidHandle,
+        )?;
+
+        Ok(format!(
+            "device_host_coherent {} MiB (64/64 BDA round trip)",
+            features.device_host_coherent_heap_bytes >> 20
         ))
     }
 
