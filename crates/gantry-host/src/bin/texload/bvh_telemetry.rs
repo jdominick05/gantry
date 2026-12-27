@@ -261,11 +261,11 @@ pub(super) fn run_telemetry_proof(
     //   lanes  8..24 (16): box32 (3 non-empty, 2 hits)      -> box32+=48, box_hits+=32
     //   lanes 24..40 (16): tri hit                          -> tri_tests+=16, tri_hits+=16
     //   lanes 40..48 (8):  tri miss                         -> tri_tests+=8
-    //   lanes 48..52 (4):  tri T1 NaN                       -> tri_tests+=4
+    //   lanes 48..52 (4):  tri T1 NaN                       -> tri_tests+=4, tri_bad_or_degenerate+=4
     //   lanes 52..56 (4):  invalid tag 6                    -> invalid+=4
     //   lanes 56..60 (4):  invalid tag 7                    -> invalid+=4
     //   lanes 60..64 (4):  OOB pointer (past size_42)       -> invalid+=4
-    // Total: [box16=16, box32=48, tri_tests=28, tri_hits=16, box_hits=40, invalid=12, 0, 0]
+    // Total: [box16=16, box32=48, tri_tests=28, tri_hits=16, box_hits=40, invalid=12, tri_bad_or_degenerate=4, translate_invalid=0]
     let mut ray_words = vec![0u32; LANES as usize * 16];
     let oob_ptr = ((TELEM_GRANULES as u64) << 3) | 5;
     for lane in 0..LANES as usize {
@@ -313,7 +313,7 @@ pub(super) fn run_telemetry_proof(
         "OOB must be invalid"
     );
 
-    let expected_mix = [16u32, 48, 28, 16, 40, 12, 0, 0];
+    let expected_mix = [16u32, 48, 28, 16, 40, 12, 4, 0];
     ensure!(
         counts_mix == expected_mix,
         "bvh_telemetry mixed counters mismatch: got {counts_mix:?}, expected {expected_mix:?}"
@@ -359,7 +359,7 @@ pub(super) fn run_telemetry_proof(
     host.destroy_root_signature(sig);
 
     println!(
-        "device: {device_name} | bvh_telemetry box16={} box32={} tri_tests={} tri_hits={} box_hits={} invalid={} bad_tsharp={} zero_bda=ok reserved={}/{}",
+        "device: {device_name} | bvh_telemetry box16={} box32={} tri_tests={} tri_hits={} box_hits={} invalid={} bad_tsharp={} zero_bda=ok tri_bad_or_degen={} translate_invalid={}",
         counts_mix[0],
         counts_mix[1],
         counts_mix[2],

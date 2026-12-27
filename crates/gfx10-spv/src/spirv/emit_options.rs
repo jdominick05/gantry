@@ -315,8 +315,11 @@ pub enum BvhTelemetry {
     /// - `[4]`: `box_hits` (non-empty box child slab tests that hit)
     /// - `[5]`: `invalid_nodes` (active lanes reaching `invalid_blk` or
     ///   `GuestVaHook` returning `0`)
-    /// - `[6]`: `reserved0` (deferred traversal depth slot)
-    /// - `[7]`: `reserved1` (deferred traversal depth slot)
+    /// - `[6]`: `tri_bad_or_degenerate` (active lanes in `tri_tests` where
+    ///   T1/T2 input guards failed or `t_denom == 0.0`)
+    /// - `[7]`: `translate_invalid_nodes` (active lanes where
+    ///   [`BvhAddressMode::GuestVaHook`] returned `0`, a subset of
+    ///   `invalid_nodes`)
     CountersAt { field: u32, lo_dword: u32 },
 }
 

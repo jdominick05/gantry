@@ -9,8 +9,12 @@
 //!   `dir[kz] < 0` so back-face `t_denom` flips sign with no backface culling;
 //! - Shear constants formed via `ray_inv_dir[kz]` products (non-dominant
 //!   `ray_inv_dir` components are never read);
-//! - Rules T1–T3 (T1/T2 return four zero words; T3 returns computed words with
-//!   `hit_status = 0` on miss);
+//! - Rules T1–T3 (mode 0: T1/T2 return four zero words, T3 returns computed
+//!   words with `hit_status = 0` on miss; mode 1: any miss including T1/T2
+//!   returns `{+Inf, 1.0, 0.0, 0.0}`);
+//! - Conditional exact power-of-two XY rescale before degree-2 edge products
+//!   when sheared XY magnitudes are tiny (`< 2^-30`) so quantized BLAS
+//!   triangles do not underflow while normal/large scales stay bit-exact;
 //! - Both return modes behind T# bit 120: mode 0
 //!   `{t_num, t_denom, triangle_id, hit_status}` and mode 1
 //!   `{t_num, t_denom, I_num, J_num}` swizzled by `I_SRC`/`J_SRC`.
@@ -126,17 +130,58 @@ impl StageEmit<'_> {
         let b_s = self.bvh_translate_shear(writer, vb_p, o_p, sx, sy, inv_z, &mut next_nc);
         let c_s = self.bvh_translate_shear(writer, vc_p, o_p, sx, sy, inv_z, &mut next_nc);
 
+        // Rescale sheared XY coordinates by a shared exact power of two
+        // S = 2^(127 - exp_m) when all six XY magnitudes are tiny
+        // (0 < exp_m < 97, i.e. 2^-126 <= max(|x|, |y|) < 2^-30) so degree-2
+        // edge products do not underflow to zero (e.g. 2^-113 quantized BLAS).
+        // Scaling XY by 2^k scales U, V, W, t_denom, and t_num uniformly by
+        // 2^(2k), leaving ratios, signs, watertightness, and distance tests
+        // invariant while keeping normal/large scales (exp_m >= 97) bit-exact.
+        let xy_exp = |writer: &mut Writer, val: u32| -> u32 {
+            let masked = self.bvh_u32(writer, OP_BITWISE_AND, val, ku32(0x7F80_0000));
+            self.bvh_u32(writer, OP_SHIFT_RIGHT_LOGICAL, masked, ku32(23))
+        };
+        let e_ax = xy_exp(writer, a_s[0]);
+        let e_ay = xy_exp(writer, a_s[1]);
+        let e_bx = xy_exp(writer, b_s[0]);
+        let e_by = xy_exp(writer, b_s[1]);
+        let e_cx = xy_exp(writer, c_s[0]);
+        let e_cy = xy_exp(writer, c_s[1]);
+        let em0 = self.bvh_umax(writer, e_ax, e_ay);
+        let em1 = self.bvh_umax(writer, e_bx, e_by);
+        let em2 = self.bvh_umax(writer, e_cx, e_cy);
+        let em01 = self.bvh_umax(writer, em0, em1);
+        let exp_m = self.bvh_umax(writer, em01, em2);
+
+        let em_gt0 = self.bvh_cmp(writer, OP_U_GREATER_THAN, exp_m, ku32(0));
+        let em_lt97 = self.bvh_cmp(writer, OP_U_LESS_THAN, exp_m, ku32(97));
+        let need_scale = self.bvh_bool(writer, OP_LOGICAL_AND, em_gt0, em_lt97);
+        let shift = self.bvh_u32(writer, OP_I_SUB, ku32(127), exp_m);
+        let shift_bits = self.bvh_u32(writer, OP_SHIFT_LEFT_LOGICAL, shift, ku32(23));
+        let scale_xy = |writer: &mut Writer, val: u32, val_exp: u32| -> u32 {
+            let is_nz = self.bvh_cmp(writer, OP_I_NOT_EQUAL, val_exp, ku32(0));
+            let do_shift = self.bvh_bool(writer, OP_LOGICAL_AND, need_scale, is_nz);
+            let shifted = self.bvh_u32(writer, OP_IADD, val, shift_bits);
+            self.bvh_sel(writer, u32_ty, do_shift, shifted, val)
+        };
+        let a_x = scale_xy(writer, a_s[0], e_ax);
+        let a_y = scale_xy(writer, a_s[1], e_ay);
+        let b_x = scale_xy(writer, b_s[0], e_bx);
+        let b_y = scale_xy(writer, b_s[1], e_by);
+        let c_x = scale_xy(writer, c_s[0], e_cx);
+        let c_y = scale_xy(writer, c_s[1], e_cy);
+
         // Edge functions U (weight of v0), V (weight of v1), W (weight of v2).
-        let u_p0 = self.bvh_fmul(writer, b_s[0], c_s[1], next_nc());
-        let u_p1 = self.bvh_fmul(writer, b_s[1], c_s[0], next_nc());
+        let u_p0 = self.bvh_fmul(writer, b_x, c_y, next_nc());
+        let u_p1 = self.bvh_fmul(writer, b_y, c_x, next_nc());
         let u_val = self.bvh_fsub(writer, u_p0, u_p1, next_nc());
 
-        let v_p0 = self.bvh_fmul(writer, c_s[0], a_s[1], next_nc());
-        let v_p1 = self.bvh_fmul(writer, c_s[1], a_s[0], next_nc());
+        let v_p0 = self.bvh_fmul(writer, c_x, a_y, next_nc());
+        let v_p1 = self.bvh_fmul(writer, c_y, a_x, next_nc());
         let v_val = self.bvh_fsub(writer, v_p0, v_p1, next_nc());
 
-        let w_p0 = self.bvh_fmul(writer, a_s[0], b_s[1], next_nc());
-        let w_p1 = self.bvh_fmul(writer, a_s[1], b_s[0], next_nc());
+        let w_p0 = self.bvh_fmul(writer, a_x, b_y, next_nc());
+        let w_p1 = self.bvh_fmul(writer, a_y, b_x, next_nc());
         let w_val = self.bvh_fsub(writer, w_p0, w_p1, next_nc());
 
         // Denominator t_denom = (U + V) + W.
@@ -220,6 +265,10 @@ impl StageEmit<'_> {
             self.bvh_telem_inc(writer, add_fn, bda, ku64(8), ok);
             let tri_hit_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, hit);
             self.bvh_telem_inc(writer, add_fn, bda, ku64(12), tri_hit_ok);
+            let denom_zero = self.bvh_not(writer, denom_nz);
+            let tri_bad_or_degen = self.bvh_bool(writer, OP_LOGICAL_OR, t12_bad, denom_zero);
+            let tri_bad_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, tri_bad_or_degen);
+            self.bvh_telem_inc(writer, add_fn, bda, ku64(24), tri_bad_ok);
         }
         let hit_u32 = self.bvh_sel(writer, u32_ty, hit, ku32(1), ku32(0));
 
@@ -232,12 +281,22 @@ impl StageEmit<'_> {
         let out_i = self.bvh_select4_ids(writer, i_src, [u_val, v_val, w_val, ku32(0)]);
         let out_j = self.bvh_select4_ids(writer, j_src, [u_val, v_val, w_val, ku32(0)]);
 
-        let w0 = self.bvh_sel(writer, u32_ty, t12_bad, ku32(0), t_num);
-        let w1 = self.bvh_sel(writer, u32_ty, t12_bad, ku32(0), t_denom);
+        let not_hit = self.bvh_not(writer, hit);
+        let mode1_miss = self.bvh_bool(writer, OP_LOGICAL_AND, tri_mode1, not_hit);
+        let m0_w0 = self.bvh_sel(writer, u32_ty, t12_bad, ku32(0), t_num);
+        let m0_w1 = self.bvh_sel(writer, u32_ty, t12_bad, ku32(0), t_denom);
         let m_w2 = self.bvh_sel(writer, u32_ty, tri_mode1, out_i, tri_id_word);
         let m_w3 = self.bvh_sel(writer, u32_ty, tri_mode1, out_j, hit_u32);
-        let w2 = self.bvh_sel(writer, u32_ty, t12_bad, ku32(0), m_w2);
-        let w3 = self.bvh_sel(writer, u32_ty, t12_bad, ku32(0), m_w3);
+        let m0_w2 = self.bvh_sel(writer, u32_ty, t12_bad, ku32(0), m_w2);
+        let m0_w3 = self.bvh_sel(writer, u32_ty, t12_bad, ku32(0), m_w3);
+
+        // Per RDNA2 ISA mode-1 contract, shaders test `0.0 <= t_num / t_denom < extent`
+        // without checking barycentrics; on any miss (including T1/T2), return
+        // `{+Inf, 1.0, 0.0, 0.0}` so `t_num / t_denom = +Inf` fails the range test.
+        let w0 = self.bvh_sel(writer, u32_ty, mode1_miss, ku32(0x7F80_0000), m0_w0);
+        let w1 = self.bvh_sel(writer, u32_ty, mode1_miss, ku32(0x3F80_0000), m0_w1);
+        let w2 = self.bvh_sel(writer, u32_ty, mode1_miss, ku32(0), m0_w2);
+        let w3 = self.bvh_sel(writer, u32_ty, mode1_miss, ku32(0), m0_w3);
 
         let tri_res = writer.id();
         writer.op(

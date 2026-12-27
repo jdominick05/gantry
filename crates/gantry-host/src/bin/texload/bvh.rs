@@ -1766,7 +1766,11 @@ fn ref_tri_intersect_ftz(
         || non_fin(ray.inv[kz])
         || ref_is_zero(ray.inv[kz]);
     if t12_bad {
-        return [0; 4];
+        return if tri_mode1 {
+            [0x7F80_0000, 0x3F80_0000, 0, 0]
+        } else {
+            [0; 4]
+        };
     }
 
     let inv_z = ray.inv[kz];
@@ -1782,9 +1786,26 @@ fn ref_tri_intersect_ftz(
             ref_fmul(mode, ftz, inv_z, tz),
         ]
     };
-    let a = shear(va);
-    let b = shear(vb);
-    let c = shear(vc);
+    let mut a = shear(va);
+    let mut b = shear(vb);
+    let mut c = shear(vc);
+    let xy_exp = |x: u32| (x & 0x7F80_0000) >> 23;
+    let exp_m = xy_exp(a[0])
+        .max(xy_exp(a[1]))
+        .max(xy_exp(b[0]))
+        .max(xy_exp(b[1]))
+        .max(xy_exp(c[0]))
+        .max(xy_exp(c[1]));
+    if exp_m > 0 && exp_m < 97 {
+        let shift_bits = (127 - exp_m) << 23;
+        for v in [&mut a, &mut b, &mut c] {
+            for coord in &mut v[..2] {
+                if xy_exp(*coord) != 0 {
+                    *coord = coord.wrapping_add(shift_bits);
+                }
+            }
+        }
+    }
 
     let u = ref_fsub(
         mode,
@@ -1851,6 +1872,9 @@ fn ref_tri_intersect_ftz(
 
     let hit = all_fin && edges_ok && denom_nz && t_sign_ok && ext_nonneg && dist_ok;
     if tri_mode1 {
+        if !hit {
+            return [0x7F80_0000, 0x3F80_0000, 0, 0];
+        }
         let byte = (tri_id_word >> (8 * tri_idx)) & 0xFF;
         let sel = |src: u32| match src & 3 {
             0 => u,
