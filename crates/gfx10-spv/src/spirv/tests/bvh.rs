@@ -3698,6 +3698,28 @@ fn write_tri_node_bits(
     std::array::from_fn(|tag| (granule_idx << 3) | tag as u64)
 }
 
+/// Conditional exact power-of-two XY rescale matching `tri.rs` for tiny sheared
+/// coordinates (`0 < exp_m < 97`, i.e. `2^-126 <= max(|x|, |y|) < 2^-30`).
+fn ref_rescale_tri_xy(a: &mut [u32; 3], b: &mut [u32; 3], c: &mut [u32; 3]) {
+    let exp = |x: u32| (x & 0x7F80_0000) >> 23;
+    let exp_m = exp(a[0])
+        .max(exp(a[1]))
+        .max(exp(b[0]))
+        .max(exp(b[1]))
+        .max(exp(c[0]))
+        .max(exp(c[1]));
+    if exp_m > 0 && exp_m < 97 {
+        let shift_bits = (127 - exp_m) << 23;
+        for v in [a, b, c] {
+            for coord in &mut v[..2] {
+                if exp(*coord) != 0 {
+                    *coord = coord.wrapping_add(shift_bits);
+                }
+            }
+        }
+    }
+}
+
 /// Pure-Rust RFC 0017 §5.4–§5.6 triangle intersection oracle.
 fn ref_tri_intersect(
     spec: BvhSpec,
@@ -3801,7 +3823,11 @@ fn ref_tri_intersect(
         || non_fin(ray.inv[kz])
         || ref_is_zero(ray.inv[kz]);
     if t12_bad {
-        return [0, 0, 0, 0];
+        return if tri_mode1 {
+            [0x7F80_0000, 0x3F80_0000, 0, 0]
+        } else {
+            [0, 0, 0, 0]
+        };
     }
 
     let inv_z = ray.inv[kz];
@@ -3817,9 +3843,10 @@ fn ref_tri_intersect(
         let zs = ref_checked_mul(inv_z, tz);
         [xs, ys, zs]
     };
-    let a = shear(va);
-    let b = shear(vb);
-    let c = shear(vc);
+    let mut a = shear(va);
+    let mut b = shear(vb);
+    let mut c = shear(vc);
+    ref_rescale_tri_xy(&mut a, &mut b, &mut c);
 
     let u = ref_checked_sub(ref_checked_mul(b[0], c[1]), ref_checked_mul(b[1], c[0]));
     let v = ref_checked_sub(ref_checked_mul(c[0], a[1]), ref_checked_mul(c[1], a[0]));
@@ -3852,6 +3879,9 @@ fn ref_tri_intersect(
 
     let hit = all_fin && edges_ok && denom_nz && t_sign_ok && ext_nonneg && dist_ok;
     if tri_mode1 {
+        if !hit {
+            return [0x7F80_0000, 0x3F80_0000, 0, 0];
+        }
         let byte = (tri_id_word >> (8 * tri_idx)) & 0xFF;
         let sel = |src: u32| match src & 3 {
             0 => u,
@@ -3955,8 +3985,13 @@ fn naive_tri_intersect(
         || ref_is_nan(ray.inv[kz])
         || ref_is_inf(ray.inv[kz])
         || ref_is_zero(ray.inv[kz]);
+    let tri_mode1 = ((tsharp[3] >> 24) & 1) != 0;
     if any_bad_t12 {
-        return [0; 4];
+        return if tri_mode1 {
+            [0x7F80_0000, 0x3F80_0000, 0, 0]
+        } else {
+            [0; 4]
+        };
     }
 
     let inv_z = ray.inv[kz];
@@ -3972,6 +4007,9 @@ fn naive_tri_intersect(
         p[ti][1] = ref_checked_sub(dy, ref_checked_mul(sy, dz));
         p[ti][2] = ref_checked_mul(inv_z, dz);
     }
+    let [mut p0, mut p1, mut p2] = p;
+    ref_rescale_tri_xy(&mut p0, &mut p1, &mut p2);
+    p = [p0, p1, p2];
 
     let e0 = ref_checked_sub(
         ref_checked_mul(p[1][0], p[2][1]),
@@ -4010,7 +4048,10 @@ fn naive_tri_intersect(
         edges && sign && dist
     };
 
-    if ((tsharp[3] >> 24) & 1) != 0 {
+    if tri_mode1 {
+        if !hit {
+            return [0x7F80_0000, 0x3F80_0000, 0, 0];
+        }
         let b = (tri_id >> (tag * 8)) & 0xFF;
         let pick = |s: u32| [e0, e1, e2, 0][(s & 3) as usize];
         [t_scaled, det, pick(b), pick(b >> 2)]
@@ -4475,19 +4516,17 @@ fn software_bvh_triangle_differential_matrix_modes_0_and_1() {
     let inf_miss = ref_tri_intersect(spec, &mem, t_quad[0], cases[18].2, t_m0);
     assert_eq!(inf_miss[3], 0);
 
-    // 4. T1/T2 cases return exact [0, 0, 0, 0] in BOTH modes.
+    // 4. T1/T2 cases return [0; 4] in mode 0 and [+Inf, 1.0, 0, 0] in mode 1;
+    //    every miss (including T3 geometric/distance/degenerate/overflow) returns
+    //    [+Inf, 1.0, 0, 0] in mode 1.
     for &(name, ptr, ray) in &cases {
+        let m0 = ref_tri_intersect(spec, &mem, ptr, ray, t_m0);
+        let m1 = ref_tri_intersect(spec, &mem, ptr, ray, t_m1);
         if name.starts_with("t1_") || name.starts_with("t2_") {
-            assert_eq!(
-                ref_tri_intersect(spec, &mem, ptr, ray, t_m0),
-                [0; 4],
-                "{name} mode0"
-            );
-            assert_eq!(
-                ref_tri_intersect(spec, &mem, ptr, ray, t_m1),
-                [0; 4],
-                "{name} mode1"
-            );
+            assert_eq!(m0, [0; 4], "{name} mode0");
+            assert_eq!(m1, [0x7F80_0000, 0x3F80_0000, 0, 0], "{name} mode1");
+        } else if m0[3] == 0 {
+            assert_eq!(m1, [0x7F80_0000, 0x3F80_0000, 0, 0], "{name} mode1 miss");
         }
     }
 
@@ -5373,7 +5412,11 @@ fn ref_tri_intersect_native(
         || non_fin(ray.inv[kz])
         || ref_is_zero(ray.inv[kz]);
     if t12_bad {
-        return [0; 4];
+        return if tri_mode1 {
+            [0x7F80_0000, 0x3F80_0000, 0, 0]
+        } else {
+            [0; 4]
+        };
     }
 
     let f = f32::from_bits;
@@ -5386,15 +5429,24 @@ fn ref_tri_intersect_native(
         let tz = f(v[kz]) - f(ray.orig[kz]);
         [tx - sx * tz, ty - sy * tz, inv_z * tz]
     };
-    let a = shear(va);
-    let b = shear(vb);
-    let c = shear(vc);
+    let mut a_bits = shear(va).map(f32::to_bits);
+    let mut b_bits = shear(vb).map(f32::to_bits);
+    let mut c_bits = shear(vc).map(f32::to_bits);
+    ref_rescale_tri_xy(&mut a_bits, &mut b_bits, &mut c_bits);
+    let a = a_bits.map(f32::from_bits);
+    let b = b_bits.map(f32::from_bits);
+    let c = c_bits.map(f32::from_bits);
 
-    let u = ref_native_post((b[0] * c[1] - b[1] * c[0]).to_bits());
-    let v = ref_native_post((c[0] * a[1] - c[1] * a[0]).to_bits());
-    let w = ref_native_post((a[0] * b[1] - a[1] * b[0]).to_bits());
-    let t_denom = ref_native_post(((f(u) + f(v)) + f(w)).to_bits());
-    let t_num = ref_native_post(((f(u) * a[2] + f(v) * b[2]) + f(w) * c[2]).to_bits());
+    let u_raw = b[0] * c[1] - b[1] * c[0];
+    let v_raw = c[0] * a[1] - c[1] * a[0];
+    let w_raw = a[0] * b[1] - a[1] * b[0];
+    let t_denom_raw = (u_raw + v_raw) + w_raw;
+    let t_num_raw = (u_raw * a[2] + v_raw * b[2]) + w_raw * c[2];
+    let u = ref_native_post(u_raw.to_bits());
+    let v = ref_native_post(v_raw.to_bits());
+    let w = ref_native_post(w_raw.to_bits());
+    let t_denom = ref_native_post(t_denom_raw.to_bits());
+    let t_num = ref_native_post(t_num_raw.to_bits());
     let ext_canon = ref_canon(ray.extent);
     let max_t_num = ref_canon((f(ext_canon) * f(t_denom & 0x7FFF_FFFF)).to_bits());
 
@@ -5415,6 +5467,9 @@ fn ref_tri_intersect_native(
 
     let hit = all_fin && edges_ok && denom_nz && t_sign_ok && ext_nonneg && dist_ok;
     if tri_mode1 {
+        if !hit {
+            return [0x7F80_0000, 0x3F80_0000, 0, 0];
+        }
         let byte = (tri_id_word >> (8 * tri_idx)) & 0xFF;
         let sel = |src: u32| match src & 3 {
             0 => u,
@@ -6342,7 +6397,7 @@ fn bvh_telemetry_exact_counts_zero_bda_invalid_tags_and_exec_mask() {
 
     let (res_nan, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, tri_ptrs[0], ray_nan, tsharp_ok, false, false);
     assert_eq!(res_nan, [0, 0, 0, 0]);
-    assert_eq!(c, [0, 0, 1, 0, 0, 0, 0, 0], "tri T1 NaN still counts test, 0 hit");
+    assert_eq!(c, [0, 0, 1, 0, 0, 0, 1, 0], "tri T1 NaN counts test and tri_bad_or_degenerate");
 
     // Invalid tags 6 & 7, OOB pointer, and wrong T# type.
     for (label, ptr, ts) in [
@@ -6353,14 +6408,18 @@ fn bvh_telemetry_exact_counts_zero_bda_invalid_tags_and_exec_mask() {
     ] {
         let (res, c, _) = eval_telemetry_case(&mod_w32.words, &mem, telem_addr, ptr, ray_hit, ts, false, false);
         assert_eq!(res, [u32::MAX; 4], "{label} returns invalid");
-        assert_eq!(c, [0, 0, 0, 0, 0, 1, 0, 0], "{label} invalid_nodes=1");
+        assert_eq!(c, [0, 0, 0, 0, 0, 1, 0, 0], "{label} invalid_nodes=1, translate_invalid=0");
     }
 
-    // GuestVaHook returning 0 counts invalid_nodes=1 (bvh_base is outside the mapped window).
+    // GuestVaHook returning 0 counts both invalid_nodes=1 and translate_invalid_nodes=1.
     let zero_hook = rewrite_va_hook_rebase(&mod_hook.words, bvh_base + 0x0010_0000, 64, bvh_base);
     let (res_zh, c_zh, _) = eval_telemetry_case(&zero_hook, &mem, telem_addr, tri_ptrs[0], ray_hit, tsharp_ok, false, false);
     assert_eq!(res_zh, [u32::MAX; 4]);
-    assert_eq!(c_zh, [0, 0, 0, 0, 0, 1, 0, 0], "GuestVaHook returning 0 increments invalid_nodes");
+    assert_eq!(
+        c_zh,
+        [0, 0, 0, 0, 0, 1, 0, 1],
+        "GuestVaHook returning 0 increments invalid_nodes and translate_invalid_nodes"
+    );
 
     // Zero-BDA is a strict no-op (no writes at address 0..32).
     let (res_z, c_z, mem_z) = eval_telemetry_case(&mod_w32.words, &mem, 0, b32_ptr, ray_hit, tsharp_ok, false, false);
@@ -6413,4 +6472,321 @@ fn bvh_telemetry_exact_counts_zero_bda_invalid_tags_and_exec_mask() {
     run_spirv(&masked_mod.words, &mut env);
     let masked_counters: [u32; 8] = std::array::from_fn(|i| env.memory[&(telem_addr + i as u64 * 4)]);
     assert_eq!(masked_counters, [0; 8], "masked-off EXEC lane must not increment any counter");
+}
+
+#[test]
+fn software_bvh_tri_mode1_miss_sentinel_tiny_scale_and_telemetry_slots() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let (root, bindings) = build_telemetry_root();
+    let telem_opts = |float_mode: BvhFloatMode| {
+        software_options(spec)
+            .with_bvh_float_mode(float_mode)
+            .with_bvh_telemetry(BvhTelemetry::CountersAt {
+                field: 1,
+                lo_dword: 0,
+            })
+    };
+
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let mod_checked = emit_compute_root_with(
+        &prog,
+        &no_io(),
+        &root,
+        &bindings,
+        [32, 1, 1],
+        0,
+        telem_opts(BvhFloatMode::CheckedPortable),
+    )
+    .expect("emit checked telemetry");
+    validate_vulkan_spirv("bvh_g233_checked", &mod_checked.words);
+
+    let mod_native = emit_compute_root_with(
+        &prog,
+        &no_io(),
+        &root,
+        &bindings,
+        [32, 1, 1],
+        0,
+        telem_opts(BvhFloatMode::NativeFloatPreserve),
+    )
+    .expect("emit native telemetry");
+    validate_vulkan_spirv("bvh_g233_native", &mod_native.words);
+
+    let mod_hook = emit_compute_root_with(
+        &prog,
+        &no_io(),
+        &root,
+        &bindings,
+        [32, 1, 1],
+        0,
+        telem_opts(BvhFloatMode::CheckedPortable)
+            .with_bvh_address_mode(BvhAddressMode::GuestVaHook),
+    )
+    .expect("emit hook telemetry");
+    validate_vulkan_spirv("bvh_g233_hook", &mod_hook.words);
+
+    let bvh_base = 0x0000_0001_0000_0000u64;
+    let telem_addr = 0x0000_0004_0000_0000u64;
+    let mut mem = BTreeMap::new();
+
+    // Granule 0: normal O(1) triangle (tag 0: v0=(0,0,1), v1=(2,0,1), v2=(0,2,1), I_SRC=1, J_SRC=2).
+    let tri_o1 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        0,
+        [
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [0.0, 2.0, 1.0],
+            [2.0, 2.0, 1.0],
+            [0.0; 3],
+        ],
+        0x0000_0909,
+    );
+
+    // Granule 1: tiny-scale 2^-113 quantized BLAS triangle quad (tags 0 and 1 share edge v1-v2).
+    let s113 = f32::from_bits((127 - 113) << 23); // exact 2^-113
+    let inv113 = f32::from_bits((127 + 113) << 23); // exact 2^+113
+    let tri_113 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        1,
+        [
+            [0.0, 0.0, s113],
+            [2.0 * s113, 0.0, s113],
+            [0.0, 2.0 * s113, s113],
+            [3.0 * s113, 3.0 * s113, s113], // different exp_m from tag 0 to stress watertightness
+            [0.0; 3],
+        ],
+        0x0000_0909,
+    );
+
+    // Granule 2: tiny-scale 2^-64 and 2^-120 triangles (tag 0 uses 2^-64, granule 3 uses 2^-120).
+    let s64 = f32::from_bits((127 - 64) << 23);
+    let inv64 = f32::from_bits((127 + 64) << 23);
+    let tri_64 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        2,
+        [
+            [0.0, 0.0, s64],
+            [2.0 * s64, 0.0, s64],
+            [0.0, 2.0 * s64, s64],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x0000_0009,
+    );
+    let s120 = f32::from_bits((127 - 120) << 23);
+    let inv120 = f32::from_bits((127 + 120) << 23);
+    let tri_120 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        3,
+        [
+            [0.0, 0.0, s120],
+            [2.0 * s120, 0.0, s120],
+            [0.0, 2.0 * s120, s120],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x0000_0009,
+    );
+
+    // Granule 4: all-zero degenerate triangle (v0 = v1 = v2 = 0).
+    let tri_zero = write_tri_node(&mut mem, bvh_base, 4, [[0.0; 3]; 5], 0x0000_0009);
+
+    let t_m0 = make_bvh_tsharp_mode(bvh_base, 15, 0, true, false, 8);
+    // Include big_page bit (bit 27 -> 0x0800_0000) + tri_mode1 (bit 24 -> 0x0100_0000) => t3 = 0x8900_0000 | size_hi
+    let mut t_m1 = make_bvh_tsharp_mode(bvh_base, 15, 0, true, true, 8);
+    t_m1[3] |= 1u32 << 27;
+
+    let mode1_miss_sentinel = [0x7F80_0000u32, 0x3F80_0000, 0, 0];
+
+    // 1. tri_mode1 hit vs miss sentinel across CheckedPortable and NativeFloatPreserve.
+    let ray_o1_hit = TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+    let ray_o1_miss_geo = TestRay::from_f32(10.0, [5.0, 5.0, 0.0], [0.0, 0.0, 1.0]);
+    let ray_o1_miss_behind = TestRay::from_f32(10.0, [0.5, 0.5, 2.0], [0.0, 0.0, 1.0]);
+    let ray_o1_miss_extent = TestRay::from_f32(0.5, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+    let ray_o1_parallel = TestRay::from_f32(10.0, [0.5, 0.5, 1.0], [1.0, 0.0, 0.0]);
+    let ray_t1_nan = TestRay::from_f32(f32::NAN, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+    let ray_t2_zero_dir =
+        TestRay::from_f32_with_inv(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+
+    for (label, words) in [
+        ("checked", &mod_checked.words),
+        ("native", &mod_native.words),
+    ] {
+        // Hit in mode 1 returns exact (t_num, t_denom, u, v) with t=1.0, u=0.25, v=0.25.
+        let (hit_m1, c_hit, _) =
+            eval_telemetry_case(words, &mem, telem_addr, tri_o1[0], ray_o1_hit, t_m1, false, false);
+        assert_eq!(f32::from_bits(hit_m1[0]) / f32::from_bits(hit_m1[1]), 1.0, "{label} m1 hit t");
+        assert_eq!(f32::from_bits(hit_m1[2]) / f32::from_bits(hit_m1[1]), 0.25, "{label} m1 hit u");
+        assert_eq!(f32::from_bits(hit_m1[3]) / f32::from_bits(hit_m1[1]), 0.25, "{label} m1 hit v");
+        assert_eq!(c_hit, [0, 0, 1, 1, 0, 0, 0, 0], "{label} o1 hit counters");
+
+        // Geometric / behind / extent misses: mode 1 returns [+Inf, 1.0, 0, 0], slot [6] stays 0.
+        for (miss_name, ray) in [
+            ("geo_miss", ray_o1_miss_geo),
+            ("behind_miss", ray_o1_miss_behind),
+            ("extent_miss", ray_o1_miss_extent),
+        ] {
+            let (res_m1, c_m1, _) =
+                eval_telemetry_case(words, &mem, telem_addr, tri_o1[0], ray, t_m1, false, false);
+            assert_eq!(res_m1, mode1_miss_sentinel, "{label} {miss_name} mode1 sentinel");
+            assert_eq!(c_m1, [0, 0, 1, 0, 0, 0, 0, 0], "{label} {miss_name} slot[6]=0");
+        }
+
+        // Degenerate / parallel / T1 / T2 misses: mode 1 returns [+Inf, 1.0, 0, 0], slot [6] == 1!
+        for (bad_name, ptr, ray) in [
+            ("all_zero_tri", tri_zero[0], ray_o1_hit),
+            ("parallel_ray", tri_o1[0], ray_o1_parallel),
+            ("t1_nan", tri_o1[0], ray_t1_nan),
+            ("t2_zero_dir", tri_o1[0], ray_t2_zero_dir),
+        ] {
+            let (res_m1, c_m1, _) =
+                eval_telemetry_case(words, &mem, telem_addr, ptr, ray, t_m1, false, false);
+            assert_eq!(res_m1, mode1_miss_sentinel, "{label} {bad_name} mode1 sentinel");
+            assert_eq!(
+                c_m1,
+                [0, 0, 1, 0, 0, 0, 1, 0],
+                "{label} {bad_name} increments tri_bad_or_degenerate"
+            );
+            // Mode 0 preserves hit_status=0 and [0;4] on T1/T2.
+            let (res_m0, c_m0, _) =
+                eval_telemetry_case(words, &mem, telem_addr, ptr, ray, t_m0, false, false);
+            assert_eq!(res_m0[3], 0, "{label} {bad_name} mode0 miss");
+            if bad_name.starts_with("t1_") || bad_name.starts_with("t2_") {
+                assert_eq!(res_m0, [0; 4], "{label} {bad_name} mode0 T1/T2 zeros");
+            }
+            assert_eq!(
+                c_m0,
+                [0, 0, 1, 0, 0, 0, 1, 0],
+                "{label} {bad_name} mode0 increments tri_bad_or_degenerate"
+            );
+        }
+
+        // 2. Tiny-scale 2^-113 quantized BLAS (scaled ray: orig/dir ~ 2^-113, inv ~ 2^+113).
+        let ray_113_hit = TestRay::from_f32_with_inv(
+            10.0,
+            [0.5 * s113, 0.5 * s113, 0.0],
+            [0.0, 0.0, s113],
+            [f32::INFINITY, f32::INFINITY, inv113],
+        );
+        let ray_113_oblique = TestRay::from_f32_with_inv(
+            10.0,
+            [0.25 * s113, 0.25 * s113, 0.0],
+            [0.5 * s113, 0.25 * s113, s113],
+            [2.0 * inv113, 4.0 * inv113, inv113],
+        );
+        let ray_113_unit_dir = TestRay::from_f32(
+            10.0 * s113,
+            [0.5 * s113, 0.5 * s113, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let ray_113_miss = TestRay::from_f32_with_inv(
+            10.0,
+            [3.0 * s113, 3.0 * s113, 0.0],
+            [0.0, 0.0, s113],
+            [f32::INFINITY, f32::INFINITY, inv113],
+        );
+        let ray_64_hit = TestRay::from_f32_with_inv(
+            10.0,
+            [0.5 * s64, 0.5 * s64, 0.0],
+            [0.0, 0.0, s64],
+            [f32::INFINITY, f32::INFINITY, inv64],
+        );
+        let ray_120_hit = TestRay::from_f32_with_inv(
+            10.0,
+            [0.5 * s120, 0.5 * s120, 0.0],
+            [0.0, 0.0, s120],
+            [f32::INFINITY, f32::INFINITY, inv120],
+        );
+
+        for (scale_name, ptr, ray, want_t, want_u, want_v) in [
+            ("scale_2^-113_axis", tri_113[0], ray_113_hit, 1.0f32, 0.25f32, 0.25f32),
+            ("scale_2^-113_oblique", tri_113[0], ray_113_oblique, 1.0, 0.375, 0.25),
+            ("scale_2^-113_unit_dir", tri_113[0], ray_113_unit_dir, s113, 0.25, 0.25),
+            ("scale_2^-64", tri_64[0], ray_64_hit, 1.0, 0.25, 0.25),
+            ("scale_2^-120", tri_120[0], ray_120_hit, 1.0, 0.25, 0.25),
+        ] {
+            let (r_m0, c_m0, _) =
+                eval_telemetry_case(words, &mem, telem_addr, ptr, ray, t_m0, false, false);
+            assert_eq!(r_m0[3], 1, "{label} {scale_name} mode0 must hit");
+            assert_eq!(c_m0, [0, 0, 1, 1, 0, 0, 0, 0], "{label} {scale_name} tri_hits=1");
+            let (r_m1, c_m1, _) =
+                eval_telemetry_case(words, &mem, telem_addr, ptr, ray, t_m1, false, false);
+            assert_eq!(c_m1, [0, 0, 1, 1, 0, 0, 0, 0], "{label} {scale_name} m1 tri_hits=1");
+            let t = f32::from_bits(r_m1[0]) / f32::from_bits(r_m1[1]);
+            let u = f32::from_bits(r_m1[2]) / f32::from_bits(r_m1[1]);
+            let v = f32::from_bits(r_m1[3]) / f32::from_bits(r_m1[1]);
+            assert_eq!(t, want_t, "{label} {scale_name} t");
+            assert_eq!(u, want_u, "{label} {scale_name} u");
+            assert_eq!(v, want_v, "{label} {scale_name} v");
+            // Matches Rust oracle bit-for-bit.
+            assert_eq!(r_m1, ref_tri_intersect(spec, &mem, ptr, ray, t_m1), "{label} {scale_name}");
+        }
+
+        // Tiny-scale miss in mode 1 returns [+Inf, 1.0, 0, 0] with tri_hits=0, slot[6]=0.
+        let (r_113_miss, c_113_miss, _) = eval_telemetry_case(
+            words,
+            &mem,
+            telem_addr,
+            tri_113[0],
+            ray_113_miss,
+            t_m1,
+            false,
+            false,
+        );
+        assert_eq!(r_113_miss, mode1_miss_sentinel, "{label} 2^-113 miss sentinel");
+        assert_eq!(c_113_miss, [0, 0, 1, 0, 0, 0, 0, 0], "{label} 2^-113 miss counters");
+
+        // Shared-edge watertightness at 2^-113 scale across tags 0 and 1 (different exp_m).
+        for step in 1..16u32 {
+            let f = step as f32 / 16.0;
+            let px = (2.0 * f) * s113;
+            let py = (2.0 * (1.0 - f)) * s113;
+            let edge_ray = TestRay::from_f32_with_inv(
+                10.0,
+                [px, py, 0.0],
+                [0.0, 0.0, s113],
+                [f32::INFINITY, f32::INFINITY, inv113],
+            );
+            let (r0, _, _) =
+                eval_telemetry_case(words, &mem, telem_addr, tri_113[0], edge_ray, t_m0, false, false);
+            let (r1, _, _) =
+                eval_telemetry_case(words, &mem, telem_addr, tri_113[1], edge_ray, t_m0, false, false);
+            assert!(
+                r0[3] == 1 || r1[3] == 1,
+                "{label} 2^-113 shared-edge crack at step {step}"
+            );
+        }
+    }
+
+    // 3. Telemetry slot [7] (`translate_invalid_nodes`) splits GuestVaHook==0 from tag-6/7/OOB.
+    let zero_hook = rewrite_va_hook_rebase(&mod_hook.words, bvh_base + 0x0010_0000, 64, bvh_base);
+    let (res_unmapped, c_unmapped, _) = eval_telemetry_case(
+        &zero_hook,
+        &mem,
+        telem_addr,
+        tri_o1[0],
+        ray_o1_hit,
+        t_m1,
+        false,
+        false,
+    );
+    assert_eq!(res_unmapped, [u32::MAX; 4]);
+    assert_eq!(
+        c_unmapped,
+        [0, 0, 0, 0, 0, 1, 0, 1],
+        "unmapped VA via GuestVaHook==0 increments both invalid_nodes and translate_invalid_nodes"
+    );
+    let (res_tag6, c_tag6, _) =
+        eval_telemetry_case(&zero_hook, &mem, telem_addr, 6u64, ray_o1_hit, t_m1, false, false);
+    assert_eq!(res_tag6, [u32::MAX; 4]);
+    assert_eq!(
+        c_tag6,
+        [0, 0, 0, 0, 0, 1, 0, 0],
+        "tag 6 hits invalid_blk only: invalid_nodes=1, translate_invalid_nodes=0"
+    );
 }

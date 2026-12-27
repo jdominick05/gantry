@@ -658,10 +658,18 @@ out-of-range and treated as `Model` zero or clamped in BV3). The four result
 words are `u32` values: the primitives' words, so a zero is `0x00000000` (never
 `0x80000000`), a NaN is the one canonical NaN `0x7FC00000`, an infinity is
 `0x7F800000` or `0xFF800000`, and every other word is a finite normal `f32`'s
-bits. A miss returns the computed words with `hit_status = 0`, except that a
-miss decided by T1 or T2 returns `0x00000000` in the `t_num`, `t_denom`,
-`I_num` and `J_num` positions; the guide does not say a miss defines any of
-them (Q-7).
+bits. In return mode 0, a miss returns the computed words with `hit_status = 0`,
+except that a miss decided by T1 or T2 returns `0x00000000` in all four words.
+In return mode 1, because there is no `hit_status` dword and shaders test
+`0.0 <= t_num / t_denom < extent` without inspecting barycentrics, any miss
+(whether T1/T2 or T3) returns `{+Inf, 1.0, 0.0, 0.0}`
+(`[0x7F80_0000, 0x3F80_0000, 0, 0]`). Before computing the degree-2 edge
+functions `U`, `V`, `W`, when the maximum biased exponent `exp_m` of the six
+sheared XY coordinates satisfies `0 < exp_m < 97` (`max(|x|, |y|) < 2^-30`),
+those six coordinates are rescaled by the exact power of two `2^(127 - exp_m)`
+(leaving `z` unscaled and normal/large scales `exp_m >= 97` bit-identical) so
+tiny quantized BLAS coordinates (such as `2^-113`) do not underflow edge
+products to zero while keeping all ratios, signs, and watertightness invariant.
 
 ### 5.5 Rounding and precision
 
@@ -766,9 +774,9 @@ hit.
 
 | Rule | Condition | Effect |
 |---|---|---|
-| T1 | a NaN in `extent`, the origin, the direction, `ray_inv_dir`'s dominant component, or any vertex coordinate | `hit_status = 0` and the four words `0x00000000` |
+| T1 | a NaN in `extent`, the origin, the direction, `ray_inv_dir`'s dominant component, or any vertex coordinate | mode 0: `hit_status = 0` and `[0; 4]`; mode 1: `[+Inf, 1.0, 0.0, 0.0]` |
 | T2 | an Inf in the origin, the direction or a vertex coordinate, or a dominant-axis `ray_inv_dir` that is Inf or Zero (a zero or denormal direction) | the same |
-| T3 | otherwise | the chain of checked primitives of section 5.4; a NaN word, or an Inf word anywhere but the upper bound of the distance test, at a decision (a sign, a zero test, a comparison) makes `hit_status = 0`; an Inf word as that bound passes a finite `|t_num|`; the result words are the chain's words |
+| T3 | otherwise | the chain of checked primitives of section 5.4 (with conditional power-of-two XY rescale for tiny scales `0 < exp_m < 97`); a NaN word, or an Inf word anywhere but the upper bound of the distance test, at a decision (a sign, a zero test, a comparison) makes `hit_status = 0`; an Inf word as that bound passes a finite `|t_num|`; mode 0 returns the chain's words with `hit_status`, and mode 1 returns `[+Inf, 1.0, 0.0, 0.0]` on miss |
 
 The `ray_inv_dir` components of the two non-dominant axes are not read by the
 triangle test, so an axis-parallel ray, whose reciprocals are infinite there,
@@ -1346,8 +1354,8 @@ When `bda != 0` and the lane is EXEC-active, the helper increments a fixed
 | 3 | 12 | `tri_hits`: triangle node tests where `hit` is true |
 | 4 | 16 | `box_hits`: non-empty box child slab tests that hit |
 | 5 | 20 | `invalid_nodes`: active lanes reaching `invalid_blk` (OOB, wrong T# type, tags `6`/`7`) or `GuestVaHook` returning `0` |
-| 6 | 24 | `reserved0` (deferred traversal depth slot) |
-| 7 | 28 | `reserved1` (deferred traversal depth slot) |
+| 6 | 24 | `tri_bad_or_degenerate`: active lanes in `tri_tests` where T1/T2 input guards failed or `t_denom == 0.0` |
+| 7 | 28 | `translate_invalid_nodes`: active lanes where `GuestVaHook` returned `0` (a subset of `invalid_nodes`) |
 
 Passing a `0` BDA is a strict no-op (zero atomic writes). Masked-off EXEC lanes
 never increment any counter. `texload --bvh --bvh-telemetry` verifies exact

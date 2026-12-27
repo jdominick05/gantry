@@ -333,6 +333,7 @@ impl StageEmit<'_> {
                 writer.op(OP_LABEL, &[translate_invalid_blk]);
                 if let Some(((add_fn, bda), ok)) = telem_ctx {
                     self.bvh_telem_inc(writer, add_fn, bda, ku64(20), ok);
+                    self.bvh_telem_inc(writer, add_fn, bda, ku64(28), ok);
                 }
                 let trans_invalid_res = writer.id();
                 writer.op(
@@ -748,7 +749,7 @@ impl StageEmit<'_> {
         id
     }
 
-    fn bvh_umax(&self, writer: &mut Writer, a: u32, b: u32) -> u32 {
+    pub(super) fn bvh_umax(&self, writer: &mut Writer, a: u32, b: u32) -> u32 {
         let id = writer.id();
         writer.op(
             OP_EXT_INST,
