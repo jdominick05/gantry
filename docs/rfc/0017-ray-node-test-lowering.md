@@ -543,7 +543,9 @@ operation never sees a special value (D7).
 
 **Test (Model).** For each child with bounds `[lo, hi]` per axis, and the ray
 `(o, inv, extent)`, after the input rules R1 and R2 of section 5.6 have not
-decided a miss:
+decided a miss and the box is not inverted (`key(canon(lo[a])) > key(canon(hi[a]))`
+on any axis `a` rejects the child as a miss, while equal canonical bounds such as
+`[+0.0, -0.0]` remain valid zero-thickness boxes):
 
 ```
 for each axis a:  t0 = mul(sub(lo[a], o[a]), inv[a]);  t1 = mul(sub(hi[a], o[a]), inv[a])
@@ -1343,8 +1345,8 @@ per-module software BVH intersection counters:
   trailing `u64` parameter to the software BVH helper.
 
 When `bda != 0` and the lane is EXEC-active, the helper increments a fixed
-`u32[8]` counter block via Device-scope relaxed `OpAtomicIAdd` (reusing
-`guarded_phys_atomic_helper`):
+`u32[16]` (`64`-byte) counter block via Device-scope relaxed `OpAtomicIAdd`
+(reusing `guarded_phys_atomic_helper`):
 
 | Slot | Byte offset | Meaning |
 |---:|---:|---|
@@ -1356,9 +1358,23 @@ When `bda != 0` and the lane is EXEC-active, the helper increments a fixed
 | 5 | 20 | `invalid_nodes`: active lanes reaching `invalid_blk` (OOB, wrong T# type, tags `6`/`7`) or `GuestVaHook` returning `0` |
 | 6 | 24 | `tri_bad_or_degenerate`: active lanes in `tri_tests` where T1/T2 input guards failed or `t_denom == 0.0` |
 | 7 | 28 | `translate_invalid_nodes`: active lanes where `GuestVaHook` returned `0` (a subset of `invalid_nodes`) |
+| 8 | 32 | `box_inverted_bounds_rejected`: non-empty box child tests with valid ray and non-NaN bounds rejected because canonical `min > max` on at least one axis |
+| 9 | 36 | `box_hit_child_box`: `box_hits` whose child pointer tag matches `box16_node_type` or `box_node_type` |
+| 10 | 40 | `box_hit_child_tri`: `box_hits` whose child pointer tag lies in `tri_node_type..tri_node_type + 4` |
+| 11 | 44 | `box_hit_child_instance`: `box_hits` whose child pointer tag is `6` (using `type_shift` and `type_mask`) |
+| 12 | 48 | `box_hit_child_other`: `box_hits` whose child pointer tag is none of box, triangle, or instance |
+| 13 | 52 | `box_nan_bounds_rejected`: non-empty box child tests with valid ray rejected because at least one bound is NaN |
+| 14 | 56 | `box_ray_bad_rejected`: non-empty box child tests rejected by R1 ray input guards |
+| 15 | 60 | `box_miss_slab`: non-empty box child tests with valid ray and valid non-inverted bounds that missed the slab test |
+
+The box outcome and hit-child counters satisfy exact partition invariants:
+- `box_hits + box_miss_slab + box_inverted_bounds_rejected + box_nan_bounds_rejected + box_ray_bad_rejected == box16_tests + box32_tests`
+- `box_hit_child_box + box_hit_child_tri + box_hit_child_instance + box_hit_child_other == box_hits`
 
 Passing a `0` BDA is a strict no-op (zero atomic writes). Masked-off EXEC lanes
 never increment any counter. `texload --bvh --bvh-telemetry` verifies exact
-GPU counter readbacks against synthetic `box16`, `box32`, triangle hit/miss/NaN,
-invalid tag `6`/`7`, OOB, wrong T# type, and zero-BDA cases with zero Vulkan
-validation errors.
+GPU counter readbacks against synthetic `box16`, `box32` (including inverted
+`[+65504, -65504]` / `[+FLT_MAX, -FLT_MAX]` bounds, NaN bounds, degenerate
+boxes, negative and parallel rays, and all four child-tag classes), triangle
+hit/miss/NaN, invalid tag `6`/`7`, OOB, wrong T# type, and zero-BDA cases with
+zero Vulkan validation errors.

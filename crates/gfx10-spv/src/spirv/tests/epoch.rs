@@ -363,7 +363,7 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
     GoldenFixture {
         name: "bvh_software",
         epoch_const: "SPIRV_BVH_EPOCH",
-        expected_digest: 0xd8af_6baa_c747_f170,
+        expected_digest: 0x4497_a873_979f_7f7c,
         emit: emit_bvh_software_fixture,
     },
 ];

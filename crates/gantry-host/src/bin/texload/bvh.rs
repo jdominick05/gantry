@@ -1370,7 +1370,7 @@ fn ref_f16_to_f32_bits(h: u16) -> u32 {
     }
 }
 
-fn f32_to_f16(v: f32) -> u16 {
+pub(super) fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
@@ -1602,7 +1602,9 @@ fn ref_box_intersect(
                 ref_f16_to_f32_bits((w2 >> 16) as u16),
             ]
         };
-        if ray_bad || bounds.iter().any(|&b| ref_is_nan(b)) {
+        let bounds_inverted =
+            (0..3).any(|a| ref_key(ref_canon(bounds[a])) > ref_key(ref_canon(bounds[a + 3])));
+        if ray_bad || bounds.iter().any(|&b| ref_is_nan(b)) || bounds_inverted {
             continue;
         }
         let mut tnear = KEY_POS_ZERO;

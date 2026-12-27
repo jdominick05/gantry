@@ -1,12 +1,16 @@
-//! Opt-in `BvhTelemetry` GPU proof (`texload --bvh --bvh-telemetry`, #218):
-//! runs synthetic `box16`, `box32`, triangle hit/miss/NaN, invalid tag `6`/`7`,
-//! OOB pointer, wrong T# type, and zero-BDA no-op rays with a zeroed `u32[8]`
-//! atomic counter buffer, verifying exact readback counts against known
-//! expectations with zero Vulkan validation errors.
+//! Opt-in `BvhTelemetry` GPU proof (`texload --bvh --bvh-telemetry`, #218, #235):
+//! runs synthetic `box16`, `box32` (including inverted `[+65504, -65504]` and
+//! `[+FLT_MAX, -FLT_MAX]` bounds, single-axis inverted bounds, NaN+inverted
+//! bounds, degenerate `[+0.0, -0.0]` and point boxes, negative/parallel rays,
+//! bad rays, and all four hit child-tag classes), triangle hit/miss/NaN,
+//! invalid tag `6`/`7`, OOB pointer, wrong T# type, and zero-BDA no-op rays
+//! with a zeroed `u32[16]` atomic counter buffer, verifying exact readback
+//! counts on all 16 slots and both partition invariants with zero Vulkan
+//! validation errors.
 
 use super::{
-    f16_aabb, f32_aabb, make_tsharp, put_box16, put_box32, put_tri_node, Ray, BVH32_A32_WORDS,
-    DEADLINE_NS, LANES, OUT_BYTES_16, RAY_BUF_BYTES,
+    f16_aabb, f32_aabb, f32_to_f16, make_tsharp, put_box16, put_box32, put_tri_node, Ray,
+    BVH32_A32_WORDS, DEADLINE_NS, LANES, OUT_BYTES_16, RAY_BUF_BYTES,
 };
 use anyhow::{anyhow, ensure, Result};
 use gantry_host_api::command::{
@@ -26,8 +30,8 @@ use gfx10_spv::spirv::{
     RootShape, SgprBinding,
 };
 
-const TELEM_BYTES: u64 = 32; // u32[8]
-const TELEM_GRANULES: usize = 8;
+const TELEM_BYTES: u64 = 64; // u32[16]
+const TELEM_GRANULES: usize = 12;
 const TELEM_ALLOC_BYTES: u64 = (TELEM_GRANULES * 64 + 256) as u64;
 
 pub(super) fn run_telemetry_proof(
@@ -148,35 +152,68 @@ pub(super) fn run_telemetry_proof(
     ))?;
 
     // Synthetic BVH in device memory:
-    //   granule 0: box16 (2 non-empty children: slot 0 hits, slot 2 misses; 2 empty u32::MAX)
-    //   granule 2: box32 (3 non-empty children: slots 0 & 2 hit, slot 3 misses; 1 empty u32::MAX)
-    //   granule 4: triangle node (tag 0 at z = 2.0)
+    //   granule 0:    box16 mix (3 non-empty: box hit, inst hit, slab miss; 1 empty u32::MAX)
+    //   granule 1:    box16 inverted/degen/NaN (all-axis [+65504,-65504], X-inv, [+0,-0] degen, NaN)
+    //   granule 2..3: box32 mix (4 non-empty: tri hit, box hit, other hit, slab miss)
+    //   granule 4..5: box32 inverted/degen/NaN (all-axis [+FLT_MAX,-FLT_MAX], Z-inv, point, NaN+Y-inv)
+    //   granule 6:    triangle node (tag 0 at z = 2.0)
     let mut words = vec![0x5A5A_5A5Au32; TELEM_GRANULES * 16];
-    let b16_ptr = put_box16(
+    let b16_mix = put_box16(
         &mut words,
         0,
-        [0x105, u32::MAX, 0x205, u32::MAX],
+        [0x105, u32::MAX, 0x206, 0x305],
         [
             f16_aabb([0.0, 0.0, 1.0], [1.0, 1.0, 2.0]),
             f16_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            f16_aabb([0.0, 0.0, 2.0], [1.0, 1.0, 3.0]),
             f16_aabb([5.0, 5.0, 1.0], [6.0, 6.0, 2.0]),
-            f16_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
         ],
     );
-    let b32_ptr = put_box32(
+    let b16_inv_edge = put_box16(
+        &mut words,
+        1,
+        [0x404, 0x405, 0x400, 0x407],
+        [
+            f16_aabb([65504.0, 65504.0, 65504.0], [-65504.0, -65504.0, -65504.0]),
+            f16_aabb([2.0, 0.0, 1.0], [-2.0, 1.0, 2.0]),
+            (
+                [0x0000, 0x0000, f32_to_f16(1.0)],
+                [0x8000, 0x8000, f32_to_f16(2.0)],
+            ),
+            ([0x7E01, 0x0000, 0x0000], [0x3C00, 0x3C00, 0x4400]),
+        ],
+    );
+    let b32_mix = put_box32(
         &mut words,
         2,
-        [0x100, u32::MAX, 0x200, 0x300],
+        [0x100, 0x204, 0x307, 0x405],
         [
             f32_aabb([-1.0, -1.0, 1.0], [2.0, 2.0, 5.0]),
-            f32_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
             f32_aabb([0.0, 0.0, 2.0], [1.0, 1.0, 4.0]),
+            f32_aabb([0.0, 0.0, 3.0], [1.0, 1.0, 5.0]),
             f32_aabb([9.0, 9.0, 1.0], [10.0, 10.0, 2.0]),
+        ],
+    );
+    let b32_inv_edge = put_box32(
+        &mut words,
+        4,
+        [0x505, 0x506, 0x506, 0x501],
+        [
+            f32_aabb(
+                [f32::MAX, f32::MAX, f32::MAX],
+                [-f32::MAX, -f32::MAX, -f32::MAX],
+            ),
+            f32_aabb([0.0, 0.0, 3.0], [1.0, 1.0, 1.0]),
+            f32_aabb([0.5, 0.5, 2.0], [0.5, 0.5, 2.0]),
+            (
+                [0x7FC0_0001, 2.0f32.to_bits(), 1.0f32.to_bits()],
+                [1.0f32.to_bits(), (-2.0f32).to_bits(), 2.0f32.to_bits()],
+            ),
         ],
     );
     let tri_ptrs = put_tri_node(
         &mut words,
-        4,
+        6,
         [
             [0.0, 0.0, 2.0].map(f32::to_bits),
             [2.0, 0.0, 2.0].map(f32::to_bits),
@@ -251,29 +288,46 @@ pub(super) fn run_telemetry_proof(
     host.wait_fence(init_fence, 1, Some(DEADLINE_NS))?;
 
     let ray_hit = Ray::new(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+    let ray_par_neg = Ray::with_inv(
+        10.0,
+        [0.0, 0.0, 5.0],
+        [0.0, 0.0, -1.0],
+        [f32::INFINITY, f32::NEG_INFINITY, -1.0],
+    );
+    let ray_neg_pt = Ray::with_inv(
+        10.0,
+        [0.5, 0.5, 4.0],
+        [0.0, 0.0, -1.0],
+        [f32::INFINITY, f32::NEG_INFINITY, -1.0],
+    );
     let ray_miss = Ray::new(10.0, [10.0, 10.0, 0.0], [0.0, 0.0, 1.0]);
     let ray_nan = Ray::new(f32::NAN, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
     let tsharp_ok = make_tsharp(bvh_base, (TELEM_GRANULES - 1) as u64, 0, true, false, 8);
     let tsharp_bad = make_tsharp(bvh_base, (TELEM_GRANULES - 1) as u64, 0, true, false, 4);
 
-    // 64-lane mix with exact expected counters:
-    //   lanes  0..8  (8):  box16 (2 non-empty, 1 hit)       -> box16+=16, box_hits+=8
-    //   lanes  8..24 (16): box32 (3 non-empty, 2 hits)      -> box32+=48, box_hits+=32
-    //   lanes 24..40 (16): tri hit                          -> tri_tests+=16, tri_hits+=16
-    //   lanes 40..48 (8):  tri miss                         -> tri_tests+=8
-    //   lanes 48..52 (4):  tri T1 NaN                       -> tri_tests+=4, tri_bad_or_degenerate+=4
-    //   lanes 52..56 (4):  invalid tag 6                    -> invalid+=4
-    //   lanes 56..60 (4):  invalid tag 7                    -> invalid+=4
-    //   lanes 60..64 (4):  OOB pointer (past size_42)       -> invalid+=4
-    // Total: [box16=16, box32=48, tri_tests=28, tri_hits=16, box_hits=40, invalid=12, tri_bad_or_degenerate=4, translate_invalid=0]
+    // 64-lane mix with exact expected u32[16] counters:
+    //   lanes  0..8  (8): b16_mix + ray_hit        -> box16+=24, hits+=16 (box+=8, inst+=8), slab_miss+=8
+    //   lanes  8..16 (8): b16_inv_edge + par_neg   -> box16+=32, hits+=8 (tri+=8), inv+=16, nan+=8
+    //   lanes 16..24 (8): b32_mix + ray_hit        -> box32+=32, hits+=24 (tri+=8, box+=8, other+=8), slab_miss+=8
+    //   lanes 24..32 (8): b32_inv_edge + neg_pt    -> box32+=32, hits+=8 (inst+=8), inv+=16, nan+=8
+    //   lanes 32..36 (4): b32_mix + ray_nan        -> box32+=16, ray_bad+=16
+    //   lanes 36..44 (8): tri hit                  -> tri_tests+=8, tri_hits+=8
+    //   lanes 44..48 (4): tri miss                 -> tri_tests+=4
+    //   lanes 48..52 (4): tri T1 NaN               -> tri_tests+=4, tri_bad_or_degenerate+=4
+    //   lanes 52..56 (4): invalid tag 6            -> invalid+=4
+    //   lanes 56..60 (4): invalid tag 7            -> invalid+=4
+    //   lanes 60..64 (4): OOB pointer              -> invalid+=4
     let mut ray_words = vec![0u32; LANES as usize * 16];
     let oob_ptr = ((TELEM_GRANULES as u64) << 3) | 5;
     for lane in 0..LANES as usize {
         let (ptr, ray) = match lane {
-            0..8 => (b16_ptr, ray_hit),
-            8..24 => (b32_ptr, ray_hit),
-            24..40 => (tri_ptrs[0], ray_hit),
-            40..48 => (tri_ptrs[0], ray_miss),
+            0..8 => (b16_mix, ray_hit),
+            8..16 => (b16_inv_edge, ray_par_neg),
+            16..24 => (b32_mix, ray_hit),
+            24..32 => (b32_inv_edge, ray_neg_pt),
+            32..36 => (b32_mix, ray_nan),
+            36..44 => (tri_ptrs[0], ray_hit),
+            44..48 => (tri_ptrs[0], ray_miss),
             48..52 => (tri_ptrs[0], ray_nan),
             52..56 => (6u64, ray_hit),
             56..60 => (7u64, ray_hit),
@@ -289,17 +343,33 @@ pub(super) fn run_telemetry_proof(
 
     let (out_mix, counts_mix) =
         dispatch_telemetry(host, pipe, tsharp_ok, &ray_words, counter_buf, counter_addr)?;
-    // Spot-check output hit/invalid words match expectations.
+    // Spot-check output hit/rejected/invalid words match expectations.
     ensure!(
-        out_mix[0] == 0x105 && out_mix[1] == u32::MAX,
-        "box16 result mismatch"
+        out_mix[0..4] == [0x105, 0x206, u32::MAX, u32::MAX],
+        "b16_mix result mismatch: {:08X?}",
+        &out_mix[0..4]
     );
     ensure!(
-        out_mix[8 * 4] == 0x100 && out_mix[8 * 4 + 1] == 0x200,
-        "box32 result mismatch"
+        out_mix[8 * 4..8 * 4 + 4] == [0x400, u32::MAX, u32::MAX, u32::MAX],
+        "b16_inv_edge result mismatch: {:08X?}",
+        &out_mix[8 * 4..8 * 4 + 4]
     );
-    ensure!(out_mix[24 * 4 + 3] == 1, "tri hit status mismatch");
-    ensure!(out_mix[40 * 4 + 3] == 0, "tri miss status mismatch");
+    ensure!(
+        out_mix[16 * 4..16 * 4 + 4] == [0x100, 0x204, 0x307, u32::MAX],
+        "b32_mix result mismatch: {:08X?}",
+        &out_mix[16 * 4..16 * 4 + 4]
+    );
+    ensure!(
+        out_mix[24 * 4..24 * 4 + 4] == [0x506, u32::MAX, u32::MAX, u32::MAX],
+        "b32_inv_edge result mismatch: {:08X?}",
+        &out_mix[24 * 4..24 * 4 + 4]
+    );
+    ensure!(
+        out_mix[32 * 4..32 * 4 + 4] == [u32::MAX; 4],
+        "b32_mix ray_nan must miss all children"
+    );
+    ensure!(out_mix[36 * 4 + 3] == 1, "tri hit status mismatch");
+    ensure!(out_mix[44 * 4 + 3] == 0, "tri miss status mismatch");
     ensure!(
         out_mix[52 * 4..52 * 4 + 4] == [u32::MAX; 4],
         "tag 6 must be invalid"
@@ -313,10 +383,22 @@ pub(super) fn run_telemetry_proof(
         "OOB must be invalid"
     );
 
-    let expected_mix = [16u32, 48, 28, 16, 40, 12, 4, 0];
+    let expected_mix: [u32; 16] = [
+        56, 80, 16, 8, 56, 12, 4, 0, // [0..8]
+        32, 16, 16, 16, 8, 16, 16, 16, // [8..16]
+    ];
     ensure!(
         counts_mix == expected_mix,
         "bvh_telemetry mixed counters mismatch: got {counts_mix:?}, expected {expected_mix:?}"
+    );
+    ensure!(
+        counts_mix[4] + counts_mix[15] + counts_mix[8] + counts_mix[13] + counts_mix[14]
+            == counts_mix[0] + counts_mix[1],
+        "box outcome partition invariant failed"
+    );
+    ensure!(
+        counts_mix[9] + counts_mix[10] + counts_mix[11] + counts_mix[12] == counts_mix[4],
+        "box hit child-tag partition invariant failed"
     );
 
     // Wrong T# type (type=4): all 64 lanes reach invalid_blk -> invalid_nodes=64.
@@ -332,8 +414,10 @@ pub(super) fn run_telemetry_proof(
         out_bad.iter().all(|&w| w == u32::MAX),
         "bad T# type must return invalid on all lanes"
     );
+    let mut expected_bad = [0u32; 16];
+    expected_bad[5] = LANES;
     ensure!(
-        counts_bad == [0, 0, 0, 0, 0, LANES, 0, 0],
+        counts_bad == expected_bad,
         "bvh_telemetry bad T# counters mismatch: got {counts_bad:?}"
     );
 
@@ -345,7 +429,7 @@ pub(super) fn run_telemetry_proof(
         "zero-BDA dispatch must produce identical intersection results"
     );
     ensure!(
-        counts_zero == [0; 8],
+        counts_zero == [0; 16],
         "zero-BDA dispatch must leave counters zero, got {counts_zero:?}"
     );
 
@@ -359,7 +443,7 @@ pub(super) fn run_telemetry_proof(
     host.destroy_root_signature(sig);
 
     println!(
-        "device: {device_name} | bvh_telemetry box16={} box32={} tri_tests={} tri_hits={} box_hits={} invalid={} bad_tsharp={} zero_bda=ok tri_bad_or_degen={} translate_invalid={}",
+        "device: {device_name} | bvh_telemetry box16={} box32={} tri_tests={} tri_hits={} box_hits={} invalid={} bad_tsharp={} zero_bda=ok tri_bad_or_degen={} translate_invalid={} inv_rej={} hit_box={} hit_tri={} hit_inst={} hit_other={} nan_rej={} ray_bad_rej={} slab_miss={}",
         counts_mix[0],
         counts_mix[1],
         counts_mix[2],
@@ -369,6 +453,14 @@ pub(super) fn run_telemetry_proof(
         counts_bad[5],
         counts_mix[6],
         counts_mix[7],
+        counts_mix[8],
+        counts_mix[9],
+        counts_mix[10],
+        counts_mix[11],
+        counts_mix[12],
+        counts_mix[13],
+        counts_mix[14],
+        counts_mix[15],
     );
     Ok(())
 }
@@ -380,7 +472,7 @@ fn dispatch_telemetry(
     ray_words: &[u32],
     counter_buf: BufferId,
     push_telem_addr: u64,
-) -> Result<(Vec<u32>, [u32; 8])> {
+) -> Result<(Vec<u32>, [u32; 16])> {
     use ResourceState::{Common, CopyDest, CopySource, ShaderResource, UnorderedAccess};
 
     let tsharp_bytes: Vec<u8> = tsharp.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -574,7 +666,7 @@ fn dispatch_telemetry(
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    let cnt: [u32; 8] = std::array::from_fn(|i| {
+    let cnt: [u32; 16] = std::array::from_fn(|i| {
         u32::from_le_bytes([
             raw_cnt[i * 4],
             raw_cnt[i * 4 + 1],
