@@ -325,16 +325,7 @@ run_demo resources --vkhost --validation
 # re-bind, the unset and destroyed-heap refusals, a non-uniform waterfall
 # index (it prints SKIPPED where the device has no 32-lane subgroup with size
 # control, BALLOT and SHUFFLE) and RFC 0005's slot 0 sentinels.
-echo "diag cpu: $(uname -r) | $(grep -m1 'model name' /proc/cpuinfo || true)"
-if ! run_demo resources --vkhost --heap --validation; then
-    rc=$?
-    echo "resources --vkhost --heap failed with rc=$rc; capturing gdb backtrace..."
-    if command -v gdb >/dev/null 2>&1; then
-        gdb -batch -ex "run" -ex "bt 30" -ex "info registers" -ex "x/12i \$rip-16" \
-            --args "$bin_dir/resources" --vkhost --heap --validation || true
-    fi
-    exit "$rc"
-fi
+run_demo resources --vkhost --heap --validation
 # (#193, #509) RFC 0011's neutral formats through VkHost: round trips, image_load,
 # draws, clears, copy groups, size-compatible compressed <-> uncompressed block
 # copies (direct + tail-mip/edge-block staging fallback), the usage matrix and
