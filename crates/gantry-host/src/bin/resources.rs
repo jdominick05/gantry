@@ -6519,6 +6519,13 @@ mod vkhost {
             indirect: true,
         };
         let desc = BufferDesc::new(BYTES, all_usage).in_memory(MemoryClass::DeviceHostCoherent);
+        let tex_desc = TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED)
+            .in_memory(MemoryClass::DeviceHostCoherent);
+        refused(
+            "DeviceHostCoherent texture",
+            host.create_texture(&tex_desc),
+            GpuError::Unsupported("device-local host-coherent textures are unsupported"),
+        )?;
 
         let features = *host.features();
         if !features.device_host_coherent_buffers {

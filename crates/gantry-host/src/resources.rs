@@ -251,6 +251,28 @@ pub(crate) fn select_device_host_coherent_type(
     best.map(|(index, heap_size, _)| (index, heap_size))
 }
 
+/// Compute the fresh block size for a `size`-byte allocation on a backing heap
+/// of `heap_size` bytes.
+///
+/// Grows blocks with demand (`size * 8`, at least 1 MiB, at most `max_block`),
+/// and caps growth against `heap_size` (when non-zero) so a small BAR heap
+/// does not fail `vkAllocateMemory` on a request that actually fits. The
+/// returned size is always at least `size` (aligned up to 64 KiB when that
+/// fits within `heap_size`).
+pub(crate) fn compute_block_size(size: u64, max_block: u64, heap_size: u64) -> u64 {
+    let cap = if heap_size > 0 {
+        max_block.min(heap_size)
+    } else {
+        max_block
+    };
+    let target = size.saturating_mul(8).max(1 << 20).min(cap);
+    let raw = size.max(target);
+    match align_up(raw, 64 << 10) {
+        Some(aligned) if heap_size == 0 || aligned <= heap_size => aligned,
+        _ => raw,
+    }
+}
+
 /// Discover whether the device exposes any
 /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory type and the byte size
 /// of its largest backing `DEVICE_LOCAL` heap.
@@ -398,9 +420,18 @@ impl Allocator {
         let type_index = self
             .type_index(requirements.memory_type_bits, kind)
             .ok_or_else(|| anyhow!("no memory type {kind:?} for {size} bytes"))?;
-        // Grow blocks with demand: a 64 KiB request should not reserve 64 MiB.
-        let target = size.saturating_mul(8).max(1 << 20).min(kind.block_size());
-        let block_size = align_up(size.max(target), 64 << 10).unwrap_or(size);
+        let heap_size = {
+            let mt = &self.mem.memory_types[type_index as usize];
+            let heap_index = mt.heap_index as usize;
+            if heap_index < (self.mem.memory_heap_count as usize).min(self.mem.memory_heaps.len()) {
+                self.mem.memory_heaps[heap_index].size
+            } else {
+                0
+            }
+        };
+        // Grow blocks with demand: a 64 KiB request should not reserve 64 MiB,
+        // and growth must not exceed the backing heap (e.g. a small BAR window).
+        let block_size = compute_block_size(size, kind.block_size(), heap_size);
         // Every block is device-addressable: buffers are created with
         // SHADER_DEVICE_ADDRESS, so their memory must carry the same bit.
         // `Context` enables `bufferDeviceAddress` for this reason.
@@ -1127,5 +1158,35 @@ mod tests {
         // 5. Missing HOST_COHERENT bit -> must not match.
         let non_coherent = make_props(&[(8 << 30, hd)], &[(0, d | hv)]);
         assert_eq!(device_host_coherent_info(&non_coherent), None);
+    }
+
+    #[test]
+    fn block_size_respects_small_backing_heap() {
+        let mib = 1u64 << 20;
+        let kib = 1u64 << 10;
+        // Normal large heap: standard demand-driven growth.
+        assert_eq!(compute_block_size(64 * kib, 64 * mib, 16 << 30), mib);
+        assert_eq!(compute_block_size(16 * mib, 64 * mib, 16 << 30), 64 * mib);
+        // Small BAR heap smaller than 64 MiB caps block growth so the request fits.
+        assert_eq!(compute_block_size(10 * mib, 64 * mib, 16 * mib), 16 * mib);
+        // Heap smaller than the 1 MiB minimum still caps to heap size.
+        assert_eq!(
+            compute_block_size(256 * kib, 64 * mib, 512 * kib),
+            512 * kib
+        );
+        // Unaligned heap: do not round past heap_size.
+        assert_eq!(
+            compute_block_size(500 * kib, 64 * mib, 500 * kib),
+            500 * kib
+        );
+        // Request larger than max_block (and/or heap_size) passes through >= size.
+        assert_eq!(
+            compute_block_size(100 * mib, 64 * mib, 256 * mib),
+            100 * mib
+        );
+        assert_eq!(compute_block_size(100 * mib, 64 * mib, 64 * mib), 100 * mib);
+        // Unknown heap size (0) preserves standard growth behavior.
+        assert_eq!(compute_block_size(64 * kib, 64 * mib, 0), mib);
+        assert_eq!(compute_block_size(16 * mib, 64 * mib, 0), 64 * mib);
     }
 }

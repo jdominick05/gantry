@@ -8,9 +8,9 @@ use gantry_host_api::command::{
 };
 use gantry_host_api::device::{A8Support, Features as HostFeatures};
 use gantry_host_api::resource::{
-    copy_compatible, format_compatible, BufferDesc, BufferUsage, Format, ResourceState as N,
-    SubresourceRange, TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
-    TextureViewDimension,
+    copy_compatible, format_compatible, BufferDesc, BufferUsage, Format, MemoryClass,
+    ResourceState as N, SubresourceRange, TextureAspect, TextureDesc, TextureUsage,
+    TextureViewDesc, TextureViewDimension,
 };
 use gantry_host_api::{BufferId, CommandListId, GpuError, GpuResult, TextureId};
 
@@ -168,6 +168,10 @@ fn descriptions_follow_mocks_order_then_vulkans() {
     assert_eq!(
         check(rgba.starting_in(N::RenderTarget)),
         invalid("texture usage does not allow the state")
+    );
+    assert_eq!(
+        check(rgba.in_memory(MemoryClass::DeviceHostCoherent)),
+        unsupported("device-local host-coherent textures are unsupported")
     );
 
     // Accepted, with the Vulkan format.

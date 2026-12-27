@@ -2603,6 +2603,11 @@ fn validate_texture(features: &Features, desc: &TextureDesc) -> GpuResult<()> {
     if !features.accepts_texture(desc) {
         return Err(GpuError::OutOfRange);
     }
+    if desc.memory == MemoryClass::DeviceHostCoherent {
+        return Err(GpuError::Unsupported(
+            "device-local host-coherent textures are unsupported",
+        ));
+    }
     Ok(())
 }
 
@@ -3522,6 +3527,9 @@ mod tests {
         )
         .in_memory(MemoryClass::DeviceHostCoherent);
 
+        let tex_desc = TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED)
+            .in_memory(MemoryClass::DeviceHostCoherent);
+
         // Disabled by default: fails closed with Unsupported.
         let disabled = MockHost::new();
         assert!(!disabled.features().device_host_coherent_buffers);
@@ -3532,12 +3540,24 @@ mod tests {
                 "device-local host-coherent memory unavailable"
             ))
         );
+        assert_eq!(
+            disabled.create_texture(&tex_desc),
+            Err(GpuError::Unsupported(
+                "device-local host-coherent textures are unsupported"
+            ))
+        );
 
         // Enabled: supports create, buffer_address, map_buffer, and buffer_host_ptr.
         let heap_bytes = 24u64 << 30;
         let host = MockHost::new().with_device_host_coherent(heap_bytes);
         assert!(host.features().device_host_coherent_buffers);
         assert_eq!(host.features().device_host_coherent_heap_bytes, heap_bytes);
+        assert_eq!(
+            host.create_texture(&tex_desc),
+            Err(GpuError::Unsupported(
+                "device-local host-coherent textures are unsupported"
+            ))
+        );
 
         let buf = host.create_buffer(&desc).unwrap();
         assert_eq!(host.buffer_desc(buf).unwrap(), desc);
