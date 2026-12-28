@@ -3779,7 +3779,7 @@ fn eval_spirv_inner(
                             Val::Int(u64::from((1.0f32 / x.sqrt()).to_bits()), 32)
                         }
                     }
-                    37 => {
+                    37 | 79 => {
                         if self.width(ty) == 64 {
                             let x = f64::from_bits(self.int(locals, a[4]).0);
                             let y = f64::from_bits(self.int(locals, a[5]).0);
@@ -3804,7 +3804,7 @@ fn eval_spirv_inner(
                             Val::Int(u64::from(res.to_bits()), 32)
                         }
                     }
-                    40 => {
+                    40 | 80 => {
                         if self.width(ty) == 64 {
                             let x = f64::from_bits(self.int(locals, a[4]).0);
                             let y = f64::from_bits(self.int(locals, a[5]).0);
