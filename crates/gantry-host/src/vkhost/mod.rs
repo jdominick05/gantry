@@ -148,7 +148,8 @@ use gantry_host_api::descriptor::{
 #[cfg(test)]
 use gantry_host_api::device::A8Support;
 use gantry_host_api::device::{
-    A8Path, AdapterInfo, Api, DeviceInfo, Features as HostFeatures, MemoryBudgetUsage,
+    A8Path, AdapterInfo, Api, DeviceInfo, Features as HostFeatures, HostMemoryStats,
+    MemoryBudgetUsage,
 };
 use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::handle::{
@@ -214,7 +215,7 @@ use placed::VkBuffer;
 use present::{Presenter, VkSwapchain};
 use queries::Queries;
 use record_draw::IndirectDraw;
-use rect_list::RectListGsCache;
+use rect_list::{rect_list_gs_cache_stats, RectListGsCache};
 use roots::{BoundPipeline, Roots, SetSlot};
 use shaders::{GraphicsCaps, SubgroupCaps};
 use swapchain::Swapchains;
@@ -532,6 +533,9 @@ struct VkTexture {
     image: vk::Image,
     allocation: Option<Allocation>,
     placed_heap: Option<Arc<placed::HeapBacking>>,
+    /// `VkMemoryRequirements::size` recorded when a host-owned image is
+    /// committed (`None` for swapchain images or untracked test images).
+    req_size: Option<u64>,
 }
 
 /// A command list's Vulkan objects: its own pool and the one primary buffer
@@ -1017,6 +1021,15 @@ impl HostGpu for VkHost {
             &self.memory_properties,
             self.memory_budget_supported,
         )
+    }
+
+    fn memory_stats(&self) -> Option<HostMemoryStats> {
+        let mut stats = self.allocator.memory_stats();
+        let (sm_count, sm_bytes) = self.shader_module_cache.stats();
+        let (gs_count, gs_bytes) = rect_list_gs_cache_stats(&self.rect_list_gs_cache);
+        stats.cached_shader_modules = sm_count.saturating_add(gs_count);
+        stats.cached_shader_module_spirv_bytes = sm_bytes.saturating_add(gs_bytes);
+        Some(stats)
     }
 
     // ── buffers ─────────────────────────────────────────────────────────────

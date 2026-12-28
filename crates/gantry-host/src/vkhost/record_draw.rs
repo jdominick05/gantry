@@ -1018,7 +1018,7 @@ impl VkHost {
                 u64::from(plan.count) * u64::from(IndirectArgs::DISPATCH_RECORD_BYTES);
             let scratch = self
                 .allocator
-                .create_buffer(
+                .create_staging_buffer(
                     scratch_bytes,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
                     MemoryKind::Device,
@@ -1036,7 +1036,10 @@ impl VkHost {
                     Some(&self.metrics),
                     Some(&self.shader_module_cache),
                 ) {
-                    Ok(pipe) => *clamp_guard = Some(pipe),
+                    Ok(pipe) => {
+                        self.allocator.ledger().record_compute_pipelines_created(1);
+                        *clamp_guard = Some(pipe);
+                    }
                     Err(error) => {
                         self.allocator.destroy_buffer(scratch);
                         return Err(error);

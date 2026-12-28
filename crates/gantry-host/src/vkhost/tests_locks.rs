@@ -458,6 +458,7 @@ fn swapchain_release_images_destroys_auxiliary_views_and_returns_slots_to_baseli
             image: a8_backing.image,
             allocation: None,
             placed_heap: None,
+            req_size: None,
         },
     );
     swap_ids.push(a8_tex);
@@ -545,6 +546,7 @@ fn swapchain_release_images_destroys_auxiliary_views_and_returns_slots_to_baseli
                 image: img,
                 allocation: None,
                 placed_heap: None,
+                req_size: None,
             },
         );
         swap_ids.push(r64_tex);
@@ -844,6 +846,132 @@ fn signal_fence_with_pending_gpu_signal_is_validation_clean() {
     host.wait_idle().unwrap();
     host.destroy_fence(fence);
     host.destroy_fence(gate);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn memory_stats_return_to_baseline_after_create_destroy_and_failed_creations() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    let baseline = host.memory_stats().expect("VkHost reports memory_stats");
+
+    // Failed creations must leave every counter unchanged.
+    assert!(host
+        .create_buffer(&BufferDesc::new(0, BufferUsage::STAGING))
+        .is_err());
+    assert!(host
+        .create_texture(&TextureDesc::texture_2d(
+            0,
+            0,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .is_err());
+    assert!(host
+        .create_heap(&gantry_host_api::MemoryHeapDesc::new(
+            0,
+            MemoryClass::Device
+        ))
+        .is_err());
+    assert_eq!(host.memory_stats(), Some(baseline));
+
+    // Create suballocated Device + Upload + Readback buffers, a texture + view,
+    // and an explicit placed heap with a placed buffer.
+    let dev_buf = host
+        .create_buffer(&BufferDesc::new(4096, BufferUsage::STAGING).in_memory(MemoryClass::Device))
+        .unwrap();
+    let up_buf = host
+        .create_buffer(&BufferDesc::new(2048, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
+        .unwrap();
+    let rb_buf = host
+        .create_buffer(
+            &BufferDesc::new(1024, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+        )
+        .unwrap();
+    let tex = host
+        .create_texture(&TextureDesc::texture_2d(
+            64,
+            64,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm))
+        .unwrap();
+    let heap_size = 256 * 1024;
+    let heap = host
+        .create_heap(&gantry_host_api::MemoryHeapDesc::new(
+            heap_size,
+            MemoryClass::Device,
+        ))
+        .unwrap();
+    let placed_buf = host
+        .create_placed_buffer(
+            heap,
+            0,
+            &BufferDesc::new(4096, BufferUsage::STAGING).in_memory(MemoryClass::Device),
+        )
+        .unwrap();
+    // Failed placed creation (out of range) must leave counters unchanged.
+    let mid = host.memory_stats().unwrap();
+    assert!(host
+        .create_placed_buffer(
+            heap,
+            heap_size,
+            &BufferDesc::new(4096, BufferUsage::STAGING).in_memory(MemoryClass::Device),
+        )
+        .is_err());
+    assert_eq!(host.memory_stats(), Some(mid));
+
+    assert!(mid.device.live_allocations > baseline.device.live_allocations);
+    assert!(mid.device.bytes_requested <= mid.device.used_bytes);
+    assert!(mid.device.used_bytes <= mid.device.block_bytes);
+    assert!(mid.upload.live_allocations > baseline.upload.live_allocations);
+    assert!(mid.readback.live_allocations > baseline.readback.live_allocations);
+    assert_eq!(mid.live_image_count, baseline.live_image_count + 1);
+    assert!(mid.live_image_requirements_bytes > baseline.live_image_requirements_bytes);
+    assert_eq!(mid.live_buffer_count, baseline.live_buffer_count + 4);
+    assert!(mid.live_buffer_requirements_bytes > baseline.live_buffer_requirements_bytes);
+    assert!(mid.staging_and_upload_buffer_bytes > baseline.staging_and_upload_buffer_bytes);
+    assert!(mid.staging_and_upload_buffer_bytes <= mid.live_buffer_requirements_bytes);
+    assert_eq!(
+        mid.dedicated_or_placed_heap_count,
+        baseline.dedicated_or_placed_heap_count + 1
+    );
+    assert_eq!(
+        mid.dedicated_or_placed_heap_bytes,
+        baseline.dedicated_or_placed_heap_bytes + heap_size
+    );
+    assert_eq!(mid.live_image_views, baseline.live_image_views + 1);
+
+    // Destroying the heap handle while `placed_buf` is still bound must keep
+    // the heap bytes counted until `placed_buf` is destroyed.
+    host.destroy_heap(heap);
+    assert_eq!(
+        host.memory_stats().unwrap().dedicated_or_placed_heap_bytes,
+        baseline.dedicated_or_placed_heap_bytes + heap_size
+    );
+
+    host.destroy_buffer(placed_buf);
+    host.destroy_texture_view(view);
+    host.destroy_texture(tex);
+    host.destroy_buffer(rb_buf);
+    host.destroy_buffer(up_buf);
+    host.destroy_buffer(dev_buf);
+    host.wait_idle().unwrap();
+
+    // Trigger retirement collection for the destroyed texture/view.
+    let fence = host.create_fence(0).unwrap();
+    host.submit(&SubmitDesc::new(&[]).signalling(fence, 1))
+        .unwrap();
+    host.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+    host.destroy_fence(fence);
+
+    assert_eq!(host.memory_stats(), Some(baseline));
     drop(host);
     assert_eq!(validation_errors() - before, 0);
 }

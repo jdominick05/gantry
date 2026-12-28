@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use ash::vk;
@@ -25,6 +25,7 @@ struct CachedShaderModule<M> {
     id: u64,
     handle: M,
     in_use: usize,
+    spirv_bytes: u64,
 }
 
 struct ShaderModuleCacheInner<M> {
@@ -32,6 +33,8 @@ struct ShaderModuleCacheInner<M> {
     /// Number of entries with an outstanding lease (`in_use > 0`), so the
     /// "everything is pinned" check is `O(1)` instead of a scan.
     leased: usize,
+    /// Sum of `spirv_bytes` across all entries currently stored in `lru`.
+    total_spirv_bytes: u64,
     next_id: u64,
 }
 
@@ -40,6 +43,7 @@ impl<M> Default for ShaderModuleCacheInner<M> {
         Self {
             lru: LruSlab::default(),
             leased: 0,
+            total_spirv_bytes: 0,
             next_id: 1,
         }
     }
@@ -89,6 +93,7 @@ impl<M: Copy> ShaderModuleCacheInner<M> {
         &mut self,
         key: ModuleHashKey,
         handle: M,
+        spirv_bytes: u64,
         max_entries: usize,
     ) -> Option<(u64, Vec<M>)> {
         if max_entries == 0 {
@@ -104,17 +109,20 @@ impl<M: Copy> ShaderModuleCacheInner<M> {
                     .lru
                     .pop_lru_where(|entry| entry.in_use == 0)
                     .expect("an unleased entry exists while leased < len");
+                self.total_spirv_bytes = self.total_spirv_bytes.saturating_sub(victim.spirv_bytes);
                 evicted.push(victim.handle);
             }
         }
         let id = self.alloc_id();
         self.leased += 1;
+        self.total_spirv_bytes = self.total_spirv_bytes.saturating_add(spirv_bytes);
         self.lru.push_front(
             key,
             CachedShaderModule {
                 id,
                 handle,
                 in_use: 1,
+                spirv_bytes,
             },
         );
         Some((id, evicted))
@@ -137,6 +145,7 @@ pub(super) struct RawShaderModuleCache<M> {
     max_entries: usize,
     max_module_words: usize,
     entry_count: AtomicUsize,
+    total_spirv_bytes: AtomicU64,
     inner: Mutex<ShaderModuleCacheInner<M>>,
 }
 
@@ -146,12 +155,20 @@ impl<M: Copy> RawShaderModuleCache<M> {
             max_entries,
             max_module_words,
             entry_count: AtomicUsize::new(0),
+            total_spirv_bytes: AtomicU64::new(0),
             inner: Mutex::new(ShaderModuleCacheInner::default()),
         }
     }
 
     pub(super) fn entry_count(&self) -> usize {
         self.entry_count.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot `(cached_module_count, total_spirv_bytes)` atomically under the
+    /// cache lock so both values are mutually consistent.
+    pub(super) fn stats(&self) -> (u64, u64) {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (inner.len() as u64, inner.total_spirv_bytes)
     }
 
     pub(super) fn acquire_with<E, FCreate, FDestroy>(
@@ -179,6 +196,7 @@ impl<M: Copy> RawShaderModuleCache<M> {
         // Lock scope: create outside the lock so concurrent cache misses do not
         // serialize, and no cache lock is held across `vkCreateShaderModule` or
         // any subsequent `vkCreate*Pipelines` call.
+        let spirv_bytes = (words.len() as u64).saturating_mul(4);
         let candidate = create(words)?;
         let (acquired, evicted, duplicate) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -189,9 +207,11 @@ impl<M: Copy> RawShaderModuleCache<M> {
                     Some(candidate),
                 )
             } else if let Some((id, evicted)) =
-                inner.try_insert_leased(key, candidate, self.max_entries)
+                inner.try_insert_leased(key, candidate, spirv_bytes, self.max_entries)
             {
                 self.entry_count.store(inner.len(), Ordering::Relaxed);
+                self.total_spirv_bytes
+                    .store(inner.total_spirv_bytes, Ordering::Relaxed);
                 (
                     AcquiredModule::Cached {
                         handle: candidate,
@@ -226,7 +246,9 @@ impl<M: Copy> RawShaderModuleCache<M> {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let entries = inner.lru.drain_values();
             inner.leased = 0;
+            inner.total_spirv_bytes = 0;
             self.entry_count.store(0, Ordering::Relaxed);
+            self.total_spirv_bytes.store(0, Ordering::Relaxed);
             entries
                 .into_iter()
                 .map(|entry| {
@@ -290,6 +312,12 @@ impl ShaderModuleCache {
     /// Number of currently cached `VkShaderModule` entries (lock-free).
     pub(crate) fn entry_count(&self) -> usize {
         self.raw.entry_count()
+    }
+
+    /// Snapshot `(cached_module_count, total_spirv_bytes)` of currently cached
+    /// `VkShaderModule` entries.
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        self.raw.stats()
     }
 
     /// Acquire a leased `VkShaderModule` for `words`, creating it outside the
