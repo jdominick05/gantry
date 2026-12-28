@@ -83,7 +83,8 @@ pub(super) enum AluOp {
     /// `-0.0 < +0.0` total ordering and `v_min3_f32` fallback when any operand
     /// is NaN.
     Med3,
-    /// `v_min3_*` / `v_max3_*`: two nested binary GLSL.std.450 min/max ops.
+    /// `v_min3_*` / `v_max3_*`: two nested binary GLSL.std.450 min/max ops
+    /// (`NMin`/`NMax` for float, `UMin`/`SMin`/`UMax`/`SMax` for integer).
     ExtPair(u32),
     /// `v_med3_i32` / `v_med3_u32`: integer median via signed or unsigned
     /// GLSL min/max.
@@ -506,10 +507,13 @@ pub(super) fn alu_spec(name: &str) -> Option<AluSpec> {
         "v_mul_legacy_f32" => spec(AluOp::LegacyMul, &[F, F], F, false),
         "v_div_f32" => core(136, &[F, F], F),
         // GLSL.std.450: FAbs=4, SAbs=5, Sin=13, Cos=14, Exp=27, Log=28,
-        // Sqrt=31, InverseSqrt=32, FMin=37, SMin=39, FMax=40, SMax=42,
-        // Fma=50.
-        "v_min_f32" => ext(37, &[F, F], F),
-        "v_max_f32" => ext(40, &[F, F], F),
+        // Sqrt=31, InverseSqrt=32, UMin=38, SMin=39, UMax=41, SMax=42,
+        // Fma=50, NMin=79, NMax=80.
+        // RDNA2 `v_min_f32`/`v_max_f32`/`v_min3_f32`/`v_max3_f32` implement
+        // IEEE 754-2008 minNum/maxNum (return the non-NaN operand when one
+        // input is NaN), which matches GLSL `NMin`/`NMax`, not `FMin`/`FMax`.
+        "v_min_f32" => ext(79, &[F, F], F),
+        "v_max_f32" => ext(80, &[F, F], F),
         "v_min_i32" => ext(39, &[U, U], U),
         "v_max_i32" => ext(42, &[U, U], U),
         "v_min_u32" => ext(38, &[U, U], U),
@@ -530,8 +534,8 @@ pub(super) fn alu_spec(name: &str) -> Option<AluSpec> {
         // `v_mad_f32`/`v_madmk_f32`/`v_madak_f32` are the unfused legacy multiply-adds;
         // `Fma` rounds once and belongs to `v_fma_f32`, `v_fmaak_f32`, and `v_fmamk_f32`.
         "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => ext(50, &[F, F, F], F),
-        "v_min3_f32" => spec(AluOp::ExtPair(37), &[F, F, F], F, false),
-        "v_max3_f32" => spec(AluOp::ExtPair(40), &[F, F, F], F, false),
+        "v_min3_f32" => spec(AluOp::ExtPair(79), &[F, F, F], F, false),
+        "v_max3_f32" => spec(AluOp::ExtPair(80), &[F, F, F], F, false),
         "v_min3_i32" => spec(AluOp::ExtPair(39), &[U, U, U], U, false),
         "v_max3_i32" => spec(AluOp::ExtPair(42), &[U, U, U], U, false),
         "v_min3_u32" => spec(AluOp::ExtPair(38), &[U, U, U], U, false),

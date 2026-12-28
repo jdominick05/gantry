@@ -1522,7 +1522,7 @@ pub(super) mod interp {
                             let v = regs[&a[4]].f32().floor();
                             regs.insert(a[1], Val::Bits(u64::from(v.to_bits()), 32));
                         }
-                        37 => {
+                        37 | 79 => {
                             let x = regs[&a[4]].f32();
                             let y = regs[&a[5]].f32();
                             let v = if x.is_nan() {
@@ -1544,7 +1544,7 @@ pub(super) mod interp {
                             let v = (regs[&a[4]].u32() as i32).min(regs[&a[5]].u32() as i32) as u32;
                             regs.insert(a[1], Val::Bits(u64::from(v), 32));
                         }
-                        40 => {
+                        40 | 80 => {
                             let x = regs[&a[4]].f32();
                             let y = regs[&a[5]].f32();
                             let v = if x.is_nan() {

@@ -23,10 +23,10 @@ impl StageEmit<'_> {
         const GLSL_FRACT: u32 = 10;
         const GLSL_SQRT: u32 = 31;
         const GLSL_INVERSE_SQRT: u32 = 32;
-        const GLSL_FMIN: u32 = 37;
-        const GLSL_FMAX: u32 = 40;
         const GLSL_FCLAMP: u32 = 43;
         const GLSL_FMA: u32 = 50;
+        const GLSL_NMIN: u32 = 79;
+        const GLSL_NMAX: u32 = 80;
 
         let offset = inst.machine.offset;
         let name = inst.name();
@@ -174,12 +174,12 @@ impl StageEmit<'_> {
             "v_min_f64" => {
                 let a = read_f64_src(writer, 0)?;
                 let b = read_f64_src(writer, 1)?;
-                writer.op(OP_EXT_INST, &[f64_ty, res, self.glsl, GLSL_FMIN, a, b]);
+                writer.op(OP_EXT_INST, &[f64_ty, res, self.glsl, GLSL_NMIN, a, b]);
             }
             "v_max_f64" => {
                 let a = read_f64_src(writer, 0)?;
                 let b = read_f64_src(writer, 1)?;
-                writer.op(OP_EXT_INST, &[f64_ty, res, self.glsl, GLSL_FMAX, a, b]);
+                writer.op(OP_EXT_INST, &[f64_ty, res, self.glsl, GLSL_NMAX, a, b]);
             }
             "v_trunc_f64" | "v_ceil_f64" | "v_rndne_f64" | "v_floor_f64" | "v_sqrt_f64"
             | "v_fract_f64" | "v_rsq_f64" => {
