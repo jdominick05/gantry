@@ -11,7 +11,7 @@ use crate::command::{
     TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use crate::descriptor::{Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange};
-use crate::device::{AdapterInfo, Api, DeviceInfo, Features, MemoryBudgetUsage};
+use crate::device::{AdapterInfo, Api, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage};
 use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
 use crate::handle::{
@@ -59,7 +59,8 @@ const FOREIGN_RANGE: &str = "it names a range the recorder did not map";
 ///   succeeded;
 /// - device queries ([`adapter_info`](HostGpu::adapter_info),
 ///   [`device_info`](HostGpu::device_info), [`features`](HostGpu::features),
-///   [`memory_budget_usage`](HostGpu::memory_budget_usage))
+///   [`memory_budget_usage`](HostGpu::memory_budget_usage),
+///   [`memory_stats`](HostGpu::memory_stats))
 ///   are not operations and are not recorded;
 /// - a fence operation adds [`Capability::TimelineFences`] to the header, and
 ///   [`require`](RecordingHost::require) adds any other capability the script
@@ -367,6 +368,10 @@ impl HostGpu for RecordingHost {
 
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
         self.inner.memory_budget_usage()
+    }
+
+    fn memory_stats(&self) -> Option<HostMemoryStats> {
+        self.inner.memory_stats()
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {

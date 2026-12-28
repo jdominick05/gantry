@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use ash::vk;
@@ -145,7 +145,6 @@ pub(super) struct RawShaderModuleCache<M> {
     max_entries: usize,
     max_module_words: usize,
     entry_count: AtomicUsize,
-    total_spirv_bytes: AtomicU64,
     inner: Mutex<ShaderModuleCacheInner<M>>,
 }
 
@@ -155,7 +154,6 @@ impl<M: Copy> RawShaderModuleCache<M> {
             max_entries,
             max_module_words,
             entry_count: AtomicUsize::new(0),
-            total_spirv_bytes: AtomicU64::new(0),
             inner: Mutex::new(ShaderModuleCacheInner::default()),
         }
     }
@@ -210,8 +208,6 @@ impl<M: Copy> RawShaderModuleCache<M> {
                 inner.try_insert_leased(key, candidate, spirv_bytes, self.max_entries)
             {
                 self.entry_count.store(inner.len(), Ordering::Relaxed);
-                self.total_spirv_bytes
-                    .store(inner.total_spirv_bytes, Ordering::Relaxed);
                 (
                     AcquiredModule::Cached {
                         handle: candidate,
@@ -248,7 +244,6 @@ impl<M: Copy> RawShaderModuleCache<M> {
             inner.leased = 0;
             inner.total_spirv_bytes = 0;
             self.entry_count.store(0, Ordering::Relaxed);
-            self.total_spirv_bytes.store(0, Ordering::Relaxed);
             entries
                 .into_iter()
                 .map(|entry| {
