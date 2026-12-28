@@ -1234,6 +1234,9 @@ impl StageEmit<'_> {
         while let Some(v) = queue.pop_front() {
             for blk in &self.program.blocks {
                 for p in &blk.phis {
+                    if !self.live.contains(&p.value) {
+                        continue;
+                    }
                     if p.args.contains(&v) {
                         if self.ty(p.value) == Ty::Bool {
                             return false;
@@ -1258,9 +1261,41 @@ impl StageEmit<'_> {
                             }
                         }
                     }
-                    if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
+                    if inst.name() == "s_mov_b32" {
                         for &(wreg, wv) in &inst.writes {
                             if wreg != Reg::Scc {
+                                if self.ty(wv) == Ty::Bool {
+                                    return false;
+                                }
+                                if seen.insert(wv) {
+                                    queue.push_back(wv);
+                                }
+                            }
+                        }
+                    } else if inst.name() == "s_mov_b64" {
+                        let data_writes: Vec<(Reg, Value)> = inst
+                            .writes
+                            .iter()
+                            .copied()
+                            .filter(|&(wreg, _)| wreg != Reg::Scc)
+                            .collect();
+                        if let Some(&Operand::Scalar { code, dwords: 2 }) = operands(inst).first()
+                            && code != crate::gfx10::NULL
+                            && data_writes.len() == 2
+                            && let Some(hi) = code.checked_add(1)
+                        {
+                            for (src_code, &(_, wv)) in [code, hi].into_iter().zip(&data_writes) {
+                                if inst.read(Reg::S(src_code)) == Some(v) {
+                                    if self.ty(wv) == Ty::Bool {
+                                        return false;
+                                    }
+                                    if seen.insert(wv) {
+                                        queue.push_back(wv);
+                                    }
+                                }
+                            }
+                        } else {
+                            for &(_, wv) in &data_writes {
                                 if self.ty(wv) == Ty::Bool {
                                     return false;
                                 }
