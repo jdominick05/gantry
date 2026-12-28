@@ -65,7 +65,7 @@ use crate::command::{
     TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use crate::descriptor::{Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange};
-use crate::device::{AdapterInfo, DeviceInfo, Features, MemoryBudgetUsage};
+use crate::device::{AdapterInfo, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage};
 use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
 use crate::handle::{
@@ -1198,5 +1198,43 @@ pub trait HostGpu: Send + Sync {
     fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
         let _ = buffer;
         Err(crate::GpuError::Unsupported("buffer_host_ptr"))
+    }
+
+    // ── host-tracked GPU memory statistics ───────────────────────────────────
+
+    /// Snapshot real GPU memory allocations and CPU-side graphics object counts
+    /// currently tracked by this host, or `None` when the host does not report
+    /// allocation statistics.
+    ///
+    /// Reads maintained host counters without issuing GPU work or scanning
+    /// resource tables, so it is cheap enough to poll periodically (for example
+    /// every 2 seconds).
+    ///
+    /// # Subset and disjointness rules
+    ///
+    /// See [`HostMemoryStats`] and
+    /// [`MemoryKindStats`](crate::device::MemoryKindStats) for the exact subset
+    /// relationships between fields. In summary:
+    /// - Within each [`MemoryKindStats`](crate::device::MemoryKindStats),
+    ///   `bytes_requested <= used_bytes <= block_bytes`.
+    /// - The four per-class suballocator pools and
+    ///   `dedicated_or_placed_heap_bytes` are mutually disjoint backing pools;
+    ///   [`HostMemoryStats::total_gpu_allocated_bytes`] sums them without
+    ///   double-counting.
+    /// - `live_image_requirements_bytes` and `live_buffer_requirements_bytes`
+    ///   overlap the suballocator and placed-heap backing pools, and
+    ///   `staging_and_upload_buffer_bytes` is a subset of
+    ///   `live_buffer_requirements_bytes`; do not add them to
+    ///   [`HostMemoryStats::total_gpu_allocated_bytes`].
+    /// - `imported_host_bytes` and `imported_host_count` represent caller-owned
+    ///   host memory mapped into the GPU address space and are **never**
+    ///   included in any GPU total.
+    /// - Driver-internal memory (compiled pipeline binaries, `VkPipelineCache`
+    ///   storage, driver copies of cached shader modules, command pools,
+    ///   swapchain images, and hidden driver metadata) cannot be measured
+    ///   directly; the CPU-side object counts in [`HostMemoryStats`] serve as
+    ///   indirect proxies alongside [`HostGpu::memory_budget_usage`].
+    fn memory_stats(&self) -> Option<HostMemoryStats> {
+        None
     }
 }

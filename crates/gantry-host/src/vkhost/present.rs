@@ -309,6 +309,7 @@ impl VkHost {
                     image,
                     allocation: None,
                     placed_heap: None,
+                    req_size: None,
                 };
                 textures.insert_swapchain_image(desc, payload)
             })
@@ -328,11 +329,18 @@ impl VkHost {
             self.bump_destroy_epoch();
         }
         let mut slots = Vec::new();
+        let mut destroyed_views = 0u64;
         for view in &released_views {
             for owned in view.views() {
                 unsafe { self.context.device.destroy_image_view(owned, None) };
+                destroyed_views += 1;
             }
             slots.extend(view.slots());
+        }
+        if destroyed_views > 0 {
+            self.allocator
+                .ledger()
+                .record_image_views_destroyed(destroyed_views);
         }
         self.retire_slots(slots);
     }

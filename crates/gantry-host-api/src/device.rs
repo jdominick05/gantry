@@ -5,7 +5,7 @@
 //! or a zero limit means "not available", never "unknown"; an implementation
 //! that cannot answer must report the conservative value.
 
-use crate::resource::{TextureDesc, TextureUsage};
+use crate::resource::{MemoryClass, TextureDesc, TextureUsage};
 
 /// The API a host implements `HostGpu` over.
 ///
@@ -73,6 +73,264 @@ pub struct MemoryBudgetUsage {
     pub device_local_usage: u64,
     /// Estimated bytes of `DEVICE_LOCAL` memory budgeted to this process.
     pub device_local_budget: u64,
+}
+
+/// Per-memory-class suballocator statistics for one
+/// [`MemoryClass`].
+///
+/// # Subset relationships
+///
+/// Within each memory class, the three byte totals form a chain of subsets:
+///
+/// ```text
+/// bytes_requested <= used_bytes <= block_bytes
+/// ```
+///
+/// - [`Self::bytes_requested`] sums the raw requested allocation sizes (for
+///   example `VkMemoryRequirements::size` on Vulkan) across all
+///   [`Self::live_allocations`] currently live in this memory class.
+/// - [`Self::used_bytes`] is the subset of [`Self::block_bytes`] currently
+///   suballocated inside live backing blocks, including any alignment or
+///   `bufferImageGranularity` padding (`used_bytes - bytes_requested` is
+///   internal padding overhead).
+/// - [`Self::block_bytes`] is the total driver memory reserved across the
+///   [`Self::block_count`] live backing blocks (`block_bytes - used_bytes` is
+///   free space available inside those blocks for future allocations).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MemoryKindStats {
+    /// Number of currently live suballocations in this memory class.
+    pub live_allocations: u64,
+    /// Sum of requested bytes across all currently live suballocations in this
+    /// memory class, before alignment or granularity padding.
+    pub bytes_requested: u64,
+    /// Number of currently live backing blocks allocated from the driver for
+    /// this memory class.
+    pub block_count: u64,
+    /// Total backing bytes reserved from the driver across all live blocks in
+    /// this memory class.
+    pub block_bytes: u64,
+    /// Bytes currently handed out (suballocated, including alignment and
+    /// granularity padding) inside those live blocks.
+    pub used_bytes: u64,
+}
+
+/// Snapshot of real GPU memory allocations and CPU-side graphics object counts
+/// tracked by a [`HostGpu`](crate::HostGpu).
+///
+/// # Subset and disjointness relationships
+///
+/// Do not sum every field together; some fields represent disjoint backing
+/// pools while others are logical views that overlap those pools:
+///
+/// 1. **Per-class suballocator pools are mutually disjoint.**
+///    [`Self::device`], [`Self::upload`], [`Self::readback`], and
+///    [`Self::device_host_coherent`] partition the host's suballocator by
+///    [`MemoryClass`]. Within each [`MemoryKindStats`],
+///    `bytes_requested <= used_bytes <= block_bytes`.
+/// 2. **Dedicated and placed heaps are disjoint from the suballocator.**
+///    [`Self::dedicated_or_placed_heap_bytes`] (across
+///    [`Self::dedicated_or_placed_heap_count`] live allocations) tracks GPU
+///    memory allocated directly outside the suballocator, such as explicit
+///    placed/aliased heaps created via
+///    [`HostGpu::create_heap`](crate::HostGpu::create_heap) (which remain
+///    counted until both the heap handle and every bound placed resource are
+///    destroyed). Total host-allocated GPU backing memory without
+///    double-counting is:
+///    [`Self::total_gpu_allocated_bytes`] `= allocator_block_bytes() + dedicated_or_placed_heap_bytes`.
+/// 3. **Live image and buffer requirement sums overlap the backing pools.**
+///    [`Self::live_image_requirements_bytes`] and
+///    [`Self::live_buffer_requirements_bytes`] sum driver-reported memory
+///    requirement sizes (`VkMemoryRequirements::size` on Vulkan) across all
+///    live host-owned GPU images and GPU buffers, respectively.
+///    - For suballocated resources (including internal host buffers and images
+///      such as descriptor heaps, static-sampler tables, fixed texture-set
+///      backing images, and transient staging buffers), those bytes are already
+///      counted inside the corresponding [`MemoryKindStats::bytes_requested`],
+///      [`MemoryKindStats::used_bytes`], and [`MemoryKindStats::block_bytes`].
+///    - For placed resources, those bytes reside inside
+///      [`Self::dedicated_or_placed_heap_bytes`]. Because multiple aliased
+///      placed resources may overlap the same byte range of one heap,
+///      `live_image_requirements_bytes + live_buffer_requirements_bytes` can
+///      exceed `dedicated_or_placed_heap_bytes` when resources alias.
+///    - Swapchain images owned by the presentation engine are excluded.
+///    - Never add `live_image_requirements_bytes` or
+///      `live_buffer_requirements_bytes` to [`Self::total_gpu_allocated_bytes`].
+/// 4. **Staging and upload buffer bytes are a subset of live buffer requirements.**
+///    [`Self::staging_and_upload_buffer_bytes`] is a **subset** of
+///    [`Self::live_buffer_requirements_bytes`]: it sums
+///    `VkMemoryRequirements::size` across live [`MemoryClass::Upload`] buffers
+///    (suballocated or placed, including internal descriptor-heap and
+///    static-sampler upload buffers) plus internal transient staging/scratch
+///    buffers allocated by the host (for cross-path texture copies or
+///    GPU-counted indirect dispatch). Never add it to
+///    `live_buffer_requirements_bytes` or [`Self::total_gpu_allocated_bytes`].
+/// 5. **Imported host memory is strictly separate from all GPU totals.**
+///    [`Self::imported_host_bytes`] (across [`Self::imported_host_count`] live
+///    imported host buffers, for example `VK_EXT_external_memory_host`)
+///    represents caller-owned CPU memory mapped into the GPU address space. It
+///    is **never** included in `device`, `upload`, `readback`,
+///    `device_host_coherent`, `live_buffer_count`,
+///    `live_buffer_requirements_bytes`, `staging_and_upload_buffer_bytes`,
+///    `dedicated_or_placed_heap_bytes`, or [`Self::total_gpu_allocated_bytes`].
+/// 6. **Driver-internal memory cannot be measured directly.**
+///    Drivers allocate additional memory internally that the host cannot
+///    observe directly — including compiled pipeline binaries,
+///    `VkPipelineCache` storage, driver-retained copies of cached
+///    `VkShaderModule`s, command pool and command buffer backing memory,
+///    descriptor pool metadata, swapchain images owned by the presentation
+///    engine, and hidden compression or scratch buffers. The CPU-side object
+///    counts ([`Self::cached_shader_modules`],
+///    [`Self::cached_shader_module_spirv_bytes`],
+///    [`Self::live_graphics_pipelines`], [`Self::live_compute_pipelines`],
+///    [`Self::live_image_views`], and [`Self::live_samplers`]) are indirect
+///    indicators of driver-internal memory pressure; pair them with
+///    [`HostGpu::memory_budget_usage`](crate::HostGpu::memory_budget_usage)
+///    for OS/driver-reported process residency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HostMemoryStats {
+    /// Suballocator statistics for [`MemoryClass::Device`].
+    pub device: MemoryKindStats,
+    /// Suballocator statistics for [`MemoryClass::Upload`].
+    pub upload: MemoryKindStats,
+    /// Suballocator statistics for [`MemoryClass::Readback`].
+    pub readback: MemoryKindStats,
+    /// Suballocator statistics for [`MemoryClass::DeviceHostCoherent`].
+    pub device_host_coherent: MemoryKindStats,
+    /// Count of live host-owned GPU images contributing to
+    /// [`Self::live_image_requirements_bytes`] (suballocated and placed;
+    /// excludes swapchain images).
+    pub live_image_count: u64,
+    /// Sum of driver-reported memory requirement sizes
+    /// (`VkMemoryRequirements::size` on Vulkan) across all live host-owned GPU
+    /// images. Overlaps suballocator and placed-heap backing memory.
+    pub live_image_requirements_bytes: u64,
+    /// Count of live host-owned GPU buffers contributing to
+    /// [`Self::live_buffer_requirements_bytes`] (suballocated and placed;
+    /// excludes imported host memory buffers).
+    pub live_buffer_count: u64,
+    /// Sum of driver-reported memory requirement sizes
+    /// (`VkMemoryRequirements::size` on Vulkan) across all live host-owned GPU
+    /// buffers (excludes imported host memory buffers). Overlaps suballocator
+    /// and placed-heap backing memory.
+    pub live_buffer_requirements_bytes: u64,
+    /// Count of live dedicated or explicit placed memory heaps allocated
+    /// outside the suballocator.
+    pub dedicated_or_placed_heap_count: u64,
+    /// Total backing bytes of live dedicated or explicit placed memory heaps
+    /// allocated outside the suballocator. Disjoint from suballocator
+    /// `block_bytes`.
+    pub dedicated_or_placed_heap_bytes: u64,
+    /// Count of live imported host memory buffers. Never included in GPU totals.
+    pub imported_host_count: u64,
+    /// Total bytes of live imported host memory buffers. Never added to any
+    /// GPU allocator, placed-heap, live-buffer, or staging/upload total.
+    pub imported_host_bytes: u64,
+    /// Sum of driver-reported memory requirement sizes across live
+    /// [`MemoryClass::Upload`] buffers (suballocated or placed) and internal
+    /// transient staging/scratch buffers. Subset of
+    /// [`Self::live_buffer_requirements_bytes`]; excludes imported host memory.
+    pub staging_and_upload_buffer_bytes: u64,
+    /// Number of currently cached `VkShaderModule` handles retained by the
+    /// host. Indirect proxy for unmeasurable driver-internal shader memory.
+    pub cached_shader_modules: u64,
+    /// Total input SPIR-V bytes from which the currently cached
+    /// `VkShaderModule` handles were created (`words.len() * 4`). Does not
+    /// directly measure the driver's internal representation size.
+    pub cached_shader_module_spirv_bytes: u64,
+    /// Number of live Vulkan graphics pipeline handles (including mesh
+    /// pipelines and multi-variant fallback pipelines, and pipelines retired
+    /// awaiting GPU completion). Indirect proxy for unmeasurable
+    /// driver-internal pipeline memory.
+    pub live_graphics_pipelines: u64,
+    /// Number of live Vulkan compute pipeline handles (including any internal
+    /// helper compute pipelines and pipelines retired awaiting GPU
+    /// completion). Indirect proxy for unmeasurable driver-internal pipeline
+    /// memory.
+    pub live_compute_pipelines: u64,
+    /// Number of live Vulkan image view handles (including internal sentinel
+    /// views, auxiliary format-fallback views, and views retired awaiting GPU
+    /// completion). Indirect proxy for driver-internal descriptor/view state.
+    pub live_image_views: u64,
+    /// Number of live Vulkan sampler handles (including the sentinel sampler
+    /// and retired samplers awaiting GPU completion). Indirect proxy for
+    /// driver-internal sampler state.
+    pub live_samplers: u64,
+}
+
+impl HostMemoryStats {
+    /// Return the suballocator statistics for `class`.
+    pub const fn kind_stats(&self, class: MemoryClass) -> MemoryKindStats {
+        match class {
+            MemoryClass::Device => self.device,
+            MemoryClass::Upload => self.upload,
+            MemoryClass::Readback => self.readback,
+            MemoryClass::DeviceHostCoherent => self.device_host_coherent,
+        }
+    }
+
+    /// Total live suballocations across all four [`MemoryClass`] suballocator
+    /// pools (excludes placed heaps and imported host memory).
+    pub const fn allocator_live_allocations(&self) -> u64 {
+        self.device
+            .live_allocations
+            .saturating_add(self.upload.live_allocations)
+            .saturating_add(self.readback.live_allocations)
+            .saturating_add(self.device_host_coherent.live_allocations)
+    }
+
+    /// Total requested bytes across all four [`MemoryClass`] suballocator
+    /// pools (subset of [`Self::allocator_used_bytes`]).
+    pub const fn allocator_bytes_requested(&self) -> u64 {
+        self.device
+            .bytes_requested
+            .saturating_add(self.upload.bytes_requested)
+            .saturating_add(self.readback.bytes_requested)
+            .saturating_add(self.device_host_coherent.bytes_requested)
+    }
+
+    /// Total live backing blocks across all four [`MemoryClass`] suballocator
+    /// pools.
+    pub const fn allocator_block_count(&self) -> u64 {
+        self.device
+            .block_count
+            .saturating_add(self.upload.block_count)
+            .saturating_add(self.readback.block_count)
+            .saturating_add(self.device_host_coherent.block_count)
+    }
+
+    /// Total backing block bytes reserved from the driver across all four
+    /// [`MemoryClass`] suballocator pools.
+    pub const fn allocator_block_bytes(&self) -> u64 {
+        self.device
+            .block_bytes
+            .saturating_add(self.upload.block_bytes)
+            .saturating_add(self.readback.block_bytes)
+            .saturating_add(self.device_host_coherent.block_bytes)
+    }
+
+    /// Total suballocated bytes (including padding) across all four
+    /// [`MemoryClass`] suballocator pools (subset of
+    /// [`Self::allocator_block_bytes`]).
+    pub const fn allocator_used_bytes(&self) -> u64 {
+        self.device
+            .used_bytes
+            .saturating_add(self.upload.used_bytes)
+            .saturating_add(self.readback.used_bytes)
+            .saturating_add(self.device_host_coherent.used_bytes)
+    }
+
+    /// Total host-allocated GPU backing bytes across the suballocator blocks
+    /// and dedicated/placed heaps (`allocator_block_bytes() +
+    /// dedicated_or_placed_heap_bytes`).
+    ///
+    /// Never includes [`Self::imported_host_bytes`], and never double-counts
+    /// [`Self::live_image_requirements_bytes`],
+    /// [`Self::live_buffer_requirements_bytes`], or
+    /// [`Self::staging_and_upload_buffer_bytes`].
+    pub const fn total_gpu_allocated_bytes(&self) -> u64 {
+        self.allocator_block_bytes()
+            .saturating_add(self.dedicated_or_placed_heap_bytes)
+    }
 }
 
 /// Optional features and hard limits.
@@ -307,7 +565,7 @@ pub struct Features {
     /// `Unsupported("rect list")`. `false` in both presets and on `MockHost`
     /// until a host opts in.
     pub rect_list: bool,
-    /// Whether [`MemoryClass::DeviceHostCoherent`](crate::resource::MemoryClass::DeviceHostCoherent)
+    /// Whether [`MemoryClass::DeviceHostCoherent`]
     /// buffers (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, such as ReBAR
     /// discrete VRAM or unified APU memory) are supported. `false` in both
     /// presets and on `MockHost` until a host opts in.

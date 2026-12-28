@@ -564,9 +564,16 @@ impl VkHost {
                 return Err(err);
             }
         };
-        let p = textures.view_payload_mut(view)?;
+        let p = match textures.view_payload_mut(view) {
+            Ok(p) => p,
+            Err(err) => {
+                unsafe { self.context.device.destroy_image_view(r64_view, None) };
+                return Err(err);
+            }
+        };
         p.r64_view = Some(r64_view);
         p.storage_slot_r64 = Some(slot);
+        self.allocator.ledger().record_image_views_created(1);
         Ok(slot)
     }
 
