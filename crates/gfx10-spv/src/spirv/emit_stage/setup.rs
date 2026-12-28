@@ -8,6 +8,8 @@ pub(super) struct PreparedStage {
     pub(super) bvh_float_mode: BvhFloatMode,
     pub(super) bvh_spec: Option<bvh::ResolvedBvhSpec>,
     pub(super) bvh_telemetry_members: Option<(usize, usize)>,
+    /// `(sample_offset, shader_tag)` when ray samples are recorded.
+    pub(super) bvh_ray_samples: Option<(u32, u32)>,
     pub(super) hw_ftz32: bool,
     pub(super) helper_inline_policy: HelperInlinePolicy,
     pub(super) helper_lane_policy: HelperLanePolicy,
@@ -422,6 +424,34 @@ pub(super) fn prepare_stage(
     if let Some(spec) = bvh_spec {
         bvh::collect_bvh_constants(spec, &mut u32_bits, &mut f32_bits, &mut u64_bits);
     }
+    let bvh_ray_samples = match options.bvh_telemetry() {
+        BvhTelemetry::CountersAndRaySamplesAt {
+            sample_offset,
+            shader_tag,
+            ..
+        } if bvh_spec.is_some() => {
+            if sample_offset < bvh_samples::MIN_SAMPLE_OFFSET
+                || sample_offset % 4 != 0
+                || sample_offset
+                    .checked_add(bvh_samples::REGION_BYTES)
+                    .is_none()
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "bvh telemetry",
+                });
+            }
+            bvh::collect_bvh_sample_constants(
+                program,
+                sample_offset,
+                shader_tag,
+                &mut u32_bits,
+                &mut u64_bits,
+            );
+            Some((sample_offset, shader_tag))
+        }
+        _ => None,
+    };
     let hw_ftz32 = resolve_hw_ftz32(program, options.f32_denorm_mode(), bvh_spec.is_some());
     if hw_ftz32
         && program
@@ -607,9 +637,7 @@ pub(super) fn prepare_stage(
     let mut bvh_telemetry_members: Option<(usize, usize)> = None;
     let push_members: Vec<(u32, RootMember)> = match root_mode {
         RootMode::Legacy(push_dwords) => {
-            if bvh_spec.is_some()
-                && matches!(options.bvh_telemetry(), BvhTelemetry::CountersAt { .. })
-            {
+            if bvh_spec.is_some() && options.bvh_telemetry().address_source().is_some() {
                 return Err(ShaderError::Unsupported {
                     offset: 0,
                     what: "bvh telemetry",
@@ -663,7 +691,7 @@ pub(super) fn prepare_stage(
         }) => {
             let resolved = root.resolve_bindings(bindings)?;
             if bvh_spec.is_some()
-                && let BvhTelemetry::CountersAt { field, lo_dword } = options.bvh_telemetry()
+                && let Some((field, lo_dword)) = options.bvh_telemetry().address_source()
             {
                 let Some(pair) = root.constant_member_pair(field, lo_dword) else {
                     return Err(ShaderError::Unsupported {
@@ -1478,6 +1506,7 @@ pub(super) fn prepare_stage(
         bvh_float_mode: options.bvh_float_mode(),
         bvh_spec,
         bvh_telemetry_members,
+        bvh_ray_samples,
         hw_ftz32,
         helper_inline_policy: options.helper_inline_policy(),
         helper_lane_policy: options.helper_lane_policy(),

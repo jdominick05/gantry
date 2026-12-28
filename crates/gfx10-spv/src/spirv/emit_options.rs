@@ -345,6 +345,42 @@ pub enum BvhTelemetry {
     /// - `box_hit_child_box + box_hit_child_tri + box_hit_child_instance +
     ///   box_hit_child_other == box_hits`
     CountersAt { field: u32, lo_dword: u32 },
+    /// The counters of [`Self::CountersAt`], plus a sample of whole rays: the
+    /// inputs, node words and result of each intersection, for up to
+    /// [`bvh_samples::MAX_RAYS`](super::bvh_samples::MAX_RAYS) invocations
+    /// and [`bvh_samples::MAX_STEPS`](super::bvh_samples::MAX_STEPS)
+    /// intersections each.
+    ///
+    /// The sample region starts `sample_offset` bytes after the counter
+    /// block's device address. The offset is a multiple of 4 and at least
+    /// [`bvh_samples::MIN_SAMPLE_OFFSET`](super::bvh_samples::MIN_SAMPLE_OFFSET),
+    /// and the caller's buffer must hold
+    /// [`bvh_samples::REGION_BYTES`](super::bvh_samples::REGION_BYTES) from
+    /// there. `shader_tag` is copied into every record.
+    ///
+    /// Nothing is recorded until the host arms the region. See
+    /// [`bvh_samples`](super::bvh_samples) for arming, the record layout and
+    /// the decoder. A zero device address and inactive lanes record nothing.
+    CountersAndRaySamplesAt {
+        field: u32,
+        lo_dword: u32,
+        sample_offset: u32,
+        shader_tag: u32,
+    },
+}
+
+impl BvhTelemetry {
+    /// Root `(field, lo_dword)` of the device address, when anything is
+    /// recorded.
+    pub(in crate::spirv) fn address_source(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Off => None,
+            Self::CountersAt { field, lo_dword }
+            | Self::CountersAndRaySamplesAt {
+                field, lo_dword, ..
+            } => Some((field, lo_dword)),
+        }
+    }
 }
 
 /// Per-instruction-site static sampler binding (RFC 0008 §5).

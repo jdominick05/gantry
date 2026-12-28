@@ -92,6 +92,7 @@
 //! shader.
 
 mod alu_spec;
+pub mod bvh_samples;
 mod emit_options;
 mod emit_stage;
 mod entry;

@@ -1378,3 +1378,27 @@ GPU counter readbacks against synthetic `box16`, `box32` (including inverted
 boxes, negative and parallel rays, and all four child-tag classes), triangle
 hit/miss/NaN, invalid tag `6`/`7`, OOB, wrong T# type, and zero-BDA cases with
 zero Vulkan validation errors.
+
+### 16.1 Ray samples
+
+Counters cannot tell empty nodes from wrong rays or a wrong root.
+`BvhTelemetry::CountersAndRaySamplesAt { field, lo_dword, sample_offset,
+shader_tag }` keeps the counters above and also records whole rays in a region
+that starts `sample_offset` bytes after the same device address. The layout,
+arming rules and decoder are public in `gfx10_spv::spirv::bvh_samples`.
+
+- One invocation is one ray. It decides at its first active intersection,
+  keeps the decision in a `Private` word, and records up to 32 consecutive
+  intersections. Up to 16 invocations get a slot. Whole rays are followed
+  because one isolated test usually shows only the root.
+- The host arms with one word holding a 12-bit generation and the number of
+  rays. Each record names its generation and ends with a checksum, so re-arming
+  needs no clear and an incomplete or doubly written record is detected.
+- The recorder is one out-of-line function with no loops and no result. The BVH
+  helper gains one call and no blocks, so control flow and results are those of
+  `CountersAt`.
+- Disarmed, each intersection costs the call and a `Private` load, and the
+  first one of an invocation one atomic load. Node memory is read only for a
+  recorded step: the first 16 words of a valid node, after translation.
+- `Off`, `CountersAt`, `StubMiss` and non-BVH modules are unchanged, so
+  `SPIRV_BVH_EPOCH` does not move.

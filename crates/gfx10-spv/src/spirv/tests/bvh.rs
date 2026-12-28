@@ -296,6 +296,7 @@ enum Ptr {
     Input(u32),
     Phys(u64),
     Scratch(Option<u32>),
+    Private(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -315,7 +316,9 @@ struct Env {
     tid: [u32; 3],
     memory: BTreeMap<u64, u32>,
     scratch: HashMap<u32, u32>,
+    private: HashMap<u32, u32>,
     phys_loads: Vec<u64>,
+    atomic_loads: Vec<u64>,
     fn_calls: Vec<u32>,
     float_ops_checked: usize,
     signed_zero_inf_nan_preserve_f32: bool,
@@ -328,7 +331,9 @@ impl Env {
             tid,
             memory,
             scratch: HashMap::new(),
+            private: HashMap::new(),
             phys_loads: Vec::new(),
+            atomic_loads: Vec::new(),
             fn_calls: Vec::new(),
             float_ops_checked: 0,
             signed_zero_inf_nan_preserve_f32: false,
@@ -404,6 +409,11 @@ fn run_spirv(words: &[u32], env: &mut Env) {
             }
             59 => {
                 if a[2] == 7 {
+                    continue;
+                }
+                if a[2] == 6 {
+                    env.private.insert(a[1], globals[&a[3]].u32());
+                    globals.insert(a[1], Val::Ptr(Ptr::Private(a[1])));
                     continue;
                 }
                 let val = match a[2] {
@@ -548,6 +558,7 @@ fn exec_fn(
                         Val::Bits(u64::from(word), 32)
                     }
                     Ptr::Scratch(None) => panic!("load whole scratch array"),
+                    Ptr::Private(var) => Val::Bits(u64::from(env.private[var]), 32),
                 };
                 regs.insert(a[1], v);
             }
@@ -557,6 +568,9 @@ fn exec_fn(
                 }
                 Val::Ptr(Ptr::Scratch(Some(idx))) => {
                     env.scratch.insert(idx, regs[&a[1]].u32());
+                }
+                Val::Ptr(Ptr::Private(var)) => {
+                    env.private.insert(var, regs[&a[1]].u32());
                 }
                 _ => panic!("store non-phys/scratch"),
             },
@@ -786,6 +800,15 @@ fn exec_fn(
                 };
                 let mask = if w == 64 { u64::MAX } else { 0xFFFF_FFFF };
                 regs.insert(a[1], Val::Bits((!regs[&a[2]].u64()) & mask, w));
+            }
+            227 => {
+                // OpAtomicLoad %u32 %res %ptr %scope %semantics
+                let Val::Ptr(Ptr::Phys(addr)) = regs[&a[2]] else {
+                    panic!("OpAtomicLoad non-phys ptr");
+                };
+                env.atomic_loads.push(addr);
+                let word = env.memory.get(&addr).copied().unwrap_or(0);
+                regs.insert(a[1], Val::Bits(u64::from(word), 32));
             }
             234 => {
                 // OpAtomicIAdd %u32 %res %ptr %scope %semantics %value
@@ -7420,3 +7443,5 @@ fn bvh_telemetry_zero_child_ptr_counts_as_other_not_tri() {
         }
     }
 }
+
+mod samples;

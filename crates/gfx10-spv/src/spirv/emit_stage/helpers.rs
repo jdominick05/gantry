@@ -813,6 +813,9 @@ impl StageEmit<'_> {
                 self.emit_bvh_va_hook(writer, va_hook);
             }
             self.emit_bvh_helper(writer, helper, spec)?;
+            if let Some(samples) = helper.samples {
+                self.emit_bvh_sample(writer, samples, spec);
+            }
         }
         Ok(())
     }

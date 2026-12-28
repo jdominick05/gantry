@@ -15,6 +15,7 @@
 //!   stable `(key, index)` sorting network;
 //! - Triangle nodes (`0..=3`, 64 B) delegated to [`super::tri`].
 
+use super::sample::BvhSampleArgs;
 use super::{BvhHelperIds, BvhVaHookIds, ResolvedBvhSpec};
 use crate::ShaderError;
 use crate::spirv::emit_stage::StageEmit;
@@ -127,6 +128,7 @@ impl StageEmit<'_> {
         let telem = ids
             .telem_add_fn
             .map(|add_fn| (add_fn, param(writer, u64_ty)));
+        let samples = ids.samples.map(|samples| (samples, param(writer, u32_ty)));
 
         let (entry, valid_dispatch, box_prep, tri_entry, dispatch_merge, invalid_blk, fn_merge) = (
             writer.id(),
@@ -758,6 +760,43 @@ impl StageEmit<'_> {
                 invalid_blk,
             ],
         );
+        if let Some((samples, site)) = samples
+            && let Some((_, telem_bda)) = telem
+        {
+            // The translated address does not dominate this block.
+            let resolved_address = writer.id();
+            writer.op(
+                OP_PHI,
+                &[
+                    u64_ty,
+                    resolved_address,
+                    eff_node_addr,
+                    valid_out_blk,
+                    ku64(0),
+                    invalid_blk,
+                ],
+            );
+            self.call_bvh_sample(
+                writer,
+                samples,
+                BvhSampleArgs {
+                    telem_bda,
+                    active,
+                    site,
+                    node_pointer: ptr,
+                    node_type,
+                    guest_address: node_addr,
+                    resolved_address,
+                    guards: [type_ok, is_known, in_size, in_va48],
+                    descriptor: [t0, t1, t2, t3],
+                    extent,
+                    origin: orig,
+                    direction: dir,
+                    inverse_direction: inv,
+                    result: final_res,
+                },
+            );
+        }
         writer.op(OP_RETURN_VALUE, &[final_res]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
