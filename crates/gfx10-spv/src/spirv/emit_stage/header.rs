@@ -43,6 +43,7 @@ pub(super) struct ReservedHeader {
     pub(super) legacy_mul_product: Option<u32>,
     pub(super) bvh_no_contraction: Option<[u32; bvh::BVH_NO_CONTRACTION_COUNT]>,
     pub(super) bvh_va_hook_fn: Option<u32>,
+    pub(super) bvh_sample_state_var: Option<u32>,
     pub(super) decorated_slot_ids: BTreeSet<u32>,
     pub(super) ids: HeaderIds,
 }
@@ -638,6 +639,7 @@ pub(super) fn reserve_and_write_header(
     let bvh_va_hook_fn = (setup.bvh_spec.is_some()
         && setup.bvh_address_mode == BvhAddressMode::GuestVaHook)
         .then(|| writer.id());
+    let bvh_sample_state_var = setup.bvh_ray_samples.map(|_| writer.id());
     let bvh_native_float_preserve =
         setup.bvh_spec.is_some() && setup.bvh_float_mode == BvhFloatMode::NativeFloatPreserve;
 
@@ -701,6 +703,7 @@ pub(super) fn reserve_and_write_header(
             legacy_mul_product,
             bvh_no_contraction: bvh_no_contraction.as_ref(),
             bvh_va_hook_fn,
+            bvh_sample_state_var,
             bvh_native_float_preserve,
             hw_ftz32: setup.hw_ftz32,
             graphics: &setup.graphics,
@@ -759,6 +762,7 @@ pub(super) fn reserve_and_write_header(
         legacy_mul_product,
         bvh_no_contraction,
         bvh_va_hook_fn,
+        bvh_sample_state_var,
         decorated_slot_ids,
         ids,
     }
@@ -977,6 +981,7 @@ struct HeaderDeclarations<'a> {
     legacy_mul_product: Option<u32>,
     bvh_no_contraction: Option<&'a [u32; bvh::BVH_NO_CONTRACTION_COUNT]>,
     bvh_va_hook_fn: Option<u32>,
+    bvh_sample_state_var: Option<u32>,
     bvh_native_float_preserve: bool,
     hw_ftz32: bool,
     graphics: &'a GraphicsPlan,
@@ -1067,6 +1072,7 @@ fn write_header(
         legacy_mul_product,
         bvh_no_contraction,
         bvh_va_hook_fn,
+        bvh_sample_state_var,
         bvh_native_float_preserve,
         hw_ftz32,
         graphics,
@@ -1264,6 +1270,7 @@ fn write_header(
     if let Some(rodata) = rodata_var {
         entry.push(rodata);
     }
+    entry.extend(bvh_sample_state_var);
     entry.extend(graphics.vars.values().map(|v| v.id));
     if let Some(mesh) = mesh {
         entry.extend(mesh.interface());

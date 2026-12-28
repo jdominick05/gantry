@@ -15,7 +15,10 @@
 //! `Size`-guarded `PhysicalStorageBuffer64` loads.
 
 mod helper;
+mod sample;
 mod tri;
+
+pub(super) use sample::{BvhSampleIds, bvh_sample_parameter_types, collect_bvh_sample_constants};
 
 use super::*;
 
@@ -189,6 +192,7 @@ pub(super) struct BvhHelperIds {
     pub(super) no_contraction: [u32; BVH_NO_CONTRACTION_COUNT],
     pub(super) va_hook: Option<BvhVaHookIds>,
     pub(super) telem_add_fn: Option<u32>,
+    pub(super) samples: Option<BvhSampleIds>,
 }
 
 /// Whether `program` contains any BVH node-test instruction.
@@ -624,31 +628,32 @@ impl StageEmit<'_> {
             );
             let telem_bda = writer.id();
             writer.op(OP_BITWISE_OR, &[self.u64_type, telem_bda, lo64, hi_shifted]);
-            writer.op(
-                OP_FUNCTION_CALL,
-                &[
-                    helper.result_struct,
-                    call_res,
-                    helper.function,
-                    ptr64,
-                    extent,
-                    orig[0],
-                    orig[1],
-                    orig[2],
-                    dir[0],
-                    dir[1],
-                    dir[2],
-                    inv[0],
-                    inv[1],
-                    inv[2],
-                    t[0],
-                    t[1],
-                    t[2],
-                    t[3],
-                    active,
-                    telem_bda,
-                ],
-            );
+            let mut operands = vec![
+                helper.result_struct,
+                call_res,
+                helper.function,
+                ptr64,
+                extent,
+                orig[0],
+                orig[1],
+                orig[2],
+                dir[0],
+                dir[1],
+                dir[2],
+                inv[0],
+                inv[1],
+                inv[2],
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                active,
+                telem_bda,
+            ];
+            if helper.samples.is_some() {
+                operands.push(self.constant(Ty::U32, offset as u32, offset)?);
+            }
+            writer.op(OP_FUNCTION_CALL, &operands);
         } else {
             writer.op(
                 OP_FUNCTION_CALL,

@@ -1378,3 +1378,43 @@ GPU counter readbacks against synthetic `box16`, `box32` (including inverted
 boxes, negative and parallel rays, and all four child-tag classes), triangle
 hit/miss/NaN, invalid tag `6`/`7`, OOB, wrong T# type, and zero-BDA cases with
 zero Vulkan validation errors.
+
+### 16.1 Ray samples
+
+Counters cannot tell empty nodes from wrong rays or a wrong root.
+`BvhTelemetry::CountersAndRaySamplesAt { field, lo_dword, sample_offset,
+shader_tag }` keeps the counters above and also records whole rays in a region
+that starts `sample_offset` bytes after the same device address. The layout,
+arming rules and decoder are public in `gfx10_spv::spirv::bvh_samples`.
+
+- One invocation is one ray. It decides at its first active intersection,
+  keeps the decision in a `Private` word, and records up to 32 consecutive
+  intersections. Up to 16 invocations get a slot. Whole rays are followed
+  because one isolated test usually shows only the root.
+- The host arms with a header whose arm word holds a 12-bit generation and the
+  number of rays. Arming `n` rays fills slots `0..n`. Each record names its
+  generation and ends with a checksum, so re-arming needs no clear and an
+  incomplete or doubly written record is detected.
+- First come alone lets one wave take every slot. The header also holds a
+  stride and an asked count: while armed, each invocation takes the next number
+  from the count, and with a stride `n >= 2` only multiples of `n` ask for a
+  slot. The choice uses neither invocation ids, which say nothing about a ray
+  list, nor ray data, which could be identical for every ray.
+- The count goes on after the slots are full, so the host can pick a better
+  stride. It is exact only when no work was running while the header was
+  written and all of it has finished at the read; it is modulo 2^32.
+- A shader can read a half-written header. Slot and generation come from one
+  atomic add to the arm word, and the stride and count only gate it, so the
+  result is at worst wrong spacing or a miscount, never an out-of-range address
+  or a record under another generation.
+- The recorder is one out-of-line function with no loops and no result. The BVH
+  helper gains one call and no blocks, so control flow and results are those of
+  `CountersAt`.
+- Disarmed, each intersection costs the call and a `Private` load, and the
+  first one of an invocation one atomic load. Armed, that first one adds an
+  atomic load of the stride and an atomic add to the count, plus an add to the
+  arm word for a picked invocation while a slot is free. Node memory is read
+  only for a recorded step: the first 16 words of a valid node, after
+  translation.
+- `Off`, `CountersAt`, `StubMiss` and non-BVH modules are unchanged, so
+  `SPIRV_BVH_EPOCH` does not move.

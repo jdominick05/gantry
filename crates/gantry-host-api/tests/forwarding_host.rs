@@ -66,7 +66,9 @@ use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
     SamplerDesc,
 };
-use gantry_host_api::device::{AdapterInfo, Api, DeviceInfo, Features, MemoryBudgetUsage};
+use gantry_host_api::device::{
+    AdapterInfo, Api, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage,
+};
 use gantry_host_api::mock::MockHost;
 use gantry_host_api::pipeline::{
     ComputePipelineDesc, DepthState, GraphicsPipelineDesc, GraphicsPipelineDescEx,
@@ -395,6 +397,8 @@ struct Probe {
     /// Optional live memory budget usage override for testing the `Some` path
     /// through forwarding wrappers (`None` forwards to `self.inner`).
     memory_budget_usage: Option<MemoryBudgetUsage>,
+    /// The same for `memory_stats`.
+    memory_stats: Option<HostMemoryStats>,
 }
 
 impl Probe {
@@ -437,6 +441,7 @@ impl Probe {
             meshes: None,
             graphics_subgroup_sizes: false,
             memory_budget_usage: None,
+            memory_stats: None,
         }
     }
 
@@ -459,6 +464,12 @@ impl Probe {
     /// The same host returning a live `MemoryBudgetUsage` snapshot.
     fn with_memory_budget_usage(mut self, usage: MemoryBudgetUsage) -> Self {
         self.memory_budget_usage = Some(usage);
+        self
+    }
+
+    /// The same host returning a `HostMemoryStats` snapshot.
+    fn with_memory_stats(mut self, stats: HostMemoryStats) -> Self {
+        self.memory_stats = Some(stats);
         self
     }
 
@@ -601,6 +612,10 @@ impl HostGpu for Probe {
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
         self.memory_budget_usage
             .or_else(|| self.inner.memory_budget_usage())
+    }
+
+    fn memory_stats(&self) -> Option<HostMemoryStats> {
+        self.memory_stats.or_else(|| self.inner.memory_stats())
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {
@@ -1966,4 +1981,23 @@ fn memory_budget_usage_forwards_none_and_some_through_wrappers() {
     let recorder = RecordingHost::new(boxed);
     assert_eq!(recorder.memory_budget_usage(), Some(expected));
     assert!(recorder.trace().is_ok());
+}
+
+#[test]
+fn memory_stats_forwards_through_the_recording_host() {
+    let seen = Arc::new(Requests::default());
+    let plain = RecordingHost::new(Box::new(Probe::new(strict(Api::Vulkan, false), &seen)));
+    assert_eq!(plain.memory_stats(), None);
+
+    let expected = HostMemoryStats {
+        live_buffer_count: 3,
+        live_buffer_requirements_bytes: 4096,
+        ..HostMemoryStats::default()
+    };
+    let probe = Probe::new(strict(Api::Vulkan, false), &seen).with_memory_stats(expected);
+    let recorder = RecordingHost::new(Box::new(probe));
+    assert_eq!(recorder.memory_stats(), Some(expected));
+    // A device query is not an operation.
+    let trace = recorder.trace().expect("still recordable");
+    assert!(trace.ops.is_empty());
 }

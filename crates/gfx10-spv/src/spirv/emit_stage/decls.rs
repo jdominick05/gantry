@@ -138,6 +138,8 @@ pub(super) fn emit_declarations(
         ref root_ptrs,
         ref pc_rel,
         bvh_telemetry_members,
+        bvh_ray_samples,
+        bvh_address_mode,
         hw_ftz32,
         scratch_dwords,
         movrel_vgprs,
@@ -190,6 +192,7 @@ pub(super) fn emit_declarations(
         legacy_mul_product,
         bvh_no_contraction,
         bvh_va_hook_fn,
+        bvh_sample_state_var,
         ids,
         ..
     } = header;
@@ -1559,6 +1562,12 @@ pub(super) fn emit_declarations(
             })
             .0
     });
+    // The private decision word of the ray sample recorder.
+    let bvh_sample_state = bvh_sample_state_var.map(|variable| {
+        let pointer = writer.id();
+        writer.op(OP_TYPE_POINTER, &[pointer, STORAGE_PRIVATE, u32_type]);
+        (pointer, variable)
+    });
     let bvh_helper = bvh_no_contraction.map(|no_contraction| {
         let result_struct = writer.id();
         writer.op(
@@ -1566,7 +1575,13 @@ pub(super) fn emit_declarations(
             &[result_struct, u32_type, u32_type, u32_type, u32_type],
         );
         let function_type = writer.id();
-        if bvh_telem_add_fn.is_some() {
+        if bvh_sample_state.is_some() {
+            // As the telemetry shape, plus the instruction offset.
+            let mut types = vec![function_type, result_struct, u64_type];
+            types.extend([u32_type; 14]);
+            types.extend([bool_type, u64_type, u32_type]);
+            writer.op(OP_TYPE_FUNCTION, &types);
+        } else if bvh_telem_add_fn.is_some() {
             writer.op(
                 OP_TYPE_FUNCTION,
                 &[
@@ -1627,6 +1642,27 @@ pub(super) fn emit_declarations(
                 function_type: va_hook_ty,
             }
         });
+        let samples = bvh_sample_state.zip(bvh_ray_samples).map(
+            |((_, state), (sample_offset, shader_tag))| {
+                let sample_type = writer.id();
+                let mut types = vec![sample_type, void];
+                types.extend(bvh::bvh_sample_parameter_types(
+                    u32_type,
+                    u64_type,
+                    bool_type,
+                    result_struct,
+                ));
+                writer.op(OP_TYPE_FUNCTION, &types);
+                bvh::BvhSampleIds {
+                    function: writer.id(),
+                    function_type: sample_type,
+                    state,
+                    sample_offset,
+                    shader_tag,
+                    address_mode: bvh_address_mode,
+                }
+            },
+        );
         bvh::BvhHelperIds {
             function: writer.id(),
             function_type,
@@ -1634,6 +1670,7 @@ pub(super) fn emit_declarations(
             no_contraction,
             va_hook,
             telem_add_fn: bvh_telem_add_fn,
+            samples,
         }
     });
     let input_pointer = (local_invocation.is_some() || workgroup_id.is_some() || mesh.is_some())
@@ -1739,6 +1776,12 @@ pub(super) fn emit_declarations(
         );
     }
     writer.op(OP_VARIABLE, &[push_pointer, push, STORAGE_PUSH_CONSTANT]);
+    if let Some((pointer, variable)) = bvh_sample_state {
+        writer.op(
+            OP_VARIABLE,
+            &[pointer, variable, STORAGE_PRIVATE, u32_constants[&0]],
+        );
+    }
     if let (Some(local_inv), Some(pointer)) = (local_invocation, input_pointer) {
         writer.op(OP_VARIABLE, &[pointer, local_inv, STORAGE_INPUT]);
     }
