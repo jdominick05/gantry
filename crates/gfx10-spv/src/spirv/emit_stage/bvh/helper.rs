@@ -576,8 +576,9 @@ impl StageEmit<'_> {
             self.bvh_telem_inc(writer, add_fn, bda, out_off, ok);
 
             // Mutually exclusive hit child-tag breakdown partitioning `box_hits`:
-            //   box -> [9] (off 36), tri -> [10] (off 40),
-            //   instance (tag 6) -> [11] (off 44), other -> [12] (off 48).
+            //   box -> [9] (off 36), tri (nonzero) -> [10] (off 40),
+            //   instance (tag 6) -> [11] (off 44),
+            //   other (including child_ptr == 0) -> [12] (off 48).
             let box_hit_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, hit);
             let child_shifted = if spec.type_shift == 0 {
                 child_ptr
@@ -601,7 +602,9 @@ impl StageEmit<'_> {
             } else {
                 self.bvh_u32(writer, OP_I_SUB, child_tag, ku32(spec.tri_node_type))
             };
-            let child_is_tri = self.bvh_cmp(writer, OP_U_LESS_THAN, child_tri_idx, ku32(4));
+            let child_nonzero = self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(0));
+            let child_tri_tag = self.bvh_cmp(writer, OP_U_LESS_THAN, child_tri_idx, ku32(4));
+            let child_is_tri = self.bvh_bool(writer, OP_LOGICAL_AND, child_nonzero, child_tri_tag);
             let child_is_inst = self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(6));
             let child_off0 = self.bvh_sel(writer, u64_ty, child_is_inst, ku64(44), ku64(48));
             let child_off1 = self.bvh_sel(writer, u64_ty, child_is_tri, ku64(40), child_off0);
