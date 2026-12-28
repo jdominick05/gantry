@@ -621,6 +621,39 @@ fn allocation_failures_keep_their_category() {
 }
 
 #[test]
+fn rect_list_gs_cache_stats_track_entries_and_spirv_bytes() {
+    use super::rect_list::{
+        rect_list_gs_cache_stats, RectListBuiltin, RectListGsCache, RectListGsKey,
+    };
+    use ash::vk::Handle as _;
+
+    let cache = RectListGsCache::new(HashMap::new());
+    assert_eq!(rect_list_gs_cache_stats(&cache), (0, 0));
+
+    let k1 = RectListGsKey {
+        block_builtins: vec![RectListBuiltin::Position],
+        bare_builtins: Vec::new(),
+        locations: Vec::new(),
+        fs_primitive_id: None,
+    };
+    let k2 = RectListGsKey {
+        block_builtins: vec![RectListBuiltin::Position],
+        bare_builtins: Vec::new(),
+        locations: Vec::new(),
+        fs_primitive_id: Some(true),
+    };
+    {
+        let mut map = cache.lock().unwrap();
+        map.insert(k1, (vk::ShaderModule::from_raw(1), 512));
+        map.insert(k2, (vk::ShaderModule::from_raw(2), 1024));
+    }
+    assert_eq!(rect_list_gs_cache_stats(&cache), (2, 1536));
+
+    cache.lock().unwrap().clear();
+    assert_eq!(rect_list_gs_cache_stats(&cache), (0, 0));
+}
+
+#[test]
 fn tokens_are_distinct_and_never_a_mock_token() {
     let first = host_token(1);
     let second = host_token(2);

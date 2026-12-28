@@ -208,6 +208,11 @@ impl VkHost {
 
     pub(super) fn release_buffer(&self, buffer: VkBuffer) {
         if buffer.placed_heap.is_some() {
+            if let Some((req_size, is_upload)) = buffer.placed_req_size {
+                self.allocator
+                    .ledger()
+                    .record_buffer_destroyed(req_size, is_upload);
+            }
             unsafe {
                 self.context
                     .device
@@ -221,6 +226,9 @@ impl VkHost {
     }
 
     pub(super) fn release_texture(&self, texture: VkTexture) {
+        if let Some(req_size) = texture.req_size {
+            self.allocator.ledger().record_image_destroyed(req_size);
+        }
         // A swapchain image is its swapchain's to destroy.
         if let Some(allocation) = texture.allocation {
             unsafe { self.context.device.destroy_image(texture.image, None) };
@@ -276,10 +284,17 @@ impl VkHost {
         for item in due {
             self.release(item);
         }
+        let mut destroyed_views = 0u64;
         for (_, view) in views {
             for owned in view.views() {
                 unsafe { self.context.device.destroy_image_view(owned, None) };
+                destroyed_views += 1;
             }
+        }
+        if destroyed_views > 0 {
+            self.allocator
+                .ledger()
+                .record_image_views_destroyed(destroyed_views);
         }
         for texture in textures {
             self.release_texture(texture);
@@ -305,14 +320,26 @@ impl VkHost {
     pub(super) fn release_root(&self, item: RetiredRoot<SignaturePayload, VkPipeline>) {
         let device = &self.context.device;
         match item {
-            RetiredRoot::Pipeline(pipeline) => unsafe {
-                // Every variant of a graphics pipeline (RFC 0011 section 6.5).
-                // Its layout is shared through `pipeline_layouts` and
-                // destroyed with the host.
-                for variant in pipeline.pipelines() {
-                    device.destroy_pipeline(variant, None);
+            RetiredRoot::Pipeline(pipeline) => {
+                let count = pipeline.pipelines().count() as u64;
+                if pipeline.outputs.is_some() {
+                    self.allocator
+                        .ledger()
+                        .record_graphics_pipelines_destroyed(count);
+                } else {
+                    self.allocator
+                        .ledger()
+                        .record_compute_pipelines_destroyed(count);
                 }
-            },
+                unsafe {
+                    // Every variant of a graphics pipeline (RFC 0011 section 6.5).
+                    // Its layout is shared through `pipeline_layouts` and
+                    // destroyed with the host.
+                    for variant in pipeline.pipelines() {
+                        device.destroy_pipeline(variant, None);
+                    }
+                }
+            }
             RetiredRoot::Signature(Some(samplers)) => self.release_samplers(samplers),
             RetiredRoot::Signature(None) => {}
         }
@@ -452,6 +479,7 @@ impl VkHost {
             VkBuffer {
                 inner: buffer,
                 placed_heap: None,
+                placed_req_size: None,
             },
         ))
     }
@@ -493,6 +521,7 @@ impl VkHost {
             VkBuffer {
                 inner: buffer,
                 placed_heap: None,
+                placed_req_size: None,
             },
         ))
     }
@@ -621,16 +650,23 @@ impl VkHost {
         };
         let bound =
             unsafe { device.bind_image_memory(image, allocation.memory, allocation.offset) };
-        let texture = VkTexture {
+        let mut texture = VkTexture {
             image,
             allocation: Some(allocation),
             placed_heap: None,
+            req_size: None,
         };
         let state = bound
             .map_err(vk_error)
             .and_then(|()| texture_state(desc.initial_state, desc));
         match state {
-            Ok(state) => Ok(self.insert_texture(desc, texture, state)),
+            Ok(state) => {
+                self.allocator
+                    .ledger()
+                    .record_image_created(requirements.size);
+                texture.req_size = Some(requirements.size);
+                Ok(self.insert_texture(desc, texture, state))
+            }
             Err(error) => {
                 self.release_texture(texture);
                 Err(error)
@@ -759,6 +795,7 @@ impl VkHost {
             unsafe { self.context.device.destroy_image_view(view, None) };
             return Err(GpuError::InvalidHandle);
         }
+        self.allocator.ledger().record_image_views_created(1);
         Ok(textures.insert_view(*desc, payload))
     }
 
@@ -826,12 +863,19 @@ impl Drop for VkHost {
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner())
             .drain();
+        let mut destroyed_views = 0u64;
         for view in views
             .iter()
             .chain(retired_views.iter())
             .flat_map(VkView::views)
         {
             unsafe { self.context.device.destroy_image_view(view, None) };
+            destroyed_views += 1;
+        }
+        if destroyed_views > 0 {
+            self.allocator
+                .ledger()
+                .record_image_views_destroyed(destroyed_views);
         }
         for texture in images {
             self.release_texture(texture);
@@ -925,6 +969,9 @@ impl Drop for VkHost {
             self.release_root(item);
         }
         if let Some(clamp) = clamp_dispatch {
+            self.allocator
+                .ledger()
+                .record_compute_pipelines_destroyed(1);
             clamp.destroy(&self.context.device);
         }
         if let Some(set) = self.texture_set.take() {

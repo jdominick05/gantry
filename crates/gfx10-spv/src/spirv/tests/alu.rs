@@ -56,7 +56,16 @@ fn alu_table_covers_the_batch() {
         alu_spec("v_add_f32").unwrap().op,
         AluOp::Core(129)
     ));
-    assert!(matches!(alu_spec("v_min_f32").unwrap().op, AluOp::Ext(37)));
+    assert!(matches!(alu_spec("v_min_f32").unwrap().op, AluOp::Ext(79)));
+    assert!(matches!(alu_spec("v_max_f32").unwrap().op, AluOp::Ext(80)));
+    assert!(matches!(
+        alu_spec("v_min3_f32").unwrap().op,
+        AluOp::ExtPair(79)
+    ));
+    assert!(matches!(
+        alu_spec("v_max3_f32").unwrap().op,
+        AluOp::ExtPair(80)
+    ));
     assert!(matches!(alu_spec("v_rcp_f32").unwrap().op, AluOp::Recip));
     assert!(matches!(alu_spec("v_exp_f32").unwrap().op, AluOp::Ext(29)));
     assert!(matches!(alu_spec("v_log_f32").unwrap().op, AluOp::Ext(30)));
@@ -6960,4 +6969,164 @@ fn v_add_f64_and_adjacent_f64_ops_match_ieee754() {
     assert_eq!(mem[&(OUT + 4)], (want_bits >> 32) as u32);
     assert_eq!(mem[&(OUT + 8)], 6.0f32.to_bits());
     assert_eq!(mem[&(OUT + 12)], 6u32);
+}
+
+#[test]
+fn float_min_max_and_min3_max3_emit_glsl_nmin_nmax_and_ignore_nan() {
+    const OUT: u64 = 0x1_0000_0000;
+    const fn vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+    }
+    const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | vdst,
+            (src2 << 18) | (src1 << 9) | src0,
+        ]
+    }
+    let mut words = vec![
+        0x7E00_0280u32, // v0 = 0 (store base offset)
+        0x7E02_0202,    // v1 = s2 (a)
+        0x7E04_0203,    // v2 = s3 (b)
+        0x7E06_0204,    // v3 = s4 (c)
+    ];
+    let store = |idx: u32| [0xDC70_8000 | (idx * 4), 0x0000_0400]; // global_store_dword v0, v4 offset
+    words.push(vop2(0x0F, 4, 257, 2)); // v_min_f32 v4, v1, v2
+    words.extend(store(0));
+    words.push(vop2(0x10, 4, 257, 2)); // v_max_f32 v4, v1, v2
+    words.extend(store(1));
+    words.extend(vop3(0x151, 4, 257, 258, 259)); // v_min3_f32 v4, v1, v2, v3
+    words.extend(store(2));
+    words.extend(vop3(0x154, 4, 257, 258, 259)); // v_max3_f32 v4, v1, v2, v3
+    words.extend(store(3));
+    words.push(0xBF81_0000);
+
+    let program = build(&words, false);
+    let module = emit_compute(&program, &no_io(), 5, [1, 1, 1]).expect("emit min/max f32");
+    validate_vulkan_spirv("f32_nmin_nmax", &module.words);
+
+    let ext_ops: Vec<u32> = instructions(&module.words)
+        .into_iter()
+        .filter(|(op, ops)| *op == OP_EXT_INST && ops.len() >= 4)
+        .map(|(_, ops)| ops[3])
+        .collect();
+    assert!(
+        !ext_ops.contains(&37) && !ext_ops.contains(&40),
+        "f32 min/max must not emit GLSL FMin(37)/FMax(40): {ext_ops:?}"
+    );
+    assert_eq!(
+        ext_ops.iter().filter(|&&op| op == 79).count(),
+        3,
+        "expected 1 NMin for v_min_f32 + 2 NMin for v_min3_f32: {ext_ops:?}"
+    );
+    assert_eq!(
+        ext_ops.iter().filter(|&&op| op == 80).count(),
+        3,
+        "expected 1 NMax for v_max_f32 + 2 NMax for v_max3_f32: {ext_ops:?}"
+    );
+
+    let run = |a: u32, b: u32, c: u32| -> [u32; 4] {
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv(
+            &module.words,
+            &[OUT as u32, (OUT >> 32) as u32, a, b, c],
+            &mut mem,
+        );
+        [
+            mem[&OUT],
+            mem[&(OUT + 4)],
+            mem[&(OUT + 8)],
+            mem[&(OUT + 12)],
+        ]
+    };
+
+    let qnan = 0x7FC0_0000u32;
+    let neg_two = (-2.0f32).to_bits();
+    let one = 1.0f32.to_bits();
+    let three = 3.0f32.to_bits();
+    assert_eq!(run(qnan, one, three), [one, one, one, three]);
+    assert_eq!(run(one, qnan, neg_two), [one, one, neg_two, one]);
+    assert_eq!(run(qnan, qnan, three), [qnan, qnan, three, three]);
+    assert!(f32::from_bits(run(qnan, qnan, qnan)[0]).is_nan());
+    assert!(f32::from_bits(run(qnan, qnan, qnan)[1]).is_nan());
+    assert!(f32::from_bits(run(qnan, qnan, qnan)[2]).is_nan());
+    assert!(f32::from_bits(run(qnan, qnan, qnan)[3]).is_nan());
+}
+
+#[test]
+fn f64_min_max_emit_glsl_nmin_nmax_and_ignore_nan() {
+    const OUT: u64 = 0x1_0000_0000;
+    const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | vdst,
+            (src2 << 18) | (src1 << 9) | src0,
+        ]
+    }
+    let mut words = vec![
+        0x7E00_0280u32, // v0 = 0
+        0x7E02_0202,    // v1 = s2 (a.lo)
+        0x7E04_0203,    // v2 = s3 (a.hi)
+        0x7E06_0204,    // v3 = s4 (b.lo)
+        0x7E08_0205,    // v4 = s5 (b.hi)
+    ];
+    words.extend(vop3(0x166, 6, 257, 259, 128)); // v_min_f64 v[6:7], v[1:2], v[3:4]
+    words.extend(vop3(0x167, 8, 257, 259, 128)); // v_max_f64 v[8:9], v[1:2], v[3:4]
+    words.extend([
+        0xDC70_8000,
+        0x0000_0600,
+        0xDC70_8004,
+        0x0000_0700,
+        0xDC70_8008,
+        0x0000_0800,
+        0xDC70_800C,
+        0x0000_0900,
+        0xBF81_0000,
+    ]);
+
+    let program = build(&words, false);
+    let module = emit_compute(&program, &no_io(), 6, [1, 1, 1]).expect("emit min/max f64");
+    validate_vulkan_spirv("f64_nmin_nmax", &module.words);
+
+    let ext_ops: Vec<u32> = instructions(&module.words)
+        .into_iter()
+        .filter(|(op, ops)| *op == OP_EXT_INST && ops.len() >= 4)
+        .map(|(_, ops)| ops[3])
+        .collect();
+    assert!(
+        !ext_ops.contains(&37) && !ext_ops.contains(&40),
+        "f64 min/max must not emit GLSL FMin(37)/FMax(40): {ext_ops:?}"
+    );
+    assert_eq!(ext_ops.iter().filter(|&&op| op == 79).count(), 1);
+    assert_eq!(ext_ops.iter().filter(|&&op| op == 80).count(), 1);
+
+    let run = |a: f64, b: f64| -> (u64, u64) {
+        let ab = a.to_bits();
+        let bb = b.to_bits();
+        let mut mem = std::collections::BTreeMap::new();
+        eval_spirv(
+            &module.words,
+            &[
+                OUT as u32,
+                (OUT >> 32) as u32,
+                ab as u32,
+                (ab >> 32) as u32,
+                bb as u32,
+                (bb >> 32) as u32,
+            ],
+            &mut mem,
+        );
+        (
+            u64::from(mem[&OUT]) | (u64::from(mem[&(OUT + 4)]) << 32),
+            u64::from(mem[&(OUT + 8)]) | (u64::from(mem[&(OUT + 12)]) << 32),
+        )
+    };
+
+    let (mn, mx) = run(f64::NAN, 2.5);
+    assert_eq!(mn, 2.5f64.to_bits());
+    assert_eq!(mx, 2.5f64.to_bits());
+    let (mn, mx) = run(-3.0, f64::NAN);
+    assert_eq!(mn, (-3.0f64).to_bits());
+    assert_eq!(mx, (-3.0f64).to_bits());
+    let (mn, mx) = run(f64::NAN, f64::NAN);
+    assert!(f64::from_bits(mn).is_nan());
+    assert!(f64::from_bits(mx).is_nan());
 }

@@ -347,7 +347,7 @@ impl VkHost {
         if let Some(plan) = staging_plan {
             let staging = self
                 .allocator
-                .create_buffer(
+                .create_staging_buffer(
                     plan.size,
                     vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                     MemoryKind::Device,

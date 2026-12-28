@@ -7286,3 +7286,137 @@ fn software_bvh_inverted_aabb_slab_edges_and_telemetry_16_slots() {
         );
     }
 }
+
+#[test]
+fn bvh_telemetry_zero_child_ptr_counts_as_other_not_tri() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let (root, bindings) = build_telemetry_root();
+    let prog = build_single_bvh_shader(false, false, false, false);
+
+    let bvh_base = 0x0000_0001_0000_0000u64;
+    let telem_addr = 0x0000_0004_0000_0000u64;
+    let mut mem = BTreeMap::new();
+
+    // Granule 0..1 (box32):
+    //   slot 0: child_ptr == 0 with [0,0,0]..[0,0,0] (passes non-empty check, hits at t=0,
+    //           MUST still be returned as 0 and counted in box_hit_child_other [12], NOT tri [10]).
+    //   slot 1: child_ptr == 0x0000_0008 (non-zero tag 0 tri, MUST count in box_hit_child_tri [10]).
+    //   slot 2: child_ptr == 0x0000_0105 (box32 tag 5 -> box_hit_child_box [9]).
+    //   slot 3: child_ptr == 0x0000_0206 (instance tag 6 -> box_hit_child_instance [11]).
+    let b32_zero = write_box32(
+        &mut mem,
+        bvh_base,
+        0,
+        [0x0000_0000, 0x0000_0008, 0x0000_0105, 0x0000_0206],
+        [
+            f32_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 3.0]),
+            f32_aabb([-1.0, -1.0, 3.0], [1.0, 1.0, 4.0]),
+        ],
+    );
+
+    // Granule 2 (box16): same layout in FP16 bounds.
+    let b16_zero = write_box16(
+        &mut mem,
+        bvh_base,
+        2,
+        [0x0000_0000, 0x0000_0008, 0x0000_0104, 0x0000_0206],
+        [
+            f16_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            f16_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            f16_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 3.0]),
+            f16_aabb([-1.0, -1.0, 3.0], [1.0, 1.0, 4.0]),
+        ],
+    );
+
+    // Granule 4..5 (box32): all-zero node (all 4 slots have child_ptr == 0, bounds [0,0,0]..[0,0,0]).
+    let b32_all_zero = write_box32(
+        &mut mem,
+        bvh_base,
+        4,
+        [0, 0, 0, 0],
+        [f32_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]); 4],
+    );
+
+    let tsharp = make_bvh_tsharp(bvh_base, 15, 0, true, 8);
+    let ray_origin = TestRay::from_f32(10.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+
+    for (mode_name, float_mode) in [
+        ("checked", BvhFloatMode::CheckedPortable),
+        ("native", BvhFloatMode::NativeFloatPreserve),
+    ] {
+        let base_opts = software_options(spec).with_bvh_float_mode(float_mode);
+        let mod_off = emit_compute_root_with(
+            &prog,
+            &no_io(),
+            &root,
+            &bindings,
+            [32, 1, 1],
+            0,
+            base_opts.clone(),
+        )
+        .expect("emit off");
+        let mod_on = emit_compute_root_with(
+            &prog,
+            &no_io(),
+            &root,
+            &bindings,
+            [32, 1, 1],
+            0,
+            base_opts.with_bvh_telemetry(BvhTelemetry::CountersAt {
+                field: 1,
+                lo_dword: 0,
+            }),
+        )
+        .expect("emit on");
+        validate_vulkan_spirv(&format!("bvh_zero_child_{mode_name}"), &mod_on.words);
+
+        for (label, ptr, expected_res, expected_cnt) in [
+            (
+                "box32_mixed_zero",
+                b32_zero,
+                [0x0000_0000, 0x0000_0008, 0x0000_0105, 0x0000_0206],
+                [0, 4, 0, 0, 4, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0],
+            ),
+            (
+                "box16_mixed_zero",
+                b16_zero,
+                [0x0000_0000, 0x0000_0008, 0x0000_0104, 0x0000_0206],
+                [4, 0, 0, 0, 4, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0],
+            ),
+            (
+                "box32_all_zero",
+                b32_all_zero,
+                [0, 0, 0, 0],
+                [0, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0],
+            ),
+        ] {
+            let full_label = format!("{mode_name}/{label}");
+            let (res_on, cnt, _) = eval_telemetry_case(
+                &mod_on.words,
+                &mem,
+                telem_addr,
+                ptr,
+                ray_origin,
+                tsharp,
+                false,
+                false,
+            );
+            let (res_off, _, _) = eval_telemetry_case(
+                &mod_off.words,
+                &mem,
+                0,
+                ptr,
+                ray_origin,
+                tsharp,
+                false,
+                false,
+            );
+            assert_eq!(res_on, res_off, "{full_label}: telemetry must not alter outputs");
+            assert_eq!(res_on, expected_res, "{full_label}: zero child_ptr must still be returned");
+            assert_eq!(cnt, expected_cnt, "{full_label}: unexpected telemetry counters");
+            assert_bvh_telemetry_partitions(cnt, &full_label);
+        }
+    }
+}

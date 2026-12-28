@@ -332,7 +332,7 @@ impl VkHost {
                 wrapped: words.is_some(),
             })
             .collect();
-        create_graphics(
+        let pipeline = create_graphics(
             &self.context.device,
             self.pipeline_cache,
             &self.pipeline_layouts,
@@ -352,7 +352,11 @@ impl VkHost {
                 .collect(),
             Some(&self.metrics),
             Some(&self.shader_module_cache),
-        )
+        )?;
+        self.allocator
+            .ledger()
+            .record_graphics_pipelines_created(pipeline.variants.len() as u64);
+        Ok(pipeline)
     }
 
     pub(super) fn create_root_signature_now(
@@ -571,6 +575,7 @@ impl VkHost {
                 Some(&self.metrics),
                 Some(&self.shader_module_cache),
             )?;
+            self.allocator.ledger().record_compute_pipelines_created(1);
             // Lock scope: `roots_write()` is taken only after `create_compute`
             // (and `vkCreateComputePipelines`) has completed, solely to insert
             // the finished pipeline handle.

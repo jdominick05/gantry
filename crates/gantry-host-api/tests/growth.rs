@@ -529,6 +529,9 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
     // Live memory budget & usage: default reports unavailable (`None`).
     assert_eq!(host.memory_budget_usage(), None);
 
+    // Host-tracked GPU memory statistics: default reports unavailable (`None`).
+    assert_eq!(host.memory_stats(), None);
+
     // Host-side fence signalling (`signal_fence`) and persistent host pointer
     // (`buffer_host_ptr`): exempted from the `MockHost` default-`Unsupported`
     // sweep because `MockHost` overrides them.
@@ -693,7 +696,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 46] = [
+const DEFAULTED: [&str; 47] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -754,6 +757,8 @@ const DEFAULTED: [&str; 46] = [
     "signal_fence",
     // Persistent host pointer, appended in declaration order.
     "buffer_host_ptr",
+    // Host-tracked GPU memory statistics, appended in declaration order.
+    "memory_stats",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether
@@ -878,4 +883,72 @@ fn outside_the_trait(&self);
     let (required, defaulted) = trait_methods(source);
     assert_eq!(required, ["one_line", "wrapped"]);
     assert_eq!(defaulted, ["defaulted", "wrapped_default"]);
+}
+
+#[test]
+fn host_memory_stats_totals_and_disjointness_rules() {
+    use gantry_host_api::{HostMemoryStats, MemoryKindStats};
+
+    let stats = HostMemoryStats {
+        device: MemoryKindStats {
+            live_allocations: 3,
+            bytes_requested: 1000,
+            block_count: 1,
+            block_bytes: 4096,
+            used_bytes: 1536,
+        },
+        upload: MemoryKindStats {
+            live_allocations: 2,
+            bytes_requested: 512,
+            block_count: 1,
+            block_bytes: 2048,
+            used_bytes: 512,
+        },
+        readback: MemoryKindStats {
+            live_allocations: 1,
+            bytes_requested: 256,
+            block_count: 1,
+            block_bytes: 1024,
+            used_bytes: 256,
+        },
+        device_host_coherent: MemoryKindStats {
+            live_allocations: 4,
+            bytes_requested: 2000,
+            block_count: 2,
+            block_bytes: 8192,
+            used_bytes: 2048,
+        },
+        live_image_count: 2,
+        live_image_requirements_bytes: 900,
+        live_buffer_count: 5,
+        live_buffer_requirements_bytes: 12_000,
+        dedicated_or_placed_heap_count: 1,
+        dedicated_or_placed_heap_bytes: 16_384,
+        imported_host_count: 2,
+        imported_host_bytes: 65_536,
+        staging_and_upload_buffer_bytes: 768,
+        cached_shader_modules: 7,
+        cached_shader_module_spirv_bytes: 14_000,
+        live_graphics_pipelines: 3,
+        live_compute_pipelines: 2,
+        live_image_views: 5,
+        live_samplers: 4,
+    };
+
+    assert_eq!(stats.kind_stats(MemoryClass::Device), stats.device);
+    assert_eq!(stats.kind_stats(MemoryClass::Upload), stats.upload);
+    assert_eq!(stats.kind_stats(MemoryClass::Readback), stats.readback);
+    assert_eq!(
+        stats.kind_stats(MemoryClass::DeviceHostCoherent),
+        stats.device_host_coherent
+    );
+    assert_eq!(stats.allocator_live_allocations(), 10);
+    assert_eq!(stats.allocator_bytes_requested(), 3_768);
+    assert_eq!(stats.allocator_block_count(), 5);
+    assert_eq!(stats.allocator_block_bytes(), 15_360);
+    assert_eq!(stats.allocator_used_bytes(), 4_352);
+    // Total GPU allocated bytes sums only the disjoint backing pools
+    // (suballocator blocks + dedicated/placed heaps) and NEVER includes
+    // imported host memory or overlapping resource requirement sums.
+    assert_eq!(stats.total_gpu_allocated_bytes(), 15_360 + 16_384);
 }

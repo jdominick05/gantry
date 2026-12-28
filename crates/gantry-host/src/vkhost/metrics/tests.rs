@@ -1156,3 +1156,77 @@ fn vk_create_guard_duration_histogram_and_max_ns() {
     assert_eq!(s.vk_create_compute_pipelines_ns, 6_000_000_000);
     assert_eq!(s.physical_compute_ok, 1);
 }
+
+#[test]
+fn shader_cache_stats_track_spirv_bytes_across_hits_failures_evictions_and_drain() {
+    let cache = RawShaderModuleCache::with_limits(2, 64);
+    let dev = FakeDevice::default();
+    assert_eq!(cache.stats(), (0, 0));
+
+    let m_small = minimal_module(5379, 0);
+    let m_medium = minimal_module(5284, 3);
+    let m_large = minimal_module(5379, 7);
+    let m_oversized = minimal_module(5284, 80);
+    let b_small = (m_small.len() as u64) * 4;
+    let b_medium = (m_medium.len() as u64) * 4;
+    let b_large = (m_large.len() as u64) * 4;
+
+    // Failed creation leaves cache count and SPIR-V byte totals at zero.
+    let err: Result<_, &str> =
+        cache.acquire_with(&m_small, |_| Err("driver error"), |h| dev.destroy(h));
+    assert!(err.is_err());
+    assert_eq!(cache.stats(), (0, 0));
+
+    // Oversized module bypasses cache and does not affect cached totals.
+    let (acq_over, hit, _) = cache
+        .acquire_with(
+            &m_oversized,
+            |_| Ok::<_, ()>(dev.create()),
+            |h| dev.destroy(h),
+        )
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(cache.stats(), (0, 0));
+    release(&cache, &dev, acq_over);
+
+    // Insert two distinct modules -> exact count and SPIR-V byte sum.
+    let (acq1, hit, _) = cache
+        .acquire_with(&m_small, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(cache.stats(), (1, b_small));
+    release(&cache, &dev, acq1);
+
+    let (acq2, hit, _) = cache
+        .acquire_with(&m_medium, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(cache.stats(), (2, b_small + b_medium));
+
+    // Cache hit does not double-count.
+    let (acq2_hit, hit, _) = cache
+        .acquire_with(
+            &m_medium,
+            |_| -> Result<u64, ()> { panic!("expected cache hit") },
+            |h| dev.destroy(h),
+        )
+        .unwrap();
+    assert!(hit);
+    assert_eq!(cache.stats(), (2, b_small + b_medium));
+    release(&cache, &dev, acq2_hit);
+    release(&cache, &dev, acq2);
+
+    // Inserting a third module evicts `m_small` (LRU) and replaces its byte total.
+    let (acq3, hit, evicted) = cache
+        .acquire_with(&m_large, |_| Ok::<_, ()>(dev.create()), |h| dev.destroy(h))
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(evicted, 1);
+    assert_eq!(cache.stats(), (2, b_medium + b_large));
+    release(&cache, &dev, acq3);
+
+    // Draining returns both counts to zero.
+    cache.drain_with(|h| dev.destroy(h));
+    assert_eq!(cache.stats(), (0, 0));
+    assert_eq!(dev.live_count(), 0);
+}
