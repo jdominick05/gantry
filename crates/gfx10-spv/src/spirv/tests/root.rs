@@ -4432,3 +4432,221 @@ fn table_ptr_pair_smov_b64_const_hi_phi_and_dynamic_hi_refusal() {
         "s_mov_b64 with dynamic hi word must refuse"
     );
 }
+
+#[test]
+fn root_ptr_data_phi_dead_bool_phi_and_smov_b64_half_matching() {
+    use crate::spirv::{HeapBinding, HeapKind};
+
+    const HEAP_BASE: u64 = 0x0000_0003_0000_2000;
+    const OUT_ADDR: u64 = 0x0000_0004_0000_6000;
+
+    let root = RootBlock::layout(
+        &[
+            RootShape::Heap(HeapKind::Resource),
+            RootShape::Constants(1),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("root");
+    let bindings = [
+        (8u8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+
+    // 1. Positive: live mixed Heap(0)/data Ty::U32 phi (s12) feeds a DEAD
+    //    Ty::Bool phi (s12_dead) that remains in IR without any live consumer
+    //    (e.g. dropped by `liveness.rs` when `!uses_exec` or dead-old-dst).
+    //    Because dead phis are never emitted, root_ptr_data_phi_allowed must
+    //    accept s12.
+    let dead_bool_phi_words = |use_bool_phi: bool| -> Vec<u32> {
+        let mut w = Vec::new();
+        // Diamond 1: s12 = phi(s8 = Heap(0), 42 = data)
+        w.push(s_cmp_eq_u32(1, 128)); // 0
+        w.push(s_cbranch_scc0(2)); // 1 -> else1 (+2 -> 4)
+        w.push(s_mov_sgpr(12, 8)); // 2: s12 = HeapPtr32
+        w.push(s_branch(1)); // 3 -> merge1 (+1 -> 5)
+        w.push(s_mov_const(12, 128 + 42)); // 4: s12 = 42
+        // merge1 (5): keep s12 live as Ty::U32 via s_add_u32.
+        w.push(sop2(0x00, 14, 12, 129)); // 5: s_add_u32 s14, s12, 1
+        if use_bool_phi {
+            // Diamond 2: live Ty::Bool phi consuming s12.
+            w.push(s_cmp_eq_u32(1, 129));
+            w.push(s_cbranch_scc0(3));
+            w.push(v_mov_const(2, 128));
+            w.push(0x7D84_0401); // v_cmp_eq_u32_e32 vcc, s1, v2
+            w.push(s_mov_sgpr(12, crate::ir::VCC as u32));
+            w.push(s_mov_sgpr(crate::ir::EXEC as u32, 12)); // LIVE Bool consumer!
+        }
+        w.push(v_mov_const(0, 128));
+        w.push(v_mov_sgpr(1, 14));
+        w.extend(global_store(0, 1, 20, 0));
+        w.push(0xBF81_0000);
+        w
+    };
+
+    let mut dead_prog = build(&dead_bool_phi_words(false), false);
+    let merge_idx = dead_prog
+        .blocks
+        .iter()
+        .position(|b| b.phis.iter().any(|p| p.reg == Reg::S(12)))
+        .expect("mixed s12 phi block");
+    let s12_phi_val = dead_prog.blocks[merge_idx]
+        .phis
+        .iter()
+        .find(|p| p.reg == Reg::S(12))
+        .expect("s12 phi")
+        .value;
+    let dead_bool_val = Value(
+        dead_prog
+            .blocks
+            .iter()
+            .flat_map(|b| {
+                b.phis.iter().map(|p| p.value.0).chain(
+                    b.insts
+                        .iter()
+                        .flat_map(|i| i.writes.iter().map(|&(_, v)| v.0)),
+                )
+            })
+            .max()
+            .unwrap_or(0)
+            + 100,
+    );
+    let pred_count = dead_prog.blocks[merge_idx].preds.len();
+    dead_prog.blocks[merge_idx].phis.push(crate::ir::Phi {
+        reg: Reg::S(crate::ir::EXEC),
+        value: dead_bool_val,
+        args: vec![s12_phi_val; pred_count],
+    });
+    let mask_high = super::exec::mask_high_values(&dead_prog, false);
+    let types = value_types(&dead_prog, &HashSet::new(), false, &mask_high);
+    let dead_live = super::exec::live_values(&dead_prog, false, false, &HashSet::new());
+    assert!(
+        !dead_live.contains(&dead_bool_val),
+        "injected EXEC phi must be dead"
+    );
+    assert!(
+        types.get(&dead_bool_val).copied() == Some(Ty::Bool),
+        "injected EXEC phi must be Ty::Bool"
+    );
+    let has_bool_phi_taking_u32 = dead_prog.blocks[merge_idx].phis.iter().any(|p| {
+        p.value == dead_bool_val
+            && p.args.contains(&s12_phi_val)
+            && types.get(&s12_phi_val).copied() == Some(Ty::U32)
+    });
+    assert!(
+        has_bool_phi_taking_u32,
+        "expected dead s12 Ty::Bool phi taking mixed s12 Ty::U32 phi"
+    );
+    let module = emit_compute_root(&dead_prog, &no_io(), &root, &bindings, [32, 1, 1], 0)
+        .expect("mixed Heap(0)/data phi reaching dead Ty::Bool phi must emit");
+    validate_vulkan_spirv("mixed_heap_dead_bool_phi", &module.words);
+    for (cond, want) in [(0u32, (HEAP_BASE as u32).wrapping_add(1)), (1u32, 43)] {
+        let mut env = root_interp::Env {
+            push: vec![
+                HEAP_BASE as u32,
+                (HEAP_BASE >> 32) as u32,
+                256,
+                0,
+                cond,
+                0,
+                OUT_ADDR as u32,
+                (OUT_ADDR >> 32) as u32,
+            ],
+            ..Default::default()
+        };
+        root_interp::run(&module.words, &mut env);
+        assert_eq!(env.memory[&OUT_ADDR], want, "dead_bool_phi cond={cond}");
+    }
+
+    // 2. Negative control: same mixed phi reaching a LIVE Ty::Bool phi must
+    //    still refuse with "heap pointer read as data".
+    assert_eq!(
+        root_refusal(
+            &build(&dead_bool_phi_words(true), false),
+            &no_io(),
+            &root,
+            &bindings
+        ),
+        "heap pointer read as data",
+        "live Ty::Bool phi fed by mixed Heap(0)/data phi must refuse"
+    );
+
+    // 3. Positive: s_mov_b64 s[14:15], s[12:13] where s12 is the mixed
+    //    Heap(0)/data Ty::U32 phi and the unrelated partner half s13->s15 is
+    //    copied to an SMEM base (s16:s17). Must NOT reject s12 because of s15.
+    const DATA_WORD: u32 = 0xDEAD_BEEF;
+    let smov64_words = |deref_matching_lo: bool| -> Vec<u32> {
+        let mut w = Vec::new();
+        w.push(s_cmp_eq_u32(1, 128)); // 0
+        w.push(s_cbranch_scc0(2)); // 1 -> else (+2 -> 4)
+        w.push(s_mov_sgpr(12, 8)); // 2: s12 = HeapPtr32
+        w.push(s_branch(1)); // 3 -> merge (+1 -> 5)
+        w.push(s_mov_const(12, 128 + 42)); // 4: s12 = 42
+        // merge (5): s13 = s20 (low half of ordinary 64-bit address in s[20:21])
+        w.push(s_mov_sgpr(13, 20));
+        w.push(sop1(0x04, 14, 12)); // s_mov_b64 s[14:15], s[12:13]
+        if deref_matching_lo {
+            // Matching lo half (s14) feeds an SMEM base -> MUST refuse!
+            w.push(s_mov_sgpr(16, 14));
+        } else {
+            // Unrelated hi half (s15) feeds an SMEM base -> MUST accept!
+            w.push(s_mov_sgpr(16, 15));
+        }
+        w.push(s_mov_sgpr(17, 21));
+        w.extend(s_load(0x02, 4, 16, 0)); // s_load_dwordx4 s[4:7], s[16:17], null
+        w.push(sop2(0x00, 18, 14, 129)); // s_add_u32 s18, s14, 1 (reads matching lo half)
+        w.push(v_mov_const(0, 128));
+        w.push(v_mov_sgpr(1, 18));
+        w.extend(global_store(0, 1, 20, 4));
+        w.push(v_mov_sgpr(1, 4));
+        w.extend(global_store(0, 1, 20, 8));
+        w.push(0xBF81_0000);
+        w
+    };
+
+    let smov_prog = build(&smov64_words(false), false);
+    let smov_mod = emit_compute_root(&smov_prog, &no_io(), &root, &bindings, [32, 1, 1], 0)
+        .expect("s_mov_b64 with unrelated SMEM-base hi half must emit cleanly");
+    validate_vulkan_spirv("mixed_heap_smov_b64_unrelated_smem_hi", &smov_mod.words);
+    for (cond, want) in [(0u32, (HEAP_BASE as u32).wrapping_add(1)), (1u32, 43)] {
+        let mut memory = HashMap::new();
+        memory.insert(OUT_ADDR, DATA_WORD);
+        let mut env = root_interp::Env {
+            push: vec![
+                HEAP_BASE as u32,
+                (HEAP_BASE >> 32) as u32,
+                256,
+                0,
+                cond,
+                0,
+                OUT_ADDR as u32,
+                (OUT_ADDR >> 32) as u32,
+            ],
+            memory,
+            ..Default::default()
+        };
+        root_interp::run(&smov_mod.words, &mut env);
+        assert_eq!(env.memory[&(OUT_ADDR + 4)], want, "smov64 cond={cond} lo");
+        assert_eq!(
+            env.memory[&(OUT_ADDR + 8)],
+            DATA_WORD,
+            "smov64 cond={cond} loaded"
+        );
+    }
+
+    // 4. Negative control: when the MATCHING lo half (s14) of s_mov_b64 feeds
+    //    an SMEM base, must still refuse with "heap pointer read as data".
+    assert_eq!(
+        root_refusal(
+            &build(&smov64_words(true), false),
+            &no_io(),
+            &root,
+            &bindings
+        ),
+        "heap pointer read as data",
+        "s_mov_b64 matching lo half used as SMEM base must refuse"
+    );
+}
