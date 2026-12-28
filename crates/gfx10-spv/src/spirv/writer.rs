@@ -65,6 +65,7 @@ pub(super) const OP_S_CONVERT: u32 = 114;
 pub(super) const OP_CONVERT_U_TO_PTR: u32 = 120;
 pub(super) const OP_IADD: u32 = 128;
 pub(super) const OP_IMUL: u32 = 132;
+pub(super) const OP_U_MOD: u32 = 137;
 pub(super) const MEMORY_ACCESS_ALIGNED: u32 = 2;
 pub(super) const OP_CONSTANT_TRUE: u32 = 41;
 pub(super) const OP_CONSTANT_FALSE: u32 = 42;

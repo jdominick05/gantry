@@ -10,7 +10,9 @@
 //!
 //! The same rays then run with `CountersAndRaySamplesAt`: disarmed, armed,
 //! armed again without clearing the records, and with a null address, checking
-//! the decoded ray samples against the ray and node buffers.
+//! the decoded ray samples against the ray and node buffers. Last, sixteen
+//! workgroups ask for slots at once, first come and then on a stride over four
+//! dispatches, checking counts that hold in any execution order.
 
 use super::{
     f16_aabb, f32_aabb, f32_to_f16, make_tsharp, put_box16, put_box32, put_tri_node, Ray,
@@ -38,6 +40,10 @@ use gfx10_spv::spirv::{
 const TELEM_BYTES: u64 = 64; // u32[16]
 const SAMPLE_BYTES: u64 = TELEM_BYTES + bvh_samples::REGION_BYTES as u64;
 const SAMPLE_TAG: u32 = 0x5241_5953;
+/// Workgroups of one contended dispatch.
+const GROUPS: u32 = 16;
+const PER_DISPATCH: u32 = LANES * GROUPS;
+const DISPATCHES: u32 = 4;
 const TELEM_GRANULES: usize = 12;
 const TELEM_ALLOC_BYTES: u64 = (TELEM_GRANULES * 64 + 256) as u64;
 
@@ -391,6 +397,7 @@ pub(super) fn run_telemetry_proof(
         address: counter_addr,
         init: &zeroed,
         bytes: TELEM_BYTES,
+        groups: 1,
     };
     let (out_mix, raw_mix) = dispatch_telemetry(host, pipe, tsharp_ok, &ray_words, &counters)?;
     let counts_mix = counter_words(&raw_mix);
@@ -489,29 +496,32 @@ pub(super) fn run_telemetry_proof(
 
     // Ray samples. `init` is copied over the start of the buffer, so only the
     // first dispatch clears the records.
-    let sample = |init: &[u8], address: u64| {
+    let sample = |tsharp: [u32; 4], groups: u32, init: &[u8], address: u64| {
         dispatch_telemetry(
             host,
             ray_pipe,
-            tsharp_ok,
+            tsharp,
             &ray_words,
             &Counters {
                 buffer: sample_buf,
                 address,
                 init,
                 bytes: SAMPLE_BYTES,
+                groups,
             },
         )
     };
-    let armed = |generation: u32, rays: u32| -> Result<Vec<u8>> {
-        let word = bvh_samples::arm_word(generation, rays)
+    let armed = |generation: u32, rays: u32, stride: u32| -> Result<Vec<u8>> {
+        let header = bvh_samples::header(generation, rays, stride)
             .ok_or_else(|| anyhow!("bad ray sample generation"))?;
         let mut init = vec![0u8; TELEM_BYTES as usize];
-        init.extend(word.to_le_bytes());
+        init.extend(header.iter().flat_map(|w| w.to_le_bytes()));
         Ok(init)
     };
+    let region = |raw: &[u8]| raw[TELEM_BYTES as usize..].to_vec();
 
-    let (out_off, raw) = sample(&vec![0u8; SAMPLE_BYTES as usize], sample_addr)?;
+    let cleared = vec![0u8; SAMPLE_BYTES as usize];
+    let (out_off, raw) = sample(tsharp_ok, 1, &cleared, sample_addr)?;
     ensure!(
         out_off == out_mix,
         "disarmed sampling must not change results"
@@ -527,13 +537,18 @@ pub(super) fn run_telemetry_proof(
 
     let mut sampled_steps = 0;
     for (generation, rays) in [(1u32, 4u32), (2, 2)] {
-        let (out, raw) = sample(&armed(generation, rays)?, sample_addr)?;
+        let init = armed(generation, rays, 0)?;
+        let (out, raw) = sample(tsharp_ok, 1, &init, sample_addr)?;
         ensure!(out == out_mix, "armed sampling must not change results");
         ensure!(
             counter_words(&raw) == expected_mix,
             "armed sampling counters"
         );
-        let decoded = bvh_samples::decode(&raw[TELEM_BYTES as usize..], generation)?;
+        ensure!(
+            bvh_samples::asked_count(&region(&raw))? == LANES,
+            "every lane asks once"
+        );
+        let decoded = bvh_samples::decode(&region(&raw), generation)?;
         ensure!(
             decoded.len() == rays as usize,
             "expected {rays} rays, got {}",
@@ -568,17 +583,89 @@ pub(super) fn run_telemetry_proof(
             sampled_steps += 1;
         }
     }
-    let (_, raw) = sample(&armed(3, 4)?, 0)?;
-    let region = &raw[TELEM_BYTES as usize..];
+    let (_, raw) = sample(tsharp_ok, 1, &armed(3, 4, 0)?, 0)?;
+    let kept = region(&raw);
     ensure!(
-        bvh_samples::decode(region, 3)?.is_empty(),
-        "a null address must record nothing"
+        bvh_samples::decode(&kept, 3)?.is_empty() && bvh_samples::asked_count(&kept)? == 0,
+        "a null address must record and count nothing"
     );
     ensure!(
-        bvh_samples::decode(region, 1)?.len() == 2 && bvh_samples::decode(region, 2)?.len() == 2,
+        bvh_samples::decode(&kept, 1)?.len() == 2 && bvh_samples::decode(&kept, 2)?.len() == 2,
         "older records stay until their slot is reused"
     );
-    println!("device: {device_name} | bvh_ray_samples steps={sampled_steps} rearm=ok");
+
+    // Many workgroups ask at once. They all run the same rays, so the output
+    // does not depend on their order, and neither do the counts below.
+    let all_slots = |raw: &[u8], generation: u32| -> Result<Vec<bvh_samples::Step>> {
+        let decoded = bvh_samples::decode(&region(raw), generation)?;
+        ensure!(
+            decoded.len() == bvh_samples::MAX_RAYS as usize,
+            "expected every slot, got {}",
+            decoded.len()
+        );
+        decoded
+            .iter()
+            .map(|sample| {
+                ensure!(
+                    sample.torn.is_empty() && sample.steps.len() == 1,
+                    "one complete step per slot: {sample:?}"
+                );
+                Ok(sample.steps[0])
+            })
+            .collect()
+    };
+    let group_counts = expected_mix.map(|n| n * GROUPS);
+
+    // First come: every invocation contends for the slots.
+    let init = armed(4, bvh_samples::MAX_RAYS, 0)?;
+    let (out, raw) = sample(tsharp_ok, GROUPS, &init, sample_addr)?;
+    ensure!(out == out_mix, "contended sampling must not change results");
+    ensure!(counter_words(&raw) == group_counts, "contended counters");
+    ensure!(
+        bvh_samples::asked_count(&region(&raw))? == PER_DISPATCH,
+        "every invocation is counted"
+    );
+    all_slots(&raw, 4)?;
+
+    // A stride that picks as many numbers as there are slots, so two rays in
+    // one slot would leave another empty. The dispatches are fence separated,
+    // so each takes the same share whichever invocations hold its numbers.
+    // Word 1 bits 8..12 of the descriptor are unused; they mark the dispatch.
+    let share = bvh_samples::MAX_RAYS / DISPATCHES;
+    let marked = |dispatch: u32| {
+        let mut tsharp = tsharp_ok;
+        tsharp[1] |= dispatch << 8;
+        tsharp
+    };
+    let mut init = armed(5, bvh_samples::MAX_RAYS, PER_DISPATCH / share)?;
+    let mut raw = Vec::new();
+    for dispatch in 0..DISPATCHES {
+        let (out, read) = sample(marked(dispatch), GROUPS, &init, sample_addr)?;
+        ensure!(out == out_mix, "strided sampling must not change results");
+        ensure!(counter_words(&read) == group_counts, "strided counters");
+        // Later dispatches clear the counters and keep the header.
+        init.truncate(TELEM_BYTES as usize);
+        raw = read;
+    }
+    let asked = bvh_samples::asked_count(&region(&raw))?;
+    ensure!(
+        asked == DISPATCHES * PER_DISPATCH,
+        "asked {asked} invocations"
+    );
+    let steps = all_slots(&raw, 5)?;
+    for dispatch in 0..DISPATCHES {
+        let taken = steps
+            .iter()
+            .filter(|step| step.descriptor == marked(dispatch))
+            .count();
+        ensure!(
+            taken == share as usize,
+            "dispatch {dispatch} took {taken} slots"
+        );
+    }
+    println!(
+        "device: {device_name} | bvh_ray_samples steps={sampled_steps} rearm=ok stride=ok asked={asked}"
+    );
 
     host.wait_idle()?;
     host.destroy_command_list(init_list);
@@ -614,14 +701,15 @@ pub(super) fn run_telemetry_proof(
     Ok(())
 }
 
-/// The telemetry buffer of one dispatch: `init` is copied over its start, the
-/// shader gets `address`, and `bytes` are read back.
+/// The telemetry buffer of one dispatch of `groups` workgroups: `init` is
+/// copied over its start, the shader gets `address`, and `bytes` are read back.
 #[derive(Clone, Copy)]
 struct Counters<'a> {
     buffer: BufferId,
     address: u64,
     init: &'a [u8],
     bytes: u64,
+    groups: u32,
 }
 
 fn counter_words(raw: &[u8]) -> [u32; 16] {
@@ -642,6 +730,7 @@ fn dispatch_telemetry(
         address: push_telem_addr,
         init,
         bytes,
+        groups,
     } = *counters;
     let init_bytes = init.len() as u64;
     use ResourceState::{Common, CopyDest, CopySource, ShaderResource, UnorderedAccess};
@@ -784,7 +873,7 @@ fn dispatch_telemetry(
         list,
         RootConstants::new(3, &[push_telem_addr as u32, (push_telem_addr >> 32) as u32]),
     )?;
-    host.dispatch(list, DispatchArgs::new(1, 1, 1))?;
+    host.dispatch(list, DispatchArgs::new(groups, 1, 1))?;
     host.barriers(
         list,
         &[

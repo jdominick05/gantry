@@ -319,6 +319,9 @@ struct Env {
     private: HashMap<u32, u32>,
     phys_loads: Vec<u64>,
     atomic_loads: Vec<u64>,
+    /// Words another agent stores just before the first atomic add to the
+    /// address.
+    store_before_add: Option<(u64, Vec<(u64, u32)>)>,
     fn_calls: Vec<u32>,
     float_ops_checked: usize,
     signed_zero_inf_nan_preserve_f32: bool,
@@ -334,6 +337,7 @@ impl Env {
             private: HashMap::new(),
             phys_loads: Vec::new(),
             atomic_loads: Vec::new(),
+            store_before_add: None,
             fn_calls: Vec::new(),
             float_ops_checked: 0,
             signed_zero_inf_nan_preserve_f32: false,
@@ -622,6 +626,12 @@ fn exec_fn(
                 regs.insert(a[1], Val::Bits(v & mask, w));
             }
             120 => _ = regs.insert(a[1], Val::Ptr(Ptr::Phys(regs[&a[2]].u64()))),
+            137 => {
+                let divisor = regs[&a[3]].u32();
+                assert_ne!(divisor, 0, "OpUMod by zero is undefined");
+                let v = regs[&a[2]].u32() % divisor;
+                regs.insert(a[1], Val::Bits(u64::from(v), 32));
+            }
             128 => {
                 let w = match types[&a[0]] {
                     Type::Int(w) => w,
@@ -815,6 +825,11 @@ fn exec_fn(
                 let Val::Ptr(Ptr::Phys(addr)) = regs[&a[2]] else {
                     panic!("OpAtomicIAdd non-phys ptr");
                 };
+                if env.store_before_add.as_ref().is_some_and(|s| s.0 == addr)
+                    && let Some((_, stores)) = env.store_before_add.take()
+                {
+                    env.memory.extend(stores);
+                }
                 let old = env.memory.get(&addr).copied().unwrap_or(0);
                 let add = regs[&a[5]].u32();
                 env.memory.insert(addr, old.wrapping_add(add));

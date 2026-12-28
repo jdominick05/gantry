@@ -10,7 +10,7 @@
 
 use super::{ResolvedBvhSpec, program_uses_bvh};
 use crate::ir::Program;
-use crate::spirv::bvh_samples::{self as layout, flag, word};
+use crate::spirv::bvh_samples::{self as layout, flag, header_word, word};
 use crate::spirv::emit_stage::StageEmit;
 use crate::spirv::writer::*;
 use crate::spirv::{BvhAddressMode, HelperClass};
@@ -208,12 +208,14 @@ impl StageEmit<'_> {
             .expect("the recorder is emitted with the BVH helper");
         let result = param(writer, result_struct);
 
-        let labels: [u32; 11] = std::array::from_fn(|_| writer.id());
+        let labels: [u32; 13] = std::array::from_fn(|_| writer.id());
         let [
             entry,
             load_blk,
             claim_blk,
+            armed_blk,
             add_blk,
+            add_merge,
             claim_merge,
             decided_blk,
             write_blk,
@@ -237,8 +239,7 @@ impl StageEmit<'_> {
         writer.op(OP_SELECTION_MERGE, &[decided_blk, 0]);
         writer.op(OP_BRANCH_CONDITIONAL, &[undecided, claim_blk, decided_blk]);
 
-        // First intersection: read the arm word, and only take a slot while
-        // one is free so the count cannot run into the generation.
+        // First intersection. Disarmed, the arm word is the only access.
         writer.op(OP_LABEL, &[claim_blk]);
         let arm_address = self.bvh_u64(
             writer,
@@ -261,10 +262,40 @@ impl StageEmit<'_> {
         );
         let arm_count = self.bvh_u32(writer, OP_BITWISE_AND, arm, ku32(layout::ARM_COUNT_MASK));
         let armed = self.bvh_cmp(writer, OP_I_NOT_EQUAL, arm_generation, ku32(0));
-        let free = self.bvh_cmp(writer, OP_U_LESS_THAN, arm_count, ku32(layout::MAX_RAYS));
-        let want = self.bvh_bool(writer, OP_LOGICAL_AND, armed, free);
         writer.op(OP_SELECTION_MERGE, &[claim_merge, 0]);
-        writer.op(OP_BRANCH_CONDITIONAL, &[want, add_blk, claim_merge]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[armed, armed_blk, claim_merge]);
+
+        // Armed: count this invocation, and take a slot when its number is on
+        // the stride and one is free, so the slot count cannot run into the
+        // generation. The stride and the number only decide whether to ask;
+        // neither reaches an address.
+        writer.op(OP_LABEL, &[armed_blk]);
+        let header_pointer = |writer: &mut Writer, header: usize| {
+            let address = self.bvh_u64(writer, OP_IADD, arm_address, ku64(4 * header as u64));
+            let pointer = writer.id();
+            writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
+            pointer
+        };
+        let stride_pointer = header_pointer(writer, header_word::STRIDE);
+        let stride = writer.id();
+        writer.op(
+            OP_ATOMIC_LOAD,
+            &[u32_ty, stride, stride_pointer, scope, relaxed],
+        );
+        let asked_pointer = header_pointer(writer, header_word::ASKED);
+        let number = writer.id();
+        writer.op(
+            OP_ATOMIC_I_ADD,
+            &[u32_ty, number, asked_pointer, scope, relaxed, ku32(1)],
+        );
+        // Strides 0 and 1 take every number.
+        let divisor = self.bvh_umax(writer, stride, ku32(1));
+        let remainder = self.bvh_u32(writer, OP_U_MOD, number, divisor);
+        let picked = self.bvh_cmp(writer, OP_I_EQUAL, remainder, ku32(0));
+        let free = self.bvh_cmp(writer, OP_U_LESS_THAN, arm_count, ku32(layout::MAX_RAYS));
+        let want = self.bvh_bool(writer, OP_LOGICAL_AND, picked, free);
+        writer.op(OP_SELECTION_MERGE, &[add_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[want, add_blk, add_merge]);
 
         writer.op(OP_LABEL, &[add_blk]);
         let old = writer.id();
@@ -278,10 +309,14 @@ impl StageEmit<'_> {
             old,
             ku32(layout::ARM_GENERATION_SHIFT),
         );
-        let ray = self.bvh_u32(writer, OP_BITWISE_AND, old, ku32(layout::ARM_COUNT_MASK));
-        let still_armed = self.bvh_cmp(writer, OP_I_NOT_EQUAL, generation, ku32(0));
-        let got_slot = self.bvh_cmp(writer, OP_U_LESS_THAN, ray, ku32(layout::MAX_RAYS));
-        let ok = self.bvh_bool(writer, OP_LOGICAL_AND, still_armed, got_slot);
+        let count = self.bvh_u32(writer, OP_BITWISE_AND, old, ku32(layout::ARM_COUNT_MASK));
+        // The slot must belong to the arming whose stride picked it.
+        let same_arming = self.bvh_cmp(writer, OP_I_EQUAL, generation, arm_generation);
+        let got_slot = self.bvh_cmp(writer, OP_U_LESS_THAN, count, ku32(layout::MAX_RAYS));
+        let ok = self.bvh_bool(writer, OP_LOGICAL_AND, same_arming, got_slot);
+        // The count of `n` armed rays runs up to the limit, so counting down
+        // from the last slot fills slots `0..n`.
+        let ray = self.bvh_u32(writer, OP_BITWISE_XOR, count, ku32(layout::MAX_RAYS - 1));
         let generation_bits = self.bvh_u32(
             writer,
             OP_SHIFT_LEFT_LOGICAL,
@@ -292,6 +327,21 @@ impl StageEmit<'_> {
         let tagged = self.bvh_u32(writer, OP_BITWISE_OR, ku32(STATE_SAMPLED), generation_bits);
         let tagged = self.bvh_u32(writer, OP_BITWISE_OR, tagged, ray_bits);
         let claimed = self.bvh_sel(writer, u32_ty, ok, tagged, ku32(STATE_NOT_SAMPLED));
+        writer.op(OP_BRANCH, &[add_merge]);
+
+        writer.op(OP_LABEL, &[add_merge]);
+        let asked_for = writer.id();
+        writer.op(
+            OP_PHI,
+            &[
+                u32_ty,
+                asked_for,
+                ku32(STATE_NOT_SAMPLED),
+                armed_blk,
+                claimed,
+                add_blk,
+            ],
+        );
         writer.op(OP_BRANCH, &[claim_merge]);
 
         writer.op(OP_LABEL, &[claim_merge]);
@@ -303,8 +353,8 @@ impl StageEmit<'_> {
                 decided,
                 ku32(STATE_NOT_SAMPLED),
                 claim_blk,
-                claimed,
-                add_blk,
+                asked_for,
+                add_merge,
             ],
         );
         writer.op(OP_STORE, &[ids.state, decided]);

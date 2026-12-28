@@ -6,27 +6,37 @@
 //! The region starts `sample_offset` bytes after the counter block's device
 //! address and is [`REGION_BYTES`] long, all little-endian `u32` words:
 //!
-//! - a [`HEADER_BYTES`] header: word 0 is the *arm word* ([`arm_word`]), words
-//!   1 to 3 are reserved and left alone;
+//! - a [`HEADER_BYTES`] header ([`header_word`]): the *arm word*
+//!   ([`arm_word`]), the *stride*, the *asked* count and one reserved word;
 //! - [`MAX_RAYS`] rays of [`MAX_STEPS`] records of [`RECORD_BYTES`] each, ray
 //!   major ([`record_offset`]).
 //!
 //! # Arming
 //!
 //! The host zeroes the whole region before its first use. A zero arm word
-//! records nothing. To sample, store [`arm_word`] with a generation that
-//! differs from the previous one; records need no clearing, because each names
-//! its generation and [`decode`] drops the others. Zero the region again before
+//! records nothing. To sample, store [`header`] with a generation that differs
+//! from the previous one; records need no clearing, because each names its
+//! generation and [`decode`] drops the others. Zero the region again before
 //! reusing a generation, including when it wraps past [`MAX_GENERATION`].
 //! The store must be visible to the dispatch like any other shader input, and
 //! the region is read back after the submission's fence has signalled, behind
 //! a shader-write to host or transfer barrier.
 //!
-//! The shader counts claims in the arm word, and invocations that ask at the
-//! same time can carry the count past [`MAX_RAYS`], so the word does not say
-//! how many rays were recorded. Re-arming while earlier work is still running
-//! is memory safe, but that work keeps writing under its own generation and a
-//! slot it shares with a new ray decodes as torn.
+//! Write the stride and the asked count before the arm word, and if earlier
+//! work may still be running, write a zero arm word before those. A shader
+//! that reads a half-written header can space its rays wrongly or miscount for
+//! that arming. It stays in bounds and cannot record under a generation it did
+//! not claim, because the slot and the generation both come from one atomic
+//! add to the arm word, and the stride and the count never reach an address.
+//! Work armed earlier keeps writing under its own generation, and a slot it
+//! shares with a new ray decodes as torn. An invocation that is claiming while
+//! the host re-arms can use up a slot of the new arming without recording, so
+//! fewer than `n` rays can appear.
+//!
+//! Arming `n` rays uses slots `0..n`; the order of the slots says nothing
+//! about which ray claimed first. The shader also counts claims in the arm
+//! word, and invocations that ask at the same time can carry that count past
+//! [`MAX_RAYS`], so it does not say how many rays were recorded.
 //!
 //! # Which rays
 //!
@@ -34,9 +44,29 @@
 //! `image_bvh*_intersect_ray` it executes on an EXEC-active lane, keeps the
 //! decision until it ends, and, when it got a ray slot, records its first
 //! [`MAX_STEPS`] intersections from all of its ray queries in execution order
-//! ([`Step::site`] tells the queries apart). Slots go to whichever invocations
-//! ask first, so the active lanes of one wave can take them all. Shaders that
-//! share a region and a generation share the slots.
+//! ([`Step::site`] tells the queries apart). Shaders that share a region and a
+//! generation share the slots and the asked count.
+//!
+//! While armed, every invocation takes the next *number* from the asked count
+//! at that first intersection. With a stride `n` of 2 or more, only numbers
+//! 0, `n`, `2n`, ... ask for a slot, so the recorded rays are `n` asks apart.
+//! With a stride of 0 or 1 every invocation asks, and slots go to whichever
+//! come first, so the active lanes of one wave can take them all. Numbers
+//! follow the order of the atomic, which within a dispatch need not be the
+//! order of invocation ids. The choice never reads the ray.
+//!
+//! # The asked count
+//!
+//! [`asked_count`] is the number of invocations that reached an intersection
+//! under the arming, whether or not a slot was left, and counting goes on
+//! until the host disarms or re-arms. It is exact when no work that uses the
+//! region was running while the header was written, all of it has finished
+//! when the region is read, and fewer than 2^32 invocations asked. Otherwise:
+//! work still running from before a re-arm adds its first intersections to the
+//! new count; a count store that lands after the arm word loses what was
+//! counted before it; and past 2^32 the count wraps, which also shortens one
+//! gap when the stride is not a power of two. Fragment helper invocations are
+//! not counted.
 //!
 //! # Record words
 //!
@@ -93,6 +123,15 @@ pub(super) const ARM_COUNT_MASK: u32 = (1 << ARM_GENERATION_SHIFT) - 1;
 pub(super) const CHECKSUM_SEED: u32 = 0x811C_9DC5;
 pub(super) const CHECKSUM_PRIME: u32 = 0x0100_0193;
 
+/// Word indices of the header.
+pub mod header_word {
+    pub const ARM: usize = 0;
+    /// Asks between recorded rays; 0 and 1 record the first to ask.
+    pub const STRIDE: usize = 1;
+    /// Invocations counted since the host last wrote this word.
+    pub const ASKED: usize = 2;
+}
+
 /// Word indices inside a record.
 pub mod word {
     pub const CHECKSUM: usize = 0;
@@ -133,15 +172,42 @@ pub mod flag {
     pub const IN_ADDRESS_RANGE: u32 = 1 << 6;
 }
 
-/// The header word that arms `rays` ray slots (clamped to [`MAX_RAYS`]) under
+/// The arm word for `rays` ray slots (clamped to [`MAX_RAYS`]) under
 /// `generation`, or `None` when the generation is 0 or above
-/// [`MAX_GENERATION`].
+/// [`MAX_GENERATION`]. With 0 rays, invocations are counted and none is
+/// recorded. [`header`] also sets the stride and clears the asked count.
 pub const fn arm_word(generation: u32, rays: u32) -> Option<u32> {
     if generation == 0 || generation > MAX_GENERATION {
         return None;
     }
     let rays = if rays > MAX_RAYS { MAX_RAYS } else { rays };
     Some((generation << ARM_GENERATION_SHIFT) | (MAX_RAYS - rays))
+}
+
+/// The whole header: [`arm_word`] of `generation` and `rays`, `stride`, and a
+/// zero asked count, in [`header_word`] order. Store the words little-endian
+/// at the start of the region, the arm word last.
+pub const fn header(
+    generation: u32,
+    rays: u32,
+    stride: u32,
+) -> Option<[u32; HEADER_BYTES as usize / 4]> {
+    match arm_word(generation, rays) {
+        Some(arm) => Some([arm, stride, 0, 0]),
+        None => None,
+    }
+}
+
+/// The asked count in a read-back header or region. See the module
+/// documentation for when it is exact.
+pub fn asked_count(region: &[u8]) -> Result<u32, DecodeError> {
+    if region.len() < HEADER_BYTES as usize {
+        return Err(DecodeError::TooShort {
+            bytes: region.len(),
+        });
+    }
+    let at = header_word::ASKED * 4;
+    Ok(u32::from_le_bytes(std::array::from_fn(|b| region[at + b])))
 }
 
 /// Byte offset of a record from the start of the region.
@@ -236,7 +302,8 @@ pub struct RaySample {
 /// Why a region could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    /// Fewer than [`REGION_BYTES`] bytes.
+    /// Fewer bytes than the call reads: [`REGION_BYTES`] for [`decode`],
+    /// [`HEADER_BYTES`] for [`asked_count`].
     TooShort { bytes: usize },
     /// A generation [`arm_word`] does not produce.
     BadGeneration(u32),
@@ -245,10 +312,9 @@ pub enum DecodeError {
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooShort { bytes } => write!(
-                f,
-                "ray sample region needs {REGION_BYTES} bytes, got {bytes}"
-            ),
+            Self::TooShort { bytes } => {
+                write!(f, "ray sample region is too short: {bytes} bytes")
+            }
             Self::BadGeneration(generation) => {
                 write!(f, "invalid ray sample generation {generation}")
             }

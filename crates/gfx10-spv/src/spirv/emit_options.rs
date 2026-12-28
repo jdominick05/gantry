@@ -358,7 +358,8 @@ pub enum BvhTelemetry {
     /// [`bvh_samples::REGION_BYTES`](super::bvh_samples::REGION_BYTES) from
     /// there. `shader_tag` is copied into every record.
     ///
-    /// Nothing is recorded until the host arms the region. See
+    /// Nothing is recorded until the host arms the region, and it chooses
+    /// whether the first rays to ask are recorded or every `n`th one. See
     /// [`bvh_samples`](super::bvh_samples) for arming, the record layout and
     /// the decoder. A zero device address and inactive lanes record nothing.
     CountersAndRaySamplesAt {

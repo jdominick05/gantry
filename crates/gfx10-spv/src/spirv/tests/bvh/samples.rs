@@ -4,7 +4,7 @@
 use super::*;
 use crate::ShaderError;
 use crate::spirv::HelperInlinePolicy;
-use crate::spirv::bvh_samples::{self as layout, DecodeError, RaySample, flag, word};
+use crate::spirv::bvh_samples::{self as layout, DecodeError, RaySample, flag, header_word, word};
 
 /// The single-instruction shader with lane 0 removed from EXEC around the
 /// intersection, and its `v0` thread id input.
@@ -161,11 +161,43 @@ fn emit_single(telemetry: BvhTelemetry) -> SpirvModule {
     )
 }
 
+const STRIDE: u64 = REGION + 4 * header_word::STRIDE as u64;
+const ASKED: u64 = REGION + 4 * header_word::ASKED as u64;
+
 fn arm(mem: &mut BTreeMap<u64, u32>, generation: u32, rays: u32) {
-    mem.insert(
-        REGION,
-        layout::arm_word(generation, rays).expect("valid generation"),
-    );
+    arm_stride(mem, generation, rays, 0);
+}
+
+fn arm_stride(mem: &mut BTreeMap<u64, u32>, generation: u32, rays: u32, stride: u32) {
+    let header = layout::header(generation, rays, stride).expect("valid generation");
+    for (i, word) in header.into_iter().enumerate() {
+        mem.insert(REGION + 4 * i as u64, word);
+    }
+}
+
+fn asked(mem: &BTreeMap<u64, u32>) -> u32 {
+    layout::asked_count(&region_bytes(mem)).expect("whole region")
+}
+
+/// Run invocations `0..count` in order, each with a ray that names it.
+fn invoke_numbered(words: &[u32], mem: &mut BTreeMap<u64, u32>, scene: &Scene, count: u32) {
+    for i in 0..count {
+        let extent = 100.0 + i as f32;
+        let ray = TestRay::from_f32(extent, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+        invoke(words, mem, TELEM, scene.tri, ray, scene.tsharp);
+    }
+}
+
+/// Which invocations of [`invoke_numbered`] the records of `generation` hold,
+/// in slot order.
+fn recorded(mem: &BTreeMap<u64, u32>, generation: u32) -> Vec<u32> {
+    decoded(mem, generation)
+        .iter()
+        .map(|ray| {
+            assert!(ray.torn.is_empty(), "torn: {ray:?}");
+            ray.steps[0].extent as u32 - 100
+        })
+        .collect()
 }
 
 struct Invocation {
@@ -212,9 +244,10 @@ fn decoded(mem: &BTreeMap<u64, u32>, generation: u32) -> Vec<RaySample> {
     layout::decode(&region_bytes(mem), generation).expect("decode region")
 }
 
-/// Addresses written at or past the sample header.
-fn region_words(mem: &BTreeMap<u64, u32>) -> usize {
-    mem.range(REGION + 4..TELEM + 0x1000_0000).count()
+/// Words present where records go.
+fn record_words(mem: &BTreeMap<u64, u32>) -> usize {
+    mem.range(REGION + u64::from(layout::HEADER_BYTES)..TELEM + 0x1000_0000)
+        .count()
 }
 
 struct Scene {
@@ -349,7 +382,8 @@ fn ray_sample_modules_validate_and_add_one_loop_free_function() {
             opcode_count(&with_counters.words, 54) + 1,
             "{name}: one recorder"
         );
-        assert_eq!(opcode_count(&module.words, 227), 1, "{name}: one arm load");
+        // The arm word, then the stride once armed.
+        assert_eq!(opcode_count(&module.words, 227), 2, "{name}: header loads");
     }
 }
 
@@ -515,8 +549,8 @@ fn unarmed_and_null_address_record_nothing_and_read_no_extra_memory() {
             scene.tsharp,
         );
 
-        // Zero arm word; disarmed by a zero generation or zero rays.
-        for arm_word in [None, Some(5), layout::arm_word(3, 0)] {
+        // A zero arm word, or one without a generation.
+        for arm_word in [None, Some(5)] {
             let mut mem = scene.mem.clone();
             if let Some(word) = arm_word {
                 mem.insert(REGION, word);
@@ -525,7 +559,7 @@ fn unarmed_and_null_address_record_nothing_and_read_no_extra_memory() {
             assert_eq!(run.result, plain.result);
             assert_eq!(run.phys_loads, counted.phys_loads);
             assert_eq!(run.atomic_loads, [REGION]);
-            assert_eq!(region_words(&mem), 0);
+            assert_eq!(record_words(&mem), 0);
             assert_eq!(mem.get(&REGION).copied(), arm_word);
         }
 
@@ -535,7 +569,9 @@ fn unarmed_and_null_address_record_nothing_and_read_no_extra_memory() {
         assert_eq!(run.result, plain.result);
         assert_eq!(run.phys_loads, plain.phys_loads);
         assert!(run.atomic_loads.is_empty());
-        assert_eq!(region_words(&mem), 0);
+        assert_eq!(record_words(&mem), 0);
+        assert_eq!(Some(mem[&REGION]), layout::arm_word(1, 16));
+        assert_eq!(asked(&mem), 0);
     }
 }
 
@@ -599,8 +635,7 @@ fn records_describe_box_triangle_and_rejected_nodes() {
         assert_eq!(run.result, plain.result, "{name}: same result when armed");
         let rays = decoded(&mem, 7);
         assert_eq!(rays.len(), 1, "{name}");
-        // One ray allowed: it is the last slot.
-        assert_eq!(rays[0].ray, layout::MAX_RAYS - 1, "{name}");
+        assert_eq!(rays[0].ray, 0, "{name}");
         assert!(rays[0].torn.is_empty(), "{name}");
         let [step] = rays[0].steps[..] else {
             panic!("{name}: one step, got {:?}", rays[0].steps);
@@ -660,8 +695,11 @@ fn inactive_lanes_claim_and_record_nothing() {
         let mut env = Env::new(push, [lane, 0, 0], mem);
         run_spirv(&module.words, &mut env);
         assert_eq!(decoded(&env.memory, 2).len(), expected_rays, "lane {lane}");
-        assert_eq!(env.atomic_loads.len(), expected_rays, "lane {lane}");
+        // An active lane reads the arm word and the stride; an inactive one
+        // reads neither and is not counted.
+        assert_eq!(env.atomic_loads.len(), 2 * expected_rays, "lane {lane}");
         assert_eq!(env.memory[&REGION] & 0xFFFFF, expected_rays as u32);
+        assert_eq!(asked(&env.memory), expected_rays as u32);
     }
 }
 
@@ -684,8 +722,10 @@ fn ray_slots_are_bounded_and_rearming_needs_no_clear() {
     let rays = decoded(&mem, 1);
     assert_eq!(rays.len(), layout::MAX_RAYS as usize);
     assert!(rays.iter().all(|r| r.steps.len() == 1 && r.torn.is_empty()));
-    // The count stops at the limit, so it never reaches the generation.
+    // The count stops at the limit, so it never reaches the generation, while
+    // the asked count goes on.
     assert_eq!(mem[&REGION], 1 << 20 | layout::MAX_RAYS);
+    assert_eq!(asked(&mem), layout::MAX_RAYS + 3);
     assert!(
         mem.range(REGION + u64::from(layout::REGION_BYTES)..TELEM + 0x1000_0000)
             .next()
@@ -705,14 +745,15 @@ fn ray_slots_are_bounded_and_rearming_needs_no_clear() {
         );
     }
     let rays = decoded(&mem, 2);
-    assert_eq!(rays.iter().map(|r| r.ray).collect::<Vec<_>>(), [14, 15]);
+    assert_eq!(rays.iter().map(|r| r.ray).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(asked(&mem), 4, "arming clears the count");
     assert!(rays.iter().all(|r| r.steps[0].node_pointer == scene.tri));
     // Slots the new generation did not take still hold generation 1.
     assert_eq!(decoded(&mem, 1).len(), 14);
     assert!(decoded(&mem, 3).is_empty());
 
     // A changed word makes the record torn, not wrong.
-    let at = layout::record_offset(14, 0).expect("in range");
+    let at = layout::record_offset(0, 0).expect("in range");
     *mem.get_mut(&(REGION + u64::from(at) + 4 * word::ORIGIN as u64))
         .expect("recorded origin") ^= 1;
     let rays = decoded(&mem, 2);
@@ -757,16 +798,22 @@ fn one_invocation_keeps_its_slot_and_stops_at_the_step_limit() {
         ray(),
         scene.tsharp,
     );
-    assert_eq!(run.atomic_loads, [REGION], "one decision per invocation");
+    assert_eq!(
+        run.atomic_loads,
+        [REGION, STRIDE],
+        "one decision per invocation"
+    );
+    assert_eq!(asked(&mem), 1);
     assert_eq!(mem[&REGION] & 0xFFFFF, 1, "one slot per invocation");
     let rays = decoded(&mem, 4);
     assert_eq!(rays.len(), 1);
-    assert_eq!(rays[0].ray, 0);
+    // The first claim of 16 takes the last slot.
+    assert_eq!(rays[0].ray, layout::MAX_RAYS - 1);
     let steps: Vec<u32> = rays[0].steps.iter().map(|s| s.step).collect();
     assert_eq!(steps, (0..layout::MAX_STEPS).collect::<Vec<_>>());
     // Each call site has its own offset.
     assert!(rays[0].steps.windows(2).all(|w| w[0].site < w[1].site));
-    let past_ray = REGION + u64::from(layout::record_offset(1, 0).expect("in range"));
+    let past_ray = REGION + u64::from(layout::REGION_BYTES);
     assert!(mem.range(past_ray..TELEM + 0x1000_0000).next().is_none());
 }
 
@@ -918,18 +965,145 @@ fn guest_address_hook_records_both_sides_of_translation() {
     invoke(&rebased, &mut mem, TELEM, scene.tri, ray(), tsharp);
     // A descriptor outside the hook's window is refused.
     invoke(&rebased, &mut mem, TELEM, scene.tri, ray(), scene.tsharp);
+    // Claims count down from the last slot.
     let rays = decoded(&mem, 1);
-    let step = rays[0].steps[0];
+    let step = rays[1].steps[0];
     assert_eq!(step.guest_address, guest_base + 256);
     assert_eq!(step.resolved_address, Some(BASE + 256));
     assert_eq!(step.node_words.expect("read")[2], 2.0f32.to_bits());
     assert_ne!(step.flags & flag::ADDRESS_HOOK, 0);
-    let refused = rays[1].steps[0];
+    let refused = rays[0].steps[0];
     assert_eq!(refused.guest_address, BASE + 256);
     assert_eq!(refused.resolved_address, None);
     assert_ne!(refused.flags & flag::NODE_VALID, 0);
     assert_eq!(refused.flags & flag::NODE_READ, 0);
     assert_eq!(refused.result, [u32::MAX; 4]);
+}
+
+#[test]
+fn a_stride_records_every_nth_invocation_to_ask() {
+    let scene = scene();
+    let module = emit_single(sampling());
+    let first = |n: u32| (0..n).collect::<Vec<u32>>();
+    // (stride, rays armed, invocations, recorded invocations)
+    let cases = [
+        (0, 16, 40, first(16)),
+        (1, 16, 40, first(16)),
+        (2, 4, 40, vec![0, 2, 4, 6]),
+        (4, 16, 100, (0..16).map(|i| 4 * i).collect()),
+        (30, 16, 100, vec![0, 30, 60, 90]),
+        (1000, 16, 100, vec![0]),
+        (u32::MAX, 16, 100, vec![0]),
+        (3, 0, 10, Vec::new()),
+    ];
+    for (stride, rays, count, expected) in cases {
+        let mut mem = scene.mem.clone();
+        arm_stride(&mut mem, 1, rays, stride);
+        invoke_numbered(&module.words, &mut mem, &scene, count);
+        let mut got = recorded(&mem, 1);
+        got.sort_unstable();
+        assert_eq!(got, expected, "stride {stride}, rays {rays}");
+        assert_eq!(asked(&mem), count, "stride {stride}, rays {rays}");
+        assert_eq!(mem[&STRIDE], stride, "the shader only reads the stride");
+        assert_eq!(mem[&(REGION + 12)], 0, "the reserved word stays");
+    }
+}
+
+#[test]
+fn rearming_with_a_stride_restarts_the_count() {
+    let scene = scene();
+    let module = emit_single(sampling());
+    let mut mem = scene.mem.clone();
+    arm_stride(&mut mem, 1, 16, 3);
+    invoke_numbered(&module.words, &mut mem, &scene, 20);
+    assert_eq!(recorded(&mem, 1).len(), 7);
+    assert_eq!(asked(&mem), 20);
+
+    arm_stride(&mut mem, 2, 16, 5);
+    invoke_numbered(&module.words, &mut mem, &scene, 12);
+    let mut got = recorded(&mem, 2);
+    got.sort_unstable();
+    assert_eq!(got, [0, 5, 10]);
+    assert_eq!(asked(&mem), 12);
+    // Slots the second arming did not take keep the first one's records.
+    assert_eq!(recorded(&mem, 1).len(), 4);
+
+    // Disarmed, nothing is counted any more.
+    mem.insert(REGION, 0);
+    invoke_numbered(&module.words, &mut mem, &scene, 5);
+    assert_eq!(asked(&mem), 12);
+}
+
+#[test]
+fn the_asked_count_and_the_generation_wrap() {
+    let scene = scene();
+    let module = emit_single(sampling());
+    let mut mem = scene.mem.clone();
+    arm_stride(&mut mem, layout::MAX_GENERATION, 16, 4);
+    mem.insert(ASKED, u32::MAX - 1);
+    // Numbers MAX-1, MAX, 0, 1, 2, 3, 4: 0 and 4 are on the stride.
+    invoke_numbered(&module.words, &mut mem, &scene, 7);
+    let mut got = recorded(&mem, layout::MAX_GENERATION);
+    got.sort_unstable();
+    assert_eq!(got, [2, 6]);
+    assert_eq!(asked(&mem), 5);
+
+    arm_stride(&mut mem, 1, 16, 4);
+    invoke_numbered(&module.words, &mut mem, &scene, 1);
+    assert_eq!(recorded(&mem, 1), [0]);
+}
+
+#[test]
+fn a_half_written_header_cannot_move_a_record_to_another_generation() {
+    let scene = scene();
+    let module = emit_single(sampling());
+    let claim = |mem: BTreeMap<u64, u32>, store_before_add: (u64, Vec<(u64, u32)>)| {
+        let mut push = pack_bvh_push(OUT, scene.tsharp, scene.tri, ray(), false, false);
+        push.resize(19, 0);
+        push.extend([TELEM as u32, (TELEM >> 32) as u32]);
+        let mut env = Env::new(push, [0, 0, 0], mem);
+        env.store_before_add = Some(store_before_add);
+        run_spirv(&module.words, &mut env);
+        assert!(env.store_before_add.is_none(), "the add ran");
+        env.memory
+    };
+    let next = layout::arm_word(6, 16).expect("valid generation");
+
+    // A re-arm between reading the arm word and claiming: the slot would
+    // belong to generation 6 while the stride was generation 5's.
+    let mut mem = scene.mem.clone();
+    arm(&mut mem, 5, 16);
+    let mem = claim(mem, (ASKED, vec![(REGION, next)]));
+    assert!(decoded(&mem, 5).is_empty());
+    assert!(decoded(&mem, 6).is_empty());
+    assert_eq!(record_words(&mem), 0);
+
+    // A disarm at the same point.
+    let mut mem = scene.mem.clone();
+    arm(&mut mem, 5, 16);
+    let mem = claim(mem, (REGION, vec![(REGION, 0)]));
+    assert!(decoded(&mem, 5).is_empty());
+
+    // The arm word ahead of the rest: an old stride and count only change
+    // which invocations are picked.
+    for (stride, count, expected) in [(7, 14, 1), (7, 15, 0), (u32::MAX, 3, 0)] {
+        let mut mem = scene.mem.clone();
+        mem.extend([(REGION, next), (STRIDE, stride), (ASKED, count)]);
+        invoke(
+            &module.words,
+            &mut mem,
+            TELEM,
+            scene.tri,
+            ray(),
+            scene.tsharp,
+        );
+        let rays = decoded(&mem, 6);
+        assert_eq!(rays.len(), expected, "stride {stride}, count {count}");
+        assert!(
+            rays.iter()
+                .all(|r| r.ray < layout::MAX_RAYS && r.torn.is_empty())
+        );
+    }
 }
 
 #[test]
@@ -942,6 +1116,15 @@ fn decoder_and_arm_word_bounds() {
     assert_eq!(
         layout::arm_word(layout::MAX_GENERATION, 0),
         Some(0xFFF0_0010)
+    );
+    assert_eq!(layout::header(0, 16, 4), None);
+    assert_eq!(layout::header(2, 4, 9), Some([(2 << 20) | 12, 9, 0, 0]));
+    let mut head = [0u8; 16];
+    head[8..12].copy_from_slice(&77u32.to_le_bytes());
+    assert_eq!(layout::asked_count(&head), Ok(77));
+    assert_eq!(
+        layout::asked_count(&head[..15]),
+        Err(DecodeError::TooShort { bytes: 15 })
     );
     assert_eq!(layout::record_offset(0, 0), Some(16));
     assert_eq!(layout::record_offset(1, 1), Some(16 + 33 * 192));
