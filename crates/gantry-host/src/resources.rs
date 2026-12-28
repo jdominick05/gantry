@@ -11,10 +11,12 @@
 //! queue for that: handles are pushed with the timeline value that last used
 //! them and released once the value completes.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use ash::vk;
+use ash::vk::{self, Handle as _};
+use gantry_host_api::device::{HostMemoryStats, MemoryKindStats};
 
 /// A sorted, coalescing list of free byte ranges inside one block.
 ///
@@ -307,9 +309,283 @@ pub struct Allocation {
     pub mapped: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SuballocMeta {
+    requested_bytes: u64,
+    is_staging_or_upload: bool,
+}
+
+#[derive(Default)]
+struct MemoryLedgerState {
+    stats: HostMemoryStats,
+    imported_memories: HashMap<u64, u64>,
+}
+
+impl MemoryLedgerState {
+    fn kind_mut(&mut self, kind: MemoryKind) -> &mut MemoryKindStats {
+        match kind {
+            MemoryKind::Device => &mut self.stats.device,
+            MemoryKind::Upload => &mut self.stats.upload,
+            MemoryKind::Readback => &mut self.stats.readback,
+            MemoryKind::DeviceHostCoherent => &mut self.stats.device_host_coherent,
+        }
+    }
+}
+
+/// Thread-safe leaf ledger maintaining O(1)-readable [`HostMemoryStats`]
+/// counters for [`Allocator`] and [`VkHost`](crate::vkhost::VkHost).
+///
+/// Never held across Vulkan driver calls so periodic snapshots remain cheap
+/// and cannot participate in lock-order cycles.
+#[derive(Default)]
+pub(crate) struct MemoryLedger {
+    inner: Mutex<MemoryLedgerState>,
+}
+
+impl MemoryLedger {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn snapshot(&self) -> HostMemoryStats {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .stats
+    }
+
+    pub(crate) fn record_suballoc(
+        &self,
+        kind: MemoryKind,
+        requested_bytes: u64,
+        used_bytes: u64,
+        new_block_bytes: Option<u64>,
+    ) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let entry = state.kind_mut(kind);
+        entry.live_allocations = entry.live_allocations.saturating_add(1);
+        entry.bytes_requested = entry.bytes_requested.saturating_add(requested_bytes);
+        entry.used_bytes = entry.used_bytes.saturating_add(used_bytes);
+        if let Some(block_bytes) = new_block_bytes {
+            entry.block_count = entry.block_count.saturating_add(1);
+            entry.block_bytes = entry.block_bytes.saturating_add(block_bytes);
+        }
+    }
+
+    pub(crate) fn record_subfree(
+        &self,
+        kind: MemoryKind,
+        requested_bytes: u64,
+        used_bytes: u64,
+        freed_block_bytes: Option<u64>,
+    ) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let entry = state.kind_mut(kind);
+        entry.live_allocations = entry.live_allocations.saturating_sub(1);
+        entry.bytes_requested = entry.bytes_requested.saturating_sub(requested_bytes);
+        entry.used_bytes = entry.used_bytes.saturating_sub(used_bytes);
+        if let Some(block_bytes) = freed_block_bytes {
+            entry.block_count = entry.block_count.saturating_sub(1);
+            entry.block_bytes = entry.block_bytes.saturating_sub(block_bytes);
+        }
+    }
+
+    pub(crate) fn record_imported_host_created(&self, raw_memory: u64, bytes: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(prev) = state.imported_memories.insert(raw_memory, bytes) {
+            state.stats.imported_host_bytes = state
+                .stats
+                .imported_host_bytes
+                .saturating_sub(prev)
+                .saturating_add(bytes);
+        } else {
+            state.stats.imported_host_count = state.stats.imported_host_count.saturating_add(1);
+            state.stats.imported_host_bytes = state.stats.imported_host_bytes.saturating_add(bytes);
+        }
+    }
+
+    pub(crate) fn record_imported_host_destroyed(&self, raw_memory: u64) -> bool {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(bytes) = state.imported_memories.remove(&raw_memory) {
+            state.stats.imported_host_count = state.stats.imported_host_count.saturating_sub(1);
+            state.stats.imported_host_bytes = state.stats.imported_host_bytes.saturating_sub(bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn record_placed_heap_created(&self, bytes: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.dedicated_or_placed_heap_count =
+            state.stats.dedicated_or_placed_heap_count.saturating_add(1);
+        state.stats.dedicated_or_placed_heap_bytes = state
+            .stats
+            .dedicated_or_placed_heap_bytes
+            .saturating_add(bytes);
+    }
+
+    pub(crate) fn record_placed_heap_destroyed(&self, bytes: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.dedicated_or_placed_heap_count =
+            state.stats.dedicated_or_placed_heap_count.saturating_sub(1);
+        state.stats.dedicated_or_placed_heap_bytes = state
+            .stats
+            .dedicated_or_placed_heap_bytes
+            .saturating_sub(bytes);
+    }
+
+    pub(crate) fn record_buffer_created(&self, req_bytes: u64, is_staging_or_upload: bool) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_buffer_count = state.stats.live_buffer_count.saturating_add(1);
+        state.stats.live_buffer_requirements_bytes = state
+            .stats
+            .live_buffer_requirements_bytes
+            .saturating_add(req_bytes);
+        if is_staging_or_upload {
+            state.stats.staging_and_upload_buffer_bytes = state
+                .stats
+                .staging_and_upload_buffer_bytes
+                .saturating_add(req_bytes);
+        }
+    }
+
+    pub(crate) fn record_buffer_destroyed(&self, req_bytes: u64, is_staging_or_upload: bool) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_buffer_count = state.stats.live_buffer_count.saturating_sub(1);
+        state.stats.live_buffer_requirements_bytes = state
+            .stats
+            .live_buffer_requirements_bytes
+            .saturating_sub(req_bytes);
+        if is_staging_or_upload {
+            state.stats.staging_and_upload_buffer_bytes = state
+                .stats
+                .staging_and_upload_buffer_bytes
+                .saturating_sub(req_bytes);
+        }
+    }
+
+    pub(crate) fn record_image_created(&self, req_bytes: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_image_count = state.stats.live_image_count.saturating_add(1);
+        state.stats.live_image_requirements_bytes = state
+            .stats
+            .live_image_requirements_bytes
+            .saturating_add(req_bytes);
+    }
+
+    pub(crate) fn record_image_destroyed(&self, req_bytes: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_image_count = state.stats.live_image_count.saturating_sub(1);
+        state.stats.live_image_requirements_bytes = state
+            .stats
+            .live_image_requirements_bytes
+            .saturating_sub(req_bytes);
+    }
+
+    pub(crate) fn record_graphics_pipelines_created(&self, count: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_graphics_pipelines =
+            state.stats.live_graphics_pipelines.saturating_add(count);
+    }
+
+    pub(crate) fn record_graphics_pipelines_destroyed(&self, count: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_graphics_pipelines =
+            state.stats.live_graphics_pipelines.saturating_sub(count);
+    }
+
+    pub(crate) fn record_compute_pipelines_created(&self, count: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_compute_pipelines =
+            state.stats.live_compute_pipelines.saturating_add(count);
+    }
+
+    pub(crate) fn record_compute_pipelines_destroyed(&self, count: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_compute_pipelines =
+            state.stats.live_compute_pipelines.saturating_sub(count);
+    }
+
+    pub(crate) fn record_image_views_created(&self, count: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_image_views = state.stats.live_image_views.saturating_add(count);
+    }
+
+    pub(crate) fn record_image_views_destroyed(&self, count: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_image_views = state.stats.live_image_views.saturating_sub(count);
+    }
+
+    pub(crate) fn record_samplers_created(&self, count: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_samplers = state.stats.live_samplers.saturating_add(count);
+    }
+
+    pub(crate) fn record_samplers_destroyed(&self, count: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.stats.live_samplers = state.stats.live_samplers.saturating_sub(count);
+    }
+}
+
 struct Block {
     memory: vk::DeviceMemory,
     ranges: Ranges,
+    alloc_meta: HashMap<u64, SuballocMeta>,
     size: u64,
     type_index: u32,
     kind: MemoryKind,
@@ -328,6 +604,7 @@ pub struct Allocator {
     /// `bufferImageGranularity`: optimal allocations are padded to whole pages.
     granularity: u64,
     blocks: Mutex<Vec<Option<Block>>>,
+    ledger: Arc<MemoryLedger>,
 }
 
 impl Allocator {
@@ -341,7 +618,18 @@ impl Allocator {
             mem,
             granularity: buffer_image_granularity.max(1),
             blocks: Mutex::new(Vec::new()),
+            ledger: Arc::new(MemoryLedger::new()),
         }
+    }
+
+    pub(crate) fn ledger(&self) -> &Arc<MemoryLedger> {
+        &self.ledger
+    }
+
+    /// Snapshot live memory statistics tracked by this allocator and its
+    /// associated host ledger.
+    pub fn memory_stats(&self) -> HostMemoryStats {
+        self.ledger.snapshot()
     }
 
     fn type_index(&self, bits: u32, kind: MemoryKind) -> Option<u32> {
@@ -375,6 +663,17 @@ impl Allocator {
         kind: MemoryKind,
         placement: Placement,
     ) -> Result<Allocation> {
+        self.allocate_with_role(requirements, kind, placement, false)
+    }
+
+    fn allocate_with_role(
+        &self,
+        requirements: vk::MemoryRequirements,
+        kind: MemoryKind,
+        placement: Placement,
+        is_staging_or_upload: bool,
+    ) -> Result<Allocation> {
+        let requested_bytes = requirements.size;
         let mut size = requirements.size.max(1);
         let mut align = requirements.alignment.max(1);
         if placement == Placement::Optimal {
@@ -406,6 +705,15 @@ impl Allocator {
                     continue;
                 }
                 if let Some(offset) = block.ranges.alloc(size, align) {
+                    block.alloc_meta.insert(
+                        offset,
+                        SuballocMeta {
+                            requested_bytes,
+                            is_staging_or_upload,
+                        },
+                    );
+                    self.ledger
+                        .record_suballoc(kind, requested_bytes, size, None);
                     return Ok(Allocation {
                         block: index as u32,
                         offset,
@@ -468,9 +776,18 @@ impl Allocator {
         let offset = ranges
             .alloc(size, align)
             .ok_or_else(|| anyhow!("fresh {block_size}-byte block cannot hold {size} bytes"))?;
+        let mut alloc_meta = HashMap::new();
+        alloc_meta.insert(
+            offset,
+            SuballocMeta {
+                requested_bytes,
+                is_staging_or_upload,
+            },
+        );
         let block = Block {
             memory,
             ranges,
+            alloc_meta,
             size: block_size,
             type_index,
             kind,
@@ -479,13 +796,16 @@ impl Allocator {
         };
         let index = {
             let mut blocks = self.blocks.lock().expect("allocator poisoned");
-            if let Some(pos) = blocks.iter().rposition(Option::is_none) {
+            let idx = if let Some(pos) = blocks.iter().rposition(Option::is_none) {
                 blocks[pos] = Some(block);
                 pos as u32
             } else {
                 blocks.push(Some(block));
                 (blocks.len() - 1) as u32
-            }
+            };
+            self.ledger
+                .record_suballoc(kind, requested_bytes, size, Some(block_size));
+            idx
         };
         Ok(Allocation {
             block: index,
@@ -502,19 +822,21 @@ impl Allocator {
     /// shifts underneath a [`Buffer`] or [`Image`]; an emptied block is simply
     /// destroyed in place.
     pub fn free(&self, allocation: Allocation) {
+        let _ = self.free_and_return_meta(allocation);
+    }
+
+    fn free_and_return_meta(&self, allocation: Allocation) -> Option<SuballocMeta> {
         if allocation.block == u32::MAX {
+            self.ledger
+                .record_imported_host_destroyed(allocation.memory.as_raw());
             unsafe { self.device.free_memory(allocation.memory, None) };
-            return;
+            return None;
         }
         let mut blocks = self.blocks.lock().expect("allocator poisoned");
-        let Some(slot) = blocks.get_mut(allocation.block as usize) else {
-            return;
-        };
-        let Some(block) = slot.as_mut() else {
-            return;
-        };
+        let slot = blocks.get_mut(allocation.block as usize)?;
+        let block = slot.as_mut()?;
         if block.memory != allocation.memory {
-            return;
+            return None;
         }
         let freed = block.ranges.free(allocation.offset, allocation.size);
         // A double or stale free would hand the same bytes to two allocations;
@@ -525,9 +847,24 @@ impl Allocator {
             allocation.offset, allocation.size
         );
         if !freed {
-            return;
+            return None;
         }
+        let meta = block
+            .alloc_meta
+            .remove(&allocation.offset)
+            .unwrap_or(SuballocMeta {
+                requested_bytes: allocation.size,
+                is_staging_or_upload: false,
+            });
+        let kind = block.kind;
         let empty = block.ranges.free_ranges() == 1 && block.ranges.largest() == block.size;
+        let freed_block_bytes = empty.then_some(block.size);
+        self.ledger.record_subfree(
+            kind,
+            meta.requested_bytes,
+            allocation.size,
+            freed_block_bytes,
+        );
         if empty {
             if let Some(block) = blocks[allocation.block as usize].take() {
                 unsafe {
@@ -538,6 +875,7 @@ impl Allocator {
                 }
             }
         }
+        Some(meta)
     }
 
     /// Bytes reserved from the driver, and bytes handed out.
@@ -621,6 +959,28 @@ impl Allocator {
         usage: vk::BufferUsageFlags,
         kind: MemoryKind,
     ) -> Result<Buffer> {
+        self.create_buffer_with_role(size, usage, kind, kind == MemoryKind::Upload)
+    }
+
+    /// Create an internal transient staging/scratch buffer whose requirements
+    /// are also counted in `staging_and_upload_buffer_bytes` regardless of
+    /// `MemoryKind`.
+    pub(crate) fn create_staging_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        kind: MemoryKind,
+    ) -> Result<Buffer> {
+        self.create_buffer_with_role(size, usage, kind, true)
+    }
+
+    fn create_buffer_with_role(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        kind: MemoryKind,
+        is_staging_or_upload: bool,
+    ) -> Result<Buffer> {
         let size = size.max(1);
         let buffer = unsafe {
             self.device.create_buffer(
@@ -632,7 +992,12 @@ impl Allocator {
             )?
         };
         let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let allocation = match self.allocate(requirements, kind, Placement::Linear) {
+        let allocation = match self.allocate_with_role(
+            requirements,
+            kind,
+            Placement::Linear,
+            is_staging_or_upload,
+        ) {
             Ok(allocation) => allocation,
             Err(error) => {
                 unsafe { self.device.destroy_buffer(buffer, None) };
@@ -652,6 +1017,8 @@ impl Allocator {
             self.device
                 .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
+        self.ledger
+            .record_buffer_created(requirements.size, is_staging_or_upload);
         Ok(Buffer {
             buffer,
             allocation,
@@ -743,6 +1110,8 @@ impl Allocator {
         let address = self
             .device
             .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+        self.ledger
+            .record_imported_host_created(memory.as_raw(), alloc_size);
         Ok(Buffer {
             buffer,
             allocation: Allocation {
@@ -759,7 +1128,10 @@ impl Allocator {
 
     pub fn destroy_buffer(&self, buffer: Buffer) {
         unsafe { self.device.destroy_buffer(buffer.buffer, None) };
-        self.free(buffer.allocation);
+        if let Some(meta) = self.free_and_return_meta(buffer.allocation) {
+            self.ledger
+                .record_buffer_destroyed(meta.requested_bytes, meta.is_staging_or_upload);
+        }
     }
 
     /// Create a 2D image with one mip and one layer, `UNDEFINED` initial
@@ -838,6 +1210,8 @@ impl Allocator {
                 return Err(error.into());
             }
         };
+        self.ledger.record_image_created(requirements.size);
+        self.ledger.record_image_views_created(1);
         Ok(Image {
             image,
             view,
@@ -854,7 +1228,10 @@ impl Allocator {
             self.device.destroy_image_view(image.view, None);
             self.device.destroy_image(image.image, None);
         }
-        self.free(image.allocation);
+        self.ledger.record_image_views_destroyed(1);
+        if let Some(meta) = self.free_and_return_meta(image.allocation) {
+            self.ledger.record_image_destroyed(meta.requested_bytes);
+        }
     }
 
     pub fn device(&self) -> &ash::Device {
@@ -1188,5 +1565,170 @@ mod tests {
         // Unknown heap size (0) preserves standard growth behavior.
         assert_eq!(compute_block_size(64 * kib, 64 * mib, 0), mib);
         assert_eq!(compute_block_size(16 * mib, 64 * mib, 0), 64 * mib);
+    }
+
+    #[test]
+    fn memory_ledger_tracks_all_kinds_subsets_and_returns_to_zero() {
+        let ledger = MemoryLedger::new();
+        assert_eq!(ledger.snapshot(), HostMemoryStats::default());
+
+        // 1. Suballocations across all 4 memory kinds, including Optimal
+        //    bufferImageGranularity padding (bytes_requested < used_bytes <= block_bytes).
+        ledger.record_suballoc(MemoryKind::Device, 3_000, 4_096, Some(65_536));
+        ledger.record_image_created(3_000);
+        ledger.record_image_views_created(1);
+
+        ledger.record_suballoc(MemoryKind::Device, 1_024, 1_024, None);
+        ledger.record_buffer_created(1_024, false);
+
+        // Internal transient staging buffer allocated in Device memory:
+        // counts toward Device suballocator, live_buffer_requirements_bytes,
+        // and staging_and_upload_buffer_bytes (subset of live_buffer_requirements_bytes).
+        ledger.record_suballoc(MemoryKind::Device, 512, 512, None);
+        ledger.record_buffer_created(512, true);
+
+        ledger.record_suballoc(MemoryKind::Upload, 2_048, 2_048, Some(16_384));
+        ledger.record_buffer_created(2_048, true);
+
+        ledger.record_suballoc(MemoryKind::Readback, 4_096, 4_096, Some(8_192));
+        ledger.record_buffer_created(4_096, false);
+
+        ledger.record_suballoc(MemoryKind::DeviceHostCoherent, 8_192, 8_192, Some(65_536));
+        ledger.record_buffer_created(8_192, false);
+
+        // 2. Explicit placed heap + aliased placed resources outside suballocator.
+        ledger.record_placed_heap_created(32_768);
+        ledger.record_image_created(24_576);
+        ledger.record_buffer_created(16_384, true); // placed Upload buffer aliasing same heap
+
+        // 3. Imported host memory: strictly excluded from every GPU total.
+        ledger.record_imported_host_created(0x1001, 1_048_576);
+        ledger.record_imported_host_created(0x1002, 262_144);
+
+        // 4. CPU-side object counters.
+        ledger.record_graphics_pipelines_created(3);
+        ledger.record_compute_pipelines_created(2);
+        ledger.record_image_views_created(4);
+        ledger.record_samplers_created(5);
+
+        let s = ledger.snapshot();
+        assert_eq!(s.device.live_allocations, 3);
+        assert_eq!(s.device.bytes_requested, 3_000 + 1_024 + 512);
+        assert_eq!(s.device.used_bytes, 4_096 + 1_024 + 512);
+        assert_eq!(s.device.block_count, 1);
+        assert_eq!(s.device.block_bytes, 65_536);
+        assert!(s.device.bytes_requested <= s.device.used_bytes);
+        assert!(s.device.used_bytes <= s.device.block_bytes);
+
+        assert_eq!(s.upload.live_allocations, 1);
+        assert_eq!(s.upload.bytes_requested, 2_048);
+        assert_eq!(s.upload.used_bytes, 2_048);
+        assert_eq!(s.upload.block_count, 1);
+        assert_eq!(s.upload.block_bytes, 16_384);
+
+        assert_eq!(s.readback.live_allocations, 1);
+        assert_eq!(s.readback.bytes_requested, 4_096);
+        assert_eq!(s.readback.used_bytes, 4_096);
+        assert_eq!(s.readback.block_count, 1);
+        assert_eq!(s.readback.block_bytes, 8_192);
+
+        assert_eq!(s.device_host_coherent.live_allocations, 1);
+        assert_eq!(s.device_host_coherent.bytes_requested, 8_192);
+        assert_eq!(s.device_host_coherent.used_bytes, 8_192);
+        assert_eq!(s.device_host_coherent.block_count, 1);
+        assert_eq!(s.device_host_coherent.block_bytes, 65_536);
+
+        assert_eq!(s.live_image_count, 2);
+        assert_eq!(s.live_image_requirements_bytes, 3_000 + 24_576);
+        assert_eq!(s.live_buffer_count, 6);
+        assert_eq!(
+            s.live_buffer_requirements_bytes,
+            1_024 + 512 + 2_048 + 4_096 + 8_192 + 16_384
+        );
+        assert_eq!(s.staging_and_upload_buffer_bytes, 512 + 2_048 + 16_384);
+        assert!(s.staging_and_upload_buffer_bytes <= s.live_buffer_requirements_bytes);
+
+        assert_eq!(s.dedicated_or_placed_heap_count, 1);
+        assert_eq!(s.dedicated_or_placed_heap_bytes, 32_768);
+
+        // Imported host memory is tracked separately and NEVER added to GPU totals.
+        assert_eq!(s.imported_host_count, 2);
+        assert_eq!(s.imported_host_bytes, 1_048_576 + 262_144);
+        assert_eq!(
+            s.total_gpu_allocated_bytes(),
+            (65_536 + 16_384 + 8_192 + 65_536) + 32_768
+        );
+
+        assert_eq!(s.live_graphics_pipelines, 3);
+        assert_eq!(s.live_compute_pipelines, 2);
+        assert_eq!(s.live_image_views, 5);
+        assert_eq!(s.live_samplers, 5);
+
+        // Destroy everything in reverse/mixed order; verify double-free on
+        // imported memory is ignored and every field returns to exact zero.
+        assert!(ledger.record_imported_host_destroyed(0x1001));
+        assert!(!ledger.record_imported_host_destroyed(0x1001));
+        assert!(ledger.record_imported_host_destroyed(0x1002));
+        assert!(!ledger.record_imported_host_destroyed(0x9999));
+
+        ledger.record_buffer_destroyed(16_384, true);
+        ledger.record_image_destroyed(24_576);
+        // Placed heap remains counted until its last backing reference drops.
+        assert_eq!(ledger.snapshot().dedicated_or_placed_heap_bytes, 32_768);
+        ledger.record_placed_heap_destroyed(32_768);
+
+        ledger.record_buffer_destroyed(8_192, false);
+        ledger.record_subfree(MemoryKind::DeviceHostCoherent, 8_192, 8_192, Some(65_536));
+        ledger.record_buffer_destroyed(4_096, false);
+        ledger.record_subfree(MemoryKind::Readback, 4_096, 4_096, Some(8_192));
+        ledger.record_buffer_destroyed(2_048, true);
+        ledger.record_subfree(MemoryKind::Upload, 2_048, 2_048, Some(16_384));
+        ledger.record_buffer_destroyed(512, true);
+        ledger.record_subfree(MemoryKind::Device, 512, 512, None);
+        ledger.record_buffer_destroyed(1_024, false);
+        ledger.record_subfree(MemoryKind::Device, 1_024, 1_024, None);
+        ledger.record_image_destroyed(3_000);
+        ledger.record_image_views_destroyed(1);
+        ledger.record_subfree(MemoryKind::Device, 3_000, 4_096, Some(65_536));
+
+        ledger.record_graphics_pipelines_destroyed(3);
+        ledger.record_compute_pipelines_destroyed(2);
+        ledger.record_image_views_destroyed(4);
+        ledger.record_samplers_destroyed(5);
+
+        assert_eq!(ledger.snapshot(), HostMemoryStats::default());
+    }
+
+    #[test]
+    fn memory_ledger_failed_creation_rollbacks_return_to_zero() {
+        let ledger = MemoryLedger::new();
+
+        // Simulate bind_buffer_memory failure after suballocating a fresh block:
+        // free rolls back the suballocation and empty block; buffer counter was
+        // never incremented.
+        ledger.record_suballoc(MemoryKind::Device, 4_096, 4_096, Some(65_536));
+        ledger.record_subfree(MemoryKind::Device, 4_096, 4_096, Some(65_536));
+        assert_eq!(ledger.snapshot(), HostMemoryStats::default());
+
+        // Simulate check_placement failure after create_buffer committed:
+        // destroy_buffer rolls back both the buffer counter and suballocation.
+        ledger.record_suballoc(MemoryKind::Upload, 256, 256, Some(16_384));
+        ledger.record_buffer_created(256, true);
+        ledger.record_buffer_destroyed(256, true);
+        ledger.record_subfree(MemoryKind::Upload, 256, 256, Some(16_384));
+        assert_eq!(ledger.snapshot(), HostMemoryStats::default());
+
+        // Simulate check_placement failure after import_host_buffer succeeded:
+        // destroy_buffer frees imported memory without touching GPU totals.
+        ledger.record_imported_host_created(0x2001, 4_096);
+        assert_eq!(ledger.snapshot().total_gpu_allocated_bytes(), 0);
+        assert_eq!(ledger.snapshot().live_buffer_count, 0);
+        assert!(ledger.record_imported_host_destroyed(0x2001));
+        assert_eq!(ledger.snapshot(), HostMemoryStats::default());
+
+        // Repeated polling snapshots are cheap and side-effect free.
+        for _ in 0..10_000 {
+            assert_eq!(ledger.snapshot(), HostMemoryStats::default());
+        }
     }
 }

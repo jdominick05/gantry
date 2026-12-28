@@ -7,7 +7,7 @@ use ash::vk;
 use gantry_host_api::resource::{MemoryClass, MemoryHeapDesc};
 use gantry_host_api::{GpuError, GpuResult};
 
-use crate::resources::Buffer;
+use crate::resources::{Buffer, MemoryLedger};
 
 /// Reference-counted `VkDeviceMemory` backing an explicit [`HeapId`](gantry_host_api::HeapId).
 ///
@@ -17,6 +17,7 @@ use crate::resources::Buffer;
 /// only after the last one is destroyed.
 pub(crate) struct HeapBacking {
     device: Arc<ash::Device>,
+    ledger: Arc<MemoryLedger>,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) size: u64,
     pub(crate) memory_class: MemoryClass,
@@ -40,6 +41,7 @@ impl std::fmt::Debug for HeapBacking {
 
 impl Drop for HeapBacking {
     fn drop(&mut self) {
+        self.ledger.record_placed_heap_destroyed(self.size);
         unsafe {
             if self.mapped.is_some() {
                 self.device.unmap_memory(self.memory);
@@ -55,6 +57,10 @@ impl Drop for HeapBacking {
 pub(crate) struct VkBuffer {
     pub(crate) inner: Buffer,
     pub(crate) placed_heap: Option<Arc<HeapBacking>>,
+    /// `(VkMemoryRequirements::size, is_upload)` recorded when this entry is a
+    /// placed buffer (`placed_heap.is_some()`), so release decrements the
+    /// exact requirements and staging/upload counters.
+    pub(crate) placed_req_size: Option<(u64, bool)>,
 }
 
 impl Deref for VkBuffer {
@@ -295,6 +301,7 @@ pub(crate) fn probe_memory_type_bits(device: &ash::Device) -> (u32, u32, u32) {
 /// is host-visible.
 pub(crate) fn allocate_heap_backing(
     device: Arc<ash::Device>,
+    ledger: Arc<MemoryLedger>,
     mem: &vk::PhysicalDeviceMemoryProperties,
     desc: &MemoryHeapDesc,
     buffer_device_address: bool,
@@ -346,8 +353,10 @@ pub(crate) fn allocate_heap_backing(
         None
     };
 
+    ledger.record_placed_heap_created(desc.size);
     Ok(Arc::new(HeapBacking {
         device,
+        ledger,
         memory,
         size: desc.size,
         memory_class: desc.memory,
@@ -465,7 +474,13 @@ impl super::VkHost {
                 .instance
                 .get_physical_device_memory_properties(self.context.pd)
         };
-        let backing = allocate_heap_backing(Arc::clone(&self.context.device), &mem, desc, true)?;
+        let backing = allocate_heap_backing(
+            Arc::clone(&self.context.device),
+            Arc::clone(self.allocator.ledger()),
+            &mem,
+            desc,
+            true,
+        )?;
         Ok(self
             .placed_heaps
             .write()
@@ -546,6 +561,10 @@ impl super::VkHost {
             unsafe { device.destroy_buffer(vk_buf, None) };
             return Err(err);
         }
+        let is_upload = desc.memory == MemoryClass::Upload;
+        self.allocator
+            .ledger()
+            .record_buffer_created(req.size, is_upload);
         let buffer = Buffer {
             buffer: vk_buf,
             allocation: crate::resources::Allocation {
@@ -565,6 +584,7 @@ impl super::VkHost {
             VkBuffer {
                 inner: buffer,
                 placed_heap: Some(backing),
+                placed_req_size: Some((req.size, is_upload)),
             },
         ))
     }
@@ -637,16 +657,21 @@ impl super::VkHost {
             return Err(GpuError::OutOfRange);
         }
         let bound = unsafe { device.bind_image_memory(image, backing.memory, offset) };
-        let texture = super::VkTexture {
+        let mut texture = super::VkTexture {
             image,
             allocation: None,
             placed_heap: Some(backing),
+            req_size: None,
         };
         let state = bound
             .map_err(super::vk_error)
             .and_then(|()| super::textures::texture_state(desc.initial_state, desc));
         match state {
-            Ok(state) => Ok(self.insert_texture(desc, texture, state)),
+            Ok(state) => {
+                self.allocator.ledger().record_image_created(req.size);
+                texture.req_size = Some(req.size);
+                Ok(self.insert_texture(desc, texture, state))
+            }
             Err(error) => {
                 self.release_texture(texture);
                 Err(error)

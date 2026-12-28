@@ -103,15 +103,26 @@ const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_LAYER: u32 = 9;
 const BUILTIN_VIEWPORT_INDEX: u32 = 10;
 
-/// Leaf cache (Lock Level 9) of synthesized `RectList` geometry shader modules.
+/// Leaf cache (Lock Level 9) of synthesized `RectList` geometry shader modules
+/// paired with the SPIR-V byte length each module was created from.
 /// Destroyed on `VkHost::drop` after every pipeline referencing them is freed.
-pub(crate) type RectListGsCache = Mutex<HashMap<RectListGsKey, vk::ShaderModule>>;
+pub(crate) type RectListGsCache = Mutex<HashMap<RectListGsKey, (vk::ShaderModule, u64)>>;
 
 pub(crate) fn drain_rect_list_gs_cache(cache: &mut RectListGsCache, device: &ash::Device) {
     let modules = cache.get_mut().unwrap_or_else(|poison| poison.into_inner());
-    for (_, module) in modules.drain() {
+    for (_, (module, _)) in modules.drain() {
         unsafe { device.destroy_shader_module(module, None) };
     }
+}
+
+/// Snapshot `(cached_module_count, total_spirv_bytes)` for `cache`.
+pub(crate) fn rect_list_gs_cache_stats(cache: &RectListGsCache) -> (u64, u64) {
+    let map = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+    let count = map.len() as u64;
+    let bytes = map.values().fold(0u64, |acc, &(_, spirv_bytes)| {
+        acc.saturating_add(spirv_bytes)
+    });
+    (count, bytes)
 }
 
 /// Fetch or lazily synthesize + cache the `vk::ShaderModule` for `key`.
@@ -123,7 +134,7 @@ pub(crate) fn get_or_create_gs_module(
     cache: &RectListGsCache,
     key: &RectListGsKey,
 ) -> GpuResult<vk::ShaderModule> {
-    if let Some(&module) = cache
+    if let Some(&(module, _)) = cache
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .get(key)
@@ -131,15 +142,16 @@ pub(crate) fn get_or_create_gs_module(
         return Ok(module);
     }
     let words = synthesize_rect_list_gs(key);
+    let spirv_bytes = (words.len() as u64).saturating_mul(4);
     let info = vk::ShaderModuleCreateInfo::default().code(&words);
     let module = unsafe { device.create_shader_module(&info, None) }.map_err(vk_error)?;
     let mut map = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(&existing) = map.get(key) {
+    if let Some(&(existing, _)) = map.get(key) {
         drop(map);
         unsafe { device.destroy_shader_module(module, None) };
         return Ok(existing);
     }
-    map.insert(key.clone(), module);
+    map.insert(key.clone(), (module, spirv_bytes));
     Ok(module)
 }
 

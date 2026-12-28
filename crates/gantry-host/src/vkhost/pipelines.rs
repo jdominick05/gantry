@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use gantry_host_api::descriptor::{
@@ -39,7 +39,7 @@ use super::shaders::{compare_op, GraphicsState, VulkanBlend};
 use super::vk_error;
 use crate::context::{Context, SubgroupSizePlan};
 use crate::descriptors::{DescriptorBuffer, FixedSetBackend, FixedTextureSet};
-use crate::resources::{Allocator, Buffer, Image, MemoryKind};
+use crate::resources::{Allocator, Buffer, Image, MemoryKind, MemoryLedger};
 use crate::sync::image_barrier;
 use crate::texture;
 use gfx10_spv::spirv::TextureReflection;
@@ -200,6 +200,7 @@ pub(crate) struct TextureSet {
     /// The limit is `Features::max_custom_border_colors`: 0 where the host
     /// reports no custom border colours.
     custom: RefCell<CustomBorders<vk::Sampler>>,
+    ledger: Arc<MemoryLedger>,
 }
 
 impl TextureSet {
@@ -210,6 +211,7 @@ impl TextureSet {
             return Ok(None);
         }
         let device = &context.device;
+        let ledger = Arc::clone(allocator.ledger());
         let mut fixed = FixedTextureSet::new(
             context,
             allocator,
@@ -220,7 +222,7 @@ impl TextureSet {
         // RFC 0013 section 7.3: slot 0 of each array holds the null
         // descriptor a zero record names, written before any shader can read
         // it.
-        let sentinels = match Sentinels::write(context, allocator, &mut fixed) {
+        let sentinels = match Sentinels::write(context, allocator, &ledger, &mut fixed) {
             Ok(sentinels) => sentinels,
             Err(error) => {
                 fixed.destroy(device, allocator);
@@ -248,6 +250,7 @@ impl TextureSet {
                     0
                 },
             )),
+            ledger,
         }))
     }
 
@@ -275,16 +278,18 @@ impl TextureSet {
     ) -> GpuResult<u32> {
         let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
+        let ledger = &self.ledger;
         let mutable_comparison_samplers = self.mutable_comparison_samplers;
         let slot = slots.acquire_sampler(
             desc,
             completed,
-            |sampler| destroy_sampler(device, custom, sampler),
+            |sampler| destroy_sampler(device, custom, ledger, sampler),
             |slot| {
                 write_sampler(
                     device,
                     fixed,
                     custom,
+                    ledger,
                     desc,
                     slot,
                     mutable_comparison_samplers,
@@ -308,16 +313,18 @@ impl TextureSet {
     ) -> GpuResult<u32> {
         let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
+        let ledger = &self.ledger;
         let mutable_comparison_samplers = self.mutable_comparison_samplers;
         let slot = slots.hold_sampler(
             desc,
             completed,
-            |sampler| destroy_sampler(device, custom, sampler),
+            |sampler| destroy_sampler(device, custom, ledger, sampler),
             |slot| {
                 write_sampler(
                     device,
                     fixed,
                     custom,
+                    ledger,
                     desc,
                     slot,
                     mutable_comparison_samplers,
@@ -345,9 +352,10 @@ impl TextureSet {
         self.due(device, completed);
         let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
+        let ledger = &self.ledger;
         slots.acquire_image(
             completed,
-            |sampler| destroy_sampler(device, custom, sampler),
+            |sampler| destroy_sampler(device, custom, ledger, sampler),
             |slot| {
                 fixed
                     .write_sampled_image(device, slot, view, layout)
@@ -371,9 +379,10 @@ impl TextureSet {
         self.due(device, completed);
         let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
+        let ledger = &self.ledger;
         slots.acquire_storage_image(
             completed,
-            |sampler| destroy_sampler(device, custom, sampler),
+            |sampler| destroy_sampler(device, custom, ledger, sampler),
             |slot| {
                 let layout = vk::ImageLayout::GENERAL;
                 fixed
@@ -388,7 +397,7 @@ impl TextureSet {
     /// read it.
     pub(crate) fn release_sampler(&mut self, device: &ash::Device, slot: u32) {
         if let Some(sampler) = self.slots.release_sampler(slot) {
-            destroy_sampler(device, &self.custom, sampler);
+            destroy_sampler(device, &self.custom, &self.ledger, sampler);
         }
     }
 
@@ -419,7 +428,7 @@ impl TextureSet {
     /// sampler whose last user that was.
     pub(crate) fn due(&mut self, device: &ash::Device, completed: u64) {
         for sampler in self.slots.due(completed) {
-            destroy_sampler(device, &self.custom, sampler);
+            destroy_sampler(device, &self.custom, &self.ledger, sampler);
         }
         self.scrub_freed();
     }
@@ -500,9 +509,9 @@ impl TextureSet {
 
     pub(crate) fn destroy(mut self, device: &ash::Device, allocator: &Allocator) {
         for sampler in self.slots.drain() {
-            destroy_sampler(device, &self.custom, sampler);
+            destroy_sampler(device, &self.custom, &self.ledger, sampler);
         }
-        self.sentinels.destroy(device, allocator);
+        self.sentinels.destroy(device, allocator, &self.ledger);
         self.fixed.destroy(device, allocator);
     }
 }
@@ -532,6 +541,7 @@ impl Sentinels {
     fn write(
         context: &Context,
         allocator: &Allocator,
+        ledger: &MemoryLedger,
         fixed: &mut FixedTextureSet,
     ) -> anyhow::Result<Self> {
         let device = &context.device;
@@ -580,11 +590,14 @@ impl Sentinels {
             }
         });
         match filled {
-            Ok(sampler) => Ok(Self {
-                sampled,
-                storage,
-                sampler,
-            }),
+            Ok(sampler) => {
+                ledger.record_samplers_created(1);
+                Ok(Self {
+                    sampled,
+                    storage,
+                    sampler,
+                })
+            }
             Err(error) => {
                 allocator.destroy_image(storage);
                 allocator.destroy_image(sampled);
@@ -706,7 +719,8 @@ impl Sentinels {
         recorded
     }
 
-    fn destroy(self, device: &ash::Device, allocator: &Allocator) {
+    fn destroy(self, device: &ash::Device, allocator: &Allocator, ledger: &MemoryLedger) {
+        ledger.record_samplers_destroyed(1);
         unsafe { device.destroy_sampler(self.sampler, None) };
         allocator.destroy_image(self.storage);
         allocator.destroy_image(self.sampled);
@@ -718,9 +732,11 @@ impl Sentinels {
 fn destroy_sampler(
     device: &ash::Device,
     custom: &RefCell<CustomBorders<vk::Sampler>>,
+    ledger: &MemoryLedger,
     sampler: vk::Sampler,
 ) {
     custom.borrow_mut().destroyed(sampler);
+    ledger.record_samplers_destroyed(1);
     unsafe { device.destroy_sampler(sampler, None) };
 }
 
@@ -736,6 +752,7 @@ fn write_sampler(
     device: &ash::Device,
     fixed: &mut FixedTextureSet,
     custom: &RefCell<CustomBorders<vk::Sampler>>,
+    ledger: &MemoryLedger,
     desc: &SamplerDescEx,
     slot: u32,
     mutable_comparison_samplers: bool,
@@ -764,6 +781,7 @@ fn write_sampler(
     if is_custom {
         custom.borrow_mut().created(sampler);
     }
+    ledger.record_samplers_created(1);
     Ok(sampler)
 }
 

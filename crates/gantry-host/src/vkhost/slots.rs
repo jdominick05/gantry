@@ -104,8 +104,17 @@ impl VkHost {
             .push_next(&mut usage);
         let created =
             unsafe { self.context.device.create_image_view(&info, None) }.map_err(vk_error)?;
-        textures.view_payload_mut(view)?.slot_view = Some(created);
-        Ok(created)
+        match textures.view_payload_mut(view) {
+            Ok(payload) => {
+                payload.slot_view = Some(created);
+                self.allocator.ledger().record_image_views_created(1);
+                Ok(created)
+            }
+            Err(err) => {
+                unsafe { self.context.device.destroy_image_view(created, None) };
+                Err(err)
+            }
+        }
     }
 
     /// (RFC 0012 section 14.1, P6) Whether a reduction sampler (`Min` or
