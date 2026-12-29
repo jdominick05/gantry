@@ -4309,9 +4309,7 @@ fn shader_modules_are_not_kept_after_pipeline_creation() {
 
     // Creations on several threads at once share no module.
     computes.extend(std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..4)
-            .map(|_| scope.spawn(|| compute("main_a")))
-            .collect();
+        let threads: Vec<_> = (0..4).map(|_| scope.spawn(|| compute("main_a"))).collect();
         threads
             .into_iter()
             .map(|thread| thread.join().unwrap())

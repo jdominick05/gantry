@@ -1045,13 +1045,7 @@ pub(crate) fn create_compute(
     subgroup_plan: Option<SubgroupSizePlan>,
     metrics: Option<&PipelineMetrics>,
 ) -> GpuResult<VkPipeline> {
-    let shader = stage(
-        device,
-        words,
-        entry_point,
-        MetricStage::Compute,
-        metrics,
-    )?;
+    let shader = stage(device, words, entry_point, MetricStage::Compute, metrics)?;
     let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
     let mut required_size = subgroup_plan.and_then(required_size_info);
     let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
@@ -1181,13 +1175,7 @@ pub(crate) fn create_graphics(
             words, entry_point, ..
         } => (words, entry_point, MetricStage::Mesh),
     };
-    let head = stage(
-        device,
-        words,
-        entry_point,
-        head_metric_stage,
-        metrics,
-    )?;
+    let head = stage(device, words, entry_point, head_metric_stage, metrics)?;
     let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
     let mut created: Vec<Variant> = Vec::with_capacity(variants.len());
     let mut failed = None;
@@ -1523,13 +1511,7 @@ impl ClampDispatchPipeline {
         metrics: Option<&PipelineMetrics>,
     ) -> GpuResult<Self> {
         let words = clamp_dispatch_spirv();
-        let shader = stage(
-            device,
-            &words,
-            "main",
-            MetricStage::Internal,
-            metrics,
-        )?;
+        let shader = stage(device, &words, "main", MetricStage::Internal, metrics)?;
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
