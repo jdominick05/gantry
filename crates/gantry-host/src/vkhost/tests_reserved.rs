@@ -886,3 +886,157 @@ fn a_plain_submission_issues_mappings_and_releases_after_their_binds() {
     host.destroy_fence(fence);
     rig.finish();
 }
+
+#[test]
+fn destroyed_reserved_texture_retires_views_and_slots_at_one_gate_and_scrubs_before_views() {
+    use ash::vk;
+    use gantry_host_api::descriptor::{Descriptor, DescriptorHeapDesc, DescriptorKind};
+    use gantry_host_api::resource::TextureViewDesc;
+
+    use super::tables::write_set;
+
+    let Some(rig) = rig() else {
+        return;
+    };
+    let host = &rig.host;
+    let Some(set_mutex) = host.texture_set.as_ref() else {
+        rig.finish();
+        return;
+    };
+    let binder = host.binder.as_ref().expect("a binder");
+    let baseline = write_set(set_mutex).used_slots();
+
+    let size = 512;
+    let (texture, tiling) = rig.texture(size, 1, 1);
+    let (idle_tex, _) = rig.texture(size, 1, 1);
+    let (width, height) = level_tiles(&tiling, size, 0);
+    let pool = rig.pool(width * height);
+    let region = level(&tiling, texture, size, 0);
+    host.update_tile_mappings(&[TileMapping::map(region, pool, 0)])
+        .unwrap();
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8G8B8A8Unorm))
+        .unwrap();
+    let idle_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(
+            idle_tex,
+            Format::R8G8B8A8Unorm,
+        ))
+        .unwrap();
+    let heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            4,
+        ))
+        .unwrap();
+    host.write_descriptors(
+        heap,
+        0,
+        &[Descriptor::Texture(view), Descriptor::Texture(idle_view)],
+    )
+    .unwrap();
+    host.wait_idle().unwrap();
+
+    let read_record = |slot: usize| -> [u8; 32] {
+        let heaps = host.heaps_read();
+        let base = heaps
+            .get(heap)
+            .unwrap()
+            .memory
+            .as_ref()
+            .unwrap()
+            .mapped()
+            .unwrap();
+        let mut out = [0u8; 32];
+        // SAFETY: `heap` is live and persistently mapped for 4 * 32 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(base.add(slot * 32), out.as_mut_ptr(), 32);
+        }
+        out
+    };
+    assert_ne!(read_record(0), [0u8; 32]);
+    assert_ne!(read_record(1), [0u8; 32]);
+
+    // 1. Immediate destroy of an idle reserved texture: slot scrubs BEFORE view
+    //    and image go.
+    host.destroy_texture(idle_tex);
+    assert_eq!(
+        read_record(1),
+        [0u8; 32],
+        "idle reserved texture T# must scrub on destroy"
+    );
+    assert_eq!(write_set(set_mutex).record_slot(heap, 1), None);
+
+    // 2. Destroy while submission `gate_value` is in flight and binds lag:
+    //    image, view, and slot share `gate_value`, and the slot scrubs at
+    //    `gate_value` (not slipping to a newer submission `gate_value + 1`).
+    binder.set_lag(Duration::from_millis(60));
+    let gate1 = host.create_fence(0).unwrap();
+    let done1 = host.create_fence(0).unwrap();
+    let gate1_sem = host.fences_read().fence(gate1).unwrap();
+    host.fences_write().schedule_for_test(gate1, 1);
+    host.submit(
+        &SubmitDesc::new(&[])
+            .waiting_on(gate1, 1)
+            .signalling(done1, 1),
+    )
+    .unwrap();
+    let gate_value = host.submission_count();
+
+    host.destroy_texture(texture);
+    assert!(host.textures_read().has_retired());
+    assert_eq!(host.submission().views_retired.len(), 1);
+    assert!(write_set(set_mutex).has_retired());
+    assert_ne!(
+        read_record(0),
+        [0u8; 32],
+        "reserved texture T# must stay live until gate_value completes"
+    );
+
+    let gate2 = host.create_fence(0).unwrap();
+    let done2 = host.create_fence(0).unwrap();
+    let gate2_sem = host.fences_read().fence(gate2).unwrap();
+    host.fences_write().schedule_for_test(gate2, 1);
+    host.submit(
+        &SubmitDesc::new(&[])
+            .waiting_on(gate2, 1)
+            .signalling(done2, 1),
+    )
+    .unwrap();
+
+    let signal1 = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate1_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal1) }.unwrap();
+    drop(gate1_sem);
+    host.wait_fence(done1, 1, TIMEOUT).unwrap();
+
+    let completed = host.poll_timeline_completed();
+    assert!(completed >= gate_value);
+    host.release_due(host.submission(), completed);
+    assert_eq!(
+        read_record(0),
+        [0u8; 32],
+        "reserved texture T# must scrub at gate_value"
+    );
+    assert!(host.submission().views_retired.is_empty());
+    assert!(!host.textures_read().has_retired());
+    assert_eq!(write_set(set_mutex).used_slots(), baseline);
+
+    let signal2 = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate2_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal2) }.unwrap();
+    drop(gate2_sem);
+    host.wait_fence(done2, 1, TIMEOUT).unwrap();
+    host.wait_idle().unwrap();
+    assert_eq!(host.retired_reserved_images(), 0);
+
+    host.destroy_tile_pool(pool);
+    host.destroy_descriptor_heap(heap);
+    host.destroy_fence(done2);
+    host.destroy_fence(gate2);
+    host.destroy_fence(done1);
+    host.destroy_fence(gate1);
+    rig.finish();
+}

@@ -226,9 +226,12 @@ impl Jobs {
         value
     }
 
-    /// Let one held job go, and try a failed one again.
+    /// Let one held job go, and try a failed one again (unless the device is lost).
     pub(super) fn submitted_work(&self) {
         let mut state = self.shared.state();
+        if state.failed > 0 && state.error == vk::Result::ERROR_DEVICE_LOST {
+            return;
+        }
         if let Some((_, job)) = state.jobs.iter_mut().find(|(_, job)| job.held) {
             job.held = false;
         }
@@ -245,16 +248,21 @@ impl Jobs {
 
     /// Wait until the queue has taken every job up to `value`, or until an
     /// attempt has failed since [`Binder::failures`] returned `failures`. A
-    /// job that failed before then is tried again.
+    /// job that failed before then is tried again (except after device loss).
     pub(super) fn wait_submitted(&self, value: u64, failures: u64) -> Result<(), vk::Result> {
         let mut state = self.shared.state();
         if state.submitted >= value {
             return Ok(());
         }
+        if state.failed > 0 && state.error == vk::Result::ERROR_DEVICE_LOST {
+            return Err(vk::Result::ERROR_DEVICE_LOST);
+        }
         state.release(value);
         self.shared.work.notify_one();
         while state.submitted < value {
-            if state.failed > failures {
+            if state.failed > failures
+                || (state.failed > 0 && state.error == vk::Result::ERROR_DEVICE_LOST)
+            {
                 return Err(state.error);
             }
             if state.stalled {
@@ -569,13 +577,19 @@ impl Binder {
         &self.queue_lock
     }
 
-    /// The bind timeline's value: every job up to it has run.
-    pub(super) fn completed(&self) -> u64 {
+    /// The bind timeline's value: every job up to it has run, propagating any
+    /// Vulkan error (such as `VK_ERROR_DEVICE_LOST`) so callers can report it.
+    pub(super) fn poll_completed(&self) -> Result<u64, vk::Result> {
         // SAFETY: the semaphore lives as long as this binder.
-        let completed =
-            unsafe { self.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let completed = unsafe { self.device.get_semaphore_counter_value(self.timeline) }?;
         self.jobs.ran(completed);
-        completed
+        Ok(completed)
+    }
+
+    /// The bind timeline's value: every job up to it has run.
+    #[cfg(test)]
+    pub(super) fn completed(&self) -> u64 {
+        self.poll_completed().unwrap_or(0)
     }
 
     /// Wait until the bind timeline has `value`, a job the queue has taken.
@@ -590,20 +604,22 @@ impl Binder {
 
     /// [`Jobs::stop`], then wait for the binds the queue took. What they name
     /// may be released after this and a `vkDeviceWaitIdle`.
-    pub(super) fn stop(&mut self) {
+    pub(super) fn stop(&mut self) -> Result<(), vk::Result> {
         self.jobs.stop();
-        // A lost device runs nothing any more.
-        let _ = self.wait_ran(self.jobs.submitted());
+        // A lost device runs nothing any more; return the Vulkan result so
+        // `VkHost::drop` can report `ERROR_DEVICE_LOST` before touching the device.
+        let res = self.wait_ran(self.jobs.submitted());
         #[cfg(test)]
         if let Some(newest) = self.lag.newest.lock().unwrap().take() {
             newest.join().unwrap();
         }
+        res
     }
 }
 
 impl Drop for Binder {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
         self.jobs.shared.state().alive.clear();
         // SAFETY: the thread is gone and its binds have run.
         unsafe {

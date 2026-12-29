@@ -8,8 +8,12 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{GpuError, GpuResult};
 
 use super::heaps::max_heap_slots;
-use super::VkHost;
-use crate::context::Context;
+use super::loss::{
+    format_loss_report, format_other_thread_reporting, null_fault_line, LOSS_REPORT_WAIT_TIMEOUT,
+};
+use super::placed::VkBuffer;
+use super::{BufferTable, VkHost};
+use crate::context::{Context, DeviceFaultQuery};
 use crate::resources::MemoryKind;
 
 /// `(major, minor)` of the API this host drives the device at: the instance
@@ -280,28 +284,6 @@ pub(super) fn check_placement(
     Ok(())
 }
 
-/// The line for a fault entry whose reported address is 0. No buffer can be
-/// mapped to it, and the kind of the entry says what the 0 stands for.
-fn null_fault_line(
-    index: usize,
-    kind: vk::DeviceFaultAddressTypeEXT,
-    precision: vk::DeviceSize,
-) -> String {
-    use vk::DeviceFaultAddressTypeEXT as Kind;
-    let meaning = match kind {
-        Kind::READ_INVALID => "an invalid read at a null or near-null address",
-        Kind::WRITE_INVALID => "an invalid write at a null or near-null address",
-        Kind::EXECUTE_INVALID => "an invalid execution at a null or near-null address",
-        Kind::INSTRUCTION_POINTER_UNKNOWN
-        | Kind::INSTRUCTION_POINTER_INVALID
-        | Kind::INSTRUCTION_POINTER_FAULT => "an instruction pointer the driver did not report",
-        _ => "no kind of access: a placeholder, not a null access",
-    };
-    format!(
-        "[vk-fault]   addr[{index}] type={kind:?} address 0 precision={precision:#x}: {meaning}"
-    )
-}
-
 pub(super) fn vk_error(result: vk::Result) -> GpuError {
     match result {
         vk::Result::ERROR_DEVICE_LOST => GpuError::DeviceLost,
@@ -324,32 +306,41 @@ pub(super) fn allocation_error(error: &anyhow::Error) -> GpuError {
 }
 
 impl VkHost {
-    /// Record device loss once and immediately release all already-idle cached
-    /// command pools; in-flight pools remain retired until `Drop` waits for
-    /// idle, matching prior teardown behavior. Returns `true` on the first
+    /// Record device loss once without querying `VK_EXT_device_fault` and
+    /// release all already-idle cached command pools; in-flight pools remain
+    /// retired until `Drop` waits for idle. Returns `true` on the first
     /// transition into the lost state.
+    #[cfg(test)]
     pub(crate) fn mark_device_lost(&self) -> bool {
-        if self
-            .fault_reported
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+        if !self.loss.mark_lost_without_report() {
             return false;
         }
         self.drain_ready_command_pools();
         true
     }
 
-    /// Query `VK_EXT_device_fault` once on `ERROR_DEVICE_LOST` and map any
-    /// faulting GPU addresses against live `VkHost` buffers.
-    pub(crate) fn report_device_lost(&self, site: &str) {
-        if !self.mark_device_lost() {
-            return;
+    /// Bounded non-deadlocking read lock on `self.buffers` for device-loss
+    /// address resolution.
+    fn try_buffers_read_bounded(
+        &self,
+    ) -> Option<std::sync::RwLockReadGuard<'_, BufferTable<VkBuffer>>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        loop {
+            match self.buffers.try_read() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(poison)) => return Some(poison.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
         }
-        let addrs = self.context.query_device_fault(site);
-        if addrs.is_empty() {
-            return;
-        }
-        let buffers = self.buffers_read();
+    }
+
+    fn log_fault_addresses(&self, addrs: &[vk::DeviceFaultAddressInfoEXT]) {
+        let buffers = self.try_buffers_read_bounded();
         for (i, info) in addrs.iter().enumerate() {
             let addr = info.reported_address;
             if addr == 0 {
@@ -359,6 +350,9 @@ impl VkHost {
                 );
                 continue;
             }
+            let Some(buffers) = buffers.as_deref() else {
+                continue;
+            };
             let nearest_prev_base = buffers
                 .by_address
                 .range(..=addr)
@@ -405,30 +399,63 @@ impl VkHost {
         }
     }
 
+    /// Query `VK_EXT_device_fault` once on `ERROR_DEVICE_LOST` before anything
+    /// else in the loss handler touches the device, write the report (or a
+    /// one-line fallback with call site and timeline values when the driver has
+    /// no fault info), map faulting GPU addresses against live buffers, and
+    /// block racing threads up to a bounded timeout until the report is written.
+    pub(crate) fn report_device_lost(&self, site: &str) {
+        let completed = self
+            .last_completed
+            .load(std::sync::atomic::Ordering::Acquire);
+        let submitted = self
+            .last_submitted
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.loss.report_with_timeout(
+            LOSS_REPORT_WAIT_TIMEOUT,
+            || {
+                let report = self.context.query_device_fault_report();
+                for line in format_loss_report(site, completed, submitted, &report) {
+                    eprintln!("{line}");
+                }
+                if let DeviceFaultQuery::Info { addresses, .. } = &report {
+                    if !addresses.is_empty() {
+                        self.log_fault_addresses(addresses);
+                    }
+                }
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            },
+            || {
+                self.drain_ready_command_pools();
+            },
+            || {
+                eprintln!(
+                    "{}",
+                    format_other_thread_reporting(site, completed, submitted)
+                );
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            },
+        );
+    }
+
     pub(crate) fn map_vk_error(&self, site: &str, result: vk::Result) -> GpuError {
         if result == vk::Result::ERROR_DEVICE_LOST {
             self.report_device_lost(site);
         }
         vk_error(result)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    pub(crate) fn map_allocation_error(&self, site: &str, error: &anyhow::Error) -> GpuError {
+        match error.downcast_ref::<vk::Result>() {
+            Some(&result) => self.map_vk_error(site, result),
+            None => GpuError::Unsupported("memory class"),
+        }
+    }
 
-    #[test]
-    fn a_fault_at_address_zero_names_the_kind_of_entry() {
-        use vk::DeviceFaultAddressTypeEXT as Kind;
-        let line = null_fault_line(2, Kind::READ_INVALID, 0x1000);
-        assert!(line.contains("addr[2]"), "{line}");
-        assert!(line.contains("precision=0x1000"), "{line}");
-        assert!(line.contains("invalid read at a null"), "{line}");
-        let line = null_fault_line(0, Kind::WRITE_INVALID, 4);
-        assert!(line.contains("invalid write at a null"), "{line}");
-        let line = null_fault_line(0, Kind::INSTRUCTION_POINTER_UNKNOWN, 0);
-        assert!(line.contains("instruction pointer"), "{line}");
-        let line = null_fault_line(0, Kind::NONE, 0);
-        assert!(line.contains("placeholder"), "{line}");
+    pub(crate) fn note_gpu_error(&self, site: &str, error: GpuError) -> GpuError {
+        if error == GpuError::DeviceLost {
+            self.report_device_lost(site);
+        }
+        error
     }
 }

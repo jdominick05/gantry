@@ -12,6 +12,42 @@ use std::ffi::CStr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+/// One vendor-specific entry returned by `vkGetDeviceFaultInfoEXT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceFaultVendorEntry {
+    pub(crate) description: String,
+    pub(crate) fault_code: u64,
+    pub(crate) fault_data: u64,
+}
+
+/// Structured result of querying `VK_EXT_device_fault` after `VK_ERROR_DEVICE_LOST`.
+#[derive(Clone, Debug)]
+pub(crate) enum DeviceFaultQuery {
+    /// `VK_EXT_device_fault` was not enabled on this device.
+    ExtensionUnavailable,
+    /// The initial count query failed with a non-success Vulkan error.
+    CountQueryFailed(vk::Result),
+    /// The driver answered the info query (which may still be empty or an error).
+    Info {
+        result: vk::Result,
+        description: String,
+        addresses: Vec<vk::DeviceFaultAddressInfoEXT>,
+        vendors: Vec<DeviceFaultVendorEntry>,
+        vendor_binary_size: u64,
+    },
+}
+
+/// Decode a fixed-size Vulkan `c_char` description array safely up to the first
+/// NUL byte (never reading past the array if a driver omits the terminator).
+fn c_char_array_to_string(buf: &[std::ffi::c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&ch| ch != 0)
+        .map(|&ch| ch as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 pub(super) struct DebugUtils {
     loader: ash::ext::debug_utils::Instance,
     messenger: vk::DebugUtilsMessengerEXT,
@@ -906,18 +942,17 @@ impl Context {
         Ok(())
     }
 
-    /// Query `VK_EXT_device_fault` after `VK_ERROR_DEVICE_LOST` and log all
-    /// driver fault descriptions, GPU fault addresses, and vendor fault codes.
-    pub fn query_device_fault(&self, site: &str) -> Vec<vk::DeviceFaultAddressInfoEXT> {
+    /// Query `VK_EXT_device_fault` after `VK_ERROR_DEVICE_LOST` and return the
+    /// structured result without printing, so callers can combine it with
+    /// timeline and buffer diagnostics.
+    pub(crate) fn query_device_fault_report(&self) -> DeviceFaultQuery {
         let Some(f) = self.get_device_fault_info else {
-            eprintln!("[vk-fault] site={site}: VK_EXT_device_fault not enabled");
-            return Vec::new();
+            return DeviceFaultQuery::ExtensionUnavailable;
         };
         let mut counts = vk::DeviceFaultCountsEXT::default();
         let res = unsafe { f(self.device.handle(), &mut counts, std::ptr::null_mut()) };
         if res != vk::Result::SUCCESS && res != vk::Result::INCOMPLETE {
-            eprintln!("[vk-fault] site={site}: count query returned {res:?}");
-            return Vec::new();
+            return DeviceFaultQuery::CountQueryFailed(res);
         }
         let mut addrs =
             vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
@@ -935,31 +970,65 @@ impl Context {
             info.p_vendor_binary_data = binary.as_mut_ptr().cast();
         }
         let res2 = unsafe { f(self.device.handle(), &mut counts, &mut info) };
-        let desc = unsafe { CStr::from_ptr(info.description.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        eprintln!(
-            "[vk-fault] site={site} res={res2:?} desc={desc:?} addrs={} vendors={} vendor_bin={}",
-            counts.address_info_count, counts.vendor_info_count, counts.vendor_binary_size
-        );
+        let description = c_char_array_to_string(&info.description);
         addrs.truncate(counts.address_info_count as usize);
         vendors.truncate(counts.vendor_info_count as usize);
-        for (i, a) in addrs.iter().enumerate() {
-            eprintln!(
-                "[vk-fault]   addr[{i}]: type={:?} reported={:#018x} precision={:#x}",
-                a.address_type, a.reported_address, a.address_precision
-            );
+        let vendor_entries = vendors
+            .iter()
+            .map(|v| DeviceFaultVendorEntry {
+                description: c_char_array_to_string(&v.description),
+                fault_code: v.vendor_fault_code,
+                fault_data: v.vendor_fault_data,
+            })
+            .collect();
+        DeviceFaultQuery::Info {
+            result: res2,
+            description,
+            addresses: addrs,
+            vendors: vendor_entries,
+            vendor_binary_size: counts.vendor_binary_size,
         }
-        for (i, v) in vendors.iter().enumerate() {
-            let vdesc = unsafe { CStr::from_ptr(v.description.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            eprintln!(
-                "[vk-fault]   vendor[{i}]: desc={vdesc:?} code={:#x} data={:#x}",
-                v.vendor_fault_code, v.vendor_fault_data
-            );
+    }
+
+    /// Query `VK_EXT_device_fault` after `VK_ERROR_DEVICE_LOST` and log all
+    /// driver fault descriptions, GPU fault addresses, and vendor fault codes.
+    pub fn query_device_fault(&self, site: &str) -> Vec<vk::DeviceFaultAddressInfoEXT> {
+        match self.query_device_fault_report() {
+            DeviceFaultQuery::ExtensionUnavailable => {
+                eprintln!("[vk-fault] site={site}: VK_EXT_device_fault not enabled");
+                Vec::new()
+            }
+            DeviceFaultQuery::CountQueryFailed(res) => {
+                eprintln!("[vk-fault] site={site}: count query returned {res:?}");
+                Vec::new()
+            }
+            DeviceFaultQuery::Info {
+                result,
+                description,
+                addresses,
+                vendors,
+                vendor_binary_size,
+            } => {
+                eprintln!(
+                    "[vk-fault] site={site} res={result:?} desc={description:?} addrs={} vendors={} vendor_bin={vendor_binary_size}",
+                    addresses.len(),
+                    vendors.len()
+                );
+                for (i, a) in addresses.iter().enumerate() {
+                    eprintln!(
+                        "[vk-fault]   addr[{i}]: type={:?} reported={:#018x} precision={:#x}",
+                        a.address_type, a.reported_address, a.address_precision
+                    );
+                }
+                for (i, v) in vendors.iter().enumerate() {
+                    eprintln!(
+                        "[vk-fault]   vendor[{i}]: desc={:?} code={:#x} data={:#x}",
+                        v.description, v.fault_code, v.fault_data
+                    );
+                }
+                addresses
+            }
         }
-        addrs
     }
 
     /// Check that this device can run a compute shader with exactly `size`

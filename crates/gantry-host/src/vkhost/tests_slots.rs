@@ -1283,3 +1283,67 @@ fn released_image_slots_are_reported_once_for_the_scrub() {
     slots.due(9);
     assert_eq!(slots.take_freed(), vec![SetSlot::Image(3)]);
 }
+
+#[test]
+fn unified_retire_scrubs_heap_before_views_and_images_at_same_gate() {
+    use gantry_host_api::handle::DescriptorHeapTag;
+    use gantry_host_api::handle::Id;
+
+    use super::scrub::{HeapMemory, Scrub};
+    use super::textures::TextureTable;
+
+    let mut table: TextureTable<&'static str, u32> = TextureTable::new();
+    let mut slots: TextureSlots<u32> = TextureSlots::new(8);
+    let mut scrub = Scrub::default();
+    let heap: Id<DescriptorHeapTag> = Id::new(0, 0);
+    let mut heap_bytes = vec![0xAAu8; 64];
+    // SAFETY: `heap_bytes` outlives `scrub` and is only accessed here.
+    let mem = unsafe { HeapMemory::new(heap_bytes.as_mut_ptr(), heap_bytes.len() as u64, 32) };
+
+    let desc = TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+    let tex = table.insert(desc, "img", 0);
+    let slot = take_image(&mut slots, |_| Ok(())).unwrap();
+    let _view = table.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        slot,
+    );
+    scrub.set(heap, 0, Some(SetSlot::Image(slot)), Some(mem));
+
+    // Retire image, views, and slot at ONE timeline value (last = 10).
+    let (gate, views) = table.retire_at(tex, 10, |_| {}).unwrap();
+    assert_eq!(gate, 10);
+    let mut views_retired: Vec<(u64, u32)> = views.into_iter().map(|v| (gate, v)).collect();
+    assert!(slots.retire(gate, SetSlot::Image(slot)));
+
+    // Before timeline 10 completes, nothing is scrubbed, views and image stay live.
+    slots.due(9);
+    assert_eq!(scrub.scrub(slots.take_freed()), 0);
+    assert_eq!(&heap_bytes[..32], &[0xAAu8; 32]);
+    assert!(table.due(9).is_empty());
+
+    // At timeline 10, scrub runs FIRST while due views and image are still intact,
+    // then views and image are collected at the exact same gate.
+    let mut order = Vec::new();
+    slots.due(10);
+    if scrub.scrub(slots.take_freed()) > 0 {
+        order.push("scrub");
+    }
+    assert_eq!(
+        &heap_bytes[..32],
+        &[0u8; 32],
+        "heap record must be zeroed before views are destroyed"
+    );
+    assert_eq!(scrub.slot_of(heap, 0), None);
+    let (due_views, keep_views): (Vec<_>, Vec<_>) =
+        views_retired.drain(..).partition(|&(value, _)| value <= 10);
+    views_retired = keep_views;
+    if !due_views.is_empty() {
+        order.push("views");
+    }
+    let due_images = table.due(10);
+    if !due_images.is_empty() {
+        order.push("images");
+    }
+    assert!(views_retired.is_empty());
+    assert_eq!(order, vec!["scrub", "views", "images"]);
+}

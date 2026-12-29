@@ -19,8 +19,8 @@ use super::commands::{Commands, Used};
 use super::swapchain::{
     acquire, acquire_outcome, check_swapchain_desc, check_swapchain_view, choose_alpha,
     choose_extent, choose_format, choose_image_count, choose_present_mode, choose_usage,
-    created_info, image_desc, plan, present, present_outcome, presentable, Next, Pending, Pool,
-    Rendered, Surface, Swapchain,
+    created_info, image_desc, plan, present, present_outcome, presentable, swapchain_destroy_plan,
+    Next, Pending, Pool, Rendered, Surface, Swapchain, SwapchainIdleOutcome,
 };
 use super::textures::{check_texture_barrier, check_texture_desc, check_view, TextureTable};
 use crate::barriers::ResourceState as VkState;
@@ -1330,4 +1330,75 @@ fn metal_layer_targets_pass_the_neutral_swapchain_rules() {
         }
     );
     mock.destroy_swapchain(swapchain);
+}
+
+#[test]
+fn swapchain_destroy_plan_reports_wait_error_before_polling_and_does_not_advance_completed() {
+    // 1. Successful idle wait: covers `last`, neither error handler nor poll runs.
+    let outcome = swapchain_destroy_plan(
+        25,
+        Ok(()),
+        |err| panic!("unexpected error callback: {err:?}"),
+        || panic!("successful idle wait must not re-poll timeline"),
+    );
+    assert_eq!(outcome, SwapchainIdleOutcome::Idle { completed: 25 });
+
+    // 2. Device lost on wait: error is reported STRICTLY BEFORE polling, and
+    //    `completed` does not advance to `last`.
+    let order = std::cell::RefCell::new(Vec::new());
+    let mut reported = None;
+    let outcome = swapchain_destroy_plan(
+        25,
+        Err(vk::Result::ERROR_DEVICE_LOST),
+        |err| {
+            order.borrow_mut().push("report_error");
+            reported = Some(err);
+        },
+        || {
+            order.borrow_mut().push("poll_completed");
+            19
+        },
+    );
+    assert_eq!(reported, Some(vk::Result::ERROR_DEVICE_LOST));
+    assert_eq!(*order.borrow(), ["report_error", "poll_completed"]);
+    assert_eq!(outcome, SwapchainIdleOutcome::Failed { completed: 19 });
+
+    // 3. Non-fatal wait error: also reported and does not pretend `last` finished.
+    let mut reported = None;
+    let outcome = swapchain_destroy_plan(
+        40,
+        Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+        |err| reported = Some(err),
+        || 31,
+    );
+    assert_eq!(reported, Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    assert_eq!(outcome, SwapchainIdleOutcome::Failed { completed: 31 });
+}
+
+#[test]
+fn detaching_swapchain_images_invalidates_handles_before_wait() {
+    let info = SwapchainInfo {
+        width: 320,
+        height: 200,
+        format: Format::B8G8R8A8Unorm,
+        image_count: 2,
+        generation: 0,
+    };
+    let desc = image_desc(&info, TextureUsage::RENDER_TARGET);
+    let mut textures: TextureTable<u32, u32> = TextureTable::new();
+    let img0 = textures.insert_swapchain_image(desc, 100);
+    let img1 = textures.insert_swapchain_image(desc, 101);
+    let view0 = textures.insert_view(TextureViewDesc::level_zero(img0, Format::B8G8R8A8Unorm), 1);
+
+    // Detaching before `device_idle()` removes both images and their views
+    // immediately so any concurrent list validation rejects them before the wait.
+    let mut released_views = Vec::new();
+    for id in [img0, img1] {
+        let (_, views) = textures.release_swapchain_image(id);
+        released_views.extend(views);
+    }
+    assert_eq!(released_views, vec![1]);
+    assert_eq!(textures.desc(img0), Err(GpuError::InvalidHandle));
+    assert_eq!(textures.desc(img1), Err(GpuError::InvalidHandle));
+    assert_eq!(textures.view_texture(view0), Err(GpuError::InvalidHandle));
 }

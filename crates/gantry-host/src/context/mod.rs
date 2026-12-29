@@ -8,6 +8,7 @@ mod subgroup;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use device::{DeviceFaultQuery, DeviceFaultVendorEntry};
 pub use features::{Features, PortabilitySubset, UpdateAfterBindLimits};
 pub use limits::{ConservativeRasterLimits, MeshLimits};
 pub(crate) use subgroup::{plan_subgroup_size, SubgroupSizeCapabilities, SubgroupSizeOps};

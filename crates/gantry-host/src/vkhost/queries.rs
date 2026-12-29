@@ -334,7 +334,7 @@ impl super::VkHost {
             .query_type(query_type)
             .query_count(desc.count);
         let pool = unsafe { self.context.device.create_query_pool(&info, None) }
-            .map_err(super::vk_error)?;
+            .map_err(|err| self.map_vk_error("create_query_heap", err))?;
         Ok(self.queries_write().insert(*desc, pool))
     }
 

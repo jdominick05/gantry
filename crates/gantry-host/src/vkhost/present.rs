@@ -50,11 +50,13 @@ use gantry_host_api::swapchain::{
 use gantry_host_api::{GpuError, GpuResult, SwapchainId, TextureId};
 
 use super::pool_cache::{PoolKey, CMD_BARRIER_BYTES};
+use super::roots::SetSlot;
 use super::swapchain::{
     acquire, acquire_outcome, check_swapchain_desc, created_info, image_desc, plan, present,
-    Pending, Plan, Pool, Surface, Swapchain, SWAPCHAIN,
+    swapchain_destroy_plan, Pending, Plan, Pool, Surface, Swapchain, SwapchainIdleOutcome,
+    SWAPCHAIN,
 };
-use super::{begin_recording, vk_error, VkHost, VkList, VkTexture};
+use super::{begin_recording_raw, vk_error, write_set, VkHost, VkList, VkTexture, VkView};
 use crate::barriers::{Barriers, ImageWindow, ResourceState as VkState};
 use crate::context::Context;
 
@@ -150,9 +152,17 @@ impl VkHost {
         self.presenter.as_ref().ok_or(SWAPCHAIN)
     }
 
+    fn map_surface_error(&self, site: &str, result: vk::Result) -> GpuError {
+        if result == vk::Result::ERROR_DEVICE_LOST {
+            self.report_device_lost(site);
+        }
+        surface_error(result)
+    }
+
     fn binary_semaphore(&self) -> GpuResult<vk::Semaphore> {
         let info = vk::SemaphoreCreateInfo::default();
-        unsafe { self.context.device.create_semaphore(&info, None) }.map_err(vk_error)
+        unsafe { self.context.device.create_semaphore(&info, None) }
+            .map_err(|err| self.map_vk_error("create_semaphore", err))
     }
 
     /// A surface for a live window that the context's queue can present to.
@@ -176,7 +186,7 @@ impl VkHost {
                     .hwnd(hwnd as vk::HWND)
                     .hinstance(hinstance as vk::HINSTANCE);
                 unsafe { presenter.win32.create_win32_surface(&info, None) }
-                    .map_err(surface_error)?
+                    .map_err(|err| self.map_surface_error("create_surface", err))?
             }
             #[cfg(target_os = "macos")]
             SurfaceTarget::MetalLayer { layer } => {
@@ -186,7 +196,7 @@ impl VkHost {
                 let info = vk::MetalSurfaceCreateInfoEXT::default()
                     .layer(layer as *const vk::CAMetalLayer);
                 unsafe { presenter.metal.create_metal_surface(&info, None) }
-                    .map_err(surface_error)?
+                    .map_err(|err| self.map_surface_error("create_surface", err))?
             }
             _ => return Err(GpuError::Unsupported("surface target")),
         };
@@ -198,11 +208,12 @@ impl VkHost {
                 .get_physical_device_surface_support(pd, family, surface)
         };
         if supported != Ok(true) {
-            unsafe { presenter.surface.destroy_surface(surface, None) };
-            return Err(match supported {
-                Err(result) => surface_error(result),
+            let err = match supported {
+                Err(result) => self.map_surface_error("create_surface", result),
                 Ok(_) => GpuError::Unsupported("presentation from this queue"),
-            });
+            };
+            unsafe { presenter.surface.destroy_surface(surface, None) };
+            return Err(err);
         }
         Ok(surface)
     }
@@ -225,11 +236,11 @@ impl VkHost {
             )
         };
         let (formats, modes) = (
-            formats.map_err(surface_error)?,
-            modes.map_err(surface_error)?,
+            formats.map_err(|err| self.map_surface_error("swapchain_surface", err))?,
+            modes.map_err(|err| self.map_surface_error("swapchain_surface", err))?,
         );
         let surface_report = Surface {
-            caps: caps.map_err(surface_error)?,
+            caps: caps.map_err(|err| self.map_surface_error("swapchain_surface", err))?,
             formats: &formats,
             modes: &modes,
         };
@@ -263,12 +274,14 @@ impl VkHost {
             .clipped(true)
             .old_swapchain(old);
         let chains = &presenter.swapchain;
-        let chain = unsafe { chains.create_swapchain(&info, None) }.map_err(surface_error)?;
+        let chain = unsafe { chains.create_swapchain(&info, None) }
+            .map_err(|err| self.map_surface_error("create_swapchain", err))?;
         let images = match unsafe { chains.get_swapchain_images(chain) } {
             Ok(images) => images,
             Err(result) => {
+                let err = self.map_vk_error("get_swapchain_images", result);
                 unsafe { chains.destroy_swapchain(chain, None) };
-                return Err(vk_error(result));
+                return Err(err);
             }
         };
         let mut rendered = Vec::with_capacity(images.len());
@@ -317,9 +330,17 @@ impl VkHost {
             .collect()
     }
 
-    /// Release image ids of a swapchain whose queue is idle, and the views
-    /// over them.
-    pub(super) fn release_images(&self, images: &[TextureId]) {
+    /// Remove swapchain `images` and their views from `self.textures` while
+    /// holding `submission` so no concurrent `submit` can validate against
+    /// them after the returned host-timeline value `last`. Retires the views
+    /// and their fixed-set slots at `last` so `release_due` scrubs slots
+    /// before destroying views.
+    pub(super) fn detach_swapchain_images(&self, images: &[TextureId]) -> u64 {
+        let mut submission = self.submission();
+        let last = submission.timeline.value();
+        if images.is_empty() {
+            return last;
+        }
         let mut released_views = Vec::new();
         {
             let mut textures = self.textures_write();
@@ -329,21 +350,29 @@ impl VkHost {
             }
             self.bump_destroy_epoch();
         }
-        let mut slots = Vec::new();
-        let mut destroyed_views = 0u64;
-        for view in &released_views {
-            for owned in view.views() {
-                unsafe { self.context.device.destroy_image_view(owned, None) };
-                destroyed_views += 1;
+        if !released_views.is_empty() {
+            let slots: Vec<SetSlot> = released_views.iter().flat_map(VkView::slots).collect();
+            submission
+                .views_retired
+                .extend(released_views.into_iter().map(|view| (last, view)));
+            if !slots.is_empty() {
+                if let Some(set) = &self.texture_set {
+                    write_set(set).defer_retire(slots, last);
+                }
             }
-            slots.extend(view.slots());
+            self.note_other_retired(last);
         }
-        if destroyed_views > 0 {
-            self.allocator
-                .ledger()
-                .record_image_views_destroyed(destroyed_views);
-        }
-        self.retire_slots(slots);
+        last
+    }
+
+    /// Release image ids of a swapchain whose queue is idle, scrubbing their
+    /// fixed-set slots before destroying the views over them.
+    #[cfg(test)]
+    pub(super) fn release_images(&self, images: &[TextureId]) {
+        let last = self.detach_swapchain_images(images);
+        self.last_completed
+            .fetch_max(last, std::sync::atomic::Ordering::AcqRel);
+        self.release_due(self.submission(), last);
     }
 
     /// Destroy a swapchain's semaphores (a pending acquire's too), chain and
@@ -415,10 +444,12 @@ impl VkHost {
                 let mut batch = Barriers::new();
                 let aspect = vk::ImageAspectFlags::COLOR;
                 batch.transition_window(image, aspect, ImageWindow::FIRST, None, VkState::Present);
-                let recorded = begin_recording(device, list.cmd).and_then(|()| {
-                    batch.record(device, list.cmd);
-                    unsafe { device.end_command_buffer(list.cmd) }.map_err(vk_error)
-                });
+                let recorded = begin_recording_raw(device, list.cmd)
+                    .and_then(|()| {
+                        batch.record(device, list.cmd);
+                        unsafe { device.end_command_buffer(list.cmd) }
+                    })
+                    .map_err(|err| self.map_vk_error("wait_for_acquire", err));
                 if let Err(error) = recorded {
                     self.destroy_vk_list(list);
                     return Err(error);
@@ -447,13 +478,14 @@ impl VkHost {
             .signal_semaphore_infos(&signals);
         if let Err(result) = self.queue_submit(info) {
             drop(submission);
+            let err = self.map_vk_error("wait_for_acquire", result);
             if let Some(list) = list {
                 // Never submitted, so it can go at once.
                 self.destroy_vk_list(list);
             }
-            return Err(self.map_vk_error("wait_for_acquire", result));
+            return Err(err);
         }
-        submission.timeline.commit(value);
+        self.commit_timeline(&mut submission, value);
         if let Some(list) = list {
             self.retire_vk_list_deferred(value, list);
         }
@@ -492,6 +524,9 @@ impl VkHost {
                     vk::Fence::null(),
                 )
             };
+            if let Err(vk::Result::ERROR_DEVICE_LOST) = result {
+                self.report_device_lost("acquire_next_image");
+            }
             match acquire_outcome(result) {
                 Ok((index, suboptimal)) => Ok(Pending {
                     index,
@@ -543,7 +578,7 @@ impl VkHost {
                 drop(submission);
                 return Err(self.map_vk_error("present_signal", result));
             }
-            submission.timeline.commit(value);
+            self.commit_timeline(&mut submission, value);
             Ok(())
         };
         let vk_present = |payload: &mut VkSwapchain, rendered: vk::Semaphore| {
@@ -552,29 +587,21 @@ impl VkHost {
                 .wait_semaphores(&waits)
                 .swapchains(&chains)
                 .image_indices(&indices);
-            // Without `submission`: only the queue itself is needed.
-            let _queue = self
-                .queue_lock
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            unsafe { presenter.swapchain.queue_present(self.context.queue, &info) }
+            let result = {
+                // Without `submission`: only the queue itself is needed.
+                let _queue = self
+                    .queue_lock
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                unsafe { presenter.swapchain.queue_present(self.context.queue, &info) }
+            };
+            if let Err(vk::Result::ERROR_DEVICE_LOST) = result {
+                self.report_device_lost("present");
+            }
+            result
         };
         let create = || self.binary_semaphore();
         present(entry, image, create, signal, vk_present)
-    }
-
-    /// Wait for the device to go idle without `submission`. Returns the
-    /// host-timeline value of the last submission made before the wait began,
-    /// which the wait covered whether or not it succeeded (the caller
-    /// treats a failed wait like the host's other idle waits).
-    fn idle_without_submission(&self) -> (u64, Result<(), vk::Result>) {
-        let last = self.submission().timeline.value();
-        let waited = self.device_idle();
-        if waited.is_ok() {
-            self.last_completed
-                .fetch_max(last, std::sync::atomic::Ordering::AcqRel);
-        }
-        (last, waited)
     }
 
     pub(super) fn resize_now(
@@ -592,14 +619,32 @@ impl VkHost {
         if !target_alive(entry.desc.target) {
             return Err(GpuError::SurfaceLost);
         }
+        let (surface, desc) = (entry.payload.surface, entry.desc);
+        let plan = self.plan_on(presenter, surface, &desc, (width, height))?;
+        // Remove the old swapchain images from `self.textures` (under
+        // `submission`) BEFORE waiting so no concurrent submit can validate
+        // against them during or after `vkDeviceWaitIdle`.
+        let entry = swapchains.get_mut(swapchain)?;
+        let old_images = std::mem::take(&mut entry.images);
+        entry.acquired = None;
+        entry.ready.clear();
+        if let Some(pending) = entry.pending.take() {
+            entry.orphans.push(pending.semaphore);
+        }
+        let last = self.detach_swapchain_images(&old_images);
         // Presentation has no fence: only an idle device has finished with
         // the old images and their semaphores. The wait holds the swapchain
         // registry but not `submission`.
-        let (completed, waited) = self.idle_without_submission();
-        waited.map_err(|result| self.map_vk_error("resize_idle", result))?;
-        let entry = swapchains.get_mut(swapchain)?;
-        let (surface, desc) = (entry.payload.surface, entry.desc);
-        let plan = self.plan_on(presenter, surface, &desc, (width, height))?;
+        if let Err(result) = self.device_idle() {
+            // Images were already detached so mark the swapchain empty (forces
+            // OutOfDate on acquire/present) without marking `old` retired in
+            // Vulkan since `vkCreateSwapchainKHR` has not run yet.
+            entry.minimise();
+            drop(swapchains);
+            return Err(self.map_vk_error("resize_idle", result));
+        }
+        self.last_completed
+            .fetch_max(last, std::sync::atomic::Ordering::AcqRel);
         let old = entry.payload.chain;
         let handed = if entry.payload.retired {
             vk::SwapchainKHR::null()
@@ -610,25 +655,28 @@ impl VkHost {
             Ok(built) => built,
             Err(error) => {
                 entry.payload.retired = true;
+                entry.minimise();
+                drop(swapchains);
+                self.release_due(self.submission(), last);
                 return Err(error);
             }
         };
         let images = self.image_ids(&built);
         let extent = (built.plan.extent.width, built.plan.extent.height);
-        // A pending image goes with the old chain; its semaphore joins the
-        // orphans.
-        let (old_images, old_rendered) =
-            entry.replace(extent, built.plan.format, images, built.rendered);
+        // A pending image already moved to `orphans` above; `replace` installs
+        // the new images and hands back the old present semaphores.
+        let (_, old_rendered) = entry.replace(extent, built.plan.format, images, built.rendered);
         let payload = &mut entry.payload;
         payload.chain = built.chain;
         payload.images = built.images;
         payload.retired = false;
         let info = entry.info;
         drop(swapchains);
-        self.release_images(&old_images);
+        // Scrub fixed-set slots and destroy old image views BEFORE destroying
+        // `old` (`VUID-vkDestroySwapchainKHR-swapchain-01282`).
+        self.release_due(self.submission(), last);
         self.destroy_semaphores(old_rendered);
         unsafe { presenter.swapchain.destroy_swapchain(old, None) };
-        self.release_due(self.submission(), completed);
         Ok(info)
     }
 
@@ -637,14 +685,44 @@ impl VkHost {
             return;
         };
         let mut swapchains = self.swapchains_write();
-        let Some(entry) = swapchains.remove(swapchain) else {
+        let Some(mut entry) = swapchains.remove(swapchain) else {
             return;
         };
         drop(swapchains);
-        // As for a resize: wait until nothing can still use the images.
-        let (completed, _) = self.idle_without_submission();
-        self.release_images(&entry.images);
-        self.destroy_vk_swapchain(presenter, entry);
-        self.release_due(self.submission(), completed);
+        // Remove the swapchain images from `self.textures` before waiting so
+        // no concurrent submit can validate against them during or after the
+        // wait.
+        let old_images = std::mem::take(&mut entry.images);
+        let last = self.detach_swapchain_images(&old_images);
+        let waited = self.device_idle();
+        match swapchain_destroy_plan(
+            last,
+            waited,
+            |error| {
+                let _ = self.map_vk_error("destroy_swapchain_idle", error);
+            },
+            || {
+                if self.is_device_lost() {
+                    self.last_completed
+                        .load(std::sync::atomic::Ordering::Acquire)
+                } else {
+                    self.poll_timeline_completed()
+                }
+            },
+        ) {
+            SwapchainIdleOutcome::Idle { completed } => {
+                self.last_completed
+                    .fetch_max(completed, std::sync::atomic::Ordering::AcqRel);
+                // Scrub fixed-set slots and destroy views before destroying the
+                // swapchain.
+                self.release_due(self.submission(), completed);
+                self.destroy_vk_swapchain(presenter, entry);
+            }
+            SwapchainIdleOutcome::Failed { completed } => {
+                let mut submission = self.submission();
+                submission.swapchains_retired.push(entry);
+                self.release_due(submission, completed);
+            }
+        }
     }
 }

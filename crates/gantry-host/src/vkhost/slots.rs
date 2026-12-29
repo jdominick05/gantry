@@ -16,7 +16,7 @@ use super::textures::{
     a8_path, check_image_slot, check_storage_image_slot, view_vk_format, TextureTable,
     FALLBACK_SLOT_SWIZZLE,
 };
-use super::{vk_error, write_set, SignaturePayload, VkHost, VkTexture, VkView};
+use super::{write_set, SignaturePayload, VkHost, VkTexture, VkView};
 use crate::texture;
 
 impl VkHost {
@@ -102,8 +102,8 @@ impl VkHost {
                 layer_count: desc.layer_count,
             })
             .push_next(&mut usage);
-        let created =
-            unsafe { self.context.device.create_image_view(&info, None) }.map_err(vk_error)?;
+        let created = unsafe { self.context.device.create_image_view(&info, None) }
+            .map_err(|err| self.map_vk_error("create_image_view", err))?;
         match textures.view_payload_mut(view) {
             Ok(payload) => {
                 payload.slot_view = Some(created);
@@ -324,7 +324,8 @@ impl VkHost {
                 .allows_mutable_comparison_samplers(),
         )?;
         let completed = self.poll_timeline_completed();
-        write_set(set).hold_sampler(&self.context.device, desc, completed)
+        let result = write_set(set).hold_sampler(&self.context.device, desc, completed);
+        result.map_err(|err| self.note_gpu_error("create_sampler", err))
     }
 
     /// (RFC 0012 section 14.2) How many samplers with a custom border colour

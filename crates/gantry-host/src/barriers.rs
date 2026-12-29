@@ -151,7 +151,9 @@ impl ResourceState {
             },
             ResourceState::VertexAndConstantBuffer => Usage {
                 stage: S::VERTEX_ATTRIBUTE_INPUT | S::ALL_GRAPHICS | S::COMPUTE_SHADER,
-                access: A::VERTEX_ATTRIBUTE_READ | A::UNIFORM_READ,
+                // Translated shaders read constant buffers through
+                // `PhysicalStorageBuffer` addresses (`SHADER_STORAGE_READ`, RFC 0004).
+                access: A::VERTEX_ATTRIBUTE_READ | A::UNIFORM_READ | A::SHADER_STORAGE_READ,
             },
             ResourceState::IndexBuffer => Usage {
                 stage: S::VERTEX_INPUT,
@@ -616,5 +618,63 @@ mod tests {
         );
         assert_eq!(barriers.pending(), 1);
         assert_eq!(barriers.buffers[0].dst_access, vk::AccessFlags2::INDEX_READ);
+    }
+
+    #[test]
+    fn vertex_and_constant_buffer_includes_shader_storage_read() {
+        let mut barriers = Barriers::new();
+        barriers.transition_buffer(
+            vk::Buffer::null(),
+            ResourceState::CopyDest,
+            ResourceState::VertexAndConstantBuffer,
+        );
+        let pending = &barriers.buffers[0];
+        assert!(
+            pending
+                .dst_access
+                .contains(vk::AccessFlags2::VERTEX_ATTRIBUTE_READ),
+            "VertexAndConstantBuffer must include VERTEX_ATTRIBUTE_READ"
+        );
+        assert!(
+            pending.dst_access.contains(vk::AccessFlags2::UNIFORM_READ),
+            "VertexAndConstantBuffer must include UNIFORM_READ"
+        );
+        assert!(
+            pending
+                .dst_access
+                .contains(vk::AccessFlags2::SHADER_STORAGE_READ),
+            "VertexAndConstantBuffer must include SHADER_STORAGE_READ for PhysicalStorageBuffer CBV reads"
+        );
+        assert!(pending
+            .dst_stage
+            .contains(vk::PipelineStageFlags2::ALL_GRAPHICS));
+        assert!(pending
+            .dst_stage
+            .contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+        assert!(pending
+            .dst_stage
+            .contains(vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT));
+    }
+
+    #[test]
+    fn shader_read_states_include_storage_read() {
+        let states = [
+            ResourceState::VertexAndConstantBuffer,
+            ResourceState::PixelShaderResource,
+            ResourceState::NonPixelShaderResource,
+            ResourceState::DepthShaderResource,
+            ResourceState::DepthReadSampled,
+            ResourceState::UnorderedAccess,
+        ];
+        for state in states {
+            let mut barriers = Barriers::new();
+            barriers.transition_buffer(vk::Buffer::null(), ResourceState::CopyDest, state);
+            let access = barriers.buffers[0].dst_access;
+            assert!(
+                access.contains(vk::AccessFlags2::SHADER_STORAGE_READ)
+                    || access.contains(vk::AccessFlags2::SHADER_READ),
+                "{state:?} must cover PhysicalStorageBuffer reads (got {access:?})"
+            );
+        }
     }
 }
