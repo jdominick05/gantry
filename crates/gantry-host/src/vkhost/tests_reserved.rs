@@ -831,10 +831,17 @@ fn a_failed_bind_is_tried_again_whole_and_in_order() {
         count,
     )])
     .unwrap();
-    let before = failed();
+    let failures = binder().failures();
     binder().fail_next(u32::MAX);
+    // Destroying does not wait for the bind thread, which is made late here: the
+    // refusal is waited for, not expected to have happened when the call returns.
+    binder().delay_each(Duration::from_millis(50));
     host.destroy_texture(other);
-    assert!(failed() > before);
+    assert_eq!(
+        binder().wait_submitted(binder().queued(), failures),
+        Err(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+    );
+    binder().delay_each(Duration::ZERO);
     assert_eq!(host.wait_idle(), Err(GpuError::OutOfMemory));
     binder().fail_next(0);
     host.wait_idle().unwrap();
