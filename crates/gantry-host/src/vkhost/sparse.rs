@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, MutexGuard};
+use std::time::Instant;
 
 use ash::vk;
 use gantry_host_api::command::{FenceSignal, FenceWait, SubmitDesc};
@@ -32,8 +33,8 @@ use gantry_host_api::error::{GpuError, GpuResult};
 use gantry_host_api::handle::{FenceId, TextureId, TilePoolId};
 use gantry_host_api::resource::TextureDesc;
 use gantry_host_api::sparse::{
-    check_reserved_texture, plan_binds, SparseMemoryStats, TextureTile, TextureTiling, TileBind,
-    TileChange, TileMapping, TilePoolDesc, TileTable, TILE_BYTES,
+    check_reserved_texture, plan_binds, SparseMemoryStats, SparseTimingStats, TextureTile,
+    TextureTiling, TileBind, TileChange, TileMapping, TilePoolDesc, TileTable, TILE_BYTES,
 };
 
 use super::binder::{BindJob, Binder, ImageBinds};
@@ -114,6 +115,9 @@ pub(super) struct SparseState {
     pending_waits: Vec<(Arc<OwnedSemaphore>, u64)>,
     /// For each fence that a job signals, that job's bind-timeline value.
     bind_signals: HashMap<FenceId, u64>,
+    /// Time fenced mapping calls waited for `submission`, and held it.
+    map_lock_micros: u64,
+    map_held_micros: u64,
     /// Bind entries a submission lets through on a shared queue.
     budget: Option<u32>,
 }
@@ -588,10 +592,10 @@ impl VkHost {
     }
 
     pub(super) fn destroy_tile_pool_now(&self, pool: TilePoolId) {
-        let mut submission = self.submission();
-        // A pending change may be what unmaps the pool's tiles. A failed bind
-        // is a lost device, and the memory is returned either way.
-        let _ = self.flush_binds(&mut submission);
+        let submission = self.submission();
+        // A pending change may be what unmaps the pool's tiles. The memory
+        // waits for the bind timeline to pass it.
+        self.push_binds(&submission);
         let gate = Gate {
             host: submission.timeline.value(),
             bind: self.binder.as_ref().map_or(0, |binder| binder.queued()),
@@ -731,16 +735,22 @@ impl VkHost {
             return Ok(());
         }
         let binder = self.binder()?;
+        let asked = Instant::now();
         let mut submission = self.submission();
-        if signal.is_some() {
+        let lock_wait = asked.elapsed();
+        let locked = Instant::now();
+        if signal.is_some() && !submission.pending_transitions.is_empty() {
             // The bind runs beside later work, so the transitions that new
             // images still wait for go ahead of it.
+            drop(submission);
+            submission = self.submission_after_binds(None, None)?.0;
             self.flush_transitions(&mut submission)?;
         }
         let last = submission.timeline.value();
         // What was recorded earlier keeps its order, ahead of the wait; the
         // lock is held on so that nothing recorded meanwhile waits with it.
         let mut sparse = self.sparse_state();
+        sparse.map_lock_micros += u64::try_from(lock_wait.as_micros()).unwrap_or(u64::MAX);
         sparse.flush(binder, last);
         let fenced = SubmitDesc {
             command_lists: &[],
@@ -789,22 +799,87 @@ impl VkHost {
             }
         }
         self.fences_write().submitted_fences(&fenced, last);
+        sparse.map_held_micros += u64::try_from(locked.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(())
     }
 
-    /// Issue every recorded change and wait until the queue has taken all that
-    /// submissions wait for. The caller holds `submission`.
-    pub(super) fn flush_binds(&self, submission: &mut Submission) -> GpuResult<()> {
+    /// Hand every recorded change to the bind thread. The caller holds
+    /// `submission`.
+    pub(super) fn push_binds(&self, submission: &Submission) {
+        if let Some(binder) = &self.binder {
+            self.sparse_state()
+                .flush(binder, submission.timeline.value());
+        }
+    }
+
+    /// `submission`, taken once the bind queue has every job that a submission
+    /// made now has to follow: the recorded changes that submissions wait for,
+    /// and the jobs that signal `wait` and `signal`. No submission then waits
+    /// for a value that nothing will signal.
+    ///
+    /// The wait for the bind thread is made without the lock, so that no other
+    /// submission or present stands behind a driver that is slow to take a
+    /// bind. One that another thread makes meanwhile goes first, which no
+    /// order forbids: the two calls overlap. Also returns the job that signals
+    /// `signal`, which the submission's own signal has to wait for.
+    pub(super) fn submission_after_binds(
+        &self,
+        wait: Option<FenceId>,
+        signal: Option<FenceId>,
+    ) -> GpuResult<(MutexGuard<'_, Submission>, Option<u64>)> {
         let Some(binder) = &self.binder else {
-            return Ok(());
+            return Ok((self.submission(), None));
         };
         // One attempt at whatever failed before this call, not more.
         let failures = binder.failures();
-        self.sparse_state()
-            .flush(binder, submission.timeline.value());
-        binder
-            .wait_ordered(failures)
-            .map_err(|error| self.map_vk_error("bind_sparse", error))
+        let mut held_since = None;
+        loop {
+            let submission = self.submission();
+            let (wait_job, signal_job) = {
+                let mut sparse = self.sparse_state();
+                sparse.flush(binder, submission.timeline.value());
+                let job = |fence: Option<FenceId>| {
+                    fence.and_then(|fence| sparse.bind_signals.get(&fence).copied())
+                };
+                (job(wait), job(signal))
+            };
+            let needed = binder
+                .ordered_queued()
+                .max(wait_job.unwrap_or(0))
+                .max(signal_job.unwrap_or(0));
+            if binder.submitted() >= needed {
+                if let Some(since) = held_since {
+                    binder.held_back(Instant::elapsed(&since));
+                }
+                return Ok((submission, signal_job));
+            }
+            drop(submission);
+            held_since.get_or_insert_with(Instant::now);
+            binder
+                .wait_submitted(needed, failures)
+                .map_err(|error| self.map_vk_error("bind_sparse", error))?;
+        }
+    }
+
+    pub(super) fn sparse_timing_stats_now(&self) -> GpuResult<SparseTimingStats> {
+        self.require_sparse_textures()?;
+        let times = self
+            .binder
+            .as_ref()
+            .map(|binder| binder.times())
+            .unwrap_or_default();
+        let mut stats = SparseTimingStats::default();
+        stats.bind_calls = times.calls;
+        stats.bind_call_micros = times.call_micros;
+        stats.bind_call_micros_max = times.call_micros_max;
+        stats.bind_queue_lock_micros = times.queue_lock_micros;
+        let sparse = self.sparse_state();
+        stats.map_lock_micros = sparse.map_lock_micros;
+        stats.map_held_micros = sparse.map_held_micros;
+        stats.held = times.held;
+        stats.held_micros = times.held_micros;
+        stats.held_micros_max = times.held_micros_max;
+        Ok(stats)
     }
 
     pub(super) fn sparse_memory_stats_now(&self) -> GpuResult<SparseMemoryStats> {

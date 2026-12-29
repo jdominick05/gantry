@@ -291,6 +291,32 @@ pub struct SparseMemoryStats {
     pub binds: u64,
 }
 
+/// Where the time of a host's fenced mappings and binds went, since the host was made. All
+/// times are in microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SparseTimingStats {
+    /// Binds handed to the driver, the refused ones included.
+    pub bind_calls: u64,
+    /// Time in those calls.
+    pub bind_call_micros: u64,
+    /// The longest of them.
+    pub bind_call_micros_max: u64,
+    /// Time the host's bind thread waited for its queue before a call.
+    pub bind_queue_lock_micros: u64,
+    /// Time fenced mapping calls waited for the host's submission lock.
+    pub map_lock_micros: u64,
+    /// Time they held it, which every submission and present may stand behind.
+    pub map_held_micros: u64,
+    /// Submissions, and fenced mappings, held back until the driver had a bind they have to
+    /// follow. The calling thread waits without holding a lock that another submission needs.
+    pub held: u64,
+    /// Time they were held back.
+    pub held_micros: u64,
+    /// The longest one of them was.
+    pub held_micros_max: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

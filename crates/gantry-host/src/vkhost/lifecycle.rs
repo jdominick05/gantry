@@ -666,8 +666,6 @@ impl VkHost {
     /// before anything that makes a texture's image visible to the queue:
     /// `submit`, `wait_idle` and `destroy_texture`.
     pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
-        // Recorded tile mappings go first: the same callers need them visible.
-        self.flush_binds(submission)?;
         if submission.pending_transitions.is_empty() {
             return Ok(());
         }
@@ -977,7 +975,24 @@ impl VkHost {
         // transition is dropped here instead: the image then retires against
         // its pending `ready` (a leak until the host drops, never a use after
         // free), and no later flush records a barrier on it.
-        let _ = self.flush_transitions(&mut submission);
+        let queued = submission
+            .pending_transitions
+            .iter()
+            .any(|pending| pending.texture == texture);
+        if queued {
+            // It has to follow the binds of new images, which are waited for
+            // without the lock.
+            drop(submission);
+            submission = match self.submission_after_binds(None, None) {
+                Ok((mut submission, _)) => {
+                    let _ = self.flush_transitions(&mut submission);
+                    submission
+                }
+                Err(_) => self.submission(),
+            };
+        } else {
+            self.push_binds(&submission);
+        }
         submission
             .pending_transitions
             .retain(|pending| pending.texture != texture);

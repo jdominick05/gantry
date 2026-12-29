@@ -1040,3 +1040,60 @@ fn destroyed_reserved_texture_retires_views_and_slots_at_one_gate_and_scrubs_bef
     host.destroy_fence(gate1);
     rig.finish();
 }
+
+/// A bind the driver is slow to take holds back the submission that waits for it, and no other:
+/// the wait for the bind thread is made without the host's lock.
+#[test]
+fn a_slow_bind_holds_back_only_the_submission_that_needs_it() {
+    let Some(rig) = rig() else {
+        return;
+    };
+    let host = &rig.host;
+    let size = 512;
+    let (texture, tiling) = rig.texture(size, 1, 1);
+    let (width, height) = level_tiles(&tiling, size, 0);
+    let pool = rig.pool(width * height);
+    // Nothing that every submission waits for is left.
+    host.wait_idle().unwrap();
+    let mapped = host.create_fence(0).unwrap();
+    let other = host.create_fence(0).unwrap();
+    let slow = Duration::from_millis(600);
+    host.binder.as_ref().expect("a binder").delay_next(slow);
+    let held_before = host.sparse_timing_stats().unwrap().held;
+    host.update_tile_mappings_fenced(
+        &[TileMapping::map(level(&tiling, texture, size, 0), pool, 0)],
+        None,
+        Some(FenceSignal {
+            fence: mapped,
+            value: 1,
+        }),
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        let held = scope.spawn(|| {
+            let at = Instant::now();
+            host.submit(&SubmitDesc::new(&[]).waiting_on(mapped, 1))
+                .unwrap();
+            at.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let at = Instant::now();
+        host.submit(&SubmitDesc::new(&[]).signalling(other, 1))
+            .unwrap();
+        let free = at.elapsed();
+        let held = held.join().unwrap();
+        // On a queue shared with the binds, work goes to it only between them.
+        if host.binds_beside_work() {
+            assert!(free < slow / 3, "another submission took {free:?}");
+        }
+        assert!(held > slow / 2, "the waiting one took only {held:?}");
+    });
+    host.wait_fence(mapped, 1, TIMEOUT).unwrap();
+    host.wait_fence(other, 1, TIMEOUT).unwrap();
+    let stats = host.sparse_timing_stats().unwrap();
+    assert_eq!(stats.held, held_before + 1);
+    assert!(stats.held_micros_max >= 300_000, "{stats:?}");
+    host.destroy_fence(mapped);
+    host.destroy_fence(other);
+    rig.finish();
+}

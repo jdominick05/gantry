@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 #[cfg(test)]
@@ -78,10 +79,14 @@ struct State {
     stop: bool,
     /// Entries of the binds the queue has taken.
     binds: u64,
+    times: Times,
     /// The semaphores of jobs that may not have run yet, which keeps them.
     alive: Vec<(u64, Vec<Arc<OwnedSemaphore>>)>,
     #[cfg(test)]
     fail_binds: u32,
+    /// The next bind takes this much longer, as one of a slow driver does.
+    #[cfg(test)]
+    delay: std::time::Duration,
     #[cfg(test)]
     issued: Vec<TileBind>,
 }
@@ -95,8 +100,24 @@ impl State {
     }
 }
 
-/// Hands the job that signals a value to the queue.
-type Bind = Box<dyn Fn(u64, &BindJob) -> Result<(), vk::Result> + Send + Sync>;
+/// Where the bind thread's time went, and that of whoever waited for it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Times {
+    pub(super) calls: u64,
+    pub(super) call_micros: u64,
+    pub(super) call_micros_max: u64,
+    pub(super) queue_lock_micros: u64,
+    pub(super) held: u64,
+    pub(super) held_micros: u64,
+    pub(super) held_micros_max: u64,
+}
+
+fn micros(time: Duration) -> u64 {
+    u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Hands the job that signals a value to the queue, and says how long it waited for the queue.
+type Bind = Box<dyn Fn(u64, &BindJob) -> Result<Duration, vk::Result> + Send + Sync>;
 
 struct Shared {
     bind: Bind,
@@ -141,15 +162,28 @@ impl Shared {
             }
             #[cfg(not(test))]
             let injected = false;
+            #[cfg(test)]
+            let delay = std::mem::take(&mut state.delay);
             drop(state);
+            let started = Instant::now();
+            #[cfg(test)]
+            std::thread::sleep(delay);
             let result = if injected {
                 Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
             } else {
                 (self.bind)(value, &job)
             };
+            let took = started.elapsed();
             state = self.state();
+            let queue_wait = *result.as_ref().unwrap_or(&Duration::ZERO);
+            let call = micros(took.saturating_sub(queue_wait));
+            let times = &mut state.times;
+            times.calls += 1;
+            times.call_micros += call;
+            times.call_micros_max = times.call_micros_max.max(call);
+            times.queue_lock_micros += micros(queue_wait);
             match result {
-                Ok(()) => {
+                Ok(_) => {
                     state.submitted = value;
                     state.binds += job.entries;
                     #[cfg(test)]
@@ -279,6 +313,7 @@ impl Jobs {
     }
 
     /// Wait until the queue has taken every job submissions have to wait for.
+    #[cfg(test)]
     pub(super) fn wait_ordered(&self, failures: u64) -> Result<(), vk::Result> {
         let ordered = self.shared.state().ordered_queued;
         self.wait_submitted(ordered, failures)
@@ -287,6 +322,25 @@ impl Jobs {
     /// The value of the newest job the queue has taken.
     pub(super) fn submitted(&self) -> u64 {
         self.shared.state().submitted
+    }
+
+    /// The value of the newest job that submissions have to wait for, queued or taken.
+    pub(super) fn ordered_queued(&self) -> u64 {
+        self.shared.state().ordered_queued
+    }
+
+    /// Count a caller that was held back for `time` until the queue had a job.
+    pub(super) fn held_back(&self, time: Duration) {
+        let time = micros(time);
+        let times = &mut self.shared.state().times;
+        times.held += 1;
+        times.held_micros += time;
+        times.held_micros_max = times.held_micros_max.max(time);
+    }
+
+    /// Where the time went so far.
+    pub(super) fn times(&self) -> Times {
+        self.shared.state().times
     }
 
     /// The value of the newest job.
@@ -314,6 +368,11 @@ impl Jobs {
     #[cfg(test)]
     pub(super) fn fail_next(&self, count: u32) {
         self.shared.state().fail_binds = count;
+    }
+
+    #[cfg(test)]
+    pub(super) fn delay_next(&self, delay: Duration) {
+        self.shared.state().delay = delay;
     }
 
     #[cfg(test)]
@@ -410,7 +469,7 @@ impl BindQueue {
 }
 
 impl BindQueue {
-    fn bind(&self, value: u64, job: &BindJob) -> Result<(), vk::Result> {
+    fn bind(&self, value: u64, job: &BindJob) -> Result<Duration, vk::Result> {
         let levels: Vec<vk::SparseImageMemoryBindInfo<'_>> = job
             .images
             .iter()
@@ -478,10 +537,12 @@ impl BindQueue {
         // other ranges of the same resource while a bind operation is
         // executing." `update_tile_mappings_fenced` passes the first on to its
         // caller.
+        let asked = Instant::now();
         let _queue = self
             .lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let queue_wait = asked.elapsed();
         // SAFETY: the host keeps every image, memory and semaphore of a job
         // until the bind timeline passes its value, and the queue is used
         // under its lock.
@@ -495,7 +556,7 @@ impl BindQueue {
             let fence = fence.map(|(fence, at)| (Arc::clone(fence), *at));
             self.relay(value, fence, late);
         }
-        Ok(())
+        Ok(queue_wait)
     }
 }
 

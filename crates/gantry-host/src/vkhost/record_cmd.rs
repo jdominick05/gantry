@@ -816,7 +816,15 @@ impl VkHost {
         //    so a subsequent `wait_idle` observes them.
         let fence_device_lost = std::cell::Cell::new(false);
         let submit_result: Result<u64, vk::Result> = {
-            let mut submission = self.submission();
+            // Every recorded tile mapping runs before this submission, which
+            // may use any of those textures, and a wait for a fence that a bind
+            // signals goes to the queue after the bind does. A signal of one
+            // waits for the bind's signal (`behind`). The wait for the bind
+            // thread is made before `submission` is held.
+            let (mut submission, behind) = self.submission_after_binds(
+                desc.wait.map(|wait| wait.fence),
+                desc.signal.map(|signal| signal.fence),
+            )?;
             // Close the TOCTOU window between `verify_lists_still_live` and
             // `vkQueueSubmit2` for buffers without holding `buffers` across the
             // submit: `destroy_buffer` / `destroy_on_unmap` waits on this gate
@@ -871,33 +879,15 @@ impl VkHost {
             } else {
                 (None, None)
             };
-            // A wait for a fence that a bind signals goes to the queue after the
-            // bind does. A signal of one waits for the bind's signal.
-            //
-            // (#62) Every recorded tile mapping and every queued initial
-            // transition runs before this submission, which may use any of
-            // those textures. A failure aborts the submit before anything is
-            // marked submitted.
-            let ready = desc
-                .wait
-                .map_or(Ok(None), |wait| self.bind_behind_fence(wait.fence))
-                .and_then(|_| {
-                    desc.signal
-                        .map_or(Ok(None), |signal| self.bind_behind_fence(signal.fence))
-                })
-                .and_then(|behind| {
-                    self.flush_transitions(&mut submission)?;
-                    Ok(behind)
-                });
-            let behind = match ready {
-                Ok(behind) => behind,
-                Err(err) => {
-                    drop(buf_gate);
-                    drop(submission);
-                    drop(guards);
-                    return Err(err);
-                }
-            };
+            // (#62) Every queued initial transition runs before this
+            // submission, which may use any of those textures. A failure aborts
+            // the submit before anything is marked submitted.
+            if let Err(err) = self.flush_transitions(&mut submission) {
+                drop(buf_gate);
+                drop(submission);
+                drop(guards);
+                return Err(err);
+            }
             let semaphore_info = |semaphore, value| {
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(semaphore)
@@ -1026,15 +1016,28 @@ impl VkHost {
         // vkDeviceWaitIdle synchronises every queue of the device, so it runs
         // under the queue lock, and under `submission` so no submission is
         // made meanwhile.
-        let mut submission = self.submission();
-        // (#62) Queued initial transitions are submitted work the wait covers.
-        self.flush_transitions(&mut submission)?;
-        // Fenced binds are work too, held ones included.
-        if let Some(binder) = &self.binder {
+        //
+        // Fenced binds are work too, held ones included: the bind thread gets
+        // them all to the queue first, without `submission`.
+        let mut submission = loop {
+            let submission = self.submission_after_binds(None, None)?.0;
+            let Some(binder) = &self.binder else {
+                break submission;
+            };
             let queued = binder.queued();
+            if binder.submitted() >= queued {
+                break submission;
+            }
+            drop(submission);
             binder
                 .wait_submitted(queued, binder.failures())
-                .and_then(|()| binder.wait_ran(queued))
+                .map_err(|error| self.map_vk_error("bind_sparse", error))?;
+        };
+        // (#62) Queued initial transitions are submitted work the wait covers.
+        self.flush_transitions(&mut submission)?;
+        if let Some(binder) = &self.binder {
+            binder
+                .wait_ran(binder.queued())
                 .map_err(|error| self.map_vk_error("bind_sparse", error))?;
         }
         if let Err(err) = self.device_idle() {

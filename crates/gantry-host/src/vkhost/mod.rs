@@ -171,7 +171,9 @@ use gantry_host_api::resource::{
 };
 #[cfg(test)]
 use gantry_host_api::resource::{BufferUsage, MemoryClass};
-use gantry_host_api::sparse::{SparseMemoryStats, TextureTiling, TileMapping, TilePoolDesc};
+use gantry_host_api::sparse::{
+    SparseMemoryStats, SparseTimingStats, TextureTiling, TileMapping, TilePoolDesc,
+};
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 #[cfg(test)]
 use gantry_host_api::GpuError;
@@ -1264,6 +1266,10 @@ impl HostGpu for VkHost {
 
     fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats> {
         self.sparse_memory_stats_now()
+    }
+
+    fn sparse_timing_stats(&self) -> GpuResult<SparseTimingStats> {
+        self.sparse_timing_stats_now()
     }
 
     fn destroy_texture(&self, texture: TextureId) {
