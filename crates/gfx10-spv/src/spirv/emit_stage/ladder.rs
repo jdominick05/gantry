@@ -1,4 +1,5 @@
 use super::*;
+use crate::spirv::work_count::{self, Work};
 
 impl StageEmit<'_> {
     fn ladder_undef(&self, ty: Ty) -> u32 {
@@ -14,7 +15,7 @@ impl StageEmit<'_> {
     fn validate_ladder_phi(
         &self,
         defined: &mut std::collections::HashSet<Value>,
-        block: &crate::ir::Block,
+        index: usize,
         phi: &crate::ir::Phi,
     ) -> Result<bool, ShaderError> {
         if !self.live.contains(&phi.value) {
@@ -24,14 +25,17 @@ impl StageEmit<'_> {
             defined.insert(phi.value);
             return Ok(false);
         }
-        let block_idx = self
-            .program
-            .blocks
-            .iter()
-            .position(|b| std::ptr::eq(b, block))
-            .unwrap_or(usize::MAX);
+        // The checks below read what stays fixed for the module, and that an arm has a
+        // slot, which is never taken away: a phi that passed once passes again. Every
+        // step of a ladder that leads to a join asks about the join's phis, so checking
+        // the arms each time takes the steps times the arms.
+        if self.checked_ladder_phis.borrow().contains(&phi.value) {
+            defined.insert(phi.value);
+            return Ok(true);
+        }
+        let block = &self.program.blocks[index];
         if let Some(class) = phi.args.iter().find_map(|arg| self.root_ptrs.get(arg))
-            && !self.root_ptr_data_phi_allowed(block_idx, phi)
+            && !self.root_ptr_data_phi_allowed(index, phi)
         {
             return Err(ShaderError::Unsupported {
                 offset: block.offset,
@@ -48,6 +52,7 @@ impl StageEmit<'_> {
             return Err(ShaderError::Malformed("phi without matching predecessors"));
         }
         for (pos, &arg) in phi.args.iter().enumerate() {
+            work_count::count(Work::PhiArmChecks);
             let eff_arg = self.pc_rel.mixed_phi_arg(phi.value, arg);
             if eff_arg != phi.value && !self.phi_mask_arm_allowed(phi, block, pos, eff_arg) {
                 return Err(ShaderError::Unsupported {
@@ -57,6 +62,7 @@ impl StageEmit<'_> {
             }
             self.phi_arg_id(phi, arg, block.offset)?;
         }
+        self.checked_ladder_phis.borrow_mut().insert(phi.value);
         defined.insert(phi.value);
         Ok(true)
     }
@@ -452,7 +458,7 @@ impl StageEmit<'_> {
             }
             let target_block = &self.program.blocks[tb];
             for phi in &target_block.phis {
-                if !self.validate_ladder_phi(defined, target_block, phi)? {
+                if !self.validate_ladder_phi(defined, tb, phi)? {
                     continue;
                 }
                 let pos = target_block
@@ -506,7 +512,7 @@ impl StageEmit<'_> {
                     self.reset_block_caches();
                     let block = &self.program.blocks[b];
                     for phi in &block.phis {
-                        self.validate_ladder_phi(defined, block, phi)?;
+                        self.validate_ladder_phi(defined, b, phi)?;
                     }
                     self.mesh_join(writer, b)?;
                     for (inst_index, inst) in block.insts.iter().enumerate() {
@@ -729,7 +735,7 @@ impl StageEmit<'_> {
                         let target_block = &self.program.blocks[tb];
                         let m_node = out_node;
                         for phi in &target_block.phis {
-                            if !self.validate_ladder_phi(defined, target_block, phi)? {
+                            if !self.validate_ladder_phi(defined, tb, phi)? {
                                 continue;
                             }
                             let step_arg_id = self
@@ -800,7 +806,7 @@ impl StageEmit<'_> {
                         }
                         let target_block = &self.program.blocks[tb];
                         for phi in &target_block.phis {
-                            if !self.validate_ladder_phi(defined, target_block, phi)? {
+                            if !self.validate_ladder_phi(defined, tb, phi)? {
                                 continue;
                             }
                             let pos = target_block

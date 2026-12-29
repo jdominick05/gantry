@@ -5314,6 +5314,33 @@ fn late_mov32_words(wave64: bool, elected: u32, case: Mov32Case) -> Vec<u32> {
 }
 
 #[test]
+fn the_late_join_finds_dominators_as_a_tree() {
+    use crate::spirv::work_count::{self, Work};
+    let program = build(
+        &late_mov32_words(false, 0, Mov32Case::InlineNeg1Chain),
+        false,
+    );
+    let (root, bindings) = wave_root();
+    work_count::take(Work::DominatorSteps);
+    emit_mesh_root(
+        &program,
+        &io_of_wave(&program),
+        &root,
+        &bindings,
+        group_shape(64, 64, 64),
+        MeshOptions::default(),
+    )
+    .expect("emit");
+    // Only the tree counts, and no other analysis of a mesh program asks for dominators.
+    let steps = work_count::take(Work::DominatorSteps);
+    let blocks = program.blocks.len() as u64;
+    assert!(
+        steps > 0 && steps <= 16 * blocks,
+        "{steps} steps for {blocks} blocks"
+    );
+}
+
+#[test]
 fn wave32_s_mov_b32_neg1_and_save_restore_chain_matches_model() {
     let shape32 = group_shape(64, 64, 64);
     for (case, tag) in [

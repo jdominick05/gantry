@@ -56,3 +56,64 @@ fn format_loads_share_one_map_of_scalar_definitions() {
     // One for the module's inputs and one for its body.
     assert!((1..=2).contains(&maps), "{maps} maps for 64 loads");
 }
+
+/// A chain of `exits` early ways out to one end, which stores how far the chain came.
+fn early_exits(exits: u32) -> Vec<u32> {
+    let mut words = vec![0xBE85_0380]; // s_mov_b32 s5, 0
+    let mut branches = Vec::new();
+    for i in 0..exits {
+        words.push(0x8005_8105); // s_add_u32 s5, s5, 1
+        words.push(0xBF06_8000 | ((i % 64) << 8)); // s_cmp_eq_u32 s0, i % 64
+        branches.push(words.len());
+        words.push(0xBF85_0000); // s_cbranch_scc1 end
+    }
+    let end = words.len();
+    for at in branches {
+        words[at] |= (end - at - 1) as u32;
+    }
+    words.extend([
+        0x7E00_0205, // v_mov_b32 v0, s5
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xDC70_8000, // global_store_dword v1, v0, s[2:3]
+        0x0002_0001,
+        S_ENDPGM,
+    ]);
+    words
+}
+
+#[test]
+fn a_ladder_checks_the_arms_of_a_phi_once() {
+    let program = build(&early_exits(200), false);
+    let plan = crate::cfg::plan(&program).expect("plan");
+    let steps: usize = plan.ladders.iter().map(|ladder| ladder.steps.len()).sum();
+    assert!(steps >= 100, "{steps} ladder steps");
+    let arms: usize = program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.phis)
+        .map(|phi| phi.args.len())
+        .sum();
+
+    work_count::take(Work::PhiArmChecks);
+    emit_compute(&program, &no_io(), 6, [1, 1, 1]).expect("emit");
+    let checks = work_count::take(Work::PhiArmChecks);
+    assert!(checks > 0, "no ladder phi was checked");
+    assert!(checks <= arms as u64, "{checks} checks for {arms} arms");
+}
+
+#[test]
+fn mask_operations_share_one_set_of_read_values() {
+    // Each `s_and_b64` of two masks writes SCC, which nothing reads, so whether the
+    // program decides anything across the wave has to be asked for all of them.
+    let mut words = vec![0x8784_7E7E; 200]; // s_and_b64 s[4:5], exec, exec
+    words.push(S_ENDPGM);
+    let program = build(&words, true);
+
+    work_count::take(Work::ProgramReadWalks);
+    emit_compute(&program, &no_io(), 6, [1, 1, 1]).expect("emit");
+    let walks = work_count::take(Work::ProgramReadWalks);
+    assert!(
+        (1..=4).contains(&walks),
+        "{walks} walks for 200 mask operations"
+    );
+}

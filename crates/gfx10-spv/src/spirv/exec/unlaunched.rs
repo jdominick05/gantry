@@ -2,7 +2,7 @@ use super::alu_spec::Ty;
 use super::helper_lane::{ExecClass, FragmentExecClasses, HelperUniform};
 use super::liveness::{is_exec_write_b32, is_exec_write_form, mask_high_values};
 use super::queries::{
-    SaveExecOp, cselect_const_form, pruned_greatest_fixpoint, saveexec_op, scc_value_is_read,
+    ReadValues, SaveExecOp, cselect_const_form, pruned_greatest_fixpoint, saveexec_op,
     writes_mask_pair_result, xor_mixed_form,
 };
 use super::uniformity::{canonical_scalar_map, readlane_tainted_values, uniform_mov_k};
@@ -1958,6 +1958,7 @@ fn analyze_set_inactive(
             && !mask_high.contains(&v)
             && !readlane_tainted.contains(&v)
     };
+    let read = ReadValues::new(program);
     let canon_map = canonical_scalar_map(program);
     let canon = |v: Value| canon_map.get(&v).copied().unwrap_or(v);
     let exec_unlaunched_zero = |lo: Value, hi: Option<Value>| -> bool {
@@ -1997,7 +1998,7 @@ fn analyze_set_inactive(
                         .writes
                         .iter()
                         .find(|(r, _)| *r == Reg::Scc)
-                        .is_some_and(|&(_, scc)| scc_value_is_read(program, scc));
+                        .is_some_and(|&(_, scc)| read.contains(scc));
                     let all_ones_src = matches!(
                         &entry.fields,
                         Fields::Sop { src, .. }
@@ -2036,7 +2037,7 @@ fn analyze_set_inactive(
                         .writes
                         .iter()
                         .find(|(r, _)| *r == Reg::Scc)
-                        .is_some_and(|&(_, scc)| scc_value_is_read(program, scc));
+                        .is_some_and(|&(_, scc)| read.contains(scc));
                     let exec_to_exec = matches!(
                         &entry.fields,
                         Fields::Sop {

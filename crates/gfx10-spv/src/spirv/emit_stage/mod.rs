@@ -636,6 +636,7 @@ pub(super) fn emit_stage_with_emit_options(
         mesh_counts: std::cell::Cell::new(None),
         current_site: std::cell::Cell::new((0, 0)),
         scalar_defs: ScalarDefs::new(program),
+        checked_ladder_phis: Default::default(),
     };
 
     emitter.emit_helpers(&mut writer, &decls.helpers, setup.packed_float)?;
@@ -987,6 +988,8 @@ pub(super) struct StageEmit<'a> {
     /// emitted by `body`.
     current_site: std::cell::Cell<(usize, usize)>,
     scalar_defs: ScalarDefs<'a>,
+    /// Phis whose arms a ladder has checked.
+    checked_ladder_phis: std::cell::RefCell<std::collections::HashSet<Value>>,
 }
 
 /// The id of a constant the literal pre-pass collected, by its bits.
