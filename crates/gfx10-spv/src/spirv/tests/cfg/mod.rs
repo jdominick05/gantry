@@ -39,13 +39,30 @@ const fn s_cbranch_scc1(simm16: i16) -> u32 {
     0xBF85_0000 | (simm16 as u16 as u32)
 }
 
+thread_local! {
+    /// What `emit_split` emitted, with the same program's words as they were
+    /// before the dead-phi pass.
+    static UNPRUNED: std::cell::RefCell<std::collections::HashMap<Vec<u32>, Vec<u32>>> =
+        Default::default();
+}
+
+/// Run a module, and check that the module with its dead phis computes the
+/// same.
 fn run_cfg_shader(module: &SpirvModule, s0: u32, s1: u32) -> Option<u32> {
+    let result = run_cfg_words(&module.words, s0, s1);
+    if let Some(unpruned) = UNPRUNED.with_borrow(|map| map.get(&module.words).cloned()) {
+        assert_eq!(run_cfg_words(&unpruned, s0, s1), result, "s0={s0} s1={s1}");
+    }
+    result
+}
+
+fn run_cfg_words(words: &[u32], s0: u32, s1: u32) -> Option<u32> {
     const BASE: u64 = 0x1000_0000;
     let mut env = cfg_interp::Env {
         push: vec![s0, s1, BASE as u32, (BASE >> 32) as u32],
         ..Default::default()
     };
-    cfg_interp::run(&module.words, &mut env);
+    cfg_interp::run(words, &mut env);
     env.memory.get(&BASE).copied()
 }
 
@@ -55,7 +72,12 @@ const STORE_S5: [u32; 4] = [0x7E00_0205, 0x7E02_0280, 0xDC70_8000, 0x0002_0001];
 /// Emit `program` as a compute shader with a four-dword push block (`s0`,
 /// `s1`, the store address) and dump it for the local validator.
 fn emit_split(name: &str, program: &Program) -> SpirvModule {
-    let module = emit_compute(program, &no_io(), 4, [1, 1, 1]).expect("emit");
+    let emit = || emit_compute(program, &no_io(), 4, [1, 1, 1]).expect("emit");
+    let module = emit();
+    crate::spirv::prune::KEEP_DEAD_PHIS.set(true);
+    let unpruned = emit();
+    crate::spirv::prune::KEEP_DEAD_PHIS.set(false);
+    UNPRUNED.with_borrow_mut(|map| map.insert(module.words.clone(), unpruned.words));
     dump_module(name, &module.words);
     module
 }

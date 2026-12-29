@@ -562,11 +562,13 @@ fn a_scalar_write_observed_after_the_guard_emits() {
             0xBE84_0389, // 16: s_mov_b32 s4, 9
             0xBEFE_040C, // 20: s_mov_b64 exec, s[12:13]
             0x7E02_0204, // v_mov_b32 v1, s4
+            0xDC70_8000, // global_store_dword v0, v1, s[0:1]
+            0x0000_0100,
             0xBF81_0000, // s_endpgm
         ],
         false,
     );
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     dump_module("exec_scalar_observed_after_guard", &module.words);
     assert_wave_branch(&module);
     let insts = instructions(&module.words);

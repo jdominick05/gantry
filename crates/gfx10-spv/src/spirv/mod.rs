@@ -106,6 +106,7 @@ mod memory_helpers;
 mod mimg;
 mod module;
 mod pc_rel;
+mod prune;
 mod resource_prov;
 mod root;
 mod setreg;

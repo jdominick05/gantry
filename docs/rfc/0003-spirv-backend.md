@@ -368,6 +368,7 @@ literals. That exercises the scalar ALU, the export lowering and the
   a last-ulp value stays in the third quadrant; both are inside the 2^-11
   bound instead of the wrong quadrant's -1 or 0. `fidelity` reads back the
   bit patterns, validation-clean.
+- **Dead phis (landed):** the structurizer carries a value across every merge and ladder header before it knows whether anything later reads it. `spirv/prune.rs` removes, from the finished module, every `OpPhi` that no other instruction reaches, directly or through other phis. Verified by `spirv/tests/prune.rs`, and `spirv/tests/cfg` runs each of its modules with and without the pass.
 
 ## 5. Conformance
 
