@@ -12,7 +12,6 @@
 //! to prove object safety and the boot/menu call sequence, and it is exactly
 //! what the crate's tests need.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -33,7 +32,7 @@ use crate::handle::{
     BufferId, BufferTag, CommandListId, CommandListTag, ComputePipelineId, ComputePipelineTag,
     DescriptorHeapId, DescriptorHeapTag, FenceId, FenceTag, GraphicsPipelineId,
     GraphicsPipelineTag, Id, RootSignatureId, RootSignatureTag, SwapchainId, SwapchainTag,
-    TextureId, TextureTag, TextureViewId, TextureViewTag, TilePoolId, TilePoolTag,
+    TextureId, TextureTag, TextureViewId, TextureViewTag, TilePoolId,
 };
 use crate::host::HostGpu;
 use crate::pipeline::{
@@ -46,11 +45,13 @@ use crate::resource::{
     TextureAspect, TextureDesc, TextureDimension, TextureUsage, TextureViewDesc,
     TextureViewDimension, aspect_compatible, copy_compatible, format_compatible,
 };
-use crate::sparse::{
-    SparseMemoryStats, TILE_BYTES, TextureTile, TextureTiling, TileChange, TileMapping,
-    TilePoolDesc, TileTable, check_reserved_texture, plan_binds, standard_tile_shape,
-};
+use crate::sparse::{SparseMemoryStats, TextureTiling, TileMapping, TilePoolDesc};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+
+mod reserved;
+mod slots;
+
+use slots::{Slot, SlotKind, get, mint, peek, release};
 
 /// A host that runs entirely on the CPU.
 pub struct MockHost {
@@ -161,40 +162,6 @@ impl MockHost {
         }
     }
 
-    /// Turn reserved textures on: [`Features::sparse_textures`] and the
-    /// methods behind it, with the standard tile shapes and one mip tail per
-    /// layer. Off by default.
-    pub fn with_sparse_textures(mut self) -> Self {
-        self.features.sparse_textures = true;
-        self
-    }
-
-    /// From now on, act as a device that has yet to make the binds of fenced
-    /// mappings: their signal value is not reached until something waits for
-    /// the fence (`wait_fence`, a submission that names it, `wait_idle`) or
-    /// [`MockHost::finish_tile_binds`] is called.
-    ///
-    /// Code that reads the new tiles before the value is reached happens to
-    /// work on a device that binds on the queue it submits to, and on a plain
-    /// mock. This shows it in a test.
-    pub fn hold_tile_binds(&self) {
-        self.lock().hold_binds = true;
-    }
-
-    /// Make the binds held since [`MockHost::hold_tile_binds`].
-    pub fn finish_tile_binds(&self) {
-        let mut state = self.lock();
-        finish_binds(&mut state.fences);
-        drop(state);
-        self.progress.notify_all();
-    }
-
-    /// The mapped tiles of a reserved texture, in level, layer, row and
-    /// column order, each with its pool and pool tile.
-    pub fn mapped_tiles(&self, texture: TextureId) -> Vec<(TextureTile, TilePoolId, u32)> {
-        self.lock().tiles.mapped(texture).collect()
-    }
-
     /// Enable [`MemoryClass::DeviceHostCoherent`] with the reported heap size
     /// in bytes. Passing `0` leaves the capability disabled.
     pub fn with_device_host_coherent(mut self, heap_bytes: u64) -> Self {
@@ -269,131 +236,7 @@ struct State {
     fences: Vec<Slot<MockFence>>,
     swapchains: Vec<Slot<MockSwapchain>>,
     submissions: u64,
-    pools: Vec<Slot<MockPool>>,
-    tiles: TileTable,
-    /// Address space of each live reserved texture.
-    reserved_bytes: HashMap<TextureId, u64>,
-    /// Memory of each tile pool that is live or still mapped.
-    pool_bytes: HashMap<TilePoolId, u64>,
-    /// Entries of the binds a device would have made.
-    binds: u64,
-    /// Fenced mappings signal only when something waits for them.
-    hold_binds: bool,
-}
-
-struct Slot<T> {
-    generation: u32,
-    value: Option<T>,
-}
-
-/// Ties each opaque handle tag to the payload the mock stores behind it.
-///
-/// This is what stops a `TextureViewId` from being looked up in the texture
-/// registry (or a `BufferId` in the fence registry): the slot vector's element
-/// type must be the payload of the id's tag, so a wrong registry is a compile
-/// error rather than a silent lookup in the wrong table.
-trait SlotKind {
-    type Value;
-}
-
-impl SlotKind for BufferTag {
-    type Value = MockBuffer;
-}
-
-impl SlotKind for TextureTag {
-    type Value = MockTexture;
-}
-
-impl SlotKind for TextureViewTag {
-    type Value = MockView;
-}
-
-impl SlotKind for DescriptorHeapTag {
-    type Value = MockHeap;
-}
-
-impl SlotKind for RootSignatureTag {
-    type Value = MockSignature;
-}
-
-impl SlotKind for GraphicsPipelineTag {
-    type Value = MockGraphics;
-}
-
-impl SlotKind for ComputePipelineTag {
-    type Value = MockCompute;
-}
-
-impl SlotKind for CommandListTag {
-    type Value = MockList;
-}
-
-impl SlotKind for FenceTag {
-    type Value = MockFence;
-}
-
-impl SlotKind for SwapchainTag {
-    type Value = MockSwapchain;
-}
-
-fn mint<K: SlotKind>(slots: &mut Vec<Slot<K::Value>>, value: K::Value) -> Id<K> {
-    if let Some(index) = slots.iter().position(|slot| slot.value.is_none()) {
-        let slot = &mut slots[index];
-        // Reusing a slot always changes the generation, so the previous
-        // occupant's id is rejected. A wrap to 0 after 2^32 reuses is
-        // accepted; no test and no boot/menu frame gets close.
-        slot.generation = slot.generation.wrapping_add(1);
-        slot.value = Some(value);
-        Id::new(index as u32, slot.generation)
-    } else {
-        slots.push(Slot {
-            generation: 0,
-            value: Some(value),
-        });
-        Id::new((slots.len() - 1) as u32, 0)
-    }
-}
-
-/// The bind a fence waits for is made.
-fn finish_bind(fence: &mut MockFence) {
-    fence.value = fence.value.max(fence.held);
-}
-
-fn finish_binds(fences: &mut [Slot<MockFence>]) {
-    for fence in fences.iter_mut().filter_map(|slot| slot.value.as_mut()) {
-        finish_bind(fence);
-    }
-}
-
-fn get<'a, K: SlotKind>(
-    slots: &'a mut Vec<Slot<K::Value>>,
-    id: Id<K>,
-) -> GpuResult<&'a mut K::Value> {
-    let slot = slots
-        .get_mut(id.index() as usize)
-        .ok_or(GpuError::InvalidHandle)?;
-    if slot.generation != id.generation() {
-        return Err(GpuError::InvalidHandle);
-    }
-    slot.value.as_mut().ok_or(GpuError::InvalidHandle)
-}
-
-fn release<K: SlotKind>(slots: &mut Vec<Slot<K::Value>>, id: Id<K>) {
-    if let Some(slot) = slots.get_mut(id.index() as usize)
-        && slot.generation == id.generation()
-    {
-        slot.value = None;
-    }
-}
-
-fn peek<K: SlotKind>(slots: &[Slot<K::Value>], id: Id<K>) -> GpuResult<&K::Value> {
-    let slot = slots
-        .get(id.index() as usize)
-        .ok_or(GpuError::InvalidHandle)?;
-    if slot.generation != id.generation() {
-        return Err(GpuError::InvalidHandle);
-    }
-    slot.value.as_ref().ok_or(GpuError::InvalidHandle)
+    sparse: reserved::Sparse,
 }
 
 /// The aspect a view named, for checking it against the role it is used in.
@@ -670,55 +513,6 @@ struct MockTexture {
     desc: TextureDesc,
 }
 
-struct MockPool;
-
-impl SlotKind for TilePoolTag {
-    type Value = MockPool;
-}
-
-/// The mock's tiling of a reserved texture and the address space it takes.
-fn mock_tiling(desc: &TextureDesc) -> GpuResult<(TextureTiling, u64)> {
-    let unsupported = GpuError::Unsupported("sparse textures");
-    let (tile_width, tile_height) = standard_tile_shape(desc.format).ok_or(unsupported)?;
-    let block_bytes = u64::from(desc.format.block_bytes().ok_or(unsupported)?);
-    let (block_width, block_height) = desc.format.block_extent();
-    let extent = |mip: u32| ((desc.width >> mip).max(1), (desc.height >> mip).max(1));
-    let first_tail_mip = (0..desc.mip_levels)
-        .find(|&mip| {
-            let (width, height) = extent(mip);
-            width < tile_width || height < tile_height
-        })
-        .unwrap_or(desc.mip_levels);
-    let tail_bytes: u64 = (first_tail_mip..desc.mip_levels)
-        .map(|mip| {
-            let (width, height) = extent(mip);
-            u64::from(width.div_ceil(block_width))
-                * u64::from(height.div_ceil(block_height))
-                * block_bytes
-        })
-        .sum();
-    let tail_tiles = tail_bytes.div_ceil(TILE_BYTES) as u32;
-    let tiling = TextureTiling {
-        tile_width,
-        tile_height,
-        first_tail_mip,
-        tail_tiles,
-        tail_count: if tail_tiles == 0 {
-            0
-        } else {
-            desc.array_layers
-        },
-    };
-    let level_tiles: u64 = (0..first_tail_mip)
-        .map(|mip| {
-            let (columns, rows) = tiling.level_tiles(desc.width, desc.height, mip);
-            u64::from(columns) * u64::from(rows)
-        })
-        .sum();
-    let bytes = (level_tiles + u64::from(tail_tiles)) * u64::from(desc.array_layers) * TILE_BYTES;
-    Ok((tiling, bytes))
-}
-
 struct MockView {
     desc: TextureViewDesc,
 }
@@ -783,8 +577,6 @@ struct MockCompute {
 
 struct MockFence {
     value: u64,
-    /// What a held tile bind will signal, or 0.
-    held: u64,
 }
 
 struct MockList {
@@ -967,55 +759,23 @@ impl HostGpu for MockHost {
     }
 
     fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
-        if !self.features.sparse_textures {
-            return Err(GpuError::Unsupported("sparse resources"));
-        }
-        validate_texture(&self.features, desc)?;
-        check_reserved_texture(desc)?;
-        let (tiling, bytes) = mock_tiling(desc)?;
-        let mut state = self.lock();
-        let id = Self::make_texture(&mut state, *desc);
-        state.tiles.insert_texture(id, desc, tiling);
-        state.reserved_bytes.insert(id, bytes);
-        Ok(id)
+        self.reserved_create(desc)
     }
 
     fn texture_tiling(&self, texture: TextureId) -> GpuResult<TextureTiling> {
-        if !self.features.sparse_textures {
-            return Err(GpuError::Unsupported("sparse textures"));
-        }
-        let mut state = self.lock();
-        get(&mut state.textures, texture)?;
-        state.tiles.tiling(texture).ok_or(GpuError::InvalidHandle)
+        self.reserved_tiling(texture)
     }
 
     fn create_tile_pool(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId> {
-        if !self.features.sparse_textures {
-            return Err(GpuError::Unsupported("sparse resources"));
-        }
-        if desc.tile_count == 0 {
-            return Err(GpuError::InvalidArgument("empty tile pool"));
-        }
-        let mut state = self.lock();
-        let id = mint::<TilePoolTag>(&mut state.pools, MockPool);
-        state.tiles.insert_pool(id, desc.tile_count);
-        state.pool_bytes.insert(id, desc.bytes());
-        Ok(id)
+        self.pool_create(desc)
     }
 
     fn destroy_tile_pool(&self, pool: TilePoolId) {
-        let mut state = self.lock();
-        release(&mut state.pools, pool);
-        if state.tiles.destroy_pool(pool) {
-            state.pool_bytes.remove(&pool);
-        }
+        self.pool_destroy(pool);
     }
 
     fn update_tile_mappings(&self, mappings: &[TileMapping]) -> GpuResult<()> {
-        if !self.features.sparse_textures {
-            return Err(GpuError::Unsupported("sparse resources"));
-        }
-        self.update_tile_mappings_fenced(mappings, None, None)
+        self.map_tiles(mappings)
     }
 
     fn update_tile_mappings_fenced(
@@ -1024,52 +784,11 @@ impl HostGpu for MockHost {
         wait: Option<FenceWait>,
         signal: Option<FenceSignal>,
     ) -> GpuResult<()> {
-        if !self.features.sparse_textures {
-            return Err(GpuError::Unsupported("sparse textures"));
-        }
-        let mut state = self.lock();
-        if let Some(wait) = wait {
-            let fence = get(&mut state.fences, wait.fence)?;
-            if wait.value > fence.value {
-                return Err(GpuError::InvalidArgument(
-                    "submission waits on a value that was never signalled",
-                ));
-            }
-        }
-        if let Some(signal) = signal {
-            get(&mut state.fences, signal.fence)?;
-        }
-        let (changes, freed) = state.tiles.apply(mappings)?;
-        state.binds += plan_binds(changes).len() as u64;
-        for pool in freed {
-            state.pool_bytes.remove(&pool);
-        }
-        if let Some(signal) = signal {
-            let hold = state.hold_binds;
-            let fence = get(&mut state.fences, signal.fence)?;
-            if hold {
-                fence.held = fence.held.max(signal.value);
-            } else {
-                fence.value = fence.value.max(signal.value);
-            }
-        }
-        drop(state);
-        self.progress.notify_all();
-        Ok(())
+        self.map_tiles_fenced(mappings, wait, signal)
     }
 
     fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats> {
-        if !self.features.sparse_textures {
-            return Err(GpuError::Unsupported("sparse textures"));
-        }
-        let state = self.lock();
-        Ok(SparseMemoryStats {
-            reserved_bytes: state.reserved_bytes.values().sum(),
-            bound_bytes: state.tiles.mapped_tiles() * TILE_BYTES,
-            pool_bytes: state.pool_bytes.values().sum(),
-            failed_binds: 0,
-            binds: state.binds,
-        })
+        self.sparse_stats()
     }
 
     fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
@@ -2279,7 +1998,6 @@ impl HostGpu for MockHost {
         Ok(mint::<FenceTag>(
             &mut self.lock().fences,
             MockFence {
-                held: 0,
                 value: initial_value,
             },
         ))
@@ -2295,8 +2013,8 @@ impl HostGpu for MockHost {
 
     fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
         let mut state = self.lock();
+        reserved::finish_bind(&mut state, fence);
         let slot = get(&mut state.fences, fence)?;
-        finish_bind(slot);
         slot.value = slot.value.max(value);
         drop(state);
         self.progress.notify_all();
@@ -2333,8 +2051,8 @@ impl HostGpu for MockHost {
             validate_buffer_copy(&state.buffers, copy)?;
         }
         if let Some(wait) = desc.wait {
+            reserved::finish_bind(&mut state, wait.fence);
             let fence = get(&mut state.fences, wait.fence)?;
-            finish_bind(fence);
             if wait.value > fence.value {
                 return Err(GpuError::InvalidArgument(
                     "submission waits on a value that was never signalled",
@@ -2342,7 +2060,8 @@ impl HostGpu for MockHost {
             }
         }
         if let Some(signal) = desc.signal {
-            finish_bind(get(&mut state.fences, signal.fence)?);
+            reserved::finish_bind(&mut state, signal.fence);
+            get(&mut state.fences, signal.fence)?;
         }
 
         for list in desc.command_lists {
@@ -2373,7 +2092,7 @@ impl HostGpu for MockHost {
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         let deadline = timeout_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
         let mut state = self.lock();
-        finish_bind(get(&mut state.fences, fence)?);
+        reserved::finish_bind(&mut state, fence);
         loop {
             if get(&mut state.fences, fence)?.value >= value {
                 return Ok(());
@@ -2677,22 +2396,7 @@ fn release_texture(state: &mut State, texture: TextureId) {
         }
     }
     release(&mut state.textures, texture);
-    state.reserved_bytes.remove(&texture);
-    // A device takes the texture off its memory.
-    let unmapped: Vec<_> = state
-        .tiles
-        .mapped(texture)
-        .map(|(tile, _, _)| TileChange {
-            texture,
-            tile,
-            backing: None,
-            run: None,
-        })
-        .collect();
-    state.binds += plan_binds(unmapped).len() as u64;
-    for pool in state.tiles.remove_texture(texture) {
-        state.pool_bytes.remove(&pool);
-    }
+    state.sparse.release_texture(texture);
 }
 
 fn recording(state: &mut State, list: CommandListId) -> GpuResult<CommandListKind> {
@@ -2858,7 +2562,7 @@ fn validate_texture(features: &Features, desc: &TextureDesc) -> GpuResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::{DepthAttachment, Offset3};
+    use crate::command::DepthAttachment;
     use crate::pipeline::{
         BlendFactor, BlendOp, DepthState, PrimitiveTopology, RasterState, RenderTargetState,
         ShaderCode, ShaderDesc, VertexElement, VertexFormat,
@@ -3846,180 +3550,5 @@ mod tests {
         host.destroy_buffer(dev);
         host.destroy_buffer(buf);
         assert_eq!(host.buffer_host_ptr(buf), Err(GpuError::InvalidHandle));
-    }
-
-    fn reserved(host: &MockHost, desc: &TextureDesc) -> (TextureId, TextureTiling) {
-        let texture = host
-            .create_reserved_texture(desc)
-            .expect("reserved texture");
-        let tiling = host.texture_tiling(texture).expect("tiling");
-        (texture, tiling)
-    }
-
-    fn rgba8(edge: u32, mips: u32) -> TextureDesc {
-        TextureDesc {
-            mip_levels: mips,
-            ..TextureDesc::texture_2d(edge, edge, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED)
-        }
-    }
-
-    fn block(texture: TextureId, mip: u32, x: u32, y: u32) -> crate::sparse::TileRegion {
-        crate::sparse::TileRegion::texture(
-            texture,
-            mip,
-            0,
-            Offset3::new(x, y, 0),
-            Extent3::new(1, 1, 1),
-        )
-    }
-
-    #[test]
-    fn reserved_textures_are_tiled_and_refuse_what_cannot_be_tiled() {
-        let host = MockHost::new().with_sparse_textures();
-        assert!(host.features().sparse_textures);
-        assert!(!host.features().sparse_resources);
-        let (_, tiling) = reserved(&host, &rgba8(512, 10));
-        assert_eq!(
-            tiling,
-            TextureTiling {
-                tile_width: 128,
-                tile_height: 128,
-                first_tail_mip: 3,
-                tail_tiles: 1,
-                tail_count: 1,
-            }
-        );
-        // 16 + 4 + 1 level tiles and the tail.
-        let stats = host.sparse_memory_stats().expect("stats");
-        assert_eq!(stats.reserved_bytes, 22 * TILE_BYTES);
-        assert_eq!((stats.bound_bytes, stats.pool_bytes), (0, 0));
-
-        let refused = Err(GpuError::Unsupported("sparse textures"));
-        let depth = TextureDesc::texture_2d(
-            512,
-            512,
-            Format::D32Float,
-            TextureUsage {
-                depth_stencil: true,
-                ..TextureUsage::NONE
-            },
-        );
-        assert_eq!(host.create_reserved_texture(&depth), refused);
-        let volume = TextureDesc {
-            dimension: TextureDimension::D3,
-            depth: 4,
-            ..rgba8(512, 1)
-        };
-        assert_eq!(host.create_reserved_texture(&volume), refused);
-        assert_eq!(
-            host.create_reserved_buffer(&BufferDesc::new(1 << 20, BufferUsage::VERTEX)),
-            Err(GpuError::Unsupported("sparse resources"))
-        );
-    }
-
-    #[test]
-    fn mappings_apply_as_a_whole_and_a_pool_tile_backs_one_texture_tile() {
-        let host = MockHost::new().with_sparse_textures();
-        let (a, tiling) = reserved(&host, &rgba8(512, 10));
-        let (b, _) = reserved(&host, &rgba8(512, 10));
-        let pool = host.create_tile_pool(&TilePoolDesc::new(8)).expect("pool");
-        let tail = crate::sparse::TileRegion::texture(
-            a,
-            tiling.first_tail_mip,
-            0,
-            Offset3::new(0, 0, 0),
-            Extent3::new(1, 1, 1),
-        );
-        host.update_tile_mappings(&[
-            TileMapping::map(tail, pool, 0),
-            TileMapping::map(block(a, 0, 3, 3), pool, 1),
-        ])
-        .expect("map");
-        assert_eq!(host.mapped_tiles(a).len(), 2);
-
-        // Pool tile 1 is taken, so the whole batch is refused.
-        assert_eq!(
-            host.update_tile_mappings(&[
-                TileMapping::map(block(b, 0, 0, 0), pool, 2),
-                TileMapping::map(block(b, 0, 1, 0), pool, 1),
-            ]),
-            Err(GpuError::InvalidArgument(
-                "pool tiles still back another mapping"
-            ))
-        );
-        assert!(host.mapped_tiles(b).is_empty());
-
-        // Outside the level, the tail or the pool.
-        for bad in [
-            TileMapping::map(block(b, 1, 2, 0), pool, 2),
-            TileMapping::map(block(b, 4, 0, 0), pool, 2),
-            TileMapping::map(block(b, 0, 0, 0), pool, 8),
-        ] {
-            assert_eq!(host.update_tile_mappings(&[bad]), Err(GpuError::OutOfRange));
-        }
-
-        // Unmap and reuse in one call.
-        host.update_tile_mappings(&[
-            TileMapping::unmap(block(a, 0, 3, 3)),
-            TileMapping::map(block(b, 0, 0, 0), pool, 1),
-        ])
-        .expect("reuse");
-        assert_eq!(host.mapped_tiles(a).len(), 1);
-        assert_eq!(
-            host.sparse_memory_stats().expect("stats").bound_bytes,
-            2 * TILE_BYTES
-        );
-
-        // A destroyed texture's pool tiles can be mapped again at once.
-        host.destroy_texture(a);
-        host.update_tile_mappings(&[TileMapping::map(block(b, 0, 1, 0), pool, 0)])
-            .expect("reuse after destroy");
-    }
-
-    #[test]
-    fn a_destroyed_pool_keeps_its_memory_until_nothing_maps_into_it() {
-        let host = MockHost::new().with_sparse_textures();
-        let (texture, _) = reserved(&host, &rgba8(512, 1));
-        let pool = host.create_tile_pool(&TilePoolDesc::new(4)).expect("pool");
-        host.update_tile_mappings(&[TileMapping::map(block(texture, 0, 0, 0), pool, 0)])
-            .expect("map");
-        host.destroy_tile_pool(pool);
-        assert_eq!(
-            host.sparse_memory_stats().expect("stats").pool_bytes,
-            4 * TILE_BYTES
-        );
-        assert_eq!(
-            host.update_tile_mappings(&[TileMapping::map(block(texture, 0, 1, 0), pool, 1)]),
-            Err(GpuError::InvalidHandle)
-        );
-        host.update_tile_mappings(&[TileMapping::unmap(block(texture, 0, 0, 0))])
-            .expect("unmap");
-        assert_eq!(host.sparse_memory_stats().expect("stats").pool_bytes, 0);
-    }
-
-    #[test]
-    fn a_fenced_mapping_waits_like_a_submission_and_signals() {
-        let host = MockHost::new().with_sparse_textures();
-        let fence = host.create_fence(0).expect("fence");
-        assert!(
-            host.update_tile_mappings_fenced(&[], Some(FenceWait { fence, value: 1 }), None)
-                .is_err()
-        );
-        host.update_tile_mappings_fenced(&[], None, Some(FenceSignal { fence, value: 3 }))
-            .expect("signal");
-        assert_eq!(host.fence_value(fence), Ok(3));
-
-        host.hold_tile_binds();
-        for value in [4, 5] {
-            host.update_tile_mappings_fenced(&[], None, Some(FenceSignal { fence, value }))
-                .expect("signal");
-        }
-        assert_eq!(host.fence_value(fence), Ok(3));
-        host.finish_tile_binds();
-        assert_eq!(host.fence_value(fence), Ok(5));
-        host.update_tile_mappings_fenced(&[], None, Some(FenceSignal { fence, value: 6 }))
-            .expect("signal");
-        host.wait_fence(fence, 6, Some(0))
-            .expect("waiting finishes");
     }
 }
