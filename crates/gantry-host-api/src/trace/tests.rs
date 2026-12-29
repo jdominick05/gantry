@@ -140,6 +140,7 @@ fn names_round_trip_and_cover_every_variant() {
         GpuError::Timeout,
         GpuError::SurfaceLost,
         GpuError::OutOfDate,
+        GpuError::HostClosed,
     ];
     let kinds: Vec<ErrorKind> = errors.into_iter().map(ErrorKind::of).collect();
     assert_eq!(kinds, ErrorKind::ALL);

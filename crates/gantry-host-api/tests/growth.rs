@@ -973,6 +973,7 @@ fn host_memory_stats_totals_and_disjointness_rules() {
         live_image_views: 5,
         live_samplers: 4,
         live_command_pools: 6,
+        command_pools_held: 3,
         command_pools_in_flight: 2,
         command_pools_cached: 1,
         command_pools_created: 9,

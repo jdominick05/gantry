@@ -35,6 +35,14 @@ pub enum GpuError {
     SurfaceLost,
     /// The swapchain no longer matches its surface; recreate or resize it.
     OutOfDate,
+    /// The host was shut down by its owner and takes no more calls. The device
+    /// itself is fine: nothing was lost and there is no fault to report.
+    ///
+    /// A caller that treats [`GpuError::DeviceLost`] as "no more work will run,
+    /// so stop waiting and release" should treat this the same way, and must
+    /// not report it as a fault. No host in this workspace returns it; it is
+    /// for a wrapper that closes a host while its callers still hold it.
+    HostClosed,
 }
 
 impl GpuError {
@@ -52,13 +60,17 @@ impl GpuError {
             GpuError::Timeout => "wait timed out",
             GpuError::SurfaceLost => "surface lost",
             GpuError::OutOfDate => "swapchain out of date",
+            GpuError::HostClosed => {
+                "the host was shut down by its owner; the device itself is fine"
+            }
         }
     }
 
     /// Whether retrying the same call unchanged can succeed.
     ///
     /// Only [`GpuError::OutOfDate`] and [`GpuError::Timeout`] are transient for
-    /// the same call; a lost device needs a new device, not a new attempt.
+    /// the same call; a lost device needs a new device, not a new attempt, and
+    /// a closed host stays closed.
     pub const fn is_transient(self) -> bool {
         matches!(self, GpuError::OutOfDate | GpuError::Timeout)
     }
@@ -105,5 +117,6 @@ mod tests {
         assert!(GpuError::Timeout.is_transient());
         assert!(!GpuError::OutOfMemory.is_transient());
         assert!(!GpuError::InvalidArgument("x").is_transient());
+        assert!(!GpuError::HostClosed.is_transient());
     }
 }
