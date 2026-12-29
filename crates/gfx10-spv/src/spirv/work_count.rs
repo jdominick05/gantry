@@ -11,6 +11,8 @@ pub(super) enum Work {
     DominatorSteps,
     /// One arm of a ladder phi checked.
     PhiArmChecks,
+    /// A walk over the whole program to see what reads a value.
+    ProgramReadWalks,
 }
 
 #[cfg(not(test))]
@@ -19,7 +21,7 @@ pub(super) fn count(_: Work) {}
 
 #[cfg(test)]
 thread_local! {
-    static COUNTS: [std::cell::Cell<u64>; 4] = Default::default();
+    static COUNTS: [std::cell::Cell<u64>; 5] = Default::default();
 }
 
 #[cfg(test)]

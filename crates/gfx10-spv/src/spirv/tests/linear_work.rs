@@ -100,3 +100,20 @@ fn a_ladder_checks_the_arms_of_a_phi_once() {
     assert!(checks > 0, "no ladder phi was checked");
     assert!(checks <= arms as u64, "{checks} checks for {arms} arms");
 }
+
+#[test]
+fn mask_operations_share_one_set_of_read_values() {
+    // Each `s_and_b64` of two masks writes SCC, which nothing reads, so whether the
+    // program decides anything across the wave has to be asked for all of them.
+    let mut words = vec![0x8784_7E7E; 200]; // s_and_b64 s[4:5], exec, exec
+    words.push(S_ENDPGM);
+    let program = build(&words, true);
+
+    work_count::take(Work::ProgramReadWalks);
+    emit_compute(&program, &no_io(), 6, [1, 1, 1]).expect("emit");
+    let walks = work_count::take(Work::ProgramReadWalks);
+    assert!(
+        (1..=4).contains(&walks),
+        "{walks} walks for 200 mask operations"
+    );
+}

@@ -6,6 +6,7 @@ use super::wqm::{WqmMode, WqmState, wqm_mode};
 use super::{is_exec_reg, is_vcc_reg};
 use crate::gfx10::{Dpp, Fields, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
+use crate::spirv::work_count::{self, Work};
 use std::collections::{HashMap, HashSet};
 
 /// Whether a wave64 program writes `EXEC_LO` or `EXEC_HI` independently
@@ -628,6 +629,7 @@ fn mask_scc_live_in(
     types: &HashMap<Value, super::alu_spec::Ty>,
     mask_high: &HashSet<Value>,
 ) -> bool {
+    let read = ReadValues::new(program);
     program.blocks.iter().any(|block| {
         block.insts.iter().any(|inst| {
             let is_mask_cmp = matches!(inst.name(), "s_cmp_eq_u64" | "s_cmp_lg_u64") && {
@@ -641,7 +643,7 @@ fn mask_scc_live_in(
                     .writes
                     .iter()
                     .find(|(reg, _)| *reg == Reg::Scc)
-                    .is_some_and(|&(_, scc)| scc_value_is_read(program, scc))
+                    .is_some_and(|&(_, scc)| read.contains(scc))
         })
     })
 }
@@ -815,6 +817,7 @@ fn bitscan_reads_mask(program: &Program, types: &HashMap<Value, super::alu_spec:
 }
 
 pub(in crate::spirv) fn scc_value_is_read(program: &Program, scc: Value) -> bool {
+    work_count::count(Work::ProgramReadWalks);
     program.blocks.iter().any(|block| {
         block.phis.iter().any(|phi| phi.args.contains(&scc))
             || block
@@ -822,6 +825,38 @@ pub(in crate::spirv) fn scc_value_is_read(program: &Program, scc: Value) -> bool
                 .iter()
                 .any(|inst| inst.reads.iter().any(|(_, v)| *v == scc))
     })
+}
+
+/// The values that an instruction or a phi reads, for a caller that asks about many of them.
+/// The set is collected at the first question and kept: [`scc_value_is_read`] walks the
+/// whole program for each one.
+pub(in crate::spirv) struct ReadValues<'a> {
+    program: &'a Program,
+    values: std::cell::OnceCell<HashSet<Value>>,
+}
+
+impl<'a> ReadValues<'a> {
+    pub(in crate::spirv) fn new(program: &'a Program) -> Self {
+        Self {
+            program,
+            values: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(in crate::spirv) fn contains(&self, value: Value) -> bool {
+        self.values
+            .get_or_init(|| {
+                work_count::count(Work::ProgramReadWalks);
+                let mut values = HashSet::new();
+                for block in &self.program.blocks {
+                    values.extend(block.phis.iter().flat_map(|phi| phi.args.iter().copied()));
+                    let reads = block.insts.iter().flat_map(|inst| &inst.reads);
+                    values.extend(reads.map(|&(_, value)| value));
+                }
+                values
+            })
+            .contains(&value)
+    }
 }
 
 /// The S6b whole-mask and cross-lane reductions. They read the wave's lanes
