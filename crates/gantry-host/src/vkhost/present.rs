@@ -306,6 +306,7 @@ impl VkHost {
             .iter()
             .map(|&image| {
                 let payload = VkTexture {
+                    sparse: None,
                     image,
                     allocation: None,
                     placed_heap: None,

@@ -233,6 +233,11 @@ impl VkHost {
         if let Some(allocation) = texture.allocation {
             unsafe { self.context.device.destroy_image(texture.image, None) };
             self.allocator.free(allocation);
+        } else if let Some(metadata) = texture.sparse {
+            unsafe { self.context.device.destroy_image(texture.image, None) };
+            for allocation in metadata {
+                self.allocator.free(allocation);
+            }
         } else if texture.placed_heap.is_some() {
             unsafe { self.context.device.destroy_image(texture.image, None) };
         }
@@ -297,8 +302,10 @@ impl VkHost {
                 .record_image_views_destroyed(destroyed_views);
         }
         for texture in textures {
-            self.release_texture(texture);
+            self.retire_texture(texture);
         }
+        // Tile pool memory, after the images that were bound to it.
+        self.release_sparse_due(completed);
         for item in roots {
             self.release_root(item);
         }
@@ -400,6 +407,8 @@ impl VkHost {
     /// before anything that makes a texture's image visible to the queue:
     /// `submit`, `wait_idle` and `destroy_texture`.
     pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
+        // Recorded tile mappings go first: the same callers need them visible.
+        self.flush_binds(submission)?;
         if submission.pending_transitions.is_empty() {
             return Ok(());
         }
@@ -655,6 +664,7 @@ impl VkHost {
             allocation: Some(allocation),
             placed_heap: None,
             req_size: None,
+            sparse: None,
         };
         let state = bound
             .map_err(vk_error)
@@ -686,6 +696,7 @@ impl VkHost {
             .pending_transitions
             .retain(|pending| pending.texture != texture);
         let last = submission.timeline.value();
+        self.forget_reserved_texture(texture, last);
         let completed = self.completed(&submission);
         let (image, views) = {
             let mut textures = self.textures_write();
@@ -703,7 +714,7 @@ impl VkHost {
             .extend(views.into_iter().map(|view| (last, view)));
         self.release_due(submission, completed);
         if let Some(image) = image {
-            self.release_texture(image);
+            self.retire_texture(image);
         }
         // (#168, #210) Each view's image and storage slots go with it, once no
         // submission made so far can read them.
@@ -830,6 +841,10 @@ impl Drop for VkHost {
         // A caller destroys its objects itself; this releases what it leaked
         // (or what a forgotten range kept mapped) once the device is idle, so
         // the context never destroys the device under a live object.
+        // The bind thread first: it hands over what it holds and ends.
+        if let Some(binder) = self.binder.as_mut() {
+            binder.stop();
+        }
         unsafe {
             let _ = self.context.device.device_wait_idle();
         }
@@ -880,6 +895,7 @@ impl Drop for VkHost {
         for texture in images {
             self.release_texture(texture);
         }
+        self.drop_sparse();
         // Placed heaps drop after all buffers and textures bound to them are destroyed.
         let _placed_heaps: Vec<_> = self
             .placed_heaps

@@ -6,7 +6,8 @@ methods, their `Features` flags, and the tests that pin both. `VkHost` now
 implements indirect draws/dispatches, occlusion queries, timestamps, and
 selective depth/stencil clears (#272) alongside RFC 0010's `global_barriers`
 (#189) and RFC 0011's formats/A8 (#193–#198), while `mesh_shaders` and
-`sparse_resources` keep their `Unsupported` defaults. The V6 slice itself is
+`sparse_resources` keep their `Unsupported` defaults; `VkHost` does implement
+reserved 2D textures (`sparse_textures`, section 4.5). The V6 slice itself is
 [RFC 0002](0002-vulkan-host-backend.md) section 6.
 
 ## 1. The problem
@@ -123,7 +124,8 @@ to `false` explicitly, and its `impl HostGpu` has no growth method.
 | Queries | `create_query_heap` (occlusion), `destroy_query_heap`, `reset_queries`, `begin_query`, `end_query`, `resolve_queries` | `"queries"` | `queries` |
 | Timestamps | `create_query_heap` (timestamp), `write_timestamp` | `"timestamps"` | `timestamps`, `timestamp_frequency` |
 | Mesh shaders | `create_mesh_pipeline`, `draw_mesh_tasks` | `"mesh shaders"` | `mesh_shaders` |
-| Sparse resources | `create_reserved_buffer`, `create_reserved_texture`, `create_tile_pool`, `destroy_tile_pool`, `update_tile_mappings` | `"sparse resources"` | `sparse_resources` |
+| Sparse resources | `create_reserved_buffer`, `create_tile_pool`, `destroy_tile_pool`, `update_tile_mappings` | `"sparse resources"` | `sparse_resources` |
+| Sparse textures | `create_reserved_texture`, `texture_tiling`, `update_tile_mappings_fenced`, `sparse_memory_stats`, and the pool and mapping methods above | `"sparse textures"` | `sparse_textures` |
 | Selective depth/stencil clears | `clear_depth_stencil_planes` | `"selective depth/stencil clears"` | `selective_depth_stencil_clears` |
 | Stencil reference | `set_stencil_reference` | `"stencil reference"` | `stencil_reference` |
 | Depth bounds | `set_depth_bounds` | `"depth bounds"` | `depth_bounds` |
@@ -171,9 +173,15 @@ fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId>;
 fn create_tile_pool(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId>;
 fn destroy_tile_pool(&self, pool: TilePoolId);
 fn update_tile_mappings(&self, mappings: &[TileMapping]) -> GpuResult<()>;
+
+// sparse textures (section 4.5), added after V6
+fn texture_tiling(&self, texture: TextureId) -> GpuResult<TextureTiling>;
+fn update_tile_mappings_fenced(&self, mappings: &[TileMapping], wait: Option<FenceWait>,
+    signal: Option<FenceSignal>) -> GpuResult<()>;
+fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats>;
 ```
 
-All 17 are default methods. The trait stays object-safe and `Send + Sync`:
+The 17 V6 methods and the later three are default methods. The trait stays object-safe and `Send + Sync`:
 every method takes `&self`, none is generic, and the two new handles are
 ordinary generational `Id`s (`QueryHeapId`, `TilePoolId`).
 
@@ -272,8 +280,77 @@ public fields (section 2.4), `create_mesh_pipeline_ex` over a
   `width` only. Pool tiles follow the region's tiles in `x`, `y`, `z` order.
 - The call is a queue operation ordered with `submit`: work submitted earlier
   sees the old mappings, work submitted later the new ones. That is D3D12's
-  queue-ordered `UpdateTileMappings`. A Vulkan host chains
-  `vkQueueBindSparse` on its timeline semaphore.
+  queue-ordered `UpdateTileMappings`. A Vulkan host orders
+  `vkQueueBindSparse` with timeline semaphores (section 4.5).
+
+### 4.5 Reserved 2D textures
+
+`sparse_textures` is its own flag: a host may have reserved textures without
+reserved buffers. `VkHost` sets it where the device has `sparseBinding`,
+`sparseResidencyImage2D`, `residencyNonResidentStrict` (an unbound texel
+reads zero and a write to it is dropped) and a queue family that binds sparse
+memory. With the flag alone, the tile pool and mapping methods work for
+textures, and a buffer region is `Unsupported("sparse resources")`.
+
+- `create_reserved_texture` takes a 2D, single-sample colour `TextureDesc` in
+  `Device` memory. Depth, stencil, multisampled, 1D and 3D textures, and a
+  format or usage the device cannot make sparse, are
+  `Unsupported("sparse textures")`.
+- `texture_tiling(texture)` answers `TextureTiling`: the tile's shape in
+  texels, the first mip of the mip tail (the mip count when there is none),
+  the tiles of one tail, and the number of tails (one per layer, or one).
+- A tail is mapped as `TiledResource::Texture` with `mip` = the first tail mip
+  and `layer` = the tail's index; `x` counts tiles of the tail and the height
+  and depth are 1. No new variant is needed.
+- Each mapping replaces its whole region. A call applies all of its mappings
+  or none.
+- One mapping takes its pool tiles as a whole, and they can be mapped again
+  once none of its tiles is still mapped by it. Which tile of its rectangle
+  holds which pool tile is the device's choice: Vulkan states no memory order
+  for a bind of several blocks. Mappings of one call that stack into a
+  rectangle over consecutive pool tiles count as one. `plan_binds` turns the
+  changes into as few rectangles as that allows, and every host uses it, so
+  `SparseMemoryStats::binds` means the same on each.
+- A newly mapped tile is undefined until written. Destroying a texture frees
+  its pool tiles for new mappings at once; `VkHost` first takes the texture
+  off the memory, in a bind that only later binds wait for, because without
+  sparse aliasing two resources may not be bound to one range. A destroyed pool keeps its memory
+  until nothing maps into it and earlier work and binds have completed.
+- `sparse_memory_stats` reports reserved, bound and pool bytes, the binds
+  made and the binds refused.
+- `MockHost::with_sparse_textures` models the same rules.
+
+There are two kinds of mapping.
+
+- `update_tile_mappings` is ordered with `submit`: later submissions wait for
+  it.
+- `update_tile_mappings_fenced` with a `signal` is not. It takes the `wait`
+  and `signal` of a submission, and the mappings are in effect from the
+  signal's value: until `fence_value` reaches it, no work may access a tile
+  the call maps or unmaps unless its submission waits for the value. A caller
+  that streams keeps its view on the old levels until then. `MockHost` can
+  hold the value back (`hold_tile_binds`), so that a test sees a caller that
+  does not wait. Without a `signal` the call is ordered like the first kind.
+
+`VkHost` makes every bind on a thread of its own, because `vkQueueBindSparse`
+may block for as long as the driver takes, and a sparse bind is not ordered by
+its queue. The jobs carry a timeline semaphore of their own: each waits for the
+one before it and for the work submitted before the call that made it, so no
+tile loses its memory under that work. No job reaches a submission's wait
+before the queue has taken it. The queue is, in this order: a second queue of
+the family the host submits to (reserved images stay exclusive to it), a queue
+of another family with sparse binding (they are created concurrent over the two,
+so that no ownership has to move), or the submission queue itself. On the last,
+work submitted after a bind waits behind it whether or not it names the fence;
+`VkHost::set_tile_bind_budget` spreads the binds of fenced mappings over
+submissions, a number of them each. A second queue changes when work waits,
+never what a mapping does.
+
+An unfenced mapping is recorded and issued with everything else recorded before
+the next submission, fenced mapping, `wait_idle` or destruction of a texture or
+pool. A refused bind is kept and tried again before anything behind it,
+returned by whatever needed it in order or waited for its fence, and counted in
+`SparseMemoryStats::failed_binds`.
 
 ## 5. Not modelled yet
 
@@ -289,9 +366,7 @@ Each item below would be a new default method under its own name, or a new
 - **Pipeline-statistics and binary-occlusion queries**, and predication.
   `QueryKind` is `#[non_exhaustive]`, so a kind can be added; its results
   need their own layout.
-- **Texture tile shapes and mip tails.** A texture region is in tiles of the
-  texture's 64 KiB shape. Reporting the shape, and mapping the packed mips
-  smaller than one tile, need a tiling query and a mip-tail region.
+- **Reserved depth, multisampled and 3D textures** (section 4.5).
 - **Residency feedback** (sampler feedback, `sparseResidency` reads in
   shaders), which belongs with the shader side.
 
@@ -328,7 +403,7 @@ capability's cases, and the portable oracle requires either the named
 - **A name typo is permanent.** A host checks the capability strings
   exactly, so `tests/growth.rs` asserts each one literally.
 - **The data model may be too small.** Section 5 is the escape hatch: a
-  missing piece is a new default method, never a change to one of the 17.
+  missing piece is a new default method, never a change to one of them.
 - **A host that sets a flag without overriding the methods** would claim a
   capability and refuse it. The portable conformance cases a V6 slice adds
   catch that.
