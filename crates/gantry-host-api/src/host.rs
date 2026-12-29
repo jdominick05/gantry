@@ -60,9 +60,9 @@
 
 use crate::command::{
     Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, CommandListKind,
-    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs,
-    RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
-    TextureCopy, TextureResolve, VertexBufferView, Viewport,
+    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, FenceSignal, FenceWait,
+    IndexBufferView, IndirectArgs, RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use crate::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, TextureViewSlots,
@@ -83,7 +83,7 @@ use crate::resource::{
     BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements, SubresourceRange,
     TextureDesc, TextureViewDesc,
 };
-use crate::sparse::{TileMapping, TilePoolDesc};
+use crate::sparse::{SparseMemoryStats, TextureTiling, TileMapping, TilePoolDesc};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
 /// A neutral GPU host: the one seam every runtime adapter implements.
@@ -668,8 +668,12 @@ pub trait HostGpu: Send + Sync {
     /// [`HostGpu::update_tile_mappings`] maps them.
     ///
     /// The result is an ordinary [`TextureId`], released with
-    /// [`HostGpu::destroy_texture`]. Requires [`Features::sparse_resources`];
-    /// the default answers `Unsupported("sparse resources")`.
+    /// [`HostGpu::destroy_texture`]. Only the textures
+    /// [`check_reserved_texture`](crate::sparse::check_reserved_texture)
+    /// accepts can be reserved, and only in a format and usage the device has
+    /// 64 KiB tiles for; the others are `Unsupported("sparse textures")`.
+    /// Requires [`Features::sparse_textures`]; the default answers
+    /// `Unsupported("sparse resources")`.
     fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
         let _ = desc;
         Err(crate::GpuError::Unsupported("sparse resources"))
@@ -677,7 +681,8 @@ pub trait HostGpu: Send + Sync {
 
     /// Allocate a pool of tile memory.
     ///
-    /// Requires [`Features::sparse_resources`]; the default answers
+    /// Requires [`Features::sparse_textures`] or
+    /// [`Features::sparse_resources`]; the default answers
     /// `Unsupported("sparse resources")`.
     fn create_tile_pool(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId> {
         let _ = desc;
@@ -687,8 +692,9 @@ pub trait HostGpu: Send + Sync {
     /// Release a tile pool. A no-op for an unknown or destroyed id, which is
     /// every id on a host that cannot create one.
     ///
-    /// The caller must have unmapped, or destroyed, every resource tile that
-    /// still points into the pool, and waited for the work that used them.
+    /// Tiles may still map into the pool: the host keeps its memory until the
+    /// last such mapping is gone and the work submitted before has finished.
+    /// No new mapping may name the pool.
     fn destroy_tile_pool(&self, pool: TilePoolId) {
         let _ = pool;
     }
@@ -698,9 +704,11 @@ pub trait HostGpu: Send + Sync {
     /// This is a queue operation, not a recording, ordered with
     /// [`HostGpu::submit`]: work submitted earlier sees the old mappings and
     /// work submitted later sees the new ones. A later mapping of the same
-    /// tile replaces an earlier one. Requires
-    /// [`Features::sparse_resources`]; the default answers
-    /// `Unsupported("sparse resources")`.
+    /// tile replaces an earlier one. All of them apply or none.
+    /// [`TileTable::apply`](crate::sparse::TileTable::apply) holds the
+    /// refusals every host shares. Requires [`Features::sparse_textures`] for
+    /// texture regions and [`Features::sparse_resources`] for buffer regions;
+    /// the default answers `Unsupported("sparse resources")`.
     fn update_tile_mappings(&self, mappings: &[TileMapping]) -> GpuResult<()> {
         let _ = mappings;
         Err(crate::GpuError::Unsupported("sparse resources"))
@@ -1261,5 +1269,45 @@ pub trait HostGpu: Send + Sync {
     fn texture_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
         let _ = view;
         Err(crate::GpuError::Unsupported("texture view slots"))
+    }
+
+    // ── reserved textures ────────────────────────────────────────────────────
+
+    /// How a reserved texture is divided into tiles. A texture that is not
+    /// reserved is [`GpuError::InvalidHandle`](crate::GpuError::InvalidHandle).
+    ///
+    /// Requires [`Features::sparse_textures`]; the default answers
+    /// `Unsupported("sparse textures")`.
+    fn texture_tiling(&self, texture: TextureId) -> GpuResult<TextureTiling> {
+        let _ = texture;
+        Err(crate::GpuError::Unsupported("sparse textures"))
+    }
+
+    /// [`HostGpu::update_tile_mappings`] ordered with fences: the mappings
+    /// apply after `wait`, and `signal` is set once they are in effect.
+    ///
+    /// The order with [`HostGpu::submit`] holds as well: work submitted before
+    /// the call sees the old mappings and work submitted after it the new
+    /// ones. `wait` and `signal` follow the rules of a submission's. An empty
+    /// `mappings` still waits and signals.
+    ///
+    /// Requires [`Features::sparse_textures`]; the default answers
+    /// `Unsupported("sparse textures")`.
+    fn update_tile_mappings_fenced(
+        &self,
+        mappings: &[TileMapping],
+        wait: Option<FenceWait>,
+        signal: Option<FenceSignal>,
+    ) -> GpuResult<()> {
+        let _ = (mappings, wait, signal);
+        Err(crate::GpuError::Unsupported("sparse textures"))
+    }
+
+    /// Bytes of the live reserved textures and tile pools.
+    ///
+    /// Requires [`Features::sparse_textures`]; the default answers
+    /// `Unsupported("sparse textures")`.
+    fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats> {
+        Err(crate::GpuError::Unsupported("sparse textures"))
     }
 }
