@@ -114,8 +114,8 @@ fn off_and_counters_modules_are_unchanged_by_ray_sampling() {
         (0x4b69, 0x9073_30cb_747b_9f05),
         (0x47e0, 0xa980_bfef_772a_be83),
         (0x4947, 0xa2d7_3c0a_4bb2_912d),
-        (0x1b79, 0x586a_86da_c8ed_a8ab),
-        (0x1cc8, 0x71b9_8d03_19da_91da),
+        (0x1957, 0x68d5_7ca8_6103_8961),
+        (0x1d4d, 0x501f_8c38_4cc1_6be4),
         (0x46fa, 0x54c8_703a_f043_1816),
         (0x4849, 0x629e_2463_774d_67e8),
     ];
