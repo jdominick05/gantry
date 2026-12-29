@@ -1,10 +1,10 @@
 //! VALU half-word faithfulness propagation and DPP operand checks.
 
+use super::super::alu_spec::Ty;
 use super::faithful::{
     FaithfulMeta, HalfFaithful, HelperFaithful, is_mask_operand, is_wave_reduction_op,
     reg_pair_in_masks, scalar_data_ok, scalar_op_in_masks, valu_write_shape,
 };
-use super::super::alu_spec::Ty;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
 use std::collections::HashMap;
@@ -71,18 +71,6 @@ fn cndmask_pred_branch_scopes(
                         .and_then(|c| inst.read(Reg::S(c)))
                         .is_some_and(|hi| meta.wqm.pair_hi.get(&lo) == Some(&hi))
             }),
-        Some(Operand::Const(251)) => inst.read(Reg::S(crate::ir::VCC)).filter(|&lo| {
-            !meta.program.wave64
-                || inst
-                    .read(Reg::S(crate::ir::VCC + 1))
-                    .is_some_and(|hi| meta.wqm.pair_hi.get(&lo) == Some(&hi))
-        }),
-        Some(Operand::Const(252)) => inst.read(Reg::S(crate::ir::EXEC)).filter(|&lo| {
-            !meta.program.wave64
-                || inst
-                    .read(Reg::S(crate::ir::EXEC + 1))
-                    .is_some_and(|hi| meta.wqm.pair_hi.get(&lo) == Some(&hi))
-        }),
         Some(_) => None,
         None => inst.read(Reg::S(crate::ir::VCC)).filter(|&lo| {
             !meta.program.wave64

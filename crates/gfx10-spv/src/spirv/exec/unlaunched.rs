@@ -799,13 +799,16 @@ fn run_unlaunched_pass(
         }
         if high
             && let Some(hi) = exec_hi_override
-            && (matches!(*op, Operand::Const(252))
-                || matches!(
-                    *op,
-                    Operand::Scalar { code, dwords: 2 } if code == crate::ir::EXEC
-                ))
+            && matches!(
+                *op,
+                Operand::Scalar { code, dwords: 2 } if code == crate::ir::EXEC
+            )
         {
             return Some(Some(hi));
+        }
+        // A flag's bits are those of 0 or 1, not those of its mask.
+        if super::super::mask_flag(op) {
+            return Some(Some(UnlaunchedBits::Unknown));
         }
         // An inline integer constant's dword: all-zero bits are provably
         // zero at every unlaunched position, all-ones likewise; a mixed
@@ -830,21 +833,6 @@ fn run_unlaunched_pass(
                 }
             }
             Operand::Scalar { code, dwords: 1 } if !high => inst.read(Reg::S(code)),
-            Operand::Const(252) => {
-                if high {
-                    inst.read(Reg::S(crate::ir::EXEC + 1))
-                        .or_else(|| inst.read(Reg::S(crate::ir::EXEC)))
-                } else {
-                    inst.read(Reg::S(crate::ir::EXEC))
-                }
-            }
-            Operand::Const(251) => {
-                if high {
-                    inst.read(Reg::S(crate::ir::VCC + 1))
-                } else {
-                    inst.read(Reg::S(crate::ir::VCC))
-                }
-            }
             _ => None,
         };
         reg.map(|val| {
@@ -884,8 +872,6 @@ fn run_unlaunched_pass(
         }
         let reg = match *op {
             Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
-            Operand::Const(252) => inst.read(Reg::S(crate::ir::EXEC)),
-            Operand::Const(251) => inst.read(Reg::S(crate::ir::VCC)),
             _ => return Some(UnlaunchedBits::Unknown),
         };
         reg.map_or(Some(UnlaunchedBits::Unknown), |val| {
@@ -1939,9 +1925,9 @@ pub(in crate::spirv) fn unlaunched_mask_state_with_fills(
     state
 }
 
+/// Whether `op` is EXEC itself; `execz` (252) is a flag about it.
 fn is_exec_operand(op: Option<&Operand>, expected_dwords: u8) -> bool {
     match op {
-        Some(Operand::Const(252)) => true,
         Some(Operand::Scalar { code, dwords }) => {
             *code == crate::ir::EXEC && *dwords == expected_dwords
         }

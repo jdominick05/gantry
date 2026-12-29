@@ -1586,9 +1586,7 @@ impl PcRelPlan {
                                 Some(Operand::Scalar { code, .. }) if code != NULL => {
                                     inst.read(Reg::S(code)).and_then(read_carry)
                                 }
-                                Some(Operand::Const(251)) | None => {
-                                    inst.read(Reg::S(crate::ir::VCC)).and_then(read_carry)
-                                }
+                                None => inst.read(Reg::S(crate::ir::VCC)).and_then(read_carry),
                                 _ => None,
                             };
                             let (computed, src_exec) = if carry_is_pc {

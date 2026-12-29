@@ -708,8 +708,6 @@ pub(in crate::spirv::helper_lane) fn compute_helper_faithful(
                                         mask_op.is_some_and(|op| {
                                             let (code, dwords) = match *op {
                                                 Operand::Scalar { code, dwords } => (code, dwords),
-                                                Operand::Const(251) => (crate::ir::VCC, 2),
-                                                Operand::Const(252) => (crate::ir::EXEC, 2),
                                                 _ => return false,
                                             };
                                             if dwords != 2 {

@@ -614,7 +614,6 @@ pub(super) fn compute_nonempty_exec(
                         } else {
                             let (code, dwords) = match *op {
                                 Operand::Scalar { code, dwords } if code != NULL => (code, dwords),
-                                Operand::Const(252) => (crate::ir::EXEC, 2),
                                 _ => return false,
                             };
                             if program.wave64 && dwords != 2 {

@@ -459,25 +459,6 @@ pub(in crate::spirv::emit_stage) fn mask_scc_exec_class(
                     lo_class
                 }
             }
-            Some(Operand::Const(code @ (251 | 252))) => {
-                let reg = if code == 251 {
-                    crate::ir::VCC
-                } else {
-                    crate::ir::EXEC
-                };
-                let Some(lo) = inst.read(Reg::S(reg)) else {
-                    return ExecClass::Unsafe;
-                };
-                let lo_class = classes.class_of(lo);
-                if wave64 {
-                    let Some(hi) = inst.read(Reg::S(reg + 1)) else {
-                        return ExecClass::Unsafe;
-                    };
-                    combine_exec_classes(lo_class, classes.class_of(hi))
-                } else {
-                    lo_class
-                }
-            }
             _ => ExecClass::Unsafe,
         };
     }

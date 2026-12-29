@@ -88,8 +88,6 @@ pub(in crate::spirv) fn exec_known_nonzero(
     let read_pair_key_and_code = |inst: &Inst, op: &Operand| -> Option<(u8, u8, MaskKey)> {
         let (code, dwords) = match *op {
             Operand::Scalar { code, dwords } => (code, dwords),
-            Operand::Const(251) => (crate::ir::VCC, 2),
-            Operand::Const(252) => (crate::ir::EXEC, 2),
             _ => return None,
         };
         if wave64 && dwords != 2 {
@@ -301,7 +299,6 @@ pub(in crate::spirv) fn exec_known_nonzero(
             let op_is_nz = |op: &Operand| -> bool {
                 is_all_ones_op(op) || read_pair_key(inst, op).is_some_and(|k| {
                     is_mask_nz(&masks, k)
-                        || (matches!(*op, Operand::Const(252)) && exec_in_nz)
                         || (matches!(*op, Operand::Scalar { code, .. } if code == crate::ir::EXEC)
                             && exec_in_nz)
                 })
@@ -323,7 +320,9 @@ pub(in crate::spirv) fn exec_known_nonzero(
                             SaveExecOp::Or => exec_in_nz || first_op_nz,
                             SaveExecOp::And => {
                                 (exec_in_nz && src.first().is_some_and(is_all_ones_op))
-                                    || (all_active_is_full_wave && exec_in_all_active && first_op_nz)
+                                    || (all_active_is_full_wave
+                                        && exec_in_all_active
+                                        && first_op_nz)
                             }
                             SaveExecOp::OrN1 => exec_in_nz || src.first().is_some_and(is_zero_op),
                             _ => false,

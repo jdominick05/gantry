@@ -1,13 +1,13 @@
 //! Pixel-stage `EXEC` execution-class (`ExecClass`) and `HelperUniform` analyses.
 
-use super::faithful::{HelperFaithful, compute_helper_faithful};
 use super::super::alu_spec::Ty;
 use super::super::exec::{
     UnlaunchedMaskState, is_vcc_compare, pruned_greatest_fixpoint,
     readlane_tainted_values_excluding, scalar_operand_value, uniform_mov_k, unlaunched_mask_state,
 };
-use super::super::wqm::WqmState;
 use super::super::is_exec_reg;
+use super::super::wqm::WqmState;
+use super::faithful::{HelperFaithful, compute_helper_faithful};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -90,7 +90,11 @@ impl FragmentExecClasses {
         self
     }
 
-    pub(in crate::spirv) fn exec_class_at(&self, program: &Program, site: (usize, usize)) -> ExecClass {
+    pub(in crate::spirv) fn exec_class_at(
+        &self,
+        program: &Program,
+        site: (usize, usize),
+    ) -> ExecClass {
         exec_class_at(program, &self.classes, &self.entry_classes, site.0, site.1)
     }
 
@@ -388,7 +392,9 @@ fn exec_classes(
                     || inst
                         .read(Reg::S(crate::ir::EXEC + 1))
                         .is_some_and(|v| premise.contains(&v)));
-            if name.starts_with("v_cmpx_") || is_vcc_compare(inst) || super::super::wide::is_carry_op(name)
+            if name.starts_with("v_cmpx_")
+                || is_vcc_compare(inst)
+                || super::super::wide::is_carry_op(name)
             {
                 if helper_exec_in {
                     for &(reg, written) in &inst.writes {
@@ -405,12 +411,6 @@ fn exec_classes(
             let helper_src_in = |i: usize| {
                 let (code, dwords) = match src.get(i).copied() {
                     Some(Operand::Scalar { code, dwords }) => (code, dwords),
-                    Some(Operand::Const(251)) => {
-                        (crate::ir::VCC, if program.wave64 { 2 } else { 1 })
-                    }
-                    Some(Operand::Const(252)) => {
-                        (crate::ir::EXEC, if program.wave64 { 2 } else { 1 })
-                    }
                     _ => return false,
                 };
                 let lo_ok = inst
@@ -474,12 +474,14 @@ fn exec_classes(
                     }
                 }
                 _ if super::super::exec::saveexec_op(inst.name()).is_some() => {
-                    let (op, _) = super::super::exec::saveexec_op(inst.name()).expect("checked above");
+                    let (op, _) =
+                        super::super::exec::saveexec_op(inst.name()).expect("checked above");
                     let exec_new = match op {
                         super::super::exec::SaveExecOp::And => {
                             helper_exec_in || helper_src_in(0) || is_zero(0)
                         }
-                        super::super::exec::SaveExecOp::Or | super::super::exec::SaveExecOp::Xor => {
+                        super::super::exec::SaveExecOp::Or
+                        | super::super::exec::SaveExecOp::Xor => {
                             helper_exec_in && (helper_src_in(0) || is_zero(0))
                         }
                         super::super::exec::SaveExecOp::AndN1 => helper_exec_in || is_all_ones(0),
@@ -640,7 +642,8 @@ fn exec_classes(
                     }
                 }
                 _ if super::super::exec::saveexec_op(inst.name()).is_some() => {
-                    let (op, _) = super::super::exec::saveexec_op(inst.name()).expect("checked above");
+                    let (op, _) =
+                        super::super::exec::saveexec_op(inst.name()).expect("checked above");
                     let exec_new = op == super::super::exec::SaveExecOp::And
                         && old_in
                         && (src_in(0) || is_all_ones(0));

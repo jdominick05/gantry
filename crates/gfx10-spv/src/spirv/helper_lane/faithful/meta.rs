@@ -163,24 +163,6 @@ impl<'a> FaithfulMeta<'a> {
                                     (wqm.pair_hi.get(&lo) == Some(&hi)).then_some(lo)
                                 }
                             }
-                            Operand::Const(251) => {
-                                let lo = inst.read(Reg::S(crate::ir::VCC))?;
-                                if !program.wave64 {
-                                    Some(lo)
-                                } else {
-                                    let hi = inst.read(Reg::S(crate::ir::VCC + 1))?;
-                                    (wqm.pair_hi.get(&lo) == Some(&hi)).then_some(lo)
-                                }
-                            }
-                            Operand::Const(252) => {
-                                let lo = inst.read(Reg::S(crate::ir::EXEC))?;
-                                if !program.wave64 {
-                                    Some(lo)
-                                } else {
-                                    let hi = inst.read(Reg::S(crate::ir::EXEC + 1))?;
-                                    (wqm.pair_hi.get(&lo) == Some(&hi)).then_some(lo)
-                                }
-                            }
                             _ => None,
                         });
                         if let Some(sv) = copied
@@ -329,8 +311,6 @@ impl<'a> FaithfulMeta<'a> {
         let lo_val = |inst: &Inst, src: &[Operand], i: usize| -> Option<Value> {
             let code = match src.get(i).copied() {
                 Some(Operand::Scalar { code, dwords }) if !program.wave64 || dwords == 2 => code,
-                Some(Operand::Const(251)) => crate::ir::VCC,
-                Some(Operand::Const(252)) => crate::ir::EXEC,
                 _ => return None,
             };
             let lo = inst.read(Reg::S(code))?;
