@@ -650,7 +650,7 @@ and enforced in `gfx10-spv/src/spirv/emit_stage/memory.rs`. In summary:
   through it returns 0, a store or atomic does nothing and a returning atomic
   gives 0. The base is tested, not the address. This covers every V# access
   whatever its record count, `s_load*` with no register offset, `global_*` with
-  no SGPR pair or no lane register, and static sampler table reads.
+  no SGPR pair, and static sampler table reads.
 - A raw pointer pair with a register offset is not tested: a zero pair and a
   whole address in the register is a legal way to address memory. A software
   BVH node is skipped only at address 0 itself, because a descriptor base of 0
