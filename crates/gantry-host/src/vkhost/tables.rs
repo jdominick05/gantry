@@ -15,6 +15,7 @@ use super::commands::{Fences, List, Registry, Used};
 use super::heaps::{range_live, Heaps};
 use super::pipelines::{TextureSet, VkPipeline};
 use super::placed::VkBuffer;
+use super::pool_cache::CommandPoolCache;
 use super::present::VkSwapchain;
 use super::queries::Queries;
 use super::roots::Roots;
@@ -415,6 +416,25 @@ impl VkHost {
         self.lists_read().get(list).cloned()
     }
 
+    pub(super) fn command_pools_lock(&self) -> MutexGuard<'_, CommandPoolCache<VkList>> {
+        self.command_pools
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(super) fn sync_pools_min_in_flight(&self, cache: &CommandPoolCache<VkList>) {
+        self.command_pools_min_in_flight
+            .store(cache.min_in_flight(), Ordering::Release);
+    }
+
+    pub(super) fn note_other_retired(&self, value: u64) {
+        self.other_retired_min.fetch_min(value, Ordering::SeqCst);
+    }
+
+    pub(super) fn is_device_lost(&self) -> bool {
+        self.fault_reported.load(Ordering::Acquire)
+    }
+
     pub(super) fn roots_read(&self) -> RwLockReadGuard<'_, Roots<SignaturePayload, VkPipeline>> {
         self.roots
             .read()
@@ -559,12 +579,19 @@ impl VkHost {
     /// Per Vulkan spec, `vkGetSemaphoreCounterValue` needs no external
     /// synchronization on the semaphore.
     pub(super) fn poll_timeline_completed(&self) -> u64 {
-        let observed = unsafe {
+        let observed = match unsafe {
             self.context
                 .device
                 .get_semaphore_counter_value(self.timeline_semaphore)
-        }
-        .unwrap_or(0);
+        } {
+            Ok(value) => value,
+            Err(err) => {
+                if err == vk::Result::ERROR_DEVICE_LOST {
+                    self.report_device_lost("timeline");
+                }
+                0
+            }
+        };
         let prev = self.last_completed.fetch_max(observed, Ordering::AcqRel);
         prev.max(observed)
     }
@@ -572,10 +599,15 @@ impl VkHost {
     /// The host-timeline value the GPU has finished, or 0 when the device
     /// cannot say; a 0 only keeps a retired object waiting longer.
     pub(super) fn completed(&self, submission: &Submission) -> u64 {
-        let observed = submission
-            .timeline
-            .completed(&self.context.device)
-            .unwrap_or(0);
+        let observed = match submission.timeline.completed(&self.context.device) {
+            Ok(value) => value,
+            Err(err) => {
+                if err.downcast_ref::<vk::Result>() == Some(&vk::Result::ERROR_DEVICE_LOST) {
+                    self.report_device_lost("timeline");
+                }
+                0
+            }
+        };
         let prev = self.last_completed.fetch_max(observed, Ordering::AcqRel);
         prev.max(observed)
     }

@@ -40,6 +40,7 @@ use super::heaps::{
     texture_record_shaped_formatted, Heap, Names, Record,
 };
 use super::pipelines::{push, TextureSet};
+use super::pool_cache::CMD_PUSH_BYTES;
 use super::roots::{check_sampler_for_device, heap_pair, SetSlot};
 use super::scrub::HeapMemory;
 use super::textures::{check_image_slot, check_storage_image_slot};
@@ -235,6 +236,9 @@ impl VkHost {
                 }
                 let uses = replaced.iter().filter_map(Record::sampler_slot);
                 set.retire(device, uses.map(SetSlot::Record), last, completed);
+                if set.has_retired() {
+                    self.note_other_retired(completed.saturating_add(1));
+                }
             }
             return written;
         }
@@ -441,6 +445,9 @@ impl VkHost {
                 set.note_record(heap, first + at as u32, slot, memory);
             }
             set.retire(device, uses.map(SetSlot::Record), last, completed);
+            if set.has_retired() {
+                self.note_other_retired(completed.saturating_add(1));
+            }
         }
         written
     }
@@ -633,6 +640,9 @@ impl VkHost {
         self.bump_range_epoch();
         if let Some(set) = set.as_deref_mut() {
             set.retire(device, uses.map(SetSlot::Record), last, completed);
+            if set.has_retired() {
+                self.note_other_retired(completed.saturating_add(1));
+            }
         }
         written
     }
@@ -701,6 +711,7 @@ impl VkHost {
         );
         drop(roots);
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_PUSH_BYTES);
         Ok(())
     }
 
@@ -756,6 +767,7 @@ impl VkHost {
                 &entry.list.root.shadow[written],
             );
             drop(roots);
+            entry.list.note_recorded_bytes(CMD_PUSH_BYTES);
         }
         let used: Vec<Used> = heaps.iter().map(|&id| Used::Heap(id)).collect();
         entry.list.uses(&used);
