@@ -4754,6 +4754,12 @@ struct ElsePhi {
     before: Option<u32>,
     /// Inserted at the start of the `else` body.
     in_else: Option<u32>,
+    /// Inserted between the saveexec and the branch over `then`.
+    before_skip: Option<u32>,
+    /// Inserted where that branch lands, ahead of the inversion.
+    before_invert: Option<u32>,
+    /// Inserted between the inversion and the branch over `else`.
+    after_invert: Option<u32>,
 }
 
 impl ElsePhi {
@@ -4765,6 +4771,9 @@ impl ElsePhi {
             invert: 0x8000_0000 | (andn2 << 23) | (exec << 16) | (126 << 8) | 12,
             before: None,
             in_else: None,
+            before_skip: None,
+            before_invert: None,
+            after_invert: None,
         }
     }
 
@@ -4782,14 +4791,13 @@ impl ElsePhi {
             0x7C00_0000 | (0xC4 << 17) | 1,
         ];
         w.extend(self.before);
-        w.extend([
-            sop1(saveexec, 12, 106),
-            self.skip | 2,
-            sop1(mov, 6, 12),
-            v_mov_const(1, 129),
-            self.invert,
-            0xBF88_0000 | body,
-        ]);
+        w.push(sop1(saveexec, 12, 106));
+        w.extend(self.before_skip);
+        w.extend([self.skip | 2, sop1(mov, 6, 12), v_mov_const(1, 129)]);
+        w.extend(self.before_invert);
+        w.push(self.invert);
+        w.extend(self.after_invert);
+        w.push(0xBF88_0000 | body);
         w.extend(self.in_else);
         w.extend([
             v_mov_const(1, 130),
@@ -4932,4 +4940,68 @@ fn pointer_arm_of_a_mask_phi_stays_refused_unless_provably_dead() {
         "heap pointer read as data",
         "scalar branch over `then`"
     );
+}
+
+/// Every step of the proof reads both halves of a mask: a rewrite of either
+/// one between two steps keeps the refusal.
+#[test]
+fn pointer_arm_of_a_mask_phi_stays_refused_after_a_half_of_exec_is_rewritten() {
+    use crate::spirv::{HeapBinding, HeapKind};
+
+    let root = RootBlock::layout(
+        &[
+            RootShape::Heap(HeapKind::Resource),
+            RootShape::Constants(1),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("root");
+    let bindings = [
+        (6u8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+    // s_mov_b32 exec_lo, 0 and s_mov_b32 exec_hi, 0.
+    for (half, code) in [("lo", 126), ("hi", 127)] {
+        let write = Some(sop1(0x03, code, 128));
+        for (place, shape) in [
+            (
+                "before the saveexec",
+                ElsePhi {
+                    before: write,
+                    ..ElsePhi::new(true)
+                },
+            ),
+            (
+                "before the skip",
+                ElsePhi {
+                    before_skip: write,
+                    ..ElsePhi::new(true)
+                },
+            ),
+            (
+                "before the inversion",
+                ElsePhi {
+                    before_invert: write,
+                    ..ElsePhi::new(true)
+                },
+            ),
+            (
+                "after the inversion",
+                ElsePhi {
+                    after_invert: write,
+                    ..ElsePhi::new(true)
+                },
+            ),
+        ] {
+            let prog = build(&shape.words(), true);
+            assert_eq!(
+                root_refusal(&prog, &thread_id_io(&prog), &root, &bindings),
+                "heap pointer read as data",
+                "{half} {place}"
+            );
+        }
+    }
 }

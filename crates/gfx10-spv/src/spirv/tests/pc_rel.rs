@@ -7308,6 +7308,10 @@ struct SentinelKill {
     read_first: bool,
     /// Leave `v2` alone under the tested mask.
     no_write: bool,
+    /// Inserted between the test and the branch over the write.
+    after_test: Option<u32>,
+    /// Inserted between that branch and the write.
+    before_write: Option<u32>,
 }
 
 impl SentinelKill {
@@ -7350,8 +7354,10 @@ impl SentinelKill {
         } else {
             0x7DA4_08C1
         });
+        w.extend(self.after_test);
         let test = w.len();
         w.push(0xBF88_0000); // s_cbranch_execz .L_join
+        w.extend(self.before_write);
         if self.read_first {
             w.push(vop1(0x01, 9, 256 + 2)); // v9 = v2
         }
@@ -7441,6 +7447,38 @@ fn sentinel_kill_stays_refused_unless_it_covers_every_pointer_lane() {
         for wave64 in [false, true] {
             eprintln!("{case} wave64={wave64}");
             assert_refusal_cfg(&words, 2, wave64, "pc pointer read as data");
+        }
+    }
+}
+
+/// The mask a sentinel test leaves covers the pointer lanes as a whole: a
+/// rewrite of either half before its use keeps the refusal.
+#[test]
+fn sentinel_kill_stays_refused_after_a_half_of_exec_is_rewritten() {
+    // s_mov_b32 exec_lo, 0 and s_mov_b32 exec_hi, 0.
+    for (half, code, waves) in [("lo", 126, &[false, true][..]), ("hi", 127, &[true][..])] {
+        let write = Some(s_mov_const(code, 128));
+        for (place, variant) in [
+            (
+                "after the test",
+                SentinelKill {
+                    after_test: write,
+                    ..SentinelKill::default()
+                },
+            ),
+            (
+                "before the write",
+                SentinelKill {
+                    before_write: write,
+                    ..SentinelKill::default()
+                },
+            ),
+        ] {
+            let (words, _) = variant.words(&[0; 4]);
+            for &wave64 in waves {
+                eprintln!("{half} {place} wave64={wave64}");
+                assert_refusal_cfg(&words, 2, wave64, "pc pointer read as data");
+            }
         }
     }
 }

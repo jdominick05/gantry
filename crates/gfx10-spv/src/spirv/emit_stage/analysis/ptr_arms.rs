@@ -98,7 +98,9 @@ fn skips_the_consumer(
     let block = &program.blocks[bi];
     let pred = *block.preds.get(position)?;
     let exec = Reg::S(crate::ir::EXEC);
+    // Each step reads or writes a whole mask: check every half of it.
     let lanes: &[u8] = if program.wave64 { &[0, 1] } else { &[0] };
+    let half_of_exec = |half: u8| Reg::S(crate::ir::EXEC + half);
     let (andn2, saveexec) = if program.wave64 {
         ("s_andn2_b64", "s_and_saveexec_b64")
     } else {
@@ -127,6 +129,12 @@ fn skips_the_consumer(
         .iter()
         .find(|i| i.write(exec) == Some(tested))
         .filter(|i| i.name() == andn2)?;
+    // Nothing may rewrite either half between the andn2 and the branch.
+    for &half in lanes {
+        if branch.read(half_of_exec(half))? != not.write(half_of_exec(half))? {
+            return None;
+        }
+    }
     let Fields::Sop { src, .. } = &not.fields else {
         return None;
     };
@@ -175,9 +183,10 @@ fn skips_the_consumer(
         return None;
     };
     for &half in lanes {
-        let zero = from_pred(not.read(Reg::S(crate::ir::EXEC + half))?)?;
+        let zero = from_pred(not.read(half_of_exec(half))?)?;
         let mask = from_pred(not.read(Reg::S(saved + half))?)?;
-        if save.write(Reg::S(crate::ir::EXEC + half)) != Some(zero)
+        if skip.read(half_of_exec(half))? != zero
+            || save.write(half_of_exec(half)) != Some(zero)
             || save.write(Reg::S(dst + half)) != Some(mask)
         {
             return None;
