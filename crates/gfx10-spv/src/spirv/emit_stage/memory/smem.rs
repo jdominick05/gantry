@@ -85,20 +85,8 @@ impl StageEmit<'_> {
             return self
                 .smem_pc_rel_load(writer, defined, inst, *base, soffset, *smem, dwords, offset);
         }
-        let (mut address, alone) =
+        let mut address =
             self.smem_address(writer, defined, inst, *base, soffset, *smem, offset)?;
-        // With no register offset a base of 0 names nothing, and the guarded
-        // load helper skips the access and returns 0.
-        let guarded = match alone {
-            Some(base) => {
-                let function = self.guarded_load.ok_or(ShaderError::Unsupported {
-                    offset,
-                    what: "guarded load helper",
-                })?;
-                Some((function, self.bound_base(writer, base)?))
-            }
-            None => None,
-        };
         let four = *self.u32_constants.get(&4).ok_or(ShaderError::Unsupported {
             offset,
             what: "four",
@@ -106,23 +94,10 @@ impl StageEmit<'_> {
         let four64 = writer.id();
         writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
         for i in 0..dwords {
-            let loaded = match guarded {
-                Some((function, bound)) => {
-                    let loaded = writer.id();
-                    writer.op(
-                        OP_FUNCTION_CALL,
-                        &[self.u32_type, loaded, function, address, bound],
-                    );
-                    loaded
-                }
-                None => {
-                    let pointer = writer.id();
-                    writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
-                    let loaded = writer.id();
-                    writer.op(OP_LOAD, &[self.u32_type, loaded, pointer, 2, 4]);
-                    loaded
-                }
-            };
+            let pointer = writer.id();
+            writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
+            let loaded = writer.id();
+            writer.op(OP_LOAD, &[self.u32_type, loaded, pointer, 2, 4]);
             let (_, value) = inst.writes[i];
             self.copy_value(writer, value, loaded, Ty::U32, offset)?;
             defined.insert(value);

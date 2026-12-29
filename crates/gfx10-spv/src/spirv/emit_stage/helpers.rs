@@ -58,7 +58,7 @@ struct GuardedSiteCounts {
 }
 
 impl GuardedSiteCounts {
-    fn count(program: &Program, heap_base: impl Fn(&Inst) -> bool) -> Self {
+    fn count(program: &Program) -> Self {
         let mut c = Self::default();
         for block in &program.blocks {
             for inst in &block.insts {
@@ -70,10 +70,6 @@ impl GuardedSiteCounts {
                 }
                 if let Some(d) = crate::spirv::pc_rel::smem_load_dwords(name) {
                     c.heap_load_dword += d;
-                    // A plain or table load calls the guarded load instead.
-                    if !heap_base(inst) && super::memory::base_only(inst) {
-                        c.guarded_load += d;
-                    }
                     continue;
                 }
                 if let Some(g) = parse_global(name) {
@@ -136,13 +132,7 @@ impl StageEmit<'_> {
         packed_float: bool,
     ) -> Result<(), ShaderError> {
         let sites = if self.helper_inline_policy == HelperInlinePolicy::InlineEligible {
-            GuardedSiteCounts::count(self.program, |inst| {
-                matches!(&inst.fields, Fields::Smem { base: Operand::Scalar { code, .. }, .. }
-                if inst.read(Reg::S(*code)).is_some_and(|value| matches!(
-                    self.root_ptrs.get(&value),
-                    Some(PtrClass::Heap(_) | PtrClass::HeapHi(_))
-                )))
-            })
+            GuardedSiteCounts::count(self.program)
         } else {
             GuardedSiteCounts::default()
         };

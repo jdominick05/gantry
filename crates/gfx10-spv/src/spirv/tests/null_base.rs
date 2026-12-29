@@ -153,28 +153,6 @@ fn a_buffer_store_or_atomic_through_a_null_base_does_nothing() {
     }
 }
 
-#[test]
-fn a_scalar_load_through_a_null_pointer_returns_zero() {
-    // s_load_dwordx2 s[8:9], s[0:1], null offset:16
-    let words = [
-        V_ZERO,
-        0xF404_0200,
-        0xFA00_0010,
-        0x7E08_0208, // v_mov_b32 v4, s8
-        0x7E0A_0209, // v_mov_b32 v5, s9
-        out(4, 0)[0],
-        out(4, 0)[1],
-        out(5, 4)[0],
-        out(5, 4)[1],
-        S_ENDPGM,
-    ];
-    let memory = run("null_s_load", &words, 0, 0);
-    assert_eq!(outputs(&memory, 2), [0; 2]);
-
-    let memory = run("null_s_load", &words, TABLE, 0);
-    assert_eq!(outputs(&memory, 2), [1004, 1005]);
-}
-
 /// A `global_*` access at byte offset 16. `saddr` 0 is the pair `s[0:1]` plus
 /// the offset register `addr`; 0x7D is no pair, and then `addr` names a
 /// 64-bit VGPR pointer.
@@ -248,18 +226,15 @@ fn a_global_store_or_atomic_through_a_null_pointer_does_nothing() {
 #[test]
 fn a_zero_pair_with_a_register_offset_still_reaches_the_address() {
     // s0:s1 = 0 ; s2 = the whole address.
-    // s_load_dword s8, s[0:1], s2
-    let mut words = vec![V_ZERO, 0xF400_0200, 0x0400_0000];
-    words.push(0x7E08_0208); // v_mov_b32 v4, s8
+    let mut words = vec![V_ZERO];
     words.push(0x7E02_0202); // v_mov_b32 v1, s2
     words.extend(global(0x0C, 1, 0, 5, 0, false)); // global_load_dword
     words.push(0x7E10_0287); // v_mov_b32 v8, 7
     words.extend(global(0x1C, 1, 8, 0, 0, false)); // global_store_dword
-    words.extend(out(4, 0));
-    words.extend(out(5, 4));
+    words.extend(out(5, 0));
     words.push(S_ENDPGM);
 
     let memory = run("zero_pair_offset", &words, 0, LOW as u32);
-    assert_eq!(outputs(&memory, 2), [2000, 2004]);
+    assert_eq!(outputs(&memory, 1), [2004]);
     assert_eq!(memory[&(LOW + 16)], 7);
 }

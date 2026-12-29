@@ -186,30 +186,6 @@ pub(super) fn function_calls<'a>(insts: &'a [(u32, &'a [u32])]) -> Vec<&'a [u32]
         .collect()
 }
 
-/// The calls that skip an access through a base of 0: their last operand is
-/// `base != 0`. A guarded `s_load` is one such call per dword.
-pub(super) fn null_guarded_calls<'a>(insts: &'a [(u32, &'a [u32])]) -> Vec<&'a [u32]> {
-    let zero = u64_constant_id(insts, type_64(insts), 0);
-    function_calls(insts)
-        .into_iter()
-        .filter(|call| {
-            let allowed = call.last();
-            insts.iter().any(|(op, operands)| {
-                *op == OP_I_NOT_EQUAL && operands.get(1) == allowed && operands[3] == zero
-            })
-        })
-        .collect()
-}
-
-/// The result ids of the guarded `s_load` calls, in order: what
-/// [`physical_loads`] gives where the load is inline.
-pub(super) fn guarded_loads(insts: &[(u32, &[u32])]) -> Vec<u32> {
-    null_guarded_calls(insts)
-        .into_iter()
-        .map(|call| call[1])
-        .collect()
-}
-
 /// The `u32` value of the `OpConstant` an id names.
 pub(super) fn u32_constant_value(insts: &[(u32, &[u32])], ty: u32, id: u32) -> u32 {
     let operands = defined_by(insts, OP_CONSTANT, id).expect("a constant");

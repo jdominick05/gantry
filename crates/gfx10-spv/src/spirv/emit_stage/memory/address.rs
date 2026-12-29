@@ -1,23 +1,16 @@
 //! Address construction and buffer descriptor decoding helpers.
 use super::*;
 
-/// Whether only an immediate is added to the access's base: an `s_load` with
-/// no register offset, or a `global_*` with no SGPR pair (the VGPR pair is the
-/// base) or no lane register. A base of 0 is skipped only there: with a
-/// register offset, a zero pair and a whole address in the register is a legal
-/// way to address memory.
+/// Whether only an immediate is added to a `global_*` access's base: it has
+/// no SGPR pair, so the VGPR pair is the base. A base of 0 is skipped only
+/// there: a zero SGPR pair with a whole address in the lane register is a
+/// legal way to address memory.
 pub(in crate::spirv::emit_stage) fn base_only(inst: &Inst) -> bool {
-    match &inst.fields {
-        Fields::Smem {
-            soffset: Operand::Scalar { code, .. },
-            ..
-        } => *code == crate::gfx10::NULL,
-        Fields::Flat { saddr, addr, .. } => {
-            matches!(saddr, Some(Operand::Scalar { code, .. }) if *code == crate::gfx10::NULL)
-                || !matches!(addr, Some(Operand::Vector { .. }))
-        }
-        _ => false,
-    }
+    matches!(
+        &inst.fields,
+        Fields::Flat { saddr: Some(Operand::Scalar { code, .. }), .. }
+            if *code == crate::gfx10::NULL
+    )
 }
 
 impl StageEmit<'_> {
@@ -65,8 +58,7 @@ impl StageEmit<'_> {
     }
 
     /// 64-bit address of a global access, `saddr pair + vaddr + offset`, and
-    /// its base where no register is added to it: the SGPR pair with no lane
-    /// register, or the VGPR pair where there is no SGPR pair.
+    /// its base where there is no SGPR pair: the VGPR pair.
     ///
     /// `high_mask` is applied to the pair's high dword before it becomes the
     /// address's upper half. A V# packs its high 16 address bits in the low
@@ -152,7 +144,6 @@ impl StageEmit<'_> {
             if high_mask == Some(0xFFFF) {
                 address = self.sign_extend_48bit(writer, address, at)?;
             }
-            let pair = address;
 
             let lane = match addr {
                 Some(Operand::Vector { reg, .. }) => Some(*reg),
@@ -191,7 +182,7 @@ impl StageEmit<'_> {
                 writer.op(OP_IADD, &[self.u64_type, sum, address, lane64]);
                 address = sum;
             }
-            (lane.is_none().then_some(pair), address)
+            (None, address)
         };
         if offset != 0 {
             // The 12-bit immediate is a byte offset in the address space:
@@ -216,8 +207,7 @@ impl StageEmit<'_> {
     /// immediate is a signed byte offset; its low two bits are ignored, as
     /// the dword-aligned S_LOAD ignores them, and it is sign-extended to 64
     /// bits so a negative one borrows with the address. The register offset
-    /// is added. The second result is the base pair alone, where there is no
-    /// register offset.
+    /// is added.
     pub(super) fn smem_address(
         &self,
         writer: &mut Writer,
@@ -227,7 +217,7 @@ impl StageEmit<'_> {
         soffset: &Operand,
         immediate: i32,
         at: usize,
-    ) -> Result<(u32, Option<u32>), ShaderError> {
+    ) -> Result<u32, ShaderError> {
         let base_class = inst
             .read(Reg::S(base))
             .and_then(|value| self.root_ptrs.get(&value))
@@ -332,7 +322,6 @@ impl StageEmit<'_> {
             )?
             .0
         };
-        let base_address = address;
         let address = self.immediate_address(writer, address, immediate, at)?;
         let Operand::Scalar { code, .. } = soffset else {
             return Err(ShaderError::Unsupported {
@@ -343,7 +332,7 @@ impl StageEmit<'_> {
         // On GFX10 only SGPR_NULL means "no register offset". 0x7F is
         // exec_hi, which the mask check below refuses.
         if *code == crate::gfx10::NULL {
-            return Ok((address, Some(base_address)));
+            return Ok(address);
         }
         if is_exec_reg(Reg::S(*code)) {
             return Err(ShaderError::Unsupported {
@@ -391,7 +380,7 @@ impl StageEmit<'_> {
         writer.op(OP_U_CONVERT, &[self.u64_type, offset64, aligned]);
         let sum = writer.id();
         writer.op(OP_IADD, &[self.u64_type, sum, address, offset64]);
-        Ok((sum, None))
+        Ok(sum)
     }
 
     /// Join an SMEM immediate to an address. The immediate is a signed byte

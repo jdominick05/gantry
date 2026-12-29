@@ -655,13 +655,10 @@ fn the_s_sharp_decode_reads_the_slot_and_joins_the_sampled_image() {
         non_uniform.contains(&chains[0][3]),
         "the sampler slot parameter is decorated NonUniform"
     );
-    // The static sampler table reads are guarded load calls of their own.
-    let table_reads = null_guarded_calls(&insts);
     let sample_calls: Vec<&[u32]> = insts
         .iter()
         .filter(|(op, _)| *op == OP_FUNCTION_CALL)
         .map(|(_, operands)| *operands)
-        .filter(|call| !table_reads.contains(call))
         .collect();
     assert_eq!(sample_calls.len(), 5, "one helper call per sample");
     let helper_fn = sample_calls[0][2];

@@ -649,12 +649,12 @@ and enforced in `gfx10-spv/src/spirv/emit_stage/memory.rs`. In summary:
 - A base address of 0 names nothing, as with a null root view in D3D12. A load
   through it returns 0, a store or atomic does nothing and a returning atomic
   gives 0. The base is tested, not the address. This covers every V# access
-  whatever its record count, `s_load*` with no register offset, `global_*` with
-  no SGPR pair, and static sampler table reads.
-- A raw pointer pair with a register offset is not tested: a zero pair and a
-  whole address in the register is a legal way to address memory. A software
-  BVH node is skipped only at address 0 itself, because a descriptor base of 0
-  is how a 64-bit node pointer addresses a node absolutely.
+  whatever its record count, and `global_*` with no SGPR pair.
+- Other raw pointer accesses are not tested. `s_load*` stays an inline load. A
+  `global_*` SGPR pair takes a lane register, and a zero pair with a whole
+  address in that register is a legal way to address memory. A software BVH
+  node is skipped only at address 0 itself, because a descriptor base of 0 is
+  how a 64-bit node pointer addresses a node absolutely.
 - A vector load or store under a narrowed EXEC mask is predicated: a masked-off
   lane reads nothing and writes nothing. An `image_load` or explicit-LOD
   `image_sample*` under a narrowed EXEC is accepted only when every dword of its
