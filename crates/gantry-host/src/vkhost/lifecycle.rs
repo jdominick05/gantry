@@ -322,6 +322,11 @@ impl VkHost {
                     .ledger()
                     .record_buffer_destroyed(req_size, is_upload);
             }
+            self.allocator.retired().note(
+                buffer.inner.address,
+                buffer.inner.size,
+                crate::retired::RetiredKind::Placed,
+            );
             unsafe {
                 self.context
                     .device

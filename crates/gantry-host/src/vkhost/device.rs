@@ -395,6 +395,28 @@ impl VkHost {
         }
     }
 
+    /// Say which released buffers held a fault address.
+    fn log_retired(&self, i: usize, addr: u64) {
+        let found = self.allocator.retired().find(addr, 4);
+        for r in &found.holding {
+            eprintln!(
+                "[vk-fault]   addr[{i}] in a released buffer: base={:#018x} size={:#x} (INSIDE +{:#x}) kind={:?} released after submission {} and {} ms ago",
+                r.address,
+                r.size,
+                addr - r.address,
+                r.kind,
+                r.after_submission,
+                r.when.elapsed().as_millis(),
+            );
+        }
+        if found.holding.is_empty() {
+            eprintln!(
+                "[vk-fault]   addr[{i}] in no released buffer ({} releases kept, older ones gone: {})",
+                found.kept, found.wrapped
+            );
+        }
+    }
+
     fn log_fault_addresses(&self, addrs: &[vk::DeviceFaultAddressInfoEXT]) {
         let buffers = self.try_buffers_read_bounded();
         for (i, info) in addrs.iter().enumerate() {
@@ -406,6 +428,7 @@ impl VkHost {
                 );
                 continue;
             }
+            self.log_retired(i, addr);
             let Some(buffers) = buffers.as_deref() else {
                 continue;
             };
