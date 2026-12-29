@@ -41,7 +41,7 @@ impl StageEmit<'_> {
                 what: "global access without an sgpr base",
             });
         };
-        let address = self.global_address(
+        let (address, base) = self.global_address(
             writer,
             defined,
             inst,
@@ -66,6 +66,18 @@ impl StageEmit<'_> {
             return self
                 .global_pc_rel_load(writer, defined, inst, *dst, op, address, guard, offset);
         }
+        // A base of 0 names nothing, so no lane accesses through it. The EXEC
+        // guard alone still says which lanes take a returned value.
+        let allowed = match (guard, base) {
+            (guard, None) => guard,
+            (None, Some(base)) => Some(self.bound_base(writer, base)?),
+            (Some(guard), Some(base)) => {
+                let bound = self.bound_base(writer, base)?;
+                let allowed = writer.id();
+                writer.op(OP_LOGICAL_AND, &[self.bool_type, allowed, guard, bound]);
+                Some(allowed)
+            }
+        };
         let find_dst_reg = |dst_reg: u8| -> Result<Value, ShaderError> {
             inst.writes
                 .iter()
@@ -119,15 +131,15 @@ impl StageEmit<'_> {
                     let value = find_dst_reg(dst_reg)?;
                     let slot = self.slot(value, offset)?;
                     let target = if self.uses_exec { writer.id() } else { slot };
-                    match guard {
-                        Some(guard) => {
+                    match allowed {
+                        Some(allowed) => {
                             let function = self.guarded_load.ok_or(ShaderError::Unsupported {
                                 offset,
                                 what: "guarded load helper",
                             })?;
                             writer.op(
                                 OP_FUNCTION_CALL,
-                                &[self.u32_type, target, function, address, guard],
+                                &[self.u32_type, target, function, address, allowed],
                             );
                         }
                         None => {
@@ -151,7 +163,7 @@ impl StageEmit<'_> {
             }
             GlobalOp::LoadSubword(kind) => {
                 let value = find_dst()?;
-                let allowed = guard.unwrap_or(self.true_id);
+                let allowed = allowed.unwrap_or(self.true_id);
                 self.emit_phys_subword_load(
                     writer, defined, inst, value, address, kind, allowed, offset,
                 )?;
@@ -179,8 +191,8 @@ impl StageEmit<'_> {
                         "store value",
                         offset,
                     )?;
-                    match guard {
-                        Some(guard) => {
+                    match allowed {
+                        Some(allowed) => {
                             let function = self.guarded_store.ok_or(ShaderError::Unsupported {
                                 offset,
                                 what: "guarded store helper",
@@ -188,7 +200,7 @@ impl StageEmit<'_> {
                             let out = writer.id();
                             writer.op(
                                 OP_FUNCTION_CALL,
-                                &[self.void_type, out, function, address, stored, guard],
+                                &[self.void_type, out, function, address, stored, allowed],
                             );
                         }
                         None => {
@@ -213,7 +225,7 @@ impl StageEmit<'_> {
                         what: "store data",
                     });
                 };
-                let allowed = guard.unwrap_or(self.true_id);
+                let allowed = allowed.unwrap_or(self.true_id);
                 self.emit_phys_subword_store(
                     writer, defined, inst, *reg, address, is_16bit, allowed, offset,
                 )?;
@@ -226,7 +238,7 @@ impl StageEmit<'_> {
                     });
                 };
                 let ret_value = if cache.glc { Some(find_dst()?) } else { None };
-                let allowed = guard.unwrap_or(self.true_id);
+                let allowed = allowed.unwrap_or(self.true_id);
                 self.emit_phys_atomic(
                     writer, defined, inst, spec, address, *reg, ret_value, guard, allowed, offset,
                 )?;

@@ -37,6 +37,7 @@ mod mem_sweep;
 mod memory;
 mod mesh;
 mod movrel;
+mod null_base;
 mod outline_legacy_mul;
 mod outline_typed_load;
 mod pc_rel;

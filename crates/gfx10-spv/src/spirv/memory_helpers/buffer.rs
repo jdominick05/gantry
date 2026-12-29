@@ -41,8 +41,13 @@ pub(in crate::spirv) fn s_buffer_dword_offset(immediate: i32, i: u32) -> u64 {
 
 /// `u32 load(u64 address, u64 offset, u64 limit, u64 base, u64 half_limit)`:
 /// one dword of a buffer descriptor, or 0 when `offset >= limit`, `address`
-/// wrapped past `base`, or `address` crossed out of `base`'s canonical 48-bit
-/// half.
+/// wrapped past `base`, `address` crossed out of `base`'s canonical 48-bit
+/// half, or `base` is 0.
+///
+/// A base of 0 names no buffer. D3D12 defines a read through a null root view
+/// as 0, and a host can bind such a view as address 0 with no size of its own,
+/// so the record count does not stop the access. The base is tested, not the
+/// address: every offset from a non-zero base behaves as before.
 ///
 /// The ISA (GCN3 §7.4, scalar memory) performs the bounds check per dword and
 /// does not perform the access for any dword that is out of range, so the load
@@ -73,6 +78,7 @@ pub(in crate::spirv) fn buffer_load_helper(
     bool_type: u32,
     value_pointer: u32,
     zero: u32,
+    zero64: u32,
 ) {
     writer.op(
         OP_FUNCTION,
@@ -104,8 +110,12 @@ pub(in crate::spirv) fn buffer_load_helper(
     writer.op(OP_U_LESS_THAN, &[bool_type, in_width, xor, half_limit]);
     let ok = writer.id();
     writer.op(OP_LOGICAL_AND, &[bool_type, ok, in_bounds, no_wrap]);
+    let in_space = writer.id();
+    writer.op(OP_LOGICAL_AND, &[bool_type, in_space, ok, in_width]);
+    let bound = writer.id();
+    writer.op(OP_I_NOT_EQUAL, &[bool_type, bound, base, zero64]);
     let allowed = writer.id();
-    writer.op(OP_LOGICAL_AND, &[bool_type, allowed, ok, in_width]);
+    writer.op(OP_LOGICAL_AND, &[bool_type, allowed, in_space, bound]);
     let load = writer.id();
     let out = writer.id();
     let merge = writer.id();
@@ -261,6 +271,10 @@ pub(in crate::spirv) fn mubuf_byte_off_helper(
 ///
 /// Passing `soffset64 = 0` is algebraically identical to omitting `soffset`
 /// (`raw_end + 0 == raw_end`) across all raw and structured `OOB_SELECT` modes.
+///
+/// A `base_address` of 0 is out of bounds in every mode, so a load through it
+/// returns 0 and a store or atomic does nothing: D3D12 defines a null root view
+/// that way, and the record count alone does not show that nothing is bound.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::spirv) fn mubuf_bounds_helper(
     writer: &mut Writer,
@@ -277,6 +291,7 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
     c28: u32,
     one64: u32,
     half_limit64: u32,
+    zero64: u32,
 ) {
     writer.op(
         OP_FUNCTION,
@@ -427,8 +442,12 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
     );
     let space_ok = writer.id();
     writer.op(OP_LOGICAL_AND, &[bool_type, space_ok, no_wrap, in_width]);
+    let bound = writer.id();
+    writer.op(OP_I_NOT_EQUAL, &[bool_type, bound, base_address, zero64]);
+    let based = writer.id();
+    writer.op(OP_LOGICAL_AND, &[bool_type, based, space_ok, bound]);
     let in_bounds = writer.id();
-    writer.op(OP_LOGICAL_AND, &[bool_type, in_bounds, bounds_ok, space_ok]);
+    writer.op(OP_LOGICAL_AND, &[bool_type, in_bounds, bounds_ok, based]);
 
     writer.op(OP_RETURN_VALUE, &[in_bounds]);
     writer.op(OP_FUNCTION_END, &[]);

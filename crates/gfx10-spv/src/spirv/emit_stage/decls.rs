@@ -1326,8 +1326,12 @@ pub(super) fn emit_declarations(
             }
             if let Some(op) = parse_global(name) {
                 match op {
-                    GlobalOp::LoadDwords(_) => guarded_load |= guard,
-                    GlobalOp::StoreDwords(_) => guarded_store |= guard,
+                    GlobalOp::LoadDwords(_) => {
+                        guarded_load |= guard || super::memory::base_only(inst)
+                    }
+                    GlobalOp::StoreDwords(_) => {
+                        guarded_store |= guard || super::memory::base_only(inst)
+                    }
                     GlobalOp::LoadSubword(kind) => {
                         let idx = kind.index();
                         if phys_subword_loads[idx].is_none() {

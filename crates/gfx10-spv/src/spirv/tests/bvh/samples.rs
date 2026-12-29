@@ -36,8 +36,8 @@ fn fnv1a64(words: &[u32]) -> u64 {
     hash
 }
 
-/// Digests of the `Off` and `CountersAt` modules, recorded before ray sampling
-/// was added to the emitter.
+/// Digests of the `Off` and `CountersAt` modules. Ray sampling left them as
+/// they were; the null node guard added ten words to each.
 #[test]
 fn off_and_counters_modules_are_unchanged_by_ray_sampling() {
     let spec = BvhSpec::rdna2_public_spec();
@@ -106,18 +106,18 @@ fn off_and_counters_modules_are_unchanged_by_ray_sampling() {
         }
     }
     let expected: [(usize, u64); 12] = [
-        (0x4759, 0xa867_5cb3_9e87_1da1),
-        (0x48a8, 0xade3_257b_2c26_3ac7),
-        (0x4759, 0x6bf0_e9a8_7d45_9f54),
-        (0x48a8, 0x7719_2f70_0071_6dd6),
-        (0x4a10, 0x4ca0_253c_6a61_e3e4),
-        (0x4b5f, 0x6b24_f63b_9508_e9dd),
-        (0x47d6, 0xf201_7204_bc4b_4e7b),
-        (0x493d, 0xf58b_42c4_ef4d_8128),
-        (0x1b6f, 0xcaf3_e38d_ffe1_29ea),
-        (0x1cbe, 0xd35c_041d_2ea9_be3f),
-        (0x46f0, 0x920c_3a19_4f3a_ab98),
-        (0x483f, 0x7951_de56_be19_42d3),
+        (0x4763, 0x146a_31b9_013c_5cfe),
+        (0x48b2, 0xc942_ae25_edd4_e115),
+        (0x4763, 0xbf96_9ba5_ccb6_7717),
+        (0x48b2, 0x1653_e80b_cdf9_6391),
+        (0x4a1a, 0x94b6_6ed7_a9f6_8ef7),
+        (0x4b69, 0x9073_30cb_747b_9f05),
+        (0x47e0, 0xa980_bfef_772a_be83),
+        (0x4947, 0xa2d7_3c0a_4bb2_912d),
+        (0x1b79, 0x586a_86da_c8ed_a8ab),
+        (0x1cc8, 0x71b9_8d03_19da_91da),
+        (0x46fa, 0x54c8_703a_f043_1816),
+        (0x4849, 0x629e_2463_774d_67e8),
     ];
     let got: Vec<(usize, u64)> = actual.iter().map(|a| (a.1, a.2)).collect();
     assert_eq!(got, expected, "{actual:#x?}");
