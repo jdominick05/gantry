@@ -6,9 +6,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::command::{
     Barrier, BarrierTarget, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, CommandListKind,
-    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView, IndirectArgs,
-    RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
-    TextureCopy, TextureResolve, VertexBufferView, Viewport,
+    DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, FenceSignal, FenceWait,
+    IndexBufferView, IndirectArgs, RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor,
+    ScissorRect, SubmitDesc, TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use crate::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, TextureViewSlots,
@@ -30,7 +30,7 @@ use crate::resource::{
     BufferDesc, GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements,
     SubresourceRange, TextureDesc, TextureViewDesc,
 };
-use crate::sparse::{TileMapping, TilePoolDesc};
+use crate::sparse::{SparseMemoryStats, TextureTiling, TileMapping, TilePoolDesc};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
 use super::TraceError;
@@ -378,6 +378,25 @@ impl HostGpu for RecordingHost {
 
     fn texture_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
         self.inner.texture_view_slots(view)
+    }
+
+    fn texture_tiling(&self, texture: TextureId) -> GpuResult<TextureTiling> {
+        self.inner.texture_tiling(texture)
+    }
+
+    fn update_tile_mappings_fenced(
+        &self,
+        mappings: &[TileMapping],
+        wait: Option<FenceWait>,
+        signal: Option<FenceSignal>,
+    ) -> GpuResult<()> {
+        self.outside("update_tile_mappings_fenced");
+        self.inner
+            .update_tile_mappings_fenced(mappings, wait, signal)
+    }
+
+    fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats> {
+        self.inner.sparse_memory_stats()
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {

@@ -1,7 +1,7 @@
 use super::{
     validation_errors, ConservativeRasterLimits, Context, Features, MeshLimits, PortabilitySubset,
-    SubgroupOps, SubgroupSizePlan, SubgroupSizeRefusal, UpdateAfterBindLimits, WindowTarget,
-    VALIDATION_ERRORS,
+    SparseQueue, SubgroupOps, SubgroupSizePlan, SubgroupSizeRefusal, UpdateAfterBindLimits,
+    WindowTarget, VALIDATION_ERRORS,
 };
 use crate::diagnostics::RequiredCapabilities;
 use crate::platform;
@@ -57,6 +57,17 @@ impl Context {
         validation: bool,
         device: Option<usize>,
         window: Option<WindowTarget>,
+    ) -> Result<Self> {
+        Self::with_sparse_queue(validation, device, window, SparseQueue::Own)
+    }
+
+    /// [`Context::new`], with a choice of the queue that binds reserved
+    /// textures. A device without the asked-for queue gives the next best.
+    pub fn with_sparse_queue(
+        validation: bool,
+        device: Option<usize>,
+        window: Option<WindowTarget>,
+        sparse_queue: SparseQueue,
     ) -> Result<Self> {
         let entry = platform::load_entry()?;
         let instance_portability = platform::portability_enumeration(&entry);
@@ -421,6 +432,33 @@ impl Context {
         }
         let mut core = vk::PhysicalDeviceFeatures::default();
         core.robust_buffer_access = s.robust_buffer_access;
+        // Reserved textures (RFC 0009): sparse 2D images, and a queue that
+        // can bind them, as family and index.
+        let bind_queue = if s.sparse_binding == vk::TRUE && s.sparse_residency_image2_d == vk::TRUE
+        {
+            let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+            let binds = |index: u32| {
+                let family = &families[index as usize];
+                family.queue_count > 0
+                    && family.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+            };
+            let shared = binds(family).then_some((family, 0));
+            let second =
+                (binds(family) && families[family as usize].queue_count > 1).then_some((family, 1));
+            let other = (0..families.len() as u32)
+                .find(|&index| index != family && binds(index))
+                .map(|index| (index, 0));
+            match sparse_queue {
+                SparseQueue::Own => second.or(other).or(shared),
+                SparseQueue::OtherFamily => other.or(second).or(shared),
+                SparseQueue::Shared => shared,
+            }
+        } else {
+            None
+        };
+        let sparse_textures = bind_queue.is_some();
+        core.sparse_binding = vk::Bool32::from(sparse_textures);
+        core.sparse_residency_image2_d = vk::Bool32::from(sparse_textures);
         core.image_cube_array = s.image_cube_array;
         core.independent_blend = s.independent_blend;
         core.geometry_shader = s.geometry_shader;
@@ -601,6 +639,11 @@ impl Context {
         }
         let enabled = Features {
             robust_buffer_access: core.robust_buffer_access == vk::TRUE,
+            sparse_textures: core.sparse_residency_image2_d == vk::TRUE,
+            residency_non_resident_strict: unsafe { instance.get_physical_device_properties(pd) }
+                .sparse_properties
+                .residency_non_resident_strict
+                == vk::TRUE,
             descriptor_indexing: s12.descriptor_indexing == vk::TRUE,
             runtime_descriptor_array: s12.runtime_descriptor_array == vk::TRUE,
             descriptor_binding_partially_bound: s12.descriptor_binding_partially_bound == vk::TRUE,
@@ -699,10 +742,22 @@ impl Context {
             portability_subset,
         };
 
-        let priorities = [1.0f32];
-        let queue_info = [vk::DeviceQueueCreateInfo::default()
+        let priorities = [1.0f32, 1.0];
+        let submitting = if bind_queue == Some((family, 1)) {
+            2
+        } else {
+            1
+        };
+        let mut queue_info = vec![vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
-            .queue_priorities(&priorities)];
+            .queue_priorities(&priorities[..submitting])];
+        if let Some((other, _)) = bind_queue.filter(|&(other, _)| other != family) {
+            queue_info.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(other)
+                    .queue_priorities(&priorities[..1]),
+            );
+        }
         let mut device_extensions: Vec<*const std::ffi::c_char> = Vec::new();
         if surface.is_some() {
             device_extensions.push(ash::khr::swapchain::NAME.as_ptr());
@@ -795,6 +850,9 @@ impl Context {
             .is_some()
             .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
+        let bind_family = bind_queue.map_or(family, |(family, _)| family);
+        let bind_queue =
+            bind_queue.map(|(family, index)| unsafe { device.get_device_queue(family, index) });
         Ok(Self {
             entry,
             instance,
@@ -802,6 +860,8 @@ impl Context {
             pd,
             queue,
             family,
+            bind_queue,
+            bind_family,
             name,
             limits,
             update_after_bind: UpdateAfterBindLimits::from_vulkan(
