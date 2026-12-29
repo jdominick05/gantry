@@ -231,6 +231,8 @@ pub use textures::{a8_support, A8Hook};
 
 mod a8;
 mod binary_pipelines;
+mod binary_reader;
+mod binary_route;
 mod binder;
 mod commands;
 mod device;
@@ -242,7 +244,7 @@ mod mesh;
 mod metrics;
 mod pipeline_cache;
 mod pipeline_content;
-use binary_pipelines::PipelineMaker;
+use binary_pipelines::{Abilities, PipelineMaker};
 mod pipeline_ops;
 mod pipelines;
 mod placed;
@@ -681,6 +683,13 @@ impl VkHost {
         Self::with_options(context, hook, None)
     }
 
+    /// Wait until the binaries of every pipeline created so far have reached
+    /// the pipeline binary store. What the store itself still has to write is
+    /// its own matter.
+    pub fn wait_for_pipeline_binaries(&self) {
+        self.pipelines.wait_for_store();
+    }
+
     /// A host over `context`'s device seeded with initial `VkPipelineCache`
     /// bytes (for example from a previous [`Self::pipeline_cache_data`] call).
     /// Empty, stale, or incompatible cache bytes fall back cleanly to an empty
@@ -965,6 +974,14 @@ impl VkHost {
             }
             _ => None,
         };
+        let abilities = Abilities {
+            driver_binaries: context
+                .features
+                .pipeline_binaries
+                .is_some_and(|properties| properties.internal_cache)
+                && !context.features.validation_active,
+            cache_control: context.features.pipeline_creation_cache_control,
+        };
         Ok(Self {
             adapter,
             device,
@@ -1022,7 +1039,7 @@ impl VkHost {
             rect_list_gs_cache: Mutex::new(HashMap::new()),
             pipeline_cache,
             pipeline_cache_init_status,
-            pipelines: PipelineMaker::new(pipeline_cache, pipeline_binaries),
+            pipelines: PipelineMaker::new(pipeline_cache, pipeline_binaries, abilities),
             metrics: PipelineMetrics::new(),
             module_cache: ModuleScanCache::new(),
             pipeline_layouts: Mutex::new(HashMap::new()),

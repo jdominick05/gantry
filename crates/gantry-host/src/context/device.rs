@@ -53,6 +53,19 @@ fn debug_messenger_info() -> vk::DebugUtilsMessengerCreateInfoEXT<'static> {
         .pfn_user_callback(Some(debug_callback))
 }
 
+/// Whether a validation layer sits between this process and the device, also
+/// one the process did not ask for.
+fn validation_tool_active(instance: &ash::Instance, pd: vk::PhysicalDevice) -> bool {
+    // SAFETY: a physical device of this instance.
+    let count = unsafe { instance.get_physical_device_tool_properties_len(pd) }.unwrap_or(0);
+    let mut tools = vec![vk::PhysicalDeviceToolProperties::default(); count];
+    // SAFETY: the array holds `count` structures.
+    unsafe { instance.get_physical_device_tool_properties(pd, &mut tools) }.is_ok()
+        && tools
+            .iter()
+            .any(|tool| tool.purposes.contains(vk::ToolPurposeFlags::VALIDATION))
+}
+
 impl Context {
     pub fn new(
         validation: bool,
@@ -541,6 +554,7 @@ impl Context {
         enabled12.separate_depth_stencil_layouts = s12.separate_depth_stencil_layouts;
         let mut enabled13 = vk::PhysicalDeviceVulkan13Features::default();
         enabled13.dynamic_rendering = vk::TRUE;
+        enabled13.pipeline_creation_cache_control = s13.pipeline_creation_cache_control;
         enabled13.synchronization2 = vk::TRUE;
         enabled13.maintenance4 = s13.maintenance4;
         enabled13.subgroup_size_control = s13.subgroup_size_control;
@@ -690,6 +704,8 @@ impl Context {
             required_subgroup_size_stages: size_control.required_subgroup_size_stages,
             descriptor_buffer: db_supported,
             pipeline_binaries,
+            pipeline_creation_cache_control: s13.pipeline_creation_cache_control == vk::TRUE,
+            validation_active: enable || validation_tool_active(&instance, pd),
             max_compute_shared_memory_size: limits.max_compute_shared_memory_size,
             sampler_anisotropy: core.sampler_anisotropy == vk::TRUE,
             shader_demote_to_helper_invocation: s13.shader_demote_to_helper_invocation == vk::TRUE,

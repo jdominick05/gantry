@@ -1256,6 +1256,7 @@ impl Drop for VkHost {
         // Every pipeline is released above, so the synthetic RectList GS modules and shared layouts can go.
         drain_rect_list_gs_cache(&mut self.rect_list_gs_cache, &self.context.device);
         drain_pipeline_layouts(&mut self.pipeline_layouts, &self.context.device);
+        self.pipelines.destroy(&self.context.device);
         unsafe {
             self.context
                 .device

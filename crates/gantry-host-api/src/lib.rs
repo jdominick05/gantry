@@ -209,6 +209,6 @@ pub use handle::{
 };
 pub use host::HostGpu;
 pub use pipeline::{DepthBias, VertexBindingDesc, VertexInputRate};
-pub use pipeline_binary::{PipelineBinary, PipelineBinaryStore, PipelineContent};
+pub use pipeline_binary::{PipelineBinary, PipelineBinaryStore, PipelineContent, PipelineOrigin};
 pub use resource::{GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements};
 pub use swapchain::SwapchainInfo;

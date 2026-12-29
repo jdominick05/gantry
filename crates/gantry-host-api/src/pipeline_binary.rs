@@ -17,6 +17,25 @@ pub struct PipelineBinary {
 /// The host's hash of what a pipeline's create info says.
 pub type PipelineContent = [u8; 32];
 
+/// Where a looked up pipeline came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineOrigin {
+    /// Created from the store's binaries.
+    Store,
+    /// Created from binaries the driver held itself, which the store was given.
+    DriverBinaries,
+    /// Created from the old cache without compiling.
+    OldCache {
+        /// The store was given its binaries.
+        saved: bool,
+    },
+    /// Compiled.
+    Compiled {
+        /// With capture, where the driver's own cache could not be relied on.
+        captured: bool,
+    },
+}
+
 /// Where a host keeps the binaries. Every method but
 /// [`open`](PipelineBinaryStore::open) is called from whichever thread creates a
 /// pipeline, several at once.
@@ -53,6 +72,19 @@ pub trait PipelineBinaryStore: Send + Sync {
     /// The host created a shader module although the store is set. It is meant
     /// to create none, since what a module takes is not given back.
     fn module_created(&self) {}
+
+    /// The bytes of a driver pipeline cache that the application saved before
+    /// it kept binaries. Asked at most once per host, when the first pipeline
+    /// cannot be had from the store; the host then creates what it can from
+    /// them without compiling. Must not create pipelines.
+    fn old_cache(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Where a pipeline that was looked up came from. A pipeline the host could
+    /// not hash is not told of here but through
+    /// [`PipelineBinaryStore::unreadable`].
+    fn made(&self, _origin: PipelineOrigin) {}
 
     /// The driver would not create a pipeline from what
     /// [`load`](PipelineBinaryStore::load) returned. The pipeline is compiled

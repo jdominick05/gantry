@@ -367,6 +367,25 @@ copy of a graphics create info drops the colour blend and depth stencil states,
 so a plain and a blended pipeline get one key, and a hit by key alone would give
 one of them the other's binaries.
 
+A pipeline the store does not give is looked for in three further places, in
+order (`vkhost/binary_route.rs`), and the store is told which one gave it
+(`PipelineBinaryStore::made`):
+
+1. The binaries the driver's own cache holds, asked by create info. Only where
+   the device reports `pipelineBinaryInternalCache` and no validation layer is
+   active, since under one the answer could be another pipeline's.
+2. The application's old driver cache (`PipelineBinaryStore::old_cache`), with
+   creation told to fail instead of compiling. It is read at the first pipeline
+   that gets this far and never twice; other creators wait for that load. What it
+   gives is stored where step 1 can then answer.
+3. A compile. A normal one, whose binaries the driver is then asked for, while
+   step 1 may be taken and the driver has held every one so far; else one with
+   capture. Only the pipeline that first finds the driver holding nothing is
+   compiled twice.
+
+The bytes of binaries the driver held are read and given to the store by a
+thread of the host's own; `VkHost::wait_for_pipeline_binaries` waits for it.
+
 A record stays valid while the driver key passed to `open` is unchanged and the
 two names above are. No build or revision of the host is in any of them. A host
 change gives a pipeline a new name only when it changes that pipeline's create

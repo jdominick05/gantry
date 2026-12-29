@@ -235,14 +235,42 @@ impl PipelineBinaries {
         Ok(taken)
     }
 
+    /// The binaries the driver's own cache holds for what `create_info`
+    /// describes. Compiles nothing; an error where it holds none. Only where
+    /// [`Properties::internal_cache`] is true.
+    ///
+    /// # Safety
+    /// As for [`PipelineBinaries::pipeline_key`].
+    pub unsafe fn from_driver_cache(
+        &self,
+        create_info: *const c_void,
+    ) -> Result<BinarySet, vk::Result> {
+        let wrapper = ffi::PipelineCreate {
+            s_type: ffi::ST_PIPELINE_CREATE,
+            p_next: create_info,
+        };
+        self.make(&ffi::BinaryCreate {
+            s_type: ffi::ST_BINARY_CREATE,
+            p_next: std::ptr::null(),
+            keys_and_data: std::ptr::null(),
+            pipeline: vk::Pipeline::null(),
+            pipeline_create_info: &wrapper,
+        })
+    }
+
     fn read_binaries(&self, pipeline: vk::Pipeline) -> Result<Vec<Binary>, vk::Result> {
-        let info = ffi::BinaryCreate {
+        self.make(&ffi::BinaryCreate {
             s_type: ffi::ST_BINARY_CREATE,
             p_next: std::ptr::null(),
             keys_and_data: std::ptr::null(),
             pipeline,
             pipeline_create_info: std::ptr::null(),
-        };
+        })?
+        .read()
+    }
+
+    /// Every binary object `info` gives.
+    fn make(&self, info: &ffi::BinaryCreate) -> Result<BinarySet, vk::Result> {
         let mut handles = ffi::Handles {
             s_type: ffi::ST_HANDLES,
             p_next: std::ptr::null(),
@@ -250,26 +278,23 @@ impl PipelineBinaries {
             binaries: std::ptr::null_mut(),
         };
         // SAFETY: a null array asks for the count.
-        let counted = unsafe { (self.create)(self.device, &info, std::ptr::null(), &mut handles) };
+        let counted = unsafe { (self.create)(self.device, info, std::ptr::null(), &mut handles) };
         // Only the count was asked for, so an incomplete answer has it too.
         if counted != vk::Result::INCOMPLETE {
             counted.result()?;
         }
-        let set = self.fill(&info, handles.count)?;
+        let set = self.fill(info, handles.count)?;
         if set.handles.is_empty() {
             return Err(vk::Result::ERROR_UNKNOWN);
         }
-        set.handles
-            .iter()
-            .map(|&handle| self.read(handle))
-            .collect()
+        Ok(set)
     }
 
     /// Create up to `count` binary objects from `info`. The set holds as many
     /// as the driver made.
-    fn fill(&self, info: &ffi::BinaryCreate, count: u32) -> Result<BinarySet<'_>, vk::Result> {
+    fn fill(&self, info: &ffi::BinaryCreate, count: u32) -> Result<BinarySet, vk::Result> {
         let mut set = BinarySet {
-            owner: self,
+            owner: self.clone(),
             handles: vec![0; count as usize],
         };
         let mut handles = ffi::Handles {
@@ -328,7 +353,7 @@ impl PipelineBinaries {
 
     /// Binary objects for bytes [`PipelineBinaries::take_captured`] returned,
     /// in the same order. The driver copies what it needs.
-    pub fn create(&self, binaries: &[Binary]) -> Result<BinarySet<'_>, vk::Result> {
+    pub fn create(&self, binaries: &[Binary]) -> Result<BinarySet, vk::Result> {
         if binaries.is_empty() {
             return Err(vk::Result::ERROR_UNKNOWN);
         }
@@ -365,12 +390,20 @@ impl PipelineBinaries {
 
 /// Live `VkPipelineBinaryKHR` objects, destroyed on drop. A pipeline made from
 /// them does not need them afterwards.
-pub struct BinarySet<'a> {
-    owner: &'a PipelineBinaries,
+pub struct BinarySet {
+    owner: PipelineBinaries,
     handles: Vec<u64>,
 }
 
-impl BinarySet<'_> {
+impl BinarySet {
+    /// The bytes of every binary in the set.
+    pub fn read(&self) -> Result<Vec<Binary>, vk::Result> {
+        self.handles
+            .iter()
+            .map(|&handle| self.owner.read(handle))
+            .collect()
+    }
+
     /// The `VkPipelineBinaryInfoKHR` naming these binaries, to put in front of
     /// a pipeline create info's `pNext` chain `next`.
     pub fn link(&self, next: *const c_void) -> BinaryLink<'_> {
@@ -386,7 +419,7 @@ impl BinarySet<'_> {
     }
 }
 
-impl Drop for BinarySet<'_> {
+impl Drop for BinarySet {
     fn drop(&mut self) {
         for &handle in self.handles.iter().filter(|&&handle| handle != 0) {
             // SAFETY: created on this device, owned here and not in use.
