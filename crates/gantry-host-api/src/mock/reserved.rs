@@ -62,7 +62,7 @@ fn finish_binds(state: &mut State) {
     }
 }
 
-struct MockPool;
+pub(super) struct MockPool;
 
 impl SlotKind for TilePoolTag {
     type Value = MockPool;

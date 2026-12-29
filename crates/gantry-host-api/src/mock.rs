@@ -31,8 +31,8 @@ use crate::error::{GpuError, GpuResult};
 use crate::handle::{
     BufferId, BufferTag, CommandListId, CommandListTag, ComputePipelineId, ComputePipelineTag,
     DescriptorHeapId, DescriptorHeapTag, FenceId, FenceTag, GraphicsPipelineId,
-    GraphicsPipelineTag, Id, RootSignatureId, RootSignatureTag, SwapchainId, SwapchainTag,
-    TextureId, TextureTag, TextureViewId, TextureViewTag, TilePoolId,
+    GraphicsPipelineTag, RootSignatureId, RootSignatureTag, SwapchainId, SwapchainTag, TextureId,
+    TextureTag, TextureViewId, TextureViewTag, TilePoolId,
 };
 use crate::host::HostGpu;
 use crate::pipeline::{

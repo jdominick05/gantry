@@ -46,9 +46,6 @@
 //!   host keeps the memory until the last such mapping is gone and the work
 //!   submitted before has finished. No new mapping may name the pool.
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-
 mod table;
 
 pub use table::{TileBind, TileChange, TileRun, TileTable, plan_binds};
