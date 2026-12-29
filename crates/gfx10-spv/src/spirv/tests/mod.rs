@@ -42,6 +42,7 @@ mod outline_typed_load;
 mod pc_rel;
 mod permlane;
 mod pos_outputs;
+mod prune;
 mod root;
 mod scc;
 mod setreg;

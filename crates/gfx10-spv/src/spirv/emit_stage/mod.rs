@@ -652,7 +652,7 @@ pub(super) fn emit_stage_with_emit_options(
         || decls.atomic64_image_ids.iter().any(Option::is_some);
     let uses_texture = uses_images || uses_storage_images;
     Ok(SpirvModule {
-        words: writer.finish(),
+        words: crate::spirv::prune::dead_phis(writer.finish()),
         texture: uses_texture.then(|| TextureReflection {
             set: TextureReflection::SET,
             image_binding: TextureReflection::IMAGE_BINDING,
