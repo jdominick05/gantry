@@ -1798,14 +1798,16 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
 ///   - `f64` ops (`is_f64_op`, including `v_cvt_f32_f64` / `v_cvt_f64_f32`).
 ///   - `v_ldexp_f32` with `omod != 0` (`apply_valu_post` emits `OpFMul` by
 ///     `2.0`/`4.0`/`0.5`, which is subject to FTZ on subnormal `ldexp` results).
+///   - `v_cmp_class_f32` / `v_cmpx_class_f32` unless the mask is a known constant
+///     that cannot tell a denormal from a zero ([`class_mask_ignores_flush`]).
 ///   - Explicitly denormal-sensitive or subnormal-preserving f32 ops:
-///     `v_cmp_class_f32`, `v_cmpx_class_f32`, `v_div_scale_f32`,
-///     `v_div_fmas_f32`, `v_div_fixup_f32`.
+///     `v_div_scale_f32`, `v_div_fmas_f32`, `v_div_fixup_f32`.
 fn resolve_hw_ftz32(program: &Program, requested: F32DenormMode, has_bvh_helper: bool) -> bool {
     if requested != F32DenormMode::HardwareFtz32 || has_bvh_helper {
         return false;
     }
     let mut has_flush_op = false;
+    let mut constants = None;
     for block in &program.blocks {
         for inst in &block.insts {
             let name = inst.name();
@@ -1827,19 +1829,76 @@ fn resolve_hw_ftz32(program: &Program, requested: F32DenormMode, has_bvh_helper:
                 || (name == "v_ldexp_f32" && matches!(&inst.fields, Fields::Valu(v) if v.omod != 0))
                 || matches!(
                     name,
-                    "v_cmp_class_f32"
-                        | "v_cmpx_class_f32"
-                        | "v_div_scale_f32"
-                        | "v_div_fmas_f32"
-                        | "v_div_fixup_f32"
+                    "v_div_scale_f32" | "v_div_fmas_f32" | "v_div_fixup_f32"
                 )
             {
                 return false;
+            }
+            if matches!(name, "v_cmp_class_f32" | "v_cmpx_class_f32") {
+                let constants = constants
+                    .get_or_insert_with(|| collect_const_u32(program, program_uses_exec(program)));
+                if !class_mask_ignores_flush(program, inst, constants) {
+                    return false;
+                }
             }
             has_flush_op |= alu::uses_flush_denormal(name);
         }
     }
     has_flush_op
+}
+
+/// Whether a `v_cmp[x]_class_f32` gives the same answer whether or not its input was flushed.
+///
+/// Flushing turns a denormal into a zero and nothing else, and SPIR-V does not say which
+/// zero. The class test itself reads the input's bits, so its answer cannot change when the
+/// mask is a known constant whose bits 4 to 7 (-denormal, -zero, +zero, +denormal; RDNA2
+/// `V_CMP_CLASS_F32`) are all set or all clear. NaN, infinity and "finite" tests are such
+/// masks. A test for zeros alone or for denormals alone is not, and keeps the software path.
+///
+/// The mask is known when it is written in the instruction, comes from scalar constant
+/// propagation, or comes from a `v_mov_b32` of a constant under the same `EXEC` value as the
+/// compare, which every lane the compare reads has then executed.
+fn class_mask_ignores_flush(
+    program: &Program,
+    inst: &Inst,
+    constants: &std::collections::HashMap<Value, u32>,
+) -> bool {
+    const DENORMAL_AND_ZERO: u32 = 0xF0;
+    let Fields::Valu(compare) = &inst.fields else {
+        return false;
+    };
+    // SDWA could make the compare read a part of the mask register only.
+    if compare.sdwa.is_some() {
+        return false;
+    }
+    let mask = compare.src.get(1).and_then(|&operand| {
+        inline_bits(&operand).or_else(|| match operand {
+            Operand::Scalar { code, dwords: 1 } => inst
+                .read(Reg::S(code))
+                .and_then(|value| constants.get(&value).copied()),
+            Operand::Vector { reg, dwords: 1 } => {
+                let value = inst.read(Reg::V(reg))?;
+                let def = program
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.insts)
+                    .find(|def| def.writes.iter().any(|&(_, written)| written == value))?;
+                let Fields::Valu(mov) = &def.fields else {
+                    return None;
+                };
+                let same_exec = [crate::ir::EXEC, crate::ir::EXEC + 1]
+                    .iter()
+                    .all(|&code| def.read(Reg::S(code)) == inst.read(Reg::S(code)));
+                (def.name() == "v_mov_b32"
+                    && same_exec
+                    && crate::spirv::half_live::valu_no_mods_no_dpp(mov))
+                .then(|| mov.src.first().and_then(inline_bits))
+                .flatten()
+            }
+            _ => None,
+        })
+    });
+    mask.is_some_and(|mask| matches!(mask & DENORMAL_AND_ZERO, 0 | DENORMAL_AND_ZERO))
 }
 
 #[cfg(test)]
@@ -1929,6 +1988,22 @@ mod hw_ftz_tests {
                 "expected Software fallback for {expected_name}"
             );
         }
+
+        // A class compare passes only with a mask known to be blind to flushing. The first
+        // word is a `v_mul_legacy_f32`, so that there is something to flush.
+        let class = |words: &[u32]| {
+            let p = prog_from_words(&[&[0x0E00_0501][..], words].concat());
+            resolve_hw_ftz32(&p, F32DenormMode::HardwareFtz32, false)
+        };
+        let finite = 0x1F8;
+        // v_mov_b32 v2, finite; v_cmpx_class_f32 exec, v1, v2
+        assert!(class(&[0x7E04_02FF, finite, 0x7D30_0501]));
+        // The mask is an input: not known.
+        assert!(!class(&[0x7D10_0501]));
+        // v_mov_b32 v2 from s3, an input: not known.
+        assert!(!class(&[0x7E04_0203, 0x7D10_0501]));
+        // EXEC changes between the move and the compare: a lane could read an older mask.
+        assert!(!class(&[0x7E04_02FF, finite, 0xBEFE_0303, 0x7D10_0501]));
 
         // `s_setreg_imm32_b32` touching MODE (id=1) FP_DENORM (offset=4, size=2 -> imm=(1<<11)|(4<<6)|1).
         let p_denorm = prog_from_words(&[

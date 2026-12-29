@@ -486,7 +486,8 @@ pub enum F32DenormMode {
     /// `s_setreg*` touching `MODE.FP_DENORM`, uses `f64` operations, uses
     /// `v_ldexp_f32` with `omod != 0` (whose post-op `OpFMul` can flush
     /// subnormal results), or uses denormal-sensitive `f32` ops
-    /// (`v_cmp[x]_class_f32`, `v_div_{scale,fmas,fixup}_f32`).
+    /// (`v_div_{scale,fmas,fixup}_f32`, and `v_cmp[x]_class_f32` unless its
+    /// mask is a known constant that cannot tell a denormal from a zero).
     ///
     /// Pure integer bit-manipulation ops (`v_ldexp_f32` with `omod == 0`,
     /// `v_frexp_mant_f32`, `v_frexp_exp_i32_f32`) do not trigger fallback.
