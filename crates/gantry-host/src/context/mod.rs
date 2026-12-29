@@ -102,5 +102,10 @@ pub struct Context {
     pub surface: Option<vk::SurfaceKHR>,
     pub external_memory_host: Option<ash::ext::external_memory_host::Device>,
     get_device_fault_info: Option<vk::PFN_vkGetDeviceFaultInfoEXT>,
+    /// `VK_AMD_buffer_marker`, where the device has it and submission markers were not turned
+    /// off.
+    pub buffer_marker: Option<ash::amd::buffer_marker::Device>,
+    /// `GANTRY_SUBMIT_MARKERS` turned the markers off.
+    pub submit_markers_off: bool,
     debug: Option<DebugUtils>,
 }

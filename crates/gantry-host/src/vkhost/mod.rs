@@ -244,6 +244,7 @@ mod execution;
 mod heaps;
 mod lifecycle;
 mod loss;
+mod markers;
 mod mesh;
 mod metrics;
 mod pipeline_cache;
@@ -281,6 +282,8 @@ mod tests_formats;
 mod tests_heaps;
 #[cfg(test)]
 mod tests_locks;
+#[cfg(test)]
+mod tests_markers;
 #[cfg(test)]
 mod tests_mesh;
 #[cfg(test)]
@@ -575,6 +578,8 @@ pub struct VkHost {
     range_epoch: std::sync::atomic::AtomicU64,
     buf_submit_gate: SubmitBufferGate,
     loss: DeviceLossGate,
+    /// Marks around each submission of command lists, for a loss report.
+    markers: markers::Markers,
     context: Context,
 }
 
@@ -1005,6 +1010,7 @@ impl VkHost {
                 && !context.features.validation_active,
             cache_control: context.features.pipeline_creation_cache_control,
         };
+        let markers = markers::Markers::new(&context, &allocator);
         Ok(Self {
             adapter,
             device,
@@ -1074,6 +1080,7 @@ impl VkHost {
             range_epoch: std::sync::atomic::AtomicU64::new(1),
             buf_submit_gate: SubmitBufferGate::new(),
             loss: DeviceLossGate::new(),
+            markers,
             context,
         })
     }
