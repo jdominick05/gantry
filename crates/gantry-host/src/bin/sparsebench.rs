@@ -146,7 +146,8 @@ impl Bench {
     /// `count` calls of one block each, and one wait at the end.
     fn many_calls(&mut self, count: u32) -> Result<()> {
         let mut samples: [Vec<Duration>; 2] = Default::default();
-        for _ in 0..self.runs {
+        // Thousands of calls a run: a few runs are enough, and keep the limit.
+        for _ in 0..self.runs.min(5) {
             let start = Instant::now();
             for index in 0..count - 1 {
                 self.host
@@ -170,42 +171,70 @@ impl Bench {
         Ok(())
     }
 
-    /// From the submission of `load` (if any) until a small submission made
-    /// after it (and after a bind of `blocks`, if any) has signalled.
+    /// Submit `load` (if any), then bind `blocks` tiles (if any), then a
+    /// small submission, and time each step.
     fn queue_latency(
         &mut self,
         load: Option<&Copies>,
         blocks: u32,
         small: &Copies,
-    ) -> Result<Spread> {
-        let mut samples = Vec::new();
+    ) -> Result<Latency> {
+        let (mut total, mut call, mut after) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..self.runs {
             // A submitted list is recorded again before its next use.
             if let Some(load) = load {
                 load.record(&self.host)?;
             }
             small.record(&self.host)?;
+            let map = self.mappings(blocks, true);
             let start = Instant::now();
+            let mut load_done = None;
             if let Some(load) = load {
-                self.host.submit(&SubmitDesc::new(&[load.list]))?;
+                let signal = self.signal();
+                self.host.submit(
+                    &SubmitDesc::new(&[load.list]).signalling(signal.fence, signal.value),
+                )?;
+                load_done = Some(signal.value);
             }
             if blocks > 0 {
-                let map = self.mappings(blocks, true);
+                let before = Instant::now();
                 self.host.update_tile_mappings(&map)?;
+                call.push(before.elapsed());
             }
             let signal = self.signal();
             self.host
                 .submit(&SubmitDesc::new(&[small.list]).signalling(signal.fence, signal.value))?;
-            self.wait()?;
-            samples.push(start.elapsed());
+            if let Some(value) = load_done {
+                self.host.wait_fence(self.fence, value, TIMEOUT)?;
+                let done = Instant::now();
+                self.wait()?;
+                after.push(done.elapsed());
+            } else {
+                self.wait()?;
+            }
+            total.push(start.elapsed());
             self.host.wait_idle()?;
             if blocks > 0 {
                 let unmap = self.mappings(blocks, false);
                 self.bind(&unmap)?;
             }
         }
-        Ok(spread(samples))
+        Ok(Latency {
+            total: spread(total),
+            call: (!call.is_empty()).then(|| spread(call)),
+            after_load: (!after.is_empty()).then(|| spread(after)),
+        })
     }
+}
+
+/// What `queue_latency` measured.
+struct Latency {
+    /// From the first submission until the small one has signalled.
+    total: Spread,
+    /// The bind call itself.
+    call: Option<Spread>,
+    /// From the load's signal until the small submission's.
+    after_load: Option<Spread>,
 }
 
 /// A command list that copies one buffer to another, a number of times.
@@ -321,13 +350,24 @@ fn main() -> Result<()> {
     println!("graphics queue: until a small submission has signalled");
     for (label, load) in [("idle queue", None), ("behind a load", Some(&load))] {
         let alone = bench.queue_latency(load, 0, &small)?;
-        println!("  {label:>13}, no bind:       {alone} ms");
-        for count in BATCHES {
-            let bound = bench.queue_latency(load, count, &small)?;
+        for count in [0].into_iter().chain(BATCHES) {
+            let measured = if count == 0 {
+                None
+            } else {
+                Some(bench.queue_latency(load, count, &small)?)
+            };
+            let shown = measured.as_ref().unwrap_or(&alone);
             println!(
-                "  {label:>13}, {count:>4} blocks:   {bound} ms   added {:8.3} ms",
-                bound.median - alone.median
+                "  {label}, {count:>4} blocks: {} ms, added {:8.3} ms",
+                shown.total,
+                shown.total.median - alone.total.median
             );
+            if let Some(call) = shown.call {
+                println!("      the bind call itself:        {call} ms");
+            }
+            if let Some(after) = shown.after_load {
+                println!("      small after the load signal: {after} ms");
+            }
         }
     }
 

@@ -309,9 +309,17 @@ fn levels_read_back_and_a_level_binds_later() {
     let Some(rig) = rig() else {
         return;
     };
-    // An odd size, so the last row and column of tiles are partial.
-    let size = 600;
-    let (texture, tiling) = rig.texture(size, 3, 1);
+    // An odd size, so the last row and column of tiles are partial. A device
+    // may start the mip tail at the first level that is not whole tiles; then
+    // the size is a multiple of them.
+    let mut size = 600;
+    let (mut texture, mut tiling) = rig.texture(size, 3, 1);
+    if tiling.first_tail_mip < 2 {
+        say("NOT CHECKED: partial edge tiles (the device puts such levels in the mip tail)");
+        rig.host.destroy_texture(texture);
+        size = 512;
+        (texture, tiling) = rig.texture(size, 3, 1);
+    }
     assert!(tiling.first_tail_mip >= 2, "{tiling:?}");
     let count = |mip| {
         let (width, height) = level_tiles(&tiling, size, mip);
