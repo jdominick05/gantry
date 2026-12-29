@@ -305,6 +305,7 @@ pub(crate) fn allocate_heap_backing(
     mem: &vk::PhysicalDeviceMemoryProperties,
     desc: &MemoryHeapDesc,
     buffer_device_address: bool,
+    mut on_device_lost: impl FnMut(),
 ) -> GpuResult<Arc<HeapBacking>> {
     if desc.size == 0 {
         return Err(GpuError::InvalidArgument("heap size must be non-zero"));
@@ -332,6 +333,9 @@ pub(crate) fn allocate_heap_backing(
         alloc_info
     };
     let memory = unsafe { device.allocate_memory(&alloc_info, None) }.map_err(|err| {
+        if err == vk::Result::ERROR_DEVICE_LOST {
+            on_device_lost();
+        }
         if err == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
             || err == vk::Result::ERROR_OUT_OF_HOST_MEMORY
         {
@@ -345,6 +349,9 @@ pub(crate) fn allocate_heap_backing(
         match unsafe { device.map_memory(memory, 0, desc.size, vk::MemoryMapFlags::empty()) } {
             Ok(ptr) => Some(ptr as u64),
             Err(err) => {
+                if err == vk::Result::ERROR_DEVICE_LOST {
+                    on_device_lost();
+                }
                 unsafe { device.free_memory(memory, None) };
                 return Err(super::vk_error(err));
             }
@@ -480,6 +487,7 @@ impl super::VkHost {
             &mem,
             desc,
             true,
+            || self.report_device_lost("create_heap"),
         )?;
         Ok(self
             .placed_heaps
@@ -523,7 +531,8 @@ impl super::VkHost {
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let device = &self.context.device;
-        let vk_buf = unsafe { device.create_buffer(&info, None) }.map_err(super::vk_error)?;
+        let vk_buf = unsafe { device.create_buffer(&info, None) }
+            .map_err(|err| self.map_vk_error("create_placed_buffer", err))?;
         let req = unsafe { device.get_buffer_memory_requirements(vk_buf) };
         if backing.memory_type_index >= 32
             || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
@@ -550,8 +559,9 @@ impl super::VkHost {
             return Err(GpuError::OutOfRange);
         }
         if let Err(err) = unsafe { device.bind_buffer_memory(vk_buf, backing.memory, offset) } {
+            let gpu_err = self.map_vk_error("create_placed_buffer", err);
             unsafe { device.destroy_buffer(vk_buf, None) };
-            return Err(super::vk_error(err));
+            return Err(gpu_err);
         }
         let address = unsafe {
             device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(vk_buf))
@@ -630,7 +640,8 @@ impl super::VkHost {
             info
         };
         let device = &self.context.device;
-        let image = unsafe { device.create_image(&info, None) }.map_err(super::vk_error)?;
+        let image = unsafe { device.create_image(&info, None) }
+            .map_err(|err| self.map_vk_error("create_placed_texture", err))?;
         let req = unsafe { device.get_image_memory_requirements(image) };
         if backing.memory_type_index >= 32
             || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
@@ -665,7 +676,7 @@ impl super::VkHost {
             req_size: None,
         };
         let state = bound
-            .map_err(super::vk_error)
+            .map_err(|err| self.map_vk_error("create_placed_texture", err))
             .and_then(|()| super::textures::texture_state(desc.initial_state, desc));
         match state {
             Ok(state) => {

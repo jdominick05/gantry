@@ -14,7 +14,6 @@ use gantry_host_api::{GpuError, GpuResult};
 
 use super::a8;
 use super::commands::{Used, WRONG_KIND};
-use super::device::allocation_error;
 use super::draws::{
     self, check_clear, check_clear_depth_planes, check_dispatch, check_dispatch_indirect,
     check_dispatch_indirect_ex, check_draw, check_draw_indirect, check_index_buffer,
@@ -1037,14 +1036,19 @@ impl VkHost {
         if let Some(count_addr) = plan.count_address {
             let scratch_bytes =
                 u64::from(plan.count) * u64::from(IndirectArgs::DISPATCH_RECORD_BYTES);
-            let scratch = self
-                .allocator
-                .create_staging_buffer(
-                    scratch_bytes,
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
-                    MemoryKind::Device,
-                )
-                .map_err(|error| allocation_error(&error))?;
+            let scratch = match self.allocator.create_staging_buffer(
+                scratch_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                MemoryKind::Device,
+            ) {
+                Ok(buf) => buf,
+                Err(error) => {
+                    drop(buffers_guard);
+                    drop(roots_guard);
+                    drop(entry);
+                    return Err(self.map_allocation_error("dispatch_indirect_ex", &error));
+                }
+            };
             let mut clamp_guard = self
                 .clamp_dispatch
                 .lock()
@@ -1055,14 +1059,20 @@ impl VkHost {
                     &self.pipelines,
                     self.context.features.descriptor_buffer,
                     Some(&self.metrics),
+                    &|| self.report_device_lost("dispatch_indirect_ex"),
                 ) {
                     Ok(pipe) => {
                         self.allocator.ledger().record_compute_pipelines_created(1);
                         *clamp_guard = Some(pipe);
                     }
                     Err(error) => {
+                        drop(clamp_guard);
+                        drop(buffers_guard);
+                        drop(roots_guard);
+                        drop(entry);
+                        let err = self.note_gpu_error("dispatch_indirect_ex", error);
                         self.allocator.destroy_buffer(scratch);
-                        return Err(error);
+                        return Err(err);
                     }
                 }
             }

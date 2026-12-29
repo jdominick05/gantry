@@ -3866,3 +3866,76 @@ fn rgb9e5_r32uint_mutable_view_pair_and_refusals() {
         invalid("storage slot needs a storage view")
     );
 }
+
+#[test]
+fn retire_at_always_uses_one_gate_and_attaches_sparse_bind_gate() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Img {
+        tag: u32,
+        bind_gate: u64,
+    }
+
+    let desc = TextureDesc::texture_2d(8, 8, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+    let mut table: TextureTable<Img, u32> = TextureTable::new();
+
+    // 1. Normal texture whose initial transition completed at 2, destroyed at last = 5:
+    //    `retire_at` retires the image into `table.retired` at gate = 5 and returns
+    //    its views with the exact same gate (even if `completed >= 5`).
+    let tex = table.insert(
+        desc,
+        Img {
+            tag: 1,
+            bind_gate: 0,
+        },
+        2,
+    );
+    let _v1 = table.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), 10);
+    let _v2 = table.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), 11);
+    let (gate, views) = table
+        .retire_at(tex, 5, |img| img.bind_gate = 77)
+        .expect("owned texture must retire");
+    assert_eq!(gate, 5);
+    assert_eq!(views, vec![10, 11]);
+    assert!(table.has_retired());
+    assert_eq!(table.due(4), Vec::new());
+    assert_eq!(
+        table.due(5),
+        vec![Img {
+            tag: 1,
+            bind_gate: 77
+        }]
+    );
+    assert!(!table.has_retired());
+
+    // 2. Pending initial transition (`u64::MAX`): gate stays `u64::MAX` for both
+    //    image and returned views so views/slots and image share one gate.
+    let pending = table.insert(
+        desc,
+        Img {
+            tag: 2,
+            bind_gate: 0,
+        },
+        u64::MAX,
+    );
+    let _vp = table.insert_view(
+        TextureViewDesc::level_zero(pending, Format::R8G8B8A8Unorm),
+        20,
+    );
+    let (gate, views) = table
+        .retire_at(pending, 9, |_| {})
+        .expect("pending texture must retire");
+    assert_eq!(gate, u64::MAX);
+    assert_eq!(views, vec![20]);
+    assert_eq!(table.due(100), Vec::new());
+
+    // 3. Swapchain images are never retired by `retire_at`.
+    let swap = table.insert_swapchain_image(
+        desc,
+        Img {
+            tag: 3,
+            bind_gate: 0,
+        },
+    );
+    assert!(table.retire_at(swap, 10, |_| {}).is_none());
+    assert!(table.desc(swap).is_ok());
+}

@@ -44,7 +44,7 @@ use super::pool_cache::CMD_PUSH_BYTES;
 use super::roots::{check_sampler_for_device, heap_pair, SetSlot};
 use super::scrub::HeapMemory;
 use super::textures::{check_image_slot, check_storage_image_slot};
-use super::{allocation_error, lock_list_live, write_set, VkHost};
+use super::{lock_list_live, write_set, VkHost};
 use crate::resources::{Buffer, MemoryKind};
 
 /// A descriptor that passed every row, before its RFC 0005 slot is taken.
@@ -140,7 +140,7 @@ impl VkHost {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryKind::Upload,
                 )
-                .map_err(|error| allocation_error(&error))?;
+                .map_err(|error| self.map_allocation_error("create_descriptor_heap", &error))?;
             // Unwritten records read as zero, never as an earlier owner's
             // bytes; a table address is dword-aligned like every record load.
             let zeroed = if buffer.address == 0 || buffer.address % 4 != 0 {
@@ -169,20 +169,22 @@ impl VkHost {
             out
         };
         // (RFC 0013 VH2) The scrub stops naming the heap's records before its
-        // memory can be released, here or by `release_due`.
+        // memory can be released, here or by `release_due`, and its S# sampler
+        // uses retire against the same `last` under `submission`.
         if let Some(set) = &self.texture_set {
-            write_set(set).forget_heap(heap);
+            let mut set = write_set(set);
+            set.forget_heap(heap);
+            if let Some(destroyed) = destroyed.as_ref() {
+                set.defer_retire(
+                    destroyed.samplers.iter().copied().map(SetSlot::Record),
+                    last,
+                );
+            }
         }
         self.release_due(submission, completed);
-        let Some(destroyed) = destroyed else {
-            return;
-        };
-        if let Some(buffer) = destroyed.memory {
+        if let Some(buffer) = destroyed.and_then(|destroyed| destroyed.memory) {
             self.allocator.destroy_buffer(buffer);
         }
-        // Each S#'s sampler use goes once no submission made so far can read
-        // the record.
-        self.retire_slots(destroyed.samplers.into_iter().map(SetSlot::Record));
     }
 
     pub(super) fn write_heap_now(
@@ -423,6 +425,22 @@ impl VkHost {
                     records.push(Some(record));
                 }
                 Err(error) => {
+                    if error == GpuError::DeviceLost {
+                        drop(set);
+                        drop(textures);
+                        drop(heaps);
+                        drop(submission);
+                        self.report_device_lost("write_descriptors");
+                        if !taken.is_empty() {
+                            if let Some(set_mutex) = self.texture_set.as_ref() {
+                                let mut set = write_set(set_mutex);
+                                for slot in taken {
+                                    set.release_sampler(device, slot);
+                                }
+                            }
+                        }
+                        return Err(error);
+                    }
                     if let Some(set) = set.as_deref_mut() {
                         for slot in taken {
                             set.release_sampler(device, slot);
@@ -563,7 +581,7 @@ impl VkHost {
             .subresource_range(range)
             .push_next(&mut usage_info);
         let r64_view = unsafe { self.context.device.create_image_view(&info, None) }
-            .map_err(super::vk_error)?;
+            .map_err(|err| self.map_vk_error("create_image_view", err))?;
         let slot = match set.write_storage_image(&self.context.device, r64_view, completed) {
             Ok(slot) => slot,
             Err(err) => {
@@ -593,6 +611,12 @@ impl VkHost {
         // order, each reading what the earlier ones wrote.
         check_copies(&heaps, copies)?;
         let mut set = self.texture_set.as_ref().map(write_set);
+        if let Some(set) = set.as_deref_mut() {
+            // Scrub any slots already due at `completed` before reading
+            // `record_slot`, so a dead T# whose view has already completed is
+            // copied as unwritten instead of propagating a stale slot.
+            set.due(device, completed);
+        }
         let mut replaced = Vec::new();
         let mut written = Ok(());
         for copy in copies {

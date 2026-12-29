@@ -412,6 +412,15 @@ impl TextureSet {
         self.slots.share_sampler(slot)
     }
 
+    /// (#168) Record `slots` as retired at host-timeline `value` without
+    /// destroying Vulkan samplers yet; the caller collects due slots and runs
+    /// scrubbing via [`Self::collect_due_and_scrub`] or [`Self::due`].
+    pub(crate) fn defer_retire(&mut self, slots: impl IntoIterator<Item = SetSlot>, value: u64) {
+        for slot in slots {
+            self.slots.retire(value, slot);
+        }
+    }
+
     /// (#168) Let `slot` go once the host timeline reaches `value`, then
     /// release whatever is due by `completed`.
     pub(crate) fn retire(
@@ -421,14 +430,34 @@ impl TextureSet {
         value: u64,
         completed: u64,
     ) {
-        for slot in slots {
-            self.slots.retire(value, slot);
-        }
+        self.defer_retire(slots, value);
         self.due(device, completed);
     }
 
     pub(crate) fn has_retired(&self) -> bool {
         self.slots.has_retired()
+    }
+
+    /// Free every slot retired at or below `completed`, scrub every heap record
+    /// naming a freed image/storage slot in memory immediately, and return the
+    /// `VkSampler`s whose last user that was so the caller can destroy them
+    /// outside `submission` and then call [`Self::finish_destroyed_samplers`].
+    pub(crate) fn collect_due_and_scrub(&mut self, completed: u64) -> Vec<vk::Sampler> {
+        let samplers = self.slots.due(completed);
+        self.scrub_freed();
+        samplers
+    }
+
+    /// Update custom-border-colour accounting after `vkDestroySampler` has run
+    /// on samplers returned by [`Self::collect_due_and_scrub`].
+    pub(crate) fn finish_destroyed_samplers(
+        &mut self,
+        samplers: impl IntoIterator<Item = vk::Sampler>,
+    ) {
+        let mut custom = self.custom.borrow_mut();
+        for sampler in samplers {
+            custom.destroyed(sampler);
+        }
     }
 
     /// Free the slots retired at or below `completed`, destroying each
@@ -1077,6 +1106,7 @@ pub(crate) fn create_compute(
     descriptor_buffer: bool,
     subgroup_plan: Option<SubgroupSizePlan>,
     metrics: Option<&PipelineMetrics>,
+    on_device_lost: &dyn Fn(),
 ) -> GpuResult<VkPipeline> {
     let shader = stage(
         device,
@@ -1086,7 +1116,13 @@ pub(crate) fn create_compute(
         metrics,
         maker,
     )?;
-    let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
+    let layout =
+        pipeline_layout(device, layouts, stages, push_bytes, set, metrics).map_err(|err| {
+            if err == GpuError::DeviceLost {
+                on_device_lost();
+            }
+            err
+        })?;
     maker.note_layout(
         layout,
         LayoutShape {
@@ -1128,6 +1164,9 @@ pub(crate) fn create_compute(
         if created.is_ok() {
             metrics.record_pipeline_feedback(PipelineKind::Compute, &feedback);
         }
+    }
+    if let Err(vk::Result::ERROR_DEVICE_LOST) = &created {
+        on_device_lost();
     }
     drop(shader);
     match created {
@@ -1218,6 +1257,7 @@ pub(crate) fn create_graphics(
     outputs: Outputs,
     blends: Vec<bool>,
     metrics: Option<&PipelineMetrics>,
+    on_device_lost: &dyn Fn(),
 ) -> GpuResult<VkPipeline> {
     let (words, entry_point, head_metric_stage) = match first {
         FirstStage::Vertex {
@@ -1235,7 +1275,13 @@ pub(crate) fn create_graphics(
         metrics,
         maker,
     )?;
-    let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
+    let layout =
+        pipeline_layout(device, layouts, stages, push_bytes, set, metrics).map_err(|err| {
+            if err == GpuError::DeviceLost {
+                on_device_lost();
+            }
+            err
+        })?;
     maker.note_layout(
         layout,
         LayoutShape {
@@ -1259,6 +1305,7 @@ pub(crate) fn create_graphics(
             layout,
             descriptor_buffer,
             metrics,
+            on_device_lost,
         ) {
             Ok(pipeline) => created.push(Variant {
                 paths: variant.paths.clone(),
@@ -1266,6 +1313,9 @@ pub(crate) fn create_graphics(
                 fragment: variant.wrapped.then(|| variant.fragment.to_vec()),
             }),
             Err(error) => {
+                if error == GpuError::DeviceLost {
+                    on_device_lost();
+                }
                 failed = Some(error);
                 break;
             }
@@ -1373,6 +1423,7 @@ fn create_variant(
     layout: vk::PipelineLayout,
     descriptor_buffer: bool,
     metrics: Option<&PipelineMetrics>,
+    on_device_lost: &dyn Fn(),
 ) -> GpuResult<vk::Pipeline> {
     let state = &variant.state;
     let frag_stage = if variant.wrapped {
@@ -1554,6 +1605,9 @@ fn create_variant(
             metrics.record_pipeline_feedback(kind, &feedback);
         }
     }
+    if let Err(vk::Result::ERROR_DEVICE_LOST) = &created {
+        on_device_lost();
+    }
     drop(fragment);
     created.map_err(vk_error)
 }
@@ -1590,6 +1644,7 @@ impl ClampDispatchPipeline {
         maker: &PipelineMaker,
         descriptor_buffer: bool,
         metrics: Option<&PipelineMetrics>,
+        on_device_lost: &dyn Fn(),
     ) -> GpuResult<Self> {
         let words = clamp_dispatch_spirv();
         let shader = stage(
@@ -1607,7 +1662,12 @@ impl ClampDispatchPipeline {
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .push_constant_ranges(std::slice::from_ref(&push_range));
         let layout =
-            unsafe { device.create_pipeline_layout(&layout_info, None) }.map_err(vk_error)?;
+            unsafe { device.create_pipeline_layout(&layout_info, None) }.map_err(|err| {
+                if err == vk::Result::ERROR_DEVICE_LOST {
+                    on_device_lost();
+                }
+                vk_error(err)
+            })?;
         maker.note_layout(
             layout,
             LayoutShape {
@@ -1650,6 +1710,9 @@ impl ClampDispatchPipeline {
             if created.is_ok() {
                 metrics.record_pipeline_feedback(PipelineKind::Compute, &feedback);
             }
+        }
+        if let Err(vk::Result::ERROR_DEVICE_LOST) = &created {
+            on_device_lost();
         }
         drop(shader);
         match created {

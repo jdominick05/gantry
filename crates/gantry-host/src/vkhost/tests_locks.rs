@@ -1826,6 +1826,403 @@ fn command_pool_cache_releases_everything_on_device_loss() {
 }
 
 #[test]
+fn last_submitted_tracks_host_submissions_lock_free() {
+    use std::sync::atomic::Ordering;
+
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    let base = host.submission_count();
+    assert_eq!(host.last_submitted.load(Ordering::Acquire), base);
+
+    let fence = host.create_fence(0).unwrap();
+    host.submit(&SubmitDesc::new(&[]).signalling(fence, 1))
+        .unwrap();
+    let after_submit = host.submission_count();
+    assert!(after_submit > base);
+    assert_eq!(
+        host.last_submitted.load(Ordering::Acquire),
+        after_submit,
+        "last_submitted must mirror committed timeline values without taking submission"
+    );
+
+    host.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+    host.wait_idle().unwrap();
+    assert!(host.last_completed.load(Ordering::Acquire) >= after_submit);
+
+    host.destroy_fence(fence);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn destroy_texture_and_view_retire_slots_at_same_gate_and_scrub_before_views_go() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let Some(set_mutex) = host.texture_set.as_ref() else {
+        return;
+    };
+    let before = validation_errors();
+    let baseline = write_set(set_mutex).used_slots();
+
+    let usage = TextureUsage {
+        sampled: true,
+        render_target: true,
+        ..TextureUsage::NONE
+    };
+    let desc = TextureDesc {
+        initial_state: ResourceState::RenderTarget,
+        ..TextureDesc::texture_2d(8, 8, Format::R8G8B8A8Unorm, usage)
+    };
+    let tex1 = host.create_texture(&desc).unwrap();
+    let view1 = host
+        .create_texture_view(&TextureViewDesc::level_zero(tex1, Format::R8G8B8A8Unorm))
+        .unwrap();
+    let tex2 = host.create_texture(&desc).unwrap();
+    let view2 = host
+        .create_texture_view(&TextureViewDesc::level_zero(tex2, Format::R8G8B8A8Unorm))
+        .unwrap();
+
+    let heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            4,
+        ))
+        .unwrap();
+    host.write_descriptors(
+        heap,
+        0,
+        &[Descriptor::Texture(view1), Descriptor::Texture(view2)],
+    )
+    .unwrap();
+    host.wait_idle().unwrap();
+
+    let read_record = |slot: usize| -> [u8; 32] {
+        let heaps = host.heaps_read();
+        let base = heaps
+            .get(heap)
+            .unwrap()
+            .memory
+            .as_ref()
+            .unwrap()
+            .mapped()
+            .unwrap();
+        let mut out = [0u8; 32];
+        // SAFETY: `heap` is live and has 4 * 32 bytes persistently mapped.
+        unsafe {
+            std::ptr::copy_nonoverlapping(base.add(slot * 32), out.as_mut_ptr(), 32);
+        }
+        out
+    };
+    assert_ne!(read_record(0), [0u8; 32], "view1 T# must be non-zero");
+    assert_ne!(read_record(1), [0u8; 32], "view2 T# must be non-zero");
+
+    // Gate submission 1 behind `gate1` so it stays in flight while we destroy.
+    let gate1 = host.create_fence(0).unwrap();
+    let done1 = host.create_fence(0).unwrap();
+    let gate1_sem = host.fences_read().fence(gate1).unwrap();
+    host.fences_write().schedule_for_test(gate1, 1);
+
+    let list1 = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(list1).unwrap();
+    host.clear_render_target(list1, view1, [0.1, 0.2, 0.3, 1.0])
+        .unwrap();
+    host.end_command_list(list1).unwrap();
+    host.submit(
+        &SubmitDesc::new(&[list1])
+            .waiting_on(gate1, 1)
+            .signalling(done1, 1),
+    )
+    .unwrap();
+    let gate_value = host.submission_count();
+
+    // Destroy `tex1` (image + view1 + slot1) and `view2` (view2 + slot2) at `gate_value`.
+    host.destroy_texture(tex1);
+    host.destroy_texture_view(view2);
+    assert_eq!(host.submission().views_retired.len(), 2);
+    assert!(host.textures_read().has_retired());
+    assert!(write_set(set_mutex).has_retired());
+    assert_ne!(
+        read_record(0),
+        [0u8; 32],
+        "slot must not scrub before gate_value completes"
+    );
+    assert_ne!(
+        read_record(1),
+        [0u8; 32],
+        "slot must not scrub before gate_value completes"
+    );
+
+    // Queue a second submission `gate_value + 1` that stays blocked on `gate2`.
+    let gate2 = host.create_fence(0).unwrap();
+    let done2 = host.create_fence(0).unwrap();
+    let gate2_sem = host.fences_read().fence(gate2).unwrap();
+    host.fences_write().schedule_for_test(gate2, 1);
+    host.submit(
+        &SubmitDesc::new(&[])
+            .waiting_on(gate2, 1)
+            .signalling(done2, 1),
+    )
+    .unwrap();
+
+    // Complete ONLY `gate_value`, keeping `gate_value + 1` in flight.
+    let signal1 = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate1_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal1) }.unwrap();
+    drop(gate1_sem);
+    host.wait_fence(done1, 1, Some(10_000_000_000)).unwrap();
+
+    // Collect at `gate_value`: slots must scrub AND views/image must drain at
+    // `gate_value` (proving slots shared `gate_value` and did not slip to `gate_value + 1`).
+    let completed = host.poll_timeline_completed();
+    assert!(completed >= gate_value);
+    host.release_due(host.submission(), completed);
+    assert_eq!(
+        read_record(0),
+        [0u8; 32],
+        "view1 T# must be scrubbed once gate_value completes"
+    );
+    assert_eq!(
+        read_record(1),
+        [0u8; 32],
+        "view2 T# must be scrubbed once gate_value completes"
+    );
+    assert!(host.submission().views_retired.is_empty());
+    assert!(!host.textures_read().has_retired());
+    assert_eq!(write_set(set_mutex).used_slots(), baseline);
+
+    // Unblock submission 2 and clean up.
+    let signal2 = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate2_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal2) }.unwrap();
+    drop(gate2_sem);
+    host.wait_fence(done2, 1, Some(10_000_000_000)).unwrap();
+    host.wait_idle().unwrap();
+
+    host.destroy_texture(tex2);
+    host.destroy_descriptor_heap(heap);
+    host.destroy_command_list(list1);
+    host.destroy_fence(done2);
+    host.destroy_fence(gate2);
+    host.destroy_fence(done1);
+    host.destroy_fence(gate1);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn detach_swapchain_images_invalidates_lists_and_defers_views_and_slots_until_idle() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    let baseline = host
+        .texture_set
+        .as_ref()
+        .map(|set| write_set(set).used_slots());
+
+    let backing = host
+        .allocator
+        .create_image(
+            vk::Extent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            },
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            MemoryKind::Device,
+        )
+        .unwrap();
+    let swap_desc = TextureDesc::texture_2d(
+        4,
+        4,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            render_target: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let swap_tex = host.textures_write().insert_swapchain_image(
+        swap_desc,
+        VkTexture {
+            sparse: None,
+            image: backing.image,
+            allocation: None,
+            placed_heap: None,
+            req_size: None,
+        },
+    );
+    let swap_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(
+            swap_tex,
+            Format::R8G8B8A8Unorm,
+        ))
+        .unwrap();
+    let srv_heap = if host.texture_set.is_some() {
+        let heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                2,
+            ))
+            .unwrap();
+        host.write_descriptors(heap, 0, &[Descriptor::Texture(swap_view)])
+            .unwrap();
+        Some(heap)
+    } else {
+        None
+    };
+
+    // Record a list referencing `swap_view` BEFORE detaching.
+    let list = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(list).unwrap();
+    host.clear_render_target(list, swap_view, [0.0, 0.0, 0.0, 1.0])
+        .unwrap();
+    host.end_command_list(list).unwrap();
+
+    // Park an unrelated submission in flight so `last > completed`.
+    let gate = host.create_fence(0).unwrap();
+    let done = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    host.fences_write().schedule_for_test(gate, 1);
+    host.submit(&SubmitDesc::new(&[]).waiting_on(gate, 1).signalling(done, 1))
+        .unwrap();
+
+    // Detach swapchain images BEFORE waiting: handles leave `textures` now, so
+    // submitting `list` is immediately rejected with `InvalidHandle` while the
+    // view and slot remain safely deferred until `last` completes.
+    let last = host.detach_swapchain_images(&[swap_tex]);
+    assert_eq!(host.texture_desc(swap_tex), Err(GpuError::InvalidHandle));
+    assert_eq!(
+        host.submit(&SubmitDesc::new(&[list])),
+        Err(GpuError::InvalidHandle)
+    );
+    assert_eq!(host.submission().views_retired.len(), 1);
+
+    // Complete the in-flight submission and release due objects.
+    let signal = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal) }.unwrap();
+    drop(gate_sem);
+    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
+    host.wait_idle().unwrap();
+    assert!(host.poll_timeline_completed() >= last);
+    assert!(host.submission().views_retired.is_empty());
+    if let (Some(set), Some(expected)) = (host.texture_set.as_ref(), baseline) {
+        assert_eq!(write_set(set).used_slots(), expected);
+        if let Some(heap) = srv_heap {
+            assert_eq!(write_set(set).record_slot(heap, 0), None);
+        }
+    }
+
+    if let Some(heap) = srv_heap {
+        host.destroy_descriptor_heap(heap);
+    }
+    host.destroy_command_list(list);
+    host.destroy_fence(done);
+    host.destroy_fence(gate);
+    host.allocator.destroy_image(backing);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn destroy_buffer_waits_for_active_submit_buffer_gate_without_holding_buffers_lock() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    let desc = BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload);
+    let buf = host.create_buffer(&desc).unwrap();
+
+    // Hold the submit-buffer critical section (simulating Phase 2 between
+    // `verify_lists_still_live` and `vkQueueSubmit2`).
+    let gate = host.buf_submit_gate.enter();
+
+    // `buffers` lock is NOT held across the submit window: creating and
+    // inspecting buffers on another thread completes immediately.
+    let other_create = Arc::clone(&host);
+    let extra = finishes("create_buffer during active submit gate", move || {
+        let extra = other_create.create_buffer(&desc).unwrap();
+        assert_eq!(other_create.buffer_desc(extra), Ok(desc));
+        extra
+    });
+
+    // `destroy_buffer` removes `buf` from the table promptly, then waits on
+    // `buf_submit_gate` before releasing `VkBuffer` and its memory.
+    let other_destroy = Arc::clone(&host);
+    let (done_tx, done_rx) = mpsc::channel();
+    let destroyer = std::thread::spawn(move || {
+        other_destroy.destroy_buffer(buf);
+        let _ = done_tx.send(());
+    });
+    let start = Instant::now();
+    while host.buffer_desc(buf).is_ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "destroy_buffer did not remove handle from BufferTable"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+        "destroy_buffer released VkBuffer while submit gate was still active"
+    );
+
+    drop(gate);
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("destroy_buffer did not wake after submit gate exited");
+    destroyer.join().unwrap();
+
+    // Same guarantee for the `destroy_on_unmap` path in `unmap_buffer`.
+    let mapped = host.create_buffer(&desc).unwrap();
+    let (mapped_tx, mapped_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (u_done_tx, u_done_rx) = mpsc::channel();
+    let other_unmap = Arc::clone(&host);
+    let unmapper = std::thread::spawn(move || {
+        let range = other_unmap.map_buffer(mapped, 0, 64).unwrap();
+        other_unmap.destroy_buffer(mapped);
+        let _ = mapped_tx.send(());
+        go_rx.recv().unwrap();
+        other_unmap.unmap_buffer(range);
+        let _ = u_done_tx.send(());
+    });
+    mapped_rx.recv().unwrap();
+    let gate2 = host.buf_submit_gate.enter();
+    go_tx.send(()).unwrap();
+    let start = Instant::now();
+    while host.buffer_desc(mapped).is_ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "unmap_buffer did not remove destroy_on_unmap handle from BufferTable"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        u_done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+        "unmap_buffer released destroy_on_unmap VkBuffer while submit gate was still active"
+    );
+    drop(gate2);
+    u_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("unmap_buffer did not wake after submit gate exited");
+    unmapper.join().unwrap();
+
+    host.destroy_buffer(extra);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
 #[ignore = "microbenchmark: run with GANTRY_VKHOST_CONFORMANCE=1 cargo test -p gantry-host --release bench_small_copy_lists_1_2_4_threads -- --ignored --nocapture"]
 fn bench_small_copy_lists_1_2_4_threads() {
     if std::env::var("GANTRY_VKHOST_CONFORMANCE").as_deref() != Ok("1") {

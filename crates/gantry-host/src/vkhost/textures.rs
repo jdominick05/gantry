@@ -1917,6 +1917,7 @@ impl<I, V> TextureTable<I, V> {
     /// later in-flight submission that may still refer to the image or its
     /// views (`VUID-vkDestroyImage-image-01000`). A swapchain image is not
     /// the caller's to destroy: it stays, with its views.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn destroy_at(
         &mut self,
         texture: TextureId,
@@ -1940,6 +1941,33 @@ impl<I, V> TextureTable<I, V> {
         } else {
             (Some(entry.payload), views)
         }
+    }
+
+    /// Remove `texture` and every view over it, always retiring the image into
+    /// `self.retired` at `gate = entry.ready.max(last)` and returning
+    /// `Some((gate, views))` so the caller retires the image, its views, and
+    /// their fixed-set slots at one timeline value before `release_due` scrubs
+    /// slots and destroys due views and images in order. Runs `on_image` on
+    /// the removed payload before storing it (e.g. to attach a reserved
+    /// texture's bind gate). Returns `None` for stale ids or swapchain images.
+    pub(crate) fn retire_at(
+        &mut self,
+        texture: TextureId,
+        last: u64,
+        on_image: impl FnOnce(&mut I),
+    ) -> Option<(u64, Vec<V>)> {
+        let owned = self
+            .textures
+            .get(texture)
+            .is_ok_and(|entry| !entry.swapchain);
+        if !owned {
+            return None;
+        }
+        let (mut entry, views) = self.remove(texture)?;
+        on_image(&mut entry.payload);
+        let gate = entry.ready.max(last);
+        self.retired.push((gate, entry.payload));
+        Some((gate, views))
     }
 
     /// Release one image of a swapchain and every view over it, for a resize

@@ -189,21 +189,21 @@ use crate::sync::Timeline;
 #[cfg(test)]
 use commands::{check_copy, check_fill_buffer, Checked, Retired, Used};
 use commands::{Commands, Fences, List, Registry};
-use device::{
-    allocation_error, api_version, driver_version, host_features, max_buffer_bytes,
-    memory_budget_supported, query_memory_budget_usage, timestamp_support, unified_memory,
-    vk_error,
-};
 #[cfg(test)]
 use device::{
-    buffer_usage, check_buffer_desc, check_placement, device_local_memory_budget_usage,
-    memory_kind, mip_levels,
+    allocation_error, buffer_usage, check_buffer_desc, check_placement,
+    device_local_memory_budget_usage, memory_kind, mip_levels,
+};
+use device::{
+    api_version, driver_version, host_features, max_buffer_bytes, memory_budget_supported,
+    query_memory_budget_usage, timestamp_support, unified_memory, vk_error,
 };
 use draws::{Clear, Draw, DrawCaps};
 use heaps::Heaps;
 #[cfg(test)]
 use lifecycle::collect_due;
-use lifecycle::{begin_recording, begin_recording_raw, record_visible};
+use lifecycle::{begin_recording_raw, record_visible};
+use loss::DeviceLossGate;
 use metrics::{ModuleScanCache, PipelineMetrics};
 pub use metrics::{PipelineMetricsSnapshot, VK_CREATE_DURATION_BUCKETS};
 use pipeline_cache::create_pipeline_cache;
@@ -225,6 +225,7 @@ use record_draw::IndirectDraw;
 use rect_list::{rect_list_gs_cache_stats, RectListGsCache};
 use roots::{BoundPipeline, Roots, SetSlot};
 use shaders::{GraphicsCaps, SubgroupCaps};
+use submit_gate::SubmitBufferGate;
 use swapchain::Swapchains;
 pub(crate) use tables::BufferTable;
 use tables::{lock_list, lock_list_live, write_set};
@@ -242,6 +243,7 @@ mod draws;
 mod execution;
 mod heaps;
 mod lifecycle;
+mod loss;
 mod mesh;
 mod metrics;
 mod pipeline_cache;
@@ -262,6 +264,7 @@ mod scrub;
 mod shaders;
 mod slots;
 mod sparse;
+mod submit_gate;
 mod swapchain;
 mod tables;
 #[cfg(test)]
@@ -493,6 +496,9 @@ pub struct VkHost {
     timeline_semaphore: vk::Semaphore,
     /// Highest host-timeline value observed as completed by the GPU.
     last_completed: AtomicU64,
+    /// Last host-timeline value committed to the Vulkan queue (lock-free copy
+    /// of `Submission::timeline.value()` for device-loss diagnostics).
+    last_submitted: AtomicU64,
     /// The highest bind-timeline value seen as completed.
     bind_completed: AtomicU64,
     /// The thread that makes sparse binds, on a device with sparse textures.
@@ -567,7 +573,8 @@ pub struct VkHost {
     destroy_epoch: std::sync::atomic::AtomicU64,
     buf_destroy_epoch: std::sync::atomic::AtomicU64,
     range_epoch: std::sync::atomic::AtomicU64,
-    fault_reported: std::sync::atomic::AtomicBool,
+    buf_submit_gate: SubmitBufferGate,
+    loss: DeviceLossGate,
     context: Context,
 }
 
@@ -577,6 +584,16 @@ struct ImageSpec {
     usage: vk::ImageUsageFlags,
     flags: vk::ImageCreateFlags,
     view_formats: Option<[vk::Format; 2]>,
+}
+
+/// Metadata allocations and bind-timeline retirement gate of a reserved
+/// (sparse) image.
+#[derive(Debug)]
+pub(super) struct SparseTexture {
+    pub(super) metadata: Vec<Allocation>,
+    /// Bind-timeline value captured when the texture is destroyed, which must
+    /// complete before the `VkImage` and its metadata allocations are freed.
+    pub(super) bind_gate: u64,
 }
 
 /// A texture's image and the memory bound to it. A swapchain image has no
@@ -590,8 +607,9 @@ struct VkTexture {
     /// committed (`None` for swapchain images or untracked test images).
     req_size: Option<u64>,
     /// A reserved image, with the memory the host bound to it itself (its
-    /// metadata aspect). Its tiles belong to tile pools.
-    sparse: Option<Vec<Allocation>>,
+    /// metadata aspect) and its bind-timeline retirement gate. Its tiles belong
+    /// to tile pools.
+    sparse: Option<SparseTexture>,
 }
 
 /// A command list's Vulkan objects: its own pool, the one primary buffer
@@ -645,6 +663,9 @@ struct Submission {
     /// Views of destroyed textures or views whose Vulkan image views must
     /// outlive every submission made before their destruction.
     views_retired: Vec<(u64, VkView)>,
+    /// Swapchains whose `destroy_swapchain` idle wait failed, deferred until
+    /// host teardown so in-flight swapchain handles are not destroyed early.
+    swapchains_retired: Vec<swapchain::Swapchain<VkSwapchain, vk::Semaphore>>,
     /// One value per successful submission; a list's last value says whether
     /// its pool may be reset, and a retired pool or fence when it may be
     /// released.
@@ -1011,6 +1032,7 @@ impl VkHost {
             presenter,
             timeline_semaphore,
             last_completed: AtomicU64::new(0),
+            last_submitted: AtomicU64::new(0),
             bind_completed: AtomicU64::new(0),
             binder,
             sparse: Mutex::new(sparse::SparseState::default()),
@@ -1020,6 +1042,7 @@ impl VkHost {
                 pending_transitions: Vec::new(),
                 staging_retired: Vec::new(),
                 views_retired: Vec::new(),
+                swapchains_retired: Vec::new(),
                 timeline,
             }),
             fences: RwLock::new(Fences::new()),
@@ -1049,7 +1072,8 @@ impl VkHost {
             destroy_epoch: std::sync::atomic::AtomicU64::new(1),
             buf_destroy_epoch: std::sync::atomic::AtomicU64::new(1),
             range_epoch: std::sync::atomic::AtomicU64::new(1),
-            fault_reported: std::sync::atomic::AtomicBool::new(false),
+            buf_submit_gate: SubmitBufferGate::new(),
+            loss: DeviceLossGate::new(),
             context,
         })
     }
