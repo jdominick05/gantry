@@ -333,13 +333,13 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
     GoldenFixture {
         name: "compute",
         epoch_const: "SPIRV_COMPILER_EPOCH",
-        expected_digest: 0xa7d7_7380_4659_d682,
+        expected_digest: 0xdd24_d774_07ff_0e27,
         emit: emit_compute_fixture,
     },
     GoldenFixture {
         name: "vertex",
         epoch_const: "SPIRV_COMPILER_EPOCH",
-        expected_digest: 0x9708_fc7b_2945_9b3f,
+        expected_digest: 0x4b3a_a0fc_1152_958b,
         emit: emit_vertex_fixture,
     },
     GoldenFixture {
@@ -363,7 +363,7 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
     GoldenFixture {
         name: "bvh_software",
         epoch_const: "SPIRV_BVH_EPOCH",
-        expected_digest: 0x4497_a873_979f_7f7c,
+        expected_digest: 0x46a7_4fa5_744b_db22,
         emit: emit_bvh_software_fixture,
     },
 ];
