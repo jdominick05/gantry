@@ -135,6 +135,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use binder::Binder;
+
 use ash::vk;
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment,
@@ -227,6 +229,7 @@ use textures::TextureTable;
 pub use textures::{a8_support, A8Hook};
 
 mod a8;
+mod binder;
 mod commands;
 mod device;
 mod draws;
@@ -473,9 +476,10 @@ pub struct VkHost {
     timeline_semaphore: vk::Semaphore,
     /// Highest host-timeline value observed as completed by the GPU.
     last_completed: AtomicU64,
-    /// The host-timeline value of the last sparse bind, which every later
-    /// submission waits for (0 before the first).
-    bind_value: AtomicU64,
+    /// The highest bind-timeline value seen as completed.
+    bind_completed: AtomicU64,
+    /// The thread that makes sparse binds, on a device with sparse textures.
+    binder: Option<Binder>,
     submission: Mutex<Submission>,
     /// Reserved textures, tile pools and mappings; taken after `submission`
     /// and before `queue_lock`.
@@ -489,8 +493,9 @@ pub struct VkHost {
     /// synchronisation Vulkan asks for, without holding `submission`.
     swapchains: RwLock<Swapchains<VkSwapchain, vk::Semaphore>>,
     /// Serialises `vkQueueSubmit2`, `vkQueuePresentKHR` and
-    /// `vkDeviceWaitIdle`, which need the queue externally synchronised.
-    queue_lock: Mutex<()>,
+    /// `vkDeviceWaitIdle`, which need the queue externally synchronised, and
+    /// the binds where they share the queue.
+    queue_lock: Arc<Mutex<()>>,
     lists: RwLock<Registry<CommandListTag, Arc<Mutex<VkListEntry>>>>,
     roots: RwLock<Roots<SignaturePayload, VkPipeline>>,
     heaps: RwLock<Heaps<Buffer>>,
@@ -873,6 +878,21 @@ impl VkHost {
             Some(set) => Some(set.binder(&context)?),
             None => None,
         };
+        let queue_lock = Arc::new(Mutex::new(()));
+        let binder = match context.bind_queue {
+            Some(queue) if sparse_memory_type.is_some() => {
+                let lock = if queue == context.queue {
+                    Arc::clone(&queue_lock)
+                } else {
+                    Arc::default()
+                };
+                let device = Arc::clone(&context.device);
+                let binder = Binder::new(device, queue, lock, timeline_semaphore)
+                    .map_err(|error| anyhow::anyhow!("the sparse bind thread: {error:?}"))?;
+                Some(binder)
+            }
+            _ => None,
+        };
         Ok(Self {
             adapter,
             device,
@@ -900,7 +920,8 @@ impl VkHost {
             presenter,
             timeline_semaphore,
             last_completed: AtomicU64::new(0),
-            bind_value: AtomicU64::new(0),
+            bind_completed: AtomicU64::new(0),
+            binder,
             sparse: Mutex::new(sparse::SparseState::default()),
             sparse_memory_type,
             submission: Mutex::new(Submission {
@@ -912,7 +933,7 @@ impl VkHost {
             }),
             fences: RwLock::new(Fences::new()),
             swapchains: RwLock::new(Swapchains::new()),
-            queue_lock: Mutex::new(()),
+            queue_lock,
             lists: RwLock::new(Registry::new()),
             roots: RwLock::new(Roots::new()),
             heaps: RwLock::new(Heaps::new()),

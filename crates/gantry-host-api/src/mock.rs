@@ -47,8 +47,8 @@ use crate::resource::{
     TextureViewDimension, aspect_compatible, copy_compatible, format_compatible,
 };
 use crate::sparse::{
-    SparseMemoryStats, TILE_BYTES, TextureTile, TextureTiling, TileMapping, TilePoolDesc, plan_binds,
-    TileTable, check_reserved_texture, standard_tile_shape,
+    SparseMemoryStats, TILE_BYTES, TextureTile, TextureTiling, TileMapping, TilePoolDesc,
+    TileTable, check_reserved_texture, plan_binds, standard_tile_shape,
 };
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
@@ -169,6 +169,26 @@ impl MockHost {
         self
     }
 
+    /// From now on, act as a device that has yet to make the binds of fenced
+    /// mappings: their signal value is not reached until something waits for
+    /// the fence (`wait_fence`, a submission that names it, `wait_idle`) or
+    /// [`MockHost::finish_tile_binds`] is called.
+    ///
+    /// Code that reads the new tiles before the value is reached happens to
+    /// work on a device that binds on the queue it submits to, and on a plain
+    /// mock. This shows it in a test.
+    pub fn hold_tile_binds(&self) {
+        self.lock().hold_binds = true;
+    }
+
+    /// Make the binds held since [`MockHost::hold_tile_binds`].
+    pub fn finish_tile_binds(&self) {
+        let mut state = self.lock();
+        finish_binds(&mut state.fences);
+        drop(state);
+        self.progress.notify_all();
+    }
+
     /// The mapped tiles of a reserved texture, in level, layer, row and
     /// column order, each with its pool and pool tile.
     pub fn mapped_tiles(&self, texture: TextureId) -> Vec<(TextureTile, TilePoolId, u32)> {
@@ -257,6 +277,8 @@ struct State {
     pool_bytes: HashMap<TilePoolId, u64>,
     /// Entries of the binds a device would have made.
     binds: u64,
+    /// Fenced mappings signal only when something waits for them.
+    hold_binds: bool,
 }
 
 struct Slot<T> {
@@ -329,6 +351,17 @@ fn mint<K: SlotKind>(slots: &mut Vec<Slot<K::Value>>, value: K::Value) -> Id<K> 
             value: Some(value),
         });
         Id::new((slots.len() - 1) as u32, 0)
+    }
+}
+
+/// The bind a fence waits for is made.
+fn finish_bind(fence: &mut MockFence) {
+    fence.value = fence.value.max(fence.held);
+}
+
+fn finish_binds(fences: &mut [Slot<MockFence>]) {
+    for fence in fences.iter_mut().filter_map(|slot| slot.value.as_mut()) {
+        finish_bind(fence);
     }
 }
 
@@ -750,6 +783,8 @@ struct MockCompute {
 
 struct MockFence {
     value: u64,
+    /// What a held tile bind will signal, or 0.
+    held: u64,
 }
 
 struct MockList {
@@ -1010,8 +1045,13 @@ impl HostGpu for MockHost {
             state.pool_bytes.remove(&pool);
         }
         if let Some(signal) = signal {
+            let hold = state.hold_binds;
             let fence = get(&mut state.fences, signal.fence)?;
-            fence.value = fence.value.max(signal.value);
+            if hold {
+                fence.held = fence.held.max(signal.value);
+            } else {
+                fence.value = fence.value.max(signal.value);
+            }
         }
         drop(state);
         self.progress.notify_all();
@@ -2239,6 +2279,7 @@ impl HostGpu for MockHost {
         Ok(mint::<FenceTag>(
             &mut self.lock().fences,
             MockFence {
+                held: 0,
                 value: initial_value,
             },
         ))
@@ -2255,6 +2296,7 @@ impl HostGpu for MockHost {
     fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
         let mut state = self.lock();
         let slot = get(&mut state.fences, fence)?;
+        finish_bind(slot);
         slot.value = slot.value.max(value);
         drop(state);
         self.progress.notify_all();
@@ -2292,6 +2334,7 @@ impl HostGpu for MockHost {
         }
         if let Some(wait) = desc.wait {
             let fence = get(&mut state.fences, wait.fence)?;
+            finish_bind(fence);
             if wait.value > fence.value {
                 return Err(GpuError::InvalidArgument(
                     "submission waits on a value that was never signalled",
@@ -2299,7 +2342,7 @@ impl HostGpu for MockHost {
             }
         }
         if let Some(signal) = desc.signal {
-            get(&mut state.fences, signal.fence)?;
+            finish_bind(get(&mut state.fences, signal.fence)?);
         }
 
         for list in desc.command_lists {
@@ -2330,6 +2373,7 @@ impl HostGpu for MockHost {
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         let deadline = timeout_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
         let mut state = self.lock();
+        finish_bind(get(&mut state.fences, fence)?);
         loop {
             if get(&mut state.fences, fence)?.value >= value {
                 return Ok(());
@@ -2355,6 +2399,7 @@ impl HostGpu for MockHost {
     }
 
     fn wait_idle(&self) -> GpuResult<()> {
+        self.finish_tile_binds();
         Ok(())
     }
 
@@ -3951,5 +3996,18 @@ mod tests {
         host.update_tile_mappings_fenced(&[], None, Some(FenceSignal { fence, value: 3 }))
             .expect("signal");
         assert_eq!(host.fence_value(fence), Ok(3));
+
+        host.hold_tile_binds();
+        for value in [4, 5] {
+            host.update_tile_mappings_fenced(&[], None, Some(FenceSignal { fence, value }))
+                .expect("signal");
+        }
+        assert_eq!(host.fence_value(fence), Ok(3));
+        host.finish_tile_binds();
+        assert_eq!(host.fence_value(fence), Ok(5));
+        host.update_tile_mappings_fenced(&[], None, Some(FenceSignal { fence, value: 6 }))
+            .expect("signal");
+        host.wait_fence(fence, 6, Some(0))
+            .expect("waiting finishes");
     }
 }

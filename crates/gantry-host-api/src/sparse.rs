@@ -27,9 +27,19 @@
 //!
 //! - Reading an unmapped tile gives zero. Writes and copies to it are
 //!   dropped.
-//! - A newly mapped tile holds undefined data until it is written.
-//! - One pool tile backs at most one texture tile at a time. Mapping it a
-//!   second time is refused until it is unmapped or its texture destroyed.
+//! - A newly mapped tile holds undefined data until it is written. Mapping
+//!   tiles that are mapped already makes them new again, unless exactly the
+//!   mapping in place is repeated.
+//! - One [`TileMapping`] takes its pool tiles as a whole. Which texture tile
+//!   of its rectangle holds which of them is the device's choice, so they can
+//!   be mapped again only when none of its tiles is still mapped by it: after
+//!   all of them are unmapped or mapped elsewhere, or the texture destroyed.
+//!   Map per level what comes and goes per level, and per tile what comes and
+//!   goes per tile.
+//! - Mappings of one call that follow each other, stack into a rectangle and
+//!   take consecutive pool tiles count as one. A host binds such a rectangle
+//!   in one piece ([`plan_binds`]), and what a bind costs a driver tends to
+//!   follow the number of pieces, not of tiles.
 //! - Destroying a reserved texture frees its pool tiles for new mappings at
 //!   once, because a later mapping is ordered after the earlier work.
 //! - Destroying a tile pool is allowed while tiles still map into it: the
@@ -916,8 +926,7 @@ mod tests {
     /// A table with a pool of 64 tiles and textures of 4 by 4 tiles.
     fn table(textures: u32) -> (TileTable, Vec<TextureId>, TilePoolId) {
         let mut table = TileTable::default();
-        let desc =
-            TextureDesc::texture_2d(512, 512, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+        let desc = TextureDesc::texture_2d(512, 512, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
         let tiling = TextureTiling {
             tile_width: 128,
             tile_height: 128,
@@ -964,8 +973,8 @@ mod tests {
         assert_eq!(binds(&mut table, &tiles), [(0, 0, 4, 4)]);
         // Pool tiles that jump split the bind: the memory forces it.
         let split = [
-            map(rect(ids[2], 0, 0, 4, 2), pool, 48),
-            map(rect(ids[2], 0, 2, 4, 2), pool, 56),
+            map(rect(ids[2], 0, 0, 4, 2), pool, 56),
+            map(rect(ids[2], 0, 2, 4, 2), pool, 48),
         ];
         assert_eq!(binds(&mut table, &split), [(0, 0, 4, 2), (0, 2, 4, 2)]);
         // Unmapping needs no memory, so any rectangle is one bind.
@@ -1017,7 +1026,11 @@ mod tests {
             .collect();
         assert_eq!(
             pieces,
-            [(1, 0, 1, Some(11)), (0, 1, 1, Some(12)), (1, 1, 1, Some(13))]
+            [
+                (1, 0, 1, Some(11)),
+                (0, 1, 1, Some(12)),
+                (1, 1, 1, Some(13))
+            ]
         );
     }
 }

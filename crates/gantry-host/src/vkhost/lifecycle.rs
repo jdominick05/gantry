@@ -302,7 +302,7 @@ impl VkHost {
                 .record_image_views_destroyed(destroyed_views);
         }
         for texture in textures {
-            self.release_texture(texture);
+            self.retire_texture(texture);
         }
         // Tile pool memory, after the images that were bound to it.
         self.release_sparse_due(completed);
@@ -714,7 +714,7 @@ impl VkHost {
             .extend(views.into_iter().map(|view| (last, view)));
         self.release_due(submission, completed);
         if let Some(image) = image {
-            self.release_texture(image);
+            self.retire_texture(image);
         }
         // (#168, #210) Each view's image and storage slots go with it, once no
         // submission made so far can read them.
@@ -841,6 +841,10 @@ impl Drop for VkHost {
         // A caller destroys its objects itself; this releases what it leaked
         // (or what a forgotten range kept mapped) once the device is idle, so
         // the context never destroys the device under a live object.
+        // The bind thread first: it hands over what it holds and ends.
+        if let Some(binder) = self.binder.as_mut() {
+            binder.stop();
+        }
         unsafe {
             let _ = self.context.device.device_wait_idle();
         }

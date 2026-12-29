@@ -6,6 +6,10 @@
 //! bind paths still run there, and then skip only the checks that unbound
 //! texels read zero. Each test says on stderr whether it made those checks.
 //!
+//! `GANTRY_VKHOST_BIND_QUEUE` picks the queue that binds: unset for a queue of
+//! its own where the device has one, `family` for one of another family,
+//! `shared` for the submission queue, as a device with one queue has it.
+//!
 //! ```text
 //! GANTRY_VKHOST_CONFORMANCE=1 GANTRY_VKHOST_DEVICE=0 \
 //!     cargo test --release -p gantry-host --lib -- tests_reserved --nocapture --test-threads=1
@@ -13,6 +17,7 @@
 
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use gantry_host_api::command::{
     Barrier, BufferTextureCopy, CommandListKind, Extent3, FenceSignal, FenceWait, Offset3,
@@ -27,7 +32,7 @@ use gantry_host_api::sparse::{TextureTiling, TileMapping, TilePoolDesc, TileRegi
 use gantry_host_api::{GpuError, HostGpu};
 
 use super::VkHost;
-use crate::context::{validation_errors, Context};
+use crate::context::{validation_errors, Context, SparseQueue};
 
 /// One test on the device at a time.
 static DEVICE_LOCK: Mutex<()> = Mutex::new(());
@@ -60,11 +65,26 @@ fn rig() -> Option<Rig> {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let errors_before = validation_errors();
-    let context = Context::new(true, index, None).expect("a headless Vulkan device");
+    let queue = match std::env::var("GANTRY_VKHOST_BIND_QUEUE").as_deref() {
+        Ok("shared") => SparseQueue::Shared,
+        Ok("family") => SparseQueue::OtherFamily,
+        _ => SparseQueue::Own,
+    };
+    let context =
+        Context::with_sparse_queue(true, index, None, queue).expect("a headless Vulkan device");
     let strict = context.features.residency_non_resident_strict;
     let mut host = VkHost::new(context).expect("a VkHost");
+    if host.binder.is_some() {
+        say(if !host.binds_beside_work() {
+            "binds on the submission queue"
+        } else if host.context.bind_family == host.context.family {
+            "binds on a second queue of the submission queue's family"
+        } else {
+            "binds on a queue of another family"
+        });
+    }
     if host.sparse_memory_type.is_none() {
-        say("SKIPPED: the device has no sparse 2D images on the host's queue");
+        say("SKIPPED: the device has no sparse 2D images");
         return None;
     }
     if strict {
@@ -529,11 +549,79 @@ fn fenced_mappings_and_a_destroyed_pool_keep_their_order() {
 }
 
 #[test]
+fn a_fenced_mapping_is_in_effect_at_its_value_and_a_budget_spreads_it() {
+    let Some(rig) = rig() else {
+        return;
+    };
+    let host = &rig.host;
+    let binds = || host.sparse_memory_stats().unwrap().binds;
+    let size = 512;
+    let (texture, tiling) = rig.texture(size, 2, 1);
+    let counts: Vec<u32> = (0..2)
+        .map(|mip| {
+            let (width, height) = level_tiles(&tiling, size, mip);
+            width * height
+        })
+        .collect();
+    let pool = rig.pool(counts[0] + counts[1]);
+    host.wait_idle().unwrap();
+    let mapped = host.create_fence(0).unwrap();
+    let other = host.create_fence(0).unwrap();
+    host.set_tile_bind_budget(Some(1));
+    let before = binds();
+    host.update_tile_mappings_fenced(
+        &[
+            TileMapping::map(level(&tiling, texture, size, 0), pool, 0),
+            TileMapping::map(level(&tiling, texture, size, 1), pool, counts[0]),
+        ],
+        None,
+        Some(FenceSignal {
+            fence: mapped,
+            value: 1,
+        }),
+    )
+    .unwrap();
+    if !host.binds_beside_work() {
+        // Each level is one bind, and each submission lets one through.
+        assert_eq!(binds(), before);
+        host.submit(&SubmitDesc::new(&[]).signalling(other, 1))
+            .unwrap();
+        host.wait_fence(other, 1, TIMEOUT).unwrap();
+        let start = Instant::now();
+        while binds() == before && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(binds(), before + 1);
+        assert_eq!(host.fence_value(mapped).unwrap(), 0);
+    }
+    // A submission that waits for the value lets the rest go.
+    host.submit(
+        &SubmitDesc::new(&[])
+            .waiting_on(mapped, 1)
+            .signalling(other, 2),
+    )
+    .unwrap();
+    host.wait_fence(other, 2, TIMEOUT).unwrap();
+    assert_eq!(host.fence_value(mapped).unwrap(), 1);
+    assert_eq!(binds(), before + 2);
+    host.set_tile_bind_budget(None);
+    for mip in 0..2 {
+        rig.write(texture, size, mip, 0, 0x40 + mip as u8);
+        rig.expect(texture, size, mip, 0, 0x40 + mip as u8);
+    }
+    host.destroy_fence(mapped);
+    host.destroy_fence(other);
+    rig.finish();
+}
+
+#[test]
 fn a_failed_bind_is_tried_again_whole_and_in_order() {
     let Some(rig) = rig() else {
         return;
     };
     let host = &rig.host;
+    let binder = || host.binder.as_ref().expect("a binder");
+    let failed = || host.sparse_memory_stats().unwrap().failed_binds;
     let size = 512;
     let (texture, tiling) = rig.texture(size, 2, 1);
     let (other, _) = rig.texture(size, 2, 1);
@@ -544,13 +632,14 @@ fn a_failed_bind_is_tried_again_whole_and_in_order() {
     let backing = |first: u32| -> Vec<u32> { (first..first + count).collect() };
     // The pool tiles of the last bind, which takes the level in one piece.
     let issued = || -> Vec<u32> {
-        let state = host.sparse_state();
-        let [bind] = state.issued[..] else {
-            panic!("one bind for a level, not {:?}", state.issued);
+        let issued = binder().issued();
+        let [bind] = issued[..] else {
+            panic!("one bind for a level, not {issued:?}");
         };
         assert_eq!((bind.mip, bind.x, bind.y), (1, 0, 0));
-        let (_, first) = bind.backing.expect("mapped");
-        (first..first + bind.width * bind.height).collect()
+        bind.backing.map_or_else(Vec::new, |(_, first)| {
+            (first..first + bind.width * bind.height).collect()
+        })
     };
     // The queued initial transitions are not part of what follows.
     host.wait_idle().unwrap();
@@ -559,22 +648,20 @@ fn a_failed_bind_is_tried_again_whole_and_in_order() {
 
     host.update_tile_mappings(&[TileMapping::map(level_one, pool, 0)])
         .unwrap();
-    host.sparse_state().fail_binds = 2;
+    binder().fail_next(2);
     assert_eq!(submit(1), Err(GpuError::OutOfMemory));
     assert_eq!(host.fence_value(fence).unwrap(), 0);
-    assert_eq!(host.sparse_memory_stats().unwrap().failed_binds, 1);
-    // A later change of the same tiles goes behind the one that failed: the
-    // retry binds the newest, once.
+    assert_eq!(failed(), 1);
+    // A later change of the same tiles goes behind the one that failed, which
+    // is tried first.
     host.update_tile_mappings(&[TileMapping::map(level_one, pool, count)])
         .unwrap();
     assert_eq!(submit(1), Err(GpuError::OutOfMemory));
-    assert_eq!(host.sparse_memory_stats().unwrap().failed_binds, 2);
-    assert!(host.sparse_state().issued.is_empty());
+    assert_eq!(failed(), 2);
+    assert!(binder().issued().is_empty());
     submit(1).unwrap();
     host.wait_fence(fence, 1, TIMEOUT).unwrap();
-    let mut got = issued();
-    got.sort_unstable();
-    assert_eq!(got, backing(count));
+    assert_eq!(issued(), backing(count));
 
     // The level is on the second half of the pool: what another texture
     // writes through the first half does not reach it.
@@ -589,35 +676,43 @@ fn a_failed_bind_is_tried_again_whole_and_in_order() {
     host.update_tile_mappings(&[TileMapping::unmap(level(&tiling, other, size, 1))])
         .unwrap();
     host.wait_idle().unwrap();
-    host.sparse_state().fail_binds = 1;
+    binder().fail_next(u32::MAX);
+    host.update_tile_mappings_fenced(
+        &[TileMapping::map(level_one, pool, 0)],
+        Some(FenceWait { fence, value: 1 }),
+        Some(FenceSignal { fence, value: 2 }),
+    )
+    .unwrap();
     assert_eq!(
-        host.update_tile_mappings_fenced(
-            &[TileMapping::map(level_one, pool, 0)],
-            Some(FenceWait { fence, value: 1 }),
-            Some(FenceSignal { fence, value: 2 }),
-        ),
+        host.wait_fence(fence, 2, TIMEOUT),
         Err(GpuError::OutOfMemory)
     );
     assert_eq!(host.fence_value(fence).unwrap(), 1);
-    submit(2).unwrap();
+    assert_eq!(
+        host.submit(&SubmitDesc::new(&[]).waiting_on(fence, 2)),
+        Err(GpuError::OutOfMemory)
+    );
+    binder().fail_next(0);
     host.wait_fence(fence, 2, TIMEOUT).unwrap();
-    let mut got = issued();
-    got.sort_unstable();
-    assert_eq!(got, backing(0));
+    assert_eq!(issued(), backing(0));
     rig.write(texture, size, 1, 0, 0x73);
     rig.expect(texture, size, 1, 0, 0x73);
 
-    // A texture destroyed while its binds fail takes them with it.
+    // A texture destroyed while its binds fail stays until they are made.
     host.update_tile_mappings(&[TileMapping::map(
         level(&tiling, other, size, 1),
         pool,
         count,
     )])
     .unwrap();
-    host.sparse_state().fail_binds = 1;
+    let before = failed();
+    binder().fail_next(u32::MAX);
     host.destroy_texture(other);
+    assert!(failed() > before);
+    assert_eq!(host.wait_idle(), Err(GpuError::OutOfMemory));
+    binder().fail_next(0);
     host.wait_idle().unwrap();
-    assert_eq!(host.sparse_memory_stats().unwrap().failed_binds, 4);
+    assert_eq!(host.retired_reserved_images(), 0);
     host.destroy_fence(fence);
     rig.finish();
 }

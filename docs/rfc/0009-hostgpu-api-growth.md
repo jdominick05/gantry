@@ -280,8 +280,8 @@ public fields (section 2.4), `create_mesh_pipeline_ex` over a
   `width` only. Pool tiles follow the region's tiles in `x`, `y`, `z` order.
 - The call is a queue operation ordered with `submit`: work submitted earlier
   sees the old mappings, work submitted later the new ones. That is D3D12's
-  queue-ordered `UpdateTileMappings`. A Vulkan host chains
-  `vkQueueBindSparse` on its timeline semaphore.
+  queue-ordered `UpdateTileMappings`. A Vulkan host orders
+  `vkQueueBindSparse` with timeline semaphores (section 4.5).
 
 ### 4.5 Reserved 2D textures
 
@@ -303,24 +303,52 @@ textures, and a buffer region is `Unsupported("sparse resources")`.
   and `layer` = the tail's index; `x` counts tiles of the tail and the height
   and depth are 1. No new variant is needed.
 - Each mapping replaces its whole region. A call applies all of its mappings
-  or none. One pool tile backs at most one texture tile; a second use is
-  `InvalidArgument`.
-- `update_tile_mappings_fenced` takes the `wait` and `signal` of a submission,
-  under the same rules.
+  or none.
+- One mapping takes its pool tiles as a whole, and they can be mapped again
+  once none of its tiles is still mapped by it. Which tile of its rectangle
+  holds which pool tile is the device's choice: Vulkan states no memory order
+  for a bind of several blocks. Mappings of one call that stack into a
+  rectangle over consecutive pool tiles count as one. `plan_binds` turns the
+  changes into as few rectangles as that allows, and every host uses it, so
+  `SparseMemoryStats::binds` means the same on each.
 - A newly mapped tile is undefined until written. Destroying a texture frees
   its pool tiles for new mappings at once. A destroyed pool keeps its memory
-  until nothing maps into it and earlier work has completed.
-- `sparse_memory_stats` reports reserved, bound and pool bytes.
+  until nothing maps into it and earlier work and binds have completed.
+- `sparse_memory_stats` reports reserved, bound and pool bytes, the binds
+  made and the binds refused.
 - `MockHost::with_sparse_textures` models the same rules.
 
-`VkHost` records an unfenced mapping and issues everything recorded as one
-`vkQueueBindSparse` before the next submission, fenced mapping, `wait_idle`
-or destruction of a texture or pool. A bind starts after all submitted work
-and every later submission waits for it, so it delays that work by its own
-duration.
-Nothing recorded is dropped before its bind has succeeded: a refused bind is
-returned by the call that needed it, tried again by the next one, and counted
-in `SparseMemoryStats::failed_binds`.
+There are two kinds of mapping.
+
+- `update_tile_mappings` is ordered with `submit`: later submissions wait for
+  it.
+- `update_tile_mappings_fenced` with a `signal` is not. It takes the `wait`
+  and `signal` of a submission, and the mappings are in effect from the
+  signal's value: until `fence_value` reaches it, no work may access a tile
+  the call maps or unmaps unless its submission waits for the value. A caller
+  that streams keeps its view on the old levels until then. `MockHost` can
+  hold the value back (`hold_tile_binds`), so that a test sees a caller that
+  does not wait. Without a `signal` the call is ordered like the first kind.
+
+`VkHost` makes every bind on a thread of its own, because `vkQueueBindSparse`
+may block for as long as the driver takes, and a sparse bind is not ordered by
+its queue. The jobs carry a timeline semaphore of their own: each waits for the
+one before it and for the work submitted before the call that made it, so no
+tile loses its memory under that work. No job reaches a submission's wait
+before the queue has taken it. The queue is, in this order: a second queue of
+the family the host submits to (reserved images stay exclusive to it), a queue
+of another family with sparse binding (they are created concurrent over the two,
+so that no ownership has to move), or the submission queue itself. On the last,
+work submitted after a bind waits behind it whether or not it names the fence;
+`VkHost::set_tile_bind_budget` spreads the binds of fenced mappings over
+submissions, a number of them each. A second queue changes when work waits,
+never what a mapping does.
+
+An unfenced mapping is recorded and issued with everything else recorded before
+the next submission, fenced mapping, `wait_idle` or destruction of a texture or
+pool. A refused bind is kept and tried again before anything behind it,
+returned by whatever needed it in order or waited for its fence, and counted in
+`SparseMemoryStats::failed_binds`.
 
 ## 5. Not modelled yet
 

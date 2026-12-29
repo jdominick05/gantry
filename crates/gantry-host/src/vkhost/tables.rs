@@ -375,10 +375,18 @@ impl VkHost {
     /// submit carries a host-timeline value, so those reach the queue in order.
     pub(super) fn queue_submit(&self, info: vk::SubmitInfo2<'_>) -> Result<(), vk::Result> {
         // A sparse bind is not ordered with submissions by the queue, so this
-        // one waits for the last bind until the GPU is seen past it.
-        let bind = self.bind_value.load(Ordering::Acquire);
+        // one waits for the last ordered bind until the GPU is seen past it.
+        let ordered = self.binder.as_ref().and_then(|binder| {
+            let value = binder.ordered_submitted();
+            if value <= self.bind_completed.load(Ordering::Acquire) {
+                return None;
+            }
+            let completed = binder.completed();
+            self.bind_completed.fetch_max(completed, Ordering::AcqRel);
+            (value > completed).then_some((binder.timeline(), value))
+        });
         let mut waits = Vec::new();
-        if bind > self.last_completed.load(Ordering::Acquire) {
+        if let Some((timeline, value)) = ordered {
             if info.wait_semaphore_info_count > 0 {
                 // SAFETY: the builder set the pointer and count from a slice
                 // that outlives `info`.
@@ -391,8 +399,8 @@ impl VkHost {
             }
             waits.push(
                 vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.timeline_semaphore)
-                    .value(bind)
+                    .semaphore(timeline)
+                    .value(value)
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
             );
         }
@@ -412,12 +420,18 @@ impl VkHost {
     }
 
     /// `vkDeviceWaitIdle`, which needs every queue externally synchronised,
-    /// under `queue_lock`.
+    /// under `queue_lock` and the bind queue's.
     pub(super) fn device_idle(&self) -> Result<(), vk::Result> {
         let _queue = self
             .queue_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let _bind_queue = self
+            .binder
+            .as_ref()
+            .map(|binder| binder.queue_lock())
+            .filter(|lock| !Arc::ptr_eq(lock, &self.queue_lock))
+            .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
         unsafe { self.context.device.device_wait_idle() }
     }
 

@@ -1284,12 +1284,27 @@ pub trait HostGpu: Send + Sync {
     }
 
     /// [`HostGpu::update_tile_mappings`] ordered with fences: the mappings
-    /// apply after `wait`, and `signal` is set once they are in effect.
+    /// apply after `wait`, and `signal` is set once they are in effect. `wait`
+    /// and `signal` follow the rules of a submission's. An empty `mappings`
+    /// still waits and signals. Work submitted before the call sees the old
+    /// mappings.
     ///
-    /// The order with [`HostGpu::submit`] holds as well: work submitted before
-    /// the call sees the old mappings and work submitted after it the new
-    /// ones. `wait` and `signal` follow the rules of a submission's. An empty
-    /// `mappings` still waits and signals.
+    /// With a `signal`, later submissions do **not** wait for the mappings,
+    /// so that a bind of any size holds no frame up. The mappings are in
+    /// effect from the signal's value: until
+    /// [`HostGpu::fence_value`] has reached it, no work may access a tile the
+    /// call maps or unmaps, unless its submission waits for the value. A
+    /// caller that streams a level in keeps its view on the old levels until
+    /// then. Some devices happen to make later work wait anyway; code must
+    /// not rely on it.
+    ///
+    /// Without a `signal` the order with [`HostGpu::submit`] holds as for
+    /// [`HostGpu::update_tile_mappings`]: work submitted after the call sees
+    /// the new mappings.
+    ///
+    /// A host may make the bind after the call returns. A driver's refusal
+    /// then shows where something waits for the value: in
+    /// [`HostGpu::wait_fence`] or a submission that waits for it.
     ///
     /// Requires [`Features::sparse_textures`]; the default answers
     /// `Unsupported("sparse textures")`.
