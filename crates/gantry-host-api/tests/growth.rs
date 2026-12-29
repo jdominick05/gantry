@@ -36,11 +36,30 @@ use gantry_host_api::resource::{
     TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion};
-use gantry_host_api::{BufferId, GpuError, GpuResult, HostGpu, QueryHeapId, TextureId, TilePoolId};
+use gantry_host_api::{
+    BufferId, GpuError, GpuResult, HostGpu, PipelineBinary, PipelineBinaryStore, PipelineContent,
+    QueryHeapId, TextureId, TilePoolId,
+};
 
 const SPIRV: &[u32] = &[0x0723_0203, 0x0001_0000];
 
 fn assert_send_sync<T: Send + Sync + ?Sized>() {}
+
+/// A store that keeps nothing: the defaults never reach it.
+struct NoStore;
+
+impl PipelineBinaryStore for NoStore {
+    fn open(&self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn load(&self, _: &[u8], _: &PipelineContent) -> Option<Vec<PipelineBinary>> {
+        None
+    }
+    fn wants(&self, _: &[u8], _: &PipelineContent) -> bool {
+        false
+    }
+    fn save(&self, _: &[u8], _: &PipelineContent, _: Vec<PipelineBinary>) {}
+}
 
 #[track_caller]
 fn unsupported<T: std::fmt::Debug>(result: GpuResult<T>, capability: &str) {
@@ -359,6 +378,11 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
         "sparse textures",
     );
     unsupported(host.sparse_memory_stats(), "sparse textures");
+    assert!(!features.pipeline_binaries);
+    unsupported(
+        host.set_pipeline_binary_store(std::sync::Arc::new(NoStore)),
+        "pipeline binaries",
+    );
 
     // Global barriers (RFC 0010), on every list kind, with a real barrier, a
     // narrower one and an empty slice: the default refuses all of them with
@@ -704,7 +728,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 51] = [
+const DEFAULTED: [&str; 52] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -773,6 +797,7 @@ const DEFAULTED: [&str; 51] = [
     "texture_tiling",
     "update_tile_mappings_fenced",
     "sparse_memory_stats",
+    "set_pipeline_binary_store",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether

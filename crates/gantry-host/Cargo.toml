@@ -28,6 +28,11 @@ wgsl = ["dep:naga"]
 # or through `graphics::triangle_shaders`). Every other bin keeps
 # autodiscovery.
 [[bin]]
+name = "pipebin"
+path = "src/bin/pipebin.rs"
+required-features = ["wgsl"]
+
+[[bin]]
 name = "commands"
 path = "src/bin/commands.rs"
 required-features = ["wgsl"]
@@ -48,4 +53,4 @@ path = "src/bin/graphics.rs"
 required-features = ["wgsl"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

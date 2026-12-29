@@ -209,7 +209,7 @@ for bin in "${plain_bins[@]}"; do
     plain_bin_args+=(--bin "$bin")
 done
 
-wgsl_bins=(commands compute edge graphics)
+wgsl_bins=(commands compute edge graphics pipebin)
 wgsl_bin_args=()
 for bin in "${wgsl_bins[@]}"; do
     wgsl_bin_args+=(--bin "$bin")
@@ -241,6 +241,8 @@ echo "running headless demos with --validation"
 # compute, graphics, commands and edge compile WGSL test shaders, so they are
 # `required-features = ["wgsl"]` bins (naga is optional, off by default).
 run_demo compute --descriptor-buffer --validation
+# Prints "not supported" where the driver lacks VK_KHR_pipeline_binary.
+run_demo pipebin --sets 2 --ops 20 --validation
 run_demo texload --validation
 run_demo texload --bvh-stub --validation
 run_demo texload --bvh --bvh-telemetry --validation
