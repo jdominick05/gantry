@@ -107,8 +107,10 @@ impl VkHost {
                 })
             }
             Err(result) => {
+                // A lost device is reported before cleanup touches it.
+                let error = self.map_vk_error("allocate_command_buffers", result);
                 unsafe { device.destroy_command_pool(pool, None) };
-                Err(self.map_vk_error("allocate_command_buffers", result))
+                Err(error)
             }
         }
     }
@@ -188,8 +190,9 @@ impl VkHost {
             }
             if list.needs_reset || list.peak_bytes >= self.pool_cache_limits.trim_bytes {
                 if let Err(err) = self.reset_vk_list(&mut list) {
+                    let error = self.map_vk_error("reset_command_pool", err);
                     self.destroy_vk_list(list);
-                    return Err(self.map_vk_error("reset_command_pool", err));
+                    return Err(error);
                 }
             }
             self.pool_counters.note_reused();
@@ -229,8 +232,8 @@ impl VkHost {
         }
         if list.needs_reset || action == RecycleAction::ResetAndTrim {
             if let Err(err) = self.reset_vk_list(&mut list) {
-                self.destroy_vk_list(list);
                 let _ = self.map_vk_error("reset_command_pool", err);
+                self.destroy_vk_list(list);
                 return;
             }
         }
@@ -666,8 +669,6 @@ impl VkHost {
     /// before anything that makes a texture's image visible to the queue:
     /// `submit`, `wait_idle` and `destroy_texture`.
     pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
-        // Recorded tile mappings go first: the same callers need them visible.
-        self.flush_binds(submission)?;
         if submission.pending_transitions.is_empty() {
             return Ok(());
         }
@@ -977,7 +978,24 @@ impl VkHost {
         // transition is dropped here instead: the image then retires against
         // its pending `ready` (a leak until the host drops, never a use after
         // free), and no later flush records a barrier on it.
-        let _ = self.flush_transitions(&mut submission);
+        let queued = submission
+            .pending_transitions
+            .iter()
+            .any(|pending| pending.texture == texture);
+        if queued {
+            // It has to follow the binds of new images, which are waited for
+            // without the lock.
+            drop(submission);
+            submission = match self.submission_after_binds(None, None) {
+                Ok((mut submission, _)) => {
+                    let _ = self.flush_transitions(&mut submission);
+                    submission
+                }
+                Err(_) => self.submission(),
+            };
+        } else {
+            self.push_binds(&submission);
+        }
         submission
             .pending_transitions
             .retain(|pending| pending.texture != texture);
