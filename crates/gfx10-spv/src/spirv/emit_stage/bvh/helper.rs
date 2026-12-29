@@ -17,11 +17,14 @@
 //! - Triangle nodes (`0..=3`, 64 B) delegated to [`super::tri`].
 
 use super::sample::BvhSampleArgs;
-use super::{BvhHelperIds, BvhVaHookIds, ResolvedBvhSpec};
+use super::{
+    BvhHelperIds, BvhVaHookIds, GLSL_F_MAX, GLSL_F_MIN, GLSL_UNPACK_HALF_2X16, ResolvedBvhSpec,
+    box_uses_vec4_loads,
+};
 use crate::ShaderError;
 use crate::spirv::emit_stage::StageEmit;
 use crate::spirv::writer::*;
-use crate::spirv::{BvhFloatMode, HelperClass};
+use crate::spirv::{BvhAddressMode, BvhFloatMode, HelperClass};
 
 const GLSL_U_MAX: u32 = 41;
 
@@ -140,20 +143,23 @@ impl StageEmit<'_> {
             writer.id(),
             writer.id(),
         );
-        let (loop_header, loop_body, child_load_branch, load_b32, load_b16) = (
-            writer.id(),
-            writer.id(),
-            writer.id(),
-            writer.id(),
-            writer.id(),
-        );
-        let (bounds_merge, child_empty, child_merge, loop_cont, loop_merge) = (
-            writer.id(),
-            writer.id(),
-            writer.id(),
-            writer.id(),
-            writer.id(),
-        );
+        // Preserve the exact pre-entry label reservation order for
+        // CheckedPortable so its emitted SPIR-V stays byte-identical.
+        let checked_box_labels =
+            (self.bvh_float_mode == BvhFloatMode::CheckedPortable).then(|| {
+                (
+                    writer.id(),
+                    writer.id(),
+                    writer.id(),
+                    writer.id(),
+                    writer.id(),
+                    writer.id(),
+                    writer.id(),
+                    writer.id(),
+                    writer.id(),
+                    writer.id(),
+                )
+            });
 
         // --- Entry: T# decode, pointer type/bounds/48-bit VA guard ---
         writer.op(OP_LABEL, &[entry]);
@@ -369,334 +375,370 @@ impl StageEmit<'_> {
         writer.op(OP_SELECTION_MERGE, &[dispatch_merge, 0]);
         writer.op(OP_BRANCH_CONDITIONAL, &[is_box, box_prep, tri_entry]);
 
-        // --- Valid box preparation ---
-        writer.op(OP_LABEL, &[box_prep]);
-        let mut ray_bad = self.bvh_is_nan(writer, extent);
-        for &o in &orig {
-            let nan = self.bvh_is_nan(writer, o);
-            let inf = self.bvh_is_inf(writer, o);
-            let bad = self.bvh_bool(writer, OP_LOGICAL_OR, nan, inf);
-            ray_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, bad);
-        }
-        for &iv in &inv {
-            let nan = self.bvh_is_nan(writer, iv);
-            ray_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, nan);
-        }
-        let ext_canon = self.bvh_canon(writer, extent);
-        let ext_key = self.bvh_key(writer, ext_canon);
-        let steps = self.bvh_u32(writer, OP_IADD, grow, ku32(spec.grow_allowance_steps));
-        writer.op(OP_BRANCH, &[loop_header]);
-
-        // --- 4-child loop ---
-        let next_i = writer.id();
-        let next_ptrs = [writer.id(), writer.id(), writer.id(), writer.id()];
-        let next_keys = [writer.id(), writer.id(), writer.id(), writer.id()];
-
-        writer.op(OP_LABEL, &[loop_header]);
-        let idx = writer.id();
-        writer.op(OP_PHI, &[u32_ty, idx, ku32(0), box_prep, next_i, loop_cont]);
-        let (miss_ptr, key_miss) = (ku32(spec.miss_pointer), ku32(u32::MAX));
-        let (mut ptrs, mut keys) = ([0u32; 4], [0u32; 4]);
-        for c in 0..4 {
-            ptrs[c] = writer.id();
-            writer.op(
-                OP_PHI,
-                &[u32_ty, ptrs[c], miss_ptr, box_prep, next_ptrs[c], loop_cont],
-            );
-            keys[c] = writer.id();
-            writer.op(
-                OP_PHI,
-                &[u32_ty, keys[c], key_miss, box_prep, next_keys[c], loop_cont],
-            );
-        }
-        let loop_cond = self.bvh_cmp(writer, OP_U_LESS_THAN, idx, ku32(4));
-        writer.op(OP_LOOP_MERGE, &[loop_merge, loop_cont, 0]);
-        writer.op(OP_BRANCH_CONDITIONAL, &[loop_cond, loop_body, loop_merge]);
-
-        // --- Loop body: load child pointer, skip bounds if empty_child ---
-        writer.op(OP_LABEL, &[loop_body]);
-        let child_off = if spec.box16_child_offsets == spec.box32_child_offsets {
-            self.bvh_select4(writer, idx, spec.box32_child_offsets)
-        } else {
-            let off16 = self.bvh_select4(writer, idx, spec.box16_child_offsets);
-            let off32 = self.bvh_select4(writer, idx, spec.box32_child_offsets);
-            self.bvh_sel(writer, u32_ty, is_box32, off32, off16)
-        };
-        let child_off64 = self.bvh_u64_from_u32(writer, child_off);
-        let child_ptr_addr = self.bvh_u64(writer, OP_IADD, eff_node_addr, child_off64);
-        let child_ptr = self.bvh_phys_load(writer, child_ptr_addr);
-        let non_empty = self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(spec.empty_child));
-        writer.op(OP_SELECTION_MERGE, &[child_merge, 0]);
-        writer.op(
-            OP_BRANCH_CONDITIONAL,
-            &[non_empty, child_load_branch, child_empty],
-        );
-
-        writer.op(OP_LABEL, &[child_empty]);
-        writer.op(OP_BRANCH, &[child_merge]);
-
-        // --- Load box32 (6 f32) or box16 (3 packed f16 pairs) ---
-        writer.op(OP_LABEL, &[child_load_branch]);
-        writer.op(OP_SELECTION_MERGE, &[bounds_merge, 0]);
-        writer.op(OP_BRANCH_CONDITIONAL, &[is_box32, load_b32, load_b16]);
-
-        writer.op(OP_LABEL, &[load_b32]);
-        let b32_off = self.bvh_select4(writer, idx, spec.box32_bounds_offsets);
-        let b32_off64 = self.bvh_u64_from_u32(writer, b32_off);
-        let b32_base = self.bvh_u64(writer, OP_IADD, eff_node_addr, b32_off64);
-        let mut b32 = [0u32; 6];
-        for k in 0..6 {
-            let addr = if k == 0 {
-                b32_base
-            } else {
-                self.bvh_u64(writer, OP_IADD, b32_base, ku64((k * 4) as u64))
-            };
-            b32[k] = self.bvh_phys_load(writer, addr);
-        }
-        writer.op(OP_BRANCH, &[bounds_merge]);
-
-        writer.op(OP_LABEL, &[load_b16]);
-        let b16_off = self.bvh_select4(writer, idx, spec.box16_bounds_offsets);
-        let b16_off64 = self.bvh_u64_from_u32(writer, b16_off);
-        let b16_base = self.bvh_u64(writer, OP_IADD, eff_node_addr, b16_off64);
-        let w0 = self.bvh_phys_load(writer, b16_base);
-        let a1 = self.bvh_u64(writer, OP_IADD, b16_base, ku64(4));
-        let w1 = self.bvh_phys_load(writer, a1);
-        let a2 = self.bvh_u64(writer, OP_IADD, b16_base, ku64(8));
-        let w2 = self.bvh_phys_load(writer, a2);
-        let mut b16 = [0u32; 6];
-        for (k, (word, high)) in [
-            (w0, false),
-            (w0, true),
-            (w1, false),
-            (w1, true),
-            (w2, false),
-            (w2, true),
-        ]
-        .into_iter()
-        .enumerate()
+        // --- Box branch (box16/box32): CheckedPortable stays byte-identical;
+        //     NativeFloatPreserve uses the optimized float/vector/sort path ---
+        let (box_res, box_done) = if let Some((
+            loop_header,
+            loop_body,
+            child_load_branch,
+            load_b32,
+            load_b16,
+            bounds_merge,
+            child_empty,
+            child_merge,
+            loop_cont,
+            loop_merge,
+        )) = checked_box_labels
         {
-            let f = self.half_to_f32(writer, word, high, 0)?;
-            b16[k] = self.bvh_bitcast(writer, u32_ty, f);
-        }
-        writer.op(OP_BRANCH, &[bounds_merge]);
+            // --- Valid box preparation ---
+            writer.op(OP_LABEL, &[box_prep]);
+            let mut ray_bad = self.bvh_is_nan(writer, extent);
+            for &o in &orig {
+                let nan = self.bvh_is_nan(writer, o);
+                let inf = self.bvh_is_inf(writer, o);
+                let bad = self.bvh_bool(writer, OP_LOGICAL_OR, nan, inf);
+                ray_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, bad);
+            }
+            for &iv in &inv {
+                let nan = self.bvh_is_nan(writer, iv);
+                ray_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, nan);
+            }
+            let ext_canon = self.bvh_canon(writer, extent);
+            let ext_key = self.bvh_key(writer, ext_canon);
+            let steps = self.bvh_u32(writer, OP_IADD, grow, ku32(spec.grow_allowance_steps));
+            writer.op(OP_BRANCH, &[loop_header]);
 
-        // --- Slab test (RFC 0017 §5.3 + §5.6 R1–R5) ---
-        writer.op(OP_LABEL, &[bounds_merge]);
-        let mut bounds = [0u32; 6];
-        for k in 0..6 {
-            bounds[k] = writer.id();
+            // --- 4-child loop ---
+            let next_i = writer.id();
+            let next_ptrs = [writer.id(), writer.id(), writer.id(), writer.id()];
+            let next_keys = [writer.id(), writer.id(), writer.id(), writer.id()];
+
+            writer.op(OP_LABEL, &[loop_header]);
+            let idx = writer.id();
+            writer.op(OP_PHI, &[u32_ty, idx, ku32(0), box_prep, next_i, loop_cont]);
+            let (miss_ptr, key_miss) = (ku32(spec.miss_pointer), ku32(u32::MAX));
+            let (mut ptrs, mut keys) = ([0u32; 4], [0u32; 4]);
+            for c in 0..4 {
+                ptrs[c] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[u32_ty, ptrs[c], miss_ptr, box_prep, next_ptrs[c], loop_cont],
+                );
+                keys[c] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[u32_ty, keys[c], key_miss, box_prep, next_keys[c], loop_cont],
+                );
+            }
+            let loop_cond = self.bvh_cmp(writer, OP_U_LESS_THAN, idx, ku32(4));
+            writer.op(OP_LOOP_MERGE, &[loop_merge, loop_cont, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[loop_cond, loop_body, loop_merge]);
+
+            // --- Loop body: load child pointer, skip bounds if empty_child ---
+            writer.op(OP_LABEL, &[loop_body]);
+            let child_off = if spec.box16_child_offsets == spec.box32_child_offsets {
+                self.bvh_select4(writer, idx, spec.box32_child_offsets)
+            } else {
+                let off16 = self.bvh_select4(writer, idx, spec.box16_child_offsets);
+                let off32 = self.bvh_select4(writer, idx, spec.box32_child_offsets);
+                self.bvh_sel(writer, u32_ty, is_box32, off32, off16)
+            };
+            let child_off64 = self.bvh_u64_from_u32(writer, child_off);
+            let child_ptr_addr = self.bvh_u64(writer, OP_IADD, eff_node_addr, child_off64);
+            let child_ptr = self.bvh_phys_load(writer, child_ptr_addr);
+            let non_empty = self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(spec.empty_child));
+            writer.op(OP_SELECTION_MERGE, &[child_merge, 0]);
+            writer.op(
+                OP_BRANCH_CONDITIONAL,
+                &[non_empty, child_load_branch, child_empty],
+            );
+
+            writer.op(OP_LABEL, &[child_empty]);
+            writer.op(OP_BRANCH, &[child_merge]);
+
+            // --- Load box32 (6 f32) or box16 (3 packed f16 pairs) ---
+            writer.op(OP_LABEL, &[child_load_branch]);
+            writer.op(OP_SELECTION_MERGE, &[bounds_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[is_box32, load_b32, load_b16]);
+
+            writer.op(OP_LABEL, &[load_b32]);
+            let b32_off = self.bvh_select4(writer, idx, spec.box32_bounds_offsets);
+            let b32_off64 = self.bvh_u64_from_u32(writer, b32_off);
+            let b32_base = self.bvh_u64(writer, OP_IADD, eff_node_addr, b32_off64);
+            let mut b32 = [0u32; 6];
+            for k in 0..6 {
+                let addr = if k == 0 {
+                    b32_base
+                } else {
+                    self.bvh_u64(writer, OP_IADD, b32_base, ku64((k * 4) as u64))
+                };
+                b32[k] = self.bvh_phys_load(writer, addr);
+            }
+            writer.op(OP_BRANCH, &[bounds_merge]);
+
+            writer.op(OP_LABEL, &[load_b16]);
+            let b16_off = self.bvh_select4(writer, idx, spec.box16_bounds_offsets);
+            let b16_off64 = self.bvh_u64_from_u32(writer, b16_off);
+            let b16_base = self.bvh_u64(writer, OP_IADD, eff_node_addr, b16_off64);
+            let w0 = self.bvh_phys_load(writer, b16_base);
+            let a1 = self.bvh_u64(writer, OP_IADD, b16_base, ku64(4));
+            let w1 = self.bvh_phys_load(writer, a1);
+            let a2 = self.bvh_u64(writer, OP_IADD, b16_base, ku64(8));
+            let w2 = self.bvh_phys_load(writer, a2);
+            let mut b16 = [0u32; 6];
+            for (k, (word, high)) in [
+                (w0, false),
+                (w0, true),
+                (w1, false),
+                (w1, true),
+                (w2, false),
+                (w2, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let f = self.half_to_f32(writer, word, high, 0)?;
+                b16[k] = self.bvh_bitcast(writer, u32_ty, f);
+            }
+            writer.op(OP_BRANCH, &[bounds_merge]);
+
+            // --- Slab test (RFC 0017 §5.3 + §5.6 R1–R5) ---
+            writer.op(OP_LABEL, &[bounds_merge]);
+            let mut bounds = [0u32; 6];
+            for k in 0..6 {
+                bounds[k] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[u32_ty, bounds[k], b32[k], load_b32, b16[k], load_b16],
+                );
+            }
+            let mut bounds_nan = self.bvh_is_nan(writer, bounds[0]);
+            for &b in &bounds[1..] {
+                let nan = self.bvh_is_nan(writer, b);
+                bounds_nan = self.bvh_bool(writer, OP_LOGICAL_OR, bounds_nan, nan);
+            }
+            // Reject inverted AABBs (canonical min > canonical max on any axis).
+            // `bvh_canon` maps both `-0.0` and `+0.0` to `+0.0`, so zero-thickness
+            // boxes (including `[+0.0, -0.0]`) remain valid and are not inverted.
+            let mut bounds_inverted = 0u32;
+            for axis in 0..3 {
+                let bmin_c = self.bvh_canon(writer, bounds[axis]);
+                let bmin_k = self.bvh_key(writer, bmin_c);
+                let bmax_c = self.bvh_canon(writer, bounds[axis + 3]);
+                let bmax_k = self.bvh_key(writer, bmax_c);
+                let inv_axis = self.bvh_cmp(writer, OP_U_GREATER_THAN, bmin_k, bmax_k);
+                bounds_inverted = if axis == 0 {
+                    inv_axis
+                } else {
+                    self.bvh_bool(writer, OP_LOGICAL_OR, bounds_inverted, inv_axis)
+                };
+            }
+            let ray_or_nan = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, bounds_nan);
+            let child_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_or_nan, bounds_inverted);
+
+            let (key_pos_zero, key_pos_inf) = (ku32(0x8000_0000), ku32(0xFF80_0000));
+            let (mut tnear, mut tfar) = (key_pos_zero, key_pos_inf);
+            for axis in 0..3 {
+                let nc = axis * 4;
+                let d0 = self.bvh_fsub(
+                    writer,
+                    bounds[axis],
+                    orig[axis],
+                    ids.no_contraction.box_first[nc],
+                );
+                let t0_val =
+                    self.bvh_fmul(writer, d0, inv[axis], ids.no_contraction.box_first[nc + 1]);
+                let d1 = self.bvh_fsub(
+                    writer,
+                    bounds[axis + 3],
+                    orig[axis],
+                    ids.no_contraction.box_first[nc + 2],
+                );
+                let t1_val =
+                    self.bvh_fmul(writer, d1, inv[axis], ids.no_contraction.box_first[nc + 3]);
+
+                let t0_nan = self.bvh_is_nan(writer, t0_val);
+                let t1_nan = self.bvh_is_nan(writer, t1_val);
+                let skip = self.bvh_bool(writer, OP_LOGICAL_OR, t0_nan, t1_nan);
+                let (k0, k1) = (self.bvh_key(writer, t0_val), self.bvh_key(writer, t1_val));
+                let (kmin, kmax) = (self.bvh_umin(writer, k0, k1), self.bvh_umax(writer, k0, k1));
+                let near_a = self.bvh_sel(writer, u32_ty, skip, key_pos_zero, kmin);
+                let far_a = self.bvh_sel(writer, u32_ty, skip, key_pos_inf, kmax);
+                tnear = self.bvh_umax(writer, tnear, near_a);
+                tfar = self.bvh_umin(writer, tfar, far_a);
+            }
+
+            let tnear_dist = self.bvh_u32(writer, OP_I_SUB, tnear, key_pos_zero);
+            let clamp_near = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tnear_dist, steps);
+            let tnear_sub = self.bvh_u32(writer, OP_I_SUB, tnear, steps);
+            let tnear_g = self.bvh_sel(writer, u32_ty, clamp_near, key_pos_zero, tnear_sub);
+
+            let tfar_room = self.bvh_u32(writer, OP_I_SUB, key_pos_inf, tfar);
+            let clamp_far = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tfar_room, steps);
+            let tfar_add = self.bvh_u32(writer, OP_IADD, tfar, steps);
+            let tfar_g = self.bvh_sel(writer, u32_ty, clamp_far, key_pos_inf, tfar_add);
+
+            let upper = self.bvh_umin(writer, tfar_g, ext_key);
+            let slab_hit = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tnear_g, upper);
+            let not_bad = self.bvh_not(writer, child_bad);
+            let hit = self.bvh_bool(writer, OP_LOGICAL_AND, not_bad, slab_hit);
+            if let Some(((add_fn, bda), ok)) = telem_ctx {
+                let box_off = self.bvh_sel(writer, u64_ty, is_box32, ku64(4), ku64(0));
+                self.bvh_telem_inc(writer, add_fn, bda, box_off, ok);
+
+                // Mutually exclusive box-test outcomes partitioning `box16_tests + box32_tests`:
+                //   hit -> [4] (off 16), slab_miss -> [15] (off 60),
+                //   inverted_reject -> [8] (off 32), nan_reject -> [13] (off 52),
+                //   ray_bad -> [14] (off 56).
+                let not_ray_bad = self.bvh_not(writer, ray_bad);
+                let not_bounds_nan = self.bvh_not(writer, bounds_nan);
+                let nan_reject = self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_bad, bounds_nan);
+                let not_ray_or_nan =
+                    self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_bad, not_bounds_nan);
+                let inverted_reject =
+                    self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_or_nan, bounds_inverted);
+                let not_slab_hit = self.bvh_not(writer, slab_hit);
+                let slab_miss = self.bvh_bool(writer, OP_LOGICAL_AND, not_bad, not_slab_hit);
+
+                let out_off0 = self.bvh_sel(writer, u64_ty, nan_reject, ku64(52), ku64(56));
+                let out_off1 = self.bvh_sel(writer, u64_ty, inverted_reject, ku64(32), out_off0);
+                let out_off2 = self.bvh_sel(writer, u64_ty, slab_miss, ku64(60), out_off1);
+                let out_off = self.bvh_sel(writer, u64_ty, hit, ku64(16), out_off2);
+                self.bvh_telem_inc(writer, add_fn, bda, out_off, ok);
+
+                // Mutually exclusive hit child-tag breakdown partitioning `box_hits`:
+                //   box -> [9] (off 36), tri (nonzero) -> [10] (off 40),
+                //   instance (tag 6) -> [11] (off 44),
+                //   other (including child_ptr == 0) -> [12] (off 48).
+                let box_hit_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, hit);
+                let child_shifted = if spec.type_shift == 0 {
+                    child_ptr
+                } else {
+                    self.bvh_u32(
+                        writer,
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        child_ptr,
+                        ku32(u32::from(spec.type_shift)),
+                    )
+                };
+                let child_tag =
+                    self.bvh_u32(writer, OP_BITWISE_AND, child_shifted, ku32(spec.type_mask));
+                let child_is_b16 =
+                    self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(spec.box16_node_type));
+                let child_is_b32 =
+                    self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(spec.box32_node_type));
+                let child_is_box = self.bvh_bool(writer, OP_LOGICAL_OR, child_is_b16, child_is_b32);
+                let child_tri_idx = if spec.tri_node_type == 0 {
+                    child_tag
+                } else {
+                    self.bvh_u32(writer, OP_I_SUB, child_tag, ku32(spec.tri_node_type))
+                };
+                let child_nonzero = self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(0));
+                let child_tri_tag = self.bvh_cmp(writer, OP_U_LESS_THAN, child_tri_idx, ku32(4));
+                let child_is_tri =
+                    self.bvh_bool(writer, OP_LOGICAL_AND, child_nonzero, child_tri_tag);
+                let child_is_inst = self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(6));
+                let child_off0 = self.bvh_sel(writer, u64_ty, child_is_inst, ku64(44), ku64(48));
+                let child_off1 = self.bvh_sel(writer, u64_ty, child_is_tri, ku64(40), child_off0);
+                let child_off = self.bvh_sel(writer, u64_ty, child_is_box, ku64(36), child_off1);
+                self.bvh_telem_inc(writer, add_fn, bda, child_off, box_hit_ok);
+            }
+            let tested_ptr = self.bvh_sel(writer, u32_ty, hit, child_ptr, miss_ptr);
+            let tested_key = self.bvh_sel(writer, u32_ty, hit, tnear, key_miss);
+            writer.op(OP_BRANCH, &[child_merge]);
+
+            writer.op(OP_LABEL, &[child_merge]);
+            let (child_res_ptr, child_res_key) = (writer.id(), writer.id());
             writer.op(
                 OP_PHI,
-                &[u32_ty, bounds[k], b32[k], load_b32, b16[k], load_b16],
+                &[
+                    u32_ty,
+                    child_res_ptr,
+                    tested_ptr,
+                    bounds_merge,
+                    miss_ptr,
+                    child_empty,
+                ],
             );
-        }
-        let mut bounds_nan = self.bvh_is_nan(writer, bounds[0]);
-        for &b in &bounds[1..] {
-            let nan = self.bvh_is_nan(writer, b);
-            bounds_nan = self.bvh_bool(writer, OP_LOGICAL_OR, bounds_nan, nan);
-        }
-        // Reject inverted AABBs (canonical min > canonical max on any axis).
-        // `bvh_canon` maps both `-0.0` and `+0.0` to `+0.0`, so zero-thickness
-        // boxes (including `[+0.0, -0.0]`) remain valid and are not inverted.
-        let mut bounds_inverted = 0u32;
-        for axis in 0..3 {
-            let bmin_c = self.bvh_canon(writer, bounds[axis]);
-            let bmin_k = self.bvh_key(writer, bmin_c);
-            let bmax_c = self.bvh_canon(writer, bounds[axis + 3]);
-            let bmax_k = self.bvh_key(writer, bmax_c);
-            let inv_axis = self.bvh_cmp(writer, OP_U_GREATER_THAN, bmin_k, bmax_k);
-            bounds_inverted = if axis == 0 {
-                inv_axis
-            } else {
-                self.bvh_bool(writer, OP_LOGICAL_OR, bounds_inverted, inv_axis)
-            };
-        }
-        let ray_or_nan = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, bounds_nan);
-        let child_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_or_nan, bounds_inverted);
+            writer.op(
+                OP_PHI,
+                &[
+                    u32_ty,
+                    child_res_key,
+                    tested_key,
+                    bounds_merge,
+                    key_miss,
+                    child_empty,
+                ],
+            );
+            writer.op(OP_BRANCH, &[loop_cont]);
 
-        let (key_pos_zero, key_pos_inf) = (ku32(0x8000_0000), ku32(0xFF80_0000));
-        let (mut tnear, mut tfar) = (key_pos_zero, key_pos_inf);
-        for axis in 0..3 {
-            let nc = axis * 4;
-            let d0 = self.bvh_fsub(writer, bounds[axis], orig[axis], ids.no_contraction[nc]);
-            let t0_val = self.bvh_fmul(writer, d0, inv[axis], ids.no_contraction[nc + 1]);
-            let d1 = self.bvh_fsub(
+            writer.op(OP_LABEL, &[loop_cont]);
+            for c in 0..4 {
+                let is_c = self.bvh_cmp(writer, OP_I_EQUAL, idx, ku32(c as u32));
+                writer.op(
+                    OP_SELECT,
+                    &[u32_ty, next_ptrs[c], is_c, child_res_ptr, ptrs[c]],
+                );
+                writer.op(
+                    OP_SELECT,
+                    &[u32_ty, next_keys[c], is_c, child_res_key, keys[c]],
+                );
+            }
+            writer.op(OP_IADD, &[u32_ty, next_i, idx, ku32(1)]);
+            writer.op(OP_BRANCH, &[loop_header]);
+
+            // --- Stable 5-comparator sort on `(key, index)` ---
+            writer.op(OP_LABEL, &[loop_merge]);
+            let (mut sk, mut sp) = ([0u32; 4], ptrs);
+            for c in 0..4 {
+                let k64 = self.bvh_u64_from_u32(writer, keys[c]);
+                let k_sh = self.bvh_u64(writer, OP_SHIFT_LEFT_LOGICAL, k64, ku64(2));
+                sk[c] = self.bvh_u64(writer, OP_BITWISE_OR, k_sh, ku64(c as u64));
+            }
+            for &(a, b) in &[(0usize, 1usize), (2, 3), (0, 2), (1, 3), (1, 2)] {
+                let swap = self.bvh_cmp(writer, OP_U_GREATER_THAN, sk[a], sk[b]);
+                let nska = self.bvh_sel(writer, u64_ty, swap, sk[b], sk[a]);
+                let nskb = self.bvh_sel(writer, u64_ty, swap, sk[a], sk[b]);
+                let nspa = self.bvh_sel(writer, u32_ty, swap, sp[b], sp[a]);
+                let nspb = self.bvh_sel(writer, u32_ty, swap, sp[a], sp[b]);
+                (sk[a], sk[b], sp[a], sp[b]) = (nska, nskb, nspa, nspb);
+            }
+            let mut out_ptrs = [0u32; 4];
+            for c in 0..4 {
+                out_ptrs[c] = self.bvh_sel(writer, u32_ty, sort_enable, sp[c], ptrs[c]);
+            }
+            let box_res = writer.id();
+            writer.op(
+                OP_COMPOSITE_CONSTRUCT,
+                &[
+                    ids.result_struct,
+                    box_res,
+                    out_ptrs[0],
+                    out_ptrs[1],
+                    out_ptrs[2],
+                    out_ptrs[3],
+                ],
+            );
+            writer.op(OP_BRANCH, &[dispatch_merge]);
+            (box_res, loop_merge)
+        } else {
+            self.emit_bvh_box_native(
                 writer,
-                bounds[axis + 3],
-                orig[axis],
-                ids.no_contraction[nc + 2],
-            );
-            let t1_val = self.bvh_fmul(writer, d1, inv[axis], ids.no_contraction[nc + 3]);
-
-            let t0_nan = self.bvh_is_nan(writer, t0_val);
-            let t1_nan = self.bvh_is_nan(writer, t1_val);
-            let skip = self.bvh_bool(writer, OP_LOGICAL_OR, t0_nan, t1_nan);
-            let (k0, k1) = if self.bvh_float_mode == BvhFloatMode::NativeFloatPreserve {
-                let c0 = self.bvh_canon(writer, t0_val);
-                let c1 = self.bvh_canon(writer, t1_val);
-                (self.bvh_key(writer, c0), self.bvh_key(writer, c1))
-            } else {
-                (self.bvh_key(writer, t0_val), self.bvh_key(writer, t1_val))
-            };
-            let (kmin, kmax) = (self.bvh_umin(writer, k0, k1), self.bvh_umax(writer, k0, k1));
-            let near_a = self.bvh_sel(writer, u32_ty, skip, key_pos_zero, kmin);
-            let far_a = self.bvh_sel(writer, u32_ty, skip, key_pos_inf, kmax);
-            tnear = self.bvh_umax(writer, tnear, near_a);
-            tfar = self.bvh_umin(writer, tfar, far_a);
-        }
-
-        let tnear_dist = self.bvh_u32(writer, OP_I_SUB, tnear, key_pos_zero);
-        let clamp_near = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tnear_dist, steps);
-        let tnear_sub = self.bvh_u32(writer, OP_I_SUB, tnear, steps);
-        let tnear_g = self.bvh_sel(writer, u32_ty, clamp_near, key_pos_zero, tnear_sub);
-
-        let tfar_room = self.bvh_u32(writer, OP_I_SUB, key_pos_inf, tfar);
-        let clamp_far = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tfar_room, steps);
-        let tfar_add = self.bvh_u32(writer, OP_IADD, tfar, steps);
-        let tfar_g = self.bvh_sel(writer, u32_ty, clamp_far, key_pos_inf, tfar_add);
-
-        let upper = self.bvh_umin(writer, tfar_g, ext_key);
-        let slab_hit = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tnear_g, upper);
-        let not_bad = self.bvh_not(writer, child_bad);
-        let hit = self.bvh_bool(writer, OP_LOGICAL_AND, not_bad, slab_hit);
-        if let Some(((add_fn, bda), ok)) = telem_ctx {
-            let box_off = self.bvh_sel(writer, u64_ty, is_box32, ku64(4), ku64(0));
-            self.bvh_telem_inc(writer, add_fn, bda, box_off, ok);
-
-            // Mutually exclusive box-test outcomes partitioning `box16_tests + box32_tests`:
-            //   hit -> [4] (off 16), slab_miss -> [15] (off 60),
-            //   inverted_reject -> [8] (off 32), nan_reject -> [13] (off 52),
-            //   ray_bad -> [14] (off 56).
-            let not_ray_bad = self.bvh_not(writer, ray_bad);
-            let not_bounds_nan = self.bvh_not(writer, bounds_nan);
-            let nan_reject = self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_bad, bounds_nan);
-            let not_ray_or_nan = self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_bad, not_bounds_nan);
-            let inverted_reject =
-                self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_or_nan, bounds_inverted);
-            let not_slab_hit = self.bvh_not(writer, slab_hit);
-            let slab_miss = self.bvh_bool(writer, OP_LOGICAL_AND, not_bad, not_slab_hit);
-
-            let out_off0 = self.bvh_sel(writer, u64_ty, nan_reject, ku64(52), ku64(56));
-            let out_off1 = self.bvh_sel(writer, u64_ty, inverted_reject, ku64(32), out_off0);
-            let out_off2 = self.bvh_sel(writer, u64_ty, slab_miss, ku64(60), out_off1);
-            let out_off = self.bvh_sel(writer, u64_ty, hit, ku64(16), out_off2);
-            self.bvh_telem_inc(writer, add_fn, bda, out_off, ok);
-
-            // Mutually exclusive hit child-tag breakdown partitioning `box_hits`:
-            //   box -> [9] (off 36), tri (nonzero) -> [10] (off 40),
-            //   instance (tag 6) -> [11] (off 44),
-            //   other (including child_ptr == 0) -> [12] (off 48).
-            let box_hit_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, hit);
-            let child_shifted = if spec.type_shift == 0 {
-                child_ptr
-            } else {
-                self.bvh_u32(
-                    writer,
-                    OP_SHIFT_RIGHT_LOGICAL,
-                    child_ptr,
-                    ku32(u32::from(spec.type_shift)),
-                )
-            };
-            let child_tag =
-                self.bvh_u32(writer, OP_BITWISE_AND, child_shifted, ku32(spec.type_mask));
-            let child_is_b16 =
-                self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(spec.box16_node_type));
-            let child_is_b32 =
-                self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(spec.box32_node_type));
-            let child_is_box = self.bvh_bool(writer, OP_LOGICAL_OR, child_is_b16, child_is_b32);
-            let child_tri_idx = if spec.tri_node_type == 0 {
-                child_tag
-            } else {
-                self.bvh_u32(writer, OP_I_SUB, child_tag, ku32(spec.tri_node_type))
-            };
-            let child_nonzero = self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(0));
-            let child_tri_tag = self.bvh_cmp(writer, OP_U_LESS_THAN, child_tri_idx, ku32(4));
-            let child_is_tri = self.bvh_bool(writer, OP_LOGICAL_AND, child_nonzero, child_tri_tag);
-            let child_is_inst = self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(6));
-            let child_off0 = self.bvh_sel(writer, u64_ty, child_is_inst, ku64(44), ku64(48));
-            let child_off1 = self.bvh_sel(writer, u64_ty, child_is_tri, ku64(40), child_off0);
-            let child_off = self.bvh_sel(writer, u64_ty, child_is_box, ku64(36), child_off1);
-            self.bvh_telem_inc(writer, add_fn, bda, child_off, box_hit_ok);
-        }
-        let tested_ptr = self.bvh_sel(writer, u32_ty, hit, child_ptr, miss_ptr);
-        let tested_key = self.bvh_sel(writer, u32_ty, hit, tnear, key_miss);
-        writer.op(OP_BRANCH, &[child_merge]);
-
-        writer.op(OP_LABEL, &[child_merge]);
-        let (child_res_ptr, child_res_key) = (writer.id(), writer.id());
-        writer.op(
-            OP_PHI,
-            &[
-                u32_ty,
-                child_res_ptr,
-                tested_ptr,
-                bounds_merge,
-                miss_ptr,
-                child_empty,
-            ],
-        );
-        writer.op(
-            OP_PHI,
-            &[
-                u32_ty,
-                child_res_key,
-                tested_key,
-                bounds_merge,
-                key_miss,
-                child_empty,
-            ],
-        );
-        writer.op(OP_BRANCH, &[loop_cont]);
-
-        writer.op(OP_LABEL, &[loop_cont]);
-        for c in 0..4 {
-            let is_c = self.bvh_cmp(writer, OP_I_EQUAL, idx, ku32(c as u32));
-            writer.op(
-                OP_SELECT,
-                &[u32_ty, next_ptrs[c], is_c, child_res_ptr, ptrs[c]],
-            );
-            writer.op(
-                OP_SELECT,
-                &[u32_ty, next_keys[c], is_c, child_res_key, keys[c]],
-            );
-        }
-        writer.op(OP_IADD, &[u32_ty, next_i, idx, ku32(1)]);
-        writer.op(OP_BRANCH, &[loop_header]);
-
-        // --- Stable 5-comparator sort on `(key, index)` ---
-        writer.op(OP_LABEL, &[loop_merge]);
-        let (mut sk, mut sp) = ([0u32; 4], ptrs);
-        for c in 0..4 {
-            let k64 = self.bvh_u64_from_u32(writer, keys[c]);
-            let k_sh = self.bvh_u64(writer, OP_SHIFT_LEFT_LOGICAL, k64, ku64(2));
-            sk[c] = self.bvh_u64(writer, OP_BITWISE_OR, k_sh, ku64(c as u64));
-        }
-        for &(a, b) in &[(0usize, 1usize), (2, 3), (0, 2), (1, 3), (1, 2)] {
-            let swap = self.bvh_cmp(writer, OP_U_GREATER_THAN, sk[a], sk[b]);
-            let nska = self.bvh_sel(writer, u64_ty, swap, sk[b], sk[a]);
-            let nskb = self.bvh_sel(writer, u64_ty, swap, sk[a], sk[b]);
-            let nspa = self.bvh_sel(writer, u32_ty, swap, sp[b], sp[a]);
-            let nspb = self.bvh_sel(writer, u32_ty, swap, sp[a], sp[b]);
-            (sk[a], sk[b], sp[a], sp[b]) = (nska, nskb, nspa, nspb);
-        }
-        let mut out_ptrs = [0u32; 4];
-        for c in 0..4 {
-            out_ptrs[c] = self.bvh_sel(writer, u32_ty, sort_enable, sp[c], ptrs[c]);
-        }
-        let box_res = writer.id();
-        writer.op(
-            OP_COMPOSITE_CONSTRUCT,
-            &[
-                ids.result_struct,
-                box_res,
-                out_ptrs[0],
-                out_ptrs[1],
-                out_ptrs[2],
-                out_ptrs[3],
-            ],
-        );
-        writer.op(OP_BRANCH, &[dispatch_merge]);
+                ids,
+                spec,
+                box_prep,
+                dispatch_merge,
+                eff_node_addr,
+                is_box32,
+                grow,
+                sort_enable,
+                extent,
+                orig,
+                inv,
+                telem_ctx,
+            )
+        };
 
         // --- Triangle branch (tags 0..=3, delegated to tri.rs) ---
         let (tri_res, tri_done) = self.emit_bvh_tri_branch(
@@ -723,7 +765,7 @@ impl StageEmit<'_> {
                 ids.result_struct,
                 dispatch_res,
                 box_res,
-                loop_merge,
+                box_done,
                 tri_res,
                 tri_done,
             ],
@@ -808,6 +850,642 @@ impl StageEmit<'_> {
         Ok(())
     }
 
+    /// Optimized `NativeFloatPreserve` box branch (steps 1–5):
+    /// - Step 1: `box16` bounds unpacked via `UnpackHalf2x16` (safe because no
+    ///   NaN payload from box bounds can reach any output, counter, or sample).
+    /// - Step 2: unordered `OpFUnordGreaterThan` replaces six canon+key checks.
+    /// - Step 3: slab intervals stay in `f32` across all three axes (no `fma`),
+    ///   converting to keys once per child.
+    /// - Step 4: stable 32-bit six-step adjacent compare-and-swap sort network.
+    /// - Step 5: 3-op `bvh_key` and one 16-byte-aligned 128-bit vector node
+    ///   read (when `Direct` and `granule_shift >= 4` with standard layouts),
+    ///   falling back to 4-byte scalar loads under `GuestVaHook` or custom
+    ///   layouts.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bvh_box_native(
+        &self,
+        writer: &mut Writer,
+        ids: BvhHelperIds,
+        spec: ResolvedBvhSpec,
+        box_prep: u32,
+        dispatch_merge: u32,
+        eff_node_addr: u32,
+        is_box32: u32,
+        grow: u32,
+        sort_enable: u32,
+        extent: u32,
+        orig: [u32; 3],
+        inv: [u32; 3],
+        telem_ctx: Option<((u32, u32), u32)>,
+    ) -> (u32, u32) {
+        let (u32_ty, f32_ty) = (self.u32_type, self.f32_type);
+        let ku32 = |v: u32| self.u32_constants[&v];
+        let ku64 = |v: u64| self.u64_constants[&v];
+        let (miss_ptr, key_miss) = (ku32(spec.miss_pointer), ku32(u32::MAX));
+
+        writer.op(OP_LABEL, &[box_prep]);
+        let f_orig: [u32; 3] = std::array::from_fn(|a| self.bvh_bitcast(writer, f32_ty, orig[a]));
+        let f_inv: [u32; 3] = std::array::from_fn(|a| self.bvh_bitcast(writer, f32_ty, inv[a]));
+
+        let mut ray_bad = self.bvh_is_nan(writer, extent);
+        for &o in &orig {
+            let bad = self.bvh_is_non_finite(writer, o);
+            ray_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, bad);
+        }
+        for &f_iv in &f_inv {
+            let nan = self.bvh_f_is_nan(writer, f_iv);
+            ray_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, nan);
+        }
+        let ext_canon = self.bvh_canon(writer, extent);
+        let ext_key = self.bvh_key(writer, ext_canon);
+        let steps = self.bvh_u32(writer, OP_IADD, grow, ku32(spec.grow_allowance_steps));
+
+        let address_mode = if ids.va_hook.is_some() {
+            BvhAddressMode::GuestVaHook
+        } else {
+            BvhAddressMode::Direct
+        };
+        let (ptrs, keys, sort_blk) = if box_uses_vec4_loads(spec, address_mode) {
+            // Step 5: single 128-bit vector read of the whole node (16-byte aligned).
+            let q0 = self.bvh_phys_load_uvec4(writer, eff_node_addr);
+            let child_ptrs: [u32; 4] =
+                std::array::from_fn(|c| self.bvh_extract(writer, u32_ty, q0, c as u32));
+            let (load_b32_node, load_b16_node, node_loaded) =
+                (writer.id(), writer.id(), writer.id());
+            writer.op(OP_SELECTION_MERGE, &[node_loaded, 0]);
+            writer.op(
+                OP_BRANCH_CONDITIONAL,
+                &[is_box32, load_b32_node, load_b16_node],
+            );
+
+            // box32: 6 aligned vec4<f32> loads at offsets 16, 32, 48, 64, 80, 96.
+            writer.op(OP_LABEL, &[load_b32_node]);
+            let mut b32_f = [0u32; 24];
+            for (v_idx, byte_off) in [16u64, 32, 48, 64, 80, 96].into_iter().enumerate() {
+                let addr = self.bvh_u64(writer, OP_IADD, eff_node_addr, ku64(byte_off));
+                let vec = self.bvh_phys_load_v4float(writer, addr);
+                for lane in 0..4usize {
+                    b32_f[v_idx * 4 + lane] = self.bvh_extract(writer, f32_ty, vec, lane as u32);
+                }
+            }
+            writer.op(OP_BRANCH, &[node_loaded]);
+
+            // box16: 3 aligned uvec4 loads at offsets 16, 32, 48 + 12 UnpackHalf2x16.
+            writer.op(OP_LABEL, &[load_b16_node]);
+            let mut b16_f = [0u32; 24];
+            for (v_idx, byte_off) in [16u64, 32, 48].into_iter().enumerate() {
+                let addr = self.bvh_u64(writer, OP_IADD, eff_node_addr, ku64(byte_off));
+                let vec = self.bvh_phys_load_uvec4(writer, addr);
+                for lane in 0..4usize {
+                    let word = self.bvh_extract(writer, u32_ty, vec, lane as u32);
+                    let (lo_f, hi_f) = self.bvh_unpack_half2x16_f32(writer, word);
+                    let dst = (v_idx * 4 + lane) * 2;
+                    b16_f[dst] = lo_f;
+                    b16_f[dst + 1] = hi_f;
+                }
+            }
+            writer.op(OP_BRANCH, &[node_loaded]);
+
+            writer.op(OP_LABEL, &[node_loaded]);
+            let mut all_bounds_f = [0u32; 24];
+            for k in 0..24 {
+                all_bounds_f[k] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[
+                        f32_ty,
+                        all_bounds_f[k],
+                        b32_f[k],
+                        load_b32_node,
+                        b16_f[k],
+                        load_b16_node,
+                    ],
+                );
+            }
+
+            let mut cur_blk = node_loaded;
+            let mut ptrs = [0u32; 4];
+            let mut keys = [0u32; 4];
+            for c in 0..4usize {
+                let child_test = writer.id();
+                let child_merge = writer.id();
+                let child_ptr = child_ptrs[c];
+                let non_empty =
+                    self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(spec.empty_child));
+                writer.op(OP_SELECTION_MERGE, &[child_merge, 0]);
+                writer.op(OP_BRANCH_CONDITIONAL, &[non_empty, child_test, child_merge]);
+
+                writer.op(OP_LABEL, &[child_test]);
+                let bounds_f: [u32; 6] = std::array::from_fn(|k| all_bounds_f[c * 6 + k]);
+                let (tested_ptr, tested_key) = self.emit_bvh_native_child_slab(
+                    writer,
+                    spec,
+                    is_box32,
+                    child_ptr,
+                    bounds_f,
+                    ray_bad,
+                    f_orig,
+                    f_inv,
+                    ext_key,
+                    steps,
+                    ids.no_contraction.box_child(c),
+                    telem_ctx,
+                );
+                writer.op(OP_BRANCH, &[child_merge]);
+
+                writer.op(OP_LABEL, &[child_merge]);
+                ptrs[c] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[u32_ty, ptrs[c], tested_ptr, child_test, miss_ptr, cur_blk],
+                );
+                keys[c] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[u32_ty, keys[c], tested_key, child_test, key_miss, cur_blk],
+                );
+                cur_blk = child_merge;
+            }
+            (ptrs, keys, cur_blk)
+        } else {
+            // Address alignment not statically known (e.g. GuestVaHook) or
+            // non-standard layout: 4-byte-aligned scalar loads in a 4-child loop.
+            let (loop_header, loop_body, child_load_branch, load_b32, load_b16) = (
+                writer.id(),
+                writer.id(),
+                writer.id(),
+                writer.id(),
+                writer.id(),
+            );
+            let (bounds_merge, child_empty, child_merge, loop_cont, loop_merge) = (
+                writer.id(),
+                writer.id(),
+                writer.id(),
+                writer.id(),
+                writer.id(),
+            );
+            writer.op(OP_BRANCH, &[loop_header]);
+
+            let next_i = writer.id();
+            let next_ptrs = [writer.id(), writer.id(), writer.id(), writer.id()];
+            let next_keys = [writer.id(), writer.id(), writer.id(), writer.id()];
+
+            writer.op(OP_LABEL, &[loop_header]);
+            let idx = writer.id();
+            writer.op(OP_PHI, &[u32_ty, idx, ku32(0), box_prep, next_i, loop_cont]);
+            let (mut ptrs, mut keys) = ([0u32; 4], [0u32; 4]);
+            for c in 0..4 {
+                ptrs[c] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[u32_ty, ptrs[c], miss_ptr, box_prep, next_ptrs[c], loop_cont],
+                );
+                keys[c] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[u32_ty, keys[c], key_miss, box_prep, next_keys[c], loop_cont],
+                );
+            }
+            let loop_cond = self.bvh_cmp(writer, OP_U_LESS_THAN, idx, ku32(4));
+            writer.op(OP_LOOP_MERGE, &[loop_merge, loop_cont, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[loop_cond, loop_body, loop_merge]);
+
+            writer.op(OP_LABEL, &[loop_body]);
+            let child_off = if spec.box16_child_offsets == spec.box32_child_offsets {
+                self.bvh_select4(writer, idx, spec.box32_child_offsets)
+            } else {
+                let off16 = self.bvh_select4(writer, idx, spec.box16_child_offsets);
+                let off32 = self.bvh_select4(writer, idx, spec.box32_child_offsets);
+                self.bvh_sel(writer, u32_ty, is_box32, off32, off16)
+            };
+            let child_off64 = self.bvh_u64_from_u32(writer, child_off);
+            let child_ptr_addr = self.bvh_u64(writer, OP_IADD, eff_node_addr, child_off64);
+            let child_ptr = self.bvh_phys_load(writer, child_ptr_addr);
+            let non_empty = self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(spec.empty_child));
+            writer.op(OP_SELECTION_MERGE, &[child_merge, 0]);
+            writer.op(
+                OP_BRANCH_CONDITIONAL,
+                &[non_empty, child_load_branch, child_empty],
+            );
+
+            writer.op(OP_LABEL, &[child_empty]);
+            writer.op(OP_BRANCH, &[child_merge]);
+
+            writer.op(OP_LABEL, &[child_load_branch]);
+            writer.op(OP_SELECTION_MERGE, &[bounds_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[is_box32, load_b32, load_b16]);
+
+            writer.op(OP_LABEL, &[load_b32]);
+            let b32_off = self.bvh_select4(writer, idx, spec.box32_bounds_offsets);
+            let b32_off64 = self.bvh_u64_from_u32(writer, b32_off);
+            let b32_base = self.bvh_u64(writer, OP_IADD, eff_node_addr, b32_off64);
+            let mut b32 = [0u32; 6];
+            for k in 0..6 {
+                let addr = if k == 0 {
+                    b32_base
+                } else {
+                    self.bvh_u64(writer, OP_IADD, b32_base, ku64((k * 4) as u64))
+                };
+                let raw = self.bvh_phys_load(writer, addr);
+                b32[k] = self.bvh_bitcast(writer, f32_ty, raw);
+            }
+            writer.op(OP_BRANCH, &[bounds_merge]);
+
+            writer.op(OP_LABEL, &[load_b16]);
+            let b16_off = self.bvh_select4(writer, idx, spec.box16_bounds_offsets);
+            let b16_off64 = self.bvh_u64_from_u32(writer, b16_off);
+            let b16_base = self.bvh_u64(writer, OP_IADD, eff_node_addr, b16_off64);
+            let w0 = self.bvh_phys_load(writer, b16_base);
+            let a1 = self.bvh_u64(writer, OP_IADD, b16_base, ku64(4));
+            let w1 = self.bvh_phys_load(writer, a1);
+            let a2 = self.bvh_u64(writer, OP_IADD, b16_base, ku64(8));
+            let w2 = self.bvh_phys_load(writer, a2);
+            let (b0, b1) = self.bvh_unpack_half2x16_f32(writer, w0);
+            let (b2, b3) = self.bvh_unpack_half2x16_f32(writer, w1);
+            let (b4, b5) = self.bvh_unpack_half2x16_f32(writer, w2);
+            let b16 = [b0, b1, b2, b3, b4, b5];
+            writer.op(OP_BRANCH, &[bounds_merge]);
+
+            writer.op(OP_LABEL, &[bounds_merge]);
+            let mut bounds_f = [0u32; 6];
+            for k in 0..6 {
+                bounds_f[k] = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[f32_ty, bounds_f[k], b32[k], load_b32, b16[k], load_b16],
+                );
+            }
+            let (tested_ptr, tested_key) = self.emit_bvh_native_child_slab(
+                writer,
+                spec,
+                is_box32,
+                child_ptr,
+                bounds_f,
+                ray_bad,
+                f_orig,
+                f_inv,
+                ext_key,
+                steps,
+                ids.no_contraction.box_child(0),
+                telem_ctx,
+            );
+            writer.op(OP_BRANCH, &[child_merge]);
+
+            writer.op(OP_LABEL, &[child_merge]);
+            let (child_res_ptr, child_res_key) = (writer.id(), writer.id());
+            writer.op(
+                OP_PHI,
+                &[
+                    u32_ty,
+                    child_res_ptr,
+                    tested_ptr,
+                    bounds_merge,
+                    miss_ptr,
+                    child_empty,
+                ],
+            );
+            writer.op(
+                OP_PHI,
+                &[
+                    u32_ty,
+                    child_res_key,
+                    tested_key,
+                    bounds_merge,
+                    key_miss,
+                    child_empty,
+                ],
+            );
+            writer.op(OP_BRANCH, &[loop_cont]);
+
+            writer.op(OP_LABEL, &[loop_cont]);
+            for c in 0..4 {
+                let is_c = self.bvh_cmp(writer, OP_I_EQUAL, idx, ku32(c as u32));
+                writer.op(
+                    OP_SELECT,
+                    &[u32_ty, next_ptrs[c], is_c, child_res_ptr, ptrs[c]],
+                );
+                writer.op(
+                    OP_SELECT,
+                    &[u32_ty, next_keys[c], is_c, child_res_key, keys[c]],
+                );
+            }
+            writer.op(OP_IADD, &[u32_ty, next_i, idx, ku32(1)]);
+            writer.op(OP_BRANCH, &[loop_header]);
+
+            writer.op(OP_LABEL, &[loop_merge]);
+            (ptrs, keys, loop_merge)
+        };
+
+        // Step 4: stable 32-bit 6-step adjacent sorting network.
+        let sp = self.bvh_sort_u32_network(writer, keys, ptrs);
+        let mut out_ptrs = [0u32; 4];
+        for c in 0..4 {
+            out_ptrs[c] = self.bvh_sel(writer, u32_ty, sort_enable, sp[c], ptrs[c]);
+        }
+        let box_res = writer.id();
+        writer.op(
+            OP_COMPOSITE_CONSTRUCT,
+            &[
+                ids.result_struct,
+                box_res,
+                out_ptrs[0],
+                out_ptrs[1],
+                out_ptrs[2],
+                out_ptrs[3],
+            ],
+        );
+        writer.op(OP_BRANCH, &[dispatch_merge]);
+        (box_res, sort_blk)
+    }
+
+    /// Emit one child's bounds check (Step 2), `f32` slab test (Step 3), growth
+    /// & extent clip, telemetry (unchanged when enabled), and hit selection for
+    /// `NativeFloatPreserve`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bvh_native_child_slab(
+        &self,
+        writer: &mut Writer,
+        spec: ResolvedBvhSpec,
+        is_box32: u32,
+        child_ptr: u32,
+        bounds_f: [u32; 6],
+        ray_bad: u32,
+        f_orig: [u32; 3],
+        f_inv: [u32; 3],
+        ext_key: u32,
+        steps: u32,
+        nc: &[u32],
+        telem_ctx: Option<((u32, u32), u32)>,
+    ) -> (u32, u32) {
+        let (u32_ty, u64_ty) = (self.u32_type, self.u64_type);
+        let ku32 = |v: u32| self.u32_constants[&v];
+        let ku64 = |v: u64| self.u64_constants[&v];
+        let (miss_ptr, key_miss) = (ku32(spec.miss_pointer), ku32(u32::MAX));
+        let (key_pos_zero, key_pos_inf) = (ku32(0x8000_0000), ku32(0xFF80_0000));
+
+        // Step 2: unordered float compares catch both NaN bounds and inverted
+        // axes (`min > max`) in one compare per axis while keeping `[+0, -0]`
+        // and equal-bound zero-thickness boxes valid.
+        let bounds_bad = self.bvh_bounds_bad_native(writer, bounds_f);
+        let child_bad = self.bvh_bool(writer, OP_LOGICAL_OR, ray_bad, bounds_bad);
+
+        // Step 3: f32 slab test across the three axes, converting to keys once.
+        let (tnear, tfar) = self.bvh_slab_native(writer, bounds_f, f_orig, f_inv, nc);
+
+        let tnear_dist = self.bvh_u32(writer, OP_I_SUB, tnear, key_pos_zero);
+        let clamp_near = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tnear_dist, steps);
+        let tnear_sub = self.bvh_u32(writer, OP_I_SUB, tnear, steps);
+        let tnear_g = self.bvh_sel(writer, u32_ty, clamp_near, key_pos_zero, tnear_sub);
+
+        let tfar_room = self.bvh_u32(writer, OP_I_SUB, key_pos_inf, tfar);
+        let clamp_far = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tfar_room, steps);
+        let tfar_add = self.bvh_u32(writer, OP_IADD, tfar, steps);
+        let tfar_g = self.bvh_sel(writer, u32_ty, clamp_far, key_pos_inf, tfar_add);
+
+        let upper = self.bvh_umin(writer, tfar_g, ext_key);
+        let slab_hit = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, tnear_g, upper);
+        let not_bad = self.bvh_not(writer, child_bad);
+        let hit = self.bvh_bool(writer, OP_LOGICAL_AND, not_bad, slab_hit);
+
+        if let Some(((add_fn, bda), ok)) = telem_ctx {
+            let box_off = self.bvh_sel(writer, u64_ty, is_box32, ku64(4), ku64(0));
+            self.bvh_telem_inc(writer, add_fn, bda, box_off, ok);
+
+            let mut bounds_nan = self.bvh_f_is_nan(writer, bounds_f[0]);
+            for &b in &bounds_f[1..] {
+                let nan = self.bvh_f_is_nan(writer, b);
+                bounds_nan = self.bvh_bool(writer, OP_LOGICAL_OR, bounds_nan, nan);
+            }
+            let not_ray_bad = self.bvh_not(writer, ray_bad);
+            let not_bounds_nan = self.bvh_not(writer, bounds_nan);
+            let nan_reject = self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_bad, bounds_nan);
+            let not_ray_or_nan = self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_bad, not_bounds_nan);
+            // When `bounds_nan` is false, `bounds_bad` holds iff an axis is inverted.
+            let inverted_reject = self.bvh_bool(writer, OP_LOGICAL_AND, not_ray_or_nan, bounds_bad);
+            let not_slab_hit = self.bvh_not(writer, slab_hit);
+            let slab_miss = self.bvh_bool(writer, OP_LOGICAL_AND, not_bad, not_slab_hit);
+
+            let out_off0 = self.bvh_sel(writer, u64_ty, nan_reject, ku64(52), ku64(56));
+            let out_off1 = self.bvh_sel(writer, u64_ty, inverted_reject, ku64(32), out_off0);
+            let out_off2 = self.bvh_sel(writer, u64_ty, slab_miss, ku64(60), out_off1);
+            let out_off = self.bvh_sel(writer, u64_ty, hit, ku64(16), out_off2);
+            self.bvh_telem_inc(writer, add_fn, bda, out_off, ok);
+
+            let box_hit_ok = self.bvh_bool(writer, OP_LOGICAL_AND, ok, hit);
+            let child_shifted = if spec.type_shift == 0 {
+                child_ptr
+            } else {
+                self.bvh_u32(
+                    writer,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    child_ptr,
+                    ku32(u32::from(spec.type_shift)),
+                )
+            };
+            let child_tag =
+                self.bvh_u32(writer, OP_BITWISE_AND, child_shifted, ku32(spec.type_mask));
+            let child_is_b16 =
+                self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(spec.box16_node_type));
+            let child_is_b32 =
+                self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(spec.box32_node_type));
+            let child_is_box = self.bvh_bool(writer, OP_LOGICAL_OR, child_is_b16, child_is_b32);
+            let child_tri_idx = if spec.tri_node_type == 0 {
+                child_tag
+            } else {
+                self.bvh_u32(writer, OP_I_SUB, child_tag, ku32(spec.tri_node_type))
+            };
+            let child_nonzero = self.bvh_cmp(writer, OP_I_NOT_EQUAL, child_ptr, ku32(0));
+            let child_tri_tag = self.bvh_cmp(writer, OP_U_LESS_THAN, child_tri_idx, ku32(4));
+            let child_is_tri = self.bvh_bool(writer, OP_LOGICAL_AND, child_nonzero, child_tri_tag);
+            let child_is_inst = self.bvh_cmp(writer, OP_I_EQUAL, child_tag, ku32(6));
+            let child_off0 = self.bvh_sel(writer, u64_ty, child_is_inst, ku64(44), ku64(48));
+            let child_off1 = self.bvh_sel(writer, u64_ty, child_is_tri, ku64(40), child_off0);
+            let child_off = self.bvh_sel(writer, u64_ty, child_is_box, ku64(36), child_off1);
+            self.bvh_telem_inc(writer, add_fn, bda, child_off, box_hit_ok);
+        }
+
+        let tested_ptr = self.bvh_sel(writer, u32_ty, hit, child_ptr, miss_ptr);
+        let tested_key = self.bvh_sel(writer, u32_ty, hit, tnear, key_miss);
+        (tested_ptr, tested_key)
+    }
+
+    /// Step 2: reject any child with a NaN bound or an inverted axis
+    /// (`min > max`) using three unordered float comparisons.
+    fn bvh_bounds_bad_native(&self, writer: &mut Writer, bounds_f: [u32; 6]) -> u32 {
+        let bad0 = self.bvh_cmp(writer, OP_F_UNORD_GREATER_THAN, bounds_f[0], bounds_f[3]);
+        let bad1 = self.bvh_cmp(writer, OP_F_UNORD_GREATER_THAN, bounds_f[1], bounds_f[4]);
+        let bad2 = self.bvh_cmp(writer, OP_F_UNORD_GREATER_THAN, bounds_f[2], bounds_f[5]);
+        let bad01 = self.bvh_bool(writer, OP_LOGICAL_OR, bad0, bad1);
+        self.bvh_bool(writer, OP_LOGICAL_OR, bad01, bad2)
+    }
+
+    /// Step 3: `f32` slab intersection across X/Y/Z with `NoContraction`
+    /// `OpFSub` + `OpFMul` (no `fma`), R3 NaN-axis skip keeping NaNs out of
+    /// `FMax`/`FMin`, and a single `(tnear, tfar)` canonical key conversion.
+    fn bvh_slab_native(
+        &self,
+        writer: &mut Writer,
+        bounds_f: [u32; 6],
+        f_orig: [u32; 3],
+        f_inv: [u32; 3],
+        nc: &[u32],
+    ) -> (u32, u32) {
+        let f_pos_zero = self.f32_constants[&0x0000_0000];
+        let f_pos_inf = self.f32_constants[&0x7F80_0000];
+        let mut tnear_f = f_pos_zero;
+        let mut tfar_f = f_pos_inf;
+        for axis in 0..3 {
+            let base = axis * 4;
+            let d0 = self.bvh_f32_op(writer, OP_FSUB, bounds_f[axis], f_orig[axis], nc[base]);
+            let t0 = self.bvh_f32_op(writer, OP_FMUL, d0, f_inv[axis], nc[base + 1]);
+            let d1 = self.bvh_f32_op(
+                writer,
+                OP_FSUB,
+                bounds_f[axis + 3],
+                f_orig[axis],
+                nc[base + 2],
+            );
+            let t1 = self.bvh_f32_op(writer, OP_FMUL, d1, f_inv[axis], nc[base + 3]);
+
+            // Ordered compares simultaneously sort (t0, t1) and test for R3 NaN
+            // (0 * Inf) on either slab endpoint: if either is NaN, both
+            // compares are false, so valid is false and the axis falls back to
+            // (+0.0, +Inf) with no NaN ever reaching FMax/FMin.
+            let t0_lt_t1 = self.bvh_cmp(writer, OP_F_ORD_LESS_THAN, t0, t1);
+            let t0_ge_t1 = self.bvh_cmp(writer, OP_F_ORD_GREATER_THAN_EQUAL, t0, t1);
+            let valid = self.bvh_bool(writer, OP_LOGICAL_OR, t0_lt_t1, t0_ge_t1);
+            let near_raw = self.bvh_sel(writer, self.f32_type, t0_lt_t1, t0, t1);
+            let far_raw = self.bvh_sel(writer, self.f32_type, t0_lt_t1, t1, t0);
+            let near_a = self.bvh_sel(writer, self.f32_type, valid, near_raw, f_pos_zero);
+            let far_a = self.bvh_sel(writer, self.f32_type, valid, far_raw, f_pos_inf);
+
+            tnear_f = self.bvh_fmax(writer, tnear_f, near_a);
+            tfar_f = if axis == 0 {
+                far_a
+            } else {
+                self.bvh_fmin(writer, tfar_f, far_a)
+            };
+        }
+
+        let tnear_u = self.bvh_bitcast(writer, self.u32_type, tnear_f);
+        let tfar_u = self.bvh_bitcast(writer, self.u32_type, tfar_f);
+        let tnear_c = self.bvh_canon(writer, tnear_u);
+        let tfar_c = self.bvh_canon(writer, tfar_u);
+        (self.bvh_key(writer, tnear_c), self.bvh_key(writer, tfar_c))
+    }
+
+    /// Step 4: stable 4-element 32-bit sorting network of six adjacent
+    /// compare-and-swap steps with strict `>` (odd-even transposition sort).
+    /// Swapping only adjacent elements on strict `>` preserves child-index
+    /// tie order without widening keys to 64 bits.
+    fn bvh_sort_u32_network(
+        &self,
+        writer: &mut Writer,
+        mut sk: [u32; 4],
+        mut sp: [u32; 4],
+    ) -> [u32; 4] {
+        let u32_ty = self.u32_type;
+        let steps = [(0usize, 1usize), (2, 3), (1, 2), (0, 1), (2, 3), (1, 2)];
+        for (step_idx, &(a, b)) in steps.iter().enumerate() {
+            let swap = self.bvh_cmp(writer, OP_U_GREATER_THAN, sk[a], sk[b]);
+            let nspa = self.bvh_sel(writer, u32_ty, swap, sp[b], sp[a]);
+            let nspb = self.bvh_sel(writer, u32_ty, swap, sp[a], sp[b]);
+            (sp[a], sp[b]) = (nspa, nspb);
+            if step_idx + 1 < steps.len() {
+                let nska = self.bvh_sel(writer, u32_ty, swap, sk[b], sk[a]);
+                let nskb = self.bvh_sel(writer, u32_ty, swap, sk[a], sk[b]);
+                (sk[a], sk[b]) = (nska, nskb);
+            }
+        }
+        sp
+    }
+
+    /// Step 1: unpack two IEEE binary16 values from a `u32` via `UnpackHalf2x16`
+    /// into two `f32` SSA values.
+    fn bvh_unpack_half2x16_f32(&self, writer: &mut Writer, word: u32) -> (u32, u32) {
+        let v2f = self.v2float_type.expect("v2float for BVH UnpackHalf2x16");
+        let pair = writer.id();
+        writer.op(
+            OP_EXT_INST,
+            &[v2f, pair, self.glsl, GLSL_UNPACK_HALF_2X16, word],
+        );
+        let lo = self.bvh_extract(writer, self.f32_type, pair, 0);
+        let hi = self.bvh_extract(writer, self.f32_type, pair, 1);
+        (lo, hi)
+    }
+
+    pub(super) fn bvh_extract(
+        &self,
+        writer: &mut Writer,
+        ty: u32,
+        composite: u32,
+        idx: u32,
+    ) -> u32 {
+        let id = writer.id();
+        writer.op(OP_COMPOSITE_EXTRACT, &[ty, id, composite, idx]);
+        id
+    }
+
+    pub(super) fn bvh_f32_op(
+        &self,
+        writer: &mut Writer,
+        op: u32,
+        a: u32,
+        b: u32,
+        nc_id: u32,
+    ) -> u32 {
+        writer.op(op, &[self.f32_type, nc_id, a, b]);
+        nc_id
+    }
+
+    fn bvh_fmin(&self, writer: &mut Writer, a: u32, b: u32) -> u32 {
+        let id = writer.id();
+        writer.op(
+            OP_EXT_INST,
+            &[self.f32_type, id, self.glsl, GLSL_F_MIN, a, b],
+        );
+        id
+    }
+
+    fn bvh_fmax(&self, writer: &mut Writer, a: u32, b: u32) -> u32 {
+        let id = writer.id();
+        writer.op(
+            OP_EXT_INST,
+            &[self.f32_type, id, self.glsl, GLSL_F_MAX, a, b],
+        );
+        id
+    }
+
+    fn bvh_f_is_nan(&self, writer: &mut Writer, f: u32) -> u32 {
+        let id = writer.id();
+        writer.op(OP_IS_NAN, &[self.bool_type, id, f]);
+        id
+    }
+
+    pub(super) fn bvh_phys_load_uvec4(&self, writer: &mut Writer, addr: u32) -> u32 {
+        let ptr_ty = self
+            .bvh_uvec4_pointer
+            .expect("uvec4 physical pointer for 128-bit BVH loads");
+        let uvec4_ty = self.uvec4_type.expect("uvec4 for 128-bit BVH loads");
+        let ptr = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[ptr_ty, ptr, addr]);
+        let val = writer.id();
+        writer.op(OP_LOAD, &[uvec4_ty, val, ptr, MEMORY_ACCESS_ALIGNED, 16]);
+        val
+    }
+
+    fn bvh_phys_load_v4float(&self, writer: &mut Writer, addr: u32) -> u32 {
+        let ptr_ty = self
+            .bvh_v4float_pointer
+            .expect("v4float physical pointer for 128-bit box32 loads");
+        let v4f_ty = self.v4float_type.expect("v4float for 128-bit box32 loads");
+        let ptr = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[ptr_ty, ptr, addr]);
+        let val = writer.id();
+        writer.op(OP_LOAD, &[v4f_ty, val, ptr, MEMORY_ACCESS_ALIGNED, 16]);
+        val
+    }
+
     pub(super) fn bvh_u32(&self, writer: &mut Writer, op: u32, a: u32, b: u32) -> u32 {
         let id = writer.id();
         writer.op(op, &[self.u32_type, id, a, b]);
@@ -850,7 +1528,7 @@ impl StageEmit<'_> {
         id
     }
 
-    fn bvh_bitcast(&self, writer: &mut Writer, ty: u32, val: u32) -> u32 {
+    pub(super) fn bvh_bitcast(&self, writer: &mut Writer, ty: u32, val: u32) -> u32 {
         let id = writer.id();
         writer.op(OP_BITCAST, &[ty, id, val]);
         id
@@ -950,8 +1628,27 @@ impl StageEmit<'_> {
         self.bvh_sel(writer, self.u32_type, is_zero, ku32(0), x)
     }
 
+    pub(super) fn bvh_is_non_finite(&self, writer: &mut Writer, x: u32) -> u32 {
+        let ku32 = |v: u32| self.u32_constants[&v];
+        let abs = self.bvh_u32(writer, OP_BITWISE_AND, x, ku32(0x7FFF_FFFF));
+        self.bvh_cmp(writer, OP_U_GREATER_THAN_EQUAL, abs, ku32(0x7F80_0000))
+    }
+
+    pub(super) fn bvh_is_zero(&self, writer: &mut Writer, x: u32) -> u32 {
+        let ku32 = |v: u32| self.u32_constants[&v];
+        let exp = self.bvh_u32(writer, OP_BITWISE_AND, x, ku32(0x7F80_0000));
+        self.bvh_cmp(writer, OP_I_EQUAL, exp, ku32(0))
+    }
+
     pub(super) fn bvh_key(&self, writer: &mut Writer, c: u32) -> u32 {
         let ku32 = |v: u32| self.u32_constants[&v];
+        if self.bvh_float_mode == BvhFloatMode::NativeFloatPreserve {
+            // Step 5: 3-op branchless IEEE-754 order-preserving key:
+            // negative -> c ^ 0xFFFF_FFFF (~c), non-negative -> c ^ 0x8000_0000.
+            let sign_mask = self.bvh_u32(writer, OP_SHIFT_RIGHT_ARITHMETIC, c, ku32(31));
+            let xor_mask = self.bvh_u32(writer, OP_BITWISE_OR, sign_mask, ku32(0x8000_0000));
+            return self.bvh_u32(writer, OP_BITWISE_XOR, c, xor_mask);
+        }
         let sign = self.bvh_u32(writer, OP_BITWISE_AND, c, ku32(0x8000_0000));
         let is_neg = self.bvh_cmp(writer, OP_I_NOT_EQUAL, sign, ku32(0));
         let neg_k = writer.id();

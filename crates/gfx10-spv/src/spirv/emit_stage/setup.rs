@@ -423,7 +423,13 @@ pub(super) fn prepare_stage(
         _ => None,
     };
     if let Some(spec) = bvh_spec {
-        bvh::collect_bvh_constants(spec, &mut u32_bits, &mut f32_bits, &mut u64_bits);
+        bvh::collect_bvh_constants(
+            spec,
+            options.bvh_float_mode(),
+            &mut u32_bits,
+            &mut f32_bits,
+            &mut u64_bits,
+        );
     }
     let bvh_ray_samples = match options.bvh_telemetry() {
         BvhTelemetry::CountersAndRaySamplesAt {

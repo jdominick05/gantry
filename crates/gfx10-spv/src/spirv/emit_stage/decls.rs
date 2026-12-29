@@ -63,6 +63,8 @@ pub(super) struct StageDecls {
     pub(super) table_addr_parts: BTreeMap<usize, (u32, u32)>,
     pub(super) heap_parts: BTreeMap<usize, (u32, u32, u32)>,
     pub(super) value_pointer: u32,
+    pub(super) bvh_uvec4_pointer: Option<u32>,
+    pub(super) bvh_v4float_pointer: Option<u32>,
     pub(super) lds: Option<LdsIds>,
     pub(super) scratch_var: Option<u32>,
     pub(super) scratch_array_ptr: Option<u32>,
@@ -140,6 +142,8 @@ pub(super) fn emit_declarations(
         bvh_telemetry_members,
         bvh_ray_samples,
         bvh_address_mode,
+        bvh_float_mode,
+        bvh_spec,
         hw_ftz32,
         scratch_dwords,
         movrel_vgprs,
@@ -242,6 +246,12 @@ pub(super) fn emit_declarations(
     };
     let has_noncompare_sample = image_samples.keys().any(|k| is_noncompare_sample_op(k.op))
         || cube_samples.keys().any(|k| is_noncompare_sample_op(k.op));
+    let bvh_native = bvh_spec.is_some() && bvh_float_mode == BvhFloatMode::NativeFloatPreserve;
+    let bvh_native_box_vec4 =
+        bvh_native && bvh_spec.is_some_and(|spec| bvh::box_uses_vec4_loads(spec, bvh_address_mode));
+    let bvh_native_tri_vec4 =
+        bvh_native && bvh_spec.is_some_and(|spec| bvh::tri_uses_vec4_loads(spec, bvh_address_mode));
+    let bvh_native_vec4 = bvh_native_box_vec4 || bvh_native_tri_vec4;
     let uvec4_type = (wave_decision
         || int_mask.ballot
         || dpp_ballot
@@ -253,7 +263,8 @@ pub(super) fn emit_declarations(
         || has_noncompare_sample
         || uses_storage.iter().any(|&on| on)
         || uses_runtime_format
-        || graphics.uses_uvec4_output)
+        || graphics.uses_uvec4_output
+        || bvh_native_vec4)
         .then(|| {
             let id = writer.id();
             writer.op(OP_TYPE_VECTOR, &[id, u32_type, 4]);
@@ -275,18 +286,20 @@ pub(super) fn emit_declarations(
     let texel_type = (images_vars.iter().any(Option::is_some)
         || storage_vars.iter().any(Option::is_some)
         || mesh.is_some()
-        || graphics.vars.values().any(|v| matches!(v.kind, 2 | 3 | 6)))
-    .then(|| {
-        let id = writer.id();
-        writer.op(OP_TYPE_VECTOR, &[id, f32_type, 4]);
-        id
-    });
+        || graphics.vars.values().any(|v| matches!(v.kind, 2 | 3 | 6))
+        || bvh_native_box_vec4)
+        .then(|| {
+            let id = writer.id();
+            writer.op(OP_TYPE_VECTOR, &[id, f32_type, 4]);
+            id
+        });
     let needs_v2float = uses_sample[ImageShape::D1Array.index()]
         || uses_sample[ImageShape::D2.index()]
         || uses_v2float_grad
         || !cube_sample_sites.is_empty()
         || uses_image_query
-        || graphics.uses_unpack_half;
+        || graphics.uses_unpack_half
+        || bvh_native;
     let v2float_type = needs_v2float.then(|| {
         let id = writer.id();
         writer.op(OP_TYPE_VECTOR, &[id, f32_type, 2]);
@@ -983,6 +996,18 @@ pub(super) fn emit_declarations(
         OP_TYPE_POINTER,
         &[value_pointer, ADDRESSING_PHYSICAL_STORAGE, u32_type],
     );
+    let bvh_uvec4_pointer = bvh_native_vec4.then(|| {
+        let u4 = uvec4_type.expect("uvec4 for BVH 128-bit loads");
+        let id = writer.id();
+        writer.op(OP_TYPE_POINTER, &[id, ADDRESSING_PHYSICAL_STORAGE, u4]);
+        id
+    });
+    let bvh_v4float_pointer = bvh_native_box_vec4.then(|| {
+        let v4 = texel_type.expect("v4float for BVH box32 128-bit loads");
+        let id = writer.id();
+        writer.op(OP_TYPE_POINTER, &[id, ADDRESSING_PHYSICAL_STORAGE, v4]);
+        id
+    });
     // RFC 0007 section 5.1: one flat `Workgroup` array of `u32`, sized by the
     // program's allocation. It has no initializer, no binding and no struct.
     let mut lds_array_ty: Option<u32> = None;
@@ -2024,6 +2049,8 @@ pub(super) fn emit_declarations(
         table_addr_parts,
         heap_parts,
         value_pointer,
+        bvh_uvec4_pointer,
+        bvh_v4float_pointer,
         lds,
         scratch_var,
         scratch_array_ptr,

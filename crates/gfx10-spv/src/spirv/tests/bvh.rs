@@ -491,13 +491,65 @@ fn exec_fn(
         match *op {
             1 => _ = regs.insert(a[1], default_val(&types[&a[0]], types)),
             12 => match a[3] {
+                37 => {
+                    let x = f32::from_bits(regs[&a[4]].u32());
+                    let y = f32::from_bits(regs[&a[5]].u32());
+                    assert!(
+                        !x.is_nan() && !y.is_nan(),
+                        "GLSL FMin received NaN: x={x:?} (0x{:08X}) y={y:?} (0x{:08X})",
+                        regs[&a[4]].u32(),
+                        regs[&a[5]].u32()
+                    );
+                    let v = if y < x { y } else { x };
+                    regs.insert(a[1], Val::Bits(u64::from(v.to_bits()), 32));
+                }
                 38 => {
                     let v = regs[&a[4]].u32().min(regs[&a[5]].u32());
                     regs.insert(a[1], Val::Bits(u64::from(v), 32));
                 }
+                40 => {
+                    let x = f32::from_bits(regs[&a[4]].u32());
+                    let y = f32::from_bits(regs[&a[5]].u32());
+                    assert!(
+                        !x.is_nan() && !y.is_nan(),
+                        "GLSL FMax received NaN: x={x:?} (0x{:08X}) y={y:?} (0x{:08X})",
+                        regs[&a[4]].u32(),
+                        regs[&a[5]].u32()
+                    );
+                    let v = if x < y { y } else { x };
+                    regs.insert(a[1], Val::Bits(u64::from(v.to_bits()), 32));
+                }
                 41 => {
                     let v = regs[&a[4]].u32().max(regs[&a[5]].u32());
                     regs.insert(a[1], Val::Bits(u64::from(v), 32));
+                }
+                62 => {
+                    // GLSL.std.450 UnpackHalf2x16: exact on finite normals, f16
+                    // subnormals, +/-0.0, and +/-Inf; preserves shifted f16 NaN
+                    // payload bits (m << 13) so tests catch any NaN payload leak.
+                    let f16_bits = |h: u32| -> u32 {
+                        let (s, e, m) = ((h & 0x8000) << 16, (h >> 10) & 0x1F, h & 0x3FF);
+                        if e == 0 {
+                            if m == 0 {
+                                s
+                            } else {
+                                let sh = m.leading_zeros() - 21;
+                                s | ((113 - sh) << 23) | ((m << (sh + 13)) & 0x7F_FFFF)
+                            }
+                        } else if e == 31 {
+                            s | 0x7F80_0000 | (m << 13)
+                        } else {
+                            s | ((e + 112) << 23) | (m << 13)
+                        }
+                    };
+                    let bits = regs[&a[4]].u32();
+                    regs.insert(
+                        a[1],
+                        Val::Comp(vec![
+                            Val::Bits(u64::from(f16_bits(bits & 0xFFFF)), 32),
+                            Val::Bits(u64::from(f16_bits(bits >> 16)), 32),
+                        ]),
+                    );
                 }
                 other => panic!("unsupported GLSL ext inst {other}"),
             },
@@ -553,9 +605,30 @@ fn exec_fn(
                         }
                     }
                     Ptr::Phys(addr) => {
-                        env.phys_loads.push(*addr);
-                        let word = env.memory.get(addr).copied().unwrap_or(0);
-                        Val::Bits(u64::from(word), 32)
+                        if a.len() >= 5 && (a[3] & MEMORY_ACCESS_ALIGNED) != 0 {
+                            let align = u64::from(a[4]);
+                            assert!(
+                                align.is_power_of_two() && addr % align == 0,
+                                "misaligned physical load: addr=0x{addr:016X} align={align}"
+                            );
+                        }
+                        match types[&a[0]] {
+                            Type::Vector(_, n) => Val::Comp(
+                                (0..n)
+                                    .map(|i| {
+                                        let a_i = addr + 4 * u64::from(i);
+                                        env.phys_loads.push(a_i);
+                                        let word = env.memory.get(&a_i).copied().unwrap_or(0);
+                                        Val::Bits(u64::from(word), 32)
+                                    })
+                                    .collect(),
+                            ),
+                            _ => {
+                                env.phys_loads.push(*addr);
+                                let word = env.memory.get(addr).copied().unwrap_or(0);
+                                Val::Bits(u64::from(word), 32)
+                            }
+                        }
                     }
                     Ptr::Scratch(Some(idx)) => {
                         let word = env.scratch.get(idx).copied().unwrap_or(0);
@@ -720,6 +793,10 @@ fn exec_fn(
                 env.float_ops_checked += 1;
                 regs.insert(a[1], Val::Bits(u64::from(out.to_bits()), 32));
             }
+            156 => {
+                let x = f32::from_bits(regs[&a[2]].u32());
+                regs.insert(a[1], Val::Bool(x.is_nan()));
+            }
             165 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].bool() != regs[&a[3]].bool())),
             166 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].bool() || regs[&a[3]].bool())),
             167 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].bool() && regs[&a[3]].bool())),
@@ -738,6 +815,27 @@ fn exec_fn(
             174 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u64() >= regs[&a[3]].u64())),
             176 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u64() < regs[&a[3]].u64())),
             178 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].u64() <= regs[&a[3]].u64())),
+            180..=191 => {
+                let lhs = f32::from_bits(regs[&a[2]].u32());
+                let rhs = f32::from_bits(regs[&a[3]].u32());
+                let unord = lhs.is_nan() || rhs.is_nan();
+                let res = match *op {
+                    180 => !unord && lhs == rhs,
+                    181 => unord || lhs == rhs,
+                    182 => !unord && lhs != rhs,
+                    183 => unord || lhs != rhs,
+                    184 => !unord && lhs < rhs,
+                    185 => unord || lhs < rhs,
+                    186 => !unord && lhs > rhs,
+                    187 => unord || lhs > rhs,
+                    188 => !unord && lhs <= rhs,
+                    189 => unord || lhs <= rhs,
+                    190 => !unord && lhs >= rhs,
+                    191 => unord || lhs >= rhs,
+                    _ => unreachable!(),
+                };
+                regs.insert(a[1], Val::Bool(res));
+            }
             194 => {
                 let w = match types[&a[0]] {
                     Type::Int(w) => w,
@@ -7491,4 +7589,1064 @@ fn a_bvh_node_at_address_zero_is_not_loaded() {
     let (result, loads, _) = run(0, 0);
     assert_eq!(Some(result), spec.invalid);
     assert!(loads.is_empty(), "loads at address 0: {loads:X?}");
+}
+
+fn eval_a16_raw_module(
+    words: &[u32],
+    mem: &BTreeMap<u64, u32>,
+    ptr: u64,
+    extent: u32,
+    orig: [u32; 3],
+    dir_f16: [u16; 3],
+    inv_f16: [u16; 3],
+    tsharp: [u32; 4],
+    wide: bool,
+) -> [u32; 4] {
+    let out_addr = 0x0000_0003_0000_0000u64;
+    let mut push = vec![out_addr as u32, (out_addr >> 32) as u32, 0, 0];
+    push.extend_from_slice(&tsharp);
+    push.push(ptr as u32);
+    if wide {
+        push.push((ptr >> 32) as u32);
+    }
+    push.push(extent);
+    push.extend_from_slice(&orig);
+    push.push(u32::from(dir_f16[0]) | (u32::from(dir_f16[1]) << 16));
+    push.push(u32::from(dir_f16[2]) | (u32::from(inv_f16[0]) << 16));
+    push.push(u32::from(inv_f16[1]) | (u32::from(inv_f16[2]) << 16));
+    let mut env = Env::new(push, [0, 0, 0], mem.clone());
+    run_spirv(words, &mut env);
+    std::array::from_fn(|i| {
+        env.memory
+            .get(&(out_addr + 4 * i as u64))
+            .copied()
+            .expect("bvh store")
+    })
+}
+
+fn count_aligned16_vector_loads(words: &[u32]) -> usize {
+    let mut vector_types = std::collections::HashSet::new();
+    let mut count = 0usize;
+    let mut at = 5usize;
+    while at < words.len() {
+        let len = (words[at] >> 16) as usize;
+        let op = words[at] & 0xFFFF;
+        let a = &words[at + 1..at + len];
+        match op {
+            23 if a[2] == 4 => {
+                vector_types.insert(a[0]);
+            }
+            61 if vector_types.contains(&a[0])
+                && a.len() >= 5
+                && (a[3] & MEMORY_ACCESS_ALIGNED) != 0
+                && a[4] == 16 =>
+            {
+                count += 1;
+            }
+            _ => {}
+        }
+        at += len.max(1);
+    }
+    count
+}
+
+fn count_glsl_ext_inst(words: &[u32], ext_op: u32) -> usize {
+    let mut count = 0usize;
+    let mut at = 5usize;
+    while at < words.len() {
+        let len = (words[at] >> 16) as usize;
+        let op = words[at] & 0xFFFF;
+        let a = &words[at + 1..at + len];
+        if op == 12 && a.len() >= 4 && a[3] == ext_op {
+            count += 1;
+        }
+        at += len.max(1);
+    }
+    count
+}
+
+#[test]
+fn software_bvh_native_matches_checked_across_special_values_and_modes() {
+    let spec = BvhSpec::rdna2_public_spec();
+
+    let emit_pair = |wide: bool, a16: bool, addr_mode: BvhAddressMode, tag: &str| {
+        let prog = build_single_bvh_shader(wide, a16, false, false);
+        let push_dwords = 8 + match (wide, a16) {
+            (false, false) => 11,
+            (false, true) => 8,
+            (true, false) => 12,
+            (true, true) => 9,
+        };
+        let checked = emit_compute_with_options(
+            &prog,
+            &no_io(),
+            push_dwords,
+            [32, 1, 1],
+            0,
+            software_options(spec)
+                .with_bvh_address_mode(addr_mode)
+                .with_bvh_float_mode(BvhFloatMode::CheckedPortable),
+        )
+        .expect("emit CheckedPortable");
+        let native = emit_compute_with_options(
+            &prog,
+            &no_io(),
+            push_dwords,
+            [32, 1, 1],
+            0,
+            software_options(spec)
+                .with_bvh_address_mode(addr_mode)
+                .with_bvh_float_mode(BvhFloatMode::NativeFloatPreserve),
+        )
+        .expect("emit NativeFloatPreserve");
+        validate_vulkan_spirv(&format!("bvh_fast_native_{tag}"), &native.words);
+        (checked.words, native.words)
+    };
+
+    let (checked_a32, native_a32) = emit_pair(false, false, BvhAddressMode::Direct, "direct_a32");
+    let (checked_a16, native_a16) = emit_pair(false, true, BvhAddressMode::Direct, "direct_a16");
+    let (checked_64_a16, native_64_a16) =
+        emit_pair(true, true, BvhAddressMode::Direct, "direct_64_a16");
+    let (checked_hook, native_hook) =
+        emit_pair(false, false, BvhAddressMode::GuestVaHook, "hook_a32");
+
+    // Structural verification of the NativeFloatPreserve optimizations:
+    // - Direct mode emits Aligned 16 128-bit vector loads (1 q0 + 6 box32 + 3 box16 + 4 tri = 14);
+    //   GuestVaHook emits 0 Aligned 16 vector loads (alignment unknown across opaque hook);
+    //   CheckedPortable emits 0 Aligned 16 vector loads.
+    assert_eq!(count_aligned16_vector_loads(&checked_a32), 0);
+    assert_eq!(count_aligned16_vector_loads(&native_a32), 14);
+    assert_eq!(count_aligned16_vector_loads(&native_hook), 0);
+    // - NativeFloatPreserve uses UnpackHalf2x16 (12 in box16 vec4 load; +3 at A16 call site),
+    //   OpFUnordGreaterThan (187), OpShiftRightArithmetic (195) for 3-op key, and no Fma (50).
+    assert_eq!(count_glsl_ext_inst(&checked_a32, 62), 0);
+    assert_eq!(count_glsl_ext_inst(&checked_a16, 62), 0);
+    assert_eq!(count_glsl_ext_inst(&native_a32, 62), 12);
+    assert_eq!(count_glsl_ext_inst(&native_a16, 62), 15);
+    assert_eq!(count_glsl_ext_inst(&native_a32, 50), 0);
+    assert!(spirv_has_opcode(&native_a32, OP_F_UNORD_GREATER_THAN));
+    assert!(spirv_has_opcode(&native_a32, OP_SHIFT_RIGHT_ARITHMETIC));
+
+    let bvh_base = 0x0000_0001_0000_0000u64;
+    let mut mem = BTreeMap::new();
+
+    // --- Box32 nodes (granules 0..16) ---
+    // Granules 0..1: NaNs (quiet, payload, signaling, negative NaN) + valid hit.
+    let b32_nan = write_box32(
+        &mut mem,
+        bvh_base,
+        0,
+        [0x1005, 0x1015, 0x1025, 0x1035],
+        [
+            (
+                [0x7FC0_1234, (-1.0f32).to_bits(), 1.0f32.to_bits()],
+                [1.0f32.to_bits(), 1.0f32.to_bits(), 3.0f32.to_bits()],
+            ),
+            (
+                [(-1.0f32).to_bits(), 0x7F80_0001, 1.0f32.to_bits()],
+                [1.0f32.to_bits(), 1.0f32.to_bits(), 3.0f32.to_bits()],
+            ),
+            (
+                [(-1.0f32).to_bits(), (-1.0f32).to_bits(), 1.0f32.to_bits()],
+                [1.0f32.to_bits(), 1.0f32.to_bits(), 0xFFC0_5678],
+            ),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]),
+        ],
+    );
+    // Granules 2..3: infinities (half-space, [+Inf, -Inf] inverted, [+Inf, +Inf], [-Inf, -Inf]).
+    let b32_inf = write_box32(
+        &mut mem,
+        bvh_base,
+        2,
+        [0x2005, 0x2015, 0x2025, 0x2035],
+        [
+            f32_aabb([f32::NEG_INFINITY, -1.0, 2.0], [f32::INFINITY, 1.0, 4.0]),
+            f32_aabb([f32::INFINITY, -1.0, 2.0], [f32::NEG_INFINITY, 1.0, 4.0]),
+            f32_aabb([-1.0, -1.0, f32::INFINITY], [1.0, 1.0, f32::INFINITY]),
+            f32_aabb(
+                [-1.0, -1.0, f32::NEG_INFINITY],
+                [1.0, 1.0, f32::NEG_INFINITY],
+            ),
+        ],
+    );
+    // Granules 4..5: signed zeros, zero-thickness planes/point, non-inverted subnormals.
+    let b32_zero_sub = write_box32(
+        &mut mem,
+        bvh_base,
+        4,
+        [0x3005, 0x3015, 0x3025, 0x3035],
+        [
+            // [+0.0, -0.0] on X and Y, plane at z = 2.0 (NOT inverted!)
+            (
+                [0x0000_0000, 0x0000_0000, 2.0f32.to_bits()],
+                [0x8000_0000, 0x8000_0000, 2.0f32.to_bits()],
+            ),
+            // [-0.0, +0.0] on all 3 axes (point at origin)
+            (
+                [0x8000_0000, 0x8000_0000, 0x8000_0000],
+                [0x0000_0000, 0x0000_0000, 0x0000_0000],
+            ),
+            // Non-inverted f32 subnormal bounds [-sub, +2*sub] straddling 0
+            (
+                [0x8000_0001, 0x8000_0001, 1.0f32.to_bits()],
+                [0x0000_0002, 0x0000_0002, 3.0f32.to_bits()],
+            ),
+            // Inverted on Y only
+            f32_aabb([-1.0, 2.0, 1.0], [1.0, -2.0, 3.0]),
+        ],
+    );
+    // Granules 6..7: empty children interleaved with tied hits.
+    let b32_ties = write_box32(
+        &mut mem,
+        bvh_base,
+        6,
+        [0x4005, 0x4015, 0x4025, 0x4035],
+        [
+            f32_aabb([-1.0, -1.0, 10.0], [1.0, 1.0, 12.0]),
+            f32_aabb([-1.0, -1.0, 10.0], [1.0, 1.0, 13.0]),
+            f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+            f32_aabb([-1.0, -1.0, 20.0], [1.0, 1.0, 21.0]),
+        ],
+    );
+    let b32_tie_miss = write_box32(
+        &mut mem,
+        bvh_base,
+        8,
+        [0x4105, u32::MAX, 0x4125, 0x4135],
+        [
+            f32_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 7.0]),
+            f32_aabb([-100.0, -100.0, -100.0], [100.0, 100.0, 100.0]),
+            f32_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 8.0]),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 3.0]),
+        ],
+    );
+    let b32_pairs = write_box32(
+        &mut mem,
+        bvh_base,
+        10,
+        [0x4205, 0x4215, 0x4225, 0x4235],
+        [
+            f32_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 6.0]),
+            f32_aabb([-1.0, -1.0, 5.0], [1.0, 1.0, 7.0]),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 3.0]),
+            f32_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]),
+        ],
+    );
+
+    // --- Box16 nodes (granules 12..16) ---
+    // Granule 12: f16 NaN payloads (quiet 0x7E01, signaling 0x7C01, neg 0xFEAB) + valid hit.
+    let b16_nan = write_box16(
+        &mut mem,
+        bvh_base,
+        12,
+        [0x5004, 0x5014, 0x5024, 0x5034],
+        [
+            ([0x7E01, 0xBC00, 0x3C00], [0x3C00, 0x3C00, 0x4200]),
+            ([0xBC00, 0x7C01, 0x3C00], [0x3C00, 0x3C00, 0x4200]),
+            ([0xBC00, 0xBC00, 0x3C00], [0x3C00, 0x3C00, 0xFEAB]),
+            f16_aabb([-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]),
+        ],
+    );
+    // Granule 13: f16 subnormals (+2^-24, -2^-24, max subnormal 0x03FF), [+0,-0], inverted.
+    let b16_sub_zero = write_box16(
+        &mut mem,
+        bvh_base,
+        13,
+        [0x5104, 0x5114, 0x5124, 0x5134],
+        [
+            // min.x = +2^-24 (0x0001), min.y = -2^-24 (0x8001) -> ray at x=0 misses!
+            (
+                [0x0001, 0x8001, f32_to_f16(1.0)],
+                [0x03FF, 0x03FF, f32_to_f16(3.0)],
+            ),
+            // min = [-2^-24, -2^-24, 2.0], max = [+2^-24, +2^-24, 4.0] -> ray at (0,0) hits!
+            (
+                [0x8001, 0x8001, f32_to_f16(2.0)],
+                [0x0001, 0x0001, f32_to_f16(4.0)],
+            ),
+            // [+0.0, -0.0] zero-thickness plane at z = 3.0
+            (
+                [0x0000, 0x0000, f32_to_f16(3.0)],
+                [0x8000, 0x8000, f32_to_f16(3.0)],
+            ),
+            // inverted [+Inf, -Inf] in f16
+            ([0x7C00, 0xBC00, 0x3C00], [0xFC00, 0x3C00, 0x4200]),
+        ],
+    );
+    // Granule 14: box16 infinities & empty child & tie-breaking.
+    let b16_inf_tie = write_box16(
+        &mut mem,
+        bvh_base,
+        14,
+        [0x5204, u32::MAX, 0x5224, 0x5234],
+        [
+            (
+                [0xFC00, 0xBC00, f32_to_f16(4.0)],
+                [0x7C00, 0x3C00, f32_to_f16(6.0)],
+            ),
+            f16_aabb([-10.0, -10.0, -10.0], [10.0, 10.0, 10.0]),
+            f16_aabb([-1.0, -1.0, 4.0], [1.0, 1.0, 5.0]),
+            f16_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]),
+        ],
+    );
+
+    // --- Triangle nodes (granules 16..24) ---
+    // Granule 16: normal O(1) 4-triangle node (tags 0..=3) with varied I_SRC/J_SRC (including 3).
+    let tri_norm = write_tri_node(
+        &mut mem,
+        bvh_base,
+        16,
+        [
+            [0.0, 0.0, 2.0],
+            [2.0, 0.0, 2.0],
+            [0.0, 2.0, 2.0],
+            [2.0, 2.0, 2.0],
+            [-2.0, 2.0, 2.0],
+        ],
+        0x0F_06_04_09,
+    );
+    // Granule 17: X-dominant and Y-dominant triangles (tests all 6 dominant-axis permutations).
+    let tri_yz = write_tri_node(
+        &mut mem,
+        bvh_base,
+        17,
+        [
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [2.0, 0.0, 2.0],
+            [0.0, 2.0, 0.0],
+            [0.0, 2.0, 2.0],
+        ],
+        0x09_09_09_09,
+    );
+    // Granule 18: triangle with -0.0 / NaN / Inf vertices on different tags.
+    let tri_special = write_tri_node_bits(
+        &mut mem,
+        bvh_base,
+        18,
+        [
+            [0x8000_0000, 0x8000_0000, 1.0f32.to_bits()],
+            [2.0f32.to_bits(), 0x8000_0000, 1.0f32.to_bits()],
+            [0x8000_0000, 2.0f32.to_bits(), 1.0f32.to_bits()],
+            [0x7FC0_1234, 2.0f32.to_bits(), 1.0f32.to_bits()], // NaN on tag 1/2
+            [0x7F80_0000, 2.0f32.to_bits(), 1.0f32.to_bits()], // +Inf on tag 2/3
+        ],
+        0x09_09_09_09,
+    );
+    // Granules 19..23: tiny triangles around and far below the 2^-30 (exp_m = 97) rescale boundary.
+    // With orig = 0.25*s and v1/v2 at 2.0*s, max sheared |xy| = 1.75*s:
+    // - s31 -> exp_m = 96 (exact upper boundary taking the rescale branch)
+    // - s30 -> exp_m = 97 (exact lower boundary skipping the rescale branch)
+    let s31 = f32::from_bits((127 - 31) << 23);
+    let inv31 = f32::from_bits((127 + 31) << 23);
+    let s30 = f32::from_bits((127 - 30) << 23);
+    let inv30 = f32::from_bits((127 + 30) << 23);
+    let s64 = f32::from_bits((127 - 64) << 23);
+    let inv64 = f32::from_bits((127 + 64) << 23);
+    let s113 = f32::from_bits((127 - 113) << 23);
+    let inv113 = f32::from_bits((127 + 113) << 23);
+    let s120 = f32::from_bits((127 - 120) << 23);
+    let inv120 = f32::from_bits((127 + 120) << 23);
+    let tri_s31 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        19,
+        [
+            [0.0, 0.0, s31],
+            [2.0 * s31, 0.0, s31],
+            [0.0, 2.0 * s31, s31],
+            [2.0 * s31, 2.0 * s31, s31],
+            [0.0; 3],
+        ],
+        0x09_09_09_09,
+    );
+    let tri_s30 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        20,
+        [
+            [0.0, 0.0, s30],
+            [2.0 * s30, 0.0, s30],
+            [0.0, 2.0 * s30, s30],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x09_09_09_09,
+    );
+    let tri_s64 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        21,
+        [
+            [0.0, 0.0, s64],
+            [2.0 * s64, 0.0, s64],
+            [0.0, 2.0 * s64, s64],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x09_09_09_09,
+    );
+    let tri_s113 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        22,
+        [
+            [0.0, 0.0, s113],
+            [2.0 * s113, 0.0, s113],
+            [0.0, 2.0 * s113, s113],
+            [3.0 * s113, 3.0 * s113, s113],
+            [0.0; 3],
+        ],
+        0x09_09_09_09,
+    );
+    let tri_s120 = write_tri_node(
+        &mut mem,
+        bvh_base,
+        23,
+        [
+            [0.0, 0.0, s120],
+            [2.0 * s120, 0.0, s120],
+            [0.0, 2.0 * s120, s120],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x09_09_09_09,
+    );
+
+    let t_sort_g0 = make_bvh_tsharp_mode(bvh_base, 63, 0, true, false, 8);
+    let t_unsort_g0 = make_bvh_tsharp_mode(bvh_base, 63, 0, false, false, 8);
+    let t_sort_g255 = make_bvh_tsharp_mode(bvh_base, 63, 255, true, false, 8);
+    let t_m0 = make_bvh_tsharp_mode(bvh_base, 63, 0, true, false, 8);
+    let t_m1 = make_bvh_tsharp_mode(bvh_base, 63, 0, true, true, 8);
+
+    // 1. Box32 & Box16 matrix across special rays, sort on/off, grow 0/255,
+    //    and both Direct (128-bit vec4) and GuestVaHook (scalar fallback).
+    let box_rays = [
+        (
+            "z_pos",
+            TestRay::from_f32(100.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "z_neg_origin",
+            TestRay::from_f32(100.0, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        ),
+        (
+            "z_neg_far",
+            TestRay::from_f32(100.0, [0.0, 0.0, 25.0], [0.0, 0.0, -1.0]),
+        ),
+        (
+            "par_on_lo_face",
+            TestRay::from_f32_with_inv(
+                100.0,
+                [-1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [f32::INFINITY, f32::NEG_INFINITY, 1.0],
+            ),
+        ),
+        (
+            "par_on_hi_face",
+            TestRay::from_f32_with_inv(
+                100.0,
+                [1.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [f32::INFINITY, f32::INFINITY, 1.0],
+            ),
+        ),
+        (
+            "par_all_axes_zero_inv_inf",
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
+            ),
+        ),
+        (
+            "ext_pos_inf",
+            TestRay::from_f32(f32::INFINITY, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "ext_neg_inf",
+            TestRay::from_f32(f32::NEG_INFINITY, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "ext_pos_zero",
+            TestRay::from_f32(0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "ext_neg_zero",
+            TestRay::from_f32(-0.0, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        ),
+        (
+            "ext_subnorm",
+            TestRay::from_f32(f32::from_bits(1), [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "ext_nan_payload",
+            TestRay {
+                extent: 0x7FC0_ABCD,
+                orig: [0; 3],
+                dir: [0, 0, 1.0f32.to_bits()],
+                inv: [
+                    f32::INFINITY.to_bits(),
+                    f32::INFINITY.to_bits(),
+                    1.0f32.to_bits(),
+                ],
+            },
+        ),
+        (
+            "orig_inf",
+            TestRay::from_f32(100.0, [f32::NEG_INFINITY, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "inv_snan",
+            TestRay {
+                extent: 100.0f32.to_bits(),
+                orig: [0; 3],
+                dir: [0, 0, 1.0f32.to_bits()],
+                inv: [0x7F80_0001, f32::INFINITY.to_bits(), 1.0f32.to_bits()],
+            },
+        ),
+        (
+            "inv_zero_with_inf_bounds",
+            TestRay::from_f32_with_inv(
+                100.0,
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [0.0, f32::INFINITY, 1.0],
+            ),
+        ),
+    ];
+
+    for (node_name, ptr) in [
+        ("b32_nan", b32_nan),
+        ("b32_inf", b32_inf),
+        ("b32_zero_sub", b32_zero_sub),
+        ("b32_ties", b32_ties),
+        ("b32_tie_miss", b32_tie_miss),
+        ("b32_pairs", b32_pairs),
+        ("b16_nan", b16_nan),
+        ("b16_sub_zero", b16_sub_zero),
+        ("b16_inf_tie", b16_inf_tie),
+    ] {
+        for (ts_name, tsharp) in [
+            ("sort_g0", t_sort_g0),
+            ("unsort_g0", t_unsort_g0),
+            ("sort_g255", t_sort_g255),
+        ] {
+            for &(ray_name, ray) in &box_rays {
+                let (got_c, _, _) =
+                    eval_software_module(&checked_a32, &mem, ptr, ray, tsharp, false, false);
+                let (got_n, _, _) =
+                    eval_software_module(&native_a32, &mem, ptr, ray, tsharp, false, false);
+                let want_n = ref_box_intersect_native(spec, &mem, ptr, ray, tsharp);
+                assert_eq!(
+                    got_n, got_c,
+                    "box direct {node_name}/{ts_name}/{ray_name}: NativeFloatPreserve != CheckedPortable"
+                );
+                assert_eq!(
+                    got_n, want_n,
+                    "box direct {node_name}/{ts_name}/{ray_name}: NativeFloatPreserve != oracle"
+                );
+            }
+        }
+        // Also verify GuestVaHook (scalar load fallback) agrees with Direct.
+        let (got_hc, _, _) = eval_software_module(
+            &checked_hook,
+            &mem,
+            ptr,
+            box_rays[0].1,
+            t_sort_g0,
+            false,
+            false,
+        );
+        let (got_hn, _, _) = eval_software_module(
+            &native_hook,
+            &mem,
+            ptr,
+            box_rays[0].1,
+            t_sort_g0,
+            false,
+            false,
+        );
+        assert_eq!(got_hn, got_hc, "box hook {node_name}: mismatch");
+    }
+
+    // 2. Exhaustive 24-permutation sort verification (sort on and off).
+    let dists = [1.0f32, 3.0, 5.0, 7.0];
+    let child_ids = [0x8005u32, 0x8015, 0x8025, 0x8035];
+    let perms: [[usize; 4]; 24] = [
+        [0, 1, 2, 3],
+        [0, 1, 3, 2],
+        [0, 2, 1, 3],
+        [0, 2, 3, 1],
+        [0, 3, 1, 2],
+        [0, 3, 2, 1],
+        [1, 0, 2, 3],
+        [1, 0, 3, 2],
+        [1, 2, 0, 3],
+        [1, 2, 3, 0],
+        [1, 3, 0, 2],
+        [1, 3, 2, 0],
+        [2, 0, 1, 3],
+        [2, 0, 3, 1],
+        [2, 1, 0, 3],
+        [2, 1, 3, 0],
+        [2, 3, 0, 1],
+        [2, 3, 1, 0],
+        [3, 0, 1, 2],
+        [3, 0, 2, 1],
+        [3, 1, 0, 2],
+        [3, 1, 2, 0],
+        [3, 2, 0, 1],
+        [3, 2, 1, 0],
+    ];
+    let z_ray = TestRay::from_f32(100.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    for perm in perms {
+        let mut pmem = BTreeMap::new();
+        let children = perm.map(|i| child_ids[i]);
+        let boxes = perm.map(|i| f32_aabb([-1.0, -1.0, dists[i]], [1.0, 1.0, dists[i] + 1.0]));
+        let pptr = write_box32(&mut pmem, bvh_base, 0, children, boxes);
+        for tsharp in [t_sort_g0, t_unsort_g0] {
+            let (gc, _, _) =
+                eval_software_module(&checked_a32, &pmem, pptr, z_ray, tsharp, false, false);
+            let (gn, _, _) =
+                eval_software_module(&native_a32, &pmem, pptr, z_ray, tsharp, false, false);
+            assert_eq!(gn, gc, "perm {perm:?} sort={}", (tsharp[1] >> 31) != 0);
+        }
+    }
+
+    // 3. Triangle matrix: modes 0 & 1, tags 0..=3, all 6 dominant-axis orientations + ties,
+    //    front/back face, T1/T2/T3 special values, and tiny triangles across the 2^-30 branch.
+    let tri_cases: Vec<(&str, u64, TestRay)> = vec![
+        (
+            "norm_tag0_front_z",
+            tri_norm[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "norm_tag0_back_z",
+            tri_norm[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 4.0], [0.0, 0.0, -1.0]),
+        ),
+        (
+            "norm_tag1_hit",
+            tri_norm[1],
+            TestRay::from_f32(10.0, [1.5, 1.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "norm_tag2_hit",
+            tri_norm[2],
+            TestRay::from_f32(10.0, [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "norm_tag3_hit",
+            tri_norm[3],
+            TestRay::from_f32(10.0, [-0.5, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "norm_dir_tie_xy",
+            tri_norm[0],
+            TestRay::from_f32(10.0, [0.0, 0.0, 1.5], [1.0, 1.0, 1.0]),
+        ),
+        (
+            "norm_dir_tie_neg",
+            tri_norm[0],
+            TestRay::from_f32(10.0, [1.0, 1.0, 2.5], [-1.0, -1.0, -1.0]),
+        ),
+        (
+            "yz_x_dom_pos",
+            tri_yz[0],
+            TestRay::from_f32(10.0, [0.0, 0.5, 0.5], [1.0, 0.0, 0.0]),
+        ),
+        (
+            "yz_x_dom_neg",
+            tri_yz[0],
+            TestRay::from_f32(10.0, [4.0, 0.5, 0.5], [-1.0, 0.0, 0.0]),
+        ),
+        (
+            "yz_y_dom_pos",
+            tri_yz[1],
+            TestRay::from_f32(10.0, [1.0, 0.0, 0.5], [0.0, 1.0, 0.0]),
+        ),
+        (
+            "yz_y_dom_neg",
+            tri_yz[1],
+            TestRay::from_f32(10.0, [1.0, 4.0, 0.5], [0.0, -1.0, 0.0]),
+        ),
+        (
+            "norm_ext_inf",
+            tri_norm[0],
+            TestRay::from_f32(f32::INFINITY, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "norm_ext_neg",
+            tri_norm[0],
+            TestRay::from_f32(-1.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "norm_ext_neg_zero",
+            tri_norm[0],
+            TestRay::from_f32(-0.0, [0.5, 0.5, 2.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "norm_t1_nan_ext",
+            tri_norm[0],
+            TestRay::from_f32(f32::NAN, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "norm_t2_inf_dir",
+            tri_norm[0],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, f32::INFINITY]),
+        ),
+        (
+            "norm_t2_zero_dir",
+            tri_norm[0],
+            TestRay::from_f32_with_inv(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+        ),
+        (
+            "norm_t2_zero_inv",
+            tri_norm[0],
+            TestRay::from_f32_with_inv(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0]),
+        ),
+        (
+            "norm_t2_subnorm_dir",
+            tri_norm[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.5, 0.5, 0.0],
+                [f32::from_bits(1), f32::from_bits(2), 0.0],
+                [1.0, 1.0, 1.0],
+            ),
+        ),
+        (
+            "norm_nondom_nan_inv",
+            tri_norm[0],
+            TestRay {
+                extent: 10.0f32.to_bits(),
+                orig: [0.5f32.to_bits(), 0.5f32.to_bits(), 0],
+                dir: [0, 0, 1.0f32.to_bits()],
+                inv: [0x7FC0_1234, 0x7F80_0001, 1.0f32.to_bits()],
+            },
+        ),
+        (
+            "special_neg_zero_verts",
+            tri_special[0],
+            TestRay::from_f32(10.0, [-0.0, -0.0, -0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "special_nan_vert",
+            tri_special[1],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "special_inf_vert",
+            tri_special[3],
+            TestRay::from_f32(10.0, [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]),
+        ),
+        (
+            "tiny_s31_hit",
+            tri_s31[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.25 * s31, 0.25 * s31, 0.0],
+                [0.0, 0.0, s31],
+                [f32::INFINITY, f32::INFINITY, inv31],
+            ),
+        ),
+        (
+            "tiny_s31_back",
+            tri_s31[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.25 * s31, 0.25 * s31, 2.0 * s31],
+                [0.0, 0.0, -s31],
+                [f32::INFINITY, f32::INFINITY, -inv31],
+            ),
+        ),
+        (
+            "tiny_s31_miss",
+            tri_s31[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [3.0 * s31, 3.0 * s31, 0.0],
+                [0.0, 0.0, s31],
+                [f32::INFINITY, f32::INFINITY, inv31],
+            ),
+        ),
+        (
+            "tiny_s30_threshold_hit",
+            tri_s30[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.25 * s30, 0.25 * s30, 0.0],
+                [0.0, 0.0, s30],
+                [f32::INFINITY, f32::INFINITY, inv30],
+            ),
+        ),
+        (
+            "tiny_s64_hit",
+            tri_s64[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.5 * s64, 0.5 * s64, 0.0],
+                [0.0, 0.0, s64],
+                [f32::INFINITY, f32::INFINITY, inv64],
+            ),
+        ),
+        (
+            "tiny_s113_hit",
+            tri_s113[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.5 * s113, 0.5 * s113, 0.0],
+                [0.0, 0.0, s113],
+                [f32::INFINITY, f32::INFINITY, inv113],
+            ),
+        ),
+        (
+            "tiny_s113_edge",
+            tri_s113[1],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [1.0 * s113, 1.0 * s113, 0.0],
+                [0.0, 0.0, s113],
+                [f32::INFINITY, f32::INFINITY, inv113],
+            ),
+        ),
+        (
+            "tiny_s120_hit",
+            tri_s120[0],
+            TestRay::from_f32_with_inv(
+                10.0,
+                [0.5 * s120, 0.5 * s120, 0.0],
+                [0.0, 0.0, s120],
+                [f32::INFINITY, f32::INFINITY, inv120],
+            ),
+        ),
+    ];
+    for (name, ptr, ray) in tri_cases {
+        for (mode_name, tsharp) in [("m0", t_m0), ("m1", t_m1)] {
+            let (gc, _, _) =
+                eval_software_module(&checked_a32, &mem, ptr, ray, tsharp, false, false);
+            let (gn, _, _) =
+                eval_software_module(&native_a32, &mem, ptr, ray, tsharp, false, false);
+            let wn = ref_tri_intersect_native(spec, &mem, ptr, ray, tsharp);
+            assert_eq!(
+                gn, gc,
+                "tri direct {name}/{mode_name}: NativeFloatPreserve != CheckedPortable"
+            );
+            assert_eq!(
+                gn, wn,
+                "tri direct {name}/{mode_name}: NativeFloatPreserve != oracle"
+            );
+        }
+        let (ghc, _, _) = eval_software_module(&checked_hook, &mem, ptr, ray, t_m1, false, false);
+        let (ghn, _, _) = eval_software_module(&native_hook, &mem, ptr, ray, t_m1, false, false);
+        assert_eq!(ghn, ghc, "tri hook {name}/m1: mismatch");
+    }
+
+    // 4. Raw A16 half-float inputs (f16 subnormals, signed zeros, +/-Inf, quiet/signaling NaN payloads)
+    //    on both 32-bit and 64-bit BVH forms across box16, box32, and triangle (both modes).
+    let a16_cases: Vec<(&str, u64, [u32; 4], u32, [u32; 3], [u16; 3], [u16; 3])> = vec![
+        (
+            "a16_b32_normal",
+            b32_ties,
+            t_sort_g0,
+            100.0f32.to_bits(),
+            [0; 3],
+            [0x0000, 0x0000, 0x3C00],
+            [0x7C00, 0x7C00, 0x3C00],
+        ),
+        (
+            "a16_b16_subnorm_inv",
+            b16_sub_zero,
+            t_sort_g0,
+            100.0f32.to_bits(),
+            [0; 3],
+            [0x0001, 0x8001, 0x3C00],
+            [0x03FF, 0x83FF, 0x3C00],
+        ),
+        (
+            "a16_b16_nan_payload_inv",
+            b16_sub_zero,
+            t_sort_g0,
+            100.0f32.to_bits(),
+            [0; 3],
+            [0x0000, 0x0000, 0x3C00],
+            [0x7E01, 0x7C01, 0x3C00],
+        ),
+        (
+            "a16_tri_subnorm_dir",
+            tri_norm[0],
+            t_m0,
+            100.0f32.to_bits(),
+            [0.5f32.to_bits(), 0.5f32.to_bits(), 0],
+            [0x0001, 0x8001, 0x3C00],
+            [0x7C00, 0xFC00, 0x3C00],
+        ),
+        (
+            "a16_tri_nan_payload_dir_m0",
+            tri_norm[0],
+            t_m0,
+            100.0f32.to_bits(),
+            [0.5f32.to_bits(), 0.5f32.to_bits(), 0],
+            [0x7E01, 0x0000, 0x3C00],
+            [0x7C00, 0x7C00, 0x3C00],
+        ),
+        (
+            "a16_tri_nan_payload_dir_m1",
+            tri_norm[0],
+            t_m1,
+            100.0f32.to_bits(),
+            [0.5f32.to_bits(), 0.5f32.to_bits(), 0],
+            [0xFEAB, 0x0000, 0x3C00],
+            [0x7C00, 0x7C00, 0x3C00],
+        ),
+        (
+            "a16_tri_nondom_snan_inv_m1",
+            tri_norm[0],
+            t_m1,
+            100.0f32.to_bits(),
+            [0.5f32.to_bits(), 0.5f32.to_bits(), 0],
+            [0x0000, 0x0000, 0x3C00],
+            [0x7C01, 0xFEAB, 0x3C00],
+        ),
+        (
+            "a16_tri_neg_zero",
+            tri_norm[0],
+            t_m0,
+            100.0f32.to_bits(),
+            [0.5f32.to_bits(), 0.5f32.to_bits(), 0],
+            [0x8000, 0x8000, 0x3C00],
+            [0xFC00, 0xFC00, 0x3C00],
+        ),
+    ];
+    for (name, ptr, tsharp, ext, orig, d16, i16) in a16_cases {
+        let gc32 = eval_a16_raw_module(&checked_a16, &mem, ptr, ext, orig, d16, i16, tsharp, false);
+        let gn32 = eval_a16_raw_module(&native_a16, &mem, ptr, ext, orig, d16, i16, tsharp, false);
+        assert_eq!(
+            gn32, gc32,
+            "bvh32 {name}: NativeFloatPreserve != CheckedPortable"
+        );
+
+        let gc64 = eval_a16_raw_module(
+            &checked_64_a16,
+            &mem,
+            ptr,
+            ext,
+            orig,
+            d16,
+            i16,
+            tsharp,
+            true,
+        );
+        let gn64 =
+            eval_a16_raw_module(&native_64_a16, &mem, ptr, ext, orig, d16, i16, tsharp, true);
+        assert_eq!(
+            gn64, gc64,
+            "bvh64 {name}: NativeFloatPreserve != CheckedPortable"
+        );
+        assert_eq!(gn64, gn32, "bvh64 vs bvh32 {name}");
+    }
+}
+
+#[test]
+fn software_bvh_a16_nan_payload_stays_canonical_when_ray_sampling() {
+    use crate::spirv::bvh_samples as layout;
+
+    let spec = BvhSpec::rdna2_public_spec();
+    let (root, bindings) = build_telemetry_root();
+    let prog = build_single_bvh_shader(false, true, false, false);
+    let telem_addr = 0x0000_0004_0000_0000u64;
+    let sample_offset = 64u32;
+    let region = telem_addr + u64::from(sample_offset);
+    let sampling = BvhTelemetry::CountersAndRaySamplesAt {
+        field: 1,
+        lo_dword: 0,
+        sample_offset,
+        shader_tag: 0x1234_5678,
+    };
+
+    let emit = |mode: BvhFloatMode| {
+        emit_compute_root_with(
+            &prog,
+            &no_io(),
+            &root,
+            &bindings,
+            [32, 1, 1],
+            0,
+            software_options(spec)
+                .with_bvh_float_mode(mode)
+                .with_bvh_telemetry(sampling),
+        )
+        .expect("emit a16 sampling")
+    };
+    let checked = emit(BvhFloatMode::CheckedPortable);
+    let native = emit(BvhFloatMode::NativeFloatPreserve);
+    validate_vulkan_spirv("bvh_fast_native_a16_samples", &native.words);
+
+    // With ray sample recording enabled, A16 call site keeps half_to_f32 (so
+    // only box16's 12 internal UnpackHalf2x16 calls appear, not +3 at caller).
+    assert_eq!(count_glsl_ext_inst(&native.words, 62), 12);
+
+    let bvh_base = 0x0000_0001_0000_0000u64;
+    let mut base_mem = BTreeMap::new();
+    let tri = write_tri_node(
+        &mut base_mem,
+        bvh_base,
+        0,
+        [
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [0.0, 2.0, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+        ],
+        0x09,
+    )[0];
+    let tsharp = make_bvh_tsharp(bvh_base, 7, 0, true, 8);
+    let header = layout::header(3, 1, 0).expect("header");
+    for (i, word) in header.into_iter().enumerate() {
+        base_mem.insert(region + 4 * i as u64, word);
+    }
+
+    let run_sample = |words: &[u32]| {
+        let out_addr = 0x0000_0003_0000_0000u64;
+        let mut push = vec![out_addr as u32, (out_addr >> 32) as u32, 0, 0];
+        push.extend_from_slice(&tsharp);
+        push.push(tri as u32);
+        push.push(10.0f32.to_bits());
+        push.extend_from_slice(&[0.5f32.to_bits(), 0.5f32.to_bits(), 0]);
+        // Non-canonical f16 NaN payloads: quiet 0x7E01, signaling 0x7C01, neg 0xFEAB.
+        let d16 = [0x7E01u16, 0x0000, 0x3C00];
+        let i16 = [0x7C01u16, 0xFEAB, 0x3C00];
+        push.push(u32::from(d16[0]) | (u32::from(d16[1]) << 16));
+        push.push(u32::from(d16[2]) | (u32::from(i16[0]) << 16));
+        push.push(u32::from(i16[1]) | (u32::from(i16[2]) << 16));
+        push.resize(19, 0);
+        push.extend([telem_addr as u32, (telem_addr >> 32) as u32]);
+        let mut env = Env::new(push, [0, 0, 0], base_mem.clone());
+        run_spirv(words, &mut env);
+        let out: [u32; 4] = std::array::from_fn(|i| env.memory[&(out_addr + 4 * i as u64)]);
+        let rec_off = layout::record_offset(0, 0).expect("record 0");
+        let record: [u32; layout::RECORD_DWORDS] = std::array::from_fn(|k| {
+            env.memory
+                .get(&(region + u64::from(rec_off) + 4 * k as u64))
+                .copied()
+                .unwrap_or(0)
+        });
+        (out, record)
+    };
+
+    let (out_c, rec_c) = run_sample(&checked.words);
+    let (out_n, rec_n) = run_sample(&native.words);
+    assert_eq!(out_n, out_c);
+    assert_eq!(
+        rec_n, rec_c,
+        "A16 NaN payload must stay canonical in recorded ray samples"
+    );
+    assert_eq!(rec_n[layout::word::DIRECTION], 0x7FC0_0000);
+    assert_eq!(rec_n[layout::word::INVERSE_DIRECTION], 0x7FC0_0000);
+    assert_eq!(rec_n[layout::word::INVERSE_DIRECTION + 1], 0xFFC0_0000);
 }
