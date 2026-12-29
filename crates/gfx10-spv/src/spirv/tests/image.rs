@@ -9978,6 +9978,19 @@ fn gather4_4tap_explicit_lod_2d_and_2darray_executes_exact_quad_and_dmask() {
     assert!(ops.contains(&OP_IMAGE_QUERY_SIZE_LOD));
     assert!(ops.contains(&OP_IMAGE_SAMPLE_EXPLICIT_LOD));
     assert!(!ops.contains(&OP_IMAGE_GATHER));
+    // The LOD clamp must define NaN: GLSL.std.450 NMax (80) then NMin (79),
+    // never FMin (37) or FMax (40).
+    let mut ext = std::collections::BTreeSet::new();
+    let mut at = 5;
+    while at < m.words.len() {
+        let len = (m.words[at] >> 16) as usize;
+        if m.words[at] & 0xFFFF == 12 {
+            ext.insert(m.words[at + 4]);
+        }
+        at += len;
+    }
+    assert!(ext.contains(&79) && ext.contains(&80), "{ext:?}");
+    assert!(!ext.contains(&37) && !ext.contains(&40), "{ext:?}");
 
     let mut push = t_sharp(1, 0, 8, 8, 3).to_vec();
     push.extend([1, 0, 0, 0, 0x3000, 0]);

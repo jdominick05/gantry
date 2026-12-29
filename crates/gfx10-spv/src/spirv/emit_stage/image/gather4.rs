@@ -206,10 +206,12 @@ impl StageEmit<'_> {
         let max_mip = op2(writer, OP_I_SUB, u32_ty, levels_ge1, self.one);
 
         let lod_f = if mods.lod { lod.expect("lod") } else { f_zero };
-        let lod_nonneg = glsl2(writer, GLSL_F_MAX, f32_ty, lod_f, f_zero);
+        // NMax/NMin return the other operand for a NaN LOD (mip 0); FMax/FMin
+        // leave it undefined, and it would then size the footprint.
+        let lod_nonneg = glsl2(writer, GLSL_N_MAX, f32_ty, lod_f, f_zero);
         let max_mip_f = writer.id();
         writer.op(OP_CONVERT_U_TO_F, &[f32_ty, max_mip_f, max_mip]);
-        let lod_bounded = glsl2(writer, GLSL_F_MIN, f32_ty, lod_nonneg, max_mip_f);
+        let lod_bounded = glsl2(writer, GLSL_N_MIN, f32_ty, lod_nonneg, max_mip_f);
         let lod_round = glsl1(writer, GLSL_ROUND_EVEN, f32_ty, lod_bounded);
         let mip_u = writer.id();
         writer.op(OP_CONVERT_F_TO_U, &[u32_ty, mip_u, lod_round]);
