@@ -255,6 +255,7 @@ impl StageEmit<'_> {
                 bool_type,
                 value_pointer,
                 zero,
+                u64_constants[&0],
             );
         }
         if let (Some(function), Some(ty)) = (mubuf_byte_off_fn, mubuf_byte_off_type) {
@@ -289,6 +290,7 @@ impl StageEmit<'_> {
                 u32_constants[&28],
                 u64_constants[&1],
                 u64_constants[&VSHARP_HALF_LIMIT],
+                u64_constants[&0],
             );
         }
         if let (Some(function), Some(ty)) = (heap_load_dword_fn, heap_load_dword_type) {

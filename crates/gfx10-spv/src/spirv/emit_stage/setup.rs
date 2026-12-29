@@ -933,6 +933,10 @@ pub(super) fn prepare_stage(
     for block in &program.blocks {
         for inst in &block.insts {
             let name = inst.name();
+            // The buffer load helper compares its base with 0.
+            if buffer_load_dwords(name) != 0 {
+                u64_bits.push(0);
+            }
             if is_runtime_format(inst) {
                 uses_mubuf_helper_consts = true;
             }
