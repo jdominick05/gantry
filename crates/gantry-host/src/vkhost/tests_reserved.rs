@@ -527,3 +527,97 @@ fn fenced_mappings_and_a_destroyed_pool_keep_their_order() {
     host.destroy_fence(fence);
     rig.finish();
 }
+
+#[test]
+fn a_failed_bind_is_tried_again_whole_and_in_order() {
+    let Some(rig) = rig() else {
+        return;
+    };
+    let host = &rig.host;
+    let size = 512;
+    let (texture, tiling) = rig.texture(size, 2, 1);
+    let (other, _) = rig.texture(size, 2, 1);
+    let (width, height) = level_tiles(&tiling, size, 1);
+    let count = width * height;
+    let pool = rig.pool(2 * count);
+    let level_one = level(&tiling, texture, size, 1);
+    let backing = |first: u32| -> Vec<u32> { (first..first + count).collect() };
+    let issued = || -> Vec<u32> {
+        host.sparse_state()
+            .issued
+            .iter()
+            .map(|&(tile, backing)| {
+                assert_eq!(tile.mip, 1);
+                backing.expect("mapped").1
+            })
+            .collect()
+    };
+    // The queued initial transitions are not part of what follows.
+    host.wait_idle().unwrap();
+    let fence = host.create_fence(0).unwrap();
+    let submit = |value| host.submit(&SubmitDesc::new(&[]).signalling(fence, value));
+
+    host.update_tile_mappings(&[TileMapping::map(level_one, pool, 0)])
+        .unwrap();
+    host.sparse_state().fail_binds = 2;
+    assert_eq!(submit(1), Err(GpuError::OutOfMemory));
+    assert_eq!(host.fence_value(fence).unwrap(), 0);
+    assert_eq!(host.sparse_memory_stats().unwrap().failed_binds, 1);
+    // A later change of the same tiles goes behind the one that failed: the
+    // retry binds the newest, once.
+    host.update_tile_mappings(&[TileMapping::map(level_one, pool, count)])
+        .unwrap();
+    assert_eq!(submit(1), Err(GpuError::OutOfMemory));
+    assert_eq!(host.sparse_memory_stats().unwrap().failed_binds, 2);
+    assert!(host.sparse_state().issued.is_empty());
+    submit(1).unwrap();
+    host.wait_fence(fence, 1, TIMEOUT).unwrap();
+    let mut got = issued();
+    got.sort_unstable();
+    assert_eq!(got, backing(count));
+
+    // The level is on the second half of the pool: what another texture
+    // writes through the first half does not reach it.
+    rig.write(texture, size, 1, 0, 0x71);
+    host.update_tile_mappings(&[TileMapping::map(level(&tiling, other, size, 1), pool, 0)])
+        .unwrap();
+    rig.write(other, size, 1, 0, 0x72);
+    rig.expect(texture, size, 1, 0, 0x71);
+    rig.expect(other, size, 1, 0, 0x72);
+
+    // A fenced mapping whose bind fails signals nothing and is not lost.
+    host.update_tile_mappings(&[TileMapping::unmap(level(&tiling, other, size, 1))])
+        .unwrap();
+    host.wait_idle().unwrap();
+    host.sparse_state().fail_binds = 1;
+    assert_eq!(
+        host.update_tile_mappings_fenced(
+            &[TileMapping::map(level_one, pool, 0)],
+            Some(FenceWait { fence, value: 1 }),
+            Some(FenceSignal { fence, value: 2 }),
+        ),
+        Err(GpuError::OutOfMemory)
+    );
+    assert_eq!(host.fence_value(fence).unwrap(), 1);
+    submit(2).unwrap();
+    host.wait_fence(fence, 2, TIMEOUT).unwrap();
+    let mut got = issued();
+    got.sort_unstable();
+    assert_eq!(got, backing(0));
+    rig.write(texture, size, 1, 0, 0x73);
+    rig.expect(texture, size, 1, 0, 0x73);
+
+    // A texture destroyed while its binds fail takes them with it.
+    host.update_tile_mappings(&[TileMapping::map(
+        level(&tiling, other, size, 1),
+        pool,
+        count,
+    )])
+    .unwrap();
+    host.sparse_state().fail_binds = 1;
+    host.destroy_texture(other);
+    host.wait_idle().unwrap();
+    assert_eq!(host.sparse_memory_stats().unwrap().failed_binds, 4);
+    host.destroy_fence(fence);
+    rig.finish();
+}

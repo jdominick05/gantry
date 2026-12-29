@@ -12,12 +12,17 @@
 //! `wait_idle` and the destruction of a texture or pool. The last change of a
 //! tile wins, so one call never names a tile twice.
 //!
+//! Nothing recorded is forgotten before its bind has succeeded. A bind that
+//! fails leaves it all recorded, the call that needed it returns the error,
+//! and the next such call tries again; so no work is submitted over mappings
+//! that are missing. A fenced mapping's `wait` stays with its changes.
+//!
 //! What may be mapped where is [`TileTable`]'s answer, shared with the mock
 //! host. This module turns its changes into binds.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
 
 use ash::vk;
 use gantry_host_api::command::{FenceSignal, FenceWait, SubmitDesc};
@@ -31,7 +36,7 @@ use gantry_host_api::sparse::{
 
 use super::device::{allocation_error, vk_error};
 use super::textures::{image_format_list, texture_state};
-use super::{Submission, VkHost, VkTexture};
+use super::{OwnedSemaphore, Submission, VkHost, VkTexture};
 use crate::context::Context;
 use crate::resources::{Allocation, Allocator, MemoryKind, Placement};
 
@@ -70,10 +75,12 @@ struct Pool {
 
 /// The reserved textures, tile pools and mappings of a host. Lock order: after
 /// `submission`, before `queue_lock`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct SparseState {
     table: TileTable,
     textures: HashMap<TextureId, ReservedImage>,
+    /// The address space of those, kept so that no call sums them all.
+    reserved_bytes: u64,
     /// Every pool that holds memory: live ones, and destroyed ones that a
     /// texture still maps into.
     pools: HashMap<TilePoolId, Pool>,
@@ -89,6 +96,16 @@ pub(super) struct SparseState {
     pending_metadata: Vec<(vk::Image, vk::SparseMemoryBind)>,
     /// Pools whose last mapping a pending change removes.
     pending_freed: Vec<TilePoolId>,
+    /// Waits of fenced mappings whose bind failed.
+    pending_waits: Vec<(Arc<OwnedSemaphore>, u64)>,
+    /// Binds that the driver refused.
+    failed_binds: u64,
+    /// How many of the next binds a test makes fail.
+    #[cfg(test)]
+    pub(super) fail_binds: u32,
+    /// The tile changes of the last bind that succeeded, for tests.
+    #[cfg(test)]
+    pub(super) issued: Vec<(TextureTile, Option<(TilePoolId, u32)>)>,
 }
 
 impl SparseState {
@@ -101,21 +118,57 @@ impl SparseState {
         self.pending_freed.extend(freed);
     }
 
-    /// The recorded changes as binds, and the pools they free.
-    fn take_pending(&mut self) -> (BTreeMap<vk::Image, ImageBinds>, Vec<TilePoolId>) {
-        let changes: Vec<TileChange> = std::mem::take(&mut self.pending)
-            .into_iter()
-            .map(|((texture, tile), backing)| TileChange {
+    fn has_pending(&self) -> bool {
+        !(self.pending.is_empty()
+            && self.pending_metadata.is_empty()
+            && self.pending_freed.is_empty()
+            && self.pending_waits.is_empty())
+    }
+
+    /// The recorded changes as binds. They stay recorded.
+    fn pending_binds(&self) -> BTreeMap<vk::Image, ImageBinds> {
+        let changes: Vec<TileChange> = self
+            .pending
+            .iter()
+            .map(|(&(texture, tile), &backing)| TileChange {
                 texture,
                 tile,
                 backing,
             })
             .collect();
         let mut images = image_binds(self, &changes);
-        for (image, bind) in std::mem::take(&mut self.pending_metadata) {
+        for &(image, bind) in &self.pending_metadata {
             images.entry(image).or_default().opaque.push(bind);
         }
-        (images, std::mem::take(&mut self.pending_freed))
+        images
+    }
+
+    /// Forget what was recorded: the bind that `value` signals made it so.
+    fn bound(&mut self, value: u64) {
+        #[cfg(test)]
+        {
+            self.issued = self
+                .pending
+                .iter()
+                .map(|(&(_, tile), &backing)| (tile, backing))
+                .collect();
+            self.issued.sort_unstable_by_key(|&(tile, _)| tile);
+        }
+        self.pending.clear();
+        self.pending_metadata.clear();
+        self.pending_waits.clear();
+        let freed = std::mem::take(&mut self.pending_freed);
+        self.retire_pools(freed, value);
+    }
+
+    /// Whether a test asks this bind to fail.
+    fn injected_failure(&mut self) -> bool {
+        #[cfg(test)]
+        if self.fail_binds > 0 {
+            self.fail_binds -= 1;
+            return true;
+        }
+        false
     }
 
     fn retire_pools(&mut self, freed: Vec<TilePoolId>, gate: u64) {
@@ -238,7 +291,7 @@ impl VkHost {
         }
         .limits
         .sparse_address_space_size;
-        let taken: u64 = self.sparse_state().textures.values().map(|t| t.bytes).sum();
+        let taken = self.sparse_state().reserved_bytes;
         if taken.saturating_add(reserved.bytes) > limit {
             self.release_texture(texture);
             return Err(GpuError::OutOfMemory);
@@ -259,6 +312,7 @@ impl VkHost {
         let id = self.insert_texture(desc, texture, state);
         let mut sparse = self.sparse_state();
         sparse.table.insert_texture(id, desc, tiling);
+        sparse.reserved_bytes += reserved.bytes;
         sparse.textures.insert(id, reserved);
         Ok(id)
     }
@@ -441,6 +495,7 @@ impl VkHost {
         let Some(reserved) = sparse.textures.remove(&texture) else {
             return;
         };
+        sparse.reserved_bytes -= reserved.bytes;
         // Nothing may bind to the image once it is gone.
         sparse.pending.retain(|&(owner, _), _| owner != texture);
         sparse
@@ -518,20 +573,14 @@ impl VkHost {
         )?;
         let (changes, freed) = sparse.table.apply(mappings)?;
         sparse.record(changes, freed);
-        let (images, freed) = sparse.take_pending();
-        // A failed bind leaves the device's mappings unknown, like a lost
-        // device; the table keeps what was asked for.
-        let value = self.bind_sparse(
-            &mut submission,
-            &images,
-            wait.as_ref()
-                .map(|(semaphore, value)| (semaphore.raw(), *value)),
-            signal
-                .as_ref()
-                .map(|(semaphore, value)| (semaphore.raw(), *value)),
-        )?;
+        if let Some((semaphore, value)) = wait {
+            sparse.pending_waits.push((semaphore, value));
+        }
+        let signal = signal
+            .as_ref()
+            .map(|(semaphore, value)| (semaphore.raw(), *value));
+        let value = self.bind_pending(&mut submission, &mut sparse, signal)?;
         self.fences_write().submitted_fences(&fenced, value);
-        sparse.retire_pools(freed, value);
         drop(sparse);
         let completed = self.completed(&submission);
         self.release_due(submission, completed);
@@ -545,20 +594,49 @@ impl VkHost {
     }
 
     fn flush_locked(&self, submission: &mut Submission, sparse: &mut SparseState) -> GpuResult<()> {
-        if sparse.pending.is_empty()
-            && sparse.pending_metadata.is_empty()
-            && sparse.pending_freed.is_empty()
-        {
-            return Ok(());
+        if sparse.has_pending() {
+            self.bind_pending(submission, sparse, None)?;
         }
-        let (images, freed) = sparse.take_pending();
-        let value = if images.is_empty() {
-            submission.timeline.value()
-        } else {
-            self.bind_sparse(submission, &images, None, None)?
-        };
-        sparse.retire_pools(freed, value);
         Ok(())
+    }
+
+    /// One attempt to bind everything recorded, after the waits it carries.
+    /// Returns the host-timeline value the bind signals (the last one, when
+    /// there is nothing to bind). On failure everything stays recorded.
+    fn bind_pending(
+        &self,
+        submission: &mut Submission,
+        sparse: &mut SparseState,
+        signal: Option<(vk::Semaphore, u64)>,
+    ) -> GpuResult<u64> {
+        let images = sparse.pending_binds();
+        let waits: Vec<(vk::Semaphore, u64)> = sparse
+            .pending_waits
+            .iter()
+            .map(|(semaphore, value)| (semaphore.raw(), *value))
+            .collect();
+        let needed = !images.is_empty() || !waits.is_empty() || signal.is_some();
+        let bound = if !needed {
+            Ok(submission.timeline.value())
+        } else if sparse.injected_failure() {
+            Err(GpuError::OutOfMemory)
+        } else {
+            self.bind_sparse(submission, &images, &waits, signal)
+        };
+        match bound {
+            Ok(value) => {
+                sparse.bound(value);
+                Ok(value)
+            }
+            Err(error) => {
+                sparse.failed_binds += 1;
+                eprintln!(
+                    "[sparse] bind failed ({error:?}), {} so far; the changes stay recorded",
+                    sparse.failed_binds
+                );
+                Err(error)
+            }
+        }
     }
 
     /// One `vkQueueBindSparse` after all submitted work. Returns the
@@ -567,7 +645,7 @@ impl VkHost {
         &self,
         submission: &mut Submission,
         images: &BTreeMap<vk::Image, ImageBinds>,
-        wait: Option<(vk::Semaphore, u64)>,
+        wait: &[(vk::Semaphore, u64)],
         signal: Option<(vk::Semaphore, u64)>,
     ) -> GpuResult<u64> {
         let level_binds: Vec<vk::SparseImageMemoryBindInfo<'_>> = images
@@ -596,7 +674,7 @@ impl VkHost {
             waits.push(host);
             wait_values.push(last);
         }
-        if let Some((semaphore, value)) = wait {
+        for &(semaphore, value) in wait {
             waits.push(semaphore);
             wait_values.push(value);
         }
@@ -638,8 +716,9 @@ impl VkHost {
         let sparse = self.sparse_state();
         let metadata: u64 = sparse.textures.values().map(|t| t.metadata_bytes).sum();
         Ok(SparseMemoryStats {
-            reserved_bytes: sparse.textures.values().map(|t| t.bytes).sum(),
+            reserved_bytes: sparse.reserved_bytes,
             bound_bytes: sparse.table.mapped_tiles() * TILE_BYTES + metadata,
+            failed_binds: sparse.failed_binds,
             pool_bytes: sparse
                 .pools
                 .values()

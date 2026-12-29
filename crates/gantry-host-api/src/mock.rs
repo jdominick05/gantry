@@ -1024,6 +1024,7 @@ impl HostGpu for MockHost {
             reserved_bytes: state.reserved_bytes.values().sum(),
             bound_bytes: state.tiles.mapped_tiles() * TILE_BYTES,
             pool_bytes: state.pool_bytes.values().sum(),
+            failed_binds: 0,
         })
     }
 

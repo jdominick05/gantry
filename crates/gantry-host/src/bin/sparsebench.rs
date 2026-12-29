@@ -1,6 +1,6 @@
 //! What a bind of reserved-texture tiles costs (RFC 0009): the call, the time
-//! until it signals, one call against many, and what it adds to work on the
-//! graphics queue.
+//! until it signals, one call against many, what it adds to work on the
+//! graphics queue, and a burst of many textures at once.
 //!
 //! `cargo run --release -p gantry-host --bin sparsebench -- [--device N] [--validation] [--runs N]`
 
@@ -17,7 +17,7 @@ use gantry_host_api::handle::{BufferId, CommandListId, FenceId, TextureId, TileP
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, ResourceState, TextureDesc, TextureUsage,
 };
-use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion};
+use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion, TILE_BYTES};
 use gantry_host_api::HostGpu;
 
 const TIMEOUT: Option<u64> = Some(30_000_000_000);
@@ -28,6 +28,10 @@ const BATCHES: [u32; 3] = [1, 64, 1000];
 /// Each copy of the load the graphics queue carries in the stall test.
 const LOAD_BYTES: u64 = 64 << 20;
 const LOAD_COPIES: u32 = 32;
+/// The burst: this many textures, each of one of these sizes (about 5, 8 and
+/// 11 MiB reserved with all their mips).
+const BURST_IMAGES: usize = 1500;
+const BURST_SIZES: [(u32, u32); 3] = [(1024, 1024), (1024, 1536), (2048, 1024)];
 
 struct Bench {
     host: VkHost,
@@ -253,6 +257,162 @@ struct Latency {
     after_load: Option<Spread>,
 }
 
+/// The textures of the burst and what each round maps.
+struct Burst {
+    textures: Vec<TextureId>,
+    pools: Vec<TilePoolId>,
+    /// Tiles taken from the newest pool.
+    used: u32,
+    /// The tail and one level of each texture.
+    first: Vec<TileMapping>,
+    /// One more level of each texture.
+    second: Vec<TileMapping>,
+}
+
+impl Burst {
+    /// Map `region` to the next free tiles of the pools.
+    fn map(&mut self, host: &VkHost, region: TileRegion) -> Result<TileMapping> {
+        let count = region.tile_count() as u32;
+        if self.pools.is_empty() || self.used + count > POOL_TILES {
+            self.pools
+                .push(host.create_tile_pool(&TilePoolDesc::new(POOL_TILES))?);
+            self.used = 0;
+        }
+        let pool = *self.pools.last().context("a pool")?;
+        let mapping = TileMapping::map(region, pool, self.used);
+        self.used += count;
+        Ok(mapping)
+    }
+
+    fn new(host: &VkHost) -> Result<Self> {
+        let mut burst = Self {
+            textures: Vec::new(),
+            pools: Vec::new(),
+            used: 0,
+            first: Vec::new(),
+            second: Vec::new(),
+        };
+        for index in 0..BURST_IMAGES {
+            let (width, height) = BURST_SIZES[index % BURST_SIZES.len()];
+            let mut desc = TextureDesc::texture_2d(
+                width,
+                height,
+                Format::R8G8B8A8Unorm,
+                TextureUsage {
+                    sampled: true,
+                    copy_dest: true,
+                    ..TextureUsage::NONE
+                },
+            );
+            desc.mip_levels = 32 - width.max(height).leading_zeros();
+            let texture = host.create_reserved_texture(&desc)?;
+            let tiling = host.texture_tiling(texture)?;
+            burst.textures.push(texture);
+            let level = |mip: u32| {
+                let tiles_wide = (width >> mip).max(1).div_ceil(tiling.tile_width);
+                let tiles_high = (height >> mip).max(1).div_ceil(tiling.tile_height);
+                TileRegion::texture(
+                    texture,
+                    mip,
+                    0,
+                    Offset3::ZERO,
+                    Extent3::new(tiles_wide, tiles_high, 1),
+                )
+            };
+            // A small level first, then the one above it.
+            ensure!(
+                tiling.first_tail_mip >= 2,
+                "the mip tail leaves no two levels: {tiling:?}"
+            );
+            let small = 3.min(tiling.first_tail_mip - 1);
+            if tiling.tail_count > 0 {
+                let tail = TileRegion::texture(
+                    texture,
+                    tiling.first_tail_mip,
+                    0,
+                    Offset3::ZERO,
+                    Extent3::new(tiling.tail_tiles, 1, 1),
+                );
+                let mapping = burst.map(host, tail)?;
+                burst.first.push(mapping);
+            }
+            let mapping = burst.map(host, level(small))?;
+            burst.first.push(mapping);
+            let mapping = burst.map(host, level(small - 1))?;
+            burst.second.push(mapping);
+        }
+        Ok(burst)
+    }
+}
+
+impl Bench {
+    /// Many textures bound in one `vkQueueBindSparse`, then each given one
+    /// more level: the call's CPU time, and the time from the call until a
+    /// small submission made after it has signalled.
+    fn burst(&mut self, small: &Copies) -> Result<()> {
+        let start = Instant::now();
+        let burst = Burst::new(&self.host)?;
+        let created = start.elapsed();
+        // The initial transitions are not part of a bind.
+        self.host.wait_idle()?;
+        let tiles = |mappings: &[TileMapping]| -> u64 {
+            mappings.iter().map(|m| m.region.tile_count()).sum()
+        };
+        println!(
+            "burst: {BURST_IMAGES} textures created in {:.0} ms, reserved {} MiB, pools {} MiB",
+            created.as_secs_f64() * 1000.0,
+            self.host.sparse_memory_stats()?.reserved_bytes >> 20,
+            self.host.sparse_memory_stats()?.pool_bytes >> 20
+        );
+        let rounds = [
+            ("tail and one level", &burst.first),
+            ("one more level", &burst.second),
+        ];
+        let mut samples: [[Vec<Duration>; 2]; 2] = Default::default();
+        for _ in 0..self.runs.min(3) {
+            for ((_, mappings), samples) in rounds.iter().zip(&mut samples) {
+                small.record(&self.host)?;
+                let signal = self.signal();
+                let start = Instant::now();
+                self.host
+                    .update_tile_mappings_fenced(mappings, None, Some(signal))?;
+                samples[0].push(start.elapsed());
+                let signal = self.signal();
+                self.host.submit(
+                    &SubmitDesc::new(&[small.list]).signalling(signal.fence, signal.value),
+                )?;
+                self.wait()?;
+                samples[1].push(start.elapsed());
+                self.host.wait_idle()?;
+            }
+            let unmap: Vec<_> = burst
+                .first
+                .iter()
+                .chain(&burst.second)
+                .map(|m| TileMapping::unmap(m.region))
+                .collect();
+            self.bind(&unmap)?;
+        }
+        for ((name, mappings), samples) in rounds.iter().zip(samples) {
+            let [call, done] = samples.map(spread);
+            println!(
+                "  {name}: {} regions, {} MiB in one vkQueueBindSparse",
+                mappings.len(),
+                tiles(mappings) * TILE_BYTES >> 20
+            );
+            println!("        bind call {call} ms   small submission signalled {done} ms");
+        }
+        for texture in burst.textures {
+            self.host.destroy_texture(texture);
+        }
+        for pool in burst.pools {
+            self.host.destroy_tile_pool(pool);
+        }
+        self.host.wait_idle()?;
+        Ok(())
+    }
+}
+
 /// A command list that copies one buffer to another, a number of times.
 struct Copies {
     source: BufferId,
@@ -392,6 +552,8 @@ fn main() -> Result<()> {
             }
         }
     }
+
+    bench.burst(&small)?;
 
     let stats = bench.host.sparse_memory_stats()?;
     println!(

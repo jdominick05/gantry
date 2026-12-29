@@ -558,6 +558,9 @@ pub struct SparseMemoryStats {
     /// Device memory held by tile pools, mapped or not, destroyed pools
     /// that still wait included.
     pub pool_bytes: u64,
+    /// Binds the host's driver has refused. What one of them held stays
+    /// recorded and is tried again, so this counts attempts.
+    pub failed_binds: u64,
 }
 
 #[cfg(test)]

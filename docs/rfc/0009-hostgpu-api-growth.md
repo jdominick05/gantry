@@ -318,6 +318,9 @@ textures, and a buffer region is `Unsupported("sparse resources")`.
 or destruction of a texture or pool. A bind starts after all submitted work
 and every later submission waits for it, so it delays that work by its own
 duration.
+Nothing recorded is dropped before its bind has succeeded: a refused bind is
+returned by the call that needed it, tried again by the next one, and counted
+in `SparseMemoryStats::failed_binds`.
 
 ## 5. Not modelled yet
 
