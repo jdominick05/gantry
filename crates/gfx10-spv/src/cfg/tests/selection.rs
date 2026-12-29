@@ -831,6 +831,7 @@ fn arm_ladder_retargeted_to_selection_x_and_kept_refusals_in_cfg() {
     }
     let idom = ir::idoms(blocks, &order, &idx);
     let mut fake_plan = Plan {
+        loop_dispatch_in_selection: false,
         nodes: Vec::new(),
         loops: Vec::new(),
         entry_preheader: false,
@@ -1438,6 +1439,7 @@ fn allocate_refuses_a_virtual_exit_merge_for_a_header_inside_a_loop() {
         b = parent;
     };
     let mut plan = Plan {
+        loop_dispatch_in_selection: false,
         nodes: Vec::new(),
         loops: vec![Loop {
             header: 1,
@@ -1796,6 +1798,7 @@ fn in_loop_all_exit_selection_refuses_shared_arm_and_escaping_inner_loop() {
         merges,
     } = loops::discover_loops(blocks, false, &index, &dominates).expect("loops");
     let mut shared_plan = Plan {
+        loop_dispatch_in_selection: false,
         nodes: Vec::new(),
         loops,
         entry_preheader: false,
@@ -1885,6 +1888,7 @@ fn in_loop_all_exit_selection_refuses_shared_arm_and_escaping_inner_loop() {
         merges,
     } = loops::discover_loops(blocks, false, &index, &dominates).expect("loops");
     let mut esc_plan = Plan {
+        loop_dispatch_in_selection: false,
         nodes: Vec::new(),
         loops,
         entry_preheader: false,
@@ -2046,6 +2050,7 @@ fn outer_selection_x_refuses_to_return_and_same_outer_unreachable_loops() {
         } = loops::discover_loops(blocks, false, &index, &dominates).expect("loops");
         let idom = ir::idoms(blocks, &order, &index);
         let plan = Plan {
+            loop_dispatch_in_selection: false,
             nodes: Vec::new(),
             loops,
             entry_preheader: false,
@@ -2964,6 +2969,7 @@ fn to_unreachable_dispatch_guard_predicates_fail_closed() {
         )
         .expect("dispatch analysis");
         let mut st = Plan {
+            loop_dispatch_in_selection: false,
             nodes: Vec::new(),
             loops,
             entry_preheader: false,

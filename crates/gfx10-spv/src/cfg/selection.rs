@@ -1412,6 +1412,16 @@ pub(super) fn check_selection_merges(plan: &Plan, blocks: &[Block]) -> Result<()
                             loop_in_region(c)
                                 && (!lp.synthetic
                                     || (lp.successors.len() == 1 && in_region[lp.after])
+                                    // A multi-exit loop whose successors and
+                                    // their join all lie in the region keeps
+                                    // its dispatch inside the selection.
+                                    || (plan.loop_dispatch_in_selection
+                                        && lp.successors.len() > 1
+                                        && lp.successors.iter().all(|&s| in_region[s])
+                                        && plan
+                                            .merge_block(lp.merge)
+                                            .join
+                                            .is_some_and(|j| j < n && in_region[j]))
                                     || (lp.synthetic
                                         && lp.successors.len() > 1
                                         && {
