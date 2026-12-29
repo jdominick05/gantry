@@ -163,6 +163,14 @@ impl PipelineMaker {
             .insert(layout, shape);
     }
 
+    /// A `VkShaderModule` was created. With a store every stage carries its
+    /// own SPIR-V, so there should be none, and the store is told of each.
+    pub(super) fn module_created(&self) {
+        if let Some(store) = self.store.get() {
+            store.module_created();
+        }
+    }
+
     fn content<I: CreateInfo>(&self, info: &I) -> Option<[u8; CONTENT_BYTES]> {
         let shape = *self
             .layouts
@@ -186,7 +194,11 @@ impl PipelineMaker {
     ) -> Result<vk::Pipeline, vk::Result> {
         let known = self.store.get().and_then(|store| {
             let binaries = self.binaries.as_ref()?;
-            Some((binaries, store, self.content(info)?))
+            let content = self.content(info);
+            if content.is_none() {
+                store.unreadable();
+            }
+            Some((binaries, store, content?))
         });
         let Some((binaries, store, content)) = known else {
             // SAFETY: the caller built `info` over live objects.

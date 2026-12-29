@@ -356,15 +356,29 @@ returned by whatever needed it in order or waited for its fence, and counted in
 
 `set_pipeline_binary_store` (`"pipeline binaries"`, flag `pipeline_binaries`)
 hands a host a `PipelineBinaryStore` once, before pipelines are created. From
-then on each pipeline is looked up by the driver's pipeline key: a stored one
-is created from its binaries with no shader module and no pipeline cache, any
-other is compiled with capture and saved. A store's records are valid exactly
-while the driver key passed to `open` is unchanged; no build or revision of the
-host is part of either key, although a host change that alters a pipeline's
-create info gives it a new pipeline key. A record the driver refuses is
-compiled, replaced once and not tried again by that host; a failed capture
-leaves the pipeline as usable as before. `VkHost` sets the flag where the
-device has `VK_KHR_pipeline_binary` with maintenance5 and does not report
+then on each pipeline is looked up by two things: the driver's pipeline key and
+the host's hash of what the create info says. A stored one is created from its
+binaries with no pipeline cache and, where the host has the SPIR-V, no shader
+module; any other is compiled with capture and saved.
+
+The driver's key should be enough on its own. It is not under the Khronos
+validation layer (seen in SDK 1.4.363.0): for `vkGetPipelineKeyKHR` the layer's
+copy of a graphics create info drops the colour blend and depth stencil states,
+so a plain and a blended pipeline get one key, and a hit by key alone would give
+one of them the other's binaries.
+
+A record stays valid while the driver key passed to `open` is unchanged and the
+two names above are. No build or revision of the host is in any of them. A host
+change gives a pipeline a new name only when it changes that pipeline's create
+info, or the content hash itself (`CONTENT_VERSION` in
+`vkhost/pipeline_content.rs`, pinned by a test), which costs every stored record
+once.
+
+A record the driver refuses is compiled, replaced once and not tried again by
+that host; a failed capture leaves the pipeline as usable as before. A create
+info the host cannot hash is made without the store and reported through
+`PipelineBinaryStore::unreadable`. `VkHost` sets the flag where the device has
+`VK_KHR_pipeline_binary` with maintenance5 and does not report
 `pipelineBinaryPrefersInternalCache`; its driver's internal cache is left on.
 Without a store nothing changes.
 

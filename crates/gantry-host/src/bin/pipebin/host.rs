@@ -6,6 +6,7 @@ use super::{shaders, Args};
 use anyhow::{anyhow, bail, Result};
 use gantry_host::context::{validation_errors, Context};
 use gantry_host::vkhost::VkHost;
+use gantry_host_api::handle::RootSignatureId;
 use gantry_host_api::pipeline::{
     ComputePipelineDesc, DepthBias, DepthState, GraphicsPipelineDesc, MeshPipelineDesc,
     MeshPipelineDescEx, PrimitiveTopology, RasterState, RenderTargetState, RootSignatureDesc,
@@ -27,6 +28,8 @@ struct Memory {
     misses: AtomicUsize,
     saved: AtomicUsize,
     refused: AtomicUsize,
+    /// Shader modules the host created with this store set.
+    modules: AtomicUsize,
 }
 
 impl PipelineBinaryStore for Memory {
@@ -58,6 +61,10 @@ impl PipelineBinaryStore for Memory {
         }
     }
 
+    fn module_created(&self) {
+        self.modules.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn refused(&self, _pipeline_key: &[u8], _content: &PipelineContent) {
         self.refused.fetch_add(1, Ordering::Relaxed);
     }
@@ -78,6 +85,38 @@ fn pinned(what: &str, mut create: impl FnMut(u32) -> Result<(), GpuError>) -> Re
     }
     println!("[pipebin] arm=host {what} not pinned on this device");
     Ok(0)
+}
+
+/// A rect list adds a geometry stage of the host's own.
+fn rect_list(
+    host: &VkHost,
+    root: RootSignatureId,
+    [head, tail]: [u64; 2],
+    ops: u32,
+) -> Result<usize> {
+    let vertex = shaders::vertex(head, ops, true)?;
+    let fragment = shaders::fragment(tail, ops, true)?;
+    let shader = |stage, words| ShaderDesc::new(stage, ShaderCode::Spirv(words), "main");
+    let made = host.create_graphics_pipeline(&GraphicsPipelineDesc {
+        root_signature: root,
+        vertex: shader(ShaderStage::Vertex, &vertex),
+        fragment: shader(ShaderStage::Fragment, &fragment),
+        vertices: &[],
+        topology: PrimitiveTopology::RectList,
+        render_targets: &[RenderTargetState::new(Format::R8G8B8A8Unorm)],
+        depth_format: None,
+        depth: DepthState::default(),
+        raster: RasterState::default(),
+        sample_count: 1,
+    });
+    match made {
+        Ok(_) => Ok(1),
+        Err(GpuError::Unsupported(what)) => {
+            println!("[pipebin] arm=host rect list: {what}");
+            Ok(0)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Compute, graphics with two blend states, mesh where the host has it, and a
@@ -168,6 +207,7 @@ fn create_all(host: &VkHost, args: &Args) -> Result<usize> {
             .map(drop)
         })?;
     }
+    created += rect_list(host, root, [seed(7), seed(8)], args.ops)?;
     Ok(created)
 }
 
@@ -192,9 +232,13 @@ pub fn run(args: &Args) -> Result<()> {
         let after = counts();
         let [hits, misses, saved] = [0, 1, 2].map(|at| after[at] - before[at]);
         let refused = store.refused.load(Ordering::Relaxed);
+        let modules = store.modules.load(Ordering::Relaxed);
         println!(
-            "[pipebin] arm=host round={round} pipelines={created} hits={hits} misses={misses} saved={saved} refused={refused}"
+            "[pipebin] arm=host round={round} pipelines={created} hits={hits} misses={misses} saved={saved} refused={refused} modules={modules}"
         );
+        if modules > 0 {
+            bail!("the host created shader modules with a store set");
+        }
         if round == 1 {
             first = hits + misses;
             if first < created || saved != misses {

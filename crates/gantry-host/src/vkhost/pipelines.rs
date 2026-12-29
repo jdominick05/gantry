@@ -35,6 +35,7 @@ use gantry_host_api::{DescriptorHeapId, GpuError, GpuResult};
 use super::binary_pipelines::PipelineMaker;
 use super::draws::Outputs;
 use super::pipeline_content::LayoutShape;
+use super::rect_list::RectListStage;
 use super::roots::{CustomBorders, SetSlot, TextureSlots};
 use super::scrub::{HeapMemory, Scrub};
 use super::shaders::{compare_op, GraphicsState, VulkanBlend};
@@ -939,13 +940,14 @@ fn stage<'a>(
     entry_point: &str,
     metric_stage: MetricStage,
     metrics: Option<&PipelineMetrics>,
-    inline: bool,
+    maker: &PipelineMaker,
 ) -> GpuResult<Stage<'a>> {
     let name =
         CString::new(entry_point).map_err(|_| GpuError::InvalidArgument("shader entry point"))?;
-    let module = if inline {
+    let module = if maker.inline_shaders() {
         None
     } else {
+        maker.module_created();
         Some(ScopedShaderModule::create(
             device,
             words,
@@ -1076,14 +1078,13 @@ pub(crate) fn create_compute(
     subgroup_plan: Option<SubgroupSizePlan>,
     metrics: Option<&PipelineMetrics>,
 ) -> GpuResult<VkPipeline> {
-    let inline = maker.inline_shaders();
     let shader = stage(
         device,
         words,
         entry_point,
         MetricStage::Compute,
         metrics,
-        inline,
+        maker,
     )?;
     let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
     maker.note_layout(
@@ -1208,7 +1209,7 @@ pub(crate) fn create_graphics(
     stages: vk::ShaderStageFlags,
     variants: &[VariantSpec<'_>],
     first: FirstStage<'_>,
-    geometry: Option<vk::ShaderModule>,
+    geometry: Option<&RectListStage>,
     fragment_entry: &str,
     fragment_subgroup_size: Option<SubgroupSizePlan>,
     push_bytes: u32,
@@ -1226,14 +1227,13 @@ pub(crate) fn create_graphics(
             words, entry_point, ..
         } => (words, entry_point, MetricStage::Mesh),
     };
-    let inline = maker.inline_shaders();
     let head = stage(
         device,
         words,
         entry_point,
         head_metric_stage,
         metrics,
-        inline,
+        maker,
     )?;
     let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
     maker.note_layout(
@@ -1367,7 +1367,7 @@ fn create_variant(
     variant: &VariantSpec<'_>,
     head: &Stage<'_>,
     first: FirstStage<'_>,
-    geometry: Option<vk::ShaderModule>,
+    geometry: Option<&RectListStage>,
     fragment_entry: &str,
     fragment_subgroup_size: Option<SubgroupSizePlan>,
     layout: vk::PipelineLayout,
@@ -1386,7 +1386,7 @@ fn create_variant(
         fragment_entry,
         frag_stage,
         metrics,
-        maker.inline_shaders(),
+        maker,
     )?;
     let head_plan = match first {
         FirstStage::Vertex { subgroup_size, .. } | FirstStage::Mesh { subgroup_size, .. } => {
@@ -1429,15 +1429,23 @@ fn create_variant(
     if let Some(code) = frag_code.as_mut() {
         frag_info = frag_info.push_next(code);
     }
+    let mut geometry_code = match geometry {
+        Some(RectListStage::Code(words)) => Some(vk::ShaderModuleCreateInfo::default().code(words)),
+        _ => None,
+    };
     let mut stages = Vec::with_capacity(if geometry.is_some() { 3 } else { 2 });
     stages.push(head_info);
-    if let Some(gs_module) = geometry {
-        stages.push(
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::GEOMETRY)
-                .module(gs_module)
-                .name(c"main"),
-        );
+    if let Some(geometry) = geometry {
+        let mut info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::GEOMETRY)
+            .name(c"main");
+        if let RectListStage::Module(module) = geometry {
+            info = info.module(*module);
+        }
+        if let Some(code) = geometry_code.as_mut() {
+            info = info.push_next(code);
+        }
+        stages.push(info);
     }
     stages.push(frag_info);
     // The stride is dynamic state, so the description's 0 is never used.
@@ -1590,7 +1598,7 @@ impl ClampDispatchPipeline {
             "main",
             MetricStage::Internal,
             metrics,
-            maker.inline_shaders(),
+            maker,
         )?;
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)

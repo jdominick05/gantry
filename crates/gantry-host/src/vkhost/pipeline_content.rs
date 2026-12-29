@@ -5,8 +5,12 @@
 //!
 //! No handle is hashed: shader code is read from the module create info chained
 //! to the stage, and the layout from what it was made of. A structure or a
-//! handle this cannot read gives no hash, and the pipeline is then made without
-//! the store.
+//! handle this cannot read, a shader module among them, gives no hash, and the
+//! pipeline is then made without the store.
+//!
+//! The hash is part of the name of every stored record. Changing what goes into
+//! it, or in which order, makes every record unreachable: raise
+//! [`CONTENT_VERSION`] with such a change.
 
 use std::ffi::{c_void, CStr};
 
@@ -14,6 +18,8 @@ use ash::vk;
 
 /// Bytes of a content hash.
 pub(super) const CONTENT_BYTES: usize = 32;
+/// Hashed first: the version of what follows.
+const CONTENT_VERSION: u32 = 1;
 
 /// What a pipeline layout was made of.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +46,7 @@ impl Content {
     fn new(layout: LayoutShape) -> Self {
         let mut content = Self(blake3::Hasher::new());
         content.words(&[
+            CONTENT_VERSION,
             layout.stages.as_raw(),
             layout.push_bytes,
             u32::from(layout.texture_set),
@@ -398,6 +405,18 @@ mod tests {
         }
         // SAFETY: the chain is live.
         unsafe { compute(&info, LAYOUT) }.expect("a readable create info")
+    }
+
+    /// A change here makes every stored record unreachable. If it is meant,
+    /// raise `CONTENT_VERSION` and take the new value.
+    #[test]
+    fn the_hash_of_a_create_info_stays_what_it_was() {
+        let hash = hash_compute(&[1, 2, 3], Some(64), false);
+        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "2a68c991db856a19e78dd7a243e9d3a3ddc38f3778f36f446b47efcb40a3a70b"
+        );
     }
 
     #[test]

@@ -46,6 +46,14 @@ pub trait PipelineBinaryStore: Send + Sync {
     /// Keep the binaries of a new pipeline. Must not wait for a disk.
     fn save(&self, pipeline_key: &[u8], content: &PipelineContent, binaries: Vec<PipelineBinary>);
 
+    /// A pipeline was made without the store because the host could not hash
+    /// its create info. Not expected: it is here to be counted.
+    fn unreadable(&self) {}
+
+    /// The host created a shader module although the store is set. It is meant
+    /// to create none, since what a module takes is not given back.
+    fn module_created(&self) {}
+
     /// The driver would not create a pipeline from what
     /// [`load`](PipelineBinaryStore::load) returned. The pipeline is compiled
     /// instead.
