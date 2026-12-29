@@ -122,12 +122,6 @@ impl<V> LruSlab<V> {
         Some(&mut self.node_mut(slot).value)
     }
 
-    /// Look up `key` without changing its recency.
-    pub(super) fn get_mut(&mut self, key: &ModuleHashKey) -> Option<&mut V> {
-        let slot = *self.index.get(key)?;
-        Some(&mut self.node_mut(slot).value)
-    }
-
     /// Insert a new most-recently-used entry. `key` must not be present.
     pub(super) fn push_front(&mut self, key: ModuleHashKey, value: V) {
         debug_assert!(!self.index.contains_key(&key), "duplicate LRU key");
@@ -159,34 +153,5 @@ impl<V> LruSlab<V> {
     /// Remove and return the least recently used entry.
     pub(super) fn pop_lru(&mut self) -> Option<V> {
         (self.tail != LRU_NIL).then(|| self.remove_slot(self.tail))
-    }
-
-    /// Remove and return the least recently used entry for which `evictable`
-    /// holds, scanning from the LRU end towards the MRU end.
-    pub(super) fn pop_lru_where(&mut self, evictable: impl Fn(&V) -> bool) -> Option<V> {
-        let mut slot = self.tail;
-        while slot != LRU_NIL {
-            let node = self.node(slot);
-            if evictable(&node.value) {
-                return Some(self.remove_slot(slot));
-            }
-            slot = node.prev;
-        }
-        None
-    }
-
-    /// Remove every entry and return the values.
-    pub(super) fn drain_values(&mut self) -> Vec<V> {
-        let values = self
-            .nodes
-            .drain(..)
-            .flatten()
-            .map(|node| node.value)
-            .collect();
-        self.free.clear();
-        self.index.clear();
-        self.head = LRU_NIL;
-        self.tail = LRU_NIL;
-        values
     }
 }

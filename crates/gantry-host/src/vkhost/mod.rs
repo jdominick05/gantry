@@ -198,7 +198,7 @@ use heaps::Heaps;
 #[cfg(test)]
 use lifecycle::collect_due;
 use lifecycle::{begin_recording, record_visible};
-use metrics::{ModuleScanCache, PipelineMetrics, ShaderModuleCache};
+use metrics::{ModuleScanCache, PipelineMetrics};
 pub use metrics::{PipelineMetricsSnapshot, VK_CREATE_DURATION_BUCKETS};
 use pipeline_cache::create_pipeline_cache;
 #[cfg(test)]
@@ -498,8 +498,6 @@ pub struct VkHost {
     metrics: PipelineMetrics,
     /// Bounded immutable cache of parsed `Module::scan` metadata.
     module_cache: ModuleScanCache,
-    /// Bounded, collision-safe, lease-guarded cache of `VkShaderModule` handles.
-    shader_module_cache: ShaderModuleCache,
     /// (#62) `VkPipelineLayout`s shared by every pipeline of the same push
     /// range and set layout, destroyed once in `Drop` (a leaf lock, Level 9).
     pipeline_layouts: PipelineLayoutCache,
@@ -904,7 +902,6 @@ impl VkHost {
             pipeline_cache_init_status,
             metrics: PipelineMetrics::new(),
             module_cache: ModuleScanCache::new(),
-            shader_module_cache: ShaderModuleCache::new(),
             pipeline_layouts: Mutex::new(HashMap::new()),
             allocator,
             destroy_epoch: std::sync::atomic::AtomicU64::new(1),
@@ -917,9 +914,7 @@ impl VkHost {
 
     /// Snapshot lock-free pipeline-creation counters and cumulative CPU timings.
     pub fn pipeline_metrics(&self) -> PipelineMetricsSnapshot {
-        let mut snap = self.metrics.snapshot();
-        snap.shader_module_cache_entries = self.shader_module_cache.entry_count() as u64;
-        snap
+        self.metrics.snapshot()
     }
 
     /// How many `VkPipelineLayout`s the host holds. Pipelines of the same push
@@ -1025,10 +1020,11 @@ impl HostGpu for VkHost {
 
     fn memory_stats(&self) -> Option<HostMemoryStats> {
         let mut stats = self.allocator.memory_stats();
-        let (sm_count, sm_bytes) = self.shader_module_cache.stats();
+        // The synthesized RectList modules are the only ones kept between
+        // pipeline creations.
         let (gs_count, gs_bytes) = rect_list_gs_cache_stats(&self.rect_list_gs_cache);
-        stats.cached_shader_modules = sm_count.saturating_add(gs_count);
-        stats.cached_shader_module_spirv_bytes = sm_bytes.saturating_add(gs_bytes);
+        stats.cached_shader_modules = gs_count;
+        stats.cached_shader_module_spirv_bytes = gs_bytes;
         Some(stats)
     }
 

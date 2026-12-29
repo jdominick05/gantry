@@ -351,7 +351,6 @@ impl VkHost {
                 .map(|slot| slot.is_some_and(|target| target.blend.enabled))
                 .collect(),
             Some(&self.metrics),
-            Some(&self.shader_module_cache),
         )?;
         self.allocator
             .ledger()
@@ -573,7 +572,6 @@ impl VkHost {
                 self.context.features.descriptor_buffer,
                 subgroup_plan,
                 Some(&self.metrics),
-                Some(&self.shader_module_cache),
             )?;
             self.allocator.ledger().record_compute_pipelines_created(1);
             // Lock scope: `roots_write()` is taken only after `create_compute`
