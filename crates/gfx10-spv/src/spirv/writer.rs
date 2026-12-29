@@ -137,6 +137,13 @@ pub(super) const OP_CONTROL_BARRIER: u32 = 224;
 /// requires a non-relaxed order to name one of Vulkan's storage classes, and
 /// `WorkgroupMemory` is `0x100` (`CrossWorkgroupMemory` is `0x200`).
 pub(super) const MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE: u32 = 0x108;
+/// `s_waitcnt_vscnt` becomes one `OpMemoryBarrier`.
+pub(super) const OP_MEMORY_BARRIER: u32 = 225;
+/// `AcquireRelease | UniformMemory | ImageMemory`: buffer (including
+/// `PhysicalStorageBuffer`) and image writes.
+pub(super) const MEMORY_SEMANTICS_DEVICE_ACQUIRE_RELEASE: u32 = 0x848;
+/// An `s_barrier` directly after `s_waitcnt_vscnt` also publishes those writes.
+pub(super) const MEMORY_SEMANTICS_WORKGROUP_AND_DEVICE_ACQUIRE_RELEASE: u32 = 0x948;
 
 // RFC 0006 section 4.2: a wave decision materialises the mask with one ballot,
 // and the branch tests its zero. The ballot is a uvec4 bitfield in

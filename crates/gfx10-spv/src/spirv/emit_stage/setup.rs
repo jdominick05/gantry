@@ -580,6 +580,19 @@ pub(super) fn prepare_stage(
         u32_bits.push(SCOPE_WORKGROUP);
         u32_bits.push(MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE);
     }
+    // `s_waitcnt_vscnt` fences buffer and image writes, and the barrier
+    // directly after one carries them too.
+    for block in &program.blocks {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if inst.name() == "s_waitcnt_vscnt" {
+                u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE_RELEASE]);
+                let next = block.insts.get(i + 1);
+                if next.is_some_and(|next| next.name() == "s_barrier") {
+                    u32_bits.push(MEMORY_SEMANTICS_WORKGROUP_AND_DEVICE_ACQUIRE_RELEASE);
+                }
+            }
+        }
+    }
 
     // Inputs: SGPRs carried in the push block. VGPR inputs need a vertex or
     // thread-id convention and are not part of this slice.

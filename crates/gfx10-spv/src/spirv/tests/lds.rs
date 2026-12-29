@@ -1932,3 +1932,80 @@ fn lds_wrapping_dynamic_address_plus_offset_is_treated_as_oob() {
         "expected Unsupported(store value) for v255 ds_write_b64, got {err:?}"
     );
 }
+
+/// Instructions with opcode `op`.
+fn operands_of(words: &[u32], op: u32) -> Vec<Vec<u32>> {
+    instructions(words)
+        .iter()
+        .filter(|(found, _)| *found == op)
+        .map(|(_, operands)| operands.to_vec())
+        .collect()
+}
+
+/// The values of the constant ids an instruction takes.
+fn u32_values(words: &[u32], ids: &[u32]) -> Vec<u32> {
+    let insts = instructions(words);
+    let u32_type = type_32(&insts, 21);
+    ids.iter()
+        .map(|&id| u32_constant_value(&insts, u32_type, id))
+        .collect()
+}
+
+#[test]
+fn s_waitcnt_vscnt_fences_writes_and_the_barrier_after_it_carries_them() {
+    // s_waitcnt_vscnt null, 0 ; s_waitcnt 0 ; s_barrier ; s_barrier ; s_endpgm
+    let program = build(
+        &[
+            0xBBFD_0000,
+            0xBF8C_0000,
+            0xBF8A_0000,
+            0xBF8A_0000,
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let module = emit_compute(&program, &no_io(), 0, [4, 1, 1]).expect("emit");
+    dump_module("vscnt_barrier", &module.words);
+    let fences = operands_of(&module.words, OP_MEMORY_BARRIER);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(u32_values(&module.words, &fences[0]), [SCOPE_DEVICE, 0x848]);
+    let barriers = operands_of(&module.words, OP_CONTROL_BARRIER);
+    let semantics: Vec<u32> = barriers
+        .iter()
+        .map(|b| u32_values(&module.words, b)[2])
+        .collect();
+    assert_eq!(semantics, [0x948, 0x108], "only the one directly after");
+}
+
+#[test]
+fn s_waitcnt_vscnt_without_a_barrier_fences_in_any_stage() {
+    // s_waitcnt_vscnt null, 0 ; s_endpgm
+    let program = build(&[0xBBFD_0000, 0xBF81_0000], false);
+    let module = emit_compute(&program, &no_io(), 0, [4, 1, 1]).expect("emit");
+    dump_module("vscnt_alone", &module.words);
+    assert_eq!(operands_of(&module.words, OP_MEMORY_BARRIER).len(), 1);
+    assert!(operands_of(&module.words, OP_CONTROL_BARRIER).is_empty());
+}
+
+#[test]
+fn the_other_waits_emit_nothing() {
+    // s_waitcnt 0 ; s_waitcnt_vmcnt, _expcnt, _lgkmcnt null, 0 ;
+    // s_waitcnt_depctr 0 ; s_barrier ; s_endpgm
+    let program = build(
+        &[
+            0xBF8C_0000,
+            0xBC7D_0000,
+            0xBCFD_0000,
+            0xBD7D_0000,
+            0xBFA3_0000,
+            0xBF8A_0000,
+            0xBF81_0000,
+        ],
+        false,
+    );
+    assert_eq!(program.blocks[0].insts[0].name(), "s_barrier");
+    let module = emit_compute(&program, &no_io(), 0, [4, 1, 1]).expect("emit");
+    assert!(operands_of(&module.words, OP_MEMORY_BARRIER).is_empty());
+    let barriers = operands_of(&module.words, OP_CONTROL_BARRIER);
+    assert_eq!(u32_values(&module.words, &barriers[0])[2], 0x108);
+}

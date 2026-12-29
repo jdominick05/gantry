@@ -508,10 +508,14 @@ module with `ds_read_addtid_b32`/`ds_write_addtid_b32` requests the exact
 32/64 width even though it emits no group instruction. DPP (and the S6a/S6b
 wave operations) also request the width.
 
-The barrier orders LDS only. The console's `s_barrier` does not order global
-memory; a shader that needs cross-invocation global visibility uses
-`s_waitcnt`/cache operations, which this backend does not model, and that use
-is out of scope for S7d. No `UniformMemory` is added to the semantics.
+A bare `s_barrier` orders LDS only. Where the program also waits for its
+vector stores with `s_waitcnt_vscnt`, that wait is translated: it becomes
+`OpMemoryBarrier` with Device scope and
+`AcquireRelease | UniformMemory | ImageMemory` (`0x848`), so earlier buffer and
+image writes are published before anything later. An `s_barrier` directly after
+it takes `0x948`, the two sets together, which also makes those writes visible
+to the rest of the workgroup. The other `s_waitcnt` forms still emit nothing,
+and cache invalidations and `glc`/`dlc` loads are not modelled.
 
 ### 5.7 Reflection and host checks
 

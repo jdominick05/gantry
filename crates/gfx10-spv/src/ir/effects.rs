@@ -7,7 +7,6 @@ use super::types::{EXEC, Inst, M0, PARKED, Program, Reg, VCC};
 const DROPPED: &[&str] = &[
     "s_nop",
     "s_waitcnt",
-    "s_waitcnt_vscnt",
     "s_waitcnt_vmcnt",
     "s_waitcnt_expcnt",
     "s_waitcnt_lgkmcnt",
@@ -50,6 +49,11 @@ pub(super) fn effects(
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
+    }
+    // Waiting for vector stores is the release half of a `globallycoherent`
+    // or `DeviceMemoryBarrier` sequence: kept for its fence, no registers.
+    if name == "s_waitcnt_vscnt" {
+        return Ok(Some((Vec::new(), Vec::new())));
     }
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,

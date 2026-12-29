@@ -776,7 +776,12 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    pub(super) fn lds_barrier(&self, writer: &mut Writer, inst: &Inst) -> Result<(), ShaderError> {
+    pub(super) fn lds_barrier(
+        &self,
+        writer: &mut Writer,
+        inst: &Inst,
+        site: (usize, usize),
+    ) -> Result<(), ShaderError> {
         let offset = inst.machine.offset;
         if !matches!(self.stage, Stage::Compute | Stage::Mesh) {
             return Err(ShaderError::Unsupported {
@@ -787,9 +792,30 @@ impl StageEmit<'_> {
         // RFC 0007 section 5.6: in place, both scopes Workgroup and
         // AcquireRelease|WorkgroupMemory. No block, phi or helper.
         let scope = self.constant(Ty::U32, SCOPE_WORKGROUP, offset)?;
-        let semantics =
-            self.constant(Ty::U32, MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE, offset)?;
+        // A barrier that waited for vector stores publishes buffer and image
+        // writes to the workgroup as well as LDS.
+        let after_store_wait =
+            site.1 > 0 && self.program.blocks[site.0].insts[site.1 - 1].name() == "s_waitcnt_vscnt";
+        let semantics = self.constant(
+            Ty::U32,
+            if after_store_wait {
+                MEMORY_SEMANTICS_WORKGROUP_AND_DEVICE_ACQUIRE_RELEASE
+            } else {
+                MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE
+            },
+            offset,
+        )?;
         writer.op(OP_CONTROL_BARRIER, &[scope, scope, semantics]);
+        Ok(())
+    }
+
+    /// `s_waitcnt_vscnt`: earlier buffer and image writes are visible to other
+    /// invocations before anything later, in every stage.
+    pub(super) fn store_fence(&self, writer: &mut Writer, inst: &Inst) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let scope = self.constant(Ty::U32, SCOPE_DEVICE, offset)?;
+        let semantics = self.constant(Ty::U32, MEMORY_SEMANTICS_DEVICE_ACQUIRE_RELEASE, offset)?;
+        writer.op(OP_MEMORY_BARRIER, &[scope, semantics]);
         Ok(())
     }
 }
