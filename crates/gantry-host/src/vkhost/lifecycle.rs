@@ -107,8 +107,10 @@ impl VkHost {
                 })
             }
             Err(result) => {
+                // A lost device is reported before cleanup touches it.
+                let error = self.map_vk_error("allocate_command_buffers", result);
                 unsafe { device.destroy_command_pool(pool, None) };
-                Err(self.map_vk_error("allocate_command_buffers", result))
+                Err(error)
             }
         }
     }
@@ -188,8 +190,9 @@ impl VkHost {
             }
             if list.needs_reset || list.peak_bytes >= self.pool_cache_limits.trim_bytes {
                 if let Err(err) = self.reset_vk_list(&mut list) {
+                    let error = self.map_vk_error("reset_command_pool", err);
                     self.destroy_vk_list(list);
-                    return Err(self.map_vk_error("reset_command_pool", err));
+                    return Err(error);
                 }
             }
             self.pool_counters.note_reused();
@@ -229,8 +232,8 @@ impl VkHost {
         }
         if list.needs_reset || action == RecycleAction::ResetAndTrim {
             if let Err(err) = self.reset_vk_list(&mut list) {
-                self.destroy_vk_list(list);
                 let _ = self.map_vk_error("reset_command_pool", err);
+                self.destroy_vk_list(list);
                 return;
             }
         }
