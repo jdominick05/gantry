@@ -10,7 +10,9 @@ use crate::command::{
     RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
     TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
-use crate::descriptor::{Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange};
+use crate::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, TextureViewSlots,
+};
 use crate::device::{AdapterInfo, Api, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage};
 use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
@@ -372,6 +374,10 @@ impl HostGpu for RecordingHost {
 
     fn memory_stats(&self) -> Option<HostMemoryStats> {
         self.inner.memory_stats()
+    }
+
+    fn texture_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
+        self.inner.texture_view_slots(view)
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {

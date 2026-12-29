@@ -523,6 +523,7 @@ const CASES: &[Entry] = &cases![
     MockPolicy copies_are_validated_against_buffers_and_textures,
     MockPolicy a_refused_submission_keeps_its_recorded_copies,
     Contract views_are_registry_checked_and_keep_their_slots,
+    Contract texture_view_slots_follow_the_view,
     Contract a_mapping_is_owned_by_the_host_that_minted_it,
     MockPolicy texture_views_must_have_a_compatible_format,
     Contract indexed_draws_are_bounded_by_the_bound_index_view,
@@ -3579,6 +3580,58 @@ fn a_refused_submission_keeps_its_recorded_copies(cx: &Cx<'_>) {
     host.destroy_fence(fence);
     host.destroy_buffer(destination);
     host.destroy_buffer(source);
+}
+
+/// [`HostGpu::texture_view_slots`]: a live view answers, its slot stays put
+/// and is its own, and a dead view names none. Which slots a written view
+/// holds is the host's choice (a host with no fixed set holds none).
+fn texture_view_slots_follow_the_view(cx: &Cx<'_>) {
+    let host = cx.host;
+    let texture = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let desc = TextureViewDesc::level_zero(texture, Format::R8Unorm);
+    let first = host.create_texture_view(&desc).unwrap();
+    let second = host.create_texture_view(&desc).unwrap();
+    // The default is a refusal, which a host that has not implemented the
+    // query may keep; the exact profile may not.
+    if let Err(GpuError::Unsupported(_)) = host.texture_view_slots(first) {
+        assert!(!cx.exact(), "the mock answers the query");
+        println!("texture_view_slots: the host does not answer the query");
+        return;
+    }
+    let heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            2,
+        ))
+        .unwrap();
+    host.write_descriptors(
+        heap,
+        0,
+        &[Descriptor::Texture(first), Descriptor::Texture(second)],
+    )
+    .unwrap();
+    let one = host.texture_view_slots(first).unwrap();
+    let two = host.texture_view_slots(second).unwrap();
+    assert_eq!(one.storage, None, "no unordered access view was written");
+    if one.sampled.is_some() {
+        assert_ne!(one.sampled, two.sampled, "each view has its own slot");
+    }
+    host.write_descriptors(heap, 1, &[Descriptor::Texture(first)])
+        .unwrap();
+    assert_eq!(host.texture_view_slots(first), Ok(one));
+
+    host.destroy_texture_view(first);
+    assert_eq!(host.texture_view_slots(first), Err(GpuError::InvalidHandle));
+    assert_eq!(host.texture_view_slots(second), Ok(two));
+    host.destroy_descriptor_heap(heap);
+    host.destroy_texture(texture);
 }
 
 fn views_are_registry_checked_and_keep_their_slots(cx: &Cx<'_>) {
@@ -9285,7 +9338,7 @@ mod tests {
     /// blending, #227, standard vertex formats, #229, and optional compute
     /// subgroup size, #238, the sampler mirror-once flag, #274, and the
     /// mesh-shader group, RFC 0014 H1).
-    const EVERY_CASE: [&str; 50] = [
+    const EVERY_CASE: [&str; 51] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -9306,6 +9359,7 @@ mod tests {
         "copies_are_validated_against_buffers_and_textures",
         "a_refused_submission_keeps_its_recorded_copies",
         "views_are_registry_checked_and_keep_their_slots",
+        "texture_view_slots_follow_the_view",
         "a_mapping_is_owned_by_the_host_that_minted_it",
         "texture_views_must_have_a_compatible_format",
         "indexed_draws_are_bounded_by_the_bound_index_view",
@@ -9347,7 +9401,7 @@ mod tests {
     /// optional compute subgroup size, optional graphics subgroup size,
     /// structured buffer views, extended uncompressed and BC1-BC7 formats,
     /// and RFC 0014's mesh-shader group.
-    const PORTABLE: [&str; 38] = [
+    const PORTABLE: [&str; 39] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -9357,6 +9411,7 @@ mod tests {
         "root_bindings_match_the_signature",
         "draws_match_the_bound_pipeline_sample_count",
         "views_are_registry_checked_and_keep_their_slots",
+        "texture_view_slots_follow_the_view",
         "a_mapping_is_owned_by_the_host_that_minted_it",
         "indexed_draws_are_bounded_by_the_bound_index_view",
         "descriptor_writes_and_tables_are_validated",

@@ -5281,3 +5281,26 @@ fn vkhost_concurrent_compute_pipeline_create_in_flight_invariants() {
     drop(vk);
     assert_validation_clean(before);
 }
+
+/// `HostGpu::texture_view_slots` on the mock and, where written views really
+/// take slots of the fixed set, on VkHost.
+#[test]
+fn texture_view_slots_follow_the_view_on_vkhost_and_mock() {
+    let Some(device) = device() else {
+        return;
+    };
+    let _device = lock();
+    let before = validation_errors();
+    let case = "texture_view_slots_follow_the_view";
+    conformance_case_with_fixtures(
+        || Box::new(MockHost::new()) as Box<dyn HostGpu>,
+        &Fixtures::new(&RootFields),
+        case,
+    );
+    conformance_case_with_fixtures(
+        || Box::new(vkhost(device)) as Box<dyn HostGpu>,
+        &Fixtures::new(&RootFields),
+        case,
+    );
+    assert_eq!(validation_errors() - before, 0);
+}

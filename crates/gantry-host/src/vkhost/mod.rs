@@ -143,7 +143,7 @@ use gantry_host_api::command::{
     SubmitDesc, TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
 use gantry_host_api::descriptor::{
-    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange,
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, TextureViewSlots,
 };
 #[cfg(test)]
 use gantry_host_api::device::A8Support;
@@ -1086,6 +1086,10 @@ impl HostGpu for VkHost {
 
     fn destroy_texture_view(&self, view: TextureViewId) {
         self.destroy_texture_view_now(view);
+    }
+
+    fn texture_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
+        self.held_view_slots(view)
     }
 
     // ── descriptors ──────────────────────────────────────────────────────────

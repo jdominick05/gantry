@@ -532,9 +532,10 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
     // Host-tracked GPU memory statistics: default reports unavailable (`None`).
     assert_eq!(host.memory_stats(), None);
 
-    // Host-side fence signalling (`signal_fence`) and persistent host pointer
-    // (`buffer_host_ptr`): exempted from the `MockHost` default-`Unsupported`
-    // sweep because `MockHost` overrides them.
+    // Host-side fence signalling (`signal_fence`), persistent host pointer
+    // (`buffer_host_ptr`) and view slots (`texture_view_slots`): exempted from
+    // the `MockHost` default-`Unsupported` sweep because `MockHost` overrides
+    // them.
 
     // A refused call recorded nothing and left the lists recording: all three
     // close and submit, and the host's required surface works as before.
@@ -696,7 +697,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 47] = [
+const DEFAULTED: [&str; 48] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -759,6 +760,8 @@ const DEFAULTED: [&str; 47] = [
     "buffer_host_ptr",
     // Host-tracked GPU memory statistics, appended in declaration order.
     "memory_stats",
+    // Descriptor diagnostics, appended in declaration order.
+    "texture_view_slots",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether

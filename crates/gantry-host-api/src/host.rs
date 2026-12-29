@@ -64,7 +64,9 @@ use crate::command::{
     RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
     TextureCopy, TextureResolve, VertexBufferView, Viewport,
 };
-use crate::descriptor::{Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange};
+use crate::descriptor::{
+    Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, TextureViewSlots,
+};
 use crate::device::{AdapterInfo, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage};
 use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
@@ -1236,5 +1238,28 @@ pub trait HostGpu: Send + Sync {
     ///   indirect proxies alongside [`HostGpu::memory_budget_usage`].
     fn memory_stats(&self) -> Option<HostMemoryStats> {
         None
+    }
+
+    // ── descriptor diagnostics ───────────────────────────────────────────────
+
+    /// The fixed-set slots `view` holds now, so that a diagnostic that knows
+    /// which indexes shaders used can name the images behind them.
+    ///
+    /// A lookup only: it never takes a slot, so it can be asked of every
+    /// live view. A view gets its slots from the first descriptor write (or
+    /// host-specific slot call) that needs them and keeps them until it is
+    /// destroyed; before that the fields are `None`. The slot of a destroyed
+    /// view is given to a later view once the GPU has finished with it, so an
+    /// index read back from an earlier submission can belong to another view
+    /// by then.
+    ///
+    /// A dead view is [`GpuError::InvalidHandle`](crate::GpuError::InvalidHandle).
+    /// A host that does not answer the query, the default, and a host with no
+    /// fixed set return
+    /// [`GpuError::Unsupported`](crate::GpuError::Unsupported). A wrapper
+    /// around another host must forward the call.
+    fn texture_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
+        let _ = view;
+        Err(crate::GpuError::Unsupported("texture view slots"))
     }
 }
