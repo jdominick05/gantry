@@ -1,5 +1,6 @@
 //! Mesh control-flow, join, wave-info, and EXEC/thread-index proofs.
 use super::*;
+use crate::spirv::dominators::Dominators;
 
 /// Whether every path from the entry block to the end of the program passes
 /// through `block` (RFC 0014 section 5.9): an `s_barrier` there is reached by
@@ -163,75 +164,6 @@ pub(super) struct LateJoin {
     pub(super) arm_barrier: Option<(usize, usize)>,
 }
 
-/// Block dominators by reachability from block 0: `doms[b][a]` when every
-/// path from the entry to `b` passes `a` (`a` dominates `b`).
-fn dominators(program: &Program) -> Vec<Vec<bool>> {
-    let n = program.blocks.len();
-    let mut reachable = vec![false; n];
-    if n > 0 {
-        reachable[0] = true;
-        let mut stack = vec![0];
-        while let Some(b) = stack.pop() {
-            for t in program.blocks[b].exit.successors() {
-                if t < n && !reachable[t] {
-                    reachable[t] = true;
-                    stack.push(t);
-                }
-            }
-        }
-    }
-    let mut doms = vec![vec![false; n]; n];
-    for b in 0..n {
-        if reachable[b] {
-            doms[b].iter_mut().for_each(|d| *d = true);
-        } else {
-            doms[b][b] = true;
-        }
-    }
-    if n > 0 && reachable[0] {
-        doms[0]
-            .iter_mut()
-            .enumerate()
-            .for_each(|(a, d)| *d = a == 0);
-    }
-    loop {
-        let mut changed = false;
-        for b in 1..n {
-            if !reachable[b] {
-                continue;
-            }
-            let preds: Vec<usize> = program.blocks[b]
-                .preds
-                .iter()
-                .copied()
-                .filter(|&p| reachable[p])
-                .collect();
-            if preds.is_empty() {
-                continue;
-            }
-            let mut next = vec![true; n];
-            for p in &preds {
-                for a in 0..n {
-                    next[a] &= doms[*p][a];
-                }
-            }
-            next[b] = true;
-            if next != doms[b] {
-                doms[b] = next;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    doms
-}
-
-fn dominates(doms: &[Vec<bool>], a: usize, b: usize) -> bool {
-    doms.get(b).and_then(|d| d.get(a)).copied().unwrap_or(false)
-}
-
 fn operand_reg(op: &Operand) -> Option<Reg> {
     match op {
         Operand::Scalar { code, .. } => Some(Reg::S(*code)),
@@ -272,13 +204,13 @@ fn def_inst_of(program: &Program, value: Value) -> Option<(usize, usize)> {
 /// (`use_block`, `use_inst`) (strictly before it in the same block).
 fn def_dominating(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     value: Value,
     use_block: usize,
     use_inst: usize,
 ) -> Option<(usize, usize)> {
     let (b, i) = def_inst_of(program, value)?;
-    if dominates(doms, b, use_block) && (b != use_block || i < use_inst) {
+    if doms.dominates(b, use_block) && (b != use_block || i < use_inst) {
         Some((b, i))
     } else {
         None
@@ -545,7 +477,7 @@ fn addend_is_zero(program: &Program, inst: &Inst, op: &Operand) -> bool {
 /// that happens to compare equal later.
 fn lane_value(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     value: Value,
     use_block: usize,
     use_inst: usize,
@@ -561,7 +493,7 @@ fn lane_value(
 
 fn lane_value_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     value: Value,
     use_block: usize,
     use_inst: usize,
@@ -596,7 +528,7 @@ fn lane_value_inner(
 /// intermediate the high count has completed, never the lane itself.
 fn lane_lo_value(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     value: Value,
     use_block: usize,
     use_inst: usize,
@@ -612,7 +544,7 @@ fn lane_lo_value(
 
 fn lane_lo_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     value: Value,
     use_block: usize,
     use_inst: usize,
@@ -636,7 +568,7 @@ fn lane_lo_inner(
 /// `24 - log2 W` is the wave *base*, accepted in `scalar_base_value`.)
 fn scalar_wave_value(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -656,7 +588,7 @@ fn scalar_wave_value(
 
 fn scalar_wave_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     _wave: u32,
     value: Value,
@@ -679,7 +611,7 @@ fn scalar_wave_inner(
 
 fn scalar_masked_wave(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     value: Value,
     use_block: usize,
@@ -696,7 +628,7 @@ fn scalar_masked_wave(
 
 fn scalar_masked_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     value: Value,
     use_block: usize,
@@ -721,7 +653,7 @@ fn scalar_masked_inner(
 /// which is the same base value.
 fn scalar_base_value(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -741,7 +673,7 @@ fn scalar_base_value(
 
 fn scalar_base_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -778,7 +710,7 @@ fn scalar_base_inner(
 /// `vector_base_value`.)
 fn vector_wave_value(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -798,7 +730,7 @@ fn vector_wave_value(
 
 fn vector_wave_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -824,7 +756,7 @@ fn vector_wave_inner(
 
 fn vector_masked_wave(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     value: Value,
     use_block: usize,
@@ -841,7 +773,7 @@ fn vector_masked_wave(
 
 fn vector_masked_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     value: Value,
     use_block: usize,
@@ -867,7 +799,7 @@ fn vector_masked_inner(
 /// `24 - log2 W` (the same base value).
 fn vector_base_value(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -887,7 +819,7 @@ fn vector_base_value(
 
 fn vector_base_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -931,7 +863,7 @@ fn vector_base_inner(
 /// under a full EXEC and every definition dominating its use.
 fn thread_index_value(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -952,7 +884,7 @@ fn thread_index_value(
 
 fn thread_index_rec(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -972,7 +904,7 @@ fn thread_index_rec(
 
 fn thread_index_inner(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -1049,7 +981,7 @@ fn thread_index_inner(
 /// addend `is_zero_value` proves zero. Never a weaker proof.
 fn zero_added_wave(
     program: &Program,
-    doms: &[Vec<bool>],
+    doms: &Dominators,
     wave_info: Value,
     wave: u32,
     value: Value,
@@ -1292,7 +1224,7 @@ pub(super) fn check_late_join(
     {
         return err(offset, PLACEMENT);
     }
-    let doms = dominators(program);
+    let doms = Dominators::of(program);
     let exec_reg = Reg::S(crate::ir::EXEC);
     let Some(branch_exec) = branch.read(exec_reg) else {
         return err(offset, PLACEMENT);
@@ -1391,7 +1323,7 @@ pub(super) fn check_late_join(
                 }
                 continue;
             }
-            if !dominates(&doms, join, bi) {
+            if !doms.dominates(join, bi) {
                 return err(inst.machine.offset, "mesh export before alloc request");
             }
         }
