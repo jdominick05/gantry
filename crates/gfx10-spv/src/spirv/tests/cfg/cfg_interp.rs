@@ -337,6 +337,17 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                         let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
                         locals.insert(a[1], Val::Bits(sum & mask, w));
                     }
+                    132 => {
+                        let Type::Int(w) = types[&a[0]] else { panic!("imul") };
+                        let product = get(&locals, a[2]).u64().wrapping_mul(get(&locals, a[3]).u64());
+                        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                        locals.insert(a[1], Val::Bits(product & mask, w));
+                    }
+                    194 => {
+                        let Type::Int(w) = types[&a[0]] else { panic!("shr") };
+                        let v = get(&locals, a[2]).u64() >> get(&locals, a[3]).u64();
+                        locals.insert(a[1], Val::Bits(v, w));
+                    }
                     165 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).bool() != get(&locals, a[3]).bool())),
                     166 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).bool() || get(&locals, a[3]).bool())),
                     167 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).bool() && get(&locals, a[3]).bool())),

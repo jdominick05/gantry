@@ -228,6 +228,8 @@ pub(crate) struct Plan {
     /// Nodes in emission order (reverse postorder, merges last).
     pub nodes: Vec<Node>,
     pub loops: Vec<Loop>,
+    /// See [`plan_with`].
+    loop_dispatch_in_selection: bool,
     /// Whether a synthetic entry block branches to the original header,
     /// because block 0 is a loop header (or is otherwise a back-edge target).
     pub entry_preheader: bool,
@@ -557,6 +559,14 @@ pub(crate) fn value_at_end(program: &Program, block: usize, reg: Reg) -> Option<
 
 /// Build the structured plan for `program`, or refuse the control flow.
 pub(crate) fn plan(program: &Program) -> Result<Plan, ShaderError> {
+    // The wider rule is tried only for a refused graph, so it changes no
+    // module that the strict rule already builds.
+    plan_with(program, false).or_else(|refusal| plan_with(program, true).map_err(|_| refusal))
+}
+
+/// [`plan`], where `loop_dispatch_in_selection` lets a ladder that steps
+/// through a multi-exit loop sit inside a synthetic selection merge.
+fn plan_with(program: &Program, loop_dispatch_in_selection: bool) -> Result<Plan, ShaderError> {
     let blocks = &program.blocks;
     let n = blocks.len();
     if n == 0 {
@@ -648,6 +658,7 @@ pub(crate) fn plan(program: &Program) -> Result<Plan, ShaderError> {
         merges,
         retarget: HashMap::new(),
         idom: idom.clone(),
+        loop_dispatch_in_selection,
     };
 
     let deferred_headers = selection::plan_plain_selections(&mut plan, blocks, &dominates, &lca)?;
