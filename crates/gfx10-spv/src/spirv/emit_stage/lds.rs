@@ -776,7 +776,12 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    pub(super) fn lds_barrier(&self, writer: &mut Writer, inst: &Inst) -> Result<(), ShaderError> {
+    pub(super) fn lds_barrier(
+        &self,
+        writer: &mut Writer,
+        inst: &Inst,
+        site: (usize, usize),
+    ) -> Result<(), ShaderError> {
         let offset = inst.machine.offset;
         if !matches!(self.stage, Stage::Compute | Stage::Mesh) {
             return Err(ShaderError::Unsupported {
@@ -787,9 +792,44 @@ impl StageEmit<'_> {
         // RFC 0007 section 5.6: in place, both scopes Workgroup and
         // AcquireRelease|WorkgroupMemory. No block, phi or helper.
         let scope = self.constant(Ty::U32, SCOPE_WORKGROUP, offset)?;
-        let semantics =
-            self.constant(Ty::U32, MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE, offset)?;
-        writer.op(OP_CONTROL_BARRIER, &[scope, scope, semantics]);
+        // A barrier that waited for vector stores publishes buffer and image
+        // writes, at Device scope, as well as LDS.
+        let after_store_wait =
+            site.1 > 0 && self.program.blocks[site.0].insts[site.1 - 1].name() == "s_waitcnt_vscnt";
+        let (memory, semantics) = if after_store_wait {
+            (
+                SCOPE_DEVICE,
+                MEMORY_SEMANTICS_WORKGROUP_AND_DEVICE_ACQUIRE_RELEASE,
+            )
+        } else {
+            (SCOPE_WORKGROUP, MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE)
+        };
+        let memory = self.constant(Ty::U32, memory, offset)?;
+        let semantics = self.constant(Ty::U32, semantics, offset)?;
+        writer.op(OP_CONTROL_BARRIER, &[scope, memory, semantics]);
+        Ok(())
+    }
+
+    /// `s_waitcnt_vscnt`: earlier buffer and image writes are visible to other
+    /// invocations before anything later, in every stage. A non-zero count gets
+    /// the same full fence. Nothing is emitted before `s_endpgm`, which has
+    /// nothing later to order, or before an `s_barrier` that carries the fence;
+    /// a mesh program keeps it there, as its barrier may be emitted elsewhere.
+    pub(super) fn store_fence(
+        &self,
+        writer: &mut Writer,
+        inst: &Inst,
+        site: (usize, usize),
+    ) -> Result<(), ShaderError> {
+        match self.program.blocks[site.0].insts.get(site.1 + 1) {
+            Some(next) if next.name() == "s_endpgm" => return Ok(()),
+            Some(next) if next.name() == "s_barrier" && self.mesh.is_none() => return Ok(()),
+            _ => {}
+        }
+        let offset = inst.machine.offset;
+        let scope = self.constant(Ty::U32, SCOPE_DEVICE, offset)?;
+        let semantics = self.constant(Ty::U32, MEMORY_SEMANTICS_DEVICE_ACQUIRE_RELEASE, offset)?;
+        writer.op(OP_MEMORY_BARRIER, &[scope, semantics]);
         Ok(())
     }
 }

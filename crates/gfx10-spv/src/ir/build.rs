@@ -9,6 +9,7 @@ use super::cfg::{
 };
 use super::effects::effects;
 use super::types::{Block, Exit, Inst, PARKED, Program, Reg};
+use super::wait::refuse_coherent_wait;
 
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
@@ -262,7 +263,9 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     split_shared_loop_exits(&mut blocks);
     split_shared_selection_guards(&mut blocks);
 
-    Ok(rename(blocks, wave64, vgprs, code.to_vec(), code_intervals))
+    let program = rename(blocks, wave64, vgprs, code.to_vec(), code_intervals);
+    refuse_coherent_wait(&program)?;
+    Ok(program)
 }
 
 fn encode_s_cmp_lt_u32(cmp_reg: u8, threshold: u32) -> Vec<u32> {

@@ -20,6 +20,7 @@ mod build;
 mod cfg;
 mod effects;
 mod types;
+mod wait;
 
 #[cfg(test)]
 mod tests;

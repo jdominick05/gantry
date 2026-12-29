@@ -491,6 +491,6 @@ impl StageEmit<'_> {
         {
             return Ok(());
         }
-        self.lds_barrier(w, inst)
+        self.lds_barrier(w, inst, site)
     }
 }
