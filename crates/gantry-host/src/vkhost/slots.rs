@@ -240,6 +240,7 @@ impl VkHost {
     /// [`HostGpu::texture_view_slots`](gantry_host_api::HostGpu::texture_view_slots).
     /// Unlike [`image_slot`](Self::image_slot) it takes none.
     pub(super) fn held_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
+        self.texture_set()?;
         let textures = self.textures_read();
         let (_, payload) = textures.view(view)?;
         Ok(TextureViewSlots {

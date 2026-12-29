@@ -68,7 +68,7 @@ use crate::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, TextureViewSlots,
 };
 use crate::device::{AdapterInfo, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage};
-use crate::error::{GpuError, GpuResult};
+use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
 use crate::handle::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
@@ -1253,11 +1253,13 @@ pub trait HostGpu: Send + Sync {
     /// index read back from an earlier submission can belong to another view
     /// by then.
     ///
-    /// A dead view is [`GpuError::InvalidHandle`]. A host that does not
-    /// answer the query returns [`GpuError::Unsupported`], which is the
-    /// default. A wrapper around another host must forward the call.
+    /// A dead view is [`GpuError::InvalidHandle`](crate::GpuError::InvalidHandle).
+    /// A host that does not answer the query, the default, and a host with no
+    /// fixed set return
+    /// [`GpuError::Unsupported`](crate::GpuError::Unsupported). A wrapper
+    /// around another host must forward the call.
     fn texture_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
         let _ = view;
-        Err(GpuError::Unsupported("texture view slots"))
+        Err(crate::GpuError::Unsupported("texture view slots"))
     }
 }

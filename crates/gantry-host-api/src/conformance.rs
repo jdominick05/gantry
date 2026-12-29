@@ -3628,10 +3628,7 @@ fn texture_view_slots_follow_the_view(cx: &Cx<'_>) {
     assert_eq!(host.texture_view_slots(first), Ok(one));
 
     host.destroy_texture_view(first);
-    match host.texture_view_slots(first) {
-        Ok(slots) => assert_eq!(slots, Default::default()),
-        Err(error) => assert_eq!(error, GpuError::InvalidHandle),
-    }
+    assert_eq!(host.texture_view_slots(first), Err(GpuError::InvalidHandle));
     assert_eq!(host.texture_view_slots(second), Ok(two));
     host.destroy_descriptor_heap(heap);
     host.destroy_texture(texture);

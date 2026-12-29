@@ -981,10 +981,6 @@ fn texture_view_slots_are_the_indexes_in_the_heap_records() {
     let Some((host, _device)) = host() else {
         return;
     };
-    if host.texture_set.is_none() {
-        println!("SKIPPED: the device has no fixed texture set");
-        return;
-    }
     let before = validation_errors();
     let texture = host
         .create_texture(&TextureDesc::texture_2d(
@@ -1001,6 +997,14 @@ fn texture_view_slots_are_the_indexes_in_the_heap_records() {
     let view = host
         .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8G8B8A8Unorm))
         .unwrap();
+    if host.texture_set.is_none() {
+        println!("SKIPPED: the device has no fixed texture set");
+        assert!(matches!(
+            host.texture_view_slots(view),
+            Err(GpuError::Unsupported(_))
+        ));
+        return;
+    }
     // The query takes nothing.
     assert_eq!(host.texture_view_slots(view), Ok(Default::default()));
     assert_eq!(host.texture_view_slots(view), Ok(Default::default()));
@@ -1025,6 +1029,39 @@ fn texture_view_slots_are_the_indexes_in_the_heap_records() {
     assert_eq!(entry.record(0).map(|record| record.words[0]), slots.sampled);
     assert_eq!(entry.record(1).map(|record| record.words[0]), slots.storage);
     drop(heaps);
+
+    // An `R32G32Uint` storage view takes a second slot where the device has
+    // 64-bit image atomics, and its record names it in word 7.
+    let pairs = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R32G32Uint,
+            TextureUsage {
+                unordered_access: true,
+                ..TextureUsage::default()
+            },
+        ))
+        .unwrap();
+    let pair_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(pairs, Format::R32G32Uint))
+        .unwrap();
+    host.write_descriptors(heap, 0, &[Descriptor::StorageTexture(pair_view)])
+        .unwrap();
+    let pair_slots = host.texture_view_slots(pair_view).unwrap();
+    let heaps = host.heaps_read();
+    let record = heaps.get(heap).unwrap().record(0).unwrap();
+    assert_eq!(pair_slots.storage, Some(record.words[0]));
+    if host.r64_storage_atomic_supported() {
+        assert_ne!(record.words[7], 0);
+        assert_eq!(pair_slots.storage_atomic64, Some(record.words[7]));
+        assert_ne!(pair_slots.storage_atomic64, pair_slots.storage);
+    } else {
+        println!("the device has no 64-bit image atomics: no second slot");
+        assert_eq!((record.words[7], pair_slots.storage_atomic64), (0, None));
+    }
+    drop(heaps);
+    host.destroy_texture(pairs);
 
     host.destroy_texture_view(view);
     assert_eq!(host.texture_view_slots(view), Err(GpuError::InvalidHandle));
