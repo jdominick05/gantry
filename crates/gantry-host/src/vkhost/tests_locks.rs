@@ -19,7 +19,7 @@ use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
     TextureViewDesc,
 };
-use gantry_host_api::{CommandListId, GpuError, HostGpu};
+use gantry_host_api::{CommandListId, GpuError, HostGpu, HostMemoryStats};
 
 use super::heaps::buffer_record;
 use super::pool_cache::{PoolCacheLimits, PoolKey, CMD_BASE_BYTES, POOL_BASE_BYTES};
@@ -972,7 +972,23 @@ fn memory_stats_return_to_baseline_after_create_destroy_and_failed_creations() {
     host.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
     host.destroy_fence(fence);
 
-    assert_eq!(host.memory_stats(), Some(baseline));
+    // Finished command pools are kept for the next list and their totals only
+    // grow, so they are checked by themselves: without a list, every live pool
+    // is kept or waits for the GPU.
+    let end = host.memory_stats().unwrap();
+    assert_eq!(
+        end.live_command_pools,
+        end.command_pools_cached + end.command_pools_in_flight
+    );
+    let end = HostMemoryStats {
+        live_command_pools: baseline.live_command_pools,
+        command_pools_in_flight: baseline.command_pools_in_flight,
+        command_pools_cached: baseline.command_pools_cached,
+        command_pools_created: baseline.command_pools_created,
+        command_pools_reused: baseline.command_pools_reused,
+        ..end
+    };
+    assert_eq!(end, baseline);
     drop(host);
     assert_eq!(validation_errors() - before, 0);
 }
