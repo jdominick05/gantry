@@ -7,6 +7,8 @@ pub(super) enum Work {
     EdgeSetLookups,
     /// A map of the whole program's scalar definitions was built.
     ScalarDefMaps,
+    /// A predecessor visited, or a step up the tree, while dominators are found.
+    DominatorSteps,
 }
 
 #[cfg(not(test))]
@@ -15,7 +17,7 @@ pub(super) fn count(_: Work) {}
 
 #[cfg(test)]
 thread_local! {
-    static COUNTS: [std::cell::Cell<u64>; 2] = Default::default();
+    static COUNTS: [std::cell::Cell<u64>; 3] = Default::default();
 }
 
 #[cfg(test)]

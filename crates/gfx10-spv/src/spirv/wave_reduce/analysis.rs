@@ -13,6 +13,7 @@ use super::super::{MimgOp, inline_bits, is_exec_reg, is_vcc_reg, parse_mimg};
 use super::types::ReduceInput;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
+use crate::spirv::dominators::Dominators;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,78 +30,6 @@ fn cur_exec_of_inst(program: &Program, inst: &Inst) -> Option<ExecState> {
         None
     };
     Some(ExecState { lo, hi })
-}
-
-fn compute_dominators(program: &Program) -> Vec<Vec<bool>> {
-    let n = program.blocks.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut succs = vec![Vec::new(); n];
-    let mut preds = vec![Vec::new(); n];
-    for (bi, block) in program.blocks.iter().enumerate() {
-        match block.exit {
-            crate::ir::Exit::Jump(t) => {
-                if t < n {
-                    succs[bi].push(t);
-                    preds[t].push(bi);
-                }
-            }
-            crate::ir::Exit::Branch { taken, not_taken } => {
-                if taken < n {
-                    succs[bi].push(taken);
-                    preds[taken].push(bi);
-                }
-                if not_taken < n {
-                    succs[bi].push(not_taken);
-                    preds[not_taken].push(bi);
-                }
-            }
-            crate::ir::Exit::End | crate::ir::Exit::Indirect => {}
-        }
-    }
-    let mut reachable = vec![false; n];
-    let mut stack = vec![0usize];
-    reachable[0] = true;
-    while let Some(bi) = stack.pop() {
-        for &s in &succs[bi] {
-            if !reachable[s] {
-                reachable[s] = true;
-                stack.push(s);
-            }
-        }
-    }
-    let mut dom = vec![vec![true; n]; n];
-    for (bi, row) in dom.iter_mut().enumerate() {
-        if bi == 0 || !reachable[bi] || preds[bi].is_empty() {
-            row.fill(false);
-            row[bi] = true;
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in 1..n {
-            if !reachable[bi] || preds[bi].is_empty() {
-                continue;
-            }
-            let mut next = vec![true; n];
-            for &p in &preds[bi] {
-                if !reachable[p] {
-                    continue;
-                }
-                for d in 0..n {
-                    next[d] &= dom[p][d];
-                }
-            }
-            next[bi] = true;
-            if next != dom[bi] {
-                dom[bi] = next;
-                changed = true;
-            }
-        }
-    }
-    dom
 }
 
 fn is_cross_lane_reader(inst: &Inst) -> bool {
@@ -171,7 +100,7 @@ pub(super) struct DeadTempOracle<'a> {
     program: &'a Program,
     wqm: &'a WqmState,
     pub(super) canon: HashMap<Value, Value>,
-    dom: Vec<Vec<bool>>,
+    dom: Dominators,
     def_site: HashMap<Value, Option<(usize, Option<usize>)>>,
     phi_uses: HashMap<Value, Vec<(usize, usize)>>,
     inst_uses: HashMap<Value, Vec<(usize, usize, Reg)>>,
@@ -184,7 +113,7 @@ impl<'a> DeadTempOracle<'a> {
         wqm: &'a WqmState,
         canon: HashMap<Value, Value>,
     ) -> Self {
-        let dom = compute_dominators(program);
+        let dom = Dominators::of(program);
         let mut def_site: HashMap<Value, Option<(usize, Option<usize>)>> = HashMap::new();
         for &(_, val) in &program.inputs {
             def_site.insert(val, None);
@@ -231,7 +160,7 @@ impl<'a> DeadTempOracle<'a> {
         let cv = canonical(&self.canon, val);
         match self.def_site.get(&cv).copied() {
             Some(None) => true,
-            Some(Some((db, _))) => db != target_bi && self.dom[target_bi][db],
+            Some(Some((db, _))) => db != target_bi && self.dom.dominates(db, target_bi),
             None => false,
         }
     }
@@ -240,9 +169,10 @@ impl<'a> DeadTempOracle<'a> {
         let cv = canonical(&self.canon, val);
         match self.def_site.get(&cv).copied() {
             Some(None) => true,
-            Some(Some((db, None))) => self.dom[target_bi][db],
+            Some(Some((db, None))) => self.dom.dominates(db, target_bi),
             Some(Some((db, Some(di)))) => {
-                (db != target_bi && self.dom[target_bi][db]) || (db == target_bi && di < target_ii)
+                (db != target_bi && self.dom.dominates(db, target_bi))
+                    || (db == target_bi && di < target_ii)
             }
             None => false,
         }
