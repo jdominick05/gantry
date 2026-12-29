@@ -368,6 +368,14 @@ impl HostGpu for RecordingHost {
         self.inner.features()
     }
 
+    // How pipelines are kept is no part of what is recorded.
+    fn set_pipeline_binary_store(
+        &self,
+        store: std::sync::Arc<dyn crate::pipeline_binary::PipelineBinaryStore>,
+    ) -> GpuResult<()> {
+        self.inner.set_pipeline_binary_store(store)
+    }
+
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
         self.inner.memory_budget_usage()
     }

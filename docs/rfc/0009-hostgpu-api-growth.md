@@ -352,6 +352,22 @@ pool. A refused bind is kept and tried again before anything behind it,
 returned by whatever needed it in order or waited for its fence, and counted in
 `SparseMemoryStats::failed_binds`.
 
+### 4.6 Pipeline binaries: a store the application owns
+
+`set_pipeline_binary_store` (`"pipeline binaries"`, flag `pipeline_binaries`)
+hands a host a `PipelineBinaryStore` once, before pipelines are created. From
+then on each pipeline is looked up by the driver's pipeline key: a stored one
+is created from its binaries with no shader module and no pipeline cache, any
+other is compiled with capture and saved. A store's records are valid exactly
+while the driver key passed to `open` is unchanged; no build or revision of the
+host is part of either key, although a host change that alters a pipeline's
+create info gives it a new pipeline key. A record the driver refuses is
+compiled, replaced once and not tried again by that host; a failed capture
+leaves the pipeline as usable as before. `VkHost` sets the flag where the
+device has `VK_KHR_pipeline_binary` with maintenance5 and does not report
+`pipelineBinaryPrefersInternalCache`; its driver's internal cache is left on.
+Without a store nothing changes.
+
 ## 5. Not modelled yet
 
 Each item below would be a new default method under its own name, or a new

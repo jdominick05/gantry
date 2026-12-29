@@ -128,6 +128,7 @@ Readback values below are the constants the demo compares against.
 | Demo | What it runs | Readback or check |
 |---|---|---|
 | `resources` | the allocator, images, timeline retirement and barriers | block and byte counts before and after release |
+| `pipebin` (wgsl) | generated compute, graphics and mesh pipelines created into a `VkPipelineCache`, with no cache, with `VK_KHR_pipeline_binary` capture, and from the captured bytes, each in its own process, then twice through `VkHost` with a store in memory; prints creation time and private memory per way, and `SKIPPED`-like `not supported` lines without the extension | every replayed pipeline key is found, the second host loads everything it captured, and 0 validation errors |
 | `compute` (wgsl) | a naga-compiled kernel scaling 4096 floats by 3.0, through a descriptor set or `--descriptor-buffer` | every element equals `index * 3.0` |
 | `graphics` (wgsl) | a 64x64 triangle; the vertex shader is always WGSL | every pixel `[64, 128, 255, 255]`, or `[255, 255, 255, 255]` with `--emitted` |
 | `commands` (wgsl) | one command buffer: a compute dispatch over 64 `u32`s, a buffer copy, a barrier and an indexed quad | each element `i * 7 + 3`; every pixel `[64, 128, 255, 255]` |

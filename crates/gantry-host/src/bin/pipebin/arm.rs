@@ -9,11 +9,12 @@ use gantry_host::pipeline_binary::{self, Binary, Key, PipelineBinaries};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
-/// Pipelines per set of shaders.
+/// Pipelines per set.
 const STATES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +27,20 @@ enum Kind {
 struct Shaders {
     kind: Kind,
     stages: Vec<Vec<u32>>,
+}
+
+/// One pipeline to create: shaders in one of the states.
+struct Job {
+    shaders: Rc<Shaders>,
+    state: usize,
+}
+
+/// Sets of five pipelines measured together. In a plain group a set is one
+/// pair of shaders in five states; in a `SameHead` group it is one first stage
+/// with five fragment shaders in one state.
+struct Group {
+    label: &'static str,
+    sets: Vec<Vec<Job>>,
 }
 
 struct Layouts {
@@ -89,10 +104,7 @@ fn with_info<R>(
         .collect();
     let kinds = match shaders.kind {
         Kind::Compute => &[vk::ShaderStageFlags::COMPUTE][..],
-        Kind::Graphics => &[
-            vk::ShaderStageFlags::VERTEX,
-            vk::ShaderStageFlags::FRAGMENT,
-        ],
+        Kind::Graphics => &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT],
         Kind::Mesh => &[
             vk::ShaderStageFlags::MESH_EXT,
             vk::ShaderStageFlags::FRAGMENT,
@@ -230,64 +242,134 @@ fn layouts(device: &ash::Device) -> Result<Layouts> {
     })
 }
 
-fn generate(args: &Args, mesh: bool) -> Result<Vec<Vec<Shaders>>> {
-    let kinds: &[Kind] = if mesh {
-        &[Kind::Compute, Kind::Graphics, Kind::Mesh]
-    } else {
-        &[Kind::Compute, Kind::Graphics]
-    };
-    let mut all = Vec::new();
-    for (k, &kind) in (0u64..).zip(kinds) {
+fn generate(args: &Args, mesh: bool) -> Result<Vec<Group>> {
+    let kinds: &[(&str, Kind, bool)] = &[
+        ("Compute", Kind::Compute, false),
+        ("Graphics", Kind::Graphics, false),
+        ("GraphicsSameHead", Kind::Graphics, true),
+        ("Mesh", Kind::Mesh, false),
+        ("MeshSameHead", Kind::Mesh, true),
+    ];
+    let mut groups = Vec::new();
+    for (k, &(label, kind, same_head)) in (0u64..).zip(kinds) {
+        if kind == Kind::Mesh && !mesh {
+            continue;
+        }
         let mut sets = Vec::new();
         for set in 0..u64::from(args.sets) {
-            let seed = |stage: u64| args.seed.wrapping_mul(1_000_003) ^ (k << 40 | set << 8 | stage);
-            let stages = match kind {
-                Kind::Compute => vec![shaders::compute(seed(0), args.ops)?],
-                Kind::Graphics => vec![
-                    shaders::vertex(seed(1), args.ops)?,
-                    shaders::fragment(seed(2), args.ops)?,
-                ],
-                Kind::Mesh => vec![
-                    shaders::mesh(seed(3), args.ops)?,
-                    shaders::fragment(seed(4), args.ops)?,
-                ],
+            let seed =
+                |stage: u64| args.seed.wrapping_mul(1_000_003) ^ (k << 40 | set << 8 | stage);
+            let head = match kind {
+                Kind::Compute => shaders::compute(seed(0), args.ops)?,
+                Kind::Graphics => shaders::vertex(seed(1), args.ops)?,
+                Kind::Mesh => shaders::mesh(seed(2), args.ops)?,
             };
-            sets.push(Shaders { kind, stages });
+            let pipelines = |fragment: u64| -> Result<Rc<Shaders>> {
+                let mut stages = vec![head.clone()];
+                if kind != Kind::Compute {
+                    stages.push(shaders::fragment(seed(16 + fragment), args.ops)?);
+                }
+                Ok(Rc::new(Shaders { kind, stages }))
+            };
+            let mut jobs = Vec::new();
+            if same_head {
+                for fragment in 0..STATES {
+                    jobs.push(Job {
+                        shaders: pipelines(fragment as u64)?,
+                        state: 0,
+                    });
+                }
+            } else {
+                let shaders = pipelines(0)?;
+                jobs.extend((0..STATES).map(|state| Job {
+                    shaders: Rc::clone(&shaders),
+                    state,
+                }));
+            }
+            sets.push(jobs);
         }
-        all.push(sets);
+        groups.push(Group { label, sets });
     }
-    Ok(all)
+    Ok(groups)
 }
 
-fn write_record(out: &mut impl Write, binaries: &[Binary]) -> Result<()> {
+/// A record: the pipeline's key, then its binaries in order.
+fn write_record(out: &mut impl Write, pipeline: Key, binaries: &[Binary]) -> Result<()> {
+    write_key(out, pipeline)?;
     out.write_all(&(binaries.len() as u32).to_le_bytes())?;
     for binary in binaries {
-        out.write_all(&(binary.key.as_bytes().len() as u32).to_le_bytes())?;
-        out.write_all(binary.key.as_bytes())?;
+        write_key(out, binary.key)?;
         out.write_all(&(binary.data.len() as u64).to_le_bytes())?;
         out.write_all(&binary.data)?;
     }
     Ok(())
 }
 
-fn read_record(input: &mut impl Read) -> Result<Vec<Binary>> {
+fn write_key(out: &mut impl Write, key: Key) -> Result<()> {
+    out.write_all(&(key.as_bytes().len() as u32).to_le_bytes())?;
+    out.write_all(key.as_bytes())?;
+    Ok(())
+}
+
+fn read_u32(input: &mut impl Read) -> Result<u32> {
     let mut word = [0; 4];
     input.read_exact(&mut word)?;
+    Ok(u32::from_le_bytes(word))
+}
+
+fn read_size(input: &mut impl Read) -> Result<u64> {
+    let mut size = [0; 8];
+    input.read_exact(&mut size)?;
+    Ok(u64::from_le_bytes(size))
+}
+
+fn read_key(input: &mut impl Read) -> Result<Key> {
+    let mut key = vec![0; read_u32(input)? as usize];
+    input.read_exact(&mut key)?;
+    Key::new(&key).context("a key of a wrong length")
+}
+
+fn read_binaries(input: &mut impl Read) -> Result<Vec<Binary>> {
     let mut binaries = Vec::new();
-    for _ in 0..u32::from_le_bytes(word) {
-        input.read_exact(&mut word)?;
-        let mut key = vec![0; u32::from_le_bytes(word) as usize];
-        input.read_exact(&mut key)?;
-        let mut size = [0; 8];
-        input.read_exact(&mut size)?;
-        let mut data = vec![0; usize::try_from(u64::from_le_bytes(size))?];
+    for _ in 0..read_u32(input)? {
+        let key = read_key(input)?;
+        let mut data = vec![0; usize::try_from(read_size(input)?)?];
         input.read_exact(&mut data)?;
-        binaries.push(Binary {
-            key: Key::new(&key).context("a key of a wrong length")?,
-            data,
-        });
+        binaries.push(Binary { key, data });
     }
     Ok(binaries)
+}
+
+/// The records of a capture, found by pipeline key. Only offsets are held.
+struct Records {
+    input: BufReader<File>,
+    at: HashMap<Key, u64>,
+}
+
+impl Records {
+    fn open(file: &Path) -> Result<Self> {
+        let length = std::fs::metadata(file)?.len();
+        let mut input = BufReader::new(File::open(file)?);
+        let mut at = HashMap::new();
+        while input.stream_position()? < length {
+            let key = read_key(&mut input)?;
+            at.insert(key, input.stream_position()?);
+            for _ in 0..read_u32(&mut input)? {
+                read_key(&mut input)?;
+                let size = i64::try_from(read_size(&mut input)?)?;
+                input.seek_relative(size)?;
+            }
+        }
+        Ok(Self { input, at })
+    }
+
+    fn get(&mut self, key: Key) -> Result<Option<Vec<Binary>>> {
+        let Some(&at) = self.at.get(&key) else {
+            return Ok(None);
+        };
+        self.input.seek(SeekFrom::Start(at))?;
+        read_binaries(&mut self.input).map(Some)
+    }
 }
 
 /// Totals of one kind of pipeline.
@@ -317,36 +399,62 @@ struct Run<'a> {
     binaries: PipelineBinaries,
     cache: vk::PipelineCache,
     out: Option<BufWriter<File>>,
-    input: Option<BufReader<File>>,
+    input: Option<Records>,
     capture: bool,
     pipelines: Vec<vk::Pipeline>,
-    /// Pipeline keys against the states that had them, to show states that a
-    /// driver gives one key.
-    keys: HashMap<Key, usize>,
+    /// Pipeline keys this run asked about, and those the records did not hold.
+    keys: HashSet<Key>,
+    missed: usize,
 }
 
 impl Run<'_> {
-    fn one(&mut self, shaders: &Shaders, state: usize, tally: &mut Tally) -> Result<()> {
+    /// The key of `job`, asked with the SPIR-V chained and no capture flag.
+    fn key(&self, job: &Job) -> Result<Key> {
+        let binaries = &self.binaries;
+        let plain = vk::PipelineCreateFlags2KHR::empty();
+        let key = with_info(
+            &self.layouts,
+            &job.shaders,
+            job.state,
+            plain,
+            true,
+            |info| {
+                // SAFETY: a complete create info that outlives the call.
+                unsafe { binaries.pipeline_key(info.as_ptr()) }
+            },
+        )?;
+        Ok(key)
+    }
+
+    /// Create `job`, from the records where `replay` finds its key. `first`
+    /// says which column of the times it counts into.
+    fn one(&mut self, job: &Job, first: bool, tally: &mut Tally) -> Result<()> {
         let plain = vk::PipelineCreateFlags2KHR::empty();
         let flags = if self.capture {
             pipeline_binary::capture_flags()
         } else {
             plain
         };
+        let (shaders, state) = (&*job.shaders, job.state);
         let (device, cache) = (self.device, self.cache);
+        let captured_key = if self.capture {
+            Some(self.key(job)?)
+        } else {
+            None
+        };
         let started = Instant::now();
-        let pipeline = if let Some(input) = self.input.as_mut() {
+        let mut found = None;
+        if self.input.is_some() {
             let key_started = Instant::now();
-            let binaries = &self.binaries;
-            let key = with_info(&self.layouts, shaders, state, plain, true, |info| {
-                // SAFETY: a complete create info that outlives the call.
-                unsafe { binaries.pipeline_key(info.as_ptr()) }
-            })?;
+            let key = self.key(job)?;
             tally.key_ms += ms(key_started);
-            *self.keys.entry(key).or_insert(0) += 1;
+            self.keys.insert(key);
             let read_started = Instant::now();
-            let record = read_record(input)?;
+            found = self.input.as_mut().context("no records")?.get(key)?;
             tally.read_ms += ms(read_started);
+            self.missed += usize::from(found.is_none());
+        }
+        let pipeline = if let Some(record) = found {
             tally.binaries += record.len();
             tally.bytes += record.iter().map(|b| b.data.len() as u64).sum::<u64>();
             let set_started = Instant::now();
@@ -363,13 +471,13 @@ impl Run<'_> {
             })?
         };
         let spent = ms(started);
-        if state == 0 {
+        if first {
             tally.first_ms += spent;
         } else {
             tally.again_ms += spent;
         }
         self.pipelines.push(pipeline);
-        if self.capture {
+        if let Some(pipeline_key) = captured_key {
             let started = Instant::now();
             let record = self.binaries.take_captured(pipeline)?;
             tally.capture_ms += ms(started);
@@ -382,7 +490,7 @@ impl Run<'_> {
                     tally.new_bytes += binary.data.len() as u64;
                 }
             }
-            write_record(self.out.as_mut().context("no file")?, &record)?;
+            write_record(self.out.as_mut().context("no file")?, pipeline_key, &record)?;
         }
         Ok(())
     }
@@ -425,7 +533,8 @@ pub fn run(args: &Args, arm: &str, file: &Path) -> Result<()> {
         input: None,
         capture: false,
         pipelines: Vec::new(),
-        keys: HashMap::new(),
+        keys: HashSet::new(),
+        missed: 0,
     };
     match arm {
         "shared" | "plain" => {}
@@ -433,25 +542,35 @@ pub fn run(args: &Args, arm: &str, file: &Path) -> Result<()> {
             run.capture = true;
             run.out = Some(BufWriter::new(File::create(file)?));
         }
-        "replay" => run.input = Some(BufReader::new(File::open(file)?)),
+        "replay" => run.input = Some(Records::open(file)?),
         other => bail!("unknown arm {other}"),
     }
     let memory = || private_mib().unwrap_or(f64::NAN);
     let start = memory();
     let mut last = start;
-    for sets in &generated {
-        let kind = sets[0].kind;
+    // `replay` goes backwards, so no record is read in the order it was written.
+    let reverse = run.input.is_some();
+    let order = |length: usize| -> Vec<usize> {
+        if reverse {
+            (0..length).rev().collect()
+        } else {
+            (0..length).collect()
+        }
+    };
+    for group_at in order(generated.len()) {
+        let group = &generated[group_at];
         let mut tally = Tally::default();
-        for shaders in sets {
-            for state in 0..STATES {
-                run.one(shaders, state, &mut tally)?;
+        for set in order(group.sets.len()) {
+            for at in order(STATES) {
+                run.one(&group.sets[set][at], at == order(STATES)[0], &mut tally)?;
             }
         }
         let now = memory();
-        let sets = sets.len() as f64;
+        let sets = group.sets.len() as f64;
         let each = sets * STATES as f64;
         let mut line = format!(
-            "[pipebin] arm={arm} kind={kind:?} pipelines={each} first_ms={:.2} again_ms={:.2} total_ms={:.0} private_mib=+{:.0}",
+            "[pipebin] arm={arm} kind={} pipelines={each} first_ms={:.2} again_ms={:.2} total_ms={:.0} private_mib=+{:.0}",
+            group.label,
             tally.first_ms / sets,
             tally.again_ms / (each - sets),
             tally.first_ms + tally.again_ms,
@@ -488,9 +607,10 @@ pub fn run(args: &Args, arm: &str, file: &Path) -> Result<()> {
     }
     if run.input.is_some() {
         println!(
-            "[pipebin] arm={arm} distinct_pipeline_keys={} of {}",
+            "[pipebin] arm={arm} keys_found={} of {} distinct_pipeline_keys={}",
+            run.pipelines.len() - run.missed,
+            run.pipelines.len(),
             run.keys.len(),
-            run.pipelines.len()
         );
     }
     if let Some(mut out) = run.out.take() {

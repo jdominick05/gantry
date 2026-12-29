@@ -337,7 +337,7 @@ impl VkHost {
             .collect();
         let pipeline = create_graphics(
             &self.context.device,
-            self.pipeline_cache,
+            &self.pipelines,
             &self.pipeline_layouts,
             self.context.features.pipeline_stages(),
             &specs,
@@ -565,7 +565,7 @@ impl VkHost {
             let set = self.set_layout(module.texture_set)?;
             let payload = create_compute(
                 &self.context.device,
-                self.pipeline_cache,
+                &self.pipelines,
                 &self.pipeline_layouts,
                 self.context.features.pipeline_stages(),
                 words,

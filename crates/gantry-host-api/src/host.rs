@@ -1327,4 +1327,20 @@ pub trait HostGpu: Send + Sync {
     fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats> {
         Err(crate::GpuError::Unsupported("sparse textures"))
     }
+
+    /// Keep pipelines as binaries in `store` from now on, instead of in a
+    /// pipeline cache: each is loaded from the store when it has it, and
+    /// captured into it otherwise. Call it once, before creating pipelines.
+    ///
+    /// Requires [`Features::pipeline_binaries`]; the default answers
+    /// `Unsupported("pipeline binaries")`.
+    ///
+    /// [`Features::pipeline_binaries`]: crate::device::Features::pipeline_binaries
+    fn set_pipeline_binary_store(
+        &self,
+        store: std::sync::Arc<dyn crate::pipeline_binary::PipelineBinaryStore>,
+    ) -> GpuResult<()> {
+        let _ = store;
+        Err(crate::GpuError::Unsupported("pipeline binaries"))
+    }
 }

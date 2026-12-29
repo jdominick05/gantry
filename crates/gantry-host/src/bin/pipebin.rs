@@ -12,11 +12,18 @@
 //! driver's disk cache cannot answer: `shared` creates into one
 //! `VkPipelineCache`, `plain` with none, `capture` with none and the capture
 //! flag, keeping the binaries, and `replay` creates `capture`'s pipelines from
-//! those bytes. Compute, graphics and mesh shaders are made in `--sets` sets of
-//! five pipelines each: state 0, then four other states of the same shaders.
+//! those bytes, finding each by its pipeline key and going backwards.
+//! `--sets` sets of five pipelines each are made per group: compute, graphics
+//! and mesh shaders in five states, and in the `SameHead` groups one first
+//! stage with five fragment shaders.
+//!
+//! The last arm, `host`, goes through `VkHost` with a store in memory: a second
+//! host must find every pipeline the first one captured.
 
 #[path = "pipebin/arm.rs"]
 mod arm;
+#[path = "pipebin/host.rs"]
+mod host;
 #[path = "pipebin/memory.rs"]
 mod memory;
 #[path = "pipebin/shaders.rs"]
@@ -25,7 +32,7 @@ mod shaders;
 use anyhow::{anyhow, bail, Result};
 use std::path::PathBuf;
 
-const ARMS: [&str; 4] = ["shared", "plain", "capture", "replay"];
+const ARMS: [&str; 5] = ["shared", "plain", "capture", "replay", "host"];
 
 struct Args {
     device: Option<usize>,
@@ -70,6 +77,7 @@ fn parse() -> Result<Args> {
 fn main() -> Result<()> {
     let args = parse()?;
     match &args.arm {
+        Some(arm) if arm == "host" => host::run(&args),
         Some(arm) => {
             let file = args
                 .file
@@ -93,7 +101,7 @@ fn run_all(args: &Args) -> Result<()> {
     let mut failed = Vec::new();
     for (index, arm) in (0u64..).zip(ARMS) {
         // `replay` needs the shaders `capture` made.
-        let seed = seed.wrapping_add(index.min(2));
+        let seed = seed.wrapping_add(if arm == "replay" { index - 1 } else { index });
         let mut command = std::process::Command::new(&exe);
         command
             .args(["--arm", arm, "--seed", &seed.to_string()])

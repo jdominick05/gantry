@@ -252,7 +252,10 @@ impl PipelineBinaries {
         // SAFETY: a null array asks for the count.
         unsafe { (self.create)(self.device, &info, std::ptr::null(), &mut handles) }.result()?;
         let set = self.fill(&info, handles.count)?;
-        set.handles.iter().map(|&handle| self.read(handle)).collect()
+        set.handles
+            .iter()
+            .map(|&handle| self.read(handle))
+            .collect()
     }
 
     /// Create `count` binary objects from `info`.
@@ -285,8 +288,16 @@ impl PipelineBinaries {
         let mut key = ffi::RawKey::empty();
         let mut size = 0;
         // SAFETY: a live binary; a null buffer asks for the size.
-        unsafe { (self.data)(self.device, &info, &mut key, &mut size, std::ptr::null_mut()) }
-            .result()?;
+        unsafe {
+            (self.data)(
+                self.device,
+                &info,
+                &mut key,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        }
+        .result()?;
         let mut data = vec![0; size];
         // SAFETY: the buffer holds `size` bytes.
         unsafe {

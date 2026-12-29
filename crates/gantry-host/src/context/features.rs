@@ -521,6 +521,13 @@ impl PortabilitySubset {
 }
 
 impl Features {
+    /// Whether pipelines should be kept as binaries on this device: it has the
+    /// extension and does not ask applications to leave them in its own cache.
+    pub fn pipeline_binaries_usable(&self) -> bool {
+        self.pipeline_binaries
+            .is_some_and(|properties| !properties.prefers_internal_cache)
+    }
+
     /// The shader stages a pipeline layout or push-constant range of this
     /// device may name: every stage the host builds a pipeline for, plus the
     /// mesh stage where the device enabled it (RFC 0014 section 7.2). A stage

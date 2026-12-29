@@ -36,8 +36,7 @@ fn words(source: &str) -> Result<Vec<u32>> {
     let options = naga::back::spv::Options {
         lang_version: (1, 4),
         // Its zero fill adds an invocation-id input beside the shader's own.
-        zero_initialize_workgroup_memory:
-            naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
+        zero_initialize_workgroup_memory: naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
         ..Default::default()
     };
     let mut writer =
@@ -59,6 +58,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
   var y = f32(id.x);
 {body}  io[id.x] = x + y;
 }}"
+    ))
+}
+
+/// A compute shader with no resource at all, for a host whose bindings follow
+/// its own rules.
+pub fn compute_alone(seed: u64, ops: u32) -> Result<Vec<u32>> {
+    let body = body(seed, ops);
+    words(&format!(
+        "@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) i: u32) {{
+  var x = f32(i);
+  var y = 0.5;
+{body}}}"
     ))
 }
 
