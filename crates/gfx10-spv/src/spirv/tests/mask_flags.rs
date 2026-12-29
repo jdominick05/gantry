@@ -261,7 +261,6 @@ fn a_flag_carry_in_is_not_the_pointer_carry() {
     };
     assert_eq!(emit(106), Ok(()));
     let got = emit(VCCZ);
-    println!("carry: {got:?}");
     assert!(got.is_err(), "vccz taken as the pointer's carry: {got:?}");
 }
 
@@ -381,6 +380,65 @@ fn a_flag_does_not_take_the_mask_unlaunched_bits() {
     assert!(!zero_in_unlaunched(VCC_ALL, VCCZ));
     assert!(zero_in_unlaunched(EXEC_ALL, 126));
     assert!(!zero_in_unlaunched(EXEC_ALL, EXECZ));
+}
+
+/// `s_not_b64 exec, exec` before a write and a restore after it fill the
+/// inactive lanes; the complement of `execz` selects other lanes.
+#[test]
+fn a_flag_complement_is_not_a_fill_of_the_inactive_lanes() {
+    let fills = |source: u32| {
+        let program = build(
+            &[
+                sop1(S_MOV_B64, 4, 126),
+                sop1(S_NOT_B64, 126, source),
+                V_MOV,
+                sop1(S_MOV_B64, 126, 4),
+                0xBF81_0000,
+            ],
+            true,
+        );
+        let written = program.blocks[0].insts[2].write(Reg::V(0)).expect("v0");
+        let state = crate::spirv::exec::unlaunched_mask_state_with_fills(
+            &program,
+            &crate::spirv::exec::collect_const_u32(&program, true),
+            false,
+            Some([4, 1, 1]),
+            Stage::Compute,
+            None,
+            &HashSet::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+        );
+        !state.set_inactive.pure_fill_exec_values.is_empty()
+            || state.set_inactive.pure_fill_writes.contains_key(&written)
+    };
+    assert!(fills(126));
+    assert!(!fills(EXECZ));
+}
+
+/// In wave64 a flag depends on both dwords of its mask.
+#[test]
+fn a_flag_carries_the_taint_of_either_half_of_its_mask() {
+    // v_readlane_b32 vcc_lo or vcc_hi, v0, 0
+    let readlane = |sdst: u32| [0xD760_0000 | sdst, 0x0001_0100];
+    let new_exec_tainted = |tainted_half: Option<u32>| {
+        let mut words = vec![VCC_ALL];
+        words.extend(tainted_half.into_iter().flat_map(readlane));
+        // s_or_saveexec_b64 s[4:5], vccz
+        words.extend([sop1(0x25, 4, VCCZ), 0xBF81_0000]);
+        let program = build(&words, true);
+        let tainted = crate::spirv::exec::readlane_tainted_values(&program, |_| false);
+        let save = program.blocks[0]
+            .insts
+            .iter()
+            .find(|inst| inst.name() == "s_or_saveexec_b64")
+            .expect("saveexec");
+        tainted.contains(&save.write(Reg::S(126)).expect("exec"))
+    };
+    assert!(!new_exec_tainted(None));
+    assert!(new_exec_tainted(Some(106)));
+    assert!(new_exec_tainted(Some(107)));
 }
 
 /// A flag is 0 or 1 across the wave: bit 0 may be a helper lane's bit even

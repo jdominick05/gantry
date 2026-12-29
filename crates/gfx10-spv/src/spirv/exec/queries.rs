@@ -265,14 +265,20 @@ pub(in crate::spirv) fn scalar_operand_value(inst: &Inst, op: &Operand) -> Optio
     }
 }
 
-/// The value a scalar operand depends on: its own, and for a flag the low
-/// dword of the mask it tests. For taint only, never for what the value is.
-pub(in crate::spirv) fn scalar_dependency_value(inst: &Inst, op: &Operand) -> Option<Value> {
+/// The values a scalar operand depends on: its own, and for a flag every dword
+/// of the mask it tests. For taint only, never for what the value is.
+pub(in crate::spirv) fn scalar_dependency_values(
+    inst: &Inst,
+    op: &Operand,
+) -> impl Iterator<Item = Value> {
+    let mask = |lo: u8| [inst.read(Reg::S(lo)), inst.read(Reg::S(lo + 1))];
     match *op {
-        Operand::Const(251) => inst.read(Reg::S(crate::ir::VCC)),
-        Operand::Const(252) => inst.read(Reg::S(crate::ir::EXEC)),
-        _ => scalar_operand_value(inst, op),
+        Operand::Const(251) => mask(crate::ir::VCC),
+        Operand::Const(252) => mask(crate::ir::EXEC),
+        _ => [scalar_operand_value(inst, op), None],
     }
+    .into_iter()
+    .flatten()
 }
 
 /// Closed pruned greatest fixpoint:

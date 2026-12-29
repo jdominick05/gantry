@@ -1,7 +1,7 @@
 use super::alu_spec::Ty;
 use super::helper_lane::HelperUniform;
 use super::is_exec_reg;
-use super::queries::{SaveExecOp, saveexec_op, scalar_dependency_value, scalar_operand_value};
+use super::queries::{SaveExecOp, saveexec_op, scalar_dependency_values, scalar_operand_value};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
 use std::collections::{HashMap, HashSet};
@@ -225,8 +225,9 @@ fn readlane_tainted_values_impl(
                         .is_some_and(|v| is_helper_off(v) && !tainted.contains(&v));
                     let src0_tainted = src
                         .first()
-                        .and_then(|op| scalar_dependency_value(inst, op))
-                        .is_some_and(|v| tainted.contains(&v));
+                        .is_some_and(|op| {
+                            scalar_dependency_values(inst, op).any(|v| tainted.contains(&v))
+                        });
                     let src0_helper_off = src
                         .first()
                         .is_some_and(|op| has_untainted_helper_off(inst, op, &tainted));

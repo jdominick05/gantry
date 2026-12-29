@@ -1925,9 +1925,9 @@ pub(in crate::spirv) fn unlaunched_mask_state_with_fills(
     state
 }
 
+/// Whether `op` is EXEC itself; `execz` (252) is a flag about it.
 fn is_exec_operand(op: Option<&Operand>, expected_dwords: u8) -> bool {
     match op {
-        Some(Operand::Const(252)) => true,
         Some(Operand::Scalar { code, dwords }) => {
             *code == crate::ir::EXEC && *dwords == expected_dwords
         }
