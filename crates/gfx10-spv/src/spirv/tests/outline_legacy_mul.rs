@@ -811,3 +811,102 @@ fn hw_ftz_falls_back_to_software_for_denormal_sensitive_ops_end_to_end() {
     assert_eq!(has_denorm_ftz32(&instructions(&hw_c.words)), (false, false));
     assert_eq!(sw_c.words, hw_c.words);
 }
+
+const CLASS_OUT: u64 = 0x1_0000_0000;
+
+/// `out = v_cmp_class_f32(a * b, mask) ? 1 : 0` with `a` and `b` pushed, so the input of the
+/// compare comes from a float operation. `mask` sets the mask up and `compare` reads it.
+fn class_of_product(mask: &[u32], compare: &[u32]) -> Program {
+    let mut words = vec![
+        v_mov_sgpr(1, 2),            // v1 = a
+        v_mul_legacy_f32(2, 257, 1), // something for the hardware mode to replace
+        0x1006_0203,                 // v_mul_f32 v3, s3, v1
+    ];
+    words.extend_from_slice(mask);
+    words.extend_from_slice(compare);
+    words.extend([
+        v_mov_const(6, 129), // v6 = 1
+        0x020A_0C80,         // v_cndmask_b32 v5, 0, v6, vcc
+        v_mov_const(0, 0x80),
+        global_store(0, 5, 0, 0)[0],
+        global_store(0, 5, 0, 0)[1],
+        0xBF81_0000,
+    ]);
+    build(&words, false)
+}
+
+/// The three ways a constant mask reaches the compare: a `v_mov_b32` literal, a literal in the
+/// VOP3 compare itself, and a scalar move.
+fn class_mask_forms(mask: u32) -> [(Vec<u32>, Vec<u32>); 3] {
+    [
+        (vec![0x7E08_02FF, mask], vec![0x7D10_0903]), // v_cmp_class_f32 vcc, v3, v4
+        (vec![], vec![0xD488_006A, 0x0001_FF03, mask]), // v_cmp_class_f32 vcc, v3, literal
+        (vec![0xBE88_03FF, mask], vec![0xD488_006A, 0x0000_1103]), // vcc, v3, s8
+    ]
+}
+
+/// The answers for the four inputs a flushed or unflushed product can be: a denormal of
+/// either sign and a zero of either sign.
+fn class_answers(module: &SpirvModule) -> [u32; 4] {
+    let (min_normal, half, minus_half) = (0x0080_0000, 0x3F00_0000, 0xBF00_0000);
+    [
+        (min_normal, half),
+        (min_normal, minus_half),
+        (0, half),
+        (0, minus_half),
+    ]
+    .map(|(a, b)| {
+        let mut memory = std::collections::BTreeMap::new();
+        let push = [CLASS_OUT as u32, (CLASS_OUT >> 32) as u32, a, b];
+        eval_spirv(&module.words, &push, &mut memory);
+        memory[&CLASS_OUT]
+    })
+}
+
+fn emit_class(program: &Program, options: EmitOptions) -> SpirvModule {
+    emit_compute_with_options(program, &no_io(), 4, [1, 1, 1], 0, options).unwrap()
+}
+
+#[test]
+fn class_masks_blind_to_flushing_take_hardware_ftz() {
+    // NaN, infinity, NaN or infinity, finite, zero or denormal, every class, none.
+    for mask in [0x3, 0x204, 0x207, 0x1F8, 0xF0, 0x3FF, 0] {
+        for (set_up, compare) in class_mask_forms(mask) {
+            let module = emit_class(&class_of_product(&set_up, &compare), hw_ftz_opts());
+            validate_vulkan_spirv("class_hw_ftz", &module.words);
+            assert_eq!(
+                has_denorm_ftz32(&instructions(&module.words)),
+                (true, true),
+                "mask {mask:#x}"
+            );
+            // The interpreter does not flush, so these are the answers with and without it.
+            let answers = class_answers(&module);
+            assert!(
+                answers.iter().all(|&answer| answer == answers[0]),
+                "mask {mask:#x} answers {answers:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn class_masks_that_tell_denormals_from_zero_stay_in_software() {
+    // Denormals, zeros, one of each sign, and mixtures of them.
+    for mask in [0x10, 0x80, 0x90, 0x20, 0x40, 0x60, 0x30, 0xC0, 0x70, 0xB0] {
+        for (set_up, compare) in class_mask_forms(mask) {
+            let program = class_of_product(&set_up, &compare);
+            let module = emit_class(&program, hw_ftz_opts());
+            assert_eq!(
+                module.words,
+                emit_class(&program, EmitOptions::default()).words,
+                "mask {mask:#x}"
+            );
+            // A flush could change these answers: the four inputs do not agree.
+            let answers = class_answers(&module);
+            assert!(
+                answers.iter().any(|&answer| answer != answers[0]),
+                "mask {mask:#x} answers {answers:?}"
+            );
+        }
+    }
+}
