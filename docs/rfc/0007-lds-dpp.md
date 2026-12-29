@@ -520,10 +520,17 @@ Device memory scope), whatever its count:
   the wait stands. A mesh program also keeps it before a barrier.
 
 The other `s_waitcnt` forms still emit nothing, and cache invalidations are not
-modelled. `glc` and `dlc` loads are translated as plain loads. A program in
-which a loop's exit depends on such a load inside the loop is refused
-(`"coherent load in a wait loop"`), as a driver may reuse the first value and
-never leave the loop.
+modelled. `glc` and `dlc` loads are translated as plain loads, so a driver may
+reuse the first value and a loop that waits on one may never end. Such a program
+is refused (`"coherent load in a wait loop"`) when, for a load inside a loop,
+
+- the loaded value reaches an exit of that loop through registers;
+- it reaches a store, an atomic or an LDS write in the loop, or decides any
+  branch of a loop that has one, as memory is not followed; or
+- the load writes to LDS.
+
+This also refuses some loops that do not wait, such as a copy loop over
+coherent data.
 
 ### 5.7 Reflection and host checks
 
