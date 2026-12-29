@@ -800,11 +800,13 @@ fn pdom_depths(pdom: &[usize], n: usize) -> Vec<usize> {
 
 /// Collect the bounded acyclic tail region rooted at `succ` whose exits all
 /// target `join`, with no loop headers, no back-edges, no overlap with
-/// `lp_body`, and no `End`/`Indirect` exits.
+/// `lp_body`, and no `Indirect` exit. `End` exits are allowed only for
+/// [`split_ending_loop_exits`].
 fn collect_shared_exit_tail(
     blocks: &[Block],
     succ: usize,
-    join: usize,
+    join: Option<usize>,
+    ending: bool,
     lp_body: &[bool],
     is_header: &[bool],
     index: &[usize],
@@ -812,8 +814,9 @@ fn collect_shared_exit_tail(
     let mut region = Vec::new();
     let mut in_region = vec![false; blocks.len()];
     let mut stack = vec![succ];
+    let mut ends = false;
     while let Some(b) = stack.pop() {
-        if b == join || in_region[b] {
+        if Some(b) == join || in_region[b] {
             continue;
         }
         if b == 0 || lp_body[b] || is_header[b] {
@@ -823,14 +826,16 @@ fn collect_shared_exit_tail(
             return None;
         }
         match blocks[b].exit {
-            Exit::End | Exit::Indirect => return None,
+            Exit::Indirect => return None,
+            Exit::End if !ending => return None,
+            Exit::End => ends = true,
             Exit::Branch { taken, not_taken } if taken == not_taken => return None,
             _ => {}
         }
         in_region[b] = true;
         region.push(b);
         for s in blocks[b].exit.successors() {
-            if s != join {
+            if Some(s) != join {
                 if index[s] <= index[b] {
                     return None;
                 }
@@ -838,7 +843,8 @@ fn collect_shared_exit_tail(
             }
         }
     }
-    if region.is_empty() {
+    let barrier = |&b: &usize| blocks[b].insts.iter().any(|i| i.name() == "s_barrier");
+    if region.is_empty() || (ends && region.iter().any(barrier)) {
         return None;
     }
     Some(region)
@@ -856,6 +862,22 @@ fn collect_shared_exit_tail(
 /// re-`link` so `rename` mints distinct SSA definitions and join phis at `J`.
 /// Unclonable shapes are left untouched so `cfg::plan` keeps its named refusals.
 pub(crate) fn split_shared_loop_exits(blocks: &mut Vec<Block>) {
+    split_loop_exit_tails(blocks, false);
+}
+
+/// [`split_shared_loop_exits`] for tails that may also end the program: each
+/// path of `S` reaches the join or an `End`, and the successors of a loop
+/// outside every other loop need no common join at all. A tail with a path to
+/// `End` that holds an `s_barrier` is left alone, because a workgroup barrier
+/// is met at one instruction and cannot be two.
+///
+/// Some shapes `cfg::plan` accepts already have such a tail, so the caller
+/// uses the result only where the graph is refused without it.
+pub(crate) fn split_ending_loop_exits(blocks: &mut Vec<Block>) {
+    split_loop_exit_tails(blocks, true);
+}
+
+fn split_loop_exit_tails(blocks: &mut Vec<Block>, ending: bool) {
     if blocks.is_empty() {
         return;
     }
@@ -1038,15 +1060,12 @@ pub(crate) fn split_shared_loop_exits(blocks: &mut Vec<Block>) {
                 lp.attributed.iter().all(|&succ| outer.body[succ])
                     && join.is_none_or(|j| j == outer.header || !outer.body[j])
             });
-            if in_loop_all_exit {
+            if in_loop_all_exit || (join.is_none() && (!ending || outer_loop.is_some())) {
                 continue;
             }
-            let Some(j) = join else {
-                continue;
-            };
 
             for &succ in &lp.attributed {
-                if succ == j || succ == 0 {
+                if Some(succ) == join || succ == 0 {
                     continue;
                 }
                 let is_shared = blocks[succ]
@@ -1065,9 +1084,9 @@ pub(crate) fn split_shared_loop_exits(blocks: &mut Vec<Block>) {
                     continue;
                 }
 
-                let Some(region) =
-                    collect_shared_exit_tail(blocks, succ, j, &lp.body, &is_header, &index)
-                else {
+                let Some(region) = collect_shared_exit_tail(
+                    blocks, succ, join, ending, &lp.body, &is_header, &index,
+                ) else {
                     continue;
                 };
                 if blocks.len() + region.len() > limit {

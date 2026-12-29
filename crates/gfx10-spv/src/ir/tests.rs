@@ -1,8 +1,8 @@
 use crate::ShaderError;
 
 use super::cfg::{
-    link, remove_trivial_phis_steps, split_irreducible, split_shared_loop_exits,
-    split_shared_selection_guards,
+    link, remove_trivial_phis_steps, split_ending_loop_exits, split_irreducible,
+    split_shared_loop_exits, split_shared_selection_guards,
 };
 use super::*;
 
@@ -814,6 +814,14 @@ fn split_shared_loop_exits_clones_bounded_tail_and_skips_unclonable() {
         end_succ.iter().map(|b| b.exit).collect::<Vec<_>>(),
         end_before
     );
+    // The ending split copies it for the loop's edge.
+    split_ending_loop_exits(&mut end_succ);
+    assert_eq!(end_succ.len(), 6);
+    assert_eq!(end_succ[0].exit, branch(1, 3), "outside edge stays");
+    assert_eq!(end_succ[1].exit, branch(2, 5));
+    assert_eq!(end_succ[3].preds, vec![0]);
+    assert_eq!(end_succ[5].preds, vec![1]);
+    assert_eq!(end_succ[5].exit, Exit::End);
 
     // 4. Unclonable: shared successor is itself a loop header -> left untouched.
     let mut loop_succ = make_blocks(&[

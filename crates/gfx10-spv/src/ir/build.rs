@@ -4,8 +4,8 @@ use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
 use super::cfg::{
-    NONE, contains, idoms, link, liveness, rename, reverse_postorder, split_irreducible,
-    split_shared_loop_exits, split_shared_selection_guards,
+    NONE, contains, idoms, link, liveness, rename, reverse_postorder, split_ending_loop_exits,
+    split_irreducible, split_shared_loop_exits, split_shared_selection_guards,
 };
 use super::effects::effects;
 use super::types::{Block, Exit, Inst, PARKED, Program, Reg};
@@ -263,7 +263,21 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     split_shared_loop_exits(&mut blocks);
     split_shared_selection_guards(&mut blocks);
 
-    let program = rename(blocks, wave64, vgprs, code.to_vec(), code_intervals);
+    // Copying a tail that ends the program is tried only for a refused graph,
+    // so that no module that compiles without it changes.
+    let mut ending = blocks.clone();
+    split_ending_loop_exits(&mut ending);
+    let ending = (ending.len() != blocks.len()).then_some(ending);
+    let renamed = |blocks| rename(blocks, wave64, vgprs, code.to_vec(), code_intervals.clone());
+    let mut program = renamed(blocks);
+    if let Some(ending) = ending
+        && crate::cfg::plan(&program).is_err()
+    {
+        let split = renamed(ending);
+        if crate::cfg::plan(&split).is_ok() {
+            program = split;
+        }
+    }
     refuse_coherent_wait(&program)?;
     Ok(program)
 }

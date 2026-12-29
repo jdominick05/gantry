@@ -16,8 +16,9 @@ fn sop2(op: u32, dst: u32, first: u32, second: u32) -> u32 {
     0x8000_0000 | (op << 23) | (dst << 16) | (second << 8) | first
 }
 
-/// The words of `graph`, whose block 0 nothing targets.
-fn words(graph: &[[usize; 2]]) -> Vec<u32> {
+/// The words of `graph`, whose block 0 nothing targets, with an `s_barrier`
+/// in block `barrier`.
+fn words(graph: &[[usize; 2]], barrier: Option<usize>) -> Vec<u32> {
     let body = |b: usize| {
         let mut words = Vec::new();
         if b == 0 {
@@ -27,6 +28,9 @@ fn words(graph: &[[usize; 2]]) -> Vec<u32> {
             sop2(0x26, 5, 5, 128 + 31),       // s_mul_i32 s5, s5, 31
             sop2(0x00, 5, 5, 128 + b as u32), // s_add_u32 s5, s5, b
         ]);
+        if barrier == Some(b) {
+            words.push(0xBF8A_0000);
+        }
         let [taken, not_taken] = graph[b];
         if taken == END {
             words.extend(STORE_S5);
@@ -92,7 +96,7 @@ fn walk(graph: &[[usize; 2]], s0: u32) -> Option<u32> {
 
 /// Build, validate and run `graph` on every input that ends.
 fn check(name: &str, graph: &[[usize; 2]]) {
-    let program = build(&words(graph), false);
+    let program = build(&words(graph, None), false);
     let module = emit_split(name, &program);
     validate_vulkan_spirv(name, &module.words);
     let mut random = 0x9E37_79B9u32;
@@ -152,5 +156,24 @@ fn a_multi_exit_loop_in_a_ladder_inside_a_selection_runs_like_its_graph() {
     check(
         "ladder_loop_in_selection_early",
         &LADDER_LOOP_IN_SELECTION_EARLY,
+    );
+}
+
+/// A successor of a loop is also entered from before it, and no path from
+/// either successor meets the other again.
+const SHARED_SUCCESSOR: [[usize; 2]; 6] = [[1, 1], [4, 2], EXIT, EXIT, [5, 3], [2, 4]];
+
+#[test]
+fn a_shared_loop_successor_that_ends_the_program_is_copied() {
+    check("shared_successor", &SHARED_SUCCESSOR);
+}
+
+#[test]
+fn a_shared_loop_successor_with_a_barrier_stays_refused_by_name() {
+    // A workgroup barrier is one instruction, so it is not copied.
+    let program = build(&words(&SHARED_SUCCESSOR, Some(2)), false);
+    assert_eq!(
+        compute_refusal(&program, 4),
+        "loop exit successor is shared"
     );
 }
