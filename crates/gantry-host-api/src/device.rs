@@ -257,11 +257,19 @@ pub struct HostMemoryStats {
     /// and retired samplers awaiting GPU completion). Indirect proxy for
     /// driver-internal sampler state.
     pub live_samplers: u64,
-    /// Number of live command pools behind command lists: the ones lists hold,
-    /// [`Self::command_pools_in_flight`] and [`Self::command_pools_cached`].
+    /// Number of live command pools behind command lists:
+    /// [`Self::command_pools_held`], [`Self::command_pools_in_flight`] and
+    /// [`Self::command_pools_cached`] add up to it while no other thread is
+    /// making, beginning or destroying a list, and while the host has no pool
+    /// borrowed for work of its own: it borrows one for a moment while it
+    /// presents and while it flushes image transitions, for example for a new
+    /// texture. Such a pool is live and in none of the three.
     /// Indirect proxy for driver-internal command memory, which can be
     /// megabytes per pool even for an empty list.
     pub live_command_pools: u64,
+    /// Command pools of the command lists that exist, one each. A caller
+    /// that keeps lists for reuse keeps their pools.
+    pub command_pools_held: u64,
     /// Command pools of destroyed or restarted lists that wait for the GPU.
     pub command_pools_in_flight: u64,
     /// Finished command pools kept for the next list.

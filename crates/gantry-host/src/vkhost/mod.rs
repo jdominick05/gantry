@@ -1133,8 +1133,10 @@ impl HostGpu for VkHost {
         let (gs_count, gs_bytes) = rect_list_gs_cache_stats(&self.rect_list_gs_cache);
         stats.cached_shader_modules = gs_count;
         stats.cached_shader_module_spirv_bytes = gs_bytes;
+        // Counted and let go before the pool cache, the leaf lock.
+        let held = self.lists_read().len() as u64;
         self.pool_counters
-            .report(&self.command_pools_lock(), &mut stats);
+            .report(&self.command_pools_lock(), held, &mut stats);
         Some(stats)
     }
 
