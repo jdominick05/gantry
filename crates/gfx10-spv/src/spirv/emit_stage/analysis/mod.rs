@@ -3,6 +3,7 @@
 //! private scratch size bounds.
 
 mod all_active;
+mod ptr_arms;
 mod root_ptrs;
 mod scratch;
 mod static_sampler;
@@ -11,6 +12,7 @@ use super::*;
 
 pub(super) use all_active::augment_all_active;
 pub(in crate::spirv) use all_active::valu_plain_no_mods;
+pub(super) use ptr_arms::{DeadPtrArms, unobservable_ptr_arms};
 pub(super) use root_ptrs::{
     LanePtrState, PtrClass, VgprLanePtrs, analyze_root_ptrs, is_ordinary_root_ptr_dst,
     is_root_ptr_arithmetic, resolve_const_lane,

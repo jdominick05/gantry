@@ -1186,6 +1186,14 @@ impl StageEmit<'_> {
     /// copy/phi derived from it is ever used as an SMEM base or promoted to
     /// `Ty::Bool`).
     pub(super) fn root_ptr_data_phi_allowed(&self, index: usize, phi: &crate::ir::Phi) -> bool {
+        // A mask phi whose pointer arms no invocation can observe.
+        if self
+            .dead_ptr_arms
+            .iter()
+            .any(|&(block, value, _)| block == index && value == phi.value)
+        {
+            return true;
+        }
         if self.ty(phi.value) != Ty::U32 {
             return false;
         }
@@ -1610,6 +1618,10 @@ impl StageEmit<'_> {
             let Some(position) = block.preds.iter().position(|&pred| pred == index) else {
                 return Err(ShaderError::Malformed("phi predecessor"));
             };
+            if self.dead_ptr_arms.contains(&(successor, phi.value, index)) {
+                writer.op(OP_COPY_OBJECT, &[self.bool_type, cast, self.false_id]);
+                continue;
+            }
             let arg = self.pc_rel.mixed_phi_arg(phi.value, phi.args[position]);
             let wave64_uninit_partner_arm = self.program.wave64
                 && self.ty(phi.value) == Ty::Bool
