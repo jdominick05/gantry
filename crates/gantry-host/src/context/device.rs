@@ -4,6 +4,7 @@ use super::{
     VALIDATION_ERRORS,
 };
 use crate::diagnostics::RequiredCapabilities;
+use crate::pipeline_binary;
 use crate::platform;
 use anyhow::{anyhow, Result};
 use ash::vk;
@@ -369,6 +370,15 @@ impl Context {
             PortabilitySubset::from_vulkan(portability_subset_extension, &query_portability);
         let mut enabled_portability = portability_subset.enable_info();
         let maintenance5 = maintenance5_extension && query_m5.maintenance5 == vk::TRUE;
+        // `VK_KHR_pipeline_binary` creates through maintenance5's flags, and a
+        // pipeline key is asked with the SPIR-V chained into its stage, so it
+        // is enabled only beside it.
+        let pipeline_binaries = (maintenance5
+            && device_extensions
+                .iter()
+                .any(|name| name.as_bytes() == pipeline_binary::EXTENSION_NAME.to_bytes()))
+        .then(|| pipeline_binary::query(&instance, pd))
+        .flatten();
         let barycentric_enabled =
             barycentric_extension && query_bary.fragment_shader_barycentric == vk::TRUE;
         let device_fault_enabled = device_fault_extension && query_fault.device_fault == vk::TRUE;
@@ -636,6 +646,7 @@ impl Context {
             max_compute_workgroup_subgroups: size_control.max_compute_workgroup_subgroups,
             required_subgroup_size_stages: size_control.required_subgroup_size_stages,
             descriptor_buffer: db_supported,
+            pipeline_binaries,
             max_compute_shared_memory_size: limits.max_compute_shared_memory_size,
             sampler_anisotropy: core.sampler_anisotropy == vk::TRUE,
             shader_demote_to_helper_invocation: s13.shader_demote_to_helper_invocation == vk::TRUE,
@@ -740,6 +751,9 @@ impl Context {
         if portability_subset_extension {
             device_extensions.push(vk::KHR_PORTABILITY_SUBSET_NAME.as_ptr());
         }
+        if pipeline_binaries.is_some() {
+            device_extensions.push(pipeline_binary::EXTENSION_NAME.as_ptr());
+        }
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut enabled12)
@@ -770,6 +784,10 @@ impl Context {
         }
         if portability_subset_extension {
             features = features.push_next(&mut enabled_portability);
+        }
+        let mut enabled_binary = pipeline_binary::EnableFeature::new();
+        if pipeline_binaries.is_some() {
+            enabled_binary.chain(&mut features);
         }
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_info)

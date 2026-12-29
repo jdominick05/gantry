@@ -7,6 +7,9 @@ use ash::vk;
 pub struct Features {
     pub robust_buffer_access: bool,
     pub descriptor_buffer: bool,
+    /// `VK_KHR_pipeline_binary` is enabled, and what the device reports about
+    /// it. `None` where the extension, its feature or maintenance5 is missing.
+    pub pipeline_binaries: Option<crate::pipeline_binary::Properties>,
     pub descriptor_indexing: bool,
     /// `VkPhysicalDeviceVulkan12Features::runtimeDescriptorArray`, needed by
     /// RFC 0005's image and sampler runtime arrays.
