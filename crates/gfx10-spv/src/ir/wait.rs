@@ -43,11 +43,12 @@ fn loads_into_lds(inst: &Inst) -> bool {
     )
 }
 
-/// A store, an atomic or an LDS write. A loop can wait on what it puts there
-/// by loading it back.
+/// A store, an atomic or an LDS write, also by a load into LDS. A loop can wait
+/// on what it puts there by loading it back.
 fn writes_memory(inst: &Inst) -> bool {
     let name = inst.name();
-    name.contains("_store")
+    loads_into_lds(inst)
+        || name.contains("_store")
         || name.contains("_atomic")
         || (name.starts_with("ds_")
             && !name.starts_with("ds_read")

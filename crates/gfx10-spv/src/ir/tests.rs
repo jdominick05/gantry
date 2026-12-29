@@ -1286,6 +1286,20 @@ fn a_branch_on_the_loaded_value_that_guards_a_store_is_refused() {
 }
 
 #[test]
+fn a_branch_on_the_loaded_value_that_guards_a_load_into_lds_is_refused() {
+    // As above, with a plain buffer_load_dword into LDS instead of ds_write.
+    let [w0, w1] = load(true, false);
+    let [plain, resource] = load(false, false);
+    let body = [
+        &[w0, w1, 0x7D84_0080, 0xBF86_0002, plain | 1 << 16, resource][..],
+        &LDS_READ_V2,
+        &[V2_IS_ZERO],
+    ]
+    .concat();
+    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+}
+
+#[test]
 fn a_loop_that_stores_something_else_still_translates() {
     // s_mov_b32 s4, 0 ; L: load v0 glc ; buffer_store_dword v1 ;
     // s_add_i32 s4, s4, 1 ; s_cmp_lg_u32 s4, 4 ; s_cbranch_scc1 L ;
