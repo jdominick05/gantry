@@ -164,7 +164,7 @@ pub use root::{
 ///   always combine it with the input shader bytes, [`Io`],
 ///   [`RootBlock`]/bindings, wave/local-size/LDS parameters, and all
 ///   [`EmitOptions`] values.
-pub const SPIRV_COMPILER_EPOCH: u32 = 5;
+pub const SPIRV_COMPILER_EPOCH: u32 = 7;
 
 /// Semantic epoch for opt-in BVH lowering ([`BvhMode::StubMiss`] and
 /// [`BvhMode::Software`]).
