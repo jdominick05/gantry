@@ -458,6 +458,22 @@ fn an_unmapped_tile_is_reused_by_another_level() {
     rig.write(other, size, 1, 0, 0x22);
     rig.expect(other, size, 1, 0, 0x22);
 
+    // Several changes of one tile between two submissions: the last one wins.
+    for index in [0, 1, 0] {
+        rig.host
+            .update_tile_mappings(&[TileMapping::unmap(level(&tiling, other, size, 1))])
+            .unwrap();
+        rig.host
+            .update_tile_mappings(&[TileMapping::map(level(&tiling, other, size, 1), pool, 0)])
+            .unwrap();
+        rig.write(other, size, 1, 0, 0x60 + index);
+        rig.expect(other, size, 1, 0, 0x60 + index);
+    }
+
+    // A texture destroyed with a change still recorded.
+    rig.host
+        .update_tile_mappings(&[TileMapping::unmap(level(&tiling, other, size, 1))])
+        .unwrap();
     // Destroying a texture frees its tiles for the next one at once.
     rig.host.destroy_texture(other);
     rig.host

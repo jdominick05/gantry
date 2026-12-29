@@ -6,6 +6,12 @@
 //! later submissions behind a sparse bind by itself, so `queue_submit` makes
 //! each of them wait for that value (`VkHost::bind_value`).
 //!
+//! An unfenced mapping only records what changed. [`VkHost::flush_binds`]
+//! issues everything recorded as one `vkQueueBindSparse`, before whatever
+//! could tell the difference: a submission with work, a fenced mapping,
+//! `wait_idle` and the destruction of a texture or pool. The last change of a
+//! tile wins, so one call never names a tile twice.
+//!
 //! What may be mapped where is [`TileTable`]'s answer, shared with the mock
 //! host. This module turns its changes into binds.
 
@@ -19,7 +25,7 @@ use gantry_host_api::error::{GpuError, GpuResult};
 use gantry_host_api::handle::{TextureId, TilePoolId};
 use gantry_host_api::resource::TextureDesc;
 use gantry_host_api::sparse::{
-    check_reserved_texture, SparseMemoryStats, TextureTiling, TileChange, TileMapping,
+    check_reserved_texture, SparseMemoryStats, TextureTile, TextureTiling, TileChange, TileMapping,
     TilePoolDesc, TileTable, TILE_BYTES,
 };
 
@@ -77,9 +83,41 @@ pub(super) struct SparseState {
     live_pools: std::collections::HashSet<TilePoolId>,
     /// Pool memory waiting for the host-timeline value that frees it.
     retired: Vec<(u64, Pool)>,
+    /// Tiles whose mapping changed since the last bind, with the newest one.
+    pending: HashMap<(TextureId, TextureTile), Option<(TilePoolId, u32)>>,
+    /// Metadata binds of textures created since the last bind.
+    pending_metadata: Vec<(vk::Image, vk::SparseMemoryBind)>,
+    /// Pools whose last mapping a pending change removes.
+    pending_freed: Vec<TilePoolId>,
 }
 
 impl SparseState {
+    fn record(&mut self, changes: Vec<TileChange>, freed: Vec<TilePoolId>) {
+        self.pending.extend(
+            changes
+                .into_iter()
+                .map(|change| ((change.texture, change.tile), change.backing)),
+        );
+        self.pending_freed.extend(freed);
+    }
+
+    /// The recorded changes as binds, and the pools they free.
+    fn take_pending(&mut self) -> (BTreeMap<vk::Image, ImageBinds>, Vec<TilePoolId>) {
+        let changes: Vec<TileChange> = std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|((texture, tile), backing)| TileChange {
+                texture,
+                tile,
+                backing,
+            })
+            .collect();
+        let mut images = image_binds(self, &changes);
+        for (image, bind) in std::mem::take(&mut self.pending_metadata) {
+            images.entry(image).or_default().opaque.push(bind);
+        }
+        (images, std::mem::take(&mut self.pending_freed))
+    }
+
     fn retire_pools(&mut self, freed: Vec<TilePoolId>, gate: u64) {
         for id in freed {
             if let Some(pool) = self.pools.remove(&id) {
@@ -212,24 +250,12 @@ impl VkHost {
                 return Err(error);
             }
         };
-        // The metadata aspect must be bound before anything uses the image,
-        // the initial transition included; `queue_submit` waits for the bind.
-        if !binds.is_empty() {
-            let mut images = BTreeMap::new();
-            images.insert(
-                image,
-                ImageBinds {
-                    levels: Vec::new(),
-                    opaque: binds,
-                },
-            );
-            let mut submission = self.submission();
-            if let Err(error) = self.bind_sparse(&mut submission, &images, None, None) {
-                drop(submission);
-                self.release_texture(texture);
-                return Err(error);
-            }
-        }
+        // The metadata aspect must be bound before anything uses the image.
+        // It is queued before the initial transition is, so that the flush
+        // ahead of that transition binds it.
+        self.sparse_state()
+            .pending_metadata
+            .extend(binds.into_iter().map(|bind| (image, bind)));
         let id = self.insert_texture(desc, texture, state);
         let mut sparse = self.sparse_state();
         sparse.table.insert_texture(id, desc, tiling);
@@ -390,7 +416,10 @@ impl VkHost {
     }
 
     pub(super) fn destroy_tile_pool_now(&self, pool: TilePoolId) {
-        let submission = self.submission();
+        let mut submission = self.submission();
+        // A pending change may be what unmaps the pool's tiles. A failed bind
+        // is a lost device, and the memory is returned either way.
+        let _ = self.flush_binds(&mut submission);
         let last = submission.timeline.value();
         {
             let mut sparse = self.sparse_state();
@@ -409,10 +438,16 @@ impl VkHost {
     /// host-timeline value of the newest work. A no-op for other textures.
     pub(super) fn forget_reserved_texture(&self, texture: TextureId, last: u64) {
         let mut sparse = self.sparse_state();
-        if sparse.textures.remove(&texture).is_some() {
-            let freed = sparse.table.remove_texture(texture);
-            sparse.retire_pools(freed, last);
-        }
+        let Some(reserved) = sparse.textures.remove(&texture) else {
+            return;
+        };
+        // Nothing may bind to the image once it is gone.
+        sparse.pending.retain(|&(owner, _), _| owner != texture);
+        sparse
+            .pending_metadata
+            .retain(|&(image, _)| image != reserved.image);
+        let freed = sparse.table.remove_texture(texture);
+        sparse.retire_pools(freed, last);
     }
 
     /// Free the pool memory whose last user has completed.
@@ -456,49 +491,73 @@ impl VkHost {
         signal: Option<FenceSignal>,
     ) -> GpuResult<()> {
         self.require_sparse_textures()?;
+        if wait.is_none() && signal.is_none() {
+            let mut sparse = self.sparse_state();
+            let (changes, freed) = sparse.table.apply(mappings)?;
+            sparse.record(changes, freed);
+            return Ok(());
+        }
         let mut submission = self.submission();
+        // What was recorded earlier keeps its order, ahead of the wait; the
+        // lock is held on so that nothing recorded meanwhile waits with it.
         let mut sparse = self.sparse_state();
+        self.flush_locked(&mut submission, &mut sparse)?;
         let fenced = SubmitDesc {
             command_lists: &[],
             wait,
             signal,
         };
         // The fences are checked as a submission's, before anything changes.
-        let planned = if wait.is_some() || signal.is_some() {
-            let device = &self.context.device;
-            Some(self.fences_read().plan_fences(
-                &fenced,
-                |semaphore| {
-                    unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(vk_error)
-                },
-                self.max_fence_step,
-            )?)
-        } else {
-            None
-        };
+        let device = &self.context.device;
+        let (wait, signal) = self.fences_read().plan_fences(
+            &fenced,
+            |semaphore| {
+                unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(vk_error)
+            },
+            self.max_fence_step,
+        )?;
         let (changes, freed) = sparse.table.apply(mappings)?;
-        if changes.is_empty() && planned.is_none() {
-            return Ok(());
-        }
-        let images = image_binds(&sparse, &changes);
-        let caller_wait = planned
-            .as_ref()
-            .and_then(|(wait, _)| wait.as_ref())
-            .map(|(semaphore, value)| (semaphore.raw(), *value));
-        let caller_signal = planned
-            .as_ref()
-            .and_then(|(_, signal)| signal.as_ref())
-            .map(|(semaphore, value)| (semaphore.raw(), *value));
+        sparse.record(changes, freed);
+        let (images, freed) = sparse.take_pending();
         // A failed bind leaves the device's mappings unknown, like a lost
         // device; the table keeps what was asked for.
-        let value = self.bind_sparse(&mut submission, &images, caller_wait, caller_signal)?;
-        if planned.is_some() {
-            self.fences_write().submitted_fences(&fenced, value);
-        }
+        let value = self.bind_sparse(
+            &mut submission,
+            &images,
+            wait.as_ref()
+                .map(|(semaphore, value)| (semaphore.raw(), *value)),
+            signal
+                .as_ref()
+                .map(|(semaphore, value)| (semaphore.raw(), *value)),
+        )?;
+        self.fences_write().submitted_fences(&fenced, value);
         sparse.retire_pools(freed, value);
         drop(sparse);
         let completed = self.completed(&submission);
         self.release_due(submission, completed);
+        Ok(())
+    }
+
+    /// Issue every recorded change as one bind. The caller holds `submission`.
+    pub(super) fn flush_binds(&self, submission: &mut Submission) -> GpuResult<()> {
+        let mut sparse = self.sparse_state();
+        self.flush_locked(submission, &mut sparse)
+    }
+
+    fn flush_locked(&self, submission: &mut Submission, sparse: &mut SparseState) -> GpuResult<()> {
+        if sparse.pending.is_empty()
+            && sparse.pending_metadata.is_empty()
+            && sparse.pending_freed.is_empty()
+        {
+            return Ok(());
+        }
+        let (images, freed) = sparse.take_pending();
+        let value = if images.is_empty() {
+            submission.timeline.value()
+        } else {
+            self.bind_sparse(submission, &images, None, None)?
+        };
+        sparse.retire_pools(freed, value);
         Ok(())
     }
 

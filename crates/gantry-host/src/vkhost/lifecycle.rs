@@ -407,6 +407,8 @@ impl VkHost {
     /// before anything that makes a texture's image visible to the queue:
     /// `submit`, `wait_idle` and `destroy_texture`.
     pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
+        // Recorded tile mappings go first: the same callers need them visible.
+        self.flush_binds(submission)?;
         if submission.pending_transitions.is_empty() {
             return Ok(());
         }

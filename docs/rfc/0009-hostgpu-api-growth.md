@@ -313,9 +313,11 @@ textures, and a buffer region is `Unsupported("sparse resources")`.
 - `sparse_memory_stats` reports reserved, bound and pool bytes.
 - `MockHost::with_sparse_textures` models the same rules.
 
-`VkHost` orders a bind after all submitted work and makes every later
-submission wait for it, so a bind delays the work submitted after it by its
-own duration.
+`VkHost` records an unfenced mapping and issues everything recorded as one
+`vkQueueBindSparse` before the next submission, fenced mapping, `wait_idle`
+or destruction of a texture or pool. A bind starts after all submitted work
+and every later submission waits for it, so it delays that work by its own
+duration.
 
 ## 5. Not modelled yet
 

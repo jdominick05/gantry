@@ -143,31 +143,43 @@ impl Bench {
         Ok(())
     }
 
-    /// `count` calls of one block each, and one wait at the end.
-    fn many_calls(&mut self, count: u32) -> Result<()> {
+    /// `count` mappings of one block each, then one wait. Fenced calls bind
+    /// one at a time; unfenced ones are recorded and bound together by the
+    /// submission that follows.
+    fn many_calls(&mut self, count: u32, together: bool, small: &Copies) -> Result<()> {
         let mut samples: [Vec<Duration>; 2] = Default::default();
-        // Thousands of calls a run: a few runs are enough, and keep the limit.
+        // Thousands of binds a run: a few runs are enough, and keep the limit.
         for _ in 0..self.runs.min(5) {
+            small.record(&self.host)?;
             let start = Instant::now();
-            for index in 0..count - 1 {
-                self.host
-                    .update_tile_mappings(&[self.single(index, true)])?;
+            for index in 0..count {
+                let mapping = [self.single(index, true)];
+                if together {
+                    self.host.update_tile_mappings(&mapping)?;
+                } else {
+                    let signal = self.signal();
+                    self.host
+                        .update_tile_mappings_fenced(&mapping, None, Some(signal))?;
+                }
             }
-            let signal = self.signal();
-            self.host.update_tile_mappings_fenced(
-                &[self.single(count - 1, true)],
-                None,
-                Some(signal),
-            )?;
             samples[0].push(start.elapsed());
+            let signal = self.signal();
+            self.host
+                .submit(&SubmitDesc::new(&[small.list]).signalling(signal.fence, signal.value))?;
             self.wait()?;
             samples[1].push(start.elapsed());
+            self.host.wait_idle()?;
             let unmap = self.mappings(count, false);
             self.bind(&unmap)?;
         }
         let [calls, done] = samples.map(spread);
-        println!("{count:>5} blocks, {count} calls:");
-        println!("        map   calls {calls} ms   signalled {done} ms");
+        let how = if together {
+            "one bind at the submit"
+        } else {
+            "a bind per call"
+        };
+        println!("{count:>5} blocks, {count} calls, {how}:");
+        println!("        calls {calls} ms   submission signalled {done} ms");
         Ok(())
     }
 
@@ -197,8 +209,10 @@ impl Bench {
                 load_done = Some(signal.value);
             }
             if blocks > 0 {
+                let signal = self.signal();
                 let before = Instant::now();
-                self.host.update_tile_mappings(&map)?;
+                self.host
+                    .update_tile_mappings_fenced(&map, None, Some(signal))?;
                 call.push(before.elapsed());
             }
             let signal = self.signal();
@@ -341,11 +355,12 @@ fn main() -> Result<()> {
     for count in BATCHES {
         bench.one_call(count)?;
     }
+    let small = Copies::new(&bench.host, 256, 1)?;
     for count in &BATCHES[1..] {
-        bench.many_calls(*count)?;
+        bench.many_calls(*count, false, &small)?;
+        bench.many_calls(*count, true, &small)?;
     }
 
-    let small = Copies::new(&bench.host, 256, 1)?;
     let load = Copies::new(&bench.host, LOAD_BYTES, LOAD_COPIES)?;
     println!("graphics queue: until a small submission has signalled");
     for (label, load) in [("idle queue", None), ("behind a load", Some(&load))] {
