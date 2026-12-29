@@ -69,10 +69,6 @@ pub struct PipelineMetricsSnapshot {
     pub shader_modules_fragment_a8_wrapper: u64,
     pub shader_modules_compute: u64,
     pub shader_modules_internal: u64,
-    pub shader_module_cache_hits: u64,
-    pub shader_module_cache_misses: u64,
-    pub shader_module_cache_evictions: u64,
-    pub shader_module_cache_entries: u64,
     pub module_scan_calls_vertex: u64,
     pub module_scan_calls_mesh: u64,
     pub module_scan_calls_fragment: u64,
@@ -284,9 +280,6 @@ pub(crate) struct PipelineMetrics {
     shader_modules_fragment_a8_wrapper: AtomicU64,
     shader_modules_compute: AtomicU64,
     shader_modules_internal: AtomicU64,
-    shader_module_cache_hits: AtomicU64,
-    shader_module_cache_misses: AtomicU64,
-    shader_module_cache_evictions: AtomicU64,
     module_scan_calls_vertex: AtomicU64,
     module_scan_calls_mesh: AtomicU64,
     module_scan_calls_fragment: AtomicU64,
@@ -360,12 +353,6 @@ impl PipelineMetrics {
                 .load(Ordering::Relaxed),
             shader_modules_compute: self.shader_modules_compute.load(Ordering::Relaxed),
             shader_modules_internal: self.shader_modules_internal.load(Ordering::Relaxed),
-            shader_module_cache_hits: self.shader_module_cache_hits.load(Ordering::Relaxed),
-            shader_module_cache_misses: self.shader_module_cache_misses.load(Ordering::Relaxed),
-            shader_module_cache_evictions: self
-                .shader_module_cache_evictions
-                .load(Ordering::Relaxed),
-            shader_module_cache_entries: 0,
             module_scan_calls_vertex: self.module_scan_calls_vertex.load(Ordering::Relaxed),
             module_scan_calls_mesh: self.module_scan_calls_mesh.load(Ordering::Relaxed),
             module_scan_calls_fragment: self.module_scan_calls_fragment.load(Ordering::Relaxed),
@@ -594,20 +581,6 @@ impl PipelineMetrics {
             MetricStage::Internal => {
                 self.shader_modules_internal.fetch_add(1, Ordering::Relaxed);
             }
-        }
-    }
-
-    pub(crate) fn record_shader_module_cache_hit(&self) {
-        self.shader_module_cache_hits
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_shader_module_cache_miss(&self, evicted: u64) {
-        self.shader_module_cache_misses
-            .fetch_add(1, Ordering::Relaxed);
-        if evicted > 0 {
-            self.shader_module_cache_evictions
-                .fetch_add(evicted, Ordering::Relaxed);
         }
     }
 

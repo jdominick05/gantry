@@ -980,7 +980,6 @@ impl Drop for VkHost {
                 .unwrap_or_else(|poison| poison.into_inner());
             set.destroy(&self.context.device, &self.allocator);
         }
-        self.shader_module_cache.drain(&self.context.device);
         // Every pipeline is released above, so the synthetic RectList GS modules and shared layouts can go.
         drain_rect_list_gs_cache(&mut self.rect_list_gs_cache, &self.context.device);
         drain_pipeline_layouts(&mut self.pipeline_layouts, &self.context.device);

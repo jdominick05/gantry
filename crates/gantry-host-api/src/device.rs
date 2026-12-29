@@ -175,7 +175,7 @@ pub struct MemoryKindStats {
 /// 6. **Driver-internal memory cannot be measured directly.**
 ///    Drivers allocate additional memory internally that the host cannot
 ///    observe directly — including compiled pipeline binaries,
-///    `VkPipelineCache` storage, driver-retained copies of cached
+///    `VkPipelineCache` storage, driver-retained copies of kept
 ///    `VkShaderModule`s, command pool and command buffer backing memory,
 ///    descriptor pool metadata, swapchain images owned by the presentation
 ///    engine, and hidden compression or scratch buffers. The CPU-side object
@@ -230,10 +230,11 @@ pub struct HostMemoryStats {
     /// transient staging/scratch buffers. Subset of
     /// [`Self::live_buffer_requirements_bytes`]; excludes imported host memory.
     pub staging_and_upload_buffer_bytes: u64,
-    /// Number of currently cached `VkShaderModule` handles retained by the
-    /// host. Indirect proxy for unmeasurable driver-internal shader memory.
+    /// Number of `VkShaderModule` handles the host keeps between pipeline
+    /// creations. A module that lives only during a creation is not counted.
+    /// Indirect proxy for unmeasurable driver-internal shader memory.
     pub cached_shader_modules: u64,
-    /// Total input SPIR-V bytes from which the currently cached
+    /// Total input SPIR-V bytes from which the kept
     /// `VkShaderModule` handles were created (`words.len() * 4`). Does not
     /// directly measure the driver's internal representation size.
     pub cached_shader_module_spirv_bytes: u64,

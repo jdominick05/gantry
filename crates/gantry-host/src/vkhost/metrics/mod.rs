@@ -9,14 +9,15 @@
 //!   words is retained, so a hit is a hash computed outside the lock plus an
 //!   `O(1)` map lookup and LRU splice inside it. It is bounded by entry count
 //!   and a per-module word cap so giant single-use shaders neither thrash nor
-//!   bloat memory. [`ShaderModuleCache`] uses the same key and LRU structure.
+//!   bloat memory.
+//! - [`ScopedShaderModule`] is the `VkShaderModule` of one pipeline creation.
 //!   A 256-bit cryptographic digest makes an accidental key collision
 //!   computationally infeasible.
 
 mod lru;
 mod module_scan_cache;
 mod pipeline;
-mod shader_module_cache;
+mod shader_module;
 #[cfg(test)]
 mod tests;
 
@@ -29,8 +30,4 @@ pub(crate) use module_scan_cache::{
 };
 pub(crate) use pipeline::{MetricStage, PipelineKind, PipelineMetrics};
 pub use pipeline::{PipelineMetricsSnapshot, VK_CREATE_DURATION_BUCKETS};
-pub(crate) use shader_module_cache::{ShaderModuleCache, ShaderModuleLease};
-#[allow(unused_imports)]
-pub(crate) use shader_module_cache::{
-    DEFAULT_SHADER_MODULE_CACHE_MAX_ENTRIES, DEFAULT_SHADER_MODULE_CACHE_MAX_MODULE_WORDS,
-};
+pub(crate) use shader_module::ScopedShaderModule;

@@ -901,21 +901,20 @@ pub(crate) fn sampler_info(desc: &SamplerDescEx) -> GpuResult<vk::SamplerCreateI
         .border_color(border_color(desc.border)?))
 }
 
-/// One shader module and its entry point, guarded by a [`ShaderModuleLease`].
+/// One shader module and its entry point. The module lives as long as this,
+/// which is to the end of the pipeline creation that reads it.
 struct Stage<'a> {
-    lease: ShaderModuleLease<'a>,
+    module: ScopedShaderModule<'a>,
     name: CString,
 }
 
 impl Stage<'_> {
     fn module(&self) -> vk::ShaderModule {
-        self.lease.module()
+        self.module.handle()
     }
 }
 
-use super::metrics::{
-    MetricStage, PipelineKind, PipelineMetrics, ShaderModuleCache, ShaderModuleLease,
-};
+use super::metrics::{MetricStage, PipelineKind, PipelineMetrics, ScopedShaderModule};
 
 fn stage<'a>(
     device: &'a ash::Device,
@@ -923,15 +922,11 @@ fn stage<'a>(
     entry_point: &str,
     metric_stage: MetricStage,
     metrics: Option<&PipelineMetrics>,
-    shader_cache: Option<&'a ShaderModuleCache>,
 ) -> GpuResult<Stage<'a>> {
     let name =
         CString::new(entry_point).map_err(|_| GpuError::InvalidArgument("shader entry point"))?;
-    let lease = match shader_cache {
-        Some(cache) => cache.acquire(device, words, metric_stage, metrics)?,
-        None => ShaderModuleLease::create_uncached(device, words, metric_stage, metrics)?,
-    };
-    Ok(Stage { lease, name })
+    let module = ScopedShaderModule::create(device, words, metric_stage, metrics)?;
+    Ok(Stage { module, name })
 }
 
 /// A layout whose push range serves `stages`: the device's
@@ -1049,7 +1044,6 @@ pub(crate) fn create_compute(
     descriptor_buffer: bool,
     subgroup_plan: Option<SubgroupSizePlan>,
     metrics: Option<&PipelineMetrics>,
-    shader_cache: Option<&ShaderModuleCache>,
 ) -> GpuResult<VkPipeline> {
     let shader = stage(
         device,
@@ -1057,7 +1051,6 @@ pub(crate) fn create_compute(
         entry_point,
         MetricStage::Compute,
         metrics,
-        shader_cache,
     )?;
     let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
     let mut required_size = subgroup_plan.and_then(required_size_info);
@@ -1179,7 +1172,6 @@ pub(crate) fn create_graphics(
     outputs: Outputs,
     blends: Vec<bool>,
     metrics: Option<&PipelineMetrics>,
-    shader_cache: Option<&ShaderModuleCache>,
 ) -> GpuResult<VkPipeline> {
     let (words, entry_point, head_metric_stage) = match first {
         FirstStage::Vertex {
@@ -1195,7 +1187,6 @@ pub(crate) fn create_graphics(
         entry_point,
         head_metric_stage,
         metrics,
-        shader_cache,
     )?;
     let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
     let mut created: Vec<Variant> = Vec::with_capacity(variants.len());
@@ -1213,7 +1204,6 @@ pub(crate) fn create_graphics(
             layout,
             descriptor_buffer,
             metrics,
-            shader_cache,
         ) {
             Ok(pipeline) => created.push(Variant {
                 paths: variant.paths.clone(),
@@ -1328,7 +1318,6 @@ fn create_variant(
     layout: vk::PipelineLayout,
     descriptor_buffer: bool,
     metrics: Option<&PipelineMetrics>,
-    shader_cache: Option<&ShaderModuleCache>,
 ) -> GpuResult<vk::Pipeline> {
     let state = &variant.state;
     let frag_stage = if variant.wrapped {
@@ -1342,7 +1331,6 @@ fn create_variant(
         fragment_entry,
         frag_stage,
         metrics,
-        shader_cache,
     )?;
     let head_plan = match first {
         FirstStage::Vertex { subgroup_size, .. } | FirstStage::Mesh { subgroup_size, .. } => {
@@ -1533,7 +1521,6 @@ impl ClampDispatchPipeline {
         cache: vk::PipelineCache,
         descriptor_buffer: bool,
         metrics: Option<&PipelineMetrics>,
-        shader_cache: Option<&ShaderModuleCache>,
     ) -> GpuResult<Self> {
         let words = clamp_dispatch_spirv();
         let shader = stage(
@@ -1542,7 +1529,6 @@ impl ClampDispatchPipeline {
             "main",
             MetricStage::Internal,
             metrics,
-            shader_cache,
         )?;
         let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -1570,7 +1556,7 @@ impl ClampDispatchPipeline {
         // Lock scope: the caller in `record_draw.rs` holds the leaf
         // `clamp_dispatch` mutex across this one-time lazy init (so concurrent
         // first-time indirect draws initialize it once). No `roots`,
-        // `module_cache`, `shader_module_cache`, or `pipeline_layouts` lock is
+        // `module_cache` or `pipeline_layouts` lock is
         // held here.
         let guard = metrics.map(|m| m.begin_vk_create(PipelineKind::Compute));
         let created = unsafe { device.create_compute_pipelines(cache, &[info], None) };

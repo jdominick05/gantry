@@ -1034,7 +1034,6 @@ impl VkHost {
                     self.pipeline_cache,
                     self.context.features.descriptor_buffer,
                     Some(&self.metrics),
-                    Some(&self.shader_module_cache),
                 ) {
                     Ok(pipe) => {
                         self.allocator.ledger().record_compute_pipelines_created(1);

@@ -4126,7 +4126,7 @@ fn transfer_clears_and_resolve_on_vkhost() {
 }
 
 #[test]
-fn shader_module_cache_deduplicates_across_pipelines_and_entry_points() {
+fn shader_modules_are_not_kept_after_pipeline_creation() {
     let Some(index) = device() else {
         return;
     };
@@ -4276,60 +4276,50 @@ fn shader_module_cache_deduplicates_across_pipelines_and_entry_points() {
         .create_root_signature(&RootSignatureDesc::new(&params))
         .unwrap();
 
-    // 1. First compute pipeline (main_a): cache miss.
-    let c1 = vk
-        .create_compute_pipeline(&ComputePipelineDesc::new(
+    // Every creation makes its own module and destroys it before returning.
+    let kept = |vk: &VkHost| {
+        let stats = vk.memory_stats().expect("VkHost reports memory");
+        (
+            stats.cached_shader_modules,
+            stats.cached_shader_module_spirv_bytes,
+        )
+    };
+    let compute = |entry| {
+        vk.create_compute_pipeline(&ComputePipelineDesc::new(
             sig,
             ShaderDesc::new(
                 ShaderStage::Compute,
                 ShaderCode::Spirv(&compute_two_entries),
-                "main_a",
+                entry,
             ),
         ))
-        .unwrap();
-    let s1 = vk.pipeline_metrics();
-    assert_eq!(s1.shader_modules_total, 1);
-    assert_eq!(s1.shader_modules_compute, 1);
-    assert_eq!(s1.shader_module_cache_hits, 0);
-    assert_eq!(s1.shader_module_cache_misses, 1);
-    assert_eq!(s1.shader_module_cache_entries, 1);
-    assert_eq!(s1.shader_module_cache_evictions, 0);
+        .unwrap()
+    };
 
-    // 2. Second compute pipeline (main_a): cache hit.
-    let c2 = vk
-        .create_compute_pipeline(&ComputePipelineDesc::new(
-            sig,
-            ShaderDesc::new(
-                ShaderStage::Compute,
-                ShaderCode::Spirv(&compute_two_entries),
-                "main_a",
-            ),
-        ))
-        .unwrap();
-    let s2 = vk.pipeline_metrics();
-    assert_eq!(s2.shader_modules_total, 1);
-    assert_eq!(s2.shader_module_cache_hits, 1);
-    assert_eq!(s2.shader_module_cache_misses, 1);
-    assert_eq!(s2.shader_module_cache_entries, 1);
+    // The same words again, and then another entry point of them, after the
+    // first pipeline's module is gone.
+    let mut computes = Vec::new();
+    for (entry, total) in [("main_a", 1), ("main_a", 2), ("main_b", 3)] {
+        computes.push(compute(entry));
+        let metrics = vk.pipeline_metrics();
+        assert_eq!(metrics.shader_modules_total, total);
+        assert_eq!(metrics.shader_modules_compute, total);
+        assert_eq!(kept(&vk), (0, 0));
+    }
 
-    // 3. Third compute pipeline (main_b, same SPIR-V words, different entry point): cache hit!
-    let c3 = vk
-        .create_compute_pipeline(&ComputePipelineDesc::new(
-            sig,
-            ShaderDesc::new(
-                ShaderStage::Compute,
-                ShaderCode::Spirv(&compute_two_entries),
-                "main_b",
-            ),
-        ))
-        .unwrap();
-    let s3 = vk.pipeline_metrics();
-    assert_eq!(s3.shader_modules_total, 1);
-    assert_eq!(s3.shader_module_cache_hits, 2);
-    assert_eq!(s3.shader_module_cache_misses, 1);
-    assert_eq!(s3.shader_module_cache_entries, 1);
+    // Creations on several threads at once share no module.
+    computes.extend(std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| compute("main_a")))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+    }));
+    assert_eq!(vk.pipeline_metrics().shader_modules_total, 7);
+    assert_eq!(kept(&vk), (0, 0));
 
-    // 4. First graphics pipeline (VS + FS): two new misses.
     let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
     let g1 = vk
         .create_graphics_pipeline(&GraphicsPipelineDesc {
@@ -4349,15 +4339,13 @@ fn shader_module_cache_deduplicates_across_pipelines_and_entry_points() {
             sample_count: 1,
         })
         .unwrap();
-    let s4 = vk.pipeline_metrics();
-    assert_eq!(s4.shader_modules_total, 3);
-    assert_eq!(s4.shader_modules_vertex, 1);
-    assert_eq!(s4.shader_modules_fragment, 1);
-    assert_eq!(s4.shader_module_cache_hits, 2);
-    assert_eq!(s4.shader_module_cache_misses, 3);
-    assert_eq!(s4.shader_module_cache_entries, 3);
+    let metrics = vk.pipeline_metrics();
+    assert_eq!(metrics.shader_modules_total, 9);
+    assert_eq!(metrics.shader_modules_vertex, 1);
+    assert_eq!(metrics.shader_modules_fragment, 1);
+    assert_eq!(kept(&vk), (0, 0));
 
-    // 5. Second graphics pipeline with different raster state (same VS + FS words): two hits!
+    // The same VS and FS words under another raster state.
     let g2 = vk
         .create_graphics_pipeline(&GraphicsPipelineDesc {
             root_signature: sig,
@@ -4379,20 +4367,17 @@ fn shader_module_cache_deduplicates_across_pipelines_and_entry_points() {
             sample_count: 1,
         })
         .unwrap();
-    let s5 = vk.pipeline_metrics();
-    assert_eq!(s5.shader_modules_total, 3);
-    assert_eq!(s5.shader_modules_vertex, 1);
-    assert_eq!(s5.shader_modules_fragment, 1);
-    assert_eq!(s5.shader_module_cache_hits, 4);
-    assert_eq!(s5.shader_module_cache_misses, 3);
-    assert_eq!(s5.shader_module_cache_entries, 3);
-    assert_eq!(s5.shader_module_cache_evictions, 0);
+    let metrics = vk.pipeline_metrics();
+    assert_eq!(metrics.shader_modules_total, 11);
+    assert_eq!(metrics.shader_modules_vertex, 2);
+    assert_eq!(metrics.shader_modules_fragment, 2);
+    assert_eq!(kept(&vk), (0, 0));
 
     vk.destroy_graphics_pipeline(g2);
     vk.destroy_graphics_pipeline(g1);
-    vk.destroy_compute_pipeline(c3);
-    vk.destroy_compute_pipeline(c2);
-    vk.destroy_compute_pipeline(c1);
+    for pipeline in computes {
+        vk.destroy_compute_pipeline(pipeline);
+    }
     vk.destroy_root_signature(sig);
     drop(vk);
     assert_validation_clean(before);
