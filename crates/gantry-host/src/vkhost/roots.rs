@@ -929,6 +929,10 @@ impl<S: Copy> TextureSlots<S> {
     /// Free every slot retired at or below `completed`, a host-timeline
     /// value the GPU has finished. Returns the samplers whose last user that
     /// was, to destroy.
+    pub(crate) fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
     pub(crate) fn due(&mut self, completed: u64) -> Vec<S> {
         let (due, keep): (Vec<_>, Vec<_>) = self
             .retired

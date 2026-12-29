@@ -424,6 +424,10 @@ impl TextureSet {
         self.due(device, completed);
     }
 
+    pub(crate) fn has_retired(&self) -> bool {
+        self.slots.has_retired()
+    }
+
     /// Free the slots retired at or below `completed`, destroying each
     /// sampler whose last user that was.
     pub(crate) fn due(&mut self, device: &ash::Device, completed: u64) {
