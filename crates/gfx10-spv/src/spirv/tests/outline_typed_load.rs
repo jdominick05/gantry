@@ -514,3 +514,53 @@ fn outlined_rt_load_preserves_formats_dst_sel_oob_unbound_and_d16() {
     );
     assert_eq!(mem[&OUT], 0xCAFE_3C00);
 }
+
+#[test]
+fn rt_load_gives_each_output_the_component_its_dst_sel_names() {
+    let mut words = vec![vop1(1, 0, 0x80), vop1(1, 1, 0x80)];
+    words.extend(mubuf_format_off(
+        3,
+        4,
+        1,
+        4,
+        true,
+        false,
+        0,
+        crate::gfx10::NULL,
+    ));
+    for c in 0..4u32 {
+        words.extend(global_store(4 + c, 0, c * 4));
+    }
+    words.push(S_ENDPGM);
+    let module = emit_compute(&build(&words, false), &no_io(), 8, [1, 1, 1]).expect("emit");
+
+    // 8_UINT, 8_8_UINT, 32_32_32_UINT and 8_8_8_8_UINT: one to four stored components.
+    for (format, bytes, count) in [(5u32, 1u32, 1u32), (18, 1, 2), (72, 4, 3), (60, 1, 4)] {
+        let stride = bytes * count;
+        let stored: Vec<u32> = (0..count).map(|c| 11 + c).collect();
+        for first in 0..8u32 {
+            let selects: Vec<u32> = (0..4).map(|k| (first + k) % 8).collect();
+            let dst_sel = (0..4).fold(0, |word, k| word | (selects[k] << (3 * k)));
+            let mut mem = BTreeMap::new();
+            for (c, value) in stored.iter().enumerate() {
+                let at = BUF + u64::from(c as u32 * bytes);
+                put_bytes(&mut mem, at, &value.to_le_bytes()[..bytes as usize]);
+            }
+            eval_spirv(
+                &module.words,
+                &push_with_desc(vsharp(stride, 4, (format << 12) | dst_sel)),
+                &mut mem,
+            );
+            let want: Vec<u32> = selects
+                .iter()
+                .map(|&select| match select {
+                    1 => 1,
+                    4..=7 => stored.get(select as usize - 4).copied().unwrap_or(0),
+                    _ => 0,
+                })
+                .collect();
+            let got: Vec<u32> = (0..4u64).map(|i| mem[&(OUT + 4 * i)]).collect();
+            assert_eq!(got, want, "format {format} dst_sel {selects:?}");
+        }
+    }
+}

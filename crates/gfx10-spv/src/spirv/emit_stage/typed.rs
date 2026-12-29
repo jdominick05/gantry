@@ -945,28 +945,9 @@ impl StageEmit<'_> {
         let sub_raw = self.select(writer, u, is_1byte, sub1, sub2);
         let raw0 = self.select(writer, u, is_subword, sub_raw, dwords[0]);
 
-        let mut decoded = [0u32; 4];
-        for i in 0..4usize {
-            let dec = writer.id();
-            let call = [
-                u,
-                dec,
-                fns.decode,
-                raw0,
-                dwords[1],
-                dwords[2],
-                dwords[3],
-                class,
-                comp_bits[i],
-                comp_shift[i],
-                comp_dword[i],
-            ];
-            writer.op(OP_FUNCTION_CALL, &call);
-            let has_comp = self.compare(writer, OP_U_LESS_THAN, self.k(i as u32, at)?, row_comps);
-            let keep = self.logical_and(writer, valid_access, has_comp);
-            decoded[i] = self.select(writer, u, keep, dec, self.zero);
-        }
-
+        // Each output takes one stored component, the constant 0 or the constant 1, as
+        // `DST_SEL` names it. The component is chosen first and only that one decoded, so a
+        // caller that reads fewer than four outputs leaves the other decodes dead.
         let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, at)?);
         let mut final_32 = [0u32; 4];
         for k in 0..4u32 {
@@ -977,14 +958,30 @@ impl StageEmit<'_> {
             };
             let ds = self.binary(writer, OP_BITWISE_AND, ds_shifted, self.k(7, at)?);
             let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
-            let is4 = self.compare(writer, OP_I_EQUAL, ds, self.k(4, at)?);
+            // `DST_SEL` 4 to 7 name components 0 to 3.
+            let is_stored = self.compare(writer, OP_U_GREATER_THAN_EQUAL, ds, self.k(4, at)?);
             let is5 = self.compare(writer, OP_I_EQUAL, ds, self.k(5, at)?);
             let is6 = self.compare(writer, OP_I_EQUAL, ds, self.k(6, at)?);
             let is7 = self.compare(writer, OP_I_EQUAL, ds, self.k(7, at)?);
-            let mut val = self.select(writer, u, is7, decoded[3], self.zero);
-            val = self.select(writer, u, is6, decoded[2], val);
-            val = self.select(writer, u, is5, decoded[1], val);
-            val = self.select(writer, u, is4, decoded[0], val);
+            let chosen = |writer: &mut Writer, of: &[u32; 4]| -> u32 {
+                let last = self.select(writer, u, is7, of[3], of[0]);
+                let upper = self.select(writer, u, is6, of[2], last);
+                self.select(writer, u, is5, of[1], upper)
+            };
+            let bits = chosen(writer, &comp_bits);
+            let shift = chosen(writer, &comp_shift);
+            let dword = chosen(writer, &comp_dword);
+            let decoded = writer.id();
+            let call = [
+                u, decoded, fns.decode, raw0, dwords[1], dwords[2], dwords[3], class, bits, shift,
+                dword,
+            ];
+            writer.op(OP_FUNCTION_CALL, &call);
+            let component = self.binary(writer, OP_I_SUB, ds, self.k(4, at)?);
+            let has_comp = self.compare(writer, OP_U_LESS_THAN, component, row_comps);
+            let keep = self.logical_and(writer, valid_access, has_comp);
+            let stored = self.select(writer, u, keep, decoded, self.zero);
+            let mut val = self.select(writer, u, is_stored, stored, self.zero);
             val = self.select(writer, u, is1, sel_one, val);
             final_32[k as usize] = self.select(writer, u, bound, val, self.zero);
         }
