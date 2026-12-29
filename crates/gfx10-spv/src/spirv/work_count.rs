@@ -5,6 +5,8 @@
 pub(super) enum Work {
     /// A predecessor asked for its edge set where edge sets meet.
     EdgeSetLookups,
+    /// A map of the whole program's scalar definitions was built.
+    ScalarDefMaps,
 }
 
 #[cfg(not(test))]
@@ -13,7 +15,7 @@ pub(super) fn count(_: Work) {}
 
 #[cfg(test)]
 thread_local! {
-    static COUNTS: [std::cell::Cell<u64>; 1] = Default::default();
+    static COUNTS: [std::cell::Cell<u64>; 2] = Default::default();
 }
 
 #[cfg(test)]
