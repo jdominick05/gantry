@@ -933,6 +933,12 @@ pub(super) fn prepare_stage(
     for block in &program.blocks {
         for inst in &block.insts {
             let name = inst.name();
+            // The guarded accesses compare their base with 0.
+            if buffer_load_dwords(name) != 0
+                || (parse_global(name).is_some() && super::memory::base_only(inst))
+            {
+                u64_bits.push(0);
+            }
             if is_runtime_format(inst) {
                 uses_mubuf_helper_consts = true;
             }
