@@ -8,7 +8,7 @@ fn jobs() -> (Jobs, Arc<Mutex<Vec<u64>>>) {
     let queue = Arc::clone(&taken);
     let jobs = Jobs::start(Box::new(move |value, _| {
         queue.lock().unwrap().push(value);
-        Ok(())
+        Ok(Duration::ZERO)
     }))
     .unwrap();
     (jobs, taken)

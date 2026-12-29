@@ -30,7 +30,9 @@ use crate::resource::{
     BufferDesc, GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements,
     SubresourceRange, TextureDesc, TextureViewDesc,
 };
-use crate::sparse::{SparseMemoryStats, TextureTiling, TileMapping, TilePoolDesc};
+use crate::sparse::{
+    SparseMemoryStats, SparseTimingStats, TextureTiling, TileMapping, TilePoolDesc,
+};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
 use super::TraceError;
@@ -397,6 +399,10 @@ impl HostGpu for RecordingHost {
 
     fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats> {
         self.inner.sparse_memory_stats()
+    }
+
+    fn sparse_timing_stats(&self) -> GpuResult<SparseTimingStats> {
+        self.inner.sparse_timing_stats()
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> GpuResult<BufferId> {

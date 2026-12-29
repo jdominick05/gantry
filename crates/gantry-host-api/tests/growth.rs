@@ -359,6 +359,7 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
         "sparse textures",
     );
     unsupported(host.sparse_memory_stats(), "sparse textures");
+    unsupported(host.sparse_timing_stats(), "sparse textures");
 
     // Global barriers (RFC 0010), on every list kind, with a real barrier, a
     // narrower one and an empty slice: the default refuses all of them with
@@ -704,7 +705,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 51] = [
+const DEFAULTED: [&str; 52] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -773,6 +774,7 @@ const DEFAULTED: [&str; 51] = [
     "texture_tiling",
     "update_tile_mappings_fenced",
     "sparse_memory_stats",
+    "sparse_timing_stats",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether
