@@ -71,8 +71,8 @@ fn create_all(host: &VkHost, args: &Args) -> Result<usize> {
     for set in 0..u64::from(args.sets) {
         let seed = |stage: u64| args.seed.wrapping_mul(1_000_003) ^ (set << 8 | stage);
         let compute = shaders::compute_alone(seed(0), args.ops)?;
-        let vertex = shaders::vertex(seed(1), args.ops)?;
-        let fragment = shaders::fragment(seed(2), args.ops)?;
+        let vertex = shaders::vertex(seed(1), args.ops, true)?;
+        let fragment = shaders::fragment(seed(2), args.ops, true)?;
         let shader = |stage, words| ShaderDesc::new(stage, ShaderCode::Spirv(words), "main");
         host.create_compute_pipeline(&ComputePipelineDesc::new(
             root,
@@ -98,7 +98,7 @@ fn create_all(host: &VkHost, args: &Args) -> Result<usize> {
             created += 1;
         }
         if mesh {
-            let head = shaders::mesh(seed(3), args.ops)?;
+            let head = shaders::mesh(seed(3), args.ops, true)?;
             host.create_mesh_pipeline(&MeshPipelineDesc {
                 root_signature: root,
                 task: None,
@@ -118,6 +118,8 @@ fn create_all(host: &VkHost, args: &Args) -> Result<usize> {
 
 pub fn run(args: &Args) -> Result<()> {
     let store = Arc::new(Memory::default());
+    // What the first host looked up: the second has to find all of it.
+    let mut first = 0;
     for round in 1..=2 {
         let context = Context::new(args.validation, args.device, None)?;
         let host = VkHost::new(context).map_err(|error| anyhow!("VkHost: {error}"))?;
@@ -138,7 +140,12 @@ pub fn run(args: &Args) -> Result<()> {
         println!(
             "[pipebin] arm=host round={round} pipelines={created} hits={hits} misses={misses} saved={saved} refused={refused}"
         );
-        if round == 2 && (misses > 0 || refused > 0) {
+        if round == 1 {
+            first = hits + misses;
+            if first < created || saved != misses {
+                bail!("not every pipeline was looked up and captured");
+            }
+        } else if hits != first || misses > 0 || saved > 0 || refused > 0 {
             bail!("the second host did not find every pipeline");
         }
     }

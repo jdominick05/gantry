@@ -29,7 +29,7 @@ fn words(source: &str) -> Result<Vec<u32>> {
         naga::front::wgsl::parse_str(source).map_err(|error| anyhow!("wgsl parse: {error}"))?;
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::MESH_SHADER,
+        naga::valid::Capabilities::MESH_SHADER | naga::valid::Capabilities::IMMEDIATES,
     )
     .validate(&module)
     .map_err(|error| anyhow!("wgsl validate: {error:?}"))?;
@@ -61,16 +61,27 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
     ))
 }
 
-/// A compute shader with no resource at all, for a host whose bindings follow
-/// its own rules.
+/// What a host asks of every stage: the push block of its root signature, which
+/// is one `u32` for a signature without parameters, and no descriptor binding.
+/// The declaration, and a read that keeps it; both empty for the other arms.
+fn root(rooted: bool) -> (&'static str, &'static str) {
+    if rooted {
+        ("var<immediate> root: u32;\n", "  x = x + f32(root);\n")
+    } else {
+        ("", "")
+    }
+}
+
+/// A compute shader for a host.
 pub fn compute_alone(seed: u64, ops: u32) -> Result<Vec<u32>> {
     let body = body(seed, ops);
+    let (declaration, read) = root(true);
     words(&format!(
-        "@compute @workgroup_size(64)
+        "{declaration}@compute @workgroup_size(64)
 fn main(@builtin(local_invocation_index) i: u32) {{
   var x = f32(i);
   var y = 0.5;
-{body}}}"
+{read}{body}}}"
     ))
 }
 
@@ -79,15 +90,16 @@ const VARYINGS: &str = "struct Out {
   @location(0) colour: vec4<f32>,
 }";
 
-pub fn vertex(seed: u64, ops: u32) -> Result<Vec<u32>> {
+pub fn vertex(seed: u64, ops: u32, rooted: bool) -> Result<Vec<u32>> {
     let body = body(seed, ops);
+    let (declaration, read) = root(rooted);
     words(&format!(
         "{VARYINGS}
-@vertex
+{declaration}@vertex
 fn main(@builtin(vertex_index) i: u32) -> Out {{
   var x = f32(i);
   var y = f32(i * 7u);
-{body}  var out: Out;
+{read}{body}  var out: Out;
   out.position = vec4<f32>(x, y, 0.5, 1.0);
   out.colour = vec4<f32>(x, y, x * y, 1.0);
   return out;
@@ -95,39 +107,62 @@ fn main(@builtin(vertex_index) i: u32) -> Out {{
     ))
 }
 
-pub fn fragment(seed: u64, ops: u32) -> Result<Vec<u32>> {
+pub fn fragment(seed: u64, ops: u32, rooted: bool) -> Result<Vec<u32>> {
     let body = body(seed, ops);
+    let (declaration, read) = root(rooted);
     words(&format!(
-        "@fragment
+        "{declaration}@fragment
 fn main(@location(0) colour: vec4<f32>) -> @location(0) vec4<f32> {{
   var x = colour.x;
   var y = colour.y;
-{body}  return vec4<f32>(x, y, colour.z, colour.w);
+{read}{body}  return vec4<f32>(x, y, colour.z, colour.w);
 }}"
     ))
 }
 
-/// `words` without `Offset` and `ArrayStride`. naga puts them on the types of a
-/// mesh shader's Workgroup variable, which Vulkan refuses; this module has no
-/// buffer or push constant that needs them.
+/// The instructions after the header, each with its opcode.
+fn instructions(words: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
+    let mut rest = &words[5..];
+    std::iter::from_fn(move || {
+        let first = *rest.first()?;
+        let (instruction, after) = rest.split_at(((first >> 16) as usize).clamp(1, rest.len()));
+        rest = after;
+        Some((first & 0xFFFF, instruction))
+    })
+}
+
+/// `words` without `ArrayStride`, and without `Offset` outside the push block.
+/// naga puts them on the types of a mesh shader's Workgroup variable, which
+/// Vulkan refuses, and a push block needs them.
 fn without_layout_decorations(words: &[u32]) -> Vec<u32> {
+    // `OpVariable` in the PushConstant class, then what its `OpTypePointer`
+    // points at.
+    let pointers: Vec<u32> = instructions(words)
+        .filter(|(opcode, operands)| *opcode == 59 && operands.get(3) == Some(&9))
+        .filter_map(|(_, operands)| operands.get(1).copied())
+        .collect();
+    let blocks: Vec<u32> = instructions(words)
+        .filter(|(opcode, operands)| {
+            *opcode == 32 && operands.get(1).is_some_and(|id| pointers.contains(id))
+        })
+        .filter_map(|(_, operands)| operands.get(3).copied())
+        .collect();
     let mut kept = words[..5].to_vec();
-    let mut at = 5;
-    while at < words.len() {
-        let (length, opcode) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
-        let instruction = &words[at..at + length.max(1)];
+    for (opcode, instruction) in instructions(words) {
         let layout = (opcode == 71 && instruction.get(2) == Some(&6))
-            || (opcode == 72 && instruction.get(3) == Some(&35));
+            || (opcode == 72
+                && instruction.get(3) == Some(&35)
+                && !instruction.get(1).is_some_and(|id| blocks.contains(id)));
         if !layout {
             kept.extend_from_slice(instruction);
         }
-        at += instruction.len();
     }
     kept
 }
 
-pub fn mesh(seed: u64, ops: u32) -> Result<Vec<u32>> {
+pub fn mesh(seed: u64, ops: u32, rooted: bool) -> Result<Vec<u32>> {
     let body = body(seed, ops);
+    let (declaration, read) = root(rooted);
     let module = words(&format!(
         "enable wgpu_mesh_shader;
 {VARYINGS}
@@ -140,12 +175,12 @@ struct Meshlet {{
   @builtin(vertex_count) vertex_count: u32,
   @builtin(primitive_count) primitive_count: u32,
 }}
-var<workgroup> meshlet: Meshlet;
+{declaration}var<workgroup> meshlet: Meshlet;
 @mesh(meshlet) @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
   var x = f32(id.x);
   var y = 0.5;
-{body}  meshlet.vertex_count = 3u;
+{read}{body}  meshlet.vertex_count = 3u;
   meshlet.primitive_count = 1u;
   meshlet.vertices[0].position = vec4<f32>(x, y, 0.5, 1.0);
   meshlet.vertices[0].colour = vec4<f32>(x, y, 0.0, 1.0);
@@ -165,7 +200,18 @@ mod tests {
 
     #[test]
     fn every_stage_compiles_and_the_seed_changes_the_words() {
-        for stage in [compute, vertex, fragment, mesh] {
+        type Stage = fn(u64, u32) -> Result<Vec<u32>>;
+        let stages: [Stage; 8] = [
+            compute,
+            compute_alone,
+            |seed, ops| vertex(seed, ops, false),
+            |seed, ops| vertex(seed, ops, true),
+            |seed, ops| fragment(seed, ops, false),
+            |seed, ops| fragment(seed, ops, true),
+            |seed, ops| mesh(seed, ops, false),
+            |seed, ops| mesh(seed, ops, true),
+        ];
+        for stage in stages {
             let first = stage(1, 3).expect("the shader compiles");
             assert_eq!(first[0], 0x0723_0203);
             assert_ne!(first, stage(2, 3).expect("the shader compiles"));

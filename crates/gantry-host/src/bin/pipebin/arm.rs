@@ -261,13 +261,13 @@ fn generate(args: &Args, mesh: bool) -> Result<Vec<Group>> {
                 |stage: u64| args.seed.wrapping_mul(1_000_003) ^ (k << 40 | set << 8 | stage);
             let head = match kind {
                 Kind::Compute => shaders::compute(seed(0), args.ops)?,
-                Kind::Graphics => shaders::vertex(seed(1), args.ops)?,
-                Kind::Mesh => shaders::mesh(seed(2), args.ops)?,
+                Kind::Graphics => shaders::vertex(seed(1), args.ops, false)?,
+                Kind::Mesh => shaders::mesh(seed(2), args.ops, false)?,
             };
             let pipelines = |fragment: u64| -> Result<Rc<Shaders>> {
                 let mut stages = vec![head.clone()];
                 if kind != Kind::Compute {
-                    stages.push(shaders::fragment(seed(16 + fragment), args.ops)?);
+                    stages.push(shaders::fragment(seed(16 + fragment), args.ops, false)?);
                 }
                 Ok(Rc::new(Shaders { kind, stages }))
             };
@@ -496,6 +496,10 @@ impl Run<'_> {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub fn run(args: &Args, arm: &str, file: &Path) -> Result<()> {
     let context = Context::new(args.validation, args.device, None)?;
     let Some(properties) = context.features.pipeline_binaries else {
@@ -517,7 +521,7 @@ pub fn run(args: &Args, arm: &str, file: &Path) -> Result<()> {
             properties.compressed_data,
         );
     }
-    let generated = generate(args, context.features.mesh_shader)?;
+    let mut generated = generate(args, context.features.mesh_shader)?;
     let cache = if arm == "shared" {
         // SAFETY: a live device.
         unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }?
@@ -543,6 +547,24 @@ pub fn run(args: &Args, arm: &str, file: &Path) -> Result<()> {
             run.out = Some(BufWriter::new(File::create(file)?));
         }
         "replay" => run.input = Some(Records::open(file)?),
+        // Creates nothing. With one seed on two devices, equal lines mean one
+        // store serves both.
+        "keys" => {
+            println!(
+                "[pipebin] arm=keys device={} global_key={}",
+                context.name,
+                hex(run.binaries.global_key()?.as_bytes()),
+            );
+            for group in &generated {
+                let key = run.key(&group.sets[0][0])?;
+                println!(
+                    "[pipebin] arm=keys kind={} pipeline_key={}",
+                    group.label,
+                    hex(key.as_bytes()),
+                );
+            }
+            generated.clear();
+        }
         other => bail!("unknown arm {other}"),
     }
     let memory = || private_mib().unwrap_or(f64::NAN);

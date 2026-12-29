@@ -17,6 +17,9 @@
 //! and mesh shaders in five states, and in the `SameHead` groups one first
 //! stage with five fragment shaders.
 //!
+//! `--arm keys --seed 1 --file unused` prints the global key and one pipeline
+//! key per group, to compare two devices.
+//!
 //! The last arm, `host`, goes through `VkHost` with a store in memory: a second
 //! host must find every pipeline the first one captured.
 
