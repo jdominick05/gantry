@@ -23,6 +23,7 @@ use super::draws::{
 };
 use super::pipelines::{push, ClampDispatchPipeline, TextureSetBinder, VkPipeline};
 use super::placed::VkBuffer;
+use super::pool_cache::{CMD_BASE_BYTES, CMD_RENDER_PASS_BYTES};
 use super::roots::{self, BoundPipeline, Roots};
 use super::tables::BufferTable;
 use super::textures::{a8_path, TextureTable};
@@ -233,6 +234,7 @@ impl VkHost {
             };
             unsafe { device.cmd_clear_attachments(vk_list.cmd, &[attachment], &[rect]) };
             entry.list.uses(&used);
+            entry.list.note_recorded_bytes(CMD_BASE_BYTES);
             return Ok(());
         }
         let image_view = textures.view(view)?.1.view;
@@ -285,6 +287,7 @@ impl VkHost {
         unsafe { device.cmd_end_rendering(vk_list.cmd) };
         let used = [Used::View(view), Used::Texture(found.view.texture)];
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_RENDER_PASS_BYTES);
         Ok(())
     }
 
@@ -383,6 +386,9 @@ impl VkHost {
             }
         }
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(
+            CMD_BASE_BYTES.saturating_add((vertex.len() as u64).saturating_mul(64)),
+        );
         Ok(())
     }
 
@@ -624,6 +630,9 @@ impl VkHost {
             }
         }
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(
+            CMD_BASE_BYTES.saturating_add((vertex.len() as u64).saturating_mul(64)),
+        );
         Ok(())
     }
 
@@ -804,6 +813,9 @@ impl VkHost {
             a8::pass_paths_slots(color_descs.iter().map(Option::as_ref), &self.features.a8);
         entry.list.draw.pass = Some(plan.pass);
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(
+            CMD_RENDER_PASS_BYTES.saturating_add((colors.len() as u64).saturating_mul(64)),
+        );
         Ok(())
     }
 
@@ -823,6 +835,7 @@ impl VkHost {
             return Err(GpuError::InvalidArgument("no render pass is active"));
         }
         unsafe { self.context.device.cmd_end_rendering(vk_list.cmd) };
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -845,6 +858,9 @@ impl VkHost {
         let device = &self.context.device;
         unsafe { device.cmd_set_viewport_with_count(vk_list.cmd, &viewports) };
         entry.list.draw.viewports = viewports.len() as u32;
+        entry
+            .list
+            .note_recorded_bytes((viewports.len() as u64).saturating_mul(64));
         Ok(())
     }
 
@@ -866,6 +882,9 @@ impl VkHost {
         let device = &self.context.device;
         unsafe { device.cmd_set_scissor_with_count(vk_list.cmd, &scissors) };
         entry.list.draw.scissors = scissors.len() as u32;
+        entry
+            .list
+            .note_recorded_bytes((scissors.len() as u64).saturating_mul(64));
         Ok(())
     }
 
@@ -918,7 +937,7 @@ impl VkHost {
 
     pub(super) fn dispatch_now(&self, list: CommandListId, args: DispatchArgs) -> GpuResult<()> {
         let entry_arc = self.list_entry(list)?;
-        let entry = lock_list_live(&entry_arc)?;
+        let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
         if entry.list.kind != CommandListKind::Compute {
             return Err(WRONG_KIND);
@@ -938,6 +957,7 @@ impl VkHost {
             binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
         }
         unsafe { device.cmd_dispatch(vk_list.cmd, args.x, args.y, args.z) };
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -974,6 +994,7 @@ impl VkHost {
         }
         unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, plan.offset) };
         entry.list.uses(&[Used::Buffer(plan.buffer)]);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -1122,6 +1143,9 @@ impl VkHost {
             }
         }
         entry.list.uses(&used);
+        entry
+            .list
+            .note_recorded_bytes(u64::from(plan.count).saturating_mul(CMD_BASE_BYTES));
         Ok(())
     }
 
@@ -1187,6 +1211,7 @@ impl VkHost {
         unsafe { device.cmd_end_rendering(vk_list.cmd) };
         let used = [Used::View(view), Used::Texture(found.view.texture)];
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_RENDER_PASS_BYTES);
         Ok(())
     }
 }

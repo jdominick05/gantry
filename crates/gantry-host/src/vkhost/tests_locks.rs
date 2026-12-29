@@ -10,19 +10,20 @@
 
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ash::vk;
-use gantry_host_api::command::{CommandListKind, SubmitDesc};
+use gantry_host_api::command::{BufferCopy, BufferRange, CommandListKind, SubmitDesc};
 use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind};
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
     TextureViewDesc,
 };
-use gantry_host_api::{GpuError, HostGpu};
+use gantry_host_api::{CommandListId, GpuError, HostGpu};
 
 use super::heaps::buffer_record;
-use super::tables::write_set;
+use super::pool_cache::{PoolCacheLimits, PoolKey, CMD_BASE_BYTES, POOL_BASE_BYTES};
+use super::tables::{lock_list, write_set};
 use super::{A8Hook, VkHost, VkTexture};
 use crate::context::{validation_errors, Context};
 use crate::resources::MemoryKind;
@@ -1067,6 +1068,854 @@ fn texture_view_slots_are_the_indexes_in_the_heap_records() {
     assert_eq!(host.texture_view_slots(view), Err(GpuError::InvalidHandle));
     host.destroy_descriptor_heap(heap);
     host.destroy_texture(texture);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+fn raw_pool_of(host: &VkHost, list: CommandListId) -> vk::CommandPool {
+    let entry_arc = host.list_entry(list).expect("live command list");
+    let entry = lock_list(&entry_arc);
+    entry.list.payload.pool
+}
+
+fn peak_bytes_of(host: &VkHost, list: CommandListId) -> u64 {
+    let entry_arc = host.list_entry(list).expect("live command list");
+    let entry = lock_list(&entry_arc);
+    entry.list.payload.peak_bytes
+}
+
+#[test]
+fn command_pool_is_reused_after_completion_and_never_before() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    let start = host.memory_stats().unwrap();
+
+    let src = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
+        .unwrap();
+    let dst = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Readback))
+        .unwrap();
+    let pattern: [u8; 16] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01,
+    ];
+    let mut map = host.map_buffer(src, 0, 16).unwrap();
+    map.write(0, &pattern).unwrap();
+    host.unmap_buffer(map);
+
+    let copy = BufferCopy::new(BufferRange::new(src, 0, 16), dst, 0);
+    let copy_key = PoolKey::List {
+        family: host.context.family,
+        kind: CommandListKind::Copy,
+    };
+
+    // Submit `list1` gated behind `gate`, then destroy it while still in flight.
+    let gate = host.create_fence(0).unwrap();
+    let done = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    host.fences_write().schedule_for_test(gate, 1);
+
+    let list1 = host.create_command_list(CommandListKind::Copy).unwrap();
+    let pool1 = raw_pool_of(&host, list1);
+    host.begin_command_list(list1).unwrap();
+    host.copy_buffer(list1, &copy).unwrap();
+    host.end_command_list(list1).unwrap();
+    host.submit(
+        &SubmitDesc::new(&[list1])
+            .waiting_on(gate, 1)
+            .signalling(done, 1),
+    )
+    .unwrap();
+
+    // Destroying an in-flight list invalidates its handle immediately while
+    // keeping its pool alive in `in_flight` until the GPU finishes.
+    host.destroy_command_list(list1);
+    assert_eq!(host.begin_command_list(list1), Err(GpuError::InvalidHandle));
+    assert_eq!(host.command_pools_lock().in_flight_count(), 1);
+    assert_eq!(host.command_pools_lock().ready_count(), 0);
+
+    // Creating a new list of the same kind BEFORE completion must NOT reuse `pool1`.
+    let list2 = host.create_command_list(CommandListKind::Copy).unwrap();
+    let pool2 = raw_pool_of(&host, list2);
+    assert_ne!(pool2, pool1, "in-flight pool must never be reused early");
+    assert_eq!(host.command_pools_lock().in_flight_count(), 1);
+    assert_eq!(validation_errors() - before, 0);
+
+    // Let `list1` complete on the GPU.
+    let signal_info = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+    drop(gate_sem);
+    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
+
+    // The next Copy list now reclaims and reuses `pool1`.
+    let list3 = host.create_command_list(CommandListKind::Copy).unwrap();
+    let pool3 = raw_pool_of(&host, list3);
+    assert_eq!(pool3, pool1, "finished pool must be reused for same kind");
+    assert_eq!(host.command_pools_lock().in_flight_count(), 0);
+
+    // Record and run a copy through the reused pool and check readback.
+    host.begin_command_list(list3).unwrap();
+    host.copy_buffer(list3, &copy).unwrap();
+    host.end_command_list(list3).unwrap();
+    host.submit(&SubmitDesc::new(&[list3]).signalling(done, 2))
+        .unwrap();
+    host.wait_fence(done, 2, Some(10_000_000_000)).unwrap();
+
+    let mut readback = [0u8; 16];
+    let mut map = host.map_buffer(dst, 0, 16).unwrap();
+    map.read(0, &mut readback).unwrap();
+    host.unmap_buffer(map);
+    assert_eq!(readback, pattern);
+
+    // Destroying finished `list3` returns `pool1` to the Copy ready bucket.
+    host.destroy_command_list(list3);
+    assert_eq!(host.command_pools_lock().ready_count_for(copy_key), 1);
+
+    // A Graphics list must NOT take a pool from the Copy bucket.
+    let gfx = host.create_command_list(CommandListKind::Graphics).unwrap();
+    let pool_gfx = raw_pool_of(&host, gfx);
+    assert_ne!(pool_gfx, pool1);
+    assert_eq!(host.command_pools_lock().ready_count_for(copy_key), 1);
+
+    // Another Copy list pops `pool1` right back out of the Copy bucket.
+    let list4 = host.create_command_list(CommandListKind::Copy).unwrap();
+    assert_eq!(raw_pool_of(&host, list4), pool1);
+    assert_eq!(host.command_pools_lock().ready_count_for(copy_key), 0);
+
+    // Lists 1, 2 and the graphics list made a pool each; 3 and 4 took the first.
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_created - start.command_pools_created, 3);
+    assert_eq!(stats.live_command_pools - start.live_command_pools, 3);
+    assert_eq!(stats.command_pools_reused - start.command_pools_reused, 2);
+    assert_eq!(stats.command_pools_in_flight, 0);
+    assert_eq!(
+        stats.command_pools_cached,
+        host.command_pools_lock().ready_count() as u64
+    );
+
+    host.destroy_command_list(list4);
+    host.destroy_command_list(gfx);
+    host.destroy_command_list(list2);
+    host.destroy_fence(done);
+    host.destroy_fence(gate);
+    host.destroy_buffer(dst);
+    host.destroy_buffer(src);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn command_pool_cache_count_and_large_list_bounds_hold() {
+    if std::env::var("GANTRY_VKHOST_CONFORMANCE").as_deref() != Ok("1") {
+        println!("SKIPPED: GANTRY_VKHOST_CONFORMANCE is not 1; the lock tests did not run");
+        return;
+    }
+    let device = std::env::var("GANTRY_VKHOST_DEVICE")
+        .ok()
+        .map(|index| index.parse().expect("GANTRY_VKHOST_DEVICE is an index"))
+        .or(Some(0));
+    let _guard = DEVICE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let before = validation_errors();
+    let context = Context::new(true, device, None).expect("a headless Vulkan device");
+    let mut host = VkHost::new(context).expect("a VkHost");
+
+    let custom = PoolCacheLimits {
+        max_per_bucket: 3,
+        max_internal: 1,
+        max_total_pools: 4,
+        max_total_bytes: 4 * POOL_BASE_BYTES,
+        trim_bytes: 4 * CMD_BASE_BYTES,
+        discard_bytes: 16 * CMD_BASE_BYTES,
+    };
+    host.pool_cache_limits = custom;
+    host.command_pools_lock().set_limits(custom);
+
+    let copy_key = PoolKey::List {
+        family: host.context.family,
+        kind: CommandListKind::Copy,
+    };
+    let gfx_key = PoolKey::List {
+        family: host.context.family,
+        kind: CommandListKind::Graphics,
+    };
+
+    // 1. Per-bucket count bound holds when many idle Copy lists are destroyed.
+    let copy_lists: Vec<_> = (0..8)
+        .map(|_| host.create_command_list(CommandListKind::Copy).unwrap())
+        .collect();
+    for list in copy_lists {
+        host.destroy_command_list(list);
+    }
+    {
+        let cache = host.command_pools_lock();
+        assert_eq!(cache.ready_count_for(copy_key), custom.max_per_bucket);
+        assert!(cache.ready_count() <= custom.max_total_pools);
+        assert!(cache.ready_bytes() <= custom.max_total_bytes);
+    }
+
+    // 2. Global count & byte bounds hold across multiple kinds.
+    let gfx_lists: Vec<_> = (0..5)
+        .map(|_| host.create_command_list(CommandListKind::Graphics).unwrap())
+        .collect();
+    for list in gfx_lists {
+        host.destroy_command_list(list);
+    }
+    {
+        let cache = host.command_pools_lock();
+        assert_eq!(cache.ready_count_for(gfx_key), custom.max_per_bucket);
+        assert!(cache.ready_count() <= custom.max_total_pools);
+        assert!(cache.ready_bytes() <= custom.max_total_bytes);
+    }
+
+    // Drain ready pools so the trim and discard checks run on an empty bucket.
+    host.drain_ready_command_pools();
+    assert_eq!(host.command_pools_lock().ready_count(), 0);
+
+    let src = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
+        .unwrap();
+    let dst = host
+        .create_buffer(&BufferDesc::new(256, BufferUsage::STAGING).in_memory(MemoryClass::Device))
+        .unwrap();
+    // Each copy of a list writes its own bytes, so none needs a barrier.
+    let copy = |index: u64| BufferCopy::new(BufferRange::new(src, 0, 8), dst, index * 8);
+    let fence = host.create_fence(0).unwrap();
+
+    // 3. Medium list (>= trim_bytes, < discard_bytes): trimmed on recycle, kept
+    //    in cache with peak_bytes reset to 0.
+    let med = host.create_command_list(CommandListKind::Copy).unwrap();
+    let med_pool = raw_pool_of(&host, med);
+    host.begin_command_list(med).unwrap();
+    for index in 0..6 {
+        host.copy_buffer(med, &copy(index)).unwrap();
+    }
+    host.end_command_list(med).unwrap();
+    host.submit(&SubmitDesc::new(&[med]).signalling(fence, 1))
+        .unwrap();
+    host.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+    host.destroy_command_list(med);
+    assert_eq!(host.command_pools_lock().ready_count_for(copy_key), 1);
+
+    let reused_med = host.create_command_list(CommandListKind::Copy).unwrap();
+    assert_eq!(raw_pool_of(&host, reused_med), med_pool);
+    assert_eq!(peak_bytes_of(&host, reused_med), 0);
+    host.begin_command_list(reused_med).unwrap();
+    host.copy_buffer(reused_med, &copy(6)).unwrap();
+    host.end_command_list(reused_med).unwrap();
+    host.submit(&SubmitDesc::new(&[reused_med]).signalling(fence, 2))
+        .unwrap();
+    host.wait_fence(fence, 2, Some(10_000_000_000)).unwrap();
+    host.destroy_command_list(reused_med);
+    host.drain_ready_command_pools();
+
+    // 4. Very large list (>= discard_bytes): destroyed outright rather than kept.
+    let big = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(big).unwrap();
+    for index in 7..27 {
+        host.copy_buffer(big, &copy(index)).unwrap();
+    }
+    host.end_command_list(big).unwrap();
+    host.submit(&SubmitDesc::new(&[big]).signalling(fence, 3))
+        .unwrap();
+    host.wait_fence(fence, 3, Some(10_000_000_000)).unwrap();
+    host.destroy_command_list(big);
+    assert_eq!(
+        host.command_pools_lock().ready_count_for(copy_key),
+        0,
+        "oversized pool must be destroyed rather than cached"
+    );
+
+    host.destroy_fence(fence);
+    host.destroy_buffer(dst);
+    host.destroy_buffer(src);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn list_lifecycle_and_invalid_submit_do_not_wait_for_submission_lock() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    let src = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
+        .unwrap();
+    let dst = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Device))
+        .unwrap();
+    let dead_buf = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Device))
+        .unwrap();
+
+    // Hold `submission` across the entire worker thread execution.
+    let held = host.submission();
+    let other = Arc::clone(&host);
+    finishes(
+        "create, begin, record, end, reset, destroy, and invalid submit",
+        move || {
+            let list = other.create_command_list(CommandListKind::Copy).unwrap();
+            other.begin_command_list(list).unwrap();
+            other
+                .copy_buffer(list, &BufferCopy::new(BufferRange::new(src, 0, 16), dst, 0))
+                .unwrap();
+            // Submitting an open list must fail without waiting for `submission`.
+            assert_eq!(
+                other.submit(&SubmitDesc::new(&[list])),
+                Err(GpuError::InvalidArgument("command list is not closed"))
+            );
+            other.end_command_list(list).unwrap();
+            // Duplicate list must fail without waiting for `submission`.
+            assert_eq!(
+                other.submit(&SubmitDesc::new(&[list, list])),
+                Err(GpuError::InvalidArgument(
+                    "duplicate command list in submission",
+                ))
+            );
+            // Reset and destroy must finish without waiting for `submission`.
+            other.reset_command_list(list).unwrap();
+            other.destroy_command_list(list);
+            // Stale list must fail without waiting for `submission`.
+            assert_eq!(
+                other.submit(&SubmitDesc::new(&[list])),
+                Err(GpuError::InvalidHandle)
+            );
+            // A list referencing a destroyed buffer must fail without waiting for `submission`.
+            let list_dead = other.create_command_list(CommandListKind::Copy).unwrap();
+            other.begin_command_list(list_dead).unwrap();
+            other
+                .copy_buffer(
+                    list_dead,
+                    &BufferCopy::new(BufferRange::new(src, 0, 16), dead_buf, 0),
+                )
+                .unwrap();
+            other.end_command_list(list_dead).unwrap();
+            other.destroy_buffer(dead_buf);
+            assert_eq!(
+                other.submit(&SubmitDesc::new(&[list_dead])),
+                Err(GpuError::InvalidHandle)
+            );
+            other.destroy_command_list(list_dead);
+        },
+    );
+    drop(held);
+
+    host.destroy_buffer(dst);
+    host.destroy_buffer(src);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+/// A submit checks its lists before it takes the submission lock. An object
+/// destroyed after that check is not covered by any committed value, so the
+/// submit has to look again under the lock.
+#[test]
+fn a_destroy_between_the_check_and_the_submission_lock_refuses_the_submit() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    let src = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
+        .unwrap();
+    let dst = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Device))
+        .unwrap();
+    let list = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(list).unwrap();
+    host.copy_buffer(list, &BufferCopy::new(BufferRange::new(src, 0, 16), dst, 0))
+        .unwrap();
+    host.end_command_list(list).unwrap();
+
+    let held = host.submission();
+    let other = Arc::clone(&host);
+    let submit = std::thread::spawn(move || other.submit(&SubmitDesc::new(&[list])));
+    // The submit keeps the list locked from its first check to its end.
+    let entry = host.list_entry(list).unwrap();
+    let start = std::time::Instant::now();
+    while entry.try_lock().is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no submit began");
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    host.destroy_buffer(dst);
+    drop(held);
+    assert_eq!(submit.join().unwrap(), Err(GpuError::InvalidHandle));
+
+    host.destroy_command_list(list);
+    host.destroy_buffer(src);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn many_threads_create_record_submit_and_destroy_lists_concurrently() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    const THREADS: usize = 4;
+    const ITERS: usize = 64;
+    let start = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+
+    for tid in 0..THREADS {
+        let host = Arc::clone(&host);
+        let start = Arc::clone(&start);
+        handles.push(std::thread::spawn(move || {
+            let src = host
+                .create_buffer(
+                    &BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload),
+                )
+                .unwrap();
+            let dst = host
+                .create_buffer(
+                    &BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Readback),
+                )
+                .unwrap();
+            let fence = host.create_fence(0).unwrap();
+            let copy = BufferCopy::new(BufferRange::new(src, 0, 8), dst, 0);
+            let kind = if tid % 2 == 0 {
+                CommandListKind::Copy
+            } else {
+                CommandListKind::Graphics
+            };
+
+            start.wait();
+            for iter in 1..=ITERS {
+                let tag = ((tid as u64) << 32) | (iter as u64);
+                let mut map = host.map_buffer(src, 0, 8).unwrap();
+                map.write(0, &tag.to_le_bytes()).unwrap();
+                host.unmap_buffer(map);
+
+                let list = host.create_command_list(kind).unwrap();
+                host.begin_command_list(list).unwrap();
+                host.copy_buffer(list, &copy).unwrap();
+                host.end_command_list(list).unwrap();
+                host.submit(&SubmitDesc::new(&[list]).signalling(fence, iter as u64))
+                    .unwrap();
+
+                if iter % 2 == 1 {
+                    // Destroy while likely still in flight to stress retirement
+                    // and concurrent reclamation.
+                    host.destroy_command_list(list);
+                    host.wait_fence(fence, iter as u64, Some(10_000_000_000))
+                        .unwrap();
+                } else {
+                    // Wait first, then destroy to stress immediate pool reset
+                    // and reuse.
+                    host.wait_fence(fence, iter as u64, Some(10_000_000_000))
+                        .unwrap();
+                    host.destroy_command_list(list);
+                }
+
+                let mut out = [0u8; 8];
+                let mut map = host.map_buffer(dst, 0, 8).unwrap();
+                map.read(0, &mut out).unwrap();
+                host.unmap_buffer(map);
+                assert_eq!(u64::from_le_bytes(out), tag);
+            }
+
+            host.destroy_fence(fence);
+            host.destroy_buffer(dst);
+            host.destroy_buffer(src);
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    host.wait_idle().unwrap();
+    {
+        let cache = host.command_pools_lock();
+        let limits = cache.limits();
+        assert!(cache.ready_count() <= limits.max_total_pools);
+        assert!(cache.ready_bytes() <= limits.max_total_bytes);
+        assert_eq!(cache.in_flight_count(), 0);
+    }
+
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn two_threads_preserve_submission_order_with_shared_timeline_fence() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    let src_a = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
+        .unwrap();
+    let src_b = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
+        .unwrap();
+    let dst = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Readback))
+        .unwrap();
+    let shared = host.create_fence(0).unwrap();
+
+    // Part 1: Chained ordering across two threads sharing one timeline fence.
+    // Thread A submits `v -> v + 1` (writing `a_word`), notifies Thread B
+    // immediately after `submit` returns, and Thread B submits `v + 1 -> v + 2`
+    // (writing `b_word`). GPU execution must strictly preserve A then B.
+    let mut next_val = 0u64;
+    for round in 0..32u32 {
+        let a_word = 0xA000_0000u32 | round;
+        let b_word = 0xB000_0000u32 | round;
+        let mut map = host.map_buffer(src_a, 0, 4).unwrap();
+        map.write(0, &a_word.to_le_bytes()).unwrap();
+        host.unmap_buffer(map);
+        let mut map = host.map_buffer(src_b, 0, 4).unwrap();
+        map.write(0, &b_word.to_le_bytes()).unwrap();
+        host.unmap_buffer(map);
+
+        let v0 = next_val;
+        let v1 = v0 + 1;
+        let v2 = v0 + 2;
+        next_val = v2;
+
+        let (tx, rx) = mpsc::channel();
+        let h_a = Arc::clone(&host);
+        let h_b = Arc::clone(&host);
+        let t_a = std::thread::spawn(move || {
+            let list = h_a.create_command_list(CommandListKind::Copy).unwrap();
+            h_a.begin_command_list(list).unwrap();
+            h_a.copy_buffer(
+                list,
+                &BufferCopy::new(BufferRange::new(src_a, 0, 4), dst, 0),
+            )
+            .unwrap();
+            h_a.end_command_list(list).unwrap();
+            h_a.submit(
+                &SubmitDesc::new(&[list])
+                    .waiting_on(shared, v0)
+                    .signalling(shared, v1),
+            )
+            .unwrap();
+            let _ = tx.send(());
+            h_a.destroy_command_list(list);
+        });
+        let t_b = std::thread::spawn(move || {
+            let list = h_b.create_command_list(CommandListKind::Copy).unwrap();
+            h_b.begin_command_list(list).unwrap();
+            h_b.copy_buffer(
+                list,
+                &BufferCopy::new(BufferRange::new(src_b, 0, 4), dst, 0),
+            )
+            .unwrap();
+            h_b.end_command_list(list).unwrap();
+            rx.recv().unwrap();
+            h_b.submit(
+                &SubmitDesc::new(&[list])
+                    .waiting_on(shared, v1)
+                    .signalling(shared, v2),
+            )
+            .unwrap();
+            h_b.destroy_command_list(list);
+        });
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+
+        host.wait_fence(shared, v2, Some(10_000_000_000)).unwrap();
+        let mut out = [0u8; 4];
+        let mut map = host.map_buffer(dst, 0, 4).unwrap();
+        map.read(0, &mut out).unwrap();
+        host.unmap_buffer(map);
+        assert_eq!(u32::from_le_bytes(out), b_word);
+    }
+
+    // Part 2: Simultaneous race on the shared timeline fence from two threads.
+    // (a) Same target value: exactly one succeeds and the other is refused.
+    for _ in 0..24 {
+        let target = next_val + 1;
+        next_val = target;
+        let barrier = Arc::new(Barrier::new(2));
+        let h1 = Arc::clone(&host);
+        let h2 = Arc::clone(&host);
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            let list = h1.create_command_list(CommandListKind::Copy).unwrap();
+            h1.begin_command_list(list).unwrap();
+            h1.end_command_list(list).unwrap();
+            b1.wait();
+            let res = h1.submit(&SubmitDesc::new(&[list]).signalling(shared, target));
+            h1.destroy_command_list(list);
+            res
+        });
+        let t2 = std::thread::spawn(move || {
+            let list = h2.create_command_list(CommandListKind::Copy).unwrap();
+            h2.begin_command_list(list).unwrap();
+            h2.end_command_list(list).unwrap();
+            b2.wait();
+            let res = h2.submit(&SubmitDesc::new(&[list]).signalling(shared, target));
+            h2.destroy_command_list(list);
+            res
+        });
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let no_advance = Err(GpuError::InvalidArgument(
+            "fence signal does not advance the fence",
+        ));
+        assert!(
+            (r1 == Ok(()) && r2 == no_advance) || (r1 == no_advance && r2 == Ok(())),
+            "expected exactly one winner on duplicate signal: r1={r1:?}, r2={r2:?}"
+        );
+        host.wait_fence(shared, target, Some(10_000_000_000))
+            .unwrap();
+    }
+
+    // (b) Racing `v + 1` vs `v + 2`: if `v + 2` lands first, `v + 1` must be
+    // refused rather than submitted backwards to Vulkan.
+    for _ in 0..24 {
+        let low = next_val + 1;
+        let high = next_val + 2;
+        next_val = high;
+        let barrier = Arc::new(Barrier::new(2));
+        let h1 = Arc::clone(&host);
+        let h2 = Arc::clone(&host);
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let t_low = std::thread::spawn(move || {
+            let list = h1.create_command_list(CommandListKind::Copy).unwrap();
+            h1.begin_command_list(list).unwrap();
+            h1.end_command_list(list).unwrap();
+            b1.wait();
+            let res = h1.submit(&SubmitDesc::new(&[list]).signalling(shared, low));
+            h1.destroy_command_list(list);
+            res
+        });
+        let t_high = std::thread::spawn(move || {
+            let list = h2.create_command_list(CommandListKind::Copy).unwrap();
+            h2.begin_command_list(list).unwrap();
+            h2.end_command_list(list).unwrap();
+            b2.wait();
+            let res = h2.submit(&SubmitDesc::new(&[list]).signalling(shared, high));
+            h2.destroy_command_list(list);
+            res
+        });
+        let r_low = t_low.join().unwrap();
+        let r_high = t_high.join().unwrap();
+        let no_advance = Err(GpuError::InvalidArgument(
+            "fence signal does not advance the fence",
+        ));
+        assert_eq!(r_high, Ok(()), "higher signal must always succeed");
+        assert!(
+            r_low == Ok(()) || r_low == no_advance,
+            "lower signal must either precede high or be refused: {r_low:?}"
+        );
+        host.wait_fence(shared, high, Some(10_000_000_000)).unwrap();
+        assert_eq!(host.fence_value(shared), Ok(high));
+    }
+
+    host.wait_idle().unwrap();
+    host.destroy_fence(shared);
+    host.destroy_buffer(dst);
+    host.destroy_buffer(src_b);
+    host.destroy_buffer(src_a);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn command_pool_cache_releases_everything_on_device_loss() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    // Populate the ready cache with idle pools.
+    let idle_lists: Vec<_> = (0..3)
+        .map(|_| host.create_command_list(CommandListKind::Copy).unwrap())
+        .collect();
+    for list in idle_lists {
+        host.destroy_command_list(list);
+    }
+    assert_eq!(host.command_pools_lock().ready_count(), 3);
+
+    // Also keep one destroyed list in flight behind a gated fence.
+    let gate = host.create_fence(0).unwrap();
+    let done = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    host.fences_write().schedule_for_test(gate, 1);
+
+    let busy = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(busy).unwrap();
+    host.end_command_list(busy).unwrap();
+    host.submit(
+        &SubmitDesc::new(&[busy])
+            .waiting_on(gate, 1)
+            .signalling(done, 1),
+    )
+    .unwrap();
+    host.destroy_command_list(busy);
+    assert_eq!(host.command_pools_lock().in_flight_count(), 1);
+    assert!(host.command_pools_lock().ready_count() > 0);
+
+    // Trigger the device-lost transition without calling `vkGetDeviceFaultInfoEXT`
+    // on a live device (which violates `VUID-vkGetDeviceFaultInfoEXT-device-07336`):
+    // all idle cached pools must be released immediately, while the in-flight pool
+    // stays retired until its submission completes or `Drop` waits for idle.
+    assert_eq!(
+        super::device::vk_error(vk::Result::ERROR_DEVICE_LOST),
+        GpuError::DeviceLost
+    );
+    assert!(host.mark_device_lost());
+    assert!(!host.mark_device_lost());
+    assert_eq!(
+        host.command_pools_lock().ready_count(),
+        0,
+        "idle cached pools must be released immediately on device loss"
+    );
+    assert_eq!(
+        host.command_pools_lock().in_flight_count(),
+        1,
+        "in-flight pool must remain retired until completion or teardown"
+    );
+    assert_eq!(validation_errors() - before, 0);
+
+    // Any list destroyed after device loss is released immediately, not cached.
+    let after = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.destroy_command_list(after);
+    assert_eq!(host.command_pools_lock().ready_count(), 0);
+
+    // Unblock the real device so teardown finishes cleanly with zero errors.
+    let signal_info = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+    drop(gate_sem);
+    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
+    host.wait_idle().unwrap();
+    assert_eq!(host.command_pools_lock().ready_count(), 0);
+    assert_eq!(host.command_pools_lock().in_flight_count(), 0);
+
+    host.destroy_fence(done);
+    host.destroy_fence(gate);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+#[ignore = "microbenchmark: run with GANTRY_VKHOST_CONFORMANCE=1 cargo test -p gantry-host --release bench_small_copy_lists_1_2_4_threads -- --ignored --nocapture"]
+fn bench_small_copy_lists_1_2_4_threads() {
+    if std::env::var("GANTRY_VKHOST_CONFORMANCE").as_deref() != Ok("1") {
+        println!("SKIPPED: GANTRY_VKHOST_CONFORMANCE is not 1; the benchmark did not run");
+        return;
+    }
+    let device = std::env::var("GANTRY_VKHOST_DEVICE")
+        .ok()
+        .map(|index| index.parse().expect("GANTRY_VKHOST_DEVICE is an index"))
+        .or(Some(0));
+    let validate = std::env::var("GANTRY_VKHOST_BENCH_VALIDATION").as_deref() == Ok("1");
+    let _guard = DEVICE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let before = validation_errors();
+    let context = Context::new(validate, device, None).expect("a headless Vulkan device");
+    let host = Arc::new(VkHost::new(context).expect("a VkHost"));
+
+    const TOTAL_LISTS: usize = 2_000;
+    const IN_FLIGHT_WINDOW: u64 = 4;
+
+    for threads in [1usize, 2, 4] {
+        let per_thread = TOTAL_LISTS / threads;
+        let start = Arc::new(Barrier::new(threads + 1));
+        let mut handles = Vec::with_capacity(threads);
+
+        for _ in 0..threads {
+            let host = Arc::clone(&host);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                let src = host
+                    .create_buffer(
+                        &BufferDesc::new(256, BufferUsage::STAGING).in_memory(MemoryClass::Upload),
+                    )
+                    .unwrap();
+                let dst = host
+                    .create_buffer(
+                        &BufferDesc::new(256, BufferUsage::STAGING).in_memory(MemoryClass::Device),
+                    )
+                    .unwrap();
+                let fence = host.create_fence(0).unwrap();
+                let copy = BufferCopy::new(BufferRange::new(src, 0, 64), dst, 0);
+
+                let mut create_ns = 0u128;
+                let mut record_ns = 0u128;
+                let mut submit_ns = 0u128;
+                let mut destroy_ns = 0u128;
+
+                start.wait();
+                for i in 1..=(per_thread as u64) {
+                    if i > IN_FLIGHT_WINDOW {
+                        host.wait_fence(fence, i - IN_FLIGHT_WINDOW, Some(10_000_000_000))
+                            .unwrap();
+                    }
+
+                    let t0 = Instant::now();
+                    let list = host.create_command_list(CommandListKind::Copy).unwrap();
+                    let t1 = Instant::now();
+                    host.begin_command_list(list).unwrap();
+                    host.copy_buffer(list, &copy).unwrap();
+                    host.end_command_list(list).unwrap();
+                    let t2 = Instant::now();
+                    host.submit(&SubmitDesc::new(&[list]).signalling(fence, i))
+                        .unwrap();
+                    let t3 = Instant::now();
+                    host.destroy_command_list(list);
+                    let t4 = Instant::now();
+
+                    create_ns += (t1 - t0).as_nanos();
+                    record_ns += (t2 - t1).as_nanos();
+                    submit_ns += (t3 - t2).as_nanos();
+                    destroy_ns += (t4 - t3).as_nanos();
+                }
+                host.wait_fence(fence, per_thread as u64, Some(10_000_000_000))
+                    .unwrap();
+
+                host.destroy_fence(fence);
+                host.destroy_buffer(dst);
+                host.destroy_buffer(src);
+                (create_ns, record_ns, submit_ns, destroy_ns)
+            }));
+        }
+
+        start.wait();
+        let wall_start = Instant::now();
+        let mut total_create_ns = 0u128;
+        let mut total_record_ns = 0u128;
+        let mut total_submit_ns = 0u128;
+        let mut total_destroy_ns = 0u128;
+        for handle in handles {
+            let (c, r, s, d) = handle.join().unwrap();
+            total_create_ns += c;
+            total_record_ns += r;
+            total_submit_ns += s;
+            total_destroy_ns += d;
+        }
+        let wall_ms = wall_start.elapsed().as_secs_f64() * 1_000.0;
+        let lists_f = TOTAL_LISTS as f64;
+        let create_us = total_create_ns as f64 / (lists_f * 1_000.0);
+        let record_us = total_record_ns as f64 / (lists_f * 1_000.0);
+        let submit_us = total_submit_ns as f64 / (lists_f * 1_000.0);
+        let destroy_us = total_destroy_ns as f64 / (lists_f * 1_000.0);
+        println!(
+            "bench small-copy ({TOTAL_LISTS} lists, {threads} thread(s)): wall={wall_ms:.2} ms | per-list: create={create_us:.2} us, record={record_us:.2} us, submit={submit_us:.2} us, destroy={destroy_us:.2} us"
+        );
+        host.wait_idle().unwrap();
+    }
+
     drop(host);
     assert_eq!(validation_errors() - before, 0);
 }

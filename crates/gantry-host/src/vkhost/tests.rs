@@ -2186,3 +2186,91 @@ fn fences_and_commands_support_arc_pinned_semaphores() {
     drop(pinned2);
     assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn plan_fences_with_hints_skips_live_queries_when_monotonic_bound_suffices() {
+    use std::cell::Cell;
+
+    let mut fences: Fences<Arc<u32>> = Fences::new();
+    let s1 = Arc::new(1u32);
+    let s2 = Arc::new(2u32);
+    let f1 = fences.create_fence(Arc::clone(&s1), 0);
+    let f2 = fences.create_fence(Arc::clone(&s2), 5);
+    fences.submitted_fences(&SubmitDesc::new(&[]).signalling(f1, 10), 1);
+
+    let calls = Cell::new(0usize);
+    let live_counter = |_sem: Arc<u32>| -> GpuResult<u64> {
+        calls.set(calls.get() + 1);
+        Ok(10)
+    };
+
+    // Signal within max_step from hint: zero live counter queries.
+    let desc = SubmitDesc::new(&[]).signalling(f1, 20);
+    let (wait, signal) = fences
+        .plan_fences_with_hints(&desc, &live_counter, 50, None, Some((&s1, 0)), Arc::ptr_eq)
+        .unwrap();
+    assert!(wait.is_none());
+    assert_eq!(signal.map(|(_, v)| v), Some(20));
+    assert_eq!(calls.get(), 0);
+
+    // Signal past max_step from stale hint (0): falls back to live counter (10)
+    // and succeeds because 20 - 10 <= 10.
+    let (_, signal) = fences
+        .plan_fences_with_hints(&desc, &live_counter, 10, None, Some((&s1, 0)), Arc::ptr_eq)
+        .unwrap();
+    assert_eq!(signal.map(|(_, v)| v), Some(20));
+    assert_eq!(calls.get(), 1);
+
+    // Wait already reached according to hint (>= wait.value): elided with zero queries.
+    calls.set(0);
+    let wait_desc = SubmitDesc::new(&[]).waiting_on(f1, 10);
+    let (wait, _) = fences
+        .plan_fences_with_hints(
+            &wait_desc,
+            &live_counter,
+            50,
+            Some((&s1, 10)),
+            None,
+            Arc::ptr_eq,
+        )
+        .unwrap();
+    assert!(wait.is_none());
+    assert_eq!(calls.get(), 0);
+
+    // Wait still ahead of hint, within max_step on both sides: kept with zero queries.
+    let (wait, _) = fences
+        .plan_fences_with_hints(
+            &wait_desc,
+            &live_counter,
+            50,
+            Some((&s1, 4)),
+            None,
+            Arc::ptr_eq,
+        )
+        .unwrap();
+    assert_eq!(wait.map(|(_, v)| v), Some(10));
+    assert_eq!(calls.get(), 0);
+
+    // Hint pointing at a different semaphore is ignored and falls back to live counter.
+    let (wait, _) = fences
+        .plan_fences_with_hints(
+            &wait_desc,
+            &live_counter,
+            50,
+            Some((&s2, 0)),
+            None,
+            Arc::ptr_eq,
+        )
+        .unwrap();
+    assert!(wait.is_none());
+    assert_eq!(calls.get(), 1);
+
+    // Invalid wait value still refuses before checking signal.
+    let bad = SubmitDesc::new(&[]).waiting_on(f1, 11).signalling(f2, 5);
+    assert_eq!(
+        fences.plan_fences_with_hints(&bad, &live_counter, 50, None, None, Arc::ptr_eq),
+        Err(GpuError::InvalidArgument(
+            "submission waits on a value that was never signalled",
+        ))
+    );
+}

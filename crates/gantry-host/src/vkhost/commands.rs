@@ -274,6 +274,10 @@ pub(crate) struct List<P> {
     /// The host-timeline value of the last submission that ran the list; 0
     /// before the first.
     pub(crate) submitted: u64,
+    /// Rough estimate of command-stream bytes recorded since the last `begin`,
+    /// folded into the pool's high-water mark so very large pools are trimmed
+    /// or discarded rather than cached indefinitely.
+    pub(crate) recorded_bytes: u64,
     /// Every resource recorded since the last begin, each once.
     pub(crate) used: FastSet<Used>,
     /// Whether `used` contains any `Used::Buffer` (so buffer destruction
@@ -341,6 +345,7 @@ impl<P: Copy> List<P> {
             kind,
             state: ListState::Closed,
             submitted: 0,
+            recorded_bytes: 0,
             used: FastSet::default(),
             has_buffers: false,
             has_ranges: false,
@@ -376,6 +381,7 @@ impl<P: Copy> List<P> {
             (submitted, old)
         });
         self.state = ListState::Recording;
+        self.recorded_bytes = 0;
         self.used.clear();
         self.has_buffers = false;
         self.has_ranges = false;
@@ -385,6 +391,33 @@ impl<P: Copy> List<P> {
         self.root = RootState::default();
         self.draw = DrawState::default();
         retired
+    }
+
+    #[inline]
+    pub(crate) fn note_recorded_bytes(&mut self, bytes: u64) {
+        self.recorded_bytes = self.recorded_bytes.saturating_add(bytes);
+    }
+
+    /// Lock-free check of whether every entry in `used` is already verified
+    /// live at `epochs = (destroy_epoch, buf_destroy_epoch, range_epoch)`.
+    #[inline]
+    pub(crate) fn is_verified_at(&self, epochs: (u64, u64, u64)) -> bool {
+        let (destroy_epoch, buf_epoch, range_epoch) = epochs;
+        if self.used.is_empty() {
+            if destroy_epoch != 0 {
+                self.verified_destroy_epoch
+                    .store(destroy_epoch, Ordering::Relaxed);
+                self.verified_buf_epoch.store(buf_epoch, Ordering::Relaxed);
+                self.verified_range_epoch
+                    .store(range_epoch, Ordering::Relaxed);
+            }
+            return true;
+        }
+        destroy_epoch != 0
+            && self.verified_destroy_epoch.load(Ordering::Relaxed) == destroy_epoch
+            && (!self.has_buffers || self.verified_buf_epoch.load(Ordering::Relaxed) == buf_epoch)
+            && (!self.has_ranges
+                || self.verified_range_epoch.load(Ordering::Relaxed) == range_epoch)
     }
 
     pub(crate) fn verify_used(
@@ -510,6 +543,7 @@ impl<P: Copy> List<P> {
         self.state = if ok {
             ListState::Ready
         } else {
+            self.recorded_bytes = 0;
             self.used.clear();
             self.has_buffers = false;
             self.has_ranges = false;
@@ -522,6 +556,7 @@ impl<P: Copy> List<P> {
 
     pub(crate) fn reset(&mut self) {
         self.state = ListState::Closed;
+        self.recorded_bytes = 0;
         self.used.clear();
         self.has_buffers = false;
         self.has_ranges = false;
@@ -535,6 +570,7 @@ impl<P: Copy> List<P> {
     pub(crate) fn mark_submitted(&mut self, value: u64) {
         self.state = ListState::Closed;
         self.submitted = value;
+        self.recorded_bytes = 0;
         self.used.clear();
         self.has_buffers = false;
         self.has_ranges = false;
@@ -593,6 +629,7 @@ impl<P: Copy, S: Clone> Commands<P, S> {
     }
 
     /// Release `item` once host-timeline `value` completes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn retire(&mut self, value: u64, item: Retired<P, S>) {
         self.retired.push((value, item));
     }
@@ -771,6 +808,11 @@ impl<P: Copy, S: Clone> Commands<P, S> {
         }
     }
 
+    /// Whether any retired payload is still waiting for a submission.
+    pub(crate) fn has_retired(&self) -> bool {
+        !self.retired.is_empty()
+    }
+
     /// Every retired payload whose submission is at or below `completed`.
     pub(crate) fn due(&mut self, completed: u64) -> Vec<Retired<P, S>> {
         let (due, keep): (Vec<_>, Vec<_>) = self
@@ -848,11 +890,27 @@ impl<S: Clone> Fences<S> {
     /// Validate the wait and signal fences of a submission and return their
     /// semaphore/value pairs. Shared between [`Commands::plan_at`] and
     /// `VkHost::submit`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn plan_fences(
         &self,
         desc: &SubmitDesc<'_>,
         counter: impl Fn(S) -> GpuResult<u64>,
         max_step: u64,
+    ) -> GpuResult<(Option<(S, u64)>, Option<(S, u64)>)> {
+        self.plan_fences_with_hints(desc, counter, max_step, None, None, |_, _| false)
+    }
+
+    /// Like [`Self::plan_fences`], accepting pre-queried monotonic lower-bound
+    /// semaphore counter hints captured outside the submission lock so the
+    /// common path avoids querying Vulkan under the lock.
+    pub(crate) fn plan_fences_with_hints(
+        &self,
+        desc: &SubmitDesc<'_>,
+        counter: impl Fn(S) -> GpuResult<u64>,
+        max_step: u64,
+        wait_hint: Option<(&S, u64)>,
+        signal_hint: Option<(&S, u64)>,
+        same_semaphore: impl Fn(&S, &S) -> bool,
     ) -> GpuResult<(Option<(S, u64)>, Option<(S, u64)>)> {
         let wait = match desc.wait {
             Some(wait) => {
@@ -862,7 +920,7 @@ impl<S: Clone> Fences<S> {
                         "submission waits on a value that was never signalled",
                     ));
                 }
-                Some((fence.semaphore.clone(), wait.value))
+                Some((fence.semaphore.clone(), wait.value, fence.scheduled))
             }
             None => None,
         };
@@ -874,12 +932,21 @@ impl<S: Clone> Fences<S> {
                         "fence signal does not advance the fence",
                     ));
                 }
+                // Because a timeline counter only moves forward, a pre-queried
+                // `c_before` satisfies `c_now >= c_before`, so
+                // `signal.value - c_before <= max_step` proves the live check
+                // passes without re-querying Vulkan under the submission lock.
+                let hint_ok = signal_hint.is_some_and(|(hint_sem, c_before)| {
+                    same_semaphore(hint_sem, &fence.semaphore)
+                        && signal.value.saturating_sub(c_before) <= max_step
+                });
                 // The counter never passes `scheduled`, so this is the real
                 // distance; one above the device's limit is invalid usage.
-                if signal
-                    .value
-                    .saturating_sub(counter(fence.semaphore.clone())?)
-                    > max_step
+                if !hint_ok
+                    && signal
+                        .value
+                        .saturating_sub(counter(fence.semaphore.clone())?)
+                        > max_step
                 {
                     return Err(GpuError::InvalidArgument(
                         "fence signal is too far ahead of the fence",
@@ -892,10 +959,25 @@ impl<S: Clone> Fences<S> {
         // A value the fence already reached needs no queue wait, and leaving
         // it out keeps every waited value within `max_step` of the counter.
         let wait = match wait {
-            Some((semaphore, value)) if counter(semaphore.clone())? < value => {
-                Some((semaphore, value))
+            Some((semaphore, value, scheduled)) => {
+                match wait_hint.filter(|(hint_sem, _)| same_semaphore(hint_sem, &semaphore)) {
+                    Some((_, c_before)) if c_before >= value => None,
+                    Some((_, c_before))
+                        if value.saturating_sub(c_before) <= max_step
+                            && scheduled.saturating_sub(value) <= max_step =>
+                    {
+                        Some((semaphore, value))
+                    }
+                    _ => {
+                        if counter(semaphore.clone())? < value {
+                            Some((semaphore, value))
+                        } else {
+                            None
+                        }
+                    }
+                }
             }
-            _ => None,
+            None => None,
         };
         Ok((wait, signal))
     }

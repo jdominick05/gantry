@@ -182,7 +182,8 @@ pub struct MemoryKindStats {
 ///    counts ([`Self::cached_shader_modules`],
 ///    [`Self::cached_shader_module_spirv_bytes`],
 ///    [`Self::live_graphics_pipelines`], [`Self::live_compute_pipelines`],
-///    [`Self::live_image_views`], and [`Self::live_samplers`]) are indirect
+///    [`Self::live_image_views`], [`Self::live_samplers`], and
+///    [`Self::live_command_pools`]) are indirect
 ///    indicators of driver-internal memory pressure; pair them with
 ///    [`HostGpu::memory_budget_usage`](crate::HostGpu::memory_budget_usage)
 ///    for OS/driver-reported process residency.
@@ -256,6 +257,19 @@ pub struct HostMemoryStats {
     /// and retired samplers awaiting GPU completion). Indirect proxy for
     /// driver-internal sampler state.
     pub live_samplers: u64,
+    /// Number of live command pools behind command lists: the ones lists hold,
+    /// [`Self::command_pools_in_flight`] and [`Self::command_pools_cached`].
+    /// Indirect proxy for driver-internal command memory, which can be
+    /// megabytes per pool even for an empty list.
+    pub live_command_pools: u64,
+    /// Command pools of destroyed or restarted lists that wait for the GPU.
+    pub command_pools_in_flight: u64,
+    /// Finished command pools kept for the next list.
+    pub command_pools_cached: u64,
+    /// Command pools created since the host was, a running total.
+    pub command_pools_created: u64,
+    /// Times a list took a finished pool instead of a new one, a running total.
+    pub command_pools_reused: u64,
 }
 
 impl HostMemoryStats {

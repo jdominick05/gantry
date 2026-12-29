@@ -49,7 +49,7 @@ use gantry_host_api::swapchain::{
 };
 use gantry_host_api::{GpuError, GpuResult, SwapchainId, TextureId};
 
-use super::commands::Retired;
+use super::pool_cache::{PoolKey, CMD_BARRIER_BYTES};
 use super::swapchain::{
     acquire, acquire_outcome, check_swapchain_desc, created_info, image_desc, plan, present,
     Pending, Plan, Pool, Surface, Swapchain, SWAPCHAIN,
@@ -406,7 +406,11 @@ impl VkHost {
         let device = &self.context.device;
         let list = match fresh {
             Some(image) => {
-                let list = self.create_vk_list()?;
+                let mut list = self.acquire_vk_list(PoolKey::Internal {
+                    family: self.context.family,
+                })?;
+                list.needs_reset = true;
+                list.peak_bytes = list.peak_bytes.max(CMD_BARRIER_BYTES);
                 let mut batch = Barriers::new();
                 let aspect = vk::ImageAspectFlags::COLOR;
                 batch.transition_window(image, aspect, ImageWindow::FIRST, None, VkState::Present);
@@ -415,7 +419,7 @@ impl VkHost {
                     unsafe { device.end_command_buffer(list.cmd) }.map_err(vk_error)
                 });
                 if let Err(error) = recorded {
-                    self.release(Retired::List(list));
+                    self.destroy_vk_list(list);
                     return Err(error);
                 }
                 Some(list)
@@ -444,13 +448,13 @@ impl VkHost {
             drop(submission);
             if let Some(list) = list {
                 // Never submitted, so it can go at once.
-                self.release(Retired::List(list));
+                self.destroy_vk_list(list);
             }
-            return Err(vk_error(result));
+            return Err(self.map_vk_error("wait_for_acquire", result));
         }
         submission.timeline.commit(value);
         if let Some(list) = list {
-            submission.commands.retire(value, Retired::List(list));
+            self.retire_vk_list_deferred(value, list);
         }
         Ok(value)
     }
@@ -534,7 +538,10 @@ impl VkHost {
                     .stage_mask(stage),
             ];
             let info = vk::SubmitInfo2::default().signal_semaphore_infos(&signals);
-            self.queue_submit(info).map_err(vk_error)?;
+            if let Err(result) = self.queue_submit(info) {
+                drop(submission);
+                return Err(self.map_vk_error("present_signal", result));
+            }
             submission.timeline.commit(value);
             Ok(())
         };
@@ -588,7 +595,7 @@ impl VkHost {
         // the old images and their semaphores. The wait holds the swapchain
         // registry but not `submission`.
         let (completed, waited) = self.idle_without_submission();
-        waited.map_err(vk_error)?;
+        waited.map_err(|result| self.map_vk_error("resize_idle", result))?;
         let entry = swapchains.get_mut(swapchain)?;
         let (surface, desc) = (entry.payload.surface, entry.desc);
         let plan = self.plan_on(presenter, surface, &desc, (width, height))?;

@@ -387,7 +387,11 @@ impl VkHost {
         let submission = self.submission();
         let (value, completed) = (submission.timeline.value(), self.completed(&submission));
         drop(submission);
-        write_set(set).retire(&self.context.device, slots, value, completed);
+        let mut set = write_set(set);
+        set.retire(&self.context.device, slots, value, completed);
+        if set.has_retired() {
+            self.note_other_retired(completed.saturating_add(1));
+        }
     }
 
     /// The lock-free binder and bound pipeline layout when a checked draw or

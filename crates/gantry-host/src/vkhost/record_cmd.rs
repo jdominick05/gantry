@@ -22,18 +22,71 @@ use super::commands::{
 use super::device::{allocation_error, vk_error};
 use super::draws::{PASS_STILL_OPEN, TRANSFER_IN_PASS};
 use super::execution::plan as plan_global_barriers;
+use super::pool_cache::{PoolKey, CMD_BARRIER_BYTES, CMD_BASE_BYTES};
 use super::swapchain::presentable;
 use super::textures::{
     block_staging_plan, check_buffer_texture_copy, check_clear_color_texture, check_texture_copy,
     check_texture_resolve,
 };
 use super::{
-    begin_recording, lock_list, lock_list_live, record_visible, OwnedSemaphore, VkHost, VkListEntry,
+    begin_recording_raw, lock_list, lock_list_live, record_visible, OwnedSemaphore, VkHost, VkList,
+    VkListEntry,
 };
 use crate::barriers::Barriers;
 use crate::command::record_buffer_copy;
 use crate::resources::MemoryKind;
 use crate::sync::{barrier as memory_barrier, timeline_semaphore};
+
+/// Command list entries looked up outside `submission`, avoiding heap
+/// allocation for the common 0- and 1-list submissions.
+enum ListArcs {
+    Empty,
+    One(Arc<Mutex<VkListEntry>>),
+    Many(Vec<(CommandListId, Arc<Mutex<VkListEntry>>)>),
+}
+
+/// Per-list locks held across validation and submission, matching [`ListArcs`].
+enum LockedEntries<'a> {
+    Empty,
+    One(MutexGuard<'a, VkListEntry>),
+    Many(Vec<MutexGuard<'a, VkListEntry>>),
+}
+
+impl<'a> LockedEntries<'a> {
+    fn as_slice(&self) -> &[MutexGuard<'a, VkListEntry>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(guard) => std::slice::from_ref(guard),
+            Self::Many(guards) => guards.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [MutexGuard<'a, VkListEntry>] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(guard) => std::slice::from_mut(guard),
+            Self::Many(guards) => guards.as_mut_slice(),
+        }
+    }
+}
+
+/// Pre-built `VkCommandBufferSubmitInfo` slice constructed outside
+/// `submission`, stack-allocated for 0- and 1-list submissions.
+enum SubmitCmds {
+    Empty,
+    One([vk::CommandBufferSubmitInfo<'static>; 1]),
+    Many(Vec<vk::CommandBufferSubmitInfo<'static>>),
+}
+
+impl SubmitCmds {
+    fn as_slice(&self) -> &[vk::CommandBufferSubmitInfo<'static>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one.as_slice(),
+            Self::Many(vec) => vec.as_slice(),
+        }
+    }
+}
 
 impl VkHost {
     /// The shared half of the two buffer/texture copies.
@@ -71,6 +124,7 @@ impl VkHost {
         }
         let used = [copy.buffer.into(), copy.texture.texture.into()];
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -80,7 +134,11 @@ impl VkHost {
     ) -> GpuResult<CommandListId> {
         // Every kind records barriers and copies; the kind decides which
         // pipelines it binds and whether it takes root bindings.
-        let vk_list = self.create_vk_list()?;
+        let key = PoolKey::List {
+            family: self.context.family,
+            kind,
+        };
+        let vk_list = self.acquire_vk_list(key)?;
         let entry = Arc::new(Mutex::new(VkListEntry {
             list: List::new(vk_list, kind),
             staging: Vec::new(),
@@ -90,52 +148,56 @@ impl VkHost {
     }
 
     pub(super) fn destroy_command_list_now(&self, list: CommandListId) {
-        let mut submission = self.submission();
+        // Runs completely outside `self.submission()`:
+        // 1. Remove from `lists` (brief Level 1 write lock) and drop it.
+        // 2. Lock only this list's mutex (Level 2), set `destroyed = true` so
+        //    any concurrent `submit` or recorder that cloned the `Arc` before
+        //    removal rejects it with `InvalidHandle` without touching the pool,
+        //    and move out its unsubmitted staging buffers and `VkList`.
+        // 3. Free stale staging and either retire the pool against its last
+        //    in-flight submission or reset-and-recycle it outside all locks.
         let removed = self.lists_write().remove(list);
-        let (released, stale) = match removed {
-            Some(entry_arc) => {
-                let mut entry = lock_list(&entry_arc);
-                entry.destroyed = true;
-                let stale = std::mem::take(&mut entry.staging);
-                let submitted = entry.list.submitted;
-                let completed = if submitted == 0 {
-                    0
-                } else {
-                    let cached = self.last_completed.load(Ordering::Acquire);
-                    if submitted <= cached {
-                        cached
-                    } else {
-                        self.completed(&submission)
-                    }
-                };
-                let released = if submitted > completed {
-                    submission
-                        .commands
-                        .retire(submitted, Retired::List(entry.list.payload));
-                    None
-                } else {
-                    Some(entry.list.payload)
-                };
-                (released, stale)
-            }
-            None => (None, Vec::new()),
+        let Some(entry_arc) = removed else {
+            return;
         };
-        drop(submission);
+        let (vk_list, submitted, stale) = {
+            let mut entry = lock_list(&entry_arc);
+            entry.destroyed = true;
+            entry.list.payload.peak_bytes =
+                entry.list.payload.peak_bytes.max(entry.list.recorded_bytes);
+            let stale = std::mem::take(&mut entry.staging);
+            (entry.list.payload, entry.list.submitted, stale)
+        };
         for buffer in stale {
             self.allocator.destroy_buffer(buffer);
         }
-        if let Some(list) = released {
-            self.release(Retired::List(list));
+        let completed = if submitted == 0 {
+            0
+        } else {
+            let cached = self.last_completed.load(Ordering::Acquire);
+            if submitted <= cached {
+                cached
+            } else {
+                self.poll_timeline_completed()
+            }
+        };
+        if submitted > completed {
+            self.retire_vk_list(submitted, vk_list);
+        } else {
+            self.recycle_or_destroy_list(vk_list);
         }
     }
 
     pub(super) fn begin_command_list_now(&self, list: CommandListId) -> GpuResult<()> {
-        // Never blocks: a pool its last submission may still read is neither
-        // reset nor destroyed here. Runs outside `self.submission()` so
-        // concurrent recording threads never contend with queue submit/present.
+        // Never blocks: a pool its last submission may still run is neither
+        // reset nor destroyed here. Takes no global lock beyond the brief
+        // `lists_read()` lookup (and leaf `command_pools` lookup on `Fresh`),
+        // so concurrent recording threads never contend with `submit`.
         let device = &self.context.device;
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
+        entry.list.payload.peak_bytes =
+            entry.list.payload.peak_bytes.max(entry.list.recorded_bytes);
         let submitted = entry.list.submitted;
         let completed = if submitted == 0 {
             0
@@ -147,34 +209,92 @@ impl VkHost {
                 self.poll_timeline_completed()
             }
         };
-        let fresh = match entry.list.to_begin(completed)? {
-            Begin::Reuse(vk_list) => {
-                unsafe {
-                    device.reset_command_pool(vk_list.pool, vk::CommandPoolResetFlags::empty())
+        let key = entry.list.payload.key;
+        let mut replaced_idle: Option<VkList> = None;
+        let begin_result: Result<Option<VkList>, vk::Result> =
+            match entry.list.to_begin(completed)? {
+                Begin::Reuse(_) => {
+                    if entry.list.payload.peak_bytes >= self.pool_cache_limits.discard_bytes {
+                        // Replace and destroy a pool that recorded a very large
+                        // list instead of retaining its driver slabs forever.
+                        match self.acquire_vk_list(key) {
+                            Ok(mut vk_list) => {
+                                vk_list.needs_reset = true;
+                                match begin_recording_raw(device, vk_list.cmd) {
+                                    Ok(()) => {
+                                        replaced_idle = Some(entry.list.payload);
+                                        Ok(Some(vk_list))
+                                    }
+                                    Err(err) => {
+                                        self.destroy_vk_list(vk_list);
+                                        Err(err)
+                                    }
+                                }
+                            }
+                            Err(GpuError::DeviceLost) => {
+                                drop(entry);
+                                return Err(GpuError::DeviceLost);
+                            }
+                            Err(_) => {
+                                // Fall back to releasing/trimming the existing
+                                // pool if a replacement could not be allocated.
+                                self.reset_vk_list(&mut entry.list.payload)
+                                    .and_then(|()| {
+                                        entry.list.payload.needs_reset = true;
+                                        begin_recording_raw(device, entry.list.payload.cmd)
+                                    })
+                                    .map(|()| None)
+                            }
+                        }
+                    } else {
+                        let reset_res = if entry.list.payload.needs_reset {
+                            self.reset_vk_list(&mut entry.list.payload)
+                        } else {
+                            Ok(())
+                        };
+                        reset_res
+                            .and_then(|()| {
+                                entry.list.payload.needs_reset = true;
+                                begin_recording_raw(device, entry.list.payload.cmd)
+                            })
+                            .map(|()| None)
+                    }
                 }
-                .map_err(vk_error)?;
-                begin_recording(device, vk_list.cmd)?;
-                None
-            }
-            // `begun` retires the old pool against that submission.
-            Begin::Fresh => {
-                let vk_list = self.create_vk_list()?;
-                if let Err(error) = begin_recording(device, vk_list.cmd) {
-                    // Never submitted, so it can go at once.
-                    self.release(Retired::List(vk_list));
-                    return Err(error);
+                // `begun` retires the old pool against that submission.
+                Begin::Fresh => {
+                    let mut vk_list = match self.acquire_vk_list(key) {
+                        Ok(list) => list,
+                        Err(err) => {
+                            drop(entry);
+                            return Err(err);
+                        }
+                    };
+                    vk_list.needs_reset = true;
+                    match begin_recording_raw(device, vk_list.cmd) {
+                        Ok(()) => Ok(Some(vk_list)),
+                        Err(err) => {
+                            // Never submitted, so it can go at once.
+                            self.destroy_vk_list(vk_list);
+                            Err(err)
+                        }
+                    }
                 }
-                Some(vk_list)
+            };
+        let fresh = match begin_result {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                drop(entry);
+                return Err(self.map_vk_error("begin_command_list", err));
             }
         };
         let retire = entry.list.begun(fresh);
         // The new recording discards the old one's, which no submission ran.
         let stale = std::mem::take(&mut entry.staging);
         drop(entry);
-        if let Some((submitted, old)) = retire {
-            self.submission()
-                .commands
-                .retire(submitted, Retired::List(old));
+        if let Some(old_idle) = replaced_idle {
+            self.destroy_vk_list(old_idle);
+        } else if let Some((submitted, old)) = retire {
+            self.retire_vk_list(submitted, old);
         }
         for buffer in stale {
             self.allocator.destroy_buffer(buffer);
@@ -183,6 +303,8 @@ impl VkHost {
     }
 
     pub(super) fn end_command_list_now(&self, list: CommandListId) -> GpuResult<()> {
+        // Takes no global lock beyond the brief `lists_read()` lookup (and
+        // shared table reads only if an invalidation epoch moved).
         let device = &self.context.device;
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
@@ -196,14 +318,21 @@ impl VkHost {
         // A fence wait then orders a readback map or the next list with no
         // barrier of the caller's.
         record_visible(device, vk_list.cmd);
+        entry.list.note_recorded_bytes(CMD_BARRIER_BYTES);
+        entry.list.payload.peak_bytes =
+            entry.list.payload.peak_bytes.max(entry.list.recorded_bytes);
         let ended = unsafe { device.end_command_buffer(vk_list.cmd) };
         entry.list.ended(ended.is_ok());
-        ended.map_err(vk_error)
+        drop(entry);
+        ended.map_err(|err| self.map_vk_error("end_command_list", err))
     }
 
     pub(super) fn reset_command_list_now(&self, list: CommandListId) -> GpuResult<()> {
+        // Takes no global lock beyond the brief `lists_read()` lookup.
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
+        entry.list.payload.peak_bytes =
+            entry.list.payload.peak_bytes.max(entry.list.recorded_bytes);
         entry.list.reset();
         // The discarded recording was never submitted.
         let stale = std::mem::take(&mut entry.staging);
@@ -284,6 +413,9 @@ impl VkHost {
         batch.record(device, vk_list.cmd);
         let used: Vec<Used> = checked.iter().map(Checked::used).collect();
         entry.list.uses(&used);
+        entry
+            .list
+            .note_recorded_bytes((checked.len() as u64).saturating_mul(CMD_BARRIER_BYTES));
         Ok(())
     }
 
@@ -312,6 +444,7 @@ impl VkHost {
         .map_err(|_| GpuError::InvalidArgument("buffer copy"))?;
         let used = [copy.src.buffer.into(), copy.dst_buffer.into()];
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -354,6 +487,7 @@ impl VkHost {
                 )
                 .map_err(|error| allocation_error(&error))?;
             let (out, back): (Vec<_>, Vec<_>) = plan.regions.into_iter().unzip();
+            let copy_count = (out.len() + back.len()) as u64;
             let barrier = vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -379,10 +513,18 @@ impl VkHost {
                 );
             }
             entry.staging.push(staging);
+            entry.list.note_recorded_bytes(
+                copy_count
+                    .saturating_mul(CMD_BASE_BYTES)
+                    .saturating_add(CMD_BARRIER_BYTES),
+            );
         } else {
             unsafe {
                 device.cmd_copy_image(vk_list.cmd, src, src_layout, dst, dst_layout, &regions)
             };
+            entry
+                .list
+                .note_recorded_bytes((regions.len() as u64).saturating_mul(CMD_BASE_BYTES));
         }
         let used = [copy.src.texture.into(), copy.dst.texture.into()];
         entry.list.uses(&used);
@@ -473,7 +615,13 @@ impl VkHost {
         let mut submission = self.submission();
         let completed = self.completed(&submission);
         let removed = self.fences_write().destroy_fence(fence);
+        let retired_at = removed
+            .as_ref()
+            .and_then(|(last_use, _)| (*last_use > completed).then_some(*last_use));
         let released = submission.commands.release_fence(removed, completed);
+        if let Some(value) = retired_at {
+            self.note_other_retired(value);
+        }
         drop(submission);
         if let Some(semaphore) = released {
             self.release(Retired::Fence(semaphore));
@@ -493,6 +641,25 @@ impl VkHost {
         .map_err(|e| self.map_vk_error("fence_value", e))
     }
 
+    /// Whether every object the locked lists use is still live. Takes the
+    /// table locks only when an epoch moved since a list was last checked.
+    fn verify_lists_still_live(&self, lists: &[MutexGuard<'_, VkListEntry>]) -> GpuResult<()> {
+        let epochs = (
+            self.destroy_epoch.load(Ordering::Acquire),
+            self.buf_destroy_epoch.load(Ordering::Acquire),
+            self.range_epoch.load(Ordering::Acquire),
+        );
+        if lists.iter().all(|entry| entry.list.is_verified_at(epochs)) {
+            return Ok(());
+        }
+        let tables = self.read_tables();
+        lists.iter().try_for_each(|entry| {
+            entry
+                .list
+                .verify_used(tables.epochs, |used| tables.live(used))
+        })
+    }
+
     pub(super) fn submit_now(&self, desc: &SubmitDesc<'_>) -> GpuResult<()> {
         let device = &self.context.device;
         if desc.is_empty() {
@@ -506,89 +673,260 @@ impl VkHost {
                 ));
             }
         }
-        let mut submission = self.submission();
-        let arcs: Vec<(CommandListId, Arc<Mutex<VkListEntry>>)> = {
-            let lists = self.lists_read();
-            desc.command_lists
-                .iter()
-                .map(|&id| Ok((id, Arc::clone(lists.get(id)?))))
-                .collect::<GpuResult<_>>()?
-        };
-        let mut lock_order: Vec<usize> = (0..arcs.len()).collect();
-        lock_order.sort_unstable_by_key(|&i| arcs[i].0.index());
-        let mut guards_by_pos: Vec<Option<MutexGuard<'_, VkListEntry>>> =
-            (0..arcs.len()).map(|_| None).collect();
-        for pos in lock_order {
-            guards_by_pos[pos] = Some(lock_list(&arcs[pos].1));
-        }
-        let mut guards: Vec<MutexGuard<'_, VkListEntry>> = guards_by_pos
-            .into_iter()
-            .map(|g| g.expect("every list locked"))
-            .collect();
-        let tables = self.read_tables();
-        let mut plan_lists = Vec::with_capacity(guards.len());
-        for guard in &guards {
-            if guard.list.state != ListState::Ready {
-                return Err(GpuError::InvalidArgument("command list is not closed"));
+
+        // Phase 1 (outside `submission`): look up command lists, lock them in
+        // ascending `id.index()` order (Level 2), verify Ready state and
+        // recorded-resource liveness (dropping `read_tables` before Level 3),
+        // and build the `VkCommandBufferSubmitInfo` slice.
+        let arcs = match desc.command_lists {
+            [] => ListArcs::Empty,
+            &[id] => ListArcs::One(self.list_entry(id)?),
+            ids => {
+                let lists = self.lists_read();
+                let mut vec = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    vec.push((id, Arc::clone(lists.get(id)?)));
+                }
+                ListArcs::Many(vec)
             }
-            guard
-                .list
-                .verify_used(tables.epochs, |used| tables.live(used))?;
-            plan_lists.push(guard.list.payload);
-        }
-        let (wait, signal) = self.fences_read().plan_fences(
-            desc,
-            |semaphore| {
-                unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(vk_error)
-            },
-            self.max_fence_step,
-        )?;
-        drop(tables);
-        // (#62) Every queued initial transition runs before this submission,
-        // which may use any of those textures. A failure aborts the submit
-        // before anything is marked submitted.
-        self.flush_transitions(&mut submission)?;
-        let semaphore_info = |semaphore, value| {
-            vk::SemaphoreSubmitInfo::default()
-                .semaphore(semaphore)
-                .value(value)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         };
-        let waits: Vec<_> = wait
-            .iter()
-            .map(|(semaphore, value)| semaphore_info(semaphore.raw(), *value))
-            .collect();
-        // The host timeline's value is committed only after the submit
-        // succeeds; otherwise a later wait for it would never return.
-        let value = submission.timeline.next();
-        let mut signals: Vec<_> = signal
-            .iter()
-            .map(|(semaphore, value)| semaphore_info(semaphore.raw(), *value))
-            .collect();
-        signals.push(semaphore_info(submission.timeline.semaphore(), value));
-        let lists: Vec<_> = plan_lists
-            .iter()
-            .map(|list| vk::CommandBufferSubmitInfo::default().command_buffer(list.cmd))
-            .collect();
-        let info = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&waits)
-            .command_buffer_infos(&lists)
-            .signal_semaphore_infos(&signals);
-        if let Err(err) = self.queue_submit(info) {
-            return Err(self.map_vk_error("submit", err));
-        }
-        submission.timeline.commit(value);
-        // (RFC 0011 section 6.7) Mark submitted and retire per-list staging.
-        for guard in &mut guards {
+        let mut guards = match &arcs {
+            ListArcs::Empty => LockedEntries::Empty,
+            ListArcs::One(arc) => LockedEntries::One(lock_list_live(arc)?),
+            ListArcs::Many(vec) => {
+                let mut lock_order: Vec<usize> = (0..vec.len()).collect();
+                lock_order.sort_unstable_by_key(|&i| vec[i].0.index());
+                let mut guards_by_pos: Vec<Option<MutexGuard<'_, VkListEntry>>> =
+                    (0..vec.len()).map(|_| None).collect();
+                for pos in lock_order {
+                    guards_by_pos[pos] = Some(lock_list_live(&vec[pos].1)?);
+                }
+                let locked = guards_by_pos
+                    .into_iter()
+                    .map(|g| g.expect("every list locked"))
+                    .collect();
+                LockedEntries::Many(locked)
+            }
+        };
+        let epochs = (
+            self.destroy_epoch.load(Ordering::Acquire),
+            self.buf_destroy_epoch.load(Ordering::Acquire),
+            self.range_epoch.load(Ordering::Acquire),
+        );
+        let cmd_infos =
+            {
+                let mut tables = None;
+                let guard_slice = guards.as_slice();
+                for guard in guard_slice {
+                    if guard.list.state != ListState::Ready {
+                        return Err(GpuError::InvalidArgument("command list is not closed"));
+                    }
+                    if !guard.list.is_verified_at(epochs) {
+                        let t = tables.get_or_insert_with(|| self.read_tables());
+                        guard.list.verify_used(t.epochs, |used| t.live(used))?;
+                    }
+                }
+                drop(tables);
+                match guard_slice {
+                    [] => SubmitCmds::Empty,
+                    [only] => SubmitCmds::One([vk::CommandBufferSubmitInfo::default()
+                        .command_buffer(only.list.payload.cmd)]),
+                    many => SubmitCmds::Many(
+                        many.iter()
+                            .map(|guard| {
+                                vk::CommandBufferSubmitInfo::default()
+                                    .command_buffer(guard.list.payload.cmd)
+                            })
+                            .collect(),
+                    ),
+                }
+            };
+
+        // Pre-query fence semaphore counters outside `submission` (and outside
+        // `fences`) so `plan_fences_with_hints` avoids Vulkan driver calls
+        // under `submission` on the common path. Lookup errors are ignored here
+        // so authoritative error ordering runs inside `plan_fences_with_hints`.
+        let has_fences = desc.wait.is_some() || desc.signal.is_some();
+        let (wait_hint, signal_hint) = if has_fences {
+            let (wait_sem, signal_sem) = {
+                let fences = self.fences_read();
+                (
+                    desc.wait.and_then(|w| fences.fence(w.fence).ok()),
+                    desc.signal.and_then(|s| fences.fence(s.fence).ok()),
+                )
+            };
+            let wait_hint = wait_sem.map(|sem| {
+                let counter = unsafe { device.get_semaphore_counter_value(sem.raw()) };
+                (sem, counter)
+            });
+            let signal_hint = signal_sem.map(|sem| {
+                let counter = match &wait_hint {
+                    Some((w_sem, w_counter)) if Arc::ptr_eq(w_sem, &sem) => *w_counter,
+                    _ => unsafe { device.get_semaphore_counter_value(sem.raw()) },
+                };
+                (sem, counter)
+            });
+            (wait_hint, signal_hint)
+        } else {
+            (None, None)
+        };
+        let wait_hint_ref = wait_hint
+            .as_ref()
+            .and_then(|(sem, res)| res.ok().map(|v| (sem, v)));
+        let signal_hint_ref = signal_hint
+            .as_ref()
+            .and_then(|(sem, res)| res.ok().map(|v| (sem, v)));
+
+        // Phase 2 (under `submission`): the submission lock now protects ONLY:
+        // 1. atomic fence planning and scheduling (`plan_fences_with_hints` ->
+        //    `vkQueueSubmit2` -> `submitted_fences`) so concurrent submits on a
+        //    shared timeline fence submit signals in strict ascending order and
+        //    never race `destroy_fence` or `signal_fence`;
+        // 2. flushing queued initial texture transitions (`pending_transitions`)
+        //    strictly before any submission that may read or write them;
+        // 3. allocating the contiguous host-timeline value (`next`), submitting
+        //    to the externally synchronised queue (`queue_lock`), and
+        //    committing the timeline value only after `vkQueueSubmit2` succeeds;
+        // 4. moving any per-list cross-path staging buffers to `staging_retired`
+        //    so a subsequent `wait_idle` observes them.
+        let fence_device_lost = std::cell::Cell::new(false);
+        let submit_result: Result<u64, vk::Result> = {
+            let mut submission = self.submission();
+            // A destroy on another thread may have run between the check in
+            // phase 1 and this lock. It retires its object against the last
+            // committed value, which does not cover this submission, so the
+            // object could go while the queue still reads it. Destroys of
+            // submission-tracked objects hold this lock, so a second look
+            // here is final. It costs three loads unless something was
+            // destroyed meanwhile.
+            if let Err(err) = self.verify_lists_still_live(guards.as_slice()) {
+                drop(submission);
+                drop(guards);
+                return Err(err);
+            }
+            let (wait, signal) = if has_fences {
+                match self.fences_read().plan_fences_with_hints(
+                    desc,
+                    |semaphore| {
+                        unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(
+                            |err| {
+                                if err == vk::Result::ERROR_DEVICE_LOST {
+                                    fence_device_lost.set(true);
+                                }
+                                vk_error(err)
+                            },
+                        )
+                    },
+                    self.max_fence_step,
+                    wait_hint_ref,
+                    signal_hint_ref,
+                    Arc::ptr_eq,
+                ) {
+                    Ok(planned) => planned,
+                    Err(err) => {
+                        drop(submission);
+                        drop(guards);
+                        if fence_device_lost.get() {
+                            self.report_device_lost("submit");
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            // (#62) Every queued initial transition runs before this submission,
+            // which may use any of those textures. A failure aborts the submit
+            // before anything is marked submitted.
+            if !submission.pending_transitions.is_empty() {
+                if let Err(err) = self.flush_transitions(&mut submission) {
+                    drop(submission);
+                    drop(guards);
+                    return Err(err);
+                }
+            }
+            let semaphore_info = |semaphore, value| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(semaphore)
+                    .value(value)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            };
+            let mut waits_buf = [vk::SemaphoreSubmitInfo::default(); 1];
+            let waits_len = if let Some((semaphore, value)) = &wait {
+                waits_buf[0] = semaphore_info(semaphore.raw(), *value);
+                1
+            } else {
+                0
+            };
+            // The host timeline's value is committed only after the submit
+            // succeeds; otherwise a later wait for it would never return.
+            let value = submission.timeline.next();
+            let mut signals_buf = [vk::SemaphoreSubmitInfo::default(); 2];
+            let mut signals_len = 0;
+            if let Some((semaphore, sig_value)) = &signal {
+                signals_buf[signals_len] = semaphore_info(semaphore.raw(), *sig_value);
+                signals_len += 1;
+            }
+            signals_buf[signals_len] = semaphore_info(submission.timeline.semaphore(), value);
+            signals_len += 1;
+            let info = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits_buf[..waits_len])
+                .command_buffer_infos(cmd_infos.as_slice())
+                .signal_semaphore_infos(&signals_buf[..signals_len]);
+            match self.queue_submit(info) {
+                Ok(()) => {
+                    submission.timeline.commit(value);
+                    // (RFC 0011 section 6.7) Retire per-list staging while still
+                    // holding `submission` so a subsequent `wait_idle` sees it.
+                    let mut retired_staging = false;
+                    for guard in guards.as_mut_slice() {
+                        if !guard.staging.is_empty() {
+                            submission
+                                .staging_retired
+                                .extend(guard.staging.drain(..).map(|buffer| (value, buffer)));
+                            retired_staging = true;
+                        }
+                    }
+                    if retired_staging {
+                        self.note_other_retired(value);
+                    }
+                    if has_fences {
+                        self.fences_write().submitted_fences(desc, value);
+                    }
+                    Ok(value)
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let value = match submit_result {
+            Ok(value) => value,
+            Err(err) => {
+                drop(guards);
+                return Err(self.map_vk_error("submit", err));
+            }
+        };
+
+        // Phase 3 (outside `submission`, still holding per-list `guards`):
+        // close lists and record their submitted timeline value, then drop
+        // per-list locks.
+        for guard in guards.as_mut_slice() {
+            guard.list.payload.peak_bytes =
+                guard.list.payload.peak_bytes.max(guard.list.recorded_bytes);
             guard.list.mark_submitted(value);
-            submission
-                .staging_retired
-                .extend(guard.staging.drain(..).map(|buffer| (value, buffer)));
         }
         drop(guards);
-        self.fences_write().submitted_fences(desc, value);
-        let completed = self.completed(&submission);
-        self.release_due(submission, completed);
+        drop(wait_hint);
+        drop(signal_hint);
+
+        // Phase 4 (outside all locks): poll completion lock-free, reclaim any
+        // finished command pools via the leaf pool cache, and only take
+        // `submission` when non-pool retirements are actually due.
+        let completed = self.poll_timeline_completed();
+        self.reclaim_due_command_pools(completed);
+        if completed >= self.other_retired_min.load(Ordering::Acquire) {
+            let submission = self.submission();
+            self.release_due(submission, completed);
+        }
         Ok(())
     }
 
@@ -623,6 +961,7 @@ impl VkHost {
         // (#62) Queued initial transitions are submitted work the wait covers.
         self.flush_transitions(&mut submission)?;
         if let Err(err) = self.device_idle() {
+            drop(submission);
             return Err(self.map_vk_error("wait_idle", err));
         }
         // Every submission is made under this lock, so the wait covered each
@@ -641,7 +980,7 @@ impl VkHost {
     ) -> GpuResult<()> {
         let device = &self.context.device;
         let entry_arc = self.list_entry(list)?;
-        let entry = lock_list_live(&entry_arc)?;
+        let mut entry = lock_list_live(&entry_arc)?;
         // Rows 1 and 2: a stale or unknown list, and one not recording.
         let vk_list = self.recording_live(&entry.list)?;
         let in_pass = entry.list.in_pass();
@@ -664,6 +1003,9 @@ impl VkHost {
                 &vk::DependencyInfo::default().memory_barriers(&memory),
             )
         };
+        entry
+            .list
+            .note_recorded_bytes((memory.len() as u64).saturating_mul(CMD_BARRIER_BYTES));
         Ok(())
     }
 
@@ -697,6 +1039,7 @@ impl VkHost {
         }
         let used = [resolve.src.texture.into(), resolve.dst.texture.into()];
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -721,6 +1064,7 @@ impl VkHost {
         }
         let used = [fill.buffer.into()];
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -757,6 +1101,7 @@ impl VkHost {
         }
         let used = [texture.into()];
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 }

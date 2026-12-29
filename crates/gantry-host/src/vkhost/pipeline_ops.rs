@@ -27,6 +27,7 @@ use super::metrics::MetricStage;
 use super::pipelines::{
     create_compute, create_graphics, push, FirstStage, StaticSamplers, VariantSpec, VkPipeline,
 };
+use super::pool_cache::{CMD_BASE_BYTES, CMD_PUSH_BYTES};
 use super::rect_list::{extract_rect_list_gs_key_and_vs, get_or_create_gs_module};
 use super::roots::{
     self, check_sampler_for_device, root_layout, root_layout_ex, BoundPipeline, Pipeline,
@@ -198,6 +199,7 @@ impl VkHost {
         );
         let used = [pipeline.into(), Used::Signature(signature)];
         entry.list.uses(&used);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -235,6 +237,7 @@ impl VkHost {
             written.start,
             &entry.list.root.shadow[written],
         );
+        entry.list.note_recorded_bytes(CMD_PUSH_BYTES);
         Ok(())
     }
 

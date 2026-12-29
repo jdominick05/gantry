@@ -197,7 +197,7 @@ use draws::{Clear, Draw, DrawCaps};
 use heaps::Heaps;
 #[cfg(test)]
 use lifecycle::collect_due;
-use lifecycle::{begin_recording, record_visible};
+use lifecycle::{begin_recording, begin_recording_raw, record_visible};
 use metrics::{ModuleScanCache, PipelineMetrics};
 pub use metrics::{PipelineMetricsSnapshot, VK_CREATE_DURATION_BUCKETS};
 use pipeline_cache::create_pipeline_cache;
@@ -212,6 +212,7 @@ use pipelines::{
     VkPipeline,
 };
 use placed::VkBuffer;
+use pool_cache::{CommandPoolCache, PoolCacheLimits, PoolCounters, PoolKey};
 use present::{Presenter, VkSwapchain};
 use queries::Queries;
 use record_draw::IndirectDraw;
@@ -237,6 +238,7 @@ mod pipeline_cache;
 mod pipeline_ops;
 mod pipelines;
 mod placed;
+mod pool_cache;
 mod present;
 mod queries;
 mod record_cmd;
@@ -446,23 +448,31 @@ pub struct VkHost {
     ///    present, resize and destroy drop `submission` around their blocking
     ///    Vulkan calls and take it again only for timeline and retire
     ///    bookkeeping. Nothing that holds `submission` may take `swapchains`.
-    /// 1. `submission` (timeline, retired pools, staging and the pending
-    ///    initial texture transitions). Above `fences`: `submit` plans and
-    ///    commits its fences under it.
-    /// 1b. `fences` (the fence registry; `fence_value` and `wait_fence` clone
+    /// 1. `lists` (registry lookup/insert/remove; ALWAYS dropped before Level 2)
+    /// 2. per-list `Mutex<VkListEntry>` (sorted by `id.index()` when multiple).
+    ///    Sits above `submission` so `submit` validates lists, checks resource
+    ///    liveness (`read_tables`, dropped before Level 3), builds submit
+    ///    arrays, and pre-queries fence counters without holding `submission`.
+    ///    Nothing holding `submission` (or Levels 3b..9) may acquire `lists`
+    ///    or any `VkListEntry`.
+    /// 3. `submission` (host submission timeline ordering, atomic fence
+    ///    planning/commit for submissions, pending initial texture transitions,
+    ///    retired fences/staging/views). Never held across list lookup, list
+    ///    validation, command-pool resets, or resource destruction.
+    /// 3b. `fences` (the fence registry; `fence_value` and `wait_fence` clone
     ///    the `Arc<OwnedSemaphore>` out of its read lock and release the lock
     ///    before they query or wait, so they never touch `submission`)
-    /// 1c. `queue` (a leaf-like lock around every `vkQueue*` call and
+    /// 3c. `queue_lock` (a leaf-like lock around every `vkQueue*` call and
     ///    `vkDeviceWaitIdle`, which Vulkan makes externally synchronised;
     ///    taken inside `submission` or on its own, never above them)
-    /// 2. `lists` (registry lookup/insert/remove; dropped before Level 3)
-    /// 3. per-list `Mutex<VkListEntry>` (sorted by `id.index()` when multiple)
     /// 4. `roots`
     /// 5. `heaps`
     /// 6. `queries`
     /// 7. `buffers`
     /// 8. `textures`
-    /// 9. `texture_set` / `clamp_dispatch` / `rect_list_gs_cache` / `pipeline_layouts` (leaf locks)
+    /// 9. `texture_set` / `clamp_dispatch` / `rect_list_gs_cache` /
+    ///    `pipeline_layouts` / `command_pools` (leaf locks; `command_pools`
+    ///    never makes Vulkan calls while held)
     /// Immutable handle to `Submission::timeline`'s semaphore (destroyed in `Drop`),
     /// allowing lock-free `vkGetSemaphoreCounterValue` queries without taking `submission`.
     timeline_semaphore: vk::Semaphore,
@@ -479,6 +489,23 @@ pub struct VkHost {
     /// `vkDeviceWaitIdle`, which need the queue externally synchronised.
     queue_lock: Mutex<()>,
     lists: RwLock<Registry<CommandListTag, Arc<Mutex<VkListEntry>>>>,
+    /// Count and estimated-memory limits for command pool reuse, derived once
+    /// from device-reported memory properties and host parallelism.
+    pool_cache_limits: PoolCacheLimits,
+    /// Reusable ready command pools and retired in-flight pools (Level 9 leaf
+    /// lock; no Vulkan calls while held).
+    command_pools: Mutex<CommandPoolCache<VkList>>,
+    /// Command pools created, destroyed and reused so far.
+    pool_counters: PoolCounters,
+    /// Lower bound on timeline values in `command_pools`'s in-flight queue
+    /// (`u64::MAX` when empty), allowing `submit` to skip taking
+    /// `command_pools` when no retired pool is due.
+    command_pools_min_in_flight: AtomicU64,
+    /// Lower bound on timeline values in non-pool retired queues
+    /// (`submission.commands`, `staging_retired`, `views_retired`, `roots`,
+    /// `heaps`, `queries`, `textures`, `texture_set`), `u64::MAX` when empty,
+    /// allowing `submit` to skip re-acquiring `submission` when nothing is due.
+    other_retired_min: AtomicU64,
     roots: RwLock<Roots<SignaturePayload, VkPipeline>>,
     heaps: RwLock<Heaps<Buffer>>,
     queries: RwLock<Queries<vk::QueryPool>>,
@@ -536,18 +563,44 @@ struct VkTexture {
     req_size: Option<u64>,
 }
 
-/// A command list's Vulkan objects: its own pool and the one primary buffer
-/// allocated from it.
+/// A command list's Vulkan objects: its own pool, the one primary buffer
+/// allocated from it, its reuse bucket key, and recording high-water tracking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VkList {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
+    key: PoolKey,
+    /// High-water estimate of command-stream bytes recorded into this pool
+    /// since it was created or last trimmed with `RELEASE_RESOURCES`.
+    peak_bytes: u64,
+    /// Whether `vkBeginCommandBuffer` has been called on `cmd` since the pool
+    /// was created or last reset (so a freshly created or already-reset pooled
+    /// list can skip a redundant `vkResetCommandPool` on its first `begin`).
+    needs_reset: bool,
 }
 
-/// Retired pools and fences, staging, the pending initial texture
-/// transitions and the host's own submission timeline. Its lock orders every
-/// submission, so timeline values reach the queue in order; the queue itself
-/// is `VkHost::queue_lock`'s.
+/// Host submission ordering and non-pool deferred retirement state.
+///
+/// The `submission` lock now protects ONLY:
+/// - `timeline`: strictly contiguous host-timeline allocation (`next`) paired
+///   with `vkQueueSubmit2` (under `queue_lock`) and `commit` on success, so
+///   host-timeline values reach the Vulkan queue in ascending order with no
+///   gaps on failure;
+/// - atomic fence scheduling (`plan_fences` -> `vkQueueSubmit2` ->
+///   `submitted_fences`, `signal_fence`, `destroy_fence`), so concurrent
+///   submissions sharing a timeline fence never submit out-of-order signals or
+///   regress `scheduled`;
+/// - `pending_transitions`: flushing queued `UNDEFINED -> initial_state`
+///   texture barriers strictly before any submission, idle wait, or texture
+///   destroy that depends on them;
+/// - non-pool deferred release queues (`commands` for retired fences,
+///   `staging_retired`, `views_retired`, and coordination with resource-table
+///   retirements during `release_due` / `destroy_*`).
+///
+/// Command list lookups, per-list locking, list state and resource liveness
+/// checks, submit-array construction, fence counter pre-queries, `mark_submitted`,
+/// command pool caching/resetting, and Vulkan object destruction all run outside
+/// this lock.
 struct Submission {
     commands: Commands<VkList, Arc<OwnedSemaphore>>,
     /// (#62) Textures whose move out of `UNDEFINED` has not been submitted
@@ -852,6 +905,11 @@ impl VkHost {
             Some(set) => Some(set.binder(&context)?),
             None => None,
         };
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2);
+        let pool_cache_limits =
+            PoolCacheLimits::from_device(&memory, device.unified_memory, threads);
         Ok(Self {
             adapter,
             device,
@@ -890,6 +948,11 @@ impl VkHost {
             swapchains: RwLock::new(Swapchains::new()),
             queue_lock: Mutex::new(()),
             lists: RwLock::new(Registry::new()),
+            pool_cache_limits,
+            command_pools: Mutex::new(CommandPoolCache::new(pool_cache_limits)),
+            pool_counters: PoolCounters::default(),
+            command_pools_min_in_flight: AtomicU64::new(u64::MAX),
+            other_retired_min: AtomicU64::new(u64::MAX),
             roots: RwLock::new(Roots::new()),
             heaps: RwLock::new(Heaps::new()),
             queries: RwLock::new(Queries::new()),
@@ -1025,6 +1088,8 @@ impl HostGpu for VkHost {
         let (gs_count, gs_bytes) = rect_list_gs_cache_stats(&self.rect_list_gs_cache);
         stats.cached_shader_modules = gs_count;
         stats.cached_shader_module_spirv_bytes = gs_bytes;
+        self.pool_counters
+            .report(&self.command_pools_lock(), &mut stats);
         Some(stats)
     }
 
