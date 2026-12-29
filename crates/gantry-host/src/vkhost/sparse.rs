@@ -115,6 +115,9 @@ pub(super) struct SparseState {
     pending_waits: Vec<(Arc<OwnedSemaphore>, u64)>,
     /// For each fence that a job signals, that job's bind-timeline value.
     bind_signals: HashMap<FenceId, u64>,
+    /// The newest job with the binds that new images need before their first
+    /// use.
+    metadata_job: u64,
     /// Time fenced mapping calls waited for `submission`, and held it.
     map_lock_micros: u64,
     map_held_micros: u64,
@@ -147,6 +150,7 @@ impl SparseState {
         }
         let rectangles = plan_binds(self.pending.drain().map(|(_, change)| change));
         let mut images = image_binds(self, &rectangles);
+        let metadata = !self.pending_metadata.is_empty();
         for (image, bind) in self.pending_metadata.drain(..) {
             images.entry(image).or_default().opaque.push(bind);
         }
@@ -166,6 +170,9 @@ impl SparseState {
                 held: false,
             })
         };
+        if metadata {
+            self.metadata_job = bind;
+        }
         let freed = std::mem::take(&mut self.pending_freed);
         self.retire_pools(freed, Gate { host: last, bind });
     }
@@ -738,12 +745,14 @@ impl VkHost {
         let asked = Instant::now();
         let mut submission = self.submission();
         let lock_wait = asked.elapsed();
-        let locked = Instant::now();
+        let mut locked = Instant::now();
         if signal.is_some() && !submission.pending_transitions.is_empty() {
             // The bind runs beside later work, so the transitions that new
             // images still wait for go ahead of it.
             drop(submission);
             submission = self.submission_after_binds(None, None)?.0;
+            // What was waited for is not time the lock was held.
+            locked = Instant::now();
             self.flush_transitions(&mut submission)?;
         }
         let last = submission.timeline.value();
@@ -833,20 +842,26 @@ impl VkHost {
         // One attempt at whatever failed before this call, not more.
         let failures = binder.failures();
         let mut held_since = None;
+        // Taken on the first round: what is mapped while this call waits is
+        // concurrent with it, and a thread that keeps mapping would hold the
+        // call back for ever if each round asked for that too.
+        let mut target = None;
         loop {
             let submission = self.submission();
-            let (wait_job, signal_job) = {
+            let (wait_job, signal_job, metadata_job) = {
                 let mut sparse = self.sparse_state();
                 sparse.flush(binder, submission.timeline.value());
                 let job = |fence: Option<FenceId>| {
                     fence.and_then(|fence| sparse.bind_signals.get(&fence).copied())
                 };
-                (job(wait), job(signal))
+                (job(wait), job(signal), sparse.metadata_job)
             };
-            let needed = binder
-                .ordered_queued()
-                .max(wait_job.unwrap_or(0))
-                .max(signal_job.unwrap_or(0));
+            let target =
+                *target.get_or_insert_with(|| binder.ordered_queued().max(wait_job.unwrap_or(0)));
+            // Two are asked for anew: the job the submission's own signal
+            // waits for on the queue, and the one that readies a new image,
+            // whose first transition may go with this submission.
+            let needed = target.max(signal_job.unwrap_or(0)).max(metadata_job);
             if binder.submitted() >= needed {
                 if let Some(since) = held_since {
                     binder.held_back(Instant::elapsed(&since));

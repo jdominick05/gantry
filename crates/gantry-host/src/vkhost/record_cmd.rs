@@ -1018,26 +1018,28 @@ impl VkHost {
         // made meanwhile.
         //
         // Fenced binds are work too, held ones included: the bind thread gets
-        // them all to the queue first, without `submission`.
+        // those made by now to the queue first, without `submission`.
+        let mut queued = None;
         let mut submission = loop {
             let submission = self.submission_after_binds(None, None)?.0;
             let Some(binder) = &self.binder else {
                 break submission;
             };
-            let queued = binder.queued();
-            if binder.submitted() >= queued {
+            // What is mapped from here on is concurrent with this call.
+            let target = *queued.get_or_insert_with(|| binder.queued());
+            if binder.submitted() >= target {
                 break submission;
             }
             drop(submission);
             binder
-                .wait_submitted(queued, binder.failures())
+                .wait_submitted(target, binder.failures())
                 .map_err(|error| self.map_vk_error("bind_sparse", error))?;
         };
         // (#62) Queued initial transitions are submitted work the wait covers.
         self.flush_transitions(&mut submission)?;
-        if let Some(binder) = &self.binder {
+        if let (Some(binder), Some(queued)) = (&self.binder, queued) {
             binder
-                .wait_ran(binder.queued())
+                .wait_ran(queued)
                 .map_err(|error| self.map_vk_error("bind_sparse", error))?;
         }
         if let Err(err) = self.device_idle() {
