@@ -626,6 +626,8 @@ pub struct Allocator {
     granularity: u64,
     blocks: Mutex<Vec<Option<Block>>>,
     ledger: Arc<MemoryLedger>,
+    /// Buffers released lately, for the report on a lost device.
+    retired: crate::retired::RetiredRanges,
 }
 
 impl Allocator {
@@ -640,7 +642,12 @@ impl Allocator {
             granularity: buffer_image_granularity.max(1),
             blocks: Mutex::new(Vec::new()),
             ledger: Arc::new(MemoryLedger::new()),
+            retired: Default::default(),
         }
+    }
+
+    pub(crate) fn retired(&self) -> &crate::retired::RetiredRanges {
+        &self.retired
     }
 
     pub(crate) fn ledger(&self) -> &Arc<MemoryLedger> {
@@ -1154,6 +1161,13 @@ impl Allocator {
     }
 
     pub fn destroy_buffer(&self, buffer: Buffer) {
+        use crate::retired::RetiredKind;
+        let kind = match &buffer.allocation {
+            allocation if allocation.block == u32::MAX => RetiredKind::Imported,
+            allocation if allocation.mapped.is_some() => RetiredKind::Mapped,
+            _ => RetiredKind::Device,
+        };
+        self.retired.note(buffer.address, buffer.size, kind);
         unsafe { self.device.destroy_buffer(buffer.buffer, None) };
         if let Some(meta) = self.free_and_return_meta(buffer.allocation) {
             self.ledger

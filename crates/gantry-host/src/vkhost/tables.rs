@@ -489,6 +489,7 @@ impl VkHost {
     pub(super) fn commit_timeline(&self, submission: &mut Submission, value: u64) {
         submission.timeline.commit(value);
         self.last_submitted.store(value, Ordering::Release);
+        self.allocator.retired().note_submitted(value);
     }
 
     /// Query the sparse bind timeline's completed value and report device loss

@@ -26,6 +26,7 @@ pub mod macos;
 pub mod pipeline;
 pub mod pipeline_binary;
 pub mod resources;
+mod retired;
 pub mod sync;
 pub mod texture;
 pub mod vkhost;
