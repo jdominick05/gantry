@@ -493,9 +493,13 @@ pub enum F32DenormMode {
     /// Pure integer bit-manipulation ops (`v_ldexp_f32` with `omod == 0`,
     /// `v_frexp_mant_f32`, `v_frexp_exp_i32_f32`) do not trigger fallback.
     ///
-    /// Under `HardwareFtz32`, `legacy_mul`'s integer zero check tests
-    /// `(bits & 0x7FFF_FFFF) < 0x0080_0000` so `±denorm * ±inf/NaN` still
-    /// produces exact `+0.0` without calling `flush_denormal`.
+    /// Under `HardwareFtz32`, a legacy multiply of two unknown operands and a
+    /// legacy fused multiply-add test for zero with float compares, which are
+    /// shorter than tests of the operand bits and which a driver can fold into
+    /// its own legacy multiply. A denormal times infinity or NaN is `+0.0` there
+    /// only if the device flushes compare operands, which the execution mode
+    /// allows but does not require (the `fidelity` demo checks a device). A
+    /// constant or repeated multiply operand needs no such flushing.
     HardwareFtz32,
 }
 

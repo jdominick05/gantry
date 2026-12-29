@@ -35,6 +35,7 @@ mod image_atomic_extra;
 mod image_modifiers;
 mod image_sample_grad;
 mod inline_policy;
+mod legacy_form;
 mod lds;
 mod linear_work;
 mod loop_split;

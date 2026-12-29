@@ -279,6 +279,16 @@ pub(super) mod root_interp {
         env: &mut Env,
     ) -> Option<Val> {
         let start = functions[&fn_id];
+        // `OpExecutionMode DenormFlushToZero 32`: float instructions read a
+        // denormal as zero, and `OpFMul` also flushes its result.
+        let ftz = insts.iter().any(|(op, a)| *op == 16 && a[1] == 4460);
+        let flush = |v: f32| {
+            if ftz && v.abs() < f32::MIN_POSITIVE {
+                0.0f32.copysign(v)
+            } else {
+                v
+            }
+        };
         let mut regs = globals.clone();
         let mut pc = start + 1;
         let mut arg_idx = 0;
@@ -314,10 +324,11 @@ pub(super) mod root_interp {
                         regs.insert(a[1], Val::Bits(u64::from(v), 32));
                     }
                     50 => {
-                        let x = regs[&a[4]].f32();
-                        let y = regs[&a[5]].f32();
-                        let z = regs[&a[6]].f32();
-                        regs.insert(a[1], Val::Bits(u64::from(x.mul_add(y, z).to_bits()), 32));
+                        let x = flush(regs[&a[4]].f32());
+                        let y = flush(regs[&a[5]].f32());
+                        let z = flush(regs[&a[6]].f32());
+                        let fma = flush(x.mul_add(y, z));
+                        regs.insert(a[1], Val::Bits(u64::from(fma.to_bits()), 32));
                     }
                     other => panic!("unsupported GLSL ext inst {other}"),
                 },
@@ -585,7 +596,7 @@ pub(super) mod root_interp {
                     }
                 },
                 133 => {
-                    let prod = regs[&a[2]].f32() * regs[&a[3]].f32();
+                    let prod = flush(flush(regs[&a[2]].f32()) * flush(regs[&a[3]].f32()));
                     regs.insert(a[1], Val::Bits(u64::from(prod.to_bits()), 32));
                 }
                 166 => _ = regs.insert(a[1], Val::Bool(regs[&a[2]].bool() || regs[&a[3]].bool())),
@@ -638,6 +649,10 @@ pub(super) mod root_interp {
                         Val::Bits(v, 32) => (v as u32) <= regs[&a[3]].u32(),
                         _ => panic!(),
                     };
+                    regs.insert(a[1], Val::Bool(r));
+                }
+                180 => {
+                    let r = flush(regs[&a[2]].f32()) == flush(regs[&a[3]].f32());
                     regs.insert(a[1], Val::Bool(r));
                 }
                 184 => {

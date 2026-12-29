@@ -41,6 +41,7 @@ pub(super) struct ReservedHeader {
     pub(super) atomic64_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
     pub(super) legacy_mul_product: Option<u32>,
+    pub(super) legacy_products: BTreeMap<(usize, usize), u32>,
     pub(super) bvh_no_contraction: Option<bvh::BvhNoContractionIds>,
     pub(super) bvh_va_hook_fn: Option<u32>,
     pub(super) bvh_sample_state_var: Option<u32>,
@@ -614,11 +615,22 @@ pub(super) fn reserve_and_write_header(
     // section precedes the function body.
     let mut legacy_mul_product: Option<u32> = None;
     let mut legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)> = BTreeMap::new();
+    // The products of multiplies written at their site (hardware FTZ, known operands).
+    let mut legacy_products: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     for (block_index, block) in program.blocks.iter().enumerate() {
         for (inst_index, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            if alu::uses_legacy_mul(name) && legacy_mul_product.is_none() {
-                legacy_mul_product = Some(writer.id());
+            if alu::uses_legacy_mul(name) {
+                let known = setup.hw_ftz32.then(|| alu::known_operands(inst));
+                match known.unwrap_or(alu::KnownOperands::Nothing) {
+                    alu::KnownOperands::Nothing => {
+                        legacy_mul_product.get_or_insert_with(|| writer.id());
+                    }
+                    known if known.has_product() => {
+                        legacy_products.insert((block_index, inst_index), writer.id());
+                    }
+                    _ => {}
+                }
             }
             if !matches!(
                 name,
@@ -708,6 +720,7 @@ pub(super) fn reserve_and_write_header(
             storage_slots: &storage_slots,
             legacy_mads: &legacy_mads,
             legacy_mul_product,
+            legacy_products: &legacy_products,
             bvh_no_contraction: bvh_no_contraction.as_ref(),
             bvh_va_hook_fn,
             bvh_sample_state_var,
@@ -767,6 +780,7 @@ pub(super) fn reserve_and_write_header(
         atomic64_fns,
         legacy_mads,
         legacy_mul_product,
+        legacy_products,
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
@@ -987,6 +1001,7 @@ struct HeaderDeclarations<'a> {
     storage_slots: &'a BTreeSet<u32>,
     legacy_mads: &'a BTreeMap<(usize, usize), (Option<u32>, u32)>,
     legacy_mul_product: Option<u32>,
+    legacy_products: &'a BTreeMap<(usize, usize), u32>,
     bvh_no_contraction: Option<&'a bvh::BvhNoContractionIds>,
     bvh_va_hook_fn: Option<u32>,
     bvh_sample_state_var: Option<u32>,
@@ -1079,6 +1094,7 @@ fn write_header(
         storage_slots,
         legacy_mads,
         legacy_mul_product,
+        legacy_products,
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
@@ -1581,7 +1597,7 @@ fn write_header(
     // Shared legacy multiply helper's OpFMul, and every legacy multiply-add's
     // product and sum, so the two-step rounding survives a driver's
     // contraction pass.
-    if let Some(product) = legacy_mul_product {
+    for &product in legacy_mul_product.iter().chain(legacy_products.values()) {
         writer.op(OP_DECORATE, &[product, DECORATION_NO_CONTRACTION]);
     }
     for &(product, sum) in legacy_mads.values() {

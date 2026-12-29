@@ -1,4 +1,5 @@
 //! Legacy float helpers: denormal flushing and legacy multiply/multiply-add.
+use super::legacy_form;
 use super::*;
 
 pub(in crate::spirv::emit_stage) fn uses_legacy_mul(name: &str) -> bool {
@@ -75,14 +76,14 @@ pub(in crate::spirv::emit_stage) fn flush_denormal_helper(
 /// signed zero, multiplies into `product_id` (decorated `NoContraction` in the
 /// header so a driver cannot fuse or re-associate across it), flushes a
 /// denormal product, and replaces `0.0 * anything` (including `±inf` and `NaN`)
-/// with `+0.0`.
+/// with `+0.0`, testing the operand bits.
 ///
-/// Under `HardwareFtz32` (`flush_denormal_fn = None`, `min_normal_u32 = Some(c)`):
-/// omits `flush_denormal` calls because `OpExecutionMode DenormFlushToZero 32`
-/// flushes inputs and output of `OpFMul`, and replaces the integer zero check
-/// `(bits & 0x7FFF_FFFF) == 0` with `(bits & 0x7FFF_FFFF) < 0x0080_0000`
-/// (`OpULessThan`) because `OpBitcast` does not flush denorms — ensuring
-/// `±denorm * ±inf/NaN` still returns exact `+0.0`.
+/// Under `HardwareFtz32` (`flush_denormal_fn = None`, `f32_zero = Some(+0.0)`):
+/// `OpExecutionMode DenormFlushToZero 32` flushes, and the zero test is written
+/// with float compares, which a driver can fold into its own legacy multiply
+/// (see [`legacy_form::hardware_body`]). A denormal operand compares equal to
+/// zero there only if the device flushes compare operands, which the execution
+/// mode allows but does not require.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
     writer: &mut Writer,
@@ -95,7 +96,7 @@ pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
     flush_denormal_fn: Option<u32>,
     product_id: u32,
     abs_mask: u32,
-    min_normal_u32: Option<u32>,
+    f32_zero: Option<u32>,
     zero: u32,
 ) {
     writer.op(
@@ -109,8 +110,7 @@ pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
 
     let entry = writer.id();
     writer.op(OP_LABEL, &[entry]);
-    let (left, right, flushed, zero_cmp_op, zero_bound) = if let Some(flush_fn) = flush_denormal_fn
-    {
+    let out = if let Some(flush_fn) = flush_denormal_fn {
         let left = writer.id();
         writer.op(OP_FUNCTION_CALL, &[f32_type, left, flush_fn, left_in]);
         let right = writer.id();
@@ -118,35 +118,36 @@ pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
         writer.op(OP_FMUL, &[f32_type, product_id, left, right]);
         let flushed = writer.id();
         writer.op(OP_FUNCTION_CALL, &[f32_type, flushed, flush_fn, product_id]);
-        (left, right, flushed, OP_I_EQUAL, zero)
+        let left_bits = writer.id();
+        writer.op(OP_BITCAST, &[u32_type, left_bits, left]);
+        let left_abs = writer.id();
+        writer.op(OP_BITWISE_AND, &[u32_type, left_abs, left_bits, abs_mask]);
+        let left_zero = writer.id();
+        writer.op(OP_I_EQUAL, &[bool_type, left_zero, left_abs, zero]);
+        let right_bits = writer.id();
+        writer.op(OP_BITCAST, &[u32_type, right_bits, right]);
+        let right_abs = writer.id();
+        writer.op(OP_BITWISE_AND, &[u32_type, right_abs, right_bits, abs_mask]);
+        let right_zero = writer.id();
+        writer.op(OP_I_EQUAL, &[bool_type, right_zero, right_abs, zero]);
+        let any_zero = writer.id();
+        writer.op(OP_LOGICAL_OR, &[bool_type, any_zero, left_zero, right_zero]);
+        let flushed_bits = writer.id();
+        writer.op(OP_BITCAST, &[u32_type, flushed_bits, flushed]);
+        let res_bits = writer.id();
+        writer.op(
+            OP_SELECT,
+            &[u32_type, res_bits, any_zero, zero, flushed_bits],
+        );
+        let out = writer.id();
+        writer.op(OP_BITCAST, &[f32_type, out, res_bits]);
+        out
     } else {
-        let min_normal = min_normal_u32.expect("MIN_NORMAL u32 constant for HardwareFtz32");
-        writer.op(OP_FMUL, &[f32_type, product_id, left_in, right_in]);
-        (left_in, right_in, product_id, OP_U_LESS_THAN, min_normal)
+        let f32_zero = f32_zero.expect("+0.0 f32 constant for HardwareFtz32");
+        legacy_form::hardware_body(
+            writer, f32_type, bool_type, f32_zero, left_in, right_in, product_id,
+        )
     };
-    let left_bits = writer.id();
-    writer.op(OP_BITCAST, &[u32_type, left_bits, left]);
-    let left_abs = writer.id();
-    writer.op(OP_BITWISE_AND, &[u32_type, left_abs, left_bits, abs_mask]);
-    let left_zero = writer.id();
-    writer.op(zero_cmp_op, &[bool_type, left_zero, left_abs, zero_bound]);
-    let right_bits = writer.id();
-    writer.op(OP_BITCAST, &[u32_type, right_bits, right]);
-    let right_abs = writer.id();
-    writer.op(OP_BITWISE_AND, &[u32_type, right_abs, right_bits, abs_mask]);
-    let right_zero = writer.id();
-    writer.op(zero_cmp_op, &[bool_type, right_zero, right_abs, zero_bound]);
-    let any_zero = writer.id();
-    writer.op(OP_LOGICAL_OR, &[bool_type, any_zero, left_zero, right_zero]);
-    let flushed_bits = writer.id();
-    writer.op(OP_BITCAST, &[u32_type, flushed_bits, flushed]);
-    let res_bits = writer.id();
-    writer.op(
-        OP_SELECT,
-        &[u32_type, res_bits, any_zero, zero, flushed_bits],
-    );
-    let out = writer.id();
-    writer.op(OP_BITCAST, &[f32_type, out, res_bits]);
     writer.op(OP_RETURN_VALUE, &[out]);
     writer.op(OP_FUNCTION_END, &[]);
 }
@@ -219,31 +220,37 @@ impl StageEmit<'_> {
         target: u32,
         offset: usize,
     ) -> Result<(), ShaderError> {
-        let abs_mask = self.constant(Ty::U32, ABS_MASK, offset)?;
         let fzero = self.constant(Ty::F32, 0.0f32.to_bits(), offset)?;
-        let (left, right, addend, zero_cmp_op, zero_bound) = if self.hw_ftz32 {
-            let min_normal = self.constant(Ty::U32, MIN_NORMAL, offset)?;
-            (left, right, addend, OP_U_LESS_THAN, min_normal)
+        let (left, right, addend, any_zero) = if self.hw_ftz32 {
+            // As in the legacy multiply: the flush mode makes these true for a denormal too.
+            let l_zero = writer.id();
+            writer.op(OP_F_ORD_EQUAL, &[self.bool_type, l_zero, left, fzero]);
+            let r_zero = writer.id();
+            writer.op(OP_F_ORD_EQUAL, &[self.bool_type, r_zero, right, fzero]);
+            let any_zero = writer.id();
+            writer.op(OP_LOGICAL_OR, &[self.bool_type, any_zero, l_zero, r_zero]);
+            (left, right, addend, any_zero)
         } else {
+            let abs_mask = self.constant(Ty::U32, ABS_MASK, offset)?;
             let l = self.flush_denormal(writer, left, offset)?;
             let r = self.flush_denormal(writer, right, offset)?;
             let c = self.flush_denormal(writer, addend, offset)?;
-            (l, r, c, OP_I_EQUAL, self.zero)
+            let l_bits = writer.id();
+            writer.op(OP_BITCAST, &[self.u32_type, l_bits, l]);
+            let l_abs = writer.id();
+            writer.op(OP_BITWISE_AND, &[self.u32_type, l_abs, l_bits, abs_mask]);
+            let l_zero = writer.id();
+            writer.op(OP_I_EQUAL, &[self.bool_type, l_zero, l_abs, self.zero]);
+            let r_bits = writer.id();
+            writer.op(OP_BITCAST, &[self.u32_type, r_bits, r]);
+            let r_abs = writer.id();
+            writer.op(OP_BITWISE_AND, &[self.u32_type, r_abs, r_bits, abs_mask]);
+            let r_zero = writer.id();
+            writer.op(OP_I_EQUAL, &[self.bool_type, r_zero, r_abs, self.zero]);
+            let any_zero = writer.id();
+            writer.op(OP_LOGICAL_OR, &[self.bool_type, any_zero, l_zero, r_zero]);
+            (l, r, c, any_zero)
         };
-        let l_bits = writer.id();
-        writer.op(OP_BITCAST, &[self.u32_type, l_bits, left]);
-        let l_abs = writer.id();
-        writer.op(OP_BITWISE_AND, &[self.u32_type, l_abs, l_bits, abs_mask]);
-        let l_zero = writer.id();
-        writer.op(zero_cmp_op, &[self.bool_type, l_zero, l_abs, zero_bound]);
-        let r_bits = writer.id();
-        writer.op(OP_BITCAST, &[self.u32_type, r_bits, right]);
-        let r_abs = writer.id();
-        writer.op(OP_BITWISE_AND, &[self.u32_type, r_abs, r_bits, abs_mask]);
-        let r_zero = writer.id();
-        writer.op(zero_cmp_op, &[self.bool_type, r_zero, r_abs, zero_bound]);
-        let any_zero = writer.id();
-        writer.op(OP_LOGICAL_OR, &[self.bool_type, any_zero, l_zero, r_zero]);
         let a = writer.id();
         writer.op(OP_SELECT, &[self.f32_type, a, any_zero, fzero, left]);
         let b = writer.id();

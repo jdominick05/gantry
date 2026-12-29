@@ -8,6 +8,7 @@ pub(super) struct StageDecls {
     pub(super) const_offsets: BTreeMap<(usize, usize), [i32; 3]>,
     pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
     pub(super) legacy_mul_product: Option<u32>,
+    pub(super) legacy_products: BTreeMap<(usize, usize), u32>,
     pub(super) samplers: Option<u32>,
     pub(super) void: u32,
     pub(super) u32_type: u32,
@@ -195,6 +196,7 @@ pub(super) fn emit_declarations(
         atomic64_fns,
         legacy_mads,
         legacy_mul_product,
+        legacy_products,
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
@@ -1244,7 +1246,8 @@ pub(super) fn emit_declarations(
     for block in &program.blocks {
         for inst in &block.insts {
             let name = inst.name();
-            need_legacy_mul |= alu::uses_legacy_mul(name);
+            need_legacy_mul |= alu::uses_legacy_mul(name)
+                && (!hw_ftz32 || alu::known_operands(inst) == alu::KnownOperands::Nothing);
             need_flush_denormal |= !hw_ftz32 && alu::uses_flush_denormal(name);
             buffer_load |= buffer_load_dwords(name) != 0;
             heap_load_dword |=
@@ -1994,6 +1997,7 @@ pub(super) fn emit_declarations(
         const_offsets,
         legacy_mads,
         legacy_mul_product,
+        legacy_products,
         samplers,
         void,
         u32_type,

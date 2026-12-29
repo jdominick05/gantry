@@ -349,7 +349,7 @@ impl StageEmit<'_> {
         if let (Some(function), Some(ty), Some(product_id)) =
             (legacy_mul_fn, legacy_mul_type, legacy_mul_product)
         {
-            let min_normal_u32 = self.hw_ftz32.then(|| u32_constants[&MIN_NORMAL]);
+            let f32_zero = self.hw_ftz32.then(|| self.f32_constants[&0]);
             if self.hw_ftz32 || flush_denormal_fn.is_some() {
                 alu::legacy_mul_helper(
                     writer,
@@ -362,7 +362,7 @@ impl StageEmit<'_> {
                     flush_denormal_fn,
                     product_id,
                     u32_constants[&ABS_MASK],
-                    min_normal_u32,
+                    f32_zero,
                     zero,
                 );
             }

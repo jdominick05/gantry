@@ -488,6 +488,7 @@ pub(super) fn emit_stage_with_emit_options(
         flush_denormal_fn: decls.flush_denormal_fn,
         legacy_mul_fn: decls.legacy_mul_fn,
         legacy_mul_product: decls.legacy_mul_product,
+        legacy_products: decls.legacy_products,
         images: decls.image_ids,
         uint_images: decls.uint_image_ids,
         sint_images: decls.sint_image_ids,
@@ -741,6 +742,8 @@ pub(super) struct StageEmit<'a> {
     /// Pre-reserved `OpFMul` result id inside `legacy_mul_fn`, decorated
     /// `NoContraction` in the header.
     legacy_mul_product: Option<u32>,
+    /// Products of the legacy multiplies written at their site, by (block, inst).
+    legacy_products: std::collections::BTreeMap<(usize, usize), u32>,
     /// RFC 0005's fixed texture set (sampled images per `ImageShape`), when declared.
     images: [Option<ImageIds>; ImageShape::COUNT],
     /// Aliased `%uint` sampled images on binding 0 for integer/stencil loads and resinfo.
@@ -1778,9 +1781,11 @@ impl StageEmit<'_> {
         inst: &Inst,
         site: (usize, usize),
     ) -> bool {
+        // A site the header decorated an id for has to define that id.
         if self.movrel_var.is_some()
             || inst.writes.is_empty()
             || self.legacy_mads.contains_key(&site)
+            || self.legacy_products.contains_key(&site)
         {
             return false;
         }

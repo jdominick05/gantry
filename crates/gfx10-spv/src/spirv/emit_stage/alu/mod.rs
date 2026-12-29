@@ -11,6 +11,7 @@ mod f64_ops;
 mod float;
 mod integer;
 mod legacy;
+mod legacy_form;
 mod media;
 mod moves;
 mod operands;
@@ -25,6 +26,7 @@ pub(in crate::spirv) use dot::{
 };
 pub(super) use f64::collect_f64_literals;
 pub(in crate::spirv) use f64::{f64_unsupported_modifier, is_f64_op};
+pub(super) use legacy_form::{KnownOperands, known_operands};
 pub(super) use legacy::{
     flush_denormal_helper, legacy_mul_helper, uses_flush_denormal, uses_legacy_fma,
     uses_legacy_mul,

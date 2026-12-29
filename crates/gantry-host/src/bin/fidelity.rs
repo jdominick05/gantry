@@ -28,6 +28,9 @@ use gantry_host::pipeline::ComputePipeline;
 use gantry_host::resources::{Allocator, MemoryKind};
 use gantry_host::sync::{barrier, Frames};
 
+#[path = "fidelity_legacy_mul/mod.rs"]
+mod legacy_mul;
+
 /// The dwords in store order (byte offset = 4 * index).
 const EXPECTED: [(&str, u32); 36] = [
     ("mul_legacy denormal input", 0x0000_0000),
@@ -593,6 +596,8 @@ fn run(context: &Context) -> Result<()> {
             v12_props.denorm_behavior_independence
         );
     }
+
+    legacy_mul::run(context, &allocator, &mut frames, hw_ftz_supported)?;
 
     frames.destroy(device);
     Ok(())

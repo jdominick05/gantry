@@ -471,10 +471,11 @@ pub(super) fn prepare_stage(
             .flat_map(|block| &block.insts)
             .any(|inst| alu::uses_legacy_mul(inst.name()) || alu::uses_legacy_fma(inst.name()))
     {
-        // Under HardwareFtz32, legacy_mul and legacy_fma test
-        // `(bits & ABS_MASK) < MIN_NORMAL` as an unsigned integer compare so
-        // denormals are treated as zero.
+        // Under HardwareFtz32 a legacy multiply compares its operands with +0.0,
+        // or, with one constant factor, tests `(bits & ABS_MASK) < MIN_NORMAL`
+        // as an unsigned integer compare.
         u32_bits.push(MIN_NORMAL);
+        f32_bits.push(0);
     }
     if graphics.uses_half_export || mesh_plan.as_ref().is_some_and(MeshPlan::uses_half_export) {
         // The exact f16 widening of a half-row export (RFC 0015 section 8).
@@ -1812,9 +1813,9 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
 ///   `v_fma_legacy_f32`, `v_fmac_legacy_f32`, `v_mad_f32`, `v_madmk_f32`,
 ///   `v_madak_f32`, `v_mac_f32`, `v_rcp_f32`, `v_rcp_iflag_f32`) flush f32
 ///   denormal inputs and outputs to signed zero regardless of
-///   `MODE.FP_DENORM[1:0]`. These are exact under `DenormFlushToZero 32` (with
-///   `legacy_mul`/`legacy_fma`'s integer zero check widened to
-///   `(bits & ABS_MASK) < MIN_NORMAL`).
+///   `MODE.FP_DENORM[1:0]`. These are exact under `DenormFlushToZero 32` as
+///   far as the device flushes operands: the zero tests of the legacy
+///   instructions are float compares, which rely on it.
 /// - **Standard f32 ALU & transcendental ops** (`v_add_f32`, `v_sub_f32`,
 ///   `v_subrev_f32`, `v_mul_f32`, `v_div_f32`, `v_fma_f32`, `v_fmaak_f32`,
 ///   `v_fmamk_f32`, `v_fmac_f32`, `v_fma_mix_f32`, `v_min_f32`, `v_max_f32`,

@@ -634,7 +634,13 @@ impl StageEmit<'_> {
                 }
             }
             AluOp::LegacyMul => {
-                self.emit_legacy_mul(writer, args[0], args[1], Some(op_target), offset)?;
+                let (left, right, out) = (args[0], args[1], Some(op_target));
+                if self
+                    .emit_known_legacy_mul(writer, inst, site, left, right, out)?
+                    .is_none()
+                {
+                    self.emit_legacy_mul(writer, left, right, out, offset)?;
+                }
             }
             AluOp::LegacyFma => {
                 self.emit_legacy_fma(writer, args[0], args[1], args[2], op_target, offset)?;
