@@ -1229,3 +1229,81 @@ fn jump_table_refuses_live_scc_non_dominated_and_invalid_targets() {
     ];
     check_isa(&mid_inst_unaligned, "a branch lands inside an instruction");
 }
+
+/// `v_mov_b32 v1, 0 ; v_mov_b32 v3, 0 ; L: <body> ; s_cbranch_vccnz L`.
+fn loop_over(body: &[u32]) -> Vec<u32> {
+    let mut words = vec![0x7E02_0280, 0x7E06_0280];
+    words.extend(body);
+    let back = u16::try_from(body.len() + 1).unwrap().wrapping_neg();
+    words.extend([0xBF87_0000 | u32::from(back), S_ENDPGM]);
+    words
+}
+
+/// `ds_write_b32 v3, v0` and `ds_read_b32 v2, v3`.
+const LDS_WRITE_V0: [u32; 2] = [0xD834_0000, 0x0000_0003];
+const LDS_READ_V2: [u32; 2] = [0xD8D8_0000, 0x0200_0003];
+/// `v_cmp_eq_u32 vcc_lo, 0, v2`.
+const V2_IS_ZERO: u32 = 0x7D84_0480;
+
+fn refused_at(offset: usize) -> Result<Program, ShaderError> {
+    Err(ShaderError::Unsupported {
+        offset,
+        what: "coherent load in a wait loop",
+    })
+}
+
+#[test]
+fn a_wait_through_a_store_or_an_lds_write_is_refused() {
+    let [w0, w1] = load(true, false);
+    // load v0 ; ds_write v0 ; ds_read v2 ; compare v2.
+    let body = [&[w0, w1][..], &LDS_WRITE_V0, &LDS_READ_V2, &[V2_IS_ZERO]].concat();
+    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+    // load v0 ; buffer_store_dword v0 ; buffer_load_dword v2 ; compare v2.
+    let body = [w0, w1, 0xE070_0000, 0x7D00_0000, 0xE030_0000, 0x7D00_0200, V2_IS_ZERO];
+    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+}
+
+#[test]
+fn a_coherent_load_into_lds_in_a_loop_is_refused() {
+    // buffer_load_dword lds glc ; ds_read v2 ; compare v2.
+    let [w0, w1] = load(true, false);
+    let body = [&[w0 | 1 << 16, w1][..], &LDS_READ_V2, &[V2_IS_ZERO]].concat();
+    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+}
+
+#[test]
+fn a_branch_on_the_loaded_value_that_guards_a_store_is_refused() {
+    // load v0 ; v_cmp_eq_u32 vcc_lo, 0, v0 ; s_cbranch_vccz over ds_write v1 ;
+    // ds_read v2 ; compare v2.
+    let [w0, w1] = load(true, false);
+    let body = [
+        &[w0, w1, 0x7D84_0080, 0xBF86_0002, 0xD834_0000, 0x0000_0103][..],
+        &LDS_READ_V2,
+        &[V2_IS_ZERO],
+    ]
+    .concat();
+    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+}
+
+#[test]
+fn a_loop_that_stores_something_else_still_translates() {
+    // s_mov_b32 s4, 0 ; L: load v0 glc ; buffer_store_dword v1 ;
+    // s_add_i32 s4, s4, 1 ; s_cmp_lg_u32 s4, 4 ; s_cbranch_scc1 L ;
+    // buffer_store_dword v0, after the loop.
+    let [w0, w1] = load(true, true);
+    build_result(&[
+        0x7E02_0280,
+        0xBE84_0380,
+        w0,
+        w1,
+        0xE070_0000,
+        0x7D00_0100,
+        0x8104_8104,
+        0xBF07_8404,
+        0xBF85_FFF9,
+        0xE070_0000,
+        0x7D00_0000,
+        S_ENDPGM,
+    ])
+    .expect("the loaded value reaches no store in the loop and no exit");
+}
