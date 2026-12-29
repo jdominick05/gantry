@@ -477,7 +477,7 @@ impl<I: CreateInfo> Places for Attempt<'_, I> {
 fn from_record<I: CreateInfo>(
     device: &ash::Device,
     binaries: &PipelineBinaries,
-    mut keyed: I,
+    keyed: I,
     record: Vec<PipelineBinary>,
 ) -> Result<vk::Pipeline, vk::Result> {
     let record = record
