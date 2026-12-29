@@ -157,6 +157,7 @@ impl SparseState {
             binder.push(BindJob {
                 images,
                 entries: rectangles.len() as u64,
+                tiles: tiles_in(&rectangles),
                 #[cfg(test)]
                 rectangles,
                 host_wait: last,
@@ -196,6 +197,7 @@ impl SparseState {
             value = binder.push(BindJob {
                 images: image_binds(self, rectangles),
                 entries: rectangles.len() as u64,
+                tiles: tiles_in(rectangles),
                 #[cfg(test)]
                 rectangles: rectangles.to_vec(),
                 host_wait: last,
@@ -234,6 +236,7 @@ impl SparseState {
         binder.push(BindJob {
             images: image_binds(self, &rectangles),
             entries: rectangles.len() as u64,
+            tiles: tiles_in(&rectangles),
             #[cfg(test)]
             rectangles,
             host_wait: last,
@@ -827,8 +830,17 @@ impl VkHost {
             .as_ref()
             .map(|binder| binder.times())
             .unwrap_or_default();
+        let gaps = self
+            .binder
+            .as_ref()
+            .map(|binder| binder.gaps())
+            .unwrap_or_default();
         let mut stats = SparseTimingStats::default();
         stats.bind_calls = times.calls;
+        stats.bind_tiles = times.tiles;
+        stats.bind_images = times.images;
+        stats.bind_gap_micros = gaps.micros;
+        stats.bind_gap_micros_max = gaps.micros_max;
         stats.bind_call_micros = times.call_micros;
         stats.bind_call_micros_max = times.call_micros_max;
         stats.bind_queue_lock_micros = times.queue_lock_micros;
@@ -896,6 +908,13 @@ pub(super) fn memory_type(context: &Context, allocator: &Allocator) -> Option<u3
     (requirements.alignment == TILE_BYTES)
         .then(|| allocator.type_index(requirements.memory_type_bits, MemoryKind::Device))
         .flatten()
+}
+
+fn tiles_in(rectangles: &[TileBind]) -> u64 {
+    rectangles
+        .iter()
+        .map(|bind| u64::from(bind.width) * u64::from(bind.height))
+        .sum()
 }
 
 /// The Vulkan binds for the rectangles of tiles that changed.

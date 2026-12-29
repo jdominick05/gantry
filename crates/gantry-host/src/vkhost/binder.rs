@@ -35,6 +35,8 @@ use gantry_host_api::sparse::TileBind;
 
 use super::OwnedSemaphore;
 
+mod gap;
+
 /// The binds of one image.
 #[derive(Default)]
 pub(super) struct ImageBinds {
@@ -48,6 +50,8 @@ pub(super) struct BindJob {
     pub(super) images: BTreeMap<vk::Image, ImageBinds>,
     /// The rectangles of tiles it binds, for the statistics.
     pub(super) entries: u64,
+    /// The tiles in them.
+    pub(super) tiles: u64,
     #[cfg(test)]
     pub(super) rectangles: Vec<TileBind>,
     /// The host-timeline value of the work submitted before the job was made,
@@ -107,6 +111,9 @@ pub(super) struct Times {
     pub(super) call_micros: u64,
     pub(super) call_micros_max: u64,
     pub(super) queue_lock_micros: u64,
+    /// Tiles the queue has taken, and the images each job named, summed over the jobs.
+    pub(super) tiles: u64,
+    pub(super) images: u64,
     pub(super) held: u64,
     pub(super) held_micros: u64,
     pub(super) held_micros_max: u64,
@@ -186,6 +193,8 @@ impl Shared {
                 Ok(_) => {
                     state.submitted = value;
                     state.binds += job.entries;
+                    state.times.tiles += job.tiles;
+                    state.times.images += job.images.len() as u64;
                     #[cfg(test)]
                     {
                         state.issued = job.rectangles;
@@ -404,6 +413,7 @@ struct BindQueue {
     /// The bind timeline.
     timeline: vk::Semaphore,
     host_timeline: vk::Semaphore,
+    watch: std::sync::mpsc::Sender<Option<gap::Watched>>,
     #[cfg(test)]
     lag: Arc<Lag>,
 }
@@ -535,6 +545,7 @@ impl BindQueue {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let queue_wait = asked.elapsed();
+        let issued = Instant::now();
         // SAFETY: the host keeps every image, memory and semaphore of a job
         // until the bind timeline passes its value, and the queue is used
         // under its lock.
@@ -548,6 +559,18 @@ impl BindQueue {
             let fence = fence.map(|(fence, at)| (Arc::clone(fence), *at));
             self.relay(value, fence, late);
         }
+        // A watcher that has ended measures nothing; the bind is made all the same.
+        let _ = self.watch.send(Some(gap::Watched {
+            waits,
+            wait_values,
+            keep: job
+                .waits
+                .iter()
+                .map(|(fence, _)| Arc::clone(fence))
+                .collect(),
+            value,
+            issued,
+        }));
         Ok(queue_wait)
     }
 }
@@ -558,6 +581,7 @@ pub(super) struct Binder {
     device: Arc<ash::Device>,
     queue_lock: Arc<Mutex<()>>,
     timeline: vk::Semaphore,
+    watch: gap::Watch,
     #[cfg(test)]
     lag: Arc<Lag>,
 }
@@ -590,7 +614,14 @@ impl Binder {
             done: unsafe { device.create_semaphore(&info, None) }?,
             ..Lag::default()
         });
+        let fail = |()| {
+            // SAFETY: nothing uses the semaphore.
+            unsafe { device.destroy_semaphore(timeline, None) };
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        };
+        let watch = gap::Watch::start(Arc::clone(&device), timeline).map_err(|_| fail(()))?;
         let target = BindQueue {
+            watch: watch.sender(),
             #[cfg(test)]
             lag: Arc::clone(&lag),
             device: Arc::clone(&device),
@@ -599,17 +630,22 @@ impl Binder {
             timeline,
             host_timeline,
         };
-        let jobs =
-            Jobs::start(Box::new(move |value, job| target.bind(value, job))).map_err(|_| {
-                // SAFETY: nothing uses the semaphore.
-                unsafe { device.destroy_semaphore(timeline, None) };
-                vk::Result::ERROR_OUT_OF_HOST_MEMORY
-            })?;
+        let jobs = Jobs::start(Box::new(move |value, job| target.bind(value, job)));
+        let jobs = match jobs {
+            Ok(jobs) => jobs,
+            Err(_) => {
+                // The watcher goes before the semaphore it may wait on.
+                let mut watch = watch;
+                watch.stop();
+                return Err(fail(()));
+            }
+        };
         Ok(Self {
             jobs,
             device,
             queue_lock,
             timeline,
+            watch,
             #[cfg(test)]
             lag,
         })
@@ -624,6 +660,11 @@ impl Binder {
 
     pub(super) fn timeline(&self) -> vk::Semaphore {
         self.timeline
+    }
+
+    /// What the binds the queue has run added after what they waited for.
+    pub(super) fn gaps(&self) -> gap::Gaps {
+        self.watch.gaps()
     }
 
     pub(super) fn queue_lock(&self) -> &Arc<Mutex<()>> {
@@ -655,6 +696,7 @@ impl Binder {
         self.jobs.stop();
         // A lost device runs nothing any more.
         let _ = self.wait_ran(self.jobs.submitted());
+        self.watch.stop();
         #[cfg(test)]
         if let Some(newest) = self.lag.newest.lock().unwrap().take() {
             newest.join().unwrap();
