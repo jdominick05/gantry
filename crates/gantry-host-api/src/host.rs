@@ -83,7 +83,9 @@ use crate::resource::{
     BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements, SubresourceRange,
     TextureDesc, TextureViewDesc,
 };
-use crate::sparse::{SparseMemoryStats, TextureTiling, TileMapping, TilePoolDesc};
+use crate::sparse::{
+    SparseMemoryStats, SparseTimingStats, TextureTiling, TileMapping, TilePoolDesc,
+};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
 /// A neutral GPU host: the one seam every runtime adapter implements.
@@ -1342,5 +1344,13 @@ pub trait HostGpu: Send + Sync {
     ) -> GpuResult<()> {
         let _ = store;
         Err(crate::GpuError::Unsupported("pipeline binaries"))
+    }
+
+    /// Where the time of fenced mappings and binds went.
+    ///
+    /// Requires [`Features::sparse_textures`], and a host that times them; the
+    /// default answers `Unsupported("sparse textures")`.
+    fn sparse_timing_stats(&self) -> GpuResult<SparseTimingStats> {
+        Err(crate::GpuError::Unsupported("sparse textures"))
     }
 }
