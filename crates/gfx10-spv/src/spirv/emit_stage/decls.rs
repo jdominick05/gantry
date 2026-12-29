@@ -1490,9 +1490,7 @@ pub(super) fn emit_declarations(
         let id = writer.id();
         writer.op(
             OP_TYPE_FUNCTION,
-            &[
-                id, u32_type, u64_type, u64_type, u64_type, u64_type, u64_type,
-            ],
+            &[id, u32_type, u64_type, u64_type, u64_type],
         );
         Some(id)
     } else {

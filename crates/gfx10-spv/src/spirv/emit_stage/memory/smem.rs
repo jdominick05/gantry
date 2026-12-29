@@ -112,6 +112,61 @@ impl StageEmit<'_> {
         Ok(())
     }
 
+    /// The first byte offset an `s_buffer_load_dword*` may not read, one value
+    /// for all its dwords: 0 for a base of 0, else the smaller of the byte limit
+    /// and the offset at which the address would leave the base's canonical half.
+    ///
+    /// A dword at checked offset `o >= 0` has the address `base + o - (imm & 3)`:
+    /// the address drops the immediate's low two bits and the check does not.
+    /// With `room = 2^47 - (base mod 2^47)`, the address stays in the base's
+    /// half, and does not wrap, exactly when `o - (imm & 3) < room`. A negative
+    /// immediate gives offsets above every limit.
+    fn smem_buffer_end(
+        &self,
+        writer: &mut Writer,
+        base_address: u32,
+        byte_limit: u32,
+        immediate: i32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let constant = |bits: u64| {
+            self.u64_constants
+                .get(&bits)
+                .copied()
+                .ok_or(ShaderError::Unsupported {
+                    offset,
+                    what: "buffer address limit",
+                })
+        };
+        let u64_type = self.u64_type;
+        let in_half = writer.id();
+        writer.op(
+            OP_BITWISE_AND,
+            &[
+                u64_type,
+                in_half,
+                base_address,
+                constant(VSHARP_HALF_LIMIT - 1)?,
+            ],
+        );
+        let mut room = writer.id();
+        writer.op(
+            OP_I_SUB,
+            &[u64_type, room, constant(VSHARP_HALF_LIMIT)?, in_half],
+        );
+        let dropped = if immediate >= 0 { immediate & 3 } else { 0 };
+        if dropped != 0 {
+            let sum = writer.id();
+            writer.op(OP_IADD, &[u64_type, sum, room, constant(dropped as u64)?]);
+            room = sum;
+        }
+        let cut = self.compare(writer, OP_U_LESS_THAN, room, byte_limit);
+        let end = self.select(writer, u64_type, cut, room, byte_limit);
+        let zero = constant(0)?;
+        let bound = self.compare(writer, OP_I_NOT_EQUAL, base_address, zero);
+        Ok(self.select(writer, u64_type, bound, end, zero))
+    }
+
     pub(in crate::spirv::emit_stage) fn smem_buffer_load(
         &self,
         writer: &mut Writer,
@@ -264,14 +319,7 @@ impl StageEmit<'_> {
             offset,
             what: "buffer load helper",
         })?;
-        let address_limit =
-            *self
-                .u64_constants
-                .get(&VSHARP_HALF_LIMIT)
-                .ok_or(ShaderError::Unsupported {
-                    offset,
-                    what: "buffer address limit",
-                })?;
+        let end = self.smem_buffer_end(writer, base_address, byte_limit, *smem, offset)?;
         // The ISA ignores the immediate's low two bits for the
         // address but checks each dword's raw byte offset against the
         // byte limit. A size that is not a multiple of 4 therefore
@@ -307,16 +355,7 @@ impl StageEmit<'_> {
             let loaded = writer.id();
             writer.op(
                 OP_FUNCTION_CALL,
-                &[
-                    self.u32_type,
-                    loaded,
-                    function,
-                    address,
-                    at,
-                    byte_limit,
-                    base_address,
-                    address_limit,
-                ],
+                &[self.u32_type, loaded, function, address, at, end],
             );
             let (_, value) = inst.writes[i as usize];
             self.copy_value(writer, value, loaded, Ty::U32, offset)?;

@@ -207,7 +207,11 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                             // The V# address mask, the stride's shift and
                             // 14-bit mask, sign-extend shift, and canonical half limit.
                             u32s.extend([0xFFFF, 16, 0x3FFF]);
-                            u64s.extend([16, VSHARP_HALF_LIMIT]);
+                            u64s.extend([0, 16, VSHARP_HALF_LIMIT, VSHARP_HALF_LIMIT - 1]);
+                            // The immediate's low bits, which the address drops.
+                            if *offset > 0 && *offset & 3 != 0 {
+                                u64s.push((*offset & 3) as u64);
+                            }
                         }
                     }
                 }
