@@ -385,6 +385,15 @@ impl BindQueue {
             .image_binds(&levels)
             .image_opaque_binds(&opaque)
             .push_next(&mut timeline);
+        // Only the queue is locked, not the images, so other calls may record
+        // with them and make views of them while this one runs. Vulkan: "All
+        // commands support being called concurrently from multiple threads,
+        // but certain parameters, or components of parameters are defined to
+        // be externally synchronized" (Threading Behavior), and for
+        // vkQueueBindSparse those are `queue` and `fence` alone. The registry
+        // listed the images too up to 1.3.204. On the GPU, "Applications can
+        // access other ranges of the same resource while a bind operation is
+        // executing" (Sparse Resources).
         let _queue = self
             .lock
             .lock()

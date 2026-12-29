@@ -501,7 +501,12 @@ fn an_unmapped_tile_is_reused_by_another_level() {
         .unwrap();
     rig.write(texture, size, 1, 0, 0x33);
     rig.expect(texture, size, 1, 0, 0x33);
+    // Its tiles are taken off their memory before another texture gets them.
+    let binds = || rig.host.sparse_memory_stats().unwrap().binds;
+    let before = binds();
     rig.host.destroy_texture(texture);
+    rig.host.wait_idle().unwrap();
+    assert_eq!(binds(), before + 1);
     rig.host.destroy_tile_pool(pool);
     rig.finish();
 }

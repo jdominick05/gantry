@@ -699,7 +699,7 @@ pub trait HostGpu: Send + Sync {
         let _ = pool;
     }
 
-    /// Apply `mappings` in order.
+    /// Apply `mappings` in order, and make later submissions wait for them.
     ///
     /// This is a queue operation, not a recording, ordered with
     /// [`HostGpu::submit`]: work submitted earlier sees the old mappings and
@@ -1283,20 +1283,18 @@ pub trait HostGpu: Send + Sync {
         Err(crate::GpuError::Unsupported("sparse textures"))
     }
 
-    /// [`HostGpu::update_tile_mappings`] ordered with fences: the mappings
-    /// apply after `wait`, and `signal` is set once they are in effect. `wait`
-    /// and `signal` follow the rules of a submission's. An empty `mappings`
-    /// still waits and signals. Work submitted before the call sees the old
-    /// mappings.
+    /// With `signal`, later submissions do not wait: `mappings` are usable from N.
     ///
-    /// With a `signal`, later submissions do **not** wait for the mappings,
-    /// so that a bind of any size holds no frame up. The mappings are in
-    /// effect from the signal's value: until
-    /// [`HostGpu::fence_value`] has reached it, no work may access a tile the
-    /// call maps or unmaps, unless its submission waits for the value. A
-    /// caller that streams a level in keeps its view on the old levels until
-    /// then. Some devices happen to make later work wait anyway; code must
-    /// not rely on it.
+    /// N is the signal's value. Until [`HostGpu::fence_value`] has reached it,
+    /// no work may access a tile the call maps or unmaps, unless its
+    /// submission waits for the value. A caller that streams a level in keeps
+    /// its view on the old levels until then. A bind of any size holds no
+    /// frame up this way. Some devices happen to make later work wait anyway;
+    /// code must not rely on it.
+    ///
+    /// The mappings apply after `wait`, and after the work submitted before
+    /// the call, which sees the old ones. `wait` and `signal` follow the rules
+    /// of a submission's. An empty `mappings` still waits and signals.
     ///
     /// Without a `signal` the order with [`HostGpu::submit`] holds as for
     /// [`HostGpu::update_tile_mappings`]: work submitted after the call sees

@@ -47,8 +47,8 @@ use crate::resource::{
     TextureViewDimension, aspect_compatible, copy_compatible, format_compatible,
 };
 use crate::sparse::{
-    SparseMemoryStats, TILE_BYTES, TextureTile, TextureTiling, TileMapping, TilePoolDesc,
-    TileTable, check_reserved_texture, plan_binds, standard_tile_shape,
+    SparseMemoryStats, TILE_BYTES, TextureTile, TextureTiling, TileChange, TileMapping,
+    TilePoolDesc, TileTable, check_reserved_texture, plan_binds, standard_tile_shape,
 };
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 
@@ -2678,6 +2678,18 @@ fn release_texture(state: &mut State, texture: TextureId) {
     }
     release(&mut state.textures, texture);
     state.reserved_bytes.remove(&texture);
+    // A device takes the texture off its memory.
+    let unmapped: Vec<_> = state
+        .tiles
+        .mapped(texture)
+        .map(|(tile, _, _)| TileChange {
+            texture,
+            tile,
+            backing: None,
+            run: None,
+        })
+        .collect();
+    state.binds += plan_binds(unmapped).len() as u64;
     for pool in state.tiles.remove_texture(texture) {
         state.pool_bytes.remove(&pool);
     }

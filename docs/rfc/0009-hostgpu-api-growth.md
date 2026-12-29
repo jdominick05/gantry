@@ -312,7 +312,9 @@ textures, and a buffer region is `Unsupported("sparse resources")`.
   changes into as few rectangles as that allows, and every host uses it, so
   `SparseMemoryStats::binds` means the same on each.
 - A newly mapped tile is undefined until written. Destroying a texture frees
-  its pool tiles for new mappings at once. A destroyed pool keeps its memory
+  its pool tiles for new mappings at once; `VkHost` first takes the texture
+  off the memory, in a bind that only later binds wait for, because without
+  sparse aliasing two resources may not be bound to one range. A destroyed pool keeps its memory
   until nothing maps into it and earlier work and binds have completed.
 - `sparse_memory_stats` reports reserved, bound and pool bytes, the binds
   made and the binds refused.

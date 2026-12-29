@@ -209,6 +209,37 @@ impl SparseState {
         value
     }
 
+    /// Take every mapped tile of `texture` off its memory, in a job that runs
+    /// after the host-timeline value `last` and that only later jobs wait for.
+    ///
+    /// Destroying a texture frees its pool tiles for others at once, and its
+    /// image can outlive the call. Without `sparseResidencyAliased`, which the
+    /// host does not enable, a range bound to one resource "must not overlap"
+    /// what is bound next (VUID-VkSparseImageMemoryBind-memory-01104).
+    fn unbind_all(&self, binder: &Binder, texture: TextureId, last: u64) {
+        let mapped = self.table.mapped(texture);
+        let rectangles = plan_binds(mapped.map(|(tile, _, _)| TileChange {
+            texture,
+            tile,
+            backing: None,
+            run: None,
+        }));
+        if rectangles.is_empty() {
+            return;
+        }
+        binder.push(BindJob {
+            images: image_binds(self, &rectangles),
+            entries: rectangles.len() as u64,
+            #[cfg(test)]
+            rectangles,
+            host_wait: last,
+            waits: Vec::new(),
+            signal: None,
+            ordered: false,
+            held: false,
+        });
+    }
+
     fn retire_pools(&mut self, freed: Vec<TilePoolId>, gate: Gate) {
         for id in freed {
             if let Some(pool) = self.pools.remove(&id) {
@@ -577,6 +608,9 @@ impl VkHost {
     /// host-timeline value of the newest work. A no-op for other textures.
     pub(super) fn forget_reserved_texture(&self, texture: TextureId, last: u64) {
         let mut sparse = self.sparse_state();
+        if let Some(binder) = &self.binder {
+            sparse.unbind_all(binder, texture, last);
+        }
         let Some(reserved) = sparse.textures.remove(&texture) else {
             return;
         };
