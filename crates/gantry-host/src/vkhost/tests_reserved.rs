@@ -542,15 +542,15 @@ fn a_failed_bind_is_tried_again_whole_and_in_order() {
     let pool = rig.pool(2 * count);
     let level_one = level(&tiling, texture, size, 1);
     let backing = |first: u32| -> Vec<u32> { (first..first + count).collect() };
+    // The pool tiles of the last bind, which takes the level in one piece.
     let issued = || -> Vec<u32> {
-        host.sparse_state()
-            .issued
-            .iter()
-            .map(|&(tile, backing)| {
-                assert_eq!(tile.mip, 1);
-                backing.expect("mapped").1
-            })
-            .collect()
+        let state = host.sparse_state();
+        let [bind] = state.issued[..] else {
+            panic!("one bind for a level, not {:?}", state.issued);
+        };
+        assert_eq!((bind.mip, bind.x, bind.y), (1, 0, 0));
+        let (_, first) = bind.backing.expect("mapped");
+        (first..first + bind.width * bind.height).collect()
     };
     // The queued initial transitions are not part of what follows.
     host.wait_idle().unwrap();

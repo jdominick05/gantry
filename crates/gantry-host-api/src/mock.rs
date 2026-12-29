@@ -47,7 +47,7 @@ use crate::resource::{
     TextureViewDimension, aspect_compatible, copy_compatible, format_compatible,
 };
 use crate::sparse::{
-    SparseMemoryStats, TILE_BYTES, TextureTile, TextureTiling, TileMapping, TilePoolDesc,
+    SparseMemoryStats, TILE_BYTES, TextureTile, TextureTiling, TileMapping, TilePoolDesc, plan_binds,
     TileTable, check_reserved_texture, standard_tile_shape,
 };
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
@@ -255,6 +255,8 @@ struct State {
     reserved_bytes: HashMap<TextureId, u64>,
     /// Memory of each tile pool that is live or still mapped.
     pool_bytes: HashMap<TilePoolId, u64>,
+    /// Entries of the binds a device would have made.
+    binds: u64,
 }
 
 struct Slot<T> {
@@ -1002,7 +1004,8 @@ impl HostGpu for MockHost {
         if let Some(signal) = signal {
             get(&mut state.fences, signal.fence)?;
         }
-        let (_, freed) = state.tiles.apply(mappings)?;
+        let (changes, freed) = state.tiles.apply(mappings)?;
+        state.binds += plan_binds(changes).len() as u64;
         for pool in freed {
             state.pool_bytes.remove(&pool);
         }
@@ -1025,6 +1028,7 @@ impl HostGpu for MockHost {
             bound_bytes: state.tiles.mapped_tiles() * TILE_BYTES,
             pool_bytes: state.pool_bytes.values().sum(),
             failed_binds: 0,
+            binds: state.binds,
         })
     }
 
@@ -3883,7 +3887,7 @@ mod tests {
                 TileMapping::map(block(b, 0, 1, 0), pool, 1),
             ]),
             Err(GpuError::InvalidArgument(
-                "pool tile already backs another texture tile"
+                "pool tiles still back another mapping"
             ))
         );
         assert!(host.mapped_tiles(b).is_empty());

@@ -7,7 +7,8 @@
 //! each of them wait for that value (`VkHost::bind_value`).
 //!
 //! An unfenced mapping only records what changed. [`VkHost::flush_binds`]
-//! issues everything recorded as one `vkQueueBindSparse`, before whatever
+//! issues everything recorded as one `vkQueueBindSparse`, one bind for each
+//! rectangle of tiles that [`plan_binds`] finds, before whatever
 //! could tell the difference: a submission with work, a fenced mapping,
 //! `wait_idle` and the destruction of a texture or pool. The last change of a
 //! tile wins, so one call never names a tile twice.
@@ -30,8 +31,8 @@ use gantry_host_api::error::{GpuError, GpuResult};
 use gantry_host_api::handle::{TextureId, TilePoolId};
 use gantry_host_api::resource::TextureDesc;
 use gantry_host_api::sparse::{
-    check_reserved_texture, SparseMemoryStats, TextureTile, TextureTiling, TileChange, TileMapping,
-    TilePoolDesc, TileTable, TILE_BYTES,
+    check_reserved_texture, plan_binds, SparseMemoryStats, TextureTile, TextureTiling, TileBind,
+    TileChange, TileMapping, TilePoolDesc, TileTable, TILE_BYTES,
 };
 
 use super::device::{allocation_error, vk_error};
@@ -91,7 +92,7 @@ pub(super) struct SparseState {
     /// Pool memory waiting for the host-timeline value that frees it.
     retired: Vec<(u64, Pool)>,
     /// Tiles whose mapping changed since the last bind, with the newest one.
-    pending: HashMap<(TextureId, TextureTile), Option<(TilePoolId, u32)>>,
+    pending: HashMap<(TextureId, TextureTile), TileChange>,
     /// Metadata binds of textures created since the last bind.
     pending_metadata: Vec<(vk::Image, vk::SparseMemoryBind)>,
     /// Pools whose last mapping a pending change removes.
@@ -100,12 +101,14 @@ pub(super) struct SparseState {
     pending_waits: Vec<(Arc<OwnedSemaphore>, u64)>,
     /// Binds that the driver refused.
     failed_binds: u64,
+    /// Entries of the binds it took.
+    binds: u64,
     /// How many of the next binds a test makes fail.
     #[cfg(test)]
     pub(super) fail_binds: u32,
-    /// The tile changes of the last bind that succeeded, for tests.
+    /// The binds of the last `vkQueueBindSparse` that succeeded, for tests.
     #[cfg(test)]
-    pub(super) issued: Vec<(TextureTile, Option<(TilePoolId, u32)>)>,
+    pub(super) issued: Vec<TileBind>,
 }
 
 impl SparseState {
@@ -113,7 +116,7 @@ impl SparseState {
         self.pending.extend(
             changes
                 .into_iter()
-                .map(|change| ((change.texture, change.tile), change.backing)),
+                .map(|change| ((change.texture, change.tile), change)),
         );
         self.pending_freed.extend(freed);
     }
@@ -125,18 +128,14 @@ impl SparseState {
             && self.pending_waits.is_empty())
     }
 
-    /// The recorded changes as binds. They stay recorded.
-    fn pending_binds(&self) -> BTreeMap<vk::Image, ImageBinds> {
-        let changes: Vec<TileChange> = self
-            .pending
-            .iter()
-            .map(|(&(texture, tile), &backing)| TileChange {
-                texture,
-                tile,
-                backing,
-            })
-            .collect();
-        let mut images = image_binds(self, &changes);
+    /// The recorded changes as rectangles.
+    fn pending_rectangles(&self) -> Vec<TileBind> {
+        plan_binds(self.pending.values().copied())
+    }
+
+    /// The recorded changes as Vulkan binds. They stay recorded.
+    fn pending_binds(&self, rectangles: &[TileBind]) -> BTreeMap<vk::Image, ImageBinds> {
+        let mut images = image_binds(self, rectangles);
         for &(image, bind) in &self.pending_metadata {
             images.entry(image).or_default().opaque.push(bind);
         }
@@ -144,15 +143,11 @@ impl SparseState {
     }
 
     /// Forget what was recorded: the bind that `value` signals made it so.
-    fn bound(&mut self, value: u64) {
+    fn bound(&mut self, value: u64, rectangles: Vec<TileBind>) {
+        self.binds += rectangles.len() as u64;
         #[cfg(test)]
         {
-            self.issued = self
-                .pending
-                .iter()
-                .map(|(&(_, tile), &backing)| (tile, backing))
-                .collect();
-            self.issued.sort_unstable_by_key(|&(tile, _)| tile);
+            self.issued = rectangles;
         }
         self.pending.clear();
         self.pending_metadata.clear();
@@ -609,7 +604,8 @@ impl VkHost {
         sparse: &mut SparseState,
         signal: Option<(vk::Semaphore, u64)>,
     ) -> GpuResult<u64> {
-        let images = sparse.pending_binds();
+        let rectangles = sparse.pending_rectangles();
+        let images = sparse.pending_binds(&rectangles);
         let waits: Vec<(vk::Semaphore, u64)> = sparse
             .pending_waits
             .iter()
@@ -625,7 +621,7 @@ impl VkHost {
         };
         match bound {
             Ok(value) => {
-                sparse.bound(value);
+                sparse.bound(value, rectangles);
                 Ok(value)
             }
             Err(error) => {
@@ -719,6 +715,7 @@ impl VkHost {
             reserved_bytes: sparse.reserved_bytes,
             bound_bytes: sparse.table.mapped_tiles() * TILE_BYTES + metadata,
             failed_binds: sparse.failed_binds,
+            binds: sparse.binds,
             pool_bytes: sparse
                 .pools
                 .values()
@@ -762,14 +759,14 @@ pub(super) fn memory_type(context: &Context, allocator: &Allocator) -> Option<u3
         .flatten()
 }
 
-/// The Vulkan binds for the tiles that changed.
-fn image_binds(sparse: &SparseState, changes: &[TileChange]) -> BTreeMap<vk::Image, ImageBinds> {
+/// The Vulkan binds for the rectangles of tiles that changed.
+fn image_binds(sparse: &SparseState, binds: &[TileBind]) -> BTreeMap<vk::Image, ImageBinds> {
     let mut images: BTreeMap<vk::Image, ImageBinds> = BTreeMap::new();
-    for change in changes {
-        let Some(texture) = sparse.textures.get(&change.texture) else {
+    for bind in binds {
+        let Some(texture) = sparse.textures.get(&bind.texture) else {
             continue;
         };
-        let (memory, memory_offset) = change
+        let (memory, memory_offset) = bind
             .backing
             .and_then(|(pool, index)| {
                 let pool = sparse.pools.get(&pool)?;
@@ -779,31 +776,31 @@ fn image_binds(sparse: &SparseState, changes: &[TileChange]) -> BTreeMap<vk::Ima
                 ))
             })
             .unwrap_or((vk::DeviceMemory::null(), 0));
-        let binds = images.entry(texture.image).or_default();
-        let tile = change.tile;
+        let entries = images.entry(texture.image).or_default();
         let tiling = texture.tiling;
-        if tile.mip >= tiling.first_tail_mip {
+        if bind.mip >= tiling.first_tail_mip {
+            // A tail is one row of tiles, so its binding space is one piece.
             let resource_offset = texture.tail_offset
-                + u64::from(tile.layer) * texture.tail_stride
-                + u64::from(tile.x) * TILE_BYTES;
-            binds.opaque.push(
+                + u64::from(bind.layer) * texture.tail_stride
+                + u64::from(bind.x) * TILE_BYTES;
+            entries.opaque.push(
                 vk::SparseMemoryBind::default()
                     .resource_offset(resource_offset)
-                    .size(TILE_BYTES)
+                    .size(u64::from(bind.width) * TILE_BYTES)
                     .memory(memory)
                     .memory_offset(memory_offset),
             );
         } else {
-            let width = (texture.width >> tile.mip).max(1);
-            let height = (texture.height >> tile.mip).max(1);
-            let (x, y) = (tile.x * tiling.tile_width, tile.y * tiling.tile_height);
-            binds.levels.push(
+            let width = (texture.width >> bind.mip).max(1);
+            let height = (texture.height >> bind.mip).max(1);
+            let (x, y) = (bind.x * tiling.tile_width, bind.y * tiling.tile_height);
+            entries.levels.push(
                 vk::SparseImageMemoryBind::default()
                     .subresource(
                         vk::ImageSubresource::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .mip_level(tile.mip)
-                            .array_layer(tile.layer),
+                            .mip_level(bind.mip)
+                            .array_layer(bind.layer),
                     )
                     .offset(vk::Offset3D {
                         x: x as i32,
@@ -811,8 +808,8 @@ fn image_binds(sparse: &SparseState, changes: &[TileChange]) -> BTreeMap<vk::Ima
                         z: 0,
                     })
                     .extent(vk::Extent3D {
-                        width: tiling.tile_width.min(width - x),
-                        height: tiling.tile_height.min(height - y),
+                        width: (bind.width * tiling.tile_width).min(width - x),
+                        height: (bind.height * tiling.tile_height).min(height - y),
                         depth: 1,
                     })
                     .memory(memory)
@@ -889,7 +886,7 @@ mod tests {
             ])
             .unwrap();
 
-        let images = image_binds(&state, &changes);
+        let images = image_binds(&state, &plan_binds(changes));
         let binds = &images[&image];
         assert_eq!((binds.levels.len(), binds.opaque.len()), (1, 1));
         let level = binds.levels[0];
