@@ -1324,10 +1324,32 @@ pub(super) fn emit_declarations(
                     }
                 }
             }
+            // A scalar load through a plain or table pointer with no register
+            // offset checks its base in the guarded load helper. Heap and
+            // PC-relative loads do not come through it.
+            if crate::spirv::pc_rel::smem_load_dwords(name).is_some()
+                && super::memory::base_only(inst)
+                && let Fields::Smem {
+                    base: Operand::Scalar { code, .. },
+                    ..
+                } = &inst.fields
+                && let Some(value) = inst.read(Reg::S(*code))
+                && !matches!(
+                    root_ptrs.get(&value),
+                    Some(PtrClass::Heap(_) | PtrClass::HeapHi(_))
+                )
+                && !pc_rel.is_pc(value)
+            {
+                guarded_load = true;
+            }
             if let Some(op) = parse_global(name) {
                 match op {
-                    GlobalOp::LoadDwords(_) => guarded_load |= guard,
-                    GlobalOp::StoreDwords(_) => guarded_store |= guard,
+                    GlobalOp::LoadDwords(_) => {
+                        guarded_load |= guard || super::memory::base_only(inst)
+                    }
+                    GlobalOp::StoreDwords(_) => {
+                        guarded_store |= guard || super::memory::base_only(inst)
+                    }
                     GlobalOp::LoadSubword(kind) => {
                         let idx = kind.index();
                         if phys_subword_loads[idx].is_none() {
@@ -1521,6 +1543,8 @@ pub(super) fn emit_declarations(
     // are a single per-invocation boolean computed by the caller. The load
     // reads only inside the guarded block and returns 0 outside it; the store
     // drops the write there.
+    // Static samplers read their table entry through the same helper.
+    guarded_load |= !static_sampler_sites.is_empty() || !static_sampler_groups.is_empty();
     let guarded_load_type = if guarded_load {
         Some(match rodata_load_type {
             Some(ty) => ty,

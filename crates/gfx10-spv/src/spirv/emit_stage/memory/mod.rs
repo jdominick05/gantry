@@ -11,3 +11,4 @@ mod scratch;
 mod smem;
 
 use super::*;
+pub(in crate::spirv::emit_stage) use address::base_only;

@@ -2,6 +2,22 @@
 use super::*;
 
 impl StageEmit<'_> {
+    /// Whether the 64-bit `base` names anything. A base of 0 does not: D3D12
+    /// reads a null root view as 0, so an access through one is skipped.
+    pub(in crate::spirv::emit_stage) fn bound_base(
+        &self,
+        writer: &mut Writer,
+        base: u32,
+    ) -> Result<u32, ShaderError> {
+        let &zero = self
+            .u64_constants
+            .get(&0)
+            .ok_or(ShaderError::Malformed("null base constant missing"))?;
+        let bound = writer.id();
+        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, bound, base, zero]);
+        Ok(bound)
+    }
+
     pub(in crate::spirv::emit_stage) fn memory_guard(
         &self,
         writer: &mut Writer,

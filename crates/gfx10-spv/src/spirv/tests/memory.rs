@@ -106,10 +106,9 @@ fn smem_dwordx4_loads_four_dwords_at_an_offset() {
 
     let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
-    let u32_type = type_32(&insts, 21);
     let u64_type = type_64(&insts);
-    let loads = physical_loads(&insts, u32_type);
-    assert_eq!(loads.len(), 4, "one physical load per dword");
+    let loads = guarded_loads(&insts);
+    assert_eq!(loads.len(), 4, "one guarded load per dword");
     let eight = u64_constant_id(&insts, u64_type, 8);
     assert!(
         insts.iter().any(|(op, operands)| *op == OP_IADD
@@ -190,10 +189,9 @@ fn smem_dwordx8_loads_eight_dwords_at_an_offset() {
 
     let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
     let insts = instructions(&module.words);
-    let u32_type = type_32(&insts, 21);
     let u64_type = type_64(&insts);
-    let loads = physical_loads(&insts, u32_type);
-    assert_eq!(loads.len(), 8, "one physical load per dword");
+    let loads = guarded_loads(&insts);
+    assert_eq!(loads.len(), 8, "one guarded load per dword");
     let thirty_two = u64_constant_id(&insts, u64_type, 32);
     assert!(
         insts.iter().any(|(op, operands)| *op == OP_IADD
@@ -1162,12 +1160,11 @@ fn smem_x4_and_x8_cover_zero_the_last_access_and_one_past() {
     let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
     dump_module("smem_bounds_offsets", &module.words);
     let insts = instructions(&module.words);
-    let u32_type = type_32(&insts, 21);
     let u64_type = type_64(&insts);
     assert_eq!(
-        physical_loads(&insts, u32_type).len(),
+        guarded_loads(&insts).len(),
         3 * 4 + 3 * 8,
-        "one physical load per dword"
+        "one guarded load per dword"
     );
     for bits in [32u64, 48, 64] {
         u64_constant_id(&insts, u64_type, bits);
@@ -1185,7 +1182,6 @@ fn a_negative_smem_x8_immediate_is_sign_extended() {
     let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
     dump_module("smem_negative_x8", &module.words);
     let insts = instructions(&module.words);
-    let u32_type = type_32(&insts, 21);
     let u64_type = type_64(&insts);
     let minus_eight = u64_constant_id(&insts, u64_type, (-8i64) as u64);
     assert!(
@@ -1194,7 +1190,7 @@ fn a_negative_smem_x8_immediate_is_sign_extended() {
             && operands[3] == minus_eight),
         "the sign-extended immediate joins the address"
     );
-    assert_eq!(physical_loads(&insts, u32_type).len(), 8);
+    assert_eq!(guarded_loads(&insts).len(), 8);
 }
 
 #[test]

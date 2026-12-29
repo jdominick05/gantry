@@ -5,7 +5,8 @@
 //!   `size_42`, `triangle_return_mode`, `type == 8`);
 //! - Explicit control-flow `Size` + 48-bit VA + node-type + `active` guard
 //!   before any `PhysicalStorageBuffer64` load (zero loads on OOB, inactive
-//!   lanes, wrong descriptor type, or out-of-scope user nodes `6`/`7`);
+//!   lanes, wrong descriptor type, a node address of 0, or out-of-scope user
+//!   nodes `6`/`7`);
 //! - Checked `add` / `sub` / `mul` primitives (RFC 0017 §5.6) decorated
 //!   `NoContraction` with integer operand guards so no float op ever sees or
 //!   produces NaN, Inf, or overflow;
@@ -269,7 +270,12 @@ impl StageEmit<'_> {
         let no_end_wrap = self.bvh_cmp(writer, OP_U_GREATER_THAN_EQUAL, end_addr, node_addr);
         let under_va48 = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, end_addr, ku64(1u64 << 48));
         let wrap_ok = self.bvh_bool(writer, OP_LOGICAL_AND, no_base_wrap, no_end_wrap);
-        let in_va48 = self.bvh_bool(writer, OP_LOGICAL_AND, wrap_ok, under_va48);
+        let in_width = self.bvh_bool(writer, OP_LOGICAL_AND, wrap_ok, under_va48);
+        // No node lives at address 0. The descriptor's base is not what is
+        // tested: a base of 0 is how a 64-bit pointer addresses a node
+        // absolutely (RFC 0017 section 5.2).
+        let bound = self.bvh_cmp(writer, OP_I_NOT_EQUAL, node_addr, ku64(0));
+        let in_va48 = self.bvh_bool(writer, OP_LOGICAL_AND, in_width, bound);
 
         let g0 = self.bvh_bool(writer, OP_LOGICAL_AND, active, type_ok);
         let g1 = self.bvh_bool(writer, OP_LOGICAL_AND, g0, is_known);

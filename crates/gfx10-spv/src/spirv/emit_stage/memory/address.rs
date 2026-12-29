@@ -1,6 +1,25 @@
 //! Address construction and buffer descriptor decoding helpers.
 use super::*;
 
+/// Whether only an immediate is added to the access's base: an `s_load` with
+/// no register offset, or a `global_*` with no SGPR pair (the VGPR pair is the
+/// base) or no lane register. A base of 0 is skipped only there: with a
+/// register offset, a zero pair and a whole address in the register is a legal
+/// way to address memory.
+pub(in crate::spirv::emit_stage) fn base_only(inst: &Inst) -> bool {
+    match &inst.fields {
+        Fields::Smem {
+            soffset: Operand::Scalar { code, .. },
+            ..
+        } => *code == crate::gfx10::NULL,
+        Fields::Flat { saddr, addr, .. } => {
+            matches!(saddr, Some(Operand::Scalar { code, .. }) if *code == crate::gfx10::NULL)
+                || !matches!(addr, Some(Operand::Vector { .. }))
+        }
+        _ => false,
+    }
+}
+
 impl StageEmit<'_> {
     pub(in crate::spirv::emit_stage) fn pack_u64(
         &self,
@@ -45,7 +64,9 @@ impl StageEmit<'_> {
         Ok(masked)
     }
 
-    /// 64-bit address of a global access: `saddr pair + vaddr + offset`.
+    /// 64-bit address of a global access, `saddr pair + vaddr + offset`, and
+    /// its base where no register is added to it: the SGPR pair with no lane
+    /// register, or the VGPR pair where there is no SGPR pair.
     ///
     /// `high_mask` is applied to the pair's high dword before it becomes the
     /// address's upper half. A V# packs its high 16 address bits in the low
@@ -66,7 +87,7 @@ impl StageEmit<'_> {
         at: usize,
         high_mask: Option<u32>,
         low_mask: Option<u32>,
-    ) -> Result<u32, ShaderError> {
+    ) -> Result<(u32, Option<u32>), ShaderError> {
         const OP_IADD: u32 = 128;
         const OP_U_CONVERT: u32 = 113;
 
@@ -91,7 +112,7 @@ impl StageEmit<'_> {
             let slot = self.slot(value, at)?;
             Ok(self.coerce(writer, slot, self.ty(value), Ty::U32))
         };
-        let mut address = if saddr == crate::gfx10::NULL {
+        let (base, mut address) = if saddr == crate::gfx10::NULL {
             if high_mask.is_some() || low_mask.is_some() {
                 return Err(ShaderError::Unsupported {
                     offset: at,
@@ -110,7 +131,8 @@ impl StageEmit<'_> {
                 what: "address component",
             })?;
             let high = read(writer, Reg::V(high_reg))?;
-            self.pack_u64(writer, low, high)
+            let pointer = self.pack_u64(writer, low, high);
+            (Some(pointer), pointer)
         } else {
             let low = read(writer, Reg::S(saddr))?;
             let low = match low_mask {
@@ -130,6 +152,7 @@ impl StageEmit<'_> {
             if high_mask == Some(0xFFFF) {
                 address = self.sign_extend_48bit(writer, address, at)?;
             }
+            let pair = address;
 
             let lane = match addr {
                 Some(Operand::Vector { reg, .. }) => Some(*reg),
@@ -168,7 +191,7 @@ impl StageEmit<'_> {
                 writer.op(OP_IADD, &[self.u64_type, sum, address, lane64]);
                 address = sum;
             }
-            address
+            (lane.is_none().then_some(pair), address)
         };
         if offset != 0 {
             // The 12-bit immediate is a byte offset in the address space:
@@ -186,14 +209,15 @@ impl StageEmit<'_> {
             writer.op(OP_IADD, &[self.u64_type, sum, address, addend]);
             address = sum;
         }
-        Ok(address)
+        Ok((address, base))
     }
 
     /// Address of an SMEM access: `base pair + immediate + soffset`. The
     /// immediate is a signed byte offset; its low two bits are ignored, as
     /// the dword-aligned S_LOAD ignores them, and it is sign-extended to 64
     /// bits so a negative one borrows with the address. The register offset
-    /// is added.
+    /// is added. The second result is the base pair alone, where there is no
+    /// register offset.
     pub(super) fn smem_address(
         &self,
         writer: &mut Writer,
@@ -203,7 +227,7 @@ impl StageEmit<'_> {
         soffset: &Operand,
         immediate: i32,
         at: usize,
-    ) -> Result<u32, ShaderError> {
+    ) -> Result<(u32, Option<u32>), ShaderError> {
         let base_class = inst
             .read(Reg::S(base))
             .and_then(|value| self.root_ptrs.get(&value))
@@ -306,7 +330,9 @@ impl StageEmit<'_> {
                 None,
                 Some(0xFFFF_FFFC),
             )?
+            .0
         };
+        let base_address = address;
         let address = self.immediate_address(writer, address, immediate, at)?;
         let Operand::Scalar { code, .. } = soffset else {
             return Err(ShaderError::Unsupported {
@@ -317,7 +343,7 @@ impl StageEmit<'_> {
         // On GFX10 only SGPR_NULL means "no register offset". 0x7F is
         // exec_hi, which the mask check below refuses.
         if *code == crate::gfx10::NULL {
-            return Ok(address);
+            return Ok((address, Some(base_address)));
         }
         if is_exec_reg(Reg::S(*code)) {
             return Err(ShaderError::Unsupported {
@@ -365,7 +391,7 @@ impl StageEmit<'_> {
         writer.op(OP_U_CONVERT, &[self.u64_type, offset64, aligned]);
         let sum = writer.id();
         writer.op(OP_IADD, &[self.u64_type, sum, address, offset64]);
-        Ok(sum)
+        Ok((sum, None))
     }
 
     /// Join an SMEM immediate to an address. The immediate is a signed byte
@@ -431,7 +457,7 @@ impl StageEmit<'_> {
         byte_addressed: bool,
         at: usize,
     ) -> Result<u32, ShaderError> {
-        self.global_address(
+        let (address, _) = self.global_address(
             writer,
             defined,
             inst,
@@ -441,7 +467,8 @@ impl StageEmit<'_> {
             at,
             Some(0xFFFF),
             (!byte_addressed).then_some(0xFFFF_FFFC),
-        )
+        )?;
+        Ok(address)
     }
 
     /// Read an SGPR dword as a `u32` slot, verifying it is defined and not a

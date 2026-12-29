@@ -32,7 +32,7 @@ impl StageEmit<'_> {
     /// #372 + #429: word 0 (slot) and word 1 (`SAMPLER_FLOAT_ONLY` in bit 0)
     /// of a static sampler's entry in the S# table (`sampler_table + 16 * index`,
     /// RFC 0008 section 5), loaded through a physical pointer like a table
-    /// `s_load` reads it.
+    /// `s_load` reads it. A table at address 0 gives both words as 0.
     pub(super) fn static_sampler_words(
         &self,
         writer: &mut Writer,
@@ -48,6 +48,11 @@ impl StageEmit<'_> {
             ))?;
         let lo = self.mask_dword(writer, lo, 0xFFFF_FFFC, offset)?;
         let base = self.pack_u64(writer, lo, hi);
+        let bound = self.bound_base(writer, base)?;
+        let function = self.guarded_load.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "guarded load helper",
+        })?;
         let step =
             *self
                 .u64_constants
@@ -62,20 +67,19 @@ impl StageEmit<'_> {
         })?;
         let address = writer.id();
         writer.op(OP_IADD, &[self.u64_type, address, base, step]);
-        let pointer = writer.id();
-        writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
         let slot = writer.id();
-        writer.op(OP_LOAD, &[self.u32_type, slot, pointer, 2, 4]);
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[self.u32_type, slot, function, address, bound],
+        );
 
         let address1 = writer.id();
         writer.op(OP_IADD, &[self.u64_type, address1, address, step_word1]);
-        let pointer1 = writer.id();
-        writer.op(
-            OP_CONVERT_U_TO_PTR,
-            &[self.value_pointer, pointer1, address1],
-        );
         let word1 = writer.id();
-        writer.op(OP_LOAD, &[self.u32_type, word1, pointer1, 2, 4]);
+        writer.op(
+            OP_FUNCTION_CALL,
+            &[self.u32_type, word1, function, address1, bound],
+        );
         Ok((slot, word1))
     }
 

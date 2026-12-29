@@ -1857,3 +1857,43 @@ fn static_sampler_site_zero_diff_when_empty() {
     .expect("with_opts");
     assert_eq!(base.words, with_opts.words);
 }
+
+#[test]
+fn a_sampler_table_at_address_zero_is_not_read() {
+    let mut memory = memory();
+    put(&mut memory, 0, &[SLOT_1, 0, 0, 0]);
+    put(&mut memory, 16, &[SLOT_1, 0, 0, 0]);
+    // The block `run` builds, with the sampler table address 0.
+    let push = vec![
+        RESOURCES as u32,
+        (RESOURCES >> 32) as u32,
+        0.25f32.to_bits(),
+        0.25f32.to_bits(),
+        0,
+        0,
+        0,
+        0,
+        OUT as u32,
+        (OUT >> 32) as u32,
+        64,
+        0,
+        0,
+        0,
+    ];
+    let mut env = root_interp::Env {
+        push,
+        memory,
+        sampled_2d: HashMap::from([(0, (1, 1, vec![[0; 4]])), (IMAGE_SLOT, image(IMAGE_SLOT))]),
+        ..Default::default()
+    };
+    root_interp::run(&module(SLoad::Static), &mut env);
+    assert!(
+        env.loads.iter().all(|&address| address >= 0x1_0000),
+        "loads near address 0: {:X?}",
+        env.loads
+    );
+    assert!(!env.sampled_reads.is_empty());
+    for &(_, sampler, _, _) in &env.sampled_reads {
+        assert_eq!(sampler, 0);
+    }
+}

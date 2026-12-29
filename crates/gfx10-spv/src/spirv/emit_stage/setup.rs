@@ -907,8 +907,9 @@ pub(super) fn prepare_stage(
     }
     if !static_sampler_groups.is_empty() || !static_sampler_sites.is_empty() {
         // #372 + #429 + #482: byte offset 4 for S# word 1 (SAMPLER_FLOAT_ONLY)
-        // plus each static sampler's entry offset in the S# table.
-        u64_bits.push(4);
+        // plus each static sampler's entry offset in the S# table, and 0 to
+        // compare the table's address with.
+        u64_bits.extend([0, 4]);
         u64_bits.extend(
             static_sampler_groups
                 .values()
@@ -933,8 +934,12 @@ pub(super) fn prepare_stage(
     for block in &program.blocks {
         for inst in &block.insts {
             let name = inst.name();
-            // The buffer load helper compares its base with 0.
-            if buffer_load_dwords(name) != 0 {
+            // The guarded accesses compare their base with 0.
+            if buffer_load_dwords(name) != 0
+                || (super::memory::base_only(inst)
+                    && (crate::spirv::pc_rel::smem_load_dwords(name).is_some()
+                        || parse_global(name).is_some()))
+            {
                 u64_bits.push(0);
             }
             if is_runtime_format(inst) {

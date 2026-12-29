@@ -7460,3 +7460,35 @@ fn bvh_telemetry_zero_child_ptr_counts_as_other_not_tri() {
 }
 
 mod samples;
+
+#[test]
+fn a_bvh_node_at_address_zero_is_not_loaded() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let prog = build_single_bvh_shader(false, false, false, false);
+    let module =
+        emit_compute_with_options(&prog, &no_io(), 19, [1, 1, 1], 0, software_options(spec))
+            .expect("emit null base");
+    validate_vulkan_spirv("bvh_sw_null_base", &module.words);
+    let ray = TestRay::from_f32(100.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    // One box node ahead of the ray, `granule` granules above the base.
+    let run = |base: u64, granule: u64| {
+        let mut mem = BTreeMap::new();
+        let ahead = f32_aabb([-1.0, -1.0, 1.0], [1.0, 1.0, 2.0]);
+        let children = [0x101, u32::MAX, u32::MAX, u32::MAX];
+        let ptr = write_box32(&mut mem, base, granule, children, [ahead; 4]);
+        let tsharp = make_bvh_tsharp(base, 0xFF_FFFF, 0, true, 8);
+        eval_software_module(&module.words, &mem, ptr, ray, tsharp, false, false)
+    };
+
+    // A node at the base, and a base of 0 under a pointer that leaves it, are
+    // both legal.
+    for (base, granule) in [(0x0000_0001_0000_1000, 0), (0, 4)] {
+        let (result, loads, _) = run(base, granule);
+        assert_eq!(result[0], 0x101, "base 0x{base:X}");
+        assert!(!loads.is_empty());
+    }
+
+    let (result, loads, _) = run(0, 0);
+    assert_eq!(Some(result), spec.invalid);
+    assert!(loads.is_empty(), "loads at address 0: {loads:X?}");
+}
