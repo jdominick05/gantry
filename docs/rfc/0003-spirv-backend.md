@@ -461,7 +461,11 @@ comparison with the emitted module on a device.
   half shape) even when the shader contains unrelated mutable stores, while pointer isolation
   refuses invalid uses (`"pc pointer write"`, `"pc pointer read as data"`,
   `"pc pointer arithmetic"`, `"rodata out of bounds"`, `"rodata aliases code"`,
-  `"rodata base not constant"`, `"rodata table too large"`). Verified by `spirv/tests/pc_rel.rs`,
+  `"rodata base not constant"`, `"rodata table too large"`). A merged VGPR may also lose its pointer
+  through a sentinel: the guarded code marks an enclosing saved mask with a constant, and a
+  `v_cmpx_eq` on that constant leaves a mask covering every lane that ran it. A write under that
+  mask, and the `s_cbranch_execz` edge that skips it, then hold no pointer lane
+  (`spirv/pc_rel/sentinel.rs`). Verified by `spirv/tests/pc_rel.rs`,
   `smem --rodata --validation`, `mubuf --validation`, and `branches --validation`.
 
 ## 7. Non-goals

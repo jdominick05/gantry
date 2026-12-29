@@ -1114,6 +1114,14 @@ rules above:
   non-pointer) is not a pointer and is refused as data, by the name of the
   class of the pointer it met. Every site that named the table refusals now
   asks the class, so the table names are unchanged.
+- **One dead arm of a mask phi is accepted.** A shader may keep a saved EXEC
+  mask in the pointer's register across an `if`/`else`; the `else` block's phi
+  then holds the pointer on the edge that skipped `then`. When that edge is an
+  `s_cbranch_execz` after an `s_and_saveexec` that ran with a non-zero EXEC, the
+  block restores `saved & ~exec`, and the phi is consumed only past the
+  `s_cbranch_execz` that skips `else`, no wave can take the path: the arm is
+  emitted as `false` and the pointer is never read
+  (`emit_stage/analysis/ptr_arms.rs`). Every other shape keeps the refusal.
 - **The immediate's sign is static.** The 21-bit immediate is an instruction
   field, so `neg` of section 7.2 is known when the module is emitted: a negative
   immediate defines every destination as zero and loads nothing. The guard

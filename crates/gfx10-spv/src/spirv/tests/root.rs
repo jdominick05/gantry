@@ -4650,3 +4650,358 @@ fn root_ptr_data_phi_dead_bool_phi_and_smov_b64_half_matching() {
         "s_mov_b64 matching lo half used as SMEM base must refuse"
     );
 }
+
+#[test]
+fn constant_high_word_survives_an_s_mov_b64_through_codes_above_vcc() {
+    const TABLE: u64 = 0x0000_0001_0000_C000;
+    const OUT: u64 = 0x0000_0002_0000_D000;
+    const WORD: u32 = 0x1357_9BDF;
+    let root = spill_table_root();
+    let bindings = spill_table_bindings();
+
+    // (pointer, constant high) is copied out to s[112:113] and back, so the
+    // high word reaches the load only through two pair copies above VCC.
+    let program = |high: u32, copy_back: u32| -> Vec<u32> {
+        let mut words = vec![
+            high,
+            s_mov_sgpr(4, 0),           // s4 = TablePtr32
+            sop1(0x04, 112, 4),         // s_mov_b64 s[112:113], s[4:5]
+            s_mov_const(4, 128),        // clobber
+            s_mov_const(5, 128),        // clobber
+            sop1(0x04, copy_back, 112), // s_mov_b64 back
+        ];
+        words.extend(s_load(0x00, 12, copy_back, 0));
+        words.push(v_mov_const(0, 128));
+        words.push(v_mov_sgpr(1, 12));
+        words.extend(global_store(0, 1, 20, 0));
+        words.push(0xBF81_0000);
+        words
+    };
+
+    for high in [s_mov_const(5, 128), s_mov_const(5, 128 + 9)] {
+        for wave64 in [false, true] {
+            let prog = build(&program(high, 10), wave64);
+            let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [32, 1, 1], 0)
+                .expect("constant high word through s[112:113]");
+            validate_vulkan_spirv("pair_const_hi_above_vcc", &module.words);
+            let mut mem = std::collections::BTreeMap::new();
+            mem.insert(TABLE, WORD);
+            let push = [
+                TABLE as u32,
+                (TABLE >> 32) as u32,
+                0,
+                0,
+                OUT as u32,
+                (OUT >> 32) as u32,
+            ];
+            eval_spirv_wave(&module.words, &push, 32, &mut mem);
+            assert_eq!(mem[&OUT], WORD, "wave64={wave64}");
+        }
+    }
+
+    // A high word that is data stays refused through the same copies.
+    let prog = build(&program(s_mov_sgpr(5, 1), 10), false);
+    assert_eq!(
+        root_refusal(&prog, &no_io(), &root, &bindings),
+        "table pointer high word"
+    );
+}
+
+#[test]
+fn constant_high_word_above_vcc_is_accepted_for_heap_pointers_too() {
+    use crate::spirv::{HeapBinding, HeapKind};
+
+    let root = RootBlock::layout(
+        &[RootShape::Heap(HeapKind::Resource), RootShape::Constants(1)],
+        false,
+    )
+    .expect("root");
+    let bindings = [
+        (4u8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+    ];
+    let program = |high: u32| -> Vec<u32> {
+        let mut words = vec![
+            high,
+            sop1(0x04, 112, 4), // s_mov_b64 s[112:113], s[4:5]
+            sop1(0x04, 10, 112),
+        ];
+        words.extend(s_load(0x00, 12, 10, 0));
+        words.push(0xBF81_0000);
+        words
+    };
+    let prog = build(&program(s_mov_const(5, 128)), false);
+    let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [1, 1, 1], 0)
+        .expect("heap pointer with a constant high word");
+    validate_vulkan_spirv("heap_const_hi_above_vcc", &module.words);
+
+    let prog = build(&program(s_mov_sgpr(5, 1)), false);
+    assert_eq!(
+        root_refusal(&prog, &no_io(), &root, &bindings),
+        "heap pointer high word"
+    );
+}
+
+/// `if`/`else` that keeps its saved EXEC mask in the pointer's register: the
+/// `else` block's phi holds the pointer on the edge that skipped `then`.
+struct ElsePhi {
+    wave64: bool,
+    /// The branch over `then`.
+    skip: u32,
+    /// The write of EXEC on entering `else`.
+    invert: u32,
+    /// Inserted before the saveexec.
+    before: Option<u32>,
+    /// Inserted at the start of the `else` body.
+    in_else: Option<u32>,
+    /// Inserted between the saveexec and the branch over `then`.
+    before_skip: Option<u32>,
+    /// Inserted where that branch lands, ahead of the inversion.
+    before_invert: Option<u32>,
+    /// Inserted between the inversion and the branch over `else`.
+    after_invert: Option<u32>,
+}
+
+impl ElsePhi {
+    fn new(wave64: bool) -> Self {
+        let (andn2, exec) = if wave64 { (0x15, 126) } else { (0x14, 126) };
+        Self {
+            wave64,
+            skip: 0xBF88_0000,
+            invert: 0x8000_0000 | (andn2 << 23) | (exec << 16) | (126 << 8) | 12,
+            before: None,
+            in_else: None,
+            before_skip: None,
+            before_invert: None,
+            after_invert: None,
+        }
+    }
+
+    fn words(&self) -> Vec<u32> {
+        let (mov, saveexec) = if self.wave64 {
+            (0x04, 0x24)
+        } else {
+            (0x03, 0x3C)
+        };
+        let body = 2 + u32::from(self.in_else.is_some());
+        let mut w = vec![
+            s_mov_const(7, 128),
+            v_mov_const(1, 128),
+            // v_cmp_gt_u32 vcc, s1, v0: lanes below s1 take `then`.
+            0x7C00_0000 | (0xC4 << 17) | 1,
+        ];
+        w.extend(self.before);
+        w.push(sop1(saveexec, 12, 106));
+        w.extend(self.before_skip);
+        w.extend([self.skip | 2, sop1(mov, 6, 12), v_mov_const(1, 129)]);
+        w.extend(self.before_invert);
+        w.push(self.invert);
+        w.extend(self.after_invert);
+        w.push(0xBF88_0000 | body);
+        w.extend(self.in_else);
+        w.extend([
+            v_mov_const(1, 130),
+            sop1(mov, 6, 12),
+            sop1(mov, 126, 6),
+            // v_lshlrev_b32 v2, 2, v0
+            (0x1A << 25) | (2 << 17) | 130,
+        ]);
+        w.extend(global_store(2, 1, 20, 0));
+        w.push(0xBF81_0000);
+        w
+    }
+}
+
+#[test]
+fn pointer_arm_of_an_else_mask_phi_is_dead() {
+    use crate::spirv::{HeapBinding, HeapKind};
+
+    const HEAP: u64 = 0x0000_0003_0000_2000;
+    const OUT: u64 = 0x0000_0004_0000_6000;
+    let root = RootBlock::layout(
+        &[
+            RootShape::Heap(HeapKind::Resource),
+            // Two, so no padding precedes the tables.
+            RootShape::Constants(2),
+            RootShape::Table(1),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("root");
+    let bindings = |pointer: SgprBinding| {
+        vec![
+            (6u8, pointer),
+            (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+            (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+            (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+        ]
+    };
+    let heap = bindings(SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 }));
+    let table = bindings(SgprBinding::TablePtr32 { field: 3, range: 0 });
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64u32 } else { 32 };
+        let prog = build(&ElsePhi::new(wave64).words(), wave64);
+        for bound in [&heap, &table] {
+            let module =
+                emit_compute_root(&prog, &thread_id_io(&prog), &root, bound, [width, 1, 1], 0)
+                    .expect("dead pointer arm");
+            validate_vulkan_spirv("else_mask_phi_dead_pointer_arm", &module.words);
+            // No lane, some lanes and every lane take `then`.
+            for then in [0, 10, width] {
+                let mut push = vec![0u32; root.dwords as usize];
+                let RootField::Heap { at, .. } = root.fields[0] else {
+                    panic!("heap field");
+                };
+                push[at as usize..][..3].copy_from_slice(&[HEAP as u32, (HEAP >> 32) as u32, 64]);
+                let RootField::Constants { at, .. } = root.fields[1] else {
+                    panic!("constants field");
+                };
+                push[at as usize] = then;
+                let RootField::Table { at, .. } = root.fields[2] else {
+                    panic!("table field");
+                };
+                push[at as usize..][..2].copy_from_slice(&[OUT as u32, (OUT >> 32) as u32]);
+                let mut mem = std::collections::BTreeMap::new();
+                eval_spirv_wave(&module.words, &push, width as usize, &mut mem);
+                for lane in 0..width {
+                    assert_eq!(
+                        mem[&(OUT + 4 * u64::from(lane))],
+                        if lane < then { 1 } else { 2 },
+                        "wave64={wave64} then={then} lane={lane}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pointer_arm_of_a_mask_phi_stays_refused_unless_provably_dead() {
+    use crate::spirv::{HeapBinding, HeapKind};
+
+    let root = RootBlock::layout(
+        &[
+            RootShape::Heap(HeapKind::Resource),
+            RootShape::Constants(1),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("root");
+    let bindings = [
+        (6u8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+    let refused = |shape: ElsePhi| {
+        let prog = build(&shape.words(), true);
+        root_refusal(&prog, &thread_id_io(&prog), &root, &bindings)
+    };
+    let base = || ElsePhi::new(true);
+
+    // `exec & ~saved` is zero on the skipping edge, so the consumer runs.
+    assert_eq!(
+        refused(ElsePhi {
+            invert: 0x8A80_0000 | (126 << 16) | (12 << 8) | 126,
+            ..base()
+        }),
+        "heap pointer read as data",
+        "reversed andn2"
+    );
+    // EXEC may already be empty at the saveexec: `saved` may be zero.
+    assert_eq!(
+        refused(ElsePhi {
+            // s_and_b64 exec, exec, vcc
+            before: Some(0x8000_0000 | (0x0F << 23) | (126 << 16) | (106 << 8) | 126),
+            ..base()
+        }),
+        "heap pointer read as data",
+        "EXEC not provably non-zero"
+    );
+    // The `else` body reads the register, and the skipping edge reaches it.
+    assert_eq!(
+        refused(ElsePhi {
+            // s_and_b64 s[14:15], s[6:7], exec
+            in_else: Some(0x8000_0000 | (0x0F << 23) | (14 << 16) | (126 << 8) | 6),
+            ..base()
+        }),
+        "heap pointer read as data",
+        "second consumer"
+    );
+    // Not the wave's EXEC test: nothing is known about the skipping edge.
+    assert_eq!(
+        refused(ElsePhi {
+            skip: 0xBF84_0000, // s_cbranch_scc0
+            ..base()
+        }),
+        "heap pointer read as data",
+        "scalar branch over `then`"
+    );
+}
+
+/// Every step of the proof reads both halves of a mask: a rewrite of either
+/// one between two steps keeps the refusal.
+#[test]
+fn pointer_arm_of_a_mask_phi_stays_refused_after_a_half_of_exec_is_rewritten() {
+    use crate::spirv::{HeapBinding, HeapKind};
+
+    let root = RootBlock::layout(
+        &[
+            RootShape::Heap(HeapKind::Resource),
+            RootShape::Constants(1),
+            RootShape::Table(1),
+        ],
+        false,
+    )
+    .expect("root");
+    let bindings = [
+        (6u8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+        (20u8, SgprBinding::TableLo { field: 2, range: 0 }),
+        (21u8, SgprBinding::TableHi { field: 2, range: 0 }),
+    ];
+    // s_mov_b32 exec_lo, 0 and s_mov_b32 exec_hi, 0.
+    for (half, code) in [("lo", 126), ("hi", 127)] {
+        let write = Some(sop1(0x03, code, 128));
+        for (place, shape) in [
+            (
+                "before the saveexec",
+                ElsePhi {
+                    before: write,
+                    ..ElsePhi::new(true)
+                },
+            ),
+            (
+                "before the skip",
+                ElsePhi {
+                    before_skip: write,
+                    ..ElsePhi::new(true)
+                },
+            ),
+            (
+                "before the inversion",
+                ElsePhi {
+                    before_invert: write,
+                    ..ElsePhi::new(true)
+                },
+            ),
+            (
+                "after the inversion",
+                ElsePhi {
+                    after_invert: write,
+                    ..ElsePhi::new(true)
+                },
+            ),
+        ] {
+            let prog = build(&shape.words(), true);
+            assert_eq!(
+                root_refusal(&prog, &thread_id_io(&prog), &root, &bindings),
+                "heap pointer read as data",
+                "{half} {place}"
+            );
+        }
+    }
+}

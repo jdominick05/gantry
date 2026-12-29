@@ -455,11 +455,9 @@ fn augment_root_const_u32(
                         .copied()
                         .filter(|&(r, _)| r != Reg::Scc)
                         .collect();
-                    if writes.len() != 2
-                        || !writes
-                            .iter()
-                            .all(|&(r, _)| matches!(r, Reg::S(c) if c < crate::ir::VCC))
-                    {
+                    // The trap-temporary codes and parked scalars hold
+                    // values like any SGPR, as in the dword folds below.
+                    if writes.len() != 2 || !writes.iter().all(|&(r, _)| is_ord(r)) {
                         continue;
                     }
                     if name == "s_mov_b64" {

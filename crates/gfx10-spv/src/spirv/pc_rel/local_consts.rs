@@ -1,6 +1,7 @@
 use super::exec::{
     ExecDom, ExecState, NonemptyExec, canon_exec, canon_exec_state, cur_exec_of_inst,
 };
+use super::sentinel::Sentinel;
 use super::{PcRelPlan, PcVal};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, M0, Program, Reg, Value};
@@ -701,8 +702,8 @@ fn eligible_dead_old_dst_inst(inst: &Inst, reg: u8) -> bool {
     ) || alu_spec(name).is_some()
 }
 
-#[derive(Clone, Copy, Debug)]
-enum PcDefSite {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PcDefSite {
     Entry,
     Phi(usize, usize),
     Inst(usize, usize),
@@ -1328,6 +1329,12 @@ pub(super) fn compute_dead_pc_old_dst(
     // every downstream data read's EXEC (and no cross-lane reader observes it),
     // substitute the arm's pre-PC non-PC value on that edge.
     if uses_exec && !plan.mixed_phis.is_empty() {
+        let sentinel = Sentinel {
+            program,
+            plan,
+            def_site: &def_site,
+            is_loop_header: &is_loop_header,
+        };
         for (bi, block) in program.blocks.iter().enumerate() {
             if is_loop_header[bi] {
                 continue;
@@ -1393,6 +1400,25 @@ pub(super) fn compute_dead_pc_old_dst(
                 while let Some(v) = queue.pop_front() {
                     if let Some(pus) = phi_uses.get(&v) {
                         for &(pbi, ppi) in pus {
+                            let merged = &program.blocks[pbi];
+                            if merged.preds.len() == merged.phis[ppi].args.len()
+                                && merged
+                                    .preds
+                                    .iter()
+                                    .zip(&merged.phis[ppi].args)
+                                    .filter(|&(_, &arg)| arg == v)
+                                    .all(|(&from, _)| {
+                                        sentinel.empty_edge(
+                                            exec_dom,
+                                            from,
+                                            pbi,
+                                            v,
+                                            &all_write_execs,
+                                        )
+                                    })
+                            {
+                                continue;
+                            }
                             if is_loop_header[pbi] {
                                 ok = false;
                                 break;
@@ -1440,6 +1466,7 @@ pub(super) fn compute_dead_pc_old_dst(
                                 && !all_write_execs
                                     .iter()
                                     .all(|&we| exec_dom.exec_dominates(use_exec, we))
+                                && !sentinel.covers(exec_dom, v, use_exec, &all_write_execs)
                             {
                                 for &(wr, dst2) in &inst.writes {
                                     if wr == ureg && seen.insert(dst2) {
@@ -1455,6 +1482,28 @@ pub(super) fn compute_dead_pc_old_dst(
                 }
                 if ok {
                     disjoint_phis.insert(phi.value, repls);
+                }
+            }
+        }
+        // A phi whose pointers all come through substituted phis holds none.
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (bi, block) in program.blocks.iter().enumerate() {
+                for phi in &block.phis {
+                    if is_loop_header[bi]
+                        || !matches!(phi.reg, Reg::V(_))
+                        || !plan.mixed_phis.contains(&phi.value)
+                        || disjoint_phis.contains_key(&phi.value)
+                        || !phi
+                            .args
+                            .iter()
+                            .all(|&a| a == phi.value || sentinel.pc_free(a, &disjoint_phis))
+                    {
+                        continue;
+                    }
+                    disjoint_phis.insert(phi.value, HashMap::new());
+                    grew = true;
                 }
             }
         }

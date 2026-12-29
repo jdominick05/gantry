@@ -57,6 +57,7 @@ pub(super) struct PreparedStage {
     pub(super) push_members: Vec<(u32, RootMember)>,
     pub(super) root_ptrs: HashMap<Value, PtrClass>,
     pub(super) vgpr_lane_ptrs: analysis::VgprLanePtrs,
+    pub(super) dead_ptr_arms: analysis::DeadPtrArms,
     pub(super) pc_rel: crate::spirv::pc_rel::PcRelPlan,
     pub(super) const_u32: HashMap<Value, u32>,
     pub(super) scalar_const_u32: HashMap<Value, u32>,
@@ -1105,6 +1106,13 @@ pub(super) fn prepare_stage(
             pc_rel.disjoint_mixed_phis(),
         );
     }
+    let dead_ptr_arms = analysis::unobservable_ptr_arms(
+        program,
+        &root_ptrs,
+        &types,
+        &live,
+        &exec_known_nonzero,
+    );
     let wave_reduce_candidates = base_fragment_classes.as_ref().map(|base_classes| {
         crate::spirv::wave_reduce::WaveReductionPlan::analyze_candidates(
             program,
@@ -1554,6 +1562,7 @@ pub(super) fn prepare_stage(
         push_members,
         root_ptrs,
         vgpr_lane_ptrs,
+        dead_ptr_arms,
         pc_rel,
         const_u32,
         scalar_const_u32,

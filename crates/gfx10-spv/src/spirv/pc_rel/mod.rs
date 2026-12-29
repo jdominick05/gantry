@@ -16,6 +16,7 @@
 mod exec;
 mod local_consts;
 mod plan;
+mod sentinel;
 mod validate;
 
 use crate::ir::Value;
