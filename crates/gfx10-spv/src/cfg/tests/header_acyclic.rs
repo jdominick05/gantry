@@ -435,6 +435,7 @@ fn loop_header_and_unstructured_safety_refusals_keep_exact_names() {
         b = parent;
     };
     let mut fake_plan = Plan {
+        loop_dispatch_in_selection: false,
         nodes: Vec::new(),
         loops: vec![Loop {
             header: 1,
@@ -547,6 +548,7 @@ fn allocate_selection_merge_accepts_loop_header_entry_and_continue_and_refuses_i
         let disc = super::super::loops::discover_loops(blocks, false, &index, &dominates)
             .expect("discover_loops");
         let st = Plan {
+            loop_dispatch_in_selection: false,
             nodes: Vec::new(),
             loops: disc.loops,
             entry_preheader: false,
@@ -696,6 +698,7 @@ fn allocate_selection_merge_accepts_loop_header_entry_and_continue_and_refuses_i
         b = parent;
     };
     let mut fake_plan = Plan {
+        loop_dispatch_in_selection: false,
         nodes: Vec::new(),
         loops: vec![Loop {
             header: 3,
