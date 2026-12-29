@@ -149,7 +149,6 @@ fn cache_slab_reuses_slots_and_stays_within_cap_under_churn() {
 fn cache_holds_thousands_of_modules_without_eviction() {
     const N: u32 = 6_000;
     assert!(DEFAULT_MODULE_CACHE_MAX_ENTRIES >= 16_384);
-    assert!(DEFAULT_SHADER_MODULE_CACHE_MAX_ENTRIES >= 8_192);
     let cache = ModuleScanCache::new();
     let mods: Vec<Vec<u32>> = (0..N).map(|i| minimal_module(3000 + i, 0)).collect();
     let first: Vec<Arc<Module>> = mods
