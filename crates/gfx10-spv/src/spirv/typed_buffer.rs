@@ -12,6 +12,7 @@
 use super::alu_spec::{MIX_SUBNORMAL_SCALE, MIX_U32S};
 use super::inline_bits;
 use super::memory_helpers::{MubufOp, SubwordKind, parse_mubuf};
+use super::work_count::{self, Work};
 use super::*;
 
 /// The conversion class of a buffer format (RFC 0012 section 6).
@@ -278,20 +279,26 @@ pub(super) fn is_runtime_format(inst: &Inst) -> bool {
     parse_typed_buffer(inst.name()).is_some_and(|op| op.runtime)
 }
 
-/// Whether `val` is statically known to have bit 23 (`ADD_TID_ENABLE`) == 0,
-/// either as a constant in `const_u32` or as the output of an `s_and_b32` mask
-/// whose constant operand has bit 23 cleared (following `s_mov_b32` copies).
-pub(super) fn value_has_bit23_zero(
-    program: &Program,
-    const_u32: &HashMap<Value, u32>,
-    mut val: Value,
-) -> bool {
-    let mut def_map: Option<HashMap<Value, &Inst>> = None;
-    for _ in 0..8 {
-        if let Some(&c) = const_u32.get(&val) {
-            return (c >> 23) & 1 == 0;
+/// The instruction that writes each scalar value of a program. The map is built at the first
+/// question and kept: building it walks the whole program, too much to repeat for each
+/// buffer instruction.
+pub(super) struct ScalarDefs<'a> {
+    program: &'a Program,
+    map: std::cell::OnceCell<HashMap<Value, &'a Inst>>,
+}
+
+impl<'a> ScalarDefs<'a> {
+    pub(super) fn new(program: &'a Program) -> Self {
+        Self {
+            program,
+            map: std::cell::OnceCell::new(),
         }
-        let defs = def_map.get_or_insert_with(|| {
+    }
+
+    fn get(&self, value: Value) -> Option<&'a Inst> {
+        let program = self.program;
+        let map = self.map.get_or_init(|| {
+            work_count::count(Work::ScalarDefMaps);
             program
                 .blocks
                 .iter()
@@ -303,7 +310,23 @@ pub(super) fn value_has_bit23_zero(
                 })
                 .collect()
         });
-        let Some(&inst) = defs.get(&val) else {
+        map.get(&value).copied()
+    }
+}
+
+/// Whether `val` is statically known to have bit 23 (`ADD_TID_ENABLE`) == 0,
+/// either as a constant in `const_u32` or as the output of an `s_and_b32` mask
+/// whose constant operand has bit 23 cleared (following `s_mov_b32` copies).
+pub(super) fn value_has_bit23_zero<'a>(
+    scalar_defs: &ScalarDefs<'a>,
+    const_u32: &HashMap<Value, u32>,
+    mut val: Value,
+) -> bool {
+    for _ in 0..8 {
+        if let Some(&c) = const_u32.get(&val) {
+            return (c >> 23) & 1 == 0;
+        }
+        let Some(inst) = scalar_defs.get(val) else {
             return false;
         };
         match inst.name() {
@@ -343,6 +366,7 @@ pub(super) fn program_uses_runtime_add_tid(
     program: &Program,
     const_u32: &HashMap<Value, u32>,
 ) -> bool {
+    let scalar_defs = ScalarDefs::new(program);
     program.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
         if !is_runtime_format(inst) {
             return false;
@@ -355,7 +379,7 @@ pub(super) fn program_uses_runtime_add_tid(
             return true;
         };
         match inst.read(Reg::S(*code + 3)) {
-            Some(val) => !value_has_bit23_zero(program, const_u32, val),
+            Some(val) => !value_has_bit23_zero(&scalar_defs, const_u32, val),
             None => true,
         }
     })

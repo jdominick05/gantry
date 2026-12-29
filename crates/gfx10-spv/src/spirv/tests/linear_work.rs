@@ -35,3 +35,24 @@ fn edge_sets_ask_only_the_predecessors_of_a_block() {
         "{lookups} lookups for {blocks} blocks"
     );
 }
+
+/// `buffer_load_format_x v2, v1, s[0:3], null offen`.
+const LOAD_FORMAT_X: [u32; 2] = [0xE000_1000, 0x7D00_0201];
+
+#[test]
+fn format_loads_share_one_map_of_scalar_definitions() {
+    // The descriptor is in push constants, so no load can read its fourth word as a
+    // constant, and each one asks where that value was written.
+    let mut words = vec![0x7E02_0280]; // v_mov_b32 v1, 0
+    for _ in 0..64 {
+        words.extend(LOAD_FORMAT_X);
+    }
+    words.push(S_ENDPGM);
+    let program = build(&words, false);
+
+    work_count::take(Work::ScalarDefMaps);
+    emit_compute(&program, &no_io(), 6, [1, 1, 1]).expect("emit");
+    let maps = work_count::take(Work::ScalarDefMaps);
+    // One for the module's inputs and one for its body.
+    assert!((1..=2).contains(&maps), "{maps} maps for 64 loads");
+}
