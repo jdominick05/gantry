@@ -123,8 +123,10 @@
 #![deny(dead_code)]
 
 pub mod fixture;
+mod sparse;
 
 pub use fixture::{FixtureShader, Fixtures, MinimalSpirv, ShaderProvider, ShaderRequest};
+use sparse::{sparse_render_targets_follow_its_flag, sparse_textures_follow_its_flag};
 
 use std::fmt::Debug;
 use std::mem::discriminant;
@@ -226,7 +228,7 @@ pub fn conformance_with_fixtures(
     );
 }
 
-/// Run the MockHost policy oracle: all 39 cases, every assertion exact, plus
+/// Run the MockHost policy oracle: every case, every assertion exact, plus
 /// the host's [`Counters`].
 ///
 /// The host must behave like [`MockHost`]: report [`Api::Vulkan`], accept both
@@ -549,6 +551,7 @@ const CASES: &[Entry] = &cases![
     Contract blend_factor_follows_its_flag,
     Contract dual_source_blend_follows_its_flag,
     Contract sparse_render_targets_follow_its_flag,
+    Contract sparse_textures_follow_its_flag,
     Contract indirect_dispatch_ex_follows_its_flags,
     Contract read_only_depth_attachment_rules,
     Contract placed_resources_follow_their_flag,
@@ -557,7 +560,7 @@ const CASES: &[Entry] = &cases![
 ];
 
 /// Run each case the profile covers on its own fresh host, printing its name
-/// first. A case the profile skips is named too, so the output lists all 39.
+/// first. A case the profile skips is named too, so the output lists every one.
 fn run(make: &dyn Fn() -> Fresh, profile: Profile, fixtures: &Fixtures<'_>) {
     for entry in CASES {
         let name = entry.name;
@@ -7957,142 +7960,6 @@ fn dual_source_blend_follows_its_flag(cx: &Cx<'_>) {
     host.destroy_root_signature(sig);
 }
 
-/// `HostGpu::begin_render_pass_ex` and sparse `render_target_slots` follow
-/// `Features::sparse_render_targets`.
-fn sparse_render_targets_follow_its_flag(cx: &Cx<'_>) {
-    let host = cx.host;
-    let rt = host
-        .create_texture(&TextureDesc::texture_2d(
-            4,
-            4,
-            Format::R8G8B8A8Unorm,
-            TextureUsage::RENDER_TARGET,
-        ))
-        .unwrap();
-    let rt_view = host
-        .create_texture_view(&TextureViewDesc::level_zero(rt, Format::R8G8B8A8Unorm))
-        .unwrap();
-    let list = host.create_command_list(CommandListKind::Graphics).unwrap();
-    host.begin_command_list(list).unwrap();
-    host.barriers(
-        list,
-        &[Barrier::texture(
-            rt,
-            SubresourceRange::single(TextureAspect::Color),
-            ResourceState::Common,
-            ResourceState::RenderTarget,
-        )],
-    )
-    .unwrap();
-
-    if !host.features().sparse_render_targets {
-        println!("conformance:   sparse render targets not supported: refusal branch only");
-        cx.refused(
-            host.begin_render_pass_ex(
-                list,
-                &RenderPassDescEx::new(&[None, Some(ColorAttachment::clear(rt_view, [0.0; 4]))]),
-            ),
-            GpuError::Unsupported("sparse render targets"),
-        );
-        host.end_command_list(list).unwrap();
-        host.destroy_command_list(list);
-        host.destroy_texture_view(rt_view);
-        host.destroy_texture(rt);
-        return;
-    }
-
-    cx.refused_as(
-        host.begin_render_pass_ex(list, &RenderPassDescEx::new(&[None, None])),
-        GpuError::InvalidArgument("render pass has no attachments"),
-    );
-
-    let sig_desc = RootSignatureDesc::new(&[]);
-    let sig = host.create_root_signature(&sig_desc).unwrap();
-    let dxil: [u8; 4] = *b"DXBC";
-    let vs = cx.shader(
-        ShaderStage::Vertex,
-        ShaderCode::Dxil(&dxil),
-        "vs",
-        &sig_desc,
-    );
-    let fs = cx.shader(
-        ShaderStage::Fragment,
-        ShaderCode::Dxil(&dxil),
-        "ps",
-        &sig_desc,
-    );
-    let rt_state = RenderTargetState::new(Format::R8G8B8A8Unorm);
-    let slots = [None, Some(rt_state)];
-    cx.refused_as(
-        host.create_graphics_pipeline_ex(
-            &GraphicsPipelineDescEx::new(GraphicsPipelineDesc {
-                root_signature: sig,
-                vertex: vs.desc(),
-                fragment: fs.desc(),
-                vertices: &[],
-                topology: PrimitiveTopology::TriangleList,
-                render_targets: &[rt_state],
-                depth_format: None,
-                depth: DepthState::disabled(),
-                raster: RasterState::default(),
-                sample_count: 1,
-            })
-            .with_render_target_slots(&slots),
-        ),
-        GpuError::InvalidArgument("conflicting render target lists"),
-    );
-    let pipe = cx.supported(
-        host.create_graphics_pipeline_ex(
-            &GraphicsPipelineDescEx::new(GraphicsPipelineDesc {
-                root_signature: sig,
-                vertex: vs.desc(),
-                fragment: fs.desc(),
-                vertices: &[],
-                topology: PrimitiveTopology::TriangleList,
-                render_targets: &[],
-                depth_format: None,
-                depth: DepthState::disabled(),
-                raster: RasterState::default(),
-                sample_count: 1,
-            })
-            .with_render_target_slots(&slots),
-        ),
-    );
-
-    host.begin_render_pass_ex(
-        list,
-        &RenderPassDescEx::new(&[
-            None,
-            Some(ColorAttachment::clear(rt_view, [0.2, 0.4, 0.6, 1.0])),
-        ]),
-    )
-    .unwrap();
-    if let Some(pipe) = pipe {
-        host.bind_graphics_pipeline(list, pipe).unwrap();
-        host.set_viewports(list, &[Viewport::new(0.0, 0.0, 4.0, 4.0)])
-            .unwrap();
-        host.set_scissors(list, &[ScissorRect::new(0, 0, 4, 4)])
-            .unwrap();
-        host.draw(list, DrawArgs::new(3)).unwrap();
-    }
-    host.end_render_pass(list).unwrap();
-    host.end_command_list(list).unwrap();
-
-    let fence = host.create_fence(0).unwrap();
-    host.submit(&SubmitDesc::new(&[list]).signalling(fence, 1))
-        .unwrap();
-    host.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
-
-    host.destroy_fence(fence);
-    if let Some(pipe) = pipe {
-        host.destroy_graphics_pipeline(pipe);
-    }
-    host.destroy_root_signature(sig);
-    host.destroy_command_list(list);
-    host.destroy_texture_view(rt_view);
-    host.destroy_texture(rt);
-}
-
 /// `HostGpu::dispatch_indirect_ex` follows `Features::indirect_dispatch_multi`
 /// and `Features::indirect_dispatch_count`.
 fn indirect_dispatch_ex_follows_its_flags(cx: &Cx<'_>) {
@@ -9338,7 +9205,7 @@ mod tests {
     /// blending, #227, standard vertex formats, #229, and optional compute
     /// subgroup size, #238, the sampler mirror-once flag, #274, and the
     /// mesh-shader group, RFC 0014 H1).
-    const EVERY_CASE: [&str; 51] = [
+    const EVERY_CASE: [&str; 52] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -9385,6 +9252,7 @@ mod tests {
         "blend_factor_follows_its_flag",
         "dual_source_blend_follows_its_flag",
         "sparse_render_targets_follow_its_flag",
+        "sparse_textures_follow_its_flag",
         "indirect_dispatch_ex_follows_its_flags",
         "read_only_depth_attachment_rules",
         "placed_resources_follow_their_flag",
@@ -9401,7 +9269,7 @@ mod tests {
     /// optional compute subgroup size, optional graphics subgroup size,
     /// structured buffer views, extended uncompressed and BC1-BC7 formats,
     /// and RFC 0014's mesh-shader group.
-    const PORTABLE: [&str; 39] = [
+    const PORTABLE: [&str; 40] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -9436,6 +9304,7 @@ mod tests {
         "blend_factor_follows_its_flag",
         "dual_source_blend_follows_its_flag",
         "sparse_render_targets_follow_its_flag",
+        "sparse_textures_follow_its_flag",
         "indirect_dispatch_ex_follows_its_flags",
         "read_only_depth_attachment_rules",
         "placed_resources_follow_their_flag",
