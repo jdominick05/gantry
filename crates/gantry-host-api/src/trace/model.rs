@@ -161,11 +161,13 @@ pub enum ErrorKind {
     SurfaceLost,
     /// [`GpuError::OutOfDate`].
     OutOfDate,
+    /// [`GpuError::HostClosed`].
+    HostClosed,
 }
 
 impl ErrorKind {
     /// Every kind, in declaration order.
-    pub const ALL: [ErrorKind; 9] = [
+    pub const ALL: [ErrorKind; 10] = [
         ErrorKind::OutOfMemory,
         ErrorKind::DeviceLost,
         ErrorKind::InvalidHandle,
@@ -175,6 +177,7 @@ impl ErrorKind {
         ErrorKind::Timeout,
         ErrorKind::SurfaceLost,
         ErrorKind::OutOfDate,
+        ErrorKind::HostClosed,
     ];
 
     /// The kind of `error`.
@@ -189,6 +192,7 @@ impl ErrorKind {
             GpuError::Timeout => ErrorKind::Timeout,
             GpuError::SurfaceLost => ErrorKind::SurfaceLost,
             GpuError::OutOfDate => ErrorKind::OutOfDate,
+            GpuError::HostClosed => ErrorKind::HostClosed,
         }
     }
 
@@ -204,6 +208,7 @@ impl ErrorKind {
             ErrorKind::Timeout => "timeout",
             ErrorKind::SurfaceLost => "surface_lost",
             ErrorKind::OutOfDate => "out_of_date",
+            ErrorKind::HostClosed => "host_closed",
         }
     }
 
