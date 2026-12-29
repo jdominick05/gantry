@@ -938,6 +938,11 @@ fn a_slow_bind_holds_back_only_the_submission_that_needs_it() {
     host.wait_fence(other, 1, TIMEOUT).unwrap();
     let stats = host.sparse_timing_stats().unwrap();
     assert_eq!(stats.held, held_before + 1);
+    assert!(stats.bind_calls > 0, "{stats:?}");
+    assert!(
+        stats.bind_tiles >= u64::from(width * height) && stats.bind_images > 0,
+        "{stats:?}"
+    );
     assert!(stats.held_micros_max >= 300_000, "{stats:?}");
     host.destroy_fence(mapped);
     host.destroy_fence(other);

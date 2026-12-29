@@ -298,6 +298,16 @@ pub struct SparseMemoryStats {
 pub struct SparseTimingStats {
     /// Binds handed to the driver, the refused ones included.
     pub bind_calls: u64,
+    /// Tiles in the binds the driver took, mapped and unmapped.
+    pub bind_tiles: u64,
+    /// Images those binds named, summed over the calls.
+    pub bind_images: u64,
+    /// Time from the moment the last thing a bind waited for was done until the bind was, summed
+    /// over the binds, which run one after another. Work that waits for a bind stands still for
+    /// no longer than this.
+    pub bind_gap_micros: u64,
+    /// The longest of them.
+    pub bind_gap_micros_max: u64,
     /// Time in those calls.
     pub bind_call_micros: u64,
     /// The longest of them.
