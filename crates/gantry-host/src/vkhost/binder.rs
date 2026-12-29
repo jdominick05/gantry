@@ -84,9 +84,15 @@ struct State {
     alive: Vec<(u64, Vec<Arc<OwnedSemaphore>>)>,
     #[cfg(test)]
     fail_binds: u32,
-    /// The next bind takes this much longer, as one of a slow driver does.
+    /// The next bind starts when this says so, and every bind takes this much
+    /// longer, as with a slow driver.
+    #[cfg(test)]
+    gate: Option<std::sync::mpsc::Receiver<()>>,
     #[cfg(test)]
     delay: std::time::Duration,
+    /// Threads in [`Jobs::wait_submitted`].
+    #[cfg(test)]
+    waiting: u32,
     #[cfg(test)]
     issued: Vec<TileBind>,
 }
@@ -163,11 +169,17 @@ impl Shared {
             #[cfg(not(test))]
             let injected = false;
             #[cfg(test)]
-            let delay = std::mem::take(&mut state.delay);
+            let (gate, delay) = (state.gate.take(), state.delay);
             drop(state);
             let started = Instant::now();
             #[cfg(test)]
-            std::thread::sleep(delay);
+            {
+                // A test that never opens it still ends.
+                if let Some(gate) = gate {
+                    let _ = gate.recv_timeout(Duration::from_secs(20));
+                }
+                std::thread::sleep(delay);
+            }
             let result = if injected {
                 Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
             } else {
@@ -293,10 +305,18 @@ impl Jobs {
         }
         state.release(value);
         self.shared.work.notify_one();
+        #[cfg(test)]
+        {
+            state.waiting += 1;
+        }
         while state.submitted < value {
             if state.failed > failures
                 || (state.failed > 0 && state.error == vk::Result::ERROR_DEVICE_LOST)
             {
+                #[cfg(test)]
+                {
+                    state.waiting -= 1;
+                }
                 return Err(state.error);
             }
             if state.stalled {
@@ -308,6 +328,10 @@ impl Jobs {
                 .done
                 .wait(state)
                 .unwrap_or_else(|poison| poison.into_inner());
+        }
+        #[cfg(test)]
+        {
+            state.waiting -= 1;
         }
         Ok(())
     }
@@ -370,9 +394,22 @@ impl Jobs {
         self.shared.state().fail_binds = count;
     }
 
+    /// Keep the next bind from the queue until the returned sender sends.
     #[cfg(test)]
-    pub(super) fn delay_next(&self, delay: Duration) {
+    pub(super) fn hold_next(&self) -> std::sync::mpsc::Sender<()> {
+        let (open, gate) = std::sync::mpsc::channel();
+        self.shared.state().gate = Some(gate);
+        open
+    }
+
+    #[cfg(test)]
+    pub(super) fn delay_each(&self, delay: Duration) {
         self.shared.state().delay = delay;
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> u32 {
+        self.shared.state().waiting
     }
 
     #[cfg(test)]

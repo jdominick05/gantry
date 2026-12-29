@@ -124,7 +124,7 @@
 //! | Timestamps | `create_query_heap` (timestamp), `write_timestamp` | `"timestamps"` | `timestamps` |
 //! | Mesh shaders | `create_mesh_pipeline`, `create_mesh_pipeline_ex`, `draw_mesh_tasks`, `draw_mesh_tasks_indirect` | `"mesh shaders"` | `mesh_shaders` |
 //! | Sparse resources | `create_reserved_buffer` | `"sparse resources"` | `sparse_resources` |
-//! | Sparse textures | `create_reserved_texture`, `texture_tiling`, `create_tile_pool`, `destroy_tile_pool`, `update_tile_mappings`, `update_tile_mappings_fenced`, `sparse_memory_stats` | `"sparse textures"` | `sparse_textures` |
+//! | Sparse textures | `create_reserved_texture`, `texture_tiling`, `create_tile_pool`, `destroy_tile_pool`, `update_tile_mappings`, `update_tile_mappings_fenced`, `sparse_memory_stats`, `sparse_timing_stats` | `"sparse textures"` | `sparse_textures` |
 //! | Pipeline binaries | `set_pipeline_binary_store` | `"pipeline binaries"` | `pipeline_binaries` |
 //! | Global barriers | `global_barriers` | `"global barriers"` | `global_barriers` |
 //! | Memory commands | `copy_memory`, `write_value` | `"memory commands"` | `memory_commands` |

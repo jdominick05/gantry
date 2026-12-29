@@ -20,6 +20,7 @@
 //! ```
 
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -1057,8 +1058,8 @@ fn a_slow_bind_holds_back_only_the_submission_that_needs_it() {
     host.wait_idle().unwrap();
     let mapped = host.create_fence(0).unwrap();
     let other = host.create_fence(0).unwrap();
-    let slow = Duration::from_millis(600);
-    host.binder.as_ref().expect("a binder").delay_next(slow);
+    let binder = host.binder.as_ref().expect("a binder");
+    let open = binder.hold_next();
     let held_before = host.sparse_timing_stats().unwrap().held;
     host.update_tile_mappings_fenced(
         &[TileMapping::map(level(&tiling, texture, size, 0), pool, 0)],
@@ -1071,29 +1072,77 @@ fn a_slow_bind_holds_back_only_the_submission_that_needs_it() {
     .unwrap();
     std::thread::scope(|scope| {
         let held = scope.spawn(|| {
-            let at = Instant::now();
             host.submit(&SubmitDesc::new(&[]).waiting_on(mapped, 1))
                 .unwrap();
-            at.elapsed()
         });
-        std::thread::sleep(Duration::from_millis(100));
-        let at = Instant::now();
-        host.submit(&SubmitDesc::new(&[]).signalling(other, 1))
-            .unwrap();
-        let free = at.elapsed();
-        let held = held.join().unwrap();
+        let start = Instant::now();
+        while binder.waiting() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "nothing waits");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // On a queue shared with the binds, work goes to it only between them.
         if host.binds_beside_work() {
-            assert!(free < slow / 3, "another submission took {free:?}");
+            // Were the lock held by the waiting one, this would last until the
+            // bind goes by itself, and the waiting one would be done.
+            host.submit(&SubmitDesc::new(&[]).signalling(other, 1))
+                .unwrap();
+            assert!(!held.is_finished(), "another submission stood behind it");
         }
-        assert!(held > slow / 2, "the waiting one took only {held:?}");
+        open.send(()).unwrap();
     });
     host.wait_fence(mapped, 1, TIMEOUT).unwrap();
-    host.wait_fence(other, 1, TIMEOUT).unwrap();
     let stats = host.sparse_timing_stats().unwrap();
     assert_eq!(stats.held, held_before + 1);
-    assert!(stats.held_micros_max >= 300_000, "{stats:?}");
+    assert!(stats.bind_calls > 0, "{stats:?}");
     host.destroy_fence(mapped);
     host.destroy_fence(other);
+    rig.finish();
+}
+
+/// A submission follows what was mapped before it, not what another thread maps while it waits:
+/// else that thread could hold it back for as long as it goes on.
+#[test]
+fn a_thread_that_keeps_mapping_does_not_hold_a_submission_back() {
+    let Some(rig) = rig() else {
+        return;
+    };
+    let host = &rig.host;
+    let size = 512;
+    let (texture, tiling) = rig.texture(size, 1, 1);
+    let (width, height) = level_tiles(&tiling, size, 0);
+    let pool = rig.pool(width * height);
+    let region = level(&tiling, texture, size, 0);
+    host.wait_idle().unwrap();
+    let binder = host.binder.as_ref().expect("a binder");
+    binder.delay_each(Duration::from_millis(30));
+    host.update_tile_mappings(&[TileMapping::map(region, pool, 0)])
+        .unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let start = Instant::now();
+            let mut mapped = true;
+            while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(8) {
+                mapped = !mapped;
+                let mapping = if mapped {
+                    TileMapping::map(region, pool, 0)
+                } else {
+                    TileMapping::unmap(region)
+                };
+                host.update_tile_mappings(&[mapping]).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let at = Instant::now();
+        let fence = host.create_fence(0).unwrap();
+        host.submit(&SubmitDesc::new(&[]).signalling(fence, 1))
+            .unwrap();
+        let took = at.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        host.wait_fence(fence, 1, TIMEOUT).unwrap();
+        host.destroy_fence(fence);
+        assert!(took < Duration::from_secs(4), "held back for {took:?}");
+    });
+    binder.delay_each(Duration::ZERO);
     rig.finish();
 }
