@@ -1,6 +1,7 @@
 //! Resource creation, mapping, initial layout transition flushing, and
 //! deferred release/retirement for [`VkHost`].
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 
 use ash::vk;
@@ -18,6 +19,7 @@ use super::device::{
 };
 use super::pipelines::{drain_pipeline_layouts, StaticSamplers, VkPipeline};
 use super::placed::{self, VkBuffer};
+use super::pool_cache::{PoolKey, RecycleAction, CMD_BARRIER_BYTES};
 use super::rect_list::drain_rect_list_gs_cache;
 use super::roots::{RetiredRoot, SetSlot};
 use super::swapchain::check_swapchain_view;
@@ -70,40 +72,239 @@ pub(super) fn record_visible(device: &ash::Device, cmd: vk::CommandBuffer) {
 }
 
 /// Start a one-time-submit recording in a command buffer in the initial
-/// state.
-pub(super) fn begin_recording(device: &ash::Device, cmd: vk::CommandBuffer) -> GpuResult<()> {
+/// state, returning the raw Vulkan result so callers can map `ERROR_DEVICE_LOST`
+/// after releasing per-list locks.
+pub(super) fn begin_recording_raw(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+) -> Result<(), vk::Result> {
     let info =
         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-    unsafe { device.begin_command_buffer(cmd, &info) }.map_err(vk_error)
+    unsafe { device.begin_command_buffer(cmd, &info) }
+}
+
+/// Start a one-time-submit recording in a command buffer in the initial
+/// state.
+pub(super) fn begin_recording(device: &ash::Device, cmd: vk::CommandBuffer) -> GpuResult<()> {
+    begin_recording_raw(device, cmd).map_err(vk_error)
 }
 
 impl VkHost {
-    /// A command pool on the queue's family and one primary buffer from it.
-    pub(super) fn create_vk_list(&self) -> GpuResult<VkList> {
+    /// A command pool on `key`'s queue family and one primary buffer from it.
+    pub(super) fn create_vk_list(&self, key: PoolKey) -> GpuResult<VkList> {
+        let family = match key {
+            PoolKey::List { family, .. } | PoolKey::Internal { family } => family,
+        };
         let device = &self.context.device;
-        let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.context.family);
-        let pool = unsafe { device.create_command_pool(&info, None) }.map_err(vk_error)?;
+        let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+        let pool = unsafe { device.create_command_pool(&info, None) }
+            .map_err(|err| self.map_vk_error("create_command_pool", err))?;
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         match unsafe { device.allocate_command_buffers(&info) } {
-            Ok(buffers) => Ok(VkList {
-                pool,
-                cmd: buffers[0],
-            }),
+            Ok(buffers) => {
+                self.pool_counters.note_created();
+                Ok(VkList {
+                    pool,
+                    cmd: buffers[0],
+                    key,
+                    peak_bytes: 0,
+                    needs_reset: false,
+                })
+            }
             Err(result) => {
                 unsafe { device.destroy_command_pool(pool, None) };
-                Err(vk_error(result))
+                Err(self.map_vk_error("allocate_command_buffers", result))
             }
         }
     }
 
-    pub(super) fn release(&self, item: Retired<VkList, Arc<OwnedSemaphore>>) {
+    /// Destroy a command pool and its one primary command buffer.
+    pub(super) fn destroy_vk_list(&self, list: VkList) {
+        unsafe { self.context.device.destroy_command_pool(list.pool, None) };
+        self.pool_counters.note_destroyed();
+    }
+
+    /// Reset a finished command pool back to the initial state, trimming its
+    /// backing allocations when its recorded high-water mark crossed the trim
+    /// threshold. Callers must not hold any global lock while calling this.
+    pub(super) fn reset_vk_list(&self, list: &mut VkList) -> Result<(), vk::Result> {
         let device = &self.context.device;
+        if list.peak_bytes >= self.pool_cache_limits.trim_bytes {
+            unsafe {
+                device
+                    .reset_command_pool(list.pool, vk::CommandPoolResetFlags::RELEASE_RESOURCES)?;
+                device.trim_command_pool(list.pool, vk::CommandPoolTrimFlags::empty());
+            }
+            list.peak_bytes = 0;
+        } else {
+            unsafe {
+                device.reset_command_pool(list.pool, vk::CommandPoolResetFlags::empty())?;
+            }
+        }
+        list.needs_reset = false;
+        Ok(())
+    }
+
+    /// Acquire a clean (initial-state) command pool for `key`: first from the
+    /// already-reset ready cache, else one completed in-flight pool of the same
+    /// key (reset strictly outside all locks), else a fresh Vulkan command pool.
+    pub(super) fn acquire_vk_list(&self, key: PoolKey) -> GpuResult<VkList> {
+        if self.is_device_lost() {
+            return self.create_vk_list(key);
+        }
+        loop {
+            let mut candidate = None;
+            let mut maybe_in_flight = false;
+            let cached_completed = self.last_completed.load(Ordering::Acquire);
+            {
+                let mut cache = self.command_pools_lock();
+                if let Some(list) = cache.pop_ready(key) {
+                    self.pool_counters.note_reused();
+                    return Ok(list);
+                }
+                if let Some(list) = cache.take_one_due_for(key, cached_completed) {
+                    self.sync_pools_min_in_flight(&cache);
+                    candidate = Some(list);
+                } else if cache.has_in_flight_for(key) {
+                    maybe_in_flight = true;
+                }
+            }
+            if candidate.is_none() && maybe_in_flight {
+                let completed = self.poll_timeline_completed();
+                let mut cache = self.command_pools_lock();
+                if let Some(list) = cache.pop_ready(key) {
+                    self.pool_counters.note_reused();
+                    return Ok(list);
+                }
+                if let Some(list) = cache.take_one_due_for(key, completed) {
+                    self.sync_pools_min_in_flight(&cache);
+                    candidate = Some(list);
+                }
+            }
+            let Some(mut list) = candidate else {
+                return self.create_vk_list(key);
+            };
+            if self.is_device_lost() || list.peak_bytes >= self.pool_cache_limits.discard_bytes {
+                self.destroy_vk_list(list);
+                if self.is_device_lost() {
+                    return self.create_vk_list(key);
+                }
+                continue;
+            }
+            if list.needs_reset || list.peak_bytes >= self.pool_cache_limits.trim_bytes {
+                if let Err(err) = self.reset_vk_list(&mut list) {
+                    self.destroy_vk_list(list);
+                    return Err(self.map_vk_error("reset_command_pool", err));
+                }
+            }
+            self.pool_counters.note_reused();
+            return Ok(list);
+        }
+    }
+
+    /// Acquire an already-reset pooled list for `key` without calling
+    /// `vkResetCommandPool` while the caller holds `submission`; falls back to
+    /// creating a fresh pool if none is ready.
+    pub(super) fn acquire_ready_or_create_vk_list(&self, key: PoolKey) -> GpuResult<VkList> {
+        if !self.is_device_lost() {
+            let ready = self.command_pools_lock().pop_ready(key);
+            if let Some(list) = ready {
+                self.pool_counters.note_reused();
+                return Ok(list);
+            }
+        }
+        self.create_vk_list(key)
+    }
+
+    /// Reset a finished command pool outside all locks and keep it in the pool
+    /// cache for its `(family, kind)` up to the cache's count and memory
+    /// bounds, or destroy it if oversized, over budget, or after device loss.
+    pub(super) fn recycle_or_destroy_list(&self, mut list: VkList) {
+        if self.is_device_lost() {
+            self.destroy_vk_list(list);
+            return;
+        }
+        let action = {
+            let cache = self.command_pools_lock();
+            cache.plan_recycle(list.key, list.peak_bytes)
+        };
+        if action == RecycleAction::Destroy {
+            self.destroy_vk_list(list);
+            return;
+        }
+        if list.needs_reset || action == RecycleAction::ResetAndTrim {
+            if let Err(err) = self.reset_vk_list(&mut list) {
+                self.destroy_vk_list(list);
+                let _ = self.map_vk_error("reset_command_pool", err);
+                return;
+            }
+        }
+        let evicted = {
+            let mut cache = self.command_pools_lock();
+            if self.is_device_lost() {
+                vec![list]
+            } else {
+                cache.put_ready(list.key, list, list.peak_bytes)
+            }
+        };
+        for pool in evicted {
+            self.destroy_vk_list(pool);
+        }
+    }
+
+    /// Retire a command pool against host-timeline `value` from a caller holding
+    /// no locks: if `value` has already completed, recycle/destroy it now
+    /// instead of parking it in `in_flight`.
+    pub(super) fn retire_vk_list(&self, value: u64, list: VkList) {
+        if value <= self.last_completed.load(Ordering::Acquire) {
+            self.recycle_or_destroy_list(list);
+            return;
+        }
+        self.retire_vk_list_deferred(value, list);
+    }
+
+    /// Push a command pool onto the in-flight queue without resetting it (safe
+    /// when the caller holds `submission`).
+    pub(super) fn retire_vk_list_deferred(&self, value: u64, list: VkList) {
+        let mut cache = self.command_pools_lock();
+        cache.retire_in_flight(value, list.key, list);
+        self.sync_pools_min_in_flight(&cache);
+    }
+
+    /// Reclaim every in-flight command pool whose submission finished at or
+    /// below `completed`, resetting and caching (or destroying) each outside
+    /// all locks.
+    pub(super) fn reclaim_due_command_pools(&self, completed: u64) {
+        if completed < self.command_pools_min_in_flight.load(Ordering::Acquire) {
+            return;
+        }
+        let due = {
+            let mut cache = self.command_pools_lock();
+            let due = cache.take_due(completed);
+            self.sync_pools_min_in_flight(&cache);
+            due
+        };
+        for list in due {
+            self.recycle_or_destroy_list(list);
+        }
+    }
+
+    /// Destroy all already-idle cached command pools immediately (called on
+    /// device loss).
+    pub(super) fn drain_ready_command_pools(&self) {
+        let ready = self.command_pools_lock().drain_ready();
+        for list in ready {
+            self.destroy_vk_list(list);
+        }
+    }
+
+    pub(super) fn release(&self, item: Retired<VkList, Arc<OwnedSemaphore>>) {
         match item {
             // Destroying the pool frees its command buffer.
-            Retired::List(list) => unsafe { device.destroy_command_pool(list.pool, None) },
+            Retired::List(list) => self.destroy_vk_list(list),
             // Dropping the `Arc` destroys the semaphore once both the GPU
             // retirement gate and any in-flight `fence_value`/`wait_fence`
             // caller have released their handle.
@@ -249,28 +450,46 @@ impl VkHost {
     /// nothing submitted after the caller observed `completed` joins a queue
     /// in between. The objects are released outside the locks.
     pub(super) fn release_due(&self, mut submission: MutexGuard<'_, Submission>, completed: u64) {
+        // Clear the non-pool retired hint before draining under `submission`
+        // (SeqCst) so any concurrent `retire_slots` that inserts into
+        // `texture_set` and calls `note_other_retired` either is observed by
+        // `texture_set.due` below or leaves its lower bound visible afterward.
+        self.other_retired_min.store(u64::MAX, Ordering::SeqCst);
         // Check under shared read locks first so common submits with empty retired
         // queues never take exclusive write locks on `roots`/`heaps`/`queries`/`textures`.
-        let roots = if self.roots_read().has_retired() {
-            self.roots_write().due(completed)
+        let (roots, roots_pending) = if self.roots_read().has_retired() {
+            let mut guard = self.roots_write();
+            let due = guard.due(completed);
+            let pending = guard.has_retired();
+            (due, pending)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
-        let heaps = if self.heaps_read().has_retired() {
-            self.heaps_write().due(completed)
+        let (heaps, heaps_pending) = if self.heaps_read().has_retired() {
+            let mut guard = self.heaps_write();
+            let due = guard.due(completed);
+            let pending = guard.has_retired();
+            (due, pending)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
-        let query_pools = if self.queries_read().has_retired() {
-            self.queries_write().due(completed)
+        let (query_pools, queries_pending) = if self.queries_read().has_retired() {
+            let mut guard = self.queries_write();
+            let due = guard.due(completed);
+            let pending = guard.has_retired();
+            (due, pending)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         let due = submission.commands.due(completed);
-        let textures = if self.textures_read().has_retired() {
-            self.textures_write().due(completed)
+        let commands_pending = submission.commands.has_retired();
+        let (textures, textures_pending) = if self.textures_read().has_retired() {
+            let mut guard = self.textures_write();
+            let due = guard.due(completed);
+            let pending = guard.has_retired();
+            (due, pending)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         // (RFC 0011 section 6.7) Cross-path copy staging whose submission
         // has completed.
@@ -278,10 +497,22 @@ impl VkHost {
             .into_iter()
             .partition(|(value, _)| *value <= completed);
         submission.staging_retired = keep;
+        let staging_pending = !submission.staging_retired.is_empty();
         let (views, keep_views) = std::mem::take(&mut submission.views_retired)
             .into_iter()
             .partition(|(value, _)| *value <= completed);
         submission.views_retired = keep_views;
+        let views_pending = !submission.views_retired.is_empty();
+        let still_pending = roots_pending
+            || heaps_pending
+            || queries_pending
+            || commands_pending
+            || textures_pending
+            || staging_pending
+            || views_pending;
+        if still_pending {
+            self.note_other_retired(completed.saturating_add(1));
+        }
         drop(submission);
         for (_, buffer) in staging {
             self.allocator.destroy_buffer(buffer);
@@ -319,9 +550,20 @@ impl VkHost {
         }
         // (#168) The set's slots retired at or below `completed`, after the
         // signatures above gave their static samplers back.
+        let mut set_pending = false;
         if let Some(set) = &self.texture_set {
-            write_set(set).due(&self.context.device, completed);
+            let mut set = write_set(set);
+            if set.has_retired() {
+                set.due(&self.context.device, completed);
+                if set.has_retired() {
+                    set_pending = true;
+                }
+            }
         }
+        if set_pending {
+            self.note_other_retired(completed.saturating_add(1));
+        }
+        self.reclaim_due_command_pools(completed);
     }
 
     pub(super) fn release_root(&self, item: RetiredRoot<SignaturePayload, VkPipeline>) {
@@ -413,7 +655,14 @@ impl VkHost {
             return Ok(());
         }
         let device = &self.context.device;
-        let list = self.create_vk_list()?;
+        let mut list = self.acquire_ready_or_create_vk_list(PoolKey::Internal {
+            family: self.context.family,
+        })?;
+        list.needs_reset = true;
+        let pending_bytes = (submission.pending_transitions.len() as u64)
+            .saturating_mul(CMD_BARRIER_BYTES)
+            .saturating_add(CMD_BARRIER_BYTES);
+        list.peak_bytes = list.peak_bytes.max(pending_bytes);
         let mut batch = Barriers::new();
         for pending in &submission.pending_transitions {
             batch.transition_window(
@@ -446,11 +695,11 @@ impl VkHost {
         });
         if let Err(error) = submitted {
             // Never submitted, so it can go at once.
-            self.release(Retired::List(list));
+            self.destroy_vk_list(list);
             return Err(error);
         }
         submission.timeline.commit(value);
-        submission.commands.retire(value, Retired::List(list));
+        self.retire_vk_list_deferred(value, list);
         let pending = std::mem::take(&mut submission.pending_transitions);
         let mut textures = self.textures_write();
         for pending in pending {
@@ -811,7 +1060,7 @@ impl VkHost {
     }
 
     pub(super) fn destroy_texture_view_now(&self, view: TextureViewId) {
-        // Lock order: `submission` (Level 1) before `textures` (Level 8).
+        // Lock order: `submission` (Level 3) before `textures` (Level 8).
         let mut submission = self.submission();
         let last = submission.timeline.value();
         let completed = self.completed(&submission);
@@ -932,6 +1181,14 @@ impl Drop for VkHost {
             let mut entry = lock_list(&entry_arc);
             leaked.push(Retired::List(entry.list.payload));
             staging.extend(entry.staging.drain(..));
+        }
+        let pooled_lists = self
+            .command_pools
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .drain_all();
+        for list in pooled_lists {
+            leaked.push(Retired::List(list));
         }
         let roots = self
             .roots

@@ -841,3 +841,48 @@ fn a_failed_bind_is_tried_again_whole_and_in_order() {
     host.destroy_fence(fence);
     rig.finish();
 }
+
+/// `submit` skips most of its housekeeping when nothing is due. Recorded
+/// mappings still go ahead of it, and what only waited for a bind is released.
+#[test]
+fn a_plain_submission_issues_mappings_and_releases_after_their_binds() {
+    let Some(rig) = rig() else {
+        return;
+    };
+    let host = &rig.host;
+    let binder = host.binder.as_ref().expect("a binder");
+    let pool_bytes = || host.sparse_memory_stats().unwrap().pool_bytes;
+    let size = 512;
+    let (texture, tiling) = rig.texture(size, 1, 1);
+    let (width, height) = level_tiles(&tiling, size, 0);
+    let region = level(&tiling, texture, size, 0);
+    let pool = rig.pool(width * height);
+    // The new image's transition goes now, so that no submission below has one.
+    host.wait_idle().unwrap();
+    let fence = host.create_fence(0).unwrap();
+    let submit = |value| {
+        host.submit(&SubmitDesc::new(&[]).signalling(fence, value))
+            .unwrap();
+        host.wait_fence(fence, value, TIMEOUT).unwrap();
+    };
+
+    host.update_tile_mappings(&[TileMapping::map(region, pool, 0)])
+        .unwrap();
+    let before = binder.queued();
+    submit(1);
+    assert!(
+        binder.queued() > before,
+        "the mapping goes ahead of the work"
+    );
+
+    binder.set_lag(Duration::from_millis(300));
+    host.update_tile_mappings(&[TileMapping::unmap(region)])
+        .unwrap();
+    host.destroy_tile_pool(pool);
+    assert!(pool_bytes() > 0, "the unmapping is still under way");
+    binder.wait_ran(binder.queued()).unwrap();
+    submit(2);
+    assert_eq!(pool_bytes(), 0);
+    host.destroy_fence(fence);
+    rig.finish();
+}

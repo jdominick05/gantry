@@ -324,13 +324,25 @@ pub(super) fn allocation_error(error: &anyhow::Error) -> GpuError {
 }
 
 impl VkHost {
-    /// Query `VK_EXT_device_fault` once on `ERROR_DEVICE_LOST` and map any
-    /// faulting GPU addresses against live `VkHost` buffers.
-    pub(crate) fn report_device_lost(&self, site: &str) {
+    /// Record device loss once and immediately release all already-idle cached
+    /// command pools; in-flight pools remain retired until `Drop` waits for
+    /// idle, matching prior teardown behavior. Returns `true` on the first
+    /// transition into the lost state.
+    pub(crate) fn mark_device_lost(&self) -> bool {
         if self
             .fault_reported
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
+            return false;
+        }
+        self.drain_ready_command_pools();
+        true
+    }
+
+    /// Query `VK_EXT_device_fault` once on `ERROR_DEVICE_LOST` and map any
+    /// faulting GPU addresses against live `VkHost` buffers.
+    pub(crate) fn report_device_lost(&self, site: &str) {
+        if !self.mark_device_lost() {
             return;
         }
         let addrs = self.context.query_device_fault(site);
