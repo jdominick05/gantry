@@ -37,8 +37,8 @@ use gantry_host_api::resource::{
 };
 use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion};
 use gantry_host_api::{
-    BufferId, GpuError, GpuResult, HostGpu, PipelineBinary, PipelineBinaryStore, QueryHeapId,
-    TextureId, TilePoolId,
+    BufferId, GpuError, GpuResult, HostGpu, PipelineBinary, PipelineBinaryStore, PipelineContent,
+    QueryHeapId, TextureId, TilePoolId,
 };
 
 const SPIRV: &[u32] = &[0x0723_0203, 0x0001_0000];
@@ -52,13 +52,13 @@ impl PipelineBinaryStore for NoStore {
     fn open(&self, _: &[u8]) -> std::io::Result<()> {
         Ok(())
     }
-    fn load(&self, _: &[u8]) -> Option<Vec<PipelineBinary>> {
+    fn load(&self, _: &[u8], _: &PipelineContent) -> Option<Vec<PipelineBinary>> {
         None
     }
-    fn wants(&self, _: &[u8]) -> bool {
+    fn wants(&self, _: &[u8], _: &PipelineContent) -> bool {
         false
     }
-    fn save(&self, _: &[u8], _: Vec<PipelineBinary>) {}
+    fn save(&self, _: &[u8], _: &PipelineContent, _: Vec<PipelineBinary>) {}
 }
 
 #[track_caller]

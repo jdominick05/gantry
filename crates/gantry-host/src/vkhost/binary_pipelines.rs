@@ -2,25 +2,33 @@
 //! `VkPipelineCache`, or, once a [`PipelineBinaryStore`] is set, from the
 //! store's binaries with no cache at all.
 //!
-//! With a store, a pipeline is looked up by the driver's pipeline key. A hit is
+//! With a store, a pipeline is looked up by the driver's pipeline key and by a
+//! hash of what its create info says (see [`super::pipeline_content`]). A hit is
 //! created from the binaries and compiles nothing. A miss compiles with the
 //! capture flag and hands the binaries to the store. No failure of the store,
 //! of a capture or of a record keeps a pipeline from being made.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use ash::vk;
 use gantry_host_api::pipeline_binary::{PipelineBinary, PipelineBinaryStore};
 use gantry_host_api::{GpuError, GpuResult};
 
+use super::pipeline_content::{self, LayoutShape, CONTENT_BYTES};
 use crate::pipeline_binary::{self, Binary, Key, PipelineBinaries};
 
 /// A pipeline create info the maker can ask a key for and create.
 pub(super) trait CreateInfo: Copy {
     fn flags(&self) -> vk::PipelineCreateFlags;
     fn p_next(&mut self) -> &mut *const c_void;
+    fn layout(&self) -> vk::PipelineLayout;
+    /// The hash of what this says, where all of it can be read.
+    ///
+    /// # Safety
+    /// Everything the info points to is live.
+    unsafe fn content(&self, layout: LayoutShape) -> Option<[u8; CONTENT_BYTES]>;
     /// # Safety
     /// Everything the info points to is live.
     unsafe fn create(
@@ -37,6 +45,15 @@ impl CreateInfo for vk::ComputePipelineCreateInfo<'_> {
 
     fn p_next(&mut self) -> &mut *const c_void {
         &mut self.p_next
+    }
+
+    fn layout(&self) -> vk::PipelineLayout {
+        self.layout
+    }
+
+    unsafe fn content(&self, layout: LayoutShape) -> Option<[u8; CONTENT_BYTES]> {
+        // SAFETY: the caller's promise.
+        unsafe { pipeline_content::compute(self, layout) }
     }
 
     unsafe fn create(
@@ -60,6 +77,15 @@ impl CreateInfo for vk::GraphicsPipelineCreateInfo<'_> {
         &mut self.p_next
     }
 
+    fn layout(&self) -> vk::PipelineLayout {
+        self.layout
+    }
+
+    unsafe fn content(&self, layout: LayoutShape) -> Option<[u8; CONTENT_BYTES]> {
+        // SAFETY: the caller's promise.
+        unsafe { pipeline_content::graphics(self, layout) }
+    }
+
     unsafe fn create(
         &self,
         device: &ash::Device,
@@ -72,13 +98,16 @@ impl CreateInfo for vk::GraphicsPipelineCreateInfo<'_> {
     }
 }
 
-/// Keys that are not tried again while the host lives.
+/// One pipeline as the store knows it: the driver's key and the content hash.
+type Lookup = (Key, [u8; CONTENT_BYTES]);
+
+/// Pipelines that are not tried again while the host lives.
 #[derive(Default)]
 struct GivenUp {
     /// The driver would not take the stored record.
-    loads: HashSet<Key>,
+    loads: HashSet<Lookup>,
     /// Capturing failed, or a refused record has been replaced once.
-    captures: HashSet<Key>,
+    captures: HashSet<Lookup>,
 }
 
 pub(super) struct PipelineMaker {
@@ -87,6 +116,8 @@ pub(super) struct PipelineMaker {
     /// leave its binaries in its own cache.
     binaries: Option<PipelineBinaries>,
     store: OnceLock<Arc<dyn PipelineBinaryStore>>,
+    /// What each layout handed to [`PipelineMaker::create`] was made of.
+    layouts: RwLock<HashMap<vk::PipelineLayout, LayoutShape>>,
     given_up: Mutex<GivenUp>,
 }
 
@@ -96,6 +127,7 @@ impl PipelineMaker {
             cache,
             binaries,
             store: OnceLock::new(),
+            layouts: RwLock::default(),
             given_up: Mutex::default(),
         }
     }
@@ -122,6 +154,25 @@ impl PipelineMaker {
         self.store.get().is_some()
     }
 
+    /// Say what `layout` was made of, before creating a pipeline on it. One
+    /// that was never named is made without the store.
+    pub(super) fn note_layout(&self, layout: vk::PipelineLayout, shape: LayoutShape) {
+        self.layouts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(layout, shape);
+    }
+
+    fn content<I: CreateInfo>(&self, info: &I) -> Option<[u8; CONTENT_BYTES]> {
+        let shape = *self
+            .layouts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&info.layout())?;
+        // SAFETY: the caller of `create` built `info` over live objects.
+        unsafe { info.content(shape) }
+    }
+
     fn given_up(&self) -> std::sync::MutexGuard<'_, GivenUp> {
         self.given_up.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -133,7 +184,11 @@ impl PipelineMaker {
         device: &ash::Device,
         info: &I,
     ) -> Result<vk::Pipeline, vk::Result> {
-        let (Some(binaries), Some(store)) = (&self.binaries, self.store.get()) else {
+        let known = self.store.get().and_then(|store| {
+            let binaries = self.binaries.as_ref()?;
+            Some((binaries, store, self.content(info)?))
+        });
+        let Some((binaries, store, content)) = known else {
             // SAFETY: the caller built `info` over live objects.
             return unsafe { info.create(device, self.cache) };
         };
@@ -146,36 +201,39 @@ impl PipelineMaker {
         wide.p_next = *keyed.p_next();
         *keyed.p_next() = (&raw const wide).cast();
         // SAFETY: a complete create info that outlives the call.
-        let key = unsafe { binaries.pipeline_key((&raw const keyed).cast()) }.ok();
+        let lookup = unsafe { binaries.pipeline_key((&raw const keyed).cast()) }
+            .ok()
+            .map(|key| (key, content));
 
-        let stored = key
-            .filter(|key| !self.given_up().loads.contains(key))
-            .and_then(|key| Some((key, store.load(key.as_bytes())?)));
-        if let Some((key, record)) = stored {
+        let stored = lookup
+            .filter(|lookup| !self.given_up().loads.contains(lookup))
+            .and_then(|lookup| Some((lookup, store.load(lookup.0.as_bytes(), &content)?)));
+        if let Some((lookup, record)) = stored {
             match from_record(device, binaries, keyed, record) {
                 Ok(pipeline) => return Ok(pipeline),
                 Err(_) => {
-                    self.given_up().loads.insert(key);
-                    store.refused(key.as_bytes());
+                    self.given_up().loads.insert(lookup);
+                    store.refused(lookup.0.as_bytes(), &content);
                 }
             }
         }
 
-        let capture = key
-            .filter(|key| !self.given_up().captures.contains(key) && store.wants(key.as_bytes()));
+        let capture = lookup.filter(|lookup| {
+            !self.given_up().captures.contains(lookup) && store.wants(lookup.0.as_bytes(), &content)
+        });
         if capture.is_some() {
             wide.flags |= pipeline_binary::capture_flags();
         }
         // SAFETY: as above; capture requires no cache, and none is given.
         let created = unsafe { keyed.create(device, vk::PipelineCache::null()) };
-        let Some(key) = capture else {
+        let Some(lookup) = capture else {
             return created;
         };
         let pipeline = match created {
             Ok(pipeline) => pipeline,
             Err(_) => {
                 // A pipeline that cannot be captured must still be made.
-                self.given_up().captures.insert(key);
+                self.given_up().captures.insert(lookup);
                 wide.flags &= !pipeline_binary::capture_flags();
                 // SAFETY: as above.
                 return unsafe { keyed.create(device, vk::PipelineCache::null()) };
@@ -184,17 +242,18 @@ impl PipelineMaker {
         match binaries.take_captured(pipeline) {
             Ok(captured) => {
                 store.save(
-                    key.as_bytes(),
+                    lookup.0.as_bytes(),
+                    &content,
                     captured.into_iter().map(to_stored).collect(),
                 );
                 let mut given_up = self.given_up();
-                if given_up.loads.contains(&key) {
+                if given_up.loads.contains(&lookup) {
                     // The refused record is replaced once, not on every creation.
-                    given_up.captures.insert(key);
+                    given_up.captures.insert(lookup);
                 }
             }
             Err(_) => {
-                self.given_up().captures.insert(key);
+                self.given_up().captures.insert(lookup);
             }
         }
         Ok(pipeline)

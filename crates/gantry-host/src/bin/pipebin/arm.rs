@@ -1,5 +1,8 @@
 //! One way of creating the pipelines, measured.
 
+#[path = "keys.rs"]
+mod keys;
+
 use super::memory::private_mib;
 use super::{shaders, Args};
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -408,22 +411,8 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// The key of `job`, asked with the SPIR-V chained and no capture flag.
     fn key(&self, job: &Job) -> Result<Key> {
-        let binaries = &self.binaries;
-        let plain = vk::PipelineCreateFlags2KHR::empty();
-        let key = with_info(
-            &self.layouts,
-            &job.shaders,
-            job.state,
-            plain,
-            true,
-            |info| {
-                // SAFETY: a complete create info that outlives the call.
-                unsafe { binaries.pipeline_key(info.as_ptr()) }
-            },
-        )?;
-        Ok(key)
+        keys::key_of(&self.binaries, &self.layouts, &job.shaders, job.state)
     }
 
     /// Create `job`, from the records where `replay` finds its key. `first`
@@ -496,10 +485,6 @@ impl Run<'_> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 pub fn run(args: &Args, arm: &str, file: &Path) -> Result<()> {
     let context = Context::new(args.validation, args.device, None)?;
     let Some(properties) = context.features.pipeline_binaries else {
@@ -547,22 +532,15 @@ pub fn run(args: &Args, arm: &str, file: &Path) -> Result<()> {
             run.out = Some(BufWriter::new(File::create(file)?));
         }
         "replay" => run.input = Some(Records::open(file)?),
-        // Creates nothing. With one seed on two devices, equal lines mean one
-        // store serves both.
+        // Creates nothing.
         "keys" => {
-            println!(
-                "[pipebin] arm=keys device={} global_key={}",
-                context.name,
-                hex(run.binaries.global_key()?.as_bytes()),
-            );
-            for group in &generated {
-                let key = run.key(&group.sets[0][0])?;
-                println!(
-                    "[pipebin] arm=keys kind={} pipeline_key={}",
-                    group.label,
-                    hex(key.as_bytes()),
-                );
-            }
+            keys::report(
+                &context.name,
+                &run.binaries,
+                device,
+                &run.layouts,
+                &generated,
+            )?;
             generated.clear();
         }
         other => bail!("unknown arm {other}"),

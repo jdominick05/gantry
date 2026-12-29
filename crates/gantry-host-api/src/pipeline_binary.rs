@@ -14,9 +14,17 @@ pub struct PipelineBinary {
     pub data: Vec<u8>,
 }
 
+/// The host's hash of what a pipeline's create info says.
+pub type PipelineContent = [u8; 32];
+
 /// Where a host keeps the binaries. Every method but
 /// [`open`](PipelineBinaryStore::open) is called from whichever thread creates a
 /// pipeline, several at once.
+///
+/// A pipeline is named by the driver's `pipeline_key` and by the host's hash of
+/// its create info. A record is returned only for both as they were saved. The
+/// driver's key is meant to be enough, but a layer or driver that leaves state
+/// out of it gives two pipelines one key, and only the hash keeps them apart.
 ///
 /// A record stays valid for as long as the driver key does: nothing about the
 /// build of the host or of the application is part of either key.
@@ -28,20 +36,20 @@ pub trait PipelineBinaryStore: Send + Sync {
     /// When the store cannot be read or made; the host then does not use it.
     fn open(&self, driver_key: &[u8]) -> io::Result<()>;
 
-    /// The binaries saved for `pipeline_key`, in the order they were saved.
-    fn load(&self, pipeline_key: &[u8]) -> Option<Vec<PipelineBinary>>;
+    /// The binaries saved for this pipeline, in the order they were saved.
+    fn load(&self, pipeline_key: &[u8], content: &PipelineContent) -> Option<Vec<PipelineBinary>>;
 
-    /// Whether a capture of `pipeline_key` would be kept. The host asks before
+    /// Whether a capture of this pipeline would be kept. The host asks before
     /// it has the driver capture one.
-    fn wants(&self, pipeline_key: &[u8]) -> bool;
+    fn wants(&self, pipeline_key: &[u8], content: &PipelineContent) -> bool;
 
     /// Keep the binaries of a new pipeline. Must not wait for a disk.
-    fn save(&self, pipeline_key: &[u8], binaries: Vec<PipelineBinary>);
+    fn save(&self, pipeline_key: &[u8], content: &PipelineContent, binaries: Vec<PipelineBinary>);
 
     /// The driver would not create a pipeline from what
     /// [`load`](PipelineBinaryStore::load) returned. The pipeline is compiled
     /// instead.
-    fn refused(&self, pipeline_key: &[u8]) {
-        let _ = pipeline_key;
+    fn refused(&self, pipeline_key: &[u8], content: &PipelineContent) {
+        let _ = (pipeline_key, content);
     }
 }

@@ -241,6 +241,7 @@ mod lifecycle;
 mod mesh;
 mod metrics;
 mod pipeline_cache;
+mod pipeline_content;
 use binary_pipelines::PipelineMaker;
 mod pipeline_ops;
 mod pipelines;

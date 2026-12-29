@@ -7,18 +7,22 @@ use anyhow::{anyhow, bail, Result};
 use gantry_host::context::{validation_errors, Context};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::pipeline::{
-    ComputePipelineDesc, DepthState, GraphicsPipelineDesc, MeshPipelineDesc, PrimitiveTopology,
-    RasterState, RenderTargetState, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
+    ComputePipelineDesc, DepthBias, DepthState, GraphicsPipelineDesc, MeshPipelineDesc,
+    MeshPipelineDescEx, PrimitiveTopology, RasterState, RenderTargetState, RootSignatureDesc,
+    ShaderCode, ShaderDesc, ShaderStage,
 };
 use gantry_host_api::resource::Format;
-use gantry_host_api::{HostGpu, PipelineBinary, PipelineBinaryStore};
+use gantry_host_api::{GpuError, HostGpu, PipelineBinary, PipelineBinaryStore, PipelineContent};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// The driver's key and the host's content hash.
+type Name = (Vec<u8>, PipelineContent);
+
 #[derive(Default)]
 struct Memory {
-    records: Mutex<HashMap<Vec<u8>, Vec<PipelineBinary>>>,
+    records: Mutex<HashMap<Name, Vec<PipelineBinary>>>,
     hits: AtomicUsize,
     misses: AtomicUsize,
     saved: AtomicUsize,
@@ -30,11 +34,10 @@ impl PipelineBinaryStore for Memory {
         Ok(())
     }
 
-    fn load(&self, pipeline_key: &[u8]) -> Option<Vec<PipelineBinary>> {
-        let found = self
-            .records
-            .lock()
-            .map_or(None, |records| records.get(pipeline_key).cloned());
+    fn load(&self, pipeline_key: &[u8], content: &PipelineContent) -> Option<Vec<PipelineBinary>> {
+        let found = self.records.lock().map_or(None, |records| {
+            records.get(&(pipeline_key.to_vec(), *content)).cloned()
+        });
         let counter = if found.is_some() {
             &self.hits
         } else {
@@ -44,23 +47,42 @@ impl PipelineBinaryStore for Memory {
         found
     }
 
-    fn wants(&self, _pipeline_key: &[u8]) -> bool {
+    fn wants(&self, _pipeline_key: &[u8], _content: &PipelineContent) -> bool {
         true
     }
 
-    fn save(&self, pipeline_key: &[u8], binaries: Vec<PipelineBinary>) {
+    fn save(&self, pipeline_key: &[u8], content: &PipelineContent, binaries: Vec<PipelineBinary>) {
         self.saved.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut records) = self.records.lock() {
-            records.insert(pipeline_key.to_vec(), binaries);
+            records.insert((pipeline_key.to_vec(), *content), binaries);
         }
     }
 
-    fn refused(&self, _pipeline_key: &[u8]) {
+    fn refused(&self, _pipeline_key: &[u8], _content: &PipelineContent) {
         self.refused.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Compute, graphics with two blend states, and mesh where the host has it.
+/// Run `create` with each lane count until the host takes one. A refused size
+/// is not a failure: the device may pin none.
+fn pinned(what: &str, mut create: impl FnMut(u32) -> Result<(), GpuError>) -> Result<usize> {
+    for size in [64, 32, 8] {
+        match create(size) {
+            Ok(()) => {
+                println!("[pipebin] arm=host {what} pinned to {size} lanes");
+                return Ok(1);
+            }
+            Err(GpuError::Unsupported(_) | GpuError::InvalidArgument(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    println!("[pipebin] arm=host {what} not pinned on this device");
+    Ok(0)
+}
+
+/// Compute, graphics with two blend states, mesh where the host has it, and a
+/// compute and a mesh pipeline with a required subgroup size, whose stages chain
+/// two structures.
 fn create_all(host: &VkHost, args: &Args) -> Result<usize> {
     let root = host.create_root_signature(&RootSignatureDesc {
         parameters: &[],
@@ -112,6 +134,39 @@ fn create_all(host: &VkHost, args: &Args) -> Result<usize> {
             })?;
             created += 1;
         }
+    }
+    let shader = |stage, words| ShaderDesc::new(stage, ShaderCode::Spirv(words), "main");
+    let seed = |stage: u64| args.seed.wrapping_mul(1_000_003) ^ (1 << 32 | stage);
+    let compute = shaders::compute_alone(seed(4), args.ops)?;
+    created += pinned("compute", |size| {
+        let desc = ComputePipelineDesc::new(root, shader(ShaderStage::Compute, &compute));
+        host.create_compute_pipeline(&desc.with_subgroup_size(size))
+            .map(drop)
+    })?;
+    if mesh {
+        let head = shaders::mesh(seed(5), args.ops, true)?;
+        let fragment = shaders::fragment(seed(6), args.ops, true)?;
+        let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+        created += pinned("mesh", |size| {
+            host.create_mesh_pipeline_ex(&MeshPipelineDescEx {
+                base: MeshPipelineDesc {
+                    root_signature: root,
+                    task: None,
+                    mesh: shader(ShaderStage::Mesh, &head),
+                    fragment: shader(ShaderStage::Fragment, &fragment),
+                    render_targets: &targets,
+                    depth_format: None,
+                    depth: DepthState::default(),
+                    raster: RasterState::default(),
+                    sample_count: 1,
+                },
+                subgroup_size: Some(size),
+                fragment_subgroup_size: None,
+                depth_bias: DepthBias::NONE,
+                render_target_slots: None,
+            })
+            .map(drop)
+        })?;
     }
     Ok(created)
 }

@@ -163,6 +163,9 @@ fn without_layout_decorations(words: &[u32]) -> Vec<u32> {
 pub fn mesh(seed: u64, ops: u32, rooted: bool) -> Result<Vec<u32>> {
     let body = body(seed, ops);
     let (declaration, read) = root(rooted);
+    // A host pins a mesh stage to a subgroup size only where the workgroup
+    // fills whole subgroups.
+    let width = if rooted { 64 } else { 1 };
     let module = words(&format!(
         "enable wgpu_mesh_shader;
 {VARYINGS}
@@ -176,7 +179,7 @@ struct Meshlet {{
   @builtin(primitive_count) primitive_count: u32,
 }}
 {declaration}var<workgroup> meshlet: Meshlet;
-@mesh(meshlet) @workgroup_size(1)
+@mesh(meshlet) @workgroup_size({width})
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
   var x = f32(id.x);
   var y = 0.5;

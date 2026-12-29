@@ -34,6 +34,7 @@ use gantry_host_api::{DescriptorHeapId, GpuError, GpuResult};
 
 use super::binary_pipelines::PipelineMaker;
 use super::draws::Outputs;
+use super::pipeline_content::LayoutShape;
 use super::roots::{CustomBorders, SetSlot, TextureSlots};
 use super::scrub::{HeapMemory, Scrub};
 use super::shaders::{compare_op, GraphicsState, VulkanBlend};
@@ -1085,6 +1086,14 @@ pub(crate) fn create_compute(
         inline,
     )?;
     let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
+    maker.note_layout(
+        layout,
+        LayoutShape {
+            stages,
+            push_bytes,
+            texture_set: set.is_some(),
+        },
+    );
     let mut required_size = subgroup_plan.and_then(required_size_info);
     let mut code = shader.code();
     let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
@@ -1227,6 +1236,14 @@ pub(crate) fn create_graphics(
         inline,
     )?;
     let layout = pipeline_layout(device, layouts, stages, push_bytes, set, metrics)?;
+    maker.note_layout(
+        layout,
+        LayoutShape {
+            stages,
+            push_bytes,
+            texture_set: set.is_some(),
+        },
+    );
     let mut created: Vec<Variant> = Vec::with_capacity(variants.len());
     let mut failed = None;
     for variant in variants {
@@ -1583,6 +1600,14 @@ impl ClampDispatchPipeline {
             .push_constant_ranges(std::slice::from_ref(&push_range));
         let layout =
             unsafe { device.create_pipeline_layout(&layout_info, None) }.map_err(vk_error)?;
+        maker.note_layout(
+            layout,
+            LayoutShape {
+                stages: vk::ShaderStageFlags::COMPUTE,
+                push_bytes: 32,
+                texture_set: false,
+            },
+        );
         let mut code = shader.code();
         let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
