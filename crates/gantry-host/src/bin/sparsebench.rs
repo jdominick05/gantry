@@ -18,7 +18,7 @@ use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, ResourceState, TextureDesc, TextureUsage,
 };
 use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion, TILE_BYTES};
-use gantry_host_api::HostGpu;
+use gantry_host_api::{GpuError, HostGpu};
 
 const TIMEOUT: Option<u64> = Some(30_000_000_000);
 /// The texture's side; at 4 bytes a texel it has 4096 tiles of 128 by 128.
@@ -305,7 +305,13 @@ impl Burst {
                 },
             );
             desc.mip_levels = 32 - width.max(height).leading_zeros();
-            let texture = host.create_reserved_texture(&desc)?;
+            // A device may cap the address space of sparse resources below
+            // what the whole burst reserves.
+            let texture = match host.create_reserved_texture(&desc) {
+                Ok(texture) => texture,
+                Err(GpuError::OutOfMemory) if index > 0 => break,
+                Err(error) => return Err(error.into()),
+            };
             let tiling = host.texture_tiling(texture)?;
             burst.textures.push(texture);
             let level = |mip: u32| {
@@ -358,8 +364,12 @@ impl Bench {
         let tiles = |mappings: &[TileMapping]| -> u64 {
             mappings.iter().map(|m| m.region.tile_count()).sum()
         };
+        let count = burst.textures.len();
+        if count < BURST_IMAGES {
+            println!("burst: the device's address space holds {count} of {BURST_IMAGES} textures");
+        }
         println!(
-            "burst: {BURST_IMAGES} textures created in {:.0} ms, reserved {} MiB, pools {} MiB",
+            "burst: {count} textures created in {:.0} ms, reserved {} MiB, pools {} MiB",
             created.as_secs_f64() * 1000.0,
             self.host.sparse_memory_stats()?.reserved_bytes >> 20,
             self.host.sparse_memory_stats()?.pool_bytes >> 20
@@ -477,8 +487,10 @@ fn main() -> Result<()> {
     }[context.family as usize]
         .queue_flags
         .contains(vk::QueueFlags::GRAPHICS);
+    let address_space = context.limits.sparse_address_space_size;
     let host = VkHost::new(context)?;
     println!("device: {name}");
+    println!("sparseAddressSpaceSize: {} MiB", address_space >> 20);
     println!("residencyNonResidentStrict: {strict}; queue has graphics: {graphics}");
     if !host.features().sparse_textures {
         println!("SKIPPED: the device has no reserved textures");
