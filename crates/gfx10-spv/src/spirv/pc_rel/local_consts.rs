@@ -1401,14 +1401,21 @@ pub(super) fn compute_dead_pc_old_dst(
                     if let Some(pus) = phi_uses.get(&v) {
                         for &(pbi, ppi) in pus {
                             let merged = &program.blocks[pbi];
-                            if merged
-                                .preds
-                                .iter()
-                                .zip(&merged.phis[ppi].args)
-                                .filter(|&(_, &arg)| arg == v)
-                                .all(|(&from, _)| {
-                                    sentinel.empty_edge(exec_dom, from, pbi, v, &all_write_execs)
-                                })
+                            if merged.preds.len() == merged.phis[ppi].args.len()
+                                && merged
+                                    .preds
+                                    .iter()
+                                    .zip(&merged.phis[ppi].args)
+                                    .filter(|&(_, &arg)| arg == v)
+                                    .all(|(&from, _)| {
+                                        sentinel.empty_edge(
+                                            exec_dom,
+                                            from,
+                                            pbi,
+                                            v,
+                                            &all_write_execs,
+                                        )
+                                    })
                             {
                                 continue;
                             }

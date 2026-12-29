@@ -7345,7 +7345,11 @@ impl SentinelKill {
         w[outer] |= (w.len() - outer - 1) as u32;
         w.push(0xBEFE_0410); // .L_test: s_mov_b64 exec, s[16:17] (T)
         // v_cmpx_{eq,ne}_u32 -1, v4
-        w.push(if self.test_ne { 0x7DAA_08C1 } else { 0x7DA4_08C1 });
+        w.push(if self.test_ne {
+            0x7DAA_08C1
+        } else {
+            0x7DA4_08C1
+        });
         let test = w.len();
         w.push(0xBF88_0000); // s_cbranch_execz .L_join
         if self.read_first {

@@ -4664,10 +4664,10 @@ fn constant_high_word_survives_an_s_mov_b64_through_codes_above_vcc() {
     let program = |high: u32, copy_back: u32| -> Vec<u32> {
         let mut words = vec![
             high,
-            s_mov_sgpr(4, 0),          // s4 = TablePtr32
-            sop1(0x04, 112, 4),        // s_mov_b64 s[112:113], s[4:5]
-            s_mov_const(4, 128),       // clobber
-            s_mov_const(5, 128),       // clobber
+            s_mov_sgpr(4, 0),           // s4 = TablePtr32
+            sop1(0x04, 112, 4),         // s_mov_b64 s[112:113], s[4:5]
+            s_mov_const(4, 128),        // clobber
+            s_mov_const(5, 128),        // clobber
             sop1(0x04, copy_back, 112), // s_mov_b64 back
         ];
         words.extend(s_load(0x00, 12, copy_back, 0));
