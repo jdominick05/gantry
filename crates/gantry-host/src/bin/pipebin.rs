@@ -107,9 +107,10 @@ fn run_all(args: &Args) -> Result<()> {
         if args.validation {
             command.arg("--validation");
         }
+        // The arms after a failed one still run: each is a process of its own,
+        // and `replay` alone needs another's file.
         if !command.status()?.success() {
             failed.push(arm);
-            break;
         }
     }
     if kept.is_none() {
