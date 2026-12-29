@@ -947,6 +947,11 @@ fn host_memory_stats_totals_and_disjointness_rules() {
         live_compute_pipelines: 2,
         live_image_views: 5,
         live_samplers: 4,
+        live_command_pools: 6,
+        command_pools_in_flight: 2,
+        command_pools_cached: 1,
+        command_pools_created: 9,
+        command_pools_reused: 30,
     };
 
     assert_eq!(stats.kind_stats(MemoryClass::Device), stats.device);

@@ -10,6 +10,7 @@ use gantry_host_api::resource::BufferDesc;
 use gantry_host_api::{BufferId, GpuError, GpuResult, QueryHeapId};
 
 use super::commands::Registry;
+use super::pool_cache::CMD_BASE_BYTES;
 
 /// One query heap stored in [`Queries`].
 pub(crate) struct QueryHeapEntry<Q> {
@@ -386,6 +387,7 @@ impl super::VkHost {
         entry
             .list
             .uses(&[super::commands::Used::QueryHeap(plan.heap)]);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -421,6 +423,7 @@ impl super::VkHost {
         }
         entry.list.draw.active_query = Some(active);
         entry.list.uses(&[super::commands::Used::QueryHeap(heap)]);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -451,6 +454,7 @@ impl super::VkHost {
         }
         entry.list.draw.active_query = None;
         entry.list.uses(&[super::commands::Used::QueryHeap(heap)]);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -500,6 +504,7 @@ impl super::VkHost {
             super::commands::Used::QueryHeap(plan.heap),
             super::commands::Used::Buffer(plan.dst_buffer),
         ]);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 
@@ -527,6 +532,7 @@ impl super::VkHost {
             );
         }
         entry.list.uses(&[super::commands::Used::QueryHeap(heap)]);
+        entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
 }

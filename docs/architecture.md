@@ -800,44 +800,45 @@ flowchart TB
     subgraph host["VkHost"]
         direction TB
         l0["0: swapchains (RwLock)<br/>registry; its write lock is each swapchain's external sync"]
-        l1["1: submission (Mutex)<br/>timeline, retired pools/staging, pending texture transitions"]
-        l1a["1a: sparse (Mutex)<br/>reserved textures, tile pools, the mapping table"]
-        l1b["1b: fences (RwLock) and queue_lock (Mutex)<br/>fence registry; vkQueue* and vkDeviceWaitIdle"]
-        l2["2: lists (RwLock)<br/>registry lookup/insert/remove (dropped before 3)"]
-        l3["3: per-list VkListEntry (Mutex)<br/>sorted by id.index() when multiple"]
+        l1["1: lists (RwLock)<br/>registry lookup/insert/remove (dropped before 2)"]
+        l2["2: per-list VkListEntry (Mutex)<br/>sorted by id.index() when multiple"]
+        l3["3: submission (Mutex)<br/>host timeline, atomic fence planning, pending transitions, non-pool retirements"]
+        l3a["3a: sparse (Mutex)<br/>reserved textures, tile pools, the mapping table"]
+        l3b["3b: fences (RwLock) and queue_lock (Mutex)<br/>fence registry; vkQueue* and vkDeviceWaitIdle"]
         l4["4: roots (RwLock)<br/>signatures and pipelines"]
         l5["5: heaps (RwLock)<br/>descriptor heaps"]
         l6["6: queries (RwLock)<br/>occlusion and timestamp query pools"]
         l7["7: buffers (RwLock)<br/>BufferTable and GPU VA map"]
         l8["8: textures (RwLock)<br/>TextureTable and views"]
-        l9["9: leaf locks (Mutex)<br/>texture_set / clamp_dispatch / pipeline_layouts"]
+        l9["9: leaf locks (Mutex)<br/>texture_set / clamp_dispatch / pipeline_layouts / command_pools"]
         alloc["Allocator (own internal lock)"]
         ctx["Context (dropped last)"]
     end
 
-    l0 --> l1 --> l1a --> l1b --> l2 --> l3 --> l4 --> l5 --> l6 --> l7 --> l8 --> l9
+    l0 --> l1 --> l2 --> l3 --> l3a --> l3b --> l4 --> l5 --> l6 --> l7 --> l8 --> l9
 ```
 
-In addition, `timeline_semaphore` + `last_completed` allow lock-free completion polling in `begin_command_list`, `texture_binder` (`TextureSetBinder`) binds set 0 lock-free during recording, and atomic invalidation counters (`destroy_epoch`, `buf_destroy_epoch`, `range_epoch`) let `verify_used` skip redundant `O(used)` scans in `O(1)`.
+In addition, `timeline_semaphore` + `last_completed` allow lock-free completion polling in `begin_command_list`, `destroy_command_list`, `acquire_vk_list` and `submit`, `texture_binder` (`TextureSetBinder`) binds set 0 lock-free during recording, and atomic invalidation counters (`destroy_epoch`, `buf_destroy_epoch`, `range_epoch`) let `verify_used` skip redundant `O(used)` scans in `O(1)`.
 
 | Level | Lock | Guards | Notes / Vulkan calls while held |
 |---|---|---|---|
 | 0 | `swapchains` (`RwLock`) | swapchain registry; the write lock is each swapchain's external synchronisation | `vkAcquireNextImageKHR`, `vkQueuePresentKHR` (taking `queue_lock`), `vkDeviceWaitIdle` on resize/destroy |
-| 1 | `submission` (`Mutex`) | retired pools & staging, host timeline, queued initial texture transitions | `vkQueueSubmit2` (taking `queue_lock`), and `vkDeviceWaitIdle` in `wait_idle` |
-| 1a | `sparse` (`Mutex`) | reserved textures, tile pools, the mapping table and what is recorded for the next bind | no `vk*` queue call; `fences` and the bind thread's job list are taken under it |
-| 1b | `fences` (`RwLock`), `queue_lock` (`Mutex`) | the fence registry; the queue itself | `fences` is held for registry work only; `queue_lock` wraps each `vkQueue*` call and `vkDeviceWaitIdle` |
-| 2 | `lists` (`RwLock`) | `CommandListId` -> `Arc<Mutex<VkListEntry>>` map | dropped before acquiring Level 3 |
-| 3 | `VkListEntry` (`Mutex`) | per-list recording state, shadow roots, unsubmitted staging | all command buffer recording (`vkCmd*`); concurrent across distinct lists |
+| 1 | `lists` (`RwLock`) | `CommandListId` -> `Arc<Mutex<VkListEntry>>` map | dropped before acquiring Level 2 |
+| 2 | `VkListEntry` (`Mutex`) | per-list recording state, shadow roots, unsubmitted staging | all command buffer recording (`vkCmd*`); concurrent across distinct lists; above `submission` so `submit` validates lists outside `submission` |
+| 3 | `submission` (`Mutex`) | host timeline ordering, atomic fence planning/commit, queued initial texture transitions, retired fences/staging/views | `vkQueueSubmit2` (taking `queue_lock`), and `vkDeviceWaitIdle` in `wait_idle`; never held across list validation, pool resets, or object destruction |
+| 3a | `sparse` (`Mutex`) | reserved textures, tile pools, the mapping table and what is recorded for the next bind | no `vk*` queue call; `fences` and the bind thread's job list are taken under it |
+| 3b | `fences` (`RwLock`), `queue_lock` (`Mutex`) | the fence registry; the queue itself | `fences` is held for registry work only; `queue_lock` wraps each `vkQueue*` call and `vkDeviceWaitIdle` |
 | 4 | `roots` (`RwLock`) | root signatures and graphics/compute/mesh pipelines | pipeline/layout creation (`create_*_pipeline*`) |
 | 5 | `heaps` (`RwLock`) | descriptor heaps and slot records | read-locked on recording/submit, write-locked on create/write/copy/destroy |
 | 6 | `queries` (`RwLock`) | occlusion and timestamp `VkQueryPool`s | `vkCreateQueryPool` / `vkDestroyQueryPool` |
 | 7 | `buffers` (`RwLock`) | generational buffer table and address index | `import_host_buffer` / `map_buffer` / address lookups |
 | 8 | `textures` (`RwLock`) | textures and their views | `vkCreateImageView` / `vkDestroyImageView` |
-| 9 | `texture_set` / `clamp_dispatch` / `pipeline_layouts` (`Mutex`) | set 0 backend (descriptor buffer or legacy descriptor set), slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline; the shared `VkPipelineLayout` cache | descriptor writes/updates, sampler create/destroy, scrub zeroing |
+| 9 | `texture_set` / `clamp_dispatch` / `pipeline_layouts` / `command_pools` (`Mutex`) | set 0 backend, slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline; shared `VkPipelineLayout` cache; bounded reusable & in-flight `VkCommandPool` cache | `command_pools` performs no Vulkan calls while held; pool resets (`vkResetCommandPool` / `vkTrimCommandPool`) and destroys run outside all locks |
 
 Consequences worth knowing before changing this code:
 
-- **Concurrent recording scales across lists.** `begin_command_list` and recording calls acquire `lists` (read) briefly, clone the `Arc<Mutex<VkListEntry>>`, drop `lists`, and lock only that list plus read-locks on the table registries (`read_tables`). `begin_command_list` avoids `submission` unless retiring an old pool on `Begin::Fresh`.
+- **Concurrent recording and command-pool reuse scale across lists.** `create_command_list`, `begin_command_list`, `end_command_list`, `reset_command_list`, `destroy_command_list`, and recording calls never take `submission`. Completed pools are reset outside all locks and kept in `command_pools` by `(queue_family, CommandListKind)` up to device-derived count and estimated-memory limits (medium recordings are reset with `RELEASE_RESOURCES` + `vkTrimCommandPool`; very large recordings are destroyed outright; device loss immediately drains idle pools).
+- **`submit` holds `submission` only around queue ordering and fence commit.** List lookup, sorted per-list locking, `Ready`/liveness validation, submit-info construction, fence counter pre-queries, `mark_submitted`, pool reclamation, and deferred release all run outside `submission`.
 - **`queue_lock` is the queue lock; `submission` orders the host timeline.** Vulkan requires the queue (and `vkDeviceWaitIdle`) and each swapchain to be externally synchronised: `queue_lock` serialises every `vkQueue*` call, the `swapchains` write lock serialises a swapchain, and `submission` keeps host-timeline values reaching the queue in order. Present, resize and destroy drop `submission` around `vkQueuePresentKHR` and `vkDeviceWaitIdle`.
 - **`swapchains` sits above `submission`.** An acquire holds the registry write lock across the driver wait and takes `submission` only for the host submission that waits on the acquire semaphore, so nothing that holds `submission` may take `swapchains`.
 - **Fences are off the submission lock.** `fence_value` and `wait_fence` copy the semaphore out under the `fences` read lock and release it before they query or wait; `submit` plans and commits its fences under `submission` (`submission` above `fences`).
