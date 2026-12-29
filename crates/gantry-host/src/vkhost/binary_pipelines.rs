@@ -231,7 +231,10 @@ impl PipelineMaker {
         }
 
         let capture = lookup.filter(|lookup| {
-            !self.given_up().captures.contains(lookup) && store.wants(lookup.0.as_bytes(), &content)
+            // A statement of its own, so that the lock is free again before the
+            // application's code runs.
+            let given_up = self.given_up().captures.contains(lookup);
+            !given_up && store.wants(lookup.0.as_bytes(), &content)
         });
         if capture.is_some() {
             wide.flags |= pipeline_binary::capture_flags();

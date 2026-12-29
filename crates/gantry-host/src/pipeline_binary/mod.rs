@@ -250,15 +250,23 @@ impl PipelineBinaries {
             binaries: std::ptr::null_mut(),
         };
         // SAFETY: a null array asks for the count.
-        unsafe { (self.create)(self.device, &info, std::ptr::null(), &mut handles) }.result()?;
+        let counted = unsafe { (self.create)(self.device, &info, std::ptr::null(), &mut handles) };
+        // Only the count was asked for, so an incomplete answer has it too.
+        if counted != vk::Result::INCOMPLETE {
+            counted.result()?;
+        }
         let set = self.fill(&info, handles.count)?;
+        if set.handles.is_empty() {
+            return Err(vk::Result::ERROR_UNKNOWN);
+        }
         set.handles
             .iter()
             .map(|&handle| self.read(handle))
             .collect()
     }
 
-    /// Create `count` binary objects from `info`.
+    /// Create up to `count` binary objects from `info`. The set holds as many
+    /// as the driver made.
     fn fill(&self, info: &ffi::BinaryCreate, count: u32) -> Result<BinarySet<'_>, vk::Result> {
         let mut set = BinarySet {
             owner: self,
@@ -276,6 +284,7 @@ impl PipelineBinaries {
         if result != vk::Result::SUCCESS {
             return Err(result);
         }
+        set.handles.truncate(handles.count as usize);
         Ok(set)
     }
 
@@ -345,7 +354,12 @@ impl PipelineBinaries {
             pipeline: vk::Pipeline::null(),
             pipeline_create_info: std::ptr::null(),
         };
-        self.fill(&info, count)
+        let set = self.fill(&info, count)?;
+        // A pipeline needs every binary of its record.
+        if set.handles.len() != binaries.len() {
+            return Err(vk::Result::ERROR_UNKNOWN);
+        }
+        Ok(set)
     }
 }
 
