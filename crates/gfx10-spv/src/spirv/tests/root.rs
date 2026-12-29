@@ -4650,3 +4650,94 @@ fn root_ptr_data_phi_dead_bool_phi_and_smov_b64_half_matching() {
         "s_mov_b64 matching lo half used as SMEM base must refuse"
     );
 }
+
+#[test]
+fn constant_high_word_survives_an_s_mov_b64_through_codes_above_vcc() {
+    const TABLE: u64 = 0x0000_0001_0000_C000;
+    const OUT: u64 = 0x0000_0002_0000_D000;
+    const WORD: u32 = 0x1357_9BDF;
+    let root = spill_table_root();
+    let bindings = spill_table_bindings();
+
+    // (pointer, constant high) is copied out to s[112:113] and back, so the
+    // high word reaches the load only through two pair copies above VCC.
+    let program = |high: u32, copy_back: u32| -> Vec<u32> {
+        let mut words = vec![
+            high,
+            s_mov_sgpr(4, 0),          // s4 = TablePtr32
+            sop1(0x04, 112, 4),        // s_mov_b64 s[112:113], s[4:5]
+            s_mov_const(4, 128),       // clobber
+            s_mov_const(5, 128),       // clobber
+            sop1(0x04, copy_back, 112), // s_mov_b64 back
+        ];
+        words.extend(s_load(0x00, 12, copy_back, 0));
+        words.push(v_mov_const(0, 128));
+        words.push(v_mov_sgpr(1, 12));
+        words.extend(global_store(0, 1, 20, 0));
+        words.push(0xBF81_0000);
+        words
+    };
+
+    for high in [s_mov_const(5, 128), s_mov_const(5, 128 + 9)] {
+        for wave64 in [false, true] {
+            let prog = build(&program(high, 10), wave64);
+            let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [32, 1, 1], 0)
+                .expect("constant high word through s[112:113]");
+            validate_vulkan_spirv("pair_const_hi_above_vcc", &module.words);
+            let mut mem = std::collections::BTreeMap::new();
+            mem.insert(TABLE, WORD);
+            let push = [
+                TABLE as u32,
+                (TABLE >> 32) as u32,
+                0,
+                0,
+                OUT as u32,
+                (OUT >> 32) as u32,
+            ];
+            eval_spirv_wave(&module.words, &push, 32, &mut mem);
+            assert_eq!(mem[&OUT], WORD, "wave64={wave64}");
+        }
+    }
+
+    // A high word that is data stays refused through the same copies.
+    let prog = build(&program(s_mov_sgpr(5, 1), 10), false);
+    assert_eq!(
+        root_refusal(&prog, &no_io(), &root, &bindings),
+        "table pointer high word"
+    );
+}
+
+#[test]
+fn constant_high_word_above_vcc_is_accepted_for_heap_pointers_too() {
+    use crate::spirv::{HeapBinding, HeapKind};
+
+    let root = RootBlock::layout(
+        &[RootShape::Heap(HeapKind::Resource), RootShape::Constants(1)],
+        false,
+    )
+    .expect("root");
+    let bindings = [
+        (4u8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (1u8, SgprBinding::Constant { field: 1, dword: 0 }),
+    ];
+    let program = |high: u32| -> Vec<u32> {
+        let mut words = vec![
+            high,
+            sop1(0x04, 112, 4), // s_mov_b64 s[112:113], s[4:5]
+            sop1(0x04, 10, 112),
+        ];
+        words.extend(s_load(0x00, 12, 10, 0));
+        words.push(0xBF81_0000);
+        words
+    };
+    let prog = build(&program(s_mov_const(5, 128)), false);
+    let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [1, 1, 1], 0)
+        .expect("heap pointer with a constant high word");
+    validate_vulkan_spirv("heap_const_hi_above_vcc", &module.words);
+
+    let prog = build(&program(s_mov_sgpr(5, 1)), false);
+    assert_eq!(
+        root_refusal(&prog, &no_io(), &root, &bindings),
+        "heap pointer high word"
+    );
+}
