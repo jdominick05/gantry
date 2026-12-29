@@ -811,3 +811,22 @@ mod tests {
         );
     }
 }
+
+/// The slots of a host's fixed bindless set that hold one texture view: the
+/// indexes a shader reads out of the view's descriptor records. Answered by
+/// [`HostGpu::texture_view_slots`](crate::HostGpu::texture_view_slots).
+///
+/// A field is `None` while the view holds no slot of that array. The three
+/// are independent: one view can hold all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextureViewSlots {
+    /// Index into the sampled-image array (word 0 of a shader resource
+    /// view's record).
+    pub sampled: Option<u32>,
+    /// Index into the storage-image array (word 0 of an unordered access
+    /// view's record).
+    pub storage: Option<u32>,
+    /// A second index into the storage-image array, through which 64-bit
+    /// atomics reach an `R32G32Uint` view (word 7 of its record).
+    pub storage_atomic64: Option<u32>,
+}

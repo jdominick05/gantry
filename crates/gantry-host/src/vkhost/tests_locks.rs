@@ -975,3 +975,61 @@ fn memory_stats_return_to_baseline_after_create_destroy_and_failed_creations() {
     drop(host);
     assert_eq!(validation_errors() - before, 0);
 }
+
+#[test]
+fn texture_view_slots_are_the_indexes_in_the_heap_records() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    if host.texture_set.is_none() {
+        println!("SKIPPED: the device has no fixed texture set");
+        return;
+    }
+    let before = validation_errors();
+    let texture = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage {
+                sampled: true,
+                unordered_access: true,
+                ..TextureUsage::default()
+            },
+        ))
+        .unwrap();
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8G8B8A8Unorm))
+        .unwrap();
+    // The query takes nothing.
+    assert_eq!(host.texture_view_slots(view), Ok(Default::default()));
+    assert_eq!(host.texture_view_slots(view), Ok(Default::default()));
+
+    let heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            2,
+        ))
+        .unwrap();
+    host.write_descriptors(heap, 0, &[Descriptor::Texture(view)])
+        .unwrap();
+    host.write_descriptors(heap, 1, &[Descriptor::StorageTexture(view)])
+        .unwrap();
+    let slots = host.texture_view_slots(view).unwrap();
+    assert_eq!(slots.sampled, Some(host.image_slot(view).unwrap()));
+    assert_eq!(slots.storage, Some(host.storage_image_slot(view).unwrap()));
+    assert_eq!(slots.storage_atomic64, None);
+
+    let heaps = host.heaps_read();
+    let entry = heaps.get(heap).unwrap();
+    assert_eq!(entry.record(0).map(|record| record.words[0]), slots.sampled);
+    assert_eq!(entry.record(1).map(|record| record.words[0]), slots.storage);
+    drop(heaps);
+
+    host.destroy_texture_view(view);
+    assert_eq!(host.texture_view_slots(view), Err(GpuError::InvalidHandle));
+    host.destroy_descriptor_heap(heap);
+    host.destroy_texture(texture);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}

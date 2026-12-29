@@ -64,7 +64,7 @@ use gantry_host_api::conformance::{
 };
 use gantry_host_api::descriptor::{
     BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
-    SamplerDesc,
+    SamplerDesc, TextureViewSlots,
 };
 use gantry_host_api::device::{
     AdapterInfo, Api, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage,
@@ -688,6 +688,10 @@ impl HostGpu for Probe {
 
     fn destroy_texture_view(&self, view: TextureViewId) {
         self.inner.destroy_texture_view(view)
+    }
+
+    fn texture_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
+        self.inner.texture_view_slots(view)
     }
 
     fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
@@ -1949,6 +1953,30 @@ fn the_graphics_subgroup_size_case_runs_on_default_and_opted_in_probes() {
         "graphics_subgroup_size_is_validated_and_optional",
     );
     assert_eq!(Requests::get(&seen_opt_in.refused_modules), 0);
+}
+
+#[test]
+fn texture_view_slots_forwards_through_wrappers() {
+    let seen = Arc::default();
+    let host = RecordingHost::new(Box::new(Probe::new(strict(Api::Vulkan, false), &seen)));
+    let texture = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8Unorm))
+        .unwrap();
+    // The mock's answer, not the trait's refusal, arrives through both.
+    assert_eq!(
+        host.texture_view_slots(view),
+        Ok(TextureViewSlots::default())
+    );
+    host.destroy_texture_view(view);
+    assert_eq!(host.texture_view_slots(view), Err(GpuError::InvalidHandle));
 }
 
 #[test]

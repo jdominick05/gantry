@@ -24,7 +24,7 @@ use crate::command::{
 };
 use crate::descriptor::{
     AddressMode, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
-    SamplerDesc,
+    SamplerDesc, TextureViewSlots,
 };
 use crate::device::{A8Support, AdapterInfo, Api, DeviceInfo, Features};
 use crate::error::{GpuError, GpuResult};
@@ -902,6 +902,12 @@ impl HostGpu for MockHost {
 
     fn destroy_texture_view(&self, view: TextureViewId) {
         release(&mut self.lock().views, view);
+    }
+
+    /// The mock has no shader-visible set, so a live view holds no slot.
+    fn texture_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
+        peek(&self.lock().views, view)?;
+        Ok(TextureViewSlots::default())
     }
 
     fn create_descriptor_heap(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {

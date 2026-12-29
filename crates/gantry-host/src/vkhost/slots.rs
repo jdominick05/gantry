@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 
 use ash::vk;
-use gantry_host_api::descriptor::{SamplerDesc, SamplerDescEx};
+use gantry_host_api::descriptor::{SamplerDesc, SamplerDescEx, TextureViewSlots};
 use gantry_host_api::device::A8Path;
 use gantry_host_api::handle::TextureViewId;
 use gantry_host_api::resource::{Format, TextureDesc, TextureViewDimension};
@@ -234,6 +234,19 @@ impl VkHost {
             write_set(set).write_image(&self.context.device, image_view, layout, completed)?;
         textures.view_payload_mut(view)?.slot = Some(slot);
         Ok(slot)
+    }
+
+    /// The slots `view` already holds, for
+    /// [`HostGpu::texture_view_slots`](gantry_host_api::HostGpu::texture_view_slots).
+    /// Unlike [`image_slot`](Self::image_slot) it takes none.
+    pub(super) fn held_view_slots(&self, view: TextureViewId) -> GpuResult<TextureViewSlots> {
+        let textures = self.textures_read();
+        let (_, payload) = textures.view(view)?;
+        Ok(TextureViewSlots {
+            sampled: payload.slot,
+            storage: payload.storage_slot,
+            storage_atomic64: payload.storage_slot_r64,
+        })
     }
 
     /// (#210) The RFC 0005 storage-image slot (binding 2) that holds `view`,

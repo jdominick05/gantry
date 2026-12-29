@@ -343,6 +343,9 @@ run_demo formats --vkhost --validation --a8 mixed
 # validation on. The portable-suite test in the same target stays ignored
 # until descriptor heaps and the destroy-while-recording policy land (#170).
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test conformance
+# The slots `texture_view_slots` answers are the indexes in the heap records
+# shaders read; only a test inside the crate sees the record bytes.
+GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --lib -- texture_view_slots_are_the_indexes
 run_demo graphics --emitted --validation
 run_demo gfxstage --validation
 run_demo gfxstage --f16io --validation
