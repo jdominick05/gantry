@@ -1345,22 +1345,22 @@ fn swapchain_destroy_plan_reports_wait_error_before_polling_and_does_not_advance
 
     // 2. Device lost on wait: error is reported STRICTLY BEFORE polling, and
     //    `completed` does not advance to `last`.
-    let mut order = Vec::new();
+    let order = std::cell::RefCell::new(Vec::new());
     let mut reported = None;
     let outcome = swapchain_destroy_plan(
         25,
         Err(vk::Result::ERROR_DEVICE_LOST),
         |err| {
-            order.push("report_error");
+            order.borrow_mut().push("report_error");
             reported = Some(err);
         },
         || {
-            order.push("poll_completed");
+            order.borrow_mut().push("poll_completed");
             19
         },
     );
     assert_eq!(reported, Some(vk::Result::ERROR_DEVICE_LOST));
-    assert_eq!(order, vec!["report_error", "poll_completed"]);
+    assert_eq!(*order.borrow(), ["report_error", "poll_completed"]);
     assert_eq!(outcome, SwapchainIdleOutcome::Failed { completed: 19 });
 
     // 3. Non-fatal wait error: also reported and does not pretend `last` finished.
