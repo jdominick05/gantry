@@ -7,7 +7,7 @@
 //! address and is [`REGION_BYTES`] long, all little-endian `u32` words:
 //!
 //! - a [`HEADER_BYTES`] header ([`header_word`]): the *arm word*
-//!   ([`arm_word`]), the *stride*, the *asked* count and one reserved word;
+//!   ([`arm_word`]), the *stride*, the *asked* count and the *only* tag;
 //! - [`MAX_RAYS`] rays of [`MAX_STEPS`] records of [`RECORD_BYTES`] each, ray
 //!   major ([`record_offset`]).
 //!
@@ -22,7 +22,7 @@
 //! the region is read back after the submission's fence has signalled, behind
 //! a shader-write to host or transfer barrier.
 //!
-//! Write the stride and the asked count before the arm word, and if earlier
+//! Write the stride, the asked count and the tag before the arm word, and if earlier
 //! work may still be running, write a zero arm word before those. A shader
 //! that reads a half-written header can space its rays wrongly or miscount for
 //! that arming. It stays in bounds and cannot record under a generation it did
@@ -55,10 +55,19 @@
 //! follow the order of the atomic, which within a dispatch need not be the
 //! order of invocation ids. The choice never reads the ray.
 //!
+//! # One shader
+//!
+//! Slots are shared, so the shader that runs first can take all of them. To
+//! sample one shader, store its tag in [`header_word::ONLY`]: invocations of
+//! other shaders then take no number, are not counted and record nothing, and
+//! the stride spreads over that shader's invocations alone. 0 samples every
+//! shader, so a shader whose tag is 0 cannot be selected.
+//!
 //! # The asked count
 //!
 //! [`asked_count`] is the number of invocations that reached an intersection
-//! under the arming, whether or not a slot was left, and counting goes on
+//! under the arming (of the selected shader, if one is), whether or not a slot
+//! was left, and counting goes on
 //! until the host disarms or re-arms. It is exact when no work that uses the
 //! region was running while the header was written, all of it has finished
 //! when the region is read, and fewer than 2^32 invocations asked. Otherwise:
@@ -89,11 +98,13 @@
 //! | 22..25 | direction |
 //! | 25..28 | inverse direction |
 //! | 28..32 | returned result |
-//! | 32..48 | first words of the node at the translated address |
+//! | 32..64 | first words of the node at the translated address |
 //!
 //! Words 8 to 16 are values from before guest address translation
 //! (`BvhAddressMode::GuestVaHook`); words 16, 17 and 32 to 48 are from after
-//! it. The node words are a second read, made only for a recorded step.
+//! it. The node words are a second read, made only for a recorded step. A
+//! box32 node is read to its size, any other to the smallest node size of the
+//! specification.
 //!
 //! [`BvhTelemetry::CountersAndRaySamplesAt`]: super::BvhTelemetry::CountersAndRaySamplesAt
 
@@ -104,7 +115,7 @@ pub const MAX_STEPS: u32 = 32;
 /// Bytes before the first record.
 pub const HEADER_BYTES: u32 = 16;
 /// `u32` words in one record.
-pub const RECORD_DWORDS: usize = 48;
+pub const RECORD_DWORDS: usize = 64;
 /// Bytes in one record.
 pub const RECORD_BYTES: u32 = RECORD_DWORDS as u32 * 4;
 /// Bytes in the whole region.
@@ -113,8 +124,8 @@ pub const REGION_BYTES: u32 = HEADER_BYTES + MAX_RAYS * MAX_STEPS * RECORD_BYTES
 pub const MIN_SAMPLE_OFFSET: u32 = 64;
 /// Largest generation; 0 means disarmed.
 pub const MAX_GENERATION: u32 = 0xFFF;
-/// Node words kept per record.
-pub const NODE_WORDS: usize = 16;
+/// Node words kept per record: a whole box32 node.
+pub const NODE_WORDS: usize = 32;
 
 /// Bit position of the generation in the arm word. The bits below it count
 /// claimed slots.
@@ -130,6 +141,8 @@ pub mod header_word {
     pub const STRIDE: usize = 1;
     /// Invocations counted since the host last wrote this word.
     pub const ASKED: usize = 2;
+    /// Shader tag to sample; 0 samples every shader.
+    pub const ONLY: usize = 3;
 }
 
 /// Word indices inside a record.
@@ -184,8 +197,8 @@ pub const fn arm_word(generation: u32, rays: u32) -> Option<u32> {
     Some((generation << ARM_GENERATION_SHIFT) | (MAX_RAYS - rays))
 }
 
-/// The whole header: [`arm_word`] of `generation` and `rays`, `stride`, and a
-/// zero asked count, in [`header_word`] order. Store the words little-endian
+/// The whole header: [`arm_word`] of `generation` and `rays`, `stride`, a
+/// zero asked count and no [`header_word::ONLY`] tag, in [`header_word`] order. Store the words little-endian
 /// at the start of the region, the arm word last.
 pub const fn header(
     generation: u32,
@@ -248,8 +261,8 @@ pub struct Step {
     pub direction: [f32; 3],
     pub inverse_direction: [f32; 3],
     pub result: [u32; 4],
-    /// First words of the node, `None` when it was not read. Words past the
-    /// smallest node size of the specification are 0.
+    /// First words of the node, `None` when it was not read. Words the
+    /// recorder does not read (see the module documentation) are 0.
     pub node_words: Option<[u32; NODE_WORDS]>,
 }
 

@@ -1400,6 +1400,9 @@ arming rules and decoder are public in `gfx10_spv::spirv::bvh_samples`.
   from the count, and with a stride `n >= 2` only multiples of `n` ask for a
   slot. The choice uses neither invocation ids, which say nothing about a ray
   list, nor ray data, which could be identical for every ray.
+- Slots are shared, so the header also holds an only tag: when it is not 0,
+  invocations of other shaders take no number and no slot, and the count is
+  that shader's alone.
 - The count goes on after the slots are full, so the host can pick a better
   stride. It is exact only when no work was running while the header was
   written and all of it has finished at the read; it is modulo 2^32.
@@ -1412,9 +1415,11 @@ arming rules and decoder are public in `gfx10_spv::spirv::bvh_samples`.
   `CountersAt`.
 - Disarmed, each intersection costs the call and a `Private` load, and the
   first one of an invocation one atomic load. Armed, that first one adds an
-  atomic load of the stride and an atomic add to the count, plus an add to the
-  arm word for a picked invocation while a slot is free. Node memory is read
-  only for a recorded step: the first 16 words of a valid node, after
-  translation.
-- `Off`, `CountersAt`, `StubMiss` and non-BVH modules are unchanged, so
-  `SPIRV_BVH_EPOCH` does not move.
+  atomic load of the stride and of the only tag and an atomic add to the
+  count, plus an add to the arm word for a picked invocation while a slot is
+  free. Node memory is read only for a recorded step, after translation: a
+  box32 node whole, so that all its child bounds are there, and the first 16
+  words of any other valid node.
+- `Off`, `CountersAt`, `StubMiss` and non-BVH modules are unchanged by the
+  recorder. A change to the recorder's words moves `SPIRV_BVH_EPOCH` (12: the
+  only tag and whole box32 nodes).

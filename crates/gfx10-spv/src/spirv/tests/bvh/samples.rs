@@ -163,6 +163,7 @@ fn emit_single(telemetry: BvhTelemetry) -> SpirvModule {
 
 const STRIDE: u64 = REGION + 4 * header_word::STRIDE as u64;
 const ASKED: u64 = REGION + 4 * header_word::ASKED as u64;
+const ONLY: u64 = REGION + 4 * header_word::ONLY as u64;
 
 fn arm(mem: &mut BTreeMap<u64, u32>, generation: u32, rays: u32) {
     arm_stride(mem, generation, rays, 0);
@@ -382,8 +383,8 @@ fn ray_sample_modules_validate_and_add_one_loop_free_function() {
             opcode_count(&with_counters.words, 54) + 1,
             "{name}: one recorder"
         );
-        // The arm word, then the stride once armed.
-        assert_eq!(opcode_count(&module.words, 227), 2, "{name}: header loads");
+        // The arm word, then the stride and the only tag once armed.
+        assert_eq!(opcode_count(&module.words, 227), 3, "{name}: header loads");
     }
 }
 
@@ -662,8 +663,14 @@ fn records_describe_box_triangle_and_rejected_nodes() {
         assert_eq!(step.result, plain.result, "{name}");
         if flags & flag::NODE_READ != 0 {
             assert_eq!(step.resolved_address, Some(guest), "{name}");
-            let words: [u32; 16] = std::array::from_fn(|i| {
-                scene.mem.get(&(guest + 4 * i as u64)).copied().unwrap_or(0)
+            // Only the box32 node is read past the smallest node size.
+            let kept = if name == "box32" { 32 } else { 16 };
+            let words: [u32; layout::NODE_WORDS] = std::array::from_fn(|i| {
+                if i < kept {
+                    scene.mem.get(&(guest + 4 * i as u64)).copied().unwrap_or(0)
+                } else {
+                    0
+                }
             });
             assert_eq!(step.node_words, Some(words), "{name}");
         } else {
@@ -674,6 +681,7 @@ fn records_describe_box_triangle_and_rejected_nodes() {
         }
     }
     assert_eq!(spec.box16_size, Some(64), "node words cover a whole box16");
+    assert_eq!(spec.box_size, Some(128), "and a whole box32");
 }
 
 #[test]
@@ -695,9 +703,9 @@ fn inactive_lanes_claim_and_record_nothing() {
         let mut env = Env::new(push, [lane, 0, 0], mem);
         run_spirv(&module.words, &mut env);
         assert_eq!(decoded(&env.memory, 2).len(), expected_rays, "lane {lane}");
-        // An active lane reads the arm word and the stride; an inactive one
-        // reads neither and is not counted.
-        assert_eq!(env.atomic_loads.len(), 2 * expected_rays, "lane {lane}");
+        // An active lane reads the arm word, the stride and the tag; an
+        // inactive one reads none and is not counted.
+        assert_eq!(env.atomic_loads.len(), 3 * expected_rays, "lane {lane}");
         assert_eq!(env.memory[&REGION] & 0xFFFFF, expected_rays as u32);
         assert_eq!(asked(&env.memory), expected_rays as u32);
     }
@@ -800,7 +808,7 @@ fn one_invocation_keeps_its_slot_and_stops_at_the_step_limit() {
     );
     assert_eq!(
         run.atomic_loads,
-        [REGION, STRIDE],
+        [REGION, STRIDE, ONLY],
         "one decision per invocation"
     );
     assert_eq!(asked(&mem), 1);
@@ -1005,8 +1013,39 @@ fn a_stride_records_every_nth_invocation_to_ask() {
         assert_eq!(got, expected, "stride {stride}, rays {rays}");
         assert_eq!(asked(&mem), count, "stride {stride}, rays {rays}");
         assert_eq!(mem[&STRIDE], stride, "the shader only reads the stride");
-        assert_eq!(mem[&(REGION + 12)], 0, "the reserved word stays");
+        assert_eq!(mem[&ONLY], 0, "the shader only reads the tag");
     }
+}
+
+#[test]
+fn an_only_tag_records_and_counts_that_shader_alone() {
+    let scene = scene();
+    let module = emit_single(sampling());
+    let mut mem = scene.mem.clone();
+
+    // Another shader's tag: nothing is counted and no slot is taken.
+    arm(&mut mem, 1, 16);
+    mem.insert(ONLY, TAG + 1);
+    invoke_numbered(&module.words, &mut mem, &scene, 8);
+    assert_eq!(asked(&mem), 0);
+    assert_eq!(recorded(&mem, 1), Vec::<u32>::new());
+    assert_eq!(mem[&REGION] & 0xFFFFF, 0, "every slot is still free");
+
+    // The invocations of the named shader take the numbers and the slots.
+    arm_stride(&mut mem, 2, 16, 3);
+    mem.insert(ONLY, TAG);
+    invoke_numbered(&module.words, &mut mem, &scene, 8);
+    let mut got = recorded(&mem, 2);
+    got.sort_unstable();
+    assert_eq!(got, [0, 3, 6]);
+    assert_eq!(asked(&mem), 8);
+
+    // Arming with a whole header selects every shader again.
+    arm(&mut mem, 3, 16);
+    assert_eq!(mem[&ONLY], 0);
+    invoke_numbered(&module.words, &mut mem, &scene, 2);
+    assert_eq!(recorded(&mem, 3).len(), 2);
+    assert_eq!(asked(&mem), 2);
 }
 
 #[test]
@@ -1127,7 +1166,7 @@ fn decoder_and_arm_word_bounds() {
         Err(DecodeError::TooShort { bytes: 15 })
     );
     assert_eq!(layout::record_offset(0, 0), Some(16));
-    assert_eq!(layout::record_offset(1, 1), Some(16 + 33 * 192));
+    assert_eq!(layout::record_offset(1, 1), Some(16 + 33 * 256));
     assert_eq!(layout::record_offset(layout::MAX_RAYS, 0), None);
     assert_eq!(layout::record_offset(0, layout::MAX_STEPS), None);
     assert_eq!(
