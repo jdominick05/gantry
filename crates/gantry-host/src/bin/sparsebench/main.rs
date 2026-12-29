@@ -4,6 +4,10 @@
 //!
 //! `cargo run --release -p gantry-host --bin sparsebench -- [--device N] [--validation] [--runs N] [--cost]`
 //!
+//! `--queue own|family|shared` picks the queue that binds (see
+//! [`SparseQueue`]), `--budget N` sets the bind budget of a shared queue, and
+//! `--burst` runs the burst alone.
+//!
 //! `--cost` measures the driver's bind alone instead (see `cost.rs`).
 
 mod cost;
@@ -12,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Context as _, Result};
 use ash::vk;
-use gantry_host::context::{validation_errors, Context};
+use gantry_host::context::{validation_errors, Context, SparseQueue};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferRange, CommandListKind, Extent3, FenceSignal, Offset3, SubmitDesc,
@@ -44,6 +48,9 @@ struct Bench {
     tiles_wide: u32,
     fence: FenceId,
     value: u64,
+    /// A fence of its own for the work that runs beside a bind.
+    beside: FenceId,
+    beside_value: u64,
     runs: usize,
 }
 
@@ -116,6 +123,17 @@ impl Bench {
             fence: self.fence,
             value: self.value,
         }
+    }
+
+    /// Submit `list` and wait for it, without waiting for any fenced bind.
+    fn work_beside(&mut self, list: CommandListId) -> Result<()> {
+        self.beside_value += 1;
+        let (fence, value) = (self.beside, self.beside_value);
+        self.host
+            .submit(&SubmitDesc::new(&[list]).signalling(fence, value))?;
+        self.host
+            .wait_fence(fence, value, TIMEOUT)
+            .context("waiting for work beside a bind")
     }
 
     fn wait(&self) -> Result<()> {
@@ -225,16 +243,17 @@ impl Bench {
                     .update_tile_mappings_fenced(&map, None, Some(signal))?;
                 call.push(before.elapsed());
             }
-            let signal = self.signal();
+            self.beside_value += 1;
+            let (fence, value) = (self.beside, self.beside_value);
             self.host
-                .submit(&SubmitDesc::new(&[small.list]).signalling(signal.fence, signal.value))?;
-            if let Some(value) = load_done {
-                self.host.wait_fence(self.fence, value, TIMEOUT)?;
+                .submit(&SubmitDesc::new(&[small.list]).signalling(fence, value))?;
+            if let Some(load) = load_done {
+                self.host.wait_fence(self.fence, load, TIMEOUT)?;
                 let done = Instant::now();
-                self.wait()?;
+                self.host.wait_fence(fence, value, TIMEOUT)?;
                 after.push(done.elapsed());
             } else {
-                self.wait()?;
+                self.host.wait_fence(fence, value, TIMEOUT)?;
             }
             total.push(start.elapsed());
             self.host.wait_idle()?;
@@ -356,9 +375,8 @@ impl Burst {
 }
 
 impl Bench {
-    /// Many textures bound in one `vkQueueBindSparse`, then each given one
-    /// more level: the call's CPU time, and the time from the call until a
-    /// small submission made after it has signalled.
+    /// Many textures mapped in one call, then each given one more level, with
+    /// small submissions beside the bind until its fence says it is done.
     fn burst(&mut self, small: &Copies) -> Result<()> {
         let start = Instant::now();
         let burst = Burst::new(&self.host)?;
@@ -372,49 +390,97 @@ impl Bench {
         if count < BURST_IMAGES {
             println!("burst: the device's address space holds {count} of {BURST_IMAGES} textures");
         }
+        let stats = self.host.sparse_memory_stats()?;
         println!(
-            "burst: {count} textures created in {:.0} ms, reserved {} MiB, pools {} MiB",
+            "burst: {count} textures created in {:.0} ms, reserved {} MiB, pools {} MiB, \
+             bound by the host itself {} KiB",
             created.as_secs_f64() * 1000.0,
-            self.host.sparse_memory_stats()?.reserved_bytes >> 20,
-            self.host.sparse_memory_stats()?.pool_bytes >> 20
+            stats.reserved_bytes >> 20,
+            stats.pool_bytes >> 20,
+            stats.bound_bytes >> 10
         );
         let rounds = [
             ("tail and one level", &burst.first),
             ("one more level", &burst.second),
         ];
-        let mut samples: [[Vec<Duration>; 2]; 2] = Default::default();
-        for _ in 0..self.runs.min(3) {
-            for ((_, mappings), samples) in rounds.iter().zip(&mut samples) {
-                small.record(&self.host)?;
-                let signal = self.signal();
-                let start = Instant::now();
-                self.host
-                    .update_tile_mappings_fenced(mappings, None, Some(signal))?;
-                samples[0].push(start.elapsed());
-                let signal = self.signal();
-                self.host.submit(
-                    &SubmitDesc::new(&[small.list]).signalling(signal.fence, signal.value),
-                )?;
-                self.wait()?;
-                samples[1].push(start.elapsed());
-                self.host.wait_idle()?;
+        let unmap: Vec<_> = burst
+            .first
+            .iter()
+            .chain(&burst.second)
+            .map(|m| TileMapping::unmap(m.region))
+            .collect();
+        for ordered in [false, true] {
+            // The call, the first small submission, every small submission,
+            // and the time until the mapping is in effect.
+            let mut samples: [[Vec<Duration>; 4]; 2] = Default::default();
+            let mut entries = [0; 2];
+            for _ in 0..self.runs.min(3) {
+                for (round, (_, mappings)) in rounds.iter().enumerate() {
+                    let [call, first, every, done] = &mut samples[round];
+                    let before = self.host.sparse_memory_stats()?.binds;
+                    small.record(&self.host)?;
+                    let signal = (!ordered).then(|| self.signal());
+                    let start = Instant::now();
+                    match signal {
+                        Some(signal) => {
+                            self.host
+                                .update_tile_mappings_fenced(mappings, None, Some(signal))?;
+                        }
+                        None => self.host.update_tile_mappings(mappings)?,
+                    }
+                    call.push(start.elapsed());
+                    let mut leading = true;
+                    loop {
+                        let submitted = Instant::now();
+                        self.work_beside(small.list)?;
+                        let took = submitted.elapsed();
+                        if std::mem::take(&mut leading) {
+                            first.push(took);
+                        }
+                        every.push(took);
+                        let in_effect = match signal {
+                            Some(signal) => self.host.fence_value(self.fence)? >= signal.value,
+                            None => true,
+                        };
+                        if in_effect {
+                            break;
+                        }
+                        ensure!(
+                            start.elapsed() < Duration::from_secs(30),
+                            "a bind that never signals"
+                        );
+                        small.record(&self.host)?;
+                    }
+                    done.push(start.elapsed());
+                    self.host.wait_idle()?;
+                    entries[round] = self.host.sparse_memory_stats()?.binds - before;
+                }
+                self.bind(&unmap)?;
             }
-            let unmap: Vec<_> = burst
-                .first
-                .iter()
-                .chain(&burst.second)
-                .map(|m| TileMapping::unmap(m.region))
-                .collect();
-            self.bind(&unmap)?;
-        }
-        for ((name, mappings), samples) in rounds.iter().zip(samples) {
-            let [call, done] = samples.map(spread);
             println!(
-                "  {name}: {} regions, {} MiB in one vkQueueBindSparse",
-                mappings.len(),
-                tiles(mappings) * TILE_BYTES >> 20
+                "{}",
+                if ordered {
+                    "  ordered mappings, which later submissions wait for:"
+                } else {
+                    "  fenced mappings, with work beside them until the fence value:"
+                }
             );
-            println!("        bind call {call} ms   small submission signalled {done} ms");
+            for (((name, mappings), samples), entries) in rounds.iter().zip(samples).zip(entries) {
+                let [call, first, every, done] = samples;
+                let submissions = every.len() / done.len();
+                let [call, first, every, done] = [call, first, every, done].map(spread);
+                println!(
+                    "  {name}: {} regions, {} MiB, {entries} binds",
+                    mappings.len(),
+                    tiles(mappings) * TILE_BYTES >> 20
+                );
+                println!("        the call                  {call} ms");
+                println!("        first small submission    {first} ms");
+                if !ordered {
+                    println!("        all small, {submissions:>5} a round  {every} ms");
+                    println!("        mapping in effect         {done} ms");
+                }
+            }
         }
         for texture in burst.textures {
             self.host.destroy_texture(texture);
@@ -469,6 +535,7 @@ impl Copies {
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut device, mut validation, mut runs, mut costs) = (None, false, None, false);
+    let (mut queue, mut budget, mut burst_only) = (SparseQueue::Own, None, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--device" => {
@@ -477,13 +544,25 @@ fn main() -> Result<()> {
             "--validation" => validation = true,
             "--runs" => runs = Some(args.next().context("--runs needs a count")?.parse()?),
             "--cost" => costs = true,
+            "--burst" => burst_only = true,
+            "--queue" => {
+                queue = match args.next().context("--queue needs a name")?.as_str() {
+                    "own" => SparseQueue::Own,
+                    "family" => SparseQueue::OtherFamily,
+                    "shared" => SparseQueue::Shared,
+                    other => return Err(anyhow!("unknown queue {other}")),
+                };
+            }
+            "--budget" => {
+                budget = Some(args.next().context("--budget needs a count")?.parse()?);
+            }
             other => return Err(anyhow!("unknown argument {other}")),
         }
     }
     let runs: usize = runs.unwrap_or(if costs { 5 } else { 30 });
     ensure!(runs > 0, "--runs must be at least 1");
 
-    let context = Context::new(validation, device, None)?;
+    let context = Context::with_sparse_queue(validation, device, None, queue)?;
     if costs {
         println!("device: {}", context.name);
         if !context.features.sparse_textures {
@@ -504,6 +583,7 @@ fn main() -> Result<()> {
         .queue_flags
         .contains(vk::QueueFlags::GRAPHICS);
     let address_space = context.limits.sparse_address_space_size;
+    let (family, bind_family) = (context.family, context.bind_family);
     let host = VkHost::new(context)?;
     println!("device: {name}");
     println!("sparseAddressSpaceSize: {} MiB", address_space >> 20);
@@ -527,6 +607,21 @@ fn main() -> Result<()> {
     let tiles_wide = SIZE / tiling.tile_width;
     let pool = host.create_tile_pool(&TilePoolDesc::new(POOL_TILES))?;
     let fence = host.create_fence(0)?;
+    let beside = host.create_fence(0)?;
+    host.set_tile_bind_budget(budget);
+    println!(
+        "binds on {}; budget per submission: {}",
+        if !host.binds_beside_work() {
+            "the submission queue".to_string()
+        } else if bind_family == family {
+            format!("a second queue of family {family}")
+        } else {
+            format!("a queue of family {bind_family}")
+        },
+        budget.map_or("none".to_string(), |entries: u32| format!(
+            "{entries} binds"
+        ))
+    );
     let mut bench = Bench {
         host,
         texture,
@@ -534,10 +629,19 @@ fn main() -> Result<()> {
         tiles_wide,
         fence,
         value: 0,
+        beside,
+        beside_value: 0,
         runs,
     };
     // The initial transition and first-use costs are not part of a bind.
     bench.host.wait_idle()?;
+    if burst_only {
+        let small = Copies::new(&bench.host, 256, 1)?;
+        bench.burst(&small)?;
+        drop(bench);
+        ensure!(validation_errors() == 0, "validation errors");
+        return Ok(());
+    }
     let warm = bench.mappings(POOL_TILES, true);
     bench.bind(&warm)?;
     let warm = bench.mappings(POOL_TILES, false);
