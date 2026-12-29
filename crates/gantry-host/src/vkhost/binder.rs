@@ -461,8 +461,9 @@ impl BindQueue {
         // commands support being called concurrently from multiple threads,
         // but certain parameters, or components of parameters are defined to
         // be externally synchronized" (Threading Behavior), and for
-        // vkQueueBindSparse those are `queue` and `fence` alone. The registry
-        // listed the images too up to 1.3.204. What is left is on the GPU
+        // vkQueueBindSparse those are `queue` and `fence` alone. The 1.3.204
+        // registry listed the images too; 1.3.239 does not. What is left is on
+        // the GPU
         // (Sparse Resources): "Applications must use synchronization
         // primitives to guarantee that other queues do not access ranges of
         // memory concurrently with a binding change. Applications can access
