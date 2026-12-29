@@ -1712,7 +1712,7 @@ impl StageEmit<'_> {
             }
             "s_barrier" if self.mesh.is_some() => self.mesh_barrier(writer, inst, site)?,
             "s_barrier" => self.lds_barrier(writer, inst, site)?,
-            "s_waitcnt_vscnt" => self.store_fence(writer, inst)?,
+            "s_waitcnt_vscnt" => self.store_fence(writer, inst, site)?,
             _ if is_runtime_format(inst) => {
                 self.runtime_buffer_format_inst(writer, defined, inst)?
             }

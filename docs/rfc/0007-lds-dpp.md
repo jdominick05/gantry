@@ -509,13 +509,21 @@ module with `ds_read_addtid_b32`/`ds_write_addtid_b32` requests the exact
 wave operations) also request the width.
 
 A bare `s_barrier` orders LDS only. Where the program also waits for its
-vector stores with `s_waitcnt_vscnt`, that wait is translated: it becomes
-`OpMemoryBarrier` with Device scope and
-`AcquireRelease | UniformMemory | ImageMemory` (`0x848`), so earlier buffer and
-image writes are published before anything later. An `s_barrier` directly after
-it takes `0x948`, the two sets together, which also makes those writes visible
-to the rest of the workgroup. The other `s_waitcnt` forms still emit nothing,
-and cache invalidations and `glc`/`dlc` loads are not modelled.
+vector stores with `s_waitcnt_vscnt`, that wait is translated as a fence over
+buffer and image writes (`AcquireRelease | UniformMemory | ImageMemory`, with
+Device memory scope), whatever its count:
+
+- directly before `s_barrier`, the barrier carries it: Workgroup execution
+  scope, Device memory scope, semantics `0x948`;
+- directly before `s_endpgm`, nothing is emitted;
+- elsewhere it is `OpMemoryBarrier` with semantics `0x848`, in the block where
+  the wait stands. A mesh program also keeps it before a barrier.
+
+The other `s_waitcnt` forms still emit nothing, and cache invalidations are not
+modelled. `glc` and `dlc` loads are translated as plain loads. A program in
+which a loop's exit depends on such a load inside the loop is refused
+(`"coherent load in a wait loop"`), as a driver may reuse the first value and
+never leave the loop.
 
 ### 5.7 Reflection and host checks
 

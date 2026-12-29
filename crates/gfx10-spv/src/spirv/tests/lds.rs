@@ -1966,25 +1966,46 @@ fn s_waitcnt_vscnt_fences_writes_and_the_barrier_after_it_carries_them() {
     );
     let module = emit_compute(&program, &no_io(), 0, [4, 1, 1]).expect("emit");
     dump_module("vscnt_barrier", &module.words);
-    let fences = operands_of(&module.words, OP_MEMORY_BARRIER);
-    assert_eq!(fences.len(), 1);
-    assert_eq!(u32_values(&module.words, &fences[0]), [SCOPE_DEVICE, 0x848]);
-    let barriers = operands_of(&module.words, OP_CONTROL_BARRIER);
-    let semantics: Vec<u32> = barriers
+    assert!(
+        operands_of(&module.words, OP_MEMORY_BARRIER).is_empty(),
+        "the barrier carries the fence"
+    );
+    let barriers: Vec<Vec<u32>> = operands_of(&module.words, OP_CONTROL_BARRIER)
         .iter()
-        .map(|b| u32_values(&module.words, b)[2])
+        .map(|b| u32_values(&module.words, b))
         .collect();
-    assert_eq!(semantics, [0x948, 0x108], "only the one directly after");
+    assert_eq!(
+        barriers,
+        [[2, SCOPE_DEVICE, 0x948], [2, 2, 0x108]],
+        "only the one directly after"
+    );
 }
 
 #[test]
-fn s_waitcnt_vscnt_without_a_barrier_fences_in_any_stage() {
-    // s_waitcnt_vscnt null, 0 ; s_endpgm
-    let program = build(&[0xBBFD_0000, 0xBF81_0000], false);
-    let module = emit_compute(&program, &no_io(), 0, [4, 1, 1]).expect("emit");
-    dump_module("vscnt_alone", &module.words);
-    assert_eq!(operands_of(&module.words, OP_MEMORY_BARRIER).len(), 1);
-    assert!(operands_of(&module.words, OP_CONTROL_BARRIER).is_empty());
+fn s_waitcnt_vscnt_without_a_barrier_is_a_device_fence() {
+    // s_waitcnt_vscnt null, 0 (and 3) ; v_mov_b32 v1, 0 ; s_endpgm
+    for (word, name) in [(0xBBFD_0000, "vscnt_alone"), (0xBBFD_0003, "vscnt_count")] {
+        let program = build(&[word, 0x7E02_0280, 0xBF81_0000], false);
+        let module = emit_compute(&program, &no_io(), 0, [4, 1, 1]).expect("emit");
+        dump_module(name, &module.words);
+        let fences = operands_of(&module.words, OP_MEMORY_BARRIER);
+        assert_eq!(fences.len(), 1, "a non-zero count keeps the full fence");
+        assert_eq!(u32_values(&module.words, &fences[0]), [SCOPE_DEVICE, 0x848]);
+        assert!(operands_of(&module.words, OP_CONTROL_BARRIER).is_empty());
+    }
+}
+
+#[test]
+fn s_waitcnt_vscnt_before_s_endpgm_emits_nothing() {
+    // s_waitcnt_vscnt null, 0 ; s_endpgm, against s_endpgm alone
+    let module = |words: &[u32]| {
+        let program = build(words, false);
+        emit_compute(&program, &no_io(), 0, [4, 1, 1]).expect("emit")
+    };
+    assert_eq!(
+        module(&[0xBBFD_0000, 0xBF81_0000]).words,
+        module(&[0xBF81_0000]).words
+    );
 }
 
 #[test]

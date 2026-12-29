@@ -8,6 +8,68 @@ use super::*;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+/// `buffer_load_dword v0, off, s[0:3], 0`, with `glc` or `dlc` as asked.
+fn load(glc: bool, dlc: bool) -> [u32; 2] {
+    let cache = (u32::from(glc) << 14) | (u32::from(dlc) << 15);
+    [0xE030_0000 | cache, 0x7D00_0000]
+}
+
+fn build_result(words: &[u32]) -> Result<Program, ShaderError> {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    build(&code, false, 256)
+}
+
+/// `v_mov_b32 v1, 0 ; L: load v0 ; v_cmp_eq_u32 vcc_lo, 0, v0 ; <tail>`.
+fn spin(load: [u32; 2], tail: &[u32]) -> Vec<u32> {
+    let mut words = vec![0x7E02_0280, load[0], load[1], 0x7D84_0080];
+    words.extend(tail);
+    words.push(S_ENDPGM);
+    words
+}
+
+/// `s_cbranch_vccnz L`.
+const ON_VCC: [u32; 1] = [0xBF87_FFFC];
+/// `s_andn2_b32 exec_lo, exec_lo, vcc_lo ; s_cbranch_execnz L`.
+const ON_EXEC: [u32; 2] = [0x8A7E_6A7E, 0xBF89_FFFB];
+
+#[test]
+fn a_loop_waiting_on_a_coherent_load_is_refused() {
+    for (glc, dlc) in [(true, false), (false, true), (true, true)] {
+        for tail in [&ON_VCC[..], &ON_EXEC[..]] {
+            assert_eq!(
+                build_result(&spin(load(glc, dlc), tail)),
+                Err(ShaderError::Unsupported {
+                    offset: 4,
+                    what: "coherent load in a wait loop"
+                }),
+                "glc={glc} dlc={dlc}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_plain_load_or_a_loop_that_does_not_wait_on_it_is_accepted() {
+    for tail in [&ON_VCC[..], &ON_EXEC[..]] {
+        build_result(&spin(load(false, false), tail)).expect("plain load");
+    }
+    // s_mov_b32 s4, 0 ; L: load glc ; s_add_i32 s4, s4, 1 ;
+    // s_cmp_lg_u32 s4, 4 ; s_cbranch_scc1 L: the counter ends the loop.
+    let [w0, w1] = load(true, true);
+    build_result(&[
+        0xBE84_0380,
+        w0,
+        w1,
+        0x8104_8104,
+        0xBF07_8404,
+        0xBF85_FFFB,
+        S_ENDPGM,
+    ])
+    .expect("counted loop");
+    // load glc ; v_cmp ; s_cbranch_vccnz over v_mov_b32: no loop.
+    build_result(&[w0, w1, 0x7D84_0080, 0xBF87_0001, 0x7E02_0280, S_ENDPGM]).expect("no loop");
+}
+
 fn build_words(words: &[u32], wave64: bool) -> Program {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     build(&code, wave64, 256).unwrap()
