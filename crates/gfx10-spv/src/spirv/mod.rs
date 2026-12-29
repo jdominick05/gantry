@@ -115,6 +115,7 @@ mod tests;
 mod typed_buffer;
 mod wave_reduce;
 mod wide;
+mod work_count;
 mod wqm;
 mod writer;
 

@@ -27,6 +27,7 @@ mod helper_lane_policy;
 mod image;
 mod inline_policy;
 mod lds;
+mod linear_work;
 mod loop_split;
 mod mask_dwords;
 mod mask_flags;

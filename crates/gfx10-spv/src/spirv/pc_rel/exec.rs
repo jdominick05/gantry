@@ -2,6 +2,7 @@ use super::local_consts::compute_dominators;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
 use crate::spirv::exec::{SaveExecOp, UnlaunchedMaskState, saveexec_op};
+use crate::spirv::work_count::{self, Work};
 use crate::spirv::{inline_bits, is_exec_reg, operands};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -671,6 +672,18 @@ pub(super) fn compute_nonempty_exec(
                 *cur_exec = next_exec;
             }
         };
+    // The reachable predecessors of each block: an edge set exists only for one of these,
+    // and asking every block for each edge takes the square of the block count.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, block) in program.blocks.iter().enumerate() {
+        if reachable[bi] {
+            for succ in block.exit.successors() {
+                if succ < n {
+                    preds[succ].push(bi);
+                }
+            }
+        }
+    }
     let mut changed = true;
     while changed {
         changed = false;
@@ -729,10 +742,9 @@ pub(super) fn compute_nonempty_exec(
                         did_change = true;
                         let mut next_in: Option<HashSet<ExecState>> =
                             (succ == 0).then(|| entry_set.clone());
-                        for p in 0..n {
-                            if reachable[p]
-                                && let Some(es) = edge_sets.get(&(p, succ))
-                            {
+                        for &p in &preds[succ] {
+                            work_count::count(Work::EdgeSetLookups);
+                            if let Some(es) = edge_sets.get(&(p, succ)) {
                                 match next_in.as_mut() {
                                     None => next_in = Some(es.clone()),
                                     Some(cur) => cur.retain(|v| es.contains(v)),
@@ -746,10 +758,9 @@ pub(super) fn compute_nonempty_exec(
                     if exec_updated {
                         let mut next_exec: Option<Option<ExecState>> =
                             (succ == 0).then_some(entry_exec);
-                        for p in 0..n {
-                            if reachable[p]
-                                && let Some(&ee) = edge_exec.get(&(p, succ))
-                            {
+                        for &p in &preds[succ] {
+                            work_count::count(Work::EdgeSetLookups);
+                            if let Some(&ee) = edge_exec.get(&(p, succ)) {
                                 next_exec = match next_exec {
                                     None => Some(ee),
                                     Some(cur) if cur == ee => Some(cur),
