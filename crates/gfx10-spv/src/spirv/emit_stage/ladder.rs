@@ -15,7 +15,7 @@ impl StageEmit<'_> {
     fn validate_ladder_phi(
         &self,
         defined: &mut std::collections::HashSet<Value>,
-        block: &crate::ir::Block,
+        index: usize,
         phi: &crate::ir::Phi,
     ) -> Result<bool, ShaderError> {
         if !self.live.contains(&phi.value) {
@@ -33,14 +33,9 @@ impl StageEmit<'_> {
             defined.insert(phi.value);
             return Ok(true);
         }
-        let block_idx = self
-            .program
-            .blocks
-            .iter()
-            .position(|b| std::ptr::eq(b, block))
-            .unwrap_or(usize::MAX);
+        let block = &self.program.blocks[index];
         if let Some(class) = phi.args.iter().find_map(|arg| self.root_ptrs.get(arg))
-            && !self.root_ptr_data_phi_allowed(block_idx, phi)
+            && !self.root_ptr_data_phi_allowed(index, phi)
         {
             return Err(ShaderError::Unsupported {
                 offset: block.offset,
@@ -463,7 +458,7 @@ impl StageEmit<'_> {
             }
             let target_block = &self.program.blocks[tb];
             for phi in &target_block.phis {
-                if !self.validate_ladder_phi(defined, target_block, phi)? {
+                if !self.validate_ladder_phi(defined, tb, phi)? {
                     continue;
                 }
                 let pos = target_block
@@ -517,7 +512,7 @@ impl StageEmit<'_> {
                     self.reset_block_caches();
                     let block = &self.program.blocks[b];
                     for phi in &block.phis {
-                        self.validate_ladder_phi(defined, block, phi)?;
+                        self.validate_ladder_phi(defined, b, phi)?;
                     }
                     self.mesh_join(writer, b)?;
                     for (inst_index, inst) in block.insts.iter().enumerate() {
@@ -740,7 +735,7 @@ impl StageEmit<'_> {
                         let target_block = &self.program.blocks[tb];
                         let m_node = out_node;
                         for phi in &target_block.phis {
-                            if !self.validate_ladder_phi(defined, target_block, phi)? {
+                            if !self.validate_ladder_phi(defined, tb, phi)? {
                                 continue;
                             }
                             let step_arg_id = self
@@ -811,7 +806,7 @@ impl StageEmit<'_> {
                         }
                         let target_block = &self.program.blocks[tb];
                         for phi in &target_block.phis {
-                            if !self.validate_ladder_phi(defined, target_block, phi)? {
+                            if !self.validate_ladder_phi(defined, tb, phi)? {
                                 continue;
                             }
                             let pos = target_block
