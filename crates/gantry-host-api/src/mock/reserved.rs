@@ -55,6 +55,14 @@ pub(super) fn finish_bind(state: &mut State, fence: FenceId) {
     }
 }
 
+/// A wait that may block gets the bind it waits for made. A poll (a timeout of
+/// 0) makes none, as on a device.
+pub(super) fn finish_bind_for_wait(state: &mut State, fence: FenceId, timeout_ns: Option<u64>) {
+    if timeout_ns != Some(0) {
+        finish_bind(state, fence);
+    }
+}
+
 fn finish_binds(state: &mut State) {
     let held: Vec<FenceId> = state.sparse.held.keys().copied().collect();
     for fence in held {
@@ -122,8 +130,8 @@ impl MockHost {
 
     /// From now on, act as a device that has yet to make the binds of fenced
     /// mappings: their signal value is not reached until something waits for
-    /// the fence (`wait_fence`, a submission that names it, `wait_idle`) or
-    /// [`MockHost::finish_tile_binds`] is called.
+    /// the fence (`wait_fence` with a timeout above 0, a submission that names
+    /// it, `wait_idle`) or [`MockHost::finish_tile_binds`] is called.
     ///
     /// Code that reads the new tiles before the value is reached happens to
     /// work on a device that binds on the queue it submits to, and on a plain
@@ -251,6 +259,7 @@ impl MockHost {
         Ok(SparseMemoryStats {
             reserved_bytes: state.sparse.reserved_bytes.values().sum(),
             bound_bytes: state.sparse.tiles.mapped_tiles() * TILE_BYTES,
+            host_bytes: 0,
             pool_bytes: state.sparse.pool_bytes.values().sum(),
             failed_binds: 0,
             binds: state.sparse.binds,

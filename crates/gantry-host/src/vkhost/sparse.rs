@@ -776,7 +776,8 @@ impl VkHost {
             .map_or((0, 0), |binder| binder.counts());
         Ok(SparseMemoryStats {
             reserved_bytes: sparse.reserved_bytes,
-            bound_bytes: sparse.table.mapped_tiles() * TILE_BYTES + metadata,
+            bound_bytes: sparse.table.mapped_tiles() * TILE_BYTES,
+            host_bytes: metadata,
             failed_binds,
             binds,
             pool_bytes: sparse

@@ -277,6 +277,9 @@ pub struct SparseMemoryStats {
     pub reserved_bytes: u64,
     /// Bytes of texture tiles that are mapped to pool tiles now.
     pub bound_bytes: u64,
+    /// Memory the host bound to reserved textures on its own account, outside
+    /// the pools: what a device asks for besides their tiles.
+    pub host_bytes: u64,
     /// Device memory held by tile pools, mapped or not, destroyed pools
     /// that still wait included.
     pub pool_bytes: u64,

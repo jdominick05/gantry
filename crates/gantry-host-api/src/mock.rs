@@ -2092,7 +2092,7 @@ impl HostGpu for MockHost {
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         let deadline = timeout_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
         let mut state = self.lock();
-        reserved::finish_bind(&mut state, fence);
+        reserved::finish_bind_for_wait(&mut state, fence, timeout_ns);
         loop {
             if get(&mut state.fences, fence)?.value >= value {
                 return Ok(());

@@ -27,6 +27,7 @@ use gantry_host_api::command::{
     Barrier, BufferTextureCopy, CommandListKind, Extent3, FenceSignal, FenceWait, Offset3,
     SubmitDesc, TextureSubresource,
 };
+use gantry_host_api::conformance::{conformance_case_with_fixtures, Fixtures};
 use gantry_host_api::handle::{BufferId, TextureId, TilePoolId};
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
@@ -61,14 +62,27 @@ fn rig() -> Option<Rig> {
         say("SKIPPED: GANTRY_VKHOST_CONFORMANCE is not 1");
         return None;
     }
-    let index = std::env::var("GANTRY_VKHOST_DEVICE")
-        .ok()
-        .map(|index| index.parse().expect("GANTRY_VKHOST_DEVICE is an index"))
-        .or(Some(0));
     let guard = DEVICE_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let errors_before = validation_errors();
+    let (host, strict) = open()?;
+    Some(Rig {
+        host,
+        strict,
+        errors_before,
+        _device: guard,
+    })
+}
+
+/// A host with the sparse paths on, and whether unbound texels must read zero
+/// on it; `None` where the device has no sparse 2D images. The caller holds
+/// the device lock.
+fn open() -> Option<(VkHost, bool)> {
+    let index = std::env::var("GANTRY_VKHOST_DEVICE")
+        .ok()
+        .map(|index| index.parse().expect("GANTRY_VKHOST_DEVICE is an index"))
+        .or(Some(0));
     let queue = match std::env::var("GANTRY_VKHOST_BIND_QUEUE").as_deref() {
         Ok("shared") => SparseQueue::Shared,
         Ok("family") => SparseQueue::OtherFamily,
@@ -103,12 +117,28 @@ fn rig() -> Option<Rig> {
         host.features.sparse_textures = true;
         say("NOT CHECKED: unbound reads zero (residencyNonResidentStrict is false on this device)");
     }
-    Some(Rig {
-        host,
-        strict,
-        errors_before,
-        _device: guard,
-    })
+    Some((host, strict))
+}
+
+/// The portable suite's case for the flag, on the device with the flag on and
+/// with it off.
+#[test]
+fn the_sparse_texture_case_holds_on_the_device() {
+    let Some(rig) = rig() else {
+        return;
+    };
+    for on in [true, false] {
+        conformance_case_with_fixtures(
+            || {
+                let (mut host, _) = open().expect("the device of the rig");
+                host.features.sparse_textures = on;
+                Box::new(host) as Box<dyn HostGpu>
+            },
+            &Fixtures::placeholders(),
+            "sparse_textures_follow_its_flag",
+        );
+    }
+    rig.finish();
 }
 
 impl Rig {

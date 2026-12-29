@@ -174,6 +174,7 @@ fn a_fenced_mapping_waits_like_a_submission_and_signals() {
     assert_eq!(host.fence_value(fence), Ok(5));
     host.update_tile_mappings_fenced(&[], None, Some(FenceSignal { fence, value: 6 }))
         .expect("signal");
-    host.wait_fence(fence, 6, Some(0))
-        .expect("waiting finishes");
+    assert!(host.wait_fence(fence, 6, Some(0)).is_err(), "a poll");
+    assert_eq!(host.fence_value(fence), Ok(5));
+    host.wait_fence(fence, 6, None).expect("waiting finishes");
 }

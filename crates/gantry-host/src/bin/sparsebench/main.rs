@@ -397,7 +397,7 @@ impl Bench {
             created.as_secs_f64() * 1000.0,
             stats.reserved_bytes >> 20,
             stats.pool_bytes >> 20,
-            stats.bound_bytes >> 10
+            stats.host_bytes >> 10
         );
         let rounds = [
             ("tail and one level", &burst.first),
