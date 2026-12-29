@@ -275,6 +275,27 @@ pub(crate) fn compute_block_size(size: u64, max_block: u64, heap_size: u64) -> u
     }
 }
 
+/// Allocate a block of `planned` bytes, or of exactly `size` bytes when the
+/// device has no room for the larger one. Returns the memory and its size.
+///
+/// The planned size only saves later calls, so it must not make a request fail
+/// that would fit by itself: a device close to its limit is where this matters.
+fn allocate_or_exact<T>(
+    planned: u64,
+    size: u64,
+    mut allocate: impl FnMut(u64) -> Result<T, vk::Result>,
+) -> Result<(T, u64), vk::Result> {
+    match allocate(planned) {
+        Ok(memory) => Ok((memory, planned)),
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            if planned > size =>
+        {
+            allocate(size).map(|memory| (memory, size))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Discover whether the device exposes any
 /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory type and the byte size
 /// of its largest backing `DEVICE_LOCAL` heap.
@@ -739,21 +760,23 @@ impl Allocator {
         };
         // Grow blocks with demand: a 64 KiB request should not reserve 64 MiB,
         // and growth must not exceed the backing heap (e.g. a small BAR window).
-        let block_size = compute_block_size(size, kind.block_size(), heap_size);
-        // Every block is device-addressable: buffers are created with
-        // SHADER_DEVICE_ADDRESS, so their memory must carry the same bit.
-        // `Context` enables `bufferDeviceAddress` for this reason.
-        let mut address_flags =
-            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let memory = unsafe {
-            self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(block_size)
-                    .memory_type_index(type_index)
-                    .push_next(&mut address_flags),
-                None,
-            )?
-        };
+        let planned = compute_block_size(size, kind.block_size(), heap_size);
+        let (memory, block_size) = allocate_or_exact(planned, size, |block_size| {
+            // Every block is device-addressable: buffers are created with
+            // SHADER_DEVICE_ADDRESS, so their memory must carry the same bit.
+            // `Context` enables `bufferDeviceAddress` for this reason.
+            let mut address_flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            unsafe {
+                self.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(block_size)
+                        .memory_type_index(type_index)
+                        .push_next(&mut address_flags),
+                    None,
+                )
+            }
+        })?;
         let mapped = if self.mem.memory_types[type_index as usize]
             .property_flags
             .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
@@ -865,14 +888,18 @@ impl Allocator {
             allocation.size,
             freed_block_bytes,
         );
-        if empty {
-            if let Some(block) = blocks[allocation.block as usize].take() {
-                unsafe {
-                    if block.mapped.is_some() {
-                        self.device.unmap_memory(block.memory);
-                    }
-                    self.device.free_memory(block.memory, None);
+        let emptied = empty
+            .then(|| blocks[allocation.block as usize].take())
+            .flatten();
+        // No list names the block any more, so the driver can take its time
+        // without every other thread waiting for the lock.
+        drop(blocks);
+        if let Some(block) = emptied {
+            unsafe {
+                if block.mapped.is_some() {
+                    self.device.unmap_memory(block.memory);
                 }
+                self.device.free_memory(block.memory, None);
             }
         }
         Some(meta)
@@ -1535,6 +1562,45 @@ mod tests {
         // 5. Missing HOST_COHERENT bit -> must not match.
         let non_coherent = make_props(&[(8 << 30, hd)], &[(0, d | hv)]);
         assert_eq!(device_host_coherent_info(&non_coherent), None);
+    }
+
+    #[test]
+    fn a_block_that_does_not_fit_falls_back_to_the_request() {
+        let kib = 1u64 << 10;
+        let room = |limit: u64, tried: &mut Vec<u64>, bytes: u64| {
+            tried.push(bytes);
+            if bytes <= limit {
+                Ok(bytes)
+            } else {
+                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            }
+        };
+        let mut tried = Vec::new();
+        let got = allocate_or_exact(1024 * kib, 128 * kib, |b| room(2048 * kib, &mut tried, b));
+        assert_eq!(got, Ok((1024 * kib, 1024 * kib)));
+        assert_eq!(tried, [1024 * kib]);
+
+        tried.clear();
+        let got = allocate_or_exact(1024 * kib, 128 * kib, |b| room(512 * kib, &mut tried, b));
+        assert_eq!(got, Ok((128 * kib, 128 * kib)));
+        assert_eq!(tried, [1024 * kib, 128 * kib]);
+
+        // No room for the request either: its error comes back, once.
+        tried.clear();
+        let got = allocate_or_exact(1024 * kib, 128 * kib, |b| room(64 * kib, &mut tried, b));
+        assert_eq!(got, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+        assert_eq!(tried, [1024 * kib, 128 * kib]);
+
+        // The same size is not tried twice, and another error is not retried.
+        tried.clear();
+        assert!(allocate_or_exact(128 * kib, 128 * kib, |b| room(0, &mut tried, b)).is_err());
+        assert_eq!(tried.len(), 1);
+        let mut calls = 0;
+        let got = allocate_or_exact(1024 * kib, 128 * kib, |_| {
+            calls += 1;
+            Err::<u64, _>(vk::Result::ERROR_DEVICE_LOST)
+        });
+        assert_eq!((got, calls), (Err(vk::Result::ERROR_DEVICE_LOST), 1));
     }
 
     #[test]
