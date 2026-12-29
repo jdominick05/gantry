@@ -357,34 +357,59 @@ fn levels_read_back_and_a_level_binds_later() {
     rig.finish();
 }
 
+/// The levels smaller than a tile: the mip tail where the device has one, else
+/// a tile each.
 #[test]
-fn the_mip_tail_of_each_layer_binds_and_reads_back() {
+fn the_small_levels_of_each_layer_bind_and_read_back() {
     let Some(rig) = rig() else {
         return;
     };
     let (size, mips, layers) = (512, 10, 2);
     let (texture, tiling) = rig.texture(size, mips, layers);
-    assert!(tiling.first_tail_mip < mips, "{tiling:?}");
-    assert!(tiling.tail_tiles > 0 && tiling.tail_count > 0, "{tiling:?}");
-    let pool = rig.pool(tiling.tail_tiles * tiling.tail_count);
-    let mappings: Vec<_> = (0..tiling.tail_count)
-        .map(|layer| {
-            TileMapping::map(
-                tail(&tiling, texture, layer),
-                pool,
-                layer * tiling.tail_tiles,
-            )
-        })
-        .collect();
+    let has_tail = tiling.first_tail_mip < mips;
+    let first_small = if has_tail {
+        tiling.first_tail_mip
+    } else {
+        say("NOT CHECKED: the mip tail (this device has none); its levels are bound a tile each");
+        (0..mips)
+            .find(|&mip| (size >> mip) < tiling.tile_width)
+            .unwrap()
+    };
+    let (pool, mappings) = if has_tail {
+        assert!(tiling.tail_tiles > 0 && tiling.tail_count > 0, "{tiling:?}");
+        let pool = rig.pool(tiling.tail_tiles * tiling.tail_count);
+        let mappings: Vec<_> = (0..tiling.tail_count)
+            .map(|layer| {
+                TileMapping::map(
+                    tail(&tiling, texture, layer),
+                    pool,
+                    layer * tiling.tail_tiles,
+                )
+            })
+            .collect();
+        (pool, mappings)
+    } else {
+        let levels = mips - first_small;
+        let pool = rig.pool(levels * layers);
+        let mappings: Vec<_> = (0..layers)
+            .flat_map(|layer| (first_small..mips).map(move |mip| (layer, mip)))
+            .map(|(layer, mip)| {
+                let region =
+                    TileRegion::texture(texture, mip, layer, Offset3::ZERO, Extent3::new(1, 1, 1));
+                TileMapping::map(region, pool, layer * levels + mip - first_small)
+            })
+            .collect();
+        (pool, mappings)
+    };
     rig.host.update_tile_mappings(&mappings).unwrap();
     let seed = |mip: u32, layer: u32| (1 + mip * 4 + layer) as u8;
     for layer in 0..layers {
-        for mip in tiling.first_tail_mip..mips {
+        for mip in first_small..mips {
             rig.write(texture, size, mip, layer, seed(mip, layer));
         }
     }
     for layer in 0..layers {
-        for mip in tiling.first_tail_mip..mips {
+        for mip in first_small..mips {
             rig.expect(texture, size, mip, layer, seed(mip, layer));
         }
         rig.expect_unbound(texture, size, 0, layer);

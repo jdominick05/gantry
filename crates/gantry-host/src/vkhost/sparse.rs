@@ -684,3 +684,86 @@ fn image_binds(sparse: &SparseState, changes: &[TileChange]) -> BTreeMap<vk::Ima
     }
     images
 }
+
+#[cfg(test)]
+mod tests {
+    use ash::vk::Handle;
+    use gantry_host_api::command::{Extent3, Offset3};
+    use gantry_host_api::resource::{Format, TextureUsage};
+    use gantry_host_api::sparse::TileRegion;
+
+    use super::*;
+
+    /// The tail's opaque binds and the clipped extent of an edge tile. Needs
+    /// no device: a software one may have no mip tail at all.
+    #[test]
+    fn binds_address_the_tail_of_each_layer_and_clip_edge_tiles() {
+        let mut desc =
+            TextureDesc::texture_2d(600, 600, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+        desc.mip_levels = 10;
+        desc.array_layers = 2;
+        let tiling = TextureTiling {
+            tile_width: 128,
+            tile_height: 128,
+            first_tail_mip: 3,
+            tail_tiles: 2,
+            tail_count: 2,
+        };
+        let (texture, pool) = (TextureId::new(0, 0), TilePoolId::new(0, 0));
+        let image = vk::Image::from_raw(1);
+        let mut state = SparseState::default();
+        state.table.insert_texture(texture, &desc, tiling);
+        state.table.insert_pool(pool, 8);
+        state.textures.insert(
+            texture,
+            ReservedImage {
+                image,
+                tiling,
+                width: 600,
+                height: 600,
+                tail_offset: 1 << 30,
+                tail_stride: 1 << 20,
+                bytes: 0,
+                metadata_bytes: 0,
+            },
+        );
+        state.pools.insert(
+            pool,
+            Pool {
+                allocation: Allocation {
+                    block: 0,
+                    offset: 5 * TILE_BYTES,
+                    size: 8 * TILE_BYTES,
+                    memory: vk::DeviceMemory::from_raw(2),
+                    mapped: None,
+                },
+                bytes: 8 * TILE_BYTES,
+            },
+        );
+        let one = Extent3::new(1, 1, 1);
+        let edge = TileRegion::texture(texture, 0, 1, Offset3::new(4, 4, 0), one);
+        let tail = TileRegion::texture(texture, 3, 1, Offset3::new(1, 0, 0), one);
+        let (changes, _) = state
+            .table
+            .apply(&[
+                TileMapping::map(edge, pool, 0),
+                TileMapping::map(tail, pool, 1),
+            ])
+            .unwrap();
+
+        let images = image_binds(&state, &changes);
+        let binds = &images[&image];
+        assert_eq!((binds.levels.len(), binds.opaque.len()), (1, 1));
+        let level = binds.levels[0];
+        assert_eq!((level.offset.x, level.offset.y), (512, 512));
+        assert_eq!((level.extent.width, level.extent.height), (88, 88));
+        assert_eq!(level.subresource.array_layer, 1);
+        assert_eq!(level.memory_offset, 5 * TILE_BYTES);
+        let opaque = binds.opaque[0];
+        assert_eq!(opaque.resource_offset, (1 << 30) + (1 << 20) + TILE_BYTES);
+        assert_eq!(
+            (opaque.size, opaque.memory_offset),
+            (TILE_BYTES, 6 * TILE_BYTES)
+        );
+    }
+}
