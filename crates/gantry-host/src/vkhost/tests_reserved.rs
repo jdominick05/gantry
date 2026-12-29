@@ -576,22 +576,34 @@ fn what_a_late_bind_names_is_released_only_after_it() {
     let region = level(&tiling, texture, size, 0);
 
     // For the log: is this device's idle wait enough for a bind?
+    // The mapping is fenced, so it is issued at once and no submission waits.
     let probe = rig.pool(width * height);
-    let missing = (0..50)
-        .filter(|turn| {
-            let mapping = if turn % 2 == 0 {
+    let issued = host.create_fence(0).unwrap();
+    let missing = (1..=50)
+        .filter(|&turn| {
+            let mapping = if turn % 2 == 1 {
                 TileMapping::map(region, probe, 0)
             } else {
                 TileMapping::unmap(region)
             };
-            host.update_tile_mappings(&[mapping]).unwrap();
+            let before = binder.queued();
+            let signal = Some(FenceSignal {
+                fence: issued,
+                value: turn,
+            });
+            host.update_tile_mappings_fenced(&[mapping], None, signal)
+                .unwrap();
             let queued = binder.queued();
+            assert!(queued > before, "the bind is queued by the call");
             binder.wait_submitted(queued, binder.failures()).unwrap();
             host.device_idle().unwrap();
-            binder.completed() < queued
+            let missing = binder.completed() < queued;
+            host.wait_fence(issued, turn, TIMEOUT).unwrap();
+            missing
         })
         .count();
     println!("after vkDeviceWaitIdle a bind's timeline value was missing {missing} of 50 times");
+    host.destroy_fence(issued);
     host.destroy_tile_pool(probe);
     binder.set_lag(Duration::from_millis(50));
 

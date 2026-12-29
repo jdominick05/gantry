@@ -14,9 +14,11 @@
 //! caller that has to order something behind one first waits here, on the CPU,
 //! for that. So no submission waits for a value that nothing will signal.
 //!
-//! `vkDeviceWaitIdle` is not relied on for binds: a driver was seen to return
-//! from it with the bind timeline still behind. Whatever releases what a bind
-//! names, or claims the host is idle, waits on the timeline as well.
+//! `vkDeviceWaitIdle` alone is not taken to cover binds: on one driver with a
+//! second queue, memory freed behind a bind was still held after it, as it
+//! would be had it returned with the bind timeline behind. Whatever releases
+//! what a bind names is gated on the timeline, and whatever claims the host is
+//! idle waits for it.
 //!
 //! A job the driver refuses stays at the front and is tried again at the next
 //! push, submission or wait.
@@ -460,9 +462,13 @@ impl BindQueue {
         // but certain parameters, or components of parameters are defined to
         // be externally synchronized" (Threading Behavior), and for
         // vkQueueBindSparse those are `queue` and `fence` alone. The registry
-        // listed the images too up to 1.3.204. On the GPU, "Applications can
-        // access other ranges of the same resource while a bind operation is
-        // executing" (Sparse Resources).
+        // listed the images too up to 1.3.204. What is left is on the GPU
+        // (Sparse Resources): "Applications must use synchronization
+        // primitives to guarantee that other queues do not access ranges of
+        // memory concurrently with a binding change. Applications can access
+        // other ranges of the same resource while a bind operation is
+        // executing." `update_tile_mappings_fenced` passes the first on to its
+        // caller.
         let _queue = self
             .lock
             .lock()
