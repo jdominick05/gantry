@@ -419,6 +419,10 @@ pub struct Features {
     /// Reserved 2D textures, tile pools and texture tile mappings ("sparse
     /// textures"). Unmapped tiles read zero.
     pub sparse_textures: bool,
+    /// Pipelines kept as the driver's binaries
+    /// ([`HostGpu::set_pipeline_binary_store`](crate::HostGpu::set_pipeline_binary_store),
+    /// "pipeline binaries"). `false` in both presets.
+    pub pipeline_binaries: bool,
     /// `global_barriers` ("global barriers", RFC 0010).
     pub global_barriers: bool,
     /// `copy_memory` and `write_value` ("memory commands", RFC 0010).
@@ -724,6 +728,7 @@ impl Features {
             mesh_shaders: false,
             sparse_resources: false,
             sparse_textures: false,
+            pipeline_binaries: false,
             global_barriers: false,
             memory_commands: false,
             value_waits: false,
