@@ -8172,6 +8172,37 @@ fn software_bvh_native_matches_checked_across_special_values_and_modes() {
         assert_eq!(got_hn, got_hc, "box hook {node_name}: mismatch");
     }
 
+    // The one intended difference: an axis with two denormal bounds in the wrong order. The
+    // interpreter keeps denormals, so the native mode rejects the child; the checked mode reads
+    // both bounds as zero. Child 1 has the same bounds in order and is hit in both modes.
+    {
+        let mut denorm_mem = BTreeMap::new();
+        let flat = |lo: u32, hi: u32| {
+            (
+                [lo, (-1.0f32).to_bits(), 1.0f32.to_bits()],
+                [hi, 1.0f32.to_bits(), 3.0f32.to_bits()],
+            )
+        };
+        let far = f32_aabb([5.0, 5.0, 5.0], [6.0, 6.0, 6.0]);
+        let ptr = write_box32(
+            &mut denorm_mem,
+            bvh_base,
+            0,
+            [0xB005, 0xB015, 0xB025, 0xB035],
+            [flat(2, 1), flat(1, 2), far, far],
+        );
+        let ray = TestRay::from_f32(100.0, [-2.0, 0.0, 0.0], [1.0, 0.0, 1.0]);
+        let run = |words: &[u32]| {
+            eval_software_module(words, &denorm_mem, ptr, ray, t_unsort_g0, false, false).0
+        };
+        let want = ref_box_intersect_native(spec, &denorm_mem, ptr, ray, t_unsort_g0);
+        let miss = want[2];
+        assert_eq!(want, [0xB005, 0xB015, miss, miss]);
+        assert_eq!(run(&checked_a32), want);
+        assert_eq!(run(&native_a32), [miss, 0xB015, miss, miss]);
+        assert_eq!(run(&native_hook), [miss, 0xB015, miss, miss]);
+    }
+
     // 2. Exhaustive 24-permutation sort verification (sort on and off).
     let dists = [1.0f32, 3.0, 5.0, 7.0];
     let child_ids = [0x8005u32, 0x8015, 0x8025, 0x8035];

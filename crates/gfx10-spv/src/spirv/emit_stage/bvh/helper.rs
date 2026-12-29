@@ -1311,6 +1311,9 @@ impl StageEmit<'_> {
 
     /// Step 2: reject any child with a NaN bound or an inverted axis
     /// (`min > max`) using three unordered float comparisons.
+    ///
+    /// Denormals follow the device. Where they are kept, an axis whose two bounds are
+    /// denormal and inverted is rejected; `CheckedPortable` reads both as zero and accepts it.
     fn bvh_bounds_bad_native(&self, writer: &mut Writer, bounds_f: [u32; 6]) -> u32 {
         let bad0 = self.bvh_cmp(writer, OP_F_UNORD_GREATER_THAN, bounds_f[0], bounds_f[3]);
         let bad1 = self.bvh_cmp(writer, OP_F_UNORD_GREATER_THAN, bounds_f[1], bounds_f[4]);
