@@ -97,6 +97,17 @@ impl VkHost {
             match set.acquire_sampler(device, sampler, completed) {
                 Ok(slot) => slots.push(slot),
                 Err(error) => {
+                    if error == GpuError::DeviceLost {
+                        drop(set);
+                        self.report_device_lost("create_static_samplers");
+                        if !slots.is_empty() {
+                            let mut set = write_set(self.texture_set()?);
+                            for slot in slots {
+                                set.release_sampler(device, slot);
+                            }
+                        }
+                        return Err(error);
+                    }
                     for slot in slots {
                         set.release_sampler(device, slot);
                     }
@@ -133,6 +144,17 @@ impl VkHost {
         match written {
             Ok(table) => Ok(StaticSamplers { table, slots }),
             Err(error) => {
+                if error == GpuError::DeviceLost {
+                    drop(set);
+                    self.report_device_lost("create_static_samplers");
+                    if !slots.is_empty() {
+                        let mut set = write_set(self.texture_set()?);
+                        for slot in slots {
+                            set.release_sampler(device, slot);
+                        }
+                    }
+                    return Err(error);
+                }
                 for slot in slots {
                     set.release_sampler(device, slot);
                 }
@@ -252,6 +274,7 @@ impl VkHost {
     #[allow(clippy::too_many_arguments)]
     fn graphics_payload(
         &self,
+        site: &str,
         desc: &GraphicsPipelineDescEx<'_>,
         layout: &RootLayout,
         first: FirstStage<'_>,
@@ -354,6 +377,7 @@ impl VkHost {
                 .map(|slot| slot.is_some_and(|target| target.blend.enabled))
                 .collect(),
             Some(&self.metrics),
+            &|| self.report_device_lost(site),
         )?;
         self.allocator
             .ledger()
@@ -478,6 +502,7 @@ impl VkHost {
                 subgroup_size: vertex_plan,
             };
             let payload = self.graphics_payload(
+                "create_graphics_pipeline",
                 desc,
                 &layout,
                 first,
@@ -499,7 +524,7 @@ impl VkHost {
         let wall_ns = u64::try_from(wall_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.metrics
             .record_logical_graphics(result.is_ok(), wall_ns);
-        result
+        result.map_err(|err| self.note_gpu_error("create_graphics_pipeline", err))
     }
 
     pub(super) fn destroy_graphics_pipeline_now(&self, pipeline: GraphicsPipelineId) {
@@ -575,6 +600,7 @@ impl VkHost {
                 self.context.features.descriptor_buffer,
                 subgroup_plan,
                 Some(&self.metrics),
+                &|| self.report_device_lost("create_compute_pipeline"),
             )?;
             self.allocator.ledger().record_compute_pipelines_created(1);
             // Lock scope: `roots_write()` is taken only after `create_compute`
@@ -588,7 +614,7 @@ impl VkHost {
         })();
         let wall_ns = u64::try_from(wall_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.metrics.record_logical_compute(result.is_ok(), wall_ns);
-        result
+        result.map_err(|err| self.note_gpu_error("create_compute_pipeline", err))
     }
 
     pub(super) fn destroy_compute_pipeline_now(&self, pipeline: ComputePipelineId) {
@@ -668,6 +694,7 @@ impl VkHost {
             };
             let as_gfx = mesh::as_graphics_ex(desc);
             let payload = self.graphics_payload(
+                "create_mesh_pipeline",
                 &as_gfx,
                 &layout,
                 first,
@@ -688,6 +715,6 @@ impl VkHost {
         })();
         let wall_ns = u64::try_from(wall_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.metrics.record_logical_mesh(result.is_ok(), wall_ns);
-        result
+        result.map_err(|err| self.note_gpu_error("create_mesh_pipeline", err))
     }
 }

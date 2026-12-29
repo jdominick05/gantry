@@ -213,6 +213,15 @@ impl<T> BufferTable<T> {
         Ok(address)
     }
 
+    /// Roll back a mapping opened by [`Self::map`] when a post-map device call
+    /// (such as `vkInvalidateMappedMemoryRanges`) fails before returning a
+    /// `MappedRange`.
+    pub(crate) fn cancel_map(&mut self, id: BufferId) {
+        if let Ok(entry) = self.entry_mut(id) {
+            entry.mapped = None;
+        }
+    }
+
     /// Close the window `range` names. A range with another host's token, a
     /// stale id or a different window is ignored. Returns the payload when a
     /// destroy was waiting for this unmap.
@@ -382,7 +391,7 @@ impl VkHost {
             if value <= self.bind_completed.load(Ordering::Acquire) {
                 return None;
             }
-            let completed = binder.completed();
+            let completed = self.poll_bind_completed(binder);
             self.bind_completed.fetch_max(completed, Ordering::AcqRel);
             (value > completed).then_some((binder.timeline(), value))
         });
@@ -472,7 +481,28 @@ impl VkHost {
     }
 
     pub(super) fn is_device_lost(&self) -> bool {
-        self.fault_reported.load(Ordering::Acquire)
+        self.loss.is_lost()
+    }
+
+    /// Commit `value` to `submission.timeline` and publish it to the lock-free
+    /// `last_submitted` atomic for device-loss diagnostics.
+    pub(super) fn commit_timeline(&self, submission: &mut Submission, value: u64) {
+        submission.timeline.commit(value);
+        self.last_submitted.store(value, Ordering::Release);
+    }
+
+    /// Query the sparse bind timeline's completed value and report device loss
+    /// if the semaphore counter query returns `VK_ERROR_DEVICE_LOST`.
+    pub(super) fn poll_bind_completed(&self, binder: &super::binder::Binder) -> u64 {
+        match binder.poll_completed() {
+            Ok(completed) => completed,
+            Err(err) => {
+                if err == vk::Result::ERROR_DEVICE_LOST {
+                    self.report_device_lost("bind_timeline");
+                }
+                0
+            }
+        }
     }
 
     pub(super) fn roots_read(&self) -> RwLockReadGuard<'_, Roots<SignaturePayload, VkPipeline>> {
@@ -543,10 +573,11 @@ impl VkHost {
     }
 
     /// Bump `buf_destroy_epoch` by 2 (always odd, never 0) while holding
-    /// `buffers.write()` when a buffer is destroyed.
+    /// `buffers.write()` when a buffer is destroyed. Uses `SeqCst` to pair
+    /// with `SubmitBufferGate` so no buffer release overlaps an active submit.
     pub(super) fn bump_buf_destroy_epoch(&self) {
         self.buf_destroy_epoch
-            .fetch_add(2, std::sync::atomic::Ordering::Release);
+            .fetch_add(2, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Bump `range_epoch` by 2 (always odd, never 0) while holding `heaps.write()`

@@ -350,6 +350,39 @@ pub(crate) fn present_outcome(
     }
 }
 
+/// Decision after waiting for the device to go idle during `destroy_swapchain`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwapchainIdleOutcome {
+    /// Wait succeeded: every submission up to `last` and every present has
+    /// completed, so views/slots and the swapchain itself can be destroyed now.
+    Idle { completed: u64 },
+    /// Wait failed: do not advance `completed` to `last`, release only what
+    /// the timeline already completed, and defer swapchain destruction until
+    /// host teardown.
+    Failed { completed: u64 },
+}
+
+/// Decide how `destroy_swapchain` proceeds after `vkDeviceWaitIdle` returns.
+///
+/// On failure, `on_error` runs before `poll_completed` so device-loss fault
+/// reporting queries the driver before any timeline counter query runs.
+pub(crate) fn swapchain_destroy_plan(
+    last: u64,
+    waited: Result<(), vk::Result>,
+    on_error: impl FnOnce(vk::Result),
+    poll_completed: impl FnOnce() -> u64,
+) -> SwapchainIdleOutcome {
+    match waited {
+        Ok(()) => SwapchainIdleOutcome::Idle { completed: last },
+        Err(error) => {
+            on_error(error);
+            SwapchainIdleOutcome::Failed {
+                completed: poll_completed(),
+            }
+        }
+    }
+}
+
 /// An image Vulkan handed out whose host submission then failed. Vulkan
 /// counts it as acquired, but the caller never got its id. The next acquire
 /// finishes this one instead of taking another image.
