@@ -174,7 +174,7 @@ matching `Features` flag; the two destroys among them (`destroy_query_heap`,
 | Timestamps (`create_query_heap(Timestamp)`, `write_timestamp`, `resolve_queries`) | `"timestamps"` | `timestamps` (`timestamp_frequency`) | `VkHost` where `timestampValidBits > 0` (`vkhost/queries.rs`) |
 | Mesh shaders (`create_mesh_pipeline`, `create_mesh_pipeline_ex`, `draw_mesh_tasks`, `draw_mesh_tasks_indirect`; RFC 0014 H1) | `"mesh shaders"` | `mesh_shaders` | `VkHost` on a device that meets the floor (RFC 0014 H3, [section 12.4](rfc/0014-mesh-shaders.md)) |
 | Sparse resources | `"sparse resources"` | `sparse_resources` | no host |
-| Reserved textures (`create_reserved_texture`, `texture_tiling`, tile pools, tile mappings, `sparse_memory_stats`; RFC 0009 section 4.5) | `"sparse textures"` (`"sparse resources"` from a host that has no sparse resources at all) | `sparse_textures` | `VkHost` where `sparseBinding`, `sparseResidencyImage2D`, `residencyNonResidentStrict` and a queue family that binds sparse memory are offered (`vkhost/sparse.rs`); `MockHost` (opt-in via `with_sparse_textures`) |
+| Reserved textures (`create_reserved_texture`, `texture_tiling`, tile pools, tile mappings, `sparse_memory_stats`, `sparse_timing_stats`; RFC 0009 section 4.5) | `"sparse textures"` (`"sparse resources"` from a host that has no sparse resources at all) | `sparse_textures` | `VkHost` where `sparseBinding`, `sparseResidencyImage2D`, `residencyNonResidentStrict` and a queue family that binds sparse memory are offered (`vkhost/sparse.rs`); `MockHost` (opt-in via `with_sparse_textures`; it times nothing and leaves `sparse_timing_stats` to the default) |
 | Global barriers | `"global barriers"` | `global_barriers` | `VkHost` (`vkhost/execution.rs`) |
 | Memory commands | `"memory commands"` | `memory_commands` | no host |
 | Value waits | `"value waits"` | `value_waits` | no host |
@@ -847,8 +847,10 @@ Consequences worth knowing before changing this code:
 - **Pipeline layouts are shared.** `pipeline_layout()` keys on `(stages, push bytes, set layout)` and records `pipeline_layout_create_ns` only on a miss; pipelines never destroy their layout, and `Drop` destroys the cache after every root is released.
 - **`wait_fence` waits outside every lock.** It copies the semaphore out under the `fences` read lock, drops it, and calls `vkWaitSemaphores`, so another thread can submit the signal it waits for.
 - **An untimed `acquire_next_image` holds the `swapchains` write lock inside the driver** until the presentation engine releases an image; `submit`, `fence_value`, `wait_fence` and texture calls do not wait for it.
-- **Deferred objects are released outside `submission`.** `release_due` checks `has_retired()` under shared read locks first (so empty retired queues never take exclusive write locks on `roots`/`heaps`/`queries`/`textures`), collects due objects under `submission`, drops `submission`, and only then destroys Vulkan objects. Immediate paths (`destroy_texture`) still hold `submission` while releasing their objects; swapchain resize/destroy release theirs after dropping the registry lock.
-- **Sparse binds have a thread of their own** (`vkhost/binder.rs`), on a device with sparse textures. It takes no host lock but its queue's, around `vkQueueBindSparse`: `queue_lock` where it binds on the submission queue, otherwise the bind queue's own lock, which `vkDeviceWaitIdle` takes after `queue_lock`. Between calls it holds only its job list. `submit` and `wait_idle` wait for jobs while they hold `submission`, so the thread must never take `submission` or `sparse`.
+- **Deferred objects are released outside `submission`.** `release_due` checks `has_retired()` under shared read locks first (so empty retired queues never take exclusive write locks on `roots`/`heaps`/`queries`/`textures`), collects due objects and scrubs due fixed-set descriptor slots under `submission`, drops `submission`, and only then destroys Vulkan samplers, image views, images, tile pools, and other handles in that order. `destroy_texture` and `destroy_texture_view` retire the image (including a reserved texture's bind gate), its views, and its descriptor slots together at one timeline value under `submission` before calling `release_due`; swapchain resize/destroy detach their images under `submission` before waiting and release due views/slots via `release_due`.
+- **Buffer destruction does not race an in-progress `vkQueueSubmit2`.** Buffers remain caller-managed after submission, so `VkHost` does not hold `buffers` across `vkQueueSubmit2`. Instead, a lock-free `SubmitBufferGate` (`vkhost/submit_gate.rs`) brackets `[verify_lists_still_live .. vkQueueSubmit2]` under `submission` with `SeqCst` atomic phase increments; `destroy_buffer` and `destroy_on_unmap` only wait if they actually collide with that window.
+- **Device loss is reported once before cleanup touches the device.** Every Vulkan error path routes `VK_ERROR_DEVICE_LOST` through `DeviceLossGate` (`vkhost/loss.rs`), which queries `VK_EXT_device_fault` once before any device cleanup runs (falling back to a one-line report with call site and timeline values when the driver returns no fault info) and holds racing threads for a bounded wait so stderr flushes before they return `GpuError::DeviceLost`.
+- **Sparse binds have a thread of their own** (`vkhost/binder.rs`), on a device with sparse textures. It takes no host lock but its queue's, around `vkQueueBindSparse`: `queue_lock` where it binds on the submission queue, otherwise the bind queue's own lock, which `vkDeviceWaitIdle` takes after `queue_lock`. Between calls it holds only its job list. Whatever has to wait for the thread to hand a job over (`submit`, `wait_idle`, `destroy_texture`, a fenced mapping with transitions still queued) lets go of `submission` while it waits and then takes it again (`submission_after_binds`), so no other submission or present stands behind a driver that is slow to take a bind. The thread takes neither `submission` nor `sparse`.
 - **A poisoned lock is recovered.** The tables are plain bookkeeping that a panic cannot leave half-updated, so each lock helper recovers the guard instead of propagating poison.
 
 ### 6.3 Liveness of what a list recorded
@@ -969,7 +971,8 @@ timeline passes it.
 |---|---|
 | a list's pool, on destroy or on a `Fresh` begin | the list's last submission |
 | a fence | the last submission that waited on or signalled it |
-| a texture | the host submission that moves it into its initial layout |
+| a texture, its views and their image/storage slots | `entry.ready.max(last)` (plus the sparse bind gate for reserved textures); scrubbed before views and images are destroyed |
+| a standalone texture view and its image/storage slots | the latest submission; scrubbed before the view is destroyed |
 | a root signature or pipeline | the latest submission |
 | a descriptor heap's buffer | the latest submission |
 | a sampler slot or image slot let go | the last submission made before it was let go |
@@ -1035,10 +1038,16 @@ sequenceDiagram
   clears, passes and copies take them like any texture; `destroy_texture`
   leaves them alone. On them `Present` and `Common` both mean
   `PRESENT_SRC_KHR`. A view must use the image's exact format.
-- **Resize and destroy wait for the device to idle**, because presentation has
-  no fence. A resize builds the new chain over the old one, bumps the generation
-  and releases the old image ids, so stale ids answer `InvalidHandle`. A resize
-  to zero only marks the swapchain minimised.
+- **Resize and destroy detach images before waiting for the device to idle**,
+  because presentation has no fence. Both remove the old swapchain images and
+  views from the texture table under `submission` before calling
+  `vkDeviceWaitIdle`, so no concurrent submit can validate against them during
+  the wait, and check the wait's error (reporting `VK_ERROR_DEVICE_LOST` and
+  deferring swapchain destruction to teardown instead of advancing completion
+  when a destroy wait fails). A resize builds the new chain over the old one,
+  bumps the generation, scrubs/destroys the detached views via `release_due`,
+  and destroys the old chain. A resize to zero only marks the swapchain
+  minimised.
 - **Surface targets are platform-gated** (RFC 0022). `SurfaceTarget::Win32`
   creates its surface with `VK_KHR_win32_surface` on Windows; a Win32 window is
   alive while `IsWindow` says so. `SurfaceTarget::MetalLayer` creates its

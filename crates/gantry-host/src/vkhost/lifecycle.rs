@@ -14,9 +14,7 @@ use gantry_host_api::{GpuError, GpuResult};
 #[cfg(test)]
 use super::commands::Commands;
 use super::commands::Retired;
-use super::device::{
-    allocation_error, buffer_usage, check_buffer_desc, check_placement, memory_kind, vk_error,
-};
+use super::device::{buffer_usage, check_buffer_desc, check_placement, memory_kind};
 use super::pipelines::{drain_pipeline_layouts, StaticSamplers, VkPipeline};
 use super::placed::{self, VkBuffer};
 use super::pool_cache::{PoolKey, RecycleAction, CMD_BARRIER_BYTES};
@@ -83,12 +81,6 @@ pub(super) fn begin_recording_raw(
     unsafe { device.begin_command_buffer(cmd, &info) }
 }
 
-/// Start a one-time-submit recording in a command buffer in the initial
-/// state.
-pub(super) fn begin_recording(device: &ash::Device, cmd: vk::CommandBuffer) -> GpuResult<()> {
-    begin_recording_raw(device, cmd).map_err(vk_error)
-}
-
 impl VkHost {
     /// A command pool on `key`'s queue family and one primary buffer from it.
     pub(super) fn create_vk_list(&self, key: PoolKey) -> GpuResult<VkList> {
@@ -115,8 +107,10 @@ impl VkHost {
                 })
             }
             Err(result) => {
+                // A lost device is reported before cleanup touches it.
+                let error = self.map_vk_error("allocate_command_buffers", result);
                 unsafe { device.destroy_command_pool(pool, None) };
-                Err(self.map_vk_error("allocate_command_buffers", result))
+                Err(error)
             }
         }
     }
@@ -196,8 +190,9 @@ impl VkHost {
             }
             if list.needs_reset || list.peak_bytes >= self.pool_cache_limits.trim_bytes {
                 if let Err(err) = self.reset_vk_list(&mut list) {
+                    let error = self.map_vk_error("reset_command_pool", err);
                     self.destroy_vk_list(list);
-                    return Err(self.map_vk_error("reset_command_pool", err));
+                    return Err(error);
                 }
             }
             self.pool_counters.note_reused();
@@ -237,8 +232,8 @@ impl VkHost {
         }
         if list.needs_reset || action == RecycleAction::ResetAndTrim {
             if let Err(err) = self.reset_vk_list(&mut list) {
-                self.destroy_vk_list(list);
                 let _ = self.map_vk_error("reset_command_pool", err);
+                self.destroy_vk_list(list);
                 return;
             }
         }
@@ -395,7 +390,12 @@ impl VkHost {
         unsafe {
             instance.get_physical_device_image_format_properties2(pd, &query, &mut properties)
         }
-        .map_err(|result| image_query_error(result, srgb_extended, desc, offered))?;
+        .map_err(|result| {
+            self.note_gpu_error(
+                "image_format_properties",
+                image_query_error(result, srgb_extended, desc, offered),
+            )
+        })?;
         let limits = properties.image_format_properties;
         check_image_limits(desc, &limits)?;
         Ok(ImageSpec {
@@ -434,9 +434,9 @@ impl VkHost {
         if let Some(allocation) = texture.allocation {
             unsafe { self.context.device.destroy_image(texture.image, None) };
             self.allocator.free(allocation);
-        } else if let Some(metadata) = texture.sparse {
+        } else if let Some(sparse) = texture.sparse {
             unsafe { self.context.device.destroy_image(texture.image, None) };
-            for allocation in metadata {
+            for allocation in sparse.metadata {
                 self.allocator.free(allocation);
             }
         } else if texture.placed_heap.is_some() {
@@ -503,23 +503,56 @@ impl VkHost {
             .partition(|(value, _)| *value <= completed);
         submission.views_retired = keep_views;
         let views_pending = !submission.views_retired.is_empty();
+        // (#168, RFC 0013 VH2) Free due fixed-set slots and scrub every heap
+        // record naming them WHILE still holding `submission`, strictly before
+        // any later submission can read those records and strictly before due
+        // `VkImageView`s and `VkImage`s are destroyed below.
+        let (due_samplers, set_pending) = if let Some(set) = &self.texture_set {
+            let mut set = write_set(set);
+            if set.has_retired() {
+                let samplers = set.collect_due_and_scrub(completed);
+                (samplers, set.has_retired())
+            } else {
+                (Vec::new(), false)
+            }
+        } else {
+            (Vec::new(), false)
+        };
+        // Park any due reserved texture whose unbind has not completed yet on
+        // the bind timeline, and collect reserved images/tile pools whose binds
+        // have finished, while still holding `submission` (Lock Level 3 -> 3a).
+        let (ready_textures, ready_pools, sparse_pending) =
+            self.collect_sparse_due(completed, textures);
         let still_pending = roots_pending
             || heaps_pending
             || queries_pending
             || commands_pending
             || textures_pending
             || staging_pending
-            || views_pending;
+            || views_pending
+            || set_pending
+            || sparse_pending;
         if still_pending {
             self.note_other_retired(completed.saturating_add(1));
         }
         drop(submission);
+        if !due_samplers.is_empty() {
+            let count = due_samplers.len() as u64;
+            for &sampler in &due_samplers {
+                unsafe { self.context.device.destroy_sampler(sampler, None) };
+            }
+            self.allocator.ledger().record_samplers_destroyed(count);
+            if let Some(set) = &self.texture_set {
+                write_set(set).finish_destroyed_samplers(due_samplers);
+            }
+        }
         for (_, buffer) in staging {
             self.allocator.destroy_buffer(buffer);
         }
         for item in due {
             self.release(item);
         }
+        // Views go AFTER slot scrubbing and BEFORE the images they view.
         let mut destroyed_views = 0u64;
         for (_, view) in views {
             for owned in view.views() {
@@ -532,11 +565,13 @@ impl VkHost {
                 .ledger()
                 .record_image_views_destroyed(destroyed_views);
         }
-        for texture in textures {
-            self.retire_texture(texture);
+        for texture in ready_textures {
+            self.release_texture(texture);
         }
         // Tile pool memory, after the images that were bound to it.
-        self.release_sparse_due(completed);
+        for allocation in ready_pools {
+            self.allocator.free(allocation);
+        }
         for item in roots {
             self.release_root(item);
         }
@@ -547,21 +582,6 @@ impl VkHost {
         }
         for pool in query_pools {
             unsafe { self.context.device.destroy_query_pool(pool, None) };
-        }
-        // (#168) The set's slots retired at or below `completed`, after the
-        // signatures above gave their static samplers back.
-        let mut set_pending = false;
-        if let Some(set) = &self.texture_set {
-            let mut set = write_set(set);
-            if set.has_retired() {
-                set.due(&self.context.device, completed);
-                if set.has_retired() {
-                    set_pending = true;
-                }
-            }
-        }
-        if set_pending {
-            self.note_other_retired(completed.saturating_add(1));
         }
         self.reclaim_due_command_pools(completed);
     }
@@ -649,8 +669,6 @@ impl VkHost {
     /// before anything that makes a texture's image visible to the queue:
     /// `submit`, `wait_idle` and `destroy_texture`.
     pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
-        // Recorded tile mappings go first: the same callers need them visible.
-        self.flush_binds(submission)?;
         if submission.pending_transitions.is_empty() {
             return Ok(());
         }
@@ -673,11 +691,13 @@ impl VkHost {
                 pending.state,
             );
         }
-        let recorded = begin_recording(device, list.cmd).and_then(|()| {
-            batch.record(device, list.cmd);
-            record_visible(device, list.cmd);
-            unsafe { device.end_command_buffer(list.cmd) }.map_err(vk_error)
-        });
+        let recorded = begin_recording_raw(device, list.cmd)
+            .and_then(|()| {
+                batch.record(device, list.cmd);
+                record_visible(device, list.cmd);
+                unsafe { device.end_command_buffer(list.cmd) }
+            })
+            .map_err(|err| self.map_vk_error("initial_transition", err));
         // The host timeline's value is committed only after the submit
         // succeeds; otherwise a later wait for it would never return.
         let value = submission.timeline.next();
@@ -698,7 +718,7 @@ impl VkHost {
             self.destroy_vk_list(list);
             return Err(error);
         }
-        submission.timeline.commit(value);
+        self.commit_timeline(submission, value);
         self.retire_vk_list_deferred(value, list);
         let pending = std::mem::take(&mut submission.pending_transitions);
         let mut textures = self.textures_write();
@@ -724,7 +744,7 @@ impl VkHost {
                 buffer_usage(desc.usage),
                 memory_kind(desc.memory),
             )
-            .map_err(|error| allocation_error(&error))?;
+            .map_err(|error| self.map_allocation_error("create_buffer", &error))?;
         let host_base = buffer.allocation.mapped;
         if let Err(error) = check_placement(desc, buffer.address, host_base) {
             self.allocator.destroy_buffer(buffer);
@@ -766,7 +786,7 @@ impl VkHost {
             self.allocator
                 .import_host_buffer(ext, desc.size, buffer_usage(desc.usage), host_ptr)
         }
-        .map_err(|error| allocation_error(&error))?;
+        .map_err(|error| self.map_allocation_error("import_host_buffer", &error))?;
         let host_base = buffer.allocation.mapped;
         if let Err(error) = check_placement(desc, buffer.address, host_base) {
             self.allocator.destroy_buffer(buffer);
@@ -792,6 +812,9 @@ impl VkHost {
             released
         };
         if let Some(buffer) = released {
+            // Close the TOCTOU window between `verify_lists_still_live` and
+            // `vkQueueSubmit2` without holding `buffers` across submissions.
+            self.buf_submit_gate.wait_if_active();
             self.release_buffer(buffer);
         }
     }
@@ -814,11 +837,17 @@ impl VkHost {
                         heap.size,
                         self.context.limits.non_coherent_atom_size,
                     );
-                    let _ = unsafe {
+                    if let Err(err) = unsafe {
                         self.context
                             .device
                             .invalidate_mapped_memory_ranges(&[range])
-                    };
+                    } {
+                        if err == vk::Result::ERROR_DEVICE_LOST {
+                            table.cancel_map(buffer);
+                            drop(table);
+                            return Err(self.map_vk_error("map_buffer", err));
+                        }
+                    }
                 }
             }
         }
@@ -837,6 +866,7 @@ impl VkHost {
     pub(super) fn unmap_buffer_now(&self, range: MappedRange<'_>) {
         // Coherent memory: the writes are already visible to the device and
         // device writes to the host, so the unmap is bookkeeping.
+        let mut flush_lost = false;
         let released = {
             let mut buffers = self.buffers_write();
             if let Ok(vk_buf) = buffers.payload(range.buffer()) {
@@ -849,11 +879,13 @@ impl VkHost {
                             heap.size,
                             self.context.limits.non_coherent_atom_size,
                         );
-                        let _ = unsafe {
+                        if let Err(vk::Result::ERROR_DEVICE_LOST) = unsafe {
                             self.context
                                 .device
                                 .flush_mapped_memory_ranges(&[flush_range])
-                        };
+                        } {
+                            flush_lost = true;
+                        }
                     }
                 }
             }
@@ -863,7 +895,11 @@ impl VkHost {
             }
             released
         };
+        if flush_lost {
+            self.report_device_lost("unmap_buffer");
+        }
         if let Some(buffer) = released {
+            self.buf_submit_gate.wait_if_active();
             self.release_buffer(buffer);
         }
     }
@@ -893,7 +929,8 @@ impl VkHost {
             info
         };
         let device = &self.context.device;
-        let image = unsafe { device.create_image(&info, None) }.map_err(vk_error)?;
+        let image = unsafe { device.create_image(&info, None) }
+            .map_err(|err| self.map_vk_error("create_texture", err))?;
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let kind = memory_kind(desc.memory);
         let allocation = match self
@@ -902,8 +939,9 @@ impl VkHost {
         {
             Ok(allocation) => allocation,
             Err(error) => {
+                let err = self.map_allocation_error("create_texture", &error);
                 unsafe { device.destroy_image(image, None) };
-                return Err(allocation_error(&error));
+                return Err(err);
             }
         };
         let bound =
@@ -916,7 +954,7 @@ impl VkHost {
             sparse: None,
         };
         let state = bound
-            .map_err(vk_error)
+            .map_err(|err| self.map_vk_error("create_texture", err))
             .and_then(|()| texture_state(desc.initial_state, desc));
         match state {
             Ok(state) => {
@@ -940,34 +978,58 @@ impl VkHost {
         // transition is dropped here instead: the image then retires against
         // its pending `ready` (a leak until the host drops, never a use after
         // free), and no later flush records a barrier on it.
-        let _ = self.flush_transitions(&mut submission);
+        let queued = submission
+            .pending_transitions
+            .iter()
+            .any(|pending| pending.texture == texture);
+        if queued {
+            // It has to follow the binds of new images, which are waited for
+            // without the lock.
+            drop(submission);
+            submission = match self.submission_after_binds(None, None) {
+                Ok((mut submission, _)) => {
+                    let _ = self.flush_transitions(&mut submission);
+                    submission
+                }
+                Err(_) => self.submission(),
+            };
+        } else {
+            self.push_binds(&submission);
+        }
         submission
             .pending_transitions
             .retain(|pending| pending.texture != texture);
         let last = submission.timeline.value();
-        self.forget_reserved_texture(texture, last);
+        let bind_gate = self.forget_reserved_texture(texture, last);
         let completed = self.completed(&submission);
-        let (image, views) = {
+        let retired = {
             let mut textures = self.textures_write();
-            let out = textures.destroy_at(texture, last, completed);
+            let out = textures.retire_at(texture, last, |image| {
+                if let (Some(sparse), Some(bind)) = (image.sparse.as_mut(), bind_gate) {
+                    sparse.bind_gate = bind;
+                }
+            });
             self.bump_destroy_epoch();
             out
         };
-        let slots: Vec<SetSlot> = views.iter().flat_map(VkView::slots).collect();
-        // Defer Vulkan image view destruction on the same `last` timeline gate
-        // as the image (`VUID-vkDestroyImageView-imageView-01026`,
-        // `VUID-vkDestroyImage-image-01000`); `release_due` destroys due views
-        // before due textures.
-        submission
-            .views_retired
-            .extend(views.into_iter().map(|view| (last, view)));
-        self.release_due(submission, completed);
-        if let Some(image) = image {
-            self.retire_texture(image);
+        if let Some((gate, views)) = retired {
+            let slots: Vec<SetSlot> = views.iter().flat_map(VkView::slots).collect();
+            // Retire the image (in `textures.retired`), its views, and their
+            // fixed-set descriptor slots at the exact same timeline value
+            // `gate` under `submission` (`VUID-vkDestroyImageView-imageView-01026`,
+            // `VUID-vkDestroyImage-image-01000`). `release_due` scrubs due
+            // slots before destroying due views and images (and gates reserved
+            // images on `bind_gate`).
+            submission
+                .views_retired
+                .extend(views.into_iter().map(|view| (gate, view)));
+            if !slots.is_empty() {
+                if let Some(set) = &self.texture_set {
+                    write_set(set).defer_retire(slots, gate);
+                }
+            }
         }
-        // (#168, #210) Each view's image and storage slots go with it, once no
-        // submission made so far can read them.
-        self.retire_slots(slots);
+        self.release_due(submission, completed);
     }
 
     pub(super) fn create_texture_view_now(
@@ -1036,8 +1098,13 @@ impl VkHost {
                 .push_next(&mut usage_info);
             // Hold only the shared read lock across `vkCreateImageView` so concurrent
             // readers are never blocked while the image remains guaranteed live.
-            let view =
-                unsafe { self.context.device.create_image_view(&info, None) }.map_err(vk_error)?;
+            let view = match unsafe { self.context.device.create_image_view(&info, None) } {
+                Ok(view) => view,
+                Err(err) => {
+                    drop(textures);
+                    return Err(self.map_vk_error("create_texture_view", err));
+                }
+            };
             (view, usage)
         };
         let payload = VkView {
@@ -1060,7 +1127,8 @@ impl VkHost {
     }
 
     pub(super) fn destroy_texture_view_now(&self, view: TextureViewId) {
-        // Lock order: `submission` (Level 3) before `textures` (Level 8).
+        // Lock order: `submission` (Level 3) before `textures` (Level 8) and
+        // `texture_set` (Level 9).
         let mut submission = self.submission();
         let last = submission.timeline.value();
         let completed = self.completed(&submission);
@@ -1070,18 +1138,20 @@ impl VkHost {
             self.bump_destroy_epoch();
             out
         };
-        let slots: Vec<SetSlot> = if let Some(view) = destroyed {
-            let slots = view.slots().collect();
-            // Defer Vulkan image view destruction until every submission made
-            // so far has completed (`VUID-vkDestroyImageView-imageView-01026`).
+        if let Some(view) = destroyed {
+            let slots: Vec<SetSlot> = view.slots().collect();
+            // Retire the view and its fixed-set descriptor slots at the exact
+            // same timeline value `last` under `submission`
+            // (`VUID-vkDestroyImageView-imageView-01026`). `release_due` scrubs
+            // due slots before destroying due views.
             submission.views_retired.push((last, view));
-            slots
-        } else {
-            Vec::new()
-        };
+            if !slots.is_empty() {
+                if let Some(set) = &self.texture_set {
+                    write_set(set).defer_retire(slots, last);
+                }
+            }
+        }
         self.release_due(submission, completed);
-        // (#168, #210) The view's image and storage slots go with it.
-        self.retire_slots(slots);
     }
 }
 
@@ -1092,10 +1162,14 @@ impl Drop for VkHost {
         // the context never destroys the device under a live object.
         // The bind thread first: it hands over what it holds and ends.
         if let Some(binder) = self.binder.as_mut() {
-            binder.stop();
+            if let Err(vk::Result::ERROR_DEVICE_LOST) = binder.stop() {
+                self.report_device_lost("drop_bind_wait");
+            }
         }
-        unsafe {
-            let _ = self.context.device.device_wait_idle();
+        if let Err(vk::Result::ERROR_DEVICE_LOST) =
+            unsafe { self.context.device.device_wait_idle() }
+        {
+            self.report_device_lost("drop_wait_idle");
         }
         // (RFC 0013 VH2) The scrub holds each heap's mapping: forget them all
         // before any heap buffer is released below.
@@ -1195,12 +1269,13 @@ impl Drop for VkHost {
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner())
             .drain();
-        let swapchains: Vec<_> = self
+        let mut swapchains: Vec<_> = self
             .swapchains
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner())
             .drain()
             .collect();
+        swapchains.append(&mut submission.swapchains_retired);
         // (#177) Heap memory, live or retired; the set's teardown below
         // destroys the samplers their S#s used.
         let heaps = self

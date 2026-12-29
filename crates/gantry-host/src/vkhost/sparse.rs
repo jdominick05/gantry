@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, MutexGuard};
+use std::time::Instant;
 
 use ash::vk;
 use gantry_host_api::command::{FenceSignal, FenceWait, SubmitDesc};
@@ -32,14 +33,14 @@ use gantry_host_api::error::{GpuError, GpuResult};
 use gantry_host_api::handle::{FenceId, TextureId, TilePoolId};
 use gantry_host_api::resource::TextureDesc;
 use gantry_host_api::sparse::{
-    check_reserved_texture, plan_binds, SparseMemoryStats, TextureTile, TextureTiling, TileBind,
-    TileChange, TileMapping, TilePoolDesc, TileTable, TILE_BYTES,
+    check_reserved_texture, plan_binds, SparseMemoryStats, SparseTimingStats, TextureTile,
+    TextureTiling, TileBind, TileChange, TileMapping, TilePoolDesc, TileTable, TILE_BYTES,
 };
 
 use super::binder::{BindJob, Binder, ImageBinds};
-use super::device::{allocation_error, vk_error};
+use super::device::vk_error;
 use super::textures::{image_format_list, texture_state};
-use super::{OwnedSemaphore, Submission, VkHost, VkTexture};
+use super::{OwnedSemaphore, SparseTexture, Submission, VkHost, VkTexture};
 use crate::context::Context;
 use crate::resources::{Allocation, Allocator, MemoryKind, Placement};
 
@@ -114,6 +115,12 @@ pub(super) struct SparseState {
     pending_waits: Vec<(Arc<OwnedSemaphore>, u64)>,
     /// For each fence that a job signals, that job's bind-timeline value.
     bind_signals: HashMap<FenceId, u64>,
+    /// The newest job with the binds that new images need before their first
+    /// use.
+    metadata_job: u64,
+    /// Time fenced mapping calls waited for `submission`, and held it.
+    map_lock_micros: u64,
+    map_held_micros: u64,
     /// Bind entries a submission lets through on a shared queue.
     budget: Option<u32>,
 }
@@ -143,6 +150,7 @@ impl SparseState {
         }
         let rectangles = plan_binds(self.pending.drain().map(|(_, change)| change));
         let mut images = image_binds(self, &rectangles);
+        let metadata = !self.pending_metadata.is_empty();
         for (image, bind) in self.pending_metadata.drain(..) {
             images.entry(image).or_default().opaque.push(bind);
         }
@@ -162,6 +170,9 @@ impl SparseState {
                 held: false,
             })
         };
+        if metadata {
+            self.metadata_job = bind;
+        }
         let freed = std::mem::take(&mut self.pending_freed);
         self.retire_pools(freed, Gate { host: last, bind });
     }
@@ -369,7 +380,8 @@ impl VkHost {
             info
         };
         let device = &self.context.device;
-        let image = unsafe { device.create_image(&info, None) }.map_err(vk_error)?;
+        let image = unsafe { device.create_image(&info, None) }
+            .map_err(|err| self.map_vk_error("create_reserved_texture", err))?;
         let (reserved, metadata) = match self.reserved_layout(image, desc) {
             Ok(layout) => layout,
             Err(error) => {
@@ -394,7 +406,10 @@ impl VkHost {
             allocation: None,
             placed_heap: None,
             req_size: None,
-            sparse: Some(metadata.into_iter().map(|bind| bind.allocation).collect()),
+            sparse: Some(SparseTexture {
+                metadata: metadata.into_iter().map(|bind| bind.allocation).collect(),
+                bind_gate: 0,
+            }),
         };
         // The specification caps the address space of all sparse resources.
         let limit = unsafe {
@@ -516,10 +531,11 @@ impl VkHost {
                         size: aspect.image_mip_tail_size,
                     }),
                     Err(error) => {
+                        let err = self.map_allocation_error("create_reserved_texture", &error);
                         for bind in metadata {
                             self.allocator.free(bind.allocation);
                         }
-                        return Err(allocation_error(&error));
+                        return Err(err);
                     }
                 }
             }
@@ -566,7 +582,7 @@ impl VkHost {
         let allocation = self
             .allocator
             .allocate(wanted, MemoryKind::Device, Placement::Optimal)
-            .map_err(|error| allocation_error(&error))?;
+            .map_err(|error| self.map_allocation_error("create_tile_pool", &error))?;
         let mut sparse = self.sparse_state();
         let id = TilePoolId::new(sparse.next_pool, 0);
         sparse.next_pool += 1;
@@ -583,10 +599,10 @@ impl VkHost {
     }
 
     pub(super) fn destroy_tile_pool_now(&self, pool: TilePoolId) {
-        let mut submission = self.submission();
-        // A pending change may be what unmaps the pool's tiles. A failed bind
-        // is a lost device, and the memory is returned either way.
-        let _ = self.flush_binds(&mut submission);
+        let submission = self.submission();
+        // A pending change may be what unmaps the pool's tiles. The memory
+        // waits for the bind timeline to pass it.
+        self.push_binds(&submission);
         let gate = Gate {
             host: submission.timeline.value(),
             bind: self.binder.as_ref().map_or(0, |binder| binder.queued()),
@@ -605,15 +621,15 @@ impl VkHost {
     }
 
     /// Forget a reserved texture that is being destroyed; `last` is the
-    /// host-timeline value of the newest work. A no-op for other textures.
-    pub(super) fn forget_reserved_texture(&self, texture: TextureId, last: u64) {
+    /// host-timeline value of the newest work. Returns `Some(bind)` with the
+    /// bind-timeline value up to which a bind may still name the image, or
+    /// `None` for non-reserved textures.
+    pub(super) fn forget_reserved_texture(&self, texture: TextureId, last: u64) -> Option<u64> {
         let mut sparse = self.sparse_state();
         if let Some(binder) = &self.binder {
             sparse.unbind_all(binder, texture, last);
         }
-        let Some(reserved) = sparse.textures.remove(&texture) else {
-            return;
-        };
+        let reserved = sparse.textures.remove(&texture)?;
         sparse.reserved_bytes -= reserved.bytes;
         // Nothing may bind to the image once it is gone.
         sparse.pending.retain(|&(owner, _), _| owner != texture);
@@ -623,52 +639,72 @@ impl VkHost {
         let freed = sparse.table.remove_texture(texture);
         let bind = self.binder.as_ref().map_or(0, |binder| binder.queued());
         sparse.retire_pools(freed, Gate { host: last, bind });
+        Some(bind)
     }
 
-    /// Release a destroyed image that no submitted work uses any more. A
-    /// reserved one also waits for the binds that may name it.
-    pub(super) fn retire_texture(&self, texture: VkTexture) {
-        if let (Some(_), Some(binder)) = (&texture.sparse, &self.binder) {
-            let bind = binder.queued();
-            if bind > binder.completed() {
-                self.sparse_state().retired_images.push((bind, texture));
-                return;
+    /// Partition host-timeline-due `textures` against the bind timeline and
+    /// collect any previously parked reserved images and tile pools that are
+    /// now due. Any reserved texture whose `bind_gate` has not completed yet is
+    /// parked in `sparse.retired_images` before returning so a subsequent
+    /// `wait_idle` always observes it. Also returns whether any reserved image
+    /// or tile pool remains pending on the bind timeline.
+    pub(super) fn collect_sparse_due(
+        &self,
+        completed: u64,
+        textures: Vec<VkTexture>,
+    ) -> (Vec<VkTexture>, Vec<Allocation>, bool) {
+        let Some(binder) = &self.binder else {
+            return (textures, Vec::new(), false);
+        };
+        let (reserved, mut ready_images): (Vec<_>, Vec<_>) =
+            textures.into_iter().partition(|tex| tex.sparse.is_some());
+        let needs_poll = !reserved.is_empty() || {
+            let sparse = self.sparse_state();
+            !(sparse.retired.is_empty()
+                && sparse.retired_images.is_empty()
+                && sparse.bind_signals.is_empty())
+        };
+        if !needs_poll {
+            return (ready_images, Vec::new(), false);
+        }
+        let bound = self.poll_bind_completed(binder);
+        let mut sparse = self.sparse_state();
+        for tex in reserved {
+            let bind = tex.sparse.as_ref().map_or(0, |s| s.bind_gate);
+            if bind > bound {
+                sparse.retired_images.push((bind, tex));
+            } else {
+                ready_images.push(tex);
             }
         }
-        self.release_texture(texture);
+        sparse.bind_signals.retain(|_, &mut value| value > bound);
+        let (due_images, waiting_images): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut sparse.retired_images)
+                .into_iter()
+                .partition(|&(bind, _)| bind <= bound);
+        sparse.retired_images = waiting_images;
+        ready_images.extend(due_images.into_iter().map(|(_, image)| image));
+        let (due_pools, waiting_pools): (Vec<_>, Vec<_>) = std::mem::take(&mut sparse.retired)
+            .into_iter()
+            .partition(|(gate, _)| gate.host <= completed && gate.bind <= bound);
+        sparse.retired = waiting_pools;
+        let still_pending = !sparse.retired_images.is_empty() || !sparse.retired.is_empty();
+        let ready_pools = due_pools
+            .into_iter()
+            .map(|(_, pool)| pool.allocation)
+            .collect();
+        (ready_images, ready_pools, still_pending)
     }
 
     /// Release the images and pool memory whose last user has completed.
     pub(super) fn release_sparse_due(&self, completed: u64) {
-        let Some(binder) = &self.binder else {
-            return;
-        };
-        let (images, pools) = {
-            let mut sparse = self.sparse_state();
-            if sparse.retired.is_empty()
-                && sparse.retired_images.is_empty()
-                && sparse.bind_signals.is_empty()
-            {
-                return;
-            }
-            let bound = binder.completed();
-            sparse.bind_signals.retain(|_, &mut value| value > bound);
-            let (images, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut sparse.retired_images)
-                .into_iter()
-                .partition(|&(bind, _)| bind <= bound);
-            sparse.retired_images = waiting;
-            let (pools, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut sparse.retired)
-                .into_iter()
-                .partition(|(gate, _)| gate.host <= completed && gate.bind <= bound);
-            sparse.retired = waiting;
-            (images, pools)
-        };
+        let (images, pools, _) = self.collect_sparse_due(completed, Vec::new());
         // The images first, which may still be bound to the pools' memory.
-        for (_, image) in images {
+        for image in images {
             self.release_texture(image);
         }
-        for (_, pool) in pools {
-            self.allocator.free(pool.allocation);
+        for allocation in pools {
+            self.allocator.free(allocation);
         }
     }
 
@@ -706,16 +742,24 @@ impl VkHost {
             return Ok(());
         }
         let binder = self.binder()?;
+        let asked = Instant::now();
         let mut submission = self.submission();
-        if signal.is_some() {
+        let lock_wait = asked.elapsed();
+        let mut locked = Instant::now();
+        if signal.is_some() && !submission.pending_transitions.is_empty() {
             // The bind runs beside later work, so the transitions that new
             // images still wait for go ahead of it.
+            drop(submission);
+            submission = self.submission_after_binds(None, None)?.0;
+            // What was waited for is not time the lock was held.
+            locked = Instant::now();
             self.flush_transitions(&mut submission)?;
         }
         let last = submission.timeline.value();
         // What was recorded earlier keeps its order, ahead of the wait; the
         // lock is held on so that nothing recorded meanwhile waits with it.
         let mut sparse = self.sparse_state();
+        sparse.map_lock_micros += u64::try_from(lock_wait.as_micros()).unwrap_or(u64::MAX);
         sparse.flush(binder, last);
         let fenced = SubmitDesc {
             command_lists: &[],
@@ -724,13 +768,29 @@ impl VkHost {
         };
         // The fences are checked as a submission's, before anything changes.
         let device = &self.context.device;
-        let (wait, signalled) = self.fences_read().plan_fences(
+        let device_lost = std::cell::Cell::new(false);
+        let (wait, signalled) = match self.fences_read().plan_fences(
             &fenced,
             |semaphore| {
-                unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(vk_error)
+                unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(|e| {
+                    if e == vk::Result::ERROR_DEVICE_LOST {
+                        device_lost.set(true);
+                    }
+                    vk_error(e)
+                })
             },
             self.max_fence_step,
-        )?;
+        ) {
+            Ok(planned) => planned,
+            Err(err) => {
+                drop(sparse);
+                drop(submission);
+                if device_lost.get() {
+                    self.report_device_lost("update_tile_mappings");
+                }
+                return Err(err);
+            }
+        };
         let (changes, freed) = sparse.table.apply(mappings)?;
         let waits: Vec<_> = wait.into_iter().collect();
         match signal.zip(signalled) {
@@ -748,22 +808,93 @@ impl VkHost {
             }
         }
         self.fences_write().submitted_fences(&fenced, last);
+        sparse.map_held_micros += u64::try_from(locked.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(())
     }
 
-    /// Issue every recorded change and wait until the queue has taken all that
-    /// submissions wait for. The caller holds `submission`.
-    pub(super) fn flush_binds(&self, submission: &mut Submission) -> GpuResult<()> {
+    /// Hand every recorded change to the bind thread. The caller holds
+    /// `submission`.
+    pub(super) fn push_binds(&self, submission: &Submission) {
+        if let Some(binder) = &self.binder {
+            self.sparse_state()
+                .flush(binder, submission.timeline.value());
+        }
+    }
+
+    /// `submission`, taken once the bind queue has every job that a submission
+    /// made now has to follow: the recorded changes that submissions wait for,
+    /// and the jobs that signal `wait` and `signal`. No submission then waits
+    /// for a value that nothing will signal.
+    ///
+    /// The wait for the bind thread is made without the lock, so that no other
+    /// submission or present stands behind a driver that is slow to take a
+    /// bind. One that another thread makes meanwhile goes first, which no
+    /// order forbids: the two calls overlap. Also returns the job that signals
+    /// `signal`, which the submission's own signal has to wait for.
+    pub(super) fn submission_after_binds(
+        &self,
+        wait: Option<FenceId>,
+        signal: Option<FenceId>,
+    ) -> GpuResult<(MutexGuard<'_, Submission>, Option<u64>)> {
         let Some(binder) = &self.binder else {
-            return Ok(());
+            return Ok((self.submission(), None));
         };
         // One attempt at whatever failed before this call, not more.
         let failures = binder.failures();
-        self.sparse_state()
-            .flush(binder, submission.timeline.value());
-        binder
-            .wait_ordered(failures)
-            .map_err(|error| self.map_vk_error("bind_sparse", error))
+        let mut held_since = None;
+        // Taken on the first round: what is mapped while this call waits is
+        // concurrent with it, and a thread that keeps mapping would hold the
+        // call back for ever if each round asked for that too.
+        let mut target = None;
+        loop {
+            let submission = self.submission();
+            let (wait_job, signal_job, metadata_job) = {
+                let mut sparse = self.sparse_state();
+                sparse.flush(binder, submission.timeline.value());
+                let job = |fence: Option<FenceId>| {
+                    fence.and_then(|fence| sparse.bind_signals.get(&fence).copied())
+                };
+                (job(wait), job(signal), sparse.metadata_job)
+            };
+            let target =
+                *target.get_or_insert_with(|| binder.ordered_queued().max(wait_job.unwrap_or(0)));
+            // Two are asked for anew: the job the submission's own signal
+            // waits for on the queue, and the one that readies a new image,
+            // whose first transition may go with this submission.
+            let needed = target.max(signal_job.unwrap_or(0)).max(metadata_job);
+            if binder.submitted() >= needed {
+                if let Some(since) = held_since {
+                    binder.held_back(Instant::elapsed(&since));
+                }
+                return Ok((submission, signal_job));
+            }
+            drop(submission);
+            held_since.get_or_insert_with(Instant::now);
+            binder
+                .wait_submitted(needed, failures)
+                .map_err(|error| self.map_vk_error("bind_sparse", error))?;
+        }
+    }
+
+    pub(super) fn sparse_timing_stats_now(&self) -> GpuResult<SparseTimingStats> {
+        self.require_sparse_textures()?;
+        let times = self
+            .binder
+            .as_ref()
+            .map(|binder| binder.times())
+            .unwrap_or_default();
+        let mut stats = SparseTimingStats::default();
+        stats.bind_calls = times.calls;
+        stats.bind_call_micros = times.call_micros;
+        stats.bind_call_micros_max = times.call_micros_max;
+        stats.bind_queue_lock_micros = times.queue_lock_micros;
+        let sparse = self.sparse_state();
+        stats.map_lock_micros = sparse.map_lock_micros;
+        stats.map_held_micros = sparse.map_held_micros;
+        stats.held = times.held;
+        stats.held_micros = times.held_micros;
+        stats.held_micros_max = times.held_micros_max;
+        Ok(stats)
     }
 
     pub(super) fn sparse_memory_stats_now(&self) -> GpuResult<SparseMemoryStats> {

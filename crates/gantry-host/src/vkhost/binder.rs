@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 #[cfg(test)]
@@ -78,10 +79,20 @@ struct State {
     stop: bool,
     /// Entries of the binds the queue has taken.
     binds: u64,
+    times: Times,
     /// The semaphores of jobs that may not have run yet, which keeps them.
     alive: Vec<(u64, Vec<Arc<OwnedSemaphore>>)>,
     #[cfg(test)]
     fail_binds: u32,
+    /// The next bind starts when this says so, and every bind takes this much
+    /// longer, as with a slow driver.
+    #[cfg(test)]
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+    #[cfg(test)]
+    delay: std::time::Duration,
+    /// Threads in [`Jobs::wait_submitted`].
+    #[cfg(test)]
+    waiting: u32,
     #[cfg(test)]
     issued: Vec<TileBind>,
 }
@@ -95,8 +106,24 @@ impl State {
     }
 }
 
-/// Hands the job that signals a value to the queue.
-type Bind = Box<dyn Fn(u64, &BindJob) -> Result<(), vk::Result> + Send + Sync>;
+/// Where the bind thread's time went, and that of whoever waited for it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Times {
+    pub(super) calls: u64,
+    pub(super) call_micros: u64,
+    pub(super) call_micros_max: u64,
+    pub(super) queue_lock_micros: u64,
+    pub(super) held: u64,
+    pub(super) held_micros: u64,
+    pub(super) held_micros_max: u64,
+}
+
+fn micros(time: Duration) -> u64 {
+    u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Hands the job that signals a value to the queue, and says how long it waited for the queue.
+type Bind = Box<dyn Fn(u64, &BindJob) -> Result<Duration, vk::Result> + Send + Sync>;
 
 struct Shared {
     bind: Bind,
@@ -141,15 +168,34 @@ impl Shared {
             }
             #[cfg(not(test))]
             let injected = false;
+            #[cfg(test)]
+            let (gate, delay) = (state.gate.take(), state.delay);
             drop(state);
+            let started = Instant::now();
+            #[cfg(test)]
+            {
+                // A test that never opens it still ends.
+                if let Some(gate) = gate {
+                    let _ = gate.recv_timeout(Duration::from_secs(20));
+                }
+                std::thread::sleep(delay);
+            }
             let result = if injected {
                 Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
             } else {
                 (self.bind)(value, &job)
             };
+            let took = started.elapsed();
             state = self.state();
+            let queue_wait = *result.as_ref().unwrap_or(&Duration::ZERO);
+            let call = micros(took.saturating_sub(queue_wait));
+            let times = &mut state.times;
+            times.calls += 1;
+            times.call_micros += call;
+            times.call_micros_max = times.call_micros_max.max(call);
+            times.queue_lock_micros += micros(queue_wait);
             match result {
-                Ok(()) => {
+                Ok(_) => {
                     state.submitted = value;
                     state.binds += job.entries;
                     #[cfg(test)]
@@ -226,9 +272,12 @@ impl Jobs {
         value
     }
 
-    /// Let one held job go, and try a failed one again.
+    /// Let one held job go, and try a failed one again (unless the device is lost).
     pub(super) fn submitted_work(&self) {
         let mut state = self.shared.state();
+        if state.failed > 0 && state.error == vk::Result::ERROR_DEVICE_LOST {
+            return;
+        }
         if let Some((_, job)) = state.jobs.iter_mut().find(|(_, job)| job.held) {
             job.held = false;
         }
@@ -245,16 +294,29 @@ impl Jobs {
 
     /// Wait until the queue has taken every job up to `value`, or until an
     /// attempt has failed since [`Binder::failures`] returned `failures`. A
-    /// job that failed before then is tried again.
+    /// job that failed before then is tried again (except after device loss).
     pub(super) fn wait_submitted(&self, value: u64, failures: u64) -> Result<(), vk::Result> {
         let mut state = self.shared.state();
         if state.submitted >= value {
             return Ok(());
         }
+        if state.failed > 0 && state.error == vk::Result::ERROR_DEVICE_LOST {
+            return Err(vk::Result::ERROR_DEVICE_LOST);
+        }
         state.release(value);
         self.shared.work.notify_one();
+        #[cfg(test)]
+        {
+            state.waiting += 1;
+        }
         while state.submitted < value {
-            if state.failed > failures {
+            if state.failed > failures
+                || (state.failed > 0 && state.error == vk::Result::ERROR_DEVICE_LOST)
+            {
+                #[cfg(test)]
+                {
+                    state.waiting -= 1;
+                }
                 return Err(state.error);
             }
             if state.stalled {
@@ -267,10 +329,15 @@ impl Jobs {
                 .wait(state)
                 .unwrap_or_else(|poison| poison.into_inner());
         }
+        #[cfg(test)]
+        {
+            state.waiting -= 1;
+        }
         Ok(())
     }
 
     /// Wait until the queue has taken every job submissions have to wait for.
+    #[cfg(test)]
     pub(super) fn wait_ordered(&self, failures: u64) -> Result<(), vk::Result> {
         let ordered = self.shared.state().ordered_queued;
         self.wait_submitted(ordered, failures)
@@ -279,6 +346,25 @@ impl Jobs {
     /// The value of the newest job the queue has taken.
     pub(super) fn submitted(&self) -> u64 {
         self.shared.state().submitted
+    }
+
+    /// The value of the newest job that submissions have to wait for, queued or taken.
+    pub(super) fn ordered_queued(&self) -> u64 {
+        self.shared.state().ordered_queued
+    }
+
+    /// Count a caller that was held back for `time` until the queue had a job.
+    pub(super) fn held_back(&self, time: Duration) {
+        let time = micros(time);
+        let times = &mut self.shared.state().times;
+        times.held += 1;
+        times.held_micros += time;
+        times.held_micros_max = times.held_micros_max.max(time);
+    }
+
+    /// Where the time went so far.
+    pub(super) fn times(&self) -> Times {
+        self.shared.state().times
     }
 
     /// The value of the newest job.
@@ -306,6 +392,24 @@ impl Jobs {
     #[cfg(test)]
     pub(super) fn fail_next(&self, count: u32) {
         self.shared.state().fail_binds = count;
+    }
+
+    /// Keep the next bind from the queue until the returned sender sends.
+    #[cfg(test)]
+    pub(super) fn hold_next(&self) -> std::sync::mpsc::Sender<()> {
+        let (open, gate) = std::sync::mpsc::channel();
+        self.shared.state().gate = Some(gate);
+        open
+    }
+
+    #[cfg(test)]
+    pub(super) fn delay_each(&self, delay: Duration) {
+        self.shared.state().delay = delay;
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> u32 {
+        self.shared.state().waiting
     }
 
     #[cfg(test)]
@@ -402,7 +506,7 @@ impl BindQueue {
 }
 
 impl BindQueue {
-    fn bind(&self, value: u64, job: &BindJob) -> Result<(), vk::Result> {
+    fn bind(&self, value: u64, job: &BindJob) -> Result<Duration, vk::Result> {
         let levels: Vec<vk::SparseImageMemoryBindInfo<'_>> = job
             .images
             .iter()
@@ -470,10 +574,12 @@ impl BindQueue {
         // other ranges of the same resource while a bind operation is
         // executing." `update_tile_mappings_fenced` passes the first on to its
         // caller.
+        let asked = Instant::now();
         let _queue = self
             .lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let queue_wait = asked.elapsed();
         // SAFETY: the host keeps every image, memory and semaphore of a job
         // until the bind timeline passes its value, and the queue is used
         // under its lock.
@@ -487,7 +593,7 @@ impl BindQueue {
             let fence = fence.map(|(fence, at)| (Arc::clone(fence), *at));
             self.relay(value, fence, late);
         }
-        Ok(())
+        Ok(queue_wait)
     }
 }
 
@@ -569,13 +675,19 @@ impl Binder {
         &self.queue_lock
     }
 
-    /// The bind timeline's value: every job up to it has run.
-    pub(super) fn completed(&self) -> u64 {
+    /// The bind timeline's value: every job up to it has run, propagating any
+    /// Vulkan error (such as `VK_ERROR_DEVICE_LOST`) so callers can report it.
+    pub(super) fn poll_completed(&self) -> Result<u64, vk::Result> {
         // SAFETY: the semaphore lives as long as this binder.
-        let completed =
-            unsafe { self.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let completed = unsafe { self.device.get_semaphore_counter_value(self.timeline) }?;
         self.jobs.ran(completed);
-        completed
+        Ok(completed)
+    }
+
+    /// The bind timeline's value: every job up to it has run.
+    #[cfg(test)]
+    pub(super) fn completed(&self) -> u64 {
+        self.poll_completed().unwrap_or(0)
     }
 
     /// Wait until the bind timeline has `value`, a job the queue has taken.
@@ -590,20 +702,22 @@ impl Binder {
 
     /// [`Jobs::stop`], then wait for the binds the queue took. What they name
     /// may be released after this and a `vkDeviceWaitIdle`.
-    pub(super) fn stop(&mut self) {
+    pub(super) fn stop(&mut self) -> Result<(), vk::Result> {
         self.jobs.stop();
-        // A lost device runs nothing any more.
-        let _ = self.wait_ran(self.jobs.submitted());
+        // A lost device runs nothing any more; return the Vulkan result so
+        // `VkHost::drop` can report `ERROR_DEVICE_LOST` before touching the device.
+        let res = self.wait_ran(self.jobs.submitted());
         #[cfg(test)]
         if let Some(newest) = self.lag.newest.lock().unwrap().take() {
             newest.join().unwrap();
         }
+        res
     }
 }
 
 impl Drop for Binder {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
         self.jobs.shared.state().alive.clear();
         // SAFETY: the thread is gone and its binds have run.
         unsafe {

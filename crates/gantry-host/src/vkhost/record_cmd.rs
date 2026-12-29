@@ -19,7 +19,7 @@ use super::commands::{
     check_barriers_with_separate, check_copy, check_fill_buffer, Begin, Checked, List, ListState,
     Retired, SignalPath, Used, WRONG_KIND,
 };
-use super::device::{allocation_error, vk_error};
+use super::device::vk_error;
 use super::draws::{PASS_STILL_OPEN, TRANSFER_IN_PASS};
 use super::execution::plan as plan_global_barriers;
 use super::pool_cache::{PoolKey, CMD_BARRIER_BYTES, CMD_BASE_BYTES};
@@ -478,14 +478,18 @@ impl VkHost {
             block_staging_plan(&src_desc, &dst_desc, &regions)
         };
         if let Some(plan) = staging_plan {
-            let staging = self
-                .allocator
-                .create_staging_buffer(
-                    plan.size,
-                    vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-                    MemoryKind::Device,
-                )
-                .map_err(|error| allocation_error(&error))?;
+            let staging = match self.allocator.create_staging_buffer(
+                plan.size,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryKind::Device,
+            ) {
+                Ok(staging) => staging,
+                Err(error) => {
+                    drop(textures);
+                    drop(entry);
+                    return Err(self.map_allocation_error("copy_texture_staging", &error));
+                }
+            };
             let (out, back): (Vec<_>, Vec<_>) = plan.regions.into_iter().unzip();
             let copy_count = (out.len() + back.len()) as u64;
             let barrier = vk::BufferMemoryBarrier2::default()
@@ -532,8 +536,8 @@ impl VkHost {
     }
 
     pub(super) fn create_fence_now(&self, initial_value: u64) -> GpuResult<FenceId> {
-        let semaphore =
-            timeline_semaphore(&self.context.device, initial_value).map_err(vk_error)?;
+        let semaphore = timeline_semaphore(&self.context.device, initial_value)
+            .map_err(|err| self.map_vk_error("create_fence", err))?;
         let owned = Arc::new(OwnedSemaphore::new(self.context.device.clone(), semaphore));
         Ok(self.fences_write().create_fence(owned, initial_value))
     }
@@ -608,7 +612,7 @@ impl VkHost {
                             }
                             vk_error(e)
                         })?;
-                        submission.timeline.commit(timeline_value);
+                        self.commit_timeline(&mut submission, timeline_value);
                         Ok(Some(timeline_value))
                     }
                 },
@@ -654,10 +658,11 @@ impl VkHost {
 
     /// Whether every object the locked lists use is still live. Takes the
     /// table locks only when an epoch moved since a list was last checked.
+    /// Uses `SeqCst` on `buf_destroy_epoch` to pair with `SubmitBufferGate`.
     fn verify_lists_still_live(&self, lists: &[MutexGuard<'_, VkListEntry>]) -> GpuResult<()> {
         let epochs = (
             self.destroy_epoch.load(Ordering::Acquire),
-            self.buf_destroy_epoch.load(Ordering::Acquire),
+            self.buf_destroy_epoch.load(Ordering::SeqCst),
             self.range_epoch.load(Ordering::Acquire),
         );
         if lists.iter().all(|entry| entry.list.is_verified_at(epochs)) {
@@ -777,6 +782,15 @@ impl VkHost {
                 };
                 (sem, counter)
             });
+            let pre_query_lost = wait_hint
+                .as_ref()
+                .is_some_and(|(_, res)| *res == Err(vk::Result::ERROR_DEVICE_LOST))
+                || signal_hint
+                    .as_ref()
+                    .is_some_and(|(_, res)| *res == Err(vk::Result::ERROR_DEVICE_LOST));
+            if pre_query_lost {
+                self.report_device_lost("submit");
+            }
             (wait_hint, signal_hint)
         } else {
             (None, None)
@@ -802,17 +816,33 @@ impl VkHost {
         //    so a subsequent `wait_idle` observes them.
         let fence_device_lost = std::cell::Cell::new(false);
         let submit_result: Result<u64, vk::Result> = {
-            let mut submission = self.submission();
+            // Every recorded tile mapping runs before this submission, which
+            // may use any of those textures, and a wait for a fence that a bind
+            // signals goes to the queue after the bind does. A signal of one
+            // waits for the bind's signal (`behind`). The wait for the bind
+            // thread is made before `submission` is held.
+            let (mut submission, behind) = self.submission_after_binds(
+                desc.wait.map(|wait| wait.fence),
+                desc.signal.map(|signal| signal.fence),
+            )?;
+            // Close the TOCTOU window between `verify_lists_still_live` and
+            // `vkQueueSubmit2` for buffers without holding `buffers` across the
+            // submit: `destroy_buffer` / `destroy_on_unmap` waits on this gate
+            // only if it actually races with this window.
+            let buf_gate = (!desc.command_lists.is_empty()).then(|| self.buf_submit_gate.enter());
             // A destroy on another thread may have run between the check in
             // phase 1 and this lock. It retires its object against the last
             // committed value, which does not cover this submission, so the
             // object could go while the queue still reads it. A destroy of an
             // object that retires against the timeline holds this lock, so for
-            // those a second look here is final. Buffers and swapchain images
-            // go at once and without it: their owner must not destroy them
-            // while a submission that names them is being made. The look costs
-            // three loads unless something was destroyed meanwhile.
+            // those a second look here is final. Buffers are guarded across
+            // `[verify_lists_still_live .. vkQueueSubmit2]` by `buf_gate` (post-
+            // submit GPU lifetime remains the caller's contract), and swapchain
+            // images leave `self.textures` under this lock before resize/destroy
+            // waits. The look costs three loads unless something was destroyed
+            // meanwhile.
             if let Err(err) = self.verify_lists_still_live(guards.as_slice()) {
+                drop(buf_gate);
                 drop(submission);
                 drop(guards);
                 return Err(err);
@@ -837,6 +867,7 @@ impl VkHost {
                 ) {
                     Ok(planned) => planned,
                     Err(err) => {
+                        drop(buf_gate);
                         drop(submission);
                         drop(guards);
                         if fence_device_lost.get() {
@@ -848,32 +879,15 @@ impl VkHost {
             } else {
                 (None, None)
             };
-            // A wait for a fence that a bind signals goes to the queue after the
-            // bind does. A signal of one waits for the bind's signal.
-            //
-            // (#62) Every recorded tile mapping and every queued initial
-            // transition runs before this submission, which may use any of
-            // those textures. A failure aborts the submit before anything is
-            // marked submitted.
-            let ready = desc
-                .wait
-                .map_or(Ok(None), |wait| self.bind_behind_fence(wait.fence))
-                .and_then(|_| {
-                    desc.signal
-                        .map_or(Ok(None), |signal| self.bind_behind_fence(signal.fence))
-                })
-                .and_then(|behind| {
-                    self.flush_transitions(&mut submission)?;
-                    Ok(behind)
-                });
-            let behind = match ready {
-                Ok(behind) => behind,
-                Err(err) => {
-                    drop(submission);
-                    drop(guards);
-                    return Err(err);
-                }
-            };
+            // (#62) Every queued initial transition runs before this
+            // submission, which may use any of those textures. A failure aborts
+            // the submit before anything is marked submitted.
+            if let Err(err) = self.flush_transitions(&mut submission) {
+                drop(buf_gate);
+                drop(submission);
+                drop(guards);
+                return Err(err);
+            }
             let semaphore_info = |semaphore, value| {
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(semaphore)
@@ -905,9 +919,11 @@ impl VkHost {
                 .wait_semaphore_infos(&waits_buf[..waits_len])
                 .command_buffer_infos(cmd_infos.as_slice())
                 .signal_semaphore_infos(&signals_buf[..signals_len]);
-            match self.queue_submit(info) {
+            let queue_res = self.queue_submit(info);
+            drop(buf_gate);
+            match queue_res {
                 Ok(()) => {
-                    submission.timeline.commit(value);
+                    self.commit_timeline(&mut submission, value);
                     if let Some(binder) = &self.binder {
                         binder.submitted_work();
                     }
@@ -1000,15 +1016,30 @@ impl VkHost {
         // vkDeviceWaitIdle synchronises every queue of the device, so it runs
         // under the queue lock, and under `submission` so no submission is
         // made meanwhile.
-        let mut submission = self.submission();
+        //
+        // Fenced binds are work too, held ones included: the bind thread gets
+        // those made by now to the queue first, without `submission`.
+        let mut queued = None;
+        let mut submission = loop {
+            let submission = self.submission_after_binds(None, None)?.0;
+            let Some(binder) = &self.binder else {
+                break submission;
+            };
+            // What is mapped from here on is concurrent with this call.
+            let target = *queued.get_or_insert_with(|| binder.queued());
+            if binder.submitted() >= target {
+                break submission;
+            }
+            drop(submission);
+            binder
+                .wait_submitted(target, binder.failures())
+                .map_err(|error| self.map_vk_error("bind_sparse", error))?;
+        };
         // (#62) Queued initial transitions are submitted work the wait covers.
         self.flush_transitions(&mut submission)?;
-        // Fenced binds are work too, held ones included.
-        if let Some(binder) = &self.binder {
-            let queued = binder.queued();
+        if let (Some(binder), Some(queued)) = (&self.binder, queued) {
             binder
-                .wait_submitted(queued, binder.failures())
-                .and_then(|()| binder.wait_ran(queued))
+                .wait_ran(queued)
                 .map_err(|error| self.map_vk_error("bind_sparse", error))?;
         }
         if let Err(err) = self.device_idle() {

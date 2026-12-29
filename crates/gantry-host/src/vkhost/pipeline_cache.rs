@@ -377,7 +377,8 @@ impl VkHost {
         // `vkGetPipelineCacheData` contract guarantees that on `VK_SUCCESS` it
         // writes at most the caller-supplied `*pDataSize` bytes into `pData`
         // and updates `*pDataSize` to the number of initialized bytes written.
-        let data = unsafe { read_pipeline_cache_data(query_size, fill_data) }?;
+        let data = unsafe { read_pipeline_cache_data(query_size, fill_data) }
+            .map_err(|err| self.note_gpu_error("pipeline_cache_data", err))?;
         self.metrics.finish_cache_fetch(generation);
         Ok(data)
     }
