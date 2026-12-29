@@ -22,8 +22,13 @@ pub(super) use sample::{BvhSampleIds, bvh_sample_parameter_types, collect_bvh_sa
 
 use super::*;
 
-/// Number of `NoContraction` float ops in the box half of the BVH helper
-/// (3 axes × 2 bounds × (`OpFAdd` + `OpFMul`) = 12).
+/// GLSL.std.450 opcodes used by the `NativeFloatPreserve` BVH lowering.
+pub(super) const GLSL_F_MIN: u32 = 37;
+pub(super) const GLSL_F_MAX: u32 = 40;
+pub(super) const GLSL_UNPACK_HALF_2X16: u32 = 62;
+
+/// Number of `NoContraction` float ops per child in the box half of the BVH
+/// helper (3 axes × 2 bounds × (`OpFSub` + `OpFMul`) = 12).
 pub(super) const BVH_BOX_NO_CONTRACTION: usize = 12;
 
 /// Number of `NoContraction` float ops in the triangle half of the BVH helper
@@ -31,8 +36,61 @@ pub(super) const BVH_BOX_NO_CONTRACTION: usize = 12;
 /// + 5 distance ops + 1 extent bound mul = 43).
 pub(super) const BVH_TRI_NO_CONTRACTION: usize = 43;
 
-/// Total number of `NoContraction` float ops in the shared BVH helper.
-pub(super) const BVH_NO_CONTRACTION_COUNT: usize = BVH_BOX_NO_CONTRACTION + BVH_TRI_NO_CONTRACTION;
+/// Whether a box node can be read once as 16-byte-aligned 128-bit vectors
+/// (`uvec4` child pointers at offset 0; `box32` six `vec4<f32>` at offsets
+/// `16..112`; `box16` three `uvec4` at offsets `16..64`).
+///
+/// Requires `BvhAddressMode::Direct` (so `node_addr = (base_40 << 8) +
+/// (gran_idx << granule_shift)` is statically a multiple of 16 whenever
+/// `granule_shift >= 4`; `GuestVaHook` returns an opaque host address whose
+/// alignment is not statically known) and the standard GFX10 contiguous node
+/// offsets.
+pub(super) fn box_uses_vec4_loads(spec: ResolvedBvhSpec, address_mode: BvhAddressMode) -> bool {
+    address_mode == BvhAddressMode::Direct
+        && spec.granule_shift >= 4
+        && spec.box16_child_offsets == [0, 4, 8, 12]
+        && spec.box16_bounds_offsets == [16, 28, 40, 52]
+        && spec.box32_child_offsets == [0, 4, 8, 12]
+        && spec.box32_bounds_offsets == [16, 40, 64, 88]
+}
+
+/// Whether a triangle node can be read once as four 16-byte-aligned 128-bit
+/// `uvec4` vectors at offsets `0, 16, 32, 48`.
+pub(super) fn tri_uses_vec4_loads(spec: ResolvedBvhSpec, address_mode: BvhAddressMode) -> bool {
+    address_mode == BvhAddressMode::Direct
+        && spec.granule_shift >= 4
+        && spec.tri_vertex_offsets == [0, 12, 24, 36, 48]
+        && spec.tri_id_offset == 60
+}
+
+/// Reserved `NoContraction` result IDs for the shared BVH helper.
+///
+/// `CheckedPortable` (and `NativeFloatPreserve` when 16-byte-aligned vector
+/// loads are unavailable) uses `box_first` (12 IDs) inside the 4-child loop and
+/// leaves `box_unrolled` as `None`. When `NativeFloatPreserve` reads a box node
+/// once as 128-bit vectors and tests the 4 children unrolled, children `1..4`
+/// use `box_unrolled` (36 IDs).
+#[derive(Clone, Copy)]
+pub(in crate::spirv::emit_stage) struct BvhNoContractionIds {
+    pub(super) box_first: [u32; BVH_BOX_NO_CONTRACTION],
+    pub(super) tri: [u32; BVH_TRI_NO_CONTRACTION],
+    pub(super) box_unrolled: Option<[u32; BVH_BOX_NO_CONTRACTION * 3]>,
+}
+
+impl BvhNoContractionIds {
+    pub(super) fn box_child(&self, child: usize) -> &[u32] {
+        if child == 0 {
+            &self.box_first
+        } else {
+            let extra = self
+                .box_unrolled
+                .as_ref()
+                .expect("unrolled box NoContraction IDs");
+            let start = (child - 1) * BVH_BOX_NO_CONTRACTION;
+            &extra[start..start + BVH_BOX_NO_CONTRACTION]
+        }
+    }
+}
 
 /// Validated, concrete copy of a complete [`BvhSpec`] ready for codegen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +247,7 @@ pub(super) struct BvhHelperIds {
     pub(super) function: u32,
     pub(super) function_type: u32,
     pub(super) result_struct: u32,
-    pub(super) no_contraction: [u32; BVH_NO_CONTRACTION_COUNT],
+    pub(super) no_contraction: BvhNoContractionIds,
     pub(super) va_hook: Option<BvhVaHookIds>,
     pub(super) telem_add_fn: Option<u32>,
     pub(super) samples: Option<BvhSampleIds>,
@@ -212,6 +270,7 @@ pub(super) fn program_uses_bvh(program: &Program) -> bool {
 /// is active so non-BVH modules remain byte-identical.
 pub(super) fn collect_bvh_constants(
     spec: ResolvedBvhSpec,
+    float_mode: BvhFloatMode,
     u32_bits: &mut Vec<u32>,
     f32_bits: &mut Vec<u32>,
     u64_bits: &mut Vec<u64>,
@@ -294,6 +353,12 @@ pub(super) fn collect_bvh_constants(
         u64::from(spec.tri_id_offset),
         1u64 << 48,
     ]);
+
+    if float_mode == BvhFloatMode::NativeFloatPreserve {
+        u32_bits.extend([0x0080_0000, 0x3000_0000, 0x7F00_0000]);
+        f32_bits.extend([0x0000_0000, 0x7F80_0000]);
+        u64_bits.extend([64, 80, 96]);
+    }
 }
 
 impl StageEmit<'_> {
@@ -557,28 +622,61 @@ impl StageEmit<'_> {
         let extent = a[base + 1];
         let orig = [a[base + 2], a[base + 3], a[base + 4]];
         let (dir, inv) = if a16 {
-            let half_u32 =
-                |writer: &mut Writer, word: u32, high: bool| -> Result<u32, ShaderError> {
-                    let f = self.half_to_f32(writer, word, high, offset)?;
-                    let bits = writer.id();
-                    writer.op(OP_BITCAST, &[self.u32_type, bits, f]);
-                    Ok(bits)
-                };
             let w0 = a[base + 5];
             let w1 = a[base + 6];
             let w2 = a[base + 7];
-            (
-                [
-                    half_u32(writer, w0, false)?,
-                    half_u32(writer, w0, true)?,
-                    half_u32(writer, w1, false)?,
-                ],
-                [
-                    half_u32(writer, w1, true)?,
-                    half_u32(writer, w2, false)?,
-                    half_u32(writer, w2, true)?,
-                ],
-            )
+            // Step 1: in NativeFloatPreserve without ray-sample recording,
+            // UnpackHalf2x16 matches half_to_f32 on every finite normal,
+            // f16 subnormal (exact normal f32 >= 2^-24), +/-0.0, and +/-Inf;
+            // any f16 NaN payload is rejected by ray_bad / t12_bad (or unread
+            // for non-dominant inv) and can never reach an output. When ray
+            // sample recording is active, dir/inv words are written verbatim
+            // into the sample buffer and checksummed, so keep half_to_f32 so
+            // NaN payloads stay canonical.
+            if self.bvh_float_mode == BvhFloatMode::NativeFloatPreserve && helper.samples.is_none()
+            {
+                let v2f = self.v2float_type.expect("v2float for BVH UnpackHalf2x16");
+                let unpack_pair = |writer: &mut Writer, word: u32| -> (u32, u32) {
+                    let pair = writer.id();
+                    writer.op(
+                        OP_EXT_INST,
+                        &[v2f, pair, self.glsl, GLSL_UNPACK_HALF_2X16, word],
+                    );
+                    let f0 = writer.id();
+                    writer.op(OP_COMPOSITE_EXTRACT, &[self.f32_type, f0, pair, 0]);
+                    let f1 = writer.id();
+                    writer.op(OP_COMPOSITE_EXTRACT, &[self.f32_type, f1, pair, 1]);
+                    let b0 = writer.id();
+                    writer.op(OP_BITCAST, &[self.u32_type, b0, f0]);
+                    let b1 = writer.id();
+                    writer.op(OP_BITCAST, &[self.u32_type, b1, f1]);
+                    (b0, b1)
+                };
+                let (d0, d1) = unpack_pair(writer, w0);
+                let (d2, i0) = unpack_pair(writer, w1);
+                let (i1, i2) = unpack_pair(writer, w2);
+                ([d0, d1, d2], [i0, i1, i2])
+            } else {
+                let half_u32 =
+                    |writer: &mut Writer, word: u32, high: bool| -> Result<u32, ShaderError> {
+                        let f = self.half_to_f32(writer, word, high, offset)?;
+                        let bits = writer.id();
+                        writer.op(OP_BITCAST, &[self.u32_type, bits, f]);
+                        Ok(bits)
+                    };
+                (
+                    [
+                        half_u32(writer, w0, false)?,
+                        half_u32(writer, w0, true)?,
+                        half_u32(writer, w1, false)?,
+                    ],
+                    [
+                        half_u32(writer, w1, true)?,
+                        half_u32(writer, w2, false)?,
+                        half_u32(writer, w2, true)?,
+                    ],
+                )
+            }
         } else {
             (
                 [a[base + 5], a[base + 6], a[base + 7]],

@@ -41,7 +41,7 @@ pub(super) struct ReservedHeader {
     pub(super) atomic64_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
     pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
     pub(super) legacy_mul_product: Option<u32>,
-    pub(super) bvh_no_contraction: Option<[u32; bvh::BVH_NO_CONTRACTION_COUNT]>,
+    pub(super) bvh_no_contraction: Option<bvh::BvhNoContractionIds>,
     pub(super) bvh_va_hook_fn: Option<u32>,
     pub(super) bvh_sample_state_var: Option<u32>,
     pub(super) decorated_slot_ids: BTreeSet<u32>,
@@ -635,7 +635,18 @@ pub(super) fn reserve_and_write_header(
         }
     }
 
-    let bvh_no_contraction = setup.bvh_spec.map(|_| std::array::from_fn(|_| writer.id()));
+    let bvh_no_contraction = setup.bvh_spec.map(|spec| {
+        let box_first = std::array::from_fn(|_| writer.id());
+        let tri = std::array::from_fn(|_| writer.id());
+        let box_unrolled = (setup.bvh_float_mode == BvhFloatMode::NativeFloatPreserve
+            && bvh::box_uses_vec4_loads(spec, setup.bvh_address_mode))
+        .then(|| std::array::from_fn(|_| writer.id()));
+        bvh::BvhNoContractionIds {
+            box_first,
+            tri,
+            box_unrolled,
+        }
+    });
     let bvh_va_hook_fn = (setup.bvh_spec.is_some()
         && setup.bvh_address_mode == BvhAddressMode::GuestVaHook)
         .then(|| writer.id());
@@ -979,7 +990,7 @@ struct HeaderDeclarations<'a> {
     storage_slots: &'a BTreeSet<u32>,
     legacy_mads: &'a BTreeMap<(usize, usize), (Option<u32>, u32)>,
     legacy_mul_product: Option<u32>,
-    bvh_no_contraction: Option<&'a [u32; bvh::BVH_NO_CONTRACTION_COUNT]>,
+    bvh_no_contraction: Option<&'a bvh::BvhNoContractionIds>,
     bvh_va_hook_fn: Option<u32>,
     bvh_sample_state_var: Option<u32>,
     bvh_native_float_preserve: bool,
@@ -1579,9 +1590,14 @@ fn write_header(
         }
         writer.op(OP_DECORATE, &[sum, DECORATION_NO_CONTRACTION]);
     }
-    if let Some(nc_ids) = bvh_no_contraction {
-        for &id in nc_ids {
+    if let Some(nc) = bvh_no_contraction {
+        for &id in nc.box_first.iter().chain(&nc.tri) {
             writer.op(OP_DECORATE, &[id, DECORATION_NO_CONTRACTION]);
+        }
+        if let Some(extra) = nc.box_unrolled.as_ref() {
+            for &id in extra {
+                writer.op(OP_DECORATE, &[id, DECORATION_NO_CONTRACTION]);
+            }
         }
     }
 
