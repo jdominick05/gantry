@@ -13,6 +13,9 @@ pub struct Features {
     /// host reports reserved textures only with both.
     pub residency_non_resident_strict: bool,
     pub descriptor_buffer: bool,
+    /// `VK_KHR_pipeline_binary` is enabled, and what the device reports about
+    /// it. `None` where the extension, its feature or maintenance5 is missing.
+    pub pipeline_binaries: Option<crate::pipeline_binary::Properties>,
     pub descriptor_indexing: bool,
     /// `VkPhysicalDeviceVulkan12Features::runtimeDescriptorArray`, needed by
     /// RFC 0005's image and sampler runtime arrays.
@@ -518,6 +521,13 @@ impl PortabilitySubset {
 }
 
 impl Features {
+    /// Whether pipelines should be kept as binaries on this device: it has the
+    /// extension and does not ask applications to leave them in its own cache.
+    pub fn pipeline_binaries_usable(&self) -> bool {
+        self.pipeline_binaries
+            .is_some_and(|properties| !properties.prefers_internal_cache)
+    }
+
     /// The shader stages a pipeline layout or push-constant range of this
     /// device may name: every stage the host builds a pipeline for, plus the
     /// mesh stage where the device enabled it (RFC 0014 section 7.2). A stage

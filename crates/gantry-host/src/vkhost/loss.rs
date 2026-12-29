@@ -56,6 +56,9 @@ pub(super) struct DeviceLossGate {
     atomic: AtomicU8,
     state: Mutex<LossState>,
     done: Condvar,
+    /// Threads that entered the wait, counted under the state lock.
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for DeviceLossGate {
@@ -70,6 +73,8 @@ impl DeviceLossGate {
             atomic: AtomicU8::new(STATE_LIVE),
             state: Mutex::new(LossState::Live),
             done: Condvar::new(),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -135,6 +140,8 @@ impl DeviceLossGate {
                 LossReportOutcome::Reported
             }
             LossState::Reporting => {
+                #[cfg(test)]
+                self.waiters.fetch_add(1, Ordering::Release);
                 let deadline = Instant::now() + timeout;
                 while *guard == LossState::Reporting {
                     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -524,6 +531,12 @@ mod tests {
             let _ = done_tx.send(outcome);
         });
 
+        // The report may end only once the second thread waits for it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.waiters.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "the second thread never waited");
+            thread::yield_now();
+        }
         release_tx.send(()).unwrap();
         let outcome = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(outcome, LossReportOutcome::WaitedForReport);

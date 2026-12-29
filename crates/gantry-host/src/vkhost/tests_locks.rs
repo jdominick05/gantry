@@ -978,12 +978,11 @@ fn memory_stats_return_to_baseline_after_create_destroy_and_failed_creations() {
     // grow, so they are checked by themselves: without a list, every live pool
     // is kept or waits for the GPU.
     let end = host.memory_stats().unwrap();
-    assert_eq!(
-        end.live_command_pools,
-        end.command_pools_cached + end.command_pools_in_flight
-    );
+    assert_eq!(end.command_pools_held, 0);
+    assert_pools_add_up(&end);
     let end = HostMemoryStats {
         live_command_pools: baseline.live_command_pools,
+        command_pools_held: baseline.command_pools_held,
         command_pools_in_flight: baseline.command_pools_in_flight,
         command_pools_cached: baseline.command_pools_cached,
         command_pools_created: baseline.command_pools_created,
@@ -1818,6 +1817,80 @@ fn command_pool_cache_releases_everything_on_device_loss() {
     host.wait_idle().unwrap();
     assert_eq!(host.command_pools_lock().ready_count(), 0);
     assert_eq!(host.command_pools_lock().in_flight_count(), 0);
+
+    host.destroy_fence(done);
+    host.destroy_fence(gate);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+/// Every live pool is behind a list, waits for the GPU or is kept.
+fn assert_pools_add_up(stats: &HostMemoryStats) {
+    assert_eq!(
+        stats.live_command_pools,
+        stats.command_pools_held + stats.command_pools_in_flight + stats.command_pools_cached,
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn a_burst_of_lists_comes_back_down_to_the_cache_bound() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    let burst = 4 * host.pool_cache_limits.max_total_pools.max(1);
+    let gate = host.create_fence(0).unwrap();
+    let done = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    host.fences_write().schedule_for_test(gate, 1);
+
+    let lists: Vec<_> = (0..burst)
+        .map(|_| {
+            let list = host.create_command_list(CommandListKind::Copy).unwrap();
+            host.begin_command_list(list).unwrap();
+            host.end_command_list(list).unwrap();
+            list
+        })
+        .collect();
+    host.submit(
+        &SubmitDesc::new(&lists)
+            .waiting_on(gate, 1)
+            .signalling(done, 1),
+    )
+    .unwrap();
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_held, burst as u64);
+    assert_pools_add_up(&stats);
+
+    // Destroyed before the GPU has run them: their pools wait for it.
+    for list in lists {
+        host.destroy_command_list(list);
+    }
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_held, 0);
+    assert_eq!(stats.command_pools_in_flight, burst as u64);
+    assert_pools_add_up(&stats);
+
+    let signal_info = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+    drop(gate_sem);
+    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
+    host.wait_idle().unwrap();
+    // Any later submission takes the finished pools back.
+    host.submit(&SubmitDesc::new(&[]).signalling(done, 2))
+        .unwrap();
+    host.wait_fence(done, 2, Some(10_000_000_000)).unwrap();
+
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_in_flight, 0);
+    assert!(
+        stats.live_command_pools <= host.pool_cache_limits.max_total_pools as u64,
+        "{stats:?}"
+    );
+    assert_pools_add_up(&stats);
 
     host.destroy_fence(done);
     host.destroy_fence(gate);

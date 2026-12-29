@@ -28,7 +28,10 @@ use super::pipelines::{
     create_compute, create_graphics, push, FirstStage, StaticSamplers, VariantSpec, VkPipeline,
 };
 use super::pool_cache::{CMD_BASE_BYTES, CMD_PUSH_BYTES};
-use super::rect_list::{extract_rect_list_gs_key_and_vs, get_or_create_gs_module};
+use super::rect_list::{
+    extract_rect_list_gs_key_and_vs, get_or_create_gs_module, synthesize_rect_list_gs,
+    RectListStage,
+};
 use super::roots::{
     self, check_sampler_for_device, root_layout, root_layout_ex, BoundPipeline, Pipeline,
     RootLayout, RootState, Signature,
@@ -278,7 +281,7 @@ impl VkHost {
         desc: &GraphicsPipelineDescEx<'_>,
         layout: &RootLayout,
         first: FirstStage<'_>,
-        geometry: Option<vk::ShaderModule>,
+        geometry: Option<&RectListStage>,
         first_texture_set: bool,
         fragment_module: &Module,
         fragment: &[u32],
@@ -360,7 +363,7 @@ impl VkHost {
             .collect();
         let pipeline = create_graphics(
             &self.context.device,
-            self.pipeline_cache,
+            &self.pipelines,
             &self.pipeline_layouts,
             self.context.features.pipeline_stages(),
             &specs,
@@ -490,9 +493,17 @@ impl VkHost {
                     fragment,
                     base.fragment.entry_point,
                 )?;
-                let gs =
-                    get_or_create_gs_module(&self.context.device, &self.rect_list_gs_cache, &key)?;
-                (Some(gs), patched_vs)
+                let geometry = if self.pipelines.inline_shaders() {
+                    RectListStage::Code(synthesize_rect_list_gs(&key))
+                } else {
+                    self.pipelines.module_created();
+                    RectListStage::Module(get_or_create_gs_module(
+                        &self.context.device,
+                        &self.rect_list_gs_cache,
+                        &key,
+                    )?)
+                };
+                (Some(geometry), patched_vs)
             } else {
                 (None, None)
             };
@@ -506,7 +517,7 @@ impl VkHost {
                 desc,
                 &layout,
                 first,
-                geometry,
+                geometry.as_ref(),
                 vertex_module.texture_set,
                 &fragment_module,
                 fragment,
@@ -590,7 +601,7 @@ impl VkHost {
             let set = self.set_layout(module.texture_set)?;
             let payload = create_compute(
                 &self.context.device,
-                self.pipeline_cache,
+                &self.pipelines,
                 &self.pipeline_layouts,
                 self.context.features.pipeline_stages(),
                 words,

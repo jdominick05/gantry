@@ -24,6 +24,7 @@ pub mod graphics;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod pipeline;
+pub mod pipeline_binary;
 pub mod resources;
 pub mod sync;
 pub mod texture;

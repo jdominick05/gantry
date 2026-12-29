@@ -1056,7 +1056,7 @@ impl VkHost {
             if clamp_guard.is_none() {
                 match ClampDispatchPipeline::create(
                     device,
-                    self.pipeline_cache,
+                    &self.pipelines,
                     self.context.features.descriptor_buffer,
                     Some(&self.metrics),
                     &|| self.report_device_lost("dispatch_indirect_ex"),

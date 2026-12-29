@@ -163,6 +163,14 @@ struct RegistrySlot<T> {
 }
 
 impl<K, T> Registry<K, T> {
+    /// The number of values held.
+    pub(crate) fn len(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.value.is_some())
+            .count()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),

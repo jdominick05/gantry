@@ -155,12 +155,19 @@ impl PoolCounters {
     }
 
     /// Fill the command pool fields of `stats`.
-    pub(crate) fn report<P>(&self, cache: &CommandPoolCache<P>, stats: &mut HostMemoryStats) {
+    /// `held` is the number of command lists that exist, one pool each.
+    pub(crate) fn report<P>(
+        &self,
+        cache: &CommandPoolCache<P>,
+        held: u64,
+        stats: &mut HostMemoryStats,
+    ) {
         // Destroyed first: a pool made and destroyed in between must not make
         // the difference negative.
         let destroyed = self.destroyed.load(Ordering::Acquire);
         let created = self.created.load(Ordering::Acquire);
         stats.live_command_pools = created.saturating_sub(destroyed);
+        stats.command_pools_held = held;
         stats.command_pools_in_flight = cache.in_flight.len() as u64;
         stats.command_pools_cached = cache.total_ready_pools as u64;
         stats.command_pools_created = created;
@@ -595,10 +602,11 @@ mod tests {
             live_samplers: 7,
             ..HostMemoryStats::default()
         };
-        counters.report(&cache, &mut stats);
+        counters.report(&cache, 1, &mut stats);
         let expected = HostMemoryStats {
             live_samplers: 7,
             live_command_pools: 4,
+            command_pools_held: 1,
             command_pools_in_flight: 2,
             command_pools_cached: 1,
             command_pools_created: 5,

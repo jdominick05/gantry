@@ -226,6 +226,7 @@ express a request refuses it; nothing is approximated.
 | `Timeout` | a wait did not reach its value in time |
 | `SurfaceLost` | the presentation surface went away |
 | `OutOfDate` | the swapchain no longer matches its surface |
+| `HostClosed` | the host was shut down by its owner; the device is fine |
 
 `VkHost` runs `MockHost`'s checks first, in the mock's order and with the mock's
 reason strings, and only then its own Vulkan-specific refusals. Two hosts

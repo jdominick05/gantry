@@ -155,6 +155,13 @@ pub(crate) fn get_or_create_gs_module(
     Ok(module)
 }
 
+/// The geometry stage of a rect list: a module of the cache, or the code where
+/// stages carry their own.
+pub(crate) enum RectListStage {
+    Module(vk::ShaderModule),
+    Code(Vec<u32>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum RectListScalar {
     F32,

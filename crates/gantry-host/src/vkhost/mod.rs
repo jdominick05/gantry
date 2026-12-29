@@ -231,6 +231,7 @@ use textures::TextureTable;
 pub use textures::{a8_support, A8Hook};
 
 mod a8;
+mod binary_pipelines;
 mod binder;
 mod commands;
 mod device;
@@ -242,6 +243,8 @@ mod loss;
 mod mesh;
 mod metrics;
 mod pipeline_cache;
+mod pipeline_content;
+use binary_pipelines::PipelineMaker;
 mod pipeline_ops;
 mod pipelines;
 mod placed;
@@ -543,6 +546,9 @@ pub struct VkHost {
     /// Host-owned Vulkan pipeline cache shared across graphics, compute, and
     /// internal helper pipelines; destroyed before `Context` drops the device.
     pipeline_cache: vk::PipelineCache,
+    /// Creates every pipeline: into `pipeline_cache`, or from a binary store.
+    /// Its own lock is a leaf.
+    pipelines: PipelineMaker,
     /// Diagnostic status recorded during `pipeline_cache` initialization.
     pipeline_cache_init_status: PipelineCacheInitStatus,
     /// Atomic pipeline-creation metrics.
@@ -787,6 +793,14 @@ impl VkHost {
         let sparse_memory_type = sparse::memory_type(&context, &allocator);
         features.sparse_textures =
             sparse_memory_type.is_some() && context.features.residency_non_resident_strict;
+        // A driver that wants its binaries left in its own cache is not asked
+        // for them.
+        let pipeline_binaries = context
+            .features
+            .pipeline_binaries_usable()
+            .then(|| context.pipeline_binaries())
+            .flatten();
+        features.pipeline_binaries = pipeline_binaries.is_some();
         let timeline = Timeline::new(&context.device)?;
         let timeline_semaphore = timeline.semaphore();
         let (pipeline_cache, pipeline_cache_init_status) =
@@ -1031,6 +1045,7 @@ impl VkHost {
             rect_list_gs_cache: Mutex::new(HashMap::new()),
             pipeline_cache,
             pipeline_cache_init_status,
+            pipelines: PipelineMaker::new(pipeline_cache, pipeline_binaries),
             metrics: PipelineMetrics::new(),
             module_cache: ModuleScanCache::new(),
             pipeline_layouts: Mutex::new(HashMap::new()),
@@ -1142,6 +1157,13 @@ impl HostGpu for VkHost {
         &self.features
     }
 
+    fn set_pipeline_binary_store(
+        &self,
+        store: Arc<dyn gantry_host_api::PipelineBinaryStore>,
+    ) -> GpuResult<()> {
+        self.pipelines.set_store(store)
+    }
+
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
         query_memory_budget_usage(
             &self.context,
@@ -1157,8 +1179,10 @@ impl HostGpu for VkHost {
         let (gs_count, gs_bytes) = rect_list_gs_cache_stats(&self.rect_list_gs_cache);
         stats.cached_shader_modules = gs_count;
         stats.cached_shader_module_spirv_bytes = gs_bytes;
+        // Counted and let go before the pool cache, the leaf lock.
+        let held = self.lists_read().len() as u64;
         self.pool_counters
-            .report(&self.command_pools_lock(), &mut stats);
+            .report(&self.command_pools_lock(), held, &mut stats);
         Some(stats)
     }
 
