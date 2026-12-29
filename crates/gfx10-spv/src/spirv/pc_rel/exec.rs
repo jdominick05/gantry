@@ -1,7 +1,8 @@
-use super::local_consts::compute_dominators;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
+use crate::spirv::dominators::Dominators;
 use crate::spirv::exec::{SaveExecOp, UnlaunchedMaskState, saveexec_op};
+use crate::spirv::work_count::{self, Work};
 use crate::spirv::{inline_bits, is_exec_reg, operands};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -106,7 +107,7 @@ pub(super) struct ExecDom {
     bit_ops: HashMap<Value, ExecBitOp>,
     pub(super) alias: HashMap<Value, Value>,
     pub(super) def_block: HashMap<Value, Option<usize>>,
-    pub(super) dom: Vec<Vec<bool>>,
+    pub(super) dom: Dominators,
     pub(super) cache: HashMap<Value, HashSet<Value>>,
 }
 
@@ -114,7 +115,7 @@ pub(super) fn compute_exec_sub_of(
     defs: &HashMap<Value, ExecDef>,
     alias: &HashMap<Value, Value>,
     def_block: &HashMap<Value, Option<usize>>,
-    dom: &[Vec<bool>],
+    dom: &Dominators,
     target: Value,
 ) -> HashSet<Value> {
     let target_canon = canon_exec(alias, target);
@@ -122,9 +123,7 @@ pub(super) fn compute_exec_sub_of(
     let strictly_dom = |phi_bi: usize| -> bool {
         match target_def_block {
             None => true,
-            Some(db) => {
-                db != phi_bi && phi_bi < dom.len() && db < dom[phi_bi].len() && dom[phi_bi][db]
-            }
+            Some(db) => db != phi_bi && dom.dominates(db, phi_bi),
         }
     };
     let mut in_sub: HashSet<Value> = HashSet::new();
@@ -671,6 +670,18 @@ pub(super) fn compute_nonempty_exec(
                 *cur_exec = next_exec;
             }
         };
+    // The reachable predecessors of each block: an edge set exists only for one of these,
+    // and asking every block for each edge takes the square of the block count.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, block) in program.blocks.iter().enumerate() {
+        if reachable[bi] {
+            for succ in block.exit.successors() {
+                if succ < n {
+                    preds[succ].push(bi);
+                }
+            }
+        }
+    }
     let mut changed = true;
     while changed {
         changed = false;
@@ -729,10 +740,9 @@ pub(super) fn compute_nonempty_exec(
                         did_change = true;
                         let mut next_in: Option<HashSet<ExecState>> =
                             (succ == 0).then(|| entry_set.clone());
-                        for p in 0..n {
-                            if reachable[p]
-                                && let Some(es) = edge_sets.get(&(p, succ))
-                            {
+                        for &p in &preds[succ] {
+                            work_count::count(Work::EdgeSetLookups);
+                            if let Some(es) = edge_sets.get(&(p, succ)) {
                                 match next_in.as_mut() {
                                     None => next_in = Some(es.clone()),
                                     Some(cur) => cur.retain(|v| es.contains(v)),
@@ -746,10 +756,9 @@ pub(super) fn compute_nonempty_exec(
                     if exec_updated {
                         let mut next_exec: Option<Option<ExecState>> =
                             (succ == 0).then_some(entry_exec);
-                        for p in 0..n {
-                            if reachable[p]
-                                && let Some(&ee) = edge_exec.get(&(p, succ))
-                            {
+                        for &p in &preds[succ] {
+                            work_count::count(Work::EdgeSetLookups);
+                            if let Some(&ee) = edge_exec.get(&(p, succ)) {
                                 next_exec = match next_exec {
                                     None => Some(ee),
                                     Some(cur) if cur == ee => Some(cur),
@@ -1007,7 +1016,7 @@ pub(super) fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader
     let mut bit_ops: HashMap<Value, ExecBitOp> = HashMap::new();
     let mut alias: HashMap<Value, Value> = HashMap::new();
     let mut def_block: HashMap<Value, Option<usize>> = HashMap::new();
-    let dom = compute_dominators(program);
+    let dom = Dominators::of(program);
     if !uses_exec {
         return ExecDom {
             defs,

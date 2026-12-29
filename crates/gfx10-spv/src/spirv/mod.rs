@@ -93,6 +93,7 @@
 
 mod alu_spec;
 pub mod bvh_samples;
+mod dominators;
 mod emit_options;
 mod emit_stage;
 mod entry;
@@ -115,6 +116,7 @@ mod tests;
 mod typed_buffer;
 mod wave_reduce;
 mod wide;
+mod work_count;
 mod wqm;
 mod writer;
 

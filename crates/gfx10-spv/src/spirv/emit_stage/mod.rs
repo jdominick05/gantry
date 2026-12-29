@@ -34,7 +34,7 @@ use super::helper_lane::*;
 use super::memory_helpers::*;
 use super::root::{PushSource, StageRoot};
 use super::typed_buffer::{
-    is_runtime_format, mubuf_op, parse_typed_buffer, program_uses_packed_float,
+    ScalarDefs, is_runtime_format, mubuf_op, parse_typed_buffer, program_uses_packed_float,
     program_uses_runtime_add_tid, program_uses_runtime_format, table_row_words, typed_access,
 };
 use super::wqm::*;
@@ -635,6 +635,7 @@ pub(super) fn emit_stage_with_emit_options(
         mesh: decls.mesh.as_ref(),
         mesh_counts: std::cell::Cell::new(None),
         current_site: std::cell::Cell::new((0, 0)),
+        scalar_defs: ScalarDefs::new(program),
     };
 
     emitter.emit_helpers(&mut writer, &decls.helpers, setup.packed_float)?;
@@ -985,6 +986,7 @@ pub(super) struct StageEmit<'a> {
     /// The `(block_idx, inst_idx)` site of the instruction currently being
     /// emitted by `body`.
     current_site: std::cell::Cell<(usize, usize)>,
+    scalar_defs: ScalarDefs<'a>,
 }
 
 /// The id of a constant the literal pre-pass collected, by its bits.

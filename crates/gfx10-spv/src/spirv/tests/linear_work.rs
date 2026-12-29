@@ -1,0 +1,58 @@
+//! Work that has to stay linear in the size of a program, counted rather than timed.
+
+use super::*;
+use crate::spirv::work_count::{self, Work};
+
+const S_ENDPGM: u32 = 0xBF81_0000;
+
+/// `if (v0 >= 2) v5 = 0;` through EXEC, in wave32: three instructions and a skip branch.
+const EXEC_IF: [u32; 5] = [
+    0x7D86_0082, // v_cmp_le_u32 vcc, 2, v0
+    0xBE92_3C6A, // s_and_saveexec_b32 s18, vcc_lo
+    0xBF88_0001, // s_cbranch_execz +1
+    0x7E0A_0280, // v_mov_b32 v5, 0
+    0xBEFE_0312, // s_mov_b32 exec_lo, s18
+];
+
+#[test]
+fn edge_sets_ask_only_the_predecessors_of_a_block() {
+    // `s_getpc_b64` selects the PC-relative analysis, which proves EXEC non-empty.
+    let mut words = vec![0xBE8A_1F00]; // s_getpc_b64 s[10:11]
+    for _ in 0..200 {
+        words.extend(EXEC_IF);
+    }
+    words.push(S_ENDPGM);
+    let program = build(&words, false);
+    let blocks = program.blocks.len() as u64;
+    assert!(blocks >= 400, "{blocks} blocks");
+
+    work_count::take(Work::EdgeSetLookups);
+    emit_compute(&program, &no_io(), 6, [1, 1, 1]).expect("emit");
+    let lookups = work_count::take(Work::EdgeSetLookups);
+    assert!(lookups > 0, "the analysis did not run");
+    assert!(
+        lookups <= 16 * blocks,
+        "{lookups} lookups for {blocks} blocks"
+    );
+}
+
+/// `buffer_load_format_x v2, v1, s[0:3], null offen`.
+const LOAD_FORMAT_X: [u32; 2] = [0xE000_1000, 0x7D00_0201];
+
+#[test]
+fn format_loads_share_one_map_of_scalar_definitions() {
+    // The descriptor is in push constants, so no load can read its fourth word as a
+    // constant, and each one asks where that value was written.
+    let mut words = vec![0x7E02_0280]; // v_mov_b32 v1, 0
+    for _ in 0..64 {
+        words.extend(LOAD_FORMAT_X);
+    }
+    words.push(S_ENDPGM);
+    let program = build(&words, false);
+
+    work_count::take(Work::ScalarDefMaps);
+    emit_compute(&program, &no_io(), 6, [1, 1, 1]).expect("emit");
+    let maps = work_count::take(Work::ScalarDefMaps);
+    // One for the module's inputs and one for its body.
+    assert!((1..=2).contains(&maps), "{maps} maps for 64 loads");
+}

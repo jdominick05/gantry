@@ -6,6 +6,7 @@ use super::{PcRelPlan, PcVal};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, M0, Program, Reg, Value};
 use crate::spirv::alu_spec::{Ty, alu_spec};
+use crate::spirv::dominators::Dominators;
 use crate::spirv::emit_stage::{is_permlane, valu_plain_no_mods};
 use crate::spirv::exec::{dpp_of, reads_old_destination_reg};
 use crate::spirv::memory_helpers::{
@@ -486,78 +487,6 @@ pub(super) fn analyze_local_consts_and_low16_zero(
     (consts, low16_zero)
 }
 
-pub(super) fn compute_dominators(program: &Program) -> Vec<Vec<bool>> {
-    let n = program.blocks.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut preds = vec![Vec::new(); n];
-    let mut succs = vec![Vec::new(); n];
-    for (bi, block) in program.blocks.iter().enumerate() {
-        match block.exit {
-            crate::ir::Exit::Jump(t) => {
-                if t < n {
-                    succs[bi].push(t);
-                    preds[t].push(bi);
-                }
-            }
-            crate::ir::Exit::Branch { taken, not_taken } => {
-                if taken < n {
-                    succs[bi].push(taken);
-                    preds[taken].push(bi);
-                }
-                if not_taken < n {
-                    succs[bi].push(not_taken);
-                    preds[not_taken].push(bi);
-                }
-            }
-            crate::ir::Exit::End | crate::ir::Exit::Indirect => {}
-        }
-    }
-    let mut reachable = vec![false; n];
-    let mut stack = vec![0usize];
-    reachable[0] = true;
-    while let Some(bi) = stack.pop() {
-        for &s in &succs[bi] {
-            if !reachable[s] {
-                reachable[s] = true;
-                stack.push(s);
-            }
-        }
-    }
-    let mut dom = vec![vec![true; n]; n];
-    for (bi, row) in dom.iter_mut().enumerate() {
-        if bi == 0 || !reachable[bi] || preds[bi].is_empty() {
-            row.fill(false);
-            row[bi] = true;
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in 1..n {
-            if !reachable[bi] || preds[bi].is_empty() {
-                continue;
-            }
-            let mut next = vec![true; n];
-            for &p in &preds[bi] {
-                if !reachable[p] {
-                    continue;
-                }
-                for d in 0..n {
-                    next[d] &= dom[p][d];
-                }
-            }
-            next[bi] = true;
-            if next != dom[bi] {
-                dom[bi] = next;
-                changed = true;
-            }
-        }
-    }
-    dom
-}
-
 fn is_cross_lane_old_dst_reader(inst: &Inst) -> bool {
     let name = inst.name();
     dpp_of(inst).is_some()
@@ -877,17 +806,12 @@ pub(super) fn compute_dead_pc_old_dst(
         return (out, disjoint_phis);
     }
     let exec_reg = Reg::S(crate::ir::EXEC);
-    let dom = compute_dominators(program);
+    let dom = Dominators::of(program);
     let is_loop_header: Vec<bool> = program
         .blocks
         .iter()
         .enumerate()
-        .map(|(bi, block)| {
-            block
-                .preds
-                .iter()
-                .any(|&p| p < dom.len() && bi < dom[p].len() && dom[p][bi])
-        })
+        .map(|(bi, block)| block.preds.iter().any(|&p| dom.dominates(bi, p)))
         .collect();
     let mut def_block: HashMap<Value, Option<usize>> = HashMap::new();
     let mut def_site: HashMap<Value, PcDefSite> = HashMap::new();
@@ -927,9 +851,9 @@ pub(super) fn compute_dead_pc_old_dst(
     let value_dominates_inst = |val: Value, bi: usize, ii: usize| -> bool {
         match def_site.get(&val).copied() {
             Some(PcDefSite::Entry) => true,
-            Some(PcDefSite::Phi(pbi, _)) => dom[bi][pbi],
+            Some(PcDefSite::Phi(pbi, _)) => dom.dominates(pbi, bi),
             Some(PcDefSite::Inst(dbi, dii)) => {
-                (dbi != bi && dom[bi][dbi]) || (dbi == bi && dii < ii)
+                (dbi != bi && dom.dominates(dbi, bi)) || (dbi == bi && dii < ii)
             }
             None => false,
         }
@@ -937,7 +861,9 @@ pub(super) fn compute_dead_pc_old_dst(
     let value_dominates_block_end = |val: Value, pred_bi: usize| -> bool {
         match def_site.get(&val).copied() {
             Some(PcDefSite::Entry) => true,
-            Some(PcDefSite::Phi(pbi, _)) | Some(PcDefSite::Inst(pbi, _)) => dom[pred_bi][pbi],
+            Some(PcDefSite::Phi(pbi, _)) | Some(PcDefSite::Inst(pbi, _)) => {
+                dom.dominates(pbi, pred_bi)
+            }
             None => false,
         }
     };
@@ -946,7 +872,7 @@ pub(super) fn compute_dead_pc_old_dst(
         let canon = canon_exec(&plan.exec_alias, val);
         match def_block.get(&canon).copied() {
             Some(None) => true,
-            Some(Some(def_bi)) => def_bi != phi_bi && dom[phi_bi][def_bi],
+            Some(Some(def_bi)) => def_bi != phi_bi && dom.dominates(def_bi, phi_bi),
             None => false,
         }
     };

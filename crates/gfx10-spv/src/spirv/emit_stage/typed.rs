@@ -1176,7 +1176,7 @@ impl StageEmit<'_> {
             });
         }
         let add_tid_zero =
-            w3_val.is_some_and(|val| value_has_bit23_zero(self.program, self.const_u32, val));
+            w3_val.is_some_and(|val| value_has_bit23_zero(&self.scalar_defs, self.const_u32, val));
         let use_add_tid = is_compute_or_mesh && !add_tid_zero;
 
         let u = self.u32_type;
