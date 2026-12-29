@@ -93,6 +93,7 @@
 
 mod alu_spec;
 pub mod bvh_samples;
+mod dominators;
 mod emit_options;
 mod emit_stage;
 mod entry;

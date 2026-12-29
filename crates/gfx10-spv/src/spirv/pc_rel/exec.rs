@@ -1,6 +1,6 @@
-use super::local_consts::compute_dominators;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
+use crate::spirv::dominators::Dominators;
 use crate::spirv::exec::{SaveExecOp, UnlaunchedMaskState, saveexec_op};
 use crate::spirv::work_count::{self, Work};
 use crate::spirv::{inline_bits, is_exec_reg, operands};
@@ -107,7 +107,7 @@ pub(super) struct ExecDom {
     bit_ops: HashMap<Value, ExecBitOp>,
     pub(super) alias: HashMap<Value, Value>,
     pub(super) def_block: HashMap<Value, Option<usize>>,
-    pub(super) dom: Vec<Vec<bool>>,
+    pub(super) dom: Dominators,
     pub(super) cache: HashMap<Value, HashSet<Value>>,
 }
 
@@ -115,7 +115,7 @@ pub(super) fn compute_exec_sub_of(
     defs: &HashMap<Value, ExecDef>,
     alias: &HashMap<Value, Value>,
     def_block: &HashMap<Value, Option<usize>>,
-    dom: &[Vec<bool>],
+    dom: &Dominators,
     target: Value,
 ) -> HashSet<Value> {
     let target_canon = canon_exec(alias, target);
@@ -123,9 +123,7 @@ pub(super) fn compute_exec_sub_of(
     let strictly_dom = |phi_bi: usize| -> bool {
         match target_def_block {
             None => true,
-            Some(db) => {
-                db != phi_bi && phi_bi < dom.len() && db < dom[phi_bi].len() && dom[phi_bi][db]
-            }
+            Some(db) => db != phi_bi && dom.dominates(db, phi_bi),
         }
     };
     let mut in_sub: HashSet<Value> = HashSet::new();
@@ -1018,7 +1016,7 @@ pub(super) fn build_exec_dom(program: &Program, uses_exec: bool, entry_preheader
     let mut bit_ops: HashMap<Value, ExecBitOp> = HashMap::new();
     let mut alias: HashMap<Value, Value> = HashMap::new();
     let mut def_block: HashMap<Value, Option<usize>> = HashMap::new();
-    let dom = compute_dominators(program);
+    let dom = Dominators::of(program);
     if !uses_exec {
         return ExecDom {
             defs,
