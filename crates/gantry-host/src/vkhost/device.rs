@@ -280,6 +280,28 @@ pub(super) fn check_placement(
     Ok(())
 }
 
+/// The line for a fault entry whose reported address is 0. No buffer can be
+/// mapped to it, and the kind of the entry says what the 0 stands for.
+fn null_fault_line(
+    index: usize,
+    kind: vk::DeviceFaultAddressTypeEXT,
+    precision: vk::DeviceSize,
+) -> String {
+    use vk::DeviceFaultAddressTypeEXT as Kind;
+    let meaning = match kind {
+        Kind::READ_INVALID => "an invalid read at a null or near-null address",
+        Kind::WRITE_INVALID => "an invalid write at a null or near-null address",
+        Kind::EXECUTE_INVALID => "an invalid execution at a null or near-null address",
+        Kind::INSTRUCTION_POINTER_UNKNOWN
+        | Kind::INSTRUCTION_POINTER_INVALID
+        | Kind::INSTRUCTION_POINTER_FAULT => "an instruction pointer the driver did not report",
+        _ => "no kind of access: a placeholder, not a null access",
+    };
+    format!(
+        "[vk-fault]   addr[{index}] type={kind:?} address 0 precision={precision:#x}: {meaning}"
+    )
+}
+
 pub(super) fn vk_error(result: vk::Result) -> GpuError {
     match result {
         vk::Result::ERROR_DEVICE_LOST => GpuError::DeviceLost,
@@ -319,6 +341,10 @@ impl VkHost {
         for (i, info) in addrs.iter().enumerate() {
             let addr = info.reported_address;
             if addr == 0 {
+                eprintln!(
+                    "{}",
+                    null_fault_line(i, info.address_type, info.address_precision)
+                );
                 continue;
             }
             let nearest_prev_base = buffers
@@ -372,5 +398,25 @@ impl VkHost {
             self.report_device_lost(site);
         }
         vk_error(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fault_at_address_zero_names_the_kind_of_entry() {
+        use vk::DeviceFaultAddressTypeEXT as Kind;
+        let line = null_fault_line(2, Kind::READ_INVALID, 0x1000);
+        assert!(line.contains("addr[2]"), "{line}");
+        assert!(line.contains("precision=0x1000"), "{line}");
+        assert!(line.contains("invalid read at a null"), "{line}");
+        let line = null_fault_line(0, Kind::WRITE_INVALID, 4);
+        assert!(line.contains("invalid write at a null"), "{line}");
+        let line = null_fault_line(0, Kind::INSTRUCTION_POINTER_UNKNOWN, 0);
+        assert!(line.contains("instruction pointer"), "{line}");
+        let line = null_fault_line(0, Kind::NONE, 0);
+        assert!(line.contains("placeholder"), "{line}");
     }
 }
