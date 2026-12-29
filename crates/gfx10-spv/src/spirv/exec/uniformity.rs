@@ -1,7 +1,7 @@
 use super::alu_spec::Ty;
 use super::helper_lane::HelperUniform;
 use super::is_exec_reg;
-use super::queries::{SaveExecOp, saveexec_op, scalar_operand_value};
+use super::queries::{SaveExecOp, saveexec_op, scalar_dependency_value, scalar_operand_value};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
 use std::collections::{HashMap, HashSet};
@@ -225,7 +225,7 @@ fn readlane_tainted_values_impl(
                         .is_some_and(|v| is_helper_off(v) && !tainted.contains(&v));
                     let src0_tainted = src
                         .first()
-                        .and_then(|op| scalar_operand_value(inst, op))
+                        .and_then(|op| scalar_dependency_value(inst, op))
                         .is_some_and(|v| tainted.contains(&v));
                     let src0_helper_off = src
                         .first()
@@ -365,18 +365,6 @@ pub(in crate::spirv) fn canonical_scalar_map(program: &Program) -> HashMap<Value
                                 };
                                 (lo, hi)
                             }
-                            Some(Operand::Const(251)) => (
-                                inst.read(Reg::S(crate::ir::VCC)),
-                                (!is_b32)
-                                    .then(|| inst.read(Reg::S(crate::ir::VCC + 1)))
-                                    .flatten(),
-                            ),
-                            Some(Operand::Const(252)) => (
-                                inst.read(Reg::S(crate::ir::EXEC)),
-                                (!is_b32)
-                                    .then(|| inst.read(Reg::S(crate::ir::EXEC + 1)))
-                                    .flatten(),
-                            ),
                             _ => (None, None),
                         };
                         let dst_regs: Vec<(Reg, Value)> = inst

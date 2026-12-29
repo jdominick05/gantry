@@ -327,7 +327,9 @@ pub(super) fn valu_unsupported_modifier(inst: &Inst) -> bool {
 
 /// A source operand that is a whole-mask flag rather than this invocation's
 /// bit: `vccz` (251) and `execz` (252). Their console meaning is `mask == 0`
-/// across the wave; without a wave reduction they are refused.
+/// across the wave; without a wave reduction they are refused. To an analysis
+/// a flag is an unknown wave-wide scalar that depends on the mask, never the
+/// mask; `scalar_dependency_value` in `exec` keeps the dependency.
 pub(super) fn mask_flag(operand: &Operand) -> bool {
     matches!(*operand, Operand::Const(251) | Operand::Const(252))
 }

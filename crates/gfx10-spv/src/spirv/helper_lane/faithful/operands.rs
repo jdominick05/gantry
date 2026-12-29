@@ -99,14 +99,6 @@ pub(in crate::spirv::helper_lane) fn scalar_op_in_masks(
     match *op {
         Operand::Const(128) => zero_ok,
         Operand::Const(193) => ones_ok,
-        Operand::Const(251) => {
-            let dwords = if wave64 { 2 } else { 1 };
-            reg_pair_in_masks(inst, crate::ir::VCC, dwords, wave64, masks)
-        }
-        Operand::Const(252) => {
-            let dwords = if wave64 { 2 } else { 1 };
-            reg_pair_in_masks(inst, crate::ir::EXEC, dwords, wave64, masks)
-        }
         Operand::Const(_) => super::super::super::inline_bits(op).is_some(),
         Operand::Literal(bits) => {
             if bits == 0 {

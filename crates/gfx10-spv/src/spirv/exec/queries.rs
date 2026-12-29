@@ -256,13 +256,22 @@ pub(in crate::spirv) fn program_dpp_quad_reads_exempt(
     })
 }
 
-/// The scalar operand value an SOP instruction reads.
+/// The value an SOP instruction reads through a scalar operand. A flag
+/// (`vccz`, `execz`) holds no register's value, so it answers `None`.
 pub(in crate::spirv) fn scalar_operand_value(inst: &Inst, op: &Operand) -> Option<Value> {
     match *op {
         Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
+        _ => None,
+    }
+}
+
+/// The value a scalar operand depends on: its own, and for a flag the low
+/// dword of the mask it tests. For taint only, never for what the value is.
+pub(in crate::spirv) fn scalar_dependency_value(inst: &Inst, op: &Operand) -> Option<Value> {
+    match *op {
         Operand::Const(251) => inst.read(Reg::S(crate::ir::VCC)),
         Operand::Const(252) => inst.read(Reg::S(crate::ir::EXEC)),
-        _ => None,
+        _ => scalar_operand_value(inst, op),
     }
 }
 
@@ -438,7 +447,10 @@ pub(in crate::spirv) fn program_uses_sdwa_preserve(program: &Program) -> bool {
 /// Bool case for these two names). The integer-pair forms of the same
 /// names write ordinary `u32` dwords and are not wave state, so the
 /// mask analyses below gate on this rather than on the name alone.
-pub(super) fn writes_mask_pair_result(inst: &Inst, types: &HashMap<Value, super::alu_spec::Ty>) -> bool {
+pub(super) fn writes_mask_pair_result(
+    inst: &Inst,
+    types: &HashMap<Value, super::alu_spec::Ty>,
+) -> bool {
     matches!(
         inst.name(),
         "s_xor_b64" | "s_cselect_b64" | "s_wqm_b64" | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64"

@@ -1,24 +1,34 @@
-//! `vccz` (251) and `execz` (252) as source operands: sweep every opcode that
-//! takes a scalar source and report which the emitter accepts.
+//! `vccz` (251) and `execz` (252) as source operands. Each is 1 when its whole
+//! mask is zero: an unknown wave-wide scalar to every analysis, and refused by
+//! the emitter wherever it is read.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// One instruction with the source under test at one position.
 fn forms(source: u32) -> Vec<(String, Vec<u32>)> {
     let s = source;
     let mut out = Vec::new();
     let other = 129u32;
-    for op in 0..256 {
-        out.push((
-            format!("sop1 {op} src0"),
-            vec![0xBE80_0000 | (4 << 16) | (op << 8) | s],
-        ));
-    }
-    for op in 0..0x60 {
-        let head = 0x8000_0000 | (op << 23) | (4 << 16);
-        out.push((format!("sop2 {op} src0"), vec![head | (other << 8) | s]));
-        out.push((format!("sop2 {op} src1"), vec![head | (s << 8) | other]));
+    // Destinations: an ordinary pair, VCC and EXEC.
+    for dst in [4u32, 106, 126] {
+        for op in 0..256 {
+            out.push((
+                format!("sop1 {op} dst{dst} src0"),
+                vec![0xBE80_0000 | (dst << 16) | (op << 8) | s],
+            ));
+        }
+        for op in 0..0x60 {
+            let head = 0x8000_0000 | (op << 23) | (dst << 16);
+            out.push((
+                format!("sop2 {op} dst{dst} src0"),
+                vec![head | (other << 8) | s],
+            ));
+            out.push((
+                format!("sop2 {op} dst{dst} src1"),
+                vec![head | (s << 8) | other],
+            ));
+        }
     }
     for op in 0..128 {
         let head = 0xBF00_0000 | (op << 16);
@@ -76,6 +86,17 @@ fn forms(source: u32) -> Vec<(String, Vec<u32>)> {
         }
     }
     for op in 0..128 {
+        let word0 = 0xCC00_4000 | (op << 16) | 4;
+        for (position, third) in [(0, 258), (1, 258), (2, 0)] {
+            let mut src = [257u32, 258, third];
+            src[position] = s;
+            out.push((
+                format!("vop3p {op} src{position}"),
+                vec![word0, src[0] | (src[1] << 9) | (src[2] << 18) | (3 << 27)],
+            ));
+        }
+    }
+    for op in 0..128 {
         for offen in [0, 1u32 << 12] {
             out.push((
                 format!("mubuf {op} soffset"),
@@ -97,7 +118,19 @@ fn forms(source: u32) -> Vec<(String, Vec<u32>)> {
 
 /// The instruction alone, and followed by a read of everything it can write.
 fn programs(inst: &[u32]) -> [Vec<u32>; 2] {
-    let setup = [0x7E02_0281, 0x7E04_0282]; // v1 = 1, v2 = 2
+    // Everything an instruction or the reader may take is defined, so that a
+    // refusal is about the instruction and not about an undefined register.
+    let setup = [
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0x7E04_0282, // v_mov_b32 v2, 2
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0x7E10_0281, // v_mov_b32 v8, 1
+        0xBE84_0381, // s_mov_b32 s4, 1
+        0xBE85_0382, // s_mov_b32 s5, 2
+        0x7D84_0301, // v_cmp_eq_u32 vcc, v1, v1
+        0xBF06_0404, // s_cmp_eq_u32 s4, s4
+    ];
     let mut bare = setup.to_vec();
     bare.extend_from_slice(inst);
     let mut read = bare.clone();
@@ -117,52 +150,340 @@ fn programs(inst: &[u32]) -> [Vec<u32>; 2] {
     [bare, read]
 }
 
-fn emits(words: &[u32], wave64: bool) -> Result<bool, &'static str> {
+fn emits(words: &[u32], wave64: bool, stage: StageConfig) -> Result<Vec<u32>, &'static str> {
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let Ok(program) = crate::ir::build(&code, wave64, 256) else {
         return Err("undecodable");
     };
-    match emit_compute(&program, &no_io(), 4, [1, 1, 1]) {
-        Ok(_) => Ok(true),
+    match emit_stage(&program, &no_io(), RootMode::Legacy(4), stage) {
+        Ok(module) => Ok(module.words),
         Err(ShaderError::Unsupported { what, .. }) => Err(what),
         Err(_) => Err("error"),
     }
 }
 
+/// Whether the decoded instruction names `source` as an operand. `s_getpc_b64`
+/// and two-source VOP3 ops have positions they never read.
+fn has_source(inst: &[u32], wave64: bool, source: u32) -> bool {
+    let code: Vec<u8> = inst
+        .iter()
+        .chain(&[0xBF81_0000])
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let Ok(list) = crate::gfx10::decode(&code) else {
+        return false;
+    };
+    format!("{:?}", list[0].fields(wave64)).contains(&format!("Const({source})"))
+}
+
+/// Every opcode with a scalar source position, with `vccz` or `execz` in it:
+/// the emitter refuses the program, or nothing reads the result and the module
+/// is the one without the instruction.
 #[test]
-fn sweep() {
-    let control = forms(129);
-    let control_mask = forms(106);
-    for (flag, name) in [(251, "vccz"), (252, "execz")] {
-        let mut accepted = BTreeMap::new();
-        let mut refusals = BTreeMap::<&str, usize>::new();
-        let mut decoded = std::collections::BTreeSet::new();
-        let mut controlled = std::collections::BTreeSet::new();
-        for (index, (label, inst)) in forms(flag).iter().enumerate() {
+fn every_opcode_refuses_a_flag_or_drops_it() {
+    let stages = [
+        StageConfig::Compute {
+            local_size: [1, 1, 1],
+            lds_bytes: 0,
+        },
+        StageConfig::Fragment,
+    ];
+    // One thread per combination: the sweep is the slowest test of the crate.
+    std::thread::scope(|scope| {
+        for stage in stages {
             for wave64 in [false, true] {
-                for (tail, words) in programs(inst).iter().enumerate() {
-                    match emits(words, wave64) {
-                        Ok(_) => _ = accepted.insert(label.clone(), (wave64, tail)),
-                        Err("undecodable") => continue,
-                        Err(what) => *refusals.entry(what).or_default() += 1,
-                    }
-                    decoded.insert(label.clone());
-                    for other in [&control[index].1, &control_mask[index].1] {
-                        if emits(&programs(other)[tail], wave64) == Ok(true) {
-                            controlled.insert(label.clone());
+                for flag in [VCCZ, EXECZ] {
+                    scope.spawn(move || sweep(stage, wave64, flag));
+                }
+            }
+        }
+    });
+}
+
+fn sweep(stage: StageConfig, wave64: bool, flag: u32) {
+    let without = emits(&programs(&[])[0], wave64, stage).expect("bare program");
+    // The same form with an ordinary source, to show how many refusals are
+    // about the flag and not about the program around it.
+    let control = forms(129);
+    let (mut forms_read, mut emit_with_a_constant) = (0, 0);
+    for (index, (label, inst)) in forms(flag).into_iter().enumerate() {
+        if !has_source(&inst, wave64, flag) {
+            continue;
+        }
+        forms_read += 1;
+        emit_with_a_constant +=
+            usize::from(emits(&programs(&control[index].1)[1], wave64, stage).is_ok());
+        let [dead, read] = programs(&inst);
+        if let Ok(module) = emits(&dead, wave64, stage) {
+            assert_eq!(module, without, "{label} {flag}: lowered");
+        }
+        let got = emits(&read, wave64, stage);
+        assert!(got.is_err(), "{label} {flag}: accepted with a reader");
+    }
+    println!(
+        "flag {flag} wave{}: {forms_read} forms, {emit_with_a_constant} emit with a constant",
+        32 << u8::from(wave64)
+    );
+    assert!(emit_with_a_constant > 0);
+}
+
+/// A carry-in read from `vccz` is not the carry the previous add left in VCC,
+/// so the PC-relative planner must not fold it into a pointer's high dword.
+#[test]
+fn a_flag_carry_in_is_not_the_pointer_carry() {
+    let emit = |carry: u32| {
+        let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32, s2: u32| {
+            [
+                0xD400_0000 | (op << 16) | (106 << 8) | vdst,
+                s0 | (s1 << 9) | (s2 << 18),
+            ]
+        };
+        let mut words = vec![
+            0xBE84_1F00, // s_getpc_b64 s[4:5]
+            0x8006_FF04, // s_add_u32 s6, s4, literal
+            0,
+            0x8207_8005, // s_addc_u32 s7, s5, 0
+            0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+        ];
+        words.extend(vop3(0x30F, 2, 6, 256 + 5, 0)); // v_add_co_u32 v2, vcc, s6, v5
+        words.push(0x7E0C_0280); // v_mov_b32 v6, 0
+        words.extend(vop3(0x128, 3, 7, 256 + 6, carry)); // v_add_co_ci_u32 v3, vcc, s7, v6
+        words.extend([0xDC30_8000, 0x0A7D_0002]); // global_load_dword v10, v[2:3]
+        words.push(0xBF81_0000);
+        words[2] = (words.len() * 4 - 4) as u32;
+        words.extend([1, 2, 3, 4]);
+        let program = build(&words, false);
+        let mut io = no_io();
+        if let Some(&(_, tid)) = program.inputs.iter().find(|(reg, _)| *reg == Reg::V(0)) {
+            io.inputs.push((tid, crate::io::Input::ThreadIdInGroup(0)));
+        }
+        emit_compute(&program, &io, 2, [4, 1, 1]).map(|_| ())
+    };
+    assert_eq!(emit(106), Ok(()));
+    let got = emit(VCCZ);
+    println!("carry: {got:?}");
+    assert!(got.is_err(), "vccz taken as the pointer's carry: {got:?}");
+}
+
+const VCCZ: u32 = 251;
+const EXECZ: u32 = 252;
+const S_MOV_B64: u32 = 0x04;
+const S_NOT_B64: u32 = 0x08;
+/// `v_mov_b32 v0, 1`.
+const V_MOV: u32 = 0x7E00_0281;
+/// `s_mov_b64 vcc, -1`.
+const VCC_ALL: u32 = sop1(S_MOV_B64, 106, 193);
+/// `s_mov_b64 exec, -1`.
+const EXEC_ALL: u32 = sop1(S_MOV_B64, 126, 193);
+
+const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+    0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+}
+
+/// The values the last scalar instruction of the program writes to `s4:s5`.
+fn written_pair(program: &Program) -> (Value, Value) {
+    let inst = program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .filter(|inst| inst.write(Reg::S(4)).is_some())
+        .last()
+        .expect("write to s4");
+    (
+        inst.write(Reg::S(4)).expect("s4"),
+        inst.write(Reg::S(5)).expect("s5"),
+    )
+}
+
+/// Whether `exec_known_nonzero` proves EXEC nonzero at the last instruction
+/// before `s_endpgm`.
+fn proven_nonzero(words: &[u32]) -> bool {
+    let program = build(words, true);
+    let size = [64, 1, 1];
+    let const_u32 = crate::spirv::exec::collect_const_u32(&program, true);
+    let wqm = crate::spirv::wqm::analyze_wqm_with(
+        &program,
+        Stage::Compute,
+        false,
+        Some(size),
+        &HashSet::new(),
+        &std::collections::HashMap::new(),
+    )
+    .expect("wqm");
+    let unlaunched = crate::spirv::exec::unlaunched_mask_state(
+        &program,
+        &const_u32,
+        false,
+        Some(size),
+        Stage::Compute,
+    );
+    let nonzero =
+        crate::spirv::exec::exec_known_nonzero(&program, &wqm, false, &unlaunched, Stage::Compute);
+    let last = program.blocks[0]
+        .insts
+        .iter()
+        .position(|inst| inst.name() == "v_mov_b32")
+        .expect("v_mov");
+    nonzero.is_nonzero_at(0, last)
+}
+
+/// `execz` is zero exactly when EXEC is not, so `s_mov_b64 exec, execz`
+/// empties a nonzero EXEC; `vccz` of a full VCC is zero and does the same.
+#[test]
+fn a_flag_does_not_prove_exec_nonzero() {
+    let end = 0xBF81_0000;
+    // The same programs with the mask itself do prove it.
+    assert!(proven_nonzero(&[sop1(S_MOV_B64, 126, 126), V_MOV, end]));
+    assert!(proven_nonzero(&[
+        VCC_ALL,
+        sop1(S_MOV_B64, 126, 106),
+        V_MOV,
+        end
+    ]));
+    assert!(!proven_nonzero(&[sop1(S_MOV_B64, 126, EXECZ), V_MOV, end]));
+    assert!(!proven_nonzero(&[
+        VCC_ALL,
+        sop1(S_MOV_B64, 126, VCCZ),
+        V_MOV,
+        end
+    ]));
+}
+
+/// A copy of a flag is not a copy of its mask.
+#[test]
+fn a_flag_copy_is_not_canonicalized_to_the_mask() {
+    for flag in [VCCZ, EXECZ] {
+        let program = build(&[VCC_ALL, sop1(S_MOV_B64, 4, flag), 0xBF81_0000], true);
+        let canon = crate::spirv::exec::canonical_scalar_map(&program);
+        let (lo, hi) = written_pair(&program);
+        assert_eq!(canon.get(&lo), Some(&lo), "{flag} low");
+        assert_eq!(canon.get(&hi), Some(&hi), "{flag} high");
+    }
+}
+
+/// The complement of a flag has every bit above bit 0 set, including those of
+/// unlaunched lanes, although the complement of a full mask has none.
+#[test]
+fn a_flag_does_not_take_the_mask_unlaunched_bits() {
+    let zero_in_unlaunched = |write: u32, source: u32| {
+        let program = build(&[write, sop1(S_NOT_B64, 4, source), 0xBF81_0000], true);
+        let state = crate::spirv::exec::unlaunched_mask_state(
+            &program,
+            &crate::spirv::exec::collect_const_u32(&program, true),
+            false,
+            Some([4, 1, 1]),
+            Stage::Compute,
+        );
+        let (lo, hi) = written_pair(&program);
+        state.pair_values_unlaunched_zero(&program, lo, Some(hi))
+    };
+    assert!(zero_in_unlaunched(VCC_ALL, 106));
+    assert!(!zero_in_unlaunched(VCC_ALL, VCCZ));
+    assert!(zero_in_unlaunched(EXEC_ALL, 126));
+    assert!(!zero_in_unlaunched(EXEC_ALL, EXECZ));
+}
+
+/// A flag is 0 or 1 across the wave: bit 0 may be a helper lane's bit even
+/// when the mask it tests holds no helper lane.
+#[test]
+fn a_flag_is_not_a_helper_free_mask() {
+    let helper_off = |source: u32| {
+        // v_cmp_eq_u32 vcc, v0, v0 ; s_mov_b64 s[4:5], source
+        let program = build(
+            &[0x7D84_0100, sop1(S_MOV_B64, 4, source), 0xBF81_0000],
+            true,
+        );
+        let wqm = crate::spirv::wqm::analyze_wqm(&program, Stage::Fragment, false).expect("wqm");
+        let classes = crate::spirv::helper_lane::FragmentExecClasses::new(&program, &wqm, false);
+        let (lo, _) = written_pair(&program);
+        classes.is_helper_off(lo)
+    };
+    for (mask, flag) in [(106, VCCZ), (126, EXECZ)] {
+        assert!(helper_off(mask), "{mask}");
+        assert!(!helper_off(flag), "{flag}");
+    }
+}
+
+/// What the analyses claim about the values one instruction writes.
+fn claims(words: &[u32], wave64: bool, stage: Stage) -> Vec<String> {
+    let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let Ok(program) = crate::ir::build(&code, wave64, 256) else {
+        return Vec::new();
+    };
+    let size = (stage == Stage::Compute).then_some([if wave64 { 64 } else { 32 }, 1, 1]);
+    let partial = (stage == Stage::Compute).then_some([4, 1, 1]);
+    let const_u32 = crate::spirv::exec::collect_const_u32(&program, true);
+    let Ok(wqm) = crate::spirv::wqm::analyze_wqm_with(
+        &program,
+        stage,
+        false,
+        size,
+        &HashSet::new(),
+        &std::collections::HashMap::new(),
+    ) else {
+        return Vec::new();
+    };
+    let unlaunched =
+        crate::spirv::exec::unlaunched_mask_state(&program, &const_u32, false, partial, stage);
+    let nonzero = crate::spirv::exec::exec_known_nonzero(&program, &wqm, false, &unlaunched, stage);
+    let classes = (stage == Stage::Fragment)
+        .then(|| crate::spirv::helper_lane::FragmentExecClasses::new(&program, &wqm, false));
+    let canon = crate::spirv::exec::canonical_scalar_map(&program);
+    let insts = &program.blocks[0].insts;
+    // The instruction under test is the third; `v_mov_b32` follows it.
+    let mut out = Vec::new();
+    for &(reg, value) in &insts[2].writes {
+        if wqm.all_active.contains(&value) {
+            out.push(format!("{reg:?} all active"));
+        }
+        if unlaunched.pair_values_unlaunched_zero(&program, value, Some(value)) {
+            out.push(format!("{reg:?} unlaunched zero"));
+        }
+        if classes.as_ref().is_some_and(|c| c.is_helper_off(value)) {
+            out.push(format!("{reg:?} helper off"));
+        }
+        if canon.get(&value).is_some_and(|&root| {
+            root != value
+                && insts[..3]
+                    .iter()
+                    .flat_map(|inst| &inst.writes)
+                    .any(|&(r, v)| v == root && (is_exec_reg(r) || is_vcc_reg(r)))
+        }) {
+            out.push(format!("{reg:?} copy of a mask"));
+        }
+    }
+    if nonzero.is_nonzero_at(0, 3) {
+        out.push("EXEC nonzero after".into());
+    }
+    out
+}
+
+/// No analysis may learn more from a flag than from a scalar it knows nothing
+/// about (`s20`).
+#[test]
+fn a_flag_tells_the_analyses_no_more_than_an_unknown_scalar() {
+    let mut extra = BTreeMap::<String, BTreeSet<String>>::new();
+    let unknown = forms(20);
+    for flag in [VCCZ, EXECZ] {
+        for (index, (label, inst)) in forms(flag).iter().enumerate() {
+            if !label.starts_with("sop") || inst.len() != 1 {
+                continue;
+            }
+            for wave64 in [false, true] {
+                for stage in [Stage::Compute, Stage::Fragment] {
+                    let program = |inst: u32| [VCC_ALL, EXEC_ALL, inst, V_MOV, 0xBF81_0000];
+                    let known = claims(&program(unknown[index].1[0]), wave64, stage);
+                    for claim in claims(&program(inst[0]), wave64, stage) {
+                        if !known.contains(&claim) {
+                            extra
+                                .entry(format!("{label} flag {flag}"))
+                                .or_default()
+                                .insert(format!("{stage:?} w{}: {claim}", 32 << u8::from(wave64)));
                         }
                     }
                 }
             }
         }
-        println!(
-            "== {name}: {} forms decode, {} emit with an ordinary source",
-            decoded.len(),
-            controlled.len()
-        );
-        println!("accepted with the flag: {accepted:?}");
-        println!("refusals: {refusals:?}");
-        let uncontrolled: Vec<&String> = decoded.difference(&controlled).collect();
-        println!("never emitted even with an ordinary source: {uncontrolled:?}");
     }
+    assert!(extra.is_empty(), "{} forms: {extra:#?}", extra.len());
 }
