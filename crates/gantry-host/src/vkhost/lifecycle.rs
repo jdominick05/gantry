@@ -1111,6 +1111,7 @@ impl Drop for VkHost {
         {
             self.report_device_lost("drop_wait_idle");
         }
+        self.markers.destroy(&self.context.device, &self.allocator);
         // (RFC 0013 VH2) The scrub holds each heap's mapping: forget them all
         // before any heap buffer is released below.
         if let Some(set) = self.texture_set.as_mut() {

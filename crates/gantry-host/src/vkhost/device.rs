@@ -494,13 +494,22 @@ impl VkHost {
             LOSS_REPORT_WAIT_TIMEOUT,
             || {
                 let report = self.context.query_device_fault_report();
-                for line in format_loss_report(site, completed, submitted, &report) {
+                let mut lines = format_loss_report(site, completed, submitted, &report);
+                if let Some(first) = lines.first_mut() {
+                    // Said at once, so that a missing mark below is not read as anything.
+                    first.push_str(" markers=");
+                    first.push_str(self.markers.state());
+                }
+                for line in lines {
                     eprintln!("{line}");
                 }
                 if let DeviceFaultQuery::Info { addresses, .. } = &report {
                     if !addresses.is_empty() {
                         self.log_fault_addresses(addresses);
                     }
+                }
+                for line in self.markers.report() {
+                    eprintln!("{line}");
                 }
                 let _ = std::io::Write::flush(&mut std::io::stderr());
             },

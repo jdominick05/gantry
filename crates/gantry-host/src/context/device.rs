@@ -370,6 +370,14 @@ impl Context {
         let device_fault_extension = device_extensions
             .iter()
             .any(|name| name == "VK_EXT_device_fault");
+        let submit_markers_off = matches!(
+            std::env::var("GANTRY_SUBMIT_MARKERS").as_deref(),
+            Ok("0" | "off")
+        );
+        let buffer_marker_enabled = !submit_markers_off
+            && device_extensions
+                .iter()
+                .any(|name| name == "VK_AMD_buffer_marker");
         let image_atomic_int64_extension = device_extensions
             .iter()
             .any(|name| name == "VK_EXT_shader_image_atomic_int64");
@@ -838,6 +846,9 @@ impl Context {
         if image_atomic_int64_enabled {
             device_extensions.push(vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME.as_ptr());
         }
+        if buffer_marker_enabled {
+            device_extensions.push(ash::amd::buffer_marker::NAME.as_ptr());
+        }
         if enabled.external_memory_host_alignment.is_some() {
             device_extensions.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
@@ -901,6 +912,8 @@ impl Context {
         } else {
             None
         };
+        let buffer_marker =
+            buffer_marker_enabled.then(|| ash::amd::buffer_marker::Device::new(&instance, &device));
         let external_memory_host = enabled
             .external_memory_host_alignment
             .is_some()
@@ -928,6 +941,8 @@ impl Context {
             surface,
             external_memory_host,
             get_device_fault_info,
+            buffer_marker,
+            submit_markers_off,
             debug,
         })
     }
