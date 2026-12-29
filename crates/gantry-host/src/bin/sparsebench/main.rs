@@ -2,7 +2,11 @@
 //! until it signals, one call against many, what it adds to work on the
 //! graphics queue, and a burst of many textures at once.
 //!
-//! `cargo run --release -p gantry-host --bin sparsebench -- [--device N] [--validation] [--runs N]`
+//! `cargo run --release -p gantry-host --bin sparsebench -- [--device N] [--validation] [--runs N] [--cost]`
+//!
+//! `--cost` measures the driver's bind alone instead (see `cost.rs`).
+
+mod cost;
 
 use std::time::{Duration, Instant};
 
@@ -464,20 +468,32 @@ impl Copies {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let (mut device, mut validation, mut runs) = (None, false, 30usize);
+    let (mut device, mut validation, mut runs, mut costs) = (None, false, None, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--device" => {
                 device = Some(args.next().context("--device needs an index")?.parse()?);
             }
             "--validation" => validation = true,
-            "--runs" => runs = args.next().context("--runs needs a count")?.parse()?,
+            "--runs" => runs = Some(args.next().context("--runs needs a count")?.parse()?),
+            "--cost" => costs = true,
             other => return Err(anyhow!("unknown argument {other}")),
         }
     }
+    let runs: usize = runs.unwrap_or(if costs { 5 } else { 30 });
     ensure!(runs > 0, "--runs must be at least 1");
 
     let context = Context::new(validation, device, None)?;
+    if costs {
+        println!("device: {}", context.name);
+        if !context.features.sparse_textures {
+            println!("SKIPPED: the device has no sparse 2D images");
+            return Ok(());
+        }
+        cost::run(&context, runs)?;
+        ensure!(validation_errors() == 0, "validation errors");
+        return Ok(());
+    }
     let name = context.name.clone();
     let strict = context.features.residency_non_resident_strict;
     let graphics = unsafe {
