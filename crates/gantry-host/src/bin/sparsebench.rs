@@ -11,10 +11,12 @@ use ash::vk;
 use gantry_host::context::{validation_errors, Context};
 use gantry_host::vkhost::VkHost;
 use gantry_host_api::command::{
-    BufferCopy, BufferRange, CommandListKind, Extent3, FenceSignal, Offset3, SubmitDesc,
+    Barrier, BufferCopy, BufferRange, CommandListKind, Extent3, FenceSignal, Offset3, SubmitDesc,
 };
 use gantry_host_api::handle::{BufferId, CommandListId, FenceId, TextureId, TilePoolId};
-use gantry_host_api::resource::{BufferDesc, BufferUsage, Format, TextureDesc, TextureUsage};
+use gantry_host_api::resource::{
+    BufferDesc, BufferUsage, Format, ResourceState, TextureDesc, TextureUsage,
+};
 use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion};
 use gantry_host_api::HostGpu;
 
@@ -274,7 +276,12 @@ impl Copies {
 
     fn record(&self, host: &VkHost) -> Result<()> {
         host.begin_command_list(self.list)?;
+        // Every copy writes the same bytes, so each waits for the one before:
+        // into a read state and back orders write after write.
+        let (write, read) = (ResourceState::CopyDest, ResourceState::CopySource);
         for _ in 0..self.count {
+            host.barriers(self.list, &[Barrier::buffer(self.target, write, read)])?;
+            host.barriers(self.list, &[Barrier::buffer(self.target, read, write)])?;
             host.copy_buffer(
                 self.list,
                 &BufferCopy::new(BufferRange::new(self.source, 0, self.bytes), self.target, 0),
