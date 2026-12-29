@@ -10,6 +10,10 @@
 //! its own where the device has one, `family` for one of another family,
 //! `shared` for the submission queue, as a device with one queue has it.
 //!
+//! `GANTRY_VKHOST_BIND_LAG_MS` ends every bind that much later than its queue
+//! is idle, as a second queue may, which a device with one queue cannot show
+//! by itself. One test does that on its own; set it to run all of them so.
+//!
 //! ```text
 //! GANTRY_VKHOST_CONFORMANCE=1 GANTRY_VKHOST_DEVICE=0 \
 //!     cargo test --release -p gantry-host --lib -- tests_reserved --nocapture --test-threads=1
@@ -74,6 +78,10 @@ fn rig() -> Option<Rig> {
         Context::with_sparse_queue(true, index, None, queue).expect("a headless Vulkan device");
     let strict = context.features.residency_non_resident_strict;
     let mut host = VkHost::new(context).expect("a VkHost");
+    if let (Some(binder), Ok(late)) = (&host.binder, std::env::var("GANTRY_VKHOST_BIND_LAG_MS")) {
+        let late = late.parse().expect("GANTRY_VKHOST_BIND_LAG_MS is a number");
+        binder.set_lag(Duration::from_millis(late));
+    }
     if host.binder.is_some() {
         say(if !host.binds_beside_work() {
             "binds on the submission queue"
@@ -550,6 +558,57 @@ fn fenced_mappings_and_a_destroyed_pool_keep_their_order() {
     host.update_tile_mappings(&[TileMapping::map(region, kept, 0)])
         .unwrap();
     host.destroy_fence(fence);
+    rig.finish();
+}
+
+#[test]
+fn what_a_late_bind_names_is_released_only_after_it() {
+    let Some(rig) = rig() else {
+        return;
+    };
+    let host = &rig.host;
+    let binder = host.binder.as_ref().expect("a binder");
+    binder.set_lag(Duration::from_millis(50));
+    let pool_bytes = || host.sparse_memory_stats().unwrap().pool_bytes;
+    let size = 512;
+    let (texture, tiling) = rig.texture(size, 1, 1);
+    let (other, _) = rig.texture(size, 1, 1);
+    let (width, height) = level_tiles(&tiling, size, 0);
+    let region = level(&tiling, texture, size, 0);
+
+    // Idle means bound: a destroyed pool that nothing maps into is gone.
+    let pool = rig.pool(width * height);
+    host.update_tile_mappings(&[TileMapping::map(region, pool, 0)])
+        .unwrap();
+    rig.write(texture, size, 0, 0, 0x21);
+    rig.expect(texture, size, 0, 0, 0x21);
+    host.destroy_tile_pool(pool);
+    host.update_tile_mappings(&[TileMapping::unmap(region)])
+        .unwrap();
+    host.wait_idle().unwrap();
+    assert_eq!(pool_bytes(), 0);
+
+    // So is a destroyed texture's image.
+    let pool = rig.pool(width * height);
+    host.update_tile_mappings(&[TileMapping::map(level(&tiling, other, size, 0), pool, 0)])
+        .unwrap();
+    host.destroy_texture(other);
+    host.wait_idle().unwrap();
+    assert_eq!(host.retired_reserved_images(), 0);
+
+    // A fence value comes when the bind has ended, not when the call returns.
+    let fence = host.create_fence(0).unwrap();
+    let signal = |value| Some(FenceSignal { fence, value });
+    host.update_tile_mappings_fenced(&[TileMapping::map(region, pool, 0)], None, signal(1))
+        .unwrap();
+    assert_eq!(host.fence_value(fence).unwrap(), 0);
+    host.wait_fence(fence, 1, TIMEOUT).unwrap();
+    rig.write(texture, size, 0, 0, 0x22);
+    rig.expect(texture, size, 0, 0, 0x22);
+
+    // A host dropped while a bind is still late waits for it.
+    host.update_tile_mappings_fenced(&[TileMapping::unmap(region)], None, signal(2))
+        .unwrap();
     rig.finish();
 }
 

@@ -695,6 +695,10 @@ pub trait HostGpu: Send + Sync {
     /// Tiles may still map into the pool: the host keeps its memory until the
     /// last such mapping is gone and the work submitted before has finished.
     /// No new mapping may name the pool.
+    ///
+    /// The host returns the memory in a later call that finds them finished,
+    /// a submission or a destroy among them. After [`HostGpu::wait_idle`] it
+    /// is returned.
     fn destroy_tile_pool(&self, pool: TilePoolId) {
         let _ = pool;
     }

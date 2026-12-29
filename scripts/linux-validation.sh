@@ -350,6 +350,8 @@ GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --lib -
 # The output says whether unbound reads were checked (that needs
 # residencyNonResidentStrict) or why the tests did not run.
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --lib -- tests_reserved --nocapture --test-threads=1
+# Again with binds that end after their queue is idle, as on a second queue.
+GANTRY_VKHOST_CONFORMANCE=1 GANTRY_VKHOST_BIND_LAG_MS=20 cargo test --release --locked -p gantry-host --lib -- tests_reserved --test-threads=1
 run_demo graphics --emitted --validation
 run_demo gfxstage --validation
 run_demo gfxstage --f16io --validation

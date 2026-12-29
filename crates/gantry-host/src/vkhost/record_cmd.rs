@@ -655,8 +655,10 @@ impl VkHost {
         self.flush_transitions(&mut submission)?;
         // Fenced binds are work too, held ones included.
         if let Some(binder) = &self.binder {
+            let queued = binder.queued();
             binder
-                .wait_submitted(binder.queued(), binder.failures())
+                .wait_submitted(queued, binder.failures())
+                .and_then(|()| binder.wait_ran(queued))
                 .map_err(|error| self.map_vk_error("bind_sparse", error))?;
         }
         if let Err(err) = self.device_idle() {

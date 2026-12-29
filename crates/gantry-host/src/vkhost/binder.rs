@@ -14,6 +14,10 @@
 //! caller that has to order something behind one first waits here, on the CPU,
 //! for that. So no submission waits for a value that nothing will signal.
 //!
+//! `vkDeviceWaitIdle` is not relied on for binds: a driver was seen to return
+//! from it with the bind timeline still behind. Whatever releases what a bind
+//! names, or claims the host is idle, waits on the timeline as well.
+//!
 //! A job the driver refuses stays at the front and is tried again at the next
 //! push, submission or wait.
 
@@ -270,6 +274,11 @@ impl Jobs {
         self.wait_submitted(ordered, failures)
     }
 
+    /// The value of the newest job the queue has taken.
+    pub(super) fn submitted(&self) -> u64 {
+        self.shared.state().submitted
+    }
+
     /// The value of the newest job.
     pub(super) fn queued(&self) -> u64 {
         self.shared.state().queued
@@ -334,6 +343,54 @@ struct BindQueue {
     /// The bind timeline.
     timeline: vk::Semaphore,
     host_timeline: vk::Semaphore,
+    #[cfg(test)]
+    lag: Arc<Lag>,
+}
+
+/// For tests: a bind queue that is done later than it is idle, which some
+/// drivers' second queue is and a device with one queue never is. A late job
+/// signals `done`, and a thread of its own passes that on from the host, so
+/// that no queue waits for the signal.
+#[cfg(test)]
+#[derive(Default)]
+struct Lag {
+    millis: AtomicU64,
+    done: vk::Semaphore,
+    relays: Mutex<Vec<JoinHandle<()>>>,
+}
+
+#[cfg(test)]
+impl BindQueue {
+    /// Signal the fence and the bind timeline `late` after the bind has run.
+    fn relay(
+        &self,
+        value: u64,
+        fence: Option<(Arc<OwnedSemaphore>, u64)>,
+        late: std::time::Duration,
+    ) {
+        let device = Arc::clone(&self.device);
+        let (done, timeline) = (self.lag.done, self.timeline);
+        let relay = std::thread::spawn(move || {
+            let (semaphores, values) = ([done], [value]);
+            let info = vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values);
+            // SAFETY: the binder outlives its relays, and so do the
+            // semaphores; each value is signalled once, in order.
+            unsafe {
+                device.wait_semaphores(&info, u64::MAX).unwrap();
+                std::thread::sleep(late);
+                let fence = fence.as_ref().map(|(fence, at)| (fence.raw(), *at));
+                for (semaphore, value) in fence.into_iter().chain([(timeline, value)]) {
+                    let signal = vk::SemaphoreSignalInfo::default()
+                        .semaphore(semaphore)
+                        .value(value);
+                    device.signal_semaphore(&signal).unwrap();
+                }
+            }
+        });
+        self.lag.relays.lock().unwrap().push(relay);
+    }
 }
 
 impl BindQueue {
@@ -376,6 +433,12 @@ impl BindQueue {
             signals.push(semaphore.raw());
             signal_values.push(*at);
         }
+        #[cfg(test)]
+        let late = std::time::Duration::from_millis(self.lag.millis.load(Ordering::Relaxed));
+        #[cfg(test)]
+        if !late.is_zero() {
+            (signals, signal_values) = (vec![self.lag.done], vec![value]);
+        }
         let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
             .wait_semaphore_values(&wait_values)
             .signal_semaphore_values(&signal_values);
@@ -404,7 +467,14 @@ impl BindQueue {
         unsafe {
             self.device
                 .queue_bind_sparse(self.queue, &[info], vk::Fence::null())
+        }?;
+        #[cfg(test)]
+        if !late.is_zero() {
+            let fence = job.signal.as_ref();
+            let fence = fence.map(|(fence, at)| (Arc::clone(fence), *at));
+            self.relay(value, fence, late);
         }
+        Ok(())
     }
 }
 
@@ -414,6 +484,8 @@ pub(super) struct Binder {
     device: Arc<ash::Device>,
     queue_lock: Arc<Mutex<()>>,
     timeline: vk::Semaphore,
+    #[cfg(test)]
+    lag: Arc<Lag>,
 }
 
 impl std::ops::Deref for Binder {
@@ -438,7 +510,15 @@ impl Binder {
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
         // SAFETY: the device has timeline semaphores, which the host requires.
         let timeline = unsafe { device.create_semaphore(&info, None) }?;
+        #[cfg(test)]
+        let lag = Arc::new(Lag {
+            // SAFETY: as for the bind timeline above.
+            done: unsafe { device.create_semaphore(&info, None) }?,
+            ..Lag::default()
+        });
         let target = BindQueue {
+            #[cfg(test)]
+            lag: Arc::clone(&lag),
             device: Arc::clone(&device),
             queue,
             lock: Arc::clone(&queue_lock),
@@ -456,7 +536,16 @@ impl Binder {
             device,
             queue_lock,
             timeline,
+            #[cfg(test)]
+            lag,
         })
+    }
+
+    /// End every bind from now on `late` after the queue is done with it.
+    #[cfg(test)]
+    pub(super) fn set_lag(&self, late: std::time::Duration) {
+        let millis = late.as_millis() as u64;
+        self.lag.millis.store(millis, Ordering::Relaxed);
     }
 
     pub(super) fn timeline(&self) -> vk::Semaphore {
@@ -476,18 +565,39 @@ impl Binder {
         completed
     }
 
-    /// [`Jobs::stop`]. The device must be idle before the binder is dropped.
+    /// Wait until the bind timeline has `value`, a job the queue has taken.
+    pub(super) fn wait_ran(&self, value: u64) -> Result<(), vk::Result> {
+        let (semaphores, values) = ([self.timeline], [value]);
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: the semaphore lives as long as this binder.
+        unsafe { self.device.wait_semaphores(&info, u64::MAX) }
+    }
+
+    /// [`Jobs::stop`], then wait for the binds the queue took. What they name
+    /// may be released after this and a `vkDeviceWaitIdle`.
     pub(super) fn stop(&mut self) {
         self.jobs.stop();
+        // A lost device runs nothing any more.
+        let _ = self.wait_ran(self.jobs.submitted());
+        #[cfg(test)]
+        for relay in self.lag.relays.lock().unwrap().drain(..) {
+            relay.join().unwrap();
+        }
     }
 }
 
 impl Drop for Binder {
     fn drop(&mut self) {
-        self.jobs.stop();
+        self.stop();
         self.jobs.shared.state().alive.clear();
-        // SAFETY: the thread is gone and the host has waited for the device.
-        unsafe { self.device.destroy_semaphore(self.timeline, None) };
+        // SAFETY: the thread is gone and its binds have run.
+        unsafe {
+            self.device.destroy_semaphore(self.timeline, None);
+            #[cfg(test)]
+            self.device.destroy_semaphore(self.lag.done, None);
+        }
     }
 }
 
