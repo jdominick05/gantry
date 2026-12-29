@@ -7291,3 +7291,152 @@ fn dead_forward_vgpr_phi_closure_and_controls() {
         }
     }
 }
+
+/// A guarded block holds a PC pointer in `v2` under a narrowed mask and then
+/// marks the enclosing saved mask with `v4 = -1`. `v_cmpx_eq_u32 -1, v4`
+/// leaves exactly the marked lanes, so the write to `v2` under it overwrites
+/// every pointer, which only the sentinel shows.
+#[derive(Clone, Copy, Default)]
+struct SentinelKill {
+    /// The value the guarded block marks with, if not the tested `-1`.
+    mark: Option<u32>,
+    /// Narrow the mask once more before marking, so lane 1 goes unmarked.
+    narrow_mark: bool,
+    /// Test with `v_cmpx_ne_u32`.
+    test_ne: bool,
+    /// Read `v2` under the tested mask before overwriting it.
+    read_first: bool,
+    /// Leave `v2` alone under the tested mask.
+    no_write: bool,
+}
+
+impl SentinelKill {
+    /// The program and the `s_getpc_b64` literal its rodata offset counts from.
+    fn words(self, rodata: &[u32]) -> (Vec<u32>, u32) {
+        let mut w = Vec::new();
+        w.extend([0x7E04_02FF, 0xDEAD_AAAA]); // v2 = v_prev
+        w.extend([0x7E10_02FF, 0xDEAD_BBBB]); // v8 = load sentinel
+        w.push(s_getpc_b64(4));
+        let pc = (w.len() * 4) as u32;
+        let literal = w.len() + 1;
+        w.extend([0x8006_FF04, 0]); // s6 = &rodata[0]
+        w.push(0x8207_8005); // s7 = hi
+        w.push(vop1(0x01, 4, 0x80)); // v4 = 0 under T (all lanes)
+        w.push(0x7D86_0081); // vcc = (1 <= v0), S = {1, 2, 3}
+        w.push(0xBE90_246A); // s_and_saveexec_b64 s[16:17], vcc
+        let outer = w.len();
+        w.push(0xBF88_0000); // s_cbranch_execz .L_test
+        w.push(vop2(0x1B, 1, 0x81, 0)); // v1 = v0 & 1
+        w.push(0x7D84_0281); // vcc = (v1 == 1), U = {1, 3}
+        w.push(0xBE92_246A); // s_and_saveexec_b64 s[18:19], vcc
+        let inner = w.len();
+        w.push(0xBF88_0000); // s_cbranch_execz .L_mark
+        w.push(vop1(0x01, 2, 6)); // v2 = s6 (PC lo)
+        w.push(vop1(0x01, 3, 7)); // v3 = s7 (PC hi)
+        w.extend(global_load(0x0C, 8, 2, NULL, 0)); // v8 = rodata[0]
+        w[inner] |= (w.len() - inner - 1) as u32;
+        w.push(0xBEFE_0412); // .L_mark: s_mov_b64 exec, s[18:19] (S)
+        if self.narrow_mark {
+            w.push(vop2(0x1B, 5, 0x82, 0)); // v5 = v0 & 2
+            w.push(0x7D84_0A82); // vcc = (v5 == 2) = {2, 3}
+            w.push(0xBE94_246A); // s_and_saveexec_b64 s[20:21], vcc
+        }
+        w.push(vop1(0x01, 4, self.mark.unwrap_or(0xC1))); // v4 = -1
+        w[outer] |= (w.len() - outer - 1) as u32;
+        w.push(0xBEFE_0410); // .L_test: s_mov_b64 exec, s[16:17] (T)
+        // v_cmpx_{eq,ne}_u32 -1, v4
+        w.push(if self.test_ne { 0x7DAA_08C1 } else { 0x7DA4_08C1 });
+        let test = w.len();
+        w.push(0xBF88_0000); // s_cbranch_execz .L_join
+        if self.read_first {
+            w.push(vop1(0x01, 9, 256 + 2)); // v9 = v2
+        }
+        if !self.no_write {
+            w.push(vop2(0x25, 2, 0xC0, 0)); // v2 = 64 + v0
+        }
+        w[test] |= (w.len() - test - 1) as u32;
+        w.push(0xBEFE_0410); // .L_join: s_mov_b64 exec, s[16:17]
+        w.push(vop2(0x1A, 10, 0x83, 0)); // v10 = tid * 8
+        w.extend(global_store(10, 2, 0));
+        w.extend([0xDC70_8004, (8 << 8) | 10]);
+        w.push(S_ENDPGM);
+        w[literal] = (w.len() * 4) as u32 - pc;
+        w.extend(rodata);
+        (w, pc)
+    }
+}
+
+#[test]
+fn sentinel_tested_overwrite_kills_the_pc_pointer() {
+    const RODATA: [u32; 4] = [0xC300_0000, 0xC300_0001, 0xC300_0002, 0xC300_0003];
+    for wave64 in [false, true] {
+        let (words, pc) = SentinelKill::default().words(&RODATA);
+        let name = if wave64 {
+            "pc_rel_sentinel_kill_w64"
+        } else {
+            "pc_rel_sentinel_kill_w32"
+        };
+        let (module, mem) =
+            run_compute_wave_cfg(name, &words, &[OUT as u32, (OUT >> 32) as u32], 4, wave64);
+        assert_no_pc_const_in_select_old_dst(&module.words, pc);
+        for lane in 0..4u32 {
+            let base = OUT + 8 * u64::from(lane);
+            let v2 = if lane == 0 { 0xDEAD_AAAA } else { 64 + lane };
+            let v8 = if lane % 2 == 1 {
+                RODATA[0]
+            } else {
+                0xDEAD_BBBB
+            };
+            assert_eq!(mem[&base], v2, "wave64={wave64} lane {lane} v2");
+            assert_eq!(mem[&(base + 4)], v8, "wave64={wave64} lane {lane} v8");
+        }
+    }
+}
+
+#[test]
+fn sentinel_kill_stays_refused_unless_it_covers_every_pointer_lane() {
+    let base = SentinelKill::default();
+    for (case, variant) in [
+        (
+            "another mark",
+            SentinelKill {
+                mark: Some(0x85),
+                ..base
+            },
+        ),
+        (
+            "narrow mark",
+            SentinelKill {
+                narrow_mark: true,
+                ..base
+            },
+        ),
+        (
+            "not an equality",
+            SentinelKill {
+                test_ne: true,
+                ..base
+            },
+        ),
+        (
+            "read before the write",
+            SentinelKill {
+                read_first: true,
+                ..base
+            },
+        ),
+        (
+            "no write",
+            SentinelKill {
+                no_write: true,
+                ..base
+            },
+        ),
+    ] {
+        let (words, _) = variant.words(&[0; 4]);
+        for wave64 in [false, true] {
+            eprintln!("{case} wave64={wave64}");
+            assert_refusal_cfg(&words, 2, wave64, "pc pointer read as data");
+        }
+    }
+}
