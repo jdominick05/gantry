@@ -568,13 +568,32 @@ fn what_a_late_bind_names_is_released_only_after_it() {
     };
     let host = &rig.host;
     let binder = host.binder.as_ref().expect("a binder");
-    binder.set_lag(Duration::from_millis(50));
     let pool_bytes = || host.sparse_memory_stats().unwrap().pool_bytes;
     let size = 512;
     let (texture, tiling) = rig.texture(size, 1, 1);
     let (other, _) = rig.texture(size, 1, 1);
     let (width, height) = level_tiles(&tiling, size, 0);
     let region = level(&tiling, texture, size, 0);
+
+    // For the log: is this device's idle wait enough for a bind?
+    let probe = rig.pool(width * height);
+    let missing = (0..50)
+        .filter(|turn| {
+            let mapping = if turn % 2 == 0 {
+                TileMapping::map(region, probe, 0)
+            } else {
+                TileMapping::unmap(region)
+            };
+            host.update_tile_mappings(&[mapping]).unwrap();
+            let queued = binder.queued();
+            binder.wait_submitted(queued, binder.failures()).unwrap();
+            host.device_idle().unwrap();
+            binder.completed() < queued
+        })
+        .count();
+    println!("after vkDeviceWaitIdle a bind's timeline value was missing {missing} of 50 times");
+    host.destroy_tile_pool(probe);
+    binder.set_lag(Duration::from_millis(50));
 
     // Idle means bound: a destroyed pool that nothing maps into is gone.
     let pool = rig.pool(width * height);

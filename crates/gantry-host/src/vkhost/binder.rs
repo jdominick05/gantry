@@ -356,7 +356,9 @@ struct BindQueue {
 struct Lag {
     millis: AtomicU64,
     done: vk::Semaphore,
-    relays: Mutex<Vec<JoinHandle<()>>>,
+    /// The newest relay, which joins the one before it, so that the values
+    /// are signalled in order.
+    newest: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[cfg(test)]
@@ -370,7 +372,9 @@ impl BindQueue {
     ) {
         let device = Arc::clone(&self.device);
         let (done, timeline) = (self.lag.done, self.timeline);
-        let relay = std::thread::spawn(move || {
+        let mut newest = self.lag.newest.lock().unwrap();
+        let earlier = newest.take();
+        *newest = Some(std::thread::spawn(move || {
             let (semaphores, values) = ([done], [value]);
             let info = vk::SemaphoreWaitInfo::default()
                 .semaphores(&semaphores)
@@ -380,6 +384,9 @@ impl BindQueue {
             unsafe {
                 device.wait_semaphores(&info, u64::MAX).unwrap();
                 std::thread::sleep(late);
+                if let Some(earlier) = earlier {
+                    earlier.join().unwrap();
+                }
                 let fence = fence.as_ref().map(|(fence, at)| (fence.raw(), *at));
                 for (semaphore, value) in fence.into_iter().chain([(timeline, value)]) {
                     let signal = vk::SemaphoreSignalInfo::default()
@@ -388,8 +395,7 @@ impl BindQueue {
                     device.signal_semaphore(&signal).unwrap();
                 }
             }
-        });
-        self.lag.relays.lock().unwrap().push(relay);
+        }));
     }
 }
 
@@ -582,8 +588,8 @@ impl Binder {
         // A lost device runs nothing any more.
         let _ = self.wait_ran(self.jobs.submitted());
         #[cfg(test)]
-        for relay in self.lag.relays.lock().unwrap().drain(..) {
-            relay.join().unwrap();
+        if let Some(newest) = self.lag.newest.lock().unwrap().take() {
+            newest.join().unwrap();
         }
     }
 }
