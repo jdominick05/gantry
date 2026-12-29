@@ -8,7 +8,7 @@
 //! bound, copied and destroyed through the required methods.
 //!
 //! Every method that takes these types is a default method that answers
-//! [`GpuError::Unsupported`](crate::GpuError::Unsupported). Two flags report
+//! [`GpuError::Unsupported`]. Two flags report
 //! what a host overrides:
 //!
 //! - [`Features::sparse_textures`](crate::device::Features::sparse_textures):

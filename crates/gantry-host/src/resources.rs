@@ -632,7 +632,7 @@ impl Allocator {
         self.ledger.snapshot()
     }
 
-    fn type_index(&self, bits: u32, kind: MemoryKind) -> Option<u32> {
+    pub(crate) fn type_index(&self, bits: u32, kind: MemoryKind) -> Option<u32> {
         if kind == MemoryKind::DeviceHostCoherent {
             // Fail closed: never fall back to non-device-local memory.
             return select_device_host_coherent_type(&self.mem, bits).map(|(index, _)| index);

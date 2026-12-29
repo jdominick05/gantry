@@ -6,6 +6,12 @@ use ash::vk;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Features {
     pub robust_buffer_access: bool,
+    /// `sparseBinding` and `sparseResidencyImage2D` are enabled and the host's
+    /// queue family binds sparse memory: sparse 2D images work.
+    pub sparse_textures: bool,
+    /// `residencyNonResidentStrict`: unbound sparse memory reads zero. The
+    /// host reports reserved textures only with both.
+    pub residency_non_resident_strict: bool,
     pub descriptor_buffer: bool,
     pub descriptor_indexing: bool,
     /// `VkPhysicalDeviceVulkan12Features::runtimeDescriptorArray`, needed by

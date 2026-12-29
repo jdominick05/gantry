@@ -346,6 +346,10 @@ GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test 
 # The slots `texture_view_slots` answers are the indexes in the heap records
 # shaders read; only a test inside the crate sees the record bytes.
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --lib -- texture_view_slots_are_the_indexes
+# Reserved textures: the bind paths run on any device with sparse 2D images.
+# The output says whether unbound reads were checked (that needs
+# residencyNonResidentStrict) or why the tests did not run.
+GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --lib -- tests_reserved --nocapture --test-threads=1
 run_demo graphics --emitted --validation
 run_demo gfxstage --validation
 run_demo gfxstage --f16io --validation

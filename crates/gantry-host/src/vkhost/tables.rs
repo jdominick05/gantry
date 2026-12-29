@@ -374,6 +374,32 @@ impl VkHost {
     /// synchronised by `queue_lock`. The caller holds `submission` when the
     /// submit carries a host-timeline value, so those reach the queue in order.
     pub(super) fn queue_submit(&self, info: vk::SubmitInfo2<'_>) -> Result<(), vk::Result> {
+        // A sparse bind is not ordered with submissions by the queue, so this
+        // one waits for the last bind until the GPU is seen past it.
+        let bind = self.bind_value.load(Ordering::Acquire);
+        let mut waits = Vec::new();
+        if bind > self.last_completed.load(Ordering::Acquire) {
+            if info.wait_semaphore_info_count > 0 {
+                // SAFETY: the builder set the pointer and count from a slice
+                // that outlives `info`.
+                waits.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(
+                        info.p_wait_semaphore_infos,
+                        info.wait_semaphore_info_count as usize,
+                    )
+                });
+            }
+            waits.push(
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.timeline_semaphore)
+                    .value(bind)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+            );
+        }
+        let mut info: vk::SubmitInfo2<'_> = info;
+        if !waits.is_empty() {
+            info = info.wait_semaphore_infos(&waits);
+        }
         let _queue = self
             .queue_lock
             .lock()

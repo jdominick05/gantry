@@ -658,6 +658,7 @@ impl super::VkHost {
         }
         let bound = unsafe { device.bind_image_memory(image, backing.memory, offset) };
         let mut texture = super::VkTexture {
+            sparse: None,
             image,
             allocation: None,
             placed_heap: Some(backing),

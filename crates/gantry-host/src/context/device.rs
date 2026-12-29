@@ -421,6 +421,15 @@ impl Context {
         }
         let mut core = vk::PhysicalDeviceFeatures::default();
         core.robust_buffer_access = s.robust_buffer_access;
+        // Reserved textures (RFC 0009): sparse 2D images, bound on the queue
+        // the host submits to.
+        let sparse_textures = s.sparse_binding == vk::TRUE
+            && s.sparse_residency_image2_d == vk::TRUE
+            && unsafe { instance.get_physical_device_queue_family_properties(pd) }[family as usize]
+                .queue_flags
+                .contains(vk::QueueFlags::SPARSE_BINDING);
+        core.sparse_binding = vk::Bool32::from(sparse_textures);
+        core.sparse_residency_image2_d = vk::Bool32::from(sparse_textures);
         core.image_cube_array = s.image_cube_array;
         core.independent_blend = s.independent_blend;
         core.geometry_shader = s.geometry_shader;
@@ -601,6 +610,11 @@ impl Context {
         }
         let enabled = Features {
             robust_buffer_access: core.robust_buffer_access == vk::TRUE,
+            sparse_textures: core.sparse_residency_image2_d == vk::TRUE,
+            residency_non_resident_strict: unsafe { instance.get_physical_device_properties(pd) }
+                .sparse_properties
+                .residency_non_resident_strict
+                == vk::TRUE,
             descriptor_indexing: s12.descriptor_indexing == vk::TRUE,
             runtime_descriptor_array: s12.runtime_descriptor_array == vk::TRUE,
             descriptor_binding_partially_bound: s12.descriptor_binding_partially_bound == vk::TRUE,

@@ -1,0 +1,346 @@
+//! What a bind of reserved-texture tiles costs (RFC 0009): the call, the time
+//! until it signals, one call against many, and what it adds to work on the
+//! graphics queue.
+//!
+//! `cargo run --release -p gantry-host --bin sparsebench -- [--device N] [--validation] [--runs N]`
+
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, ensure, Context as _, Result};
+use ash::vk;
+use gantry_host::context::{validation_errors, Context};
+use gantry_host::vkhost::VkHost;
+use gantry_host_api::command::{
+    BufferCopy, BufferRange, CommandListKind, Extent3, FenceSignal, Offset3, SubmitDesc,
+};
+use gantry_host_api::handle::{BufferId, CommandListId, FenceId, TextureId, TilePoolId};
+use gantry_host_api::resource::{BufferDesc, BufferUsage, Format, TextureDesc, TextureUsage};
+use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion};
+use gantry_host_api::HostGpu;
+
+const TIMEOUT: Option<u64> = Some(30_000_000_000);
+/// The texture's side; at 4 bytes a texel it has 4096 tiles of 128 by 128.
+const SIZE: u32 = 8192;
+const POOL_TILES: u32 = 1024;
+const BATCHES: [u32; 3] = [1, 64, 1000];
+/// Each copy of the load the graphics queue carries in the stall test.
+const LOAD_BYTES: u64 = 64 << 20;
+const LOAD_COPIES: u32 = 32;
+
+struct Bench {
+    host: VkHost,
+    texture: TextureId,
+    pool: TilePoolId,
+    tiles_wide: u32,
+    fence: FenceId,
+    value: u64,
+    runs: usize,
+}
+
+/// Median and largest of a set of durations, in milliseconds.
+#[derive(Clone, Copy)]
+struct Spread {
+    median: f64,
+    max: f64,
+}
+
+fn spread(mut samples: Vec<Duration>) -> Spread {
+    samples.sort_unstable();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    Spread {
+        median: ms(samples[samples.len() / 2]),
+        max: ms(samples[samples.len() - 1]),
+    }
+}
+
+impl std::fmt::Display for Spread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:8.3} (max {:8.3})", self.median, self.max)
+    }
+}
+
+impl Bench {
+    /// The first `count` tiles of level 0, row by row, as whole rows and a
+    /// shorter last one, bound to `pool` from its first tile (or unbound).
+    fn mappings(&self, count: u32, map: bool) -> Vec<TileMapping> {
+        let mut mappings = Vec::new();
+        let mut done = 0;
+        while done < count {
+            let width = self.tiles_wide.min(count - done);
+            let region = TileRegion::texture(
+                self.texture,
+                0,
+                0,
+                Offset3::new(0, done / self.tiles_wide, 0),
+                Extent3::new(width, 1, 1),
+            );
+            mappings.push(if map {
+                TileMapping::map(region, self.pool, done)
+            } else {
+                TileMapping::unmap(region)
+            });
+            done += width;
+        }
+        mappings
+    }
+
+    /// One mapping per tile, each for its own call.
+    fn single(&self, index: u32, map: bool) -> TileMapping {
+        let region = TileRegion::texture(
+            self.texture,
+            0,
+            0,
+            Offset3::new(index % self.tiles_wide, index / self.tiles_wide, 0),
+            Extent3::new(1, 1, 1),
+        );
+        if map {
+            TileMapping::map(region, self.pool, index)
+        } else {
+            TileMapping::unmap(region)
+        }
+    }
+
+    fn signal(&mut self) -> FenceSignal {
+        self.value += 1;
+        FenceSignal {
+            fence: self.fence,
+            value: self.value,
+        }
+    }
+
+    fn wait(&self) -> Result<()> {
+        self.host
+            .wait_fence(self.fence, self.value, TIMEOUT)
+            .context("waiting for the fence")
+    }
+
+    /// Time of the call, and time from the call until the bind has signalled.
+    fn bind(&mut self, mappings: &[TileMapping]) -> Result<(Duration, Duration)> {
+        let signal = self.signal();
+        let start = Instant::now();
+        self.host
+            .update_tile_mappings_fenced(mappings, None, Some(signal))?;
+        let call = start.elapsed();
+        self.wait()?;
+        Ok((call, start.elapsed()))
+    }
+
+    fn one_call(&mut self, count: u32) -> Result<()> {
+        let (map, unmap) = (self.mappings(count, true), self.mappings(count, false));
+        let mut samples: [Vec<Duration>; 4] = Default::default();
+        for _ in 0..self.runs {
+            let (call, done) = self.bind(&map)?;
+            samples[0].push(call);
+            samples[1].push(done);
+            let (call, done) = self.bind(&unmap)?;
+            samples[2].push(call);
+            samples[3].push(done);
+        }
+        let [map_call, map_done, unmap_call, unmap_done] = samples.map(spread);
+        println!("{count:>5} blocks, one call:");
+        println!("        map    call {map_call} ms   signalled {map_done} ms");
+        println!("        unmap  call {unmap_call} ms   signalled {unmap_done} ms");
+        Ok(())
+    }
+
+    /// `count` calls of one block each, and one wait at the end.
+    fn many_calls(&mut self, count: u32) -> Result<()> {
+        let mut samples: [Vec<Duration>; 2] = Default::default();
+        for _ in 0..self.runs {
+            let start = Instant::now();
+            for index in 0..count - 1 {
+                self.host
+                    .update_tile_mappings(&[self.single(index, true)])?;
+            }
+            let signal = self.signal();
+            self.host.update_tile_mappings_fenced(
+                &[self.single(count - 1, true)],
+                None,
+                Some(signal),
+            )?;
+            samples[0].push(start.elapsed());
+            self.wait()?;
+            samples[1].push(start.elapsed());
+            let unmap = self.mappings(count, false);
+            self.bind(&unmap)?;
+        }
+        let [calls, done] = samples.map(spread);
+        println!("{count:>5} blocks, {count} calls:");
+        println!("        map   calls {calls} ms   signalled {done} ms");
+        Ok(())
+    }
+
+    /// From the submission of `load` (if any) until a small submission made
+    /// after it (and after a bind of `blocks`, if any) has signalled.
+    fn queue_latency(
+        &mut self,
+        load: Option<&Copies>,
+        blocks: u32,
+        small: &Copies,
+    ) -> Result<Spread> {
+        let mut samples = Vec::new();
+        for _ in 0..self.runs {
+            // A submitted list is recorded again before its next use.
+            if let Some(load) = load {
+                load.record(&self.host)?;
+            }
+            small.record(&self.host)?;
+            let start = Instant::now();
+            if let Some(load) = load {
+                self.host.submit(&SubmitDesc::new(&[load.list]))?;
+            }
+            if blocks > 0 {
+                let map = self.mappings(blocks, true);
+                self.host.update_tile_mappings(&map)?;
+            }
+            let signal = self.signal();
+            self.host
+                .submit(&SubmitDesc::new(&[small.list]).signalling(signal.fence, signal.value))?;
+            self.wait()?;
+            samples.push(start.elapsed());
+            self.host.wait_idle()?;
+            if blocks > 0 {
+                let unmap = self.mappings(blocks, false);
+                self.bind(&unmap)?;
+            }
+        }
+        Ok(spread(samples))
+    }
+}
+
+/// A command list that copies one buffer to another, a number of times.
+struct Copies {
+    source: BufferId,
+    target: BufferId,
+    list: CommandListId,
+    bytes: u64,
+    count: u32,
+}
+
+impl Copies {
+    fn new(host: &VkHost, bytes: u64, count: u32) -> Result<Self> {
+        let desc = BufferDesc::new(bytes, BufferUsage::STAGING);
+        Ok(Self {
+            source: host.create_buffer(&desc)?,
+            target: host.create_buffer(&desc)?,
+            list: host.create_command_list(CommandListKind::Graphics)?,
+            bytes,
+            count,
+        })
+    }
+
+    fn record(&self, host: &VkHost) -> Result<()> {
+        host.begin_command_list(self.list)?;
+        for _ in 0..self.count {
+            host.copy_buffer(
+                self.list,
+                &BufferCopy::new(BufferRange::new(self.source, 0, self.bytes), self.target, 0),
+            )?;
+        }
+        host.end_command_list(self.list)?;
+        Ok(())
+    }
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let (mut device, mut validation, mut runs) = (None, false, 30usize);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--device" => {
+                device = Some(args.next().context("--device needs an index")?.parse()?);
+            }
+            "--validation" => validation = true,
+            "--runs" => runs = args.next().context("--runs needs a count")?.parse()?,
+            other => return Err(anyhow!("unknown argument {other}")),
+        }
+    }
+    ensure!(runs > 0, "--runs must be at least 1");
+
+    let context = Context::new(validation, device, None)?;
+    let name = context.name.clone();
+    let strict = context.features.residency_non_resident_strict;
+    let graphics = unsafe {
+        context
+            .instance
+            .get_physical_device_queue_family_properties(context.pd)
+    }[context.family as usize]
+        .queue_flags
+        .contains(vk::QueueFlags::GRAPHICS);
+    let host = VkHost::new(context)?;
+    println!("device: {name}");
+    println!("residencyNonResidentStrict: {strict}; queue has graphics: {graphics}");
+    if !host.features().sparse_textures {
+        println!("SKIPPED: the device has no reserved textures");
+        return Ok(());
+    }
+
+    let texture = host.create_reserved_texture(&TextureDesc::texture_2d(
+        SIZE,
+        SIZE,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            copy_dest: true,
+            ..TextureUsage::NONE
+        },
+    ))?;
+    let tiling = host.texture_tiling(texture)?;
+    let tiles_wide = SIZE / tiling.tile_width;
+    let pool = host.create_tile_pool(&TilePoolDesc::new(POOL_TILES))?;
+    let fence = host.create_fence(0)?;
+    let mut bench = Bench {
+        host,
+        texture,
+        pool,
+        tiles_wide,
+        fence,
+        value: 0,
+        runs,
+    };
+    // The initial transition and first-use costs are not part of a bind.
+    bench.host.wait_idle()?;
+    let warm = bench.mappings(POOL_TILES, true);
+    bench.bind(&warm)?;
+    let warm = bench.mappings(POOL_TILES, false);
+    bench.bind(&warm)?;
+
+    println!(
+        "tile {}x{}, {runs} runs, median (max)",
+        tiling.tile_width, tiling.tile_height
+    );
+    for count in BATCHES {
+        bench.one_call(count)?;
+    }
+    for count in &BATCHES[1..] {
+        bench.many_calls(*count)?;
+    }
+
+    let small = Copies::new(&bench.host, 256, 1)?;
+    let load = Copies::new(&bench.host, LOAD_BYTES, LOAD_COPIES)?;
+    println!("graphics queue: until a small submission has signalled");
+    for (label, load) in [("idle queue", None), ("behind a load", Some(&load))] {
+        let alone = bench.queue_latency(load, 0, &small)?;
+        println!("  {label:>13}, no bind:       {alone} ms");
+        for count in BATCHES {
+            let bound = bench.queue_latency(load, count, &small)?;
+            println!(
+                "  {label:>13}, {count:>4} blocks:   {bound} ms   added {:8.3} ms",
+                bound.median - alone.median
+            );
+        }
+    }
+
+    let stats = bench.host.sparse_memory_stats()?;
+    println!(
+        "reserved {} MiB, pools {} MiB",
+        stats.reserved_bytes >> 20,
+        stats.pool_bytes >> 20
+    );
+    bench.host.destroy_texture(bench.texture);
+    bench.host.destroy_tile_pool(bench.pool);
+    bench.host.wait_idle()?;
+    drop(bench);
+    ensure!(validation_errors() == 0, "validation errors");
+    Ok(())
+}

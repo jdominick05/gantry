@@ -1,0 +1,686 @@
+//! Reserved 2D textures (RFC 0009): sparse residency images, tile pools and
+//! `vkQueueBindSparse`.
+//!
+//! Order: a bind waits for the host timeline's last value and signals the next
+//! one, so it starts after every earlier submission. The queue does not order
+//! later submissions behind a sparse bind by itself, so `queue_submit` makes
+//! each of them wait for that value (`VkHost::bind_value`).
+//!
+//! What may be mapped where is [`TileTable`]'s answer, shared with the mock
+//! host. This module turns its changes into binds.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
+use std::sync::MutexGuard;
+
+use ash::vk;
+use gantry_host_api::command::{FenceSignal, FenceWait, SubmitDesc};
+use gantry_host_api::error::{GpuError, GpuResult};
+use gantry_host_api::handle::{TextureId, TilePoolId};
+use gantry_host_api::resource::TextureDesc;
+use gantry_host_api::sparse::{
+    check_reserved_texture, SparseMemoryStats, TextureTiling, TileChange, TileMapping,
+    TilePoolDesc, TileTable, TILE_BYTES,
+};
+
+use super::device::{allocation_error, vk_error};
+use super::textures::{image_format_list, texture_state};
+use super::{Submission, VkHost, VkTexture};
+use crate::context::Context;
+use crate::resources::{Allocation, Allocator, MemoryKind, Placement};
+
+/// The reason a reserved texture or pool is refused.
+pub(super) const SPARSE_TEXTURES: &str = "sparse textures";
+
+/// What the host keeps per reserved texture to place its binds.
+#[derive(Debug)]
+struct ReservedImage {
+    image: vk::Image,
+    tiling: TextureTiling,
+    width: u32,
+    height: u32,
+    /// Where the mip tail starts in the image's opaque binding space, and the
+    /// distance between the tails of two layers (0 with a single tail).
+    tail_offset: u64,
+    tail_stride: u64,
+    /// The address space the image takes.
+    bytes: u64,
+    /// Memory the host itself bound (the metadata aspect).
+    metadata_bytes: u64,
+}
+
+/// Memory for one piece of an image's metadata aspect, and where it binds.
+struct MetadataBind {
+    allocation: Allocation,
+    resource_offset: u64,
+    size: u64,
+}
+
+#[derive(Debug)]
+struct Pool {
+    allocation: Allocation,
+    bytes: u64,
+}
+
+/// The reserved textures, tile pools and mappings of a host. Lock order: after
+/// `submission`, before `queue_lock`.
+#[derive(Debug, Default)]
+pub(super) struct SparseState {
+    table: TileTable,
+    textures: HashMap<TextureId, ReservedImage>,
+    /// Every pool that holds memory: live ones, and destroyed ones that a
+    /// texture still maps into.
+    pools: HashMap<TilePoolId, Pool>,
+    /// The index of the next pool id; ids are not reused.
+    next_pool: u32,
+    /// Ids the caller has not destroyed.
+    live_pools: std::collections::HashSet<TilePoolId>,
+    /// Pool memory waiting for the host-timeline value that frees it.
+    retired: Vec<(u64, Pool)>,
+}
+
+impl SparseState {
+    fn retire_pools(&mut self, freed: Vec<TilePoolId>, gate: u64) {
+        for id in freed {
+            if let Some(pool) = self.pools.remove(&id) {
+                self.retired.push((gate, pool));
+            }
+        }
+    }
+}
+
+/// The binds of one image.
+#[derive(Default)]
+struct ImageBinds {
+    levels: Vec<vk::SparseImageMemoryBind>,
+    opaque: Vec<vk::SparseMemoryBind>,
+}
+
+impl VkHost {
+    pub(super) fn sparse_state(&self) -> MutexGuard<'_, SparseState> {
+        self.sparse
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The three methods reserved buffers share name that capability on a
+    /// host without any reserved resource, as their defaults do.
+    pub(super) fn require_reserved(&self) -> GpuResult<()> {
+        if self.features.sparse_textures {
+            Ok(())
+        } else {
+            Err(GpuError::Unsupported("sparse resources"))
+        }
+    }
+
+    fn require_sparse_textures(&self) -> GpuResult<()> {
+        if self.features.sparse_textures {
+            Ok(())
+        } else {
+            Err(GpuError::Unsupported(SPARSE_TEXTURES))
+        }
+    }
+
+    pub(super) fn create_reserved_texture_now(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.require_sparse_textures()?;
+        check_reserved_texture(desc)?;
+        let flags = vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
+        let spec = self.prepare_image_spec(desc, flags)?;
+        let samples = vk::SampleCountFlags::TYPE_1;
+        let offered = unsafe {
+            self.context
+                .instance
+                .get_physical_device_sparse_image_format_properties(
+                    self.context.pd,
+                    spec.format,
+                    spec.ty,
+                    samples,
+                    spec.usage,
+                    vk::ImageTiling::OPTIMAL,
+                )
+        };
+        if offered.is_empty() {
+            return Err(GpuError::Unsupported(SPARSE_TEXTURES));
+        }
+        let mut create_list = image_format_list(spec.view_formats.as_ref());
+        let info = vk::ImageCreateInfo::default()
+            .flags(spec.flags)
+            .image_type(spec.ty)
+            .format(spec.format)
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(samples)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(spec.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let info = if spec.view_formats.is_some() {
+            info.push_next(&mut create_list)
+        } else {
+            info
+        };
+        let device = &self.context.device;
+        let image = unsafe { device.create_image(&info, None) }.map_err(vk_error)?;
+        let (reserved, metadata) = match self.reserved_layout(image, desc) {
+            Ok(layout) => layout,
+            Err(error) => {
+                unsafe { device.destroy_image(image, None) };
+                return Err(error);
+            }
+        };
+        let tiling = reserved.tiling;
+        let binds: Vec<vk::SparseMemoryBind> = metadata
+            .iter()
+            .map(|bind| {
+                vk::SparseMemoryBind::default()
+                    .resource_offset(bind.resource_offset)
+                    .size(bind.size)
+                    .memory(bind.allocation.memory)
+                    .memory_offset(bind.allocation.offset)
+                    .flags(vk::SparseMemoryBindFlags::METADATA)
+            })
+            .collect();
+        let texture = VkTexture {
+            image,
+            allocation: None,
+            placed_heap: None,
+            req_size: None,
+            sparse: Some(metadata.into_iter().map(|bind| bind.allocation).collect()),
+        };
+        // The specification caps the address space of all sparse resources.
+        let limit = unsafe {
+            self.context
+                .instance
+                .get_physical_device_properties(self.context.pd)
+        }
+        .limits
+        .sparse_address_space_size;
+        let taken: u64 = self.sparse_state().textures.values().map(|t| t.bytes).sum();
+        if taken.saturating_add(reserved.bytes) > limit {
+            self.release_texture(texture);
+            return Err(GpuError::OutOfMemory);
+        }
+        let state = match texture_state(desc.initial_state, desc) {
+            Ok(state) => state,
+            Err(error) => {
+                self.release_texture(texture);
+                return Err(error);
+            }
+        };
+        // The metadata aspect must be bound before anything uses the image,
+        // the initial transition included; `queue_submit` waits for the bind.
+        if !binds.is_empty() {
+            let mut images = BTreeMap::new();
+            images.insert(
+                image,
+                ImageBinds {
+                    levels: Vec::new(),
+                    opaque: binds,
+                },
+            );
+            let mut submission = self.submission();
+            if let Err(error) = self.bind_sparse(&mut submission, &images, None, None) {
+                drop(submission);
+                self.release_texture(texture);
+                return Err(error);
+            }
+        }
+        let id = self.insert_texture(desc, texture, state);
+        let mut sparse = self.sparse_state();
+        sparse.table.insert_texture(id, desc, tiling);
+        sparse.textures.insert(id, reserved);
+        Ok(id)
+    }
+
+    /// The image's tiling, and the memory for its metadata aspect with where
+    /// each piece binds.
+    fn reserved_layout(
+        &self,
+        image: vk::Image,
+        desc: &TextureDesc,
+    ) -> GpuResult<(ReservedImage, Vec<MetadataBind>)> {
+        let device = &self.context.device;
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let type_bit = self
+            .sparse_memory_type
+            .map(|index| 1u32 << index)
+            .ok_or(GpuError::Unsupported(SPARSE_TEXTURES))?;
+        // A tile is 64 KiB, and a pool's memory must be usable by the image.
+        if requirements.alignment != TILE_BYTES || requirements.memory_type_bits & type_bit == 0 {
+            return Err(GpuError::Unsupported(SPARSE_TEXTURES));
+        }
+        let aspects = unsafe { device.get_image_sparse_memory_requirements(image) };
+        let color = aspects
+            .iter()
+            .find(|a| {
+                a.format_properties
+                    .aspect_mask
+                    .contains(vk::ImageAspectFlags::COLOR)
+            })
+            .ok_or(GpuError::Unsupported(SPARSE_TEXTURES))?;
+        let granularity = color.format_properties.image_granularity;
+        let single = color
+            .format_properties
+            .flags
+            .contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
+        let first_tail_mip = if color.image_mip_tail_size > 0 {
+            color.image_mip_tail_first_lod.min(desc.mip_levels)
+        } else {
+            desc.mip_levels
+        };
+        let has_tail = first_tail_mip < desc.mip_levels;
+        let tail_tiles = if has_tail {
+            color.image_mip_tail_size.div_ceil(TILE_BYTES) as u32
+        } else {
+            0
+        };
+        let tiling = TextureTiling {
+            tile_width: granularity.width,
+            tile_height: granularity.height,
+            first_tail_mip,
+            tail_tiles,
+            tail_count: match (has_tail, single) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => desc.array_layers,
+            },
+        };
+        let mut metadata: Vec<MetadataBind> = Vec::new();
+        for aspect in aspects.iter().filter(|a| {
+            a.format_properties
+                .aspect_mask
+                .contains(vk::ImageAspectFlags::METADATA)
+                && a.image_mip_tail_size > 0
+        }) {
+            let tails = if aspect
+                .format_properties
+                .flags
+                .contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL)
+            {
+                1
+            } else {
+                desc.array_layers
+            };
+            for layer in 0..tails {
+                let wanted = vk::MemoryRequirements {
+                    size: aspect.image_mip_tail_size,
+                    alignment: TILE_BYTES,
+                    memory_type_bits: type_bit,
+                };
+                match self
+                    .allocator
+                    .allocate(wanted, MemoryKind::Device, Placement::Optimal)
+                {
+                    Ok(allocation) => metadata.push(MetadataBind {
+                        allocation,
+                        resource_offset: aspect.image_mip_tail_offset
+                            + u64::from(layer) * aspect.image_mip_tail_stride,
+                        size: aspect.image_mip_tail_size,
+                    }),
+                    Err(error) => {
+                        for bind in metadata {
+                            self.allocator.free(bind.allocation);
+                        }
+                        return Err(allocation_error(&error));
+                    }
+                }
+            }
+        }
+        let metadata_bytes = metadata.iter().map(|bind| bind.size).sum();
+        let reserved = ReservedImage {
+            image,
+            tiling,
+            width: desc.width,
+            height: desc.height,
+            tail_offset: color.image_mip_tail_offset,
+            tail_stride: if single {
+                0
+            } else {
+                color.image_mip_tail_stride
+            },
+            bytes: requirements.size,
+            metadata_bytes,
+        };
+        Ok((reserved, metadata))
+    }
+
+    pub(super) fn texture_tiling_now(&self, texture: TextureId) -> GpuResult<TextureTiling> {
+        self.require_sparse_textures()?;
+        self.sparse_state()
+            .table
+            .tiling(texture)
+            .ok_or(GpuError::InvalidHandle)
+    }
+
+    pub(super) fn create_tile_pool_now(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId> {
+        self.require_sparse_textures()?;
+        if desc.tile_count == 0 {
+            return Err(GpuError::InvalidArgument("empty tile pool"));
+        }
+        let type_index = self
+            .sparse_memory_type
+            .ok_or(GpuError::Unsupported(SPARSE_TEXTURES))?;
+        let wanted = vk::MemoryRequirements {
+            size: desc.bytes(),
+            alignment: TILE_BYTES,
+            memory_type_bits: 1 << type_index,
+        };
+        let allocation = self
+            .allocator
+            .allocate(wanted, MemoryKind::Device, Placement::Optimal)
+            .map_err(|error| allocation_error(&error))?;
+        let mut sparse = self.sparse_state();
+        let id = TilePoolId::new(sparse.next_pool, 0);
+        sparse.next_pool += 1;
+        sparse.table.insert_pool(id, desc.tile_count);
+        sparse.live_pools.insert(id);
+        sparse.pools.insert(
+            id,
+            Pool {
+                allocation,
+                bytes: desc.bytes(),
+            },
+        );
+        Ok(id)
+    }
+
+    pub(super) fn destroy_tile_pool_now(&self, pool: TilePoolId) {
+        let submission = self.submission();
+        let last = submission.timeline.value();
+        {
+            let mut sparse = self.sparse_state();
+            if !sparse.live_pools.remove(&pool) {
+                return;
+            }
+            if sparse.table.destroy_pool(pool) {
+                sparse.retire_pools(vec![pool], last);
+            }
+        }
+        let completed = self.completed(&submission);
+        self.release_due(submission, completed);
+    }
+
+    /// Forget a reserved texture that is being destroyed; `last` is the
+    /// host-timeline value of the newest work. A no-op for other textures.
+    pub(super) fn forget_reserved_texture(&self, texture: TextureId, last: u64) {
+        let mut sparse = self.sparse_state();
+        if sparse.textures.remove(&texture).is_some() {
+            let freed = sparse.table.remove_texture(texture);
+            sparse.retire_pools(freed, last);
+        }
+    }
+
+    /// Free the pool memory whose last user has completed.
+    pub(super) fn release_sparse_due(&self, completed: u64) {
+        let due: Vec<Pool> = {
+            let mut sparse = self.sparse_state();
+            if sparse.retired.is_empty() {
+                return;
+            }
+            let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut sparse.retired)
+                .into_iter()
+                .partition(|&(gate, _)| gate <= completed);
+            sparse.retired = waiting;
+            due.into_iter().map(|(_, pool)| pool).collect()
+        };
+        for pool in due {
+            self.allocator.free(pool.allocation);
+        }
+    }
+
+    /// Return every pool's memory; the device is idle and going away.
+    pub(super) fn drop_sparse(&mut self) {
+        let state = std::mem::take(
+            self.sparse
+                .get_mut()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        for pool in state
+            .pools
+            .into_values()
+            .chain(state.retired.into_iter().map(|(_, pool)| pool))
+        {
+            self.allocator.free(pool.allocation);
+        }
+    }
+
+    pub(super) fn update_tile_mappings_now(
+        &self,
+        mappings: &[TileMapping],
+        wait: Option<FenceWait>,
+        signal: Option<FenceSignal>,
+    ) -> GpuResult<()> {
+        self.require_sparse_textures()?;
+        let mut submission = self.submission();
+        let mut sparse = self.sparse_state();
+        let fenced = SubmitDesc {
+            command_lists: &[],
+            wait,
+            signal,
+        };
+        // The fences are checked as a submission's, before anything changes.
+        let planned = if wait.is_some() || signal.is_some() {
+            let device = &self.context.device;
+            Some(self.fences_read().plan_fences(
+                &fenced,
+                |semaphore| {
+                    unsafe { device.get_semaphore_counter_value(semaphore.raw()) }.map_err(vk_error)
+                },
+                self.max_fence_step,
+            )?)
+        } else {
+            None
+        };
+        let (changes, freed) = sparse.table.apply(mappings)?;
+        if changes.is_empty() && planned.is_none() {
+            return Ok(());
+        }
+        let images = image_binds(&sparse, &changes);
+        let caller_wait = planned
+            .as_ref()
+            .and_then(|(wait, _)| wait.as_ref())
+            .map(|(semaphore, value)| (semaphore.raw(), *value));
+        let caller_signal = planned
+            .as_ref()
+            .and_then(|(_, signal)| signal.as_ref())
+            .map(|(semaphore, value)| (semaphore.raw(), *value));
+        // A failed bind leaves the device's mappings unknown, like a lost
+        // device; the table keeps what was asked for.
+        let value = self.bind_sparse(&mut submission, &images, caller_wait, caller_signal)?;
+        if planned.is_some() {
+            self.fences_write().submitted_fences(&fenced, value);
+        }
+        sparse.retire_pools(freed, value);
+        drop(sparse);
+        let completed = self.completed(&submission);
+        self.release_due(submission, completed);
+        Ok(())
+    }
+
+    /// One `vkQueueBindSparse` after all submitted work. Returns the
+    /// host-timeline value it signals.
+    fn bind_sparse(
+        &self,
+        submission: &mut Submission,
+        images: &BTreeMap<vk::Image, ImageBinds>,
+        wait: Option<(vk::Semaphore, u64)>,
+        signal: Option<(vk::Semaphore, u64)>,
+    ) -> GpuResult<u64> {
+        let level_binds: Vec<vk::SparseImageMemoryBindInfo<'_>> = images
+            .iter()
+            .filter(|(_, binds)| !binds.levels.is_empty())
+            .map(|(&image, binds)| {
+                vk::SparseImageMemoryBindInfo::default()
+                    .image(image)
+                    .binds(&binds.levels)
+            })
+            .collect();
+        let opaque_binds: Vec<vk::SparseImageOpaqueMemoryBindInfo<'_>> = images
+            .iter()
+            .filter(|(_, binds)| !binds.opaque.is_empty())
+            .map(|(&image, binds)| {
+                vk::SparseImageOpaqueMemoryBindInfo::default()
+                    .image(image)
+                    .binds(&binds.opaque)
+            })
+            .collect();
+        let value = submission.timeline.next();
+        let last = submission.timeline.value();
+        let host = submission.timeline.semaphore();
+        let (mut waits, mut wait_values) = (Vec::new(), Vec::new());
+        if last > 0 {
+            waits.push(host);
+            wait_values.push(last);
+        }
+        if let Some((semaphore, value)) = wait {
+            waits.push(semaphore);
+            wait_values.push(value);
+        }
+        let (mut signals, mut signal_values) = (vec![host], vec![value]);
+        if let Some((semaphore, value)) = signal {
+            signals.push(semaphore);
+            signal_values.push(value);
+        }
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values)
+            .signal_semaphore_values(&signal_values);
+        let info = vk::BindSparseInfo::default()
+            .wait_semaphores(&waits)
+            .signal_semaphores(&signals)
+            .image_binds(&level_binds)
+            .image_opaque_binds(&opaque_binds)
+            .push_next(&mut timeline);
+        let bound = {
+            let _queue = self
+                .queue_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            unsafe {
+                self.context.device.queue_bind_sparse(
+                    self.context.queue,
+                    &[info],
+                    vk::Fence::null(),
+                )
+            }
+        };
+        bound.map_err(|error| self.map_vk_error("bind_sparse", error))?;
+        submission.timeline.commit(value);
+        self.bind_value.store(value, Ordering::Release);
+        Ok(value)
+    }
+
+    pub(super) fn sparse_memory_stats_now(&self) -> GpuResult<SparseMemoryStats> {
+        self.require_sparse_textures()?;
+        let sparse = self.sparse_state();
+        let metadata: u64 = sparse.textures.values().map(|t| t.metadata_bytes).sum();
+        Ok(SparseMemoryStats {
+            reserved_bytes: sparse.textures.values().map(|t| t.bytes).sum(),
+            bound_bytes: sparse.table.mapped_tiles() * TILE_BYTES + metadata,
+            pool_bytes: sparse
+                .pools
+                .values()
+                .chain(sparse.retired.iter().map(|(_, pool)| pool))
+                .map(|pool| pool.bytes)
+                .sum(),
+        })
+    }
+}
+
+/// The memory type of tile pools: the one a sparse colour image allocates
+/// from, or `None` where the context enabled no sparse textures.
+pub(super) fn memory_type(context: &Context, allocator: &Allocator) -> Option<u32> {
+    if !context.features.sparse_textures {
+        return None;
+    }
+    let info = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D {
+            width: 256,
+            height: 256,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+    // SAFETY: a valid create info on a device with the features enabled; the
+    // image is destroyed before this returns.
+    let requirements = unsafe {
+        let image = context.device.create_image(&info, None).ok()?;
+        let requirements = context.device.get_image_memory_requirements(image);
+        context.device.destroy_image(image, None);
+        requirements
+    };
+    (requirements.alignment == TILE_BYTES)
+        .then(|| allocator.type_index(requirements.memory_type_bits, MemoryKind::Device))
+        .flatten()
+}
+
+/// The Vulkan binds for the tiles that changed.
+fn image_binds(sparse: &SparseState, changes: &[TileChange]) -> BTreeMap<vk::Image, ImageBinds> {
+    let mut images: BTreeMap<vk::Image, ImageBinds> = BTreeMap::new();
+    for change in changes {
+        let Some(texture) = sparse.textures.get(&change.texture) else {
+            continue;
+        };
+        let (memory, memory_offset) = change
+            .backing
+            .and_then(|(pool, index)| {
+                let pool = sparse.pools.get(&pool)?;
+                Some((
+                    pool.allocation.memory,
+                    pool.allocation.offset + u64::from(index) * TILE_BYTES,
+                ))
+            })
+            .unwrap_or((vk::DeviceMemory::null(), 0));
+        let binds = images.entry(texture.image).or_default();
+        let tile = change.tile;
+        let tiling = texture.tiling;
+        if tile.mip >= tiling.first_tail_mip {
+            let resource_offset = texture.tail_offset
+                + u64::from(tile.layer) * texture.tail_stride
+                + u64::from(tile.x) * TILE_BYTES;
+            binds.opaque.push(
+                vk::SparseMemoryBind::default()
+                    .resource_offset(resource_offset)
+                    .size(TILE_BYTES)
+                    .memory(memory)
+                    .memory_offset(memory_offset),
+            );
+        } else {
+            let width = (texture.width >> tile.mip).max(1);
+            let height = (texture.height >> tile.mip).max(1);
+            let (x, y) = (tile.x * tiling.tile_width, tile.y * tiling.tile_height);
+            binds.levels.push(
+                vk::SparseImageMemoryBind::default()
+                    .subresource(
+                        vk::ImageSubresource::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(tile.mip)
+                            .array_layer(tile.layer),
+                    )
+                    .offset(vk::Offset3D {
+                        x: x as i32,
+                        y: y as i32,
+                        z: 0,
+                    })
+                    .extent(vk::Extent3D {
+                        width: tiling.tile_width.min(width - x),
+                        height: tiling.tile_height.min(height - y),
+                        depth: 1,
+                    })
+                    .memory(memory)
+                    .memory_offset(memory_offset),
+            );
+        }
+    }
+    images
+}

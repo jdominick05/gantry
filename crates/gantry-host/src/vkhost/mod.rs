@@ -138,9 +138,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use ash::vk;
 use gantry_host_api::command::{
     Barrier, BufferCopy, BufferFill, BufferTextureCopy, ClearColor, ColorAttachment,
-    CommandListKind, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, IndexBufferView,
-    IndirectArgs, RenderPassDesc, RenderPassDescEx, RootConstants, RootDescriptor, ScissorRect,
-    SubmitDesc, TextureCopy, TextureResolve, VertexBufferView, Viewport,
+    CommandListKind, DescriptorTable, DispatchArgs, DrawArgs, DrawIndexedArgs, FenceSignal,
+    FenceWait, IndexBufferView, IndirectArgs, RenderPassDesc, RenderPassDescEx, RootConstants,
+    RootDescriptor, ScissorRect, SubmitDesc, TextureCopy, TextureResolve, VertexBufferView,
+    Viewport,
 };
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, TextureViewSlots,
@@ -155,7 +156,7 @@ use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::handle::{
     BufferId, CommandListId, CommandListTag, ComputePipelineId, DescriptorHeapId, FenceId,
     GraphicsPipelineId, HeapId, HeapTag, QueryHeapId, RootSignatureId, SwapchainId, TextureId,
-    TextureViewId,
+    TextureViewId, TilePoolId,
 };
 use gantry_host_api::pipeline::{
     ComputePipelineDesc, GraphicsPipelineDesc, GraphicsPipelineDescEx, MeshPipelineDesc,
@@ -168,6 +169,7 @@ use gantry_host_api::resource::{
 };
 #[cfg(test)]
 use gantry_host_api::resource::{BufferUsage, MemoryClass};
+use gantry_host_api::sparse::{SparseMemoryStats, TextureTiling, TileMapping, TilePoolDesc};
 use gantry_host_api::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
 #[cfg(test)]
 use gantry_host_api::GpuError;
@@ -247,6 +249,7 @@ mod roots;
 mod scrub;
 mod shaders;
 mod slots;
+mod sparse;
 mod swapchain;
 mod tables;
 #[cfg(test)]
@@ -267,6 +270,8 @@ mod tests_locks;
 mod tests_mesh;
 #[cfg(test)]
 mod tests_queries;
+#[cfg(test)]
+mod tests_reserved;
 #[cfg(test)]
 mod tests_roots;
 #[cfg(test)]
@@ -468,7 +473,15 @@ pub struct VkHost {
     timeline_semaphore: vk::Semaphore,
     /// Highest host-timeline value observed as completed by the GPU.
     last_completed: AtomicU64,
+    /// The host-timeline value of the last sparse bind, which every later
+    /// submission waits for (0 before the first).
+    bind_value: AtomicU64,
     submission: Mutex<Submission>,
+    /// Reserved textures, tile pools and mappings; taken after `submission`
+    /// and before `queue_lock`.
+    sparse: Mutex<sparse::SparseState>,
+    /// The memory type of tile pools, on a device with sparse textures.
+    sparse_memory_type: Option<u32>,
     /// Fence registry, split from `submission` (#62).
     fences: RwLock<Fences<Arc<OwnedSemaphore>>>,
     /// (#165) Swapchains, split from `submission` (#62): acquire and present
@@ -534,6 +547,9 @@ struct VkTexture {
     /// `VkMemoryRequirements::size` recorded when a host-owned image is
     /// committed (`None` for swapchain images or untracked test images).
     req_size: Option<u64>,
+    /// A reserved image, with the memory the host bound to it itself (its
+    /// metadata aspect). Its tiles belong to tile pools.
+    sparse: Option<Vec<Allocation>>,
 }
 
 /// A command list's Vulkan objects: its own pool and the one primary buffer
@@ -687,6 +703,11 @@ impl VkHost {
             memory,
             properties.limits.buffer_image_granularity,
         );
+        // Tile pools take the memory type a sparse image asks for, so reserved
+        // textures exist only where such an image and type are found.
+        let sparse_memory_type = sparse::memory_type(&context, &allocator);
+        features.sparse_textures =
+            sparse_memory_type.is_some() && context.features.residency_non_resident_strict;
         let timeline = Timeline::new(&context.device)?;
         let timeline_semaphore = timeline.semaphore();
         let (pipeline_cache, pipeline_cache_init_status) =
@@ -879,6 +900,9 @@ impl VkHost {
             presenter,
             timeline_semaphore,
             last_completed: AtomicU64::new(0),
+            bind_value: AtomicU64::new(0),
+            sparse: Mutex::new(sparse::SparseState::default()),
+            sparse_memory_type,
             submission: Mutex::new(Submission {
                 commands: Commands::new(),
                 pending_transitions: Vec::new(),
@@ -1070,6 +1094,42 @@ impl HostGpu for VkHost {
 
     fn create_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
         self.create_texture_now(desc)
+    }
+
+    fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.require_reserved()?;
+        self.create_reserved_texture_now(desc)
+    }
+
+    fn texture_tiling(&self, texture: TextureId) -> GpuResult<TextureTiling> {
+        self.texture_tiling_now(texture)
+    }
+
+    fn create_tile_pool(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId> {
+        self.require_reserved()?;
+        self.create_tile_pool_now(desc)
+    }
+
+    fn destroy_tile_pool(&self, pool: TilePoolId) {
+        self.destroy_tile_pool_now(pool);
+    }
+
+    fn update_tile_mappings(&self, mappings: &[TileMapping]) -> GpuResult<()> {
+        self.require_reserved()?;
+        self.update_tile_mappings_now(mappings, None, None)
+    }
+
+    fn update_tile_mappings_fenced(
+        &self,
+        mappings: &[TileMapping],
+        wait: Option<FenceWait>,
+        signal: Option<FenceSignal>,
+    ) -> GpuResult<()> {
+        self.update_tile_mappings_now(mappings, wait, signal)
+    }
+
+    fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats> {
+        self.sparse_memory_stats_now()
     }
 
     fn destroy_texture(&self, texture: TextureId) {
