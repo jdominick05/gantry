@@ -9,6 +9,8 @@ pub(super) enum Work {
     ScalarDefMaps,
     /// A predecessor visited, or a step up the tree, while dominators are found.
     DominatorSteps,
+    /// One arm of a ladder phi checked.
+    PhiArmChecks,
 }
 
 #[cfg(not(test))]
@@ -17,7 +19,7 @@ pub(super) fn count(_: Work) {}
 
 #[cfg(test)]
 thread_local! {
-    static COUNTS: [std::cell::Cell<u64>; 3] = Default::default();
+    static COUNTS: [std::cell::Cell<u64>; 4] = Default::default();
 }
 
 #[cfg(test)]

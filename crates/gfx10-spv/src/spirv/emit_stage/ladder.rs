@@ -1,4 +1,5 @@
 use super::*;
+use crate::spirv::work_count::{self, Work};
 
 impl StageEmit<'_> {
     fn ladder_undef(&self, ty: Ty) -> u32 {
@@ -24,6 +25,14 @@ impl StageEmit<'_> {
             defined.insert(phi.value);
             return Ok(false);
         }
+        // The checks below read what stays fixed for the module, and that an arm has a
+        // slot, which is never taken away: a phi that passed once passes again. Every
+        // step of a ladder that leads to a join asks about the join's phis, so checking
+        // the arms each time takes the steps times the arms.
+        if self.checked_ladder_phis.borrow().contains(&phi.value) {
+            defined.insert(phi.value);
+            return Ok(true);
+        }
         let block_idx = self
             .program
             .blocks
@@ -48,6 +57,7 @@ impl StageEmit<'_> {
             return Err(ShaderError::Malformed("phi without matching predecessors"));
         }
         for (pos, &arg) in phi.args.iter().enumerate() {
+            work_count::count(Work::PhiArmChecks);
             let eff_arg = self.pc_rel.mixed_phi_arg(phi.value, arg);
             if eff_arg != phi.value && !self.phi_mask_arm_allowed(phi, block, pos, eff_arg) {
                 return Err(ShaderError::Unsupported {
@@ -57,6 +67,7 @@ impl StageEmit<'_> {
             }
             self.phi_arg_id(phi, arg, block.offset)?;
         }
+        self.checked_ladder_phis.borrow_mut().insert(phi.value);
         defined.insert(phi.value);
         Ok(true)
     }
