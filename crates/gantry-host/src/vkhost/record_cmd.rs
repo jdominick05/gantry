@@ -539,6 +539,17 @@ impl VkHost {
     }
 
     pub(super) fn signal_fence_now(&self, fence: FenceId, value: u64) -> GpuResult<()> {
+        // A bind that will signal the fence has to have done so: nothing else
+        // keeps the two signals in order.
+        if let (Some(bind), Some(binder)) = (self.bind_behind_fence(fence)?, &self.binder) {
+            let semaphores = [binder.timeline()];
+            let values = [bind];
+            let info = vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values);
+            unsafe { self.context.device.wait_semaphores(&info, u64::MAX) }
+                .map_err(|e| self.map_vk_error("signal_fence", e))?;
+        }
         // `submission` first (the lock order, matching `destroy_fence_now`),
         // then `fences_write()` held across the check, signal, and `scheduled`
         // update so a concurrent `submit` cannot overwrite `scheduled`
@@ -795,10 +806,12 @@ impl VkHost {
             // A destroy on another thread may have run between the check in
             // phase 1 and this lock. It retires its object against the last
             // committed value, which does not cover this submission, so the
-            // object could go while the queue still reads it. Destroys of
-            // submission-tracked objects hold this lock, so a second look
-            // here is final. It costs three loads unless something was
-            // destroyed meanwhile.
+            // object could go while the queue still reads it. A destroy of an
+            // object that retires against the timeline holds this lock, so for
+            // those a second look here is final. Buffers and swapchain images
+            // go at once and without it: their owner must not destroy them
+            // while a submission that names them is being made. The look costs
+            // three loads unless something was destroyed meanwhile.
             if let Err(err) = self.verify_lists_still_live(guards.as_slice()) {
                 drop(submission);
                 drop(guards);
@@ -835,29 +848,48 @@ impl VkHost {
             } else {
                 (None, None)
             };
-            // (#62) Every queued initial transition runs before this submission,
-            // which may use any of those textures. A failure aborts the submit
-            // before anything is marked submitted.
-            if !submission.pending_transitions.is_empty() {
-                if let Err(err) = self.flush_transitions(&mut submission) {
+            // A wait for a fence that a bind signals goes to the queue after the
+            // bind does. A signal of one waits for the bind's signal.
+            //
+            // (#62) Every recorded tile mapping and every queued initial
+            // transition runs before this submission, which may use any of
+            // those textures. A failure aborts the submit before anything is
+            // marked submitted.
+            let ready = desc
+                .wait
+                .map_or(Ok(None), |wait| self.bind_behind_fence(wait.fence))
+                .and_then(|_| {
+                    desc.signal
+                        .map_or(Ok(None), |signal| self.bind_behind_fence(signal.fence))
+                })
+                .and_then(|behind| {
+                    self.flush_transitions(&mut submission)?;
+                    Ok(behind)
+                });
+            let behind = match ready {
+                Ok(behind) => behind,
+                Err(err) => {
                     drop(submission);
                     drop(guards);
                     return Err(err);
                 }
-            }
+            };
             let semaphore_info = |semaphore, value| {
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(semaphore)
                     .value(value)
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             };
-            let mut waits_buf = [vk::SemaphoreSubmitInfo::default(); 1];
-            let waits_len = if let Some((semaphore, value)) = &wait {
-                waits_buf[0] = semaphore_info(semaphore.raw(), *value);
-                1
-            } else {
-                0
-            };
+            let mut waits_buf = [vk::SemaphoreSubmitInfo::default(); 2];
+            let mut waits_len = 0;
+            if let Some((semaphore, value)) = &wait {
+                waits_buf[waits_len] = semaphore_info(semaphore.raw(), *value);
+                waits_len += 1;
+            }
+            if let (Some(bind), Some(binder)) = (behind, &self.binder) {
+                waits_buf[waits_len] = semaphore_info(binder.timeline(), bind);
+                waits_len += 1;
+            }
             // The host timeline's value is committed only after the submit
             // succeeds; otherwise a later wait for it would never return.
             let value = submission.timeline.next();
@@ -876,6 +908,9 @@ impl VkHost {
             match self.queue_submit(info) {
                 Ok(()) => {
                     submission.timeline.commit(value);
+                    if let Some(binder) = &self.binder {
+                        binder.submitted_work();
+                    }
                     // (RFC 0011 section 6.7) Retire per-list staging while still
                     // holding `submission` so a subsequent `wait_idle` sees it.
                     let mut retired_staging = false;
@@ -926,6 +961,9 @@ impl VkHost {
         if completed >= self.other_retired_min.load(Ordering::Acquire) {
             let submission = self.submission();
             self.release_due(submission, completed);
+        } else {
+            // What waits for a bind is not in `other_retired_min`.
+            self.release_sparse_due(completed);
         }
         Ok(())
     }
@@ -940,6 +978,11 @@ impl VkHost {
         // submit the signal, while keeping the `Arc` alive so a concurrent
         // `destroy_fence` cannot destroy the semaphore until the wait returns.
         let semaphore = self.fences_read().fence(fence)?;
+        // A wait that may block lets a bind that signals the fence go, and
+        // reports one that fails.
+        if timeout_ns != Some(0) {
+            self.bind_behind_fence(fence)?;
+        }
         let semaphores = [semaphore.raw()];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default()
@@ -960,6 +1003,14 @@ impl VkHost {
         let mut submission = self.submission();
         // (#62) Queued initial transitions are submitted work the wait covers.
         self.flush_transitions(&mut submission)?;
+        // Fenced binds are work too, held ones included.
+        if let Some(binder) = &self.binder {
+            let queued = binder.queued();
+            binder
+                .wait_submitted(queued, binder.failures())
+                .and_then(|()| binder.wait_ran(queued))
+                .map_err(|error| self.map_vk_error("bind_sparse", error))?;
+        }
         if let Err(err) = self.device_idle() {
             drop(submission);
             return Err(self.map_vk_error("wait_idle", err));

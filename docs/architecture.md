@@ -174,6 +174,7 @@ matching `Features` flag; the two destroys among them (`destroy_query_heap`,
 | Timestamps (`create_query_heap(Timestamp)`, `write_timestamp`, `resolve_queries`) | `"timestamps"` | `timestamps` (`timestamp_frequency`) | `VkHost` where `timestampValidBits > 0` (`vkhost/queries.rs`) |
 | Mesh shaders (`create_mesh_pipeline`, `create_mesh_pipeline_ex`, `draw_mesh_tasks`, `draw_mesh_tasks_indirect`; RFC 0014 H1) | `"mesh shaders"` | `mesh_shaders` | `VkHost` on a device that meets the floor (RFC 0014 H3, [section 12.4](rfc/0014-mesh-shaders.md)) |
 | Sparse resources | `"sparse resources"` | `sparse_resources` | no host |
+| Reserved textures (`create_reserved_texture`, `texture_tiling`, tile pools, tile mappings, `sparse_memory_stats`; RFC 0009 section 4.5) | `"sparse textures"` (`"sparse resources"` from a host that has no sparse resources at all) | `sparse_textures` | `VkHost` where `sparseBinding`, `sparseResidencyImage2D`, `residencyNonResidentStrict` and a queue family that binds sparse memory are offered (`vkhost/sparse.rs`); `MockHost` (opt-in via `with_sparse_textures`) |
 | Global barriers | `"global barriers"` | `global_barriers` | `VkHost` (`vkhost/execution.rs`) |
 | Memory commands | `"memory commands"` | `memory_commands` | no host |
 | Value waits | `"value waits"` | `value_waits` | no host |
@@ -802,6 +803,7 @@ flowchart TB
         l1["1: lists (RwLock)<br/>registry lookup/insert/remove (dropped before 2)"]
         l2["2: per-list VkListEntry (Mutex)<br/>sorted by id.index() when multiple"]
         l3["3: submission (Mutex)<br/>host timeline, atomic fence planning, pending transitions, non-pool retirements"]
+        l3a["3a: sparse (Mutex)<br/>reserved textures, tile pools, the mapping table"]
         l3b["3b: fences (RwLock) and queue_lock (Mutex)<br/>fence registry; vkQueue* and vkDeviceWaitIdle"]
         l4["4: roots (RwLock)<br/>signatures and pipelines"]
         l5["5: heaps (RwLock)<br/>descriptor heaps"]
@@ -813,7 +815,7 @@ flowchart TB
         ctx["Context (dropped last)"]
     end
 
-    l0 --> l1 --> l2 --> l3 --> l3b --> l4 --> l5 --> l6 --> l7 --> l8 --> l9
+    l0 --> l1 --> l2 --> l3 --> l3a --> l3b --> l4 --> l5 --> l6 --> l7 --> l8 --> l9
 ```
 
 In addition, `timeline_semaphore` + `last_completed` allow lock-free completion polling in `begin_command_list`, `destroy_command_list`, `acquire_vk_list` and `submit`, `texture_binder` (`TextureSetBinder`) binds set 0 lock-free during recording, and atomic invalidation counters (`destroy_epoch`, `buf_destroy_epoch`, `range_epoch`) let `verify_used` skip redundant `O(used)` scans in `O(1)`.
@@ -824,6 +826,7 @@ In addition, `timeline_semaphore` + `last_completed` allow lock-free completion 
 | 1 | `lists` (`RwLock`) | `CommandListId` -> `Arc<Mutex<VkListEntry>>` map | dropped before acquiring Level 2 |
 | 2 | `VkListEntry` (`Mutex`) | per-list recording state, shadow roots, unsubmitted staging | all command buffer recording (`vkCmd*`); concurrent across distinct lists; above `submission` so `submit` validates lists outside `submission` |
 | 3 | `submission` (`Mutex`) | host timeline ordering, atomic fence planning/commit, queued initial texture transitions, retired fences/staging/views | `vkQueueSubmit2` (taking `queue_lock`), and `vkDeviceWaitIdle` in `wait_idle`; never held across list validation, pool resets, or object destruction |
+| 3a | `sparse` (`Mutex`) | reserved textures, tile pools, the mapping table and what is recorded for the next bind | no `vk*` queue call; `fences` and the bind thread's job list are taken under it |
 | 3b | `fences` (`RwLock`), `queue_lock` (`Mutex`) | the fence registry; the queue itself | `fences` is held for registry work only; `queue_lock` wraps each `vkQueue*` call and `vkDeviceWaitIdle` |
 | 4 | `roots` (`RwLock`) | root signatures and graphics/compute/mesh pipelines | pipeline/layout creation (`create_*_pipeline*`) |
 | 5 | `heaps` (`RwLock`) | descriptor heaps and slot records | read-locked on recording/submit, write-locked on create/write/copy/destroy |
@@ -844,6 +847,7 @@ Consequences worth knowing before changing this code:
 - **`wait_fence` waits outside every lock.** It copies the semaphore out under the `fences` read lock, drops it, and calls `vkWaitSemaphores`, so another thread can submit the signal it waits for.
 - **An untimed `acquire_next_image` holds the `swapchains` write lock inside the driver** until the presentation engine releases an image; `submit`, `fence_value`, `wait_fence` and texture calls do not wait for it.
 - **Deferred objects are released outside `submission`.** `release_due` checks `has_retired()` under shared read locks first (so empty retired queues never take exclusive write locks on `roots`/`heaps`/`queries`/`textures`), collects due objects under `submission`, drops `submission`, and only then destroys Vulkan objects. Immediate paths (`destroy_texture`) still hold `submission` while releasing their objects; swapchain resize/destroy release theirs after dropping the registry lock.
+- **Sparse binds have a thread of their own** (`vkhost/binder.rs`), on a device with sparse textures. It takes no host lock but its queue's, around `vkQueueBindSparse`: `queue_lock` where it binds on the submission queue, otherwise the bind queue's own lock, which `vkDeviceWaitIdle` takes after `queue_lock`. Between calls it holds only its job list. `submit` and `wait_idle` wait for jobs while they hold `submission`, so the thread must never take `submission` or `sparse`.
 - **A poisoned lock is recovered.** The tables are plain bookkeeping that a panic cannot leave half-updated, so each lock helper recovers the guard instead of propagating poison.
 
 ### 6.3 Liveness of what a list recorded

@@ -456,6 +456,7 @@ fn swapchain_release_images_destroys_auxiliary_views_and_returns_slots_to_baseli
     let a8_tex = host.textures_write().insert_swapchain_image(
         a8_desc,
         VkTexture {
+            sparse: None,
             image: a8_backing.image,
             allocation: None,
             placed_heap: None,
@@ -544,6 +545,7 @@ fn swapchain_release_images_destroys_auxiliary_views_and_returns_slots_to_baseli
         let r64_tex = host.textures_write().insert_swapchain_image(
             r64_desc,
             VkTexture {
+                sparse: None,
                 image: img,
                 allocation: None,
                 placed_heap: None,

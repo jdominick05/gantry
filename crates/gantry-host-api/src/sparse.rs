@@ -1,4 +1,4 @@
-//! V6 (API only, RFC 0009): reserved (sparse, tiled) resources.
+//! V6 (RFC 0009): reserved (sparse, tiled) resources.
 //!
 //! A reserved buffer or texture has an address range but no memory. Its
 //! storage is divided into tiles of [`TILE_BYTES`], and
@@ -7,14 +7,53 @@
 //! resource is an ordinary [`BufferId`] or [`TextureId`] afterwards: it is
 //! bound, copied and destroyed through the required methods.
 //!
-//! Every method that takes these types is a default method: a host that does
-//! not override it answers
-//! [`GpuError::Unsupported`](crate::GpuError::Unsupported)`("sparse resources")`
-//! and reports [`Features::sparse_resources`](crate::device::Features::sparse_resources)
-//! as `false`. No host in this repository implements them yet.
+//! Every method that takes these types is a default method that answers
+//! [`GpuError::Unsupported`]. Two flags report
+//! what a host overrides:
+//!
+//! - [`Features::sparse_textures`](crate::device::Features::sparse_textures):
+//!   reserved 2D textures, tile pools, the tiling query and texture mappings.
+//! - [`Features::sparse_resources`](crate::device::Features::sparse_resources):
+//!   reserved buffers. No host in this repository implements them yet.
+//!
+//! # Reserved textures
+//!
+//! A reserved texture is 2D (layers and mips are allowed), single-sampled, in
+//! a colour format, in [`MemoryClass::Device`]. Its levels below
+//! [`TextureTiling::first_tail_mip`] are divided into tiles of
+//! [`TextureTiling::tile_width`] by [`TextureTiling::tile_height`] texels; the
+//! levels from there on form the mip tail, which is mapped as a run of
+//! [`TextureTiling::tail_tiles`] tiles.
+//!
+//! - Reading an unmapped tile gives zero. Writes and copies to it are
+//!   dropped.
+//! - A newly mapped tile holds undefined data until it is written. Mapping
+//!   tiles that are mapped already makes them new again, unless exactly the
+//!   mapping in place is repeated.
+//! - One [`TileMapping`] takes its pool tiles as a whole. Which texture tile
+//!   of its rectangle holds which of them is the device's choice, so they can
+//!   be mapped again only when none of its tiles is still mapped by it: after
+//!   all of them are unmapped or mapped elsewhere, or the texture destroyed.
+//!   Map per level what comes and goes per level, and per tile what comes and
+//!   goes per tile.
+//! - Mappings of one call that follow each other, stack into a rectangle and
+//!   take consecutive pool tiles count as one. A host binds such a rectangle
+//!   in one piece ([`plan_binds`]), and what a bind costs a driver tends to
+//!   follow the number of pieces, not of tiles.
+//! - Destroying a reserved texture frees its pool tiles for new mappings at
+//!   once, because a later mapping is ordered after the earlier work.
+//! - Destroying a tile pool is allowed while tiles still map into it: the
+//!   host keeps the memory until the last such mapping is gone and the work
+//!   submitted before has finished. No new mapping may name the pool.
+
+mod table;
+
+pub use table::{TileBind, TileChange, TileRun, TileTable, plan_binds};
 
 use crate::command::{Extent3, Offset3};
+use crate::error::{GpuError, GpuResult};
 use crate::handle::{BufferId, TextureId, TilePoolId};
+use crate::resource::{Format, MemoryClass, TextureDesc, TextureDimension};
 
 /// The bytes in one tile: 64 KiB, the tile size of D3D12-family tiled
 /// resources and the standard sparse block size on Vulkan.
@@ -47,6 +86,12 @@ pub enum TiledResource {
     Buffer(BufferId),
     /// One mip of one array layer of a reserved texture, in tiles of the
     /// texture's 64 KiB tile shape.
+    ///
+    /// The mip tail is addressed as `mip` =
+    /// [`TextureTiling::first_tail_mip`] and `layer` = the tail's index (0
+    /// when [`TextureTiling::tail_count`] is 1). Its region is a run of tail
+    /// tiles: `origin.x` is the first one and `extent.width` how many, with
+    /// `y`/`z` 0 and `height`/`depth` 1.
     Texture {
         /// The texture.
         texture: TextureId,
@@ -141,6 +186,109 @@ impl TileMapping {
             backing: None,
         }
     }
+}
+
+/// The reason a reserved texture is refused.
+const SPARSE_TEXTURES: &str = "sparse textures";
+
+/// The 64 KiB tile shape in texels of the Vulkan and D3D12 standard 2D tile
+/// shapes, or `None` for a format that has none.
+pub fn standard_tile_shape(format: Format) -> Option<(u32, u32)> {
+    let (width, height) = match format.block_bytes()? {
+        1 => (256, 256),
+        2 => (256, 128),
+        4 => (128, 128),
+        8 => (128, 64),
+        16 => (64, 64),
+        _ => return None,
+    };
+    let (block_width, block_height) = format.block_extent();
+    Some((width * block_width, height * block_height))
+}
+
+/// Refuse the descriptions no host makes a reserved texture of.
+///
+/// Only a 2D, single-sampled colour texture in [`MemoryClass::Device`] can be
+/// reserved. The rules every texture has (non-zero extents, mip and layer
+/// counts) are the host's to check first.
+pub fn check_reserved_texture(desc: &TextureDesc) -> GpuResult<()> {
+    if desc.dimension != TextureDimension::D2
+        || desc.sample_count != 1
+        || desc.depth != 1
+        || desc.format.is_depth_stencil()
+        || desc.memory != MemoryClass::Device
+    {
+        return Err(GpuError::Unsupported(SPARSE_TEXTURES));
+    }
+    Ok(())
+}
+
+/// How a reserved texture is divided into tiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureTiling {
+    /// Texels across one tile.
+    pub tile_width: u32,
+    /// Texels down one tile.
+    pub tile_height: u32,
+    /// The first level of the mip tail; the texture's `mip_levels` when it
+    /// has no tail.
+    pub first_tail_mip: u32,
+    /// Tiles in one mip tail; 0 without a tail.
+    pub tail_tiles: u32,
+    /// Mip tails: the texture's `array_layers`, 1 when all layers share one,
+    /// 0 without a tail.
+    pub tail_count: u32,
+}
+
+impl TextureTiling {
+    /// The tiles across and down level `mip` of a texture of `width` by
+    /// `height` texels, for a level below the tail.
+    pub const fn level_tiles(&self, width: u32, height: u32, mip: u32) -> (u32, u32) {
+        let mip_width = if mip < 32 { width >> mip } else { 0 };
+        let mip_height = if mip < 32 { height >> mip } else { 0 };
+        let mip_width = if mip_width == 0 { 1 } else { mip_width };
+        let mip_height = if mip_height == 0 { 1 } else { mip_height };
+        (
+            mip_width.div_ceil(self.tile_width),
+            mip_height.div_ceil(self.tile_height),
+        )
+    }
+}
+
+/// Where one tile of a reserved texture is: a level and a layer with the
+/// tile's column and row, or a mip tail (`mip` = first tail level, `layer` =
+/// tail index) with the tile's position in the tail as `x`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TextureTile {
+    /// The mip level.
+    pub mip: u32,
+    /// The array layer, or the tail's index.
+    pub layer: u32,
+    /// The tile's row; 0 in a tail.
+    pub y: u32,
+    /// The tile's column, or its position in the tail.
+    pub x: u32,
+}
+
+/// Bytes of a host's reserved textures and tile pools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SparseMemoryStats {
+    /// Address space of the live reserved textures.
+    pub reserved_bytes: u64,
+    /// Bytes of texture tiles that are mapped to pool tiles now.
+    pub bound_bytes: u64,
+    /// Memory the host bound to reserved textures on its own account, outside
+    /// the pools: what a device asks for besides their tiles.
+    pub host_bytes: u64,
+    /// Device memory held by tile pools, mapped or not, destroyed pools
+    /// that still wait included.
+    pub pool_bytes: u64,
+    /// Binds the host's driver has refused. What one of them held stays
+    /// recorded and is tried again, so this counts attempts.
+    pub failed_binds: u64,
+    /// The entries of the binds made so far: a rectangle of tiles bound in
+    /// one piece is one. A driver's cost tends to follow this count.
+    pub binds: u64,
 }
 
 #[cfg(test)]

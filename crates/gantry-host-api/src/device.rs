@@ -405,9 +405,12 @@ pub struct Features {
     /// mesh draws (`draw_mesh_tasks`, `draw_mesh_tasks_indirect`) ("mesh
     /// shaders").
     pub mesh_shaders: bool,
-    /// Reserved resources, tile pools and tile mappings ("sparse
-    /// resources").
+    /// Reserved buffers ("sparse resources"). With `sparse_textures` alone,
+    /// only reserved textures exist.
     pub sparse_resources: bool,
+    /// Reserved 2D textures, tile pools and texture tile mappings ("sparse
+    /// textures"). Unmapped tiles read zero.
+    pub sparse_textures: bool,
     /// `global_barriers` ("global barriers", RFC 0010).
     pub global_barriers: bool,
     /// `copy_memory` and `write_value` ("memory commands", RFC 0010).
@@ -712,6 +715,7 @@ impl Features {
             timestamp_frequency: 0,
             mesh_shaders: false,
             sparse_resources: false,
+            sparse_textures: false,
             global_barriers: false,
             memory_commands: false,
             value_waits: false,

@@ -58,6 +58,21 @@ impl WindowTarget {
 #[derive(Clone, Copy, Debug)]
 pub struct WindowTarget;
 
+/// Which queue a context asks for to bind reserved textures on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SparseQueue {
+    /// A queue of its own where the device has one: a second queue of the
+    /// family work is submitted on, else one of another family, else the
+    /// submission queue.
+    #[default]
+    Own,
+    /// A queue of another family than the submission queue's, where one can
+    /// bind.
+    OtherFamily,
+    /// The submission queue, as on a device with one queue.
+    Shared,
+}
+
 /// Validation errors the layer reported, across all contexts in the process.
 static VALIDATION_ERRORS: AtomicUsize = AtomicUsize::new(0);
 
@@ -73,6 +88,11 @@ pub struct Context {
     pub pd: vk::PhysicalDevice,
     pub queue: vk::Queue,
     pub family: u32,
+    /// The queue that binds reserved textures, `queue` itself where the
+    /// device has no other; `None` without reserved textures.
+    pub bind_queue: Option<vk::Queue>,
+    /// The family of `bind_queue`.
+    pub bind_family: u32,
     pub name: String,
     pub limits: vk::PhysicalDeviceLimits,
     /// Update-after-bind descriptor limits (RFC 0023).

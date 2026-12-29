@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use crate::command::{
     Barrier, BarrierTarget, BufferCopy, BufferTextureCopy, CommandListKind, DescriptorTable,
-    DispatchArgs, DrawArgs, DrawIndexedArgs, Extent3, IndexBufferView, LoadOp, Rect,
-    RenderPassDesc, RootConstants, RootDescriptor, ScissorRect, SubmitDesc, TextureCopy,
-    TextureSubresource, VertexBufferView, Viewport,
+    DispatchArgs, DrawArgs, DrawIndexedArgs, Extent3, FenceSignal, FenceWait, IndexBufferView,
+    LoadOp, Rect, RenderPassDesc, RootConstants, RootDescriptor, ScissorRect, SubmitDesc,
+    TextureCopy, TextureSubresource, VertexBufferView, Viewport,
 };
 use crate::descriptor::{
     AddressMode, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
@@ -31,8 +31,8 @@ use crate::error::{GpuError, GpuResult};
 use crate::handle::{
     BufferId, BufferTag, CommandListId, CommandListTag, ComputePipelineId, ComputePipelineTag,
     DescriptorHeapId, DescriptorHeapTag, FenceId, FenceTag, GraphicsPipelineId,
-    GraphicsPipelineTag, Id, RootSignatureId, RootSignatureTag, SwapchainId, SwapchainTag,
-    TextureId, TextureTag, TextureViewId, TextureViewTag,
+    GraphicsPipelineTag, RootSignatureId, RootSignatureTag, SwapchainId, SwapchainTag, TextureId,
+    TextureTag, TextureViewId, TextureViewTag, TilePoolId,
 };
 use crate::host::HostGpu;
 use crate::pipeline::{
@@ -45,7 +45,13 @@ use crate::resource::{
     TextureAspect, TextureDesc, TextureDimension, TextureUsage, TextureViewDesc,
     TextureViewDimension, aspect_compatible, copy_compatible, format_compatible,
 };
+use crate::sparse::{SparseMemoryStats, TextureTiling, TileMapping, TilePoolDesc};
 use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInfo};
+
+mod reserved;
+mod slots;
+
+use slots::{Slot, SlotKind, get, mint, peek, release};
 
 /// A host that runs entirely on the CPU.
 pub struct MockHost {
@@ -230,110 +236,7 @@ struct State {
     fences: Vec<Slot<MockFence>>,
     swapchains: Vec<Slot<MockSwapchain>>,
     submissions: u64,
-}
-
-struct Slot<T> {
-    generation: u32,
-    value: Option<T>,
-}
-
-/// Ties each opaque handle tag to the payload the mock stores behind it.
-///
-/// This is what stops a `TextureViewId` from being looked up in the texture
-/// registry (or a `BufferId` in the fence registry): the slot vector's element
-/// type must be the payload of the id's tag, so a wrong registry is a compile
-/// error rather than a silent lookup in the wrong table.
-trait SlotKind {
-    type Value;
-}
-
-impl SlotKind for BufferTag {
-    type Value = MockBuffer;
-}
-
-impl SlotKind for TextureTag {
-    type Value = MockTexture;
-}
-
-impl SlotKind for TextureViewTag {
-    type Value = MockView;
-}
-
-impl SlotKind for DescriptorHeapTag {
-    type Value = MockHeap;
-}
-
-impl SlotKind for RootSignatureTag {
-    type Value = MockSignature;
-}
-
-impl SlotKind for GraphicsPipelineTag {
-    type Value = MockGraphics;
-}
-
-impl SlotKind for ComputePipelineTag {
-    type Value = MockCompute;
-}
-
-impl SlotKind for CommandListTag {
-    type Value = MockList;
-}
-
-impl SlotKind for FenceTag {
-    type Value = MockFence;
-}
-
-impl SlotKind for SwapchainTag {
-    type Value = MockSwapchain;
-}
-
-fn mint<K: SlotKind>(slots: &mut Vec<Slot<K::Value>>, value: K::Value) -> Id<K> {
-    if let Some(index) = slots.iter().position(|slot| slot.value.is_none()) {
-        let slot = &mut slots[index];
-        // Reusing a slot always changes the generation, so the previous
-        // occupant's id is rejected. A wrap to 0 after 2^32 reuses is
-        // accepted; no test and no boot/menu frame gets close.
-        slot.generation = slot.generation.wrapping_add(1);
-        slot.value = Some(value);
-        Id::new(index as u32, slot.generation)
-    } else {
-        slots.push(Slot {
-            generation: 0,
-            value: Some(value),
-        });
-        Id::new((slots.len() - 1) as u32, 0)
-    }
-}
-
-fn get<'a, K: SlotKind>(
-    slots: &'a mut Vec<Slot<K::Value>>,
-    id: Id<K>,
-) -> GpuResult<&'a mut K::Value> {
-    let slot = slots
-        .get_mut(id.index() as usize)
-        .ok_or(GpuError::InvalidHandle)?;
-    if slot.generation != id.generation() {
-        return Err(GpuError::InvalidHandle);
-    }
-    slot.value.as_mut().ok_or(GpuError::InvalidHandle)
-}
-
-fn release<K: SlotKind>(slots: &mut Vec<Slot<K::Value>>, id: Id<K>) {
-    if let Some(slot) = slots.get_mut(id.index() as usize)
-        && slot.generation == id.generation()
-    {
-        slot.value = None;
-    }
-}
-
-fn peek<K: SlotKind>(slots: &[Slot<K::Value>], id: Id<K>) -> GpuResult<&K::Value> {
-    let slot = slots
-        .get(id.index() as usize)
-        .ok_or(GpuError::InvalidHandle)?;
-    if slot.generation != id.generation() {
-        return Err(GpuError::InvalidHandle);
-    }
-    slot.value.as_ref().ok_or(GpuError::InvalidHandle)
+    sparse: reserved::Sparse,
 }
 
 /// The aspect a view named, for checking it against the role it is used in.
@@ -853,6 +756,39 @@ impl HostGpu for MockHost {
 
     fn destroy_texture(&self, texture: TextureId) {
         release_texture(&mut self.lock(), texture);
+    }
+
+    fn create_reserved_texture(&self, desc: &TextureDesc) -> GpuResult<TextureId> {
+        self.reserved_create(desc)
+    }
+
+    fn texture_tiling(&self, texture: TextureId) -> GpuResult<TextureTiling> {
+        self.reserved_tiling(texture)
+    }
+
+    fn create_tile_pool(&self, desc: &TilePoolDesc) -> GpuResult<TilePoolId> {
+        self.pool_create(desc)
+    }
+
+    fn destroy_tile_pool(&self, pool: TilePoolId) {
+        self.pool_destroy(pool);
+    }
+
+    fn update_tile_mappings(&self, mappings: &[TileMapping]) -> GpuResult<()> {
+        self.map_tiles(mappings)
+    }
+
+    fn update_tile_mappings_fenced(
+        &self,
+        mappings: &[TileMapping],
+        wait: Option<FenceWait>,
+        signal: Option<FenceSignal>,
+    ) -> GpuResult<()> {
+        self.map_tiles_fenced(mappings, wait, signal)
+    }
+
+    fn sparse_memory_stats(&self) -> GpuResult<SparseMemoryStats> {
+        self.sparse_stats()
     }
 
     fn texture_desc(&self, texture: TextureId) -> GpuResult<TextureDesc> {
@@ -2077,6 +2013,7 @@ impl HostGpu for MockHost {
 
     fn signal_fence(&self, fence: FenceId, value: u64) -> GpuResult<()> {
         let mut state = self.lock();
+        reserved::finish_bind(&mut state, fence);
         let slot = get(&mut state.fences, fence)?;
         slot.value = slot.value.max(value);
         drop(state);
@@ -2114,6 +2051,7 @@ impl HostGpu for MockHost {
             validate_buffer_copy(&state.buffers, copy)?;
         }
         if let Some(wait) = desc.wait {
+            reserved::finish_bind(&mut state, wait.fence);
             let fence = get(&mut state.fences, wait.fence)?;
             if wait.value > fence.value {
                 return Err(GpuError::InvalidArgument(
@@ -2122,6 +2060,7 @@ impl HostGpu for MockHost {
             }
         }
         if let Some(signal) = desc.signal {
+            reserved::finish_bind(&mut state, signal.fence);
             get(&mut state.fences, signal.fence)?;
         }
 
@@ -2153,6 +2092,7 @@ impl HostGpu for MockHost {
     fn wait_fence(&self, fence: FenceId, value: u64, timeout_ns: Option<u64>) -> GpuResult<()> {
         let deadline = timeout_ns.map(|ns| Instant::now() + Duration::from_nanos(ns));
         let mut state = self.lock();
+        reserved::finish_bind_for_wait(&mut state, fence, timeout_ns);
         loop {
             if get(&mut state.fences, fence)?.value >= value {
                 return Ok(());
@@ -2178,6 +2118,7 @@ impl HostGpu for MockHost {
     }
 
     fn wait_idle(&self) -> GpuResult<()> {
+        self.finish_tile_binds();
         Ok(())
     }
 
@@ -2455,6 +2396,7 @@ fn release_texture(state: &mut State, texture: TextureId) {
         }
     }
     release(&mut state.textures, texture);
+    state.sparse.release_texture(texture);
 }
 
 fn recording(state: &mut State, list: CommandListId) -> GpuResult<CommandListKind> {
