@@ -40,6 +40,8 @@ use gfx10_spv::spirv::{
 const TELEM_BYTES: u64 = 64; // u32[16]
 const SAMPLE_BYTES: u64 = TELEM_BYTES + bvh_samples::REGION_BYTES as u64;
 const SAMPLE_TAG: u32 = 0x5241_5953;
+/// The box32 node type of the RDNA2 layout.
+const BOX32_NODE_TYPE: u32 = 5;
 /// Workgroups of one contended dispatch.
 const GROUPS: u32 = 16;
 const PER_DISPATCH: u32 = LANES * GROUPS;
@@ -578,7 +580,16 @@ pub(super) fn run_telemetry_proof(
             );
             if let (Some(address), Some(node)) = (step.resolved_address, step.node_words) {
                 let at = ((address - bvh_base) / 4) as usize;
-                ensure!(words[at..at + node.len()] == node, "node words mismatch");
+                // Box32 nodes are read whole, other types to the smallest size.
+                let read = if step.node_type == BOX32_NODE_TYPE {
+                    node.len()
+                } else {
+                    node.len() / 2
+                };
+                ensure!(
+                    words[at..at + read] == node[..read] && node[read..].iter().all(|&w| w == 0),
+                    "node words mismatch"
+                );
             }
             sampled_steps += 1;
         }

@@ -267,8 +267,9 @@ impl StageEmit<'_> {
 
         // Armed: count this invocation, and take a slot when its number is on
         // the stride and one is free, so the slot count cannot run into the
-        // generation. The stride and the number only decide whether to ask;
-        // neither reaches an address.
+        // generation. A shader the header's tag does not name adds nothing to
+        // the count and takes no slot. The tag, the stride and the number only
+        // decide whether to ask; none reaches an address.
         writer.op(OP_LABEL, &[armed_blk]);
         let header_pointer = |writer: &mut Writer, header: usize| {
             let address = self.bvh_u64(writer, OP_IADD, arm_address, ku64(4 * header as u64));
@@ -282,16 +283,27 @@ impl StageEmit<'_> {
             OP_ATOMIC_LOAD,
             &[u32_ty, stride, stride_pointer, scope, relaxed],
         );
+        let only_pointer = header_pointer(writer, header_word::ONLY);
+        let only = writer.id();
+        writer.op(
+            OP_ATOMIC_LOAD,
+            &[u32_ty, only, only_pointer, scope, relaxed],
+        );
+        let every = self.bvh_cmp(writer, OP_I_EQUAL, only, ku32(0));
+        let named = self.bvh_cmp(writer, OP_I_EQUAL, only, ku32(ids.shader_tag));
+        let wanted = self.bvh_bool(writer, OP_LOGICAL_OR, every, named);
+        let one = self.bvh_sel(writer, u32_ty, wanted, ku32(1), ku32(0));
         let asked_pointer = header_pointer(writer, header_word::ASKED);
         let number = writer.id();
         writer.op(
             OP_ATOMIC_I_ADD,
-            &[u32_ty, number, asked_pointer, scope, relaxed, ku32(1)],
+            &[u32_ty, number, asked_pointer, scope, relaxed, one],
         );
         // Strides 0 and 1 take every number.
         let divisor = self.bvh_umax(writer, stride, ku32(1));
         let remainder = self.bvh_u32(writer, OP_U_MOD, number, divisor);
-        let picked = self.bvh_cmp(writer, OP_I_EQUAL, remainder, ku32(0));
+        let on_stride = self.bvh_cmp(writer, OP_I_EQUAL, remainder, ku32(0));
+        let picked = self.bvh_bool(writer, OP_LOGICAL_AND, on_stride, wanted);
         let free = self.bvh_cmp(writer, OP_U_LESS_THAN, arm_count, ku32(layout::MAX_RAYS));
         let want = self.bvh_bool(writer, OP_LOGICAL_AND, picked, free);
         writer.op(OP_SELECTION_MERGE, &[add_merge, 0]);
@@ -429,20 +441,47 @@ impl StageEmit<'_> {
         writer.op(OP_SELECTION_MERGE, &[words_blk, 0]);
         writer.op(OP_BRANCH_CONDITIONAL, &[read, read_blk, words_blk]);
 
-        // Node words, never past the smallest node the specification has.
+        // Node words, never past the smallest node the specification has, except
+        // that a box32 node is read to its own size: its bounds need it.
         writer.op(OP_LABEL, &[read_blk]);
         let smallest = spec.box16_size.min(spec.box32_size).min(spec.tri_size);
         let readable = (smallest as usize / 4).min(layout::NODE_WORDS);
-        let loaded: Vec<u32> = (0..readable)
-            .map(|k| {
-                let address = if k == 0 {
-                    resolved_address
-                } else {
-                    self.bvh_u64(writer, OP_IADD, resolved_address, ku64(4 * k as u64))
-                };
-                self.bvh_phys_load(writer, address)
-            })
-            .collect();
+        let box32_words = (spec.box32_size as usize / 4).min(layout::NODE_WORDS);
+        let load_words = |writer: &mut Writer, words: std::ops::Range<usize>| -> Vec<u32> {
+            words
+                .map(|k| {
+                    let address = if k == 0 {
+                        resolved_address
+                    } else {
+                        self.bvh_u64(writer, OP_IADD, resolved_address, ku64(4 * k as u64))
+                    };
+                    self.bvh_phys_load(writer, address)
+                })
+                .collect()
+        };
+        let mut loaded = load_words(writer, 0..readable);
+        let mut read_end = read_blk;
+        if box32_words > readable {
+            let (wide_blk, wide_merge) = (writer.id(), writer.id());
+            let is_box32 = self.bvh_cmp(writer, OP_I_EQUAL, node_type, ku32(spec.box32_node_type));
+            writer.op(OP_SELECTION_MERGE, &[wide_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[is_box32, wide_blk, wide_merge]);
+
+            writer.op(OP_LABEL, &[wide_blk]);
+            let wide = load_words(writer, readable..box32_words);
+            writer.op(OP_BRANCH, &[wide_merge]);
+
+            writer.op(OP_LABEL, &[wide_merge]);
+            for value in wide {
+                let merged = writer.id();
+                writer.op(
+                    OP_PHI,
+                    &[u32_ty, merged, ku32(0), read_blk, value, wide_blk],
+                );
+                loaded.push(merged);
+            }
+            read_end = wide_merge;
+        }
         writer.op(OP_BRANCH, &[words_blk]);
 
         writer.op(OP_LABEL, &[words_blk]);
@@ -451,7 +490,7 @@ impl StageEmit<'_> {
             let merged = writer.id();
             writer.op(
                 OP_PHI,
-                &[u32_ty, merged, ku32(0), write_blk, value, read_blk],
+                &[u32_ty, merged, ku32(0), write_blk, value, read_end],
             );
             values[word::NODE + k] = merged;
         }
