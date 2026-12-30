@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gantry_host_api::command::{CommandListKind, SubmitDesc};
 use gantry_host_api::{CommandListId, HostGpu};
 
-use super::markers::Markers;
+use super::markers::{marks_between, Markers};
 use super::VkHost;
 use crate::context::Context;
 
@@ -105,11 +105,13 @@ fn what_the_marks_between_lists_cost() {
             host.destroy_command_list(list);
         }
         if kind == 2 {
-            let marked = host.markers.read();
+            // The words themselves: once the queue is idle the end mark alone already says
+            // that every list ended.
+            let marked = host.markers.set_between_lists();
+            let fours = marked.iter().filter(|(record, _)| record.lists == 4);
+            assert_eq!(fours.clone().count(), ROUND, "{marked:?}");
             assert!(
-                marked
-                    .iter()
-                    .all(|(record, _, _, ended)| *ended == Some(record.lists)),
+                fours.clone().all(|(_, set)| *set == marks_between(4)),
                 "{marked:?}"
             );
         }

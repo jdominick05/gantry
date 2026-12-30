@@ -79,6 +79,13 @@ impl Ring {
         // In range: `buffer` holds `STRIDE` words for every slot.
         (self.words as *mut u32).wrapping_add(slot * STRIDE + mark)
     }
+
+    /// Which words of `slot` are set now.
+    fn marks(&self, slot: usize) -> [bool; STRIDE] {
+        // SAFETY: the words are in the mapped buffer; the device may write them at any time,
+        // which is why the read is volatile.
+        std::array::from_fn(|mark| unsafe { self.word(slot, mark).read_volatile() != 0 })
+    }
 }
 
 impl Markers {
@@ -129,7 +136,7 @@ impl Markers {
         records[slot] = Some(record);
         let commands = ring.commands[slot];
         let between = if ring.per_list {
-            record.lists.saturating_sub(1).min(BETWEEN)
+            marks_between(record.lists)
         } else {
             0
         };
@@ -158,15 +165,27 @@ impl Markers {
             .iter()
             .enumerate()
             .filter_map(|(slot, record)| {
-                // SAFETY: the words are in the mapped buffer; the device may write them at any
-                // time, which is why the read is volatile.
-                let marks: [bool; STRIDE] = std::array::from_fn(|mark| unsafe {
-                    ring.word(slot, mark).read_volatile() != 0
-                });
+                let marks = ring.marks(slot);
                 record.map(|r| {
                     let lists_ended = ring.per_list.then(|| lists_ended(r.lists, &marks));
                     (r, marks[0], marks[1], lists_ended)
                 })
+            })
+            .collect()
+    }
+
+    /// For a device test: each remembered submission with the number of words between its
+    /// lists that the device has set. Unlike [`Markers::read`], an end mark says nothing here.
+    #[cfg(test)]
+    pub(super) fn set_between_lists(&self) -> Vec<(Record, usize)> {
+        let Self::On(ring) = self else {
+            return Vec::new();
+        };
+        ring.records()
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, record)| {
+                record.map(|r| (r, set_between(r.lists, &ring.marks(slot))))
             })
             .collect()
     }
@@ -295,6 +314,21 @@ impl Marks {
     }
 }
 
+/// The marks that go between the lists of a submission of `lists`.
+pub(super) fn marks_between(lists: usize) -> usize {
+    lists.saturating_sub(1).min(BETWEEN)
+}
+
+/// How many of the words between a submission's `lists` are set.
+#[cfg(test)]
+fn set_between(lists: usize, marks: &[bool; STRIDE]) -> usize {
+    marks[2..]
+        .iter()
+        .take(marks_between(lists))
+        .filter(|&&set| set)
+        .count()
+}
+
 /// How many of a submission's `lists`, from the first, its marks show ended. `marks` are a
 /// slot's words: start, end, then one after each list but the last.
 fn lists_ended(lists: usize, marks: &[bool; STRIDE]) -> usize {
@@ -396,6 +430,20 @@ mod tests {
         assert!(!lines[2].contains("lists_ended"), "{lines:?}");
         assert!(lines[3].contains("not started: serial=7"), "{lines:?}");
         assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn the_words_between_lists_are_counted_whatever_the_end_says() {
+        let mut marks = [false; STRIDE];
+        (marks[0], marks[1]) = (true, true);
+        assert_eq!(lists_ended(4, &marks), 4);
+        assert_eq!(set_between(4, &marks), 0, "no list was marked");
+        marks[2..5].fill(true);
+        assert_eq!(set_between(4, &marks), marks_between(4));
+        marks[2..].fill(true);
+        assert_eq!(marks_between(100), BETWEEN);
+        assert_eq!(set_between(100, &marks), BETWEEN);
+        assert_eq!(set_between(1, &marks), 0);
     }
 
     #[test]
