@@ -290,6 +290,24 @@ mod tests {
     use crate::context::DeviceFaultVendorEntry;
 
     #[test]
+    fn fault_addresses_are_read_only_from_a_query_the_driver_answered() {
+        let query = |result| DeviceFaultQuery::Info {
+            result,
+            description: String::new(),
+            addresses: vec![vk::DeviceFaultAddressInfoEXT::default()],
+            vendors: Vec::new(),
+            vendor_binary_size: 0,
+        };
+        assert_eq!(query(vk::Result::SUCCESS).addresses().len(), 1);
+        assert_eq!(query(vk::Result::INCOMPLETE).addresses().len(), 1);
+        let failed = query(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        assert!(failed.addresses().is_empty());
+        assert!(DeviceFaultQuery::ExtensionUnavailable
+            .addresses()
+            .is_empty());
+    }
+
+    #[test]
     fn fault_query_runs_once_before_device_cleanup_and_second_thread_waits_for_report() {
         let gate = Arc::new(DeviceLossGate::new());
         let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));

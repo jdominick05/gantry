@@ -22,6 +22,7 @@ use super::commands::{
 use super::device::vk_error;
 use super::draws::{PASS_STILL_OPEN, TRANSFER_IN_PASS};
 use super::execution::plan as plan_global_barriers;
+use super::markers::Record;
 use super::pool_cache::{PoolKey, CMD_BARRIER_BYTES, CMD_BASE_BYTES};
 use super::swapchain::presentable;
 use super::textures::{
@@ -811,9 +812,37 @@ impl VkHost {
             }
             signals_buf[signals_len] = semaphore_info(submission.timeline.semaphore(), value);
             signals_len += 1;
+            // A start and an end mark around the lists, where the device writes marks.
+            let marked: Option<Vec<vk::CommandBufferSubmitInfo>> = self
+                .markers
+                .begin(
+                    Record {
+                        serial: value,
+                        lists: desc.command_lists.len(),
+                        wait: desc.wait.map(|wait| (wait.fence, wait.value)),
+                        signal: desc.signal.map(|signal| (signal.fence, signal.value)),
+                    },
+                    self.last_completed.load(Ordering::Acquire),
+                )
+                .map(|marks| {
+                    let list =
+                        |buffer| vk::CommandBufferSubmitInfo::default().command_buffer(buffer);
+                    let between =
+                        cmd_infos
+                            .as_slice()
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(index, info)| {
+                                std::iter::once(*info).chain(marks.after(index).map(list))
+                            });
+                    std::iter::once(list(marks.start()))
+                        .chain(between)
+                        .chain(std::iter::once(list(marks.end())))
+                        .collect()
+                });
             let info = vk::SubmitInfo2::default()
                 .wait_semaphore_infos(&waits_buf[..waits_len])
-                .command_buffer_infos(cmd_infos.as_slice())
+                .command_buffer_infos(marked.as_deref().unwrap_or(cmd_infos.as_slice()))
                 .signal_semaphore_infos(&signals_buf[..signals_len]);
             let queue_res = self.queue_submit(info);
             drop(buf_gate);
@@ -842,7 +871,13 @@ impl VkHost {
                     }
                     Ok(value)
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    // A lost device may have taken it; its marks are then worth reading.
+                    if err != vk::Result::ERROR_DEVICE_LOST {
+                        self.markers.cancel(value);
+                    }
+                    Err(err)
+                }
             }
         };
         let value = match submit_result {

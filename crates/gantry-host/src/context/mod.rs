@@ -1,6 +1,7 @@
 //! Shared Vulkan context (V2a): instance, validation, device selection,
 //! device, queue and surface. One setup for every host tool (M4/M6).
 
+mod address_report;
 mod device;
 mod features;
 mod limits;
@@ -102,5 +103,15 @@ pub struct Context {
     pub surface: Option<vk::SurfaceKHR>,
     pub external_memory_host: Option<ash::ext::external_memory_host::Device>,
     get_device_fault_info: Option<vk::PFN_vkGetDeviceFaultInfoEXT>,
+    /// `VK_AMD_buffer_marker`, where the device has it and submission markers were not turned
+    /// off.
+    pub buffer_marker: Option<ash::amd::buffer_marker::Device>,
+    /// `GANTRY_SUBMIT_MARKERS` turned the markers off.
+    pub submit_markers_off: bool,
+    /// Whether marks are also written between a submission's lists: unless
+    /// `GANTRY_SUBMIT_MARKERS` is `submits`.
+    pub submit_markers_per_list: bool,
     debug: Option<DebugUtils>,
+    /// The driver's reports of bound device address ranges, where it gives them.
+    pub(crate) address_report: Option<address_report::AddressReport>,
 }

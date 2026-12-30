@@ -629,6 +629,8 @@ pub struct Allocator {
     /// The memory type of the last host pointer import, plus one; 0 before
     /// the first.
     imported_type: std::sync::atomic::AtomicU32,
+    /// Buffers released lately, for the report on a lost device.
+    retired: Arc<crate::retired::RetiredRanges>,
 }
 
 impl Allocator {
@@ -644,6 +646,7 @@ impl Allocator {
             blocks: Mutex::new(Vec::new()),
             ledger: Arc::new(MemoryLedger::new()),
             imported_type: std::sync::atomic::AtomicU32::new(0),
+            retired: Default::default(),
         }
     }
 
@@ -657,6 +660,10 @@ impl Allocator {
             0 => self.type_index(u32::MAX, MemoryKind::Upload),
             taken => Some(taken - 1),
         }
+    }
+
+    pub(crate) fn retired(&self) -> &Arc<crate::retired::RetiredRanges> {
+        &self.retired
     }
 
     pub(crate) fn ledger(&self) -> &Arc<MemoryLedger> {
@@ -907,6 +914,9 @@ impl Allocator {
         let emptied = empty
             .then(|| blocks[allocation.block as usize].take())
             .flatten();
+        if let Some(block) = &emptied {
+            self.retired.free_block(block.memory.as_raw());
+        }
         // No list names the block any more, so the driver can take its time
         // without every other thread waiting for the lock.
         drop(blocks);
@@ -1062,6 +1072,17 @@ impl Allocator {
         };
         self.ledger
             .record_buffer_created(requirements.size, is_staging_or_upload);
+        if allocation.block != u32::MAX {
+            self.retired.note_block(
+                allocation.memory.as_raw(),
+                address.saturating_sub(allocation.offset),
+                false,
+                || {
+                    let blocks = self.blocks.lock().expect("allocator poisoned");
+                    Some(blocks.get(allocation.block as usize)?.as_ref()?.size)
+                },
+            );
+        }
         Ok(Buffer {
             buffer,
             allocation,
@@ -1172,6 +1193,13 @@ impl Allocator {
     }
 
     pub fn destroy_buffer(&self, buffer: Buffer) {
+        use crate::retired::RetiredKind;
+        let kind = match &buffer.allocation {
+            allocation if allocation.block == u32::MAX => RetiredKind::Imported,
+            allocation if allocation.mapped.is_some() => RetiredKind::Mapped,
+            _ => RetiredKind::Device,
+        };
+        self.retired.note(buffer.address, buffer.size, kind);
         unsafe { self.device.destroy_buffer(buffer.buffer, None) };
         if let Some(meta) = self.free_and_return_meta(buffer.allocation) {
             self.ledger
