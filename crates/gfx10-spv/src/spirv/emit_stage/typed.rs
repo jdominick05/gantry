@@ -152,10 +152,13 @@ impl StageEmit<'_> {
         self.typed_encode(writer, fns.encode, fns.encode_type, packed_float)
     }
 
-    /// Unsigned 11-bit (`e5m6`) or 10-bit (`e5m5`) float to `f32` bits
-    /// (RFC 0012 §6.1): denormals preserved, `exp == 31 && m == 0` -> `+inf`,
-    /// `exp == 31 && m != 0` -> canonical qNaN `0x7FC0_0000`.
-    fn small_float_to_f32(
+    /// `f32` bits of a float field narrower than 32 bits: a signed `e5m10`
+    /// half at 16 bits, an unsigned `e5m6` float at 11, else an unsigned `e5m5`
+    /// (RFC 0012 §6.1). Denormals are kept, `exp == 31 && m == 0` is infinity
+    /// and `m != 0` the canonical qNaN `0x7FC0_0000`, both with the half's
+    /// sign. One path serves the three widths, as the driver inlines it into
+    /// every typed load.
+    fn narrow_float_to_f32(
         &self,
         writer: &mut Writer,
         raw: u32,
@@ -163,10 +166,13 @@ impl StageEmit<'_> {
         at: usize,
     ) -> Result<u32, ShaderError> {
         let u = self.u32_type;
+        let is_half = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
         let is_f11 = self.compare(writer, OP_I_EQUAL, bits, self.k(11, at)?);
-        let m_bits = self.select(writer, u, is_f11, self.k(6, at)?, self.k(5, at)?);
-        let mant_shift = self.select(writer, u, is_f11, self.k(17, at)?, self.k(18, at)?);
-        let m_mask = self.select(writer, u, is_f11, self.k(0x3F, at)?, self.k(0x1F, at)?);
+        let small_bits = self.select(writer, u, is_f11, self.k(6, at)?, self.k(5, at)?);
+        let m_bits = self.select(writer, u, is_half, self.k(10, at)?, small_bits);
+        let mant_shift = self.binary(writer, OP_I_SUB, self.k(23, at)?, m_bits);
+        let m_end = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, self.one, m_bits);
+        let m_mask = self.binary(writer, OP_I_SUB, m_end, self.one);
         let mant = self.binary(writer, OP_BITWISE_AND, raw, m_mask);
         let exp_raw = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, raw, m_bits);
         let exp = self.binary(writer, OP_BITWISE_AND, exp_raw, self.k(0x1F, at)?);
@@ -176,10 +182,11 @@ impl StageEmit<'_> {
         let mant_field = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, mant, mant_shift);
         let normal = self.binary(writer, OP_BITWISE_OR, exp_field, mant_field);
 
+        // A denormal is `mant * 2^(-14 - m_bits)`, exact in `f32`.
+        let scale_exp = self.binary(writer, OP_I_SUB, self.k(113, at)?, m_bits);
+        let scale_bits = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, scale_exp, self.k(23, at)?);
+        let scale = self.bitcast(writer, self.f32_type, scale_bits);
         let as_float = self.convert(writer, OP_CONVERT_U_TO_F, mant);
-        let scale11 = self.constant(Ty::F32, 0x3580_0000, at)?;
-        let scale10 = self.constant(Ty::F32, 0x3600_0000, at)?;
-        let scale = self.select(writer, self.f32_type, is_f11, scale11, scale10);
         let sub_f = writer.id();
         writer.op(OP_FMUL, &[self.f32_type, sub_f, as_float, scale]);
         let subnormal = self.bitcast(writer, u, sub_f);
@@ -195,7 +202,13 @@ impl StageEmit<'_> {
         let zero_e = self.compare(writer, OP_I_EQUAL, exp, self.zero);
         let max_e = self.compare(writer, OP_I_EQUAL, exp, self.k(0x1F, at)?);
         let non_sub = self.select(writer, u, max_e, special, normal);
-        Ok(self.select(writer, u, zero_e, subnormal, non_sub))
+        let magnitude = self.select(writer, u, zero_e, subnormal, non_sub);
+
+        // Only the half has a sign, at bit 15 of a field of 16 bits.
+        let sign_bit = self.binary(writer, OP_BITWISE_AND, raw, self.k(0x8000, at)?);
+        let sign_high = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, sign_bit, self.k(16, at)?);
+        let sign = self.select(writer, u, is_half, sign_high, self.zero);
+        Ok(self.binary(writer, OP_BITWISE_OR, sign, magnitude))
     }
 
     /// `f32` bits to unsigned 11-bit (`e5m6`) or 10-bit (`e5m5`) float,
@@ -295,35 +308,35 @@ impl StageEmit<'_> {
         let signed = self.binary(writer, OP_SHIFT_RIGHT_ARITHMETIC, raised, down);
         let as_float = self.convert(writer, OP_CONVERT_U_TO_F, unsigned);
         let as_signed = self.convert(writer, OP_CONVERT_S_TO_F, signed);
-        // UNORM: the field over its maximum, one correctly rounded quotient.
-        let maximum = self.convert(writer, OP_CONVERT_U_TO_F, mask);
+        // UNORM is the field over its maximum and SNORM the signed field over
+        // `2^(bits-1) - 1`, one correctly rounded quotient. The two most
+        // negative SNORM values both read -1; a UNORM quotient is never below it.
+        let is_snorm = self.compare(writer, OP_I_EQUAL, class, self.one);
+        let top = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, mask, self.one);
+        let divisor = self.select(writer, u, is_snorm, top, mask);
+        let divisor = self.convert(writer, OP_CONVERT_U_TO_F, divisor);
+        let dividend = self.select(writer, self.f32_type, is_snorm, as_signed, as_float);
         let quotient = writer.id();
-        writer.op(OP_FDIV, &[self.f32_type, quotient, as_float, maximum]);
-        let unorm = self.bitcast(writer, u, quotient);
-        // SNORM: over `2^(bits-1) - 1`, and the two most negative values
-        // both read -1.
-        let top = self.signed_top(writer, bits);
-        let top_float = self.convert(writer, OP_CONVERT_U_TO_F, top);
-        let signed_quotient = writer.id();
-        let operands = [self.f32_type, signed_quotient, as_signed, top_float];
-        writer.op(OP_FDIV, &operands);
+        writer.op(OP_FDIV, &[self.f32_type, quotient, dividend, divisor]);
         let floor = self.kf(-1.0, at)?;
-        let clamped = self.glsl(writer, self.f32_type, GLSL_FMAX, &[signed_quotient, floor]);
-        let snorm = self.bitcast(writer, u, clamped);
+        let clamped = self.glsl(writer, self.f32_type, GLSL_FMAX, &[quotient, floor]);
+        let normalised = self.bitcast(writer, u, clamped);
         let uscaled = self.bitcast(writer, u, as_float);
         let sscaled = self.bitcast(writer, u, as_signed);
-        let half = self.half_to_f32(writer, unsigned, false, at)?;
-        let half = self.bitcast(writer, u, half);
-        let float = if packed_float {
-            let is_16 = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
-            let small = self.small_float_to_f32(writer, unsigned, bits, at)?;
-            let sub32 = self.select(writer, u, is_16, half, small);
-            self.select(writer, u, full, unsigned, sub32)
+        let narrow = if packed_float {
+            self.narrow_float_to_f32(writer, unsigned, bits, at)?
         } else {
-            self.select(writer, u, full, unsigned, half)
+            let half = self.half_to_f32(writer, unsigned, false, at)?;
+            self.bitcast(writer, u, half)
         };
-        let arms = [unorm, snorm, uscaled, sscaled, unsigned, signed, float];
-        let result = self.by_class(writer, class, &arms, at)?;
+        // Classes: 0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5 SINT, 6 FLOAT.
+        let mut result = self.select(writer, u, full, unsigned, narrow);
+        for (code, value) in [(5, signed), (4, unsigned), (3, sscaled), (2, uscaled)] {
+            let is = self.compare(writer, OP_I_EQUAL, class, self.k(code, at)?);
+            result = self.select(writer, u, is, value, result);
+        }
+        let is_normalised = self.compare(writer, OP_U_LESS_THAN, class, self.k(2, at)?);
+        result = self.select(writer, u, is_normalised, normalised, result);
         writer.op(OP_RETURN_VALUE, &[result]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
@@ -749,6 +762,7 @@ impl StageEmit<'_> {
         let addr_in_elem_off64 = param(u64_ty);
         let soffset64 = param(u64_ty);
         let exec_allowed = param(b);
+        let view = (!self.root_views.is_empty()).then(|| (param(u64_ty), param(u64_ty)));
         let entry = writer.id();
         writer.op(OP_LABEL, &[entry]);
 
@@ -891,7 +905,15 @@ impl StageEmit<'_> {
             at,
         )?;
         let valid_access = self.logical_and(writer, bound, in_bounds);
-        let mem_allowed = self.logical_and(writer, valid_access, exec_allowed);
+        let mut mem_allowed = self.logical_and(writer, valid_access, exec_allowed);
+        if let Some(view) = view {
+            // `mem_allowed` already says that these bytes do not wrap (`mubuf_bounds`). A view's
+            // size comes from a `u32`; all ones is a call for a load that no view bounds.
+            let inside = self.inside_view(writer, address, access64, view);
+            let none = self.compare(writer, OP_I_EQUAL, view.1, self.u64_constants[&u64::MAX]);
+            let allowed = self.logical_or(writer, inside, none);
+            mem_allowed = self.logical_and(writer, mem_allowed, allowed);
+        }
 
         let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, at)?);
         let is_sint = self.compare(writer, OP_I_EQUAL, class, self.k(5, at)?);
@@ -945,28 +967,9 @@ impl StageEmit<'_> {
         let sub_raw = self.select(writer, u, is_1byte, sub1, sub2);
         let raw0 = self.select(writer, u, is_subword, sub_raw, dwords[0]);
 
-        let mut decoded = [0u32; 4];
-        for i in 0..4usize {
-            let dec = writer.id();
-            let call = [
-                u,
-                dec,
-                fns.decode,
-                raw0,
-                dwords[1],
-                dwords[2],
-                dwords[3],
-                class,
-                comp_bits[i],
-                comp_shift[i],
-                comp_dword[i],
-            ];
-            writer.op(OP_FUNCTION_CALL, &call);
-            let has_comp = self.compare(writer, OP_U_LESS_THAN, self.k(i as u32, at)?, row_comps);
-            let keep = self.logical_and(writer, valid_access, has_comp);
-            decoded[i] = self.select(writer, u, keep, dec, self.zero);
-        }
-
+        // Each output takes one stored component, the constant 0 or the constant 1, as
+        // `DST_SEL` names it. The component is chosen first and only that one decoded, so a
+        // caller that reads fewer than four outputs leaves the other decodes dead.
         let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, at)?);
         let mut final_32 = [0u32; 4];
         for k in 0..4u32 {
@@ -977,14 +980,30 @@ impl StageEmit<'_> {
             };
             let ds = self.binary(writer, OP_BITWISE_AND, ds_shifted, self.k(7, at)?);
             let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
-            let is4 = self.compare(writer, OP_I_EQUAL, ds, self.k(4, at)?);
+            // `DST_SEL` 4 to 7 name components 0 to 3.
+            let is_stored = self.compare(writer, OP_U_GREATER_THAN_EQUAL, ds, self.k(4, at)?);
             let is5 = self.compare(writer, OP_I_EQUAL, ds, self.k(5, at)?);
             let is6 = self.compare(writer, OP_I_EQUAL, ds, self.k(6, at)?);
             let is7 = self.compare(writer, OP_I_EQUAL, ds, self.k(7, at)?);
-            let mut val = self.select(writer, u, is7, decoded[3], self.zero);
-            val = self.select(writer, u, is6, decoded[2], val);
-            val = self.select(writer, u, is5, decoded[1], val);
-            val = self.select(writer, u, is4, decoded[0], val);
+            let chosen = |writer: &mut Writer, of: &[u32; 4]| -> u32 {
+                let last = self.select(writer, u, is7, of[3], of[0]);
+                let upper = self.select(writer, u, is6, of[2], last);
+                self.select(writer, u, is5, of[1], upper)
+            };
+            let bits = chosen(writer, &comp_bits);
+            let shift = chosen(writer, &comp_shift);
+            let dword = chosen(writer, &comp_dword);
+            let decoded = writer.id();
+            let call = [
+                u, decoded, fns.decode, raw0, dwords[1], dwords[2], dwords[3], class, bits, shift,
+                dword,
+            ];
+            writer.op(OP_FUNCTION_CALL, &call);
+            let component = self.binary(writer, OP_I_SUB, ds, self.k(4, at)?);
+            let has_comp = self.compare(writer, OP_U_LESS_THAN, component, row_comps);
+            let keep = self.logical_and(writer, valid_access, has_comp);
+            let stored = self.select(writer, u, keep, decoded, self.zero);
+            let mut val = self.select(writer, u, is_stored, stored, self.zero);
             val = self.select(writer, u, is1, sel_one, val);
             final_32[k as usize] = self.select(writer, u, bound, val, self.zero);
         }
@@ -1258,23 +1277,29 @@ impl StageEmit<'_> {
             let exec_guard = self.memory_guard(writer, defined, inst)?;
             let exec_allowed = exec_guard.unwrap_or(self.true_id);
             let res_vec = writer.id();
-            writer.op(
-                OP_FUNCTION_CALL,
-                &[
-                    uvec4_type,
-                    res_vec,
-                    rt_load_fn,
-                    base_low,
-                    high_raw,
-                    size,
-                    word3,
-                    raw_vindex64,
-                    in_elem_off64,
-                    addr_in_elem_off64,
-                    soffset64,
-                    exec_allowed,
-                ],
-            );
+            let mut call = vec![
+                uvec4_type,
+                res_vec,
+                rt_load_fn,
+                base_low,
+                high_raw,
+                size,
+                word3,
+                raw_vindex64,
+                in_elem_off64,
+                addr_in_elem_off64,
+                soffset64,
+                exec_allowed,
+            ];
+            // With root view limits every call passes a view; a size of all ones means none.
+            if !self.root_views.is_empty() {
+                let (view_base, size) = match self.root_view(writer, offset)? {
+                    Some(view) => view,
+                    None => (u64_k(0)?, u64_k(u64::MAX)?),
+                };
+                call.extend([view_base, size]);
+            }
+            writer.op(OP_FUNCTION_CALL, &call);
             let mut final_32 = Vec::with_capacity(usize::from(op.comps));
             for i in 0..u32::from(op.comps) {
                 let comp = writer.id();

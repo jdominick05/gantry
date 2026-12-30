@@ -7,6 +7,12 @@
 //! D3D12 runtime does), and records them as one
 //! `vkCmdPipelineBarrier2`.
 //!
+//! Buffer transitions are recorded as memory barriers, which name no buffer.
+//! Several buffers can share memory (placed buffers in one heap, imports of
+//! one host range), and a shader reaches that memory by device address, so
+//! which buffer an access belongs to is not defined. A buffer barrier would
+//! order only the accesses made through the buffer it names.
+//!
 //! Layout tracking lives on the image. A queued transition records the
 //! layout the image will be in, but the stored layout is updated only when the
 //! batch is recorded, so an abandoned batch leaves it where the device is.
@@ -243,11 +249,37 @@ struct ImagePending {
 }
 
 struct BufferPending {
+    /// Only tells the transitions of one buffer apart, to merge them.
     buffer: vk::Buffer,
     src_stage: vk::PipelineStageFlags2,
     src_access: vk::AccessFlags2,
     dst_stage: vk::PipelineStageFlags2,
     dst_access: vk::AccessFlags2,
+}
+
+/// One memory barrier for each distinct pair of scopes among `pending`. Each
+/// orders what a buffer barrier with its scopes would, on all memory, and no
+/// stage or access is added to any scope.
+fn memory_barriers(pending: &[BufferPending]) -> Vec<vk::MemoryBarrier2<'static>> {
+    let mut barriers: Vec<vk::MemoryBarrier2<'static>> = Vec::new();
+    for p in pending {
+        let held = barriers.iter().any(|b| {
+            b.src_stage_mask == p.src_stage
+                && b.src_access_mask == p.src_access
+                && b.dst_stage_mask == p.dst_stage
+                && b.dst_access_mask == p.dst_access
+        });
+        if !held {
+            barriers.push(
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(p.src_stage)
+                    .src_access_mask(p.src_access)
+                    .dst_stage_mask(p.dst_stage)
+                    .dst_access_mask(p.dst_access),
+            );
+        }
+    }
+    barriers
 }
 
 /// Accumulates transitions and records them as one barrier batch.
@@ -453,25 +485,11 @@ impl Barriers {
                 barrier
             })
             .collect();
-        let buffer_barriers: Vec<vk::BufferMemoryBarrier2> = self
-            .buffers
-            .drain(..)
-            .map(|pending| {
-                vk::BufferMemoryBarrier2::default()
-                    .buffer(pending.buffer)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .src_stage_mask(pending.src_stage)
-                    .src_access_mask(pending.src_access)
-                    .dst_stage_mask(pending.dst_stage)
-                    .dst_access_mask(pending.dst_access)
-            })
-            .collect();
+        let memory = memory_barriers(&self.buffers);
+        self.buffers.clear();
         let dependency = vk::DependencyInfo::default()
             .image_memory_barriers(&image_barriers)
-            .buffer_memory_barriers(&buffer_barriers);
+            .memory_barriers(&memory);
         unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
     }
 }
@@ -676,5 +694,57 @@ mod tests {
                 "{state:?} must cover PhysicalStorageBuffer reads (got {access:?})"
             );
         }
+    }
+
+    #[test]
+    fn buffer_transitions_record_as_memory_barriers_of_their_scopes() {
+        use ash::vk::Handle as _;
+        let buffer = vk::Buffer::from_raw;
+        let mut barriers = Barriers::new();
+        // Two buffers with the same transition, and a third with another.
+        for handle in [1, 2] {
+            barriers.transition_buffer(
+                buffer(handle),
+                ResourceState::CopyDest,
+                ResourceState::CopySource,
+            );
+        }
+        barriers.transition_buffer(
+            buffer(3),
+            ResourceState::UnorderedAccess,
+            ResourceState::IndirectArgument,
+        );
+        let recorded = memory_barriers(&barriers.buffers);
+        let scopes: Vec<_> = recorded
+            .iter()
+            .map(|b| {
+                (
+                    b.src_stage_mask,
+                    b.src_access_mask,
+                    b.dst_stage_mask,
+                    b.dst_access_mask,
+                )
+            })
+            .collect();
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        assert_eq!(
+            scopes,
+            [
+                (
+                    S::TRANSFER,
+                    A::TRANSFER_WRITE,
+                    S::TRANSFER,
+                    A::TRANSFER_READ
+                ),
+                (
+                    S::COMPUTE_SHADER | S::ALL_GRAPHICS,
+                    A::SHADER_READ | A::SHADER_WRITE,
+                    S::DRAW_INDIRECT,
+                    A::INDIRECT_COMMAND_READ,
+                ),
+            ]
+        );
+        assert!(memory_barriers(&[]).is_empty());
     }
 }

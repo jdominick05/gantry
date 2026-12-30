@@ -47,6 +47,33 @@ pub struct Program {
     pub inputs: Vec<(Reg, Value)>,
 }
 
+impl Program {
+    /// The value `reg` has on the way in from the program's start, for a phi of block `block`:
+    /// `None` unless that is block 0, which has phis only as a loop header, and their `args` name
+    /// the ways back alone. `Some(None)`: the register has no value on entry.
+    pub fn entry_edge(&self, block: usize, reg: Reg) -> Option<Option<Value>> {
+        (block == 0).then(|| {
+            self.inputs
+                .iter()
+                .find(|(input, _)| *input == reg)
+                .map(|&(_, value)| value)
+        })
+    }
+
+    /// Every value that `phi` of block `block` can take: its arguments and, in block 0, the value
+    /// on entry. `None` stands for a register with no value on entry.
+    pub fn phi_sources<'a>(
+        &'a self,
+        block: usize,
+        phi: &'a Phi,
+    ) -> impl Iterator<Item = Option<Value>> + 'a {
+        phi.args
+            .iter()
+            .map(|&arg| Some(arg))
+            .chain(self.entry_edge(block, phi.reg))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// Byte offset of the block's first machine instruction (shared by a
