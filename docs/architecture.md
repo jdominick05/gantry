@@ -645,7 +645,8 @@ heap root's byte size in a `u32`.
 | 1 | address bits 47:32 in the low 16 bits; the 14-bit `STRIDE` in bits 29:16 (0 for raw, `1..=0x3FFF` for structured, `texel_bytes` for typed) |
 | 2 | `NUM_RECORDS`: byte size when raw, record count (`size / stride`) when structured, texel count (`size / texel_bytes`) when typed |
 | 3 | `OOB_SELECT` in bits 29:28 (`0` on host-encoded V#s); for typed views also `DST_SEL` (`0xFAC` with alpha, `0x3AC` with `W = SEL_1` without), 7-bit `FORMAT` code in bits 18:12, and `RESOURCE_LEVEL` (`1`) in bit 24 (`0x0100_0000 \| (code << 12) \| dst_sel`) |
-| 4-7 | zero |
+| 4-5 | the counter address of a `Descriptor::CountedBuffer`: bits 31:0 in word 4, bits 63:32 in word 5; zero without a counter |
+| 6-7 | zero |
 
 A structured view requires `size % stride == 0` (`InvalidArgument` on both
 `MockHost` and `VkHost`), `stride <= 0x3FFF`, and `size / stride <= u32::MAX`. A

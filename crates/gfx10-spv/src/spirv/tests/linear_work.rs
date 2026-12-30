@@ -57,7 +57,9 @@ fn format_loads_share_one_map_of_scalar_definitions() {
     assert!((1..=2).contains(&maps), "{maps} maps for 64 loads");
 }
 
-/// A chain of `exits` early ways out to one end, which stores how far the chain came.
+/// A chain of `exits` early ways out, by turns to one end and to the one that
+/// falls into it, which stores how far the chain came. Two ends in one chain
+/// are what the ladder pass still has to structure.
 fn early_exits(exits: u32) -> Vec<u32> {
     let mut words = vec![0xBE85_0380]; // s_mov_b32 s5, 0
     let mut branches = Vec::new();
@@ -68,10 +70,11 @@ fn early_exits(exits: u32) -> Vec<u32> {
         words.push(0xBF85_0000); // s_cbranch_scc1 end
     }
     let end = words.len();
-    for at in branches {
-        words[at] |= (end - at - 1) as u32;
+    for (n, at) in branches.into_iter().enumerate() {
+        words[at] |= (end + n % 2 - at - 1) as u32;
     }
     words.extend([
+        0x8005_8105, // s_add_u32 s5, s5, 1
         0x7E00_0205, // v_mov_b32 v0, s5
         0x7E02_0280, // v_mov_b32 v1, 0
         0xDC70_8000, // global_store_dword v1, v0, s[2:3]
