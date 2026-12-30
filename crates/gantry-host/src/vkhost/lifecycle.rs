@@ -345,15 +345,15 @@ impl VkHost {
         }
         // A swapchain image is its swapchain's to destroy.
         if let Some(allocation) = texture.allocation {
-            unsafe { self.context.device.destroy_image(texture.image, None) };
+            unsafe { self.destroy_named_image(texture.image) };
             self.allocator.free(allocation);
         } else if let Some(sparse) = texture.sparse {
-            unsafe { self.context.device.destroy_image(texture.image, None) };
+            unsafe { self.destroy_named_image(texture.image) };
             for allocation in sparse.metadata {
                 self.allocator.free(allocation);
             }
         } else if texture.placed_heap.is_some() {
-            unsafe { self.context.device.destroy_image(texture.image, None) };
+            unsafe { self.destroy_named_image(texture.image) };
         }
     }
 
@@ -853,7 +853,7 @@ impl VkHost {
             Ok(allocation) => allocation,
             Err(error) => {
                 let err = self.map_allocation_error("create_texture", &error);
-                unsafe { device.destroy_image(image, None) };
+                unsafe { self.destroy_named_image(image) };
                 return Err(err);
             }
         };

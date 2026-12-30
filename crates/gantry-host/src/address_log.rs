@@ -26,6 +26,21 @@ pub(crate) struct Binding {
     pub(crate) internal: bool,
 }
 
+/// An object of the driver's: its `VkObjectType` and its handle. A handle alone says nothing,
+/// since two objects of different types may have the same one.
+type Object = (i32, u64);
+
+impl Binding {
+    fn object(&self) -> Object {
+        (self.object_type, self.handle)
+    }
+
+    /// One object may be bound in several ranges.
+    fn key(&self) -> (u64, i32, u64) {
+        (self.base, self.object_type, self.handle)
+    }
+}
+
 struct Released {
     binding: Binding,
     name: Option<Arc<str>>,
@@ -35,15 +50,15 @@ struct Released {
 
 #[derive(Default)]
 struct Store {
-    /// By base and handle: one object may be bound in several ranges.
-    live: BTreeMap<(u64, u64), Binding>,
+    /// By base and object.
+    live: BTreeMap<(u64, i32, u64), Binding>,
     /// The largest size seen, which bounds the search for a range that holds an address.
     largest: u64,
     released: VecDeque<Released>,
     released_wrapped: bool,
-    names: HashMap<u64, Arc<str>>,
-    /// Live ranges of each handle.
-    ranges: HashMap<u64, u32>,
+    names: HashMap<Object, Arc<str>>,
+    /// Live ranges of each object.
+    ranges: HashMap<Object, u32>,
     events: u64,
     /// Unbinds of a range not known to be bound.
     unmatched: u64,
@@ -68,11 +83,23 @@ impl AddressLog {
         self.submitted.fetch_max(value, Ordering::Relaxed);
     }
 
-    /// Say what the object `handle` is, for a report that may come after it is gone.
-    pub(crate) fn name(&self, handle: u64, text: String) {
+    /// Say what an object is, for a report that may come after it is gone.
+    pub(crate) fn name(&self, object_type: i32, handle: u64, text: String) {
         let mut store = self.store();
-        if store.names.len() < LIVE_MAX {
-            store.names.insert(handle, text.into());
+        let key = (object_type, handle);
+        if store.names.len() < LIVE_MAX || store.names.contains_key(&key) {
+            store.names.insert(key, text.into());
+        }
+    }
+
+    /// Drop the name of an object that is about to be destroyed and has no range bound: no
+    /// unbind will come to take the name with it. Call before the destroy, while the handle
+    /// cannot yet be another object's.
+    pub(crate) fn forget_unbound(&self, object_type: i32, handle: u64) {
+        let mut store = self.store();
+        let key = (object_type, handle);
+        if !store.ranges.contains_key(&key) {
+            store.names.remove(&key);
         }
     }
 
@@ -84,12 +111,8 @@ impl AddressLog {
             return;
         }
         store.largest = store.largest.max(binding.size);
-        if store
-            .live
-            .insert((binding.base, binding.handle), binding)
-            .is_none()
-        {
-            *store.ranges.entry(binding.handle).or_default() += 1;
+        if store.live.insert(binding.key(), binding).is_none() {
+            *store.ranges.entry(binding.object()).or_default() += 1;
         }
     }
 
@@ -97,8 +120,9 @@ impl AddressLog {
         let after_submission = self.submitted.load(Ordering::Relaxed);
         let mut store = self.store();
         store.events += 1;
-        let gone = match store.live.remove(&(binding.base, binding.handle)) {
-            Some(_) => store.ranges.get_mut(&binding.handle).is_some_and(|n| {
+        let object = binding.object();
+        let gone = match store.live.remove(&binding.key()) {
+            Some(_) => store.ranges.get_mut(&object).is_some_and(|n| {
                 *n -= 1;
                 *n == 0
             }),
@@ -113,10 +137,10 @@ impl AddressLog {
         }
         // The handle may be given to another object once its last range has gone.
         let name = if gone {
-            store.ranges.remove(&binding.handle);
-            store.names.remove(&binding.handle)
+            store.ranges.remove(&object);
+            store.names.remove(&object)
         } else {
-            store.names.get(&binding.handle).cloned()
+            store.names.get(&object).cloned()
         };
         store.released.push_back(Released {
             binding,
@@ -154,7 +178,7 @@ impl AddressLog {
         let low = address.saturating_sub(store.largest);
         let inside: Vec<&Binding> = store
             .live
-            .range((low, 0)..=(address, u64::MAX))
+            .range((low, i32::MIN, 0)..=(address, i32::MAX, u64::MAX))
             .rev()
             .map(|(_, b)| b)
             .filter(|b| holds(b))
@@ -164,7 +188,7 @@ impl AddressLog {
             lines.push(format!(
                 "{head} inside a live range (+{:#x}): {}",
                 address - b.base,
-                what(b, store.names.get(&b.handle))
+                what(b, store.names.get(&b.object()))
             ));
         }
         for r in store
@@ -184,18 +208,20 @@ impl AddressLog {
             ));
         }
         if inside.is_empty() {
-            if let Some((_, b)) = store.live.range(..=(address, u64::MAX)).next_back() {
+            let last = (address, i32::MAX, u64::MAX);
+            if let Some((_, b)) = store.live.range(..=last).next_back() {
                 lines.push(format!(
                     "{head} nearest live below (AFTER_END +{:#x}): {}",
                     address.saturating_sub(b.base.saturating_add(b.size)),
-                    what(b, store.names.get(&b.handle))
+                    what(b, store.names.get(&b.object()))
                 ));
             }
-            if let Some((_, b)) = store.live.range((address.saturating_add(1), 0)..).next() {
+            let first = (address.saturating_add(1), i32::MIN, 0);
+            if let Some((_, b)) = store.live.range(first..).next() {
                 lines.push(format!(
                     "{head} nearest live above (BEFORE -{:#x}): {}",
                     b.base - address,
-                    what(b, store.names.get(&b.handle))
+                    what(b, store.names.get(&b.object()))
                 ));
             }
         }
@@ -234,7 +260,7 @@ mod tests {
     #[test]
     fn an_address_is_found_in_live_and_released_ranges_and_between_them() {
         let log = AddressLog::default();
-        log.name(2, "image 64x64".to_owned());
+        log.name(10, 2, "image 64x64".to_owned());
         log.note_submitted(4);
         log.bound(binding(0x1000, 0x1000, 1));
         log.bound(binding(0x8000, 0x1000, 2));
@@ -278,6 +304,68 @@ mod tests {
             ) && gone[1].contains("image 64x64"),
             "{gone:?}"
         );
+    }
+
+    #[test]
+    fn one_handle_under_two_types_is_two_objects() {
+        let log = AddressLog::default();
+        let buffer = Binding {
+            object_type: 9,
+            ..binding(0x1000, 0x100, 5)
+        };
+        log.name(10, 5, "image 64x64".to_owned());
+        log.bound(buffer);
+        log.bound(binding(0x1000, 0x100, 5));
+        let both = log.lines(0, 0x1010);
+        assert!(both[0].contains("live=2"), "{both:?}");
+        assert!(
+            both.iter()
+                .any(|l| l.contains("type=buffer") && !l.contains("64x64")),
+            "the buffer has not the image's name: {both:?}"
+        );
+
+        // The buffer goes; the image and its name stay.
+        log.unbound(buffer);
+        let one = log.lines(0, 0x1010);
+        assert!(one[0].contains("live=1"), "{one:?}");
+        assert!(
+            one[1].contains("type=image") && one[1].contains("64x64"),
+            "{one:?}"
+        );
+    }
+
+    #[test]
+    fn a_name_goes_with_an_object_that_has_nothing_bound() {
+        let log = AddressLog::default();
+        log.name(10, 1, "bound".to_owned());
+        log.name(10, 2, "unbound".to_owned());
+        log.bound(binding(0x1000, 0x100, 1));
+        log.forget_unbound(10, 1);
+        log.forget_unbound(10, 2);
+        let store = log.store();
+        assert!(
+            store.names.contains_key(&(10, 1)),
+            "its unbind will take it"
+        );
+        assert_eq!(store.names.len(), 1);
+    }
+
+    #[test]
+    fn a_full_name_store_still_renames_and_opens_again() {
+        let log = AddressLog::default();
+        for handle in 0..LIVE_MAX as u64 {
+            log.name(10, handle, "old".to_owned());
+        }
+        log.name(10, u64::MAX, "no room".to_owned());
+        log.name(10, 7, "new".to_owned());
+        {
+            let store = log.store();
+            assert!(!store.names.contains_key(&(10, u64::MAX)));
+            assert_eq!(&*store.names[&(10, 7)], "new");
+        }
+        log.forget_unbound(10, 7);
+        log.name(10, u64::MAX, "room".to_owned());
+        assert_eq!(&*log.store().names[&(10, u64::MAX)], "room");
     }
 
     #[test]

@@ -659,7 +659,7 @@ impl super::VkHost {
         if backing.memory_type_index >= 32
             || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
         {
-            unsafe { device.destroy_image(image, None) };
+            unsafe { self.destroy_named_image(image) };
             return Err(GpuError::InvalidArgument(
                 "placed texture is incompatible with heap memory type",
             ));
@@ -667,17 +667,17 @@ impl super::VkHost {
         let granularity = self.context.limits.buffer_image_granularity.max(1);
         let align = req.alignment.max(granularity).max(1);
         if offset % align != 0 {
-            unsafe { device.destroy_image(image, None) };
+            unsafe { self.destroy_named_image(image) };
             return Err(GpuError::InvalidArgument(
                 "placed texture offset is not aligned",
             ));
         }
         let Some(end) = offset.checked_add(req.size) else {
-            unsafe { device.destroy_image(image, None) };
+            unsafe { self.destroy_named_image(image) };
             return Err(GpuError::OutOfRange);
         };
         if end > backing.size {
-            unsafe { device.destroy_image(image, None) };
+            unsafe { self.destroy_named_image(image) };
             return Err(GpuError::OutOfRange);
         }
         let bound = unsafe { device.bind_image_memory(image, backing.memory, offset) };

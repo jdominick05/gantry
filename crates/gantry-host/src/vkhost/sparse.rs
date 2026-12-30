@@ -386,7 +386,7 @@ impl VkHost {
         let (reserved, metadata) = match self.reserved_layout(image, desc) {
             Ok(layout) => layout,
             Err(error) => {
-                unsafe { device.destroy_image(image, None) };
+                unsafe { self.destroy_named_image(image) };
                 return Err(error);
             }
         };

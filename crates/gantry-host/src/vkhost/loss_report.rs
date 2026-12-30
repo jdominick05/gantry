@@ -29,6 +29,7 @@ impl VkHost {
     pub(super) fn name_image(&self, image: vk::Image, desc: &TextureDesc) {
         if let Some(report) = &self.context.address_report {
             report.log().name(
+                vk::ObjectType::IMAGE.as_raw(),
                 image.as_raw(),
                 format!(
                     "{}x{}x{} layers={} mips={} {:?}",
@@ -41,6 +42,22 @@ impl VkHost {
                 ),
             );
         }
+    }
+}
+
+impl VkHost {
+    /// Destroy an image that [`VkHost::name_image`] may have named.
+    ///
+    /// # Safety
+    ///
+    /// As `vkDestroyImage`: the image is this device's, no longer in use, and destroyed once.
+    pub(super) unsafe fn destroy_named_image(&self, image: vk::Image) {
+        if let Some(report) = &self.context.address_report {
+            let kind = vk::ObjectType::IMAGE.as_raw();
+            report.log().forget_unbound(kind, image.as_raw());
+        }
+        // SAFETY: the caller's.
+        unsafe { self.context.device.destroy_image(image, None) };
     }
 }
 
