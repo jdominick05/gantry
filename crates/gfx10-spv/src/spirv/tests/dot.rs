@@ -173,6 +173,47 @@ fn the_packed_and_the_accumulating_form_decode_with_their_operands() {
     assert!(insts[1].read(crate::ir::Reg::V(5)).is_some());
 }
 
+/// The encodings `llvm/test/MC/AMDGPU/gfx1011_dlops.s` gives for these instructions. The plain
+/// `v_dot4_i32_i8` has `op_sel` 0 and `op_sel_hi` 7.
+#[test]
+fn llvms_encodings_decode_and_the_unsigned_neighbour_is_refused() {
+    let word = u32::from_le_bytes;
+    // v_dot4_i32_i8 v0, v1, v2, v3
+    let plain = [
+        word([0x00, 0x40, 0x16, 0xcc]),
+        word([0x01, 0x05, 0x0e, 0x1c]),
+    ];
+    // v_dot4c_i32_i8 v5, v1, v2
+    let accumulating = word([0x01, 0x05, 0x0a, 0x1a]);
+    assert_eq!(
+        plain,
+        Dot4 {
+            vdst: 0,
+            ..Dot4::default()
+        }
+        .words()
+    );
+    assert_eq!(accumulating, dot4c(5, V + 1, 2));
+    let program = build(&[plain[0], plain[1], accumulating, S_ENDPGM], false);
+    let insts: Vec<_> = program.blocks.iter().flat_map(|b| &b.insts).collect();
+    assert_eq!(insts[0].name(), "v_dot4_i32_i8");
+    let crate::gfx10::Fields::Valu(value) = &insts[0].fields else {
+        panic!("not a vector ALU instruction");
+    };
+    assert_eq!((value.opsel, value.opsel_hi, value.clamp), (0, 7, false));
+    assert_eq!(insts[1].name(), "v_dot4c_i32_i8");
+
+    // v_dot4_u32_u8 v0, v1, v2, v3
+    let mut words = loads();
+    words.extend([
+        word([0x00, 0x40, 0x17, 0xcc]),
+        word([0x01, 0x05, 0x0e, 0x1c]),
+    ]);
+    words.extend(store(4, 0));
+    words.push(S_ENDPGM);
+    assert_eq!(compute_refusal(&build(&words, false), 5), "v_dot4_u32_u8");
+}
+
 #[test]
 fn a_dot_product_is_one_op_sdot_and_declares_its_capabilities() {
     let mut w = loads();

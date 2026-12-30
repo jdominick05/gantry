@@ -956,7 +956,7 @@ impl GraphicsPlan {
                     && inst.reads.iter().any(|(_, val)| bary_tainted.contains(val))
                 {
                     let op_reads = crate::ir::operand_reads(program, inst);
-                    let accum_dst = matches!(name, "v_fmac_f32" | "v_mac_f32");
+                    let accum_dst = is_accumulator(name);
                     let is_pv = p.per_vertex_sites.contains(&(bi, ii));
                     for &(reg, val) in &inst.reads {
                         if !bary_tainted.contains(&val) {

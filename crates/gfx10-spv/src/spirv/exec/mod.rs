@@ -28,9 +28,10 @@ use super::{
 
 pub(super) use const_prop::collect_const_u32;
 pub(super) use liveness::{
-    defined_values, is_exec_write_b32, is_exec_write_form, is_vcc_compare, live_values,
-    live_values_with_dead_old_dst, mask_high_values, memory_guard_needed, old_value_flows,
-    program_keeps_old, reads_old_destination, reads_old_destination_reg, uses_destination,
+    defined_values, is_accumulator, is_exec_write_b32, is_exec_write_form, is_vcc_compare,
+    live_values, live_values_with_dead_old_dst, mask_high_values, memory_guard_needed,
+    old_value_flows, program_keeps_old, reads_old_destination, reads_old_destination_reg,
+    uses_destination,
 };
 pub(super) use mask_use::{IntegerMaskUse, integer_mask_use};
 pub(super) use nonzero::{ExecKnownNonZero, exec_known_nonzero};

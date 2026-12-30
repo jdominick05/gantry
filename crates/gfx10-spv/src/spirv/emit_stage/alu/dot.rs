@@ -14,7 +14,10 @@
 //! the register that is a source's low input (bytes 0 and 1) and `op_sel_hi`
 //! the half that is its high input (bytes 2 and 3). The instruction's own entry
 //! says nothing about them, and LLVM's definition has no `op_sel` operand for
-//! it, so this reading rests on the format table alone.
+//! it, so this reading rests on the format table alone. The identity is public
+//! for the instruction itself: LLVM's assembler test
+//! `llvm/test/MC/AMDGPU/gfx1011_dlops.s` encodes the plain
+//! `v_dot4_i32_i8 v0, v1, v2, v3` with `op_sel` 0 and `op_sel_hi` 7.
 //!
 //! An inline constant source is one 32-bit value before the selects, as these
 //! instructions read a source as 32 bits: an integer is sign-extended and a

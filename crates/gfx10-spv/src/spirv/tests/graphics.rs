@@ -1138,6 +1138,20 @@ fn raw_barycentric_data_reads_and_partial_overwrites_are_refused() {
     fmac_into_v0.push(S_ENDPGM);
     assert_eq!(fs_bary_err(&fmac_into_v0, true), "raw barycentric read");
 
+    // 3b. The other accumulators read their destination too: v_dot4c_i32_i8 and v_fmac_f16
+    //     v0, v2, v2, with the export of v2 under narrowed EXEC.
+    for accumulate in [0x1A00_0502, 0x6C00_0502] {
+        let mut into_v0 = vec![
+            vintrp(0, 2, 0, 0, 0), // v_interp_p1_f32 v2, v0, attr0.x
+            vintrp(1, 2, 0, 0, 1), // v_interp_p2_f32 v2, v1, attr0.x
+            accumulate,
+            vopc(0x11, 240, 2), // v_cmpx_lt_f32 0.5, v2
+        ];
+        into_v0.extend_from_slice(&exp_inst(0, 0xF, 2, 2, 2, 2, false, true, true));
+        into_v0.push(S_ENDPGM);
+        assert_eq!(fs_bary_err(&into_v0, true), "raw barycentric read");
+    }
+
     // 4. Overwriting v0 under narrowed EXEC, restoring EXEC, then reading v0 leaks OpUndef -> refused.
     let mut narrow_overwrite = vec![
         vintrp(0, 2, 0, 0, 0),   // v_interp_p1_f32 v2, v0, attr0.x
