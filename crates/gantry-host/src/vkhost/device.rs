@@ -502,13 +502,19 @@ impl VkHost {
             LOSS_REPORT_WAIT_TIMEOUT,
             || {
                 let report = self.context.query_device_fault_report();
+                let marker_entries = self.markers.read();
+                let open_calls = self.call_marks.read_open_submissions(&marker_entries);
                 // Kept before anything is printed, for a caller that will not wait for that.
-                self.keep_loss_report(&report);
+                self.keep_loss_report(&report, &marker_entries, &open_calls);
                 let mut lines = format_loss_report(site, completed, submitted, &report);
                 if let Some(first) = lines.first_mut() {
                     // Said at once, so that a missing mark below is not read as anything.
                     first.push_str(" markers=");
                     first.push_str(self.markers.state());
+                    if let Some(call_state) = self.call_marks.state_label() {
+                        first.push_str(" call_marks=");
+                        first.push_str(call_state);
+                    }
                 }
                 for line in lines {
                     eprintln!("{line}");
@@ -517,8 +523,14 @@ impl VkHost {
                 if !addresses.is_empty() {
                     self.log_fault_addresses(addresses);
                 }
-                for line in self.markers.report() {
-                    eprintln!("{line}");
+                if self.markers.is_on() {
+                    let marker_lines =
+                        super::markers::format_marks_with_calls(&marker_entries, &open_calls);
+                    for line in marker_lines {
+                        eprintln!("{line}");
+                    }
+                } else if let Some(note) = self.call_marks.unavailable_note() {
+                    eprintln!("{note}");
                 }
                 let _ = std::io::Write::flush(&mut std::io::stderr());
             },

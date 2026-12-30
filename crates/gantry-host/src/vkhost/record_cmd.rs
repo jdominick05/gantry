@@ -15,6 +15,7 @@ use gantry_host_api::resource::SubresourceRange;
 use gantry_host_api::{GpuError, GpuResult};
 
 use super::a8;
+use super::call_marks;
 use super::commands::{
     check_barriers_with_separate, check_copy, check_fill_buffer, Checked, List, ListState, Retired,
     SignalPath, Used, WRONG_KIND,
@@ -138,6 +139,7 @@ impl VkHost {
             list: List::new(VkList::default(), kind),
             staging: Vec::new(),
             destroyed: false,
+            call_marks: None,
         }));
         Ok(self.lists_write().insert(entry))
     }
@@ -157,6 +159,9 @@ impl VkHost {
         let stale = {
             let mut entry = lock_list(&entry_arc);
             entry.destroyed = true;
+            if let Some(cm) = entry.call_marks.take() {
+                self.call_marks.discard(cm);
+            }
             self.drop_vk_list(&mut entry.list);
             std::mem::take(&mut entry.staging)
         };
@@ -187,6 +192,12 @@ impl VkHost {
             return Err(self.map_vk_error("begin_command_list", err));
         }
         entry.list.begun(vk_list);
+        if let Some(old) = entry.call_marks.take() {
+            self.call_marks.discard(old);
+        }
+        entry.call_marks = self
+            .call_marks
+            .begin_list(self.last_completed.load(Ordering::Acquire));
         // The new recording discards the old one's, which no submission ran.
         let stale = std::mem::take(&mut entry.staging);
         drop(entry);
@@ -218,6 +229,11 @@ impl VkHost {
         if ended.is_err() {
             self.finish_vk_list(vk_list, 0);
             entry.list.payload = VkList::default();
+            if let Some(cm) = entry.call_marks.take() {
+                self.call_marks.discard(cm);
+            }
+        } else if let Some(cm) = entry.call_marks.as_mut() {
+            self.call_marks.release_unused_slot(cm);
         }
         entry.list.ended(ended.is_ok());
         drop(entry);
@@ -228,6 +244,9 @@ impl VkHost {
         // Takes no global lock beyond the brief `lists_read()` lookup.
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
+        if let Some(cm) = entry.call_marks.take() {
+            self.call_marks.discard(cm);
+        }
         self.drop_vk_list(&mut entry.list);
         entry.list.reset();
         // The discarded recording was never submitted.
@@ -812,6 +831,7 @@ impl VkHost {
             }
             signals_buf[signals_len] = semaphore_info(submission.timeline.semaphore(), value);
             signals_len += 1;
+            let completed_hint = self.last_completed.load(Ordering::Acquire);
             // A start and an end mark around the lists, where the device writes marks.
             let marked: Option<Vec<vk::CommandBufferSubmitInfo>> = self
                 .markers
@@ -822,7 +842,7 @@ impl VkHost {
                         wait: desc.wait.map(|wait| (wait.fence, wait.value)),
                         signal: desc.signal.map(|signal| (signal.fence, signal.value)),
                     },
-                    self.last_completed.load(Ordering::Acquire),
+                    completed_hint,
                 )
                 .map(|marks| {
                     let list =
@@ -840,6 +860,21 @@ impl VkHost {
                         .chain(std::iter::once(list(marks.end())))
                         .collect()
                 });
+            let staged_calls = if self.call_marks.is_on() && !desc.command_lists.is_empty() {
+                let mut recorders: Vec<Option<call_marks::ListCallRecorder>> = guards
+                    .as_mut_slice()
+                    .iter_mut()
+                    .map(|guard| guard.call_marks.take())
+                    .collect();
+                self.call_marks.begin_submit(
+                    value,
+                    completed_hint,
+                    marked.is_some(),
+                    &mut recorders,
+                )
+            } else {
+                None
+            };
             let info = vk::SubmitInfo2::default()
                 .wait_semaphore_infos(&waits_buf[..waits_len])
                 .command_buffer_infos(marked.as_deref().unwrap_or(cmd_infos.as_slice()))
@@ -875,6 +910,14 @@ impl VkHost {
                     // A lost device may have taken it; its marks are then worth reading.
                     if err != vk::Result::ERROR_DEVICE_LOST {
                         self.markers.cancel(value);
+                        if let Some(staged) = staged_calls {
+                            let mut restored: Vec<Option<call_marks::ListCallRecorder>> =
+                                (0..guards.as_slice().len()).map(|_| None).collect();
+                            self.call_marks.cancel_submit(staged, &mut restored);
+                            for (guard, rec) in guards.as_mut_slice().iter_mut().zip(restored) {
+                                guard.call_marks = rec;
+                            }
+                        }
                     }
                     Err(err)
                 }

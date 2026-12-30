@@ -210,7 +210,9 @@ pub use handle::{
     HeapId, Id, QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId, TilePoolId,
 };
 pub use host::HostGpu;
-pub use loss::{LostDeviceReport, OpenSubmission};
+pub use loss::{
+    CallEntry, CallKind, CallMarkStatus, LostDeviceReport, OpenListCalls, OpenSubmission,
+};
 pub use pipeline::{DepthBias, VertexBindingDesc, VertexInputRate};
 pub use pipeline_binary::{PipelineBinary, PipelineBinaryStore, PipelineContent};
 pub use resource::{GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements};
