@@ -133,9 +133,10 @@ impl PoolCacheLimits {
         let byte_pool_cap = usize::try_from(idle_bytes / POOL_BASE_BYTES)
             .unwrap_or(usize::MAX)
             .max(1);
-        // A pool is held only while a list records, so about one idle pool per
-        // recording thread serves a bucket, and few are worth their memory.
-        let desired_per_bucket = threads.clamp(4, 12);
+        // A pool is held while a list records, which lasts from its begin to
+        // its end, so a caller can have more lists open than threads. Few idle
+        // pools are worth their memory.
+        let desired_per_bucket = (threads * 2).clamp(8, 24);
         let max_total_pools = (desired_per_bucket + 8).min(byte_pool_cap);
         Self {
             max_per_bucket: desired_per_bucket.min(max_total_pools),

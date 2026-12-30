@@ -482,7 +482,7 @@ fn a_failed_allocation_leaves_the_counts_right() {
 #[test]
 fn the_bounds_follow_what_the_device_reports() {
     let large = PoolCacheLimits::from_reported(24 << 30, false, 32);
-    assert!(large.max_total_pools <= 20 && large.max_per_bucket <= large.max_total_pools);
+    assert!(large.max_total_pools <= 32 && large.max_per_bucket <= large.max_total_pools);
     let small = PoolCacheLimits::from_reported(2 << 30, true, 8);
     assert!(small.max_total_pools as u64 * POOL_BASE_BYTES <= 16 * POOL_BASE_BYTES);
     let unknown = PoolCacheLimits::from_reported(0, false, 1);
