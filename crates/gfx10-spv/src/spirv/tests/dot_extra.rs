@@ -52,7 +52,8 @@ fn emit_w(name: &str, words: &[u32], wave64: bool) -> SpirvModule {
     let program = build(words, wave64);
     let module = emit_compute(&program, &no_io(), 5, [1, 1, 1])
         .unwrap_or_else(|e| panic!("{name} (wave64={wave64}): {e:?}"));
-    dump_module(name, &module.words);
+    let lanes = if wave64 { 64 } else { 32 };
+    dump_module(&format!("{name}_wave{lanes}"), &module.words);
     module
 }
 
@@ -67,7 +68,7 @@ fn run(module: &SpirvModule, args: [u32; 3], count: u32) -> Vec<u32> {
 fn capabilities(words: &[u32]) -> Vec<u32> {
     instructions(words)
         .into_iter()
-        .filter_map(|(op, ops)| (op == 17).then_some(ops[0]))
+        .filter_map(|(op, ops)| (op == 17).then(|| ops[0]))
         .collect()
 }
 
@@ -235,7 +236,7 @@ fn dot4_u32_u8_uses_op_udot_and_matches_wrap_and_sat() {
         let caps = capabilities(&module.words);
         assert!(caps.contains(&6018) && caps.contains(&6019));
         for (a, b, c) in [
-            (0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FF00),
+            (0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FF00u32),
             (0x807F_0100, 0x0203_0405, 0),
             (0xFFFF_FFFF, 0x0101_0101, 0xFFFF_FC03),
         ] {

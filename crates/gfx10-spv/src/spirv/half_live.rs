@@ -69,16 +69,7 @@ pub(super) fn partial_write_half(inst: &Inst, reg: u8) -> Option<bool> {
         return None;
     }
     let name = inst.name();
-    if matches!(
-        name,
-        "v_fmac_f32"
-            | "v_fmac_legacy_f32"
-            | "v_mac_f32"
-            | "v_fmac_f16"
-            | "v_pk_fmac_f16"
-            | "v_dot2c_f32_f16"
-            | "v_dot4c_i32_i8"
-    ) {
+    if super::exec::is_accumulator(name) {
         return None;
     }
     if let Fields::Valu(v) = &inst.fields {
@@ -950,15 +941,7 @@ impl HalfLive {
                             }
                         } else if name == "v_fmac_f16" {
                             dst_need.union(HalfMask::LO)
-                        } else if matches!(
-                            name,
-                            "v_fmac_f32"
-                                | "v_fmac_legacy_f32"
-                                | "v_mac_f32"
-                                | "v_pk_fmac_f16"
-                                | "v_dot2c_f32_f16"
-                                | "v_dot4c_i32_i8"
-                        ) {
+                        } else if super::exec::is_accumulator(name) {
                             HalfMask::FULL
                         } else {
                             dst_need

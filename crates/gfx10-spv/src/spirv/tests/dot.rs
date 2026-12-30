@@ -176,7 +176,7 @@ fn the_packed_and_the_accumulating_form_decode_with_their_operands() {
 /// The encodings `llvm/test/MC/AMDGPU/gfx1011_dlops.s` gives for these instructions. The plain
 /// `v_dot4_i32_i8` has `op_sel` 0 and `op_sel_hi` 7.
 #[test]
-fn llvms_encodings_decode_and_the_unsigned_neighbour_is_refused() {
+fn llvms_encodings_decode() {
     let word = u32::from_le_bytes;
     // v_dot4_i32_i8 v0, v1, v2, v3
     let plain = [
@@ -209,9 +209,14 @@ fn llvms_encodings_decode_and_the_unsigned_neighbour_is_refused() {
         word([0x00, 0x40, 0x17, 0xcc]),
         word([0x01, 0x05, 0x0e, 0x1c]),
     ]);
-    words.extend(store(4, 0));
     words.push(S_ENDPGM);
-    assert_eq!(compute_refusal(&build(&words, false), 5), "v_dot4_u32_u8");
+    let program = build(&words, false);
+    let names: Vec<_> = program
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter().map(|inst| inst.name()))
+        .collect();
+    assert!(names.contains(&"v_dot4_u32_u8"), "{names:?}");
 }
 
 #[test]

@@ -708,33 +708,36 @@ impl HostGpu for Probe {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        if self.shape.rfc0008_bindings {
-            for descriptor in descriptors {
-                if let Descriptor::Buffer(view) = descriptor {
-                    if (view.format.is_none() && view.address % 4 != 0)
-                        || (view.stride != 0
-                            && (view.format.is_some() || view.size % u64::from(view.stride) != 0))
-                    {
-                        continue;
-                    }
-                    let refusal = if view.format.is_some() && !self.features.typed_buffer_views {
-                        Some("typed buffer view")
-                    } else if view.stride > 0x3FFF {
-                        Some("structured buffer stride")
-                    } else if view.stride != 0
-                        && (view.size / u64::from(view.stride)) > u64::from(u32::MAX)
-                    {
-                        Some("buffer view size")
-                    } else {
-                        None
-                    };
-                    if let Some(what) = refusal {
-                        self.seen
-                            .refused_buffer_views
-                            .fetch_add(1, Ordering::Relaxed);
-                        return Err(GpuError::Unsupported(what));
-                    }
-                }
+        for descriptor in descriptors {
+            let (view, counted) = match descriptor {
+                Descriptor::Buffer(view) if self.shape.rfc0008_bindings => (view, false),
+                Descriptor::CountedBuffer { view, .. } => (view, true),
+                _ => continue,
+            };
+            // A view the mock itself refuses is left to it.
+            if (view.format.is_none() && view.address % 4 != 0)
+                || (view.stride != 0
+                    && (view.format.is_some() || view.size % u64::from(view.stride) != 0))
+            {
+                continue;
+            }
+            let refusal = if view.format.is_some() && !self.features.typed_buffer_views {
+                Some("typed buffer view")
+            } else if view.stride > 0x3FFF {
+                Some("structured buffer stride")
+            } else if view.stride != 0 && (view.size / u64::from(view.stride)) > u64::from(u32::MAX)
+            {
+                Some("buffer view size")
+            } else if counted && !self.features.buffer_counters {
+                Some("buffer counter")
+            } else {
+                None
+            };
+            if let Some(what) = refusal {
+                self.seen
+                    .refused_buffer_views
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(GpuError::Unsupported(what));
             }
         }
         self.reword(self.inner.write_descriptors(heap, first, descriptors))
@@ -1451,6 +1454,18 @@ fn the_strict_probe_applies_rfc_0008_bindings_and_minimal_limits() {
             ],
         )
         .unwrap();
+    // The probe reports no buffer counters, so it takes no view with one.
+    assert_eq!(
+        probe.write_descriptors(
+            heap,
+            0,
+            &[Descriptor::CountedBuffer {
+                view: BufferView::structured(0x1000, 64, 16),
+                counter_address: 0x2000,
+            }]
+        ),
+        Err(GpuError::Unsupported("buffer counter"))
+    );
 
     // One mip and one layer: a three-mip chain and a two-layer array are past
     // the limits, while the mock's shape refusal still comes first.

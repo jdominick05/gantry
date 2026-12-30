@@ -21,7 +21,7 @@ const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
 }
 
 const fn sopk(op: u32, sdst: u32, imm: i16) -> u32 {
-    0xB000_0000 | op << 23 | sdst << 16 | u32::from(imm as u16)
+    0xB000_0000 | op << 23 | sdst << 16 | (imm as u16 as u32)
 }
 
 const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
@@ -59,7 +59,8 @@ fn emit_w(name: &str, words: &[u32], wave64: bool, push_dwords: u32) -> SpirvMod
     let program = build(words, wave64);
     let module = emit_compute(&program, &no_io(), push_dwords, [1, 1, 1])
         .unwrap_or_else(|e| panic!("{name} (wave64={wave64}): {e:?}"));
-    dump_module(name, &module.words);
+    let lanes = if wave64 { 64 } else { 32 };
+    dump_module(&format!("{name}_wave{lanes}"), &module.words);
     module
 }
 
