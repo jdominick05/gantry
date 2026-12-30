@@ -20,6 +20,8 @@ use gantry_host_api::{CommandListId, HostGpu};
 
 use super::call_marks::CallMarks;
 use super::markers::{marks_between, Markers};
+use super::roots::root_layout;
+use super::shaders::{Module, SubgroupCaps, COMPUTE_MODEL, FRAGMENT_MODEL, VERTEX_MODEL};
 use super::tables::lock_list;
 use super::VkHost;
 use crate::context::{validation_errors, Context};
@@ -191,49 +193,133 @@ fn what_markers_cost_a_submission() {
     }
 }
 
-/// Minimal valid SPIR-V 1.5 compute shader (`LocalSize 1 1 1`, empty `main`).
-fn noop_compute_spirv() -> [u32; 35] {
-    const fn op(opcode: u16, word_count: u16) -> u32 {
-        ((word_count as u32) << 16) | (opcode as u32)
+/// Minimal valid SPIR-V 1.5 shader matching an empty root signature (`struct { u32 }`
+/// in `PushConstant` at offset 0) for `VERTEX_MODEL`, `FRAGMENT_MODEL`, or `COMPUTE_MODEL`.
+fn noop_spirv(model: u32) -> Vec<u32> {
+    let mut words = vec![0x0723_0203, 0x0001_0500, 0, 0, 0];
+    let mut next = 1u32;
+    let mut id = || {
+        let out = next;
+        next += 1;
+        out
+    };
+    let push_op = |w: &mut Vec<u32>, opcode: u16, operands: &[u32]| {
+        let count = (1 + operands.len()) as u32;
+        w.push((count << 16) | u32::from(opcode));
+        w.extend_from_slice(operands);
+    };
+
+    let graphics = model != COMPUTE_MODEL;
+    let main = id();
+    let push = id();
+    let output = id();
+    let block = id();
+    let void = id();
+    let fn_ty = id();
+    let uint = id();
+    let push_ptr = id();
+    let member_ptr = id();
+    let zero = id();
+
+    push_op(&mut words, 17, &[1]); // OpCapability Shader
+    push_op(&mut words, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+    let mut entry = vec![model, main, u32::from_le_bytes(*b"main"), 0, push];
+    if graphics {
+        entry.push(output);
     }
-    let main_word = u32::from_le_bytes(*b"main");
-    [
-        0x0723_0203,
-        0x0001_0500,
-        0,
-        5,
-        0,
-        op(17, 2),
-        1,
-        op(14, 3),
-        0,
-        1,
-        op(15, 5),
-        5,
-        3,
-        main_word,
-        0,
-        op(16, 6),
-        3,
-        17,
-        1,
-        1,
-        1,
-        op(19, 2),
-        1,
-        op(33, 3),
-        2,
-        1,
-        op(54, 5),
-        1,
-        3,
-        0,
-        2,
-        op(248, 2),
-        4,
-        op(253, 1),
-        op(56, 1),
-    ]
+    push_op(&mut words, 15, &entry); // OpEntryPoint
+    match model {
+        COMPUTE_MODEL => push_op(&mut words, 16, &[main, 17, 1, 1, 1]), // LocalSize 1 1 1
+        FRAGMENT_MODEL => push_op(&mut words, 16, &[main, 7]),          // OriginUpperLeft
+        _ => {}
+    }
+
+    push_op(&mut words, 71, &[block, 2]); // OpDecorate %block Block
+    push_op(&mut words, 72, &[block, 0, 35, 0]); // OpMemberDecorate %block 0 Offset 0
+    match model {
+        VERTEX_MODEL => push_op(&mut words, 71, &[output, 11, 0]), // BuiltIn Position
+        FRAGMENT_MODEL => push_op(&mut words, 71, &[output, 30, 0]), // Location 0
+        _ => {}
+    }
+
+    push_op(&mut words, 19, &[void]); // OpTypeVoid
+    push_op(&mut words, 33, &[fn_ty, void]); // OpTypeFunction
+    push_op(&mut words, 21, &[uint, 32, 0]); // OpTypeInt 32 0
+    push_op(&mut words, 30, &[block, uint]); // OpTypeStruct
+    push_op(&mut words, 32, &[push_ptr, 9, block]); // OpTypePointer PushConstant
+    push_op(&mut words, 32, &[member_ptr, 9, uint]); // OpTypePointer PushConstant u32
+    push_op(&mut words, 59, &[push_ptr, push, 9]); // OpVariable PushConstant
+    push_op(&mut words, 43, &[uint, zero, 0]); // OpConstant u32 0
+
+    let color = if graphics {
+        let float = id();
+        let vec4 = id();
+        let out_ptr = id();
+        let f0 = id();
+        let f1 = id();
+        let color = id();
+        push_op(&mut words, 22, &[float, 32]); // OpTypeFloat 32
+        push_op(&mut words, 23, &[vec4, float, 4]); // OpTypeVector vec4
+        push_op(&mut words, 32, &[out_ptr, 3, vec4]); // OpTypePointer Output vec4
+        push_op(&mut words, 59, &[out_ptr, output, 3]); // OpVariable Output
+        push_op(&mut words, 43, &[float, f0, 0]); // 0.0
+        push_op(&mut words, 43, &[float, f1, 1.0f32.to_bits()]); // 1.0
+        push_op(&mut words, 44, &[vec4, color, f0, f0, f0, f1]); // vec4(0, 0, 0, 1)
+        color
+    } else {
+        0
+    };
+
+    let label = id();
+    let ptr = id();
+    let val = id();
+    push_op(&mut words, 54, &[void, main, 0, fn_ty]); // OpFunction
+    push_op(&mut words, 248, &[label]); // OpLabel
+    push_op(&mut words, 65, &[member_ptr, ptr, push, zero]); // OpAccessChain
+    push_op(&mut words, 61, &[uint, val, ptr]); // OpLoad
+    if graphics {
+        push_op(&mut words, 62, &[output, color]); // OpStore
+    }
+    push_op(&mut words, 253, &[]); // OpReturn
+    push_op(&mut words, 56, &[]); // OpFunctionEnd
+    words[3] = next;
+    words
+}
+
+fn noop_compute_spirv() -> Vec<u32> {
+    noop_spirv(COMPUTE_MODEL)
+}
+
+fn noop_vertex_spirv() -> Vec<u32> {
+    noop_spirv(VERTEX_MODEL)
+}
+
+fn noop_fragment_spirv() -> Vec<u32> {
+    noop_spirv(FRAGMENT_MODEL)
+}
+
+#[test]
+fn call_marks_test_shaders_pass_module_scan_and_check() {
+    let layout = root_layout(&RootSignatureDesc::new(&[]), 32).unwrap();
+    let subgroup_caps = SubgroupCaps::default();
+    for (model, words) in [
+        (COMPUTE_MODEL, noop_compute_spirv()),
+        (VERTEX_MODEL, noop_vertex_spirv()),
+        (FRAGMENT_MODEL, noop_fragment_spirv()),
+    ] {
+        let module = Module::scan(&words).expect("shader scans");
+        module
+            .check(model, "main", &layout, &subgroup_caps)
+            .expect("shader matches empty root signature");
+        module
+            .check_image_caps(false, false, false, false, false)
+            .expect("shader needs no optional image caps");
+        if model == FRAGMENT_MODEL {
+            module
+                .check_outputs("main", &[RenderTargetState::new(Format::R8G8B8A8Unorm)])
+                .expect("fragment output matches R8G8B8A8Unorm");
+        }
+    }
 }
 
 #[test]
@@ -345,163 +431,6 @@ fn call_marks_unset_records_no_mark() {
     host.destroy_root_signature(root);
     drop(host);
     assert_eq!(validation_errors() - before, 0);
-}
-
-/// Minimal valid SPIR-V 1.5 vertex shader writing `gl_Position = vec4(0, 0, 0, 1)`.
-fn noop_vertex_spirv() -> Vec<u32> {
-    const fn op(opcode: u16, word_count: u16) -> u32 {
-        ((word_count as u32) << 16) | (opcode as u32)
-    }
-    let main_word = u32::from_le_bytes(*b"main");
-    vec![
-        0x0723_0203,
-        0x0001_0500,
-        0,
-        12,
-        0,
-        op(17, 2),
-        1,
-        op(14, 3),
-        0,
-        1,
-        op(15, 6),
-        0,
-        3,
-        main_word,
-        0,
-        6,
-        op(71, 4),
-        6,
-        11,
-        0,
-        op(19, 2),
-        1,
-        op(33, 3),
-        2,
-        1,
-        op(22, 3),
-        4,
-        32,
-        op(23, 4),
-        5,
-        4,
-        4,
-        op(32, 4),
-        7,
-        3,
-        5,
-        op(59, 4),
-        7,
-        6,
-        3,
-        op(43, 4),
-        4,
-        8,
-        0,
-        op(43, 4),
-        4,
-        9,
-        1.0f32.to_bits(),
-        op(44, 7),
-        5,
-        10,
-        8,
-        8,
-        8,
-        9,
-        op(54, 5),
-        1,
-        3,
-        0,
-        2,
-        op(248, 2),
-        11,
-        op(62, 3),
-        6,
-        10,
-        op(253, 1),
-        op(56, 1),
-    ]
-}
-
-/// Minimal valid SPIR-V 1.5 fragment shader writing `vec4(0, 0, 0, 1)` to location 0.
-fn noop_fragment_spirv() -> Vec<u32> {
-    const fn op(opcode: u16, word_count: u16) -> u32 {
-        ((word_count as u32) << 16) | (opcode as u32)
-    }
-    let main_word = u32::from_le_bytes(*b"main");
-    vec![
-        0x0723_0203,
-        0x0001_0500,
-        0,
-        12,
-        0,
-        op(17, 2),
-        1,
-        op(14, 3),
-        0,
-        1,
-        op(15, 6),
-        4,
-        3,
-        main_word,
-        0,
-        6,
-        op(16, 3),
-        3,
-        7,
-        op(71, 4),
-        6,
-        30,
-        0,
-        op(19, 2),
-        1,
-        op(33, 3),
-        2,
-        1,
-        op(22, 3),
-        4,
-        32,
-        op(23, 4),
-        5,
-        4,
-        4,
-        op(32, 4),
-        7,
-        3,
-        5,
-        op(59, 4),
-        7,
-        6,
-        3,
-        op(43, 4),
-        4,
-        8,
-        0,
-        op(43, 4),
-        4,
-        9,
-        1.0f32.to_bits(),
-        op(44, 7),
-        5,
-        10,
-        8,
-        8,
-        8,
-        9,
-        op(54, 5),
-        1,
-        3,
-        0,
-        2,
-        op(248, 2),
-        11,
-        op(62, 3),
-        6,
-        10,
-        op(253, 1),
-        op(56, 1),
-    ]
 }
 
 #[test]
