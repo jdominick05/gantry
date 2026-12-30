@@ -36,9 +36,9 @@ pub(super) struct ReservedHeader {
     pub(super) uint_unknown_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT],
     pub(super) sint_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT],
     pub(super) atomic_vars: [Option<u32>; ImageShape::COUNT],
-    pub(super) atomic_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
+    pub(super) atomic_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     pub(super) atomic64_vars: [Option<u32>; ImageShape::COUNT],
-    pub(super) atomic64_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
+    pub(super) atomic64_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
     pub(super) legacy_mul_product: Option<u32>,
     pub(super) bvh_no_contraction: Option<bvh::BvhNoContractionIds>,
@@ -108,8 +108,8 @@ pub(super) fn reserve_and_write_header(
     let mut uses_atomic = [false; ImageShape::COUNT];
     let mut uses_atomic64 = [false; ImageShape::COUNT];
     let mut storage_slots: BTreeSet<u32> = BTreeSet::new();
-    let mut atomic_ops: BTreeMap<(usize, u32), ImageAtomicSpec> = BTreeMap::new();
-    let mut atomic64_ops: BTreeMap<(usize, u32), ImageAtomicSpec> = BTreeMap::new();
+    let mut atomic_ops: BTreeMap<(usize, ImageAtomicOp), ImageAtomicSpec> = BTreeMap::new();
+    let mut atomic64_ops: BTreeMap<(usize, ImageAtomicOp), ImageAtomicSpec> = BTreeMap::new();
     let mut cube_resinfo_sites: BTreeMap<(usize, usize), Option<u32>> = BTreeMap::new();
     let mut cube_sample_sites: BTreeMap<(usize, usize), CubeSampleHelperKey> = BTreeMap::new();
     let mut cube_samples: BTreeMap<CubeSampleHelperKey, CubeSampleIds> = BTreeMap::new();
@@ -266,7 +266,7 @@ pub(super) fn reserve_and_write_header(
                         || (spec.compare_exchange && *dmask == 0xF);
                     if wide {
                         uses_atomic64[shape.index()] = true;
-                        atomic64_ops.insert((shape.index(), spec.spirv_op), spec);
+                        atomic64_ops.insert((shape.index(), spec.op), spec);
                         if let Operand::Scalar { code, .. } = rsrc
                             && let Some(slot64) = code
                                 .checked_add(7)
@@ -277,7 +277,7 @@ pub(super) fn reserve_and_write_header(
                         }
                     } else {
                         uses_atomic[shape.index()] = true;
-                        atomic_ops.insert((shape.index(), spec.spirv_op), spec);
+                        atomic_ops.insert((shape.index(), spec.op), spec);
                     }
                     if let Some(slot) = rsrc_slot {
                         storage_slots.insert(slot);
@@ -387,7 +387,7 @@ pub(super) fn reserve_and_write_header(
                             sample_sampler_slots.insert(slot);
                         }
                         let key = CubeSampleHelperKey {
-                            op: mimg,
+                            op: mimg.helper_key(),
                             gather_comp,
                         };
                         cube_sample_sites.insert((block_index, inst_index), key);
@@ -444,7 +444,7 @@ pub(super) fn reserve_and_write_header(
                         };
                         let key = SampleHelperKey {
                             shape,
-                            op: mimg,
+                            op: mimg.helper_key(),
                             gather4_4tap,
                             gather_comp,
                             unorm: *unorm,
@@ -572,11 +572,11 @@ pub(super) fn reserve_and_write_header(
         });
     let atomic_vars: [Option<u32>; ImageShape::COUNT] =
         std::array::from_fn(|i| (uses_storage[i] || uses_atomic[i]).then(|| writer.id()));
-    let atomic_fns: BTreeMap<(usize, u32), AtomicImageFnIds> = atomic_ops
+    let atomic_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds> = atomic_ops
         .into_iter()
-        .map(|((shape_idx, spirv_op), spec)| {
+        .map(|((shape_idx, op), spec)| {
             (
-                (shape_idx, spirv_op),
+                (shape_idx, op),
                 AtomicImageFnIds {
                     function: writer.id(),
                     function_type: writer.id(),
@@ -589,11 +589,11 @@ pub(super) fn reserve_and_write_header(
         .collect();
     let atomic64_vars: [Option<u32>; ImageShape::COUNT] =
         std::array::from_fn(|i| uses_atomic64[i].then(|| writer.id()));
-    let atomic64_fns: BTreeMap<(usize, u32), AtomicImageFnIds> = atomic64_ops
+    let atomic64_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds> = atomic64_ops
         .into_iter()
-        .map(|((shape_idx, spirv_op), spec)| {
+        .map(|((shape_idx, op), spec)| {
             (
-                (shape_idx, spirv_op),
+                (shape_idx, op),
                 AtomicImageFnIds {
                     function: writer.id(),
                     function_type: writer.id(),
@@ -969,9 +969,9 @@ struct HeaderDeclarations<'a> {
     uint_unknown_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT],
     sint_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT],
     atomic_vars: [Option<u32>; ImageShape::COUNT],
-    atomic_fns: &'a BTreeMap<(usize, u32), AtomicImageFnIds>,
+    atomic_fns: &'a BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     atomic64_vars: [Option<u32>; ImageShape::COUNT],
-    atomic64_fns: &'a BTreeMap<(usize, u32), AtomicImageFnIds>,
+    atomic64_fns: &'a BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     cube_resinfo_helper: Option<CubeResinfoHelperIds>,
     cube_resinfo_slots: &'a BTreeMap<(usize, usize), Option<u32>>,
     noncube_resinfo_helpers: &'a [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT],

@@ -279,18 +279,58 @@ pub(super) fn effects(
             addr,
             rsrc,
             sampler,
+            tfe,
+            lwe,
             cache,
             ..
         } => {
             for a in addr.iter().chain([rsrc]).chain(sampler) {
                 regs(a, &mut r)?;
             }
+            let extra = u8::from(*tfe || *lwe);
+            let (payload, status) = match *data {
+                Operand::Vector { reg, dwords } if extra != 0 => {
+                    let pay_dwords = dwords.saturating_sub(extra);
+                    let status_reg = reg.checked_add(pay_dwords).ok_or_else(unsupported)?;
+                    (
+                        Operand::Vector {
+                            reg,
+                            dwords: pay_dwords,
+                        },
+                        Some(Operand::Vector {
+                            reg: status_reg,
+                            dwords: extra,
+                        }),
+                    )
+                }
+                other => (other, None),
+            };
             if name.contains("_store") {
-                regs(data, &mut r)?;
+                regs(&payload, &mut r)?;
+                if let Some(st) = status {
+                    regs(&st, &mut w)?;
+                }
             } else if name.contains("_atomic_") {
-                regs(data, &mut r)?;
+                regs(&payload, &mut r)?;
                 if cache.glc {
-                    regs(&atomic_result(data, name), &mut w)?;
+                    let ret = atomic_result(&payload, name);
+                    regs(&ret, &mut w)?;
+                    if let Some(Operand::Vector {
+                        dwords: extra_d, ..
+                    }) = status
+                        && let Operand::Vector { reg, dwords } = ret
+                    {
+                        let st_reg = reg.checked_add(dwords).ok_or_else(unsupported)?;
+                        regs(
+                            &Operand::Vector {
+                                reg: st_reg,
+                                dwords: extra_d,
+                            },
+                            &mut w,
+                        )?;
+                    }
+                } else if let Some(st) = status {
+                    regs(&st, &mut w)?;
                 }
             } else {
                 regs(data, &mut w)?;

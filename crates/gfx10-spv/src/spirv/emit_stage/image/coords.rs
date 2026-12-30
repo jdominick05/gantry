@@ -610,6 +610,7 @@ pub(super) fn check_image_common_flags(
     allow_d16: bool,
     tfe: bool,
     lwe: bool,
+    slc: bool,
     offset: usize,
 ) -> Result<(), ShaderError> {
     let valid_dmask = if allow_partial_dmask {
@@ -628,6 +629,7 @@ pub(super) fn check_image_common_flags(
         (d16 && !allow_d16, "image d16"),
         (tfe, "image tfe"),
         (lwe, "image lwe"),
+        (slc, "image slc"),
     ] {
         if flag {
             return Err(ShaderError::Unsupported { offset, what });

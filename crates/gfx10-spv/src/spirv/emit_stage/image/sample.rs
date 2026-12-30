@@ -24,6 +24,7 @@ impl StageEmit<'_> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -69,7 +70,7 @@ impl StageEmit<'_> {
                     what: "image dmask",
                 });
             }
-            check_image_common_flags(0xF, true, *r128, *d16, true, *tfe, *lwe, offset)?;
+            check_image_common_flags(0xF, true, *r128, *d16, true, *tfe, *lwe, cache.slc, offset)?;
             let want_writes = if *d16 { 2 } else { 4 };
             if inst.writes.len() != want_writes {
                 return Err(ShaderError::Unsupported {
@@ -78,7 +79,17 @@ impl StageEmit<'_> {
                 });
             }
         } else {
-            check_image_common_flags(*dmask, true, *r128, *d16, !is_get_lod, *tfe, *lwe, offset)?;
+            check_image_common_flags(
+                *dmask,
+                true,
+                *r128,
+                *d16,
+                !is_get_lod,
+                *tfe,
+                *lwe,
+                cache.slc,
+                offset,
+            )?;
             let want_writes = if *d16 {
                 (dmask.count_ones() as usize).div_ceil(2)
             } else {
@@ -229,7 +240,11 @@ impl StageEmit<'_> {
         } else {
             0
         };
-        let grad_dwords_per_axis = if *a16 {
+        // AMD "RDNA 2" ISA Reference Guide §8.2 / Table 44 (and LLVM
+        // `AMDGPUBaseInfo.cpp::getAddrSizeMIMGOp` with `HasG16` on GFX10.3):
+        // `_g16` controls 16-bit derivative packing independently of `a16`,
+        // which controls 16-bit coordinate and lod/clamp packing.
+        let grad_dwords_per_axis = if mods.g16 {
             mimg_grads.div_ceil(2)
         } else {
             mimg_grads
@@ -330,17 +345,25 @@ impl StageEmit<'_> {
                 });
             }
         }
-        let (a16_coords, a16_ddx, a16_ddy, lod_or_clamp_id) = if *a16 {
-            let mut ddx = ddx_regs
+        let g16_ddx = if mods.g16 {
+            ddx_regs
                 .map(|r| self.unpack_f16_list(writer, defined, inst, r, mimg_grads, offset))
-                .transpose()?;
-            let mut ddy = ddy_regs
+                .transpose()?
+        } else {
+            None
+        };
+        let g16_ddy = if mods.g16 {
+            ddy_regs
                 .map(|r| self.unpack_f16_list(writer, defined, inst, r, mimg_grads, offset))
-                .transpose()?;
+                .transpose()?
+        } else {
+            None
+        };
+        let (a16_coords, lod_or_clamp_id) = if *a16 {
             let mut packed =
                 self.unpack_f16_list(writer, defined, inst, packed_regs, packed_count, offset)?;
             let lod_clamp = (mods.lod || mods.clamp).then(|| packed.pop().expect("lod/clamp"));
-            (Some(packed), ddx.take(), ddy.take(), lod_clamp)
+            (Some(packed), lod_clamp)
         } else {
             let lod_clamp = if mods.lod || mods.clamp {
                 let r = packed_regs[usize::from(mimg_coords)];
@@ -348,7 +371,7 @@ impl StageEmit<'_> {
             } else {
                 None
             };
-            (None, None, None, lod_clamp)
+            (None, lod_clamp)
         };
 
         let slot = self.read_sgpr_u32(
@@ -440,7 +463,7 @@ impl StageEmit<'_> {
                         self.image_float_coordinate(writer, defined, inst, reg, offset)?;
                 }
             }
-            let ddx_st = if let Some(dx) = a16_ddx {
+            let ddx_st = if let Some(dx) = g16_ddx {
                 Some([dx[0], dx[1]])
             } else {
                 ddx_regs
@@ -452,7 +475,7 @@ impl StageEmit<'_> {
                     })
                     .transpose()?
             };
-            let ddy_st = if let Some(dy) = a16_ddy {
+            let ddy_st = if let Some(dy) = g16_ddy {
                 Some([dy[0], dy[1]])
             } else {
                 ddy_regs
@@ -612,7 +635,7 @@ impl StageEmit<'_> {
                 2 => self.v2float_type.expect("v2float grad"),
                 _ => self.v3float_type.expect("v3float grad"),
             };
-            let dx_c = if let Some(dx) = a16_ddx {
+            let dx_c = if let Some(dx) = g16_ddx {
                 dx
             } else {
                 let mut c = Vec::with_capacity(dx_r.len());
@@ -621,7 +644,7 @@ impl StageEmit<'_> {
                 }
                 c
             };
-            let dy_c = if let Some(dy) = a16_ddy {
+            let dy_c = if let Some(dy) = g16_ddy {
                 dy
             } else {
                 let mut c = Vec::with_capacity(dy_r.len());

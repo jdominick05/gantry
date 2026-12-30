@@ -520,6 +520,65 @@ Known arithmetic deviations from RDNA2 hardware:
 | **`v_fma_mix{lo,hi}_f16` with `f32` sources** | Pure-`f16` inputs take the exact single-rounding `f16_fma_exact` path (`TwoSum` + round-to-odd in `emit_stage/half.rs`). When any input is `f32`, `GLSL.std.450 Fma` rounds once to `f32` and `f32_to_f16_bits` rounds a second time to `f16`, which can differ by 1 ULP when the exact result lands on an `f16` midpoint. | Avoiding double rounding on `f32` inputs without optional `shaderFloat64` requires multi-word Dekker/Veltkamp error-free expansion (`NoContraction` + subnormal scaling) that adds well over 100 SPIR-V words per op. |
 | **`v_alignbyte_b32` shift mask** | Uses `S2 & 3` (`S2[1:0]`, 0–3 bytes) matching GCN/CDNA/RDNA3 documentation and GFX10.3 hardware, rather than the Nov 2020 RDNA2 PDF section 12.12 typo `S2.u[4:0]`. | Documented manual erratum (copy-paste from `v_alignbit_b32`). |
 
+### 4.7 Image (MIMG) coverage and known deviations
+
+The MIMG decoder (`gfx10/opcodes.rs`, `gfx10/fields.rs`), IR (`ir/effects.rs`),
+and emitter (`spirv/mimg.rs`, `spirv/emit_stage/image/`) lower RDNA2 (GFX10.3)
+image instructions against the public AMD *"RDNA 2" Instruction Set Architecture:
+Reference Guide* (sections 8.2, 12.16, and Table 44), Vulkan 1.3 (§16.8–16.9),
+SPIR-V 1.6 (§3.42.10, §3.42.18), and public LLVM AMDGPU (`gfx1030`) documentation:
+
+- **Dimensions:** `1D`, `1DArray`, `2D`, `2DArray`, `3D`, `Cube`, and `CubeArray`
+  (dispatched at runtime from T# word 3 `[30:28] == 5` on `dim = 3` and gated by
+  `SampledCubeArray`). `2D MSAA` (`dim = 6`) and `2D MSAA Array` (`dim = 7`) are
+  refused by name (`"2D MSAA image"`, `"2D MSAA array image"`).
+- **Sampling (`image_sample*`) & LOD query (`image_get_lod`):** all combinations
+  of `_c`, `_d`, `_cd`, `_l`, `_b`, `_lz`, `_cl`, `_o`, and GFX10.3 `_g16`
+  (`0x020..=0x03f`, `0x060`, `0x068..=0x06f`, `0x0a2..=0x0bb`, `0x0e8..=0x0ef`).
+  On `Cube`/`CubeArray`, `_o` and `unorm = 1` are refused by name; on `3D`, `_c`
+  is refused by name (`"image_sample_c 3d"`). Implicit-LOD forms (`image_get_lod`,
+  `_b`, and non-gradient `_cl`) require Fragment; other stages refuse by name
+  (`"non-fragment implicit lod"`). Non-Fragment plain `image_sample[_c][_o]`
+  lowers to explicit LOD `0.0`.
+- **Gather (`image_gather4*`):** `image_gather4`, `_c`, `_l`, `_lz`, `_o`, and
+  their combinations on `2D`, `2DArray`, `Cube`, and `CubeArray` (core
+  `OpImageGather` / `OpImageDrefGather` for mip 0 with in-range constant offsets;
+  portable 4-tap explicit-LOD lowering on `2D`/`2DArray` for non-zero/dynamic
+  `_l` or dynamic/out-of-range `_o`). Gather `_b`, `_cl`, `_b_cl`, Fragment
+  implicit-LOD gather, `1D`/`1DArray`/`3D` gather, and `image_gather4h` (`0x061`,
+  4×1 horizontal gather) are refused by name.
+- **Loads, stores, and queries:** `image_load`, `image_load_mip`, `image_store`,
+  `image_store_mip` (statically zero mip; non-zero refused), and
+  `image_get_resinfo` (including `a16 = 1` across all 7 dimensions). Raw packed
+  no-conversion forms (`image_load[_mip]_pck[_sgn]`, `image_store[_mip]_pck`)
+  and `image_msaa_load` (`0x080`) are decoded accurately and refused by name.
+- **Storage-image atomics (`image_atomic_*`):** all 16 RDNA2 image atomics on
+  `1D`, `1DArray`, `2D`, `2DArray`, and `3D` in both 32-bit (`R32ui`, core
+  Vulkan 1.3) and 64-bit (`R64ui`, gated on `Int64Atomics` + `Int64ImageEXT`),
+  with `glc` controlling return value and `a16` supported. `swap`, `cmpswap`,
+  `add`, `sub`, `smin`, `umin`, `smax`, `umax`, `and`, `or`, `xor` emit native
+  `OpAtomic*`; `inc`, `dec`, `fcmpswap`, `fmin`, `fmax` lower via portable
+  CAS-loop helpers (`emit_stage/image/atomic_cas.rs`) using `OpAtomicLoad` +
+  `OpAtomicCompareExchange` and integer IEEE-754 comparisons without requiring
+  `Float64` or `VK_EXT_shader_atomic_float*`.
+- **Addressing & modifiers:** sequential and non-sequential address (NSA,
+  `nsize = 1..=3` including trailing sequential overflow) in exact Table 44 order
+  (`offset`, `bias`, `compare`, `ddx`, `ddy`, `coords`, `slice`, `lod`/`clamp`).
+  On GFX10.3 (`HasG16`), `a16` (16-bit coords/mip/clamp) and `_g16` (16-bit
+  gradients) are independent; both unpack in 32-bit arithmetic with no `Float16`
+  or `Int16` capability. `dmask`, `unorm`, `glc`, `dlc`, and `d16` are supported
+  where defined; `slc` (`"image slc"`), `r128` (`"image r128"`), `tfe`
+  (`"image tfe"`), and `lwe` (`"image lwe"`) are refused by name.
+
+Known MIMG deviations from RDNA2 hardware:
+
+| Topic | Behavior in `gfx10-spv` | Reason |
+|---|---|---|
+| **Coarse derivatives (`_cd`, `_cd_g16`)** | Lowered identically to `_d` / `_d_g16` via `OpImageSampleExplicitLod` / `OpImageSampleDrefExplicitLod` with `Grad` (sharing the same deduplicated helper). | AMD RDNA2 ISA §8.2 / §12.16 Table 101 defines `_cd` with identical explicit derivative operands while allowing coarse quad-wide LOD evaluation; Vulkan 1.3 §16.8.1–16.8.2 and SPIR-V 1.6 §3.42.10 compute per-invocation LOD from those explicit derivatives, satisfying the explicit-gradient contract. |
+| **Residency (`tfe`, `lwe`)** | Refused by name (`"image tfe"`, `"image lwe"`). | Vulkan sparse residency (`OpImageSparse*`) requires optional `shaderResourceResidency` + per-dimension `sparseResidency*` device features not currently queried or bound by `gantry-host`. |
+| **MSAA (`dim = 6/7`, `image_msaa_load`)** | Refused by name (`"2D MSAA image"`, `"2D MSAA array image"`, `"image_msaa_load"`). | Binding-0/2 heap slots enforce `sample_count == 1` and `shaderStorageImageMultisample` is not enabled by `gantry-host`. |
+| **Cache coherence (`slc`, `dlc`)** | `slc` is refused by name (`"image slc"`) matching global/MUBUF/scratch/SMEM; `dlc` is accepted as an L1-bypass hint. | SPIR-V image operations have no per-instruction system-cache bypass qualifier. |
+
 ## 5. Shader ABI
 
 The decision that ties the two halves together is in
