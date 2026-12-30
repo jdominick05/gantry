@@ -65,7 +65,8 @@ impl VkHost {
     ) -> GpuResult<vk::ImageView> {
         let (desc, payload) = textures.view(view)?;
         let texture = textures.get(desc.texture)?;
-        if a8_path(&texture.desc, &self.features.a8) != Some(A8Path::Fallback) {
+        // A mapped view already composes its mapping with a fallback texture's.
+        if payload.mapped || a8_path(&texture.desc, &self.features.a8) != Some(A8Path::Fallback) {
             return Ok(payload.view);
         }
         if !self

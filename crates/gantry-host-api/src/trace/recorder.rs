@@ -27,8 +27,8 @@ use crate::pipeline::{
 };
 use crate::query::{QueryHeapDesc, QueryRange};
 use crate::resource::{
-    BufferDesc, GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements,
-    SubresourceRange, TextureDesc, TextureViewDesc,
+    BufferDesc, ComponentMapping, GpuAddress, HostToken, MappedRange, MemoryHeapDesc,
+    MemoryRequirements, SubresourceRange, TextureDesc, TextureViewDesc,
 };
 use crate::sparse::{
     SparseMemoryStats, SparseTimingStats, TextureTiling, TileMapping, TilePoolDesc,
@@ -545,6 +545,15 @@ impl HostGpu for RecordingHost {
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
         self.outside("create_texture_view");
         self.inner.create_texture_view(desc)
+    }
+
+    fn create_texture_view_mapped(
+        &self,
+        desc: &TextureViewDesc,
+        mapping: ComponentMapping,
+    ) -> GpuResult<TextureViewId> {
+        self.outside("create_texture_view_mapped");
+        self.inner.create_texture_view_mapped(desc, mapping)
     }
 
     fn destroy_texture_view(&self, view: TextureViewId) {

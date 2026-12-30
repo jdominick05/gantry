@@ -49,14 +49,14 @@ use super::{expected_2d, read, refused, spirv, BYTES_2D, DEADLINE_NS, H, W};
 const FETCH_BYTES: u64 = (W * H * 16) as u64;
 
 /// A host, a fence, and a list recorded and run to completion per step.
-struct Run<'a> {
-    gpu: &'a dyn HostGpu,
-    fence: FenceId,
-    value: Cell<u64>,
+pub(super) struct Run<'a> {
+    pub(super) gpu: &'a dyn HostGpu,
+    pub(super) fence: FenceId,
+    pub(super) value: Cell<u64>,
 }
 
 impl Run<'_> {
-    fn exec(
+    pub(super) fn exec(
         &self,
         record: impl FnOnce(&dyn HostGpu, CommandListId) -> GpuResult<()>,
     ) -> Result<()> {
@@ -74,11 +74,11 @@ impl Run<'_> {
     }
 }
 
-fn colour() -> SubresourceRange {
+pub(super) fn colour() -> SubresourceRange {
     SubresourceRange::single(TextureAspect::Color)
 }
 
-fn whole(texture: TextureId, buffer: BufferId) -> BufferTextureCopy {
+pub(super) fn whole(texture: TextureId, buffer: BufferId) -> BufferTextureCopy {
     BufferTextureCopy {
         buffer,
         buffer_offset: 0,
@@ -93,7 +93,7 @@ fn whole(texture: TextureId, buffer: BufferId) -> BufferTextureCopy {
     }
 }
 
-fn buffer(
+pub(super) fn buffer(
     gpu: &dyn HostGpu,
     size: u64,
     usage: BufferUsage,
@@ -102,7 +102,7 @@ fn buffer(
     Ok(gpu.create_buffer(&BufferDesc::new(size, usage).in_memory(memory))?)
 }
 
-fn fill(gpu: &dyn HostGpu, buffer: BufferId, bytes: &[u8]) -> Result<()> {
+pub(super) fn fill(gpu: &dyn HostGpu, buffer: BufferId, bytes: &[u8]) -> Result<()> {
     let mut window = gpu.map_buffer(buffer, 0, bytes.len() as u64)?;
     window.write(0, bytes)?;
     gpu.unmap_buffer(window);
@@ -146,7 +146,7 @@ fn encode(linear: f64) -> u8 {
     (c.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn floats(bytes: &[u8]) -> Vec<f32> {
+pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(4)
         .map(|word| f32::from_bits(u32::from_le_bytes(word.try_into().unwrap())))

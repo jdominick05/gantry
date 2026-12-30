@@ -25,6 +25,6 @@ pub use format::{Format, TextureAspect, aspect_compatible, copy_compatible, form
 pub use mapped::{HostToken, MappedRange};
 pub use memory::{GpuAddress, MemoryClass, MemoryHeapDesc, MemoryRequirements};
 pub use texture::{
-    SubresourceRange, TextureDesc, TextureDimension, TextureUsage, TextureViewDesc,
-    TextureViewDimension,
+    ComponentMapping, ComponentSelect, SubresourceRange, TextureDesc, TextureDimension,
+    TextureUsage, TextureViewDesc, TextureViewDimension,
 };
