@@ -16,10 +16,11 @@
 //! says nothing about them, and LLVM's definition has no `op_sel` operand for
 //! it, so this reading rests on the format table alone.
 //!
-//! An inline constant source is one 32-bit value before the selects, as LLVM
-//! describes the hardware for packed integer instructions
-//! (`getInlineEncodingV216` in `AMDGPUBaseInfo.cpp`): an integer is
-//! sign-extended to 32 bits and a float is its single-precision bits.
+//! An inline constant source is one 32-bit value before the selects, as these
+//! instructions read a source as 32 bits: an integer is sign-extended and a
+//! float is its single-precision bits. The public text that says so of the
+//! hardware, the comment on `getInlineEncodingV216` in LLVM's
+//! `AMDGPUBaseInfo.cpp`, is about the packed 16-bit forms.
 
 use super::*;
 
