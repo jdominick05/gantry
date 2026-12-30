@@ -240,16 +240,3 @@ pub(in crate::spirv) fn parse_scratch(name: &str) -> Option<ScratchOp> {
         _ => None,
     }
 }
-
-/// Whether `inst` is a coherent (`glc` or `dlc`) physical buffer/global store
-/// that must be emitted with Device-scope `Release | UniformMemory` atomics so
-/// another invocation's acquire `OpAtomicLoad` observes it and no earlier data
-/// store is observed after it.
-pub(in crate::spirv) fn is_coherent_store(inst: &Inst) -> bool {
-    let cache = match &inst.fields {
-        Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } => cache,
-        _ => return false,
-    };
-    let name = inst.name();
-    (cache.glc || cache.dlc) && !name.starts_with("scratch_") && name.contains("_store")
-}

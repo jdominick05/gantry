@@ -500,7 +500,6 @@ impl StageEmit<'_> {
         })?;
         let class = self.k(row.class.code(), at)?;
         let wait_load = self.is_wait_load();
-        let coherent_store = is_coherent_store(inst);
         if !op.store {
             let mut raw = Vec::new();
             if bytes < 4 {
@@ -662,15 +661,12 @@ impl StageEmit<'_> {
             };
         }
         if bytes < 4 {
-            let stores = if coherent_store {
-                &self.phys_coherent_subword_stores
-            } else {
-                &self.phys_subword_stores
-            };
-            let function = stores[usize::from(bytes == 2)].ok_or(ShaderError::Unsupported {
-                offset: at,
-                what: "subword store helper",
-            })?;
+            let function = self.phys_subword_stores[usize::from(bytes == 2)].ok_or(
+                ShaderError::Unsupported {
+                    offset: at,
+                    what: "subword store helper",
+                },
+            )?;
             let (word, byte) = self.split_phys_byte_address(writer, address, at)?;
             let out = writer.id();
             let call = [
@@ -685,12 +681,7 @@ impl StageEmit<'_> {
             writer.op(OP_FUNCTION_CALL, &call);
             return Ok(());
         }
-        let function = if coherent_store {
-            self.guarded_atomic_store
-        } else {
-            self.guarded_store
-        }
-        .ok_or(ShaderError::Unsupported {
+        let function = self.guarded_store.ok_or(ShaderError::Unsupported {
             offset: at,
             what: "buffer store helper",
         })?;
@@ -1575,17 +1566,11 @@ impl StageEmit<'_> {
         let allow_1 = self.logical_and(writer, sub_allow, is_1byte);
         let allow_2 = self.logical_and(writer, sub_allow, is_2byte);
         let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, offset)?;
-        let coherent_store = is_coherent_store(inst);
-        let sub_stores = if coherent_store {
-            &self.phys_coherent_subword_stores
-        } else {
-            &self.phys_subword_stores
-        };
-        let sub1_fn = sub_stores[0].ok_or(ShaderError::Unsupported {
+        let sub1_fn = self.phys_subword_stores[0].ok_or(ShaderError::Unsupported {
             offset,
             what: "subword store helper",
         })?;
-        let sub2_fn = sub_stores[1].ok_or(ShaderError::Unsupported {
+        let sub2_fn = self.phys_subword_stores[1].ok_or(ShaderError::Unsupported {
             offset,
             what: "subword store helper",
         })?;
@@ -1616,12 +1601,7 @@ impl StageEmit<'_> {
             ],
         );
 
-        let dw_fn = if coherent_store {
-            self.guarded_atomic_store
-        } else {
-            self.guarded_store
-        }
-        .ok_or(ShaderError::Unsupported {
+        let dw_fn = self.guarded_store.ok_or(ShaderError::Unsupported {
             offset,
             what: "buffer store helper",
         })?;

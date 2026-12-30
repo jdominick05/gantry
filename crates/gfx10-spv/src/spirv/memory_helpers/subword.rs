@@ -26,7 +26,6 @@ pub(in crate::spirv) enum SubwordTarget {
         value_pointer: u32,
         scope: u32,
         semantics: u32,
-        cas_equal_semantics: u32,
     },
     /// Module-global `Workgroup` `[u32; N]` addressed by dword index.
     Workgroup {
@@ -94,15 +93,10 @@ fn emit_cas_rmw(
     mask_keep: u32,
     insert_bits: u32,
     scope: u32,
-    load_semantics: u32,
-    cas_equal_semantics: u32,
-    cas_unequal_semantics: u32,
+    semantics: u32,
 ) {
     let init = writer.id();
-    writer.op(
-        OP_ATOMIC_LOAD,
-        &[u32_type, init, pointer, scope, load_semantics],
-    );
+    writer.op(OP_ATOMIC_LOAD, &[u32_type, init, pointer, scope, semantics]);
     let hdr = writer.id();
     let cont = writer.id();
     let loop_merge = writer.id();
@@ -122,14 +116,7 @@ fn emit_cas_rmw(
     writer.op(
         OP_ATOMIC_COMPARE_EXCHANGE,
         &[
-            u32_type,
-            actual,
-            pointer,
-            scope,
-            cas_equal_semantics,
-            cas_unequal_semantics,
-            next,
-            expected,
+            u32_type, actual, pointer, scope, semantics, semantics, next, expected,
         ],
     );
     let done = writer.id();
@@ -375,31 +362,13 @@ pub(in crate::spirv) fn subword_store_helper(
                     mask_keep: u32,
                     insert: u32| match target {
         SubwordTarget::Phys {
-            scope,
-            semantics,
-            cas_equal_semantics,
-            ..
-        } => {
-            emit_cas_rmw(
-                writer,
-                u32_type,
-                bool_type,
-                pointer,
-                from_blk,
-                mask_keep,
-                insert,
-                scope,
-                semantics,
-                cas_equal_semantics,
-                semantics,
-            );
+            scope, semantics, ..
         }
-        SubwordTarget::Workgroup {
+        | SubwordTarget::Workgroup {
             scope, semantics, ..
         } => {
             emit_cas_rmw(
-                writer, u32_type, bool_type, pointer, from_blk, mask_keep, insert, scope,
-                semantics, semantics, semantics,
+                writer, u32_type, bool_type, pointer, from_blk, mask_keep, insert, scope, semantics,
             );
         }
         SubwordTarget::Function { .. } => {

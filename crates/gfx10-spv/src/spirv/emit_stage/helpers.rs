@@ -31,7 +31,6 @@ pub(super) struct HelperTypes {
     pub(super) phys_subword_loads: [Option<(u32, u32)>; 4],
     pub(super) phys_wait_subword_loads: [Option<(u32, u32)>; 4],
     pub(super) phys_subword_stores: [Option<(u32, u32)>; 2],
-    pub(super) phys_coherent_subword_stores: [Option<(u32, u32)>; 2],
     pub(super) rt_load_type: Option<u32>,
     pub(super) rt_load_d16_half_type: Option<u32>,
     pub(super) scratch_elem_ptr: Option<u32>,
@@ -56,7 +55,6 @@ struct GuardedSiteCounts {
     guarded_load: usize,
     guarded_atomic_load: usize,
     guarded_store: usize,
-    guarded_atomic_store: usize,
     lds_load: usize,
     lds_store: usize,
     scratch_load: usize,
@@ -71,7 +69,6 @@ impl GuardedSiteCounts {
             for (ii, inst) in block.insts.iter().enumerate() {
                 let name = inst.name();
                 let wait_load = wait_loads.contains(&(bi, ii));
-                let coherent_store = is_coherent_store(inst);
                 let buf_dwords = buffer_load_dwords(name) as usize;
                 if buf_dwords > 0 {
                     if wait_load {
@@ -92,19 +89,11 @@ impl GuardedSiteCounts {
                 if let Some(g) = parse_global(name) {
                     match g {
                         GlobalOp::LoadDwords(d) => {
-                            if wait_load {
-                                c.guarded_atomic_load += d as usize;
-                            } else {
+                            if !wait_load {
                                 c.guarded_load += d as usize;
                             }
                         }
-                        GlobalOp::StoreDwords(d) => {
-                            if coherent_store {
-                                c.guarded_atomic_store += d as usize;
-                            } else {
-                                c.guarded_store += d as usize;
-                            }
-                        }
+                        GlobalOp::StoreDwords(d) => c.guarded_store += d as usize,
                         _ => {}
                     }
                     continue;
@@ -118,13 +107,7 @@ impl GuardedSiteCounts {
                                 c.guarded_load += d as usize;
                             }
                         }
-                        MubufOp::StoreDwords(d) => {
-                            if coherent_store {
-                                c.guarded_atomic_store += d as usize;
-                            } else {
-                                c.guarded_store += d as usize;
-                            }
-                        }
+                        MubufOp::StoreDwords(d) => c.guarded_store += d as usize,
                         _ => {}
                     }
                     continue;
@@ -198,7 +181,6 @@ impl StageEmit<'_> {
             phys_subword_loads,
             phys_wait_subword_loads,
             phys_subword_stores,
-            phys_coherent_subword_stores,
             rt_load_type,
             rt_load_d16_half_type,
             scratch_elem_ptr,
@@ -223,8 +205,8 @@ impl StageEmit<'_> {
             heap_atomic_load_dword: heap_atomic_load_dword_fn,
             guarded_load: guarded_load_fn,
             guarded_atomic_load: guarded_atomic_load_fn,
+            global_atomic_load: global_atomic_load_fn,
             guarded_store: guarded_store_fn,
-            guarded_atomic_store: guarded_atomic_store_fn,
             flush_denormal_fn,
             legacy_mul_fn,
             transcendental_fns,
@@ -415,6 +397,25 @@ impl StageEmit<'_> {
                 u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
             );
         }
+        if let (Some(function), Some(ty)) = (global_atomic_load_fn, guarded_load_type) {
+            global_atomic_load_helper(
+                writer,
+                function,
+                ty,
+                heavy,
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+                u32_constants[&3],
+                u32_constants[&32],
+                u64_constants[&4],
+                u64_constants[&0xFFFF_FFFF_FFFF_FFFC],
+                u32_constants[&SCOPE_DEVICE],
+                u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
+            );
+        }
         if let (Some(function), Some(ty)) = (guarded_store_fn, guarded_store_type) {
             guarded_store_helper(
                 writer,
@@ -426,21 +427,6 @@ impl StageEmit<'_> {
                 bool_type,
                 void,
                 value_pointer,
-            );
-        }
-        if let (Some(function), Some(ty)) = (guarded_atomic_store_fn, guarded_store_type) {
-            guarded_atomic_store_helper(
-                writer,
-                function,
-                ty,
-                small_guarded(sites.guarded_atomic_store),
-                u32_type,
-                u64_type,
-                bool_type,
-                void,
-                value_pointer,
-                u32_constants[&SCOPE_DEVICE],
-                u32_constants[&MEMORY_SEMANTICS_DEVICE_RELEASE],
             );
         }
         if let Some(ty) = transcendental_type {
@@ -645,7 +631,6 @@ impl StageEmit<'_> {
                         value_pointer,
                         scope: u32_constants[&SCOPE_DEVICE],
                         semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
-                        cas_equal_semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
                     },
                     make_subword_consts(),
                 );
@@ -667,7 +652,6 @@ impl StageEmit<'_> {
                         value_pointer,
                         scope: u32_constants[&SCOPE_DEVICE],
                         semantics: u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
-                        cas_equal_semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
                     },
                     make_subword_consts(),
                 );
@@ -690,30 +674,6 @@ impl StageEmit<'_> {
                         value_pointer,
                         scope: u32_constants[&SCOPE_DEVICE],
                         semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
-                        cas_equal_semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
-                    },
-                    make_subword_consts(),
-                );
-            }
-        }
-        for (i, slot) in phys_coherent_subword_stores.iter().enumerate() {
-            if let Some((function, ty)) = *slot {
-                subword_store_helper(
-                    writer,
-                    function,
-                    ty,
-                    heavy,
-                    u32_type,
-                    u64_type,
-                    bool_type,
-                    void,
-                    i == 1,
-                    SubwordTarget::Phys {
-                        u64_type,
-                        value_pointer,
-                        scope: u32_constants[&SCOPE_DEVICE],
-                        semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
-                        cas_equal_semantics: u32_constants[&MEMORY_SEMANTICS_DEVICE_RELEASE],
                     },
                     make_subword_consts(),
                 );

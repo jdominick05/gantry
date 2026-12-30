@@ -658,14 +658,16 @@ pub(super) fn prepare_stage(
     }
     if !wait_loads.is_empty() {
         u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE]);
-    }
-    if program
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(is_coherent_store)
-    {
-        u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_RELEASE]);
+        let has_global_dword_wait = wait_loads.iter().any(|&(bi, ii)| {
+            matches!(
+                parse_global(program.blocks[bi].insts[ii].name()),
+                Some(GlobalOp::LoadDwords(_))
+            )
+        });
+        if has_global_dword_wait {
+            u32_bits.extend([3, 32]);
+            u64_bits.extend([4, 0xFFFF_FFFF_FFFF_FFFC]);
+        }
     }
 
     // Inputs: SGPRs carried in the push block. VGPR inputs need a vertex or

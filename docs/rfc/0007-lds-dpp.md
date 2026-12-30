@@ -520,26 +520,35 @@ Device memory scope), whatever its count:
   the wait stands. A mesh program also keeps it before a barrier.
 
 The other `s_waitcnt` forms still emit nothing, and cache invalidations are not
-modelled. A `glc` or `dlc` buffer, global, flat or scalar load inside a loop is
+modelled. A `glc` or `dlc` buffer, global or scalar load inside a loop is
 emitted as a Device-scope acquire `OpAtomicLoad` (`Acquire | UniformMemory`,
 `0x42`) per dword — preserving the same bounds checks, sub-dword extraction and
-out-of-range zero results as the plain load — when
+out-of-range zero results as the plain load, and splitting an unaligned
+`global_load_dword*` across its two aligned neighbour dwords while keeping a
+single aligned fast path — when
 
 - the loaded value reaches an exit of that loop through registers, including
   through partial writes that keep old lanes or bits (vector writes under
-  `EXEC`, SDWA with `UNUSED_PRESERVE`, 16-bit loads and 16-bit results that
-  keep the other half, `v_writelane_b32`, `s_bitset*`, accumulators, partial
-  DPP/permlane, and relative VGPR writes); or
+  narrowed `EXEC`, SDWA with `UNUSED_PRESERVE`, 16-bit loads and 16-bit results
+  that keep the other half, `v_writelane_b32`, `s_bitset*`, accumulators
+  including `v_interp_p2_f32`, partial DPP/permlane, and relative VGPR writes);
+  or
 - it reaches a store, an atomic or an LDS write in the loop, or decides any
   branch of a loop that has one, as memory is not followed.
 
-Coherent loads outside such loops stay plain loads (word-identical output).
-Coherent (`glc`/`dlc`) buffer and global stores are emitted with Device-scope
-`Release | UniformMemory` (`0x44`) (`OpAtomicStore` per dword, or release CAS
-for sub-dword writes) so prior data stores are released and the written flag is
-visible to another invocation's acquire `OpAtomicLoad`; plain non-`glc`/`dlc`
-stores stay plain `OpStore`. Coherent image loads in a wait loop and coherent
-loads into LDS inside any loop remain refused (`"coherent load in a wait loop"`).
+Coherent loads outside such loops and all stores (including `glc`/`dlc` stores)
+stay unchanged (word-identical output for programs without a wait loop).
+Coherent image loads in a wait loop and coherent loads into LDS inside any loop
+remain refused (`"coherent load in a wait loop"`).
+
+Because modules use `OpMemoryModel PhysicalStorageBuffer64 GLSL450` (not
+`VulkanMemoryModel`) and `value_pointer` carries no `Coherent` decoration, the
+Vulkan specification does not strictly guarantee that `Acquire | UniformMemory`
+makes plain non-atomic stores visible or guarantees cross-workgroup forward
+progress; this lowering relies on drivers not hoisting or reusing `OpAtomicLoad`
+across iterations, flushing/invalidating device caches on Device-scope
+`UniformMemory` atomics and `s_waitcnt_vscnt` barriers, and scheduling
+concurrent producer work.
 
 ### 5.7 Reflection and host checks
 

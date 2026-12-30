@@ -1424,6 +1424,133 @@ fn partial_writes_carry_wait_load_dependence() {
 }
 
 #[test]
+fn entry_exec_and_saveexec_restore_are_full_overwrites() {
+    // image_load v0, v1, s[0:7] dmask:0x1 dim:2D unorm glc
+    let img: [u32; 2] = [0xF000_3108, 0x0000_0001];
+
+    // 1. Counted loop under unmodified entry EXEC overwriting v0 with v2, plus
+    //    an unrelated `s_and_saveexec_b32` after the loop: must NOT be refused.
+    let entry_exec_loop = [
+        0x7E04_0280, // 0: v_mov_b32 v2, 0
+        img[0],      // 1..=2 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 3: v_mov_b32 v0, v2 (full overwrite under entry EXEC)
+        0x7D84_0080, // 4: v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBF87_FFFB, // 5: s_cbranch_vccnz -5 (back to L at word 1)
+        0xBE80_3C6A, // 6: s_and_saveexec_b32 s0, vcc_lo
+        0xBEFE_0300, // 7: s_mov_b32 exec_lo, s0
+        S_ENDPGM,
+    ];
+    let p = build_result(&entry_exec_loop).expect("entry EXEC overwrite must not be refused");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+
+    // 2. Loop after `s_and_saveexec_b32 s0, vcc_lo` + `s_mov_b32 exec_lo, s0`
+    //    restores full entry EXEC: full overwrite, must NOT be refused.
+    let restored_exec_loop = [
+        0xBE80_3C6A, // 0: s_and_saveexec_b32 s0, vcc_lo
+        0xBEFE_0300, // 1: s_mov_b32 exec_lo, s0
+        img[0],      // 2..=3 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 4: v_mov_b32 v0, v2 (full overwrite under restored EXEC)
+        0x7D84_0080, // 5: v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBF87_FFFB, // 6: s_cbranch_vccnz -5 (back to L at word 2)
+        S_ENDPGM,
+    ];
+    let p = build_result(&restored_exec_loop).expect("restored EXEC overwrite must not be refused");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+
+    // 3. Inside narrowed `s_and_saveexec_b32` (before restore), `v_mov_b32`
+    //    keeps disabled lanes, so the coherent image load IS refused.
+    let narrowed_exec_loop = [
+        0xBE80_3C6A, // 0: s_and_saveexec_b32 s0, vcc_lo (narrowed)
+        img[0],      // 1..=2 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 3: v_mov_b32 v0, v2 (partial under narrowed EXEC)
+        0x7D84_0080, // 4: v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBF87_FFFB, // 5: s_cbranch_vccnz -5 (back to L at word 1)
+        0xBEFE_0300, // 6: s_mov_b32 exec_lo, s0
+        S_ENDPGM,
+    ];
+    assert_eq!(build_result(&narrowed_exec_loop), refused_at(4));
+
+    // 4. Wave64 saveexec + restore preserves full 64-bit entry EXEC.
+    let wave64_restored = [
+        0xBE80_246A, // 0: s_and_saveexec_b64 s[0:1], vcc
+        0xBEFE_0400, // 1: s_mov_b64 exec, s[0:1]
+        img[0],      // 2..=3 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 4: v_mov_b32 v0, v2
+        0x7D84_0080, // 5: v_cmp_eq_u32 vcc, 0, v0
+        0xBF87_FFFB, // 6: s_cbranch_vccnz -5 (back to L at word 2)
+        S_ENDPGM,
+    ];
+    let bytes: Vec<u8> = wave64_restored.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p64 = build(&bytes, true, 256).expect("wave64 restored EXEC must not be refused");
+    assert!(coherent_wait_loads(&p64).expect("wait").is_empty());
+}
+
+#[test]
+fn v_interp_p2_f32_carries_wait_load_dependence() {
+    let [w0, w1] = load(true, false);
+    // v_interp_p2_f32 v0, v1, attr0.x accumulates old v0.
+    let interp_p2 = [w0, w1, 0xC801_0001, 0x7D84_0080];
+    let p = build_result(&loop_over(&interp_p2)).expect("v_interp_p2_f32");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // v_interp_p1_f32 v0, v1, attr0.x overwrites v0 without reading old v0.
+    let interp_p1 = [w0, w1, 0xC800_0001, 0x7D84_0080];
+    let p = build_result(&loop_over(&interp_p1)).expect("v_interp_p1_f32");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+}
+
+#[test]
+fn d16_loads_with_tfe_or_lwe_pick_payload_vgpr() {
+    let load_into = |vdata: u32| [0xE030_4000u32, 0x7D00_0000 | (vdata << 8)];
+    let cmp_zero = |vsrc1: u32| 0x7D84_0080u32 | (vsrc1 << 9);
+
+    // `buffer_load_format_d16_xyz v[0:2], off, s[0:3], null tfe` writes:
+    //   v0 (full x,y), v1 (half z, keeps upper 16 bits), v2 (full tfe status).
+    let d16_xyz_tfe: [u32; 2] = [0xE208_0000, 0x7D80_0000];
+    let [l1_0, l1_1] = load_into(1);
+    let p_payload = build_result(&loop_over(&[l1_0, l1_1, d16_xyz_tfe[0], d16_xyz_tfe[1], cmp_zero(1)]))
+        .expect("d16_xyz tfe payload");
+    assert_eq!(
+        coherent_wait_loads(&p_payload).expect("wait").len(),
+        1,
+        "v1 keeps its upper half even when tfe appends v2"
+    );
+
+    let [l2_0, l2_1] = load_into(2);
+    let p_status = build_result(&loop_over(&[l2_0, l2_1, d16_xyz_tfe[0], d16_xyz_tfe[1], cmp_zero(2)]))
+        .expect("d16_xyz tfe status");
+    assert!(
+        coherent_wait_loads(&p_status).expect("wait").is_empty(),
+        "tfe status VGPR v2 is a full 32-bit overwrite"
+    );
+
+    // `image_load v[0:1], v4, s[0:7] dmask:0x1 dim:2D unorm d16 lwe` writes:
+    //   v0 (half r, keeps upper 16 bits), v1 (full lwe status).
+    let img_d16_lwe: [u32; 2] = [0xF002_1108, 0x8000_0004];
+    let [l0_0, l0_1] = load_into(0);
+    let p_img_payload =
+        build_result(&loop_over(&[l0_0, l0_1, img_d16_lwe[0], img_d16_lwe[1], cmp_zero(0)]))
+            .expect("image d16 lwe payload");
+    assert_eq!(
+        coherent_wait_loads(&p_img_payload).expect("wait").len(),
+        1,
+        "v0 keeps its upper half even when lwe appends v1"
+    );
+
+    let p_img_status =
+        build_result(&loop_over(&[l1_0, l1_1, img_d16_lwe[0], img_d16_lwe[1], cmp_zero(1)]))
+            .expect("image d16 lwe status");
+    assert!(
+        coherent_wait_loads(&p_img_status).expect("wait").is_empty(),
+        "lwe status VGPR v1 is a full 32-bit overwrite"
+    );
+}
+
+#[test]
 fn a_loop_that_stores_something_else_still_translates() {
     // s_mov_b32 s4, 0 ; L: load v0 glc ; buffer_store_dword v1 ;
     // s_add_i32 s4, s4, 1 ; s_cmp_lg_u32 s4, 4 ; s_cbranch_scc1 L ;

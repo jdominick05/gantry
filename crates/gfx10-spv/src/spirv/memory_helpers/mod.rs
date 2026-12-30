@@ -26,7 +26,7 @@ pub(super) use buffer::{
     smem_heap_atomic_load_dword_helper, smem_heap_load_dword_helper,
 };
 pub(super) use guarded::{
-    guarded_atomic_load_helper, guarded_atomic_store_helper, guarded_load_helper,
+    global_atomic_load_helper, guarded_atomic_load_helper, guarded_load_helper,
     guarded_phys_atomic_helper, guarded_store_helper, image_atomic_helper, image_store_helper,
 };
 #[allow(unused_imports)]
@@ -39,7 +39,7 @@ pub(super) use lds::{
 pub(super) use ops::parse_phys_atomic;
 pub(super) use ops::{
     GlobalOp, LDS_MAX_BYTES, MubufOp, PhysAtomicSpec, SCRATCH_MAX_BYTES, ScratchOp, SubwordKind,
-    is_coherent_store, parse_global, parse_mubuf, parse_scratch,
+    parse_global, parse_mubuf, parse_scratch,
 };
 pub(super) use scratch::{scratch_load_helper, scratch_store_helper};
 pub(super) use subword::{SubwordConsts, SubwordTarget, subword_load_helper, subword_store_helper};

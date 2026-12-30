@@ -496,8 +496,8 @@ pub(super) fn emit_stage_with_emit_options(
         heap_atomic_load_dword: decls.heap_atomic_load_dword_fn,
         guarded_load: decls.guarded_load_fn,
         guarded_atomic_load: decls.guarded_atomic_load_fn,
+        global_atomic_load: decls.global_atomic_load_fn,
         guarded_store: decls.guarded_store_fn,
-        guarded_atomic_store: decls.guarded_atomic_store_fn,
         flush_denormal_fn: decls.flush_denormal_fn,
         legacy_mul_fn: decls.legacy_mul_fn,
         transcendental_fns: decls.transcendental_fns,
@@ -543,10 +543,6 @@ pub(super) fn emit_stage_with_emit_options(
             .phys_wait_subword_loads
             .map(|x| x.map(|(f, _)| f)),
         phys_subword_stores: decls.helpers.phys_subword_stores.map(|x| x.map(|(f, _)| f)),
-        phys_coherent_subword_stores: decls
-            .helpers
-            .phys_coherent_subword_stores
-            .map(|x| x.map(|(f, _)| f)),
         typed_fns: decls.typed_fns,
         rt_load_fn: decls.rt_load_fn,
         rt_atomic_load_fn: decls.rt_atomic_load_fn,
@@ -769,9 +765,10 @@ pub(super) struct StageEmit<'a> {
     guarded_load: Option<u32>,
     /// Device-scope acquire atomic variant of `guarded_load` for wait loops.
     guarded_atomic_load: Option<u32>,
+    /// Alignment-safe Device-scope acquire atomic load for `global_load_dword*`
+    /// wait loops (aligned fast path, two aligned atomics when unaligned).
+    global_atomic_load: Option<u32>,
     guarded_store: Option<u32>,
-    /// Device-scope release atomic variant of `guarded_store` for coherent stores.
-    guarded_atomic_store: Option<u32>,
     /// Shared denormal flush (`f32 -> f32`) and legacy multiply (`f32, f32 -> f32`)
     /// helpers, emitted only when the program uses them.
     flush_denormal_fn: Option<u32>,
@@ -839,7 +836,6 @@ pub(super) struct StageEmit<'a> {
     phys_subword_loads: [Option<u32>; 4],
     phys_wait_subword_loads: [Option<u32>; 4],
     phys_subword_stores: [Option<u32>; 2],
-    phys_coherent_subword_stores: [Option<u32>; 2],
     /// RFC 0012's typed-buffer conversion helpers (`decode`, `encode`), when a
     /// module has a typed access.
     typed_fns: Option<TypedFns>,

@@ -94,8 +94,8 @@ pub(super) struct StageDecls {
     pub(super) heap_atomic_load_dword_fn: Option<u32>,
     pub(super) guarded_load_fn: Option<u32>,
     pub(super) guarded_atomic_load_fn: Option<u32>,
+    pub(super) global_atomic_load_fn: Option<u32>,
     pub(super) guarded_store_fn: Option<u32>,
-    pub(super) guarded_atomic_store_fn: Option<u32>,
     pub(super) flush_denormal_fn: Option<u32>,
     pub(super) legacy_mul_fn: Option<u32>,
     pub(super) transcendental_fns: [Option<u32>; 3],
@@ -1241,8 +1241,8 @@ pub(super) fn emit_declarations(
         mut heap_atomic_load_dword,
         mut guarded_load,
         mut guarded_atomic_load,
+        mut global_atomic_load,
         mut guarded_store,
-        mut guarded_atomic_store,
     ) = (
         false, false, false, false, false, false, false, false, false, false,
     );
@@ -1253,7 +1253,6 @@ pub(super) fn emit_declarations(
     let mut phys_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut phys_wait_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut phys_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
-    let mut phys_coherent_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
     let (mut phys_atomic_plain_ty, mut phys_atomic_cmp_ty) = (None, None);
     let mut typed_fns: Option<TypedFns> = None;
     let mut phys_sub_store_ty = None;
@@ -1270,7 +1269,6 @@ pub(super) fn emit_declarations(
         for (ii, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
             let wait_load = setup.wait_loads.contains(&(bi, ii));
-            let coherent_store = is_coherent_store(inst);
             need_legacy_mul |= alu::uses_legacy_mul(name)
                 && (!hw_ftz32 || alu::known_operands(inst) == alu::KnownOperands::Nothing);
             need_flush_denormal |= !hw_ftz32 && alu::uses_flush_denormal(name);
@@ -1322,15 +1320,9 @@ pub(super) fn emit_declarations(
                         }
                     }
                 } else {
-                    let sub_table = if coherent_store {
-                        guarded_atomic_store = true;
-                        &mut phys_coherent_subword_stores
-                    } else {
-                        guarded_store = true;
-                        &mut phys_subword_stores
-                    };
+                    guarded_store = true;
                     for idx in [0usize, 1] {
-                        if sub_table[idx].is_none() {
+                        if phys_subword_stores[idx].is_none() {
                             let ty = *phys_sub_store_ty.get_or_insert_with(|| {
                                 let id = writer.id();
                                 writer.op(
@@ -1339,7 +1331,7 @@ pub(super) fn emit_declarations(
                                 );
                                 id
                             });
-                            sub_table[idx] = Some((writer.id(), ty));
+                            phys_subword_stores[idx] = Some((writer.id(), ty));
                         }
                     }
                 }
@@ -1353,13 +1345,7 @@ pub(super) fn emit_declarations(
                             guarded_load = true;
                         }
                     }
-                    MubufOp::StoreDwords(_) => {
-                        if coherent_store {
-                            guarded_atomic_store = true;
-                        } else {
-                            guarded_store = true;
-                        }
-                    }
+                    MubufOp::StoreDwords(_) => guarded_store = true,
                     MubufOp::LoadSubword(kind) | MubufOp::LoadSubwordD16 { kind, .. } => {
                         let idx = kind.index();
                         let sub_table = if wait_load {
@@ -1381,12 +1367,7 @@ pub(super) fn emit_declarations(
                     }
                     MubufOp::StoreSubword { is_16bit } | MubufOp::StoreSubwordD16 { is_16bit } => {
                         let idx = usize::from(is_16bit);
-                        let sub_table = if coherent_store {
-                            &mut phys_coherent_subword_stores
-                        } else {
-                            &mut phys_subword_stores
-                        };
-                        if sub_table[idx].is_none() {
+                        if phys_subword_stores[idx].is_none() {
                             let ty = *phys_sub_store_ty.get_or_insert_with(|| {
                                 let id = writer.id();
                                 writer.op(
@@ -1395,7 +1376,7 @@ pub(super) fn emit_declarations(
                                 );
                                 id
                             });
-                            sub_table[idx] = Some((writer.id(), ty));
+                            phys_subword_stores[idx] = Some((writer.id(), ty));
                         }
                     }
                     MubufOp::Atomic(spec) => {
@@ -1427,21 +1408,15 @@ pub(super) fn emit_declarations(
             if let Some(op) = parse_global(name) {
                 match op {
                     GlobalOp::LoadDwords(_) => {
-                        if guard || super::memory::base_only(inst) {
-                            if wait_load {
-                                guarded_atomic_load = true;
-                            } else {
-                                guarded_load = true;
-                            }
+                        if wait_load {
+                            global_atomic_load = true;
+                        } else if guard || super::memory::base_only(inst) {
+                            guarded_load = true;
                         }
                     }
                     GlobalOp::StoreDwords(_) => {
                         if guard || super::memory::base_only(inst) {
-                            if coherent_store {
-                                guarded_atomic_store = true;
-                            } else {
-                                guarded_store = true;
-                            }
+                            guarded_store = true;
                         }
                     }
                     GlobalOp::LoadSubword(kind) => {
@@ -1465,12 +1440,7 @@ pub(super) fn emit_declarations(
                     }
                     GlobalOp::StoreSubword { is_16bit } => {
                         let idx = usize::from(is_16bit);
-                        let sub_table = if coherent_store {
-                            &mut phys_coherent_subword_stores
-                        } else {
-                            &mut phys_subword_stores
-                        };
-                        if sub_table[idx].is_none() {
+                        if phys_subword_stores[idx].is_none() {
                             let ty = *phys_sub_store_ty.get_or_insert_with(|| {
                                 let id = writer.id();
                                 writer.op(
@@ -1479,7 +1449,7 @@ pub(super) fn emit_declarations(
                                 );
                                 id
                             });
-                            sub_table[idx] = Some((writer.id(), ty));
+                            phys_subword_stores[idx] = Some((writer.id(), ty));
                         }
                     }
                     GlobalOp::Atomic(spec) => {
@@ -1654,7 +1624,7 @@ pub(super) fn emit_declarations(
     // are a single per-invocation boolean computed by the caller. The load
     // reads only inside the guarded block and returns 0 outside it; the store
     // drops the write there.
-    let guarded_load_type = if guarded_load || guarded_atomic_load {
+    let guarded_load_type = if guarded_load || guarded_atomic_load || global_atomic_load {
         Some(match rodata_load_type {
             Some(ty) => ty,
             None => {
@@ -1666,7 +1636,7 @@ pub(super) fn emit_declarations(
     } else {
         None
     };
-    let guarded_store_type = if guarded_store || guarded_atomic_store {
+    let guarded_store_type = if guarded_store {
         let id = writer.id();
         writer.op(OP_TYPE_FUNCTION, &[id, void, u64_type, u32_type, bool_type]);
         Some(id)
@@ -1675,8 +1645,8 @@ pub(super) fn emit_declarations(
     };
     let guarded_load_fn = guarded_load.then(|| writer.id());
     let guarded_atomic_load_fn = guarded_atomic_load.then(|| writer.id());
+    let global_atomic_load_fn = global_atomic_load.then(|| writer.id());
     let guarded_store_fn = guarded_store.then(|| writer.id());
-    let guarded_atomic_store_fn = guarded_atomic_store.then(|| writer.id());
     let bvh_telem_add_fn = bvh_telemetry_members.map(|_| {
         let spec = PhysAtomicSpec {
             spirv_op: OP_ATOMIC_I_ADD,
@@ -2223,8 +2193,8 @@ pub(super) fn emit_declarations(
         heap_atomic_load_dword_fn,
         guarded_load_fn,
         guarded_atomic_load_fn,
+        global_atomic_load_fn,
         guarded_store_fn,
-        guarded_atomic_store_fn,
         flush_denormal_fn,
         legacy_mul_fn,
         transcendental_fns,
@@ -2264,7 +2234,6 @@ pub(super) fn emit_declarations(
             phys_subword_loads,
             phys_wait_subword_loads,
             phys_subword_stores,
-            phys_coherent_subword_stores,
             rt_load_type,
             rt_load_d16_half_type,
             scratch_elem_ptr,

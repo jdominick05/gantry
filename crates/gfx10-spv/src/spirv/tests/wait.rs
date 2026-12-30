@@ -1,5 +1,4 @@
-//! Tests for coherent (`glc`/`dlc`) loads deciding wait loops and coherent
-//! release stores.
+//! Tests for coherent (`glc`/`dlc`) loads deciding wait loops.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -166,37 +165,6 @@ fn atomic_loads(words: &[u32]) -> Vec<(u32, u32)> {
             (
                 u32_constant_value(&insts, u32_type, a[3]),
                 u32_constant_value(&insts, u32_type, a[4]),
-            )
-        })
-        .collect()
-}
-
-fn atomic_stores(words: &[u32]) -> Vec<(u32, u32)> {
-    let insts = instructions(words);
-    let u32_type = type_32(&insts, 21);
-    insts
-        .iter()
-        .filter(|(op, _)| *op == OP_ATOMIC_STORE)
-        .map(|(_, a)| {
-            (
-                u32_constant_value(&insts, u32_type, a[1]),
-                u32_constant_value(&insts, u32_type, a[2]),
-            )
-        })
-        .collect()
-}
-
-fn atomic_cmpxchgs(words: &[u32]) -> Vec<(u32, u32, u32)> {
-    let insts = instructions(words);
-    let u32_type = type_32(&insts, 21);
-    insts
-        .iter()
-        .filter(|(op, _)| *op == OP_ATOMIC_COMPARE_EXCHANGE)
-        .map(|(_, a)| {
-            (
-                u32_constant_value(&insts, u32_type, a[3]),
-                u32_constant_value(&insts, u32_type, a[4]),
-                u32_constant_value(&insts, u32_type, a[5]),
             )
         })
         .collect()
@@ -538,7 +506,7 @@ fn global_and_scalar_wait_loads_emit_acquire_atomics() {
     const BASE: u64 = 0x5_0000;
     let push = [BASE as u32, (BASE >> 32) as u32];
 
-    // 1. `global_load_dword` (unguarded inline OpAtomicLoad).
+    // 1. Aligned `global_load_dword` uses the single-atomic fast path.
     let mut glb_words = vec![vop1(0x01, 1, INLINE_0)]; // 0: v1 = 0
     glb_words.extend(global_mem(0x0C, 2, 1, 0, 0, 0, true, false)); // 1..=2: load v2 glc
     glb_words.extend([
@@ -549,35 +517,61 @@ fn global_and_scalar_wait_loads_emit_acquire_atomics() {
     glb_words.extend(global_mem(0x1C, 0, 1, 2, 0, 0, false, false)); // 6..=7: store v2 at +4
     glb_words.push(S_ENDPGM);
     let m_glb = emit_checked_compute("wait_global_dw", &glb_words, &no_io(), 2, [32, 1, 1]);
-    assert_eq!(
-        atomic_loads(&m_glb.words),
-        vec![(SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE)]
+    let glb_atomics = atomic_loads(&m_glb.words);
+    assert!(!glb_atomics.is_empty());
+    assert!(
+        glb_atomics
+            .iter()
+            .all(|&a| a == (SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE))
     );
     let mut memory = BTreeMap::from([(BASE, 0u32)]);
     let reads = Arc::new(AtomicUsize::new(0));
     let reads_hook = Arc::clone(&reads);
     with_atomic_load_hook(
         move |addr, mem| {
-            if addr == BASE && reads_hook.fetch_add(1, Ordering::Relaxed) + 1 == 3 {
+            assert_eq!(addr, BASE, "aligned fast path must only read BASE");
+            if reads_hook.fetch_add(1, Ordering::Relaxed) + 1 == 3 {
                 mem.insert(BASE, 7);
             }
         },
         || eval_spirv(&m_glb.words, &push, &mut memory),
     );
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
     assert_eq!(memory[&(BASE + 4)], 7);
 
-    // 2. Wide `global_load_dwordx2` emits one OpAtomicLoad per dword.
+    // 2. Wide `global_load_dwordx2` loads both dwords via acquire atomics.
     let mut glb2_words = vec![vop1(0x01, 1, INLINE_0)];
     glb2_words.extend(global_mem(0x0D, 2, 1, 0, 0, 0, true, false)); // 1..=2: v[2:3]
-    glb2_words.extend([vopc(0xC2, INLINE_0, 3), sopp(0x07, -4), S_ENDPGM]);
+    glb2_words.extend([
+        vopc(0xC2, INLINE_0, 3),     // 3: v3 == 0
+        sopp(0x07, -4),              // 4: s_cbranch_vccnz word 1
+        vop1(0x01, 1, INLINE_0 + 8), // 5: v1 = 8
+    ]);
+    glb2_words.extend(global_mem(0x1C, 0, 1, 2, 0, 0, false, false)); // 6..=7: store v2 at +8
+    glb2_words.push(S_ENDPGM);
     let m_glb2 = emit_checked_compute("wait_global_x2", &glb2_words, &no_io(), 2, [32, 1, 1]);
-    assert_eq!(
-        atomic_loads(&m_glb2.words),
-        vec![
-            (SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE),
-            (SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE),
-        ]
+    let glb2_atomics = atomic_loads(&m_glb2.words);
+    assert!(!glb2_atomics.is_empty());
+    assert!(
+        glb2_atomics
+            .iter()
+            .all(|&a| a == (SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE))
     );
+    let mut memory = BTreeMap::from([(BASE, 0u32), (BASE + 4, 0u32)]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_hook = Arc::clone(&reads);
+    with_atomic_load_hook(
+        move |addr, mem| {
+            assert!(addr == BASE || addr == BASE + 4);
+            if addr == BASE && reads_hook.fetch_add(1, Ordering::Relaxed) + 1 == 3 {
+                mem.insert(BASE, 0xAABB_CCDD);
+                mem.insert(BASE + 4, 1);
+            }
+        },
+        || eval_spirv(&m_glb2.words, &push, &mut memory),
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+    assert_eq!(memory[&(BASE + 8)], 0xAABB_CCDD);
 
     // 3. Scalar `s_load_dword` deciding a loop emits inline OpAtomicLoad.
     let mut smem_words = vec![sop1(0x03, 4, INLINE_0)]; // 0: s4 = 0
@@ -677,65 +671,167 @@ fn counter_only_loop_and_non_loop_coherent_loads_emit_identical_words() {
 }
 
 #[test]
-fn coherent_stores_emit_release_atomics_and_plain_stores_stay_plain() {
-    let make_writer = |glc: bool| {
+fn unaligned_global_wait_load_assembles_bytes_without_unaligned_atomic() {
+    const BASE: u64 = 0x5_8000;
+    let push = [BASE as u32, (BASE >> 32) as u32];
+    let expected = [0x3322_1100u32, 0x4433_2211, 0x5544_3322, 0x6655_4433];
+
+    for (byte_off, &want) in expected.iter().enumerate() {
+        let mut words = vec![vop1(0x01, 1, INLINE_0 + byte_off as u32)]; // 0: v1 = byte_off
+        words.extend(global_mem(0x0C, 2, 1, 0, 0, 0, true, false)); // 1..=2: load v2 glc
+        words.extend([
+            vopc(0xC2, INLINE_0, 2),      // 3: v2 == 0
+            sopp(0x07, -4),               // 4: s_cbranch_vccnz word 1
+            vop1(0x01, 1, INLINE_0 + 16), // 5: v1 = 16
+        ]);
+        words.extend(global_mem(0x1C, 0, 1, 2, 0, 0, false, false)); // 6..=7: store v2 at +16
+        words.push(S_ENDPGM);
+        let label = format!("wait_global_off_{byte_off}");
+        let module = emit_checked_compute(&label, &words, &no_io(), 2, [32, 1, 1]);
+
+        let mut memory = BTreeMap::from([(BASE, 0u32), (BASE + 4, 0u32)]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_hook = Arc::clone(&reads);
+        with_atomic_load_hook(
+            move |addr, mem| {
+                assert_eq!(addr % 4, 0, "atomic load must be 4-byte aligned");
+                if byte_off == 0 {
+                    assert_eq!(addr, BASE, "aligned fast path must not touch BASE + 4");
+                }
+                if addr == BASE && reads_hook.fetch_add(1, Ordering::Relaxed) + 1 == 3 {
+                    mem.insert(BASE, 0x3322_1100);
+                    mem.insert(BASE + 4, 0x7766_5544);
+                }
+            },
+            || eval_spirv(&module.words, &push, &mut memory),
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        assert_eq!(memory[&(BASE + 16)], want, "byte offset {byte_off}");
+    }
+
+    // Wide `global_load_dwordx2` at unaligned offset +2 assembles both dwords.
+    let mut wide = vec![vop1(0x01, 1, INLINE_0 + 2)]; // 0: v1 = 2
+    wide.extend(global_mem(0x0D, 2, 1, 0, 0, 0, true, false)); // 1..=2: load v[2:3] glc
+    wide.extend([
+        vopc(0xC2, INLINE_0, 3),      // 3: v3 == 0
+        sopp(0x07, -4),               // 4: s_cbranch_vccnz word 1
+        vop1(0x01, 1, INLINE_0 + 16), // 5: v1 = 16
+    ]);
+    wide.extend(global_mem(0x1C, 0, 1, 2, 0, 0, false, false)); // 6..=7: store v2 at +16
+    wide.push(vop1(0x01, 1, INLINE_0 + 20)); // 8: v1 = 20
+    wide.extend(global_mem(0x1C, 0, 1, 3, 0, 0, false, false)); // 9..=10: store v3 at +20
+    wide.push(S_ENDPGM);
+    let m_wide = emit_checked_compute("wait_global_x2_unaligned", &wide, &no_io(), 2, [32, 1, 1]);
+    let mut memory = BTreeMap::from([(BASE, 0u32), (BASE + 4, 0u32), (BASE + 8, 0u32)]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_hook = Arc::clone(&reads);
+    with_atomic_load_hook(
+        move |addr, mem| {
+            assert_eq!(addr % 4, 0, "atomic load must be 4-byte aligned");
+            if addr == BASE && reads_hook.fetch_add(1, Ordering::Relaxed) + 1 == 3 {
+                mem.insert(BASE, 0x3322_1100);
+                mem.insert(BASE + 4, 0x7766_5544);
+                mem.insert(BASE + 8, 0xBBAA_9988);
+            }
+        },
+        || eval_spirv(&m_wide.words, &push, &mut memory),
+    );
+    assert_eq!(memory[&(BASE + 16)], 0x5544_3322);
+    assert_eq!(memory[&(BASE + 20)], 0x9988_7766);
+}
+
+#[test]
+fn entry_exec_and_saveexec_restore_keep_word_identity() {
+    let make_program = |glc: bool| {
         let mut w = vec![
-            vop1(0x01, 1, INLINE_0),     // v1 = 0 (offset 0)
-            vop1(0x01, 2, INLINE_0 + 4), // v2 = 4 (offset 4)
-            vop1(0x01, 3, INLINE_0 + 8), // v3 = 8 (offset 8)
-            vop1(0x01, 4, INLINE_0 + 9), // v4 = 9 (byte offset 9)
+            sop1(0x03, 4, INLINE_0), // 0: s4 = 0
+            vop1(0x01, 1, INLINE_0), // 1: v1 = 0
+        ];
+        // Loop 1 (word 2): under unmodified entry EXEC, v2 is fully overwritten.
+        w.extend(mubuf(0x0C, 2, 1, 0, NULL, 0, true, glc, false)); // 2..=3
+        w.extend([
+            vop1(0x01, 2, 4),           // 4: v_mov_b32 v2, s4
+            sop2(0x00, 4, 4, INLINE_1), // 5: s4 += 1
+            vopc(0xC2, INLINE_0, 2),    // 6: v2 == 0
+            sopp(0x07, -6),             // 7: s_cbranch_vccnz word 2
+            // Unrelated saveexec + restore:
+            sop1(0x3C, 5, VCC_LO),      // 8: s_and_saveexec_b32 s5, vcc_lo
+            vop1(0x01, 3, INLINE_1),    // 9: v3 = 1
+            sop1(0x03, EXEC_LO, 5),     // 10: s_mov_b32 exec_lo, s5
+            // Loop 2 (word 12): under restored full EXEC, v2 is fully overwritten.
+            sop1(0x03, 4, INLINE_0),    // 11: s4 = 0
+        ]);
+        w.extend(mubuf(0x0C, 2, 1, 0, NULL, 0, true, glc, false)); // 12..=13
+        w.extend([
+            vop1(0x01, 2, 4),           // 14: v_mov_b32 v2, s4
+            sop2(0x00, 4, 4, INLINE_1), // 15: s4 += 1
+            vopc(0xC2, INLINE_0, 2),    // 16: v2 == 0
+            sopp(0x07, -6),             // 17: s_cbranch_vccnz word 12
+            S_ENDPGM,
+        ]);
+        w
+    };
+    let m_plain = emit_checked_compute(
+        "wait_entry_exec_plain",
+        &make_program(false),
+        &no_io(),
+        4,
+        [32, 1, 1],
+    );
+    let m_glc = emit_checked_compute(
+        "wait_entry_exec_glc",
+        &make_program(true),
+        &no_io(),
+        4,
+        [32, 1, 1],
+    );
+    assert!(atomic_loads(&m_glc.words).is_empty());
+    assert_eq!(
+        m_glc.words, m_plain.words,
+        "full overwrites under entry/restored EXEC must keep identical SPIR-V words"
+    );
+}
+
+#[test]
+fn coherent_stores_without_wait_loop_emit_identical_words() {
+    let make_writer = |glc: bool, dlc: bool| {
+        let mut w = vec![
+            vop1(0x01, 1, INLINE_0),      // v1 = 0
+            vop1(0x01, 2, INLINE_0 + 4),  // v2 = 4
+            vop1(0x01, 3, INLINE_0 + 8),  // v3 = 8
+            vop1(0x01, 4, INLINE_0 + 9),  // v4 = 9 (byte offset)
+            vop1(0x01, 8, INLINE_0 + 10), // v8 = 10 (short offset)
             vop1(0x01, 5, INLINE_0 + 42),
             vop1(0x01, 6, INLINE_1),
             vop1(0x01, 7, INLINE_0 + 5),
         ];
-        // Data store (always plain).
-        w.extend(mubuf(0x1C, 5, 1, 0, NULL, 0, true, false, false));
-        // Flag dword buffer store (coherent when glc=true).
-        w.extend(mubuf(0x1C, 6, 2, 0, NULL, 0, true, glc, false));
-        // Flag dword global store (coherent when glc=true).
-        w.extend(global_mem(0x1C, 0, 3, 6, 4, 0, glc, false));
-        // Flag subword byte buffer store (coherent when glc=true).
-        w.extend(mubuf(0x18, 7, 4, 0, NULL, 0, true, glc, false));
+        w.extend(mubuf(0x1C, 5, 1, 0, NULL, 0, true, glc, dlc)); // buffer_store_dword
+        w.extend(mubuf(0x1C, 6, 2, 0, NULL, 0, true, glc, dlc)); // buffer_store_dword
+        w.extend(global_mem(0x1C, 0, 3, 6, 4, 0, glc, dlc)); // global_store_dword
+        w.extend(mubuf(0x18, 7, 4, 0, NULL, 0, true, glc, dlc)); // buffer_store_byte
+        w.extend(mubuf(0x1A, 7, 8, 0, NULL, 0, true, glc, dlc)); // buffer_store_short
+        w.extend(global_mem(0x18, 0, 1, 7, 4, 0, glc, dlc)); // global_store_byte
         w.push(S_ENDPGM);
         w
     };
 
     let m_plain = emit_checked_compute(
         "wait_store_plain",
-        &make_writer(false),
+        &make_writer(false, false),
         &no_io(),
         6,
         [32, 1, 1],
     );
-    assert!(atomic_stores(&m_plain.words).is_empty());
-    assert!(
-        atomic_cmpxchgs(&m_plain.words)
-            .iter()
-            .all(|&(_, eq, _)| eq == MEMORY_SEMANTICS_RELAXED)
-    );
-
     let m_coh = emit_checked_compute(
-        "wait_store_coherent",
-        &make_writer(true),
+        "wait_store_glc",
+        &make_writer(true, true),
         &no_io(),
         6,
         [32, 1, 1],
     );
     assert_eq!(
-        atomic_stores(&m_coh.words),
-        vec![
-            (SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_RELEASE),
-            (SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_RELEASE),
-        ],
-        "coherent buffer and global dword stores emit Device Release|UniformMemory OpAtomicStore"
-    );
-    assert!(
-        atomic_cmpxchgs(&m_coh.words).contains(&(
-            SCOPE_DEVICE,
-            MEMORY_SEMANTICS_DEVICE_RELEASE,
-            MEMORY_SEMANTICS_RELAXED
-        )),
-        "coherent subword store emits Device Release|UniformMemory CAS"
+        m_coh.words, m_plain.words,
+        "glc/dlc stores without a wait loop must emit identical SPIR-V words"
     );
 
     const BASE: u64 = 0x6_0000;
@@ -748,12 +844,13 @@ fn coherent_stores_emit_release_atomics_and_plain_stores_stay_plain() {
         GLB as u32,
         (GLB >> 32) as u32,
     ];
-    let mut memory = BTreeMap::from([(BASE + 8, 0u32)]);
+    let mut memory = BTreeMap::from([(BASE + 8, 0u32), (GLB, 0u32)]);
     eval_spirv(&m_coh.words, &push, &mut memory);
     assert_eq!(memory[&BASE], 42);
     assert_eq!(memory[&(BASE + 4)], 1);
     assert_eq!(memory[&(GLB + 8)], 1);
-    assert_eq!(memory[&(BASE + 8)], 5 << 8);
+    assert_eq!(memory[&(BASE + 8)], (5 << 8) | (5 << 16));
+    assert_eq!(memory[&GLB], 5);
 }
 
 #[test]

@@ -120,18 +120,13 @@ impl StageEmit<'_> {
         address64: u32,
         is_16bit: bool,
         allowed: u32,
-        coherent_store: bool,
         at: usize,
     ) -> Result<(), ShaderError> {
-        let stores = if coherent_store {
-            &self.phys_coherent_subword_stores
-        } else {
-            &self.phys_subword_stores
-        };
-        let function = stores[usize::from(is_16bit)].ok_or(ShaderError::Unsupported {
-            offset: at,
-            what: "subword store helper",
-        })?;
+        let function =
+            self.phys_subword_stores[usize::from(is_16bit)].ok_or(ShaderError::Unsupported {
+                offset: at,
+                what: "subword store helper",
+            })?;
         let stored =
             self.read_vdata_u32(writer, defined, inst, data_reg, false, "store value", at)?;
         let (word0_addr, byte_in_word) = self.split_phys_byte_address(writer, address64, at)?;

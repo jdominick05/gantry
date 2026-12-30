@@ -292,7 +292,6 @@ impl StageEmit<'_> {
             );
         }
         let wait_load = self.is_wait_load();
-        let coherent_store = is_coherent_store(inst);
         match op {
             MubufOp::LoadDwords(dwords) => {
                 let four = self.constant(Ty::U32, 4, offset)?;
@@ -374,12 +373,7 @@ impl StageEmit<'_> {
                 let four64 = writer.id();
                 writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
                 let mut address = address;
-                let function = if coherent_store {
-                    self.guarded_atomic_store
-                } else {
-                    self.guarded_store
-                }
-                .ok_or(ShaderError::Unsupported {
+                let function = self.guarded_store.ok_or(ShaderError::Unsupported {
                     offset,
                     what: "buffer store helper",
                 })?;
@@ -423,15 +417,7 @@ impl StageEmit<'_> {
                     });
                 };
                 self.emit_phys_subword_store(
-                    writer,
-                    defined,
-                    inst,
-                    *reg,
-                    address,
-                    is_16bit,
-                    allowed,
-                    coherent_store,
-                    offset,
+                    writer, defined, inst, *reg, address, is_16bit, allowed, offset,
                 )?;
             }
             MubufOp::StoreSubwordD16 { is_16bit } => {
@@ -441,15 +427,12 @@ impl StageEmit<'_> {
                         what: "store data",
                     });
                 };
-                let stores = if coherent_store {
-                    &self.phys_coherent_subword_stores
-                } else {
-                    &self.phys_subword_stores
-                };
-                let function = stores[usize::from(is_16bit)].ok_or(ShaderError::Unsupported {
-                    offset,
-                    what: "subword store helper",
-                })?;
+                let function = self.phys_subword_stores[usize::from(is_16bit)].ok_or(
+                    ShaderError::Unsupported {
+                        offset,
+                        what: "subword store helper",
+                    },
+                )?;
                 let raw =
                     self.read_vdata_u32(writer, defined, inst, *reg, false, "store value", offset)?;
                 let stored = self.shift_half(writer, raw, true, offset)?;

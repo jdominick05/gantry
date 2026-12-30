@@ -108,7 +108,6 @@ impl StageEmit<'_> {
             }
         };
         let wait_load = self.is_wait_load();
-        let coherent_store = is_coherent_store(inst);
         match op {
             GlobalOp::LoadDwords(dwords) => {
                 let Some(Operand::Vector { reg, .. }) = dst else {
@@ -133,37 +132,35 @@ impl StageEmit<'_> {
                     let value = find_dst_reg(dst_reg)?;
                     let slot = self.slot(value, offset)?;
                     let target = if self.uses_exec { writer.id() } else { slot };
-                    match allowed {
-                        Some(allowed) => {
-                            let function = if wait_load {
-                                self.guarded_atomic_load
-                            } else {
-                                self.guarded_load
-                            }
-                            .ok_or(ShaderError::Unsupported {
-                                offset,
-                                what: "guarded load helper",
-                            })?;
-                            writer.op(
-                                OP_FUNCTION_CALL,
-                                &[self.u32_type, target, function, address, allowed],
-                            );
-                        }
-                        None => {
-                            let pointer = writer.id();
-                            writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
-                            if wait_load {
-                                let scope = self.constant(Ty::U32, SCOPE_DEVICE, offset)?;
-                                let semantics = self.constant(
-                                    Ty::U32,
-                                    MEMORY_SEMANTICS_DEVICE_ACQUIRE,
-                                    offset,
-                                )?;
+                    if wait_load {
+                        let function = self.global_atomic_load.ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "global atomic load helper",
+                        })?;
+                        let allowed = allowed.unwrap_or(self.true_id);
+                        writer.op(
+                            OP_FUNCTION_CALL,
+                            &[self.u32_type, target, function, address, allowed],
+                        );
+                    } else {
+                        match allowed {
+                            Some(allowed) => {
+                                let function =
+                                    self.guarded_load.ok_or(ShaderError::Unsupported {
+                                        offset,
+                                        what: "guarded load helper",
+                                    })?;
                                 writer.op(
-                                    OP_ATOMIC_LOAD,
-                                    &[self.u32_type, target, pointer, scope, semantics],
+                                    OP_FUNCTION_CALL,
+                                    &[self.u32_type, target, function, address, allowed],
                                 );
-                            } else {
+                            }
+                            None => {
+                                let pointer = writer.id();
+                                writer.op(
+                                    OP_CONVERT_U_TO_PTR,
+                                    &[self.value_pointer, pointer, address],
+                                );
                                 writer.op(
                                     OP_LOAD,
                                     &[self.u32_type, target, pointer, MEMORY_ACCESS_ALIGNED, 4],
@@ -213,12 +210,7 @@ impl StageEmit<'_> {
                     )?;
                     match allowed {
                         Some(allowed) => {
-                            let function = if coherent_store {
-                                self.guarded_atomic_store
-                            } else {
-                                self.guarded_store
-                            }
-                            .ok_or(ShaderError::Unsupported {
+                            let function = self.guarded_store.ok_or(ShaderError::Unsupported {
                                 offset,
                                 what: "guarded store helper",
                             })?;
@@ -231,17 +223,7 @@ impl StageEmit<'_> {
                         None => {
                             let pointer = writer.id();
                             writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
-                            if coherent_store {
-                                let scope = self.constant(Ty::U32, SCOPE_DEVICE, offset)?;
-                                let semantics = self.constant(
-                                    Ty::U32,
-                                    MEMORY_SEMANTICS_DEVICE_RELEASE,
-                                    offset,
-                                )?;
-                                writer.op(OP_ATOMIC_STORE, &[pointer, scope, semantics, stored]);
-                            } else {
-                                writer.op(OP_STORE, &[pointer, stored, MEMORY_ACCESS_ALIGNED, 4]);
-                            }
+                            writer.op(OP_STORE, &[pointer, stored, MEMORY_ACCESS_ALIGNED, 4]);
                         }
                     }
                     if let Some(four64) = four64
@@ -262,15 +244,7 @@ impl StageEmit<'_> {
                 };
                 let allowed = allowed.unwrap_or(self.true_id);
                 self.emit_phys_subword_store(
-                    writer,
-                    defined,
-                    inst,
-                    *reg,
-                    address,
-                    is_16bit,
-                    allowed,
-                    coherent_store,
-                    offset,
+                    writer, defined, inst, *reg, address, is_16bit, allowed, offset,
                 )?;
             }
             GlobalOp::Atomic(spec) => {

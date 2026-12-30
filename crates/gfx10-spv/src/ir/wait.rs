@@ -1,6 +1,6 @@
 //! `glc` and `dlc` loads in a loop that may wait on what they read.
 //!
-//! Buffer, global, flat and scalar loads found here are emitted as Device-scope
+//! Buffer, global and scalar loads found here are emitted as Device-scope
 //! acquire `OpAtomicLoad`s so other invocations' writes become visible and a
 //! driver cannot hoist or reuse the first value across iterations. Image loads
 //! and loads into LDS in such a loop stay refused.
@@ -81,17 +81,53 @@ fn program_modifies_exec(program: &Program) -> bool {
     })
 }
 
-/// Scalar values provably equal to all-ones (`-1`), used to tell when a
-/// modified `EXEC` has been restored to all-active lanes.
+/// Scalar values provably equal to all launched lanes (`entry EXEC` or `-1`),
+/// used to tell when a modified `EXEC` is still full or has been restored.
 fn all_active_exec(program: &Program) -> HashSet<Value> {
     let mut set = HashSet::new();
+    for &(reg, value) in &program.inputs {
+        if reg == Reg::S(EXEC) || (program.wave64 && reg == Reg::S(EXEC + 1)) {
+            set.insert(value);
+        }
+    }
+    let is_all_32 = |inst: &Inst, op: &Operand, set: &HashSet<Value>| match op {
+        Operand::Const(193) | Operand::Literal(u32::MAX) => true,
+        Operand::Scalar { code, .. } => inst.read(Reg::S(*code)).is_some_and(|v| set.contains(&v)),
+        _ => false,
+    };
+    let is_all_64 = |inst: &Inst, op: &Operand, set: &HashSet<Value>| match op {
+        Operand::Const(193) => (true, true),
+        Operand::Scalar { code, dwords: 2 } => {
+            let lo = inst.read(Reg::S(*code)).is_some_and(|v| set.contains(&v));
+            let hi = code
+                .checked_add(1)
+                .and_then(|h| inst.read(Reg::S(h)))
+                .is_some_and(|v| set.contains(&v));
+            (lo, hi)
+        }
+        _ => (false, false),
+    };
+    let insert_reg = |inst: &Inst, reg: Reg, set: &mut HashSet<Value>| -> bool {
+        let mut inserted = false;
+        for &(r, v) in &inst.writes {
+            if r == reg {
+                inserted |= set.insert(v);
+            }
+        }
+        inserted
+    };
     let mut changed = true;
     while changed {
         changed = false;
         for (bi, block) in program.blocks.iter().enumerate() {
             for phi in &block.phis {
-                if !phi.args.is_empty()
-                    && program.entry_edge(bi, phi.reg).is_none()
+                let entry_ok = match program.entry_edge(bi, phi.reg) {
+                    None => true,
+                    Some(Some(v)) => set.contains(&v),
+                    Some(None) => false,
+                };
+                if entry_ok
+                    && !phi.args.is_empty()
                     && phi
                         .args
                         .iter()
@@ -101,44 +137,127 @@ fn all_active_exec(program: &Program) -> HashSet<Value> {
                 }
             }
             for inst in &block.insts {
-                let Fields::Sop { src, .. } = &inst.fields else {
+                let Fields::Sop { dst, src, .. } = &inst.fields else {
                     continue;
                 };
-                match inst.name() {
-                    "s_mov_b32" => {
-                        let all_ones = match src.first() {
-                            Some(Operand::Const(193) | Operand::Literal(u32::MAX)) => true,
-                            Some(Operand::Scalar { code, .. }) => {
-                                inst.read(Reg::S(*code)).is_some_and(|v| set.contains(&v))
+                let name = inst.name();
+                match name {
+                    "s_mov_b32" | "s_wqm_b32" => {
+                        if src.first().is_some_and(|op| is_all_32(inst, op, &set))
+                            && let Some(Operand::Scalar { code, .. }) = dst
+                        {
+                            changed |= insert_reg(inst, Reg::S(*code), &mut set);
+                        }
+                    }
+                    "s_mov_b64" | "s_wqm_b64" => {
+                        let (lo, hi) = src
+                            .first()
+                            .map_or((false, false), |op| is_all_64(inst, op, &set));
+                        if let Some(Operand::Scalar { code, dwords: 2 }) = dst {
+                            if lo {
+                                changed |= insert_reg(inst, Reg::S(*code), &mut set);
                             }
-                            _ => false,
-                        };
-                        if all_ones {
-                            for &(r, v) in &inst.writes {
-                                if matches!(r, Reg::S(_)) {
-                                    changed |= set.insert(v);
-                                }
+                            if hi && let Some(h) = code.checked_add(1) {
+                                changed |= insert_reg(inst, Reg::S(h), &mut set);
                             }
                         }
                     }
-                    "s_mov_b64" => {
-                        let all_ones = match src.first() {
-                            Some(Operand::Const(193)) => true,
-                            Some(Operand::Scalar { code, dwords: 2 }) => {
-                                inst.read(Reg::S(*code)).is_some_and(|v| set.contains(&v))
-                                    && code
-                                        .checked_add(1)
-                                        .and_then(|hi| inst.read(Reg::S(hi)))
-                                        .is_some_and(|v| set.contains(&v))
+                    "s_or_b32" => {
+                        if src.iter().any(|op| is_all_32(inst, op, &set))
+                            && let Some(Operand::Scalar { code, .. }) = dst
+                        {
+                            changed |= insert_reg(inst, Reg::S(*code), &mut set);
+                        }
+                    }
+                    "s_or_b64" => {
+                        let (lo0, hi0) = src
+                            .first()
+                            .map_or((false, false), |op| is_all_64(inst, op, &set));
+                        let (lo1, hi1) = src
+                            .get(1)
+                            .map_or((false, false), |op| is_all_64(inst, op, &set));
+                        if let Some(Operand::Scalar { code, dwords: 2 }) = dst {
+                            if lo0 || lo1 {
+                                changed |= insert_reg(inst, Reg::S(*code), &mut set);
                             }
+                            if (hi0 || hi1) && let Some(h) = code.checked_add(1) {
+                                changed |= insert_reg(inst, Reg::S(h), &mut set);
+                            }
+                        }
+                    }
+                    "s_and_b32" => {
+                        if src.len() >= 2
+                            && is_all_32(inst, &src[0], &set)
+                            && is_all_32(inst, &src[1], &set)
+                            && let Some(Operand::Scalar { code, .. }) = dst
+                        {
+                            changed |= insert_reg(inst, Reg::S(*code), &mut set);
+                        }
+                    }
+                    "s_and_b64" => {
+                        let (lo0, hi0) = src
+                            .first()
+                            .map_or((false, false), |op| is_all_64(inst, op, &set));
+                        let (lo1, hi1) = src
+                            .get(1)
+                            .map_or((false, false), |op| is_all_64(inst, op, &set));
+                        if let Some(Operand::Scalar { code, dwords: 2 }) = dst {
+                            if lo0 && lo1 {
+                                changed |= insert_reg(inst, Reg::S(*code), &mut set);
+                            }
+                            if hi0 && hi1 && let Some(h) = code.checked_add(1) {
+                                changed |= insert_reg(inst, Reg::S(h), &mut set);
+                            }
+                        }
+                    }
+                    _ if name.contains("saveexec") && name.ends_with("_b32") => {
+                        let old_lo = inst.read(Reg::S(EXEC)).is_some_and(|v| set.contains(&v));
+                        let src_lo = src.first().is_some_and(|op| is_all_32(inst, op, &set));
+                        if old_lo
+                            && let Some(Operand::Scalar { code, .. }) = dst
+                            && *code != EXEC
+                        {
+                            changed |= insert_reg(inst, Reg::S(*code), &mut set);
+                        }
+                        let new_lo = match name {
+                            "s_or_saveexec_b32" => old_lo || src_lo,
+                            "s_and_saveexec_b32" => old_lo && src_lo,
+                            "s_orn2_saveexec_b32" => src_lo,
                             _ => false,
                         };
-                        if all_ones {
-                            for &(r, v) in &inst.writes {
-                                if matches!(r, Reg::S(_)) {
-                                    changed |= set.insert(v);
-                                }
+                        if new_lo {
+                            changed |= insert_reg(inst, Reg::S(EXEC), &mut set);
+                        }
+                    }
+                    _ if name.contains("saveexec") && name.ends_with("_b64") => {
+                        let old_lo = inst.read(Reg::S(EXEC)).is_some_and(|v| set.contains(&v));
+                        let old_hi = inst
+                            .read(Reg::S(EXEC + 1))
+                            .is_some_and(|v| set.contains(&v));
+                        let (src_lo, src_hi) = src
+                            .first()
+                            .map_or((false, false), |op| is_all_64(inst, op, &set));
+                        if let Some(Operand::Scalar { code, dwords: 2 }) = dst
+                            && *code != EXEC
+                        {
+                            if old_lo {
+                                changed |= insert_reg(inst, Reg::S(*code), &mut set);
                             }
+                            if old_hi && let Some(h) = code.checked_add(1) {
+                                changed |= insert_reg(inst, Reg::S(h), &mut set);
+                            }
+                        }
+                        let (new_lo, new_hi) = match name {
+                            "s_or_saveexec_b64" => (old_lo || src_lo, old_hi || src_hi),
+                            "s_and_saveexec_b64" => (old_lo && src_lo, old_hi && src_hi),
+                            "s_orn2_saveexec_b64" => (src_lo, src_hi),
+                            _ => (false, false),
+                        };
+                        if new_lo {
+                            changed |= insert_reg(inst, Reg::S(EXEC), &mut set);
+                        }
+                        if new_hi {
+                            changed |= insert_reg(inst, Reg::S(EXEC + 1), &mut set);
                         }
                     }
                     _ => {}
@@ -219,6 +338,7 @@ fn keeps_old_vgpr(
             | "v_dot4c_i32_i8"
             | "v_dot8c_i32_i4"
             | "v_cvt_f16_f32"
+            | "v_interp_p2_f32"
             | "v_interp_p2_f16"
             | "v_fma_mixlo_f16"
             | "v_fma_mixhi_f16"
@@ -227,22 +347,36 @@ fn keeps_old_vgpr(
         return true;
     }
     if name.contains("_d16") && !name.contains("_store") {
+        let extra = match &inst.fields {
+            Fields::Buffer { tfe, .. } => usize::from(*tfe),
+            _ => 0,
+        };
+        let payload = &inst.writes[..inst.writes.len().saturating_sub(extra)];
         if name.ends_with("_d16_xy") || name.ends_with("_d16_xyzw") {
             return false;
         }
         if name.ends_with("_d16_xyz") {
-            return inst.writes.last().is_some_and(|&(r, _)| r == Reg::V(reg));
+            return payload.last().is_some_and(|&(r, _)| r == Reg::V(reg));
         }
-        return true;
+        return payload.iter().any(|&(r, _)| r == Reg::V(reg));
     }
     if let Fields::Image {
-        d16: true, dmask, ..
+        d16: true,
+        dmask,
+        tfe,
+        lwe,
+        ..
     } = &inst.fields
         && !name.contains("_store")
+        && !name.starts_with("image_gather4")
+        && name != "image_msaa_load"
         && dmask.count_ones() % 2 == 1
-        && inst.writes.last().is_some_and(|&(r, _)| r == Reg::V(reg))
     {
-        return true;
+        let extra = usize::from(*tfe || *lwe);
+        let payload = &inst.writes[..inst.writes.len().saturating_sub(extra)];
+        if payload.last().is_some_and(|&(r, _)| r == Reg::V(reg)) {
+            return true;
+        }
     }
     matches!(inst.fields, Fields::Valu(_))
         && (name.ends_with("_f16")
