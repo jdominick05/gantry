@@ -149,6 +149,7 @@ impl MockHost {
                 // RFC 0012 section 8: MockHost opts in to typed buffer views
                 // and enforces the shared rows 1-9, as for texture_compression_bc.
                 typed_buffer_views: true,
+                buffer_counters: true,
                 transfer_clears_and_resolve: false,
                 shader_signed_zero_inf_nan_preserve_float32: false,
                 shader_denorm_flush_to_zero_float32: false,
@@ -900,10 +901,14 @@ impl HostGpu for MockHost {
                 | (DescriptorKind::ShaderResourceView, Descriptor::Texture(_))
                 | (DescriptorKind::UnorderedAccessView, Descriptor::Texture(_))
                 | (DescriptorKind::ShaderResourceView, Descriptor::StorageTexture(_))
-                | (DescriptorKind::UnorderedAccessView, Descriptor::StorageTexture(_)) => {}
+                | (DescriptorKind::UnorderedAccessView, Descriptor::StorageTexture(_))
+                | (DescriptorKind::ConstantBufferView, Descriptor::CountedBuffer { .. })
+                | (DescriptorKind::ShaderResourceView, Descriptor::CountedBuffer { .. })
+                | (DescriptorKind::UnorderedAccessView, Descriptor::CountedBuffer { .. }) => {}
                 (DescriptorKind::ConstantBufferView, Descriptor::Texture(_))
                 | (DescriptorKind::ConstantBufferView, Descriptor::StorageTexture(_))
                 | (DescriptorKind::Sampler, Descriptor::Buffer(_))
+                | (DescriptorKind::Sampler, Descriptor::CountedBuffer { .. })
                 | (DescriptorKind::Sampler, Descriptor::Texture(_))
                 | (DescriptorKind::Sampler, Descriptor::StorageTexture(_))
                 | (DescriptorKind::ConstantBufferView, Descriptor::Sampler(_))
@@ -916,7 +921,7 @@ impl HostGpu for MockHost {
                 }
             }
             match descriptor {
-                Descriptor::Buffer(view) => {
+                Descriptor::Buffer(view) | Descriptor::CountedBuffer { view, .. } => {
                     if view.stride != 0 && view.format.is_some() {
                         return Err(GpuError::InvalidArgument(
                             "structured buffer view cannot have a format",
@@ -932,6 +937,15 @@ impl HostGpu for MockHost {
                         return Err(GpuError::Unsupported("typed buffer view"));
                     }
                     view.check_typed(kind)?;
+                    if let Descriptor::CountedBuffer {
+                        counter_address, ..
+                    } = descriptor
+                    {
+                        if !self.features.buffer_counters {
+                            return Err(GpuError::Unsupported("buffer counter"));
+                        }
+                        crate::descriptor::BufferView::check_counter_address(*counter_address)?;
+                    }
                 }
                 Descriptor::Texture(view) => {
                     get(&mut state.views, *view)?;
