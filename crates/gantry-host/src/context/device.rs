@@ -1,7 +1,7 @@
 use super::{
-    validation_errors, ConservativeRasterLimits, Context, Features, MeshLimits, PortabilitySubset,
-    SparseQueue, SubgroupOps, SubgroupSizePlan, SubgroupSizeRefusal, UpdateAfterBindLimits,
-    WindowTarget, VALIDATION_ERRORS,
+    address_report, validation_errors, ConservativeRasterLimits, Context, Features, MeshLimits,
+    PortabilitySubset, SparseQueue, SubgroupOps, SubgroupSizePlan, SubgroupSizeRefusal,
+    UpdateAfterBindLimits, WindowTarget, VALIDATION_ERRORS,
 };
 use crate::diagnostics::RequiredCapabilities;
 use crate::pipeline_binary;
@@ -145,7 +145,16 @@ impl Context {
                 extensions.push(ash::ext::metal_surface::NAME.as_ptr());
             }
         }
-        if enable {
+        // The report of bound address ranges needs the extension for its messenger.
+        let address_report_wanted = address_report::wanted()
+            && unsafe { entry.enumerate_instance_extension_properties(None) }
+                .unwrap_or_default()
+                .iter()
+                .any(|extension| {
+                    let name = unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) };
+                    name == ash::ext::debug_utils::NAME
+                });
+        if enable || address_report_wanted {
             extensions.push(ash::ext::debug_utils::NAME.as_ptr());
         }
         let layer_names: Vec<*const i8> = if enable {
@@ -370,10 +379,22 @@ impl Context {
         let device_fault_extension = device_extensions
             .iter()
             .any(|name| name == "VK_EXT_device_fault");
+        let address_binding = address_report_wanted
+            && device_extensions
+                .iter()
+                .any(|name| name.as_bytes() == address_report::EXTENSION.to_bytes())
+            && {
+                let mut query = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
+                let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut query);
+                unsafe { instance.get_physical_device_features2(pd, &mut features) };
+                query.report_address_binding == vk::TRUE
+            };
         let submit_markers_off = matches!(
             std::env::var("GANTRY_SUBMIT_MARKERS").as_deref(),
             Ok("0" | "off")
         );
+        let submit_markers_per_list =
+            std::env::var("GANTRY_SUBMIT_MARKERS").as_deref() != Ok("submits");
         let buffer_marker_enabled = !submit_markers_off
             && device_extensions
                 .iter()
@@ -855,6 +876,9 @@ impl Context {
         if portability_subset_extension {
             device_extensions.push(vk::KHR_PORTABILITY_SUBSET_NAME.as_ptr());
         }
+        if address_binding {
+            device_extensions.push(address_report::EXTENSION.as_ptr());
+        }
         if pipeline_binaries.is_some() {
             device_extensions.push(pipeline_binary::EXTENSION_NAME.as_ptr());
         }
@@ -889,6 +913,12 @@ impl Context {
         if portability_subset_extension {
             features = features.push_next(&mut enabled_portability);
         }
+        let mut enabled_address_report =
+            vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default()
+                .report_address_binding(true);
+        if address_binding {
+            features = features.push_next(&mut enabled_address_report);
+        }
         let mut enabled_binary = pipeline_binary::EnableFeature::new();
         if pipeline_binaries.is_some() {
             enabled_binary.chain(&mut features);
@@ -897,6 +927,16 @@ impl Context {
             .queue_create_infos(&queue_info)
             .enabled_extension_names(&device_extensions);
         device_info = device_info.push_next(&mut features);
+        // Listening before the device is made, so that its own ranges are kept too.
+        let address_report = address_binding
+            .then(|| address_report::AddressReport::new(&entry, &instance))
+            .and_then(|made| match made {
+                Ok(report) => Some(report),
+                Err(error) => {
+                    eprintln!("[gantry] address ranges are not reported: {error}");
+                    None
+                }
+            });
         let device = unsafe { instance.create_device(pd, &device_info, None) }
             .map_err(|error| anyhow!("creating Vulkan device '{name}' failed: {error}"))?;
         let get_device_fault_info: Option<vk::PFN_vkGetDeviceFaultInfoEXT> = if device_fault_enabled
@@ -943,7 +983,9 @@ impl Context {
             get_device_fault_info,
             buffer_marker,
             submit_markers_off,
+            submit_markers_per_list,
             debug,
+            address_report,
         })
     }
 
@@ -1249,6 +1291,9 @@ impl Drop for Context {
                 debug
                     .loader
                     .destroy_debug_utils_messenger(debug.messenger, None);
+            }
+            if let Some(report) = self.address_report.take() {
+                report.destroy();
             }
             self.instance.destroy_instance(None);
         }

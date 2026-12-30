@@ -15,6 +15,11 @@ use crate::context::Context;
 static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 
 fn host() -> Option<(VkHost, MutexGuard<'static, ()>)> {
+    host_with(true)
+}
+
+/// Without the validation layer for what measures a cost.
+fn host_with(validation: bool) -> Option<(VkHost, MutexGuard<'static, ()>)> {
     if std::env::var("GANTRY_VKHOST_CONFORMANCE").as_deref() != Ok("1") {
         println!("SKIPPED: GANTRY_VKHOST_CONFORMANCE is not 1; the marker tests did not run");
         return None;
@@ -26,7 +31,7 @@ fn host() -> Option<(VkHost, MutexGuard<'static, ()>)> {
     let guard = DEVICE_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let context = Context::new(true, device, None).expect("a headless Vulkan device");
+    let context = Context::new(validation, device, None).expect("a headless Vulkan device");
     Some((VkHost::new(context).expect("a VkHost"), guard))
 }
 
@@ -58,11 +63,69 @@ fn each_submission_of_lists_leaves_a_start_and_an_end_mark() {
     let marked = host.markers.read();
     assert!(marked.len() >= lists.len(), "{marked:?}");
     assert!(
-        marked.iter().all(|(_, started, ended)| *started && *ended),
+        marked
+            .iter()
+            .all(|(_, started, ended, _)| *started && *ended),
         "{marked:?}"
     );
     for list in lists {
         host.destroy_command_list(list);
+    }
+}
+
+/// Prints what a submission of four lists costs the CPU with no marks, with the two at its
+/// ends, and with one after each list as well, in turn.
+#[test]
+fn what_the_marks_between_lists_cost() {
+    const ROUND: usize = 250;
+    let Some((mut host, _device)) = host_with(false) else {
+        return;
+    };
+    println!("markers: {}", host.markers.state());
+    if !matches!(host.markers, Markers::On(_)) {
+        return;
+    }
+    let mut totals = [Duration::ZERO; 3];
+    for round in 0..18 {
+        let kind = round % 3;
+        host.wait_idle().unwrap();
+        host.markers.destroy(&host.context.device, &host.allocator);
+        host.context.submit_markers_per_list = kind == 2;
+        if kind != 0 {
+            host.markers = Markers::new(&host.context, &host.allocator);
+        }
+        let lists = empty_lists(&host, ROUND * 4);
+        let start = Instant::now();
+        for four in lists.chunks(4) {
+            host.submit(&SubmitDesc::new(four)).unwrap();
+        }
+        let submitted = start.elapsed();
+        host.wait_idle().unwrap();
+        for list in lists {
+            host.destroy_command_list(list);
+        }
+        if kind == 2 {
+            let marked = host.markers.read();
+            assert!(
+                marked
+                    .iter()
+                    .all(|(record, _, _, ended)| *ended == Some(record.lists)),
+                "{marked:?}"
+            );
+        }
+        // The first three warm up.
+        if round >= 3 {
+            totals[kind] += submitted;
+        }
+    }
+    for (name, total) in ["no marks", "marks at the ends", "marks after each list"]
+        .iter()
+        .zip(totals)
+    {
+        println!(
+            "{name}: {:.2} us to submit four lists",
+            total.as_secs_f64() * 1e6 / (ROUND * 5) as f64
+        );
     }
 }
 
@@ -71,7 +134,7 @@ fn each_submission_of_lists_leaves_a_start_and_an_end_mark() {
 #[test]
 fn what_markers_cost_a_submission() {
     const ROUND: usize = 500;
-    let Some((mut host, _device)) = host() else {
+    let Some((mut host, _device)) = host_with(false) else {
         return;
     };
     println!("markers: {}", host.markers.state());

@@ -843,6 +843,7 @@ impl VkHost {
         let device = &self.context.device;
         let image = unsafe { device.create_image(&info, None) }
             .map_err(|err| self.map_vk_error("create_texture", err))?;
+        self.name_image(image, desc);
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let kind = memory_kind(desc.memory);
         let allocation = match self

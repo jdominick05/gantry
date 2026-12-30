@@ -242,6 +242,7 @@ mod execution;
 mod heaps;
 mod lifecycle;
 mod loss;
+mod loss_report;
 mod markers;
 mod mesh;
 mod metrics;
@@ -270,6 +271,8 @@ mod tables;
 mod tests;
 #[cfg(test)]
 mod tests_a8;
+#[cfg(test)]
+mod tests_address_report;
 #[cfg(test)]
 mod tests_draws;
 #[cfg(test)]
@@ -577,6 +580,8 @@ pub struct VkHost {
     loss: DeviceLossGate,
     /// Marks around each submission of command lists, for a loss report.
     markers: markers::Markers,
+    /// What was seen of a device loss.
+    lost_report: Mutex<Option<gantry_host_api::LostDeviceReport>>,
     context: Context,
 }
 
@@ -1056,6 +1061,7 @@ impl VkHost {
             buf_submit_gate: SubmitBufferGate::new(),
             loss: DeviceLossGate::new(),
             markers,
+            lost_report: Mutex::new(None),
             context,
         })
     }
@@ -1631,6 +1637,13 @@ impl HostGpu for VkHost {
 
     fn wait_idle(&self) -> GpuResult<()> {
         self.wait_idle_now()
+    }
+
+    fn lost_device_report(&self) -> Option<gantry_host_api::LostDeviceReport> {
+        self.lost_report
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     // ── swapchain ────────────────────────────────────────────────────────────

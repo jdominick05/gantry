@@ -15,6 +15,7 @@
 pub mod diagnostics;
 pub mod platform;
 
+mod address_log;
 pub mod barriers;
 pub mod command;
 pub mod context;

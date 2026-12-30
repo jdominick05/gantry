@@ -3,7 +3,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use gantry_host_api::resource::{MemoryClass, MemoryHeapDesc};
 use gantry_host_api::{GpuError, GpuResult};
 
@@ -18,6 +18,8 @@ use crate::resources::{Buffer, MemoryLedger};
 pub(crate) struct HeapBacking {
     device: Arc<ash::Device>,
     ledger: Arc<MemoryLedger>,
+    /// Told when the memory is freed, for the report on a lost device.
+    retired: Arc<crate::retired::RetiredRanges>,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) size: u64,
     pub(crate) memory_class: MemoryClass,
@@ -48,6 +50,7 @@ impl Drop for HeapBacking {
             }
             self.device.free_memory(self.memory, None);
         }
+        self.retired.free_block(self.memory.as_raw());
     }
 }
 
@@ -302,6 +305,7 @@ pub(crate) fn probe_memory_type_bits(device: &ash::Device) -> (u32, u32, u32) {
 pub(crate) fn allocate_heap_backing(
     device: Arc<ash::Device>,
     ledger: Arc<MemoryLedger>,
+    retired: Arc<crate::retired::RetiredRanges>,
     mem: &vk::PhysicalDeviceMemoryProperties,
     desc: &MemoryHeapDesc,
     buffer_device_address: bool,
@@ -364,6 +368,7 @@ pub(crate) fn allocate_heap_backing(
     Ok(Arc::new(HeapBacking {
         device,
         ledger,
+        retired,
         memory,
         size: desc.size,
         memory_class: desc.memory,
@@ -484,6 +489,7 @@ impl super::VkHost {
         let backing = allocate_heap_backing(
             Arc::clone(&self.context.device),
             Arc::clone(self.allocator.ledger()),
+            Arc::clone(self.allocator.retired()),
             &mem,
             desc,
             true,
@@ -575,6 +581,12 @@ impl super::VkHost {
         self.allocator
             .ledger()
             .record_buffer_created(req.size, is_upload);
+        self.allocator.retired().note_block(
+            backing.memory.as_raw(),
+            address.saturating_sub(offset),
+            true,
+            || Some(backing.size),
+        );
         let buffer = Buffer {
             buffer: vk_buf,
             allocation: crate::resources::Allocation {
@@ -642,6 +654,7 @@ impl super::VkHost {
         let device = &self.context.device;
         let image = unsafe { device.create_image(&info, None) }
             .map_err(|err| self.map_vk_error("create_placed_texture", err))?;
+        self.name_image(image, desc);
         let req = unsafe { device.get_image_memory_requirements(image) };
         if backing.memory_type_index >= 32
             || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
