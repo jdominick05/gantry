@@ -415,6 +415,11 @@ pub struct Features {
     /// ([`HostGpu::set_pipeline_binary_store`](crate::HostGpu::set_pipeline_binary_store),
     /// "pipeline binaries"). `false` in both presets.
     pub pipeline_binaries: bool,
+    /// Sampled views whose channels read a
+    /// [`ComponentMapping`](crate::resource::ComponentMapping)
+    /// ([`HostGpu::create_texture_view_mapped`](crate::HostGpu::create_texture_view_mapped),
+    /// "view component mapping"). `false` in both presets.
+    pub view_component_mapping: bool,
     /// `global_barriers` ("global barriers", RFC 0010).
     pub global_barriers: bool,
     /// `copy_memory` and `write_value` ("memory commands", RFC 0010).
@@ -721,6 +726,7 @@ impl Features {
             sparse_resources: false,
             sparse_textures: false,
             pipeline_binaries: false,
+            view_component_mapping: false,
             global_barriers: false,
             memory_commands: false,
             value_waits: false,

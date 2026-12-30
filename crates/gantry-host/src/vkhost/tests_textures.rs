@@ -3939,3 +3939,59 @@ fn retire_at_always_uses_one_gate_and_attaches_sparse_bind_gate() {
     assert!(table.retire_at(swap, 10, |_| {}).is_none());
     assert!(table.desc(swap).is_ok());
 }
+
+/// Every selection reaches Vulkan as itself, and forced values stay forced.
+#[test]
+fn a_component_mapping_reaches_vulkan_channel_by_channel() {
+    use gantry_host_api::resource::{ComponentMapping, ComponentSelect as S};
+    use vk::ComponentSwizzle as V;
+    let pairs = [
+        (S::Red, V::R),
+        (S::Green, V::G),
+        (S::Blue, V::B),
+        (S::Alpha, V::A),
+        (S::Zero, V::ZERO),
+        (S::One, V::ONE),
+    ];
+    for (select, swizzle) in pairs {
+        let all = ComponentMapping {
+            r: select,
+            g: select,
+            b: select,
+            a: select,
+        };
+        let got = super::textures::vk_component_mapping(all, false);
+        assert_eq!([got.r, got.g, got.b, got.a], [swizzle; 4], "{select:?}");
+    }
+    let identity = super::textures::vk_component_mapping(ComponentMapping::IDENTITY, false);
+    assert_eq!(
+        [identity.r, identity.g, identity.b, identity.a],
+        [V::R, V::G, V::B, V::A]
+    );
+}
+
+/// A fallback `A8Unorm` texture stores alpha in red: only the mapping's alpha
+/// reads the texel, and its other colour channels read zero.
+#[test]
+fn a_component_mapping_over_a_fallback_a8_texture_reads_alpha_only() {
+    use gantry_host_api::resource::{ComponentMapping, ComponentSelect as S};
+    use vk::ComponentSwizzle as V;
+    let mapping = ComponentMapping {
+        r: S::Alpha,
+        g: S::Red,
+        b: S::One,
+        a: S::Green,
+    };
+    let got = super::textures::vk_component_mapping(mapping, true);
+    assert_eq!(
+        [got.r, got.g, got.b, got.a],
+        [V::R, V::ZERO, V::ONE, V::ZERO]
+    );
+    // The identity mapping is the fallback slot's own.
+    let identity = super::textures::vk_component_mapping(ComponentMapping::IDENTITY, true);
+    let slot = super::textures::FALLBACK_SLOT_SWIZZLE;
+    assert_eq!(
+        [identity.r, identity.g, identity.b, identity.a],
+        [slot.r, slot.g, slot.b, slot.a]
+    );
+}

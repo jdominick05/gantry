@@ -179,6 +179,7 @@ matching `Features` flag; the two destroys among them (`destroy_query_heap`,
 | Memory commands | `"memory commands"` | `memory_commands` | no host |
 | Value waits | `"value waits"` | `value_waits` | no host |
 | Selective depth/stencil clears (`clear_depth_stencil_planes`) | `"selective depth/stencil clears"` | `selective_depth_stencil_clears` | `VkHost` (`vkhost/mod.rs`, `vkhost/draws.rs`) |
+| View component mapping (`create_texture_view_mapped` with a non-identity `ComponentMapping`; sampled views only) | `"view component mapping"` | `view_component_mapping` | `VkHost` unless the portability subset lacks `imageViewFormatSwizzle`; on the A8 fallback path alpha reads the red byte and the colour channels read zero |
 | Sampler mirror-once (`AddressMode::MirrorOnce`) | `"sampler mirror once"` | `sampler_mirror_once` | `VkHost` where `samplerMirrorClampToEdge` is supported |
 | Extended samplers (`SamplerDescEx`, `create_root_signature_ex`; RFC 0012 SX1) | `"extended samplers"` | `extended_samplers` | `VkHost` where RFC 0005's set 0 exists (descriptor-buffer or legacy update-after-bind backend, RFC 0023) |
 | Sampler reduction (`Min` / `Max`; RFC 0012 SX2) | `"sampler reduction"` | `sampler_reduction` | `VkHost` where `samplerFilterMinmax` and `filterMinmaxImageComponentMapping` are supported |

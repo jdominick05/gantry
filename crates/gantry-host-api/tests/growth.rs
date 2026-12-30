@@ -32,8 +32,8 @@ use gantry_host_api::pipeline::{
 };
 use gantry_host_api::query::{QueryHeapDesc, QueryKind, QueryRange};
 use gantry_host_api::resource::{
-    BufferDesc, BufferUsage, Format, MemoryClass, SubresourceRange, TextureAspect, TextureDesc,
-    TextureUsage, TextureViewDesc,
+    BufferDesc, BufferUsage, ComponentMapping, ComponentSelect, Format, MemoryClass,
+    SubresourceRange, TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::sparse::{TileMapping, TilePoolDesc, TileRegion};
 use gantry_host_api::{
@@ -384,6 +384,32 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
         "pipeline binaries",
     );
     unsupported(host.sparse_timing_stats(), "sparse textures");
+    assert!(!features.view_component_mapping);
+    let mapped = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let view = TextureViewDesc::level_zero(mapped, Format::R8G8B8A8Unorm);
+    let red = ComponentMapping {
+        r: ComponentSelect::Red,
+        g: ComponentSelect::Red,
+        b: ComponentSelect::Red,
+        a: ComponentSelect::One,
+    };
+    unsupported(
+        host.create_texture_view_mapped(&view, red),
+        "view component mapping",
+    );
+    // An identity mapping needs no capability: it is the plain view.
+    let plain = host
+        .create_texture_view_mapped(&view, ComponentMapping::IDENTITY)
+        .unwrap();
+    host.destroy_texture_view(plain);
+    host.destroy_texture(mapped);
 
     // Global barriers (RFC 0010), on every list kind, with a real barrier, a
     // narrower one and an empty slice: the default refuses all of them with
@@ -729,7 +755,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 53] = [
+const DEFAULTED: [&str; 54] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -800,6 +826,8 @@ const DEFAULTED: [&str; 53] = [
     "sparse_memory_stats",
     "set_pipeline_binary_store",
     "sparse_timing_stats",
+    // View channel mapping, appended in declaration order.
+    "create_texture_view_mapped",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether

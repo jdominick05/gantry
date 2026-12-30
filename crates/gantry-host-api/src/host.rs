@@ -80,8 +80,8 @@ use crate::pipeline::{
 };
 use crate::query::{QueryHeapDesc, QueryRange};
 use crate::resource::{
-    BufferDesc, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements, SubresourceRange,
-    TextureDesc, TextureViewDesc,
+    BufferDesc, ComponentMapping, GpuAddress, MappedRange, MemoryHeapDesc, MemoryRequirements,
+    SubresourceRange, TextureDesc, TextureViewDesc,
 };
 use crate::sparse::{
     SparseMemoryStats, SparseTimingStats, TextureTiling, TileMapping, TilePoolDesc,
@@ -1352,5 +1352,26 @@ pub trait HostGpu: Send + Sync {
     /// default answers `Unsupported("sparse textures")`.
     fn sparse_timing_stats(&self) -> GpuResult<SparseTimingStats> {
         Err(crate::GpuError::Unsupported("sparse textures"))
+    }
+
+    /// Create a view whose shader reads take their channels as `mapping` says.
+    ///
+    /// An identity mapping is [`HostGpu::create_texture_view`]. Any other view
+    /// can only be sampled: it is refused as an attachment or a storage image.
+    ///
+    /// Requires [`Features::view_component_mapping`]; the default answers
+    /// `Unsupported("view component mapping")` for any other mapping.
+    ///
+    /// [`Features::view_component_mapping`]: crate::device::Features::view_component_mapping
+    fn create_texture_view_mapped(
+        &self,
+        desc: &TextureViewDesc,
+        mapping: ComponentMapping,
+    ) -> GpuResult<TextureViewId> {
+        if mapping.is_identity() {
+            self.create_texture_view(desc)
+        } else {
+            Err(crate::GpuError::Unsupported("view component mapping"))
+        }
     }
 }

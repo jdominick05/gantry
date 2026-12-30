@@ -5,9 +5,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 
 use ash::vk;
+use gantry_host_api::device::A8Path;
 use gantry_host_api::handle::{BufferId, TextureId, TextureViewId};
 use gantry_host_api::resource::{
-    BufferDesc, Format, MappedRange, MemoryClass, TextureDesc, TextureDimension, TextureViewDesc,
+    BufferDesc, ComponentMapping, Format, MappedRange, MemoryClass, TextureDesc, TextureDimension,
+    TextureViewDesc,
 };
 use gantry_host_api::{GpuError, GpuResult};
 
@@ -24,11 +26,11 @@ use super::swapchain::check_swapchain_view;
 #[cfg(test)]
 use super::textures::TextureTable;
 use super::textures::{
-    check_format_usage_via_partner, check_image_limits, check_texture_desc_with_portability,
-    check_view, full_aspect, image_flags, image_format_list, image_query_error, image_usage,
-    image_view_formats, rgb9e5_partner_plan, rgb9e5_view_partner_refusal,
-    rgb9e5_view_partner_supported, srgb_partner, texture_state, view_usage_for, view_vk_format,
-    vk_format,
+    a8_path, check_format_usage_via_partner, check_image_limits,
+    check_texture_desc_with_portability, check_view, full_aspect, image_flags, image_format_list,
+    image_query_error, image_usage, image_view_formats, mapped_view_usage, rgb9e5_partner_plan,
+    rgb9e5_view_partner_refusal, rgb9e5_view_partner_supported, srgb_partner, texture_state,
+    view_usage_for, view_vk_format, vk_component_mapping, vk_format,
 };
 use super::{
     lock_list, write_set, ImageSpec, OwnedSemaphore, PendingTransition, SignaturePayload,
@@ -1037,7 +1039,12 @@ impl VkHost {
     pub(super) fn create_texture_view_now(
         &self,
         desc: &TextureViewDesc,
+        mapping: ComponentMapping,
     ) -> GpuResult<TextureViewId> {
+        let mapped = !mapping.is_identity();
+        if mapped && !self.features.view_component_mapping {
+            return Err(GpuError::Unsupported("view component mapping"));
+        }
         let (view, usage) = {
             let textures = self.textures_read();
             let (view_type, aspect) = check_view(desc, |id| textures.desc(id), self.cube_arrays)?;
@@ -1084,7 +1091,17 @@ impl VkHost {
             if usage.is_empty() {
                 return Err(GpuError::Unsupported("view format"));
             }
-            let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+            // Vulkan allows a swizzle on a sampled view only.
+            if mapped && !usage.contains(vk::ImageUsageFlags::SAMPLED) {
+                return Err(GpuError::InvalidArgument(
+                    "a mapped view needs a sampled texture",
+                ));
+            }
+            let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(if mapped {
+                vk::ImageUsageFlags::SAMPLED
+            } else {
+                usage
+            });
             let range = vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: desc.base_mip,
@@ -1092,12 +1109,17 @@ impl VkHost {
                 base_array_layer: desc.base_layer,
                 layer_count: desc.layer_count,
             };
-            let info = vk::ImageViewCreateInfo::default()
+            let mut info = vk::ImageViewCreateInfo::default()
                 .image(texture.payload.image)
                 .view_type(view_type)
                 .format(format)
                 .subresource_range(range)
                 .push_next(&mut usage_info);
+            if mapped {
+                let a8_fallback = desc.format == Format::A8Unorm
+                    && a8_path(&texture.desc, &self.features.a8) == Some(A8Path::Fallback);
+                info = info.components(vk_component_mapping(mapping, a8_fallback));
+            }
             // Hold only the shared read lock across `vkCreateImageView` so concurrent
             // readers are never blocked while the image remains guaranteed live.
             let view = match unsafe { self.context.device.create_image_view(&info, None) } {
@@ -1107,9 +1129,17 @@ impl VkHost {
                     return Err(self.map_vk_error("create_texture_view", err));
                 }
             };
+            // The record keeps the depth-stencil bit, which picks the layout a
+            // shader reads in, and loses what a mapped view cannot be used as.
+            let usage = if mapped {
+                mapped_view_usage(usage)
+            } else {
+                usage
+            };
             (view, usage)
         };
         let payload = VkView {
+            mapped,
             view,
             usage,
             slot: None,
