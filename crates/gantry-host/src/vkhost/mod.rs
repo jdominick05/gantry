@@ -22,10 +22,9 @@
 //!   neutral checks in `MockHost`'s order and categories. Every list ends with
 //!   one global memory barrier that makes its writes available and visible to
 //!   the host and to later submissions, so a fence wait is enough before a
-//!   readback map, as on a D3D12 host. `begin` never blocks: an idle list's
-//!   pool is reset and reused, and a list whose last submission may still run
-//!   records into a fresh pool while the old one is retired against that
-//!   submission.
+//!   readback map, as on a D3D12 host. `begin` never blocks: it takes a
+//!   command pool no other list is recording into and a new buffer of it,
+//!   whatever the GPU still runs.
 //! - A fence is one timeline semaphore with the caller's values. `submit` puts
 //!   every list in one `vkQueueSubmit2` with the caller's wait and signal plus
 //!   the host's own timeline signal, whose value is committed only after the
@@ -653,8 +652,8 @@ struct Submission {
     /// Swapchains whose `destroy_swapchain` idle wait failed, deferred until
     /// host teardown so in-flight swapchain handles are not destroyed early.
     swapchains_retired: Vec<swapchain::Swapchain<VkSwapchain, vk::Semaphore>>,
-    /// One value per successful submission; a list's last value says whether
-    /// its pool may be reset, and a retired pool or fence when it may be
+    /// One value per successful submission; it says when a finished command
+    /// buffer may be freed, and a retired pool or fence when it may be
     /// released.
     timeline: Timeline,
 }

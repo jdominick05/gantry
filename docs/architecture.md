@@ -841,7 +841,7 @@ In addition, `timeline_semaphore` + `last_completed` allow lock-free completion 
 
 Consequences worth knowing before changing this code:
 
-- **Concurrent recording and command-pool reuse scale across lists.** `create_command_list`, `begin_command_list`, `end_command_list`, `reset_command_list`, `destroy_command_list`, and recording calls never take `submission`. Completed pools are reset outside all locks and kept in `command_pools` by `(queue_family, CommandListKind)` up to device-derived count and estimated-memory limits (medium recordings are reset with `RELEASE_RESOURCES` + `vkTrimCommandPool`; very large recordings are destroyed outright; device loss immediately drains idle pools).
+- **Concurrent recording and command-pool reuse scale across lists.** `create_command_list`, `begin_command_list`, `end_command_list`, `reset_command_list`, `destroy_command_list`, and recording calls never take `submission`. A list takes a command pool of `(queue_family, CommandListKind)` from `command_pools` for as long as it records, and no two recording lists share one, so recording needs no lock. Idle pools are kept up to a small device-derived count. A pool is reset when its next owner finds it empty, and is destroyed instead of reused after a very long list, after much recording without ever emptying, or beyond the idle count; device loss destroys the idle ones at once.
 - **`submit` holds `submission` only around queue ordering and fence commit.** List lookup, sorted per-list locking, `Ready`/liveness validation, submit-info construction, fence counter pre-queries, `mark_submitted`, pool reclamation, and deferred release all run outside `submission`.
 - **`queue_lock` is the queue lock; `submission` orders the host timeline.** Vulkan requires the queue (and `vkDeviceWaitIdle`) and each swapchain to be externally synchronised: `queue_lock` serialises every `vkQueue*` call, the `swapchains` write lock serialises a swapchain, and `submission` keeps host-timeline values reaching the queue in order. Present, resize and destroy drop `submission` around `vkQueuePresentKHR` and `vkDeviceWaitIdle`.
 - **`swapchains` sits above `submission`.** An acquire holds the registry write lock across the driver wait and takes `submission` only for the host submission that waits on the acquire semaphore, so nothing that holds `submission` may take `swapchains`.
@@ -901,12 +901,11 @@ stateDiagram-v2
   pool when it begins and gives it back when it ends; the buffer is finished
   with once a submission runs it, or the list is reset or destroyed, and the
   pool's next user frees it after the GPU has.
-- **`begin` never blocks.** `Commands::to_begin` compares the list's last
-  submission value with the host timeline's completed value. If that submission
-  has completed, the pool is reset and reused (`Begin::Reuse`). If it may still
-  be running, the list records into a new pool and the old one is retired
-  against that submission (`Begin::Fresh`). No pool is reset or destroyed while
-  a submission can still read it.
+- **`begin` never blocks.** It takes an idle pool, or creates one, and
+  allocates a new buffer, so the list's last submission may still run. A
+  finished buffer is marked with the host-timeline value of the submission that
+  ran it. No buffer is freed, and no pool reset or destroyed, before the
+  timeline has reached that value.
 - `begin` on a list that is not `Closed` is
   `InvalidArgument("command list is already open")`.
 - `end` is refused while a render pass is open. On success it first records one

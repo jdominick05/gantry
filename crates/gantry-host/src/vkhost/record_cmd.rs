@@ -862,8 +862,8 @@ impl VkHost {
         drop(wait_hint);
         drop(signal_hint);
 
-        // Phase 4 (outside all locks): poll completion lock-free, reclaim any
-        // finished command pools via the leaf pool cache, and only take
+        // Phase 4 (outside all locks): poll completion lock-free, destroy the
+        // command pools that have nothing left, and only take
         // `submission` when non-pool retirements are actually due.
         let completed = self.poll_timeline_completed();
         self.reclaim_due_command_pools(completed);
