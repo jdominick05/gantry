@@ -90,6 +90,15 @@ impl Trace<'_> {
                         keeps.then_some(())?;
                         self.field(scalar_value(inst, from, 0)?, dword, seen)
                     }
+                    // One such bit set or cleared in place.
+                    "s_bitset0_b32" | "s_bitset1_b32" if dword == 1 => {
+                        let Fields::Sop { dst: Some(old), .. } = &inst.fields else {
+                            return None;
+                        };
+                        let bit = self.constant(inst, src.first()?)? & 31;
+                        (bit >= 16).then_some(())?;
+                        self.field(scalar_value(inst, old, 0)?, dword, seen)
+                    }
                     // An offset added to the base: exactly one side leads to a root view.
                     "s_add_u32" if dword == 0 => self.one_side(inst, src, dword, seen),
                     "s_addc_u32" if dword == 1 => self.one_side(inst, src, dword, seen),

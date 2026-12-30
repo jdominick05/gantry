@@ -234,3 +234,27 @@ fn root_view_loads_are_counted_as_bounded_or_not() {
         (0, 1)
     );
 }
+
+#[test]
+fn a_bit_above_the_address_keeps_the_limit_and_one_inside_it_does_not() {
+    // s_bitset1_b32 s9, bit: the stride and the flags start at bit 16 of the high word.
+    for (bit, counts) in [(16, (1, 0)), (30, (1, 0)), (15, (0, 1))] {
+        let mut words = vec![lshl(30, 9, 0), lshl(1, 2, 0)];
+        words.extend([0xBE88_0304, 0xBE89_0305]); // s_mov_b32 s8, s4; s9, s5
+        words.push(0xBE89_1D80 | bit); // s_bitset1_b32 s9, bit
+        words.extend([0xBE8A_03C1]); // s_mov_b32 s10, -1
+        words.extend([0xBE8B_03FF, 0xFAC | (20 << 12)]); // s_mov_b32 s11, 32_UINT
+        words.extend(mubuf(0x0C, 4, 1, true, false));
+        words.extend([0xDC70_8000, (4 << 8) | 30, 0xBF81_0000]);
+        let program = build(&words, false);
+        let bindings = [
+            (4, SgprBinding::Descriptor { field: 1, dword: 0 }),
+            (5, SgprBinding::Descriptor { field: 1, dword: 1 }),
+        ];
+        assert_eq!(
+            crate::spirv::root_view_load_counts(&program, &bindings),
+            counts,
+            "bit {bit}"
+        );
+    }
+}
