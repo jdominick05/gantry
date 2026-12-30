@@ -1338,59 +1338,46 @@ fn a_buffer_descriptor_low_base_bits_are_cleared() {
 
 #[test]
 fn a_wrapped_s_buffer_address_is_out_of_bounds() {
-    // s_buffer_load_dword s4, s[0:3], null ; s_endpgm
-    // A descriptor whose base + offset carries out of the V#'s 48 address
-    // bits must not dereference the out-of-space address: the helper checks
-    // the aligned address against the masked base and the 48-bit limit.
-    let program = build(&[0xF420_0100, 0xFA00_0000, 0xBF81_0000], false);
-    let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
-    dump_module("s_buffer_wrap_guard", &module.words);
-    let insts = instructions(&module.words);
-    let u64_type = type_64(&insts);
-    let limit = u64_constant_id(&insts, u64_type, 1 << 47);
-    let parameters: Vec<u32> = insts
-        .iter()
-        .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
-        .map(|(_, operands)| operands[1])
-        .collect();
-    assert_eq!(
-        parameters.len(),
-        5,
-        "address, offset, limit, base, address limit"
-    );
-    assert_eq!(
-        insts
-            .iter()
-            .filter(|(op, operands)| *op == OP_FUNCTION_PARAMETER && operands[0] == u64_type)
-            .count(),
-        5,
-        "the address, offset, limit, base and canonical-half limit are all 64-bit"
-    );
-    let compare = insts
-        .iter()
-        .find(|(op, _)| *op == OP_U_GREATER_THAN_EQUAL)
-        .expect("the no-wrap compare");
-    assert_eq!(compare.1[2], parameters[0], "the address");
-    assert_eq!(compare.1[3], parameters[3], "the base");
-    let xor = insts
-        .iter()
-        .find(|(op, operands)| {
-            *op == OP_BITWISE_XOR && operands[2] == parameters[3] && operands[3] == parameters[0]
-        })
-        .expect("the canonical-half xor");
-    let width = insts
-        .iter()
-        .find(|(op, operands)| {
-            *op == OP_U_LESS_THAN && operands[2] == xor.1[1] && operands[3] == parameters[4]
-        })
-        .expect("the canonical-half address-width compare");
-    assert_ne!(width.1[1], compare.1[1]);
-    let call = function_calls(&insts)[0];
-    assert_eq!(call[6], call[3], "the call passes the masked base");
-    assert_eq!(
-        call[7], limit,
-        "the call passes the canonical-half limit constant"
-    );
+    // A dword is read only while its address stays in the base's canonical half:
+    // neither into the hole above 2^47 nor around the end of 64 bits. The address
+    // drops the immediate's low two bits and the size check does not, so the
+    // immediates step through all four of their values on both sides of the end.
+    const OUT: u64 = 0x0000_0001_0000_2000;
+    for base in [0x0000_7FFF_FFFF_FFF8u64, 0xFFFF_FFFF_FFFF_FFF8] {
+        for immediate in [0u32, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            // s_buffer_load_dword s8, s[0:3], immediate ; v_mov_b32 v2, s8
+            let mut words = vec![0xF420_0200, 0xFA00_0000 | immediate];
+            words.extend([0x7E04_0208, 0x7E02_0280, 0x7E00_0280]);
+            words.extend([0xDC70_8000, 0x0004_0200, 0xBF81_0000]);
+            let module = emit_compute(&build(&words, false), &no_io(), 6, [1, 1, 1]).expect("emit");
+            dump_module(
+                &format!("s_buffer_wrap_guard_{:x}_{immediate}", base >> 48),
+                &module.words,
+            );
+
+            let mut mem = std::collections::BTreeMap::new();
+            mem.insert(base, 100);
+            mem.insert(base + 4, 101);
+            // Memory on the far side, which no load may reach.
+            mem.insert(base.wrapping_add(8), 102);
+            mem.insert(base.wrapping_add(12), 103);
+            let push = [
+                base as u32,
+                ((base >> 32) as u32) & 0xFFFF,
+                64,
+                0,
+                OUT as u32,
+                (OUT >> 32) as u32,
+            ];
+            eval_spirv(&module.words, &push, &mut mem);
+            let want = match immediate / 4 {
+                0 => 100,
+                1 => 101,
+                _ => 0,
+            };
+            assert_eq!(mem[&OUT], want, "base {base:#x} immediate {immediate}");
+        }
+    }
 }
 
 #[test]

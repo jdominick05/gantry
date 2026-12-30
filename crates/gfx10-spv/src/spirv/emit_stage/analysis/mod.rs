@@ -5,6 +5,7 @@
 mod all_active;
 mod ptr_arms;
 mod root_ptrs;
+mod root_views;
 mod scratch;
 mod static_sampler;
 
@@ -17,5 +18,6 @@ pub(super) use root_ptrs::{
     LanePtrState, PtrClass, VgprLanePtrs, analyze_root_ptrs, is_ordinary_root_ptr_dst,
     is_root_ptr_arithmetic, resolve_const_lane,
 };
+pub(super) use root_views::root_view_loads;
 pub(super) use scratch::analyze_scratch;
 pub(super) use static_sampler::check_static_sampler_reads;

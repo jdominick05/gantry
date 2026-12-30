@@ -131,6 +131,7 @@ pub(super) fn emit_declarations(
         ref f32_bits,
         ref f64_bits,
         ref u64_bits,
+        ref root_views,
         ref thread_ids,
         ref group_ids,
         ref sgprs,
@@ -1450,13 +1451,14 @@ pub(super) fn emit_declarations(
     let rt_load_type = need_rt_load.then(|| {
         let u4 = uvec4_type.expect("uvec4 for runtime typed load helper");
         let id = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[
-                id, u4, u32_type, u32_type, u32_type, u32_type, u64_type, u64_type, u64_type,
-                u64_type, bool_type,
-            ],
-        );
+        let mut operands = vec![
+            id, u4, u32_type, u32_type, u32_type, u32_type, u64_type, u64_type, u64_type, u64_type,
+            bool_type,
+        ];
+        if !root_views.is_empty() {
+            operands.extend([u64_type, u64_type]);
+        }
+        writer.op(OP_TYPE_FUNCTION, &operands);
         id
     });
     let rt_load_fn = need_rt_load.then(|| writer.id());
@@ -1490,9 +1492,7 @@ pub(super) fn emit_declarations(
         let id = writer.id();
         writer.op(
             OP_TYPE_FUNCTION,
-            &[
-                id, u32_type, u64_type, u64_type, u64_type, u64_type, u64_type,
-            ],
+            &[id, u32_type, u64_type, u64_type, u64_type],
         );
         Some(id)
     } else {

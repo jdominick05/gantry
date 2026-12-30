@@ -255,7 +255,6 @@ impl StageEmit<'_> {
                 bool_type,
                 value_pointer,
                 zero,
-                u64_constants[&0],
             );
         }
         if let (Some(function), Some(ty)) = (mubuf_byte_off_fn, mubuf_byte_off_type) {

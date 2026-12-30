@@ -433,12 +433,11 @@ pub(super) fn mubuf_op(inst: &Inst) -> Option<MubufOp> {
 }
 
 /// Constants needed for `f11`/`f10` conversion in `decode` and `encode`.
-pub(super) fn packed_float_literals(u32s: &mut Vec<u32>, f32s: &mut Vec<u32>) {
+pub(super) fn packed_float_literals(u32s: &mut Vec<u32>, _f32s: &mut Vec<u32>) {
     u32s.extend([
-        5, 6, 10, 11, 17, 18, 23, 112, 130, 131, 136, 0x1F, 0x3F, 0x3DF, 0x3E0, 0x3F0, 0x7BF,
+        5, 6, 10, 11, 17, 18, 23, 112, 113, 130, 131, 136, 0x1F, 0x3F, 0x3DF, 0x3E0, 0x3F0, 0x7BF,
         0x7C0, 0x7E0,
     ]);
-    f32s.extend([0x3580_0000, 0x3600_0000]);
 }
 
 /// Constants needed for `d16` half packing/saturation (`saturate16`,
