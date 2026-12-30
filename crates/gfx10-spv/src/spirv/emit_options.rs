@@ -618,6 +618,7 @@ pub struct EmitOptions {
     bvh_float_mode: BvhFloatMode,
     bvh_telemetry: BvhTelemetry,
     bvh_call_limit: Option<BvhCallLimit>,
+    bvh_loop_limit: Option<std::num::NonZeroU32>,
     f32_denorm_mode: F32DenormMode,
     helper_inline_policy: HelperInlinePolicy,
     initial_half_round: u8,
@@ -636,6 +637,7 @@ impl Default for EmitOptions {
             bvh_float_mode: BvhFloatMode::CheckedPortable,
             bvh_telemetry: BvhTelemetry::Off,
             bvh_call_limit: None,
+            bvh_loop_limit: None,
             f32_denorm_mode: F32DenormMode::Software,
             helper_inline_policy: HelperInlinePolicy::DontInlineAll,
             initial_half_round: setreg::FP_ROUND_RNE,
@@ -724,6 +726,26 @@ impl EmitOptions {
     /// Configured bound on software BVH node tests.
     pub fn bvh_call_limit(&self) -> Option<BvhCallLimit> {
         self.bvh_call_limit
+    }
+
+    /// Bound the iterations of the loops that hold a software BVH node test,
+    /// in compute modules, for one invocation. Unbounded by default.
+    ///
+    /// This is what ends a traversal that [`BvhCallLimit`] cannot: every loop
+    /// with a node test in it counts each of its iterations, whether that
+    /// iteration tests a node or not. Past `iterations` of them the
+    /// invocation returns, and what it had still to store is not stored. A
+    /// wave runs its loops in step, so its invocations leave together. Loops
+    /// with no node test in them, and modules without one, are emitted as
+    /// before.
+    pub fn with_bvh_loop_limit(mut self, iterations: std::num::NonZeroU32) -> Self {
+        self.bvh_loop_limit = Some(iterations);
+        self
+    }
+
+    /// Configured bound on the iterations of traversal loops.
+    pub fn bvh_loop_limit(&self) -> Option<std::num::NonZeroU32> {
+        self.bvh_loop_limit
     }
 
     /// Select how legacy f32 denormal-flushing ops enforce flush-to-zero.

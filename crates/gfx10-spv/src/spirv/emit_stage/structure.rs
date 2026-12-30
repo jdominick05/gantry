@@ -902,10 +902,7 @@ impl StageEmit<'_> {
             // blocks is also a selection header, and one block cannot be
             // both: the header ends here and its body is a block of its own.
             let which = self.loops_by_header[index];
-            self.loop_merge(writer, which.expect("a split header heads a loop"));
-            writer.op(OP_BRANCH, &[self.labels[body]]);
-            writer.op(OP_LABEL, &[self.labels[body]]);
-            self.reset_block_caches();
+            self.split_header(writer, which.expect("a split header heads a loop"), body);
         }
         self.mesh_join(writer, index)?;
         for (inst_index, inst) in block.insts.iter().enumerate() {
@@ -1779,7 +1776,9 @@ impl StageEmit<'_> {
                 None => writer.op(OP_RETURN, &[]),
             },
             Exit::Jump(target) => {
-                if let Some(which) = which {
+                if let Some(which) = which
+                    && self.plan.header_body[index].is_none()
+                {
                     self.loop_merge(writer, which);
                 }
                 let node = node_for(target);
@@ -1837,6 +1836,33 @@ impl StageEmit<'_> {
             }
         }
         Ok(())
+    }
+
+    /// End a split loop header and open its body block. A loop with a node
+    /// test under an iteration bound counts in between, and returns once the
+    /// count has passed the bound.
+    pub(super) fn split_header(&self, writer: &mut Writer, which: usize, body: usize) {
+        self.loop_merge(writer, which);
+        let body = self.labels[body];
+        if let Some(bound) = self.bvh_loop.as_ref().filter(|bound| bound.bounded[which]) {
+            let [check, count, next, over, stop] = std::array::from_fn(|_| writer.id());
+            writer.op(OP_BRANCH, &[check]);
+            writer.op(OP_LABEL, &[check]);
+            writer.op(OP_LOAD, &[self.u32_type, count, bound.variable]);
+            let one = self.u32_constants[&1];
+            writer.op(OP_IADD, &[self.u32_type, next, count, one]);
+            writer.op(OP_STORE, &[bound.variable, next]);
+            let limit = self.u32_constants[&bound.limit];
+            writer.op(OP_U_GREATER_THAN, &[self.bool_type, over, next, limit]);
+            writer.op(OP_SELECTION_MERGE, &[body, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[over, stop, body]);
+            writer.op(OP_LABEL, &[stop]);
+            writer.op(OP_RETURN, &[]);
+        } else {
+            writer.op(OP_BRANCH, &[body]);
+        }
+        writer.op(OP_LABEL, &[body]);
+        self.reset_block_caches();
     }
 
     pub(super) fn loop_merge(&self, writer: &mut Writer, which: usize) {

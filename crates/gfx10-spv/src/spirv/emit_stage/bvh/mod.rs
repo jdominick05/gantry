@@ -273,6 +273,69 @@ pub(super) fn program_uses_bvh(program: &Program) -> bool {
     })
 }
 
+/// Why `program` cannot take the iteration bound. An invocation that the bound
+/// ends returns at once, so a wave that waits for it would wait for ever.
+pub(super) fn loop_bound_refusal(program: &Program) -> Option<&'static str> {
+    program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .find_map(|inst| {
+            let name = inst.name();
+            if name == "s_barrier" {
+                Some("bvh loop bound with a barrier")
+            } else if name.starts_with("ds_gws") || name.starts_with("ds_ordered") {
+                Some("bvh loop bound with a wave ordering operation")
+            } else {
+                None
+            }
+        })
+}
+
+/// Which loops of `plan` hold a node test, for the iteration bound. Each of
+/// them gets a split header, so the bound has a block of its own in the loop
+/// body to sit in.
+pub(super) fn bound_traversal_loops(program: &Program, plan: &mut crate::cfg::Plan) -> Vec<bool> {
+    let holds_test: Vec<bool> = program
+        .blocks
+        .iter()
+        .map(|block| {
+            block.insts.iter().any(|inst| {
+                matches!(
+                    inst.name(),
+                    "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+                )
+            })
+        })
+        .collect();
+    let bounded: Vec<bool> = plan
+        .loops
+        .iter()
+        .map(|lp| {
+            holds_test
+                .iter()
+                .enumerate()
+                .any(|(block, &test)| test && lp.body[block])
+        })
+        .collect();
+    for which in 0..plan.loops.len() {
+        let header = plan.loops[which].header;
+        if bounded[which] && plan.header_body[header].is_none() {
+            plan.header_body[header] = Some(plan.label_count());
+        }
+    }
+    bounded
+}
+
+/// The private count of iterations that the loop bound limits.
+#[derive(Clone)]
+pub(super) struct BvhLoopIds {
+    pub(super) variable: u32,
+    pub(super) limit: u32,
+    /// By loop: whether it holds a node test.
+    pub(super) bounded: Vec<bool>,
+}
+
 /// Push all `u32`, `f32`, and `u64` constants required by the software BVH
 /// helper and A16/box16 half widening. Called only when software BVH emission
 /// is active so non-BVH modules remain byte-identical.

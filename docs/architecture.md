@@ -775,6 +775,18 @@ and enforced in `gfx10-spv/src/spirv/emit_stage/memory.rs`. In summary:
   address in that register is a legal way to address memory. A software BVH
   node is skipped only at address 0 itself, because a descriptor base of 0 is
   how a 64-bit node pointer addresses a node absolutely.
+- Software BVH traversal can be bounded, against a structure that is not sound
+  and would keep a loop running until the device is lost. Both bounds are off
+  by default. `EmitOptions::with_bvh_call_limit` counts an invocation's node
+  tests and refuses every one past the limit, which then reads nothing; this
+  ends a loop that stops when its stack runs empty, not a climb along parent
+  links. `EmitOptions::with_bvh_loop_limit` counts, in compute modules, the
+  iterations of every loop that holds a node test. Past the limit the
+  invocation returns: **it writes nothing further**, so what the program had
+  still to store keeps its old content. A program with a barrier or a wave
+  ordering operation gets no loop bound, because a wave that waits for the
+  returned one would wait for ever; `SpirvModule::bvh_loop_bound` names the
+  refusal, or the number of loops that count.
 - A vector load or store under a narrowed EXEC mask is predicated: a masked-off
   lane reads nothing and writes nothing. An `image_load` or explicit-LOD
   `image_sample*` under a narrowed EXEC is accepted only when every dword of its
