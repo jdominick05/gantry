@@ -61,6 +61,7 @@ fn all_24_cd_and_g16_opcodes_decode_and_emit_across_dims_and_stages() {
         let sample_pair = [
             mimg_word0_op(opcode, 1, 0x1, false),
             mimg_word1(20, 0, 0, false) | (2 << 21),
+            0xBF81_0000,
         ];
         let bytes: Vec<u8> = sample_pair.iter().flat_map(|w| w.to_le_bytes()).collect();
         let decoded = decode(&bytes).expect("decode MIMG").remove(0);
@@ -366,11 +367,11 @@ fn g16_and_load_mip_a16_half_live_and_fragment_helper_lane_faithfulness() {
         0xBEFE_0A7E,
         0x7E00_02FF,
         0x0001_0000, // v0 = (x=0, mip=1) FULL-faithful
+        mimg_word0_op(0x001, 0, 0x1, true),
+        mimg_word1(4, 0, 0, true),
         0xBEFE_040E,
         0x7E02_0280,
         0x7DA4_0280,
-        mimg_word0_op(0x001, 0, 0x1, true),
-        mimg_word1(4, 0, 0, true),
         mimg_word0_op(0x020, 0, 0x1, false),
         mimg_word1(5, 4, 0, false) | (2 << 21),
         0xBEFE_040E,

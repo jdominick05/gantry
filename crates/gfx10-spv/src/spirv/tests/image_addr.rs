@@ -72,6 +72,7 @@ fn decoded_addr_dwords(opcode: u32, dim: u32, a16: bool) -> (String, u8, u8) {
     let words = [
         mimg_word0_op(opcode, dim, 0xF, false),
         mimg_word1(0, 0, 0, a16),
+        0xBF81_0000, // s_endpgm: `decode` walks the code to an end
     ];
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let inst = decode(&bytes).expect("decode MIMG").remove(0);
