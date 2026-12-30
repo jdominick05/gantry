@@ -304,11 +304,11 @@ fn unsupported_mimg_opcodes_and_modifiers_refused_by_name() {
         ];
         let bytes: Vec<u8> = pair.iter().flat_map(|w| w.to_le_bytes()).collect();
         let inst = decode(&bytes).expect("decode image_msaa_load").remove(0);
-        assert_eq!(inst.name, "image_msaa_load");
+        assert_eq!(inst.name(), Some("image_msaa_load"));
         let Fields::Image {
             data: Operand::Vector { dwords, .. },
             ..
-        } = inst.fields()
+        } = inst.fields(false)
         else {
             panic!("expected Fields::Image");
         };
@@ -322,8 +322,8 @@ fn unsupported_mimg_opcodes_and_modifiers_refused_by_name() {
     ];
     let g4h_bytes: Vec<u8> = g4h_pair.iter().flat_map(|w| w.to_le_bytes()).collect();
     assert_eq!(
-        decode(&g4h_bytes).expect("decode gather4h")[0].name,
-        "image_gather4h"
+        decode(&g4h_bytes).expect("decode gather4h")[0].name(),
+        Some("image_gather4h")
     );
 
     // 3. Unemitted opcodes refuse by their exact ISA mnemonic.
