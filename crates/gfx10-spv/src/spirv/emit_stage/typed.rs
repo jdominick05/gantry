@@ -907,9 +907,12 @@ impl StageEmit<'_> {
         let valid_access = self.logical_and(writer, bound, in_bounds);
         let mut mem_allowed = self.logical_and(writer, valid_access, exec_allowed);
         if let Some(view) = view {
-            // `mem_allowed` already says that these bytes do not wrap (`mubuf_bounds`).
+            // `mem_allowed` already says that these bytes do not wrap (`mubuf_bounds`). A view's
+            // size comes from a `u32`; all ones is a call for a load that no view bounds.
             let inside = self.inside_view(writer, address, access64, view);
-            mem_allowed = self.logical_and(writer, mem_allowed, inside);
+            let none = self.compare(writer, OP_I_EQUAL, view.1, self.u64_constants[&u64::MAX]);
+            let allowed = self.logical_or(writer, inside, none);
+            mem_allowed = self.logical_and(writer, mem_allowed, allowed);
         }
 
         let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, at)?);
@@ -1288,7 +1291,7 @@ impl StageEmit<'_> {
                 soffset64,
                 exec_allowed,
             ];
-            // With root view limits every call passes a view; 0 and all ones bound nothing.
+            // With root view limits every call passes a view; a size of all ones means none.
             if !self.root_views.is_empty() {
                 let (view_base, size) = match self.root_view(writer, offset)? {
                     Some(view) => view,

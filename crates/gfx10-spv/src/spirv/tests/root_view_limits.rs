@@ -575,3 +575,83 @@ fn a_sum_of_two_views_in_a_loop_is_analyzed_to_an_end() {
     body.extend([0xBE86_03C1, 0xBE87_03FF, 0xFAC | (20 << 12)]);
     assert_eq!(counts(&body, 4, 2), (0, 1));
 }
+
+#[test]
+fn a_typed_load_that_no_view_bounds_reads_up_to_the_last_byte() {
+    // buffer_load_format_x by index through a root descriptor bound whole, beside one through a
+    // V# built from a view.
+    let mut words = vec![lshl(30, 9, 0), lshl(1, 2, 0)];
+    words.extend([0xBE88_0304, 0xBE89_0305, 0xBE8A_03C1]); // s8 = s4; s9 = s5; s10 = -1
+    words.extend([0xBE8B_03FF, 0xFAC | (20 << 12)]); // s_mov_b32 s11, 32_UINT
+    for (slot, srsrc) in [(0, 8), (1, 12)] {
+        words.extend([
+            0xE000_0000 | (1 << 13),
+            (u32::from(crate::gfx10::NULL) << 24) | ((srsrc / 4) << 16) | (4 << 8),
+        ]);
+        words.extend([0xDC70_8000 | (4 * slot), (4 << 8) | 30]);
+    }
+    words.push(0xBF81_0000);
+    let program = build(&words, false);
+    let block = RootBlock::layout(
+        &[
+            RootShape::Constants(2),
+            RootShape::Descriptor,
+            RootShape::Descriptor,
+        ],
+        false,
+    )
+    .expect("layout");
+    let view = |field, dword| SgprBinding::Descriptor { field, dword };
+    let mut bindings = vec![
+        (0, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1, SgprBinding::Constant { field: 0, dword: 1 }),
+        (4, view(1, 0)),
+        (5, view(1, 1)),
+    ];
+    bindings.extend((0..4).map(|dword| (12 + dword as u8, view(2, dword))));
+    let module = emit_compute_root_with(
+        &program,
+        &lane_io(&program),
+        &block,
+        &bindings,
+        [LANES as u32, 1, 1],
+        0,
+        EmitOptions::default().with_root_view_limits(),
+    )
+    .expect("emit");
+    // 32 records of 4 bytes that end with the address space.
+    let mut push = vec![OUT as u32, (OUT >> 32) as u32];
+    push.extend([BUF as u32, (BUF >> 32) as u32, 4, 0]);
+    push.extend([TOP as u32, 0x0004_FFFF, LANES as u32, 0xFAC | (20 << 12)]);
+    let mut memory = memory(BUF);
+    memory.extend(self::memory(TOP));
+    eval_spirv_wave(&module.words, &push, LANES, &mut memory);
+    for lane in 0..LANES as u64 {
+        assert_eq!(
+            memory.get(&(OUT + 512 * lane + 4)),
+            Some(&(0x1000_0000 + lane as u32)),
+            "lane {lane}"
+        );
+    }
+}
+
+#[test]
+fn a_distance_between_views_is_no_offset() {
+    let bindings = [
+        (4, SgprBinding::Descriptor { field: 1, dword: 0 }),
+        (5, SgprBinding::Descriptor { field: 1, dword: 1 }),
+        (6, SgprBinding::Descriptor { field: 2, dword: 0 }),
+        (7, SgprBinding::Descriptor { field: 2, dword: 1 }),
+    ];
+    // s_sub_u32 s12, s6, s4; s_subb_u32 s13, s7, s5: from the first view to the second.
+    let mut words = vec![0x808C_0406, 0x828D_0507];
+    // s_add_u32 s8, s4, s12; s_addc_u32 s9, s5, s13: the second view's address.
+    words.extend([0x8008_0C04, 0x8209_0D05]);
+    words.extend([0xBE8A_03C1, 0xBE8B_03FF, 0xFAC | (20 << 12)]);
+    words.extend(mubuf(0x0C, 4, 1, true, false));
+    words.push(0xBF81_0000);
+    assert_eq!(
+        crate::spirv::root_view_load_counts(&build(&words, false), &bindings),
+        (0, 1)
+    );
+}

@@ -28,7 +28,8 @@ impl Half {
         }
     }
 
-    /// Of an address and the offset added to it: exactly one side leads to a view.
+    /// Of an address and the offset added to it: exactly one side leads to a view, and the other
+    /// is computed from none.
     fn added(self, other: Half) -> Half {
         match (self, other) {
             (Half::Other, half) | (half, Half::Other) => half,
@@ -52,12 +53,15 @@ fn scalar_value(inst: &Inst, op: &Operand, k: u8) -> Option<Value> {
 
 /// The [`Half`] of every value, as the low (`dword` 0) or high dword of an address: followed by
 /// copies, by operations that leave the address bits alone, by the two halves of an added offset,
-/// and by phis whose sources all lead to one view. Every value starts open and only ever moves
-/// down, from open to a view to something else, so this ends. A sum does not move down by itself:
-/// it is of one view while the other side is something else, and of none while both are views.
+/// and by phis whose sources all lead to one view. An offset that is itself [`derived`] from a
+/// view's address, such as the distance to another view, makes the sum something else. Every value
+/// starts open and only ever moves down, from open to a view to something else, so this ends. A sum
+/// does not move down by itself: it is of one view while the other side is something else, and of
+/// none while both are views.
 fn halves(
     program: &Program,
     entry: &HashMap<Value, (usize, u32)>,
+    derived: &HashSet<Value>,
     const_u32: &HashMap<Value, u32>,
     dword: u32,
 ) -> HashMap<Value, Half> {
@@ -97,6 +101,24 @@ fn halves(
         let Some(at) = inst.writes.iter().position(|&(_, w)| w == value) else {
             return Half::Other;
         };
+        // A sum of an address and an offset. An operand that is computed from a view's address
+        // without being one is no offset: with it the sum may lie anywhere.
+        let sum = |a: &Operand, b: &Operand| {
+            let no_offset = |op: &Operand| {
+                let Operand::Scalar { code, .. } = *op else {
+                    return false;
+                };
+                of(op, 0) == Half::Other
+                    && inst
+                        .read(Reg::S(code))
+                        .is_some_and(|v| derived.contains(&v))
+            };
+            if no_offset(a) || no_offset(b) {
+                Half::Other
+            } else {
+                of(a, 0).added(of(b, 0))
+            }
+        };
         match (inst.name(), src.first(), src.get(1)) {
             ("s_mov_b32" | "s_mov_b64", Some(from), _) => {
                 u8::try_from(at).map_or(Half::Other, |k| of(from, k))
@@ -122,8 +144,8 @@ fn halves(
                     _ => Half::Other,
                 }
             }
-            ("s_add_u32", Some(a), Some(b)) if dword == 0 && at == 0 => of(a, 0).added(of(b, 0)),
-            ("s_addc_u32", Some(a), Some(b)) if dword == 1 && at == 0 => of(a, 0).added(of(b, 0)),
+            ("s_add_u32", Some(a), Some(b)) if dword == 0 && at == 0 => sum(a, b),
+            ("s_addc_u32", Some(a), Some(b)) if dword == 1 && at == 0 => sum(a, b),
             _ => Half::Other,
         }
     };
@@ -269,9 +291,9 @@ pub(in crate::spirv::emit_stage) fn root_view_loads(
     if entry.is_empty() {
         return loads;
     }
-    let low_halves = halves(program, &entry, const_u32, 0);
-    let high_halves = halves(program, &entry, const_u32, 1);
     let derived = derived(program, &entry);
+    let low_halves = halves(program, &entry, &derived, const_u32, 0);
+    let high_halves = halves(program, &entry, &derived, const_u32, 1);
     for (bi, block) in program.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             let name = inst.name();

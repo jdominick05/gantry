@@ -54,15 +54,31 @@ fn sop2_const(words: &mut Vec<u32>, op: u32, dst: u32, a: u32, value: i32) {
     }
 }
 
-/// One step that computes with addresses. A clean step keeps every value the
-/// address of the one view or a small distance into it; the others do anything.
-fn step(rng: &mut Rng, words: &mut Vec<u32>, clean: bool) {
+/// What a program may do with addresses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// Every value stays the address of one view or a small distance into it.
+    Clean,
+    /// Whole addresses of two views: copies, small offsets, sums and the distances between them.
+    Mixed,
+    /// Also halves, crossed halves and arithmetic that gives no address at all.
+    Anything,
+}
+
+/// One step that computes with addresses.
+fn step(rng: &mut Rng, words: &mut Vec<u32>, mode: Mode) {
+    let clean = mode != Mode::Anything;
     let dst = rng.pick(&PAIRS);
     let a = rng.pick(&PAIRS);
     let b = rng.pick(&PAIRS);
     let half = rng.below(2) as u32;
     let other = if clean { half } else { rng.below(2) as u32 };
-    match rng.below(if clean { 7 } else { 12 }) {
+    let kind = match mode {
+        Mode::Clean => rng.below(7),
+        Mode::Mixed => rng.pick(&[0, 0, 2, 3, 12, 12]),
+        Mode::Anything => rng.below(13),
+    };
+    match kind {
         // s_mov_b64, and one dword of it.
         0 => words.push(sop1(4, dst, a)),
         1 => words.push(sop1(3, dst + half, a + other)),
@@ -111,6 +127,14 @@ fn step(rng: &mut Rng, words: &mut Vec<u32>, clean: bool) {
             let mask = rng.pick(&[0x1, 0x8000, 0x10]);
             sop2_const(words, rng.pick(&[14, 16]), dst + half, a + other, mask);
         }
+        // An address moved by the distance between two others, which is often the way to another
+        // view: s_sub_u32/s_subb_u32 s[14:15], b, c; s_add_u32/s_addc_u32 dst, a or c, s[14:15].
+        12 => {
+            let c = rng.pick(&PAIRS);
+            let from = rng.pick(&[a, c]);
+            words.extend([sop2(1, 14, b, c), sop2(5, 15, b + 1, c + 1)]);
+            words.extend([sop2(0, dst, from, 14), sop2(4, dst + 1, from + 1, 15)]);
+        }
         // s_bitset0_b32 / s_bitset1_b32.
         _ => words.push(sop1(
             rng.pick(&[0x1B, 0x1D]),
@@ -121,17 +145,17 @@ fn step(rng: &mut Rng, words: &mut Vec<u32>, clean: bool) {
 }
 
 /// A few steps, plain or under a condition.
-fn steps(rng: &mut Rng, words: &mut Vec<u32>, clean: bool) {
+fn steps(rng: &mut Rng, words: &mut Vec<u32>, mode: Mode) {
     for _ in 0..rng.below(4) {
         if rng.below(4) == 0 {
             // s_cmp_eq_u32 0 or 1, 0; s_cbranch_scc1 over the step.
             let mut inner = Vec::new();
-            step(rng, &mut inner, clean);
+            step(rng, &mut inner, mode);
             words.push(0xBF06_0000 | (128 << 8) | (128 + rng.below(2) as u32));
             words.push(0xBF85_0000 | inner.len() as u32);
             words.extend(inner);
         } else {
-            step(rng, words, clean);
+            step(rng, words, mode);
         }
     }
 }
@@ -180,18 +204,18 @@ fn load(rng: &mut Rng, words: &mut Vec<u32>) {
 
 /// A program of address steps, a counted loop and one load. With
 /// `entry_loop` the loop is the whole program and its header block 0.
-fn program(rng: &mut Rng, clean: bool, entry_loop: bool) -> Program {
+fn program(rng: &mut Rng, mode: Mode, entry_loop: bool) -> Program {
     let mut words = vec![
         0x3400_0000 | (30 << 17) | (128 + 9),
         0x3400_0000 | (1 << 17) | (128 + 2),
     ];
     let mut body = Vec::new();
-    steps(rng, &mut body, clean);
+    steps(rng, &mut body, mode);
     let load_in_loop = entry_loop || rng.below(2) == 0;
     if load_in_loop {
         load(rng, &mut body);
     }
-    steps(rng, &mut body, clean);
+    steps(rng, &mut body, mode);
     // s_add_u32 s24, s24, 1; s_cmp_lt_u32 s24, n; s_cbranch_scc1 back.
     body.push(sop2(0, COUNTER, COUNTER, 129));
     body.push(0xBF0A_0000 | ((128 + 1 + rng.below(3) as u32) << 8) | COUNTER);
@@ -206,11 +230,11 @@ fn program(rng: &mut Rng, clean: bool, entry_loop: bool) -> Program {
     }
     let before = rng.below(3);
     for _ in 0..before {
-        steps(rng, &mut words, clean);
+        steps(rng, &mut words, mode);
     }
     words.push(sop1(3, COUNTER, 128));
     words.extend(body);
-    steps(rng, &mut words, clean);
+    steps(rng, &mut words, mode);
     if !load_in_loop {
         load(rng, &mut words);
     }
@@ -295,10 +319,10 @@ fn run(module: &SpirvModule, views: &[View; 2]) -> (BTreeMap<u64, u32>, Vec<u64>
 
 /// Emits one program with and without limits and runs both, or says which
 /// read got past them.
-fn check(seed: u64, clean: bool) -> Result<(usize, usize), String> {
+fn check(seed: u64, mode: Mode) -> Result<(usize, usize), String> {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let entry_loop = rng.below(4) == 0;
-    let program = program(&mut rng, clean, entry_loop);
+    let program = program(&mut rng, mode, entry_loop);
     let block = RootBlock::layout(
         &[
             RootShape::Constants(2),
@@ -316,11 +340,8 @@ fn check(seed: u64, clean: bool) -> Result<(usize, usize), String> {
         (COUNTER as u8, SgprBinding::Constant { field: 3, dword: 0 }),
     ];
     // A clean program sees one view only, in every pair.
-    for (pair, field) in
-        PAIRS
-            .iter()
-            .zip([1, if clean { 1 } else { 2 }, 1, if clean { 1 } else { 2 }])
-    {
+    let second = if mode == Mode::Clean { 1 } else { 2 };
+    for (pair, field) in PAIRS.iter().zip([1, second, 1, second]) {
         bindings.push((*pair as u8, view(field)(0)));
         bindings.push((*pair as u8 + 1, view(field)(1)));
     }
@@ -339,54 +360,61 @@ fn check(seed: u64, clean: bool) -> Result<(usize, usize), String> {
     let unlimited = module(EmitOptions::default())?;
     let limited = module(EmitOptions::default().with_root_view_limits())?;
     let counts = crate::spirv::root_view_load_counts(&program, &bindings);
-    let bases = if clean {
-        [rng.pick(&BASES[..3]), BASES[1]]
-    } else {
-        [rng.pick(&BASES), rng.pick(&BASES)]
+    let bases = match mode {
+        Mode::Clean => [rng.pick(&BASES[..3]), BASES[1]],
+        Mode::Mixed => [BASES[0], BASES[1]],
+        Mode::Anything => [rng.pick(&BASES), rng.pick(&BASES)],
     };
-    let size = |rng: &mut Rng| {
-        if clean {
-            1 << 20
-        } else {
-            rng.pick(&[0, 3, 24, 64, 130, 300, 1024, u32::MAX])
-        }
+    let size = |rng: &mut Rng| match mode {
+        Mode::Anything => rng.pick(&[0, 3, 24, 64, 130, 300, 1024, u32::MAX]),
+        _ => 1 << 20,
     };
     let views = bases.map(|base| View {
         base,
         size: size(&mut rng),
     });
     let (got, reads) = run(&limited, &views);
-    if clean {
-        let (free, _) = run(&unlimited, &views);
-        if got != free {
-            return Err(format!("seed {seed}: a load inside its view changed"));
-        }
-    } else if counts.1 == 0
-        && let Some(address) = reads
+    let outside = |reads: &[u64]| {
+        reads
             .iter()
-            .find(|&&address| !views.iter().any(|view| view.holds(address)))
-    {
-        return Err(format!(
-            "seed {seed} entry_loop {entry_loop}: counts {counts:?}, read at {address:#x}, views \
-             {:#x}+{} {:#x}+{}",
-            views[0].base, views[0].size, views[1].base, views[1].size
-        ));
+            .copied()
+            .find(|&address| !views.iter().any(|view| view.holds(address)))
+    };
+    if mode == Mode::Anything {
+        if counts.1 == 0
+            && let Some(address) = outside(&reads)
+        {
+            return Err(format!(
+                "seed {seed} entry_loop {entry_loop}: counts {counts:?}, read at {address:#x}, \
+                 views {:#x}+{} {:#x}+{}",
+                views[0].base, views[0].size, views[1].base, views[1].size
+            ));
+        }
+    } else {
+        // A load that stays inside the views without limits reads the same with them,
+        // whichever view it is in.
+        let (free, free_reads) = run(&unlimited, &views);
+        if outside(&free_reads).is_none() && got != free {
+            return Err(format!(
+                "seed {seed} {mode:?}: a load inside the views changed, counts {counts:?}"
+            ));
+        }
     }
     Ok(counts)
 }
 
-fn sweep(clean: bool, seeds: u64) {
+fn sweep(mode: Mode, seeds: u64) {
     let start = std::time::Instant::now();
     let mut failed = Vec::new();
     let mut totals = (0, 0);
     for seed in 1..=seeds {
-        match check(seed, clean) {
+        match check(seed, mode) {
             Ok(counts) => totals = (totals.0 + counts.0, totals.1 + counts.1),
             Err(why) => failed.push(why),
         }
     }
     eprintln!(
-        "clean {clean}: bounded {}, unbounded {}, failed {} in {:?}",
+        "{mode:?}: bounded {}, unbounded {}, failed {} in {:?}",
         totals.0,
         totals.1,
         failed.len(),
@@ -401,10 +429,15 @@ fn sweep(clean: bool, seeds: u64) {
 
 #[test]
 fn a_random_program_reads_outside_no_view_uncounted() {
-    sweep(false, 600);
+    sweep(Mode::Anything, 600);
 }
 
 #[test]
 fn a_random_load_inside_its_view_is_unchanged() {
-    sweep(true, 200);
+    sweep(Mode::Clean, 200);
+}
+
+#[test]
+fn a_random_address_moved_between_views_is_not_bounded_by_the_wrong_one() {
+    sweep(Mode::Mixed, 600);
 }
