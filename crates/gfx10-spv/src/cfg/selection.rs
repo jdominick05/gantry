@@ -156,6 +156,9 @@ pub(super) fn failing_selections(
         {
             continue;
         }
+        if plan.switch_exit[block] {
+            continue;
+        }
         let Exit::Branch { taken, not_taken } = blocks[block].exit else {
             continue;
         };
