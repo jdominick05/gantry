@@ -410,6 +410,7 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
         .unwrap();
     host.destroy_texture_view(plain);
     host.destroy_texture(mapped);
+    assert!(host.lost_device_report().is_none(), "no device was lost");
 
     // Global barriers (RFC 0010), on every list kind, with a real barrier, a
     // narrower one and an empty slice: the default refuses all of them with
@@ -756,7 +757,8 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 55] = [
+const DEFAULTED: [&str; 56] = [
+    "lost_device_report",
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
