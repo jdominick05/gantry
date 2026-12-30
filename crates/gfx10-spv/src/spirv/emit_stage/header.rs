@@ -45,6 +45,10 @@ pub(super) struct ReservedHeader {
     pub(super) bvh_no_contraction: Option<bvh::BvhNoContractionIds>,
     pub(super) bvh_va_hook_fn: Option<u32>,
     pub(super) bvh_sample_state_var: Option<u32>,
+    /// The private count of node tests, under [`BvhCallLimit`].
+    pub(super) bvh_calls_var: Option<u32>,
+    /// The private count of loop iterations, under the loop bound.
+    pub(super) bvh_loop_var: Option<u32>,
     pub(super) decorated_slot_ids: BTreeSet<u32>,
     pub(super) ids: HeaderIds,
 }
@@ -660,6 +664,8 @@ pub(super) fn reserve_and_write_header(
         && setup.bvh_address_mode == BvhAddressMode::GuestVaHook)
         .then(|| writer.id());
     let bvh_sample_state_var = setup.bvh_ray_samples.map(|_| writer.id());
+    let bvh_calls_var = setup.bvh_call_limit.map(|_| writer.id());
+    let bvh_loop_var = setup.bvh_loop_limit.as_ref().map(|_| writer.id());
     let bvh_native_float_preserve =
         setup.bvh_spec.is_some() && setup.bvh_float_mode == BvhFloatMode::NativeFloatPreserve;
 
@@ -726,6 +732,8 @@ pub(super) fn reserve_and_write_header(
             bvh_no_contraction: bvh_no_contraction.as_ref(),
             bvh_va_hook_fn,
             bvh_sample_state_var,
+            bvh_calls_var,
+            bvh_loop_var,
             bvh_native_float_preserve,
             hw_ftz32: setup.hw_ftz32,
             graphics: &setup.graphics,
@@ -786,6 +794,8 @@ pub(super) fn reserve_and_write_header(
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
+        bvh_calls_var,
+        bvh_loop_var,
         decorated_slot_ids,
         ids,
     }
@@ -1007,6 +1017,8 @@ struct HeaderDeclarations<'a> {
     bvh_no_contraction: Option<&'a bvh::BvhNoContractionIds>,
     bvh_va_hook_fn: Option<u32>,
     bvh_sample_state_var: Option<u32>,
+    bvh_calls_var: Option<u32>,
+    bvh_loop_var: Option<u32>,
     bvh_native_float_preserve: bool,
     hw_ftz32: bool,
     graphics: &'a GraphicsPlan,
@@ -1100,6 +1112,8 @@ fn write_header(
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
+        bvh_calls_var,
+        bvh_loop_var,
         bvh_native_float_preserve,
         hw_ftz32,
         graphics,
@@ -1300,6 +1314,8 @@ fn write_header(
         entry.push(rodata);
     }
     entry.extend(bvh_sample_state_var);
+    entry.extend(bvh_calls_var);
+    entry.extend(bvh_loop_var);
     entry.extend(graphics.vars.values().map(|v| v.id));
     if let Some(mesh) = mesh {
         entry.extend(mesh.interface());

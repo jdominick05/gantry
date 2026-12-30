@@ -293,6 +293,28 @@ pub enum BvhFloatMode {
     NativeFloatPreserve,
 }
 
+/// A bound on the software BVH node tests that one invocation runs.
+///
+/// A structure that is not sound, for example one whose child pointer leads
+/// back up, keeps a traversal loop fed for ever and the device is lost. Once
+/// an invocation has run `calls` node tests with EXEC active, every further
+/// test returns [`BvhSpec::invalid`] and reads nothing, so a loop that ends
+/// when its stack runs empty ends.
+///
+/// The bound is per invocation, not per ray. It does not end a loop that walks
+/// nodes without testing them, such as a climb along parent links or a chain of
+/// instance nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BvhCallLimit {
+    /// Node tests an invocation may run.
+    pub calls: std::num::NonZeroU32,
+    /// Where an invocation that passes the bound is counted, once, as a
+    /// `u32` atomic at this byte offset (a multiple of 4) from the address of
+    /// [`BvhTelemetry`]. Nothing is counted when it is `None` or telemetry is
+    /// off. A test that the bound refuses is not an invalid node.
+    pub counter_offset: Option<u32>,
+}
+
 /// Opt-in diagnostic counter telemetry for software BVH node tests.
 ///
 /// The default is [`Self::Off`], preserving byte-identical SPIR-V output and
@@ -595,6 +617,8 @@ pub struct EmitOptions {
     bvh_address_mode: BvhAddressMode,
     bvh_float_mode: BvhFloatMode,
     bvh_telemetry: BvhTelemetry,
+    bvh_call_limit: Option<BvhCallLimit>,
+    bvh_loop_limit: Option<std::num::NonZeroU32>,
     f32_denorm_mode: F32DenormMode,
     helper_inline_policy: HelperInlinePolicy,
     initial_half_round: u8,
@@ -612,6 +636,8 @@ impl Default for EmitOptions {
             bvh_address_mode: BvhAddressMode::Direct,
             bvh_float_mode: BvhFloatMode::CheckedPortable,
             bvh_telemetry: BvhTelemetry::Off,
+            bvh_call_limit: None,
+            bvh_loop_limit: None,
             f32_denorm_mode: F32DenormMode::Software,
             helper_inline_policy: HelperInlinePolicy::DontInlineAll,
             initial_half_round: setreg::FP_ROUND_RNE,
@@ -688,6 +714,38 @@ impl EmitOptions {
     /// Configured software BVH telemetry mode.
     pub fn bvh_telemetry(&self) -> BvhTelemetry {
         self.bvh_telemetry
+    }
+
+    /// Bound the software BVH node tests of one invocation. Unbounded by
+    /// default, which leaves the emitted words as they were.
+    pub fn with_bvh_call_limit(mut self, limit: BvhCallLimit) -> Self {
+        self.bvh_call_limit = Some(limit);
+        self
+    }
+
+    /// Configured bound on software BVH node tests.
+    pub fn bvh_call_limit(&self) -> Option<BvhCallLimit> {
+        self.bvh_call_limit
+    }
+
+    /// Bound the iterations of the loops that hold a software BVH node test,
+    /// in compute modules, for one invocation. Unbounded by default.
+    ///
+    /// This is what ends a traversal that [`BvhCallLimit`] cannot: every loop
+    /// with a node test in it counts each of its iterations, whether that
+    /// iteration tests a node or not. Past `iterations` of them the
+    /// invocation returns, and what it had still to store is not stored. A
+    /// wave runs its loops in step, so its invocations leave together. Loops
+    /// with no node test in them, and modules without one, are emitted as
+    /// before.
+    pub fn with_bvh_loop_limit(mut self, iterations: std::num::NonZeroU32) -> Self {
+        self.bvh_loop_limit = Some(iterations);
+        self
+    }
+
+    /// Configured bound on the iterations of traversal loops.
+    pub fn bvh_loop_limit(&self) -> Option<std::num::NonZeroU32> {
+        self.bvh_loop_limit
     }
 
     /// Select how legacy f32 denormal-flushing ops enforce flush-to-zero.

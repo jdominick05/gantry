@@ -95,6 +95,7 @@ pub(super) struct StageDecls {
     pub(super) legacy_mul_fn: Option<u32>,
     pub(super) transcendental_fns: [Option<u32>; 3],
     pub(super) bvh_helper: Option<bvh::BvhHelperIds>,
+    pub(super) bvh_loop: Option<bvh::BvhLoopIds>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
     pub(super) merge_undefs: Option<(u32, u32, u32)>,
     pub(super) labels: Vec<u32>,
@@ -145,6 +146,8 @@ pub(super) fn emit_declarations(
         ref pc_rel,
         bvh_telemetry_members,
         bvh_ray_samples,
+        bvh_call_limit,
+        ref bvh_loop_limit,
         bvh_address_mode,
         bvh_float_mode,
         bvh_spec,
@@ -202,6 +205,8 @@ pub(super) fn emit_declarations(
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
+        bvh_calls_var,
+        bvh_loop_var,
         ids,
         ..
     } = header;
@@ -1607,6 +1612,17 @@ pub(super) fn emit_declarations(
         writer.op(OP_TYPE_POINTER, &[pointer, STORAGE_PRIVATE, u32_type]);
         (pointer, variable)
     });
+    // The private count of node tests under a call limit.
+    let bvh_calls = bvh_calls_var.map(|variable| {
+        let pointer = writer.id();
+        writer.op(OP_TYPE_POINTER, &[pointer, STORAGE_PRIVATE, u32_type]);
+        (pointer, variable)
+    });
+    let bvh_loop_pointer = bvh_loop_var.map(|variable| {
+        let pointer = writer.id();
+        writer.op(OP_TYPE_POINTER, &[pointer, STORAGE_PRIVATE, u32_type]);
+        (pointer, variable)
+    });
     let bvh_helper = bvh_no_contraction.map(|no_contraction| {
         let result_struct = writer.id();
         writer.op(
@@ -1710,6 +1726,9 @@ pub(super) fn emit_declarations(
             va_hook,
             telem_add_fn: bvh_telem_add_fn,
             samples,
+            calls: bvh_calls
+                .zip(bvh_call_limit)
+                .map(|((_, variable), limit)| bvh::BvhCallIds { variable, limit }),
         }
     });
     let input_pointer = (local_invocation.is_some() || workgroup_id.is_some() || mesh.is_some())
@@ -1816,6 +1835,18 @@ pub(super) fn emit_declarations(
     }
     writer.op(OP_VARIABLE, &[push_pointer, push, STORAGE_PUSH_CONSTANT]);
     if let Some((pointer, variable)) = bvh_sample_state {
+        writer.op(
+            OP_VARIABLE,
+            &[pointer, variable, STORAGE_PRIVATE, u32_constants[&0]],
+        );
+    }
+    if let Some((pointer, variable)) = bvh_calls {
+        writer.op(
+            OP_VARIABLE,
+            &[pointer, variable, STORAGE_PRIVATE, u32_constants[&0]],
+        );
+    }
+    if let Some((pointer, variable)) = bvh_loop_pointer {
         writer.op(
             OP_VARIABLE,
             &[pointer, variable, STORAGE_PRIVATE, u32_constants[&0]],
@@ -2091,6 +2122,13 @@ pub(super) fn emit_declarations(
         legacy_mul_fn,
         transcendental_fns,
         bvh_helper,
+        bvh_loop: bvh_loop_pointer.zip(bvh_loop_limit.as_ref()).map(
+            |((_, variable), (limit, bounded))| bvh::BvhLoopIds {
+                variable,
+                limit: *limit,
+                bounded: bounded.clone(),
+            },
+        ),
         ladder_undefs,
         merge_undefs,
         labels,

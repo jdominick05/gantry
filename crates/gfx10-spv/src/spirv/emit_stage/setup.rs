@@ -10,6 +10,11 @@ pub(super) struct PreparedStage {
     pub(super) bvh_telemetry_members: Option<(usize, usize)>,
     /// `(sample_offset, shader_tag)` when ray samples are recorded.
     pub(super) bvh_ray_samples: Option<(u32, u32)>,
+    /// Set only when the module gets the software BVH helper.
+    pub(super) bvh_call_limit: Option<BvhCallLimit>,
+    /// The iteration bound and, by loop, whether it holds a node test.
+    pub(super) bvh_loop_limit: Option<(u32, Vec<bool>)>,
+    pub(super) bvh_loop_bound: BvhLoopBound,
     pub(super) hw_ftz32: bool,
     pub(super) helper_inline_policy: HelperInlinePolicy,
     pub(super) helper_lane_policy: HelperLanePolicy,
@@ -201,7 +206,7 @@ pub(super) fn prepare_stage(
         });
     }
     let lds_dwords = lds_bytes.div_ceil(4);
-    let plan = crate::cfg::plan(program)?;
+    let mut plan = crate::cfg::plan(program)?;
     let uses_exec = program_uses_exec(program);
     let split_wave64_exec = stage != Stage::Fragment && has_split_wave64_exec(program);
     let keeps_old = program_keeps_old(program);
@@ -434,6 +439,40 @@ pub(super) fn prepare_stage(
             &mut f32_bits,
             &mut u64_bits,
         );
+    }
+    let bvh_call_limit = options.bvh_call_limit().filter(|_| bvh_spec.is_some());
+    if let Some(limit) = bvh_call_limit {
+        u32_bits.push(limit.calls.get().min(u32::MAX - 1));
+        if let Some(offset) = limit.counter_offset {
+            if offset % 4 != 0 {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "bvh call limit counter offset",
+                });
+            }
+            u64_bits.push(u64::from(offset));
+        }
+    }
+    let mut bvh_loop_limit = None;
+    let bvh_loop_bound = match options.bvh_loop_limit().filter(|_| bvh_spec.is_some()) {
+        None => BvhLoopBound::Off,
+        Some(_) if stage != Stage::Compute => {
+            BvhLoopBound::Refused("bvh loop bound outside compute")
+        }
+        Some(limit) => match bvh::loop_bound_refusal(program) {
+            Some(reason) => BvhLoopBound::Refused(reason),
+            None => {
+                let loops = bvh::bound_traversal_loops(program, &mut plan);
+                let count = loops.iter().filter(|&&bounded| bounded).count();
+                if count != 0 {
+                    bvh_loop_limit = Some((limit.get(), loops));
+                }
+                BvhLoopBound::Loops(u32::try_from(count).unwrap_or(u32::MAX))
+            }
+        },
+    };
+    if let Some((limit, _)) = bvh_loop_limit {
+        u32_bits.extend([0, 1, limit]);
     }
     let bvh_ray_samples = match options.bvh_telemetry() {
         BvhTelemetry::CountersAndRaySamplesAt {
@@ -1599,6 +1638,9 @@ pub(super) fn prepare_stage(
         bvh_spec,
         bvh_telemetry_members,
         bvh_ray_samples,
+        bvh_call_limit,
+        bvh_loop_limit,
+        bvh_loop_bound,
         hw_ftz32,
         helper_inline_policy: options.helper_inline_policy(),
         helper_lane_policy: options.helper_lane_policy(),
