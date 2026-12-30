@@ -612,3 +612,30 @@ fn a_dead_instruction_with_a_refused_form_is_still_refused() {
         );
     }
 }
+
+#[test]
+fn an_integer_pair_write_is_not_a_mask_for_its_high_register() {
+    // `s_or_b64 s[6:7], s[4:5], exec`: `s5` is the upper word of an integer that the launch
+    // bound, shifted or copied, which the mask result would drop.
+    let use_as_mask = sop2(0x11, 6, 4, 126);
+    for (name, write) in [
+        ("s_mov_b64", sop1(0x04, 4, 2)),        // s_mov_b64 s[4:5], s[2:3]
+        ("s_lshl_b64", sop2(0x1F, 4, 2, 0x84)), // s_lshl_b64 s[4:5], s[2:3], 4
+    ] {
+        let words = vec![write, use_as_mask];
+        assert_eq!(
+            approximate_refusal(&with_store(words, 7), 4),
+            Some("raw mask read"),
+            "{name}"
+        );
+    }
+    // A constant pair whose upper half is 0.
+    for (name, source) in [("zero", 0x80), ("five", 0x85)] {
+        let words = vec![sop1(0x04, 4, source), use_as_mask];
+        assert_eq!(
+            approximate_refusal(&with_store(words, 7), 2),
+            None,
+            "{name}"
+        );
+    }
+}

@@ -517,7 +517,7 @@ documentation, without raising the Vulkan 1.3 device floor:
   bits; 64-bit mask operations and copies that would take it as the upper lanes
   are refused. Under `Approximate` a 64-bit operation whose result or source is
   a mask takes a pair only when its high register is the upper half of a 64-bit
-  write, is known to be 0, or holds what the launch left there.
+  mask write, is known to be 0, or holds what the launch left there.
 
 Known arithmetic deviations from RDNA2 hardware:
 
