@@ -16,8 +16,8 @@ use gantry_host_api::{GpuError, GpuResult};
 
 use super::a8;
 use super::commands::{
-    check_barriers_with_separate, check_copy, check_fill_buffer, Begin, Checked, List, ListState,
-    Retired, SignalPath, Used, WRONG_KIND,
+    check_barriers_with_separate, check_copy, check_fill_buffer, Checked, List, ListState, Retired,
+    SignalPath, Used, WRONG_KIND,
 };
 use super::device::vk_error;
 use super::draws::{PASS_STILL_OPEN, TRANSFER_IN_PASS};
@@ -132,15 +132,9 @@ impl VkHost {
         &self,
         kind: CommandListKind,
     ) -> GpuResult<CommandListId> {
-        // Every kind records barriers and copies; the kind decides which
-        // pipelines it binds and whether it takes root bindings.
-        let key = PoolKey::List {
-            family: self.context.family,
-            kind,
-        };
-        let vk_list = self.acquire_vk_list(key)?;
+        // A new list holds nothing: it takes a shared pool when it begins.
         let entry = Arc::new(Mutex::new(VkListEntry {
-            list: List::new(vk_list, kind),
+            list: List::new(VkList::default(), kind),
             staging: Vec::new(),
             destroyed: false,
         }));
@@ -153,149 +147,46 @@ impl VkHost {
         // 2. Lock only this list's mutex (Level 2), set `destroyed = true` so
         //    any concurrent `submit` or recorder that cloned the `Arc` before
         //    removal rejects it with `InvalidHandle` without touching the pool,
-        //    and move out its unsubmitted staging buffers and `VkList`.
-        // 3. Free stale staging and either retire the pool against its last
-        //    in-flight submission or reset-and-recycle it outside all locks.
+        //    let go of its buffer and move out its unsubmitted staging buffers.
+        // 3. Free stale staging outside the lock.
         let removed = self.lists_write().remove(list);
         let Some(entry_arc) = removed else {
             return;
         };
-        let (vk_list, submitted, stale) = {
+        let stale = {
             let mut entry = lock_list(&entry_arc);
             entry.destroyed = true;
-            entry.list.payload.peak_bytes =
-                entry.list.payload.peak_bytes.max(entry.list.recorded_bytes);
-            let stale = std::mem::take(&mut entry.staging);
-            (entry.list.payload, entry.list.submitted, stale)
+            self.drop_vk_list(&mut entry.list);
+            std::mem::take(&mut entry.staging)
         };
         for buffer in stale {
             self.allocator.destroy_buffer(buffer);
         }
-        let completed = if submitted == 0 {
-            0
-        } else {
-            let cached = self.last_completed.load(Ordering::Acquire);
-            if submitted <= cached {
-                cached
-            } else {
-                self.poll_timeline_completed()
-            }
-        };
-        if submitted > completed {
-            self.retire_vk_list(submitted, vk_list);
-        } else {
-            self.recycle_or_destroy_list(vk_list);
-        }
     }
 
     pub(super) fn begin_command_list_now(&self, list: CommandListId) -> GpuResult<()> {
-        // Never blocks: a pool its last submission may still run is neither
-        // reset nor destroyed here. Takes no global lock beyond the brief
-        // `lists_read()` lookup (and leaf `command_pools` lookup on `Fresh`),
-        // so concurrent recording threads never contend with `submit`.
+        // Never blocks: the list takes a buffer no submission has, from a pool
+        // no list records into. Takes no global lock beyond the brief
+        // `lists_read()` lookup (and the leaf `command_pools` lock), so
+        // concurrent recording threads never contend with `submit`.
         let device = &self.context.device;
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
-        entry.list.payload.peak_bytes =
-            entry.list.payload.peak_bytes.max(entry.list.recorded_bytes);
-        let submitted = entry.list.submitted;
-        let completed = if submitted == 0 {
-            0
-        } else {
-            let cached = self.last_completed.load(Ordering::Acquire);
-            if submitted <= cached {
-                cached
-            } else {
-                self.poll_timeline_completed()
-            }
-        };
-        let key = entry.list.payload.key;
-        let mut replaced_idle: Option<VkList> = None;
-        let begin_result: Result<Option<VkList>, vk::Result> =
-            match entry.list.to_begin(completed)? {
-                Begin::Reuse(_) => {
-                    if entry.list.payload.peak_bytes >= self.pool_cache_limits.discard_bytes {
-                        // Replace and destroy a pool that recorded a very large
-                        // list instead of retaining its driver slabs forever.
-                        match self.acquire_vk_list(key) {
-                            Ok(mut vk_list) => {
-                                vk_list.needs_reset = true;
-                                match begin_recording_raw(device, vk_list.cmd) {
-                                    Ok(()) => {
-                                        replaced_idle = Some(entry.list.payload);
-                                        Ok(Some(vk_list))
-                                    }
-                                    Err(err) => {
-                                        self.destroy_vk_list(vk_list);
-                                        Err(err)
-                                    }
-                                }
-                            }
-                            Err(GpuError::DeviceLost) => {
-                                drop(entry);
-                                return Err(GpuError::DeviceLost);
-                            }
-                            Err(_) => {
-                                // Fall back to releasing/trimming the existing
-                                // pool if a replacement could not be allocated.
-                                self.reset_vk_list(&mut entry.list.payload)
-                                    .and_then(|()| {
-                                        entry.list.payload.needs_reset = true;
-                                        begin_recording_raw(device, entry.list.payload.cmd)
-                                    })
-                                    .map(|()| None)
-                            }
-                        }
-                    } else {
-                        let reset_res = if entry.list.payload.needs_reset {
-                            self.reset_vk_list(&mut entry.list.payload)
-                        } else {
-                            Ok(())
-                        };
-                        reset_res
-                            .and_then(|()| {
-                                entry.list.payload.needs_reset = true;
-                                begin_recording_raw(device, entry.list.payload.cmd)
-                            })
-                            .map(|()| None)
-                    }
-                }
-                // `begun` retires the old pool against that submission.
-                Begin::Fresh => {
-                    let mut vk_list = match self.acquire_vk_list(key) {
-                        Ok(list) => list,
-                        Err(err) => {
-                            drop(entry);
-                            return Err(err);
-                        }
-                    };
-                    vk_list.needs_reset = true;
-                    match begin_recording_raw(device, vk_list.cmd) {
-                        Ok(()) => Ok(Some(vk_list)),
-                        Err(err) => {
-                            // Never submitted, so it can go at once.
-                            self.destroy_vk_list(vk_list);
-                            Err(err)
-                        }
-                    }
-                }
-            };
-        let fresh = match begin_result {
-            Ok(fresh) => fresh,
-            Err(err) => {
-                drop(entry);
-                return Err(self.map_vk_error("begin_command_list", err));
-            }
-        };
-        let retire = entry.list.begun(fresh);
+        entry.list.to_begin()?;
+        let vk_list = self.acquire_vk_list(PoolKey::List {
+            family: self.context.family,
+            kind: entry.list.kind,
+        })?;
+        if let Err(err) = begin_recording_raw(device, vk_list.cmd) {
+            self.close_vk_list(vk_list, 0);
+            self.finish_vk_list(vk_list, 0);
+            drop(entry);
+            return Err(self.map_vk_error("begin_command_list", err));
+        }
+        entry.list.begun(vk_list);
         // The new recording discards the old one's, which no submission ran.
         let stale = std::mem::take(&mut entry.staging);
         drop(entry);
-        if let Some(old_idle) = replaced_idle {
-            self.destroy_vk_list(old_idle);
-        } else if let Some((submitted, old)) = retire {
-            self.retire_vk_list(submitted, old);
-        }
         for buffer in stale {
             self.allocator.destroy_buffer(buffer);
         }
@@ -319,9 +210,12 @@ impl VkHost {
         // barrier of the caller's.
         record_visible(device, vk_list.cmd);
         entry.list.note_recorded_bytes(CMD_BARRIER_BYTES);
-        entry.list.payload.peak_bytes =
-            entry.list.payload.peak_bytes.max(entry.list.recorded_bytes);
         let ended = unsafe { device.end_command_buffer(vk_list.cmd) };
+        self.close_vk_list(vk_list, entry.list.recorded_bytes);
+        if ended.is_err() {
+            self.finish_vk_list(vk_list, 0);
+            entry.list.payload = VkList::default();
+        }
         entry.list.ended(ended.is_ok());
         drop(entry);
         ended.map_err(|err| self.map_vk_error("end_command_list", err))
@@ -331,8 +225,7 @@ impl VkHost {
         // Takes no global lock beyond the brief `lists_read()` lookup.
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
-        entry.list.payload.peak_bytes =
-            entry.list.payload.peak_bytes.max(entry.list.recorded_bytes);
+        self.drop_vk_list(&mut entry.list);
         entry.list.reset();
         // The discarded recording was never submitted.
         let stale = std::mem::take(&mut entry.staging);
@@ -958,11 +851,11 @@ impl VkHost {
         };
 
         // Phase 3 (outside `submission`, still holding per-list `guards`):
-        // close lists and record their submitted timeline value, then drop
-        // per-list locks.
+        // close lists, which gives their buffers up against this submission,
+        // then drop per-list locks.
         for guard in guards.as_mut_slice() {
-            guard.list.payload.peak_bytes =
-                guard.list.payload.peak_bytes.max(guard.list.recorded_bytes);
+            let vk_list = std::mem::take(&mut guard.list.payload);
+            self.finish_vk_list(vk_list, value);
             guard.list.mark_submitted(value);
         }
         drop(guards);

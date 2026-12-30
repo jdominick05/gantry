@@ -316,7 +316,7 @@ impl VkHost {
         if !self.loss.mark_lost_without_report() {
             return false;
         }
-        self.drain_ready_command_pools();
+        self.drain_command_pools();
         true
     }
 
@@ -427,7 +427,7 @@ impl VkHost {
                 let _ = std::io::Write::flush(&mut std::io::stderr());
             },
             || {
-                self.drain_ready_command_pools();
+                self.drain_command_pools();
             },
             || {
                 eprintln!(

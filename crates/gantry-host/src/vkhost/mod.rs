@@ -15,9 +15,9 @@
 //!   (`BufferTable`). Every host-visible class maps `HOST_COHERENT` memory
 //!   persistently (`MemoryKind::required`), so `map_buffer` returns a window
 //!   into that mapping and `unmap_buffer` has nothing to flush or invalidate.
-//! - (#155) A command list is its own command pool and primary command buffer
-//!   behind a generational id (`commands::Commands`). It records buffer
-//!   barriers through [`Barriers`](crate::barriers::Barriers) and buffer copies through the same checked
+//! - (#155) A command list is a primary command buffer of a shared command pool
+//!   (`pool_cache`) behind a generational id (`commands::Commands`). It records
+//!   buffer barriers through [`Barriers`](crate::barriers::Barriers) and buffer copies through the same checked
 //!   recorder as [`crate::command::CommandList::copy_buffer`], after the
 //!   neutral checks in `MockHost`'s order and categories. Every list ends with
 //!   one global memory barrier that makes its writes available and visible to
@@ -218,7 +218,7 @@ use pipelines::{
     VkPipeline,
 };
 use placed::VkBuffer;
-use pool_cache::{CommandPoolCache, PoolCacheLimits, PoolCounters, PoolKey};
+use pool_cache::{PoolCacheLimits, PoolId, SharedPools};
 use present::{Presenter, VkSwapchain};
 use queries::Queries;
 use record_draw::IndirectDraw;
@@ -523,18 +523,9 @@ pub struct VkHost {
     /// the binds where they share the queue.
     queue_lock: Arc<Mutex<()>>,
     lists: RwLock<Registry<CommandListTag, Arc<Mutex<VkListEntry>>>>,
-    /// Count and estimated-memory limits for command pool reuse, derived once
-    /// from device-reported memory properties and host parallelism.
-    pool_cache_limits: PoolCacheLimits,
-    /// Reusable ready command pools and retired in-flight pools (Level 9 leaf
-    /// lock; no Vulkan calls while held).
-    command_pools: Mutex<CommandPoolCache<VkList>>,
-    /// Command pools created, destroyed and reused so far.
-    pool_counters: PoolCounters,
-    /// Lower bound on timeline values in `command_pools`'s in-flight queue
-    /// (`u64::MAX` when empty), allowing `submit` to skip taking
-    /// `command_pools` when no retired pool is due.
-    command_pools_min_in_flight: AtomicU64,
+    /// The command pools lists record into (Level 9 leaf lock; no Vulkan
+    /// calls while held).
+    command_pools: SharedPools<vk::CommandPool, vk::CommandBuffer>,
     /// Lower bound on timeline values in non-pool retired queues
     /// (`submission.commands`, `staging_retired`, `views_retired`, `roots`,
     /// `heaps`, `queries`, `textures`, `texture_set`), `u64::MAX` when empty,
@@ -615,20 +606,13 @@ struct VkTexture {
     sparse: Option<SparseTexture>,
 }
 
-/// A command list's Vulkan objects: its own pool, the one primary buffer
-/// allocated from it, its reuse bucket key, and recording high-water tracking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A command list's buffer and the shared pool it is from; the default while
+/// the list has none, which is whenever it is closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct VkList {
+    id: PoolId,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
-    key: PoolKey,
-    /// High-water estimate of command-stream bytes recorded into this pool
-    /// since it was created or last trimmed with `RELEASE_RESOURCES`.
-    peak_bytes: u64,
-    /// Whether `vkBeginCommandBuffer` has been called on `cmd` since the pool
-    /// was created or last reset (so a freshly created or already-reset pooled
-    /// list can skip a redundant `vkResetCommandPool` on its first `begin`).
-    needs_reset: bool,
 }
 
 /// Host submission ordering and non-pool deferred retirement state.
@@ -651,7 +635,7 @@ struct VkList {
 ///
 /// Command list lookups, per-list locking, list state and resource liveness
 /// checks, submit-array construction, fence counter pre-queries, `mark_submitted`,
-/// command pool caching/resetting, and Vulkan object destruction all run outside
+/// command pool reuse, and Vulkan object destruction all run outside
 /// this lock.
 struct Submission {
     commands: Commands<VkList, Arc<OwnedSemaphore>>,
@@ -980,8 +964,7 @@ impl VkHost {
         let threads = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(2);
-        let pool_cache_limits =
-            PoolCacheLimits::from_device(&memory, device.unified_memory, threads);
+        let pool_limits = PoolCacheLimits::from_device(&memory, device.unified_memory, threads);
         let queue_lock = Arc::new(Mutex::new(()));
         let binder = match context.bind_queue {
             Some(queue) if sparse_memory_type.is_some() => {
@@ -1041,10 +1024,7 @@ impl VkHost {
             swapchains: RwLock::new(Swapchains::new()),
             queue_lock,
             lists: RwLock::new(Registry::new()),
-            pool_cache_limits,
-            command_pools: Mutex::new(CommandPoolCache::new(pool_cache_limits)),
-            pool_counters: PoolCounters::default(),
-            command_pools_min_in_flight: AtomicU64::new(u64::MAX),
+            command_pools: SharedPools::new(pool_limits),
             other_retired_min: AtomicU64::new(u64::MAX),
             roots: RwLock::new(Roots::new()),
             heaps: RwLock::new(Heaps::new()),
@@ -1190,10 +1170,7 @@ impl HostGpu for VkHost {
         let (gs_count, gs_bytes) = rect_list_gs_cache_stats(&self.rect_list_gs_cache);
         stats.cached_shader_modules = gs_count;
         stats.cached_shader_module_spirv_bytes = gs_bytes;
-        // Counted and let go before the pool cache, the leaf lock.
-        let held = self.lists_read().len() as u64;
-        self.pool_counters
-            .report(&self.command_pools_lock(), held, &mut stats);
+        self.command_pools.report(&mut stats);
         Some(stats)
     }
 

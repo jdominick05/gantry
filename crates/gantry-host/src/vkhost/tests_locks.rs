@@ -22,7 +22,7 @@ use gantry_host_api::resource::{
 use gantry_host_api::{CommandListId, GpuError, HostGpu, HostMemoryStats};
 
 use super::heaps::buffer_record;
-use super::pool_cache::{PoolCacheLimits, PoolKey, CMD_BASE_BYTES, POOL_BASE_BYTES};
+use super::pool_cache::{PoolCacheLimits, CMD_BASE_BYTES, POOL_RETIRE_BYTES};
 use super::tables::{lock_list, write_set};
 use super::{A8Hook, VkHost, VkTexture};
 use crate::context::{validation_errors, Context};
@@ -987,6 +987,10 @@ fn memory_stats_return_to_baseline_after_create_destroy_and_failed_creations() {
         command_pools_cached: baseline.command_pools_cached,
         command_pools_created: baseline.command_pools_created,
         command_pools_reused: baseline.command_pools_reused,
+        command_pools_peak: baseline.command_pools_peak,
+        command_buffers_live: baseline.command_buffers_live,
+        command_buffers_peak: baseline.command_buffers_peak,
+        command_lists_recording_peak: baseline.command_lists_recording_peak,
         ..end
     };
     assert_eq!(end, baseline);
@@ -1095,14 +1099,14 @@ fn raw_pool_of(host: &VkHost, list: CommandListId) -> vk::CommandPool {
     entry.list.payload.pool
 }
 
-fn peak_bytes_of(host: &VkHost, list: CommandListId) -> u64 {
-    let entry_arc = host.list_entry(list).expect("live command list");
-    let entry = lock_list(&entry_arc);
-    entry.list.payload.peak_bytes
+/// Wait for the device, so that the host has seen every earlier submission
+/// complete and has taken back what waited for it.
+fn catch_up(host: &VkHost) {
+    host.wait_idle().unwrap();
 }
 
 #[test]
-fn command_pool_is_reused_after_completion_and_never_before() {
+fn a_pool_is_shared_once_a_list_ends_and_its_buffers_wait_for_the_gpu() {
     let Some((host, _device)) = host() else {
         return;
     };
@@ -1122,102 +1126,78 @@ fn command_pool_is_reused_after_completion_and_never_before() {
     let mut map = host.map_buffer(src, 0, 16).unwrap();
     map.write(0, &pattern).unwrap();
     host.unmap_buffer(map);
-
     let copy = BufferCopy::new(BufferRange::new(src, 0, 16), dst, 0);
-    let copy_key = PoolKey::List {
-        family: host.context.family,
-        kind: CommandListKind::Copy,
-    };
 
-    // Submit `list1` gated behind `gate`, then destroy it while still in flight.
+    // Submit `first` behind `gate`, then destroy it while it is still pending.
     let gate = host.create_fence(0).unwrap();
     let done = host.create_fence(0).unwrap();
     let gate_sem = host.fences_read().fence(gate).unwrap();
     host.fences_write().schedule_for_test(gate, 1);
-
-    let list1 = host.create_command_list(CommandListKind::Copy).unwrap();
-    let pool1 = raw_pool_of(&host, list1);
-    host.begin_command_list(list1).unwrap();
-    host.copy_buffer(list1, &copy).unwrap();
-    host.end_command_list(list1).unwrap();
+    let first = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(first).unwrap();
+    let pool = raw_pool_of(&host, first);
+    host.copy_buffer(first, &copy).unwrap();
+    host.end_command_list(first).unwrap();
     host.submit(
-        &SubmitDesc::new(&[list1])
+        &SubmitDesc::new(&[first])
             .waiting_on(gate, 1)
             .signalling(done, 1),
     )
     .unwrap();
+    host.destroy_command_list(first);
 
-    // Destroying an in-flight list invalidates its handle immediately while
-    // keeping its pool alive in `in_flight` until the GPU finishes.
-    host.destroy_command_list(list1);
-    assert_eq!(host.begin_command_list(list1), Err(GpuError::InvalidHandle));
-    assert_eq!(host.command_pools_lock().in_flight_count(), 1);
-    assert_eq!(host.command_pools_lock().ready_count(), 0);
-
-    // Creating a new list of the same kind BEFORE completion must NOT reuse `pool1`.
-    let list2 = host.create_command_list(CommandListKind::Copy).unwrap();
-    let pool2 = raw_pool_of(&host, list2);
-    assert_ne!(pool2, pool1, "in-flight pool must never be reused early");
-    assert_eq!(host.command_pools_lock().in_flight_count(), 1);
+    // The next list records into the same pool while that buffer is pending.
+    let second = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(second).unwrap();
+    assert_eq!(raw_pool_of(&host, second), pool);
+    host.copy_buffer(second, &copy).unwrap();
+    host.end_command_list(second).unwrap();
     assert_eq!(validation_errors() - before, 0);
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_created - start.command_pools_created, 1);
+    assert_eq!(stats.command_buffers_live - start.command_buffers_live, 2);
 
-    // Let `list1` complete on the GPU.
     let signal_info = vk::SemaphoreSignalInfo::default()
         .semaphore(gate_sem.raw())
         .value(1);
     unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
     drop(gate_sem);
-    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
-
-    // The next Copy list now reclaims and reuses `pool1`.
-    let list3 = host.create_command_list(CommandListKind::Copy).unwrap();
-    let pool3 = raw_pool_of(&host, list3);
-    assert_eq!(pool3, pool1, "finished pool must be reused for same kind");
-    assert_eq!(host.command_pools_lock().in_flight_count(), 0);
-
-    // Record and run a copy through the reused pool and check readback.
-    host.begin_command_list(list3).unwrap();
-    host.copy_buffer(list3, &copy).unwrap();
-    host.end_command_list(list3).unwrap();
-    host.submit(&SubmitDesc::new(&[list3]).signalling(done, 2))
+    host.submit(&SubmitDesc::new(&[second]).signalling(done, 2))
         .unwrap();
     host.wait_fence(done, 2, Some(10_000_000_000)).unwrap();
+    catch_up(&host);
 
+    // Both buffers have completed: the pool's next owner frees them.
+    host.begin_command_list(second).unwrap();
+    assert_eq!(raw_pool_of(&host, second), pool);
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_buffers_live - start.command_buffers_live, 1);
+
+    // Another kind, and a list recording at the same time, have their own.
+    let graphics = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(graphics).unwrap();
+    assert_ne!(raw_pool_of(&host, graphics), pool);
+    let other = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(other).unwrap();
+    assert_ne!(raw_pool_of(&host, other), pool);
+
+    host.copy_buffer(second, &copy).unwrap();
+    host.end_command_list(second).unwrap();
+    host.submit(&SubmitDesc::new(&[second]).signalling(done, 3))
+        .unwrap();
+    host.wait_fence(done, 3, Some(10_000_000_000)).unwrap();
     let mut readback = [0u8; 16];
     let mut map = host.map_buffer(dst, 0, 16).unwrap();
     map.read(0, &mut readback).unwrap();
     host.unmap_buffer(map);
     assert_eq!(readback, pattern);
 
-    // Destroying finished `list3` returns `pool1` to the Copy ready bucket.
-    host.destroy_command_list(list3);
-    assert_eq!(host.command_pools_lock().ready_count_for(copy_key), 1);
-
-    // A Graphics list must NOT take a pool from the Copy bucket.
-    let gfx = host.create_command_list(CommandListKind::Graphics).unwrap();
-    let pool_gfx = raw_pool_of(&host, gfx);
-    assert_ne!(pool_gfx, pool1);
-    assert_eq!(host.command_pools_lock().ready_count_for(copy_key), 1);
-
-    // Another Copy list pops `pool1` right back out of the Copy bucket.
-    let list4 = host.create_command_list(CommandListKind::Copy).unwrap();
-    assert_eq!(raw_pool_of(&host, list4), pool1);
-    assert_eq!(host.command_pools_lock().ready_count_for(copy_key), 0);
-
-    // Lists 1, 2 and the graphics list made a pool each; 3 and 4 took the first.
+    host.destroy_command_list(other);
+    host.destroy_command_list(graphics);
+    host.destroy_command_list(second);
     let stats = host.memory_stats().unwrap();
-    assert_eq!(stats.command_pools_created - start.command_pools_created, 3);
-    assert_eq!(stats.live_command_pools - start.live_command_pools, 3);
-    assert_eq!(stats.command_pools_reused - start.command_pools_reused, 2);
-    assert_eq!(stats.command_pools_in_flight, 0);
-    assert_eq!(
-        stats.command_pools_cached,
-        host.command_pools_lock().ready_count() as u64
-    );
-
-    host.destroy_command_list(list4);
-    host.destroy_command_list(gfx);
-    host.destroy_command_list(list2);
+    assert_eq!(stats.command_pools_held, 0);
+    assert_pools_add_up(&stats);
     host.destroy_fence(done);
     host.destroy_fence(gate);
     host.destroy_buffer(dst);
@@ -1227,73 +1207,63 @@ fn command_pool_is_reused_after_completion_and_never_before() {
 }
 
 #[test]
-fn command_pool_cache_count_and_large_list_bounds_hold() {
-    if std::env::var("GANTRY_VKHOST_CONFORMANCE").as_deref() != Ok("1") {
-        println!("SKIPPED: GANTRY_VKHOST_CONFORMANCE is not 1; the lock tests did not run");
+fn a_list_begun_on_one_thread_is_ended_on_another() {
+    let Some((host, _device)) = host() else {
         return;
-    }
-    let device = std::env::var("GANTRY_VKHOST_DEVICE")
-        .ok()
-        .map(|index| index.parse().expect("GANTRY_VKHOST_DEVICE is an index"))
-        .or(Some(0));
-    let _guard = DEVICE_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    };
     let before = validation_errors();
-    let context = Context::new(true, device, None).expect("a headless Vulkan device");
-    let mut host = VkHost::new(context).expect("a VkHost");
+    let list = host.create_command_list(CommandListKind::Copy).unwrap();
+    let done = host.create_fence(0).unwrap();
+    for round in 1..=8 {
+        let begins = Arc::clone(&host);
+        finishes("begin", move || begins.begin_command_list(list)).unwrap();
+        let ends = Arc::clone(&host);
+        finishes("end", move || ends.end_command_list(list)).unwrap();
+        host.submit(&SubmitDesc::new(&[list]).signalling(done, round))
+            .unwrap();
+    }
+    host.wait_fence(done, 8, Some(10_000_000_000)).unwrap();
+    host.destroy_command_list(list);
+    host.destroy_fence(done);
+    assert_eq!(host.memory_stats().unwrap().command_pools_held, 0);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
 
+#[test]
+fn idle_pools_are_bounded_and_a_long_list_retires_its_pool() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
     let custom = PoolCacheLimits {
-        max_per_bucket: 3,
+        max_per_bucket: 2,
         max_internal: 1,
         max_total_pools: 4,
-        max_total_bytes: 4 * POOL_BASE_BYTES,
-        trim_bytes: 4 * CMD_BASE_BYTES,
         discard_bytes: 16 * CMD_BASE_BYTES,
+        retire_bytes: POOL_RETIRE_BYTES,
     };
-    host.pool_cache_limits = custom;
-    host.command_pools_lock().set_limits(custom);
+    host.command_pools.set_limits(custom);
 
-    let copy_key = PoolKey::List {
-        family: host.context.family,
-        kind: CommandListKind::Copy,
-    };
-    let gfx_key = PoolKey::List {
-        family: host.context.family,
-        kind: CommandListKind::Graphics,
-    };
-
-    // 1. Per-bucket count bound holds when many idle Copy lists are destroyed.
-    let copy_lists: Vec<_> = (0..8)
-        .map(|_| host.create_command_list(CommandListKind::Copy).unwrap())
+    // Five lists recording at once have five pools; two are kept.
+    let lists: Vec<_> = (0..5)
+        .map(|_| {
+            let list = host.create_command_list(CommandListKind::Copy).unwrap();
+            host.begin_command_list(list).unwrap();
+            list
+        })
         .collect();
-    for list in copy_lists {
+    assert_eq!(host.memory_stats().unwrap().command_pools_held, 5);
+    for &list in &lists {
+        host.end_command_list(list).unwrap();
+    }
+    for list in lists {
         host.destroy_command_list(list);
     }
-    {
-        let cache = host.command_pools_lock();
-        assert_eq!(cache.ready_count_for(copy_key), custom.max_per_bucket);
-        assert!(cache.ready_count() <= custom.max_total_pools);
-        assert!(cache.ready_bytes() <= custom.max_total_bytes);
-    }
-
-    // 2. Global count & byte bounds hold across multiple kinds.
-    let gfx_lists: Vec<_> = (0..5)
-        .map(|_| host.create_command_list(CommandListKind::Graphics).unwrap())
-        .collect();
-    for list in gfx_lists {
-        host.destroy_command_list(list);
-    }
-    {
-        let cache = host.command_pools_lock();
-        assert_eq!(cache.ready_count_for(gfx_key), custom.max_per_bucket);
-        assert!(cache.ready_count() <= custom.max_total_pools);
-        assert!(cache.ready_bytes() <= custom.max_total_bytes);
-    }
-
-    // Drain ready pools so the trim and discard checks run on an empty bucket.
-    host.drain_ready_command_pools();
-    assert_eq!(host.command_pools_lock().ready_count(), 0);
+    catch_up(&host);
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_cached, 2);
+    assert_eq!(stats.live_command_pools, 2);
 
     let src = host
         .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
@@ -1301,55 +1271,24 @@ fn command_pool_cache_count_and_large_list_bounds_hold() {
     let dst = host
         .create_buffer(&BufferDesc::new(256, BufferUsage::STAGING).in_memory(MemoryClass::Device))
         .unwrap();
-    // Each copy of a list writes its own bytes, so none needs a barrier.
-    let copy = |index: u64| BufferCopy::new(BufferRange::new(src, 0, 8), dst, index * 8);
-    let fence = host.create_fence(0).unwrap();
-
-    // 3. Medium list (>= trim_bytes, < discard_bytes): trimmed on recycle, kept
-    //    in cache with peak_bytes reset to 0.
-    let med = host.create_command_list(CommandListKind::Copy).unwrap();
-    let med_pool = raw_pool_of(&host, med);
-    host.begin_command_list(med).unwrap();
-    for index in 0..6 {
-        host.copy_buffer(med, &copy(index)).unwrap();
-    }
-    host.end_command_list(med).unwrap();
-    host.submit(&SubmitDesc::new(&[med]).signalling(fence, 1))
-        .unwrap();
-    host.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
-    host.destroy_command_list(med);
-    assert_eq!(host.command_pools_lock().ready_count_for(copy_key), 1);
-
-    let reused_med = host.create_command_list(CommandListKind::Copy).unwrap();
-    assert_eq!(raw_pool_of(&host, reused_med), med_pool);
-    assert_eq!(peak_bytes_of(&host, reused_med), 0);
-    host.begin_command_list(reused_med).unwrap();
-    host.copy_buffer(reused_med, &copy(6)).unwrap();
-    host.end_command_list(reused_med).unwrap();
-    host.submit(&SubmitDesc::new(&[reused_med]).signalling(fence, 2))
-        .unwrap();
-    host.wait_fence(fence, 2, Some(10_000_000_000)).unwrap();
-    host.destroy_command_list(reused_med);
-    host.drain_ready_command_pools();
-
-    // 4. Very large list (>= discard_bytes): destroyed outright rather than kept.
+    // A very long list: its pool is handed out no more, and goes once the list
+    // has run.
     let big = host.create_command_list(CommandListKind::Copy).unwrap();
     host.begin_command_list(big).unwrap();
-    for index in 7..27 {
-        host.copy_buffer(big, &copy(index)).unwrap();
+    for index in 0..20 {
+        // Each copy writes its own bytes, so none needs a barrier.
+        let copy = BufferCopy::new(BufferRange::new(src, 0, 8), dst, index * 8);
+        host.copy_buffer(big, &copy).unwrap();
     }
     host.end_command_list(big).unwrap();
-    host.submit(&SubmitDesc::new(&[big]).signalling(fence, 3))
-        .unwrap();
-    host.wait_fence(fence, 3, Some(10_000_000_000)).unwrap();
-    host.destroy_command_list(big);
-    assert_eq!(
-        host.command_pools_lock().ready_count_for(copy_key),
-        0,
-        "oversized pool must be destroyed rather than cached"
-    );
+    assert_eq!(host.memory_stats().unwrap().command_pools_in_flight, 1);
+    host.submit(&SubmitDesc::new(&[big])).unwrap();
+    catch_up(&host);
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_in_flight, 0);
+    assert_eq!(stats.live_command_pools, 1);
 
-    host.destroy_fence(fence);
+    host.destroy_command_list(big);
     host.destroy_buffer(dst);
     host.destroy_buffer(src);
     drop(host);
@@ -1552,13 +1491,14 @@ fn many_threads_create_record_submit_and_destroy_lists_concurrently() {
         handle.join().unwrap();
     }
     host.wait_idle().unwrap();
-    {
-        let cache = host.command_pools_lock();
-        let limits = cache.limits();
-        assert!(cache.ready_count() <= limits.max_total_pools);
-        assert!(cache.ready_bytes() <= limits.max_total_bytes);
-        assert_eq!(cache.in_flight_count(), 0);
-    }
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_held, 0);
+    assert!(stats.live_command_pools <= THREADS as u64, "{stats:?}");
+    assert!(
+        stats.command_lists_recording_peak <= THREADS as u64,
+        "{stats:?}"
+    );
+    assert_pools_add_up(&stats);
 
     drop(host);
     assert_eq!(validation_errors() - before, 0);
@@ -1752,16 +1692,20 @@ fn command_pool_cache_releases_everything_on_device_loss() {
     };
     let before = validation_errors();
 
-    // Populate the ready cache with idle pools.
+    // Three idle pools.
     let idle_lists: Vec<_> = (0..3)
-        .map(|_| host.create_command_list(CommandListKind::Copy).unwrap())
+        .map(|_| {
+            let list = host.create_command_list(CommandListKind::Copy).unwrap();
+            host.begin_command_list(list).unwrap();
+            list
+        })
         .collect();
     for list in idle_lists {
         host.destroy_command_list(list);
     }
-    assert_eq!(host.command_pools_lock().ready_count(), 3);
+    assert_eq!(host.memory_stats().unwrap().command_pools_cached, 3);
 
-    // Also keep one destroyed list in flight behind a gated fence.
+    // One of them holds a buffer that is pending behind a gated fence.
     let gate = host.create_fence(0).unwrap();
     let done = host.create_fence(0).unwrap();
     let gate_sem = host.fences_read().fence(gate).unwrap();
@@ -1777,35 +1721,29 @@ fn command_pool_cache_releases_everything_on_device_loss() {
     )
     .unwrap();
     host.destroy_command_list(busy);
-    assert_eq!(host.command_pools_lock().in_flight_count(), 1);
-    assert!(host.command_pools_lock().ready_count() > 0);
+    assert_eq!(host.memory_stats().unwrap().command_pools_cached, 3);
 
     // Trigger the device-lost transition without calling `vkGetDeviceFaultInfoEXT`
     // on a live device (which violates `VUID-vkGetDeviceFaultInfoEXT-device-07336`):
-    // all idle cached pools must be released immediately, while the in-flight pool
-    // stays retired until its submission completes or `Drop` waits for idle.
+    // the pools with nothing pending go at once, while the other stays until its
+    // submission completes or `Drop` waits for idle.
     assert_eq!(
         super::device::vk_error(vk::Result::ERROR_DEVICE_LOST),
         GpuError::DeviceLost
     );
     assert!(host.mark_device_lost());
     assert!(!host.mark_device_lost());
-    assert_eq!(
-        host.command_pools_lock().ready_count(),
-        0,
-        "idle cached pools must be released immediately on device loss"
-    );
-    assert_eq!(
-        host.command_pools_lock().in_flight_count(),
-        1,
-        "in-flight pool must remain retired until completion or teardown"
-    );
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_cached, 0);
+    assert_eq!(stats.live_command_pools, 1);
+    assert_eq!(stats.command_pools_in_flight, 1);
     assert_eq!(validation_errors() - before, 0);
 
-    // Any list destroyed after device loss is released immediately, not cached.
+    // A pool of a list begun after device loss is not kept.
     let after = host.create_command_list(CommandListKind::Copy).unwrap();
+    host.begin_command_list(after).unwrap();
     host.destroy_command_list(after);
-    assert_eq!(host.command_pools_lock().ready_count(), 0);
+    assert_eq!(host.memory_stats().unwrap().command_pools_cached, 0);
 
     // Unblock the real device so teardown finishes cleanly with zero errors.
     let signal_info = vk::SemaphoreSignalInfo::default()
@@ -1815,8 +1753,7 @@ fn command_pool_cache_releases_everything_on_device_loss() {
     drop(gate_sem);
     host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
     host.wait_idle().unwrap();
-    assert_eq!(host.command_pools_lock().ready_count(), 0);
-    assert_eq!(host.command_pools_lock().in_flight_count(), 0);
+    assert_eq!(host.memory_stats().unwrap().live_command_pools, 0);
 
     host.destroy_fence(done);
     host.destroy_fence(gate);
@@ -1839,7 +1776,7 @@ fn a_burst_of_lists_comes_back_down_to_the_cache_bound() {
         return;
     };
     let before = validation_errors();
-    let burst = 4 * host.pool_cache_limits.max_total_pools.max(1);
+    let burst = 4 * host.command_pools.limits().max_total_pools.max(1);
     let gate = host.create_fence(0).unwrap();
     let done = host.create_fence(0).unwrap();
     let gate_sem = host.fences_read().fence(gate).unwrap();
@@ -1849,27 +1786,28 @@ fn a_burst_of_lists_comes_back_down_to_the_cache_bound() {
         .map(|_| {
             let list = host.create_command_list(CommandListKind::Copy).unwrap();
             host.begin_command_list(list).unwrap();
-            host.end_command_list(list).unwrap();
             list
         })
         .collect();
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_pools_held, burst as u64);
+    assert_pools_add_up(&stats);
+    for &list in &lists {
+        host.end_command_list(list).unwrap();
+    }
     host.submit(
         &SubmitDesc::new(&lists)
             .waiting_on(gate, 1)
             .signalling(done, 1),
     )
     .unwrap();
-    let stats = host.memory_stats().unwrap();
-    assert_eq!(stats.command_pools_held, burst as u64);
-    assert_pools_add_up(&stats);
-
-    // Destroyed before the GPU has run them: their pools wait for it.
+    // Destroyed before the GPU has run them: the pools over the bound wait.
     for list in lists {
         host.destroy_command_list(list);
     }
     let stats = host.memory_stats().unwrap();
     assert_eq!(stats.command_pools_held, 0);
-    assert_eq!(stats.command_pools_in_flight, burst as u64);
+    assert!(stats.command_pools_in_flight > 0, "{stats:?}");
     assert_pools_add_up(&stats);
 
     let signal_info = vk::SemaphoreSignalInfo::default()
@@ -1887,7 +1825,7 @@ fn a_burst_of_lists_comes_back_down_to_the_cache_bound() {
     let stats = host.memory_stats().unwrap();
     assert_eq!(stats.command_pools_in_flight, 0);
     assert!(
-        stats.live_command_pools <= host.pool_cache_limits.max_total_pools as u64,
+        stats.live_command_pools <= host.command_pools.limits().max_total_pools as u64,
         "{stats:?}"
     );
     assert_pools_add_up(&stats);

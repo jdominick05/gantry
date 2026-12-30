@@ -18,9 +18,8 @@
 //!   [`Commands::submitted`] commits it only after `vkQueueSubmit2` succeeded.
 //! - A list or fence destroyed while a submission may still use it is retired
 //!   against that submission's host-timeline value instead of being released.
-//!   So is the pool of a list begun again while its last submission may still
-//!   run: [`Commands::to_begin`] picks a fresh pool then, so `begin` never
-//!   blocks and never resets a pool the GPU can still read.
+//!   `begin` gives a list a new payload, so it never blocks on the last one's
+//!   submission.
 //!
 //! The copy and barrier checks are here too: they are the neutral rules, in
 //! `MockHost`'s order and categories, that run before anything is recorded.
@@ -163,14 +162,6 @@ struct RegistrySlot<T> {
 }
 
 impl<K, T> Registry<K, T> {
-    /// The number of values held.
-    pub(crate) fn len(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| slot.value.is_some())
-            .count()
-    }
-
     pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),
@@ -316,17 +307,6 @@ pub(crate) struct Fence<S> {
     pub(crate) last_use: u64,
 }
 
-/// How `begin` gets a command buffer to record into.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Begin<P> {
-    /// The list's last submission has completed, or there was none: reset
-    /// and reuse its own pool.
-    Reuse(P),
-    /// Its last submission may still run, so its pool must not be reset:
-    /// record into a fresh pool and retire the old one against it.
-    Fresh,
-}
-
 /// A payload whose release waits for a submission.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Retired<P, S> {
@@ -369,25 +349,18 @@ impl<P: Copy> List<P> {
         self.draw.pass.is_some()
     }
 
-    pub(crate) fn to_begin(&self, completed: u64) -> GpuResult<Begin<P>> {
+    /// Whether `begin` may open the list.
+    pub(crate) fn to_begin(&self) -> GpuResult<()> {
         if self.state != ListState::Closed {
             return Err(GpuError::InvalidArgument("command list is already open"));
         }
-        Ok(if self.submitted <= completed {
-            Begin::Reuse(self.payload)
-        } else {
-            Begin::Fresh
-        })
+        Ok(())
     }
 
-    pub(crate) fn begun(&mut self, fresh: Option<P>) -> Option<(u64, P)> {
-        let retired = fresh.map(|payload| {
-            let old = std::mem::replace(&mut self.payload, payload);
-            let submitted = self.submitted;
-            // The new pool has never been submitted.
-            self.submitted = 0;
-            (submitted, old)
-        });
+    /// The list records into `payload`, which no submission has run.
+    pub(crate) fn begun(&mut self, payload: P) {
+        self.payload = payload;
+        self.submitted = 0;
         self.state = ListState::Recording;
         self.recorded_bytes = 0;
         self.used.clear();
@@ -398,7 +371,6 @@ impl<P: Copy> List<P> {
         self.verified_range_epoch.store(0, Ordering::Relaxed);
         self.root = RootState::default();
         self.draw = DrawState::default();
-        retired
     }
 
     #[inline]
@@ -662,23 +634,17 @@ impl<P: Copy, S: Clone> Commands<P, S> {
         }
     }
 
-    /// How `begin` may open a closed list without blocking, given the
-    /// host-timeline value the GPU has `completed`.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn to_begin(&self, list: CommandListId, completed: u64) -> GpuResult<Begin<P>> {
-        self.lists.get(list)?.to_begin(completed)
+    pub(crate) fn to_begin(&self, list: CommandListId) -> GpuResult<()> {
+        self.lists.get(list)?.to_begin()
     }
 
-    /// `begin` opened the list: its own command buffer after a reset
-    /// (`fresh` is `None`), or `fresh`, which replaces the payload while the
-    /// old one is retired against the list's last submission. Called under
-    /// the same lock as the [`Commands::to_begin`] that allowed it.
+    /// `begin` opened the list on `payload`, or on the one it had. Called
+    /// under the same lock as the [`Commands::to_begin`] that allowed it.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn begun(&mut self, list: CommandListId, fresh: Option<P>) {
+    pub(crate) fn begun(&mut self, list: CommandListId, payload: Option<P>) {
         if let Ok(entry) = self.lists.get_mut(list) {
-            if let Some((submitted, old)) = entry.begun(fresh) {
-                self.retired.push((submitted, Retired::List(old)));
-            }
+            entry.begun(payload.unwrap_or(entry.payload));
         }
     }
 

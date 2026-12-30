@@ -1008,6 +1008,10 @@ fn host_memory_stats_totals_and_disjointness_rules() {
         command_pools_cached: 1,
         command_pools_created: 9,
         command_pools_reused: 30,
+        command_pools_peak: 6,
+        command_buffers_live: 8,
+        command_buffers_peak: 12,
+        command_lists_recording_peak: 3,
     };
 
     assert_eq!(stats.kind_stats(MemoryClass::Device), stats.device);

@@ -677,9 +677,7 @@ fn vkhost_is_an_object_safe_send_sync_host() {
 
 // ── command lists, fences and submission (#155) ─────────────────────────────
 
-use super::commands::{
-    buffer_state, Begin, Fences, ListState, Plan, Registry, SignalPath, NOT_RECORDING,
-};
+use super::commands::{buffer_state, Fences, ListState, Plan, Registry, SignalPath, NOT_RECORDING};
 use crate::barriers::ResourceState as VkState;
 use gantry_host_api::command::BufferRange;
 use gantry_host_api::handle::CommandListTag;
@@ -928,18 +926,18 @@ fn a_list_records_only_between_begin_and_end() {
 
     // A new list is closed: it records nothing until it is begun.
     assert_eq!(commands.recording(list, live), Err(NOT_RECORDING));
-    assert_eq!(commands.to_begin(list, 0), Ok(Begin::Reuse("list")));
+    assert_eq!(commands.to_begin(list), Ok(()));
     commands.begun(list, None);
     assert_eq!(commands.list(list).unwrap().state, ListState::Recording);
     assert_eq!(commands.recording(list, live), Ok("list"));
     // A second begin is refused while it records.
-    assert_eq!(commands.to_begin(list, 0), Err(ALREADY_OPEN));
+    assert_eq!(commands.to_begin(list), Err(ALREADY_OPEN));
 
     // Ended and not submitted: neither open for recording nor for a begin.
     commands.ended(list, true);
     assert_eq!(commands.list(list).unwrap().state, ListState::Ready);
     assert_eq!(commands.recording(list, live), Err(NOT_RECORDING));
-    assert_eq!(commands.to_begin(list, 0), Err(ALREADY_OPEN));
+    assert_eq!(commands.to_begin(list), Err(ALREADY_OPEN));
 
     // Reset discards the recording from any state.
     assert_eq!(commands.reset(list), Ok(()));
@@ -959,24 +957,18 @@ fn a_list_records_only_between_begin_and_end() {
 
     // A destroyed id is refused everywhere, also after its slot is reused.
     assert_eq!(commands.destroy_list(list, 0), Some("list"));
-    assert_eq!(
-        commands.to_begin(list, 0).err(),
-        Some(GpuError::InvalidHandle)
-    );
+    assert_eq!(commands.to_begin(list).err(), Some(GpuError::InvalidHandle));
     assert_eq!(commands.recording(list, live), Err(GpuError::InvalidHandle));
     assert_eq!(commands.reset(list), Err(GpuError::InvalidHandle));
     assert_eq!(commands.destroy_list(list, 0), None);
     let reused = commands.create_list("reused", CommandListKind::Copy);
     assert_eq!(reused.index(), list.index());
-    assert_eq!(
-        commands.to_begin(list, 0).err(),
-        Some(GpuError::InvalidHandle)
-    );
+    assert_eq!(commands.to_begin(list).err(), Some(GpuError::InvalidHandle));
     assert_eq!(
         plan_at(&commands, &SubmitDesc::new(&[list]), 0),
         Err(GpuError::InvalidHandle)
     );
-    assert_eq!(commands.to_begin(reused, 0), Ok(Begin::Reuse("reused")));
+    assert_eq!(commands.to_begin(reused), Ok(()));
 }
 
 #[test]
@@ -1195,13 +1187,12 @@ fn an_accepted_submission_closes_its_lists_and_schedules_its_signal() {
     let entry = fences.fence_entry(fence).unwrap();
     assert_eq!((entry.scheduled, entry.last_use), (6, 1));
 
-    // The submission consumed the lists; a begin while it runs records into
-    // a fresh pool.
+    // The submission consumed the lists, which can begin again at once.
     assert_eq!(
         plan_with(&commands, &fences, &SubmitDesc::new(&[first]), 6),
         Err(NOT_CLOSED)
     );
-    assert_eq!(commands.to_begin(first, 0), Ok(Begin::Fresh));
+    assert_eq!(commands.to_begin(first), Ok(()));
 
     // A later submission may wait for the scheduled value: the queue waits
     // while the counter is below it, and not once it is reached.
@@ -1231,50 +1222,26 @@ fn an_accepted_submission_closes_its_lists_and_schedules_its_signal() {
 }
 
 #[test]
-fn begin_reuses_an_idle_pool_and_replaces_one_still_in_flight() {
+fn a_begin_takes_a_payload_no_submission_has_run() {
     let mut commands = TestCommands::new();
-    // Never submitted: its own pool is reset and reused.
-    let new = commands.create_list("new", CommandListKind::Copy);
-    assert_eq!(commands.to_begin(new, 0), Ok(Begin::Reuse("new")));
-
     let list = ready_list(&mut commands, "first");
     commands.submitted(&SubmitDesc::new(&[list]), 3);
-    // Submission 3 has completed: reuse.
-    assert_eq!(commands.to_begin(list, 3), Ok(Begin::Reuse("first")));
-    assert_eq!(commands.to_begin(list, 7), Ok(Begin::Reuse("first")));
-    // It may still run: a fresh pool, never a reset of the old one.
-    assert_eq!(commands.to_begin(list, 2), Ok(Begin::Fresh));
+    assert_eq!(commands.to_begin(list), Ok(()));
     commands.begun(list, Some("second"));
     let entry = commands.list(list).unwrap();
     assert_eq!(
         (entry.payload, entry.state, entry.submitted),
         ("second", ListState::Recording, 0)
     );
-    // The old pool is released only once submission 3 completes.
-    assert!(commands.due(2).is_empty());
-    assert_eq!(commands.due(3), [Retired::List("first")]);
-
-    // The fresh pool records, ends and submits like the old one, and can be
-    // replaced in turn.
-    commands.ended(list, true);
-    assert_eq!(
-        plan_at(&commands, &SubmitDesc::new(&[list]), 0).map(|plan| plan.lists),
-        Ok(vec!["second"])
-    );
-    commands.submitted(&SubmitDesc::new(&[list]), 4);
-    assert_eq!(commands.to_begin(list, 3), Ok(Begin::Fresh));
-    commands.begun(list, Some("third"));
-    // The newest pool was never submitted, so destroying the list releases
-    // it at once; the one it replaced still waits for submission 4.
-    assert_eq!(commands.destroy_list(list, 3), Some("third"));
-    assert!(commands.due(3).is_empty());
-    assert_eq!(commands.due(4), [Retired::List("second")]);
+    // Nothing of the list waits for submission 3, so destroying it gives the
+    // new payload back at once.
+    assert!(commands.due(u64::MAX).is_empty());
+    assert_eq!(commands.destroy_list(list, 0), Some("second"));
 
     // A refused begin replaces nothing.
     let open = commands.create_list("open", CommandListKind::Copy);
     commands.begun(open, None);
-    assert_eq!(commands.to_begin(open, 0), Err(ALREADY_OPEN));
-    assert!(commands.due(u64::MAX).is_empty());
+    assert_eq!(commands.to_begin(open), Err(ALREADY_OPEN));
 }
 
 #[test]
@@ -1316,10 +1283,7 @@ fn destroyed_lists_and_fences_wait_for_their_last_submission() {
         None
     );
     // The ids are dead at once all the same.
-    assert_eq!(
-        commands.to_begin(busy, 0).err(),
-        Some(GpuError::InvalidHandle)
-    );
+    assert_eq!(commands.to_begin(busy).err(), Some(GpuError::InvalidHandle));
     assert_eq!(fences.fence(signalled), Err(GpuError::InvalidHandle));
 
     assert!(commands.due(3).is_empty());

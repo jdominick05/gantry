@@ -837,7 +837,7 @@ In addition, `timeline_semaphore` + `last_completed` allow lock-free completion 
 | 6 | `queries` (`RwLock`) | occlusion and timestamp `VkQueryPool`s | `vkCreateQueryPool` / `vkDestroyQueryPool` |
 | 7 | `buffers` (`RwLock`) | generational buffer table and address index | `import_host_buffer` / `map_buffer` / address lookups |
 | 8 | `textures` (`RwLock`) | textures and their views | `vkCreateImageView` / `vkDestroyImageView` |
-| 9 | `texture_set` / `clamp_dispatch` / `pipeline_layouts` / `command_pools` (`Mutex`) | set 0 backend, slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline; shared `VkPipelineLayout` cache; bounded reusable & in-flight `VkCommandPool` cache | `command_pools` performs no Vulkan calls while held; pool resets (`vkResetCommandPool` / `vkTrimCommandPool`) and destroys run outside all locks |
+| 9 | `texture_set` / `clamp_dispatch` / `pipeline_layouts` / `command_pools` (`Mutex`) | set 0 backend, slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline; shared `VkPipelineLayout` cache; the shared `VkCommandPool` set | `command_pools` performs no Vulkan calls while held; a pool has one owner, which frees and allocates its buffers |
 
 Consequences worth knowing before changing this code:
 
@@ -897,7 +897,10 @@ stateDiagram-v2
 
 `destroy_command_list` is accepted in every state and is not drawn.
 
-- A list is its own command pool and one primary command buffer.
+- A list is one primary command buffer of a shared command pool. It takes the
+  pool when it begins and gives it back when it ends; the buffer is finished
+  with once a submission runs it, or the list is reset or destroyed, and the
+  pool's next user frees it after the GPU has.
 - **`begin` never blocks.** `Commands::to_begin` compares the list's last
   submission value with the host timeline's completed value. If that submission
   has completed, the pool is reset and reused (`Begin::Reuse`). If it may still
