@@ -822,14 +822,14 @@ flowchart TB
     l0 --> l1 --> l2 --> l3 --> l3a --> l3b --> l4 --> l5 --> l6 --> l7 --> l8 --> l9
 ```
 
-In addition, `timeline_semaphore` + `last_completed` allow lock-free completion polling in `begin_command_list`, `destroy_command_list`, `acquire_vk_list` and `submit`, `texture_binder` (`TextureSetBinder`) binds set 0 lock-free during recording, and atomic invalidation counters (`destroy_epoch`, `buf_destroy_epoch`, `range_epoch`) let `verify_used` skip redundant `O(used)` scans in `O(1)`.
+In addition, `timeline_semaphore` + `last_completed` allow lock-free completion polling where a command pool is taken (`begin_command_list` and the host's own lists) and in `submit`, `texture_binder` (`TextureSetBinder`) binds set 0 lock-free during recording, and atomic invalidation counters (`destroy_epoch`, `buf_destroy_epoch`, `range_epoch`) let `verify_used` skip redundant `O(used)` scans in `O(1)`.
 
 | Level | Lock | Guards | Notes / Vulkan calls while held |
 |---|---|---|---|
 | 0 | `swapchains` (`RwLock`) | swapchain registry; the write lock is each swapchain's external synchronisation | `vkAcquireNextImageKHR`, `vkQueuePresentKHR` (taking `queue_lock`), `vkDeviceWaitIdle` on resize/destroy |
 | 1 | `lists` (`RwLock`) | `CommandListId` -> `Arc<Mutex<VkListEntry>>` map | dropped before acquiring Level 2 |
 | 2 | `VkListEntry` (`Mutex`) | per-list recording state, shadow roots, unsubmitted staging | all command buffer recording (`vkCmd*`); concurrent across distinct lists; above `submission` so `submit` validates lists outside `submission` |
-| 3 | `submission` (`Mutex`) | host timeline ordering, atomic fence planning/commit, queued initial texture transitions, retired fences/staging/views | `vkQueueSubmit2` (taking `queue_lock`), and `vkDeviceWaitIdle` in `wait_idle`; never held across list validation, pool resets, or object destruction |
+| 3 | `submission` (`Mutex`) | host timeline ordering, atomic fence planning/commit, queued initial texture transitions, retired fences/staging/views | `vkQueueSubmit2` (taking `queue_lock`), and `vkDeviceWaitIdle` in `wait_idle`; never held across list validation, resets of the callers' pools, or object destruction. The host's own pool for initial transitions is freed from and reset under it, keeping its memory |
 | 3a | `sparse` (`Mutex`) | reserved textures, tile pools, the mapping table and what is recorded for the next bind | no `vk*` queue call; `fences` and the bind thread's job list are taken under it |
 | 3b | `fences` (`RwLock`), `queue_lock` (`Mutex`) | the fence registry; the queue itself | `fences` is held for registry work only; `queue_lock` wraps each `vkQueue*` call and `vkDeviceWaitIdle` |
 | 4 | `roots` (`RwLock`) | root signatures and graphics/compute/mesh pipelines | pipeline/layout creation (`create_*_pipeline*`) |
@@ -837,11 +837,11 @@ In addition, `timeline_semaphore` + `last_completed` allow lock-free completion 
 | 6 | `queries` (`RwLock`) | occlusion and timestamp `VkQueryPool`s | `vkCreateQueryPool` / `vkDestroyQueryPool` |
 | 7 | `buffers` (`RwLock`) | generational buffer table and address index | `import_host_buffer` / `map_buffer` / address lookups |
 | 8 | `textures` (`RwLock`) | textures and their views | `vkCreateImageView` / `vkDestroyImageView` |
-| 9 | `texture_set` / `clamp_dispatch` / `pipeline_layouts` / `command_pools` (`Mutex`) | set 0 backend, slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline; shared `VkPipelineLayout` cache; bounded reusable & in-flight `VkCommandPool` cache | `command_pools` performs no Vulkan calls while held; pool resets (`vkResetCommandPool` / `vkTrimCommandPool`) and destroys run outside all locks |
+| 9 | `texture_set` / `clamp_dispatch` / `pipeline_layouts` / `command_pools` (`Mutex`) | set 0 backend, slot bookkeeping & scrub index; lazy GPU-counted indirect clamp pipeline; shared `VkPipelineLayout` cache; the shared `VkCommandPool` set | `command_pools` performs no Vulkan calls while held; a pool has one owner, which frees and allocates its buffers |
 
 Consequences worth knowing before changing this code:
 
-- **Concurrent recording and command-pool reuse scale across lists.** `create_command_list`, `begin_command_list`, `end_command_list`, `reset_command_list`, `destroy_command_list`, and recording calls never take `submission`. Completed pools are reset outside all locks and kept in `command_pools` by `(queue_family, CommandListKind)` up to device-derived count and estimated-memory limits (medium recordings are reset with `RELEASE_RESOURCES` + `vkTrimCommandPool`; very large recordings are destroyed outright; device loss immediately drains idle pools).
+- **Concurrent recording and command-pool reuse scale across lists.** `create_command_list`, `begin_command_list`, `end_command_list`, `reset_command_list`, `destroy_command_list`, and recording calls never take `submission`. A list takes a command pool of `(queue_family, CommandListKind)` from `command_pools` for as long as it records, and no two recording lists share one, so recording needs no lock. Idle pools are kept up to a small device-derived count; where one kind has all of it, it gives its oldest up to another. A pool is reset when its next owner finds it empty. Lists that follow each other need never leave it empty, so a pool that has recorded `POOL_DRAIN_BYTES` since it last was is taken by no list until the GPU has finished all of it. A pool is destroyed instead of reused after a very long list or beyond the idle count; device loss destroys the idle ones at once.
 - **`submit` holds `submission` only around queue ordering and fence commit.** List lookup, sorted per-list locking, `Ready`/liveness validation, submit-info construction, fence counter pre-queries, `mark_submitted`, pool reclamation, and deferred release all run outside `submission`.
 - **`queue_lock` is the queue lock; `submission` orders the host timeline.** Vulkan requires the queue (and `vkDeviceWaitIdle`) and each swapchain to be externally synchronised: `queue_lock` serialises every `vkQueue*` call, the `swapchains` write lock serialises a swapchain, and `submission` keeps host-timeline values reaching the queue in order. Present, resize and destroy drop `submission` around `vkQueuePresentKHR` and `vkDeviceWaitIdle`.
 - **`swapchains` sits above `submission`.** An acquire holds the registry write lock across the driver wait and takes `submission` only for the host submission that waits on the acquire semaphore, so nothing that holds `submission` may take `swapchains`.
@@ -897,13 +897,15 @@ stateDiagram-v2
 
 `destroy_command_list` is accepted in every state and is not drawn.
 
-- A list is its own command pool and one primary command buffer.
-- **`begin` never blocks.** `Commands::to_begin` compares the list's last
-  submission value with the host timeline's completed value. If that submission
-  has completed, the pool is reset and reused (`Begin::Reuse`). If it may still
-  be running, the list records into a new pool and the old one is retired
-  against that submission (`Begin::Fresh`). No pool is reset or destroyed while
-  a submission can still read it.
+- A list is one primary command buffer of a shared command pool. It takes the
+  pool when it begins and gives it back when it ends; the buffer is finished
+  with once a submission runs it, or the list is reset or destroyed, and the
+  pool's next user frees it after the GPU has.
+- **`begin` never blocks.** It takes an idle pool, or creates one, and
+  allocates a new buffer, so the list's last submission may still run. A
+  finished buffer is marked with the host-timeline value of the submission that
+  ran it. No buffer is freed, and no pool reset or destroyed, before the
+  timeline has reached that value.
 - `begin` on a list that is not `Closed` is
   `InvalidArgument("command list is already open")`.
 - `end` is refused while a render pass is open. On success it first records one
