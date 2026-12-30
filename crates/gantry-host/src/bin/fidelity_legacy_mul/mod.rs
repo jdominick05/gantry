@@ -8,13 +8,13 @@
 //! mode and without the operand pairs that have a denormal: that still shows signs of zero,
 //! NaN, infinity and constants, but not flushing.
 
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use ash::vk;
 use gantry_host::context::Context;
 use gantry_host::pipeline::ComputePipeline;
 use gantry_host::resources::{Allocator, MemoryKind};
-use gantry_host::sync::{Frames, barrier};
-use gfx10_spv::spirv::{EmitOptions, F32DenormMode, emit_compute_with_options};
+use gantry_host::sync::{barrier, Frames};
+use gfx10_spv::spirv::{emit_compute_with_options, EmitOptions, F32DenormMode};
 
 /// Operand pairs: every pair of these.
 const VALUES: [u32; 26] = [
@@ -157,9 +157,26 @@ fn guest_words() -> Vec<u32> {
     words
 }
 
+/// How a device may compute the `GLSL.std.450 Fma` of a fused multiply-add. The console
+/// rounds once. Vulkan gives `fma()` the precision "Inherited from OpFMul followed by
+/// OpFAdd", so a device may round the product first, and may then flush or keep a denormal
+/// product.
+#[derive(Clone, Copy, PartialEq)]
+enum Rounding {
+    Fused,
+    Separate,
+    SeparateFlushed,
+}
+
+const ROUNDINGS: [Rounding; 3] = [
+    Rounding::Fused,
+    Rounding::Separate,
+    Rounding::SeparateFlushed,
+];
+
 /// The results the guest gives when the legacy multiply flushes if `legacy` and the other
 /// float instructions flush if `mode`.
-fn expected(x: u32, y: u32, legacy: bool, mode: bool) -> [u32; RESULTS] {
+fn expected(x: u32, y: u32, legacy: bool, mode: bool, rounding: Rounding) -> [u32; RESULTS] {
     let flush_if = |on: bool, v: f32| {
         if on && v != 0.0 && v.abs() < f32::MIN_POSITIVE {
             0.0f32.copysign(v)
@@ -175,7 +192,7 @@ fn expected(x: u32, y: u32, legacy: bool, mode: bool) -> [u32; RESULTS] {
             flush_if(legacy, a * b)
         }
     };
-    // One rounding; a zero factor gives `+0.0 + c`.
+    // A zero factor gives `+0.0 + c`.
     let fma = |a: f32, b: f32, c: f32| {
         let (a, b, c) = (
             flush_if(legacy, a),
@@ -185,7 +202,12 @@ fn expected(x: u32, y: u32, legacy: bool, mode: bool) -> [u32; RESULTS] {
         if a == 0.0 || b == 0.0 {
             0.0 + c
         } else {
-            flush_if(legacy, a.mul_add(b, c))
+            let sum = match rounding {
+                Rounding::Fused => a.mul_add(b, c),
+                Rounding::Separate => a * b + c,
+                Rounding::SeparateFlushed => flush_if(true, a * b) + c,
+            };
+            flush_if(legacy, sum)
         }
     };
     let (x, y) = (f32::from_bits(x), f32::from_bits(y));
@@ -391,15 +413,28 @@ pub fn run(
         };
         let mut wrong = [0usize; RESULTS];
         let mut first = None;
+        let mut unfused = 0usize;
         for (&(x, y), results) in rows.iter().zip(got.chunks_exact(RESULTS)) {
-            let wants: Vec<_> = allowed
+            // The fused results of every flush choice come first.
+            let wants: Vec<_> = ROUNDINGS
                 .iter()
-                .map(|&(legacy, other)| expected(x, y, legacy, other))
+                .flat_map(|&rounding| {
+                    allowed
+                        .iter()
+                        .map(move |&(legacy, other)| expected(x, y, legacy, other, rounding))
+                })
                 .collect();
             for (index, &value) in results.iter().enumerate() {
-                if !wants.iter().any(|want| agrees(index, want[index], value)) {
-                    wrong[index] += 1;
-                    first.get_or_insert((x, y, NAMES[index], value, wants[0][index]));
+                match wants
+                    .iter()
+                    .position(|want| agrees(index, want[index], value))
+                {
+                    Some(at) if at >= allowed.len() => unfused += 1,
+                    Some(_) => {}
+                    None => {
+                        wrong[index] += 1;
+                        first.get_or_insert((x, y, NAMES[index], value, wants[0][index]));
+                    }
                 }
             }
         }
@@ -424,6 +459,10 @@ pub fn run(
                 ""
             },
             rows.len()
+        );
+        println!(
+            "fused multiply-adds ({label}): {unfused} results rounded the product first, \
+             the others fused"
         );
     }
     Ok(())

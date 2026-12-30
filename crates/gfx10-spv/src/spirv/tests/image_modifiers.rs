@@ -301,6 +301,7 @@ fn unsupported_mimg_opcodes_and_modifiers_refused_by_name() {
         let pair = [
             mimg_word0_op(0x080, 6, 0x1, true),
             mimg_word1(8, 0, 0, false) | if d16 { 1 << 31 } else { 0 },
+            0xBF81_0000,
         ];
         let bytes: Vec<u8> = pair.iter().flat_map(|w| w.to_le_bytes()).collect();
         let inst = decode(&bytes).expect("decode image_msaa_load").remove(0);
@@ -319,6 +320,7 @@ fn unsupported_mimg_opcodes_and_modifiers_refused_by_name() {
     let g4h_pair = [
         mimg_word0_op(0x061, 1, 0x1, false),
         mimg_word1(8, 0, 0, false) | (2 << 21),
+        0xBF81_0000,
     ];
     let g4h_bytes: Vec<u8> = g4h_pair.iter().flat_map(|w| w.to_le_bytes()).collect();
     assert_eq!(

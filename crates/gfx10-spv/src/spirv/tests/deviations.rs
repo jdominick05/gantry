@@ -359,7 +359,7 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
     dynamic.push(S_ENDPGM);
     let dyn_mod = emit_w("sqrt_f32_dynamic", &dynamic, false, 3);
     assert!(
-        count_op(&dyn_mod.words, 169) >= 4,
+        count_op(&dyn_mod.words, 169) >= 2,
         "dynamic sqrt must emit guards"
     );
 
@@ -427,4 +427,33 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
         u64::from(got64[4]) | (u64::from(got64[5]) << 32),
         0.25f64.to_bits()
     );
+}
+
+#[test]
+fn a_guarded_root_or_logarithm_costs_a_site_one_call() {
+    // Sites of each, and a `v_rcp_f32`, whose denormal flush has the same
+    // function type as the guards.
+    let module = |sites: usize| {
+        let mut w = vec![vop1(1, 1, 2)];
+        for _ in 0..sites {
+            // Each takes the one before it, so that none is dead.
+            w.extend([
+                vop1(0x33, 1, V + 1),
+                vop1(0x2e, 1, V + 1),
+                vop1(0x27, 1, V + 1),
+            ]);
+        }
+        w.push(vop1(0x2A, 1, V + 1)); // v_rcp_f32 v1, v1
+        w.extend(store(1, 0));
+        w.push(S_ENDPGM);
+        emit_w(&format!("guard_calls_{sites}"), &w, false, 3)
+    };
+    let (one, three) = (module(1), module(3));
+    // OpFunctionEnd: the guards are shared, however many sites call them.
+    assert_eq!(count_op(&one.words, 56), count_op(&three.words, 56));
+    // OpSelect: none at a site.
+    assert_eq!(count_op(&one.words, 169), count_op(&three.words, 169));
+    // Six more sites, a call of five words each.
+    assert_eq!(three.words.len() - one.words.len(), 6 * 5);
+    super::validate_vulkan_spirv("guard_calls", &three.words);
 }

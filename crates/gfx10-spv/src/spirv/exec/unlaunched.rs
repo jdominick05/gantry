@@ -2,8 +2,8 @@ use super::alu_spec::Ty;
 use super::helper_lane::{ExecClass, FragmentExecClasses, HelperUniform};
 use super::liveness::{is_exec_write_b32, is_exec_write_form, mask_high_values};
 use super::queries::{
-    ReadValues, SaveExecOp, cselect_const_form, pruned_greatest_fixpoint, saveexec_op,
-    writes_mask_pair_result, xor_mixed_form,
+    ReadValues, SaveExecOp, cselect_const_form, pruned_greatest_fixpoint, saveexec_op, select_name,
+    select_sources, writes_mask_pair_result, xor_mixed_form,
 };
 use super::uniformity::{canonical_scalar_map, readlane_tainted_values, uniform_mov_k};
 use super::{is_exec_reg, is_vcc_reg};
@@ -417,7 +417,7 @@ fn is_const_zero_dword(
 /// nibble-OR can cross the launched boundary and enable unlaunched bits unless
 /// the source dword is provably zero.
 fn is_modeled_unlaunched_inst(inst: &Inst, pass: UnlaunchedPass, wave64: bool) -> bool {
-    let name = inst.name();
+    let name = select_name(inst.name());
     let writes_exec = inst.writes.iter().any(|&(r, _)| is_exec_reg(r));
     name == "s_wqm_b64"
         || (((!wave64 && name == "s_wqm_b32")
@@ -546,7 +546,7 @@ fn run_unlaunched_pass(
                 .collect();
             let valid =
                 pruned_greatest_fixpoint(program, entry_preheader, &seeds, |inst, premise, out| {
-                    let name = inst.name();
+                    let name = select_name(inst.name());
                     if name.starts_with("v_cmpx_") {
                         for &(reg, val) in &inst.writes {
                             if reg == Reg::S(crate::ir::EXEC + 1) {
@@ -567,7 +567,7 @@ fn run_unlaunched_pass(
                         }
                         return;
                     }
-                    let Fields::Sop { src, .. } = &inst.fields else {
+                    let Some(src) = select_sources(inst) else {
                         return;
                     };
                     match name {
@@ -769,7 +769,7 @@ fn run_unlaunched_pass(
         for inst in &block.insts {
             if is_modeled_unlaunched_inst(inst, pass, program.wave64)
                 && (!matches!(
-                    inst.name(),
+                    select_name(inst.name()),
                     "s_xor_b64" | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" | "s_cselect_b64"
                 ) || writes_mask_pair_result(inst, &types)
                     || cselect_const_form(inst, &types, const_u32)
@@ -1006,7 +1006,7 @@ fn run_unlaunched_pass(
                     changed = true;
                 }
                 let exec_hi_override = track_exec_hi.then_some(before_hi);
-                let name = inst.name();
+                let name = select_name(inst.name());
                 if name.starts_with("v_cmpx_") {
                     let incoming_lo = inst
                         .read(Reg::S(crate::ir::EXEC))
@@ -1091,7 +1091,7 @@ fn run_unlaunched_pass(
                     .writes
                     .iter()
                     .any(|(reg, _)| *reg == Reg::S(crate::ir::EXEC + 1));
-                let Fields::Sop { src, .. } = &inst.fields else {
+                let Some(src) = select_sources(inst) else {
                     if track_exec_hi && writes_exec_hi {
                         cur_exec_hi_opt = cur_exec_hi_opt.map(|_| UnlaunchedBits::Unknown);
                     }

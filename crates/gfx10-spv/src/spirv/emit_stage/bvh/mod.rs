@@ -261,6 +261,14 @@ pub(super) struct BvhCallIds {
     pub(super) limit: BvhCallLimit,
 }
 
+impl BvhCallIds {
+    /// The node tests let through. The count goes one past it, so it stops
+    /// short of the largest `u32`.
+    pub(super) fn bound(self) -> u32 {
+        self.limit.calls.get().min(u32::MAX - 1)
+    }
+}
+
 /// Whether `program` contains any BVH node-test instruction.
 pub(super) fn program_uses_bvh(program: &Program) -> bool {
     program.blocks.iter().any(|block| {

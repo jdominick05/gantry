@@ -436,11 +436,9 @@ impl VkHost {
         let device = &self.context.device;
         let list = match fresh {
             Some(image) => {
-                let mut list = self.acquire_vk_list(PoolKey::Internal {
+                let list = self.acquire_vk_list(PoolKey::Internal {
                     family: self.context.family,
                 })?;
-                list.needs_reset = true;
-                list.peak_bytes = list.peak_bytes.max(CMD_BARRIER_BYTES);
                 let mut batch = Barriers::new();
                 let aspect = vk::ImageAspectFlags::COLOR;
                 batch.transition_window(image, aspect, ImageWindow::FIRST, None, VkState::Present);
@@ -450,8 +448,9 @@ impl VkHost {
                         unsafe { device.end_command_buffer(list.cmd) }
                     })
                     .map_err(|err| self.map_vk_error("wait_for_acquire", err));
+                self.close_vk_list(list, CMD_BARRIER_BYTES);
                 if let Err(error) = recorded {
-                    self.destroy_vk_list(list);
+                    self.finish_vk_list(list, 0);
                     return Err(error);
                 }
                 Some(list)
@@ -480,14 +479,14 @@ impl VkHost {
             drop(submission);
             let err = self.map_vk_error("wait_for_acquire", result);
             if let Some(list) = list {
-                // Never submitted, so it can go at once.
-                self.destroy_vk_list(list);
+                // Never submitted.
+                self.finish_vk_list(list, 0);
             }
             return Err(err);
         }
         self.commit_timeline(&mut submission, value);
         if let Some(list) = list {
-            self.retire_vk_list_deferred(value, list);
+            self.finish_vk_list(list, value);
         }
         Ok(value)
     }

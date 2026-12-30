@@ -67,7 +67,7 @@ use gantry_host_api::descriptor::{
     SamplerDesc, TextureViewSlots,
 };
 use gantry_host_api::device::{
-    AdapterInfo, Api, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage,
+    AdapterInfo, Api, DeviceInfo, Features, HostImportBudget, HostMemoryStats, MemoryBudgetUsage,
 };
 use gantry_host_api::mock::MockHost;
 use gantry_host_api::pipeline::{
@@ -397,6 +397,8 @@ struct Probe {
     /// Optional live memory budget usage override for testing the `Some` path
     /// through forwarding wrappers (`None` forwards to `self.inner`).
     memory_budget_usage: Option<MemoryBudgetUsage>,
+    /// The same for `host_import_budget`.
+    host_import_budget: Option<HostImportBudget>,
     /// The same for `memory_stats`.
     memory_stats: Option<HostMemoryStats>,
 }
@@ -441,6 +443,7 @@ impl Probe {
             meshes: None,
             graphics_subgroup_sizes: false,
             memory_budget_usage: None,
+            host_import_budget: None,
             memory_stats: None,
         }
     }
@@ -464,6 +467,12 @@ impl Probe {
     /// The same host returning a live `MemoryBudgetUsage` snapshot.
     fn with_memory_budget_usage(mut self, usage: MemoryBudgetUsage) -> Self {
         self.memory_budget_usage = Some(usage);
+        self
+    }
+
+    /// The same host returning a set `HostImportBudget`.
+    fn with_host_import_budget(mut self, budget: HostImportBudget) -> Self {
+        self.host_import_budget = Some(budget);
         self
     }
 
@@ -612,6 +621,11 @@ impl HostGpu for Probe {
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
         self.memory_budget_usage
             .or_else(|| self.inner.memory_budget_usage())
+    }
+
+    fn host_import_budget(&self) -> Option<HostImportBudget> {
+        self.host_import_budget
+            .or_else(|| self.inner.host_import_budget())
     }
 
     fn memory_stats(&self) -> Option<HostMemoryStats> {
@@ -2024,6 +2038,28 @@ fn memory_budget_usage_forwards_none_and_some_through_wrappers() {
     let recorder = RecordingHost::new(boxed);
     assert_eq!(recorder.memory_budget_usage(), Some(expected));
     assert!(recorder.trace().is_ok());
+}
+
+#[test]
+fn host_import_budget_forwards_none_and_some_through_wrappers() {
+    let seen = Arc::new(Requests::default());
+    let plain = RecordingHost::new(Box::new(Probe::new(strict(Api::Vulkan, false), &seen)));
+    assert_eq!(plain.host_import_budget(), None);
+
+    let expected = HostImportBudget {
+        usage: Some(3),
+        budget: 7,
+        device_local: true,
+    };
+    let configured =
+        Probe::new(strict(Api::Vulkan, false), &seen).with_host_import_budget(expected);
+    assert_eq!(configured.host_import_budget(), Some(expected));
+    let boxed: Box<dyn HostGpu> = Box::new(configured);
+    assert_eq!(boxed.host_import_budget(), Some(expected));
+    assert_eq!(
+        RecordingHost::new(boxed).host_import_budget(),
+        Some(expected)
+    );
 }
 
 #[test]
