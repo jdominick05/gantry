@@ -251,6 +251,14 @@ pub(super) struct BvhHelperIds {
     pub(super) va_hook: Option<BvhVaHookIds>,
     pub(super) telem_add_fn: Option<u32>,
     pub(super) samples: Option<BvhSampleIds>,
+    pub(super) calls: Option<BvhCallIds>,
+}
+
+/// The private count of node tests that [`BvhCallLimit`] bounds.
+#[derive(Clone, Copy)]
+pub(super) struct BvhCallIds {
+    pub(super) variable: u32,
+    pub(super) limit: BvhCallLimit,
 }
 
 /// Whether `program` contains any BVH node-test instruction.
