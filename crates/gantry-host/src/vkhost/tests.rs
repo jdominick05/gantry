@@ -2274,3 +2274,51 @@ fn plan_fences_with_hints_skips_live_queries_when_monotonic_bound_suffices() {
         ))
     );
 }
+
+#[test]
+fn host_imports_are_measured_on_the_heap_of_their_memory_type() {
+    let mut memory = vk::PhysicalDeviceMemoryProperties {
+        memory_heap_count: 2,
+        memory_type_count: 2,
+        ..Default::default()
+    };
+    memory.memory_heaps[0] = vk::MemoryHeap {
+        size: 64 << 30,
+        flags: vk::MemoryHeapFlags::empty(),
+    };
+    memory.memory_heaps[1] = vk::MemoryHeap {
+        size: 24 << 30,
+        flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+    };
+    memory.memory_types[0].heap_index = 1;
+    memory.memory_types[1].heap_index = 0;
+    let mut usage = [0u64; vk::MAX_MEMORY_HEAPS];
+    let mut budget = [0u64; vk::MAX_MEMORY_HEAPS];
+    usage[0] = 5 << 30;
+    budget[0] = 30 << 30;
+    budget[1] = 20 << 30;
+    assert_eq!(
+        heap_import_budget(&memory, 1, Some((&usage, &budget))),
+        Some(HostImportBudget {
+            usage: Some(5 << 30),
+            budget: 30 << 30,
+            device_local: false,
+        })
+    );
+    // Without the driver's account: the heap's size and no usage.
+    assert_eq!(
+        heap_import_budget(&memory, 1, None),
+        Some(HostImportBudget {
+            usage: None,
+            budget: 64 << 30,
+            device_local: false,
+        })
+    );
+    // One shared heap is reported as device-local.
+    memory.memory_heap_count = 1;
+    memory.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    let shared = heap_import_budget(&memory, 1, None).expect("the one heap");
+    assert!(shared.device_local);
+    assert_eq!(heap_import_budget(&memory, 0, None), None, "no such heap");
+    assert_eq!(heap_import_budget(&memory, 2, None), None, "no such type");
+}
