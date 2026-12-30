@@ -26,6 +26,9 @@
 //!   (even one written after it) invalidates the recording instead of
 //!   letting the shader read a freed or reused slot.
 
+use std::sync::atomic::Ordering;
+use std::sync::MutexGuard;
+
 use ash::vk;
 use gantry_host_api::command::{CommandListKind, DescriptorTable};
 use gantry_host_api::descriptor::{
@@ -45,7 +48,7 @@ use super::pool_cache::CMD_PUSH_BYTES;
 use super::roots::{check_sampler_for_device, heap_pair, SetSlot};
 use super::scrub::HeapMemory;
 use super::textures::{check_image_slot, check_storage_image_slot};
-use super::{lock_list_live, write_set, VkHost};
+use super::{lock_list_live, write_set, Submission, VkHost};
 use crate::resources::{Buffer, MemoryKind};
 
 /// A descriptor that passed every row, before its RFC 0005 slot is taken.
@@ -89,8 +92,8 @@ fn write_memory(buffer: &Buffer, offset: u64, len: usize, bytes: Option<&[u8]>) 
     //   so no slot in the range is indexed in `Scrub` and `Scrub::scrub`
     //   cannot touch any byte in `[offset, offset + len)`;
     // - every other path in `write_heap_now` and `copy_heap_now` holds
-    //   `submission`, `heaps_write()`, and `texture_set` (when present),
-    //   excluding both other heap writers and `Scrub::scrub`.
+    //   `heaps_write()` and `texture_set` (when present), excluding both
+    //   other heap writers and `Scrub::scrub`.
     // A submission reading the range while it runs is the caller's race, as
     // on D3D12, where a descriptor in use must not be rewritten.
     unsafe {
@@ -188,6 +191,24 @@ impl VkHost {
         }
     }
 
+    /// The submission lock where a heap write needs it, and the host-timeline
+    /// values it retires against.
+    ///
+    /// Only a sampler heap holds S# records, whose replaced uses are let go
+    /// once the last submission completes, so only its writes hold
+    /// `submission`, with the value read under it. A queue submit holds that
+    /// lock, and no other write has a use to retire against the value.
+    fn heap_write_point(&self, samplers: bool) -> (Option<MutexGuard<'_, Submission>>, u64, u64) {
+        if samplers {
+            let submission = self.submission();
+            let (last, completed) = (submission.timeline.value(), self.completed(&submission));
+            (Some(submission), last, completed)
+        } else {
+            let last = self.last_submitted.load(Ordering::Acquire);
+            (None, last, self.poll_timeline_completed())
+        }
+    }
+
     pub(super) fn write_heap_now(
         &self,
         heap: DescriptorHeapId,
@@ -222,11 +243,11 @@ impl VkHost {
             }
             // At least one replaced slot holds a T# or S#: drop `heaps` and
             // re-enter in strict lock order (`submission -> heaps -> texture_set`)
-            // so `Scrub::scrub` cannot race `write_slots` and replaced sampler
-            // slots retire against a live `submission` snapshot.
+            // so `Scrub::scrub`, under the set's lock, cannot race
+            // `write_slots`.
+            let samplers = entry.desc.kind.is_sampler();
             drop(heaps);
-            let submission = self.submission();
-            let (last, completed) = (submission.timeline.value(), self.completed(&submission));
+            let (_submission, last, completed) = self.heap_write_point(samplers);
             let mut heaps = self.heaps_write();
             let entry = heaps.get_mut(heap)?;
             let mut set = self.texture_set.as_ref().map(write_set);
@@ -245,8 +266,8 @@ impl VkHost {
             }
             return written;
         }
-        let submission = self.submission();
-        let (last, completed) = (submission.timeline.value(), self.completed(&submission));
+        let samplers = self.heaps_read().get(heap)?.desc.kind.is_sampler();
+        let (submission, last, completed) = self.heap_write_point(samplers);
         let mut heaps = self.heaps_write();
         let mut textures = self.textures_write();
         let entry = heaps.get(heap)?;
@@ -626,8 +647,14 @@ impl VkHost {
 
     pub(super) fn copy_heap_now(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
         let device = &self.context.device;
-        let submission = self.submission();
-        let (last, completed) = (submission.timeline.value(), self.completed(&submission));
+        let samplers = {
+            let heaps = self.heaps_read();
+            copies.iter().any(|copy| {
+                let dst = heaps.get(copy.dst.heap);
+                dst.is_ok_and(|heap| heap.desc.kind.is_sampler())
+            })
+        };
+        let (_submission, last, completed) = self.heap_write_point(samplers);
         let mut heaps = self.heaps_write();
         // Every copy is checked before the first applies; then they apply in
         // order, each reading what the earlier ones wrote.
