@@ -20,6 +20,7 @@ use super::device::{buffer_usage, check_buffer_desc, check_placement, memory_kin
 use super::pipelines::{drain_pipeline_layouts, StaticSamplers, VkPipeline};
 use super::placed::{self, VkBuffer};
 use super::pool_cache::{PoolDevice, PoolKey, CMD_BARRIER_BYTES};
+use super::reclaim::AllocError;
 use super::rect_list::drain_rect_list_gs_cache;
 use super::roots::{RetiredRoot, SetSlot};
 use super::swapchain::check_swapchain_view;
@@ -575,7 +576,7 @@ impl VkHost {
     /// against it. Nothing is queued after a failure, so a later flush
     /// retries the same transitions. A caller holding `submission` calls this
     /// before anything that makes a texture's image visible to the queue:
-    /// `submit`, `wait_idle` and `destroy_texture`.
+    /// `submit`, `wait_idle`, and a fenced sparse mapping that signals.
     pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
         if submission.pending_transitions.is_empty() {
             return Ok(());
@@ -644,14 +645,13 @@ impl VkHost {
                 "device-local host-coherent memory unavailable",
             ));
         }
-        let buffer = self
-            .allocator
-            .create_buffer(
-                desc.size,
-                buffer_usage(desc.usage),
-                memory_kind(desc.memory),
-            )
-            .map_err(|error| self.map_allocation_error("create_buffer", &error))?;
+        let usage = buffer_usage(desc.usage);
+        let kind = memory_kind(desc.memory);
+        let buffer = self.retry_on_oom("create_buffer", || {
+            self.allocator
+                .create_buffer(desc.size, usage, kind)
+                .map_err(AllocError::Allocator)
+        })?;
         let host_base = buffer.allocation.mapped;
         if let Err(error) = check_placement(desc, buffer.address, host_base) {
             self.allocator.destroy_buffer(buffer);
@@ -689,11 +689,16 @@ impl VkHost {
                 "host buffer pointer or size is not aligned to minImportedHostPointerAlignment",
             ));
         }
-        let buffer = unsafe {
-            self.allocator
-                .import_host_buffer(ext, desc.size, buffer_usage(desc.usage), host_ptr)
-        }
-        .map_err(|error| self.map_allocation_error("import_host_buffer", &error))?;
+        let usage = buffer_usage(desc.usage);
+        let buffer = self.retry_on_oom("import_host_buffer", || {
+            // SAFETY: caller upholds `HostGpu::import_host_buffer`'s contract
+            // for `[host_ptr, host_ptr + desc.size)`.
+            unsafe {
+                self.allocator
+                    .import_host_buffer(ext, desc.size, usage, host_ptr)
+            }
+            .map_err(AllocError::Allocator)
+        })?;
         let host_base = buffer.allocation.mapped;
         if let Err(error) = check_placement(desc, buffer.address, host_base) {
             self.allocator.destroy_buffer(buffer);
@@ -836,23 +841,29 @@ impl VkHost {
             info
         };
         let device = &self.context.device;
-        let image = unsafe { device.create_image(&info, None) }
-            .map_err(|err| self.map_vk_error("create_texture", err))?;
-        let requirements = unsafe { device.get_image_memory_requirements(image) };
         let kind = memory_kind(desc.memory);
-        let allocation = match self
-            .allocator
-            .allocate(requirements, kind, Placement::Optimal)
-        {
-            Ok(allocation) => allocation,
-            Err(error) => {
-                let err = self.map_allocation_error("create_texture", &error);
+        let (image, requirements, allocation) = self.retry_on_oom("create_texture", || {
+            let image = unsafe { device.create_image(&info, None) }.map_err(AllocError::Vk)?;
+            let requirements = unsafe { device.get_image_memory_requirements(image) };
+            let allocation = match self
+                .allocator
+                .allocate(requirements, kind, Placement::Optimal)
+            {
+                Ok(allocation) => allocation,
+                Err(error) => {
+                    unsafe { device.destroy_image(image, None) };
+                    return Err(AllocError::Allocator(error));
+                }
+            };
+            if let Err(err) =
+                unsafe { device.bind_image_memory(image, allocation.memory, allocation.offset) }
+            {
                 unsafe { device.destroy_image(image, None) };
-                return Err(err);
+                self.allocator.free(allocation);
+                return Err(AllocError::Vk(err));
             }
-        };
-        let bound =
-            unsafe { device.bind_image_memory(image, allocation.memory, allocation.offset) };
+            Ok((image, requirements, allocation))
+        })?;
         let mut texture = VkTexture {
             image,
             allocation: Some(allocation),
@@ -860,10 +871,7 @@ impl VkHost {
             req_size: None,
             sparse: None,
         };
-        let state = bound
-            .map_err(|err| self.map_vk_error("create_texture", err))
-            .and_then(|()| texture_state(desc.initial_state, desc));
-        match state {
+        match texture_state(desc.initial_state, desc) {
             Ok(state) => {
                 self.allocator
                     .ledger()
@@ -880,42 +888,40 @@ impl VkHost {
 
     pub(super) fn destroy_texture_now(&self, texture: TextureId) {
         let mut submission = self.submission();
-        // (#62) A queued transition of this image must reach the queue before
-        // the image goes, or never reach it. When the flush fails, the
-        // transition is dropped here instead: the image then retires against
-        // its pending `ready` (a leak until the host drops, never a use after
-        // free), and no later flush records a barrier on it.
-        let queued = submission
-            .pending_transitions
-            .iter()
-            .any(|pending| pending.texture == texture);
-        if queued {
-            // It has to follow the binds of new images, which are waited for
-            // without the lock.
-            drop(submission);
-            submission = match self.submission_after_binds(None, None) {
-                Ok((mut submission, _)) => {
-                    let _ = self.flush_transitions(&mut submission);
-                    submission
-                }
-                Err(_) => self.submission(),
-            };
-        } else {
-            self.push_binds(&submission);
-        }
+        // When this texture's own initial transition is still queued, no caller
+        // submission has run since it was created (`submit` flushes
+        // `pending_transitions` before `vkQueueSubmit2`). Drop only this
+        // texture's entry instead of flushing the whole queue, keeping all
+        // other queued transitions untouched and in order.
+        let before = submission.pending_transitions.len();
         submission
             .pending_transitions
             .retain(|pending| pending.texture != texture);
+        let dropped_pending = submission.pending_transitions.len() < before;
+        self.push_binds(&submission);
         let last = submission.timeline.value();
         let bind_gate = self.forget_reserved_texture(texture, last);
         let completed = self.completed(&submission);
         let retired = {
             let mut textures = self.textures_write();
-            let out = textures.retire_at(texture, last, |image| {
-                if let (Some(sparse), Some(bind)) = (image.sparse.as_mut(), bind_gate) {
-                    sparse.bind_gate = bind;
-                }
-            });
+            if dropped_pending {
+                textures.set_ready(texture, 0);
+            }
+            let out = textures.retire_with(
+                texture,
+                |views| {
+                    if dropped_pending && views.iter().all(|view| view.slots().next().is_none()) {
+                        0
+                    } else {
+                        last
+                    }
+                },
+                |image| {
+                    if let (Some(sparse), Some(bind)) = (image.sparse.as_mut(), bind_gate) {
+                        sparse.bind_gate = bind;
+                    }
+                },
+            );
             self.bump_destroy_epoch();
             out
         };

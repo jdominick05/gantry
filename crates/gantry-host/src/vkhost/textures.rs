@@ -1984,10 +1984,22 @@ impl<I, V> TextureTable<I, V> {
     /// slots and destroys due views and images in order. Runs `on_image` on
     /// the removed payload before storing it (e.g. to attach a reserved
     /// texture's bind gate). Returns `None` for stale ids or swapchain images.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn retire_at(
         &mut self,
         texture: TextureId,
         last: u64,
+        on_image: impl FnOnce(&mut I),
+    ) -> Option<(u64, Vec<V>)> {
+        self.retire_with(texture, |_| last, on_image)
+    }
+
+    /// Like [`Self::retire_at`], deriving the submission gate floor from the
+    /// removed views (`gate = entry.ready.max(last_for(&views))`).
+    pub(crate) fn retire_with(
+        &mut self,
+        texture: TextureId,
+        last_for: impl FnOnce(&[V]) -> u64,
         on_image: impl FnOnce(&mut I),
     ) -> Option<(u64, Vec<V>)> {
         let owned = self
@@ -1999,7 +2011,7 @@ impl<I, V> TextureTable<I, V> {
         }
         let (mut entry, views) = self.remove(texture)?;
         on_image(&mut entry.payload);
-        let gate = entry.ready.max(last);
+        let gate = entry.ready.max(last_for(&views));
         self.retired.push((gate, entry.payload));
         Some((gate, views))
     }

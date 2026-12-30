@@ -34,7 +34,7 @@ static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 
 /// A host over a fresh headless context with validation on, or `None` when
 /// the device tests are not enabled.
-fn host() -> Option<(Arc<VkHost>, MutexGuard<'static, ()>)> {
+pub(super) fn host() -> Option<(Arc<VkHost>, MutexGuard<'static, ()>)> {
     if std::env::var("GANTRY_VKHOST_CONFORMANCE").as_deref() != Ok("1") {
         println!("SKIPPED: GANTRY_VKHOST_CONFORMANCE is not 1; the lock tests did not run");
         return None;

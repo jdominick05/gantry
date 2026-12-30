@@ -221,6 +221,7 @@ use placed::VkBuffer;
 use pool_cache::{PoolCacheLimits, PoolId, SharedPools};
 use present::{Presenter, VkSwapchain};
 use queries::Queries;
+use reclaim::AllocReclaim;
 use record_draw::IndirectDraw;
 use rect_list::{rect_list_gs_cache_stats, RectListGsCache};
 use roots::{BoundPipeline, Roots, SetSlot};
@@ -253,6 +254,7 @@ mod placed;
 mod pool_cache;
 mod present;
 mod queries;
+mod reclaim;
 mod record_cmd;
 mod record_draw;
 mod records;
@@ -285,6 +287,8 @@ mod tests_mapping;
 mod tests_mesh;
 #[cfg(test)]
 mod tests_queries;
+#[cfg(test)]
+mod tests_reclaim;
 #[cfg(test)]
 mod tests_reserved;
 #[cfg(test)]
@@ -571,6 +575,7 @@ pub struct VkHost {
     buf_destroy_epoch: std::sync::atomic::AtomicU64,
     range_epoch: std::sync::atomic::AtomicU64,
     buf_submit_gate: SubmitBufferGate,
+    reclaim: AllocReclaim,
     loss: DeviceLossGate,
     context: Context,
 }
@@ -629,9 +634,9 @@ struct VkList {
 ///   `submitted_fences`, `signal_fence`, `destroy_fence`), so concurrent
 ///   submissions sharing a timeline fence never submit out-of-order signals or
 ///   regress `scheduled`;
-/// - `pending_transitions`: flushing queued `UNDEFINED -> initial_state`
-///   texture barriers strictly before any submission, idle wait, or texture
-///   destroy that depends on them;
+/// - `pending_transitions`: queued `UNDEFINED -> initial_state` texture
+///   barriers, flushed before any submission or idle wait (or dropped when a
+///   still-queued texture is destroyed);
 /// - non-pool deferred release queues (`commands` for retired fences,
 ///   `staging_retired`, `views_retired`, and coordination with resource-table
 ///   retirements during `release_due` / `destroy_*`).
@@ -1048,6 +1053,7 @@ impl VkHost {
             buf_destroy_epoch: std::sync::atomic::AtomicU64::new(1),
             range_epoch: std::sync::atomic::AtomicU64::new(1),
             buf_submit_gate: SubmitBufferGate::new(),
+            reclaim: AllocReclaim::new(),
             loss: DeviceLossGate::new(),
             context,
         })
@@ -1076,8 +1082,9 @@ impl VkHost {
     }
 
     /// How many new textures still wait for their first layout transition,
-    /// which the next `submit`, `wait_idle` or `destroy_texture` submits for
-    /// all of them in one command buffer.
+    /// which the next `submit` or `wait_idle` submits for all of them in one
+    /// command buffer (destroying a still-queued texture drops only its own
+    /// entry without submitting).
     pub fn pending_texture_transitions(&self) -> usize {
         self.submission().pending_transitions.len()
     }
@@ -1174,6 +1181,7 @@ impl HostGpu for VkHost {
         stats.cached_shader_modules = gs_count;
         stats.cached_shader_module_spirv_bytes = gs_bytes;
         self.command_pools.report(&mut stats);
+        self.reclaim.report(&mut stats);
         Some(stats)
     }
 

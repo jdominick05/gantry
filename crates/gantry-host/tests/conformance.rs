@@ -4610,12 +4610,16 @@ fn initial_texture_transitions_are_batched_into_one_submission() {
     vk.wait_idle().unwrap();
     assert_eq!(vk.submission_count(), base + 1);
 
-    // `destroy_texture` flushes first, so the image is destroyed after its
-    // barrier was submitted, and never named by one that is yet to come.
+    // `destroy_texture` drops a still-queued texture's own transition without
+    // submitting the queue, leaving the remaining queued transitions in order.
     let doomed: Vec<_> = (0..4).map(|_| vk.create_texture(&desc).unwrap()).collect();
     assert_eq!(vk.pending_texture_transitions(), 4);
     let base = vk.submission_count();
     vk.destroy_texture(doomed[0]);
+    assert_eq!(vk.submission_count(), base);
+    assert_eq!(vk.pending_texture_transitions(), 3);
+    // The remaining queued transitions flush together on the next idle wait.
+    vk.wait_idle().unwrap();
     assert_eq!(vk.submission_count(), base + 1);
     assert_eq!(vk.pending_texture_transitions(), 0);
     // A texture already flushed adds no submission.
@@ -4624,8 +4628,13 @@ fn initial_texture_transitions_are_batched_into_one_submission() {
     // Destroying a queued texture and submitting the rest stays valid.
     let late = vk.create_texture(&desc).unwrap();
     let keep = vk.create_texture(&desc).unwrap();
+    assert_eq!(vk.pending_texture_transitions(), 2);
     vk.destroy_texture(late);
+    assert_eq!(vk.pending_texture_transitions(), 1);
+    assert_eq!(vk.submission_count(), base + 1);
     vk.wait_idle().unwrap();
+    assert_eq!(vk.submission_count(), base + 2);
+    assert_eq!(vk.pending_texture_transitions(), 0);
 
     for texture in doomed[2..]
         .iter()

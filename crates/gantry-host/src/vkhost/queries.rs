@@ -11,6 +11,7 @@ use gantry_host_api::{BufferId, GpuError, GpuResult, QueryHeapId};
 
 use super::commands::Registry;
 use super::pool_cache::CMD_BASE_BYTES;
+use super::reclaim::AllocError;
 
 /// One query heap stored in [`Queries`].
 pub(crate) struct QueryHeapEntry<Q> {
@@ -333,8 +334,9 @@ impl super::VkHost {
         let info = ash::vk::QueryPoolCreateInfo::default()
             .query_type(query_type)
             .query_count(desc.count);
-        let pool = unsafe { self.context.device.create_query_pool(&info, None) }
-            .map_err(|err| self.map_vk_error("create_query_heap", err))?;
+        let pool = self.retry_on_oom("create_query_heap", || {
+            unsafe { self.context.device.create_query_pool(&info, None) }.map_err(AllocError::Vk)
+        })?;
         Ok(self.queries_write().insert(*desc, pool))
     }
 

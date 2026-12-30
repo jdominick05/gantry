@@ -7,6 +7,7 @@ use ash::vk;
 use gantry_host_api::resource::{MemoryClass, MemoryHeapDesc};
 use gantry_host_api::{GpuError, GpuResult};
 
+use super::reclaim::AllocError;
 use crate::resources::{Buffer, MemoryLedger};
 
 /// Reference-counted `VkDeviceMemory` backing an explicit [`HeapId`](gantry_host_api::HeapId).
@@ -297,76 +298,48 @@ pub(crate) fn probe_memory_type_bits(device: &ash::Device) -> (u32, u32, u32) {
     )
 }
 
-/// Allocate a `VkDeviceMemory` heap and persistently map it when `desc.memory`
-/// is host-visible.
-pub(crate) fn allocate_heap_backing(
-    device: Arc<ash::Device>,
-    ledger: Arc<MemoryLedger>,
-    mem: &vk::PhysicalDeviceMemoryProperties,
-    desc: &MemoryHeapDesc,
+/// Allocate a `VkDeviceMemory` heap of `size` bytes on `memory_type_index` and
+/// persistently map it when `memory_class` is host-visible.
+fn allocate_heap_memory(
+    device: &Arc<ash::Device>,
+    ledger: &Arc<MemoryLedger>,
+    size: u64,
+    memory_class: MemoryClass,
+    memory_type_index: u32,
+    host_coherent: bool,
     buffer_device_address: bool,
-    mut on_device_lost: impl FnMut(),
-) -> GpuResult<Arc<HeapBacking>> {
-    if desc.size == 0 {
-        return Err(GpuError::InvalidArgument("heap size must be non-zero"));
-    }
-    if desc.alignment == 0 || !desc.alignment.is_power_of_two() {
-        return Err(GpuError::InvalidArgument(
-            "heap alignment must be a non-zero power of two",
-        ));
-    }
-
-    let (buffer_bits, image_bits, depth_bits) = probe_memory_type_bits(&device);
-    let (memory_type_index, host_coherent) =
-        select_heap_memory_type(mem, desc.memory, buffer_bits, image_bits, depth_bits).ok_or(
-            GpuError::Unsupported("no compatible Vulkan memory type for heap"),
-        )?;
-
+) -> Result<Arc<HeapBacking>, vk::Result> {
     let mut alloc_flags =
         vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(desc.size)
+        .allocation_size(size)
         .memory_type_index(memory_type_index);
     let alloc_info = if buffer_device_address {
         alloc_info.push_next(&mut alloc_flags)
     } else {
         alloc_info
     };
-    let memory = unsafe { device.allocate_memory(&alloc_info, None) }.map_err(|err| {
-        if err == vk::Result::ERROR_DEVICE_LOST {
-            on_device_lost();
-        }
-        if err == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-            || err == vk::Result::ERROR_OUT_OF_HOST_MEMORY
-        {
-            GpuError::OutOfMemory
-        } else {
-            super::vk_error(err)
-        }
-    })?;
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }?;
 
-    let mapped = if desc.memory.is_host_visible() {
-        match unsafe { device.map_memory(memory, 0, desc.size, vk::MemoryMapFlags::empty()) } {
+    let mapped = if memory_class.is_host_visible() {
+        match unsafe { device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) } {
             Ok(ptr) => Some(ptr as u64),
             Err(err) => {
-                if err == vk::Result::ERROR_DEVICE_LOST {
-                    on_device_lost();
-                }
                 unsafe { device.free_memory(memory, None) };
-                return Err(super::vk_error(err));
+                return Err(err);
             }
         }
     } else {
         None
     };
 
-    ledger.record_placed_heap_created(desc.size);
+    ledger.record_placed_heap_created(size);
     Ok(Arc::new(HeapBacking {
-        device,
-        ledger,
+        device: Arc::clone(device),
+        ledger: Arc::clone(ledger),
         memory,
-        size: desc.size,
-        memory_class: desc.memory,
+        size,
+        memory_class,
         memory_type_index,
         mapped,
         host_coherent,
@@ -476,19 +449,36 @@ impl super::VkHost {
         &self,
         desc: &MemoryHeapDesc,
     ) -> GpuResult<gantry_host_api::HeapId> {
+        if desc.size == 0 {
+            return Err(GpuError::InvalidArgument("heap size must be non-zero"));
+        }
+        if desc.alignment == 0 || !desc.alignment.is_power_of_two() {
+            return Err(GpuError::InvalidArgument(
+                "heap alignment must be a non-zero power of two",
+            ));
+        }
         let mem = unsafe {
             self.context
                 .instance
                 .get_physical_device_memory_properties(self.context.pd)
         };
-        let backing = allocate_heap_backing(
-            Arc::clone(&self.context.device),
-            Arc::clone(self.allocator.ledger()),
-            &mem,
-            desc,
-            true,
-            || self.report_device_lost("create_heap"),
-        )?;
+        let (buffer_bits, image_bits, depth_bits) = probe_memory_type_bits(&self.context.device);
+        let (memory_type_index, host_coherent) =
+            select_heap_memory_type(&mem, desc.memory, buffer_bits, image_bits, depth_bits).ok_or(
+                GpuError::Unsupported("no compatible Vulkan memory type for heap"),
+            )?;
+        let backing = self.retry_on_oom("create_heap", || {
+            allocate_heap_memory(
+                &self.context.device,
+                self.allocator.ledger(),
+                desc.size,
+                desc.memory,
+                memory_type_index,
+                host_coherent,
+                true,
+            )
+            .map_err(AllocError::Vk)
+        })?;
         Ok(self
             .placed_heaps
             .write()
@@ -531,38 +521,39 @@ impl super::VkHost {
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let device = &self.context.device;
-        let vk_buf = unsafe { device.create_buffer(&info, None) }
-            .map_err(|err| self.map_vk_error("create_placed_buffer", err))?;
-        let req = unsafe { device.get_buffer_memory_requirements(vk_buf) };
-        if backing.memory_type_index >= 32
-            || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
-        {
-            unsafe { device.destroy_buffer(vk_buf, None) };
-            return Err(GpuError::InvalidArgument(
-                "placed buffer is incompatible with heap memory type",
-            ));
-        }
         let granularity = self.context.limits.buffer_image_granularity.max(1);
-        let align = req.alignment.max(granularity).max(1);
-        if offset % align != 0 {
-            unsafe { device.destroy_buffer(vk_buf, None) };
-            return Err(GpuError::InvalidArgument(
-                "placed buffer offset is not aligned",
-            ));
-        }
-        let Some(end) = offset.checked_add(req.size) else {
-            unsafe { device.destroy_buffer(vk_buf, None) };
-            return Err(GpuError::OutOfRange);
-        };
-        if end > backing.size {
-            unsafe { device.destroy_buffer(vk_buf, None) };
-            return Err(GpuError::OutOfRange);
-        }
-        if let Err(err) = unsafe { device.bind_buffer_memory(vk_buf, backing.memory, offset) } {
-            let gpu_err = self.map_vk_error("create_placed_buffer", err);
-            unsafe { device.destroy_buffer(vk_buf, None) };
-            return Err(gpu_err);
-        }
+        let (vk_buf, req) = self.retry_on_oom("create_placed_buffer", || {
+            let vk_buf = unsafe { device.create_buffer(&info, None) }.map_err(AllocError::Vk)?;
+            let req = unsafe { device.get_buffer_memory_requirements(vk_buf) };
+            if backing.memory_type_index >= 32
+                || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
+            {
+                unsafe { device.destroy_buffer(vk_buf, None) };
+                return Err(AllocError::Gpu(GpuError::InvalidArgument(
+                    "placed buffer is incompatible with heap memory type",
+                )));
+            }
+            let align = req.alignment.max(granularity).max(1);
+            if offset % align != 0 {
+                unsafe { device.destroy_buffer(vk_buf, None) };
+                return Err(AllocError::Gpu(GpuError::InvalidArgument(
+                    "placed buffer offset is not aligned",
+                )));
+            }
+            let Some(end) = offset.checked_add(req.size) else {
+                unsafe { device.destroy_buffer(vk_buf, None) };
+                return Err(AllocError::Gpu(GpuError::OutOfRange));
+            };
+            if end > backing.size {
+                unsafe { device.destroy_buffer(vk_buf, None) };
+                return Err(AllocError::Gpu(GpuError::OutOfRange));
+            }
+            if let Err(err) = unsafe { device.bind_buffer_memory(vk_buf, backing.memory, offset) } {
+                unsafe { device.destroy_buffer(vk_buf, None) };
+                return Err(AllocError::Vk(err));
+            }
+            Ok((vk_buf, req))
+        })?;
         let address = unsafe {
             device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(vk_buf))
         };
@@ -640,34 +631,39 @@ impl super::VkHost {
             info
         };
         let device = &self.context.device;
-        let image = unsafe { device.create_image(&info, None) }
-            .map_err(|err| self.map_vk_error("create_placed_texture", err))?;
-        let req = unsafe { device.get_image_memory_requirements(image) };
-        if backing.memory_type_index >= 32
-            || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
-        {
-            unsafe { device.destroy_image(image, None) };
-            return Err(GpuError::InvalidArgument(
-                "placed texture is incompatible with heap memory type",
-            ));
-        }
         let granularity = self.context.limits.buffer_image_granularity.max(1);
-        let align = req.alignment.max(granularity).max(1);
-        if offset % align != 0 {
-            unsafe { device.destroy_image(image, None) };
-            return Err(GpuError::InvalidArgument(
-                "placed texture offset is not aligned",
-            ));
-        }
-        let Some(end) = offset.checked_add(req.size) else {
-            unsafe { device.destroy_image(image, None) };
-            return Err(GpuError::OutOfRange);
-        };
-        if end > backing.size {
-            unsafe { device.destroy_image(image, None) };
-            return Err(GpuError::OutOfRange);
-        }
-        let bound = unsafe { device.bind_image_memory(image, backing.memory, offset) };
+        let (image, req) = self.retry_on_oom("create_placed_texture", || {
+            let image = unsafe { device.create_image(&info, None) }.map_err(AllocError::Vk)?;
+            let req = unsafe { device.get_image_memory_requirements(image) };
+            if backing.memory_type_index >= 32
+                || (req.memory_type_bits >> backing.memory_type_index) & 1 == 0
+            {
+                unsafe { device.destroy_image(image, None) };
+                return Err(AllocError::Gpu(GpuError::InvalidArgument(
+                    "placed texture is incompatible with heap memory type",
+                )));
+            }
+            let align = req.alignment.max(granularity).max(1);
+            if offset % align != 0 {
+                unsafe { device.destroy_image(image, None) };
+                return Err(AllocError::Gpu(GpuError::InvalidArgument(
+                    "placed texture offset is not aligned",
+                )));
+            }
+            let Some(end) = offset.checked_add(req.size) else {
+                unsafe { device.destroy_image(image, None) };
+                return Err(AllocError::Gpu(GpuError::OutOfRange));
+            };
+            if end > backing.size {
+                unsafe { device.destroy_image(image, None) };
+                return Err(AllocError::Gpu(GpuError::OutOfRange));
+            }
+            if let Err(err) = unsafe { device.bind_image_memory(image, backing.memory, offset) } {
+                unsafe { device.destroy_image(image, None) };
+                return Err(AllocError::Vk(err));
+            }
+            Ok((image, req))
+        })?;
         let mut texture = super::VkTexture {
             sparse: None,
             image,
@@ -675,10 +671,7 @@ impl super::VkHost {
             placed_heap: Some(backing),
             req_size: None,
         };
-        let state = bound
-            .map_err(|err| self.map_vk_error("create_placed_texture", err))
-            .and_then(|()| super::textures::texture_state(desc.initial_state, desc));
-        match state {
+        match super::textures::texture_state(desc.initial_state, desc) {
             Ok(state) => {
                 self.allocator.ledger().record_image_created(req.size);
                 texture.req_size = Some(req.size);

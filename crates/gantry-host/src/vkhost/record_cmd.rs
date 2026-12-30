@@ -23,6 +23,7 @@ use super::device::vk_error;
 use super::draws::{PASS_STILL_OPEN, TRANSFER_IN_PASS};
 use super::execution::plan as plan_global_barriers;
 use super::pool_cache::{PoolKey, CMD_BARRIER_BYTES, CMD_BASE_BYTES};
+use super::reclaim::AllocError;
 use super::swapchain::presentable;
 use super::textures::{
     block_staging_plan, check_buffer_texture_copy, check_clear_color_texture, check_texture_copy,
@@ -361,8 +362,6 @@ impl VkHost {
             textures.desc(copy.src.texture)?,
             textures.desc(copy.dst.texture)?,
         );
-        let src = textures.get(copy.src.texture)?.payload.image;
-        let dst = textures.get(copy.dst.texture)?.payload.image;
         let (src_layout, dst_layout) = (
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -374,16 +373,40 @@ impl VkHost {
             block_staging_plan(&src_desc, &dst_desc, &regions)
         };
         if let Some(plan) = staging_plan {
-            let staging = match self.allocator.create_staging_buffer(
-                plan.size,
-                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryKind::Device,
-            ) {
+            // Drop `textures` (Level 8) before allocating so an OOM retry can
+            // safely run `release_due` (Level 3 -> 8) while holding only the
+            // per-list lock (Level 2). Re-verify the list and textures under
+            // `textures_read()` before recording commands against them.
+            drop(textures);
+            let staging = match self.retry_on_oom("copy_texture_staging", || {
+                self.allocator
+                    .create_staging_buffer(
+                        plan.size,
+                        vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                        MemoryKind::Device,
+                    )
+                    .map_err(AllocError::Allocator)
+            }) {
                 Ok(staging) => staging,
                 Err(error) => {
-                    drop(textures);
                     drop(entry);
-                    return Err(self.map_allocation_error("copy_texture_staging", &error));
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.recording_live(&entry.list) {
+                self.allocator.destroy_buffer(staging);
+                return Err(error);
+            }
+            let textures = self.textures_read();
+            let (src, dst) = match (
+                textures.get(copy.src.texture),
+                textures.get(copy.dst.texture),
+            ) {
+                (Ok(src), Ok(dst)) => (src.payload.image, dst.payload.image),
+                (Err(error), _) | (_, Err(error)) => {
+                    drop(textures);
+                    self.allocator.destroy_buffer(staging);
+                    return Err(error);
                 }
             };
             let (out, back): (Vec<_>, Vec<_>) = plan.regions.into_iter().unzip();
@@ -419,6 +442,8 @@ impl VkHost {
                     .saturating_add(CMD_BARRIER_BYTES),
             );
         } else {
+            let src = textures.get(copy.src.texture)?.payload.image;
+            let dst = textures.get(copy.dst.texture)?.payload.image;
             unsafe {
                 device.cmd_copy_image(vk_list.cmd, src, src_layout, dst, dst_layout, &regions)
             };
