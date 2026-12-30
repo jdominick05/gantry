@@ -84,6 +84,11 @@ fn attached(
     view: TextureViewId,
 ) -> GpuResult<Attached> {
     let (desc, payload) = textures.view(view)?;
+    if payload.mapped {
+        return Err(GpuError::InvalidArgument(
+            "a mapped view is not an attachment",
+        ));
+    }
     Ok(Attached {
         view: desc,
         desc: textures.desc(desc.texture)?,
