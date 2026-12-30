@@ -407,12 +407,8 @@ impl Context {
                 unsafe { instance.get_physical_device_features2(pd, &mut features) };
                 query.report_address_binding == vk::TRUE
             };
-        let submit_markers_off = matches!(
-            std::env::var("GANTRY_SUBMIT_MARKERS").as_deref(),
-            Ok("0" | "off")
-        );
-        let submit_markers_per_list =
-            std::env::var("GANTRY_SUBMIT_MARKERS").as_deref() != Ok("submits");
+        let (submit_markers_off, submit_markers_per_list, submit_markers_calls) =
+            parse_submit_markers_env(std::env::var("GANTRY_SUBMIT_MARKERS").ok().as_deref());
         let buffer_marker_enabled = !submit_markers_off
             && device_extensions
                 .iter()
@@ -1002,6 +998,7 @@ impl Context {
             buffer_marker,
             submit_markers_off,
             submit_markers_per_list,
+            submit_markers_calls,
             debug,
             address_report,
         })
@@ -1290,6 +1287,18 @@ pub(super) fn check_subgroup_operations(
 }
 
 /// `VUID-VkPhysicalDeviceVulkan12Features-shaderOutputViewportIndex-02819`:
+/// Parse `GANTRY_SUBMIT_MARKERS` into `(off, per_list, calls)`.
+///
+/// Default (unset) keeps submission and between-list marks on and per-call marks off.
+pub(crate) fn parse_submit_markers_env(value: Option<&str>) -> (bool, bool, bool) {
+    match value {
+        Some("0" | "off") => (true, false, false),
+        Some("submits") => (false, false, false),
+        Some("calls") => (false, true, true),
+        _ => (false, true, false),
+    }
+}
+
 /// `shaderOutputViewportIndex` requires `multiViewport` to be enabled too.
 pub(super) fn enable_shader_output_viewport_index(
     multi_viewport: vk::Bool32,

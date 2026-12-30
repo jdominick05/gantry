@@ -9,7 +9,7 @@ mod subgroup;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use device::{DeviceFaultQuery, DeviceFaultVendorEntry};
+pub(crate) use device::{parse_submit_markers_env, DeviceFaultQuery, DeviceFaultVendorEntry};
 pub use features::{Features, PortabilitySubset, UpdateAfterBindLimits};
 pub use limits::{ConservativeRasterLimits, MeshLimits};
 pub(crate) use subgroup::{plan_subgroup_size, SubgroupSizeCapabilities, SubgroupSizeOps};
@@ -111,6 +111,9 @@ pub struct Context {
     /// Whether marks are also written between a submission's lists: unless
     /// `GANTRY_SUBMIT_MARKERS` is `submits`.
     pub submit_markers_per_list: bool,
+    /// Whether marks are also written around each shader-running call inside a
+    /// command list: only when `GANTRY_SUBMIT_MARKERS` is `calls`.
+    pub submit_markers_calls: bool,
     debug: Option<DebugUtils>,
     /// The driver's reports of bound device address ranges, where it gives them.
     pub(crate) address_report: Option<address_report::AddressReport>,

@@ -8,11 +8,13 @@ use gantry_host_api::command::{
 };
 use gantry_host_api::device::A8Path;
 use gantry_host_api::handle::{CommandListId, TextureViewId};
+use gantry_host_api::loss::CallKind;
 use gantry_host_api::pipeline::check_depth_bounds_range;
 use gantry_host_api::resource::{Format, GpuAddress, TextureDesc};
 use gantry_host_api::{GpuError, GpuResult};
 
 use super::a8;
+use super::call_marks::record_marked_call;
 use super::commands::{Used, WRONG_KIND};
 use super::draws::{
     self, check_clear, check_clear_depth_planes, check_dispatch, check_dispatch_indirect,
@@ -30,6 +32,15 @@ use super::{lock_list_live, SignaturePayload, VkHost, VkTexture, VkView};
 use crate::command::check_indexed_draw;
 use crate::resources::MemoryKind;
 use crate::sync::barrier as memory_barrier;
+
+/// Pack the bound pipeline id for per-call marker entries.
+fn bound_pipeline_u64(bound: Option<&roots::Bound>) -> u64 {
+    match bound.map(|b| b.pipeline) {
+        Some(BoundPipeline::Graphics(id)) => id.to_u64(),
+        Some(BoundPipeline::Compute(id)) => id.to_u64(),
+        None => 0,
+    }
+}
 
 /// Which indirect draw [`VkHost::record_draw_indirect`] records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +364,12 @@ impl VkHost {
             _ => None,
         };
         let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
+        let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
+        let call_kind = match draw {
+            Draw::Plain(_) => CallKind::Draw,
+            Draw::Indexed(_) => CallKind::DrawIndexed,
+            Draw::Mesh(_) => CallKind::DrawMeshTasks,
+        };
         let cmd = vk_list.cmd;
         self.bind_draw_state(
             cmd,
@@ -364,31 +381,38 @@ impl VkHost {
             &vertex,
             index,
         );
-        unsafe {
-            match draw {
-                // `record_draw` refused a mesh draw without the loader above.
-                Draw::Mesh(args) => {
-                    if let Some(loader) = &self.mesh_loader {
-                        loader.cmd_draw_mesh_tasks(cmd, args.x, args.y, args.z);
+        record_marked_call(
+            entry.call_marks.as_mut(),
+            self.context.buffer_marker.as_ref(),
+            cmd,
+            call_kind,
+            call_pipeline,
+            || unsafe {
+                match draw {
+                    // `record_draw` refused a mesh draw without the loader above.
+                    Draw::Mesh(args) => {
+                        if let Some(loader) = &self.mesh_loader {
+                            loader.cmd_draw_mesh_tasks(cmd, args.x, args.y, args.z);
+                        }
                     }
+                    Draw::Plain(args) => device.cmd_draw(
+                        cmd,
+                        args.vertex_count,
+                        args.instance_count,
+                        args.first_vertex,
+                        args.first_instance,
+                    ),
+                    Draw::Indexed(args) => device.cmd_draw_indexed(
+                        cmd,
+                        args.index_count,
+                        args.instance_count,
+                        args.first_index,
+                        args.base_vertex,
+                        args.first_instance,
+                    ),
                 }
-                Draw::Plain(args) => device.cmd_draw(
-                    cmd,
-                    args.vertex_count,
-                    args.instance_count,
-                    args.first_vertex,
-                    args.first_instance,
-                ),
-                Draw::Indexed(args) => device.cmd_draw_indexed(
-                    cmd,
-                    args.index_count,
-                    args.instance_count,
-                    args.first_index,
-                    args.base_vertex,
-                    args.first_instance,
-                ),
-            }
-        }
+            },
+        );
         entry.list.uses(&used);
         entry.list.note_recorded_bytes(
             CMD_BASE_BYTES.saturating_add((vertex.len() as u64).saturating_mul(64)),
@@ -561,6 +585,15 @@ impl VkHost {
             None => None,
         };
         let set = self.set_binding(plan.draw.texture_set, roots, root.bound.as_ref())?;
+        let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
+        let call_kind = match (draw_kind, count_vk.is_some()) {
+            (IndirectDraw::Plain, false) => CallKind::DrawIndirect,
+            (IndirectDraw::Plain, true) => CallKind::DrawIndirectCount,
+            (IndirectDraw::Indexed, false) => CallKind::DrawIndexedIndirect,
+            (IndirectDraw::Indexed, true) => CallKind::DrawIndexedIndirectCount,
+            (IndirectDraw::Mesh, false) => CallKind::DrawMeshTasksIndirect,
+            (IndirectDraw::Mesh, true) => CallKind::DrawMeshTasksIndirectCount,
+        };
         let cmd = vk_list.cmd;
         self.bind_draw_state(
             cmd,
@@ -572,67 +605,76 @@ impl VkHost {
             &vertex,
             index,
         );
-        unsafe {
-            match (draw_kind, count_vk) {
-                (IndirectDraw::Mesh, count) => {
-                    // Refused above without the loader.
-                    if let Some(loader) = &self.mesh_loader {
-                        match count {
-                            None => loader.cmd_draw_mesh_tasks_indirect(
-                                cmd,
-                                arg_vk,
-                                plan.offset,
-                                args.count,
-                                args.stride,
-                            ),
-                            Some((cnt_buf, cnt_off)) => loader.cmd_draw_mesh_tasks_indirect_count(
-                                cmd,
-                                arg_vk,
-                                plan.offset,
-                                cnt_buf,
-                                cnt_off,
-                                args.count,
-                                args.stride,
-                            ),
+        record_marked_call(
+            entry.call_marks.as_mut(),
+            self.context.buffer_marker.as_ref(),
+            cmd,
+            call_kind,
+            call_pipeline,
+            || unsafe {
+                match (draw_kind, count_vk) {
+                    (IndirectDraw::Mesh, count) => {
+                        // Refused above without the loader.
+                        if let Some(loader) = &self.mesh_loader {
+                            match count {
+                                None => loader.cmd_draw_mesh_tasks_indirect(
+                                    cmd,
+                                    arg_vk,
+                                    plan.offset,
+                                    args.count,
+                                    args.stride,
+                                ),
+                                Some((cnt_buf, cnt_off)) => {
+                                    loader.cmd_draw_mesh_tasks_indirect_count(
+                                        cmd,
+                                        arg_vk,
+                                        plan.offset,
+                                        cnt_buf,
+                                        cnt_off,
+                                        args.count,
+                                        args.stride,
+                                    );
+                                }
+                            }
                         }
                     }
+                    (IndirectDraw::Plain, None) => {
+                        device.cmd_draw_indirect(cmd, arg_vk, plan.offset, args.count, args.stride);
+                    }
+                    (IndirectDraw::Plain, Some((cnt_buf, cnt_off))) => {
+                        device.cmd_draw_indirect_count(
+                            cmd,
+                            arg_vk,
+                            plan.offset,
+                            cnt_buf,
+                            cnt_off,
+                            args.count,
+                            args.stride,
+                        );
+                    }
+                    (IndirectDraw::Indexed, None) => {
+                        device.cmd_draw_indexed_indirect(
+                            cmd,
+                            arg_vk,
+                            plan.offset,
+                            args.count,
+                            args.stride,
+                        );
+                    }
+                    (IndirectDraw::Indexed, Some((cnt_buf, cnt_off))) => {
+                        device.cmd_draw_indexed_indirect_count(
+                            cmd,
+                            arg_vk,
+                            plan.offset,
+                            cnt_buf,
+                            cnt_off,
+                            args.count,
+                            args.stride,
+                        );
+                    }
                 }
-                (IndirectDraw::Plain, None) => {
-                    device.cmd_draw_indirect(cmd, arg_vk, plan.offset, args.count, args.stride);
-                }
-                (IndirectDraw::Plain, Some((cnt_buf, cnt_off))) => {
-                    device.cmd_draw_indirect_count(
-                        cmd,
-                        arg_vk,
-                        plan.offset,
-                        cnt_buf,
-                        cnt_off,
-                        args.count,
-                        args.stride,
-                    );
-                }
-                (IndirectDraw::Indexed, None) => {
-                    device.cmd_draw_indexed_indirect(
-                        cmd,
-                        arg_vk,
-                        plan.offset,
-                        args.count,
-                        args.stride,
-                    );
-                }
-                (IndirectDraw::Indexed, Some((cnt_buf, cnt_off))) => {
-                    device.cmd_draw_indexed_indirect_count(
-                        cmd,
-                        arg_vk,
-                        plan.offset,
-                        cnt_buf,
-                        cnt_off,
-                        args.count,
-                        args.stride,
-                    );
-                }
-            }
-        }
+            },
+        );
         entry.list.uses(&used);
         entry.list.note_recorded_bytes(
             CMD_BASE_BYTES.saturating_add((vertex.len() as u64).saturating_mul(64)),
@@ -956,11 +998,19 @@ impl VkHost {
             self.draw_caps.max_dispatch,
         )?;
         let set = self.set_binding(reads, roots, root.bound.as_ref())?;
+        let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
         let device = &self.context.device;
         if let Some((binder, layout)) = set {
             binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
         }
-        unsafe { device.cmd_dispatch(vk_list.cmd, args.x, args.y, args.z) };
+        record_marked_call(
+            entry.call_marks.as_mut(),
+            self.context.buffer_marker.as_ref(),
+            vk_list.cmd,
+            CallKind::Dispatch,
+            call_pipeline,
+            || unsafe { device.cmd_dispatch(vk_list.cmd, args.x, args.y, args.z) },
+        );
         entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
@@ -993,10 +1043,18 @@ impl VkHost {
         let buffer = buffers.payload(plan.buffer)?.buffer;
         let device = &self.context.device;
         let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
+        let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
         if let Some((binder, layout)) = set {
             binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
         }
-        unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, plan.offset) };
+        record_marked_call(
+            entry.call_marks.as_mut(),
+            self.context.buffer_marker.as_ref(),
+            vk_list.cmd,
+            CallKind::DispatchIndirect,
+            call_pipeline,
+            || unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, plan.offset) },
+        );
         entry.list.uses(&[Used::Buffer(plan.buffer)]);
         entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
@@ -1020,9 +1078,8 @@ impl VkHost {
         let buffers_guard = self.buffers_read();
         let roots = &*roots_guard;
         let buffers = &*buffers_guard;
-        let root = &entry.list.root;
         let plan = check_dispatch_indirect_ex(
-            root.bound.as_ref(),
+            entry.list.root.bound.as_ref(),
             |id| Ok(roots.compute.get(id)?.payload.texture_set),
             args,
             |addr| buffers.resolve_address(addr),
@@ -1036,7 +1093,8 @@ impl VkHost {
             let _ = buffers.payload(cnt_id)?;
             used.push(Used::Buffer(cnt_id));
         }
-        let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
+        let set = self.set_binding(plan.texture_set, roots, entry.list.root.bound.as_ref())?;
+        let call_pipeline = bound_pipeline_u64(entry.list.root.bound.as_ref());
         let device = &self.context.device;
         if let Some(count_addr) = plan.count_address {
             let scratch_bytes =
@@ -1094,14 +1152,23 @@ impl VkHost {
                 );
             }
             if let Some(clamp) = clamp_guard.as_ref() {
-                clamp.record(
-                    device,
+                record_marked_call(
+                    entry.call_marks.as_mut(),
+                    self.context.buffer_marker.as_ref(),
                     vk_list.cmd,
-                    count_addr,
-                    args.address,
-                    scratch.address,
-                    plan.stride,
-                    plan.count,
+                    CallKind::InternalDispatch,
+                    0,
+                    || {
+                        clamp.record(
+                            device,
+                            vk_list.cmd,
+                            count_addr,
+                            args.address,
+                            scratch.address,
+                            plan.stride,
+                            plan.count,
+                        );
+                    },
                 );
             }
             drop(clamp_guard);
@@ -1121,7 +1188,7 @@ impl VkHost {
                     &vk::DependencyInfo::default().buffer_memory_barriers(&post_barrier),
                 );
             }
-            if let Some(bound) = root.bound.as_ref() {
+            if let Some(bound) = entry.list.root.bound.as_ref() {
                 let caller = &roots.pipeline(bound.pipeline)?.payload;
                 unsafe {
                     device.cmd_bind_pipeline(
@@ -1136,25 +1203,55 @@ impl VkHost {
                     caller.layout,
                     self.context.features.pipeline_stages(),
                     0,
-                    &root.shadow,
+                    &entry.list.root.shadow,
                 );
             }
             if let Some((binder, layout)) = set {
                 binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
             }
             let packed_stride = u64::from(IndirectArgs::DISPATCH_RECORD_BYTES);
-            for index in 0..plan.count {
-                let offset = u64::from(index) * packed_stride;
-                unsafe { device.cmd_dispatch_indirect(vk_list.cmd, scratch.buffer, offset) };
+            if let Some(cm) = entry.call_marks.as_mut() {
+                let loader = self.context.buffer_marker.as_ref();
+                for index in 0..plan.count {
+                    let offset = u64::from(index) * packed_stride;
+                    let call = cm.before_call(
+                        CallKind::DispatchIndirect,
+                        call_pipeline,
+                        loader,
+                        vk_list.cmd,
+                    );
+                    unsafe { device.cmd_dispatch_indirect(vk_list.cmd, scratch.buffer, offset) };
+                    cm.after_call(call, loader, vk_list.cmd);
+                }
+            } else {
+                for index in 0..plan.count {
+                    let offset = u64::from(index) * packed_stride;
+                    unsafe { device.cmd_dispatch_indirect(vk_list.cmd, scratch.buffer, offset) };
+                }
             }
             entry.staging.push(scratch);
         } else {
             if let Some((binder, layout)) = set {
                 binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
             }
-            for index in 0..plan.count {
-                let offset = plan.offset + u64::from(index) * u64::from(plan.stride);
-                unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, offset) };
+            if let Some(cm) = entry.call_marks.as_mut() {
+                let loader = self.context.buffer_marker.as_ref();
+                for index in 0..plan.count {
+                    let offset = plan.offset + u64::from(index) * u64::from(plan.stride);
+                    let call = cm.before_call(
+                        CallKind::DispatchIndirect,
+                        call_pipeline,
+                        loader,
+                        vk_list.cmd,
+                    );
+                    unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, offset) };
+                    cm.after_call(call, loader, vk_list.cmd);
+                }
+            } else {
+                for index in 0..plan.count {
+                    let offset = plan.offset + u64::from(index) * u64::from(plan.stride);
+                    unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, offset) };
+                }
             }
         }
         entry.list.uses(&used);
