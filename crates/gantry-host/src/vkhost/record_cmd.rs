@@ -928,12 +928,20 @@ impl VkHost {
                     },
                     self.last_completed.load(Ordering::Acquire),
                 )
-                .map(|[start, end]| {
+                .map(|marks| {
                     let list =
                         |buffer| vk::CommandBufferSubmitInfo::default().command_buffer(buffer);
-                    std::iter::once(list(start))
-                        .chain(cmd_infos.as_slice().iter().copied())
-                        .chain(std::iter::once(list(end)))
+                    let between =
+                        cmd_infos
+                            .as_slice()
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(index, info)| {
+                                std::iter::once(*info).chain(marks.after(index).map(list))
+                            });
+                    std::iter::once(list(marks.start()))
+                        .chain(between)
+                        .chain(std::iter::once(list(marks.end())))
                         .collect()
                 });
             let info = vk::SubmitInfo2::default()

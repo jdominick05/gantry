@@ -874,6 +874,11 @@ impl HostGpu for RecordingHost {
         }
     }
 
+    // Not traced: it reads what the host kept and changes nothing.
+    fn lost_device_report(&self) -> Option<crate::loss::LostDeviceReport> {
+        self.inner.lost_device_report()
+    }
+
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
         let result = self.inner.fence_value(fence);
         let mut book = self.book();

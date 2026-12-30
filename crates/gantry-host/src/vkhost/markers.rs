@@ -6,6 +6,10 @@
 //! Where the device has no such extension, or with `GANTRY_SUBMIT_MARKERS=0`, there are none
 //! and nothing else differs.
 //!
+//! A mark is also written after each command list but the last, up to [`BETWEEN`] of them, so
+//! that a submission in flight can be narrowed to the lists that had not ended.
+//! `GANTRY_SUBMIT_MARKERS=submits` leaves these out.
+//!
 //! What a report can conclude, given that one queue runs several submissions at once:
 //!
 //! - start set: the queue's front end reached the submission, its semaphore waits satisfied;
@@ -26,6 +30,10 @@ use crate::resources::{Allocator, Buffer, MemoryKind};
 
 /// Submissions that can be marked at once. One beyond that is submitted without marks.
 const SLOTS: usize = 512;
+/// Marks between the lists of one submission.
+pub(super) const BETWEEN: usize = 7;
+/// Words and command buffers of one slot: the start, the end, and the marks between.
+const STRIDE: usize = 2 + BETWEEN;
 /// Lines of a report about submissions that started and did not end, and that did not start.
 const SHOWN_OPEN: usize = 32;
 const SHOWN_NOT_REACHED: usize = 8;
@@ -50,11 +58,12 @@ pub(super) enum Markers {
 
 pub(super) struct Ring {
     pool: vk::CommandPool,
-    /// Per slot: the list that writes the start mark and the one that writes the end mark, each
-    /// recorded once.
-    commands: Vec<[vk::CommandBuffer; 2]>,
+    /// Per slot: the lists that write the start mark, the end mark and the marks between,
+    /// each recorded once. Without marks between, those entries are null.
+    commands: Vec<[vk::CommandBuffer; STRIDE]>,
+    per_list: bool,
     buffer: Buffer,
-    /// The mapped address of `buffer`: two words per slot, start and end.
+    /// The mapped address of `buffer`: `STRIDE` words per slot, in the order of `commands`.
     words: u64,
     records: Mutex<Vec<Option<Record>>>,
 }
@@ -66,9 +75,9 @@ impl Ring {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn word(&self, slot: usize, end: usize) -> *mut u32 {
-        // In range: `buffer` holds two words for every slot.
-        (self.words as *mut u32).wrapping_add(slot * 2 + end)
+    fn word(&self, slot: usize, mark: usize) -> *mut u32 {
+        // In range: `buffer` holds `STRIDE` words for every slot.
+        (self.words as *mut u32).wrapping_add(slot * STRIDE + mark)
     }
 }
 
@@ -98,10 +107,10 @@ impl Markers {
         }
     }
 
-    /// The two lists to put around the submission `record` describes. `completed` is a host
-    /// timeline value the GPU is known to have finished. `None` when there are no markers, or
-    /// the slot's last submission may still be running.
-    pub(super) fn begin(&self, record: Record, completed: u64) -> Option<[vk::CommandBuffer; 2]> {
+    /// The lists to put around and between those of the submission `record` describes.
+    /// `completed` is a host timeline value the GPU is known to have finished. `None` when
+    /// there are no markers, or the slot's last submission may still be running.
+    pub(super) fn begin(&self, record: Record, completed: u64) -> Option<Marks> {
         let Self::On(ring) = self else {
             return None;
         };
@@ -113,11 +122,18 @@ impl Markers {
         // SAFETY: the words are in the mapped buffer, and the slot's last submission has
         // finished, so the device does not write them.
         unsafe {
-            ring.word(slot, 0).write_volatile(0);
-            ring.word(slot, 1).write_volatile(0);
+            for mark in 0..STRIDE {
+                ring.word(slot, mark).write_volatile(0);
+            }
         }
         records[slot] = Some(record);
-        Some(ring.commands[slot])
+        let commands = ring.commands[slot];
+        let between = if ring.per_list {
+            record.lists.saturating_sub(1).min(BETWEEN)
+        } else {
+            0
+        };
+        Some(Marks { commands, between })
     }
 
     /// The submission `serial` was not made after all.
@@ -132,8 +148,9 @@ impl Markers {
         }
     }
 
-    /// Each remembered submission with its two marks as they are now.
-    pub(super) fn read(&self) -> Vec<(Record, bool, bool)> {
+    /// Each remembered submission with its marks as they are now: whether it started, whether
+    /// it ended, and with marks between, how many of its lists from the first had ended.
+    pub(super) fn read(&self) -> Vec<(Record, bool, bool, Option<usize>)> {
         let Self::On(ring) = self else {
             return Vec::new();
         };
@@ -143,13 +160,13 @@ impl Markers {
             .filter_map(|(slot, record)| {
                 // SAFETY: the words are in the mapped buffer; the device may write them at any
                 // time, which is why the read is volatile.
-                let (start, end) = unsafe {
-                    (
-                        ring.word(slot, 0).read_volatile(),
-                        ring.word(slot, 1).read_volatile(),
-                    )
-                };
-                record.map(|r| (r, start != 0, end != 0))
+                let marks: [bool; STRIDE] = std::array::from_fn(|mark| unsafe {
+                    ring.word(slot, mark).read_volatile() != 0
+                });
+                record.map(|r| {
+                    let lists_ended = ring.per_list.then(|| lists_ended(r.lists, &marks));
+                    (r, marks[0], marks[1], lists_ended)
+                })
             })
             .collect()
     }
@@ -178,8 +195,9 @@ impl Ring {
         allocator: &Allocator,
     ) -> anyhow::Result<Self> {
         let device = &context.device;
+        let per_list = context.submit_markers_per_list;
         let buffer = allocator.create_staging_buffer(
-            (SLOTS * 8) as u64,
+            (SLOTS * STRIDE * 4) as u64,
             vk::BufferUsageFlags::TRANSFER_DST,
             MemoryKind::Readback,
         )?;
@@ -196,16 +214,18 @@ impl Ring {
                 return Err(error.into());
             }
         };
-        let record = || -> Result<Vec<[vk::CommandBuffer; 2]>, vk::Result> {
+        let used = if per_list { STRIDE } else { 2 };
+        let record = || -> Result<Vec<[vk::CommandBuffer; STRIDE]>, vk::Result> {
             let allocate = vk::CommandBufferAllocateInfo::default()
                 .command_pool(pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count((SLOTS * 2) as u32);
+                .command_buffer_count((SLOTS * used) as u32);
             // SAFETY: `pool` was just made and is used by this thread only.
             let lists = unsafe { device.allocate_command_buffers(&allocate) }?;
             for (index, &list) in lists.iter().enumerate() {
-                // The start of slot `index / 2` for an even index, its end for an odd one.
-                let stage = if index % 2 == 0 {
+                // Mark `index % used` of slot `index / used`: 0 is the start.
+                let (slot, mark) = (index / used, index % used);
+                let stage = if mark == 0 {
                     vk::PipelineStageFlags::TOP_OF_PIPE
                 } else {
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE
@@ -219,13 +239,20 @@ impl Ring {
                         list,
                         stage,
                         buffer.buffer,
-                        (index * 4) as u64,
+                        ((slot * STRIDE + mark) * 4) as u64,
                         1,
                     );
                     device.end_command_buffer(list)?;
                 }
             }
-            Ok(lists.chunks_exact(2).map(|p| [p[0], p[1]]).collect())
+            Ok(lists
+                .chunks_exact(used)
+                .map(|slot| {
+                    let mut commands = [vk::CommandBuffer::null(); STRIDE];
+                    commands[..used].copy_from_slice(slot);
+                    commands
+                })
+                .collect())
         };
         match record() {
             Ok(commands) => Ok(Self {
@@ -233,6 +260,7 @@ impl Ring {
                 commands,
                 words: words as u64,
                 buffer,
+                per_list,
                 records: Mutex::new(vec![None; SLOTS]),
             }),
             Err(error) => {
@@ -245,23 +273,58 @@ impl Ring {
     }
 }
 
+/// The lists of one submission to put around and between its own.
+pub(super) struct Marks {
+    commands: [vk::CommandBuffer; STRIDE],
+    /// Marks to put between the submission's lists, after the first ones.
+    between: usize,
+}
+
+impl Marks {
+    pub(super) fn start(&self) -> vk::CommandBuffer {
+        self.commands[0]
+    }
+
+    pub(super) fn end(&self) -> vk::CommandBuffer {
+        self.commands[1]
+    }
+
+    /// The mark to put after list `index`, where one goes there.
+    pub(super) fn after(&self, index: usize) -> Option<vk::CommandBuffer> {
+        (index < self.between).then(|| self.commands[2 + index])
+    }
+}
+
+/// How many of a submission's `lists`, from the first, its marks show ended. `marks` are a
+/// slot's words: start, end, then one after each list but the last.
+fn lists_ended(lists: usize, marks: &[bool; STRIDE]) -> usize {
+    if marks[1] {
+        return lists;
+    }
+    marks[2..]
+        .iter()
+        .take(lists.saturating_sub(1))
+        .take_while(|&&set| set)
+        .count()
+}
+
 /// The report's lines from each submission and whether its start and end mark are set.
-fn format_marks(mut entries: Vec<(Record, bool, bool)>) -> Vec<String> {
+fn format_marks(mut entries: Vec<(Record, bool, bool, Option<usize>)>) -> Vec<String> {
     entries.sort_unstable_by_key(|(r, ..)| r.serial);
     let newest_ended = entries
         .iter()
-        .filter(|(_, _, ended)| *ended)
+        .filter(|(_, _, ended, _)| *ended)
         .map(|(r, ..)| r.serial)
         .max()
         .unwrap_or(0);
-    let open: Vec<&Record> = entries
+    let open: Vec<(&Record, Option<usize>)> = entries
         .iter()
-        .filter(|(_, started, ended)| *started && !*ended)
-        .map(|(r, ..)| r)
+        .filter(|(_, started, ended, _)| *started && !*ended)
+        .map(|(r, _, _, lists_ended)| (r, *lists_ended))
         .collect();
     let not_reached: Vec<&Record> = entries
         .iter()
-        .filter(|(r, started, ended)| !*started && !*ended && r.serial > newest_ended)
+        .filter(|(r, started, ended, _)| !*started && !*ended && r.serial > newest_ended)
         .map(|(r, ..)| r)
         .collect();
     let value = |v: Option<(FenceId, u64)>| {
@@ -281,11 +344,13 @@ fn format_marks(mut entries: Vec<(Record, bool, bool)>) -> Vec<String> {
         open.len(),
         not_reached.len()
     )];
-    lines.extend(
-        open.iter()
-            .take(SHOWN_OPEN)
-            .map(|r| line("started, not ended", r)),
-    );
+    lines.extend(open.iter().take(SHOWN_OPEN).map(|&(r, lists_ended)| {
+        let mut text = line("started, not ended", r);
+        if let Some(ended) = lists_ended {
+            text.push_str(&format!(" lists_ended={ended}"));
+        }
+        text
+    }));
     lines.extend(
         not_reached
             .iter()
@@ -311,12 +376,12 @@ mod tests {
     #[test]
     fn a_report_names_what_started_and_did_not_end_oldest_first() {
         let lines = format_marks(vec![
-            (record(7), false, false),
-            (record(5), true, false),
-            (record(4), true, true),
-            (record(6), true, false),
+            (record(7), false, false, None),
+            (record(5), true, false, Some(1)),
+            (record(4), true, true, Some(2)),
+            (record(6), true, false, None),
             // Older than the newest ended one and unmarked: not "never reached".
-            (record(1), false, false),
+            (record(1), false, false, None),
         ]);
         assert_eq!(
             lines[0],
@@ -326,8 +391,29 @@ mod tests {
             lines[1].contains("started, not ended: serial=5 lists=2"),
             "{lines:?}"
         );
+        assert!(lines[1].ends_with("lists_ended=1"), "{lines:?}");
         assert!(lines[2].contains("serial=6"), "{lines:?}");
+        assert!(!lines[2].contains("lists_ended"), "{lines:?}");
         assert!(lines[3].contains("not started: serial=7"), "{lines:?}");
         assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn lists_end_in_order_and_an_end_mark_ends_them_all() {
+        let mut marks = [false; STRIDE];
+        marks[0] = true;
+        assert_eq!(lists_ended(4, &marks), 0);
+        marks[2] = true;
+        marks[4] = true;
+        assert_eq!(lists_ended(4, &marks), 1, "a gap ends the count");
+        marks[3] = true;
+        assert_eq!(lists_ended(4, &marks), 3);
+        assert_eq!(
+            lists_ended(2, &marks),
+            1,
+            "a list beyond the last mark waits for the end"
+        );
+        marks[1] = true;
+        assert_eq!(lists_ended(4, &marks), 4);
     }
 }

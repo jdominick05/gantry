@@ -627,7 +627,7 @@ pub struct Allocator {
     blocks: Mutex<Vec<Option<Block>>>,
     ledger: Arc<MemoryLedger>,
     /// Buffers released lately, for the report on a lost device.
-    retired: crate::retired::RetiredRanges,
+    retired: Arc<crate::retired::RetiredRanges>,
 }
 
 impl Allocator {
@@ -646,7 +646,7 @@ impl Allocator {
         }
     }
 
-    pub(crate) fn retired(&self) -> &crate::retired::RetiredRanges {
+    pub(crate) fn retired(&self) -> &Arc<crate::retired::RetiredRanges> {
         &self.retired
     }
 
@@ -898,6 +898,9 @@ impl Allocator {
         let emptied = empty
             .then(|| blocks[allocation.block as usize].take())
             .flatten();
+        if let Some(block) = &emptied {
+            self.retired.free_block(block.memory.as_raw());
+        }
         // No list names the block any more, so the driver can take its time
         // without every other thread waiting for the lock.
         drop(blocks);
@@ -1053,6 +1056,17 @@ impl Allocator {
         };
         self.ledger
             .record_buffer_created(requirements.size, is_staging_or_upload);
+        if allocation.block != u32::MAX {
+            self.retired.note_block(
+                allocation.memory.as_raw(),
+                address.saturating_sub(allocation.offset),
+                false,
+                || {
+                    let blocks = self.blocks.lock().expect("allocator poisoned");
+                    Some(blocks.get(allocation.block as usize)?.as_ref()?.size)
+                },
+            );
+        }
         Ok(Buffer {
             buffer,
             allocation,

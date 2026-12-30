@@ -187,6 +187,7 @@ pub mod error;
 pub mod execution;
 pub mod handle;
 pub mod host;
+pub mod loss;
 pub mod mock;
 pub mod pipeline;
 pub mod pipeline_binary;
@@ -208,6 +209,7 @@ pub use handle::{
     HeapId, Id, QueryHeapId, RootSignatureId, SwapchainId, TextureId, TextureViewId, TilePoolId,
 };
 pub use host::HostGpu;
+pub use loss::{LostDeviceReport, OpenSubmission};
 pub use pipeline::{DepthBias, VertexBindingDesc, VertexInputRate};
 pub use pipeline_binary::{PipelineBinary, PipelineBinaryStore, PipelineContent, PipelineOrigin};
 pub use resource::{GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements};

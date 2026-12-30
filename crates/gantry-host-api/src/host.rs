@@ -470,6 +470,12 @@ pub trait HostGpu: Send + Sync {
     /// Wait until every submitted command has completed.
     fn wait_idle(&self) -> GpuResult<()>;
 
+    /// What this host saw of a device loss: `None` from a host that saw none, and from one
+    /// that keeps no account of it.
+    fn lost_device_report(&self) -> Option<crate::loss::LostDeviceReport> {
+        None
+    }
+
     // ── swapchain ────────────────────────────────────────────────────────────
 
     /// Create a single-plane swapchain over `desc`'s surface.

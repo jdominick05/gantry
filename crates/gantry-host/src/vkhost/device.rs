@@ -373,6 +373,14 @@ impl VkHost {
                 continue;
             }
             self.log_retired(i, addr);
+            for line in self.allocator.retired().block_lines(i, addr) {
+                eprintln!("{line}");
+            }
+            if let Some(report) = &self.context.address_report {
+                for line in report.log().lines(i, addr) {
+                    eprintln!("{line}");
+                }
+            }
             let Some(buffers) = buffers.as_deref() else {
                 continue;
             };
@@ -438,6 +446,8 @@ impl VkHost {
             LOSS_REPORT_WAIT_TIMEOUT,
             || {
                 let report = self.context.query_device_fault_report();
+                // Kept before anything is printed, for a caller that will not wait for that.
+                self.keep_loss_report(&report);
                 let mut lines = format_loss_report(site, completed, submitted, &report);
                 if let Some(first) = lines.first_mut() {
                     // Said at once, so that a missing mark below is not read as anything.
