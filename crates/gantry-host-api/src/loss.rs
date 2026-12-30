@@ -9,7 +9,8 @@ use crate::FenceId;
 pub struct LostDeviceReport {
     /// Device addresses the driver reported as faulting. A zero is left out.
     pub fault_addresses: Vec<u64>,
-    /// Submissions that started and were not seen to end, oldest first.
+    /// Submissions that started and were not seen to end, oldest first. Only marked ones, so
+    /// the list may be incomplete: a host marks a limited number at once.
     pub open: Vec<OpenSubmission>,
 }
 
@@ -23,6 +24,7 @@ pub struct OpenSubmission {
     /// Command lists in the submission.
     pub lists: usize,
     /// How many of them, from the first, were seen to end. `None` where the host marks
-    /// whole submissions only.
+    /// whole submissions only. A host marks a limited number of lists, so this can stay
+    /// below what did end.
     pub lists_ended: Option<usize>,
 }

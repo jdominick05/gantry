@@ -474,6 +474,11 @@ pub trait HostGpu: Send + Sync {
 
     /// What this host saw of a device loss: `None` from a host that saw none, and from one
     /// that keeps no account of it.
+    ///
+    /// The report is kept when the call that found the loss has had its answer from the
+    /// driver and the driver has been asked for its fault information. Until then, while that
+    /// call is still in the driver among other times, this answers `None`. It may be asked
+    /// from another thread, and can answer before the failing call has returned to its caller.
     fn lost_device_report(&self) -> Option<crate::loss::LostDeviceReport> {
         None
     }
