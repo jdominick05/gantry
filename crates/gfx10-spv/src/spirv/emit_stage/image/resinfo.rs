@@ -592,7 +592,6 @@ impl StageEmit<'_> {
             offset,
         )?;
 
-        let u4 = self.uvec4_type.expect("uvec4 for resinfo");
         let res = writer.id();
         if u32::from(*dim) == IMAGE_DIM_CUBE {
             let helper = self.cube_resinfo_helper.ok_or(ShaderError::Unsupported {
@@ -600,6 +599,7 @@ impl StageEmit<'_> {
                 what: "image set",
             })?;
             let is_array = self.is_cube_array_rsrc(writer, defined, inst, *rsrc, offset)?;
+            let u4 = self.uvec4_type.expect("uvec4 for cube resinfo");
             writer.op(
                 OP_FUNCTION_CALL,
                 &[u4, res, helper.function, slot, word1, mip, is_array],
@@ -616,6 +616,9 @@ impl StageEmit<'_> {
                     offset,
                     what: "image set",
                 })?;
+            // A module declares `uvec4` for a resinfo that it can emit, so the dimensions that
+            // are refused above must not ask for it.
+            let u4 = self.uvec4_type.expect("uvec4 for resinfo");
             writer.op(
                 OP_FUNCTION_CALL,
                 &[u4, res, helper.function, slot, word1, mip],
