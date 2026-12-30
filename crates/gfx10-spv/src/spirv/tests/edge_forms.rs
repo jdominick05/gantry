@@ -453,3 +453,162 @@ fn the_listed_null_destination_forms_are_refused() {
         );
     }
 }
+
+/// The refusal of `words` under `Approximate`, in a wave32 group of 32.
+fn approximate_refusal(words: &[u32], push_dwords: u32) -> Option<&'static str> {
+    let program = build(words, false);
+    let policy = EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate);
+    match emit_compute_with_options(
+        &program,
+        &thread_id_io(&program),
+        push_dwords,
+        [32, 1, 1],
+        0,
+        policy,
+    ) {
+        Err(ShaderError::Unsupported { what, .. }) => Some(what),
+        Err(other) => panic!("expected a refusal or a module, got {other:?}"),
+        Ok(module) => {
+            // Tests run at the same time, and the label names the file.
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::validate_vulkan_spirv(&format!("approximate_refusal_{next}"), &module.words);
+            None
+        }
+    }
+}
+
+fn with_store(mut words: Vec<u32>, register: u32) -> Vec<u32> {
+    words.extend(scalar_lane_store(register));
+    words
+}
+
+#[test]
+fn a_conditional_move_keeps_the_high_register_it_does_not_replace() {
+    // `SCC` is 0, so `s_cmov_b64 s[2:3], exec` leaves `s3` as it was.
+    for high in [
+        vop3(0xC2, 3, [0x84, V, 0], 0).to_vec(), // v_cmp_eq_u32 s3, 4, v0
+        vec![sop1(0x03, 3, 0x85)],               // s_mov_b32 s3, 5
+    ] {
+        let mut words = vop3(0xC2, 2, [0xA8, V, 0], 0).to_vec();
+        words.extend(high);
+        words.push(sopc(0x06, 0x80, 0x81)); // s_cmp_eq_u32 0, 1
+        words.push(sop1(0x06, 2, 126)); // s_cmov_b64 s[2:3], exec
+        assert_eq!(
+            approximate_refusal(&with_store(words, 3), 2),
+            Some("raw mask read")
+        );
+    }
+}
+
+#[test]
+fn a_lone_mask_that_reaches_a_join_with_a_pair_is_not_the_upper_lanes() {
+    // One arm copies `EXEC` into `s[2:3]`, the other writes `s2` and `s3` each on its own.
+    let mut arm = vec![sop1(0x04, 2, 126)]; // s_mov_b64 s[2:3], exec
+    let mut other = vop3(0xC2, 2, [0xA8, V, 0], 0).to_vec();
+    other.extend(vop3(0xC2, 3, [0x84, V, 0], 0));
+    arm.push(0xBF82_0000 | other.len() as u32); // s_branch over the other arm
+    let mut head = vec![
+        sopc(0x06, 4, 0x80),           // s_cmp_eq_u32 s4, 0
+        0xBF85_0000 | arm.len() as u32, // s_cbranch_scc1 to the other arm
+    ];
+    head.extend(arm);
+    head.extend(other);
+    for (name, tail, read) in [
+        ("copy", vec![sop1(0x04, 6, 2)], 7),
+        ("upper", vec![], 3),
+        ("compare", vec![sopc(0x12, 2, 0x80), sop2(0x0A, 8, 0x81, 0x80)], 8),
+        ("bit", vec![sopc(0x0F, 2, 0xA4), sop2(0x0A, 8, 0x81, 0x80)], 8),
+    ] {
+        let mut words = head.clone();
+        words.extend(tail);
+        assert!(
+            approximate_refusal(&with_store(words, read), 5).is_some(),
+            "{name} gave a module"
+        );
+    }
+}
+
+#[test]
+fn an_integer_in_the_high_register_of_a_mask_pair_is_refused_unless_it_is_zero() {
+    let low = || vop3(0xC2, 2, [0xA8, V, 0], 0).to_vec(); // v_cmp_eq_u32 s2, 40, v0
+    let copy = sop1(0x04, 4, 2); // s_mov_b64 s[4:5], s[2:3]
+    // `s3` as the launch bound it: a user data dword, beside the mask.
+    let mut words = low();
+    words.push(copy);
+    assert_eq!(
+        approximate_refusal(&with_store(words, 5), 4),
+        Some("raw mask read")
+    );
+    // Two integers into a mask operation: `s3 | 0` is 5, which the mask result drops.
+    let words = vec![
+        sop1(0x03, 2, 0x81),   // s_mov_b32 s2, 1
+        sop1(0x03, 3, 0x85),   // s_mov_b32 s3, 5
+        sop2(0x11, 4, 2, 126), // s_or_b64 s[4:5], s[2:3], exec
+    ];
+    assert_eq!(
+        approximate_refusal(&with_store(words, 5), 2),
+        Some("raw mask read")
+    );
+    // Zero, a register the launch never wrote and the upper half of a pair are taken.
+    for (name, high) in [
+        ("zero", vec![sop1(0x03, 3, 0x80)]),
+        ("unwritten", vec![]),
+        ("pair", vec![sop1(0x04, 2, 126)]), // s_mov_b64 s[2:3], exec
+    ] {
+        let mut words = low();
+        words.extend(high);
+        words.push(copy);
+        assert_eq!(
+            approximate_refusal(&with_store(words, 4), 2),
+            None,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_bit_scan_takes_a_mask_on_its_own_in_vcc_hi() {
+    let mut words = vop3(0xC2, 106, [0xA8, V, 0], 0).to_vec(); // v_cmp_eq_u32 vcc_lo, 40, v0
+    words.push(sop1(0x3D, 107, 126)); // s_or_saveexec_b32 vcc_hi, exec_lo
+    words.push(sopc(0x0F, 106, 0xA4)); // s_bitcmp1_b64 vcc, 36
+    words.push(sop2(0x0A, 8, 0x81, 0x80)); // s_cselect_b32 s8, 1, 0
+    words.extend(scalar_lane_store(8));
+    assert_eq!(
+        run_approximate("lone_vcc_hi_scan", &words),
+        every_lane(1, false)
+    );
+    assert_eq!(
+        run_wave("lone_vcc_hi_scan", &words, false, &[]),
+        every_lane(1, false)
+    );
+}
+
+#[test]
+fn a_dead_instruction_with_a_refused_form_is_still_refused() {
+    let dead = |name: &str, words: Vec<u32>| {
+        let mut words = words;
+        words.push(S_ENDPGM);
+        let program = build(&words, false);
+        assert!(
+            emit_compute(&program, &no_io(), 2, [1, 1, 1]).is_err(),
+            "{name} gave a module"
+        );
+    };
+    // v_fmac_legacy_f32 v5, v1, v2 with `v5` never written.
+    dead(
+        "fmac_legacy",
+        vec![vop1(1, 1, 0x80), vop1(1, 2, 0x80), 0x06 << 25 | 5 << 17 | 2 << 9 | (V + 1)],
+    );
+    // s_cmov_b64 s[2:3], 1.0 and s_cmov_b64 s[2:3], scc.
+    for (name, source) in [("cmov_float", 0xF2), ("cmov_scc", 253)] {
+        dead(
+            name,
+            vec![
+                sop1(0x04, 2, 0x80),       // s_mov_b64 s[2:3], 0
+                sopc(0x06, 0x80, 0x80),    // s_cmp_eq_u32 0, 0
+                sop1(0x06, 2, source),
+            ],
+        );
+    }
+}

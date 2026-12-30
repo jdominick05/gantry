@@ -67,15 +67,21 @@ fn forms() -> Vec<(&'static str, u32, Vec<u32>)> {
     }
     for op in 0..0x100 {
         for dim in 0..8 {
-            for (dmask, d16, a16, unorm) in [
-                (0x1, false, false, false),
-                (0x3, false, false, false),
-                (0xF, false, false, true),
-                (0x1, true, true, false),
-                (0xF, false, true, false),
+            for (dmask, d16, a16, unorm, glc) in [
+                (0x1, false, false, false, false),
+                (0x3, false, false, false, false),
+                (0xF, false, false, true, false),
+                (0x1, true, true, false, false),
+                (0xF, false, true, false, false),
+                (0x0, false, false, false, false),
+                (0x2, false, false, false, false),
+                // `glc` makes an image atomic return the old texel.
+                (0x1, false, false, false, true),
+                (0x3, false, false, false, true),
+                (0xF, false, false, false, true),
             ] {
                 // Data from v20, address from v0, T# in s[0:7], S# in s[8:11].
-                let w0 = mimg_word0_op(op, dim, dmask, unorm);
+                let w0 = mimg_word0_op(op, dim, dmask, unorm) | u32::from(glc) << 13;
                 let w1 = mimg_word1(20, 0, 0, a16) | 2 << 21 | u32::from(d16) << 31;
                 add("mimg", op, vec![w0, w1]);
             }

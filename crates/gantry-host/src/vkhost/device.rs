@@ -15,7 +15,7 @@ use super::loss::{
 };
 use super::placed::VkBuffer;
 use super::{BufferTable, VkHost};
-use crate::context::{Context, DeviceFaultQuery};
+use crate::context::Context;
 use crate::resources::MemoryKind;
 
 /// `(major, minor)` of the API this host drives the device at: the instance
@@ -395,6 +395,28 @@ impl VkHost {
         }
     }
 
+    /// Say which released buffers held a fault address.
+    fn log_retired(&self, i: usize, addr: u64) {
+        let found = self.allocator.retired().find(addr, 4);
+        for r in &found.holding {
+            eprintln!(
+                "[vk-fault]   addr[{i}] in a released buffer: base={:#018x} size={:#x} (INSIDE +{:#x}) kind={:?} released after submission {} and {} ms ago",
+                r.address,
+                r.size,
+                addr - r.address,
+                r.kind,
+                r.after_submission,
+                r.when.elapsed().as_millis(),
+            );
+        }
+        if found.holding.is_empty() {
+            eprintln!(
+                "[vk-fault]   addr[{i}] in no released buffer ({} releases kept, older ones gone: {})",
+                found.kept, found.wrapped
+            );
+        }
+    }
+
     fn log_fault_addresses(&self, addrs: &[vk::DeviceFaultAddressInfoEXT]) {
         let buffers = self.try_buffers_read_bounded();
         for (i, info) in addrs.iter().enumerate() {
@@ -405,6 +427,15 @@ impl VkHost {
                     null_fault_line(i, info.address_type, info.address_precision)
                 );
                 continue;
+            }
+            self.log_retired(i, addr);
+            for line in self.allocator.retired().block_lines(i, addr) {
+                eprintln!("{line}");
+            }
+            if let Some(report) = &self.context.address_report {
+                for line in report.log().lines(i, addr) {
+                    eprintln!("{line}");
+                }
             }
             let Some(buffers) = buffers.as_deref() else {
                 continue;
@@ -471,13 +502,23 @@ impl VkHost {
             LOSS_REPORT_WAIT_TIMEOUT,
             || {
                 let report = self.context.query_device_fault_report();
-                for line in format_loss_report(site, completed, submitted, &report) {
+                // Kept before anything is printed, for a caller that will not wait for that.
+                self.keep_loss_report(&report);
+                let mut lines = format_loss_report(site, completed, submitted, &report);
+                if let Some(first) = lines.first_mut() {
+                    // Said at once, so that a missing mark below is not read as anything.
+                    first.push_str(" markers=");
+                    first.push_str(self.markers.state());
+                }
+                for line in lines {
                     eprintln!("{line}");
                 }
-                if let DeviceFaultQuery::Info { addresses, .. } = &report {
-                    if !addresses.is_empty() {
-                        self.log_fault_addresses(addresses);
-                    }
+                let addresses = report.addresses();
+                if !addresses.is_empty() {
+                    self.log_fault_addresses(addresses);
+                }
+                for line in self.markers.report() {
+                    eprintln!("{line}");
                 }
                 let _ = std::io::Write::flush(&mut std::io::stderr());
             },

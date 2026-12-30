@@ -15,6 +15,7 @@
 pub mod diagnostics;
 pub mod platform;
 
+mod address_log;
 pub mod barriers;
 pub mod command;
 pub mod context;
@@ -26,6 +27,7 @@ pub mod macos;
 pub mod pipeline;
 pub mod pipeline_binary;
 pub mod resources;
+mod retired;
 pub mod sync;
 pub mod texture;
 pub mod vkhost;

@@ -382,10 +382,11 @@ impl VkHost {
         let device = &self.context.device;
         let image = unsafe { device.create_image(&info, None) }
             .map_err(|err| self.map_vk_error("create_reserved_texture", err))?;
+        self.name_image(image, desc);
         let (reserved, metadata) = match self.reserved_layout(image, desc) {
             Ok(layout) => layout,
             Err(error) => {
-                unsafe { device.destroy_image(image, None) };
+                unsafe { self.destroy_named_image(image) };
                 return Err(error);
             }
         };

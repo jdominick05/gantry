@@ -550,24 +550,58 @@ impl StageEmit<'_> {
     /// Whether `value`, read as the upper lanes of a pair, may instead be a mask that a
     /// 32-bit write left in the high register on its own.
     pub(in crate::spirv::emit_stage) fn may_be_lone_mask(&self, value: Value) -> bool {
-        !self.mask_high.contains(&value) && self.lone_mask_ways(value).0
+        self.lone_mask_ways(value).0
     }
 
-    /// Whether the program writes `value`, so that it is not one that the launch left.
-    fn is_written_here(&self, value: Value) -> bool {
-        self.program.blocks.iter().any(|block| {
-            block.phis.iter().any(|phi| phi.value == value)
-                || block
-                    .insts
-                    .iter()
-                    .any(|inst| inst.writes.iter().any(|&(_, out)| out == value))
-        })
+    /// Whether a mask operation may drop `value`, the upper dword of one of its source
+    /// pairs: on every way to it, it is the upper half of a 64-bit write, is known to be 0,
+    /// or was never written and is not bound by the launch.
+    fn high_half_may_be_dropped(&self, value: Value, register: u8) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            if !seen.insert(value) || self.scalar_const_u32.get(&value) == Some(&0) {
+                continue;
+            }
+            let mut defined_here = false;
+            for (bi, block) in self.program.blocks.iter().enumerate() {
+                for phi in block.phis.iter().filter(|phi| phi.value == value) {
+                    defined_here = true;
+                    pending.extend(self.program.phi_sources(bi, phi).flatten());
+                }
+                for inst in &block.insts {
+                    let Some(&(Reg::S(written), _)) =
+                        inst.writes.iter().find(|&&(_, out)| out == value)
+                    else {
+                        continue;
+                    };
+                    defined_here = true;
+                    let pair = written % 2 == 1
+                        && inst
+                            .writes
+                            .iter()
+                            .any(|&(reg, _)| reg == Reg::S(written - 1));
+                    if !pair && !self.mask_high.contains(&value) {
+                        return false;
+                    }
+                }
+            }
+            // An input: user data and IDs are values; what the launch left is not.
+            if !defined_here
+                && register < crate::ir::VCC
+                && self.values.contains(&value)
+                && !self.scratch_undef_sgprs.contains(&value)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Under `Approximate` the upper dword of a wave32 mask reads as zero. That stands for
-    /// lanes the wave does not have, not for a value that a 32-bit write left in the high
-    /// register: a mask of its own, or an integer beside a mask that is not known to be 0.
-    /// A 64-bit mask operation that takes such a pair is refused.
+    /// lanes the wave does not have, not for a value: a 64-bit mask operation is refused
+    /// unless the high register of each source pair is one [`Self::high_half_may_be_dropped`]
+    /// accepts.
     pub(super) fn check_lone_high_sources(&self, inst: &Inst) -> Result<(), ShaderError> {
         let name = inst.name();
         let mask_op = matches!(
@@ -593,18 +627,37 @@ impl StageEmit<'_> {
         {
             return Ok(());
         }
-        for operand in operands(inst) {
-            if let Operand::Scalar { code, dwords: 2 } = *operand
-                && !is_exec_reg(Reg::S(code))
-                && let Some(high) = code.checked_add(1).and_then(|c| inst.read(Reg::S(c)))
-                && if self.ty(high) == Ty::Bool {
-                    self.may_be_lone_mask(high)
-                } else {
-                    inst.read(Reg::S(code))
-                        .is_some_and(|low| self.ty(low) == Ty::Bool)
-                        && self.is_written_here(high)
-                        && self.const_u32.get(&high) != Some(&0)
-                }
+        // `s_cmov_b64` keeps its destination where `SCC` is 0.
+        let kept = match &inst.fields {
+            Fields::Sop { dst: Some(dst), .. } if name == "s_cmov_b64" => Some(dst),
+            _ => None,
+        };
+        let pairs = || {
+            operands(inst)
+                .iter()
+                .chain(kept)
+                .filter_map(|operand| match *operand {
+                    Operand::Scalar { code, dwords: 2 } if code != crate::gfx10::NULL => Some(code),
+                    _ => None,
+                })
+        };
+        let is_bool = |code: u8| {
+            inst.read(Reg::S(code))
+                .is_some_and(|value| self.ty(value) == Ty::Bool)
+        };
+        // Integer pairs into an integer destination keep both dwords.
+        let takes_masks = pairs().any(is_bool)
+            || inst
+                .writes
+                .iter()
+                .any(|&(reg, value)| matches!(reg, Reg::S(_)) && self.ty(value) == Ty::Bool);
+        if !takes_masks {
+            return Ok(());
+        }
+        for code in pairs().filter(|&code| !is_exec_reg(Reg::S(code))) {
+            if let Some(high_code) = code.checked_add(1)
+                && let Some(high) = inst.read(Reg::S(high_code))
+                && !self.high_half_may_be_dropped(high, high_code)
             {
                 return Err(ShaderError::Unsupported {
                     offset: inst.machine.offset,
@@ -719,7 +772,12 @@ impl StageEmit<'_> {
                     && defined.contains(&high)
                     && !self.program.inputs.iter().any(|&(_, val)| val == high)
                 {
-                    if self.ty(high) == Ty::Bool {
+                    if self.ty(high) == Ty::Bool && self.is_lone_vcc_hi(high) {
+                        self.check_partial_unlaunched(high, offset)?;
+                        let mask =
+                            self.ballot_data_mask(writer, self.slot(high, offset)?, offset)?;
+                        Some(self.ballot_half(writer, mask, 0))
+                    } else if self.ty(high) == Ty::Bool {
                         Some(self.wave32_upper_bits(writer, high, offset)?)
                     } else {
                         Some(self.coerce(writer, self.slot(high, offset)?, self.ty(high), Ty::U32))

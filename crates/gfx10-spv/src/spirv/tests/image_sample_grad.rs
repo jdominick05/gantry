@@ -215,6 +215,7 @@ fn cd_and_g16_variants_share_deduplicated_sample_helper_with_d() {
 
     let module = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
         .expect("emit dedup _d/_cd/_d_g16/_cd_g16");
+    validate_vulkan_spirv("image_sample_grad_1", &module.words);
     let insts = instructions(&module.words);
     // All 4 sample calls must target the EXACT same deduplicated helper function.
     let sample_callees: Vec<u32> = insts
@@ -289,6 +290,7 @@ fn cd_and_g16_execute_with_unorm_d16_cube_and_arrays() {
 
     let module = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
         .expect("emit unorm/d16/cubearray cd_g16");
+    validate_vulkan_spirv("image_sample_grad_2", &module.words);
     assert_no_16bit_caps(&module.words);
 
     let mut tex2d = vec![[0u32; 4]; 8]; // 4x2
