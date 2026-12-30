@@ -141,8 +141,8 @@ pub(super) enum AluOp {
         rtz: bool,
         pack: bool,
     },
-    /// `v_cvt_pk_u8_f32`: clamp `S0.f32` to `[0.0, 255.0]` (NaN -> 0), truncate
-    /// to `u8`, and pack into byte lane `S1.u32 & 3` of `S2.u32`.
+    /// `v_cvt_pk_u8_f32`: clamp `S0.f32` to `[0.0, 255.0]` (NaN -> 0), round
+    /// RNE to `u8`, and pack into byte lane `S1.u32 & 3` of `S2.u32`.
     CvtPkU8F32,
     /// `v_pack_b32_f16`: pack two low 16-bit halves `(S0[15:0], S1[15:0])`.
     PackF16,

@@ -2,6 +2,7 @@
 //! rest on a constant the operand never receives, the high dword of a mask
 //! pair, and 64-bit mask logic with a `NULL` destination.
 use super::*;
+use crate::spirv::{HelperLanePolicy, emit_compute_with_options};
 
 const OUT: u64 = 0x1000;
 const S_ENDPGM: u32 = 0xBF81_0000;
@@ -317,5 +318,124 @@ fn a_clamped_double_is_never_negative_zero() {
         );
         let got = u64::from(mem[&OUT]) | u64::from(mem[&(OUT + 4)]) << 32;
         assert_eq!(got, want.to_bits(), "x={x}");
+    }
+}
+
+#[test]
+fn a_mask_on_its_own_in_the_high_register_is_not_the_upper_lanes() {
+    let lane_4 = || vop3(0xC2, 3, [0x84, V, 0], 0); // v_cmp_eq_u32 s3, 4, v0
+    let no_lane = || vop3(0xC2, 2, [0xA8, V, 0], 0); // v_cmp_eq_u32 s2, 40, v0
+    // Under `Approximate` the upper dword of a mask reads as zero; `s3` is not that.
+    for (name, op) in [
+        ("s_mov_b64", sop1(0x04, 4, 2)),
+        ("s_not_b64", sop1(0x08, 4, 2)),
+        ("s_wqm_b64", sop1(0x0A, 4, 2)),
+        ("s_and_b64", sop2(0x0F, 4, 2, 193)),
+        ("s_or_b64", sop2(0x11, 4, 2, 126)),
+        ("s_xor_b64", sop2(0x13, 4, 2, 126)),
+    ] {
+        let mut words = no_lane().to_vec();
+        words.extend(lane_4());
+        words.push(op);
+        words.extend(scalar_lane_store(5));
+        let program = build(&words, false);
+        for policy in [HelperLanePolicy::Strict, HelperLanePolicy::Approximate] {
+            let result = emit_compute_with_options(
+                &program,
+                &thread_id_io(&program),
+                2,
+                [32, 1, 1],
+                0,
+                EmitOptions::default().with_helper_lane_policy(policy),
+            );
+            assert!(result.is_err(), "{name} under {policy:?} gave a module");
+        }
+    }
+    // Comparing the pair with zero takes `s3` as its lane bits.
+    let mut words = no_lane().to_vec();
+    words.extend(lane_4());
+    words.push(sopc(0x12, 2, 0x80)); // s_cmp_eq_u64 s[2:3], 0
+    words.push(sop2(0x0A, 8, 0x81, 0x80)); // s_cselect_b32 s8, 1, 0
+    words.extend(scalar_lane_store(8));
+    assert_eq!(
+        run_approximate("lone_hi_compare_zero", &words),
+        every_lane(0, false)
+    );
+    // A `saveexec` into `vcc_hi` alone leaves all lanes there, and a read gives them back.
+    let mut words = vec![sop1(0x3D, 107, 126)]; // s_or_saveexec_b32 vcc_hi, exec_lo
+    words.extend(scalar_lane_store(107));
+    assert_eq!(
+        run_approximate("lone_vcc_hi_read", &words),
+        every_lane(u32::MAX, false)
+    );
+    assert_eq!(
+        run_wave("lone_vcc_hi_read", &words, false, &[]),
+        every_lane(u32::MAX, false)
+    );
+}
+
+/// [`run_wave`] for a wave32 program under `Approximate`.
+fn run_approximate(name: &str, words: &[u32]) -> Vec<Option<u32>> {
+    let program = build(words, false);
+    let module = emit_compute_with_options(
+        &program,
+        &thread_id_io(&program),
+        2,
+        [32, 1, 1],
+        0,
+        EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate),
+    )
+    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    super::validate_vulkan_spirv(&format!("{name}_approximate"), &module.words);
+    let push = [OUT as u32, (OUT >> 32) as u32];
+    let mut mem = std::collections::BTreeMap::new();
+    eval_spirv_wave(&module.words, &push, 32, &mut mem);
+    (0..32u64)
+        .map(|lane| mem.get(&(OUT + 4 * lane)).copied())
+        .collect()
+}
+
+#[test]
+fn a_maximum_that_may_be_infinite_proves_no_root() {
+    // v_max_f32 v3, 1.0, v1 with and without the clamp, then v_rsq_f32 v4, v3.
+    for (clamp, calls) in [(0u32, 1usize), (1, 0)] {
+        let mut words = vec![vop1(1, 1, 2)]; // v_mov_b32 v1, s2
+        words.extend(vop3(0x110, 3, [0xF2, V + 1, 0], clamp));
+        words.push(vop1(0x2e, 4, V + 3));
+        words.extend(store(4, 0));
+        words.push(S_ENDPGM);
+        let program = build(&words, false);
+        let module = emit_compute(&program, &no_io(), 3, [1, 1, 1]).expect("emit");
+        super::validate_vulkan_spirv(&format!("max_root_{clamp}"), &module.words);
+        assert_eq!(
+            count_op(&module.words, OP_FUNCTION_CALL),
+            calls,
+            "clamp={clamp}"
+        );
+    }
+}
+
+/// The forms `docs/architecture.md` lists as refused.
+#[test]
+fn the_listed_null_destination_forms_are_refused() {
+    let v_cmp = 0x7D84_0084; // v_cmp_eq_u32 vcc, 4, v0
+    let read_scc = sop2(0x0A, 8, 0x81, 0x80); // s_cselect_b32 s8, 1, 0
+    for (name, op, lanes, wave64) in [
+        ("s_xor_b64", sop2(0x13, 125, 106, 126), 32, false),
+        ("s_nand_b64", sop2(0x19, 125, 106, 126), 32, false),
+        ("s_nor_b64", sop2(0x1B, 125, 106, 126), 32, false),
+        ("s_xnor_b64", sop2(0x1D, 125, 106, 126), 32, false),
+        ("s_xor_b64 partial", sop2(0x13, 125, 106, 126), 40, true),
+        ("s_wqm_b32 partial", sop1(0x09, 125, 106), 16, false),
+    ] {
+        let mut words = vec![v_cmp, op, read_scc];
+        words.extend(scalar_lane_store(8));
+        let program = build(&words, wave64);
+        let result = emit_compute(&program, &thread_id_io(&program), 2, [lanes, 1, 1]);
+        let error = result.expect_err(name);
+        assert!(
+            format!("{error:?}").contains("scc after arithmetic"),
+            "{name}: {error:?}"
+        );
     }
 }

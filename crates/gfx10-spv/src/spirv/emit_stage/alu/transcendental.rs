@@ -154,9 +154,9 @@ pub(in crate::spirv::emit_stage) fn f32_transcendental_in_range(
     {
         return true;
     }
-    if def.name() == "v_max_f32" && dv.omod == 0 {
-        // `NMax(x, c)` with a finite normal positive constant `c` is always
-        // `>= c > 0` and never `NaN` (even when `x` is `NaN`).
+    if def.name() == "v_max_f32" && dv.omod == 0 && dv.clamp {
+        // `NMax(x, c)` with a finite normal positive constant `c` is `>= c > 0` and never
+        // `NaN` (even when `x` is `NaN`); the clamp keeps `+Inf` out.
         for (i, &src) in dv.src.iter().take(2).enumerate() {
             if let Some(bits) = static_f32_bits(def, src, const_u32)
                 && f32_bits_in_range(bits, dv.abs >> i & 1 != 0, dv.neg >> i & 1 != 0, false)
@@ -319,6 +319,25 @@ pub(in crate::spirv::emit_stage) fn guard_helper(
         result(writer, OP_BITCAST, f32_type, &[signed])
     };
     out = result(writer, OP_SELECT, f32_type, &[tiny, at_tiny, out]);
+    // Without `SignedZeroInfNanPreserve` the operation need not take `+Inf`.
+    let infinite = result(
+        writer,
+        OP_I_EQUAL,
+        bool_type,
+        &[bits, u32_constants[&INF_BITS]],
+    );
+    let at_infinity = if glsl_op == GLSL_INVERSE_SQRT {
+        let sign = result(
+            writer,
+            OP_BITWISE_AND,
+            u32_type,
+            &[bits, u32_constants[&SIGN_BIT]],
+        );
+        result(writer, OP_BITCAST, f32_type, &[sign])
+    } else {
+        x
+    };
+    out = result(writer, OP_SELECT, f32_type, &[infinite, at_infinity, out]);
     let nan = result(
         writer,
         OP_U_GREATER_THAN,
@@ -422,7 +441,8 @@ pub(in crate::spirv::emit_stage) fn f64_transcendental_in_range(
             return true;
         }
     }
-    if def.name() == "v_max_f64" && dv.omod == 0 {
+    // The clamp keeps `+Inf` out of the maximum.
+    if def.name() == "v_max_f64" && dv.omod == 0 && dv.clamp {
         for (i, &src) in dv.src.iter().take(2).enumerate() {
             if let Some(bits) = static_f64_bits(def, src, const_u32)
                 && f64_bits_in_range(bits, dv.abs >> i & 1 != 0, dv.neg >> i & 1 != 0, false)

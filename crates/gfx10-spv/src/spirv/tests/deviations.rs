@@ -438,16 +438,18 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
     );
 
     // 2. Proven in-range f32 operands: constant 4.0, v_cvt_f32_u32 (for sqrt),
-    //    v_max_f32(x, 1.0) (for rsq & log).
+    //    clamped v_max_f32(x, 1.0) (for rsq & log).
     let mut proven = vec![
         vop1(1, 1, 2),
-        vop1(0x33, 4, 0xF6),    // v_sqrt_f32 v4, 4.0 -> 2.0
-        vop1(0x06, 2, V + 1),   // v_cvt_f32_u32 v2, v1 (>= 0)
-        vop1(0x33, 5, V + 2),   // v_sqrt_f32 v5, v2
-        vop2(0x10, 3, 1, 0xF2), // v_max_f32 v3, 1.0, v1 (>= 1.0)
-        vop1(0x2e, 6, V + 3),   // v_rsq_f32 v6, v3
-        vop1(0x27, 7, V + 3),   // v_log_f32 v7, v3
+        vop1(0x33, 4, 0xF6),  // v_sqrt_f32 v4, 4.0 -> 2.0
+        vop1(0x06, 2, V + 1), // v_cvt_f32_u32 v2, v1 (>= 0)
+        vop1(0x33, 5, V + 2), // v_sqrt_f32 v5, v2
     ];
+    proven.extend(vop3(0x110, 3, 0xF2, V + 1, 0, 0, 0, 1, 0)); // v_max_f32 v3, 1.0, v1 clamp
+    proven.extend([
+        vop1(0x2e, 6, V + 3), // v_rsq_f32 v6, v3
+        vop1(0x27, 7, V + 3), // v_log_f32 v7, v3
+    ]);
     proven.extend(store(4, 0));
     proven.extend(store(5, 1));
     proven.extend(store(6, 2));
@@ -456,8 +458,9 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
     let proven_mod = emit_w("transcend_f32_proven", &proven, false, 3);
     assert_eq!(
         count_op(&proven_mod.words, 169),
-        0,
-        "proven in-range f32 transcendentals must emit zero OpSelect guard words"
+        // The two are the clamp's own.
+        2,
+        "proven in-range f32 transcendentals must emit no OpSelect guard words"
     );
     let got = run(&proven_mod, &[9u32], 4);
     assert_eq!(got[0], 2.0f32.to_bits());
@@ -473,7 +476,7 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
         vop1(0x16, 2, V + 1), // v_cvt_f64_u32 v[2:3], v1
         vop1(0x34, 6, V + 2), // v_sqrt_f64 v[6:7], v[2:3]
     ];
-    proven64.extend(vop3(0x167, 8, V + 2, 0xF2, 0, 0, 0, 0, 0)); // v_max_f64 v[8:9], v[2:3], 1.0
+    proven64.extend(vop3(0x167, 8, V + 2, 0xF2, 0, 0, 0, 1, 0)); // v_max_f64 v[8:9], v[2:3], 1.0 clamp
     proven64.push(vop1(0x31, 12, V + 8)); // v_rsq_f64 v[12:13], v[8:9]
     proven64.extend(store(4, 0));
     proven64.extend(store(5, 1));
@@ -485,8 +488,9 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
     let proven64_mod = emit_w("transcend_f64_proven", &proven64, false, 3);
     assert_eq!(
         count_op(&proven64_mod.words, 169),
-        0,
-        "proven in-range f64 transcendentals must emit zero OpSelect guard words"
+        // The two are the clamp's own.
+        2,
+        "proven in-range f64 transcendentals must emit no OpSelect guard words"
     );
     let got64 = run(&proven64_mod, &[16u32], 6);
     assert_eq!(
@@ -497,9 +501,10 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
         u64::from(got64[2]) | (u64::from(got64[3]) << 32),
         4.0f64.to_bits()
     );
+    // The clamp leaves max(16.0, 1.0) at 1.0.
     assert_eq!(
         u64::from(got64[4]) | (u64::from(got64[5]) << 32),
-        0.25f64.to_bits()
+        1.0f64.to_bits()
     );
 }
 

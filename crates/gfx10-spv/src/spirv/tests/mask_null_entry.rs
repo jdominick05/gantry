@@ -112,9 +112,9 @@ fn under_whole_quads(def: &[u32], uses: &[u32], whole_quads: bool) -> Vec<u32> {
 
 #[test]
 fn a_fragment_root_of_an_entry_exec_value_stays_guarded_for_helper_lanes() {
-    // v_max_f32 v3, 1.0, v1: at least 1.0 in every lane that ran it, and
-    // helper lanes did not.
-    let def = [vop2(0x10, 3, 1, 242)];
+    // v_max_f32 v3, 1.0, v1 clamp: 1.0 in every lane that ran it, and helper
+    // lanes did not.
+    let def = [0xD400_0000 | 0x110 << 16 | 1 << 15 | 3, (V + 1) << 9 | 242];
     let uses = [
         vop1(0x33, 4, V + 3), // v_sqrt_f32 v4, v3
         vop1(0x2e, 5, V + 3), // v_rsq_f32 v5, v3

@@ -1671,6 +1671,7 @@ impl StageEmit<'_> {
             }
             return Ok(());
         }
+        self.check_lone_high_sources(inst)?;
         match name {
             "v_mov_b32" | "s_mov_b32" => self.alu_move(writer, defined, inst)?,
             "s_movk_i32" | "s_cmovk_i32" | "s_addk_i32" | "s_mulk_i32" => {

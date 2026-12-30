@@ -77,8 +77,9 @@ impl StageEmit<'_> {
             });
         }
         if is_exec_reg(Reg::S(code)) || self.ty(value) == Ty::Bool {
+            // A mask written to `vcc_hi` on its own is its own lanes, not the upper ones.
             let is_hi = code == crate::ir::EXEC + 1
-                || code == crate::ir::VCC + 1
+                || code == crate::ir::VCC + 1 && !self.is_lone_vcc_hi(value)
                 || self.mask_high.contains(&value);
             if !self.program.wave64 && is_hi {
                 if code == crate::ir::EXEC + 1 {

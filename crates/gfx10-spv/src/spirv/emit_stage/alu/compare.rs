@@ -304,6 +304,13 @@ impl StageEmit<'_> {
             if !is_mask {
                 continue;
             }
+            // A mask on its own in the high register is compared as its lane bits.
+            if !is_exec_reg(Reg::S(code))
+                && self.ty(hi_val) == Ty::Bool
+                && self.may_be_lone_mask(hi_val)
+            {
+                continue;
+            }
             if self.program.wave64 && (self.ty(lo_val) == Ty::Bool) != (self.ty(hi_val) == Ty::Bool)
             {
                 return Err(ShaderError::Unsupported {
