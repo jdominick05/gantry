@@ -45,7 +45,7 @@ impl AddressReport {
             .pfn_user_callback(Some(binding_callback))
             .user_data(Arc::as_ptr(&log).cast_mut().cast());
         // SAFETY: the instance has `VK_EXT_debug_utils` enabled, and the user data outlives
-        // the messenger (`destroy` before the log goes).
+        // the messenger (`Drop` destroys the messenger before the log goes).
         let messenger = unsafe { loader.create_debug_utils_messenger(&info, None) }?;
         Ok(Self {
             loader,
@@ -57,10 +57,14 @@ impl AddressReport {
     pub(crate) fn log(&self) -> &AddressLog {
         &self.log
     }
+}
 
-    /// Stop listening. Call after the device is destroyed and before the instance is.
-    pub(crate) fn destroy(self) {
-        // SAFETY: the messenger is this report's, destroyed once.
+/// Stops listening. Drop this after the device is destroyed, or was never made, and before the
+/// instance is destroyed.
+impl Drop for AddressReport {
+    fn drop(&mut self) {
+        // SAFETY: the messenger is this report's, destroyed once, and `log`, into which it
+        // writes, goes only after this.
         unsafe {
             self.loader
                 .destroy_debug_utils_messenger(self.messenger, None)

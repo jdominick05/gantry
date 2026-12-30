@@ -1292,9 +1292,7 @@ impl Drop for Context {
                     .loader
                     .destroy_debug_utils_messenger(debug.messenger, None);
             }
-            if let Some(report) = self.address_report.take() {
-                report.destroy();
-            }
+            drop(self.address_report.take());
             self.instance.destroy_instance(None);
         }
     }
