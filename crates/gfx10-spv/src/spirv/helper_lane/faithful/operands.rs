@@ -223,7 +223,14 @@ pub(in crate::spirv::helper_lane) fn valu_write_shape(
             | HalfOp::Int { packed: false, .. }
             | HalfOp::CvtF16 { .. }
             | HalfOp::CvtInt { .. } => (HalfFaithful::from_high(v.opsel & 8 != 0), true, false),
-            HalfOp::Fmac | HalfOp::Rcp | HalfOp::Rsq => (HalfFaithful::LO, true, false),
+            HalfOp::Fmac
+            | HalfOp::FmaLit
+            | HalfOp::Ldexp
+            | HalfOp::FrexpMant
+            | HalfOp::FrexpExp
+            | HalfOp::CvtNorm { .. }
+            | HalfOp::Rcp
+            | HalfOp::Rsq => (HalfFaithful::LO, true, false),
             HalfOp::Mix { high } => (HalfFaithful::from_high(high), true, false),
             HalfOp::F16 { packed: true, .. }
             | HalfOp::Int { packed: true, .. }

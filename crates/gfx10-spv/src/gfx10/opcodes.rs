@@ -332,7 +332,7 @@ pub(super) const VOP2: &[(u16, &str)] = &[
     (0x003, "v_add_f32"),
     (0x004, "v_sub_f32"),
     (0x005, "v_subrev_f32"),
-    (0x006, "v_mac_legacy_f32"),
+    (0x006, "v_fmac_legacy_f32"),
     (0x007, "v_mul_legacy_f32"),
     (0x008, "v_mul_f32"),
     (0x009, "v_mul_i32_i24"),
@@ -657,7 +657,7 @@ pub(super) const VOPC: &[(u16, &str)] = &[
 ];
 
 pub(super) const VOP3: &[(u16, &str)] = &[
-    (0x140, "v_mad_legacy_f32"),
+    (0x140, "v_fma_legacy_f32"),
     (0x141, "v_mad_f32"),
     (0x142, "v_mad_i32_i24"),
     (0x143, "v_mad_u32_u24"),
@@ -800,6 +800,7 @@ pub(super) const VOP3P: &[(u16, &str)] = &[
     (0x015, "v_dot2_u32_u16"),
     (0x016, "v_dot4_i32_i8"),
     (0x017, "v_dot4_u32_u8"),
+    (0x018, "v_dot8_i32_i4"),
     (0x019, "v_dot8_u32_u4"),
     (0x020, "v_fma_mix_f32"),
     (0x021, "v_fma_mixlo_f16"),

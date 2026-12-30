@@ -67,7 +67,7 @@ impl StageEmit<'_> {
             }
             DppBase::Alu(spec) => (spec.args[0], spec.result),
             DppBase::Half(_) | DppBase::Cndmask => (Ty::U32, Ty::U32),
-            DppBase::Fmac | DppBase::Mac => (Ty::F32, Ty::F32),
+            DppBase::Fmac | DppBase::FmacLegacy | DppBase::Mac => (Ty::F32, Ty::F32),
         };
         let shuffled_input =
             self.coerce(writer, self.slot(source, offset)?, self.ty(source), src0_ty);
@@ -857,6 +857,19 @@ impl StageEmit<'_> {
                 );
                 self.apply_f32_output_mods(writer, result, valu, None, offset)
             }
+            DppBase::FmacLegacy => {
+                if sources.len() < 2 {
+                    return Err(ShaderError::Unsupported {
+                        offset,
+                        what: "valu dpp",
+                    });
+                }
+                let mod_src0 = self.apply_valu_src_mods(writer, src0, 0, Ty::F32, true, inst)?;
+                let right = self.valu_operand(writer, defined, 1, sources[1], Ty::F32, inst)?;
+                let result = writer.id();
+                self.emit_legacy_fma(writer, mod_src0, right, old, result, offset)?;
+                self.apply_f32_output_mods(writer, result, valu, None, offset)
+            }
             DppBase::Mac => {
                 if sources.len() < 2 {
                     return Err(ShaderError::Unsupported {
@@ -918,6 +931,7 @@ pub(crate) enum DppBase {
     Half(crate::spirv::half::HalfOp),
     Cndmask,
     Fmac,
+    FmacLegacy,
     Mac,
 }
 
@@ -926,6 +940,7 @@ pub(crate) fn dpp_base(name: &str) -> Option<DppBase> {
         "v_mov_b32" => Some(DppBase::Mov),
         "v_cndmask_b32" => Some(DppBase::Cndmask),
         "v_fmac_f32" => Some(DppBase::Fmac),
+        "v_fmac_legacy_f32" => Some(DppBase::FmacLegacy),
         "v_mac_f32" => Some(DppBase::Mac),
         // All VOP1/VOP2 non-literal alu_spec ops (excludes VOP3-only ops,
         // literal-taking *mk/*ak ops, legacy GCN aliases, and scalar s_* ops).
@@ -935,7 +950,9 @@ pub(crate) fn dpp_base(name: &str) -> Option<DppBase> {
         | "v_mul_legacy_f32"
         | "v_mul_f32"
         | "v_mul_i32_i24"
+        | "v_mul_hi_i32_i24"
         | "v_mul_u32_u24"
+        | "v_mul_hi_u32_u24"
         | "v_min_f32"
         | "v_max_f32"
         | "v_min_i32"
@@ -984,7 +1001,8 @@ pub(crate) fn dpp_base(name: &str) -> Option<DppBase> {
         | "v_ffbl_b32"
         | "v_ffbh_i32"
         | "v_frexp_exp_i32_f32"
-        | "v_frexp_mant_f32" => alu_spec(name).map(DppBase::Alu),
+        | "v_frexp_mant_f32"
+        | "v_sat_pk_u8_i16" => alu_spec(name).map(DppBase::Alu),
         _ => crate::spirv::half::half_op(name)
             .filter(|&op| crate::spirv::half::half_dpp_float_srcs(op).is_some())
             .map(DppBase::Half),

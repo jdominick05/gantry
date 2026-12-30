@@ -25,6 +25,8 @@ impl StageEmit<'_> {
             !inst.writes.is_empty() && inst.writes.iter().all(|(reg, _)| is_exec_reg(*reg))
         } else if name.starts_with("s_cmp_") || is_cmpk || name.starts_with("s_bitcmp") {
             matches!(inst.writes.as_slice(), [(Reg::Scc, _)])
+        } else if inst.writes.is_empty() && is_null_dst(inst) {
+            true
         } else {
             let expected_len = if self.program.wave64 { 2 } else { 1 };
             inst.writes.len() == expected_len
@@ -44,70 +46,85 @@ impl StageEmit<'_> {
                 what: "compare destination",
             });
         }
-        let (left, right) = match spec.half {
-            Some(HalfCmp::F16) => {
-                let Fields::Valu(valu) = &inst.fields else {
-                    return Err(ShaderError::Unsupported { offset, what: name });
-                };
-                let h0 = self.src_half(writer, defined, inst, 0, valu.opsel & 1 != 0)?;
-                let h0 = self.apply_f16_abs_neg(
-                    writer,
-                    h0,
-                    valu.abs & 1 != 0,
-                    valu.neg & 1 != 0,
-                    offset,
-                )?;
-                let left = if matches!(spec.kind, CompareKind::ClassF16) {
-                    self.mask16(writer, h0, offset)?
-                } else {
-                    self.half_to_f32(writer, h0, false, offset)?
-                };
-                let right = if matches!(spec.kind, CompareKind::ClassF16) {
-                    self.valu_operand(writer, defined, 1, sources[1], Ty::U32, inst)?
-                } else {
-                    let h1 = self.src_half(writer, defined, inst, 1, (valu.opsel >> 1) & 1 != 0)?;
-                    let h1 = self.apply_f16_abs_neg(
-                        writer,
-                        h1,
-                        valu.abs >> 1 & 1 != 0,
-                        valu.neg >> 1 & 1 != 0,
-                        offset,
-                    )?;
-                    self.half_to_f32(writer, h1, false, offset)?
-                };
-                (left, right)
-            }
-            Some(half @ (HalfCmp::I16 | HalfCmp::U16)) => {
-                let Fields::Valu(valu) = &inst.fields else {
-                    return Err(ShaderError::Unsupported { offset, what: name });
-                };
-                let signed = half == HalfCmp::I16;
-                let h0 = self.src_half(writer, defined, inst, 0, valu.opsel & 1 != 0)?;
-                let h1 = self.src_half(writer, defined, inst, 1, (valu.opsel >> 1) & 1 != 0)?;
-                let left = self.extend16(writer, h0, signed, offset)?;
-                let right = self.extend16(writer, h1, signed, offset)?;
-                (left, right)
-            }
-            None => {
-                let left = self.valu_operand(writer, defined, 0, sources[0], spec.args[0], inst)?;
-                let right = if is_cmpk {
-                    let Fields::Sop { imm: Some(imm), .. } = &inst.fields else {
+        let (left, right) = if spec.f64_cmp {
+            let left = self.read_f64_src(writer, defined, inst, 0)?;
+            let right = if matches!(spec.kind, CompareKind::ClassF64) {
+                self.operand(writer, defined, sources[1], Ty::U32, inst)?
+            } else {
+                self.read_f64_src(writer, defined, inst, 1)?
+            };
+            (left, right)
+        } else {
+            match spec.half {
+                Some(HalfCmp::F16) => {
+                    let Fields::Valu(valu) = &inst.fields else {
                         return Err(ShaderError::Unsupported { offset, what: name });
                     };
-                    let bits = if spec.signed_imm {
-                        i32::from(*imm as i16) as u32
+                    let h0 = self.src_half(writer, defined, inst, 0, valu.opsel & 1 != 0)?;
+                    let h0 = self.apply_f16_abs_neg(
+                        writer,
+                        h0,
+                        valu.abs & 1 != 0,
+                        valu.neg & 1 != 0,
+                        offset,
+                    )?;
+                    let left = if matches!(spec.kind, CompareKind::ClassF16) {
+                        self.mask16(writer, h0, offset)?
                     } else {
-                        u32::from(*imm)
+                        self.half_to_f32(writer, h0, false, offset)?
                     };
-                    self.constant(Ty::U32, bits, offset)?
-                } else {
-                    self.valu_operand(writer, defined, 1, sources[1], spec.args[1], inst)?
-                };
-                (left, right)
+                    let right = if matches!(spec.kind, CompareKind::ClassF16) {
+                        self.valu_operand(writer, defined, 1, sources[1], Ty::U32, inst)?
+                    } else {
+                        let h1 =
+                            self.src_half(writer, defined, inst, 1, (valu.opsel >> 1) & 1 != 0)?;
+                        let h1 = self.apply_f16_abs_neg(
+                            writer,
+                            h1,
+                            valu.abs >> 1 & 1 != 0,
+                            valu.neg >> 1 & 1 != 0,
+                            offset,
+                        )?;
+                        self.half_to_f32(writer, h1, false, offset)?
+                    };
+                    (left, right)
+                }
+                Some(half @ (HalfCmp::I16 | HalfCmp::U16)) => {
+                    let Fields::Valu(valu) = &inst.fields else {
+                        return Err(ShaderError::Unsupported { offset, what: name });
+                    };
+                    let signed = half == HalfCmp::I16;
+                    let h0 = self.src_half(writer, defined, inst, 0, valu.opsel & 1 != 0)?;
+                    let h1 = self.src_half(writer, defined, inst, 1, (valu.opsel >> 1) & 1 != 0)?;
+                    let left = self.extend16(writer, h0, signed, offset)?;
+                    let right = self.extend16(writer, h1, signed, offset)?;
+                    (left, right)
+                }
+                None => {
+                    let left =
+                        self.valu_operand(writer, defined, 0, sources[0], spec.args[0], inst)?;
+                    let right = if is_cmpk {
+                        let Fields::Sop { imm: Some(imm), .. } = &inst.fields else {
+                            return Err(ShaderError::Unsupported { offset, what: name });
+                        };
+                        let bits = if spec.signed_imm {
+                            i32::from(*imm as i16) as u32
+                        } else {
+                            u32::from(*imm)
+                        };
+                        self.constant(Ty::U32, bits, offset)?
+                    } else {
+                        self.valu_operand(writer, defined, 1, sources[1], spec.args[1], inst)?
+                    };
+                    (left, right)
+                }
             }
         };
         let mut writes = inst.writes.iter();
         let Some(&(_, low)) = writes.next() else {
+            if is_null_dst(inst) {
+                return Ok(());
+            }
             return Err(ShaderError::Unsupported { offset, what: name });
         };
         let low_id = self.slot(low, offset)?;
@@ -141,6 +158,7 @@ impl StageEmit<'_> {
             }
             CompareKind::ClassF32 => self.cmp_class_f32(writer, left, right, offset)?,
             CompareKind::ClassF16 => self.cmp_class_f16(writer, left, right, offset)?,
+            CompareKind::ClassF64 => self.cmp_class_f64(writer, left, right, offset)?,
             CompareKind::BitCmp { zero } => self.cmp_bit(writer, left, right, zero, offset)?,
         };
         if name.starts_with("v_cmpx_") || (name.starts_with("v_cmp_") && self.uses_exec) {
@@ -156,6 +174,45 @@ impl StageEmit<'_> {
             self.copy_value(writer, high, low_id, Ty::Bool, offset)?;
             defined.insert(high);
         }
+        Ok(())
+    }
+
+    /// `s_bitcmp0_b64` / `s_bitcmp1_b64` (SOPC 0x00e / 0x00f, AMD RDNA 2 §12.4):
+    /// `SCC = (S0.u64[S1.u[5:0]] == 0)` or `== 1`.
+    pub(in crate::spirv::emit_stage) fn alu_bitcmp64(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let name = inst.name();
+        let sources = operands(inst);
+        if sources.len() < 2 {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        }
+        let [(Reg::Scc, scc)] = inst.writes.as_slice() else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "compare destination",
+            });
+        };
+        let (lo, hi) = if let Operand::Literal(bits) = sources[0] {
+            (self.constant(Ty::U32, bits, offset)?, self.zero)
+        } else {
+            self.wide_scan_source(writer, defined, inst, sources[0])?
+        };
+        let bit_idx = self.operand(writer, defined, sources[1], Ty::U32, inst)?;
+        let c32 = self.constant(Ty::U32, 32, offset)?;
+        let hi_bit = writer.id();
+        writer.op(OP_BITWISE_AND, &[self.u32_type, hi_bit, bit_idx, c32]);
+        let use_hi = writer.id();
+        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, use_hi, hi_bit, self.zero]);
+        let word = writer.id();
+        writer.op(OP_SELECT, &[self.u32_type, word, use_hi, hi, lo]);
+        let res = self.cmp_bit(writer, word, bit_idx, name == "s_bitcmp0_b64", offset)?;
+        self.copy_value(writer, *scc, res, Ty::Bool, offset)?;
+        defined.insert(*scc);
         Ok(())
     }
 

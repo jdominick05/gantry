@@ -24,7 +24,11 @@ pub(super) fn scalar_val(inst: &Inst, op: Operand) -> Option<Value> {
     }
 }
 
-pub(super) fn operand_pc_val(inst: &Inst, op: Operand, state: &HashMap<Value, PcVal>) -> Option<PcVal> {
+pub(super) fn operand_pc_val(
+    inst: &Inst,
+    op: Operand,
+    state: &HashMap<Value, PcVal>,
+) -> Option<PcVal> {
     let val = match op {
         Operand::Scalar { code, dwords: 1 } if code != NULL => inst.read(Reg::S(code))?,
         Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg))?,
@@ -74,7 +78,11 @@ pub(super) fn is_mask_op(inst: &Inst, op: Operand, types: &HashMap<Value, Ty>) -
     }
 }
 
-pub(super) fn const_operand(inst: &Inst, op: Operand, const_u32: &HashMap<Value, u32>) -> Option<u32> {
+pub(super) fn const_operand(
+    inst: &Inst,
+    op: Operand,
+    const_u32: &HashMap<Value, u32>,
+) -> Option<u32> {
     inline_bits(&op).or_else(|| match op {
         Operand::Scalar { code, dwords: 1 } if code != NULL => inst
             .read(Reg::S(code))
@@ -325,7 +333,8 @@ pub(super) fn analyze_local_consts_and_low16_zero(
                                 }
                             }
                             _ if crate::spirv::wide::inline_int64(&src).is_some() => {
-                                let (lo, hi) = crate::spirv::wide::inline_int64(&src).expect("checked");
+                                let (lo, hi) =
+                                    crate::spirv::wide::inline_int64(&src).expect("checked");
                                 record_const(
                                     &mut consts,
                                     &mut low16_zero,
@@ -560,7 +569,7 @@ fn eligible_dead_old_dst_inst(inst: &Inst, reg: u8) -> bool {
         || name.starts_with("v_dot")
         || matches!(
             name,
-            "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
+            "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
         )
     {
         return false;
@@ -917,41 +926,40 @@ pub(super) fn compute_dead_pc_old_dst(
         if is_exec_all_active(write_exec) {
             return true;
         }
-        let collect_dead_phi_closure = |start_phi: Value,
-                                        only_use: (usize, usize, u8)|
-         -> HashSet<Value> {
-            let Some(PcDefSite::Phi(sbi, spi)) = def_site.get(&start_phi).copied() else {
-                return HashSet::new();
+        let collect_dead_phi_closure =
+            |start_phi: Value, only_use: (usize, usize, u8)| -> HashSet<Value> {
+                let Some(PcDefSite::Phi(sbi, spi)) = def_site.get(&start_phi).copied() else {
+                    return HashSet::new();
+                };
+                if !matches!(program.blocks[sbi].phis[spi].reg, Reg::V(_)) {
+                    return HashSet::new();
+                }
+                let mut closure = HashSet::new();
+                let mut q = VecDeque::new();
+                closure.insert(start_phi);
+                q.push_back(start_phi);
+                while let Some(pv) = q.pop_front() {
+                    if let Some(ius) = inst_uses.get(&pv) {
+                        for &(ubi, uii, ureg) in ius {
+                            if !is_dead_killer_site(ubi, uii, ureg, only_use, dead_sites) {
+                                return HashSet::new();
+                            }
+                        }
+                    }
+                    if let Some(pus) = phi_uses.get(&pv) {
+                        for &(pbi, ppi) in pus {
+                            let next_phi = &program.blocks[pbi].phis[ppi];
+                            if !matches!(next_phi.reg, Reg::V(_)) {
+                                return HashSet::new();
+                            }
+                            if closure.insert(next_phi.value) {
+                                q.push_back(next_phi.value);
+                            }
+                        }
+                    }
+                }
+                closure
             };
-            if !matches!(program.blocks[sbi].phis[spi].reg, Reg::V(_)) {
-                return HashSet::new();
-            }
-            let mut closure = HashSet::new();
-            let mut q = VecDeque::new();
-            closure.insert(start_phi);
-            q.push_back(start_phi);
-            while let Some(pv) = q.pop_front() {
-                if let Some(ius) = inst_uses.get(&pv) {
-                    for &(ubi, uii, ureg) in ius {
-                        if !is_dead_killer_site(ubi, uii, ureg, only_use, dead_sites) {
-                            return HashSet::new();
-                        }
-                    }
-                }
-                if let Some(pus) = phi_uses.get(&pv) {
-                    for &(pbi, ppi) in pus {
-                        let next_phi = &program.blocks[pbi].phis[ppi];
-                        if !matches!(next_phi.reg, Reg::V(_)) {
-                            return HashSet::new();
-                        }
-                        if closure.insert(next_phi.value) {
-                            q.push_back(next_phi.value);
-                        }
-                    }
-                }
-            }
-            closure
-        };
         let mut dead_backedge_phis = HashSet::new();
         if matches!(def_site.get(&old_val), Some(PcDefSite::Phi(_, _))) {
             dead_backedge_phis.extend(collect_dead_phi_closure(old_val, site));

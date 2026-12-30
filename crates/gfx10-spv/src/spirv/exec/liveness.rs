@@ -189,6 +189,7 @@ pub(in crate::spirv) fn mask_high_values(program: &Program, is_graphics: bool) -
                         | "s_andn2_wrexec_b64"
                         | "s_wqm_b64"
                         | "s_cselect_b64"
+                        | "s_cmov_b64"
                 )
                 && !matches!(saveexec_op(inst.name()), Some((_, false)))
             {
@@ -201,6 +202,7 @@ pub(in crate::spirv) fn mask_high_values(program: &Program, is_graphics: bool) -
                 inst.name(),
                 "s_xor_b64"
                     | "s_cselect_b64"
+                    | "s_cmov_b64"
                     | "s_wqm_b64"
                     | "s_nand_b64"
                     | "s_nor_b64"
@@ -351,6 +353,11 @@ fn program_uses_partial_half_write(program: &Program) -> bool {
             Some(
                 HalfOp::F16 { packed: false, .. }
                     | HalfOp::Int { packed: false, .. }
+                    | HalfOp::FmaLit
+                    | HalfOp::Ldexp
+                    | HalfOp::FrexpMant
+                    | HalfOp::FrexpExp
+                    | HalfOp::CvtNorm { .. }
                     | HalfOp::Rcp
                     | HalfOp::Rsq
                     | HalfOp::Mix { .. }
@@ -385,7 +392,13 @@ pub(in crate::spirv) fn program_keeps_old(program: &Program) -> bool {
 pub(in crate::spirv) fn is_accumulator(name: &str) -> bool {
     matches!(
         name,
-        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16" | "v_dot4c_i32_i8"
+        "v_fmac_f32"
+            | "v_fmac_legacy_f32"
+            | "v_mac_f32"
+            | "v_fmac_f16"
+            | "v_pk_fmac_f16"
+            | "v_dot2c_f32_f16"
+            | "v_dot4c_i32_i8"
     )
 }
 
@@ -414,6 +427,11 @@ pub(in crate::spirv) fn reads_old_destination(inst: &Inst) -> bool {
         Some(HalfOp::F16 { packed, .. } | HalfOp::Int { packed, .. }) => !packed,
         Some(
             HalfOp::Fmac
+            | HalfOp::FmaLit
+            | HalfOp::Ldexp
+            | HalfOp::FrexpMant
+            | HalfOp::FrexpExp
+            | HalfOp::CvtNorm { .. }
             | HalfOp::Rcp
             | HalfOp::Rsq
             | HalfOp::PkFmac

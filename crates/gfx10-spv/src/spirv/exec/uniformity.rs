@@ -67,16 +67,26 @@ pub(in crate::spirv) fn lane_varying_values(
                 let lane_select_only = matches!(name, "v_readfirstlane_b32" | "v_readlane_b32");
                 let mask_to_u32 = matches!(
                     name,
-                    "s_bcnt1_i32_b32"
+                    "s_bcnt0_i32_b32"
+                        | "s_bcnt0_i32_b64"
+                        | "s_bcnt1_i32_b32"
                         | "s_bcnt1_i32_b64"
+                        | "s_ff0_i32_b32"
+                        | "s_ff0_i32_b64"
                         | "s_ff1_i32_b32"
                         | "s_ff1_i32_b64"
                         | "s_flbit_i32_b32"
+                        | "s_flbit_i32"
                         | "s_flbit_i32_b64"
                         | "s_flbit_i32_i64"
+                        | "s_quadmask_b32"
+                        | "s_quadmask_b64"
+                        | "s_bitreplicate_b64_b32"
                         | "s_mov_b32"
                         | "s_cselect_b32"
                         | "s_cselect_b64"
+                        | "s_cmov_b32"
+                        | "s_cmov_b64"
                         | "s_and_b32"
                         | "s_or_b32"
                         | "s_xor_b32"
@@ -223,11 +233,9 @@ fn readlane_tainted_values_impl(
                     let old_exec_helper_off = inst
                         .read(exec_lo)
                         .is_some_and(|v| is_helper_off(v) && !tainted.contains(&v));
-                    let src0_tainted = src
-                        .first()
-                        .is_some_and(|op| {
-                            scalar_dependency_values(inst, op).any(|v| tainted.contains(&v))
-                        });
+                    let src0_tainted = src.first().is_some_and(|op| {
+                        scalar_dependency_values(inst, op).any(|v| tainted.contains(&v))
+                    });
                     let src0_helper_off = src
                         .first()
                         .is_some_and(|op| has_untainted_helper_off(inst, op, &tainted));

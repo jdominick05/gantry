@@ -938,11 +938,11 @@ fn b32_all_refusals_in_fragment_and_vertex() {
         );
         assert_eq!(
             refusal(&[CMP_LG_S2, sop2(0x0A, NULL_REG, VCC_LO, 128), S_ENDPGM]),
-            "s_cselect_b32"
+            "operand is not defined"
         );
         assert_eq!(
             refusal(&[sop2(0x0E, NULL_REG, EXEC_LO, VCC_LO), S_ENDPGM]),
-            "s_and_b32"
+            "unlaunched mask bits"
         );
 
         // 3. Plain integer consumers and modified v_mov_b32 of `s4: Ty::Bool` -> `"raw mask read"`.

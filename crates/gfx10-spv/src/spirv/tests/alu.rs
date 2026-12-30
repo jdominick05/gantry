@@ -420,10 +420,10 @@ fn a_mix_of_a_constant_or_a_half_selected_f32_is_refused() {
     // half-select bit has no defined meaning for a 32-bit operand.
     let program = build(&[0xCC20_0800, 0x040A_0300, 0xBF81_0000], false);
     assert_eq!(compute_refusal(&program, 0), "mix f32 half select");
-    // The unlowered signed integer forms keep the catch-all refusal that names them.
+    // The unlowered division-helper forms keep the catch-all refusal that names them.
     let cases: [(&[u32], &str); 2] = [
-        (&[0xD55A_0000, 0x0000_0000, 0xBF81_0000], "v_sad_u8"),
-        (&[0xD55D_0000, 0x0000_0000, 0xBF81_0000], "v_sad_u32"),
+        (&[0xD55F_0000, 0x0000_0000, 0xBF81_0000], "v_div_fixup_f32"),
+        (&[0xD56D_0000, 0x0000_0000, 0xBF81_0000], "v_div_scale_f32"),
     ];
     for (words, what) in cases {
         let program = build(words, false);
@@ -5448,12 +5448,15 @@ fn isa_mad_legacy_f32(s0: u32, s1: u32, s2: u32, abs: u8, neg: u8, omod: u8, cla
     let a = apply_src(s0, 0);
     let b = apply_src(s1, 1);
     let c = apply_src(s2, 2);
-    let prod = if (a & 0x7FFF_FFFF) == 0 || (b & 0x7FFF_FFFF) == 0 {
-        0x0000_0000
+    let mut sum = if (a & 0x7FFF_FFFF) == 0 || (b & 0x7FFF_FFFF) == 0 {
+        isa_flush_denorm_f32((0.0f32 + f32::from_bits(c)).to_bits())
     } else {
-        isa_flush_denorm_f32((f32::from_bits(a) * f32::from_bits(b)).to_bits())
+        isa_flush_denorm_f32(
+            f32::from_bits(a)
+                .mul_add(f32::from_bits(b), f32::from_bits(c))
+                .to_bits(),
+        )
     };
-    let mut sum = isa_flush_denorm_f32((f32::from_bits(prod) + f32::from_bits(c)).to_bits());
     let scale = match omod & 3 {
         1 => Some(2.0f32),
         2 => Some(4.0f32),
@@ -5514,14 +5517,13 @@ fn mad_legacy_f32_matches_isa_across_edge_cases_and_modifiers() {
                 ],
                 false,
             );
-            assert_eq!(program.blocks[0].insts[3].name(), "v_mad_legacy_f32");
+            assert_eq!(program.blocks[0].insts[3].name(), "v_fma_legacy_f32");
             let module = emit_compute(&program, &no_io(), 5, [1, 1, 1]).expect("emit");
             dump_module(tag, &module.words);
             if abs == 0 && neg == 0 && omod == 0 && !clamp {
-                // Invariant: both the product OpFMul and sum OpFAdd are decorated
-                // NoContraction so a driver cannot fuse them into a single FMA.
+                // Single-rounding GLSL Fma needs no NoContraction decorations.
                 let insts = instructions(&module.words);
-                assert_eq!(no_contraction_ids(&insts).len(), 2);
+                assert_eq!(no_contraction_ids(&insts).len(), 0);
             }
             let mut mem = std::collections::BTreeMap::new();
             eval_spirv(
@@ -5619,9 +5621,9 @@ fn mad_legacy_f32_matches_isa_across_edge_cases_and_modifiers() {
         ("denorm_sum_pos", 0x3F80_0001, min_normal, neg_min_normal),
         // -(1 + 2^-23) * 2^-126 + 2^-126 = -2^-149 (denormal sum -> -0.0).
         ("denorm_sum_neg", 0xBF80_0001, min_normal, min_normal),
-        // Unfused rounding: (1 + 2^-23) * (1 - 2^-23) - 1 == +0.0 (fused would be -2^-46).
+        // Single-rounding FMA: (1 + 2^-23) * (1 - 2^-23) - 1 == -2^-46.
         (
-            "unfused_rounding",
+            "fused_rounding",
             0x3F80_0001,
             0x3F7F_FFFF,
             (-1.0f32).to_bits(),
@@ -6597,20 +6599,6 @@ fn vop3_float_compare_signaling_clamp_and_truthful_unknown_opcode_refusals() {
     );
 
     // 3. Truthful unimplemented-opcode diagnostics (must NOT report "valu modifier").
-    // v_dot2_f32_f16 (VOP3P 0x013 with default opsel_hi=0b111) -> "v_dot2_f32_f16"
-    let dot2_w0 = 0xCC00_0000 | (0x013 << 16) | (1 << 14) | 4;
-    let dot2_w1 = (3 << 27) | (259 << 18) | (258 << 9) | 257;
-    assert_eq!(
-        refuse(&[
-            vop1(1, 1, 0x80),
-            vop1(1, 2, 0x80),
-            vop1(1, 3, 0x80),
-            dot2_w0,
-            dot2_w1,
-            0xBF81_0000
-        ]),
-        "v_dot2_f32_f16"
-    );
     // v_div_fixup_f32 (VOP3 0x15F with neg=1) -> "v_div_fixup_f32"
     let fixup = [
         0xD400_0000 | (0x15F << 16) | 4,

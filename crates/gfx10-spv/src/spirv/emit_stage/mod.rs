@@ -12,6 +12,7 @@ mod compute;
 mod decls;
 mod graphics;
 mod half;
+mod half_extra;
 mod header;
 mod heap;
 mod helpers;
@@ -41,7 +42,11 @@ use super::typed_buffer::{
 };
 use super::wqm::*;
 use super::*;
-pub(super) use alu::{DOT_U32S, dot_refusal, f64_unsupported_modifier, is_dot_op, is_f64_op};
+pub(super) use alu::{
+    PackB16, SadOp, dot_literals, dot_refusal, f64_unsupported_modifier, is_dot_op, is_f64_op,
+    is_null_dst, is_wide_media_op, uses_dot4_capability, wide_media_literals,
+    wide_media_unsupported_modifier,
+};
 pub(super) use analysis::valu_plain_no_mods;
 use analysis::{
     LanePtrState, PtrClass, VgprLanePtrs, analyze_root_ptrs, analyze_scratch, augment_all_active,
@@ -772,9 +777,9 @@ pub(super) struct StageEmit<'a> {
     ivec4_type: Option<u32>,
     v3float_type: Option<u32>,
     texel_type: Option<u32>,
-    /// Per legacy multiply-add (`v_mad_f32`, `v_mac_f32`, `v_mad_legacy_f32`):
-    /// the ids of its rounded product (`None` for `v_mad_legacy_f32`, which
-    /// reuses `legacy_mul_product`) and sum, decorated `NoContraction`.
+    /// Per legacy multiply-add (`v_mad_f32`, `v_mac_f32`, `v_madmk_f32`,
+    /// `v_madak_f32`): the ids of its rounded product and sum, decorated
+    /// `NoContraction`.
     legacy_mads: &'a BTreeMap<(usize, usize), (Option<u32>, u32)>,
     /// RFC 0007's Workgroup array, when the module declares it.
     lds: Option<LdsIds>,
@@ -1651,7 +1656,9 @@ impl StageEmit<'_> {
         }
         match name {
             "v_mov_b32" | "s_mov_b32" => self.alu_move(writer, defined, inst)?,
-            "s_movk_i32" | "s_addk_i32" | "s_mulk_i32" => self.alu_sopk(writer, defined, inst)?,
+            "s_movk_i32" | "s_cmovk_i32" | "s_addk_i32" | "s_mulk_i32" => {
+                self.alu_sopk(writer, defined, inst)?
+            }
             "s_bitset0_b32" | "s_bitset1_b32" | "s_bitset0_b64" | "s_bitset1_b64" => {
                 self.alu_bitset(writer, defined, inst)?
             }
@@ -1664,14 +1671,15 @@ impl StageEmit<'_> {
             "s_wqm_b64" | "s_wqm_b32" => self.wave_wqm(writer, defined, inst)?,
             name if saveexec_op(name).is_some() => self.wave_saveexec(writer, defined, inst)?,
             "s_cmp_eq_u64" | "s_cmp_lg_u64" => self.alu_cmp_u64(writer, defined, inst)?,
+            "s_bitcmp0_b64" | "s_bitcmp1_b64" => self.alu_bitcmp64(writer, defined, inst)?,
             "s_andn1_wrexec_b32" | "s_andn1_wrexec_b64" | "s_andn2_wrexec_b32"
             | "s_andn2_wrexec_b64" => self.wave_wrexec(writer, defined, inst)?,
             name if super::wide::is_wide_op(name) => self.wide_inst(writer, defined, inst)?,
             name if super::half::is_half_op(name) => self.half_inst(writer, defined, inst)?,
             name if compare_spec(name).is_some() => self.alu_compare(writer, defined, inst)?,
             "v_cndmask_b32" => self.alu_cndmask(writer, defined, inst)?,
-            "s_cselect_b32" => self.alu_cselect(writer, defined, inst)?,
-            "s_cselect_b64" => self.alu_cselect_b64(writer, defined, inst)?,
+            "s_cselect_b32" | "s_cmov_b32" => self.alu_cselect(writer, defined, inst)?,
+            "s_cselect_b64" | "s_cmov_b64" => self.alu_cselect_b64(writer, defined, inst)?,
             "v_movrels_b32" => self.movrel_src(writer, defined, inst)?,
             "v_movreld_b32" => self.movrel_dst(writer, defined, inst)?,
             "v_swap_b32" => self.swap_regs(writer, defined, inst)?,
@@ -1690,11 +1698,13 @@ impl StageEmit<'_> {
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 self.wave_mbcnt(writer, defined, inst)?
             }
-            "v_fmac_f32" => self.alu_fmac(writer, defined, inst)?,
+            "v_fmac_f32" => self.alu_fmac(writer, defined, inst, false)?,
+            "v_fmac_legacy_f32" => self.alu_fmac(writer, defined, inst, true)?,
             "v_mac_f32" => self.alu_mac(writer, defined, inst, site)?,
             "v_fma_mix_f32" => self.alu_fma_mix(writer, defined, inst)?,
             name if alu::is_f64_op(name) => self.f64_inst(writer, defined, inst)?,
             name if alu::is_dot_op(name) => self.alu_dot(writer, defined, inst)?,
+            name if alu::is_wide_media_op(name) => self.alu_wide_media(writer, defined, inst)?,
             name if alu_spec(name).is_some() => self.alu_inst(writer, defined, inst, site)?,
             "image_bvh_intersect_ray" => self.image_bvh_intersect(writer, defined, inst, false)?,
             "image_bvh64_intersect_ray" => self.image_bvh_intersect(writer, defined, inst, true)?,
@@ -1797,6 +1807,22 @@ impl StageEmit<'_> {
                     ..
                 }
             ),
+            "s_cmovk_i32" => {
+                matches!(
+                    &inst.fields,
+                    Fields::Sop {
+                        dst: Some(_),
+                        imm: Some(_),
+                        ..
+                    }
+                ) && inst.read(Reg::Scc).is_some_and(|v| defined.contains(&v))
+            }
+            "s_cmov_b32" | "s_cmov_b64" => {
+                !ops.is_empty()
+                    && matches!(&inst.fields, Fields::Sop { dst: Some(_), .. })
+                    && inst.read(Reg::Scc).is_some_and(|v| defined.contains(&v))
+                    && (name != "s_cmov_b64" || !matches!(ops.first(), Some(Operand::Literal(_))))
+            }
             "s_bitset0_b32" | "s_bitset1_b32" | "s_bitset0_b64" | "s_bitset1_b64" => {
                 matches!(&inst.fields, Fields::Sop { dst: Some(_), .. }) && !ops.is_empty()
             }
@@ -1810,7 +1836,8 @@ impl StageEmit<'_> {
                             .take(2)
                             .all(|op| !matches!(op, Operand::Literal(_))))
             }
-            "v_fmac_f32" | "v_mac_f32" | "s_cmp_eq_u64" | "s_cmp_lg_u64" => ops.len() >= 2,
+            "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" | "s_cmp_eq_u64" | "s_cmp_lg_u64"
+            | "s_bitcmp0_b64" | "s_bitcmp1_b64" => ops.len() >= 2,
             _ if is_pure_compare => true,
             _ => alu_spec(name).is_some_and(|spec| ops.len() >= spec.args.len()),
         };

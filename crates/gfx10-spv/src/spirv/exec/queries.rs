@@ -460,7 +460,13 @@ pub(super) fn writes_mask_pair_result(
 ) -> bool {
     matches!(
         inst.name(),
-        "s_xor_b64" | "s_cselect_b64" | "s_wqm_b64" | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64"
+        "s_xor_b64"
+            | "s_cselect_b64"
+            | "s_cmov_b64"
+            | "s_wqm_b64"
+            | "s_nand_b64"
+            | "s_nor_b64"
+            | "s_xnor_b64"
     ) && inst
         .writes
         .iter()

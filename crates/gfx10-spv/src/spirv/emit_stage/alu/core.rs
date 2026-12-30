@@ -3,7 +3,7 @@ use super::*;
 
 impl StageEmit<'_> {
     /// SOPK 16-bit sign-extended immediate scalar arithmetic (`s_movk_i32`,
-    /// `s_addk_i32`, `s_mulk_i32`).
+    /// `s_cmovk_i32`, `s_addk_i32`, `s_mulk_i32`).
     pub(in crate::spirv::emit_stage) fn alu_sopk(
         &self,
         writer: &mut Writer,
@@ -20,8 +20,39 @@ impl StageEmit<'_> {
         else {
             return Err(ShaderError::Unsupported { offset, what: name });
         };
+        let imm_bits = i32::from(*imm as i16) as u32;
+        let imm_id = self.constant(Ty::U32, imm_bits, offset)?;
         let Some(&(reg, result)) = inst.writes.iter().find(|(reg, _)| *reg != Reg::Scc) else {
-            return Err(ShaderError::Unsupported { offset, what: name });
+            if !is_null_dst(inst) {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            }
+            match name {
+                "s_movk_i32" | "s_mulk_i32" => {}
+                "s_cmovk_i32" => {
+                    let _ = self.scc_in(writer, defined, inst)?;
+                }
+                "s_addk_i32" => {
+                    if let Some(&(_, scc)) = inst.writes.iter().find(|(reg, _)| *reg == Reg::Scc)
+                        && self.live.contains(&scc)
+                    {
+                        let tmp = writer.id();
+                        writer.op(OP_IADD, &[self.u32_type, tmp, self.zero, imm_id]);
+                        let flag = self.slot(scc, offset)?;
+                        self.scc_out(
+                            writer,
+                            SccRule::AddOverflow,
+                            &[self.zero, imm_id],
+                            tmp,
+                            None,
+                            flag,
+                            offset,
+                        )?;
+                        defined.insert(scc);
+                    }
+                }
+                _ => return Err(ShaderError::Unsupported { offset, what: name }),
+            }
+            return Ok(());
         };
         if is_exec_reg(reg) {
             return Err(ShaderError::Unsupported {
@@ -29,12 +60,15 @@ impl StageEmit<'_> {
                 what: "raw mask write",
             });
         }
-        let imm_bits = i32::from(*imm as i16) as u32;
-        let imm_id = self.constant(Ty::U32, imm_bits, offset)?;
         let dst = self.slot(result, offset)?;
         match name {
             "s_movk_i32" => {
                 self.copy_value(writer, result, imm_id, Ty::U32, offset)?;
+            }
+            "s_cmovk_i32" => {
+                let old_id = self.operand(writer, defined, *dst_op, Ty::U32, inst)?;
+                let cond = self.scc_in(writer, defined, inst)?;
+                writer.op(OP_SELECT, &[self.u32_type, dst, cond, imm_id, old_id]);
             }
             "s_addk_i32" | "s_mulk_i32" => {
                 let old_id = self.operand(writer, defined, *dst_op, Ty::U32, inst)?;
@@ -93,6 +127,10 @@ impl StageEmit<'_> {
             .copied()
             .collect();
         if data.is_empty() {
+            if is_null_dst(inst) {
+                let _ = self.operand(writer, defined, src_op, Ty::U32, inst)?;
+                return Ok(());
+            }
             return Err(ShaderError::Unsupported { offset, what: name });
         }
         let is_b64 = name.ends_with("_b64");
@@ -265,118 +303,132 @@ impl StageEmit<'_> {
         if sources.len() < spec.args.len() {
             return Err(ShaderError::Unsupported { offset, what: name });
         }
-        let Some(&(reg, result)) = inst.writes.iter().find(|(reg, _)| *reg != Reg::Scc) else {
+        let non_scc_write = inst
+            .writes
+            .iter()
+            .find(|(reg, _)| *reg != Reg::Scc)
+            .copied();
+        let null_dst = non_scc_write.is_none() && is_null_dst(inst);
+        if non_scc_write.is_none() && !null_dst {
             return Err(ShaderError::Unsupported { offset, what: name });
-        };
-        let is_mask_dst = is_exec_reg(reg);
-        let err_label = if is_exec_reg(reg) {
-            "write to exec"
-        } else if reg == Reg::S(crate::ir::VCC) {
-            "raw mask write"
-        } else {
-            name
-        };
-        let mask_b32_dst_ok = if is_mask_dst {
-            self.allows_exec_b32_dst(reg)
-        } else {
-            !self.program.wave64 && self.ty(result) == Ty::Bool
-        };
-        if mask_b32_dst_ok
-            && matches!(
-                name,
-                "s_not_b32"
-                    | "s_and_b32"
-                    | "s_or_b32"
-                    | "s_xor_b32"
-                    | "s_andn2_b32"
-                    | "s_orn2_b32"
-                    | "s_nand_b32"
-                    | "s_nor_b32"
-                    | "s_xnor_b32"
-            )
-        {
-            let is_hi = is_mask_dst && reg == Reg::S(crate::ir::EXEC + 1);
-            let left = self.int_dword_mask_bool_for_half(
-                writer,
-                defined,
-                inst,
-                &sources[0],
-                is_hi,
-                err_label,
-            )?;
-            let bool_res = if name == "s_not_b32" {
-                let res = writer.id();
-                writer.op(OP_LOGICAL_NOT, &[self.bool_type, res, left]);
-                res
+        }
+        if let Some((reg, result)) = non_scc_write {
+            let is_mask_dst = is_exec_reg(reg);
+            let err_label = if is_exec_reg(reg) {
+                "write to exec"
+            } else if reg == Reg::S(crate::ir::VCC) {
+                "raw mask write"
             } else {
-                let right = self.int_dword_mask_bool_for_half(
+                name
+            };
+            let mask_b32_dst_ok = if is_mask_dst {
+                self.allows_exec_b32_dst(reg)
+            } else {
+                !self.program.wave64 && self.ty(result) == Ty::Bool
+            };
+            if mask_b32_dst_ok
+                && matches!(
+                    name,
+                    "s_not_b32"
+                        | "s_and_b32"
+                        | "s_or_b32"
+                        | "s_xor_b32"
+                        | "s_andn2_b32"
+                        | "s_orn2_b32"
+                        | "s_nand_b32"
+                        | "s_nor_b32"
+                        | "s_xnor_b32"
+                )
+            {
+                let is_hi = is_mask_dst && reg == Reg::S(crate::ir::EXEC + 1);
+                let left = self.int_dword_mask_bool_for_half(
                     writer,
                     defined,
                     inst,
-                    &sources[1],
+                    &sources[0],
                     is_hi,
                     err_label,
                 )?;
-                self.emit_bool_logic(writer, name, left, right)
-            };
-            if self.program.wave64 && is_mask_dst {
-                self.write_half_mask_scc(writer, defined, inst, result, bool_res, is_hi, offset)?;
-            } else {
-                self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
+                let bool_res = if name == "s_not_b32" {
+                    let res = writer.id();
+                    writer.op(OP_LOGICAL_NOT, &[self.bool_type, res, left]);
+                    res
+                } else {
+                    let right = self.int_dword_mask_bool_for_half(
+                        writer,
+                        defined,
+                        inst,
+                        &sources[1],
+                        is_hi,
+                        err_label,
+                    )?;
+                    self.emit_bool_logic(writer, name, left, right)
+                };
+                if self.program.wave64 && is_mask_dst {
+                    self.write_half_mask_scc(
+                        writer, defined, inst, result, bool_res, is_hi, offset,
+                    )?;
+                } else {
+                    self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
+                }
+                self.copy_value(writer, result, bool_res, Ty::Bool, offset)?;
+                defined.insert(result);
+                return Ok(());
             }
-            self.copy_value(writer, result, bool_res, Ty::Bool, offset)?;
-            defined.insert(result);
-            return Ok(());
-        }
-        if mask_b32_dst_ok
-            && matches!(
-                name,
-                "s_bfm_b32" | "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32"
-            )
-        {
-            let a = self.operand_int_or_mask_dword(writer, defined, inst, &sources[0])?;
-            let b = self.operand_int_or_mask_dword(writer, defined, inst, &sources[1])?;
-            let dword = match spec.op {
-                AluOp::Bfm => {
-                    let id = writer.id();
-                    self.emit_bfm_u32(writer, a, b, id, offset)?;
-                    id
+            if mask_b32_dst_ok
+                && matches!(
+                    name,
+                    "s_bfm_b32" | "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" | "s_quadmask_b32"
+                )
+            {
+                let a = self.operand_int_or_mask_dword(writer, defined, inst, &sources[0])?;
+                let dword = match spec.op {
+                    AluOp::Bfm => {
+                        let b =
+                            self.operand_int_or_mask_dword(writer, defined, inst, &sources[1])?;
+                        let id = writer.id();
+                        self.emit_bfm_u32(writer, a, b, id, offset)?;
+                        id
+                    }
+                    AluOp::Shift(code) => {
+                        let b =
+                            self.operand_int_or_mask_dword(writer, defined, inst, &sources[1])?;
+                        let mask = self.constant(Ty::U32, SHIFT_MASK, offset)?;
+                        let amount = writer.id();
+                        writer.op(OP_BITWISE_AND, &[self.u32_type, amount, b, mask]);
+                        let id = writer.id();
+                        writer.op(code, &[self.u32_type, id, a, amount]);
+                        id
+                    }
+                    AluOp::QuadMask32 => self.emit_quadmask_u32(writer, a, offset)?,
+                    _ => return Err(ShaderError::Unsupported { offset, what: name }),
+                };
+                let bool_res = if self.program.wave64 {
+                    self.int_half_bit(writer, dword, offset)?
+                } else {
+                    self.int_pair_bit(writer, dword, dword, offset)?
+                };
+                if (self.program.wave64 && is_mask_dst) || matches!(spec.op, AluOp::QuadMask32) {
+                    if let Some(&(_, scc)) = inst.writes.iter().find(|(reg, _)| *reg == Reg::Scc)
+                        && self.live.contains(&scc)
+                    {
+                        let flag = self.slot(scc, offset)?;
+                        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, flag, dword, self.zero]);
+                        defined.insert(scc);
+                    }
+                } else {
+                    self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
                 }
-                AluOp::Shift(code) => {
-                    let mask = self.constant(Ty::U32, SHIFT_MASK, offset)?;
-                    let amount = writer.id();
-                    writer.op(OP_BITWISE_AND, &[self.u32_type, amount, b, mask]);
-                    let id = writer.id();
-                    writer.op(code, &[self.u32_type, id, a, amount]);
-                    id
-                }
-                _ => return Err(ShaderError::Unsupported { offset, what: name }),
-            };
-            let bool_res = if self.program.wave64 {
-                self.int_half_bit(writer, dword, offset)?
-            } else {
-                self.int_pair_bit(writer, dword, dword, offset)?
-            };
-            if self.program.wave64 && is_mask_dst {
-                if let Some(&(_, scc)) = inst.writes.iter().find(|(reg, _)| *reg == Reg::Scc)
-                    && self.live.contains(&scc)
-                {
-                    let flag = self.slot(scc, offset)?;
-                    writer.op(OP_I_NOT_EQUAL, &[self.bool_type, flag, dword, self.zero]);
-                    defined.insert(scc);
-                }
-            } else {
-                self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
+                self.copy_value(writer, result, bool_res, Ty::Bool, offset)?;
+                defined.insert(result);
+                return Ok(());
             }
-            self.copy_value(writer, result, bool_res, Ty::Bool, offset)?;
-            defined.insert(result);
-            return Ok(());
-        }
-        if is_mask_dst {
-            return Err(ShaderError::Unsupported {
-                offset,
-                what: err_label,
-            });
+            if is_mask_dst {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: err_label,
+                });
+            }
         }
         let mut args = Vec::with_capacity(spec.args.len());
         let mask_dword_reader = matches!(
@@ -390,13 +442,22 @@ impl StageEmit<'_> {
                 | "s_nor_b32"
                 | "s_xnor_b32"
                 | "s_not_b32"
+                | "s_ff0_i32_b32"
                 | "s_ff1_i32_b32"
+                | "s_bcnt0_i32_b32"
                 | "s_bcnt1_i32_b32"
                 | "s_flbit_i32_b32"
+                | "s_flbit_i32"
+                | "s_quadmask_b32"
         ) || (valu_plain_no_mods(inst)
             && matches!(
                 name,
-                "v_or3_b32" | "v_and_or_b32" | "v_and_b32" | "v_or_b32" | "v_xor_b32"
+                "v_or3_b32"
+                    | "v_xor3_b32"
+                    | "v_and_or_b32"
+                    | "v_and_b32"
+                    | "v_or_b32"
+                    | "v_xor_b32"
             ));
         for (i, (source, want)) in sources.iter().zip(spec.args).enumerate() {
             let arg = if mask_dword_reader {
@@ -430,6 +491,33 @@ impl StageEmit<'_> {
                 Some(self.coerce(writer, carry, Ty::Bool, Ty::U32))
             }
             _ => None,
+        };
+        let Some((reg, result)) = non_scc_write else {
+            // `NULL` destination: discard the data value while still computing
+            // a live `SCC` update.
+            if let Some((scc, rule)) = scc {
+                let target = writer.id();
+                self.emit_alu_op_core(
+                    writer,
+                    defined,
+                    inst,
+                    site,
+                    name,
+                    spec,
+                    None,
+                    &args,
+                    None,
+                    carry_in,
+                    Reg::S(crate::gfx10::NULL),
+                    scc,
+                    target,
+                    offset,
+                )?;
+                let flag = self.slot(scc, offset)?;
+                self.scc_out(writer, rule, &args, target, carry_in, flag, offset)?;
+                defined.insert(scc);
+            }
+            return Ok(());
         };
         let old_u32 = self.read_old_dst_u32(writer, defined, inst, offset)?;
         let dst = self.slot(result, offset)?;
@@ -514,6 +602,9 @@ impl StageEmit<'_> {
                     writer.op(code, &ops);
                 }
             }
+            AluOp::Ext(code @ (30..=32)) => {
+                self.emit_f32_transcendental(writer, inst, code, args[0], op_target, offset)?;
+            }
             AluOp::Ext(code) => {
                 let mut ops = vec![result_type, op_target, self.glsl, code];
                 ops.extend(args);
@@ -545,23 +636,8 @@ impl StageEmit<'_> {
             AluOp::LegacyMul => {
                 self.emit_legacy_mul(writer, args[0], args[1], Some(op_target), offset)?;
             }
-            AluOp::LegacyMad => {
-                let Some(&(_, sum)) = self.legacy_mads.get(&site) else {
-                    return Err(ShaderError::Unsupported {
-                        offset,
-                        what: "legacy mad ids",
-                    });
-                };
-                let legacy_product =
-                    self.emit_legacy_mul(writer, args[0], args[1], None, offset)?;
-                if self.hw_ftz32 {
-                    writer.op(OP_FADD, &[self.f32_type, sum, legacy_product, args[2]]);
-                    writer.op(OP_COPY_OBJECT, &[self.f32_type, op_target, sum]);
-                } else {
-                    let addend = self.flush_denormal(writer, args[2], offset)?;
-                    writer.op(OP_FADD, &[self.f32_type, sum, legacy_product, addend]);
-                    self.flush_denormal_to(writer, sum, op_target, offset)?;
-                }
+            AluOp::LegacyFma => {
+                self.emit_legacy_fma(writer, args[0], args[1], args[2], op_target, offset)?;
             }
             AluOp::UnfusedMad => {
                 let Some(&(Some(product), sum)) = self.legacy_mads.get(&site) else {
@@ -620,6 +696,25 @@ impl StageEmit<'_> {
                 } else {
                     self.emit_mul_mad24(writer, args, signed, mad, op_target, offset)?;
                 }
+            }
+            AluOp::MulHi24 { signed } => {
+                self.emit_mul_hi24(writer, args[0], args[1], signed, op_target, offset)?;
+            }
+            AluOp::Sad(kind) => {
+                self.emit_sad(
+                    writer,
+                    kind,
+                    args,
+                    valu.is_some_and(|v| v.clamp),
+                    op_target,
+                    offset,
+                )?;
+            }
+            AluOp::LerpU8 => {
+                self.emit_lerp_u8(writer, args[0], args[1], args[2], op_target, offset)?;
+            }
+            AluOp::SatPkU8I16 => {
+                self.emit_sat_pk_u8_i16(writer, args[0], op_target, offset)?;
             }
             AluOp::LshlAdd => {
                 let mask = self.constant(Ty::U32, SHIFT_MASK, offset)?;
@@ -857,6 +952,25 @@ impl StageEmit<'_> {
                 let partial = writer.id();
                 writer.op(code, &[self.u32_type, partial, args[0], args[1]]);
                 writer.op(code, &[self.u32_type, op_target, partial, carry]);
+            }
+            AluOp::PackB16(kind) => {
+                self.emit_pack_b16(writer, kind, args[0], args[1], op_target, offset)?;
+            }
+            AluOp::Sext(shift) => {
+                self.emit_sext(writer, shift, args[0], op_target, offset)?;
+            }
+            AluOp::AbsDiffI32 => {
+                self.emit_absdiff_i32(writer, args[0], args[1], op_target);
+            }
+            AluOp::Bcnt0 => {
+                self.emit_bcnt0_b32(writer, args[0], op_target);
+            }
+            AluOp::Ff0 => {
+                self.emit_ff0_b32(writer, args[0], op_target);
+            }
+            AluOp::QuadMask32 => {
+                let q = self.emit_quadmask_u32(writer, args[0], offset)?;
+                writer.op(OP_COPY_OBJECT, &[self.u32_type, op_target, q]);
             }
         }
         Ok(())

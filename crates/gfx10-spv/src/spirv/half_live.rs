@@ -91,7 +91,12 @@ pub(super) fn partial_write_half(inst: &Inst, reg: u8) -> Option<bool> {
                     packed: false,
                 }
                 | HalfOp::Rcp
-                | HalfOp::Rsq => Some(false),
+                | HalfOp::Rsq
+                | HalfOp::FmaLit
+                | HalfOp::Ldexp
+                | HalfOp::FrexpMant
+                | HalfOp::FrexpExp
+                | HalfOp::CvtNorm { .. } => Some(false),
                 HalfOp::F16 { packed: false, .. }
                 | HalfOp::Int { packed: false, .. }
                 | HalfOp::CvtF16 { .. }
@@ -256,7 +261,14 @@ pub(super) fn valu_src_half_demand(
                     HalfMask::from_high((v.opsel >> src_idx) & 1 != 0)
                 };
             }
-            HalfOp::Fmac | HalfOp::Rcp | HalfOp::Rsq => return HalfMask::LO,
+            HalfOp::Fmac
+            | HalfOp::FmaLit
+            | HalfOp::Ldexp
+            | HalfOp::FrexpMant
+            | HalfOp::FrexpExp
+            | HalfOp::CvtNorm { .. }
+            | HalfOp::Rcp
+            | HalfOp::Rsq => return HalfMask::LO,
             HalfOp::PkFmac => return HalfMask::FULL,
             HalfOp::Mix { .. } if src_idx < 3 => {
                 return if (v.opsel_hi >> src_idx) & 1 != 0 {

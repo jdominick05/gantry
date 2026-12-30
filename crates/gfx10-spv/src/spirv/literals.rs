@@ -648,7 +648,7 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                         add(source, Ty::U32, &mut u32s, &mut f32s);
                     }
                 }
-                "s_movk_i32" | "s_addk_i32" | "s_mulk_i32" => {
+                "s_movk_i32" | "s_cmovk_i32" | "s_addk_i32" | "s_mulk_i32" => {
                     if let Fields::Sop { imm: Some(imm), .. } = &inst.fields {
                         u32s.push(i32::from(*imm as i16) as u32);
                     }
@@ -667,6 +667,9 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                 }
                 name if compare_spec(name).is_some() => {
                     let spec = compare_spec(name).expect("checked");
+                    if spec.f64_cmp {
+                        continue;
+                    }
                     match spec.half {
                         Some(HalfCmp::F16) => {
                             half::half_literals(inst, &mut u32s, &mut f32s, &mut u64s);
@@ -732,17 +735,18 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                                 CompareKind::Op(_)
                                 | CompareKind::Const(_)
                                 | CompareKind::Ordered { .. }
-                                | CompareKind::ClassF16 => {}
+                                | CompareKind::ClassF16
+                                | CompareKind::ClassF64 => {}
                             }
                         }
                     }
                 }
-                "v_cndmask_b32" | "s_cselect_b32" => {
+                "v_cndmask_b32" | "s_cselect_b32" | "s_cmov_b32" => {
                     for source in sources.iter().take(2) {
                         add(source, Ty::U32, &mut u32s, &mut f32s);
                     }
                 }
-                "s_cselect_b64" | "s_xor_b64" => {
+                "s_cselect_b64" | "s_cmov_b64" | "s_xor_b64" => {
                     // An inline integer source is the sign-extended 64-bit
                     // operand `wide_pair` reads; a register pair or a
                     // literal needs no constant (the literal is refused).
@@ -813,16 +817,36 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                         }
                     }
                 }
-                name if emit_stage::is_dot_op(name) => {
-                    for source in sources {
-                        add(source, Ty::U32, &mut u32s, &mut f32s);
+                "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
+                    if let Some(src0) = sources.first() {
+                        if let Operand::Literal(bits) = *src0 {
+                            u32s.push(bits);
+                        } else if let Some((lo, hi)) = wide::inline_int64(src0) {
+                            u32s.extend([lo, hi]);
+                        }
                     }
-                    u32s.extend(emit_stage::DOT_U32S);
+                    if let Some(src1) = sources.get(1) {
+                        add(src1, Ty::U32, &mut u32s, &mut f32s);
+                    }
+                    u32s.extend([SHIFT_MASK, 32, 1]);
+                }
+                name if emit_stage::is_dot_op(name) => {
+                    emit_stage::dot_literals(inst, &mut u32s, &mut f32s, &mut u64s);
+                }
+                name if emit_stage::is_wide_media_op(name) => {
+                    emit_stage::wide_media_literals(inst, &mut u32s);
                 }
                 "v_fmac_f32" => {
                     for source in sources.iter().take(2) {
                         add(source, Ty::F32, &mut u32s, &mut f32s);
                     }
+                }
+                "v_fmac_legacy_f32" => {
+                    for source in sources.iter().take(2) {
+                        add(source, Ty::F32, &mut u32s, &mut f32s);
+                    }
+                    u32s.extend([ABS_MASK, SIGN_BIT, MIN_NORMAL]);
+                    f32s.extend([0.0f32.to_bits(), MIN_NORMAL]);
                 }
                 "v_mac_f32" => {
                     // The legacy multiply-add flushes denormals, so it needs

@@ -5,11 +5,11 @@
 //! - `v_mul_legacy_f32` flushes a denormal operand and a denormal result to
 //!   signed zero, so `0x00000001 * 2.0`, `min_normal * 0.5` and
 //!   `-min_normal * 0.5` give `0`, `0` and `0x80000000`;
-//! - `v_mac_f32`, `v_mad_f32` and `v_mad_legacy_f32` flush too (a denormal
+//! - `v_mac_f32`, `v_mad_f32` and `v_fma_legacy_f32` flush too (a denormal
 //!   product with a zero accumulator is `0`, a denormal accumulator is `0`
-//!   before the add), all are unfused (`(1 + 2^-23) * (1 - 2^-23) - 1` is `0`
-//!   because the product rounds to `1.0` first, where a fused Fma would keep
-//!   `-2^-46`), and `v_mad_legacy_f32` applies legacy `0 * anything = +0.0`
+//!   before the add); `v_mac_f32` and `v_mad_f32` are unfused (`(1 + 2^-23) *
+//!   (1 - 2^-24) - 1` is `0`), while `v_fma_legacy_f32` (RDNA2 VOP3 `0x140`)
+//!   is fused (`2^-24 - 2^-47 = 0x337F_FFFE`) and applies legacy `0 * anything = +0.0`
 //!   with VOP3 `abs`/`neg`/`omod`/`clamp`;
 //! - `v_sin_f32`/`v_cos_f32` reduce the revolution count to a quadrant before
 //!   scaling, so a huge finite value is zero revolutions, an exact quarter or
@@ -59,13 +59,13 @@ const EXPECTED: [(&str, u32); 36] = [
     ("cos(-1.5)", 0xBF80_0000),
     ("sin(-2^-26)", 0x0000_0000),
     ("cos(-2^-26)", 0x3F80_0000),
-    ("mad_legacy -0*inf + -0", 0x0000_0000),
-    ("mad_legacy -0*NaN + -0", 0x0000_0000),
-    ("mad_legacy -0*2 + -0", 0x0000_0000),
-    ("mad_legacy -min_normal*0.5 + -0", 0x8000_0000),
-    ("mad_legacy unfused", 0x0000_0000),
-    ("mad_legacy abs/neg/div2/clamp", 0x3F40_0000),
-    ("mad_legacy NaN clamp", 0x0000_0000),
+    ("fma_legacy -0*inf + -0", 0x0000_0000),
+    ("fma_legacy -0*NaN + -0", 0x0000_0000),
+    ("fma_legacy -0*2 + -0", 0x0000_0000),
+    ("fma_legacy -min_normal*0.5 + -0", 0x8000_0000),
+    ("fma_legacy fused", 0x337F_FFFE),
+    ("fma_legacy abs/neg/div2/clamp", 0x3F40_0000),
+    ("fma_legacy NaN clamp", 0x0000_0000),
 ];
 
 const BYTES: u64 = 4 * EXPECTED.len() as u64;
@@ -346,60 +346,60 @@ fn run(context: &Context) -> Result<()> {
         0x0000_0070,
         0xDC70_8000, // global_store_dword v5, v0, s[0:1]
         0x0000_0005,
-        // 29: v_mad_legacy_f32 (-0.0) * (+inf) + (-0.0) = +0.0.
+        // 29: v_fma_legacy_f32 (-0.0) * (+inf) + (-0.0) = +0.0.
         0x7E02_02FF, // v_mov_b32 v1, lit(-0.0)
         0x8000_0000,
         0x7E04_02FF, // v_mov_b32 v2, lit(+inf)
         0x7F80_0000,
         0x7E06_02FF, // v_mov_b32 v3, lit(-0.0)
         0x8000_0000,
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(116)
         0x0000_0074,
         0xDC70_8000,
         0x0000_0005,
-        // 30: v_mad_legacy_f32 (-0.0) * qNaN + (-0.0) = +0.0.
+        // 30: v_fma_legacy_f32 (-0.0) * qNaN + (-0.0) = +0.0.
         0x7E04_02FF, // v_mov_b32 v2, lit(qNaN)
         0x7FC0_0000,
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(120)
         0x0000_0078,
         0xDC70_8000,
         0x0000_0005,
-        // 31: v_mad_legacy_f32 (-0.0) * 2.0 + (-0.0) = +0.0.
+        // 31: v_fma_legacy_f32 (-0.0) * 2.0 + (-0.0) = +0.0.
         0x7E04_02F4, // v_mov_b32 v2, 2.0
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(124)
         0x0000_007C,
         0xDC70_8000,
         0x0000_0005,
-        // 32: v_mad_legacy_f32 (-min_normal) * 0.5 + (-0.0) = -0.0.
+        // 32: v_fma_legacy_f32 (-min_normal) * 0.5 + (-0.0) = -0.0.
         0x7E02_02FF, // v_mov_b32 v1, lit(-min_normal)
         0x8080_0000,
         0x7E04_02F0, // v_mov_b32 v2, 0.5
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(128)
         0x0000_0080,
         0xDC70_8000,
         0x0000_0005,
-        // 33: v_mad_legacy_f32 unfused: (1 + 2^-23) * (1 - 2^-23) - 1 = +0.0.
+        // 33: v_fma_legacy_f32 fused: (1 + 2^-23) * (1 - 2^-24) - 1 = 2^-24 - 2^-47 (0x337F_FFFE).
         0x7E02_02FF,
         0x3F80_0001,
         0x7E04_02FF,
         0x3F7F_FFFF,
         0x7E06_02FF,
         0xBF80_0000,
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(132)
         0x0000_0084,
         0xDC70_8000,
         0x0000_0005,
-        // 34: v_mad_legacy_f32 v0, |v1|, -v2, v3 div:2 clamp:
+        // 34: v_fma_legacy_f32 v0, |v1|, -v2, v3 div:2 clamp:
         // |-1.5| * (-(-1.0)) + 0.0 = 1.5 -> * 0.5 = 0.75 (clamped [0, 1]).
         0x7E02_02FF,
         0xBFC0_0000, // -1.5
@@ -411,7 +411,7 @@ fn run(context: &Context) -> Result<()> {
         0x0000_0088,
         0xDC70_8000,
         0x0000_0005,
-        // 35: v_mad_legacy_f32 v0, 1.0, qNaN, 0.0 clamp = +0.0.
+        // 35: v_fma_legacy_f32 v0, 1.0, qNaN, 0.0 clamp = +0.0.
         0x7E02_02F2, // 1.0
         0x7E04_02FF,
         0x7FC0_0000, // qNaN
@@ -744,7 +744,7 @@ fn run_hw_ftz_suite(
     // Push layout: s[0:1] = output BDA, s2 = a, s3 = b, s4 = c.
     // Outputs:
     //   [0] v_mul_legacy_f32(a, b)
-    //   [1] v_mad_legacy_f32(a, b, c)
+    //   [1] v_fma_legacy_f32(a, b, c)
     //   [2] v_mad_f32(a, b, c)
     //   [3] v_rcp_f32(a)
     //   [4] v_add_f32(a, b)
@@ -757,7 +757,7 @@ fn run_hw_ftz_suite(
         0x0E00_0501,
         0xDC70_8000, // global_store_dword v5, v0, s[0:1]
         0x0000_0005,
-        // [1] v_mad_legacy_f32 v0, v1, v2, v3
+        // [1] v_fma_legacy_f32 v0, v1, v2, v3
         0xD540_0000,
         0x040E_0501,
         0x7E0A_0284, // v_mov_b32 v5, 4

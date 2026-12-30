@@ -457,7 +457,8 @@ pub(crate) fn inline_int(code: u8) -> Option<u32> {
     }
 }
 
-/// The literal an operand names, when it is an inline constant or a literal.
+/// The literal an operand names, when it is an inline constant, a literal,
+/// or the architectural `NULL` register (code 125, which always reads as 0).
 /// Float codes 240-248 come from the decoder's table, which SP3 text shares.
 pub(super) fn inline_bits(operand: &Operand) -> Option<u32> {
     match operand {
@@ -465,6 +466,10 @@ pub(super) fn inline_bits(operand: &Operand) -> Option<u32> {
             inline_int(*code).or_else(|| inline_float(*code).map(|(bits, _)| bits))
         }
         Operand::Literal(bits) => Some(*bits),
+        Operand::Scalar {
+            code: crate::gfx10::NULL,
+            ..
+        } => Some(0),
         _ => None,
     }
 }

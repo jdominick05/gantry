@@ -469,10 +469,11 @@ pub(super) fn prepare_stage(
             .blocks
             .iter()
             .flat_map(|block| &block.insts)
-            .any(|inst| alu::uses_legacy_mul(inst.name()))
+            .any(|inst| alu::uses_legacy_mul(inst.name()) || alu::uses_legacy_fma(inst.name()))
     {
-        // Under HardwareFtz32, legacy_mul tests `(bits & ABS_MASK) < MIN_NORMAL`
-        // as an unsigned integer compare so denormals are treated as zero.
+        // Under HardwareFtz32, legacy_mul and legacy_fma test
+        // `(bits & ABS_MASK) < MIN_NORMAL` as an unsigned integer compare so
+        // denormals are treated as zero.
         u32_bits.push(MIN_NORMAL);
     }
     if graphics.uses_half_export || mesh_plan.as_ref().is_some_and(MeshPlan::uses_half_export) {
@@ -1096,13 +1097,19 @@ pub(super) fn prepare_stage(
             }
         }
     }
-    let (uses_f64, f64_bits) =
-        super::alu::collect_f64_literals(program, &mut u32_bits, &mut f32_bits);
+    super::alu::collect_transcendental_literals(program, &const_u32, &mut u32_bits, &mut f32_bits);
+    let (uses_f64, f64_bits) = super::alu::collect_f64_literals(
+        program,
+        &const_u32,
+        &mut u32_bits,
+        &mut f32_bits,
+        &mut u64_bits,
+    );
     let uses_dot = program
         .blocks
         .iter()
         .flat_map(|block| &block.insts)
-        .any(|inst| super::is_dot_op(inst.name()));
+        .any(|inst| super::uses_dot4_capability(inst.name()));
     let sgpr_inputs: Vec<(u8, Value)> = sgprs
         .iter()
         .map(|&(code, value, _)| (code, value))
@@ -1379,7 +1386,7 @@ pub(super) fn prepare_stage(
                     }
                     Some(DppBase::Alu(spec)) => spec.args[0],
                     Some(DppBase::Half(_)) | Some(DppBase::Cndmask) => Ty::U32,
-                    Some(DppBase::Fmac | DppBase::Mac) => Ty::F32,
+                    Some(DppBase::Fmac | DppBase::FmacLegacy | DppBase::Mac) => Ty::F32,
                     None => Ty::U32,
                 };
                 for k in [
@@ -1802,10 +1809,11 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
 ///
 /// Per AMD RDNA2 ISA §3.12 / Table 6 ("Float Mode Values"):
 /// - **Legacy always-FTZ ops** (`alu::uses_flush_denormal`: `v_mul_legacy_f32`,
-///   `v_mad_legacy_f32`, `v_mad_f32`, `v_madmk_f32`, `v_madak_f32`, `v_mac_f32`,
-///   `v_rcp_f32`, `v_rcp_iflag_f32`) flush f32 denormal inputs and outputs to
-///   signed zero regardless of `MODE.FP_DENORM[1:0]`. These are exact under
-///   `DenormFlushToZero 32` (with `legacy_mul`'s integer zero check widened to
+///   `v_fma_legacy_f32`, `v_fmac_legacy_f32`, `v_mad_f32`, `v_madmk_f32`,
+///   `v_madak_f32`, `v_mac_f32`, `v_rcp_f32`, `v_rcp_iflag_f32`) flush f32
+///   denormal inputs and outputs to signed zero regardless of
+///   `MODE.FP_DENORM[1:0]`. These are exact under `DenormFlushToZero 32` (with
+///   `legacy_mul`/`legacy_fma`'s integer zero check widened to
 ///   `(bits & ABS_MASK) < MIN_NORMAL`).
 /// - **Standard f32 ALU & transcendental ops** (`v_add_f32`, `v_sub_f32`,
 ///   `v_subrev_f32`, `v_mul_f32`, `v_div_f32`, `v_fma_f32`, `v_fmaak_f32`,

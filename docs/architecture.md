@@ -466,6 +466,60 @@ literal pre-pass before the body (`emit` declares none and has no pre-pass). Ids
 are reserved before their definitions. Opcode and enum numbers are literal
 constants; there is deliberately no SPIR-V crate.
 
+### 4.6 Arithmetic coverage and known deviations
+
+The ALU emitter (`spirv/alu_spec.rs`, `spirv/wide.rs`, `spirv/half.rs`, and
+`spirv/emit_stage/{alu,wide,half,half_extra}.rs`) lowers scalar and vector
+RDNA2 (GFX10.3) arithmetic against the public AMD *"RDNA 2" Instruction Set
+Architecture: Reference Guide* (sections 12.1–12.19) and public LLVM AMDGPU
+documentation, without raising the Vulkan 1.3 device floor:
+
+- **Scalar 32/64-bit ALU:** integer, bitwise, carry/borrow, shifts, bitfield
+  mask/extract (`s_bfe_{u,i}{32,64}`), `s_bitcmp{0,1}_b{32,64}`,
+  `s_pack_{ll,lh,hh}_b32_b16`, `s_sext_i32_{i8,i16}`, `s_cmov_b{32,64}`,
+  `s_cmovk_i32`, `s_absdiff_i32`, bit counts/scans (`s_bcnt{0,1}_i32_b{32,64}`,
+  `s_ff{0,1}_i32_b{32,64}`, `s_flbit_i32{,_b32,_b64,_i64}`),
+  `s_bitreplicate_b64_b32`, `s_quadmask_b{32,64}`, and exact `SCC` rules.
+- **Vector integer, media, and 64-bit ALU:** 32-bit integer/bitwise/3-op logic
+  including `v_xor3_b32`, 24-bit multiplies (`v_mul_hi_{u32_u24,i32_i24}`),
+  SAD/MSAD/QSAD/MQSAD (`v_sad_{u8,hi_u8,u16,u32}`, `v_msad_u8`,
+  `v_qsad_pk_u16_u8`, `v_mqsad_pk_u16_u8`, `v_mqsad_u32_u8`), `v_lerp_u8`,
+  `v_sat_pk_u8_i16`, 64-bit vector shifts (`v_{lshlrev,lshrrev}_b64`,
+  `v_ashrrev_i64`), and VOP3B `v_mad_{u64_u32,i64_i32}`.
+- **Packed dot products (`emit_stage/alu/dot.rs`):** `v_dot2[c]_f32_f16`,
+  `v_dot2_{i,u}32_{i,u}16`, `v_dot4[c]_i32_i8`, `v_dot4_u32_u8`, and
+  `v_dot8_{i,u}32_{i,u}4`. Only the 4x8-bit byte forms emit SPIR-V 1.6
+  `OpSDot`/`OpUDot` (`OpSDotAccSat`/`OpUDotAccSat` with `clamp`) and declare
+  `DotProduct` + `DotProductInput4x8BitPacked` (`shaderIntegerDotProduct`,
+  required by Vulkan 1.3); 2x16 and 8x4 forms lower with core 32/64-bit bitfield
+  extracts and arithmetic.
+- **Floating-point 16/32/64-bit ALU:** portable 32-bit lowerings for scalar and
+  packed `f16` (including `v_fmamk_f16`, `v_fmaak_f16`, `v_ldexp_f16`,
+  `v_frexp_{mant,exp_i16}_f16`, `v_cvt_norm_{i16,u16}_f16`), single-rounding
+  legacy FMA (`v_fma_legacy_f32` VOP3 `0x140`, `v_fmac_legacy_f32` VOP2 `0x006`
+  with `0 * x = +0.0`), saturating `v_cvt_{i,u}32_f64` (`NaN -> 0`),
+  `v_cmp[x]_*_f64` and `v_cmp[x]_class_f64`, `v_ldexp_f64` and
+  `v_frexp_{mant,exp_i32}_f64`, and domain-guarded `v_{sqrt,rsq,log}_f32` /
+  `v_{sqrt,rsq}_f64` (omitting all guard instructions when the operand is
+  statically proven in range). Modules declare `Float64` only when the shader
+  actually executes an `f64` instruction.
+- **`NULL` register (`125`):** accepted as a zero-valued scalar source across
+  32-, 16-, 64-, and 128-bit operands and as a discarded scalar destination
+  while still executing live `SCC` updates.
+- **Out of scope / refused by name:** division helpers (`v_div_*`), relative
+  SGPR indexing (`s_movrel*`), scalar calls/returns, and unlowered modifiers.
+
+Known arithmetic deviations from RDNA2 hardware:
+
+| Topic | Behavior in `gfx10-spv` | Reason |
+|---|---|---|
+| **Denormals** | Ordinary `f32`/`f64` arithmetic uses the Vulkan device's default denormal behavior rather than modelling `MODE.FP_DENORM` per op; legacy-flush opcodes (`v_mul_legacy_f32`, `v_fma_legacy_f32`, `v_fmac_legacy_f32`, `v_mad_f32`, `v_mac_f32`, `v_rcp_f32`, `v_rcp_iflag_f32`), opt-in `F32DenormMode::HardwareFtz32`, and software bit-level `f16`/`ldexp`/`frexp` lowerings flush or preserve explicitly. | SPIR-V `DenormPreserve`/`DenormFlushToZero` execution modes are module-wide and optional on Vulkan 1.3 devices. |
+| **Signed zeros in `min` / `max`** | `v_min_f32`, `v_max_f32`, `v_min_f64`, and `v_max_f64` emit `GLSL.std.450` `NMin`/`NMax`, which leave the choice between `-0.0` and `+0.0` unspecified in SPIR-V (RDNA2 orders `-0.0 < +0.0`). Bit-level `v_med3_f32` and `f16` `min`/`max` lowerings preserve `-0.0 < +0.0`. | Avoiding per-op bitcast/select overhead on the common `min`/`max` hot path. |
+| **`IEEE` mode** | `MODE.IEEE` is not switched dynamically: `clamp` maps `NaN` to `+0.0` and `min`/`max` return the non-NaN operand (`NMin`/`NMax`), matching DX10/non-IEEE shader defaults rather than signaling-NaN propagation. | Vulkan SPIR-V does not expose floating-point exception traps or dynamic `IEEE` mode bits. |
+| **Output modifiers (`omod`)** | `omod` (`*2`, `*4`, `*0.5`) lowers as a post-operation `OpFMul`, which can double-round on subnormal or overflow boundaries and does not depend on dynamic `MODE` fields; `omod` on `f16` subnormal-preserving unary ops (`v_rcp_f16`, `v_rsq_f16`, `v_frexp_mant_f16`, `v_sqrt_f16`, `v_log_f16`) is refused by name. | Keeps post-op scaling to one instruction without software floating-point emulation. |
+| **`v_fma_mix{lo,hi}_f16` with `f32` sources** | Pure-`f16` inputs take the exact single-rounding `f16_fma_exact` path (`TwoSum` + round-to-odd in `emit_stage/half.rs`). When any input is `f32`, `GLSL.std.450 Fma` rounds once to `f32` and `f32_to_f16_bits` rounds a second time to `f16`, which can differ by 1 ULP when the exact result lands on an `f16` midpoint. | Avoiding double rounding on `f32` inputs without optional `shaderFloat64` requires multi-word Dekker/Veltkamp error-free expansion (`NoContraction` + subnormal scaling) that adds well over 100 SPIR-V words per op. |
+| **`v_alignbyte_b32` shift mask** | Uses `S2 & 3` (`S2[1:0]`, 0–3 bytes) matching GCN/CDNA/RDNA3 documentation and GFX10.3 hardware, rather than the Nov 2020 RDNA2 PDF section 12.12 typo `S2.u[4:0]`. | Documented manual erratum (copy-paste from `v_alignbit_b32`). |
+
 ## 5. Shader ABI
 
 The decision that ties the two halves together is in
