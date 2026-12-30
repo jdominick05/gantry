@@ -106,14 +106,8 @@ const fn variant(stage: Stage, wave64: bool, other: bool) -> Variant {
     }
 }
 
-const VARIANTS: [Variant; 6] = [
-    variant(Stage::Compute, false, false),
-    variant(Stage::Vertex, false, false),
-    variant(Stage::Fragment, false, false),
-    variant(Stage::Mesh, false, false),
-    variant(Stage::Compute, true, true),
-    variant(Stage::Fragment, true, true),
-];
+/// LDS for the stages that have it, so that `ds_*` is emitted and not refused.
+const LDS_BYTES: u32 = 4096;
 
 /// The words of the whole program around `instruction`.
 fn surround(variant: Variant, instruction: &[u32]) -> Vec<u32> {
@@ -130,6 +124,9 @@ fn surround(variant: Variant, instruction: &[u32]) -> Vec<u32> {
             words.extend([0x7E00_02FF | register << 17, 0]);
         }
     }
+    // SCC and s20:s21 are defined, for the instructions that read them:
+    // `s_cmp_eq_u32 s12, s12` and two `s_mov_b32`.
+    words.extend([0xBF06_0C0C, 0xBE94_030C, 0xBE95_030D]);
     words.extend(instruction);
     if matches!(variant.stage, Stage::Mesh) {
         // `pos0`, then one primitive's connectivity.
@@ -148,7 +145,8 @@ fn emits(variant: Variant, program: &Program) -> bool {
     }
     match variant.stage {
         Stage::Compute => {
-            emit_compute_root_with(program, &io, &root, &bindings, [1, 1, 1], 0, options).is_ok()
+            let lds = LDS_BYTES;
+            emit_compute_root_with(program, &io, &root, &bindings, [1, 1, 1], lds, options).is_ok()
         }
         Stage::Vertex => {
             let vertex = VertexOptions::default();
@@ -167,7 +165,7 @@ fn emits(variant: Variant, program: &Program) -> bool {
                 max_vertices: 3,
                 max_primitives: 1,
                 topology: MeshTopology::Triangles,
-                lds_bytes: 0,
+                lds_bytes: LDS_BYTES,
             };
             emit_mesh_root(
                 program,
@@ -182,41 +180,65 @@ fn emits(variant: Variant, program: &Program) -> bool {
     }
 }
 
-#[test]
-fn no_instruction_alone_panics_the_emitter_in_any_stage() {
+fn sweep(variant: Variant) {
     let mut panics = std::collections::BTreeMap::new();
-    let mut emitted = [0u32; VARIANTS.len()];
+    let mut emitted = 0u32;
     for (encoding, opcode, instruction) in forms() {
-        for (variant, count) in VARIANTS.into_iter().zip(&mut emitted) {
-            let words = surround(variant, &instruction);
-            let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            // An opcode that this form does not have does not decode.
-            let Ok(program) = crate::ir::build(&code, variant.wave64, 256) else {
-                continue;
-            };
-            let outcome = catch_unwind(AssertUnwindSafe(|| emits(variant, &program)));
-            match outcome {
-                Ok(ok) => *count += u32::from(ok),
-                Err(payload) => {
-                    let message = payload
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| payload.downcast_ref::<&str>().copied())
-                        .unwrap_or("panic");
-                    let Variant { stage, wave64, .. } = variant;
-                    panics
-                        .entry(format!(
-                            "{stage:?} wave64={wave64} {encoding} {opcode:#x}: {message}"
-                        ))
-                        .or_insert_with(|| instruction.clone());
-                }
+        let words = surround(variant, &instruction);
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        // An opcode that this form does not have does not decode.
+        let Ok(program) = crate::ir::build(&code, variant.wave64, 256) else {
+            continue;
+        };
+        match catch_unwind(AssertUnwindSafe(|| emits(variant, &program))) {
+            Ok(ok) => emitted += u32::from(ok),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("panic");
+                panics
+                    .entry(format!("{encoding} {opcode:#x}: {message}"))
+                    .or_insert(instruction);
             }
         }
     }
     assert!(panics.is_empty(), "{} panics: {panics:#x?}", panics.len());
-    println!("emitted per variant: {emitted:?}");
     assert!(
-        emitted.iter().all(|&count| count > 300),
-        "a variant hardly emits, its programs are wrong: {emitted:?}"
+        emitted > 300,
+        "only {emitted} modules: the programs are wrong"
     );
+}
+
+// One test for each stage, so that they run at the same time.
+
+#[test]
+fn no_instruction_alone_panics_a_compute_emit() {
+    sweep(variant(Stage::Compute, false, false));
+}
+
+#[test]
+fn no_instruction_alone_panics_a_vertex_emit() {
+    sweep(variant(Stage::Vertex, false, false));
+}
+
+#[test]
+fn no_instruction_alone_panics_a_fragment_emit() {
+    sweep(variant(Stage::Fragment, false, false));
+}
+
+#[test]
+fn no_instruction_alone_panics_a_mesh_emit() {
+    sweep(variant(Stage::Mesh, false, false));
+}
+
+#[test]
+fn no_instruction_alone_panics_a_wave64_compute_emit() {
+    sweep(variant(Stage::Compute, true, true));
+}
+
+#[test]
+fn no_instruction_alone_panics_a_wave64_fragment_emit() {
+    sweep(variant(Stage::Fragment, true, true));
 }
