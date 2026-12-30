@@ -56,10 +56,14 @@ fn static_f32_bits(
 
 /// Whether `def` ran with every lane active (either the shader never narrows
 /// `EXEC`, or `def` reads the entry `EXEC` value), so no inactive lane can
-/// hold an old VGPR value outside the proven range.
-fn def_has_all_lanes_active(program: &Program, def: &Inst) -> bool {
+/// hold an old VGPR value outside the proven range. In a Fragment shader the
+/// entry `EXEC` is off in helper lanes, so there only the first case counts.
+fn def_has_all_lanes_active(program: &Program, stage: Stage, def: &Inst) -> bool {
     if !crate::spirv::exec::program_uses_exec(program) {
         return true;
+    }
+    if stage == Stage::Fragment {
+        return false;
     }
     let entry_matches = |reg: Reg| {
         def.read(reg).is_some_and(|v| {
@@ -91,6 +95,7 @@ fn f32_op_clamps_to_unit(name: &str) -> bool {
 /// proven in-range operand so bare `GLSL.std.450` is fully defined.
 pub(in crate::spirv::emit_stage) fn f32_transcendental_in_range(
     program: &Program,
+    stage: Stage,
     const_u32: &std::collections::HashMap<Value, u32>,
     inst: &Inst,
     glsl_op: u32,
@@ -127,7 +132,7 @@ pub(in crate::spirv::emit_stage) fn f32_transcendental_in_range(
     let Fields::Valu(dv) = &def.fields else {
         return false;
     };
-    if dv.sdwa.is_some() || dv.dpp.is_some() || !def_has_all_lanes_active(program, def) {
+    if dv.sdwa.is_some() || dv.dpp.is_some() || !def_has_all_lanes_active(program, stage, def) {
         return false;
     }
     if def.name() == "v_mov_b32"
@@ -184,6 +189,7 @@ pub(in crate::spirv::emit_stage) fn f32_transcendental_in_range(
 /// known to be in range.
 pub(in crate::spirv::emit_stage) fn guarded_transcendentals(
     program: &Program,
+    stage: Stage,
     const_u32: &std::collections::HashMap<Value, u32>,
 ) -> [bool; 3] {
     let mut needed = [false; 3];
@@ -196,7 +202,7 @@ pub(in crate::spirv::emit_stage) fn guarded_transcendentals(
                 _ => continue,
             };
             let index = (glsl_op - GLSL_LOG2) as usize;
-            needed[index] |= !f32_transcendental_in_range(program, const_u32, inst, glsl_op);
+            needed[index] |= !f32_transcendental_in_range(program, stage, const_u32, inst, glsl_op);
         }
     }
     needed
@@ -205,11 +211,12 @@ pub(in crate::spirv::emit_stage) fn guarded_transcendentals(
 /// The constants of the guard functions a program calls.
 pub(in crate::spirv::emit_stage) fn collect_transcendental_literals(
     program: &Program,
+    stage: Stage,
     const_u32: &std::collections::HashMap<Value, u32>,
     u32_bits: &mut Vec<u32>,
     f32_bits: &mut Vec<u32>,
 ) {
-    let needed = guarded_transcendentals(program, const_u32);
+    let needed = guarded_transcendentals(program, stage, const_u32);
     if needed.contains(&true) {
         u32_bits.extend([0, 1, SIGN_BIT, INF_BITS, INF_BITS << 1]);
         f32_bits.extend([CANONICAL_QNAN, NEG_QNAN_BITS_F32]);
@@ -365,6 +372,7 @@ fn static_f64_bits(
 /// in-range operand so bare `GLSL.std.450` is fully defined.
 pub(in crate::spirv::emit_stage) fn f64_transcendental_in_range(
     program: &Program,
+    stage: Stage,
     const_u32: &std::collections::HashMap<Value, u32>,
     inst: &Inst,
     glsl_op: u32,
@@ -404,7 +412,7 @@ pub(in crate::spirv::emit_stage) fn f64_transcendental_in_range(
     let Fields::Valu(dv) = &def.fields else {
         return false;
     };
-    if dv.sdwa.is_some() || dv.dpp.is_some() || !def_has_all_lanes_active(program, def) {
+    if dv.sdwa.is_some() || dv.dpp.is_some() || !def_has_all_lanes_active(program, stage, def) {
         return false;
     }
     if allow_zero {
@@ -453,7 +461,7 @@ impl StageEmit<'_> {
         op_target: u32,
         offset: usize,
     ) -> Result<(), ShaderError> {
-        if f32_transcendental_in_range(self.program, self.const_u32, inst, glsl_op) {
+        if f32_transcendental_in_range(self.program, self.stage, self.const_u32, inst, glsl_op) {
             writer.op(
                 OP_EXT_INST,
                 &[self.f32_type, op_target, self.glsl, glsl_op, x],
@@ -480,7 +488,7 @@ impl StageEmit<'_> {
         op_target: u32,
         offset: usize,
     ) -> Result<(), ShaderError> {
-        if f64_transcendental_in_range(self.program, self.const_u32, inst, glsl_op) {
+        if f64_transcendental_in_range(self.program, self.stage, self.const_u32, inst, glsl_op) {
             writer.op(OP_EXT_INST, &[f64_ty, op_target, self.glsl, glsl_op, x]);
             return Ok(());
         }

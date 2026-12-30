@@ -1098,9 +1098,16 @@ pub(super) fn prepare_stage(
             }
         }
     }
-    super::alu::collect_transcendental_literals(program, &const_u32, &mut u32_bits, &mut f32_bits);
+    super::alu::collect_transcendental_literals(
+        program,
+        stage,
+        &const_u32,
+        &mut u32_bits,
+        &mut f32_bits,
+    );
     let (uses_f64, f64_bits) = super::alu::collect_f64_literals(
         program,
+        stage,
         &const_u32,
         &mut u32_bits,
         &mut f32_bits,

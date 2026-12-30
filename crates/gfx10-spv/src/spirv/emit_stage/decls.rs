@@ -117,6 +117,7 @@ pub(super) fn emit_declarations(
     const STORAGE_INPUT: u32 = 1;
 
     let &PreparedStage {
+        stage,
         dpp_ballot,
         lds_dwords,
         ref plan,
@@ -1503,7 +1504,7 @@ pub(super) fn emit_declarations(
         None
     };
     let buffer_load_fn = buffer_load.then(|| writer.id());
-    let need_guard = alu::guarded_transcendentals(program, &setup.const_u32);
+    let need_guard = alu::guarded_transcendentals(program, stage, &setup.const_u32);
     // One `f32 -> f32` type: a module may not declare it twice.
     let unary_f32_type = (need_flush_denormal || need_guard.contains(&true)).then(|| {
         let id = writer.id();

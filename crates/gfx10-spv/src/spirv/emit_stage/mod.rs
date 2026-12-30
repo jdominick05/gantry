@@ -1633,6 +1633,16 @@ impl StageEmit<'_> {
                 what: "valu modifier",
             });
         }
+        // A scalar move to `NULL` writes nothing, so what it names is never
+        // read: neither a mask dword nor a root pointer can matter.
+        if matches!(
+            name,
+            "s_mov_b32" | "s_mov_b64" | "s_cmov_b32" | "s_cmov_b64"
+        ) && inst.writes.is_empty()
+            && is_null_dst(inst)
+        {
+            return Ok(());
+        }
         self.check_root_ptr_reads(inst)?;
         self.check_pc_rel_reads(inst)?;
         if self.stage == Stage::Fragment && self.helper_lane_policy == HelperLanePolicy::Strict {

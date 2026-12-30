@@ -476,6 +476,7 @@ pub(super) fn f64_const_bits(operand: &Operand) -> Option<u64> {
 
 pub(in crate::spirv::emit_stage) fn collect_f64_literals(
     program: &Program,
+    stage: Stage,
     const_u32: &std::collections::HashMap<Value, u32>,
     u32_bits: &mut Vec<u32>,
     f32_bits: &mut Vec<u32>,
@@ -550,7 +551,7 @@ pub(in crate::spirv::emit_stage) fn collect_f64_literals(
                 } else if matches!(name, "v_sqrt_f64" | "v_rsq_f64") {
                     let glsl_op = if name == "v_sqrt_f64" { 31 } else { 32 };
                     if !super::transcendental::f64_transcendental_in_range(
-                        program, const_u32, inst, glsl_op,
+                        program, stage, const_u32, inst, glsl_op,
                     ) {
                         super::transcendental::push_f64_transcendental_constants(
                             u64_bits,
