@@ -183,10 +183,32 @@ impl StageEmit<'_> {
                     let f64_zero = f64_const(0)?;
                     let f64_low = f64_const(low.to_bits())?;
                     let f64_high = f64_const(high.to_bits())?;
-                    let nan = writer.id();
-                    writer.op(OP_IS_NAN, &[self.bool_type, nan, src]);
+                    // `NaN` and the infinities are found in the bits and
+                    // replaced before the float operations: without
+                    // `SignedZeroInfNanPreserve` a device may assume that
+                    // neither occurs.
+                    let words = writer.id();
+                    writer.op(OP_BITCAST, &[uvec2_ty, words, src]);
+                    let lo = writer.id();
+                    writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, lo, words, 0]);
+                    let hi = writer.id();
+                    writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, hi, words, 1]);
+                    let k = |bits: u32| self.constant(Ty::U32, bits, offset);
+                    let infinity = k(0x7FF0_0000)?;
+                    let magnitude = self.binary(writer, OP_BITWISE_AND, hi, k(0x7FFF_FFFF)?);
+                    let lo_set = self.compare(writer, OP_I_NOT_EQUAL, lo, self.zero);
+                    let lo_set = self.select(writer, self.u32_type, lo_set, k(1)?, self.zero);
+                    // Above `infinity` for a `NaN`, equal to it for `±Inf`.
+                    let top = self.binary(writer, OP_BITWISE_OR, magnitude, lo_set);
+                    let nan = self.compare(writer, OP_U_GREATER_THAN, top, infinity);
+                    let infinite = self.compare(writer, OP_I_EQUAL, top, infinity);
+                    let negative = self.compare(writer, OP_S_LESS_THAN, hi, self.zero);
+                    let end = writer.id();
+                    writer.op(OP_SELECT, &[f64_ty, end, negative, f64_low, f64_high]);
+                    let bounded = writer.id();
+                    writer.op(OP_SELECT, &[f64_ty, bounded, infinite, end, src]);
                     let num = writer.id();
-                    writer.op(OP_SELECT, &[f64_ty, num, nan, f64_zero, src]);
+                    writer.op(OP_SELECT, &[f64_ty, num, nan, f64_zero, bounded]);
                     let clamped = writer.id();
                     writer.op(
                         OP_EXT_INST,
@@ -551,6 +573,9 @@ pub(in crate::spirv::emit_stage) fn collect_f64_literals(
                         4.0f32.to_bits(),
                     ]);
                     u32_bits.extend([0, INF_BITS, 1.0f32.to_bits()]);
+                }
+                if matches!(name, "v_cvt_i32_f64" | "v_cvt_u32_f64") {
+                    u32_bits.extend([0x7FFF_FFFF, 0x7FF0_0000]);
                 }
                 if name == "v_cvt_i32_f64" {
                     f64_bits.extend([

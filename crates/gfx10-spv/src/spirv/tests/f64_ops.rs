@@ -388,3 +388,31 @@ fn abs_and_neg_of_a_double_source_change_the_sign_bit_only() {
         assert_eq!(got, want, "case {case}");
     }
 }
+
+#[test]
+fn a_double_to_integer_conversion_tests_for_nan_on_the_bits() {
+    // VOP1 0x003 (`v_cvt_i32_f64`) and 0x015 (`v_cvt_u32_f64`), each alone.
+    for (op, name, one) in [(0x003, "cvt_i32_f64_bits", 1), (0x015, "cvt_u32_f64_bits", 1)] {
+        let mut w = vec![vop1(1, 2, 2), vop1(1, 3, 3), vop1(op, 4, V + 2)];
+        w.extend(store(4, 0));
+        w.push(S_ENDPGM);
+        let module = emit_w(name, &w, false, 4);
+        assert_eq!(
+            assumed_double_ops(&module.words),
+            Vec::<&str>::new(),
+            "{name}"
+        );
+        for (bits, want) in [
+            (0x7FF0_0000_0000_0001u64, 0),
+            (0xFFF0_0000_0000_0001, 0),
+            (0x7FF0_0001_0000_0000, 0),
+            (0x7FFF_FFFF_FFFF_FFFF, 0),
+            (1.0f64.to_bits(), one),
+            (0x7FEF_FFFF_FFFF_FFFF, if op == 0x003 { i32::MAX as u32 } else { u32::MAX }),
+            (f64::INFINITY.to_bits(), if op == 0x003 { i32::MAX as u32 } else { u32::MAX }),
+        ] {
+            let got = run(&module, &[bits as u32, (bits >> 32) as u32], 1);
+            assert_eq!(got, [want], "{name} {bits:#018x}");
+        }
+    }
+}
