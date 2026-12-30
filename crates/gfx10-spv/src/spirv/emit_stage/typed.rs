@@ -152,10 +152,13 @@ impl StageEmit<'_> {
         self.typed_encode(writer, fns.encode, fns.encode_type, packed_float)
     }
 
-    /// Unsigned 11-bit (`e5m6`) or 10-bit (`e5m5`) float to `f32` bits
-    /// (RFC 0012 §6.1): denormals preserved, `exp == 31 && m == 0` -> `+inf`,
-    /// `exp == 31 && m != 0` -> canonical qNaN `0x7FC0_0000`.
-    fn small_float_to_f32(
+    /// `f32` bits of a float field narrower than 32 bits: a signed `e5m10`
+    /// half at 16 bits, an unsigned `e5m6` float at 11, else an unsigned `e5m5`
+    /// (RFC 0012 §6.1). Denormals are kept, `exp == 31 && m == 0` is infinity
+    /// and `m != 0` the canonical qNaN `0x7FC0_0000`, both with the half's
+    /// sign. One path serves the three widths, as the driver inlines it into
+    /// every typed load.
+    fn narrow_float_to_f32(
         &self,
         writer: &mut Writer,
         raw: u32,
@@ -163,10 +166,13 @@ impl StageEmit<'_> {
         at: usize,
     ) -> Result<u32, ShaderError> {
         let u = self.u32_type;
+        let is_half = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
         let is_f11 = self.compare(writer, OP_I_EQUAL, bits, self.k(11, at)?);
-        let m_bits = self.select(writer, u, is_f11, self.k(6, at)?, self.k(5, at)?);
-        let mant_shift = self.select(writer, u, is_f11, self.k(17, at)?, self.k(18, at)?);
-        let m_mask = self.select(writer, u, is_f11, self.k(0x3F, at)?, self.k(0x1F, at)?);
+        let small_bits = self.select(writer, u, is_f11, self.k(6, at)?, self.k(5, at)?);
+        let m_bits = self.select(writer, u, is_half, self.k(10, at)?, small_bits);
+        let mant_shift = self.binary(writer, OP_I_SUB, self.k(23, at)?, m_bits);
+        let m_end = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, self.one, m_bits);
+        let m_mask = self.binary(writer, OP_I_SUB, m_end, self.one);
         let mant = self.binary(writer, OP_BITWISE_AND, raw, m_mask);
         let exp_raw = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, raw, m_bits);
         let exp = self.binary(writer, OP_BITWISE_AND, exp_raw, self.k(0x1F, at)?);
@@ -176,10 +182,11 @@ impl StageEmit<'_> {
         let mant_field = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, mant, mant_shift);
         let normal = self.binary(writer, OP_BITWISE_OR, exp_field, mant_field);
 
+        // A denormal is `mant * 2^(-14 - m_bits)`, exact in `f32`.
+        let scale_exp = self.binary(writer, OP_I_SUB, self.k(113, at)?, m_bits);
+        let scale_bits = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, scale_exp, self.k(23, at)?);
+        let scale = self.bitcast(writer, self.f32_type, scale_bits);
         let as_float = self.convert(writer, OP_CONVERT_U_TO_F, mant);
-        let scale11 = self.constant(Ty::F32, 0x3580_0000, at)?;
-        let scale10 = self.constant(Ty::F32, 0x3600_0000, at)?;
-        let scale = self.select(writer, self.f32_type, is_f11, scale11, scale10);
         let sub_f = writer.id();
         writer.op(OP_FMUL, &[self.f32_type, sub_f, as_float, scale]);
         let subnormal = self.bitcast(writer, u, sub_f);
@@ -195,7 +202,13 @@ impl StageEmit<'_> {
         let zero_e = self.compare(writer, OP_I_EQUAL, exp, self.zero);
         let max_e = self.compare(writer, OP_I_EQUAL, exp, self.k(0x1F, at)?);
         let non_sub = self.select(writer, u, max_e, special, normal);
-        Ok(self.select(writer, u, zero_e, subnormal, non_sub))
+        let magnitude = self.select(writer, u, zero_e, subnormal, non_sub);
+
+        // Only the half has a sign, at bit 15 of a field of 16 bits.
+        let sign_bit = self.binary(writer, OP_BITWISE_AND, raw, self.k(0x8000, at)?);
+        let sign_high = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, sign_bit, self.k(16, at)?);
+        let sign = self.select(writer, u, is_half, sign_high, self.zero);
+        Ok(self.binary(writer, OP_BITWISE_OR, sign, magnitude))
     }
 
     /// `f32` bits to unsigned 11-bit (`e5m6`) or 10-bit (`e5m5`) float,
@@ -295,35 +308,35 @@ impl StageEmit<'_> {
         let signed = self.binary(writer, OP_SHIFT_RIGHT_ARITHMETIC, raised, down);
         let as_float = self.convert(writer, OP_CONVERT_U_TO_F, unsigned);
         let as_signed = self.convert(writer, OP_CONVERT_S_TO_F, signed);
-        // UNORM: the field over its maximum, one correctly rounded quotient.
-        let maximum = self.convert(writer, OP_CONVERT_U_TO_F, mask);
+        // UNORM is the field over its maximum and SNORM the signed field over
+        // `2^(bits-1) - 1`, one correctly rounded quotient. The two most
+        // negative SNORM values both read -1; a UNORM quotient is never below it.
+        let is_snorm = self.compare(writer, OP_I_EQUAL, class, self.one);
+        let top = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, mask, self.one);
+        let divisor = self.select(writer, u, is_snorm, top, mask);
+        let divisor = self.convert(writer, OP_CONVERT_U_TO_F, divisor);
+        let dividend = self.select(writer, self.f32_type, is_snorm, as_signed, as_float);
         let quotient = writer.id();
-        writer.op(OP_FDIV, &[self.f32_type, quotient, as_float, maximum]);
-        let unorm = self.bitcast(writer, u, quotient);
-        // SNORM: over `2^(bits-1) - 1`, and the two most negative values
-        // both read -1.
-        let top = self.signed_top(writer, bits);
-        let top_float = self.convert(writer, OP_CONVERT_U_TO_F, top);
-        let signed_quotient = writer.id();
-        let operands = [self.f32_type, signed_quotient, as_signed, top_float];
-        writer.op(OP_FDIV, &operands);
+        writer.op(OP_FDIV, &[self.f32_type, quotient, dividend, divisor]);
         let floor = self.kf(-1.0, at)?;
-        let clamped = self.glsl(writer, self.f32_type, GLSL_FMAX, &[signed_quotient, floor]);
-        let snorm = self.bitcast(writer, u, clamped);
+        let clamped = self.glsl(writer, self.f32_type, GLSL_FMAX, &[quotient, floor]);
+        let normalised = self.bitcast(writer, u, clamped);
         let uscaled = self.bitcast(writer, u, as_float);
         let sscaled = self.bitcast(writer, u, as_signed);
-        let half = self.half_to_f32(writer, unsigned, false, at)?;
-        let half = self.bitcast(writer, u, half);
-        let float = if packed_float {
-            let is_16 = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
-            let small = self.small_float_to_f32(writer, unsigned, bits, at)?;
-            let sub32 = self.select(writer, u, is_16, half, small);
-            self.select(writer, u, full, unsigned, sub32)
+        let narrow = if packed_float {
+            self.narrow_float_to_f32(writer, unsigned, bits, at)?
         } else {
-            self.select(writer, u, full, unsigned, half)
+            let half = self.half_to_f32(writer, unsigned, false, at)?;
+            self.bitcast(writer, u, half)
         };
-        let arms = [unorm, snorm, uscaled, sscaled, unsigned, signed, float];
-        let result = self.by_class(writer, class, &arms, at)?;
+        // Classes: 0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5 SINT, 6 FLOAT.
+        let mut result = self.select(writer, u, full, unsigned, narrow);
+        for (code, value) in [(5, signed), (4, unsigned), (3, sscaled), (2, uscaled)] {
+            let is = self.compare(writer, OP_I_EQUAL, class, self.k(code, at)?);
+            result = self.select(writer, u, is, value, result);
+        }
+        let is_normalised = self.compare(writer, OP_U_LESS_THAN, class, self.k(2, at)?);
+        result = self.select(writer, u, is_normalised, normalised, result);
         writer.op(OP_RETURN_VALUE, &[result]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
