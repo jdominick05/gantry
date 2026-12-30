@@ -22,6 +22,7 @@ impl StageEmit<'_> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -33,7 +34,9 @@ impl StageEmit<'_> {
                 what: image_dim_refusal(*dim),
             });
         };
-        check_image_common_flags(*dmask, true, *r128, *d16, true, *tfe, *lwe, offset)?;
+        check_image_common_flags(
+            *dmask, true, *r128, *d16, true, *tfe, *lwe, cache.slc, offset,
+        )?;
         let components = shape.components();
         let total = components + u8::from(mip);
         let expected_dwords = if *a16 { total.div_ceil(2) } else { total };
@@ -123,7 +126,9 @@ impl StageEmit<'_> {
                 });
             }
         };
-        check_image_common_flags(0xF, false, *r128, *d16, false, *tfe, *lwe, offset)?;
+        check_image_common_flags(
+            0xF, false, *r128, *d16, false, *tfe, *lwe, cache.slc, offset,
+        )?;
         let Operand::Scalar {
             code: rsrc,
             dwords: 8,
@@ -165,7 +170,7 @@ impl StageEmit<'_> {
         } else {
             self.atomic_fns
         };
-        let Some(&func) = func_map.get(&(shape.index(), spec.spirv_op)) else {
+        let Some(&func) = func_map.get(&(shape.index(), spec.op)) else {
             return Err(ShaderError::Unsupported {
                 offset,
                 what: "image set",

@@ -538,18 +538,15 @@ impl StageEmit<'_> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
             return Err(ShaderError::Unsupported { offset, what: name });
         };
-        if *a16 {
-            return Err(ShaderError::Unsupported {
-                offset,
-                what: "image a16",
-            });
-        }
-        check_image_common_flags(*dmask, true, *r128, *d16, false, *tfe, *lwe, offset)?;
+        check_image_common_flags(
+            *dmask, true, *r128, *d16, false, *tfe, *lwe, cache.slc, offset,
+        )?;
         if self.masked_image_refused(site, inst, true) {
             return Err(ShaderError::Unsupported {
                 offset,
@@ -557,7 +554,7 @@ impl StageEmit<'_> {
             });
         }
         let regs = flatten_image_addr(addr, 1, offset)?;
-        let mip = self.image_coordinate(writer, defined, inst, regs[0], offset)?;
+        let mip = self.unpack_u32_list(writer, defined, inst, &regs, 1, *a16, offset)?[0];
         let Operand::Scalar {
             code: rsrc,
             dwords: 8,

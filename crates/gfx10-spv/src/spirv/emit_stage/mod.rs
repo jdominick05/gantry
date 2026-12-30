@@ -762,10 +762,10 @@ pub(super) struct StageEmit<'a> {
     sint_storage: [Option<StorageImageIds>; ImageShape::COUNT],
     /// Binding 2 `R32ui` storage images for `image_atomic_*`.
     atomic_images: [Option<AtomicStorageImageIds>; ImageShape::COUNT],
-    atomic_fns: &'a BTreeMap<(usize, u32), AtomicImageFnIds>,
+    atomic_fns: &'a BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     /// Binding 2 `R64ui` storage images for 64-bit `image_atomic_*`.
     atomic64_images: [Option<AtomicStorageImageIds>; ImageShape::COUNT],
-    atomic64_fns: &'a BTreeMap<(usize, u32), AtomicImageFnIds>,
+    atomic64_fns: &'a BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     cube_resinfo_helper: Option<CubeResinfoHelperIds>,
     noncube_resinfo_helpers: [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT],
     load_helpers: [Option<LoadHelperIds>; ImageShape::COUNT],

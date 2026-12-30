@@ -14,9 +14,9 @@ use super::typed_buffer::{
 };
 use super::{
     CompareKind, FORMAT_R32_UINT, FORMAT_SINT_UNKNOWN, FORMAT_STENCIL_UINT, FORMAT_UINT_UNKNOWN,
-    HalfCmp, IMAGE_DIM_CUBE, ImageShape, MEMORY_SEMANTICS_RELAXED, MimgOp, SCOPE_DEVICE,
-    SCOPE_SUBGROUP, SCOPE_WORKGROUP, STORAGE_IMAGE_FLAG, compare_spec, emit_stage, exec, half,
-    inline_bits, inline_int, is_exec_reg, is_vcc_reg, omod_scale, operands, parse_mimg,
+    HalfCmp, IMAGE_DIM_CUBE, ImageAtomicOp, ImageShape, MEMORY_SEMANTICS_RELAXED, MimgOp,
+    SCOPE_DEVICE, SCOPE_SUBGROUP, SCOPE_WORKGROUP, STORAGE_IMAGE_FLAG, compare_spec, emit_stage,
+    exec, half, inline_bits, inline_int, is_exec_reg, is_vcc_reg, omod_scale, operands, parse_mimg,
     sdwa_src_count, wide,
 };
 use crate::gfx10::{Dpp, Fields, Operand};
@@ -500,10 +500,13 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                         FORMAT_SINT_UNKNOWN,
                         STORAGE_IMAGE_FLAG,
                     ]);
-                    if let Fields::Image { dim, .. } = &inst.fields
-                        && u32::from(*dim) == IMAGE_DIM_CUBE
-                    {
-                        u32s.push(6);
+                    if let Fields::Image { dim, a16, .. } = &inst.fields {
+                        if u32::from(*dim) == IMAGE_DIM_CUBE {
+                            u32s.push(6);
+                        }
+                        if *a16 {
+                            u32s.push(0xFFFF);
+                        }
                     }
                 }
                 "exp" => {
@@ -523,7 +526,14 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                             FORMAT_SINT_UNKNOWN,
                         ]);
                     }
-                    if let Fields::Image { dim, a16, d16, .. } = &inst.fields {
+                    if let Fields::Image {
+                        dmask,
+                        dim,
+                        a16,
+                        d16,
+                        ..
+                    } = &inst.fields
+                    {
                         f32s.push(0);
                         if matches!(
                             op,
@@ -544,7 +554,8 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                                     .map(f32::to_bits),
                             );
                         }
-                        if *a16 {
+                        let needs_f16_addr = *a16 || matches!(op, MimgOp::Sample(m) if m.g16);
+                        if needs_f16_addr {
                             match op {
                                 MimgOp::GetLod | MimgOp::Sample(_) | MimgOp::Gather4(_) => {
                                     let (a16_u32, a16_f32) = alu_spec::AluOp::F16ToF32.constants();
@@ -552,7 +563,7 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                                     u32s.extend([0xFFFF, 16]);
                                     f32s.extend(a16_f32);
                                 }
-                                MimgOp::Atomic(_) => {
+                                MimgOp::Atomic(_) if *a16 => {
                                     u32s.extend([0xFFFF, 16]);
                                 }
                                 _ => {}
@@ -568,9 +579,28 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                             u32s.extend([0xFFFF, 0xFFFF_8000, 0x7FFF]);
                             f32s.extend(d16_f32);
                         }
-                    }
-                    if let MimgOp::Atomic(_) = op {
-                        u32s.extend([0, SCOPE_DEVICE, MEMORY_SEMANTICS_RELAXED]);
+                        if let MimgOp::Atomic(spec) = op {
+                            u32s.extend([0, SCOPE_DEVICE, MEMORY_SEMANTICS_RELAXED]);
+                            if matches!(spec.op, ImageAtomicOp::Cas(_)) {
+                                let wide = (!spec.compare_exchange && *dmask == 0x3)
+                                    || (spec.compare_exchange && *dmask == 0xF);
+                                if wide {
+                                    u64s.extend([0, 1]);
+                                    if spec.op.is_float_cas() {
+                                        u64s.extend([
+                                            0x7FFF_FFFF_FFFF_FFFF,
+                                            0x7FF0_0000_0000_0000,
+                                            0x8000_0000_0000_0000,
+                                        ]);
+                                    }
+                                } else {
+                                    u32s.push(1);
+                                    if spec.op.is_float_cas() {
+                                        u32s.extend([ABS_MASK, INF_BITS, SIGN_BIT]);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 name if parse_global(name).is_some() => {

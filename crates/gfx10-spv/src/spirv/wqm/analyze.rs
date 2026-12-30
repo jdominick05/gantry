@@ -12,7 +12,7 @@ use super::sub_of::{
 };
 use super::{
     DomInfo, WqmMode, WqmOrigin, WqmState, compute_whole_quads, is_exec_masked_mask_writer,
-    is_exec_reg, is_returning_atomic, pruned_greatest_fixpoint, returning_atomic_dst, wqm_mode,
+    is_exec_reg, is_returning_atomic, pruned_greatest_fixpoint, wqm_mode,
 };
 use crate::gfx10::Fields;
 use crate::ir::{Inst, Program, Reg, Value};
@@ -146,7 +146,12 @@ fn compute_allowed_returning_atomics(program: &Program, wqm: &WqmState) -> HashS
             let Some(exec_val) = inst.read(Reg::S(crate::ir::EXEC)) else {
                 continue;
             };
-            let Some(dst_val) = returning_atomic_dst(inst) else {
+            let dst_vals: Vec<Value> = inst
+                .writes
+                .iter()
+                .filter_map(|(r, v)| matches!(r, Reg::V(_)).then_some(*v))
+                .collect();
+            let Some(&first_dst) = dst_vals.first() else {
                 continue;
             };
             let chain_storage: [Value; 1];
@@ -160,10 +165,12 @@ fn compute_allowed_returning_atomics(program: &Program, wqm: &WqmState) -> HashS
                 _ => continue,
             };
             if exact_chain.iter().all(|m| wqm.all_active.contains(m))
-                || returning_atomic_dst_dead(program, dst_val)
-                || returning_atomic_dst_exact_only(program, wqm, exact_chain, dst_val)
+                || dst_vals.iter().all(|&dst_val| {
+                    returning_atomic_dst_dead(program, dst_val)
+                        || returning_atomic_dst_exact_only(program, wqm, exact_chain, dst_val)
+                })
             {
-                allowed.insert(dst_val);
+                allowed.insert(first_dst);
             }
         }
     }

@@ -2,6 +2,7 @@
 //! `image_gather4*`, `image_get_lod`, `image_get_resinfo`, and `image_atomic_*`
 //! through RFC 0005's fixed texture set.
 
+mod atomic_cas;
 mod coords;
 mod gather4;
 mod load;
@@ -14,6 +15,7 @@ mod store;
 use super::*;
 use coords::{check_image_common_flags, flatten_image_addr, image_dim_refusal};
 
+pub(in crate::spirv::emit_stage) use atomic_cas::{CasAtomicConsts, emit_image_cas_atomic_helper};
 pub(super) use gather4::{
     decode_const_image_offset, gather4_lod_is_const_zero, gather4_needs_4tap,
 };
