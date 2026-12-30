@@ -626,6 +626,9 @@ pub struct Allocator {
     granularity: u64,
     blocks: Mutex<Vec<Option<Block>>>,
     ledger: Arc<MemoryLedger>,
+    /// The memory type of the last host pointer import, plus one; 0 before
+    /// the first.
+    imported_type: std::sync::atomic::AtomicU32,
 }
 
 impl Allocator {
@@ -640,6 +643,19 @@ impl Allocator {
             granularity: buffer_image_granularity.max(1),
             blocks: Mutex::new(Vec::new()),
             ledger: Arc::new(MemoryLedger::new()),
+            imported_type: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The memory type host pointer imports take: the one the last import
+    /// took, or before the first the one an upload would.
+    pub(crate) fn host_import_type(&self) -> Option<u32> {
+        match self
+            .imported_type
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => self.type_index(u32::MAX, MemoryKind::Upload),
+            taken => Some(taken - 1),
         }
     }
 
@@ -1139,6 +1155,8 @@ impl Allocator {
             .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
         self.ledger
             .record_imported_host_created(memory.as_raw(), alloc_size);
+        self.imported_type
+            .store(type_index + 1, std::sync::atomic::Ordering::Relaxed);
         Ok(Buffer {
             buffer,
             allocation: Allocation {

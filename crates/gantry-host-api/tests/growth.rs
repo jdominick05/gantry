@@ -586,6 +586,7 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
 
     // Live memory budget & usage: default reports unavailable (`None`).
     assert_eq!(host.memory_budget_usage(), None);
+    assert_eq!(host.host_import_budget(), None);
 
     // Host-tracked GPU memory statistics: default reports unavailable (`None`).
     assert_eq!(host.memory_stats(), None);
@@ -755,7 +756,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 54] = [
+const DEFAULTED: [&str; 55] = [
     "draw_indirect",
     "draw_indexed_indirect",
     "dispatch_indirect",
@@ -812,6 +813,7 @@ const DEFAULTED: [&str; 54] = [
     "clear_color_texture",
     // Live memory budget & usage, appended in declaration order.
     "memory_budget_usage",
+    "host_import_budget",
     // Host-side fence signalling, appended in declaration order.
     "signal_fence",
     // Persistent host pointer, appended in declaration order.

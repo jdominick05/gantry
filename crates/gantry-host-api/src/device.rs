@@ -75,6 +75,23 @@ pub struct MemoryBudgetUsage {
     pub device_local_budget: u64,
 }
 
+/// The memory heap that imports of host memory count against (see
+/// [`HostGpu::import_host_buffer`](crate::HostGpu::import_host_buffer)).
+///
+/// On an adapter with memory of its own this is a heap of host memory. Where
+/// host and device share one heap it is that heap, and `device_local` is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HostImportBudget {
+    /// Estimated bytes of that heap the process uses now, or `None` when the
+    /// underlying API gives no live account (no `VK_EXT_memory_budget`).
+    pub usage: Option<u64>,
+    /// The operating-system budget for this process on that heap, or the
+    /// heap's size when there is no live account.
+    pub budget: u64,
+    /// Whether that heap is also device-local.
+    pub device_local: bool,
+}
+
 /// Per-memory-class suballocator statistics for one
 /// [`MemoryClass`].
 ///
