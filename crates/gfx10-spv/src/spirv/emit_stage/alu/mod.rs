@@ -35,4 +35,6 @@ pub(in crate::spirv) use media::{
     SadOp, is_wide_media_op, wide_media_literals, wide_media_unsupported_modifier,
 };
 pub(in crate::spirv) use scalar::{PackB16, is_null_dst};
-pub(super) use transcendental::collect_transcendental_literals;
+pub(super) use transcendental::{
+    GuardIds, collect_transcendental_literals, guard_helper, guarded_transcendentals,
+};

@@ -487,6 +487,7 @@ pub(super) fn emit_stage_with_emit_options(
         guarded_store: decls.guarded_store_fn,
         flush_denormal_fn: decls.flush_denormal_fn,
         legacy_mul_fn: decls.legacy_mul_fn,
+        transcendental_fns: decls.transcendental_fns,
         legacy_mul_product: decls.legacy_mul_product,
         legacy_products: decls.legacy_products,
         images: decls.image_ids,
@@ -739,6 +740,9 @@ pub(super) struct StageEmit<'a> {
     /// helpers, emitted only when the program uses them.
     flush_denormal_fn: Option<u32>,
     legacy_mul_fn: Option<u32>,
+    /// The guard functions of `v_log_f32`, `v_sqrt_f32` and `v_rsq_f32`, in the
+    /// order of their GLSL operations.
+    transcendental_fns: [Option<u32>; 3],
     /// Pre-reserved `OpFMul` result id inside `legacy_mul_fn`, decorated
     /// `NoContraction` in the header.
     legacy_mul_product: Option<u32>,

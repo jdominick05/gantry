@@ -93,6 +93,7 @@ pub(super) struct StageDecls {
     pub(super) guarded_store_fn: Option<u32>,
     pub(super) flush_denormal_fn: Option<u32>,
     pub(super) legacy_mul_fn: Option<u32>,
+    pub(super) transcendental_fns: [Option<u32>; 3],
     pub(super) bvh_helper: Option<bvh::BvhHelperIds>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
     pub(super) merge_undefs: Option<(u32, u32, u32)>,
@@ -1502,12 +1503,17 @@ pub(super) fn emit_declarations(
         None
     };
     let buffer_load_fn = buffer_load.then(|| writer.id());
-    let flush_denormal_type = need_flush_denormal.then(|| {
+    let need_guard = alu::guarded_transcendentals(program, &setup.const_u32);
+    // One `f32 -> f32` type: a module may not declare it twice.
+    let unary_f32_type = (need_flush_denormal || need_guard.contains(&true)).then(|| {
         let id = writer.id();
         writer.op(OP_TYPE_FUNCTION, &[id, f32_type, f32_type]);
         id
     });
+    let flush_denormal_type = unary_f32_type.filter(|_| need_flush_denormal);
     let flush_denormal_fn = need_flush_denormal.then(|| writer.id());
+    let transcendental_type = unary_f32_type.filter(|_| need_guard.contains(&true));
+    let transcendental_fns = need_guard.map(|needed| needed.then(|| writer.id()));
     let legacy_mul_type = need_legacy_mul.then(|| {
         let id = writer.id();
         writer.op(OP_TYPE_FUNCTION, &[id, f32_type, f32_type, f32_type]);
@@ -2082,6 +2088,7 @@ pub(super) fn emit_declarations(
         guarded_store_fn,
         flush_denormal_fn,
         legacy_mul_fn,
+        transcendental_fns,
         bvh_helper,
         ladder_undefs,
         merge_undefs,
@@ -2097,6 +2104,7 @@ pub(super) fn emit_declarations(
             guarded_load_type,
             guarded_store_type,
             flush_denormal_type,
+            transcendental_type,
             legacy_mul_type,
             lds_load_type,
             lds_store_type,

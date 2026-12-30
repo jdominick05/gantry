@@ -178,14 +178,15 @@ pub(in crate::spirv::emit_stage) fn f32_transcendental_in_range(
     false
 }
 
-/// Collect constants needed by guarded `v_sqrt_f32`, `v_rsq_f32`, and
-/// `v_log_f32` instructions whose operands are not statically known in range.
-pub(in crate::spirv::emit_stage) fn collect_transcendental_literals(
+/// Which of [`guard_helper`]'s three functions a program calls, in the order of
+/// the GLSL operations `Log2`, `Sqrt` and `InverseSqrt`: those of its
+/// `v_log_f32`, `v_sqrt_f32` and `v_rsq_f32` whose operands are not statically
+/// known to be in range.
+pub(in crate::spirv::emit_stage) fn guarded_transcendentals(
     program: &Program,
     const_u32: &std::collections::HashMap<Value, u32>,
-    u32_bits: &mut Vec<u32>,
-    f32_bits: &mut Vec<u32>,
-) {
+) -> [bool; 3] {
+    let mut needed = [false; 3];
     for block in &program.blocks {
         for inst in &block.insts {
             let glsl_op = match inst.name() {
@@ -194,23 +195,138 @@ pub(in crate::spirv::emit_stage) fn collect_transcendental_literals(
                 "v_rsq_f32" | "v_rsqrt_f32" => GLSL_INVERSE_SQRT,
                 _ => continue,
             };
-            if f32_transcendental_in_range(program, const_u32, inst, glsl_op) {
-                continue;
-            }
-            u32_bits.extend([
-                0,
-                SIGN_BIT,
-                ABS_MASK,
-                INF_BITS,
-                CANONICAL_QNAN,
-                NEG_QNAN_BITS_F32,
-            ]);
-            if glsl_op == GLSL_LOG2 {
-                u32_bits.push(NEG_INF_BITS_F32);
-            }
-            f32_bits.push(1.0f32.to_bits());
+            let index = (glsl_op - GLSL_LOG2) as usize;
+            needed[index] |= !f32_transcendental_in_range(program, const_u32, inst, glsl_op);
         }
     }
+    needed
+}
+
+/// The constants of the guard functions a program calls.
+pub(in crate::spirv::emit_stage) fn collect_transcendental_literals(
+    program: &Program,
+    const_u32: &std::collections::HashMap<Value, u32>,
+    u32_bits: &mut Vec<u32>,
+    f32_bits: &mut Vec<u32>,
+) {
+    let needed = guarded_transcendentals(program, const_u32);
+    if needed.contains(&true) {
+        u32_bits.extend([0, 1, SIGN_BIT, INF_BITS, INF_BITS << 1]);
+        f32_bits.extend([CANONICAL_QNAN, NEG_QNAN_BITS_F32]);
+    }
+    if needed[0] {
+        f32_bits.push(NEG_INF_BITS_F32);
+    }
+}
+
+/// The ids a guard function is written with.
+pub(in crate::spirv::emit_stage) struct GuardIds {
+    pub(in crate::spirv::emit_stage) f32_type: u32,
+    pub(in crate::spirv::emit_stage) u32_type: u32,
+    pub(in crate::spirv::emit_stage) bool_type: u32,
+    pub(in crate::spirv::emit_stage) glsl: u32,
+    /// `u32` zero.
+    pub(in crate::spirv::emit_stage) zero: u32,
+}
+
+/// `f32 -> f32`: `v_log_f32`, `v_sqrt_f32` or `v_rsq_f32` of any input.
+///
+/// One function per operation and module, called at every site: a site costs one
+/// call, not the guard. `GLSL.std.450` is left to itself wherever it has a
+/// result; what it computes for the other inputs is thrown away by a select.
+///
+/// - Below zero, `-Inf` included: the negative quiet NaN.
+/// - `+0.0` and `-0.0`: `-Inf` for the logarithm, the infinity of the input's
+///   sign for the reciprocal root (AMD RDNA 2 ISA Reference Guide section
+///   12.8). The root of a zero is in range and keeps its sign.
+/// - A NaN: the canonical quiet NaN.
+///
+/// A denormal is left to the entry point's denormal mode. The tests of the bits
+/// are on integers, so they do not depend on `SignedZeroInfNanPreserve`.
+pub(in crate::spirv::emit_stage) fn guard_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    glsl_op: u32,
+    ids: &GuardIds,
+    u32_constants: &std::collections::HashMap<u32, u32>,
+    f32_constants: &std::collections::HashMap<u32, u32>,
+) {
+    let &GuardIds {
+        f32_type,
+        u32_type,
+        bool_type,
+        glsl,
+        zero,
+    } = ids;
+    writer.op(
+        OP_FUNCTION,
+        &[f32_type, function, fn_control, function_type],
+    );
+    let x = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[f32_type, x]);
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let result = |writer: &mut Writer, op: u32, ty: u32, operands: &[u32]| {
+        let id = writer.id();
+        let mut words = vec![ty, id];
+        words.extend_from_slice(operands);
+        writer.op(op, &words);
+        id
+    };
+
+    let raw = result(writer, OP_EXT_INST, f32_type, &[glsl, glsl_op, x]);
+    let bits = result(writer, OP_BITCAST, u32_type, &[x]);
+    // The bits without the sign: zero for either zero, above twice the
+    // infinity's for a NaN.
+    let unsigned = result(
+        writer,
+        OP_SHIFT_LEFT_LOGICAL,
+        u32_type,
+        &[bits, u32_constants[&1]],
+    );
+    let negative = result(
+        writer,
+        OP_U_GREATER_THAN,
+        bool_type,
+        &[bits, u32_constants[&SIGN_BIT]],
+    );
+    let mut out = result(
+        writer,
+        OP_SELECT,
+        f32_type,
+        &[negative, f32_constants[&NEG_QNAN_BITS_F32], raw],
+    );
+    if glsl_op != GLSL_SQRT {
+        let is_zero = result(writer, OP_I_EQUAL, bool_type, &[unsigned, zero]);
+        let at_zero = if glsl_op == GLSL_LOG2 {
+            f32_constants[&NEG_INF_BITS_F32]
+        } else {
+            let signed = result(
+                writer,
+                OP_BITWISE_OR,
+                u32_type,
+                &[bits, u32_constants[&INF_BITS]],
+            );
+            result(writer, OP_BITCAST, f32_type, &[signed])
+        };
+        out = result(writer, OP_SELECT, f32_type, &[is_zero, at_zero, out]);
+    }
+    let nan = result(
+        writer,
+        OP_U_GREATER_THAN,
+        bool_type,
+        &[unsigned, u32_constants[&(INF_BITS << 1)]],
+    );
+    let out = result(
+        writer,
+        OP_SELECT,
+        f32_type,
+        &[nan, f32_constants[&CANONICAL_QNAN], out],
+    );
+    writer.op(OP_RETURN_VALUE, &[out]);
+    writer.op(OP_FUNCTION_END, &[]);
 }
 
 fn f64_bits_in_range(mut bits: u64, abs: bool, neg: bool, allow_zero: bool) -> bool {
@@ -344,85 +460,13 @@ impl StageEmit<'_> {
             );
             return Ok(());
         }
-        let c = |bits: u32| self.constant(Ty::U32, bits, offset);
-        let sign_bit = c(SIGN_BIT)?;
-        let abs_mask = c(ABS_MASK)?;
-        let inf_bits = c(INF_BITS)?;
-        let pos_qnan = c(CANONICAL_QNAN)?;
-        let neg_qnan = c(NEG_QNAN_BITS_F32)?;
-        let fone = self.constant(Ty::F32, 1.0f32.to_bits(), offset)?;
-
-        let bin = |writer: &mut Writer, op: u32, l: u32, r: u32| {
-            let id = writer.id();
-            writer.op(op, &[self.u32_type, id, l, r]);
-            id
-        };
-        let cmp = |writer: &mut Writer, op: u32, l: u32, r: u32| {
-            let id = writer.id();
-            writer.op(op, &[self.bool_type, id, l, r]);
-            id
-        };
-        let sel = |writer: &mut Writer, ty: u32, cond: u32, t: u32, f: u32| {
-            let id = writer.id();
-            writer.op(OP_SELECT, &[ty, id, cond, t, f]);
-            id
-        };
-
-        let bits = writer.id();
-        writer.op(OP_BITCAST, &[self.u32_type, bits, x]);
-        let sign = bin(writer, OP_BITWISE_AND, bits, sign_bit);
-        let mag = bin(writer, OP_BITWISE_AND, bits, abs_mask);
-        let is_zero = cmp(writer, OP_I_EQUAL, mag, self.zero);
-        let not_zero = cmp(writer, OP_I_NOT_EQUAL, mag, self.zero);
-        let is_neg = cmp(writer, OP_I_NOT_EQUAL, sign, self.zero);
-        let not_neg = writer.id();
-        writer.op(OP_LOGICAL_NOT, &[self.bool_type, not_neg, is_neg]);
-        let is_nan = cmp(writer, OP_U_GREATER_THAN, mag, inf_bits);
-        let not_nan = writer.id();
-        writer.op(OP_LOGICAL_NOT, &[self.bool_type, not_nan, is_nan]);
-        let is_finite = cmp(writer, OP_U_LESS_THAN, mag, inf_bits);
-        let is_pos_inf = cmp(writer, OP_I_EQUAL, bits, inf_bits);
-
-        let fin_non_neg = writer.id();
-        writer.op(
-            OP_LOGICAL_AND,
-            &[self.bool_type, fin_non_neg, is_finite, not_neg],
-        );
-        let valid = writer.id();
-        writer.op(
-            OP_LOGICAL_AND,
-            &[self.bool_type, valid, fin_non_neg, not_zero],
-        );
-        let safe_x = sel(writer, self.f32_type, valid, x, fone);
-        let raw_f = writer.id();
-        writer.op(
-            OP_EXT_INST,
-            &[self.f32_type, raw_f, self.glsl, glsl_op, safe_x],
-        );
-        let raw = writer.id();
-        writer.op(OP_BITCAST, &[self.u32_type, raw, raw_f]);
-
-        let neg_nz = writer.id();
-        writer.op(OP_LOGICAL_AND, &[self.bool_type, neg_nz, is_neg, not_zero]);
-        let neg_dom = writer.id();
-        writer.op(OP_LOGICAL_AND, &[self.bool_type, neg_dom, neg_nz, not_nan]);
-
-        let zero_res = match glsl_op {
-            GLSL_SQRT => bits,
-            GLSL_INVERSE_SQRT => bin(writer, OP_BITWISE_OR, sign, inf_bits),
-            GLSL_LOG2 => c(NEG_INF_BITS_F32)?,
-            _ => unreachable!(),
-        };
-        let pos_inf_res = match glsl_op {
-            GLSL_SQRT | GLSL_LOG2 => inf_bits,
-            GLSL_INVERSE_SQRT => self.zero,
-            _ => unreachable!(),
-        };
-        let r1 = sel(writer, self.u32_type, is_pos_inf, pos_inf_res, raw);
-        let r2 = sel(writer, self.u32_type, is_zero, zero_res, r1);
-        let r3 = sel(writer, self.u32_type, neg_dom, neg_qnan, r2);
-        let res_bits = sel(writer, self.u32_type, is_nan, pos_qnan, r3);
-        writer.op(OP_BITCAST, &[self.f32_type, op_target, res_bits]);
+        let helper = self.transcendental_fns[(glsl_op - GLSL_LOG2) as usize].ok_or(
+            ShaderError::Unsupported {
+                offset,
+                what: "transcendental helper",
+            },
+        )?;
+        writer.op(OP_FUNCTION_CALL, &[self.f32_type, op_target, helper, x]);
         Ok(())
     }
 

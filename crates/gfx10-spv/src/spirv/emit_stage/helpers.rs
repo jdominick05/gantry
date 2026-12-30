@@ -22,6 +22,7 @@ pub(super) struct HelperTypes {
     pub(super) guarded_load_type: Option<u32>,
     pub(super) guarded_store_type: Option<u32>,
     pub(super) flush_denormal_type: Option<u32>,
+    pub(super) transcendental_type: Option<u32>,
     pub(super) legacy_mul_type: Option<u32>,
     pub(super) lds_load_type: Option<u32>,
     pub(super) lds_store_type: Option<u32>,
@@ -148,6 +149,7 @@ impl StageEmit<'_> {
             guarded_load_type,
             guarded_store_type,
             flush_denormal_type,
+            transcendental_type,
             legacy_mul_type,
             lds_load_type,
             lds_store_type,
@@ -179,6 +181,7 @@ impl StageEmit<'_> {
             guarded_store: guarded_store_fn,
             flush_denormal_fn,
             legacy_mul_fn,
+            transcendental_fns,
             legacy_mul_product,
             u32_type,
             u64_type,
@@ -331,6 +334,29 @@ impl StageEmit<'_> {
                 void,
                 value_pointer,
             );
+        }
+        if let Some(ty) = transcendental_type {
+            let ids = alu::GuardIds {
+                f32_type,
+                u32_type,
+                bool_type,
+                glsl: self.glsl,
+                zero,
+            };
+            for (glsl_op, function) in (30..).zip(transcendental_fns) {
+                if let Some(function) = function {
+                    alu::guard_helper(
+                        writer,
+                        function,
+                        ty,
+                        small_branchless,
+                        glsl_op,
+                        &ids,
+                        u32_constants,
+                        &self.f32_constants,
+                    );
+                }
+            }
         }
         if let (Some(function), Some(ty)) = (flush_denormal_fn, flush_denormal_type) {
             alu::flush_denormal_helper(
