@@ -49,11 +49,17 @@ const SLOTS: usize = 11;
 /// Builds `V# = {view address, stride 4, all ones, 32_UINT}` in `s[8:11]` from the root view in
 /// `s[4:5]` and reads through it: `v1 = 4 * lane`, `v0 = lane`.
 fn program(exec: u32) -> Program {
+    program_with(exec, &[])
+}
+
+/// [`program`] with `edit` run on the finished V#.
+fn program_with(exec: u32, edit: &[u32]) -> Program {
     let mut words = vec![lshl(30, 9, 0), lshl(1, 2, 0)];
     words.extend([0xBE88_0304]); // s_mov_b32 s8, s4
     words.extend([0x8809_FF05, 0x0004_0000]); // s_or_b32 s9, s5, 0x40000
     words.extend([0xBE8A_03C1]); // s_mov_b32 s10, -1
     words.extend([0xBE8B_03FF, 0xFAC | (20 << 12)]); // s_mov_b32 s11, 32_UINT
+    words.extend(edit);
     words.extend([0xBEFE_03FF, exec]); // s_mov_b32 exec_lo, exec
     let mut slot = 0;
     let mut keep = |words: &mut Vec<u32>, first: u32, count: u32| {
@@ -256,5 +262,31 @@ fn a_bit_above_the_address_keeps_the_limit_and_one_inside_it_does_not() {
             counts,
             "bit {bit}"
         );
+    }
+}
+
+#[test]
+fn a_flag_bit_set_or_cleared_in_the_high_half_changes_no_bound() {
+    // s_bitset1_b32 / s_bitset0_b32 s9, bit: bits 30 and 31 are flags above the 48-bit base.
+    let limited = |edit: &[u32]| {
+        emit(
+            &program_with(u32::MAX, edit),
+            EmitOptions::default().with_root_view_limits(),
+        )
+    };
+    let plain = limited(&[]);
+    for bit in [30, 31] {
+        let set = 0xBE89_1D80 | bit;
+        let cleared = 0xBE89_1B80 | bit;
+        for edit in [&[set][..], &[cleared], &[set, cleared]] {
+            let module = limited(edit);
+            for size in [0, 16, 23, 64, 16384] {
+                assert_eq!(
+                    run(&module, size),
+                    run(&plain, size),
+                    "bit {bit} edit {edit:x?} size {size}"
+                );
+            }
+        }
     }
 }

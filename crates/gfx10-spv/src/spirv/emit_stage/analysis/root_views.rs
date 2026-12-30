@@ -151,9 +151,8 @@ impl Trace<'_> {
                     return false;
                 };
                 src.iter().any(|op| {
-                    (0..2u8).any(|k| {
-                        scalar_value(inst, op, k).is_some_and(|v| self.mentions(v, seen))
-                    })
+                    (0..2u8)
+                        .any(|k| scalar_value(inst, op, k).is_some_and(|v| self.mentions(v, seen)))
                 })
             }
         }
