@@ -7557,6 +7557,7 @@ fn bvh_telemetry_zero_child_ptr_counts_as_other_not_tri() {
     }
 }
 
+mod call_limit;
 mod samples;
 
 #[test]

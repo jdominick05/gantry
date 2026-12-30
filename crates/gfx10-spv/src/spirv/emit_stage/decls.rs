@@ -145,6 +145,7 @@ pub(super) fn emit_declarations(
         ref pc_rel,
         bvh_telemetry_members,
         bvh_ray_samples,
+        bvh_call_limit,
         bvh_address_mode,
         bvh_float_mode,
         bvh_spec,
@@ -202,6 +203,7 @@ pub(super) fn emit_declarations(
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
+        bvh_calls_var,
         ids,
         ..
     } = header;
@@ -1607,6 +1609,12 @@ pub(super) fn emit_declarations(
         writer.op(OP_TYPE_POINTER, &[pointer, STORAGE_PRIVATE, u32_type]);
         (pointer, variable)
     });
+    // The private count of node tests under a call limit.
+    let bvh_calls = bvh_calls_var.map(|variable| {
+        let pointer = writer.id();
+        writer.op(OP_TYPE_POINTER, &[pointer, STORAGE_PRIVATE, u32_type]);
+        (pointer, variable)
+    });
     let bvh_helper = bvh_no_contraction.map(|no_contraction| {
         let result_struct = writer.id();
         writer.op(
@@ -1710,6 +1718,9 @@ pub(super) fn emit_declarations(
             va_hook,
             telem_add_fn: bvh_telem_add_fn,
             samples,
+            calls: bvh_calls
+                .zip(bvh_call_limit)
+                .map(|((_, variable), limit)| bvh::BvhCallIds { variable, limit }),
         }
     });
     let input_pointer = (local_invocation.is_some() || workgroup_id.is_some() || mesh.is_some())
@@ -1816,6 +1827,12 @@ pub(super) fn emit_declarations(
     }
     writer.op(OP_VARIABLE, &[push_pointer, push, STORAGE_PUSH_CONSTANT]);
     if let Some((pointer, variable)) = bvh_sample_state {
+        writer.op(
+            OP_VARIABLE,
+            &[pointer, variable, STORAGE_PRIVATE, u32_constants[&0]],
+        );
+    }
+    if let Some((pointer, variable)) = bvh_calls {
         writer.op(
             OP_VARIABLE,
             &[pointer, variable, STORAGE_PRIVATE, u32_constants[&0]],

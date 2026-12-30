@@ -18,7 +18,7 @@
 
 use super::sample::BvhSampleArgs;
 use super::{
-    BvhHelperIds, BvhVaHookIds, GLSL_F_MAX, GLSL_F_MIN, GLSL_UNPACK_HALF_2X16, ResolvedBvhSpec,
+    BvhCallIds, BvhHelperIds, BvhVaHookIds, GLSL_F_MAX, GLSL_F_MIN, GLSL_UNPACK_HALF_2X16, ResolvedBvhSpec,
     box_uses_vec4_loads,
 };
 use crate::ShaderError;
@@ -287,6 +287,12 @@ impl StageEmit<'_> {
         let g1 = self.bvh_bool(writer, OP_LOGICAL_AND, g0, is_known);
         let g2 = self.bvh_bool(writer, OP_LOGICAL_AND, g1, in_size);
         let valid_node = self.bvh_bool(writer, OP_LOGICAL_AND, g2, in_va48);
+        // Past a call limit a test is refused like a bad pointer, but it is
+        // not counted as an invalid node.
+        let (valid_node, invalid_ctx) = match ids.calls {
+            None => (valid_node, telem_ctx),
+            Some(calls) => self.emit_bvh_call_limit(writer, calls, active, valid_node, telem_ctx),
+        };
 
         let va_hook_blocks = ids
             .va_hook
@@ -302,7 +308,7 @@ impl StageEmit<'_> {
 
         // --- Invalid branch: zero loads, return provisional OD-3 invalid ---
         writer.op(OP_LABEL, &[invalid_blk]);
-        if let Some(((add_fn, bda), ok)) = telem_ctx {
+        if let Some(((add_fn, bda), ok)) = invalid_ctx {
             self.bvh_telem_inc(writer, add_fn, bda, ku64(20), ok);
         }
         let invalid_res = writer.id();
@@ -848,6 +854,39 @@ impl StageEmit<'_> {
         writer.op(OP_RETURN_VALUE, &[final_res]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
+    }
+
+    /// Count this test against the call limit. Returns whether the node is
+    /// still to be tested and the telemetry condition for an invalid node.
+    fn emit_bvh_call_limit(
+        &self,
+        writer: &mut Writer,
+        calls: BvhCallIds,
+        active: u32,
+        valid_node: u32,
+        telem: Option<((u32, u32), u32)>,
+    ) -> (u32, Option<((u32, u32), u32)>) {
+        let ku32 = |v: u32| self.u32_constants[&v];
+        let limit = ku32(calls.limit.calls.get());
+        let count = writer.id();
+        writer.op(OP_LOAD, &[self.u32_type, count, calls.variable]);
+        let step = self.bvh_sel(writer, self.u32_type, active, ku32(1), ku32(0));
+        let next = self.bvh_u32(writer, OP_IADD, count, step);
+        writer.op(OP_STORE, &[calls.variable, next]);
+        let within = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, next, limit);
+        let valid = self.bvh_bool(writer, OP_LOGICAL_AND, valid_node, within);
+        let telem = telem.map(|((add_fn, bda), ok)| {
+            if let Some(offset) = calls.limit.counter_offset {
+                // The first refused test: the count stood at the limit.
+                let at_limit = self.bvh_cmp(writer, OP_I_EQUAL, count, limit);
+                let first = self.bvh_bool(writer, OP_LOGICAL_AND, ok, at_limit);
+                let offset = self.u64_constants[&u64::from(offset)];
+                self.bvh_telem_inc(writer, add_fn, bda, offset, first);
+            }
+            let invalid = self.bvh_bool(writer, OP_LOGICAL_AND, ok, within);
+            ((add_fn, bda), invalid)
+        });
+        (valid, telem)
     }
 
     /// Optimized `NativeFloatPreserve` box branch (steps 1–5):
