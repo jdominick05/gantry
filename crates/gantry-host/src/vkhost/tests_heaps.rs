@@ -891,6 +891,11 @@ fn a_counted_buffer_record_holds_its_counter_and_a_plain_one_holds_none() {
     views.store(0, vec![None]);
     assert_eq!(views.bytes(0, 1), [0; 32]);
 
+    // An address of the upper canonical half keeps its high bits.
+    let upper = 0xFFFF_8000_0000_1000_u64;
+    let high = counted_buffer_record(&view, upper, SRV).unwrap();
+    assert_eq!(high.words[4..], [0x0000_1000, 0xFFFF_8000, 0, 0]);
+
     assert_eq!(
         counted_buffer_record(&view, 1 << 48, SRV),
         unsupported("buffer address above 48 bits")

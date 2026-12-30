@@ -20,7 +20,8 @@
 //!   an unsupported typed view format are refused by name;
 //! - a buffer view with a counter ([`counted_buffer_record`]) is the same
 //!   record with the counter's address in words 4 (bits 31:0) and 5 (bits
-//!   47:32), words 6-7 zero. Words 4-7 of a buffer record are otherwise zero,
+//!   63:32, so an address of the upper canonical half is stored whole), words
+//!   6-7 zero. Words 4-7 of a buffer record are otherwise zero,
 //!   so words 4-5 of any buffer record read as the counter's address or 0.
 //!   They belong to that address: a T# uses all eight words, so only buffer
 //!   records have them free;
@@ -274,7 +275,7 @@ pub(crate) fn counted_buffer_record(
     BufferView::check_counter_address(counter_address)?;
     let mut record = buffer_record(view, kind)?;
     record.words[4] = counter_address as u32;
-    record.words[5] = (counter_address >> 32) as u32 & 0xFFFF;
+    record.words[5] = (counter_address >> 32) as u32;
     Ok(record)
 }
 
