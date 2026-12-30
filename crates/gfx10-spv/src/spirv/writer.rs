@@ -267,9 +267,61 @@ pub(super) const OP_FADD: u32 = 129;
 pub(super) const OP_FSUB: u32 = 131;
 pub(super) const OP_FMUL: u32 = 133;
 
+#[derive(Default)]
+struct BranchPreds {
+    cur_label: u32,
+    preds: std::collections::HashMap<u32, Vec<u32>>,
+}
+
+impl BranchPreds {
+    fn observe(&mut self, opcode: u32, operands: &[u32]) {
+        match opcode {
+            OP_FUNCTION => {
+                self.cur_label = 0;
+                self.preds.clear();
+            }
+            OP_LABEL => {
+                if let Some(&label) = operands.first() {
+                    self.cur_label = label;
+                }
+            }
+            OP_BRANCH => {
+                if let Some(&target) = operands.first() {
+                    self.record(target);
+                }
+            }
+            OP_BRANCH_CONDITIONAL => {
+                if operands.len() >= 3 {
+                    self.record(operands[1]);
+                    self.record(operands[2]);
+                }
+            }
+            OP_SWITCH => {
+                if operands.len() >= 2 {
+                    self.record(operands[1]);
+                    for pair in operands[2..].chunks_exact(2) {
+                        self.record(pair[1]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record(&mut self, target: u32) {
+        if self.cur_label != 0 {
+            let list = self.preds.entry(target).or_default();
+            if !list.contains(&self.cur_label) {
+                list.push(self.cur_label);
+            }
+        }
+    }
+}
+
 pub(super) struct Writer {
     words: Vec<u32>,
     next_id: u32,
+    branch_preds: Option<BranchPreds>,
 }
 
 impl Writer {
@@ -277,7 +329,20 @@ impl Writer {
         Self {
             words: vec![MAGIC, VERSION, 0, 0, 0],
             next_id: 1,
+            branch_preds: None,
         }
+    }
+
+    pub(super) fn enable_branch_preds(&mut self) {
+        self.branch_preds = Some(BranchPreds::default());
+    }
+
+    pub(super) fn preds_of(&self, target: u32) -> Vec<u32> {
+        self.branch_preds
+            .as_ref()
+            .and_then(|bp| bp.preds.get(&target))
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(super) fn id(&mut self) -> u32 {
@@ -290,6 +355,9 @@ impl Writer {
         let word_count = operands.len() as u32 + 1;
         self.words.push((word_count << 16) | opcode);
         self.words.extend_from_slice(operands);
+        if let Some(preds) = &mut self.branch_preds {
+            preds.observe(opcode, operands);
+        }
     }
 
     /// A SPIR-V literal string: UTF-8 plus a NUL, padded to whole words.

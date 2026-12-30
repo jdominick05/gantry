@@ -49,6 +49,9 @@ pub struct SpirvModule {
     /// What the traversal loop bound did here
     /// ([`EmitOptions::with_bvh_loop_limit`](super::EmitOptions)).
     pub bvh_loop_bound: BvhLoopBound,
+    /// What the general compute loop bound did here
+    /// ([`EmitOptions::with_loop_limit`](super::EmitOptions)).
+    pub loop_bound: LoopBound,
 }
 
 /// What [`EmitOptions::with_bvh_loop_limit`](super::EmitOptions) did to a
@@ -61,6 +64,18 @@ pub enum BvhLoopBound {
     /// This many loops count their iterations.
     Loops(u32),
     /// Not applied, for the named reason. Only the node-test limit holds.
+    Refused(&'static str),
+}
+
+/// What [`EmitOptions::with_loop_limit`](super::EmitOptions) did to a module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoopBound {
+    /// No general loop bound was asked for.
+    #[default]
+    Off,
+    /// This many structured loops count their iterations per entry.
+    Loops(u32),
+    /// Not applied, for the named reason.
     Refused(&'static str),
 }
 

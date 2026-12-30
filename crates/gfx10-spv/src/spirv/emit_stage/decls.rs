@@ -96,6 +96,7 @@ pub(super) struct StageDecls {
     pub(super) transcendental_fns: [Option<u32>; 3],
     pub(super) bvh_helper: Option<bvh::BvhHelperIds>,
     pub(super) bvh_loop: Option<bvh::BvhLoopIds>,
+    pub(super) loop_limit: Option<loop_limit::LoopLimitIds>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
     pub(super) merge_undefs: Option<(u32, u32, u32)>,
     pub(super) labels: Vec<u32>,
@@ -148,6 +149,7 @@ pub(super) fn emit_declarations(
         bvh_ray_samples,
         bvh_call_limit,
         ref bvh_loop_limit,
+        ref loop_limit,
         bvh_address_mode,
         bvh_float_mode,
         bvh_spec,
@@ -1731,6 +1733,17 @@ pub(super) fn emit_declarations(
                 .map(|((_, variable), limit)| bvh::BvhCallIds { variable, limit }),
         }
     });
+    let loop_limit_report = loop_limit.as_ref().and_then(|plan| {
+        let (lo_member, hi_member, word_offset) = plan.report?;
+        let function_type = fn_type_id(writer, vec![void, u32_type]);
+        Some(loop_limit::LoopLimitReportIds {
+            function: writer.id(),
+            function_type,
+            lo_member,
+            hi_member,
+            word_offset,
+        })
+    });
     let input_pointer = (local_invocation.is_some() || workgroup_id.is_some() || mesh.is_some())
         .then(|| {
             let id = writer.id();
@@ -2129,6 +2142,11 @@ pub(super) fn emit_declarations(
                 bounded: bounded.clone(),
             },
         ),
+        loop_limit: loop_limit.as_ref().map(|plan| loop_limit::LoopLimitIds {
+            limit: plan.limit,
+            per_entry: plan.per_entry.clone(),
+            report: loop_limit_report,
+        }),
         ladder_undefs,
         merge_undefs,
         labels,

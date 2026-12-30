@@ -117,6 +117,7 @@ pub fn emit(program: &Program, stage: Stage) -> Result<SpirvModule, ShaderError>
         uses_subgroup_ballot: false,
         uses_subgroup_arithmetic: false,
         bvh_loop_bound: super::BvhLoopBound::Off,
+        loop_bound: super::LoopBound::Off,
     })
 }
 
@@ -392,6 +393,7 @@ pub fn emit_io(program: &Program, io: &Io, stage: Stage) -> Result<SpirvModule, 
         uses_subgroup_ballot: false,
         uses_subgroup_arithmetic: false,
         bvh_loop_bound: super::BvhLoopBound::Off,
+        loop_bound: super::LoopBound::Off,
     })
 }
 
@@ -589,5 +591,6 @@ pub fn emit_address_probe() -> SpirvModule {
         uses_subgroup_ballot: false,
         uses_subgroup_arithmetic: false,
         bvh_loop_bound: super::BvhLoopBound::Off,
+        loop_bound: super::LoopBound::Off,
     }
 }

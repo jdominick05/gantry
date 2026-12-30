@@ -315,6 +315,34 @@ pub struct BvhCallLimit {
     pub counter_offset: Option<u32>,
 }
 
+/// Optional telemetry target for [`EmitOptions::with_loop_limit`].
+///
+/// The 64-bit device address of the telemetry buffer is read from
+/// [`super::RootField::Constants`] field `field` at dwords
+/// `[lo_dword, lo_dword + 1]` (the same convention as
+/// [`BvhTelemetry::CountersAt`], so a caller may point at the same buffer or a
+/// dedicated one). Past a loop's iteration limit, when that address is
+/// non-zero:
+/// - word `word_offset` (byte offset `4 * word_offset`) is incremented by `1`
+///   via Device-scope relaxed `OpAtomicIAdd` (counting invocations stopped by
+///   a loop bound), and
+/// - word `word_offset + 1` (byte offset `4 * (word_offset + 1)`) is updated
+///   via Device-scope relaxed `OpAtomicUMax` with `ordinal + 1` (the 1-based
+///   structured loop ordinal, so a zero-initialized word distinguishes no hit
+///   (`0`) from loop `0` (`1`), loop `1` (`2`), and so on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LoopLimitReport {
+    /// Index of the [`super::RootField::Constants`] field holding the 64-bit
+    /// telemetry buffer device address.
+    pub field: u32,
+    /// First dword of the `(lo, hi)` address pair inside `field`.
+    pub lo_dword: u32,
+    /// Starting 32-bit word offset inside the telemetry buffer (`word_offset`
+    /// receives the hit count, `word_offset + 1` receives the max 1-based loop
+    /// ordinal).
+    pub word_offset: u32,
+}
+
 /// Opt-in diagnostic counter telemetry for software BVH node tests.
 ///
 /// The default is [`Self::Off`], preserving byte-identical SPIR-V output and
@@ -619,6 +647,8 @@ pub struct EmitOptions {
     bvh_telemetry: BvhTelemetry,
     bvh_call_limit: Option<BvhCallLimit>,
     bvh_loop_limit: Option<std::num::NonZeroU32>,
+    loop_limit: Option<std::num::NonZeroU32>,
+    loop_limit_report: Option<LoopLimitReport>,
     f32_denorm_mode: F32DenormMode,
     helper_inline_policy: HelperInlinePolicy,
     initial_half_round: u8,
@@ -638,6 +668,8 @@ impl Default for EmitOptions {
             bvh_telemetry: BvhTelemetry::Off,
             bvh_call_limit: None,
             bvh_loop_limit: None,
+            loop_limit: None,
+            loop_limit_report: None,
             f32_denorm_mode: F32DenormMode::Software,
             helper_inline_policy: HelperInlinePolicy::DontInlineAll,
             initial_half_round: setreg::FP_ROUND_RNE,
@@ -746,6 +778,45 @@ impl EmitOptions {
     /// Configured bound on the iterations of traversal loops.
     pub fn bvh_loop_limit(&self) -> Option<std::num::NonZeroU32> {
         self.bvh_loop_limit
+    }
+
+    /// Bound the iterations of every structured loop in compute modules,
+    /// counted per loop entry. Unbounded by default.
+    ///
+    /// Each structured loop keeps its own counter starting at `0` whenever the
+    /// loop is entered from outside and incrementing by `1` on each back-edge,
+    /// so sequential loops and inner loops entered repeatedly never accumulate
+    /// toward a shared budget. Nested loops count independently: an inner loop
+    /// resets to `0` on each outer iteration.
+    ///
+    /// Up to `iterations` loop-body iterations execute per entry; on entry
+    /// `iterations + 1` (`count >= iterations`) the invocation reports via
+    /// [`Self::with_loop_limit_report`] (if configured) and returns
+    /// (`OpReturn`), leaving any later stores unwritten. Programs outside
+    /// compute, or compute programs with `s_barrier` or a wave ordering
+    /// operation (`ds_gws*`/`ds_ordered*`), are left unmodified and report the
+    /// refusal reason in [`SpirvModule::loop_bound`].
+    pub fn with_loop_limit(mut self, iterations: std::num::NonZeroU32) -> Self {
+        self.loop_limit = Some(iterations);
+        self
+    }
+
+    /// Configured per-entry bound on structured compute loops.
+    pub fn loop_limit(&self) -> Option<std::num::NonZeroU32> {
+        self.loop_limit
+    }
+
+    /// Record loop-limit hits from [`Self::with_loop_limit`] into a
+    /// caller-named telemetry buffer. Ignored when [`Self::with_loop_limit`] is
+    /// unset or refused.
+    pub fn with_loop_limit_report(mut self, report: LoopLimitReport) -> Self {
+        self.loop_limit_report = Some(report);
+        self
+    }
+
+    /// Configured telemetry target for [`Self::with_loop_limit`].
+    pub fn loop_limit_report(&self) -> Option<LoopLimitReport> {
+        self.loop_limit_report
     }
 
     /// Select how legacy f32 denormal-flushing ops enforce flush-to-zero.

@@ -885,6 +885,9 @@ impl StageEmit<'_> {
         if index == 0 && !self.plan.entry_preheader {
             self.inputs(writer, defined)?;
         }
+        if let Some(which) = self.loops_by_header[index] {
+            self.emit_loop_counter_phi(writer, which);
+        }
         for phi in &block.phis {
             self.phi(writer, defined, index, phi)?;
         }
@@ -1842,32 +1845,13 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    /// End a split loop header and open its body block. A loop with a node
-    /// test under an iteration bound counts in between, and returns once the
-    /// count has passed the bound.
+    /// End a split loop header and open its body block. A bounded loop counts
+    /// its iterations in between, and returns once the count has passed the
+    /// bound.
     pub(super) fn split_header(&self, writer: &mut Writer, which: usize, body: usize) {
         self.loop_merge(writer, which);
         let body = self.labels[body];
-        if let Some(bound) = self.bvh_loop.as_ref().filter(|bound| bound.bounded[which]) {
-            let [check, count, next, over, stop] = std::array::from_fn(|_| writer.id());
-            writer.op(OP_BRANCH, &[check]);
-            writer.op(OP_LABEL, &[check]);
-            writer.op(OP_LOAD, &[self.u32_type, count, bound.variable]);
-            let one = self.u32_constants[&1];
-            writer.op(OP_IADD, &[self.u32_type, next, count, one]);
-            writer.op(OP_STORE, &[bound.variable, next]);
-            let limit = self.u32_constants[&bound.limit];
-            // The count before this iteration's step, which also holds for a
-            // bound of `u32::MAX`.
-            writer.op(
-                OP_U_GREATER_THAN_EQUAL,
-                &[self.bool_type, over, count, limit],
-            );
-            writer.op(OP_SELECTION_MERGE, &[body, 0]);
-            writer.op(OP_BRANCH_CONDITIONAL, &[over, stop, body]);
-            writer.op(OP_LABEL, &[stop]);
-            writer.op(OP_RETURN, &[]);
-        } else {
+        if !self.emit_loop_bound_check(writer, which, body) {
             writer.op(OP_BRANCH, &[body]);
         }
         writer.op(OP_LABEL, &[body]);

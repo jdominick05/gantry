@@ -39,6 +39,7 @@ mod inline_policy;
 mod legacy_form;
 mod lds;
 mod linear_work;
+mod loop_limit;
 mod loop_split;
 mod mask_dwords;
 mod mask_flags;

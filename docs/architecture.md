@@ -797,6 +797,22 @@ and enforced in `gfx10-spv/src/spirv/emit_stage/memory.rs`. In summary:
   ordering operation gets no loop bound, because a wave that waits for the
   returned one would wait for ever; `SpirvModule::bvh_loop_bound` names the
   refusal, or the number of loops that count.
+- `EmitOptions::with_loop_limit` (compute only, off by default; `emit_stage/loop_limit.rs`)
+  generalizes this guard to every structured loop the emitter builds (including
+  loops nested in or heading selection ladders). Each loop carries its own SSA
+  `OpPhi` iteration counter that starts at 0 whenever the loop is entered from
+  outside and increments by 1 on each back-edge, so sequential and nested loops
+  count independently; after `limit` iterations, entry `limit + 1` leaves via
+  `OpReturn` without running later stores. Programs outside compute or carrying
+  `s_barrier` or a wave ordering operation (`ds_gws*`/`ds_ordered*`) are
+  refused by name in `SpirvModule::loop_bound` (`LoopBound::Refused`), because
+  returning one wave early can deadlock another waiting at a barrier. Optional
+  `EmitOptions::with_loop_limit_report` (`LoopLimitReport`) records hits into a
+  caller-named root-constant device address (`OpAtomicIAdd` at `word_offset`
+  for the hit count, `OpAtomicUMax` of `ordinal + 1` at `word_offset + 1`).
+  When combined with `with_bvh_loop_limit`, traversal loops covered by a
+  tighter or equal BVH bound omit the redundant per-entry counter so neither
+  limit counts twice.
 - A vector load or store under a narrowed EXEC mask is predicated: a masked-off
   lane reads nothing and writes nothing. An `image_load` or explicit-LOD
   `image_sample*` under a narrowed EXEC is accepted only when every dword of its
