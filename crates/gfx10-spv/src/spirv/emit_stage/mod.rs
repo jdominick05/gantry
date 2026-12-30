@@ -15,6 +15,8 @@ mod half;
 mod header;
 mod heap;
 mod helpers;
+mod root_view;
+pub use root_view::root_view_load_counts;
 mod image;
 mod ladder;
 mod lds;
@@ -43,6 +45,7 @@ pub(super) use alu::{f64_unsupported_modifier, is_f64_op};
 pub(super) use analysis::valu_plain_no_mods;
 use analysis::{
     LanePtrState, PtrClass, VgprLanePtrs, analyze_root_ptrs, analyze_scratch, augment_all_active,
+    root_view_loads,
     check_static_sampler_reads, is_ordinary_root_ptr_dst, is_root_ptr_arithmetic,
     resolve_const_lane,
 };
@@ -554,6 +557,7 @@ pub(super) fn emit_stage_with_emit_options(
         thread_ids: &setup.thread_ids,
         group_ids: &setup.group_ids,
         index_constants: &decls.index_constants,
+        root_views: &setup.root_views,
         push: decls.header.push,
         push_member_pointer: decls.push_member_pointer,
         push_uvec2_pointer: decls.push_uvec2_pointer,
@@ -834,6 +838,7 @@ pub(super) struct StageEmit<'a> {
     thread_ids: &'a [(Value, u8)],
     group_ids: &'a [(Value, u8)],
     index_constants: &'a [u32],
+    root_views: &'a HashMap<(usize, usize), usize>,
     live: &'a std::collections::HashSet<Value>,
     /// Values whose pre-allocated `slot` id is already referenced by a
     /// single-latch loop header's `OpPhi` before their defining block is

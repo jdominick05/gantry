@@ -1345,12 +1345,15 @@ fn a_wrapped_s_buffer_address_is_out_of_bounds() {
     const OUT: u64 = 0x0000_0001_0000_2000;
     for base in [0x0000_7FFF_FFFF_FFF8u64, 0xFFFF_FFFF_FFFF_FFF8] {
         for immediate in [0u32, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
-            // s_buffer_load_dword s4, s[0:3], immediate ; v_mov_b32 v2, s4
-            let mut words = vec![0xF420_0100, 0xFA00_0000 | immediate];
-            words.extend([0x7E04_0204, 0x7E02_0280, 0x7E00_0280]);
+            // s_buffer_load_dword s8, s[0:3], immediate ; v_mov_b32 v2, s8
+            let mut words = vec![0xF420_0200, 0xFA00_0000 | immediate];
+            words.extend([0x7E04_0208, 0x7E02_0280, 0x7E00_0280]);
             words.extend([0xDC70_8000, 0x0004_0200, 0xBF81_0000]);
             let module = emit_compute(&build(&words, false), &no_io(), 6, [1, 1, 1]).expect("emit");
-            dump_module("s_buffer_wrap_guard", &module.words);
+            dump_module(
+                &format!("s_buffer_wrap_guard_{:x}_{immediate}", base >> 48),
+                &module.words,
+            );
 
             let mut mem = std::collections::BTreeMap::new();
             mem.insert(base, 100);

@@ -597,6 +597,7 @@ pub struct EmitOptions {
     readonly_resources: Vec<ReadOnlyResource>,
     helper_lane_policy: HelperLanePolicy,
     color_output_kinds: [ColorOutputKind; 8],
+    root_view_limits: bool,
 }
 
 impl Default for EmitOptions {
@@ -613,11 +614,28 @@ impl Default for EmitOptions {
             readonly_resources: Vec::new(),
             helper_lane_policy: HelperLanePolicy::Strict,
             color_output_kinds: [ColorOutputKind::Float; 8],
+            root_view_limits: false,
         }
     }
 }
 
 impl EmitOptions {
+    /// Bound buffer loads by the root view their base comes from. A program that takes the
+    /// address of a [`super::RootShape::Descriptor`] field and builds the rest of the
+    /// descriptor itself (typically with `NUM_RECORDS` all ones) otherwise reads without any
+    /// limit. With this, such a load returns 0 unless it ends at or before the field's base
+    /// plus its third dword, which the host must then fill with the number of bytes that may be
+    /// read from the base: not less than the program can validly reach.
+    pub fn with_root_view_limits(mut self) -> Self {
+        self.root_view_limits = true;
+        self
+    }
+
+    /// Whether root views bound the loads that take their base from them.
+    pub fn root_view_limits(&self) -> bool {
+        self.root_view_limits
+    }
+
     /// Select how `image_bvh_intersect_ray` and `image_bvh64_intersect_ray` are
     /// lowered.
     pub fn with_bvh_mode(mut self, mode: BvhMode) -> Self {

@@ -762,6 +762,7 @@ impl StageEmit<'_> {
         let addr_in_elem_off64 = param(u64_ty);
         let soffset64 = param(u64_ty);
         let exec_allowed = param(b);
+        let view_end = (!self.root_views.is_empty()).then(|| param(u64_ty));
         let entry = writer.id();
         writer.op(OP_LABEL, &[entry]);
 
@@ -904,7 +905,13 @@ impl StageEmit<'_> {
             at,
         )?;
         let valid_access = self.logical_and(writer, bound, in_bounds);
-        let mem_allowed = self.logical_and(writer, valid_access, exec_allowed);
+        let mut mem_allowed = self.logical_and(writer, valid_access, exec_allowed);
+        if let Some(view_end) = view_end {
+            let last = writer.id();
+            writer.op(OP_IADD, &[u64_ty, last, address, access64]);
+            let fits = self.compare(writer, OP_U_GREATER_THAN_EQUAL, view_end, last);
+            mem_allowed = self.logical_and(writer, mem_allowed, fits);
+        }
 
         let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, at)?);
         let is_sint = self.compare(writer, OP_I_EQUAL, class, self.k(5, at)?);
@@ -1268,23 +1275,29 @@ impl StageEmit<'_> {
             let exec_guard = self.memory_guard(writer, defined, inst)?;
             let exec_allowed = exec_guard.unwrap_or(self.true_id);
             let res_vec = writer.id();
-            writer.op(
-                OP_FUNCTION_CALL,
-                &[
-                    uvec4_type,
-                    res_vec,
-                    rt_load_fn,
-                    base_low,
-                    high_raw,
-                    size,
-                    word3,
-                    raw_vindex64,
-                    in_elem_off64,
-                    addr_in_elem_off64,
-                    soffset64,
-                    exec_allowed,
-                ],
-            );
+            let mut call = vec![
+                uvec4_type,
+                res_vec,
+                rt_load_fn,
+                base_low,
+                high_raw,
+                size,
+                word3,
+                raw_vindex64,
+                in_elem_off64,
+                addr_in_elem_off64,
+                soffset64,
+                exec_allowed,
+            ];
+            // With root view limits every call passes an end; all ones bounds nothing.
+            if !self.root_views.is_empty() {
+                let end = match self.root_view_end(writer) {
+                    Some(end) => end,
+                    None => u64_k(u64::MAX)?,
+                };
+                call.push(end);
+            }
+            writer.op(OP_FUNCTION_CALL, &call);
             let mut final_32 = Vec::with_capacity(usize::from(op.comps));
             for i in 0..u32::from(op.comps) {
                 let comp = writer.id();

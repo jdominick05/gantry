@@ -50,6 +50,7 @@ mod scc;
 mod setreg;
 mod ssa_opt;
 mod stage;
+mod root_view_limits;
 mod static_sampler;
 mod tbuffer;
 mod vcc_scalar;
@@ -2792,6 +2793,7 @@ fn eval_spirv_inner(
                     }
                     Val::Phys(address) => {
                         assert_eq!(address % 4, 0, "unaligned physical atomic");
+                        root_view_limits::PHYS_READS.with(|reads| reads.borrow_mut().push(*address));
                         vm.memory.get(address).copied().unwrap_or(0)
                     }
                     Val::ImageTexel(slot, x, y) => {
@@ -2943,6 +2945,7 @@ fn eval_spirv_inner(
                     }
                     Val::Phys(address) => {
                         assert_eq!(address % 4, 0, "unaligned physical load");
+                        root_view_limits::PHYS_READS.with(|reads| reads.borrow_mut().push(address));
                         let width = self.width(ty);
                         let low = u64::from(self.memory.get(&address).copied().unwrap_or(0));
                         if width == 64 {

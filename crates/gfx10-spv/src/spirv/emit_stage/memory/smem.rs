@@ -149,22 +149,60 @@ impl StageEmit<'_> {
                 constant(VSHARP_HALF_LIMIT - 1)?,
             ],
         );
-        let mut room = writer.id();
+        let dropped = if immediate >= 0 { immediate & 3 } else { 0 };
+        let room = writer.id();
         writer.op(
             OP_I_SUB,
-            &[u64_type, room, constant(VSHARP_HALF_LIMIT)?, in_half],
+            &[
+                u64_type,
+                room,
+                constant(VSHARP_HALF_LIMIT + dropped as u64)?,
+                in_half,
+            ],
         );
-        let dropped = if immediate >= 0 { immediate & 3 } else { 0 };
-        if dropped != 0 {
-            let sum = writer.id();
-            writer.op(OP_IADD, &[u64_type, sum, room, constant(dropped as u64)?]);
-            room = sum;
-        }
         let cut = self.compare(writer, OP_U_LESS_THAN, room, byte_limit);
         let end = self.select(writer, u64_type, cut, room, byte_limit);
         let zero = constant(0)?;
         let bound = self.compare(writer, OP_I_NOT_EQUAL, base_address, zero);
         Ok(self.select(writer, u64_type, bound, end, zero))
+    }
+
+    /// `end` lowered to the offsets whose dword lies inside a root view ending at `view_end`:
+    /// the dword at checked offset `o` has the address `base + o - (imm & 3)`, so it fits
+    /// exactly when `o < view_end + (imm & 3) - (base + 3)`.
+    fn smem_view_limit(
+        &self,
+        writer: &mut Writer,
+        end: u32,
+        view_end: u32,
+        base_address: u32,
+        immediate: i32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let constant = |bits: u64| {
+            self.u64_constants
+                .get(&bits)
+                .copied()
+                .ok_or(ShaderError::Unsupported {
+                    offset,
+                    what: "root view limit",
+                })
+        };
+        let u64_type = self.u64_type;
+        let dropped = if immediate >= 0 { immediate & 3 } else { 0 };
+        let high = writer.id();
+        writer.op(
+            OP_IADD,
+            &[u64_type, high, view_end, constant(dropped as u64)?],
+        );
+        let low = writer.id();
+        writer.op(OP_IADD, &[u64_type, low, base_address, constant(3)?]);
+        let room = writer.id();
+        writer.op(OP_I_SUB, &[u64_type, room, high, low]);
+        let any = self.compare(writer, OP_U_LESS_THAN, low, high);
+        let room = self.select(writer, u64_type, any, room, constant(0)?);
+        let cut = self.compare(writer, OP_U_LESS_THAN, room, end);
+        Ok(self.select(writer, u64_type, cut, room, end))
     }
 
     pub(in crate::spirv::emit_stage) fn smem_buffer_load(
@@ -319,7 +357,10 @@ impl StageEmit<'_> {
             offset,
             what: "buffer load helper",
         })?;
-        let end = self.smem_buffer_end(writer, base_address, byte_limit, *smem, offset)?;
+        let mut end = self.smem_buffer_end(writer, base_address, byte_limit, *smem, offset)?;
+        if let Some(view_end) = self.root_view_end(writer) {
+            end = self.smem_view_limit(writer, end, view_end, base_address, *smem, offset)?;
+        }
         // The ISA ignores the immediate's low two bits for the
         // address but checks each dword's raw byte offset against the
         // byte limit. A size that is not a multiple of 4 therefore

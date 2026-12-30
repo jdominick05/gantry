@@ -142,6 +142,7 @@ pub use emit_stage::{
     ParamWidths, PosChannel, PosSemantic, PositionOutputs, VertexOptions, check_param_link,
     emit_compute, emit_compute_root, emit_compute_with_initial_round, emit_compute_with_lds,
     emit_fragment_root, emit_fragment_root_with, emit_vertex_root, emit_vertex_root_with,
+    root_view_load_counts,
 };
 pub use entry::{emit, emit_address_probe, emit_io};
 pub use module::{SpirvModule, Stage, TextureReflection};
