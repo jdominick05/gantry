@@ -554,7 +554,7 @@ impl StageEmit<'_> {
     }
 
     /// Whether a mask operation may drop `value`, the upper dword of one of its source
-    /// pairs: on every way to it, it is the upper half of a 64-bit write, is known to be 0,
+    /// pairs: on every way to it, it is the upper half of a 64-bit mask write, is known to be 0,
     /// or was never written and is not bound by the launch.
     fn high_half_may_be_dropped(&self, value: Value, register: u8) -> bool {
         let mut seen = std::collections::HashSet::new();
@@ -581,7 +581,8 @@ impl StageEmit<'_> {
                             .writes
                             .iter()
                             .any(|&(reg, _)| reg == Reg::S(written - 1));
-                    if !pair && !self.mask_high.contains(&value) {
+                    let mask = self.mask_high.contains(&value) || self.ty(value) == Ty::Bool;
+                    if !(pair && mask) {
                         return false;
                     }
                 }
