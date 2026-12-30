@@ -621,6 +621,8 @@ impl Context {
         enabled13.dynamic_rendering = vk::TRUE;
         enabled13.pipeline_creation_cache_control = s13.pipeline_creation_cache_control;
         enabled13.synchronization2 = vk::TRUE;
+        // Required of every Vulkan 1.3 device; the translator emits `OpSDot`.
+        enabled13.shader_integer_dot_product = vk::TRUE;
         enabled13.maintenance4 = s13.maintenance4;
         enabled13.subgroup_size_control = s13.subgroup_size_control;
         enabled13.compute_full_subgroups = s13.compute_full_subgroups;

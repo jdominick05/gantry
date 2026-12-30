@@ -384,7 +384,12 @@ pub(in crate::spirv) fn program_keeps_old(program: &Program) -> bool {
 pub(in crate::spirv) fn reads_old_destination(inst: &Inst) -> bool {
     if matches!(
         inst.name(),
-        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_interp_p2_f16" | "v_writelane_b32"
+        "v_fmac_f32"
+            | "v_mac_f32"
+            | "v_fmac_f16"
+            | "v_dot4c_i32_i8"
+            | "v_interp_p2_f16"
+            | "v_writelane_b32"
     ) || super::memory_helpers::lds_d16_read(inst.name())
     {
         return true;

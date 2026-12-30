@@ -70,6 +70,8 @@ pub(super) struct PreparedStage {
     pub(super) fragment_exec_classes: Option<FragmentExecClasses>,
     pub(super) needs_helper_inv: bool,
     pub(super) uses_f64: bool,
+    /// The program has a packed dot product.
+    pub(super) uses_dot: bool,
     pub(super) f64_bits: Vec<u64>,
     pub(super) movrel_vgprs: Option<u32>,
     pub(super) movrel_regs: [bool; 256],
@@ -1057,6 +1059,11 @@ pub(super) fn prepare_stage(
     }
     let (uses_f64, f64_bits) =
         super::alu::collect_f64_literals(program, &mut u32_bits, &mut f32_bits);
+    let uses_dot = program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .any(|inst| super::is_dot_op(inst.name()));
     let sgpr_inputs: Vec<(u8, Value)> = sgprs
         .iter()
         .map(|&(code, value, _)| (code, value))
@@ -1601,6 +1608,7 @@ pub(super) fn prepare_stage(
         fragment_exec_classes,
         needs_helper_inv,
         uses_f64,
+        uses_dot,
         f64_bits,
         movrel_vgprs,
         movrel_regs,
