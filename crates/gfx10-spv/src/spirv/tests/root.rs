@@ -313,6 +313,12 @@ pub(super) mod root_interp {
                         let v = regs[&a[4]].u32().min(regs[&a[5]].u32());
                         regs.insert(a[1], Val::Bits(u64::from(v), 32));
                     }
+                    50 => {
+                        let x = regs[&a[4]].f32();
+                        let y = regs[&a[5]].f32();
+                        let z = regs[&a[6]].f32();
+                        regs.insert(a[1], Val::Bits(u64::from(x.mul_add(y, z).to_bits()), 32));
+                    }
                     other => panic!("unsupported GLSL ext inst {other}"),
                 },
                 57 => {
@@ -2200,10 +2206,7 @@ fn texsample_3d_root_program_emits_and_runs() {
     memory.insert(srv_table + 32, 5);
     // SRV slot 2 (+64): structured coord V# (stride=16, 4 records)
     memory.insert(srv_table + 64, coord_data as u32);
-    memory.insert(
-        srv_table + 68,
-        ((coord_data >> 32) as u32) | (16 << 16),
-    );
+    memory.insert(srv_table + 68, ((coord_data >> 32) as u32) | (16 << 16));
     memory.insert(srv_table + 72, 4);
     memory.insert(srv_table + 76, 0);
     // Static sampler S# slot 1
@@ -2380,24 +2383,21 @@ fn initialized_sgprs_scratch_branch_and_loop_wave32_and_wave64() {
             "test shader must not set keeps_old (wave64={wave64})"
         );
         assert!(
-            program
-                .inputs
-                .iter()
-                .any(|&(r, _)| r == Reg::S(37)),
+            program.inputs.iter().any(|&(r, _)| r == Reg::S(37)),
             "expected entry s37 input"
         );
         assert!(
-            program
-                .inputs
-                .iter()
-                .any(|&(r, _)| r == Reg::S(38)),
+            program.inputs.iter().any(|&(r, _)| r == Reg::S(38)),
             "expected entry s38 input"
         );
         let mut io = Io {
             initialized_sgprs: Some(16),
             ..Io::default()
         };
-        io.inputs.push((input_reg(&program, Reg::V(0)), crate::io::Input::ThreadIdInGroup(0)));
+        io.inputs.push((
+            input_reg(&program, Reg::V(0)),
+            crate::io::Input::ThreadIdInGroup(0),
+        ));
         let module = emit_compute_root(&program, &io, &root, &bindings, [4, 1, 1], 0)
             .expect("initialized_sgprs = Some(16) should emit cleanly");
         assert!(
@@ -2484,9 +2484,10 @@ fn initialized_sgprs_none_preserves_existing_behavior() {
         initialized_sgprs: None,
         ..Io::default()
     };
-    io_none
-        .inputs
-        .push((input_reg(&program, Reg::V(0)), crate::io::Input::ThreadIdInGroup(0)));
+    io_none.inputs.push((
+        input_reg(&program, Reg::V(0)),
+        crate::io::Input::ThreadIdInGroup(0),
+    ));
     let err = emit_compute_root(&program, &io_none, &root, &bindings, [4, 1, 1], 0)
         .expect_err("None must preserve refusal on direct unbound SGPR read");
     assert!(
@@ -2579,7 +2580,7 @@ fn initialized_sgprs_validation_and_low_unbound_refusal() {
 
     // 3. Pair straddling n = 16 (s15 unbound, s16 unbound) refuses on s15.
     let straddle_words = [
-        0x8004_100F,                 // s_add_u32 s4, s15, s16
+        0x8004_100F, // s_add_u32 s4, s15, s16
         v_mov_sgpr(0, 4),
         v_mov_const(1, 0x80),
         global_store(1, 0, 2, 0)[0],
@@ -2608,9 +2609,15 @@ fn initialized_sgprs_validation_and_low_unbound_refusal() {
         (3u8, SgprBinding::Constant { field: 0, dword: 3 }),
         (15u8, SgprBinding::Constant { field: 0, dword: 4 }),
     ];
-    let m_straddle =
-        emit_compute_root(&straddle_program, &io_16, &root5, &bindings_with_s15, [1, 1, 1], 0)
-            .expect("straddling pair with bound s15 and unbound s16 must emit");
+    let m_straddle = emit_compute_root(
+        &straddle_program,
+        &io_16,
+        &root5,
+        &bindings_with_s15,
+        [1, 1, 1],
+        0,
+    )
+    .expect("straddling pair with bound s15 and unbound s16 must emit");
     assert!(has_spirv_undef(&m_straddle.words));
     dump_module("init_sgprs_straddle_s15_bound", &m_straddle.words);
 
@@ -2629,7 +2636,11 @@ fn initialized_sgprs_validation_and_low_unbound_refusal() {
         0xBF81_0000,                 // 40
     ];
     let entry_low_program = promote_loop_header_to_entry(build(&entry_low_words, false));
-    assert!(crate::cfg::plan(&entry_low_program).expect("plan").entry_preheader);
+    assert!(
+        crate::cfg::plan(&entry_low_program)
+            .expect("plan")
+            .entry_preheader
+    );
     let err = emit_compute_root(&entry_low_program, &io_16, &root, &bindings, [1, 1, 1], 0)
         .expect_err("entry_preheader unbound s5 < 16 must refuse");
     assert!(
@@ -2668,8 +2679,15 @@ fn initialized_sgprs_scratch_pointer_deref_refuses() {
         global_store(1, 0, 2, 0)[1],
         0xBF81_0000,
     ];
-    let err = emit_compute_root(&build(&smem_words, false), &io_16, &root, &bindings, [1, 1, 1], 0)
-        .expect_err("SMEM load from scratch s[38:39] must refuse");
+    let err = emit_compute_root(
+        &build(&smem_words, false),
+        &io_16,
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+    )
+    .expect_err("SMEM load from scratch s[38:39] must refuse");
     assert!(
         matches!(
             err,
@@ -2689,8 +2707,15 @@ fn initialized_sgprs_scratch_pointer_deref_refuses() {
         global_store(0, 1, 38, 0)[1],
         0xBF81_0000,
     ];
-    let err = emit_compute_root(&build(&global_words, false), &io_16, &root, &bindings, [1, 1, 1], 0)
-        .expect_err("global store to scratch s[38:39] must refuse");
+    let err = emit_compute_root(
+        &build(&global_words, false),
+        &io_16,
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+    )
+    .expect_err("global store to scratch s[38:39] must refuse");
     assert!(
         matches!(
             err,
@@ -2712,8 +2737,15 @@ fn initialized_sgprs_scratch_pointer_deref_refuses() {
         global_store(1, 0, 2, 0)[1],
         0xBF81_0000,
     ];
-    let err = emit_compute_root(&build(&buf_words, false), &io_16, &root, &bindings, [1, 1, 1], 0)
-        .expect_err("s_buffer_load from scratch s[36:39] must refuse");
+    let err = emit_compute_root(
+        &build(&buf_words, false),
+        &io_16,
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+    )
+    .expect_err("s_buffer_load from scratch s[36:39] must refuse");
     assert!(
         matches!(
             err,
@@ -2737,8 +2769,15 @@ fn initialized_sgprs_scratch_pointer_deref_refuses() {
         global_store(1, 0, 2, 0)[1],
         0xBF81_0000,
     ];
-    let err = emit_compute_root(&build(&soff_words, false), &io_16, &root, &bindings, [1, 1, 1], 0)
-        .expect_err("SMEM soffset from scratch s38 must refuse");
+    let err = emit_compute_root(
+        &build(&soff_words, false),
+        &io_16,
+        &root,
+        &bindings,
+        [1, 1, 1],
+        0,
+    )
+    .expect_err("SMEM soffset from scratch s38 must refuse");
     assert!(
         matches!(
             err,
@@ -3269,7 +3308,10 @@ fn table_ptr32_and_scalar_wave64_unspill_via_s_mov_b64() {
     // Refusals: s_mov_b64 copying TablePtr32 into EXEC, VCC, or via ordinary
     // copy into EXEC/VCC must fail closed with "table pointer read as data".
     for (label, bad_words) in [
-        ("table ptr s_mov_b64 to exec", vec![0xBEFE_0402, 0xBF81_0000]),
+        (
+            "table ptr s_mov_b64 to exec",
+            vec![0xBEFE_0402, 0xBF81_0000],
+        ),
         ("table ptr s_mov_b64 to vcc", vec![0xBEEA_0402, 0xBF81_0000]),
         (
             "table ptr s_mov_b64 ordinary then exec",
@@ -3360,7 +3402,10 @@ fn table_ptr_pair_const_hi_spilled_across_branch_and_loop_phi() {
             (OUT >> 32) as u32,
         ];
         eval_spirv_wave(&branch_mod.words, &push, 32, &mut mem);
-        assert_eq!(mem[&OUT], TABLE_WORD, "branch cond={cond} s_load_dwordx8[0]");
+        assert_eq!(
+            mem[&OUT], TABLE_WORD,
+            "branch cond={cond} s_load_dwordx8[0]"
+        );
         assert_eq!(mem[&(OUT + 4)], want_data, "branch cond={cond} data lane");
     }
 
@@ -3618,17 +3663,17 @@ fn table_ptr_pair_const_hi_spill_refusals() {
         // loop header (promoted to block 0):
         s_mov_lit(7, 3)[0], // 4: hi lane = 3 (const SGPR keeps readlane/writelane)
         s_mov_lit(7, 3)[1],
-        s_mov_const(4, 128),        // 12: s4 = 0
-        s_mov_sgpr(10, 0),          // 16: s10 = TablePtr32 (s0)
-        v_readlane(11, 5, 7)[0],    // 20: reads v5 phi (entry input is Bottom!)
+        s_mov_const(4, 128),     // 12: s4 = 0
+        s_mov_sgpr(10, 0),       // 16: s10 = TablePtr32 (s0)
+        v_readlane(11, 5, 7)[0], // 20: reads v5 phi (entry input is Bottom!)
         v_readlane(11, 5, 7)[1],
         s_load(0x03, 12, 10, 0)[0], // 28: must refuse with table pointer high word
         s_load(0x03, 12, 10, 0)[1],
-        v_writelane(5, 4, 7)[0],    // 36: backedge writes Const(0) to lane 3
+        v_writelane(5, 4, 7)[0], // 36: backedge writes Const(0) to lane 3
         v_writelane(5, 4, 7)[1],
-        s_cmp_eq_u32(1, 128),       // 44
-        s_cbranch_scc0(-12),        // 48: back to loop header (offset 4)
-        0xBF81_0000,                // 52
+        s_cmp_eq_u32(1, 128), // 44
+        s_cbranch_scc0(-12),  // 48: back to loop header (offset 4)
+        0xBF81_0000,          // 52
     ];
     let entry_prog = promote_loop_header_to_entry(build(&entry_preheader_words, false));
     assert!(crate::cfg::plan(&entry_prog).expect("plan").entry_preheader);

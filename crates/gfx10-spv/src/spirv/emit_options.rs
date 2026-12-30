@@ -464,8 +464,9 @@ pub enum ColorOutputKind {
 }
 
 /// How legacy f32 denormal-flushing instructions (`v_mul_legacy_f32`,
-/// `v_mad_legacy_f32`, `v_mad_f32`, `v_madmk_f32`, `v_madak_f32`, `v_mac_f32`,
-/// `v_rcp_f32`, `v_rcp_iflag_f32`) enforce flush-to-zero semantics.
+/// `v_fma_legacy_f32`, `v_fmac_legacy_f32`, `v_mad_f32`, `v_madmk_f32`,
+/// `v_madak_f32`, `v_mac_f32`, `v_rcp_f32`, `v_rcp_iflag_f32`) enforce
+/// flush-to-zero semantics.
 ///
 /// The default is [`Self::Software`], preserving byte-identical SPIR-V output
 /// and requiring zero float-control device properties beyond Vulkan 1.3.

@@ -12,6 +12,15 @@ impl StageEmit<'_> {
         mask_operand: Operand,
     ) -> Result<u32, ShaderError> {
         let offset = inst.machine.offset;
+        if matches!(
+            mask_operand,
+            Operand::Scalar {
+                code: crate::gfx10::NULL,
+                ..
+            }
+        ) {
+            return Ok(self.false_id);
+        }
         let expected_dwords = if self.program.wave64 { 2 } else { 1 };
         let Operand::Scalar { code, dwords } = mask_operand else {
             return Err(ShaderError::Unsupported {
@@ -265,7 +274,8 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    /// `s_cselect_b32`: `D = SCC ? S0 : S1`.
+    /// `s_cselect_b32` (`D = SCC ? S0 : S1`) and `s_cmov_b32`
+    /// (`D = SCC ? S0 : old_D`).
     pub(in crate::spirv::emit_stage) fn alu_cselect(
         &self,
         writer: &mut Writer,
@@ -274,11 +284,33 @@ impl StageEmit<'_> {
     ) -> Result<(), ShaderError> {
         let offset = inst.machine.offset;
         let name = inst.name();
-        let sources = operands(inst);
-        if sources.len() < 2 {
-            return Err(ShaderError::Unsupported { offset, what: name });
-        }
+        let sources: [Operand; 2] = if name == "s_cmov_b32" {
+            let Fields::Sop {
+                dst: Some(dst_op),
+                src,
+                ..
+            } = &inst.fields
+            else {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            };
+            let Some(&s0) = src.first() else {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            };
+            [s0, *dst_op]
+        } else {
+            let ops = operands(inst);
+            if ops.len() < 2 {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            }
+            [ops[0], ops[1]]
+        };
         let Some(&(reg, result)) = inst.writes.first() else {
+            if is_null_dst(inst) {
+                let _ = self.operand_int_or_mask_dword(writer, defined, inst, &sources[0])?;
+                let _ = self.operand_int_or_mask_dword(writer, defined, inst, &sources[1])?;
+                let _ = self.scc_in(writer, defined, inst)?;
+                return Ok(());
+            }
             return Err(ShaderError::Unsupported { offset, what: name });
         };
         // Wave32 EXEC_LO or wave64 non-Fragment EXEC_LO/EXEC_HI destination: convert both operands per lane.
@@ -409,10 +441,27 @@ impl StageEmit<'_> {
     ) -> Result<(), ShaderError> {
         let offset = inst.machine.offset;
         let name = inst.name();
-        let sources = operands(inst);
-        if sources.len() < 2 {
-            return Err(ShaderError::Unsupported { offset, what: name });
-        }
+        let sources: [Operand; 2] = if name == "s_cmov_b64" {
+            let Fields::Sop {
+                dst: Some(dst_op),
+                src,
+                ..
+            } = &inst.fields
+            else {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            };
+            let Some(&s0) = src.first() else {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            };
+            [s0, *dst_op]
+        } else {
+            let ops = operands(inst);
+            if ops.len() < 2 {
+                return Err(ShaderError::Unsupported { offset, what: name });
+            }
+            [ops[0], ops[1]]
+        };
+        let sources = &sources[..];
         for source in &sources[..2] {
             if mask_flag(source) {
                 return Err(ShaderError::Unsupported {
@@ -436,6 +485,20 @@ impl StageEmit<'_> {
             .copied()
             .collect();
         if data.is_empty() {
+            if is_null_dst(inst) {
+                let _ = self.scc_in(writer, defined, inst)?;
+                if left_mask {
+                    let _ = self.mask_pair_ids(writer, inst, &sources[0], 2, defined, name)?;
+                } else {
+                    let _ = self.wide_pair(writer, defined, inst, sources[0])?;
+                }
+                if right_mask {
+                    let _ = self.mask_pair_ids(writer, inst, &sources[1], 2, defined, name)?;
+                } else {
+                    let _ = self.wide_pair(writer, defined, inst, sources[1])?;
+                }
+                return Ok(());
+            }
             return Err(ShaderError::Unsupported { offset, what: name });
         }
         let bool_dst = data
@@ -580,7 +643,7 @@ impl StageEmit<'_> {
                 &[self.bool_type, result, condition, left[0], right[0]],
             );
             return self.write_cselect_b64_bool_data(
-                writer, defined, inst, &sources, &data, condition, result, name, offset,
+                writer, defined, inst, sources, &data, condition, result, name, offset,
             );
         }
         if bool_dst {

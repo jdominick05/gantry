@@ -59,10 +59,17 @@ fn ref_legacy_mul(a: u32, b: u32) -> u32 {
     }
 }
 
-fn ref_legacy_mad(a: u32, b: u32, c: u32) -> u32 {
-    let prod = ref_legacy_mul(a, b);
+fn ref_legacy_fma(a: u32, b: u32, c: u32) -> u32 {
+    let la = ref_flush_denormal(a);
+    let rb = ref_flush_denormal(b);
     let addend = ref_flush_denormal(c);
-    let sum = (f32::from_bits(prod) + f32::from_bits(addend)).to_bits();
+    let sum = if (la & ABS_MASK) == 0 || (rb & ABS_MASK) == 0 {
+        (0.0f32 + f32::from_bits(addend)).to_bits()
+    } else {
+        f32::from_bits(la)
+            .mul_add(f32::from_bits(rb), f32::from_bits(addend))
+            .to_bits()
+    };
     ref_flush_denormal(sum)
 }
 
@@ -165,23 +172,13 @@ fn legacy_mad_edge_cases_bit_exact_via_root_interp() {
         0xBF81_0000,
     ];
     let program = build(&cw, false);
-    assert_eq!(program.blocks[0].insts[3].name(), "v_mad_legacy_f32");
-    let module = emit_compute(&program, &no_io(), 5, [1, 1, 1]).expect("emit v_mad_legacy_f32");
+    assert_eq!(program.blocks[0].insts[3].name(), "v_fma_legacy_f32");
+    let module = emit_compute(&program, &no_io(), 5, [1, 1, 1]).expect("emit v_fma_legacy_f32");
     validate_vulkan_spirv("legacy_mad_edge", &module.words);
 
     let insts = instructions(&module.words);
     let nc = no_contraction_ids(&insts);
-    assert_eq!(nc.len(), 2, "legacy_mul OpFMul and caller OpFAdd");
-    assert!(
-        nc.iter()
-            .any(|&id| defined_by(&insts, OP_F_MUL, id).is_some()),
-        "NoContraction on legacy_mul OpFMul"
-    );
-    assert!(
-        nc.iter()
-            .any(|&id| defined_by(&insts, OP_F_ADD, id).is_some()),
-        "NoContraction on legacy_mad OpFAdd"
-    );
+    assert_eq!(nc.len(), 0, "fused GLSL Fma needs no NoContraction");
 
     let cases: &[(u32, u32, u32, &str)] = &[
         (0x0000_0000, 0x7F80_0000, 0x0000_0000, "+0 * +Inf + +0"),
@@ -214,7 +211,7 @@ fn legacy_mad_edge_cases_bit_exact_via_root_interp() {
             0x3F80_0001,
             0x3F7F_FFFF,
             0xBF80_0000,
-            "unfused (1+2^-23)*(1-2^-23)-1",
+            "fused (1+2^-23)*(1-2^-23)-1",
         ),
         (0x7F80_0000, 0x7F80_0000, 0xFF80_0000, "+Inf * +Inf + -Inf"),
         (0x7FC0_0000, 0x4020_0000, 0x3F80_0000, "qNaN * 2.5 + 1.0"),
@@ -234,8 +231,8 @@ fn legacy_mad_edge_cases_bit_exact_via_root_interp() {
         };
         root_interp::run(&module.words, &mut env);
         let got = env.memory[&OUT];
-        let expected = ref_legacy_mad(a, b, c);
-        assert_legacy_bits_eq(got, expected, &format!("v_mad_legacy_f32 [{label}]"));
+        let expected = ref_legacy_fma(a, b, c);
+        assert_legacy_bits_eq(got, expected, &format!("v_fma_legacy_f32 [{label}]"));
     }
 }
 
@@ -536,16 +533,16 @@ fn legacy_mad_rcp_and_mad_f32_hw_ftz_stats_and_validation() {
     assert_eq!(has_denorm_ftz32(&hw_insts), (true, true));
     assert_eq!(
         hw_insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
-        2
+        1
     );
     assert_eq!(
         hw_insts
             .iter()
             .filter(|(op, _)| *op == OP_FUNCTION_CALL)
             .count(),
-        1
+        0
     );
-    assert_eq!(no_contraction_ids(&hw_insts).len(), 2);
+    assert_eq!(no_contraction_ids(&hw_insts).len(), 0);
     assert!(hw.words.len() < sw.words.len());
     eprintln!(
         "mad_legacy: sw_words={} hw_ftz_words={} delta={}",

@@ -297,6 +297,7 @@ impl StageEmit<'_> {
         let (first_op, first_rhs, second_op) = match kind {
             Logic3Op::AndOr => (OP_BITWISE_AND, args[1], OP_BITWISE_OR),
             Logic3Op::Or3 => (OP_BITWISE_OR, args[1], OP_BITWISE_OR),
+            Logic3Op::Xor3 => (OP_BITWISE_XOR, args[1], OP_BITWISE_XOR),
             Logic3Op::LshlOr => {
                 let mask = self.constant(Ty::U32, SHIFT_MASK, offset)?;
                 let amount = writer.id();
@@ -341,6 +342,30 @@ impl StageEmit<'_> {
                 writer.op(OP_NOT, &[self.u32_type, op_target, combined]);
             }
         }
+    }
+
+    pub(super) fn emit_mul_hi24(
+        &self,
+        writer: &mut Writer,
+        left: u32,
+        right: u32,
+        signed: bool,
+        op_target: u32,
+        offset: usize,
+    ) -> Result<(), ShaderError> {
+        let trunc24 = |writer: &mut Writer, val: u32| -> Result<u32, ShaderError> {
+            if signed {
+                let c8 = self.constant(Ty::U32, 8, offset)?;
+                let up = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, val, c8);
+                Ok(self.binary(writer, OP_SHIFT_RIGHT_ARITHMETIC, up, c8))
+            } else {
+                let mask = self.constant(Ty::U32, MAD24_MASK, offset)?;
+                Ok(self.binary(writer, OP_BITWISE_AND, val, mask))
+            }
+        };
+        let l24 = trunc24(writer, left)?;
+        let r24 = trunc24(writer, right)?;
+        self.emit_mul_hi(writer, l24, r24, signed, op_target, offset)
     }
 
     pub(super) fn emit_mul_hi(

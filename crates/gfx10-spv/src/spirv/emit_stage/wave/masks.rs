@@ -12,7 +12,11 @@ impl StageEmit<'_> {
     /// Whether `operand` is a one-dword scalar whose value the type table
     /// has as a per-invocation boolean (the wave32 `s_cselect_b32` mask
     /// dword of #379's scope addition).
-    pub(in crate::spirv::emit_stage) fn operand_is_mask_dword(&self, inst: &Inst, operand: &Operand) -> bool {
+    pub(in crate::spirv::emit_stage) fn operand_is_mask_dword(
+        &self,
+        inst: &Inst,
+        operand: &Operand,
+    ) -> bool {
         let Operand::Scalar { code, .. } = *operand else {
             return false;
         };
@@ -138,7 +142,15 @@ impl StageEmit<'_> {
         if mask_operand(op).is_some() {
             return Err(ShaderError::Unsupported { offset, what });
         }
-        if matches!(*op, Operand::Const(128)) || matches!(*op, Operand::Literal(0)) {
+        if matches!(
+            *op,
+            Operand::Const(128)
+                | Operand::Literal(0)
+                | Operand::Scalar {
+                    code: crate::gfx10::NULL,
+                    ..
+                }
+        ) {
             return Ok(self.false_id);
         }
         if matches!(*op, Operand::Const(193)) || matches!(*op, Operand::Literal(u32::MAX)) {
@@ -246,7 +258,11 @@ impl StageEmit<'_> {
         self.int_dword_mask_bool_for_half(writer, defined, inst, op, false, what)
     }
 
-    pub(in crate::spirv::emit_stage) fn operand_is_mask_pair(&self, inst: &Inst, operand: &Operand) -> bool {
+    pub(in crate::spirv::emit_stage) fn operand_is_mask_pair(
+        &self,
+        inst: &Inst,
+        operand: &Operand,
+    ) -> bool {
         let Operand::Scalar { code, dwords: 2 } = *operand else {
             return false;
         };
@@ -258,7 +274,11 @@ impl StageEmit<'_> {
     /// inline integer constant, or a register pair whose low dword the type
     /// table does not have as a boolean (the complement of
     /// [`Self::operand_is_mask_pair`]).
-    pub(in crate::spirv::emit_stage) fn operand_is_int_pair(&self, inst: &Inst, operand: &Operand) -> bool {
+    pub(in crate::spirv::emit_stage) fn operand_is_int_pair(
+        &self,
+        inst: &Inst,
+        operand: &Operand,
+    ) -> bool {
         if crate::spirv::wide::inline_int64(operand).is_some() {
             return true;
         }

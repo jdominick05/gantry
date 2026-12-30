@@ -605,11 +605,11 @@ pub(super) fn reserve_and_write_header(
         })
         .collect();
 
-    // The legacy multiply-add (`v_mad_f32`, `v_mac_f32`, `v_mad_legacy_f32`)
-    // is two arithmetic instructions - a rounded product and an add - and both
-    // are decorated `NoContraction` so a driver cannot fuse them back into one
-    // rounding. When `v_mul_legacy_f32` or `v_mad_legacy_f32` is present, the
-    // shared `legacy_mul` helper owns a single `NoContraction` product id.
+    // The legacy multiply-add (`v_mad_f32`, `v_mac_f32`) is two arithmetic
+    // instructions - a rounded product and an add - and both are decorated
+    // `NoContraction` so a driver cannot fuse them back into one rounding.
+    // When `v_mul_legacy_f32` is present, the shared `legacy_mul` helper owns
+    // a single `NoContraction` product id.
     // The ids are reserved here, before the annotation section, because that
     // section precedes the function body.
     let mut legacy_mul_product: Option<u32> = None;
@@ -622,16 +622,11 @@ pub(super) fn reserve_and_write_header(
             }
             if !matches!(
                 name,
-                "v_mad_f32" | "v_mad_legacy_f32" | "v_mac_f32" | "v_madmk_f32" | "v_madak_f32"
+                "v_mad_f32" | "v_mac_f32" | "v_madmk_f32" | "v_madak_f32"
             ) {
                 continue;
             }
-            let product = if name == "v_mad_legacy_f32" {
-                None
-            } else {
-                Some(writer.id())
-            };
-            legacy_mads.insert((block_index, inst_index), (product, writer.id()));
+            legacy_mads.insert((block_index, inst_index), (Some(writer.id()), writer.id()));
         }
     }
 

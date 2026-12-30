@@ -71,7 +71,13 @@ pub(super) fn partial_write_half(inst: &Inst, reg: u8) -> Option<bool> {
     let name = inst.name();
     if matches!(
         name,
-        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16" | "v_dot4c_i32_i8"
+        "v_fmac_f32"
+            | "v_fmac_legacy_f32"
+            | "v_mac_f32"
+            | "v_fmac_f16"
+            | "v_pk_fmac_f16"
+            | "v_dot2c_f32_f16"
+            | "v_dot4c_i32_i8"
     ) {
         return None;
     }
@@ -94,7 +100,12 @@ pub(super) fn partial_write_half(inst: &Inst, reg: u8) -> Option<bool> {
                     packed: false,
                 }
                 | HalfOp::Rcp
-                | HalfOp::Rsq => Some(false),
+                | HalfOp::Rsq
+                | HalfOp::FmaLit
+                | HalfOp::Ldexp
+                | HalfOp::FrexpMant
+                | HalfOp::FrexpExp
+                | HalfOp::CvtNorm { .. } => Some(false),
                 HalfOp::F16 { packed: false, .. }
                 | HalfOp::Int { packed: false, .. }
                 | HalfOp::CvtF16 { .. }
@@ -259,7 +270,14 @@ pub(super) fn valu_src_half_demand(
                     HalfMask::from_high((v.opsel >> src_idx) & 1 != 0)
                 };
             }
-            HalfOp::Fmac | HalfOp::Rcp | HalfOp::Rsq => return HalfMask::LO,
+            HalfOp::Fmac
+            | HalfOp::FmaLit
+            | HalfOp::Ldexp
+            | HalfOp::FrexpMant
+            | HalfOp::FrexpExp
+            | HalfOp::CvtNorm { .. }
+            | HalfOp::Rcp
+            | HalfOp::Rsq => return HalfMask::LO,
             HalfOp::PkFmac => return HalfMask::FULL,
             HalfOp::Mix { .. } if src_idx < 3 => {
                 return if (v.opsel_hi >> src_idx) & 1 != 0 {
@@ -907,7 +925,12 @@ impl HalfLive {
                             dst_need.union(HalfMask::LO)
                         } else if matches!(
                             name,
-                            "v_fmac_f32" | "v_mac_f32" | "v_pk_fmac_f16" | "v_dot4c_i32_i8"
+                            "v_fmac_f32"
+                                | "v_fmac_legacy_f32"
+                                | "v_mac_f32"
+                                | "v_pk_fmac_f16"
+                                | "v_dot2c_f32_f16"
+                                | "v_dot4c_i32_i8"
                         ) {
                             HalfMask::FULL
                         } else {

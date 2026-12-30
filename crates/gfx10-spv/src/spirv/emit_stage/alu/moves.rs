@@ -89,6 +89,17 @@ impl StageEmit<'_> {
                 }
                 let want = self.ty(value);
                 if want == Ty::Bool {
+                    if matches!(
+                        source,
+                        Operand::Scalar {
+                            code: crate::gfx10::NULL,
+                            ..
+                        }
+                    ) {
+                        self.copy_value(writer, value, self.false_id, Ty::Bool, offset)?;
+                        defined.insert(value);
+                        return Ok(());
+                    }
                     if let Some(src_val) = self.zero_pc_hi_move_src(inst) {
                         if !defined.contains(&src_val) {
                             return Err(ShaderError::Unsupported {

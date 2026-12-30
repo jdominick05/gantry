@@ -40,11 +40,10 @@ pub(super) enum AluOp {
     /// operand or result is flushed to signed zero, as the hardware does;
     /// `v_mul_f32` is not legacy and stays a plain `OpFMul`.
     LegacyMul,
-    /// `v_mad_legacy_f32` (VOP3 0x140): legacy unfused multiply-add. Flushes
-    /// denormal operands, product, and sum to signed zero, and computes the
-    /// legacy product (`0.0 * anything = +0.0`, including `±0 * ±inf` and
-    /// `±0 * NaN` -> `+0.0`) before the unfused add.
-    LegacyMad,
+    /// `v_fma_legacy_f32` (VOP3 0x140): legacy fused multiply-add (AMD RDNA 2
+    /// ISA Reference Guide section 12.12). Single-rounding FMA with the DX9
+    /// zero rule (`±0.0 * anything = +0.0`, so `±0.0 * x + c = +0.0 + c`).
+    LegacyFma,
     /// `v_mad_f32` (VOP3 0x141): the legacy multiply-add. It is unfused -
     /// the product is rounded (and flushed) before the add - where
     /// `v_fma_f32` rounds once.
@@ -72,6 +71,19 @@ pub(super) enum AluOp {
         signed: bool,
         mad: bool,
     },
+    /// `v_mul_hi_u32_u24`, `v_mul_hi_i32_i24`: high 32 bits of 24x24->48
+    /// multiply (AMD RDNA 2 section 12.7).
+    MulHi24 {
+        signed: bool,
+    },
+    /// `v_sad_u8`, `v_sad_hi_u8`, `v_sad_u16`, `v_sad_u32`, `v_msad_u8`:
+    /// sum of absolute differences plus 32-bit accumulator.
+    Sad(super::emit_stage::SadOp),
+    /// `v_lerp_u8`: per-byte `(S0.u8[i] + S1.u8[i] + (S2.u8[i] & 1)) >> 1`.
+    LerpU8,
+    /// `v_sat_pk_u8_i16`: saturate two signed 16-bit lanes to `[0, 255]` and
+    /// pack into bits `[15:0]`.
+    SatPkU8I16,
     /// `v_lshl_add_u32` (VOP3 0x346): `(src0 << (src1 & 31)) + src2`.
     /// The hardware reads only bits 4:0 of the shift amount.
     LshlAdd,
@@ -151,6 +163,18 @@ pub(super) enum AluOp {
     /// incoming SCC as a 0/1 carry or borrow applied after the first
     /// operation (`OpIAdd` or `OpISub`).
     WithCarry(u32),
+    /// `s_pack_ll_b32_b16`, `s_pack_lh_b32_b16`, `s_pack_hh_b32_b16`.
+    PackB16(super::emit_stage::PackB16),
+    /// `s_sext_i32_i8` (`shift = 24`) and `s_sext_i32_i16` (`shift = 16`).
+    Sext(u32),
+    /// `s_absdiff_i32`: `abs(S0.i - S1.i)`, 32-bit wrapping difference.
+    AbsDiffI32,
+    /// `s_bcnt0_i32_b32`: `count_zeros(S0)`.
+    Bcnt0,
+    /// `s_ff0_i32_b32`: least-significant 0-bit position (`-1` if all ones).
+    Ff0,
+    /// `s_quadmask_b32`: collapse each 4-bit nibble to 1 bit in `[7:0]`.
+    QuadMask32,
     /// GFX10.3 cube map ALU (`v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32`,
     /// `v_cubema_f32`) over `(x, y, z)`.
     Cube(CubeOp),
@@ -168,6 +192,7 @@ pub(super) enum CubeOp {
 pub(super) enum Logic3Op {
     AndOr,
     Or3,
+    Xor3,
     LshlOr,
     Xad,
 }
@@ -216,9 +241,12 @@ pub(super) fn scc_rule(name: &str) -> Option<SccRule> {
         "s_sub_i32" => SccRule::SubOverflow,
         "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_not_b32" | "s_andn2_b32" | "s_orn2_b32"
         | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" | "s_bfe_u32" | "s_bfe_i32"
-        | "s_bcnt1_i32_b32" => SccRule::Nonzero,
+        | "s_absdiff_i32" | "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32" | "s_quadmask_b32" => {
+            SccRule::Nonzero
+        }
         // The 64-bit forms (spirv/wide.rs): `D != 0` over both dwords.
-        "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" | "s_bcnt1_i32_b64" => SccRule::Nonzero,
+        "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" | "s_bfe_u64" | "s_bfe_i64"
+        | "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" | "s_quadmask_b64" => SccRule::Nonzero,
         "s_min_u32" => SccRule::MinU,
         "s_max_u32" => SccRule::MaxU,
         "s_lshl1_add_u32" => SccRule::LshlAddOverflow(1),
@@ -331,7 +359,11 @@ impl AluOp {
             // comparison bound) and the sign bit (the flushed zero's sign).
             // `v_mul_legacy_f32` also uses ABS_MASK for its `0.0 * anything`
             // bit check.
-            AluOp::LegacyMul | AluOp::LegacyMad => (vec![ABS_MASK, SIGN_BIT], vec![MIN_NORMAL]),
+            AluOp::LegacyMul => (vec![ABS_MASK, SIGN_BIT], vec![MIN_NORMAL]),
+            AluOp::LegacyFma => (
+                vec![ABS_MASK, SIGN_BIT, MIN_NORMAL],
+                vec![0.0f32.to_bits(), MIN_NORMAL],
+            ),
             AluOp::UnfusedMad => (vec![SIGN_BIT], vec![MIN_NORMAL]),
             // The reciprocals flush a denormal operand and a denormal
             // quotient to signed zero.
@@ -350,8 +382,15 @@ impl AluOp {
                 scalar: false,
             } => (vec![BFE_FIELD_MASK], Vec::new()),
             AluOp::BitField { .. } => (vec![BFE_FIELD_MASK, 16, 0x7F, 1, 32], Vec::new()),
-            AluOp::MulMad24 { signed: false, .. } => (vec![MAD24_MASK], Vec::new()),
-            AluOp::MulMad24 { signed: true, .. } => (vec![8], Vec::new()),
+            AluOp::MulMad24 { signed: false, .. } | AluOp::MulHi24 { signed: false } => {
+                (vec![MAD24_MASK], Vec::new())
+            }
+            AluOp::MulMad24 { signed: true, .. } | AluOp::MulHi24 { signed: true } => {
+                (vec![8], Vec::new())
+            }
+            AluOp::Sad(_) => (vec![0, 8, 16, 24, 0xFF, 0xFFFF, u32::MAX], Vec::new()),
+            AluOp::LerpU8 => (vec![0, 1, 8, 16, 24, 0xFF], Vec::new()),
+            AluOp::SatPkU8I16 => (vec![0, 8, 16, 0xFF], Vec::new()),
             AluOp::Med3 => (
                 vec![ABS_MASK, INF_BITS, SIGN_BIT, CANONICAL_QNAN],
                 Vec::new(),
@@ -440,6 +479,16 @@ impl AluOp {
                 (vec![TO_I32.max], f32s)
             }
             AluOp::LshlConstAdd(k) => (vec![k, 32 - k], Vec::new()),
+            AluOp::PackB16(super::emit_stage::PackB16::Ll) => (vec![0xFFFF, 16], Vec::new()),
+            AluOp::PackB16(super::emit_stage::PackB16::Lh) => {
+                (vec![0xFFFF, 0xFFFF_0000], Vec::new())
+            }
+            AluOp::PackB16(super::emit_stage::PackB16::Hh) => (vec![16, 0xFFFF_0000], Vec::new()),
+            AluOp::Sext(shift) => (vec![shift], Vec::new()),
+            AluOp::QuadMask32 => (
+                vec![1, 2, 3, 6, 12, 0xFF, 0x1111_1111, 0x0303_0303, 0x000F_000F],
+                Vec::new(),
+            ),
             AluOp::Cube(CubeOp::Ma) => (Vec::new(), vec![2.0f32.to_bits()]),
             AluOp::Cube(CubeOp::Id) => (
                 Vec::new(),
@@ -459,14 +508,17 @@ impl AluOp {
             | AluOp::LogicNeg(_)
             | AluOp::MulHi { .. }
             | AluOp::Bfi
-            | AluOp::BcntAdd => (Vec::new(), Vec::new()),
+            | AluOp::BcntAdd
+            | AluOp::AbsDiffI32
+            | AluOp::Bcnt0
+            | AluOp::Ff0 => (Vec::new(), Vec::new()),
         }
     }
 
     /// 64-bit integer constants needed by `MulHi` and `Align64`.
     pub(super) fn u64_constants(self) -> &'static [u64] {
         match self {
-            AluOp::MulHi { .. } | AluOp::Align64 { .. } => &[32],
+            AluOp::MulHi { .. } | AluOp::MulHi24 { .. } | AluOp::Align64 { .. } => &[32],
             _ => &[],
         }
     }
@@ -546,7 +598,7 @@ pub(super) fn alu_spec(name: &str) -> Option<AluSpec> {
         "v_mad_f32" | "v_madmk_f32" | "v_madak_f32" => {
             spec(AluOp::UnfusedMad, &[F, F, F], F, false)
         }
-        "v_mad_legacy_f32" => spec(AluOp::LegacyMad, &[F, F, F], F, false),
+        "v_fma_legacy_f32" => spec(AluOp::LegacyFma, &[F, F, F], F, false),
         "v_rcp_f32" | "v_rcp_iflag_f32" => spec(AluOp::Recip, &[F], F, false),
         "v_cubeid_f32" => spec(AluOp::Cube(CubeOp::Id), &[F, F, F], F, false),
         "v_cubesc_f32" => spec(AluOp::Cube(CubeOp::Sc), &[F, F, F], F, false),
@@ -615,6 +667,40 @@ pub(super) fn alu_spec(name: &str) -> Option<AluSpec> {
             U,
             false,
         ),
+        "v_mul_hi_u32_u24" => spec(AluOp::MulHi24 { signed: false }, &[U, U], U, false),
+        "v_mul_hi_i32_i24" => spec(AluOp::MulHi24 { signed: true }, &[U, U], U, false),
+        "v_sad_u8" => spec(
+            AluOp::Sad(super::emit_stage::SadOp::U8),
+            &[U, U, U],
+            U,
+            false,
+        ),
+        "v_sad_hi_u8" => spec(
+            AluOp::Sad(super::emit_stage::SadOp::HiU8),
+            &[U, U, U],
+            U,
+            false,
+        ),
+        "v_sad_u16" => spec(
+            AluOp::Sad(super::emit_stage::SadOp::U16),
+            &[U, U, U],
+            U,
+            false,
+        ),
+        "v_sad_u32" => spec(
+            AluOp::Sad(super::emit_stage::SadOp::U32),
+            &[U, U, U],
+            U,
+            false,
+        ),
+        "v_msad_u8" => spec(
+            AluOp::Sad(super::emit_stage::SadOp::MsadU8),
+            &[U, U, U],
+            U,
+            false,
+        ),
+        "v_lerp_u8" => spec(AluOp::LerpU8, &[U, U, U], U, false),
+        "v_sat_pk_u8_i16" => spec(AluOp::SatPkU8I16, &[U], U, false),
         "v_mad_u32_u24" => spec(
             AluOp::MulMad24 {
                 signed: false,
@@ -664,6 +750,7 @@ pub(super) fn alu_spec(name: &str) -> Option<AluSpec> {
         "v_add_lshl_u32" => spec(AluOp::AddLshl, &[U, U, U], U, false),
         "v_and_or_b32" => spec(AluOp::Logic3(Logic3Op::AndOr), &[U, U, U], U, false),
         "v_or3_b32" => spec(AluOp::Logic3(Logic3Op::Or3), &[U, U, U], U, false),
+        "v_xor3_b32" => spec(AluOp::Logic3(Logic3Op::Xor3), &[U, U, U], U, false),
         "v_lshl_or_b32" => spec(AluOp::Logic3(Logic3Op::LshlOr), &[U, U, U], U, false),
         "v_xad_u32" => spec(AluOp::Logic3(Logic3Op::Xad), &[U, U, U], U, false),
         "v_and_b32" => core(199, &[U, U], U),
@@ -724,9 +811,34 @@ pub(super) fn alu_spec(name: &str) -> Option<AluSpec> {
         ),
         "s_bfm_b32" | "v_bfm_b32" => spec(AluOp::Bfm, &[U, U], U, false),
         "s_brev_b32" => core(204, &[U], U),
+        "s_bcnt0_i32_b32" => spec(AluOp::Bcnt0, &[U], U, false),
         "s_bcnt1_i32_b32" => core(205, &[U], U),
+        "s_ff0_i32_b32" => spec(AluOp::Ff0, &[U], U, false),
         "s_flbit_i32_b32" => spec(AluOp::FindBitMsb { signed: false }, &[U], U, false),
+        "s_flbit_i32" => spec(AluOp::FindBitMsb { signed: true }, &[U], U, false),
         "s_ff1_i32_b32" => ext(73, &[U], U),
+        "s_sext_i32_i8" => spec(AluOp::Sext(24), &[U], U, false),
+        "s_sext_i32_i16" => spec(AluOp::Sext(16), &[U], U, false),
+        "s_absdiff_i32" => spec(AluOp::AbsDiffI32, &[U, U], U, false),
+        "s_pack_ll_b32_b16" => spec(
+            AluOp::PackB16(super::emit_stage::PackB16::Ll),
+            &[U, U],
+            U,
+            false,
+        ),
+        "s_pack_lh_b32_b16" => spec(
+            AluOp::PackB16(super::emit_stage::PackB16::Lh),
+            &[U, U],
+            U,
+            false,
+        ),
+        "s_pack_hh_b32_b16" => spec(
+            AluOp::PackB16(super::emit_stage::PackB16::Hh),
+            &[U, U],
+            U,
+            false,
+        ),
+        "s_quadmask_b32" => spec(AluOp::QuadMask32, &[U], U, false),
         _ => return None,
     }
 }
@@ -1639,7 +1751,8 @@ fn result_type(
     }
     match name {
         "v_cndmask_b32" => Ty::U32,
-        "v_fmac_f32" | "v_mac_f32" | "v_fma_mix_f32" => Ty::F32,
+        "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" | "v_fma_mix_f32" | "v_dot2_f32_f16"
+        | "v_dot2c_f32_f16" => Ty::F32,
         "s_mov_b64" => {
             if is_exec_reg(reg) {
                 return Ty::Bool;
@@ -1770,13 +1883,57 @@ fn result_type(
                 Ty::U32
             }
         }
-        "s_bfm_b32" | "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" | "s_bitset0_b32"
-        | "s_bitset1_b32" | "s_bitset0_b64" | "s_bitset1_b64" => {
+        "s_cmov_b32" => {
             if is_exec_reg(reg) {
+                Ty::Bool
+            } else if !wave64
+                && (reg == Reg::S(crate::ir::VCC)
+                    || (is_graphics && matches!(reg, Reg::S(dst) if dst < crate::ir::VCC)))
+            {
+                if let crate::gfx10::Fields::Sop {
+                    dst: Some(dst_op),
+                    src,
+                    ..
+                } = &inst.fields
+                    && let Some(src0) = src.first()
+                    && (bool_dword(inst, src0, types, mask_high)
+                        || bool_dword(inst, dst_op, types, mask_high))
+                    && (!is_graphics
+                        || (is_bool_or_fold_const_dword(inst, src0, types, mask_high)
+                            && is_bool_or_fold_const_dword(inst, dst_op, types, mask_high)))
+                {
+                    Ty::Bool
+                } else {
+                    Ty::U32
+                }
+            } else {
+                Ty::U32
+            }
+        }
+        "s_cmov_b64" => {
+            if is_exec_reg(reg) {
+                return Ty::Bool;
+            }
+            if let crate::gfx10::Fields::Sop {
+                dst: Some(dst_op),
+                src,
+                ..
+            } = &inst.fields
+                && let Some(src0) = src.first()
+                && ((bool_pair(inst, src0, types) && bool_pair(inst, dst_op, types))
+                    || ((is_graphics || is_vcc_reg(reg))
+                        && (bool_pair(inst, src0, types) || bool_pair(inst, dst_op, types))
+                        && is_bool_or_fold_const_pair(inst, src0, types)
+                        && is_bool_or_fold_const_pair(inst, dst_op, types)))
+            {
                 Ty::Bool
             } else {
                 Ty::U32
             }
+        }
+        "s_bfm_b32" | "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" | "s_quadmask_b32"
+        | "s_bitset0_b32" | "s_bitset1_b32" | "s_bitset0_b64" | "s_bitset1_b64" => {
+            if is_exec_reg(reg) { Ty::Bool } else { Ty::U32 }
         }
         "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64" | "s_nand_b64"
         | "s_nor_b64" | "s_xnor_b64" => {

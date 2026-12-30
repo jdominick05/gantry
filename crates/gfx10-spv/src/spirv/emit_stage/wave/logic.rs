@@ -57,6 +57,14 @@ impl StageEmit<'_> {
             }
             return Ok(());
         }
+        if data.is_empty() && is_null_dst(inst) {
+            if self.operand_is_mask_pair(inst, source) {
+                let _ = self.mask_pair_ids(writer, inst, source, 2, defined, name)?;
+            } else if !matches!(*source, Operand::Literal(_)) {
+                let _ = self.wide_pair(writer, defined, inst, *source)?;
+            }
+            return Ok(());
+        }
         if data.len() != 2
             || data
                 .iter()
@@ -205,7 +213,15 @@ impl StageEmit<'_> {
             }
             return Ok(());
         }
-        if data.len() != 2
+        if data.is_empty() && is_null_dst(inst) {
+            if self.operand_is_mask_pair(inst, source) {
+                let src = self.int_pair_mask_bool(writer, defined, inst, source, name)?;
+                let result = writer.id();
+                writer.op(OP_LOGICAL_NOT, &[self.bool_type, result, src]);
+                self.write_mask_scc(writer, defined, inst, result, offset)?;
+                return Ok(());
+            }
+        } else if data.len() != 2
             || data
                 .iter()
                 .any(|(reg, _)| is_exec_reg(*reg) || !matches!(reg, Reg::S(_)))
@@ -338,6 +354,9 @@ impl StageEmit<'_> {
                 .first()
                 .map(|&(_, value)| self.ty(value))
                 .unwrap_or(Ty::U32);
+            if data.is_empty() && is_null_dst(inst) {
+                return Ok(());
+            }
             if dest_ty == Ty::Bool {
                 for &(_, value) in &data {
                     self.copy_value(writer, value, result, Ty::Bool, offset)?;
@@ -430,10 +449,11 @@ impl StageEmit<'_> {
             .filter(|(reg, _)| *reg != Reg::Scc)
             .copied()
             .collect();
-        if data.len() != 2
-            || data
-                .iter()
-                .any(|(reg, _)| is_exec_reg(*reg) || !matches!(reg, Reg::S(_)))
+        if !(data.is_empty() && is_null_dst(inst))
+            && (data.len() != 2
+                || data
+                    .iter()
+                    .any(|(reg, _)| is_exec_reg(*reg) || !matches!(reg, Reg::S(_))))
         {
             return Err(ShaderError::Unsupported {
                 offset,
@@ -563,6 +583,9 @@ impl StageEmit<'_> {
                     .copied()
                     .filter(|(reg, _)| *reg != Reg::Scc)
                     .collect();
+                if data.is_empty() && is_null_dst(inst) {
+                    return Ok(());
+                }
                 if data.len() != results.len()
                     || data
                         .iter()

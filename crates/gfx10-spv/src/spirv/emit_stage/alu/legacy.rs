@@ -2,11 +2,16 @@
 use super::*;
 
 pub(in crate::spirv::emit_stage) fn uses_legacy_mul(name: &str) -> bool {
-    matches!(name, "v_mul_legacy_f32" | "v_mad_legacy_f32")
+    name == "v_mul_legacy_f32"
+}
+
+pub(in crate::spirv::emit_stage) fn uses_legacy_fma(name: &str) -> bool {
+    matches!(name, "v_fma_legacy_f32" | "v_fmac_legacy_f32")
 }
 
 pub(in crate::spirv::emit_stage) fn uses_flush_denormal(name: &str) -> bool {
     uses_legacy_mul(name)
+        || uses_legacy_fma(name)
         || matches!(
             name,
             "v_mad_f32"
@@ -181,8 +186,8 @@ impl StageEmit<'_> {
         Ok(())
     }
 
-    /// Legacy f32 multiply (`v_mul_legacy_f32`, and the product of
-    /// `v_mad_legacy_f32`): calls the shared `legacy_mul` helper.
+    /// Legacy f32 multiply (`v_mul_legacy_f32`): calls the shared `legacy_mul`
+    /// helper.
     pub(super) fn emit_legacy_mul(
         &self,
         writer: &mut Writer,
@@ -198,6 +203,65 @@ impl StageEmit<'_> {
         let out = target.unwrap_or_else(|| writer.id());
         writer.op(OP_FUNCTION_CALL, &[self.f32_type, out, helper, left, right]);
         Ok(out)
+    }
+
+    /// Legacy f32 fused multiply-add (`v_fma_legacy_f32`, `v_fmac_legacy_f32`,
+    /// AMD RDNA 2 ISA Reference Guide sections 12.7 and 12.12): single-rounding
+    /// `GLSL.std.450 Fma` with the DX9 zero rule (`±0.0 * anything = +0.0`, so
+    /// `±0.0 * x + c = +0.0 + c`, including `+0.0 + (-0.0) = +0.0`). Denormals
+    /// are flushed under both `Software` and `HardwareFtz32`.
+    pub(in crate::spirv::emit_stage) fn emit_legacy_fma(
+        &self,
+        writer: &mut Writer,
+        left: u32,
+        right: u32,
+        addend: u32,
+        target: u32,
+        offset: usize,
+    ) -> Result<(), ShaderError> {
+        let abs_mask = self.constant(Ty::U32, ABS_MASK, offset)?;
+        let fzero = self.constant(Ty::F32, 0.0f32.to_bits(), offset)?;
+        let (left, right, addend, zero_cmp_op, zero_bound) = if self.hw_ftz32 {
+            let min_normal = self.constant(Ty::U32, MIN_NORMAL, offset)?;
+            (left, right, addend, OP_U_LESS_THAN, min_normal)
+        } else {
+            let l = self.flush_denormal(writer, left, offset)?;
+            let r = self.flush_denormal(writer, right, offset)?;
+            let c = self.flush_denormal(writer, addend, offset)?;
+            (l, r, c, OP_I_EQUAL, self.zero)
+        };
+        let l_bits = writer.id();
+        writer.op(OP_BITCAST, &[self.u32_type, l_bits, left]);
+        let l_abs = writer.id();
+        writer.op(OP_BITWISE_AND, &[self.u32_type, l_abs, l_bits, abs_mask]);
+        let l_zero = writer.id();
+        writer.op(zero_cmp_op, &[self.bool_type, l_zero, l_abs, zero_bound]);
+        let r_bits = writer.id();
+        writer.op(OP_BITCAST, &[self.u32_type, r_bits, right]);
+        let r_abs = writer.id();
+        writer.op(OP_BITWISE_AND, &[self.u32_type, r_abs, r_bits, abs_mask]);
+        let r_zero = writer.id();
+        writer.op(zero_cmp_op, &[self.bool_type, r_zero, r_abs, zero_bound]);
+        let any_zero = writer.id();
+        writer.op(OP_LOGICAL_OR, &[self.bool_type, any_zero, l_zero, r_zero]);
+        let a = writer.id();
+        writer.op(OP_SELECT, &[self.f32_type, a, any_zero, fzero, left]);
+        let b = writer.id();
+        writer.op(OP_SELECT, &[self.f32_type, b, any_zero, fzero, right]);
+        if self.hw_ftz32 {
+            writer.op(
+                OP_EXT_INST,
+                &[self.f32_type, target, self.glsl, 50, a, b, addend],
+            );
+            Ok(())
+        } else {
+            let fma = writer.id();
+            writer.op(
+                OP_EXT_INST,
+                &[self.f32_type, fma, self.glsl, 50, a, b, addend],
+            );
+            self.flush_denormal_to(writer, fma, target, offset)
+        }
     }
 
     /// The legacy multiply-add: flush its three operands, round the product,
