@@ -328,7 +328,12 @@ fn augment_root_const_u32(
     uses_exec: bool,
     lo_all_active: &std::collections::HashSet<Value>,
     hi_all_active: &std::collections::HashSet<Value>,
+    helper_lanes: bool,
 ) {
+    // A `v_mov_b32` under the entry `EXEC` (`collect_const_u32`), or under an
+    // `EXEC` that counts as all active, does not write the helper lanes of a
+    // Fragment shader, and a lane read may pick one of those. With
+    // `helper_lanes` set, only a written lane carries a constant into a scalar.
     let is_ord = |reg: Reg| -> bool {
         matches!(reg, Reg::S(code) if !is_vcc_reg(reg) && !is_exec_reg(reg) && code != crate::ir::M0)
     };
@@ -553,7 +558,12 @@ fn augment_root_const_u32(
                         }
                     }
                     "v_readfirstlane_b32" if valu_plain_no_mods(inst) && !sources.is_empty() => {
-                        if let Some(k) = read_v32(inst, sources[0], consts)
+                        let source = if helper_lanes {
+                            read_s32(inst, sources[0], consts)
+                        } else {
+                            read_v32(inst, sources[0], consts)
+                        };
+                        if let Some(k) = source
                             && consts.insert(dst_val, k) != Some(k)
                         {
                             changed = true;
@@ -678,7 +688,8 @@ fn augment_root_const_u32(
                         }
                     }
                     "v_mov_b32"
-                        if valu_plain_no_mods(inst)
+                        if !helper_lanes
+                            && valu_plain_no_mods(inst)
                             && exec_is_all_active(
                                 program,
                                 inst,
@@ -699,7 +710,9 @@ fn augment_root_const_u32(
             |states: &HashMap<Value, VgprConstLat>, c: &HashMap<Value, u32>, value: Value| {
                 if let Some(state) = states.get(&value) {
                     state.clone()
-                } else if let Some(&bits) = c.get(&value) {
+                } else if let Some(&bits) = c.get(&value)
+                    && !helper_lanes
+                {
                     VgprConstLat::uniform(bits)
                 } else {
                     VgprConstLat::bottom()
@@ -771,7 +784,8 @@ fn augment_root_const_u32(
                                 }
                             }
                             "v_mov_b32"
-                                if valu_plain_no_mods(inst)
+                                if !helper_lanes
+                                    && valu_plain_no_mods(inst)
                                     && exec_is_all_active(
                                         program,
                                         inst,
@@ -880,6 +894,7 @@ pub(in crate::spirv::emit_stage) fn analyze_root_ptrs(
     uses_exec: bool,
     lo_all_active: &std::collections::HashSet<Value>,
     hi_all_active: &std::collections::HashSet<Value>,
+    helper_lanes: bool,
 ) -> (HashMap<Value, PtrClass>, VgprLanePtrs, HashMap<Value, u32>) {
     let mut ptr_state: HashMap<Value, PtrState> = HashMap::new();
     let mut vgpr_state: HashMap<Value, VgprLat> = HashMap::new();
@@ -892,6 +907,7 @@ pub(in crate::spirv::emit_stage) fn analyze_root_ptrs(
         uses_exec,
         lo_all_active,
         hi_all_active,
+        helper_lanes,
     );
     for &(_, value, source) in sgprs {
         let class = match source {

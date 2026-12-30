@@ -921,6 +921,7 @@ pub(super) fn prepare_stage(
         uses_exec,
         &all_active,
         &hi_all_active,
+        stage == Stage::Fragment && uses_exec,
     );
     let uses_runtime_add_tid = matches!(stage, Stage::Compute | Stage::Mesh)
         && program_uses_runtime_add_tid(program, &const_u32);
