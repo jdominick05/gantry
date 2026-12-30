@@ -1663,7 +1663,11 @@ impl StageEmit<'_> {
                 // a lone odd dword (a wave32 b32 mask at an odd code) is
                 // the low half, and a pair high with no partner phi beside
                 // it is still the high half.
-                let is_hi = self.mask_high.contains(&arg);
+                // `vcc_hi` is not in `mask_high`; it is the high half
+                // unless a 32-bit write left a mask of its own there.
+                let is_hi = self.mask_high.contains(&arg)
+                    || matches!(phi.reg, Reg::S(code) if code == crate::ir::VCC + 1)
+                        && !self.is_lone_vcc_hi(arg);
                 self.put_mask_ballot(
                     writer,
                     cast,

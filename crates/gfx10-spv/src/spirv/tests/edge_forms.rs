@@ -659,3 +659,13 @@ fn a_pair_high_that_is_an_integer_in_one_arm_is_read_as_the_integer() {
     let words = either_arm(&taken, &other, &compare, 8);
     assert_eq!(run_branch("mixed_high_compare", &words, 0), every_lane(0, false));
 }
+
+#[test]
+fn a_vcc_hi_that_is_the_upper_half_of_a_pair_joins_as_the_upper_half() {
+    let taken = [sop1(0x04, 106, 126)]; // s_mov_b64 vcc, exec
+    let other = [sop1(0x03, 107, 0x85)]; // s_mov_b32 vcc_hi, 5
+    let words = either_arm(&taken, &other, &[], 107);
+    // A wave32 group has no upper lanes.
+    assert_eq!(run_branch("vcc_hi_join", &words, 1), every_lane(0, false));
+    assert_eq!(run_branch("vcc_hi_join", &words, 0), every_lane(5, false));
+}
