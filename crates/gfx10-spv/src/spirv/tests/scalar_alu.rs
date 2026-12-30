@@ -20,7 +20,7 @@ const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
 }
 
 const fn sopk(op: u32, sdst: u32, imm: i16) -> u32 {
-    0xB000_0000 | op << 23 | sdst << 16 | u32::from(imm as u16)
+    0xB000_0000 | op << 23 | sdst << 16 | (imm as u16 as u32)
 }
 
 const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {

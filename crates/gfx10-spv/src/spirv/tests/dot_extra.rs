@@ -235,7 +235,7 @@ fn dot4_u32_u8_uses_op_udot_and_matches_wrap_and_sat() {
         let caps = capabilities(&module.words);
         assert!(caps.contains(&6018) && caps.contains(&6019));
         for (a, b, c) in [
-            (0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FF00),
+            (0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FF00u32),
             (0x807F_0100, 0x0203_0405, 0),
             (0xFFFF_FFFF, 0x0101_0101, 0xFFFF_FC03),
         ] {
