@@ -67,7 +67,9 @@ use crate::command::{
 use crate::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorRange, TextureViewSlots,
 };
-use crate::device::{AdapterInfo, DeviceInfo, Features, HostMemoryStats, MemoryBudgetUsage};
+use crate::device::{
+    AdapterInfo, DeviceInfo, Features, HostImportBudget, HostMemoryStats, MemoryBudgetUsage,
+};
 use crate::error::GpuResult;
 use crate::execution::{GlobalBarrier, MemoryCopy, ValueWait, ValueWrite};
 use crate::handle::{
@@ -1171,6 +1173,16 @@ pub trait HostGpu: Send + Sync {
     /// `Some(MemoryBudgetUsage { device_local_usage: 0, device_local_budget: 0 })`;
     /// `None` means the query is unavailable.
     fn memory_budget_usage(&self) -> Option<MemoryBudgetUsage> {
+        None
+    }
+
+    /// Usage and budget of the heap that imported host memory counts against,
+    /// or `None` when the host imports no host memory.
+    ///
+    /// Every import counts in full, also one over pages that another import
+    /// holds already. `budget - usage` is an advisory headroom signal rather
+    /// than a promised size; without `usage`, `budget` is the heap's size.
+    fn host_import_budget(&self) -> Option<HostImportBudget> {
         None
     }
 

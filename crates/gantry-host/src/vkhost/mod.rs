@@ -151,8 +151,8 @@ use gantry_host_api::descriptor::{
 #[cfg(test)]
 use gantry_host_api::device::A8Support;
 use gantry_host_api::device::{
-    A8Path, AdapterInfo, Api, DeviceInfo, Features as HostFeatures, HostMemoryStats,
-    MemoryBudgetUsage,
+    A8Path, AdapterInfo, Api, DeviceInfo, Features as HostFeatures, HostImportBudget,
+    HostMemoryStats, MemoryBudgetUsage,
 };
 use gantry_host_api::execution::GlobalBarrier;
 use gantry_host_api::handle::{
@@ -192,11 +192,12 @@ use commands::{Commands, Fences, List, Registry};
 #[cfg(test)]
 use device::{
     allocation_error, buffer_usage, check_buffer_desc, check_placement,
-    device_local_memory_budget_usage, memory_kind, mip_levels,
+    device_local_memory_budget_usage, heap_import_budget, memory_kind, mip_levels,
 };
 use device::{
     api_version, driver_version, host_features, max_buffer_bytes, memory_budget_supported,
-    query_memory_budget_usage, timestamp_support, unified_memory, vk_error,
+    query_host_import_budget, query_memory_budget_usage, timestamp_support, unified_memory,
+    vk_error,
 };
 use draws::{Clear, Draw, DrawCaps};
 use heaps::Heaps;
@@ -1209,6 +1210,17 @@ impl HostGpu for VkHost {
 
     unsafe fn import_host_buffer(&self, desc: &BufferDesc, host_ptr: usize) -> GpuResult<BufferId> {
         unsafe { self.import_host_buffer_now(desc, host_ptr) }
+    }
+
+    fn host_import_budget(&self) -> Option<HostImportBudget> {
+        self.context.features.external_memory_host_alignment?;
+        let type_index = self.allocator.host_import_type()?;
+        query_host_import_budget(
+            &self.context,
+            &self.memory_properties,
+            self.memory_budget_supported,
+            type_index,
+        )
     }
 
     fn destroy_buffer(&self, buffer: BufferId) {

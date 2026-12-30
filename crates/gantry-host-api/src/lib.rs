@@ -202,7 +202,7 @@ pub use conformance::{
     Counters, conformance, conformance_with_counters, conformance_with_fixtures,
 };
 pub use descriptor::TextureViewSlots;
-pub use device::{HostMemoryStats, MemoryBudgetUsage, MemoryKindStats};
+pub use device::{HostImportBudget, HostMemoryStats, MemoryBudgetUsage, MemoryKindStats};
 pub use error::{GpuError, GpuResult};
 pub use handle::{
     BufferId, CommandListId, ComputePipelineId, DescriptorHeapId, FenceId, GraphicsPipelineId,
