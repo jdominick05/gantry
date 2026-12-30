@@ -18,8 +18,8 @@
 
 use super::sample::BvhSampleArgs;
 use super::{
-    BvhCallIds, BvhHelperIds, BvhVaHookIds, GLSL_F_MAX, GLSL_F_MIN, GLSL_UNPACK_HALF_2X16, ResolvedBvhSpec,
-    box_uses_vec4_loads,
+    BvhCallIds, BvhHelperIds, BvhVaHookIds, GLSL_F_MAX, GLSL_F_MIN, GLSL_UNPACK_HALF_2X16,
+    ResolvedBvhSpec, box_uses_vec4_loads,
 };
 use crate::ShaderError;
 use crate::spirv::emit_stage::StageEmit;

@@ -46,6 +46,22 @@ pub struct SpirvModule {
     /// Whether the module emits `OpGroupNonUniform*` arithmetic reductions
     /// (`SMin`/`UMin`/`SMax`/`UMax`/`BitwiseAnd`/`BitwiseOr`).
     pub uses_subgroup_arithmetic: bool,
+    /// What the traversal loop bound did here
+    /// ([`EmitOptions::with_bvh_loop_limit`](super::EmitOptions)).
+    pub bvh_loop_bound: BvhLoopBound,
+}
+
+/// What [`EmitOptions::with_bvh_loop_limit`](super::EmitOptions) did to a
+/// module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BvhLoopBound {
+    /// No bound was asked for, or the module has no software node test.
+    #[default]
+    Off,
+    /// This many loops count their iterations.
+    Loops(u32),
+    /// Not applied, for the named reason. Only the node-test limit holds.
+    Refused(&'static str),
 }
 
 /// RFC 0005's fixed texture ABI, as one translated module declares it.

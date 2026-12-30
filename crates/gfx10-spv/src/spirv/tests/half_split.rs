@@ -1351,6 +1351,7 @@ fn param_location_and_split_refusals_by_name() {
                 uses_subgroup_shuffle: false,
                 uses_subgroup_ballot: false,
                 uses_subgroup_arithmetic: false,
+                bvh_loop_bound: Default::default(),
             })
         ),
         "param location"
@@ -1366,6 +1367,7 @@ fn param_location_and_split_refusals_by_name() {
                     uses_subgroup_shuffle: false,
                     uses_subgroup_ballot: false,
                     uses_subgroup_arithmetic: false,
+                    bvh_loop_bound: Default::default(),
                 }
             })
         ),
@@ -1409,6 +1411,7 @@ fn param_location_and_split_refusals_by_name() {
                 uses_subgroup_shuffle: false,
                 uses_subgroup_ballot: false,
                 uses_subgroup_arithmetic: false,
+                bvh_loop_bound: Default::default(),
             })
         ),
         "param location conflict"
@@ -1427,6 +1430,7 @@ fn param_location_and_split_refusals_by_name() {
             uses_subgroup_shuffle: false,
             uses_subgroup_ballot: false,
             uses_subgroup_arithmetic: false,
+            bvh_loop_bound: Default::default(),
         })),
         "param location limit"
     );
@@ -1442,6 +1446,7 @@ fn param_location_and_split_refusals_by_name() {
                 uses_subgroup_shuffle: false,
                 uses_subgroup_ballot: false,
                 uses_subgroup_arithmetic: false,
+                bvh_loop_bound: Default::default(),
             })
         ),
         "split half row"

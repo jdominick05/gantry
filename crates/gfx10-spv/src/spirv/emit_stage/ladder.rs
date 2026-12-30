@@ -426,10 +426,7 @@ impl StageEmit<'_> {
         }
         if let Some(body) = self.plan.header_body[b0] {
             let which = self.loops_by_header[b0];
-            self.loop_merge(writer, which.expect("a split header heads a loop"));
-            writer.op(OP_BRANCH, &[self.labels[body]]);
-            writer.op(OP_LABEL, &[self.labels[body]]);
-            self.reset_block_caches();
+            self.split_header(writer, which.expect("a split header heads a loop"), body);
         }
         self.mesh_join(writer, b0)?;
         for (inst_index, inst) in self.program.blocks[b0].insts.iter().enumerate() {
