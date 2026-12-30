@@ -75,6 +75,23 @@ pub struct MemoryBudgetUsage {
     pub device_local_budget: u64,
 }
 
+/// The memory heap that imports of host memory count against (see
+/// [`HostGpu::import_host_buffer`](crate::HostGpu::import_host_buffer)).
+///
+/// On an adapter with memory of its own this is a heap of host memory. Where
+/// host and device share one heap it is that heap, and `device_local` is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HostImportBudget {
+    /// Estimated bytes of that heap the process uses now, or `None` when the
+    /// underlying API gives no live account (no `VK_EXT_memory_budget`).
+    pub usage: Option<u64>,
+    /// The operating-system budget for this process on that heap, or the
+    /// heap's size when there is no live account.
+    pub budget: u64,
+    /// Whether that heap is also device-local.
+    pub device_local: bool,
+}
+
 /// Per-memory-class suballocator statistics for one
 /// [`MemoryClass`].
 ///
@@ -259,25 +276,35 @@ pub struct HostMemoryStats {
     pub live_samplers: u64,
     /// Number of live command pools behind command lists:
     /// [`Self::command_pools_held`], [`Self::command_pools_in_flight`] and
-    /// [`Self::command_pools_cached`] add up to it while no other thread is
-    /// making, beginning or destroying a list, and while the host has no pool
-    /// borrowed for work of its own: it borrows one for a moment while it
-    /// presents and while it flushes image transitions, for example for a new
-    /// texture. Such a pool is live and in none of the three.
+    /// [`Self::command_pools_cached`] add up to it. Lists share pools, so
+    /// there are about as many as lists were recorded at once, however many
+    /// lists exist.
     /// Indirect proxy for driver-internal command memory, which can be
     /// megabytes per pool even for an empty list.
     pub live_command_pools: u64,
-    /// Command pools of the command lists that exist, one each. A caller
-    /// that keeps lists for reuse keeps their pools.
+    /// Command pools being recorded into: those of the recording lists, and
+    /// for a moment one the host borrows while it presents or flushes image
+    /// transitions.
     pub command_pools_held: u64,
-    /// Command pools of destroyed or restarted lists that wait for the GPU.
+    /// Command pools that wait for their last buffer to be finished with: to
+    /// be handed out again, or to be destroyed.
     pub command_pools_in_flight: u64,
-    /// Finished command pools kept for the next list.
+    /// Command pools kept for the next list that begins.
     pub command_pools_cached: u64,
     /// Command pools created since the host was, a running total.
     pub command_pools_created: u64,
-    /// Times a list took a finished pool instead of a new one, a running total.
+    /// Times a list took a pool that existed instead of a new one, a running
+    /// total.
     pub command_pools_reused: u64,
+    /// The most command pools that were live at once.
+    pub command_pools_peak: u64,
+    /// Command buffers allocated and not yet freed: those lists record or may
+    /// submit, and finished ones their pool's next user frees.
+    pub command_buffers_live: u64,
+    /// The most command buffers that were allocated at once.
+    pub command_buffers_peak: u64,
+    /// The most command lists that were recording at once.
+    pub command_lists_recording_peak: u64,
 }
 
 impl HostMemoryStats {

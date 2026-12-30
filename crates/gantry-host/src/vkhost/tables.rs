@@ -15,7 +15,6 @@ use super::commands::{Fences, List, Registry, Used};
 use super::heaps::{range_live, Heaps};
 use super::pipelines::{TextureSet, VkPipeline};
 use super::placed::VkBuffer;
-use super::pool_cache::CommandPoolCache;
 use super::present::VkSwapchain;
 use super::queries::Queries;
 use super::roots::Roots;
@@ -463,17 +462,6 @@ impl VkHost {
 
     pub(super) fn list_entry(&self, list: CommandListId) -> GpuResult<Arc<Mutex<VkListEntry>>> {
         self.lists_read().get(list).cloned()
-    }
-
-    pub(super) fn command_pools_lock(&self) -> MutexGuard<'_, CommandPoolCache<VkList>> {
-        self.command_pools
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    pub(super) fn sync_pools_min_in_flight(&self, cache: &CommandPoolCache<VkList>) {
-        self.command_pools_min_in_flight
-            .store(cache.min_in_flight(), Ordering::Release);
     }
 
     pub(super) fn note_other_retired(&self, value: u64) {

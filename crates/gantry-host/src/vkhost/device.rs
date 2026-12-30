@@ -3,7 +3,9 @@
 
 use ash::vk;
 use gantry_host_api::descriptor::BufferView;
-use gantry_host_api::device::{A8Support, Features as HostFeatures, MemoryBudgetUsage};
+use gantry_host_api::device::{
+    A8Support, Features as HostFeatures, HostImportBudget, MemoryBudgetUsage,
+};
 use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{GpuError, GpuResult};
 
@@ -85,6 +87,59 @@ pub(super) fn query_memory_budget_usage(
         &budget.heap_usage,
         &budget.heap_budget,
     ))
+}
+
+/// Usage and budget of the heap of memory type `type_index`, which is the type
+/// an import of host memory takes. Without `VK_EXT_memory_budget` the budget is
+/// the heap's size and there is no usage. `None` for a type the device does not
+/// have.
+pub(super) fn query_host_import_budget(
+    context: &Context,
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    supported: bool,
+    type_index: u32,
+) -> Option<HostImportBudget> {
+    if !supported {
+        return heap_import_budget(memory, type_index, None);
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut memory2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    unsafe {
+        context
+            .instance
+            .get_physical_device_memory_properties2(context.pd, &mut memory2)
+    };
+    heap_import_budget(
+        memory,
+        type_index,
+        Some((&budget.heap_usage, &budget.heap_budget)),
+    )
+}
+
+/// The figures of the heap of memory type `type_index`; `live` holds the
+/// driver's usage and budget by heap.
+pub(super) fn heap_import_budget(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    type_index: u32,
+    live: Option<(&[u64], &[u64])>,
+) -> Option<HostImportBudget> {
+    if type_index >= memory.memory_type_count {
+        return None;
+    }
+    let index = memory.memory_types.get(type_index as usize)?.heap_index as usize;
+    if index >= memory.memory_heap_count as usize {
+        return None;
+    }
+    let heap = memory.memory_heaps.get(index)?;
+    let (usage, budget) = match live {
+        Some((usage, budget)) => (Some(*usage.get(index)?), *budget.get(index)?),
+        None => (None, heap.size),
+    };
+    Some(HostImportBudget {
+        usage,
+        budget,
+        device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+    })
 }
 
 /// Sum `heap_usage` and `heap_budget` over every `DEVICE_LOCAL` heap,
@@ -316,7 +371,7 @@ impl VkHost {
         if !self.loss.mark_lost_without_report() {
             return false;
         }
-        self.drain_ready_command_pools();
+        self.drain_command_pools();
         true
     }
 
@@ -427,7 +482,7 @@ impl VkHost {
                 let _ = std::io::Write::flush(&mut std::io::stderr());
             },
             || {
-                self.drain_ready_command_pools();
+                self.drain_command_pools();
             },
             || {
                 eprintln!(

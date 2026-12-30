@@ -1,46 +1,62 @@
-//! Bounded, device-free command pool reuse cache for [`VkHost`](super::VkHost).
+//! Shared command pools for [`VkHost`](super::VkHost), with no Vulkan call of
+//! its own: the device is behind [`PoolDevice`], so every rule is tested
+//! without one.
 //!
-//! Each `VkHost` command list owns a dedicated `VkCommandPool` and one primary
-//! `VkCommandBuffer`. Creating and destroying a `VkCommandPool` per short-lived
-//! list is expensive on many Vulkan drivers, so completed pools are reset
-//! outside all locks and kept here by `(queue_family, CommandListKind)` (plus a
-//! small internal bucket for host-generated transition lists).
+//! A command list takes a pool when it begins, records into one primary buffer
+//! of it and gives the pool back when it ends: while a list records, the pool
+//! is its alone. The buffer stays the list's until a submission runs it, or the
+//! list is reset or destroyed. Then it is only marked finished, with the
+//! host-timeline value it may be freed at, and the pool's next owner frees it.
+//! A host so needs about as many pools as lists it records at once, however
+//! many lists it keeps; that matters where a driver holds megabytes for each
+//! pool.
 //!
-//! Because Vulkan exposes no query for a command pool's internal memory
-//! footprint, each list tracks a deterministic byte proxy of commands recorded
-//! into it (`peak_bytes`). Small pools are reset without `RELEASE_RESOURCES`
-//! and cached up to per-bucket, global count, and estimated-memory limits
-//! derived from device-reported memory properties and host parallelism (never
-//! vendor IDs). Medium pools are reset with `RELEASE_RESOURCES` and trimmed via
-//! `vkTrimCommandPool` before reuse, and very large pools are destroyed
-//! outright so a single huge recording is never retained indefinitely.
+//! What Vulkan asks for this (specification, chapter "Command Buffers"):
+//!
+//! - "Command Buffer Allocation and Management": allocating, beginning,
+//!   recording, ending and freeing a buffer need its pool externally
+//!   synchronised. A pool has one owner at a time here, and the lock of
+//!   [`SharedPools`] passes it from one thread to the next.
+//! - `vkFreeCommandBuffers` in the same section: the buffers being freed must
+//!   not be pending; others of the pool may be. `vkResetCommandPool` needs
+//!   that of all of them, and is used only when none is left.
+//! - "Command Buffer Submission": `vkQueueSubmit2` needs the queue and the
+//!   fence externally synchronised, not the pools of the buffers, so a list may
+//!   record into a pool while another buffer of it is submitted.
+//!
+//! What a pool holds is not something Vulkan reports, and freeing a buffer need
+//! not give its memory back to the system, so a reset is what bounds a pool. A
+//! pool that lists take one after the other need never be empty: the last one's
+//! buffer is still to run when the next one begins. So a pool that has recorded
+//! [`POOL_DRAIN_BYTES`] since it was last empty drains: no list takes it until
+//! the GPU has finished all of it, and then it is reset and used again. A pool
+//! that a very long list grew is destroyed once nothing of it is left, and one
+//! that empties after having recorded as much over several lists is reset with
+//! `RELEASE_RESOURCES`.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use ash::vk;
 use gantry_host_api::command::CommandListKind;
 use gantry_host_api::device::HostMemoryStats;
 
-/// Memory assumed per cached `VkCommandPool`.
+/// Memory assumed per idle `VkCommandPool`.
 ///
-/// Vulkan does not report what a pool holds. A desktop driver was measured to
-/// take 2 MiB of device memory at the first `vkBeginCommandBuffer`, even for an
-/// empty list, and to keep it over a reset without `RELEASE_RESOURCES`. Drivers
-/// that take less are bounded more tightly than they need to be.
+/// A desktop driver was measured to take 2 MiB of device memory at the first
+/// `vkBeginCommandBuffer`, even for an empty list, and to keep it over a reset
+/// without `RELEASE_RESOURCES`. Drivers that take less are bounded more tightly
+/// than they need to be.
 pub(crate) const POOL_BASE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Recorded-stream watermark at or above which a pool is reset with
-/// `VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT` and trimmed with
-/// `vkTrimCommandPool` before reuse. Below it a pool is assumed to live in its
-/// first chunk, and trimming that would only make the next recording allocate it
-/// again (about 0.5 ms instead of 2 us on the measured driver).
-pub(crate) const POOL_TRIM_BYTES: u64 = POOL_BASE_BYTES;
-
-/// Recorded-stream watermark at or above which a pool is destroyed instead of
-/// kept in the cache, guaranteeing large recordings release memory even on
-/// drivers where `vkTrimCommandPool` is a no-op.
+/// Recorded-stream estimate of one list at which its pool is handed out no
+/// more.
 pub(crate) const POOL_DISCARD_BYTES: u64 = 4 * POOL_BASE_BYTES;
+
+/// The same for all the lists a pool has taken since it was last empty at which
+/// it takes no more until it is empty again.
+pub(crate) const POOL_DRAIN_BYTES: u64 = 2 * POOL_BASE_BYTES;
 
 /// Estimated command-stream bytes per recorded command for memory bounding.
 pub(crate) const CMD_BASE_BYTES: u64 = 256;
@@ -48,34 +64,38 @@ pub(crate) const CMD_BARRIER_BYTES: u64 = 128;
 pub(crate) const CMD_RENDER_PASS_BYTES: u64 = 512;
 pub(crate) const CMD_PUSH_BYTES: u64 = 128;
 
-/// Bucket key for reusable command pools.
+/// Which lists may share a pool.
 ///
-/// User command lists only reuse pools created for the same Vulkan queue
-/// family and [`CommandListKind`]; host-internal transition lists use their
-/// own small bucket per queue family so they never evict or collide with user
-/// list buckets.
+/// User command lists share pools of the same Vulkan queue family and
+/// [`CommandListKind`]; host-internal transition lists use their own small set
+/// per queue family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PoolKey {
     List { family: u32, kind: CommandListKind },
     Internal { family: u32 },
 }
 
-/// Count and estimated-memory bounds for [`CommandPoolCache`].
+impl PoolKey {
+    pub(crate) fn family(self) -> u32 {
+        match self {
+            Self::List { family, .. } | Self::Internal { family } => family,
+        }
+    }
+}
+
+/// How many idle pools are kept, and when one is handed out no more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PoolCacheLimits {
-    /// Maximum cached ready pools per `(family, kind)` user bucket.
+    /// Maximum idle pools per `(family, kind)`.
     pub(crate) max_per_bucket: usize,
-    /// Maximum cached ready pools per host-internal transition bucket.
+    /// Maximum idle pools for host-internal transition lists.
     pub(crate) max_internal: usize,
-    /// Maximum total cached ready pools across all buckets.
+    /// Maximum idle pools altogether.
     pub(crate) max_total_pools: usize,
-    /// Maximum total estimated bytes across all cached ready pools.
-    pub(crate) max_total_bytes: u64,
-    /// Recorded-byte watermark at or above which a pool is trimmed on reset.
-    pub(crate) trim_bytes: u64,
-    /// Recorded-byte watermark at or above which a pool is destroyed instead
-    /// of cached.
+    /// [`POOL_DISCARD_BYTES`].
     pub(crate) discard_bytes: u64,
+    /// [`POOL_DRAIN_BYTES`].
+    pub(crate) drain_bytes: u64,
 }
 
 impl PoolCacheLimits {
@@ -106,7 +126,7 @@ impl PoolCacheLimits {
     /// Pure device-free sizing helper for [`Self::from_device`] and tests.
     pub(crate) fn from_reported(reported_bytes: u64, unified_memory: bool, threads: usize) -> Self {
         let threads = threads.clamp(1, 16);
-        let max_total_bytes = if reported_bytes == 0 {
+        let idle_bytes = if reported_bytes == 0 {
             2 * POOL_BASE_BYTES
         } else if unified_memory {
             // Unified-memory devices (integrated GPUs, ARM64 SoCs, software
@@ -115,557 +135,455 @@ impl PoolCacheLimits {
         } else {
             (reported_bytes / 256).clamp(8 * POOL_BASE_BYTES, 64 * POOL_BASE_BYTES)
         };
-        let byte_pool_cap = usize::try_from(max_total_bytes / POOL_BASE_BYTES)
+        let byte_pool_cap = usize::try_from(idle_bytes / POOL_BASE_BYTES)
             .unwrap_or(usize::MAX)
             .max(1);
-        let desired_per_bucket = (threads * 4).clamp(8, 32);
-        let max_total_pools = (desired_per_bucket * 2).clamp(16, 64).min(byte_pool_cap);
-        let max_per_bucket = desired_per_bucket.min(max_total_pools);
-        let max_internal = 4usize.min(max_total_pools);
+        // A pool is held while a list records, which lasts from its begin to
+        // its end, so a caller can have more lists open than threads. Few idle
+        // pools are worth their memory.
+        let desired_per_bucket = (threads * 2).clamp(8, 24);
+        let max_total_pools = (desired_per_bucket + 8).min(byte_pool_cap);
         Self {
-            max_per_bucket,
-            max_internal,
+            max_per_bucket: desired_per_bucket.min(max_total_pools),
+            max_internal: 4usize.min(max_total_pools),
             max_total_pools,
-            max_total_bytes,
-            trim_bytes: POOL_TRIM_BYTES,
             discard_bytes: POOL_DISCARD_BYTES,
+            drain_bytes: POOL_DRAIN_BYTES,
         }
     }
 }
 
-/// Running totals of what happened to the command pools of a host.
-#[derive(Debug, Default)]
-pub(crate) struct PoolCounters {
-    created: AtomicU64,
-    destroyed: AtomicU64,
-    reused: AtomicU64,
+/// The calls [`SharedPools`] makes on a device. Each is made with no lock of
+/// the pools held, by the one that owns the pool it names.
+pub(crate) trait PoolDevice {
+    type Pool: Copy;
+    type Buffer: Copy;
+    type Error;
+
+    fn create_pool(&self, family: u32) -> Result<Self::Pool, Self::Error>;
+    /// One primary command buffer of `pool`.
+    fn allocate(&self, pool: Self::Pool) -> Result<Self::Buffer, Self::Error>;
+    /// Free buffers of `pool`, none of which is pending.
+    fn free(&self, pool: Self::Pool, buffers: &[Self::Buffer]);
+    /// Reset `pool`, which has no buffer left, and give its memory back if
+    /// `release`.
+    fn reset(&self, pool: Self::Pool, release: bool) -> Result<(), Self::Error>;
+    /// Destroy `pool` and with it every buffer of it, none of which is pending.
+    fn destroy_pool(&self, pool: Self::Pool);
 }
 
-impl PoolCounters {
-    pub(crate) fn note_created(&self) {
-        self.created.fetch_add(1, Ordering::Relaxed);
+/// Names a pool; never used twice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct PoolId(u64);
+
+/// A pool that is the caller's until [`SharedPools::give_back`], and one new
+/// buffer of it that is the caller's until [`SharedPools::finish`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lease<P, B> {
+    pub(crate) id: PoolId,
+    pub(crate) pool: P,
+    pub(crate) buffer: B,
+}
+
+struct Pool<P, B> {
+    raw: P,
+    key: PoolKey,
+    /// Buffers allocated from it and not freed.
+    buffers: usize,
+    /// Those of them that nobody records or submits again, each with the
+    /// host-timeline value it may be freed at.
+    finished: Vec<(u64, B)>,
+    held: bool,
+    /// Recorded-stream estimate of every list since the pool was last empty.
+    recorded: u64,
+}
+
+impl<P, B> Pool<P, B> {
+    /// Whether no buffer is left that a list still has or the GPU may run.
+    fn is_done(&self, completed: u64) -> bool {
+        !self.held
+            && self.finished.len() == self.buffers
+            && self.finished.iter().all(|&(value, _)| value <= completed)
+    }
+}
+
+/// What the next owner of an idle pool does with it first.
+struct Taken<P, B> {
+    id: PoolId,
+    raw: P,
+    free: Vec<B>,
+    /// Set when no buffer is left: whether the reset gives the memory back.
+    reset: Option<bool>,
+}
+
+struct Set<P, B> {
+    limits: PoolCacheLimits,
+    pools: HashMap<PoolId, Pool<P, B>>,
+    /// Pools nobody records into, last given back first out.
+    idle: HashMap<PoolKey, Vec<PoolId>>,
+    /// Pools that are handed out no more and wait for their last buffer.
+    retired: Vec<PoolId>,
+    /// Pools that are handed out again once nothing of them is left to run.
+    draining: Vec<PoolId>,
+    last_id: u64,
+    lost: bool,
+    held: usize,
+    buffers: usize,
+    recording_lists: usize,
+    peak_pools: usize,
+    peak_buffers: usize,
+    peak_recording_lists: usize,
+    created: u64,
+    reused: u64,
+}
+
+impl<P: Copy, B: Copy> Set<P, B> {
+    fn note_taken(&mut self, key: PoolKey) {
+        self.held += 1;
+        self.buffers += 1;
+        self.peak_buffers = self.peak_buffers.max(self.buffers);
+        if matches!(key, PoolKey::List { .. }) {
+            self.recording_lists += 1;
+            self.peak_recording_lists = self.peak_recording_lists.max(self.recording_lists);
+        }
     }
 
-    pub(crate) fn note_destroyed(&self) {
-        self.destroyed.fetch_add(1, Ordering::Relaxed);
+    /// Take the idle pool of `key` given back last, with the finished buffers
+    /// that have completed by `completed`.
+    fn take(&mut self, key: PoolKey, completed: u64) -> Option<Taken<P, B>> {
+        if self.lost {
+            return None;
+        }
+        self.settle_drained(completed);
+        let id = self.idle.get_mut(&key)?.pop()?;
+        let pool = self.pools.get_mut(&id).expect("an idle pool is in the set");
+        let mut free = Vec::new();
+        pool.finished.retain(|&(value, buffer)| {
+            let done = value <= completed;
+            if done {
+                free.push(buffer);
+            }
+            !done
+        });
+        pool.buffers -= free.len();
+        // The host takes its own pools while it holds locks, so their reset
+        // gives nothing back; they record barriers only.
+        let large = self.limits.discard_bytes;
+        let own = matches!(key, PoolKey::Internal { .. });
+        let reset =
+            (pool.buffers == 0).then(|| std::mem::take(&mut pool.recorded) >= large && !own);
+        pool.buffers += 1;
+        pool.held = true;
+        let raw = pool.raw;
+        self.buffers -= free.len();
+        self.reused += 1;
+        self.note_taken(key);
+        Some(Taken {
+            id,
+            raw,
+            free,
+            reset,
+        })
     }
 
-    pub(crate) fn note_reused(&self) {
-        self.reused.fetch_add(1, Ordering::Relaxed);
+    fn add(&mut self, key: PoolKey, raw: P) -> PoolId {
+        self.last_id += 1;
+        let id = PoolId(self.last_id);
+        let pool = Pool {
+            raw,
+            key,
+            buffers: 1,
+            finished: Vec::new(),
+            held: true,
+            recorded: 0,
+        };
+        self.pools.insert(id, pool);
+        self.created += 1;
+        self.peak_pools = self.peak_pools.max(self.pools.len());
+        self.note_taken(key);
+        id
+    }
+
+    /// The owner of `id` records no more. It goes to the idle pools, or drains
+    /// first, unless `retire`, a very long list or a lost device says it is not
+    /// to be used again.
+    fn give_back(&mut self, id: PoolId, recorded: u64, retire: bool) {
+        let limits = self.limits;
+        let Some(pool) = self.pools.get_mut(&id) else {
+            return;
+        };
+        debug_assert!(pool.held);
+        pool.held = false;
+        pool.recorded = pool.recorded.saturating_add(recorded);
+        let (key, drains) = (pool.key, pool.recorded >= limits.drain_bytes);
+        self.held -= 1;
+        if matches!(key, PoolKey::List { .. }) {
+            self.recording_lists -= 1;
+        }
+        if retire || self.lost || recorded >= limits.discard_bytes {
+            self.retired.push(id);
+        } else if drains {
+            self.draining.push(id);
+        } else {
+            self.keep_idle(id, key);
+        }
+    }
+
+    /// Keep `id` for the next list of its kind, within the bounds. Where all
+    /// the room is taken by other kinds, the one that has the most gives up its
+    /// oldest, so that a burst of one kind does not keep the others out.
+    fn keep_idle(&mut self, id: PoolId, key: PoolKey) {
+        let cap = match key {
+            PoolKey::List { .. } => self.limits.max_per_bucket,
+            PoolKey::Internal { .. } => self.limits.max_internal,
+        };
+        if self.idle.get(&key).map_or(0, Vec::len) >= cap {
+            self.retired.push(id);
+            return;
+        }
+        let total: usize = self.idle.values().map(Vec::len).sum();
+        if total >= self.limits.max_total_pools {
+            let most = self
+                .idle
+                .iter_mut()
+                .filter(|(&other, ids)| other != key && !ids.is_empty())
+                .max_by_key(|(_, ids)| ids.len());
+            let Some((_, ids)) = most else {
+                self.retired.push(id);
+                return;
+            };
+            self.retired.push(ids.remove(0));
+        }
+        self.idle.entry(key).or_default().push(id);
+    }
+
+    /// Hand the drained pools that are done by `completed` out again.
+    fn settle_drained(&mut self, completed: u64) {
+        if self.draining.is_empty() {
+            return;
+        }
+        let pools = &self.pools;
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.draining)
+            .into_iter()
+            .partition(|id| pools[id].is_done(completed));
+        self.draining = waiting;
+        for id in done {
+            let key = self.pools[&id].key;
+            self.keep_idle(id, key);
+        }
+    }
+
+    fn remove(&mut self, id: PoolId) -> Option<P> {
+        let pool = self.pools.remove(&id)?;
+        self.buffers -= pool.buffers;
+        Some(pool.raw)
+    }
+}
+
+/// Every command pool of one host.
+pub(crate) struct SharedPools<P, B> {
+    /// A leaf lock; no device call is made while it is held.
+    set: Mutex<Set<P, B>>,
+    /// How many pools are retired or draining, so that a submission with none
+    /// to look at takes no lock.
+    waiting: AtomicUsize,
+}
+
+impl<P: Copy, B: Copy> SharedPools<P, B> {
+    pub(crate) fn new(limits: PoolCacheLimits) -> Self {
+        Self {
+            set: Mutex::new(Set {
+                limits,
+                pools: HashMap::new(),
+                idle: HashMap::new(),
+                retired: Vec::new(),
+                draining: Vec::new(),
+                last_id: 0,
+                lost: false,
+                held: 0,
+                buffers: 0,
+                recording_lists: 0,
+                peak_pools: 0,
+                peak_buffers: 0,
+                peak_recording_lists: 0,
+                created: 0,
+                reused: 0,
+            }),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Set<P, B>> {
+        self.set.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn publish_waiting(&self, set: &Set<P, B>) {
+        let waiting = set.retired.len() + set.draining.len();
+        self.waiting.store(waiting, Ordering::Release);
+    }
+
+    /// An idle pool of `key`, or a new one, and a new buffer of it. `completed`
+    /// is a host-timeline value the GPU has reached.
+    pub(crate) fn acquire<D>(
+        &self,
+        device: &D,
+        key: PoolKey,
+        completed: u64,
+    ) -> Result<Lease<P, B>, D::Error>
+    where
+        D: PoolDevice<Pool = P, Buffer = B>,
+    {
+        let taken = {
+            let mut set = self.lock();
+            let taken = set.take(key, completed);
+            self.publish_waiting(&set);
+            taken
+        };
+        let (id, pool, ready) = match taken {
+            Some(taken) => {
+                if !taken.free.is_empty() {
+                    device.free(taken.raw, &taken.free);
+                }
+                let ready = taken
+                    .reset
+                    .map_or(Ok(()), |release| device.reset(taken.raw, release));
+                (taken.id, taken.raw, ready)
+            }
+            None => {
+                let pool = device.create_pool(key.family())?;
+                (self.lock().add(key, pool), pool, Ok(()))
+            }
+        };
+        match ready.and_then(|()| device.allocate(pool)) {
+            Ok(buffer) => Ok(Lease { id, pool, buffer }),
+            Err(error) => {
+                // The buffer counted for the caller was never made.
+                let mut set = self.lock();
+                if let Some(entry) = set.pools.get_mut(&id) {
+                    entry.buffers -= 1;
+                    set.buffers -= 1;
+                }
+                set.give_back(id, 0, true);
+                self.publish_waiting(&set);
+                Err(error)
+            }
+        }
+    }
+
+    /// The caller records into the pool no more. `recorded` estimates the
+    /// bytes of the list it recorded.
+    pub(crate) fn give_back(&self, id: PoolId, recorded: u64) {
+        let mut set = self.lock();
+        set.give_back(id, recorded, false);
+        self.publish_waiting(&set);
+    }
+
+    /// Nobody records or submits `buffer` again. It is freed once the GPU has
+    /// reached `value`; 0 for one that was never submitted.
+    pub(crate) fn finish(&self, id: PoolId, buffer: B, value: u64) {
+        if let Some(pool) = self.lock().pools.get_mut(&id) {
+            pool.finished.push((value, buffer));
+        }
+    }
+
+    /// Destroy the retired pools with nothing left that `completed` does not
+    /// cover, and hand the drained ones out again.
+    pub(crate) fn reclaim<D>(&self, device: &D, completed: u64)
+    where
+        D: PoolDevice<Pool = P, Buffer = B>,
+    {
+        if self.waiting.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let done: Vec<P> = {
+            let mut set = self.lock();
+            set.settle_drained(completed);
+            let retired = std::mem::take(&mut set.retired);
+            let (done, waiting): (Vec<_>, Vec<_>) = retired
+                .into_iter()
+                .partition(|id| set.pools[id].is_done(completed));
+            set.retired = waiting;
+            self.publish_waiting(&set);
+            done.into_iter().filter_map(|id| set.remove(id)).collect()
+        };
+        for pool in done {
+            device.destroy_pool(pool);
+        }
+    }
+
+    /// The device is lost: hand no pool out again, and destroy those no list
+    /// has a buffer of and `completed` covers. The rest go by
+    /// [`Self::reclaim`] or [`Self::destroy_all`].
+    pub(crate) fn lose<D>(&self, device: &D, completed: u64)
+    where
+        D: PoolDevice<Pool = P, Buffer = B>,
+    {
+        let done: Vec<P> = {
+            let mut set = self.lock();
+            set.lost = true;
+            let idle: Vec<PoolId> = set.idle.drain().flat_map(|(_, ids)| ids).collect();
+            set.retired.extend(idle);
+            let draining = std::mem::take(&mut set.draining);
+            set.retired.extend(draining);
+            let retired = std::mem::take(&mut set.retired);
+            let (done, waiting): (Vec<_>, Vec<_>) = retired
+                .into_iter()
+                .partition(|id| set.pools[id].is_done(completed));
+            set.retired = waiting;
+            self.publish_waiting(&set);
+            done.into_iter().filter_map(|id| set.remove(id)).collect()
+        };
+        for pool in done {
+            device.destroy_pool(pool);
+        }
+    }
+
+    /// Destroy every pool: for the teardown of an idle device.
+    pub(crate) fn destroy_all<D>(&self, device: &D)
+    where
+        D: PoolDevice<Pool = P, Buffer = B>,
+    {
+        let all: Vec<P> = {
+            let mut set = self.lock();
+            set.idle.clear();
+            set.retired.clear();
+            set.draining.clear();
+            set.held = 0;
+            set.recording_lists = 0;
+            set.buffers = 0;
+            self.publish_waiting(&set);
+            set.pools.drain().map(|(_, pool)| pool.raw).collect()
+        };
+        for pool in all {
+            device.destroy_pool(pool);
+        }
     }
 
     /// Fill the command pool fields of `stats`.
-    /// `held` is the number of command lists that exist, one pool each.
-    pub(crate) fn report<P>(
-        &self,
-        cache: &CommandPoolCache<P>,
-        held: u64,
-        stats: &mut HostMemoryStats,
-    ) {
-        // Destroyed first: a pool made and destroyed in between must not make
-        // the difference negative.
-        let destroyed = self.destroyed.load(Ordering::Acquire);
-        let created = self.created.load(Ordering::Acquire);
-        stats.live_command_pools = created.saturating_sub(destroyed);
-        stats.command_pools_held = held;
-        stats.command_pools_in_flight = cache.in_flight.len() as u64;
-        stats.command_pools_cached = cache.total_ready_pools as u64;
-        stats.command_pools_created = created;
-        stats.command_pools_reused = self.reused.load(Ordering::Relaxed);
-    }
-}
-
-/// Decision made before resetting a finished pool outside locks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecycleAction {
-    /// Reset with empty flags (fast path retaining small backing memory).
-    Reset,
-    /// Reset with `RELEASE_RESOURCES` and call `vkTrimCommandPool`.
-    ResetAndTrim,
-    /// Destroy the pool outright (oversized or bucket already at capacity).
-    Destroy,
-}
-
-struct ReadyPool<P> {
-    pool: P,
-    estimated_bytes: u64,
-    /// Monotonic insertion sequence for oldest-first cross-bucket eviction.
-    seq: u64,
-}
-
-/// Reusable ready pools and retired in-flight pools, with no Vulkan calls in
-/// it so every rule is unit-tested without a device.
-pub(crate) struct CommandPoolCache<P> {
-    limits: PoolCacheLimits,
-    ready: HashMap<PoolKey, VecDeque<ReadyPool<P>>>,
-    in_flight: Vec<(u64, PoolKey, P)>,
-    total_ready_pools: usize,
-    total_ready_bytes: u64,
-    next_seq: u64,
-    min_in_flight: u64,
-}
-
-impl<P> CommandPoolCache<P> {
-    pub(crate) fn new(limits: PoolCacheLimits) -> Self {
-        Self {
-            limits,
-            ready: HashMap::new(),
-            in_flight: Vec::new(),
-            total_ready_pools: 0,
-            total_ready_bytes: 0,
-            next_seq: 0,
-            min_in_flight: u64::MAX,
-        }
+    pub(crate) fn report(&self, stats: &mut HostMemoryStats) {
+        let set = self.lock();
+        stats.live_command_pools = set.pools.len() as u64;
+        stats.command_pools_held = set.held as u64;
+        stats.command_pools_in_flight = (set.retired.len() + set.draining.len()) as u64;
+        stats.command_pools_cached = set.idle.values().map(|ids| ids.len() as u64).sum();
+        stats.command_pools_created = set.created;
+        stats.command_pools_reused = set.reused;
+        stats.command_pools_peak = set.peak_pools as u64;
+        stats.command_buffers_live = set.buffers as u64;
+        stats.command_buffers_peak = set.peak_buffers as u64;
+        stats.command_lists_recording_peak = set.peak_recording_lists as u64;
     }
 
     #[cfg(test)]
     pub(crate) fn limits(&self) -> PoolCacheLimits {
-        self.limits
+        self.lock().limits
     }
 
     #[cfg(test)]
-    pub(crate) fn set_limits(&mut self, limits: PoolCacheLimits) {
-        self.limits = limits;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ready_count(&self) -> usize {
-        self.total_ready_pools
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ready_count_for(&self, key: PoolKey) -> usize {
-        self.ready.get(&key).map_or(0, VecDeque::len)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ready_bytes(&self) -> u64 {
-        self.total_ready_bytes
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_flight_count(&self) -> usize {
-        self.in_flight.len()
-    }
-
-    pub(crate) fn min_in_flight(&self) -> u64 {
-        self.min_in_flight
-    }
-
-    pub(crate) fn bucket_limit(&self, key: PoolKey) -> usize {
-        let limit = match key {
-            PoolKey::List { .. } => self.limits.max_per_bucket,
-            PoolKey::Internal { .. } => self.limits.max_internal,
-        };
-        limit.min(self.limits.max_total_pools)
-    }
-
-    pub(crate) fn estimated_bytes(&self, peak_bytes: u64) -> u64 {
-        POOL_BASE_BYTES.max(peak_bytes)
-    }
-
-    /// Decide whether a finished pool should be reset, reset-and-trimmed, or
-    /// destroyed before performing any Vulkan reset outside locks.
-    pub(crate) fn plan_recycle(&self, key: PoolKey, peak_bytes: u64) -> RecycleAction {
-        if peak_bytes >= self.limits.discard_bytes {
-            return RecycleAction::Destroy;
-        }
-        let bucket_cap = self.bucket_limit(key);
-        if bucket_cap == 0 || self.limits.max_total_pools == 0 {
-            return RecycleAction::Destroy;
-        }
-        let same_len = self.ready.get(&key).map_or(0, VecDeque::len);
-        if same_len >= bucket_cap {
-            return RecycleAction::Destroy;
-        }
-        let after_reset_peak = if peak_bytes >= self.limits.trim_bytes {
-            0
-        } else {
-            peak_bytes
-        };
-        let est = self.estimated_bytes(after_reset_peak);
-        let same_bytes: u64 = self
-            .ready
-            .get(&key)
-            .map_or(0, |q| q.iter().map(|entry| entry.estimated_bytes).sum());
-        if same_bytes.saturating_add(est) > self.limits.max_total_bytes {
-            return RecycleAction::Destroy;
-        }
-        if peak_bytes >= self.limits.trim_bytes {
-            RecycleAction::ResetAndTrim
-        } else {
-            RecycleAction::Reset
-        }
-    }
-
-    /// Insert an already-reset pool into the ready cache for `key`, enforcing
-    /// per-bucket, global count, and estimated-memory limits. Returns any
-    /// rejected or evicted pools that the caller must destroy outside locks.
-    pub(crate) fn put_ready(&mut self, key: PoolKey, pool: P, peak_bytes: u64) -> Vec<P> {
-        let mut to_destroy = Vec::new();
-        let bucket_cap = self.bucket_limit(key);
-        let est = self.estimated_bytes(peak_bytes);
-        if peak_bytes >= self.limits.discard_bytes
-            || bucket_cap == 0
-            || self.limits.max_total_pools == 0
-            || est > self.limits.max_total_bytes
-        {
-            to_destroy.push(pool);
-            return to_destroy;
-        }
-        let same_len = self.ready.get(&key).map_or(0, VecDeque::len);
-        let same_bytes: u64 = self
-            .ready
-            .get(&key)
-            .map_or(0, |q| q.iter().map(|entry| entry.estimated_bytes).sum());
-        if same_len >= bucket_cap
-            || same_len >= self.limits.max_total_pools
-            || same_bytes.saturating_add(est) > self.limits.max_total_bytes
-        {
-            to_destroy.push(pool);
-            return to_destroy;
-        }
-        while self.total_ready_pools >= self.limits.max_total_pools
-            || self.total_ready_bytes.saturating_add(est) > self.limits.max_total_bytes
-        {
-            let victim_key = self
-                .ready
-                .iter()
-                .filter(|(&candidate, q)| candidate != key && !q.is_empty())
-                .min_by_key(|(_, q)| q.front().map_or(u64::MAX, |entry| entry.seq))
-                .map(|(&candidate, _)| candidate);
-            let Some(victim_key) = victim_key else {
-                to_destroy.push(pool);
-                return to_destroy;
-            };
-            if let Some(victim) = self
-                .ready
-                .get_mut(&victim_key)
-                .and_then(VecDeque::pop_front)
-            {
-                self.total_ready_pools -= 1;
-                self.total_ready_bytes -= victim.estimated_bytes;
-                to_destroy.push(victim.pool);
-            }
-        }
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let seq = self.next_seq;
-        self.ready.entry(key).or_default().push_back(ReadyPool {
-            pool,
-            estimated_bytes: est,
-            seq,
-        });
-        self.total_ready_pools += 1;
-        self.total_ready_bytes += est;
-        to_destroy
-    }
-
-    /// Take the most recently recycled ready pool for `key` (LIFO for locality).
-    pub(crate) fn pop_ready(&mut self, key: PoolKey) -> Option<P> {
-        let entry = self.ready.get_mut(&key)?.pop_back()?;
-        self.total_ready_pools -= 1;
-        self.total_ready_bytes -= entry.estimated_bytes;
-        Some(entry.pool)
-    }
-
-    /// Record a retired pool whose last GPU submission `value` is still in flight.
-    pub(crate) fn retire_in_flight(&mut self, value: u64, key: PoolKey, pool: P) {
-        self.in_flight.push((value, key, pool));
-        if value < self.min_in_flight {
-            self.min_in_flight = value;
-        }
-    }
-
-    /// Whether any in-flight retired pool belongs to `key`.
-    pub(crate) fn has_in_flight_for(&self, key: PoolKey) -> bool {
-        self.in_flight.iter().any(|&(_, k, _)| k == key)
-    }
-
-    /// Take one completed in-flight pool matching `key` (`value <= completed`),
-    /// leaving other in-flight entries untouched so a creating thread only
-    /// resets the single pool it needs.
-    pub(crate) fn take_one_due_for(&mut self, key: PoolKey, completed: u64) -> Option<P> {
-        if completed < self.min_in_flight {
-            return None;
-        }
-        let pos = self
-            .in_flight
-            .iter()
-            .position(|&(value, k, _)| k == key && value <= completed)?;
-        let (_, _, pool) = self.in_flight.swap_remove(pos);
-        self.recompute_min_in_flight();
-        Some(pool)
-    }
-
-    /// Take every in-flight pool whose submission has completed (`value <= completed`).
-    pub(crate) fn take_due(&mut self, completed: u64) -> Vec<P> {
-        if completed < self.min_in_flight {
-            return Vec::new();
-        }
-        let mut due = Vec::new();
-        let mut keep = Vec::new();
-        let mut new_min = u64::MAX;
-        for (value, key, pool) in self.in_flight.drain(..) {
-            if value <= completed {
-                due.push(pool);
-            } else {
-                if value < new_min {
-                    new_min = value;
-                }
-                keep.push((value, key, pool));
-            }
-        }
-        self.in_flight = keep;
-        self.min_in_flight = new_min;
-        due
-    }
-
-    /// Drain all idle ready pools (used on device loss), leaving in-flight
-    /// pools until host teardown waits for the device to go idle.
-    pub(crate) fn drain_ready(&mut self) -> Vec<P> {
-        self.total_ready_pools = 0;
-        self.total_ready_bytes = 0;
-        self.ready
-            .drain()
-            .flat_map(|(_, queue)| queue.into_iter().map(|entry| entry.pool))
-            .collect()
-    }
-
-    /// Drain both ready and in-flight pools during host teardown once the
-    /// device is idle.
-    pub(crate) fn drain_all(&mut self) -> Vec<P> {
-        let mut all = self.drain_ready();
-        self.min_in_flight = u64::MAX;
-        all.extend(self.in_flight.drain(..).map(|(_, _, pool)| pool));
-        all
-    }
-
-    fn recompute_min_in_flight(&mut self) {
-        self.min_in_flight = self
-            .in_flight
-            .iter()
-            .map(|&(value, _, _)| value)
-            .min()
-            .unwrap_or(u64::MAX);
+    pub(crate) fn set_limits(&self, limits: PoolCacheLimits) {
+        self.lock().limits = limits;
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tight_limits() -> PoolCacheLimits {
-        PoolCacheLimits {
-            max_per_bucket: 2,
-            max_internal: 1,
-            max_total_pools: 3,
-            max_total_bytes: 3 * POOL_BASE_BYTES,
-            trim_bytes: 2 * POOL_BASE_BYTES,
-            discard_bytes: 4 * POOL_BASE_BYTES,
-        }
-    }
-
-    #[test]
-    fn pool_cache_reuses_same_family_and_kind_only_after_completion() {
-        let mut cache = CommandPoolCache::new(tight_limits());
-        let copy0 = PoolKey::List {
-            family: 0,
-            kind: CommandListKind::Copy,
-        };
-        let gfx0 = PoolKey::List {
-            family: 0,
-            kind: CommandListKind::Graphics,
-        };
-        let copy1 = PoolKey::List {
-            family: 1,
-            kind: CommandListKind::Copy,
-        };
-
-        cache.retire_in_flight(5, copy0, "p1");
-        assert_eq!(cache.min_in_flight(), 5);
-        assert!(cache.has_in_flight_for(copy0));
-        assert!(!cache.has_in_flight_for(gfx0));
-        assert!(!cache.has_in_flight_for(copy1));
-
-        // Never available before completion.
-        assert_eq!(cache.pop_ready(copy0), None);
-        assert_eq!(cache.take_one_due_for(copy0, 4), None);
-        assert!(cache.take_due(4).is_empty());
-
-        // Available once submission 5 completes, and only for the matching key.
-        assert_eq!(cache.take_one_due_for(gfx0, 5), None);
-        assert_eq!(cache.take_one_due_for(copy1, 5), None);
-        assert_eq!(cache.take_one_due_for(copy0, 5), Some("p1"));
-        assert_eq!(cache.min_in_flight(), u64::MAX);
-
-        // Once reset and returned to ready, only the same `(family, kind)` pops it.
-        assert!(cache.put_ready(copy0, "p1", 1024).is_empty());
-        assert_eq!(cache.pop_ready(gfx0), None);
-        assert_eq!(cache.pop_ready(copy1), None);
-        assert_eq!(cache.pop_ready(copy0), Some("p1"));
-        assert_eq!(cache.ready_count(), 0);
-        assert_eq!(cache.ready_bytes(), 0);
-    }
-
-    #[test]
-    fn pool_cache_enforces_per_bucket_global_count_and_memory_bounds() {
-        let limits = tight_limits();
-        let mut cache = CommandPoolCache::new(limits);
-        let copy = PoolKey::List {
-            family: 0,
-            kind: CommandListKind::Copy,
-        };
-        let gfx = PoolKey::List {
-            family: 0,
-            kind: CommandListKind::Graphics,
-        };
-        let compute = PoolKey::List {
-            family: 0,
-            kind: CommandListKind::Compute,
-        };
-
-        // Per-bucket cap (2).
-        assert_eq!(cache.plan_recycle(copy, 512), RecycleAction::Reset);
-        assert!(cache.put_ready(copy, "c1", 512).is_empty());
-        assert!(cache.put_ready(copy, "c2", 512).is_empty());
-        assert_eq!(cache.plan_recycle(copy, 512), RecycleAction::Destroy);
-        assert_eq!(cache.put_ready(copy, "c3", 512), vec!["c3"]);
-        assert_eq!(cache.ready_count_for(copy), 2);
-
-        // Global count cap (3): filling a second bucket fits 1, then evicts
-        // oldest from the other bucket ("c1") so a workload shift still caches.
-        assert!(cache.put_ready(gfx, "g1", 512).is_empty());
-        assert_eq!(cache.ready_count(), 3);
-        assert_eq!(cache.put_ready(gfx, "g2", 512), vec!["c1"]);
-        assert_eq!(cache.ready_count(), 3);
-        assert_eq!(cache.ready_count_for(copy), 1);
-        assert_eq!(cache.ready_count_for(gfx), 2);
-
-        // Third bucket evicts oldest remaining ("c2"), keeping total <= 3.
-        assert_eq!(cache.put_ready(compute, "k1", 512), vec!["c2"]);
-        assert_eq!(cache.ready_count(), 3);
-        assert!(cache.ready_bytes() <= limits.max_total_bytes);
-
-        // Trim vs discard thresholds.
-        assert_eq!(
-            cache.plan_recycle(copy, limits.trim_bytes),
-            RecycleAction::ResetAndTrim
-        );
-        assert_eq!(
-            cache.plan_recycle(copy, limits.discard_bytes),
-            RecycleAction::Destroy
-        );
-        assert_eq!(
-            cache.put_ready(copy, "huge", limits.discard_bytes),
-            vec!["huge"]
-        );
-
-        // Byte budget check: a single pool exceeding max_total_bytes is never kept.
-        let mut byte_tight = CommandPoolCache::new(PoolCacheLimits {
-            max_per_bucket: 4,
-            max_internal: 1,
-            max_total_pools: 4,
-            max_total_bytes: 2 * POOL_BASE_BYTES,
-            trim_bytes: 3 * POOL_BASE_BYTES,
-            discard_bytes: 4 * POOL_BASE_BYTES,
-        });
-        assert!(byte_tight
-            .put_ready(copy, "a", POOL_BASE_BYTES + 1024)
-            .is_empty());
-        // Second pool of same size would exceed `2 * POOL_BASE_BYTES`.
-        assert_eq!(
-            byte_tight.plan_recycle(copy, POOL_BASE_BYTES + 1024),
-            RecycleAction::Destroy
-        );
-        assert_eq!(
-            byte_tight.put_ready(copy, "b", POOL_BASE_BYTES + 1024),
-            vec!["b"]
-        );
-        assert!(byte_tight.ready_bytes() <= 2 * POOL_BASE_BYTES);
-    }
-
-    #[test]
-    fn pool_counters_report_live_waiting_and_kept_pools() {
-        let mut cache = CommandPoolCache::new(tight_limits());
-        let key = PoolKey::Internal { family: 0 };
-        let counters = PoolCounters::default();
-        for _ in 0..5 {
-            counters.note_created();
-        }
-        counters.note_destroyed();
-        counters.note_reused();
-        cache.retire_in_flight(3, key, "a");
-        cache.retire_in_flight(4, key, "b");
-        assert!(cache.put_ready(key, "c", 0).is_empty());
-
-        let mut stats = HostMemoryStats {
-            live_samplers: 7,
-            ..HostMemoryStats::default()
-        };
-        counters.report(&cache, 1, &mut stats);
-        let expected = HostMemoryStats {
-            live_samplers: 7,
-            live_command_pools: 4,
-            command_pools_held: 1,
-            command_pools_in_flight: 2,
-            command_pools_cached: 1,
-            command_pools_created: 5,
-            command_pools_reused: 1,
-            ..HostMemoryStats::default()
-        };
-        assert_eq!(stats, expected);
-    }
-
-    #[test]
-    fn pool_cache_drain_ready_preserves_in_flight_until_drain_all() {
-        let mut cache = CommandPoolCache::new(tight_limits());
-        let copy = PoolKey::List {
-            family: 0,
-            kind: CommandListKind::Copy,
-        };
-        assert!(cache.put_ready(copy, "idle1", 256).is_empty());
-        assert!(cache.put_ready(copy, "idle2", 256).is_empty());
-        cache.retire_in_flight(10, copy, "busy1");
-
-        let ready = cache.drain_ready();
-        assert_eq!(ready, vec!["idle1", "idle2"]);
-        assert_eq!(cache.ready_count(), 0);
-        assert_eq!(cache.ready_bytes(), 0);
-        assert_eq!(cache.in_flight_count(), 1);
-        assert_eq!(cache.min_in_flight(), 10);
-
-        let all = cache.drain_all();
-        assert_eq!(all, vec!["busy1"]);
-        assert_eq!(cache.in_flight_count(), 0);
-        assert_eq!(cache.min_in_flight(), u64::MAX);
-    }
-
-    #[test]
-    fn pool_cache_limits_scale_conservatively_from_reported_memory_and_cores() {
-        let gib = 1024 * 1024 * 1024;
-        let tiny_arm = PoolCacheLimits::from_reported(gib / 4, true, 1);
-        assert_eq!(tiny_arm.max_total_bytes, 4 * POOL_BASE_BYTES);
-        assert_eq!(tiny_arm.max_total_pools, 4);
-        assert_eq!(tiny_arm.max_per_bucket, 4);
-        assert!(tiny_arm.trim_bytes < tiny_arm.discard_bytes);
-
-        let mid_unified = PoolCacheLimits::from_reported(4 * gib, true, 4);
-        assert_eq!(mid_unified.max_total_bytes, 4 * POOL_BASE_BYTES);
-        let large_unified = PoolCacheLimits::from_reported(64 * gib, true, 16);
-        assert_eq!(large_unified.max_total_bytes, 16 * POOL_BASE_BYTES);
-        assert_eq!(large_unified.max_total_pools, 16);
-
-        // A device with 12 GiB keeps at most 48 MiB, one with 24 GiB 96 MiB.
-        let discrete = PoolCacheLimits::from_reported(12 * gib, false, 16);
-        assert_eq!(discrete.max_total_bytes, 24 * POOL_BASE_BYTES);
-        assert_eq!(discrete.max_total_pools, 24);
-        assert_eq!(discrete.max_per_bucket, 24);
-        let large = PoolCacheLimits::from_reported(24 * gib, false, 16);
-        assert_eq!(large.max_total_pools, 48);
-        assert_eq!(large.max_per_bucket, 32);
-
-        let zero_mem = PoolCacheLimits::from_reported(0, true, 0);
-        assert!(zero_mem.max_per_bucket >= 1);
-        assert!(zero_mem.max_total_bytes >= POOL_BASE_BYTES);
-    }
-}
+mod tests;
