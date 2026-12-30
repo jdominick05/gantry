@@ -469,11 +469,13 @@ pub(super) fn prepare_stage(
             .blocks
             .iter()
             .flat_map(|block| &block.insts)
-            .any(|inst| alu::uses_legacy_mul(inst.name()))
+            .any(|inst| alu::uses_legacy_mul(inst.name()) || alu::uses_legacy_fma(inst.name()))
     {
-        // Under HardwareFtz32, legacy_mul tests `(bits & ABS_MASK) < MIN_NORMAL`
-        // as an unsigned integer compare so denormals are treated as zero.
+        // Under HardwareFtz32 a legacy multiply compares its operands with +0.0,
+        // or, with one constant factor, tests `(bits & ABS_MASK) < MIN_NORMAL`
+        // as an unsigned integer compare.
         u32_bits.push(MIN_NORMAL);
+        f32_bits.push(0);
     }
     if graphics.uses_half_export || mesh_plan.as_ref().is_some_and(MeshPlan::uses_half_export) {
         // The exact f16 widening of a half-row export (RFC 0015 section 8).
@@ -1096,13 +1098,28 @@ pub(super) fn prepare_stage(
             }
         }
     }
-    let (uses_f64, f64_bits) =
-        super::alu::collect_f64_literals(program, &mut u32_bits, &mut f32_bits);
+    // Range proofs only trust what `operand` can substitute: the root pointer
+    // constants count a register the launch never wrote as zero.
+    super::alu::collect_transcendental_literals(
+        program,
+        stage,
+        &scalar_const_u32,
+        &mut u32_bits,
+        &mut f32_bits,
+    );
+    let (uses_f64, f64_bits) = super::alu::collect_f64_literals(
+        program,
+        stage,
+        &scalar_const_u32,
+        &mut u32_bits,
+        &mut f32_bits,
+        &mut u64_bits,
+    );
     let uses_dot = program
         .blocks
         .iter()
         .flat_map(|block| &block.insts)
-        .any(|inst| super::is_dot_op(inst.name()));
+        .any(|inst| super::uses_dot4_capability(inst.name()));
     let sgpr_inputs: Vec<(u8, Value)> = sgprs
         .iter()
         .map(|&(code, value, _)| (code, value))
@@ -1379,7 +1396,7 @@ pub(super) fn prepare_stage(
                     }
                     Some(DppBase::Alu(spec)) => spec.args[0],
                     Some(DppBase::Half(_)) | Some(DppBase::Cndmask) => Ty::U32,
-                    Some(DppBase::Fmac | DppBase::Mac) => Ty::F32,
+                    Some(DppBase::Fmac | DppBase::FmacLegacy | DppBase::Mac) => Ty::F32,
                     None => Ty::U32,
                 };
                 for k in [
@@ -1802,11 +1819,12 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
 ///
 /// Per AMD RDNA2 ISA §3.12 / Table 6 ("Float Mode Values"):
 /// - **Legacy always-FTZ ops** (`alu::uses_flush_denormal`: `v_mul_legacy_f32`,
-///   `v_mad_legacy_f32`, `v_mad_f32`, `v_madmk_f32`, `v_madak_f32`, `v_mac_f32`,
-///   `v_rcp_f32`, `v_rcp_iflag_f32`) flush f32 denormal inputs and outputs to
-///   signed zero regardless of `MODE.FP_DENORM[1:0]`. These are exact under
-///   `DenormFlushToZero 32` (with `legacy_mul`'s integer zero check widened to
-///   `(bits & ABS_MASK) < MIN_NORMAL`).
+///   `v_fma_legacy_f32`, `v_fmac_legacy_f32`, `v_mad_f32`, `v_madmk_f32`,
+///   `v_madak_f32`, `v_mac_f32`, `v_rcp_f32`, `v_rcp_iflag_f32`) flush f32
+///   denormal inputs and outputs to signed zero regardless of
+///   `MODE.FP_DENORM[1:0]`. These are exact under `DenormFlushToZero 32` as
+///   far as the device flushes operands: the zero tests of the legacy
+///   instructions are float compares, which rely on it.
 /// - **Standard f32 ALU & transcendental ops** (`v_add_f32`, `v_sub_f32`,
 ///   `v_subrev_f32`, `v_mul_f32`, `v_div_f32`, `v_fma_f32`, `v_fmaak_f32`,
 ///   `v_fmamk_f32`, `v_fmac_f32`, `v_fma_mix_f32`, `v_min_f32`, `v_max_f32`,
@@ -1816,7 +1834,8 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
 ///   `v_cmp*_f32`, `v_cvt_f32_{u32,i32,ubyte*}`, `v_cvt_{u32,i32,flr_i32,rpi_i32,pk_u8}_f32`)
 ///   obey `MODE.FP_DENORM[1:0]`; opting into `HardwareFtz32` asserts an FTZ32
 ///   launch mode (default Vulkan 1.3 without `DenormPreserve` already permits
-///   flushing).
+///   flushing). The guards of the roots and of the logarithm take a denormal
+///   operand as zero in either mode (`alu/transcendental.rs`).
 /// - **Pure integer bit-manipulation ops** (`v_med3_f32`, `v_cvt_f32_f16`,
 ///   `v_cvt_f16_f32`, `v_cvt_pkrtz_f16_f32`, `v_pack_b32_f16`,
 ///   `v_frexp_mant_f32`, `v_frexp_exp_i32_f32`, and `v_ldexp_f32` with

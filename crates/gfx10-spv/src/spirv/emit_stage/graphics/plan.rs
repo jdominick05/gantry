@@ -1125,7 +1125,9 @@ impl GraphicsPlan {
         three: Option<u32>,
         u32_consts: &HashMap<u32, u32>,
     ) -> Option<u32> {
-        let mut ptrs = [u32p, None, None, None, None, None, None, None, None, None, None, None];
+        let mut ptrs = [
+            u32p, None, None, None, None, None, None, None, None, None, None, None,
+        ];
         let demote = self.demote_helper.map(|_| {
             let id = w.id();
             w.op(33, &[id, void, bool_ty]);

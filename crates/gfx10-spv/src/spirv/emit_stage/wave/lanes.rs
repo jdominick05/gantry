@@ -320,7 +320,7 @@ impl StageEmit<'_> {
             defined.insert(value);
             wrote = true;
         }
-        if wrote {
+        if wrote || is_null_dst(inst) {
             Ok(())
         } else {
             Err(ShaderError::Unsupported {

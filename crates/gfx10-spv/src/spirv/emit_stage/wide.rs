@@ -22,6 +22,7 @@ impl StageEmit<'_> {
             }
             WideOp::Scalar(op) => self.wide_scalar(writer, defined, inst, op),
             WideOp::VecShift64(op) => self.wide_vec_shift64(writer, defined, inst, op),
+            WideOp::Mad64 { signed } => self.wide_mad64(writer, defined, inst, signed),
         }
     }
 
@@ -370,6 +371,8 @@ impl StageEmit<'_> {
         }
         let valid = if exec {
             !inst.writes.is_empty() && inst.writes.iter().all(|(reg, _)| is_exec_reg(*reg))
+        } else if inst.writes.is_empty() && is_null_dst(inst) {
+            true
         } else {
             self.wide_mask_destination(&inst.writes)
         };
@@ -452,13 +455,21 @@ impl StageEmit<'_> {
         offset: usize,
     ) -> Result<u32, ShaderError> {
         let _ = writer;
+        // What the analysis says of the upper lanes, and the zero of `Approximate`, are not
+        // the bits of a mask that was written on its own.
+        let lone = self.may_be_lone_mask(value);
+        let approximate = self.helper_lane_policy == HelperLanePolicy::Approximate;
         match self.unlaunched_masks.wave32_upper.get(&value) {
-            Some(UnlaunchedBits::Zero) => Ok(self.zero),
-            Some(UnlaunchedBits::AllOnes) => self.constant(Ty::U32, u32::MAX, offset),
-            _ if self.helper_lane_policy == HelperLanePolicy::Approximate => Ok(self.zero),
-            _ => Err(ShaderError::Unsupported {
+            Some(UnlaunchedBits::Zero) if !lone => Ok(self.zero),
+            Some(UnlaunchedBits::AllOnes) if !lone => self.constant(Ty::U32, u32::MAX, offset),
+            _ if approximate && !lone => Ok(self.zero),
+            Some(UnlaunchedBits::Unknown) | None if !approximate => Err(ShaderError::Unsupported {
                 offset,
                 what: "unlaunched mask bits",
+            }),
+            _ => Err(ShaderError::Unsupported {
+                offset,
+                what: "raw mask read",
             }),
         }
     }
@@ -483,13 +494,188 @@ impl StageEmit<'_> {
         }
     }
 
+    /// Whether some way to `value`, and whether every way, is a 32-bit write of its register
+    /// alone, so that it is a whole mask and not the high half of a 64-bit write. Phis are
+    /// followed. Wave64 tells the halves apart by the register, so this is wave32 only.
+    fn lone_mask_ways(&self, value: Value) -> (bool, bool) {
+        if self.program.wave64 {
+            return (false, false);
+        }
+        let (mut lone, mut other) = (false, false);
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![Some(value)];
+        while let Some(next) = pending.pop() {
+            let Some(value) = next else {
+                other = true;
+                continue;
+            };
+            if !seen.insert(value) {
+                continue;
+            }
+            let mut defined_here = false;
+            for (bi, block) in self.program.blocks.iter().enumerate() {
+                for phi in block.phis.iter().filter(|phi| phi.value == value) {
+                    defined_here = true;
+                    pending.extend(self.program.phi_sources(bi, phi));
+                }
+                for inst in &block.insts {
+                    let Some(&(Reg::S(register), _)) =
+                        inst.writes.iter().find(|&&(_, out)| out == value)
+                    else {
+                        continue;
+                    };
+                    defined_here = true;
+                    let pair = register % 2 == 1
+                        && inst
+                            .writes
+                            .iter()
+                            .any(|&(reg, _)| reg == Reg::S(register - 1));
+                    if pair || self.mask_high.contains(&value) {
+                        other = true;
+                    } else {
+                        lone = true;
+                    }
+                }
+            }
+            other |= !defined_here;
+        }
+        (lone, lone && !other)
+    }
+
+    /// Whether `value` was written to `vcc_hi` on its own on every way to it.
+    pub(in crate::spirv::emit_stage) fn is_lone_vcc_hi(&self, value: Value) -> bool {
+        self.lone_mask_ways(value).1
+    }
+
+    /// Whether `value`, read as the upper lanes of a pair, may instead be a mask that a
+    /// 32-bit write left in the high register on its own.
+    pub(in crate::spirv::emit_stage) fn may_be_lone_mask(&self, value: Value) -> bool {
+        self.lone_mask_ways(value).0
+    }
+
+    /// Whether a mask operation may drop `value`, the upper dword of one of its source
+    /// pairs: on every way to it, it is the upper half of a 64-bit mask write, is known to be 0,
+    /// or was never written and is not bound by the launch.
+    fn high_half_may_be_dropped(&self, value: Value, register: u8) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            if !seen.insert(value) || self.scalar_const_u32.get(&value) == Some(&0) {
+                continue;
+            }
+            let mut defined_here = false;
+            for (bi, block) in self.program.blocks.iter().enumerate() {
+                for phi in block.phis.iter().filter(|phi| phi.value == value) {
+                    defined_here = true;
+                    pending.extend(self.program.phi_sources(bi, phi).flatten());
+                }
+                for inst in &block.insts {
+                    let Some(&(Reg::S(written), _)) =
+                        inst.writes.iter().find(|&&(_, out)| out == value)
+                    else {
+                        continue;
+                    };
+                    defined_here = true;
+                    let pair = written % 2 == 1
+                        && inst
+                            .writes
+                            .iter()
+                            .any(|&(reg, _)| reg == Reg::S(written - 1));
+                    let mask = self.mask_high.contains(&value) || self.ty(value) == Ty::Bool;
+                    if !(pair && mask) {
+                        return false;
+                    }
+                }
+            }
+            // An input: user data and IDs are values; what the launch left is not.
+            if !defined_here
+                && register < crate::ir::VCC
+                && self.values.contains(&value)
+                && !self.scratch_undef_sgprs.contains(&value)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Under `Approximate` the upper dword of a wave32 mask reads as zero. That stands for
+    /// lanes the wave does not have, not for a value: a 64-bit mask operation is refused
+    /// unless the high register of each source pair is one [`Self::high_half_may_be_dropped`]
+    /// accepts.
+    pub(super) fn check_lone_high_sources(&self, inst: &Inst) -> Result<(), ShaderError> {
+        let name = inst.name();
+        let mask_op = matches!(
+            name,
+            "s_mov_b64"
+                | "s_cmov_b64"
+                | "s_cselect_b64"
+                | "s_not_b64"
+                | "s_wqm_b64"
+                | "s_and_b64"
+                | "s_or_b64"
+                | "s_xor_b64"
+                | "s_andn2_b64"
+                | "s_orn2_b64"
+                | "s_nand_b64"
+                | "s_nor_b64"
+                | "s_xnor_b64"
+        ) || name.ends_with("_saveexec_b64")
+            || name.ends_with("_wrexec_b64");
+        if !mask_op
+            || self.program.wave64
+            || self.helper_lane_policy != HelperLanePolicy::Approximate
+        {
+            return Ok(());
+        }
+        // `s_cmov_b64` keeps its destination where `SCC` is 0.
+        let kept = match &inst.fields {
+            Fields::Sop { dst: Some(dst), .. } if name == "s_cmov_b64" => Some(dst),
+            _ => None,
+        };
+        let pairs = || {
+            operands(inst)
+                .iter()
+                .chain(kept)
+                .filter_map(|operand| match *operand {
+                    Operand::Scalar { code, dwords: 2 } if code != crate::gfx10::NULL => Some(code),
+                    _ => None,
+                })
+        };
+        let is_bool = |code: u8| {
+            inst.read(Reg::S(code))
+                .is_some_and(|value| self.ty(value) == Ty::Bool)
+        };
+        // Integer pairs into an integer destination keep both dwords.
+        let takes_masks = pairs().any(is_bool)
+            || inst
+                .writes
+                .iter()
+                .any(|&(reg, value)| matches!(reg, Reg::S(_)) && self.ty(value) == Ty::Bool);
+        if !takes_masks {
+            return Ok(());
+        }
+        for code in pairs().filter(|&code| !is_exec_reg(Reg::S(code))) {
+            if let Some(high_code) = code.checked_add(1)
+                && let Some(high) = inst.read(Reg::S(high_code))
+                && !self.high_half_may_be_dropped(high, high_code)
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "raw mask read",
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// The source of a 64-bit bit scan as `(lo, hi)` dwords. Both dwords of
     /// an SGPR pair are inspected: `exec` and `vcc` ballot their lane bit
     /// (with `hi` in wave32 taken from `wave32_upper` when written, or 0 for
     /// a `vcc_lo`-only write), while an ordinary pair `s[d:d+1]` materialises
     /// each dword according to its own type and refuses unlaunched partial-wave
     /// or unknown wave32-upper bits.
-    fn wide_scan_source(
+    pub(super) fn wide_scan_source(
         &self,
         writer: &mut Writer,
         defined: &std::collections::HashSet<Value>,
@@ -500,6 +686,9 @@ impl StageEmit<'_> {
         let Operand::Scalar { code, dwords: 2 } = operand else {
             return self.wide_pair(writer, defined, inst, operand);
         };
+        if code == crate::gfx10::NULL {
+            return Ok((self.zero, self.zero));
+        }
         if code == crate::ir::VCC + 1 || code == crate::ir::EXEC + 1 {
             return Err(ShaderError::Unsupported {
                 offset,
@@ -584,7 +773,12 @@ impl StageEmit<'_> {
                     && defined.contains(&high)
                     && !self.program.inputs.iter().any(|&(_, val)| val == high)
                 {
-                    if self.ty(high) == Ty::Bool {
+                    if self.ty(high) == Ty::Bool && self.is_lone_vcc_hi(high) {
+                        self.check_partial_unlaunched(high, offset)?;
+                        let mask =
+                            self.ballot_data_mask(writer, self.slot(high, offset)?, offset)?;
+                        Some(self.ballot_half(writer, mask, 0))
+                    } else if self.ty(high) == Ty::Bool {
                         Some(self.wave32_upper_bits(writer, high, offset)?)
                     } else {
                         Some(self.coerce(writer, self.slot(high, offset)?, self.ty(high), Ty::U32))
@@ -663,7 +857,9 @@ impl StageEmit<'_> {
             }
             (low_ty, Ty::Bool) => {
                 let lo = self.coerce(writer, self.slot(low, offset)?, low_ty, Ty::U32);
-                let hi = if self.mask_high.contains(&high) {
+                let pair_half = self.mask_high.contains(&high)
+                    || high_code == crate::ir::VCC + 1 && !self.is_lone_vcc_hi(high);
+                let hi = if pair_half {
                     if self.program.wave64 {
                         self.check_partial_unlaunched(high, offset)?;
                         let hi_mask =
@@ -732,7 +928,7 @@ impl StageEmit<'_> {
         let name = inst.name();
         let sources = operands(inst);
         let needed = match op {
-            Scalar64::Shift(_) | Scalar64::Bfm => 2,
+            Scalar64::Shift(_) | Scalar64::Bfm | Scalar64::Bfe { .. } => 2,
             _ => 1,
         };
         if sources.len() < needed {
@@ -744,11 +940,14 @@ impl StageEmit<'_> {
             .filter(|(reg, _)| *reg != Reg::Scc)
             .copied()
             .collect();
-        if data.is_empty() {
+        let null_dst = data.is_empty() && is_null_dst(inst);
+        if data.is_empty() && !null_dst {
             return Err(ShaderError::Unsupported { offset, what: name });
         }
-        let exec_dst = matches!(op, Scalar64::Shift(_) | Scalar64::Bfm)
-            && data.len() == 2
+        let exec_dst = matches!(
+            op,
+            Scalar64::Shift(_) | Scalar64::Bfm | Scalar64::BitReplicate | Scalar64::QuadMask
+        ) && data.len() == 2
             && data.iter().any(|&(reg, _)| is_exec_reg(reg))
             && data.iter().all(|&(reg, _)| is_exec_reg(reg));
         if data
@@ -832,6 +1031,60 @@ impl StageEmit<'_> {
                 let (lo, hi) = self.wide_split(writer, mask)?;
                 vec![lo, hi]
             }
+            Scalar64::Bfe { signed } => {
+                let (lo, hi) = self.wide_pair(writer, defined, inst, sources[0])?;
+                let spec = self.operand(writer, defined, sources[1], Ty::U32, inst)?;
+                let val64 = self.wide_join(writer, lo, hi)?;
+                let off = self.wide_u32(writer, OP_BITWISE_AND, spec, c(63)?);
+                let width_hi = self.wide_u32(writer, OP_SHIFT_RIGHT_LOGICAL, spec, c(16)?);
+                let width = self.wide_u32(writer, OP_BITWISE_AND, width_hi, c(0x7F)?);
+                let width_nz = writer.id();
+                writer.op(
+                    OP_EXT_INST,
+                    &[self.u32_type, width_nz, self.glsl, 41, width, self.one],
+                );
+                let raw_end = self.wide_u32(writer, OP_IADD, off, width_nz);
+                let c64 = c(64)?;
+                let end = writer.id();
+                writer.op(
+                    OP_EXT_INST,
+                    &[self.u32_type, end, self.glsl, 38, raw_end, c64],
+                );
+                let left_shift = self.wide_u32(writer, OP_I_SUB, c64, end);
+                let eff_width = self.wide_u32(writer, OP_I_SUB, end, off);
+                let right_shift = self.wide_u32(writer, OP_I_SUB, c64, eff_width);
+                let lsh64 = writer.id();
+                writer.op(OP_U_CONVERT, &[self.u64_type, lsh64, left_shift]);
+                let rsh64 = writer.id();
+                writer.op(OP_U_CONVERT, &[self.u64_type, rsh64, right_shift]);
+                let top64 = writer.id();
+                writer.op(OP_SHIFT_LEFT_LOGICAL, &[self.u64_type, top64, val64, lsh64]);
+                let shr_op = if signed {
+                    OP_SHIFT_RIGHT_ARITHMETIC
+                } else {
+                    OP_SHIFT_RIGHT_LOGICAL
+                };
+                let ext64 = writer.id();
+                writer.op(shr_op, &[self.u64_type, ext64, top64, rsh64]);
+                let is_zero = self.wide_bool(writer, OP_I_EQUAL, width, self.zero);
+                let zero64 = self.wide_u64(0)?;
+                let out64 = writer.id();
+                writer.op(OP_SELECT, &[self.u64_type, out64, is_zero, zero64, ext64]);
+                let (out_lo, out_hi) = self.wide_split(writer, out64)?;
+                vec![out_lo, out_hi]
+            }
+            Scalar64::Bcnt0 => {
+                let (lo, hi) = self.wide_scan_source(writer, defined, inst, sources[0])?;
+                let not_lo = writer.id();
+                writer.op(OP_NOT, &[self.u32_type, not_lo, lo]);
+                let not_hi = writer.id();
+                writer.op(OP_NOT, &[self.u32_type, not_hi, hi]);
+                let low = writer.id();
+                writer.op(OP_BIT_COUNT, &[self.u32_type, low, not_lo]);
+                let high = writer.id();
+                writer.op(OP_BIT_COUNT, &[self.u32_type, high, not_hi]);
+                vec![self.wide_u32(writer, OP_IADD, low, high)]
+            }
             Scalar64::Bcnt1 => {
                 let (lo, hi) = self.wide_scan_source(writer, defined, inst, sources[0])?;
                 let count = |writer: &mut Writer, value: u32| {
@@ -842,6 +1095,28 @@ impl StageEmit<'_> {
                 let low = count(writer, lo);
                 let high = count(writer, hi);
                 vec![self.wide_u32(writer, OP_IADD, low, high)]
+            }
+            Scalar64::Ff0 => {
+                let (lo, hi) = self.wide_scan_source(writer, defined, inst, sources[0])?;
+                let inv_lo = writer.id();
+                writer.op(OP_NOT, &[self.u32_type, inv_lo, lo]);
+                let inv_hi = writer.id();
+                writer.op(OP_NOT, &[self.u32_type, inv_hi, hi]);
+                let lsb = |writer: &mut Writer, value: u32| {
+                    let id = writer.id();
+                    writer.op(
+                        OP_EXT_INST,
+                        &[self.u32_type, id, self.glsl, GLSL_FIND_I_LSB, value],
+                    );
+                    id
+                };
+                let lsb_lo = lsb(writer, inv_lo);
+                let lsb_hi = lsb(writer, inv_hi);
+                let hi_index = self.wide_u32(writer, OP_IADD, lsb_hi, c(32)?);
+                let lo_set = self.wide_bool(writer, OP_I_NOT_EQUAL, inv_lo, self.zero);
+                let hi_set = self.wide_bool(writer, OP_I_NOT_EQUAL, inv_hi, self.zero);
+                let high_or_none = self.wide_select(writer, hi_set, hi_index, c(u32::MAX)?);
+                vec![self.wide_select(writer, lo_set, lsb_lo, high_or_none)]
             }
             Scalar64::Ff1 => {
                 let (lo, hi) = self.wide_scan_source(writer, defined, inst, sources[0])?;
@@ -877,28 +1152,56 @@ impl StageEmit<'_> {
                 };
                 vec![self.wide_leading_zeros(writer, lo, hi, offset)?]
             }
+            Scalar64::BitReplicate => {
+                let src = self.operand_int_or_mask_dword(writer, defined, inst, &sources[0])?;
+                let lo16 = self.wide_u32(writer, OP_BITWISE_AND, src, c(0xFFFF)?);
+                let hi16 = self.wide_u32(writer, OP_SHIFT_RIGHT_LOGICAL, src, c(16)?);
+                let out_lo = self.emit_bitreplicate_16_to_32(writer, lo16, offset)?;
+                let out_hi = self.emit_bitreplicate_16_to_32(writer, hi16, offset)?;
+                vec![out_lo, out_hi]
+            }
+            Scalar64::QuadMask => {
+                let (lo, hi) = self.wide_scan_source(writer, defined, inst, sources[0])?;
+                let q_lo = self.emit_quadmask_u32(writer, lo, offset)?;
+                let q_hi = self.emit_quadmask_u32(writer, hi, offset)?;
+                let q_hi_sh = self.wide_u32(writer, OP_SHIFT_LEFT_LOGICAL, q_hi, c(8)?);
+                let out_lo = self.wide_u32(writer, OP_BITWISE_OR, q_lo, q_hi_sh);
+                vec![out_lo, self.zero]
+            }
         };
         if exec_dst {
             let [lo, hi] = result.as_slice() else {
                 return Err(ShaderError::Unsupported { offset, what: name });
             };
             let bool_res = self.int_pair_bit(writer, *lo, *hi, offset)?;
-            self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
+            if matches!(op, Scalar64::QuadMask) {
+                if let Some(&(_, scc)) = inst.writes.iter().find(|(reg, _)| *reg == Reg::Scc)
+                    && self.live.contains(&scc)
+                {
+                    let flag = self.slot(scc, offset)?;
+                    writer.op(OP_I_NOT_EQUAL, &[self.bool_type, flag, *lo, self.zero]);
+                    defined.insert(scc);
+                }
+            } else {
+                self.write_mask_scc(writer, defined, inst, bool_res, offset)?;
+            }
             for &(_, value) in &data {
                 self.copy_value(writer, value, bool_res, Ty::Bool, offset)?;
                 defined.insert(value);
             }
             return Ok(());
         }
-        if result.len() != data.len() {
-            return Err(ShaderError::Unsupported {
-                offset,
-                what: "64-bit destination",
-            });
-        }
-        for (&(_, value), &id) in data.iter().zip(&result) {
-            self.copy_value(writer, value, id, Ty::U32, offset)?;
-            defined.insert(value);
+        if !null_dst {
+            if result.len() != data.len() {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "64-bit destination",
+                });
+            }
+            for (&(_, value), &id) in data.iter().zip(&result) {
+                self.copy_value(writer, value, id, Ty::U32, offset)?;
+                defined.insert(value);
+            }
         }
         if let Some(scc) = scc {
             let any = if result.len() == 2 {
@@ -927,8 +1230,9 @@ impl StageEmit<'_> {
         Ok(joined)
     }
 
-    /// `v_lshlrev_b64` and `v_lshrrev_b64`: `S1.u64` shifted by `S0.u32 & 63`,
-    /// preserving inactive lanes' old `v[d]` and `v[d + 1]` under EXEC.
+    /// `v_lshlrev_b64`, `v_lshrrev_b64`, and `v_ashrrev_i64`: `S1.64` shifted
+    /// by `S0.u32 & 63`, preserving inactive lanes' old `v[d]` and `v[d + 1]`
+    /// under EXEC.
     fn wide_vec_shift64(
         &self,
         writer: &mut Writer,
@@ -966,10 +1270,117 @@ impl StageEmit<'_> {
                 self.finish_vector(writer, defined, inst, val, res, Ty::U32)?;
             } else {
                 self.copy_value(writer, val, res, Ty::U32, offset)?;
-                self.finish_vector(writer, defined, inst, val, res, Ty::U32)?;
+                defined.insert(val);
             }
         }
         Ok(())
+    }
+
+    /// `v_mad_u64_u32` (VOP3B 0x176) and `v_mad_i64_i32` (VOP3B 0x177),
+    /// AMD RDNA 2 ISA Reference Guide section 12.12:
+    /// `{SDST, D.64} = 64(S0.32) * 64(S1.32) + S2.64`, with optional `clamp`
+    /// saturating unsigned (`u64::MAX`) or signed (`[i64::MIN, i64::MAX]`).
+    fn wide_mad64(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        inst: &Inst,
+        signed: bool,
+    ) -> Result<(), ShaderError> {
+        let offset = inst.machine.offset;
+        let name = inst.name();
+        let sources = operands(inst);
+        if sources.len() < 3 {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        }
+        let s0 = self.operand(writer, defined, sources[0], Ty::U32, inst)?;
+        let s1 = self.operand(writer, defined, sources[1], Ty::U32, inst)?;
+        let (c_lo, c_hi) = self.wide_pair(writer, defined, inst, sources[2])?;
+
+        let vgpr_writes: Vec<(Reg, Value)> = inst
+            .writes
+            .iter()
+            .filter(|(reg, _)| matches!(reg, Reg::V(_)))
+            .copied()
+            .collect();
+        let &[(Reg::V(base), lo_val), (reg1, hi_val)] = vgpr_writes.as_slice() else {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        };
+        if base
+            .checked_add(1)
+            .is_none_or(|hi_reg| reg1 != Reg::V(hi_reg))
+        {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        }
+        let mask_writes: Vec<(Reg, Value)> = inst
+            .writes
+            .iter()
+            .filter(|(reg, _)| !matches!(reg, Reg::V(_)))
+            .copied()
+            .collect();
+        if !mask_writes.is_empty() && !self.wide_mask_destination(&mask_writes) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "carry destination",
+            });
+        }
+
+        let conv = if signed { OP_S_CONVERT } else { OP_U_CONVERT };
+        let a64 = writer.id();
+        writer.op(conv, &[self.u64_type, a64, s0]);
+        let b64 = writer.id();
+        writer.op(conv, &[self.u64_type, b64, s1]);
+        let prod64 = writer.id();
+        writer.op(OP_I_MUL, &[self.u64_type, prod64, a64, b64]);
+        let c64 = self.wide_join(writer, c_lo, c_hi)?;
+        let sum64 = writer.id();
+        writer.op(OP_IADD, &[self.u64_type, sum64, prod64, c64]);
+
+        let (result64, carry) = if signed {
+            let zero64 = self.wide_u64(0)?;
+            let x0 = writer.id();
+            writer.op(OP_BITWISE_XOR, &[self.u64_type, x0, prod64, sum64]);
+            let x1 = writer.id();
+            writer.op(OP_BITWISE_XOR, &[self.u64_type, x1, c64, sum64]);
+            let both = writer.id();
+            writer.op(OP_BITWISE_AND, &[self.u64_type, both, x0, x1]);
+            let ovf = self.wide_bool(writer, OP_S_LESS_THAN, both, zero64);
+            let out64 = if matches!(&inst.fields, Fields::Valu(v) if v.clamp) {
+                let prod_neg = self.wide_bool(writer, OP_S_LESS_THAN, prod64, zero64);
+                let min64 = self.wide_u64(0x8000_0000_0000_0000)?;
+                let max64 = self.wide_u64(0x7FFF_FFFF_FFFF_FFFF)?;
+                let sat = writer.id();
+                writer.op(OP_SELECT, &[self.u64_type, sat, prod_neg, min64, max64]);
+                let clamped = writer.id();
+                writer.op(OP_SELECT, &[self.u64_type, clamped, ovf, sat, sum64]);
+                clamped
+            } else {
+                sum64
+            };
+            (out64, ovf)
+        } else {
+            let carry = self.wide_bool(writer, OP_U_LESS_THAN, sum64, prod64);
+            let out64 = if matches!(&inst.fields, Fields::Valu(v) if v.clamp) {
+                let max64 = self.wide_u64(u64::MAX)?;
+                let clamped = writer.id();
+                writer.op(OP_SELECT, &[self.u64_type, clamped, carry, max64, sum64]);
+                clamped
+            } else {
+                sum64
+            };
+            (out64, carry)
+        };
+
+        let (res_lo, res_hi) = self.wide_split(writer, result64)?;
+        for (val, res) in [(lo_val, res_lo), (hi_val, res_hi)] {
+            if self.uses_exec {
+                self.finish_vector(writer, defined, inst, val, res, Ty::U32)?;
+            } else {
+                self.copy_value(writer, val, res, Ty::U32, offset)?;
+                defined.insert(val);
+            }
+        }
+        self.wide_write_mask(writer, defined, inst, &mask_writes, carry, false)
     }
 
     /// The `(lo, hi)` dwords of a `u64`.

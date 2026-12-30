@@ -10,14 +10,19 @@ mod cfg;
 mod core;
 mod cselect_bool;
 mod dedup_outline;
+mod deviations;
 mod dot;
+mod dot_extra;
 mod dpp_partial;
+mod edge_forms;
 mod efem;
 mod epoch;
+mod f64_ops;
 mod gfx_int_masks;
 mod graphics;
 mod half;
 mod half_export;
+mod half_extra;
 mod half_interp;
 mod half_mixed;
 mod half_split;
@@ -26,20 +31,28 @@ mod heap_image;
 mod heap_waterfall;
 mod helper_lane_policy;
 mod image;
+mod image_addr;
+mod image_atomic_extra;
+mod image_modifiers;
+mod image_sample_grad;
 mod inline_policy;
+mod legacy_form;
 mod lds;
 mod linear_work;
 mod loop_split;
 mod mask_dwords;
 mod mask_flags;
+mod mask_null_entry;
 mod mask_pairs;
 mod masked_gather_load_mip;
 mod maskedsample;
+mod media;
 mod mem_sweep;
 mod memory;
 mod mesh;
 mod movrel;
 mod null_base;
+mod null_reg;
 mod outline_legacy_mul;
 mod outline_typed_load;
 mod pc_rel;
@@ -47,6 +60,7 @@ mod permlane;
 mod pos_outputs;
 mod prune;
 mod root;
+mod scalar_alu;
 mod scc;
 mod setreg;
 mod ssa_opt;
@@ -54,10 +68,12 @@ mod stage;
 mod root_view_limits;
 mod root_view_random;
 mod static_sampler;
+mod sweep_alone;
 mod tbuffer;
 mod vcc_scalar;
 mod wave;
 mod wide;
+mod wide_extra;
 mod wqm_compute;
 mod wqm_side;
 
@@ -1770,6 +1786,33 @@ pub(super) fn eval_mesh_group_subgroups(
     )
 }
 
+thread_local! {
+    /// Whether the evaluator flushes a denormal operand of `Log2`, `Sqrt` and
+    /// `InverseSqrt`, as a device may: both answers have to hold.
+    pub(super) static FLUSH_DENORMAL_OPERANDS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `x` as the device sees an operand: a denormal is its zero when flushing.
+fn operand_f32(bits: u64) -> f32 {
+    let x = f32::from_bits(bits as u32);
+    if x.is_subnormal() && FLUSH_DENORMAL_OPERANDS.get() {
+        0.0f32.copysign(x)
+    } else {
+        x
+    }
+}
+
+/// [`operand_f32`] for `f64`.
+fn operand_f64(bits: u64) -> f64 {
+    let x = f64::from_bits(bits);
+    if x.is_subnormal() && FLUSH_DENORMAL_OPERANDS.get() {
+        0.0f64.copysign(x)
+    } else {
+        x
+    }
+}
+
 fn eval_spirv_inner(
     words: &[u32],
     push: &[u32],
@@ -3477,7 +3520,7 @@ fn eval_spirv_inner(
                     }
                 }
                 112 => {
-                    let u = self.int_lane(locals, a[2], lane).0 as u32;
+                    let u = self.int_lane(locals, a[2], lane).0;
                     let width = self.width(ty);
                     if width == 64 {
                         Val::Int((u as f64).to_bits(), 64)
@@ -3549,9 +3592,14 @@ fn eval_spirv_inner(
                     }
                 }
                 162 | 163 => {
-                    let x = f32::from_bits(self.int_lane(locals, a[2], lane).0 as u32);
-                    let y = f32::from_bits(self.int_lane(locals, a[3], lane).0 as u32);
-                    let unord = x.is_nan() || y.is_nan();
+                    let (a_bits, from) = self.int_lane(locals, a[2], lane);
+                    let (b_bits, _) = self.int_lane(locals, a[3], lane);
+                    let unord = if from == 64 {
+                        f64::from_bits(a_bits).is_nan() || f64::from_bits(b_bits).is_nan()
+                    } else {
+                        f32::from_bits(a_bits as u32).is_nan()
+                            || f32::from_bits(b_bits as u32).is_nan()
+                    };
                     Val::Bool(if op == 162 { !unord } else { unord })
                 }
                 200 => {
@@ -3563,41 +3611,95 @@ fn eval_spirv_inner(
                     let rev = bits.reverse_bits() >> (64 - width);
                     Val::Int(mask(rev, width), width)
                 }
-                // `OpBitFieldInsert` and `OpBitFieldUExtract`.
+                // `OpBitFieldInsert`, `OpBitFieldSExtract`, and `OpBitFieldUExtract`.
                 201 => {
                     let (base, width) = self.int_lane(locals, a[2], lane);
                     let (insert, _) = self.int_lane(locals, a[3], lane);
                     let (at, _) = self.int_lane(locals, a[4], lane);
                     let (count, _) = self.int_lane(locals, a[5], lane);
                     assert!(at + count <= u64::from(width), "bit field past the word");
-                    let field = ((1u64 << count) - 1) << at;
-                    Val::Int((base & !field) | ((insert << at) & field), width)
+                    if count == 0 {
+                        Val::Int(base, width)
+                    } else {
+                        let m = if count >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << count) - 1
+                        };
+                        let field = m << at;
+                        Val::Int(mask((base & !field) | ((insert << at) & field), width), width)
+                    }
+                }
+                202 => {
+                    let (base, width) = self.int_lane(locals, a[2], lane);
+                    let (at, _) = self.int_lane(locals, a[3], lane);
+                    let (count, _) = self.int_lane(locals, a[4], lane);
+                    assert!(at + count <= u64::from(width), "bit field past the word");
+                    if count == 0 {
+                        Val::Int(0, width)
+                    } else {
+                        let extracted = if count >= 64 {
+                            base >> at
+                        } else {
+                            (base >> at) & ((1u64 << count) - 1)
+                        };
+                        let sign_bit = 1u64 << (count - 1);
+                        let sext = if extracted & sign_bit != 0 && count < 64 {
+                            extracted | !((1u64 << count) - 1)
+                        } else {
+                            extracted
+                        };
+                        Val::Int(mask(sext, width), width)
+                    }
                 }
                 203 => {
                     let (base, width) = self.int_lane(locals, a[2], lane);
                     let (at, _) = self.int_lane(locals, a[3], lane);
                     let (count, _) = self.int_lane(locals, a[4], lane);
                     assert!(at + count <= u64::from(width), "bit field past the word");
-                    Val::Int((base >> at) & ((1u64 << count) - 1), width)
+                    let extracted = if count == 0 {
+                        0
+                    } else if count >= 64 {
+                        base >> at
+                    } else {
+                        (base >> at) & ((1u64 << count) - 1)
+                    };
+                    Val::Int(mask(extracted, width), width)
                 }
-                // `OpSDot` and `OpSDotAccSat` of two packed 4x8 words.
-                4450 | 4453 => {
+                // `OpSDot`, `OpUDot`, `OpSDotAccSat`, and `OpUDotAccSat` of two packed 4x8 words.
+                4450 | 4451 | 4453 | 4454 => {
                     let (x, width) = self.int_lane(locals, a[2], lane);
                     let (y, _) = self.int_lane(locals, a[3], lane);
                     assert_eq!((width, a.last()), (32, Some(&0)), "packed 4x8 only");
-                    let dot: i64 = (0..4)
-                        .map(|k| {
-                            i64::from((x >> (8 * k)) as u8 as i8)
-                                * i64::from((y >> (8 * k)) as u8 as i8)
-                        })
-                        .sum();
-                    let sum = if op == 4453 {
-                        let (old, _) = self.int_lane(locals, a[4], lane);
-                        (dot as i32).saturating_add(old as u32 as i32)
+                    let unsigned = matches!(op, 4451 | 4454);
+                    let sum: u32 = if unsigned {
+                        let dot: u32 = (0..4)
+                            .map(|k| {
+                                u32::from((x >> (8 * k)) as u8) * u32::from((y >> (8 * k)) as u8)
+                            })
+                            .sum();
+                        if op == 4454 {
+                            let (old, _) = self.int_lane(locals, a[4], lane);
+                            dot.saturating_add(old as u32)
+                        } else {
+                            dot
+                        }
                     } else {
-                        dot as i32
+                        let dot: i64 = (0..4)
+                            .map(|k| {
+                                i64::from((x >> (8 * k)) as u8 as i8)
+                                    * i64::from((y >> (8 * k)) as u8 as i8)
+                            })
+                            .sum();
+                        let s = if op == 4453 {
+                            let (old, _) = self.int_lane(locals, a[4], lane);
+                            (dot as i32).saturating_add(old as u32 as i32)
+                        } else {
+                            dot as i32
+                        };
+                        s as u32
                     };
-                    Val::Int(u64::from(sum as u32), width)
+                    Val::Int(u64::from(sum), width)
                 }
                 205 => {
                     let width = self.width(ty);
@@ -3659,23 +3761,45 @@ fn eval_spirv_inner(
                     })
                 }
                 180..=191 => {
-                    let x = f32::from_bits(self.int_lane(locals, a[2], lane).0 as u32);
-                    let y = f32::from_bits(self.int_lane(locals, a[3], lane).0 as u32);
-                    let unord = x.is_nan() || y.is_nan();
-                    Val::Bool(match op {
-                        180 => x == y,
-                        181 => x == y || unord,
-                        182 => !unord && x != y,
-                        183 => x != y,
-                        184 => x < y,
-                        185 => x < y || unord,
-                        186 => x > y,
-                        187 => x > y || unord,
-                        188 => x <= y,
-                        189 => x <= y || unord,
-                        190 => x >= y,
-                        _ => x >= y || unord,
-                    })
+                    let (a_bits, from) = self.int_lane(locals, a[2], lane);
+                    let (b_bits, _) = self.int_lane(locals, a[3], lane);
+                    if from == 64 {
+                        let x = f64::from_bits(a_bits);
+                        let y = f64::from_bits(b_bits);
+                        let unord = x.is_nan() || y.is_nan();
+                        Val::Bool(match op {
+                            180 => x == y,
+                            181 => x == y || unord,
+                            182 => !unord && x != y,
+                            183 => x != y,
+                            184 => x < y,
+                            185 => x < y || unord,
+                            186 => x > y,
+                            187 => x > y || unord,
+                            188 => x <= y,
+                            189 => x <= y || unord,
+                            190 => x >= y,
+                            _ => x >= y || unord,
+                        })
+                    } else {
+                        let x = f32::from_bits(a_bits as u32);
+                        let y = f32::from_bits(b_bits as u32);
+                        let unord = x.is_nan() || y.is_nan();
+                        Val::Bool(match op {
+                            180 => x == y,
+                            181 => x == y || unord,
+                            182 => !unord && x != y,
+                            183 => x != y,
+                            184 => x < y,
+                            185 => x < y || unord,
+                            186 => x > y,
+                            187 => x > y || unord,
+                            188 => x <= y,
+                            189 => x <= y || unord,
+                            190 => x >= y,
+                            _ => x >= y || unord,
+                        })
+                    }
                 }
                 164..=167 => {
                     let (x, y) = (
@@ -3699,7 +3823,7 @@ fn eval_spirv_inner(
                 }
                 12 => match a[3] {
                     4 => {
-                        let (bits, width) = self.int(locals, a[4]);
+                        let (bits, width) = self.int_lane(locals, a[4], lane);
                         if width == 64 {
                             Val::Int(bits & 0x7FFF_FFFF_FFFF_FFFF, 64)
                         } else {
@@ -3707,48 +3831,48 @@ fn eval_spirv_inner(
                         }
                     }
                     5 => {
-                        let bits = self.int(locals, a[4]).0 as u32;
+                        let bits = self.int_lane(locals, a[4], lane).0 as u32;
                         Val::Int(u64::from((bits as i32).wrapping_abs() as u32), 32)
                     }
                     2 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
                             Val::Int(x.round_ties_even().to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
                             Val::Int(u64::from(x.round_ties_even().to_bits()), 32)
                         }
                     }
                     3 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
                             Val::Int(x.trunc().to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
                             Val::Int(u64::from(x.trunc().to_bits()), 32)
                         }
                     }
                     8 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
                             Val::Int(x.floor().to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
                             Val::Int(u64::from(x.floor().to_bits()), 32)
                         }
                     }
                     9 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
                             Val::Int(x.ceil().to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
                             Val::Int(u64::from(x.ceil().to_bits()), 32)
                         }
                     }
                     38 | 39 | 41 | 42 => {
-                        let x = self.int(locals, a[4]).0 as u32;
-                        let y = self.int(locals, a[5]).0 as u32;
+                        let x = self.int_lane(locals, a[4], lane).0 as u32;
+                        let y = self.int_lane(locals, a[5], lane).0 as u32;
                         let res = match a[3] {
                             38 => x.min(y),
                             39 => (x as i32).min(y as i32) as u32,
@@ -3758,12 +3882,12 @@ fn eval_spirv_inner(
                         Val::Int(u64::from(res), 32)
                     }
                     73 => {
-                        let x = self.int(locals, a[4]).0 as u32;
+                        let x = self.int_lane(locals, a[4], lane).0 as u32;
                         let res = if x == 0 { u32::MAX } else { x.trailing_zeros() };
                         Val::Int(u64::from(res), 32)
                     }
                     74 => {
-                        let x = self.int(locals, a[4]).0 as u32;
+                        let x = self.int_lane(locals, a[4], lane).0 as u32;
                         let res = if x == 0 || x == u32::MAX {
                             u32::MAX
                         } else {
@@ -3773,7 +3897,7 @@ fn eval_spirv_inner(
                         Val::Int(u64::from(res), 32)
                     }
                     75 => {
-                        let x = self.int(locals, a[4]).0 as u32;
+                        let x = self.int_lane(locals, a[4], lane).0 as u32;
                         let res = if x == 0 {
                             u32::MAX
                         } else {
@@ -3783,51 +3907,51 @@ fn eval_spirv_inner(
                     }
                     10 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
                             Val::Int((x - x.floor()).to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
                             Val::Int(u64::from((x - x.floor()).to_bits()), 32)
                         }
                     }
                     13 => {
-                        let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                        let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
                         Val::Int(u64::from(x.sin().to_bits()), 32)
                     }
                     14 => {
-                        let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                        let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
                         Val::Int(u64::from(x.cos().to_bits()), 32)
                     }
                     29 => {
-                        let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                        let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
                         Val::Int(u64::from(x.exp2().to_bits()), 32)
                     }
                     30 => {
-                        let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                        let x = operand_f32(self.int_lane(locals, a[4], lane).0);
                         Val::Int(u64::from(x.log2().to_bits()), 32)
                     }
                     31 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
+                            let x = operand_f64(self.int_lane(locals, a[4], lane).0);
                             Val::Int(x.sqrt().to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                            let x = operand_f32(self.int_lane(locals, a[4], lane).0);
                             Val::Int(u64::from(x.sqrt().to_bits()), 32)
                         }
                     }
                     32 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
+                            let x = operand_f64(self.int_lane(locals, a[4], lane).0);
                             Val::Int((1.0f64 / x.sqrt()).to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
+                            let x = operand_f32(self.int_lane(locals, a[4], lane).0);
                             Val::Int(u64::from((1.0f32 / x.sqrt()).to_bits()), 32)
                         }
                     }
                     37 | 79 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
-                            let y = f64::from_bits(self.int(locals, a[5]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
+                            let y = f64::from_bits(self.int_lane(locals, a[5], lane).0);
                             let res = if x.is_nan() {
                                 y
                             } else if y.is_nan() {
@@ -3837,8 +3961,8 @@ fn eval_spirv_inner(
                             };
                             Val::Int(res.to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
-                            let y = f32::from_bits(self.int(locals, a[5]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
+                            let y = f32::from_bits(self.int_lane(locals, a[5], lane).0 as u32);
                             let res = if x.is_nan() {
                                 y
                             } else if y.is_nan() {
@@ -3851,8 +3975,8 @@ fn eval_spirv_inner(
                     }
                     40 | 80 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
-                            let y = f64::from_bits(self.int(locals, a[5]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
+                            let y = f64::from_bits(self.int_lane(locals, a[5], lane).0);
                             let res = if x.is_nan() {
                                 y
                             } else if y.is_nan() {
@@ -3862,8 +3986,8 @@ fn eval_spirv_inner(
                             };
                             Val::Int(res.to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
-                            let y = f32::from_bits(self.int(locals, a[5]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
+                            let y = f32::from_bits(self.int_lane(locals, a[5], lane).0 as u32);
                             let res = if x.is_nan() {
                                 y
                             } else if y.is_nan() {
@@ -3876,27 +4000,27 @@ fn eval_spirv_inner(
                     }
                     43 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
-                            let min = f64::from_bits(self.int(locals, a[5]).0);
-                            let max = f64::from_bits(self.int(locals, a[6]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
+                            let min = f64::from_bits(self.int_lane(locals, a[5], lane).0);
+                            let max = f64::from_bits(self.int_lane(locals, a[6], lane).0);
                             Val::Int(x.clamp(min, max).to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
-                            let min = f32::from_bits(self.int(locals, a[5]).0 as u32);
-                            let max = f32::from_bits(self.int(locals, a[6]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
+                            let min = f32::from_bits(self.int_lane(locals, a[5], lane).0 as u32);
+                            let max = f32::from_bits(self.int_lane(locals, a[6], lane).0 as u32);
                             Val::Int(u64::from(x.clamp(min, max).to_bits()), 32)
                         }
                     }
                     50 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int(locals, a[4]).0);
-                            let y = f64::from_bits(self.int(locals, a[5]).0);
-                            let z = f64::from_bits(self.int(locals, a[6]).0);
+                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
+                            let y = f64::from_bits(self.int_lane(locals, a[5], lane).0);
+                            let z = f64::from_bits(self.int_lane(locals, a[6], lane).0);
                             Val::Int(x.mul_add(y, z).to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int(locals, a[4]).0 as u32);
-                            let y = f32::from_bits(self.int(locals, a[5]).0 as u32);
-                            let z = f32::from_bits(self.int(locals, a[6]).0 as u32);
+                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
+                            let y = f32::from_bits(self.int_lane(locals, a[5], lane).0 as u32);
+                            let z = f32::from_bits(self.int_lane(locals, a[6], lane).0 as u32);
                             Val::Int(u64::from(x.mul_add(y, z).to_bits()), 32)
                         }
                     }
@@ -3916,7 +4040,7 @@ fn eval_spirv_inner(
                                 s | ((e + 112) << 23) | (m << 13)
                             }
                         };
-                        let bits = self.int(locals, a[4]).0 as u32;
+                        let bits = self.int_lane(locals, a[4], lane).0 as u32;
                         Val::Comp(vec![
                             Val::Int(u64::from(f16_bits(bits & 0xFFFF)), 32),
                             Val::Int(u64::from(f16_bits(bits >> 16)), 32),

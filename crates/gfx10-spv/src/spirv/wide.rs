@@ -49,12 +49,22 @@ pub(super) enum Scalar64 {
     Shift(u32),
     /// `s_bfm_b64`.
     Bfm,
+    /// `s_bfe_u64` (`signed: false`) and `s_bfe_i64` (`signed: true`).
+    Bfe { signed: bool },
+    /// `s_bcnt0_i32_b64`.
+    Bcnt0,
     /// `s_bcnt1_i32_b64`.
     Bcnt1,
+    /// `s_ff0_i32_b64`.
+    Ff0,
     /// `s_ff1_i32_b64`.
     Ff1,
     /// `s_flbit_i32_b64` (`signed: false`) and `s_flbit_i32_i64`.
     Flbit { signed: bool },
+    /// `s_bitreplicate_b64_b32`.
+    BitReplicate,
+    /// `s_quadmask_b64`.
+    QuadMask,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,8 +81,14 @@ pub(super) enum WideOp {
     Scalar(Scalar64),
     /// Vector 64-bit shift with the amount first: `v_lshlrev_b64` is
     /// `OP_SHIFT_LEFT_LOGICAL` (196), `v_lshrrev_b64`
-    /// `OP_SHIFT_RIGHT_LOGICAL` (194).
+    /// `OP_SHIFT_RIGHT_LOGICAL` (194), and `v_ashrrev_i64`
+    /// `OP_SHIFT_RIGHT_ARITHMETIC` (195).
     VecShift64(u32),
+    /// VOP3B `v_mad_u64_u32` (0x176) and `v_mad_i64_i32` (0x177):
+    /// `{SDST, D.64} = 64(S0.32) * 64(S1.32) + S2.64`.
+    Mad64 {
+        signed: bool,
+    },
 }
 
 pub(super) fn wide_op(name: &str) -> Option<WideOp> {
@@ -89,12 +105,21 @@ pub(super) fn wide_op(name: &str) -> Option<WideOp> {
         "s_lshr_b64" => return scalar(Scalar64::Shift(194)),
         "s_ashr_i64" => return scalar(Scalar64::Shift(195)),
         "s_bfm_b64" => return scalar(Scalar64::Bfm),
+        "s_bfe_u64" => return scalar(Scalar64::Bfe { signed: false }),
+        "s_bfe_i64" => return scalar(Scalar64::Bfe { signed: true }),
+        "s_bcnt0_i32_b64" => return scalar(Scalar64::Bcnt0),
         "s_bcnt1_i32_b64" => return scalar(Scalar64::Bcnt1),
+        "s_ff0_i32_b64" => return scalar(Scalar64::Ff0),
         "s_ff1_i32_b64" => return scalar(Scalar64::Ff1),
         "s_flbit_i32_b64" => return scalar(Scalar64::Flbit { signed: false }),
         "s_flbit_i32_i64" => return scalar(Scalar64::Flbit { signed: true }),
+        "s_bitreplicate_b64_b32" => return scalar(Scalar64::BitReplicate),
+        "s_quadmask_b64" => return scalar(Scalar64::QuadMask),
         "v_lshlrev_b64" => return Some(WideOp::VecShift64(196)),
         "v_lshrrev_b64" => return Some(WideOp::VecShift64(194)),
+        "v_ashrrev_i64" => return Some(WideOp::VecShift64(195)),
+        "v_mad_u64_u32" => return Some(WideOp::Mad64 { signed: false }),
+        "v_mad_i64_i32" => return Some(WideOp::Mad64 { signed: true }),
         _ => {}
     }
     let (exec, rest) = if let Some(rest) = name.strip_prefix("v_cmpx_") {
@@ -135,6 +160,10 @@ pub(super) fn inline_int64(operand: &Operand) -> Option<(u32, u32)> {
     let lo = match *operand {
         Operand::Const(code @ 128..=192) => u32::from(code) - 128,
         Operand::Const(code @ 193..=208) => (-(i32::from(code) - 192)) as u32,
+        Operand::Scalar {
+            code: crate::gfx10::NULL,
+            ..
+        } => return Some((0, 0)),
         _ => return None,
     };
     Some((lo, ((lo as i32) >> 31) as u32))
@@ -152,7 +181,7 @@ pub(super) fn wide_unsupported_modifier(inst: &Inst) -> bool {
         return false;
     };
     let op = wide_op(inst.name());
-    let is_carry = matches!(op, Some(WideOp::Carry { .. }));
+    let clamp_ok = matches!(op, Some(WideOp::Carry { .. } | WideOp::Mad64 { .. }));
     let is_vop2_carry_in = matches!(op, Some(WideOp::Carry { carry_in: true, .. }))
         && inst.machine.encoding == crate::gfx10::Encoding::Vop2;
     if v.dpp.is_some() {
@@ -198,7 +227,7 @@ pub(super) fn wide_unsupported_modifier(inst: &Inst) -> bool {
         || v.neg_hi != 0
         || v.opsel != 0
         || v.opsel_hi != 0
-        || (v.clamp && !is_carry)
+        || (v.clamp && !clamp_ok)
         || v.omod != 0
 }
 
@@ -256,9 +285,44 @@ pub(super) fn wide_literals(
                     u32s.push(63);
                     u64s.extend([1, 32]);
                 }
-                Scalar64::Bcnt1 => {}
-                Scalar64::Ff1 | Scalar64::Flbit { .. } => {
+                Scalar64::Bfe { .. } => {
+                    u32s.extend([1, 16, 63, 64, 0x7F]);
+                    u64s.extend([0, 32]);
+                }
+                Scalar64::Bcnt0 | Scalar64::Bcnt1 => {}
+                Scalar64::Ff0 | Scalar64::Ff1 | Scalar64::Flbit { .. } => {
                     u32s.extend([31, 32, 63]);
+                }
+                Scalar64::BitReplicate => {
+                    if let Some(bits) = sources.first().and_then(super::inline_bits) {
+                        u32s.push(bits);
+                    }
+                    u32s.extend([
+                        1,
+                        2,
+                        4,
+                        8,
+                        16,
+                        0xFFFF,
+                        0x00FF_00FF,
+                        0x0F0F_0F0F,
+                        0x3333_3333,
+                        0x5555_5555,
+                    ]);
+                }
+                Scalar64::QuadMask => {
+                    u32s.extend([
+                        1,
+                        2,
+                        3,
+                        6,
+                        8,
+                        12,
+                        0xFF,
+                        0x1111_1111,
+                        0x0303_0303,
+                        0x000F_000F,
+                    ]);
                 }
             }
         }
@@ -272,6 +336,25 @@ pub(super) fn wide_literals(
             u32s.push(63);
             u64s.push(32);
         }
+        WideOp::Mad64 { signed } => {
+            for source in sources.iter().take(2) {
+                if let Some(bits) = super::inline_bits(source) {
+                    u32s.push(bits);
+                }
+            }
+            if let Some((lo, hi)) = sources.get(2).and_then(inline_int64) {
+                u32s.extend([lo, hi]);
+            }
+            u64s.push(32);
+            if signed {
+                u64s.push(0);
+                if matches!(&inst.fields, Fields::Valu(v) if v.clamp) {
+                    u64s.extend([0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF]);
+                }
+            } else if matches!(&inst.fields, Fields::Valu(v) if v.clamp) {
+                u64s.push(u64::MAX);
+            }
+        }
     }
 }
 
@@ -279,11 +362,11 @@ pub(super) fn wide_literals(
 /// mask is one boolean per invocation, every data dword is `u32`.
 pub(super) fn wide_result_type(name: &str, reg: Reg) -> Ty {
     match wide_op(name) {
-        Some(WideOp::Carry { .. }) if matches!(reg, Reg::S(_)) => Ty::Bool,
+        Some(WideOp::Carry { .. } | WideOp::Mad64 { .. }) if matches!(reg, Reg::S(_)) => Ty::Bool,
         Some(WideOp::Cmp64 { .. }) => Ty::Bool,
-        Some(WideOp::Scalar(Scalar64::Shift(_) | Scalar64::Bfm)) if super::is_exec_reg(reg) => {
-            Ty::Bool
-        }
+        Some(WideOp::Scalar(
+            Scalar64::Shift(_) | Scalar64::Bfm | Scalar64::BitReplicate | Scalar64::QuadMask,
+        )) if super::is_exec_reg(reg) => Ty::Bool,
         _ if reg == Reg::Scc => Ty::Bool,
         _ => Ty::U32,
     }
@@ -295,12 +378,21 @@ pub(super) fn is_mask_bitscan(name: &str) -> bool {
     matches!(
         wide_op(name),
         Some(WideOp::Scalar(
-            Scalar64::Bcnt1 | Scalar64::Ff1 | Scalar64::Flbit { .. }
+            Scalar64::Bcnt0
+                | Scalar64::Bcnt1
+                | Scalar64::Ff0
+                | Scalar64::Ff1
+                | Scalar64::Flbit { .. }
+                | Scalar64::QuadMask
         ))
     )
 }
 
-/// The vector carry / borrow opcodes, whose SDST is a lane mask.
+/// The vector carry / borrow opcodes (and VOP3B 64-bit MADs), whose SDST is
+/// a lane mask.
 pub(super) fn is_carry_op(name: &str) -> bool {
-    matches!(wide_op(name), Some(WideOp::Carry { .. }))
+    matches!(
+        wide_op(name),
+        Some(WideOp::Carry { .. } | WideOp::Mad64 { .. })
+    )
 }

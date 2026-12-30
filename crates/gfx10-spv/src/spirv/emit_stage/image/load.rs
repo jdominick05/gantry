@@ -44,6 +44,7 @@ impl StageEmit<'_> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -55,7 +56,9 @@ impl StageEmit<'_> {
                 what: image_dim_refusal(*dim),
             });
         };
-        check_image_common_flags(*dmask, true, *r128, *d16, true, *tfe, *lwe, offset)?;
+        check_image_common_flags(
+            *dmask, true, *r128, *d16, true, *tfe, *lwe, cache.slc, offset,
+        )?;
         // The descriptor load and the fetch run for the whole wave, so a
         // narrowed EXEC would let masked-off lanes touch a descriptor they did
         // not select. It is accepted only when every descriptor word is
@@ -261,6 +264,7 @@ impl StageEmit<'_> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -272,7 +276,9 @@ impl StageEmit<'_> {
                 what: image_dim_refusal(*dim),
             });
         };
-        check_image_common_flags(*dmask, true, *r128, *d16, true, *tfe, *lwe, offset)?;
+        check_image_common_flags(
+            *dmask, true, *r128, *d16, true, *tfe, *lwe, cache.slc, offset,
+        )?;
         // RFC 0013 section 11.4: `image_load_mip` clamps coordinates and mip
         // level in `load_mip_helpers` and writes EXEC-selected destination
         // channels, so it is accepted under a narrowed EXEC when its resource

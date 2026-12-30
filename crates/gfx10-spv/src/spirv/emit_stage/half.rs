@@ -152,6 +152,27 @@ impl StageEmit<'_> {
                 let half = self.f16_lane(writer, defined, inst, op, false, mods, None)?;
                 write_scalar_half(writer, half, None)?
             }
+            HalfOp::FmaLit => {
+                let half = self.f16_lane(writer, defined, inst, F16Op::Fma, false, mods, None)?;
+                write_scalar_half(writer, half, None)?
+            }
+            HalfOp::Ldexp => {
+                let h0 = self.src_half(writer, defined, inst, 0, false)?;
+                let h1 = self.src_half(writer, defined, inst, 1, false)?;
+                let half = self.f16_ldexp_value(writer, inst, h0, h1, mods)?;
+                write_scalar_half(writer, half, None)?
+            }
+            HalfOp::FrexpMant | HalfOp::FrexpExp => {
+                let h0 = self.src_half(writer, defined, inst, 0, false)?;
+                let half =
+                    self.f16_frexp_value(writer, inst, h0, matches!(op, HalfOp::FrexpExp), mods)?;
+                write_scalar_half(writer, half, None)?
+            }
+            HalfOp::CvtNorm { signed } => {
+                let h0 = self.src_half(writer, defined, inst, 0, false)?;
+                let half = self.f16_cvt_norm_value(writer, inst, h0, signed)?;
+                write_scalar_half(writer, half, None)?
+            }
             HalfOp::Fmac => {
                 // RDNA2 §6.2.5 / §12.19.2: `v_fmac_f16` is not OPSEL-capable
                 // and has no SDWA encoding; it always accumulates into `D.lo`
@@ -328,11 +349,118 @@ impl StageEmit<'_> {
                 let half = self.cvt_int_half(writer, inst, src0, signed)?;
                 self.insert_half(writer, old, half, false, offset)
             }
+            HalfOp::Ldexp => {
+                let h1 = self.src_half(writer, defined, inst, 1, false)?;
+                let half = self.f16_ldexp_value(writer, inst, src0, h1, mods)?;
+                self.insert_half(writer, old, half, false, offset)
+            }
+            HalfOp::FrexpMant | HalfOp::FrexpExp => {
+                let half =
+                    self.f16_frexp_value(writer, inst, src0, matches!(op, HalfOp::FrexpExp), mods)?;
+                self.insert_half(writer, old, half, false, offset)
+            }
+            HalfOp::CvtNorm { signed } => {
+                let half = self.f16_cvt_norm_value(writer, inst, src0, signed)?;
+                self.insert_half(writer, old, half, false, offset)
+            }
             _ => Err(ShaderError::Unsupported {
                 offset,
                 what: "valu dpp",
             }),
         }
+    }
+
+    fn f16_ldexp_value(
+        &self,
+        writer: &mut Writer,
+        inst: &Inst,
+        h0_raw: u32,
+        h1_raw: u32,
+        mods: OutMods,
+    ) -> Result<u32, ShaderError> {
+        let offset = inst.machine.offset;
+        let Fields::Valu(value) = &inst.fields else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "16-bit source",
+            });
+        };
+        let h0 = self.apply_f16_abs_neg(
+            writer,
+            h0_raw,
+            value.abs & 1 != 0,
+            value.neg & 1 != 0,
+            offset,
+        )?;
+        let h16 = self.mask16(writer, h0, offset)?;
+        let exp = self.extend16(writer, h1_raw, true, offset)?;
+        let exact = self.f16_ldexp_exact(writer, h16, exp, offset)?;
+        if mods.omod != 0 {
+            let f = self.half_to_f32(writer, exact, false, offset)?;
+            self.f16_out(writer, f, mods, offset)
+        } else if mods.clamp {
+            self.clamp_f16_bits(writer, exact, offset)
+        } else {
+            Ok(exact)
+        }
+    }
+
+    fn f16_frexp_value(
+        &self,
+        writer: &mut Writer,
+        inst: &Inst,
+        h0_raw: u32,
+        exp: bool,
+        mods: OutMods,
+    ) -> Result<u32, ShaderError> {
+        let offset = inst.machine.offset;
+        let Fields::Valu(value) = &inst.fields else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "16-bit source",
+            });
+        };
+        let h0 = self.apply_f16_abs_neg(
+            writer,
+            h0_raw,
+            value.abs & 1 != 0,
+            value.neg & 1 != 0,
+            offset,
+        )?;
+        let h16 = self.mask16(writer, h0, offset)?;
+        let (mant, exp_val) = self.frexp_parts_f16(writer, h16, offset)?;
+        if exp {
+            Ok(exp_val)
+        } else if mods.clamp {
+            self.clamp_f16_bits(writer, mant, offset)
+        } else {
+            Ok(mant)
+        }
+    }
+
+    fn f16_cvt_norm_value(
+        &self,
+        writer: &mut Writer,
+        inst: &Inst,
+        h0_raw: u32,
+        signed: bool,
+    ) -> Result<u32, ShaderError> {
+        let offset = inst.machine.offset;
+        let Fields::Valu(value) = &inst.fields else {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "16-bit source",
+            });
+        };
+        let h0 = self.apply_f16_abs_neg(
+            writer,
+            h0_raw,
+            value.abs & 1 != 0,
+            value.neg & 1 != 0,
+            offset,
+        )?;
+        let f = self.half_to_f32(writer, h0, false, offset)?;
+        self.norm16(writer, f, signed, offset)
     }
 
     fn f16_scalar_unary(
@@ -603,7 +731,14 @@ impl StageEmit<'_> {
                 (_, false) => self.constant(Ty::U32, half, offset),
                 (Operand::Literal(bits), true) => self.constant(Ty::U32, bits >> 16, offset),
                 (Operand::Const(193..=208), true) => self.constant(Ty::U32, 0xFFFF, offset),
-                (Operand::Const(_), true) => self.constant(Ty::U32, 0, offset),
+                (Operand::Const(_), true)
+                | (
+                    Operand::Scalar {
+                        code: crate::gfx10::NULL,
+                        ..
+                    },
+                    true,
+                ) => self.constant(Ty::U32, 0, offset),
                 _ => Err(ShaderError::Unsupported {
                     offset,
                     what: "16-bit constant high half",

@@ -36,11 +36,12 @@ pub(super) struct ReservedHeader {
     pub(super) uint_unknown_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT],
     pub(super) sint_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT],
     pub(super) atomic_vars: [Option<u32>; ImageShape::COUNT],
-    pub(super) atomic_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
+    pub(super) atomic_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     pub(super) atomic64_vars: [Option<u32>; ImageShape::COUNT],
-    pub(super) atomic64_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
+    pub(super) atomic64_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
     pub(super) legacy_mul_product: Option<u32>,
+    pub(super) legacy_products: BTreeMap<(usize, usize), u32>,
     pub(super) bvh_no_contraction: Option<bvh::BvhNoContractionIds>,
     pub(super) bvh_va_hook_fn: Option<u32>,
     pub(super) bvh_sample_state_var: Option<u32>,
@@ -108,8 +109,8 @@ pub(super) fn reserve_and_write_header(
     let mut uses_atomic = [false; ImageShape::COUNT];
     let mut uses_atomic64 = [false; ImageShape::COUNT];
     let mut storage_slots: BTreeSet<u32> = BTreeSet::new();
-    let mut atomic_ops: BTreeMap<(usize, u32), ImageAtomicSpec> = BTreeMap::new();
-    let mut atomic64_ops: BTreeMap<(usize, u32), ImageAtomicSpec> = BTreeMap::new();
+    let mut atomic_ops: BTreeMap<(usize, ImageAtomicOp), ImageAtomicSpec> = BTreeMap::new();
+    let mut atomic64_ops: BTreeMap<(usize, ImageAtomicOp), ImageAtomicSpec> = BTreeMap::new();
     let mut cube_resinfo_sites: BTreeMap<(usize, usize), Option<u32>> = BTreeMap::new();
     let mut cube_sample_sites: BTreeMap<(usize, usize), CubeSampleHelperKey> = BTreeMap::new();
     let mut cube_samples: BTreeMap<CubeSampleHelperKey, CubeSampleIds> = BTreeMap::new();
@@ -266,7 +267,7 @@ pub(super) fn reserve_and_write_header(
                         || (spec.compare_exchange && *dmask == 0xF);
                     if wide {
                         uses_atomic64[shape.index()] = true;
-                        atomic64_ops.insert((shape.index(), spec.spirv_op), spec);
+                        atomic64_ops.insert((shape.index(), spec.op), spec);
                         if let Operand::Scalar { code, .. } = rsrc
                             && let Some(slot64) = code
                                 .checked_add(7)
@@ -277,7 +278,7 @@ pub(super) fn reserve_and_write_header(
                         }
                     } else {
                         uses_atomic[shape.index()] = true;
-                        atomic_ops.insert((shape.index(), spec.spirv_op), spec);
+                        atomic_ops.insert((shape.index(), spec.op), spec);
                     }
                     if let Some(slot) = rsrc_slot {
                         storage_slots.insert(slot);
@@ -367,7 +368,9 @@ pub(super) fn reserve_and_write_header(
                         MimgOp::Sample(m) | MimgOp::Gather4(m) if m.compare
                     );
                     let gather_comp = if matches!(mimg, MimgOp::Gather4(m) if !m.compare) {
-                        dmask.trailing_zeros() as i32
+                        // An empty `dmask` is refused where the site is
+                        // emitted; the helper still needs a component.
+                        dmask.trailing_zeros().min(3) as i32
                     } else {
                         0
                     };
@@ -387,7 +390,7 @@ pub(super) fn reserve_and_write_header(
                             sample_sampler_slots.insert(slot);
                         }
                         let key = CubeSampleHelperKey {
-                            op: mimg,
+                            op: mimg.helper_key(),
                             gather_comp,
                         };
                         cube_sample_sites.insert((block_index, inst_index), key);
@@ -444,7 +447,7 @@ pub(super) fn reserve_and_write_header(
                         };
                         let key = SampleHelperKey {
                             shape,
-                            op: mimg,
+                            op: mimg.helper_key(),
                             gather4_4tap,
                             gather_comp,
                             unorm: *unorm,
@@ -572,11 +575,11 @@ pub(super) fn reserve_and_write_header(
         });
     let atomic_vars: [Option<u32>; ImageShape::COUNT] =
         std::array::from_fn(|i| (uses_storage[i] || uses_atomic[i]).then(|| writer.id()));
-    let atomic_fns: BTreeMap<(usize, u32), AtomicImageFnIds> = atomic_ops
+    let atomic_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds> = atomic_ops
         .into_iter()
-        .map(|((shape_idx, spirv_op), spec)| {
+        .map(|((shape_idx, op), spec)| {
             (
-                (shape_idx, spirv_op),
+                (shape_idx, op),
                 AtomicImageFnIds {
                     function: writer.id(),
                     function_type: writer.id(),
@@ -589,11 +592,11 @@ pub(super) fn reserve_and_write_header(
         .collect();
     let atomic64_vars: [Option<u32>; ImageShape::COUNT] =
         std::array::from_fn(|i| uses_atomic64[i].then(|| writer.id()));
-    let atomic64_fns: BTreeMap<(usize, u32), AtomicImageFnIds> = atomic64_ops
+    let atomic64_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds> = atomic64_ops
         .into_iter()
-        .map(|((shape_idx, spirv_op), spec)| {
+        .map(|((shape_idx, op), spec)| {
             (
-                (shape_idx, spirv_op),
+                (shape_idx, op),
                 AtomicImageFnIds {
                     function: writer.id(),
                     function_type: writer.id(),
@@ -605,33 +608,39 @@ pub(super) fn reserve_and_write_header(
         })
         .collect();
 
-    // The legacy multiply-add (`v_mad_f32`, `v_mac_f32`, `v_mad_legacy_f32`)
-    // is two arithmetic instructions - a rounded product and an add - and both
-    // are decorated `NoContraction` so a driver cannot fuse them back into one
-    // rounding. When `v_mul_legacy_f32` or `v_mad_legacy_f32` is present, the
-    // shared `legacy_mul` helper owns a single `NoContraction` product id.
+    // The legacy multiply-add (`v_mad_f32`, `v_mac_f32`) is two arithmetic
+    // instructions - a rounded product and an add - and both are decorated
+    // `NoContraction` so a driver cannot fuse them back into one rounding.
+    // When `v_mul_legacy_f32` is present, the shared `legacy_mul` helper owns
+    // a single `NoContraction` product id.
     // The ids are reserved here, before the annotation section, because that
     // section precedes the function body.
     let mut legacy_mul_product: Option<u32> = None;
     let mut legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)> = BTreeMap::new();
+    // The products of multiplies written at their site (hardware FTZ, known operands).
+    let mut legacy_products: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     for (block_index, block) in program.blocks.iter().enumerate() {
         for (inst_index, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            if alu::uses_legacy_mul(name) && legacy_mul_product.is_none() {
-                legacy_mul_product = Some(writer.id());
+            if alu::uses_legacy_mul(name) {
+                let known = setup.hw_ftz32.then(|| alu::known_operands(inst));
+                match known.unwrap_or(alu::KnownOperands::Nothing) {
+                    alu::KnownOperands::Nothing => {
+                        legacy_mul_product.get_or_insert_with(|| writer.id());
+                    }
+                    known if known.has_product() => {
+                        legacy_products.insert((block_index, inst_index), writer.id());
+                    }
+                    _ => {}
+                }
             }
             if !matches!(
                 name,
-                "v_mad_f32" | "v_mad_legacy_f32" | "v_mac_f32" | "v_madmk_f32" | "v_madak_f32"
+                "v_mad_f32" | "v_mac_f32" | "v_madmk_f32" | "v_madak_f32"
             ) {
                 continue;
             }
-            let product = if name == "v_mad_legacy_f32" {
-                None
-            } else {
-                Some(writer.id())
-            };
-            legacy_mads.insert((block_index, inst_index), (product, writer.id()));
+            legacy_mads.insert((block_index, inst_index), (Some(writer.id()), writer.id()));
         }
     }
 
@@ -713,6 +722,7 @@ pub(super) fn reserve_and_write_header(
             storage_slots: &storage_slots,
             legacy_mads: &legacy_mads,
             legacy_mul_product,
+            legacy_products: &legacy_products,
             bvh_no_contraction: bvh_no_contraction.as_ref(),
             bvh_va_hook_fn,
             bvh_sample_state_var,
@@ -772,6 +782,7 @@ pub(super) fn reserve_and_write_header(
         atomic64_fns,
         legacy_mads,
         legacy_mul_product,
+        legacy_products,
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
@@ -974,9 +985,9 @@ struct HeaderDeclarations<'a> {
     uint_unknown_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT],
     sint_storage_helpers: [Option<StorageHelperIds>; ImageShape::COUNT],
     atomic_vars: [Option<u32>; ImageShape::COUNT],
-    atomic_fns: &'a BTreeMap<(usize, u32), AtomicImageFnIds>,
+    atomic_fns: &'a BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     atomic64_vars: [Option<u32>; ImageShape::COUNT],
-    atomic64_fns: &'a BTreeMap<(usize, u32), AtomicImageFnIds>,
+    atomic64_fns: &'a BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     cube_resinfo_helper: Option<CubeResinfoHelperIds>,
     cube_resinfo_slots: &'a BTreeMap<(usize, usize), Option<u32>>,
     noncube_resinfo_helpers: &'a [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT],
@@ -992,6 +1003,7 @@ struct HeaderDeclarations<'a> {
     storage_slots: &'a BTreeSet<u32>,
     legacy_mads: &'a BTreeMap<(usize, usize), (Option<u32>, u32)>,
     legacy_mul_product: Option<u32>,
+    legacy_products: &'a BTreeMap<(usize, usize), u32>,
     bvh_no_contraction: Option<&'a bvh::BvhNoContractionIds>,
     bvh_va_hook_fn: Option<u32>,
     bvh_sample_state_var: Option<u32>,
@@ -1084,6 +1096,7 @@ fn write_header(
         storage_slots,
         legacy_mads,
         legacy_mul_product,
+        legacy_products,
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
@@ -1586,7 +1599,7 @@ fn write_header(
     // Shared legacy multiply helper's OpFMul, and every legacy multiply-add's
     // product and sum, so the two-step rounding survives a driver's
     // contraction pass.
-    if let Some(product) = legacy_mul_product {
+    for &product in legacy_mul_product.iter().chain(legacy_products.values()) {
         writer.op(OP_DECORATE, &[product, DECORATION_NO_CONTRACTION]);
     }
     for &(product, sum) in legacy_mads.values() {

@@ -66,7 +66,7 @@ fn is_full_dword_overwrite(inst: &Inst, reg: u8) -> bool {
         || name.starts_with("v_dot")
         || matches!(
             name,
-            "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
+            "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
         )
         || is_half_op(name)
         || matches!(&inst.fields, Fields::Valu(v) if v.sdwa.is_some() || v.dpp.is_some())

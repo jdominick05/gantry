@@ -59,10 +59,17 @@ fn ref_legacy_mul(a: u32, b: u32) -> u32 {
     }
 }
 
-fn ref_legacy_mad(a: u32, b: u32, c: u32) -> u32 {
-    let prod = ref_legacy_mul(a, b);
+fn ref_legacy_fma(a: u32, b: u32, c: u32) -> u32 {
+    let la = ref_flush_denormal(a);
+    let rb = ref_flush_denormal(b);
     let addend = ref_flush_denormal(c);
-    let sum = (f32::from_bits(prod) + f32::from_bits(addend)).to_bits();
+    let sum = if (la & ABS_MASK) == 0 || (rb & ABS_MASK) == 0 {
+        (0.0f32 + f32::from_bits(addend)).to_bits()
+    } else {
+        f32::from_bits(la)
+            .mul_add(f32::from_bits(rb), f32::from_bits(addend))
+            .to_bits()
+    };
     ref_flush_denormal(sum)
 }
 
@@ -83,6 +90,14 @@ const EDGE_VALUES: &[(u32, &str)] = &[
     (0x7F80_0001, "sNaN"),
     (0xFFC0_0000, "-qNaN"),
 ];
+
+/// The software flush, and the device's where it offers one.
+fn denorm_modes() -> [(&'static str, EmitOptions); 2] {
+    [
+        ("software", EmitOptions::default()),
+        ("hw_ftz", hw_ftz_opts()),
+    ]
+}
 
 fn legacy_mul_32_module() -> SpirvModule {
     let mut cw = Vec::new();
@@ -128,23 +143,63 @@ fn legacy_mul_edge_cases_bit_exact_via_root_interp() {
     ];
     let program = build(&cw, false);
     assert_eq!(program.blocks[0].insts[2].name(), "v_mul_legacy_f32");
-    let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit v_mul_legacy_f32");
-    validate_vulkan_spirv("legacy_mul_edge", &module.words);
+    for (mode, options) in denorm_modes() {
+        let module = emit_compute_with_options(&program, &no_io(), 4, [1, 1, 1], 0, options)
+            .expect("emit v_mul_legacy_f32");
+        validate_vulkan_spirv(&format!("legacy_mul_edge_{mode}"), &module.words);
 
-    for &(a, a_name) in EDGE_VALUES {
-        for &(b, b_name) in EDGE_VALUES {
-            let mut env = root_interp::Env {
-                push: vec![OUT as u32, (OUT >> 32) as u32, a, b],
-                ..Default::default()
-            };
-            root_interp::run(&module.words, &mut env);
-            let got = env.memory[&OUT];
-            let expected = ref_legacy_mul(a, b);
-            assert_legacy_bits_eq(
-                got,
-                expected,
-                &format!("v_mul_legacy_f32({a_name}={a:#010x}, {b_name}={b:#010x})"),
-            );
+        for &(a, a_name) in EDGE_VALUES {
+            for &(b, b_name) in EDGE_VALUES {
+                let mut env = root_interp::Env {
+                    push: vec![OUT as u32, (OUT >> 32) as u32, a, b],
+                    ..Default::default()
+                };
+                root_interp::run(&module.words, &mut env);
+                assert_legacy_bits_eq(
+                    env.memory[&OUT],
+                    ref_legacy_mul(a, b),
+                    &format!("{mode} v_mul_legacy_f32({a_name}={a:#010x}, {b_name}={b:#010x})"),
+                );
+            }
+        }
+    }
+}
+
+/// A constant or repeated operand, which hardware FTZ writes with less.
+#[test]
+fn legacy_mul_edge_cases_with_known_operands_via_root_interp() {
+    const OUT: u64 = 0x1000_0000;
+    // The operand field of src0, its literal, and the value it reads (`None`: `v1` again).
+    let forms: [(u32, Option<u32>, Option<u32>); 5] = [
+        (128, None, Some(0)),
+        (244, None, Some(0x4000_0000)),
+        (255, Some(0xBF00_0000), Some(0xBF00_0000)),
+        (255, Some(0x7F80_0000), Some(0x7F80_0000)),
+        (257, None, None),
+    ];
+    for (src0, literal, constant) in forms {
+        let mut cw = vec![v_mov_sgpr(1, 2), v_mul_legacy_f32(3, src0, 1)];
+        cw.extend(literal);
+        cw.push(v_mov_const(0, 0x80));
+        cw.extend(global_store(0, 3, 0, 0));
+        cw.push(0xBF81_0000);
+        let program = build(&cw, false);
+        for (mode, options) in denorm_modes() {
+            let module = emit_compute_with_options(&program, &no_io(), 3, [1, 1, 1], 0, options)
+                .expect("emit v_mul_legacy_f32");
+            validate_vulkan_spirv(&format!("legacy_mul_known_{mode}_{src0}"), &module.words);
+            for &(b, b_name) in EDGE_VALUES {
+                let mut env = root_interp::Env {
+                    push: vec![OUT as u32, (OUT >> 32) as u32, b],
+                    ..Default::default()
+                };
+                root_interp::run(&module.words, &mut env);
+                assert_legacy_bits_eq(
+                    env.memory[&OUT],
+                    ref_legacy_mul(constant.unwrap_or(b), b),
+                    &format!("{mode} src0 {src0} {literal:?} x {b_name}={b:#010x}"),
+                );
+            }
         }
     }
 }
@@ -165,23 +220,7 @@ fn legacy_mad_edge_cases_bit_exact_via_root_interp() {
         0xBF81_0000,
     ];
     let program = build(&cw, false);
-    assert_eq!(program.blocks[0].insts[3].name(), "v_mad_legacy_f32");
-    let module = emit_compute(&program, &no_io(), 5, [1, 1, 1]).expect("emit v_mad_legacy_f32");
-    validate_vulkan_spirv("legacy_mad_edge", &module.words);
-
-    let insts = instructions(&module.words);
-    let nc = no_contraction_ids(&insts);
-    assert_eq!(nc.len(), 2, "legacy_mul OpFMul and caller OpFAdd");
-    assert!(
-        nc.iter()
-            .any(|&id| defined_by(&insts, OP_F_MUL, id).is_some()),
-        "NoContraction on legacy_mul OpFMul"
-    );
-    assert!(
-        nc.iter()
-            .any(|&id| defined_by(&insts, OP_F_ADD, id).is_some()),
-        "NoContraction on legacy_mad OpFAdd"
-    );
+    assert_eq!(program.blocks[0].insts[3].name(), "v_fma_legacy_f32");
 
     let cases: &[(u32, u32, u32, &str)] = &[
         (0x0000_0000, 0x7F80_0000, 0x0000_0000, "+0 * +Inf + +0"),
@@ -214,7 +253,7 @@ fn legacy_mad_edge_cases_bit_exact_via_root_interp() {
             0x3F80_0001,
             0x3F7F_FFFF,
             0xBF80_0000,
-            "unfused (1+2^-23)*(1-2^-23)-1",
+            "fused (1+2^-23)*(1-2^-23)-1",
         ),
         (0x7F80_0000, 0x7F80_0000, 0xFF80_0000, "+Inf * +Inf + -Inf"),
         (0x7FC0_0000, 0x4020_0000, 0x3F80_0000, "qNaN * 2.5 + 1.0"),
@@ -227,15 +266,25 @@ fn legacy_mad_edge_cases_bit_exact_via_root_interp() {
         (0x3F80_0001, 0x0080_0000, 0x8080_0000, "denorm sum pos"),
         (0xBF80_0001, 0x0080_0000, 0x0080_0000, "denorm sum neg"),
     ];
-    for &(a, b, c, label) in cases {
-        let mut env = root_interp::Env {
-            push: vec![OUT as u32, (OUT >> 32) as u32, a, b, c],
-            ..Default::default()
-        };
-        root_interp::run(&module.words, &mut env);
-        let got = env.memory[&OUT];
-        let expected = ref_legacy_mad(a, b, c);
-        assert_legacy_bits_eq(got, expected, &format!("v_mad_legacy_f32 [{label}]"));
+    for (mode, options) in denorm_modes() {
+        let module = emit_compute_with_options(&program, &no_io(), 5, [1, 1, 1], 0, options)
+            .expect("emit v_fma_legacy_f32");
+        validate_vulkan_spirv(&format!("legacy_mad_edge_{mode}"), &module.words);
+        let nc = no_contraction_ids(&instructions(&module.words));
+        assert_eq!(nc.len(), 0, "fused GLSL Fma needs no NoContraction");
+
+        for &(a, b, c, label) in cases {
+            let mut env = root_interp::Env {
+                push: vec![OUT as u32, (OUT >> 32) as u32, a, b, c],
+                ..Default::default()
+            };
+            root_interp::run(&module.words, &mut env);
+            assert_legacy_bits_eq(
+                env.memory[&OUT],
+                ref_legacy_fma(a, b, c),
+                &format!("{mode} v_fma_legacy_f32 [{label}]"),
+            );
+        }
     }
 }
 
@@ -343,6 +392,7 @@ fn plain_mul_emits_no_legacy_helpers() {
 const OP_CAPABILITY: u32 = 17;
 const OP_EXECUTION_MODE: u32 = 16;
 const OP_U_LESS_THAN: u32 = 176;
+const OP_F_ORD_EQUAL: u32 = 180;
 const OP_I_EQUAL: u32 = 170;
 const OP_CONSTANT: u32 = 43;
 const CAP_DENORM_FTZ: u32 = 4465;
@@ -363,7 +413,7 @@ fn hw_ftz_opts() -> EmitOptions {
 }
 
 #[test]
-fn legacy_mul_32_hw_ftz_elides_flush_and_uses_min_normal_check() {
+fn legacy_mul_32_hw_ftz_elides_flush_and_compares_with_zero() {
     let mut cw = Vec::new();
     cw.push(v_mov_sgpr(1, 2)); // v1 = s2
     cw.push(v_mov_sgpr(2, 3)); // v2 = s3
@@ -420,21 +470,20 @@ fn legacy_mul_32_hw_ftz_elides_flush_and_uses_min_normal_check() {
     assert_eq!(nc.len(), 1);
     assert!(defined_by(&hw_insts, OP_F_MUL, nc[0]).is_some());
 
-    // Confirm legacy_mul uses OpULessThan against 0x0080_0000 (not OpIEqual against 0).
-    let min_normal_ids: Vec<u32> = hw_insts
-        .iter()
-        .filter(|(op, ops)| *op == OP_CONSTANT && ops.len() == 3 && ops[2] == MIN_NORMAL)
-        .map(|(_, ops)| ops[1])
-        .collect();
-    assert!(
-        hw_insts.iter().any(|(op, ops)| *op == OP_U_LESS_THAN
-            && ops.len() == 4
-            && min_normal_ids.contains(&ops[3])),
-        "HardwareFtz32 legacy_mul must compare (bits & ABS_MASK) < MIN_NORMAL"
+    // The zero test is two float compares, which the flush mode makes true for a
+    // denormal, and no integer compare.
+    assert_eq!(
+        hw_insts
+            .iter()
+            .filter(|(op, _)| *op == OP_F_ORD_EQUAL)
+            .count(),
+        2
     );
     assert!(
-        !hw_insts.iter().any(|(op, _)| *op == OP_I_EQUAL),
-        "HardwareFtz32 legacy_mul must not use OpIEqual zero check"
+        !hw_insts
+            .iter()
+            .any(|(op, _)| *op == OP_I_EQUAL || *op == OP_U_LESS_THAN),
+        "HardwareFtz32 legacy_mul must not test operand bits"
     );
     assert!(
         hw_mod.words.len() < sw_mod.words.len(),
@@ -468,7 +517,7 @@ fn legacy_mul_hw_ftz_denorm_times_special_returns_pos_zero_via_root_interp() {
     validate_vulkan_spirv("legacy_mul_hw_ftz_edge", &module.words);
 
     // Every (±0, ±denorm) operand paired with every edge value (including ±inf and NaN)
-    // must return exact +0.0 because of `(bits & 0x7FFF_FFFF) < 0x0080_0000`.
+    // must return exact +0.0 where the flush mode reaches the zero compare.
     let zero_or_denorm: &[u32] = &[
         0x0000_0000,
         0x8000_0000,
@@ -536,16 +585,16 @@ fn legacy_mad_rcp_and_mad_f32_hw_ftz_stats_and_validation() {
     assert_eq!(has_denorm_ftz32(&hw_insts), (true, true));
     assert_eq!(
         hw_insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
-        2
+        1
     );
     assert_eq!(
         hw_insts
             .iter()
             .filter(|(op, _)| *op == OP_FUNCTION_CALL)
             .count(),
-        1
+        0
     );
-    assert_eq!(no_contraction_ids(&hw_insts).len(), 2);
+    assert_eq!(no_contraction_ids(&hw_insts).len(), 0);
     assert!(hw.words.len() < sw.words.len());
     eprintln!(
         "mad_legacy: sw_words={} hw_ftz_words={} delta={}",

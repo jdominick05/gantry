@@ -167,7 +167,7 @@ pub use root::{
 ///   always combine it with the input shader bytes, [`Io`],
 ///   [`RootBlock`]/bindings, wave/local-size/LDS parameters, and all
 ///   [`EmitOptions`] values.
-pub const SPIRV_COMPILER_EPOCH: u32 = 15;
+pub const SPIRV_COMPILER_EPOCH: u32 = 16;
 
 /// Semantic epoch for opt-in BVH lowering ([`BvhMode::StubMiss`] and
 /// [`BvhMode::Software`]).
@@ -196,7 +196,7 @@ use helpers::{
     mask_operand, omod_scale, sdwa_src_count, valu_has_modifiers, valu_unsupported_modifier,
 };
 use literals::literals;
-use mimg::{ImageAtomicSpec, MimgOp, SampleModifiers, parse_mimg};
+use mimg::{ImageAtomicOp, ImageAtomicSpec, ImageCasOp, MimgOp, SampleModifiers, parse_mimg};
 use module::ImageShape;
 use writer::{
     ADDRESSING_GLSL450, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, CAPABILITY_DENORM_FLUSH_TO_ZERO,

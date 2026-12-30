@@ -378,7 +378,7 @@ impl Instruction {
                     bit(w1, 31),
                 );
                 let (r128, tfe, lwe) = (bit(w0, 15), bit(w0, 16), bit(w0, 17));
-                let mut data = if name.starts_with("image_gather4") {
+                let mut data = if name.starts_with("image_gather4") || name == "image_msaa_load" {
                     4
                 } else {
                     dmask.count_ones().max(1) as u8
@@ -823,8 +823,16 @@ fn data_dwords(name: &str) -> u8 {
     n
 }
 
-/// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// Address dwords of an image opcode: offset, bias, compare, derivatives
+/// (packed in pairs by `_g16` on GFX10.3/RDNA2, independent of `a16`),
+/// coordinates, then LOD/clamp/mip (packed in pairs by `a16`).
+///
+/// Per AMD "RDNA 2" ISA Reference Guide §8.2 (Tables 41–44) and LLVM
+/// `AMDGPUBaseInfo.cpp` (`getAddrSizeMIMGOp` with `HasG16` on GFX10.3),
+/// `a16` and `_g16` are independent: non-`_g16` gradient opcodes keep 32-bit
+/// derivatives even when `a16 = 1`, while `_g16` opcodes pack each derivative
+/// axis (`d/dh`, `d/dv`) separately into `ceil(derivs / 2)` dwords even when
+/// `a16 = 0`.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -861,9 +869,12 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+    let g16 = name.ends_with("_g16");
+    let grad_dwords = if g16 {
+        2 * derivs.div_ceil(2)
     } else {
-        whole + 2 * derivs + packed
-    }
+        2 * derivs
+    };
+    let coord_dwords = if a16 { packed.div_ceil(2) } else { packed };
+    whole + grad_dwords + coord_dwords
 }

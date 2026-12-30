@@ -184,8 +184,6 @@ fn a_compare_into_an_ordinary_sgpr_is_refused() {
         (108, true),
         (124, false), // m0
         (124, true),
-        (125, false), // null
-        (125, true),
         (126, false), // exec
         (126, true),
         (127, false), // exec_hi (wave64 is out-of-bounds register range)

@@ -5,11 +5,12 @@
 //! - `v_mul_legacy_f32` flushes a denormal operand and a denormal result to
 //!   signed zero, so `0x00000001 * 2.0`, `min_normal * 0.5` and
 //!   `-min_normal * 0.5` give `0`, `0` and `0x80000000`;
-//! - `v_mac_f32`, `v_mad_f32` and `v_mad_legacy_f32` flush too (a denormal
+//! - `v_mac_f32`, `v_mad_f32` and `v_fma_legacy_f32` flush too (a denormal
 //!   product with a zero accumulator is `0`, a denormal accumulator is `0`
-//!   before the add), all are unfused (`(1 + 2^-23) * (1 - 2^-23) - 1` is `0`
-//!   because the product rounds to `1.0` first, where a fused Fma would keep
-//!   `-2^-46`), and `v_mad_legacy_f32` applies legacy `0 * anything = +0.0`
+//!   before the add); `v_mac_f32` and `v_mad_f32` are unfused (`(1 + 2^-23) *
+//!   (1 - 2^-24) - 1` is `0`), while `v_fma_legacy_f32` (RDNA2 VOP3 `0x140`)
+//!   is fused (`2^-24 - 2^-47 = 0x337F_FFFE`; `0` is also accepted, see
+//!   `FMA_LEGACY_FUSED`) and applies legacy `0 * anything = +0.0`
 //!   with VOP3 `abs`/`neg`/`omod`/`clamp`;
 //! - `v_sin_f32`/`v_cos_f32` reduce the revolution count to a quadrant before
 //!   scaling, so a huge finite value is zero revolutions, an exact quarter or
@@ -27,6 +28,36 @@ use gantry_host::context::Context;
 use gantry_host::pipeline::ComputePipeline;
 use gantry_host::resources::{Allocator, MemoryKind};
 use gantry_host::sync::{barrier, Frames};
+
+#[path = "fidelity_legacy_mul/mod.rs"]
+mod legacy_mul;
+
+/// The case of [`EXPECTED`] whose result depends on fusion:
+/// `(1 + 2^-23) * (1 - 2^-24) - 1`. The console instruction rounds once and gives
+/// `0x337F_FFFE`, and we emit `GLSL.std.450 Fma`, which a device that fuses computes so.
+/// Vulkan does not promise it: the precision table has `fma()` as "Inherited from OpFMul
+/// followed by OpFAdd", and only `OpFmaKHR` (`VK_KHR_shader_fma`) is "Correctly rounded".
+/// A device may therefore round the product first, which gives exactly `0`.
+const FMA_LEGACY_FUSED: usize = 33;
+const SEPARATELY_ROUNDED: u32 = 0;
+
+/// Whether dword `index` of the readback is a result that its case allows.
+fn case_holds(index: usize, got: u32, want: u32) -> bool {
+    match index {
+        27 | 28 => (f32::from_bits(got) - f32::from_bits(want)).abs() <= SIN_COS_ERROR,
+        FMA_LEGACY_FUSED => got == want || got == SEPARATELY_ROUNDED,
+        _ => got == want,
+    }
+}
+
+fn report_fusion(mode: &str, got: u32) {
+    let rounding = if got == SEPARATELY_ROUNDED {
+        "rounded the product first"
+    } else {
+        "fused"
+    };
+    println!("fma_legacy fused ({mode}): {got:#010x}, the device {rounding}");
+}
 
 /// The dwords in store order (byte offset = 4 * index).
 const EXPECTED: [(&str, u32); 36] = [
@@ -59,13 +90,13 @@ const EXPECTED: [(&str, u32); 36] = [
     ("cos(-1.5)", 0xBF80_0000),
     ("sin(-2^-26)", 0x0000_0000),
     ("cos(-2^-26)", 0x3F80_0000),
-    ("mad_legacy -0*inf + -0", 0x0000_0000),
-    ("mad_legacy -0*NaN + -0", 0x0000_0000),
-    ("mad_legacy -0*2 + -0", 0x0000_0000),
-    ("mad_legacy -min_normal*0.5 + -0", 0x8000_0000),
-    ("mad_legacy unfused", 0x0000_0000),
-    ("mad_legacy abs/neg/div2/clamp", 0x3F40_0000),
-    ("mad_legacy NaN clamp", 0x0000_0000),
+    ("fma_legacy -0*inf + -0", 0x0000_0000),
+    ("fma_legacy -0*NaN + -0", 0x0000_0000),
+    ("fma_legacy -0*2 + -0", 0x0000_0000),
+    ("fma_legacy -min_normal*0.5 + -0", 0x8000_0000),
+    ("fma_legacy fused", 0x337F_FFFE),
+    ("fma_legacy abs/neg/div2/clamp", 0x3F40_0000),
+    ("fma_legacy NaN clamp", 0x0000_0000),
 ];
 
 const BYTES: u64 = 4 * EXPECTED.len() as u64;
@@ -346,60 +377,60 @@ fn run(context: &Context) -> Result<()> {
         0x0000_0070,
         0xDC70_8000, // global_store_dword v5, v0, s[0:1]
         0x0000_0005,
-        // 29: v_mad_legacy_f32 (-0.0) * (+inf) + (-0.0) = +0.0.
+        // 29: v_fma_legacy_f32 (-0.0) * (+inf) + (-0.0) = +0.0.
         0x7E02_02FF, // v_mov_b32 v1, lit(-0.0)
         0x8000_0000,
         0x7E04_02FF, // v_mov_b32 v2, lit(+inf)
         0x7F80_0000,
         0x7E06_02FF, // v_mov_b32 v3, lit(-0.0)
         0x8000_0000,
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(116)
         0x0000_0074,
         0xDC70_8000,
         0x0000_0005,
-        // 30: v_mad_legacy_f32 (-0.0) * qNaN + (-0.0) = +0.0.
+        // 30: v_fma_legacy_f32 (-0.0) * qNaN + (-0.0) = +0.0.
         0x7E04_02FF, // v_mov_b32 v2, lit(qNaN)
         0x7FC0_0000,
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(120)
         0x0000_0078,
         0xDC70_8000,
         0x0000_0005,
-        // 31: v_mad_legacy_f32 (-0.0) * 2.0 + (-0.0) = +0.0.
+        // 31: v_fma_legacy_f32 (-0.0) * 2.0 + (-0.0) = +0.0.
         0x7E04_02F4, // v_mov_b32 v2, 2.0
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(124)
         0x0000_007C,
         0xDC70_8000,
         0x0000_0005,
-        // 32: v_mad_legacy_f32 (-min_normal) * 0.5 + (-0.0) = -0.0.
+        // 32: v_fma_legacy_f32 (-min_normal) * 0.5 + (-0.0) = -0.0.
         0x7E02_02FF, // v_mov_b32 v1, lit(-min_normal)
         0x8080_0000,
         0x7E04_02F0, // v_mov_b32 v2, 0.5
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(128)
         0x0000_0080,
         0xDC70_8000,
         0x0000_0005,
-        // 33: v_mad_legacy_f32 unfused: (1 + 2^-23) * (1 - 2^-23) - 1 = +0.0.
+        // 33: v_fma_legacy_f32 fused: (1 + 2^-23) * (1 - 2^-24) - 1 = 2^-24 - 2^-47 (0x337F_FFFE).
         0x7E02_02FF,
         0x3F80_0001,
         0x7E04_02FF,
         0x3F7F_FFFF,
         0x7E06_02FF,
         0xBF80_0000,
-        0xD540_0000, // v_mad_legacy_f32 v0, v1, v2, v3
+        0xD540_0000, // v_fma_legacy_f32 v0, v1, v2, v3
         0x040E_0501,
         0x7E0A_02FF, // v_mov_b32 v5, lit(132)
         0x0000_0084,
         0xDC70_8000,
         0x0000_0005,
-        // 34: v_mad_legacy_f32 v0, |v1|, -v2, v3 div:2 clamp:
+        // 34: v_fma_legacy_f32 v0, |v1|, -v2, v3 div:2 clamp:
         // |-1.5| * (-(-1.0)) + 0.0 = 1.5 -> * 0.5 = 0.75 (clamped [0, 1]).
         0x7E02_02FF,
         0xBFC0_0000, // -1.5
@@ -411,7 +442,7 @@ fn run(context: &Context) -> Result<()> {
         0x0000_0088,
         0xDC70_8000,
         0x0000_0005,
-        // 35: v_mad_legacy_f32 v0, 1.0, qNaN, 0.0 clamp = +0.0.
+        // 35: v_fma_legacy_f32 v0, 1.0, qNaN, 0.0 clamp = +0.0.
         0x7E02_02F2, // 1.0
         0x7E04_02FF,
         0x7FC0_0000, // qNaN
@@ -532,12 +563,7 @@ fn run(context: &Context) -> Result<()> {
     }
     let mut wrong = Vec::new();
     for (index, (&got, (name, want))) in got.iter().zip(EXPECTED).enumerate() {
-        let ok = if matches!(index, 27 | 28) {
-            (f32::from_bits(got) - f32::from_bits(want)).abs() <= SIN_COS_ERROR
-        } else {
-            got == want
-        };
-        if !ok {
+        if !case_holds(index, got, want) {
             wrong.push(format!(
                 "{name}: got {got:#010x} ({}), expected {want:#010x}",
                 f32::from_bits(got)
@@ -548,6 +574,7 @@ fn run(context: &Context) -> Result<()> {
         return Err(anyhow!("fidelity mismatch: {}", wrong.join("; ")));
     }
 
+    report_fusion("sw", got[FMA_LEGACY_FUSED]);
     let arithmetic: Vec<String> = got[..11]
         .iter()
         .map(|bits| format!("{bits:#010x}"))
@@ -593,6 +620,8 @@ fn run(context: &Context) -> Result<()> {
             v12_props.denorm_behavior_independence
         );
     }
+
+    legacy_mul::run(context, &allocator, &mut frames, hw_ftz_supported)?;
 
     frames.destroy(device);
     Ok(())
@@ -727,13 +756,9 @@ fn run_hw_ftz_suite(
         &[],
         EXPECTED.len(),
     )?;
+    report_fusion("hw_ftz", got[FMA_LEGACY_FUSED]);
     for (index, (&bits, (name, want))) in got.iter().zip(EXPECTED).enumerate() {
-        let ok = if matches!(index, 27 | 28) {
-            (f32::from_bits(bits) - f32::from_bits(want)).abs() <= SIN_COS_ERROR
-        } else {
-            bits == want
-        };
-        if !ok {
+        if !case_holds(index, bits, want) {
             return Err(anyhow!(
                 "hw_ftz fidelity mismatch on {name}: got {bits:#010x}, expected {want:#010x}"
             ));
@@ -744,7 +769,7 @@ fn run_hw_ftz_suite(
     // Push layout: s[0:1] = output BDA, s2 = a, s3 = b, s4 = c.
     // Outputs:
     //   [0] v_mul_legacy_f32(a, b)
-    //   [1] v_mad_legacy_f32(a, b, c)
+    //   [1] v_fma_legacy_f32(a, b, c)
     //   [2] v_mad_f32(a, b, c)
     //   [3] v_rcp_f32(a)
     //   [4] v_add_f32(a, b)
@@ -757,7 +782,7 @@ fn run_hw_ftz_suite(
         0x0E00_0501,
         0xDC70_8000, // global_store_dword v5, v0, s[0:1]
         0x0000_0005,
-        // [1] v_mad_legacy_f32 v0, v1, v2, v3
+        // [1] v_fma_legacy_f32 v0, v1, v2, v3
         0xD540_0000,
         0x040E_0501,
         0x7E0A_0284, // v_mov_b32 v5, 4
@@ -914,6 +939,12 @@ fn run_hw_ftz_suite(
         ),
     ];
 
+    // The legacy multiply-adds end in a float `Fma` or add, and without
+    // `SignedZeroInfNanPreserve` the device may give its zero either sign.
+    let either_zero = |op: &str, got: u32, want: u32| {
+        matches!(op, "mad_legacy" | "mad_f32") && (got | want) << 1 == 0
+    };
+
     let check_eq = |label: &str, mode: &str, op: &str, got: u32, want: u32| -> Result<()> {
         if f32::from_bits(want).is_nan() {
             if !f32::from_bits(got).is_nan() {
@@ -921,7 +952,7 @@ fn run_hw_ftz_suite(
                     "{mode} {label} {op}: got {got:#010x} (non-NaN), expected NaN"
                 ));
             }
-        } else if got != want {
+        } else if got != want && !either_zero(op, got, want) {
             return Err(anyhow!(
                 "{mode} {label} {op}: got {got:#010x}, expected {want:#010x}"
             ));

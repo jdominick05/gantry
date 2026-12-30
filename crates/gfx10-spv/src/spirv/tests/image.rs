@@ -303,9 +303,12 @@ fn other_image_opcodes_are_refused_by_name() {
     for (opcode, what) in [
         (0x002, "image_load_pck"),
         (0x003, "image_load_pck_sgn"),
+        (0x004, "image_load_mip_pck"),
+        (0x005, "image_load_mip_pck_sgn"),
         (0x00a, "image_store_pck"),
-        (0x01b, "image_atomic_inc"),
-        (0x01d, "image_atomic_fcmpswap"),
+        (0x00b, "image_store_mip_pck"),
+        (0x061, "image_gather4h"),
+        (0x080, "image_msaa_load"),
     ] {
         assert_eq!(image_refusal(&with_opcode(opcode)), what, "{opcode:#x}");
     }
@@ -738,19 +741,13 @@ fn image_sample_shapes_outside_s5e2_are_refused_by_name() {
         (sample_word0(1, 0xF, 1 << 15), "image r128"),
         (sample_word0(1, 0xF, 1 << 16), "image tfe"),
         (sample_word0(1, 0xF, 1 << 17), "image lwe"),
+        (sample_word0(1, 0xF, 1 << 25), "image slc"),
         (sample_word0(6, 0xF, 0), "2D MSAA image"),
         (sample_word0(7, 0xF, 0), "2D MSAA array image"),
     ] {
         assert_eq!(sample_refusal(&with_word0(word)), what);
     }
-    // `a16` on `image_get_resinfo` and `d16` on `image_get_lod` stay refused.
-    let resinfo_a16 = [
-        0x7E00_0280u32,
-        mimg_word0_op(0x00E, 1, 0xF, false),
-        mimg_word1(4, 0, 0, false) | (1 << 30),
-        0xBF81_0000,
-    ];
-    assert_eq!(sample_refusal(&resinfo_a16), "image a16");
+    // `d16` on `image_get_lod` stays refused (`a16` on `image_get_resinfo` is lowered).
     let get_lod_d16_words = [
         0x7E00_0280u32,
         0x7E02_0280,
@@ -783,29 +780,9 @@ fn every_other_sampler_opcode_is_refused_by_name() {
         (0x025, "non-fragment implicit lod"),
         (0x060, "non-fragment implicit lod"),
         (0x00a, "image_store_pck"),
-        (0x068, "image_sample_cd"),
-        (0x06f, "image_sample_c_cd_cl_o"),
+        (0x061, "image_gather4h"),
     ] {
         assert_eq!(sample_refusal(&with_opcode(opcode)), what, "{opcode:#x}");
-    }
-    // Verify `_g16` is refused cleanly by name when all 6 gradient+coord VGPRs are defined.
-    for (opcode, what) in [
-        (0x0a2, "image_sample_d_g16"),
-        (0x0aa, "image_sample_c_d_g16"),
-    ] {
-        let g16_words = [
-            0x7E00_0280u32,
-            0x7E02_0280,
-            0x7E04_0280,
-            0x7E06_0280,
-            0x7E08_0280,
-            0x7E0A_0280,
-            0x7E0C_0280,
-            0xF000_0F08 | ((opcode & 0x7F) << 18) | (opcode >> 7),
-            mimg_word1(8, 0, 0, false) | (2 << 21),
-            0xBF81_0000,
-        ];
-        assert_eq!(image_refusal_for(&build(&g16_words, false), 12), what);
     }
 }
 
@@ -909,11 +886,16 @@ fn a_masked_compute_image_sample_accepts_uniform_and_refuses_lane_mask() {
 // Value-based SPIR-V interpreter and #212 tests (`image_store`, `unorm`/`a16`,
 // EXEC + slot-0 guard, and `Input::GroupId`).
 
-const fn mimg_word0_op(opcode: u32, dim: u32, dmask: u32, unorm: bool) -> u32 {
-    0xF000_0000 | (opcode << 18) | (dim << 3) | (dmask << 8) | if unorm { 1 << 12 } else { 0 }
+pub(super) const fn mimg_word0_op(opcode: u32, dim: u32, dmask: u32, unorm: bool) -> u32 {
+    0xF000_0000
+        | ((opcode & 0x7F) << 18)
+        | ((opcode >> 7) & 1)
+        | (dim << 3)
+        | (dmask << 8)
+        | if unorm { 1 << 12 } else { 0 }
 }
 
-const fn mimg_word1(vdata: u8, vaddr: u8, rsrc: u8, a16: bool) -> u32 {
+pub(super) const fn mimg_word1(vdata: u8, vaddr: u8, rsrc: u8, a16: bool) -> u32 {
     (vaddr as u32)
         | ((vdata as u32) << 8)
         | (((rsrc as u32) >> 2) << 16)
@@ -1065,6 +1047,8 @@ pub(super) mod interp {
         pub sampled_cube_array: HashMap<u32, (u32, u32, u32, Vec<[u32; 4]>)>,
         /// Storage image R32ui texels for `image_atomic_*`: (slot, coords) -> u32.
         pub storage_atomic: HashMap<(u32, Vec<u32>), u32>,
+        /// Storage image R64ui texels for 64-bit `image_atomic_*`: (slot, coords) -> u64.
+        pub storage_atomic64: HashMap<(u32, Vec<u32>), u64>,
         /// QueryLod override per sampler slot -> (clamped, unclamped).
         pub query_lod: HashMap<u32, (f32, f32)>,
         /// Last image operands observed by `OpImageSample*` / `OpImageGather*`.
@@ -1642,8 +1626,9 @@ pub(super) mod interp {
                         panic!("OpImageTexelPointer pointee not OpTypeImage");
                     };
                     assert!(
-                        matches!(types[&scalar_ty], Type::Int(32)) && format == 33,
-                        "OpImageTexelPointer must target R32ui storage image, got ({:?}, format={format})",
+                        (matches!(types[&scalar_ty], Type::Int(32)) && format == 33)
+                            || (matches!(types[&scalar_ty], Type::Int(64)) && format == 40),
+                        "OpImageTexelPointer must target R32ui or R64ui storage image, got ({:?}, format={format})",
                         types[&scalar_ty]
                     );
                     assert_eq!(*binding, 2);
@@ -2481,32 +2466,83 @@ pub(super) mod interp {
                         regs.insert(a[1], Val::Bits(u64::from(v), 32));
                     }
                 },
+                200 => match types[&a[0]] {
+                    Type::Int(64) => {
+                        regs.insert(a[1], Val::Bits(!regs[&a[2]].u64(), 64));
+                    }
+                    _ => {
+                        regs.insert(a[1], Val::Bits(u64::from(!regs[&a[2]].u32()), 32));
+                    }
+                },
+                227 => {
+                    let Val::Ptr(Ptr::ImageTexel(slot, ref coords)) = regs[&a[2]] else {
+                        panic!("atomic load on non-ImageTexel");
+                    };
+                    let key = (slot, coords.clone());
+                    match types[&a[0]] {
+                        Type::Int(64) => {
+                            let old = env.storage_atomic64.get(&key).copied().unwrap_or(0);
+                            regs.insert(a[1], Val::Bits(old, 64));
+                        }
+                        _ => {
+                            let old = env.storage_atomic.get(&key).copied().unwrap_or(0);
+                            regs.insert(a[1], Val::Bits(u64::from(old), 32));
+                        }
+                    }
+                }
                 229 | 230 | 234..=242 => {
                     let Val::Ptr(Ptr::ImageTexel(slot, ref coords)) = regs[&a[2]] else {
                         panic!("atomic on non-ImageTexel");
                     };
                     let key = (slot, coords.clone());
-                    let old = env.storage_atomic.get(&key).copied().unwrap_or(0);
-                    let new = match *op {
-                        229 => regs[&a[5]].u32(),
-                        230 => {
-                            let val = regs[&a[6]].u32();
-                            let cmp = regs[&a[7]].u32();
-                            if old == cmp { val } else { old }
+                    match types[&a[0]] {
+                        Type::Int(64) => {
+                            let old = env.storage_atomic64.get(&key).copied().unwrap_or(0);
+                            let new = match *op {
+                                229 => regs[&a[5]].u64(),
+                                230 => {
+                                    let val = regs[&a[6]].u64();
+                                    let cmp = regs[&a[7]].u64();
+                                    if old == cmp { val } else { old }
+                                }
+                                234 => old.wrapping_add(regs[&a[5]].u64()),
+                                235 => old.wrapping_sub(regs[&a[5]].u64()),
+                                236 => ((old as i64).min(regs[&a[5]].u64() as i64)) as u64,
+                                237 => old.min(regs[&a[5]].u64()),
+                                238 => ((old as i64).max(regs[&a[5]].u64() as i64)) as u64,
+                                239 => old.max(regs[&a[5]].u64()),
+                                240 => old & regs[&a[5]].u64(),
+                                241 => old | regs[&a[5]].u64(),
+                                242 => old ^ regs[&a[5]].u64(),
+                                _ => unreachable!(),
+                            };
+                            env.storage_atomic64.insert(key, new);
+                            regs.insert(a[1], Val::Bits(old, 64));
                         }
-                        234 => old.wrapping_add(regs[&a[5]].u32()),
-                        235 => old.wrapping_sub(regs[&a[5]].u32()),
-                        236 => ((old as i32).min(regs[&a[5]].u32() as i32)) as u32,
-                        237 => old.min(regs[&a[5]].u32()),
-                        238 => ((old as i32).max(regs[&a[5]].u32() as i32)) as u32,
-                        239 => old.max(regs[&a[5]].u32()),
-                        240 => old & regs[&a[5]].u32(),
-                        241 => old | regs[&a[5]].u32(),
-                        242 => old ^ regs[&a[5]].u32(),
-                        _ => unreachable!(),
-                    };
-                    env.storage_atomic.insert(key, new);
-                    regs.insert(a[1], Val::Bits(u64::from(old), 32));
+                        _ => {
+                            let old = env.storage_atomic.get(&key).copied().unwrap_or(0);
+                            let new = match *op {
+                                229 => regs[&a[5]].u32(),
+                                230 => {
+                                    let val = regs[&a[6]].u32();
+                                    let cmp = regs[&a[7]].u32();
+                                    if old == cmp { val } else { old }
+                                }
+                                234 => old.wrapping_add(regs[&a[5]].u32()),
+                                235 => old.wrapping_sub(regs[&a[5]].u32()),
+                                236 => ((old as i32).min(regs[&a[5]].u32() as i32)) as u32,
+                                237 => old.min(regs[&a[5]].u32()),
+                                238 => ((old as i32).max(regs[&a[5]].u32() as i32)) as u32,
+                                239 => old.max(regs[&a[5]].u32()),
+                                240 => old & regs[&a[5]].u32(),
+                                241 => old | regs[&a[5]].u32(),
+                                242 => old ^ regs[&a[5]].u32(),
+                                _ => unreachable!(),
+                            };
+                            env.storage_atomic.insert(key, new);
+                            regs.insert(a[1], Val::Bits(u64::from(old), 32));
+                        }
+                    }
                 }
                 245 => {
                     // OpPhi
@@ -5600,6 +5636,21 @@ fn image_sample_gather_query_mip_and_atomics_execute_and_guard() {
         image_refusal_for(&build(&bad_gather_dmask, false), 12),
         "image dmask"
     );
+    // No component at all, on a 2D image and on a cube.
+    for dim in [1, 3] {
+        let no_gather_dmask = [
+            0x7E00_0280u32,
+            0x7E02_0280,
+            0x7E04_0280,
+            mimg_word0_op(0x047, dim, 0x0, false),
+            mimg_word1(8, 0, 0, false) | (2 << 21),
+            0xBF81_0000,
+        ];
+        assert_eq!(
+            image_refusal_for(&build(&no_gather_dmask, false), 12),
+            "image dmask"
+        );
+    }
 
     let bad_store_mip = [
         0x7E00_0280u32,
@@ -7649,7 +7700,7 @@ fn image_sample_gather_and_get_lod_dispatch_integer_stencil_and_guard_compare_an
     }
 }
 
-fn push_root_constants(count: u8) -> (RootBlock, Vec<(u8, SgprBinding)>) {
+pub(super) fn push_root_constants(count: u8) -> (RootBlock, Vec<(u8, SgprBinding)>) {
     let root = RootBlock::layout(&[RootShape::Constants(u32::from(count))], false).unwrap();
     let bindings = (0..count)
         .map(|s| {
@@ -7665,7 +7716,7 @@ fn push_root_constants(count: u8) -> (RootBlock, Vec<(u8, SgprBinding)>) {
     (root, bindings)
 }
 
-fn store_dwords_to_buf(
+pub(super) fn store_dwords_to_buf(
     w: &mut Vec<u32>,
     out_base_vgpr: u32,
     src_vgpr_start: u32,
@@ -7681,7 +7732,7 @@ fn store_dwords_to_buf(
     }
 }
 
-fn assert_no_16bit_caps(words: &[u32]) {
+pub(super) fn assert_no_16bit_caps(words: &[u32]) {
     let insts = instructions(words);
     assert!(
         !insts
@@ -8103,7 +8154,7 @@ fn image_sample_get_lod_and_atomic_a16_follow_table44_layout() {
     // Compute test covering:
     //  1. 1D image_sample_l a16=1: v0 = (u=0.25, lod=0.0) (1 VGPR!)
     //  2. 2D image_sample_l_o a16=1: v1 = offset(dx=1,dy=0), v2 = (u=0.25, v=0.25), v3 = (lod=0.0, pad)
-    //  3. 3D image_sample_d a16=1: ddx v[4:5] = [(0.5, 0.25), (0.125, 0)], ddy v[6:7] = [(0.25, 0.5), (0.25, 0)], coords v[8:9] = [(0.25, 0.5), (0.75, 0)]
+    //  3. 3D image_sample_d a16=1 (GFX10.3: 32-bit derivatives in v[40:45], 16-bit coords in v[46:47])
     //  4. 2DArray image_sample_lz a16=1: v[10:11] = [(0.25, 0.75), (2.0, 0)]
     //  5. Cube image_sample_lz a16=1: v[12:13] = [(0.5, 0.5), (2.0, 0)]
     //  6. 2D image_atomic_add a16=1 unorm=1 glc=1: v14 = (x=3 | y<<16=1<<16), v15 = 7
@@ -8120,15 +8171,17 @@ fn image_sample_get_lod_and_atomic_a16_follow_table44_layout() {
         mimg_word0_op(0x034, 1, 0xF, false),
         mimg_word1(20, 1, 0, true) | (2 << 21),
     ]);
-    mov_lit(&mut w, 4, pack16(0x3800, 0x3400));
-    mov_lit(&mut w, 5, pack16(0x3000, 0x0000));
-    mov_lit(&mut w, 6, pack16(0x3400, 0x3800));
-    mov_lit(&mut w, 7, pack16(0x3400, 0x0000));
-    mov_lit(&mut w, 8, pack16(0x3400, 0x3800));
-    mov_lit(&mut w, 9, pack16(0x3A00, 0x0000));
+    mov_lit(&mut w, 40, 0.5f32.to_bits());
+    mov_lit(&mut w, 41, 0.25f32.to_bits());
+    mov_lit(&mut w, 42, 0.125f32.to_bits());
+    mov_lit(&mut w, 43, 0.25f32.to_bits());
+    mov_lit(&mut w, 44, 0.5f32.to_bits());
+    mov_lit(&mut w, 45, 0.25f32.to_bits());
+    mov_lit(&mut w, 46, pack16(0x3400, 0x3800));
+    mov_lit(&mut w, 47, pack16(0x3A00, 0x0000));
     w.extend([
         mimg_word0_op(0x022, 2, 0xF, false),
-        mimg_word1(24, 4, 0, true) | (2 << 21),
+        mimg_word1(24, 40, 0, true) | (2 << 21),
     ]);
     mov_lit(&mut w, 10, pack16(0x3400, 0x3A00));
     mov_lit(&mut w, 11, pack16(0x4000, 0x0000)); // slice = 2.0

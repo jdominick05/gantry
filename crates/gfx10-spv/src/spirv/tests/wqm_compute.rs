@@ -390,8 +390,13 @@ fn int_to_mask_wqm_exec_and_refusals() {
         ("frag_b32", StageConfig::Fragment),
         ("vert_b32", StageConfig::Vertex),
     ] {
-        let m = emit_stage(&build(&gfx_b32, false), &no_io(), RootMode::Legacy(2), config)
-            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let m = emit_stage(
+            &build(&gfx_b32, false),
+            &no_io(),
+            RootMode::Legacy(2),
+            config,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
         assert_eq!(m.required_subgroup_size, Some(32), "{label}");
     }
     let gfx_b64 = [sop1(0x0A, EXEC_LO, 0), S_ENDPGM];
@@ -972,4 +977,41 @@ fn demo_programs_match_reference_on_interpreter() {
     for lane in 0..8u64 {
         assert_eq!(b_mem[&(OUT + 4 * lane)], u32::from(lane < 4));
     }
+}
+
+#[test]
+fn wqm_b32_of_a_known_mask_needs_no_lane_id_and_of_a_literal_has_one() {
+    let program = |source: u32, literal: Option<u32>| {
+        let mut words = vec![
+            vop1(1, 1, 128),            // v1 = 0
+            vop1(1, 2, 129),            // v2 = 1
+            sop1(0x03, 6, 193),         // s_mov_b32 s6, -1
+            sop1(0x09, VCC_LO, source), // s_wqm_b32 vcc_lo, source
+        ];
+        words.extend(literal);
+        words.push(1 << 25 | 2 << 9 | 128); // v_cndmask_b32 v0, 0, v2, vcc
+        words.push(sop2(0x0A, 5, 0x81, 0x80)); // s_cselect_b32 s5, 1, 0
+        words.extend(store(1, 0, 0));
+        words.push(vop1(1, 0, 5)); // v0 = s5
+        words.extend(store(1, 0, 4));
+        words.push(S_ENDPGM);
+        build(&words, false)
+    };
+    for (name, source, literal, set) in [
+        ("null", 125, None, 0),
+        ("0", 128, None, 0),
+        ("literal 0", LIT, Some(0), 0),
+        ("literal -1", LIT, Some(u32::MAX), 1),
+        ("s6", 6, None, 1),
+    ] {
+        let program = program(source, literal);
+        let module = emit_compute_with_lds(&program, &empty_io(), 3, [32, 1, 1], 0)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let mut mem = std::collections::BTreeMap::new();
+        let push = [OUT as u32, (OUT >> 32) as u32, 0];
+        eval_spirv(&module.words, &push, &mut mem);
+        assert_eq!((mem[&OUT], mem[&(OUT + 4)]), (set, set), "{name}");
+    }
+    let program = program(LIT, Some(0x10));
+    emit_compute_with_lds(&program, &empty_io(), 3, [32, 1, 1], 0).expect("a literal by lane");
 }

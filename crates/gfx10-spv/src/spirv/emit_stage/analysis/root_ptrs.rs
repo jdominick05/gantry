@@ -5,12 +5,15 @@ pub(in crate::spirv::emit_stage) fn is_root_ptr_arithmetic(name: &str) -> bool {
         || compare_spec(name).is_some()
         || crate::spirv::half::is_half_op(name)
         || crate::spirv::wide::is_wide_op(name)
+        || crate::spirv::emit_stage::is_dot_op(name)
+        || crate::spirv::emit_stage::is_wide_media_op(name)
         || matches!(
             name,
             "v_cndmask_b32"
                 | "s_cselect_b32"
                 | "s_cselect_b64"
                 | "v_fmac_f32"
+                | "v_fmac_legacy_f32"
                 | "v_mac_f32"
                 | "v_fma_mix_f32"
         )
@@ -24,6 +27,8 @@ pub(in crate::spirv::emit_stage) fn is_root_ptr_arithmetic(name: &str) -> bool {
         || name.starts_with("s_addk")
         || name.starts_with("s_mulk")
         || name.starts_with("s_cmpk")
+        || name.starts_with("s_cmov")
+        || name.starts_with("s_bitcmp")
         || name.starts_with("s_bitset")
 }
 
@@ -295,9 +300,7 @@ pub(in crate::spirv::emit_stage) fn resolve_const_lane(
         Operand::Literal(bits) => Some(bits),
         Operand::Scalar { code, .. } if code == crate::gfx10::NULL => Some(0),
         Operand::Scalar { code, dwords: 1 }
-            if !is_vcc_reg(Reg::S(code))
-                && !is_exec_reg(Reg::S(code))
-                && code != crate::ir::M0 =>
+            if !is_vcc_reg(Reg::S(code)) && !is_exec_reg(Reg::S(code)) && code != crate::ir::M0 =>
         {
             inst.read(Reg::S(code))
                 .and_then(|v| const_u32.get(&v).copied())
@@ -692,17 +695,16 @@ fn augment_root_const_u32(
                 }
             }
         }
-        let vgpr_state_of = |states: &HashMap<Value, VgprConstLat>,
-                             c: &HashMap<Value, u32>,
-                             value: Value| {
-            if let Some(state) = states.get(&value) {
-                state.clone()
-            } else if let Some(&bits) = c.get(&value) {
-                VgprConstLat::uniform(bits)
-            } else {
-                VgprConstLat::bottom()
-            }
-        };
+        let vgpr_state_of =
+            |states: &HashMap<Value, VgprConstLat>, c: &HashMap<Value, u32>, value: Value| {
+                if let Some(state) = states.get(&value) {
+                    state.clone()
+                } else if let Some(&bits) = c.get(&value) {
+                    VgprConstLat::uniform(bits)
+                } else {
+                    VgprConstLat::bottom()
+                }
+            };
         if !vgpr_consts.is_empty() {
             let mut lane_changed = true;
             while lane_changed {
@@ -1086,11 +1088,11 @@ pub(in crate::spirv::emit_stage) fn analyze_root_ptrs(
                             resolve_const_lane(inst, &sources[1], &const_u32, program.wave64)
                         {
                             let src_state = match sources[0] {
-                                Operand::Scalar { code, dwords: 1 } => inst
-                                    .read(Reg::S(code))
-                                    .map_or(LaneLat::Data, |sv| {
+                                Operand::Scalar { code, dwords: 1 } => {
+                                    inst.read(Reg::S(code)).map_or(LaneLat::Data, |sv| {
                                         ptr_to_lane(state_of(&ptr_state, sv))
-                                    }),
+                                    })
+                                }
                                 _ => LaneLat::Data,
                             };
                             next.set(k, src_state);

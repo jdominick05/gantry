@@ -466,6 +466,131 @@ literal pre-pass before the body (`emit` declares none and has no pre-pass). Ids
 are reserved before their definitions. Opcode and enum numbers are literal
 constants; there is deliberately no SPIR-V crate.
 
+### 4.6 Arithmetic coverage and known deviations
+
+The ALU emitter (`spirv/alu_spec.rs`, `spirv/wide.rs`, `spirv/half.rs`, and
+`spirv/emit_stage/{alu,wide,half,half_extra}.rs`) lowers scalar and vector
+RDNA2 (GFX10.3) arithmetic against the public AMD *"RDNA 2" Instruction Set
+Architecture: Reference Guide* (sections 12.1–12.19) and public LLVM AMDGPU
+documentation, without raising the Vulkan 1.3 device floor:
+
+- **Scalar 32/64-bit ALU:** integer, bitwise, carry/borrow, shifts, bitfield
+  mask/extract (`s_bfe_{u,i}{32,64}`), `s_bitcmp{0,1}_b{32,64}`,
+  `s_pack_{ll,lh,hh}_b32_b16`, `s_sext_i32_{i8,i16}`, `s_cmov_b{32,64}`,
+  `s_cmovk_i32`, `s_absdiff_i32`, bit counts/scans (`s_bcnt{0,1}_i32_b{32,64}`,
+  `s_ff{0,1}_i32_b{32,64}`, `s_flbit_i32{,_b32,_b64,_i64}`),
+  `s_bitreplicate_b64_b32`, `s_quadmask_b{32,64}`, and exact `SCC` rules.
+- **Vector integer, media, and 64-bit ALU:** 32-bit integer/bitwise/3-op logic
+  including `v_xor3_b32`, 24-bit multiplies (`v_mul_hi_{u32_u24,i32_i24}`),
+  SAD/MSAD/QSAD/MQSAD (`v_sad_{u8,hi_u8,u16,u32}`, `v_msad_u8`,
+  `v_qsad_pk_u16_u8`, `v_mqsad_pk_u16_u8`, `v_mqsad_u32_u8`), `v_lerp_u8`,
+  `v_sat_pk_u8_i16`, 64-bit vector shifts (`v_{lshlrev,lshrrev}_b64`,
+  `v_ashrrev_i64`), and VOP3B `v_mad_{u64_u32,i64_i32}`.
+- **Packed dot products (`emit_stage/alu/dot.rs`):** `v_dot2[c]_f32_f16`,
+  `v_dot2_{i,u}32_{i,u}16`, `v_dot4[c]_i32_i8`, `v_dot4_u32_u8`, and
+  `v_dot8_{i,u}32_{i,u}4`. Only the 4x8-bit byte forms emit SPIR-V 1.6
+  `OpSDot`/`OpUDot` (`OpSDotAccSat`/`OpUDotAccSat` with `clamp`) and declare
+  `DotProduct` + `DotProductInput4x8BitPacked` (`shaderIntegerDotProduct`,
+  required by Vulkan 1.3); 2x16 and 8x4 forms lower with core 32/64-bit bitfield
+  extracts and arithmetic.
+- **Floating-point 16/32/64-bit ALU:** portable 32-bit lowerings for scalar and
+  packed `f16` (including `v_fmamk_f16`, `v_fmaak_f16`, `v_ldexp_f16`,
+  `v_frexp_{mant,exp_i16}_f16`, `v_cvt_norm_{i16,u16}_f16`), single-rounding
+  legacy FMA (`v_fma_legacy_f32` VOP3 `0x140`, `v_fmac_legacy_f32` VOP2 `0x006`
+  with `0 * x = +0.0`; these and `v_fma_f32` emit `GLSL.std.450 Fma`, which is
+  fused on hardware that fuses but which Vulkan does not promise to fuse
+  without `VK_KHR_shader_fma`), saturating `v_cvt_{i,u}32_f64` (`NaN -> 0`),
+  `v_cmp[x]_*_f64` and `v_cmp[x]_class_f64`, `v_ldexp_f64` and
+  `v_frexp_{mant,exp_i32}_f64`, and domain-guarded `v_{sqrt,rsq,log}_f32` /
+  `v_{sqrt,rsq}_f64` (omitting all guard instructions when the operand is
+  statically proven in range). Modules declare `Float64` only when the shader
+  actually executes an `f64` instruction.
+- **`NULL` register (`125`):** accepted as a zero-valued scalar source across
+  32-, 16-, 64-, and 128-bit operands and as a discarded scalar destination
+  while still executing live `SCC` updates.
+- **Out of scope / refused by name:** division helpers (`v_div_*`), relative
+  SGPR indexing (`s_movrel*`), scalar calls/returns, and unlowered modifiers.
+- **Refused mask forms:** `s_xor_b64`, `s_nand_b64`, `s_nor_b64` and
+  `s_xnor_b64` into `NULL` in wave32 and partial waves, and `s_wqm_b32` into
+  `NULL` in a partial wave, when `SCC` is read. In wave32, a pair whose high
+  register holds a mask that a 32-bit write left there is compared with its
+  bits; 64-bit mask operations and copies that would take it as the upper lanes
+  are refused. Under `Approximate` a 64-bit operation whose result or source is
+  a mask takes a pair only when its high register is the upper half of a 64-bit
+  mask write, is known to be 0, or holds what the launch left there.
+
+Known arithmetic deviations from RDNA2 hardware:
+
+| Topic | Behavior in `gfx10-spv` | Reason |
+|---|---|---|
+| **Denormals** | Ordinary `f32`/`f64` arithmetic uses the Vulkan device's default denormal behavior rather than modelling `MODE.FP_DENORM` per op; legacy-flush opcodes (`v_mul_legacy_f32`, `v_fma_legacy_f32`, `v_fmac_legacy_f32`, `v_mad_f32`, `v_mac_f32`, `v_rcp_f32`, `v_rcp_iflag_f32`), opt-in `F32DenormMode::HardwareFtz32`, and software bit-level `f16`/`ldexp`/`frexp` lowerings flush or preserve explicitly. Under `HardwareFtz32` the zero tests of the legacy multiply and multiply-add are float compares, which rely on the device flushing compare operands (the execution mode allows that but does not require it). | SPIR-V `DenormPreserve`/`DenormFlushToZero` execution modes are module-wide and optional on Vulkan 1.3 devices. |
+| **Signed zeros in `min` / `max`** | `v_min_f32`, `v_max_f32`, `v_min_f64`, and `v_max_f64` emit `GLSL.std.450` `NMin`/`NMax`, which leave the choice between `-0.0` and `+0.0` unspecified in SPIR-V (RDNA2 orders `-0.0 < +0.0`). Bit-level `v_med3_f32` and `f16` `min`/`max` lowerings preserve `-0.0 < +0.0`. | Avoiding per-op bitcast/select overhead on the common `min`/`max` hot path. |
+| **Signed zeros from the multiply-adds** | The sign of a zero result of the legacy multiply-adds and of `v_mad_f32` is the device's: they end in `GLSL.std.450` `Fma` or `OpFAdd`, and do not ask for `SignedZeroInfNanPreserve`. The `fidelity` demo accepts either sign there. `v_mul_legacy_f32` selects its `+0.0` on the bits. | Vulkan leaves the sign of a zero free without that execution mode, which is optional. |
+| **`NaN`, infinities and `-0.0` without `SignedZeroInfNanPreserve`** | The guards of `v_{log,sqrt,rsq}` test the operand's bits. Elsewhere, among them the `abs` and `neg` of `f64` sources and the `NaN` test of `v_cvt_{i32,u32}_f64`, the behaviour for these values is the device's. | The execution mode is optional and module-wide. |
+| **`IEEE` mode** | `MODE.IEEE` is not switched dynamically: `clamp` maps `NaN` to `+0.0` and `min`/`max` return the non-NaN operand (`NMin`/`NMax`), matching DX10/non-IEEE shader defaults rather than signaling-NaN propagation. | Vulkan SPIR-V does not expose floating-point exception traps or dynamic `IEEE` mode bits. |
+| **Output modifiers (`omod`)** | `omod` (`*2`, `*4`, `*0.5`) lowers as a post-operation `OpFMul`, which can double-round on subnormal or overflow boundaries and does not depend on dynamic `MODE` fields; `omod` on `f16` subnormal-preserving unary ops (`v_rcp_f16`, `v_rsq_f16`, `v_frexp_mant_f16`, `v_sqrt_f16`, `v_log_f16`) is refused by name. | Keeps post-op scaling to one instruction without software floating-point emulation. |
+| **`v_fma_mix{lo,hi}_f16` with `f32` sources** | Pure-`f16` inputs take the exact single-rounding `f16_fma_exact` path (`TwoSum` + round-to-odd in `emit_stage/half.rs`). When any input is `f32`, `GLSL.std.450 Fma` rounds once to `f32` and `f32_to_f16_bits` rounds a second time to `f16`, which can differ by 1 ULP when the exact result lands on an `f16` midpoint. | Avoiding double rounding on `f32` inputs without optional `shaderFloat64` requires multi-word Dekker/Veltkamp error-free expansion (`NoContraction` + subnormal scaling) that adds well over 100 SPIR-V words per op. |
+| **`v_alignbyte_b32` shift mask** | Uses `S2 & 3` (`S2[1:0]`, 0–3 bytes) matching GCN/CDNA/RDNA3 documentation and GFX10.3 hardware, rather than the Nov 2020 RDNA2 PDF section 12.12 typo `S2.u[4:0]`. | Documented manual erratum (copy-paste from `v_alignbit_b32`). |
+
+### 4.7 Image (MIMG) coverage and known deviations
+
+The MIMG decoder (`gfx10/opcodes.rs`, `gfx10/fields.rs`), IR (`ir/effects.rs`),
+and emitter (`spirv/mimg.rs`, `spirv/emit_stage/image/`) lower RDNA2 (GFX10.3)
+image instructions against the public AMD *"RDNA 2" Instruction Set Architecture:
+Reference Guide* (sections 8.2, 12.16, and Table 44), Vulkan 1.3 (§16.8–16.9),
+SPIR-V 1.6 (§3.42.10, §3.42.18), and public LLVM AMDGPU (`gfx1030`) documentation:
+
+- **Dimensions:** `1D`, `1DArray`, `2D`, `2DArray`, `3D`, `Cube`, and `CubeArray`
+  (dispatched at runtime from T# word 3 `[30:28] == 5` on `dim = 3` and gated by
+  `SampledCubeArray`). `2D MSAA` (`dim = 6`) and `2D MSAA Array` (`dim = 7`) are
+  refused by name (`"2D MSAA image"`, `"2D MSAA array image"`).
+- **Sampling (`image_sample*`) & LOD query (`image_get_lod`):** all combinations
+  of `_c`, `_d`, `_cd`, `_l`, `_b`, `_lz`, `_cl`, `_o`, and GFX10.3 `_g16`
+  (`0x020..=0x03f`, `0x060`, `0x068..=0x06f`, `0x0a2..=0x0bb`, `0x0e8..=0x0ef`).
+  On `Cube`/`CubeArray`, `_o` and `unorm = 1` are refused by name; on `3D`, `_c`
+  is refused by name (`"image_sample_c 3d"`). Implicit-LOD forms (`image_get_lod`,
+  `_b`, and non-gradient `_cl`) require Fragment; other stages refuse by name
+  (`"non-fragment implicit lod"`). Non-Fragment plain `image_sample[_c][_o]`
+  lowers to explicit LOD `0.0`.
+- **Gather (`image_gather4*`):** `image_gather4`, `_c`, `_l`, `_lz`, `_o`, and
+  their combinations on `2D`, `2DArray`, `Cube`, and `CubeArray` (core
+  `OpImageGather` / `OpImageDrefGather` for mip 0 with in-range constant offsets;
+  portable 4-tap explicit-LOD lowering on `2D`/`2DArray` for non-zero/dynamic
+  `_l` or dynamic/out-of-range `_o`). Gather `_b`, `_cl`, `_b_cl`, Fragment
+  implicit-LOD gather, `1D`/`1DArray`/`3D` gather, and `image_gather4h` (`0x061`,
+  4×1 horizontal gather) are refused by name.
+- **Loads, stores, and queries:** `image_load`, `image_load_mip`, `image_store`,
+  `image_store_mip` (statically zero mip; non-zero refused), and
+  `image_get_resinfo` (including `a16 = 1` across all 7 dimensions). Raw packed
+  no-conversion forms (`image_load[_mip]_pck[_sgn]`, `image_store[_mip]_pck`)
+  and `image_msaa_load` (`0x080`) are decoded accurately and refused by name.
+- **Storage-image atomics (`image_atomic_*`):** all 16 RDNA2 image atomics on
+  `1D`, `1DArray`, `2D`, `2DArray`, and `3D` in both 32-bit (`R32ui`, core
+  Vulkan 1.3) and 64-bit (`R64ui`, gated on `Int64Atomics` + `Int64ImageEXT`),
+  with `glc` controlling return value and `a16` supported. `swap`, `cmpswap`,
+  `add`, `sub`, `smin`, `umin`, `smax`, `umax`, `and`, `or`, `xor` emit native
+  `OpAtomic*`; `inc`, `dec`, `fcmpswap`, `fmin`, `fmax` lower via portable
+  CAS-loop helpers (`emit_stage/image/atomic_cas.rs`) using `OpAtomicLoad` +
+  `OpAtomicCompareExchange` and integer IEEE-754 comparisons without requiring
+  `Float64` or `VK_EXT_shader_atomic_float*`.
+- **Addressing & modifiers:** sequential and non-sequential address (NSA,
+  `nsize = 1..=3` including trailing sequential overflow) in exact Table 44 order
+  (`offset`, `bias`, `compare`, `ddx`, `ddy`, `coords`, `slice`, `lod`/`clamp`).
+  On GFX10.3 (`HasG16`), `a16` (16-bit coords/mip/clamp) and `_g16` (16-bit
+  gradients) are independent; both unpack in 32-bit arithmetic with no `Float16`
+  or `Int16` capability. `dmask`, `unorm`, `glc`, `dlc`, and `d16` are supported
+  where defined; `slc` (`"image slc"`), `r128` (`"image r128"`), `tfe`
+  (`"image tfe"`), and `lwe` (`"image lwe"`) are refused by name.
+
+Known MIMG deviations from RDNA2 hardware:
+
+| Topic | Behavior in `gfx10-spv` | Reason |
+|---|---|---|
+| **Coarse derivatives (`_cd`, `_cd_g16`)** | Lowered identically to `_d` / `_d_g16` via `OpImageSampleExplicitLod` / `OpImageSampleDrefExplicitLod` with `Grad` (sharing the same deduplicated helper). | AMD RDNA2 ISA §8.2 / §12.16 Table 101 defines `_cd` with identical explicit derivative operands while allowing coarse quad-wide LOD evaluation; Vulkan 1.3 §16.8.1–16.8.2 and SPIR-V 1.6 §3.42.10 compute per-invocation LOD from those explicit derivatives, satisfying the explicit-gradient contract. |
+| **Residency (`tfe`, `lwe`)** | Refused by name (`"image tfe"`, `"image lwe"`). | Vulkan sparse residency (`OpImageSparse*`) requires optional `shaderResourceResidency` + per-dimension `sparseResidency*` device features not currently queried or bound by `gantry-host`. |
+| **MSAA (`dim = 6/7`, `image_msaa_load`)** | Refused by name (`"2D MSAA image"`, `"2D MSAA array image"`, `"image_msaa_load"`). | Binding-0/2 heap slots enforce `sample_count == 1` and `shaderStorageImageMultisample` is not enabled by `gantry-host`. |
+| **Cache coherence (`slc`, `dlc`)** | `slc` is refused by name (`"image slc"`) matching global/MUBUF/scratch/SMEM; `dlc` is accepted as an L1-bypass hint. | SPIR-V image operations have no per-instruction system-cache bypass qualifier. |
+
 ## 5. Shader ABI
 
 The decision that ties the two halves together is in

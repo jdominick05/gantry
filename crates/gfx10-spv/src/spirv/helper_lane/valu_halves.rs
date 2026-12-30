@@ -579,7 +579,7 @@ pub(super) fn valu_dpp_operands_ok(
     }
     let is_fmac = matches!(
         name,
-        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
+        "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
     );
     if (old_needed_base || is_fmac)
         && !inst

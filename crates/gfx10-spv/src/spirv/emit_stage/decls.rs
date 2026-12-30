@@ -8,6 +8,7 @@ pub(super) struct StageDecls {
     pub(super) const_offsets: BTreeMap<(usize, usize), [i32; 3]>,
     pub(super) legacy_mads: BTreeMap<(usize, usize), (Option<u32>, u32)>,
     pub(super) legacy_mul_product: Option<u32>,
+    pub(super) legacy_products: BTreeMap<(usize, usize), u32>,
     pub(super) samplers: Option<u32>,
     pub(super) void: u32,
     pub(super) u32_type: u32,
@@ -32,9 +33,9 @@ pub(super) struct StageDecls {
     pub(super) uint_unknown_storage_ids: [Option<StorageImageIds>; ImageShape::COUNT],
     pub(super) sint_storage_ids: [Option<StorageImageIds>; ImageShape::COUNT],
     pub(super) atomic_image_ids: [Option<AtomicStorageImageIds>; ImageShape::COUNT],
-    pub(super) atomic_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
+    pub(super) atomic_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     pub(super) atomic64_image_ids: [Option<AtomicStorageImageIds>; ImageShape::COUNT],
-    pub(super) atomic64_fns: BTreeMap<(usize, u32), AtomicImageFnIds>,
+    pub(super) atomic64_fns: BTreeMap<(usize, ImageAtomicOp), AtomicImageFnIds>,
     pub(super) cube_resinfo_helper: Option<CubeResinfoHelperIds>,
     pub(super) noncube_resinfo_helpers: [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT],
     pub(super) load_helpers: [Option<LoadHelperIds>; ImageShape::COUNT],
@@ -92,6 +93,7 @@ pub(super) struct StageDecls {
     pub(super) guarded_store_fn: Option<u32>,
     pub(super) flush_denormal_fn: Option<u32>,
     pub(super) legacy_mul_fn: Option<u32>,
+    pub(super) transcendental_fns: [Option<u32>; 3],
     pub(super) bvh_helper: Option<bvh::BvhHelperIds>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
     pub(super) merge_undefs: Option<(u32, u32, u32)>,
@@ -115,6 +117,7 @@ pub(super) fn emit_declarations(
     const STORAGE_INPUT: u32 = 1;
 
     let &PreparedStage {
+        stage,
         dpp_ballot,
         lds_dwords,
         ref plan,
@@ -195,6 +198,7 @@ pub(super) fn emit_declarations(
         atomic64_fns,
         legacy_mads,
         legacy_mul_product,
+        legacy_products,
         bvh_no_contraction,
         bvh_va_hook_fn,
         bvh_sample_state_var,
@@ -1244,7 +1248,8 @@ pub(super) fn emit_declarations(
     for block in &program.blocks {
         for inst in &block.insts {
             let name = inst.name();
-            need_legacy_mul |= alu::uses_legacy_mul(name);
+            need_legacy_mul |= alu::uses_legacy_mul(name)
+                && (!hw_ftz32 || alu::known_operands(inst) == alu::KnownOperands::Nothing);
             need_flush_denormal |= !hw_ftz32 && alu::uses_flush_denormal(name);
             buffer_load |= buffer_load_dwords(name) != 0;
             heap_load_dword |=
@@ -1499,12 +1504,17 @@ pub(super) fn emit_declarations(
         None
     };
     let buffer_load_fn = buffer_load.then(|| writer.id());
-    let flush_denormal_type = need_flush_denormal.then(|| {
+    let need_guard = alu::guarded_transcendentals(program, stage, &setup.scalar_const_u32);
+    // One `f32 -> f32` type: a module may not declare it twice.
+    let unary_f32_type = (need_flush_denormal || need_guard.contains(&true)).then(|| {
         let id = writer.id();
         writer.op(OP_TYPE_FUNCTION, &[id, f32_type, f32_type]);
         id
     });
+    let flush_denormal_type = unary_f32_type.filter(|_| need_flush_denormal);
     let flush_denormal_fn = need_flush_denormal.then(|| writer.id());
+    let transcendental_type = unary_f32_type.filter(|_| need_guard.contains(&true));
+    let transcendental_fns = need_guard.map(|needed| needed.then(|| writer.id()));
     let legacy_mul_type = need_legacy_mul.then(|| {
         let id = writer.id();
         writer.op(OP_TYPE_FUNCTION, &[id, f32_type, f32_type, f32_type]);
@@ -1994,6 +2004,7 @@ pub(super) fn emit_declarations(
         const_offsets,
         legacy_mads,
         legacy_mul_product,
+        legacy_products,
         samplers,
         void,
         u32_type,
@@ -2078,6 +2089,7 @@ pub(super) fn emit_declarations(
         guarded_store_fn,
         flush_denormal_fn,
         legacy_mul_fn,
+        transcendental_fns,
         bvh_helper,
         ladder_undefs,
         merge_undefs,
@@ -2093,6 +2105,7 @@ pub(super) fn emit_declarations(
             guarded_load_type,
             guarded_store_type,
             flush_denormal_type,
+            transcendental_type,
             legacy_mul_type,
             lds_load_type,
             lds_store_type,

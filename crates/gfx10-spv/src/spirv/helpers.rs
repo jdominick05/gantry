@@ -109,7 +109,7 @@ pub(super) fn valu_unsupported_modifier(inst: &Inst) -> bool {
     if name == "v_fma_mix_f32" {
         return value.sdwa.is_some() || value.dpp.is_some() || value.abs != 0;
     }
-    if name == "v_mad_legacy_f32" && (value.sdwa.is_some() || value.dpp.is_some()) {
+    if name == "v_fma_legacy_f32" && (value.sdwa.is_some() || value.dpp.is_some()) {
         return true;
     }
     if emit_stage::is_permlane(name) {
@@ -125,6 +125,9 @@ pub(super) fn valu_unsupported_modifier(inst: &Inst) -> bool {
     }
     if emit_stage::is_dot_op(name) {
         return emit_stage::dot_refusal(inst).is_some();
+    }
+    if emit_stage::is_wide_media_op(name) {
+        return emit_stage::wide_media_unsupported_modifier(inst);
     }
     if half::is_half_op(name) {
         return half::half_unsupported_modifier(inst);
@@ -149,7 +152,7 @@ pub(super) fn valu_unsupported_modifier(inst: &Inst) -> bool {
     let is_known_valu = is_known_no_mod_valu
         || matches!(
             name,
-            "v_mov_b32" | "v_cndmask_b32" | "v_fmac_f32" | "v_mac_f32"
+            "v_mov_b32" | "v_cndmask_b32" | "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32"
         )
         || compare_spec(name).is_some()
         || alu_spec(name).is_some();
@@ -210,7 +213,7 @@ pub(super) fn valu_unsupported_modifier(inst: &Inst) -> bool {
             }
         }
         "v_cndmask_b32" => (&[Ty::F32, Ty::F32], None, 2),
-        "v_fmac_f32" | "v_mac_f32" => (&[Ty::F32, Ty::F32], Some(Ty::F32), 2),
+        "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" => (&[Ty::F32, Ty::F32], Some(Ty::F32), 2),
         _ if compare_spec(name).is_some() => {
             let spec = compare_spec(name).expect("checked");
             let args = match spec.half {
@@ -313,6 +316,11 @@ pub(super) fn valu_unsupported_modifier(inst: &Inst) -> bool {
                 | "v_mul_i32_i24"
                 | "v_mad_u32_u24"
                 | "v_mad_i32_i24"
+                | "v_sad_u8"
+                | "v_sad_hi_u8"
+                | "v_sad_u16"
+                | "v_sad_u32"
+                | "v_msad_u8"
         );
     let omod_ok = result_ty == Some(Ty::F32) || name == "v_cvt_f16_f32";
     if (value.clamp && !clamp_ok) || (value.omod != 0 && !omod_ok) {
@@ -359,6 +367,7 @@ pub(super) enum CompareKind {
     Ordered { unordered: bool },
     ClassF32,
     ClassF16,
+    ClassF64,
     BitCmp { zero: bool },
 }
 
@@ -375,6 +384,7 @@ pub(super) struct CompareSpec {
     pub(super) args: [Ty; 2],
     pub(super) signed_imm: bool,
     pub(super) half: Option<HalfCmp>,
+    pub(super) f64_cmp: bool,
 }
 
 pub(super) fn compare_spec(name: &str) -> Option<CompareSpec> {
@@ -386,6 +396,7 @@ pub(super) fn compare_spec(name: &str) -> Option<CompareSpec> {
             args: [Ty::U32, Ty::U32],
             signed_imm: false,
             half: None,
+            f64_cmp: false,
         });
     }
     let is_cmpk = name.starts_with("s_cmpk_");
@@ -399,18 +410,29 @@ pub(super) fn compare_spec(name: &str) -> Option<CompareSpec> {
         args,
         signed_imm: is_cmpk && name.ends_with("_i32"),
         half: None,
+        f64_cmp: false,
     };
     let half_spec = |kind, half| CompareSpec {
         kind,
         args: [Ty::U32, Ty::U32],
         signed_imm: false,
         half: Some(half),
+        f64_cmp: false,
+    };
+    let f64_spec = |kind| CompareSpec {
+        kind,
+        args: [Ty::U32, Ty::U32],
+        signed_imm: false,
+        half: None,
+        f64_cmp: true,
     };
     let cmp = |op, ty| spec(CompareKind::Op(op), [ty, ty]);
     let cmp16 = |op, half| half_spec(CompareKind::Op(op), half);
+    let cmp64 = |op| f64_spec(CompareKind::Op(op));
     Some(match kind {
         "class_f32" => spec(CompareKind::ClassF32, [Ty::F32, Ty::U32]),
         "class_f16" => half_spec(CompareKind::ClassF16, HalfCmp::F16),
+        "class_f64" => f64_spec(CompareKind::ClassF64),
         "f_i32" | "f_u32" => spec(CompareKind::Const(false), [Ty::U32, Ty::U32]),
         "t_i32" | "t_u32" => spec(CompareKind::Const(true), [Ty::U32, Ty::U32]),
         "eq_u32" | "eq_i32" => cmp(OP_I_EQUAL, Ty::U32),
@@ -442,6 +464,22 @@ pub(super) fn compare_spec(name: &str) -> Option<CompareSpec> {
         "nle_f32" => cmp(OP_F_UNORD_GREATER_THAN, Ty::F32),
         "ngt_f32" => cmp(OP_F_UNORD_LESS_THAN_EQUAL, Ty::F32),
         "nlt_f32" => cmp(OP_F_UNORD_GREATER_THAN_EQUAL, Ty::F32),
+        "f_f64" => f64_spec(CompareKind::Const(false)),
+        "tru_f64" => f64_spec(CompareKind::Const(true)),
+        "o_f64" => f64_spec(CompareKind::Ordered { unordered: false }),
+        "u_f64" => f64_spec(CompareKind::Ordered { unordered: true }),
+        "eq_f64" => cmp64(OP_F_ORD_EQUAL),
+        "lg_f64" => cmp64(OP_F_ORD_NOT_EQUAL),
+        "lt_f64" => cmp64(OP_F_ORD_LESS_THAN),
+        "gt_f64" => cmp64(OP_F_ORD_GREATER_THAN),
+        "le_f64" => cmp64(OP_F_ORD_LESS_THAN_EQUAL),
+        "ge_f64" => cmp64(OP_F_ORD_GREATER_THAN_EQUAL),
+        "nlg_f64" => cmp64(OP_F_UNORD_EQUAL),
+        "neq_f64" => cmp64(OP_F_UNORD_NOT_EQUAL),
+        "nge_f64" => cmp64(OP_F_UNORD_LESS_THAN),
+        "nle_f64" => cmp64(OP_F_UNORD_GREATER_THAN),
+        "ngt_f64" => cmp64(OP_F_UNORD_LESS_THAN_EQUAL),
+        "nlt_f64" => cmp64(OP_F_UNORD_GREATER_THAN_EQUAL),
         "f_f16" => half_spec(CompareKind::Const(false), HalfCmp::F16),
         "tru_f16" => half_spec(CompareKind::Const(true), HalfCmp::F16),
         "o_f16" => half_spec(CompareKind::Ordered { unordered: false }, HalfCmp::F16),

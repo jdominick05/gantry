@@ -1,5 +1,6 @@
 //! Wave mask moves, bitwise mask/64-bit logic, and whole-quad-mode (`s_wqm`) lowering.
 use super::*;
+use crate::spirv::exec::{every_lane, known_mask_dword, known_mask_pair};
 
 impl StageEmit<'_> {
     pub(in crate::spirv::emit_stage) fn wave_move_mask(
@@ -54,6 +55,14 @@ impl StageEmit<'_> {
             for &(_, value) in &data {
                 self.copy_value(writer, value, source[0], Ty::Bool, offset)?;
                 defined.insert(value);
+            }
+            return Ok(());
+        }
+        if data.is_empty() && is_null_dst(inst) {
+            if self.operand_is_mask_pair(inst, source) {
+                let _ = self.mask_pair_ids(writer, inst, source, 2, defined, name)?;
+            } else if !matches!(*source, Operand::Literal(_)) {
+                let _ = self.wide_pair(writer, defined, inst, *source)?;
             }
             return Ok(());
         }
@@ -205,7 +214,15 @@ impl StageEmit<'_> {
             }
             return Ok(());
         }
-        if data.len() != 2
+        if data.is_empty() && is_null_dst(inst) {
+            if self.operand_is_mask_pair(inst, source) {
+                let src = self.int_pair_mask_bool(writer, defined, inst, source, name)?;
+                let result = writer.id();
+                writer.op(OP_LOGICAL_NOT, &[self.bool_type, result, src]);
+                self.write_mask_scc(writer, defined, inst, result, offset)?;
+                return Ok(());
+            }
+        } else if data.len() != 2
             || data
                 .iter()
                 .any(|(reg, _)| is_exec_reg(*reg) || !matches!(reg, Reg::S(_)))
@@ -338,6 +355,9 @@ impl StageEmit<'_> {
                 .first()
                 .map(|&(_, value)| self.ty(value))
                 .unwrap_or(Ty::U32);
+            if data.is_empty() && is_null_dst(inst) {
+                return Ok(());
+            }
             if dest_ty == Ty::Bool {
                 for &(_, value) in &data {
                     self.copy_value(writer, value, result, Ty::Bool, offset)?;
@@ -430,10 +450,11 @@ impl StageEmit<'_> {
             .filter(|(reg, _)| *reg != Reg::Scc)
             .copied()
             .collect();
-        if data.len() != 2
-            || data
-                .iter()
-                .any(|(reg, _)| is_exec_reg(*reg) || !matches!(reg, Reg::S(_)))
+        if !(data.is_empty() && is_null_dst(inst))
+            && (data.len() != 2
+                || data
+                    .iter()
+                    .any(|(reg, _)| is_exec_reg(*reg) || !matches!(reg, Reg::S(_))))
         {
             return Err(ShaderError::Unsupported {
                 offset,
@@ -563,6 +584,9 @@ impl StageEmit<'_> {
                     .copied()
                     .filter(|(reg, _)| *reg != Reg::Scc)
                     .collect();
+                if data.is_empty() && is_null_dst(inst) {
+                    return Ok(());
+                }
                 if data.len() != results.len()
                     || data
                         .iter()
@@ -586,38 +610,27 @@ impl StageEmit<'_> {
                         what: "wave64 wqm b32",
                     });
                 }
-                let folded = if dwords == 1 {
-                    match *src {
-                        Operand::Const(128) => Some(false),
-                        Operand::Const(193) => Some(true),
-                        _ => None,
-                    }
+                // What `integer_mask_use` takes for known: it declares no lane id for that.
+                let known = if dwords == 1 {
+                    known_mask_dword(inst, src, self.scalar_const_u32).map(|bits| (bits, bits))
                 } else {
-                    crate::spirv::wide::inline_int64(src).and_then(|(lo, hi)| {
-                        if self.program.wave64 {
-                            if lo == 0 && hi == 0 {
-                                Some(false)
-                            } else if lo == u32::MAX && hi == u32::MAX {
-                                Some(true)
-                            } else {
-                                None
-                            }
-                        } else if lo == 0 {
-                            Some(false)
-                        } else if lo == u32::MAX {
-                            Some(true)
-                        } else {
-                            None
-                        }
-                    })
+                    known_mask_pair(inst, src, self.scalar_const_u32)
                 };
-                if let Some(is_true) = folded {
+                if let Some((lo, hi)) = known
+                    && let Some(is_true) = every_lane(lo, hi, self.program.wave64)
+                {
                     let bool_id = if is_true { self.true_id } else { self.false_id };
                     if let Some(&(_, scc)) = inst.writes.iter().find(|(reg, _)| *reg == Reg::Scc)
                         && self.live.contains(&scc)
                     {
                         let flag = self.slot(scc, off)?;
-                        w.op(OP_COPY_OBJECT, &[self.bool_type, flag, bool_id]);
+                        // `D != 0`, over both dwords also in wave32.
+                        let any = if lo | hi != 0 {
+                            self.true_id
+                        } else {
+                            self.false_id
+                        };
+                        w.op(OP_COPY_OBJECT, &[self.bool_type, flag, any]);
                         def.insert(scc);
                     }
                     for &(reg, val) in &inst.writes {

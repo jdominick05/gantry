@@ -22,6 +22,7 @@ pub(super) struct HelperTypes {
     pub(super) guarded_load_type: Option<u32>,
     pub(super) guarded_store_type: Option<u32>,
     pub(super) flush_denormal_type: Option<u32>,
+    pub(super) transcendental_type: Option<u32>,
     pub(super) legacy_mul_type: Option<u32>,
     pub(super) lds_load_type: Option<u32>,
     pub(super) lds_store_type: Option<u32>,
@@ -148,6 +149,7 @@ impl StageEmit<'_> {
             guarded_load_type,
             guarded_store_type,
             flush_denormal_type,
+            transcendental_type,
             legacy_mul_type,
             lds_load_type,
             lds_store_type,
@@ -179,6 +181,7 @@ impl StageEmit<'_> {
             guarded_store: guarded_store_fn,
             flush_denormal_fn,
             legacy_mul_fn,
+            transcendental_fns,
             legacy_mul_product,
             u32_type,
             u64_type,
@@ -332,6 +335,28 @@ impl StageEmit<'_> {
                 value_pointer,
             );
         }
+        if let Some(ty) = transcendental_type {
+            let ids = alu::GuardIds {
+                f32_type,
+                u32_type,
+                bool_type,
+                glsl: self.glsl,
+            };
+            for (glsl_op, function) in (30..).zip(transcendental_fns) {
+                if let Some(function) = function {
+                    alu::guard_helper(
+                        writer,
+                        function,
+                        ty,
+                        small_branchless,
+                        glsl_op,
+                        &ids,
+                        u32_constants,
+                        &self.f32_constants,
+                    );
+                }
+            }
+        }
         if let (Some(function), Some(ty)) = (flush_denormal_fn, flush_denormal_type) {
             alu::flush_denormal_helper(
                 writer,
@@ -349,7 +374,7 @@ impl StageEmit<'_> {
         if let (Some(function), Some(ty), Some(product_id)) =
             (legacy_mul_fn, legacy_mul_type, legacy_mul_product)
         {
-            let min_normal_u32 = self.hw_ftz32.then(|| u32_constants[&MIN_NORMAL]);
+            let f32_zero = self.hw_ftz32.then(|| self.f32_constants[&0]);
             if self.hw_ftz32 || flush_denormal_fn.is_some() {
                 alu::legacy_mul_helper(
                     writer,
@@ -362,7 +387,7 @@ impl StageEmit<'_> {
                     flush_denormal_fn,
                     product_id,
                     u32_constants[&ABS_MASK],
-                    min_normal_u32,
+                    f32_zero,
                     zero,
                 );
             }
@@ -701,57 +726,121 @@ impl StageEmit<'_> {
                 );
             }
         }
-        for (&(shape_idx, spirv_op), &func) in atomic_fns {
+        for (&(shape_idx, op), &func) in atomic_fns {
             let shape = ImageShape::ALL[shape_idx];
             let coord_type = storage_coord_type(shape).expect("coord type");
             let img = atomic_image_ids[shape_idx].expect("atomic storage image");
-            image_atomic_helper(
-                writer,
-                func.function,
-                func.function_type,
-                heavy,
-                u32_type,
-                u32_type,
-                coord_type,
-                bool_type,
-                img.element,
-                img.texel_ptr,
-                img.variable,
-                func.slot_param,
-                func.element_id,
-                zero,
-                zero,
-                u32_constants[&SCOPE_DEVICE],
-                u32_constants[&MEMORY_SEMANTICS_RELAXED],
-                spirv_op,
-                func.compare_exchange,
-            );
+            match op {
+                ImageAtomicOp::Direct(spirv_op) => image_atomic_helper(
+                    writer,
+                    func.function,
+                    func.function_type,
+                    heavy,
+                    u32_type,
+                    u32_type,
+                    coord_type,
+                    bool_type,
+                    img.element,
+                    img.texel_ptr,
+                    img.variable,
+                    func.slot_param,
+                    func.element_id,
+                    zero,
+                    zero,
+                    u32_constants[&SCOPE_DEVICE],
+                    u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                    spirv_op,
+                    func.compare_exchange,
+                ),
+                ImageAtomicOp::Cas(cas_op) => image::emit_image_cas_atomic_helper(
+                    writer,
+                    func.function,
+                    func.function_type,
+                    heavy,
+                    u32_type,
+                    u32_type,
+                    coord_type,
+                    bool_type,
+                    img.element,
+                    img.texel_ptr,
+                    img.variable,
+                    func.slot_param,
+                    func.element_id,
+                    image::CasAtomicConsts {
+                        zero_sample: zero,
+                        zero,
+                        one,
+                        scope: u32_constants[&SCOPE_DEVICE],
+                        semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                        float_bits: op.is_float_cas().then(|| {
+                            (
+                                u32_constants[&ABS_MASK],
+                                u32_constants[&INF_BITS],
+                                u32_constants[&SIGN_BIT],
+                            )
+                        }),
+                    },
+                    cas_op,
+                ),
+            }
         }
-        for (&(shape_idx, spirv_op), &func) in atomic64_fns {
+        for (&(shape_idx, op), &func) in atomic64_fns {
             let shape = ImageShape::ALL[shape_idx];
             let coord_type = storage_coord_type(shape).expect("coord type");
             let img = atomic64_image_ids[shape_idx].expect("atomic64 storage image");
-            image_atomic_helper(
-                writer,
-                func.function,
-                func.function_type,
-                heavy,
-                u32_type,
-                u64_type,
-                coord_type,
-                bool_type,
-                img.element,
-                img.texel_ptr,
-                img.variable,
-                func.slot_param,
-                func.element_id,
-                zero,
-                u64_constants[&0],
-                u32_constants[&SCOPE_DEVICE],
-                u32_constants[&MEMORY_SEMANTICS_RELAXED],
-                spirv_op,
-                func.compare_exchange,
-            );
+            match op {
+                ImageAtomicOp::Direct(spirv_op) => image_atomic_helper(
+                    writer,
+                    func.function,
+                    func.function_type,
+                    heavy,
+                    u32_type,
+                    u64_type,
+                    coord_type,
+                    bool_type,
+                    img.element,
+                    img.texel_ptr,
+                    img.variable,
+                    func.slot_param,
+                    func.element_id,
+                    zero,
+                    u64_constants[&0],
+                    u32_constants[&SCOPE_DEVICE],
+                    u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                    spirv_op,
+                    func.compare_exchange,
+                ),
+                ImageAtomicOp::Cas(cas_op) => image::emit_image_cas_atomic_helper(
+                    writer,
+                    func.function,
+                    func.function_type,
+                    heavy,
+                    u32_type,
+                    u64_type,
+                    coord_type,
+                    bool_type,
+                    img.element,
+                    img.texel_ptr,
+                    img.variable,
+                    func.slot_param,
+                    func.element_id,
+                    image::CasAtomicConsts {
+                        zero_sample: zero,
+                        zero: u64_constants[&0],
+                        one: u64_constants[&1],
+                        scope: u32_constants[&SCOPE_DEVICE],
+                        semantics: u32_constants[&MEMORY_SEMANTICS_RELAXED],
+                        float_bits: op.is_float_cas().then(|| {
+                            (
+                                u64_constants[&0x7FFF_FFFF_FFFF_FFFF],
+                                u64_constants[&0x7FF0_0000_0000_0000],
+                                u64_constants[&0x8000_0000_0000_0000],
+                            )
+                        }),
+                    },
+                    cas_op,
+                ),
+            }
         }
         if let Some(helper) = cube_resinfo_helper {
             self.emit_cube_resinfo_helper(writer, helper)?;

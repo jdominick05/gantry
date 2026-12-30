@@ -44,6 +44,7 @@ pub(super) fn image_load_operands_faithful(
         a16,
         tfe,
         lwe,
+        cache,
         ..
     } = &inst.fields
     else {
@@ -51,6 +52,7 @@ pub(super) fn image_load_operands_faithful(
     };
     if *tfe
         || *lwe
+        || cache.slc
         || !meta
             .resource_prov
             .is_readonly_mimg(inst, mimg_op, *dim, rsrc)
@@ -87,31 +89,46 @@ pub(super) fn image_load_operands_faithful(
     };
     let mimg_coords_u8 = shape.mimg_coords();
     let mimg_coords = usize::from(mimg_coords_u8);
-    let has_lod_or_clamp =
-        matches!(mimg_op, MimgOp::Sample(mods) | MimgOp::Gather4(mods) if mods.lod || mods.clamp);
+    let has_trailing = matches!(mimg_op, MimgOp::Sample(mods) | MimgOp::Gather4(mods) if mods.lod || mods.clamp)
+        || matches!(mimg_op, MimgOp::Load { mip: true });
     // Compute how many leading non-coord VGPRs precede the packed coords:
-    // - Sample/Gather4/GetLod: offset, bias, compare, 2*grad_dwords
-    // - Load / GetResinfo: `a16` only affects Load's coords (`mimg_coords` starting at 0).
-    let (coord_start, coord_dwords) = match mimg_op {
+    // - Sample/Gather4: offset, bias, compare, 2*grad_dwords (`mods.g16` packs
+    //   derivatives independently of `*a16` on GFX10.3/RDNA2).
+    // - Load / LoadMip / GetLod: coords start at 0 (`a16` packs coords + mip).
+    // - GetResinfo: single mip VGPR at 0 (`LO` only when `*a16`).
+    let (grad_start, grad_dwords_per_axis, g16_odd_grad, coord_start, coord_dwords) = match mimg_op
+    {
         MimgOp::Sample(mods) | MimgOp::Gather4(mods) => {
-            let grad_dwords_per_axis = if mods.grad {
-                let g = shape.mimg_grad_components();
-                usize::from(if *a16 { g.div_ceil(2) } else { g })
+            let whole =
+                usize::from(mods.offset) + usize::from(mods.bias) + usize::from(mods.compare);
+            let mimg_grads = if mods.grad {
+                shape.mimg_grad_components()
             } else {
                 0
             };
-            let start = usize::from(mods.offset)
-                + usize::from(mods.bias)
-                + usize::from(mods.compare)
-                + 2 * grad_dwords_per_axis;
+            let grad_per_axis = usize::from(if mods.g16 {
+                mimg_grads.div_ceil(2)
+            } else {
+                mimg_grads
+            });
+            let start = whole + 2 * grad_per_axis;
             let count = if *a16 {
                 mimg_coords.div_ceil(2)
             } else {
                 mimg_coords
             };
-            (start, count)
+            (
+                whole,
+                grad_per_axis,
+                mods.g16 && mimg_grads % 2 == 1,
+                start,
+                count,
+            )
         }
-        MimgOp::GetLod => (
+        MimgOp::GetLod | MimgOp::Load { .. } => (
+            0,
+            0,
+            false,
             0,
             if *a16 {
                 mimg_coords.div_ceil(2)
@@ -119,15 +136,7 @@ pub(super) fn image_load_operands_faithful(
                 mimg_coords
             },
         ),
-        MimgOp::Load { .. } => (
-            0,
-            if *a16 {
-                mimg_coords.div_ceil(2)
-            } else {
-                mimg_coords
-            },
-        ),
-        MimgOp::GetResinfo => (0, 0),
+        MimgOp::GetResinfo => (0, 0, false, 0, 0),
         _ => return false,
     };
     // Gather all VGPR registers from `addr` in order.
@@ -146,9 +155,20 @@ pub(super) fn image_load_operands_faithful(
     let mut coord_reqs: Vec<(Value, HalfFaithful)> = Vec::new();
     for (idx, &vr) in addr_regs.iter().enumerate() {
         let is_coord = idx >= coord_start && idx < coord_start + coord_dwords;
-        let need = if is_coord {
-            coord_half_need(*a16, mimg_coords_u8, has_lod_or_clamp, idx - coord_start)
-        } else if *a16 && has_lod_or_clamp && idx == coord_start + coord_dwords {
+        let is_g16_lo_only = g16_odd_grad
+            && (idx == grad_start + grad_dwords_per_axis - 1
+                || idx == grad_start + 2 * grad_dwords_per_axis - 1);
+        let need = if matches!(mimg_op, MimgOp::GetResinfo) {
+            if *a16 && idx == 0 {
+                HalfFaithful::LO
+            } else {
+                HalfFaithful::FULL
+            }
+        } else if is_g16_lo_only {
+            HalfFaithful::LO
+        } else if is_coord {
+            coord_half_need(*a16, mimg_coords_u8, has_trailing, idx - coord_start)
+        } else if *a16 && has_trailing && idx == coord_start + coord_dwords {
             HalfFaithful::LO
         } else {
             HalfFaithful::FULL

@@ -91,7 +91,12 @@ pub(super) fn partial_write_half(inst: &Inst, reg: u8) -> Option<bool> {
                     packed: false,
                 }
                 | HalfOp::Rcp
-                | HalfOp::Rsq => Some(false),
+                | HalfOp::Rsq
+                | HalfOp::FmaLit
+                | HalfOp::Ldexp
+                | HalfOp::FrexpMant
+                | HalfOp::FrexpExp
+                | HalfOp::CvtNorm { .. } => Some(false),
                 HalfOp::F16 { packed: false, .. }
                 | HalfOp::Int { packed: false, .. }
                 | HalfOp::CvtF16 { .. }
@@ -256,7 +261,14 @@ pub(super) fn valu_src_half_demand(
                     HalfMask::from_high((v.opsel >> src_idx) & 1 != 0)
                 };
             }
-            HalfOp::Fmac | HalfOp::Rcp | HalfOp::Rsq => return HalfMask::LO,
+            HalfOp::Fmac
+            | HalfOp::FmaLit
+            | HalfOp::Ldexp
+            | HalfOp::FrexpMant
+            | HalfOp::FrexpExp
+            | HalfOp::CvtNorm { .. }
+            | HalfOp::Rcp
+            | HalfOp::Rsq => return HalfMask::LO,
             HalfOp::PkFmac => return HalfMask::FULL,
             HalfOp::Mix { .. } if src_idx < 3 => {
                 return if (v.opsel_hi >> src_idx) & 1 != 0 {
@@ -505,14 +517,21 @@ fn image_a16_is_lo_only_dword(inst: &Inst, flat_idx: usize) -> bool {
     let Fields::Image { dim, a16, .. } = &inst.fields else {
         return false;
     };
-    if !*a16 {
-        return false;
-    }
-    let Some(shape) = ImageShape::from_mimg_dim(*dim) else {
+    let shape = if u32::from(*dim) == super::IMAGE_DIM_CUBE {
+        if !mimg_op.allows_cube() {
+            return false;
+        }
+        ImageShape::Cube
+    } else if let Some(shape) = ImageShape::from_mimg_dim(*dim) {
+        shape
+    } else {
         return false;
     };
     match mimg_op {
         MimgOp::Sample(mods) | MimgOp::Gather4(mods) => {
+            if !*a16 && !mods.g16 {
+                return false;
+            }
             let whole =
                 usize::from(mods.offset) + usize::from(mods.bias) + usize::from(mods.compare);
             let mimg_grads = if mods.grad {
@@ -520,13 +539,20 @@ fn image_a16_is_lo_only_dword(inst: &Inst, flat_idx: usize) -> bool {
             } else {
                 0
             };
-            let grad_dwords_per_axis = usize::from(mimg_grads.div_ceil(2));
-            if mods.grad && mimg_grads % 2 == 1 {
+            let grad_dwords_per_axis = usize::from(if mods.g16 {
+                mimg_grads.div_ceil(2)
+            } else {
+                mimg_grads
+            });
+            if mods.g16 && mimg_grads % 2 == 1 {
                 let ddx_last = whole + grad_dwords_per_axis - 1;
                 let ddy_last = whole + 2 * grad_dwords_per_axis - 1;
                 if flat_idx == ddx_last || flat_idx == ddy_last {
                     return true;
                 }
+            }
+            if !*a16 {
+                return false;
             }
             let packed_count = shape.mimg_coords() + u8::from(mods.lod || mods.clamp);
             let coord_start = whole + 2 * grad_dwords_per_axis;
@@ -534,14 +560,27 @@ fn image_a16_is_lo_only_dword(inst: &Inst, flat_idx: usize) -> bool {
             packed_count % 2 == 1 && flat_idx == coord_start + packed_dwords - 1
         }
         MimgOp::Load { mip } | MimgOp::Store { mip } => {
+            if !*a16 {
+                return false;
+            }
             let total = shape.components() + u8::from(mip);
             total % 2 == 1 && flat_idx == usize::from(total.div_ceil(2)) - 1
         }
+        MimgOp::Atomic(_) => {
+            if !*a16 {
+                return false;
+            }
+            let total = shape.components();
+            total % 2 == 1 && flat_idx == usize::from(total.div_ceil(2)) - 1
+        }
+        MimgOp::GetResinfo => *a16 && flat_idx == 0,
         MimgOp::GetLod => {
+            if !*a16 {
+                return false;
+            }
             let total = shape.mimg_coords();
             total % 2 == 1 && flat_idx == usize::from(total.div_ceil(2)) - 1
         }
-        _ => false,
     }
 }
 

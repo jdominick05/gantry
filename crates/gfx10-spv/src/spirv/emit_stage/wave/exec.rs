@@ -144,7 +144,27 @@ impl StageEmit<'_> {
         let is_b32_mask = is_exec_write_b32(inst.name())
             || (!self.program.wave64
                 && (inst.name().ends_with("_b32") || inst.name() == "s_ashr_i32"));
-        if !self.program.wave64 && !is_b32_mask {
+        // A `NULL` destination has no written value to prove the bits of; the
+        // analysis keeps them by instruction instead.
+        let null_dst = !is_b32_mask && inst.writes.iter().all(|&(reg, _)| reg == Reg::Scc);
+        let site = self.current_site.get();
+        if null_dst {
+            if !self.program.wave64 && self.unlaunched_masks.null_upper_all_ones(site) {
+                self.copy_value(writer, scc, self.true_id, Ty::Bool, offset)?;
+                defined.insert(scc);
+                return Ok(());
+            }
+            if !self
+                .unlaunched_masks
+                .mask_write_unlaunched_zero(self.program, inst, site)
+            {
+                return Err(ShaderError::Unsupported {
+                    offset,
+                    what: "scc after arithmetic",
+                });
+            }
+        }
+        if !null_dst && !self.program.wave64 && !is_b32_mask {
             let result_hi = if is_saveexec {
                 inst.writes
                     .iter()
@@ -173,7 +193,7 @@ impl StageEmit<'_> {
         } else {
             1
         };
-        if let Some(partial) = &self.unlaunched_masks.partial_active {
+        if !null_dst && let Some(partial) = &self.unlaunched_masks.partial_active {
             let mut active_writes = inst
                 .writes
                 .iter()

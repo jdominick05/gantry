@@ -202,6 +202,7 @@ impl StageEmit<'_> {
         writer: &mut Writer,
         defined: &mut std::collections::HashSet<Value>,
         inst: &Inst,
+        legacy: bool,
     ) -> Result<(), ShaderError> {
         let offset = inst.machine.offset;
         let name = inst.name();
@@ -246,10 +247,14 @@ impl StageEmit<'_> {
         let has_post =
             value.omod != 0 || value.clamp || value.sdwa.is_some_and(|sdwa| sdwa.dst_sel != 6);
         let op_target = if has_post { writer.id() } else { target };
-        writer.op(
-            OP_EXT_INST,
-            &[self.f32_type, op_target, self.glsl, 50, left, right, addend],
-        );
+        if legacy {
+            self.emit_legacy_fma(writer, left, right, addend, op_target, offset)?;
+        } else {
+            writer.op(
+                OP_EXT_INST,
+                &[self.f32_type, op_target, self.glsl, 50, left, right, addend],
+            );
+        }
         self.apply_valu_post(writer, op_target, Ty::F32, value, old_u32, target, offset)?;
         self.finish_vector(writer, defined, inst, result, target, Ty::F32)?;
         Ok(())

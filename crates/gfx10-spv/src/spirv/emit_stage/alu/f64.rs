@@ -2,6 +2,87 @@
 use super::*;
 
 impl StageEmit<'_> {
+    /// Read `f64` source operand `idx` of a VALU instruction, applying VOP3
+    /// `abs`/`neg` source modifiers. Shared by `f64_inst` and `alu_compare`.
+    pub(super) fn read_f64_src(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        idx: usize,
+    ) -> Result<u32, ShaderError> {
+        const OP_FNEGATE: u32 = 127;
+        const GLSL_FABS: u32 = 4;
+        let offset = inst.machine.offset;
+        let name = inst.name();
+        let Fields::Valu(v) = &inst.fields else {
+            return Err(ShaderError::Unsupported { offset, what: name });
+        };
+        let f64_ty = self
+            .f64_type
+            .ok_or(ShaderError::Unsupported { offset, what: name })?;
+        let uvec2_ty = self
+            .uvec2_type
+            .ok_or(ShaderError::Unsupported { offset, what: name })?;
+        let op = v
+            .src
+            .get(idx)
+            .copied()
+            .ok_or(ShaderError::Unsupported { offset, what: name })?;
+        let mut id = if let Some(bits) = f64_const_bits(&op) {
+            self.f64_constants
+                .get(&bits)
+                .copied()
+                .ok_or(ShaderError::Unsupported { offset, what: name })?
+        } else {
+            let (lo_op, hi_op) = match op {
+                Operand::Scalar { code, dwords: 2 } => {
+                    let next = code
+                        .checked_add(1)
+                        .ok_or(ShaderError::Unsupported { offset, what: name })?;
+                    (
+                        Operand::Scalar { code, dwords: 1 },
+                        Operand::Scalar {
+                            code: next,
+                            dwords: 1,
+                        },
+                    )
+                }
+                Operand::Vector { reg, dwords: 2 } => {
+                    let next = reg
+                        .checked_add(1)
+                        .ok_or(ShaderError::Unsupported { offset, what: name })?;
+                    (
+                        Operand::Vector { reg, dwords: 1 },
+                        Operand::Vector {
+                            reg: next,
+                            dwords: 1,
+                        },
+                    )
+                }
+                _ => return Err(ShaderError::Unsupported { offset, what: name }),
+            };
+            let lo = self.operand(writer, defined, lo_op, Ty::U32, inst)?;
+            let hi = self.operand(writer, defined, hi_op, Ty::U32, inst)?;
+            let vec_id = writer.id();
+            writer.op(OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, vec_id, lo, hi]);
+            let packed = writer.id();
+            writer.op(OP_BITCAST, &[f64_ty, packed, vec_id]);
+            packed
+        };
+        if (v.abs >> idx) & 1 != 0 {
+            let abs_id = writer.id();
+            writer.op(OP_EXT_INST, &[f64_ty, abs_id, self.glsl, GLSL_FABS, id]);
+            id = abs_id;
+        }
+        if (v.neg >> idx) & 1 != 0 {
+            let neg_id = writer.id();
+            writer.op(OP_FNEGATE, &[f64_ty, neg_id, id]);
+            id = neg_id;
+        }
+        Ok(id)
+    }
+
     pub(in crate::spirv::emit_stage) fn f64_inst(
         &self,
         writer: &mut Writer,
@@ -49,60 +130,7 @@ impl StageEmit<'_> {
                 .ok_or(ShaderError::Unsupported { offset, what: name })
         };
         let read_f64_src = |writer: &mut Writer, idx: usize| -> Result<u32, ShaderError> {
-            let op = v
-                .src
-                .get(idx)
-                .copied()
-                .ok_or(ShaderError::Unsupported { offset, what: name })?;
-            let mut id = if let Some(bits) = f64_const_bits(&op) {
-                f64_const(bits)?
-            } else {
-                let (lo_op, hi_op) = match op {
-                    Operand::Scalar { code, dwords: 2 } => {
-                        let next = code
-                            .checked_add(1)
-                            .ok_or(ShaderError::Unsupported { offset, what: name })?;
-                        (
-                            Operand::Scalar { code, dwords: 1 },
-                            Operand::Scalar {
-                                code: next,
-                                dwords: 1,
-                            },
-                        )
-                    }
-                    Operand::Vector { reg, dwords: 2 } => {
-                        let next = reg
-                            .checked_add(1)
-                            .ok_or(ShaderError::Unsupported { offset, what: name })?;
-                        (
-                            Operand::Vector { reg, dwords: 1 },
-                            Operand::Vector {
-                                reg: next,
-                                dwords: 1,
-                            },
-                        )
-                    }
-                    _ => return Err(ShaderError::Unsupported { offset, what: name }),
-                };
-                let lo = self.operand(writer, defined, lo_op, Ty::U32, inst)?;
-                let hi = self.operand(writer, defined, hi_op, Ty::U32, inst)?;
-                let vec_id = writer.id();
-                writer.op(OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, vec_id, lo, hi]);
-                let packed = writer.id();
-                writer.op(OP_BITCAST, &[f64_ty, packed, vec_id]);
-                packed
-            };
-            if (v.abs >> idx) & 1 != 0 {
-                let abs_id = writer.id();
-                writer.op(OP_EXT_INST, &[f64_ty, abs_id, self.glsl, GLSL_FABS, id]);
-                id = abs_id;
-            }
-            if (v.neg >> idx) & 1 != 0 {
-                let neg_id = writer.id();
-                writer.op(OP_FNEGATE, &[f64_ty, neg_id, id]);
-                id = neg_id;
-            }
-            Ok(id)
+            self.read_f64_src(writer, defined, inst, idx)
         };
 
         let write_dst_val = |writer: &mut Writer,
@@ -139,13 +167,41 @@ impl StageEmit<'_> {
                     };
                     (val, Ty::F32)
                 }
-                "v_cvt_i32_f64" => {
-                    writer.op(OP_CONVERT_F_TO_S, &[self.u32_type, res, src]);
+                "v_cvt_i32_f64" | "v_cvt_u32_f64" => {
+                    // AMD RDNA 2 ISA Reference Guide section 12.8: saturate
+                    // out-of-range / ±Inf values to the 32-bit integer bounds
+                    // and map NaN to 0. Both bounds are exact in f64.
+                    let (low, high, convert) = if name == "v_cvt_i32_f64" {
+                        (f64::from(i32::MIN), f64::from(i32::MAX), OP_CONVERT_F_TO_S)
+                    } else {
+                        (0.0f64, f64::from(u32::MAX), OP_CONVERT_F_TO_U)
+                    };
+                    let f64_zero = f64_const(0)?;
+                    let f64_low = f64_const(low.to_bits())?;
+                    let f64_high = f64_const(high.to_bits())?;
+                    let nan = writer.id();
+                    writer.op(OP_IS_NAN, &[self.bool_type, nan, src]);
+                    let num = writer.id();
+                    writer.op(OP_SELECT, &[f64_ty, num, nan, f64_zero, src]);
+                    let clamped = writer.id();
+                    writer.op(
+                        OP_EXT_INST,
+                        &[
+                            f64_ty,
+                            clamped,
+                            self.glsl,
+                            GLSL_FCLAMP,
+                            num,
+                            f64_low,
+                            f64_high,
+                        ],
+                    );
+                    writer.op(convert, &[self.u32_type, res, clamped]);
                     (res, Ty::U32)
                 }
-                "v_cvt_u32_f64" => {
-                    writer.op(OP_CONVERT_F_TO_U, &[self.u32_type, res, src]);
-                    (res, Ty::U32)
+                "v_frexp_exp_i32_f64" => {
+                    let (_, exp_id) = self.frexp_parts_f64(writer, src, f64_ty, offset)?;
+                    (exp_id, Ty::U32)
                 }
                 _ => return Err(ShaderError::Unsupported { offset, what: name }),
             };
@@ -181,25 +237,46 @@ impl StageEmit<'_> {
                 let b = read_f64_src(writer, 1)?;
                 writer.op(OP_EXT_INST, &[f64_ty, res, self.glsl, GLSL_NMAX, a, b]);
             }
-            "v_trunc_f64" | "v_ceil_f64" | "v_rndne_f64" | "v_floor_f64" | "v_sqrt_f64"
-            | "v_fract_f64" | "v_rsq_f64" => {
+            "v_trunc_f64" | "v_ceil_f64" | "v_rndne_f64" | "v_floor_f64" | "v_fract_f64" => {
                 let ext_op = match name {
                     "v_trunc_f64" => GLSL_TRUNC,
                     "v_ceil_f64" => GLSL_CEIL,
                     "v_rndne_f64" => GLSL_ROUND_EVEN,
                     "v_floor_f64" => GLSL_FLOOR,
-                    "v_sqrt_f64" => GLSL_SQRT,
                     "v_fract_f64" => GLSL_FRACT,
-                    "v_rsq_f64" => GLSL_INVERSE_SQRT,
                     _ => unreachable!(),
                 };
                 let a = read_f64_src(writer, 0)?;
                 writer.op(OP_EXT_INST, &[f64_ty, res, self.glsl, ext_op, a]);
             }
+            "v_sqrt_f64" | "v_rsq_f64" => {
+                let ext_op = if name == "v_sqrt_f64" {
+                    GLSL_SQRT
+                } else {
+                    GLSL_INVERSE_SQRT
+                };
+                let a = read_f64_src(writer, 0)?;
+                self.emit_f64_transcendental(writer, inst, ext_op, f64_ty, a, res, offset)?;
+            }
             "v_rcp_f64" => {
                 let a = read_f64_src(writer, 0)?;
                 let one = f64_const(1.0f64.to_bits())?;
                 writer.op(OP_FDIV, &[f64_ty, res, one, a]);
+            }
+            "v_frexp_mant_f64" => {
+                let a = read_f64_src(writer, 0)?;
+                let (mant, _) = self.frexp_parts_f64(writer, a, f64_ty, offset)?;
+                res = mant;
+            }
+            "v_ldexp_f64" => {
+                let a = read_f64_src(writer, 0)?;
+                let op1 = v
+                    .src
+                    .get(1)
+                    .copied()
+                    .ok_or(ShaderError::Unsupported { offset, what: name })?;
+                let exp = self.operand(writer, defined, op1, Ty::U32, inst)?;
+                self.emit_ldexp_f64(writer, a, exp, f64_ty, res, offset)?;
             }
             "v_cvt_f64_f32" => {
                 let op0 = v
@@ -272,7 +349,15 @@ impl StageEmit<'_> {
                     f64_one,
                 ],
             );
-            res = clamped;
+            // `FClamp` may keep `-0.0`; the clamp gives `+0.0`, as for f32.
+            let parts = writer.id();
+            writer.op(OP_BITCAST, &[uvec2_ty, parts, num]);
+            let high = writer.id();
+            writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, high, parts, 1]);
+            let negative = writer.id();
+            writer.op(OP_S_LESS_THAN, &[self.bool_type, negative, high, self.zero]);
+            res = writer.id();
+            writer.op(OP_SELECT, &[f64_ty, res, negative, f64_zero, clamped]);
         }
 
         let vec_id = writer.id();
@@ -306,13 +391,16 @@ pub(in crate::spirv) fn is_f64_op(name: &str) -> bool {
             | "v_fract_f64"
             | "v_rcp_f64"
             | "v_rsq_f64"
+            | "v_ldexp_f64"
+            | "v_frexp_mant_f64"
+            | "v_frexp_exp_i32_f64"
             | "v_cvt_f64_f32"
             | "v_cvt_f32_f64"
             | "v_cvt_f64_i32"
             | "v_cvt_f64_u32"
             | "v_cvt_i32_f64"
             | "v_cvt_u32_f64"
-    )
+    ) || compare_spec(name).is_some_and(|spec| spec.f64_cmp)
 }
 
 fn f64_src_is_32(name: &str) -> Option<Ty> {
@@ -326,7 +414,7 @@ fn f64_src_is_32(name: &str) -> Option<Ty> {
 fn f64_dst_is_32(name: &str) -> Option<Ty> {
     match name {
         "v_cvt_f32_f64" => Some(Ty::F32),
-        "v_cvt_i32_f64" | "v_cvt_u32_f64" => Some(Ty::U32),
+        "v_cvt_i32_f64" | "v_cvt_u32_f64" | "v_frexp_exp_i32_f64" => Some(Ty::U32),
         _ => None,
     }
 }
@@ -339,16 +427,39 @@ pub(in crate::spirv) fn f64_unsupported_modifier(inst: &Inst) -> bool {
         return true;
     }
     let name = inst.name();
+    if let Some(spec) = compare_spec(name)
+        && spec.f64_cmp
+    {
+        if v.omod != 0 {
+            return true;
+        }
+        if matches!(spec.kind, CompareKind::ClassF64) {
+            return v.clamp || ((v.abs | v.neg) >> 1 != 0);
+        }
+        let clamp_ok = inst.machine.encoding == crate::gfx10::Encoding::Vop3;
+        return (v.clamp && !clamp_ok) || ((v.abs | v.neg) >> 2 != 0);
+    }
     if matches!(name, "v_cvt_f64_i32" | "v_cvt_f64_u32") && (v.abs != 0 || v.neg != 0) {
         return true;
     }
-    if matches!(name, "v_cvt_i32_f64" | "v_cvt_u32_f64") && (v.omod != 0 || v.clamp) {
+    if matches!(
+        name,
+        "v_cvt_i32_f64" | "v_cvt_u32_f64" | "v_frexp_exp_i32_f64"
+    ) && (v.omod != 0 || v.clamp)
+    {
+        return true;
+    }
+    if matches!(
+        name,
+        "v_ldexp_f64" | "v_frexp_mant_f64" | "v_frexp_exp_i32_f64"
+    ) && ((v.abs | v.neg) >> 1 != 0)
+    {
         return true;
     }
     false
 }
 
-fn f64_const_bits(operand: &Operand) -> Option<u64> {
+pub(super) fn f64_const_bits(operand: &Operand) -> Option<u64> {
     match *operand {
         Operand::Const(128)
         | Operand::Scalar {
@@ -373,8 +484,11 @@ fn f64_const_bits(operand: &Operand) -> Option<u64> {
 
 pub(in crate::spirv::emit_stage) fn collect_f64_literals(
     program: &Program,
+    stage: Stage,
+    const_u32: &std::collections::HashMap<Value, u32>,
     u32_bits: &mut Vec<u32>,
     f32_bits: &mut Vec<u32>,
+    u64_bits: &mut Vec<u64>,
 ) -> (bool, Vec<u64>) {
     let mut uses_f64 = false;
     let mut f64_bits: Vec<u64> = Vec::new();
@@ -396,12 +510,33 @@ pub(in crate::spirv::emit_stage) fn collect_f64_literals(
                             u32_bits.push(bits);
                         }
                     }
+                } else if matches!(name, "v_cmp_class_f64" | "v_cmpx_class_f64" | "v_ldexp_f64") {
+                    if let Some(op0) = v.src.first()
+                        && let Some(bits) = f64_const_bits(op0)
+                    {
+                        f64_bits.push(bits);
+                    }
+                    if let Some(op1) = v.src.get(1)
+                        && let Some(bits) = crate::spirv::inline_bits(op1)
+                    {
+                        u32_bits.push(bits);
+                    }
                 } else {
                     for s in &v.src {
                         if let Some(bits) = f64_const_bits(s) {
                             f64_bits.push(bits);
                         }
                     }
+                }
+                if matches!(name, "v_cmp_class_f64" | "v_cmpx_class_f64") {
+                    u32_bits.extend(super::f64_ops::F64_CLASS_U32S);
+                } else if matches!(name, "v_frexp_mant_f64" | "v_frexp_exp_i32_f64") {
+                    u32_bits.extend(super::f64_ops::F64_FREXP_U32S);
+                    u64_bits.extend(super::f64_ops::F64_FREXP_U64S);
+                    u64_bits.extend(super::f64_ops::F64_FREXP_EXTRA_U64S);
+                } else if name == "v_ldexp_f64" {
+                    u32_bits.extend(super::f64_ops::F64_LDEXP_U32S);
+                    u64_bits.extend(super::f64_ops::F64_LDEXP_U64S);
                 }
                 if name == "v_cvt_f32_f64" && (v.omod != 0 || v.clamp) {
                     f32_bits.extend([
@@ -412,6 +547,25 @@ pub(in crate::spirv::emit_stage) fn collect_f64_literals(
                         4.0f32.to_bits(),
                     ]);
                     u32_bits.extend([0, INF_BITS, 1.0f32.to_bits()]);
+                }
+                if name == "v_cvt_i32_f64" {
+                    f64_bits.extend([
+                        0.0f64.to_bits(),
+                        f64::from(i32::MIN).to_bits(),
+                        f64::from(i32::MAX).to_bits(),
+                    ]);
+                } else if name == "v_cvt_u32_f64" {
+                    f64_bits.extend([0.0f64.to_bits(), f64::from(u32::MAX).to_bits()]);
+                } else if matches!(name, "v_sqrt_f64" | "v_rsq_f64") {
+                    let glsl_op = if name == "v_sqrt_f64" { 31 } else { 32 };
+                    if !super::transcendental::f64_transcendental_in_range(
+                        program, stage, const_u32, inst, glsl_op,
+                    ) {
+                        super::transcendental::push_f64_transcendental_constants(
+                            u64_bits,
+                            &mut f64_bits,
+                        );
+                    }
                 }
             }
         }

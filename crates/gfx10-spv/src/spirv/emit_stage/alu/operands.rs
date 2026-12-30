@@ -164,7 +164,7 @@ impl StageEmit<'_> {
         if matches!(sdwa.dst_sel, 4 | 5)
             && !matches!(
                 inst.name(),
-                "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
+                "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32" | "v_fmac_f16" | "v_pk_fmac_f16"
             )
             && self
                 .half_live

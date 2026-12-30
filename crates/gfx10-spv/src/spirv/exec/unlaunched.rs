@@ -2,8 +2,8 @@ use super::alu_spec::Ty;
 use super::helper_lane::{ExecClass, FragmentExecClasses, HelperUniform};
 use super::liveness::{is_exec_write_b32, is_exec_write_form, mask_high_values};
 use super::queries::{
-    ReadValues, SaveExecOp, cselect_const_form, pruned_greatest_fixpoint, saveexec_op,
-    writes_mask_pair_result, xor_mixed_form,
+    ReadValues, SaveExecOp, cselect_const_form, pruned_greatest_fixpoint, saveexec_op, select_name,
+    select_sources, writes_mask_pair_result, xor_mixed_form,
 };
 use super::uniformity::{canonical_scalar_map, readlane_tainted_values, uniform_mov_k};
 use super::{is_exec_reg, is_vcc_reg};
@@ -21,6 +21,10 @@ pub(in crate::spirv) enum UnlaunchedBits {
     Unknown,
 }
 
+/// The `(low, high)` dword bits of each 64-bit mask result that has a `NULL`
+/// destination, by `(block_idx, inst_idx)`.
+pub(in crate::spirv) type NullBits = HashMap<(usize, usize), (UnlaunchedBits, UnlaunchedBits)>;
+
 /// Abstract state maps for unlaunched mask bits across a shader.
 pub(in crate::spirv) struct UnlaunchedMaskState {
     pub(in crate::spirv) wave32_upper: HashMap<Value, UnlaunchedBits>,
@@ -29,6 +33,10 @@ pub(in crate::spirv) struct UnlaunchedMaskState {
     /// `_b64` `saveexec`/`wrexec` instructions.
     pub(in crate::spirv) wave32_exec_hi_at: HashMap<(usize, usize), UnlaunchedBits>,
     pub(in crate::spirv) partial_active: Option<HashMap<Value, UnlaunchedBits>>,
+    /// The upper dword of `NULL`-destination results in wave32.
+    wave32_null_upper: NullBits,
+    /// `NULL`-destination results in a partial wave.
+    partial_null: NullBits,
     pub(in crate::spirv) set_inactive: SetInactiveAnalysis,
 }
 
@@ -162,6 +170,14 @@ impl UnlaunchedMaskState {
         partial_ok && w32_hi_ok
     }
 
+    /// Whether the mask a wave32 instruction at `site` computes for a `NULL`
+    /// destination has every bit of its upper dword set.
+    pub(in crate::spirv) fn null_upper_all_ones(&self, site: (usize, usize)) -> bool {
+        self.wave32_null_upper
+            .get(&site)
+            .is_some_and(|&(_, hi)| hi == UnlaunchedBits::AllOnes)
+    }
+
     /// Whether a mask-writing SOP instruction at `site` writes a mask whose
     /// unlaunched bits are provably zero (matching `wave.rs::write_mask_scc`).
     pub(in crate::spirv) fn mask_write_unlaunched_zero(
@@ -174,6 +190,20 @@ impl UnlaunchedMaskState {
         let is_saveexec = is_exec_write_form(name);
         let is_b32_mask = is_exec_write_b32(name)
             || (!program.wave64 && (name.ends_with("_b32") || name == "s_ashr_i32"));
+        if !is_b32_mask && inst.writes.iter().all(|&(reg, _)| reg == Reg::Scc) {
+            let zero = |bits| bits == UnlaunchedBits::Zero;
+            let upper = program.wave64
+                || self
+                    .wave32_null_upper
+                    .get(&site)
+                    .is_some_and(|&(_, hi)| zero(hi));
+            let partial = self.partial_active.is_none()
+                || self
+                    .partial_null
+                    .get(&site)
+                    .is_some_and(|&(lo, hi)| zero(lo) && (!program.wave64 || zero(hi)));
+            return upper && partial;
+        }
         if !program.wave64 && !is_b32_mask {
             let result_hi = if is_saveexec {
                 inst.writes
@@ -417,7 +447,7 @@ fn is_const_zero_dword(
 /// nibble-OR can cross the launched boundary and enable unlaunched bits unless
 /// the source dword is provably zero.
 fn is_modeled_unlaunched_inst(inst: &Inst, pass: UnlaunchedPass, wave64: bool) -> bool {
-    let name = inst.name();
+    let name = select_name(inst.name());
     let writes_exec = inst.writes.iter().any(|&(r, _)| is_exec_reg(r));
     name == "s_wqm_b64"
         || (((!wave64 && name == "s_wqm_b32")
@@ -478,7 +508,9 @@ fn run_unlaunched_pass(
 ) -> (
     HashMap<Value, UnlaunchedBits>,
     HashMap<(usize, usize), UnlaunchedBits>,
+    NullBits,
 ) {
+    let mut null_at_site = NullBits::new();
     // Only the mask-pair forms of `s_xor_b64`/`s_cselect_b64` are modelled
     // below; their integer-pair forms keep the seeded Unknown state.
     let types = super::alu_spec::value_types(program, &HashSet::new(), is_graphics, mask_high);
@@ -546,7 +578,7 @@ fn run_unlaunched_pass(
                 .collect();
             let valid =
                 pruned_greatest_fixpoint(program, entry_preheader, &seeds, |inst, premise, out| {
-                    let name = inst.name();
+                    let name = select_name(inst.name());
                     if name.starts_with("v_cmpx_") {
                         for &(reg, val) in &inst.writes {
                             if reg == Reg::S(crate::ir::EXEC + 1) {
@@ -567,7 +599,7 @@ fn run_unlaunched_pass(
                         }
                         return;
                     }
-                    let Fields::Sop { src, .. } = &inst.fields else {
+                    let Some(src) = select_sources(inst) else {
                         return;
                     };
                     match name {
@@ -769,7 +801,7 @@ fn run_unlaunched_pass(
         for inst in &block.insts {
             if is_modeled_unlaunched_inst(inst, pass, program.wave64)
                 && (!matches!(
-                    inst.name(),
+                    select_name(inst.name()),
                     "s_xor_b64" | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" | "s_cselect_b64"
                 ) || writes_mask_pair_result(inst, &types)
                     || cselect_const_form(inst, &types, const_u32)
@@ -1006,7 +1038,7 @@ fn run_unlaunched_pass(
                     changed = true;
                 }
                 let exec_hi_override = track_exec_hi.then_some(before_hi);
-                let name = inst.name();
+                let name = select_name(inst.name());
                 if name.starts_with("v_cmpx_") {
                     let incoming_lo = inst
                         .read(Reg::S(crate::ir::EXEC))
@@ -1091,7 +1123,7 @@ fn run_unlaunched_pass(
                     .writes
                     .iter()
                     .any(|(reg, _)| *reg == Reg::S(crate::ir::EXEC + 1));
-                let Fields::Sop { src, .. } = &inst.fields else {
+                let Some(src) = select_sources(inst) else {
                     if track_exec_hi && writes_exec_hi {
                         cur_exec_hi_opt = cur_exec_hi_opt.map(|_| UnlaunchedBits::Unknown);
                     }
@@ -1353,6 +1385,13 @@ fn run_unlaunched_pass(
                             .copied()
                             .filter(|(reg, _)| *reg != Reg::Scc)
                             .collect();
+                        // A `NULL` destination leaves no value to carry the
+                        // bits, and `SCC` still needs them.
+                        if non_scc.is_empty() {
+                            let unknown = UnlaunchedBits::Unknown;
+                            let bits = (res_lo.unwrap_or(unknown), res_hi.unwrap_or(unknown));
+                            null_at_site.insert((block_idx, inst_idx), bits);
+                        }
                         match pass {
                             UnlaunchedPass::Wave32Upper => {
                                 if let Some((last_reg, last_val)) = non_scc.last().copied() {
@@ -1799,7 +1838,7 @@ fn run_unlaunched_pass(
             }
         }
     }
-    (state, exec_hi_at_site)
+    (state, exec_hi_at_site, null_at_site)
 }
 
 /// Track unlaunched mask bits (`32..64` in wave32, and `t..wave_width` when the
@@ -1836,8 +1875,8 @@ fn unlaunched_mask_state_base(
         (_, None) => false,
     };
     let mask_high = mask_high_values(program, is_graphics);
-    let (wave32_upper, wave32_exec_hi_at) = if program.wave64 {
-        (HashMap::new(), HashMap::new())
+    let (wave32_upper, wave32_exec_hi_at, wave32_null_upper) = if program.wave64 {
+        (HashMap::new(), HashMap::new(), NullBits::new())
     } else {
         run_unlaunched_pass(
             program,
@@ -1849,7 +1888,7 @@ fn unlaunched_mask_state_base(
         )
     };
     let wave_width = if program.wave64 { 64 } else { 32 };
-    let partial_active = match local_size {
+    let partial = match local_size {
         Some(local_size) => {
             let threads =
                 u64::from(local_size[0]) * u64::from(local_size[1]) * u64::from(local_size[2]);
@@ -1867,28 +1906,30 @@ fn unlaunched_mask_state_base(
                     },
                     is_graphics,
                 )
-                .0
             })
         }
-        None => Some(
-            run_unlaunched_pass(
-                program,
-                const_u32,
-                &mask_high,
-                entry_preheader,
-                UnlaunchedPass::PartialActive {
-                    lo_unlaunched: true,
-                    quad_aligned,
-                },
-                is_graphics,
-            )
-            .0,
-        ),
+        None => Some(run_unlaunched_pass(
+            program,
+            const_u32,
+            &mask_high,
+            entry_preheader,
+            UnlaunchedPass::PartialActive {
+                lo_unlaunched: true,
+                quad_aligned,
+            },
+            is_graphics,
+        )),
+    };
+    let (partial_active, partial_null) = match partial {
+        Some((active, _, null)) => (Some(active), null),
+        None => (None, NullBits::new()),
     };
     UnlaunchedMaskState {
         wave32_upper,
         wave32_exec_hi_at,
         partial_active,
+        wave32_null_upper,
+        partial_null,
         set_inactive: SetInactiveAnalysis::default(),
     }
 }

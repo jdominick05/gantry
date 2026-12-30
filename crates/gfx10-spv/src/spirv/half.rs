@@ -86,6 +86,16 @@ pub(super) enum HalfOp {
     F16 { op: F16Op, packed: bool },
     /// `v_fmac_f16`: `D.h = fma(S0.h, S1.h, D.h)` (VOP2/VOP3/SDWA).
     Fmac,
+    /// `v_fmamk_f16` / `v_fmaak_f16`: VOP2 literal-taking `f16` FMA.
+    FmaLit,
+    /// `v_ldexp_f16`: `D.h = ldexp(S0.h, S1.i16)` (VOP2/VOP3/SDWA/DPP).
+    Ldexp,
+    /// `v_frexp_mant_f16` (VOP1/VOP3/SDWA/DPP).
+    FrexpMant,
+    /// `v_frexp_exp_i16_f16` (VOP1/VOP3/SDWA/DPP).
+    FrexpExp,
+    /// `v_cvt_norm_i16_f16` / `v_cvt_norm_u16_f16` (VOP1/VOP3/SDWA/DPP).
+    CvtNorm { signed: bool },
     /// `v_rcp_f16`: `D.h = 1.0 / S0.h` (VOP1/VOP3/SDWA).
     Rcp,
     /// `v_rsq_f16`: `D.h = 1.0 / sqrt(S0.h)` (VOP1/VOP3/SDWA).
@@ -125,9 +135,19 @@ impl HalfOp {
                 IntOp::Med3 | IntOp::Min3 | IntOp::Max3 | IntOp::Mad => 3,
                 _ => 2,
             },
-            HalfOp::Mix { .. } | HalfOp::MadU32 { .. } => 3,
-            HalfOp::Fmac | HalfOp::PkFmac | HalfOp::CvtPk { .. } | HalfOp::PkNorm { .. } => 2,
-            HalfOp::Rcp | HalfOp::Rsq | HalfOp::CvtF16 { .. } | HalfOp::CvtInt { .. } => 1,
+            HalfOp::Mix { .. } | HalfOp::MadU32 { .. } | HalfOp::FmaLit => 3,
+            HalfOp::Fmac
+            | HalfOp::Ldexp
+            | HalfOp::PkFmac
+            | HalfOp::CvtPk { .. }
+            | HalfOp::PkNorm { .. } => 2,
+            HalfOp::Rcp
+            | HalfOp::Rsq
+            | HalfOp::FrexpMant
+            | HalfOp::FrexpExp
+            | HalfOp::CvtNorm { .. }
+            | HalfOp::CvtF16 { .. }
+            | HalfOp::CvtInt { .. } => 1,
         }
     }
 }
@@ -152,6 +172,12 @@ pub(super) fn half_op(name: &str) -> Option<HalfOp> {
         "v_subrev_f16" => f16(F::SubRev, false),
         "v_mul_f16" => f16(F::Mul, false),
         "v_fmac_f16" => Some(HalfOp::Fmac),
+        "v_fmamk_f16" | "v_fmaak_f16" => Some(HalfOp::FmaLit),
+        "v_ldexp_f16" => Some(HalfOp::Ldexp),
+        "v_frexp_mant_f16" => Some(HalfOp::FrexpMant),
+        "v_frexp_exp_i16_f16" => Some(HalfOp::FrexpExp),
+        "v_cvt_norm_i16_f16" => Some(HalfOp::CvtNorm { signed: true }),
+        "v_cvt_norm_u16_f16" => Some(HalfOp::CvtNorm { signed: false }),
         "v_rcp_f16" => Some(HalfOp::Rcp),
         "v_rsq_f16" => Some(HalfOp::Rsq),
         "v_sqrt_f16" => unary(UnaryF16::Sqrt),
@@ -255,6 +281,10 @@ pub(super) fn half_constant(operand: &Operand) -> Option<u32> {
             Some(F16_INLINE[usize::from(code - 240)])
         }
         Operand::Literal(bits) => Some(bits & 0xFFFF),
+        Operand::Scalar {
+            code: crate::gfx10::NULL,
+            ..
+        } => Some(0),
         _ => None,
     }
 }
@@ -275,6 +305,10 @@ pub(super) fn half_dpp_float_srcs(op: HalfOp) -> Option<usize> {
         }
         | HalfOp::Rcp
         | HalfOp::Rsq
+        | HalfOp::Ldexp
+        | HalfOp::FrexpMant
+        | HalfOp::FrexpExp
+        | HalfOp::CvtNorm { .. }
         | HalfOp::CvtInt { .. } => Some(1),
         HalfOp::PkFmac | HalfOp::CvtF16 { .. } => Some(0),
         _ => None,
@@ -340,10 +374,12 @@ pub(super) fn half_unsupported_modifier(inst: &Inst) -> bool {
                 packed: false,
             }
             | HalfOp::Rcp
-            | HalfOp::Rsq => (n, true, false),
+            | HalfOp::Rsq
+            | HalfOp::FrexpMant => (n, true, false),
+            HalfOp::Ldexp => (1, true, true),
             HalfOp::F16 { packed: false, .. } => (n, true, true),
             HalfOp::CvtF16 { .. } => (0, true, true),
-            HalfOp::CvtInt { .. } => (1, false, false),
+            HalfOp::CvtInt { .. } | HalfOp::FrexpExp | HalfOp::CvtNorm { .. } => (1, false, false),
             _ => return true,
         };
         if value.opsel != 0 || value.opsel_hi != 0 || value.neg_hi != 0 {
@@ -408,7 +444,10 @@ pub(super) fn half_unsupported_modifier(inst: &Inst) -> bool {
                 }
                 | HalfOp::Fmac
                 | HalfOp::Rcp
-                | HalfOp::Rsq => (n, 0, false, true, false),
+                | HalfOp::Rsq
+                | HalfOp::FrexpMant => (n, 0, false, true, false),
+                HalfOp::Ldexp => (1, 0, false, true, true),
+                HalfOp::FrexpExp | HalfOp::CvtNorm { .. } => (1, 0, false, false, false),
                 HalfOp::F16 { packed: false, .. } => (n, n, true, true, true),
                 HalfOp::Int {
                     op, packed: false, ..
@@ -446,6 +485,11 @@ pub(super) fn half_unsupported_modifier(inst: &Inst) -> bool {
                 op,
                 HalfOp::F16 { packed: false, .. }
                     | HalfOp::Fmac
+                    | HalfOp::FmaLit
+                    | HalfOp::Ldexp
+                    | HalfOp::FrexpMant
+                    | HalfOp::FrexpExp
+                    | HalfOp::CvtNorm { .. }
                     | HalfOp::Rcp
                     | HalfOp::Rsq
                     | HalfOp::PkFmac
@@ -526,6 +570,21 @@ pub(super) fn half_literals(
             3,
         ]),
         Some(HalfOp::Rsq) => u32s.extend([0x3C00, 0xFE00]),
+        Some(HalfOp::Ldexp) => u32s.extend([
+            0x0400,
+            0x3C00,
+            10,
+            11,
+            14,
+            24,
+            (-14i32) as u32,
+            (-25i32) as u32,
+            (-64i32) as u32,
+            64,
+        ]),
+        Some(HalfOp::FrexpMant | HalfOp::FrexpExp) => {
+            u32s.extend([0x0400, 0x3C00, 0x83FF, 0x3800, 10, 14, 23]);
+        }
         Some(HalfOp::F16 {
             op: F16Op::Unary(unary),
             ..
@@ -541,9 +600,7 @@ pub(super) fn half_literals(
                 _ => {}
             }
         }
-        Some(HalfOp::MadU32 { signed })
-            if matches!(&inst.fields, crate::gfx10::Fields::Valu(v) if v.clamp) =>
-        {
+        Some(HalfOp::MadU32 { signed }) if matches!(&inst.fields, crate::gfx10::Fields::Valu(v) if v.clamp) => {
             if signed {
                 u64s.extend([0xFFFF_FFFF_8000_0000, 0x0000_0000_7FFF_FFFF]);
             } else {

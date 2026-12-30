@@ -460,12 +460,40 @@ pub(super) fn writes_mask_pair_result(
 ) -> bool {
     matches!(
         inst.name(),
-        "s_xor_b64" | "s_cselect_b64" | "s_wqm_b64" | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64"
+        "s_xor_b64"
+            | "s_cselect_b64"
+            | "s_cmov_b64"
+            | "s_wqm_b64"
+            | "s_nand_b64"
+            | "s_nor_b64"
+            | "s_xnor_b64"
     ) && inst
         .writes
         .iter()
         .filter(|(reg, _)| *reg != Reg::Scc)
         .any(|&(_, value)| types.get(&value).copied() == Some(super::alu_spec::Ty::Bool))
+}
+
+/// The `s_cselect` an `s_cmov` is: the one whose second value is what the
+/// destination held.
+pub(super) fn select_name(name: &str) -> &str {
+    match name {
+        "s_cmov_b32" => "s_cselect_b32",
+        "s_cmov_b64" => "s_cselect_b64",
+        name => name,
+    }
+}
+
+/// The source operands of a scalar instruction, with an `s_cmov`'s old
+/// destination as the second value of [`select_name`].
+pub(super) fn select_sources(inst: &Inst) -> Option<std::borrow::Cow<'_, [Operand]>> {
+    let Fields::Sop { dst, src, .. } = &inst.fields else {
+        return None;
+    };
+    Some(match (inst.name(), dst, src.as_slice()) {
+        ("s_cmov_b32" | "s_cmov_b64", &Some(old), &[new]) => vec![new, old].into(),
+        _ => src.as_slice().into(),
+    })
 }
 
 /// Whether a `s_cselect_b64` is the mask-pair/inline-0-or--1 form (#379
@@ -477,10 +505,12 @@ pub(super) fn cselect_const_form(
     types: &HashMap<Value, super::alu_spec::Ty>,
     const_u32: &HashMap<Value, u32>,
 ) -> bool {
-    if inst.name() != "s_cselect_b64" {
+    if select_name(inst.name()) != "s_cselect_b64" {
         return false;
     }
-    let sources = super::operands(inst);
+    let Some(sources) = select_sources(inst) else {
+        return false;
+    };
     if sources.len() < 2 {
         return false;
     }
@@ -570,12 +600,11 @@ pub(in crate::spirv) fn inst_checks_mask_scc(
         })
     };
     let writes_mask_b64 = |inst: &Inst| -> bool {
-        writes_mask_b64_dst(inst) || {
-            let sources = super::operands(inst);
-            sources.len() >= 2
-                && (super::bool_pair(inst, &sources[0], types)
-                    || super::bool_pair(inst, &sources[1], types))
-        }
+        writes_mask_b64_dst(inst)
+            || super::operands(inst)
+                .iter()
+                .take(2)
+                .any(|source| super::bool_pair(inst, source, types))
     };
     (matches!(
         inst.name(),
