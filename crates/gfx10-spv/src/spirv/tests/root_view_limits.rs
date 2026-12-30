@@ -650,8 +650,35 @@ fn a_distance_between_views_is_no_offset() {
     words.extend([0xBE8A_03C1, 0xBE8B_03FF, 0xFAC | (20 << 12)]);
     words.extend(mubuf(0x0C, 4, 1, true, false));
     words.push(0xBF81_0000);
-    assert_eq!(
-        crate::spirv::root_view_load_counts(&build(&words, false), &bindings),
-        (0, 1)
-    );
+    let count =
+        |words: &[u32]| crate::spirv::root_view_load_counts(&build(words, false), &bindings);
+    assert_eq!(count(&words), (0, 1));
+    // v_mov_b32 v11, src; a DS shuffle from v11 to v13; v_readfirstlane_b32 s, v13.
+    let swizzle = |dst: u32, src: u32| {
+        [
+            0x7E16_0200 | src,
+            0xD800_0000 | (0x35 << 18) | 0x1F,
+            (13 << 24) | 11,
+            0x7E00_050D | (dst << 17),
+        ]
+    };
+    let bpermute = |dst: u32, src: u32| {
+        [
+            0x7E16_0200 | src,
+            0x7E14_0280,
+            0xD800_0000 | (0xB3 << 18),
+            (13 << 24) | (11 << 8) | 10,
+            0x7E00_050D | (dst << 17),
+        ]
+    };
+    // The distance by way of the lanes.
+    let mut through = words.clone();
+    through.splice(2..2, swizzle(12, 12).into_iter().chain(bpermute(13, 13)));
+    assert_eq!(count(&through), (0, 1));
+    // An address by way of the lanes is still counted, and no view bounds it.
+    let mut moved: Vec<u32> = swizzle(8, 4).into_iter().chain(bpermute(9, 5)).collect();
+    moved.extend([0xBE8A_03C1, 0xBE8B_03FF, 0xFAC | (20 << 12)]);
+    moved.extend(mubuf(0x0C, 4, 1, true, false));
+    moved.push(0xBF81_0000);
+    assert_eq!(count(&moved), (0, 1));
 }

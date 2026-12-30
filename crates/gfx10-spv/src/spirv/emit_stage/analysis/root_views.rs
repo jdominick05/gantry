@@ -208,9 +208,7 @@ fn derived(program: &Program, entry: &HashMap<Value, (usize, u32)>) -> HashSet<V
             for inst in &block.insts {
                 let scalar = matches!(inst.fields, Fields::Sop { .. });
                 // A comparison gives a mask, not a part of what it compares.
-                if !(scalar || matches!(inst.fields, Fields::Valu(_)))
-                    || inst.name().starts_with("v_cmp")
-                {
+                if reads_memory(inst) || inst.name().starts_with("v_cmp") {
                     continue;
                 }
                 // SCC only decides, and so does EXEC for a vector instruction.
@@ -226,6 +224,23 @@ fn derived(program: &Program, entry: &HashMap<Value, (usize, u32)>) -> HashSet<V
         }
     }
     derived
+}
+
+/// Whether what `inst` writes comes from memory, so that an address it reads does not pass into
+/// it. Every other instruction passes one on, so a kind that is not named here cannot lose it.
+/// The DS shuffles move registers between lanes and reach no memory.
+fn reads_memory(inst: &Inst) -> bool {
+    match inst.fields {
+        Fields::Smem { .. }
+        | Fields::Buffer { .. }
+        | Fields::Image { .. }
+        | Fields::Flat { .. } => true,
+        Fields::Ds { .. } => !matches!(
+            inst.name(),
+            "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32"
+        ),
+        _ => false,
+    }
 }
 
 enum Base {

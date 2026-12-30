@@ -54,6 +54,21 @@ fn sop2_const(words: &mut Vec<u32>, op: u32, dst: u32, a: u32, value: i32) {
     }
 }
 
+/// `s[dst] = s[src]` by way of the lanes: v_mov_b32 v11, s; a DS shuffle from
+/// v11 to v13; v_readfirstlane_b32 s, v13.
+fn shuffle(rng: &mut Rng, words: &mut Vec<u32>, dst: u32, src: u32) {
+    words.push(0x7E00_0200 | (11 << 17) | src);
+    if rng.below(2) == 0 {
+        // ds_swizzle_b32 v13, v11, every lane its own.
+        words.extend([0xD800_0000 | (0x35 << 18) | 0x1F, (13 << 24) | 11]);
+    } else {
+        // v_mov_b32 v10, 0; ds_bpermute_b32 v13, v10, v11
+        words.push(0x7E00_0200 | (10 << 17) | 128);
+        words.extend([0xD800_0000 | (0xB3 << 18), (13 << 24) | (11 << 8) | 10]);
+    }
+    words.push(0x7E00_0400 | (dst << 17) | (256 + 13));
+}
+
 /// What a program may do with addresses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -75,8 +90,8 @@ fn step(rng: &mut Rng, words: &mut Vec<u32>, mode: Mode) {
     let other = if clean { half } else { rng.below(2) as u32 };
     let kind = match mode {
         Mode::Clean => rng.below(7),
-        Mode::Mixed => rng.pick(&[0, 0, 2, 3, 12, 12]),
-        Mode::Anything => rng.below(13),
+        Mode::Mixed => rng.pick(&[0, 0, 2, 3, 12, 12, 13]),
+        Mode::Anything => rng.below(14),
     };
     match kind {
         // s_mov_b64, and one dword of it.
@@ -133,8 +148,13 @@ fn step(rng: &mut Rng, words: &mut Vec<u32>, mode: Mode) {
             let c = rng.pick(&PAIRS);
             let from = rng.pick(&[a, c]);
             words.extend([sop2(1, 14, b, c), sop2(5, 15, b + 1, c + 1)]);
+            if rng.below(3) == 0 {
+                shuffle(rng, words, 14, 14);
+                shuffle(rng, words, 15, 15);
+            }
             words.extend([sop2(0, dst, from, 14), sop2(4, dst + 1, from + 1, 15)]);
         }
+        13 => shuffle(rng, words, dst + half, a + other),
         // s_bitset0_b32 / s_bitset1_b32.
         _ => words.push(sop1(
             rng.pick(&[0x1B, 0x1D]),
@@ -285,7 +305,8 @@ struct View {
 
 impl View {
     fn holds(&self, address: u64) -> bool {
-        address >= self.base && address - self.base < u64::from(self.size).next_multiple_of(4)
+        // Every byte of the dword read.
+        address >= self.base && address - self.base + 4 <= u64::from(self.size)
     }
 }
 
