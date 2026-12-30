@@ -927,8 +927,8 @@ impl StageEmit<'_> {
         Ok(joined)
     }
 
-    /// `v_lshlrev_b64`: `S1.u64 << (S0.u32 & 63)`, preserving inactive lanes'
-    /// old `v[d]` and `v[d + 1]` under EXEC.
+    /// `v_lshlrev_b64` and `v_lshrrev_b64`: `S1.u64` shifted by `S0.u32 & 63`,
+    /// preserving inactive lanes' old `v[d]` and `v[d + 1]` under EXEC.
     fn wide_vec_shift64(
         &self,
         writer: &mut Writer,

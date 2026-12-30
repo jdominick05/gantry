@@ -123,6 +123,9 @@ pub(super) fn valu_unsupported_modifier(inst: &Inst) -> bool {
             && value.dpp.is_none()
             && !valu_has_float_modifiers(value));
     }
+    if emit_stage::is_dot_op(name) {
+        return emit_stage::dot_refusal(inst).is_some();
+    }
     if half::is_half_op(name) {
         return half::half_unsupported_modifier(inst);
     }
