@@ -1,7 +1,10 @@
 //! What the host keeps of a device loss for its caller, and the names it gives the report of
 //! bound address ranges.
 
+use std::collections::BTreeMap;
+
 use ash::vk::{self, Handle as _};
+use gantry_host_api::loss::OpenListCalls;
 use gantry_host_api::resource::TextureDesc;
 use gantry_host_api::{LostDeviceReport, OpenSubmission};
 
@@ -11,13 +14,18 @@ use crate::context::DeviceFaultQuery;
 
 impl VkHost {
     /// Keep what the driver and the marks say, for [`gantry_host_api::HostGpu::lost_device_report`].
-    pub(super) fn keep_loss_report(&self, query: &DeviceFaultQuery) {
+    pub(super) fn keep_loss_report(
+        &self,
+        query: &DeviceFaultQuery,
+        marks: &[(Record, bool, bool, Option<usize>)],
+        open_calls: &BTreeMap<u64, Vec<OpenListCalls>>,
+    ) {
         let addresses: Vec<u64> = query
             .addresses()
             .iter()
             .map(|a| a.reported_address)
             .collect();
-        let report = loss_report(&addresses, self.markers.read());
+        let report = loss_report_with_calls(&addresses, marks, open_calls);
         *self
             .lost_report
             .lock()
@@ -60,11 +68,13 @@ impl VkHost {
     }
 }
 
-/// A report from the fault addresses and each marked submission.
-fn loss_report(
+/// A report from the fault addresses, each marked submission, and optional per-call open lists.
+pub(super) fn loss_report_with_calls(
     addresses: &[u64],
-    mut marks: Vec<(Record, bool, bool, Option<usize>)>,
+    marks: &[(Record, bool, bool, Option<usize>)],
+    open_calls: &BTreeMap<u64, Vec<OpenListCalls>>,
 ) -> LostDeviceReport {
+    let mut marks = marks.to_vec();
     marks.sort_unstable_by_key(|(record, ..)| record.serial);
     LostDeviceReport {
         fault_addresses: addresses.iter().copied().filter(|&a| a != 0).collect(),
@@ -76,9 +86,18 @@ fn loss_report(
                 signal: record.signal,
                 lists: record.lists,
                 lists_ended,
+                open_lists: open_calls.get(&record.serial).cloned().unwrap_or_default(),
             })
             .collect(),
     }
+}
+
+#[cfg(test)]
+fn loss_report(
+    addresses: &[u64],
+    marks: Vec<(Record, bool, bool, Option<usize>)>,
+) -> LostDeviceReport {
+    loss_report_with_calls(addresses, &marks, &BTreeMap::new())
 }
 
 #[cfg(test)]

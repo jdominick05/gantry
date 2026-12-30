@@ -20,16 +20,19 @@
 //! - start unset: not reached, or the write had not left the GPU's caches when it stopped. A set
 //!   mark proves more than an unset one.
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
 use ash::vk;
+use gantry_host_api::loss::OpenListCalls;
 use gantry_host_api::FenceId;
 
+use super::call_marks;
 use crate::context::Context;
 use crate::resources::{Allocator, Buffer, MemoryKind};
 
 /// Submissions that can be marked at once. One beyond that is submitted without marks.
-const SLOTS: usize = 512;
+pub(super) const SLOTS: usize = 512;
 /// Marks between the lists of one submission.
 pub(super) const BETWEEN: usize = 7;
 /// Words and command buffers of one slot: the start, the end, and the marks between.
@@ -190,11 +193,8 @@ impl Markers {
             .collect()
     }
 
-    pub(super) fn report(&self) -> Vec<String> {
-        match self {
-            Self::On(_) => format_marks(self.read()),
-            _ => Vec::new(),
-        }
+    pub(super) fn is_on(&self) -> bool {
+        matches!(self, Self::On(_))
     }
 
     /// Release what the ring holds. The device is idle or lost.
@@ -343,7 +343,17 @@ fn lists_ended(lists: usize, marks: &[bool; STRIDE]) -> usize {
 }
 
 /// The report's lines from each submission and whether its start and end mark are set.
-fn format_marks(mut entries: Vec<(Record, bool, bool, Option<usize>)>) -> Vec<String> {
+#[cfg(test)]
+fn format_marks(entries: Vec<(Record, bool, bool, Option<usize>)>) -> Vec<String> {
+    format_marks_with_calls(&entries, &BTreeMap::new())
+}
+
+/// The report's lines from each submission, its marks, and any per-call open-list details.
+pub(super) fn format_marks_with_calls(
+    entries: &[(Record, bool, bool, Option<usize>)],
+    open_calls: &BTreeMap<u64, Vec<OpenListCalls>>,
+) -> Vec<String> {
+    let mut entries = entries.to_vec();
     entries.sort_unstable_by_key(|(r, ..)| r.serial);
     let newest_ended = entries
         .iter()
@@ -378,13 +388,18 @@ fn format_marks(mut entries: Vec<(Record, bool, bool, Option<usize>)>) -> Vec<St
         open.len(),
         not_reached.len()
     )];
-    lines.extend(open.iter().take(SHOWN_OPEN).map(|&(r, lists_ended)| {
+    for &(r, lists_ended) in open.iter().take(SHOWN_OPEN) {
         let mut text = line("started, not ended", r);
         if let Some(ended) = lists_ended {
             text.push_str(&format!(" lists_ended={ended}"));
         }
-        text
-    }));
+        lines.push(text);
+        if let Some(lists) = open_calls.get(&r.serial) {
+            for list in lists {
+                lines.extend(call_marks::format_open_list_lines(list));
+            }
+        }
+    }
     lines.extend(
         not_reached
             .iter()

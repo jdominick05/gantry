@@ -63,6 +63,13 @@ impl<T> Id<T> {
         self.generation
     }
 
+    /// Pack the slot index and generation into a `u64`
+    /// (`(u64::from(generation) << 32) | u64::from(index)`), matching
+    /// [`CallEntry::pipeline`](crate::loss::CallEntry::pipeline).
+    pub const fn to_u64(self) -> u64 {
+        ((self.generation as u64) << 32) | (self.index as u64)
+    }
+
     /// Whether `other` names the same slot and generation.
     ///
     /// Hosts use this in place of comparing both accessors; it is the exact

@@ -5,12 +5,17 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use gantry_host_api::command::{CommandListKind, SubmitDesc};
+use gantry_host_api::command::{CommandListKind, DispatchArgs, SubmitDesc};
+use gantry_host_api::pipeline::{
+    ComputePipelineDesc, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
+};
 use gantry_host_api::{CommandListId, HostGpu};
 
+use super::call_marks::CallMarks;
 use super::markers::{marks_between, Markers};
+use super::tables::lock_list;
 use super::VkHost;
-use crate::context::Context;
+use crate::context::{validation_errors, Context};
 
 static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -177,4 +182,160 @@ fn what_markers_cost_a_submission() {
             drained.as_secs_f64() * 1e6 / count,
         );
     }
+}
+
+/// Minimal valid SPIR-V 1.5 compute shader (`LocalSize 1 1 1`, empty `main`).
+fn noop_compute_spirv() -> [u32; 35] {
+    const fn op(opcode: u16, word_count: u16) -> u32 {
+        ((word_count as u32) << 16) | (opcode as u32)
+    }
+    let main_word = u32::from_le_bytes(*b"main");
+    [
+        0x0723_0203,
+        0x0001_0500,
+        0,
+        5,
+        0,
+        op(17, 2),
+        1,
+        op(14, 3),
+        0,
+        1,
+        op(15, 5),
+        5,
+        3,
+        main_word,
+        0,
+        op(16, 6),
+        3,
+        17,
+        1,
+        1,
+        1,
+        op(19, 2),
+        1,
+        op(33, 3),
+        2,
+        1,
+        op(54, 5),
+        1,
+        3,
+        0,
+        2,
+        op(248, 2),
+        4,
+        op(253, 1),
+        op(56, 1),
+    ]
+}
+
+#[test]
+fn call_marks_record_reached_and_finished_for_dispatches() {
+    let Some((mut host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    println!("markers: {}", host.markers.state());
+    if host.context.buffer_marker.is_none() {
+        return;
+    }
+    host.call_marks.destroy(&host.allocator);
+    host.context.submit_markers_calls = true;
+    host.call_marks = CallMarks::new(&host.context, &host.allocator);
+    assert!(host.call_marks.is_on());
+
+    let words = noop_compute_spirv();
+    let root = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .unwrap();
+    let pipe = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            root,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), "main"),
+        ))
+        .unwrap();
+    let list = host.create_command_list(CommandListKind::Compute).unwrap();
+
+    // First recording: 4 dispatches.
+    host.begin_command_list(list).unwrap();
+    host.bind_compute_pipeline(list, pipe).unwrap();
+    for _ in 0..4 {
+        host.dispatch(list, DispatchArgs::new(1, 1, 1)).unwrap();
+    }
+    host.end_command_list(list).unwrap();
+    host.submit(&SubmitDesc::new(&[list])).unwrap();
+    let first_serial = host.submission_count();
+    host.wait_idle().unwrap();
+    assert_eq!(
+        host.call_marks.read_submission_words(first_serial),
+        Some(vec![(4, 4, 4)])
+    );
+
+    // Second recording of the same list: 2 dispatches get fresh/reset words.
+    host.begin_command_list(list).unwrap();
+    host.bind_compute_pipeline(list, pipe).unwrap();
+    for _ in 0..2 {
+        host.dispatch(list, DispatchArgs::new(1, 1, 1)).unwrap();
+    }
+    host.end_command_list(list).unwrap();
+    host.submit(&SubmitDesc::new(&[list])).unwrap();
+    let second_serial = host.submission_count();
+    host.wait_idle().unwrap();
+    assert_eq!(
+        host.call_marks.read_submission_words(second_serial),
+        Some(vec![(2, 2, 2)])
+    );
+
+    host.destroy_command_list(list);
+    host.destroy_compute_pipeline(pipe);
+    host.destroy_root_signature(root);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn call_marks_unset_records_no_mark() {
+    let Some((mut host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    // Explicitly test the unset/default state regardless of process env.
+    host.call_marks.destroy(&host.allocator);
+    host.context.submit_markers_calls = false;
+    host.call_marks = CallMarks::new(&host.context, &host.allocator);
+    assert!(!host.call_marks.is_on());
+
+    let words = noop_compute_spirv();
+    let root = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .unwrap();
+    let pipe = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            root,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), "main"),
+        ))
+        .unwrap();
+    let list = host.create_command_list(CommandListKind::Compute).unwrap();
+
+    host.begin_command_list(list).unwrap();
+    host.bind_compute_pipeline(list, pipe).unwrap();
+    for _ in 0..3 {
+        host.dispatch(list, DispatchArgs::new(1, 1, 1)).unwrap();
+    }
+    {
+        let entry_arc = host.list_entry(list).unwrap();
+        let entry = lock_list(&entry_arc);
+        assert!(entry.call_marks.is_none());
+    }
+    host.end_command_list(list).unwrap();
+    host.submit(&SubmitDesc::new(&[list])).unwrap();
+    let serial = host.submission_count();
+    host.wait_idle().unwrap();
+    assert_eq!(host.call_marks.read_submission_words(serial), None);
+
+    host.destroy_command_list(list);
+    host.destroy_compute_pipeline(pipe);
+    host.destroy_root_signature(root);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
 }

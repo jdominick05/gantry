@@ -235,6 +235,7 @@ pub use textures::{a8_support, A8Hook};
 mod a8;
 mod binary_pipelines;
 mod binder;
+mod call_marks;
 mod commands;
 mod device;
 mod draws;
@@ -348,6 +349,9 @@ struct VkListEntry {
     /// concurrent recorder that cloned the `Arc` before removal returns
     /// `InvalidHandle` without touching the freed pool or command buffer.
     destroyed: bool,
+    /// Opt-in per-call GPU marker state while this list is recording or ready
+    /// (`GANTRY_SUBMIT_MARKERS=calls`); `None` by default.
+    call_marks: Option<call_marks::ListCallRecorder>,
 }
 
 impl VkView {
@@ -580,6 +584,8 @@ pub struct VkHost {
     loss: DeviceLossGate,
     /// Marks around each submission of command lists, for a loss report.
     markers: markers::Markers,
+    /// Opt-in marks around each shader-running call inside a command list.
+    call_marks: call_marks::CallMarks,
     /// What was seen of a device loss.
     lost_report: Mutex<Option<gantry_host_api::LostDeviceReport>>,
     context: Context,
@@ -994,6 +1000,7 @@ impl VkHost {
             _ => None,
         };
         let markers = markers::Markers::new(&context, &allocator);
+        let call_marks = call_marks::CallMarks::new(&context, &allocator);
         Ok(Self {
             adapter,
             device,
@@ -1061,6 +1068,7 @@ impl VkHost {
             buf_submit_gate: SubmitBufferGate::new(),
             loss: DeviceLossGate::new(),
             markers,
+            call_marks,
             lost_report: Mutex::new(None),
             context,
         })
