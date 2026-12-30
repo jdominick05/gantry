@@ -1853,7 +1853,12 @@ impl StageEmit<'_> {
             writer.op(OP_IADD, &[self.u32_type, next, count, one]);
             writer.op(OP_STORE, &[bound.variable, next]);
             let limit = self.u32_constants[&bound.limit];
-            writer.op(OP_U_GREATER_THAN, &[self.bool_type, over, next, limit]);
+            // The count before this iteration's step, which also holds for a
+            // bound of `u32::MAX`.
+            writer.op(
+                OP_U_GREATER_THAN_EQUAL,
+                &[self.bool_type, over, count, limit],
+            );
             writer.op(OP_SELECTION_MERGE, &[body, 0]);
             writer.op(OP_BRANCH_CONDITIONAL, &[over, stop, body]);
             writer.op(OP_LABEL, &[stop]);

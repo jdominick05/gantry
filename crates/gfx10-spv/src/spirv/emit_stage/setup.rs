@@ -442,7 +442,7 @@ pub(super) fn prepare_stage(
     }
     let bvh_call_limit = options.bvh_call_limit().filter(|_| bvh_spec.is_some());
     if let Some(limit) = bvh_call_limit {
-        u32_bits.push(limit.calls.get());
+        u32_bits.push(limit.calls.get().min(u32::MAX - 1));
         if let Some(offset) = limit.counter_offset {
             if offset % 4 != 0 {
                 return Err(ShaderError::Unsupported {

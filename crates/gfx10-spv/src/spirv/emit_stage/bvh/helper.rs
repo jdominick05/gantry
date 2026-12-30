@@ -867,13 +867,17 @@ impl StageEmit<'_> {
         telem: Option<((u32, u32), u32)>,
     ) -> (u32, Option<((u32, u32), u32)>) {
         let ku32 = |v: u32| self.u32_constants[&v];
-        let limit = ku32(calls.limit.calls.get());
+        let limit = ku32(calls.bound());
         let count = writer.id();
         writer.op(OP_LOAD, &[self.u32_type, count, calls.variable]);
-        let step = self.bvh_sel(writer, self.u32_type, active, ku32(1), ku32(0));
+        let within = self.bvh_cmp(writer, OP_U_LESS_THAN, count, limit);
+        // The first refused test is counted and no later one, so the count
+        // cannot wrap round and let tests through again.
+        let counts = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, count, limit);
+        let counts = self.bvh_bool(writer, OP_LOGICAL_AND, active, counts);
+        let step = self.bvh_sel(writer, self.u32_type, counts, ku32(1), ku32(0));
         let next = self.bvh_u32(writer, OP_IADD, count, step);
         writer.op(OP_STORE, &[calls.variable, next]);
-        let within = self.bvh_cmp(writer, OP_U_LESS_THAN_EQUAL, next, limit);
         let valid = self.bvh_bool(writer, OP_LOGICAL_AND, valid_node, within);
         let telem = telem.map(|((add_fn, bda), ok)| {
             if let Some(offset) = calls.limit.counter_offset {

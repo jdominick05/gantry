@@ -258,12 +258,26 @@ fn loop_bound_ends_what_the_call_limit_does_not() {
         emit(&code, options.clone()).bvh_loop_bound,
         BvhLoopBound::Loops(1)
     );
-    let mem = run(&code, 5, options);
+    let mem = run(&code, 5, options.clone());
     assert_eq!(mem[&(OUT_BASE + 16)], 32, "iterations before the return");
+    let counted_mem = run(&code, 5, options.with_bvh_telemetry(counted()));
+    assert_eq!(
+        counted_mem[&(TELEM_BASE + u64::from(LIMIT_COUNTER_OFFSET))],
+        1,
+        "31 tests are refused and the invocation counts once"
+    );
     assert_eq!(
         mem[&OUT_BASE], UNWRITTEN,
         "the store behind the loop is gone"
     );
+}
+
+#[test]
+fn both_bounds_take_the_largest_number() {
+    let options = limited(u32::MAX).with_bvh_loop_limit(loop_bound(u32::MAX));
+    let mem = run(&three_tests(false), u32::MAX, options);
+    assert_eq!(mem[&(OUT_BASE + 16)], 3);
+    assert_ne!(mem[&OUT_BASE], UNWRITTEN);
 }
 
 #[test]
