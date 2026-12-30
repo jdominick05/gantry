@@ -762,7 +762,7 @@ impl StageEmit<'_> {
         let addr_in_elem_off64 = param(u64_ty);
         let soffset64 = param(u64_ty);
         let exec_allowed = param(b);
-        let view_last = (!self.root_views.is_empty()).then(|| param(u64_ty));
+        let view = (!self.root_views.is_empty()).then(|| (param(u64_ty), param(u64_ty)));
         let entry = writer.id();
         writer.op(OP_LABEL, &[entry]);
 
@@ -906,17 +906,10 @@ impl StageEmit<'_> {
         )?;
         let valid_access = self.logical_and(writer, bound, in_bounds);
         let mut mem_allowed = self.logical_and(writer, valid_access, exec_allowed);
-        if let Some(view_last) = view_last {
+        if let Some(view) = view {
             // `mem_allowed` already says that these bytes do not wrap (`mubuf_bounds`).
-            let to_end = writer.id();
-            writer.op(
-                OP_I_SUB,
-                &[u64_ty, to_end, access64, self.u64_constants[&1]],
-            );
-            let end = writer.id();
-            writer.op(OP_IADD, &[u64_ty, end, address, to_end]);
-            let fits = self.compare(writer, OP_U_GREATER_THAN_EQUAL, view_last, end);
-            mem_allowed = self.logical_and(writer, mem_allowed, fits);
+            let inside = self.inside_view(writer, address, access64, view);
+            mem_allowed = self.logical_and(writer, mem_allowed, inside);
         }
 
         let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, at)?);
@@ -1295,13 +1288,13 @@ impl StageEmit<'_> {
                 soffset64,
                 exec_allowed,
             ];
-            // With root view limits every call passes a last byte; all ones bounds nothing.
+            // With root view limits every call passes a view; 0 and all ones bound nothing.
             if !self.root_views.is_empty() {
-                let last = match self.root_view_last(writer, offset)? {
-                    Some(last) => last,
-                    None => u64_k(u64::MAX)?,
+                let (view_base, size) = match self.root_view(writer, offset)? {
+                    Some(view) => view,
+                    None => (u64_k(0)?, u64_k(u64::MAX)?),
                 };
-                call.push(last);
+                call.extend([view_base, size]);
             }
             writer.op(OP_FUNCTION_CALL, &call);
             let mut final_32 = Vec::with_capacity(usize::from(op.comps));

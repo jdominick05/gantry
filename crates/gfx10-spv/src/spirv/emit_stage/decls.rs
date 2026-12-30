@@ -1456,7 +1456,7 @@ pub(super) fn emit_declarations(
             bool_type,
         ];
         if !root_views.is_empty() {
-            operands.push(u64_type);
+            operands.extend([u64_type, u64_type]);
         }
         writer.op(OP_TYPE_FUNCTION, &operands);
         id

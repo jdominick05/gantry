@@ -51,6 +51,7 @@ mod setreg;
 mod ssa_opt;
 mod stage;
 mod root_view_limits;
+mod root_view_random;
 mod static_sampler;
 mod tbuffer;
 mod vcc_scalar;

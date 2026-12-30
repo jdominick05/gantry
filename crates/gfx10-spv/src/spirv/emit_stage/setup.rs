@@ -1025,7 +1025,8 @@ pub(super) fn prepare_stage(
                     })
             })
             .collect();
-        root_view_loads(program, &sgpr_bindings, &const_u32)
+        // The constants without assumptions about unset registers, as the count uses.
+        root_view_loads(program, &sgpr_bindings, &scalar_const_u32)
             .bounded
             .into_iter()
             .filter_map(|(site, field)| Some((site, *members.get(&field)?)))
@@ -1035,7 +1036,7 @@ pub(super) fn prepare_stage(
     };
     if !root_views.is_empty() {
         u32_bits.extend([16, 0xFFFF]);
-        u64_bits.extend([0, 1, 2, 3, 4, u64::MAX]);
+        u64_bits.extend([0, 1, 2, 3, u64::MAX]);
     }
     let (movrel_vgprs, movrel_regs) = collect_movrel_plan(program);
     if let Some(vgprs) = movrel_vgprs {

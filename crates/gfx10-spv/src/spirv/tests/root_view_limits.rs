@@ -12,7 +12,7 @@ thread_local! {
 }
 
 /// `v0` is the lane: the thread id in the group.
-fn lane_io(program: &Program) -> Io {
+pub(super) fn lane_io(program: &Program) -> Io {
     let mut io = no_io();
     io.inputs = program
         .inputs
@@ -432,4 +432,144 @@ fn a_scalar_load_with_an_unaligned_offset_needs_its_whole_dword_in_the_view() {
             assert_eq!(got[0][..3], [want; 3], "base {base:#x} size {size}");
         }
     }
+}
+
+/// A load of `v4` through the V# `{s8, s9, all ones, 32_UINT}` at `4 * lane`, after `body`, stored
+/// per lane.
+fn moved_base(body: &[u32]) -> Program {
+    let mut words = vec![lshl(30, 9, 0), lshl(1, 2, 0)];
+    words.extend(body);
+    words.extend([0xBE8A_03C1, 0xBE8B_03FF, 0xFAC | (20 << 12)]);
+    words.extend(mubuf(0x0C, 4, 1, true, false));
+    words.extend([0xDC70_8000, (4 << 8) | 30, 0xBF81_0000]);
+    build(&words, false)
+}
+
+#[test]
+fn a_base_moved_out_of_its_view_reads_nothing_there() {
+    // s_add_u32 s8, s4, add; s_addc_u32 s9, s5, carry
+    let moved =
+        |add: i32, carry: i32| moved_base(&[0x8008_FF04, add as u32, 0x8209_FF05, carry as u32]);
+    // Below the view: the lanes from 16 on are back inside it.
+    for base in [BUF, TOP] {
+        let module = emit(
+            &moved(-64, -1),
+            EmitOptions::default().with_root_view_limits(),
+        );
+        let (got, reads) = run_at(base, &module, 128);
+        for address in reads {
+            assert!(
+                address.wrapping_sub(base) < 128 && address >= base,
+                "base {base:#x}: read at {address:#x}"
+            );
+        }
+        for (lane, out) in got.iter().enumerate() {
+            let inside = lane >= 16 && 4 * (lane - 16) < 128;
+            assert_eq!(out[0] != 0, inside, "base {base:#x} lane {lane}");
+        }
+    }
+    // Past the end of the address space: a view that reaches to it, and past it by its size.
+    let module = emit(
+        &moved(260, 0),
+        EmitOptions::default().with_root_view_limits(),
+    );
+    let (_, reads) = run_at(TOP, &module, 4096);
+    assert_eq!(reads, [0u64; 0], "a read after the wrap");
+    let (got, _) = run_at(BUF, &module, 4096);
+    assert_eq!(got[1][0], 0x1000_0000 + 66);
+}
+
+/// `s_mov_b32 s24, 0`, then `body` as a loop of two passes, rearranged so that the loop header is
+/// block 0 and `s24` comes from the root.
+fn entry_loop(body: &[u32]) -> Program {
+    let mut words = vec![lshl(30, 9, 0), lshl(1, 2, 0), 0xBE98_0380];
+    let mut looped = body.to_vec();
+    looped.extend([0x8018_8118, 0xBF0A_8218]); // s_add_u32 s24, s24, 1; s_cmp_lt_u32 s24, 2
+    looped.push(0xBF85_0000 | u32::from((-(looped.len() as i16) - 1) as u16));
+    words.extend(looped);
+    words.push(0xBF81_0000);
+    super::root_view_random::without_first_block(build(&words, false))
+}
+
+#[test]
+fn a_loop_at_the_start_of_a_program_keeps_the_value_on_entry() {
+    let load = |srsrc: u32| {
+        [
+            0xE000_0000 | (0x0C << 18) | (1 << 12),
+            (u32::from(crate::gfx10::NULL) << 24) | ((srsrc / 4) << 16) | (4 << 8) | 1,
+            0xDC70_8000,
+            (4 << 8) | 30,
+        ]
+    };
+    let view = |sgpr, field, dword| (sgpr, SgprBinding::Descriptor { field, dword });
+    // The first pass loads through what `s[8:9]` holds on entry, which is no view; the second
+    // through the view. No one view bounds that load.
+    let mut body = vec![0xBE8A_03C1, 0xBE8B_03FF, 0xFAC | (20 << 12)];
+    body.extend(load(8));
+    body.extend([0xBE88_0304, 0xBE89_0305]); // s_mov_b32 s8, s4; s9, s5
+    let bindings = [
+        view(4, 1, 0),
+        view(5, 1, 1),
+        (8, SgprBinding::Constant { field: 0, dword: 0 }),
+        (9, SgprBinding::Constant { field: 0, dword: 1 }),
+    ];
+    assert_eq!(
+        crate::spirv::root_view_load_counts(&entry_loop(&body), &bindings),
+        (0, 1)
+    );
+    // `s[4:5]` is a view on entry and moves on inside the loop: bounded.
+    let mut body = vec![0xBE86_03C1, 0xBE87_03FF, 0xFAC | (20 << 12)];
+    body.extend(load(4));
+    body.extend([0x8004_C004, 0x8205_8005]); // s_add_u32 s4, s4, 64; s_addc_u32 s5, s5, 0
+    assert_eq!(
+        crate::spirv::root_view_load_counts(&entry_loop(&body), &bindings),
+        (1, 0)
+    );
+}
+
+/// `body` and then `s_mov_b32 s10, -1; s_mov_b32 s11, 32_UINT`.
+fn sized(mut body: Vec<u32>) -> Vec<u32> {
+    body.extend([0xBE8A_03C1, 0xBE8B_03FF, 0xFAC | (20 << 12)]);
+    body
+}
+
+#[test]
+fn an_address_is_counted_whatever_way_it_takes() {
+    // Each builds the base of `s[8:9]` from the root view in `s[4:5]` in a way that no limit
+    // follows.
+    let high = 0xBE89_0305; // s_mov_b32 s9, s5
+    for body in [
+        // Through vcc_lo and m0.
+        vec![0xBEEA_0304, 0xBE88_036A, high],
+        vec![0xBEFC_0304, 0xBE88_037C, high],
+        // v_mov_b32 v11, s4; v_readfirstlane_b32 s8, v11
+        vec![0x7E16_0204, 0x7E10_050B, high],
+        // The high dword as the low one, and only the high dword.
+        vec![0xBE88_0305, high],
+        vec![0xBE88_03C0, high],
+        // Both views added: s_add_u32 s8, s4, s4.
+        vec![0x8008_0404, high],
+    ] {
+        assert_eq!(counts(&sized(body), 8, 2), (0, 1));
+    }
+}
+
+#[test]
+fn a_long_chain_of_sums_is_analyzed_in_one_pass_each() {
+    // s_mov_b32 s8, s0, then 64 times s_add_u32 s8, s8, s8: two ways into every sum.
+    let mut body = vec![0xBE88_0300];
+    body.extend([0x8008_0808; 64]);
+    body.push(0xBE89_0305);
+    assert_eq!(counts(&sized(body), 8, 2), (0, 1));
+}
+
+#[test]
+fn a_sum_of_two_views_in_a_loop_is_analyzed_to_an_end() {
+    // s_mov_b32 s12, s4; s24 = 0; loop { s_add_u32 s4, s4, s12 }: the sum is of the view while
+    // the phi is not, and the phi is not while the sum is of none.
+    let mut body = vec![0xBE8C_0304, 0xBE98_0380, 0x8004_0C04];
+    body.extend([0x8018_8118, 0xBF0A_8218, 0xBF85_FFFC]);
+    // s_mov_b32 s6, -1; s_mov_b32 s7, 32_UINT
+    body.extend([0xBE86_03C1, 0xBE87_03FF, 0xFAC | (20 << 12)]);
+    assert_eq!(counts(&body, 4, 2), (0, 1));
 }
