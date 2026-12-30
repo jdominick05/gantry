@@ -334,21 +334,35 @@ fn a_mask_on_its_own_in_the_high_register_is_not_the_upper_lanes() {
         ("s_or_b64", sop2(0x11, 4, 2, 126)),
         ("s_xor_b64", sop2(0x13, 4, 2, 126)),
     ] {
-        let mut words = no_lane().to_vec();
-        words.extend(lane_4());
-        words.push(op);
-        words.extend(scalar_lane_store(5));
-        let program = build(&words, false);
-        for policy in [HelperLanePolicy::Strict, HelperLanePolicy::Approximate] {
-            let result = emit_compute_with_options(
-                &program,
-                &thread_id_io(&program),
-                2,
-                [32, 1, 1],
-                0,
-                EmitOptions::default().with_helper_lane_policy(policy),
-            );
-            assert!(result.is_err(), "{name} under {policy:?} gave a module");
+        // `s3` from each kind of 32-bit write: a compare, a copy of a mask and of `EXEC`,
+        // logic on masks, a `saveexec` and a plain integer.
+        for (writer, high) in [
+            ("v_cmp", lane_4().to_vec()),
+            ("s_mov_b32 vcc_lo", vec![0x7D84_0084, sop1(0x03, 3, 106)]),
+            ("s_mov_b32 exec_lo", vec![sop1(0x03, 3, 126)]),
+            ("s_and_b32", vec![0x7D84_0084, sop2(0x0E, 3, 106, 126)]),
+            ("s_or_saveexec_b32", vec![sop1(0x3D, 3, 126)]),
+            ("s_mov_b32 5", vec![sop1(0x03, 3, 0x85)]),
+        ] {
+            let mut words = no_lane().to_vec();
+            words.extend(high);
+            words.push(op);
+            words.extend(scalar_lane_store(5));
+            let program = build(&words, false);
+            for policy in [HelperLanePolicy::Strict, HelperLanePolicy::Approximate] {
+                let result = emit_compute_with_options(
+                    &program,
+                    &thread_id_io(&program),
+                    2,
+                    [32, 1, 1],
+                    0,
+                    EmitOptions::default().with_helper_lane_policy(policy),
+                );
+                assert!(
+                    result.is_err(),
+                    "{name} of s3 from {writer} under {policy:?} gave a module"
+                );
+            }
         }
     }
     // Comparing the pair with zero takes `s3` as its lane bits.

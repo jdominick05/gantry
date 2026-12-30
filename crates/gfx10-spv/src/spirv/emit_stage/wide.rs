@@ -553,9 +553,21 @@ impl StageEmit<'_> {
         !self.mask_high.contains(&value) && self.lone_mask_ways(value).0
     }
 
+    /// Whether the program writes `value`, so that it is not one that the launch left.
+    fn is_written_here(&self, value: Value) -> bool {
+        self.program.blocks.iter().any(|block| {
+            block.phis.iter().any(|phi| phi.value == value)
+                || block
+                    .insts
+                    .iter()
+                    .any(|inst| inst.writes.iter().any(|&(_, out)| out == value))
+        })
+    }
+
     /// Under `Approximate` the upper dword of a wave32 mask reads as zero. That stands for
-    /// lanes the wave does not have, not for a register that holds a mask of its own, so a
-    /// 64-bit mask operation that takes one as the high half of a pair is refused.
+    /// lanes the wave does not have, not for a value that a 32-bit write left in the high
+    /// register: a mask of its own, or an integer beside a mask that is not known to be 0.
+    /// A 64-bit mask operation that takes such a pair is refused.
     pub(super) fn check_lone_high_sources(&self, inst: &Inst) -> Result<(), ShaderError> {
         let name = inst.name();
         let mask_op = matches!(
@@ -585,8 +597,14 @@ impl StageEmit<'_> {
             if let Operand::Scalar { code, dwords: 2 } = *operand
                 && !is_exec_reg(Reg::S(code))
                 && let Some(high) = code.checked_add(1).and_then(|c| inst.read(Reg::S(c)))
-                && self.ty(high) == Ty::Bool
-                && self.may_be_lone_mask(high)
+                && if self.ty(high) == Ty::Bool {
+                    self.may_be_lone_mask(high)
+                } else {
+                    inst.read(Reg::S(code))
+                        .is_some_and(|low| self.ty(low) == Ty::Bool)
+                        && self.is_written_here(high)
+                        && self.const_u32.get(&high) != Some(&0)
+                }
             {
                 return Err(ShaderError::Unsupported {
                     offset: inst.machine.offset,
