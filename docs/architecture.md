@@ -822,7 +822,7 @@ flowchart TB
     l0 --> l1 --> l2 --> l3 --> l3a --> l3b --> l4 --> l5 --> l6 --> l7 --> l8 --> l9
 ```
 
-In addition, `timeline_semaphore` + `last_completed` allow lock-free completion polling where a command pool is taken (`begin_command_list` and the host's own lists) and in `submit`, `texture_binder` (`TextureSetBinder`) binds set 0 lock-free during recording, and atomic invalidation counters (`destroy_epoch`, `buf_destroy_epoch`, `range_epoch`) let `verify_used` skip redundant `O(used)` scans in `O(1)`.
+In addition, `timeline_semaphore` + `last_completed` allow lock-free completion polling where a command pool is taken (`begin_command_list` and the host's own lists), where `destroy_command_list` or `reset_command_list` finds a pool waiting, and in `submit`, `texture_binder` (`TextureSetBinder`) binds set 0 lock-free during recording, and atomic invalidation counters (`destroy_epoch`, `buf_destroy_epoch`, `range_epoch`) let `verify_used` skip redundant `O(used)` scans in `O(1)`.
 
 | Level | Lock | Guards | Notes / Vulkan calls while held |
 |---|---|---|---|
