@@ -486,13 +486,18 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
         }
     }
 
+    /// Whether a pool waits to be destroyed or to be handed out again.
+    pub(crate) fn has_waiting(&self) -> bool {
+        self.waiting.load(Ordering::Acquire) != 0
+    }
+
     /// Destroy the retired pools with nothing left that `completed` does not
     /// cover, and hand the drained ones out again.
     pub(crate) fn reclaim<D>(&self, device: &D, completed: u64)
     where
         D: PoolDevice<Pool = P, Buffer = B>,
     {
-        if self.waiting.load(Ordering::Acquire) == 0 {
+        if !self.has_waiting() {
             return;
         }
         let done: Vec<P> = {

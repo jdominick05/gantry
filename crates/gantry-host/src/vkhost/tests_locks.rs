@@ -1257,6 +1257,72 @@ fn a_pool_empties_in_a_loop_that_submits_and_waits() {
 }
 
 #[test]
+fn a_long_lists_pool_goes_when_it_is_destroyed_or_reset_after_a_fence_wait() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    host.command_pools.set_limits(PoolCacheLimits {
+        discard_bytes: 16 * CMD_BASE_BYTES,
+        ..host.command_pools.limits()
+    });
+    let src = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload))
+        .unwrap();
+    let dst = host
+        .create_buffer(&BufferDesc::new(256, BufferUsage::STAGING).in_memory(MemoryClass::Device))
+        .unwrap();
+    let done = host.create_fence(0).unwrap();
+    let gate = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    let list = host.create_command_list(CommandListKind::Copy).unwrap();
+    for round in 1..=2u64 {
+        host.fences_write().schedule_for_test(gate, round);
+        host.begin_command_list(list).unwrap();
+        for index in 0..20 {
+            let copy = BufferCopy::new(BufferRange::new(src, 0, 8), dst, index * 8);
+            host.copy_buffer(list, &copy).unwrap();
+        }
+        host.end_command_list(list).unwrap();
+        // Held back until `submit` has returned, so it cannot have seen it run.
+        host.submit(
+            &SubmitDesc::new(&[list])
+                .waiting_on(gate, round)
+                .signalling(done, round),
+        )
+        .unwrap();
+        assert_eq!(host.memory_stats().unwrap().command_pools_in_flight, 1);
+        let signal_info = vk::SemaphoreSignalInfo::default()
+            .semaphore(gate_sem.raw())
+            .value(round);
+        unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+        host.wait_fence(done, round, Some(10_000_000_000)).unwrap();
+        // The host's own timeline, without moving what the host has cached.
+        let submitted = host.last_submitted.load(Ordering::Acquire);
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&host.timeline_semaphore))
+            .values(std::slice::from_ref(&submitted));
+        unsafe { host.context.device.wait_semaphores(&wait, 10_000_000_000) }.unwrap();
+        assert!(host.last_completed.load(Ordering::Acquire) < submitted);
+
+        if round == 1 {
+            host.reset_command_list(list).unwrap();
+        } else {
+            host.destroy_command_list(list);
+        }
+        let stats = host.memory_stats().unwrap();
+        assert_eq!(stats.command_pools_in_flight, 0, "round {round}");
+    }
+    drop(gate_sem);
+    host.destroy_fence(done);
+    host.destroy_fence(gate);
+    host.destroy_buffer(dst);
+    host.destroy_buffer(src);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
 fn a_list_begun_on_one_thread_is_ended_on_another() {
     let Some((host, _device)) = host() else {
         return;

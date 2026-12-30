@@ -127,12 +127,8 @@ impl VkHost {
     /// [`Self::finish_vk_list`].
     pub(super) fn acquire_vk_list(&self, key: PoolKey) -> GpuResult<VkList> {
         // What the GPU has finished says which buffers go and which pools are
-        // empty. A caller's fence wait does not move the cached value, so ask
-        // the device while something is outstanding.
-        let mut completed = self.last_completed.load(Ordering::Acquire);
-        if completed < self.last_submitted.load(Ordering::Acquire) {
-            completed = self.poll_timeline_completed();
-        }
+        // empty.
+        let completed = self.completed_now();
         let lease = self
             .command_pools
             .acquire(&*self.context.device, key, completed)
@@ -175,6 +171,25 @@ impl VkHost {
             ListState::Ready => {}
         }
         self.finish_vk_list(vk_list, 0);
+    }
+
+    /// The host-timeline value the GPU has finished. A caller's fence wait
+    /// does not move the cached value, so the device is asked while something
+    /// is outstanding.
+    fn completed_now(&self) -> u64 {
+        let completed = self.last_completed.load(Ordering::Acquire);
+        if completed < self.last_submitted.load(Ordering::Acquire) {
+            return self.poll_timeline_completed();
+        }
+        completed
+    }
+
+    /// [`Self::reclaim_due_command_pools`] where no submission has just said
+    /// what is finished. Nothing is asked while no pool waits.
+    pub(super) fn reclaim_waiting_command_pools(&self) {
+        if self.command_pools.has_waiting() {
+            self.reclaim_due_command_pools(self.completed_now());
+        }
     }
 
     /// Destroy the pools that are handed out no more and whose last buffer has
