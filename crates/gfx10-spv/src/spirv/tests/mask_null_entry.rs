@@ -89,7 +89,7 @@ fn fragment(label: &str, words: &[u32]) -> SpirvModule {
         RootMode::Legacy(2),
         StageConfig::Fragment,
     )
-    .expect("emit fragment");
+    .unwrap_or_else(|e| panic!("{label}: {e:?}"));
     validate_vulkan_spirv(label, &module.words);
     module
 }
@@ -265,8 +265,14 @@ fn a_lane_read_does_not_fold_a_constant_the_helper_lanes_may_not_hold() {
     let spill = [0xD761_0002, 0x80 << 9 | 0x80, 0xD760_0008, 0x80 << 9 | (V + 2)];
     let known = [sop1(0x03, 8, 0x80)];
     let unknown = [sop1(0x03, 8, 1)];
-    // v_cndmask_b32_e64 v4, v1, v2, s8
-    let select = [0xD501_0004, 8 << 18 | (V + 2) << 9 | (V + 1)];
+    // v_cndmask_b32_e64 v4, v1, v2, s8, and the rest of what the export reads.
+    let select = [
+        0xD501_0004,
+        8 << 18 | (V + 2) << 9 | (V + 1),
+        vop1(1, 5, 0x80),
+        vop1(1, 6, 0x80),
+        vop1(1, 7, 0x80),
+    ];
     let shifts = |name: &str, def: &[u32], whole_quads: bool| {
         let module = fragment(name, &under_whole_quads(def, &select, whole_quads));
         count(&module.words, OP_SHIFT_RIGHT_LOGICAL)
