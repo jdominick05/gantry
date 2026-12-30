@@ -486,6 +486,25 @@ impl StageEmit<'_> {
         }
     }
 
+    /// Whether `value` was written to `vcc_hi` on its own, so that it is a
+    /// whole mask and not the high half of a 64-bit write.
+    /// Wave64 tells the halves apart by the register, so this is wave32 only.
+    pub(in crate::spirv::emit_stage) fn is_lone_vcc_hi(&self, value: Value) -> bool {
+        !self.program.wave64
+            && self
+                .program
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|inst| {
+                    inst.writes.iter().any(|&(_, out)| out == value)
+                        && !inst
+                            .writes
+                            .iter()
+                            .any(|&(reg, _)| reg == Reg::S(crate::ir::VCC))
+                })
+    }
+
     /// The source of a 64-bit bit scan as `(lo, hi)` dwords. Both dwords of
     /// an SGPR pair are inspected: `exec` and `vcc` ballot their lane bit
     /// (with `hi` in wave32 taken from `wave32_upper` when written, or 0 for
@@ -669,7 +688,9 @@ impl StageEmit<'_> {
             }
             (low_ty, Ty::Bool) => {
                 let lo = self.coerce(writer, self.slot(low, offset)?, low_ty, Ty::U32);
-                let hi = if self.mask_high.contains(&high) {
+                let pair_half = self.mask_high.contains(&high)
+                    || high_code == crate::ir::VCC + 1 && !self.is_lone_vcc_hi(high);
+                let hi = if pair_half {
                     if self.program.wave64 {
                         self.check_partial_unlaunched(high, offset)?;
                         let hi_mask =

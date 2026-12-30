@@ -6009,7 +6009,7 @@ fn mad_legacy_f32_refuses_unsupported_modifiers() {
 }
 
 #[test]
-fn cvt_pk_u8_f32_clamps_rounds_rne_and_inserts_into_byte_lanes() {
+fn cvt_pk_u8_f32_clamps_truncates_and_inserts_into_byte_lanes() {
     const OUT: u64 = 0x1_0000_3000;
     const fn vop3_pk(vdst: u32, src0: u32, src1: u32, src2: u32, abs: u8, neg: u8) -> [u32; 2] {
         [
@@ -6031,13 +6031,13 @@ fn cvt_pk_u8_f32_clamps_rounds_rne_and_inserts_into_byte_lanes() {
         } else if val >= 255.0 {
             255u32
         } else {
-            val.round_ties_even() as u32
+            val as u32
         };
         let shift = (lane & 3) * 8;
         (old & !(0xFF << shift)) | (byte << shift)
     };
 
-    // Standalone v_cvt_pk_u8_f32 (s2=f32, s3=lane, s4=bg): tests clamping, RNE ties, lanes, and abs/neg.
+    // Standalone v_cvt_pk_u8_f32 (s2=f32, s3=lane, s4=bg): tests clamping, truncation, lanes, and abs/neg.
     let run_one = |abs0: bool, neg0: bool, f: u32, lane: u32, bg: u32, tag: &str| -> u32 {
         let [w0, w1] = vop3_pk(4, 257, 258, 259, u8::from(abs0), u8::from(neg0));
         let prog = build(
@@ -6090,7 +6090,7 @@ fn cvt_pk_u8_f32_clamps_rounds_rne_and_inserts_into_byte_lanes() {
         );
     }
 
-    // Check saturation, NaNs (qNaN, sNaN), -0.0, RNE ties, and VOP3 abs/neg on src0.
+    // Check saturation, NaNs (qNaN, sNaN), -0.0, fractions, and VOP3 abs/neg on src0.
     for (abs0, neg0) in [(false, false), (true, false), (false, true), (true, true)] {
         for (bits, label) in [
             (f32::NEG_INFINITY.to_bits(), "-inf"),
@@ -6099,12 +6099,12 @@ fn cvt_pk_u8_f32_clamps_rounds_rne_and_inserts_into_byte_lanes() {
             (0.0f32.to_bits(), "+0.0"),
             (0.49999997f32.to_bits(), "0.49999997"),
             (0.5f32.to_bits(), "0.5 -> 0"),
-            (0.50000006f32.to_bits(), "0.50000006 -> 1"),
-            (1.5f32.to_bits(), "1.5 -> 2"),
+            (0.50000006f32.to_bits(), "0.50000006 -> 0"),
+            (1.5f32.to_bits(), "1.5 -> 1"),
             (2.5f32.to_bits(), "2.5 -> 2"),
-            (3.5f32.to_bits(), "3.5 -> 4"),
+            (3.5f32.to_bits(), "3.5 -> 3"),
             (254.5f32.to_bits(), "254.5 -> 254"),
-            (254.6f32.to_bits(), "254.6 -> 255"),
+            (254.6f32.to_bits(), "254.6 -> 254"),
             (255.0f32.to_bits(), "255.0"),
             (255.4f32.to_bits(), "255.4"),
             (256.0f32.to_bits(), "256.0"),

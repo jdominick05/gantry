@@ -4,6 +4,7 @@ use super::queries::{has_split_wave64_exec, program_uses_exec, saveexec_op};
 use super::{is_exec_reg, is_vcc_reg};
 use crate::gfx10::Operand;
 use crate::ir::{Inst, Program, Reg, Value};
+use crate::spirv::wqm::{WqmMode, wqm_mode};
 use std::collections::{HashMap, HashSet};
 
 /// Whether the program uses an integer 64-bit pair (or an inline integer
@@ -430,13 +431,13 @@ pub(in crate::spirv) fn integer_mask_use(program: &Program, is_graphics: bool) -
                 }
             }
             "s_wqm_b32" => {
+                // The same question the emitter asks, so a high mask dword,
+                // which reads as an integer, counts too.
                 if dest_is_mask(inst)
                     && !program.wave64
                     && let Some(source) = sources.first()
                     && !is_fold_const_32(inst, source)
-                    && (is_int_dword(inst, source)
-                        || inline_needs_lane_b32(source)
-                        || matches!(source, Operand::Literal(_)))
+                    && wqm_mode(inst, program, &types, &mask_high) == WqmMode::IntToMask
                 {
                     mark_lane(&mut result);
                 }

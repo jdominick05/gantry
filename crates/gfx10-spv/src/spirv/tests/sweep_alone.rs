@@ -255,8 +255,17 @@ fn sweep(variant: Variant, images: bool) {
     let mut emitted = [0u32; 3];
     for (encoding, opcode, mut instruction) in forms {
         let mut alone = build(variant, &instruction, &[]);
-        if alone.is_none() {
-            // It took `s_endpgm` for its literal.
+        let took_more = |(program, offset): &(Program, usize)| {
+            program
+                .blocks
+                .iter()
+                .flat_map(|block| &block.insts)
+                .any(|inst| {
+                    inst.machine.offset == *offset && inst.machine.words.len() > instruction.len()
+                })
+        };
+        if alone.as_ref().is_none_or(took_more) {
+            // It took the following word for its literal.
             instruction.push(0);
             alone = build(variant, &instruction, &[]);
         }

@@ -155,13 +155,9 @@ impl StageEmit<'_> {
             OP_EXT_INST,
             &[self.f32_type, clamped, self.glsl, 43, num, f0, f255],
         );
-        let rounded = writer.id();
-        writer.op(
-            OP_EXT_INST,
-            &[self.f32_type, rounded, self.glsl, 2, clamped],
-        );
+        // The conversion truncates toward zero.
         let byte = writer.id();
-        writer.op(TO_U32.convert, &[self.u32_type, byte, rounded]);
+        writer.op(TO_U32.convert, &[self.u32_type, byte, clamped]);
         let lane = writer.id();
         writer.op(OP_BITWISE_AND, &[self.u32_type, lane, s1, three]);
         let shift = writer.id();

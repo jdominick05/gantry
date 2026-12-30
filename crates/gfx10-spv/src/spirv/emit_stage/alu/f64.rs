@@ -349,7 +349,15 @@ impl StageEmit<'_> {
                     f64_one,
                 ],
             );
-            res = clamped;
+            // `FClamp` may keep `-0.0`; the clamp gives `+0.0`, as for f32.
+            let parts = writer.id();
+            writer.op(OP_BITCAST, &[uvec2_ty, parts, num]);
+            let high = writer.id();
+            writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, high, parts, 1]);
+            let negative = writer.id();
+            writer.op(OP_S_LESS_THAN, &[self.bool_type, negative, high, self.zero]);
+            res = writer.id();
+            writer.op(OP_SELECT, &[f64_ty, res, negative, f64_zero, clamped]);
         }
 
         let vec_id = writer.id();

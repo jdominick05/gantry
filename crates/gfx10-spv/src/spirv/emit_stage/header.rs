@@ -368,7 +368,9 @@ pub(super) fn reserve_and_write_header(
                         MimgOp::Sample(m) | MimgOp::Gather4(m) if m.compare
                     );
                     let gather_comp = if matches!(mimg, MimgOp::Gather4(m) if !m.compare) {
-                        dmask.trailing_zeros() as i32
+                        // An empty `dmask` is refused where the site is
+                        // emitted; the helper still needs a component.
+                        dmask.trailing_zeros().min(3) as i32
                     } else {
                         0
                     };

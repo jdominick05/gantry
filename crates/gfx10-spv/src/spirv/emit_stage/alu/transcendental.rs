@@ -461,7 +461,8 @@ impl StageEmit<'_> {
         op_target: u32,
         offset: usize,
     ) -> Result<(), ShaderError> {
-        if f32_transcendental_in_range(self.program, self.stage, self.const_u32, inst, glsl_op) {
+        let known = self.scalar_const_u32;
+        if f32_transcendental_in_range(self.program, self.stage, known, inst, glsl_op) {
             writer.op(
                 OP_EXT_INST,
                 &[self.f32_type, op_target, self.glsl, glsl_op, x],
@@ -488,7 +489,8 @@ impl StageEmit<'_> {
         op_target: u32,
         offset: usize,
     ) -> Result<(), ShaderError> {
-        if f64_transcendental_in_range(self.program, self.stage, self.const_u32, inst, glsl_op) {
+        let known = self.scalar_const_u32;
+        if f64_transcendental_in_range(self.program, self.stage, known, inst, glsl_op) {
             writer.op(OP_EXT_INST, &[f64_ty, op_target, self.glsl, glsl_op, x]);
             return Ok(());
         }

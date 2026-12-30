@@ -5636,6 +5636,21 @@ fn image_sample_gather_query_mip_and_atomics_execute_and_guard() {
         image_refusal_for(&build(&bad_gather_dmask, false), 12),
         "image dmask"
     );
+    // No component at all, on a 2D image and on a cube.
+    for dim in [1, 3] {
+        let no_gather_dmask = [
+            0x7E00_0280u32,
+            0x7E02_0280,
+            0x7E04_0280,
+            mimg_word0_op(0x047, dim, 0x0, false),
+            mimg_word1(8, 0, 0, false) | (2 << 21),
+            0xBF81_0000,
+        ];
+        assert_eq!(
+            image_refusal_for(&build(&no_gather_dmask, false), 12),
+            "image dmask"
+        );
+    }
 
     let bad_store_mip = [
         0x7E00_0280u32,
