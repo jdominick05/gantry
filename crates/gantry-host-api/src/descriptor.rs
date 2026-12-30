@@ -120,6 +120,23 @@ impl BufferView {
         }
     }
 
+    /// Checks the counter address of a [`Descriptor::CountedBuffer`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::InvalidArgument`] when the address is zero or not a
+    /// multiple of 4, [`GpuError::Unsupported`] when the word at it is not
+    /// inside the canonical 48-bit address space.
+    pub fn check_counter_address(address: u64) -> GpuResult<()> {
+        if address == 0 || address % 4 != 0 {
+            return Err(GpuError::InvalidArgument("buffer counter address"));
+        }
+        if !Self::is_canonical_48bit_range(address, 4) {
+            return Err(GpuError::Unsupported("buffer address above 48 bits"));
+        }
+        Ok(())
+    }
+
     /// Returns `true` when `address` is a canonical 48-bit virtual address
     /// (low half `0x0000_0000_0000_0000..=0x0000_7FFF_FFFF_FFFF` or
     /// sign-extended high half `0xFFFF_8000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF`)
@@ -190,6 +207,20 @@ pub enum Descriptor {
     /// reports [`Features::extended_samplers`](crate::device::Features::extended_samplers)
     /// as `false` answers `Unsupported("extended samplers")`.
     SamplerEx(SamplerDescEx),
+    /// A buffer view with the address of a counter that belongs to it, valid
+    /// where [`Buffer`](Self::Buffer) is. The host stores the address in the
+    /// slot's record and copies it with the slot; only a shader reads or
+    /// changes the counter. A host that reports
+    /// [`Features::buffer_counters`](crate::device::Features::buffer_counters)
+    /// as `false` answers `Unsupported("buffer counter")`.
+    CountedBuffer {
+        /// The view, under the rules of [`Buffer`](Self::Buffer).
+        view: BufferView,
+        /// The GPU address of the counter, a 32-bit word: not zero and a
+        /// multiple of 4 (`InvalidArgument("buffer counter address")`), in the
+        /// canonical 48-bit space (`Unsupported("buffer address above 48 bits")`).
+        counter_address: u64,
+    },
 }
 
 /// How a sampler filters.

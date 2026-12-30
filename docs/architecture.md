@@ -185,6 +185,7 @@ matching `Features` flag; the two destroys among them (`destroy_query_heap`,
 | Sampler reduction (`Min` / `Max`; RFC 0012 SX2) | `"sampler reduction"` | `sampler_reduction` | `VkHost` where `samplerFilterMinmax` and `filterMinmaxImageComponentMapping` are supported |
 | Sampler custom border colours (RFC 0012 SX3) | `"sampler custom border colour"` | `sampler_custom_border_colors` (`max_custom_border_colors`) | `VkHost` where `customBorderColors` and `customBorderColorWithoutFormat` are supported |
 | Typed buffer views (`Descriptor::Buffer` with `format`; RFC 0012 TV3) | `"typed buffer view"` | `typed_buffer_views` | `VkHost` (`vkhost/heaps.rs`) |
+| Buffer counters (`Descriptor::CountedBuffer`: the counter address is in words 4-5 of the buffer record) | `"buffer counter"` | `buffer_counters` | `VkHost` (`vkhost/heaps.rs`) |
 | Stencil reference (`set_stencil_reference`; state is `DepthState::stencil`) | `"stencil reference"` | `stencil_reference` | `VkHost`; `MockHost` records the state and answers the name |
 | Depth bounds (`set_depth_bounds`; enable is `DepthState::depth_bounds_test`) | `"depth bounds"` | `depth_bounds` | `VkHost` where core `depthBounds` is supported; `MockHost` records the enable and answers the name |
 | Blend factor (`set_blend_factor`; `BlendFactor::Constant*`) | `"blend factor"` | `blend_factor` | `VkHost` (`vkhost/mod.rs`, `vkhost/pipelines.rs`) |

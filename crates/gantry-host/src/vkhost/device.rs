@@ -207,6 +207,7 @@ pub(super) fn host_features(
         // validates rows 1-9 and writes the Table 47 format code and DST_SEL
         // into word 3.
         typed_buffer_views: true,
+        buffer_counters: true,
         blend_factor: true,
         sparse_render_targets: true,
         indirect_dispatch_multi: true,
