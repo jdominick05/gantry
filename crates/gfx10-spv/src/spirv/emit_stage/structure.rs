@@ -888,7 +888,16 @@ impl StageEmit<'_> {
         for phi in &block.phis {
             self.phi(writer, defined, index, phi)?;
         }
-        if let Some(body) = self.plan.header_body[index] {
+        if let Some(body) = self.plan.header_body[index]
+            && let Some(merge) = self.plan.switch_merge[index]
+        {
+            // The merge that early exits further down branch to.
+            let zero = self.constant(Ty::U32, 0, block.offset)?;
+            writer.op(OP_SELECTION_MERGE, &[self.labels[merge], 0]);
+            writer.op(OP_SWITCH, &[zero, self.labels[body]]);
+            writer.op(OP_LABEL, &[self.labels[body]]);
+            self.reset_block_caches();
+        } else if let Some(body) = self.plan.header_body[index] {
             // A loop header whose conditional chooses between two body
             // blocks is also a selection header, and one block cannot be
             // both: the header ends here and its body is a block of its own.
@@ -1795,12 +1804,17 @@ impl StageEmit<'_> {
                 };
                 let first = node_for(first);
                 let second = node_for(second);
+                let dead_end = (self.plan.dead_end[index] && first != second).then(|| writer.id());
                 if let Some(which) = which
                     && self.plan.header_body[index].is_none()
                 {
                     self.loop_merge(writer, which);
-                } else if let Some(merge) = self.plan.selection[index] {
+                } else if let Some(merge) = self.plan.selection[index]
+                    && self.plan.switch_merge[index].is_none()
+                {
                     writer.op(OP_SELECTION_MERGE, &[self.labels[merge], 0]);
+                } else if let Some(merge) = dead_end {
+                    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
                 }
                 if first == second {
                     writer.op(OP_BRANCH, &[self.labels[first]]);
@@ -1809,6 +1823,10 @@ impl StageEmit<'_> {
                         OP_BRANCH_CONDITIONAL,
                         &[condition, self.labels[first], self.labels[second]],
                     );
+                }
+                if let Some(merge) = dead_end {
+                    writer.op(OP_LABEL, &[merge]);
+                    writer.op(OP_UNREACHABLE, &[]);
                 }
             }
             Exit::Indirect => {
