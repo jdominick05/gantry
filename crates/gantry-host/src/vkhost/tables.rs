@@ -482,6 +482,9 @@ impl VkHost {
     /// Query the sparse bind timeline's completed value and report device loss
     /// if the semaphore counter query returns `VK_ERROR_DEVICE_LOST`.
     pub(super) fn poll_bind_completed(&self, binder: &super::binder::Binder) -> u64 {
+        if self.is_device_lost() {
+            return 0;
+        }
         match binder.poll_completed() {
             Ok(completed) => completed,
             Err(err) => {
@@ -638,6 +641,9 @@ impl VkHost {
     /// Per Vulkan spec, `vkGetSemaphoreCounterValue` needs no external
     /// synchronization on the semaphore.
     pub(super) fn poll_timeline_completed(&self) -> u64 {
+        if self.is_device_lost() {
+            return self.last_completed.load(Ordering::Acquire);
+        }
         let observed = match unsafe {
             self.context
                 .device
@@ -658,6 +664,9 @@ impl VkHost {
     /// The host-timeline value the GPU has finished, or 0 when the device
     /// cannot say; a 0 only keeps a retired object waiting longer.
     pub(super) fn completed(&self, submission: &Submission) -> u64 {
+        if self.is_device_lost() {
+            return self.last_completed.load(Ordering::Acquire);
+        }
         let observed = match submission.timeline.completed(&self.context.device) {
             Ok(value) => value,
             Err(err) => {

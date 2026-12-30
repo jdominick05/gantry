@@ -23,6 +23,7 @@ use super::draws::{
 use super::pipelines::{push, ClampDispatchPipeline, TextureSetBinder, VkPipeline};
 use super::placed::VkBuffer;
 use super::pool_cache::{CMD_BASE_BYTES, CMD_RENDER_PASS_BYTES};
+use super::reclaim::AllocError;
 use super::roots::{self, BoundPipeline, Roots};
 use super::tables::BufferTable;
 use super::textures::{a8_path, TextureTable};
@@ -1036,22 +1037,64 @@ impl VkHost {
             let _ = buffers.payload(cnt_id)?;
             used.push(Used::Buffer(cnt_id));
         }
-        let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
         let device = &self.context.device;
         if let Some(count_addr) = plan.count_address {
+            // Drop `buffers` (Level 7) and `roots` (Level 4) before allocating
+            // scratch memory so an OOM retry can safely run `release_due`
+            // (Level 3 -> 4..9) while holding only the per-list lock (Level 2).
+            drop(buffers_guard);
+            drop(roots_guard);
             let scratch_bytes =
                 u64::from(plan.count) * u64::from(IndirectArgs::DISPATCH_RECORD_BYTES);
-            let scratch = match self.allocator.create_staging_buffer(
-                scratch_bytes,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
-                MemoryKind::Device,
-            ) {
+            let scratch = match self.retry_on_oom("dispatch_indirect_ex", || {
+                self.allocator
+                    .create_staging_buffer(
+                        scratch_bytes,
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                        MemoryKind::Device,
+                    )
+                    .map_err(AllocError::Allocator)
+            }) {
                 Ok(buf) => buf,
+                Err(error) => {
+                    drop(entry);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.recording_live(&entry.list) {
+                self.allocator.destroy_buffer(scratch);
+                return Err(error);
+            }
+            let roots_guard = self.roots_read();
+            let buffers_guard = self.buffers_read();
+            let roots = &*roots_guard;
+            let buffers = &*buffers_guard;
+            let root = &entry.list.root;
+            // Re-verify indirect/count buffers and bound pipeline are still
+            // live after re-acquiring table read locks.
+            let recheck: GpuResult<_> = (|| {
+                let _ = buffers.payload(plan.buffer)?;
+                if let Some((cnt_id, _)) = plan.count_buffer {
+                    let _ = buffers.payload(cnt_id)?;
+                }
+                let caller = match root.bound.as_ref() {
+                    Some(bound) => {
+                        let payload = &roots.pipeline(bound.pipeline)?.payload;
+                        Some((payload.pipeline, payload.layout))
+                    }
+                    None => None,
+                };
+                let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
+                Ok((caller, set))
+            })();
+            let (caller, set) = match recheck {
+                Ok(pair) => pair,
                 Err(error) => {
                     drop(buffers_guard);
                     drop(roots_guard);
-                    drop(entry);
-                    return Err(self.map_allocation_error("dispatch_indirect_ex", &error));
+                    self.allocator.destroy_buffer(scratch);
+                    return Err(error);
                 }
             };
             let mut clamp_guard = self
@@ -1121,19 +1164,14 @@ impl VkHost {
                     &vk::DependencyInfo::default().buffer_memory_barriers(&post_barrier),
                 );
             }
-            if let Some(bound) = root.bound.as_ref() {
-                let caller = &roots.pipeline(bound.pipeline)?.payload;
+            if let Some((pipeline, layout)) = caller {
                 unsafe {
-                    device.cmd_bind_pipeline(
-                        vk_list.cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        caller.pipeline,
-                    );
+                    device.cmd_bind_pipeline(vk_list.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 }
                 push(
                     device,
                     vk_list.cmd,
-                    caller.layout,
+                    layout,
                     self.context.features.pipeline_stages(),
                     0,
                     &root.shadow,
@@ -1149,6 +1187,7 @@ impl VkHost {
             }
             entry.staging.push(scratch);
         } else {
+            let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
             if let Some((binder, layout)) = set {
                 binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
             }

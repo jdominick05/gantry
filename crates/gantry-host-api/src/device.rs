@@ -305,6 +305,12 @@ pub struct HostMemoryStats {
     pub command_buffers_peak: u64,
     /// The most command lists that were recording at once.
     pub command_lists_recording_peak: u64,
+    /// Times a memory allocation refused by the driver succeeded on the single
+    /// retry after releasing completed retirements, a running total.
+    pub allocation_retries_succeeded: u64,
+    /// Times a memory allocation refused by the driver still failed on the
+    /// single retry after releasing completed retirements, a running total.
+    pub allocation_retries_failed: u64,
 }
 
 impl HostMemoryStats {

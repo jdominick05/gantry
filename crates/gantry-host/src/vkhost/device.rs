@@ -352,6 +352,7 @@ pub(super) fn vk_error(result: vk::Result) -> GpuError {
 }
 
 /// The category of an `Allocator::create_buffer` failure.
+#[cfg(test)]
 pub(super) fn allocation_error(error: &anyhow::Error) -> GpuError {
     match error.downcast_ref::<vk::Result>() {
         Some(&result) => vk_error(result),

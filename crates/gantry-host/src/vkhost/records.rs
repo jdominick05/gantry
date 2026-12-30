@@ -42,6 +42,7 @@ use super::heaps::{
 };
 use super::pipelines::{push, TextureSet};
 use super::pool_cache::CMD_PUSH_BYTES;
+use super::reclaim::AllocError;
 use super::roots::{check_sampler_for_device, heap_pair, SetSlot};
 use super::scrub::HeapMemory;
 use super::textures::{check_image_slot, check_storage_image_slot};
@@ -134,14 +135,15 @@ impl VkHost {
         let mut heap = Heap::new(*desc, None, 0);
         if desc.shader_visible {
             let bytes = heap.bytes_len();
-            let buffer = self
-                .allocator
-                .create_buffer(
-                    bytes,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
-                    MemoryKind::Upload,
-                )
-                .map_err(|error| self.map_allocation_error("create_descriptor_heap", &error))?;
+            let buffer = self.retry_on_oom("create_descriptor_heap", || {
+                self.allocator
+                    .create_buffer(
+                        bytes,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        MemoryKind::Upload,
+                    )
+                    .map_err(AllocError::Allocator)
+            })?;
             // Unwritten records read as zero, never as an earlier owner's
             // bytes; a table address is dword-aligned like every record load.
             let zeroed = if buffer.address == 0 || buffer.address % 4 != 0 {

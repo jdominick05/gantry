@@ -39,6 +39,7 @@ use gantry_host_api::sparse::{
 
 use super::binder::{BindJob, Binder, ImageBinds};
 use super::device::vk_error;
+use super::reclaim::AllocError;
 use super::textures::{image_format_list, texture_state};
 use super::{OwnedSemaphore, SparseTexture, Submission, VkHost, VkTexture};
 use crate::context::Context;
@@ -380,15 +381,16 @@ impl VkHost {
             info
         };
         let device = &self.context.device;
-        let image = unsafe { device.create_image(&info, None) }
-            .map_err(|err| self.map_vk_error("create_reserved_texture", err))?;
-        let (reserved, metadata) = match self.reserved_layout(image, desc) {
-            Ok(layout) => layout,
-            Err(error) => {
-                unsafe { device.destroy_image(image, None) };
-                return Err(error);
+        let (image, reserved, metadata) = self.retry_on_oom("create_reserved_texture", || {
+            let image = unsafe { device.create_image(&info, None) }.map_err(AllocError::Vk)?;
+            match self.reserved_layout(image, desc) {
+                Ok((reserved, metadata)) => Ok((image, reserved, metadata)),
+                Err(error) => {
+                    unsafe { device.destroy_image(image, None) };
+                    Err(error)
+                }
             }
-        };
+        })?;
         let tiling = reserved.tiling;
         let binds: Vec<vk::SparseMemoryBind> = metadata
             .iter()
@@ -451,16 +453,16 @@ impl VkHost {
         &self,
         image: vk::Image,
         desc: &TextureDesc,
-    ) -> GpuResult<(ReservedImage, Vec<MetadataBind>)> {
+    ) -> Result<(ReservedImage, Vec<MetadataBind>), AllocError> {
         let device = &self.context.device;
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let type_bit = self
             .sparse_memory_type
             .map(|index| 1u32 << index)
-            .ok_or(GpuError::Unsupported(SPARSE_TEXTURES))?;
+            .ok_or(AllocError::Gpu(GpuError::Unsupported(SPARSE_TEXTURES)))?;
         // A tile is 64 KiB, and a pool's memory must be usable by the image.
         if requirements.alignment != TILE_BYTES || requirements.memory_type_bits & type_bit == 0 {
-            return Err(GpuError::Unsupported(SPARSE_TEXTURES));
+            return Err(AllocError::Gpu(GpuError::Unsupported(SPARSE_TEXTURES)));
         }
         let aspects = unsafe { device.get_image_sparse_memory_requirements(image) };
         let color = aspects
@@ -470,7 +472,7 @@ impl VkHost {
                     .aspect_mask
                     .contains(vk::ImageAspectFlags::COLOR)
             })
-            .ok_or(GpuError::Unsupported(SPARSE_TEXTURES))?;
+            .ok_or(AllocError::Gpu(GpuError::Unsupported(SPARSE_TEXTURES)))?;
         let granularity = color.format_properties.image_granularity;
         let single = color
             .format_properties
@@ -531,11 +533,10 @@ impl VkHost {
                         size: aspect.image_mip_tail_size,
                     }),
                     Err(error) => {
-                        let err = self.map_allocation_error("create_reserved_texture", &error);
                         for bind in metadata {
                             self.allocator.free(bind.allocation);
                         }
-                        return Err(err);
+                        return Err(AllocError::Allocator(error));
                     }
                 }
             }
@@ -579,10 +580,11 @@ impl VkHost {
             alignment: TILE_BYTES,
             memory_type_bits: 1 << type_index,
         };
-        let allocation = self
-            .allocator
-            .allocate(wanted, MemoryKind::Device, Placement::Optimal)
-            .map_err(|error| self.map_allocation_error("create_tile_pool", &error))?;
+        let allocation = self.retry_on_oom("create_tile_pool", || {
+            self.allocator
+                .allocate(wanted, MemoryKind::Device, Placement::Optimal)
+                .map_err(AllocError::Allocator)
+        })?;
         let mut sparse = self.sparse_state();
         let id = TilePoolId::new(sparse.next_pool, 0);
         sparse.next_pool += 1;

@@ -19,7 +19,6 @@ use gantry_host_api::{GpuError, GpuResult};
 
 use super::a8;
 use super::commands::{Used, WRONG_KIND};
-use super::device::allocation_error;
 use super::draws::Outputs;
 use super::heaps::sampler_record_for;
 use super::mesh;
@@ -28,6 +27,7 @@ use super::pipelines::{
     create_compute, create_graphics, push, FirstStage, StaticSamplers, VariantSpec, VkPipeline,
 };
 use super::pool_cache::{CMD_BASE_BYTES, CMD_PUSH_BYTES};
+use super::reclaim::AllocError;
 use super::rect_list::{
     extract_rect_list_gs_key_and_vs, get_or_create_gs_module, synthesize_rect_list_gs,
     RectListStage,
@@ -94,30 +94,35 @@ impl VkHost {
             let submission = self.submission();
             self.completed(&submission)
         };
-        let mut set = write_set(set);
         let mut slots = Vec::with_capacity(samplers.len());
-        for sampler in samplers {
-            match set.acquire_sampler(device, sampler, completed) {
-                Ok(slot) => slots.push(slot),
-                Err(error) => {
-                    if error == GpuError::DeviceLost {
-                        drop(set);
-                        self.report_device_lost("create_static_samplers");
-                        if !slots.is_empty() {
-                            let mut set = write_set(self.texture_set()?);
-                            for slot in slots {
-                                set.release_sampler(device, slot);
+        {
+            let mut set_guard = write_set(set);
+            for sampler in samplers {
+                match set_guard.acquire_sampler(device, sampler, completed) {
+                    Ok(slot) => slots.push(slot),
+                    Err(error) => {
+                        if error == GpuError::DeviceLost {
+                            drop(set_guard);
+                            self.report_device_lost("create_static_samplers");
+                            if !slots.is_empty() {
+                                let mut set_guard = write_set(set);
+                                for slot in slots {
+                                    set_guard.release_sampler(device, slot);
+                                }
                             }
+                            return Err(error);
+                        }
+                        for slot in slots {
+                            set_guard.release_sampler(device, slot);
                         }
                         return Err(error);
                     }
-                    for slot in slots {
-                        set.release_sampler(device, slot);
-                    }
-                    return Err(error);
                 }
             }
         }
+        // `texture_set` (Level 9) is dropped before allocating the S# table so
+        // an OOM retry can safely run `release_due` (Level 3 -> 9). Each slot
+        // in `slots` already holds a live reference and cannot be reclaimed.
         let words: Vec<u8> = slots
             .iter()
             .zip(samplers)
@@ -127,14 +132,15 @@ impl VkHost {
             })
             .flat_map(u32::to_le_bytes)
             .collect();
-        let table = self
-            .allocator
-            .create_buffer(
-                words.len() as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                MemoryKind::Upload,
-            )
-            .map_err(|error| allocation_error(&error));
+        let table = self.retry_on_oom("create_static_samplers", || {
+            self.allocator
+                .create_buffer(
+                    words.len() as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryKind::Upload,
+                )
+                .map_err(AllocError::Allocator)
+        });
         // SAFETY: an upload buffer is persistently mapped and at least
         // `words.len()` bytes long; nothing else holds it yet.
         let written = table.and_then(|table| match unsafe { table.allocation.write(&words) } {
@@ -147,19 +153,9 @@ impl VkHost {
         match written {
             Ok(table) => Ok(StaticSamplers { table, slots }),
             Err(error) => {
-                if error == GpuError::DeviceLost {
-                    drop(set);
-                    self.report_device_lost("create_static_samplers");
-                    if !slots.is_empty() {
-                        let mut set = write_set(self.texture_set()?);
-                        for slot in slots {
-                            set.release_sampler(device, slot);
-                        }
-                    }
-                    return Err(error);
-                }
+                let mut set_guard = write_set(set);
                 for slot in slots {
-                    set.release_sampler(device, slot);
+                    set_guard.release_sampler(device, slot);
                 }
                 Err(error)
             }
