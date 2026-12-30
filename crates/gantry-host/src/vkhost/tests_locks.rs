@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use gantry_host_api::command::{BufferCopy, BufferRange, CommandListKind, SubmitDesc};
-use gantry_host_api::descriptor::{BufferView, Descriptor, DescriptorHeapDesc, DescriptorKind};
+use gantry_host_api::descriptor::{
+    BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange,
+};
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, TextureDesc, TextureUsage,
     TextureViewDesc,
@@ -2461,6 +2463,51 @@ fn bench_small_copy_lists_1_2_4_threads() {
         host.wait_idle().unwrap();
     }
 
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
+fn a_resource_heap_write_does_not_wait_for_a_submission() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    let texture = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8G8B8A8Unorm))
+        .unwrap();
+    let mut desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, 8);
+    desc.shader_visible = true;
+    let heap = host.create_descriptor_heap(&desc).unwrap();
+
+    // A queue submit holds this lock.
+    let held = host.submission();
+    let other = Arc::clone(&host);
+    finishes("a resource descriptor write or copy", move || {
+        let descriptors = [Descriptor::Texture(view)];
+        // Into an empty slot, over a texture, and a copy of it.
+        other.write_descriptors(heap, 0, &descriptors).unwrap();
+        other.write_descriptors(heap, 0, &descriptors).unwrap();
+        other
+            .copy_descriptors(&[DescriptorCopy::new(
+                DescriptorRange::new(heap, 4, 1),
+                DescriptorRange::new(heap, 0, 1),
+            )])
+            .unwrap();
+    });
+    drop(held);
+
+    host.destroy_descriptor_heap(heap);
+    host.destroy_texture_view(view);
+    host.destroy_texture(texture);
     drop(host);
     assert_eq!(validation_errors() - before, 0);
 }
