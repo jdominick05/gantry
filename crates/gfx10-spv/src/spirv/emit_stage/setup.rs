@@ -1874,7 +1874,8 @@ fn collect_movrel_plan(program: &Program) -> (Option<u32>, [bool; 256]) {
 ///   `v_cmp*_f32`, `v_cvt_f32_{u32,i32,ubyte*}`, `v_cvt_{u32,i32,flr_i32,rpi_i32,pk_u8}_f32`)
 ///   obey `MODE.FP_DENORM[1:0]`; opting into `HardwareFtz32` asserts an FTZ32
 ///   launch mode (default Vulkan 1.3 without `DenormPreserve` already permits
-///   flushing).
+///   flushing). The guards of the roots and of the logarithm take a denormal
+///   operand as zero in either mode (`alu/transcendental.rs`).
 /// - **Pure integer bit-manipulation ops** (`v_med3_f32`, `v_cvt_f32_f16`,
 ///   `v_cvt_f16_f32`, `v_cvt_pkrtz_f16_f32`, `v_pack_b32_f16`,
 ///   `v_frexp_mant_f32`, `v_frexp_exp_i32_f32`, and `v_ldexp_f32` with

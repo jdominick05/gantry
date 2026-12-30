@@ -341,7 +341,6 @@ impl StageEmit<'_> {
                 u32_type,
                 bool_type,
                 glsl: self.glsl,
-                zero,
             };
             for (glsl_op, function) in (30..).zip(transcendental_fns) {
                 if let Some(function) = function {

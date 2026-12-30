@@ -1,4 +1,4 @@
-//! Each instruction alone, in every stage: it may be refused, and it must never panic.
+//! Each instruction alone, in every stage: a module or a refusal by name, never a panic.
 //!
 //! The declarations of a module are made from a scan of its instructions, so an emitter that
 //! takes an optional type, constant or helper for granted only fails when nothing else in the
@@ -138,28 +138,26 @@ fn surround(variant: Variant, instruction: &[u32]) -> Vec<u32> {
     words
 }
 
-fn emits(variant: Variant, program: &Program) -> bool {
+fn emits(variant: Variant, program: &Program) -> Result<(), ShaderError> {
     let (root, bindings) = push_root_constants(14);
     let io = no_io();
     let mut options = EmitOptions::default();
     if variant.other {
         options = options.with_f32_denorm_mode(F32DenormMode::HardwareFtz32);
     }
-    match variant.stage {
+    let module = match variant.stage {
         Stage::Compute => {
             let lds = LDS_BYTES;
-            emit_compute_root_with(program, &io, &root, &bindings, [1, 1, 1], lds, options).is_ok()
+            emit_compute_root_with(program, &io, &root, &bindings, [1, 1, 1], lds, options)
         }
         Stage::Vertex => {
             let vertex = VertexOptions::default();
             let widths = ParamWidths::default();
             emit_vertex_root_with_options(program, &io, &root, &bindings, vertex, &widths, options)
-                .is_ok()
         }
         Stage::Fragment => {
             let widths = ParamWidths::default();
             emit_fragment_root_with_options(program, &io, &root, &bindings, &widths, options)
-                .is_ok()
         }
         Stage::Mesh => {
             let shape = MeshShape {
@@ -177,14 +175,15 @@ fn emits(variant: Variant, program: &Program) -> bool {
                 shape,
                 MeshOptions::default(),
             )
-            .is_ok()
         }
-    }
+    };
+    module.map(drop)
 }
 
 /// Run the image instructions, or all the others, in one variant.
 fn sweep(variant: Variant, images: bool) {
     let mut panics = std::collections::BTreeMap::new();
+    let mut wrong_errors = std::collections::BTreeMap::new();
     let mut emitted = 0u32;
     let forms = forms()
         .into_iter()
@@ -197,7 +196,14 @@ fn sweep(variant: Variant, images: bool) {
             continue;
         };
         match catch_unwind(AssertUnwindSafe(|| emits(variant, &program))) {
-            Ok(ok) => emitted += u32::from(ok),
+            Ok(Ok(())) => emitted += 1,
+            // A refusal names what is not supported; any other error is a bug.
+            Ok(Err(ShaderError::Unsupported { .. })) => {}
+            Ok(Err(error)) => {
+                wrong_errors
+                    .entry(format!("{encoding} {opcode:#x}: {error}"))
+                    .or_insert(instruction);
+            }
             Err(payload) => {
                 let message = payload
                     .downcast_ref::<String>()
@@ -211,6 +217,11 @@ fn sweep(variant: Variant, images: bool) {
         }
     }
     assert!(panics.is_empty(), "{} panics: {panics:#x?}", panics.len());
+    assert!(
+        wrong_errors.is_empty(),
+        "{} errors that are not refusals: {wrong_errors:#x?}",
+        wrong_errors.len()
+    );
     assert!(
         emitted > 300,
         "only {emitted} modules: the programs are wrong"

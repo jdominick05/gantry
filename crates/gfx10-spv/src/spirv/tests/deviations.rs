@@ -278,16 +278,90 @@ fn f32_sqrt_rsq_log_match_rdna2_at_undefined_edges() {
             0.0f32.to_bits(),
         ),
     ];
+    // A denormal answers as the zero of its sign.
+    let (inf, neg_inf) = (f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits());
+    let denormals = [
+        (0x0000_0001, 0, inf, neg_inf),
+        (0x007F_FFFF, 0, inf, neg_inf),
+        (0x8000_0001, 0x8000_0000, neg_inf, neg_inf),
+        (0x807F_FFFF, 0x8000_0000, neg_inf, neg_inf),
+    ];
+    // A legacy multiply asks for the hardware flush, which declares
+    // `DenormFlushToZero 32` over the guards as well.
+    let mut with_legacy_mul = w.clone();
+    with_legacy_mul.insert(1, vop2(0x07, 8, 1, V + 1)); // v_mul_legacy_f32 v8, v1, v1
+    let flush_mode = EmitOptions::default().with_f32_denorm_mode(F32DenormMode::HardwareFtz32);
     for wave64 in [false, true] {
-        let module = emit_w("transcend_f32_edges", &w, wave64, 3);
-        for (x, want_sqrt, want_rsq, want_log) in edges {
-            let got = run(&module, &[x], 3);
-            assert_eq!(
-                got,
-                [want_sqrt, want_rsq, want_log],
-                "wave64={wave64} x={x:#010x}"
+        let software = emit_w("transcend_f32_edges", &w, wave64, 3);
+        let program = build(&with_legacy_mul, wave64);
+        let options = flush_mode.clone();
+        let hardware = emit_compute_with_options(&program, &no_io(), 3, [1, 1, 1], 0, options)
+            .expect("emit under hardware FTZ");
+        // OpExecutionMode %main DenormFlushToZero 32
+        assert!(
+            instructions(&hardware.words)
+                .iter()
+                .any(|(op, a)| *op == 16 && a[1..] == [4460, 32])
+        );
+        for (mode, module) in [("software", &software), ("hardware", &hardware)] {
+            super::validate_vulkan_spirv(
+                &format!("transcend_f32_edges_{mode}_{wave64}"),
+                &module.words,
             );
+            // Whether or not the device flushes the operand.
+            for flush in [false, true] {
+                super::FLUSH_DENORMAL_OPERANDS.set(flush);
+                for (x, want_sqrt, want_rsq, want_log) in edges.into_iter().chain(denormals) {
+                    let got = run(module, &[x], 3);
+                    assert_eq!(
+                        got,
+                        [want_sqrt, want_rsq, want_log],
+                        "{mode} wave64={wave64} flush={flush} x={x:#010x}"
+                    );
+                }
+            }
+            super::FLUSH_DENORMAL_OPERANDS.set(false);
         }
+    }
+}
+
+#[test]
+fn f32_sqrt_of_a_denormal_constant_is_zero() {
+    // v_sqrt_f32 v4, 1: the inline integer 1 is the bits of the least denormal.
+    let mut w = vec![vop1(0x33, 4, 129)];
+    w.extend(store(4, 0));
+    w.push(S_ENDPGM);
+    for wave64 in [false, true] {
+        let module = emit_w("sqrt_f32_denormal_constant", &w, wave64, 2);
+        assert_eq!(run(&module, &[], 1), [0], "wave64={wave64}");
+    }
+}
+
+#[test]
+fn f64_rsq_of_a_denormal_holds_whether_or_not_the_device_flushes() {
+    // VOP1: v_rsq_f64 (0x31) on a dynamic VGPR pair.
+    let mut w = vec![vop1(1, 2, 2), vop1(1, 3, 3), vop1(0x31, 6, V + 2)];
+    w.extend(store(6, 0));
+    w.extend(store(7, 1));
+    w.push(S_ENDPGM);
+
+    for wave64 in [false, true] {
+        let module = emit_w("rsq_f64_denormal", &w, wave64, 4);
+        super::validate_vulkan_spirv(&format!("rsq_f64_denormal_{wave64}"), &module.words);
+        for flush in [false, true] {
+            super::FLUSH_DENORMAL_OPERANDS.set(flush);
+            for x in [1u64, 4, 0x0008_0000_0000_0000, 0x000F_FFFF_FFFF_FFFF] {
+                let got = run(&module, &[x as u32, (x >> 32) as u32], 2);
+                let got = u64::from(got[0]) | (u64::from(got[1]) << 32);
+                let want = 1.0 / f64::from_bits(x).sqrt();
+                assert_eq!(
+                    got,
+                    want.to_bits(),
+                    "wave64={wave64} flush={flush} x={x:#018x}"
+                );
+            }
+        }
+        super::FLUSH_DENORMAL_OPERANDS.set(false);
     }
 }
 
