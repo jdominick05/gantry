@@ -4,6 +4,8 @@ use super::*;
 impl StageEmit<'_> {
     /// Read `f64` source operand `idx` of a VALU instruction, applying VOP3
     /// `abs`/`neg` source modifiers. Shared by `f64_inst` and `alu_compare`.
+    /// The modifiers change the sign bit in the high word, so a `NaN`, an
+    /// infinity and `-0.0` come through without `SignedZeroInfNanPreserve`.
     pub(super) fn read_f64_src(
         &self,
         writer: &mut Writer,
@@ -11,8 +13,6 @@ impl StageEmit<'_> {
         inst: &Inst,
         idx: usize,
     ) -> Result<u32, ShaderError> {
-        const OP_FNEGATE: u32 = 127;
-        const GLSL_FABS: u32 = 4;
         let offset = inst.machine.offset;
         let name = inst.name();
         let Fields::Valu(v) = &inst.fields else {
@@ -29,11 +29,24 @@ impl StageEmit<'_> {
             .get(idx)
             .copied()
             .ok_or(ShaderError::Unsupported { offset, what: name })?;
-        let mut id = if let Some(bits) = f64_const_bits(&op) {
-            self.f64_constants
+        let abs = (v.abs >> idx) & 1 != 0;
+        let neg = (v.neg >> idx) & 1 != 0;
+        let (lo, hi) = if let Some(bits) = f64_const_bits(&op) {
+            let constant = self
+                .f64_constants
                 .get(&bits)
                 .copied()
-                .ok_or(ShaderError::Unsupported { offset, what: name })?
+                .ok_or(ShaderError::Unsupported { offset, what: name })?;
+            if !abs && !neg {
+                return Ok(constant);
+            }
+            let words = writer.id();
+            writer.op(OP_BITCAST, &[uvec2_ty, words, constant]);
+            let lo = writer.id();
+            writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, lo, words, 0]);
+            let hi = writer.id();
+            writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, hi, words, 1]);
+            (lo, hi)
         } else {
             let (lo_op, hi_op) = match op {
                 Operand::Scalar { code, dwords: 2 } => {
@@ -64,23 +77,14 @@ impl StageEmit<'_> {
             };
             let lo = self.operand(writer, defined, lo_op, Ty::U32, inst)?;
             let hi = self.operand(writer, defined, hi_op, Ty::U32, inst)?;
-            let vec_id = writer.id();
-            writer.op(OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, vec_id, lo, hi]);
-            let packed = writer.id();
-            writer.op(OP_BITCAST, &[f64_ty, packed, vec_id]);
-            packed
+            (lo, hi)
         };
-        if (v.abs >> idx) & 1 != 0 {
-            let abs_id = writer.id();
-            writer.op(OP_EXT_INST, &[f64_ty, abs_id, self.glsl, GLSL_FABS, id]);
-            id = abs_id;
-        }
-        if (v.neg >> idx) & 1 != 0 {
-            let neg_id = writer.id();
-            writer.op(OP_FNEGATE, &[f64_ty, neg_id, id]);
-            id = neg_id;
-        }
-        Ok(id)
+        let hi = self.apply_abs_neg_bits(writer, hi, abs, neg, offset)?;
+        let words = writer.id();
+        writer.op(OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, words, lo, hi]);
+        let value = writer.id();
+        writer.op(OP_BITCAST, &[f64_ty, value, words]);
+        Ok(value)
     }
 
     pub(in crate::spirv::emit_stage) fn f64_inst(
@@ -179,10 +183,32 @@ impl StageEmit<'_> {
                     let f64_zero = f64_const(0)?;
                     let f64_low = f64_const(low.to_bits())?;
                     let f64_high = f64_const(high.to_bits())?;
-                    let nan = writer.id();
-                    writer.op(OP_IS_NAN, &[self.bool_type, nan, src]);
+                    // `NaN` and the infinities are found in the bits and
+                    // replaced before the float operations: without
+                    // `SignedZeroInfNanPreserve` a device may assume that
+                    // neither occurs.
+                    let words = writer.id();
+                    writer.op(OP_BITCAST, &[uvec2_ty, words, src]);
+                    let lo = writer.id();
+                    writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, lo, words, 0]);
+                    let hi = writer.id();
+                    writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, hi, words, 1]);
+                    let k = |bits: u32| self.constant(Ty::U32, bits, offset);
+                    let infinity = k(0x7FF0_0000)?;
+                    let magnitude = self.binary(writer, OP_BITWISE_AND, hi, k(0x7FFF_FFFF)?);
+                    let lo_set = self.compare(writer, OP_I_NOT_EQUAL, lo, self.zero);
+                    let lo_set = self.select(writer, self.u32_type, lo_set, k(1)?, self.zero);
+                    // Above `infinity` for a `NaN`, equal to it for `±Inf`.
+                    let top = self.binary(writer, OP_BITWISE_OR, magnitude, lo_set);
+                    let nan = self.compare(writer, OP_U_GREATER_THAN, top, infinity);
+                    let infinite = self.compare(writer, OP_I_EQUAL, top, infinity);
+                    let negative = self.compare(writer, OP_S_LESS_THAN, hi, self.zero);
+                    let end = writer.id();
+                    writer.op(OP_SELECT, &[f64_ty, end, negative, f64_low, f64_high]);
+                    let bounded = writer.id();
+                    writer.op(OP_SELECT, &[f64_ty, bounded, infinite, end, src]);
                     let num = writer.id();
-                    writer.op(OP_SELECT, &[f64_ty, num, nan, f64_zero, src]);
+                    writer.op(OP_SELECT, &[f64_ty, num, nan, f64_zero, bounded]);
                     let clamped = writer.id();
                     writer.op(
                         OP_EXT_INST,
@@ -547,6 +573,9 @@ pub(in crate::spirv::emit_stage) fn collect_f64_literals(
                         4.0f32.to_bits(),
                     ]);
                     u32_bits.extend([0, INF_BITS, 1.0f32.to_bits()]);
+                }
+                if matches!(name, "v_cvt_i32_f64" | "v_cvt_u32_f64") {
+                    u32_bits.extend([0x7FFF_FFFF, 0x7FF0_0000]);
                 }
                 if name == "v_cvt_i32_f64" {
                     f64_bits.extend([

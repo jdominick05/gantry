@@ -89,7 +89,7 @@ fn fragment(label: &str, words: &[u32]) -> SpirvModule {
         RootMode::Legacy(2),
         StageConfig::Fragment,
     )
-    .expect("emit fragment");
+    .unwrap_or_else(|e| panic!("{label}: {e:?}"));
     validate_vulkan_spirv(label, &module.words);
     module
 }
@@ -250,4 +250,43 @@ fn s_cmov_keeps_unlaunched_lanes_known_like_the_select_it_is() {
             }
         }
     }
+}
+
+/// `v_mov_b32 v2, 0` under the entry `EXEC` leaves the helper lanes of a
+/// Fragment shader with what `v2` held, so a lane read of it under whole quads
+/// is not the constant: `v_cndmask_b32` picks each lane's bit of `s8` at run
+/// time, as for any other scalar.
+#[test]
+fn a_lane_read_does_not_fold_a_constant_the_helper_lanes_may_not_hold() {
+    const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
+    let lane_read = [vop1(1, 2, 0x80), 0xD760_0008, 0x80 << 9 | (V + 2)]; // v_readlane_b32 s8, v2, 0
+    let first_lane = [vop1(1, 2, 0x80), 0x7E10_0502]; // v_readfirstlane_b32 s8, v2
+    // v2 = 0 spilled into lane 0 by v_writelane_b32 under any `EXEC`.
+    let spill = [0xD761_0002, 0x80 << 9 | 0x80, 0xD760_0008, 0x80 << 9 | (V + 2)];
+    let known = [sop1(0x03, 8, 0x80)];
+    let unknown = [sop1(0x03, 8, 1)];
+    // v_cndmask_b32_e64 v4, v1, v2, s8, and the rest of what the export reads.
+    let select = [
+        0xD501_0004,
+        8 << 18 | (V + 2) << 9 | (V + 1),
+        vop1(1, 5, 0x80),
+        vop1(1, 6, 0x80),
+        vop1(1, 7, 0x80),
+    ];
+    let shifts = |name: &str, def: &[u32], whole_quads: bool| {
+        let module = fragment(name, &under_whole_quads(def, &select, whole_quads));
+        count(&module.words, OP_SHIFT_RIGHT_LOGICAL)
+    };
+    let folded = shifts("lane_fold_known", &known, true);
+    let dynamic = shifts("lane_fold_unknown", &unknown, true);
+    assert_ne!(folded, dynamic, "the probe sees the constant");
+    assert_eq!(shifts("lane_fold_readlane", &lane_read, true), dynamic);
+    assert_eq!(shifts("lane_fold_readfirstlane", &first_lane, true), dynamic);
+    // A written lane holds its value whether or not the lane was launched, and
+    // a shader that never touches `EXEC` runs every instruction in every lane.
+    assert_eq!(shifts("lane_fold_spill", &spill, true), folded);
+    assert_eq!(
+        shifts("lane_fold_no_exec", &lane_read, false),
+        shifts("lane_fold_no_exec_known", &known, false)
+    );
 }

@@ -613,6 +613,63 @@ fn a_dead_instruction_with_a_refused_form_is_still_refused() {
     }
 }
 
+/// `words` in a wave32 group of 32 under `Approximate`, with the push dword `s4`.
+fn run_branch(name: &str, words: &[u32], s4: u32) -> Vec<Option<u32>> {
+    let program = build(words, false);
+    let module = emit_compute_with_options(
+        &program,
+        &thread_id_io(&program),
+        5,
+        [32, 1, 1],
+        0,
+        EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate),
+    )
+    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    super::validate_vulkan_spirv(name, &module.words);
+    let mut mem = std::collections::BTreeMap::new();
+    let push = [OUT as u32, (OUT >> 32) as u32, 0, 0, s4];
+    eval_spirv_wave(&module.words, &push, 32, &mut mem);
+    (0..32).map(|lane| mem.get(&(OUT + 4 * lane)).copied()).collect()
+}
+
+/// `if s4 != 0 { taken } else { other }`, then `tail` and a store of `register` by each lane.
+fn either_arm(taken: &[u32], other: &[u32], tail: &[u32], register: u32) -> Vec<u32> {
+    let mut words = vec![
+        sopc(0x06, 4, 0x80),                  // s_cmp_eq_u32 s4, 0
+        0xBF85_0000 | (taken.len() as u32 + 1), // s_cbranch_scc1 to the other arm
+    ];
+    words.extend_from_slice(taken);
+    words.push(0xBF82_0000 | other.len() as u32); // s_branch over it
+    words.extend_from_slice(other);
+    words.extend_from_slice(tail);
+    with_store(words, register)
+}
+
+#[test]
+fn a_pair_high_that_is_an_integer_in_one_arm_is_read_as_the_integer() {
+    // One arm copies `EXEC` into `s[2:3]`; the other writes -16 there and then a mask to `s2`,
+    // so that `s3` is all ones on that way.
+    let taken = [sop1(0x04, 2, 126)]; // s_mov_b64 s[2:3], exec
+    let mut other = vec![sop1(0x04, 2, 0xD0)]; // s_mov_b64 s[2:3], -16
+    other.extend(vop3(0xC2, 2, [0xA8, V, 0], 0)); // v_cmp_eq_u32 s2, 40, v0
+    let compare = [
+        sopc(0x12, 2, 0x80),       // s_cmp_eq_u64 s[2:3], 0
+        sop2(0x0A, 8, 0x81, 0x80), // s_cselect_b32 s8, 1, 0
+    ];
+    let words = either_arm(&taken, &other, &compare, 8);
+    assert_eq!(run_branch("mixed_high_compare", &words, 0), every_lane(0, false));
+}
+
+#[test]
+fn a_vcc_hi_that_is_the_upper_half_of_a_pair_joins_as_the_upper_half() {
+    let taken = [sop1(0x04, 106, 126)]; // s_mov_b64 vcc, exec
+    let other = [sop1(0x03, 107, 0x85)]; // s_mov_b32 vcc_hi, 5
+    let words = either_arm(&taken, &other, &[], 107);
+    // A wave32 group has no upper lanes.
+    assert_eq!(run_branch("vcc_hi_join", &words, 1), every_lane(0, false));
+    assert_eq!(run_branch("vcc_hi_join", &words, 0), every_lane(5, false));
+}
+
 #[test]
 fn an_integer_pair_write_is_not_a_mask_for_its_high_register() {
     // `s_or_b64 s[6:7], s[4:5], exec`: `s5` is the upper word of an integer that the launch
