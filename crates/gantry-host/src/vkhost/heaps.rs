@@ -45,6 +45,8 @@
 //! the ids and retires a destroyed heap's memory against the last
 //! submission, like a root signature.
 
+use std::sync::{RwLock, RwLockReadGuard};
+
 use gantry_host_api::descriptor::{
     AddressMode, BufferView, Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind,
     DescriptorRange, Filter, SamplerDescEx,
@@ -545,6 +547,27 @@ pub(crate) fn check_copies<B>(heaps: &Heaps<B>, copies: &[DescriptorCopy]) -> Gp
     Ok(())
 }
 
+/// Slots to a record block. A writer that does not exclude every other heap
+/// call holds whole blocks ([`super::heap_blocks`]).
+pub(crate) const RECORD_BLOCK: usize = 1024;
+
+/// The records of one block of slots.
+pub(crate) type RecordBlock = RwLock<Box<[Option<Record>]>>;
+
+/// The bytes of `records` as a heap of `stride` holds them, little-endian: each
+/// record's first `stride / 4` words, zero where a slot is unwritten.
+pub(crate) fn record_bytes(stride: u32, records: &[Option<Record>]) -> Vec<u8> {
+    let words = (stride / 4) as usize;
+    records
+        .iter()
+        .flat_map(|record| {
+            let all = record.map_or([0; 8], |record| record.words);
+            all.into_iter().take(words)
+        })
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
 /// One heap: its description, its device memory and address (a staging heap
 /// has neither), and each slot's record.
 pub(crate) struct Heap<B> {
@@ -554,7 +577,7 @@ pub(crate) struct Heap<B> {
     pub(crate) memory: Option<B>,
     /// The GPU address of slot 0; 0 for a staging heap.
     pub(crate) address: u64,
-    records: Vec<Option<Record>>,
+    records: Box<[RecordBlock]>,
 }
 
 impl<B> Heap<B> {
@@ -564,7 +587,12 @@ impl<B> Heap<B> {
             desc,
             memory,
             address,
-            records: vec![None; desc.count as usize],
+            records: (0..(desc.count as usize).div_ceil(RECORD_BLOCK))
+                .map(|block| {
+                    let slots = (desc.count as usize - block * RECORD_BLOCK).min(RECORD_BLOCK);
+                    RwLock::new(vec![None; slots].into_boxed_slice())
+                })
+                .collect(),
         }
     }
 
@@ -578,24 +606,64 @@ impl<B> Heap<B> {
         u64::from(self.desc.count) * u64::from(self.stride())
     }
 
+    /// The lock over block `at` of the records.
+    pub(crate) fn record_block(&self, at: usize) -> &RecordBlock {
+        &self.records[at]
+    }
+
+    fn read_block(&self, at: usize) -> RwLockReadGuard<'_, Box<[Option<Record>]>> {
+        self.records[at].read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether `each` holds for every block's part of `first..first + count`,
+    /// which the caller checked. Each part is read under its block's lock, and
+    /// the first that fails ends it.
+    fn every(
+        &self,
+        first: u32,
+        count: u32,
+        mut each: impl FnMut(&[Option<Record>]) -> bool,
+    ) -> bool {
+        let (mut slot, end) = (first as usize, first as usize + count as usize);
+        while slot < end {
+            let block = slot / RECORD_BLOCK;
+            let next = ((block + 1) * RECORD_BLOCK).min(end);
+            let records = self.read_block(block);
+            if !each(&records[slot % RECORD_BLOCK..][..next - slot]) {
+                return false;
+            }
+            slot = next;
+        }
+        true
+    }
+
     /// Slot `slot`'s record, or `None` when it is unwritten or outside.
     #[cfg(test)]
     pub(crate) fn record(&self, slot: u32) -> Option<Record> {
-        self.records.get(slot as usize).copied().flatten()
+        (slot < self.desc.count)
+            .then(|| self.records(slot, 1)[0])
+            .flatten()
     }
 
     /// The records of `count` slots from `first`, which the caller checked.
     pub(crate) fn records(&self, first: u32, count: u32) -> Vec<Option<Record>> {
-        self.records[first as usize..(first + count) as usize].to_vec()
+        let mut records = Vec::with_capacity(count as usize);
+        self.every(first, count, |part| {
+            records.extend_from_slice(part);
+            true
+        });
+        records
     }
 
     /// Whether any slot in `first..first + count` holds a non-buffer record
     /// (a T# or an S#). The caller has checked `first + count <= desc.count`.
+    #[cfg(test)]
     pub(crate) fn has_non_buffer(&self, first: u32, count: u32) -> bool {
-        self.records[first as usize..(first + count) as usize]
-            .iter()
-            .flatten()
-            .any(|record| record.names != Names::Buffer)
+        !self.every(first, count, |part| {
+            part.iter()
+                .flatten()
+                .all(|record| record.names == Names::Buffer)
+        })
     }
 
     /// Store `records` from slot `first`, which the caller checked. An
@@ -603,28 +671,20 @@ impl<B> Heap<B> {
     /// zero), as a copy of an unwritten slot does. Returns the written
     /// records this replaced, whose uses go.
     pub(crate) fn store(&mut self, first: u32, records: Vec<Option<Record>>) -> Vec<Record> {
-        let first = first as usize;
-        let slots = &mut self.records[first..first + records.len()];
-        slots
-            .iter_mut()
-            .zip(records)
-            .filter_map(|(slot, record)| std::mem::replace(slot, record))
-            .collect()
+        let mut replaced = Vec::new();
+        for (slot, record) in (first as usize..).zip(records) {
+            let block = self.records[slot / RECORD_BLOCK]
+                .get_mut()
+                .unwrap_or_else(|p| p.into_inner());
+            replaced.extend(std::mem::replace(&mut block[slot % RECORD_BLOCK], record));
+        }
+        replaced
     }
 
-    /// The bytes of `count` slots from `first` as the memory holds them,
-    /// little-endian: each record's first `stride / 4` words, zero where a
-    /// slot is unwritten. `first * stride` is their offset.
+    /// The bytes of `count` slots from `first` as the memory holds them
+    /// ([`record_bytes`]). `first * stride` is their offset.
     pub(crate) fn bytes(&self, first: u32, count: u32) -> Vec<u8> {
-        let words = (self.stride() / 4) as usize;
-        self.records(first, count)
-            .iter()
-            .flat_map(|record| {
-                let all = record.map_or([0; 8], |record| record.words);
-                all.into_iter().take(words)
-            })
-            .flat_map(u32::to_le_bytes)
-            .collect()
+        record_bytes(self.stride(), &self.records(first, count))
     }
 
     /// `MockHost`'s `set_descriptor_table` row for one range: inside the heap
@@ -641,17 +701,22 @@ impl<B> Heap<B> {
                 "descriptor heap is not shader visible",
             ));
         }
-        let records = &self.records[range.first as usize..range.end() as usize];
         let mut views = Vec::new();
-        for record in records {
-            match record {
-                None => return Err(GpuError::InvalidArgument("descriptor range is not written")),
+        let written = self.every(range.first, range.count, |records| {
+            records.iter().all(|record| match record {
+                None => false,
                 Some(Record {
                     names: Names::Texture(view),
                     ..
-                }) => views.push(*view),
-                Some(_) => {}
-            }
+                }) => {
+                    views.push(*view);
+                    true
+                }
+                Some(_) => true,
+            })
+        });
+        if !written {
+            return Err(GpuError::InvalidArgument("descriptor range is not written"));
         }
         let offset = u64::from(range.first) * u64::from(self.stride());
         Ok((self.address + offset, views))
@@ -668,9 +733,8 @@ impl<B> Heap<B> {
     ) -> bool {
         range.end() <= self.desc.count
             && self.desc.shader_visible
-            && self.records[range.first as usize..range.end() as usize]
-                .iter()
-                .all(|record| match record {
+            && self.every(range.first, range.count, |records| {
+                records.iter().all(|record| match record {
                     None => false,
                     Some(Record {
                         names: Names::Texture(view),
@@ -678,15 +742,17 @@ impl<B> Heap<B> {
                     }) => live(*view),
                     Some(_) => true,
                 })
+            })
     }
 
     /// The sampler slot of every S# the heap holds, one per record.
     pub(crate) fn sampler_slots(&self) -> Vec<u32> {
-        self.records
-            .iter()
-            .flatten()
-            .filter_map(Record::sampler_slot)
-            .collect()
+        let mut slots = Vec::new();
+        self.every(0, self.desc.count, |records| {
+            slots.extend(records.iter().flatten().filter_map(Record::sampler_slot));
+            true
+        });
+        slots
     }
 }
 

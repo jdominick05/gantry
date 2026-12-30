@@ -641,6 +641,13 @@ pub struct Features {
     /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory type; `0` when
     /// [`Features::device_host_coherent_buffers`] is `false`.
     pub device_host_coherent_heap_bytes: u64,
+    /// Whether [`HostGpu::write_descriptors`](crate::HostGpu::write_descriptors)
+    /// and [`HostGpu::copy_descriptors`](crate::HostGpu::copy_descriptors)
+    /// into resource heaps run beside each other and beside table binds where
+    /// they touch different blocks of slots, so a caller gains by not
+    /// serialising them. A promise about speed only: every host is safe to
+    /// call from several threads, and the caller orders writes of one slot.
+    pub concurrent_descriptor_writes: bool,
 }
 
 /// Which [`Format::A8Unorm`](crate::resource::Format::A8Unorm) textures a
@@ -799,6 +806,7 @@ impl Features {
             rect_list: false,
             device_host_coherent_buffers: false,
             device_host_coherent_heap_bytes: 0,
+            concurrent_descriptor_writes: false,
         }
     }
 

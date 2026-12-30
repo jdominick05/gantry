@@ -249,6 +249,7 @@ pub(super) fn host_features(
         // heap's buffer already has a device address (RFC 0004). The slot 0
         // sentinels of RFC 0005 are written where the texture set exists.
         descriptor_heap_roots: true,
+        concurrent_descriptor_writes: true,
         // (stencil) The reference is `vkCmdSetStencilReference` before each
         // draw of a pipeline with a stencil test: core Vulkan 1.0.
         stencil_reference: true,
