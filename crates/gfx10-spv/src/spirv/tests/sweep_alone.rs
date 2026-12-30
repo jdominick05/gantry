@@ -116,7 +116,8 @@ fn surround(variant: Variant, instruction: &[u32]) -> Vec<u32> {
         // `s_mov_b32 m0, s2`, `GS_ALLOC_REQ` and `v_mbcnt_lo_u32_b32 v1`.
         words.extend([0xBEFC_0302, 0xBF90_0009, 0xD765_0001, 128 << 9 | 193]);
     }
-    for register in 0..16u32 {
+    // v0..v27: addresses from v0, and data, accumulators and old values from v20.
+    for register in 0..28u32 {
         // `v_mov_b32` from a literal, or from s12 and s13.
         if variant.other {
             words.push(0x7E00_0200 | register << 17 | (12 + register % 2));
@@ -124,9 +125,10 @@ fn surround(variant: Variant, instruction: &[u32]) -> Vec<u32> {
             words.extend([0x7E00_02FF | register << 17, 0]);
         }
     }
-    // SCC and s20:s21 are defined, for the instructions that read them:
-    // `s_cmp_eq_u32 s12, s12` and two `s_mov_b32`.
+    // SCC, s20:s21, VCC and M0 are defined, for the instructions that read them:
+    // `s_cmp_eq_u32 s12, s12` and five `s_mov_b32`.
     words.extend([0xBF06_0C0C, 0xBE94_030C, 0xBE95_030D]);
+    words.extend([0xBEEA_030C, 0xBEEB_030D, 0xBEFC_0380]);
     words.extend(instruction);
     if matches!(variant.stage, Stage::Mesh) {
         // `pos0`, then one primitive's connectivity.
@@ -180,10 +182,14 @@ fn emits(variant: Variant, program: &Program) -> bool {
     }
 }
 
-fn sweep(variant: Variant) {
+/// Run the image instructions, or all the others, in one variant.
+fn sweep(variant: Variant, images: bool) {
     let mut panics = std::collections::BTreeMap::new();
     let mut emitted = 0u32;
-    for (encoding, opcode, instruction) in forms() {
+    let forms = forms()
+        .into_iter()
+        .filter(|(encoding, ..)| (*encoding == "mimg") == images);
+    for (encoding, opcode, instruction) in forms {
         let words = surround(variant, &instruction);
         let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         // An opcode that this form does not have does not decode.
@@ -211,34 +217,29 @@ fn sweep(variant: Variant) {
     );
 }
 
-// One test for each stage, so that they run at the same time.
-
-#[test]
-fn no_instruction_alone_panics_a_compute_emit() {
-    sweep(variant(Stage::Compute, false, false));
+// One test for each stage, and the images apart, so that they run at the same time.
+macro_rules! sweeps {
+    ($($name:ident: $stage:ident, $wave64:literal, $other:literal, $images:literal;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                sweep(variant(Stage::$stage, $wave64, $other), $images);
+            }
+        )*
+    };
 }
 
-#[test]
-fn no_instruction_alone_panics_a_vertex_emit() {
-    sweep(variant(Stage::Vertex, false, false));
-}
-
-#[test]
-fn no_instruction_alone_panics_a_fragment_emit() {
-    sweep(variant(Stage::Fragment, false, false));
-}
-
-#[test]
-fn no_instruction_alone_panics_a_mesh_emit() {
-    sweep(variant(Stage::Mesh, false, false));
-}
-
-#[test]
-fn no_instruction_alone_panics_a_wave64_compute_emit() {
-    sweep(variant(Stage::Compute, true, true));
-}
-
-#[test]
-fn no_instruction_alone_panics_a_wave64_fragment_emit() {
-    sweep(variant(Stage::Fragment, true, true));
+sweeps! {
+    no_instruction_alone_panics_a_compute_emit: Compute, false, false, false;
+    no_image_instruction_alone_panics_a_compute_emit: Compute, false, false, true;
+    no_instruction_alone_panics_a_vertex_emit: Vertex, false, false, false;
+    no_image_instruction_alone_panics_a_vertex_emit: Vertex, false, false, true;
+    no_instruction_alone_panics_a_fragment_emit: Fragment, false, false, false;
+    no_image_instruction_alone_panics_a_fragment_emit: Fragment, false, false, true;
+    no_instruction_alone_panics_a_mesh_emit: Mesh, false, false, false;
+    no_image_instruction_alone_panics_a_mesh_emit: Mesh, false, false, true;
+    no_instruction_alone_panics_a_wave64_compute_emit: Compute, true, true, false;
+    no_image_instruction_alone_panics_a_wave64_compute_emit: Compute, true, true, true;
+    no_instruction_alone_panics_a_wave64_fragment_emit: Fragment, true, true, false;
+    no_image_instruction_alone_panics_a_wave64_fragment_emit: Fragment, true, true, true;
 }
