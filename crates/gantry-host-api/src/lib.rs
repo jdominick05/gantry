@@ -137,6 +137,7 @@
 //! | Conservative rasterization | — (the mode is `RasterState::conservative_raster`, part of `create_graphics_pipeline` and `create_mesh_pipeline`) | `"conservative rasterization"` | `conservative_rasterization` |
 //! | Fragment shader barycentric | — (fragment shaders declaring `FragmentBarycentricKHR` / `BaryCoordKHR`) | `"fragment shader barycentric"` | `fragment_shader_barycentric` |
 //! | Typed buffer views (RFC 0012) | — (`Descriptor::Buffer` with `format: Some(..)`) | `"typed buffer view"` | `typed_buffer_views` |
+//! | Buffer counters | — (`Descriptor::CountedBuffer`) | `"buffer counter"` | `buffer_counters` |
 //! | Blend factor | `set_blend_factor` | `"blend factor"` | `blend_factor` |
 //! | Dual-source blend | — (`BlendFactor::Src1*`) | `"dual source blend"` | `dual_source_blend` |
 //! | Sparse render targets | `begin_render_pass_ex` (`render_target_slots` with `None` holes) | `"sparse render targets"` | `sparse_render_targets` |

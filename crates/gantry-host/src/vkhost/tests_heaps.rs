@@ -25,10 +25,11 @@ use gantry_host_api::{
 
 use super::commands::{Commands, Fences, Used};
 use super::heaps::{
-    buffer_record, check_copies, check_heap, check_texture_extent, check_write, max_heap_slots,
-    range_live, sampler_is_float_only, sampler_record, sampler_record_for, stride, texture_record,
-    texture_record_shaped_formatted, typed_buffer_format, Destroyed, Heap, Heaps, Names, Record,
-    MAX_HEAP_SLOTS, SAMPLER_FLOAT_ONLY, SAMPLER_STRIDE, T_SHARP_MAX_EXTENT, VIEW_STRIDE,
+    buffer_record, check_copies, check_heap, check_texture_extent, check_write,
+    counted_buffer_record, max_heap_slots, range_live, sampler_is_float_only, sampler_record,
+    sampler_record_for, stride, texture_record, texture_record_shaped_formatted,
+    typed_buffer_format, Destroyed, Heap, Heaps, Names, Record, MAX_HEAP_SLOTS, SAMPLER_FLOAT_ONLY,
+    SAMPLER_STRIDE, T_SHARP_MAX_EXTENT, VIEW_STRIDE,
 };
 use super::roots::{root_layout, BoundPipeline, RootState, SetSlot, TextureSlots};
 use crate::texture::{self, TranslatedImageDescriptor, FORMAT_RGBA8_UNORM};
@@ -628,7 +629,7 @@ impl Fixture {
             .ok_or(GpuError::InvalidHandle)
     }
 
-    fn descriptors(&self) -> [Descriptor; 21] {
+    fn descriptors(&self) -> [Descriptor; 25] {
         [
             Descriptor::Buffer(BufferView::raw(0x1000, 16)),
             Descriptor::Buffer(BufferView::structured(0x1000, 64, 16)),
@@ -666,6 +667,10 @@ impl Fixture {
             Descriptor::StorageTexture(self.srgb),
             Descriptor::Texture(self.stencil),
             Descriptor::StorageTexture(self.stencil),
+            counted(BufferView::raw(0x1000, 16), 0x2000),
+            counted(BufferView::raw(0x1000, 16), 0),
+            counted(BufferView::raw(0x1000, 16), 0x2002),
+            counted(BufferView::raw(0x1002, 16), 0x2000),
         ]
     }
 
@@ -674,6 +679,13 @@ impl Fixture {
         let (mock_heap, heap) = &self.heaps[index];
         let ours = check_write(heap, first, run, |view| self.usage(view));
         (ours, self.mock.write_descriptors(*mock_heap, first, run))
+    }
+}
+
+fn counted(view: BufferView, counter_address: u64) -> Descriptor {
+    Descriptor::CountedBuffer {
+        view,
+        counter_address,
     }
 }
 
@@ -705,7 +717,7 @@ fn write_rows_match_the_mock_for_every_kind_and_descriptor() {
 #[test]
 fn write_rows_name_each_refusal_in_the_mocks_order() {
     let fixture = Fixture::new();
-    let [buffer, structured, bad_structured_size, unaligned_buffer, bad_typed_structured, typed_ok, typed_bad_format, typed_bad_size, typed_bad_align, sampled, target, storage, dead, storage_uav, storage_sampled, storage_dead, sampler, srgb, storage_srgb, stencil, storage_stencil] =
+    let [buffer, structured, bad_structured_size, unaligned_buffer, bad_typed_structured, typed_ok, typed_bad_format, typed_bad_size, typed_bad_align, sampled, target, storage, dead, storage_uav, storage_sampled, storage_dead, sampler, srgb, storage_srgb, stencil, storage_stencil, counted_ok, counter_zero, counter_unaligned, counted_bad_view] =
         fixture.descriptors();
     let check = |index: usize, first, run: &[Descriptor]| fixture.both(index, first, run).0;
     let mismatch = invalid("descriptor kind mismatch");
@@ -784,6 +796,16 @@ fn write_rows_name_each_refusal_in_the_mocks_order() {
     assert_eq!(check(1, 0, &[storage_stencil]), storage_stencil_refusal);
     assert_eq!(check(2, 0, &[storage_stencil]), storage_stencil_refusal);
     assert_eq!(check(1, 0, &[stencil]), Ok(()));
+    assert_eq!(check(1, 0, &[counted_ok]), Ok(()));
+    assert_eq!(check(2, 0, &[counted_ok]), Ok(()));
+    assert_eq!(check(3, 0, &[counted_ok]), mismatch);
+    for bad in [counter_zero, counter_unaligned] {
+        assert_eq!(check(1, 0, &[bad]), invalid("buffer counter address"));
+    }
+    assert_eq!(
+        check(1, 0, &[counted_bad_view]),
+        invalid("buffer view alignment")
+    );
     assert_eq!(check(1, 0, &[srgb]), Ok(()));
     assert_eq!(check(2, 0, &[storage]), Ok(()));
     assert_eq!(check(1, 0, &[storage_uav]), Ok(()));
@@ -843,6 +865,35 @@ fn stored_records_are_the_heap_bytes_and_unwritten_slots_are_zero() {
     assert_eq!(
         (views.record(1), views.record(2), views.record(3)),
         (Some(a), Some(a), Some(b))
+    );
+}
+
+#[test]
+fn a_counted_buffer_record_holds_its_counter_and_a_plain_one_holds_none() {
+    let view = BufferView::structured(0x2000, 64, 16);
+    let counter = 0x1234_5678_9ABC_u64;
+    let plain = buffer_record(&view, SRV).unwrap();
+    let with = counted_buffer_record(&view, counter, SRV).unwrap();
+    assert_eq!(with.words[..4], plain.words[..4]);
+    assert_eq!(with.words[4..], [0x5678_9ABC, 0x1234, 0, 0]);
+    assert_eq!(plain.words[4..], [0; 4]);
+
+    // A copy of the slot carries the counter; a plain view or an unwritten
+    // source written over it leaves no address in the heap's bytes.
+    let mut views = heap(SRV, 3, 0x1_0000);
+    views.store(0, vec![Some(with)]);
+    let copy = views.records(0, 1);
+    views.store(1, copy);
+    assert_eq!(views.bytes(1, 1), views.bytes(0, 1));
+    assert_eq!(views.bytes(1, 1)[16..24], counter.to_le_bytes());
+    views.store(1, vec![Some(plain)]);
+    assert_eq!(views.bytes(1, 1)[16..], [0; 16]);
+    views.store(0, vec![None]);
+    assert_eq!(views.bytes(0, 1), [0; 32]);
+
+    assert_eq!(
+        counted_buffer_record(&view, 1 << 48, SRV),
+        unsupported("buffer address above 48 bits")
     );
 }
 

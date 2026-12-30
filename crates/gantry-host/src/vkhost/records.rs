@@ -36,8 +36,9 @@ use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, Text
 
 use super::commands::{Used, WRONG_KIND};
 use super::heaps::{
-    buffer_record, check_copies, check_heap, check_texture_extent, check_write, sampler_record_for,
-    texture_record_shaped_formatted, Heap, Names, Record,
+    buffer_descriptor_record, buffer_record, check_copies, check_heap, check_texture_extent,
+    check_write, counted_buffer_record, sampler_record_for, texture_record_shaped_formatted, Heap,
+    Names, Record,
 };
 use super::pipelines::{push, TextureSet};
 use super::pool_cache::CMD_PUSH_BYTES;
@@ -196,7 +197,7 @@ impl VkHost {
         let device = &self.context.device;
         let needs_textures_or_samplers = descriptors
             .iter()
-            .any(|d| !matches!(d, Descriptor::Buffer(_)));
+            .any(|d| !matches!(d, Descriptor::Buffer(_) | Descriptor::CountedBuffer { .. }));
         // Fast path for pure-buffer writes: avoid touching `submission`, `textures`,
         // or `texture_set` locks unless an overwritten slot held a sampler/T# record.
         if !needs_textures_or_samplers {
@@ -208,10 +209,10 @@ impl VkHost {
             let kind = entry.desc.kind;
             let mut records = Vec::with_capacity(descriptors.len());
             for descriptor in descriptors {
-                let Descriptor::Buffer(view) = descriptor else {
+                let Some(record) = buffer_descriptor_record(descriptor, kind) else {
                     return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
                 };
-                records.push(Some(buffer_record(view, kind)?));
+                records.push(Some(record?));
             }
             let count = records.len() as u32;
             if !entry.has_non_buffer(first, count) {
@@ -260,6 +261,10 @@ impl VkHost {
         for descriptor in descriptors {
             plans.push(match descriptor {
                 Descriptor::Buffer(view) => Planned::Ready(buffer_record(view, kind)?),
+                Descriptor::CountedBuffer {
+                    view,
+                    counter_address,
+                } => Planned::Ready(counted_buffer_record(view, *counter_address, kind)?),
                 Descriptor::Texture(view) | Descriptor::StorageTexture(view) => {
                     self.texture_set()?;
                     let (desc, payload) = textures.view(*view)?;

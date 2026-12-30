@@ -18,6 +18,12 @@
 //!   address, a non-multiple structured or typed size, a stride above 14 bits,
 //!   an address above 48 bits, a record/byte/texel count above `u32::MAX`, and
 //!   an unsupported typed view format are refused by name;
+//! - a buffer view with a counter ([`counted_buffer_record`]) is the same
+//!   record with the counter's address in words 4 (bits 31:0) and 5 (bits
+//!   47:32), words 6-7 zero. Words 4-7 of a buffer record are otherwise zero,
+//!   so words 4-5 of any buffer record read as the counter's address or 0.
+//!   They belong to that address: a T# uses all eight words, so only buffer
+//!   records have them free;
 //! - a texture view in an SRV or UAV heap is a translated T#
 //!   ([`texture_record`]): word 0 is the view's RFC 0005 image slot
 //!   (`Descriptor::Texture` in an SRV heap) or storage-image slot
@@ -256,6 +262,37 @@ pub(crate) fn buffer_record(view: &BufferView, kind: DescriptorKind) -> GpuResul
     })
 }
 
+/// [`buffer_record`] with the address of the view's counter in words 4 and 5
+/// (the module doc has the layout). A record written without a counter is
+/// [`buffer_record`]'s own, whose words 4-7 are zero, so writing over a
+/// counted slot leaves no address behind.
+pub(crate) fn counted_buffer_record(
+    view: &BufferView,
+    counter_address: u64,
+    kind: DescriptorKind,
+) -> GpuResult<Record> {
+    BufferView::check_counter_address(counter_address)?;
+    let mut record = buffer_record(view, kind)?;
+    record.words[4] = counter_address as u32;
+    record.words[5] = (counter_address >> 32) as u32 & 0xFFFF;
+    Ok(record)
+}
+
+/// The record of a buffer descriptor, counted or not; `None` for any other.
+pub(crate) fn buffer_descriptor_record(
+    descriptor: &Descriptor,
+    kind: DescriptorKind,
+) -> Option<GpuResult<Record>> {
+    match descriptor {
+        Descriptor::Buffer(view) => Some(buffer_record(view, kind)),
+        Descriptor::CountedBuffer {
+            view,
+            counter_address,
+        } => Some(counted_buffer_record(view, *counter_address, kind)),
+        _ => None,
+    }
+}
+
 /// VkHost's row for a T#'s extent: each edge must fit the 14-bit `n - 1`
 /// fields. Checked before the view takes an image slot.
 pub(crate) fn check_texture_extent(width: u32, height: u32, depth: u32) -> GpuResult<()> {
@@ -403,7 +440,7 @@ pub(crate) fn check_write<B>(
     for descriptor in descriptors {
         let matches = match descriptor {
             Descriptor::Sampler(_) | Descriptor::SamplerEx(_) => kind == DescriptorKind::Sampler,
-            Descriptor::Buffer(_) => matches!(
+            Descriptor::Buffer(_) | Descriptor::CountedBuffer { .. } => matches!(
                 kind,
                 DescriptorKind::ConstantBufferView
                     | DescriptorKind::ShaderResourceView
@@ -419,7 +456,7 @@ pub(crate) fn check_write<B>(
             return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
         }
         match descriptor {
-            Descriptor::Buffer(view) => {
+            Descriptor::Buffer(view) | Descriptor::CountedBuffer { view, .. } => {
                 if view.stride != 0 && view.format.is_some() {
                     return Err(GpuError::InvalidArgument(
                         "structured buffer view cannot have a format",
@@ -432,6 +469,12 @@ pub(crate) fn check_write<B>(
                     return Err(GpuError::InvalidArgument("buffer view alignment"));
                 }
                 view.check_typed(kind)?;
+                if let Descriptor::CountedBuffer {
+                    counter_address, ..
+                } = descriptor
+                {
+                    BufferView::check_counter_address(*counter_address)?;
+                }
             }
             Descriptor::Texture(id) => {
                 let (usage, format, aspect) = view(*id)?;

@@ -527,6 +527,11 @@ pub struct Features {
     /// with `Unsupported("typed buffer view")`. `false` in both presets until
     /// a host opts in.
     pub typed_buffer_views: bool,
+    /// Whether [`Descriptor::CountedBuffer`](crate::descriptor::Descriptor::CountedBuffer)
+    /// is supported. A host that reports `false` refuses it with
+    /// `Unsupported("buffer counter")`. `false` in both presets until a host
+    /// opts in.
+    pub buffer_counters: bool,
     /// Whether a graphics or mesh pipeline may supply a non-zero
     /// [`DepthBias::clamp`](crate::pipeline::DepthBias::clamp)
     /// (`depthBiasClamp`). `false` in both presets until a host opts in.
@@ -752,6 +757,7 @@ impl Features {
             conservative_rasterization: false,
             fragment_shader_barycentric: false,
             typed_buffer_views: false,
+            buffer_counters: false,
             depth_bias_clamp: false,
             blend_factor: false,
             dual_source_blend: false,
@@ -856,6 +862,7 @@ mod tests {
             assert!(!features.conservative_rasterization);
             assert!(!features.fragment_shader_barycentric);
             assert!(!features.typed_buffer_views);
+            assert!(!features.buffer_counters);
             assert!(!features.depth_bias_clamp);
             assert!(!features.blend_factor);
             assert!(!features.dual_source_blend);
