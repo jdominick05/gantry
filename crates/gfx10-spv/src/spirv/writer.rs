@@ -52,6 +52,8 @@ pub(super) const VERSION: u32 = 0x0001_0600;
 /// Capability Shader, memory model Logical, addressing model GLSL450.
 pub(super) const CAPABILITY_SHADER: u32 = 1;
 pub(super) const CAPABILITY_FLOAT64: u32 = 10;
+pub(super) const CAPABILITY_DOT_PRODUCT_4X8_PACKED: u32 = 6018;
+pub(super) const CAPABILITY_DOT_PRODUCT: u32 = 6019;
 pub(super) const MEMORY_MODEL_LOGICAL: u32 = 0;
 pub(super) const ADDRESSING_GLSL450: u32 = 1;
 

@@ -5,6 +5,7 @@
 mod compare;
 mod conversions;
 mod core;
+mod dot;
 mod f64;
 mod float;
 mod integer;
@@ -15,6 +16,7 @@ mod select;
 
 use super::*;
 
+pub(in crate::spirv) use dot::{DOT_U32S, dot_refusal, is_dot_op};
 pub(super) use f64::collect_f64_literals;
 pub(in crate::spirv) use f64::{f64_unsupported_modifier, is_f64_op};
 pub(super) use legacy::{

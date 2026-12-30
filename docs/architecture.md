@@ -1195,8 +1195,8 @@ Rules that hold across it:
   image-view format reinterpretation, A8 fallback view swizzle, sampler mip
   LOD bias on both the legacy S# and `VkHost` paths, and minimum vertex stride
   alignment. Strict core requirements (`dynamicRendering`,
-  `synchronization2`, `timelineSemaphore`, `bufferDeviceAddress`, Vulkan 1.3 /
-  SPIR-V 1.6) are unchanged, and a rejected candidate now names every missing
+  `synchronization2`, `shaderIntegerDotProduct`, `timelineSemaphore`,
+  `bufferDeviceAddress`, Vulkan 1.3 / SPIR-V 1.6) are unchanged, and a rejected candidate now names every missing
   required capability in the selection error; there is no fallback to
   `MockHost`.
 
