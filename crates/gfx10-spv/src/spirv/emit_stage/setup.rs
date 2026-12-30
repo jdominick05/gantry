@@ -10,6 +10,8 @@ pub(super) struct PreparedStage {
     pub(super) bvh_telemetry_members: Option<(usize, usize)>,
     /// `(sample_offset, shader_tag)` when ray samples are recorded.
     pub(super) bvh_ray_samples: Option<(u32, u32)>,
+    /// Set only when the module gets the software BVH helper.
+    pub(super) bvh_call_limit: Option<BvhCallLimit>,
     pub(super) hw_ftz32: bool,
     pub(super) helper_inline_policy: HelperInlinePolicy,
     pub(super) helper_lane_policy: HelperLanePolicy,
@@ -434,6 +436,19 @@ pub(super) fn prepare_stage(
             &mut f32_bits,
             &mut u64_bits,
         );
+    }
+    let bvh_call_limit = options.bvh_call_limit().filter(|_| bvh_spec.is_some());
+    if let Some(limit) = bvh_call_limit {
+        u32_bits.push(limit.calls.get());
+        if let Some(offset) = limit.counter_offset {
+            if offset % 4 != 0 {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "bvh call limit counter offset",
+                });
+            }
+            u64_bits.push(u64::from(offset));
+        }
     }
     let bvh_ray_samples = match options.bvh_telemetry() {
         BvhTelemetry::CountersAndRaySamplesAt {
@@ -1590,6 +1605,7 @@ pub(super) fn prepare_stage(
         bvh_spec,
         bvh_telemetry_members,
         bvh_ray_samples,
+        bvh_call_limit,
         hw_ftz32,
         helper_inline_policy: options.helper_inline_policy(),
         helper_lane_policy: options.helper_lane_policy(),
