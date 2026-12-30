@@ -380,18 +380,89 @@ fn a_long_list_retires_its_pool_which_goes_once_nothing_is_left_of_it() {
 }
 
 #[test]
-fn a_pool_that_never_empties_is_replaced_after_very_much() {
+fn a_pool_that_never_empties_drains_and_is_reset_once_the_gpu_is_done() {
     let (fake, shared) = shared();
-    let mut last = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES - 1);
-    let first = last.pool;
-    for _ in 0..8 {
-        let next = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES - 1);
-        fake.submit(&shared, &last);
-        last = next;
+    // Each list begins while the one before it is still to run, as with
+    // frames in flight.
+    let first = recorded(&fake, &shared, COPY, POOL_DRAIN_BYTES / 2);
+    let value = fake.submit(&shared, &first);
+    let second = recorded(&fake, &shared, COPY, POOL_DRAIN_BYTES / 2);
+    assert_eq!(second.pool, first.pool);
+    // It has recorded enough: the next list takes another pool.
+    let third = recorded(&fake, &shared, COPY, 1024);
+    assert_ne!(third.pool, first.pool);
+    assert_eq!(stats(&shared).command_pools_in_flight, 1);
+
+    fake.complete(value);
+    shared.reclaim(&fake, fake.completed());
+    assert_eq!(stats(&shared).command_pools_in_flight, 1);
+    let value = fake.submit(&shared, &second);
+    fake.complete(value);
+    let next = recorded(&fake, &shared, COPY, 1024);
+    assert_eq!(next.pool, first.pool);
+    assert_eq!(fake.buffers_of(first.pool), 1);
+    let stats = stats(&shared);
+    assert_eq!(stats.command_pools_in_flight, 0);
+    assert_eq!(stats.command_pools_created, 2);
+}
+
+#[test]
+fn a_steady_load_with_frames_in_flight_keeps_to_a_few_pools() {
+    let (fake, shared) = shared();
+    let mut values = Vec::new();
+    for frame in 0..200usize {
+        for _ in 0..100 {
+            let lease = recorded(&fake, &shared, COPY, 32 * 1024);
+            values.push(fake.submit(&shared, &lease));
+            shared.reclaim(&fake, fake.completed());
+        }
+        // The GPU is three frames behind.
+        if frame >= 3 {
+            fake.complete(values[(frame - 2) * 100 - 1]);
+        }
     }
-    assert_eq!(last.pool, first);
-    let after = recorded(&fake, &shared, COPY, 1024);
-    assert_ne!(after.pool, first);
+    let stats = stats(&shared);
+    assert!(stats.command_pools_peak <= 8, "{stats:?}");
+    assert_eq!(stats.command_pools_created, stats.command_pools_peak);
+}
+
+#[test]
+fn a_burst_of_one_kind_does_not_keep_the_others_out() {
+    let (fake, shared) = shared();
+    shared.set_limits(PoolCacheLimits {
+        max_per_bucket: 3,
+        max_total_pools: 3,
+        ..limits()
+    });
+    let burst: Vec<_> = (0..3)
+        .map(|_| shared.acquire(&fake, COPY, 0).unwrap())
+        .collect();
+    for lease in &burst {
+        shared.give_back(lease.id, 0);
+        fake.abandon(&shared, lease);
+    }
+    assert_eq!(stats(&shared).command_pools_cached, 3);
+    for _ in 0..5 {
+        let lease = recorded(&fake, &shared, COMPUTE, 1024);
+        fake.abandon(&shared, &lease);
+        shared.reclaim(&fake, 0);
+    }
+    let stats = stats(&shared);
+    assert_eq!(stats.command_pools_created, 4);
+    assert_eq!(stats.command_pools_cached, 3);
+}
+
+#[test]
+fn the_hosts_own_pool_gives_no_memory_back_when_it_is_reset() {
+    let (fake, shared) = shared();
+    let own = PoolKey::Internal { family: 0 };
+    let small = recorded(&fake, &shared, own, 1024);
+    let large = recorded(&fake, &shared, own, POOL_DISCARD_BYTES - 1);
+    fake.abandon(&shared, &small);
+    fake.abandon(&shared, &large);
+    let after = recorded(&fake, &shared, own, 1024);
+    assert_eq!(after.pool, small.pool);
+    assert_eq!(fake.released.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -411,14 +482,11 @@ fn a_pool_that_empties_after_very_much_gives_its_memory_back() {
     let (fake, shared) = shared();
     let released = || fake.released.load(Ordering::Relaxed);
     let small = recorded(&fake, &shared, COPY, 1024);
-    fake.abandon(&shared, &small);
-    let halves: Vec<_> = (0..2)
-        .map(|_| recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES / 2))
-        .collect();
+    let large = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES - 1);
+    assert_eq!(large.pool, small.pool);
     assert_eq!(released(), 0);
-    for lease in &halves {
-        fake.abandon(&shared, lease);
-    }
+    fake.abandon(&shared, &small);
+    fake.abandon(&shared, &large);
     let after = recorded(&fake, &shared, COPY, 1024);
     assert_eq!(after.pool, small.pool);
     assert_eq!(released(), 1);

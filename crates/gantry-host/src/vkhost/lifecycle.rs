@@ -126,11 +126,26 @@ impl VkHost {
     /// and a new primary buffer of it, the caller's until
     /// [`Self::finish_vk_list`].
     pub(super) fn acquire_vk_list(&self, key: PoolKey) -> GpuResult<VkList> {
-        let completed = self.last_completed.load(Ordering::Acquire);
+        // What the GPU has finished says which buffers go and which pools are
+        // empty. A caller's fence wait does not move the cached value, so ask
+        // the device while something is outstanding.
+        let mut completed = self.last_completed.load(Ordering::Acquire);
+        if completed < self.last_submitted.load(Ordering::Acquire) {
+            completed = self.poll_timeline_completed();
+        }
         let lease = self
             .command_pools
             .acquire(&*self.context.device, key, completed)
-            .map_err(|(operation, err)| self.map_vk_error(operation, err))?;
+            .map_err(|(operation, err)| {
+                let error = self.map_vk_error(operation, err);
+                // The pool that could not allocate is handed out no more. The
+                // host takes its own under `submission`, where nothing is
+                // destroyed, so that one goes with the next submit.
+                if !matches!(key, PoolKey::Internal { .. }) {
+                    self.reclaim_due_command_pools(completed);
+                }
+                error
+            })?;
         Ok(VkList {
             id: lease.id,
             pool: lease.pool,
@@ -163,7 +178,7 @@ impl VkHost {
     }
 
     /// Destroy the pools that are handed out no more and whose last buffer has
-    /// completed by `completed`.
+    /// completed by `completed`, and hand the drained ones out again.
     pub(super) fn reclaim_due_command_pools(&self, completed: u64) {
         self.command_pools.reclaim(&*self.context.device, completed);
     }

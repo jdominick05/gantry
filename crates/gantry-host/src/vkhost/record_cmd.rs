@@ -162,6 +162,8 @@ impl VkHost {
         for buffer in stale {
             self.allocator.destroy_buffer(buffer);
         }
+        // A pool that this let go of for good need not wait for a submission.
+        self.reclaim_due_command_pools(self.last_completed.load(Ordering::Acquire));
     }
 
     pub(super) fn begin_command_list_now(&self, list: CommandListId) -> GpuResult<()> {
@@ -233,6 +235,7 @@ impl VkHost {
         for buffer in stale {
             self.allocator.destroy_buffer(buffer);
         }
+        self.reclaim_due_command_pools(self.last_completed.load(Ordering::Acquire));
         Ok(())
     }
 

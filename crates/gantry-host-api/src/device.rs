@@ -269,8 +269,8 @@ pub struct HostMemoryStats {
     /// for a moment one the host borrows while it presents or flushes image
     /// transitions.
     pub command_pools_held: u64,
-    /// Command pools that are handed out no more and wait for their last
-    /// buffer to be finished with.
+    /// Command pools that wait for their last buffer to be finished with: to
+    /// be handed out again, or to be destroyed.
     pub command_pools_in_flight: u64,
     /// Command pools kept for the next list that begins.
     pub command_pools_cached: u64,

@@ -8,6 +8,7 @@
 //! device, so like the conformance suite they run only with
 //! `GANTRY_VKHOST_CONFORMANCE=1` (and `GANTRY_VKHOST_DEVICE=N`).
 
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use gantry_host_api::resource::{
 use gantry_host_api::{CommandListId, GpuError, HostGpu, HostMemoryStats};
 
 use super::heaps::buffer_record;
-use super::pool_cache::{PoolCacheLimits, CMD_BASE_BYTES, POOL_RETIRE_BYTES};
+use super::pool_cache::{PoolCacheLimits, CMD_BASE_BYTES, POOL_DRAIN_BYTES};
 use super::tables::{lock_list, write_set};
 use super::{A8Hook, VkHost, VkTexture};
 use crate::context::{validation_errors, Context};
@@ -1207,6 +1208,55 @@ fn a_pool_is_shared_once_a_list_ends_and_its_buffers_wait_for_the_gpu() {
 }
 
 #[test]
+fn a_pool_empties_in_a_loop_that_submits_and_waits() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    let start = host.memory_stats().unwrap();
+    let list = host.create_command_list(CommandListKind::Copy).unwrap();
+    let done = host.create_fence(0).unwrap();
+    let gate = host.create_fence(0).unwrap();
+    let gate_sem = host.fences_read().fence(gate).unwrap();
+    host.fences_write().schedule_for_test(gate, 1);
+    host.begin_command_list(list).unwrap();
+    host.end_command_list(list).unwrap();
+    // Held back until `submit` has returned, so it cannot have seen it run.
+    host.submit(
+        &SubmitDesc::new(&[list])
+            .waiting_on(gate, 1)
+            .signalling(done, 1),
+    )
+    .unwrap();
+    let signal_info = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate_sem.raw())
+        .value(1);
+    unsafe { host.context.device.signal_semaphore(&signal_info) }.unwrap();
+    drop(gate_sem);
+    host.wait_fence(done, 1, Some(10_000_000_000)).unwrap();
+    // The host's own timeline is signalled by the same submission, not
+    // necessarily first. Wait for it without moving what the host has cached.
+    let submitted = host.last_submitted.load(Ordering::Acquire);
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&host.timeline_semaphore))
+        .values(std::slice::from_ref(&submitted));
+    unsafe { host.context.device.wait_semaphores(&wait, 10_000_000_000) }.unwrap();
+    assert!(host.last_completed.load(Ordering::Acquire) < submitted);
+
+    // The wait was for the caller's fence only; `begin` still sees that the
+    // GPU is done, so the pool keeps the new buffer alone.
+    host.begin_command_list(list).unwrap();
+    let stats = host.memory_stats().unwrap();
+    assert_eq!(stats.command_buffers_live - start.command_buffers_live, 1);
+    assert_eq!(stats.command_pools_created - start.command_pools_created, 1);
+    host.destroy_command_list(list);
+    host.destroy_fence(done);
+    host.destroy_fence(gate);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+#[test]
 fn a_list_begun_on_one_thread_is_ended_on_another() {
     let Some((host, _device)) = host() else {
         return;
@@ -1241,7 +1291,7 @@ fn idle_pools_are_bounded_and_a_long_list_retires_its_pool() {
         max_internal: 1,
         max_total_pools: 4,
         discard_bytes: 16 * CMD_BASE_BYTES,
-        retire_bytes: POOL_RETIRE_BYTES,
+        drain_bytes: POOL_DRAIN_BYTES,
     };
     host.command_pools.set_limits(custom);
 
@@ -1260,7 +1310,7 @@ fn idle_pools_are_bounded_and_a_long_list_retires_its_pool() {
     for list in lists {
         host.destroy_command_list(list);
     }
-    catch_up(&host);
+    // No submission is needed for the pools over the bound to go.
     let stats = host.memory_stats().unwrap();
     assert_eq!(stats.command_pools_cached, 2);
     assert_eq!(stats.live_command_pools, 2);

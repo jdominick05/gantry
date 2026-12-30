@@ -478,7 +478,10 @@ pub struct VkHost {
     /// 3. `submission` (host submission timeline ordering, atomic fence
     ///    planning/commit for submissions, pending initial texture transitions,
     ///    retired fences/staging/views). Never held across list lookup, list
-    ///    validation, command-pool resets, or resource destruction.
+    ///    validation, resets of the callers' command pools, or resource
+    ///    destruction. The pool of the initial transitions is the host's own
+    ///    and records barriers only; it is reset under this lock, keeping its
+    ///    memory.
     /// 3b. `fences` (the fence registry; `fence_value` and `wait_fence` clone
     ///    the `Arc<OwnedSemaphore>` out of its read lock and release the lock
     ///    before they query or wait, so they never touch `submission`)

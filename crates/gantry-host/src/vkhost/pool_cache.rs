@@ -25,10 +25,14 @@
 //!   record into a pool while another buffer of it is submitted.
 //!
 //! What a pool holds is not something Vulkan reports, and freeing a buffer need
-//! not give its memory back to the system. So a pool that a very long list grew,
-//! or that has taken very much since it was last empty, is handed out no more
-//! and destroyed once nothing of it is left; and one that empties after as much
-//! as a very long list over several lists is reset with `RELEASE_RESOURCES`.
+//! not give its memory back to the system, so a reset is what bounds a pool. A
+//! pool that lists take one after the other need never be empty: the last one's
+//! buffer is still to run when the next one begins. So a pool that has recorded
+//! [`POOL_DRAIN_BYTES`] since it was last empty drains: no list takes it until
+//! the GPU has finished all of it, and then it is reset and used again. A pool
+//! that a very long list grew is destroyed once nothing of it is left, and one
+//! that empties after having recorded as much over several lists is reset with
+//! `RELEASE_RESOURCES`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,8 +54,9 @@ pub(crate) const POOL_BASE_BYTES: u64 = 2 * 1024 * 1024;
 /// more.
 pub(crate) const POOL_DISCARD_BYTES: u64 = 4 * POOL_BASE_BYTES;
 
-/// The same for all the lists a pool has taken since it was last empty.
-pub(crate) const POOL_RETIRE_BYTES: u64 = 8 * POOL_DISCARD_BYTES;
+/// The same for all the lists a pool has taken since it was last empty at which
+/// it takes no more until it is empty again.
+pub(crate) const POOL_DRAIN_BYTES: u64 = 2 * POOL_BASE_BYTES;
 
 /// Estimated command-stream bytes per recorded command for memory bounding.
 pub(crate) const CMD_BASE_BYTES: u64 = 256;
@@ -89,8 +94,8 @@ pub(crate) struct PoolCacheLimits {
     pub(crate) max_total_pools: usize,
     /// [`POOL_DISCARD_BYTES`].
     pub(crate) discard_bytes: u64,
-    /// [`POOL_RETIRE_BYTES`].
-    pub(crate) retire_bytes: u64,
+    /// [`POOL_DRAIN_BYTES`].
+    pub(crate) drain_bytes: u64,
 }
 
 impl PoolCacheLimits {
@@ -143,7 +148,7 @@ impl PoolCacheLimits {
             max_internal: 4usize.min(max_total_pools),
             max_total_pools,
             discard_bytes: POOL_DISCARD_BYTES,
-            retire_bytes: POOL_RETIRE_BYTES,
+            drain_bytes: POOL_DRAIN_BYTES,
         }
     }
 }
@@ -218,6 +223,8 @@ struct Set<P, B> {
     idle: HashMap<PoolKey, Vec<PoolId>>,
     /// Pools that are handed out no more and wait for their last buffer.
     retired: Vec<PoolId>,
+    /// Pools that are handed out again once nothing of them is left to run.
+    draining: Vec<PoolId>,
     last_id: u64,
     lost: bool,
     held: usize,
@@ -247,6 +254,7 @@ impl<P: Copy, B: Copy> Set<P, B> {
         if self.lost {
             return None;
         }
+        self.settle_drained(completed);
         let id = self.idle.get_mut(&key)?.pop()?;
         let pool = self.pools.get_mut(&id).expect("an idle pool is in the set");
         let mut free = Vec::new();
@@ -258,8 +266,12 @@ impl<P: Copy, B: Copy> Set<P, B> {
             !done
         });
         pool.buffers -= free.len();
-        let reset = (pool.buffers == 0)
-            .then(|| std::mem::take(&mut pool.recorded) >= self.limits.discard_bytes);
+        // The host takes its own pools while it holds locks, so their reset
+        // gives nothing back; they record barriers only.
+        let large = self.limits.discard_bytes;
+        let own = matches!(key, PoolKey::Internal { .. });
+        let reset =
+            (pool.buffers == 0).then(|| std::mem::take(&mut pool.recorded) >= large && !own);
         pool.buffers += 1;
         pool.held = true;
         let raw = pool.raw;
@@ -292,35 +304,72 @@ impl<P: Copy, B: Copy> Set<P, B> {
         id
     }
 
-    /// The owner of `id` records no more. It goes to the idle pools unless
-    /// `retire`, or a bound says it should not be kept.
+    /// The owner of `id` records no more. It goes to the idle pools, or drains
+    /// first, unless `retire`, a very long list or a lost device says it is not
+    /// to be used again.
     fn give_back(&mut self, id: PoolId, recorded: u64, retire: bool) {
         let limits = self.limits;
-        let idle_total: usize = self.idle.values().map(Vec::len).sum();
         let Some(pool) = self.pools.get_mut(&id) else {
             return;
         };
         debug_assert!(pool.held);
         pool.held = false;
         pool.recorded = pool.recorded.saturating_add(recorded);
-        let (key, grown) = (
-            pool.key,
-            recorded >= limits.discard_bytes || pool.recorded >= limits.retire_bytes,
-        );
+        let (key, drains) = (pool.key, pool.recorded >= limits.drain_bytes);
         self.held -= 1;
         if matches!(key, PoolKey::List { .. }) {
             self.recording_lists -= 1;
         }
-        let cap = match key {
-            PoolKey::List { .. } => limits.max_per_bucket,
-            PoolKey::Internal { .. } => limits.max_internal,
-        };
-        let idle = self.idle.entry(key).or_default();
-        if retire || self.lost || grown || idle.len() >= cap || idle_total >= limits.max_total_pools
-        {
+        if retire || self.lost || recorded >= limits.discard_bytes {
             self.retired.push(id);
+        } else if drains {
+            self.draining.push(id);
         } else {
-            idle.push(id);
+            self.keep_idle(id, key);
+        }
+    }
+
+    /// Keep `id` for the next list of its kind, within the bounds. Where all
+    /// the room is taken by other kinds, the one that has the most gives up its
+    /// oldest, so that a burst of one kind does not keep the others out.
+    fn keep_idle(&mut self, id: PoolId, key: PoolKey) {
+        let cap = match key {
+            PoolKey::List { .. } => self.limits.max_per_bucket,
+            PoolKey::Internal { .. } => self.limits.max_internal,
+        };
+        if self.idle.get(&key).map_or(0, Vec::len) >= cap {
+            self.retired.push(id);
+            return;
+        }
+        let total: usize = self.idle.values().map(Vec::len).sum();
+        if total >= self.limits.max_total_pools {
+            let most = self
+                .idle
+                .iter_mut()
+                .filter(|(&other, ids)| other != key && !ids.is_empty())
+                .max_by_key(|(_, ids)| ids.len());
+            let Some((_, ids)) = most else {
+                self.retired.push(id);
+                return;
+            };
+            self.retired.push(ids.remove(0));
+        }
+        self.idle.entry(key).or_default().push(id);
+    }
+
+    /// Hand the drained pools that are done by `completed` out again.
+    fn settle_drained(&mut self, completed: u64) {
+        if self.draining.is_empty() {
+            return;
+        }
+        let pools = &self.pools;
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.draining)
+            .into_iter()
+            .partition(|id| pools[id].is_done(completed));
+        self.draining = waiting;
+        for id in done {
+            let key = self.pools[&id].key;
+            self.keep_idle(id, key);
         }
     }
 
@@ -335,9 +384,9 @@ impl<P: Copy, B: Copy> Set<P, B> {
 pub(crate) struct SharedPools<P, B> {
     /// A leaf lock; no device call is made while it is held.
     set: Mutex<Set<P, B>>,
-    /// The length of `Set::retired`, so that a submission with none to destroy
-    /// takes no lock.
-    retired: AtomicUsize,
+    /// How many pools are retired or draining, so that a submission with none
+    /// to look at takes no lock.
+    waiting: AtomicUsize,
 }
 
 impl<P: Copy, B: Copy> SharedPools<P, B> {
@@ -348,6 +397,7 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
                 pools: HashMap::new(),
                 idle: HashMap::new(),
                 retired: Vec::new(),
+                draining: Vec::new(),
                 last_id: 0,
                 lost: false,
                 held: 0,
@@ -359,7 +409,7 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
                 created: 0,
                 reused: 0,
             }),
-            retired: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
         }
     }
 
@@ -367,8 +417,9 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
         self.set.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn publish_retired(&self, set: &Set<P, B>) {
-        self.retired.store(set.retired.len(), Ordering::Release);
+    fn publish_waiting(&self, set: &Set<P, B>) {
+        let waiting = set.retired.len() + set.draining.len();
+        self.waiting.store(waiting, Ordering::Release);
     }
 
     /// An idle pool of `key`, or a new one, and a new buffer of it. `completed`
@@ -382,7 +433,12 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
     where
         D: PoolDevice<Pool = P, Buffer = B>,
     {
-        let taken = self.lock().take(key, completed);
+        let taken = {
+            let mut set = self.lock();
+            let taken = set.take(key, completed);
+            self.publish_waiting(&set);
+            taken
+        };
         let (id, pool, ready) = match taken {
             Some(taken) => {
                 if !taken.free.is_empty() {
@@ -408,7 +464,7 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
                     set.buffers -= 1;
                 }
                 set.give_back(id, 0, true);
-                self.publish_retired(&set);
+                self.publish_waiting(&set);
                 Err(error)
             }
         }
@@ -419,7 +475,7 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
     pub(crate) fn give_back(&self, id: PoolId, recorded: u64) {
         let mut set = self.lock();
         set.give_back(id, recorded, false);
-        self.publish_retired(&set);
+        self.publish_waiting(&set);
     }
 
     /// Nobody records or submits `buffer` again. It is freed once the GPU has
@@ -431,22 +487,23 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
     }
 
     /// Destroy the retired pools with nothing left that `completed` does not
-    /// cover.
+    /// cover, and hand the drained ones out again.
     pub(crate) fn reclaim<D>(&self, device: &D, completed: u64)
     where
         D: PoolDevice<Pool = P, Buffer = B>,
     {
-        if self.retired.load(Ordering::Acquire) == 0 {
+        if self.waiting.load(Ordering::Acquire) == 0 {
             return;
         }
         let done: Vec<P> = {
             let mut set = self.lock();
+            set.settle_drained(completed);
             let retired = std::mem::take(&mut set.retired);
             let (done, waiting): (Vec<_>, Vec<_>) = retired
                 .into_iter()
                 .partition(|id| set.pools[id].is_done(completed));
             set.retired = waiting;
-            self.publish_retired(&set);
+            self.publish_waiting(&set);
             done.into_iter().filter_map(|id| set.remove(id)).collect()
         };
         for pool in done {
@@ -466,12 +523,14 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
             set.lost = true;
             let idle: Vec<PoolId> = set.idle.drain().flat_map(|(_, ids)| ids).collect();
             set.retired.extend(idle);
+            let draining = std::mem::take(&mut set.draining);
+            set.retired.extend(draining);
             let retired = std::mem::take(&mut set.retired);
             let (done, waiting): (Vec<_>, Vec<_>) = retired
                 .into_iter()
                 .partition(|id| set.pools[id].is_done(completed));
             set.retired = waiting;
-            self.publish_retired(&set);
+            self.publish_waiting(&set);
             done.into_iter().filter_map(|id| set.remove(id)).collect()
         };
         for pool in done {
@@ -488,10 +547,11 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
             let mut set = self.lock();
             set.idle.clear();
             set.retired.clear();
+            set.draining.clear();
             set.held = 0;
             set.recording_lists = 0;
             set.buffers = 0;
-            self.publish_retired(&set);
+            self.publish_waiting(&set);
             set.pools.drain().map(|(_, pool)| pool.raw).collect()
         };
         for pool in all {
@@ -504,7 +564,7 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
         let set = self.lock();
         stats.live_command_pools = set.pools.len() as u64;
         stats.command_pools_held = set.held as u64;
-        stats.command_pools_in_flight = set.retired.len() as u64;
+        stats.command_pools_in_flight = (set.retired.len() + set.draining.len()) as u64;
         stats.command_pools_cached = set.idle.values().map(|ids| ids.len() as u64).sum();
         stats.command_pools_created = set.created;
         stats.command_pools_reused = set.reused;
