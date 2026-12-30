@@ -639,6 +639,7 @@ pub(super) fn emit_stage_with_emit_options(
         bvh_spec: setup.bvh_spec,
         bvh_telemetry_members: setup.bvh_telemetry_members,
         bvh_helper: decls.bvh_helper,
+        bvh_loop: decls.bvh_loop,
         hw_ftz32: setup.hw_ftz32,
         helper_inline_policy: setup.helper_inline_policy,
         helper_lane_policy: setup.helper_lane_policy,
@@ -698,6 +699,7 @@ pub(super) fn emit_stage_with_emit_options(
             || setup.uses_permlane,
         uses_subgroup_ballot: setup.wave_decision || setup.dpp_ballot || setup.int_mask.ballot,
         uses_subgroup_arithmetic: setup.uses_wave_reduction,
+        bvh_loop_bound: setup.bvh_loop_bound,
     })
 }
 
@@ -989,6 +991,7 @@ pub(super) struct StageEmit<'a> {
     bvh_spec: Option<bvh::ResolvedBvhSpec>,
     bvh_telemetry_members: Option<(usize, usize)>,
     bvh_helper: Option<bvh::BvhHelperIds>,
+    bvh_loop: Option<bvh::BvhLoopIds>,
     hw_ftz32: bool,
     helper_inline_policy: HelperInlinePolicy,
     helper_lane_policy: HelperLanePolicy,

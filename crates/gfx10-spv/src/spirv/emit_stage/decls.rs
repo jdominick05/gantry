@@ -94,6 +94,7 @@ pub(super) struct StageDecls {
     pub(super) flush_denormal_fn: Option<u32>,
     pub(super) legacy_mul_fn: Option<u32>,
     pub(super) bvh_helper: Option<bvh::BvhHelperIds>,
+    pub(super) bvh_loop: Option<bvh::BvhLoopIds>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
     pub(super) merge_undefs: Option<(u32, u32, u32)>,
     pub(super) labels: Vec<u32>,
@@ -144,6 +145,7 @@ pub(super) fn emit_declarations(
         bvh_telemetry_members,
         bvh_ray_samples,
         bvh_call_limit,
+        ref bvh_loop_limit,
         bvh_address_mode,
         bvh_float_mode,
         bvh_spec,
@@ -202,6 +204,7 @@ pub(super) fn emit_declarations(
         bvh_va_hook_fn,
         bvh_sample_state_var,
         bvh_calls_var,
+        bvh_loop_var,
         ids,
         ..
     } = header;
@@ -1608,6 +1611,11 @@ pub(super) fn emit_declarations(
         writer.op(OP_TYPE_POINTER, &[pointer, STORAGE_PRIVATE, u32_type]);
         (pointer, variable)
     });
+    let bvh_loop_pointer = bvh_loop_var.map(|variable| {
+        let pointer = writer.id();
+        writer.op(OP_TYPE_POINTER, &[pointer, STORAGE_PRIVATE, u32_type]);
+        (pointer, variable)
+    });
     let bvh_helper = bvh_no_contraction.map(|no_contraction| {
         let result_struct = writer.id();
         writer.op(
@@ -1826,6 +1834,12 @@ pub(super) fn emit_declarations(
         );
     }
     if let Some((pointer, variable)) = bvh_calls {
+        writer.op(
+            OP_VARIABLE,
+            &[pointer, variable, STORAGE_PRIVATE, u32_constants[&0]],
+        );
+    }
+    if let Some((pointer, variable)) = bvh_loop_pointer {
         writer.op(
             OP_VARIABLE,
             &[pointer, variable, STORAGE_PRIVATE, u32_constants[&0]],
@@ -2100,6 +2114,13 @@ pub(super) fn emit_declarations(
         flush_denormal_fn,
         legacy_mul_fn,
         bvh_helper,
+        bvh_loop: bvh_loop_pointer.zip(bvh_loop_limit.as_ref()).map(
+            |((_, variable), (limit, bounded))| bvh::BvhLoopIds {
+                variable,
+                limit: *limit,
+                bounded: bounded.clone(),
+            },
+        ),
         ladder_undefs,
         merge_undefs,
         labels,

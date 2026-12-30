@@ -145,7 +145,7 @@ pub use emit_stage::{
     root_view_load_counts,
 };
 pub use entry::{emit, emit_address_probe, emit_io};
-pub use module::{SpirvModule, Stage, TextureReflection};
+pub use module::{BvhLoopBound, SpirvModule, Stage, TextureReflection};
 pub use root::{
     ComputeRoot, HeapBinding, HeapKind, RootBlock, RootField, RootMember, RootShape, SgprBinding,
     StageRoot,
