@@ -13,6 +13,7 @@ use super::*;
 const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
+const OP_CONVERT_U_TO_F: u32 = 112;
 
 const NEG_INF_BITS_F32: u32 = 0xFF80_0000;
 const NEG_QNAN_BITS_F32: u32 = 0xFFC0_0000;
@@ -21,6 +22,9 @@ const SIGN_BIT_64: u64 = 0x8000_0000_0000_0000;
 const ABS_MASK_64: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 const INF_BITS_64: u64 = 0x7FF0_0000_0000_0000;
 const MIN_NORMAL_64: u64 = 0x0010_0000_0000_0000;
+/// `2^537`: what `1 / sqrt` of an integer is scaled by for that integer times
+/// `2^-1074`.
+const TWO_POW_537_BITS_64: u64 = (1023 + 537) << 52;
 const QNAN_BITS_64: u64 = 0x7FF8_0000_0000_0000;
 const NEG_QNAN_BITS_64: u64 = 0xFFF8_0000_0000_0000;
 
@@ -31,11 +35,9 @@ fn f32_bits_in_range(mut bits: u32, abs: bool, neg: bool, allow_zero: bool) -> b
     if neg {
         bits ^= SIGN_BIT;
     }
-    if allow_zero {
-        bits < INF_BITS
-    } else {
-        bits >= MIN_NORMAL && bits < INF_BITS
-    }
+    // A denormal is not in range: a bare root of one depends on whether the
+    // device flushes it.
+    bits < INF_BITS && (bits >= MIN_NORMAL || allow_zero && bits == 0)
 }
 
 fn static_f32_bits(
@@ -218,7 +220,7 @@ pub(in crate::spirv::emit_stage) fn collect_transcendental_literals(
 ) {
     let needed = guarded_transcendentals(program, stage, const_u32);
     if needed.contains(&true) {
-        u32_bits.extend([0, 1, SIGN_BIT, INF_BITS, INF_BITS << 1]);
+        u32_bits.extend([0, 1, SIGN_BIT, INF_BITS, INF_BITS << 1, MIN_NORMAL << 1]);
         f32_bits.extend([CANONICAL_QNAN, NEG_QNAN_BITS_F32]);
     }
     if needed[0] {
@@ -232,8 +234,6 @@ pub(in crate::spirv::emit_stage) struct GuardIds {
     pub(in crate::spirv::emit_stage) u32_type: u32,
     pub(in crate::spirv::emit_stage) bool_type: u32,
     pub(in crate::spirv::emit_stage) glsl: u32,
-    /// `u32` zero.
-    pub(in crate::spirv::emit_stage) zero: u32,
 }
 
 /// `f32 -> f32`: `v_log_f32`, `v_sqrt_f32` or `v_rsq_f32` of any input.
@@ -243,13 +243,16 @@ pub(in crate::spirv::emit_stage) struct GuardIds {
 /// result; what it computes for the other inputs is thrown away by a select.
 ///
 /// - Below zero, `-Inf` included: the negative quiet NaN.
-/// - `+0.0` and `-0.0`: `-Inf` for the logarithm, the infinity of the input's
-///   sign for the reciprocal root (AMD RDNA 2 ISA Reference Guide section
-///   12.8). The root of a zero is in range and keeps its sign.
+/// - A zero or a denormal, by its sign: `-Inf` for the logarithm, the infinity
+///   of that sign for the reciprocal root, the zero of that sign for the root
+///   (AMD RDNA 2 ISA Reference Guide section 12.8).
 /// - A NaN: the canonical quiet NaN.
 ///
-/// A denormal is left to the entry point's denormal mode. The tests of the bits
-/// are on integers, so they do not depend on `SignedZeroInfNanPreserve`.
+/// These three flush a denormal operand on the hardware, and Vulkan lets a
+/// device flush it here or keep it, `DenormFlushToZero` or not. So the bits
+/// decide, not `raw`, which is undefined for a flushed `Log2` or `InverseSqrt`
+/// operand. The tests are on integers, so they do not depend on
+/// `SignedZeroInfNanPreserve`.
 pub(in crate::spirv::emit_stage) fn guard_helper(
     writer: &mut Writer,
     function: u32,
@@ -265,7 +268,6 @@ pub(in crate::spirv::emit_stage) fn guard_helper(
         u32_type,
         bool_type,
         glsl,
-        zero,
     } = ids;
     writer.op(
         OP_FUNCTION,
@@ -305,21 +307,35 @@ pub(in crate::spirv::emit_stage) fn guard_helper(
         f32_type,
         &[negative, f32_constants[&NEG_QNAN_BITS_F32], raw],
     );
-    if glsl_op != GLSL_SQRT {
-        let is_zero = result(writer, OP_I_EQUAL, bool_type, &[unsigned, zero]);
-        let at_zero = if glsl_op == GLSL_LOG2 {
-            f32_constants[&NEG_INF_BITS_F32]
+    // Either zero or a denormal: all of the exponent is clear.
+    let tiny = result(
+        writer,
+        OP_U_LESS_THAN,
+        bool_type,
+        &[unsigned, u32_constants[&(MIN_NORMAL << 1)]],
+    );
+    let at_tiny = if glsl_op == GLSL_LOG2 {
+        f32_constants[&NEG_INF_BITS_F32]
+    } else {
+        let sign = result(
+            writer,
+            OP_BITWISE_AND,
+            u32_type,
+            &[bits, u32_constants[&SIGN_BIT]],
+        );
+        let signed = if glsl_op == GLSL_SQRT {
+            sign
         } else {
-            let signed = result(
+            result(
                 writer,
                 OP_BITWISE_OR,
                 u32_type,
-                &[bits, u32_constants[&INF_BITS]],
-            );
-            result(writer, OP_BITCAST, f32_type, &[signed])
+                &[sign, u32_constants[&INF_BITS]],
+            )
         };
-        out = result(writer, OP_SELECT, f32_type, &[is_zero, at_zero, out]);
-    }
+        result(writer, OP_BITCAST, f32_type, &[signed])
+    };
+    out = result(writer, OP_SELECT, f32_type, &[tiny, at_tiny, out]);
     let nan = result(
         writer,
         OP_U_GREATER_THAN,
@@ -447,8 +463,9 @@ pub(in crate::spirv::emit_stage) fn push_f64_transcendental_constants(
         INF_BITS_64,
         QNAN_BITS_64,
         NEG_QNAN_BITS_64,
+        MIN_NORMAL_64,
     ]);
-    f64_bits.push(1.0f64.to_bits());
+    f64_bits.extend([1.0f64.to_bits(), TWO_POW_537_BITS_64]);
 }
 
 impl StageEmit<'_> {
@@ -556,9 +573,38 @@ impl StageEmit<'_> {
             OP_LOGICAL_AND,
             &[self.bool_type, valid, fin_non_neg, not_zero],
         );
-        let safe_x = sel(writer, f64_ty, valid, x, fone);
-        let raw_f = writer.id();
+        let mut safe_x = sel(writer, f64_ty, valid, x, fone);
+        // The hardware keeps f64 denormals, and a device may flush them here,
+        // where `InverseSqrt` of the zero left over is undefined. A positive
+        // denormal is its bits, as an integer, times `2^-1074`: the root is
+        // taken of that integer, which no device flushes, and scaled after.
+        let denormal = (glsl_op == GLSL_INVERSE_SQRT)
+            .then(|| {
+                let min_normal = u64c(MIN_NORMAL_64)?;
+                let small = cmp(writer, OP_U_LESS_THAN, bits, min_normal);
+                let denormal = writer.id();
+                writer.op(OP_LOGICAL_AND, &[self.bool_type, denormal, small, not_zero]);
+                let integer = writer.id();
+                writer.op(OP_CONVERT_U_TO_F, &[f64_ty, integer, bits]);
+                safe_x = sel(writer, f64_ty, denormal, integer, safe_x);
+                Ok::<_, ShaderError>(denormal)
+            })
+            .transpose()?;
+        let mut raw_f = writer.id();
         writer.op(OP_EXT_INST, &[f64_ty, raw_f, self.glsl, glsl_op, safe_x]);
+        if let Some(denormal) = denormal {
+            let scale =
+                *self
+                    .f64_constants
+                    .get(&TWO_POW_537_BITS_64)
+                    .ok_or(ShaderError::Unsupported {
+                        offset,
+                        what: inst.name(),
+                    })?;
+            let scaled = writer.id();
+            writer.op(OP_FMUL, &[f64_ty, scaled, raw_f, scale]);
+            raw_f = sel(writer, f64_ty, denormal, scaled, raw_f);
+        }
         let raw = writer.id();
         writer.op(OP_BITCAST, &[self.u64_type, raw, raw_f]);
 

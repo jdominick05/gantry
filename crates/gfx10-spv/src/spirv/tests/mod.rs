@@ -1785,6 +1785,33 @@ pub(super) fn eval_mesh_group_subgroups(
     )
 }
 
+thread_local! {
+    /// Whether the evaluator flushes a denormal operand of `Log2`, `Sqrt` and
+    /// `InverseSqrt`, as a device may: both answers have to hold.
+    pub(super) static FLUSH_DENORMAL_OPERANDS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `x` as the device sees an operand: a denormal is its zero when flushing.
+fn operand_f32(bits: u64) -> f32 {
+    let x = f32::from_bits(bits as u32);
+    if x.is_subnormal() && FLUSH_DENORMAL_OPERANDS.get() {
+        0.0f32.copysign(x)
+    } else {
+        x
+    }
+}
+
+/// [`operand_f32`] for `f64`.
+fn operand_f64(bits: u64) -> f64 {
+    let x = f64::from_bits(bits);
+    if x.is_subnormal() && FLUSH_DENORMAL_OPERANDS.get() {
+        0.0f64.copysign(x)
+    } else {
+        x
+    }
+}
+
 fn eval_spirv_inner(
     words: &[u32],
     push: &[u32],
@@ -3492,7 +3519,7 @@ fn eval_spirv_inner(
                     }
                 }
                 112 => {
-                    let u = self.int_lane(locals, a[2], lane).0 as u32;
+                    let u = self.int_lane(locals, a[2], lane).0;
                     let width = self.width(ty);
                     if width == 64 {
                         Val::Int((u as f64).to_bits(), 64)
@@ -3899,24 +3926,24 @@ fn eval_spirv_inner(
                         Val::Int(u64::from(x.exp2().to_bits()), 32)
                     }
                     30 => {
-                        let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
+                        let x = operand_f32(self.int_lane(locals, a[4], lane).0);
                         Val::Int(u64::from(x.log2().to_bits()), 32)
                     }
                     31 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
+                            let x = operand_f64(self.int_lane(locals, a[4], lane).0);
                             Val::Int(x.sqrt().to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
+                            let x = operand_f32(self.int_lane(locals, a[4], lane).0);
                             Val::Int(u64::from(x.sqrt().to_bits()), 32)
                         }
                     }
                     32 => {
                         if self.width(ty) == 64 {
-                            let x = f64::from_bits(self.int_lane(locals, a[4], lane).0);
+                            let x = operand_f64(self.int_lane(locals, a[4], lane).0);
                             Val::Int((1.0f64 / x.sqrt()).to_bits(), 64)
                         } else {
-                            let x = f32::from_bits(self.int_lane(locals, a[4], lane).0 as u32);
+                            let x = operand_f32(self.int_lane(locals, a[4], lane).0);
                             Val::Int(u64::from((1.0f32 / x.sqrt()).to_bits()), 32)
                         }
                     }
