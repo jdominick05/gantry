@@ -79,20 +79,6 @@ fn def_has_all_lanes_active(program: &Program, stage: Stage, def: &Inst) -> bool
         && (!program.wave64 || entry_matches(Reg::S(crate::ir::EXEC + 1)))
 }
 
-fn f32_op_clamps_to_unit(name: &str) -> bool {
-    alu_spec(name).is_some_and(|spec| spec.result == Ty::F32)
-        || matches!(
-            name,
-            "v_mov_b32"
-                | "v_fmac_f32"
-                | "v_fmac_legacy_f32"
-                | "v_mac_f32"
-                | "v_fma_mix_f32"
-                | "v_dot2_f32_f16"
-                | "v_dot2c_f32_f16"
-        )
-}
-
 /// Whether `inst` (`v_log_f32`, `v_sqrt_f32`, or `v_rsq_f32`) has a statically
 /// proven in-range operand so bare `GLSL.std.450` is fully defined.
 pub(in crate::spirv::emit_stage) fn f32_transcendental_in_range(
@@ -154,22 +140,19 @@ pub(in crate::spirv::emit_stage) fn f32_transcendental_in_range(
     if neg {
         return false;
     }
-    if allow_zero {
-        if dv.clamp && f32_op_clamps_to_unit(def.name()) {
-            return true;
-        }
-        if dv.omod == 0
-            && matches!(
-                def.name(),
-                "v_cvt_f32_u32"
-                    | "v_cvt_f32_ubyte0"
-                    | "v_cvt_f32_ubyte1"
-                    | "v_cvt_f32_ubyte2"
-                    | "v_cvt_f32_ubyte3"
-            )
-        {
-            return true;
-        }
+    // Not a clamped result: a clamp to [0, 1] keeps a denormal.
+    if allow_zero
+        && dv.omod == 0
+        && matches!(
+            def.name(),
+            "v_cvt_f32_u32"
+                | "v_cvt_f32_ubyte0"
+                | "v_cvt_f32_ubyte1"
+                | "v_cvt_f32_ubyte2"
+                | "v_cvt_f32_ubyte3"
+        )
+    {
+        return true;
     }
     if def.name() == "v_max_f32" && dv.omod == 0 {
         // `NMax(x, c)` with a finite normal positive constant `c` is always

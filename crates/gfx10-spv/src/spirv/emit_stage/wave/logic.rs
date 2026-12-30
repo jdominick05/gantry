@@ -1,5 +1,6 @@
 //! Wave mask moves, bitwise mask/64-bit logic, and whole-quad-mode (`s_wqm`) lowering.
 use super::*;
+use crate::spirv::exec::{every_lane, known_mask_dword, known_mask_pair};
 
 impl StageEmit<'_> {
     pub(in crate::spirv::emit_stage) fn wave_move_mask(
@@ -609,38 +610,27 @@ impl StageEmit<'_> {
                         what: "wave64 wqm b32",
                     });
                 }
-                let folded = if dwords == 1 {
-                    match *src {
-                        Operand::Const(128) => Some(false),
-                        Operand::Const(193) => Some(true),
-                        _ => None,
-                    }
+                // What `integer_mask_use` takes for known: it declares no lane id for that.
+                let known = if dwords == 1 {
+                    known_mask_dword(inst, src, self.scalar_const_u32).map(|bits| (bits, bits))
                 } else {
-                    crate::spirv::wide::inline_int64(src).and_then(|(lo, hi)| {
-                        if self.program.wave64 {
-                            if lo == 0 && hi == 0 {
-                                Some(false)
-                            } else if lo == u32::MAX && hi == u32::MAX {
-                                Some(true)
-                            } else {
-                                None
-                            }
-                        } else if lo == 0 {
-                            Some(false)
-                        } else if lo == u32::MAX {
-                            Some(true)
-                        } else {
-                            None
-                        }
-                    })
+                    known_mask_pair(inst, src, self.scalar_const_u32)
                 };
-                if let Some(is_true) = folded {
+                if let Some((lo, hi)) = known
+                    && let Some(is_true) = every_lane(lo, hi, self.program.wave64)
+                {
                     let bool_id = if is_true { self.true_id } else { self.false_id };
                     if let Some(&(_, scc)) = inst.writes.iter().find(|(reg, _)| *reg == Reg::Scc)
                         && self.live.contains(&scc)
                     {
                         let flag = self.slot(scc, off)?;
-                        w.op(OP_COPY_OBJECT, &[self.bool_type, flag, bool_id]);
+                        // `D != 0`, over both dwords also in wave32.
+                        let any = if lo | hi != 0 {
+                            self.true_id
+                        } else {
+                            self.false_id
+                        };
+                        w.op(OP_COPY_OBJECT, &[self.bool_type, flag, any]);
                         def.insert(scc);
                     }
                     for &(reg, val) in &inst.writes {

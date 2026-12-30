@@ -3,6 +3,10 @@
 //! The declarations of a module are made from a scan of its instructions, so an emitter that
 //! takes an optional type, constant or helper for granted only fails when nothing else in the
 //! program has declared it. A program that holds one instruction finds that.
+//!
+//! An instruction whose results nothing reads is left out of the module when it does nothing
+//! else. So each one is emitted three times: with nothing after it, which declares nothing
+//! further, and with its results read as data and as masks.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -106,11 +110,50 @@ const fn variant(stage: Stage, wave64: bool, other: bool) -> Variant {
     }
 }
 
+/// What reads the results of the instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reads {
+    Nothing,
+    Data,
+    Masks,
+}
+
+/// The vector register that collects the results.
+const RESULT: u32 = 31;
+
+/// The instructions that fold everything `instruction` writes into v31. An SGPR is moved as a
+/// dword, or selects as a mask.
+fn read_results(writes: &[Reg], reads: Reads) -> Vec<u32> {
+    let mut words = vec![0x7E00_0200 | RESULT << 17 | 128]; // `v_mov_b32 v31, 0`
+    // `v_xor_b32 v31, source, v31`
+    let fold = |source: u32| 0x1D << 25 | RESULT << 17 | RESULT << 9 | source;
+    // SCC first: nothing here writes it.
+    if writes.contains(&Reg::Scc) {
+        words.extend([0x851E_8081, fold(30)]); // `s_cselect_b32 s30, 1, 0`
+    }
+    for &write in writes {
+        match write {
+            Reg::V(register) => words.push(fold(256 + u32::from(register))),
+            Reg::S(register) if crate::spirv::is_exec_reg(write) || register == crate::ir::M0 => {}
+            Reg::S(register) if reads == Reads::Data => words.push(fold(u32::from(register))),
+            Reg::S(register) => words.extend([
+                // `v_cndmask_b32_e64 v30, v24, v25, register`
+                0xD501_001E,
+                (256 + 24) | (256 + 25) << 9 | u32::from(register) << 18,
+                fold(256 + 30),
+            ]),
+            _ => {}
+        }
+    }
+    words
+}
+
 /// LDS for the stages that have it, so that `ds_*` is emitted and not refused.
 const LDS_BYTES: u32 = 4096;
 
-/// The words of the whole program around `instruction`.
-fn surround(variant: Variant, instruction: &[u32]) -> Vec<u32> {
+/// The words of the whole program around `instruction`, and the byte offset of `instruction`.
+/// `after` leaves the results in v31, which the stage then puts out.
+fn surround(variant: Variant, instruction: &[u32], after: &[u32]) -> (Vec<u32>, usize) {
     let mut words = Vec::new();
     if matches!(variant.stage, Stage::Mesh) {
         // `s_mov_b32 m0, s2`, `GS_ALLOC_REQ` and `v_mbcnt_lo_u32_b32 v1`.
@@ -129,13 +172,35 @@ fn surround(variant: Variant, instruction: &[u32]) -> Vec<u32> {
     // `s_cmp_eq_u32 s12, s12` and five `s_mov_b32`.
     words.extend([0xBF06_0C0C, 0xBE94_030C, 0xBE95_030D]);
     words.extend([0xBEEA_030C, 0xBEEB_030D, 0xBEFC_0380]);
+    let offset = words.len() * 4;
     words.extend(instruction);
-    if matches!(variant.stage, Stage::Mesh) {
+    words.extend(after);
+    let result = RESULT * 0x0101_0101;
+    match variant.stage {
         // `pos0`, then one primitive's connectivity.
-        words.extend([0xF800_00CF, 0x0302_0100, 0xF800_0141, 0x0000_000E]);
+        Stage::Mesh => {
+            let position = if after.is_empty() {
+                0x0302_0100
+            } else {
+                result
+            };
+            words.extend([0xF800_00CF, position, 0xF800_0141, 0x0000_000E]);
+        }
+        _ if after.is_empty() => {}
+        // `ds_write_b32 v0, v31`, `exp pos0` and `exp mrt0`.
+        Stage::Compute => words.extend([0xD834_0000, RESULT << 8]),
+        Stage::Vertex => words.extend([0xF800_08CF, result]),
+        Stage::Fragment => words.extend([0xF800_180F, result]),
     }
     words.push(0xBF81_0000);
-    words
+    (words, offset)
+}
+
+fn build(variant: Variant, instruction: &[u32], after: &[u32]) -> Option<(Program, usize)> {
+    let (words, offset) = surround(variant, instruction, after);
+    let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let program = crate::ir::build(&code, variant.wave64, 256).ok()?;
+    Some((program, offset))
 }
 
 fn emits(variant: Variant, program: &Program) -> Result<(), ShaderError> {
@@ -184,38 +249,66 @@ fn emits(variant: Variant, program: &Program) -> Result<(), ShaderError> {
 fn sweep(variant: Variant, images: bool) {
     let mut panics = std::collections::BTreeMap::new();
     let mut wrong_errors = std::collections::BTreeMap::new();
-    let mut emitted = 0u32;
     let forms = forms()
         .into_iter()
         .filter(|(encoding, ..)| (*encoding == "mimg") == images);
-    for (encoding, opcode, instruction) in forms {
-        let words = surround(variant, &instruction);
-        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let mut emitted = [0u32; 3];
+    for (encoding, opcode, mut instruction) in forms {
+        let mut alone = build(variant, &instruction, &[]);
+        if alone.is_none() {
+            // It took `s_endpgm` for its literal.
+            instruction.push(0);
+            alone = build(variant, &instruction, &[]);
+        }
         // An opcode that this form does not have does not decode.
-        let Ok(program) = crate::ir::build(&code, variant.wave64, 256) else {
+        let Some((alone, offset)) = alone else {
             continue;
         };
-        match catch_unwind(AssertUnwindSafe(|| emits(variant, &program))) {
-            Ok(Ok(())) => emitted += 1,
-            // A refusal names what is not supported; any other error is a bug.
-            Ok(Err(ShaderError::Unsupported { .. })) => {}
-            Ok(Err(error)) => {
-                wrong_errors
-                    .entry(format!("{encoding} {opcode:#x}: {error}"))
-                    .or_insert(instruction);
+        let mut writes = Vec::new();
+        for inst in alone.blocks.iter().flat_map(|block| &block.insts) {
+            if inst.machine.offset == offset {
+                writes.extend(inst.writes.iter().map(|&(reg, _)| reg));
             }
-            Err(payload) => {
-                let message = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("panic");
-                panics
-                    .entry(format!("{encoding} {opcode:#x}: {message}"))
-                    .or_insert(instruction);
+        }
+        for reads in [Reads::Nothing, Reads::Data, Reads::Masks] {
+            let read;
+            let program = match reads {
+                Reads::Nothing => &alone,
+                _ if writes.is_empty() => continue,
+                Reads::Masks if !writes.iter().any(|reg| matches!(reg, Reg::S(_))) => continue,
+                _ => {
+                    let after = read_results(&writes, reads);
+                    let Some((program, _)) = build(variant, &instruction, &after) else {
+                        continue;
+                    };
+                    read = program;
+                    &read
+                }
+            };
+            let case = format!("{encoding} {opcode:#x}, {reads:?} read");
+            match catch_unwind(AssertUnwindSafe(|| emits(variant, program))) {
+                Ok(Ok(())) => emitted[reads as usize] += 1,
+                // A refusal names what is not supported; any other error is a bug.
+                Ok(Err(ShaderError::Unsupported { .. })) => {}
+                Ok(Err(error)) => {
+                    wrong_errors
+                        .entry(format!("{case}: {error}"))
+                        .or_insert(instruction.clone());
+                }
+                Err(payload) => {
+                    let message = payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied())
+                        .unwrap_or("panic");
+                    panics
+                        .entry(format!("{case}: {message}"))
+                        .or_insert(instruction.clone());
+                }
             }
         }
     }
+    println!("modules with nothing, data and masks read: {emitted:?}");
     assert!(panics.is_empty(), "{} panics: {panics:#x?}", panics.len());
     assert!(
         wrong_errors.is_empty(),
@@ -223,8 +316,8 @@ fn sweep(variant: Variant, images: bool) {
         wrong_errors.len()
     );
     assert!(
-        emitted > 300,
-        "only {emitted} modules: the programs are wrong"
+        emitted[0] > 300 && emitted[1] > 300 && (images || emitted[2] > 50),
+        "only {emitted:?} modules: the programs are wrong"
     );
 }
 

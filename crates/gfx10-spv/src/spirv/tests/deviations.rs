@@ -438,7 +438,7 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
     );
 
     // 2. Proven in-range f32 operands: constant 4.0, v_cvt_f32_u32 (for sqrt),
-    //    clamped f32 (for sqrt), v_max_f32(x, 1.0) (for rsq & log).
+    //    v_max_f32(x, 1.0) (for rsq & log).
     let mut proven = vec![
         vop1(1, 1, 2),
         vop1(0x33, 4, 0xF6),    // v_sqrt_f32 v4, 4.0 -> 2.0
@@ -501,6 +501,27 @@ fn in_range_transcendentals_emit_zero_extra_guard_selects() {
         u64::from(got64[4]) | (u64::from(got64[5]) << 32),
         0.25f64.to_bits()
     );
+}
+
+#[test]
+fn the_root_of_a_clamped_denormal_is_zero() {
+    // The clamp to [0, 1] keeps a denormal, so it proves nothing for the root.
+    let mut w = vec![vop1(1, 1, 2)];
+    w.extend(vop3(0x181, 2, V + 1, 0, 0, 0, 0, 1, 0)); // v_mov_b32_e64 v2, v1 clamp
+    w.push(vop1(0x33, 4, V + 2)); // v_sqrt_f32 v4, v2
+    w.extend(store(4, 0));
+    w.push(S_ENDPGM);
+    let module = emit_w("sqrt_f32_clamped", &w, false, 3);
+    for (input, root) in [
+        (0x0000_0001, 0.0f32),
+        (0x007F_FFFF, 0.0),
+        (0.25f32.to_bits(), 0.5),
+        (4.0f32.to_bits(), 1.0),
+        ((-4.0f32).to_bits(), 0.0),
+    ] {
+        let got = run(&module, &[input], 1);
+        assert_eq!(got[0], root.to_bits(), "sqrt(clamp({input:#010x}))");
+    }
 }
 
 #[test]
