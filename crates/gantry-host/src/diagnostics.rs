@@ -82,6 +82,8 @@ pub struct RequiredCapabilities {
     pub dynamic_rendering: bool,
     /// `VkPhysicalDeviceVulkan13Features::synchronization2`.
     pub synchronization2: bool,
+    /// `VkPhysicalDeviceVulkan13Features::shaderIntegerDotProduct`.
+    pub shader_integer_dot_product: bool,
     /// `VkPhysicalDeviceVulkan12Features::timelineSemaphore`.
     pub timeline_semaphore: bool,
     /// `VkPhysicalDeviceVulkan12Features::bufferDeviceAddress`.
@@ -108,6 +110,7 @@ impl RequiredCapabilities {
             api_version,
             dynamic_rendering: vulkan13.dynamic_rendering == vk::TRUE,
             synchronization2: vulkan13.synchronization2 == vk::TRUE,
+            shader_integer_dot_product: vulkan13.shader_integer_dot_product == vk::TRUE,
             timeline_semaphore: vulkan12.timeline_semaphore == vk::TRUE,
             buffer_device_address: vulkan12.buffer_device_address == vk::TRUE,
         }
@@ -135,6 +138,7 @@ impl RequiredCapabilities {
                 .detail("SPIR-V 1.6 requires Vulkan 1.3"),
             Capability::required("dynamicRendering", self.dynamic_rendering),
             Capability::required("synchronization2", self.synchronization2),
+            Capability::required("shaderIntegerDotProduct", self.shader_integer_dot_product),
             Capability::required("timelineSemaphore", self.timeline_semaphore),
             Capability::required("bufferDeviceAddress", self.buffer_device_address),
         ]
@@ -226,6 +230,7 @@ mod tests {
             vec![
                 "dynamicRendering",
                 "synchronization2",
+                "shaderIntegerDotProduct",
                 "timelineSemaphore",
                 "bufferDeviceAddress",
             ]
@@ -234,6 +239,7 @@ mod tests {
         v12.timeline_semaphore = vk::TRUE;
         v12.buffer_device_address = vk::TRUE;
         v13.dynamic_rendering = vk::TRUE;
+        v13.shader_integer_dot_product = vk::TRUE;
         assert_eq!(
             RequiredCapabilities::from_vulkan(api, &v12, &v13).missing(),
             vec!["synchronization2"]
@@ -260,6 +266,7 @@ mod tests {
                 "spirv_1_6",
                 "dynamicRendering",
                 "synchronization2",
+                "shaderIntegerDotProduct",
                 "timelineSemaphore",
                 "bufferDeviceAddress",
             ]

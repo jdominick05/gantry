@@ -69,7 +69,9 @@ pub(super) enum WideOp {
         exec: bool,
     },
     Scalar(Scalar64),
-    /// Vector 64-bit shift (`v_lshlrev_b64` -> `OP_SHIFT_LEFT_LOGICAL = 196`).
+    /// Vector 64-bit shift with the amount first: `v_lshlrev_b64` is
+    /// `OP_SHIFT_LEFT_LOGICAL` (196), `v_lshrrev_b64`
+    /// `OP_SHIFT_RIGHT_LOGICAL` (194).
     VecShift64(u32),
 }
 
@@ -92,6 +94,7 @@ pub(super) fn wide_op(name: &str) -> Option<WideOp> {
         "s_flbit_i32_b64" => return scalar(Scalar64::Flbit { signed: false }),
         "s_flbit_i32_i64" => return scalar(Scalar64::Flbit { signed: true }),
         "v_lshlrev_b64" => return Some(WideOp::VecShift64(196)),
+        "v_lshrrev_b64" => return Some(WideOp::VecShift64(194)),
         _ => {}
     }
     let (exec, rest) = if let Some(rest) = name.strip_prefix("v_cmpx_") {

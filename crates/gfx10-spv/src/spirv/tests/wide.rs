@@ -1758,6 +1758,87 @@ fn scalar_cselect_b64_of_wave_masks_selects_on_scc() {
 }
 
 #[test]
+fn v_lshrrev_b64_matches_rdna2_across_shifts_and_exec() {
+    let store_pair = |w: &mut Vec<u32>, idx: u32| {
+        w.extend([vop1(1, 10, 0x80)]);
+        w.extend(store(10, 4, 4 * idx));
+        w.extend(store(10, 5, 4 * (idx + 1)));
+    };
+    // A VGPR amount, an SGPR pair as the value, and inline amounts 0, -1
+    // (63), 31 and 32.
+    let mut w = vec![
+        vop1(1, 1, 4), // v1 = s4 (shift amount)
+        vop1(1, 2, 2), // v2 = s2 (lo)
+        vop1(1, 3, 3), // v3 = s3 (hi)
+    ];
+    let forms = [
+        [V + 1, V + 2, 0],
+        [V + 1, 2, 0],
+        [0x80, V + 2, 0],
+        [0xC1, V + 2, 0],
+        [0x9F, V + 2, 0],
+        [0xA0, V + 2, 0],
+    ];
+    for (i, src) in (0..).zip(forms) {
+        w.extend(vop3(0x300, 4, 0, src));
+        store_pair(&mut w, 2 * i);
+    }
+    w.push(S_ENDPGM);
+    let module = emit("v_lshrrev_b64_scalar", &w, 5);
+    let val: u64 = 0x89AB_CDEF_0123_4567;
+    for shift in [0u32, 1, 31, 32, 33, 63, 64, 65, 96, u32::MAX] {
+        let got = run(&module, &[val as u32, (val >> 32) as u32, shift], 12);
+        for (i, amount) in [shift, shift, 0, 63, 31, 32].into_iter().enumerate() {
+            let shifted = val >> (amount & 63);
+            assert_eq!(
+                (got[2 * i], got[2 * i + 1]),
+                (shifted as u32, (shifted >> 32) as u32),
+                "shift={shift} form={i}"
+            );
+        }
+    }
+
+    // Lane 1 is off and keeps (0x1111_1111, 0x2222_2222).
+    let [ex0, ex1] = vop3(0x300, 4, 0, [0x90, V + 2, 0]); // shift by 16
+    let exec_words = [
+        vop1(1, 2, 0xFF),
+        0x1234_5678,
+        vop1(1, 3, 0xFF),
+        0x9ABC_DEF0,
+        vop1(1, 4, 0xFF),
+        0x1111_1111,
+        vop1(1, 5, 0xFF),
+        0x2222_2222,
+        vopc(0xC2, 0x80, 0), // v_cmp_eq_u32 vcc, 0, v0
+        0xBE8C_246A,         // s_and_saveexec_b64 s[12:13], vcc
+        ex0,
+        ex1,
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x3402_0083, // v_lshlrev_b32 v1, 3, v0 (8 * lane)
+        store(1, 4, 0)[0],
+        store(1, 4, 0)[1],
+        store(1, 5, 4)[0],
+        store(1, 5, 4)[1],
+        S_ENDPGM,
+    ];
+    let program = build(&exec_words, false);
+    let module = emit_compute(&program, &thread_id_io(&program), 2, [2, 1, 1]).expect("emit");
+    dump_module("v_lshrrev_b64_exec", &module.words);
+    let mut mem = std::collections::BTreeMap::new();
+    eval_spirv_wave(
+        &module.words,
+        &[OUT as u32, (OUT >> 32) as u32],
+        2,
+        &mut mem,
+    );
+    let shifted = 0x9ABC_DEF0_1234_5678u64 >> 16;
+    assert_eq!(mem[&OUT], shifted as u32);
+    assert_eq!(mem[&(OUT + 4)], (shifted >> 32) as u32);
+    assert_eq!(mem[&(OUT + 8)], 0x1111_1111);
+    assert_eq!(mem[&(OUT + 12)], 0x2222_2222);
+}
+
+#[test]
 fn v_lshlrev_b64_matches_rdna2_across_shifts_overlaps_and_exec() {
     let store_pair = |w: &mut Vec<u32>, vreg: u32, idx: u32| {
         w.extend([vop1(1, 10, 0x80)]);
