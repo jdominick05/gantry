@@ -74,7 +74,7 @@ fn decoded_addr_dwords(opcode: u32, dim: u32, a16: bool) -> (String, u8, u8) {
         mimg_word1(0, 0, 0, a16),
     ];
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let inst = decode(&bytes).expect("decode MIMG");
+    let inst = decode(&bytes).expect("decode MIMG").remove(0);
     let Fields::Image { data, addr, .. } = inst.fields() else {
         panic!("expected Fields::Image for {opcode:#x}");
     };

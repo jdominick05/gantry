@@ -303,7 +303,7 @@ fn unsupported_mimg_opcodes_and_modifiers_refused_by_name() {
             mimg_word1(8, 0, 0, false) | if d16 { 1 << 31 } else { 0 },
         ];
         let bytes: Vec<u8> = pair.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let inst = decode(&bytes).expect("decode image_msaa_load");
+        let inst = decode(&bytes).expect("decode image_msaa_load").remove(0);
         assert_eq!(inst.name, "image_msaa_load");
         let Fields::Image {
             data: Operand::Vector { dwords, .. },
@@ -322,7 +322,7 @@ fn unsupported_mimg_opcodes_and_modifiers_refused_by_name() {
     ];
     let g4h_bytes: Vec<u8> = g4h_pair.iter().flat_map(|w| w.to_le_bytes()).collect();
     assert_eq!(
-        decode(&g4h_bytes).expect("decode gather4h").name,
+        decode(&g4h_bytes).expect("decode gather4h")[0].name,
         "image_gather4h"
     );
 

@@ -63,7 +63,7 @@ fn all_24_cd_and_g16_opcodes_decode_and_emit_across_dims_and_stages() {
             mimg_word1(20, 0, 0, false) | (2 << 21),
         ];
         let bytes: Vec<u8> = sample_pair.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let decoded = decode(&bytes).expect("decode MIMG");
+        let decoded = decode(&bytes).expect("decode MIMG").remove(0);
         assert_eq!(decoded.name, expected_name, "opcode {opcode:#x}");
 
         // Emit on every legal dimension in Compute, Vertex, and Fragment.
