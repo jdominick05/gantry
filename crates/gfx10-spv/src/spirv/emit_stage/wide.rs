@@ -455,13 +455,21 @@ impl StageEmit<'_> {
         offset: usize,
     ) -> Result<u32, ShaderError> {
         let _ = writer;
+        // What the analysis says of the upper lanes, and the zero of `Approximate`, are not
+        // the bits of a mask that was written on its own.
+        let lone = self.may_be_lone_mask(value);
+        let approximate = self.helper_lane_policy == HelperLanePolicy::Approximate;
         match self.unlaunched_masks.wave32_upper.get(&value) {
-            Some(UnlaunchedBits::Zero) => Ok(self.zero),
-            Some(UnlaunchedBits::AllOnes) => self.constant(Ty::U32, u32::MAX, offset),
-            _ if self.helper_lane_policy == HelperLanePolicy::Approximate => Ok(self.zero),
-            _ => Err(ShaderError::Unsupported {
+            Some(UnlaunchedBits::Zero) if !lone => Ok(self.zero),
+            Some(UnlaunchedBits::AllOnes) if !lone => self.constant(Ty::U32, u32::MAX, offset),
+            _ if approximate && !lone => Ok(self.zero),
+            Some(UnlaunchedBits::Unknown) | None if !approximate => Err(ShaderError::Unsupported {
                 offset,
                 what: "unlaunched mask bits",
+            }),
+            _ => Err(ShaderError::Unsupported {
+                offset,
+                what: "raw mask read",
             }),
         }
     }
@@ -484,6 +492,127 @@ impl StageEmit<'_> {
                 what: "unlaunched mask bits",
             }),
         }
+    }
+
+    /// Whether some way to `value`, and whether every way, is a 32-bit write of its register
+    /// alone, so that it is a whole mask and not the high half of a 64-bit write. Phis are
+    /// followed. Wave64 tells the halves apart by the register, so this is wave32 only.
+    fn lone_mask_ways(&self, value: Value) -> (bool, bool) {
+        if self.program.wave64 {
+            return (false, false);
+        }
+        let (mut lone, mut other) = (false, false);
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![Some(value)];
+        while let Some(next) = pending.pop() {
+            let Some(value) = next else {
+                other = true;
+                continue;
+            };
+            if !seen.insert(value) {
+                continue;
+            }
+            let mut defined_here = false;
+            for (bi, block) in self.program.blocks.iter().enumerate() {
+                for phi in block.phis.iter().filter(|phi| phi.value == value) {
+                    defined_here = true;
+                    pending.extend(self.program.phi_sources(bi, phi));
+                }
+                for inst in &block.insts {
+                    let Some(&(Reg::S(register), _)) =
+                        inst.writes.iter().find(|&&(_, out)| out == value)
+                    else {
+                        continue;
+                    };
+                    defined_here = true;
+                    let pair = register % 2 == 1
+                        && inst
+                            .writes
+                            .iter()
+                            .any(|&(reg, _)| reg == Reg::S(register - 1));
+                    if pair || self.mask_high.contains(&value) {
+                        other = true;
+                    } else {
+                        lone = true;
+                    }
+                }
+            }
+            other |= !defined_here;
+        }
+        (lone, lone && !other)
+    }
+
+    /// Whether `value` was written to `vcc_hi` on its own on every way to it.
+    pub(in crate::spirv::emit_stage) fn is_lone_vcc_hi(&self, value: Value) -> bool {
+        self.lone_mask_ways(value).1
+    }
+
+    /// Whether `value`, read as the upper lanes of a pair, may instead be a mask that a
+    /// 32-bit write left in the high register on its own.
+    pub(in crate::spirv::emit_stage) fn may_be_lone_mask(&self, value: Value) -> bool {
+        !self.mask_high.contains(&value) && self.lone_mask_ways(value).0
+    }
+
+    /// Whether the program writes `value`, so that it is not one that the launch left.
+    fn is_written_here(&self, value: Value) -> bool {
+        self.program.blocks.iter().any(|block| {
+            block.phis.iter().any(|phi| phi.value == value)
+                || block
+                    .insts
+                    .iter()
+                    .any(|inst| inst.writes.iter().any(|&(_, out)| out == value))
+        })
+    }
+
+    /// Under `Approximate` the upper dword of a wave32 mask reads as zero. That stands for
+    /// lanes the wave does not have, not for a value that a 32-bit write left in the high
+    /// register: a mask of its own, or an integer beside a mask that is not known to be 0.
+    /// A 64-bit mask operation that takes such a pair is refused.
+    pub(super) fn check_lone_high_sources(&self, inst: &Inst) -> Result<(), ShaderError> {
+        let name = inst.name();
+        let mask_op = matches!(
+            name,
+            "s_mov_b64"
+                | "s_cmov_b64"
+                | "s_cselect_b64"
+                | "s_not_b64"
+                | "s_wqm_b64"
+                | "s_and_b64"
+                | "s_or_b64"
+                | "s_xor_b64"
+                | "s_andn2_b64"
+                | "s_orn2_b64"
+                | "s_nand_b64"
+                | "s_nor_b64"
+                | "s_xnor_b64"
+        ) || name.ends_with("_saveexec_b64")
+            || name.ends_with("_wrexec_b64");
+        if !mask_op
+            || self.program.wave64
+            || self.helper_lane_policy != HelperLanePolicy::Approximate
+        {
+            return Ok(());
+        }
+        for operand in operands(inst) {
+            if let Operand::Scalar { code, dwords: 2 } = *operand
+                && !is_exec_reg(Reg::S(code))
+                && let Some(high) = code.checked_add(1).and_then(|c| inst.read(Reg::S(c)))
+                && if self.ty(high) == Ty::Bool {
+                    self.may_be_lone_mask(high)
+                } else {
+                    inst.read(Reg::S(code))
+                        .is_some_and(|low| self.ty(low) == Ty::Bool)
+                        && self.is_written_here(high)
+                        && self.const_u32.get(&high) != Some(&0)
+                }
+            {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "raw mask read",
+                });
+            }
+        }
+        Ok(())
     }
 
     /// The source of a 64-bit bit scan as `(lo, hi)` dwords. Both dwords of
@@ -669,7 +798,9 @@ impl StageEmit<'_> {
             }
             (low_ty, Ty::Bool) => {
                 let lo = self.coerce(writer, self.slot(low, offset)?, low_ty, Ty::U32);
-                let hi = if self.mask_high.contains(&high) {
+                let pair_half = self.mask_high.contains(&high)
+                    || high_code == crate::ir::VCC + 1 && !self.is_lone_vcc_hi(high);
+                let hi = if pair_half {
                     if self.program.wave64 {
                         self.check_partial_unlaunched(high, offset)?;
                         let hi_mask =

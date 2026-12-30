@@ -222,6 +222,31 @@ fn mode_rtz_bracket_around_pk_add_is_refused() {
 }
 
 #[test]
+fn mode_rtz_bracket_around_a_scaled_double_min_or_max_is_refused() {
+    // A bare `v_min_f64` / `v_max_f64` returns an operand; with `omod` the
+    // product rounds under `FP_ROUND[3:2]`.
+    for op in [0x166u32, 0x167] {
+        let bracket = |omod: u8| {
+            let mut w = Vec::new();
+            mov_lit(&mut w, 1, 0);
+            mov_lit(&mut w, 2, 0x3FF0_0000);
+            w.extend(setreg_imm(HWREG_MODE, 2, 2, 3)); // RTZ
+            w.extend(vop3(op, 4, 257, 257, 0, 0, 0, false, omod, 0));
+            store_v(&mut w, 4, 0);
+            store_v(&mut w, 5, 1);
+            w.push(0xBF81_0000);
+            w
+        };
+        assert_eq!(
+            run_words(&format!("setreg_rtz_minmax_f64_{op:x}"), &bracket(0), 2),
+            [0, 0x3FF0_0000],
+            "op={op:#x}"
+        );
+        refusal("fp round mode", &bracket(1));
+    }
+}
+
+#[test]
 fn mode_rtz_bracket_around_min_with_omod_is_refused() {
     // A bare `v_min_f16` is an exact selection and runs under RTZ; the same
     // opcode with `omod` (scale by 2) rounds its result to half, so the

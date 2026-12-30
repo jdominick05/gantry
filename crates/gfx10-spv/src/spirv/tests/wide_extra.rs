@@ -392,3 +392,42 @@ fn mask_source_bitcmp64_bcnt0_ff0_and_quadmask_in_wave64() {
         "{refused:?}"
     );
 }
+
+#[test]
+fn bitcmp64_and_quadmask_of_an_integer_low_and_a_mask_high_dword_in_wave32() {
+    // Only the ballot of the high dword needs a declaration here: nothing else in the program
+    // asks for one. Lane 4 is set in s3, so bit 36 of the pair and bit 9 of its quads.
+    for (bit, name) in [(0x0fu32, "bitcmp1"), (0x0e, "bitcmp0")] {
+        let mut w = vec![
+            0xD4C2_0003,
+            0x0002_0084,             // v_cmp_eq_u32 s3, 4, v0
+            sop1(0x03, 2, 0x80),     // s_mov_b32 s2, 0
+            sopc(bit, 2, 0x80 + 36), // s_bitcmp{1,0}_b64 s[2:3], 36
+            sop2(0x0a, 10, 0x81, 0x80),
+        ];
+        w.extend(store_sgpr(10, 0));
+        w.push(S_ENDPGM);
+        let program = build(&w, false);
+        let module =
+            emit_compute(&program, &thread_id_io(&program), 2, [32, 1, 1]).expect("emit bitcmp");
+        let mut mem = std::collections::BTreeMap::new();
+        let push = [OUT as u32, (OUT >> 32) as u32];
+        eval_spirv_wave(&module.words, &push, 32, &mut mem);
+        assert_eq!(mem[&OUT], u32::from(name == "bitcmp1"), "{name}");
+    }
+    let mut w = vec![
+        0xD4C2_0003,
+        0x0002_0084,         // v_cmp_eq_u32 s3, 4, v0
+        sop1(0x03, 2, 0x80), // s_mov_b32 s2, 0
+        sop1(0x2d, 8, 2),    // s_quadmask_b64 s[8:9], s[2:3]
+    ];
+    w.extend(store_sgpr(8, 0));
+    w.push(S_ENDPGM);
+    let program = build(&w, false);
+    let module =
+        emit_compute(&program, &thread_id_io(&program), 2, [32, 1, 1]).expect("emit quadmask");
+    let mut mem = std::collections::BTreeMap::new();
+    let push = [OUT as u32, (OUT >> 32) as u32];
+    eval_spirv_wave(&module.words, &push, 32, &mut mem);
+    assert_eq!(mem[&OUT], 1 << 9, "quadmask");
+}

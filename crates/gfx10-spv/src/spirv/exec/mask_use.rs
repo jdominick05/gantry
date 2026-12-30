@@ -4,7 +4,8 @@ use super::queries::{has_split_wave64_exec, program_uses_exec, saveexec_op};
 use super::{is_exec_reg, is_vcc_reg};
 use crate::gfx10::Operand;
 use crate::ir::{Inst, Program, Reg, Value};
-use std::collections::HashSet;
+use crate::spirv::wqm::{WqmMode, wqm_mode};
+use std::collections::{HashMap, HashSet};
 
 /// Whether the program uses an integer 64-bit pair (or an inline integer
 /// constant) as a wave mask, or joins a mask dword with an integer dword at
@@ -20,6 +21,61 @@ use std::collections::HashSet;
 pub(in crate::spirv) struct IntegerMaskUse {
     pub(in crate::spirv) lane: bool,
     pub(in crate::spirv) ballot: bool,
+}
+
+/// The bits of a one-dword mask source that are known when the module is made: a constant, a
+/// literal, NULL, or an ordinary SGPR that `const_u32` knows.
+pub(in crate::spirv) fn known_mask_dword(
+    inst: &Inst,
+    operand: &Operand,
+    const_u32: &HashMap<Value, u32>,
+) -> Option<u32> {
+    super::inline_bits(operand).or_else(|| match *operand {
+        Operand::Literal(bits) => Some(bits),
+        Operand::Scalar {
+            code: crate::gfx10::NULL,
+            ..
+        } => Some(0),
+        Operand::Scalar { code, .. }
+            if !is_exec_reg(Reg::S(code)) && !is_vcc_reg(Reg::S(code)) && code != crate::ir::M0 =>
+        {
+            inst.read(Reg::S(code))
+                .and_then(|v| const_u32.get(&v).copied())
+        }
+        _ => None,
+    })
+}
+
+/// [`known_mask_dword`] for a pair: its low and its high dword.
+pub(in crate::spirv) fn known_mask_pair(
+    inst: &Inst,
+    operand: &Operand,
+    const_u32: &HashMap<Value, u32>,
+) -> Option<(u32, u32)> {
+    super::wide::inline_int64(operand).or_else(|| match *operand {
+        Operand::Literal(bits) => Some((bits, 0)),
+        Operand::Scalar { code, dwords: 2 }
+            if code % 2 == 0 && !is_exec_reg(Reg::S(code)) && !is_vcc_reg(Reg::S(code)) =>
+        {
+            let dword = |code: Option<u8>| {
+                code.and_then(|c| inst.read(Reg::S(c)))
+                    .and_then(|v| const_u32.get(&v).copied())
+            };
+            dword(Some(code)).zip(dword(code.checked_add(1)))
+        }
+        _ => None,
+    })
+}
+
+/// The boolean that a mask of these bits is in every lane, if it is the same in all of them.
+pub(in crate::spirv) const fn every_lane(lo: u32, hi: u32, wave64: bool) -> Option<bool> {
+    match (lo, hi) {
+        (0, 0) => Some(false),
+        (u32::MAX, u32::MAX) => Some(true),
+        (0, _) if !wave64 => Some(false),
+        (u32::MAX, _) if !wave64 => Some(true),
+        _ => None,
+    }
 }
 
 pub(in crate::spirv) fn integer_mask_use(program: &Program, is_graphics: bool) -> IntegerMaskUse {
@@ -82,55 +138,28 @@ pub(in crate::spirv) fn integer_mask_use(program: &Program, is_graphics: bool) -
             && matches!(operand, Operand::Scalar { code, dwords: 2 }
                 if inst.read(Reg::S(code + 1)).is_some_and(|v| ty_of(v) == Ty::Bool))
     };
+    // The high dword is a boolean that `wide_scan_source` reads with a ballot of its own. In
+    // wave32 the high half of a mask pair is no such dword: no lane has a bit there.
+    let hi_ballot = |inst: &Inst, operand: &Operand| -> bool {
+        matches!(*operand, Operand::Scalar { code, dwords: 2 }
+        if code
+            .checked_add(1)
+            .and_then(|hi| inst.read(Reg::S(hi)))
+            .is_some_and(|v| {
+                ty_of(v) == Ty::Bool && (program.wave64 || !mask_high.contains(&v))
+            }))
+    };
     let uses_exec = program_uses_exec(program);
     let keeps_old = program_keeps_old(program);
     let live = live_values(program, uses_exec, keeps_old, &HashSet::new());
     let const_u32 = collect_const_u32(program, uses_exec);
-    let sgpr_const_32 = |inst: &Inst, operand: &Operand| -> Option<u32> {
-        super::inline_bits(operand).or_else(|| match *operand {
-            Operand::Literal(bits) => Some(bits),
-            Operand::Scalar { code: 125, .. } => Some(0),
-            Operand::Scalar { code, .. }
-                if !is_exec_reg(Reg::S(code))
-                    && !is_vcc_reg(Reg::S(code))
-                    && code != crate::ir::M0 =>
-            {
-                inst.read(Reg::S(code))
-                    .and_then(|v| const_u32.get(&v).copied())
-            }
-            _ => None,
-        })
-    };
-    let sgpr_const_64 = |inst: &Inst, operand: &Operand| -> Option<(u32, u32)> {
-        super::wide::inline_int64(operand).or_else(|| match *operand {
-            Operand::Literal(bits) => Some((bits, 0)),
-            Operand::Scalar { code: 125, .. } => Some((0, 0)),
-            Operand::Scalar { code, dwords: 2 }
-                if code % 2 == 0 && !is_exec_reg(Reg::S(code)) && !is_vcc_reg(Reg::S(code)) =>
-            {
-                let lo = inst
-                    .read(Reg::S(code))
-                    .and_then(|v| const_u32.get(&v).copied());
-                let hi = code
-                    .checked_add(1)
-                    .and_then(|c| inst.read(Reg::S(c)))
-                    .and_then(|v| const_u32.get(&v).copied());
-                lo.zip(hi)
-            }
-            _ => None,
-        })
-    };
     let is_fold_const_32 = |inst: &Inst, operand: &Operand| -> bool {
-        sgpr_const_32(inst, operand).is_some_and(|bits| bits == 0 || bits == u32::MAX)
+        known_mask_dword(inst, operand, &const_u32)
+            .is_some_and(|bits| every_lane(bits, bits, false).is_some())
     };
     let is_fold_const_64 = |inst: &Inst, operand: &Operand| -> bool {
-        sgpr_const_64(inst, operand).is_some_and(|(lo, hi)| {
-            if program.wave64 {
-                (lo == 0 && hi == 0) || (lo == u32::MAX && hi == u32::MAX)
-            } else {
-                lo == 0 || lo == u32::MAX
-            }
-        })
+        known_mask_pair(inst, operand, &const_u32)
+            .is_some_and(|(lo, hi)| every_lane(lo, hi, program.wave64).is_some())
     };
     let mut result = IntegerMaskUse {
         lane: has_split_wave64_exec(program),
@@ -388,7 +417,7 @@ pub(in crate::spirv) fn integer_mask_use(program: &Program, is_graphics: bool) -
                 }
                 if name != "s_bfm_b64"
                     && let Some(source) = sources.first()
-                    && (is_mask_pair(inst, source) || pair_hi_bool(inst, source))
+                    && (is_mask_pair(inst, source) || hi_ballot(inst, source))
                 {
                     mark_ballot(&mut result);
                 }
@@ -402,11 +431,13 @@ pub(in crate::spirv) fn integer_mask_use(program: &Program, is_graphics: bool) -
                 }
             }
             "s_wqm_b32" => {
+                // The same question the emitter asks, so a high mask dword,
+                // which reads as an integer, counts too.
                 if dest_is_mask(inst)
                     && !program.wave64
                     && let Some(source) = sources.first()
                     && !is_fold_const_32(inst, source)
-                    && (is_int_dword(inst, source) || inline_needs_lane_b32(source))
+                    && wqm_mode(inst, program, &types, &mask_high) == WqmMode::IntToMask
                 {
                     mark_lane(&mut result);
                 }
@@ -481,11 +512,8 @@ pub(in crate::spirv) fn integer_mask_use(program: &Program, is_graphics: bool) -
                                 || inst
                                     .read(Reg::S(code))
                                     .is_some_and(|v| ty_of(v) == Ty::Bool)
-                                || (program.wave64
-                                    && code
-                                        .checked_add(1)
-                                        .and_then(|c| inst.read(Reg::S(c)))
-                                        .is_some_and(|v| ty_of(v) == Ty::Bool)))
+                        )
+                        || hi_ballot(inst, source)
                     {
                         mark_ballot(&mut result);
                     }

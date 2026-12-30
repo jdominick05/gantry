@@ -79,8 +79,10 @@ fn value(writer: &mut Writer, opcode: u32, ty: u32, operands: &[u32]) -> u32 {
 pub(super) fn hardware_body(
     writer: &mut Writer,
     f32_type: u32,
+    u32_type: u32,
     bool_type: u32,
     zero: u32,
+    zero_bits: u32,
     left: u32,
     right: u32,
     product: u32,
@@ -97,7 +99,11 @@ pub(super) fn hardware_body(
         bool_type,
         &[left_is_zero, right_is_zero],
     );
-    value(writer, OP_SELECT, f32_type, &[any_zero, zero, product])
+    // Selected on the bits: a float select of `+0.0` over a product that is already a zero
+    // may be dropped, and the product's zero may be negative.
+    let bits = value(writer, OP_BITCAST, u32_type, &[product]);
+    let chosen = value(writer, OP_SELECT, u32_type, &[any_zero, zero_bits, bits]);
+    value(writer, OP_BITCAST, f32_type, &[chosen])
 }
 
 impl StageEmit<'_> {

@@ -145,7 +145,7 @@ pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
     } else {
         let f32_zero = f32_zero.expect("+0.0 f32 constant for HardwareFtz32");
         legacy_form::hardware_body(
-            writer, f32_type, bool_type, f32_zero, left_in, right_in, product_id,
+            writer, f32_type, u32_type, bool_type, f32_zero, zero, left_in, right_in, product_id,
         )
     };
     writer.op(OP_RETURN_VALUE, &[out]);

@@ -939,6 +939,12 @@ fn run_hw_ftz_suite(
         ),
     ];
 
+    // The legacy multiply-adds end in a float `Fma` or add, and without
+    // `SignedZeroInfNanPreserve` the device may give its zero either sign.
+    let either_zero = |op: &str, got: u32, want: u32| {
+        matches!(op, "mad_legacy" | "mad_f32") && (got | want) << 1 == 0
+    };
+
     let check_eq = |label: &str, mode: &str, op: &str, got: u32, want: u32| -> Result<()> {
         if f32::from_bits(want).is_nan() {
             if !f32::from_bits(got).is_nan() {
@@ -946,7 +952,7 @@ fn run_hw_ftz_suite(
                     "{mode} {label} {op}: got {got:#010x} (non-NaN), expected NaN"
                 ));
             }
-        } else if got != want {
+        } else if got != want && !either_zero(op, got, want) {
             return Err(anyhow!(
                 "{mode} {label} {op}: got {got:#010x}, expected {want:#010x}"
             ));

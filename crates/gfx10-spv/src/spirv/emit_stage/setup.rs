@@ -1137,17 +1137,19 @@ pub(super) fn prepare_stage(
             }
         }
     }
+    // Range proofs only trust what `operand` can substitute: the root pointer
+    // constants count a register the launch never wrote as zero.
     super::alu::collect_transcendental_literals(
         program,
         stage,
-        &const_u32,
+        &scalar_const_u32,
         &mut u32_bits,
         &mut f32_bits,
     );
     let (uses_f64, f64_bits) = super::alu::collect_f64_literals(
         program,
         stage,
-        &const_u32,
+        &scalar_const_u32,
         &mut u32_bits,
         &mut f32_bits,
         &mut u64_bits,

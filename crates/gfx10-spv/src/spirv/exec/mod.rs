@@ -33,13 +33,15 @@ pub(super) use liveness::{
     old_value_flows, program_keeps_old, reads_old_destination, reads_old_destination_reg,
     uses_destination,
 };
-pub(super) use mask_use::{IntegerMaskUse, integer_mask_use};
+pub(super) use mask_use::{
+    IntegerMaskUse, every_lane, integer_mask_use, known_mask_dword, known_mask_pair,
+};
 pub(super) use nonzero::{ExecKnownNonZero, exec_known_nonzero};
 pub(super) use queries::{
     SaveExecOp, dpp_of, exec_is_all_active, has_split_wave64_exec, inst_checks_mask_scc,
     is_quad_local_dpp, may_have_demote_at, needs_fragment_helper_invocation,
-    program_dpp_ballots_exempt, program_dpp_fetches_inactive_exempt,
-    program_dpp_quad_reads_exempt, program_has_fi0_dpp_exempt, program_has_wave_decision,
+    program_dpp_ballots_exempt, program_dpp_fetches_inactive_exempt, program_dpp_quad_reads_exempt,
+    program_has_fi0_dpp_exempt, program_has_wave_decision,
     program_has_wave_decision_for_stage_exempt, program_uses_barrier, program_uses_dpp,
     program_uses_dpp_exempt, program_uses_exec, program_uses_lds, program_uses_lds_addtid,
     pruned_greatest_fixpoint, saveexec_op, scalar_operand_value, scc_value_is_read,
@@ -49,15 +51,15 @@ pub(super) use queries::{
     exec_may_enable_unlaunched, is_fi_quad_local_dpp, program_has_wave_decision_for_stage,
     program_uses_sdwa_preserve,
 };
+#[allow(unused_imports)]
+pub(super) use uniformity::readlane_tainted_values;
 pub(super) use uniformity::{
     canonical_scalar_map, lane_varying_values, readlane_only_tainted_values_excluding,
     readlane_tainted_values_excluding, uniform_mov_k,
 };
 #[allow(unused_imports)]
-pub(super) use uniformity::readlane_tainted_values;
+pub(super) use unlaunched::SetInactiveAnalysis;
 pub(super) use unlaunched::{
     UnlaunchedBits, UnlaunchedMaskState, UnlaunchedUniformState, unlaunched_mask_state,
     unlaunched_mask_state_with_fills,
 };
-#[allow(unused_imports)]
-pub(super) use unlaunched::SetInactiveAnalysis;

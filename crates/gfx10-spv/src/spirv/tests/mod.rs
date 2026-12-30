@@ -14,6 +14,7 @@ mod deviations;
 mod dot;
 mod dot_extra;
 mod dpp_partial;
+mod edge_forms;
 mod efem;
 mod epoch;
 mod f64_ops;

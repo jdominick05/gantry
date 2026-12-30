@@ -323,6 +323,8 @@ pub(super) fn fp_round_half_affected(inst: &Inst) -> bool {
                 Some(AluOp::F32ToF16 { rtz: false, .. })
             ) || name == "v_interp_p2_f16"
                 || f64_rounding(name)
+                // A scaled `min`/`max` is no longer a selection.
+                || omod != 0 && matches!(name, "v_min_f64" | "v_max_f64")
         }
     }
 }

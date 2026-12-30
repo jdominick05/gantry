@@ -1674,6 +1674,7 @@ impl StageEmit<'_> {
             }
             return Ok(());
         }
+        self.check_lone_high_sources(inst)?;
         match name {
             "v_mov_b32" | "s_mov_b32" => self.alu_move(writer, defined, inst)?,
             "s_movk_i32" | "s_cmovk_i32" | "s_addk_i32" | "s_mulk_i32" => {
@@ -1886,8 +1887,19 @@ impl StageEmit<'_> {
         }
         // Keep instructions whose lowering would perform a static refusal on
         // mask operands, raw mask reads, VCC/EXEC sources, or undefined
-        // source operands.
-        for op in ops {
+        // source operands. The destination is a source of the instructions that
+        // keep or change its old value.
+        let old = match &inst.fields {
+            Fields::Sop { dst: Some(dst), .. }
+                if name.starts_with("s_cmov")
+                    || name.starts_with("s_bitset")
+                    || matches!(name, "s_addk_i32" | "s_mulk_i32") =>
+            {
+                Some(dst)
+            }
+            _ => None,
+        };
+        for op in ops.iter().chain(old) {
             if mask_flag(op) {
                 return false;
             }

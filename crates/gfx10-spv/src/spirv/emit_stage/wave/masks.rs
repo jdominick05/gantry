@@ -77,8 +77,9 @@ impl StageEmit<'_> {
             });
         }
         if is_exec_reg(Reg::S(code)) || self.ty(value) == Ty::Bool {
+            // A mask written to `vcc_hi` on its own is its own lanes, not the upper ones.
             let is_hi = code == crate::ir::EXEC + 1
-                || code == crate::ir::VCC + 1
+                || code == crate::ir::VCC + 1 && !self.is_lone_vcc_hi(value)
                 || self.mask_high.contains(&value);
             if !self.program.wave64 && is_hi {
                 if code == crate::ir::EXEC + 1 {
@@ -332,6 +333,35 @@ impl StageEmit<'_> {
             return Ok(self.ballot_half(writer, mask, half));
         }
         Ok(self.coerce(writer, self.slot(value, offset)?, self.ty(value), Ty::U32))
+    }
+
+    /// The high dword of a 64-bit compare's operand. A mask a 32-bit write
+    /// left in an odd register is that register's own lane bits, not the upper
+    /// lanes of a pair. Other readers of the pair still refuse it: their result
+    /// takes its upper dword from the analysis, which does not follow it.
+    pub(in crate::spirv::emit_stage) fn compare_high_dword(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        code: u8,
+        what: &'static str,
+    ) -> Result<u32, ShaderError> {
+        let offset = inst.machine.offset;
+        if let Some(register) = code.checked_add(1)
+            && register != crate::ir::EXEC + 1
+            && let Some(value) = inst.read(Reg::S(register))
+            && defined.contains(&value)
+            && self.ty(value) == Ty::Bool
+            && !self.mask_high.contains(&value)
+            && (register != crate::ir::VCC + 1 || self.is_lone_vcc_hi(value))
+        {
+            self.check_partial_unlaunched(value, offset)?;
+            let lane = self.slot(value, offset)?;
+            let mask = self.ballot_data_mask(writer, lane, offset)?;
+            return Ok(self.ballot_half(writer, mask, 0));
+        }
+        self.pair_dword_int(writer, defined, inst, code, 1, what, what)
     }
 
     /// A 64-bit integer operand as its `(lo, hi)` `u32` ids, for the
