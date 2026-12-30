@@ -64,7 +64,8 @@ fn emit_w(name: &str, words: &[u32], wave64: bool, push_dwords: u32) -> SpirvMod
     let program = build(words, wave64);
     let module = emit_compute(&program, &no_io(), push_dwords, [1, 1, 1])
         .unwrap_or_else(|e| panic!("{name} (wave64={wave64}): {e:?}"));
-    dump_module(name, &module.words);
+    let lanes = if wave64 { 64 } else { 32 };
+    dump_module(&format!("{name}_wave{lanes}"), &module.words);
     module
 }
 
@@ -344,7 +345,7 @@ fn s_bitcmp0_and_1_b64_and_64bit_bitscans_replicate_quadmask() {
 }
 
 #[test]
-fn mask_source_bitcmp64_bcnt0_ff0_and_quadmask_in_wave32_and_wave64() {
+fn mask_source_bitcmp64_bcnt0_ff0_and_quadmask_in_wave64() {
     // Lane 0 and lane 4 set in VCC -> mask = 0x11.
     // v_cmp_eq_u32 vcc, 0, v0; v_cmp_eq_u32 s[4:5], 4, v0; s_or_b64 vcc, vcc, s[4:5]
     let mut w = vec![
@@ -367,21 +368,27 @@ fn mask_source_bitcmp64_bcnt0_ff0_and_quadmask_in_wave32_and_wave64() {
     w.extend(store_sgpr(11, 4));
     w.push(S_ENDPGM);
 
-    for (wave64, lanes) in [(false, 32usize), (true, 64usize)] {
-        let program = build(&w, wave64);
-        let module =
-            emit_compute(&program, &thread_id_io(&program), 2, [lanes as u32, 1, 1]).expect("emit");
-        let mut mem = std::collections::BTreeMap::new();
-        eval_spirv_wave(
-            &module.words,
-            &[OUT as u32, (OUT >> 32) as u32],
-            lanes,
-            &mut mem,
-        );
-        assert_eq!(mem[&OUT], 62, "wave64={wave64} bcnt0");
-        assert_eq!(mem[&(OUT + 4)], 1, "wave64={wave64} ff0");
-        assert_eq!(mem[&(OUT + 8)], 3, "wave64={wave64} quadmask");
-        assert_eq!(mem[&(OUT + 12)], 1, "wave64={wave64} bitcmp1");
-        assert_eq!(mem[&(OUT + 16)], 1, "wave64={wave64} bitcmp0");
-    }
+    let program = build(&w, true);
+    let module = emit_compute(&program, &thread_id_io(&program), 2, [64, 1, 1]).expect("emit");
+    let mut mem = std::collections::BTreeMap::new();
+    eval_spirv_wave(
+        &module.words,
+        &[OUT as u32, (OUT >> 32) as u32],
+        64,
+        &mut mem,
+    );
+    assert_eq!(mem[&OUT], 62, "bcnt0");
+    assert_eq!(mem[&(OUT + 4)], 1, "ff0");
+    assert_eq!(mem[&(OUT + 8)], 3, "quadmask");
+    assert_eq!(mem[&(OUT + 12)], 1, "bitcmp1");
+    assert_eq!(mem[&(OUT + 16)], 1, "bitcmp0");
+
+    // A compare of 32 lanes writes the low half only: a count over 64 bits has no answer.
+    let program = build(&w, false);
+    let refused = emit_compute(&program, &thread_id_io(&program), 2, [32, 1, 1])
+        .expect_err("the high half was never written");
+    assert!(
+        format!("{refused:?}").contains("unlaunched mask bits"),
+        "{refused:?}"
+    );
 }

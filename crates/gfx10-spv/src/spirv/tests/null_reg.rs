@@ -59,7 +59,8 @@ fn emit_w(name: &str, words: &[u32], wave64: bool, push_dwords: u32) -> SpirvMod
     let program = build(words, wave64);
     let module = emit_compute(&program, &no_io(), push_dwords, [1, 1, 1])
         .unwrap_or_else(|e| panic!("{name} (wave64={wave64}): {e:?}"));
-    dump_module(name, &module.words);
+    let lanes = if wave64 { 64 } else { 32 };
+    dump_module(&format!("{name}_wave{lanes}"), &module.words);
     module
 }
 
