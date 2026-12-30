@@ -1000,7 +1000,7 @@ impl VkHost {
             _ => None,
         };
         let markers = markers::Markers::new(&context, &allocator);
-        let call_marks = call_marks::CallMarks::new(&context, &allocator);
+        let call_marks = call_marks::CallMarks::new(&context, &allocator, markers.is_on());
         Ok(Self {
             adapter,
             device,

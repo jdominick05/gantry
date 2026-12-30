@@ -25,8 +25,10 @@
 //!
 //! A slot submitted to the queue is never reused or zeroed until the host timeline
 //! proves its submission has completed; re-recording a command list while an earlier
-//! submission of that list is still in flight leases a distinct slot. If the same
-//! recorded slot is ever submitted more than once while in flight, it is flagged
+//! submission of that list is still in flight leases a distinct slot. `VkHost`
+//! command lists are one-time-submit (duplicate lists in one batch are refused and
+//! submitting closes the list), so a slot is normally submitted once; the slot book
+//! still defensively flags any slot submitted more than once while in flight as
 //! ambiguous rather than attributing overwritten words to one execution.
 //!
 //! # `VK_AMD_buffer_marker` valid usage (`ash 0.38.0+1.3.281`)
@@ -56,6 +58,22 @@
 //! forms) inside a render pass as well as around each compute dispatch (direct,
 //! indirect, multi-indirect, and the host-internal indirect-dispatch clamp pass)
 //! outside one.
+//!
+//! # Ordering of repeated writes to the same marker words
+//!
+//! Consecutive calls in one command list write to the same two 4-byte offsets
+//! (`offset` at `TOP_OF_PIPE`, `offset + 4` at `BOTTOM_OF_PIPE`) without an
+//! intervening pipeline barrier (which would also be illegal inside dynamic
+//! rendering without `dynamicRenderingLocalRead`,
+//! `VUID-vkCmdPipelineBarrier2-None-09553` / `09554`). Per the Vulkan specification
+//! for `vkCmdWriteBufferMarkerAMD`, each marker write defines an execution and
+//! memory dependency whose first synchronization scope includes earlier buffer
+//! marker write commands in submission order at the same `pipelineStage` or a
+//! logically earlier stage. Because every write to `reached` uses `TOP_OF_PIPE`,
+//! every write to `finished` uses `BOTTOM_OF_PIPE`, and the two words occupy
+//! disjoint 4-byte offsets, consecutive writes to each word are ordered by the
+//! command itself and require no barrier; host visibility at submission end is
+//! provided by the trailing `record_visible` barrier in `end_command_list`.
 //!
 //! # Interpreting a lost-device report
 //!
@@ -235,6 +253,40 @@ impl SlotBook {
         }
         self.submissions[idx] = Some(SubmissionCalls { serial, lists });
         Ok(())
+    }
+
+    /// Transition every list's slot to `InFlight` for `serial`, and store `lists` in
+    /// the submission ring only when `track_submission` is true (i.e. `Markers::begin`
+    /// also accepted `serial`). Untracked submissions still keep their slots protected
+    /// until `serial` completes without poisoning a ring entry held by an earlier
+    /// marked submission.
+    fn stage_submit(
+        &mut self,
+        serial: u64,
+        completed: u64,
+        track_submission: bool,
+        lists: Vec<SubmittedListCalls>,
+    ) -> StagedSubmit {
+        let mut prev_states = Vec::with_capacity(lists.len());
+        for list in &lists {
+            if let Some(s) = list.slot {
+                let prev = self.submit_slot(s, serial, completed);
+                prev_states.push((s, prev));
+            }
+        }
+        let overflow_lists = if track_submission {
+            match self.record_submission(serial, completed, lists) {
+                Ok(()) => None,
+                Err(overflow) => Some(overflow),
+            }
+        } else {
+            Some(lists)
+        };
+        StagedSubmit {
+            serial,
+            prev_states,
+            overflow_lists,
+        }
     }
 
     fn take_submission(&mut self, serial: u64) -> Option<Vec<SubmittedListCalls>> {
@@ -528,20 +580,44 @@ impl CallMarkRing {
     }
 }
 
+/// Initialization decision for [`CallMarks::new`], separated for device-free testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallMarksInit {
+    Off,
+    NotAvailable,
+    Enable,
+}
+
+fn call_marks_init(
+    submit_markers_calls: bool,
+    markers_on: bool,
+    has_buffer_marker: bool,
+) -> CallMarksInit {
+    if !submit_markers_calls {
+        return CallMarksInit::Off;
+    }
+    if !markers_on || !has_buffer_marker {
+        return CallMarksInit::NotAvailable;
+    }
+    CallMarksInit::Enable
+}
+
 impl CallMarks {
-    pub(super) fn new(context: &Context, allocator: &Allocator) -> Self {
-        if !context.submit_markers_calls {
-            return Self::Off;
-        }
-        if context.buffer_marker.is_none() {
-            return Self::NotAvailable;
-        }
-        match CallMarkRing::new(allocator) {
-            Ok(ring) => Self::On(Box::new(ring)),
-            Err(error) => {
-                eprintln!("[gantry] call markers not made: {error}");
-                Self::NotAvailable
-            }
+    pub(super) fn new(context: &Context, allocator: &Allocator, markers_on: bool) -> Self {
+        match call_marks_init(
+            context.submit_markers_calls,
+            markers_on,
+            context.buffer_marker.is_some(),
+        ) {
+            CallMarksInit::Off => Self::Off,
+            CallMarksInit::NotAvailable => Self::NotAvailable,
+            CallMarksInit::Enable => match CallMarkRing::new(allocator) {
+                Ok(ring) => Self::On(Box::new(ring)),
+                Err(error) => {
+                    eprintln!("[gantry] call markers not made: {error}");
+                    Self::NotAvailable
+                }
+            },
         }
     }
 
@@ -564,7 +640,7 @@ impl CallMarks {
     pub(super) fn unavailable_note(&self) -> Option<&'static str> {
         match self {
             Self::NotAvailable => Some(
-                "[vk-marker] call marks not available (VK_AMD_buffer_marker unavailable or buffer allocation failed)",
+                "[vk-marker] call marks not available (submission markers or VK_AMD_buffer_marker unavailable)",
             ),
             _ => None,
         }
@@ -608,26 +684,23 @@ impl CallMarks {
     }
 
     /// Register all lists of submission `serial` before `vkQueueSubmit2`.
+    /// `track_submission` must match whether `Markers::begin` accepted `serial`.
     pub(super) fn begin_submit(
         &self,
         serial: u64,
         completed: u64,
+        track_submission: bool,
         recorders: &mut [Option<ListCallRecorder>],
     ) -> Option<StagedSubmit> {
         let Self::On(ring) = self else {
             return None;
         };
         let mut book = ring.book();
-        let mut prev_states = Vec::with_capacity(recorders.len());
         let mut lists = Vec::with_capacity(recorders.len());
         for slot_rec in recorders.iter_mut() {
             match slot_rec.take() {
                 Some(rec) => {
                     let slot = rec.slot.map(|h| h.slot);
-                    if let Some(s) = slot {
-                        let prev = book.submit_slot(s, serial, completed);
-                        prev_states.push((s, prev));
-                    }
                     let unmarked_reason = if rec.ring_full {
                         UnmarkedReason::RingFull
                     } else {
@@ -650,15 +723,7 @@ impl CallMarks {
                 }
             }
         }
-        let overflow_lists = match book.record_submission(serial, completed, lists) {
-            Ok(()) => None,
-            Err(overflow) => Some(overflow),
-        };
-        Some(StagedSubmit {
-            serial,
-            prev_states,
-            overflow_lists,
-        })
+        Some(book.stage_submit(serial, completed, track_submission, lists))
     }
 
     /// Roll back [`Self::begin_submit`] after a non-device-lost `vkQueueSubmit2` error.
@@ -1405,5 +1470,85 @@ mod tests {
             unavail_lines[0].contains("no call marks (VK_AMD_buffer_marker unavailable)"),
             "{unavail_lines:?}"
         );
+    }
+
+    #[test]
+    fn untracked_overflow_submission_does_not_poison_later_tracked_submission() {
+        // Reproduces the 512-ring wrap with a 4-slot submission ring:
+        // 1. serial=1 was fence-only (markers took slot 1, call_marks skipped begin_submit).
+        // 2. serial=5 (5 % 4 == 1, completed=0) overflows markers (`track_submission=false`).
+        // 3. serial=1 finishes (`completed=1`), serial=5 is still in flight.
+        // 4. serial=9 (9 % 4 == 1, completed=1) is tracked by markers (`track_submission=true`).
+        let mut book = SlotBook::new(2, 4);
+        let s5 = book.acquire_slot(0).unwrap();
+        let staged5 = book.stage_submit(
+            5,
+            0,
+            false,
+            vec![SubmittedListCalls {
+                slot: Some(s5),
+                calls_recorded: 2,
+                entries: make_entries(2),
+                unmarked_reason: UnmarkedReason::ZeroCalls,
+            }],
+        );
+        // Untracked submission parked its list for rollback and did not occupy slot 1,
+        // yet its GPU slot `s5` remains protected until serial 5 completes.
+        assert!(staged5.overflow_lists.is_some());
+        drop(staged5);
+        assert!(book.read_open_lists(5, 0, |_| (1, 0)).is_empty());
+
+        let s9 = book.acquire_slot(1).unwrap();
+        assert_ne!(s9, s5, "untracked serial 5 slot must stay in flight");
+        assert_eq!(
+            book.acquire_slot(1),
+            None,
+            "s5 must not be reused at completed=1"
+        );
+
+        let entries9 = make_entries(4);
+        let staged9 = book.stage_submit(
+            9,
+            1,
+            true,
+            vec![SubmittedListCalls {
+                slot: Some(s9),
+                calls_recorded: 4,
+                entries: entries9.clone(),
+                unmarked_reason: UnmarkedReason::ZeroCalls,
+            }],
+        );
+        assert!(staged9.overflow_lists.is_none());
+        drop(staged9);
+
+        let open9 = book.read_open_lists(9, 0, |_| (3, 1));
+        assert_eq!(open9.len(), 1);
+        assert_eq!(open9[0].calls_recorded, 4);
+        assert_eq!(open9[0].in_flight_calls.len(), 2);
+        assert_eq!(open9[0].in_flight_calls[0].call, 2);
+        assert_eq!(open9[0].in_flight_calls[0].pipeline, entries9[1].pipeline);
+        assert_eq!(open9[0].in_flight_calls[1].call, 3);
+        assert_eq!(open9[0].in_flight_calls[1].pipeline, entries9[2].pipeline);
+    }
+
+    #[test]
+    fn call_marks_stay_unavailable_when_submission_markers_are_not_on() {
+        assert_eq!(call_marks_init(false, true, true), CallMarksInit::Off);
+        assert_eq!(call_marks_init(false, false, true), CallMarksInit::Off);
+        assert_eq!(
+            call_marks_init(true, false, true),
+            CallMarksInit::NotAvailable
+        );
+        assert_eq!(
+            call_marks_init(true, true, false),
+            CallMarksInit::NotAvailable
+        );
+        assert_eq!(call_marks_init(true, true, true), CallMarksInit::Enable);
+
+        let unavailable = CallMarks::NotAvailable;
+        assert!(!unavailable.is_on());
+        assert_eq!(unavailable.state_label(), Some("not available"));
+        assert!(unavailable.unavailable_note().is_some());
+        assert!(unavailable.begin_list(0).is_none());
     }
 }

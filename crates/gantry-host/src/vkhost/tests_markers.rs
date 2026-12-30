@@ -5,9 +5,16 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use gantry_host_api::command::{CommandListKind, DispatchArgs, SubmitDesc};
+use gantry_host_api::command::{
+    ColorAttachment, CommandListKind, DispatchArgs, DrawArgs, RenderPassDesc, ScissorRect,
+    SubmitDesc, Viewport,
+};
 use gantry_host_api::pipeline::{
-    ComputePipelineDesc, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
+    ComputePipelineDesc, DepthState, GraphicsPipelineDesc, PrimitiveTopology, RasterState,
+    RenderTargetState, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage,
+};
+use gantry_host_api::resource::{
+    Format, ResourceState, TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::{CommandListId, HostGpu};
 
@@ -236,12 +243,12 @@ fn call_marks_record_reached_and_finished_for_dispatches() {
     };
     let before = validation_errors();
     println!("markers: {}", host.markers.state());
-    if host.context.buffer_marker.is_none() {
+    if host.context.buffer_marker.is_none() || !host.markers.is_on() {
         return;
     }
     host.call_marks.destroy(&host.allocator);
     host.context.submit_markers_calls = true;
-    host.call_marks = CallMarks::new(&host.context, &host.allocator);
+    host.call_marks = CallMarks::new(&host.context, &host.allocator, host.markers.is_on());
     assert!(host.call_marks.is_on());
 
     let words = noop_compute_spirv();
@@ -302,7 +309,7 @@ fn call_marks_unset_records_no_mark() {
     // Explicitly test the unset/default state regardless of process env.
     host.call_marks.destroy(&host.allocator);
     host.context.submit_markers_calls = false;
-    host.call_marks = CallMarks::new(&host.context, &host.allocator);
+    host.call_marks = CallMarks::new(&host.context, &host.allocator, host.markers.is_on());
     assert!(!host.call_marks.is_on());
 
     let words = noop_compute_spirv();
@@ -335,6 +342,262 @@ fn call_marks_unset_records_no_mark() {
 
     host.destroy_command_list(list);
     host.destroy_compute_pipeline(pipe);
+    host.destroy_root_signature(root);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
+
+/// Minimal valid SPIR-V 1.5 vertex shader writing `gl_Position = vec4(0, 0, 0, 1)`.
+fn noop_vertex_spirv() -> Vec<u32> {
+    const fn op(opcode: u16, word_count: u16) -> u32 {
+        ((word_count as u32) << 16) | (opcode as u32)
+    }
+    let main_word = u32::from_le_bytes(*b"main");
+    vec![
+        0x0723_0203,
+        0x0001_0500,
+        0,
+        12,
+        0,
+        op(17, 2),
+        1,
+        op(14, 3),
+        0,
+        1,
+        op(15, 6),
+        0,
+        3,
+        main_word,
+        0,
+        6,
+        op(71, 4),
+        6,
+        11,
+        0,
+        op(19, 2),
+        1,
+        op(33, 3),
+        2,
+        1,
+        op(22, 3),
+        4,
+        32,
+        op(23, 4),
+        5,
+        4,
+        4,
+        op(32, 4),
+        7,
+        3,
+        5,
+        op(59, 4),
+        7,
+        6,
+        3,
+        op(43, 4),
+        4,
+        8,
+        0,
+        op(43, 4),
+        4,
+        9,
+        1.0f32.to_bits(),
+        op(44, 7),
+        5,
+        10,
+        8,
+        8,
+        8,
+        9,
+        op(54, 5),
+        1,
+        3,
+        0,
+        2,
+        op(248, 2),
+        11,
+        op(62, 3),
+        6,
+        10,
+        op(253, 1),
+        op(56, 1),
+    ]
+}
+
+/// Minimal valid SPIR-V 1.5 fragment shader writing `vec4(0, 0, 0, 1)` to location 0.
+fn noop_fragment_spirv() -> Vec<u32> {
+    const fn op(opcode: u16, word_count: u16) -> u32 {
+        ((word_count as u32) << 16) | (opcode as u32)
+    }
+    let main_word = u32::from_le_bytes(*b"main");
+    vec![
+        0x0723_0203,
+        0x0001_0500,
+        0,
+        12,
+        0,
+        op(17, 2),
+        1,
+        op(14, 3),
+        0,
+        1,
+        op(15, 6),
+        4,
+        3,
+        main_word,
+        0,
+        6,
+        op(16, 3),
+        3,
+        7,
+        op(71, 4),
+        6,
+        30,
+        0,
+        op(19, 2),
+        1,
+        op(33, 3),
+        2,
+        1,
+        op(22, 3),
+        4,
+        32,
+        op(23, 4),
+        5,
+        4,
+        4,
+        op(32, 4),
+        7,
+        3,
+        5,
+        op(59, 4),
+        7,
+        6,
+        3,
+        op(43, 4),
+        4,
+        8,
+        0,
+        op(43, 4),
+        4,
+        9,
+        1.0f32.to_bits(),
+        op(44, 7),
+        5,
+        10,
+        8,
+        8,
+        8,
+        9,
+        op(54, 5),
+        1,
+        3,
+        0,
+        2,
+        op(248, 2),
+        11,
+        op(62, 3),
+        6,
+        10,
+        op(253, 1),
+        op(56, 1),
+    ]
+}
+
+#[test]
+fn call_marks_record_draws_in_dynamic_rendering_and_dispatches_outside() {
+    let Some((mut host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+    println!("markers: {}", host.markers.state());
+    if host.context.buffer_marker.is_none() || !host.markers.is_on() {
+        return;
+    }
+    host.call_marks.destroy(&host.allocator);
+    host.context.submit_markers_calls = true;
+    host.call_marks = CallMarks::new(&host.context, &host.allocator, host.markers.is_on());
+    assert!(host.call_marks.is_on());
+
+    let root = host
+        .create_root_signature(&RootSignatureDesc::new(&[]))
+        .unwrap();
+    let vs_words = noop_vertex_spirv();
+    let fs_words = noop_fragment_spirv();
+    let cs_words = noop_compute_spirv();
+    let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
+    let gfx_pipe = host
+        .create_graphics_pipeline(&GraphicsPipelineDesc {
+            root_signature: root,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&vs_words), "main"),
+            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&fs_words), "main"),
+            vertices: &[],
+            topology: PrimitiveTopology::TriangleList,
+            render_targets: &targets,
+            depth_format: None,
+            depth: DepthState::disabled(),
+            raster: RasterState::default(),
+            sample_count: 1,
+        })
+        .unwrap();
+    let cmp_pipe = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            root,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&cs_words), "main"),
+        ))
+        .unwrap();
+    let target = host
+        .create_texture(
+            &TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::RENDER_TARGET)
+                .starting_in(ResourceState::RenderTarget),
+        )
+        .unwrap();
+    let target_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(target, Format::R8G8B8A8Unorm))
+        .unwrap();
+
+    let gfx_list = host.create_command_list(CommandListKind::Graphics).unwrap();
+    let cmp_list = host.create_command_list(CommandListKind::Compute).unwrap();
+
+    // Several draws inside one dynamic rendering scope.
+    let colors = [ColorAttachment::clear(target_view, [0.0, 0.0, 0.0, 1.0])];
+    host.begin_command_list(gfx_list).unwrap();
+    host.begin_render_pass(gfx_list, &RenderPassDesc::color(&colors))
+        .unwrap();
+    host.bind_graphics_pipeline(gfx_list, gfx_pipe).unwrap();
+    host.set_viewports(gfx_list, &[Viewport::new(0.0, 0.0, 4.0, 4.0)])
+        .unwrap();
+    host.set_scissors(gfx_list, &[ScissorRect::new(0, 0, 4, 4)])
+        .unwrap();
+    for _ in 0..3 {
+        host.draw(gfx_list, DrawArgs::new(3)).unwrap();
+    }
+    host.end_render_pass(gfx_list).unwrap();
+    host.end_command_list(gfx_list).unwrap();
+
+    // Several dispatches outside any render pass.
+    host.begin_command_list(cmp_list).unwrap();
+    host.bind_compute_pipeline(cmp_list, cmp_pipe).unwrap();
+    for _ in 0..4 {
+        host.dispatch(cmp_list, DispatchArgs::new(1, 1, 1)).unwrap();
+    }
+    host.end_command_list(cmp_list).unwrap();
+
+    host.submit(&SubmitDesc::new(&[gfx_list, cmp_list]))
+        .unwrap();
+    let serial = host.submission_count();
+    host.wait_idle().unwrap();
+    assert_eq!(
+        host.call_marks.read_submission_words(serial),
+        Some(vec![(3, 3, 3), (4, 4, 4)])
+    );
+
+    host.destroy_command_list(cmp_list);
+    host.destroy_command_list(gfx_list);
+    host.destroy_compute_pipeline(cmp_pipe);
+    host.destroy_graphics_pipeline(gfx_pipe);
+    host.destroy_texture_view(target_view);
+    host.destroy_texture(target);
     host.destroy_root_signature(root);
     drop(host);
     assert_eq!(validation_errors() - before, 0);

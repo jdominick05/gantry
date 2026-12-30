@@ -866,8 +866,12 @@ impl VkHost {
                     .iter_mut()
                     .map(|guard| guard.call_marks.take())
                     .collect();
-                self.call_marks
-                    .begin_submit(value, completed_hint, &mut recorders)
+                self.call_marks.begin_submit(
+                    value,
+                    completed_hint,
+                    marked.is_some(),
+                    &mut recorders,
+                )
             } else {
                 None
             };
