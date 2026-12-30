@@ -41,7 +41,7 @@ use super::typed_buffer::{
 };
 use super::wqm::*;
 use super::*;
-pub(super) use alu::{f64_unsupported_modifier, is_f64_op};
+pub(super) use alu::{DOT_U32S, dot_refusal, f64_unsupported_modifier, is_dot_op, is_f64_op};
 pub(super) use analysis::valu_plain_no_mods;
 use analysis::{
     LanePtrState, PtrClass, VgprLanePtrs, analyze_root_ptrs, analyze_scratch, augment_all_active,
@@ -1607,6 +1607,11 @@ impl StageEmit<'_> {
                 what: "movrel in fragment",
             });
         }
+        if alu::is_dot_op(name)
+            && let Some(what) = alu::dot_refusal(inst)
+        {
+            return Err(ShaderError::Unsupported { offset, what });
+        }
         // Modifiers that are not lowered (`omod`, SDWA, unsupported `opsel`,
         // DPP modifiers, or float modifiers on integer/bitwise ops) are
         // refused cleanly.
@@ -1689,6 +1694,7 @@ impl StageEmit<'_> {
             "v_mac_f32" => self.alu_mac(writer, defined, inst, site)?,
             "v_fma_mix_f32" => self.alu_fma_mix(writer, defined, inst)?,
             name if alu::is_f64_op(name) => self.f64_inst(writer, defined, inst)?,
+            name if alu::is_dot_op(name) => self.alu_dot(writer, defined, inst)?,
             name if alu_spec(name).is_some() => self.alu_inst(writer, defined, inst, site)?,
             "image_bvh_intersect_ray" => self.image_bvh_intersect(writer, defined, inst, false)?,
             "image_bvh64_intersect_ray" => self.image_bvh_intersect(writer, defined, inst, true)?,

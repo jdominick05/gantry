@@ -10,6 +10,7 @@ mod cfg;
 mod core;
 mod cselect_bool;
 mod dedup_outline;
+mod dot;
 mod dpp_partial;
 mod efem;
 mod epoch;
@@ -3561,6 +3562,42 @@ fn eval_spirv_inner(
                     let (bits, width) = self.int_lane(locals, a[2], lane);
                     let rev = bits.reverse_bits() >> (64 - width);
                     Val::Int(mask(rev, width), width)
+                }
+                // `OpBitFieldInsert` and `OpBitFieldUExtract`.
+                201 => {
+                    let (base, width) = self.int_lane(locals, a[2], lane);
+                    let (insert, _) = self.int_lane(locals, a[3], lane);
+                    let (at, _) = self.int_lane(locals, a[4], lane);
+                    let (count, _) = self.int_lane(locals, a[5], lane);
+                    assert!(at + count <= u64::from(width), "bit field past the word");
+                    let field = ((1u64 << count) - 1) << at;
+                    Val::Int((base & !field) | ((insert << at) & field), width)
+                }
+                203 => {
+                    let (base, width) = self.int_lane(locals, a[2], lane);
+                    let (at, _) = self.int_lane(locals, a[3], lane);
+                    let (count, _) = self.int_lane(locals, a[4], lane);
+                    assert!(at + count <= u64::from(width), "bit field past the word");
+                    Val::Int((base >> at) & ((1u64 << count) - 1), width)
+                }
+                // `OpSDot` and `OpSDotAccSat` of two packed 4x8 words.
+                4450 | 4453 => {
+                    let (x, width) = self.int_lane(locals, a[2], lane);
+                    let (y, _) = self.int_lane(locals, a[3], lane);
+                    assert_eq!((width, a.last()), (32, Some(&0)), "packed 4x8 only");
+                    let dot: i64 = (0..4)
+                        .map(|k| {
+                            i64::from((x >> (8 * k)) as u8 as i8)
+                                * i64::from((y >> (8 * k)) as u8 as i8)
+                        })
+                        .sum();
+                    let sum = if op == 4453 {
+                        let (old, _) = self.int_lane(locals, a[4], lane);
+                        (dot as i32).saturating_add(old as u32 as i32)
+                    } else {
+                        dot as i32
+                    };
+                    Val::Int(u64::from(sum as u32), width)
                 }
                 205 => {
                     let width = self.width(ty);

@@ -56,6 +56,8 @@ use gfx10_spv::spirv::{
 // Cargo's bin discovery would take `src/bin/srgb.rs` for a binary of its own.
 #[path = "texstore/int.rs"]
 mod int;
+#[path = "texstore/mapped.rs"]
+mod mapped;
 #[path = "texstore/partial.rs"]
 mod partial;
 #[path = "texstore/rmw.rs"]
@@ -86,11 +88,12 @@ fn main() -> Result<()> {
     let name = context.name.clone();
     let host = VkHost::new(context)?;
     let summary = verify(&host)?;
+    let mapped_summary = mapped::verify(&host)?;
     drop(host);
     let rmw_summary = rmw::verify(validation, device)?;
     let errors = validation_errors();
     ensure!(errors == 0, "{errors} Vulkan validation error(s)");
-    println!("device: {name} | {summary} | {rmw_summary}");
+    println!("device: {name} | {summary} | {mapped_summary} | {rmw_summary}");
     Ok(())
 }
 

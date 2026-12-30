@@ -549,6 +549,8 @@ fn an_address_is_counted_whatever_way_it_takes() {
         vec![0xBE88_03C0, high],
         // Both views added: s_add_u32 s8, s4, s4.
         vec![0x8008_0404, high],
+        // v_lshrrev_b64 v[10:11], 0, s[4:5]; v_readfirstlane_b32 s8, v10
+        vec![0xD700_000A, 0x0880, 0x7E10_050A, high],
     ] {
         assert_eq!(counts(&sized(body), 8, 2), (0, 1));
     }

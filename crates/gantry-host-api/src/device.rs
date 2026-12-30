@@ -423,6 +423,11 @@ pub struct Features {
     /// ([`HostGpu::set_pipeline_binary_store`](crate::HostGpu::set_pipeline_binary_store),
     /// "pipeline binaries"). `false` in both presets.
     pub pipeline_binaries: bool,
+    /// Sampled views whose channels read a
+    /// [`ComponentMapping`](crate::resource::ComponentMapping)
+    /// ([`HostGpu::create_texture_view_mapped`](crate::HostGpu::create_texture_view_mapped),
+    /// "view component mapping"). `false` in both presets.
+    pub view_component_mapping: bool,
     /// `global_barriers` ("global barriers", RFC 0010).
     pub global_barriers: bool,
     /// `copy_memory` and `write_value` ("memory commands", RFC 0010).
@@ -522,6 +527,11 @@ pub struct Features {
     /// with `Unsupported("typed buffer view")`. `false` in both presets until
     /// a host opts in.
     pub typed_buffer_views: bool,
+    /// Whether [`Descriptor::CountedBuffer`](crate::descriptor::Descriptor::CountedBuffer)
+    /// is supported. A host that reports `false` refuses it with
+    /// `Unsupported("buffer counter")`. `false` in both presets until a host
+    /// opts in.
+    pub buffer_counters: bool,
     /// Whether a graphics or mesh pipeline may supply a non-zero
     /// [`DepthBias::clamp`](crate::pipeline::DepthBias::clamp)
     /// (`depthBiasClamp`). `false` in both presets until a host opts in.
@@ -729,6 +739,7 @@ impl Features {
             sparse_resources: false,
             sparse_textures: false,
             pipeline_binaries: false,
+            view_component_mapping: false,
             global_barriers: false,
             memory_commands: false,
             value_waits: false,
@@ -746,6 +757,7 @@ impl Features {
             conservative_rasterization: false,
             fragment_shader_barycentric: false,
             typed_buffer_views: false,
+            buffer_counters: false,
             depth_bias_clamp: false,
             blend_factor: false,
             dual_source_blend: false,
@@ -850,6 +862,7 @@ mod tests {
             assert!(!features.conservative_rasterization);
             assert!(!features.fragment_shader_barycentric);
             assert!(!features.typed_buffer_views);
+            assert!(!features.buffer_counters);
             assert!(!features.depth_bias_clamp);
             assert!(!features.blend_factor);
             assert!(!features.dual_source_blend);

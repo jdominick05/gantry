@@ -20,6 +20,10 @@
 //!   dominated by the branch header (short-circuit `&&`/`||`, shared tails,
 //!   shared terminal arms), lowered into a linear-size topological-order
 //!   `OpSelectionMerge` ladder (`Ladder`);
+//! - a chain of early exits to one join that only the chain's first block
+//!   dominates (an unrolled loop with `break`): that block becomes an
+//!   `OpSwitch` with a default case only, whose merge the exits may branch
+//!   to from any depth, instead of a ladder over the chain (`breaks`);
 //! - a natural loop with one back edge and one outside successor, whose
 //!   header, if it branches, branches to the loop's merge or continue target,
 //!   or else to two blocks of the body that reconverge at a selection merge
@@ -109,6 +113,9 @@
 //! orchestrator live here; topic passes live in [`dom`], [`loops`],
 //! [`dispatch`], [`selection`], [`ladder`], and [`order`], with unit tests
 //! under `tests/`.
+mod breaks;
+#[cfg(test)]
+pub(crate) use breaks::MIN_EXITS;
 mod dispatch;
 mod dom;
 mod ladder;
@@ -241,6 +248,15 @@ pub(crate) struct Plan {
     /// node ids (`blocks + loops + entry preheader`) are allocated one per
     /// split header, so a program without one has exactly one label per node.
     pub header_body: Vec<Option<usize>>,
+    /// The merge of each block that heads a switch construct (`breaks`). Its
+    /// `header_body` label holds its instructions and branch.
+    pub switch_merge: Vec<Option<usize>>,
+    /// Branches that a switch construct structures: no selection merge of the
+    /// plan's and no ladder.
+    pub switch_exit: Vec<bool>,
+    /// The ones among them that declare a merge of their own, an
+    /// `OpUnreachable` block.
+    pub dead_end: Vec<bool>,
     /// Acyclic selection-DAG ladders for non-dominated merges and shared exits.
     pub ladders: Vec<Ladder>,
     /// Ladder index for each block that is a `Ladder::entry`.
@@ -646,6 +662,9 @@ fn plan_with(program: &Program, loop_dispatch_in_selection: bool) -> Result<Plan
         entry_preheader,
         selection: vec![None; n],
         header_body: vec![None; n],
+        switch_merge: vec![None; n],
+        switch_exit: vec![false; n],
+        dead_end: vec![false; n],
         ladders: Vec::new(),
         ladder_at: vec![None; n],
         in_ladder: vec![None; n],
@@ -663,9 +682,10 @@ fn plan_with(program: &Program, loop_dispatch_in_selection: bool) -> Result<Plan
 
     let deferred_headers = selection::plan_plain_selections(&mut plan, blocks, &dominates, &lca)?;
 
-    ladder::plan_ladders_and_selections(
+    breaks::plan_exits_and_ladders(
         &mut plan,
         blocks,
+        &order,
         &idom,
         &pdom,
         &dominates,

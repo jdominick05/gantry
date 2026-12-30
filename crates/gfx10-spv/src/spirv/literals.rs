@@ -813,6 +813,12 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                         }
                     }
                 }
+                name if emit_stage::is_dot_op(name) => {
+                    for source in sources {
+                        add(source, Ty::U32, &mut u32s, &mut f32s);
+                    }
+                    u32s.extend(emit_stage::DOT_U32S);
+                }
                 "v_fmac_f32" => {
                     for source in sources.iter().take(2) {
                         add(source, Ty::F32, &mut u32s, &mut f32s);

@@ -220,6 +220,60 @@ pub enum TextureViewDimension {
     CubeArray,
 }
 
+/// What one channel of a sampled read returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ComponentSelect {
+    /// The view's red channel.
+    Red,
+    /// The view's green channel.
+    Green,
+    /// The view's blue channel.
+    Blue,
+    /// The view's alpha channel.
+    Alpha,
+    /// Zero, whatever the texture holds.
+    Zero,
+    /// One (integer one for an integer format), whatever the texture holds.
+    One,
+}
+
+/// Which source each channel of a sampled read takes.
+///
+/// It applies to shader reads only: a view with any mapping but
+/// [`ComponentMapping::IDENTITY`] cannot be an attachment or a storage image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ComponentMapping {
+    /// The source of the red result.
+    pub r: ComponentSelect,
+    /// The source of the green result.
+    pub g: ComponentSelect,
+    /// The source of the blue result.
+    pub b: ComponentSelect,
+    /// The source of the alpha result.
+    pub a: ComponentSelect,
+}
+
+impl ComponentMapping {
+    /// Every channel reads itself.
+    pub const IDENTITY: Self = Self {
+        r: ComponentSelect::Red,
+        g: ComponentSelect::Green,
+        b: ComponentSelect::Blue,
+        a: ComponentSelect::Alpha,
+    };
+
+    /// Whether every channel reads itself.
+    pub fn is_identity(self) -> bool {
+        self == Self::IDENTITY
+    }
+}
+
+impl Default for ComponentMapping {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 /// A view over a texture, or over one swapchain image.
 ///
 /// The view names the format, the mip/layer window and the aspect; descriptors

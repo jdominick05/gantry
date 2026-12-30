@@ -166,8 +166,8 @@ use gantry_host_api::pipeline::{
 };
 use gantry_host_api::query::{QueryHeapDesc, QueryRange};
 use gantry_host_api::resource::{
-    BufferDesc, GpuAddress, HostToken, MappedRange, MemoryHeapDesc, MemoryRequirements,
-    SubresourceRange, TextureDesc, TextureViewDesc,
+    BufferDesc, ComponentMapping, GpuAddress, HostToken, MappedRange, MemoryHeapDesc,
+    MemoryRequirements, SubresourceRange, TextureDesc, TextureViewDesc,
 };
 #[cfg(test)]
 use gantry_host_api::resource::{BufferUsage, MemoryClass};
@@ -280,6 +280,8 @@ mod tests_heaps;
 #[cfg(test)]
 mod tests_locks;
 #[cfg(test)]
+mod tests_mapping;
+#[cfg(test)]
 mod tests_mesh;
 #[cfg(test)]
 mod tests_queries;
@@ -317,6 +319,9 @@ struct VkView {
     /// view owns it: it is created with the slot and destroyed with the view
     /// or its texture.
     slot_view: Option<vk::ImageView>,
+    /// Whether `view` was created with a component mapping: a shader reads it
+    /// as it is, and it is never an attachment or a storage image.
+    mapped: bool,
     /// Lazy `VK_FORMAT_R64_UINT` storage image view and binding-2 slot for
     /// 64-bit `image_atomic_*` on `R32G32Uint` storage textures.
     r64_view: Option<vk::ImageView>,
@@ -795,6 +800,10 @@ impl VkHost {
         let sparse_memory_type = sparse::memory_type(&context, &allocator);
         features.sparse_textures =
             sparse_memory_type.is_some() && context.features.residency_non_resident_strict;
+        features.view_component_mapping = context
+            .features
+            .portability_subset
+            .allows_image_view_format_swizzle();
         // A driver that wants its binaries left in its own cache is not asked
         // for them.
         let pipeline_binaries = context
@@ -1281,7 +1290,15 @@ impl HostGpu for VkHost {
     }
 
     fn create_texture_view(&self, desc: &TextureViewDesc) -> GpuResult<TextureViewId> {
-        self.create_texture_view_now(desc)
+        self.create_texture_view_now(desc, ComponentMapping::IDENTITY)
+    }
+
+    fn create_texture_view_mapped(
+        &self,
+        desc: &TextureViewDesc,
+        mapping: ComponentMapping,
+    ) -> GpuResult<TextureViewId> {
+        self.create_texture_view_now(desc, mapping)
     }
 
     fn destroy_texture_view(&self, view: TextureViewId) {

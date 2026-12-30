@@ -179,11 +179,13 @@ matching `Features` flag; the two destroys among them (`destroy_query_heap`,
 | Memory commands | `"memory commands"` | `memory_commands` | no host |
 | Value waits | `"value waits"` | `value_waits` | no host |
 | Selective depth/stencil clears (`clear_depth_stencil_planes`) | `"selective depth/stencil clears"` | `selective_depth_stencil_clears` | `VkHost` (`vkhost/mod.rs`, `vkhost/draws.rs`) |
+| View component mapping (`create_texture_view_mapped` with a non-identity `ComponentMapping`; sampled views only) | `"view component mapping"` | `view_component_mapping` | `VkHost` unless the portability subset lacks `imageViewFormatSwizzle`; on the A8 fallback path alpha reads the red byte and the colour channels read zero |
 | Sampler mirror-once (`AddressMode::MirrorOnce`) | `"sampler mirror once"` | `sampler_mirror_once` | `VkHost` where `samplerMirrorClampToEdge` is supported |
 | Extended samplers (`SamplerDescEx`, `create_root_signature_ex`; RFC 0012 SX1) | `"extended samplers"` | `extended_samplers` | `VkHost` where RFC 0005's set 0 exists (descriptor-buffer or legacy update-after-bind backend, RFC 0023) |
 | Sampler reduction (`Min` / `Max`; RFC 0012 SX2) | `"sampler reduction"` | `sampler_reduction` | `VkHost` where `samplerFilterMinmax` and `filterMinmaxImageComponentMapping` are supported |
 | Sampler custom border colours (RFC 0012 SX3) | `"sampler custom border colour"` | `sampler_custom_border_colors` (`max_custom_border_colors`) | `VkHost` where `customBorderColors` and `customBorderColorWithoutFormat` are supported |
 | Typed buffer views (`Descriptor::Buffer` with `format`; RFC 0012 TV3) | `"typed buffer view"` | `typed_buffer_views` | `VkHost` (`vkhost/heaps.rs`) |
+| Buffer counters (`Descriptor::CountedBuffer`: the counter address is in words 4-5 of the buffer record) | `"buffer counter"` | `buffer_counters` | `VkHost` (`vkhost/heaps.rs`) |
 | Stencil reference (`set_stencil_reference`; state is `DepthState::stencil`) | `"stencil reference"` | `stencil_reference` | `VkHost`; `MockHost` records the state and answers the name |
 | Depth bounds (`set_depth_bounds`; enable is `DepthState::depth_bounds_test`) | `"depth bounds"` | `depth_bounds` | `VkHost` where core `depthBounds` is supported; `MockHost` records the enable and answers the name |
 | Blend factor (`set_blend_factor`; `BlendFactor::Constant*`) | `"blend factor"` | `blend_factor` | `VkHost` (`vkhost/mod.rs`, `vkhost/pipelines.rs`) |
@@ -589,7 +591,8 @@ heap root's byte size in a `u32`.
 | 1 | address bits 47:32 in the low 16 bits; the 14-bit `STRIDE` in bits 29:16 (0 for raw, `1..=0x3FFF` for structured, `texel_bytes` for typed) |
 | 2 | `NUM_RECORDS`: byte size when raw, record count (`size / stride`) when structured, texel count (`size / texel_bytes`) when typed |
 | 3 | `OOB_SELECT` in bits 29:28 (`0` on host-encoded V#s); for typed views also `DST_SEL` (`0xFAC` with alpha, `0x3AC` with `W = SEL_1` without), 7-bit `FORMAT` code in bits 18:12, and `RESOURCE_LEVEL` (`1`) in bit 24 (`0x0100_0000 \| (code << 12) \| dst_sel`) |
-| 4-7 | zero |
+| 4-5 | the counter address of a `Descriptor::CountedBuffer`: bits 31:0 in word 4, bits 63:32 in word 5; zero without a counter |
+| 6-7 | zero |
 
 A structured view requires `size % stride == 0` (`InvalidArgument` on both
 `MockHost` and `VkHost`), `stride <= 0x3FFF`, and `size / stride <= u32::MAX`. A
@@ -1192,8 +1195,8 @@ Rules that hold across it:
   image-view format reinterpretation, A8 fallback view swizzle, sampler mip
   LOD bias on both the legacy S# and `VkHost` paths, and minimum vertex stride
   alignment. Strict core requirements (`dynamicRendering`,
-  `synchronization2`, `timelineSemaphore`, `bufferDeviceAddress`, Vulkan 1.3 /
-  SPIR-V 1.6) are unchanged, and a rejected candidate now names every missing
+  `synchronization2`, `shaderIntegerDotProduct`, `timelineSemaphore`,
+  `bufferDeviceAddress`, Vulkan 1.3 / SPIR-V 1.6) are unchanged, and a rejected candidate now names every missing
   required capability in the selection error; there is no fallback to
   `MockHost`.
 

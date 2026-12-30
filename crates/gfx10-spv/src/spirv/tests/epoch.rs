@@ -352,6 +352,34 @@ fn emit_buffer_load_fixture() -> SpirvModule {
         .expect("emit buffer load epoch fixture")
 }
 
+/// The packed byte dot products, plain, with `clamp` and swapped halves, and
+/// accumulating, then the 64-bit right shift.
+fn emit_dot_fixture() -> SpirvModule {
+    let store = |data: u32, slot: u32| [0xDC70_8000 | 4 * slot, (data << 8) | 10];
+    let mut words = vec![
+        vop1(1, 1, 2), // v_mov_b32 v1, s2
+        vop1(1, 2, 3),
+        vop1(1, 3, 4),
+        vop1(1, 10, 0x80),
+        // v_dot4_i32_i8 v4, v1, v2, v3
+        0xCC16_4004,
+        (3 << 27) | (259 << 18) | (258 << 9) | 257,
+        // v_dot4_i32_i8 v5, v1, v2, v3 op_sel:[0,1,0] op_sel_hi:[1,0,1] clamp
+        0xCC16_D005,
+        (1 << 27) | (259 << 18) | (258 << 9) | 257,
+        (0x0d << 25) | (4 << 17) | (2 << 9) | 257, // v_dot4c_i32_i8 v4, v1, v2
+        // v_lshrrev_b64 v[6:7], v1, v[2:3]
+        0xD700_0006,
+        (258 << 9) | 257,
+    ];
+    for (slot, data) in (0..).zip([4, 5, 6, 7]) {
+        words.extend(store(data, slot));
+    }
+    words.push(S_ENDPGM);
+    let program = build(&words, false);
+    emit_compute(&program, &no_io(), 5, [1, 1, 1]).expect("emit dot epoch fixture")
+}
+
 struct GoldenFixture {
     name: &'static str,
     epoch_const: &'static str,
@@ -365,6 +393,12 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
         epoch_const: "SPIRV_COMPILER_EPOCH",
         expected_digest: 0xa7d7_7380_4659_d682,
         emit: emit_compute_fixture,
+    },
+    GoldenFixture {
+        name: "dot_products",
+        epoch_const: "SPIRV_COMPILER_EPOCH",
+        expected_digest: 0x8a2e_81a2_1e4b_2083,
+        emit: emit_dot_fixture,
     },
     GoldenFixture {
         name: "vertex",
