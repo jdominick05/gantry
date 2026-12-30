@@ -319,3 +319,72 @@ fn v_ldexp_f64_and_v_frexp_f64_cover_normals_subnormals_rne_and_specials() {
     bad.push(S_ENDPGM);
     assert_eq!(compute_refusal(&build(&bad, false), 4), "valu modifier");
 }
+
+/// The float operations of a double that a device may evaluate as if a `NaN`,
+/// an infinity or the sign of a zero did not occur: `FAbs`, `FClamp`,
+/// `OpFNegate` and `OpIsNan`.
+fn assumed_double_ops(words: &[u32]) -> Vec<&'static str> {
+    const OP_EXT_INST: u32 = 12;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_FNEGATE: u32 = 127;
+    const OP_IS_NAN: u32 = 156;
+    let all = instructions(words);
+    let f64_type = all
+        .iter()
+        .find(|(op, args)| *op == OP_TYPE_FLOAT && args[1] == 64)
+        .map(|(_, args)| args[0])
+        .expect("a double type");
+    all.iter()
+        .filter_map(|(op, args)| match *op {
+            OP_FNEGATE if args[0] == f64_type => Some("FNegate"),
+            OP_EXT_INST if args[0] == f64_type && args[3] == 4 => Some("FAbs"),
+            OP_IS_NAN => Some("IsNan"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn abs_and_neg_of_a_double_source_change_the_sign_bit_only() {
+    // `v_cmp_class_f64 s[0:1]`-style results for each modifier alone, on a
+    // register and on an inline constant (`0xF2` is 1.0).
+    const NEG_ZERO: u64 = 0x8000_0000_0000_0000;
+    let cases: [(u32, u32, u32, u64, u64); 5] = [
+        // (abs, neg, source, register bits, value the class test sees)
+        (1, 0, V + 2, 0xFFF0_0000_0000_0001, 0x7FF0_0000_0000_0001),
+        (0, 1, V + 2, 0, NEG_ZERO),
+        (1, 1, V + 2, 0x7FF0_0000_0000_0001, 0xFFF0_0000_0000_0001),
+        (0, 1, 0xF2, 0, (-1.0f64).to_bits()),
+        (1, 1, 0x80, 0, NEG_ZERO),
+    ];
+    for (case, (abs, neg, src, bits, seen)) in cases.into_iter().enumerate() {
+        let mut w = vec![vop1(1, 2, 2), vop1(1, 3, 3)];
+        for bit in 0..10u32 {
+            w.extend([vop1(1, 4, 0xFF), 1u32 << bit]);
+            w.extend(vop3(0xa8, 106, src, V + 4, 0, abs, neg, 0, 0));
+            w.extend(vop3(0x101, 5, 0x80, 0x81, 106, 0, 0, 0, 0));
+            w.extend(store(5, bit));
+        }
+        w.push(S_ENDPGM);
+        let negative = seen >> 63 != 0;
+        let magnitude = seen & !NEG_ZERO;
+        let class = if magnitude > f64::INFINITY.to_bits() {
+            usize::from(magnitude >= 0x7FF8_0000_0000_0000)
+        } else if magnitude == 0 {
+            if negative { 5 } else { 6 }
+        } else {
+            assert_eq!(magnitude, 1.0f64.to_bits(), "case {case}");
+            if negative { 3 } else { 8 }
+        };
+        let module = emit_w(&format!("f64_source_modifiers_{case}"), &w, false, 4);
+        assert_eq!(
+            assumed_double_ops(&module.words),
+            Vec::<&str>::new(),
+            "case {case}"
+        );
+        let got = run(&module, &[bits as u32, (bits >> 32) as u32], 10);
+        let mut want = [0u32; 10];
+        want[class] = 1;
+        assert_eq!(got, want, "case {case}");
+    }
+}
