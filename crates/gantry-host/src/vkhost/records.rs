@@ -40,19 +40,48 @@ use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, Text
 use super::commands::{Used, WRONG_KIND};
 use super::heaps::{
     buffer_descriptor_record, buffer_record, check_copies, check_heap, check_texture_extent,
-    check_write, counted_buffer_record, sampler_record_for, texture_record_shaped_formatted, Heap,
-    Names, Record,
+    check_write, record_bytes, sampler_record_for, texture_record_shaped_formatted, Heap, Names,
+    Record,
 };
 use super::pipelines::{push, TextureSet};
 use super::pool_cache::CMD_PUSH_BYTES;
 use super::roots::{check_sampler_for_device, heap_pair, SetSlot};
 use super::scrub::HeapMemory;
-use super::textures::{check_image_slot, check_storage_image_slot};
-use super::{lock_list_live, write_set, Submission, VkHost};
+use super::textures::{check_image_slot, check_storage_image_slot, TextureTable};
+use super::{lock_list_live, write_set, Submission, VkHost, VkTexture, VkView};
 use crate::resources::{Buffer, MemoryKind};
 
+/// The record of a T# in image slot `slot`, `slot64` being its 64-bit one.
+/// `empty_high` is the address half that keeps a V# read of the record off
+/// everything ([`VkHost::empty_high`]).
+pub(super) fn texture_slot_record(
+    view: TextureViewId,
+    (slot, slot64): (u32, u32),
+    dimension: TextureViewDimension,
+    format_field: u32,
+    (width, height, depth_or_layers): (u32, u32, u32),
+    storage: bool,
+    empty_high: u32,
+) -> Record {
+    let mut record = texture_record_shaped_formatted(
+        view,
+        slot,
+        dimension,
+        format_field,
+        width,
+        height,
+        depth_or_layers,
+    );
+    if storage {
+        record.words[1] |= crate::texture::STORAGE_IMAGE_FLAG;
+    }
+    record.words[1] |= empty_high;
+    record.words[7] = slot64;
+    record
+}
+
 /// A descriptor that passed every row, before its RFC 0005 slot is taken.
-enum Planned {
+pub(super) enum Planned {
     /// A V#, whole already.
     Ready(Record),
     /// A T# of `view`, `width` x `height` x `depth_or_layers`, once the view
@@ -86,14 +115,14 @@ fn write_memory(buffer: &Buffer, offset: u64, len: usize, bytes: Option<&[u8]>) 
     // offset + len)` is guaranteed by the caller:
     // - `create_heap_now` writes a brand-new buffer not yet published to
     //   `heaps` or `Scrub`;
-    // - the pure-buffer fast path in `write_heap_now` holds `heaps_write()`
-    //   (excluding every other heap write/copy/destroy) and only enters when
-    //   every overwritten slot holds a buffer/empty record (`!has_non_buffer`),
-    //   so no slot in the range is indexed in `Scrub` and `Scrub::scrub`
-    //   cannot touch any byte in `[offset, offset + len)`;
-    // - every other path in `write_heap_now` and `copy_heap_now` holds
+    // - the exclusive paths of `write_heap_now` and `copy_heap_now` hold
     //   `heaps_write()` and `texture_set` (when present), excluding both
-    //   other heap writers and `Scrub::scrub`.
+    //   other heap writers and `Scrub::scrub`;
+    // - the shared paths (`records_shared.rs`) hold `heaps_read()`, which
+    //   excludes the exclusive ones, and the write locks of the record blocks
+    //   over the range, which excludes each other. They hold `texture_set`
+    //   as well wherever a slot of the range holds or gets a T#; the other
+    //   slots are not indexed in `Scrub`, so `Scrub::scrub` leaves them alone.
     // A submission reading the range while it runs is the caller's race, as
     // on D3D12, where a descriptor in use must not be rewritten.
     unsafe {
@@ -106,22 +135,32 @@ fn write_memory(buffer: &Buffer, offset: u64, len: usize, bytes: Option<&[u8]>) 
     Ok(())
 }
 
-/// Write `count` slots of `heap` from `first` into its memory, if it has
-/// any.
-fn write_slots(heap: &Heap<Buffer>, first: u32, count: u32) -> GpuResult<()> {
+/// Put `records`, which `heap` holds from slot `first`, into its memory, if
+/// it has any. The caller excludes every other writer of those slots
+/// ([`write_memory`]).
+pub(super) fn write_records(
+    heap: &Heap<Buffer>,
+    first: u32,
+    records: &[Option<Record>],
+) -> GpuResult<()> {
     match &heap.memory {
         Some(buffer) => {
             let offset = u64::from(first) * u64::from(heap.stride());
-            let bytes = heap.bytes(first, count);
+            let bytes = record_bytes(heap.stride(), records);
             write_memory(buffer, offset, bytes.len(), Some(&bytes))
         }
         None => Ok(()),
     }
 }
 
+/// [`write_records`] of the `count` slots of `heap` from `first`.
+fn write_slots(heap: &Heap<Buffer>, first: u32, count: u32) -> GpuResult<()> {
+    write_records(heap, first, &heap.records(first, count))
+}
+
 /// The mapping of a shader-visible heap, as the scrub writes it (RFC 0013
 /// section 8.4); `None` for a staging heap.
-fn heap_memory(heap: &Heap<Buffer>) -> Option<HeapMemory> {
+pub(super) fn heap_memory(heap: &Heap<Buffer>) -> Option<HeapMemory> {
     let buffer = heap.memory.as_ref()?;
     let base = buffer.mapped()?;
     // SAFETY: the buffer is the heap's upload memory, persistently mapped and
@@ -191,6 +230,12 @@ impl VkHost {
         }
     }
 
+    /// The high address half that every image record carries, where the device
+    /// has an empty range (`empty_range.rs`), and 0 elsewhere.
+    pub(super) fn empty_high(&self) -> u32 {
+        self.empty_range.as_ref().map_or(0, |range| range.high())
+    }
+
     /// The submission lock where a heap write needs it, and the host-timeline
     /// values it retires against.
     ///
@@ -215,57 +260,11 @@ impl VkHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        let device = &self.context.device;
-        let needs_textures_or_samplers = descriptors
-            .iter()
-            .any(|d| !matches!(d, Descriptor::Buffer(_) | Descriptor::CountedBuffer { .. }));
-        // Fast path for pure-buffer writes: avoid touching `submission`, `textures`,
-        // or `texture_set` locks unless an overwritten slot held a sampler/T# record.
-        if !needs_textures_or_samplers {
-            let mut heaps = self.heaps_write();
-            let entry = heaps.get(heap)?;
-            check_write(entry, first, descriptors, |_| {
-                Err(GpuError::InvalidArgument("descriptor kind mismatch"))
-            })?;
-            let kind = entry.desc.kind;
-            let mut records = Vec::with_capacity(descriptors.len());
-            for descriptor in descriptors {
-                let Some(record) = buffer_descriptor_record(descriptor, kind) else {
-                    return Err(GpuError::InvalidArgument("descriptor kind mismatch"));
-                };
-                records.push(Some(record?));
-            }
-            let count = records.len() as u32;
-            if !entry.has_non_buffer(first, count) {
-                let entry = heaps.get_mut(heap)?;
-                let _ = entry.store(first, records);
-                return write_slots(entry, first, count);
-            }
-            // At least one replaced slot holds a T# or S#: drop `heaps` and
-            // re-enter in strict lock order (`submission -> heaps -> texture_set`)
-            // so `Scrub::scrub`, under the set's lock, cannot race
-            // `write_slots`.
-            let samplers = entry.desc.kind.is_sampler();
-            drop(heaps);
-            let (_submission, last, completed) = self.heap_write_point(samplers);
-            let mut heaps = self.heaps_write();
-            let entry = heaps.get_mut(heap)?;
-            let mut set = self.texture_set.as_ref().map(write_set);
-            let replaced = entry.store(first, records);
-            let written = write_slots(entry, first, count);
-            if let Some(set) = set.as_deref_mut() {
-                let memory = heap_memory(entry);
-                for at in 0..count {
-                    set.note_record(heap, first + at, None, memory);
-                }
-                let uses = replaced.iter().filter_map(Record::sampler_slot);
-                set.retire(device, uses.map(SetSlot::Record), last, completed);
-                if set.has_retired() {
-                    self.note_other_retired(completed.saturating_add(1));
-                }
-            }
-            return written;
+        if let Some(done) = self.write_heap_shared(heap, first, descriptors) {
+            return done;
         }
+        // A sampler heap, or a view's first write.
+        let device = &self.context.device;
         let samplers = self.heaps_read().get(heap)?.desc.kind.is_sampler();
         let (submission, last, completed) = self.heap_write_point(samplers);
         let mut heaps = self.heaps_write();
@@ -280,93 +279,9 @@ impl VkHost {
         let kind = entry.desc.kind;
         let mut plans = Vec::with_capacity(descriptors.len());
         for descriptor in descriptors {
-            plans.push(match descriptor {
-                Descriptor::Buffer(view) => Planned::Ready(buffer_record(view, kind)?),
-                Descriptor::CountedBuffer {
-                    view,
-                    counter_address,
-                } => Planned::Ready(counted_buffer_record(view, *counter_address, kind)?),
-                Descriptor::Texture(view) | Descriptor::StorageTexture(view) => {
-                    self.texture_set()?;
-                    let (desc, payload) = textures.view(*view)?;
-                    let texture = textures.desc(desc.texture)?;
-                    let storage = matches!(descriptor, Descriptor::StorageTexture(_))
-                        || kind == DescriptorKind::UnorderedAccessView;
-                    if storage {
-                        let has_storage = payload.usage.contains(vk::ImageUsageFlags::STORAGE);
-                        let write_without_format =
-                            self.storage_write_without_format(&texture, desc.format);
-                        check_storage_image_slot(
-                            &desc,
-                            &texture,
-                            has_storage,
-                            write_without_format,
-                        )?;
-                    } else {
-                        let sampled = payload.usage.contains(vk::ImageUsageFlags::SAMPLED);
-                        let filterable = self.linear_filterable(&texture, desc.format);
-                        check_image_slot(&desc, &texture, sampled, filterable)?;
-                    }
-                    let (width, height, depth) = texture.mip_extent(desc.base_mip);
-                    check_texture_extent(width, height, depth)?;
-                    let depth_or_layers = match desc.dimension {
-                        TextureViewDimension::D3 => depth,
-                        TextureViewDimension::D1Array
-                        | TextureViewDimension::D2Array
-                        | TextureViewDimension::CubeArray => desc.layer_count,
-                        TextureViewDimension::D1
-                        | TextureViewDimension::D2
-                        | TextureViewDimension::Cube => 1,
-                    };
-                    if depth_or_layers > (1 << 13) {
-                        return Err(GpuError::Unsupported("texture descriptor extent"));
-                    }
-                    let format_field = if desc.aspect == TextureAspect::Stencil {
-                        crate::texture::FORMAT_STENCIL_UINT
-                    } else if desc.format == Format::R32Uint {
-                        crate::texture::FORMAT_R32_UINT
-                    } else if desc.format.is_unsigned_integer() {
-                        crate::texture::FORMAT_UINT_UNKNOWN
-                    } else if desc.format.is_signed_integer() {
-                        crate::texture::FORMAT_SINT_UNKNOWN
-                    } else {
-                        0
-                    };
-                    Planned::Texture {
-                        view: *view,
-                        dimension: desc.dimension,
-                        width,
-                        height,
-                        depth_or_layers,
-                        storage,
-                        format_field,
-                    }
-                }
-                Descriptor::Sampler(_) | Descriptor::SamplerEx(_) => {
-                    self.texture_set()?;
-                    // A legacy sampler is its `from_legacy` form: one check,
-                    // one key, one `VkSampler` (RFC 0012 section 15).
-                    let desc = match descriptor {
-                        Descriptor::SamplerEx(desc) => *desc,
-                        Descriptor::Sampler(desc) => SamplerDescEx::from_legacy(desc),
-                        _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
-                    };
-                    check_sampler_for_device(
-                        &desc,
-                        self.max_lod_bias,
-                        self.max_sampler_anisotropy,
-                        self.features.sampler_mirror_once,
-                        self.features.sampler_reduction,
-                        self.features.sampler_custom_border_colors,
-                        self.context
-                            .features
-                            .portability_subset
-                            .allows_mutable_comparison_samplers(),
-                    )?;
-                    Planned::Sampler(desc)
-                }
-                // `check_write` refused every other descriptor by kind.
-                _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
+            plans.push(match buffer_descriptor_record(descriptor, kind) {
+                Some(record) => Planned::Ready(record?),
+                None => self.plan_record(&textures, kind, descriptor)?,
             });
         }
         // The slots: a view keeps its image slot (taken now if it has none),
@@ -408,23 +323,16 @@ impl VkHost {
                         self.view_slot(&mut textures, set, view, completed)
                             .map(|slot| (slot, 0))
                     };
-                    slots.map(|(slot, slot64)| {
-                        let mut record = texture_record_shaped_formatted(
+                    slots.map(|slots| {
+                        texture_slot_record(
                             view,
-                            slot,
+                            slots,
                             dimension,
                             format_field,
-                            width,
-                            height,
-                            depth_or_layers,
-                        );
-                        if storage {
-                            record.words[1] |= crate::texture::STORAGE_IMAGE_FLAG;
-                        }
-                        record.words[1] |=
-                            self.empty_range.as_ref().map_or(0, |range| range.high());
-                        record.words[7] = slot64;
-                        record
+                            (width, height, depth_or_layers),
+                            storage,
+                            self.empty_high(),
+                        )
                     })
                 }
                 (Planned::Sampler(desc), Some(set)) => {
@@ -496,6 +404,93 @@ impl VkHost {
             }
         }
         written
+    }
+
+    /// `VkHost`'s rows for a T# or an S#, before it takes a slot.
+    pub(super) fn plan_record(
+        &self,
+        textures: &TextureTable<VkTexture, VkView>,
+        kind: DescriptorKind,
+        descriptor: &Descriptor,
+    ) -> GpuResult<Planned> {
+        Ok(match descriptor {
+            Descriptor::Texture(view) | Descriptor::StorageTexture(view) => {
+                self.texture_set()?;
+                let (desc, payload) = textures.view(*view)?;
+                let texture = textures.desc(desc.texture)?;
+                let storage = matches!(descriptor, Descriptor::StorageTexture(_))
+                    || kind == DescriptorKind::UnorderedAccessView;
+                if storage {
+                    let has_storage = payload.usage.contains(vk::ImageUsageFlags::STORAGE);
+                    let write_without_format =
+                        self.storage_write_without_format(&texture, desc.format);
+                    check_storage_image_slot(&desc, &texture, has_storage, write_without_format)?;
+                } else {
+                    let sampled = payload.usage.contains(vk::ImageUsageFlags::SAMPLED);
+                    let filterable = self.linear_filterable(&texture, desc.format);
+                    check_image_slot(&desc, &texture, sampled, filterable)?;
+                }
+                let (width, height, depth) = texture.mip_extent(desc.base_mip);
+                check_texture_extent(width, height, depth)?;
+                let depth_or_layers = match desc.dimension {
+                    TextureViewDimension::D3 => depth,
+                    TextureViewDimension::D1Array
+                    | TextureViewDimension::D2Array
+                    | TextureViewDimension::CubeArray => desc.layer_count,
+                    TextureViewDimension::D1
+                    | TextureViewDimension::D2
+                    | TextureViewDimension::Cube => 1,
+                };
+                if depth_or_layers > (1 << 13) {
+                    return Err(GpuError::Unsupported("texture descriptor extent"));
+                }
+                let format_field = if desc.aspect == TextureAspect::Stencil {
+                    crate::texture::FORMAT_STENCIL_UINT
+                } else if desc.format == Format::R32Uint {
+                    crate::texture::FORMAT_R32_UINT
+                } else if desc.format.is_unsigned_integer() {
+                    crate::texture::FORMAT_UINT_UNKNOWN
+                } else if desc.format.is_signed_integer() {
+                    crate::texture::FORMAT_SINT_UNKNOWN
+                } else {
+                    0
+                };
+                Planned::Texture {
+                    view: *view,
+                    dimension: desc.dimension,
+                    width,
+                    height,
+                    depth_or_layers,
+                    storage,
+                    format_field,
+                }
+            }
+            Descriptor::Sampler(_) | Descriptor::SamplerEx(_) => {
+                self.texture_set()?;
+                // A legacy sampler is its `from_legacy` form: one check,
+                // one key, one `VkSampler` (RFC 0012 section 15).
+                let desc = match descriptor {
+                    Descriptor::SamplerEx(desc) => *desc,
+                    Descriptor::Sampler(desc) => SamplerDescEx::from_legacy(desc),
+                    _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
+                };
+                check_sampler_for_device(
+                    &desc,
+                    self.max_lod_bias,
+                    self.max_sampler_anisotropy,
+                    self.features.sampler_mirror_once,
+                    self.features.sampler_reduction,
+                    self.features.sampler_custom_border_colors,
+                    self.context
+                        .features
+                        .portability_subset
+                        .allows_mutable_comparison_samplers(),
+                )?;
+                Planned::Sampler(desc)
+            }
+            // `check_write` refused every other descriptor by kind.
+            _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
+        })
     }
 
     /// The image slot of `view`, taken now if it has none; the caller holds
@@ -646,6 +641,10 @@ impl VkHost {
     }
 
     pub(super) fn copy_heap_now(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        if let Some(done) = self.copy_heap_shared(copies) {
+            return done;
+        }
+        // Into a sampler heap.
         let device = &self.context.device;
         let samplers = {
             let heaps = self.heaps_read();

@@ -241,6 +241,7 @@ mod commands;
 mod device;
 mod draws;
 mod execution;
+mod heap_blocks;
 mod heaps;
 mod image_addresses;
 mod lifecycle;
@@ -262,6 +263,7 @@ mod queries;
 mod record_cmd;
 mod record_draw;
 mod records;
+mod records_shared;
 mod rect_list;
 mod roots;
 mod scrub;
@@ -283,6 +285,8 @@ mod tests_draws;
 mod tests_execution;
 #[cfg(test)]
 mod tests_formats;
+#[cfg(test)]
+mod tests_heap_blocks;
 #[cfg(test)]
 mod tests_heaps;
 #[cfg(test)]

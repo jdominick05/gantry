@@ -572,8 +572,10 @@ impl VkHost {
             .fetch_add(2, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Bump `range_epoch` by 2 (always odd, never 0) while holding `heaps.write()`
-    /// when `copy_descriptors` mutates descriptor slots.
+    /// Bump `range_epoch` by 2 (always odd, never 0) when `copy_descriptors`
+    /// has mutated descriptor slots, while still holding what it wrote under:
+    /// `heaps.write()`, or `heaps.read()` with the slots' record blocks, so a
+    /// check that reads the new epoch also reads the new records.
     pub(super) fn bump_range_epoch(&self) {
         self.range_epoch
             .fetch_add(2, std::sync::atomic::Ordering::Release);
