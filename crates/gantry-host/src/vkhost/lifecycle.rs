@@ -28,7 +28,7 @@ use super::textures::TextureTable;
 use super::textures::{
     a8_path, check_format_usage_via_partner, check_image_limits,
     check_texture_desc_with_portability, check_view, full_aspect, image_flags, image_format_list,
-    image_query_error, image_usage, image_view_formats, rgb9e5_partner_plan,
+    image_query_error, image_usage, image_view_formats, mapped_view_usage, rgb9e5_partner_plan,
     rgb9e5_view_partner_refusal, rgb9e5_view_partner_supported, srgb_partner, texture_state,
     view_usage_for, view_vk_format, vk_component_mapping, vk_format,
 };
@@ -1130,7 +1130,7 @@ impl VkHost {
             // The record keeps the depth-stencil bit, which picks the layout a
             // shader reads in, and loses what a mapped view cannot be used as.
             let usage = if mapped {
-                usage & !(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                mapped_view_usage(usage)
             } else {
                 usage
             };

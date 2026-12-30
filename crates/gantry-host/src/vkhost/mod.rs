@@ -280,6 +280,8 @@ mod tests_heaps;
 #[cfg(test)]
 mod tests_locks;
 #[cfg(test)]
+mod tests_mapping;
+#[cfg(test)]
 mod tests_mesh;
 #[cfg(test)]
 mod tests_queries;

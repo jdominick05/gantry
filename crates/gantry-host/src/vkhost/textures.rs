@@ -273,6 +273,12 @@ pub(crate) const FALLBACK_SLOT_SWIZZLE: vk::ComponentMapping = vk::ComponentMapp
     a: vk::ComponentSwizzle::R,
 };
 
+/// What a mapped view keeps of its usages: Vulkan allows a component mapping
+/// on neither a storage image nor an attachment.
+pub(crate) fn mapped_view_usage(usage: vk::ImageUsageFlags) -> vk::ImageUsageFlags {
+    usage & !(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+}
+
 /// The Vulkan component mapping of a sampled view created with `mapping`.
 ///
 /// A fallback `A8Unorm` texture (`a8_fallback`) stores its alpha in red, so
