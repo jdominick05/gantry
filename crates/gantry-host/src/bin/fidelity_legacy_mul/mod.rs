@@ -8,13 +8,13 @@
 //! mode and without the operand pairs that have a denormal: that still shows signs of zero,
 //! NaN, infinity and constants, but not flushing.
 
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use ash::vk;
 use gantry_host::context::Context;
 use gantry_host::pipeline::ComputePipeline;
 use gantry_host::resources::{Allocator, MemoryKind};
-use gantry_host::sync::{Frames, barrier};
-use gfx10_spv::spirv::{EmitOptions, F32DenormMode, emit_compute_with_options};
+use gantry_host::sync::{barrier, Frames};
+use gfx10_spv::spirv::{emit_compute_with_options, EmitOptions, F32DenormMode};
 
 /// Operand pairs: every pair of these.
 const VALUES: [u32; 26] = [
