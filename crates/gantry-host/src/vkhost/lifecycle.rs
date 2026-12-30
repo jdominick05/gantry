@@ -898,6 +898,8 @@ impl VkHost {
             .pending_transitions
             .retain(|pending| pending.texture != texture);
         let dropped_pending = submission.pending_transitions.len() < before;
+        // A view that was destroyed before its texture may wait in there, and has to go first.
+        let views_wait = !submission.views_retired.is_empty();
         self.push_binds(&submission);
         let last = submission.timeline.value();
         let bind_gate = self.forget_reserved_texture(texture, last);
@@ -910,7 +912,10 @@ impl VkHost {
             let out = textures.retire_with(
                 texture,
                 |views| {
-                    if dropped_pending && views.iter().all(|view| view.slots().next().is_none()) {
+                    if dropped_pending
+                        && !views_wait
+                        && views.iter().all(|view| view.slots().next().is_none())
+                    {
                         0
                     } else {
                         last

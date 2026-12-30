@@ -12,7 +12,7 @@ use gantry_host_api::pipeline::{RootSignatureDesc, StaticSampler};
 use gantry_host_api::query::{QueryHeapDesc, QueryKind};
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, MemoryHeapDesc, ResourceState, SubresourceRange,
-    TextureAspect, TextureDesc, TextureUsage,
+    TextureAspect, TextureDesc, TextureUsage, TextureViewDesc,
 };
 use gantry_host_api::sparse::TilePoolDesc;
 use gantry_host_api::{GpuError, HostGpu};
@@ -113,6 +113,17 @@ fn texture_created_and_destroyed_without_submit_frees_immediately_and_keeps_queu
         host.memory_stats().unwrap().live_image_count,
         count_with_ephemeral - 1
     );
+
+    // A view that was destroyed before its texture waits for the submission in
+    // flight, so the texture waits too: an image outlives its views.
+    let viewed = host.create_texture(&desc).unwrap();
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(viewed, Format::R8G8B8A8Unorm))
+        .unwrap();
+    host.destroy_texture_view(view);
+    host.destroy_texture(viewed);
+    assert_eq!(host.submission_count(), mid_submits);
+    assert!(host.textures_read().has_retired());
 
     // Destroying `submitted_tex` while `gate` is still held must defer it.
     host.destroy_texture(submitted_tex);
