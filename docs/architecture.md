@@ -497,7 +497,9 @@ documentation, without raising the Vulkan 1.3 device floor:
   packed `f16` (including `v_fmamk_f16`, `v_fmaak_f16`, `v_ldexp_f16`,
   `v_frexp_{mant,exp_i16}_f16`, `v_cvt_norm_{i16,u16}_f16`), single-rounding
   legacy FMA (`v_fma_legacy_f32` VOP3 `0x140`, `v_fmac_legacy_f32` VOP2 `0x006`
-  with `0 * x = +0.0`), saturating `v_cvt_{i,u}32_f64` (`NaN -> 0`),
+  with `0 * x = +0.0`; these and `v_fma_f32` emit `GLSL.std.450 Fma`, which is
+  fused on hardware that fuses but which Vulkan does not promise to fuse
+  without `VK_KHR_shader_fma`), saturating `v_cvt_{i,u}32_f64` (`NaN -> 0`),
   `v_cmp[x]_*_f64` and `v_cmp[x]_class_f64`, `v_ldexp_f64` and
   `v_frexp_{mant,exp_i32}_f64`, and domain-guarded `v_{sqrt,rsq,log}_f32` /
   `v_{sqrt,rsq}_f64` (omitting all guard instructions when the operand is

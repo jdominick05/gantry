@@ -9,7 +9,8 @@
 //!   product with a zero accumulator is `0`, a denormal accumulator is `0`
 //!   before the add); `v_mac_f32` and `v_mad_f32` are unfused (`(1 + 2^-23) *
 //!   (1 - 2^-24) - 1` is `0`), while `v_fma_legacy_f32` (RDNA2 VOP3 `0x140`)
-//!   is fused (`2^-24 - 2^-47 = 0x337F_FFFE`) and applies legacy `0 * anything = +0.0`
+//!   is fused (`2^-24 - 2^-47 = 0x337F_FFFE`; `0` is also accepted, see
+//!   `FMA_LEGACY_FUSED`) and applies legacy `0 * anything = +0.0`
 //!   with VOP3 `abs`/`neg`/`omod`/`clamp`;
 //! - `v_sin_f32`/`v_cos_f32` reduce the revolution count to a quadrant before
 //!   scaling, so a huge finite value is zero revolutions, an exact quarter or
@@ -30,6 +31,33 @@ use gantry_host::sync::{barrier, Frames};
 
 #[path = "fidelity_legacy_mul/mod.rs"]
 mod legacy_mul;
+
+/// The case of [`EXPECTED`] whose result depends on fusion:
+/// `(1 + 2^-23) * (1 - 2^-24) - 1`. The console instruction rounds once and gives
+/// `0x337F_FFFE`, and we emit `GLSL.std.450 Fma`, which a device that fuses computes so.
+/// Vulkan does not promise it: the precision table has `fma()` as "Inherited from OpFMul
+/// followed by OpFAdd", and only `OpFmaKHR` (`VK_KHR_shader_fma`) is "Correctly rounded".
+/// A device may therefore round the product first, which gives exactly `0`.
+const FMA_LEGACY_FUSED: usize = 33;
+const SEPARATELY_ROUNDED: u32 = 0;
+
+/// Whether dword `index` of the readback is a result that its case allows.
+fn case_holds(index: usize, got: u32, want: u32) -> bool {
+    match index {
+        27 | 28 => (f32::from_bits(got) - f32::from_bits(want)).abs() <= SIN_COS_ERROR,
+        FMA_LEGACY_FUSED => got == want || got == SEPARATELY_ROUNDED,
+        _ => got == want,
+    }
+}
+
+fn report_fusion(mode: &str, got: u32) {
+    let rounding = if got == SEPARATELY_ROUNDED {
+        "rounded the product first"
+    } else {
+        "fused"
+    };
+    println!("fma_legacy fused ({mode}): {got:#010x}, the device {rounding}");
+}
 
 /// The dwords in store order (byte offset = 4 * index).
 const EXPECTED: [(&str, u32); 36] = [
@@ -535,12 +563,7 @@ fn run(context: &Context) -> Result<()> {
     }
     let mut wrong = Vec::new();
     for (index, (&got, (name, want))) in got.iter().zip(EXPECTED).enumerate() {
-        let ok = if matches!(index, 27 | 28) {
-            (f32::from_bits(got) - f32::from_bits(want)).abs() <= SIN_COS_ERROR
-        } else {
-            got == want
-        };
-        if !ok {
+        if !case_holds(index, got, want) {
             wrong.push(format!(
                 "{name}: got {got:#010x} ({}), expected {want:#010x}",
                 f32::from_bits(got)
@@ -551,6 +574,7 @@ fn run(context: &Context) -> Result<()> {
         return Err(anyhow!("fidelity mismatch: {}", wrong.join("; ")));
     }
 
+    report_fusion("sw", got[FMA_LEGACY_FUSED]);
     let arithmetic: Vec<String> = got[..11]
         .iter()
         .map(|bits| format!("{bits:#010x}"))
@@ -732,13 +756,9 @@ fn run_hw_ftz_suite(
         &[],
         EXPECTED.len(),
     )?;
+    report_fusion("hw_ftz", got[FMA_LEGACY_FUSED]);
     for (index, (&bits, (name, want))) in got.iter().zip(EXPECTED).enumerate() {
-        let ok = if matches!(index, 27 | 28) {
-            (f32::from_bits(bits) - f32::from_bits(want)).abs() <= SIN_COS_ERROR
-        } else {
-            bits == want
-        };
-        if !ok {
+        if !case_holds(index, bits, want) {
             return Err(anyhow!(
                 "hw_ftz fidelity mismatch on {name}: got {bits:#010x}, expected {want:#010x}"
             ));
