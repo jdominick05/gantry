@@ -44,13 +44,15 @@ impl std::fmt::Debug for HeapBacking {
 impl Drop for HeapBacking {
     fn drop(&mut self) {
         self.ledger.record_placed_heap_destroyed(self.size);
+        // Before the memory goes: from then on its handle may be given to a new heap or
+        // block, which must not be taken for this one.
+        self.retired.free_block(self.memory.as_raw());
         unsafe {
             if self.mapped.is_some() {
                 self.device.unmap_memory(self.memory);
             }
             self.device.free_memory(self.memory, None);
         }
-        self.retired.free_block(self.memory.as_raw());
     }
 }
 
