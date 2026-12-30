@@ -36,10 +36,16 @@ fn a_transition_orders_an_aliasing_buffer_too() {
         let context = Context::new(true, Some(device), None).expect("a headless Vulkan device");
         let host = VkHost::new(context).expect("a host");
         let usage = BufferUsage::STAGING;
-        let heap = host
-            .create_heap(&MemoryHeapDesc::new(BYTES, MemoryClass::Device))
-            .expect("a heap");
         let placed = BufferDesc::new(BYTES, usage).in_memory(MemoryClass::Device);
+        let needs = host
+            .buffer_memory_requirements(&placed)
+            .expect("requirements");
+        let heap = host
+            .create_heap(
+                &MemoryHeapDesc::new(needs.size, MemoryClass::Device)
+                    .with_alignment(needs.alignment),
+            )
+            .expect("a heap");
         let written = host
             .create_placed_buffer(heap, 0, &placed)
             .expect("the first buffer");
