@@ -132,10 +132,10 @@ use std::collections::HashMap;
 
 pub(in crate::spirv) use emit_options::HelperClass;
 pub use emit_options::{
-    BvhAddressMode, BvhCallLimit, BvhFloatMode, BvhMode, BvhSpec, BvhTelemetry, ColorOutputKind, EmitOptions,
-    F32DenormMode, HelperInlinePolicy, HelperLanePolicy, ReadOnlyResource, StaticSamplerSite,
-    emit_compute_root_with, emit_compute_with_options, emit_fragment_root_with_options,
-    emit_mesh_root_with_options, emit_vertex_root_with_options,
+    BvhAddressMode, BvhCallLimit, BvhFloatMode, BvhMode, BvhSpec, BvhTelemetry, ColorOutputKind,
+    EmitOptions, F32DenormMode, HelperInlinePolicy, HelperLanePolicy, LoopLimitReport,
+    ReadOnlyResource, StaticSamplerSite, emit_compute_root_with, emit_compute_with_options,
+    emit_fragment_root_with_options, emit_mesh_root_with_options, emit_vertex_root_with_options,
 };
 pub use emit_stage::{MeshOptions, MeshShape, MeshTopology, emit_mesh_root, emit_mesh_root_with};
 pub use emit_stage::{
@@ -145,7 +145,7 @@ pub use emit_stage::{
     root_view_load_counts,
 };
 pub use entry::{emit, emit_address_probe, emit_io};
-pub use module::{BvhLoopBound, SpirvModule, Stage, TextureReflection};
+pub use module::{BvhLoopBound, LoopBound, SpirvModule, Stage, TextureReflection};
 pub use root::{
     ComputeRoot, HeapBinding, HeapKind, RootBlock, RootField, RootMember, RootShape, SgprBinding,
     StageRoot,

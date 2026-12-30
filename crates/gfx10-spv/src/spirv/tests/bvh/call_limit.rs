@@ -380,3 +380,69 @@ fn loop_bound_changes_no_module_without_a_test_in_a_loop() {
         emit(software_options(spec).with_bvh_loop_limit(loop_bound(1)))
     );
 }
+
+#[test]
+fn both_bvh_and_general_loop_limits_work_and_neither_counts_twice() {
+    let spec = BvhSpec::rdna2_public_spec();
+    let code = same_node_for_ever();
+
+    // 1. BVH limit <= general limit: BVH counter stops at 16 (not 8).
+    let opts_bvh_tighter = software_options(spec)
+        .with_bvh_loop_limit(loop_bound(16))
+        .with_loop_limit(loop_bound(32));
+    let m1 = emit(&code, opts_bvh_tighter.clone());
+    assert_eq!(m1.bvh_loop_bound, BvhLoopBound::Loops(1));
+    assert_eq!(m1.loop_bound, LoopBound::Loops(1));
+    let mem1 = run(&code, 5, opts_bvh_tighter);
+    assert_eq!(mem1[&(OUT_BASE + 16)], 16);
+    assert_eq!(mem1[&OUT_BASE], UNWRITTEN);
+
+    // 2. General limit < BVH limit: per-entry counter stops at 16 (not 8).
+    let opts_gen_tighter = software_options(spec)
+        .with_bvh_loop_limit(loop_bound(32))
+        .with_loop_limit(loop_bound(16));
+    let m2 = emit(&code, opts_gen_tighter.clone());
+    assert_eq!(m2.bvh_loop_bound, BvhLoopBound::Loops(1));
+    assert_eq!(m2.loop_bound, LoopBound::Loops(1));
+    let mem2 = run(&code, 5, opts_gen_tighter);
+    assert_eq!(mem2[&(OUT_BASE + 16)], 16);
+    assert_eq!(mem2[&OUT_BASE], UNWRITTEN);
+
+    // 3. Equal limits on nested traversal loops: shared BVH budget of 16 runs
+    //    4 outer rounds * 3 inner tests = 12 (never halved by double counting).
+    let nested = nested_loops();
+    let opts_equal = software_options(spec)
+        .with_bvh_loop_limit(loop_bound(16))
+        .with_loop_limit(loop_bound(16));
+    let m3 = emit(&nested, opts_equal.clone());
+    assert_eq!(m3.bvh_loop_bound, BvhLoopBound::Loops(2));
+    assert_eq!(m3.loop_bound, LoopBound::Loops(2));
+    let mem3 = run(&nested, 5, opts_equal);
+    assert_eq!(mem3[&(OUT_BASE + 16)], 12);
+
+    // 4. BVH loop (2 tests) followed by an endless non-BVH loop: both bounds on
+    //    lets the traversal finish and stops the non-BVH loop at the general limit.
+    let mut mixed = ray_at_the_box();
+    mixed.push(0xBE8C_0380); // s_mov_b32 s12, 0
+    let bvh_top = mixed.len();
+    mixed.push(0x800C_810C); // s_add_u32 s12, s12, 1
+    mixed.extend(mimg_bvh(BVH_OP, 12, 1, 4, false));
+    mixed.push(0xBF0A_820C); // s_cmp_lt_u32 s12, 2
+    branch(&mut mixed, S_CBRANCH_SCC1, bvh_top);
+    let spin_top = mixed.len();
+    count_and_store(&mut mixed);
+    mixed.push(0xBF07_800C); // s_cmp_lg_u32 s12, 0 (always true: s12 == 2)
+    branch(&mut mixed, S_CBRANCH_SCC1, spin_top);
+    global_store_x4(&mut mixed, 0, 12);
+    mixed.push(0xBF81_0000);
+
+    let opts_mixed = software_options(spec)
+        .with_bvh_loop_limit(loop_bound(8))
+        .with_loop_limit(loop_bound(10));
+    let m4 = emit(&mixed, opts_mixed.clone());
+    assert_eq!(m4.bvh_loop_bound, BvhLoopBound::Loops(1));
+    assert_eq!(m4.loop_bound, LoopBound::Loops(2));
+    let mem4 = run(&mixed, 5, opts_mixed);
+    assert_eq!(mem4[&(OUT_BASE + 16)], 10);
+    assert_eq!(mem4[&OUT_BASE], UNWRITTEN);
+}

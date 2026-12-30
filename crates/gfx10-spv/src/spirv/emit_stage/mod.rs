@@ -21,6 +21,7 @@ pub use root_view::root_view_load_counts;
 mod image;
 mod ladder;
 mod lds;
+mod loop_limit;
 mod memory;
 mod mesh;
 mod pc_rel;
@@ -235,6 +236,7 @@ pub(super) use wave::{dpp8_source, dpp16_source};
 /// image is decorated `NonUniform`. Coordinates are clamped with GLSL `UMin`
 /// for the fetch and then discarded by an `OpSelect` outside the extent,
 /// which gives the ISA's zero result without `robustImageAccess`.
+#[derive(Clone, Copy)]
 pub(super) enum RootMode<'a> {
     Legacy(u32),
     Root(StageRoot<'a>),
@@ -331,6 +333,13 @@ pub(super) fn emit_stage_with_emit_options(
 ) -> Result<SpirvModule, ShaderError> {
     let mut setup = setup::prepare_stage(program, io, root_mode, config, widths, options)?;
     let mut writer = Writer::new();
+    if setup
+        .loop_limit
+        .as_ref()
+        .is_some_and(|l| l.per_entry.iter().any(|&needed| needed))
+    {
+        writer.enable_branch_preds();
+    }
     let header = header::reserve_and_write_header(&mut writer, program, config, &mut setup);
     let decls = decls::emit_declarations(&mut writer, program, &setup, header);
 
@@ -641,6 +650,8 @@ pub(super) fn emit_stage_with_emit_options(
         bvh_telemetry_members: setup.bvh_telemetry_members,
         bvh_helper: decls.bvh_helper,
         bvh_loop: decls.bvh_loop,
+        loop_limit: decls.loop_limit,
+        loop_counters: std::cell::RefCell::new(HashMap::new()),
         hw_ftz32: setup.hw_ftz32,
         helper_inline_policy: setup.helper_inline_policy,
         helper_lane_policy: setup.helper_lane_policy,
@@ -701,6 +712,7 @@ pub(super) fn emit_stage_with_emit_options(
         uses_subgroup_ballot: setup.wave_decision || setup.dpp_ballot || setup.int_mask.ballot,
         uses_subgroup_arithmetic: setup.uses_wave_reduction,
         bvh_loop_bound: setup.bvh_loop_bound,
+        loop_bound: setup.loop_bound,
     })
 }
 
@@ -996,6 +1008,10 @@ pub(super) struct StageEmit<'a> {
     bvh_telemetry_members: Option<(usize, usize)>,
     bvh_helper: Option<bvh::BvhHelperIds>,
     bvh_loop: Option<bvh::BvhLoopIds>,
+    loop_limit: Option<loop_limit::LoopLimitIds>,
+    /// Per-loop `(iter, iter_next)` SSA ids emitted by `emit_loop_counter_phi`
+    /// and consumed by `emit_loop_bound_check`.
+    loop_counters: std::cell::RefCell<HashMap<usize, (u32, u32)>>,
     hw_ftz32: bool,
     helper_inline_policy: HelperInlinePolicy,
     helper_lane_policy: HelperLanePolicy,

@@ -907,6 +907,9 @@ impl StageEmit<'_> {
                 self.emit_bvh_sample(writer, samples, spec);
             }
         }
+        if let Some(report) = self.loop_limit.as_ref().and_then(|l| l.report) {
+            self.emit_loop_limit_report_helper(writer, report);
+        }
         Ok(())
     }
 }

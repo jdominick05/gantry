@@ -421,6 +421,9 @@ impl StageEmit<'_> {
         if b0 == 0 && !self.plan.entry_preheader {
             self.inputs(writer, defined)?;
         }
+        if let Some(which) = self.loops_by_header[b0] {
+            self.emit_loop_counter_phi(writer, which);
+        }
         for phi in &self.program.blocks[b0].phis {
             self.phi(writer, defined, b0, phi)?;
         }

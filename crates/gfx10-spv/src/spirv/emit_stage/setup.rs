@@ -15,6 +15,9 @@ pub(super) struct PreparedStage {
     /// The iteration bound and, by loop, whether it holds a node test.
     pub(super) bvh_loop_limit: Option<(u32, Vec<bool>)>,
     pub(super) bvh_loop_bound: BvhLoopBound,
+    /// Per-entry general compute loop bound and optional telemetry target.
+    pub(super) loop_limit: Option<loop_limit::LoopLimitPlan>,
+    pub(super) loop_bound: LoopBound,
     pub(super) hw_ftz32: bool,
     pub(super) helper_inline_policy: HelperInlinePolicy,
     pub(super) helper_lane_policy: HelperLanePolicy,
@@ -896,6 +899,16 @@ pub(super) fn prepare_stage(
             root.members()
         }
     };
+    let (loop_limit, loop_bound) = loop_limit::plan_loop_limit(
+        program,
+        stage,
+        &mut plan,
+        &options,
+        bvh_loop_limit.as_ref(),
+        &root_mode,
+        &mut u32_bits,
+        &mut u64_bits,
+    )?;
     let uninit_entry_sgprs: std::collections::HashSet<Value> = program
         .inputs
         .iter()
@@ -1642,6 +1655,8 @@ pub(super) fn prepare_stage(
         bvh_call_limit,
         bvh_loop_limit,
         bvh_loop_bound,
+        loop_limit,
+        loop_bound,
         hw_ftz32,
         helper_inline_policy: options.helper_inline_policy(),
         helper_lane_policy: options.helper_lane_policy(),
