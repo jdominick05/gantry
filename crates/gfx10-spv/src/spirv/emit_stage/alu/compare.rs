@@ -402,7 +402,7 @@ impl StageEmit<'_> {
                     });
                 }
             }
-        } else if self.ty(hi_val) == Ty::Bool || self.mask_high.contains(&hi_val) {
+        } else if self.ty(hi_val) == Ty::Bool {
             match self.unlaunched_masks.wave32_upper.get(&hi_val) {
                 Some(UnlaunchedBits::Zero) => HiCheck::StaticEq(!cmp_ones),
                 Some(UnlaunchedBits::AllOnes) => HiCheck::StaticEq(cmp_ones),
