@@ -12,12 +12,11 @@ use crate::context::DeviceFaultQuery;
 impl VkHost {
     /// Keep what the driver and the marks say, for [`gantry_host_api::HostGpu::lost_device_report`].
     pub(super) fn keep_loss_report(&self, query: &DeviceFaultQuery) {
-        let addresses: Vec<u64> = match query {
-            DeviceFaultQuery::Info { addresses, .. } => {
-                addresses.iter().map(|a| a.reported_address).collect()
-            }
-            _ => Vec::new(),
-        };
+        let addresses: Vec<u64> = query
+            .addresses()
+            .iter()
+            .map(|a| a.reported_address)
+            .collect();
         let report = loss_report(&addresses, self.markers.read());
         *self
             .lost_report

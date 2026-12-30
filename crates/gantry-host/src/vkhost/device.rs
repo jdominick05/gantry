@@ -15,7 +15,7 @@ use super::loss::{
 };
 use super::placed::VkBuffer;
 use super::{BufferTable, VkHost};
-use crate::context::{Context, DeviceFaultQuery};
+use crate::context::Context;
 use crate::resources::MemoryKind;
 
 /// `(major, minor)` of the API this host drives the device at: the instance
@@ -513,10 +513,9 @@ impl VkHost {
                 for line in lines {
                     eprintln!("{line}");
                 }
-                if let DeviceFaultQuery::Info { addresses, .. } = &report {
-                    if !addresses.is_empty() {
-                        self.log_fault_addresses(addresses);
-                    }
+                let addresses = report.addresses();
+                if !addresses.is_empty() {
+                    self.log_fault_addresses(addresses);
                 }
                 for line in self.markers.report() {
                     eprintln!("{line}");

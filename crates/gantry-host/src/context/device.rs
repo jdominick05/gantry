@@ -37,6 +37,24 @@ pub(crate) enum DeviceFaultQuery {
     },
 }
 
+/// Whether the driver answered a fault query. On any other result what it wrote is not to be
+/// read.
+fn fault_answered(result: vk::Result) -> bool {
+    result == vk::Result::SUCCESS || result == vk::Result::INCOMPLETE
+}
+
+impl DeviceFaultQuery {
+    /// The fault addresses the driver answered with: none where it did not.
+    pub(crate) fn addresses(&self) -> &[vk::DeviceFaultAddressInfoEXT] {
+        match self {
+            Self::Info {
+                result, addresses, ..
+            } if fault_answered(*result) => addresses,
+            _ => &[],
+        }
+    }
+}
+
 /// Decode a fixed-size Vulkan `c_char` description array safely up to the first
 /// NUL byte (never reading past the array if a driver omits the terminator).
 fn c_char_array_to_string(buf: &[std::ffi::c_char]) -> String {
@@ -1068,6 +1086,11 @@ impl Context {
                 vendors,
                 vendor_binary_size,
             } => {
+                let addresses = if fault_answered(result) {
+                    addresses
+                } else {
+                    Vec::new()
+                };
                 eprintln!(
                     "[vk-fault] site={site} res={result:?} desc={description:?} addrs={} vendors={} vendor_bin={vendor_binary_size}",
                     addresses.len(),
