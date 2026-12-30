@@ -2722,3 +2722,137 @@ fn subword_aligned_typed_buffer_views_preserve_neighbours() {
         }
     }
 }
+
+/// One function of `insts` alone, run on `args`. Floats are carried as their
+/// bits; only the opcodes of the format decode are known.
+fn run_function(body: &[(u32, Vec<u32>)], values: &mut [u32], args: &[u32]) -> u32 {
+    let mut params = args.iter();
+    for (op, o) in body {
+        let v = |i: usize| values[o[i] as usize];
+        let f = |i: usize| f32::from_bits(values[o[i] as usize]);
+        let result = match *op {
+            54 | 56 | 248 => continue,
+            254 => return v(0),
+            55 => *params.next().expect("one argument a parameter"),
+            12 => match o[3] {
+                38 => v(4).min(v(5)),
+                40 if f(4) < f(5) => v(5),
+                40 => v(4),
+                other => panic!("GLSL instruction {other}"),
+            },
+            111 => (v(2) as i32 as f32).to_bits(),
+            112 => (v(2) as f32).to_bits(),
+            124 => v(2),
+            128 => v(2).wrapping_add(v(3)),
+            130 => v(2).wrapping_sub(v(3)),
+            133 => (f(2) * f(3)).to_bits(),
+            136 => (f(2) / f(3)).to_bits(),
+            169 => {
+                if v(2) != 0 {
+                    v(3)
+                } else {
+                    v(4)
+                }
+            }
+            170 => u32::from(v(2) == v(3)),
+            171 => u32::from(v(2) != v(3)),
+            176 => u32::from(v(2) < v(3)),
+            // A shift past the width is undefined: such a value is never used.
+            194 => v(2).checked_shr(v(3)).unwrap_or(0),
+            195 => (v(2) as i32).checked_shr(v(3)).unwrap_or(0) as u32,
+            196 => v(2).checked_shl(v(3)).unwrap_or(0),
+            197 => v(2) | v(3),
+            199 => v(2) & v(3),
+            other => panic!("opcode {other} in the format decode"),
+        };
+        values[o[1] as usize] = result;
+    }
+    panic!("the function returns a value")
+}
+
+/// Section 6.1 for any field width, with the unsigned 11- and 10-bit floats.
+fn reference_field(class: u32, bits: u32, field: u32) -> u32 {
+    use Class::*;
+    let class = [Unorm, Snorm, Uscaled, Sscaled, Uint, Sint, Float][class as usize];
+    if class == Float && bits < 16 {
+        let (exponent, mantissa) = (field >> (bits - 5), field & mask(bits - 5));
+        return match (exponent, mantissa) {
+            (31, 0) => 0x7F80_0000,
+            (31, _) => 0x7FC0_0000,
+            _ => (small_float_value(field, bits) as f32).to_bits(),
+        };
+    }
+    reference_load(
+        Fmt {
+            code: 0,
+            class,
+            bits,
+            comps: 1,
+        },
+        field,
+    )
+}
+
+#[test]
+fn the_format_decode_matches_the_reference_for_every_field_value() {
+    let module = module("decode_every_field", &runtime_load_program(1, OFFEN));
+    let insts = instructions(&module.words);
+    // The decode is the one function of eight parameters.
+    let mut body = Vec::new();
+    let mut current: Vec<(u32, Vec<u32>)> = Vec::new();
+    for (op, operands) in &insts {
+        if *op == OP_FUNCTION {
+            current.clear();
+        }
+        current.push((*op, operands.to_vec()));
+        if *op == OP_FUNCTION_END && current.iter().filter(|(op, _)| *op == 55).count() == 8 {
+            body = current.clone();
+        }
+    }
+    assert!(!body.is_empty(), "the decode function");
+    let mut values = vec![0u32; module.words[3] as usize];
+    for (op, operands) in &insts {
+        match *op {
+            41 => values[operands[1] as usize] = 1,
+            43 => values[operands[1] as usize] = operands[2],
+            _ => {}
+        }
+    }
+
+    let mut shapes = std::collections::BTreeSet::new();
+    for code in 0..128u8 {
+        if let Some(row) = crate::spirv::typed_buffer::format_row(code) {
+            for i in 0..usize::from(row.comps) {
+                shapes.insert((
+                    row.class.code(),
+                    u32::from(row.widths[i]),
+                    u32::from(row.shifts[i]),
+                    u32::from(row.dwords[i]),
+                ));
+            }
+        }
+    }
+    let edges = patterns();
+    let mut done = std::collections::BTreeSet::new();
+    for (class, bits, shift, dword) in shapes {
+        // Every value of a field once for each class and width; the edge
+        // patterns at its other places in the texel.
+        let fields: Vec<u32> = if bits < 32 && done.insert((class, bits)) {
+            (0..1u32 << bits).collect()
+        } else {
+            edges.iter().map(|e| e & mask(bits)).collect()
+        };
+        for field in fields {
+            for noise in [0, u32::MAX] {
+                let mut args = [noise, noise, noise, noise, class, bits, shift, dword];
+                args[dword as usize] = (noise & !(mask(bits) << shift)) | field << shift;
+                let got = run_function(&body, &mut values, &args);
+                let want = reference_field(class, bits, field);
+                assert_eq!(
+                    got, want,
+                    "class {class} bits {bits} shift {shift} dword {dword} field {field:#x}"
+                );
+            }
+        }
+    }
+}

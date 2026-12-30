@@ -388,9 +388,7 @@ fn augment_root_const_u32(
                     let mut saw_real = false;
                     let mut ok = !phi.args.is_empty();
                     if is_entry {
-                        if let Some(&(_, entry_val)) =
-                            program.inputs.iter().find(|(reg, _)| *reg == phi.reg)
-                        {
+                        if let Some(Some(entry_val)) = program.entry_edge(bi, phi.reg) {
                             if let Some(&bits) = consts.get(&entry_val) {
                                 saw_real = true;
                                 common = Some(bits);
@@ -718,10 +716,9 @@ fn augment_root_const_u32(
                         let mut next = VgprConstLat::top();
                         if is_entry {
                             let entry_state = program
-                                .inputs
-                                .iter()
-                                .find(|(reg, _)| *reg == phi.reg)
-                                .map_or_else(VgprConstLat::bottom, |&(_, val)| {
+                                .entry_edge(bi, phi.reg)
+                                .flatten()
+                                .map_or_else(VgprConstLat::bottom, |val| {
                                     vgpr_state_of(&vgpr_consts, consts, val)
                                 });
                             next = next.meet(&entry_state);
@@ -1144,12 +1141,9 @@ pub(in crate::spirv::emit_stage) fn analyze_root_ptrs(
                     let mut next = VgprLat::top();
                     if is_entry {
                         let entry_state = program
-                            .inputs
-                            .iter()
-                            .find(|(reg, _)| *reg == phi.reg)
-                            .map_or_else(VgprLat::data, |&(_, val)| {
-                                vgpr_state_of(&vgpr_state, val)
-                            });
+                            .entry_edge(0, phi.reg)
+                            .flatten()
+                            .map_or_else(VgprLat::data, |val| vgpr_state_of(&vgpr_state, val));
                         next = next.meet(&entry_state);
                     }
                     for &arg in &phi.args {

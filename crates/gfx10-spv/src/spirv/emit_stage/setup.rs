@@ -55,6 +55,8 @@ pub(super) struct PreparedStage {
     pub(super) static_sampler_groups: BTreeMap<u8, (usize, u32)>,
     pub(super) static_sampler_sites: BTreeMap<(usize, usize), (usize, u32)>,
     pub(super) push_members: Vec<(u32, RootMember)>,
+    /// `(block, instruction) -> push member` of the root view that bounds a buffer load.
+    pub(super) root_views: HashMap<(usize, usize), usize>,
     pub(super) root_ptrs: HashMap<Value, PtrClass>,
     pub(super) vgpr_lane_ptrs: analysis::VgprLanePtrs,
     pub(super) dead_ptr_arms: analysis::DeadPtrArms,
@@ -1007,6 +1009,37 @@ pub(super) fn prepare_stage(
         u32_bits.extend([0, 1, 2, 3, 21, 28]);
         u64_bits.extend([0, 1, 2, 3, VSHARP_HALF_LIMIT]);
     }
+    let root_views: HashMap<(usize, usize), usize> = if options.root_view_limits() {
+        // The push member of each descriptor field, from the SGPRs bound to it.
+        let members: HashMap<usize, usize> = sgprs
+            .iter()
+            .filter_map(|&(_, value, source)| {
+                let PushSource::Extract { member_index, .. } = source else {
+                    return None;
+                };
+                sgpr_bindings
+                    .iter()
+                    .find_map(|&(bound, binding)| match binding {
+                        SgprBinding::Descriptor { field, .. } if bound == value => {
+                            Some((field, member_index))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        // The constants without assumptions about unset registers, as the count uses.
+        root_view_loads(program, &sgpr_bindings, &scalar_const_u32)
+            .bounded
+            .into_iter()
+            .filter_map(|(site, field)| Some((site, *members.get(&field)?)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    if !root_views.is_empty() {
+        u32_bits.extend([16, 0xFFFF]);
+        u64_bits.extend([0, 1, 2, 3, u64::MAX]);
+    }
     let (movrel_vgprs, movrel_regs) = collect_movrel_plan(program);
     if let Some(vgprs) = movrel_vgprs {
         u32_bits.extend([0, vgprs]);
@@ -1145,13 +1178,8 @@ pub(super) fn prepare_stage(
             pc_rel.disjoint_mixed_phis(),
         );
     }
-    let dead_ptr_arms = analysis::unobservable_ptr_arms(
-        program,
-        &root_ptrs,
-        &types,
-        &live,
-        &exec_known_nonzero,
-    );
+    let dead_ptr_arms =
+        analysis::unobservable_ptr_arms(program, &root_ptrs, &types, &live, &exec_known_nonzero);
     let wave_reduce_candidates = base_fragment_classes.as_ref().map(|base_classes| {
         crate::spirv::wave_reduce::WaveReductionPlan::analyze_candidates(
             program,
@@ -1599,6 +1627,7 @@ pub(super) fn prepare_stage(
         static_sampler_groups,
         static_sampler_sites,
         push_members,
+        root_views,
         root_ptrs,
         vgpr_lane_ptrs,
         dead_ptr_arms,
