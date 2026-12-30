@@ -66,6 +66,63 @@ pub(in crate::spirv) fn guarded_load_helper(
     writer.op(OP_FUNCTION_END, &[]);
 }
 
+/// `u32 atomic_load(u64 address, bool allowed)`: one guarded Device-scope
+/// acquire dword load (`OpAtomicLoad`), or 0 when the caller's guard is false.
+///
+/// Mirrors [`guarded_load_helper`] with identical bounds/EXEC guards and
+/// out-of-range zero result, used for coherent buffer/global loads that decide
+/// a wait loop.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn guarded_atomic_load_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    zero: u32,
+    scope: u32,
+    semantics: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
+    let value = writer.id();
+    writer.op(
+        OP_ATOMIC_LOAD,
+        &[u32_type, value, pointer, scope, semantics],
+    );
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[u32_type, result, value, load, zero, out]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
 /// `void store(u64 address, u32 value, bool allowed)`: one dword of a raw
 /// MUBUF or predicated global store, dropped when the caller's guard is false.
 ///
@@ -106,6 +163,56 @@ pub(in crate::spirv) fn guarded_store_helper(
     let pointer = writer.id();
     writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
     writer.op(OP_STORE, &[pointer, value, MEMORY_ACCESS_ALIGNED, 4]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    writer.op(OP_RETURN, &[]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `void atomic_store(u64 address, u32 value, bool allowed)`: one guarded
+/// Device-scope release dword store (`OpAtomicStore`), dropped when the
+/// caller's guard is false.
+///
+/// Mirrors [`guarded_store_helper`] for coherent (`glc`/`dlc`) buffer and
+/// global stores so prior data stores are released and the written dword is
+/// visible to another invocation's acquire `OpAtomicLoad`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn guarded_atomic_store_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    void_type: u32,
+    value_pointer: u32,
+    scope: u32,
+    semantics: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let value = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, value]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let store = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, store, merge]);
+
+    writer.op(OP_LABEL, &[store]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
+    writer.op(OP_ATOMIC_STORE, &[pointer, scope, semantics, value]);
     writer.op(OP_BRANCH, &[merge]);
 
     writer.op(OP_LABEL, &[merge]);

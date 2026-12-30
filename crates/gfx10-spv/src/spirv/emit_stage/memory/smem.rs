@@ -93,11 +93,21 @@ impl StageEmit<'_> {
         })?;
         let four64 = writer.id();
         writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
+        let wait_load = self.is_wait_load();
         for i in 0..dwords {
             let pointer = writer.id();
             writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
             let loaded = writer.id();
-            writer.op(OP_LOAD, &[self.u32_type, loaded, pointer, 2, 4]);
+            if wait_load {
+                let scope = self.constant(Ty::U32, SCOPE_DEVICE, offset)?;
+                let semantics = self.constant(Ty::U32, MEMORY_SEMANTICS_DEVICE_ACQUIRE, offset)?;
+                writer.op(
+                    OP_ATOMIC_LOAD,
+                    &[self.u32_type, loaded, pointer, scope, semantics],
+                );
+            } else {
+                writer.op(OP_LOAD, &[self.u32_type, loaded, pointer, 2, 4]);
+            }
             let (_, value) = inst.writes[i];
             self.copy_value(writer, value, loaded, Ty::U32, offset)?;
             defined.insert(value);
@@ -358,7 +368,12 @@ impl StageEmit<'_> {
                 offset,
             );
         }
-        let function = self.buffer_load.ok_or(ShaderError::Unsupported {
+        let function = if self.is_wait_load() {
+            self.buffer_atomic_load
+        } else {
+            self.buffer_load
+        }
+        .ok_or(ShaderError::Unsupported {
             offset,
             what: "buffer load helper",
         })?;

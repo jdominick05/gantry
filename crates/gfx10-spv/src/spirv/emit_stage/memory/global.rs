@@ -107,6 +107,8 @@ impl StageEmit<'_> {
                 Ok(None)
             }
         };
+        let wait_load = self.is_wait_load();
+        let coherent_store = is_coherent_store(inst);
         match op {
             GlobalOp::LoadDwords(dwords) => {
                 let Some(Operand::Vector { reg, .. }) = dst else {
@@ -133,7 +135,12 @@ impl StageEmit<'_> {
                     let target = if self.uses_exec { writer.id() } else { slot };
                     match allowed {
                         Some(allowed) => {
-                            let function = self.guarded_load.ok_or(ShaderError::Unsupported {
+                            let function = if wait_load {
+                                self.guarded_atomic_load
+                            } else {
+                                self.guarded_load
+                            }
+                            .ok_or(ShaderError::Unsupported {
                                 offset,
                                 what: "guarded load helper",
                             })?;
@@ -145,10 +152,23 @@ impl StageEmit<'_> {
                         None => {
                             let pointer = writer.id();
                             writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
-                            writer.op(
-                                OP_LOAD,
-                                &[self.u32_type, target, pointer, MEMORY_ACCESS_ALIGNED, 4],
-                            );
+                            if wait_load {
+                                let scope = self.constant(Ty::U32, SCOPE_DEVICE, offset)?;
+                                let semantics = self.constant(
+                                    Ty::U32,
+                                    MEMORY_SEMANTICS_DEVICE_ACQUIRE,
+                                    offset,
+                                )?;
+                                writer.op(
+                                    OP_ATOMIC_LOAD,
+                                    &[self.u32_type, target, pointer, scope, semantics],
+                                );
+                            } else {
+                                writer.op(
+                                    OP_LOAD,
+                                    &[self.u32_type, target, pointer, MEMORY_ACCESS_ALIGNED, 4],
+                                );
+                            }
                         }
                     }
                     self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
@@ -165,7 +185,7 @@ impl StageEmit<'_> {
                 let value = find_dst()?;
                 let allowed = allowed.unwrap_or(self.true_id);
                 self.emit_phys_subword_load(
-                    writer, defined, inst, value, address, kind, allowed, offset,
+                    writer, defined, inst, value, address, kind, allowed, wait_load, offset,
                 )?;
             }
             GlobalOp::StoreDwords(dwords) => {
@@ -193,7 +213,12 @@ impl StageEmit<'_> {
                     )?;
                     match allowed {
                         Some(allowed) => {
-                            let function = self.guarded_store.ok_or(ShaderError::Unsupported {
+                            let function = if coherent_store {
+                                self.guarded_atomic_store
+                            } else {
+                                self.guarded_store
+                            }
+                            .ok_or(ShaderError::Unsupported {
                                 offset,
                                 what: "guarded store helper",
                             })?;
@@ -206,7 +231,17 @@ impl StageEmit<'_> {
                         None => {
                             let pointer = writer.id();
                             writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
-                            writer.op(OP_STORE, &[pointer, stored, MEMORY_ACCESS_ALIGNED, 4]);
+                            if coherent_store {
+                                let scope = self.constant(Ty::U32, SCOPE_DEVICE, offset)?;
+                                let semantics = self.constant(
+                                    Ty::U32,
+                                    MEMORY_SEMANTICS_DEVICE_RELEASE,
+                                    offset,
+                                )?;
+                                writer.op(OP_ATOMIC_STORE, &[pointer, scope, semantics, stored]);
+                            } else {
+                                writer.op(OP_STORE, &[pointer, stored, MEMORY_ACCESS_ALIGNED, 4]);
+                            }
                         }
                     }
                     if let Some(four64) = four64
@@ -227,7 +262,15 @@ impl StageEmit<'_> {
                 };
                 let allowed = allowed.unwrap_or(self.true_id);
                 self.emit_phys_subword_store(
-                    writer, defined, inst, *reg, address, is_16bit, allowed, offset,
+                    writer,
+                    defined,
+                    inst,
+                    *reg,
+                    address,
+                    is_16bit,
+                    allowed,
+                    coherent_store,
+                    offset,
                 )?;
             }
             GlobalOp::Atomic(spec) => {

@@ -116,6 +116,7 @@ pub(super) const OP_BITWISE_OR: u32 = 197;
 
 // S7b: the dword LDS atomics (RFC 0007 section 5.5).
 pub(super) const OP_ATOMIC_LOAD: u32 = 227;
+pub(super) const OP_ATOMIC_STORE: u32 = 228;
 pub(super) const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
 pub(super) const OP_ATOMIC_I_ADD: u32 = 234;
 pub(super) const OP_ATOMIC_I_SUB: u32 = 235;
@@ -141,6 +142,12 @@ pub(super) const OP_CONTROL_BARRIER: u32 = 224;
 pub(super) const MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE: u32 = 0x108;
 /// `s_waitcnt_vscnt` becomes one `OpMemoryBarrier`.
 pub(super) const OP_MEMORY_BARRIER: u32 = 225;
+/// `Acquire | UniformMemory`: Device-scope acquire load for coherent loads
+/// that decide a wait loop.
+pub(super) const MEMORY_SEMANTICS_DEVICE_ACQUIRE: u32 = 0x42;
+/// `Release | UniformMemory`: Device-scope release store for coherent
+/// (`glc`/`dlc`) buffer and global stores.
+pub(super) const MEMORY_SEMANTICS_DEVICE_RELEASE: u32 = 0x44;
 /// `AcquireRelease | UniformMemory | ImageMemory`: buffer (including
 /// `PhysicalStorageBuffer`) and image writes.
 pub(super) const MEMORY_SEMANTICS_DEVICE_ACQUIRE_RELEASE: u32 = 0x848;

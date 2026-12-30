@@ -520,17 +520,26 @@ Device memory scope), whatever its count:
   the wait stands. A mesh program also keeps it before a barrier.
 
 The other `s_waitcnt` forms still emit nothing, and cache invalidations are not
-modelled. `glc` and `dlc` loads are translated as plain loads, so a driver may
-reuse the first value and a loop that waits on one may never end. Such a program
-is refused (`"coherent load in a wait loop"`) when, for a load inside a loop,
+modelled. A `glc` or `dlc` buffer, global, flat or scalar load inside a loop is
+emitted as a Device-scope acquire `OpAtomicLoad` (`Acquire | UniformMemory`,
+`0x42`) per dword — preserving the same bounds checks, sub-dword extraction and
+out-of-range zero results as the plain load — when
 
-- the loaded value reaches an exit of that loop through registers;
+- the loaded value reaches an exit of that loop through registers, including
+  through partial writes that keep old lanes or bits (vector writes under
+  `EXEC`, SDWA with `UNUSED_PRESERVE`, 16-bit loads and 16-bit results that
+  keep the other half, `v_writelane_b32`, `s_bitset*`, accumulators, partial
+  DPP/permlane, and relative VGPR writes); or
 - it reaches a store, an atomic or an LDS write in the loop, or decides any
-  branch of a loop that has one, as memory is not followed; or
-- the load writes to LDS.
+  branch of a loop that has one, as memory is not followed.
 
-This also refuses some loops that do not wait, such as a copy loop over
-coherent data.
+Coherent loads outside such loops stay plain loads (word-identical output).
+Coherent (`glc`/`dlc`) buffer and global stores are emitted with Device-scope
+`Release | UniformMemory` (`0x44`) (`OpAtomicStore` per dword, or release CAS
+for sub-dword writes) so prior data stores are released and the written flag is
+visible to another invocation's acquire `OpAtomicLoad`; plain non-`glc`/`dlc`
+stores stay plain `OpStore`. Coherent image loads in a wait loop and coherent
+loads into LDS inside any loop remain refused (`"coherent load in a wait loop"`).
 
 ### 5.7 Reflection and host checks
 

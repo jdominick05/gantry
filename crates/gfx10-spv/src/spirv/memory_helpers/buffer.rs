@@ -111,6 +111,67 @@ pub(in crate::spirv) fn buffer_load_helper(
     writer.op(OP_FUNCTION_END, &[]);
 }
 
+/// `u32 atomic_load(u64 address, u64 offset, u64 end)`: one Device-scope
+/// acquire dword load (`OpAtomicLoad`) of a scalar buffer descriptor, or 0
+/// when `offset >= end`.
+///
+/// Mirrors [`buffer_load_helper`] for coherent `s_buffer_load_dword*` that
+/// decide a wait loop.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn buffer_atomic_load_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    zero: u32,
+    scope: u32,
+    semantics: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let offset = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, offset]);
+    let end = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, end]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let allowed = writer.id();
+    writer.op(OP_U_LESS_THAN, &[bool_type, allowed, offset, end]);
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
+    let value = writer.id();
+    writer.op(
+        OP_ATOMIC_LOAD,
+        &[u32_type, value, pointer, scope, semantics],
+    );
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[u32_type, result, value, load, zero, out]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
 /// Shared module-level helper computing the MUBUF byte offset (linear or
 /// swizzled) for `runtime_buffer_address`:
 /// `u64 mubuf_byte_off(u32 word3, u64 stride64, u64 vindex64, u64 in_elem, bool swizzle_en)`.
@@ -504,6 +565,88 @@ pub(in crate::spirv) fn smem_heap_load_dword_helper(
     writer.op(
         OP_LOAD,
         &[u32_type, loaded, pointer, MEMORY_ACCESS_ALIGNED, 4],
+    );
+    let val = writer.id();
+    writer.op(OP_SELECT, &[u32_type, val, allowed, loaded, zero]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[u32_type, result, val, load, zero, out]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// Device-scope acquire `OpAtomicLoad` variant of
+/// [`smem_heap_load_dword_helper`] for coherent descriptor-heap `s_load_dword*`
+/// that decide a wait loop.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn smem_heap_atomic_load_dword_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    zero: u32,
+    four64: u32,
+    scope: u32,
+    semantics: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, fn_control, function_type],
+    );
+    let heap = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, heap]);
+    let offset = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, offset]);
+    let available = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, available]);
+    let in_range = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, in_range]);
+    let step = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, step]);
+    let heap_valid = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, heap_valid]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[heap_valid, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
+    let end = writer.id();
+    writer.op(OP_IADD, &[u64_type, end, step, four64]);
+    let fits = writer.id();
+    writer.op(OP_U_GREATER_THAN_EQUAL, &[bool_type, fits, available, end]);
+    let ok = writer.id();
+    writer.op(OP_LOGICAL_AND, &[bool_type, ok, in_range, fits]);
+    let displaced = writer.id();
+    writer.op(OP_IADD, &[u64_type, displaced, offset, step]);
+    let target = writer.id();
+    writer.op(OP_IADD, &[u64_type, target, heap, displaced]);
+    let no_wrap = writer.id();
+    writer.op(OP_U_GREATER_THAN_EQUAL, &[bool_type, no_wrap, target, heap]);
+    let allowed = writer.id();
+    writer.op(OP_LOGICAL_AND, &[bool_type, allowed, ok, no_wrap]);
+    let address = writer.id();
+    writer.op(OP_SELECT, &[u64_type, address, allowed, target, heap]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
+    let loaded = writer.id();
+    writer.op(
+        OP_ATOMIC_LOAD,
+        &[u32_type, loaded, pointer, scope, semantics],
     );
     let val = writer.id();
     writer.op(OP_SELECT, &[u32_type, val, allowed, loaded, zero]);

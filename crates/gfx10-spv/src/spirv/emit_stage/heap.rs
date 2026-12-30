@@ -190,9 +190,12 @@ impl StageEmit<'_> {
         let available = writer.id();
         writer.op(OP_I_SUB, &[self.u64_type, available, size64, offset]);
 
-        let helper = self
-            .heap_load_dword
-            .ok_or(ShaderError::Malformed("heap load helper missing"))?;
+        let helper = if self.is_wait_load() {
+            self.heap_atomic_load_dword
+        } else {
+            self.heap_load_dword
+        }
+        .ok_or(ShaderError::Malformed("heap load helper missing"))?;
         for (i, &(_, value)) in inst.writes.iter().enumerate() {
             let step = self.heap_u64_constant(4 * i as u64, at)?;
             let result = writer.id();

@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct PreparedStage {
     pub(super) rtz_interp_p2: std::collections::HashSet<(usize, usize)>,
+    pub(super) wait_loads: std::collections::HashSet<(usize, usize)>,
     pub(super) bvh_mode: BvhMode,
     pub(super) bvh_address_mode: BvhAddressMode,
     pub(super) bvh_float_mode: BvhFloatMode,
@@ -114,6 +115,7 @@ pub(super) fn prepare_stage(
     // double/half round mode (RNE unless overridden). Checked before any
     // planning, so a refused program never starts a module.
     let rtz_interp_p2 = crate::spirv::setreg::check_setreg(program, options.initial_half_round())?;
+    let wait_loads = crate::ir::coherent_wait_loads(program)?;
     let stage = config.stage();
     let is_graphics = matches!(stage, Stage::Vertex | Stage::Fragment);
     if stage != Stage::Compute && stage != Stage::Mesh {
@@ -653,6 +655,17 @@ pub(super) fn prepare_stage(
             }
             u32_bits.push(SCOPE_DEVICE);
         }
+    }
+    if !wait_loads.is_empty() {
+        u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE]);
+    }
+    if program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(is_coherent_store)
+    {
+        u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_RELEASE]);
     }
 
     // Inputs: SGPRs carried in the push block. VGPR inputs need a vertex or
@@ -1646,6 +1659,7 @@ pub(super) fn prepare_stage(
 
     Ok(PreparedStage {
         rtz_interp_p2,
+        wait_loads,
         bvh_mode: options.bvh_mode(),
         bvh_address_mode: options.bvh_address_mode(),
         bvh_float_mode: options.bvh_float_mode(),

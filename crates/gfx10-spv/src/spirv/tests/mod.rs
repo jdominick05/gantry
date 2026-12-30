@@ -72,6 +72,7 @@ mod static_sampler;
 mod sweep_alone;
 mod tbuffer;
 mod vcc_scalar;
+mod wait;
 mod wave;
 mod wide;
 mod wide_extra;
@@ -2150,8 +2151,9 @@ fn eval_spirv_inner(
                         253 => return None,
                         254 => return Some(self.get_lane(&locals, a[0], lane)),
                         5380 => self.demoted[lane] = true,
-                        224 | 246 | 247 | 8 | 317 => {}
+                        224 | 225 | 246 | 247 | 8 | 317 => {}
                         62 => self.eval_store(&a, &locals, lane),
+                        228 => self.eval_store(&[a[0], a[3]], &locals, lane),
                         99 => self.eval_image_write(&a, &locals, lane),
                         _ => {
                             let (ty, id) = (a[0], a[1]);
@@ -2255,7 +2257,7 @@ fn eval_spirv_inner(
                                 assert_eq!(self.int(&lane.locals, a[0]).0, 2, "barrier scope");
                                 lane.waiting = true;
                             }
-                            246 | 247 | 8 | 317 => lane.at += 1,
+                            225 | 246 | 247 | 8 | 317 => lane.at += 1,
                             5295 => {
                                 assert!(lane.counts.is_none(), "counts set twice");
                                 lane.counts = Some((
@@ -2266,6 +2268,10 @@ fn eval_spirv_inner(
                             }
                             62 => {
                                 self.eval_store(&a, &lane.locals, index);
+                                lane.at += 1;
+                            }
+                            228 => {
+                                self.eval_store(&[a[0], a[3]], &lane.locals, index);
                                 lane.at += 1;
                             }
                             337 | 339 | 345 | 353 | 354 | 356 | 357 | 359 | 360 | 366 => {
@@ -2560,7 +2566,7 @@ fn eval_spirv_inner(
                                 *demoted = true;
                             }
                         }
-                        224 | 246 | 247 | 8 | 317 => {}
+                        224 | 225 | 246 | 247 | 8 | 317 => {}
                         5295 => {
                             let counts = |vm: &Vm<'_>, locals: &HashMap<u32, Val>| {
                                 (vm.int(locals, a[0]).0 as u32, vm.int(locals, a[1]).0 as u32)
@@ -2575,6 +2581,11 @@ fn eval_spirv_inner(
                         62 => {
                             for (lane_idx, locals) in lanes.iter().enumerate() {
                                 self.eval_store(&a, locals, lane_idx);
+                            }
+                        }
+                        228 => {
+                            for (lane_idx, locals) in lanes.iter().enumerate() {
+                                self.eval_store(&[a[0], a[3]], locals, lane_idx);
                             }
                         }
                         99 => {
@@ -2869,10 +2880,14 @@ fn eval_spirv_inner(
                 }
                 other => panic!("atomic target {other:?}"),
             };
-            let old = read_word(self, &target);
             if op == 227 {
+                if let Val::Phys(address) = target {
+                    wait::on_phys_atomic_load(address, self.memory);
+                }
+                let old = read_word(self, &target);
                 return Val::Int(u64::from(old), 32);
             }
+            let old = read_word(self, &target);
             let next = match op {
                 229 => self.int_lane(locals, a[5], lane).0 as u32,
                 230 => {
