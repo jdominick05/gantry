@@ -212,6 +212,7 @@ fn image_get_resinfo_a16_emits_executes_and_masks_high_half() {
 
     let module = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
         .expect("emit image_get_resinfo a16=1");
+    validate_vulkan_spirv("image_modifiers_1", &module.words);
     assert_no_16bit_caps(&module.words);
 
     let mut env = interp::Env {

@@ -344,6 +344,7 @@ fn mimg_address_order_every_modifier_combination_executes() {
 
     let comp_mod = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
         .expect("emit address order compute");
+    validate_vulkan_spirv("image_addr_1", &comp_mod.words);
     assert_no_16bit_caps(&comp_mod.words);
 
     let mut tex2d = vec![[0u32; 4]; 16];
@@ -419,6 +420,7 @@ fn mimg_address_order_every_modifier_combination_executes() {
     ]);
     let frag_mod = emit_fragment_root(&build(&fw, false), &no_io(), &root, &bindings)
         .expect("emit fragment sample_c_b_cl_o");
+    validate_vulkan_spirv("image_addr_2", &frag_mod.words);
     let mut ftex = vec![[0u32; 4]; 16];
     ftex[2 * 4 + 1] = [0.8f32.to_bits(), 0, 0, 0]; // (0+1, 0+2) = (1, 2): 0.3 < 0.8 -> 1.0
     let mut fenv = interp::Env {
@@ -519,6 +521,7 @@ fn mimg_nsa_and_nsa_overflow_address_order_executes() {
 
     let module = emit_compute_root(&prog, &no_io(), &root, &bindings, [1, 1, 1], 0)
         .expect("emit NSA and NSA overflow");
+    validate_vulkan_spirv("image_addr_3", &module.words);
     let mut tex3d = vec![[0u32; 4]; 8];
     tex3d[1 * 4 + 1 * 2 + 1] = [31, 32, 33, 34]; // (1, 1, 1)
     let mut env = interp::Env {
@@ -685,6 +688,7 @@ fn mimg_packed_a16_and_g16_pairs_all_dims_execute() {
 
     let module = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
         .expect("emit packed a16/g16");
+    validate_vulkan_spirv("image_addr_4", &module.words);
     assert_no_16bit_caps(&module.words);
 
     let mut tex3d = vec![[0u32; 4]; 8];

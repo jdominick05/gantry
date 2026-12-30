@@ -149,6 +149,7 @@ fn image_atomic_inc_dec_32bit_and_64bit_execute_wrap_edges() {
         w.push(0xBF81_0000);
         let module = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
             .expect("emit u32 inc/dec");
+        validate_vulkan_spirv("image_atomic_extra_1", &module.words);
         let mut env = interp::Env {
             push: vec![slot, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             storage_atomic: HashMap::from([((1, vec![2, 1]), init)]),
@@ -189,6 +190,7 @@ fn image_atomic_inc_dec_32bit_and_64bit_execute_wrap_edges() {
         w.push(0xBF81_0000);
         let module = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
             .expect("emit u64 inc/dec");
+        validate_vulkan_spirv("image_atomic_extra_2", &module.words);
         // Word 0 = base slot (1), word 7 = R64ui slot (2).
         let mut env = interp::Env {
             push: vec![1, 0, 0, 0, 0, 0, 0, 2, 0, 0],
@@ -243,6 +245,7 @@ fn image_atomic_fcmpswap_fmin_fmax_32bit_and_64bit_execute_ieee_edges() {
         w.push(0xBF81_0000);
         let module = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
             .expect("emit f32 atomic");
+        validate_vulkan_spirv("image_atomic_extra_3", &module.words);
         let mut env = interp::Env {
             push: vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             storage_atomic: HashMap::from([((1, vec![0, 0]), init)]),
@@ -309,6 +312,7 @@ fn image_atomic_fcmpswap_fmin_fmax_32bit_and_64bit_execute_ieee_edges() {
         w.push(0xBF81_0000);
         let module = emit_compute_root(&build(&w, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
             .expect("emit f64 atomic");
+        validate_vulkan_spirv("image_atomic_extra_4", &module.words);
         let mut env = interp::Env {
             push: vec![1, 0, 0, 0, 0, 0, 0, 2, 0, 0],
             storage_atomic64: HashMap::from([((2, vec![0]), init)]),
@@ -375,6 +379,7 @@ fn image_atomic_cas_wave_exec_mask_and_fragment_wqm_64bit_check() {
     let (root, bindings) = push_root_constants(10);
     let module = emit_compute_root(&prog, &io, &root, &bindings, [4, 1, 1], 0)
         .expect("emit wave EXEC image_atomic_inc");
+    validate_vulkan_spirv("image_atomic_extra_5", &module.words);
     let mut mem = std::collections::BTreeMap::new();
     let mut imgs = WaveImages::default();
     imgs.storage_2d.insert(1, (2, 2, vec![0, 0, 0, 1])); // (1, 1) = 1

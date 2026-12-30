@@ -1894,9 +1894,27 @@ impl StageEmit<'_> {
             {
                 Some(dst)
             }
+            Fields::Valu(v)
+                if matches!(name, "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32") =>
+            {
+                v.dst.as_ref()
+            }
             _ => None,
         };
+        // The 64-bit forms refuse a float constant and `SCC` as a source.
+        let wide = matches!(
+            name,
+            "s_cmov_b64"
+                | "s_cselect_b64"
+                | "s_cmp_eq_u64"
+                | "s_cmp_lg_u64"
+                | "s_bitcmp0_b64"
+                | "s_bitcmp1_b64"
+        );
         for op in ops.iter().chain(old) {
+            if wide && matches!(op, Operand::Const(240..=253)) {
+                return false;
+            }
             if mask_flag(op) {
                 return false;
             }
