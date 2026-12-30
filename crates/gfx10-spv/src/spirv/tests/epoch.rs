@@ -322,6 +322,36 @@ fn emit_bvh_software_fixture() -> SpirvModule {
     .expect("emit bvh software epoch fixture")
 }
 
+/// Scalar, format and typed buffer loads through a V# in user data.
+fn emit_buffer_load_fixture() -> SpirvModule {
+    const NULL: u32 = crate::gfx10::NULL as u32;
+    let store = |vdata: u32| [0xE000_2000 | (0x1C << 18), (NULL << 24) | (vdata << 8)];
+    let mut words = vec![
+        0xF420_0000 | (8 << 6), // s_buffer_load_dword s8, s[0:3], 4
+        0xFA00_0004,
+        vop1(1, 8, 8), // v_mov_b32 v8, s8
+    ];
+    words.extend(store(8));
+    words.extend([0xE000_2000, (NULL << 24) | (4 << 8)]); // buffer_load_format_x v4
+    words.extend(store(4));
+    // tbuffer_load_format_xyzw v4..v7, 32_32_32_32_UINT
+    words.extend([
+        0xE800_2000 | (75 << 19) | (3 << 16),
+        (NULL << 24) | (4 << 8),
+    ]);
+    words.extend(store(7));
+    words.push(S_ENDPGM);
+    let program = build(&words, false);
+    let io = Io {
+        inputs: vec![(input_of(&program, Reg::V(0)), Input::ThreadIdInGroup(0))],
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    emit_compute_with_options(&program, &io, 4, [32, 1, 1], 0, EmitOptions::default())
+        .expect("emit buffer load epoch fixture")
+}
+
 struct GoldenFixture {
     name: &'static str,
     epoch_const: &'static str,
@@ -353,6 +383,12 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
         epoch_const: "SPIRV_COMPILER_EPOCH",
         expected_digest: 0x29d1_3a92_a3b6_f7e6,
         emit: emit_mesh_fixture,
+    },
+    GoldenFixture {
+        name: "buffer_load",
+        epoch_const: "SPIRV_COMPILER_EPOCH",
+        expected_digest: 0xa648_6c45_fabd_b30d,
+        emit: emit_buffer_load_fixture,
     },
     GoldenFixture {
         name: "bvh_stub",

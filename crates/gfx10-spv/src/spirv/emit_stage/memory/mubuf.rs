@@ -270,7 +270,7 @@ impl StageEmit<'_> {
         let allowed = if side_effect {
             allowed
         } else {
-            self.within_root_view(writer, allowed, address, access)
+            self.within_root_view(writer, allowed, address, access, offset)?
         };
 
         if let Some((typed, row)) = typed {

@@ -1015,12 +1015,14 @@ pub(super) fn prepare_stage(
                 let PushSource::Extract { member_index, .. } = source else {
                     return None;
                 };
-                sgpr_bindings.iter().find_map(|&(bound, binding)| match binding {
-                    SgprBinding::Descriptor { field, .. } if bound == value => {
-                        Some((field, member_index))
-                    }
-                    _ => None,
-                })
+                sgpr_bindings
+                    .iter()
+                    .find_map(|&(bound, binding)| match binding {
+                        SgprBinding::Descriptor { field, .. } if bound == value => {
+                            Some((field, member_index))
+                        }
+                        _ => None,
+                    })
             })
             .collect();
         root_view_loads(program, &sgpr_bindings, &const_u32)
@@ -1032,8 +1034,8 @@ pub(super) fn prepare_stage(
         HashMap::new()
     };
     if !root_views.is_empty() {
-        u32_bits.push(0xFFFF);
-        u64_bits.extend([0, 1, 2, 3, u64::MAX]);
+        u32_bits.extend([16, 0xFFFF]);
+        u64_bits.extend([0, 1, 2, 3, 4, u64::MAX]);
     }
     let (movrel_vgprs, movrel_regs) = collect_movrel_plan(program);
     if let Some(vgprs) = movrel_vgprs {

@@ -27,6 +27,10 @@ fn lane_io(program: &Program) -> Io {
 const BUF: u64 = 0x0000_0003_0000_0000;
 const OUT: u64 = 0x0000_0005_0000_0000;
 const LANES: usize = 32;
+/// A view in the upper canonical half: its pushed high word carries only bits 47:32.
+const UPPER: u64 = 0xFFFF_8000_0000_0000;
+/// A view that starts 128 bytes under the end of the address space.
+const TOP: u64 = 0u64.wrapping_sub(128);
 
 fn lshl(vdst: u32, shift: u32, vsrc: u32) -> u32 {
     (0x1A << 25) | (vdst << 17) | (vsrc << 9) | (128 + shift)
@@ -89,9 +93,10 @@ fn program_with(exec: u32, edit: &[u32]) -> Program {
     build(&words, false)
 }
 
-fn memory() -> BTreeMap<u64, u32> {
+/// Data at `base`, up to the end of the address space.
+fn memory(base: u64) -> BTreeMap<u64, u32> {
     (0..4096u64)
-        .map(|i| (BUF + 4 * i, 0x1000_0000 + i as u32))
+        .filter_map(|i| Some((base.checked_add(4 * i)?, 0x1000_0000 + i as u32)))
         .collect()
 }
 
@@ -118,11 +123,16 @@ fn emit(program: &Program, options: EmitOptions) -> SpirvModule {
 
 /// The output dwords per lane, and every address read.
 fn run(module: &SpirvModule, size: u32) -> (Vec<Vec<u32>>, Vec<u64>) {
+    run_at(BUF, module, size)
+}
+
+/// [`run`] with the view at `base`.
+fn run_at(base: u64, module: &SpirvModule, size: u32) -> (Vec<Vec<u32>>, Vec<u64>) {
     // The interpreter fills the block member by member, so the dwords carry no padding.
     let mut push = vec![OUT as u32, (OUT >> 32) as u32];
-    push.extend([BUF as u32, (BUF >> 32) as u32, size, 0]);
+    push.extend([base as u32, (base >> 32) as u32 & 0xFFFF, size, 0]);
     PHYS_READS.with(|reads| reads.borrow_mut().clear());
-    let mut memory = memory();
+    let mut memory = memory(base);
     eval_spirv_wave(&module.words, &push, LANES, &mut memory);
     let lanes = (0..LANES as u64)
         .map(|lane| {
@@ -146,37 +156,63 @@ fn a_load_from_a_root_view_stops_at_the_view() {
         let unlimited = emit(&program, EmitOptions::default());
         let limited = emit(&program, EmitOptions::default().with_root_view_limits());
         dump_module(&format!("root_view_limited_{exec:x}"), &limited.words);
-        let (free, _) = run(&unlimited, 0);
-        // Views that end at, one byte short of, and far past each kind of access.
-        for size in [
-            0, 3, 4, 15, 16, 19, 20, 23, 24, 63, 64, 65, 124, 127, 128, 140, 16384,
-        ] {
-            let (got, reads) = run(&limited, size);
-            let end = BUF + u64::from(size);
-            for &address in &reads {
-                assert!(
-                    (BUF..end).contains(&address) && address + 4 <= end.next_multiple_of(4),
-                    "size {size} exec {exec:#x}: read at {address:#x}"
-                );
-            }
-            for lane in 0..LANES {
-                if exec >> lane & 1 == 0 {
-                    continue;
+        // Each view with the bytes left between its base and the end of the address space.
+        for (base, room) in [(BUF, u32::MAX), (UPPER, u32::MAX), (TOP, 128)] {
+            let (free, _) = run_at(base, &unlimited, 0);
+            // Views that end at, one byte short of, and far past each kind of access.
+            for size in [
+                0,
+                3,
+                4,
+                15,
+                16,
+                19,
+                20,
+                23,
+                24,
+                63,
+                64,
+                65,
+                124,
+                127,
+                128,
+                129,
+                140,
+                16384,
+                u32::MAX,
+            ] {
+                let (got, reads) = run_at(base, &limited, size);
+                let bytes_in = size.min(room);
+                for &address in &reads {
+                    let offset = address.wrapping_sub(base);
+                    assert!(
+                        offset < u64::from(bytes_in)
+                            && offset + 4 <= u64::from(size).next_multiple_of(4),
+                        "base {base:#x} size {size} exec {exec:#x}: read at {address:#x}"
+                    );
                 }
-                let offset = 4 * lane as u32;
-                let fits = |start: u32, bytes: u32| start + bytes <= size;
-                let expect = |slot: usize, inside: bool| {
-                    let want = if inside { free[lane][slot] } else { 0 };
-                    assert_eq!(got[lane][slot], want, "size {size} lane {lane} slot {slot}");
-                };
-                expect(SLOT_DWORD, fits(offset, 4));
-                for k in 0..4 {
-                    expect(SLOT_X4 + k, fits(offset, 16));
-                }
-                expect(SLOT_SCALAR, fits(20, 4));
-                expect(SLOT_FORMAT, fits(offset, 4));
-                for k in 0..4 {
-                    expect(SLOT_FORMAT + 1 + k, fits(offset, 16));
+                for lane in 0..LANES {
+                    if exec >> lane & 1 == 0 {
+                        continue;
+                    }
+                    let offset = 4 * lane as u32;
+                    let fits = |start: u32, bytes: u32| start + bytes <= bytes_in;
+                    let expect = |slot: usize, inside: bool| {
+                        let want = if inside { free[lane][slot] } else { 0 };
+                        assert_eq!(
+                            got[lane][slot], want,
+                            "base {base:#x} size {size} lane {lane} slot {slot}"
+                        );
+                    };
+                    expect(SLOT_DWORD, fits(offset, 4));
+                    for k in 0..4 {
+                        expect(SLOT_X4 + k, fits(offset, 16));
+                    }
+                    expect(SLOT_SCALAR, fits(20, 4));
+                    expect(SLOT_FORMAT, fits(offset, 4));
+                    for k in 0..4 {
+                        expect(SLOT_FORMAT + 1 + k, fits(offset, 16));
+                    }
                 }
             }
         }
@@ -287,6 +323,113 @@ fn a_flag_bit_set_or_cleared_in_the_high_half_changes_no_bound() {
                     "bit {bit} edit {edit:x?} size {size}"
                 );
             }
+        }
+    }
+}
+
+/// `(bounded, unbounded)` of one load through the V# at `s[srsrc..]` after `body`, with the root
+/// view's first `dwords` dwords in `s[4..]`; checks that the module changes exactly when a load
+/// is bounded.
+fn counts(body: &[u32], srsrc: u32, dwords: u8) -> (usize, usize) {
+    let mut words = vec![lshl(30, 9, 0), lshl(1, 2, 0)];
+    words.extend(body);
+    words.extend([
+        0xE000_0000 | (0x0C << 18) | (1 << 12),
+        (u32::from(crate::gfx10::NULL) << 24) | ((srsrc / 4) << 16) | (4 << 8) | 1,
+    ]);
+    words.extend([0xDC70_8000, (4 << 8) | 30, 0xBF81_0000]);
+    let program = build(&words, false);
+    let bindings: Vec<(u8, SgprBinding)> = [
+        (0, SgprBinding::Constant { field: 0, dword: 0 }),
+        (1, SgprBinding::Constant { field: 0, dword: 1 }),
+    ]
+    .into_iter()
+    .chain((0..dwords).map(|dword| {
+        let binding = SgprBinding::Descriptor {
+            field: 1,
+            dword: u32::from(dword),
+        };
+        (4 + dword, binding)
+    }))
+    .collect();
+    let block = RootBlock::layout(&[RootShape::Constants(2), RootShape::Descriptor], false)
+        .expect("layout");
+    let module = |options| {
+        emit_compute_root_with(
+            &program,
+            &lane_io(&program),
+            &block,
+            &bindings,
+            [32, 1, 1],
+            0,
+            options,
+        )
+        .unwrap_or_else(|error| panic!("emit {body:x?}: {error:?}"))
+        .words
+    };
+    let counts = crate::spirv::root_view_load_counts(&program, &bindings);
+    assert_eq!(
+        module(EmitOptions::default()) != module(EmitOptions::default().with_root_view_limits()),
+        counts.0 > 0,
+        "the count and the module disagree on {body:x?}"
+    );
+    counts
+}
+
+#[test]
+fn the_count_matches_what_is_bounded_for_edits_in_place_and_by_register() {
+    // s_mov_b32 s6, -1; s_mov_b32 s7, 32_UINT: the V# is `s[4:7]` itself.
+    let in_place = |edit: &[u32]| {
+        let mut body = edit.to_vec();
+        body.extend([0xBE86_03C1, 0xBE87_03FF, 0xFAC | (20 << 12)]);
+        counts(&body, 4, 2)
+    };
+    assert_eq!(in_place(&[0xBE85_1D90]), (1, 0)); // s_bitset1_b32 s5, 16
+    assert_eq!(in_place(&[0xBE85_1D8F]), (0, 1)); // s_bitset1_b32 s5, 15
+    assert_eq!(in_place(&[0x8805_0005]), (0, 1)); // s_or_b32 s5, s5, s0
+
+    // s_mov_b32 s8, s4; s9, s5; s10, -1; s11, 32_UINT: the V# is a copy in `s[8:11]`.
+    let copy = |edit: &[u32]| {
+        let mut body = vec![0xBE88_0304, 0xBE89_0305, 0xBE8A_03C1];
+        body.extend([0xBE8B_03FF, 0xFAC | (20 << 12)]);
+        body.extend(edit);
+        counts(&body, 8, 2)
+    };
+    assert_eq!(copy(&[]), (1, 0));
+    assert_eq!(copy(&[0xB788_0010]), (0, 1)); // s_addk_i32 s8, 16
+    assert_eq!(copy(&[0xBE88_1D82]), (0, 1)); // s_bitset1_b32 s8, 2
+    // s_mov_b32 s20, 30; s_bitset1_b32 s9, s20
+    assert_eq!(copy(&[0xBE94_039E, 0xBE89_1D14]), (1, 0));
+    // s_mov_b32 s20, 0x40000; s_or_b32 s9, s5, s20
+    assert_eq!(copy(&[0xBE94_03FF, 0x0004_0000, 0x8809_1405]), (1, 0));
+
+    // A descriptor bound whole keeps its own size; a new stride in it no longer counts bytes.
+    assert_eq!(counts(&[], 4, 4), (0, 0));
+    assert_eq!(counts(&[0xBE85_1D90], 4, 4), (1, 0));
+    // s_mov_b32 s7, 32_UINT: nor does a fourth dword of the program's own.
+    assert_eq!(counts(&[0xBE87_03FF, 0xFAC | (20 << 12)], 4, 4), (1, 0));
+}
+
+#[test]
+fn a_scalar_load_with_an_unaligned_offset_needs_its_whole_dword_in_the_view() {
+    // s_buffer_load_dword s12..s14, s[8:11], 21..23: each reads the dword at byte 20.
+    let mut words = vec![lshl(30, 9, 0)];
+    words.extend([0xBE88_0304, 0xBE89_0305, 0xBE8A_03C1]); // s8 = s4; s9 = s5; s10 = -1
+    words.extend([0xBE8B_03FF, 0xFAC | (20 << 12)]); // s_mov_b32 s11, 32_UINT
+    for (slot, immediate) in [21, 22, 23].into_iter().enumerate() {
+        let data = 12 + slot as u32;
+        words.extend([0xF420_0000 | (data << 6) | 4, 0xFA00_0000 | immediate]);
+        words.push(0x7E08_0200 | data); // v_mov_b32 v4, s12..s14
+        words.extend([0xDC70_8000 | (4 * slot as u32), (4 << 8) | 30]);
+    }
+    words.push(0xBF81_0000);
+    let program = build(&words, false);
+    let module = emit(&program, EmitOptions::default().with_root_view_limits());
+    for base in [BUF, UPPER, TOP] {
+        for size in [0, 21, 22, 23, 24, 25, u32::MAX] {
+            let (got, _) = run_at(base, &module, size);
+            let want = if size >= 24 { 0x1000_0005 } else { 0 };
+            assert_eq!(got[0][..3], [want; 3], "base {base:#x} size {size}");
         }
     }
 }

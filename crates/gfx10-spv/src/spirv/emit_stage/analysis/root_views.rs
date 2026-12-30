@@ -147,10 +147,11 @@ impl Trace<'_> {
                 .any(|&arg| self.mentions(arg, seen)),
             Some(&Def::Inst(block, index)) => {
                 let inst = &self.program.blocks[block].insts[index];
-                let Fields::Sop { src, .. } = &inst.fields else {
+                let Fields::Sop { dst, src, .. } = &inst.fields else {
                     return false;
                 };
-                src.iter().any(|op| {
+                // The destination too: an operation in place reads its old value.
+                src.iter().chain(dst).any(|op| {
                     (0..2u8)
                         .any(|k| scalar_value(inst, op, k).is_some_and(|v| self.mentions(v, seen)))
                 })
@@ -158,21 +159,37 @@ impl Trace<'_> {
         }
     }
 
-    /// The root field that the descriptor's base at `inst` comes from, unless the descriptor's
-    /// size comes from the same field and already bounds it.
-    fn base_field(&self, inst: &Inst, rsrc: &Operand) -> Option<usize> {
-        let low = scalar_value(inst, rsrc, 0)?;
-        let high = scalar_value(inst, rsrc, 1)?;
-        let field = self.field(low, 0, &mut HashSet::new())??;
-        if self.field(high, 1, &mut HashSet::new())?? != field {
-            return None;
+    /// Where the base of the descriptor of the load `inst` comes from.
+    fn base(&self, inst: &Inst, rsrc: &Operand) -> Base {
+        let (Some(low), Some(high)) = (scalar_value(inst, rsrc, 0), scalar_value(inst, rsrc, 1))
+        else {
+            return Base::Elsewhere;
+        };
+        // A root descriptor read as it is, all four dwords, is bounded by its own size. With a
+        // fourth dword of the program's own the size may no longer be checked as bytes.
+        if let Some(&(field, 0)) = self.entry.get(&low)
+            && (1..4u8).all(|k| {
+                scalar_value(inst, rsrc, k)
+                    .is_some_and(|v| self.entry.get(&v) == Some(&(field, u32::from(k))))
+            })
+        {
+            return Base::Whole;
         }
-        let size = scalar_value(inst, rsrc, 2);
-        if size.is_some_and(|v| self.entry.get(&v) == Some(&(field, 2))) {
-            return None;
+        match self.field(low, 0, &mut HashSet::new()).flatten() {
+            Some(field) if self.field(high, 1, &mut HashSet::new()) == Some(Some(field)) => {
+                Base::View(field)
+            }
+            _ => Base::Elsewhere,
         }
-        Some(field)
     }
+}
+
+enum Base {
+    /// The address of this root field's view, in a descriptor that the program builds.
+    View(usize),
+    /// A root descriptor read whole and unchanged.
+    Whole,
+    Elsewhere,
 }
 
 /// What the buffer loads of a program take from root views.
@@ -227,13 +244,17 @@ pub(in crate::spirv::emit_stage) fn root_view_loads(
                 Fields::Buffer { rsrc, .. } if name.contains("buffer_load") => rsrc,
                 _ => continue,
             };
-            if let Some(field) = trace.base_field(inst, rsrc) {
-                loads.bounded.insert((bi, ii), field);
-            } else if let Some(low) = scalar_value(inst, rsrc, 0)
-                && !trace.entry.contains_key(&low)
-                && trace.mentions(low, &mut HashSet::new())
-            {
-                loads.unbounded += 1;
+            match trace.base(inst, rsrc) {
+                Base::View(field) => {
+                    loads.bounded.insert((bi, ii), field);
+                }
+                Base::Elsewhere
+                    if scalar_value(inst, rsrc, 0)
+                        .is_some_and(|low| trace.mentions(low, &mut HashSet::new())) =>
+                {
+                    loads.unbounded += 1;
+                }
+                Base::Elsewhere | Base::Whole => {}
             }
         }
     }
