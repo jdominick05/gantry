@@ -15,14 +15,15 @@ use crate::context::Context;
 const HALF: u64 = 1 << 32;
 /// The range has to reach this far past an address whose low half is zero.
 const REACH: u64 = 512 << 20;
-/// The size asked for. More than one [`HALF`], so that one such address lies inside wherever the
-/// buffer starts.
+/// The size to reach. More than one [`HALF`], so that one such address lies inside wherever the
+/// range starts.
 const WANTED: u64 = 8 << 30;
-/// Buffers to try when a device allows only smaller ones.
-const TRIES: usize = 6;
+/// Most buffers to make: a device may allow only small ones, and they need not lie side by side.
+const MOST: usize = 12;
 
 pub(super) struct EmptyRange {
-    buffer: vk::Buffer,
+    /// The buffers that make up the range.
+    buffers: Vec<vk::Buffer>,
     high: u32,
 }
 
@@ -33,6 +34,22 @@ fn high_half(start: u64, size: u64) -> Option<u32> {
     let fits = base.checked_add(REACH)? <= start.checked_add(size)?;
     let high = u32::try_from(base >> 32).ok()?;
     (fits && (1..=0x7FFF).contains(&high)).then_some(high)
+}
+
+/// The first fitting high half in `pieces` of `(start, size)`, taking pieces that touch as one.
+fn high_half_of(pieces: &[(u64, u64)]) -> Option<u32> {
+    let mut sorted = pieces.to_vec();
+    sorted.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (start, size) in sorted {
+        match joined.last_mut() {
+            Some(last) if last.0.checked_add(last.1) == Some(start) => last.1 += size,
+            _ => joined.push((start, size)),
+        }
+    }
+    joined
+        .into_iter()
+        .find_map(|(start, size)| high_half(start, size))
 }
 
 impl EmptyRange {
@@ -50,28 +67,28 @@ impl EmptyRange {
             .usage(
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             );
-        let mut passed_over = Vec::new();
-        let mut found = None;
-        for _ in 0..TRIES {
+        let mut buffers = Vec::new();
+        let mut pieces = Vec::new();
+        while buffers.len() < MOST {
             // SAFETY: the device enables sparse binding and residency for buffers.
             let Ok(buffer) = (unsafe { device.create_buffer(&info, None) }) else {
                 break;
             };
+            buffers.push(buffer);
             let named = vk::BufferDeviceAddressInfo::default().buffer(buffer);
             // SAFETY: a live buffer with the address usage; a sparse one needs no memory for it.
             let start = unsafe { device.get_buffer_device_address(&named) };
-            if let Some(high) = high_half(start, size) {
-                found = Some(Self { buffer, high });
-                break;
+            eprintln!("[gantry-host] empty range piece {start:#x} + {size:#x}");
+            pieces.push((start, size));
+            if let Some(high) = high_half_of(&pieces) {
+                return Some(Self { buffers, high });
             }
-            // Kept until the end, so that the next one lies elsewhere.
-            passed_over.push(buffer);
         }
-        for buffer in passed_over {
+        for buffer in buffers {
             // SAFETY: created above and never used.
             unsafe { device.destroy_buffer(buffer, None) };
         }
-        found
+        None
     }
 
     /// What word 1 of a T# holds in its address bits.
@@ -83,13 +100,15 @@ impl EmptyRange {
     /// No submission that may read a descriptor is pending.
     pub(super) unsafe fn destroy(&self, device: &ash::Device) {
         // SAFETY: the caller's promise.
-        unsafe { device.destroy_buffer(self.buffer, None) };
+        for &buffer in &self.buffers {
+            unsafe { device.destroy_buffer(buffer, None) };
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{high_half, HALF, REACH, WANTED};
+    use super::{high_half, high_half_of, HALF, REACH, WANTED};
 
     #[test]
     fn an_address_with_a_zero_low_half_is_found_wherever_the_buffer_starts() {
@@ -113,5 +132,17 @@ mod tests {
         assert_eq!(high_half(0, WANTED), None);
         assert_eq!(high_half(0x8000 << 32, WANTED), None);
         assert_eq!(high_half(u64::MAX - 5, WANTED), None);
+    }
+
+    #[test]
+    fn pieces_that_touch_count_as_one() {
+        const PIECE: u64 = 2 << 30;
+        // The fitting address lies just before the end of the first piece.
+        let start = 3 * HALF - 0x1_0000;
+        assert_eq!(high_half_of(&[(start - PIECE + 0x2_0000, PIECE)]), None);
+        let first = (start - PIECE + 0x2_0000, PIECE);
+        let second = (first.0 + PIECE, PIECE);
+        assert_eq!(high_half_of(&[second, first]), Some(3));
+        assert_eq!(high_half_of(&[(second.0 + 0x1_0000, PIECE), first]), None);
     }
 }
