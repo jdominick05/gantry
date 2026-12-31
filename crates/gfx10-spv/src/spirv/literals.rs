@@ -15,9 +15,9 @@ use super::typed_buffer::{
 use super::{
     CompareKind, FORMAT_R32_UINT, FORMAT_SINT_UNKNOWN, FORMAT_STENCIL_UINT, FORMAT_UINT_UNKNOWN,
     HalfCmp, IMAGE_DIM_CUBE, ImageAtomicOp, ImageShape, MEMORY_SEMANTICS_RELAXED, MimgOp,
-    SCOPE_DEVICE, SCOPE_SUBGROUP, SCOPE_WORKGROUP, STORAGE_IMAGE_FLAG, compare_spec, emit_stage,
-    exec, half, inline_bits, inline_int, is_exec_reg, is_vcc_reg, omod_scale, operands, parse_mimg,
-    sdwa_src_count, wide,
+    SCOPE_DEVICE, SCOPE_SUBGROUP, SCOPE_WORKGROUP, STORAGE_IMAGE_FLAG, TextureReflection,
+    compare_spec, emit_stage, exec, half, inline_bits, inline_int, is_exec_reg, is_vcc_reg,
+    omod_scale, operands, parse_mimg, sdwa_src_count, wide,
 };
 use crate::gfx10::{Dpp, Fields, Operand};
 use crate::ir::Program;
@@ -380,6 +380,9 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                         FORMAT_STENCIL_UINT,
                         FORMAT_SINT_UNKNOWN,
                         STORAGE_IMAGE_FLAG,
+                        TextureReflection::IMAGE_SLOTS - 1,
+                        TextureReflection::STORAGE_IMAGE_SLOTS - 1,
+                        SIGN_BIT,
                     ]);
                     if let Fields::Image { dim, a16, d16, .. } = &inst.fields {
                         if *d16 {
@@ -431,6 +434,9 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                         FORMAT_STENCIL_UINT,
                         FORMAT_SINT_UNKNOWN,
                         STORAGE_IMAGE_FLAG,
+                        TextureReflection::IMAGE_SLOTS - 1,
+                        TextureReflection::STORAGE_IMAGE_SLOTS - 1,
+                        SIGN_BIT,
                     ]);
                     if let Fields::Image { dim, a16, d16, .. } = &inst.fields {
                         if *a16 && ImageShape::from_mimg_dim(*dim).is_some() {
@@ -455,6 +461,8 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                         FORMAT_R32_UINT,
                         FORMAT_UINT_UNKNOWN,
                         FORMAT_SINT_UNKNOWN,
+                        TextureReflection::STORAGE_IMAGE_SLOTS - 1,
+                        SIGN_BIT,
                     ]);
                     if let Fields::Image {
                         dim,
@@ -499,6 +507,9 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                         FORMAT_STENCIL_UINT,
                         FORMAT_SINT_UNKNOWN,
                         STORAGE_IMAGE_FLAG,
+                        TextureReflection::IMAGE_SLOTS - 1,
+                        TextureReflection::STORAGE_IMAGE_SLOTS - 1,
+                        SIGN_BIT,
                     ]);
                     if let Fields::Image { dim, a16, .. } = &inst.fields {
                         if u32::from(*dim) == IMAGE_DIM_CUBE {
@@ -524,6 +535,9 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                             FORMAT_UINT_UNKNOWN,
                             FORMAT_STENCIL_UINT,
                             FORMAT_SINT_UNKNOWN,
+                            TextureReflection::IMAGE_SLOTS - 1,
+                            TextureReflection::SAMPLER_SLOTS,
+                            SIGN_BIT,
                         ]);
                     }
                     if let Fields::Image {
@@ -580,7 +594,13 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                             f32s.extend(d16_f32);
                         }
                         if let MimgOp::Atomic(spec) = op {
-                            u32s.extend([0, SCOPE_DEVICE, MEMORY_SEMANTICS_RELAXED]);
+                            u32s.extend([
+                                0,
+                                SCOPE_DEVICE,
+                                MEMORY_SEMANTICS_RELAXED,
+                                TextureReflection::STORAGE_IMAGE_SLOTS - 1,
+                                SIGN_BIT,
+                            ]);
                             if matches!(spec.op, ImageAtomicOp::Cas(_)) {
                                 let wide = (!spec.compare_exchange && *dmask == 0x3)
                                     || (spec.compare_exchange && *dmask == 0xF);

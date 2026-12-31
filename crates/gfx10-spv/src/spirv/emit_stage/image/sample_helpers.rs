@@ -2,40 +2,69 @@
 use super::*;
 
 impl StageEmit<'_> {
-    /// Guard a binding-0 helper function against a null image slot 0 (the
-    /// helper returns zero without indexing the array). A sampler slot 0 is
-    /// not guarded: RFC 0013 section 7.3 makes a zero S# the point/clamp
-    /// sampler the host writes at slot 0 of binding 1, so a sample through it
-    /// is the sample that sampler gives (`sampler_param` stays for a caller
-    /// that wants the old guard).
+    /// Guard an image helper function against null, out-of-range, or non-T#
+    /// descriptors (the helper returns zero without indexing any descriptor
+    /// array).
+    ///
+    /// - Image slot: unsigned `(slot - 1) < (count - 1)`, using
+    ///   `STORAGE_IMAGE_SLOTS - 1` when `storage_word1` indicates a storage
+    ///   image and `IMAGE_SLOTS - 1` otherwise.
+    /// - T# type: `word3 >= 0x8000_0000` (GFX10 `TYPE` bits 31:28 >= 8; buffer
+    ///   descriptors and unwritten heap records have bit 31 clear).
+    /// - Sampler slot (when `sampler_param` is `Some`): `sampler < SAMPLER_SLOTS`
+    ///   (slot 0 stays valid per RFC 0013 section 7.3's point/clamp sentinel).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_null_guard_fn<N, V>(
         &self,
         writer: &mut Writer,
         ret_ty: u32,
         slot_param: u32,
+        word3_param: u32,
+        storage_word1: Option<u32>,
         sampler_param: Option<u32>,
         emit_null: N,
         emit_valid: V,
     ) -> Result<(), ShaderError>
     where
         N: FnOnce(&Self, &mut Writer) -> Result<u32, ShaderError>,
-        V: FnOnce(&Self, &mut Writer, u32) -> Result<(u32, u32), ShaderError>,
+        V: FnOnce(&Self, &mut Writer, u32, Option<u32>) -> Result<(u32, u32), ShaderError>,
     {
         let entry = writer.id();
         writer.op(OP_LABEL, &[entry]);
-        let slot_ok = writer.id();
-        writer.op(
-            OP_I_NOT_EQUAL,
-            &[self.bool_type, slot_ok, slot_param, self.zero],
-        );
-        let cond = match sampler_param {
-            Some(sp) => {
-                let smp_ok = writer.id();
-                writer.op(OP_I_NOT_EQUAL, &[self.bool_type, smp_ok, sp, self.zero]);
-                self.logical_and(writer, slot_ok, smp_ok)
-            }
-            None => slot_ok,
+        let (is_storage, slot_ok) = if let Some(word1) = storage_word1 {
+            let is_storage = self.decode_is_storage_image(writer, word1, 0)?;
+            let storage_limit =
+                self.constant(Ty::U32, TextureReflection::STORAGE_IMAGE_SLOTS - 1, 0)?;
+            let sampled_limit =
+                self.constant(Ty::U32, TextureReflection::IMAGE_SLOTS - 1, 0)?;
+            let limit = self.select(
+                writer,
+                self.u32_type,
+                is_storage,
+                storage_limit,
+                sampled_limit,
+            );
+            let sub = writer.id();
+            writer.op(OP_I_SUB, &[self.u32_type, sub, slot_param, self.one]);
+            (Some(is_storage), self.ult_u32(writer, sub, limit))
+        } else {
+            (
+                None,
+                self.slot_in_nonzero_range(
+                    writer,
+                    slot_param,
+                    TextureReflection::IMAGE_SLOTS - 1,
+                    0,
+                )?,
+            )
         };
+        let tsharp_ok = self.is_tsharp_word3(writer, word3_param, 0)?;
+        let mut cond = self.logical_and(writer, slot_ok, tsharp_ok);
+        if let Some(sp) = sampler_param {
+            let smp_limit = self.constant(Ty::U32, TextureReflection::SAMPLER_SLOTS, 0)?;
+            let smp_ok = self.ult_u32(writer, sp, smp_limit);
+            cond = self.logical_and(writer, cond, smp_ok);
+        }
         let valid_bb = writer.id();
         let null_bb = writer.id();
         let top_merge = writer.id();
@@ -47,7 +76,7 @@ impl StageEmit<'_> {
         writer.op(OP_BRANCH, &[top_merge]);
 
         writer.op(OP_LABEL, &[valid_bb]);
-        let (valid_val, valid_end_bb) = emit_valid(self, writer, valid_bb)?;
+        let (valid_val, valid_end_bb) = emit_valid(self, writer, valid_bb, is_storage)?;
         writer.op(OP_BRANCH, &[top_merge]);
 
         writer.op(OP_LABEL, &[top_merge]);
@@ -129,13 +158,14 @@ impl StageEmit<'_> {
                 sample.function_type,
             ],
         );
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, sample.slot_param]);
+        let raw_slot = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_slot]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
-        writer.op(
-            OP_FUNCTION_PARAMETER,
-            &[self.u32_type, sample.sampler_param],
-        );
+        let word3 = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word3]);
+        let raw_sampler = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_sampler]);
         let sampler_word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, sampler_word1]);
         let coord = writer.id();
@@ -199,10 +229,17 @@ impl StageEmit<'_> {
         self.emit_null_guard_fn(
             writer,
             ret_ty,
-            sample.slot_param,
+            raw_slot,
+            word3,
             None,
+            Some(raw_sampler),
             |s, w| s.emit_zero_ret(w, ret_ty),
-            |s, w, _valid_bb| {
+            |s, w, _valid_bb, _is_storage| {
+                w.op(OP_COPY_OBJECT, &[s.u32_type, sample.slot_param, raw_slot]);
+                w.op(
+                    OP_COPY_OBJECT,
+                    &[s.u32_type, sample.sampler_param, raw_sampler],
+                );
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
                 let sel = w.id();
                 w.op(
@@ -294,10 +331,14 @@ impl StageEmit<'_> {
                 site.function_type,
             ],
         );
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, site.slot_param]);
+        let raw_slot = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_slot]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, site.sampler_param]);
+        let word3 = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word3]);
+        let raw_sampler = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_sampler]);
         let sampler_word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, sampler_word1]);
         let dir = writer.id();
@@ -347,10 +388,17 @@ impl StageEmit<'_> {
         self.emit_null_guard_fn(
             writer,
             ret_ty,
-            site.slot_param,
+            raw_slot,
+            word3,
             None,
+            Some(raw_sampler),
             |s, w| s.emit_zero_ret(w, ret_ty),
-            |s, w, _valid_bb| {
+            |s, w, _valid_bb, _is_storage| {
+                w.op(OP_COPY_OBJECT, &[s.u32_type, site.slot_param, raw_slot]);
+                w.op(
+                    OP_COPY_OBJECT,
+                    &[s.u32_type, site.sampler_param, raw_sampler],
+                );
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
                 let arr_bb = w.id();
                 let cube_bb = w.id();

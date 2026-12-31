@@ -1366,6 +1366,7 @@ fn fragment_rodata_lut_is_helper_faithful_despite_unrelated_global_store() {
     );
     let mut push = [0u32; 20];
     push[0] = 1;
+    push[3] = 0x9000_0FAC;
     push[8] = 1;
     push[16] = OUT as u32;
     push[17] = (OUT >> 32) as u32;

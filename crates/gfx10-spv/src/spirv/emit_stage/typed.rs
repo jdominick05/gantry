@@ -1197,6 +1197,41 @@ impl StageEmit<'_> {
             "buffer descriptor is not defined",
         )?;
         let w3_val = inst.read(Reg::S(*rsrc + 3));
+        let u = self.u32_type;
+        // A compile-time constant word 3 with nonzero TYPE (bits 31:30, e.g. a
+        // T# descriptor) is always unbound: fold loads to zero and drop stores
+        // before decoding V#-only fields (`ADD_TID_ENABLE`, `DST_SEL`).
+        if w3_val
+            .and_then(|val| self.scalar_const_u32.get(&val).copied())
+            .is_some_and(|bits| bits >= 0x4000_0000)
+        {
+            if !op.store {
+                if !op.d16 {
+                    for i in 0..usize::from(op.comps) {
+                        let (_, value) = inst.writes[i];
+                        if !self.uses_exec {
+                            let dst = self.slot(value, offset)?;
+                            writer.op(OP_COPY_OBJECT, &[u, dst, self.zero]);
+                        }
+                        self.finish_vector_pc_safe(
+                            writer, defined, inst, value, self.zero, Ty::U32,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                let Some(Operand::Vector { reg: data_reg, .. }) = data else {
+                    return Err(ShaderError::Unsupported {
+                        offset,
+                        what: "load destination",
+                    });
+                };
+                let halves = vec![self.zero; usize::from(op.comps)];
+                return self.write_d16_load_outputs(
+                    writer, defined, inst, op, *data_reg, &halves, offset,
+                );
+            }
+            return Ok(());
+        }
         let const_w3 = w3_val.and_then(|val| self.const_u32.get(&val).copied());
         let is_compute_or_mesh = matches!(self.stage, Stage::Compute | Stage::Mesh);
         if !is_compute_or_mesh && const_w3.is_some_and(|w3| (w3 >> 23) & 1 != 0) {
@@ -1219,7 +1254,6 @@ impl StageEmit<'_> {
             w3_val.is_some_and(|val| value_has_bit23_zero(&self.scalar_defs, self.const_u32, val));
         let use_add_tid = is_compute_or_mesh && !add_tid_zero;
 
-        let u = self.u32_type;
         let uvec4_type = self.uvec4_type.ok_or(ShaderError::Unsupported {
             offset,
             what: "runtime format table",
@@ -1419,11 +1453,20 @@ impl StageEmit<'_> {
 
         // Unbound check: FORMAT == 0 / invalid format (texel_bytes == 0) or
         // non-buffer TYPE (word3[31:30] != 0), plus ADD_TID_ENABLE == 1 on
-        // dynamic descriptors in Vertex/Fragment (RFC 0012 §9.4).
+        // dynamic descriptors in Vertex/Fragment (RFC 0012 §9.4). Fold away the
+        // TYPE check when word 3 is a compile-time constant.
         let has_format = self.compare(writer, OP_I_NOT_EQUAL, texel_bytes, self.zero);
-        let rsrc_type = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(30, offset)?);
-        let is_buffer_type = self.compare(writer, OP_I_EQUAL, rsrc_type, self.zero);
-        let mut bound = self.logical_and(writer, has_format, is_buffer_type);
+        let scalar_const_w3 = w3_val.and_then(|val| self.scalar_const_u32.get(&val).copied());
+        let mut bound = match scalar_const_w3 {
+            Some(bits) if bits < 0x4000_0000 => has_format,
+            Some(_) => self.false_id,
+            None => {
+                let rsrc_type =
+                    self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(30, offset)?);
+                let is_buffer_type = self.compare(writer, OP_I_EQUAL, rsrc_type, self.zero);
+                self.logical_and(writer, has_format, is_buffer_type)
+            }
+        };
         if !is_compute_or_mesh {
             let add_tid_sh =
                 self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(23, offset)?);

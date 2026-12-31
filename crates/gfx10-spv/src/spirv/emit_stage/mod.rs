@@ -616,6 +616,7 @@ pub(super) fn emit_stage_with_emit_options(
         scratch_undef_sgprs: &setup.scratch_undef_sgprs,
         mask_high: &setup.mask_high,
         lane_varying: &setup.lane_varying,
+        uses_subgroup_ballot: setup.wave_decision || setup.dpp_ballot || setup.int_mask.ballot,
         unlaunched_masks: &setup.unlaunched_masks,
         dpp_exists: setup.dpp_exists,
         uvec4_type: decls.uvec4_type,
@@ -911,6 +912,9 @@ pub(super) struct StageEmit<'a> {
     mask_high: &'a std::collections::HashSet<Value>,
     /// Values that can differ between the lanes of a wave (`lane_varying_values`).
     lane_varying: &'a std::collections::HashSet<Value>,
+    /// Whether the module declares `GroupNonUniformBallot` (wave decision, DPP
+    /// ballot, or integer-mask ballot).
+    uses_subgroup_ballot: bool,
     /// Unlaunched mask-bit abstract state (`write_mask_scc`).
     unlaunched_masks: &'a UnlaunchedMaskState,
     /// A `fi = 1` DPP may name a source lane the subgroup does not hold, so its

@@ -90,6 +90,24 @@ impl StageEmit<'_> {
                 what: "exec mask is not defined",
             });
         }
+        self.exec_lane_bool_values(writer, lo, Some(hi), offset)
+    }
+
+    pub(in crate::spirv::emit_stage) fn exec_lane_bool_values(
+        &self,
+        writer: &mut Writer,
+        lo: Value,
+        hi: Option<Value>,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let lo_id = self.coerce(writer, self.slot(lo, offset)?, self.ty(lo), Ty::Bool);
+        if !self.split_wave64_exec {
+            return Ok(lo_id);
+        }
+        let hi = hi.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "exec mask",
+        })?;
         let hi_id = self.coerce(writer, self.slot(hi, offset)?, self.ty(hi), Ty::Bool);
         if lo_id == hi_id {
             return Ok(lo_id);

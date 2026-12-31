@@ -199,11 +199,26 @@ impl StageEmit<'_> {
             "texture descriptor is not defined",
             offset,
         )?;
-        let slot_nonzero = writer.id();
-        writer.op(
-            OP_I_NOT_EQUAL,
-            &[self.bool_type, slot_nonzero, slot, self.zero],
-        );
+        let code3 = rsrc.checked_add(3).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "texture descriptor",
+        })?;
+        let word3 = self.read_sgpr_u32(
+            defined,
+            inst,
+            code3,
+            "texture descriptor",
+            "texture descriptor is not defined",
+            offset,
+        )?;
+        let slot_in_range = self.slot_in_nonzero_range(
+            writer,
+            slot,
+            TextureReflection::STORAGE_IMAGE_SLOTS - 1,
+            offset,
+        )?;
+        let tsharp_ok = self.is_tsharp_word3(writer, word3, offset)?;
+        let slot_valid = self.logical_and(writer, slot_in_range, tsharp_ok);
         let (call_slot, slot_allowed) = if wide {
             let rsrc7 = rsrc.checked_add(7).ok_or(ShaderError::Unsupported {
                 offset,
@@ -217,14 +232,15 @@ impl StageEmit<'_> {
                 "texture descriptor is not defined",
                 offset,
             )?;
-            let slot64_nonzero = writer.id();
-            writer.op(
-                OP_I_NOT_EQUAL,
-                &[self.bool_type, slot64_nonzero, slot64, self.zero],
-            );
-            (slot64, self.logical_and(writer, slot_nonzero, slot64_nonzero))
+            let slot64_in_range = self.slot_in_nonzero_range(
+                writer,
+                slot64,
+                TextureReflection::STORAGE_IMAGE_SLOTS - 1,
+                offset,
+            )?;
+            (slot64, self.logical_and(writer, slot_valid, slot64_in_range))
         } else {
-            (slot, slot_nonzero)
+            (slot, slot_valid)
         };
 
         let read_v = |idx: u8, writer: &mut Writer| -> Result<u32, ShaderError> {
@@ -266,9 +282,12 @@ impl StageEmit<'_> {
         };
 
         let exec_guard = self.side_effect_guard(writer, defined, inst)?;
-        let allowed = match exec_guard {
-            Some(exec) => self.logical_and(writer, exec, slot_allowed),
-            None => slot_allowed,
+        let (call_slot, allowed) = match exec_guard {
+            Some(exec) => (
+                self.select(writer, self.u32_type, exec, call_slot, self.zero),
+                self.logical_and(writer, exec, slot_allowed),
+            ),
+            None => (call_slot, slot_allowed),
         };
         let ret_type = if wide { self.u64_type } else { self.u32_type };
         let target = if !wide && cache.glc {
@@ -432,6 +451,18 @@ impl StageEmit<'_> {
             defined,
             inst,
             code1,
+            "texture descriptor",
+            "texture descriptor is not defined",
+            offset,
+        )?;
+        let code3 = rsrc.checked_add(3).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "texture descriptor",
+        })?;
+        let word3 = self.read_sgpr_u32(
+            defined,
+            inst,
+            code3,
             "texture descriptor",
             "texture descriptor is not defined",
             offset,
@@ -715,15 +746,21 @@ impl StageEmit<'_> {
             (texel_f32, texel_u32, texel_i32)
         };
 
-        let slot_nonzero = writer.id();
-        writer.op(
-            OP_I_NOT_EQUAL,
-            &[self.bool_type, slot_nonzero, slot, self.zero],
-        );
+        let slot_in_range = self.slot_in_nonzero_range(
+            writer,
+            slot,
+            TextureReflection::STORAGE_IMAGE_SLOTS - 1,
+            offset,
+        )?;
+        let tsharp_ok = self.is_tsharp_word3(writer, word3, offset)?;
+        let slot_valid = self.logical_and(writer, slot_in_range, tsharp_ok);
         let exec_guard = self.side_effect_guard(writer, defined, inst)?;
-        let allowed = match exec_guard {
-            Some(exec) => self.logical_and(writer, exec, slot_nonzero),
-            None => slot_nonzero,
+        let (call_slot, allowed) = match exec_guard {
+            Some(exec) => (
+                self.select(writer, self.u32_type, exec, slot, self.zero),
+                self.logical_and(writer, exec, slot_valid),
+            ),
+            None => (slot, slot_valid),
         };
         let allowed_float = self.logical_and(writer, allowed, is_float);
         let allowed_r32ui = self.logical_and(writer, allowed, flags.is_r32ui);
@@ -762,7 +799,7 @@ impl StageEmit<'_> {
                     self.void_type,
                     call_id,
                     helper_fn,
-                    slot,
+                    call_slot,
                     coord,
                     texel,
                     guard,

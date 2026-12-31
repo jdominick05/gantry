@@ -35,6 +35,7 @@ mod image_addr;
 mod image_atomic_extra;
 mod image_modifiers;
 mod image_sample_grad;
+mod image_slot_guard;
 mod inline_policy;
 mod legacy_form;
 mod lds;
@@ -2710,7 +2711,7 @@ fn eval_spirv_inner(
                                         };
                                         f32::from_bits(*bits as u32)
                                     };
-                                    match self.get_lane(locals, a[7], lane_idx) {
+                                    match self.get_lane(locals, a[8], lane_idx) {
                                         Val::Comp(comps) => [f(&comps[0]), f(&comps[1])],
                                         val @ Val::Int(_, 32) => [f(&val), 0.0],
                                         _ => panic!("sample helper coordinate argument"),

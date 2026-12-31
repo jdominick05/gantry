@@ -355,7 +355,7 @@ fn mimg_address_order_every_modifier_combination_executes() {
     let mut mip1_2da = vec![[0u32; 4]; 8]; // 2x2x2 at mip 1
     mip1_2da[1 * 4 + 0 * 2 + 1] = [777, 0, 0, 0]; // slice=1, x=1, y=0
     let mut env = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_2d: HashMap::from([(1, (4, 4, tex2d))]),
         sampled_3d: HashMap::from([(1, (2, 2, 2, tex3d))]),
         sampled_2d_array: HashMap::from([(1, (4, 4, 2, vec![[0; 4]; 32]))]),
@@ -424,7 +424,7 @@ fn mimg_address_order_every_modifier_combination_executes() {
     let mut ftex = vec![[0u32; 4]; 16];
     ftex[2 * 4 + 1] = [0.8f32.to_bits(), 0, 0, 0]; // (0+1, 0+2) = (1, 2): 0.3 < 0.8 -> 1.0
     let mut fenv = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_2d: HashMap::from([(1, (4, 4, ftex))]),
         ..Default::default()
     };
@@ -525,7 +525,7 @@ fn mimg_nsa_and_nsa_overflow_address_order_executes() {
     let mut tex3d = vec![[0u32; 4]; 8];
     tex3d[1 * 4 + 1 * 2 + 1] = [31, 32, 33, 34]; // (1, 1, 1)
     let mut env = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_3d: HashMap::from([(1, (2, 2, 2, tex3d))]),
         ..Default::default()
     };
@@ -694,7 +694,7 @@ fn mimg_packed_a16_and_g16_pairs_all_dims_execute() {
     let mut tex3d = vec![[0u32; 4]; 8];
     tex3d[1 * 4 + 0 * 2 + 1] = [333, 0, 0, 0]; // (1, 0, 1)
     let mut env = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_1d: HashMap::from([(1, (4, vec![[10; 4], [20; 4], [30; 4], [40; 4]]))]),
         sampled_2d: HashMap::from([(1, (2, 2, vec![[11; 4], [22; 4], [33; 4], [44; 4]]))]),
         sampled_3d: HashMap::from([(1, (2, 2, 2, tex3d))]),

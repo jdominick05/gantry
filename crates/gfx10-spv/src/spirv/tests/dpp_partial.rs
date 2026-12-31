@@ -3831,8 +3831,10 @@ fn ps3_demo_draw7_get_lod_umin_dpp8_and_draw8_half_q_dpp_mirrors() {
     dump_module("demo_ps3_get_lod_umin", &m7.words);
     let mut push24 = [0u32; 24];
     push24[0] = 1;
+    push24[3] = 0x9000_0FAC;
     push24[8] = 2;
     push24[16] = 3;
+    push24[19] = 0x9000_0FAC;
     for exclude in [false, true] {
         let mut mem = std::collections::BTreeMap::new();
         let mut imgs = WaveImages::default();

@@ -142,6 +142,8 @@ const PROGRAM: [u32; 21] = [
 mod bvh;
 #[path = "texload/bvh_stub.rs"]
 mod bvh_stub;
+#[path = "texload/masked.rs"]
+mod masked;
 #[path = "texload/waterfall.rs"]
 mod waterfall;
 
@@ -933,6 +935,7 @@ fn verify_vkhost_dimensions(context: Context) -> Result<String> {
 
     gpu.wait_idle()?;
     let mip_summary = verify_mip_and_resinfo(&host, view_1da, view_2da, view_3d)?;
+    let masked_summary = masked::verify_masked_slot_guard(&host)?;
     gpu.wait_idle()?;
     gpu.destroy_command_list(list);
     gpu.destroy_fence(fence);
@@ -948,7 +951,7 @@ fn verify_vkhost_dimensions(context: Context) -> Result<String> {
         gpu.destroy_texture(tex);
     }
     Ok(format!(
-        "device: {name} | texload VkHost 1D/1DArray/2DArray/3D: 6/6 threads exact (in-bounds + OOB zero) | {mip_summary}"
+        "device: {name} | texload VkHost 1D/1DArray/2DArray/3D: 6/6 threads exact (in-bounds + OOB zero) | {mip_summary} | {masked_summary}"
     ))
 }
 

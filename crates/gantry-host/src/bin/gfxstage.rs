@@ -527,6 +527,7 @@ fn verify_fragment_get_lod_and_sample_b(
     gpu.bind_graphics_pipeline(list, pipe)?;
     let mut push = [0u32; 16];
     push[0] = image_slot;
+    push[3] = 0x9000_0FAC;
     push[8] = sampler_slot;
     push[12] = 1.0f32.to_bits();
     push[13] = 1.0f32.to_bits();
@@ -1581,6 +1582,7 @@ fn run(device: Option<usize>, validation: bool, dump_png: Option<&PathBuf>) -> R
     gpu.bind_graphics_pipeline(list, pipeline)?;
     let mut push = [0u32; 16];
     push[0] = image_slot;
+    push[3] = 0x9000_0FAC;
     push[8] = sampler_slot;
     push[12] = 1.0f32.to_bits();
     push[13] = 1.0f32.to_bits();

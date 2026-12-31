@@ -73,7 +73,7 @@ impl StageEmit<'_> {
         }
         let coords = self.image_texel_coords(writer, defined, inst, addr, shape, *a16, offset)?;
         let Operand::Scalar {
-            code: rsrc,
+            code: rsrc_code,
             dwords: 8,
         } = rsrc
         else {
@@ -110,10 +110,10 @@ impl StageEmit<'_> {
             });
         }
 
-        // T# words 0-2 (and 4 for 3D / arrays): the slot, then the packed
-        // extent fields. The shader reads no other field; the runtime validates them.
+        // T# words 0-3 (and 4 for 3D / arrays): the slot, format/extent fields,
+        // and word 3's TYPE field (bits 31:28 >= 8).
         let word = |index: u8| -> Result<u32, ShaderError> {
-            let code = rsrc.checked_add(index).ok_or(ShaderError::Unsupported {
+            let code = rsrc_code.checked_add(index).ok_or(ShaderError::Unsupported {
                 offset,
                 what: "texture descriptor",
             })?;
@@ -138,6 +138,7 @@ impl StageEmit<'_> {
         let slot = word(0)?;
         let word1 = word(1)?;
         let word2 = word(2)?;
+        let word3 = word(3)?;
 
         // RFC 0005 section 4.4: width - 1 is word 1 [31:30] plus word 2 [13:0].
         let thirty = self.constant(Ty::U32, 30, offset)?;
@@ -230,11 +231,14 @@ impl StageEmit<'_> {
             }
         }
 
+        let (gated_slot, _) = self.gate_image_slots(
+            writer, defined, inst, site, rsrc, None, slot, None, false,
+        )?;
         let coordinates = self.construct_coord(writer, coord_type, &clamped_coords);
         let texel = writer.id();
         writer.op(
             OP_FUNCTION_CALL,
-            &[u4, texel, helper.function, slot, word1, coordinates],
+            &[u4, texel, helper.function, gated_slot, word1, word3, coordinates],
         );
         let result = writer.id();
         writer.op(OP_SELECT, &[u4, result, inside, texel, u4_zero]);
@@ -300,7 +304,7 @@ impl StageEmit<'_> {
         );
 
         let Operand::Scalar {
-            code: rsrc,
+            code: rsrc_code,
             dwords: 8,
         } = rsrc
         else {
@@ -338,12 +342,12 @@ impl StageEmit<'_> {
         let slot = self.read_sgpr_u32(
             defined,
             inst,
-            *rsrc,
+            *rsrc_code,
             "texture descriptor",
             "texture descriptor is not defined",
             offset,
         )?;
-        let code1 = rsrc.checked_add(1).ok_or(ShaderError::Unsupported {
+        let code1 = rsrc_code.checked_add(1).ok_or(ShaderError::Unsupported {
             offset,
             what: "texture descriptor",
         })?;
@@ -355,11 +359,26 @@ impl StageEmit<'_> {
             "texture descriptor is not defined",
             offset,
         )?;
+        let code3 = rsrc_code.checked_add(3).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "texture descriptor",
+        })?;
+        let word3 = self.read_sgpr_u32(
+            defined,
+            inst,
+            code3,
+            "texture descriptor",
+            "texture descriptor is not defined",
+            offset,
+        )?;
+        let (gated_slot, _) = self.gate_image_slots(
+            writer, defined, inst, site, rsrc, None, slot, None, false,
+        )?;
         let raw_coord = self.construct_coord(writer, coord_type, coords);
         let result = writer.id();
         writer.op(
             OP_FUNCTION_CALL,
-            &[u4, result, helper.function, slot, word1, raw_coord, mip],
+            &[u4, result, helper.function, gated_slot, word1, word3, raw_coord, mip],
         );
         if *d16 {
             self.write_d16_uvec4_channels(writer, defined, inst, result, word1, *dmask, offset)
@@ -377,6 +396,7 @@ impl StageEmit<'_> {
         let u4 = self.uvec4_type.expect("uvec4 for image_load");
         let i4 = self.ivec4_type.expect("ivec4 for image_load");
         let v4 = self.texel_type.expect("v4float for image_load");
+        let u4_zero = self.uvec4_zero.expect("uvec4_zero for image_load");
         let f_images = self.images[shape.index()].expect("load float image");
         let u_images = self.uint_images[shape.index()].expect("load uint image");
         let s_images = self.sint_images[shape.index()].expect("load sint image");
@@ -395,182 +415,185 @@ impl StageEmit<'_> {
                 helper.function_type,
             ],
         );
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
+        let raw_slot = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_slot]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
+        let word3 = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word3]);
         let clamped_coord = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[coord_ty, clamped_coord]);
 
-        let entry = writer.id();
-        writer.op(OP_LABEL, &[entry]);
-        let slot_nonzero = writer.id();
-        writer.op(
-            OP_I_NOT_EQUAL,
-            &[self.bool_type, slot_nonzero, helper.slot_param, self.zero],
-        );
-        let flags = self.decode_rsrc_format(writer, word1, 0, true)?;
+        self.emit_null_guard_fn(
+            writer,
+            u4,
+            raw_slot,
+            word3,
+            helper.storage.map(|_| word1),
+            None,
+            |_, _| Ok(u4_zero),
+            |s, w, _valid_bb, is_storage| {
+                w.op(OP_COPY_OBJECT, &[s.u32_type, helper.slot_param, raw_slot]);
+                let flags = s.decode_rsrc_format(w, word1, 0, true)?;
 
-        let emit_sampled = |w: &mut Writer| -> (u32, u32) {
-            let is_stencil = self.logical_and(w, slot_nonzero, flags.is_stencil);
-            let is_uint = self.logical_and(w, slot_nonzero, flags.is_any_uint);
-            let is_sint = self.logical_and(w, slot_nonzero, flags.is_sint);
+                let emit_sampled = |w: &mut Writer| -> (u32, u32) {
+                    let uint_bb = w.id();
+                    let non_uint_bb = w.id();
+                    let outer_merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
+                    w.op(
+                        OP_BRANCH_CONDITIONAL,
+                        &[flags.is_any_uint, uint_bb, non_uint_bb],
+                    );
 
-            let uint_bb = w.id();
-            let non_uint_bb = w.id();
-            let outer_merge = w.id();
-            w.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
-            w.op(OP_BRANCH_CONDITIONAL, &[is_uint, uint_bb, non_uint_bb]);
+                    w.op(OP_LABEL, &[uint_bb]);
+                    let u_el = w.id();
+                    w.op(
+                        OP_ACCESS_CHAIN,
+                        &[u_images.element, u_el, u_images.variable, helper.slot_param],
+                    );
+                    w.op(OP_LOAD, &[u_images.image, helper.uint_image, u_el]);
+                    let u_fetched = w.id();
+                    w.op(
+                        OP_IMAGE_FETCH,
+                        &[
+                            u4,
+                            u_fetched,
+                            helper.uint_image,
+                            clamped_coord,
+                            IMAGE_OPERAND_LOD,
+                            s.zero,
+                        ],
+                    );
+                    let uint_res = s.swizzle_stencil_uvec4(w, flags.is_stencil, u_fetched);
+                    w.op(OP_BRANCH, &[outer_merge]);
 
-            w.op(OP_LABEL, &[uint_bb]);
-            let u_el = w.id();
-            w.op(
-                OP_ACCESS_CHAIN,
-                &[u_images.element, u_el, u_images.variable, helper.slot_param],
-            );
-            w.op(OP_LOAD, &[u_images.image, helper.uint_image, u_el]);
-            let u_fetched = w.id();
-            w.op(
-                OP_IMAGE_FETCH,
-                &[
-                    u4,
-                    u_fetched,
-                    helper.uint_image,
-                    clamped_coord,
-                    IMAGE_OPERAND_LOD,
-                    self.zero,
-                ],
-            );
-            let uint_res = self.swizzle_stencil_uvec4(w, is_stencil, u_fetched);
-            w.op(OP_BRANCH, &[outer_merge]);
+                    w.op(OP_LABEL, &[non_uint_bb]);
+                    let sint_bb = w.id();
+                    let float_bb = w.id();
+                    let inner_merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
+                    w.op(OP_BRANCH_CONDITIONAL, &[flags.is_sint, sint_bb, float_bb]);
 
-            w.op(OP_LABEL, &[non_uint_bb]);
-            let sint_bb = w.id();
-            let float_bb = w.id();
-            let inner_merge = w.id();
-            w.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
-            w.op(OP_BRANCH_CONDITIONAL, &[is_sint, sint_bb, float_bb]);
+                    w.op(OP_LABEL, &[sint_bb]);
+                    let s_el = w.id();
+                    w.op(
+                        OP_ACCESS_CHAIN,
+                        &[s_images.element, s_el, s_images.variable, helper.slot_param],
+                    );
+                    w.op(OP_LOAD, &[s_images.image, helper.sint_image, s_el]);
+                    let s_fetched = w.id();
+                    w.op(
+                        OP_IMAGE_FETCH,
+                        &[
+                            i4,
+                            s_fetched,
+                            helper.sint_image,
+                            clamped_coord,
+                            IMAGE_OPERAND_LOD,
+                            s.zero,
+                        ],
+                    );
+                    let sint_res = w.id();
+                    w.op(OP_BITCAST, &[u4, sint_res, s_fetched]);
+                    w.op(OP_BRANCH, &[inner_merge]);
 
-            w.op(OP_LABEL, &[sint_bb]);
-            let s_el = w.id();
-            w.op(
-                OP_ACCESS_CHAIN,
-                &[s_images.element, s_el, s_images.variable, helper.slot_param],
-            );
-            w.op(OP_LOAD, &[s_images.image, helper.sint_image, s_el]);
-            let s_fetched = w.id();
-            w.op(
-                OP_IMAGE_FETCH,
-                &[
-                    i4,
-                    s_fetched,
-                    helper.sint_image,
-                    clamped_coord,
-                    IMAGE_OPERAND_LOD,
-                    self.zero,
-                ],
-            );
-            let sint_res = w.id();
-            w.op(OP_BITCAST, &[u4, sint_res, s_fetched]);
-            w.op(OP_BRANCH, &[inner_merge]);
+                    w.op(OP_LABEL, &[float_bb]);
+                    let f_el = w.id();
+                    w.op(
+                        OP_ACCESS_CHAIN,
+                        &[f_images.element, f_el, f_images.variable, helper.slot_param],
+                    );
+                    w.op(OP_LOAD, &[f_images.image, helper.float_image, f_el]);
+                    let f_fetched = w.id();
+                    w.op(
+                        OP_IMAGE_FETCH,
+                        &[
+                            v4,
+                            f_fetched,
+                            helper.float_image,
+                            clamped_coord,
+                            IMAGE_OPERAND_LOD,
+                            s.zero,
+                        ],
+                    );
+                    let float_res = w.id();
+                    w.op(OP_BITCAST, &[u4, float_res, f_fetched]);
+                    w.op(OP_BRANCH, &[inner_merge]);
 
-            w.op(OP_LABEL, &[float_bb]);
-            let f_el = w.id();
-            w.op(
-                OP_ACCESS_CHAIN,
-                &[f_images.element, f_el, f_images.variable, helper.slot_param],
-            );
-            w.op(OP_LOAD, &[f_images.image, helper.float_image, f_el]);
-            let f_fetched = w.id();
-            w.op(
-                OP_IMAGE_FETCH,
-                &[
-                    v4,
-                    f_fetched,
-                    helper.float_image,
-                    clamped_coord,
-                    IMAGE_OPERAND_LOD,
-                    self.zero,
-                ],
-            );
-            let float_res = w.id();
-            w.op(OP_BITCAST, &[u4, float_res, f_fetched]);
-            w.op(OP_BRANCH, &[inner_merge]);
+                    w.op(OP_LABEL, &[inner_merge]);
+                    let non_uint_res = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, non_uint_res, sint_res, sint_bb, float_res, float_bb],
+                    );
+                    w.op(OP_BRANCH, &[outer_merge]);
 
-            w.op(OP_LABEL, &[inner_merge]);
-            let non_uint_res = w.id();
-            w.op(
-                OP_PHI,
-                &[u4, non_uint_res, sint_res, sint_bb, float_res, float_bb],
-            );
-            w.op(OP_BRANCH, &[outer_merge]);
+                    w.op(OP_LABEL, &[outer_merge]);
+                    let out = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, out, uint_res, uint_bb, non_uint_res, inner_merge],
+                    );
+                    (out, outer_merge)
+                };
 
-            w.op(OP_LABEL, &[outer_merge]);
-            let out = w.id();
-            w.op(
-                OP_PHI,
-                &[u4, out, uint_res, uint_bb, non_uint_res, inner_merge],
-            );
-            (out, outer_merge)
-        };
+                if let Some(storage_ids) = helper.storage {
+                    let is_storage = is_storage.expect("storage flag from null guard");
+                    let storage_bb = w.id();
+                    let sampled_bb = w.id();
+                    let merge = w.id();
+                    w.op(OP_SELECTION_MERGE, &[merge, 0]);
+                    w.op(OP_BRANCH_CONDITIONAL, &[is_storage, storage_bb, sampled_bb]);
 
-        let out = if let Some(storage_ids) = helper.storage {
-            let is_storage_bit = self.decode_is_storage_image(writer, word1, 0)?;
-            let is_storage = self.logical_and(writer, slot_nonzero, is_storage_bit);
-            let storage_bb = writer.id();
-            let sampled_bb = writer.id();
-            let merge = writer.id();
-            writer.op(OP_SELECTION_MERGE, &[merge, 0]);
-            writer.op(OP_BRANCH_CONDITIONAL, &[is_storage, storage_bb, sampled_bb]);
+                    w.op(OP_LABEL, &[storage_bb]);
+                    let (storage_res, storage_end) = s.emit_storage_format_dispatch(
+                        w,
+                        helper.slot_param,
+                        shape,
+                        flags,
+                        storage_ids,
+                        u4,
+                        &|w, _el_ty, _var, _img_ty, loaded, kind| match kind {
+                            StorageReadKind::R32Uint | StorageReadKind::UintUnknown => {
+                                let read = w.id();
+                                w.op(OP_IMAGE_READ, &[u4, read, loaded, clamped_coord]);
+                                read
+                            }
+                            StorageReadKind::Sint => {
+                                let read = w.id();
+                                w.op(OP_IMAGE_READ, &[i4, read, loaded, clamped_coord]);
+                                let cast = w.id();
+                                w.op(OP_BITCAST, &[u4, cast, read]);
+                                cast
+                            }
+                            StorageReadKind::Float => {
+                                let read = w.id();
+                                w.op(OP_IMAGE_READ, &[v4, read, loaded, clamped_coord]);
+                                let cast = w.id();
+                                w.op(OP_BITCAST, &[u4, cast, read]);
+                                cast
+                            }
+                        },
+                    );
+                    w.op(OP_BRANCH, &[merge]);
 
-            writer.op(OP_LABEL, &[storage_bb]);
-            let (storage_res, storage_end) = self.emit_storage_format_dispatch(
-                writer,
-                helper.slot_param,
-                shape,
-                flags,
-                storage_ids,
-                u4,
-                &|w, _el_ty, _var, _img_ty, loaded, kind| match kind {
-                    StorageReadKind::R32Uint | StorageReadKind::UintUnknown => {
-                        let read = w.id();
-                        w.op(OP_IMAGE_READ, &[u4, read, loaded, clamped_coord]);
-                        read
-                    }
-                    StorageReadKind::Sint => {
-                        let read = w.id();
-                        w.op(OP_IMAGE_READ, &[i4, read, loaded, clamped_coord]);
-                        let cast = w.id();
-                        w.op(OP_BITCAST, &[u4, cast, read]);
-                        cast
-                    }
-                    StorageReadKind::Float => {
-                        let read = w.id();
-                        w.op(OP_IMAGE_READ, &[v4, read, loaded, clamped_coord]);
-                        let cast = w.id();
-                        w.op(OP_BITCAST, &[u4, cast, read]);
-                        cast
-                    }
-                },
-            );
-            writer.op(OP_BRANCH, &[merge]);
+                    w.op(OP_LABEL, &[sampled_bb]);
+                    let (sampled_res, sampled_end) = emit_sampled(w);
+                    w.op(OP_BRANCH, &[merge]);
 
-            writer.op(OP_LABEL, &[sampled_bb]);
-            let (sampled_res, sampled_end) = emit_sampled(writer);
-            writer.op(OP_BRANCH, &[merge]);
-
-            writer.op(OP_LABEL, &[merge]);
-            let out = writer.id();
-            writer.op(
-                OP_PHI,
-                &[u4, out, storage_res, storage_end, sampled_res, sampled_end],
-            );
-            out
-        } else {
-            emit_sampled(writer).0
-        };
-        writer.op(OP_RETURN_VALUE, &[out]);
-        writer.op(OP_FUNCTION_END, &[]);
-        Ok(())
+                    w.op(OP_LABEL, &[merge]);
+                    let out = w.id();
+                    w.op(
+                        OP_PHI,
+                        &[u4, out, storage_res, storage_end, sampled_res, sampled_end],
+                    );
+                    Ok((out, merge))
+                } else {
+                    Ok(emit_sampled(w))
+                }
+            },
+        )
     }
 
     pub(in crate::spirv::emit_stage) fn emit_load_mip_helper(
@@ -604,9 +627,12 @@ impl StageEmit<'_> {
                 helper.function_type,
             ],
         );
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
+        let raw_slot = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_slot]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
+        let word3 = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word3]);
         let raw_coord = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[coord_ty, raw_coord]);
         let mip = writer.id();
@@ -615,10 +641,13 @@ impl StageEmit<'_> {
         self.emit_null_guard_fn(
             writer,
             u4,
-            helper.slot_param,
+            raw_slot,
+            word3,
+            helper.storage.map(|_| word1),
             None,
             |_, _| Ok(u4_zero),
-            |s, w, _valid_bb| {
+            |s, w, _valid_bb, is_storage| {
+                w.op(OP_COPY_OBJECT, &[s.u32_type, helper.slot_param, raw_slot]);
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
 
                 let emit_sampled = |s: &Self, w: &mut Writer| -> (u32, u32) {
@@ -765,7 +794,7 @@ impl StageEmit<'_> {
                 };
 
                 if let Some(storage_ids) = helper.storage {
-                    let is_storage = s.decode_is_storage_image(w, word1, 0)?;
+                    let is_storage = is_storage.expect("storage flag from null guard");
                     let storage_bb = w.id();
                     let sampled_bb = w.id();
                     let merge = w.id();

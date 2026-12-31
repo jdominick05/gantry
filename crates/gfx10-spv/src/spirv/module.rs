@@ -119,6 +119,16 @@ impl TextureReflection {
     pub const SAMPLER_BINDING: u32 = 1;
     /// SPIR-V `Binding` of the storage-image runtime array.
     pub const STORAGE_IMAGE_BINDING: u32 = 2;
+    /// Maximum number of sampled-image slots in binding 0 (slot 0 is the null
+    /// sentinel; valid non-null slots are `1..IMAGE_SLOTS`).
+    pub const IMAGE_SLOTS: u32 = 65_536;
+    /// Maximum number of sampler slots in binding 1 (slot 0 is the null
+    /// point/clamp sentinel plus D3D12's 2,048-sampler heap; valid slots are
+    /// `0..SAMPLER_SLOTS`).
+    pub const SAMPLER_SLOTS: u32 = 2_049;
+    /// Maximum number of storage-image slots in binding 2 (slot 0 is the null
+    /// sentinel; valid non-null slots are `1..STORAGE_IMAGE_SLOTS`).
+    pub const STORAGE_IMAGE_SLOTS: u32 = 32_768;
 
     /// S5e1's reflection: the image array only, no samplers.
     pub const fn image_only() -> Self {

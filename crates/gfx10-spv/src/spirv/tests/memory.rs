@@ -1627,36 +1627,41 @@ fn a_s_buffer_soffset_of_exec_hi_is_refused() {
 }
 
 #[test]
-fn a_buffer_descriptor_with_junk_unused_words_is_not_read() {
-    // s_buffer_load_dword s4, s[0:3], null ; s_endpgm
-    // Word 3's format/OOB fields are not decoded for the raw dword form.
-    // Only base low, base high/stride and the size word are read.
-    let program = build(&[0xF420_0100, 0xFA00_0000, 0xBF81_0000], false);
-    let module = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit");
-    let insts = instructions(&module.words);
-    let u32_type = type_32(&insts, 21);
-    let junk = push_constant_slot(&insts, u32_type, 3);
-    // Walk what the descriptor decode consumes: the call's address, offset,
-    // limit and base operands and their definitions. Word 3 is loaded with the
-    // eager push block but must not appear anywhere in that chain.
-    let call = function_calls(&insts)[0];
-    let mut stack: Vec<u32> = call[3..].to_vec();
-    let mut seen = HashSet::new();
-    while let Some(id) = stack.pop() {
-        assert_ne!(id, junk, "descriptor word 3 feeds the decode");
-        if !seen.insert(id) {
-            continue;
-        }
-        if let Some((op, operands)) = insts
-            .iter()
-            .find(|(_, operands)| operands.get(1) == Some(&id))
-        {
-            // A constant's third operand is its value, not an id.
-            if *op == OP_CONSTANT {
-                continue;
-            }
-            stack.extend(operands.iter().skip(2).copied());
-        }
+fn a_scalar_buffer_descriptor_ignores_word3() {
+    // s_buffer_load_dword s8, s[0:3], null ; store s8 to s[4:5] ; s_endpgm
+    // On RDNA2 hardware (ISA Guide §7.2), SMEM `s_buffer_load_dword*` reads
+    // only words 0..2 and ignores word 3 completely.
+    const TABLE_BASE: u64 = 0x0000_0001_0000_1000;
+    const OUT_BASE: u64 = 0x0000_0001_0000_2000;
+    let program = build(
+        &[
+            0xF420_0200, // s_buffer_load_dword s8, s[0:3], null
+            0xFA00_0000,
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0208, // v_mov_b32 v1, s8
+            0xDC70_8000, // global_store_dword v0, v1, s[4:5]
+            0x0004_0100,
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let module = emit_compute(&program, &no_io(), 6, [1, 1, 1]).expect("emit");
+    let run = |word3: u32| -> u32 {
+        let mut mem = std::collections::BTreeMap::new();
+        mem.insert(TABLE_BASE, 0xCAFE_BABE);
+        let push = [
+            TABLE_BASE as u32,
+            (TABLE_BASE >> 32) as u32,
+            16,
+            word3,
+            OUT_BASE as u32,
+            (OUT_BASE >> 32) as u32,
+        ];
+        eval_spirv(&module.words, &push, &mut mem);
+        mem[&OUT_BASE]
+    };
+    for word3 in [0, 0x3FFF_FFFF, 0x4000_0000, 0x9000_0FAC, 0xDEAD_BEEF] {
+        assert_eq!(run(word3), 0xCAFE_BABE, "word3 {word3:#x} must be ignored");
     }
 }
 
@@ -2351,7 +2356,7 @@ fn s_buffer_load_dwordx8_and_x16_enforce_per_dword_bounds_and_refuse_invalid_for
             base as u32,
             (((base >> 32) as u32) & 0xFFFF) | (stride << 16) | 0x4000_0000,
             size,
-            0xDEAD_BEEF,
+            0x3EAD_BEEF,
         ]
     };
 

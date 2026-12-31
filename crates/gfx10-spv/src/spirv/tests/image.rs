@@ -670,9 +670,9 @@ fn the_s_sharp_decode_reads_the_slot_and_joins_the_sampled_image() {
         "all 5 identical-signature samples share one helper"
     );
     for (index, call) in sample_calls.iter().enumerate() {
-        let s_slot = call[5];
+        let s_slot = call[6];
         assert!(
-            !sample_calls[..index].iter().any(|other| other[5] == s_slot),
+            !sample_calls[..index].iter().any(|other| other[6] == s_slot),
             "distinct S# slots"
         );
         assert!(
@@ -2623,7 +2623,7 @@ fn image_store_2d_and_3d_declare_only_used_dims_and_execute() {
         );
 
         let mut env = interp::Env {
-            push: vec![3, 0, 0, 0, 0, 0, 0, 0],
+            push: vec![3, 0, 0, 0x9000_0FAC, 0, 0, 0, 0],
             ..Default::default()
         };
         interp::run(&module.words, &mut env);
@@ -2672,7 +2672,7 @@ fn image_store_2d_and_3d_declare_only_used_dims_and_execute() {
         );
 
         let mut env = interp::Env {
-            push: vec![5, 0, 0, 0, 0, 0, 0, 0],
+            push: vec![5, 0, 0, 0xA000_0FAC, 0, 0, 0, 0],
             ..Default::default()
         };
         interp::run(&module.words, &mut env);
@@ -2725,7 +2725,9 @@ fn image_store_2d_and_3d_aliased_in_one_module_pass_spirv_val() {
 
     let mut push = vec![0u32; 16];
     push[0] = 2; // 2D slot
+    push[3] = 0x9000_0FAC;
     push[8] = 4; // 3D slot
+    push[11] = 0xA000_0FAC;
     let mut env = interp::Env {
         push,
         ..Default::default()
@@ -2789,7 +2791,7 @@ fn image_store_guards_inactive_exec_lanes_and_slot_zero() {
     let mut writes = Vec::new();
     for tid in 0..6 {
         let mut env = interp::Env {
-            push: vec![7, 0, 0, 0, 0, 0, 0, 0],
+            push: vec![7, 0, 0, 0x9000_0FAC, 0, 0, 0, 0],
             local_id: [tid, 0, 0],
             ..Default::default()
         };
@@ -2861,10 +2863,10 @@ fn image_load_unorm_and_a16_unpacks_16bit_coords_and_clamps_oob() {
     let mut sampled_2d = HashMap::new();
     sampled_2d.insert(1, (3, 2, texels.clone()));
     let push = vec![
-        1,       // slot
-        2 << 30, // width-1 lo
-        1 << 14, // height-1
-        0,
+        1,           // slot
+        2 << 30,     // width-1 lo
+        1 << 14,     // height-1
+        0x9000_0FAC, // T# word3
         0,
         0,
         0,
@@ -3184,8 +3186,11 @@ fn texstore_demo_program_emits_and_executes() {
     memory.insert(0x1000, 1);
     memory.insert(0x1004, 3 << 30);
     memory.insert(0x1008, 3 << 14);
+    memory.insert(0x100C, 0x9000_0FAC);
     memory.insert(0x1020, 2);
+    memory.insert(0x102C, 0x9000_0FAC);
     memory.insert(0x1040, 3);
+    memory.insert(0x104C, 0xA000_0FAC);
     memory.insert(0x1060, 0);
 
     let mut texels = Vec::with_capacity(16);
@@ -3248,10 +3253,10 @@ fn image_load_partial_dmask_packs_selected_channels_in_order() {
     let mut sampled_2d = HashMap::new();
     sampled_2d.insert(1, (2, 1, texels.clone()));
     let push = vec![
-        1,       // slot 1
-        1 << 30, // width-1 = 1
-        0,       // height-1 = 0
-        0,
+        1,           // slot 1
+        1 << 30,     // width-1 = 1
+        0,           // height-1 = 0
+        0x9000_0FAC, // T# word3
         0,
         0,
         0,
@@ -3358,7 +3363,7 @@ fn image_sample_partial_dmask_packs_selected_channels_in_order() {
     let mut sampled_2d = HashMap::new();
     sampled_2d.insert(1, (2, 1, texels.clone()));
     let push = vec![
-        1, 0, 0, 0, 0, 0, 0, 0, // T# slot 1 at s[0:7]
+        1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, // T# slot 1 at s[0:7]
         1, 0, 0, 0, // S# slot 1 at s[8:11]
         0x3000, 0, // out addr at s[12:13]
     ];
@@ -3471,6 +3476,7 @@ fn texsample_partial_dmask_demo_program_emits_and_executes() {
     memory.insert(0x1000, 1);
     memory.insert(0x1004, 3 << 30);
     memory.insert(0x1008, 3 << 14);
+    memory.insert(0x100C, 0x9000_0FAC);
     memory.insert(0x1020, 1);
     let mut texels = Vec::new();
     for i in 0..16u32 {
@@ -3576,7 +3582,7 @@ fn image_load_nsa_2d_emits_and_executes() {
     ];
     let mut sampled_2d = HashMap::new();
     sampled_2d.insert(1, (3, 2, texels.clone()));
-    let push = vec![1, 2 << 30, 1 << 14, 0, 0, 0, 0, 0, 0x1000, 0];
+    let push = vec![1, 2 << 30, 1 << 14, 0x9000_0FAC, 0, 0, 0, 0, 0x1000, 0];
 
     for (x, expected) in [(2u32, texels[5]), (3u32, [0u32; 4])] {
         let mut env = interp::Env {
@@ -3621,7 +3627,7 @@ fn image_store_nsa_3d_and_a16_emit_and_execute() {
     dump_module("image_store_nsa_3d", &module.words);
 
     let mut env = interp::Env {
-        push: vec![6, 0, 0, 0, 0, 0, 0, 0],
+        push: vec![6, 0, 0, 0xA000_0FAC, 0, 0, 0, 0],
         ..Default::default()
     };
     interp::run(&module.words, &mut env);
@@ -3655,7 +3661,7 @@ fn image_store_nsa_3d_and_a16_emit_and_execute() {
     dump_module("image_store_nsa_3d_a16", &a16_module.words);
 
     let mut a16_env = interp::Env {
-        push: vec![7, 0, 0, 0, 0, 0, 0, 0],
+        push: vec![7, 0, 0, 0xA000_0FAC, 0, 0, 0, 0],
         ..Default::default()
     };
     interp::run(&a16_module.words, &mut a16_env);
@@ -3703,7 +3709,7 @@ fn image_sample_nsa_2d_emits_and_executes() {
     let mut sampled_2d = HashMap::new();
     sampled_2d.insert(1, (2, 1, texels.clone()));
     let mut env = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x3000, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0x3000, 0],
         sampled_2d,
         ..Default::default()
     };
@@ -3750,7 +3756,7 @@ fn image_store_nsa_mixed_trailing_sequential_vgprs_emit_and_execute() {
     dump_module("image_store_nsa_mixed_trailing", &module.words);
 
     let mut env = interp::Env {
-        push: vec![9, 0, 0, 0, 0, 0, 0, 0],
+        push: vec![9, 0, 0, 0xA000_0FAC, 0, 0, 0, 0],
         ..Default::default()
     };
     interp::run(&module.words, &mut env);
@@ -3956,7 +3962,9 @@ fn texstore_gfx10_nsa_program_emits_and_executes() {
     memory.insert(0x1000, 1);
     memory.insert(0x1004, 3 << 30);
     memory.insert(0x1008, 3 << 14);
+    memory.insert(0x100C, 0x9000_0FAC);
     memory.insert(0x1020, 2);
+    memory.insert(0x102C, 0xA000_0FAC);
 
     let mut texels = Vec::with_capacity(16);
     for y in 0..4u32 {
@@ -4059,7 +4067,7 @@ fn image_sample_3d_contiguous_nsa_and_partial_dmask_emit_and_execute() {
     let mut sampled_3d = HashMap::new();
     sampled_3d.insert(3, (4, 4, 4, texels.clone()));
     let mut env = interp::Env {
-        push: vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x3000, 0],
+        push: vec![3, 0, 0, 0xA000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0x3000, 0],
         sampled_3d: sampled_3d.clone(),
         ..Default::default()
     };
@@ -4098,7 +4106,7 @@ fn image_sample_3d_contiguous_nsa_and_partial_dmask_emit_and_execute() {
     dump_module("image_sample_3d_nsa_dmask5", &nsa_module.words);
 
     let mut nsa_env = interp::Env {
-        push: vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x4000, 0],
+        push: vec![3, 0, 0, 0xA000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0x4000, 0],
         sampled_3d,
         ..Default::default()
     };
@@ -4175,7 +4183,9 @@ fn image_sample_2d_and_3d_aliased_in_one_module_pass_spirv_val() {
     }
     let mut push = vec![0u32; 22];
     push[0] = 2; // 2D T# slot 2
+    push[3] = 0x9000_0FAC;
     push[8] = 5; // 3D T# slot 5
+    push[11] = 0xA000_0FAC;
     push[16] = 1; // S# slot 1
     push[20] = 0x5000;
     let mut env = interp::Env {
@@ -4353,7 +4363,7 @@ fn image_sample_implicit_in_fragment_and_explicit_lz_and_l_across_stages() {
     ] {
         dump_module(stage_name, &m.words);
         let mut env = interp::Env {
-            push: vec![1; 12],
+            push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0],
             sampled_2d: HashMap::from([(1, (1, 1, vec![[0x3F80_0000; 4]]))]),
             ..Default::default()
         };
@@ -4397,7 +4407,7 @@ fn image_sample_implicit_in_fragment_and_explicit_lz_and_l_across_stages() {
     ] {
         dump_module(stage_name, &m.words);
         let mut env = interp::Env {
-            push: vec![1; 12],
+            push: vec![1, 0, 0, 0xA000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0],
             sampled_3d: HashMap::from([(1, (1, 1, 1, vec![[0x3F80_0000; 4]]))]),
             ..Default::default()
         };
@@ -4662,7 +4672,7 @@ fn image_sample_1d_1darray_2darray_and_aliased_all_dims_execute() {
         dump_module(tag, &m.words);
         let texels: Vec<[u32; 4]> = (0..4).map(texel).collect();
         let mut env = interp::Env {
-            push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x1000, 0],
+            push: vec![1, 0, 0, 0x8000_0FAC, 0, 0, 0, 0, 1, 0, 0x1000, 0],
             sampled_1d: HashMap::from([(1, (4, texels.clone()))]),
             ..Default::default()
         };
@@ -4697,7 +4707,7 @@ fn image_sample_1d_1darray_2darray_and_aliased_all_dims_execute() {
     dump_module("sample_1da_nsa", &m_1da.words);
     let texels_1da: Vec<[u32; 4]> = (0..12).map(texel).collect();
     let mut env = interp::Env {
-        push: vec![2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x1000, 0],
+        push: vec![2, 0, 0, 0xC000_0FAC, 0, 0, 0, 0, 1, 0, 0x1000, 0],
         sampled_1d_array: HashMap::from([(2, (4, 3, texels_1da.clone()))]),
         ..Default::default()
     };
@@ -4731,7 +4741,7 @@ fn image_sample_1d_1darray_2darray_and_aliased_all_dims_execute() {
     dump_module("sample_2da_l", &m_2da.words);
     let texels_2da: Vec<[u32; 4]> = (0..32).map(texel).collect();
     let mut env = interp::Env {
-        push: vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x1000, 0],
+        push: vec![3, 0, 0, 0xD000_0FAC, 0, 0, 0, 0, 1, 0, 0x1000, 0],
         sampled_2d_array: HashMap::from([(3, (4, 4, 2, texels_2da.clone()))]),
         ..Default::default()
     };
@@ -4817,7 +4827,7 @@ fn image_store_1d_1darray_2darray_and_aliased_execute_with_guards() {
     let mut w2da = Vec::new();
     for tid in 0..4 {
         let mut env = interp::Env {
-            push: vec![5, 0, 0, 0, 0, 0, 0, 0],
+            push: vec![5, 0, 0, 0x9000_0FAC, 0, 0, 0, 0],
             local_id: [tid, 0, 0],
             ..Default::default()
         };
@@ -4971,7 +4981,7 @@ fn demo_dimension_programs_mirror_and_execute() {
             slot,
             ((w - 1) & 3) << 30,
             (((w - 1) >> 2) & 0xFFF) | ((h - 1) << 14),
-            0,
+            0x9000_0FAC,
             d - 1,
             0,
             0,
@@ -5685,7 +5695,7 @@ fn image_sample_gather_query_mip_and_atomics_execute_and_guard() {
         emit_compute(&build(&ok_store_mip0, false), &no_io(), 8, [1, 1, 1]).expect("mip 0 store");
     dump_module("store_mip0", &sm0.words);
     let mut env_sm0 = interp::Env {
-        push: vec![5, 0, 0, 0, 0, 0, 0, 0],
+        push: vec![5, 0, 0, 0x9000_0FAC, 0, 0, 0, 0],
         ..Default::default()
     };
     interp::run(&sm0.words, &mut env_sm0);
@@ -6203,7 +6213,7 @@ fn image_const_offset_enforces_vulkan_minus8_to_7_limits() {
             .expect(label);
         dump_module(label, &m.words);
         let mut env = interp::Env {
-            push: vec![1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
+            push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 2, 0, 0, 0],
             sampled_1d: HashMap::from([(1, (2, vec![[1, 2, 3, 4]; 2]))]),
             sampled_2d: HashMap::from([(1, (2, 2, vec![[1, 2, 3, 4]; 4]))]),
             sampled_3d: HashMap::from([(1, (2, 2, 2, vec![[1, 2, 3, 4]; 8]))]),
@@ -6483,10 +6493,13 @@ fn image_store_dispatches_float_unknown_vs_r32_uint_by_t_sharp_format() {
     let mut push = vec![0u32; 24];
     push[0] = 2; // float 2D slot
     push[1] = 0; // FORMAT = 0 (float/unorm)
+    push[3] = 0x9000_0FAC;
     push[8] = 3; // R32Uint 2D slot
     push[9] = 0x14 << 20; // FORMAT_R32_UINT
+    push[11] = 0x9000_0FAC;
     push[16] = 4; // R32Uint 2DArray slot
     push[17] = 0x14 << 20; // FORMAT_R32_UINT
+    push[19] = 0xD000_0FAC;
     let mut env = interp::Env {
         push,
         ..Default::default()
@@ -6976,7 +6989,7 @@ fn image_load_integer_and_stencil_dispatch_and_preserve_raw_bits() {
                 slot,
                 fmt << 20,
                 1 << 14, // height - 1 = 1 (extent 2x2: width-1=1 in w1[31:30])
-                0,
+                0x9000_0FAC,
                 0,
                 0,
                 0,
@@ -7300,7 +7313,7 @@ fn image_store_and_store_mip_dispatch_uint_unknown_and_sint_and_guard_slot_zero(
             2,
             0x3C << 20,
             0,
-            0,
+            0x9000_0FAC,
             0,
             0,
             0,
@@ -7308,7 +7321,7 @@ fn image_store_and_store_mip_dispatch_uint_unknown_and_sint_and_guard_slot_zero(
             3,
             0x15 << 20,
             0,
-            0,
+            0x9000_0FAC,
             0,
             0,
             0,
@@ -7332,7 +7345,7 @@ fn image_store_and_store_mip_dispatch_uint_unknown_and_sint_and_guard_slot_zero(
             4,
             0x14 << 20,
             0,
-            0,
+            0x9000_0FAC,
             0,
             0,
             0,
@@ -7340,7 +7353,7 @@ fn image_store_and_store_mip_dispatch_uint_unknown_and_sint_and_guard_slot_zero(
             5,
             0,
             0,
-            0,
+            0x9000_0FAC,
             0,
             0,
             0,
@@ -7480,7 +7493,7 @@ fn image_sample_gather_and_get_lod_dispatch_integer_stencil_and_guard_compare_an
 
     let run_c = |slot: u32, fmt: u32| {
         let mut env = interp::Env {
-            push: vec![slot, fmt << 20, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            push: vec![slot, fmt << 20, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0],
             sampled_2d: sampled_2d.clone(),
             ..Default::default()
         };
@@ -7569,7 +7582,7 @@ fn image_sample_gather_and_get_lod_dispatch_integer_stencil_and_guard_compare_an
     // sample/gather and returns zero without touching descriptors, while %float works.
     let run_c_sampler = |slot: u32, fmt: u32, sampler_word1: u32| {
         let mut env = interp::Env {
-            push: vec![slot, fmt << 20, 0, 0, 0, 0, 0, 0, 1, sampler_word1, 0, 0],
+            push: vec![slot, fmt << 20, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, sampler_word1, 0, 0],
             sampled_2d: sampled_2d.clone(),
             ..Default::default()
         };
@@ -7668,7 +7681,7 @@ fn image_sample_gather_and_get_lod_dispatch_integer_stencil_and_guard_compare_an
         (8, 0, interp::ImageScalar::Float),
     ] {
         let mut fenv = interp::Env {
-            push: vec![slot, fmt << 20, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            push: vec![slot, fmt << 20, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0],
             query_lod: HashMap::from([(1, (0.5, 0.75))]),
             ..Default::default()
         };
@@ -7682,7 +7695,7 @@ fn image_sample_gather_and_get_lod_dispatch_integer_stencil_and_guard_compare_an
         // With SAMPLER_FLOAT_ONLY, integer/stencil image_get_lod returns (0.0, 0.0)
         // and does not query, while float executes normally.
         let mut fenv_fo = interp::Env {
-            push: vec![slot, fmt << 20, 0, 0, 0, 0, 0, 0, 1, SAMPLER_FLOAT_ONLY, 0, 0],
+            push: vec![slot, fmt << 20, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, SAMPLER_FLOAT_ONLY, 0, 0],
             query_lod: HashMap::from([(1, (0.5, 0.75))]),
             ..Default::default()
         };
@@ -7801,7 +7814,7 @@ fn image_load_and_load_mip_d16_pack_float_uint_sint_and_preserve_inactive_lanes(
         let t_word1 = (fmt << 20) | (1 << 30); // width - 1 = 1
         let t_word2 = 0; // width_low = 0 (since width-1=1 -> [31:30]=1), height-1=0
         let mut env = interp::Env {
-            push: vec![slot, t_word1, t_word2, 0, 0, 0, 0, 0, 0, 0],
+            push: vec![slot, t_word1, t_word2, 0x9000_0FAC, 0, 0, 0, 0, 0, 0],
             sampled_2d,
             sampled_mips,
             mip_levels: HashMap::from([(slot, 2)]),
@@ -7908,7 +7921,13 @@ fn image_load_and_load_mip_d16_pack_float_uint_sint_and_preserve_inactive_lanes(
         )]),
         ..Default::default()
     };
-    eval_spirv_wave_images(&m_mod.words, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2, &mut mem, &mut wimg);
+    eval_spirv_wave_images(
+        &m_mod.words,
+        &[1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 0, 0],
+        2,
+        &mut mem,
+        &mut wimg,
+    );
     assert_eq!(mem[&0x7000], 0x3C00_3800);
     assert_eq!(mem[&0x7004], 0xCAFE_BABE);
 }
@@ -8004,7 +8023,7 @@ fn image_sample_and_gather4_d16_pack_float_uint_sint_and_compare() {
 
     let run = |slot: u32, fmt: u32| {
         let mut env = interp::Env {
-            push: vec![slot, fmt << 20, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+            push: vec![slot, fmt << 20, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
             sampled_2d: sampled_2d.clone(),
             ..Default::default()
         };
@@ -8082,7 +8101,7 @@ fn image_store_and_store_mip_d16_unpack_float_uint_sint() {
 
     let run = |slot: u32, fmt: u32| {
         let mut env = interp::Env {
-            push: vec![slot, fmt << 20, 0, 0, 0, 0, 0, 0],
+            push: vec![slot, fmt << 20, 0, 0x9000_0FAC, 0, 0, 0, 0],
             ..Default::default()
         };
         interp::run(&module.words, &mut env);
@@ -8221,7 +8240,7 @@ fn image_sample_get_lod_and_atomic_a16_follow_table44_layout() {
     dump_module("image_sample_atomic_a16", &module.words);
 
     let mut env = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_1d: HashMap::from([(1, (4, vec![[1, 2, 3, 4], [11, 12, 13, 14], [21, 22, 23, 24], [31, 32, 33, 34]]))]),
         sampled_2d: HashMap::from([(
             1,
@@ -8499,7 +8518,7 @@ fn image_sample_gather4_get_lod_and_atomic_unorm_normalize_spatial_coords() {
         .collect();
 
     let mut env = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_1d: HashMap::from([(1, (5, tex1d))]),
         sampled_1d_array: HashMap::from([(1, (5, 3, tex1da))]),
         sampled_2d: HashMap::from([(1, (6, 4, tex2d))]),
@@ -8623,7 +8642,7 @@ fn image_gather4_l_const_zero_lowers_and_nonzero_or_dynamic_refuses() {
     ];
     let tcube: Vec<[u32; 4]> = (0..6).map(|f| [100 + f, 0, 0, 0]).collect();
     let mut env = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_2d: HashMap::from([(1, (2, 2, t2d))]),
         sampled_2d_array: HashMap::from([(1, (2, 2, 2, t2da))]),
         sampled_cube: HashMap::from([(1, (1, 1, tcube))]),
@@ -8983,7 +9002,7 @@ fn sweep2_demo_programs_emit_and_execute() {
     let t_sharp = |slot: u32, fmt: u32, w: u32, h: u32, mips: u32| -> [u32; 8] {
         let w1 = (fmt << 20) | (((w - 1) & 3) << 30);
         let w2 = ((w - 1) >> 2) | ((h - 1) << 14);
-        let w3 = (mips - 1) << 16;
+        let w3 = 0x9000_0FAC | ((mips - 1) << 16);
         [slot, w1, w2, w3, 0, 0, 0, 0]
     };
 
@@ -9338,7 +9357,7 @@ fn image_store_and_store_mip_partial_dmask_and_demo_mirror() {
                         &m.words,
                     );
                     let mut env = interp::Env {
-                        push: vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        push: vec![3, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 0, 0],
                         ..Default::default()
                     };
                     interp::run(&m.words, &mut env);
@@ -9462,7 +9481,7 @@ fn image_store_and_store_mip_partial_dmask_and_demo_mirror() {
         heap_mem.insert(base, slot);
         heap_mem.insert(base + 4, fmt << 20);
         for w in 2..8u64 {
-            heap_mem.insert(base + w * 4, 0);
+            heap_mem.insert(base + w * 4, if w == 3 { 0x9000_0FAC } else { 0 });
         }
     }
     let mut writes_2d = Vec::new();
@@ -9687,7 +9706,7 @@ fn masked_compute_image_sample_variants_and_refusals() {
     let mut images = WaveImages::default();
     images.sampled_2d.insert(1, (4, 4, texels.clone()));
     let mut push = vec![
-        1, 0, 0, 0, 0, 0, 0, 0, // s[0:7] 2D slot 1
+        1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, // s[0:7] 2D slot 1
         2, 0, 0, 0, // s[8:11] sampler slot 2
         0, 0, 0, 0, // s[12:15] unused
         0x4000, 0, // s[16:17] out ptr
@@ -9954,7 +9973,7 @@ fn gather4_4tap_explicit_lod_2d_and_2darray_executes_exact_quad_and_dmask() {
     let t_sharp = |slot: u32, fmt: u32, w: u32, h: u32, mips: u32| -> [u32; 8] {
         let w1 = (fmt << 20) | (((w - 1) & 3) << 30);
         let w2 = ((w - 1) >> 2) | ((h - 1) << 14);
-        let w3 = (mips - 1) << 16;
+        let w3 = 0x9000_0FAC | ((mips - 1) << 16);
         [slot, w1, w2, w3, 0, 0, 0, 0]
     };
     let f = |n: u32| (n as f32).to_bits();
@@ -10154,7 +10173,7 @@ fn gather4_4tap_offsets_depth_and_dynamic_lz_o_execute_accurately() {
     let t_sharp = |slot: u32, fmt: u32, w: u32, h: u32, mips: u32| -> [u32; 8] {
         let w1 = (fmt << 20) | (((w - 1) & 3) << 30);
         let w2 = ((w - 1) >> 2) | ((h - 1) << 14);
-        let w3 = (mips - 1) << 16;
+        let w3 = 0x9000_0FAC | ((mips - 1) << 16);
         [slot, w1, w2, w3, 0, 0, 0, 0]
     };
     let f = |n: u32| (n as f32).to_bits();
@@ -10396,7 +10415,7 @@ fn gather4_4tap_a16_unorm_d16_typed_stencil_and_fragment_paths() {
     let t_sharp = |slot: u32, fmt: u32, w: u32, h: u32, mips: u32| -> [u32; 8] {
         let w1 = (fmt << 20) | (((w - 1) & 3) << 30);
         let w2 = ((w - 1) >> 2) | ((h - 1) << 14);
-        let w3 = (mips - 1) << 16;
+        let w3 = 0x9000_0FAC | ((mips - 1) << 16);
         [slot, w1, w2, w3, 0, 0, 0, 0]
     };
     let f = |n: u32| (n as f32).to_bits();
@@ -10785,6 +10804,7 @@ fn gather4_4tap_masked_exec_and_refusals() {
 
         let mut push = vec![0u32; 14];
         push[0] = 1;
+        push[3] = 0x9000_0FAC;
         push[8] = 1;
         push[12] = 0x4000;
         let mut mem = std::collections::BTreeMap::new();
@@ -11249,6 +11269,7 @@ fn storage_image_load_dispatches_to_binding2_across_shapes_and_formats() {
             push[0] = slot;
             push[1] = ((wm1 & 3) << 30) | ((fmt & 0x1FF) << 20) | if is_storage { STORAGE_IMAGE_FLAG } else { 0 };
             push[2] = ((wm1 >> 2) & 0xFFF) | (hm1 << 14) | (1 << 31);
+            push[3] = 0x9000_0FAC;
             push[4] = dm1;
             push[8] = x;
             push[9] = if mimg_dim == 4 { z } else { y };
@@ -11376,6 +11397,7 @@ fn storage_image_load_mip_and_resinfo_dispatch_to_binding2() {
         let mut push = vec![0u32; 18];
         push[0] = slot;
         push[1] = (fmt << 20) | if is_storage { STORAGE_IMAGE_FLAG } else { 0 };
+        push[3] = 0x9000_0FAC;
         push[8] = x;
         push[9] = y;
         push[10] = mip;
@@ -11435,6 +11457,7 @@ fn storage_image_load_mip_and_resinfo_dispatch_to_binding2() {
         let mut push0 = vec![0u32; 18];
         push0[0] = 1;
         push0[1] = STORAGE_IMAGE_FLAG;
+        push0[3] = 0x9000_0FAC;
         push0[8] = 0;
         push0[16] = 0x4000;
         let mut mem0 = std::collections::BTreeMap::new();
@@ -11522,6 +11545,7 @@ fn storage_image_load_d16_with_storage_flag() {
         push[0] = 1;
         push[1] = (fmt << 20) | STORAGE_IMAGE_FLAG;
         push[2] = 1 << 31;
+        push[3] = 0x9000_0FAC;
         push[16] = 0x4000;
         let mut mem = std::collections::BTreeMap::new();
         let mut imgs = WaveImages::default();

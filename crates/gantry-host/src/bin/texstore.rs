@@ -1029,7 +1029,9 @@ fn verify_gfx10_emitted(host: &VkHost) -> Result<String> {
     let mut table_words = [0u32; 32]; // 4 x 8-dword T#s (4th is all zeros -> slot 0)
     table_words[0..8].copy_from_slice(&src_t.words());
     table_words[8] = dst_2d_slot;
+    table_words[11] = 0x9000_0FAC;
     table_words[16] = dst_3d_slot;
+    table_words[19] = 0xA000_0FAC;
     let table_bytes: Vec<u8> = table_words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let table_buf = gpu.create_buffer(
         &BufferDesc::new(
@@ -2254,6 +2256,7 @@ fn verify_gfx10_nsa(host: &VkHost) -> Result<String> {
     let mut table_words = [0u32; 16];
     table_words[0..8].copy_from_slice(&src_t.words());
     table_words[8] = dst_3d_slot;
+    table_words[11] = 0xA000_0FAC;
     let table_bytes: Vec<u8> = table_words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let table_buf = gpu.create_buffer(
         &BufferDesc::new(

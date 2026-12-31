@@ -1556,6 +1556,7 @@ pub(super) fn prepare_stage(
     );
     uses_lane_id |= uses_permlane || permlane_quad_needs_lane;
     if wave_decision
+        || dpp_ballot
         || uses_shuffle
         || wqm.uses_quad_wqm
         || dpp_quad
@@ -1590,9 +1591,26 @@ pub(super) fn prepare_stage(
             || has_fragment_fi0_permlane
             || uses_ds_quad_swizzle;
     let efem_entry_exec = stage == Stage::Fragment && (uses_exec || has_fragment_fi0_cross_lane);
+    let uses_subgroup_ballot = wave_decision || dpp_ballot || int_mask.ballot;
     let uses_quad_any = fragment_exec_classes.as_ref().is_some_and(|classes| {
         program_uses_quad_any(program, &types, &mask_high, &const_u32, &live, classes)
+            || fragment_image_uses_quad_any(
+                program,
+                uses_exec,
+                efem_entry_exec,
+                uses_subgroup_ballot,
+                &all_active,
+                &hi_all_active,
+                &wqm,
+                &lane_varying,
+                &static_sampler_sites,
+                &static_sampler_groups,
+                classes,
+            )
     });
+    if uses_quad_any {
+        u32_bits.push(SCOPE_SUBGROUP);
+    }
     let uses_quad_readfirstlane = stage == Stage::Fragment
         && program_has_fragment_readfirstlane_quad(program, &wqm, fragment_exec_classes.as_ref());
     if uses_quad_readfirstlane {
@@ -1742,6 +1760,100 @@ pub(super) fn prepare_stage(
         scratch_undef_sgprs,
         types,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fragment_image_uses_quad_any(
+    program: &Program,
+    uses_exec: bool,
+    efem_entry_exec: bool,
+    uses_subgroup_ballot: bool,
+    all_active: &std::collections::HashSet<Value>,
+    hi_all_active: &std::collections::HashSet<Value>,
+    wqm: &WqmState,
+    lane_varying: &std::collections::HashSet<Value>,
+    static_sampler_sites: &BTreeMap<(usize, usize), (usize, u32)>,
+    static_sampler_groups: &BTreeMap<u8, (usize, u32)>,
+    classes: &FragmentExecClasses,
+) -> bool {
+    let class_is_unsafe = |lo: Option<Value>, hi: Option<Value>| -> bool {
+        let cls = match (lo, hi) {
+            (Some(lo), Some(hi)) if program.wave64 => {
+                super::wave::combine_exec_classes(classes.class_of(lo), classes.class_of(hi))
+            }
+            (Some(lo), _) => classes.class_of(lo),
+            (None, _) => ExecClass::Unsafe,
+        };
+        !matches!(cls, ExecClass::HelperOff | ExecClass::WqmWide)
+    };
+    let op_is_uniform = |site: (usize, usize), inst: &Inst, op: &Operand, is_sampler: bool| {
+        match *op {
+            Operand::Scalar { code, dwords: 4 }
+                if is_sampler
+                    && (static_sampler_sites.contains_key(&site)
+                        || static_sampler_groups.contains_key(&code)) =>
+            {
+                true
+            }
+            Operand::Scalar { code, dwords } => (0..dwords).all(|i| {
+                code.checked_add(i)
+                    .and_then(|c| inst.read(Reg::S(c)))
+                    .is_some_and(|v| !lane_varying.contains(&v))
+            }),
+            _ => false,
+        }
+    };
+    for (bi, block) in program.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            let Some(mimg) = parse_mimg(inst.name()) else {
+                continue;
+            };
+            if !matches!(
+                mimg,
+                MimgOp::Load { .. }
+                    | MimgOp::GetResinfo
+                    | MimgOp::GetLod
+                    | MimgOp::Sample(_)
+                    | MimgOp::Gather4(_)
+            ) {
+                continue;
+            }
+            let img_all_active = (!uses_exec && !efem_entry_exec)
+                || (efem_entry_exec
+                    && uses_exec
+                    && inst
+                        .read(Reg::S(crate::ir::EXEC))
+                        .is_some_and(|v| wqm.exact.contains(&v))
+                    && exec_is_all_active(program, inst, uses_exec, all_active, hi_all_active));
+            if img_all_active {
+                continue;
+            }
+            let Fields::Image { rsrc, sampler, .. } = &inst.fields else {
+                continue;
+            };
+            let site = (bi, ii);
+            let uniform_desc = op_is_uniform(site, inst, rsrc, false)
+                && sampler
+                    .as_ref()
+                    .is_none_or(|s| op_is_uniform(site, inst, s, true));
+            let use_implicit = matches!(mimg, MimgOp::GetLod)
+                || matches!(mimg, MimgOp::Sample(m) if m.is_implicit_lod());
+            if !uniform_desc && use_implicit {
+                return true;
+            }
+            if uniform_desc && uses_subgroup_ballot {
+                let lo = inst.read(Reg::S(crate::ir::EXEC));
+                let hi = program
+                    .wave64
+                    .then(|| inst.read(Reg::S(crate::ir::EXEC + 1)))
+                    .flatten();
+                if class_is_unsafe(lo, hi) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn program_uses_quad_any(

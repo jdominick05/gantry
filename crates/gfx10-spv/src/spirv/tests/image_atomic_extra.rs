@@ -151,7 +151,7 @@ fn image_atomic_inc_dec_32bit_and_64bit_execute_wrap_edges() {
             .expect("emit u32 inc/dec");
         validate_vulkan_spirv("image_atomic_extra_1", &module.words);
         let mut env = interp::Env {
-            push: vec![slot, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            push: vec![slot, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 0, 0],
             storage_atomic: HashMap::from([((1, vec![2, 1]), init)]),
             ..Default::default()
         };
@@ -193,7 +193,7 @@ fn image_atomic_inc_dec_32bit_and_64bit_execute_wrap_edges() {
         validate_vulkan_spirv("image_atomic_extra_2", &module.words);
         // Word 0 = base slot (1), word 7 = R64ui slot (2).
         let mut env = interp::Env {
-            push: vec![1, 0, 0, 0, 0, 0, 0, 2, 0, 0],
+            push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 2, 0, 0],
             storage_atomic64: HashMap::from([((2, vec![1]), init)]),
             ..Default::default()
         };
@@ -247,7 +247,7 @@ fn image_atomic_fcmpswap_fmin_fmax_32bit_and_64bit_execute_ieee_edges() {
             .expect("emit f32 atomic");
         validate_vulkan_spirv("image_atomic_extra_3", &module.words);
         let mut env = interp::Env {
-            push: vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 0, 0],
             storage_atomic: HashMap::from([((1, vec![0, 0]), init)]),
             ..Default::default()
         };
@@ -314,7 +314,7 @@ fn image_atomic_fcmpswap_fmin_fmax_32bit_and_64bit_execute_ieee_edges() {
             .expect("emit f64 atomic");
         validate_vulkan_spirv("image_atomic_extra_4", &module.words);
         let mut env = interp::Env {
-            push: vec![1, 0, 0, 0, 0, 0, 0, 2, 0, 0],
+            push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 2, 0, 0],
             storage_atomic64: HashMap::from([((2, vec![0]), init)]),
             ..Default::default()
         };
@@ -385,7 +385,7 @@ fn image_atomic_cas_wave_exec_mask_and_fragment_wqm_64bit_check() {
     imgs.storage_2d.insert(1, (2, 2, vec![0, 0, 0, 1])); // (1, 1) = 1
     eval_spirv_wave_images(
         &module.words,
-        &[1, 0, 0, 0, 0, 0, 0, 0, 0x2000, 0],
+        &[1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 0x2000, 0],
         4,
         &mut mem,
         &mut imgs,

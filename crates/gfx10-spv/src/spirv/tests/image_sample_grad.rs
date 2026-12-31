@@ -220,7 +220,7 @@ fn cd_and_g16_variants_share_deduplicated_sample_helper_with_d() {
     // All 4 sample calls must target the EXACT same deduplicated helper function.
     let sample_callees: Vec<u32> = insts
         .iter()
-        .filter(|(op, a)| *op == OP_FUNCTION_CALL && a.len() == 10)
+        .filter(|(op, a)| *op == OP_FUNCTION_CALL && a.len() == 11)
         .map(|(_, a)| a[2])
         .collect();
     assert_eq!(sample_callees.len(), 4, "expected 4 gradient sample calls");
@@ -230,7 +230,7 @@ fn cd_and_g16_variants_share_deduplicated_sample_helper_with_d() {
     );
 
     let mut env = interp::Env {
-        push: vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        push: vec![1, 0, 0, 0x9000_0FAC, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_2d: HashMap::from([(1, (2, 2, vec![[1; 4], [42; 4], [3; 4], [4; 4]]))]),
         ..Default::default()
     };
@@ -300,8 +300,8 @@ fn cd_and_g16_execute_with_unorm_d16_cube_and_arrays() {
     let mut cube_arr = vec![[0u32; 4]; 12]; // 2 cubes * 6 faces * 1x1
     cube_arr[1 * 6 + 2] = [0.75f32.to_bits(), 0, 0, 0]; // slice 1, face 2: 0.25 < 0.75 -> 1.0
     let mut env = interp::Env {
-        // RSRC word 3 [30:28] = 5 selects CubeArray on Cube dim=3.
-        push: vec![1, 0, 0, 5 << 28, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        // RSRC word 3 [31:28] = 13 (TYPE 2DArray/CubeArray, bit 31 set, [30:28] = 5).
+        push: vec![1, 0, 0, 13 << 28, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         sampled_2d: HashMap::from([(1, (4, 2, tex2d))]),
         sampled_2d_array: HashMap::from([(1, (2, 2, 2, tex2da))]),
         sampled_cube_array: HashMap::from([(1, (1, 2, 1, cube_arr))]),

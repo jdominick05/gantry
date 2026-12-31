@@ -229,20 +229,30 @@ impl StageEmit<'_> {
                 offset,
                 what: "buffer access size",
             })?;
-        let in_bounds = self.mubuf_bounds(
-            writer,
-            size,
-            word3,
-            stride,
-            vindex64,
-            in_elem_off64,
-            byte_off64,
-            address,
-            base_address,
-            access,
-            soffset_full64,
-            offset,
-        )?;
+        // A compile-time constant word 3 with nonzero TYPE (bits 31:30, e.g. a
+        // T# descriptor) is always unbound; fold `in_bounds` to false without
+        // calling `mubuf_bounds_helper`.
+        let const_w3 = inst
+            .read(Reg::S(word3_reg))
+            .and_then(|val| self.scalar_const_u32.get(&val).copied());
+        let in_bounds = if const_w3.is_some_and(|bits| bits >= 0x4000_0000) {
+            self.false_id
+        } else {
+            self.mubuf_bounds(
+                writer,
+                size,
+                word3,
+                stride,
+                vindex64,
+                in_elem_off64,
+                byte_off64,
+                address,
+                base_address,
+                access,
+                soffset_full64,
+                offset,
+            )?
+        };
         // S4c: a narrowed EXEC is one more condition on the same
         // guard, so a masked-off lane neither reads nor writes. #391: a
         // store or atomic under a widened EXEC is predicated on the exact

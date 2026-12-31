@@ -169,6 +169,7 @@ fn run(words: &[u32], dump_name: &str) -> Vec<u32> {
     );
     let mut push = [0u32; 20];
     push[0] = 1;
+    push[3] = 0x9000_0FAC;
     push[8] = 1;
     push[16] = OUT as u32;
     push[17] = (OUT >> 32) as u32;
@@ -449,6 +450,7 @@ fn loop_preserved_wqm_implicit_sample_with_scalar_loaded_coords_executes() {
     const SCALAR_ADDR: u64 = 0x4000;
     let mut push = [0u32; 20];
     push[0] = 1;
+    push[3] = 0x9000_0FAC;
     push[8] = 1;
     push[14] = SCALAR_ADDR as u32;
     push[15] = (SCALAR_ADDR >> 32) as u32;
@@ -838,6 +840,7 @@ fn masked_sample_slice4_expansions_and_refusals() {
     );
     let mut push = [0u32; 16];
     push[0] = 1;
+    push[3] = 0x9000_0FAC;
     push[8] = 1;
 
     let lane_inputs = [
@@ -1108,6 +1111,7 @@ fn ps4_masked_sample_quad_uniform_and_bracketed_helper_off() {
         dump_module(dump_name, &module.words);
         let mut push = [0u32; 20];
         push[0] = 1;
+        push[3] = 0x9000_0FAC;
         push[8] = 1;
         push[16] = OUT as u32;
         push[17] = (OUT >> 32) as u32;
@@ -1600,6 +1604,7 @@ fn ps4_a16_clamp_hi_half_and_chained_sample_b_refusals() {
     );
     let mut push20 = [0u32; 20];
     push20[0] = 1;
+    push20[3] = 0x9000_0FAC;
     push20[8] = 1;
     push20[16] = OUT as u32;
     push20[17] = (OUT >> 32) as u32;
@@ -1746,6 +1751,7 @@ fn demo_ps4_masked_sample_fragment() {
     );
     let mut push = [0u32; 20];
     push[0] = 1;
+    push[3] = 0x9000_0FAC;
     push[8] = 1;
     push[16] = SCALE_ADDR as u32;
     push[17] = (SCALE_ADDR >> 32) as u32;
@@ -2083,8 +2089,10 @@ fn demo_readonly_sampled_disjoint_fragment() {
 
     let mut push = [0u32; 28];
     push[0] = 1; // sampled slot
+    push[3] = 0x9000_0FAC;
     push[8] = 1; // sampler slot
     push[20] = 3; // storage slot
+    push[23] = 0x9000_0FAC;
     let mut mem = std::collections::BTreeMap::new();
     let lane_inputs = [
         vec![(11, 15, [0.5f32.to_bits(), 0.5f32.to_bits(), 0, 0])],

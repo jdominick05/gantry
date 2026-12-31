@@ -216,8 +216,8 @@ fn image_get_resinfo_a16_emits_executes_and_masks_high_half() {
     assert_no_16bit_caps(&module.words);
 
     let mut env = interp::Env {
-        // RSRC word 3 [30:28] = 5 selects CubeArray for dim=3.
-        push: vec![1, 0, 0, 5 << 28, 0, 0, 0, 0, 0, 0],
+        // RSRC word 3 [31:28] = 13 (bit 31 set, [30:28] = 5 selects CubeArray for dim=3).
+        push: vec![1, 0, 0, 13 << 28, 0, 0, 0, 0, 0, 0],
         sampled_1d: HashMap::from([(1, (16, vec![[0; 4]; 16]))]),
         sampled_1d_array: HashMap::from([(1, (16, 3, vec![[0; 4]; 48]))]),
         sampled_2d: HashMap::from([(1, (16, 8, vec![[0; 4]; 128]))]),

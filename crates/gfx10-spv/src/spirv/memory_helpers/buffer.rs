@@ -472,10 +472,17 @@ pub(in crate::spirv) fn mubuf_bounds_helper(
     );
     let space_ok = writer.id();
     writer.op(OP_LOGICAL_AND, &[bool_type, space_ok, no_wrap, in_width]);
+    let type_ok = writer.id();
+    writer.op(
+        OP_U_LESS_THAN_EQUAL,
+        &[bool_type, type_ok, oob_shifted, three],
+    );
     let bound = writer.id();
     writer.op(OP_I_NOT_EQUAL, &[bool_type, bound, base_address, zero64]);
+    let valid_desc = writer.id();
+    writer.op(OP_LOGICAL_AND, &[bool_type, valid_desc, bound, type_ok]);
     let based = writer.id();
-    writer.op(OP_LOGICAL_AND, &[bool_type, based, space_ok, bound]);
+    writer.op(OP_LOGICAL_AND, &[bool_type, based, space_ok, valid_desc]);
     let in_bounds = writer.id();
     writer.op(OP_LOGICAL_AND, &[bool_type, in_bounds, bounds_ok, based]);
 

@@ -180,26 +180,40 @@ impl StageEmit<'_> {
         id
     }
 
-    pub(super) fn is_cube_array_rsrc(
+    /// True iff `1 <= slot <= max_minus_one`, tested as unsigned
+    /// `(slot - 1) < max_minus_one`.
+    pub(super) fn slot_in_nonzero_range(
         &self,
         writer: &mut Writer,
-        defined: &std::collections::HashSet<Value>,
-        inst: &Inst,
-        rsrc: u8,
+        slot: u32,
+        max_minus_one: u32,
         offset: usize,
     ) -> Result<u32, ShaderError> {
-        let code3 = rsrc.checked_add(3).ok_or(ShaderError::Unsupported {
-            offset,
-            what: "texture descriptor",
-        })?;
-        let word3 = self.read_sgpr_u32(
-            defined,
-            inst,
-            code3,
-            "texture descriptor",
-            "texture descriptor is not defined",
-            offset,
-        )?;
+        let sub = writer.id();
+        writer.op(OP_I_SUB, &[self.u32_type, sub, slot, self.one]);
+        let limit = self.constant(Ty::U32, max_minus_one, offset)?;
+        Ok(self.ult_u32(writer, sub, limit))
+    }
+
+    /// True iff GFX10 T# word 3 has `TYPE` (bits 31:28) >= 8 (bit 31 set).
+    /// Every texture descriptor written by the host sets `TYPE` in `8..=13`,
+    /// whereas buffer descriptors and unwritten heap slots have bit 31 clear.
+    pub(super) fn is_tsharp_word3(
+        &self,
+        writer: &mut Writer,
+        word3: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let sign_bit = self.constant(Ty::U32, SIGN_BIT, offset)?;
+        Ok(self.uge_u32(writer, word3, sign_bit))
+    }
+
+    pub(super) fn is_cube_array_word3(
+        &self,
+        writer: &mut Writer,
+        word3: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
         let c28 = self.constant(Ty::U32, 28, offset)?;
         let c7 = self.constant(Ty::U32, 7, offset)?;
         let c5 = self.constant(Ty::U32, 5, offset)?;
@@ -213,6 +227,129 @@ impl StageEmit<'_> {
         let is_arr = writer.id();
         writer.op(OP_I_EQUAL, &[self.bool_type, is_arr, rsrc_type, c5]);
         Ok(is_arr)
+    }
+
+    /// Whether `inst` executes with every relevant lane active so no extra
+    /// EXEC gating on image descriptor slots is needed.
+    pub(super) fn image_exec_is_all_active(&self, inst: &Inst) -> bool {
+        if !self.uses_exec && !self.efem_entry_exec {
+            return true;
+        }
+        if self.efem_entry_exec {
+            return self.uses_exec
+                && inst
+                    .read(Reg::S(crate::ir::EXEC))
+                    .is_some_and(|v| self.wqm.exact.contains(&v))
+                && exec_is_all_active(
+                    self.program,
+                    inst,
+                    self.uses_exec,
+                    self.all_active,
+                    self.hi_all_active,
+                );
+        }
+        exec_is_all_active(
+            self.program,
+            inst,
+            self.uses_exec,
+            self.all_active,
+            self.hi_all_active,
+        )
+    }
+
+    /// Whether every dword of an image/sampler scalar descriptor operand is
+    /// wave-uniform at `site`.
+    pub(super) fn image_operand_is_uniform(
+        &self,
+        site: (usize, usize),
+        inst: &Inst,
+        operand: &Operand,
+        is_sampler: bool,
+    ) -> bool {
+        match *operand {
+            // #372 / #482: a static sampler's slot is loaded from the table, so
+            // it is wave-uniform whatever the SGPR values are.
+            Operand::Scalar { code, dwords: 4 }
+                if is_sampler
+                    && (self.static_sampler_sites.contains_key(&site)
+                        || self.static_sampler_groups.contains_key(&code)) =>
+            {
+                true
+            }
+            Operand::Scalar { code, dwords } => (0..dwords).all(|i| {
+                code.checked_add(i)
+                    .and_then(|c| inst.read(Reg::S(c)))
+                    .is_some_and(|value| !self.lane_varying.contains(&value))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Gate descriptor slot arguments on EXEC before calling an image helper:
+    /// - When EXEC is provably all-ones (or exact all-active WQM in Fragment),
+    ///   emit nothing extra.
+    /// - When the descriptor(s) are wave-uniform and the module already has
+    ///   subgroup ballot, gate with wave-uniform `wave_any_active_for_exec`
+    ///   (which ORs across quads in Fragment for `Unsafe` masks so helper
+    ///   lanes inside a covered quad keep their reads, while zeroing slots on
+    ///   an empty wave).
+    /// - For lane-local Fragment implicit-LOD with uniform descriptors, leave
+    ///   the uniform slots untouched to preserve uniformity and quad
+    ///   derivatives (no `v_readfirstlane` / ballot can taint the descriptor).
+    /// - For Fragment implicit-LOD with lane-varying descriptors
+    ///   (`HelperLanePolicy::Approximate`), gate with quad-uniform `quad_any`
+    ///   so covered quads keep all 4 lanes together for implicit derivatives
+    ///   while inactive quads never index a garbage descriptor.
+    /// - Otherwise emit per-lane `OpSelect(exec, slot, 0)` (and on
+    ///   `sampler_slot`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gate_image_slots(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        site: (usize, usize),
+        rsrc: &Operand,
+        sampler: Option<&Operand>,
+        slot: u32,
+        sampler_slot: Option<u32>,
+        use_implicit: bool,
+    ) -> Result<(u32, Option<u32>), ShaderError> {
+        if self.image_exec_is_all_active(inst) {
+            return Ok((slot, sampler_slot));
+        }
+        let Some(exec_bool) = self.memory_guard(writer, defined, inst)? else {
+            return Ok((slot, sampler_slot));
+        };
+        let offset = inst.machine.offset;
+        let uniform_desc = self.image_operand_is_uniform(site, inst, rsrc, false)
+            && sampler.is_none_or(|s| self.image_operand_is_uniform(site, inst, s, true));
+        let exec_lo = inst.read(Reg::S(crate::ir::EXEC));
+        let exec_hi = self
+            .program
+            .wave64
+            .then(|| inst.read(Reg::S(crate::ir::EXEC + 1)))
+            .flatten();
+        let gate = if uniform_desc {
+            if self.uses_subgroup_ballot {
+                Some(self.wave_any_active_for_exec(writer, exec_lo, exec_hi, exec_bool, offset)?)
+            } else if use_implicit {
+                None
+            } else {
+                Some(exec_bool)
+            }
+        } else if use_implicit && self.stage == Stage::Fragment {
+            Some(self.quad_any(writer, exec_bool, offset)?)
+        } else {
+            Some(exec_bool)
+        };
+        let Some(gate) = gate else {
+            return Ok((slot, sampler_slot));
+        };
+        let gated_slot = self.select(writer, self.u32_type, gate, slot, self.zero);
+        let gated_sampler =
+            sampler_slot.map(|s| self.select(writer, self.u32_type, gate, s, self.zero));
+        Ok((gated_slot, gated_sampler))
     }
     /// One integer image coordinate. The IR's dwords are untyped, so a value
     /// the type table saw as f32 is reinterpreted rather than converted: a
@@ -550,24 +687,11 @@ impl StageEmit<'_> {
         let Fields::Image { rsrc, sampler, .. } = &inst.fields else {
             return true;
         };
-        let uniform = |operand: &Operand, is_sampler: bool| match *operand {
-            // #372 / #482: a static sampler's slot is loaded from the table, so
-            // it is wave-uniform whatever the SGPR values are.
-            Operand::Scalar { code, dwords: 4 }
-                if is_sampler
-                    && (self.static_sampler_sites.contains_key(&site)
-                        || self.static_sampler_groups.contains_key(&code)) =>
-            {
-                true
-            }
-            Operand::Scalar { code, dwords } => (0..dwords).all(|i| {
-                code.checked_add(i)
-                    .and_then(|c| inst.read(Reg::S(c)))
-                    .is_some_and(|value| !self.lane_varying.contains(&value))
-            }),
-            _ => false,
-        };
-        !(allowed && uniform(rsrc, false) && sampler.as_ref().is_none_or(|s| uniform(s, true)))
+        !(allowed
+            && self.image_operand_is_uniform(site, inst, rsrc, false)
+            && sampler
+                .as_ref()
+                .is_none_or(|s| self.image_operand_is_uniform(site, inst, s, true)))
     }
 }
 

@@ -123,8 +123,9 @@ impl StageEmit<'_> {
     }
 
     /// The first byte offset an `s_buffer_load_dword*` may not read, one value
-    /// for all its dwords: 0 for a base of 0, else the smaller of the byte limit
-    /// and the offset at which the address would leave the base's canonical half.
+    /// for all its dwords: 0 for a base of 0, else the smaller of the byte
+    /// limit and the offset at which the address would leave the base's
+    /// canonical half.
     ///
     /// A dword at checked offset `o >= 0` has the address `base + o - (imm & 3)`:
     /// the address drops the immediate's low two bits and the check does not.
