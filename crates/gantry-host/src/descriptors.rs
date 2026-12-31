@@ -143,6 +143,73 @@ impl DescriptorBuffer {
         unsafe { self.loader.get_descriptor(info, out) };
     }
 
+    /// Encode one descriptor of `kind` into a newly allocated byte vector of
+    /// the driver's reported descriptor size for `kind`.
+    fn encode_bytes(&self, kind: BindingKind, data: vk::DescriptorDataEXT) -> Result<Vec<u8>> {
+        let len = self.sizes.size_of(kind);
+        ensure!(len > 0, "descriptor size for {kind:?} is zero");
+        let len = usize::try_from(len)?;
+        let mut bytes = vec![0u8; len];
+        let info = vk::DescriptorGetInfoEXT {
+            ty: kind.descriptor_type(),
+            data,
+            ..Default::default()
+        };
+        self.encode(&info, &mut bytes);
+        Ok(bytes)
+    }
+
+    /// Encode a `SAMPLED_IMAGE` descriptor. `view` may be `None`
+    /// (`VK_NULL_HANDLE`) only when `nullDescriptor` is enabled on the device.
+    pub(crate) fn encode_sampled_image_bytes(
+        &self,
+        view: Option<vk::ImageView>,
+        image_layout: vk::ImageLayout,
+    ) -> Result<Vec<u8>> {
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(view.unwrap_or(vk::ImageView::null()))
+            .image_layout(image_layout);
+        self.encode_bytes(
+            BindingKind::SampledImage,
+            vk::DescriptorDataEXT {
+                p_sampled_image: &info,
+            },
+        )
+    }
+
+    /// Encode a `STORAGE_IMAGE` descriptor. `view` may be `None`
+    /// (`VK_NULL_HANDLE`) only when `nullDescriptor` is enabled on the device.
+    pub(crate) fn encode_storage_image_bytes(
+        &self,
+        view: Option<vk::ImageView>,
+        image_layout: vk::ImageLayout,
+    ) -> Result<Vec<u8>> {
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(view.unwrap_or(vk::ImageView::null()))
+            .image_layout(image_layout);
+        self.encode_bytes(
+            BindingKind::StorageImage,
+            vk::DescriptorDataEXT {
+                p_storage_image: &info,
+            },
+        )
+    }
+
+    /// Encode a `SAMPLER` descriptor (`sampler` must be valid; samplers have
+    /// no null descriptor).
+    pub(crate) fn encode_sampler_bytes(&self, sampler: vk::Sampler) -> Result<Vec<u8>> {
+        ensure!(
+            sampler != vk::Sampler::null(),
+            "sampler descriptor needs a sampler"
+        );
+        self.encode_bytes(
+            BindingKind::Sampler,
+            vk::DescriptorDataEXT {
+                p_sampler: &sampler,
+            },
+        )
+    }
+
     /// Encode a sampled or storage image descriptor for `view` using host-only
     /// `vkGetDescriptorEXT` (allowed on a lost device per Vulkan spec),
     /// returning the leading 32 bytes on the stack without heap allocation for
@@ -324,6 +391,13 @@ impl Heap {
             });
         }
         let buffer = allocator.create_buffer(total, usage, MemoryKind::Upload)?;
+        if let Some(base) = buffer.mapped() {
+            // Zero the newly allocated descriptor buffer so padding bytes and
+            // unwritten entries never contain stale upload-pool memory.
+            // SAFETY: `buffer` is a newly created host-visible upload buffer of
+            // `total` bytes (`isize::try_from(total)` succeeded above).
+            unsafe { std::ptr::write_bytes(base, 0, total as usize) };
+        }
         Ok(Self {
             buffer,
             usage,
@@ -485,6 +559,174 @@ impl Heap {
         // The set and binding checks keep the copy within the heap's allocation.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset), bytes.len()) };
         Ok(())
+    }
+
+    /// Overwrite one descriptor slot in `set` of `binding` with pre-encoded
+    /// `bytes`, making no Vulkan call and no allocation.
+    pub(crate) fn write_raw_slot(
+        &mut self,
+        set: u32,
+        binding: u32,
+        kind: BindingKind,
+        slot: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let len = bytes.len() as u64;
+        ensure!(len > 0, "descriptor bytes for binding {binding} are empty");
+        let set_offset = self.set_offset(set)?;
+        let binding_offset =
+            checked_binding_offset(&self.bindings, binding, kind, len, self.layout_size, slot)?;
+        let offset = usize::try_from(set_offset + binding_offset)?;
+        let base = self
+            .buffer
+            .mapped()
+            .ok_or_else(|| anyhow!("descriptor heap is not host-visible"))?;
+        // SAFETY: `set_offset` and `checked_binding_offset` guarantee
+        // `offset..offset + bytes.len()` lies inside the mapped heap buffer.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset), bytes.len()) };
+        Ok(())
+    }
+
+    /// Fill slots `start_slot..count` in `set` of `binding` with pre-encoded
+    /// `bytes`, making no Vulkan call and no allocation.
+    pub(crate) fn fill_raw_slots(
+        &mut self,
+        set: u32,
+        binding: u32,
+        kind: BindingKind,
+        start_slot: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let len = bytes.len() as u64;
+        ensure!(len > 0, "descriptor bytes for binding {binding} are empty");
+        let set_offset = self.set_offset(set)?;
+        let entry = self
+            .bindings
+            .iter()
+            .find(|entry| entry.binding == binding)
+            .ok_or_else(|| anyhow!("descriptor heap has no binding {binding}"))?;
+        ensure!(
+            entry.kind == kind,
+            "descriptor kind mismatch at binding {binding}"
+        );
+        if start_slot >= entry.count {
+            return Ok(());
+        }
+        let last = entry.count - 1;
+        let _ = checked_binding_offset(&self.bindings, binding, kind, len, self.layout_size, last)?;
+        let first_offset = checked_binding_offset(
+            &self.bindings,
+            binding,
+            kind,
+            len,
+            self.layout_size,
+            start_slot,
+        )?;
+        let base = self
+            .buffer
+            .mapped()
+            .ok_or_else(|| anyhow!("descriptor heap is not host-visible"))?;
+        let stride = bytes.len();
+        let mut dst = usize::try_from(set_offset + first_offset)?;
+        for _ in start_slot..entry.count {
+            // SAFETY: `set_offset`, `first_offset`, and the `last` check above
+            // guarantee every `[dst, dst + stride)` lies inside the mapped heap.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(dst), stride) };
+            dst += stride;
+        }
+        Ok(())
+    }
+
+    /// Read `len` raw descriptor bytes of `(set, binding, slot)` for
+    /// device-free unit tests.
+    #[cfg(test)]
+    pub(crate) fn read_raw_slot(
+        &self,
+        set: u32,
+        binding: u32,
+        kind: BindingKind,
+        slot: u32,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let set_offset = self.set_offset(set)?;
+        let binding_offset = checked_binding_offset(
+            &self.bindings,
+            binding,
+            kind,
+            len as u64,
+            self.layout_size,
+            slot,
+        )?;
+        let offset = usize::try_from(set_offset + binding_offset)?;
+        let base = self
+            .buffer
+            .mapped()
+            .ok_or_else(|| anyhow!("descriptor heap is not host-visible"))?;
+        let mut out = vec![0u8; len];
+        // SAFETY: `set_offset` and `checked_binding_offset` guarantee
+        // `offset..offset + len` lies inside the mapped heap buffer.
+        unsafe { std::ptr::copy_nonoverlapping(base.add(offset), out.as_mut_ptr(), len) };
+        Ok(out)
+    }
+
+    /// Build a one-set heap backed by caller-owned host memory for device-free
+    /// unit tests covering the three fixed-set bindings.
+    #[cfg(test)]
+    pub(crate) fn test_fixed_heap(
+        storage: &mut [u8],
+        counts: SlotCounts,
+        sampled_size: u64,
+        sampler_size: u64,
+        storage_size: u64,
+    ) -> Self {
+        let sampled_offset = 0u64;
+        let sampler_offset = sampled_offset + u64::from(counts.images) * sampled_size;
+        let storage_offset = sampler_offset + u64::from(counts.samplers) * sampler_size;
+        let layout_size = storage_offset + u64::from(counts.storage_images) * storage_size;
+        assert!(
+            storage.len() as u64 >= layout_size,
+            "test heap storage ({}) smaller than layout ({layout_size})",
+            storage.len()
+        );
+        Self {
+            buffer: Buffer {
+                buffer: vk::Buffer::null(),
+                allocation: crate::resources::Allocation {
+                    block: 0,
+                    offset: 0,
+                    size: layout_size,
+                    memory: vk::DeviceMemory::null(),
+                    mapped: Some(storage.as_mut_ptr() as usize as u64),
+                },
+                size: layout_size,
+                address: 0,
+            },
+            usage: DESCRIPTOR_BUFFER_USAGE | vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT,
+            bindings: vec![
+                HeapBinding {
+                    binding: TextureReflection::IMAGE_BINDING,
+                    kind: BindingKind::SampledImage,
+                    offset: sampled_offset,
+                    count: counts.images,
+                },
+                HeapBinding {
+                    binding: TextureReflection::SAMPLER_BINDING,
+                    kind: BindingKind::Sampler,
+                    offset: sampler_offset,
+                    count: counts.samplers,
+                },
+                HeapBinding {
+                    binding: TextureReflection::STORAGE_IMAGE_BINDING,
+                    kind: BindingKind::StorageImage,
+                    offset: storage_offset,
+                    count: counts.storage_images,
+                },
+            ],
+            layout_size,
+            set_stride: layout_size,
+            sets: 1,
+            alignment: 1,
+        }
     }
 
     /// Write a storage-buffer descriptor for `buffer.address`. The caller
@@ -652,16 +894,36 @@ impl Heap {
     }
 }
 
+/// Pre-encoded harmless descriptor bytes cached once at set creation for the
+/// descriptor-buffer backend so clearing a freed slot is a single small copy
+/// with no Vulkan call.
+pub(crate) struct HarmlessBytes {
+    sampled_image: Vec<u8>,
+    sampler: Vec<u8>,
+    storage_image: Vec<u8>,
+}
+
+/// Harmless descriptor handles cached once at set creation for the legacy
+/// update-after-bind backend.
+#[derive(Clone, Copy)]
+pub(crate) struct HarmlessLegacy {
+    sampled_image: vk::ImageView,
+    sampler: vk::Sampler,
+    storage_image: vk::ImageView,
+}
+
 /// The selected storage of RFC 0005's fixed texture set (RFC 0023).
 pub(crate) enum FixedSetBackend {
     DescriptorBuffer {
         loader: DescriptorBuffer,
         heap: Heap,
         offset: u64,
+        harmless: Option<HarmlessBytes>,
     },
     Legacy {
         pool: DescriptorPool,
         set: vk::DescriptorSet,
+        harmless: Option<HarmlessLegacy>,
     },
 }
 
@@ -717,6 +979,7 @@ impl FixedTextureSet {
                         loader,
                         heap,
                         offset,
+                        harmless: None,
                     },
                     layout,
                     counts,
@@ -742,7 +1005,11 @@ impl FixedTextureSet {
                     }
                 };
                 Ok(Self {
-                    backend: FixedSetBackend::Legacy { pool, set },
+                    backend: FixedSetBackend::Legacy {
+                        pool,
+                        set,
+                        harmless: None,
+                    },
                     layout,
                     counts,
                     path,
@@ -794,6 +1061,265 @@ impl FixedTextureSet {
                 BindingKind::StorageImage,
             ),
             FixedSetBackend::Legacy { .. } => None,
+        }
+    }
+
+    /// Cache each binding's harmless descriptor once at creation and fill
+    /// every usable slot (`1..count`) of bindings 0, 1, and 2 with it. Slot 0
+    /// is left untouched (it keeps the sentinels).
+    ///
+    /// Image bindings (0 and 2) use a null image descriptor (`VK_NULL_HANDLE`)
+    /// when `null_descriptor` is enabled on the device, otherwise the sentinel
+    /// image view. Binding 1 (samplers) has no null descriptor and always uses
+    /// `sentinel_sampler`.
+    pub(crate) fn init_harmless(
+        &mut self,
+        device: &ash::Device,
+        null_descriptor: bool,
+        sentinel_sampled: vk::ImageView,
+        sentinel_sampler: vk::Sampler,
+        sentinel_storage: vk::ImageView,
+    ) -> Result<()> {
+        ensure!(
+            sentinel_sampled != vk::ImageView::null(),
+            "harmless sampled image needs a sentinel view"
+        );
+        ensure!(
+            sentinel_storage != vk::ImageView::null(),
+            "harmless storage image needs a sentinel view"
+        );
+        ensure!(
+            sentinel_sampler != vk::Sampler::null(),
+            "harmless sampler needs a sentinel sampler"
+        );
+        let sampled_view = if null_descriptor {
+            None
+        } else {
+            Some(sentinel_sampled)
+        };
+        let storage_view = if null_descriptor {
+            None
+        } else {
+            Some(sentinel_storage)
+        };
+        let counts = self.counts;
+        match &mut self.backend {
+            FixedSetBackend::DescriptorBuffer {
+                loader,
+                heap,
+                harmless,
+                ..
+            } => {
+                let sampled_bytes = loader.encode_sampled_image_bytes(
+                    sampled_view,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                )?;
+                let sampler_bytes = loader.encode_sampler_bytes(sentinel_sampler)?;
+                let storage_bytes =
+                    loader.encode_storage_image_bytes(storage_view, vk::ImageLayout::GENERAL)?;
+                heap.fill_raw_slots(
+                    0,
+                    TextureReflection::IMAGE_BINDING,
+                    BindingKind::SampledImage,
+                    1,
+                    &sampled_bytes,
+                )?;
+                heap.fill_raw_slots(
+                    0,
+                    TextureReflection::SAMPLER_BINDING,
+                    BindingKind::Sampler,
+                    1,
+                    &sampler_bytes,
+                )?;
+                heap.fill_raw_slots(
+                    0,
+                    TextureReflection::STORAGE_IMAGE_BINDING,
+                    BindingKind::StorageImage,
+                    1,
+                    &storage_bytes,
+                )?;
+                *harmless = Some(HarmlessBytes {
+                    sampled_image: sampled_bytes,
+                    sampler: sampler_bytes,
+                    storage_image: storage_bytes,
+                });
+                Ok(())
+            }
+            FixedSetBackend::Legacy { set, harmless, .. } => {
+                let sampled_handle = sampled_view.unwrap_or(vk::ImageView::null());
+                let storage_handle = storage_view.unwrap_or(vk::ImageView::null());
+                let sampled_infos = if counts.images > 1 {
+                    vec![
+                        vk::DescriptorImageInfo::default()
+                            .image_view(sampled_handle)
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                        (counts.images - 1) as usize
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let sampler_infos = if counts.samplers > 1 {
+                    vec![
+                        vk::DescriptorImageInfo::default().sampler(sentinel_sampler);
+                        (counts.samplers - 1) as usize
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let storage_infos = if counts.storage_images > 1 {
+                    vec![
+                        vk::DescriptorImageInfo::default()
+                            .image_view(storage_handle)
+                            .image_layout(vk::ImageLayout::GENERAL);
+                        (counts.storage_images - 1) as usize
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let mut writes = Vec::with_capacity(3);
+                if !sampled_infos.is_empty() {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(*set)
+                            .dst_binding(TextureReflection::IMAGE_BINDING)
+                            .dst_array_element(1)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&sampled_infos),
+                    );
+                }
+                if !sampler_infos.is_empty() {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(*set)
+                            .dst_binding(TextureReflection::SAMPLER_BINDING)
+                            .dst_array_element(1)
+                            .descriptor_type(vk::DescriptorType::SAMPLER)
+                            .image_info(&sampler_infos),
+                    );
+                }
+                if !storage_infos.is_empty() {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(*set)
+                            .dst_binding(TextureReflection::STORAGE_IMAGE_BINDING)
+                            .dst_array_element(1)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(&storage_infos),
+                    );
+                }
+                if !writes.is_empty() {
+                    unsafe { device.update_descriptor_sets(&writes, &[]) };
+                }
+                *harmless = Some(HarmlessLegacy {
+                    sampled_image: sampled_handle,
+                    sampler: sentinel_sampler,
+                    storage_image: storage_handle,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Overwrite sampled-image `slot` (non-zero) with the cached harmless
+    /// descriptor: one small memcpy on descriptor buffers (no Vulkan call) or
+    /// one `vkUpdateDescriptorSets` on the legacy set.
+    pub(crate) fn clear_sampled_image(&mut self, device: &ash::Device, slot: u32) {
+        if slot == 0 || slot >= self.counts.images {
+            return;
+        }
+        match &mut self.backend {
+            FixedSetBackend::DescriptorBuffer { heap, harmless, .. } => {
+                if let Some(harmless) = harmless.as_ref() {
+                    let _ = heap.write_raw_slot(
+                        0,
+                        TextureReflection::IMAGE_BINDING,
+                        BindingKind::SampledImage,
+                        slot,
+                        &harmless.sampled_image,
+                    );
+                }
+            }
+            FixedSetBackend::Legacy { set, harmless, .. } => {
+                if let Some(harmless) = harmless {
+                    write_legacy_image(
+                        device,
+                        *set,
+                        TextureReflection::IMAGE_BINDING,
+                        slot,
+                        vk::DescriptorType::SAMPLED_IMAGE,
+                        harmless.sampled_image,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Overwrite storage-image `slot` (non-zero) with the cached harmless
+    /// descriptor.
+    pub(crate) fn clear_storage_image(&mut self, device: &ash::Device, slot: u32) {
+        if slot == 0 || slot >= self.counts.storage_images {
+            return;
+        }
+        match &mut self.backend {
+            FixedSetBackend::DescriptorBuffer { heap, harmless, .. } => {
+                if let Some(harmless) = harmless.as_ref() {
+                    let _ = heap.write_raw_slot(
+                        0,
+                        TextureReflection::STORAGE_IMAGE_BINDING,
+                        BindingKind::StorageImage,
+                        slot,
+                        &harmless.storage_image,
+                    );
+                }
+            }
+            FixedSetBackend::Legacy { set, harmless, .. } => {
+                if let Some(harmless) = harmless {
+                    write_legacy_image(
+                        device,
+                        *set,
+                        TextureReflection::STORAGE_IMAGE_BINDING,
+                        slot,
+                        vk::DescriptorType::STORAGE_IMAGE,
+                        harmless.storage_image,
+                        vk::ImageLayout::GENERAL,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Overwrite sampler `slot` (non-zero) with the cached harmless sentinel
+    /// sampler descriptor.
+    pub(crate) fn clear_sampler(&mut self, device: &ash::Device, slot: u32) {
+        if slot == 0 || slot >= self.counts.samplers {
+            return;
+        }
+        match &mut self.backend {
+            FixedSetBackend::DescriptorBuffer { heap, harmless, .. } => {
+                if let Some(harmless) = harmless.as_ref() {
+                    let _ = heap.write_raw_slot(
+                        0,
+                        TextureReflection::SAMPLER_BINDING,
+                        BindingKind::Sampler,
+                        slot,
+                        &harmless.sampler,
+                    );
+                }
+            }
+            FixedSetBackend::Legacy { set, harmless, .. } => {
+                if let Some(harmless) = harmless {
+                    let info = [vk::DescriptorImageInfo::default().sampler(harmless.sampler)];
+                    let write = vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(TextureReflection::SAMPLER_BINDING)
+                        .dst_array_element(slot)
+                        .descriptor_count(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(&info);
+                    unsafe { device.update_descriptor_sets(&[write], &[]) };
+                }
+            }
         }
     }
 
@@ -932,6 +1458,7 @@ impl FixedTextureSet {
                 loader,
                 heap,
                 offset,
+                ..
             } => {
                 let (address, usage) = heap.binding_info();
                 loader.bind(cmd, address, usage);
@@ -1338,5 +1865,234 @@ mod tests {
                 .to_string(),
             "storage image slot 4 is outside the 4-entry binding 2"
         );
+    }
+
+    #[test]
+    fn raw_slot_fill_and_overwrite_cover_every_binding_and_preserve_slot_zero() {
+        let counts = SlotCounts {
+            images: 4,
+            samplers: 3,
+            storage_images: 4,
+        };
+        let (img_sz, smp_sz, sto_sz) = (32usize, 16usize, 64usize);
+        let total = counts.images as usize * img_sz
+            + counts.samplers as usize * smp_sz
+            + counts.storage_images as usize * sto_sz;
+        let mut backing = vec![0xEEu8; total];
+        let mut heap = Heap::test_fixed_heap(
+            &mut backing,
+            counts,
+            img_sz as u64,
+            smp_sz as u64,
+            sto_sz as u64,
+        );
+
+        let sentinel_img = vec![0xA0u8; img_sz];
+        let sentinel_smp = vec![0xB0u8; smp_sz];
+        let sentinel_sto = vec![0xC0u8; sto_sz];
+        let harmless_img = vec![0x11u8; img_sz];
+        let harmless_smp = vec![0xB0u8; smp_sz];
+        let harmless_sto = vec![0x22u8; sto_sz];
+
+        // Write slot 0 sentinels, then fill every usable slot (1..count) with
+        // the binding's harmless descriptor bytes.
+        heap.write_raw_slot(
+            0,
+            TextureReflection::IMAGE_BINDING,
+            BindingKind::SampledImage,
+            0,
+            &sentinel_img,
+        )
+        .unwrap();
+        heap.write_raw_slot(
+            0,
+            TextureReflection::SAMPLER_BINDING,
+            BindingKind::Sampler,
+            0,
+            &sentinel_smp,
+        )
+        .unwrap();
+        heap.write_raw_slot(
+            0,
+            TextureReflection::STORAGE_IMAGE_BINDING,
+            BindingKind::StorageImage,
+            0,
+            &sentinel_sto,
+        )
+        .unwrap();
+
+        heap.fill_raw_slots(
+            0,
+            TextureReflection::IMAGE_BINDING,
+            BindingKind::SampledImage,
+            1,
+            &harmless_img,
+        )
+        .unwrap();
+        heap.fill_raw_slots(
+            0,
+            TextureReflection::SAMPLER_BINDING,
+            BindingKind::Sampler,
+            1,
+            &harmless_smp,
+        )
+        .unwrap();
+        heap.fill_raw_slots(
+            0,
+            TextureReflection::STORAGE_IMAGE_BINDING,
+            BindingKind::StorageImage,
+            1,
+            &harmless_sto,
+        )
+        .unwrap();
+
+        // Slot 0 of every binding stays as its sentinel; slots 1..count hold
+        // the harmless bytes.
+        let read = |heap: &Heap, binding, kind, slot, len| {
+            heap.read_raw_slot(0, binding, kind, slot, len).unwrap()
+        };
+        assert_eq!(
+            read(
+                &heap,
+                TextureReflection::IMAGE_BINDING,
+                BindingKind::SampledImage,
+                0,
+                img_sz,
+            ),
+            sentinel_img
+        );
+        for slot in 1..counts.images {
+            assert_eq!(
+                read(
+                    &heap,
+                    TextureReflection::IMAGE_BINDING,
+                    BindingKind::SampledImage,
+                    slot,
+                    img_sz,
+                ),
+                harmless_img
+            );
+        }
+        assert_eq!(
+            read(
+                &heap,
+                TextureReflection::SAMPLER_BINDING,
+                BindingKind::Sampler,
+                0,
+                smp_sz,
+            ),
+            sentinel_smp
+        );
+        for slot in 1..counts.samplers {
+            assert_eq!(
+                read(
+                    &heap,
+                    TextureReflection::SAMPLER_BINDING,
+                    BindingKind::Sampler,
+                    slot,
+                    smp_sz,
+                ),
+                harmless_smp
+            );
+        }
+        assert_eq!(
+            read(
+                &heap,
+                TextureReflection::STORAGE_IMAGE_BINDING,
+                BindingKind::StorageImage,
+                0,
+                sto_sz,
+            ),
+            sentinel_sto
+        );
+        for slot in 1..counts.storage_images {
+            assert_eq!(
+                read(
+                    &heap,
+                    TextureReflection::STORAGE_IMAGE_BINDING,
+                    BindingKind::StorageImage,
+                    slot,
+                    sto_sz,
+                ),
+                harmless_sto
+            );
+        }
+
+        // Write live bytes into slot 2 of binding 0, restore harmless bytes,
+        // and verify neighboring slots and slot 0 are untouched.
+        let live_img = vec![0x55u8; img_sz];
+        heap.write_raw_slot(
+            0,
+            TextureReflection::IMAGE_BINDING,
+            BindingKind::SampledImage,
+            2,
+            &live_img,
+        )
+        .unwrap();
+        assert_eq!(
+            read(
+                &heap,
+                TextureReflection::IMAGE_BINDING,
+                BindingKind::SampledImage,
+                2,
+                img_sz,
+            ),
+            live_img
+        );
+        heap.write_raw_slot(
+            0,
+            TextureReflection::IMAGE_BINDING,
+            BindingKind::SampledImage,
+            2,
+            &harmless_img,
+        )
+        .unwrap();
+        assert_eq!(
+            read(
+                &heap,
+                TextureReflection::IMAGE_BINDING,
+                BindingKind::SampledImage,
+                2,
+                img_sz,
+            ),
+            harmless_img
+        );
+        assert_eq!(
+            read(
+                &heap,
+                TextureReflection::IMAGE_BINDING,
+                BindingKind::SampledImage,
+                0,
+                img_sz,
+            ),
+            sentinel_img
+        );
+        assert_eq!(
+            read(
+                &heap,
+                TextureReflection::IMAGE_BINDING,
+                BindingKind::SampledImage,
+                1,
+                img_sz,
+            ),
+            harmless_img
+        );
+        // Out-of-bounds and empty writes are refused.
+        let oob = heap.write_raw_slot(
+            0,
+            TextureReflection::IMAGE_BINDING,
+            BindingKind::SampledImage,
+            counts.images,
+            &harmless_img,
+        );
+        assert!(oob.is_err());
+        let empty = heap.write_raw_slot(
+            0,
+            TextureReflection::IMAGE_BINDING,
+            BindingKind::SampledImage,
+            1,
+            &[],
+        );
+        assert!(empty.is_err());
     }
 }

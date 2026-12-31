@@ -419,6 +419,7 @@ impl Context {
         let portability_subset_extension = device_extensions
             .iter()
             .any(|name| name == "VK_KHR_portability_subset");
+        let robustness2_ext = robustness2_extension(&device_extensions);
         let mut query12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut query13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut query_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
@@ -428,6 +429,7 @@ impl Context {
         let mut query_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let mut query_img64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let mut query_portability = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+        let mut query_robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         let mut supported = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut query12)
             .push_next(&mut query13);
@@ -452,6 +454,9 @@ impl Context {
         if portability_subset_extension {
             supported = supported.push_next(&mut query_portability);
         }
+        if robustness2_ext.is_some() {
+            supported = supported.push_next(&mut query_robustness2);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut supported) };
         let s = supported.features;
         let s12 = query12;
@@ -459,6 +464,8 @@ impl Context {
         let portability_subset =
             PortabilitySubset::from_vulkan(portability_subset_extension, &query_portability);
         let mut enabled_portability = portability_subset.enable_info();
+        let (null_descriptor_enabled, mut enabled_robustness2) =
+            enable_null_descriptor(robustness2_ext.is_some(), &query_robustness2);
         let maintenance5 = maintenance5_extension && query_m5.maintenance5 == vk::TRUE;
         // `VK_KHR_pipeline_binary` creates through maintenance5's flags, and a
         // pipeline key is asked with the SPIR-V chained into its stage, so it
@@ -831,6 +838,7 @@ impl Context {
             shader_image_int64_atomics: image_atomic_int64_enabled,
             geometry_shader: core.geometry_shader == vk::TRUE,
             separate_depth_stencil_layouts: enabled12.separate_depth_stencil_layouts == vk::TRUE,
+            null_descriptor: null_descriptor_enabled,
             portability_subset,
         };
 
@@ -890,6 +898,9 @@ impl Context {
         if portability_subset_extension {
             device_extensions.push(vk::KHR_PORTABILITY_SUBSET_NAME.as_ptr());
         }
+        if let Some(ext) = robustness2_ext.filter(|_| null_descriptor_enabled) {
+            device_extensions.push(ext.as_ptr());
+        }
         if address_binding {
             device_extensions.push(address_report::EXTENSION.as_ptr());
         }
@@ -926,6 +937,9 @@ impl Context {
         }
         if portability_subset_extension {
             features = features.push_next(&mut enabled_portability);
+        }
+        if null_descriptor_enabled {
+            features = features.push_next(&mut enabled_robustness2);
         }
         let mut enabled_address_report =
             vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default()
@@ -1315,6 +1329,31 @@ pub(super) fn enable_shader_output_viewport_index(
     } else {
         vk::FALSE
     }
+}
+
+/// Choose the robustness2 device extension name when advertised, preferring
+/// `VK_EXT_robustness2` over `VK_KHR_robustness2` when both are offered.
+pub(super) fn robustness2_extension(extensions: &[String]) -> Option<&'static CStr> {
+    if extensions.iter().any(|name| name == "VK_EXT_robustness2") {
+        Some(vk::EXT_ROBUSTNESS2_NAME)
+    } else if extensions.iter().any(|name| name == "VK_KHR_robustness2") {
+        Some(c"VK_KHR_robustness2")
+    } else {
+        None
+    }
+}
+
+/// Build a fresh `VkPhysicalDeviceRobustness2FeaturesEXT` enabling only
+/// `nullDescriptor` when supported; `robustBufferAccess2` and
+/// `robustImageAccess2` stay disabled.
+pub(super) fn enable_null_descriptor(
+    has_extension: bool,
+    queried: &vk::PhysicalDeviceRobustness2FeaturesEXT<'_>,
+) -> (bool, vk::PhysicalDeviceRobustness2FeaturesEXT<'static>) {
+    let enabled = has_extension && queried.null_descriptor == vk::TRUE;
+    let mut info = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    info.null_descriptor = vk::Bool32::from(enabled);
+    (enabled, info)
 }
 
 impl Drop for Context {

@@ -710,6 +710,26 @@ impl<S: Copy> SamplerSlots<S> {
             .filter_map(|slot| slot.take().map(|(_, payload, _)| payload))
             .collect()
     }
+
+    /// Every occupied non-zero sampler slot index, for clearing on teardown.
+    pub(crate) fn occupied_slots(&self) -> Vec<u32> {
+        self.slots
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(index, entry)| entry.is_some().then_some(index as u32))
+            .collect()
+    }
+}
+
+/// One fixed-set descriptor slot that was genuinely freed and must be
+/// overwritten with its binding's harmless descriptor before its backing view
+/// or sampler is destroyed or the slot is allocated again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ClearedSlot {
+    Image(u32),
+    StorageImage(u32),
+    Sampler(u32),
 }
 
 /// One slot of RFC 0005's set that was let go.
@@ -757,6 +777,12 @@ pub(crate) struct TextureSlots<S> {
     /// every heap record that names one is scrubbed before the slot is
     /// described to anyone else.
     freed: Vec<SetSlot>,
+    /// Every binding slot (image, storage image, or sampler whose last user
+    /// left) freed by [`due`](Self::due) since the caller last drained them
+    /// with [`take_cleared`](Self::take_cleared), to overwrite with each
+    /// binding's harmless descriptor before backing Vulkan handles are
+    /// destroyed or the slot is reused.
+    to_clear: Vec<ClearedSlot>,
 }
 
 impl<S: Copy> TextureSlots<S> {
@@ -777,6 +803,7 @@ impl<S: Copy> TextureSlots<S> {
             held: vec![0; samplers as usize],
             retired: Vec::new(),
             freed: Vec::new(),
+            to_clear: Vec::new(),
         }
     }
 
@@ -784,6 +811,66 @@ impl<S: Copy> TextureSlots<S> {
     /// order they were: what [`due`](Self::due) gave back to the free lists.
     pub(crate) fn take_freed(&mut self) -> Vec<SetSlot> {
         std::mem::take(&mut self.freed)
+    }
+
+    /// Every binding slot genuinely freed by [`due`](Self::due) since the last
+    /// call (sampled image, storage image, and sampler slots whose last user
+    /// left), in release order, to overwrite with its harmless descriptor.
+    pub(crate) fn take_cleared(&mut self) -> Vec<ClearedSlot> {
+        std::mem::take(&mut self.to_clear)
+    }
+
+    /// Immediately free a non-zero image `slot` that was never exposed to a
+    /// submission (error rollback after allocation). Returns whether it was
+    /// occupied and therefore needs its descriptor overwritten with harmless.
+    pub(crate) fn release_image(&mut self, slot: u32) -> bool {
+        if slot == 0 {
+            return false;
+        }
+        match self.images.get_mut(slot as usize) {
+            Some(taken) if *taken => {
+                *taken = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Immediately free a non-zero storage-image `slot` that was never exposed
+    /// to a submission (error rollback after allocation). Returns whether it
+    /// was occupied and therefore needs its descriptor overwritten with
+    /// harmless.
+    pub(crate) fn release_storage_image(&mut self, slot: u32) -> bool {
+        if slot == 0 {
+            return false;
+        }
+        match self.storage_images.get_mut(slot as usize) {
+            Some(taken) if *taken => {
+                *taken = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Every currently occupied non-zero slot across all three bindings, for
+    /// clearing on host teardown once the device is idle.
+    pub(crate) fn occupied_slots(&self) -> Vec<ClearedSlot> {
+        let mut occupied = Vec::new();
+        for (index, &taken) in self.images.iter().enumerate().skip(1) {
+            if taken {
+                occupied.push(ClearedSlot::Image(index as u32));
+            }
+        }
+        for (index, &taken) in self.storage_images.iter().enumerate().skip(1) {
+            if taken {
+                occupied.push(ClearedSlot::StorageImage(index as u32));
+            }
+        }
+        for slot in self.samplers.occupied_slots() {
+            occupied.push(ClearedSlot::Sampler(slot));
+        }
+        occupied
     }
 
     /// Occupied `(image, storage_image)` slot counts, including slot 0.
@@ -816,6 +903,8 @@ impl<S: Copy> TextureSlots<S> {
             .ok_or(GpuError::Unsupported("image slots exhausted"))?;
         write(free as u32)?;
         self.images[free] = true;
+        self.to_clear
+            .retain(|&slot| slot != ClearedSlot::Image(free as u32));
         Ok(free as u32)
     }
 
@@ -838,6 +927,8 @@ impl<S: Copy> TextureSlots<S> {
             .ok_or(GpuError::Unsupported("storage slots exhausted"))?;
         write(free as u32)?;
         self.storage_images[free] = true;
+        self.to_clear
+            .retain(|&slot| slot != ClearedSlot::StorageImage(free as u32));
         Ok(free as u32)
     }
 
@@ -857,7 +948,10 @@ impl<S: Copy> TextureSlots<S> {
         for sampler in self.due(completed) {
             destroy(sampler);
         }
-        self.samplers.acquire(desc, create)
+        let slot = self.samplers.acquire(desc, create)?;
+        self.to_clear
+            .retain(|&cleared| cleared != ClearedSlot::Sampler(slot));
+        Ok(slot)
     }
 
     /// A caller's hold on the slot of a sampler equal to `desc`, shared with
@@ -878,6 +972,8 @@ impl<S: Copy> TextureSlots<S> {
         }
         let slot = self.samplers.acquire(desc, create)?;
         self.held[slot as usize] += 1;
+        self.to_clear
+            .retain(|&cleared| cleared != ClearedSlot::Sampler(slot));
         Ok(slot)
     }
 
@@ -945,13 +1041,18 @@ impl<S: Copy> TextureSlots<S> {
                 SetSlot::Image(index) => {
                     self.images[index as usize] = false;
                     self.freed.push(slot);
+                    self.to_clear.push(ClearedSlot::Image(index));
                 }
                 SetSlot::StorageImage(index) => {
                     self.storage_images[index as usize] = false;
                     self.freed.push(slot);
+                    self.to_clear.push(ClearedSlot::StorageImage(index));
                 }
                 SetSlot::Sampler(slot) | SetSlot::Record(slot) => {
-                    samplers.extend(self.samplers.release(slot))
+                    if let Some(sampler) = self.samplers.release(slot) {
+                        self.to_clear.push(ClearedSlot::Sampler(slot));
+                        samplers.push(sampler);
+                    }
                 }
             }
         }
@@ -962,6 +1063,7 @@ impl<S: Copy> TextureSlots<S> {
     /// once the device is idle.
     pub(crate) fn drain(&mut self) -> Vec<S> {
         self.retired.clear();
+        self.to_clear.clear();
         self.held.iter_mut().for_each(|held| *held = 0);
         self.samplers.drain()
     }

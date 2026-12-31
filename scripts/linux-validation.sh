@@ -349,6 +349,8 @@ GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test 
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test aliased_buffers
 # Live GPU buffer address ranges cover caller buffers, descriptor heaps, placed aliases and imports.
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test buffer_addresses
+# Sampling a freed or never-written fixed-set slot reads zero and keeps the device alive.
+GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test stale_slot
 # The slots `texture_view_slots` answers are the indexes in the heap records
 # shaders read; only a test inside the crate sees the record bytes.
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --lib -- texture_view_slots_are_the_indexes

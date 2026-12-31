@@ -426,7 +426,7 @@ impl VkHost {
         let (due_samplers, set_pending) = if let Some(set) = &self.texture_set {
             let mut set = write_set(set);
             if set.has_retired() {
-                let samplers = set.collect_due_and_scrub(completed);
+                let samplers = set.collect_due_and_scrub(&self.context.device, completed);
                 (samplers, set.has_retired())
             } else {
                 (Vec::new(), false)
@@ -1136,11 +1136,13 @@ impl Drop for VkHost {
         self.markers.destroy(&self.context.device, &self.allocator);
         self.call_marks.destroy(&self.allocator);
         // (RFC 0013 VH2) The scrub holds each heap's mapping: forget them all
-        // before any heap buffer is released below.
+        // before any heap buffer is released below, and overwrite every
+        // occupied fixed-set slot with its harmless descriptor before views,
+        // images, and samplers are destroyed.
         if let Some(set) = self.texture_set.as_mut() {
-            set.get_mut()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .forget_heaps();
+            let set = set.get_mut().unwrap_or_else(|poison| poison.into_inner());
+            set.forget_heaps();
+            set.clear_occupied(&self.context.device);
         }
         let leaked = self
             .buffers
