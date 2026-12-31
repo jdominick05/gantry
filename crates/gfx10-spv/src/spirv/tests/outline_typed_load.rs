@@ -877,3 +877,94 @@ fn a_load_of_one_component_stays_small_when_a_driver_inlines_it() {
     assert!(four[0].0 < 3600, "{four:?}");
     assert!(one[0].0 * 2 < four[0].0, "one {one:?} four {four:?}");
 }
+
+#[test]
+fn atomic_wait_loop_uses_one_component_atomic_helper() {
+    // Wait loop polling a 1-component runtime-format flag with `glc` until it reads 1.
+    let mut words = vec![
+        0xBE88_0380,      // 0: s_mov_b32 s8, 0 (iteration counter)
+        vop1(1, 0, 0x80), // 1: v_mov_b32 v0, 0 (OUT offset)
+        vop1(1, 1, 0x80), // 2: v_mov_b32 v1, 0 (buffer offset)
+        vop1(1, 4, 0x80), // 3: v_mov_b32 v4, 0 (flag)
+    ];
+    // 4..=5: loop: buffer_load_format_x v4, v1, s[4:7], 0 offen glc
+    let mut load = mubuf_format(0, 4, 1, 4, true, false);
+    load[0] |= 1 << 14; // glc
+    words.extend(load);
+    words.extend([
+        0xBF8C_0000, // 6: s_waitcnt vmcnt(0)
+        0x8008_8108, // 7: s_add_u32 s8, s8, 1
+        0xBF09_9008, // 8: s_cmp_ge_u32 s8, 16 (inline 144 = 16)
+        0x850A_80C1, // 9: s_cselect_b32 s10, -1, 0 (timed out?)
+    ]);
+    // 10..=11: v_cmp_eq_u32 s9, 1, v4
+    words.extend([0xD4C2_0009, (260 << 9) | 0x81]);
+    words.extend([
+        0x880A_090A,   // 12: s_or_b32 s10, s10, s9 (done = timed_out | (v4 == 1))
+        0xBF84_FFF6,   // 13: s_cbranch_scc0 loop (word 4: 4 - 14 = -10 = 0xFFF6)
+        vop1(1, 5, 8), // 14: v_mov_b32 v5, s8
+    ]);
+    words.extend(global_store(4, 0, 0)); // flag -> OUT + 0
+    words.extend(global_store(5, 0, 4)); // iters -> OUT + 4
+    words.push(S_ENDPGM);
+
+    let program = build(&words, false);
+    let wait = crate::ir::coherent_wait_loads(&program).expect("wait analysis");
+    assert_eq!(wait.len(), 1, "expected 1 coherent wait load");
+
+    let module = emit_compute(&program, &no_io(), 8, [1, 1, 1]).expect("emit wait 1-comp");
+    validate_vulkan_spirv("rt_load_one_atomic_wait", &module.words);
+
+    let insts = instructions(&module.words);
+    let (rt_fns, d16_fns) = helper_functions_by_sig(&insts);
+    assert_eq!(rt_fns.len(), 1, "expected 1-comp atomic rt_load helper");
+    assert_eq!(d16_fns.len(), 0, "expected no d16 helper");
+    // 1-component helper omits the 2 subword load helpers (6 helpers total).
+    assert_eq!(
+        assert_function_controls("rt_load_one_atomic_wait", &module.words),
+        (1, 6)
+    );
+
+    // Assert the helper chain uses Device+Acquire OpAtomicLoad and no plain
+    // PhysicalStorageBuffer OpLoad.
+    let u32_ty = type_32(&insts, 21);
+    let atomic_loads: Vec<(u32, u32)> = insts
+        .iter()
+        .filter(|(op, _)| *op == OP_ATOMIC_LOAD)
+        .map(|(_, a)| {
+            (
+                u32_constant_value(&insts, u32_ty, a[3]),
+                u32_constant_value(&insts, u32_ty, a[4]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        atomic_loads,
+        vec![(SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE)],
+        "expected Device+Acquire OpAtomicLoad"
+    );
+    assert!(
+        physical_loads(&insts, u32_ty).is_empty(),
+        "1-comp wait load must not emit plain PhysicalStorageBuffer OpLoad"
+    );
+
+    // Verify exact readback and loop exit for 32_UINT (format 20) and 16_UINT
+    // crossing a dword boundary at byte 3 (format 12).
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &1u32.to_le_bytes());
+    eval_spirv(
+        &module.words,
+        &push_with_desc(vsharp(4, 4, (20 << 12) | 4)),
+        &mut mem,
+    );
+    assert_eq!(mem[&OUT], 1, "32_UINT flag");
+    assert_eq!(mem[&(OUT + 4)], 1, "32_UINT iters");
+
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &[0, 0, 0, 1, 0, 0, 0, 0]);
+    let mut desc = vsharp(0, 8, (12 << 12) | 4);
+    desc[0] += 3;
+    eval_spirv(&module.words, &push_with_desc(desc), &mut mem);
+    assert_eq!(mem[&OUT], 1, "16_UINT crossing flag");
+    assert_eq!(mem[&(OUT + 4)], 1, "16_UINT crossing iters");
+}
