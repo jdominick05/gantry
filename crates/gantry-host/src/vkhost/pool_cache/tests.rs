@@ -1,6 +1,7 @@
 //! The rules of the shared pools, on a device that only checks them: it panics
 //! where Vulkan's own rules would be broken.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 
@@ -11,6 +12,9 @@ struct FakeBuffer {
     /// Some list still records or may submit it.
     owned: bool,
     recording: bool,
+    /// Set when recording ends or the buffer is submitted/abandoned; cleared
+    /// only when the whole pool is reset.
+    needs_reset: bool,
     /// The host-timeline value of the submission that ran it; 0 for none.
     pending_until: u64,
 }
@@ -25,6 +29,9 @@ struct Fake {
     issued: AtomicU64,
     completed: AtomicU64,
     fail_allocate: AtomicBool,
+    fail_reset: AtomicBool,
+    allocates: AtomicU32,
+    resets: AtomicU32,
     released: AtomicU32,
 }
 
@@ -41,6 +48,33 @@ impl Fake {
         self.last_name.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// Acquire a lease and claim ownership of a reused spare in the fake
+    /// device (freshly allocated buffers are already marked owned by `allocate`).
+    fn acquire(
+        &self,
+        shared: &SharedPools<u32, u32>,
+        key: PoolKey,
+        completed: u64,
+    ) -> Result<TestLease, &'static str> {
+        let lease = shared.acquire(self, key, completed)?;
+        let mut pools = self.pools();
+        let buffer = pools
+            .get_mut(&lease.pool)
+            .expect("a live pool")
+            .get_mut(&lease.buffer)
+            .expect("a live buffer");
+        if !buffer.owned {
+            assert!(!buffer.recording, "reused a recording buffer");
+            assert!(buffer.pending_until <= completed, "reused a pending buffer");
+            assert!(
+                !buffer.needs_reset,
+                "reused a buffer without resetting its pool"
+            );
+            buffer.owned = true;
+        }
+        Ok(lease)
+    }
+
     /// The pool has one owner: while it records, no other buffer of it does.
     fn record(&self, lease: &TestLease) {
         let mut pools = self.pools();
@@ -51,17 +85,23 @@ impl Fake {
         assert!(!others, "two lists record into one pool");
         let buffer = buffers.get_mut(&lease.buffer).expect("a live buffer");
         assert!(buffer.owned);
+        assert!(
+            !buffer.needs_reset,
+            "recorded into a buffer without resetting its pool"
+        );
         buffer.recording = true;
     }
 
     fn end(&self, lease: &TestLease) {
         let mut pools = self.pools();
-        pools
+        let buffer = pools
             .get_mut(&lease.pool)
             .unwrap()
             .get_mut(&lease.buffer)
-            .unwrap()
-            .recording = false;
+            .unwrap();
+        assert!(buffer.owned);
+        buffer.recording = false;
+        buffer.needs_reset = true;
     }
 
     /// Submit and give the buffer up, as the host does.
@@ -74,9 +114,11 @@ impl Fake {
                 .unwrap()
                 .get_mut(&lease.buffer)
                 .unwrap();
+            assert!(buffer.owned);
             assert!(!buffer.recording);
             buffer.pending_until = value;
             buffer.owned = false;
+            buffer.needs_reset = true;
         }
         shared.finish(lease.id, lease.buffer, value);
         value
@@ -91,8 +133,10 @@ impl Fake {
                 .unwrap()
                 .get_mut(&lease.buffer)
                 .unwrap();
+            assert!(buffer.owned);
             buffer.owned = false;
             buffer.recording = false;
+            buffer.needs_reset = true;
         }
         shared.finish(lease.id, lease.buffer, 0);
     }
@@ -111,6 +155,18 @@ impl Fake {
 
     fn pool_count(&self) -> usize {
         self.pools().len()
+    }
+
+    fn allocates(&self) -> u32 {
+        self.allocates.load(Ordering::Relaxed)
+    }
+
+    fn resets(&self) -> u32 {
+        self.resets.load(Ordering::Relaxed)
+    }
+
+    fn released(&self) -> u32 {
+        self.released.load(Ordering::Relaxed)
     }
 }
 
@@ -140,23 +196,28 @@ impl PoolDevice for Fake {
                 ..FakeBuffer::default()
             },
         );
+        self.allocates.fetch_add(1, Ordering::Relaxed);
         Ok(name)
     }
 
-    fn free(&self, pool: u32, freed: &[u32]) {
+    fn reset(&self, pool: u32, release: bool) -> Result<(), &'static str> {
+        if self.fail_reset.swap(false, Ordering::SeqCst) {
+            return Err("reset failed");
+        }
         let completed = self.completed();
         let mut pools = self.pools();
         let buffers = pools.get_mut(&pool).expect("a live pool");
-        assert!(buffers.values().all(|buffer| !buffer.recording));
-        for name in freed {
-            let buffer = buffers.remove(name).expect("freed once");
-            assert!(!buffer.owned, "freed a buffer its list still has");
-            assert!(buffer.pending_until <= completed, "freed a pending buffer");
+        for buffer in buffers.values_mut() {
+            assert!(!buffer.owned, "reset a pool under a list");
+            assert!(!buffer.recording, "reset a pool while recording");
+            assert!(
+                buffer.pending_until <= completed,
+                "reset a pool with a pending buffer"
+            );
+            buffer.needs_reset = false;
+            buffer.pending_until = 0;
         }
-    }
-
-    fn reset(&self, pool: u32, release: bool) -> Result<(), &'static str> {
-        assert_eq!(self.buffers_of(pool), 0, "reset under a buffer");
+        self.resets.fetch_add(1, Ordering::Relaxed);
         self.released
             .fetch_add(u32::from(release), Ordering::Relaxed);
         Ok(())
@@ -204,7 +265,7 @@ fn stats(shared: &SharedPools<u32, u32>) -> HostMemoryStats {
 
 /// Begin, record and end one list.
 fn recorded(fake: &Fake, shared: &SharedPools<u32, u32>, key: PoolKey, bytes: u64) -> TestLease {
-    let lease = shared.acquire(fake, key, fake.completed()).unwrap();
+    let lease = fake.acquire(shared, key, fake.completed()).unwrap();
     fake.record(&lease);
     fake.end(&lease);
     shared.give_back(lease.id, bytes);
@@ -219,24 +280,66 @@ fn one_pool_serves_the_lists_recorded_one_after_another() {
         fake.submit(&shared, &lease);
     }
     assert_eq!(fake.pool_count(), 1);
+    assert_eq!(fake.allocates(), 100);
     fake.complete(100);
     let last = recorded(&fake, &shared, COPY, 1024);
-    assert_eq!(fake.buffers_of(last.pool), 1);
+    assert_eq!(fake.buffers_of(last.pool), 100);
+    assert_eq!(fake.allocates(), 100);
+    assert_eq!(fake.resets(), 1);
+    assert_eq!(fake.released(), 0);
     let stats = stats(&shared);
     assert_eq!(stats.command_pools_created, 1);
     assert_eq!(stats.command_pools_reused, 100);
     assert_eq!(stats.command_pools_peak, 1);
-    assert_eq!(stats.command_buffers_live, 1);
+    assert_eq!(stats.command_buffers_live, 100);
     assert_eq!(stats.command_buffers_peak, 100);
     assert_eq!(stats.command_lists_recording_peak, 1);
 }
 
 #[test]
+fn existing_buffers_are_reused_after_a_reset_without_allocating_or_releasing() {
+    let (fake, shared) = shared();
+    let first = recorded(&fake, &shared, COPY, 1024);
+    let v1 = fake.submit(&shared, &first);
+    let second = recorded(&fake, &shared, COPY, 1024);
+    assert_eq!(second.pool, first.pool);
+    assert_ne!(second.buffer, first.buffer);
+    let v2 = fake.submit(&shared, &second);
+    assert_eq!(fake.allocates(), 2);
+    assert_eq!(fake.resets(), 0);
+
+    fake.complete(v2.max(v1));
+    let expected: HashSet<u32> = [first.buffer, second.buffer].into_iter().collect();
+
+    // First take resets the pool once and reuses one buffer; the other waits
+    // in `spares`.
+    let third = recorded(&fake, &shared, COPY, 1024);
+    assert_eq!(third.pool, first.pool);
+    assert!(expected.contains(&third.buffer));
+    assert_eq!(fake.allocates(), 2);
+    assert_eq!(fake.resets(), 1);
+    assert_eq!(fake.released(), 0);
+
+    // Second take pulls the remaining spare without resetting or allocating.
+    let fourth = recorded(&fake, &shared, COPY, 1024);
+    assert_eq!(fourth.pool, first.pool);
+    assert!(expected.contains(&fourth.buffer));
+    assert_ne!(fourth.buffer, third.buffer);
+    assert_eq!(fake.allocates(), 2);
+    assert_eq!(fake.resets(), 1);
+    assert_eq!(fake.released(), 0);
+
+    let stats = stats(&shared);
+    assert_eq!(stats.command_buffers_live, 2);
+    assert_eq!(stats.command_buffers_peak, 2);
+}
+
+#[test]
 fn lists_that_record_at_once_have_a_pool_each_and_other_kinds_their_own() {
     let (fake, shared) = shared();
-    let first = shared.acquire(&fake, COPY, 0).unwrap();
-    let second = shared.acquire(&fake, COPY, 0).unwrap();
-    let third = shared.acquire(&fake, COMPUTE, 0).unwrap();
+    let first = fake.acquire(&shared, COPY, 0).unwrap();
+    let second = fake.acquire(&shared, COPY, 0).unwrap();
+    let third = fake.acquire(&shared, COMPUTE, 0).unwrap();
     assert_ne!(first.pool, second.pool);
     assert_ne!(third.pool, first.pool);
     assert_ne!(third.pool, second.pool);
@@ -250,22 +353,37 @@ fn lists_that_record_at_once_have_a_pool_each_and_other_kinds_their_own() {
 }
 
 #[test]
-fn a_buffer_is_freed_by_the_pools_next_owner_and_only_once_it_completed() {
+fn pending_and_owned_buffers_prevent_reset_until_all_complete() {
     let (fake, shared) = shared();
     let first = recorded(&fake, &shared, COPY, 1024);
     let value = fake.submit(&shared, &first);
     let second = recorded(&fake, &shared, COPY, 1024);
     assert_eq!(second.pool, first.pool);
     assert_eq!(fake.buffers_of(first.pool), 2);
+    assert_eq!(fake.resets(), 0);
+
     fake.complete(value);
+    // `second` is still owned, so the pool cannot reset or reuse `first`.
     let third = recorded(&fake, &shared, COPY, 1024);
     assert_eq!(third.pool, first.pool);
-    // The first is gone; the second's list still has it.
-    assert_eq!(fake.buffers_of(first.pool), 2);
+    assert_ne!(third.buffer, first.buffer);
+    assert_ne!(third.buffer, second.buffer);
+    assert_eq!(fake.buffers_of(first.pool), 3);
+    assert_eq!(fake.allocates(), 3);
+    assert_eq!(fake.resets(), 0);
+
     fake.abandon(&shared, &second);
     fake.abandon(&shared, &third);
+    let owned: HashSet<u32> = [first.buffer, second.buffer, third.buffer]
+        .into_iter()
+        .collect();
     let fourth = recorded(&fake, &shared, COPY, 1024);
-    assert_eq!(fake.buffers_of(fourth.pool), 1);
+    assert_eq!(fourth.pool, first.pool);
+    assert!(owned.contains(&fourth.buffer));
+    assert_eq!(fake.buffers_of(fourth.pool), 3);
+    assert_eq!(fake.allocates(), 3);
+    assert_eq!(fake.resets(), 1);
+    assert_eq!(fake.released(), 0);
 }
 
 #[test]
@@ -274,7 +392,7 @@ fn a_list_begun_on_one_thread_is_ended_on_another() {
     let (send, receive) = mpsc::channel::<TestLease>();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let lease = shared.acquire(&fake, COPY, 0).unwrap();
+            let lease = fake.acquire(&shared, COPY, 0).unwrap();
             fake.record(&lease);
             send.send(lease).unwrap();
         });
@@ -312,7 +430,7 @@ fn many_threads_record_submit_and_drop_lists_at_once() {
                     random ^= random >> 7;
                     random ^= random << 17;
                     let key = if random & 1 == 0 { COPY } else { COMPUTE };
-                    let lease = shared.acquire(fake, key, fake.completed()).unwrap();
+                    let lease = fake.acquire(shared, key, fake.completed()).unwrap();
                     fake.record(&lease);
                     std::thread::yield_now();
                     fake.record(&lease);
@@ -400,10 +518,93 @@ fn a_pool_that_never_empties_drains_and_is_reset_once_the_gpu_is_done() {
     fake.complete(value);
     let next = recorded(&fake, &shared, COPY, 1024);
     assert_eq!(next.pool, first.pool);
-    assert_eq!(fake.buffers_of(first.pool), 1);
+    assert_eq!(fake.buffers_of(first.pool), 2);
+    assert_eq!(fake.resets(), 1);
+    assert_eq!(fake.released(), 0);
     let stats = stats(&shared);
     assert_eq!(stats.command_pools_in_flight, 0);
     assert_eq!(stats.command_pools_created, 2);
+}
+
+#[test]
+fn tiny_or_empty_lists_are_bounded_by_min_list_bytes() {
+    let (fake, shared) = shared();
+    let max_per_pool = (POOL_DRAIN_BYTES / POOL_MIN_LIST_BYTES) as usize;
+    let first = recorded(&fake, &shared, COPY, 0);
+    fake.submit(&shared, &first);
+    for _ in 1..max_per_pool {
+        let lease = recorded(&fake, &shared, COPY, 0);
+        assert_eq!(lease.pool, first.pool);
+        fake.submit(&shared, &lease);
+    }
+    assert_eq!(stats(&shared).command_pools_in_flight, 1);
+    let next = recorded(&fake, &shared, COPY, 0);
+    assert_ne!(next.pool, first.pool);
+    assert_eq!(fake.buffers_of(first.pool), max_per_pool);
+}
+
+#[test]
+fn a_pool_with_leftover_spares_still_resets_at_drain_or_discard_bytes() {
+    // Drain threshold: resets `recorded` to 0 even though a spare remains.
+    {
+        let (fake, shared) = shared();
+        let first = recorded(&fake, &shared, COPY, 1024);
+        let second = recorded(&fake, &shared, COPY, 1024);
+        fake.abandon(&shared, &first);
+        fake.abandon(&shared, &second);
+
+        // One reset hands back one buffer and keeps the other as a leftover spare.
+        let third = recorded(&fake, &shared, COPY, POOL_DRAIN_BYTES);
+        assert_eq!(third.pool, first.pool);
+        assert_eq!(fake.resets(), 1);
+        fake.abandon(&shared, &third);
+        assert_eq!(stats(&shared).command_pools_in_flight, 1);
+
+        // Taking it again must reset (clearing `recorded` and reclaiming `third`)
+        // even though a spare is still available.
+        let fourth = recorded(&fake, &shared, COPY, 1024);
+        assert_eq!(fourth.pool, first.pool);
+        assert_eq!(fake.resets(), 2);
+        assert_eq!(fake.released(), 0);
+        assert_eq!(stats(&shared).command_pools_in_flight, 0);
+    }
+
+    // Discard threshold: resets with RELEASE_RESOURCES even with a spare left
+    // and `drain_bytes` set higher than `discard_bytes`.
+    {
+        let (fake, shared) = shared();
+        shared.set_limits(PoolCacheLimits {
+            drain_bytes: POOL_DISCARD_BYTES * 2,
+            ..limits()
+        });
+        let initial: Vec<_> = (0..4)
+            .map(|_| recorded(&fake, &shared, COPY, 1024))
+            .collect();
+        for lease in &initial {
+            fake.abandon(&shared, lease);
+        }
+
+        // First reset keeps 3 spares in the pool.
+        let e = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES / 2);
+        assert_eq!(e.pool, initial[0].pool);
+        assert_eq!(fake.resets(), 1);
+        assert_eq!(fake.released(), 0);
+        fake.abandon(&shared, &e);
+
+        // Below both drain and discard: reuses a spare without resetting.
+        let f = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES / 2);
+        assert_eq!(f.pool, initial[0].pool);
+        assert_eq!(fake.resets(), 1);
+        assert_eq!(fake.released(), 0);
+        fake.abandon(&shared, &f);
+
+        // Spares still remain and `recorded < drain_bytes`, but
+        // `recorded >= discard_bytes` forces a reset with RELEASE_RESOURCES.
+        let g = recorded(&fake, &shared, COPY, 1024);
+        assert_eq!(g.pool, initial[0].pool);
+        assert_eq!(fake.resets(), 2);
+        assert_eq!(fake.released(), 1);
+    }
 }
 
 #[test]
@@ -435,7 +636,7 @@ fn a_burst_of_one_kind_does_not_keep_the_others_out() {
         ..limits()
     });
     let burst: Vec<_> = (0..3)
-        .map(|_| shared.acquire(&fake, COPY, 0).unwrap())
+        .map(|_| fake.acquire(&shared, COPY, 0).unwrap())
         .collect();
     for lease in &burst {
         shared.give_back(lease.id, 0);
@@ -462,7 +663,8 @@ fn the_hosts_own_pool_gives_no_memory_back_when_it_is_reset() {
     fake.abandon(&shared, &large);
     let after = recorded(&fake, &shared, own, 1024);
     assert_eq!(after.pool, small.pool);
-    assert_eq!(fake.released.load(Ordering::Relaxed), 0);
+    assert_eq!(fake.released(), 0);
+    assert_eq!(fake.resets(), 1);
 }
 
 #[test]
@@ -475,21 +677,22 @@ fn a_pool_that_empties_starts_its_count_again() {
         assert_eq!(lease.pool, first.pool);
         fake.abandon(&shared, &lease);
     }
+    assert_eq!(fake.allocates(), 1);
+    assert_eq!(fake.released(), 0);
 }
 
 #[test]
 fn a_pool_that_empties_after_very_much_gives_its_memory_back() {
     let (fake, shared) = shared();
-    let released = || fake.released.load(Ordering::Relaxed);
     let small = recorded(&fake, &shared, COPY, 1024);
     let large = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES - 1);
     assert_eq!(large.pool, small.pool);
-    assert_eq!(released(), 0);
+    assert_eq!(fake.released(), 0);
     fake.abandon(&shared, &small);
     fake.abandon(&shared, &large);
     let after = recorded(&fake, &shared, COPY, 1024);
     assert_eq!(after.pool, small.pool);
-    assert_eq!(released(), 1);
+    assert_eq!(fake.released(), 1);
 }
 
 #[test]
@@ -500,7 +703,7 @@ fn no_more_idle_pools_are_kept_than_the_limit() {
         ..limits()
     });
     let leases: Vec<_> = (0..5)
-        .map(|_| shared.acquire(&fake, COPY, 0).unwrap())
+        .map(|_| fake.acquire(&shared, COPY, 0).unwrap())
         .collect();
     for lease in &leases {
         shared.give_back(lease.id, 0);
@@ -522,7 +725,7 @@ fn a_lost_device_hands_no_pool_out_again_and_keeps_what_lists_still_have() {
     fake.complete(u64::MAX);
     shared.lose(&fake, fake.completed());
     assert_eq!(fake.pool_count(), 1);
-    let next = shared.acquire(&fake, COPY, 0).unwrap();
+    let next = fake.acquire(&shared, COPY, 0).unwrap();
     assert_ne!(next.pool, ready.pool);
     shared.give_back(next.id, 0);
     assert_eq!(stats(&shared).command_pools_cached, 0);
@@ -538,13 +741,53 @@ fn a_failed_allocation_leaves_the_counts_right() {
     let (fake, shared) = shared();
     let ready = recorded(&fake, &shared, COPY, 0);
     fake.fail_allocate.store(true, Ordering::SeqCst);
-    assert_eq!(shared.acquire(&fake, COPY, 0).unwrap_err(), "out of memory");
+    assert_eq!(fake.acquire(&shared, COPY, 0).unwrap_err(), "out of memory");
     let after = stats(&shared);
     assert_eq!(after.command_pools_held, 0);
     assert_eq!(after.command_buffers_live, 1);
     fake.abandon(&shared, &ready);
     shared.reclaim(&fake, 0);
     assert_eq!(fake.pool_count(), 0);
+    assert_eq!(stats(&shared).command_buffers_live, 0);
+}
+
+#[test]
+fn a_failed_reset_retires_the_pool_with_accurate_counts() {
+    // Failure when resetting to reuse a buffer (no leftover spare).
+    {
+        let (fake, shared) = shared();
+        let first = recorded(&fake, &shared, COPY, 1024);
+        fake.abandon(&shared, &first);
+        fake.fail_reset.store(true, Ordering::SeqCst);
+        assert_eq!(fake.acquire(&shared, COPY, 0).unwrap_err(), "reset failed");
+        let after = stats(&shared);
+        assert_eq!(after.command_pools_held, 0);
+        assert_eq!(after.command_pools_in_flight, 1);
+        assert_eq!(after.command_buffers_live, 1);
+        shared.reclaim(&fake, 0);
+        assert_eq!(fake.pool_count(), 0);
+        assert_eq!(stats(&shared).command_buffers_live, 0);
+    }
+
+    // Failure when resetting with a leftover spare already in the pool.
+    {
+        let (fake, shared) = shared();
+        let a = recorded(&fake, &shared, COPY, 1024);
+        let b = recorded(&fake, &shared, COPY, 1024);
+        fake.abandon(&shared, &a);
+        fake.abandon(&shared, &b);
+        let c = recorded(&fake, &shared, COPY, POOL_DRAIN_BYTES);
+        fake.abandon(&shared, &c);
+        fake.fail_reset.store(true, Ordering::SeqCst);
+        assert_eq!(fake.acquire(&shared, COPY, 0).unwrap_err(), "reset failed");
+        let after = stats(&shared);
+        assert_eq!(after.command_pools_held, 0);
+        assert_eq!(after.command_pools_in_flight, 1);
+        assert_eq!(after.command_buffers_live, 2);
+        shared.reclaim(&fake, 0);
+        assert_eq!(fake.pool_count(), 0);
+        assert_eq!(stats(&shared).command_buffers_live, 0);
+    }
 }
 
 #[test]

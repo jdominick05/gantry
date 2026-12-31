@@ -6,33 +6,35 @@
 //! of it and gives the pool back when it ends: while a list records, the pool
 //! is its alone. The buffer stays the list's until a submission runs it, or the
 //! list is reset or destroyed. Then it is only marked finished, with the
-//! host-timeline value it may be freed at, and the pool's next owner frees it.
-//! A host so needs about as many pools as lists it records at once, however
-//! many lists it keeps; that matters where a driver holds megabytes for each
-//! pool.
+//! host-timeline value it may be reset at; once all buffers of the pool are
+//! finished and completed, its next owner resets the pool and reuses them as
+//! spares without allocating again. A host so needs about as many pools as
+//! lists it records at once, however many lists it keeps; that matters where a
+//! driver holds megabytes for each pool.
 //!
 //! What Vulkan asks for this (specification, chapter "Command Buffers"):
 //!
 //! - "Command Buffer Allocation and Management": allocating, beginning,
-//!   recording, ending and freeing a buffer need its pool externally
+//!   recording, ending and resetting a buffer or pool need its pool externally
 //!   synchronised. A pool has one owner at a time here, and the lock of
 //!   [`SharedPools`] passes it from one thread to the next.
-//! - `vkFreeCommandBuffers` in the same section: the buffers being freed must
-//!   not be pending; others of the pool may be. `vkResetCommandPool` needs
-//!   that of all of them, and is used only when none is left.
+//! - `vkResetCommandPool` in the same section: none of the pool's buffers may
+//!   be pending or recording when it runs, and it returns every buffer of the
+//!   pool to the initial state so they can be begun again without
+//!   `vkAllocateCommandBuffers`.
 //! - "Command Buffer Submission": `vkQueueSubmit2` needs the queue and the
 //!   fence externally synchronised, not the pools of the buffers, so a list may
 //!   record into a pool while another buffer of it is submitted.
 //!
-//! What a pool holds is not something Vulkan reports, and freeing a buffer need
-//! not give its memory back to the system, so a reset is what bounds a pool. A
-//! pool that lists take one after the other need never be empty: the last one's
-//! buffer is still to run when the next one begins. So a pool that has recorded
-//! [`POOL_DRAIN_BYTES`] since it was last empty drains: no list takes it until
-//! the GPU has finished all of it, and then it is reset and used again. A pool
-//! that a very long list grew is destroyed once nothing of it is left, and one
-//! that empties after having recorded as much over several lists is reset with
-//! `RELEASE_RESOURCES`.
+//! What a pool holds is not something Vulkan reports, so a reset is what bounds
+//! a pool. A pool that lists take one after the other need never be ready to
+//! reset: the last one's buffer is still to run when the next one begins. So a
+//! pool that has charged [`POOL_DRAIN_BYTES`] since its last reset (with at
+//! least [`POOL_MIN_LIST_BYTES`] per list so tiny or empty lists are bounded
+//! too) drains: no list takes it until the GPU has finished all of it, and then
+//! it is reset and used again. A pool that a very long list grew is destroyed
+//! once nothing of it is left, and one that resets after having charged as much
+//! over several lists is reset with `RELEASE_RESOURCES`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,9 +56,13 @@ pub(crate) const POOL_BASE_BYTES: u64 = 2 * 1024 * 1024;
 /// more.
 pub(crate) const POOL_DISCARD_BYTES: u64 = 4 * POOL_BASE_BYTES;
 
-/// The same for all the lists a pool has taken since it was last empty at which
-/// it takes no more until it is empty again.
+/// The same for all the lists a pool has taken since it was last reset at which
+/// it takes no more until all of its buffers are done.
 pub(crate) const POOL_DRAIN_BYTES: u64 = 2 * POOL_BASE_BYTES;
+
+/// Minimum bytes charged per list for drain/reset accounting so a pool holding
+/// many tiny or empty lists still reaches [`POOL_DRAIN_BYTES`] and resets.
+pub(crate) const POOL_MIN_LIST_BYTES: u64 = 16 * 1024;
 
 /// Estimated command-stream bytes per recorded command for memory bounding.
 pub(crate) const CMD_BASE_BYTES: u64 = 256;
@@ -96,6 +102,8 @@ pub(crate) struct PoolCacheLimits {
     pub(crate) discard_bytes: u64,
     /// [`POOL_DRAIN_BYTES`].
     pub(crate) drain_bytes: u64,
+    /// [`POOL_MIN_LIST_BYTES`].
+    pub(crate) min_list_bytes: u64,
 }
 
 impl PoolCacheLimits {
@@ -149,6 +157,7 @@ impl PoolCacheLimits {
             max_total_pools,
             discard_bytes: POOL_DISCARD_BYTES,
             drain_bytes: POOL_DRAIN_BYTES,
+            min_list_bytes: POOL_MIN_LIST_BYTES,
         }
     }
 }
@@ -163,10 +172,8 @@ pub(crate) trait PoolDevice {
     fn create_pool(&self, family: u32) -> Result<Self::Pool, Self::Error>;
     /// One primary command buffer of `pool`.
     fn allocate(&self, pool: Self::Pool) -> Result<Self::Buffer, Self::Error>;
-    /// Free buffers of `pool`, none of which is pending.
-    fn free(&self, pool: Self::Pool, buffers: &[Self::Buffer]);
-    /// Reset `pool`, which has no buffer left, and give its memory back if
-    /// `release`.
+    /// Reset `pool`, which has no pending or owned buffer left, returning its
+    /// buffers to the initial state, and give its memory back if `release`.
     fn reset(&self, pool: Self::Pool, release: bool) -> Result<(), Self::Error>;
     /// Destroy `pool` and with it every buffer of it, none of which is pending.
     fn destroy_pool(&self, pool: Self::Pool);
@@ -176,8 +183,9 @@ pub(crate) trait PoolDevice {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct PoolId(u64);
 
-/// A pool that is the caller's until [`SharedPools::give_back`], and one new
-/// buffer of it that is the caller's until [`SharedPools::finish`].
+/// A pool that is the caller's until [`SharedPools::give_back`], and one buffer
+/// of it (reused from a reset spare or newly allocated) in the initial state
+/// that is the caller's until [`SharedPools::finish`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Lease<P, B> {
     pub(crate) id: PoolId,
@@ -188,13 +196,17 @@ pub(crate) struct Lease<P, B> {
 struct Pool<P, B> {
     raw: P,
     key: PoolKey,
-    /// Buffers allocated from it and not freed.
+    /// Buffers allocated from it: each is either owned by a list, in
+    /// `finished`, or in `spares`.
     buffers: usize,
     /// Those of them that nobody records or submits again, each with the
-    /// host-timeline value it may be freed at.
+    /// host-timeline value it may be reset at.
     finished: Vec<(u64, B)>,
+    /// Buffers already reset to Vulkan's initial state and ready to reuse
+    /// without calling `allocate`.
+    spares: Vec<B>,
     held: bool,
-    /// Recorded-stream estimate of every list since the pool was last empty.
+    /// Recorded-stream estimate charged across lists since the last reset.
     recorded: u64,
 }
 
@@ -202,7 +214,7 @@ impl<P, B> Pool<P, B> {
     /// Whether no buffer is left that a list still has or the GPU may run.
     fn is_done(&self, completed: u64) -> bool {
         !self.held
-            && self.finished.len() == self.buffers
+            && self.spares.len() + self.finished.len() == self.buffers
             && self.finished.iter().all(|&(value, _)| value <= completed)
     }
 }
@@ -211,8 +223,9 @@ impl<P, B> Pool<P, B> {
 struct Taken<P, B> {
     id: PoolId,
     raw: P,
-    free: Vec<B>,
-    /// Set when no buffer is left: whether the reset gives the memory back.
+    /// A spare buffer already in initial state (after `reset`, if any).
+    reused: Option<B>,
+    /// Set when the pool is reset first: whether the reset gives memory back.
     reset: Option<bool>,
 }
 
@@ -240,16 +253,15 @@ struct Set<P, B> {
 impl<P: Copy, B: Copy> Set<P, B> {
     fn note_taken(&mut self, key: PoolKey) {
         self.held += 1;
-        self.buffers += 1;
-        self.peak_buffers = self.peak_buffers.max(self.buffers);
         if matches!(key, PoolKey::List { .. }) {
             self.recording_lists += 1;
             self.peak_recording_lists = self.peak_recording_lists.max(self.recording_lists);
         }
     }
 
-    /// Take the idle pool of `key` given back last, with the finished buffers
-    /// that have completed by `completed`.
+    /// Take the idle pool of `key` given back last, resetting it when all of
+    /// its buffers are complete and either no spare is left or its cumulative
+    /// charge reached the drain/discard threshold.
     fn take(&mut self, key: PoolKey, completed: u64) -> Option<Taken<P, B>> {
         if self.lost {
             return None;
@@ -257,31 +269,36 @@ impl<P: Copy, B: Copy> Set<P, B> {
         self.settle_drained(completed);
         let id = self.idle.get_mut(&key)?.pop()?;
         let pool = self.pools.get_mut(&id).expect("an idle pool is in the set");
-        let mut free = Vec::new();
-        pool.finished.retain(|&(value, buffer)| {
-            let done = value <= completed;
-            if done {
-                free.push(buffer);
-            }
-            !done
-        });
-        pool.buffers -= free.len();
         // The host takes its own pools while it holds locks, so their reset
         // gives nothing back; they record barriers only.
-        let large = self.limits.discard_bytes;
         let own = matches!(key, PoolKey::Internal { .. });
-        let reset =
-            (pool.buffers == 0).then(|| std::mem::take(&mut pool.recorded) >= large && !own);
-        pool.buffers += 1;
+        let should_reset = pool.is_done(completed)
+            && !pool.finished.is_empty()
+            && (pool.spares.is_empty()
+                || pool.recorded >= self.limits.drain_bytes
+                || pool.recorded >= self.limits.discard_bytes);
+        let reset = if should_reset {
+            let release = std::mem::take(&mut pool.recorded) >= self.limits.discard_bytes && !own;
+            pool.spares
+                .extend(pool.finished.drain(..).map(|(_, buffer)| buffer));
+            Some(release)
+        } else {
+            None
+        };
+        let reused = pool.spares.pop();
+        if reused.is_none() {
+            pool.buffers += 1;
+            self.buffers += 1;
+            self.peak_buffers = self.peak_buffers.max(self.buffers);
+        }
         pool.held = true;
         let raw = pool.raw;
-        self.buffers -= free.len();
         self.reused += 1;
         self.note_taken(key);
         Some(Taken {
             id,
             raw,
-            free,
+            reused,
             reset,
         })
     }
@@ -294,10 +311,13 @@ impl<P: Copy, B: Copy> Set<P, B> {
             key,
             buffers: 1,
             finished: Vec::new(),
+            spares: Vec::new(),
             held: true,
             recorded: 0,
         };
         self.pools.insert(id, pool);
+        self.buffers += 1;
+        self.peak_buffers = self.peak_buffers.max(self.buffers);
         self.created += 1;
         self.peak_pools = self.peak_pools.max(self.pools.len());
         self.note_taken(key);
@@ -314,7 +334,8 @@ impl<P: Copy, B: Copy> Set<P, B> {
         };
         debug_assert!(pool.held);
         pool.held = false;
-        pool.recorded = pool.recorded.saturating_add(recorded);
+        let charge = recorded.max(limits.min_list_bytes);
+        pool.recorded = pool.recorded.saturating_add(charge);
         let (key, drains) = (pool.key, pool.recorded >= limits.drain_bytes);
         self.held -= 1;
         if matches!(key, PoolKey::List { .. }) {
@@ -422,8 +443,9 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
         self.waiting.store(waiting, Ordering::Release);
     }
 
-    /// An idle pool of `key`, or a new one, and a new buffer of it. `completed`
-    /// is a host-timeline value the GPU has reached.
+    /// An idle pool of `key`, or a new one, and a buffer of it (reused or newly
+    /// allocated) in the initial state. `completed` is a host-timeline value
+    /// the GPU has reached.
     pub(crate) fn acquire<D>(
         &self,
         device: &D,
@@ -439,29 +461,40 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
             self.publish_waiting(&set);
             taken
         };
-        let (id, pool, ready) = match taken {
+        let (id, pool, ready, reused) = match taken {
             Some(taken) => {
-                if !taken.free.is_empty() {
-                    device.free(taken.raw, &taken.free);
-                }
                 let ready = taken
                     .reset
                     .map_or(Ok(()), |release| device.reset(taken.raw, release));
-                (taken.id, taken.raw, ready)
+                (taken.id, taken.raw, ready, taken.reused)
             }
             None => {
                 let pool = device.create_pool(key.family())?;
-                (self.lock().add(key, pool), pool, Ok(()))
+                (self.lock().add(key, pool), pool, Ok(()), None)
             }
         };
-        match ready.and_then(|()| device.allocate(pool)) {
+        let buffer = match ready {
+            Ok(()) => match reused {
+                Some(buffer) => Ok(buffer),
+                None => device.allocate(pool),
+            },
+            Err(error) => Err(error),
+        };
+        match buffer {
             Ok(buffer) => Ok(Lease { id, pool, buffer }),
             Err(error) => {
-                // The buffer counted for the caller was never made.
                 let mut set = self.lock();
                 if let Some(entry) = set.pools.get_mut(&id) {
-                    entry.buffers -= 1;
-                    set.buffers -= 1;
+                    if let Some(buffer) = reused {
+                        // Reset failed: keep the completed spare accounted for
+                        // in `finished` so `is_done` stays true and `reclaim`
+                        // destroys the retired pool.
+                        entry.finished.push((0, buffer));
+                    } else {
+                        // The fresh buffer counted for the caller was never made.
+                        entry.buffers -= 1;
+                        set.buffers -= 1;
+                    }
                 }
                 set.give_back(id, 0, true);
                 self.publish_waiting(&set);
@@ -478,8 +511,8 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
         self.publish_waiting(&set);
     }
 
-    /// Nobody records or submits `buffer` again. It is freed once the GPU has
-    /// reached `value`; 0 for one that was never submitted.
+    /// Nobody records or submits `buffer` again. It may be reset and reused
+    /// once the GPU has reached `value`; 0 for one that was never submitted.
     pub(crate) fn finish(&self, id: PoolId, buffer: B, value: u64) {
         if let Some(pool) = self.lock().pools.get_mut(&id) {
             pool.finished.push((value, buffer));
