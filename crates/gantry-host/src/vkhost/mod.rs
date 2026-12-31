@@ -819,11 +819,6 @@ impl VkHost {
         // Tile pools take the memory type a sparse image asks for, so reserved
         // textures exist only where such an image and type are found.
         let sparse_memory_type = sparse::memory_type(&context, &allocator);
-        let empty_range = empty_range::EmptyRange::new(&context, v13.max_buffer_size);
-        eprintln!(
-            "[gantry-host] empty address range: {:?}",
-            empty_range.as_ref().map(|range| range.high())
-        );
         features.sparse_textures =
             sparse_memory_type.is_some() && context.features.residency_non_resident_strict;
         features.view_component_mapping = context
@@ -1034,6 +1029,11 @@ impl VkHost {
             descriptor_buffer.is_some(),
             &context,
             markers.is_on(),
+        );
+        let empty_range = empty_range::EmptyRange::new(&context, v13.max_buffer_size);
+        eprintln!(
+            "[gantry-host] empty address range: {:?}",
+            empty_range.as_ref().map(|range| range.high())
         );
         Ok(Self {
             adapter,
