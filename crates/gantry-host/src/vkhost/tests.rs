@@ -773,10 +773,12 @@ fn registry_reuses_freed_slots_from_free_stack_and_skips_retired() {
     assert_eq!(registry.get(d).err(), Some(GpuError::InvalidHandle));
     assert_eq!(registry.get(b).err(), Some(GpuError::InvalidHandle));
 
-    // `remove_matching` pushes reusable freed slots and skips `u32::MAX`-retired slots.
+    // `remove` pushes a reusable freed slot and skips a `u32::MAX`-retired one.
     registry.retire_slot_for_test(c.index());
-    let removed = registry.remove_matching(|&v| v == 1 || v == 3);
-    assert_eq!(removed, vec![1, 3]);
+    assert_eq!(registry.remove(a), Some(1));
+    let retired: Vec<_> = registry.iter().map(|(id, _)| id).collect();
+    let c_now = retired.into_iter().find(|id| id.index() == c.index());
+    assert_eq!(c_now.and_then(|id| registry.remove(id)), Some(3));
     let reused_a = registry.insert(10);
     assert_eq!(reused_a.index(), a.index());
     assert_eq!(reused_a.generation(), a.generation() + 1);
