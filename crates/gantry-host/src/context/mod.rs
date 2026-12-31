@@ -115,6 +115,9 @@ pub struct Context {
     /// command list: only when `GANTRY_SUBMIT_MARKERS` is `calls`.
     pub submit_markers_calls: bool,
     debug: Option<DebugUtils>,
+    /// Whether `GANTRY_ADDRESS_REPORT` did not opt out of address binding
+    /// diagnostics.
+    pub(crate) address_report_wanted: bool,
     /// The driver's reports of bound device address ranges, where it gives them.
     pub(crate) address_report: Option<address_report::AddressReport>,
 }

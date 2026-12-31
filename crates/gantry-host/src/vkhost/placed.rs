@@ -689,6 +689,7 @@ impl super::VkHost {
             allocation: None,
             placed_heap: Some(backing),
             req_size: None,
+            cached_address: None,
         };
         let state = bound
             .map_err(|err| self.map_vk_error("create_placed_texture", err))

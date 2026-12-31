@@ -2,10 +2,12 @@
 //! store so that the report on a lost device can say what a fault address belonged to: a
 //! buffer, an image, a memory object or something of the driver's own, live or gone.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
+
+use gantry_host_api::loss::ImageAddressVerification;
 
 /// Unbinds remembered.
 const RELEASED_KEPT: usize = 32 * 1024;
@@ -63,6 +65,17 @@ struct Store {
     /// Unbinds of a range not known to be bound.
     unmatched: u64,
     left_out: u64,
+}
+
+/// Outcome of [`AddressLog::try_verify_memory_addresses`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryVerifyOutcome {
+    /// Scan completed within the deadline.
+    Verified(ImageAddressVerification),
+    /// The address-log mutex was contended.
+    Contended,
+    /// The time budget expired while scanning live bindings.
+    TimedOut,
 }
 
 #[derive(Default)]
@@ -227,6 +240,58 @@ impl AddressLog {
         }
         lines
     }
+
+    /// Cross-check decoded image addresses against live `VK_OBJECT_TYPE_DEVICE_MEMORY`
+    /// bindings without blocking.
+    ///
+    /// Each `(memory_handle, decoded_addr)` pair whose `memory_handle` has at
+    /// least one live binding in this log is counted as `inside` if
+    /// `decoded_addr` lies within `[base, base + size)` of any live binding for
+    /// that memory object, or `outside` otherwise. Memory handles unknown to
+    /// the binding report are skipped. Distinguishes mutex contention
+    /// ([`MemoryVerifyOutcome::Contended`]) from deadline expiry
+    /// ([`MemoryVerifyOutcome::TimedOut`]).
+    pub(crate) fn try_verify_memory_addresses(
+        &self,
+        checks: &[(u64, u64)],
+        deadline: Instant,
+    ) -> MemoryVerifyOutcome {
+        const VK_OBJECT_TYPE_DEVICE_MEMORY: i32 = 8;
+        if checks.is_empty() {
+            return MemoryVerifyOutcome::Verified(ImageAddressVerification::default());
+        }
+        let store = match self.store.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
+            Err(TryLockError::WouldBlock) => return MemoryVerifyOutcome::Contended,
+        };
+        let needed: HashSet<u64> = checks.iter().map(|&(mem, _)| mem).collect();
+        let mut by_mem: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+        for (idx, b) in store.live.values().enumerate() {
+            if idx & 4095 == 0 && Instant::now() >= deadline {
+                return MemoryVerifyOutcome::TimedOut;
+            }
+            if b.object_type == VK_OBJECT_TYPE_DEVICE_MEMORY && needed.contains(&b.handle) {
+                by_mem.entry(b.handle).or_default().push((b.base, b.size));
+            }
+        }
+        let mut inside = 0u64;
+        let mut outside = 0u64;
+        for &(mem, addr) in checks {
+            let Some(ranges) = by_mem.get(&mem) else {
+                continue;
+            };
+            if ranges
+                .iter()
+                .any(|&(base, size)| addr >= base && addr - base < size)
+            {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        MemoryVerifyOutcome::Verified(ImageAddressVerification::from_counts(inside, outside))
+    }
 }
 
 /// The object types that have device memory behind them, by name.
@@ -380,5 +445,63 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(lines.len(), 1, "the first has left the ring: {lines:?}");
+    }
+
+    #[test]
+    fn memory_verification_cross_checks_live_bindings_and_95_percent_rule() {
+        let log = AddressLog::default();
+        let mem_binding = |base: u64, size: u64, handle: u64| Binding {
+            base,
+            size,
+            object_type: 8, // VK_OBJECT_TYPE_DEVICE_MEMORY
+            handle,
+            internal: false,
+        };
+        log.bound(mem_binding(0x1_0000_0000, 0x100_0000, 100));
+        log.bound(mem_binding(0x2_0000_0000, 0x100_0000, 200));
+        // A freed memory object must not be matched as live.
+        log.bound(mem_binding(0x3_0000_0000, 0x100_0000, 300));
+        log.unbound(mem_binding(0x3_0000_0000, 0x100_0000, 300));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+
+        // 19 inside + 1 outside = 95% -> reliable; unknown/freed handles ignored.
+        let mut checks: Vec<(u64, u64)> =
+            (0..19).map(|i| (100, 0x1_0000_0000 + i * 0x1000)).collect();
+        checks.push((200, 0x2_0100_0000)); // just past end -> outside
+        checks.push((300, 0x3_0000_1000)); // unbound -> not counted
+        checks.push((999, 0x9_0000_0000)); // unknown -> not counted
+
+        let MemoryVerifyOutcome::Verified(v) = log.try_verify_memory_addresses(&checks, deadline)
+        else {
+            panic!("expected Verified");
+        };
+        assert_eq!((v.checked, v.inside, v.outside), (20, 19, 1));
+        assert!(!v.unreliable);
+
+        // Add one more outside -> 19/21 (~90.5%) -> unreliable.
+        checks.push((200, 0x1_FFFF_FF00));
+        let MemoryVerifyOutcome::Verified(v2) = log.try_verify_memory_addresses(&checks, deadline)
+        else {
+            panic!("expected Verified");
+        };
+        assert_eq!((v2.checked, v2.inside, v2.outside), (21, 19, 2));
+        assert!(v2.unreliable);
+
+        // Expired deadline reports TimedOut, not Contended.
+        let expired = Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        assert_eq!(
+            log.try_verify_memory_addresses(&checks, expired),
+            MemoryVerifyOutcome::TimedOut
+        );
+
+        // Contended lock reports Contended without blocking.
+        let _held = log.store();
+        assert_eq!(
+            log.try_verify_memory_addresses(&checks, deadline),
+            MemoryVerifyOutcome::Contended
+        );
     }
 }

@@ -1897,6 +1897,24 @@ impl<I, V> TextureTable<I, V> {
         self.textures.get(texture)
     }
 
+    pub(crate) fn get_mut(&mut self, texture: TextureId) -> GpuResult<&mut Texture<I>> {
+        self.textures.get_mut(texture)
+    }
+
+    /// Iterate over every live texture `(id, &Texture<I>)`.
+    pub(crate) fn iter_textures(&self) -> impl Iterator<Item = (TextureId, &Texture<I>)> + '_ {
+        self.textures.iter()
+    }
+
+    /// Iterate over every live view `(id, &TextureViewDesc, &V)`.
+    pub(crate) fn iter_views(
+        &self,
+    ) -> impl Iterator<Item = (TextureViewId, &TextureViewDesc, &V)> + '_ {
+        self.views
+            .iter()
+            .map(|(id, view)| (id, &view.desc, &view.payload))
+    }
+
     /// The queued initial transition of `texture` was submitted as
     /// host-timeline `ready`. A destroyed texture is left alone.
     pub(crate) fn set_ready(&mut self, texture: TextureId, ready: u64) {

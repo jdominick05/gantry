@@ -1397,4 +1397,18 @@ pub trait HostGpu: Send + Sync {
             Err(crate::GpuError::Unsupported("view component mapping"))
         }
     }
+
+    // ── image address diagnostics ────────────────────────────────────────────
+
+    /// GPU virtual address ranges of live images and recently destroyed images,
+    /// for post-loss fault address attribution.
+    ///
+    /// Intended for the device-loss reporting path rather than per-frame
+    /// polling. The default implementation reports
+    /// [`ImageAddressRanges::Unavailable`](crate::loss::ImageAddressRanges::Unavailable).
+    fn image_address_ranges(&self) -> crate::loss::ImageAddressRanges {
+        crate::loss::ImageAddressRanges::Unavailable {
+            reason: "unavailable".to_owned(),
+        }
+    }
 }

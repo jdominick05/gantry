@@ -462,6 +462,7 @@ fn swapchain_release_images_destroys_auxiliary_views_and_returns_slots_to_baseli
             allocation: None,
             placed_heap: None,
             req_size: None,
+            cached_address: None,
         },
     );
     swap_ids.push(a8_tex);
@@ -551,6 +552,7 @@ fn swapchain_release_images_destroys_auxiliary_views_and_returns_slots_to_baseli
                 allocation: None,
                 placed_heap: None,
                 req_size: None,
+                cached_address: None,
             },
         );
         swap_ids.push(r64_tex);
@@ -2183,6 +2185,7 @@ fn detach_swapchain_images_invalidates_lists_and_defers_views_and_slots_until_id
             allocation: None,
             placed_heap: None,
             req_size: None,
+            cached_address: None,
         },
     );
     let swap_view = host

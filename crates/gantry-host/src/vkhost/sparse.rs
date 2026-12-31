@@ -258,6 +258,11 @@ impl SparseState {
             }
         }
     }
+
+    /// Number of bound and unbound tiles for a live reserved texture.
+    pub(super) fn tile_counts(&self, texture: TextureId) -> Option<(u64, u64)> {
+        self.table.texture_tile_counts(texture)
+    }
 }
 
 impl VkHost {
@@ -410,7 +415,9 @@ impl VkHost {
             sparse: Some(SparseTexture {
                 metadata: metadata.into_iter().map(|bind| bind.allocation).collect(),
                 bind_gate: 0,
+                size: reserved.bytes,
             }),
+            cached_address: None,
         };
         // The specification caps the address space of all sparse resources.
         let limit = unsafe {

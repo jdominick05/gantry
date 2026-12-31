@@ -865,6 +865,7 @@ impl VkHost {
             placed_heap: None,
             req_size: None,
             sparse: None,
+            cached_address: None,
         };
         let state = bound
             .map_err(|err| self.map_vk_error("create_texture", err))
@@ -915,16 +916,33 @@ impl VkHost {
         let last = submission.timeline.value();
         let bind_gate = self.forget_reserved_texture(texture, last);
         let completed = self.completed(&submission);
+        let mut destroyed_record = None;
         let retired = {
             let mut textures = self.textures_write();
+            let track = self.track_destroyed_images;
             let out = textures.retire_at(texture, last, |image| {
                 if let (Some(sparse), Some(bind)) = (image.sparse.as_mut(), bind_gate) {
                     sparse.bind_gate = bind;
+                }
+                if track {
+                    if let Some(cached) = image.cached_address {
+                        let size = image
+                            .req_size
+                            .or_else(|| image.sparse.as_ref().map(|s| s.size))
+                            .unwrap_or(0);
+                        if size > 0 {
+                            destroyed_record = Some((size, cached));
+                        }
+                    }
                 }
             });
             self.bump_destroy_epoch();
             out
         };
+        if let Some((size, cached)) = destroyed_record {
+            self.destroyed_images
+                .record(texture, size, cached.address, cached.exact_start, last);
+        }
         if let Some((gate, views)) = retired {
             let slots: Vec<SetSlot> = views.iter().flat_map(VkView::slots).collect();
             // Retire the image (in `textures.retired`), its views, and their

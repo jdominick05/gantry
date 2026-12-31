@@ -10,6 +10,7 @@ use gantry_host_api::resource::{BufferDesc, BufferUsage, MemoryClass};
 use gantry_host_api::{GpuError, GpuResult};
 
 use super::heaps::max_heap_slots;
+use super::image_addresses::format_image_fault_lines;
 use super::loss::{
     format_loss_report, format_other_thread_reporting, null_fault_line, LOSS_REPORT_WAIT_TIMEOUT,
 };
@@ -419,6 +420,10 @@ impl VkHost {
 
     fn log_fault_addresses(&self, addrs: &[vk::DeviceFaultAddressInfoEXT]) {
         let buffers = self.try_buffers_read_bounded();
+        let image_ranges = addrs
+            .iter()
+            .any(|info| info.reported_address != 0)
+            .then(|| self.image_address_ranges_now());
         for (i, info) in addrs.iter().enumerate() {
             let addr = info.reported_address;
             if addr == 0 {
@@ -434,6 +439,11 @@ impl VkHost {
             }
             if let Some(report) = &self.context.address_report {
                 for line in report.log().lines(i, addr) {
+                    eprintln!("{line}");
+                }
+            }
+            if let Some(ranges) = &image_ranges {
+                for line in format_image_fault_lines(i, addr, ranges) {
                     eprintln!("{line}");
                 }
             }

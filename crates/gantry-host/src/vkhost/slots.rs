@@ -231,8 +231,10 @@ impl VkHost {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         };
         let image_view = self.slot_image_view(&mut textures, view)?;
-        let slot =
-            write_set(set).write_image(&self.context.device, image_view, layout, completed)?;
+        let mut set_guard = write_set(set);
+        let slot = set_guard.write_image(&self.context.device, image_view, layout, completed)?;
+        self.cache_address_from_bound_slot(&mut textures, &set_guard, desc, slot, false);
+        drop(set_guard);
         textures.view_payload_mut(view)?.slot = Some(slot);
         Ok(slot)
     }
@@ -274,8 +276,10 @@ impl VkHost {
         // Storage slots always use the identity view (`A8Unorm` fallback does
         // not support `unordered_access`).
         let image_view = payload.view;
-        let slot =
-            write_set(set).write_storage_image(&self.context.device, image_view, completed)?;
+        let mut set_guard = write_set(set);
+        let slot = set_guard.write_storage_image(&self.context.device, image_view, completed)?;
+        self.cache_address_from_bound_slot(&mut textures, &set_guard, desc, slot, true);
+        drop(set_guard);
         textures.view_payload_mut(view)?.storage_slot = Some(slot);
         Ok(slot)
     }

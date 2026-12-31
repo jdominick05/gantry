@@ -207,6 +207,14 @@ impl<K, T> Registry<K, T> {
             .ok_or(GpuError::InvalidHandle)
     }
 
+    /// Iterate over every live `(id, &value)` pair in slot order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Id<K>, &T)> + '_ {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            let value = slot.value.as_ref()?;
+            Some((Id::new(index as u32, slot.generation), value))
+        })
+    }
+
     pub(crate) fn remove(&mut self, id: Id<K>) -> Option<T> {
         let index = id.index();
         let slot = self.slot_mut(id)?;

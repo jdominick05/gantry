@@ -143,6 +143,58 @@ impl DescriptorBuffer {
         unsafe { self.loader.get_descriptor(info, out) };
     }
 
+    /// Encode a sampled or storage image descriptor for `view` using host-only
+    /// `vkGetDescriptorEXT` (allowed on a lost device per Vulkan spec),
+    /// returning the leading 32 bytes on the stack without heap allocation for
+    /// descriptor sizes up to 256 bytes.
+    pub(crate) fn encode_image_view(
+        &self,
+        view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+        storage: bool,
+    ) -> Option<[u8; 32]> {
+        if view == vk::ImageView::null() {
+            return None;
+        }
+        let (ty, len) = if storage {
+            (vk::DescriptorType::STORAGE_IMAGE, self.sizes.storage_image)
+        } else {
+            (vk::DescriptorType::SAMPLED_IMAGE, self.sizes.sampled_image)
+        };
+        let len = usize::try_from(len).ok()?;
+        if len < 32 {
+            return None;
+        }
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(image_layout);
+        let data = if storage {
+            vk::DescriptorDataEXT {
+                p_storage_image: &image_info,
+            }
+        } else {
+            vk::DescriptorDataEXT {
+                p_sampled_image: &image_info,
+            }
+        };
+        let info = vk::DescriptorGetInfoEXT {
+            ty,
+            data,
+            ..Default::default()
+        };
+        let mut prefix = [0u8; 32];
+        let mut stack = [0u8; 256];
+        if len <= stack.len() {
+            self.encode(&info, &mut stack[..len]);
+            prefix.copy_from_slice(&stack[..32]);
+        } else {
+            let mut bytes = vec![0u8; len];
+            self.encode(&info, &mut bytes);
+            prefix.copy_from_slice(&bytes[..32]);
+        }
+        Some(prefix)
+    }
+
     pub(crate) fn bind(
         &self,
         cmd: vk::CommandBuffer,
@@ -375,6 +427,34 @@ impl Heap {
 
     pub fn destroy(self, allocator: &Allocator) {
         allocator.destroy_buffer(self.buffer);
+    }
+
+    /// Read the leading 32 bytes of already-written descriptor `(set, binding, slot)`
+    /// from the host-visible descriptor heap onto the stack without making any
+    /// Vulkan call or heap allocation.
+    pub(crate) fn read_descriptor_prefix(
+        &self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        slot: u32,
+        kind: BindingKind,
+    ) -> Option<[u8; 32]> {
+        let len = descriptor_buffer.sizes.size_of(kind);
+        if len < 32 {
+            return None;
+        }
+        let set_offset = self.set_offset(set).ok()?;
+        let binding_offset =
+            checked_binding_offset(&self.bindings, binding, kind, len, self.layout_size, slot)
+                .ok()?;
+        let offset = usize::try_from(set_offset.checked_add(binding_offset)?).ok()?;
+        let base = self.buffer.mapped()?;
+        let mut prefix = [0u8; 32];
+        // SAFETY: `set_offset` and `checked_binding_offset` guarantee
+        // `offset..offset + len` (with `len >= 32`) lies inside the mapped heap.
+        unsafe { std::ptr::copy_nonoverlapping(base.add(offset), prefix.as_mut_ptr(), 32) };
+        Some(prefix)
     }
 
     fn write_descriptor(
@@ -685,6 +765,36 @@ impl FixedTextureSet {
 
     pub fn uses_descriptor_buffer(&self) -> bool {
         self.path == TextureBindingPath::DescriptorBuffer
+    }
+
+    /// Read the leading 32 bytes of `SAMPLED_IMAGE` descriptor `slot` from the
+    /// descriptor-buffer heap onto the stack, or `None` on the legacy backend.
+    pub(crate) fn read_sampled_image_prefix(&self, slot: u32) -> Option<[u8; 32]> {
+        match &self.backend {
+            FixedSetBackend::DescriptorBuffer { loader, heap, .. } => heap.read_descriptor_prefix(
+                loader,
+                0,
+                TextureReflection::IMAGE_BINDING,
+                slot,
+                BindingKind::SampledImage,
+            ),
+            FixedSetBackend::Legacy { .. } => None,
+        }
+    }
+
+    /// Read the leading 32 bytes of `STORAGE_IMAGE` descriptor `slot` from the
+    /// descriptor-buffer heap onto the stack, or `None` on the legacy backend.
+    pub(crate) fn read_storage_image_prefix(&self, slot: u32) -> Option<[u8; 32]> {
+        match &self.backend {
+            FixedSetBackend::DescriptorBuffer { loader, heap, .. } => heap.read_descriptor_prefix(
+                loader,
+                0,
+                TextureReflection::STORAGE_IMAGE_BINDING,
+                slot,
+                BindingKind::StorageImage,
+            ),
+            FixedSetBackend::Legacy { .. } => None,
+        }
     }
 
     pub fn write_sampled_image(
