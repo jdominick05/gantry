@@ -519,8 +519,34 @@ Device memory scope), whatever its count:
 - elsewhere it is `OpMemoryBarrier` with semantics `0x848`, in the block where
   the wait stands. A mesh program also keeps it before a barrier.
 
-The other `s_waitcnt` forms still emit nothing, and cache invalidations are not
-modelled. A `glc` or `dlc` buffer, global or scalar load inside a loop is
+The other `s_waitcnt` forms (`vmcnt`, `expcnt`, `depctr`) still emit nothing,
+and cache invalidations are not modelled. For `s_waitcnt` with `lgkmcnt < 63`
+(bits `[13:8]`) and `s_waitcnt_lgkmcnt` (other than `null, 63`) in Compute and
+Mesh programs with an LDS allocation (`lds_dwords > 0`), forward CFG
+reachability tracks whether an LDS write or atomic (`ds_write*`, `ds_add*`,
+`ds_sub*`, `ds_rsub*`, `ds_wrxchg*`, `ds_min*`, `ds_max*`, `ds_and*`, `ds_or*`,
+`ds_xor*`, `ds_cmpst*`, `ds_write_addtid_b32`) can reach the wait without an
+intervening effective `s_barrier` (not a mesh B-form late-arm barrier) or
+earlier emitted wait barrier:
+
+- directly before `s_endpgm` or an effective `s_barrier` (skipping consecutive
+  `lgkmcnt` waits), nothing is emitted, and `s_waitcnt_vscnt` adjacency looks
+  past intervening `lgkmcnt` waits so a `vscnt` + `lgkmcnt` + `s_barrier` pair
+  still merges into one `0x948` barrier;
+- otherwise it emits `OpControlBarrier` with `Subgroup` execution scope (3),
+  `Workgroup` memory scope (2), and `AcquireRelease | WorkgroupMemory` (`0x108`),
+  and requests `required_subgroup_size` matching the wave width (32 or 64) so
+  the subgroup barrier covers the whole wavefront.
+
+An `OpMemoryBarrier` alone would not order execution between lanes of the
+same wave, and a `Workgroup` execution scope would deadlock multi-wave
+dispatches where only some waves reach the wait. Because all branches in
+`gfx10-spv` are wave-uniform (lane divergence is `EXEC`-predicated, conditional
+branches on `EXEC`/`VCC` test a subgroup ballot, and guarded helpers are
+outlined), every invocation in the subgroup reaches the emitted barrier
+uniformly. Pure SMEM `s_load` waits, `lgkmcnt == 63` (`vmcnt`-only) waits, and
+read-only LDS waits after a barrier emit nothing. A `glc` or `dlc` buffer, global
+or scalar load inside a loop is
 emitted as a Device-scope acquire `OpAtomicLoad` (`Acquire | UniformMemory`,
 `0x42`) per dword — preserving the same bounds checks, sub-dword extraction and
 out-of-range zero results as the plain load, and splitting an unaligned
