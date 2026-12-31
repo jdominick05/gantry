@@ -37,6 +37,8 @@ const LANES_PER_GROUP: u32 = 32;
 const GROUPS: u32 = 5;
 const TOTAL_LANES: u32 = LANES_PER_GROUP * GROUPS;
 const OUT_BYTES: u64 = (TOTAL_LANES as u64) * 16;
+const CANARY_BYTES: u64 = 64;
+const CANARY_WORD: u32 = 0xCAFE_BABE;
 const GARBAGE_SLOT: u32 = 0x4363_1140;
 const DEADLINE_NS: u64 = 5_000_000_000;
 
@@ -65,13 +67,15 @@ fn mov_v_lit(w: &mut Vec<u32>, vdst: u32, lit: u32) {
 ///   while `s11` keeps valid `word3` (`0x9000_0FAC`).
 /// - Group 2: ALL 32 lanes active (`v0 < 32`), `s8` overwritten with
 ///   `0x4363_1140` (exercises upper-bound check `(slot - 1) < 65_535`).
-/// - Group 3: ALL 32 lanes active (`v0 < 32`), `s[8:15]` loaded from heap slot
-///   1 holding a real `VkHost` `Descriptor::Buffer` record (exercises T#
-///   `word3` bit-31 type check).
-/// - Group 4: ALL 32 lanes active (`v0 < 32`), reads heap slot 0 (real `VkHost`
-///   `Descriptor::Texture` T#) through `buffer_load_format_x`,
+/// - Group 3: ALL 32 lanes active (`v0 < 32`), `s11` replaced with `word3` (`0`)
+///   from heap slot 1's `Descriptor::Buffer` record while `s8` keeps the valid
+///   texture slot (isolates T# `word3` bit-31 type check against a real texel).
+/// - Group 4: ALL 32 lanes active (`v0 < 32`), reads a mapped canary buffer
+///   (`0xCAFE_BABE`) paired with heap slot 0's `Descriptor::Texture` `word3`
+///   (`TYPE` bits 31:30 != 0) through `buffer_load_format_x`,
 ///   `buffer_load_dword`, `tbuffer_load_format_x`, and `buffer_atomic_add glc`
-///   (exercises V# `word3[31:30] == 0` type check).
+///   (exercises V# `word3[31:30] == 0` type check without relying on an
+///   unmapped address behind the guard).
 pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
     use ResourceState::{Common, CopyDest, CopySource, ShaderResource, UnorderedAccess};
     let gpu: &dyn HostGpu = host;
@@ -85,34 +89,37 @@ pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
     // Load texture T# (slot 0) into s[8:15] and buffer V# (slot 1) into s[16:23].
     w.extend(s_load_x8(8, 6, 0));
     w.extend(s_load_x8(16, 6, 32));
-    // Reverse-mismatch check (saved for Group 4): read the texture record in
-    // s[8:11] through vector V# instructions (buffer_load_format_x,
-    // buffer_load_dword, tbuffer_load_format_x, returning buffer_atomic_add).
-    // Copy to s[24:27] with ADD_TID_ENABLE (bit 23) cleared for the runtime
-    // format load so the compute shader stays lane-local (no subgroup width).
-    // All four must see word3[31:30] != 0 and return 0 without faulting.
+    // Reverse-mismatch check (saved for Group 4): pair the mapped canary
+    // buffer's base+size (s[16:18], filled with 0xCAFE_BABE) with the texture
+    // record's word3 (s11, TYPE bits 31:30 != 0), setting FORMAT=32_UINT and
+    // clearing ADD_TID_ENABLE so the shader stays lane-local and ONLY the
+    // word3[31:30] type check rejects all four vector V# ops. Using a mapped
+    // canary avoids llvmpipe (LLVM 20.1.2) speculative dereference faults on
+    // near-zero unmapped addresses while failing loudly if any check is absent.
     w.extend([
-        0xBE98_0308, // s_mov_b32 s24, s8
-        0xBE99_0309, // s_mov_b32 s25, s9
-        0xBE9A_030A, // s_mov_b32 s26, s10
-        0x871B_FF0B, // s_and_b32 s27, s11, 0xFF7F_FFFF (clear ADD_TID_ENABLE)
+        0xBE98_0310, // s_mov_b32 s24, s16 (canary base lo)
+        0xBE99_0311, // s_mov_b32 s25, s17 (canary base hi)
+        0xBE9A_0312, // s_mov_b32 s26, s18 (canary size)
+        0x881B_FF0B, // s_or_b32 s27, s11, (20 << 12) (FORMAT = 32_UINT, keeps T# TYPE)
+        20 << 12,
+        0x871B_FF1B, // s_and_b32 s27, s27, 0xFF7F_FFFF (clear ADD_TID_ENABLE)
         0xFF7F_FFFF,
         0x7E18_0280, // v_mov_b32 v12, 0
         0xE000_1000, // buffer_load_format_x v10, v12, s[24:27], null offen
         0x7D06_0A0C,
-        0xE030_1000, // buffer_load_dword v8, v12, s[8:11], null offen
-        0x7D02_080C,
-        0xE8A0_1000, // tbuffer_load_format_x v9, v12, s[8:11], null offen format:[32_UINT]
-        0x7D02_090C,
+        0xE030_1000, // buffer_load_dword v8, v12, s[24:27], null offen
+        0x7D06_080C,
+        0xE8A0_1000, // tbuffer_load_format_x v9, v12, s[24:27], null offen format:[32_UINT]
+        0x7D06_090C,
         0x7E16_0287, // v_mov_b32 v11, 7
-        0xE0C8_5000, // buffer_atomic_add v11, v12, s[8:11], null offen glc
-        0x7D02_0B0C,
+        0xE0C8_5000, // buffer_atomic_add v11, v12, s[24:27], null offen glc
+        0x7D06_0B0C,
     ]);
-    // Group 3 selects the buffer record s[16:23] into s[8:15].
+    // Group 3 replaces T# word3 (s11) with the buffer record's word3 (s19 = 0)
+    // while keeping the valid texture slot/extent in s[8:10] so the bit-31
+    // type check is isolated and s8 stays in-range.
     w.push(s_cmp_eq_u32(5, 128 + 3)); // SCC = (group == 3)
-    for d in 0..8u32 {
-        w.push(sop2(0x0A, 8 + d, 16 + d, 8 + d)); // s_cselect_b32 s[8+d], s[16+d], s[8+d]
-    }
+    w.push(sop2(0x0A, 11, 19, 11)); // s_cselect_b32 s11, s19, s11
     // Groups 1 and 2 overwrite s8 (the slot) with GARBAGE_SLOT (0x4363_1140).
     w.extend([0xBE9C_03FF, GARBAGE_SLOT]); // s_mov_b32 s28, 0x4363_1140
     w.push(s_cmp_eq_u32(5, 128 + 1)); // SCC = (group == 1)
@@ -248,6 +255,26 @@ pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
         layer_count: 1,
     })?;
 
+    let canary_buf = gpu.create_buffer(
+        &BufferDesc::new(
+            CANARY_BYTES,
+            BufferUsage {
+                unordered_access: true,
+                ..BufferUsage::NONE
+            },
+        )
+        .in_memory(MemoryClass::Upload),
+    )?;
+    {
+        let canary_bytes: Vec<u8> = [CANARY_WORD; (CANARY_BYTES / 4) as usize]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let mut m = gpu.map_buffer(canary_buf, 0, CANARY_BYTES)?;
+        m.write(0, &canary_bytes)?;
+        gpu.unmap_buffer(m);
+    }
+
     let out_buf = gpu.create_buffer(&BufferDesc::new(
         OUT_BYTES,
         BufferUsage {
@@ -265,12 +292,13 @@ pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
         2,
     ))?;
     let out_addr = gpu.buffer_address(out_buf)?;
+    let canary_addr = gpu.buffer_address(canary_buf)?;
     gpu.write_descriptors(
         srv_heap,
         0,
         &[
             Descriptor::Texture(tex_view),
-            Descriptor::Buffer(BufferView::raw(out_addr, OUT_BYTES)),
+            Descriptor::Buffer(BufferView::raw(canary_addr, CANARY_BYTES)),
         ],
     )?;
     gpu.descriptors_written(DescriptorRange::new(srv_heap, 0, 2));
@@ -303,6 +331,7 @@ pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
         list,
         &[
             Barrier::texture(tex, all_color, Common, CopyDest),
+            Barrier::buffer(canary_buf, Common, UnorderedAccess),
             Barrier::buffer(out_buf, Common, UnorderedAccess),
             Barrier::buffer(readback, Common, CopyDest),
         ],
@@ -414,6 +443,7 @@ pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
     gpu.destroy_descriptor_heap(srv_heap);
     gpu.destroy_buffer(readback);
     gpu.destroy_buffer(out_buf);
+    gpu.destroy_buffer(canary_buf);
     gpu.destroy_texture_view(tex_view);
     gpu.destroy_texture(tex);
     gpu.destroy_buffer(upload);

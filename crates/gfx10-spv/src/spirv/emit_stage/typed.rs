@@ -1197,36 +1197,10 @@ impl StageEmit<'_> {
             "buffer descriptor is not defined",
         )?;
         let w3_val = inst.read(Reg::S(*rsrc + 3));
-        let const_w3 = w3_val.and_then(|val| self.const_u32.get(&val).copied());
-        let is_compute_or_mesh = matches!(self.stage, Stage::Compute | Stage::Mesh);
-        if !is_compute_or_mesh && const_w3.is_some_and(|w3| (w3 >> 23) & 1 != 0) {
-            return Err(ShaderError::Unsupported {
-                offset,
-                what: "buffer add_tid in graphics stage",
-            });
-        }
-        if op.store
-            && let Some(const_w3) = const_w3
-            && let Some(row) = format_row(((const_w3 >> 12) & 0x7F) as u8)
-            && !is_identity_store_dst_sel(const_w3, row.comps.min(op.comps))
-        {
-            return Err(ShaderError::Unsupported {
-                offset,
-                what: "buffer store dst_sel",
-            });
-        }
-        let add_tid_zero =
-            w3_val.is_some_and(|val| value_has_bit23_zero(&self.scalar_defs, self.const_u32, val));
-        let use_add_tid = is_compute_or_mesh && !add_tid_zero;
-
         let u = self.u32_type;
-        let uvec4_type = self.uvec4_type.ok_or(ShaderError::Unsupported {
-            offset,
-            what: "runtime format table",
-        })?;
         // A compile-time constant word 3 with nonzero TYPE (bits 31:30, e.g. a
         // T# descriptor) is always unbound: fold loads to zero and drop stores
-        // without calling `rt_load_fn` or `mubuf_bounds`.
+        // before decoding V#-only fields (`ADD_TID_ENABLE`, `DST_SEL`).
         if w3_val
             .and_then(|val| self.scalar_const_u32.get(&val).copied())
             .is_some_and(|bits| bits >= 0x4000_0000)
@@ -1258,6 +1232,32 @@ impl StageEmit<'_> {
             }
             return Ok(());
         }
+        let const_w3 = w3_val.and_then(|val| self.const_u32.get(&val).copied());
+        let is_compute_or_mesh = matches!(self.stage, Stage::Compute | Stage::Mesh);
+        if !is_compute_or_mesh && const_w3.is_some_and(|w3| (w3 >> 23) & 1 != 0) {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer add_tid in graphics stage",
+            });
+        }
+        if op.store
+            && let Some(const_w3) = const_w3
+            && let Some(row) = format_row(((const_w3 >> 12) & 0x7F) as u8)
+            && !is_identity_store_dst_sel(const_w3, row.comps.min(op.comps))
+        {
+            return Err(ShaderError::Unsupported {
+                offset,
+                what: "buffer store dst_sel",
+            });
+        }
+        let add_tid_zero =
+            w3_val.is_some_and(|val| value_has_bit23_zero(&self.scalar_defs, self.const_u32, val));
+        let use_add_tid = is_compute_or_mesh && !add_tid_zero;
+
+        let uvec4_type = self.uvec4_type.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "runtime format table",
+        })?;
         if !op.store {
             let rt_load_fn = if self.is_wait_load() {
                 self.rt_atomic_load_fn

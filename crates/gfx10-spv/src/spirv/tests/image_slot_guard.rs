@@ -1423,6 +1423,63 @@ fn vsharp_constant_word3_folds_and_root_without_word3_skips_test() {
     assert_eq!(mem_r3[&OUT], 0x7788_99AA);
 }
 
+/// A constant non-buffer word 3 (`>= 0x4000_0000`) folds as unbound before the
+/// V#-only `ADD_TID_ENABLE` graphics refusal and non-identity store `DST_SEL`
+/// refusal.
+#[test]
+fn constant_non_buffer_word3_folds_before_vsharp_refusals() {
+    const TABLE: u64 = 0x0000_0002_0000_0000;
+
+    // 1. Fragment load with word3 = 0x9080_0FAC (bit 23 set, TYPE = 2): emits
+    //    without "buffer add_tid in graphics stage" and exports zeros.
+    let w_frag = [
+        0xBE83_03FFu32,
+        0x9080_0FAC, // s_mov_b32 s3, 0x9080_0FAC
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0xE00C_1000, // buffer_load_format_xyzw v[4:7], v0, s[0:3], null offen
+        0x7D00_0400,
+        0xF800_080F, // exp mrt0 v4, v5, v6, v7 done
+        (7 << 24) | (6 << 16) | (5 << 8) | 4,
+        S_ENDPGM,
+    ];
+    let (root, bindings) = push_constants_root(4);
+    let m_frag = emit_fragment_root(&build(&w_frag, false), &Io::default(), &root, &bindings)
+        .expect("fragment constant non-buffer word3 with bit 23 must fold");
+    dump_module("vsharp_const_non_buffer_frag_add_tid", &m_frag.words);
+    let mut mem_frag = BTreeMap::from([(TABLE, 0xCAFE_BABEu32)]);
+    let out_frag = eval_spirv_stage_wave(
+        &m_frag.words,
+        &[TABLE as u32, (TABLE >> 32) as u32, 16, 0],
+        1,
+        &mut mem_frag,
+        &[],
+    );
+    assert_eq!(out_frag[&(30, 0)], vec![0, 0, 0, 0]);
+
+    // 2. Compute store with word3 = 0x9001_4000 (format 32_UINT, non-identity
+    //    DST_SEL = 0, TYPE = 2): emits without "buffer store dst_sel" and
+    //    writes nothing.
+    let w_store = [
+        0xBE83_03FFu32,
+        0x9001_4000, // s_mov_b32 s3, 0x9001_4000
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E10_0287, // v_mov_b32 v8, 7
+        0xE010_1000, // buffer_store_format_x v8, v0, s[0:3], null offen
+        0x7D00_0800,
+        S_ENDPGM,
+    ];
+    let m_store = emit_compute(&build(&w_store, false), &no_io(), 4, [1, 1, 1])
+        .expect("compute constant non-buffer word3 with non-identity dst_sel must fold");
+    dump_module("vsharp_const_non_buffer_store_dst_sel", &m_store.words);
+    let mut mem_store = BTreeMap::from([(TABLE, 0xCAFE_BABEu32)]);
+    eval_spirv(
+        &m_store.words,
+        &[TABLE as u32, (TABLE >> 32) as u32, 16, 0],
+        &mut mem_store,
+    );
+    assert_eq!(mem_store[&TABLE], 0xCAFE_BABE, "folded store must not write");
+}
+
 /// No `OpFunctionParameter` in any image helper (`image_load`, `image_load_mip`,
 /// `image_sample_lz` 2D & Cube, `image_gather4_lz`, `image_get_lod`,
 /// `image_get_resinfo` 2D & Cube, `image_store`, `image_atomic_add`,
