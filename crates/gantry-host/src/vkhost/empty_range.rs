@@ -13,11 +13,11 @@ use crate::context::Context;
 
 /// Addresses with one high half.
 const HALF: u64 = 1 << 32;
-/// The range has to reach this far past an address whose low half is zero.
-const REACH: u64 = 512 << 20;
-/// The size to reach. More than one [`HALF`], so that one such address lies inside wherever the
-/// range starts.
-const WANTED: u64 = 8 << 30;
+/// The range has to reach this far past an address whose low half is zero: a buffer access adds
+/// an offset of 32 bits.
+const REACH: u64 = HALF;
+/// A size in which such an address lies wherever the range starts.
+const WANTED: u64 = HALF + REACH;
 /// Most buffers to make: a device may allow only small ones, and they need not lie side by side.
 const MOST: usize = 12;
 
@@ -137,12 +137,13 @@ mod tests {
     #[test]
     fn pieces_that_touch_count_as_one() {
         const PIECE: u64 = 2 << 30;
-        // The fitting address lies just before the end of the first piece.
-        let start = 3 * HALF - 0x1_0000;
-        assert_eq!(high_half_of(&[(start - PIECE + 0x2_0000, PIECE)]), None);
-        let first = (start - PIECE + 0x2_0000, PIECE);
-        let second = (first.0 + PIECE, PIECE);
-        assert_eq!(high_half_of(&[second, first]), Some(3));
-        assert_eq!(high_half_of(&[(second.0 + 0x1_0000, PIECE), first]), None);
+        // The third half starts shortly before the end of the first piece.
+        let first = 3 * HALF - PIECE + 0x1_0000;
+        let piece = |index: u64| (first + index * PIECE, PIECE);
+        assert_eq!(high_half_of(&[piece(0), piece(1)]), None);
+        assert_eq!(high_half_of(&[piece(2), piece(0), piece(1)]), Some(3));
+        // A gap ends the range.
+        let apart = (piece(2).0 + 0x1_0000, PIECE);
+        assert_eq!(high_half_of(&[apart, piece(0), piece(1)]), None);
     }
 }
