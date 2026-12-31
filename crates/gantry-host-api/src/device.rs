@@ -298,8 +298,9 @@ pub struct HostMemoryStats {
     pub command_pools_reused: u64,
     /// The most command pools that were live at once.
     pub command_pools_peak: u64,
-    /// Command buffers allocated and not yet freed: those lists record or may
-    /// submit, and finished ones their pool's next user frees.
+    /// Command buffers allocated from live pools: those lists record or may
+    /// submit, finished ones waiting for a pool reset, and reset spares ready
+    /// for reuse without allocating again.
     pub command_buffers_live: u64,
     /// The most command buffers that were allocated at once.
     pub command_buffers_peak: u64,

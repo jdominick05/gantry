@@ -1172,11 +1172,12 @@ fn a_pool_is_shared_once_a_list_ends_and_its_buffers_wait_for_the_gpu() {
     host.wait_fence(done, 2, Some(10_000_000_000)).unwrap();
     catch_up(&host);
 
-    // Both buffers have completed: the pool's next owner frees them.
+    // Both buffers have completed: the pool resets and reuses one of them,
+    // keeping the other as a spare.
     host.begin_command_list(second).unwrap();
     assert_eq!(raw_pool_of(&host, second), pool);
     let stats = host.memory_stats().unwrap();
-    assert_eq!(stats.command_buffers_live - start.command_buffers_live, 1);
+    assert_eq!(stats.command_buffers_live - start.command_buffers_live, 2);
 
     // Another kind, and a list recording at the same time, have their own.
     let graphics = host.create_command_list(CommandListKind::Graphics).unwrap();
@@ -1248,7 +1249,7 @@ fn a_pool_empties_in_a_loop_that_submits_and_waits() {
     assert!(host.last_completed.load(Ordering::Acquire) < submitted);
 
     // The wait was for the caller's fence only; `begin` still sees that the
-    // GPU is done, so the pool keeps the new buffer alone.
+    // GPU is done, so the pool resets and reuses the buffer (live count stays 1).
     host.begin_command_list(list).unwrap();
     let stats = host.memory_stats().unwrap();
     assert_eq!(stats.command_buffers_live - start.command_buffers_live, 1);
@@ -1362,6 +1363,7 @@ fn idle_pools_are_bounded_and_a_long_list_retires_its_pool() {
         max_total_pools: 4,
         discard_bytes: 16 * CMD_BASE_BYTES,
         drain_bytes: POOL_DRAIN_BYTES,
+        ..host.command_pools.limits()
     };
     host.command_pools.set_limits(custom);
 

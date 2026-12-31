@@ -103,10 +103,6 @@ impl PoolDevice for ash::Device {
             .map_err(|err| ("allocate_command_buffers", err))
     }
 
-    fn free(&self, pool: Self::Pool, buffers: &[Self::Buffer]) {
-        unsafe { self.free_command_buffers(pool, buffers) };
-    }
-
     fn reset(&self, pool: Self::Pool, release: bool) -> Result<(), Self::Error> {
         let flags = if release {
             vk::CommandPoolResetFlags::RELEASE_RESOURCES
@@ -123,11 +119,10 @@ impl PoolDevice for ash::Device {
 
 impl VkHost {
     /// A shared pool for `key`, the caller's until [`Self::close_vk_list`],
-    /// and a new primary buffer of it, the caller's until
-    /// [`Self::finish_vk_list`].
+    /// and a primary buffer of it (reused or newly allocated), the caller's
+    /// until [`Self::finish_vk_list`].
     pub(super) fn acquire_vk_list(&self, key: PoolKey) -> GpuResult<VkList> {
-        // What the GPU has finished says which buffers go and which pools are
-        // empty.
+        // What the GPU has finished says which pools can be reset and reused.
         let completed = self.completed_now();
         let lease = self
             .command_pools
@@ -155,8 +150,9 @@ impl VkHost {
         self.command_pools.give_back(list.id, recorded);
     }
 
-    /// Nobody records or submits `list`'s buffer again; the pool's next owner
-    /// frees it once the GPU has reached `value`, 0 for one never submitted.
+    /// Nobody records or submits `list`'s buffer again; it goes back to its
+    /// pool for reset and reuse once the GPU has reached `value`, 0 for one
+    /// never submitted.
     pub(super) fn finish_vk_list(&self, list: VkList, value: u64) {
         self.command_pools.finish(list.id, list.cmd, value);
     }
