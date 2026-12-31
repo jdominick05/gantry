@@ -130,6 +130,7 @@ fn exec_select_preserved_for_wave64_split_half_exec() {
         vop1(0x01, 1, 0x81), // v_mov_b32 v1, 1 (both halves all-active -> elide)
         sop1(0x03, 127, 2),  // s_mov_b32 exec_hi, s2 (hi narrowed)
         vop1(0x01, 2, 0x82), // v_mov_b32 v2, 2 (hi NOT all-active -> KEEP OpSelect)
+        sop1(0x03, 127, 3),  // s_mov_b32 exec_hi, s3 (hi changes -> v2 old lane observable)
     ];
     words.extend(global_store(0, 2, 0));
     words.push(S_ENDPGM);
@@ -583,8 +584,8 @@ fn scalar_const_prop_folds_sgpr_in_operand_and_preserves_vgpr_bits() {
     validate_vulkan_spirv("ssa_opt_vgpr_narrow_not_unfolded", &m_vgpr.words);
     assert_eq!(
         count_op(&m_vgpr.words, OP_SELECT),
-        2,
-        "VGPR writes (v1, v2) under narrowed EXEC must not be unfolded to constant"
+        1,
+        "v2 written under narrowed EXEC must keep OpSelect (v1 is dead-old-lane)"
     );
 }
 

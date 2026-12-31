@@ -198,10 +198,7 @@ impl StageEmit<'_> {
                 None => self.coerce(writer, self.zero, Ty::U32, ty),
             }
         } else {
-            let old = inst.read(reg).ok_or(ShaderError::Unsupported {
-                offset,
-                what: "old value",
-            })?;
+            let old = self.resolved_old_value(inst, reg)?;
             if !defined.contains(&old)
                 || (self.helper_lane_policy == HelperLanePolicy::Approximate
                     && self.pc_rel.is_pc(old))

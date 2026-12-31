@@ -72,7 +72,7 @@ impl StageEmit<'_> {
         if !self.uses_exec {
             return Ok(());
         }
-        if self.can_elide_exec_select(inst) {
+        if self.can_elide_exec_select_value(inst, value) {
             return self.copy_value(writer, value, new_id, ty, offset);
         }
         let Some(exec) = self.exec_mask(writer, defined, inst)? else {
@@ -102,10 +102,7 @@ impl StageEmit<'_> {
                 },
             }
         } else {
-            let old = inst.read(reg).ok_or(ShaderError::Unsupported {
-                offset,
-                what: "old value",
-            })?;
+            let old = self.resolved_old_value(inst, reg)?;
             if !defined.contains(&old)
                 || (self.helper_lane_policy == HelperLanePolicy::Approximate
                     && self.pc_rel.is_pc(old))

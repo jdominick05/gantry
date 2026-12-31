@@ -116,8 +116,8 @@ fn off_and_counters_modules_are_unchanged_by_ray_sampling() {
         (0x42e3, 0x088c_83cf_ad14_ce36),
         (0x18ec, 0x2aa4_97fd_aa6a_467c),
         (0x1ce2, 0x8c4a_2c7e_3e7c_2cef),
-        (0x40f3, 0x9b23_d29d_6bd4_0e16),
-        (0x4242, 0xb733_d41d_8e2b_ce39),
+        (0x40db, 0x2b62_5a08_de0b_f4de),
+        (0x422a, 0x53d4_855d_84d0_bb19),
     ];
     let got: Vec<(usize, u64)> = actual.iter().map(|a| (a.1, a.2)).collect();
     assert_eq!(got, expected, "{actual:#x?}");

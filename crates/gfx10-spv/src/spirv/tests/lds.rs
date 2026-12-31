@@ -567,6 +567,9 @@ fn lds_accesses_are_guarded_by_exec_and_the_bound() {
             0x0000_0001,
             0xD8D8_0000, // ds_read_b32 v2, v1
             0x0200_0001,
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0xD760_0004, // v_readlane_b32 s4, v2, 9 (observes inactive lane)
+            (0x89 << 9) | 258,
             0xBF81_0000, // s_endpgm
         ],
         false,
@@ -852,6 +855,9 @@ fn lds_atomic_return_keeps_old_destination_under_exec() {
             0xBE8C_246A,
             0xD880_0000,
             0x0200_0100,
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0xD760_0004, // v_readlane_b32 s4, v2, 9 (observes inactive lane)
+            (0x89 << 9) | 258,
             0xBF81_0000,
         ],
         false,

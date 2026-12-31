@@ -521,12 +521,14 @@ impl StageEmit<'_> {
         };
         let old_u32 = self.read_old_dst_u32(writer, defined, inst, offset)?;
         let dst = self.slot(result, offset)?;
-        let target =
-            if matches!(reg, Reg::V(_)) && self.uses_exec && !self.can_elide_exec_select(inst) {
-                writer.id()
-            } else {
-                dst
-            };
+        let target = if matches!(reg, Reg::V(_))
+            && self.uses_exec
+            && !self.can_elide_exec_select_value(inst, result)
+        {
+            writer.id()
+        } else {
+            dst
+        };
         let valu = match &inst.fields {
             Fields::Valu(v) => Some(v),
             _ => None,
