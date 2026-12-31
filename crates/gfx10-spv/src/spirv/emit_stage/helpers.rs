@@ -29,6 +29,7 @@ pub(super) struct HelperTypes {
     pub(super) lds_subword_loads: [Option<(u32, u32)>; 4],
     pub(super) lds_subword_stores: [Option<(u32, u32)>; 2],
     pub(super) phys_subword_loads: [Option<(u32, u32)>; 4],
+    pub(super) phys_wait_subword_loads: [Option<(u32, u32)>; 4],
     pub(super) phys_subword_stores: [Option<(u32, u32)>; 2],
     pub(super) rt_load_type: Option<u32>,
     pub(super) rt_load_d16_half_type: Option<u32>,
@@ -48,8 +49,11 @@ pub(super) struct HelperTypes {
 #[derive(Default)]
 struct GuardedSiteCounts {
     buffer_load: usize,
+    buffer_atomic_load: usize,
     heap_load_dword: usize,
+    heap_atomic_load_dword: usize,
     guarded_load: usize,
+    guarded_atomic_load: usize,
     guarded_store: usize,
     lds_load: usize,
     lds_store: usize,
@@ -59,23 +63,36 @@ struct GuardedSiteCounts {
 }
 
 impl GuardedSiteCounts {
-    fn count(program: &Program) -> Self {
+    fn count(program: &Program, wait_loads: &std::collections::HashSet<(usize, usize)>) -> Self {
         let mut c = Self::default();
-        for block in &program.blocks {
-            for inst in &block.insts {
+        for (bi, block) in program.blocks.iter().enumerate() {
+            for (ii, inst) in block.insts.iter().enumerate() {
                 let name = inst.name();
+                let wait_load = wait_loads.contains(&(bi, ii));
                 let buf_dwords = buffer_load_dwords(name) as usize;
                 if buf_dwords > 0 {
-                    c.buffer_load += buf_dwords;
+                    if wait_load {
+                        c.buffer_atomic_load += buf_dwords;
+                    } else {
+                        c.buffer_load += buf_dwords;
+                    }
                     continue;
                 }
                 if let Some(d) = crate::spirv::pc_rel::smem_load_dwords(name) {
-                    c.heap_load_dword += d;
+                    if wait_load {
+                        c.heap_atomic_load_dword += d;
+                    } else {
+                        c.heap_load_dword += d;
+                    }
                     continue;
                 }
                 if let Some(g) = parse_global(name) {
                     match g {
-                        GlobalOp::LoadDwords(d) => c.guarded_load += d as usize,
+                        GlobalOp::LoadDwords(d) => {
+                            if !wait_load {
+                                c.guarded_load += d as usize;
+                            }
+                        }
                         GlobalOp::StoreDwords(d) => c.guarded_store += d as usize,
                         _ => {}
                     }
@@ -83,7 +100,13 @@ impl GuardedSiteCounts {
                 }
                 if let Some(m) = mubuf_op(inst) {
                     match m {
-                        MubufOp::LoadDwords(d) => c.guarded_load += d as usize,
+                        MubufOp::LoadDwords(d) => {
+                            if wait_load {
+                                c.guarded_atomic_load += d as usize;
+                            } else {
+                                c.guarded_load += d as usize;
+                            }
+                        }
                         MubufOp::StoreDwords(d) => c.guarded_store += d as usize,
                         _ => {}
                     }
@@ -133,7 +156,7 @@ impl StageEmit<'_> {
         packed_float: bool,
     ) -> Result<(), ShaderError> {
         let sites = if self.helper_inline_policy == HelperInlinePolicy::InlineEligible {
-            GuardedSiteCounts::count(self.program)
+            GuardedSiteCounts::count(self.program, self.wait_loads)
         } else {
             GuardedSiteCounts::default()
         };
@@ -156,6 +179,7 @@ impl StageEmit<'_> {
             lds_subword_loads,
             lds_subword_stores,
             phys_subword_loads,
+            phys_wait_subword_loads,
             phys_subword_stores,
             rt_load_type,
             rt_load_d16_half_type,
@@ -174,10 +198,14 @@ impl StageEmit<'_> {
         let StageEmit {
             mesh,
             buffer_load: buffer_load_fn,
+            buffer_atomic_load: buffer_atomic_load_fn,
             mubuf_byte_off: mubuf_byte_off_fn,
             mubuf_bounds_fn,
             heap_load_dword: heap_load_dword_fn,
+            heap_atomic_load_dword: heap_atomic_load_dword_fn,
             guarded_load: guarded_load_fn,
+            guarded_atomic_load: guarded_atomic_load_fn,
+            global_atomic_load: global_atomic_load_fn,
             guarded_store: guarded_store_fn,
             flush_denormal_fn,
             legacy_mul_fn,
@@ -202,6 +230,7 @@ impl StageEmit<'_> {
             phys_atomic_fns,
             typed_fns,
             rt_load_fn,
+            rt_atomic_load_fn,
             rt_load_d16_half_fn,
             scratch_array_ptr,
             scratch_load: scratch_load_fn,
@@ -260,6 +289,21 @@ impl StageEmit<'_> {
                 zero,
             );
         }
+        if let (Some(function), Some(ty)) = (buffer_atomic_load_fn, buffer_load_type) {
+            buffer_atomic_load_helper(
+                writer,
+                function,
+                ty,
+                small_guarded(sites.buffer_atomic_load),
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+                u32_constants[&SCOPE_DEVICE],
+                u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
+            );
+        }
         if let (Some(function), Some(ty)) = (mubuf_byte_off_fn, mubuf_byte_off_type) {
             mubuf_byte_off_helper(
                 writer,
@@ -309,6 +353,22 @@ impl StageEmit<'_> {
                 u64_constants[&4],
             );
         }
+        if let (Some(function), Some(ty)) = (heap_atomic_load_dword_fn, heap_load_dword_type) {
+            smem_heap_atomic_load_dword_helper(
+                writer,
+                function,
+                ty,
+                small_guarded(sites.heap_atomic_load_dword),
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+                u64_constants[&4],
+                u32_constants[&SCOPE_DEVICE],
+                u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
+            );
+        }
         if let (Some(function), Some(ty)) = (guarded_load_fn, guarded_load_type) {
             guarded_load_helper(
                 writer,
@@ -320,6 +380,40 @@ impl StageEmit<'_> {
                 bool_type,
                 value_pointer,
                 zero,
+            );
+        }
+        if let (Some(function), Some(ty)) = (guarded_atomic_load_fn, guarded_load_type) {
+            guarded_atomic_load_helper(
+                writer,
+                function,
+                ty,
+                small_guarded(sites.guarded_atomic_load),
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+                u32_constants[&SCOPE_DEVICE],
+                u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
+            );
+        }
+        if let (Some(function), Some(ty)) = (global_atomic_load_fn, guarded_load_type) {
+            global_atomic_load_helper(
+                writer,
+                function,
+                ty,
+                heavy,
+                u32_type,
+                u64_type,
+                bool_type,
+                value_pointer,
+                zero,
+                u32_constants[&3],
+                u32_constants[&32],
+                u64_constants[&4],
+                u64_constants[&0xFFFF_FFFF_FFFF_FFFC],
+                u32_constants[&SCOPE_DEVICE],
+                u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
             );
         }
         if let (Some(function), Some(ty)) = (guarded_store_fn, guarded_store_type) {
@@ -542,6 +636,27 @@ impl StageEmit<'_> {
                 );
             }
         }
+        for (i, slot) in phys_wait_subword_loads.iter().enumerate() {
+            if let Some((function, ty)) = *slot {
+                subword_load_helper(
+                    writer,
+                    function,
+                    ty,
+                    heavy,
+                    u32_type,
+                    u64_type,
+                    bool_type,
+                    subword_kinds[i],
+                    SubwordTarget::Phys {
+                        u64_type,
+                        value_pointer,
+                        scope: u32_constants[&SCOPE_DEVICE],
+                        semantics: u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
+                    },
+                    make_subword_consts(),
+                );
+            }
+        }
         for (i, slot) in phys_subword_stores.iter().enumerate() {
             if let Some((function, ty)) = *slot {
                 subword_store_helper(
@@ -567,7 +682,10 @@ impl StageEmit<'_> {
         if let Some(fns) = typed_fns {
             self.typed_helpers(writer, fns, packed_float)?;
             if let (Some(function), Some(ty)) = (rt_load_fn, rt_load_type) {
-                self.rt_load_helper(writer, function, ty, fns)?;
+                self.rt_load_helper(writer, function, ty, fns, false)?;
+            }
+            if let (Some(function), Some(ty)) = (rt_atomic_load_fn, rt_load_type) {
+                self.rt_load_helper(writer, function, ty, fns, true)?;
             }
             if let (Some(function), Some(ty)) = (rt_load_d16_half_fn, rt_load_d16_half_type) {
                 self.rt_load_d16_half_helper(writer, function, ty)?;

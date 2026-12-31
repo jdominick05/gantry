@@ -489,10 +489,14 @@ pub(super) fn emit_stage_with_emit_options(
         ivec3_constants: &decls.ivec3_constants,
         const_offsets: &decls.const_offsets,
         buffer_load: decls.buffer_load_fn,
+        buffer_atomic_load: decls.buffer_atomic_load_fn,
         mubuf_byte_off: decls.mubuf_byte_off_fn,
         mubuf_bounds_fn: decls.mubuf_bounds_fn,
         heap_load_dword: decls.heap_load_dword_fn,
+        heap_atomic_load_dword: decls.heap_atomic_load_dword_fn,
         guarded_load: decls.guarded_load_fn,
+        guarded_atomic_load: decls.guarded_atomic_load_fn,
+        global_atomic_load: decls.global_atomic_load_fn,
         guarded_store: decls.guarded_store_fn,
         flush_denormal_fn: decls.flush_denormal_fn,
         legacy_mul_fn: decls.legacy_mul_fn,
@@ -534,9 +538,14 @@ pub(super) fn emit_stage_with_emit_options(
         lds_subword_stores: decls.helpers.lds_subword_stores.map(|x| x.map(|(f, _)| f)),
         phys_atomic_fns: &decls.phys_atomic_fns,
         phys_subword_loads: decls.helpers.phys_subword_loads.map(|x| x.map(|(f, _)| f)),
+        phys_wait_subword_loads: decls
+            .helpers
+            .phys_wait_subword_loads
+            .map(|x| x.map(|(f, _)| f)),
         phys_subword_stores: decls.helpers.phys_subword_stores.map(|x| x.map(|(f, _)| f)),
         typed_fns: decls.typed_fns,
         rt_load_fn: decls.rt_load_fn,
+        rt_atomic_load_fn: decls.rt_atomic_load_fn,
         rt_load_d16_half_fn: decls.rt_load_d16_half_fn,
         format_table: decls.format_table,
         format_table_elem_ptr: decls.format_table_elem_ptr,
@@ -644,6 +653,7 @@ pub(super) fn emit_stage_with_emit_options(
         half_live: &setup.half_live,
         graphics: &setup.graphics,
         rtz_interp_p2: &setup.rtz_interp_p2,
+        wait_loads: &setup.wait_loads,
         bvh_mode: setup.bvh_mode,
         bvh_float_mode: setup.bvh_float_mode,
         bvh_spec: setup.bvh_spec,
@@ -741,14 +751,23 @@ pub(super) struct StageEmit<'a> {
     const_offsets: &'a BTreeMap<(usize, usize), [i32; 3]>,
     /// The S5b bounds-checked dword load, when the program has one.
     buffer_load: Option<u32>,
+    /// Device-scope acquire atomic variant of `buffer_load` for wait loops.
+    buffer_atomic_load: Option<u32>,
     /// Shared MUBUF/typed-buffer byte offset and bounds-check helpers.
     mubuf_byte_off: Option<u32>,
     mubuf_bounds_fn: Option<u32>,
     /// Shared descriptor-heap per-dword guarded load helper.
     heap_load_dword: Option<u32>,
+    /// Device-scope acquire atomic variant of `heap_load_dword` for wait loops.
+    heap_atomic_load_dword: Option<u32>,
     /// S4c/S5c's guarded dword load and store, when used: the MUBUF
     /// whole-access check and a narrowed EXEC mask are one boolean.
     guarded_load: Option<u32>,
+    /// Device-scope acquire atomic variant of `guarded_load` for wait loops.
+    guarded_atomic_load: Option<u32>,
+    /// Alignment-safe Device-scope acquire atomic load for `global_load_dword*`
+    /// wait loops (aligned fast path, two aligned atomics when unaligned).
+    global_atomic_load: Option<u32>,
     guarded_store: Option<u32>,
     /// Shared denormal flush (`f32 -> f32`) and legacy multiply (`f32, f32 -> f32`)
     /// helpers, emitted only when the program uses them.
@@ -815,6 +834,7 @@ pub(super) struct StageEmit<'a> {
     lds_subword_stores: [Option<u32>; 2],
     phys_atomic_fns: &'a BTreeMap<PhysAtomicSpec, (u32, u32)>,
     phys_subword_loads: [Option<u32>; 4],
+    phys_wait_subword_loads: [Option<u32>; 4],
     phys_subword_stores: [Option<u32>; 2],
     /// RFC 0012's typed-buffer conversion helpers (`decode`, `encode`), when a
     /// module has a typed access.
@@ -823,6 +843,7 @@ pub(super) struct StageEmit<'a> {
     /// of the 4 decoded, `DST_SEL`-swizzled components, and the optional `d16`
     /// half-conversion helper, emitted only when used.
     rt_load_fn: Option<u32>,
+    rt_atomic_load_fn: Option<u32>,
     rt_load_d16_half_fn: Option<u32>,
     /// RFC 0012's `Private` `[uvec4; 128]` runtime-format lookup table and its
     /// element pointer type, when a module has a runtime-format access.
@@ -1002,6 +1023,8 @@ pub(super) struct StageEmit<'a> {
     /// `(block_idx, inst_idx)` sites of `v_interp_p2_f16` running under
     /// tracked `MODE.FP_ROUND[3:2] = 3` (RTZ).
     rtz_interp_p2: &'a std::collections::HashSet<(usize, usize)>,
+    /// `(block_idx, inst_idx)` sites of coherent loads deciding a wait loop.
+    wait_loads: &'a std::collections::HashSet<(usize, usize)>,
     bvh_mode: BvhMode,
     bvh_float_mode: BvhFloatMode,
     bvh_spec: Option<bvh::ResolvedBvhSpec>,
@@ -1062,6 +1085,10 @@ fn is_side_effecting_inst(name: &str) -> bool {
 }
 
 impl StageEmit<'_> {
+    pub(super) fn is_wait_load(&self) -> bool {
+        self.wait_loads.contains(&self.current_site.get())
+    }
+
     pub(super) fn helper_fn_control(&self, class: HelperClass) -> u32 {
         self.helper_inline_policy.function_control(class)
     }

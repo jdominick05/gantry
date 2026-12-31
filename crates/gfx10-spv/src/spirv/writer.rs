@@ -141,6 +141,9 @@ pub(super) const OP_CONTROL_BARRIER: u32 = 224;
 pub(super) const MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE: u32 = 0x108;
 /// `s_waitcnt_vscnt` becomes one `OpMemoryBarrier`.
 pub(super) const OP_MEMORY_BARRIER: u32 = 225;
+/// `Acquire | UniformMemory`: Device-scope acquire load for coherent loads
+/// that decide a wait loop.
+pub(super) const MEMORY_SEMANTICS_DEVICE_ACQUIRE: u32 = 0x42;
 /// `AcquireRelease | UniformMemory | ImageMemory`: buffer (including
 /// `PhysicalStorageBuffer`) and image writes.
 pub(super) const MEMORY_SEMANTICS_DEVICE_ACQUIRE_RELEASE: u32 = 0x848;

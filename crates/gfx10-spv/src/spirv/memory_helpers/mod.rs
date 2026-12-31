@@ -21,12 +21,13 @@ mod scratch;
 mod subword;
 
 pub(super) use buffer::{
-    VSHARP_HALF_LIMIT, buffer_load_dwords, buffer_load_helper, mubuf_bounds_helper,
-    mubuf_byte_off_helper, s_buffer_dword_offset, smem_heap_load_dword_helper,
+    VSHARP_HALF_LIMIT, buffer_atomic_load_helper, buffer_load_dwords, buffer_load_helper,
+    mubuf_bounds_helper, mubuf_byte_off_helper, s_buffer_dword_offset,
+    smem_heap_atomic_load_dword_helper, smem_heap_load_dword_helper,
 };
 pub(super) use guarded::{
-    guarded_load_helper, guarded_phys_atomic_helper, guarded_store_helper, image_atomic_helper,
-    image_store_helper,
+    global_atomic_load_helper, guarded_atomic_load_helper, guarded_load_helper,
+    guarded_phys_atomic_helper, guarded_store_helper, image_atomic_helper, image_store_helper,
 };
 #[allow(unused_imports)]
 pub(super) use lds::LdsAtomicKind;

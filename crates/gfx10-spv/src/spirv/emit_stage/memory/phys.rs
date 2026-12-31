@@ -81,9 +81,15 @@ impl StageEmit<'_> {
         address64: u32,
         kind: SubwordKind,
         allowed: u32,
+        wait_load: bool,
         at: usize,
     ) -> Result<(), ShaderError> {
-        let function = self.phys_subword_loads[kind.index()].ok_or(ShaderError::Unsupported {
+        let loads = if wait_load {
+            &self.phys_wait_subword_loads
+        } else {
+            &self.phys_subword_loads
+        };
+        let function = loads[kind.index()].ok_or(ShaderError::Unsupported {
             offset: at,
             what: "subword load helper",
         })?;

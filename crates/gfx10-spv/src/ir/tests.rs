@@ -33,30 +33,28 @@ const ON_VCC: [u32; 1] = [0xBF87_FFFC];
 const ON_EXEC: [u32; 2] = [0x8A7E_6A7E, 0xBF89_FFFB];
 
 #[test]
-fn a_loop_waiting_on_a_coherent_load_is_refused() {
+fn a_loop_waiting_on_a_coherent_load_is_found() {
     for (glc, dlc) in [(true, false), (false, true), (true, true)] {
         for tail in [&ON_VCC[..], &ON_EXEC[..]] {
-            assert_eq!(
-                build_result(&spin(load(glc, dlc), tail)),
-                Err(ShaderError::Unsupported {
-                    offset: 4,
-                    what: "coherent load in a wait loop"
-                }),
-                "glc={glc} dlc={dlc}"
-            );
+            let program = build_result(&spin(load(glc, dlc), tail)).expect("accepted");
+            let wait = coherent_wait_loads(&program).expect("wait analysis");
+            assert_eq!(wait.len(), 1, "glc={glc} dlc={dlc}");
+            let &(b, i) = wait.iter().next().unwrap();
+            assert_eq!(program.blocks[b].insts[i].machine.offset, 4);
         }
     }
 }
 
 #[test]
-fn a_plain_load_or_a_loop_that_does_not_wait_on_it_is_accepted() {
+fn a_plain_load_or_a_loop_that_does_not_wait_on_it_is_not_marked() {
     for tail in [&ON_VCC[..], &ON_EXEC[..]] {
-        build_result(&spin(load(false, false), tail)).expect("plain load");
+        let p = build_result(&spin(load(false, false), tail)).expect("plain load");
+        assert!(coherent_wait_loads(&p).expect("wait").is_empty());
     }
     // s_mov_b32 s4, 0 ; L: load glc ; s_add_i32 s4, s4, 1 ;
     // s_cmp_lg_u32 s4, 4 ; s_cbranch_scc1 L: the counter ends the loop.
     let [w0, w1] = load(true, true);
-    build_result(&[
+    let p = build_result(&[
         0xBE84_0380,
         w0,
         w1,
@@ -66,8 +64,11 @@ fn a_plain_load_or_a_loop_that_does_not_wait_on_it_is_accepted() {
         S_ENDPGM,
     ])
     .expect("counted loop");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
     // load glc ; v_cmp ; s_cbranch_vccnz over v_mov_b32: no loop.
-    build_result(&[w0, w1, 0x7D84_0080, 0xBF87_0001, 0x7E02_0280, S_ENDPGM]).expect("no loop");
+    let p = build_result(&[w0, w1, 0x7D84_0080, 0xBF87_0001, 0x7E02_0280, S_ENDPGM])
+        .expect("no loop");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
 }
 
 fn build_words(words: &[u32], wave64: bool) -> Program {
@@ -1253,14 +1254,22 @@ fn refused_at(offset: usize) -> Result<Program, ShaderError> {
 }
 
 #[test]
-fn a_wait_through_a_store_or_an_lds_write_is_refused() {
+fn a_wait_through_a_store_or_an_lds_write_is_found() {
     let [w0, w1] = load(true, false);
     // load v0 ; ds_write v0 ; ds_read v2 ; compare v2.
     let body = [&[w0, w1][..], &LDS_WRITE_V0, &LDS_READ_V2, &[V2_IS_ZERO]].concat();
-    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+    let p = build_result(&loop_over(&body)).expect("accepted");
+    let wait = coherent_wait_loads(&p).expect("wait");
+    assert_eq!(wait.len(), 1);
+    let &(b, i) = wait.iter().next().unwrap();
+    assert_eq!(p.blocks[b].insts[i].machine.offset, 8);
     // load v0 ; buffer_store_dword v0 ; buffer_load_dword v2 ; compare v2.
     let body = [w0, w1, 0xE070_0000, 0x7D00_0000, 0xE030_0000, 0x7D00_0200, V2_IS_ZERO];
-    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+    let p = build_result(&loop_over(&body)).expect("accepted");
+    let wait = coherent_wait_loads(&p).expect("wait");
+    assert_eq!(wait.len(), 1);
+    let &(b, i) = wait.iter().next().unwrap();
+    assert_eq!(p.blocks[b].insts[i].machine.offset, 8);
 }
 
 #[test]
@@ -1272,7 +1281,26 @@ fn a_coherent_load_into_lds_in_a_loop_is_refused() {
 }
 
 #[test]
-fn a_branch_on_the_loaded_value_that_guards_a_store_is_refused() {
+fn a_coherent_image_load_in_a_wait_loop_is_refused() {
+    // image_load v0, v1, s[0:7] dmask:0x1 dim:2D unorm glc
+    let img_load: [u32; 2] = [0xF000_3108, 0x0000_0001];
+    assert_eq!(build_result(&spin(img_load, &ON_VCC)), refused_at(4));
+    // Counted loop with no stores: image load does not decide the exit, accepted.
+    let p = build_result(&[
+        0xBE84_0380,
+        img_load[0],
+        img_load[1],
+        0x8104_8104,
+        0xBF07_8404,
+        0xBF85_FFFB,
+        S_ENDPGM,
+    ])
+    .expect("counted image loop");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+}
+
+#[test]
+fn a_branch_on_the_loaded_value_that_guards_a_store_is_found() {
     // load v0 ; v_cmp_eq_u32 vcc_lo, 0, v0 ; s_cbranch_vccz over ds_write v1 ;
     // ds_read v2 ; compare v2.
     let [w0, w1] = load(true, false);
@@ -1282,11 +1310,15 @@ fn a_branch_on_the_loaded_value_that_guards_a_store_is_refused() {
         &[V2_IS_ZERO],
     ]
     .concat();
-    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+    let p = build_result(&loop_over(&body)).expect("accepted");
+    let wait = coherent_wait_loads(&p).expect("wait");
+    assert_eq!(wait.len(), 1);
+    let &(b, i) = wait.iter().next().unwrap();
+    assert_eq!(p.blocks[b].insts[i].machine.offset, 8);
 }
 
 #[test]
-fn a_branch_on_the_loaded_value_that_guards_a_load_into_lds_is_refused() {
+fn a_branch_on_the_loaded_value_that_guards_a_load_into_lds_is_found() {
     // As above, with a plain buffer_load_dword into LDS instead of ds_write.
     let [w0, w1] = load(true, false);
     let [plain, resource] = load(false, false);
@@ -1296,7 +1328,377 @@ fn a_branch_on_the_loaded_value_that_guards_a_load_into_lds_is_refused() {
         &[V2_IS_ZERO],
     ]
     .concat();
-    assert_eq!(build_result(&loop_over(&body)), refused_at(8));
+    let p = build_result(&loop_over(&body)).expect("accepted");
+    let wait = coherent_wait_loads(&p).expect("wait");
+    assert_eq!(wait.len(), 1);
+    let &(b, i) = wait.iter().next().unwrap();
+    assert_eq!(p.blocks[b].insts[i].machine.offset, 8);
+}
+
+#[test]
+fn partial_writes_carry_wait_load_dependence() {
+    let [w0, w1] = load(true, false);
+    // 1. Overwrite under all-active EXEC does NOT depend on the load.
+    let full_overwrite = [w0, w1, 0x7E00_0281, 0x7D84_0080];
+    let p = build_result(&loop_over(&full_overwrite)).expect("full overwrite");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+
+    // 2. Vector write under narrowed EXEC keeps disabled lanes.
+    let exec_partial = [
+        w0,
+        w1,
+        0xBEFE_0300, // s_mov_b32 exec_lo, s0 (narrowed)
+        0x7E00_0281, // v_mov_b32 v0, 1 (preserves disabled lanes)
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0x7D84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0
+    ];
+    let p = build_result(&loop_over(&exec_partial)).expect("exec partial");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 3. SDWA with UNUSED_PRESERVE keeps untouched bytes; UNUSED_PAD does not.
+    let sdwa_preserve = [
+        w0,
+        w1,
+        0x7E00_02F9, // v_mov_b32_sdwa v0, v1
+        (6 << 16) | (2 << 11) | 1, // dst_sel:BYTE_0 dst_unused:PRESERVE src0_sel:DWORD v1
+        0x7D84_0080,
+    ];
+    let p = build_result(&loop_over(&sdwa_preserve)).expect("sdwa preserve");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    let sdwa_pad = [
+        w0,
+        w1,
+        0x7E00_02F9,
+        (6 << 16) | 1, // dst_sel:BYTE_0 dst_unused:PAD
+        0x7D84_0080,
+    ];
+    let p = build_result(&loop_over(&sdwa_pad)).expect("sdwa pad");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+
+    // 4. 16-bit load (`buffer_load_short_d16`) keeps the upper half of v0.
+    let d16_load = [
+        w0,
+        w1,
+        0xE000_0000 | (0x24 << 18), // buffer_load_short_d16 v0, off, s[0:3], null
+        0x7D00_0000,
+        0x7D84_0080,
+    ];
+    let p = build_result(&loop_over(&d16_load)).expect("d16 load");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 5. 16-bit VALU (`v_add_nc_u16`) keeps the upper half of v0.
+    let val16 = [
+        w0,
+        w1,
+        0xD703_0000,        // v_add_nc_u16 v0, 1, v1
+        (257 << 9) | 129,
+        0x7D84_0080,
+    ];
+    let p = build_result(&loop_over(&val16)).expect("16-bit valu");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 6. `v_writelane_b32` writes only one lane, keeping all others.
+    let writelane = [
+        w0,
+        w1,
+        0xD761_0000,        // v_writelane_b32 v0, s0, 0
+        (128 << 9) | 0,
+        0x7D84_0080,
+    ];
+    let p = build_result(&loop_over(&writelane)).expect("writelane");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 7. `s_bitset1_b32` preserves the other 31 bits of a scalar load.
+    let smem_bitset = [
+        0xBE85_0380, // s_mov_b32 s5, 0 (block 0 entry, not branch target)
+        0xF421_0100, // L: s_buffer_load_dword s4, s[0:3], 0 glc
+        0xFA00_0000,
+        0xBE84_1D81, // s_bitset1_b32 s4, 1
+        0xBF06_8004, // s_cmp_eq_u32 s4, 0
+        0xBF85_FFFB, // s_cbranch_scc1 -5 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build_result(&smem_bitset).expect("s_bitset");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+}
+
+#[test]
+fn entry_exec_and_saveexec_restore_are_full_overwrites() {
+    // image_load v0, v1, s[0:7] dmask:0x1 dim:2D unorm glc
+    let img: [u32; 2] = [0xF000_3108, 0x0000_0001];
+
+    // 1. Counted loop under unmodified entry EXEC overwriting v0 with v2, plus
+    //    an unrelated `s_and_saveexec_b32` after the loop: must NOT be refused.
+    let entry_exec_loop = [
+        0x7E04_0280, // 0: v_mov_b32 v2, 0
+        img[0],      // 1..=2 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 3: v_mov_b32 v0, v2 (full overwrite under entry EXEC)
+        0x7D84_0080, // 4: v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBF87_FFFB, // 5: s_cbranch_vccnz -5 (back to L at word 1)
+        0xBE80_3C6A, // 6: s_and_saveexec_b32 s0, vcc_lo
+        0xBEFE_0300, // 7: s_mov_b32 exec_lo, s0
+        S_ENDPGM,
+    ];
+    let p = build_result(&entry_exec_loop).expect("entry EXEC overwrite must not be refused");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+
+    // 2. Loop after `s_and_saveexec_b32 s0, vcc_lo` + `s_mov_b32 exec_lo, s0`
+    //    restores full entry EXEC: full overwrite, must NOT be refused.
+    let restored_exec_loop = [
+        0xBE80_3C6A, // 0: s_and_saveexec_b32 s0, vcc_lo
+        0xBEFE_0300, // 1: s_mov_b32 exec_lo, s0
+        img[0],      // 2..=3 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 4: v_mov_b32 v0, v2 (full overwrite under restored EXEC)
+        0x7D84_0080, // 5: v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBF87_FFFB, // 6: s_cbranch_vccnz -5 (back to L at word 2)
+        S_ENDPGM,
+    ];
+    let p = build_result(&restored_exec_loop).expect("restored EXEC overwrite must not be refused");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+
+    // 3. Inside narrowed `s_and_saveexec_b32` (before restore), `v_mov_b32`
+    //    keeps disabled lanes, so the coherent image load IS refused.
+    let narrowed_exec_loop = [
+        0xBE80_3C6A, // 0: s_and_saveexec_b32 s0, vcc_lo (narrowed)
+        img[0],      // 1..=2 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 3: v_mov_b32 v0, v2 (partial under narrowed EXEC)
+        0x7D84_0080, // 4: v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBF87_FFFB, // 5: s_cbranch_vccnz -5 (back to L at word 1)
+        0xBEFE_0300, // 6: s_mov_b32 exec_lo, s0
+        S_ENDPGM,
+    ];
+    assert_eq!(build_result(&narrowed_exec_loop), refused_at(4));
+
+    // 4. Wave64 saveexec + restore preserves full 64-bit entry EXEC.
+    let wave64_restored = [
+        0xBE80_246A, // 0: s_and_saveexec_b64 s[0:1], vcc
+        0xBEFE_0400, // 1: s_mov_b64 exec, s[0:1]
+        img[0],      // 2..=3 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 4: v_mov_b32 v0, v2
+        0x7D84_0080, // 5: v_cmp_eq_u32 vcc, 0, v0
+        0xBF87_FFFB, // 6: s_cbranch_vccnz -5 (back to L at word 2)
+        S_ENDPGM,
+    ];
+    let bytes: Vec<u8> = wave64_restored.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p64 = build(&bytes, true, 256).expect("wave64 restored EXEC must not be refused");
+    assert!(coherent_wait_loads(&p64).expect("wait").is_empty());
+
+    // 5. Standard if/else/merge (`s_and_saveexec_b32` / `s_xor_b32` / `s_or_b32`)
+    //    never widens EXEC, so restored EXEC still counts as a full overwrite.
+    let if_else_merge = [
+        0xBE80_3C6A, // 0: s_and_saveexec_b32 s0, vcc_lo
+        0x897E_007E, // 1: s_xor_b32 exec_lo, exec_lo, s0
+        0x887E_007E, // 2: s_or_b32 exec_lo, exec_lo, s0
+        img[0],      // 3..=4 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 5: v_mov_b32 v0, v2
+        0x7D84_0080, // 6: v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBF87_FFFB, // 7: s_cbranch_vccnz -5 (back to L at word 3)
+        S_ENDPGM,
+    ];
+    let p_merge = build_result(&if_else_merge).expect("if/else/merge restored EXEC");
+    assert!(coherent_wait_loads(&p_merge).expect("wait").is_empty());
+}
+
+#[test]
+fn wave64_cross_half_exec_copy_keeps_old_lanes() {
+    let [w0, w1] = load(true, false);
+    let img: [u32; 2] = [0xF000_3108, 0x0000_0001];
+    let build64 = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build(&bytes, true, 256)
+    };
+
+    // 1. `s_mov_b32 exec_lo, exec_hi` copies high half into low half: must NOT
+    //    treat `exec_lo` as covering all low lanes.
+    let lo_from_hi = [
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        w0,          // 1..=2 (L): buffer_load_dword v0, ... glc
+        w1,
+        0xBEFE_037F, // 3: s_mov_b32 exec_lo, exec_hi
+        0x7E00_0281, // 4: v_mov_b32 v0, 1 (partial on low lanes)
+        0xBEFE_04C1, // 5: s_mov_b64 exec, -1
+        0x7D8A_0081, // 6: v_cmp_ne_u32 vcc, 1, v0
+        0xBF87_FFF9, // 7: s_cbranch_vccnz -7 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build64(&lo_from_hi).expect("wave64 lo_from_hi");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 2. Via saved pair: `s_mov_b64 s[4:5], exec; s_mov_b32 exec_lo, s5`.
+    let via_saved = [
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        w0,          // 1..=2 (L)
+        w1,
+        0xBE84_047E, // 3: s_mov_b64 s[4:5], exec
+        0xBEFE_0305, // 4: s_mov_b32 exec_lo, s5
+        0x7E00_0281, // 5: v_mov_b32 v0, 1
+        0xBEFE_04C1, // 6: s_mov_b64 exec, -1
+        0x7D8A_0081, // 7: v_cmp_ne_u32 vcc, 1, v0
+        0xBF87_FFF8, // 8: s_cbranch_vccnz -8 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build64(&via_saved).expect("wave64 via_saved");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 3. `s_and_b32 exec_lo, exec_lo, exec_hi` narrows `exec_lo`.
+    let and_halves = [
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        w0,          // 1..=2 (L)
+        w1,
+        0x877E_7F7E, // 3: s_and_b32 exec_lo, exec_lo, exec_hi
+        0x7E00_0281, // 4: v_mov_b32 v0, 1
+        0xBEFE_04C1, // 5: s_mov_b64 exec, -1
+        0x7D8A_0081, // 6: v_cmp_ne_u32 vcc, 1, v0
+        0xBF87_FFF9, // 7: s_cbranch_vccnz -7 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build64(&and_halves).expect("wave64 and_halves");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 4. Symmetric: `s_mov_b32 exec_hi, exec_lo` keeps old high lanes.
+    let hi_from_lo = [
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        w0,          // 1..=2 (L)
+        w1,
+        0xBEFF_037E, // 3: s_mov_b32 exec_hi, exec_lo
+        0x7E00_0281, // 4: v_mov_b32 v0, 1
+        0xBEFE_04C1, // 5: s_mov_b64 exec, -1
+        0x7D8A_0081, // 6: v_cmp_ne_u32 vcc, 1, v0
+        0xBF87_FFF9, // 7: s_cbranch_vccnz -7 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build64(&hi_from_lo).expect("wave64 hi_from_lo");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 5. Same cross-half copy with a coherent `image_load` is refused.
+    let img_lo_from_hi = [
+        0x7E02_0280,
+        img[0],
+        img[1],
+        0xBEFE_037F,
+        0x7E00_0281,
+        0xBEFE_04C1,
+        0x7D8A_0081,
+        0xBF87_FFF9,
+        S_ENDPGM,
+    ];
+    assert_eq!(build64(&img_lo_from_hi), refused_at(4));
+}
+
+#[test]
+fn widened_exec_prevents_entry_exec_full_overwrite() {
+    let [w0, w1] = load(true, false);
+    let img: [u32; 2] = [0xF000_3108, 0x0000_0001];
+
+    // Fragment WQM pattern: save entry EXEC, widen with `s_wqm_b32`, restore
+    // entry EXEC before `v_mov_b32 v0, 1` (helper lanes keep the loaded flag),
+    // then widen again and test `v0`.
+    let wqm_buf = [
+        0xBE84_037E, // 0: s_mov_b32 s4, exec_lo
+        0xBEFE_097E, // 1: s_wqm_b32 exec_lo, exec_lo
+        w0,          // 2..=3 (L): buffer_load_dword v0, ... glc
+        w1,
+        0xBEFE_0304, // 4: s_mov_b32 exec_lo, s4 (entry EXEC; helper lanes off)
+        0x7E00_0281, // 5: v_mov_b32 v0, 1 (helper lanes keep loaded flag)
+        0xBEFE_097E, // 6: s_wqm_b32 exec_lo, exec_lo
+        0x7D8A_0081, // 7: v_cmp_ne_u32 vcc_lo, 1, v0
+        0xBF87_FFF9, // 8: s_cbranch_vccnz -7 (back to L at word 2)
+        S_ENDPGM,
+    ];
+    let p = build_result(&wqm_buf).expect("wqm buffer wait loop");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    let wqm_img = [
+        0xBE84_037E,
+        0xBEFE_097E,
+        img[0],
+        img[1],
+        0xBEFE_0304,
+        0x7E00_0281,
+        0xBEFE_097E,
+        0x7D8A_0081,
+        0xBF87_FFF9,
+        S_ENDPGM,
+    ];
+    assert_eq!(build_result(&wqm_img), refused_at(8));
+}
+
+#[test]
+fn d16_image_load_with_dmask_zero_keeps_upper_half() {
+    let [w0, w1] = load(true, false);
+    // `image_load v0, v1, s[0:7] dmask:0x0 dim:2D unorm d16`: decodes as 1
+    // component (one 16-bit half), keeping the upper 16 bits of v0.
+    let img_dmask0_d16: [u32; 2] = [0xF000_1008, 0x8000_0001];
+    let body = [w0, w1, img_dmask0_d16[0], img_dmask0_d16[1], 0x7D84_0080];
+    let p = build_result(&loop_over(&body)).expect("d16 dmask 0");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+}
+
+#[test]
+fn v_interp_p2_f32_carries_wait_load_dependence() {
+    let [w0, w1] = load(true, false);
+    // v_interp_p2_f32 v0, v1, attr0.x accumulates old v0.
+    let interp_p2 = [w0, w1, 0xC801_0001, 0x7D84_0080];
+    let p = build_result(&loop_over(&interp_p2)).expect("v_interp_p2_f32");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // v_interp_p1_f32 v0, v1, attr0.x overwrites v0 without reading old v0.
+    let interp_p1 = [w0, w1, 0xC800_0001, 0x7D84_0080];
+    let p = build_result(&loop_over(&interp_p1)).expect("v_interp_p1_f32");
+    assert!(coherent_wait_loads(&p).expect("wait").is_empty());
+}
+
+#[test]
+fn d16_loads_with_tfe_or_lwe_pick_payload_vgpr() {
+    let load_into = |vdata: u32| [0xE030_4000u32, 0x7D00_0000 | (vdata << 8)];
+    let cmp_zero = |vsrc1: u32| 0x7D84_0080u32 | (vsrc1 << 9);
+
+    // `buffer_load_format_d16_xyz v[0:2], off, s[0:3], null tfe` writes:
+    //   v0 (full x,y), v1 (half z, keeps upper 16 bits), v2 (full tfe status).
+    let d16_xyz_tfe: [u32; 2] = [0xE208_0000, 0x7D80_0000];
+    let [l1_0, l1_1] = load_into(1);
+    let p_payload = build_result(&loop_over(&[l1_0, l1_1, d16_xyz_tfe[0], d16_xyz_tfe[1], cmp_zero(1)]))
+        .expect("d16_xyz tfe payload");
+    assert_eq!(
+        coherent_wait_loads(&p_payload).expect("wait").len(),
+        1,
+        "v1 keeps its upper half even when tfe appends v2"
+    );
+
+    let [l2_0, l2_1] = load_into(2);
+    let p_status = build_result(&loop_over(&[l2_0, l2_1, d16_xyz_tfe[0], d16_xyz_tfe[1], cmp_zero(2)]))
+        .expect("d16_xyz tfe status");
+    assert!(
+        coherent_wait_loads(&p_status).expect("wait").is_empty(),
+        "tfe status VGPR v2 is a full 32-bit overwrite"
+    );
+
+    // `image_load v[0:1], v4, s[0:7] dmask:0x1 dim:2D unorm d16 lwe` writes:
+    //   v0 (half r, keeps upper 16 bits), v1 (full lwe status).
+    let img_d16_lwe: [u32; 2] = [0xF002_1108, 0x8000_0004];
+    let [l0_0, l0_1] = load_into(0);
+    let p_img_payload =
+        build_result(&loop_over(&[l0_0, l0_1, img_d16_lwe[0], img_d16_lwe[1], cmp_zero(0)]))
+            .expect("image d16 lwe payload");
+    assert_eq!(
+        coherent_wait_loads(&p_img_payload).expect("wait").len(),
+        1,
+        "v0 keeps its upper half even when lwe appends v1"
+    );
+
+    let p_img_status =
+        build_result(&loop_over(&[l1_0, l1_1, img_d16_lwe[0], img_d16_lwe[1], cmp_zero(1)]))
+            .expect("image d16 lwe status");
+    assert!(
+        coherent_wait_loads(&p_img_status).expect("wait").is_empty(),
+        "lwe status VGPR v1 is a full 32-bit overwrite"
+    );
 }
 
 #[test]

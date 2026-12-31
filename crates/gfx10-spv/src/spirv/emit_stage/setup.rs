@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct PreparedStage {
     pub(super) rtz_interp_p2: std::collections::HashSet<(usize, usize)>,
+    pub(super) wait_loads: std::collections::HashSet<(usize, usize)>,
     pub(super) bvh_mode: BvhMode,
     pub(super) bvh_address_mode: BvhAddressMode,
     pub(super) bvh_float_mode: BvhFloatMode,
@@ -114,6 +115,7 @@ pub(super) fn prepare_stage(
     // double/half round mode (RNE unless overridden). Checked before any
     // planning, so a refused program never starts a module.
     let rtz_interp_p2 = crate::spirv::setreg::check_setreg(program, options.initial_half_round())?;
+    let wait_loads = crate::ir::coherent_wait_loads(program)?;
     let stage = config.stage();
     let is_graphics = matches!(stage, Stage::Vertex | Stage::Fragment);
     if stage != Stage::Compute && stage != Stage::Mesh {
@@ -652,6 +654,19 @@ pub(super) fn prepare_stage(
                 _ => u32_bits.push(MEMORY_SEMANTICS_DEVICE_ACQUIRE_RELEASE),
             }
             u32_bits.push(SCOPE_DEVICE);
+        }
+    }
+    if !wait_loads.is_empty() {
+        u32_bits.extend([SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE]);
+        let has_global_dword_wait = wait_loads.iter().any(|&(bi, ii)| {
+            matches!(
+                parse_global(program.blocks[bi].insts[ii].name()),
+                Some(GlobalOp::LoadDwords(_))
+            )
+        });
+        if has_global_dword_wait {
+            u32_bits.extend([3, 32]);
+            u64_bits.extend([4, 0xFFFF_FFFF_FFFF_FFFC]);
         }
     }
 
@@ -1646,6 +1661,7 @@ pub(super) fn prepare_stage(
 
     Ok(PreparedStage {
         rtz_interp_p2,
+        wait_loads,
         bvh_mode: options.bvh_mode(),
         bvh_address_mode: options.bvh_address_mode(),
         bvh_float_mode: options.bvh_float_mode(),

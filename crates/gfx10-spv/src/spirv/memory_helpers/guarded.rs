@@ -66,6 +66,63 @@ pub(in crate::spirv) fn guarded_load_helper(
     writer.op(OP_FUNCTION_END, &[]);
 }
 
+/// `u32 atomic_load(u64 address, bool allowed)`: one guarded Device-scope
+/// acquire dword load (`OpAtomicLoad`), or 0 when the caller's guard is false.
+///
+/// Mirrors [`guarded_load_helper`] with identical bounds/EXEC guards and
+/// out-of-range zero result, used for coherent buffer/global loads that decide
+/// a wait loop.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn guarded_atomic_load_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    zero: u32,
+    scope: u32,
+    semantics: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, address]);
+    let value = writer.id();
+    writer.op(
+        OP_ATOMIC_LOAD,
+        &[u32_type, value, pointer, scope, semantics],
+    );
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[u32_type, result, value, load, zero, out]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
 /// `void store(u64 address, u32 value, bool allowed)`: one dword of a raw
 /// MUBUF or predicated global store, dropped when the caller's guard is false.
 ///
@@ -110,6 +167,128 @@ pub(in crate::spirv) fn guarded_store_helper(
 
     writer.op(OP_LABEL, &[merge]);
     writer.op(OP_RETURN, &[]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `u32 global_atomic_load(u64 address, bool allowed)`: one guarded
+/// Device-scope acquire dword load (`OpAtomicLoad`) for `global_load_dword*`
+/// deciding a wait loop.
+///
+/// Keeps a single aligned `OpAtomicLoad` fast path when `(address & 3) == 0`;
+/// when `address` is unaligned, reads the two 4-byte-aligned dwords straddling
+/// `address` via `OpAtomicLoad` and assembles the little-endian bytes so no
+/// unaligned 32-bit atomic is ever issued.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn global_atomic_load_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    zero: u32,
+    three: u32,
+    thirty_two: u32,
+    four64: u32,
+    align_mask64: u32,
+    scope: u32,
+    semantics: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[u32_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let load_blk = writer.id();
+    let out_blk = writer.id();
+    let outer_merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load_blk, out_blk]);
+
+    writer.op(OP_LABEL, &[load_blk]);
+    let addr32 = writer.id();
+    writer.op(OP_U_CONVERT, &[u32_type, addr32, address]);
+    let rem = writer.id();
+    writer.op(OP_BITWISE_AND, &[u32_type, rem, addr32, three]);
+    let is_aligned = writer.id();
+    writer.op(OP_I_EQUAL, &[bool_type, is_aligned, rem, zero]);
+    let aligned_blk = writer.id();
+    let unaligned_blk = writer.id();
+    let inner_merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
+    writer.op(
+        OP_BRANCH_CONDITIONAL,
+        &[is_aligned, aligned_blk, unaligned_blk],
+    );
+
+    writer.op(OP_LABEL, &[aligned_blk]);
+    let ptr_aligned = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, ptr_aligned, address]);
+    let val_aligned = writer.id();
+    writer.op(
+        OP_ATOMIC_LOAD,
+        &[u32_type, val_aligned, ptr_aligned, scope, semantics],
+    );
+    writer.op(OP_BRANCH, &[inner_merge]);
+
+    writer.op(OP_LABEL, &[unaligned_blk]);
+    let addr0 = writer.id();
+    writer.op(OP_BITWISE_AND, &[u64_type, addr0, address, align_mask64]);
+    let ptr0 = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, ptr0, addr0]);
+    let w0 = writer.id();
+    writer.op(OP_ATOMIC_LOAD, &[u32_type, w0, ptr0, scope, semantics]);
+    let addr1 = writer.id();
+    writer.op(OP_IADD, &[u64_type, addr1, addr0, four64]);
+    let ptr1 = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, ptr1, addr1]);
+    let w1 = writer.id();
+    writer.op(OP_ATOMIC_LOAD, &[u32_type, w1, ptr1, scope, semantics]);
+    let lo_shift = writer.id();
+    writer.op(OP_SHIFT_LEFT_LOGICAL, &[u32_type, lo_shift, rem, three]);
+    let hi_shift = writer.id();
+    writer.op(OP_I_SUB, &[u32_type, hi_shift, thirty_two, lo_shift]);
+    let lo_part = writer.id();
+    writer.op(OP_SHIFT_RIGHT_LOGICAL, &[u32_type, lo_part, w0, lo_shift]);
+    let hi_part = writer.id();
+    writer.op(OP_SHIFT_LEFT_LOGICAL, &[u32_type, hi_part, w1, hi_shift]);
+    let val_unaligned = writer.id();
+    writer.op(OP_BITWISE_OR, &[u32_type, val_unaligned, lo_part, hi_part]);
+    writer.op(OP_BRANCH, &[inner_merge]);
+
+    writer.op(OP_LABEL, &[inner_merge]);
+    let value = writer.id();
+    writer.op(
+        OP_PHI,
+        &[
+            u32_type,
+            value,
+            val_aligned,
+            aligned_blk,
+            val_unaligned,
+            unaligned_blk,
+        ],
+    );
+    writer.op(OP_BRANCH, &[outer_merge]);
+
+    writer.op(OP_LABEL, &[out_blk]);
+    writer.op(OP_BRANCH, &[outer_merge]);
+
+    writer.op(OP_LABEL, &[outer_merge]);
+    let result = writer.id();
+    writer.op(
+        OP_PHI,
+        &[u32_type, result, value, inner_merge, zero, out_blk],
+    );
+    writer.op(OP_RETURN_VALUE, &[result]);
     writer.op(OP_FUNCTION_END, &[]);
 }
 

@@ -72,6 +72,7 @@ mod static_sampler;
 mod sweep_alone;
 mod tbuffer;
 mod vcc_scalar;
+mod wait;
 mod wave;
 mod wide;
 mod wide_extra;
@@ -2869,10 +2870,14 @@ fn eval_spirv_inner(
                 }
                 other => panic!("atomic target {other:?}"),
             };
-            let old = read_word(self, &target);
             if op == 227 {
+                if let Val::Phys(address) = target {
+                    wait::on_phys_atomic_load(address, self.memory);
+                }
+                let old = read_word(self, &target);
                 return Val::Int(u64::from(old), 32);
             }
+            let old = read_word(self, &target);
             let next = match op {
                 229 => self.int_lane(locals, a[5], lane).0 as u32,
                 230 => {

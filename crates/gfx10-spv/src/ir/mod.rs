@@ -33,4 +33,5 @@ pub(crate) use cfg::{
     without_early_outs, without_skips,
 };
 pub(crate) use effects::operand_reads;
+pub(crate) use wait::coherent_wait_loads;
 pub use types::{Block, EXEC, Exit, Inst, M0, PARKED, Phi, Program, Reg, VCC, Value};

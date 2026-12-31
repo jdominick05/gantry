@@ -520,17 +520,47 @@ Device memory scope), whatever its count:
   the wait stands. A mesh program also keeps it before a barrier.
 
 The other `s_waitcnt` forms still emit nothing, and cache invalidations are not
-modelled. `glc` and `dlc` loads are translated as plain loads, so a driver may
-reuse the first value and a loop that waits on one may never end. Such a program
-is refused (`"coherent load in a wait loop"`) when, for a load inside a loop,
+modelled. A `glc` or `dlc` buffer, global or scalar load inside a loop is
+emitted as a Device-scope acquire `OpAtomicLoad` (`Acquire | UniformMemory`,
+`0x42`) per dword — preserving the same bounds checks, sub-dword extraction and
+out-of-range zero results as the plain load, and splitting an unaligned
+`global_load_dword*` across its two aligned neighbour dwords while keeping a
+single aligned fast path — when
 
-- the loaded value reaches an exit of that loop through registers;
+- the loaded value reaches an exit of that loop through registers, including
+  through partial writes that keep old lanes or bits (vector writes under
+  `EXEC`, SDWA with `UNUSED_PRESERVE`, 16-bit loads including `d16` images with
+  `dmask == 0` and 16-bit results that keep the other half, `v_writelane_b32`,
+  `s_bitset*`, accumulators including `v_interp_p2_f32`, partial DPP/permlane,
+  and relative VGPR writes); or
 - it reaches a store, an atomic or an LDS write in the loop, or decides any
-  branch of a loop that has one, as memory is not followed; or
-- the load writes to LDS.
+  branch of a loop that has one, as memory is not followed.
 
-This also refuses some loops that do not wait, such as a copy loop over
-coherent data.
+A VGPR write counts as a full overwrite only when `EXEC` is provably constant
+all-ones (`-1`), or equals entry `EXEC` (or a saved copy/restore of it) in a
+program where no instruction ever widens `EXEC` beyond entry `EXEC` (tracked
+separately for the low and high 32-bit halves in wave64). Any other write is
+conservatively treated as keeping old lanes. For buffer, global and scalar
+loads a conservative hit only emits an extra `OpAtomicLoad`; for coherent
+`image_load`/`image_sample`/`image_gather` inside a loop it causes a refusal,
+which can hit programs that widen `EXEC` anywhere (such as fragment WQM
+`s_wqm_*` or `s_mov exec, -1`) or copy across wave64 `EXEC` halves and reuse
+the image-load destination register under entry `EXEC` (or another non-constant
+mask) on the way to a loop exit.
+
+Coherent loads outside such loops and all stores (including `glc`/`dlc` stores)
+stay unchanged (word-identical output for programs without a wait loop).
+Coherent image loads in a wait loop and coherent loads into LDS inside any loop
+remain refused (`"coherent load in a wait loop"`).
+
+Because modules use `OpMemoryModel PhysicalStorageBuffer64 GLSL450` (not
+`VulkanMemoryModel`) and `value_pointer` carries no `Coherent` decoration, the
+Vulkan specification does not strictly guarantee that `Acquire | UniformMemory`
+makes plain non-atomic stores visible or guarantees cross-workgroup forward
+progress; this lowering relies on drivers not hoisting or reusing `OpAtomicLoad`
+across iterations, flushing/invalidating device caches on Device-scope
+`UniformMemory` atomics and `s_waitcnt_vscnt` barriers, and scheduling
+concurrent producer work.
 
 ### 5.7 Reflection and host checks
 
