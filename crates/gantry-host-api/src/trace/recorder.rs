@@ -886,6 +886,11 @@ impl HostGpu for RecordingHost {
         self.inner.lost_device_report()
     }
 
+    // Not traced: diagnostic query for the lost path.
+    fn image_address_ranges(&self) -> crate::loss::ImageAddressRanges {
+        self.inner.image_address_ranges()
+    }
+
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
         let result = self.inner.fence_value(fence);
         let mut book = self.book();

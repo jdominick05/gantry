@@ -149,6 +149,26 @@ impl TileTable {
         self.mapped_tiles
     }
 
+    /// Number of bound and unbound tiles for a tracked reserved texture, or
+    /// `None` if `texture` is not tracked.
+    pub fn texture_tile_counts(&self, texture: TextureId) -> Option<(u64, u64)> {
+        let tiled = self.textures.get(&texture)?;
+        let bound = tiled.mapped.len() as u64;
+        let mut total = 0u64;
+        let non_tail_mips = tiled.tiling.first_tail_mip.min(tiled.mip_levels);
+        for mip in 0..non_tail_mips {
+            let (cols, rows) = tiled.tiling.level_tiles(tiled.width, tiled.height, mip);
+            let level = u64::from(cols)
+                .saturating_mul(u64::from(rows))
+                .saturating_mul(u64::from(tiled.array_layers));
+            total = total.saturating_add(level);
+        }
+        let tail =
+            u64::from(tiled.tiling.tail_tiles).saturating_mul(u64::from(tiled.tiling.tail_count));
+        total = total.saturating_add(tail);
+        Some((bound, total.saturating_sub(bound)))
+    }
+
     /// Stop tracking `texture`, freeing its pool tiles.
     ///
     /// Returns the destroyed pools that no texture maps into any more; the

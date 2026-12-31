@@ -233,6 +233,7 @@ use textures::TextureTable;
 pub use textures::{a8_support, A8Hook};
 
 mod a8;
+mod amd_descriptor;
 mod binary_pipelines;
 mod binder;
 mod call_marks;
@@ -241,6 +242,7 @@ mod device;
 mod draws;
 mod execution;
 mod heaps;
+mod image_addresses;
 mod lifecycle;
 mod loss;
 mod loss_report;
@@ -588,6 +590,14 @@ pub struct VkHost {
     call_marks: call_marks::CallMarks,
     /// What was seen of a device loss.
     lost_report: Mutex<Option<gantry_host_api::LostDeviceReport>>,
+    /// Lock-free `VK_EXT_descriptor_buffer` loader for host-only image
+    /// descriptor queries on the device-loss path.
+    descriptor_buffer: Option<crate::descriptors::DescriptorBuffer>,
+    /// Whether destroyed image addresses are captured into `destroyed_images`
+    /// (true only on decodable AMD devices while fault diagnostics are active).
+    track_destroyed_images: bool,
+    /// Bounded 4,096-entry ring of recently destroyed image addresses.
+    destroyed_images: image_addresses::DestroyedImages,
     context: Context,
 }
 
@@ -607,6 +617,8 @@ pub(super) struct SparseTexture {
     /// Bind-timeline value captured when the texture is destroyed, which must
     /// complete before the `VkImage` and its metadata allocations are freed.
     pub(super) bind_gate: u64,
+    /// Virtual address space size (`VkMemoryRequirements::size`).
+    pub(super) size: u64,
 }
 
 /// A texture's image and the memory bound to it. A swapchain image has no
@@ -623,6 +635,9 @@ struct VkTexture {
     /// metadata aspect) and its bind-timeline retirement gate. Its tiles belong
     /// to tile pools.
     sparse: Option<SparseTexture>,
+    /// Cached decoded GPU base address populated when a view is destroyed
+    /// while fault diagnostics are active.
+    cached_address: Option<image_addresses::CachedImageAddress>,
 }
 
 /// A command list's buffer and the shared pool it is from; the default while
@@ -1001,6 +1016,17 @@ impl VkHost {
         };
         let markers = markers::Markers::new(&context, &allocator);
         let call_marks = call_marks::CallMarks::new(&context, &allocator, markers.is_on());
+        let descriptor_buffer = context
+            .features
+            .descriptor_buffer
+            .then(|| crate::descriptors::DescriptorBuffer::new(&context).ok())
+            .flatten();
+        let track_destroyed_images = Self::should_track_destroyed_images(
+            adapter.vendor_id,
+            descriptor_buffer.is_some(),
+            &context,
+            markers.is_on(),
+        );
         Ok(Self {
             adapter,
             device,
@@ -1070,6 +1096,9 @@ impl VkHost {
             markers,
             call_marks,
             lost_report: Mutex::new(None),
+            descriptor_buffer,
+            track_destroyed_images,
+            destroyed_images: image_addresses::DestroyedImages::default(),
             context,
         })
     }
@@ -1652,6 +1681,10 @@ impl HostGpu for VkHost {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    fn image_address_ranges(&self) -> gantry_host_api::ImageAddressRanges {
+        self.image_address_ranges_now()
     }
 
     // ── swapchain ────────────────────────────────────────────────────────────

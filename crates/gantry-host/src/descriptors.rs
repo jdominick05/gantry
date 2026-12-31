@@ -143,6 +143,48 @@ impl DescriptorBuffer {
         unsafe { self.loader.get_descriptor(info, out) };
     }
 
+    /// Encode a sampled or storage image descriptor for `view` using host-only
+    /// `vkGetDescriptorEXT` (allowed on a lost device per Vulkan spec).
+    pub(crate) fn encode_image_view(
+        &self,
+        view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+        storage: bool,
+    ) -> Option<Vec<u8>> {
+        if view == vk::ImageView::null() {
+            return None;
+        }
+        let (ty, len) = if storage {
+            (vk::DescriptorType::STORAGE_IMAGE, self.sizes.storage_image)
+        } else {
+            (vk::DescriptorType::SAMPLED_IMAGE, self.sizes.sampled_image)
+        };
+        let len = usize::try_from(len).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let image_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(image_layout);
+        let data = if storage {
+            vk::DescriptorDataEXT {
+                p_storage_image: &image_info,
+            }
+        } else {
+            vk::DescriptorDataEXT {
+                p_sampled_image: &image_info,
+            }
+        };
+        let info = vk::DescriptorGetInfoEXT {
+            ty,
+            data,
+            ..Default::default()
+        };
+        let mut bytes = vec![0u8; len];
+        self.encode(&info, &mut bytes);
+        Some(bytes)
+    }
+
     pub(crate) fn bind(
         &self,
         cmd: vk::CommandBuffer,
@@ -375,6 +417,31 @@ impl Heap {
 
     pub fn destroy(self, allocator: &Allocator) {
         allocator.destroy_buffer(self.buffer);
+    }
+
+    /// Read already-written descriptor bytes for `(set, binding, slot)` from
+    /// the host-visible descriptor heap without making any Vulkan call.
+    pub(crate) fn read_descriptor_bytes(
+        &self,
+        descriptor_buffer: &DescriptorBuffer,
+        set: u32,
+        binding: u32,
+        slot: u32,
+        kind: BindingKind,
+    ) -> Option<Vec<u8>> {
+        let len = descriptor_buffer.sizes.size_of(kind);
+        let set_offset = self.set_offset(set).ok()?;
+        let binding_offset =
+            checked_binding_offset(&self.bindings, binding, kind, len, self.layout_size, slot)
+                .ok()?;
+        let offset = usize::try_from(set_offset.checked_add(binding_offset)?).ok()?;
+        let len = usize::try_from(len).ok()?;
+        let base = self.buffer.mapped()?;
+        let mut bytes = vec![0u8; len];
+        // SAFETY: `set_offset` and `checked_binding_offset` guarantee
+        // `offset..offset + len` lies inside the mapped heap buffer.
+        unsafe { std::ptr::copy_nonoverlapping(base.add(offset), bytes.as_mut_ptr(), len) };
+        Some(bytes)
     }
 
     fn write_descriptor(
@@ -685,6 +752,36 @@ impl FixedTextureSet {
 
     pub fn uses_descriptor_buffer(&self) -> bool {
         self.path == TextureBindingPath::DescriptorBuffer
+    }
+
+    /// Read already-written `SAMPLED_IMAGE` descriptor bytes for `slot` from
+    /// the descriptor-buffer heap, or `None` on the legacy backend.
+    pub(crate) fn read_sampled_image_bytes(&self, slot: u32) -> Option<Vec<u8>> {
+        match &self.backend {
+            FixedSetBackend::DescriptorBuffer { loader, heap, .. } => heap.read_descriptor_bytes(
+                loader,
+                0,
+                TextureReflection::IMAGE_BINDING,
+                slot,
+                BindingKind::SampledImage,
+            ),
+            FixedSetBackend::Legacy { .. } => None,
+        }
+    }
+
+    /// Read already-written `STORAGE_IMAGE` descriptor bytes for `slot` from
+    /// the descriptor-buffer heap, or `None` on the legacy backend.
+    pub(crate) fn read_storage_image_bytes(&self, slot: u32) -> Option<Vec<u8>> {
+        match &self.backend {
+            FixedSetBackend::DescriptorBuffer { loader, heap, .. } => heap.read_descriptor_bytes(
+                loader,
+                0,
+                TextureReflection::STORAGE_IMAGE_BINDING,
+                slot,
+                BindingKind::StorageImage,
+            ),
+            FixedSetBackend::Legacy { .. } => None,
+        }
     }
 
     pub fn write_sampled_image(

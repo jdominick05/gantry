@@ -1897,6 +1897,24 @@ impl<I, V> TextureTable<I, V> {
         self.textures.get(texture)
     }
 
+    pub(crate) fn get_mut(&mut self, texture: TextureId) -> GpuResult<&mut Texture<I>> {
+        self.textures.get_mut(texture)
+    }
+
+    /// Iterate over every live texture `(id, &Texture<I>)`.
+    pub(crate) fn iter_textures(&self) -> impl Iterator<Item = (TextureId, &Texture<I>)> + '_ {
+        self.textures.iter()
+    }
+
+    /// Iterate over every live view `(id, &TextureViewDesc, &V)`.
+    pub(crate) fn iter_views(
+        &self,
+    ) -> impl Iterator<Item = (TextureViewId, &TextureViewDesc, &V)> + '_ {
+        self.views
+            .iter()
+            .map(|(id, view)| (id, &view.desc, &view.payload))
+    }
+
     /// The queued initial transition of `texture` was submitted as
     /// host-timeline `ready`. A destroyed texture is left alone.
     pub(crate) fn set_ready(&mut self, texture: TextureId, ready: u64) {
@@ -1990,6 +2008,18 @@ impl<I, V> TextureTable<I, V> {
         last: u64,
         on_image: impl FnOnce(&mut I),
     ) -> Option<(u64, Vec<V>)> {
+        let (gate, _, views) = self.retire_at_detailed(texture, last, on_image)?;
+        Some((gate, views.into_iter().map(|(_, v)| v).collect()))
+    }
+
+    /// Same as [`Self::retire_at`], also returning the removed texture's
+    /// description and each removed view's description alongside its payload.
+    pub(crate) fn retire_at_detailed(
+        &mut self,
+        texture: TextureId,
+        last: u64,
+        on_image: impl FnOnce(&mut I),
+    ) -> Option<(u64, TextureDesc, Vec<(TextureViewDesc, V)>)> {
         let owned = self
             .textures
             .get(texture)
@@ -1997,11 +2027,12 @@ impl<I, V> TextureTable<I, V> {
         if !owned {
             return None;
         }
-        let (mut entry, views) = self.remove(texture)?;
+        let (mut entry, views) = self.remove_with_descs(texture)?;
+        let desc = entry.desc;
         on_image(&mut entry.payload);
         let gate = entry.ready.max(last);
         self.retired.push((gate, entry.payload));
-        Some((gate, views))
+        Some((gate, desc, views))
     }
 
     /// Release one image of a swapchain and every view over it, for a resize
@@ -2016,12 +2047,21 @@ impl<I, V> TextureTable<I, V> {
 
     /// Take `texture` and the views over it out of the table.
     fn remove(&mut self, texture: TextureId) -> Option<(Texture<I>, Vec<V>)> {
+        let (entry, views) = self.remove_with_descs(texture)?;
+        Some((entry, views.into_iter().map(|(_, v)| v).collect()))
+    }
+
+    /// Take `texture` and the views over it (with descriptions) out of the table.
+    fn remove_with_descs(
+        &mut self,
+        texture: TextureId,
+    ) -> Option<(Texture<I>, Vec<(TextureViewDesc, V)>)> {
         let entry = self.textures.remove(texture)?;
         let views = self
             .views
             .remove_matching(|view| view.desc.texture == texture)
             .into_iter()
-            .map(|view| view.payload)
+            .map(|view| (view.desc, view.payload))
             .collect();
         Some((entry, views))
     }

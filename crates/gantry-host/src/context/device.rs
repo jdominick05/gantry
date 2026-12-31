@@ -1000,8 +1000,14 @@ impl Context {
             submit_markers_per_list,
             submit_markers_calls,
             debug,
+            address_report_wanted,
             address_report,
         })
+    }
+
+    /// Whether `VK_EXT_device_fault` was enabled on this device.
+    pub(crate) fn has_device_fault(&self) -> bool {
+        self.get_device_fault_info.is_some()
     }
 
     /// Fail when the validation layer reported errors during this process.

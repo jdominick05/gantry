@@ -411,6 +411,10 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
     host.destroy_texture_view(plain);
     host.destroy_texture(mapped);
     assert!(host.lost_device_report().is_none(), "no device was lost");
+    assert!(matches!(
+        host.image_address_ranges(),
+        gantry_host_api::ImageAddressRanges::Unavailable { .. }
+    ));
 
     // Global barriers (RFC 0010), on every list kind, with a real barrier, a
     // narrower one and an empty slice: the default refuses all of them with
@@ -757,7 +761,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 56] = [
+const DEFAULTED: [&str; 57] = [
     "lost_device_report",
     "draw_indirect",
     "draw_indexed_indirect",
@@ -832,6 +836,8 @@ const DEFAULTED: [&str; 56] = [
     "set_pipeline_binary_store",
     // View channel mapping, appended in declaration order.
     "create_texture_view_mapped",
+    // Image address diagnostics, appended in declaration order.
+    "image_address_ranges",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether

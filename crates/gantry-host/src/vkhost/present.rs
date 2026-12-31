@@ -324,6 +324,7 @@ impl VkHost {
                     allocation: None,
                     placed_heap: None,
                     req_size: None,
+                    cached_address: None,
                 };
                 textures.insert_swapchain_image(desc, payload)
             })
