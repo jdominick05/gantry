@@ -635,8 +635,8 @@ struct VkTexture {
     /// metadata aspect) and its bind-timeline retirement gate. Its tiles belong
     /// to tile pools.
     sparse: Option<SparseTexture>,
-    /// Cached decoded GPU base address populated when a view is destroyed
-    /// while fault diagnostics are active.
+    /// Cached decoded GPU base address populated when a view is bound to a
+    /// fixed-set descriptor-buffer slot while fault diagnostics are active.
     cached_address: Option<image_addresses::CachedImageAddress>,
 }
 

@@ -159,6 +159,9 @@ pub enum ImageStartCaveat {
     /// The hardware descriptor carries a non-zero base level or base array
     /// field that shifts the decoded base.
     DescriptorBaseOffset,
+    /// The hardware descriptor uses an XOR-tiled swizzle mode whose low
+    /// pipe/bank XOR bits were masked down to the tile block boundary.
+    TileBlockAlignedDown,
 }
 
 impl ImageStartCaveat {
@@ -170,6 +173,7 @@ impl ImageStartCaveat {
             Self::StencilPlaneOffset => "stencil-plane",
             Self::CompressedOrMetadata => "compressed",
             Self::DescriptorBaseOffset => "base-offset",
+            Self::TileBlockAlignedDown => "tile-aligned",
         }
     }
 }

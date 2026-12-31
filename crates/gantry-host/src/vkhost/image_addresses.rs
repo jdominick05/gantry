@@ -2,9 +2,11 @@
 //!
 //! - Runs only when a device loss is reported (or when a caller explicitly
 //!   calls [`gantry_host_api::HostGpu::image_address_ranges`]), never per frame.
-//! - The only runtime cost is the bounded 4,096-entry ring of recently
-//!   destroyed image addresses (`DestroyedImages`), kept only while existing
-//!   fault diagnostics are enabled on a decodable device.
+//! - Nothing is decoded and no descriptor is fetched on view or image destroy:
+//!   while existing fault diagnostics are on, binding a view into a fixed-set
+//!   descriptor-buffer slot caches its already-written 32-byte prefix on the
+//!   stack once per image, and `destroy_texture` only pushes that cached
+//!   address into the bounded 4,096-entry ring (`DestroyedImages`).
 //! - On the lost path every lock uses `try_lock` / `try_read`, every Vulkan
 //!   call is host-only (`vkGetDescriptorEXT` and `vkGetImageMemoryRequirements`),
 //!   and the scan is capped at [`IMAGE_ADDRESS_QUERY_BUDGET`] (200 ms).
@@ -28,7 +30,9 @@ use super::amd_descriptor::{
     check_vendor, decode_image_descriptor, DecodedImageDescriptor, ViewContext,
 };
 use super::pipelines::TextureSet;
-use super::{VkHost, VkView};
+use super::textures::TextureTable;
+use super::{VkHost, VkTexture, VkView};
+use crate::address_log::MemoryVerifyOutcome;
 use crate::descriptors::DescriptorBuffer;
 
 /// Hard wall-clock time budget for [`VkHost::image_address_ranges_now`].
@@ -42,10 +46,12 @@ const CAVEAT_NON_ZERO_LAYER: u8 = 1 << 1;
 const CAVEAT_STENCIL_PLANE: u8 = 1 << 2;
 const CAVEAT_COMPRESSED: u8 = 1 << 3;
 const CAVEAT_DESC_BASE_OFFSET: u8 = 1 << 4;
+const CAVEAT_TILE_ALIGNED: u8 = 1 << 5;
 
-/// Compact cached decode attached to a live `VkTexture` when one of its views
-/// is destroyed while fault diagnostics are active, so a subsequent texture
-/// destroy or device loss still knows the image's address.
+const VIEW_OFFSET_CAVEATS: u8 = CAVEAT_NON_ZERO_MIP | CAVEAT_NON_ZERO_LAYER | CAVEAT_STENCIL_PLANE;
+
+/// Compact cached decode attached to a live `VkTexture` when a view is bound
+/// into the fixed descriptor-buffer set while fault diagnostics are active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CachedImageAddress {
     pub(super) address: u64,
@@ -63,6 +69,7 @@ impl CachedImageAddress {
                 ImageStartCaveat::StencilPlaneOffset => CAVEAT_STENCIL_PLANE,
                 ImageStartCaveat::CompressedOrMetadata => CAVEAT_COMPRESSED,
                 ImageStartCaveat::DescriptorBaseOffset => CAVEAT_DESC_BASE_OFFSET,
+                ImageStartCaveat::TileBlockAlignedDown => CAVEAT_TILE_ALIGNED,
             };
         }
         Self {
@@ -70,6 +77,13 @@ impl CachedImageAddress {
             exact_start: decoded.exact_start,
             caveats_bits: bits,
         }
+    }
+
+    /// Whether this cached decode came from a view with a non-zero mip/layer
+    /// or stencil-plane offset (as opposed to image-level caveats such as
+    /// compression or tile-block alignment).
+    pub(super) const fn has_view_offset(self) -> bool {
+        (self.caveats_bits & VIEW_OFFSET_CAVEATS) != 0
     }
 
     pub(super) fn to_image_address(self) -> ImageAddress {
@@ -89,11 +103,28 @@ impl CachedImageAddress {
         if self.caveats_bits & CAVEAT_DESC_BASE_OFFSET != 0 {
             caveats.push(ImageStartCaveat::DescriptorBaseOffset);
         }
+        if self.caveats_bits & CAVEAT_TILE_ALIGNED != 0 {
+            caveats.push(ImageStartCaveat::TileBlockAlignedDown);
+        }
         ImageAddress::Known {
             address: self.address,
             exact_start: self.exact_start,
             caveats,
         }
+    }
+}
+
+/// Whether binding a view with `view_has_offset` should decode and cache its
+/// already-written slot descriptor. Returns `false` once a mip-0, layer-0,
+/// non-stencil decode is cached (even on compressed or XOR-tiled images), so
+/// images are never repeatedly decoded.
+const fn should_cache_bound_slot(
+    existing: Option<CachedImageAddress>,
+    view_has_offset: bool,
+) -> bool {
+    match existing {
+        None => true,
+        Some(cached) => cached.has_view_offset() && !view_has_offset,
     }
 }
 
@@ -198,7 +229,7 @@ impl DestroyedImages {
 struct ViewCandidate {
     desc: TextureViewDesc,
     view: VkView,
-    /// `(inexact_rank, unslotted_rank, storage_only_rank, base_mip, base_layer)`
+    /// `(view_offset_rank, unslotted_rank, storage_only_rank, base_mip, base_layer)`
     /// — smaller is better.
     rank: (u8, u8, u8, u32, u32),
 }
@@ -208,13 +239,18 @@ fn view_candidate(
     desc: TextureViewDesc,
     view: VkView,
 ) -> Option<ViewCandidate> {
+    // Vulkan forbids views with both DEPTH and STENCIL aspects in
+    // VkDescriptorImageInfo (VUID-VkDescriptorImageInfo-imageView-01976).
+    if desc.aspect == TextureAspect::DepthStencil {
+        return None;
+    }
     let sampled = view.usage.contains(vk::ImageUsageFlags::SAMPLED);
     let storage = view.usage.contains(vk::ImageUsageFlags::STORAGE);
     if !sampled && !storage {
         return None;
     }
     let stencil_plane = tex_desc.format.has_stencil() && desc.aspect == TextureAspect::Stencil;
-    let inexact = u8::from(desc.base_mip != 0 || desc.base_layer != 0 || stencil_plane);
+    let view_offset = u8::from(desc.base_mip != 0 || desc.base_layer != 0 || stencil_plane);
     let slotted = (sampled && view.slot.is_some()) || (storage && view.storage_slot.is_some());
     let unslotted = u8::from(!slotted);
     let storage_only = u8::from(!sampled);
@@ -222,7 +258,7 @@ fn view_candidate(
         desc,
         view,
         rank: (
-            inexact,
+            view_offset,
             unslotted,
             storage_only,
             desc.base_mip,
@@ -251,24 +287,25 @@ fn sampled_layout(
     }
 }
 
-/// Obtain descriptor bytes for `candidate` from an already-written fixed-set
-/// descriptor-buffer slot when available, otherwise via host-only
-/// `vkGetDescriptorEXT`.
-fn descriptor_bytes_for_view(
+/// Obtain the leading 32 descriptor bytes for `candidate` onto the stack from
+/// an already-written fixed-set descriptor-buffer slot when available,
+/// otherwise via host-only `vkGetDescriptorEXT`.
+fn descriptor_prefix_for_view(
     descriptor_buffer: &DescriptorBuffer,
     texture_set: Option<&TextureSet>,
     candidate: &ViewCandidate,
     separate_depth_stencil: bool,
     needed_set_lock_but_skipped: &mut bool,
-) -> Option<Vec<u8>> {
+) -> Option<[u8; 32]> {
+    debug_assert_ne!(candidate.desc.aspect, TextureAspect::DepthStencil);
     let sampled = candidate.view.usage.contains(vk::ImageUsageFlags::SAMPLED);
     let storage = candidate.view.usage.contains(vk::ImageUsageFlags::STORAGE);
 
     if sampled {
         if let Some(slot) = candidate.view.slot {
             if let Some(set) = texture_set {
-                if let Some(bytes) = set.fixed.read_sampled_image_bytes(slot) {
-                    return Some(bytes);
+                if let Some(prefix) = set.fixed.read_sampled_image_prefix(slot) {
+                    return Some(prefix);
                 }
             } else {
                 *needed_set_lock_but_skipped = true;
@@ -286,8 +323,8 @@ fn descriptor_bytes_for_view(
     if storage {
         if let Some(slot) = candidate.view.storage_slot {
             if let Some(set) = texture_set {
-                if let Some(bytes) = set.fixed.read_storage_image_bytes(slot) {
-                    return Some(bytes);
+                if let Some(prefix) = set.fixed.read_storage_image_prefix(slot) {
+                    return Some(prefix);
                 }
             } else {
                 *needed_set_lock_but_skipped = true;
@@ -312,7 +349,7 @@ fn decode_candidate(
     separate_depth_stencil: bool,
     needed_set_lock_but_skipped: &mut bool,
 ) -> Result<DecodedImageDescriptor, String> {
-    let Some(bytes) = descriptor_bytes_for_view(
+    let Some(prefix) = descriptor_prefix_for_view(
         descriptor_buffer,
         texture_set,
         candidate,
@@ -327,7 +364,47 @@ fn decode_candidate(
         stencil_plane_of_combined: tex_desc.format.has_stencil()
             && candidate.desc.aspect == TextureAspect::Stencil,
     };
-    decode_image_descriptor(vendor_id, &bytes, view_ctx)
+    decode_image_descriptor(vendor_id, &prefix, view_ctx)
+}
+
+/// Choose between a previously cached decode and decoding a live view.
+///
+/// A cached mip-0 / layer-0 / non-stencil decode (even on a compressed or
+/// XOR-tiled image) is never overwritten by an offset live view (`rank.0 != 0`).
+fn resolve_image_address(
+    cached: Option<CachedImageAddress>,
+    candidate: Option<&ViewCandidate>,
+    decode_live: impl FnOnce(&ViewCandidate) -> Result<DecodedImageDescriptor, String>,
+) -> ImageAddress {
+    if let Some(c) = cached {
+        if !c.has_view_offset() && candidate.map_or(true, |v| v.rank.0 != 0) {
+            return c.to_image_address();
+        }
+        if let Some(cand) = candidate {
+            if let Ok(decoded) = decode_live(cand) {
+                return ImageAddress::Known {
+                    address: decoded.address,
+                    exact_start: decoded.exact_start,
+                    caveats: decoded.caveats,
+                };
+            }
+        }
+        return c.to_image_address();
+    }
+    if let Some(cand) = candidate {
+        match decode_live(cand) {
+            Ok(decoded) => ImageAddress::Known {
+                address: decoded.address,
+                exact_start: decoded.exact_start,
+                caveats: decoded.caveats,
+            },
+            Err(reason) => ImageAddress::Unavailable { reason },
+        }
+    } else {
+        ImageAddress::Unavailable {
+            reason: "no sampled or storage image view".to_owned(),
+        }
+    }
 }
 
 impl VkHost {
@@ -348,101 +425,48 @@ impl VkHost {
                 && (context.address_report_wanted || !context.submit_markers_off))
     }
 
-    /// Cache the decoded address of `view`'s parent texture when `view` is
-    /// destroyed (only called when `self.track_destroyed_images` is `true`).
-    /// Caller holds `textures` write lock (Level 8); may take `texture_set`
-    /// (Level 9).
-    pub(super) fn cache_address_for_dying_view(
+    /// Cache the decoded address of `view_desc.texture` from the 32-byte
+    /// descriptor just written into `slot` of `set` (stack-only, zero Vulkan
+    /// calls, zero extra locks). Runs at most once per image once a mip-0,
+    /// layer-0, non-stencil view has been bound.
+    pub(super) fn cache_address_from_bound_slot(
         &self,
-        tex_desc: &TextureDesc,
-        existing: Option<CachedImageAddress>,
+        textures: &mut TextureTable<VkTexture, VkView>,
+        set: &TextureSet,
         view_desc: TextureViewDesc,
-        view: VkView,
-    ) -> Option<CachedImageAddress> {
-        if existing.is_some_and(|c| c.exact_start) {
-            return None;
-        }
-        let db = self.descriptor_buffer.as_ref()?;
-        let candidate = view_candidate(tex_desc, view_desc, view)?;
-        if existing.is_some() && candidate.rank.0 != 0 {
-            return None;
-        }
-        let set_guard = self.texture_set.as_ref().and_then(|s| match s.try_lock() {
-            Ok(g) => Some(g),
-            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        });
-        let mut skipped = false;
-        let decoded = decode_candidate(
-            self.adapter.vendor_id,
-            db,
-            set_guard.as_deref(),
-            tex_desc,
-            &candidate,
-            self.context.features.separate_depth_stencil_layouts,
-            &mut skipped,
-        )
-        .ok()?;
-        Some(CachedImageAddress::from_decoded(&decoded))
-    }
-
-    /// Record a destroyed texture's address into the bounded 4,096-entry ring
-    /// (only called when `self.track_destroyed_images` is `true`). Called after
-    /// `textures` lock is dropped and before `release_due` destroys views.
-    pub(super) fn record_destroyed_image(
-        &self,
-        id: TextureId,
-        tex_desc: &TextureDesc,
-        size: u64,
-        cached: Option<CachedImageAddress>,
-        views: &[(TextureViewDesc, VkView)],
-        after_submission: u64,
+        slot: u32,
+        storage: bool,
     ) {
-        if size == 0 {
+        if !self.track_destroyed_images || view_desc.aspect == TextureAspect::DepthStencil {
             return;
         }
-        if let Some(c) = cached {
-            if c.exact_start {
-                self.destroyed_images
-                    .record(id, size, c.address, true, after_submission);
-                return;
-            }
+        let Ok(tex) = textures.get(view_desc.texture) else {
+            return;
+        };
+        let stencil_plane =
+            tex.desc.format.has_stencil() && view_desc.aspect == TextureAspect::Stencil;
+        let view_has_offset = view_desc.base_mip != 0 || view_desc.base_layer != 0 || stencil_plane;
+        if !should_cache_bound_slot(tex.payload.cached_address, view_has_offset) {
+            return;
         }
-        let best = views
-            .iter()
-            .filter_map(|&(desc, view)| view_candidate(tex_desc, desc, view))
-            .min_by_key(|c| c.rank);
-        if let (Some(candidate), Some(db)) = (best, self.descriptor_buffer.as_ref()) {
-            let set_guard = self.texture_set.as_ref().and_then(|s| match s.try_lock() {
-                Ok(g) => Some(g),
-                Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-                Err(TryLockError::WouldBlock) => None,
-            });
-            let mut skipped = false;
-            if let Ok(decoded) = decode_candidate(
-                self.adapter.vendor_id,
-                db,
-                set_guard.as_deref(),
-                tex_desc,
-                &candidate,
-                self.context.features.separate_depth_stencil_layouts,
-                &mut skipped,
-            ) {
-                if decoded.exact_start || cached.is_none() {
-                    self.destroyed_images.record(
-                        id,
-                        size,
-                        decoded.address,
-                        decoded.exact_start,
-                        after_submission,
-                    );
-                    return;
-                }
-            }
-        }
-        if let Some(c) = cached {
-            self.destroyed_images
-                .record(id, size, c.address, c.exact_start, after_submission);
+        let prefix = if storage {
+            set.fixed.read_storage_image_prefix(slot)
+        } else {
+            set.fixed.read_sampled_image_prefix(slot)
+        };
+        let Some(prefix) = prefix else {
+            return;
+        };
+        let view_ctx = ViewContext {
+            base_mip: view_desc.base_mip,
+            base_layer: view_desc.base_layer,
+            stencil_plane_of_combined: stencil_plane,
+        };
+        let Ok(decoded) = decode_image_descriptor(self.adapter.vendor_id, &prefix, view_ctx) else {
+            return;
+        };
+        if let Ok(tex_mut) = textures.get_mut(view_desc.texture) {
+            tex_mut.payload.cached_address = Some(CachedImageAddress::from_decoded(&decoded));
         }
     }
 
@@ -545,13 +569,10 @@ impl VkHost {
                 }
 
                 let candidate = best_views.get(&id);
-                let cached = tex.payload.cached_address;
                 let mut used_fallback_from_set = false;
-                let address = if let Some(c) = cached {
-                    if c.exact_start && candidate.map_or(true, |v| v.rank.0 != 0) {
-                        c.to_image_address()
-                    } else if let Some(cand) = candidate {
-                        match decode_candidate(
+                let address =
+                    resolve_image_address(tex.payload.cached_address, candidate, |cand| {
+                        decode_candidate(
                             self.adapter.vendor_id,
                             db,
                             set_guard.as_deref(),
@@ -559,39 +580,8 @@ impl VkHost {
                             cand,
                             separate_ds,
                             &mut used_fallback_from_set,
-                        ) {
-                            Ok(decoded) => ImageAddress::Known {
-                                address: decoded.address,
-                                exact_start: decoded.exact_start,
-                                caveats: decoded.caveats,
-                            },
-                            Err(_) => c.to_image_address(),
-                        }
-                    } else {
-                        c.to_image_address()
-                    }
-                } else if let Some(cand) = candidate {
-                    match decode_candidate(
-                        self.adapter.vendor_id,
-                        db,
-                        set_guard.as_deref(),
-                        &tex.desc,
-                        cand,
-                        separate_ds,
-                        &mut used_fallback_from_set,
-                    ) {
-                        Ok(decoded) => ImageAddress::Known {
-                            address: decoded.address,
-                            exact_start: decoded.exact_start,
-                            caveats: decoded.caveats,
-                        },
-                        Err(reason) => ImageAddress::Unavailable { reason },
-                    }
-                } else {
-                    ImageAddress::Unavailable {
-                        reason: "no sampled or storage image view".to_owned(),
-                    }
-                };
+                        )
+                    });
                 if set_was_contended && used_fallback_from_set {
                     texture_set_contended = true;
                 }
@@ -678,8 +668,16 @@ impl VkHost {
                         .log()
                         .try_verify_memory_addresses(&memory_checks, deadline)
                     {
-                        Some(v) => verification = v,
-                        None => skipped.push("address_report lock contended".to_owned()),
+                        MemoryVerifyOutcome::Verified(v) => verification = v,
+                        MemoryVerifyOutcome::Contended => {
+                            skipped.push("address_report lock contended".to_owned());
+                        }
+                        MemoryVerifyOutcome::TimedOut => {
+                            skipped.push(
+                                "time budget (200 ms) exceeded during address_report verification"
+                                    .to_owned(),
+                            );
+                        }
                     }
                 }
             }
@@ -867,7 +865,7 @@ pub(super) fn format_image_fault_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gantry_host_api::resource::Format;
+    use gantry_host_api::resource::{Format, TextureUsage};
 
     fn sample_live(
         id: u32,
@@ -890,6 +888,23 @@ mod tests {
                 exact_start,
                 caveats,
             },
+        }
+    }
+
+    fn mk_vk_view(
+        usage: vk::ImageUsageFlags,
+        slot: Option<u32>,
+        storage_slot: Option<u32>,
+    ) -> VkView {
+        VkView {
+            view: vk::ImageView::null(),
+            usage,
+            slot,
+            storage_slot,
+            slot_view: None,
+            mapped: false,
+            r64_view: None,
+            storage_slot_r64: None,
         }
     }
 
@@ -1053,6 +1068,7 @@ mod tests {
             ImageStartCaveat::StencilPlaneOffset,
             ImageStartCaveat::CompressedOrMetadata,
             ImageStartCaveat::DescriptorBaseOffset,
+            ImageStartCaveat::TileBlockAlignedDown,
         ];
         let decoded = DecodedImageDescriptor {
             address: 0x0000_1234_5678_9A00,
@@ -1060,6 +1076,7 @@ mod tests {
             caveats: all_caveats.clone(),
         };
         let cached = CachedImageAddress::from_decoded(&decoded);
+        assert!(cached.has_view_offset());
         assert_eq!(
             cached.to_image_address(),
             ImageAddress::Known {
@@ -1071,48 +1088,136 @@ mod tests {
     }
 
     #[test]
-    fn view_ranking_prefers_exact_slotted_sampled_views() {
-        let tex_desc = TextureDesc::texture_2d(
-            64,
-            64,
-            Format::R8G8B8A8Unorm,
-            gantry_host_api::resource::TextureUsage::SAMPLED,
-        );
-        let mk_view = |usage, slot, storage_slot| VkView {
-            view: vk::ImageView::null(),
-            usage,
-            slot,
-            storage_slot,
-            slot_view: None,
-            mapped: false,
-            r64_view: None,
-            storage_slot_r64: None,
+    fn combined_depth_stencil_views_are_rejected_from_descriptor_queries() {
+        let ds_usage = TextureUsage {
+            sampled: true,
+            depth_stencil: true,
+            ..TextureUsage::NONE
         };
+        let ds_tex = TextureDesc::texture_2d(64, 64, Format::D32FloatS8Uint, ds_usage);
+        let vk_view = mk_vk_view(
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            None,
+            None,
+        );
+
+        // Combined DepthStencil must be rejected (VUID-VkDescriptorImageInfo-imageView-01976).
+        let combined = TextureViewDesc::level_zero(TextureId::new(0, 0), Format::D32FloatS8Uint);
+        assert_eq!(combined.aspect, TextureAspect::DepthStencil);
+        assert!(view_candidate(&ds_tex, combined, vk_view).is_none());
+
+        // Single-aspect Depth is accepted with no view offset; Stencil is accepted as offset.
+        let depth_only = TextureViewDesc {
+            aspect: TextureAspect::Depth,
+            ..combined
+        };
+        let stencil_only = TextureViewDesc {
+            aspect: TextureAspect::Stencil,
+            ..combined
+        };
+        let depth_cand = view_candidate(&ds_tex, depth_only, vk_view).unwrap();
+        let stencil_cand = view_candidate(&ds_tex, stencil_only, vk_view).unwrap();
+        assert_eq!(depth_cand.rank.0, 0);
+        assert_eq!(stencil_cand.rank.0, 1);
+    }
+
+    #[test]
+    fn compressed_mip0_cached_address_is_not_redecoded_or_overwritten_by_mip2_view() {
+        let compressed_mip0 = CachedImageAddress::from_decoded(&DecodedImageDescriptor {
+            address: 0x0000_0002_0000_0000,
+            exact_start: false,
+            caveats: vec![
+                ImageStartCaveat::CompressedOrMetadata,
+                ImageStartCaveat::TileBlockAlignedDown,
+            ],
+        });
+        assert!(!compressed_mip0.has_view_offset());
+
+        // Once a mip-0 compressed image is cached on bind, subsequent binds do not re-decode.
+        assert!(!should_cache_bound_slot(Some(compressed_mip0), false));
+        assert!(!should_cache_bound_slot(Some(compressed_mip0), true));
+
+        // A mip-2 cached decode can still be upgraded by a mip-0 bind, not another mip-2 bind.
+        let mip2_cached = CachedImageAddress::from_decoded(&DecodedImageDescriptor {
+            address: 0x0000_0002_0008_0000,
+            exact_start: false,
+            caveats: vec![ImageStartCaveat::NonZeroBaseMip],
+        });
+        assert!(mip2_cached.has_view_offset());
+        assert!(should_cache_bound_slot(Some(mip2_cached), false));
+        assert!(!should_cache_bound_slot(Some(mip2_cached), true));
+        assert!(should_cache_bound_slot(None, true));
+
+        // On the lost path, a live mip-2 view must NOT overwrite the mip-0 compressed cache.
+        let tex_desc =
+            TextureDesc::texture_2d(256, 256, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+        let mip2_cand = view_candidate(
+            &tex_desc,
+            TextureViewDesc {
+                base_mip: 2,
+                ..TextureViewDesc::level_zero(TextureId::new(1, 0), Format::R8G8B8A8Unorm)
+            },
+            mk_vk_view(vk::ImageUsageFlags::SAMPLED, Some(4), None),
+        )
+        .unwrap();
+        let kept = resolve_image_address(Some(compressed_mip0), Some(&mip2_cand), |_| {
+            panic!("mip-2 live view must not overwrite mip-0 cached address");
+        });
+        assert_eq!(kept, compressed_mip0.to_image_address());
+
+        // Conversely, a live mip-0 view DOES upgrade a mip-2 cached address.
+        let mip0_cand = view_candidate(
+            &tex_desc,
+            TextureViewDesc::level_zero(TextureId::new(1, 0), Format::R8G8B8A8Unorm),
+            mk_vk_view(vk::ImageUsageFlags::SAMPLED, Some(5), None),
+        )
+        .unwrap();
+        let upgraded = resolve_image_address(Some(mip2_cached), Some(&mip0_cand), |_| {
+            Ok(DecodedImageDescriptor {
+                address: 0x0000_0002_0000_0000,
+                exact_start: false,
+                caveats: vec![ImageStartCaveat::CompressedOrMetadata],
+            })
+        });
+        assert_eq!(
+            upgraded,
+            ImageAddress::Known {
+                address: 0x0000_0002_0000_0000,
+                exact_start: false,
+                caveats: vec![ImageStartCaveat::CompressedOrMetadata],
+            }
+        );
+    }
+
+    #[test]
+    fn view_ranking_prefers_exact_slotted_sampled_views() {
+        let tex_desc =
+            TextureDesc::texture_2d(64, 64, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
         let mip1_slotted = view_candidate(
             &tex_desc,
             TextureViewDesc {
                 base_mip: 1,
                 ..TextureViewDesc::level_zero(TextureId::new(0, 0), Format::R8G8B8A8Unorm)
             },
-            mk_view(vk::ImageUsageFlags::SAMPLED, Some(5), None),
+            mk_vk_view(vk::ImageUsageFlags::SAMPLED, Some(5), None),
         )
         .unwrap();
         let mip0_unslotted = view_candidate(
             &tex_desc,
             TextureViewDesc::level_zero(TextureId::new(0, 0), Format::R8G8B8A8Unorm),
-            mk_view(vk::ImageUsageFlags::SAMPLED, None, None),
+            mk_vk_view(vk::ImageUsageFlags::SAMPLED, None, None),
         )
         .unwrap();
         let mip0_slotted = view_candidate(
             &tex_desc,
             TextureViewDesc::level_zero(TextureId::new(0, 0), Format::R8G8B8A8Unorm),
-            mk_view(vk::ImageUsageFlags::SAMPLED, Some(3), None),
+            mk_vk_view(vk::ImageUsageFlags::SAMPLED, Some(3), None),
         )
         .unwrap();
         let rt_only = view_candidate(
             &tex_desc,
             TextureViewDesc::level_zero(TextureId::new(0, 0), Format::R8G8B8A8Unorm),
-            mk_view(vk::ImageUsageFlags::COLOR_ATTACHMENT, None, None),
+            mk_vk_view(vk::ImageUsageFlags::COLOR_ATTACHMENT, None, None),
         );
         assert!(rt_only.is_none());
         assert!(mip0_slotted.rank < mip0_unslotted.rank);

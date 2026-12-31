@@ -916,39 +916,34 @@ impl VkHost {
         let last = submission.timeline.value();
         let bind_gate = self.forget_reserved_texture(texture, last);
         let completed = self.completed(&submission);
-        let mut retired_meta = None;
+        let mut destroyed_record = None;
         let retired = {
             let mut textures = self.textures_write();
             let track = self.track_destroyed_images;
-            let out = textures.retire_at_detailed(texture, last, |image| {
+            let out = textures.retire_at(texture, last, |image| {
                 if let (Some(sparse), Some(bind)) = (image.sparse.as_mut(), bind_gate) {
                     sparse.bind_gate = bind;
                 }
                 if track {
-                    let size = image
-                        .req_size
-                        .or_else(|| image.sparse.as_ref().map(|s| s.size))
-                        .unwrap_or(0);
-                    retired_meta = Some((size, image.cached_address));
+                    if let Some(cached) = image.cached_address {
+                        let size = image
+                            .req_size
+                            .or_else(|| image.sparse.as_ref().map(|s| s.size))
+                            .unwrap_or(0);
+                        if size > 0 {
+                            destroyed_record = Some((size, cached));
+                        }
+                    }
                 }
             });
             self.bump_destroy_epoch();
             out
         };
-        if let Some((gate, tex_desc, views_with_descs)) = retired {
-            if self.track_destroyed_images {
-                if let Some((size, cached)) = retired_meta {
-                    self.record_destroyed_image(
-                        texture,
-                        &tex_desc,
-                        size,
-                        cached,
-                        &views_with_descs,
-                        last,
-                    );
-                }
-            }
-            let views: Vec<VkView> = views_with_descs.into_iter().map(|(_, v)| v).collect();
+        if let Some((size, cached)) = destroyed_record {
+            self.destroyed_images
+                .record(texture, size, cached.address, cached.exact_start, last);
+        }
+        if let Some((gate, views)) = retired {
             let slots: Vec<SetSlot> = views.iter().flat_map(VkView::slots).collect();
             // Retire the image (in `textures.retired`), its views, and their
             // fixed-set descriptor slots at the exact same timeline value
@@ -1098,22 +1093,6 @@ impl VkHost {
         let completed = self.completed(&submission);
         let destroyed = {
             let mut textures = self.textures_write();
-            if self.track_destroyed_images {
-                if let Ok((view_desc, vk_view)) = textures.view(view) {
-                    let vk_view = *vk_view;
-                    if let Ok(tex) = textures.get(view_desc.texture) {
-                        let tex_desc = tex.desc;
-                        let existing = tex.payload.cached_address;
-                        if let Some(cached) = self
-                            .cache_address_for_dying_view(&tex_desc, existing, view_desc, vk_view)
-                        {
-                            if let Ok(tex_mut) = textures.get_mut(view_desc.texture) {
-                                tex_mut.payload.cached_address = Some(cached);
-                            }
-                        }
-                    }
-                }
-            }
             let out = textures.destroy_view(view);
             self.bump_destroy_epoch();
             out

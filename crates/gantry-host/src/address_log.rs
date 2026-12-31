@@ -67,6 +67,17 @@ struct Store {
     left_out: u64,
 }
 
+/// Outcome of [`AddressLog::try_verify_memory_addresses`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryVerifyOutcome {
+    /// Scan completed within the deadline.
+    Verified(ImageAddressVerification),
+    /// The address-log mutex was contended.
+    Contended,
+    /// The time budget expired while scanning live bindings.
+    TimedOut,
+}
+
 #[derive(Default)]
 pub(crate) struct AddressLog {
     store: Mutex<Store>,
@@ -237,27 +248,28 @@ impl AddressLog {
     /// least one live binding in this log is counted as `inside` if
     /// `decoded_addr` lies within `[base, base + size)` of any live binding for
     /// that memory object, or `outside` otherwise. Memory handles unknown to
-    /// the binding report are skipped. Returns `None` if the log mutex is
-    /// contended or `deadline` expires before the scan completes.
+    /// the binding report are skipped. Distinguishes mutex contention
+    /// ([`MemoryVerifyOutcome::Contended`]) from deadline expiry
+    /// ([`MemoryVerifyOutcome::TimedOut`]).
     pub(crate) fn try_verify_memory_addresses(
         &self,
         checks: &[(u64, u64)],
         deadline: Instant,
-    ) -> Option<ImageAddressVerification> {
+    ) -> MemoryVerifyOutcome {
         const VK_OBJECT_TYPE_DEVICE_MEMORY: i32 = 8;
         if checks.is_empty() {
-            return Some(ImageAddressVerification::default());
+            return MemoryVerifyOutcome::Verified(ImageAddressVerification::default());
         }
         let store = match self.store.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
-            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::WouldBlock) => return MemoryVerifyOutcome::Contended,
         };
         let needed: HashSet<u64> = checks.iter().map(|&(mem, _)| mem).collect();
         let mut by_mem: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
         for (idx, b) in store.live.values().enumerate() {
-            if idx & 4095 == 4095 && Instant::now() >= deadline {
-                return None;
+            if idx & 4095 == 0 && Instant::now() >= deadline {
+                return MemoryVerifyOutcome::TimedOut;
             }
             if b.object_type == VK_OBJECT_TYPE_DEVICE_MEMORY && needed.contains(&b.handle) {
                 by_mem.entry(b.handle).or_default().push((b.base, b.size));
@@ -278,7 +290,7 @@ impl AddressLog {
                 outside += 1;
             }
         }
-        Some(ImageAddressVerification::from_counts(inside, outside))
+        MemoryVerifyOutcome::Verified(ImageAddressVerification::from_counts(inside, outside))
     }
 }
 
@@ -460,18 +472,36 @@ mod tests {
         checks.push((300, 0x3_0000_1000)); // unbound -> not counted
         checks.push((999, 0x9_0000_0000)); // unknown -> not counted
 
-        let v = log.try_verify_memory_addresses(&checks, deadline).unwrap();
+        let MemoryVerifyOutcome::Verified(v) = log.try_verify_memory_addresses(&checks, deadline)
+        else {
+            panic!("expected Verified");
+        };
         assert_eq!((v.checked, v.inside, v.outside), (20, 19, 1));
         assert!(!v.unreliable);
 
         // Add one more outside -> 19/21 (~90.5%) -> unreliable.
         checks.push((200, 0x1_FFFF_FF00));
-        let v2 = log.try_verify_memory_addresses(&checks, deadline).unwrap();
+        let MemoryVerifyOutcome::Verified(v2) = log.try_verify_memory_addresses(&checks, deadline)
+        else {
+            panic!("expected Verified");
+        };
         assert_eq!((v2.checked, v2.inside, v2.outside), (21, 19, 2));
         assert!(v2.unreliable);
 
-        // Contended lock returns None without blocking.
+        // Expired deadline reports TimedOut, not Contended.
+        let expired = Instant::now()
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        assert_eq!(
+            log.try_verify_memory_addresses(&checks, expired),
+            MemoryVerifyOutcome::TimedOut
+        );
+
+        // Contended lock reports Contended without blocking.
         let _held = log.store();
-        assert!(log.try_verify_memory_addresses(&checks, deadline).is_none());
+        assert_eq!(
+            log.try_verify_memory_addresses(&checks, deadline),
+            MemoryVerifyOutcome::Contended
+        );
     }
 }

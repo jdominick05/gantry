@@ -508,6 +508,7 @@ impl VkHost {
         };
         let image_view = self.slot_image_view(textures, view)?;
         let slot = set.write_image(&self.context.device, image_view, layout, completed)?;
+        self.cache_address_from_bound_slot(textures, set, desc, slot, false);
         textures.view_payload_mut(view)?.slot = Some(slot);
         Ok(slot)
     }
@@ -521,11 +522,12 @@ impl VkHost {
         view: TextureViewId,
         completed: u64,
     ) -> GpuResult<u32> {
-        let (_, payload) = textures.view(view)?;
+        let (desc, payload) = textures.view(view)?;
         if let Some(slot) = payload.storage_slot {
             return Ok(slot);
         }
         let slot = set.write_storage_image(&self.context.device, payload.view, completed)?;
+        self.cache_address_from_bound_slot(textures, set, desc, slot, true);
         textures.view_payload_mut(view)?.storage_slot = Some(slot);
         Ok(slot)
     }
