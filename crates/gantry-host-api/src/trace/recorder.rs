@@ -891,6 +891,15 @@ impl HostGpu for RecordingHost {
         self.inner.image_address_ranges()
     }
 
+    // Not traced: read-only buffer address diagnostics.
+    fn buffer_address_generation(&self) -> Option<u64> {
+        self.inner.buffer_address_generation()
+    }
+
+    fn buffer_address_ranges(&self) -> crate::loss::BufferAddressRanges {
+        self.inner.buffer_address_ranges()
+    }
+
     fn fence_value(&self, fence: FenceId) -> GpuResult<u64> {
         let result = self.inner.fence_value(fence);
         let mut book = self.book();

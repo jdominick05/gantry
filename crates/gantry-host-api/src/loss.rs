@@ -8,6 +8,27 @@ use crate::{FenceId, TextureId};
 /// diagnostics.
 pub const MAX_DESTROYED_IMAGE_ADDRESSES: usize = 4096;
 
+/// Device address range of one live GPU buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BufferAddressRange {
+    /// First GPU address of the buffer.
+    pub base: u64,
+    /// Byte size asked for when the buffer was created.
+    pub size: u64,
+}
+
+/// Live GPU buffer address ranges at a single generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BufferAddressRanges {
+    /// Counter matching
+    /// [`HostGpu::buffer_address_generation`](crate::HostGpu::buffer_address_generation)
+    /// when this snapshot was read (`0` when untracked or before any change).
+    pub generation: u64,
+    /// Live buffer address ranges, including host-internal buffers that have a
+    /// device address.
+    pub ranges: Vec<BufferAddressRange>,
+}
+
 /// A device loss as the host saw it. Every field may be empty: a driver need not give fault
 /// addresses, and a host need not mark its submissions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

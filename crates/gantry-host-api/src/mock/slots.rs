@@ -92,12 +92,15 @@ pub(super) fn get<'a, K: SlotKind>(
     slot.value.as_mut().ok_or(GpuError::InvalidHandle)
 }
 
-pub(super) fn release<K: SlotKind>(slots: &mut Vec<Slot<K::Value>>, id: Id<K>) {
+pub(super) fn release<K: SlotKind>(slots: &mut [Slot<K::Value>], id: Id<K>) -> bool {
     if let Some(slot) = slots.get_mut(id.index() as usize)
         && slot.generation == id.generation()
+        && slot.value.is_some()
     {
         slot.value = None;
+        return true;
     }
+    false
 }
 
 pub(super) fn peek<K: SlotKind>(slots: &[Slot<K::Value>], id: Id<K>) -> GpuResult<&K::Value> {

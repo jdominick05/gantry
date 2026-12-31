@@ -35,6 +35,7 @@ use crate::handle::{
     TextureTag, TextureViewId, TextureViewTag, TilePoolId,
 };
 use crate::host::HostGpu;
+use crate::loss::{BufferAddressRange, BufferAddressRanges};
 use crate::pipeline::{
     BlendState, ColorWriteMask, ComputePipelineDesc, ConservativeRaster, GraphicsPipelineDesc,
     PrimitiveTopology, RootSignatureDesc, ShaderStage, StencilFaceState, StencilOp, StencilState,
@@ -50,8 +51,14 @@ use crate::swapchain::{AcquiredImage, PresentResult, SwapchainDesc, SwapchainInf
 
 mod reserved;
 mod slots;
+#[cfg(test)]
+mod tests;
 
 use slots::{Slot, SlotKind, get, mint, peek, release};
+
+const fn mock_buffer_address(index: u32) -> u64 {
+    0x1000_0000 + index as u64 * 0x1_0000
+}
 
 /// A host that runs entirely on the CPU.
 pub struct MockHost {
@@ -63,6 +70,7 @@ pub struct MockHost {
     /// across hosts, so this is what keeps one host's unmap from clearing
     /// another host's mapping.
     token: HostToken,
+    buffer_address_gen: AtomicU64,
     state: Mutex<State>,
     /// Wakes a `wait_fence` when a submission advances a fence.
     progress: Condvar,
@@ -158,6 +166,7 @@ impl MockHost {
                 ..Features::minimal()
             },
             token: HostToken::new(NEXT_HOST_TOKEN.fetch_add(1, Ordering::Relaxed)),
+            buffer_address_gen: AtomicU64::new(0),
             state: Mutex::new(State::default()),
             progress: Condvar::new(),
         }
@@ -194,6 +203,12 @@ impl MockHost {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    fn bump_buffer_address_gen(&self, state: &mut State) {
+        state.buffer_address_gen = state.buffer_address_gen.wrapping_add(1);
+        self.buffer_address_gen
+            .store(state.buffer_address_gen, Ordering::Release);
+    }
+
     fn make_texture(state: &mut State, desc: TextureDesc) -> TextureId {
         mint::<TextureTag>(&mut state.textures, MockTexture { desc })
     }
@@ -227,6 +242,7 @@ impl Default for MockHost {
 #[derive(Default)]
 struct State {
     buffers: Vec<Slot<MockBuffer>>,
+    buffer_address_gen: u64,
     textures: Vec<Slot<MockTexture>>,
     views: Vec<Slot<MockView>>,
     heaps: Vec<Slot<MockHeap>>,
@@ -659,7 +675,7 @@ impl HostGpu for MockHost {
             ));
         }
         let mut state = self.lock();
-        Ok(mint::<BufferTag>(
+        let id = mint::<BufferTag>(
             &mut state.buffers,
             MockBuffer {
                 desc: *desc,
@@ -667,7 +683,9 @@ impl HostGpu for MockHost {
                 mapped: None,
                 destroy_on_unmap: false,
             },
-        ))
+        );
+        self.bump_buffer_address_gen(&mut state);
+        Ok(id)
     }
 
     fn destroy_buffer(&self, buffer: BufferId) {
@@ -680,7 +698,9 @@ impl HostGpu for MockHost {
             slot.destroy_on_unmap = true;
             return;
         }
-        release(&mut state.buffers, buffer);
+        if release(&mut state.buffers, buffer) {
+            self.bump_buffer_address_gen(&mut state);
+        }
     }
 
     fn buffer_desc(&self, buffer: BufferId) -> GpuResult<BufferDesc> {
@@ -692,7 +712,31 @@ impl HostGpu for MockHost {
         get(&mut state.buffers, buffer)?;
         // A stable, slot-derived address: enough for descriptor tests, and it
         // never looks like a host pointer.
-        Ok(0x1000_0000 + buffer.index() as u64 * 0x1_0000)
+        Ok(mock_buffer_address(buffer.index()))
+    }
+
+    fn buffer_address_generation(&self) -> Option<u64> {
+        Some(self.buffer_address_gen.load(Ordering::Acquire))
+    }
+
+    fn buffer_address_ranges(&self) -> BufferAddressRanges {
+        let state = self.lock();
+        let ranges = state
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let buf = slot.value.as_ref()?;
+                Some(BufferAddressRange {
+                    base: mock_buffer_address(index as u32),
+                    size: buf.desc.size,
+                })
+            })
+            .collect();
+        BufferAddressRanges {
+            generation: state.buffer_address_gen,
+            ranges,
+        }
     }
 
     fn buffer_host_ptr(&self, buffer: BufferId) -> GpuResult<*mut u8> {
@@ -745,8 +789,8 @@ impl HostGpu for MockHost {
             slot.mapped = None;
             release_now = slot.destroy_on_unmap;
         }
-        if release_now {
-            release(&mut state.buffers, range.buffer());
+        if release_now && release(&mut state.buffers, range.buffer()) {
+            self.bump_buffer_address_gen(&mut state);
         }
     }
 
@@ -2571,998 +2615,4 @@ fn validate_texture(features: &Features, desc: &TextureDesc) -> GpuResult<()> {
         ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::command::DepthAttachment;
-    use crate::pipeline::{
-        BlendFactor, BlendOp, DepthState, PrimitiveTopology, RasterState, RenderTargetState,
-        ShaderCode, ShaderDesc, VertexElement, VertexFormat,
-    };
-    use crate::resource::BufferUsage;
-
-    #[test]
-    fn graphics_pipeline_keeps_separate_alpha_blend_and_refuses_integer_blend() {
-        let host = MockHost::new();
-        let root_signature = host
-            .create_root_signature(&RootSignatureDesc::new(&[]))
-            .unwrap();
-        let separate = BlendState::separate(
-            BlendFactor::SrcAlpha,
-            BlendFactor::OneMinusSrcAlpha,
-            BlendOp::Add,
-            BlendFactor::One,
-            BlendFactor::Zero,
-            BlendOp::Subtract,
-        );
-        let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm).with_blend(separate)];
-        let dxil: [u8; 4] = *b"DXBC";
-        let pipeline = host
-            .create_graphics_pipeline(&GraphicsPipelineDesc {
-                root_signature,
-                vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Dxil(&dxil), "vs"),
-                fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Dxil(&dxil), "ps"),
-                vertices: &[],
-                topology: PrimitiveTopology::TriangleList,
-                render_targets: &targets,
-                depth_format: None,
-                depth: DepthState::disabled(),
-                raster: RasterState::default(),
-                sample_count: 1,
-            })
-            .unwrap();
-        {
-            let mut state = host.lock();
-            let stored = get(&mut state.graphics, pipeline).unwrap();
-            assert_eq!(stored.blends, vec![separate]);
-        }
-
-        let int_targets = [RenderTargetState::new(Format::R32Uint).with_blend(separate)];
-        assert_eq!(
-            host.create_graphics_pipeline(&GraphicsPipelineDesc {
-                root_signature,
-                vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Dxil(&dxil), "vs"),
-                fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Dxil(&dxil), "ps"),
-                vertices: &[],
-                topology: PrimitiveTopology::TriangleList,
-                render_targets: &int_targets,
-                depth_format: None,
-                depth: DepthState::disabled(),
-                raster: RasterState::default(),
-                sample_count: 1,
-            }),
-            Err(GpuError::Unsupported("render target blend"))
-        );
-
-        host.destroy_graphics_pipeline(pipeline);
-        host.destroy_root_signature(root_signature);
-    }
-
-    #[test]
-    fn graphics_pipeline_keeps_each_targets_write_mask() {
-        let host = MockHost::new();
-        let root_signature = host
-            .create_root_signature(&RootSignatureDesc::new(&[]))
-            .unwrap();
-        let dxil: [u8; 4] = *b"DXBC";
-        let make = |targets: &'static [RenderTargetState]| {
-            host.create_graphics_pipeline(&GraphicsPipelineDesc {
-                root_signature,
-                vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Dxil(&dxil), "vs"),
-                fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Dxil(&dxil), "ps"),
-                vertices: &[],
-                topology: PrimitiveTopology::TriangleList,
-                render_targets: targets,
-                depth_format: None,
-                depth: DepthState::disabled(),
-                raster: RasterState::default(),
-                sample_count: 1,
-            })
-        };
-        let stored = |pipeline: GraphicsPipelineId| {
-            let mut state = host.lock();
-            get(&mut state.graphics, pipeline)
-                .unwrap()
-                .write_masks
-                .clone()
-        };
-
-        // No mask is every channel, on a plain, a blended and an integer target.
-        static PLAIN: [RenderTargetState; 3] = [
-            RenderTargetState::new(Format::R8G8B8A8Unorm),
-            RenderTargetState::new(Format::R8G8B8A8Unorm).with_blend(BlendState::alpha()),
-            RenderTargetState::new(Format::R32Uint),
-        ];
-        let plain = make(&PLAIN).unwrap();
-        assert_eq!(stored(plain), vec![ColorWriteMask::ALL; 3]);
-
-        // A partial mask, a zero mask and a single channel are kept in order,
-        // beside a blend; the zero mask is accepted (it writes nothing).
-        static MASKED: [RenderTargetState; 4] = [
-            RenderTargetState::new(Format::R8G8B8A8Unorm)
-                .with_write_mask(ColorWriteMask::from_bits(0b0101).unwrap()),
-            RenderTargetState::new(Format::R8G8B8A8Unorm).with_write_mask(ColorWriteMask::NONE),
-            RenderTargetState::new(Format::R8G8B8A8Unorm)
-                .with_blend(BlendState::alpha())
-                .with_write_mask(ColorWriteMask::ALPHA),
-            RenderTargetState::new(Format::R32Uint).with_write_mask(ColorWriteMask::RED),
-        ];
-        let masked = make(&MASKED).unwrap();
-        assert_eq!(
-            stored(masked),
-            vec![
-                ColorWriteMask::RED | ColorWriteMask::BLUE,
-                ColorWriteMask::NONE,
-                ColorWriteMask::ALPHA,
-                ColorWriteMask::RED,
-            ]
-        );
-
-        // A mask never changes what else the description is refused for: an
-        // integer target still never blends.
-        static INTEGER_BLEND: [RenderTargetState; 1] = [RenderTargetState::new(Format::R32Uint)
-            .with_blend(BlendState::alpha())
-            .with_write_mask(ColorWriteMask::RED)];
-        assert_eq!(
-            make(&INTEGER_BLEND),
-            Err(GpuError::Unsupported("render target blend"))
-        );
-
-        host.destroy_graphics_pipeline(plain);
-        host.destroy_graphics_pipeline(masked);
-        host.destroy_root_signature(root_signature);
-    }
-
-    #[test]
-    fn graphics_pipeline_keeps_its_stencil_state_and_needs_a_stencil_format() {
-        use crate::descriptor::CompareOp;
-        use crate::pipeline::{StencilFaceState, StencilOp, StencilState};
-
-        let host = MockHost::new();
-        let root_signature = host
-            .create_root_signature(&RootSignatureDesc::new(&[]))
-            .unwrap();
-        let dxil: [u8; 4] = *b"DXBC";
-        static TARGET: [RenderTargetState; 1] = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
-        let make = |depth_format: Option<Format>, depth: DepthState| {
-            host.create_graphics_pipeline(&GraphicsPipelineDesc {
-                root_signature,
-                vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Dxil(&dxil), "vs"),
-                fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Dxil(&dxil), "ps"),
-                vertices: &[],
-                topology: PrimitiveTopology::TriangleList,
-                render_targets: &TARGET,
-                depth_format,
-                depth,
-                raster: RasterState::default(),
-                sample_count: 1,
-            })
-        };
-        let stored = |pipeline: GraphicsPipelineId| {
-            let mut state = host.lock();
-            get(&mut state.graphics, pipeline).unwrap().stencil
-        };
-
-        // No stencil is no stencil, with or without a depth plane.
-        for depth_format in [None, Some(Format::D32Float), Some(Format::D24UnormS8Uint)] {
-            let plain = make(depth_format, DepthState::disabled()).unwrap();
-            assert_eq!(stored(plain), None);
-            host.destroy_graphics_pipeline(plain);
-        }
-
-        // A stencil state is kept whole, faces and masks, on both stencil
-        // formats and beside a disabled depth test.
-        let state = StencilState::new(
-            StencilFaceState::keep()
-                .with_compare(CompareOp::NotEqual)
-                .with_fail(StencilOp::DecrementWrap)
-                .with_pass(StencilOp::Replace)
-                .with_depth_fail(StencilOp::IncrementClamp),
-        )
-        .with_faces(
-            StencilFaceState::keep().with_pass(StencilOp::Zero),
-            StencilFaceState::keep().with_compare(CompareOp::Less),
-        )
-        .with_masks(0x3c, 0xc3);
-        for format in [Format::D24UnormS8Uint, Format::D32FloatS8Uint] {
-            let pipeline = make(Some(format), DepthState::disabled().with_stencil(state)).unwrap();
-            assert_eq!(stored(pipeline), Some(state));
-            host.destroy_graphics_pipeline(pipeline);
-        }
-
-        // Without a stencil plane it is refused by name, whatever the state.
-        let refused = Err(GpuError::InvalidArgument(
-            "stencil state without a stencil format",
-        ));
-        for format in [None, Some(Format::D16Unorm), Some(Format::D32Float)] {
-            assert_eq!(
-                make(format, DepthState::default().with_stencil(state)),
-                refused,
-                "{format:?}"
-            );
-        }
-        // The depth-format row comes first.
-        assert_eq!(
-            make(
-                Some(Format::R8G8B8A8Unorm),
-                DepthState::default().with_stencil(state)
-            ),
-            Err(GpuError::InvalidArgument("depth format is not depth"))
-        );
-
-        host.destroy_root_signature(root_signature);
-    }
-
-    #[test]
-    fn graphics_pipeline_keeps_its_depth_bounds_test_and_refuses_conservative_raster() {
-        let host = MockHost::new();
-        let root_signature = host
-            .create_root_signature(&RootSignatureDesc::new(&[]))
-            .unwrap();
-        let dxil: [u8; 4] = *b"DXBC";
-        static TARGET: [RenderTargetState; 1] = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
-        let make = |depth_format: Option<Format>, depth: DepthState, raster: RasterState| {
-            host.create_graphics_pipeline(&GraphicsPipelineDesc {
-                root_signature,
-                vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Dxil(&dxil), "vs"),
-                fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Dxil(&dxil), "ps"),
-                vertices: &[],
-                topology: PrimitiveTopology::TriangleList,
-                render_targets: &TARGET,
-                depth_format,
-                depth,
-                raster,
-                sample_count: 1,
-            })
-        };
-        let stored = |pipeline: GraphicsPipelineId| {
-            let mut state = host.lock();
-            get(&mut state.graphics, pipeline)
-                .unwrap()
-                .depth_bounds_test
-        };
-
-        // The enable is recorded whole, on a depth-only and a combined
-        // format alike, and off is off.
-        let on = DepthState::disabled().with_depth_bounds_test(true);
-        for format in [Format::D32Float, Format::D24UnormS8Uint] {
-            let pipeline = make(Some(format), on, RasterState::default()).unwrap();
-            assert!(stored(pipeline), "{format:?}");
-            host.destroy_graphics_pipeline(pipeline);
-            let pipeline =
-                make(Some(format), DepthState::disabled(), RasterState::default()).unwrap();
-            assert!(!stored(pipeline), "{format:?}");
-            host.destroy_graphics_pipeline(pipeline);
-        }
-        // Without a depth attachment the bounds test is refused by name, and
-        // the depth-format row still comes first.
-        let refused = Err(GpuError::InvalidArgument(
-            "depth bounds without a depth format",
-        ));
-        assert_eq!(make(None, on, RasterState::default()), refused);
-        assert_eq!(
-            make(Some(Format::R8G8B8A8Unorm), on, RasterState::default()),
-            Err(GpuError::InvalidArgument("depth format is not depth"))
-        );
-
-        // Conservative rasterization is gated by its flag, which the mock
-        // reports false: the pipeline is refused by name and nothing is
-        // recorded, whatever the depth state beside it.
-        let conservative =
-            RasterState::default().with_conservative_raster(ConservativeRaster::Overestimate);
-        let refused = Err(GpuError::Unsupported("conservative rasterization"));
-        assert_eq!(make(None, DepthState::disabled(), conservative), refused);
-        assert_eq!(make(Some(Format::D32Float), on, conservative), refused);
-        // The stencil row precedes it, as the depth rows do.
-        assert_eq!(
-            make(
-                None,
-                DepthState::disabled()
-                    .with_stencil(StencilState::default())
-                    .with_depth_bounds_test(true),
-                conservative,
-            ),
-            Err(GpuError::InvalidArgument(
-                "stencil state without a stencil format"
-            ))
-        );
-        assert!(!host.features().depth_bounds);
-        assert!(!host.features().conservative_rasterization);
-        assert!(!host.features().rect_list);
-        assert_eq!(
-            host.create_graphics_pipeline(&GraphicsPipelineDesc {
-                root_signature,
-                vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Dxil(&dxil), "vs"),
-                fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Dxil(&dxil), "ps"),
-                vertices: &[],
-                topology: PrimitiveTopology::RectList,
-                render_targets: &TARGET,
-                depth_format: None,
-                depth: DepthState::disabled(),
-                raster: RasterState::default(),
-                sample_count: 1,
-            }),
-            Err(GpuError::Unsupported("rect list"))
-        );
-
-        host.destroy_root_signature(root_signature);
-    }
-
-    #[test]
-    fn graphics_pipeline_and_vertex_buffers_validate_all_vertex_formats() {
-        let host = MockHost::new();
-        let root_signature = host
-            .create_root_signature(&RootSignatureDesc::new(&[]))
-            .unwrap();
-        let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
-        let dxil: [u8; 4] = *b"DXBC";
-        let make = |vertices| GraphicsPipelineDesc {
-            root_signature,
-            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Dxil(&dxil), "vs"),
-            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Dxil(&dxil), "ps"),
-            vertices,
-            topology: PrimitiveTopology::TriangleList,
-            render_targets: &targets,
-            depth_format: None,
-            depth: DepthState::disabled(),
-            raster: RasterState::default(),
-            sample_count: 1,
-        };
-
-        let all_formats = [
-            VertexFormat::Unorm8x2,
-            VertexFormat::Snorm8x2,
-            VertexFormat::Uint8x2,
-            VertexFormat::Sint8x2,
-            VertexFormat::Unorm8x4,
-            VertexFormat::Snorm8x4,
-            VertexFormat::Uint8x4,
-            VertexFormat::Sint8x4,
-            VertexFormat::Float16,
-            VertexFormat::Unorm16,
-            VertexFormat::Snorm16,
-            VertexFormat::Uint16,
-            VertexFormat::Sint16,
-            VertexFormat::Float16x2,
-            VertexFormat::Unorm16x2,
-            VertexFormat::Snorm16x2,
-            VertexFormat::Uint16x2,
-            VertexFormat::Sint16x2,
-            VertexFormat::Float16x4,
-            VertexFormat::Unorm16x4,
-            VertexFormat::Snorm16x4,
-            VertexFormat::Uint16x4,
-            VertexFormat::Sint16x4,
-            VertexFormat::Float32,
-            VertexFormat::Float32x2,
-            VertexFormat::Float32x3,
-            VertexFormat::Float32x4,
-            VertexFormat::Uint32,
-            VertexFormat::Uint32x2,
-            VertexFormat::Uint32x3,
-            VertexFormat::Uint32x4,
-            VertexFormat::Sint32,
-            VertexFormat::Sint32x2,
-            VertexFormat::Sint32x3,
-            VertexFormat::Sint32x4,
-            VertexFormat::Unorm10_10_10_2,
-        ];
-        let mut offset = 0u32;
-        let elements: Vec<VertexElement> = all_formats
-            .iter()
-            .enumerate()
-            .map(|(loc, &format)| {
-                let el = VertexElement::new(loc as u32, (loc % 8) as u32, offset, format);
-                offset += format.size();
-                el
-            })
-            .collect();
-        let pipeline = host.create_graphics_pipeline(&make(&elements)).unwrap();
-        host.destroy_graphics_pipeline(pipeline);
-
-        // Duplicate location, out-of-range buffer slot, and offset overflow.
-        let dup = [
-            VertexElement::new(0, 0, 0, VertexFormat::Unorm8x4),
-            VertexElement::new(0, 1, 0, VertexFormat::Sint16x2),
-        ];
-        assert_eq!(
-            host.create_graphics_pipeline(&make(&dup)),
-            Err(GpuError::InvalidArgument("duplicate vertex location"))
-        );
-        let bad_slot = [VertexElement::new(0, 8, 0, VertexFormat::Unorm10_10_10_2)];
-        assert_eq!(
-            host.create_graphics_pipeline(&make(&bad_slot)),
-            Err(GpuError::Unsupported("vertex element limits"))
-        );
-        let overflow = [VertexElement::new(
-            0,
-            0,
-            u32::MAX - 2,
-            VertexFormat::Float16x2,
-        )];
-        assert_eq!(
-            host.create_graphics_pipeline(&make(&overflow)),
-            Err(GpuError::OutOfRange)
-        );
-
-        // Stride and offset checks on `set_vertex_buffers`.
-        let vbuf = host
-            .create_buffer(&BufferDesc::new(32, BufferUsage::VERTEX))
-            .unwrap();
-        let list = host.create_command_list(CommandListKind::Graphics).unwrap();
-        host.begin_command_list(list).unwrap();
-        assert_eq!(
-            host.set_vertex_buffers(
-                list,
-                0,
-                &[VertexBufferView {
-                    buffer: vbuf,
-                    offset: 0,
-                    stride: 0,
-                    size: 16,
-                }]
-            ),
-            Err(GpuError::OutOfRange)
-        );
-        assert_eq!(
-            host.set_vertex_buffers(
-                list,
-                0,
-                &[VertexBufferView {
-                    buffer: vbuf,
-                    offset: 24,
-                    stride: 4,
-                    size: 10,
-                }]
-            ),
-            Err(GpuError::OutOfRange)
-        );
-        host.set_vertex_buffers(
-            list,
-            0,
-            &[VertexBufferView {
-                buffer: vbuf,
-                offset: 2,
-                stride: 6,
-                size: 30,
-            }],
-        )
-        .unwrap();
-        host.end_command_list(list).unwrap();
-        host.destroy_command_list(list);
-        host.destroy_buffer(vbuf);
-        host.destroy_root_signature(root_signature);
-    }
-
-    #[test]
-    fn buffer_view_descriptors_validate_alignment_and_structured_size() {
-        use crate::descriptor::BufferView;
-        let host = MockHost::new();
-        let srv = host
-            .create_descriptor_heap(&DescriptorHeapDesc::new(
-                DescriptorKind::ShaderResourceView,
-                6,
-            ))
-            .unwrap();
-        let cbv = host
-            .create_descriptor_heap(&DescriptorHeapDesc::new(
-                DescriptorKind::ConstantBufferView,
-                2,
-            ))
-            .unwrap();
-        let uav = host
-            .create_descriptor_heap(&DescriptorHeapDesc::new(
-                DescriptorKind::UnorderedAccessView,
-                2,
-            ))
-            .unwrap();
-
-        // Valid raw and structured views (including size 0 and large stride/record count).
-        for heap in [cbv, srv, uav] {
-            host.write_descriptors(
-                heap,
-                0,
-                &[
-                    Descriptor::Buffer(BufferView::raw(0x1000, 64)),
-                    Descriptor::Buffer(BufferView::structured(0x2000, 64, 16)),
-                ],
-            )
-            .unwrap();
-        }
-        host.write_descriptors(
-            srv,
-            2,
-            &[
-                Descriptor::Buffer(BufferView::structured(0x3000, 0, 16)),
-                Descriptor::Buffer(BufferView::structured(0x4000, 0x1_0000, 0x4000)),
-            ],
-        )
-        .unwrap();
-
-        // Non-multiple structured size, formatted+structured, and unaligned addresses fail.
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView::structured(0x1000, 65, 16))],
-            ),
-            Err(GpuError::InvalidArgument("structured buffer view size"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R32Float),
-                    ..BufferView::structured(0x1000, 64, 16)
-                })],
-            ),
-            Err(GpuError::InvalidArgument(
-                "structured buffer view cannot have a format"
-            ))
-        );
-        assert_eq!(
-            host.write_descriptors(srv, 0, &[Descriptor::Buffer(BufferView::raw(0x1002, 64))]),
-            Err(GpuError::InvalidArgument("buffer view alignment"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView::structured(0x1002, 64, 16))],
-            ),
-            Err(GpuError::InvalidArgument("buffer view alignment"))
-        );
-
-        // RFC 0012 section 8: typed buffer views on MockHost (rows 1-9),
-        // including element-aligned sub-4-byte formats (#546).
-        assert!(host.features().typed_buffer_views);
-        host.write_descriptors(
-            srv,
-            0,
-            &[
-                Descriptor::Buffer(BufferView {
-                    format: Some(Format::R8Unorm),
-                    ..BufferView::raw(0x1000, 1)
-                }),
-                Descriptor::Buffer(BufferView {
-                    format: Some(Format::R8Uint),
-                    ..BufferView::raw(0x1001, 1)
-                }),
-                Descriptor::Buffer(BufferView {
-                    format: Some(Format::R16Uint),
-                    ..BufferView::raw(0x1002, 2)
-                }),
-                Descriptor::Buffer(BufferView {
-                    format: Some(Format::R8G8Uint),
-                    ..BufferView::raw(0x1002, 2)
-                }),
-                Descriptor::Buffer(BufferView {
-                    format: Some(Format::R32Uint),
-                    ..BufferView::raw(0x1000, 16)
-                }),
-                Descriptor::Buffer(BufferView {
-                    format: Some(Format::R32G32B32A32Float),
-                    ..BufferView::raw(0x1000, 0)
-                }),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R16Uint),
-                    ..BufferView::raw(0x1001, 2)
-                })],
-            ),
-            Err(GpuError::InvalidArgument("typed buffer view alignment"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R16Uint),
-                    ..BufferView::raw(0x1003, 2)
-                })],
-            ),
-            Err(GpuError::InvalidArgument("typed buffer view alignment"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R8G8Uint),
-                    ..BufferView::raw(0x1001, 2)
-                })],
-            ),
-            Err(GpuError::InvalidArgument("typed buffer view alignment"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R32Float),
-                    ..BufferView::raw(0x1002, 64)
-                })],
-            ),
-            Err(GpuError::InvalidArgument("typed buffer view alignment"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                cbv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::Bc1Unorm),
-                    ..BufferView::raw(0x1000, 64)
-                })],
-            ),
-            Err(GpuError::InvalidArgument("typed constant buffer view"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::D32Float),
-                    ..BufferView::raw(0x1000, 64)
-                })],
-            ),
-            Err(GpuError::Unsupported("typed buffer view format"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R32G32Float),
-                    ..BufferView::raw(0x1004, 12)
-                })],
-            ),
-            Err(GpuError::InvalidArgument("typed buffer view size"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R32G32Float),
-                    ..BufferView::raw(0x1004, 16)
-                })],
-            ),
-            Err(GpuError::InvalidArgument("typed buffer view alignment"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R32Uint),
-                    ..BufferView::raw(1u64 << 48, (u64::from(u32::MAX) + 1) * 4)
-                })],
-            ),
-            Err(GpuError::Unsupported("buffer view size"))
-        );
-        assert_eq!(
-            host.write_descriptors(
-                srv,
-                0,
-                &[Descriptor::Buffer(BufferView {
-                    format: Some(Format::R32Uint),
-                    ..BufferView::raw(1u64 << 48, 16)
-                })],
-            ),
-            Err(GpuError::Unsupported("buffer address above 48 bits"))
-        );
-
-        host.destroy_descriptor_heap(uav);
-        host.destroy_descriptor_heap(cbv);
-        host.destroy_descriptor_heap(srv);
-    }
-
-    #[test]
-    fn stencil_aspect_rules_cover_views_copies_attachments_and_descriptors() {
-        let host = MockHost::new();
-        let ds_tex = host
-            .create_texture(&TextureDesc::texture_2d(
-                4,
-                4,
-                Format::D32FloatS8Uint,
-                TextureUsage {
-                    sampled: true,
-                    depth_stencil: true,
-                    copy_source: true,
-                    copy_dest: true,
-                    ..TextureUsage::NONE
-                },
-            ))
-            .unwrap();
-        let ds_copy_dst = host
-            .create_texture(&TextureDesc::texture_2d(
-                4,
-                4,
-                Format::D32FloatS8Uint,
-                TextureUsage::SAMPLED,
-            ))
-            .unwrap();
-        let stencil_view = host
-            .create_texture_view(&TextureViewDesc {
-                aspect: TextureAspect::Stencil,
-                ..TextureViewDesc::level_zero(ds_tex, Format::D32FloatS8Uint)
-            })
-            .unwrap();
-        let depth_only_tex = host
-            .create_texture(&TextureDesc::texture_2d(
-                4,
-                4,
-                Format::D32Float,
-                TextureUsage::SAMPLED,
-            ))
-            .unwrap();
-        assert_eq!(
-            host.create_texture_view(&TextureViewDesc {
-                aspect: TextureAspect::Stencil,
-                ..TextureViewDesc::level_zero(depth_only_tex, Format::D32Float)
-            }),
-            Err(GpuError::InvalidArgument(
-                "view aspect does not match the format"
-            ))
-        );
-
-        let srv = host
-            .create_descriptor_heap(&DescriptorHeapDesc::new(
-                DescriptorKind::ShaderResourceView,
-                1,
-            ))
-            .unwrap();
-        let uav = host
-            .create_descriptor_heap(&DescriptorHeapDesc::new(
-                DescriptorKind::UnorderedAccessView,
-                2,
-            ))
-            .unwrap();
-        host.write_descriptors(srv, 0, &[Descriptor::Texture(stencil_view)])
-            .unwrap();
-        assert_eq!(
-            host.write_descriptors(uav, 0, &[Descriptor::StorageTexture(stencil_view)]),
-            Err(GpuError::InvalidArgument(
-                "texture is not an unordered access"
-            ))
-        );
-
-        // Even if a texture carries `unordered_access`, stencil views are refused for UAV/storage writes.
-        let ds_uav_tex = host
-            .create_texture(&TextureDesc::texture_2d(
-                4,
-                4,
-                Format::D32FloatS8Uint,
-                TextureUsage {
-                    sampled: true,
-                    unordered_access: true,
-                    ..TextureUsage::NONE
-                },
-            ))
-            .unwrap();
-        let ds_uav_stencil_view = host
-            .create_texture_view(&TextureViewDesc {
-                aspect: TextureAspect::Stencil,
-                ..TextureViewDesc::level_zero(ds_uav_tex, Format::D32FloatS8Uint)
-            })
-            .unwrap();
-        assert_eq!(
-            host.write_descriptors(uav, 0, &[Descriptor::StorageTexture(ds_uav_stencil_view)]),
-            Err(GpuError::InvalidArgument(
-                "storage texture view cannot name stencil aspect"
-            ))
-        );
-        assert_eq!(
-            host.write_descriptors(uav, 1, &[Descriptor::Texture(ds_uav_stencil_view)]),
-            Err(GpuError::InvalidArgument(
-                "storage texture view cannot name stencil aspect"
-            ))
-        );
-
-        let buf = host
-            .create_buffer(
-                &BufferDesc::new(256, BufferUsage::STAGING).in_memory(MemoryClass::Upload),
-            )
-            .unwrap();
-        let list = host.create_command_list(CommandListKind::Graphics).unwrap();
-        host.begin_command_list(list).unwrap();
-        assert_eq!(
-            host.clear_depth_stencil(list, stencil_view, 1.0, 0),
-            Err(GpuError::InvalidArgument("depth view is not depth"))
-        );
-        assert_eq!(
-            host.begin_render_pass(
-                list,
-                &RenderPassDesc::color(&[]).with_depth(DepthAttachment::clear(stencil_view, 1.0)),
-            ),
-            Err(GpuError::InvalidArgument(
-                "depth attachment view is not depth"
-            ))
-        );
-        assert_eq!(
-            host.copy_buffer_to_texture(
-                list,
-                &BufferTextureCopy {
-                    buffer: buf,
-                    buffer_offset: 1,
-                    row_pitch: 4,
-                    slice_pitch: 16,
-                    texture: TextureSubresource::whole(ds_tex, TextureAspect::Stencil),
-                    extent: Extent3::new(4, 4, 1),
-                },
-            ),
-            Err(GpuError::InvalidArgument(
-                "buffer offset is not texel-aligned"
-            ))
-        );
-        host.copy_buffer_to_texture(
-            list,
-            &BufferTextureCopy {
-                buffer: buf,
-                buffer_offset: 4,
-                row_pitch: 4,
-                slice_pitch: 16,
-                texture: TextureSubresource::whole(ds_tex, TextureAspect::Stencil),
-                extent: Extent3::new(4, 4, 1),
-            },
-        )
-        .unwrap();
-        host.copy_texture(
-            list,
-            &TextureCopy {
-                src: TextureSubresource::whole(ds_tex, TextureAspect::Stencil),
-                dst: TextureSubresource::whole(ds_copy_dst, TextureAspect::Stencil),
-                extent: Extent3::new(4, 4, 1),
-            },
-        )
-        .unwrap();
-        host.end_command_list(list).unwrap();
-
-        host.destroy_command_list(list);
-        host.destroy_buffer(buf);
-        host.destroy_descriptor_heap(uav);
-        host.destroy_descriptor_heap(srv);
-        host.destroy_texture_view(ds_uav_stencil_view);
-        host.destroy_texture(ds_uav_tex);
-        host.destroy_texture_view(stencil_view);
-        host.destroy_texture(depth_only_tex);
-        host.destroy_texture(ds_copy_dst);
-        host.destroy_texture(ds_tex);
-    }
-
-    #[test]
-    fn signal_fence_wakes_waiter_and_ignores_non_advancing_values() {
-        use std::sync::{Arc, mpsc};
-
-        let host = Arc::new(MockHost::new());
-        let fence = host.create_fence(2).unwrap();
-
-        // Non-advancing signals (`<= current`) are no-ops and leave the value intact.
-        assert_eq!(host.signal_fence(fence, 0), Ok(()));
-        assert_eq!(host.signal_fence(fence, 2), Ok(()));
-        assert_eq!(host.fence_value(fence), Ok(2));
-
-        // A thread blocked in `wait_fence` wakes when the CPU signals past the target.
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let other = Arc::clone(&host);
-        let waiter = std::thread::spawn(move || {
-            let _ = entered_tx.send(());
-            other.wait_fence(fence, 5, Some(5_000_000_000))
-        });
-        entered_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-
-        assert_eq!(host.signal_fence(fence, 5), Ok(()));
-        assert_eq!(waiter.join().unwrap(), Ok(()));
-        assert_eq!(host.fence_value(fence), Ok(5));
-
-        // Non-advancing after an advance is still a no-op.
-        assert_eq!(host.signal_fence(fence, 3), Ok(()));
-        assert_eq!(host.signal_fence(fence, 5), Ok(()));
-        assert_eq!(host.fence_value(fence), Ok(5));
-
-        // Stale or destroyed fence returns InvalidHandle.
-        host.destroy_fence(fence);
-        assert_eq!(host.signal_fence(fence, 6), Err(GpuError::InvalidHandle));
-    }
-
-    #[test]
-    fn device_host_coherent_respects_capability_and_buffer_host_ptr() {
-        let desc = BufferDesc::new(
-            64,
-            BufferUsage {
-                shader_read: true,
-                unordered_access: true,
-                copy_source: true,
-                copy_dest: true,
-                ..BufferUsage::NONE
-            },
-        )
-        .in_memory(MemoryClass::DeviceHostCoherent);
-
-        let tex_desc = TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED)
-            .in_memory(MemoryClass::DeviceHostCoherent);
-
-        // Disabled by default: fails closed with Unsupported.
-        let disabled = MockHost::new();
-        assert!(!disabled.features().device_host_coherent_buffers);
-        assert_eq!(disabled.features().device_host_coherent_heap_bytes, 0);
-        assert_eq!(
-            disabled.create_buffer(&desc),
-            Err(GpuError::Unsupported(
-                "device-local host-coherent memory unavailable"
-            ))
-        );
-        assert_eq!(
-            disabled.create_texture(&tex_desc),
-            Err(GpuError::Unsupported(
-                "device-local host-coherent textures are unsupported"
-            ))
-        );
-
-        // Enabled: supports create, buffer_address, map_buffer, and buffer_host_ptr.
-        let heap_bytes = 24u64 << 30;
-        let host = MockHost::new().with_device_host_coherent(heap_bytes);
-        assert!(host.features().device_host_coherent_buffers);
-        assert_eq!(host.features().device_host_coherent_heap_bytes, heap_bytes);
-        assert_eq!(
-            host.create_texture(&tex_desc),
-            Err(GpuError::Unsupported(
-                "device-local host-coherent textures are unsupported"
-            ))
-        );
-
-        let buf = host.create_buffer(&desc).unwrap();
-        assert_eq!(host.buffer_desc(buf).unwrap(), desc);
-        assert_ne!(host.buffer_address(buf).unwrap(), 0);
-
-        let ptr = host.buffer_host_ptr(buf).unwrap();
-        assert!(!ptr.is_null());
-
-        // Growing the slot Vec with extra buffers keeps the heap Vec pointer stable.
-        let mut extras = Vec::new();
-        for _ in 0..32 {
-            extras.push(host.create_buffer(&desc).unwrap());
-        }
-        assert_eq!(host.buffer_host_ptr(buf).unwrap(), ptr);
-
-        // Write via buffer_host_ptr, read back via map_buffer.
-        let payload: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
-        // SAFETY: `buf` is live, 64 bytes long, and not accessed concurrently.
-        unsafe {
-            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
-        }
-        let mut range = host.map_buffer(buf, 0, 8).unwrap();
-        // Calling buffer_host_ptr does not conflict with an active MappedRange.
-        assert_eq!(host.buffer_host_ptr(buf).unwrap(), ptr);
-        let mut back = [0u8; 8];
-        range.read(0, &mut back).unwrap();
-        assert_eq!(back, payload);
-        host.unmap_buffer(range);
-
-        // Non-host-visible Device buffer refuses buffer_host_ptr.
-        let dev = host
-            .create_buffer(&BufferDesc::new(64, BufferUsage::VERTEX))
-            .unwrap();
-        assert_eq!(
-            host.buffer_host_ptr(dev),
-            Err(GpuError::Unsupported("device-local memory is not mappable"))
-        );
-
-        for extra in extras {
-            host.destroy_buffer(extra);
-        }
-        host.destroy_buffer(dev);
-        host.destroy_buffer(buf);
-        assert_eq!(host.buffer_host_ptr(buf), Err(GpuError::InvalidHandle));
-    }
 }

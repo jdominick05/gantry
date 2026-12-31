@@ -1687,6 +1687,14 @@ impl HostGpu for VkHost {
         self.image_address_ranges_now()
     }
 
+    fn buffer_address_generation(&self) -> Option<u64> {
+        Some(self.allocator.buffer_addresses().generation())
+    }
+
+    fn buffer_address_ranges(&self) -> gantry_host_api::BufferAddressRanges {
+        self.allocator.buffer_addresses().snapshot()
+    }
+
     // ── swapchain ────────────────────────────────────────────────────────────
     //
     // (#165) `present.rs` is the Vulkan half and `swapchain.rs` the rules; a

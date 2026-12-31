@@ -211,9 +211,10 @@ pub use handle::{
 };
 pub use host::HostGpu;
 pub use loss::{
-    CallEntry, CallKind, CallMarkStatus, DestroyedImageAddress, ImageAddress, ImageAddressLookup,
-    ImageAddressRanges, ImageAddressVerification, ImageLookupEntry, ImageLookupHit,
-    ImageLookupNeighbour, ImageSparseInfo, ImageStartCaveat, LiveImageAddress, LostDeviceReport,
+    BufferAddressRange, BufferAddressRanges, CallEntry, CallKind, CallMarkStatus,
+    DestroyedImageAddress, ImageAddress, ImageAddressLookup, ImageAddressRanges,
+    ImageAddressVerification, ImageLookupEntry, ImageLookupHit, ImageLookupNeighbour,
+    ImageSparseInfo, ImageStartCaveat, LiveImageAddress, LostDeviceReport,
     MAX_DESTROYED_IMAGE_ADDRESSES, OpenListCalls, OpenSubmission,
 };
 pub use pipeline::{DepthBias, VertexBindingDesc, VertexInputRate};
