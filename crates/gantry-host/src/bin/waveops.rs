@@ -51,6 +51,7 @@ struct Case {
     words: &'static [u32],
     expected: [u32; THREADS],
     wave_state: bool,
+    expect_outlined_readfirstlane: bool,
 }
 
 const CASES: [Case; 11] = [
@@ -70,6 +71,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [9, 9, 9, 9],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V2 vccz wave branch",
@@ -87,6 +89,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [7, 7, 7, 7],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V3 mbcnt",
@@ -102,6 +105,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [0, 1, 2, 3],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V4 readfirstlane",
@@ -116,6 +120,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [4, 4, 4, 4],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V5 readlane",
@@ -131,6 +136,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [8, 8, 8, 8],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V6 readfirstlane narrowed",
@@ -149,6 +155,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [8, 8, 8, 8],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V7 readfirstlane empty EXEC",
@@ -166,6 +173,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [4, 4, 4, 4],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V8 writelane",
@@ -187,6 +195,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [60, 33, 55, 63],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V9 vcc scalar alu",
@@ -203,6 +212,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [35, 39, 43, 47],
         wave_state: false,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V10 vcc u32 mask cndmask",
@@ -219,6 +229,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [20, 10, 20, 10],
         wave_state: true,
+        expect_outlined_readfirstlane: false,
     },
     Case {
         name: "V11 readfirstlane outlined",
@@ -246,6 +257,7 @@ const CASES: [Case; 11] = [
         ],
         expected: [28, 28, 28, 28],
         wave_state: true,
+        expect_outlined_readfirstlane: true,
     },
 ];
 
@@ -331,7 +343,7 @@ fn run(context: &Context, wave64: bool) -> Result<()> {
         if !case.wave_state && spirv.uses_subgroup_ballot {
             return Err(anyhow!("{}: scalar vcc module must not ballot", case.name));
         }
-        if case.name == "V11 readfirstlane outlined" {
+        if case.expect_outlined_readfirstlane {
             let mut entry_fn = 0u32;
             let mut cur_fn = 0u32;
             let mut helper_any = false;
