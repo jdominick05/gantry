@@ -1058,6 +1058,18 @@ fn flags(descriptor_buffer: bool) -> vk::PipelineCreateFlags {
     }
 }
 
+/// Whether a compute module of `words` words is built without the driver's optimiser, for a
+/// diagnostic: `GANTRY_PLAIN_BUILD_WORDS` names the smallest such module.
+fn plain_build(words: usize) -> bool {
+    static LEAST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    LEAST
+        .get_or_init(|| {
+            let text = std::env::var("GANTRY_PLAIN_BUILD_WORDS").ok()?;
+            text.parse().ok()
+        })
+        .is_some_and(|least| words >= least)
+}
+
 /// The `VkPipelineShaderStageRequiredSubgroupSizeCreateInfo` to chain for
 /// `plan`: `Some(width)` for an explicit plan (`SubgroupSizeMode::Explicit`)
 /// and `None` for default-width fallback (RFC 0024), so every pipeline creator
@@ -1146,8 +1158,13 @@ pub(crate) fn create_compute(
     let mut feedback = vk::PipelineCreationFeedback::default();
     let mut feedback_info =
         vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
+    let plain = plain_build(words.len());
+    let mut create_flags = flags(descriptor_buffer);
+    if plain {
+        create_flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
+    }
     let mut info = vk::ComputePipelineCreateInfo::default()
-        .flags(flags(descriptor_buffer))
+        .flags(create_flags)
         .stage(stage_info)
         .layout(layout);
     if metrics.is_some() {
@@ -1155,7 +1172,16 @@ pub(crate) fn create_compute(
     }
     // No host or cache lock is held across `vkCreateComputePipelines`.
     let guard = metrics.map(|m| m.begin_vk_create(PipelineKind::Compute));
+    let started = std::time::Instant::now();
     let created = maker.create(device, &info);
+    if words.len() > 1_000_000 {
+        eprintln!(
+            "[gantry-large-build] words={} plain={plain} ok={} ms={}",
+            words.len(),
+            created.is_ok(),
+            started.elapsed().as_millis()
+        );
+    }
     // End the guard immediately after the driver call returns, before feedback processing.
     if let Some(guard) = guard {
         guard.finish(created.is_ok());
