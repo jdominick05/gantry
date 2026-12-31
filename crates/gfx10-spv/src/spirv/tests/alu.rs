@@ -306,7 +306,11 @@ fn mad_u32_u24_masks_only_the_products() {
         .filter(|(op, _)| *op == OP_BITWISE_AND)
         .map(|(_, operands)| *operands)
         .collect();
-    assert_eq!(ands.len(), 2, "one mask per product");
+    assert_eq!(
+        ands.len(),
+        1,
+        "shared 24-bit mask across both products via CSE"
+    );
     for and in ands {
         assert_eq!(and[3], mask);
     }
@@ -1047,7 +1051,7 @@ fn variable_shifts_mask_the_amount_to_five_bits() {
         assert_ne!(operands[2], amount, "the amount is not the base");
     }
     shifts.sort_unstable();
-    assert_eq!(shifts, [194, 194, 195, 195, 196, 196]);
+    assert_eq!(shifts, [194, 195, 196]);
 }
 
 #[test]

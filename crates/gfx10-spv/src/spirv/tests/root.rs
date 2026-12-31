@@ -383,10 +383,21 @@ pub(super) mod root_interp {
                             };
                             Val::Comp(arr.iter().map(|&c| Val::Bits(u64::from(c), 32)).collect())
                         }
-                        Ptr::Phys(addr) => {
-                            env.loads.push(addr);
-                            Val::Bits(u64::from(*env.memory.get(&addr).unwrap_or(&0)), 32)
-                        }
+                        Ptr::Phys(addr) => match types[&a[0]] {
+                            Type::Vector(_, count) => Val::Comp(
+                                (0..count as usize)
+                                    .map(|i| {
+                                        let at = addr + 4 * i as u64;
+                                        env.loads.push(at);
+                                        Val::Bits(u64::from(*env.memory.get(&at).unwrap_or(&0)), 32)
+                                    })
+                                    .collect(),
+                            ),
+                            _ => {
+                                env.loads.push(addr);
+                                Val::Bits(u64::from(*env.memory.get(&addr).unwrap_or(&0)), 32)
+                            }
+                        },
                         Ptr::ImageElem(binding, slot) => match binding {
                             0 => Val::Image(binding, slot),
                             1 => Val::Sampler(slot),

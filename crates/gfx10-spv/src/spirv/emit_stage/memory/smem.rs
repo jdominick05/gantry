@@ -87,13 +87,33 @@ impl StageEmit<'_> {
         }
         let mut address =
             self.smem_address(writer, defined, inst, *base, soffset, *smem, offset)?;
-        let four = *self.u32_constants.get(&4).ok_or(ShaderError::Unsupported {
-            offset,
-            what: "four",
-        })?;
-        let four64 = writer.id();
-        writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
         let wait_load = self.is_wait_load();
+        if dwords == 4
+            && !wait_load
+            && let (Some(helper), Some(uvec4_type)) = (self.smem_load_x4, self.uvec4_type)
+        {
+            let loaded = writer.id();
+            writer.op(OP_FUNCTION_CALL, &[uvec4_type, loaded, helper, address]);
+            for i in 0..4 {
+                let elem = writer.id();
+                writer.op(
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.u32_type, elem, loaded, i as u32],
+                );
+                let (_, value) = inst.writes[i];
+                self.copy_value(writer, value, elem, Ty::U32, offset)?;
+                defined.insert(value);
+            }
+            return Ok(());
+        }
+        let four64 = if dwords > 1 {
+            Some(*self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
+                offset,
+                what: "four",
+            })?)
+        } else {
+            None
+        };
         for i in 0..dwords {
             let pointer = writer.id();
             writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
@@ -115,7 +135,15 @@ impl StageEmit<'_> {
             // distinct SSA value and a later read picks the right one.
             if i + 1 < dwords {
                 let next = writer.id();
-                writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                writer.op(
+                    OP_IADD,
+                    &[
+                        self.u64_type,
+                        next,
+                        address,
+                        four64.expect("four64 for multi-dword load"),
+                    ],
+                );
                 address = next;
             }
         }

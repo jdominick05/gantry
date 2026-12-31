@@ -124,7 +124,11 @@ fn lds_pair_offsets_are_elements_and_the_single_immediate_is_bytes() {
         .filter(|(op, _)| *op == OP_SHIFT_RIGHT_LOGICAL)
         .map(|(_, operands)| *operands)
         .collect::<Vec<_>>();
-    assert_eq!(shifts.len(), 3, "one per instruction");
+    assert_eq!(
+        shifts.len(),
+        2,
+        "identical byte-address shifts shared via CSE"
+    );
     assert!(shifts.iter().all(|operands| operands[3] == two));
 
     // The single form's immediate is a byte offset added before the shift.

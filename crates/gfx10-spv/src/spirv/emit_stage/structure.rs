@@ -907,6 +907,7 @@ impl StageEmit<'_> {
             let which = self.loops_by_header[index];
             self.split_header(writer, which.expect("a split header heads a loop"), body);
         }
+        self.set_current_block(Some(index));
         self.mesh_join(writer, index)?;
         for (inst_index, inst) in block.insts.iter().enumerate() {
             self.body(writer, defined, inst, (index, inst_index))?;
