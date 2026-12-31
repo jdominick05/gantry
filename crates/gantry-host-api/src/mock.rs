@@ -163,6 +163,7 @@ impl MockHost {
                 shader_denorm_flush_to_zero_float32: false,
                 device_host_coherent_buffers: false,
                 device_host_coherent_heap_bytes: 0,
+                concurrent_descriptor_writes: true,
                 ..Features::minimal()
             },
             token: HostToken::new(NEXT_HOST_TOKEN.fetch_add(1, Ordering::Relaxed)),
