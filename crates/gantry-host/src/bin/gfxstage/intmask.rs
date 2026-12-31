@@ -704,6 +704,7 @@ pub fn run(device: Option<usize>, validation: bool) -> Result<()> {
         ballot: module.uses_subgroup_ballot,
         shuffle: module.uses_subgroup_shuffle,
         arithmetic: module.uses_subgroup_arithmetic,
+        vote: module.uses_subgroup_vote,
         broadcast_dynamic_id: false,
     };
     let stage_supports = |stage: vk::ShaderStageFlags, width: u32, ops: SubgroupOps| -> bool {

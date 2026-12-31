@@ -22,7 +22,11 @@
 //! - V8 `writelane`: writes scalar `s4 = 55` into dynamic SGPR lane `s5 = 2`
 //!   and inline `33` into lane `1` while EXEC is narrowed to lane 0 alone,
 //!   proving EXEC-independent lane writes and `old(vdst)` preservation on
-//!   untargeted lanes -> `[60, 33, 55, 63]`.
+//!   untargeted lanes -> `[60, 33, 55, 63]`;
+//! - V11 `readfirstlane` outlined: four `v_readfirstlane_b32` sites across
+//!   full (4), lanes 1..3 (8), lanes 2..3 (12), and empty EXEC (4), summing
+//!   into `s4` -> `[28, 28, 28, 28]` (triggers outlined helper emission with
+//!   `OpGroupNonUniformAny`, `Ballot`, `FindLSB`, and `Broadcast`).
 //!
 //! Every module has a wave operation, so it emits `OpGroupNonUniformBallot`
 //! (or a broadcast) and requests the exact wave width: 64 with `--wave64`,
@@ -49,7 +53,7 @@ struct Case {
     wave_state: bool,
 }
 
-const CASES: [Case; 10] = [
+const CASES: [Case; 11] = [
     Case {
         name: "V1 vccnz wave branch",
         words: &[
@@ -216,6 +220,33 @@ const CASES: [Case; 10] = [
         expected: [20, 10, 20, 10],
         wave_state: true,
     },
+    Case {
+        name: "V11 readfirstlane outlined",
+        words: &[
+            0x3400_0082, // v_lshlrev_b32 v0, 2, v0 (0, 4, 8, 12)
+            0x4A02_0084, // v_add_nc_u32 v1, 4, v0 (4, 8, 12, 16)
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0284, // v_mov_b32 v3, 4
+            0xBE8C_047E, // s_mov_b64 s[12:13], exec
+            0x7E08_0501, // v_readfirstlane_b32 s4, v1 (full EXEC -> lane 0 = 4)
+            0x7DA8_0500, // v_cmpx_gt_u32 v0, v2 (lanes 1, 2, 3)
+            0x7E0A_0501, // v_readfirstlane_b32 s5, v1 (lane 1 = 8)
+            0x7DA8_0700, // v_cmpx_gt_u32 v0, v3 (lanes 2, 3)
+            0x7E0C_0501, // v_readfirstlane_b32 s6, v1 (lane 2 = 12)
+            0x7DA8_0080, // v_cmpx_gt_u32 0, v0 (empty EXEC)
+            0x7E0E_0501, // v_readfirstlane_b32 s7, v1 (lane 0 = 4)
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0x8004_0504, // s_add_u32 s4, s4, s5 (12)
+            0x8006_0706, // s_add_u32 s6, s6, s7 (16)
+            0x8004_0604, // s_add_u32 s4, s4, s6 (28)
+            0x7E04_0204, // v_mov_b32 v2, s4
+            0xDC70_8000, // global_store_dword v0, v2, s[0:1]
+            0x0000_0200,
+            0xBF81_0000, // s_endpgm
+        ],
+        expected: [28, 28, 28, 28],
+        wave_state: true,
+    },
 ];
 
 fn main() -> Result<()> {
@@ -299,6 +330,42 @@ fn run(context: &Context, wave64: bool) -> Result<()> {
         }
         if !case.wave_state && spirv.uses_subgroup_ballot {
             return Err(anyhow!("{}: scalar vcc module must not ballot", case.name));
+        }
+        if case.name == "V11 readfirstlane outlined" {
+            let mut entry_fn = 0u32;
+            let mut cur_fn = 0u32;
+            let mut helper_any = false;
+            let mut helper_bcast = false;
+            let mut helper_fns = std::collections::HashSet::new();
+            let mut rfl_calls = 0usize;
+            let mut i = 5;
+            while i < spirv.words.len() {
+                let wc = (spirv.words[i] >> 16) as usize;
+                let op = spirv.words[i] & 0xFFFF;
+                if op == 15 {
+                    entry_fn = spirv.words[i + 2];
+                } else if op == 54 {
+                    cur_fn = spirv.words[i + 2];
+                } else if op == 56 {
+                    cur_fn = 0;
+                } else if op == 335 && cur_fn != 0 && cur_fn != entry_fn {
+                    helper_any = true;
+                    helper_fns.insert(cur_fn);
+                } else if op == 337 && cur_fn != 0 && cur_fn != entry_fn {
+                    helper_bcast = true;
+                    helper_fns.insert(cur_fn);
+                } else if op == 57 && helper_fns.contains(&spirv.words[i + 3]) {
+                    rfl_calls += 1;
+                }
+                i += wc;
+            }
+            if !spirv.uses_subgroup_vote || !helper_any || !helper_bcast || rfl_calls < 4 {
+                return Err(anyhow!(
+                    "{}: expected outlined rfl helper with OpGroupNonUniformAny+Broadcast (uses_vote={}, helper_any={helper_any}, helper_bcast={helper_bcast}, rfl_calls={rfl_calls})",
+                    case.name,
+                    spirv.uses_subgroup_vote
+                ));
+            }
         }
         let pipeline = ComputePipeline::new(
             context,

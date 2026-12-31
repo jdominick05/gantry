@@ -501,6 +501,7 @@ pub(super) fn emit_stage_with_emit_options(
         flush_denormal_fn: decls.flush_denormal_fn,
         legacy_mul_fn: decls.legacy_mul_fn,
         transcendental_fns: decls.transcendental_fns,
+        rfl_helpers: decls.rfl_helpers,
         legacy_mul_product: decls.legacy_mul_product,
         legacy_products: decls.legacy_products,
         images: decls.image_ids,
@@ -617,6 +618,8 @@ pub(super) fn emit_stage_with_emit_options(
         mask_high: &setup.mask_high,
         lane_varying: &setup.lane_varying,
         uses_subgroup_ballot: setup.wave_decision || setup.dpp_ballot || setup.int_mask.ballot,
+        ballot_preds: std::cell::RefCell::new(HashMap::new()),
+        ballot_halves: std::cell::RefCell::new(HashMap::new()),
         unlaunched_masks: &setup.unlaunched_masks,
         dpp_exists: setup.dpp_exists,
         uvec4_type: decls.uvec4_type,
@@ -735,6 +738,7 @@ pub(super) fn emit_stage_with_emit_options(
             || setup.uses_dpp_shuffle
             || setup.uses_permlane,
         uses_subgroup_ballot: setup.wave_decision || setup.dpp_ballot || setup.int_mask.ballot,
+        uses_subgroup_vote: setup.uses_subgroup_vote,
         uses_subgroup_arithmetic: setup.uses_wave_reduction,
         bvh_loop_bound: setup.bvh_loop_bound,
         loop_bound: setup.loop_bound,
@@ -793,6 +797,9 @@ pub(super) struct StageEmit<'a> {
     /// The guard functions of `v_log_f32`, `v_sqrt_f32` and `v_rsq_f32`, in the
     /// order of their GLSL operations.
     transcendental_fns: [Option<u32>; 3],
+    /// Outlined `v_readfirstlane_b32` helper functions when repeated above
+    /// threshold.
+    rfl_helpers: wave::ReadfirstlaneHelpers,
     /// Pre-reserved `OpFMul` result id inside `legacy_mul_fn`, decorated
     /// `NoContraction` in the header.
     legacy_mul_product: Option<u32>,
@@ -931,6 +938,13 @@ pub(super) struct StageEmit<'a> {
     /// Whether the module declares `GroupNonUniformBallot` (wave decision, DPP
     /// ballot, or integer-mask ballot).
     uses_subgroup_ballot: bool,
+    /// Maps `OpGroupNonUniformBallot` result id -> the exact per-lane boolean
+    /// predicate id passed to it (already `!HelperInvocation`-masked for
+    /// Fragment data ballots).
+    ballot_preds: std::cell::RefCell<HashMap<u32, u32>>,
+    /// Maps `OpCompositeExtract` ballot-half ids (and `OpCopyObject` copies)
+    /// -> `(ballot_mask_id, half_index)`.
+    ballot_halves: std::cell::RefCell<HashMap<u32, (u32, u32)>>,
     /// Unlaunched mask-bit abstract state (`write_mask_scc`).
     unlaunched_masks: &'a UnlaunchedMaskState,
     /// A `fi = 1` DPP may name a source lane the subgroup does not hold, so its
@@ -1455,6 +1469,11 @@ impl StageEmit<'_> {
         if from == to {
             if dst != src {
                 writer.op(OP_COPY_OBJECT, &[self.type_id(to), dst, src]);
+                if from == Ty::U32
+                    && let Some(&origin) = self.ballot_halves.borrow().get(&src)
+                {
+                    self.ballot_halves.borrow_mut().insert(dst, origin);
+                }
             }
             return;
         }

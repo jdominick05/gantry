@@ -266,10 +266,18 @@ fn exec_branches_test_the_mask() {
         assert_eq!(
             opcodes(&module.words)
                 .iter()
-                .filter(|&&op| op == OP_GROUP_NON_UNIFORM_BALLOT)
+                .filter(|&&op| op == OP_GROUP_NON_UNIFORM_ANY)
                 .count(),
             1,
-            "one ballot per branch"
+            "one subgroup any per branch"
+        );
+        assert_eq!(
+            opcodes(&module.words)
+                .iter()
+                .filter(|&&op| op == OP_GROUP_NON_UNIFORM_BALLOT)
+                .count(),
+            0,
+            "branch zero test needs no ballot"
         );
     }
 }
@@ -551,20 +559,20 @@ fn vcc_branches_test_the_mask() {
         assert_eq!(module.required_subgroup_size, Some(32), "{word:#010x}");
         assert_wave_branch(&module);
         let insts = instructions(&module.words);
-        let ballots: Vec<_> = insts
+        let votes: Vec<_> = insts
             .iter()
-            .filter(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BALLOT)
+            .filter(|(op, _)| *op == OP_GROUP_NON_UNIFORM_ANY)
             .collect();
-        assert_eq!(ballots.len(), 1, "{word:#010x}: one ballot per branch");
+        assert_eq!(votes.len(), 1, "{word:#010x}: one subgroup any per branch");
         let compare = insts
             .iter()
             .find(|(op, _)| *op == OP_I_EQUAL)
             .map(|(_, operands)| operands[1])
             .expect("the VCC compare");
         assert_eq!(
-            copy_source(&insts, ballots[0].1[3]),
+            copy_source(&insts, votes[0].1[3]),
             compare,
-            "{word:#010x}: the ballot consumes the VCC lane bit"
+            "{word:#010x}: the subgroup any consumes the VCC lane bit"
         );
     }
 

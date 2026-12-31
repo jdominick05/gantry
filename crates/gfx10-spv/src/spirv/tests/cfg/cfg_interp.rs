@@ -485,6 +485,10 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                             Val::Bits(get(&locals, a[2]).u64() & get(&locals, a[3]).u64(), w),
                         );
                     }
+                    335 => {
+                        let pred = get(&locals, a[3]).bool();
+                        locals.insert(a[1], Val::Bool(pred && env.ballot_bits != 0));
+                    }
                     339 => {
                         let pred = get(&locals, a[3]).bool();
                         let bits = if pred { env.ballot_bits } else { 0 };

@@ -16,9 +16,9 @@ const OP_CAPABILITY: u32 = 17;
 const OP_CONSTANT: u32 = 43;
 const OP_FUNCTION_CALL: u32 = 57;
 const OP_BITWISE_AND: u32 = 199;
-const OP_GROUP_NON_UNIFORM_BALLOT: u32 = 339;
+const OP_GROUP_NON_UNIFORM_ANY: u32 = 335;
 const CAPABILITY_GROUP_NON_UNIFORM: u32 = 61;
-const CAPABILITY_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAPABILITY_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 
 const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
     0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
@@ -64,9 +64,9 @@ fn s_not_b64_to_null_with_a_live_scc_declares_the_ballot_it_emits() {
         .filter(|(op, _)| *op == OP_CAPABILITY)
         .map(|(_, operands)| operands[0])
         .collect();
-    assert_ne!(count(&module.words, OP_GROUP_NON_UNIFORM_BALLOT), 0);
+    assert_ne!(count(&module.words, OP_GROUP_NON_UNIFORM_ANY), 0);
     assert!(capabilities.contains(&CAPABILITY_GROUP_NON_UNIFORM));
-    assert!(capabilities.contains(&CAPABILITY_GROUP_NON_UNIFORM_BALLOT));
+    assert!(capabilities.contains(&CAPABILITY_GROUP_NON_UNIFORM_VOTE));
     validate_vulkan_spirv("s_not_b64_null", &module.words);
     // Every lane set: nothing is left after the `not`, so `SCC` is 0.
     for (set_lanes, selected) in [(64, 2), (1, 1)] {
@@ -262,7 +262,12 @@ fn a_lane_read_does_not_fold_a_constant_the_helper_lanes_may_not_hold() {
     let lane_read = [vop1(1, 2, 0x80), 0xD760_0008, 0x80 << 9 | (V + 2)]; // v_readlane_b32 s8, v2, 0
     let first_lane = [vop1(1, 2, 0x80), 0x7E10_0502]; // v_readfirstlane_b32 s8, v2
     // v2 = 0 spilled into lane 0 by v_writelane_b32 under any `EXEC`.
-    let spill = [0xD761_0002, 0x80 << 9 | 0x80, 0xD760_0008, 0x80 << 9 | (V + 2)];
+    let spill = [
+        0xD761_0002,
+        0x80 << 9 | 0x80,
+        0xD760_0008,
+        0x80 << 9 | (V + 2),
+    ];
     let known = [sop1(0x03, 8, 0x80)];
     let unknown = [sop1(0x03, 8, 1)];
     // v_cndmask_b32_e64 v4, v1, v2, s8, and the rest of what the export reads.
@@ -281,7 +286,10 @@ fn a_lane_read_does_not_fold_a_constant_the_helper_lanes_may_not_hold() {
     let dynamic = shifts("lane_fold_unknown", &unknown, true);
     assert_ne!(folded, dynamic, "the probe sees the constant");
     assert_eq!(shifts("lane_fold_readlane", &lane_read, true), dynamic);
-    assert_eq!(shifts("lane_fold_readfirstlane", &first_lane, true), dynamic);
+    assert_eq!(
+        shifts("lane_fold_readfirstlane", &first_lane, true),
+        dynamic
+    );
     // A written lane holds its value whether or not the lane was launched, and
     // a shader that never touches `EXEC` runs every instruction in every lane.
     assert_eq!(shifts("lane_fold_spill", &spill, true), folded);

@@ -76,6 +76,7 @@ mod tbuffer;
 mod vcc_scalar;
 mod wait;
 mod wave;
+mod wave_size;
 mod wide;
 mod wide_extra;
 mod wqm_compute;
@@ -399,10 +400,13 @@ pub(super) fn validate_vulkan_spirv(label: &str, words: &[u32]) {
     }
 }
 
-/// Whether `id` is the zero test of a ballot: `OpINotEqual` of
-/// `OpBitwiseOr` of two `OpCompositeExtract`s of an
-/// `OpGroupNonUniformBallot`.
+/// Whether `id` is a wave zero test: `OpGroupNonUniformAny` (or the legacy
+/// `OpINotEqual` of `OpBitwiseOr` of two `OpCompositeExtract`s of an
+/// `OpGroupNonUniformBallot`).
 pub(super) fn is_ballot_zero_test(insts: &[(u32, &[u32])], id: u32) -> bool {
+    if defined_by(insts, OP_GROUP_NON_UNIFORM_ANY, id).is_some() {
+        return true;
+    }
     let Some(compare) = defined_by(insts, OP_I_NOT_EQUAL, id) else {
         return false;
     };
@@ -416,27 +420,25 @@ pub(super) fn is_ballot_zero_test(insts: &[(u32, &[u32])], id: u32) -> bool {
     })
 }
 
-/// Assert a module has the ballot capability and at least one conditional
-/// branch whose condition is the ballot zero test (RFC 0006 section 4.3).
+/// Assert a module has the subgroup vote capability and at least one
+/// conditional branch whose condition is a wave zero test (`OpGroupNonUniformAny`).
 pub(super) fn assert_wave_branch(module: &SpirvModule) {
     let insts = instructions(&module.words);
     assert!(
         insts.iter().any(|(op, operands)| *op == OP_CAPABILITY
-            && operands[0] == CAPABILITY_GROUP_NON_UNIFORM_BALLOT),
-        "no GroupNonUniformBallot capability"
+            && operands[0] == CAPABILITY_GROUP_NON_UNIFORM_VOTE),
+        "no GroupNonUniformVote capability"
     );
     assert!(
-        insts
-            .iter()
-            .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BALLOT),
-        "no OpGroupNonUniformBallot"
+        insts.iter().any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_ANY),
+        "no OpGroupNonUniformAny"
     );
     assert!(
         insts
             .iter()
             .any(|(op, operands)| *op == OP_BRANCH_CONDITIONAL
                 && is_ballot_zero_test(&insts, operands[0])),
-        "no branch on the ballot zero test"
+        "no branch on the wave zero test"
     );
 }
 
@@ -2271,7 +2273,15 @@ fn eval_spirv_inner(
                                 self.eval_store(&a, &lane.locals, index);
                                 lane.at += 1;
                             }
-                            337 | 339 | 345 | 353 | 354 | 356 | 357 | 359 | 360 | 366 => {
+                            57 if self.function_contains_subgroup_op(a[2]) => {
+                                assert!(
+                                    self.subgroups.is_some(),
+                                    "a wave operation in a mesh group"
+                                );
+                                lane.waiting = true;
+                                lane.collective = true;
+                            }
+                            335 | 337 | 339 | 345 | 353 | 354 | 356 | 357 | 359 | 360 | 366 => {
                                 assert!(
                                     self.subgroups.is_some(),
                                     "a wave operation in a mesh group"
@@ -2364,7 +2374,7 @@ fn eval_spirv_inner(
         /// Run every subgroup whose active invocations all wait at the same
         /// ballot, broadcast or shuffle; true if any ran. An invocation that
         /// has finished is inactive.
-        fn release_collectives(&self, lanes: &mut [Lane]) -> bool {
+        fn release_collectives(&mut self, lanes: &mut [Lane]) -> bool {
             let layout = self.subgroups.expect("a subgroup layout");
             let count = lanes.len();
             let mut released = false;
@@ -2387,6 +2397,31 @@ fn eval_spirv_inner(
                 let lane_of = |i: usize| layout.place(i, count).1;
                 let mut results = Vec::new();
                 match self.insts[at].0 {
+                    57 => {
+                        let args: Vec<Vec<Val>> = members
+                            .iter()
+                            .map(|&i| {
+                                a[3..]
+                                    .iter()
+                                    .map(|&arg| self.get(&lanes[i].locals, arg))
+                                    .collect()
+                            })
+                            .collect();
+                        let lane_ids: Vec<usize> = members.iter().map(|&i| lane_of(i)).collect();
+                        let ret = self.call_group_subgroup_fn(a[2], &lane_ids, &args);
+                        results.extend(
+                            members
+                                .into_iter()
+                                .zip(ret)
+                                .filter_map(|(i, v)| v.map(|val| (i, val))),
+                        );
+                    }
+                    335 => {
+                        let any = members
+                            .iter()
+                            .any(|&i| self.boolean(&lanes[i].locals, a[3]));
+                        results.extend(members.iter().map(|&i| (i, Val::Bool(any))));
+                    }
                     339 => {
                         let mut bits = 0u64;
                         for &i in &members {
@@ -2482,16 +2517,132 @@ fn eval_spirv_inner(
             false
         }
 
+        fn call_group_subgroup_fn(
+            &mut self,
+            function: u32,
+            lane_ids: &[usize],
+            lane_args: &[Vec<Val>],
+        ) -> Vec<Option<Val>> {
+            let start = self.functions[&function];
+            let mut locals_per: Vec<HashMap<u32, Val>> =
+                (0..lane_ids.len()).map(|_| HashMap::new()).collect();
+            let mut i = start + 1;
+            let mut param_index = 0usize;
+            while self.insts[i].0 == 55 {
+                let a = &self.insts[i].1;
+                for (m, locals) in locals_per.iter_mut().enumerate() {
+                    locals.insert(a[1], lane_args[m][param_index].clone());
+                }
+                param_index += 1;
+                i += 1;
+            }
+            assert_eq!(self.insts[i].0, 248, "straight-line subgroup helper");
+            i += 1;
+            loop {
+                let (op, a) = self.insts[i].clone();
+                match op {
+                    253 => return vec![None; lane_ids.len()],
+                    254 => {
+                        return locals_per
+                            .iter()
+                            .enumerate()
+                            .map(|(_m, locals)| Some(self.get(locals, a[0])))
+                            .collect();
+                    }
+                    335 => {
+                        let any = locals_per.iter().any(|l| self.boolean(l, a[3]));
+                        for locals in &mut locals_per {
+                            locals.insert(a[1], Val::Bool(any));
+                        }
+                    }
+                    339 => {
+                        let mut bits = 0u64;
+                        for (m, locals) in locals_per.iter().enumerate() {
+                            if self.boolean(locals, a[3]) {
+                                bits |= 1u64 << lane_ids[m];
+                            }
+                        }
+                        let ballot = Val::Comp(vec![
+                            Val::Int(bits & 0xFFFF_FFFF, 32),
+                            Val::Int(bits >> 32, 32),
+                            Val::Int(0, 32),
+                            Val::Int(0, 32),
+                        ]);
+                        for locals in &mut locals_per {
+                            locals.insert(a[1], ballot.clone());
+                        }
+                    }
+                    343 => {
+                        for locals in &mut locals_per {
+                            let val = self.ballot_find_lsb(locals, &a);
+                            locals.insert(a[1], val);
+                        }
+                    }
+                    337 | 345 => {
+                        let mut out = Vec::with_capacity(lane_ids.len());
+                        for (m, locals) in locals_per.iter().enumerate() {
+                            let src_lane = self.int(locals, a[4]).0 as usize;
+                            let val = lane_ids.iter().position(|&id| id == src_lane).map_or_else(
+                                || default_val(&self.types, a[0]),
+                                |src_m| self.get(&locals_per[src_m], a[3]),
+                            );
+                            out.push(val);
+                            let _ = m;
+                        }
+                        for (locals, val) in locals_per.iter_mut().zip(out) {
+                            locals.insert(a[1], val);
+                        }
+                    }
+                    _ => {
+                        for (m, locals) in locals_per.iter_mut().enumerate() {
+                            let val = self.eval_op(op, a[0], &a, locals, m);
+                            locals.insert(a[1], val);
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        fn function_contains_subgroup_op(&self, function: u32) -> bool {
+            let mut i = self.functions[&function] + 1;
+            while self.insts[i].0 != 56 {
+                if matches!(
+                    self.insts[i].0,
+                    335 | 337 | 339 | 341 | 343 | 345 | 365 | 366
+                ) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+
         fn call_wave(&mut self, function: u32, lane_count: usize) {
+            let _ = self.call_wave_args(function, lane_count, &vec![Vec::new(); lane_count]);
+        }
+
+        fn call_wave_args(
+            &mut self,
+            function: u32,
+            lane_count: usize,
+            lane_args: &[Vec<Val>],
+        ) -> Vec<Option<Val>> {
             let start = self.functions[&function];
             let mut lanes: Vec<HashMap<u32, Val>> =
                 (0..lane_count).map(|_| HashMap::new()).collect();
             let mut labels = HashMap::new();
             let mut first = None;
             let mut i = start + 1;
+            let mut param_index = 0usize;
             while self.insts[i].0 != 56 {
                 let (op, a) = &self.insts[i];
-                if *op == 248 {
+                if *op == 55 {
+                    for (lane_idx, locals) in lanes.iter_mut().enumerate() {
+                        locals.insert(a[1], lane_args[lane_idx][param_index].clone());
+                    }
+                    param_index += 1;
+                } else if *op == 248 {
                     labels.insert(a[0], i);
                     first.get_or_insert(a[0]);
                 }
@@ -2557,7 +2708,16 @@ fn eval_spirv_inner(
                             block = target;
                             break;
                         }
-                        253 => return,
+                        253 => return vec![None; lane_count],
+                        254 => {
+                            return lanes
+                                .iter()
+                                .enumerate()
+                                .map(|(lane_idx, locals)| {
+                                    Some(self.get_lane(locals, a[0], lane_idx))
+                                })
+                                .collect();
+                        }
                         5380 => {
                             for demoted in &mut self.demoted {
                                 *demoted = true;
@@ -2583,6 +2743,21 @@ fn eval_spirv_inner(
                         99 => {
                             for (lane_idx, locals) in lanes.iter().enumerate() {
                                 self.eval_image_write(&a, locals, lane_idx);
+                            }
+                        }
+                        335 => {
+                            let mut any = false;
+                            for (lane_idx, locals) in lanes.iter().enumerate() {
+                                if !(self.exclude_helpers_from_ballot_shuffle
+                                    && (self.initial_helpers[lane_idx] || self.demoted[lane_idx]))
+                                    && self.boolean_lane(locals, a[3], lane_idx)
+                                {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                            for locals in &mut lanes {
+                                locals.insert(a[1], Val::Bool(any));
                             }
                         }
                         339 => {
@@ -2694,6 +2869,26 @@ fn eval_spirv_inner(
                             }
                             for (locals, val) in lanes.iter_mut().zip(shuffled) {
                                 locals.insert(a[1], val);
+                            }
+                        }
+                        // A call to a helper holding subgroup ops must execute
+                        // across all lanes in lockstep.
+                        57 if self.function_contains_subgroup_op(a[2]) => {
+                            let call_args: Vec<Vec<Val>> = lanes
+                                .iter()
+                                .enumerate()
+                                .map(|(lane_idx, locals)| {
+                                    a[3..]
+                                        .iter()
+                                        .map(|&arg| self.get_lane(locals, arg, lane_idx))
+                                        .collect()
+                                })
+                                .collect();
+                            let ret = self.call_wave_args(a[2], lanes.len(), &call_args);
+                            for (locals, val) in lanes.iter_mut().zip(ret) {
+                                if let Some(val) = val {
+                                    locals.insert(a[1], val);
+                                }
                             }
                         }
                         // A call to a helper holding an implicit-LOD sample:

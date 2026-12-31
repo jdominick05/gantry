@@ -11,15 +11,18 @@ pub struct SubgroupOps {
     pub ballot: bool,
     pub shuffle: bool,
     pub arithmetic: bool,
+    pub vote: bool,
     pub broadcast_dynamic_id: bool,
 }
 
 impl SubgroupOps {
-    /// An S6 wave-state module: the lane ballot and mask-relative broadcasts.
+    /// An S6 wave-state module: the lane ballot, subgroup vote, and
+    /// mask-relative broadcasts.
     pub const WAVE: Self = Self {
         ballot: true,
         shuffle: false,
         arithmetic: false,
+        vote: true,
         broadcast_dynamic_id: true,
     };
 
@@ -28,6 +31,7 @@ impl SubgroupOps {
         ballot: true,
         shuffle: true,
         arithmetic: false,
+        vote: false,
         broadcast_dynamic_id: false,
     };
 }
@@ -186,6 +190,9 @@ impl SubgroupOps {
         }
         if self.arithmetic {
             operations |= vk::SubgroupFeatureFlags::ARITHMETIC;
+        }
+        if self.vote {
+            operations |= vk::SubgroupFeatureFlags::VOTE;
         }
         SubgroupSizeOps {
             operations,

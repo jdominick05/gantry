@@ -990,6 +990,10 @@ fn exec_fn(
             }
             253 => return None,
             254 => return Some(regs[&a[0]].clone()),
+            335 => {
+                // Single-lane interpreter: OpGroupNonUniformAny(scope, pred) == pred.
+                regs.insert(a[1], regs[&a[3]].clone());
+            }
             other => panic!("unsupported SPIR-V opcode {other} in bvh test interpreter"),
         }
         pc += 1;

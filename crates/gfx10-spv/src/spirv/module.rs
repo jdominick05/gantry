@@ -43,6 +43,9 @@ pub struct SpirvModule {
     /// Whether the module emits `OpGroupNonUniformBallot` for an EXEC mask
     /// (an S6a/S6b wave decision or a `fi = 0` DPP).
     pub uses_subgroup_ballot: bool,
+    /// Whether the module emits `OpGroupNonUniformAny` for a wave zero/nonzero
+    /// test (`GroupNonUniformVote`).
+    pub uses_subgroup_vote: bool,
     /// Whether the module emits `OpGroupNonUniform*` arithmetic reductions
     /// (`SMin`/`UMin`/`SMax`/`UMax`/`BitwiseAnd`/`BitwiseOr`).
     pub uses_subgroup_arithmetic: bool,

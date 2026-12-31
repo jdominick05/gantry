@@ -95,6 +95,36 @@ impl StageEmit<'_> {
         Ok(self.coerce(writer, self.slot(value, offset)?, self.ty(value), Ty::U32))
     }
 
+    /// If `dword` is `expected_half` of an `OpGroupNonUniformBallot` result
+    /// (directly or through `OpCopyObject` copies), return the exact per-lane
+    /// predicate `bool` id passed to that ballot (already `!HelperInvocation`-
+    /// masked for Fragment data ballots).
+    pub(in crate::spirv::emit_stage) fn ballot_half_pred(
+        &self,
+        dword: u32,
+        expected_half: u32,
+    ) -> Option<u32> {
+        let &(mask, half) = self.ballot_halves.borrow().get(&dword)?;
+        if half != expected_half {
+            return None;
+        }
+        self.ballot_preds.borrow().get(&mask).copied()
+    }
+
+    /// Fold `bit_of_ballot((lo, hi))` directly to the ballot's exact predicate
+    /// `bool` id when `lo` comes from half 0 and (in wave64) `hi` comes from
+    /// half 1 of a ballot with the exact same predicate id.
+    fn fold_ballot_pair_bit(&self, lo: u32, hi: u32) -> Option<u32> {
+        let lo_pred = self.ballot_half_pred(lo, 0)?;
+        if self.program.wave64 {
+            let hi_pred = self.ballot_half_pred(hi, 1)?;
+            if lo_pred != hi_pred {
+                return None;
+            }
+        }
+        Some(lo_pred)
+    }
+
     /// Extract bit `lane & 31` of a 32-bit half-mask dword:
     /// `((dword >> (lane & 31)) & 1) != 0`.
     pub(in crate::spirv::emit_stage) fn int_half_bit(
@@ -103,6 +133,11 @@ impl StageEmit<'_> {
         dword: u32,
         offset: usize,
     ) -> Result<u32, ShaderError> {
+        if !self.program.wave64
+            && let Some(pred) = self.ballot_half_pred(dword, 0)
+        {
+            return Ok(pred);
+        }
         let lane = self.subgroup_lane_id(writer, offset)?;
         let thirty_one = self.constant(Ty::U32, SHIFT_MASK, offset)?;
         let lane_low = writer.id();
@@ -403,6 +438,9 @@ impl StageEmit<'_> {
         hi: u32,
         offset: usize,
     ) -> Result<u32, ShaderError> {
+        if let Some(pred) = self.fold_ballot_pair_bit(lo, hi) {
+            return Ok(pred);
+        }
         let lane = self.subgroup_lane_id(writer, offset)?;
         let shifted = if self.program.wave64 {
             let thirty_two = self.constant(Ty::U32, 32, offset)?;

@@ -392,7 +392,7 @@ recover from them:
 | `texture: Option<TextureReflection>` | present when the module declares the fixed texture set; says which of its three arrays it uses |
 | `required_subgroup_size: Option<u32>` | the exact wave width a wave-state module needs (32 or 64); `None` for a lane-local module |
 | `lds_array_bytes` | the `Workgroup` array size in bytes; 0 when the module declares no LDS |
-| `uses_subgroup_shuffle`, `uses_subgroup_ballot`, `uses_subgroup_arithmetic` | which subgroup operations the module emits |
+| `uses_subgroup_shuffle`, `uses_subgroup_ballot`, `uses_subgroup_vote`, `uses_subgroup_arithmetic` | which subgroup operations the module emits |
 
 The push-constant block is not a field: it is declared inside the words. On the
 concrete layer `ComputePipeline::new` takes the reflection values as arguments

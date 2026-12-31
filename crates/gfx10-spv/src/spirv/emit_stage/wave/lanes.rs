@@ -1,7 +1,150 @@
 //! Wave lane reads/writes, `v_mbcnt`, and DS wave shuffle/swizzle/bpermute lowering.
 use super::*;
 
+/// Static call-site count threshold for outlining non-quad
+/// `v_readfirstlane_b32` helpers.
+pub(in crate::spirv::emit_stage) const RFL_STANDARD_OUTLINE_THRESHOLD: usize = 3;
+
+/// Static call-site count threshold for outlining quad-broadcast
+/// `v_readfirstlane_b32` helpers (`HelperOffQuad` / `QuadSafeWqm`).
+pub(in crate::spirv::emit_stage) const RFL_QUAD_OUTLINE_THRESHOLD: usize = 2;
+
+/// Outlined `v_readfirstlane_b32` helper functions `(function_id, fn_type_id)`,
+/// populated only when the matching variant meets its outlining threshold.
+#[derive(Clone, Copy, Default)]
+pub(in crate::spirv::emit_stage) struct ReadfirstlaneHelpers {
+    /// `fn(value: u32, lane_active: bool) -> u32`
+    pub(in crate::spirv::emit_stage) standard: Option<(u32, u32)>,
+    /// `fn(value: u32) -> u32` (loads `!HelperInvocation`)
+    pub(in crate::spirv::emit_stage) helper_off_no_exec: Option<(u32, u32)>,
+    /// `fn(value: u32, lane_active: bool) -> u32` (`HelperOffQuad`)
+    pub(in crate::spirv::emit_stage) helper_off_quad: Option<(u32, u32)>,
+    /// `fn(value: u32) -> u32` (`HelperOffQuad`, loads `!HelperInvocation`)
+    pub(in crate::spirv::emit_stage) helper_off_quad_no_exec: Option<(u32, u32)>,
+    /// `fn(value: u32, lane_active: bool) -> u32` (`QuadSafeWqm`)
+    pub(in crate::spirv::emit_stage) quad_safe_wqm: Option<(u32, u32)>,
+}
+
 impl StageEmit<'_> {
+    fn emit_first_active_lane_from_bool(
+        &self,
+        writer: &mut Writer,
+        lane: u32,
+        offset: usize,
+    ) -> Result<(u32, u32), ShaderError> {
+        let mask = self.ballot(writer, lane, offset)?;
+        let scope = self.subgroup_scope(offset)?;
+        let first = writer.id();
+        writer.op(
+            OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB,
+            &[self.u32_type, first, scope, mask],
+        );
+        // FindLSB of an empty ballot is undefined in SPIR-V; the ISA reads
+        // lane 0 when EXEC is zero. Select it explicitly so a scalar result
+        // used after a restore is exact.
+        let nonzero = self.subgroup_any(writer, lane, offset)?;
+        let selected = writer.id();
+        writer.op(
+            OP_SELECT,
+            &[self.u32_type, selected, nonzero, first, self.zero],
+        );
+        Ok((selected, nonzero))
+    }
+
+    fn emit_readfirstlane_standard_body(
+        &self,
+        writer: &mut Writer,
+        value: u32,
+        lane_active: u32,
+        offset: usize,
+    ) -> Result<(u32, u32), ShaderError> {
+        let (lane, nonzero) = self.emit_first_active_lane_from_bool(writer, lane_active, offset)?;
+        let scope = self.subgroup_scope(offset)?;
+        let id = writer.id();
+        writer.op(
+            OP_GROUP_NON_UNIFORM_BROADCAST,
+            &[self.u32_type, id, scope, value, lane],
+        );
+        Ok((id, nonzero))
+    }
+
+    pub(in crate::spirv::emit_stage) fn emit_readfirstlane_helpers(
+        &self,
+        writer: &mut Writer,
+    ) -> Result<(), ShaderError> {
+        let helpers = self.rfl_helpers;
+        let small = self.helper_fn_control(HelperClass::SmallBranchless);
+        let heavy = self.helper_fn_control(HelperClass::Heavy);
+
+        if let Some((fn_id, fn_type)) = helpers.standard {
+            writer.op(OP_FUNCTION, &[self.u32_type, fn_id, small, fn_type]);
+            let value_param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, value_param]);
+            let lane_param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.bool_type, lane_param]);
+            let entry = writer.id();
+            writer.op(OP_LABEL, &[entry]);
+            let (res, _) =
+                self.emit_readfirstlane_standard_body(writer, value_param, lane_param, 0)?;
+            writer.op(OP_RETURN_VALUE, &[res]);
+            writer.op(OP_FUNCTION_END, &[]);
+        }
+        if let Some((fn_id, fn_type)) = helpers.helper_off_no_exec {
+            writer.op(OP_FUNCTION, &[self.u32_type, fn_id, small, fn_type]);
+            let value_param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, value_param]);
+            let entry = writer.id();
+            writer.op(OP_LABEL, &[entry]);
+            let not_helper =
+                self.not_helper_invocation(writer, 0, "fragment readfirstlane helper invocation")?;
+            let (res, _) =
+                self.emit_readfirstlane_standard_body(writer, value_param, not_helper, 0)?;
+            writer.op(OP_RETURN_VALUE, &[res]);
+            writer.op(OP_FUNCTION_END, &[]);
+        }
+        if let Some((fn_id, fn_type)) = helpers.helper_off_quad {
+            writer.op(OP_FUNCTION, &[self.u32_type, fn_id, heavy, fn_type]);
+            let value_param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, value_param]);
+            let lane_param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.bool_type, lane_param]);
+            let entry = writer.id();
+            writer.op(OP_LABEL, &[entry]);
+            let (bcast, _) =
+                self.emit_readfirstlane_standard_body(writer, value_param, lane_param, 0)?;
+            let res = self.propagate_covered_to_quad(writer, bcast, 0)?;
+            writer.op(OP_RETURN_VALUE, &[res]);
+            writer.op(OP_FUNCTION_END, &[]);
+        }
+        if let Some((fn_id, fn_type)) = helpers.helper_off_quad_no_exec {
+            writer.op(OP_FUNCTION, &[self.u32_type, fn_id, heavy, fn_type]);
+            let value_param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, value_param]);
+            let entry = writer.id();
+            writer.op(OP_LABEL, &[entry]);
+            let not_helper =
+                self.not_helper_invocation(writer, 0, "fragment readfirstlane helper invocation")?;
+            let (bcast, _) =
+                self.emit_readfirstlane_standard_body(writer, value_param, not_helper, 0)?;
+            let res = self.propagate_covered_to_quad(writer, bcast, 0)?;
+            writer.op(OP_RETURN_VALUE, &[res]);
+            writer.op(OP_FUNCTION_END, &[]);
+        }
+        if let Some((fn_id, fn_type)) = helpers.quad_safe_wqm {
+            writer.op(OP_FUNCTION, &[self.u32_type, fn_id, heavy, fn_type]);
+            let value_param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, value_param]);
+            let lane_param = writer.id();
+            writer.op(OP_FUNCTION_PARAMETER, &[self.bool_type, lane_param]);
+            let entry = writer.id();
+            writer.op(OP_LABEL, &[entry]);
+            let res = self.quad_broadcast_from_covered_inner(writer, lane_param, value_param, 0)?;
+            writer.op(OP_RETURN_VALUE, &[res]);
+            writer.op(OP_FUNCTION_END, &[]);
+        }
+        Ok(())
+    }
+
     /// The lane index of the first active invocation, for `v_readfirstlane`.
     /// With no modelled mask every non-fragment lane is active (lane 0), while
     /// fragment `HelperOff` ballots `!HelperInvocation`; otherwise the EXEC
@@ -14,7 +157,6 @@ impl StageEmit<'_> {
         inst: &Inst,
         mode: ReadfirstlaneMode,
     ) -> Result<(u32, Option<u32>), ShaderError> {
-        const MEMORY_OPERAND_VOLATILE: u32 = 0x0001;
         let is_fragment_helper_off = matches!(
             mode,
             ReadfirstlaneMode::HelperOffNoQuad | ReadfirstlaneMode::HelperOffQuad
@@ -24,44 +166,11 @@ impl StageEmit<'_> {
         }
         let offset = inst.machine.offset;
         let lane = if !self.uses_exec {
-            let helper_var = self.helper_invocation.ok_or(ShaderError::Unsupported {
-                offset,
-                what: "fragment readfirstlane helper invocation",
-            })?;
-            let is_helper = writer.id();
-            writer.op(
-                OP_LOAD,
-                &[
-                    self.bool_type,
-                    is_helper,
-                    helper_var,
-                    MEMORY_OPERAND_VOLATILE,
-                ],
-            );
-            let not_helper = writer.id();
-            writer.op(OP_LOGICAL_NOT, &[self.bool_type, not_helper, is_helper]);
-            not_helper
+            self.not_helper_invocation(writer, offset, "fragment readfirstlane helper invocation")?
         } else {
             self.exec_lane_bool(writer, defined, inst)?
         };
-        let mask = self.ballot(writer, lane, offset)?;
-        let scope = self.subgroup_scope(offset)?;
-        let first = writer.id();
-        writer.op(
-            OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB,
-            &[self.u32_type, first, scope, mask],
-        );
-        // FindLSB of an empty ballot is undefined in SPIR-V; the ISA reads
-        // lane 0 when EXEC is zero. Select it explicitly so a scalar result
-        // used after a restore is exact.
-        let any = self.ballot_any(writer, mask);
-        let nonzero = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, nonzero, any, self.zero]);
-        let selected = writer.id();
-        writer.op(
-            OP_SELECT,
-            &[self.u32_type, selected, nonzero, first, self.zero],
-        );
+        let (selected, nonzero) = self.emit_first_active_lane_from_bool(writer, lane, offset)?;
         Ok((selected, Some(nonzero)))
     }
 
@@ -82,15 +191,13 @@ impl StageEmit<'_> {
     /// lane) via `OpGroupNonUniformQuadBroadcast`, then ballots quad activity
     /// so `OpGroupNonUniformBroadcast` always reads from a covered invocation
     /// even when only helper invocations remain active in `EXEC`.
-    fn quad_broadcast_from_covered(
+    fn quad_broadcast_from_covered_inner(
         &self,
         writer: &mut Writer,
-        defined: &std::collections::HashSet<Value>,
-        inst: &Inst,
+        lane_active: u32,
         value: u32,
+        offset: usize,
     ) -> Result<u32, ShaderError> {
-        let offset = inst.machine.offset;
-        let lane_active = self.exec_lane_bool(writer, defined, inst)?;
         let scope = self.subgroup_scope(offset)?;
         let mut acts = [0u32; 4];
         let mut vals = [0u32; 4];
@@ -131,26 +238,7 @@ impl StageEmit<'_> {
         let q_active = writer.id();
         writer.op(OP_LOGICAL_OR, &[self.bool_type, q_active, acts[0], or_123]);
 
-        let q_ballot = self.ballot(writer, q_active, offset)?;
-        let first_covered = writer.id();
-        writer.op(
-            OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB,
-            &[self.u32_type, first_covered, scope, q_ballot],
-        );
-        let any = self.ballot_any(writer, q_ballot);
-        let nonzero = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, nonzero, any, self.zero]);
-        let selected_lane = writer.id();
-        writer.op(
-            OP_SELECT,
-            &[
-                self.u32_type,
-                selected_lane,
-                nonzero,
-                first_covered,
-                self.zero,
-            ],
-        );
+        let (selected_lane, _) = self.emit_first_active_lane_from_bool(writer, q_active, offset)?;
         let broadcast = writer.id();
         writer.op(
             OP_GROUP_NON_UNIFORM_BROADCAST,
@@ -360,40 +448,104 @@ impl StageEmit<'_> {
         let value = self.operand(writer, defined, source, Ty::U32, inst)?;
         let broadcast = match mode {
             ReadfirstlaneMode::QuadSafeWqm => {
-                self.quad_broadcast_from_covered(writer, defined, inst, value)?
+                let lane_active = self.exec_lane_bool(writer, defined, inst)?;
+                if let Some((fn_id, _)) = self.rfl_helpers.quad_safe_wqm {
+                    let id = writer.id();
+                    writer.op(
+                        OP_FUNCTION_CALL,
+                        &[self.u32_type, id, fn_id, value, lane_active],
+                    );
+                    id
+                } else {
+                    self.quad_broadcast_from_covered_inner(writer, lane_active, value, offset)?
+                }
             }
             ReadfirstlaneMode::HelperOffQuad => {
-                let lane = self.first_active_lane(writer, defined, inst, mode)?;
-                let scope = self.subgroup_scope(offset)?;
-                let id = writer.id();
-                writer.op(
-                    OP_GROUP_NON_UNIFORM_BROADCAST,
-                    &[self.u32_type, id, scope, value, lane],
-                );
-                self.propagate_covered_to_quad(writer, id, offset)?
+                if self.uses_exec {
+                    let lane_active = self.exec_lane_bool(writer, defined, inst)?;
+                    if let Some((fn_id, _)) = self.rfl_helpers.helper_off_quad {
+                        let id = writer.id();
+                        writer.op(
+                            OP_FUNCTION_CALL,
+                            &[self.u32_type, id, fn_id, value, lane_active],
+                        );
+                        id
+                    } else {
+                        let (bcast, _) = self.emit_readfirstlane_standard_body(
+                            writer,
+                            value,
+                            lane_active,
+                            offset,
+                        )?;
+                        self.propagate_covered_to_quad(writer, bcast, offset)?
+                    }
+                } else if let Some((fn_id, _)) = self.rfl_helpers.helper_off_quad_no_exec {
+                    let id = writer.id();
+                    writer.op(OP_FUNCTION_CALL, &[self.u32_type, id, fn_id, value]);
+                    id
+                } else {
+                    let lane = self.first_active_lane(writer, defined, inst, mode)?;
+                    let scope = self.subgroup_scope(offset)?;
+                    let id = writer.id();
+                    writer.op(
+                        OP_GROUP_NON_UNIFORM_BROADCAST,
+                        &[self.u32_type, id, scope, value, lane],
+                    );
+                    self.propagate_covered_to_quad(writer, id, offset)?
+                }
             }
             ReadfirstlaneMode::Standard | ReadfirstlaneMode::HelperOffNoQuad => {
-                let (lane, nonzero) =
-                    self.first_active_lane_with_nonzero(writer, defined, inst, mode)?;
-                let scope = self.subgroup_scope(offset)?;
-                // RFC 0006 S6b: broadcast the value of the first active lane.
-                // With full EXEC that is lane 0; under a narrowed EXEC it is
-                // the ballot's lowest set bit, which is what the ISA reads.
-                let id = writer.id();
-                writer.op(
-                    OP_GROUP_NON_UNIFORM_BROADCAST,
-                    &[self.u32_type, id, scope, value, lane],
-                );
-                if guarded_zero {
-                    let active = nonzero.ok_or(ShaderError::Unsupported {
-                        offset,
-                        what: "pc pointer read as data",
-                    })?;
-                    let guarded = writer.id();
-                    writer.op(OP_SELECT, &[self.u32_type, guarded, active, id, self.zero]);
-                    guarded
+                let is_fragment_helper_off = matches!(mode, ReadfirstlaneMode::HelperOffNoQuad);
+                if !guarded_zero && self.uses_exec {
+                    let lane_active = self.exec_lane_bool(writer, defined, inst)?;
+                    if let Some((fn_id, _)) = self.rfl_helpers.standard {
+                        let id = writer.id();
+                        writer.op(
+                            OP_FUNCTION_CALL,
+                            &[self.u32_type, id, fn_id, value, lane_active],
+                        );
+                        id
+                    } else {
+                        self.emit_readfirstlane_standard_body(writer, value, lane_active, offset)?
+                            .0
+                    }
+                } else if !guarded_zero && !self.uses_exec && is_fragment_helper_off {
+                    if let Some((fn_id, _)) = self.rfl_helpers.helper_off_no_exec {
+                        let id = writer.id();
+                        writer.op(OP_FUNCTION_CALL, &[self.u32_type, id, fn_id, value]);
+                        id
+                    } else {
+                        let lane = self.not_helper_invocation(
+                            writer,
+                            offset,
+                            "fragment readfirstlane helper invocation",
+                        )?;
+                        self.emit_readfirstlane_standard_body(writer, value, lane, offset)?
+                            .0
+                    }
                 } else {
-                    id
+                    let (lane, nonzero) =
+                        self.first_active_lane_with_nonzero(writer, defined, inst, mode)?;
+                    let scope = self.subgroup_scope(offset)?;
+                    // RFC 0006 S6b: broadcast the value of the first active lane.
+                    // With full EXEC that is lane 0; under a narrowed EXEC it is
+                    // the ballot's lowest set bit, which is what the ISA reads.
+                    let id = writer.id();
+                    writer.op(
+                        OP_GROUP_NON_UNIFORM_BROADCAST,
+                        &[self.u32_type, id, scope, value, lane],
+                    );
+                    if guarded_zero {
+                        let active = nonzero.ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "pc pointer read as data",
+                        })?;
+                        let guarded = writer.id();
+                        writer.op(OP_SELECT, &[self.u32_type, guarded, active, id, self.zero]);
+                        guarded
+                    } else {
+                        id
+                    }
                 }
             }
         };

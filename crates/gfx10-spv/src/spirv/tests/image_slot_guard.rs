@@ -601,14 +601,14 @@ fn uniform_tsharp_uses_wave_gate_and_empty_wave_touches_no_descriptor() {
         panic!("uniform wave-state slot must be gated by OpSelect(wave_any, slot, 0)");
     };
     assert!(
-        entry.iter().any(|(op, _)| *op == OP_BALLOT),
-        "wave-uniform empty-wave gate must use OpGroupNonUniformBallot"
+        entry.iter().any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_ANY),
+        "wave-uniform empty-wave gate must use OpGroupNonUniformAny"
     );
-    // Condition of OpSelect is `OpINotEqual` on `(ballot[0] | ballot[1]) != 0`.
+    // Condition of OpSelect is `OpGroupNonUniformAny` over the wave mask.
     assert_eq!(
         defs.get(&sel_ops[2]).map(|(op, _)| *op),
-        Some(171), // OpINotEqual
-        "slot select condition must be wave-uniform ballot nonzero test"
+        Some(OP_GROUP_NON_UNIFORM_ANY),
+        "slot select condition must be wave-uniform subgroup any test"
     );
 
     // Run with s16 = 0 (empty wave!): record 1 has garbage slot 0x4363_1140 AND
@@ -807,8 +807,21 @@ fn s_buffer_load_through_readfirstlane_has_no_exec_gate() {
 
     assert_eq!(
         entry.iter().filter(|(op, _)| *op == OP_BALLOT).count(),
+        0,
+        "entry has no inline ballots; readfirstlane sites call the outlined helper"
+    );
+    assert_eq!(
+        insts.iter().filter(|(op, _)| *op == OP_BALLOT).count(),
+        1,
+        "all four readfirstlane sites share one outlined helper ballot; s_buffer_load adds none"
+    );
+    assert_eq!(
+        entry
+            .iter()
+            .filter(|(op, a)| *op == OP_FN_CALL && a[0] == u32_ty && a.len() == 5)
+            .count(),
         4,
-        "only the four readfirstlane sites ballot; s_buffer_load adds none"
+        "four calls to the outlined readfirstlane helper"
     );
     let sbuf_call = entry
         .iter()
@@ -897,8 +910,21 @@ fn s_cselect_between_readfirstlane_and_fallback_has_no_load_gate() {
     let defs = entry_defs(&entry);
     assert_eq!(
         entry.iter().filter(|(op, _)| *op == OP_BALLOT).count(),
+        0,
+        "entry has no inline ballots; readfirstlane sites call the outlined helper"
+    );
+    assert_eq!(
+        insts.iter().filter(|(op, _)| *op == OP_BALLOT).count(),
+        1,
+        "all four readfirstlane sites share one outlined helper ballot; s_buffer_load adds none"
+    );
+    assert_eq!(
+        entry
+            .iter()
+            .filter(|(op, a)| *op == OP_FN_CALL && a[0] == u32_ty && a.len() == 5)
+            .count(),
         4,
-        "only the four readfirstlane sites ballot; s_buffer_load adds none"
+        "four calls to the outlined readfirstlane helper"
     );
     let sbuf_call = entry
         .iter()

@@ -153,6 +153,8 @@ pub(super) const MEMORY_SEMANTICS_WORKGROUP_AND_DEVICE_ACQUIRE_RELEASE: u32 = 0x
 // RFC 0006 section 4.2: a wave decision materialises the mask with one ballot,
 // and the branch tests its zero. The ballot is a uvec4 bitfield in
 // ScopeSubgroup, not a 64-bit integer.
+/// Subgroup vote (`OpGroupNonUniformAny`) for wave zero/nonzero tests.
+pub(super) const OP_GROUP_NON_UNIFORM_ANY: u32 = 335;
 pub(super) const OP_GROUP_NON_UNIFORM_BALLOT: u32 = 339;
 /// S6b: broadcast one invocation's value (lane 0 or an explicit lane).
 pub(super) const OP_GROUP_NON_UNIFORM_BROADCAST: u32 = 337;
@@ -176,6 +178,7 @@ pub(super) const OP_BITWISE_XOR: u32 = 198;
 pub(super) const OP_I_SUB: u32 = 130;
 pub(super) const OP_I_MUL: u32 = 132;
 pub(super) const CAPABILITY_GROUP_NON_UNIFORM: u32 = 61;
+pub(super) const CAPABILITY_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 pub(super) const CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 pub(super) const CAPABILITY_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 /// S7c: the DPP shuffle's capability.
