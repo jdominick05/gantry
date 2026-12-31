@@ -168,7 +168,7 @@ pub use root::{
 ///   always combine it with the input shader bytes, [`Io`],
 ///   [`RootBlock`]/bindings, wave/local-size/LDS parameters, and all
 ///   [`EmitOptions`] values.
-pub const SPIRV_COMPILER_EPOCH: u32 = 21;
+pub const SPIRV_COMPILER_EPOCH: u32 = 22;
 
 /// Semantic epoch for opt-in BVH lowering ([`BvhMode::StubMiss`] and
 /// [`BvhMode::Software`]).
@@ -186,7 +186,7 @@ pub const SPIRV_COMPILER_EPOCH: u32 = 21;
 ///   always combine it with [`SPIRV_COMPILER_EPOCH`], the input shader bytes,
 ///   [`Io`], [`RootBlock`]/bindings, wave/local-size/LDS parameters, and all
 ///   [`EmitOptions`] values.
-pub const SPIRV_BVH_EPOCH: u32 = 17;
+pub const SPIRV_BVH_EPOCH: u32 = 18;
 
 pub(super) use entry::inline_int;
 pub(super) use writer::SAMPLER_FLOAT_ONLY;

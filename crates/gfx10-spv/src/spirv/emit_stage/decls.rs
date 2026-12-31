@@ -81,8 +81,9 @@ pub(super) struct StageDecls {
     pub(super) lds_atomic_fns: BTreeMap<LdsAtomic, (u32, u32)>,
     pub(super) phys_atomic_fns: BTreeMap<PhysAtomicSpec, (u32, u32)>,
     pub(super) typed_fns: Option<TypedFns>,
-    pub(super) rt_load_fn: Option<u32>,
-    pub(super) rt_atomic_load_fn: Option<u32>,
+    /// The runtime-format load helpers: for up to four components, and for one.
+    pub(super) rt_load_fns: [Option<u32>; 2],
+    pub(super) rt_atomic_load_fns: [Option<u32>; 2],
     pub(super) rt_load_d16_half_fn: Option<u32>,
     pub(super) scratch_load_fn: Option<u32>,
     pub(super) scratch_store_fn: Option<u32>,
@@ -1283,8 +1284,8 @@ pub(super) fn emit_declarations(
     let (mut phys_atomic_plain_ty, mut phys_atomic_cmp_ty) = (None, None);
     let mut typed_fns: Option<TypedFns> = None;
     let mut phys_sub_store_ty = None;
-    let mut need_rt_load = false;
-    let mut need_rt_atomic_load = false;
+    let mut need_rt_load = [false; 2];
+    let mut need_rt_atomic_load = [false; 2];
     let mut need_rt_load_d16 = false;
     let (mut need_scratch_load, mut need_scratch_store) = (false, false);
     let mut scratch_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
@@ -1325,15 +1326,17 @@ pub(super) fn emit_declarations(
                 if !op.store {
                     need_rt_load_d16 |= op.d16;
                     let sub_table = if wait_load {
-                        need_rt_atomic_load = true;
+                        need_rt_atomic_load[usize::from(op.comps == 1)] = true;
                         guarded_atomic_load = true;
                         &mut phys_wait_subword_loads
                     } else {
-                        need_rt_load = true;
+                        need_rt_load[usize::from(op.comps == 1)] = true;
                         guarded_load = true;
                         &mut phys_subword_loads
                     };
-                    for idx in [0usize, 2] {
+                    // The helper for one component takes its bytes out of a dword itself.
+                    let subword: &[usize] = if op.comps == 1 { &[] } else { &[0, 2] };
+                    for &idx in subword {
                         if sub_table[idx].is_none() {
                             let ty = *phys_atomic_plain_ty.get_or_insert_with(|| {
                                 let id = writer.id();
@@ -1541,26 +1544,22 @@ pub(super) fn emit_declarations(
             }
         }
     }
-    let rt_load_type = (need_rt_load || need_rt_atomic_load).then(|| {
-        let u4 = uvec4_type.expect("uvec4 for runtime typed load helper");
-        let id = writer.id();
-        let mut operands = vec![
-            id, u4, u32_type, u32_type, u32_type, u32_type, u64_type, u64_type, u64_type, u64_type,
-            bool_type,
-        ];
-        if !root_views.is_empty() {
-            operands.extend([u64_type, u64_type]);
-        }
-        writer.op(OP_TYPE_FUNCTION, &operands);
-        id
-    });
-    let rt_load_fn = need_rt_load.then(|| writer.id());
-    let rt_atomic_load_fn = need_rt_atomic_load.then(|| writer.id());
-    let rt_load_d16_half_type = need_rt_load_d16.then(|| {
-        let id = writer.id();
-        writer.op(OP_TYPE_FUNCTION, &[id, u32_type, u32_type, u32_type]);
-        id
-    });
+    let rt_load_type =
+        (need_rt_load != [false; 2] || need_rt_atomic_load != [false; 2]).then(|| {
+            let u4 = uvec4_type.expect("uvec4 for runtime typed load helper");
+            let mut sig = vec![
+                u4, u32_type, u32_type, u32_type, u32_type, u64_type, u64_type, u64_type, u64_type,
+                bool_type,
+            ];
+            if !root_views.is_empty() {
+                sig.extend([u64_type, u64_type]);
+            }
+            fn_type_id(writer, sig)
+        });
+    let rt_load_fns = need_rt_load.map(|need| need.then(|| writer.id()));
+    let rt_atomic_load_fns = need_rt_atomic_load.map(|need| need.then(|| writer.id()));
+    let rt_load_d16_half_type =
+        need_rt_load_d16.then(|| fn_type_id(writer, vec![u32_type, u32_type, u32_type]));
     let rt_load_d16_half_fn = need_rt_load_d16.then(|| writer.id());
     let scratch_load_type = need_scratch_load.then(|| {
         let arr_ptr = scratch_array_ptr.expect("scratch array ptr");
@@ -2290,8 +2289,8 @@ pub(super) fn emit_declarations(
         lds_atomic_fns,
         phys_atomic_fns,
         typed_fns,
-        rt_load_fn,
-        rt_atomic_load_fn,
+        rt_load_fns,
+        rt_atomic_load_fns,
         rt_load_d16_half_fn,
         scratch_load_fn,
         scratch_store_fn,

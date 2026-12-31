@@ -421,7 +421,7 @@ const GOLDEN_DIGESTS: &[GoldenFixture] = &[
     GoldenFixture {
         name: "buffer_load",
         epoch_const: "SPIRV_COMPILER_EPOCH",
-        expected_digest: 0x1021_5952_36c1_6c49,
+        expected_digest: 0x02c5_3dbf_b8d2_da57,
         emit: emit_buffer_load_fixture,
     },
     GoldenFixture {
