@@ -1353,6 +1353,14 @@ fn texture_ids_are_generational_and_views_die_with_their_texture() {
     assert_eq!(table.destroy_view(view_a), None);
     assert_eq!(table.view_texture(view_a2), Ok(a));
     assert_eq!(table.get(a).map(|texture| texture.payload), Ok("a"));
+
+    // Its slot goes to a view of another texture, which A does not take with it.
+    let view_c2 = table.insert_view(level(c), "view c2");
+    assert_eq!(view_c2.index(), view_a.index());
+    assert_eq!(table.destroy(a, 0), (Some("a"), vec!["view a2"]));
+    assert_eq!(table.view_texture(view_c2), Ok(c));
+    assert_eq!(table.destroy(c, 0), (Some("c"), vec!["view c", "view c2"]));
+    assert_eq!(table.iter_views().count(), 0);
 }
 
 #[test]
