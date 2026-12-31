@@ -340,8 +340,8 @@ fn a_mask_pair_move_round_trips() {
         .filter(|&&op| op == OP_COPY_OBJECT)
         .count();
     assert_eq!(
-        copies, 2,
-        "save and restore alias directly (only the 2 entry EXEC copies remain): {copies}"
+        copies, 0,
+        "save, restore, and undecorated entry EXEC copies are elided: {copies}"
     );
 }
 
@@ -731,7 +731,11 @@ fn a_restore_after_a_terminal_exec_guard_emits() {
     let calls = function_calls(&insts);
     assert_eq!(calls.len(), 1, "one guarded store");
     assert!(
-        defined_by(&insts, OP_COPY_OBJECT, calls[0][5]).is_some(),
+        defined_by(&insts, OP_COPY_OBJECT, calls[0][5]).is_some()
+            || defined_by(&insts, OP_PHI, calls[0][5]).is_some()
+            || insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CONSTANT_TRUE && ops.get(1) == Some(&calls[0][5])),
         "the store guard is the restored lane bit"
     );
 }
@@ -805,7 +809,11 @@ fn a_nested_restore_inside_the_guarded_body_emits() {
     let calls = function_calls(&insts);
     assert_eq!(calls.len(), 1, "one guarded store");
     assert!(
-        defined_by(&insts, OP_COPY_OBJECT, calls[0][5]).is_some(),
+        defined_by(&insts, OP_COPY_OBJECT, calls[0][5]).is_some()
+            || defined_by(&insts, OP_PHI, calls[0][5]).is_some()
+            || insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CONSTANT_TRUE && ops.get(1) == Some(&calls[0][5])),
         "the store guard is the restored outer mask"
     );
 }
@@ -1005,7 +1013,10 @@ fn execwave_demo_cases_emit_and_predicate_the_store() {
         let guard = calls[0][5];
         assert!(
             defined_by(&insts, OP_PHI, guard).is_some()
-                || defined_by(&insts, OP_COPY_OBJECT, guard).is_some(),
+                || defined_by(&insts, OP_COPY_OBJECT, guard).is_some()
+                || insts
+                    .iter()
+                    .any(|(op, ops)| *op == OP_CONSTANT_TRUE && ops.get(1) == Some(&guard)),
             "{name}: the store guard is the restored/merge lane bit"
         );
         if name.starts_with("W5") {

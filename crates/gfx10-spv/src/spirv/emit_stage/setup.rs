@@ -1019,6 +1019,12 @@ pub(super) fn prepare_stage(
             {
                 u64_bits.push(0);
             }
+            if crate::spirv::pc_rel::smem_load_dwords(name).is_some_and(|d| d > 1) {
+                u64_bits.push(4);
+                if name == "s_load_dwordx4" {
+                    u64_bits.push(0);
+                }
+            }
             if is_runtime_format(inst) {
                 uses_mubuf_helper_consts = true;
             }
@@ -1786,8 +1792,8 @@ fn fragment_image_uses_quad_any(
         };
         !matches!(cls, ExecClass::HelperOff | ExecClass::WqmWide)
     };
-    let op_is_uniform = |site: (usize, usize), inst: &Inst, op: &Operand, is_sampler: bool| {
-        match *op {
+    let op_is_uniform =
+        |site: (usize, usize), inst: &Inst, op: &Operand, is_sampler: bool| match *op {
             Operand::Scalar { code, dwords: 4 }
                 if is_sampler
                     && (static_sampler_sites.contains_key(&site)
@@ -1801,8 +1807,7 @@ fn fragment_image_uses_quad_any(
                     .is_some_and(|v| !lane_varying.contains(&v))
             }),
             _ => false,
-        }
-    };
+        };
     for (bi, block) in program.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             let Some(mimg) = parse_mimg(inst.name()) else {

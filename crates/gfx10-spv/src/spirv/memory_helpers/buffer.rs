@@ -668,3 +668,58 @@ pub(in crate::spirv) fn smem_heap_atomic_load_dword_helper(
     writer.op(OP_RETURN_VALUE, &[result]);
     writer.op(OP_FUNCTION_END, &[]);
 }
+
+/// `uvec4 smem_load_x4(u64 address)`: one 4-dword raw scalar memory load
+/// (`OpLoad v4uint Aligned 4`), or `uvec4(0)` when `address == 0`.
+///
+/// Only non-wait-guarded raw `s_load_dwordx4` calls this helper; coherent loads
+/// that decide a wait loop stay on per-dword `OpAtomicLoad`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn smem_load_x4_helper(
+    writer: &mut Writer,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    uvec4_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    uvec4_pointer: u32,
+    zero64: u32,
+    uvec4_zero: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[uvec4_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let nonzero = writer.id();
+    writer.op(OP_I_NOT_EQUAL, &[bool_type, nonzero, address, zero64]);
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[nonzero, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
+    let pointer = writer.id();
+    writer.op(OP_CONVERT_U_TO_PTR, &[uvec4_pointer, pointer, address]);
+    let loaded = writer.id();
+    writer.op(
+        OP_LOAD,
+        &[uvec4_type, loaded, pointer, MEMORY_ACCESS_ALIGNED, 4],
+    );
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[uvec4_type, result, loaded, load, uvec4_zero, out]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}

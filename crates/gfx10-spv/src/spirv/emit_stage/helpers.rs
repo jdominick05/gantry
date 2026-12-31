@@ -16,6 +16,8 @@ pub(super) fn storage_coord_type(
 #[derive(Clone, Copy)]
 pub(super) struct HelperTypes {
     pub(super) buffer_load_type: Option<u32>,
+    pub(super) smem_load_x4_type: Option<u32>,
+    pub(super) smem_uvec4_pointer: Option<u32>,
     pub(super) mubuf_byte_off_type: Option<u32>,
     pub(super) mubuf_bounds_type: Option<u32>,
     pub(super) heap_load_dword_type: Option<u32>,
@@ -50,6 +52,7 @@ pub(super) struct HelperTypes {
 struct GuardedSiteCounts {
     buffer_load: usize,
     buffer_atomic_load: usize,
+    smem_load_x4: usize,
     heap_load_dword: usize,
     heap_atomic_load_dword: usize,
     guarded_load: usize,
@@ -83,6 +86,9 @@ impl GuardedSiteCounts {
                         c.heap_atomic_load_dword += d;
                     } else {
                         c.heap_load_dword += d;
+                        if d == 4 {
+                            c.smem_load_x4 += 1;
+                        }
                     }
                     continue;
                 }
@@ -166,6 +172,8 @@ impl StageEmit<'_> {
             |n: usize| self.helper_fn_control(HelperClass::SmallGuarded { sites: n });
         let &HelperTypes {
             buffer_load_type,
+            smem_load_x4_type,
+            smem_uvec4_pointer,
             mubuf_byte_off_type,
             mubuf_bounds_type,
             heap_load_dword_type,
@@ -199,6 +207,7 @@ impl StageEmit<'_> {
             mesh,
             buffer_load: buffer_load_fn,
             buffer_atomic_load: buffer_atomic_load_fn,
+            smem_load_x4: smem_load_x4_fn,
             mubuf_byte_off: mubuf_byte_off_fn,
             mubuf_bounds_fn,
             heap_load_dword: heap_load_dword_fn,
@@ -302,6 +311,26 @@ impl StageEmit<'_> {
                 zero,
                 u32_constants[&SCOPE_DEVICE],
                 u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
+            );
+        }
+        if let (Some(function), Some(ty), Some(u4_ptr), Some(u4), Some(u4_zero)) = (
+            smem_load_x4_fn,
+            smem_load_x4_type,
+            smem_uvec4_pointer,
+            uvec4_type,
+            self.uvec4_zero,
+        ) {
+            smem_load_x4_helper(
+                writer,
+                function,
+                ty,
+                small_guarded(sites.smem_load_x4),
+                u4,
+                u64_type,
+                bool_type,
+                u4_ptr,
+                u64_constants[&0],
+                u4_zero,
             );
         }
         if let (Some(function), Some(ty)) = (mubuf_byte_off_fn, mubuf_byte_off_type) {

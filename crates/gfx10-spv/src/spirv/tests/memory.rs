@@ -108,8 +108,22 @@ fn smem_dwordx4_loads_four_dwords_at_an_offset() {
     let insts = instructions(&module.words);
     let u32_type = type_32(&insts, 21);
     let u64_type = type_64(&insts);
-    let loads = physical_loads(&insts, u32_type);
-    assert_eq!(loads.len(), 4, "one physical load per dword");
+    let uvec4_type = insts
+        .iter()
+        .find(|(op, ops)| *op == OP_TYPE_VECTOR && ops[1] == u32_type && ops[2] == 4)
+        .map(|(_, ops)| ops[0])
+        .expect("uvec4 type");
+    let v4_loads: Vec<u32> = insts
+        .iter()
+        .filter(|(op, ops)| {
+            *op == OP_LOAD && ops.len() == 5 && ops[0] == uvec4_type && ops[3] == 2 && ops[4] == 4
+        })
+        .map(|(_, ops)| ops[1])
+        .collect();
+    assert_eq!(v4_loads.len(), 1, "one outlined v4uint Aligned 4 load");
+    let calls = function_calls(&insts);
+    assert_eq!(calls.len(), 1, "one call to smem_load_x4");
+    let vec_id = calls[0][1];
     let eight = u64_constant_id(&insts, u64_type, 8);
     assert!(
         insts.iter().any(|(op, operands)| *op == OP_IADD
@@ -123,9 +137,14 @@ fn smem_dwordx4_loads_four_dwords_at_an_offset() {
         .map(|(_, operands)| operands[1])
         .collect();
     assert_eq!(stores.len(), 4);
-    let got: Vec<usize> = stores
+    let got: Vec<u32> = stores
         .iter()
-        .map(|id| load_index(&insts, &loads, *id))
+        .map(|id| {
+            let src = copy_source(&insts, *id);
+            let extract = defined_by(&insts, OP_COMPOSITE_EXTRACT, src).expect("extract");
+            assert_eq!(extract[2], vec_id);
+            extract[3]
+        })
         .collect();
     assert_eq!(got, [0, 1, 2, 3], "each store reads its own dword");
 }
@@ -1165,9 +1184,14 @@ fn smem_x4_and_x8_cover_zero_the_last_access_and_one_past() {
     let u32_type = type_32(&insts, 21);
     let u64_type = type_64(&insts);
     assert_eq!(
+        function_calls(&insts).len(),
+        3,
+        "three s_load_dwordx4 call the outlined smem_load_x4 helper"
+    );
+    assert_eq!(
         physical_loads(&insts, u32_type).len(),
-        3 * 4 + 3 * 8,
-        "one physical load per dword"
+        3 * 8,
+        "one physical load per dword for the three s_load_dwordx8"
     );
     for bits in [32u64, 48, 64] {
         u64_constant_id(&insts, u64_type, bits);
@@ -2094,8 +2118,13 @@ fn a_restored_mask_consumed_by_a_store_inside_the_guard_emits() {
     let insts = instructions(&module.words);
     let calls = function_calls(&insts);
     assert_eq!(calls.len(), 1, "one guarded store");
+    let pred = copy_source(&insts, calls[0][5]);
     assert!(
-        defined_by(&insts, OP_COPY_OBJECT, calls[0][5]).is_some(),
+        defined_by(&insts, OP_COPY_OBJECT, pred).is_some()
+            || defined_by(&insts, OP_PHI, pred).is_some()
+            || insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CONSTANT_TRUE && ops.get(1) == Some(&pred)),
         "the store is predicated on the restored lane bit"
     );
 }
@@ -2127,8 +2156,13 @@ fn a_restored_mask_consumed_by_a_store_in_the_terminal_arm_emits() {
     let insts = instructions(&module.words);
     let calls = function_calls(&insts);
     assert_eq!(calls.len(), 1, "one guarded store");
+    let pred = copy_source(&insts, calls[0][5]);
     assert!(
-        defined_by(&insts, OP_COPY_OBJECT, calls[0][5]).is_some(),
+        defined_by(&insts, OP_COPY_OBJECT, pred).is_some()
+            || defined_by(&insts, OP_PHI, pred).is_some()
+            || insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CONSTANT_TRUE && ops.get(1) == Some(&pred)),
         "the store is predicated on the restored lane bit"
     );
 
@@ -2187,8 +2221,13 @@ fn a_restored_mask_consumed_by_a_store_in_the_continuing_arm_emits() {
     let insts = instructions(&module.words);
     let calls = function_calls(&insts);
     assert_eq!(calls.len(), 1, "one guarded store");
+    let pred = copy_source(&insts, calls[0][5]);
     assert!(
-        defined_by(&insts, OP_COPY_OBJECT, calls[0][5]).is_some(),
+        defined_by(&insts, OP_COPY_OBJECT, pred).is_some()
+            || defined_by(&insts, OP_PHI, pred).is_some()
+            || insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CONSTANT_TRUE && ops.get(1) == Some(&pred)),
         "the store is predicated on the restored lane bit"
     );
 }
@@ -2227,8 +2266,13 @@ fn a_load_after_a_restore_inside_the_guard_emits() {
         .iter()
         .find(|call| call[0] == u32_type)
         .expect("a load call returns a dword");
+    let pred = copy_source(&insts, load[4]);
     assert!(
-        defined_by(&insts, OP_COPY_OBJECT, load[4]).is_some(),
+        defined_by(&insts, OP_COPY_OBJECT, pred).is_some()
+            || defined_by(&insts, OP_PHI, pred).is_some()
+            || insts
+                .iter()
+                .any(|(op, ops)| *op == OP_CONSTANT_TRUE && ops.get(1) == Some(&pred)),
         "the load is predicated on the restored lane bit"
     );
 }

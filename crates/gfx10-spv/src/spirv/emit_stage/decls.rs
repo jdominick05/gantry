@@ -88,6 +88,7 @@ pub(super) struct StageDecls {
     pub(super) scratch_store_fn: Option<u32>,
     pub(super) buffer_load_fn: Option<u32>,
     pub(super) buffer_atomic_load_fn: Option<u32>,
+    pub(super) smem_load_x4_fn: Option<u32>,
     pub(super) mubuf_byte_off_fn: Option<u32>,
     pub(super) mubuf_bounds_fn: Option<u32>,
     pub(super) heap_load_dword_fn: Option<u32>,
@@ -263,6 +264,29 @@ pub(super) fn emit_declarations(
     };
     let has_noncompare_sample = image_samples.keys().any(|k| is_noncompare_sample_op(k.op))
         || cube_samples.keys().any(|k| is_noncompare_sample_op(k.op));
+    let need_smem_load_x4 = program.blocks.iter().enumerate().any(|(bi, block)| {
+        block.insts.iter().enumerate().any(|(ii, inst)| {
+            inst.name() == "s_load_dwordx4"
+                && !setup.wait_loads.contains(&(bi, ii))
+                && matches!(
+                    &inst.fields,
+                    Fields::Smem {
+                        base: Operand::Scalar { code: base, .. },
+                        ..
+                    } if base.checked_add(1).is_some()
+                        && !matches!(
+                            inst.read(Reg::S(*base)).and_then(|v| root_ptrs.get(&v)),
+                            Some(PtrClass::Heap(_))
+                        )
+                        && !pc_rel.is_pc_smem_base(inst, *base)
+                )
+                && inst.writes.len() == 4
+                && matches!(
+                    inst.writes.first().map(|(reg, _)| *reg),
+                    Some(Reg::S(dest)) if u32::from(dest) % 4 == 0
+                )
+        })
+    });
     let bvh_native = bvh_spec.is_some() && bvh_float_mode == BvhFloatMode::NativeFloatPreserve;
     let bvh_native_box_vec4 =
         bvh_native && bvh_spec.is_some_and(|spec| bvh::box_uses_vec4_loads(spec, bvh_address_mode));
@@ -281,7 +305,8 @@ pub(super) fn emit_declarations(
         || uses_storage.iter().any(|&on| on)
         || uses_runtime_format
         || graphics.uses_uvec4_output
-        || bvh_native_vec4)
+        || bvh_native_vec4
+        || need_smem_load_x4)
         .then(|| {
             let id = writer.id();
             writer.op(OP_TYPE_VECTOR, &[id, u32_type, 4]);
@@ -749,7 +774,9 @@ pub(super) fn emit_declarations(
                 .expect("sampled type")
                 .1
         };
-        let mut sig = vec![ret, u32_type, u32_type, u32_type, u32_type, u32_type, coord_ty];
+        let mut sig = vec![
+            ret, u32_type, u32_type, u32_type, u32_type, u32_type, coord_ty,
+        ];
         match key.op {
             MimgOp::Sample(mods) => {
                 if mods.bias {
@@ -906,7 +933,8 @@ pub(super) fn emit_declarations(
     const OP_CONSTANT_COMPOSITE: u32 = 44;
     let uvec4_zero = (uses_image_load.iter().any(|&on| on)
         || uses_load_mip.iter().any(|&on| on)
-        || has_noncompare_sample)
+        || has_noncompare_sample
+        || need_smem_load_x4)
         .then(|| {
             let u4 = uvec4_type.expect("uvec4 for uvec4_zero");
             let id = writer.id();
@@ -1019,12 +1047,14 @@ pub(super) fn emit_declarations(
         OP_TYPE_POINTER,
         &[value_pointer, ADDRESSING_PHYSICAL_STORAGE, u32_type],
     );
-    let bvh_uvec4_pointer = bvh_native_vec4.then(|| {
-        let u4 = uvec4_type.expect("uvec4 for BVH 128-bit loads");
+    let phys_uvec4_pointer = (bvh_native_vec4 || need_smem_load_x4).then(|| {
+        let u4 = uvec4_type.expect("uvec4 for 128-bit physical loads");
         let id = writer.id();
         writer.op(OP_TYPE_POINTER, &[id, ADDRESSING_PHYSICAL_STORAGE, u4]);
         id
     });
+    let bvh_uvec4_pointer = bvh_native_vec4.then(|| phys_uvec4_pointer.expect("phys uvec4 ptr"));
+    let smem_uvec4_pointer = need_smem_load_x4.then(|| phys_uvec4_pointer.expect("phys uvec4 ptr"));
     let bvh_v4float_pointer = bvh_native_box_vec4.then(|| {
         let v4 = texel_type.expect("v4float for BVH box32 128-bit loads");
         let id = writer.id();
@@ -1573,6 +1603,13 @@ pub(super) fn emit_declarations(
     };
     let buffer_load_fn = buffer_load.then(|| writer.id());
     let buffer_atomic_load_fn = buffer_atomic_load.then(|| writer.id());
+    let smem_load_x4_type = need_smem_load_x4.then(|| {
+        let u4 = uvec4_type.expect("uvec4 for smem_load_x4");
+        let id = writer.id();
+        writer.op(OP_TYPE_FUNCTION, &[id, u4, u64_type]);
+        id
+    });
+    let smem_load_x4_fn = need_smem_load_x4.then(|| writer.id());
     let need_guard = alu::guarded_transcendentals(program, stage, &setup.scalar_const_u32);
     // One `f32 -> f32` type: a module may not declare it twice.
     let unary_f32_type = (need_flush_denormal || need_guard.contains(&true)).then(|| {
@@ -2193,6 +2230,7 @@ pub(super) fn emit_declarations(
         scratch_store_fn,
         buffer_load_fn,
         buffer_atomic_load_fn,
+        smem_load_x4_fn,
         mubuf_byte_off_fn,
         mubuf_bounds_fn,
         heap_load_dword_fn,
@@ -2225,6 +2263,8 @@ pub(super) fn emit_declarations(
         entry_undefs,
         helpers: HelperTypes {
             buffer_load_type,
+            smem_load_x4_type,
+            smem_uvec4_pointer,
             mubuf_byte_off_type,
             mubuf_bounds_type,
             heap_load_dword_type,

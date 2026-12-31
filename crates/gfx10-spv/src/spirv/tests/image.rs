@@ -660,7 +660,7 @@ fn the_s_sharp_decode_reads_the_slot_and_joins_the_sampled_image() {
     );
     let sample_calls: Vec<&[u32]> = insts
         .iter()
-        .filter(|(op, _)| *op == OP_FUNCTION_CALL)
+        .filter(|(op, ops)| *op == OP_FUNCTION_CALL && ops.len() > 4)
         .map(|(_, operands)| *operands)
         .collect();
     assert_eq!(sample_calls.len(), 5, "one helper call per sample");
@@ -1691,9 +1691,23 @@ pub(super) mod interp {
                                 )
                             }
                         }
-                        Ptr::Phys(addr) => {
-                            Val::Bits(u64::from(*env.memory.get(&addr).unwrap_or(&0)), 32)
-                        }
+                        Ptr::Phys(addr) => match types[&a[0]] {
+                            Type::Vector(_, n) => Val::Comp(
+                                (0..n as usize)
+                                    .map(|j| {
+                                        Val::Bits(
+                                            u64::from(
+                                                *env.memory
+                                                    .get(&(addr + 4 * j as u64))
+                                                    .unwrap_or(&0),
+                                            ),
+                                            32,
+                                        )
+                                    })
+                                    .collect(),
+                            ),
+                            _ => Val::Bits(u64::from(*env.memory.get(&addr).unwrap_or(&0)), 32),
+                        },
                         Ptr::ImageElem(binding, slot, dim, arrayed) => {
                             if binding != 1 {
                                 assert_ne!(

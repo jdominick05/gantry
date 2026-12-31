@@ -12,6 +12,8 @@ use crate::spirv::work_count::{self, Work};
 pub(super) struct Dominators {
     /// Depth-first entry and exit numbers in the dominator tree; `None` when unreachable.
     spans: Vec<Option<(u32, u32)>>,
+    /// The blocks that each block immediately dominates.
+    children: Vec<Vec<usize>>,
 }
 
 impl Dominators {
@@ -26,14 +28,41 @@ impl Dominators {
                 targets
             })
             .collect();
-        Self::new(&successors)
+        Self::build(&successors, true)
     }
 
-    fn new(successors: &[Vec<usize>]) -> Self {
+    pub(super) fn of_uncounted(program: &Program) -> Self {
+        let n = program.blocks.len();
+        let successors: Vec<Vec<usize>> = program
+            .blocks
+            .iter()
+            .map(|block| {
+                let mut targets = block.exit.successors();
+                targets.retain(|&t| t < n);
+                targets
+            })
+            .collect();
+        Self::new_uncounted(&successors)
+    }
+
+    pub(super) fn new_uncounted(successors: &[Vec<usize>]) -> Self {
+        Self::build(successors, false)
+    }
+
+    /// The tree of a graph given as the successors of each block, with block 0 the entry.
+    #[cfg(test)]
+    pub(super) fn new(successors: &[Vec<usize>]) -> Self {
+        Self::build(successors, true)
+    }
+
+    fn build(successors: &[Vec<usize>], count_work: bool) -> Self {
         let n = successors.len();
         let mut spans = vec![None; n];
         if n == 0 {
-            return Self { spans };
+            return Self {
+                spans,
+                children: Vec::new(),
+            };
         }
         // Blocks in postorder of a depth-first walk from the entry.
         let mut order = Vec::with_capacity(n);
@@ -70,11 +99,15 @@ impl Dominators {
         let meet = |idom: &[usize], mut a: usize, mut b: usize| {
             while a != b {
                 while number[a] < number[b] {
-                    work_count::count(Work::DominatorSteps);
+                    if count_work {
+                        work_count::count(Work::DominatorSteps);
+                    }
                     a = idom[a];
                 }
                 while number[b] < number[a] {
-                    work_count::count(Work::DominatorSteps);
+                    if count_work {
+                        work_count::count(Work::DominatorSteps);
+                    }
                     b = idom[b];
                 }
             }
@@ -87,7 +120,9 @@ impl Dominators {
             for &block in order.iter().rev().skip(1) {
                 let mut found = usize::MAX;
                 for &from in &predecessors[block] {
-                    work_count::count(Work::DominatorSteps);
+                    if count_work {
+                        work_count::count(Work::DominatorSteps);
+                    }
                     if idom[from] == usize::MAX {
                         continue;
                     }
@@ -127,7 +162,12 @@ impl Dominators {
                 walk.pop();
             }
         }
-        Self { spans }
+        Self { spans, children }
+    }
+
+    /// The blocks that `block` immediately dominates, in reverse postorder.
+    pub(super) fn children(&self, block: usize) -> &[usize] {
+        self.children.get(block).map_or(&[], Vec::as_slice)
     }
 
     /// Whether every path from the entry to `block` passes `dominator`. False for an index

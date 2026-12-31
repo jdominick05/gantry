@@ -488,8 +488,8 @@ fn copy_object_eliminated_via_slot_aliasing_in_straight_line_and_ladder() {
     validate_vulkan_spirv("ssa_opt_copy_alias_straight", &m_straight.words);
     assert_eq!(
         count_op(&m_straight.words, OP_COPY_OBJECT),
-        2,
-        "only the 2 entry EXEC copies should remain; move/saveexec chains alias directly"
+        0,
+        "move/saveexec and undecorated entry EXEC copies are elided"
     );
 
     // Loop back-edge with `s_mov_b32` + `v_mov_b32` ensures `slot_pre_referenced`

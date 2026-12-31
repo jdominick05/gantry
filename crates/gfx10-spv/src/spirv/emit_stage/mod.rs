@@ -51,9 +51,8 @@ pub(super) use alu::{
 pub(super) use analysis::valu_plain_no_mods;
 use analysis::{
     LanePtrState, PtrClass, VgprLanePtrs, analyze_root_ptrs, analyze_scratch, augment_all_active,
-    root_view_loads,
     check_static_sampler_reads, is_ordinary_root_ptr_dst, is_root_ptr_arithmetic,
-    resolve_const_lane,
+    resolve_const_lane, root_view_loads,
 };
 use graphics::{GraphicsPlan, emit_demote_helper};
 use header::{
@@ -490,6 +489,7 @@ pub(super) fn emit_stage_with_emit_options(
         const_offsets: &decls.const_offsets,
         buffer_load: decls.buffer_load_fn,
         buffer_atomic_load: decls.buffer_atomic_load_fn,
+        smem_load_x4: decls.smem_load_x4_fn,
         mubuf_byte_off: decls.mubuf_byte_off_fn,
         mubuf_bounds_fn: decls.mubuf_bounds_fn,
         heap_load_dword: decls.heap_load_dword_fn,
@@ -626,6 +626,10 @@ pub(super) fn emit_stage_with_emit_options(
         uses_exec: setup.uses_exec,
         all_active: &all_active,
         hi_all_active: &hi_all_active,
+        dominators: dominators::Dominators::of_uncounted(program),
+        current_block: std::cell::Cell::new(None),
+        in_inline_branch: std::cell::Cell::new(false),
+        cur_block_bitcasts: std::cell::RefCell::new(Vec::new()),
         bitcast_cache: std::cell::RefCell::new(HashMap::new()),
         phi_dedup_cache: std::cell::RefCell::new(HashMap::new()),
         split_wave64_exec: setup.split_wave64_exec,
@@ -690,7 +694,9 @@ pub(super) fn emit_stage_with_emit_options(
         || decls.atomic64_image_ids.iter().any(Option::is_some);
     let uses_texture = uses_images || uses_storage_images;
     Ok(SpirvModule {
-        words: crate::spirv::prune::dead_phis(writer.finish()),
+        words: crate::spirv::prune::dead_phis(crate::spirv::cse::eliminate_common_subexprs(
+            writer.finish(),
+        )),
         texture: uses_texture.then(|| TextureReflection {
             set: TextureReflection::SET,
             image_binding: TextureReflection::IMAGE_BINDING,
@@ -754,6 +760,8 @@ pub(super) struct StageEmit<'a> {
     buffer_load: Option<u32>,
     /// Device-scope acquire atomic variant of `buffer_load` for wait loops.
     buffer_atomic_load: Option<u32>,
+    /// Outlined raw 4-dword scalar load (`OpLoad v4uint Aligned 4`) with null-address guard.
+    smem_load_x4: Option<u32>,
     /// Shared MUBUF/typed-buffer byte offset and bounds-check helpers.
     mubuf_byte_off: Option<u32>,
     mubuf_bounds_fn: Option<u32>,
@@ -955,9 +963,19 @@ pub(super) struct StageEmit<'a> {
     uses_exec: bool,
     all_active: &'a std::collections::HashSet<Value>,
     hi_all_active: &'a std::collections::HashSet<Value>,
-    /// Per-block `OpBitcast` cache cleared at every `OpLabel` (and after
-    /// instructions that emit inline labels), keyed by `(src_id, dst_type_id)`.
-    bitcast_cache: std::cell::RefCell<HashMap<(u32, u32), u32>>,
+    /// Dominator tree of the input program for dominance-safe `OpBitcast` reuse.
+    dominators: dominators::Dominators,
+    /// Current plain IR block index when emitting inside a non-ladder,
+    /// non-synthetic block; `None` disables `bitcast_cache` reuse/insert.
+    current_block: std::cell::Cell<Option<usize>>,
+    /// True while emitting an instruction that may emit inline `OpLabel`s.
+    in_inline_branch: std::cell::Cell<bool>,
+    /// Keys inserted into `bitcast_cache` during the current block, for O(1)
+    /// cleanup after inline-label instructions.
+    cur_block_bitcasts: std::cell::RefCell<Vec<(u32, u32)>>,
+    /// Dominance-safe `OpBitcast` cache keyed by `(src_id, dst_type_id)` and
+    /// storing `(def_block, bitcast_id)`.
+    bitcast_cache: std::cell::RefCell<HashMap<(u32, u32), Vec<(usize, u32)>>>,
     /// Per-block `OpPhi` deduplication cache cleared at every `OpLabel`,
     /// keyed by `(result_type_id, sorted (pred_label, val_id) edges)`.
     phi_dedup_cache: std::cell::RefCell<HashMap<(u32, Vec<(u32, u32)>), u32>>,
@@ -1231,8 +1249,14 @@ impl StageEmit<'_> {
     }
 
     pub(super) fn reset_block_caches(&self) {
-        self.bitcast_cache.borrow_mut().clear();
+        self.current_block.set(None);
+        self.cur_block_bitcasts.borrow_mut().clear();
         self.phi_dedup_cache.borrow_mut().clear();
+    }
+
+    pub(super) fn set_current_block(&self, block: Option<usize>) {
+        self.current_block.set(block);
+        self.cur_block_bitcasts.borrow_mut().clear();
     }
 
     pub(super) fn can_elide_exec_select(&self, inst: &Inst) -> bool {
@@ -1293,12 +1317,28 @@ impl StageEmit<'_> {
         match (from, to) {
             (Ty::U32, Ty::F32) | (Ty::F32, Ty::U32) => {
                 let to_ty = self.type_id(to);
-                if let Some(&cached) = self.bitcast_cache.borrow().get(&(id, to_ty)) {
-                    return cached;
+                if let Some(cur) = self.current_block.get() {
+                    if let Some(entries) = self.bitcast_cache.borrow().get(&(id, to_ty))
+                        && let Some(&(_, cached)) = entries
+                            .iter()
+                            .find(|&&(def, _)| self.dominators.dominates(def, cur))
+                    {
+                        return cached;
+                    }
+                    let result = writer.id();
+                    writer.op(OP_BITCAST, &[to_ty, result, id]);
+                    if !self.in_inline_branch.get() {
+                        self.bitcast_cache
+                            .borrow_mut()
+                            .entry((id, to_ty))
+                            .or_default()
+                            .push((cur, result));
+                        self.cur_block_bitcasts.borrow_mut().push((id, to_ty));
+                    }
+                    return result;
                 }
                 let result = writer.id();
                 writer.op(OP_BITCAST, &[to_ty, result, id]);
-                self.bitcast_cache.borrow_mut().insert((id, to_ty), result);
                 result
             }
             (Ty::U32, Ty::Bool) => {
@@ -1630,9 +1670,25 @@ impl StageEmit<'_> {
         site: (usize, usize),
     ) -> Result<(), ShaderError> {
         self.current_site.set(site);
-        self.body_dispatch(writer, defined, inst, site)?;
-        if parse_mimg(inst.name()).is_some() || inst.name() == "exp" {
-            self.bitcast_cache.borrow_mut().clear();
+        let inline_labels = parse_mimg(inst.name()).is_some() || inst.name() == "exp";
+        if inline_labels {
+            self.in_inline_branch.set(true);
+        }
+        let result = self.body_dispatch(writer, defined, inst, site);
+        if inline_labels {
+            self.in_inline_branch.set(false);
+        }
+        result?;
+        if inline_labels && let Some(cur) = self.current_block.get() {
+            let mut cache = self.bitcast_cache.borrow_mut();
+            for key in self.cur_block_bitcasts.borrow_mut().drain(..) {
+                if let Some(entries) = cache.get_mut(&key) {
+                    entries.retain(|&(def, _)| def != cur);
+                    if entries.is_empty() {
+                        cache.remove(&key);
+                    }
+                }
+            }
         }
         if self.movrel_var.is_some() && inst.name() != "v_movreld_b32" {
             self.sync_movrel_writes(writer, defined, inst)?;
@@ -1944,9 +2000,7 @@ impl StageEmit<'_> {
             {
                 Some(dst)
             }
-            Fields::Valu(v)
-                if matches!(name, "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32") =>
-            {
+            Fields::Valu(v) if matches!(name, "v_fmac_f32" | "v_fmac_legacy_f32" | "v_mac_f32") => {
                 v.dst.as_ref()
             }
             _ => None,

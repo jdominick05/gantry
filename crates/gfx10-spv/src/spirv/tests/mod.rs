@@ -8,6 +8,7 @@ mod barycentric;
 mod bvh;
 mod cfg;
 mod core;
+mod cse;
 mod cselect_bool;
 mod dedup_outline;
 mod deviations;
@@ -37,8 +38,8 @@ mod image_modifiers;
 mod image_sample_grad;
 mod image_slot_guard;
 mod inline_policy;
-mod legacy_form;
 mod lds;
+mod legacy_form;
 mod linear_work;
 mod loop_limit;
 mod loop_split;
@@ -62,13 +63,13 @@ mod permlane;
 mod pos_outputs;
 mod prune;
 mod root;
+mod root_view_limits;
+mod root_view_random;
 mod scalar_alu;
 mod scc;
 mod setreg;
 mod ssa_opt;
 mod stage;
-mod root_view_limits;
-mod root_view_random;
 mod static_sampler;
 mod sweep_alone;
 mod tbuffer;
@@ -2841,7 +2842,8 @@ fn eval_spirv_inner(
                     }
                     Val::Phys(address) => {
                         assert_eq!(address % 4, 0, "unaligned physical atomic");
-                        root_view_limits::PHYS_READS.with(|reads| reads.borrow_mut().push(*address));
+                        root_view_limits::PHYS_READS
+                            .with(|reads| reads.borrow_mut().push(*address));
                         vm.memory.get(address).copied().unwrap_or(0)
                     }
                     Val::ImageTexel(slot, x, y) => {
@@ -2998,14 +3000,35 @@ fn eval_spirv_inner(
                     Val::Phys(address) => {
                         assert_eq!(address % 4, 0, "unaligned physical load");
                         root_view_limits::PHYS_READS.with(|reads| reads.borrow_mut().push(address));
-                        let width = self.width(ty);
-                        let low = u64::from(self.memory.get(&address).copied().unwrap_or(0));
-                        if width == 64 {
-                            let high =
-                                u64::from(self.memory.get(&(address + 4)).copied().unwrap_or(0));
-                            Val::Int(low | (high << 32), 64)
+                        if let Type::Vector(elem, count) = self.types[&ty] {
+                            let width = self.width(elem);
+                            assert_eq!(width, 32, "vector physical load must be 32-bit elements");
+                            let parts = (0..count)
+                                .map(|i| {
+                                    let addr = address + 4 * u64::from(i);
+                                    root_view_limits::PHYS_READS.with(|reads| {
+                                        if i > 0 {
+                                            reads.borrow_mut().push(addr);
+                                        }
+                                    });
+                                    Val::Int(
+                                        u64::from(self.memory.get(&addr).copied().unwrap_or(0)),
+                                        32,
+                                    )
+                                })
+                                .collect();
+                            Val::Comp(parts)
                         } else {
-                            Val::Int(low, width)
+                            let width = self.width(ty);
+                            let low = u64::from(self.memory.get(&address).copied().unwrap_or(0));
+                            if width == 64 {
+                                let high = u64::from(
+                                    self.memory.get(&(address + 4)).copied().unwrap_or(0),
+                                );
+                                Val::Int(low | (high << 32), 64)
+                            } else {
+                                Val::Int(low, width)
+                            }
                         }
                     }
                     _ => panic!("load pointer"),
@@ -3634,7 +3657,10 @@ fn eval_spirv_inner(
                             (1u64 << count) - 1
                         };
                         let field = m << at;
-                        Val::Int(mask((base & !field) | ((insert << at) & field), width), width)
+                        Val::Int(
+                            mask((base & !field) | ((insert << at) & field), width),
+                            width,
+                        )
                     }
                 }
                 202 => {
