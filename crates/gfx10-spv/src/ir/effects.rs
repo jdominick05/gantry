@@ -6,10 +6,8 @@ use super::types::{EXEC, Inst, M0, PARKED, Program, Reg, VCC};
 /// Scheduling hints, performance counters and tracing: no effect on results.
 const DROPPED: &[&str] = &[
     "s_nop",
-    "s_waitcnt",
     "s_waitcnt_vmcnt",
     "s_waitcnt_expcnt",
-    "s_waitcnt_lgkmcnt",
     "s_waitcnt_depctr",
     "s_wait_idle",
     "s_inst_prefetch",
@@ -54,6 +52,28 @@ pub(super) fn effects(
     // or `DeviceMemoryBarrier` sequence: kept for its fence, no registers.
     if name == "s_waitcnt_vscnt" {
         return Ok(Some((Vec::new(), Vec::new())));
+    }
+    // Waiting on `lgkmcnt` (< 63) orders intra-wave LDS writes/atomics when a
+    // shader omits `s_barrier`; drop pure vmcnt/expcnt/no-op waits here.
+    if name == "s_waitcnt" {
+        return match fields {
+            Fields::Sopp { imm } if (*imm >> 8) & 0x3F < 0x3F => Ok(Some((Vec::new(), Vec::new()))),
+            _ => Ok(None),
+        };
+    }
+    if name == "s_waitcnt_lgkmcnt" {
+        return match fields {
+            Fields::Sop {
+                src,
+                imm: Some(imm),
+                ..
+            } if matches!(src.first(), Some(Operand::Scalar { code, .. }) if *code == gfx10::NULL)
+                && (*imm & 0x3F) == 0x3F =>
+            {
+                Ok(None)
+            }
+            _ => Ok(Some((Vec::new(), Vec::new()))),
+        };
     }
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,

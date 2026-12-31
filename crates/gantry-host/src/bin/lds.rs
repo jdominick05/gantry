@@ -82,7 +82,7 @@
 
 use anyhow::{anyhow, Result};
 use ash::vk;
-use gantry_host::context::Context;
+use gantry_host::context::{Context, SubgroupOps};
 use gantry_host::pipeline::ComputePipeline;
 use gantry_host::resources::{Allocator, Buffer, MemoryKind};
 use gantry_host::sync::{barrier, Frames};
@@ -340,12 +340,7 @@ fn run(context: &Context) -> Result<()> {
 
     println!(
         "device: {} | lds A1 [{}, {}, {}] per lane, D1 transpose {:?}, D2 reduction {} | timeline value {value}",
-        context.name,
-        expected[0],
-        expected[1],
-        expected[2],
-        got_transpose,
-        got_reduction[0]
+        context.name, expected[0], expected[1], expected[2], got_transpose, got_reduction[0]
     );
 
     reduction.destroy(device);
@@ -359,6 +354,7 @@ fn run(context: &Context) -> Result<()> {
     allocator.destroy_buffer(output);
     run_sweep(context, &allocator, &mut frames)?;
     verify_lds_d16_sweep(context, &allocator, &mut frames)?;
+    verify_lds_waitcnt_reduction(context, &allocator, &mut frames)?;
     frames.destroy(device);
     Ok(())
 }
@@ -746,6 +742,168 @@ fn verify_lds_d16_sweep(
     d16_pipe.destroy(device);
     allocator.destroy_buffer(d16_readback);
     allocator.destroy_buffer(d16_out);
+    Ok(())
+}
+
+/// Issue #311: single-wave LDS max reduction using `s_waitcnt lgkmcnt(0)` and
+/// no `s_barrier` (lane 0 writes `LDS[0] = 0`, wait, all lanes `ds_max_u32`,
+/// wait, lane 0 reads `LDS[0]` and stores it). Runs Wave32 unconditionally and
+/// Wave64 (`LocalSize 8x8x1`) when the device can provide a 64-lane subgroup.
+fn verify_lds_waitcnt_reduction(
+    context: &Context,
+    allocator: &Allocator,
+    frames: &mut Frames,
+) -> Result<()> {
+    let device = &context.device;
+    let out = allocator.create_buffer(
+        4,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+        MemoryKind::Device,
+    )?;
+    let readback =
+        allocator.create_buffer(4, vk::BufferUsageFlags::TRANSFER_DST, MemoryKind::Readback)?;
+
+    for (label, wave64, local_size, expected_max) in [
+        ("wave32 32x1x1", false, [32u32, 1, 1], 31u32),
+        ("wave64 8x8x1", true, [8u32, 8, 1], 63u32),
+    ] {
+        let width = if wave64 { 64 } else { 32 };
+        if wave64
+            && context
+                .compute_subgroup_size_plan_ops(width, SubgroupOps::default())
+                .is_err()
+        {
+            println!(
+                "SKIPPED: lds waitcnt lgkmcnt(0) reduction ({label}): device '{}' lacks exact {width}-lane compute subgroup",
+                context.name
+            );
+            continue;
+        }
+        let (save_exec, restore_exec) = if wave64 {
+            (0xBE8C_246Au32, 0xBEFE_040Cu32)
+        } else {
+            (0xBE8C_3C6Au32, 0xBEFE_030Cu32)
+        };
+        let mut words = Vec::new();
+        if wave64 {
+            // 8x8x1: flatten (tid.x, tid.y) in (v0, v4) into v0 = x | (y << 3).
+            words.extend([
+                0x3408_0883u32, // v_lshlrev_b32 v4, 3, v4
+                0x3800_0104,    // v_or_b32 v0, v4, v0
+            ]);
+        }
+        words.extend([
+            0x7D84_0080u32, // v_cmp_eq_u32 vcc, 0, v0
+            save_exec,      // only lane 0
+            0x7E02_0280,    // v_mov_b32 v1, 0
+            0xD834_0000,    // ds_write_b32 v1, v1 (LDS[0] = 0)
+            0x0000_0101,
+            restore_exec, // all lanes
+            0x7E02_0280,  // v_mov_b32 v1, 0
+            0xBF8C_C07F,  // s_waitcnt lgkmcnt(0)
+            0xD820_0000,  // ds_max_u32 v1, v0
+            0x0000_0001,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7DA4_0080, // v_cmpx_eq_u32 0, v0 (lane 0)
+            0xD8D8_0000, // ds_read_b32 v2, v1
+            0x0200_0001,
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xDC70_8000, // global_store_dword v3, v2, s[0:1]
+            0x0000_0203,
+            0xBF81_0000, // s_endpgm
+        ]);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let program = gfx10_spv::ir::build(&code, wave64, 5)?;
+        let thread_x = program
+            .inputs
+            .iter()
+            .find(|(reg, _)| *reg == gfx10_spv::ir::Reg::V(0))
+            .map(|(_, value)| *value)
+            .ok_or_else(|| anyhow!("v0 is not an input"))?;
+        let mut inputs = vec![(thread_x, gfx10_spv::io::Input::ThreadIdInGroup(0))];
+        if wave64 {
+            let thread_y = program
+                .inputs
+                .iter()
+                .find(|(reg, _)| *reg == gfx10_spv::ir::Reg::V(4))
+                .map(|(_, value)| *value)
+                .ok_or_else(|| anyhow!("v4 is not an input"))?;
+            inputs.push((thread_y, gfx10_spv::io::Input::ThreadIdInGroup(1)));
+        }
+        let io = gfx10_spv::io::Io {
+            inputs,
+            interps: Vec::new(),
+            exports: Vec::new(),
+            initialized_sgprs: None,
+        };
+        let spirv = gfx10_spv::spirv::emit_compute_with_lds(&program, &io, 2, local_size, 4)?;
+        if spirv.required_subgroup_size != Some(width) {
+            return Err(anyhow!(
+                "{label}: expected required_subgroup_size=Some({width}), got {:?}",
+                spirv.required_subgroup_size
+            ));
+        }
+        let pipe = ComputePipeline::new_with_subgroup_ops(
+            context,
+            None,
+            &spirv.words,
+            8,
+            context.limits.max_push_constants_size,
+            spirv.required_subgroup_size,
+            spirv.lds_array_bytes,
+            false,
+            SubgroupOps::default(),
+        )?;
+        let frame = frames.begin(device)?;
+        let cmd = frame.cmd;
+        pipe.bind_only(device, cmd, &push_address(out.address))?;
+        unsafe {
+            device.cmd_dispatch(cmd, 1, 1, 1);
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_WRITE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                )]),
+            );
+            device.cmd_copy_buffer(
+                cmd,
+                out.buffer,
+                readback.buffer,
+                &[vk::BufferCopy::default().size(4)],
+            );
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&[barrier(
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::HOST,
+                    vk::AccessFlags2::HOST_READ,
+                )]),
+            );
+        }
+        let value = frames.submit(device, context.queue, &[], &[])?;
+        frames.timeline().wait(device, value)?;
+        let got = self::words(&readback, 4)?;
+        if got != [expected_max] {
+            pipe.destroy(device);
+            allocator.destroy_buffer(readback);
+            allocator.destroy_buffer(out);
+            return Err(anyhow!(
+                "lds waitcnt lgkmcnt(0) reduction ({label}) gave {got:?}, expected [{expected_max}]"
+            ));
+        }
+        println!(
+            "device: {} | lds waitcnt lgkmcnt(0) reduction ({label}): max={} PASS | timeline value {value}",
+            context.name, got[0]
+        );
+        pipe.destroy(device);
+    }
+
+    allocator.destroy_buffer(readback);
+    allocator.destroy_buffer(out);
     Ok(())
 }
 

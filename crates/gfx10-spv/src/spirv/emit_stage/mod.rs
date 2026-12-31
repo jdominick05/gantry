@@ -535,6 +535,7 @@ pub(super) fn emit_stage_with_emit_options(
         lds_store: decls.lds_store,
         lds_atomic_fns: &decls.lds_atomic_fns,
         lds_dwords: setup.lds_dwords,
+        lds_wait_barriers: &setup.lds_wait_barriers,
         lds_subword_loads: decls.helpers.lds_subword_loads.map(|x| x.map(|(f, _)| f)),
         lds_subword_stores: decls.helpers.lds_subword_stores.map(|x| x.map(|(f, _)| f)),
         phys_atomic_fns: &decls.phys_atomic_fns,
@@ -727,8 +728,9 @@ pub(super) fn emit_stage_with_emit_options(
             || setup.uses_shuffle
             || setup.uses_writelane
             || setup.uses_wave_reduction
-            || setup.mesh_wave_state)
-            .then(|| if program.wave64 { 64 } else { 32 }),
+            || setup.mesh_wave_state
+            || !setup.lds_wait_barriers.is_empty())
+        .then(|| if program.wave64 { 64 } else { 32 }),
         lds_array_bytes: if setup.uses_lds {
             4 * setup.lds_dwords
         } else {
@@ -854,6 +856,8 @@ pub(super) struct StageEmit<'a> {
     lds_atomic_fns: &'a BTreeMap<LdsAtomic, (u32, u32)>,
     /// The array's length in dwords (`N`): every access is bounded by it.
     lds_dwords: u32,
+    /// Sites where `s_waitcnt` / `s_waitcnt_lgkmcnt` emits a subgroup LDS barrier.
+    lds_wait_barriers: &'a std::collections::HashSet<(usize, usize)>,
     lds_subword_loads: [Option<u32>; 4],
     lds_subword_stores: [Option<u32>; 2],
     phys_atomic_fns: &'a BTreeMap<PhysAtomicSpec, (u32, u32)>,
@@ -1897,6 +1901,7 @@ impl StageEmit<'_> {
             }
             "s_barrier" if self.mesh.is_some() => self.mesh_barrier(writer, inst, site)?,
             "s_barrier" => self.lds_barrier(writer, inst, site)?,
+            "s_waitcnt" | "s_waitcnt_lgkmcnt" => self.lds_wait_barrier(writer, inst, site)?,
             "s_waitcnt_vscnt" => self.store_fence(writer, inst, site)?,
             _ if is_runtime_format(inst) => {
                 self.runtime_buffer_format_inst(writer, defined, inst)?

@@ -599,10 +599,8 @@ impl StageEmit<'_> {
                         match guard {
                             Some(mask) => {
                                 let combined = writer.id();
-                                writer.op(
-                                    OP_LOGICAL_AND,
-                                    &[self.bool_type, combined, mask, no_wrap],
-                                );
+                                writer
+                                    .op(OP_LOGICAL_AND, &[self.bool_type, combined, mask, no_wrap]);
                                 Some(combined)
                             }
                             None => Some(no_wrap),
@@ -794,8 +792,8 @@ impl StageEmit<'_> {
         let scope = self.constant(Ty::U32, SCOPE_WORKGROUP, offset)?;
         // A barrier that waited for vector stores publishes buffer and image
         // writes, at Device scope, as well as LDS.
-        let after_store_wait =
-            site.1 > 0 && self.program.blocks[site.0].insts[site.1 - 1].name() == "s_waitcnt_vscnt";
+        let after_store_wait = prev_non_lgkm_wait(&self.program.blocks[site.0].insts, site.1)
+            .is_some_and(|(_, prev)| prev.name() == "s_waitcnt_vscnt");
         let (memory, semantics) = if after_store_wait {
             (
                 SCOPE_DEVICE,
@@ -810,6 +808,34 @@ impl StageEmit<'_> {
         Ok(())
     }
 
+    /// `s_waitcnt` / `s_waitcnt_lgkmcnt` waiting on `lgkmcnt` (< 63) where an
+    /// LDS write or atomic can reach this wait without an intervening
+    /// effective `s_barrier` or earlier emitted wait barrier: emit a
+    /// subgroup-scoped `WorkgroupMemory` acquire-release control barrier so
+    /// intra-wave LDS writes/atomics and reads are ordered under Vulkan.
+    ///
+    /// GFX10 control flow in `gfx10-spv` is wave-uniform (lane divergence uses
+    /// `EXEC` predication, and `s_cbranch_{exec,vcc}{z,nz}` test a subgroup
+    /// ballot; outlined helpers never split caller blocks), so every
+    /// invocation in the subgroup reaches the barrier uniformly.
+    pub(super) fn lds_wait_barrier(
+        &self,
+        writer: &mut Writer,
+        inst: &Inst,
+        site: (usize, usize),
+    ) -> Result<(), ShaderError> {
+        if !self.lds_wait_barriers.contains(&site) {
+            return Ok(());
+        }
+        let offset = inst.machine.offset;
+        let execution = self.constant(Ty::U32, SCOPE_SUBGROUP, offset)?;
+        let memory = self.constant(Ty::U32, SCOPE_WORKGROUP, offset)?;
+        let semantics =
+            self.constant(Ty::U32, MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE, offset)?;
+        writer.op(OP_CONTROL_BARRIER, &[execution, memory, semantics]);
+        Ok(())
+    }
+
     /// `s_waitcnt_vscnt`: earlier buffer and image writes are visible to other
     /// invocations before anything later, in every stage. A non-zero count gets
     /// the same full fence. Nothing is emitted before `s_endpgm`, which has
@@ -821,9 +847,9 @@ impl StageEmit<'_> {
         inst: &Inst,
         site: (usize, usize),
     ) -> Result<(), ShaderError> {
-        match self.program.blocks[site.0].insts.get(site.1 + 1) {
-            Some(next) if next.name() == "s_endpgm" => return Ok(()),
-            Some(next) if next.name() == "s_barrier" && self.mesh.is_none() => return Ok(()),
+        match next_non_lgkm_wait(&self.program.blocks[site.0].insts, site.1 + 1) {
+            Some((_, next)) if next.name() == "s_endpgm" => return Ok(()),
+            Some((_, next)) if next.name() == "s_barrier" && self.mesh.is_none() => return Ok(()),
             _ => {}
         }
         let offset = inst.machine.offset;
@@ -832,4 +858,146 @@ impl StageEmit<'_> {
         writer.op(OP_MEMORY_BARRIER, &[scope, semantics]);
         Ok(())
     }
+}
+
+/// Whether `inst` waits on the GFX10 `lgkmcnt` counter (`lgkmcnt < 63` for
+/// combined `s_waitcnt`, or any non-trivial `s_waitcnt_lgkmcnt`).
+pub(super) fn is_lgkm_wait(inst: &Inst) -> bool {
+    match (inst.name(), &inst.fields) {
+        ("s_waitcnt", Fields::Sopp { imm }) => (*imm >> 8) & 0x3F < 0x3F,
+        (
+            "s_waitcnt_lgkmcnt",
+            Fields::Sop {
+                src,
+                imm: Some(imm),
+                ..
+            },
+        ) => {
+            !(matches!(
+                src.first(),
+                Some(Operand::Scalar { code, .. }) if *code == crate::gfx10::NULL
+            ) && (*imm & 0x3F) == 0x3F)
+        }
+        ("s_waitcnt_lgkmcnt", _) => true,
+        _ => false,
+    }
+}
+
+/// First instruction at or after `start` that is not an `lgkmcnt` wait.
+pub(super) fn next_non_lgkm_wait(insts: &[Inst], start: usize) -> Option<(usize, &Inst)> {
+    insts
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, inst)| !is_lgkm_wait(inst))
+}
+
+/// Last instruction strictly before `end` that is not an `lgkmcnt` wait.
+fn prev_non_lgkm_wait(insts: &[Inst], end: usize) -> Option<(usize, &Inst)> {
+    insts[..end]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, inst)| !is_lgkm_wait(inst))
+}
+
+/// Whether `inst` writes to or atomically modifies LDS.
+fn is_lds_write_or_atomic(inst: &Inst) -> bool {
+    let name = inst.name();
+    lds_access(name).is_some_and(|access| access.store || access.atomic().is_some())
+        || lds_addtid(name) == Some(true)
+        || matches!(
+            &inst.fields,
+            Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. }
+        )
+        || name.starts_with("ds_inc_")
+        || name.starts_with("ds_dec_")
+}
+
+/// Compute the set of `(block, inst)` sites where an `s_waitcnt` or
+/// `s_waitcnt_lgkmcnt` waiting on `lgkmcnt < 63` must emit a subgroup-scoped
+/// `WorkgroupMemory` acquire-release barrier because an LDS write or atomic
+/// can reach it along a path with no intervening effective `s_barrier` (and no
+/// earlier emitted wait barrier).
+pub(super) fn compute_lds_wait_barriers(
+    program: &Program,
+    stage: Stage,
+    lds_dwords: u32,
+    mesh_late_arm: Option<(usize, usize)>,
+) -> std::collections::HashSet<(usize, usize)> {
+    let mut barriers = std::collections::HashSet::new();
+    if !matches!(stage, Stage::Compute | Stage::Mesh) || lds_dwords == 0 {
+        return barriers;
+    }
+    let has_write = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(is_lds_write_or_atomic);
+    let has_wait = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(is_lgkm_wait);
+    if !has_write || !has_wait {
+        return barriers;
+    }
+
+    let can_skip = |bi: usize, ii: usize| -> bool {
+        match next_non_lgkm_wait(&program.blocks[bi].insts, ii + 1) {
+            Some((_, next)) if next.name() == "s_endpgm" => true,
+            Some((next_ii, next))
+                if next.name() == "s_barrier" && mesh_late_arm != Some((bi, next_ii)) =>
+            {
+                true
+            }
+            _ => false,
+        }
+    };
+    let is_effective_barrier = |bi: usize, ii: usize, inst: &Inst| -> bool {
+        inst.name() == "s_barrier" && mesh_late_arm != Some((bi, ii))
+    };
+
+    let n = program.blocks.len();
+    let mut dirty_in = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in 0..n {
+            let block = &program.blocks[bi];
+            let mut dirty = dirty_in[bi];
+            for (ii, inst) in block.insts.iter().enumerate() {
+                if is_lds_write_or_atomic(inst) {
+                    dirty = true;
+                } else if is_effective_barrier(bi, ii, inst)
+                    || (is_lgkm_wait(inst) && dirty && !can_skip(bi, ii))
+                {
+                    dirty = false;
+                }
+            }
+            if dirty {
+                for succ in block.exit.successors() {
+                    if !dirty_in[succ] {
+                        dirty_in[succ] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (bi, block) in program.blocks.iter().enumerate() {
+        let mut dirty = dirty_in[bi];
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if is_lds_write_or_atomic(inst) {
+                dirty = true;
+            } else if is_effective_barrier(bi, ii, inst) {
+                dirty = false;
+            } else if is_lgkm_wait(inst) && dirty && !can_skip(bi, ii) {
+                barriers.insert((bi, ii));
+                dirty = false;
+            }
+        }
+    }
+    barriers
 }

@@ -2257,7 +2257,11 @@ fn eval_spirv_inner(
                                 lane.at += 1;
                             }
                             224 => {
-                                assert_eq!(self.int(&lane.locals, a[0]).0, 2, "barrier scope");
+                                let scope = self.int(&lane.locals, a[0]).0;
+                                assert!(
+                                    matches!(scope, 2 | 3),
+                                    "barrier scope {scope}, expected Workgroup (2) or Subgroup (3)"
+                                );
                                 lane.waiting = true;
                             }
                             246 | 247 | 8 | 317 => lane.at += 1,

@@ -1,8 +1,10 @@
 //! One-to-one SSA form of a native program (decision 0003, step 1).
 //!
 //! Every machine instruction becomes one [`Inst`], except scheduling-only
-//! ones (`s_nop`, `s_waitcnt*`, `s_inst_prefetch`...) and redundant conditional
-//! branches.
+//! ones (`s_nop`, `s_waitcnt_vmcnt`, `s_waitcnt_expcnt`, `s_waitcnt_depctr`,
+//! `s_inst_prefetch`...) and redundant conditional branches. `s_waitcnt_vscnt`,
+//! `s_waitcnt` with `lgkmcnt < 63`, and non-trivial `s_waitcnt_lgkmcnt` waits
+//! are retained with empty register effects for ordering barriers.
 //! Each register dword is a variable: a read names the [`Value`] it sees, a
 //! write defines a new one, and [`Phi`]s merge values where control flow
 //! joins. Nothing is raised: an instruction keeps its opcode and decoded

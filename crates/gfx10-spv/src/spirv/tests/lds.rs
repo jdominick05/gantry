@@ -2016,6 +2016,7 @@ fn s_waitcnt_vscnt_before_s_endpgm_emits_nothing() {
 fn the_other_waits_emit_nothing() {
     // s_waitcnt 0 ; s_waitcnt_vmcnt, _expcnt, _lgkmcnt null, 0 ;
     // s_waitcnt_depctr 0 ; s_barrier ; s_endpgm
+    // With no LDS writes/atomics, retained lgkmcnt waits emit no barrier.
     let program = build(
         &[
             0xBF8C_0000,
@@ -2028,9 +2029,321 @@ fn the_other_waits_emit_nothing() {
         ],
         false,
     );
-    assert_eq!(program.blocks[0].insts[0].name(), "s_barrier");
+    assert_eq!(
+        program.blocks[0]
+            .insts
+            .iter()
+            .map(Inst::name)
+            .collect::<Vec<_>>(),
+        ["s_waitcnt", "s_waitcnt_lgkmcnt", "s_barrier", "s_endpgm"]
+    );
     let module = emit_compute(&program, &no_io(), 0, [4, 1, 1]).expect("emit");
     assert!(operands_of(&module.words, OP_MEMORY_BARRIER).is_empty());
     let barriers = operands_of(&module.words, OP_CONTROL_BARRIER);
-    assert_eq!(u32_values(&module.words, &barriers[0])[2], 0x108);
+    assert_eq!(barriers.len(), 1);
+    assert_eq!(u32_values(&module.words, &barriers[0]), [2, 2, 0x108]);
+}
+
+/// Hand-assembled single-wave LDS max reduction using `s_waitcnt lgkmcnt(0)`
+/// (no `s_barrier`):
+/// lane 0 writes `LDS[0] = 0`, wait, all lanes `ds_max_u32 LDS[0], v0`, wait,
+/// lane 0 reads `LDS[0]` and stores it to `s[0:1]`.
+fn single_wave_lgkm_wait_reduction_words(wave64: bool, wait_word: u32) -> Vec<u32> {
+    let (save_exec, restore_exec) = if wave64 {
+        (0xBE8C_246Au32, 0xBEFE_040Cu32) // s_and_saveexec_b64 / s_mov_b64 exec
+    } else {
+        (0xBE8C_3C6Au32, 0xBEFE_030Cu32) // s_and_saveexec_b32 / s_mov_b32 exec_lo
+    };
+    let mut words = Vec::new();
+    if wave64 {
+        // 8x8x1: flatten (tid.x, tid.y) in (v0, v4) into v0 = x | (y << 3).
+        words.extend([
+            0x3408_0883u32, // v_lshlrev_b32 v4, 3, v4
+            0x3800_0104,    // v_or_b32 v0, v4, v0
+        ]);
+    }
+    words.extend([
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        save_exec,   // only lane 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD834_0000, // ds_write_b32 v1, v1 (LDS[0] = 0)
+        0x0000_0101,
+        restore_exec, // all lanes active again
+        0x7E02_0280,  // v_mov_b32 v1, 0
+        wait_word,    // wait for LDS[0] = 0
+        0xD820_0000,  // ds_max_u32 v1, v0
+        0x0000_0001,
+        wait_word,   // wait for all ds_max_u32
+        0x7DA4_0080, // v_cmpx_eq_u32 0, v0 (lane 0)
+        0xD8D8_0000, // ds_read_b32 v2, v1
+        0x0200_0001,
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xDC70_8000, // global_store_dword v3, v2, s[0:1]
+        0x0000_0203,
+        0xBF81_0000, // s_endpgm
+    ]);
+    words
+}
+
+fn single_wave_reduction_io(program: &Program, wave64: bool) -> Io {
+    let mut io = thread_id_io(program);
+    if wave64 {
+        let ty = program
+            .inputs
+            .iter()
+            .find(|(reg, _)| *reg == Reg::V(4))
+            .map(|(_, value)| *value)
+            .expect("v4 is thread id y");
+        io.inputs.push((ty, crate::io::Input::ThreadIdInGroup(1)));
+    }
+    io
+}
+
+#[test]
+fn lds_waitcnt_lgkmcnt_single_wave_reduction_emits_two_subgroup_barriers() {
+    for (label, wave64, local_size, wait_word) in [
+        ("wave64_8x8x1_lgkm0", true, [8, 8, 1], 0xBF8C_C07Fu32),
+        ("wave64_8x8x1_wait0", true, [8, 8, 1], 0xBF8C_0000u32),
+        ("wave64_8x8x1_lgkm1", true, [8, 8, 1], 0xBF8C_C17Fu32),
+        ("wave64_8x8x1_sopk_lgkm0", true, [8, 8, 1], 0xBD7D_0000u32),
+        ("wave32_32x1x1_lgkm0", false, [32, 1, 1], 0xBF8C_C07Fu32),
+    ] {
+        let words = single_wave_lgkm_wait_reduction_words(wave64, wait_word);
+        let program = build(&words, wave64);
+        let io = single_wave_reduction_io(&program, wave64);
+        let module = emit_compute_with_lds(&program, &io, 2, local_size, 4).expect(label);
+        let repeat = emit_compute_with_lds(&program, &io, 2, local_size, 4).expect(label);
+        assert_eq!(module.words, repeat.words, "{label}: deterministic output");
+        assert_eq!(
+            module.required_subgroup_size,
+            Some(if wave64 { 64 } else { 32 }),
+            "{label}: subgroup barrier pins the wave width"
+        );
+        validate_vulkan_spirv(label, &module.words);
+
+        let insts = instructions(&module.words);
+        let calls: Vec<usize> = insts
+            .iter()
+            .enumerate()
+            .filter(|(_, (op, _))| *op == OP_FUNCTION_CALL)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(calls.len(), 4, "{label}: write, max, read, global store");
+        let barriers: Vec<usize> = insts
+            .iter()
+            .enumerate()
+            .filter(|(_, (op, _))| *op == OP_CONTROL_BARRIER)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(barriers.len(), 2, "{label}: exact two subgroup barriers");
+        assert!(
+            calls[0] < barriers[0]
+                && barriers[0] < calls[1]
+                && calls[1] < barriers[1]
+                && barriers[1] < calls[2]
+                && calls[2] < calls[3],
+            "{label}: write, barrier, max, barrier, read, store: {calls:?} {barriers:?}"
+        );
+        for &b in &barriers {
+            assert_eq!(
+                u32_values(&module.words, insts[b].1),
+                [SCOPE_SUBGROUP, SCOPE_WORKGROUP, 0x108],
+                "{label}: OpControlBarrier(Subgroup, Workgroup, AcquireRelease|WorkgroupMemory)"
+            );
+        }
+        assert!(
+            operands_of(&module.words, OP_MEMORY_BARRIER).is_empty(),
+            "{label}: no stray OpMemoryBarrier"
+        );
+    }
+}
+
+#[test]
+fn lds_waitcnt_lgkmcnt_negatives_emit_zero_barriers() {
+    // 1. Pure SMEM s_load_dword + s_waitcnt lgkmcnt(0), even with lds_bytes > 0.
+    let smem = build(
+        &[
+            0xF400_0100, // s_load_dword s4, s[0:1], null
+            0xFA00_0000,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBD7D_0000, // s_waitcnt_lgkmcnt null, 0
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let smem_mod = emit_compute_with_lds(&smem, &no_io(), 2, [32, 1, 1], 16).expect("smem");
+    validate_vulkan_spirv("smem_lgkm_wait", &smem_mod.words);
+    assert!(operands_of(&smem_mod.words, OP_CONTROL_BARRIER).is_empty());
+    assert_eq!(smem_mod.required_subgroup_size, None);
+
+    // 2. s_waitcnt vmcnt(0) (lgkmcnt == 63) and lgkmcnt(63) and sopk null, 63 after LDS write.
+    for (label, wait_word) in [
+        ("vmcnt0", 0xBF8C_3F70u32),
+        ("lgkm63", 0xBF8C_FF7Fu32),
+        ("sopk_lgkm63", 0xBD7D_003Fu32),
+    ] {
+        let p = build(
+            &[
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0xD834_0000, // ds_write_b32 v1, v1
+                0x0000_0101,
+                wait_word,
+                0xD8D8_0000, // ds_read_b32 v2, v1
+                0x0200_0001,
+                0xBF81_0000,
+            ],
+            false,
+        );
+        let m = emit_compute_with_lds(&p, &no_io(), 0, [32, 1, 1], 4).expect(label);
+        validate_vulkan_spirv(label, &m.words);
+        assert!(
+            operands_of(&m.words, OP_CONTROL_BARRIER).is_empty(),
+            "{label}: lgkmcnt == 63 must emit zero barriers"
+        );
+        assert_eq!(m.required_subgroup_size, None, "{label}");
+    }
+
+    // 3. Read-only LDS wait (either no writes at all or after an s_barrier).
+    let read_after_barrier = build(
+        &[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xD834_0000, // ds_write_b32 v1, v1
+            0x0000_0101,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0) -> skipped before s_barrier
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000, // ds_read_b32 v2, v1
+            0x0200_0001,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0) -> no write since s_barrier
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let m = emit_compute_with_lds(&read_after_barrier, &no_io(), 0, [32, 1, 1], 4).expect("rab");
+    validate_vulkan_spirv("lds_read_after_barrier_wait", &m.words);
+    let barriers: Vec<Vec<u32>> = operands_of(&m.words, OP_CONTROL_BARRIER)
+        .iter()
+        .map(|b| u32_values(&m.words, b))
+        .collect();
+    assert_eq!(barriers, [[SCOPE_WORKGROUP, SCOPE_WORKGROUP, 0x108]]);
+    assert_eq!(m.required_subgroup_size, None);
+}
+
+#[test]
+fn lds_waitcnt_lgkmcnt_deduplicates_before_barrier_endpgm_and_repeat_waits() {
+    // Wait before s_endpgm emits nothing.
+    let before_end = build(
+        &[
+            0x7E02_0280,
+            0xD834_0000,
+            0x0000_0101,
+            0xBF8C_C07F,
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let m_end = emit_compute_with_lds(&before_end, &no_io(), 0, [32, 1, 1], 4).expect("end");
+    validate_vulkan_spirv("lds_wait_before_endpgm", &m_end.words);
+    assert!(operands_of(&m_end.words, OP_CONTROL_BARRIER).is_empty());
+
+    // Consecutive waits after LDS write emit only ONE subgroup barrier.
+    let double_wait = build(
+        &[
+            0x7E02_0280,
+            0xD834_0000,
+            0x0000_0101,
+            0xBF8C_C07F,
+            0xBF8C_C07F,
+            0xBD7D_0000,
+            0xD8D8_0000,
+            0x0200_0001,
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let m_dbl = emit_compute_with_lds(&double_wait, &no_io(), 0, [32, 1, 1], 4).expect("dbl");
+    validate_vulkan_spirv("lds_double_wait", &m_dbl.words);
+    let dbl_barriers: Vec<Vec<u32>> = operands_of(&m_dbl.words, OP_CONTROL_BARRIER)
+        .iter()
+        .map(|b| u32_values(&m_dbl.words, b))
+        .collect();
+    assert_eq!(dbl_barriers, [[SCOPE_SUBGROUP, SCOPE_WORKGROUP, 0x108]]);
+
+    // s_waitcnt_vscnt ; s_waitcnt lgkmcnt(0) ; s_barrier with LDS write merges
+    // into one [Workgroup, Device, 0x948] barrier.
+    let vscnt_lgkm_barrier = build(
+        &[
+            0x7E02_0280,
+            0xD834_0000,
+            0x0000_0101,
+            0xBBFD_0000, // s_waitcnt_vscnt null, 0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBF8A_0000, // s_barrier
+            0xD8D8_0000,
+            0x0200_0001,
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let m_merged =
+        emit_compute_with_lds(&vscnt_lgkm_barrier, &no_io(), 0, [32, 1, 1], 4).expect("merged");
+    validate_vulkan_spirv("lds_vscnt_lgkm_barrier", &m_merged.words);
+    assert!(operands_of(&m_merged.words, OP_MEMORY_BARRIER).is_empty());
+    let merged_barriers: Vec<Vec<u32>> = operands_of(&m_merged.words, OP_CONTROL_BARRIER)
+        .iter()
+        .map(|b| u32_values(&m_merged.words, b))
+        .collect();
+    assert_eq!(merged_barriers, [[SCOPE_WORKGROUP, SCOPE_DEVICE, 0x948]]);
+}
+
+#[test]
+fn lds_waitcnt_lgkmcnt_across_loop_and_back_edge_emits_barrier() {
+    // Write inside loop body, wait in successor block.
+    let post_loop = build(
+        &[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0xD834_0000, // 8: ds_write_b32 v1, v1
+            0x0000_0101,
+            0x8004_8104, // s_add_u32 s4, s4, 1
+            0xBF07_8304, // s_cmp_lg_u32 s4, 3
+            0xBF85_FFFB, // s_cbranch_scc1 -> 8
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xD8D8_0000, // ds_read_b32 v2, v1
+            0x0200_0001,
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let m_post = emit_compute_with_lds(&post_loop, &no_io(), 0, [32, 1, 1], 4).expect("post");
+    validate_vulkan_spirv("lds_wait_post_loop", &m_post.words);
+    let post_barriers: Vec<Vec<u32>> = operands_of(&m_post.words, OP_CONTROL_BARRIER)
+        .iter()
+        .map(|b| u32_values(&m_post.words, b))
+        .collect();
+    assert_eq!(post_barriers, [[SCOPE_SUBGROUP, SCOPE_WORKGROUP, 0x108]]);
+
+    // Wait at top of loop, write after it inside loop (reachable via back-edge).
+    let back_edge = build(
+        &[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0xBF8C_C07F, // 8: s_waitcnt lgkmcnt(0)
+            0xD8D8_0000, // ds_read_b32 v2, v1
+            0x0200_0001,
+            0xD834_0000, // ds_write_b32 v1, v1
+            0x0000_0101,
+            0x8004_8104, // s_add_u32 s4, s4, 1
+            0xBF07_8304, // s_cmp_lg_u32 s4, 3
+            0xBF85_FFF8, // s_cbranch_scc1 -> 8
+            0xBF81_0000,
+        ],
+        false,
+    );
+    let m_back = emit_compute_with_lds(&back_edge, &no_io(), 0, [32, 1, 1], 4).expect("back");
+    validate_vulkan_spirv("lds_wait_loop_back_edge", &m_back.words);
+    let back_barriers: Vec<Vec<u32>> = operands_of(&m_back.words, OP_CONTROL_BARRIER)
+        .iter()
+        .map(|b| u32_values(&m_back.words, b))
+        .collect();
+    assert_eq!(back_barriers, [[SCOPE_SUBGROUP, SCOPE_WORKGROUP, 0x108]]);
 }

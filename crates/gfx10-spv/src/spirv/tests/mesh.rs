@@ -3610,6 +3610,51 @@ fn a_lane_atomic_add_returns_each_old_value_once() {
     assert_eq!(xs, want, "the returned old values, sorted");
 }
 
+#[test]
+fn lds_waitcnt_lgkmcnt_without_barrier_emits_subgroup_barrier() {
+    // Issue #311: a single-wave mesh shader writing LDS, waiting with
+    // `s_waitcnt lgkmcnt(0)` (no `s_barrier`), and reading the next lane's slot
+    // emits OpControlBarrier(Subgroup, Workgroup, AcquireRelease|WorkgroupMemory)
+    // and requests the wave width (32).
+    let mut w = send();
+    w.extend(mbcnt_lo(1, ALL_ONES));
+    w.extend(write_own_slot());
+    w.push(S_WAITCNT_LGKM0);
+    w.extend(next_lane(31));
+    w.push(vop2(26, 21, 130, 21)); // v_lshlrev_b32 v21, 2, v21
+    w.extend(ds_read_b32(5, 21));
+    w.push(S_WAITCNT_LGKM0);
+    w.extend(rotated_exports(false));
+
+    let shape = lds_shape(32);
+    let module = emit_group(&w, false, io_of, shape, "mesh_lds_waitcnt_lgkm0");
+    validate_vulkan_spirv("mesh_lds_waitcnt_lgkm0", &module.words);
+    assert_eq!(module.lds_array_bytes, 128);
+    assert_eq!(
+        module.required_subgroup_size,
+        Some(32),
+        "subgroup LDS wait barrier pins the wave width"
+    );
+    let insts = instructions(&module.words);
+    let u32_type = type_32(&insts, 21);
+    let control_barriers: Vec<Vec<u32>> = insts
+        .iter()
+        .filter(|(op, _)| *op == OP_CONTROL_BARRIER)
+        .map(|(_, ops)| {
+            ops.iter()
+                .map(|&id| u32_constant_value(&insts, u32_type, id))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        control_barriers,
+        [[SCOPE_SUBGROUP, SCOPE_WORKGROUP, 0x108]],
+        "exactly one subgroup WorkgroupMemory AcquireRelease barrier (trailing read wait skipped)"
+    );
+    let out = run_group(&module, 32, m0(32, 32));
+    check_rotated(&out, (32, 32), shape, |_| 2.0, "waitcnt lgkmcnt(0)");
+}
+
 // ---- RFC 0014 section 5.4, late election (#362): a guard block after the
 // entry elects the sending wave on an empty-EXEC branch over a thread-index
 // equality. Lane `n` of wave `w` has thread index `w * 64 + n` (the `v_mbcnt`

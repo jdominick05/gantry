@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct PreparedStage {
     pub(super) rtz_interp_p2: std::collections::HashSet<(usize, usize)>,
     pub(super) wait_loads: std::collections::HashSet<(usize, usize)>,
+    pub(super) lds_wait_barriers: std::collections::HashSet<(usize, usize)>,
     pub(super) bvh_mode: BvhMode,
     pub(super) bvh_address_mode: BvhAddressMode,
     pub(super) bvh_float_mode: BvhFloatMode,
@@ -637,6 +638,17 @@ pub(super) fn prepare_stage(
         u32_bits.push(SCOPE_WORKGROUP);
         u32_bits.push(MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE);
     }
+    let lds_wait_barriers = lds::compute_lds_wait_barriers(
+        program,
+        stage,
+        lds_dwords,
+        mesh_plan.as_ref().and_then(MeshPlan::late_arm_barrier),
+    );
+    if !lds_wait_barriers.is_empty() {
+        u32_bits.push(SCOPE_SUBGROUP);
+        u32_bits.push(SCOPE_WORKGROUP);
+        u32_bits.push(MEMORY_SEMANTICS_WORKGROUP_ACQUIRE_RELEASE);
+    }
     // The constants of `s_waitcnt_vscnt`'s fence, or of the barrier that
     // carries it (`store_fence` and `lds_barrier`).
     for block in &program.blocks {
@@ -644,7 +656,7 @@ pub(super) fn prepare_stage(
             if inst.name() != "s_waitcnt_vscnt" {
                 continue;
             }
-            match block.insts.get(i + 1).map(|next| next.name()) {
+            match lds::next_non_lgkm_wait(&block.insts, i + 1).map(|(_, next)| next.name()) {
                 Some("s_endpgm") => continue,
                 Some("s_barrier") => {
                     u32_bits.push(MEMORY_SEMANTICS_WORKGROUP_AND_DEVICE_ACQUIRE_RELEASE);
@@ -1724,6 +1736,7 @@ pub(super) fn prepare_stage(
     Ok(PreparedStage {
         rtz_interp_p2,
         wait_loads,
+        lds_wait_barriers,
         bvh_mode: options.bvh_mode(),
         bvh_address_mode: options.bvh_address_mode(),
         bvh_float_mode: options.bvh_float_mode(),
