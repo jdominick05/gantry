@@ -238,8 +238,8 @@ impl StageEmit<'_> {
             u64_constants,
             phys_atomic_fns,
             typed_fns,
-            rt_load_fn,
-            rt_atomic_load_fn,
+            rt_load_fns,
+            rt_atomic_load_fns,
             rt_load_d16_half_fn,
             scratch_array_ptr,
             scratch_load: scratch_load_fn,
@@ -710,11 +710,12 @@ impl StageEmit<'_> {
         }
         if let Some(fns) = typed_fns {
             self.typed_helpers(writer, fns, packed_float)?;
-            if let (Some(function), Some(ty)) = (rt_load_fn, rt_load_type) {
-                self.rt_load_helper(writer, function, ty, fns, false)?;
-            }
-            if let (Some(function), Some(ty)) = (rt_atomic_load_fn, rt_load_type) {
-                self.rt_load_helper(writer, function, ty, fns, true)?;
+            for (loads, atomic) in [(rt_load_fns, false), (rt_atomic_load_fns, true)] {
+                for (load, one) in loads.into_iter().zip([false, true]) {
+                    if let (Some(function), Some(ty)) = (load, rt_load_type) {
+                        self.rt_load_helper(writer, function, ty, fns, atomic, one)?;
+                    }
+                }
             }
             if let (Some(function), Some(ty)) = (rt_load_d16_half_fn, rt_load_d16_half_type) {
                 self.rt_load_d16_half_helper(writer, function, ty)?;

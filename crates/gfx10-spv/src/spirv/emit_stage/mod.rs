@@ -565,8 +565,8 @@ pub(super) fn emit_stage_with_emit_options(
             .map(|x| x.map(|(f, _)| f)),
         phys_subword_stores: decls.helpers.phys_subword_stores.map(|x| x.map(|(f, _)| f)),
         typed_fns: decls.typed_fns,
-        rt_load_fn: decls.rt_load_fn,
-        rt_atomic_load_fn: decls.rt_atomic_load_fn,
+        rt_load_fns: decls.rt_load_fns,
+        rt_atomic_load_fns: decls.rt_atomic_load_fns,
         rt_load_d16_half_fn: decls.rt_load_d16_half_fn,
         format_table: decls.format_table,
         format_table_elem_ptr: decls.format_table_elem_ptr,
@@ -887,11 +887,12 @@ pub(super) struct StageEmit<'a> {
     /// RFC 0012's typed-buffer conversion helpers (`decode`, `encode`), when a
     /// module has a typed access.
     typed_fns: Option<TypedFns>,
-    /// Shared runtime-format `buffer_load_format_*` helper returning `uvec4`
-    /// of the 4 decoded, `DST_SEL`-swizzled components, and the optional `d16`
-    /// half-conversion helper, emitted only when used.
-    rt_load_fn: Option<u32>,
-    rt_atomic_load_fn: Option<u32>,
+    /// Shared runtime-format `buffer_load_format_*` helpers (up to 4 components
+    /// and 1-component specialization) returning `uvec4` of decoded, `DST_SEL`-
+    /// swizzled components, and the optional `d16` half-conversion helper,
+    /// emitted only when used.
+    rt_load_fns: [Option<u32>; 2],
+    rt_atomic_load_fns: [Option<u32>; 2],
     rt_load_d16_half_fn: Option<u32>,
     /// RFC 0012's `Private` `[uvec4; 128]` runtime-format lookup table and its
     /// element pointer type, when a module has a runtime-format access.
