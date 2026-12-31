@@ -17,6 +17,7 @@ enum Type {
 #[derive(Clone, Debug)]
 enum Ptr {
     Var(u32, Vec<u32>),
+    Local(u32),
     Phys(u64),
 }
 
@@ -124,7 +125,12 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
             1 => {
                 globals.insert(a[1], default_of(&types, a[0]));
             }
-            59 if !funcs.values().any(|_| false) && i < insts.iter().position(|(o, _)| *o == 54).unwrap_or(insts.len()) => {
+            59 if !funcs.values().any(|_| false)
+                && i < insts
+                    .iter()
+                    .position(|(o, _)| *o == 54)
+                    .unwrap_or(insts.len()) =>
+            {
                 let Type::Pointer(pointee) = types[&a[0]] else {
                     panic!("OpVariable pointer");
                 };
@@ -191,6 +197,7 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
     ) -> Option<Val> {
         let start = funcs[&func_id];
         let mut locals: HashMap<u32, Val> = HashMap::new();
+        let mut fn_vars: HashMap<u32, Val> = HashMap::new();
         let mut labels: HashMap<u32, usize> = HashMap::new();
         let mut first = None;
         let mut arg_iter = args.into_iter();
@@ -263,26 +270,48 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                     254 => return Some(get(&locals, a[0])),
                     57 => {
                         let sub_args = a[3..].iter().map(|&id| get(&locals, id)).collect();
-                        let ret = call(a[2], sub_args, insts, types, globals, vars, funcs, env, steps);
+                        let ret = call(
+                            a[2], sub_args, insts, types, globals, vars, funcs, env, steps,
+                        );
                         if let Some(v) = ret {
                             locals.insert(a[1], v);
                         }
+                    }
+                    59 if a[2] == 7 => {
+                        let Type::Pointer(pointee) = types[&a[0]] else {
+                            panic!("fn OpVariable pointer");
+                        };
+                        let init = match &types[&pointee] {
+                            Type::Bool => Val::Bool(false),
+                            Type::Int(w) => Val::Bits(0, *w),
+                            Type::Float => Val::Bits(0, 32),
+                            other => panic!("fn OpVariable pointee {other:?}"),
+                        };
+                        fn_vars.insert(a[1], init);
+                        locals.insert(a[1], Val::Ptr(Ptr::Local(a[1])));
                     }
                     61 => {
                         let val = match get(&locals, a[2]) {
                             Val::Ptr(Ptr::Var(v, path)) => {
                                 let mut cur = &vars[&v];
                                 for &idx in &path {
-                                    let Val::Comp(parts) = cur else { panic!("load path") };
+                                    let Val::Comp(parts) = cur else {
+                                        panic!("load path")
+                                    };
                                     cur = &parts[idx as usize];
                                 }
                                 cur.clone()
                             }
+                            Val::Ptr(Ptr::Local(v)) => fn_vars[&v].clone(),
                             Val::Ptr(Ptr::Phys(addr)) => {
-                                let Type::Int(w) = types[&a[0]] else { panic!("phys load ty") };
+                                let Type::Int(w) = types[&a[0]] else {
+                                    panic!("phys load ty")
+                                };
                                 let lo = u64::from(env.memory.get(&addr).copied().unwrap_or(0));
                                 if w == 64 {
-                                    let hi = u64::from(env.memory.get(&(addr + 4)).copied().unwrap_or(0));
+                                    let hi = u64::from(
+                                        env.memory.get(&(addr + 4)).copied().unwrap_or(0),
+                                    );
                                     Val::Bits(lo | (hi << 32), 64)
                                 } else {
                                     Val::Bits(lo, w)
@@ -292,14 +321,18 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                         };
                         locals.insert(a[1], val);
                     }
-                    62 => {
-                        let Val::Ptr(Ptr::Phys(addr)) = get(&locals, a[0]) else {
-                            panic!("OpStore phys ptr");
-                        };
-                        let val = get(&locals, a[1]).u64();
-                        let bits = val as u32;
-                        env.memory.insert(addr, bits);
-                    }
+                    62 => match get(&locals, a[0]) {
+                        Val::Ptr(Ptr::Phys(addr)) => {
+                            let val = get(&locals, a[1]).u64();
+                            let bits = val as u32;
+                            env.memory.insert(addr, bits);
+                        }
+                        Val::Ptr(Ptr::Local(v)) => {
+                            let val = get(&locals, a[1]);
+                            fn_vars.insert(v, val);
+                        }
+                        other => panic!("OpStore ptr {other:?}"),
+                    },
                     65 => {
                         let Val::Ptr(Ptr::Var(v, mut path)) = get(&locals, a[2]) else {
                             panic!("OpAccessChain var");
@@ -312,14 +345,18 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                     81 => {
                         let mut val = get(&locals, a[2]);
                         for &idx in &a[3..] {
-                            let Val::Comp(parts) = val else { panic!("extract") };
+                            let Val::Comp(parts) = val else {
+                                panic!("extract")
+                            };
                             val = parts[idx as usize].clone();
                         }
                         locals.insert(a[1], val);
                     }
                     83 => _ = locals.insert(a[1], get(&locals, a[2])),
                     113 => {
-                        let Type::Int(w) = types[&a[0]] else { panic!("uconvert") };
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("uconvert")
+                        };
                         let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
                         locals.insert(a[1], Val::Bits(get(&locals, a[2]).u64() & mask, w));
                     }
@@ -332,50 +369,121 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                         locals.insert(a[1], Val::Bits(get(&locals, a[2]).u64(), w));
                     }
                     128 => {
-                        let Type::Int(w) = types[&a[0]] else { panic!("iadd") };
-                        let sum = get(&locals, a[2]).u64().wrapping_add(get(&locals, a[3]).u64());
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("iadd")
+                        };
+                        let sum = get(&locals, a[2])
+                            .u64()
+                            .wrapping_add(get(&locals, a[3]).u64());
                         let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
                         locals.insert(a[1], Val::Bits(sum & mask, w));
                     }
                     132 => {
-                        let Type::Int(w) = types[&a[0]] else { panic!("imul") };
-                        let product = get(&locals, a[2]).u64().wrapping_mul(get(&locals, a[3]).u64());
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("imul")
+                        };
+                        let product = get(&locals, a[2])
+                            .u64()
+                            .wrapping_mul(get(&locals, a[3]).u64());
                         let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
                         locals.insert(a[1], Val::Bits(product & mask, w));
                     }
                     194 => {
-                        let Type::Int(w) = types[&a[0]] else { panic!("shr") };
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("shr")
+                        };
                         let v = get(&locals, a[2]).u64() >> get(&locals, a[3]).u64();
                         locals.insert(a[1], Val::Bits(v, w));
                     }
-                    165 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).bool() != get(&locals, a[3]).bool())),
-                    166 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).bool() || get(&locals, a[3]).bool())),
-                    167 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).bool() && get(&locals, a[3]).bool())),
+                    165 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).bool() != get(&locals, a[3]).bool()),
+                        )
+                    }
+                    166 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).bool() || get(&locals, a[3]).bool()),
+                        )
+                    }
+                    167 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).bool() && get(&locals, a[3]).bool()),
+                        )
+                    }
                     168 => _ = locals.insert(a[1], Val::Bool(!get(&locals, a[2]).bool())),
                     169 => {
                         let c = get(&locals, a[2]).bool();
-                        let chosen = if c { get(&locals, a[3]) } else { get(&locals, a[4]) };
+                        let chosen = if c {
+                            get(&locals, a[3])
+                        } else {
+                            get(&locals, a[4])
+                        };
                         locals.insert(a[1], chosen);
                     }
-                    170 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).u32() == get(&locals, a[3]).u32())),
-                    171 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).u32() != get(&locals, a[3]).u32())),
-                    172 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).u32() > get(&locals, a[3]).u32())),
-                    174 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).u32() >= get(&locals, a[3]).u32())),
-                    176 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).u32() < get(&locals, a[3]).u32())),
-                    178 => _ = locals.insert(a[1], Val::Bool(get(&locals, a[2]).u32() <= get(&locals, a[3]).u32())),
+                    170 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).u32() == get(&locals, a[3]).u32()),
+                        )
+                    }
+                    171 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).u32() != get(&locals, a[3]).u32()),
+                        )
+                    }
+                    172 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).u32() > get(&locals, a[3]).u32()),
+                        )
+                    }
+                    174 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).u32() >= get(&locals, a[3]).u32()),
+                        )
+                    }
+                    176 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).u32() < get(&locals, a[3]).u32()),
+                        )
+                    }
+                    178 => {
+                        _ = locals.insert(
+                            a[1],
+                            Val::Bool(get(&locals, a[2]).u32() <= get(&locals, a[3]).u32()),
+                        )
+                    }
                     196 => {
-                        let Type::Int(w) = types[&a[0]] else { panic!("shl") };
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("shl")
+                        };
                         let v = get(&locals, a[2]).u64() << get(&locals, a[3]).u64();
                         let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
                         locals.insert(a[1], Val::Bits(v & mask, w));
                     }
                     197 => {
-                        let Type::Int(w) = types[&a[0]] else { panic!("or") };
-                        locals.insert(a[1], Val::Bits(get(&locals, a[2]).u64() | get(&locals, a[3]).u64(), w));
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("or")
+                        };
+                        locals.insert(
+                            a[1],
+                            Val::Bits(get(&locals, a[2]).u64() | get(&locals, a[3]).u64(), w),
+                        );
                     }
                     199 => {
-                        let Type::Int(w) = types[&a[0]] else { panic!("and") };
-                        locals.insert(a[1], Val::Bits(get(&locals, a[2]).u64() & get(&locals, a[3]).u64(), w));
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("and")
+                        };
+                        locals.insert(
+                            a[1],
+                            Val::Bits(get(&locals, a[2]).u64() & get(&locals, a[3]).u64(), w),
+                        );
                     }
                     339 => {
                         let pred = get(&locals, a[3]).bool();
@@ -398,5 +506,15 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
     }
 
     let mut steps = 0usize;
-    call(entry, Vec::new(), &insts, &types, &globals, &mut vars, &funcs, env, &mut steps);
+    call(
+        entry,
+        Vec::new(),
+        &insts,
+        &types,
+        &globals,
+        &mut vars,
+        &funcs,
+        env,
+        &mut steps,
+    );
 }

@@ -376,6 +376,41 @@ impl Writer {
             .collect()
     }
 
+    /// Insert `OpVariable ... Function` instructions at the start of `fn_id`'s
+    /// entry block (immediately after its first `OpLabel`), as SPIR-V requires.
+    pub(super) fn splice_fn_vars(&mut self, fn_id: u32, vars: &[(u32, u32)]) {
+        if vars.is_empty() {
+            return;
+        }
+        let mut at = 5;
+        let mut in_fn = false;
+        let mut insert_at = None;
+        while at < self.words.len() {
+            let word = self.words[at];
+            let len = (word >> 16) as usize;
+            let op = word & 0xFFFF;
+            debug_assert!(len >= 1);
+            if op == OP_FUNCTION && len >= 5 && self.words[at + 2] == fn_id {
+                in_fn = true;
+            } else if in_fn && op == OP_LABEL {
+                insert_at = Some(at + len);
+                break;
+            } else if in_fn && op == OP_FUNCTION_END {
+                break;
+            }
+            at += len;
+        }
+        let pos = insert_at.expect("function entry label for Function OpVariables");
+        let mut extra = Vec::with_capacity(vars.len() * 4);
+        for &(ptr_ty, var_id) in vars {
+            extra.push((4u32 << 16) | OP_VARIABLE);
+            extra.push(ptr_ty);
+            extra.push(var_id);
+            extra.push(STORAGE_FUNCTION);
+        }
+        self.words.splice(pos..pos, extra);
+    }
+
     pub(super) fn finish(mut self) -> Vec<u32> {
         self.words[3] = self.next_id;
         self.words
