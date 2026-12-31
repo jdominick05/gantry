@@ -427,7 +427,11 @@ impl VkHost {
         }
         .limits
         .sparse_address_space_size;
-        let taken = self.sparse_state().reserved_bytes;
+        let empty_range = self.empty_range.as_ref().map_or(0, |range| range.bytes());
+        let taken = self
+            .sparse_state()
+            .reserved_bytes
+            .saturating_add(empty_range);
         if taken.saturating_add(reserved.bytes) > limit {
             self.release_texture(texture);
             return Err(GpuError::OutOfMemory);

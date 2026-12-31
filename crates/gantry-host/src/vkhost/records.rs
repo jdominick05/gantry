@@ -400,6 +400,8 @@ impl VkHost {
                         if storage {
                             record.words[1] |= crate::texture::STORAGE_IMAGE_FLAG;
                         }
+                        record.words[1] |=
+                            self.empty_range.as_ref().map_or(0, |range| range.high());
                         record.words[7] = slot64;
                         record
                     })
