@@ -9,6 +9,8 @@ pub struct Features {
     /// `sparseBinding` and `sparseResidencyImage2D` are enabled and the host's
     /// queue family binds sparse memory: sparse 2D images work.
     pub sparse_textures: bool,
+    /// `sparseResidencyBuffer` is enabled: sparse buffers may have parts without memory.
+    pub sparse_buffers: bool,
     /// `residencyNonResidentStrict`: unbound sparse memory reads zero. The
     /// host reports reserved textures only with both.
     pub residency_non_resident_strict: bool,

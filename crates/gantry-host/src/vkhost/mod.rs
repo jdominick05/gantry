@@ -252,6 +252,7 @@ mod metrics;
 mod pipeline_cache;
 mod pipeline_content;
 use binary_pipelines::PipelineMaker;
+mod empty_range;
 mod pipeline_ops;
 mod pipelines;
 mod placed;
@@ -527,6 +528,8 @@ pub struct VkHost {
     sparse: Mutex<sparse::SparseState>,
     /// The memory type of tile pools, on a device with sparse textures.
     sparse_memory_type: Option<u32>,
+    /// Where a T# points when a shader reads it as a buffer.
+    empty_range: Option<empty_range::EmptyRange>,
     /// Fence registry, split from `submission` (#62).
     fences: RwLock<Fences<Arc<OwnedSemaphore>>>,
     /// (#165) Swapchains, split from `submission` (#62): acquire and present
@@ -816,6 +819,7 @@ impl VkHost {
         // Tile pools take the memory type a sparse image asks for, so reserved
         // textures exist only where such an image and type are found.
         let sparse_memory_type = sparse::memory_type(&context, &allocator);
+        let empty_range = empty_range::EmptyRange::new(&context, v13.max_buffer_size);
         features.sparse_textures =
             sparse_memory_type.is_some() && context.features.residency_non_resident_strict;
         features.view_component_mapping = context
@@ -1059,6 +1063,7 @@ impl VkHost {
             binder,
             sparse: Mutex::new(sparse::SparseState::default()),
             sparse_memory_type,
+            empty_range,
             submission: Mutex::new(Submission {
                 commands: Commands::new(),
                 pending_transitions: Vec::new(),
