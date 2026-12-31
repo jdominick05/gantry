@@ -529,12 +529,24 @@ single aligned fast path — when
 
 - the loaded value reaches an exit of that loop through registers, including
   through partial writes that keep old lanes or bits (vector writes under
-  narrowed `EXEC`, SDWA with `UNUSED_PRESERVE`, 16-bit loads and 16-bit results
-  that keep the other half, `v_writelane_b32`, `s_bitset*`, accumulators
-  including `v_interp_p2_f32`, partial DPP/permlane, and relative VGPR writes);
-  or
+  `EXEC`, SDWA with `UNUSED_PRESERVE`, 16-bit loads including `d16` images with
+  `dmask == 0` and 16-bit results that keep the other half, `v_writelane_b32`,
+  `s_bitset*`, accumulators including `v_interp_p2_f32`, partial DPP/permlane,
+  and relative VGPR writes); or
 - it reaches a store, an atomic or an LDS write in the loop, or decides any
   branch of a loop that has one, as memory is not followed.
+
+A VGPR write counts as a full overwrite only when `EXEC` is provably constant
+all-ones (`-1`), or equals entry `EXEC` (or a saved copy/restore of it) in a
+program where no instruction ever widens `EXEC` beyond entry `EXEC` (tracked
+separately for the low and high 32-bit halves in wave64). Any other write is
+conservatively treated as keeping old lanes. For buffer, global and scalar
+loads a conservative hit only emits an extra `OpAtomicLoad`; for coherent
+`image_load`/`image_sample`/`image_gather` inside a loop it causes a refusal,
+which can hit programs that widen `EXEC` anywhere (such as fragment WQM
+`s_wqm_*` or `s_mov exec, -1`) or copy across wave64 `EXEC` halves and reuse
+the image-load destination register under entry `EXEC` (or another non-constant
+mask) on the way to a loop exit.
 
 Coherent loads outside such loops and all stores (including `glc`/`dlc` stores)
 stay unchanged (word-identical output for programs without a wait loop).

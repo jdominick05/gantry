@@ -1487,6 +1487,157 @@ fn entry_exec_and_saveexec_restore_are_full_overwrites() {
     let bytes: Vec<u8> = wave64_restored.iter().flat_map(|w| w.to_le_bytes()).collect();
     let p64 = build(&bytes, true, 256).expect("wave64 restored EXEC must not be refused");
     assert!(coherent_wait_loads(&p64).expect("wait").is_empty());
+
+    // 5. Standard if/else/merge (`s_and_saveexec_b32` / `s_xor_b32` / `s_or_b32`)
+    //    never widens EXEC, so restored EXEC still counts as a full overwrite.
+    let if_else_merge = [
+        0xBE80_3C6A, // 0: s_and_saveexec_b32 s0, vcc_lo
+        0x897E_007E, // 1: s_xor_b32 exec_lo, exec_lo, s0
+        0x887E_007E, // 2: s_or_b32 exec_lo, exec_lo, s0
+        img[0],      // 3..=4 (L): image_load v0, v1, s[0:7] glc
+        img[1],
+        0x7E00_0302, // 5: v_mov_b32 v0, v2
+        0x7D84_0080, // 6: v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBF87_FFFB, // 7: s_cbranch_vccnz -5 (back to L at word 3)
+        S_ENDPGM,
+    ];
+    let p_merge = build_result(&if_else_merge).expect("if/else/merge restored EXEC");
+    assert!(coherent_wait_loads(&p_merge).expect("wait").is_empty());
+}
+
+#[test]
+fn wave64_cross_half_exec_copy_keeps_old_lanes() {
+    let [w0, w1] = load(true, false);
+    let img: [u32; 2] = [0xF000_3108, 0x0000_0001];
+    let build64 = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build(&bytes, true, 256)
+    };
+
+    // 1. `s_mov_b32 exec_lo, exec_hi` copies high half into low half: must NOT
+    //    treat `exec_lo` as covering all low lanes.
+    let lo_from_hi = [
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        w0,          // 1..=2 (L): buffer_load_dword v0, ... glc
+        w1,
+        0xBEFE_037F, // 3: s_mov_b32 exec_lo, exec_hi
+        0x7E00_0281, // 4: v_mov_b32 v0, 1 (partial on low lanes)
+        0xBEFE_04C1, // 5: s_mov_b64 exec, -1
+        0x7D8A_0081, // 6: v_cmp_ne_u32 vcc, 1, v0
+        0xBF87_FFF9, // 7: s_cbranch_vccnz -7 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build64(&lo_from_hi).expect("wave64 lo_from_hi");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 2. Via saved pair: `s_mov_b64 s[4:5], exec; s_mov_b32 exec_lo, s5`.
+    let via_saved = [
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        w0,          // 1..=2 (L)
+        w1,
+        0xBE84_047E, // 3: s_mov_b64 s[4:5], exec
+        0xBEFE_0305, // 4: s_mov_b32 exec_lo, s5
+        0x7E00_0281, // 5: v_mov_b32 v0, 1
+        0xBEFE_04C1, // 6: s_mov_b64 exec, -1
+        0x7D8A_0081, // 7: v_cmp_ne_u32 vcc, 1, v0
+        0xBF87_FFF8, // 8: s_cbranch_vccnz -8 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build64(&via_saved).expect("wave64 via_saved");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 3. `s_and_b32 exec_lo, exec_lo, exec_hi` narrows `exec_lo`.
+    let and_halves = [
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        w0,          // 1..=2 (L)
+        w1,
+        0x877E_7F7E, // 3: s_and_b32 exec_lo, exec_lo, exec_hi
+        0x7E00_0281, // 4: v_mov_b32 v0, 1
+        0xBEFE_04C1, // 5: s_mov_b64 exec, -1
+        0x7D8A_0081, // 6: v_cmp_ne_u32 vcc, 1, v0
+        0xBF87_FFF9, // 7: s_cbranch_vccnz -7 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build64(&and_halves).expect("wave64 and_halves");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 4. Symmetric: `s_mov_b32 exec_hi, exec_lo` keeps old high lanes.
+    let hi_from_lo = [
+        0x7E02_0280, // 0: v_mov_b32 v1, 0
+        w0,          // 1..=2 (L)
+        w1,
+        0xBEFF_037E, // 3: s_mov_b32 exec_hi, exec_lo
+        0x7E00_0281, // 4: v_mov_b32 v0, 1
+        0xBEFE_04C1, // 5: s_mov_b64 exec, -1
+        0x7D8A_0081, // 6: v_cmp_ne_u32 vcc, 1, v0
+        0xBF87_FFF9, // 7: s_cbranch_vccnz -7 (back to L at word 1)
+        S_ENDPGM,
+    ];
+    let p = build64(&hi_from_lo).expect("wave64 hi_from_lo");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    // 5. Same cross-half copy with a coherent `image_load` is refused.
+    let img_lo_from_hi = [
+        0x7E02_0280,
+        img[0],
+        img[1],
+        0xBEFE_037F,
+        0x7E00_0281,
+        0xBEFE_04C1,
+        0x7D8A_0081,
+        0xBF87_FFF9,
+        S_ENDPGM,
+    ];
+    assert_eq!(build64(&img_lo_from_hi), refused_at(4));
+}
+
+#[test]
+fn widened_exec_prevents_entry_exec_full_overwrite() {
+    let [w0, w1] = load(true, false);
+    let img: [u32; 2] = [0xF000_3108, 0x0000_0001];
+
+    // Fragment WQM pattern: save entry EXEC, widen with `s_wqm_b32`, restore
+    // entry EXEC before `v_mov_b32 v0, 1` (helper lanes keep the loaded flag),
+    // then widen again and test `v0`.
+    let wqm_buf = [
+        0xBE84_037E, // 0: s_mov_b32 s4, exec_lo
+        0xBEFE_097E, // 1: s_wqm_b32 exec_lo, exec_lo
+        w0,          // 2..=3 (L): buffer_load_dword v0, ... glc
+        w1,
+        0xBEFE_0304, // 4: s_mov_b32 exec_lo, s4 (entry EXEC; helper lanes off)
+        0x7E00_0281, // 5: v_mov_b32 v0, 1 (helper lanes keep loaded flag)
+        0xBEFE_097E, // 6: s_wqm_b32 exec_lo, exec_lo
+        0x7D8A_0081, // 7: v_cmp_ne_u32 vcc_lo, 1, v0
+        0xBF87_FFF9, // 8: s_cbranch_vccnz -7 (back to L at word 2)
+        S_ENDPGM,
+    ];
+    let p = build_result(&wqm_buf).expect("wqm buffer wait loop");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
+
+    let wqm_img = [
+        0xBE84_037E,
+        0xBEFE_097E,
+        img[0],
+        img[1],
+        0xBEFE_0304,
+        0x7E00_0281,
+        0xBEFE_097E,
+        0x7D8A_0081,
+        0xBF87_FFF9,
+        S_ENDPGM,
+    ];
+    assert_eq!(build_result(&wqm_img), refused_at(8));
+}
+
+#[test]
+fn d16_image_load_with_dmask_zero_keeps_upper_half() {
+    let [w0, w1] = load(true, false);
+    // `image_load v0, v1, s[0:7] dmask:0x0 dim:2D unorm d16`: decodes as 1
+    // component (one 16-bit half), keeping the upper 16 bits of v0.
+    let img_dmask0_d16: [u32; 2] = [0xF000_1008, 0x8000_0001];
+    let body = [w0, w1, img_dmask0_d16[0], img_dmask0_d16[1], 0x7D84_0080];
+    let p = build_result(&loop_over(&body)).expect("d16 dmask 0");
+    assert_eq!(coherent_wait_loads(&p).expect("wait").len(), 1);
 }
 
 #[test]

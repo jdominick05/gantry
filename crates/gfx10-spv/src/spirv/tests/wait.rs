@@ -793,6 +793,33 @@ fn entry_exec_and_saveexec_restore_keep_word_identity() {
 }
 
 #[test]
+fn widened_exec_wait_loop_emits_acquire_atomic() {
+    // Save entry EXEC, widen EXEC via `s_mov_b32 exec_lo, -1`, load under
+    // widened EXEC, restore entry EXEC for `v_mov_b32 v2, 1`, then widen again
+    // and test `v2`. Because EXEC widens, entry EXEC is not a full overwrite.
+    let mut words = vec![
+        vop1(0x01, 1, INLINE_0),        // 0: v1 = 0
+        sop1(0x03, 4, EXEC_LO),         // 1: s_mov_b32 s4, exec_lo
+        sop1(0x03, EXEC_LO, INLINE_NEG1), // 2: s_mov_b32 exec_lo, -1
+    ];
+    // 3..=4 (L): buffer_load_dword v2, v1, s[0:3], null offen glc
+    words.extend(mubuf(0x0C, 2, 1, 0, NULL, 0, true, true, false));
+    words.extend([
+        sop1(0x03, EXEC_LO, 4),           // 5: s_mov_b32 exec_lo, s4 (entry EXEC)
+        vop1(0x01, 2, INLINE_1),          // 6: v_mov_b32 v2, 1 (partial vs widened EXEC)
+        sop1(0x03, EXEC_LO, INLINE_NEG1), // 7: s_mov_b32 exec_lo, -1
+        vopc(0xC5, INLINE_1, 2),          // 8: v_cmp_ne_u32 vcc_lo, 1, v2
+        sopp(0x07, -7),                   // 9: s_cbranch_vccnz word 3
+        S_ENDPGM,
+    ]);
+    let module = emit_checked_compute("wait_widened_exec", &words, &no_io(), 4, [32, 1, 1]);
+    assert_eq!(
+        atomic_loads(&module.words),
+        vec![(SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE)]
+    );
+}
+
+#[test]
 fn coherent_stores_without_wait_loop_emit_identical_words() {
     let make_writer = |glc: bool, dlc: bool| {
         let mut w = vec![
