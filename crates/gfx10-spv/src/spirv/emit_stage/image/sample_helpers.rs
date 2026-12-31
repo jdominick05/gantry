@@ -158,15 +158,14 @@ impl StageEmit<'_> {
                 sample.function_type,
             ],
         );
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, sample.slot_param]);
+        let raw_slot = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_slot]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
         let word3 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word3]);
-        writer.op(
-            OP_FUNCTION_PARAMETER,
-            &[self.u32_type, sample.sampler_param],
-        );
+        let raw_sampler = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_sampler]);
         let sampler_word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, sampler_word1]);
         let coord = writer.id();
@@ -230,12 +229,17 @@ impl StageEmit<'_> {
         self.emit_null_guard_fn(
             writer,
             ret_ty,
-            sample.slot_param,
+            raw_slot,
             word3,
             None,
-            Some(sample.sampler_param),
+            Some(raw_sampler),
             |s, w| s.emit_zero_ret(w, ret_ty),
             |s, w, _valid_bb, _is_storage| {
+                w.op(OP_COPY_OBJECT, &[s.u32_type, sample.slot_param, raw_slot]);
+                w.op(
+                    OP_COPY_OBJECT,
+                    &[s.u32_type, sample.sampler_param, raw_sampler],
+                );
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
                 let sel = w.id();
                 w.op(
@@ -327,12 +331,14 @@ impl StageEmit<'_> {
                 site.function_type,
             ],
         );
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, site.slot_param]);
+        let raw_slot = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_slot]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
         let word3 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word3]);
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, site.sampler_param]);
+        let raw_sampler = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_sampler]);
         let sampler_word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, sampler_word1]);
         let dir = writer.id();
@@ -382,12 +388,17 @@ impl StageEmit<'_> {
         self.emit_null_guard_fn(
             writer,
             ret_ty,
-            site.slot_param,
+            raw_slot,
             word3,
             None,
-            Some(site.sampler_param),
+            Some(raw_sampler),
             |s, w| s.emit_zero_ret(w, ret_ty),
             |s, w, _valid_bb, _is_storage| {
+                w.op(OP_COPY_OBJECT, &[s.u32_type, site.slot_param, raw_slot]);
+                w.op(
+                    OP_COPY_OBJECT,
+                    &[s.u32_type, site.sampler_param, raw_sampler],
+                );
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
                 let arr_bb = w.id();
                 let cube_bb = w.id();

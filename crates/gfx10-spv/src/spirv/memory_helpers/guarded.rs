@@ -318,7 +318,8 @@ pub(in crate::spirv) fn image_store_helper(
         OP_FUNCTION,
         &[void_type, function, fn_control, function_type],
     );
-    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, slot_param]);
+    let raw_slot = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, raw_slot]);
     let coord = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[coord_type, coord]);
     let texel = writer.id();
@@ -334,6 +335,7 @@ pub(in crate::spirv) fn image_store_helper(
     writer.op(OP_BRANCH_CONDITIONAL, &[allowed, store, merge]);
 
     writer.op(OP_LABEL, &[store]);
+    writer.op(OP_COPY_OBJECT, &[u32_type, slot_param, raw_slot]);
     let element = writer.id();
     writer.op(
         OP_ACCESS_CHAIN,
@@ -377,7 +379,8 @@ pub(in crate::spirv) fn image_atomic_helper(
         OP_FUNCTION,
         &[val_type, function, fn_control, function_type],
     );
-    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, slot_param]);
+    let raw_slot = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u32_type, raw_slot]);
     let coord = writer.id();
     writer.op(OP_FUNCTION_PARAMETER, &[coord_type, coord]);
     let value = writer.id();
@@ -398,6 +401,7 @@ pub(in crate::spirv) fn image_atomic_helper(
     writer.op(OP_BRANCH_CONDITIONAL, &[allowed, operate, merge]);
 
     writer.op(OP_LABEL, &[operate]);
+    writer.op(OP_COPY_OBJECT, &[u32_type, slot_param, raw_slot]);
     writer.op(
         OP_ACCESS_CHAIN,
         &[element_ptr, element_id, variable, slot_param],

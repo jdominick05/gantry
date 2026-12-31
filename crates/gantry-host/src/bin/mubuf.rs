@@ -82,7 +82,7 @@ const EDGE_WORDS: usize = 1088;
 const EDGE_BYTES: usize = EDGE_WORDS * 4;
 const PAGE_OFFSET: u64 = 4092;
 const DESCRIPTOR_BYTES: usize = 7 * 16;
-const JUNK_WORD: u32 = 0xDEAD_BEEF;
+const JUNK_WORD: u32 = 0x3EAD_BEEF;
 
 /// The in-bounds reads and the defined zero/drop cases in program order:
 /// `table[0]`, `table[1]`, `table[2..4)`, `table[5..9)`, `table[15]`; then the

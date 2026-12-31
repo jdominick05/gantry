@@ -239,7 +239,14 @@ impl StageEmit<'_> {
             return self.uses_exec
                 && inst
                     .read(Reg::S(crate::ir::EXEC))
-                    .is_some_and(|v| self.wqm.exact.contains(&v));
+                    .is_some_and(|v| self.wqm.exact.contains(&v))
+                && exec_is_all_active(
+                    self.program,
+                    inst,
+                    self.uses_exec,
+                    self.all_active,
+                    self.hi_all_active,
+                );
         }
         exec_is_all_active(
             self.program,
@@ -279,16 +286,20 @@ impl StageEmit<'_> {
     }
 
     /// Gate descriptor slot arguments on EXEC before calling an image helper:
-    /// - When EXEC is provably all-ones (or exact WQM in Fragment), emit
-    ///   nothing extra.
+    /// - When EXEC is provably all-ones (or exact all-active WQM in Fragment),
+    ///   emit nothing extra.
     /// - When the descriptor(s) are wave-uniform and the module already has
-    ///   subgroup ballot, gate with wave-uniform `wave_any_active(exec)`:
-    ///   keeps the sample dynamically uniform (no driver waterfall), preserves
-    ///   implicit-LOD quad derivatives when a quad has an off lane, and zeroes
-    ///   the slots for an empty wave (`EXEC == 0`).
+    ///   subgroup ballot, gate with wave-uniform `wave_any_active_for_exec`
+    ///   (which ORs across quads in Fragment for `Unsafe` masks so helper
+    ///   lanes inside a covered quad keep their reads, while zeroing slots on
+    ///   an empty wave).
     /// - For lane-local Fragment implicit-LOD with uniform descriptors, leave
-    ///   the uniform slots untouched to preserve quad derivatives (the helper's
-    ///   upper-bound and T# word-3 checks still guard descriptor access).
+    ///   the uniform slots untouched to preserve uniformity and quad
+    ///   derivatives (no `v_readfirstlane` / ballot can taint the descriptor).
+    /// - For Fragment implicit-LOD with lane-varying descriptors
+    ///   (`HelperLanePolicy::Approximate`), gate with quad-uniform `quad_any`
+    ///   so covered quads keep all 4 lanes together for implicit derivatives
+    ///   while inactive quads never index a garbage descriptor.
     /// - Otherwise emit per-lane `OpSelect(exec, slot, 0)` (and on
     ///   `sampler_slot`).
     #[allow(clippy::too_many_arguments)]
@@ -313,14 +324,22 @@ impl StageEmit<'_> {
         let offset = inst.machine.offset;
         let uniform_desc = self.image_operand_is_uniform(site, inst, rsrc, false)
             && sampler.is_none_or(|s| self.image_operand_is_uniform(site, inst, s, true));
+        let exec_lo = inst.read(Reg::S(crate::ir::EXEC));
+        let exec_hi = self
+            .program
+            .wave64
+            .then(|| inst.read(Reg::S(crate::ir::EXEC + 1)))
+            .flatten();
         let gate = if uniform_desc {
             if self.uses_subgroup_ballot {
-                Some(self.wave_any_active(writer, exec_bool, offset)?)
+                Some(self.wave_any_active_for_exec(writer, exec_lo, exec_hi, exec_bool, offset)?)
             } else if use_implicit {
                 None
             } else {
                 Some(exec_bool)
             }
+        } else if use_implicit && self.stage == Stage::Fragment {
+            Some(self.quad_any(writer, exec_bool, offset)?)
         } else {
             Some(exec_bool)
         };

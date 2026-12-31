@@ -415,7 +415,8 @@ impl StageEmit<'_> {
                 helper.function_type,
             ],
         );
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
+        let raw_slot = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_slot]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
         let word3 = writer.id();
@@ -426,12 +427,13 @@ impl StageEmit<'_> {
         self.emit_null_guard_fn(
             writer,
             u4,
-            helper.slot_param,
+            raw_slot,
             word3,
             helper.storage.map(|_| word1),
             None,
             |_, _| Ok(u4_zero),
             |s, w, _valid_bb, is_storage| {
+                w.op(OP_COPY_OBJECT, &[s.u32_type, helper.slot_param, raw_slot]);
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
 
                 let emit_sampled = |w: &mut Writer| -> (u32, u32) {
@@ -625,7 +627,8 @@ impl StageEmit<'_> {
                 helper.function_type,
             ],
         );
-        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
+        let raw_slot = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, raw_slot]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
         let word3 = writer.id();
@@ -638,12 +641,13 @@ impl StageEmit<'_> {
         self.emit_null_guard_fn(
             writer,
             u4,
-            helper.slot_param,
+            raw_slot,
             word3,
             helper.storage.map(|_| word1),
             None,
             |_, _| Ok(u4_zero),
             |s, w, _valid_bb, is_storage| {
+                w.op(OP_COPY_OBJECT, &[s.u32_type, helper.slot_param, raw_slot]);
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
 
                 let emit_sampled = |s: &Self, w: &mut Writer| -> (u32, u32) {

@@ -870,13 +870,13 @@ fn s_buffer_load_in_waterfall_empty_wave_returns_zero_without_reading() {
     );
 }
 
-/// Every V# buffer path (`s_buffer_load_dword*`, raw & structured
-/// `buffer_load*`, `buffer_store*`, `buffer_atomic_*` with `glc=1`/`glc=0`,
-/// static `tbuffer_{load,store}_format_*`, and runtime
-/// `buffer_{load,store}_format_*`) treats a descriptor whose `word3[31:30] != 0`
-/// (e.g. a T# record holding a small image slot like `0x1f34` or `0xdc` in word 0)
-/// as unbound: loads and returning atomics give 0, stores and atomics do not
-/// touch memory near address 0, and real V# bounds checks are unchanged.
+/// Every vector V# buffer path (raw & structured `buffer_load*`,
+/// `buffer_store*`, `buffer_atomic_*` with `glc=1`/`glc=0`, static
+/// `tbuffer_{load,store}_format_*`, and runtime `buffer_{load,store}_format_*`)
+/// treats a descriptor whose `word3[31:30] != 0` (e.g. a T# record holding a
+/// small image slot like `0x1f34` or `0xdc` in word 0) as unbound: loads and
+/// returning atomics give 0, stores and atomics do not touch memory near
+/// address 0, and real V# bounds checks are unchanged.
 #[test]
 fn vsharp_type_guard_rejects_tsharp_across_all_buffer_paths() {
     const TABLE: u64 = 0x0000_0002_0000_0000;
@@ -903,26 +903,19 @@ fn vsharp_type_guard_rejects_tsharp_across_all_buffer_paths() {
         ]
     };
 
-    // 1. Loads across every V# family:
-    //    s_buffer_load_dword, s_buffer_load_dwordx4,
+    // 1. Loads across every vector V# family:
     //    buffer_load_dword (raw/offen & structured/idxen), buffer_load_ubyte,
     //    tbuffer_load_format_x, buffer_load_format_xyzw.
     let mut load_w = vec![
         0x7E00_0280u32, // v0 = 0 (OUT byte offset)
         0x7E02_0280,    // v1 = 0 (addr/index)
-        0xF420_0200,    // s_buffer_load_dword s8, s[0:3], null
-        0xFA00_0000,
-        0xF428_0300, // s_buffer_load_dwordx4 s[12:15], s[0:3], null
-        0xFA00_0000,
     ];
     load_w.extend(mubuf(0x00C, 4, 1, true, false, false)); // buffer_load_dword offen
     load_w.extend(mubuf(0x00C, 5, 1, false, true, false)); // buffer_load_dword idxen
     load_w.extend(mubuf(0x008, 6, 1, true, false, false)); // buffer_load_ubyte
     load_w.extend(mtbuf(0, 7, 1)); // tbuffer_load_format_x
     load_w.extend(mubuf(0x003, 8, 1, true, false, false)); // buffer_load_format_xyzw
-    load_w.push(0x7E04_0208); // v2 = s8
-    load_w.push(0x7E06_020C); // v3 = s12
-    for (slot, vreg) in [2u32, 3, 4, 5, 6, 7, 8, 9, 10, 11].iter().enumerate() {
+    for (slot, vreg) in [4u32, 5, 6, 7, 8, 9, 10, 11].iter().enumerate() {
         load_w.extend(out_store(*vreg, 4 * slot as u32));
     }
     load_w.push(S_ENDPGM);
@@ -943,7 +936,7 @@ fn vsharp_type_guard_rejects_tsharp_across_all_buffer_paths() {
     };
 
     // T# records (TYPE = 2, 3, and 1; including DST_SEL = 1111 = 0x249):
-    // every load path must return 0 and never touch memory at T_SLOT_A / T_SLOT_B.
+    // every vector load path must return 0 and never touch memory at T_SLOT_A / T_SLOT_B.
     for (slot, word3) in [
         (T_SLOT_A, T_WORD3_2D),                       // TYPE = 2 (2D T#)
         (T_SLOT_B, 0xD000_0FAC),                      // TYPE = 3 (Cube T#)
@@ -953,8 +946,8 @@ fn vsharp_type_guard_rejects_tsharp_across_all_buffer_paths() {
         let mut mem = make_mem();
         let push = [slot, 0, 0x100, word3, OUT as u32, (OUT >> 32) as u32];
         eval_spirv(&load_mod.words, &push, &mut mem);
-        let got: Vec<u32> = (0..10u64).map(|i| mem[&(OUT + 4 * i)]).collect();
-        assert_eq!(got, vec![0; 10], "T# slot={slot:#x} word3={word3:#x}");
+        let got: Vec<u32> = (0..8u64).map(|i| mem[&(OUT + 4 * i)]).collect();
+        assert_eq!(got, vec![0; 8], "T# slot={slot:#x} word3={word3:#x}");
     }
 
     // Real V# (TYPE = 0, FORMAT = 32_UINT, DST_SEL = XYZW) still loads in-bounds
@@ -970,10 +963,10 @@ fn vsharp_type_guard_rejects_tsharp_across_all_buffer_paths() {
             (OUT >> 32) as u32,
         ];
         eval_spirv(&load_mod.words, &push, &mut mem);
-        let got: Vec<u32> = (0..10u64).map(|i| mem[&(OUT + 4 * i)]).collect();
+        let got: Vec<u32> = (0..8u64).map(|i| mem[&(OUT + 4 * i)]).collect();
         assert_eq!(
             got,
-            vec![1000, 1000, 1000, 1000, 1000 & 0xFF, 1000, 1000, 0, 0, 0]
+            vec![1000, 1000, 1000 & 0xFF, 1000, 1000, 0, 0, 0]
         );
 
         let mut mem_oob = make_mem();
@@ -986,8 +979,8 @@ fn vsharp_type_guard_rejects_tsharp_across_all_buffer_paths() {
             (OUT >> 32) as u32,
         ];
         eval_spirv(&load_mod.words, &push_oob, &mut mem_oob);
-        let got_oob: Vec<u32> = (0..10u64).map(|i| mem_oob[&(OUT + 4 * i)]).collect();
-        assert_eq!(got_oob, vec![0; 10], "real V# OOB bounds unchanged");
+        let got_oob: Vec<u32> = (0..8u64).map(|i| mem_oob[&(OUT + 4 * i)]).collect();
+        assert_eq!(got_oob, vec![0; 8], "real V# OOB bounds unchanged");
     }
 
     // 2. Stores & atomics across every V# family:
@@ -1057,60 +1050,33 @@ fn vsharp_type_guard_rejects_tsharp_across_all_buffer_paths() {
     }
 }
 
-/// Constant `word3` folds the V# type check away at compile time (both valid
-/// `TYPE == 0` and invalid `TYPE != 0`), and a V# from root arguments with no
-/// word 3 (3-SGPR push or partial `SgprBinding::Descriptor`) is not tested.
+/// Constant `word3` folds the vector V# type check away at compile time
+/// (`buffer_load_dword`, `buffer_load_format_x`, `buffer_store_format_x`), and
+/// `s_buffer_load_dword*` never checks word 3 (even with dynamic or missing
+/// word 3, matching RDNA2 SMEM hardware).
 #[test]
 fn vsharp_constant_word3_folds_and_root_without_word3_skips_test() {
     const TABLE: u64 = 0x0000_0002_0000_0000;
     const OUT: u64 = 0x0000_0003_0000_0000;
 
-    // 1. Constant word3 = 0 on s_buffer_load_dword: folds away completely —
-    //    no `0x4000_0000` constant and no type compare emitted.
-    let w_const_ok = [
-        0xBE83_0380u32, // s_mov_b32 s3, 0 (constant TYPE == 0)
-        0xF420_0200,    // s_buffer_load_dword s8, s[0:3], null
-        0xFA00_0000,
-        0x7E00_0280,
-        0x7E02_0208,
-        0xDC70_8000,
-        0x0004_0100,
-        S_ENDPGM,
-    ];
-    let m_ok = emit_compute(&build(&w_const_ok, false), &no_io(), 6, [1, 1, 1]).expect("emit");
-    dump_module("vsharp_const_word3_ok", &m_ok.words);
-    let insts_ok = instructions(&m_ok.words);
-    let u32_ty = type_32(&insts_ok, 21);
-    assert!(
-        !insts_ok.iter().any(|(op, a)| *op == OP_CONSTANT
-            && a[0] == u32_ty
-            && a[2] == 0x4000_0000),
-        "constant word3=0 must not declare 0x4000_0000 type limit"
-    );
-    let mut mem = BTreeMap::from([(TABLE, 0x1234_5678u32)]);
-    eval_spirv(
-        &m_ok.words,
-        &[TABLE as u32, (TABLE >> 32) as u32, 16, 0x9000_0FAC, OUT as u32, (OUT >> 32) as u32],
-        &mut mem,
-    );
-    assert_eq!(mem[&OUT], 0x1234_5678);
-
-    // 2. Constant T# word3 = 0x9000_0FAC on s_buffer_load_dword and buffer_load_dword:
-    //    s_buffer_load folds away to constant 0 with zero buffer_load calls, and
-    //    buffer_load skips mubuf_bounds and returns 0 without reading memory.
+    // 1. Constant T# word3 = 0x9000_0FAC on buffer_load_dword,
+    //    buffer_load_format_x, and buffer_store_format_x: folds away
+    //    mubuf_bounds and rt_load_fn completely without touching memory.
     let w_const_bad = [
         0xBE83_03FFu32,
-        T_WORD3_2D, // s_mov_b32 s3, 0x9000_0FAC (constant T# TYPE == 2)
-        0xF420_0200,
-        0xFA00_0000, // s_buffer_load_dword s8, s[0:3], null
+        0x9001_4FAC, // s_mov_b32 s3, 0x9001_4FAC (constant T# TYPE == 2, 32_UINT)
         0x7E00_0280, // v0 = 0
+        0x7E10_0287, // v8 = 7
         0xE030_1000, // buffer_load_dword v4, v0, s[0:3], null offen
         0x7D00_0400,
-        0x7E02_0208, // v1 = s8
+        0xE000_1000, // buffer_load_format_x v5, v0, s[0:3], null offen
+        0x7D00_0500,
+        0xE010_1000, // buffer_store_format_x v8, v0, s[0:3], null offen
+        0x7D00_0800,
         0xDC70_8000,
-        0x0004_0100, // OUT[0] = s8
+        0x0004_0400, // OUT[0] = v4
         0xDC70_8004,
-        0x0004_0400, // OUT[1] = v4
+        0x0004_0500, // OUT[1] = v5
         S_ENDPGM,
     ];
     let m_bad = emit_compute(&build(&w_const_bad, false), &no_io(), 6, [1, 1, 1]).expect("emit");
@@ -1123,14 +1089,15 @@ fn vsharp_constant_word3_folds_and_root_without_word3_skips_test() {
             .any(|(op, a)| *op == OP_FN_CALL && a[0] == bool_ty),
         "constant T# word3 must fold mubuf_bounds away without calling it"
     );
-    // Only the 1 guarded_load call for buffer_load_dword (with `false`); 0 calls for s_buffer_load!
+    // Only the 1 guarded_load call for buffer_load_dword (with `false`);
+    // buffer_load_format_x and buffer_store_format_x fold away with 0 calls!
     assert_eq!(
         entry_bad
             .iter()
             .filter(|(op, _)| *op == OP_FN_CALL)
             .count(),
         1,
-        "constant T# word3 must fold s_buffer_load away with no buffer_load call"
+        "constant T# word3 must fold buffer_load_format_x and buffer_store_format_x away"
     );
     let mut mem_bad = BTreeMap::from([(TABLE, 0xCAFE_BABEu32)]);
     eval_spirv(
@@ -1138,10 +1105,11 @@ fn vsharp_constant_word3_folds_and_root_without_word3_skips_test() {
         &[TABLE as u32, (TABLE >> 32) as u32, 16, 0, OUT as u32, (OUT >> 32) as u32],
         &mut mem_bad,
     );
+    assert_eq!(mem_bad[&TABLE], 0xCAFE_BABE, "folded store must not write");
     assert_eq!(mem_bad[&OUT], 0);
     assert_eq!(mem_bad[&(OUT + 4)], 0);
 
-    // 3. Root-argument V# without word 3 (RootBlock binding only dwords 0..2 of
+    // 2. Root-argument V# without word 3 (RootBlock binding only dwords 0..2 of
     //    RootShape::Descriptor): emits no 0x4000_0000 test and loads normally.
     let w_root3 = [
         0xF420_0200u32, // s_buffer_load_dword s8, s[0:3], null (s3 unbound!)
@@ -1171,7 +1139,7 @@ fn vsharp_constant_word3_folds_and_root_without_word3_skips_test() {
         !insts_r3.iter().any(|(op, a)| *op == OP_CONSTANT
             && a[0] == u32_r3
             && a[2] == 0x4000_0000),
-        "root V# without word 3 must not emit word 3 type test"
+        "s_buffer_load must never emit 0x4000_0000 word-3 type limit"
     );
     let mut mem_r3 = BTreeMap::from([(TABLE, 0x7788_99AAu32)]);
     eval_spirv(
@@ -1180,4 +1148,610 @@ fn vsharp_constant_word3_folds_and_root_without_word3_skips_test() {
         &mut mem_r3,
     );
     assert_eq!(mem_r3[&OUT], 0x7788_99AA);
+}
+
+/// No `OpFunctionParameter` in any image helper (`image_load`, `image_load_mip`,
+/// `image_sample_lz` 2D & Cube, `image_gather4_lz`, `image_get_lod`,
+/// `image_get_resinfo` 2D & Cube, `image_store`, `image_atomic_add`,
+/// `image_atomic_inc` CAS) may be decorated `NonUniform` (lavapipe crashes on
+/// `SpvDecorationNonUniform` on function parameters). Instead, the helper's
+/// `OpAccessChain` indexes a `NonUniform`-decorated `OpCopyObject` inside the
+/// helper body.
+#[test]
+fn no_function_parameter_is_decorated_non_uniform() {
+    const OP_FUNCTION_PARAMETER: u32 = 55;
+    const OP_DECORATE: u32 = 71;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_VARIABLE: u32 = 59;
+    const DECORATION_NON_UNIFORM: u32 = 5300;
+    const STORAGE_UNIFORM_CONSTANT: u32 = 0;
+
+    let assert_no_param_nonuniform = |label: &str, words: &[u32]| {
+        let insts = instructions(words);
+        let params: std::collections::HashSet<u32> = insts
+            .iter()
+            .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
+            .map(|(_, a)| a[1])
+            .collect();
+        let non_uniform: std::collections::HashSet<u32> = insts
+            .iter()
+            .filter(|(op, a)| *op == OP_DECORATE && a.get(1) == Some(&DECORATION_NON_UNIFORM))
+            .map(|(_, a)| a[0])
+            .collect();
+        for &p in &params {
+            assert!(
+                !non_uniform.contains(&p),
+                "{label}: OpFunctionParameter %{p} must not be decorated NonUniform"
+            );
+        }
+        let desc_vars: std::collections::HashSet<u32> = insts
+            .iter()
+            .filter(|(op, a)| *op == OP_VARIABLE && a.get(2) == Some(&STORAGE_UNIFORM_CONSTANT))
+            .map(|(_, a)| a[1])
+            .collect();
+        assert!(!desc_vars.is_empty(), "{label}: expected descriptor array variable");
+        for (op, a) in &insts {
+            if *op == OP_ACCESS_CHAIN && desc_vars.contains(&a[2]) {
+                assert!(
+                    non_uniform.contains(&a[3]),
+                    "{label}: descriptor access index %{} must still be NonUniform",
+                    a[3]
+                );
+            }
+        }
+    };
+
+    let (root, bindings) = push_constants_root(16);
+    let cases: &[(&str, Vec<u32>)] = &[
+        (
+            "image_load_2d",
+            vec![
+                0x7E02_0280,
+                0x7E04_0280,
+                mimg_w0(0x000, 1, 0xF, true, false),
+                mimg_w1(4, 1, 0, None),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_load_mip_2d",
+            vec![
+                0x7E02_0280,
+                0x7E04_0280,
+                0x7E06_0280,
+                mimg_w0(0x001, 1, 0xF, true, false),
+                mimg_w1(4, 1, 0, None),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_sample_lz_2d",
+            vec![
+                0x7E02_0280,
+                0x7E04_0280,
+                mimg_w0(0x027, 1, 0xF, false, false),
+                mimg_w1(4, 1, 0, Some(8)),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_sample_lz_cube",
+            vec![
+                0x7E02_02F2,
+                0x7E04_0280,
+                0x7E06_0280,
+                mimg_w0(0x027, 3, 0xF, false, false),
+                mimg_w1(4, 1, 0, Some(8)),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_gather4_lz_2d",
+            vec![
+                0x7E02_0280,
+                0x7E04_0280,
+                mimg_w0(0x047, 1, 0x1, false, false),
+                mimg_w1(4, 1, 0, Some(8)),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_get_resinfo_2d",
+            vec![
+                0x7E02_0280,
+                mimg_w0(0x00E, 1, 0xF, false, false),
+                mimg_w1(4, 1, 0, None),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_get_resinfo_cube",
+            vec![
+                0x7E02_0280,
+                mimg_w0(0x00E, 3, 0xF, false, false),
+                mimg_w1(4, 1, 0, None),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_store_2d",
+            vec![
+                0x7E02_0280,
+                0x7E04_0280,
+                0x7E08_0280,
+                0x7E0A_0280,
+                0x7E0C_0280,
+                0x7E0E_0280,
+                mimg_w0(0x008, 1, 0xF, true, false),
+                mimg_w1(4, 1, 0, None),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_atomic_add_2d",
+            vec![
+                0x7E02_0280,
+                0x7E04_0280,
+                0x7E08_0281,
+                mimg_w0(0x011, 1, 0x1, true, true),
+                mimg_w1(4, 1, 0, None),
+                S_ENDPGM,
+            ],
+        ),
+        (
+            "image_atomic_inc_cas_2d",
+            vec![
+                0x7E02_0280,
+                0x7E04_0280,
+                0x7E08_0285,
+                mimg_w0(0x01B, 1, 0x1, true, true),
+                mimg_w1(4, 1, 0, None),
+                S_ENDPGM,
+            ],
+        ),
+    ];
+    for (label, words) in cases {
+        let m = emit_compute_root(&build(words, false), &no_io(), &root, &bindings, [1, 1, 1], 0)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_no_param_nonuniform(label, &m.words);
+    }
+}
+
+/// Scalar `s_buffer_load_dword*` ignores word 3 (including `0xDEAD_BEEF`,
+/// T# word 3, and stale `Ty::Bool` masks in `s[base+3]`) and executes normally
+/// when `EXEC == 0`, UNLESS its words 0..2 or `soffset` came from a
+/// `v_readfirstlane_b32` whose own `EXEC` was zero.
+#[test]
+fn s_buffer_load_ignores_word3_and_exec_zero_unless_from_empty_readfirstlane() {
+    const HEAP: u64 = 0x0000_0001_0000_1000;
+    const DATA: u64 = 0x0000_0003_0000_3000;
+    const OUT: u64 = 0x0000_0004_0000_4000;
+
+    // 1. Stale `Ty::Bool` EXEC mask in s3 + arbitrary `0xDEAD_BEEF` / T# word3:
+    //    must compile cleanly (no "raw mask read") and read DATA.
+    let w_stale_mask = [
+        0xBE82_047Eu32, // s_mov_b64 s[2:3], exec (s3 is now Ty::Bool!)
+        0xBE82_0390,    // s_mov_b32 s2, 16 (NUM_RECORDS = 16; s3 stays Ty::Bool!)
+        0xF420_0200,    // s_buffer_load_dword s8, s[0:3], null
+        0xFA00_0000,
+        0x7E00_0280,
+        0x7E02_0208,
+        0xDC70_8000,
+        0x0004_0100,
+        S_ENDPGM,
+    ];
+    let m_stale =
+        emit_compute(&build(&w_stale_mask, false), &no_io(), 6, [1, 1, 1]).expect("stale mask");
+    let mut mem_stale = BTreeMap::from([(DATA, 0x1357_9BDFu32)]);
+    eval_spirv(
+        &m_stale.words,
+        &[DATA as u32, (DATA >> 32) as u32, 16, 0xDEAD_BEEF, OUT as u32, (OUT >> 32) as u32],
+        &mut mem_stale,
+    );
+    assert_eq!(mem_stale[&OUT], 0x1357_9BDF);
+
+    let root = RootBlock::layout(
+        &[
+            RootShape::Heap(HeapKind::Resource),
+            RootShape::Constants(1),
+            RootShape::Descriptor,
+        ],
+        false,
+    )
+    .expect("root");
+    let mut bindings = vec![
+        (8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
+        (16, SgprBinding::Constant { field: 1, dword: 0 }),
+    ];
+    bindings.extend((0..4).map(|d| (40 + d as u8, SgprBinding::Descriptor { field: 2, dword: d })));
+
+    // 2. `v_readlane_b32` ignores EXEC on RDNA2, and `s_buffer_load_dword`
+    //    ignores EXEC: narrowing EXEC to 0 before `s_buffer_load_dword` must
+    //    NOT zero the scalar load!
+    let w_readlane = vec![
+        0xBE89_0380, // s_mov_b32 s9, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD760_0006, // v_readlane_b32 s6, v1, 0
+        (128 << 9) | 257,
+        0x8F07_8506, // s_lshl_b32 s7, s6, 5
+        0xF408_0604, // s_load_dwordx4 s[24:27], s[8:9], s7
+        7 << 25,
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0x7DA8_0080, // v_cmpx_gt_u32 exec, 0, v0 (EXEC == 0!)
+        0xF420_070C, // s_buffer_load_dword s28, s[24:27], null (runs with EXEC == 0!)
+        0xFA00_0000,
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        0x7E08_021C, // v_mov_b32 v4, s28
+        0x3410_0082, // v_lshlrev_b32 v8, 2, v0
+        0xE070_1000, // buffer_store_dword v4, v8, s[40:43], null offen
+        0x7D0A_0408,
+        S_ENDPGM,
+    ];
+    let p_rl = build(&w_readlane, false);
+    let m_rl = emit_compute_root(&p_rl, &thread_id_io(&p_rl), &root, &bindings, [32, 1, 1], 0)
+        .expect("readlane exec=0");
+    let mut mem_rl = BTreeMap::new();
+    for (i, &word) in [DATA as u32, (DATA >> 32) as u32, 16, 0xDEAD_BEEF].iter().enumerate() {
+        mem_rl.insert(HEAP + 4 * i as u64, word);
+    }
+    mem_rl.insert(DATA, 0xCAFE_BABE);
+    let push = vec![
+        HEAP as u32,
+        (HEAP >> 32) as u32,
+        64,
+        0,
+        16,
+        OUT as u32,
+        (OUT >> 32) as u32,
+        256,
+        0,
+    ];
+    let mut imgs = WaveImages::default();
+    eval_spirv_wave_images(&m_rl.words, &push, 32, &mut mem_rl, &mut imgs);
+    assert_eq!(
+        mem_rl[&OUT], 0xCAFE_BABE,
+        "v_readlane_b32 + s_buffer_load under EXEC==0 must not be zeroed"
+    );
+
+    // 3. `v_readfirstlane_b32` runs while EXEC is nonzero (`v0 < 16`), THEN
+    //    EXEC is narrowed to 0 before `s_buffer_load_dword`: the gate must
+    //    test the `v_readfirstlane_b32` site's EXEC (nonzero), NOT the
+    //    `s_buffer_load_dword` site's EXEC (zero), so it returns 0xCAFE_BABE!
+    let w_rf_then_zero = vec![
+        0xBE89_0380, // s_mov_b32 s9, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0x7DA8_0010, // v_cmpx_gt_u32 exec, s16, v0 (half-active: 16 lanes on!)
+        0x7E0C_0501, // v_readfirstlane_b32 s6, v1 (EXEC nonzero here!)
+        0x8F07_8506, // s_lshl_b32 s7, s6, 5
+        0xF408_0604, // s_load_dwordx4 s[24:27], s[8:9], s7
+        7 << 25,
+        0x7DA8_0080, // v_cmpx_gt_u32 exec, 0, v0 (EXEC == 0 now!)
+        0xF420_070C, // s_buffer_load_dword s28, s[24:27], null
+        0xFA00_0000,
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        0x7E08_021C, // v_mov_b32 v4, s28
+        0x3410_0082, // v_lshlrev_b32 v8, 2, v0
+        0xE070_1000, // buffer_store_dword v4, v8, s[40:43], null offen
+        0x7D0A_0408,
+        S_ENDPGM,
+    ];
+    let p_rf = build(&w_rf_then_zero, false);
+    let m_rf = emit_compute_root(&p_rf, &thread_id_io(&p_rf), &root, &bindings, [32, 1, 1], 0)
+        .expect("rf nonzero then exec=0");
+    let mut mem_rf = BTreeMap::new();
+    for (i, &word) in [DATA as u32, (DATA >> 32) as u32, 16, 0xDEAD_BEEF].iter().enumerate() {
+        mem_rf.insert(HEAP + 4 * i as u64, word);
+    }
+    mem_rf.insert(DATA, 0xCAFE_BABE);
+    eval_spirv_wave_images(&m_rf.words, &push, 32, &mut mem_rf, &mut imgs);
+    assert_eq!(
+        mem_rf[&OUT], 0xCAFE_BABE,
+        "s_buffer_load must gate on v_readfirstlane's EXEC (nonzero), not its own (0)"
+    );
+}
+
+/// Findings 2, 3, and 6:
+/// - Finding 2: Fragment narrowed `EXEC` followed by `s_wqm_b64` must NOT be
+///   treated as all-active; an empty wave must not touch a garbage descriptor.
+/// - Finding 3: Fragment with `uses_subgroup_ballot` and `ExecClass::Unsafe`
+///   must apply `quad_any` before ballot so an active helper lane inside a
+///   covered quad keeps its image read when covered lanes are off.
+/// - Finding 6: Fragment implicit-LOD `image_sample` with lane-varying T# under
+///   `HelperLanePolicy::Approximate` must use `quad_any` (not per-lane EXEC) so
+///   helper lanes stay in `valid_bb` and preserve quad derivatives.
+#[test]
+fn fragment_narrowed_wqm_helper_reads_and_approx_implicit_lod_quad_gate() {
+    const OP_QUAD_SWAP: u32 = 366;
+    const HEAP: u64 = 0x0000_0001_0000_1000;
+
+    let frag_io = |prog: &Program| {
+        let mut inputs = Vec::new();
+        for &(reg, val) in &prog.inputs {
+            if reg == Reg::V(0) {
+                inputs.push((
+                    val,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 0,
+                    },
+                ));
+            } else if reg == Reg::V(1) {
+                inputs.push((
+                    val,
+                    Input::Barycentric {
+                        kind: Barycentric::PerspectiveCenter,
+                        index: 1,
+                    },
+                ));
+            }
+        }
+        Io {
+            inputs,
+            ..Io::default()
+        }
+    };
+
+    // 1. Finding 2: narrow EXEC to 0 (`v_cmpx_gt_f32 -1.0, v4`), then
+    //    `s_wqm_b64 exec, exec` (still 0!), then `v_readfirstlane_b32` +
+    //    `s_load_dwordx8` + `image_load`: must STILL gate the slot and touch
+    //    no descriptor on the empty wave!
+    let mut w2 = vec![
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0xBEFE_0A7E, // s_wqm_b64 exec, exec
+        0xC810_0000, // v_interp_p1_f32 v4, v0, attr0.x
+        0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+        0xBE89_0380, // s_mov_b32 s9, 0
+        0x7E04_0281, // v_mov_b32 v2, 1 (garbage heap record index)
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+    ];
+    for k in 6..10u32 {
+        mov_v_lit(&mut w2, k, 0xDEAD_0000 | k);
+    }
+    w2.extend([
+        0x7C28_08FF, // v_cmpx_gt_f32 exec, -1.0, v4 (all lanes have v4 >= 0 -> EXEC == 0!)
+        (-1.0f32).to_bits(),
+        0xBEFE_0A7E, // s_wqm_b64 exec, exec (still 0, yet in wqm.exact!)
+        0x7E0C_0502, // v_readfirstlane_b32 s6, v2 (falls back to lane 0 -> index 1)
+        0x8F07_8506, // s_lshl_b32 s7, s6, 5
+        0xF40C_0604, // s_load_dwordx8 s[24:31], s[8:9], s7
+        7 << 25,
+        mimg_w0(0x000, 1, 0xF, true, false),
+        mimg_w1(6, 3, 24, None),
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xF800_080F, // exp mrt0 v6, v7, v8, v9 done
+        (9 << 24) | (8 << 16) | (7 << 8) | 6,
+        S_ENDPGM,
+    ]);
+    let root2 = RootBlock::layout(&[RootShape::Heap(HeapKind::Resource)], false).expect("root2");
+    let b2 = [(8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 }))];
+    let p2 = build(&w2, false);
+    let m2 = emit_fragment_root(&p2, &frag_io(&p2), &root2, &b2).expect("finding 2 emit");
+    let e2 = entry_insts(&m2.words);
+    let d2 = entry_defs(&e2);
+    let c2 = e2
+        .iter()
+        .find(|(op, a)| *op == OP_FN_CALL && fn_is_image_helper(&m2.words, a[2]))
+        .expect("finding 2 image call")
+        .1;
+    assert!(
+        matches!(d2.get(&c2[3]), Some(&(OP_SEL, _))),
+        "narrowed s_wqm must still gate image slot"
+    );
+    let mut mem2 = BTreeMap::new();
+    for (i, &word) in [GARBAGE_SLOT, 0, 0, T_WORD3_2D, 0, 0, 0, 0].iter().enumerate() {
+        mem2.insert(HEAP + 32 + 4 * i as u64, word);
+    }
+    let mut imgs2 = WaveImages::default();
+    let lane_in = vec![
+        vec![(30, 0, [0.0f32.to_bits(), 0.0f32.to_bits(), 0, 0])],
+        vec![(30, 0, [0.25f32.to_bits(), 0.25f32.to_bits(), 0, 0])],
+        vec![(30, 0, [0.5f32.to_bits(), 0.5f32.to_bits(), 0, 0])],
+        vec![(30, 0, [0.75f32.to_bits(), 0.75f32.to_bits(), 0, 0])],
+    ];
+    let out2 = eval_spirv_stage_wave_images_with(
+        &m2.words,
+        &[HEAP as u32, (HEAP >> 32) as u32, 64, 0],
+        &mut mem2,
+        &lane_in,
+        &mut imgs2,
+        FragmentSimConfig {
+            helper_mask: 0b1110,
+            exclude_helpers_from_ballot_shuffle: true,
+        },
+    );
+    assert!(imgs2.fetches.is_empty(), "empty narrowed-WQM wave must not fetch");
+    assert_eq!(out2[&(30, 0)][0], 0xDEAD_0006);
+
+    // 2. Finding 3: Fragment with `uses_subgroup_ballot == true` (`s_cbranch_execz`
+    //    on WqmWide), enters WQM, narrows EXEC (`v_cmpx_lt_f32 0.1, v4` so ONLY
+    //    helper lanes 1..3 are active while covered lane 0 is OFF!), runs
+    //    uniform `image_load`, restores WQM, and covered lane 0 reads helper
+    //    lane 1's texel via quad-local `v_mov_b32_dpp quad_perm:[1,1,1,1]`.
+    let (root3, b3) = push_constants_root(16);
+    let mut w3 = vec![
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0xBEFE_0A7E, // s_wqm_b64 exec, exec (WqmWide)
+        0xBF88_0001, // s_cbranch_execz +1 (real branch on WqmWide -> enables ballot without quad_any)
+        0xBF80_0000, // s_nop 0
+        0xC810_0000, // v_interp_p1_f32 v4, v0, attr0.x
+        0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+    ];
+    for k in 6..10u32 {
+        mov_v_lit(&mut w3, k, 0xDEAD_0000 | k);
+    }
+    w3.extend([
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec (save WQM)
+        0x7C22_08FF, // v_cmpx_lt_f32 exec, 0.1, v4 (lane 0 OFF, helpers 1..3 ON -> Unsafe!)
+        0.1f32.to_bits(),
+        mimg_w0(0x000, 1, 0xF, true, false), // image_load v[6:9], v[2:3], s[0:7]
+        mimg_w1(6, 2, 0, None),
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15] (restore WQM)
+        0x7E14_02FA, // v_mov_b32_dpp v10, v6 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf
+        0xFF00_5506,
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xF800_080F, // exp mrt0 v10, v6, v7, v8 done
+        (8 << 24) | (7 << 16) | (6 << 8) | 10,
+        S_ENDPGM,
+    ]);
+    let p3 = build(&w3, false);
+    let m3 = emit_fragment_root(&p3, &frag_io(&p3), &root3, &b3).expect("finding 3 emit");
+    assert!(
+        opcodes(&m3.words).contains(&OP_QUAD_SWAP),
+        "Unsafe fragment image gate must emit quad_any (OpGroupNonUniformQuadSwap)"
+    );
+    let mut push3 = [0u32; 16];
+    push3[0] = 1;
+    push3[3] = T_WORD3_2D;
+    let mut imgs3 = WaveImages::default();
+    imgs3.sampled_2d.insert(1, (1, 1, vec![[0x1234_5678, 0, 0, 0]]));
+    let mut mem3 = BTreeMap::new();
+    let out3 = eval_spirv_stage_wave_images_with(
+        &m3.words,
+        &push3,
+        &mut mem3,
+        &lane_in,
+        &mut imgs3,
+        FragmentSimConfig {
+            helper_mask: 0b1110, // lanes 1..3 are helpers; ONLY helpers are active at image_load!
+            exclude_helpers_from_ballot_shuffle: true,
+        },
+    );
+    assert_eq!(
+        out3[&(30, 0)][0],
+        0x1234_5678,
+        "covered lane 0 must receive helper lane 1's texel via quad_any gate"
+    );
+
+    // 3. Finding 6: Fragment implicit-LOD `image_sample` with lane-varying T#
+    //    under `HelperLanePolicy::Approximate` at `HelperOff` (helpers have
+    //    EXEC=0): must gate with `quad_any`, keeping helper lanes in `valid_bb`
+    //    so quad derivatives still select mip 2 (`333`), not mip 0 (`111`).
+    let mut w6 = vec![
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0xBEFE_0A7E, // s_wqm_b64 exec, exec
+        0xC810_0000, // v_interp_p1_f32 v4, v0, attr0.x
+        0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+        0xC814_0100, // v_interp_p1_f32 v5, v0, attr0.y
+        0xC815_0101, // v_interp_p2_f32 v5, v1, attr0.y
+        0x87FE_0C7E, // s_and_b64 exec, exec, s[12:13] (back to HelperOff: helpers EXEC=0)
+        0xBE86_047E, // s_mov_b64 s[6:7], exec (marks T# s[0:7] lane-varying!)
+    ];
+    for k in 6..10u32 {
+        mov_v_lit(&mut w6, k, 0xDEAD_0000 | k);
+    }
+    w6.extend([
+        mimg_w0(0x020, 1, 0xF, false, false), // image_sample (implicit LOD)
+        mimg_w1(6, 4, 0, Some(8)),
+        0xF800_080F, // exp mrt0 v6, v7, v8, v9 done
+        (9 << 24) | (8 << 16) | (7 << 8) | 6,
+        S_ENDPGM,
+    ]);
+    let p6 = build(&w6, false);
+    let m6 = emit_fragment_root_with_options(
+        &p6,
+        &frag_io(&p6),
+        &root3,
+        &b3,
+        &ParamWidths::default(),
+        EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate),
+    )
+    .expect("finding 6 emit");
+    assert!(
+        opcodes(&m6.words).contains(&OP_QUAD_SWAP),
+        "Approximate implicit-LOD with lane-varying T# must use quad_any"
+    );
+    let mut push6 = [0u32; 16];
+    push6[0] = 1;
+    push6[3] = T_WORD3_2D;
+    push6[8] = 1;
+    let mut imgs6 = WaveImages::default();
+    imgs6.sampled_2d_mips.insert(
+        1,
+        vec![
+            (64, 64, vec![[111, 0, 0, 0]; 64 * 64]),
+            (32, 32, vec![[222, 0, 0, 0]; 32 * 32]),
+            (16, 16, vec![[333, 0, 0, 0]; 16 * 16]),
+        ],
+    );
+    let mut mem6 = BTreeMap::new();
+    let out6 = eval_spirv_stage_wave_images_with(
+        &m6.words,
+        &push6,
+        &mut mem6,
+        &lane_in,
+        &mut imgs6,
+        FragmentSimConfig {
+            helper_mask: 0b1110,
+            exclude_helpers_from_ballot_shuffle: true,
+        },
+    );
+    assert_eq!(
+        out6[&(30, 0)][0],
+        333,
+        "quad_any gate keeps helper lanes in valid_bb so implicit LOD selects mip 2"
+    );
+}
+
+/// Word-level and determinism coverage for image & typed-store paths not in
+/// `epoch.rs`'s `GOLDEN_DIGESTS` (`image_sample_lz`, `image_gather4_lz`,
+/// `image_get_resinfo`, `image_load_mip`, `image_store`, `image_atomic_add`,
+/// `buffer_store_format_x`, and `uses_exec` slot-gated `image_load`).
+#[test]
+fn image_and_typed_store_word_level_and_determinism_coverage() {
+    let (root, bindings) = push_constants_root(16);
+    let w = vec![
+        0x7E02_0280u32, // v1 = 0
+        0x7E04_0280,    // v2 = 0
+        0x7E06_0280,    // v3 = 0
+        0x7E08_0281,    // v4 = 1
+        0x7E0A_0282,    // v5 = 2
+        0x7E0C_0283,    // v6 = 3
+        0x7E0E_0284,    // v7 = 4
+        0xBE90_047E,    // s_mov_b64 s[16:17], exec (keep s[12:15] intact for V#)
+        0x7DA8_0084,    // v_cmpx_gt_u32 exec, 4, v0
+        mimg_w0(0x001, 1, 0xF, true, false), // image_load_mip
+        mimg_w1(8, 1, 0, None),
+        mimg_w0(0x027, 1, 0xF, false, false), // image_sample_lz
+        mimg_w1(12, 1, 0, Some(8)),
+        mimg_w0(0x047, 1, 0x1, false, false), // image_gather4_lz
+        mimg_w1(16, 1, 0, Some(8)),
+        mimg_w0(0x00E, 1, 0xF, false, false), // image_get_resinfo
+        mimg_w1(20, 1, 0, None),
+        mimg_w0(0x008, 1, 0xF, true, false), // image_store
+        mimg_w1(4, 1, 0, None),
+        mimg_w0(0x011, 1, 0x1, true, true), // image_atomic_add
+        mimg_w1(4, 1, 0, None),
+        0xE010_1000, // buffer_store_format_x v4, v1, s[12:15], null offen
+        (u32::from(crate::gfx10::NULL) << 24) | (3 << 16) | (4 << 8) | 1,
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        S_ENDPGM,
+    ];
+    let prog = build(&w, false);
+    let io = thread_id_io(&prog);
+    let m1 = emit_compute_root(&prog, &io, &root, &bindings, [8, 1, 1], 0).expect("emit 1");
+    let m2 = emit_compute_root(&prog, &io, &root, &bindings, [8, 1, 1], 0).expect("emit 2");
+    assert_eq!(m1.words, m2.words, "emitted SPIR-V words must be deterministic");
+    let ops = opcodes(&m1.words);
+    assert!(ops.contains(&OP_ULT), "slot upper-bound OpULessThan present");
+    assert!(ops.contains(&OP_UGE), "T# word3 bit-31 OpUGreaterThanEqual present");
+    assert!(ops.contains(&OP_SEL), "EXEC OpSelect slot gate present");
+    let entry = entry_insts(&m1.words);
+    let defs = entry_defs(&entry);
+    let image_calls: Vec<&[u32]> = entry
+        .iter()
+        .filter(|(op, a)| *op == OP_FN_CALL && fn_is_image_helper(&m1.words, a[2]))
+        .map(|(_, a)| *a)
+        .collect();
+    // 1 load_mip + 1 sample_lz + 1 gather4_lz + 1 resinfo + 4 storage store + 1 atomic = 9
+    assert_eq!(image_calls.len(), 9, "expected all 9 image helper calls");
+    for call in image_calls {
+        assert!(
+            matches!(defs.get(&call[3]), Some(&(OP_SEL, _))),
+            "every image helper call must pass EXEC-selected slot"
+        );
+    }
 }

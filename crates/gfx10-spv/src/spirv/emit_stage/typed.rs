@@ -1224,6 +1224,40 @@ impl StageEmit<'_> {
             offset,
             what: "runtime format table",
         })?;
+        // A compile-time constant word 3 with nonzero TYPE (bits 31:30, e.g. a
+        // T# descriptor) is always unbound: fold loads to zero and drop stores
+        // without calling `rt_load_fn` or `mubuf_bounds`.
+        if w3_val
+            .and_then(|val| self.scalar_const_u32.get(&val).copied())
+            .is_some_and(|bits| bits >= 0x4000_0000)
+        {
+            if !op.store {
+                if !op.d16 {
+                    for i in 0..usize::from(op.comps) {
+                        let (_, value) = inst.writes[i];
+                        if !self.uses_exec {
+                            let dst = self.slot(value, offset)?;
+                            writer.op(OP_COPY_OBJECT, &[u, dst, self.zero]);
+                        }
+                        self.finish_vector_pc_safe(
+                            writer, defined, inst, value, self.zero, Ty::U32,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                let Some(Operand::Vector { reg: data_reg, .. }) = data else {
+                    return Err(ShaderError::Unsupported {
+                        offset,
+                        what: "load destination",
+                    });
+                };
+                let halves = vec![self.zero; usize::from(op.comps)];
+                return self.write_d16_load_outputs(
+                    writer, defined, inst, op, *data_reg, &halves, offset,
+                );
+            }
+            return Ok(());
+        }
         if !op.store {
             let rt_load_fn = if self.is_wait_load() {
                 self.rt_atomic_load_fn

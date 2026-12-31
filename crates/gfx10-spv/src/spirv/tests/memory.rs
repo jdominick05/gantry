@@ -1627,10 +1627,10 @@ fn a_s_buffer_soffset_of_exec_hi_is_refused() {
 }
 
 #[test]
-fn a_buffer_descriptor_checks_word3_type_and_ignores_lower_bits() {
-    // s_buffer_load_dword s4, s[0:3], null ; store s4 to s[4:5] ; s_endpgm
-    // Word 3 bits 31:30 must be 0 (GFX10 V# TYPE == 0); junk in bits 29:0
-    // (format/OOB/DST_SEL) is ignored, while nonzero TYPE (e.g. a T#) returns 0.
+fn a_scalar_buffer_descriptor_ignores_word3() {
+    // s_buffer_load_dword s8, s[0:3], null ; store s8 to s[4:5] ; s_endpgm
+    // On RDNA2 hardware (ISA Guide §7.2), SMEM `s_buffer_load_dword*` reads
+    // only words 0..2 and ignores word 3 completely.
     const TABLE_BASE: u64 = 0x0000_0001_0000_1000;
     const OUT_BASE: u64 = 0x0000_0001_0000_2000;
     let program = build(
@@ -1660,11 +1660,9 @@ fn a_buffer_descriptor_checks_word3_type_and_ignores_lower_bits() {
         eval_spirv(&module.words, &push, &mut mem);
         mem[&OUT_BASE]
     };
-    assert_eq!(run(0), 0xCAFE_BABE);
-    assert_eq!(run(0x3FFF_FFFF), 0xCAFE_BABE, "bits 29:0 are ignored");
-    assert_eq!(run(0x4000_0000), 0, "TYPE == 1 is rejected");
-    assert_eq!(run(0x9000_0FAC), 0, "T# TYPE == 2 is rejected");
-    assert_eq!(run(0xD000_0FAC), 0, "T# TYPE == 3 is rejected");
+    for word3 in [0, 0x3FFF_FFFF, 0x4000_0000, 0x9000_0FAC, 0xDEAD_BEEF] {
+        assert_eq!(run(word3), 0xCAFE_BABE, "word3 {word3:#x} must be ignored");
+    }
 }
 
 #[test]

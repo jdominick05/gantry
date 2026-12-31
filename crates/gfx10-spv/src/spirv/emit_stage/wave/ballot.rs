@@ -143,7 +143,12 @@ impl StageEmit<'_> {
     }
 
     /// 4-op quad-OR of `lane` across all 4 lanes of the quad.
-    pub(super) fn quad_any(&self, writer: &mut Writer, lane: u32, offset: usize) -> Result<u32, ShaderError> {
+    pub(in crate::spirv::emit_stage) fn quad_any(
+        &self,
+        writer: &mut Writer,
+        lane: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
         let scope = self.subgroup_scope(offset)?;
         let mut cur = lane;
         for axis in [self.zero, self.one] {
@@ -227,20 +232,27 @@ impl StageEmit<'_> {
         self.ballot(writer, effective, offset)
     }
 
-    /// `%nz = (mask[0] | mask[1]) != 0` for one plain subgroup ballot of `lane`
-    /// without reading `HelperInvocation` (caller ensures helper lanes are
-    /// already excluded when required).
-    pub(in crate::spirv::emit_stage) fn wave_any_active(
+    /// `%nz = (mask[0] | mask[1]) != 0` for one subgroup ballot of `lane`
+    /// representing `(exec_lo, exec_hi)`. In `Stage::Fragment`, masks that are
+    /// neither `HelperOff` nor `WqmWide` first OR across the 4 lanes of each
+    /// quad (`quad_any`) so helper lanes inside a covered quad keep their
+    /// reads even when drivers exclude never-covered helpers from ballot.
+    pub(in crate::spirv::emit_stage) fn wave_any_active_for_exec(
         &self,
         writer: &mut Writer,
+        exec_lo: Option<Value>,
+        exec_hi: Option<Value>,
         lane: u32,
         offset: usize,
     ) -> Result<u32, ShaderError> {
-        let mask = self.ballot(writer, lane, offset)?;
-        let any = self.ballot_any(writer, mask);
-        let nonzero = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, nonzero, any, self.zero]);
-        Ok(nonzero)
+        let exec_class = match (self.fragment_exec_classes, exec_lo, exec_hi) {
+            (Some(classes), Some(lo), Some(hi)) if self.program.wave64 => {
+                combine_exec_classes(classes.class_of(lo), classes.class_of(hi))
+            }
+            (Some(classes), Some(lo), _) => classes.class_of(lo),
+            _ => ExecClass::Unsafe,
+        };
+        self.ballot_zero_test_with_class(writer, exec_class, lane, offset)
     }
 
     /// `%nz = (mask[0] | mask[1]) != 0` for one data ballot of `lane`.

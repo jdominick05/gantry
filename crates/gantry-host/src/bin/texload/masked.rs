@@ -6,7 +6,7 @@
 //!    with zero validation errors.
 //! 3. T# `word3` bit-31 type check: active lanes reading a `VkHost`
 //!    `Descriptor::Buffer` record return zero with zero validation errors.
-//! 4. V# `word3[31:30]` type check: buffer reads (`s_buffer_load_dword`,
+//! 4. V# `word3[31:30]` type check: vector buffer reads (`buffer_load_format_x`,
 //!    `buffer_load_dword`, `tbuffer_load_format_x`, returning
 //!    `buffer_atomic_add`) through a heap slot holding a `VkHost`
 //!    `Descriptor::Texture` record return zero without faulting.
@@ -69,7 +69,7 @@ fn mov_v_lit(w: &mut Vec<u32>, vdst: u32, lit: u32) {
 ///   1 holding a real `VkHost` `Descriptor::Buffer` record (exercises T#
 ///   `word3` bit-31 type check).
 /// - Group 4: ALL 32 lanes active (`v0 < 32`), reads heap slot 0 (real `VkHost`
-///   `Descriptor::Texture` T#) through `s_buffer_load_dword`,
+///   `Descriptor::Texture` T#) through `buffer_load_format_x`,
 ///   `buffer_load_dword`, `tbuffer_load_format_x`, and `buffer_atomic_add glc`
 ///   (exercises V# `word3[31:30] == 0` type check).
 pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
@@ -86,18 +86,17 @@ pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
     w.extend(s_load_x8(8, 6, 0));
     w.extend(s_load_x8(16, 6, 32));
     // Reverse-mismatch check (saved for Group 4): read the untouched texture
-    // record in s[8:11] through V# instructions (s_buffer_load_dword,
+    // record in s[8:11] through vector V# instructions (buffer_load_format_x,
     // buffer_load_dword, tbuffer_load_format_x, returning buffer_atomic_add).
     // All four must see word3[31:30] != 0 and return 0 without faulting.
     w.extend([
-        0xF420_0604, // s_buffer_load_dword s24, s[8:11], null
-        0xFA00_0000,
         0x7E18_0280, // v_mov_b32 v12, 0
+        0xE000_1000, // buffer_load_format_x v10, v12, s[8:11], null offen
+        0x7D02_0A0C,
         0xE030_1000, // buffer_load_dword v8, v12, s[8:11], null offen
         0x7D02_080C,
         0xE8A0_1000, // tbuffer_load_format_x v9, v12, s[8:11], null offen format:[32_UINT]
         0x7D02_090C,
-        0x7E14_0218, // v_mov_b32 v10, s24
         0x7E16_0287, // v_mov_b32 v11, 7
         0xE0C8_5000, // buffer_atomic_add v11, v12, s[8:11], null offen glc
         0x7D02_0B0C,
