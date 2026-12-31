@@ -212,6 +212,11 @@ pub struct Features {
     /// independent image layouts for the depth and stencil aspects of a
     /// combined depth/stencil image.
     pub separate_depth_stencil_layouts: bool,
+    /// `VkPhysicalDeviceRobustness2FeaturesEXT::nullDescriptor`
+    /// (`VK_EXT_robustness2` or `VK_KHR_robustness2`): allows null image views
+    /// (`VK_NULL_HANDLE`) in `vkGetDescriptorEXT` and `vkUpdateDescriptorSets`
+    /// for unwritten and freed bindless image slots. Optional, never required.
+    pub null_descriptor: bool,
     /// `VK_KHR_portability_subset` as advertised and enabled, with the
     /// portability features the device supports. All false on drivers that do
     /// not advertise the extension (Windows/Linux), where no portability

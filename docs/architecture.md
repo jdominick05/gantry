@@ -840,6 +840,19 @@ are constants on `TextureReflection`.
   (RFC 0013 VH1) The host writes slot 0 when it creates the set: a 1x1
   `R8G8B8A8_UNORM` image of zeros at bindings 0 and 2 and a point/clamp sampler at
   binding 1, so a zero T# or S# read from a heap names a defined descriptor.
+  Slots `1..count` of every binding are also filled at creation—and overwritten
+  whenever a slot is genuinely freed (after in-flight submissions complete, before
+  its view, image, or sampler is destroyed, and before the slot can be allocated
+  again, as well as on allocation rollback and host teardown)—with that binding's
+  harmless descriptor so a shader that indexes a never-written or stale slot
+  cannot fault the device. For image bindings (0 and 2), the harmless descriptor
+  is a null image descriptor (`VK_NULL_HANDLE`) when the optional
+  `nullDescriptor` feature (`VK_EXT_robustness2` or `VK_KHR_robustness2`) is
+  enabled on the device, and the sentinel image view otherwise; samplers have no
+  null descriptor and always use the sentinel sampler. On the descriptor-buffer
+  backend the harmless descriptor bytes are encoded once at creation, so clearing
+  a freed slot is a single 16–64 byte copy with no Vulkan call; on the legacy
+  descriptor-set backend it is a single-element `vkUpdateDescriptorSets`.
 - (RFC 0023) The set has two backends, chosen by advertised capabilities and
   reported by `VkHost::texture_binding_path()` and `probe`
   (`texture::select_binding`). When `VK_EXT_descriptor_buffer` is enabled the

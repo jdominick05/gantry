@@ -509,7 +509,13 @@ impl VkHost {
         let image_view = self.slot_image_view(textures, view)?;
         let slot = set.write_image(&self.context.device, image_view, layout, completed)?;
         self.cache_address_from_bound_slot(textures, set, desc, slot, false);
-        textures.view_payload_mut(view)?.slot = Some(slot);
+        match textures.view_payload_mut(view) {
+            Ok(payload) => payload.slot = Some(slot),
+            Err(err) => {
+                set.release_image_now(&self.context.device, slot);
+                return Err(err);
+            }
+        }
         Ok(slot)
     }
 
@@ -528,7 +534,13 @@ impl VkHost {
         }
         let slot = set.write_storage_image(&self.context.device, payload.view, completed)?;
         self.cache_address_from_bound_slot(textures, set, desc, slot, true);
-        textures.view_payload_mut(view)?.storage_slot = Some(slot);
+        match textures.view_payload_mut(view) {
+            Ok(payload) => payload.storage_slot = Some(slot),
+            Err(err) => {
+                set.release_storage_image_now(&self.context.device, slot);
+                return Err(err);
+            }
+        }
         Ok(slot)
     }
 
@@ -599,6 +611,7 @@ impl VkHost {
         let p = match textures.view_payload_mut(view) {
             Ok(p) => p,
             Err(err) => {
+                set.release_storage_image_now(&self.context.device, slot);
                 unsafe { self.context.device.destroy_image_view(r64_view, None) };
                 return Err(err);
             }

@@ -1,6 +1,6 @@
 use super::device::{
-    check_compute_shared_memory, check_subgroup_operations, debug_callback,
-    enable_shader_output_viewport_index, subgroup_size_error_message,
+    check_compute_shared_memory, check_subgroup_operations, debug_callback, enable_null_descriptor,
+    enable_shader_output_viewport_index, robustness2_extension, subgroup_size_error_message,
 };
 use super::*;
 use std::ptr;
@@ -234,6 +234,48 @@ fn shader_output_viewport_index_requires_multi_viewport() {
         enable_shader_output_viewport_index(vk::TRUE, vk::TRUE),
         vk::TRUE
     );
+}
+
+#[test]
+fn null_descriptor_enables_only_its_own_bit_when_robustness2_is_offered() {
+    assert_eq!(robustness2_extension(&[]), None);
+    assert_eq!(
+        robustness2_extension(&["VK_KHR_robustness2".to_string()]),
+        Some(c"VK_KHR_robustness2")
+    );
+    assert_eq!(
+        robustness2_extension(&[
+            "VK_KHR_robustness2".to_string(),
+            "VK_EXT_robustness2".to_string(),
+        ]),
+        Some(vk::EXT_ROBUSTNESS2_NAME)
+    );
+
+    let queried = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+        .robust_buffer_access2(true)
+        .robust_image_access2(true)
+        .null_descriptor(true);
+    let (off, off_info) = enable_null_descriptor(false, &queried);
+    assert!(!off);
+    assert_eq!(off_info.null_descriptor, vk::FALSE);
+    assert_eq!(off_info.robust_buffer_access2, vk::FALSE);
+    assert_eq!(off_info.robust_image_access2, vk::FALSE);
+
+    let (on, on_info) = enable_null_descriptor(true, &queried);
+    assert!(on);
+    assert_eq!(on_info.null_descriptor, vk::TRUE);
+    assert_eq!(on_info.robust_buffer_access2, vk::FALSE);
+    assert_eq!(on_info.robust_image_access2, vk::FALSE);
+
+    let unsupported = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+        .robust_buffer_access2(true)
+        .robust_image_access2(true)
+        .null_descriptor(false);
+    let (no_null, no_null_info) = enable_null_descriptor(true, &unsupported);
+    assert!(!no_null);
+    assert_eq!(no_null_info.null_descriptor, vk::FALSE);
+    assert_eq!(no_null_info.robust_buffer_access2, vk::FALSE);
+    assert_eq!(no_null_info.robust_image_access2, vk::FALSE);
 }
 
 #[test]

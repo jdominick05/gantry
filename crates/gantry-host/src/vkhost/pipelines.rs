@@ -36,7 +36,7 @@ use super::binary_pipelines::PipelineMaker;
 use super::draws::Outputs;
 use super::pipeline_content::LayoutShape;
 use super::rect_list::RectListStage;
-use super::roots::{CustomBorders, SetSlot, TextureSlots};
+use super::roots::{ClearedSlot, CustomBorders, SetSlot, TextureSlots};
 use super::scrub::{HeapMemory, Scrub};
 use super::shaders::{compare_op, GraphicsState, VulkanBlend};
 use super::vk_error;
@@ -271,19 +271,20 @@ impl TextureSet {
     }
 
     /// A static sampler's slot for `desc`, shared with every equal one.
-    /// Slots retired at or below `completed` are destroyed before the array
-    /// is asked for a free one.
+    /// Slots retired at or below `completed` are cleared, scrubbed, and their
+    /// samplers destroyed before the array is asked for a free one.
     pub(crate) fn acquire_sampler(
         &mut self,
         device: &ash::Device,
         desc: &SamplerDescEx,
         completed: u64,
     ) -> GpuResult<u32> {
+        self.due(device, completed);
         let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
         let ledger = &self.ledger;
         let mutable_comparison_samplers = self.mutable_comparison_samplers;
-        let slot = slots.acquire_sampler(
+        slots.acquire_sampler(
             desc,
             completed,
             |sampler| destroy_sampler(device, custom, ledger, sampler),
@@ -298,27 +299,27 @@ impl TextureSet {
                     mutable_comparison_samplers,
                 )
             },
-        );
-        self.scrub_freed();
-        slot
+        )
     }
 
     /// (#168) A caller's hold on the slot of a sampler for `desc`, shared
     /// with every equal one, static samplers included. Slots retired at or
-    /// below `completed` are destroyed before the array is asked for a free
-    /// one, so a fence wait makes them reusable and a failed creation cannot
-    /// leak them.
+    /// below `completed` are cleared, scrubbed, and their samplers destroyed
+    /// before the array is asked for a free one, so a fence wait makes them
+    /// reusable and a failed creation cannot leak them or leave dead
+    /// descriptors behind.
     pub(crate) fn hold_sampler(
         &mut self,
         device: &ash::Device,
         desc: &SamplerDescEx,
         completed: u64,
     ) -> GpuResult<u32> {
+        self.due(device, completed);
         let (fixed, slots) = (&mut self.fixed, &mut self.slots);
         let custom = &self.custom;
         let ledger = &self.ledger;
         let mutable_comparison_samplers = self.mutable_comparison_samplers;
-        let slot = slots.hold_sampler(
+        slots.hold_sampler(
             desc,
             completed,
             |sampler| destroy_sampler(device, custom, ledger, sampler),
@@ -333,9 +334,7 @@ impl TextureSet {
                     mutable_comparison_samplers,
                 )
             },
-        );
-        self.scrub_freed();
-        slot
+        )
     }
 
     /// (#168) A free image slot holding `view` in the layout of the
@@ -395,12 +394,39 @@ impl TextureSet {
         )
     }
 
-    /// Let a static sampler's `slot` go, destroying its sampler when nothing
-    /// else shares it. The caller has waited for every submission that could
-    /// read it.
+    /// Let a static sampler's `slot` go, overwriting the slot with the
+    /// harmless sentinel sampler before destroying its `VkSampler` when
+    /// nothing else shares it. The caller has waited for every submission
+    /// that could read it (or is rolling back an unsubmitted allocation).
     pub(crate) fn release_sampler(&mut self, device: &ash::Device, slot: u32) {
         if let Some(sampler) = self.slots.release_sampler(slot) {
+            self.fixed.clear_sampler(device, slot);
             destroy_sampler(device, &self.custom, &self.ledger, sampler);
+        }
+    }
+
+    /// Immediately roll back a freshly allocated image `slot` that was never
+    /// exposed to any submission, restoring its harmless descriptor.
+    pub(crate) fn release_image_now(&mut self, device: &ash::Device, slot: u32) {
+        if self.slots.release_image(slot) {
+            self.fixed.clear_sampled_image(device, slot);
+        }
+    }
+
+    /// Immediately roll back a freshly allocated storage-image `slot` that was
+    /// never exposed to any submission, restoring its harmless descriptor.
+    pub(crate) fn release_storage_image_now(&mut self, device: &ash::Device, slot: u32) {
+        if self.slots.release_storage_image(slot) {
+            self.fixed.clear_storage_image(device, slot);
+        }
+    }
+
+    /// Overwrite every currently occupied non-zero slot across all three
+    /// bindings with its harmless descriptor, used on host teardown once the
+    /// device is idle and before views, images, and samplers are destroyed.
+    pub(crate) fn clear_occupied(&mut self, device: &ash::Device) {
+        for slot in self.slots.occupied_slots() {
+            self.clear_slot(device, slot);
         }
     }
 
@@ -438,12 +464,18 @@ impl TextureSet {
         self.slots.has_retired()
     }
 
-    /// Free every slot retired at or below `completed`, scrub every heap record
+    /// Free every slot retired at or below `completed`, overwrite every freed
+    /// binding slot with its harmless descriptor, scrub every heap record
     /// naming a freed image/storage slot in memory immediately, and return the
     /// `VkSampler`s whose last user that was so the caller can destroy them
     /// outside `submission` and then call [`Self::finish_destroyed_samplers`].
-    pub(crate) fn collect_due_and_scrub(&mut self, completed: u64) -> Vec<vk::Sampler> {
+    pub(crate) fn collect_due_and_scrub(
+        &mut self,
+        device: &ash::Device,
+        completed: u64,
+    ) -> Vec<vk::Sampler> {
         let samplers = self.slots.due(completed);
+        self.clear_freed_descriptors(device);
         self.scrub_freed();
         samplers
     }
@@ -460,13 +492,28 @@ impl TextureSet {
         }
     }
 
-    /// Free the slots retired at or below `completed`, destroying each
-    /// sampler whose last user that was.
+    /// Free the slots retired at or below `completed`, overwriting every freed
+    /// slot with its harmless descriptor and scrubbing heap records before
+    /// destroying each sampler whose last user that was.
     pub(crate) fn due(&mut self, device: &ash::Device, completed: u64) {
-        for sampler in self.slots.due(completed) {
+        let samplers = self.collect_due_and_scrub(device, completed);
+        for sampler in samplers {
             destroy_sampler(device, &self.custom, &self.ledger, sampler);
         }
-        self.scrub_freed();
+    }
+
+    fn clear_slot(&mut self, device: &ash::Device, slot: ClearedSlot) {
+        match slot {
+            ClearedSlot::Image(index) => self.fixed.clear_sampled_image(device, index),
+            ClearedSlot::StorageImage(index) => self.fixed.clear_storage_image(device, index),
+            ClearedSlot::Sampler(index) => self.fixed.clear_sampler(device, index),
+        }
+    }
+
+    fn clear_freed_descriptors(&mut self, device: &ash::Device) {
+        for slot in self.slots.take_cleared() {
+            self.clear_slot(device, slot);
+        }
     }
 
     /// (RFC 0013 section 8.4) Scrub every heap record that names an image or
@@ -544,11 +591,13 @@ impl TextureSet {
     }
 
     pub(crate) fn destroy(mut self, device: &ash::Device, allocator: &Allocator) {
+        // Destroy the descriptor buffer/pool first so no descriptor storage
+        // outlives its sentinels or remaining samplers.
+        self.fixed.destroy(device, allocator);
         for sampler in self.slots.drain() {
             destroy_sampler(device, &self.custom, &self.ledger, sampler);
         }
         self.sentinels.destroy(device, allocator, &self.ledger);
-        self.fixed.destroy(device, allocator);
     }
 }
 
@@ -616,7 +665,16 @@ impl Sentinels {
                 .and_then(|()| {
                     fixed.write_storage_image(device, 0, storage.view, vk::ImageLayout::GENERAL)
                 })
-                .and_then(|()| fixed.write_sampler(device, 0, sampler));
+                .and_then(|()| fixed.write_sampler(device, 0, sampler))
+                .and_then(|()| {
+                    fixed.init_harmless(
+                        device,
+                        context.features.null_descriptor,
+                        sampled.view,
+                        sampler,
+                        storage.view,
+                    )
+                });
             match written {
                 Ok(()) => Ok(sampler),
                 Err(error) => {

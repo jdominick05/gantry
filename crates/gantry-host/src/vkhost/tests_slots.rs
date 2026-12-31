@@ -11,9 +11,12 @@ use gantry_host_api::resource::{
 };
 use gantry_host_api::{GpuError, GpuResult, TextureId};
 
-use super::roots::{check_slot_sampler, SetSlot, TextureSlots};
+use super::roots::{check_slot_sampler, ClearedSlot, SetSlot, TextureSlots};
 use super::textures::{check_image_slot, check_storage_image_slot};
-use crate::texture;
+use crate::descriptors::Heap;
+use crate::pipeline::BindingKind;
+use crate::texture::{self, SlotCounts};
+use gfx10_spv::spirv::TextureReflection;
 
 fn invalid<T>(what: &'static str) -> GpuResult<T> {
     Err(GpuError::InvalidArgument(what))
@@ -1346,4 +1349,519 @@ fn unified_retire_scrubs_heap_before_views_and_images_at_same_gate() {
     }
     assert!(views_retired.is_empty());
     assert_eq!(order, vec!["scrub", "views", "images"]);
+}
+
+/// Device-free mirror of `TextureSet`'s descriptor-buffer slot lifecycle over a
+/// real `Heap` (backed by host bytes) and `TextureSlots`, exercising all three
+/// bindings without a Vulkan device.
+struct MockDescriptorSet {
+    heap: Heap,
+    _backing: Vec<u8>,
+    slots: TextureSlots<u32>,
+    harmless_img: Vec<u8>,
+    harmless_smp: Vec<u8>,
+    harmless_sto: Vec<u8>,
+    sentinel_img: Vec<u8>,
+    sentinel_smp: Vec<u8>,
+    sentinel_sto: Vec<u8>,
+    destroyed: Vec<u32>,
+}
+
+impl MockDescriptorSet {
+    const IMG_SZ: usize = 32;
+    const SMP_SZ: usize = 16;
+    const STO_SZ: usize = 64;
+
+    fn new(counts: SlotCounts) -> Self {
+        let total = counts.images as usize * Self::IMG_SZ
+            + counts.samplers as usize * Self::SMP_SZ
+            + counts.storage_images as usize * Self::STO_SZ;
+        let mut backing = vec![0xEEu8; total];
+        let mut heap = Heap::test_fixed_heap(
+            &mut backing,
+            counts,
+            Self::IMG_SZ as u64,
+            Self::SMP_SZ as u64,
+            Self::STO_SZ as u64,
+        );
+        let sentinel_img = vec![0xA0u8; Self::IMG_SZ];
+        let sentinel_smp = vec![0xB0u8; Self::SMP_SZ];
+        let sentinel_sto = vec![0xC0u8; Self::STO_SZ];
+        // Null image descriptors (distinct from slot 0's sentinel) for images;
+        // samplers always reuse the sentinel sampler.
+        let harmless_img = vec![0x00u8; Self::IMG_SZ];
+        let harmless_smp = sentinel_smp.clone();
+        let harmless_sto = vec![0x00u8; Self::STO_SZ];
+
+        heap.write_raw_slot(
+            0,
+            TextureReflection::IMAGE_BINDING,
+            BindingKind::SampledImage,
+            0,
+            &sentinel_img,
+        )
+        .unwrap();
+        heap.write_raw_slot(
+            0,
+            TextureReflection::SAMPLER_BINDING,
+            BindingKind::Sampler,
+            0,
+            &sentinel_smp,
+        )
+        .unwrap();
+        heap.write_raw_slot(
+            0,
+            TextureReflection::STORAGE_IMAGE_BINDING,
+            BindingKind::StorageImage,
+            0,
+            &sentinel_sto,
+        )
+        .unwrap();
+
+        heap.fill_raw_slots(
+            0,
+            TextureReflection::IMAGE_BINDING,
+            BindingKind::SampledImage,
+            1,
+            &harmless_img,
+        )
+        .unwrap();
+        heap.fill_raw_slots(
+            0,
+            TextureReflection::SAMPLER_BINDING,
+            BindingKind::Sampler,
+            1,
+            &harmless_smp,
+        )
+        .unwrap();
+        heap.fill_raw_slots(
+            0,
+            TextureReflection::STORAGE_IMAGE_BINDING,
+            BindingKind::StorageImage,
+            1,
+            &harmless_sto,
+        )
+        .unwrap();
+
+        Self {
+            heap,
+            _backing: backing,
+            slots: TextureSlots::with_counts(counts.images, counts.samplers, counts.storage_images),
+            harmless_img,
+            harmless_smp,
+            harmless_sto,
+            sentinel_img,
+            sentinel_smp,
+            sentinel_sto,
+            destroyed: Vec::new(),
+        }
+    }
+
+    fn read_img(&self, slot: u32) -> Vec<u8> {
+        self.heap
+            .read_raw_slot(
+                0,
+                TextureReflection::IMAGE_BINDING,
+                BindingKind::SampledImage,
+                slot,
+                Self::IMG_SZ,
+            )
+            .unwrap()
+    }
+
+    fn read_smp(&self, slot: u32) -> Vec<u8> {
+        self.heap
+            .read_raw_slot(
+                0,
+                TextureReflection::SAMPLER_BINDING,
+                BindingKind::Sampler,
+                slot,
+                Self::SMP_SZ,
+            )
+            .unwrap()
+    }
+
+    fn read_sto(&self, slot: u32) -> Vec<u8> {
+        self.heap
+            .read_raw_slot(
+                0,
+                TextureReflection::STORAGE_IMAGE_BINDING,
+                BindingKind::StorageImage,
+                slot,
+                Self::STO_SZ,
+            )
+            .unwrap()
+    }
+
+    fn clear_slot(&mut self, slot: ClearedSlot) {
+        match slot {
+            ClearedSlot::Image(index) => self
+                .heap
+                .write_raw_slot(
+                    0,
+                    TextureReflection::IMAGE_BINDING,
+                    BindingKind::SampledImage,
+                    index,
+                    &self.harmless_img,
+                )
+                .unwrap(),
+            ClearedSlot::StorageImage(index) => self
+                .heap
+                .write_raw_slot(
+                    0,
+                    TextureReflection::STORAGE_IMAGE_BINDING,
+                    BindingKind::StorageImage,
+                    index,
+                    &self.harmless_sto,
+                )
+                .unwrap(),
+            ClearedSlot::Sampler(index) => self
+                .heap
+                .write_raw_slot(
+                    0,
+                    TextureReflection::SAMPLER_BINDING,
+                    BindingKind::Sampler,
+                    index,
+                    &self.harmless_smp,
+                )
+                .unwrap(),
+        }
+    }
+
+    fn due(&mut self, completed: u64) -> Vec<u32> {
+        let samplers = self.slots.due(completed);
+        for slot in self.slots.take_cleared() {
+            self.clear_slot(slot);
+        }
+        // Mirror `TextureSet`: every freed sampler slot is already overwritten
+        // with the harmless sentinel sampler BEFORE `destroy_sampler` runs.
+        for &sampler in &samplers {
+            let slot = sampler % 100;
+            assert_eq!(
+                self.read_smp(slot),
+                self.harmless_smp,
+                "sampler slot {slot} must be overwritten with harmless before destroying handle {sampler}"
+            );
+            self.destroyed.push(sampler);
+        }
+        samplers
+    }
+
+    fn acquire_image(&mut self, completed: u64, tag: u8, fail: bool) -> GpuResult<u32> {
+        self.due(completed);
+        let heap = &mut self.heap;
+        self.slots.acquire_image(
+            completed,
+            |_| {},
+            |slot| {
+                if fail {
+                    return Err(GpuError::OutOfMemory);
+                }
+                let bytes = vec![tag; Self::IMG_SZ];
+                heap.write_raw_slot(
+                    0,
+                    TextureReflection::IMAGE_BINDING,
+                    BindingKind::SampledImage,
+                    slot,
+                    &bytes,
+                )
+                .map_err(|_| GpuError::OutOfMemory)
+            },
+        )
+    }
+
+    fn acquire_storage(&mut self, completed: u64, tag: u8, fail: bool) -> GpuResult<u32> {
+        self.due(completed);
+        let heap = &mut self.heap;
+        self.slots.acquire_storage_image(
+            completed,
+            |_| {},
+            |slot| {
+                if fail {
+                    return Err(GpuError::OutOfMemory);
+                }
+                let bytes = vec![tag; Self::STO_SZ];
+                heap.write_raw_slot(
+                    0,
+                    TextureReflection::STORAGE_IMAGE_BINDING,
+                    BindingKind::StorageImage,
+                    slot,
+                    &bytes,
+                )
+                .map_err(|_| GpuError::OutOfMemory)
+            },
+        )
+    }
+
+    fn acquire_sampler(
+        &mut self,
+        desc: &SamplerDesc,
+        completed: u64,
+        tag: u8,
+        fail: bool,
+    ) -> GpuResult<u32> {
+        self.due(completed);
+        let heap = &mut self.heap;
+        self.slots.acquire_sampler(
+            desc,
+            completed,
+            |_| {},
+            |slot| {
+                if fail {
+                    return Err(GpuError::OutOfMemory);
+                }
+                let bytes = vec![tag; Self::SMP_SZ];
+                heap.write_raw_slot(
+                    0,
+                    TextureReflection::SAMPLER_BINDING,
+                    BindingKind::Sampler,
+                    slot,
+                    &bytes,
+                )
+                .map_err(|_| GpuError::OutOfMemory)?;
+                Ok(u32::from(tag) * 100 + slot)
+            },
+        )
+    }
+
+    fn hold_sampler(
+        &mut self,
+        desc: &SamplerDesc,
+        completed: u64,
+        tag: u8,
+        fail: bool,
+    ) -> GpuResult<u32> {
+        self.due(completed);
+        let heap = &mut self.heap;
+        self.slots.hold_sampler(
+            desc,
+            completed,
+            |_| {},
+            |slot| {
+                if fail {
+                    return Err(GpuError::OutOfMemory);
+                }
+                let bytes = vec![tag; Self::SMP_SZ];
+                heap.write_raw_slot(
+                    0,
+                    TextureReflection::SAMPLER_BINDING,
+                    BindingKind::Sampler,
+                    slot,
+                    &bytes,
+                )
+                .map_err(|_| GpuError::OutOfMemory)?;
+                Ok(u32::from(tag) * 100 + slot)
+            },
+        )
+    }
+
+    fn release_sampler_now(&mut self, slot: u32) {
+        if let Some(sampler) = self.slots.release_sampler(slot) {
+            self.clear_slot(ClearedSlot::Sampler(slot));
+            assert_eq!(self.read_smp(slot), self.harmless_smp);
+            self.destroyed.push(sampler);
+        }
+    }
+
+    fn release_image_now(&mut self, slot: u32) {
+        if self.slots.release_image(slot) {
+            self.clear_slot(ClearedSlot::Image(slot));
+        }
+    }
+
+    fn release_storage_now(&mut self, slot: u32) {
+        if self.slots.release_storage_image(slot) {
+            self.clear_slot(ClearedSlot::StorageImage(slot));
+        }
+    }
+
+    fn clear_occupied(&mut self) {
+        for slot in self.slots.occupied_slots() {
+            self.clear_slot(slot);
+        }
+    }
+}
+
+#[test]
+fn harmless_bytes_fill_creation_and_restore_only_when_due_for_every_binding() {
+    let counts = SlotCounts {
+        images: 4,
+        samplers: 4,
+        storage_images: 4,
+    };
+    let mut set = MockDescriptorSet::new(counts);
+
+    // At creation: slot 0 holds sentinels, every slot 1..count holds harmless.
+    assert_eq!(set.read_img(0), set.sentinel_img);
+    assert_eq!(set.read_smp(0), set.sentinel_smp);
+    assert_eq!(set.read_sto(0), set.sentinel_sto);
+    for slot in 1..4 {
+        assert_eq!(set.read_img(slot), set.harmless_img);
+        assert_eq!(set.read_smp(slot), set.harmless_smp);
+        assert_eq!(set.read_sto(slot), set.harmless_sto);
+    }
+
+    // Allocate one slot per binding and write live bytes.
+    let img = set.acquire_image(0, 0x31, false).unwrap();
+    let sto = set.acquire_storage(0, 0x41, false).unwrap();
+    let smp = set
+        .hold_sampler(&SamplerDesc::linear_wrap(), 0, 0x51, false)
+        .unwrap();
+    assert_eq!((img, sto, smp), (1, 1, 1));
+    assert_eq!(set.read_img(1), vec![0x31; MockDescriptorSet::IMG_SZ]);
+    assert_eq!(set.read_sto(1), vec![0x41; MockDescriptorSet::STO_SZ]);
+    assert_eq!(set.read_smp(1), vec![0x51; MockDescriptorSet::SMP_SZ]);
+
+    // Retire all three at timeline 5.
+    assert!(set.slots.retire(5, SetSlot::Image(img)));
+    assert!(set.slots.retire(5, SetSlot::StorageImage(sto)));
+    assert!(set.slots.retire(5, SetSlot::Sampler(smp)));
+
+    // Before due (completed = 4): bytes must NOT be restored yet.
+    assert!(set.due(4).is_empty());
+    assert_eq!(set.read_img(1), vec![0x31; MockDescriptorSet::IMG_SZ]);
+    assert_eq!(set.read_sto(1), vec![0x41; MockDescriptorSet::STO_SZ]);
+    assert_eq!(set.read_smp(1), vec![0x51; MockDescriptorSet::SMP_SZ]);
+    assert!(set.destroyed.is_empty());
+
+    // At due (completed = 5): all three slots are restored to harmless, and
+    // slot 0 of every binding stays its sentinel.
+    assert_eq!(set.due(5), vec![0x51 * 100 + 1]);
+    assert_eq!(set.read_img(1), set.harmless_img);
+    assert_eq!(set.read_sto(1), set.harmless_sto);
+    assert_eq!(set.read_smp(1), set.harmless_smp);
+    assert_eq!(set.read_img(0), set.sentinel_img);
+    assert_eq!(set.read_smp(0), set.sentinel_smp);
+    assert_eq!(set.read_sto(0), set.sentinel_sto);
+
+    // Reusing each slot writes the new descriptor bytes.
+    assert_eq!(set.acquire_image(5, 0x61, false), Ok(1));
+    assert_eq!(set.acquire_storage(5, 0x71, false), Ok(1));
+    assert_eq!(set.hold_sampler(&nearest_clamp(), 5, 0x81, false), Ok(1));
+    assert_eq!(set.read_img(1), vec![0x61; MockDescriptorSet::IMG_SZ]);
+    assert_eq!(set.read_sto(1), vec![0x71; MockDescriptorSet::STO_SZ]);
+    assert_eq!(set.read_smp(1), vec![0x81; MockDescriptorSet::SMP_SZ]);
+}
+
+#[test]
+fn shared_sampler_slot_restores_harmless_bytes_only_when_last_user_leaves() {
+    let counts = SlotCounts::uniform(4);
+    let mut set = MockDescriptorSet::new(counts);
+    let desc = SamplerDesc::linear_wrap();
+
+    // 4 users of slot 1: static sampler, caller hold, and 2 heap records.
+    let slot = set.acquire_sampler(&desc, 0, 0x22, false).unwrap();
+    assert_eq!(slot, 1);
+    assert_eq!(set.hold_sampler(&desc, 0, 0x99, false), Ok(1));
+    assert!(set.slots.share_sampler(1));
+    assert!(set.slots.share_sampler(1));
+    let live = vec![0x22; MockDescriptorSet::SMP_SZ];
+    assert_eq!(set.read_smp(1), live);
+
+    // Releasing the static sampler leaves 3 users: bytes stay live.
+    set.release_sampler_now(1);
+    assert_eq!(set.read_smp(1), live);
+    assert!(set.destroyed.is_empty());
+
+    // Retire the caller hold and first record at 5, second record at 8.
+    assert!(set.slots.retire(5, SetSlot::Sampler(1)));
+    assert!(set.slots.retire(5, SetSlot::Record(1)));
+    assert!(set.slots.retire(8, SetSlot::Record(1)));
+
+    // At 5 and 7: second record still uses slot 1 -> bytes stay live.
+    assert!(set.due(5).is_empty());
+    assert_eq!(set.read_smp(1), live);
+    assert!(set.due(7).is_empty());
+    assert_eq!(set.read_smp(1), live);
+
+    // At 8: last user leaves -> bytes restored to harmless before destroy.
+    assert_eq!(set.due(8), vec![0x22 * 100 + 1]);
+    assert_eq!(set.read_smp(1), set.harmless_smp);
+    assert_eq!(set.read_smp(0), set.sentinel_smp);
+}
+
+#[test]
+fn failed_allocation_and_rollback_paths_leave_harmless_bytes() {
+    let counts = SlotCounts::uniform(3);
+    let mut set = MockDescriptorSet::new(counts);
+    let linear = SamplerDesc::linear_wrap();
+    let nearest = nearest_clamp();
+    let mirror = SamplerDesc {
+        address_u: AddressMode::Mirror,
+        ..linear
+    };
+
+    // Direct write failures leave slots free and harmless.
+    assert_eq!(set.acquire_image(0, 0x33, true), Err(GpuError::OutOfMemory));
+    assert_eq!(
+        set.acquire_storage(0, 0x44, true),
+        Err(GpuError::OutOfMemory)
+    );
+    assert_eq!(
+        set.hold_sampler(&linear, 0, 0x55, true),
+        Err(GpuError::OutOfMemory)
+    );
+    assert_eq!(set.read_img(1), set.harmless_img);
+    assert_eq!(set.read_sto(1), set.harmless_sto);
+    assert_eq!(set.read_smp(1), set.harmless_smp);
+
+    // Previously due sampler is cleared before a failing replacement allocation.
+    assert_eq!(set.hold_sampler(&linear, 0, 0x55, false), Ok(1));
+    assert!(set.slots.retire(5, SetSlot::Sampler(1)));
+    assert_eq!(
+        set.hold_sampler(&mirror, 5, 0x66, true),
+        Err(GpuError::OutOfMemory)
+    );
+    assert_eq!(set.read_smp(1), set.harmless_smp);
+    assert_eq!(set.destroyed, vec![0x55 * 100 + 1]);
+
+    // Mid-batch rollback: slot 1 is newly created for the batch, slot 2 is
+    // already held by another caller. Rolling back restores slot 1 to harmless
+    // and keeps slot 2 live.
+    assert_eq!(set.hold_sampler(&nearest, 5, 0x77, false), Ok(1));
+    let shared_slot = set.acquire_sampler(&nearest, 5, 0xAA, false).unwrap();
+    let fresh_slot = set.acquire_sampler(&linear, 5, 0x88, false).unwrap();
+    assert_eq!((shared_slot, fresh_slot), (1, 2));
+    // Roll back the failed batch.
+    set.release_sampler_now(shared_slot);
+    set.release_sampler_now(fresh_slot);
+    assert_eq!(set.read_smp(1), vec![0x77; MockDescriptorSet::SMP_SZ]);
+    assert_eq!(set.read_smp(2), set.harmless_smp);
+
+    // View-attach rollback after image/storage slot allocation restores
+    // harmless bytes and frees the slots; slot 0 is ignored.
+    let img_slot = set.acquire_image(5, 0x91, false).unwrap();
+    let sto_slot = set.acquire_storage(5, 0x92, false).unwrap();
+    set.release_image_now(0);
+    set.release_storage_now(0);
+    assert_eq!(set.read_img(0), set.sentinel_img);
+    assert_eq!(set.read_sto(0), set.sentinel_sto);
+    set.release_image_now(img_slot);
+    set.release_storage_now(sto_slot);
+    assert_eq!(set.read_img(img_slot), set.harmless_img);
+    assert_eq!(set.read_sto(sto_slot), set.harmless_sto);
+    assert_eq!(set.acquire_image(5, 0x93, false), Ok(img_slot));
+    assert_eq!(set.acquire_storage(5, 0x94, false), Ok(sto_slot));
+}
+
+#[test]
+fn teardown_occupied_slots_clears_every_live_slot_and_preserves_slot_zero() {
+    let counts = SlotCounts::uniform(4);
+    let mut set = MockDescriptorSet::new(counts);
+
+    let img1 = set.acquire_image(0, 0x12, false).unwrap();
+    let img2 = set.acquire_image(0, 0x13, false).unwrap();
+    let sto1 = set.acquire_storage(0, 0x24, false).unwrap();
+    let smp1 = set.hold_sampler(&nearest_clamp(), 0, 0x35, false).unwrap();
+    // Leave img2 retired (not yet due) and the others active.
+    assert!(set.slots.retire(9, SetSlot::Image(img2)));
+
+    set.clear_occupied();
+    assert_eq!(set.read_img(img1), set.harmless_img);
+    assert_eq!(set.read_img(img2), set.harmless_img);
+    assert_eq!(set.read_sto(sto1), set.harmless_sto);
+    assert_eq!(set.read_smp(smp1), set.harmless_smp);
+    assert_eq!(set.read_img(0), set.sentinel_img);
+    assert_eq!(set.read_smp(0), set.sentinel_smp);
+    assert_eq!(set.read_sto(0), set.sentinel_sto);
 }

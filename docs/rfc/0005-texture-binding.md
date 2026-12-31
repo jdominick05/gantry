@@ -436,7 +436,15 @@ the runtime calls when it translates a T# or an S#.
   (RFC 0013 VH2, #295) A slot released here is also scrubbed from every heap
   record that names it before it is described again (RFC 0013 section 8.4), so a
   heap a shader indexes whole never reads another view's image through a stale
-  T#.
+  T#. In addition, slots `1..count` of every binding are filled at creation and
+  overwritten whenever a slot leaves use (after its retirement completes and
+  before its view, image, or sampler is destroyed or the slot is reallocated)
+  with a cached harmless descriptor: a null image view when optional
+  `nullDescriptor` (`VK_EXT_robustness2` / `VK_KHR_robustness2`) is enabled, or
+  the sentinel image view otherwise, and the sentinel sampler for binding 1. On
+  `VK_EXT_descriptor_buffer` this is a single 16–64 byte copy from cached bytes
+  with no Vulkan call; on the legacy descriptor-set backend it is one
+  `vkUpdateDescriptorSets` call. Slot 0 stays the sentinel.
 
 ## 5. The exception, and why it cannot leak into buffers
 
