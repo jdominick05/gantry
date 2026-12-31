@@ -201,7 +201,12 @@ fn multi_site_buffer_load_format_outlines_and_reduces_words() {
         ("rt_load_d16_x_16", &m16_d16),
     ] {
         validate_vulkan_spirv(label, &m.words);
-        let expected_helpers = if label == "rt_load_d16_x_16" { 9 } else { 8 };
+        // A load of one component takes no helper for bytes and halves of a dword.
+        let expected_helpers = match label {
+            "rt_load_d16_x_16" => 7,
+            "rt_load_xyzw_16" => 8,
+            _ => 6,
+        };
         assert_eq!(
             assert_function_controls(label, &m.words),
             (1, expected_helpers)
@@ -242,9 +247,9 @@ fn multi_site_buffer_load_format_outlines_and_reduces_words() {
     );
 
     // Function count stays constant regardless of site count.
-    assert_eq!(count_op(&insts_1, OP_FUNCTION), 9);
-    assert_eq!(count_op(&insts_16, OP_FUNCTION), 9);
-    assert_eq!(count_op(&insts_32, OP_FUNCTION), 9);
+    assert_eq!(count_op(&insts_1, OP_FUNCTION), 7);
+    assert_eq!(count_op(&insts_16, OP_FUNCTION), 7);
+    assert_eq!(count_op(&insts_32, OP_FUNCTION), 7);
 
     // Baseline inline counts were: x_16=15823w, x_32=27807w, xyzw_16=21616w,
     // d16_x_16=18581w, with 749 words/site (including test global_store).
@@ -563,4 +568,136 @@ fn rt_load_gives_each_output_the_component_its_dst_sel_names() {
             assert_eq!(got, want, "format {format} dst_sel {selects:?}");
         }
     }
+}
+
+/// A load of `comps` components from a runtime format, stored from `OUT` on.
+fn single_load_module(op: u32, comps: u32) -> SpirvModule {
+    let mut words = vec![vop1(1, 0, 0x80), vop1(1, 1, 0x80)];
+    words.extend(mubuf_format(op, 4, 1, 4, true, false));
+    for c in 0..comps {
+        words.extend(global_store(4 + c, 0, c * 4));
+    }
+    words.push(S_ENDPGM);
+    emit_compute(&build(&words, false), &no_io(), 8, [1, 1, 1]).expect("one load")
+}
+
+fn is_nan_bits(bits: u32) -> bool {
+    f32::from_bits(bits).is_nan()
+}
+
+#[test]
+fn a_load_of_one_component_equals_the_first_of_four_for_every_format() {
+    let one = single_load_module(0, 1);
+    let four = single_load_module(3, 4);
+    validate_vulkan_spirv("rt_load_one", &one.words);
+    let bytes: Vec<u8> = (0..48u32)
+        .map(|i| (i.wrapping_mul(0x9E37_79B9) >> 13) as u8 | u8::from(i % 5 == 0) << 7)
+        .collect();
+    let mut nonzero = 0;
+    for format in 0..128u32 {
+        for sel in 0..8u32 {
+            for start in 0..4u64 {
+                let word3 = (format << 12) | (0xFAC & !7) | sel;
+                let mut desc = vsharp(0, 32, word3);
+                desc[0] += start as u32;
+                let run = |module: &SpirvModule| {
+                    let mut mem = BTreeMap::new();
+                    put_bytes(&mut mem, BUF, &bytes);
+                    eval_spirv(&module.words, &push_with_desc(desc), &mut mem);
+                    mem[&OUT]
+                };
+                let (a, b) = (run(&one), run(&four));
+                assert!(
+                    a == b || is_nan_bits(a) && is_nan_bits(b),
+                    "format {format} dst_sel {sel} start {start}: {a:#x} against {b:#x}"
+                );
+                nonzero += u32::from(a != 0);
+            }
+        }
+    }
+    assert!(nonzero > 800, "only {nonzero} loads returned something");
+}
+
+#[test]
+fn a_load_of_one_component_past_the_end_reads_nothing() {
+    let one = single_load_module(0, 1);
+    for (format, records) in [(1u32, 0u32), (13, 1), (22, 3), (75, 15)] {
+        let mut mem = BTreeMap::new();
+        put_bytes(&mut mem, BUF, &[0xFF; 32]);
+        let desc = vsharp(0, records, (format << 12) | 0xFAC);
+        eval_spirv(&one.words, &push_with_desc(desc), &mut mem);
+        assert_eq!(mem[&OUT], 0, "format {format} with {records} bytes");
+    }
+}
+
+#[test]
+fn packed_floats_widen_exactly() {
+    // Bits of an unsigned float with a 5-bit exponent and `m` mantissa bits as `f32`.
+    let widen = |field: u32, m: u32| -> u32 {
+        let (e, f) = (field >> m, field & ((1 << m) - 1));
+        match e {
+            0 => (f as f32 * 2f32.powi(-14 - m as i32)).to_bits(),
+            31 if f == 0 => f32::INFINITY.to_bits(),
+            31 => f32::NAN.to_bits(),
+            _ => ((e + 112) << 23) | (f << (23 - m)),
+        }
+    };
+    let module = single_load_module(3, 4);
+    for i in 0..2048u32 {
+        let (x, y, z) = (i, i ^ 0x2A5, (i * 7) & 0x3FF);
+        let mut mem = BTreeMap::new();
+        put_bytes(&mut mem, BUF, &(x | y << 11 | z << 22).to_le_bytes());
+        let desc = vsharp(4, 1, (36 << 12) | 0xFAC);
+        eval_spirv(&module.words, &push_with_desc(desc), &mut mem);
+        for (c, want) in [widen(x, 6), widen(y, 6), widen(z, 5)].into_iter().enumerate() {
+            let got = mem[&(OUT + 4 * c as u64)];
+            assert!(
+                got == want || is_nan_bits(got) && is_nan_bits(want),
+                "component {c} of {i:#x}: {got:#x}, not {want:#x}"
+            );
+        }
+    }
+}
+
+/// Words of each helper with every call in it replaced by the called body, largest first.
+fn inlined_helper_words(words: &[u32]) -> Vec<(usize, usize)> {
+    let insts = instructions(words);
+    let mut functions: Vec<(u32, usize, Vec<u32>)> = Vec::new();
+    let mut inside = false;
+    for (op, ops) in &insts {
+        if *op == OP_FUNCTION {
+            functions.push((ops[1], 0, Vec::new()));
+            inside = true;
+        }
+        if inside {
+            let last = functions.last_mut().expect("a function");
+            last.1 += ops.len() + 1;
+            if *op == OP_FUNCTION_CALL {
+                last.2.push(ops[2]);
+            }
+        }
+        inside &= *op != OP_FUNCTION_END;
+    }
+    fn whole(functions: &[(u32, usize, Vec<u32>)], id: u32) -> usize {
+        let (_, own, calls) = functions.iter().find(|f| f.0 == id).expect("callee");
+        own + calls.iter().map(|&c| whole(functions, c)).sum::<usize>()
+    }
+    let main = functions.iter().max_by_key(|f| whole(&functions, f.0)).expect("main").0;
+    let mut sizes: Vec<_> = functions
+        .iter()
+        .filter(|f| f.0 != main)
+        .map(|f| (whole(&functions, f.0), f.1))
+        .collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes
+}
+
+#[test]
+fn a_load_of_one_component_stays_small_when_a_driver_inlines_it() {
+    // A shader may load from a runtime format thousands of times, and drivers inline each call.
+    let one = inlined_helper_words(&single_load_module(0, 1).words);
+    let four = inlined_helper_words(&single_load_module(3, 4).words);
+    println!("one {one:?} four {four:?}");
+    assert!(one[0].0 < 1500, "{one:?}");
+    assert!(four[0].0 < 3300, "{four:?}");
 }

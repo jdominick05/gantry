@@ -152,65 +152,6 @@ impl StageEmit<'_> {
         self.typed_encode(writer, fns.encode, fns.encode_type, packed_float)
     }
 
-    /// `f32` bits of a float field narrower than 32 bits: a signed `e5m10`
-    /// half at 16 bits, an unsigned `e5m6` float at 11, else an unsigned `e5m5`
-    /// (RFC 0012 §6.1). Denormals are kept, `exp == 31 && m == 0` is infinity
-    /// and `m != 0` the canonical qNaN `0x7FC0_0000`, both with the half's
-    /// sign. One path serves the three widths, as the driver inlines it into
-    /// every typed load.
-    fn narrow_float_to_f32(
-        &self,
-        writer: &mut Writer,
-        raw: u32,
-        bits: u32,
-        at: usize,
-    ) -> Result<u32, ShaderError> {
-        let u = self.u32_type;
-        let is_half = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
-        let is_f11 = self.compare(writer, OP_I_EQUAL, bits, self.k(11, at)?);
-        let small_bits = self.select(writer, u, is_f11, self.k(6, at)?, self.k(5, at)?);
-        let m_bits = self.select(writer, u, is_half, self.k(10, at)?, small_bits);
-        let mant_shift = self.binary(writer, OP_I_SUB, self.k(23, at)?, m_bits);
-        let m_end = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, self.one, m_bits);
-        let m_mask = self.binary(writer, OP_I_SUB, m_end, self.one);
-        let mant = self.binary(writer, OP_BITWISE_AND, raw, m_mask);
-        let exp_raw = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, raw, m_bits);
-        let exp = self.binary(writer, OP_BITWISE_AND, exp_raw, self.k(0x1F, at)?);
-
-        let exp_biased = self.binary(writer, OP_IADD, exp, self.k(112, at)?);
-        let exp_field = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, exp_biased, self.k(23, at)?);
-        let mant_field = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, mant, mant_shift);
-        let normal = self.binary(writer, OP_BITWISE_OR, exp_field, mant_field);
-
-        // A denormal is `mant * 2^(-14 - m_bits)`, exact in `f32`.
-        let scale_exp = self.binary(writer, OP_I_SUB, self.k(113, at)?, m_bits);
-        let scale_bits = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, scale_exp, self.k(23, at)?);
-        let scale = self.bitcast(writer, self.f32_type, scale_bits);
-        let as_float = self.convert(writer, OP_CONVERT_U_TO_F, mant);
-        let sub_f = writer.id();
-        writer.op(OP_FMUL, &[self.f32_type, sub_f, as_float, scale]);
-        let subnormal = self.bitcast(writer, u, sub_f);
-
-        let zero_m = self.compare(writer, OP_I_EQUAL, mant, self.zero);
-        let special = self.select(
-            writer,
-            u,
-            zero_m,
-            self.k(0x7F80_0000, at)?,
-            self.k(0x7FC0_0000, at)?,
-        );
-        let zero_e = self.compare(writer, OP_I_EQUAL, exp, self.zero);
-        let max_e = self.compare(writer, OP_I_EQUAL, exp, self.k(0x1F, at)?);
-        let non_sub = self.select(writer, u, max_e, special, normal);
-        let magnitude = self.select(writer, u, zero_e, subnormal, non_sub);
-
-        // Only the half has a sign, at bit 15 of a field of 16 bits.
-        let sign_bit = self.binary(writer, OP_BITWISE_AND, raw, self.k(0x8000, at)?);
-        let sign_high = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, sign_bit, self.k(16, at)?);
-        let sign = self.select(writer, u, is_half, sign_high, self.zero);
-        Ok(self.binary(writer, OP_BITWISE_OR, sign, magnitude))
-    }
-
     /// `f32` bits to unsigned 11-bit (`e5m6`) or 10-bit (`e5m5`) float,
     /// rounding toward zero (RFC 0012 §6.2): negatives clamp to 0, finite
     /// overflow clamps to `0x7BF`/`0x3DF`, `+inf` -> `0x7C0`/`0x3E0`, NaN ->
@@ -323,12 +264,19 @@ impl StageEmit<'_> {
         let normalised = self.bitcast(writer, u, clamped);
         let uscaled = self.bitcast(writer, u, as_float);
         let sscaled = self.bitcast(writer, u, as_signed);
-        let narrow = if packed_float {
-            self.narrow_float_to_f32(writer, unsigned, bits, at)?
+        // An 11-bit (`e5m6`) or 10-bit (`e5m5`) float has the exponent of a half and the top of
+        // its mantissa: moved up to bit 15 it is that half, exactly.
+        let half_bits = if packed_float {
+            let is_f11 = self.compare(writer, OP_I_EQUAL, bits, self.k(11, at)?);
+            let is_f10 = self.compare(writer, OP_I_EQUAL, bits, self.k(10, at)?);
+            let up = self.select(writer, u, is_f10, self.k(5, at)?, self.zero);
+            let up = self.select(writer, u, is_f11, self.k(4, at)?, up);
+            self.binary(writer, OP_SHIFT_LEFT_LOGICAL, unsigned, up)
         } else {
-            let half = self.half_to_f32(writer, unsigned, false, at)?;
-            self.bitcast(writer, u, half)
+            unsigned
         };
+        let half = self.half_to_f32(writer, half_bits, false, at)?;
+        let narrow = self.bitcast(writer, u, half);
         // Classes: 0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5 SINT, 6 FLOAT.
         let mut result = self.select(writer, u, full, unsigned, narrow);
         for (code, value) in [(5, signed), (4, unsigned), (3, sscaled), (2, uscaled)] {
@@ -712,6 +660,7 @@ impl StageEmit<'_> {
         ty: u32,
         fns: TypedFns,
         atomic: bool,
+        one: bool,
     ) -> Result<(), ShaderError> {
         let u = self.u32_type;
         let u64_ty = self.u64_type;
@@ -731,19 +680,6 @@ impl StageEmit<'_> {
         let byte_off_helper = self
             .mubuf_byte_off
             .ok_or(ShaderError::Malformed("mubuf byte offset helper missing"))?;
-        let sub_loads = if atomic {
-            &self.phys_wait_subword_loads
-        } else {
-            &self.phys_subword_loads
-        };
-        let sub1_fn = sub_loads[0].ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "subword load helper",
-        })?;
-        let sub2_fn = sub_loads[2].ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "subword load helper",
-        })?;
         let dw_fn = if atomic {
             self.guarded_atomic_load
         } else {
@@ -813,15 +749,6 @@ impl StageEmit<'_> {
         let texel_bytes = byte_field(writer, row_x, 0)?;
         let row_comps = byte_field(writer, row_x, 1)?;
         let class = byte_field(writer, row_x, 2)?;
-        let mut comp_bits = [0u32; 4];
-        let mut comp_shift = [0u32; 4];
-        let mut comp_dword = [0u32; 4];
-        for i in 0..4u32 {
-            comp_bits[i as usize] = byte_field(writer, row_y, i)?;
-            comp_shift[i as usize] = byte_field(writer, row_z, i)?;
-            comp_dword[i as usize] = byte_field(writer, row_w, i)?;
-        }
-
         let is_compute_or_mesh = matches!(self.stage, Stage::Compute | Stage::Mesh);
         let has_format = self.compare(writer, OP_I_NOT_EQUAL, texel_bytes, self.zero);
         let rsrc_type = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(30, at)?);
@@ -939,6 +866,89 @@ impl StageEmit<'_> {
         let is_uint = self.compare(writer, OP_I_EQUAL, class, self.k(4, at)?);
         let is_sint = self.compare(writer, OP_I_EQUAL, class, self.k(5, at)?);
         let is_int = self.logical_or(writer, is_uint, is_sint);
+        let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, at)?);
+
+        if one {
+            // Only the component that `DST_SEL` names for the first output is loaded and decoded.
+            let ds = self.binary(writer, OP_BITWISE_AND, word3, self.k(7, at)?);
+            let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
+            let is_stored = self.compare(writer, OP_U_GREATER_THAN_EQUAL, ds, self.k(4, at)?);
+            let component = self.binary(writer, OP_BITWISE_AND, ds, self.k(3, at)?);
+            let has_comp = self.compare(writer, OP_U_LESS_THAN, component, row_comps);
+            let has_comp = self.logical_and(writer, has_comp, is_stored);
+            let lane = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, component, self.k(3, at)?);
+            let field = |writer: &mut Writer, word: u32| -> Result<u32, ShaderError> {
+                let moved = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word, lane);
+                Ok(self.binary(writer, OP_BITWISE_AND, moved, self.k(0xFF, at)?))
+            };
+            let bits = field(writer, row_y)?;
+            let shift = field(writer, row_z)?;
+            let dword = field(writer, row_w)?;
+            let ahead = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, dword, self.k(2, at)?);
+            let ahead64 = writer.id();
+            writer.op(OP_U_CONVERT, &[u64_ty, ahead64, ahead]);
+            let element = writer.id();
+            writer.op(OP_IADD, &[u64_ty, element, address, ahead64]);
+            // A texel of four bytes or more lies at a dword; a smaller one may start at any byte,
+            // and one of two bytes may reach into the next dword.
+            let (word0, byte) = self.split_phys_byte_address(writer, element, at)?;
+            let allowed = self.logical_and(writer, mem_allowed, has_comp);
+            let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, at)?);
+            let is_last = self.compare(writer, OP_I_EQUAL, byte, self.k(3, at)?);
+            let crosses = self.logical_and(writer, is_2byte, is_last);
+            let allow_next = self.logical_and(writer, allowed, crosses);
+            let next_word = writer.id();
+            writer.op(OP_IADD, &[u64_ty, next_word, word0, four64]);
+            let load = |writer: &mut Writer, from: u32, allow: u32| -> u32 {
+                let loaded = writer.id();
+                writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, from, allow]);
+                loaded
+            };
+            let low = load(writer, word0, allowed);
+            let next = load(writer, next_word, allow_next);
+            let down = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, byte, self.k(3, at)?);
+            let low = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, low, down);
+            let next = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, next, self.k(8, at)?);
+            let raw = self.binary(writer, OP_BITWISE_OR, low, next);
+            let decoded = writer.id();
+            let zero = self.zero;
+            let call = [
+                u, decoded, fns.decode, raw, zero, zero, zero, class, bits, shift, zero,
+            ];
+            writer.op(OP_FUNCTION_CALL, &call);
+            let keep = self.logical_and(writer, valid_access, has_comp);
+            let val = self.select(writer, u, keep, decoded, zero);
+            let val = self.select(writer, u, is1, sel_one, val);
+            let val = self.select(writer, u, bound, val, zero);
+            let result = writer.id();
+            let parts = [uvec4_type, result, val, zero, zero, zero];
+            writer.op(OP_COMPOSITE_CONSTRUCT, &parts);
+            writer.op(OP_RETURN_VALUE, &[result]);
+            writer.op(OP_FUNCTION_END, &[]);
+            return Ok(());
+        }
+
+        let sub_loads = if atomic {
+            &self.phys_wait_subword_loads
+        } else {
+            &self.phys_subword_loads
+        };
+        let sub1_fn = sub_loads[0].ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "subword load helper",
+        })?;
+        let sub2_fn = sub_loads[2].ok_or(ShaderError::Unsupported {
+            offset: 0,
+            what: "subword load helper",
+        })?;
+        let mut comp_bits = [0u32; 4];
+        let mut comp_shift = [0u32; 4];
+        let mut comp_dword = [0u32; 4];
+        for i in 0..4u32 {
+            comp_bits[i as usize] = byte_field(writer, row_y, i)?;
+            comp_shift[i as usize] = byte_field(writer, row_z, i)?;
+            comp_dword[i as usize] = byte_field(writer, row_w, i)?;
+        }
 
         let not_subword = writer.id();
         writer.op(OP_LOGICAL_NOT, &[b, not_subword, is_subword]);
@@ -991,7 +1001,6 @@ impl StageEmit<'_> {
         // Each output takes one stored component, the constant 0 or the constant 1, as
         // `DST_SEL` names it. The component is chosen first and only that one decoded, so a
         // caller that reads fewer than four outputs leaves the other decodes dead.
-        let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, at)?);
         let mut final_32 = [0u32; 4];
         for k in 0..4u32 {
             let ds_shifted = if k == 0 {
@@ -1226,10 +1235,10 @@ impl StageEmit<'_> {
         })?;
         if !op.store {
             let rt_load_fn = if self.is_wait_load() {
-                self.rt_atomic_load_fn
+                self.rt_atomic_load_fns
             } else {
-                self.rt_load_fn
-            }
+                self.rt_load_fns
+            }[usize::from(op.comps == 1)]
             .ok_or(ShaderError::Unsupported {
                 offset,
                 what: "runtime typed load helper",
