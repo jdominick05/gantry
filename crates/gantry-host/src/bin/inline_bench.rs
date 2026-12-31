@@ -1878,8 +1878,8 @@ mod tests {
             s.words
         );
         assert!(
-            (1_800.0..=2_450.0).contains(&phi_d),
-            "phi/100k={phi_d:.1} out of 1800..2450"
+            (1_800.0..=2_600.0).contains(&phi_d),
+            "phi/100k={phi_d:.1} out of 1800..2600"
         );
         assert!(
             (2_200.0..=2_950.0).contains(&sel_d),

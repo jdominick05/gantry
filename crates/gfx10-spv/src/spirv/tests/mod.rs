@@ -10,6 +10,7 @@ mod cfg;
 mod core;
 mod cse;
 mod cselect_bool;
+mod dead_old_lane;
 mod dedup_outline;
 mod deviations;
 mod dot;

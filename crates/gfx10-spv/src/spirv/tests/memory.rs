@@ -1773,6 +1773,9 @@ fn a_load_under_a_narrowed_exec_keeps_the_old_destination() {
             0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
             0xDC30_8000, // global_load_dword v1, v0, s[0:1]
             0x0100_0000,
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0xD760_0004, // v_readlane_b32 s4, v1, 9 (observes inactive lane)
+            (0x89 << 9) | 257,
             0xBF81_0000, // s_endpgm
         ],
         false,

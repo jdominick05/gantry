@@ -50,9 +50,9 @@ pub(super) use alu::{
 };
 pub(super) use analysis::valu_plain_no_mods;
 use analysis::{
-    LanePtrState, PtrClass, VgprLanePtrs, analyze_root_ptrs, analyze_scratch, augment_all_active,
-    check_static_sampler_reads, is_ordinary_root_ptr_dst, is_root_ptr_arithmetic,
-    resolve_const_lane, root_view_loads,
+    DeadOldLanes, LanePtrState, PtrClass, VgprLanePtrs, analyze_dead_old_lanes, analyze_root_ptrs,
+    analyze_scratch, augment_all_active, check_static_sampler_reads, is_ordinary_root_ptr_dst,
+    is_root_ptr_arithmetic, resolve_const_lane, root_view_loads,
 };
 use graphics::{GraphicsPlan, emit_demote_helper};
 use header::{
@@ -468,6 +468,25 @@ pub(super) fn emit_stage_with_emit_options(
         loops_by_header[lp.header] = Some(i);
     }
 
+    let dead_old_lanes = analyze_dead_old_lanes(
+        program,
+        setup.stage,
+        setup.uses_exec,
+        setup.split_wave64_exec,
+        setup.efem_entry_exec,
+        decls.movrel_var.is_some(),
+        &all_active,
+        &hi_all_active,
+        &setup.live,
+        &slot_pre_referenced,
+        &dce_protected,
+        &decls.decorated_slot_ids,
+        &decls.slots,
+        &setup.pc_rel,
+        &setup.root_ptrs,
+        &setup.vgpr_lane_ptrs,
+    );
+
     let emitter = StageEmit {
         stage: setup.stage,
         program,
@@ -630,6 +649,7 @@ pub(super) fn emit_stage_with_emit_options(
         uses_exec: setup.uses_exec,
         all_active: &all_active,
         hi_all_active: &hi_all_active,
+        dead_old_lanes,
         dominators: dominators::Dominators::of_uncounted(program),
         current_block: std::cell::Cell::new(None),
         in_inline_branch: std::cell::Cell::new(false),
@@ -989,6 +1009,10 @@ pub(super) struct StageEmit<'a> {
     uses_exec: bool,
     all_active: &'a std::collections::HashSet<Value>,
     hi_all_active: &'a std::collections::HashSet<Value>,
+    /// Masked VGPR writes whose inactive (`!EXEC`) lanes are provably never
+    /// observed anywhere in the program; `select_write` skips `OpSelect` and
+    /// `old_id` coercion for these values.
+    dead_old_lanes: DeadOldLanes,
     /// Dominator tree of the input program for dominance-safe `OpBitcast` reuse.
     dominators: dominators::Dominators,
     /// Current plain IR block index when emitting inside a non-ladder,
@@ -1307,6 +1331,23 @@ impl StageEmit<'_> {
             )
     }
 
+    pub(super) fn can_elide_exec_select_value(&self, inst: &Inst, value: Value) -> bool {
+        self.can_elide_exec_select(inst) || self.dead_old_lanes.elided.contains(&value)
+    }
+
+    pub(super) fn resolved_old_value(&self, inst: &Inst, reg: Reg) -> Result<Value, ShaderError> {
+        let site = self.current_site.get();
+        if let Reg::V(r) = reg
+            && let Some(&fwd) = self.dead_old_lanes.old_override.get(&(site.0, site.1, r))
+        {
+            return Ok(fwd);
+        }
+        inst.read(reg).ok_or(ShaderError::Unsupported {
+            offset: inst.machine.offset,
+            what: "old value",
+        })
+    }
+
     pub(super) fn trivial_phi_value(self_id: Option<u32>, edges: &[(u32, u32)]) -> Option<u32> {
         let mut unique: Option<u32> = None;
         for &(val, _) in edges {
@@ -1529,16 +1570,13 @@ impl StageEmit<'_> {
         if !self.uses_exec {
             return Ok(());
         }
-        if self.can_elide_exec_select(inst) {
+        if self.can_elide_exec_select_value(inst, value) {
             return self.copy_value(writer, value, new_id, ty, offset);
         }
         let Some(exec) = self.exec_mask(writer, defined, inst)? else {
             return Ok(());
         };
-        let old = inst.read(reg).ok_or(ShaderError::Unsupported {
-            offset,
-            what: "old value",
-        })?;
+        let old = self.resolved_old_value(inst, reg)?;
         let old_id = if !defined.contains(&old)
             || (self.helper_lane_policy == HelperLanePolicy::Approximate && self.pc_rel.is_pc(old))
         {

@@ -233,7 +233,15 @@ fn a_vector_compare_writes_exec() {
     let compare = 0x7DA4_0080;
     for wave64 in [false, true] {
         let program = build(
-            &[compare, 0x7E02_0287, 0xDC70_8000, 0x0000_0100, 0xBF81_0000],
+            &[
+                compare,
+                0x7E02_0287,
+                0xD760_0004, // v_readlane_b32 s4, v1, 9 (observes inactive lane)
+                (0x89 << 9) | 257,
+                0xDC70_8000,
+                0x0000_0100,
+                0xBF81_0000,
+            ],
             wave64,
         );
         let instruction = &program.blocks[0].insts[0];
@@ -365,6 +373,8 @@ fn a_shift_under_exec_selects_its_result() {
         &[
             0x7DA4_0080,
             0x340C_0EA1,
+            0xD760_0004, // v_readlane_b32 s4, v6, 9 (observes inactive lane)
+            (0x89 << 9) | 262,
             0xDC70_8000,
             0x0000_0600,
             0xBF81_0000,
@@ -520,9 +530,11 @@ fn an_exec_restore_observed_after_the_guard_emits() {
             0xDC70_8000, // 44: global_store_dword v0, v1, s[0:1]
             0x0000_0100,
             0x7E04_0281, // 52: v_mov_b32 v2, 1 (uses the merged EXEC)
-            0xDC70_8000, // 56: global_store_dword v0, v2, s[0:1]
+            0xD760_0004, // 56: v_readlane_b32 s4, v2, 9 (observes inactive lane)
+            (0x89 << 9) | 258,
+            0xDC70_8000, // 64: global_store_dword v0, v2, s[0:1]
             0x0000_0200,
-            0xBF81_0000, // 64: s_endpgm
+            0xBF81_0000, // 72: s_endpgm
         ],
         false,
     );
@@ -750,11 +762,13 @@ fn a_restored_mask_consumed_by_a_vgpr_in_the_terminal_arm_emits() {
             0x7E02_0280, // v_mov_b32 v1, 0
             0x7D88_0088, // v_cmp_gt_u32 vcc, 8, v0
             0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
-            0xBF88_0004, // s_cbranch_execz -> 32
+            0xBF88_0006, // s_cbranch_execz -> 40
             0x7E02_0289, // 16: v_mov_b32 v1, 9 (under narrowed EXEC)
-            0xDC70_8000, // 20: global_store_dword v0, v1, s[0:1]
+            0xD760_0004, // 20: v_readlane_b32 s4, v1, 9 (observes inactive lane)
+            (0x89 << 9) | 257,
+            0xDC70_8000, // 28: global_store_dword v0, v1, s[0:1]
             0x0000_0100,
-            0xBF82_0005, // 28: s_branch -> 52
+            0xBF82_0005, // 36: s_branch -> 60
             0xBEFE_040C, // 32: s_mov_b64 exec, s[12:13]
             0x7E02_0285, // 36: v_mov_b32 v1, 5
             0xDC70_8000, // 40: global_store_dword v0, v1, s[0:1]
@@ -832,7 +846,9 @@ fn a_mask_narrowed_widened_and_narrowed_structures() {
             0xBE8C_246A, // 8: s_and_saveexec_b64 s[12:13], vcc
             0x7DA4_0080, // 12: v_cmpx_eq_u32 0, v0
             0x7E02_0287, // 16: v_mov_b32 v1, 7
-            0xBEFE_040C, // 20: s_mov_b64 exec, s[12:13]
+            0xD760_0004, // 20: v_readlane_b32 s4, v1, 9 (observes inactive lane)
+            (0x89 << 9) | 257,
+            0xBEFE_040C, // 28: s_mov_b64 exec, s[12:13]
             0x7DA4_0084, // 24: v_cmpx_eq_u32 4, v0
             0x7E02_0289, // 28: v_mov_b32 v1, 9
             0xDC70_8000, // 32: global_store_dword v0, v1, s[0:1]
