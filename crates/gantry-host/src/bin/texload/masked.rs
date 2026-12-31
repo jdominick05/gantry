@@ -120,7 +120,7 @@ pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
     // type check is isolated and s8 stays in-range.
     w.push(s_cmp_eq_u32(5, 128 + 3)); // SCC = (group == 3)
     w.push(sop2(0x0A, 11, 19, 11)); // s_cselect_b32 s11, s19, s11
-    // Groups 1 and 2 overwrite s8 (the slot) with GARBAGE_SLOT (0x4363_1140).
+                                    // Groups 1 and 2 overwrite s8 (the slot) with GARBAGE_SLOT (0x4363_1140).
     w.extend([0xBE9C_03FF, GARBAGE_SLOT]); // s_mov_b32 s28, 0x4363_1140
     w.push(s_cmp_eq_u32(5, 128 + 1)); // SCC = (group == 1)
     w.push(sop2(0x0A, 8, 28, 8)); // s8 = (group == 1) ? 0x4363_1140 : s8
