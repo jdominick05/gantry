@@ -287,23 +287,24 @@ fn check_load(wave64: bool, lanes: usize, exit: Exit) {
             model_load(index, x, y),
             "lane {lane} (heap index {index}, texel {x},{y})"
         );
-        // Every lane fetched its own record's image, the iteration after the
-        // one that served it, and never a record past the heap.
-        assert!(
-            images
-                .fetches
-                .iter()
-                .any(|&(l, slot, ..)| l == lane as usize
-                    && slot == if index < RECORDS { slot_of(index) } else { 0 }),
-            "lane {lane} never fetched from its own image"
-        );
+        // Every lane with an in-heap record fetched its own record's image;
+        // out-of-heap records (slot 0) return zero without fetching.
+        if index < RECORDS {
+            assert!(
+                images
+                    .fetches
+                    .iter()
+                    .any(|&(l, slot, ..)| l == lane as usize && slot == slot_of(index)),
+                "lane {lane} never fetched from its own image"
+            );
+        }
     }
-    // The records past the heap read slot 0 and nothing else.
+    // Only in-heap records (slots 10..16) are ever fetched; slot 0 is guarded.
     assert!(
         images
             .fetches
             .iter()
-            .all(|&(_, slot, ..)| slot == 0 || (10..16).contains(&slot))
+            .all(|&(_, slot, ..)| (10..16).contains(&slot))
     );
 }
 

@@ -1562,8 +1562,10 @@ fn draw_ps3_get_lod_umin(
     gpu.bind_graphics_pipeline(list, pipeline)?;
     let mut push = [0u32; 24];
     push[0] = tex_slot;
+    push[3] = 0x9000_0FAC;
     push[8] = sampler_slot;
     push[16] = uav_slot;
+    push[19] = 0x9000_0FAC;
     gpu.set_root_constants(list, RootConstants::new(0, &push))?;
     gpu.set_vertex_buffers(
         list,

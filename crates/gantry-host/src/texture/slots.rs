@@ -1,5 +1,6 @@
 use anyhow::{anyhow, ensure, Result};
 use ash::vk;
+use gfx10_spv::spirv::TextureReflection;
 
 use crate::context::UpdateAfterBindLimits;
 use crate::descriptors::DescriptorSizes;
@@ -27,9 +28,9 @@ impl SlotCounts {
     /// this host enforces: the device lowers each count to what its limits
     /// hold, and [`Self::shortfalls`] names the arrays that fell short.
     pub const BINDLESS: Self = Self {
-        images: 65_536,
-        samplers: 2_049,
-        storage_images: 32_768,
+        images: TextureReflection::IMAGE_SLOTS,
+        samplers: TextureReflection::SAMPLER_SLOTS,
+        storage_images: TextureReflection::STORAGE_IMAGE_SLOTS,
     };
 
     /// The same count for every array.

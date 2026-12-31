@@ -323,8 +323,8 @@ fn raw_barycentric_reader_classes_execute_against_exact_values() {
         .map(|idx| [idx + 1, idx + 100, idx + 200, 0x3F80_0000])
         .collect();
     images.sampled_2d.insert(7, (4, 4, texels));
-    // T# word0 = slot 7, word1 = 0, word2 = (3) | (3 << 14) -> 4x4 extent.
-    let push = [7u32, 0, 3 | (3 << 14), 0, 0, 0, 0, 0];
+    // T# word0 = slot 7, word1 = 0, word2 = (3) | (3 << 14) -> 4x4 extent, word3 = 2D T#.
+    let push = [7u32, 0, 3 | (3 << 14), 0x9000_0FAC, 0, 0, 0, 0];
     // (i, j) = (0.5, 0.25) -> coord (2, 1) -> texel index 1*4 + 2 = 6.
     let lane_inputs = vec![vec![bary_in(0.5, 0.25)]];
     let img_out =

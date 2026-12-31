@@ -33,6 +33,8 @@ impl StageEmit<'_> {
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
+        let word3 = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word3]);
         let mip = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, mip]);
         let is_array = writer.id();
@@ -42,9 +44,11 @@ impl StageEmit<'_> {
             writer,
             u4,
             helper.slot_param,
+            word3,
+            None,
             None,
             |s, w| Ok(s.construct_coord(w, u4, &[zero, zero, zero, zero])),
-            |s, w, _valid_bb| {
+            |s, w, _valid_bb, _is_storage| {
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
 
                 let emit_leaf = |w: &mut Writer,
@@ -363,6 +367,8 @@ impl StageEmit<'_> {
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, helper.slot_param]);
         let word1 = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word1]);
+        let word3 = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, word3]);
         let mip = writer.id();
         writer.op(OP_FUNCTION_PARAMETER, &[self.u32_type, mip]);
 
@@ -370,9 +376,11 @@ impl StageEmit<'_> {
             writer,
             u4,
             helper.slot_param,
+            word3,
+            helper.storage.map(|_| word1),
             None,
             |s, w| Ok(s.construct_coord(w, u4, &[zero, zero, zero, zero])),
-            |s, w, _valid_bb| {
+            |s, w, _valid_bb, is_storage| {
                 let flags = s.decode_rsrc_format(w, word1, 0, true)?;
 
                 let emit_sampled = |s: &Self, w: &mut Writer| -> (u32, u32) {
@@ -461,7 +469,7 @@ impl StageEmit<'_> {
                 };
 
                 if let Some(storage_ids) = helper.storage {
-                    let is_storage = s.decode_is_storage_image(w, word1, 0)?;
+                    let is_storage = is_storage.expect("storage flag from null guard");
                     let storage_bb = w.id();
                     let sampled_bb = w.id();
                     let merge = w.id();
@@ -556,7 +564,7 @@ impl StageEmit<'_> {
         let regs = flatten_image_addr(addr, 1, offset)?;
         let mip = self.unpack_u32_list(writer, defined, inst, &regs, 1, *a16, offset)?[0];
         let Operand::Scalar {
-            code: rsrc,
+            code: rsrc_code,
             dwords: 8,
         } = rsrc
         else {
@@ -574,12 +582,12 @@ impl StageEmit<'_> {
         let slot = self.read_sgpr_u32(
             defined,
             inst,
-            *rsrc,
+            *rsrc_code,
             "texture descriptor",
             "texture descriptor is not defined",
             offset,
         )?;
-        let code1 = rsrc.checked_add(1).ok_or(ShaderError::Unsupported {
+        let code1 = rsrc_code.checked_add(1).ok_or(ShaderError::Unsupported {
             offset,
             what: "texture descriptor",
         })?;
@@ -591,6 +599,21 @@ impl StageEmit<'_> {
             "texture descriptor is not defined",
             offset,
         )?;
+        let code3 = rsrc_code.checked_add(3).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "texture descriptor",
+        })?;
+        let word3 = self.read_sgpr_u32(
+            defined,
+            inst,
+            code3,
+            "texture descriptor",
+            "texture descriptor is not defined",
+            offset,
+        )?;
+        let (gated_slot, _) = self.gate_image_slots(
+            writer, defined, inst, site, rsrc, None, slot, None, false,
+        )?;
 
         let res = writer.id();
         if u32::from(*dim) == IMAGE_DIM_CUBE {
@@ -598,11 +621,11 @@ impl StageEmit<'_> {
                 offset,
                 what: "image set",
             })?;
-            let is_array = self.is_cube_array_rsrc(writer, defined, inst, *rsrc, offset)?;
+            let is_array = self.is_cube_array_word3(writer, word3, offset)?;
             let u4 = self.uvec4_type.expect("uvec4 for cube resinfo");
             writer.op(
                 OP_FUNCTION_CALL,
-                &[u4, res, helper.function, slot, word1, mip, is_array],
+                &[u4, res, helper.function, gated_slot, word1, word3, mip, is_array],
             );
         } else {
             let Some(shape) = ImageShape::from_mimg_dim(*dim) else {
@@ -621,7 +644,7 @@ impl StageEmit<'_> {
             let u4 = self.uvec4_type.expect("uvec4 for resinfo");
             writer.op(
                 OP_FUNCTION_CALL,
-                &[u4, res, helper.function, slot, word1, mip],
+                &[u4, res, helper.function, gated_slot, word1, word3, mip],
             );
         }
         let mut cols = [self.zero; 4];

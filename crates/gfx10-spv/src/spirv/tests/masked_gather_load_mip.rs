@@ -117,6 +117,7 @@ fn root_constants_24() -> (RootBlock, Vec<(u8, SgprBinding)>) {
 fn stage_push_24(tex_slot: u32, smp_slot: u32, m0_val: u32) -> Vec<u32> {
     let mut push = vec![0u32; 24];
     push[8] = tex_slot;
+    push[11] = 0x9000_0FAC;
     push[16] = smp_slot;
     push[20] = OUT as u32;
     push[21] = (OUT >> 32) as u32;
@@ -536,6 +537,7 @@ fn masked_image_gather4_lz_with_static_sampler_and_waterfall() {
 
     let mut push_static = vec![0u32; 24];
     push_static[8] = 1;
+    push_static[11] = 0x9000_0FAC;
     push_static[20] = OUT as u32;
     push_static[21] = (OUT >> 32) as u32;
     push_static[22] = SAMPLERS as u32;

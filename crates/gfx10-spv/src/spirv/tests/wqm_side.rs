@@ -1212,14 +1212,14 @@ fn slice1_positive_lifts_wave32_sgpr_wqm_wrexec_else_loop_image_and_ret_atomic()
         .expect("image_store under narrowed WQM");
     dump_module("fs_wqm_side_narrow_image_store", &img_mod.words);
     let mut env_in = super::image::interp::Env {
-        push: vec![7, 0, 0, 0, 0, 0, 0, 0],
+        push: vec![7, 0, 0, 0x9000_0FAC, 0, 0, 0, 0],
         frag_coord: [0.25f32.to_bits(), 0, 0, 0],
         ..Default::default()
     };
     super::image::interp::run(&img_mod.words, &mut env_in);
     assert_eq!(env_in.writes_2d.len(), 1);
     let mut env_out = super::image::interp::Env {
-        push: vec![7, 0, 0, 0, 0, 0, 0, 0],
+        push: vec![7, 0, 0, 0x9000_0FAC, 0, 0, 0, 0],
         frag_coord: [0.75f32.to_bits(), 0, 0, 0],
         ..Default::default()
     };
@@ -2015,7 +2015,7 @@ fn ps2_sequential_rewidened_wqm_restores_wave32_and_wave64() {
             );
 
             let mut env_in = super::image::interp::Env {
-                push: vec![1, 0x0140_0000, 0, 0, 0, 0, 0, 0],
+                push: vec![1, 0x0140_0000, 0, 0x9000_0FAC, 0, 0, 0, 0],
                 frag_coord: [0.10f32.to_bits(), 0, 0, 0],
                 storage_atomic: HashMap::from([((1, vec![1, 2]), 99)]),
                 ..Default::default()
@@ -2027,7 +2027,7 @@ fn ps2_sequential_rewidened_wqm_restores_wave32_and_wave64() {
             }
 
             let mut env_out = super::image::interp::Env {
-                push: vec![1, 0x0140_0000, 0, 0, 0, 0, 0, 0],
+                push: vec![1, 0x0140_0000, 0, 0x9000_0FAC, 0, 0, 0, 0],
                 frag_coord: [0.40f32.to_bits(), 0, 0, 0],
                 storage_atomic: HashMap::from([((1, vec![1, 2]), 99)]),
                 ..Default::default()
@@ -3996,7 +3996,7 @@ fn w2a_returning_atomics_dead_exact_oob_and_refusals() {
     let img_mod = emit_fragment_root(&img_prog, &position_io(&img_prog), &img_root, &img_bindings)
         .expect("dead-return image_atomic_umin glc=1");
     let mut env = super::image::interp::Env {
-        push: vec![1, 0x0140_0000, 0, 0, 0, 0, 0, 0],
+        push: vec![1, 0x0140_0000, 0, 0x9000_0FAC, 0, 0, 0, 0],
         frag_coord: [0.10f32.to_bits(), 0, 0, 0],
         storage_atomic: HashMap::from([((1, vec![1, 2]), 99)]),
         ..Default::default()
@@ -4005,7 +4005,7 @@ fn w2a_returning_atomics_dead_exact_oob_and_refusals() {
     assert_eq!(env.storage_atomic[&(1, vec![1, 2])], 42);
     // Exact-off lane (0.35) does not execute atomic.
     let mut env_off = super::image::interp::Env {
-        push: vec![1, 0x0140_0000, 0, 0, 0, 0, 0, 0],
+        push: vec![1, 0x0140_0000, 0, 0x9000_0FAC, 0, 0, 0, 0],
         frag_coord: [0.35f32.to_bits(), 0, 0, 0],
         storage_atomic: HashMap::from([((1, vec![1, 2]), 99)]),
         ..Default::default()
@@ -5603,7 +5603,7 @@ fn w548_cselect_zero_wqm_and_saveexec_atomic() {
                 .unwrap_or_else(|e| panic!("cselect image_atomic_umin w64={wave64}: {e:?}"));
         for (flag, x, want) in [(1u32, 0.25f32, 42u32), (1, 0.85, 99), (0, 0.25, 99)] {
             let mut env = super::image::interp::Env {
-                push: vec![1, 0x0140_0000, 0, 0, 0, 0, 0, 0, flag],
+                push: vec![1, 0x0140_0000, 0, 0x9000_0FAC, 0, 0, 0, 0, flag],
                 frag_coord: [x.to_bits(), 0, 0, 0],
                 storage_atomic: HashMap::from([((1, vec![1, 2]), 99)]),
                 ..Default::default()

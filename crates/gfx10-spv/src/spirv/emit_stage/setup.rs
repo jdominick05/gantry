@@ -55,6 +55,7 @@ pub(super) struct PreparedStage {
     pub(super) uses_runtime_format: bool,
     pub(super) packed_float: bool,
     pub(super) lane_varying: std::collections::HashSet<Value>,
+    pub(super) readlane_tainted: std::collections::HashSet<Value>,
     pub(super) u32_bits: Vec<u32>,
     pub(super) f32_bits: Vec<u32>,
     pub(super) u64_bits: Vec<u64>,
@@ -1556,6 +1557,7 @@ pub(super) fn prepare_stage(
     );
     uses_lane_id |= uses_permlane || permlane_quad_needs_lane;
     if wave_decision
+        || dpp_ballot
         || uses_shuffle
         || wqm.uses_quad_wqm
         || dpp_quad
@@ -1658,6 +1660,30 @@ pub(super) fn prepare_stage(
             values.insert(value);
         }
     }
+    // `s_buffer_load_dword*` checks `word3 < 0x4000_0000` (`TYPE == 0`) only
+    // when word 3 is defined and not a compile-time constant; declare the
+    // constant only when at least one site needs a runtime check.
+    let needs_sbuf_type_const = program.blocks.iter().any(|block| {
+        block.insts.iter().any(|inst| {
+            buffer_load_dwords(inst.name()) != 0
+                && matches!(
+                    &inst.fields,
+                    Fields::Smem {
+                        base: Operand::Scalar { code, .. },
+                        ..
+                    } if code.checked_add(3).is_some_and(|w3_reg| {
+                        inst.read(Reg::S(w3_reg)).is_some_and(|val| {
+                            values.contains(&val)
+                                && !scratch_undef_sgprs.contains(&val)
+                                && !scalar_const_u32.contains_key(&val)
+                        })
+                    })
+                )
+        })
+    });
+    if needs_sbuf_type_const {
+        u32_bits.push(0x4000_0000);
+    }
 
     Ok(PreparedStage {
         rtz_interp_p2,
@@ -1709,6 +1735,7 @@ pub(super) fn prepare_stage(
         uses_runtime_format,
         packed_float,
         lane_varying,
+        readlane_tainted: readlane_tainted_values(program, |_| false),
         u32_bits,
         f32_bits,
         u64_bits,

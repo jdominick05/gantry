@@ -1034,8 +1034,11 @@ fn emit_compute_root_table_ptr32_loads_and_stores_textures() {
     memory.insert(t0, 1);
     memory.insert(t0 + 4, 3 << 30);
     memory.insert(t0 + 8, 3 << 14);
+    memory.insert(t0 + 12, 0x9000_0FAC);
     memory.insert(t0 + 32, 2);
+    memory.insert(t0 + 44, 0x9000_0FAC);
     memory.insert(t0 + 64, 3);
+    memory.insert(t0 + 76, 0xA000_0FAC);
     // Table 1 at 0x0000_0002_0000_2000 (high word 2, proving 0x1234_5678 in s13 is ignored!).
     let t1 = 0x0000_0002_0000_2000u64;
     let cbv_addr = 0x0000_0003_0000_3000u64;
@@ -1171,6 +1174,7 @@ fn emit_compute_root_sampler_table_and_all_s_load_widths() {
     memory.insert(sampler_table_addr, 7); // sampler slot 7
     let t0 = 0x0000_0004_0000_4000u64;
     memory.insert(t0, 3); // image slot 3
+    memory.insert(t0 + 12, 0x9000_0FAC);
     memory.insert(t0 + 32, 0xAAAA_0001);
     memory.insert(t0 + 64 + 60, 0xBBBB_0015);
     let mut sampled_2d = HashMap::new();
@@ -1971,9 +1975,12 @@ fn texstore_gfx10_root_program_emits_and_runs() {
     memory.insert(srv_table, 1);
     memory.insert(srv_table + 4, 3 << 30);
     memory.insert(srv_table + 8, 3 << 14);
+    memory.insert(srv_table + 12, 0x9000_0FAC);
     // UAV slot 2 (2D) at offset 0 and UAV slot 3 (3D) at offset 32
     memory.insert(uav_table, 2);
+    memory.insert(uav_table + 12, 0x9000_0FAC);
     memory.insert(uav_table + 32, 3);
+    memory.insert(uav_table + 44, 0xA000_0FAC);
     // CBV V# at cbv_table -> 16-byte buffer at cbv_data
     memory.insert(cbv_table, cbv_data as u32);
     memory.insert(cbv_table + 4, (cbv_data >> 32) as u32);
@@ -2114,8 +2121,10 @@ fn texstore_gfx10_mixed_heap_program_emits_and_runs() {
     memory.insert(mixed_table, 1);
     memory.insert(mixed_table + 4, 3 << 30);
     memory.insert(mixed_table + 8, 3 << 14);
+    memory.insert(mixed_table + 12, 0x9000_0FAC);
     // Slot 1 (+32): StorageTexture slot 3 (3D texture)
     memory.insert(mixed_table + 32, 3);
+    memory.insert(mixed_table + 44, 0xA000_0FAC);
     // Slot 2 (+64): CBV V# -> 16-byte buffer at cbv_data
     memory.insert(mixed_table + 64, cbv_data as u32);
     memory.insert(mixed_table + 68, (cbv_data >> 32) as u32);
@@ -2217,8 +2226,10 @@ fn texsample_3d_root_program_emits_and_runs() {
     let mut memory = HashMap::new();
     // SRV slot 0 (+0): 2D T# image slot 2
     memory.insert(srv_table, 2);
+    memory.insert(srv_table + 12, 0x9000_0FAC);
     // SRV slot 1 (+32): 3D T# image slot 5
     memory.insert(srv_table + 32, 5);
+    memory.insert(srv_table + 44, 0xA000_0FAC);
     // SRV slot 2 (+64): structured coord V# (stride=16, 4 records)
     memory.insert(srv_table + 64, coord_data as u32);
     memory.insert(srv_table + 68, ((coord_data >> 32) as u32) | (16 << 16));

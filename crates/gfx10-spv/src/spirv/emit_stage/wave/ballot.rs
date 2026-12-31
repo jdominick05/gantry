@@ -227,6 +227,22 @@ impl StageEmit<'_> {
         self.ballot(writer, effective, offset)
     }
 
+    /// `%nz = (mask[0] | mask[1]) != 0` for one plain subgroup ballot of `lane`
+    /// without reading `HelperInvocation` (caller ensures helper lanes are
+    /// already excluded when required).
+    pub(in crate::spirv::emit_stage) fn wave_any_active(
+        &self,
+        writer: &mut Writer,
+        lane: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let mask = self.ballot(writer, lane, offset)?;
+        let any = self.ballot_any(writer, mask);
+        let nonzero = writer.id();
+        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, nonzero, any, self.zero]);
+        Ok(nonzero)
+    }
+
     /// `%nz = (mask[0] | mask[1]) != 0` for one data ballot of `lane`.
     pub(in crate::spirv::emit_stage) fn ballot_data_zero_test(
         &self,

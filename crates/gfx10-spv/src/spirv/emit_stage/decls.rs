@@ -692,15 +692,18 @@ pub(super) fn emit_declarations(
     }
     let cube_resinfo_helper = cube_resinfo_helper.map(|mut helper| {
         let u4 = uvec4_type.expect("uvec4 for cube resinfo");
-        helper.function_type =
-            fn_type_id(writer, vec![u4, u32_type, u32_type, u32_type, bool_type]);
+        helper.function_type = fn_type_id(
+            writer,
+            vec![u4, u32_type, u32_type, u32_type, u32_type, bool_type],
+        );
         helper
     });
     let noncube_resinfo_helpers: [Option<NonCubeResinfoHelperIds>; ImageShape::COUNT] =
         std::array::from_fn(|i| {
             noncube_resinfo_helpers[i].map(|mut helper| {
                 let u4 = uvec4_type.expect("uvec4 for resinfo");
-                helper.function_type = fn_type_id(writer, vec![u4, u32_type, u32_type, u32_type]);
+                helper.function_type =
+                    fn_type_id(writer, vec![u4, u32_type, u32_type, u32_type, u32_type]);
                 helper
             })
         });
@@ -708,7 +711,8 @@ pub(super) fn emit_declarations(
         load_helpers[i].map(|mut helper| {
             let u4 = uvec4_type.expect("uvec4 for image_load");
             let coord_ty = storage_coord_type(ImageShape::ALL[i]).expect("coord type");
-            helper.function_type = fn_type_id(writer, vec![u4, u32_type, u32_type, coord_ty]);
+            helper.function_type =
+                fn_type_id(writer, vec![u4, u32_type, u32_type, u32_type, coord_ty]);
             helper
         })
     });
@@ -717,8 +721,10 @@ pub(super) fn emit_declarations(
             load_mip_helpers[i].map(|mut helper| {
                 let u4 = uvec4_type.expect("uvec4 for load_mip");
                 let coord_ty = storage_coord_type(ImageShape::ALL[i]).expect("coord type");
-                helper.function_type =
-                    fn_type_id(writer, vec![u4, u32_type, u32_type, coord_ty, u32_type]);
+                helper.function_type = fn_type_id(
+                    writer,
+                    vec![u4, u32_type, u32_type, u32_type, coord_ty, u32_type],
+                );
                 helper
             })
         });
@@ -743,7 +749,7 @@ pub(super) fn emit_declarations(
                 .expect("sampled type")
                 .1
         };
-        let mut sig = vec![ret, u32_type, u32_type, u32_type, u32_type, coord_ty];
+        let mut sig = vec![ret, u32_type, u32_type, u32_type, u32_type, u32_type, coord_ty];
         match key.op {
             MimgOp::Sample(mods) => {
                 if mods.bias {
@@ -796,7 +802,7 @@ pub(super) fn emit_declarations(
             }
             _ => uvec4_type.expect("uvec4 for cube sample"),
         };
-        let mut sig = vec![ret, u32_type, u32_type, u32_type, u32_type, v3];
+        let mut sig = vec![ret, u32_type, u32_type, u32_type, u32_type, u32_type, v3];
         if !matches!(key.op, MimgOp::GetLod) {
             sig.push(f32_type);
         }

@@ -123,8 +123,9 @@ impl StageEmit<'_> {
     }
 
     /// The first byte offset an `s_buffer_load_dword*` may not read, one value
-    /// for all its dwords: 0 for a base of 0, else the smaller of the byte limit
-    /// and the offset at which the address would leave the base's canonical half.
+    /// for all its dwords: 0 for a base of 0 or a non-buffer descriptor
+    /// (`word3[31:30] != 0`), else the smaller of the byte limit and the
+    /// offset at which the address would leave the base's canonical half.
     ///
     /// A dword at checked offset `o >= 0` has the address `base + o - (imm & 3)`:
     /// the address drops the immediate's low two bits and the check does not.
@@ -136,6 +137,7 @@ impl StageEmit<'_> {
         writer: &mut Writer,
         base_address: u32,
         byte_limit: u32,
+        word3: Option<u32>,
         immediate: i32,
         offset: usize,
     ) -> Result<u32, ShaderError> {
@@ -173,7 +175,18 @@ impl StageEmit<'_> {
         let cut = self.compare(writer, OP_U_LESS_THAN, room, byte_limit);
         let end = self.select(writer, u64_type, cut, room, byte_limit);
         let zero = constant(0)?;
-        let bound = self.compare(writer, OP_I_NOT_EQUAL, base_address, zero);
+        let mut bound = self.compare(writer, OP_I_NOT_EQUAL, base_address, zero);
+        if let Some(word3) = word3 {
+            let type_limit = *self
+                .u32_constants
+                .get(&0x4000_0000)
+                .ok_or(ShaderError::Unsupported {
+                    offset,
+                    what: "buffer type limit",
+                })?;
+            let type_ok = self.compare(writer, OP_U_LESS_THAN, word3, type_limit);
+            bound = self.logical_and(writer, bound, type_ok);
+        }
         Ok(self.select(writer, u64_type, bound, end, zero))
     }
 
@@ -218,6 +231,39 @@ impl StageEmit<'_> {
         let room = self.select(writer, u64_type, any, room, constant(0)?);
         let cut = self.compare(writer, OP_U_LESS_THAN, room, end);
         Ok(self.select(writer, u64_type, cut, room, end))
+    }
+
+    fn reaching_reg_at(&self, site: (usize, usize), reg: Reg) -> Option<Value> {
+        let (bi, ii) = site;
+        let block = &self.program.blocks[bi];
+        if let Some(v) = block.insts[..ii]
+            .iter()
+            .rev()
+            .find_map(|inst| inst.write(reg))
+        {
+            return Some(v);
+        }
+        if let Some(phi) = block.phis.iter().find(|phi| phi.reg == reg) {
+            return Some(phi.value);
+        }
+        let mut preds = block.preds.iter();
+        match preds.next() {
+            None => self
+                .program
+                .inputs
+                .iter()
+                .find(|(input, _)| *input == reg)
+                .map(|&(_, input)| input),
+            Some(&pred) => {
+                let first = crate::cfg::value_at_end(self.program, pred, reg);
+                preds
+                    .all(|&other| {
+                        other == pred || crate::cfg::value_at_end(self.program, other, reg) == first
+                    })
+                    .then_some(first)
+                    .flatten()
+            }
+        }
     }
 
     pub(in crate::spirv::emit_stage) fn smem_buffer_load(
@@ -353,7 +399,70 @@ impl StageEmit<'_> {
                 structured_limit,
             ],
         );
+        // GFX10 V# word 3 bits 31:30 hold TYPE (0 for a buffer, 2/3 for a T#).
+        // A V# from root arguments without word 3 (e.g. a 3-SGPR push block or
+        // a partial root descriptor binding) is not tested; a compile-time
+        // constant word 3 folds the test away.
+        enum VsharpWord3 {
+            Valid,
+            Invalid,
+            Dynamic(u32),
+        }
+        let word3_reg = base.checked_add(3).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer descriptor",
+        })?;
+        let word3_state = match inst.read(Reg::S(word3_reg)) {
+            Some(val) if defined.contains(&val) && !self.scratch_undef_sgprs.contains(&val) => {
+                if self.ty(val) == Ty::Bool {
+                    return Err(ShaderError::Unsupported {
+                        offset,
+                        what: "raw mask read",
+                    });
+                }
+                if let Some(&bits) = self.scalar_const_u32.get(&val) {
+                    if bits < 0x4000_0000 {
+                        VsharpWord3::Valid
+                    } else {
+                        VsharpWord3::Invalid
+                    }
+                } else {
+                    let slot = self.slot(val, offset)?;
+                    VsharpWord3::Dynamic(self.coerce(writer, slot, self.ty(val), Ty::U32))
+                }
+            }
+            _ => VsharpWord3::Valid,
+        };
         if self.pc_rel.is_pc_smem_base(inst, *base) {
+            let byte_limit = match word3_state {
+                VsharpWord3::Valid => byte_limit,
+                VsharpWord3::Invalid => *self.u64_constants.get(&0).ok_or(
+                    ShaderError::Unsupported {
+                        offset,
+                        what: "buffer address limit",
+                    },
+                )?,
+                VsharpWord3::Dynamic(word3) => {
+                    let type_limit =
+                        *self
+                            .u32_constants
+                            .get(&0x4000_0000)
+                            .ok_or(ShaderError::Unsupported {
+                                offset,
+                                what: "buffer type limit",
+                            })?;
+                    let type_ok = self.compare(writer, OP_U_LESS_THAN, word3, type_limit);
+                    let zero64 =
+                        *self
+                            .u64_constants
+                            .get(&0)
+                            .ok_or(ShaderError::Unsupported {
+                                offset,
+                                what: "buffer address limit",
+                            })?;
+                    self.select(writer, self.u64_type, type_ok, byte_limit, zero64)
+                }
+            };
             return self.smem_pc_rel_buffer_load(
                 writer,
                 defined,
@@ -368,6 +477,17 @@ impl StageEmit<'_> {
                 offset,
             );
         }
+        let word3_opt = match word3_state {
+            VsharpWord3::Valid => None,
+            VsharpWord3::Invalid => {
+                for &(_, dst_val) in &inst.writes {
+                    self.copy_value(writer, dst_val, self.zero, Ty::U32, offset)?;
+                    defined.insert(dst_val);
+                }
+                return Ok(());
+            }
+            VsharpWord3::Dynamic(word3) => Some(word3),
+        };
         let function = if self.is_wait_load() {
             self.buffer_atomic_load
         } else {
@@ -377,9 +497,69 @@ impl StageEmit<'_> {
             offset,
             what: "buffer load helper",
         })?;
-        let mut end = self.smem_buffer_end(writer, base_address, byte_limit, *smem, offset)?;
+        let mut end =
+            self.smem_buffer_end(writer, base_address, byte_limit, word3_opt, *smem, offset)?;
         if let Some(view) = self.root_view(writer, offset)? {
             end = self.smem_view_limit(writer, end, view, base_address, *smem, offset)?;
+        }
+        // If the V# or soffset came from a lane register or a `v_readfirstlane` /
+        // `v_readlane` waterfall, gate `end` to 0 when EXEC is off (per-lane for
+        // lane-varying values, wave-uniform for readlane-tainted values in an
+        // empty wave) so garbage descriptor words are never dereferenced.
+        if self.uses_exec {
+            let mut any_varying = false;
+            let mut any_tainted = false;
+            for i in 0..4u8 {
+                if let Some(code) = base.checked_add(i)
+                    && let Some(val) = inst.read(Reg::S(code))
+                {
+                    any_varying |= self.lane_varying.contains(&val);
+                    any_tainted |= self.readlane_tainted.contains(&val);
+                }
+            }
+            if let Operand::Scalar { code, .. } = *soffset
+                && code != crate::gfx10::NULL
+                && let Some(val) = inst.read(Reg::S(code))
+            {
+                any_varying |= self.lane_varying.contains(&val);
+                any_tainted |= self.readlane_tainted.contains(&val);
+            }
+            if any_varying || any_tainted {
+                let site = self.current_site.get();
+                if let Some(lo) = self.reaching_reg_at(site, Reg::S(crate::ir::EXEC))
+                    && defined.contains(&lo)
+                {
+                    let hi = self
+                        .program
+                        .wave64
+                        .then(|| self.reaching_reg_at(site, Reg::S(crate::ir::EXEC + 1)))
+                        .flatten();
+                    let all_active = !self.efem_entry_exec
+                        && self.all_active.contains(&lo)
+                        && (!self.program.wave64
+                            || hi.is_some_and(|h| self.hi_all_active.contains(&h)));
+                    let hi_ok = !self.split_wave64_exec || hi.is_some_and(|h| defined.contains(&h));
+                    if !all_active && hi_ok {
+                        let exec_bool = self.exec_lane_bool_values(writer, lo, hi, offset)?;
+                        let gate = if any_varying {
+                            Some(exec_bool)
+                        } else if self.uses_subgroup_ballot {
+                            Some(self.wave_any_active(writer, exec_bool, offset)?)
+                        } else {
+                            None
+                        };
+                        if let Some(gate) = gate {
+                            let zero = *self.u64_constants.get(&0).ok_or(
+                                ShaderError::Unsupported {
+                                    offset,
+                                    what: "buffer address limit",
+                                },
+                            )?;
+                            end = self.select(writer, self.u64_type, gate, end, zero);
+                        }
+                    }
+                }
+            }
         }
         // The ISA ignores the immediate's low two bits for the
         // address but checks each dword's raw byte offset against the

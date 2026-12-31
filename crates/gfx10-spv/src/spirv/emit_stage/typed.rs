@@ -1419,11 +1419,20 @@ impl StageEmit<'_> {
 
         // Unbound check: FORMAT == 0 / invalid format (texel_bytes == 0) or
         // non-buffer TYPE (word3[31:30] != 0), plus ADD_TID_ENABLE == 1 on
-        // dynamic descriptors in Vertex/Fragment (RFC 0012 §9.4).
+        // dynamic descriptors in Vertex/Fragment (RFC 0012 §9.4). Fold away the
+        // TYPE check when word 3 is a compile-time constant.
         let has_format = self.compare(writer, OP_I_NOT_EQUAL, texel_bytes, self.zero);
-        let rsrc_type = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(30, offset)?);
-        let is_buffer_type = self.compare(writer, OP_I_EQUAL, rsrc_type, self.zero);
-        let mut bound = self.logical_and(writer, has_format, is_buffer_type);
+        let scalar_const_w3 = w3_val.and_then(|val| self.scalar_const_u32.get(&val).copied());
+        let mut bound = match scalar_const_w3 {
+            Some(bits) if bits < 0x4000_0000 => has_format,
+            Some(_) => self.false_id,
+            None => {
+                let rsrc_type =
+                    self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(30, offset)?);
+                let is_buffer_type = self.compare(writer, OP_I_EQUAL, rsrc_type, self.zero);
+                self.logical_and(writer, has_format, is_buffer_type)
+            }
+        };
         if !is_compute_or_mesh {
             let add_tid_sh =
                 self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(23, offset)?);

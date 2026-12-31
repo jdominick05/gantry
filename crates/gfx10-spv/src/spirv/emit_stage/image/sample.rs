@@ -214,7 +214,7 @@ impl StageEmit<'_> {
         }
 
         let Operand::Scalar {
-            code: rsrc,
+            code: rsrc_code,
             dwords: 8,
         } = rsrc
         else {
@@ -223,10 +223,12 @@ impl StageEmit<'_> {
                 what: "image descriptor",
             });
         };
-        let Some(Operand::Scalar {
-            code: srsrc,
-            dwords: 4,
-        }) = sampler
+        let Some(
+            sampler_op @ Operand::Scalar {
+                code: srsrc,
+                dwords: 4,
+            },
+        ) = sampler
         else {
             return Err(ShaderError::Unsupported {
                 offset,
@@ -377,12 +379,12 @@ impl StageEmit<'_> {
         let slot = self.read_sgpr_u32(
             defined,
             inst,
-            *rsrc,
+            *rsrc_code,
             "texture descriptor",
             "texture descriptor is not defined",
             offset,
         )?;
-        let code1 = rsrc.checked_add(1).ok_or(ShaderError::Unsupported {
+        let code1 = rsrc_code.checked_add(1).ok_or(ShaderError::Unsupported {
             offset,
             what: "texture descriptor",
         })?;
@@ -390,6 +392,18 @@ impl StageEmit<'_> {
             defined,
             inst,
             code1,
+            "texture descriptor",
+            "texture descriptor is not defined",
+            offset,
+        )?;
+        let code3 = rsrc_code.checked_add(3).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "texture descriptor",
+        })?;
+        let word3 = self.read_sgpr_u32(
+            defined,
+            inst,
+            code3,
             "texture descriptor",
             "texture descriptor is not defined",
             offset,
@@ -428,6 +442,18 @@ impl StageEmit<'_> {
                 (s_slot, s_word1)
             }
         };
+        let (gated_slot, gated_sampler) = self.gate_image_slots(
+            writer,
+            defined,
+            inst,
+            site,
+            rsrc,
+            Some(sampler_op),
+            slot,
+            Some(sampler_slot),
+            use_implicit,
+        )?;
+        let gated_sampler = gated_sampler.expect("gated sampler slot");
 
         let sample_ret_ty = |op: MimgOp| -> u32 {
             match op {
@@ -453,7 +479,7 @@ impl StageEmit<'_> {
                     what: "image set",
                 });
             };
-            let is_array = self.is_cube_array_rsrc(writer, defined, inst, *rsrc, offset)?;
+            let is_array = self.is_cube_array_word3(writer, word3, offset)?;
             let mut s_t_face = [0u32; 3];
             if let Some(coords) = &a16_coords {
                 s_t_face.copy_from_slice(&coords[..3]);
@@ -494,9 +520,10 @@ impl StageEmit<'_> {
                 ret_ty,
                 0,
                 cube_site.function,
-                slot,
+                gated_slot,
                 word1,
-                sampler_slot,
+                word3,
+                gated_sampler,
                 sampler_word1,
                 cube.dir,
             ];
@@ -666,9 +693,10 @@ impl StageEmit<'_> {
             ret_ty,
             0,
             sample.function,
-            slot,
+            gated_slot,
             word1,
-            sampler_slot,
+            word3,
+            gated_sampler,
             sampler_word1,
             coordinates,
         ];

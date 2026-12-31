@@ -196,6 +196,7 @@ fn masked_image_sample_helper_lane_policy() {
         .insert(1, vec![(4, 4, vec![[0x3F80_0000, 0, 0, 0x3F80_0000]; 16])]);
     let mut push = [0u32; 16];
     push[0] = 1;
+    push[3] = 0x9000_0FAC;
     push[8] = 1;
     push[14] = OUT as u32;
     push[15] = (OUT >> 32) as u32;

@@ -684,6 +684,7 @@ fn draw_with_dwords(
     gpu.bind_graphics_pipeline(list, pipeline)?;
     let mut push = vec![0u32; push_dwords as usize];
     push[0] = slot;
+    push[3] = 0x9000_0FAC;
     push[8] = sampler_slot;
     push[14] = scale_addr as u32;
     push[15] = (scale_addr >> 32) as u32;
@@ -1177,8 +1178,10 @@ fn draw_readonly_disjoint(
     gpu.bind_graphics_pipeline(list, pipeline)?;
     let mut push = [0u32; 28];
     push[0] = slot;
+    push[3] = 0x9000_0FAC;
     push[8] = sampler_slot;
     push[20] = uav_slot;
+    push[23] = 0x9000_0FAC;
     gpu.set_root_constants(list, RootConstants::new(0, &push))?;
     gpu.set_vertex_buffers(
         list,
