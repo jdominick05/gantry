@@ -51,8 +51,9 @@ impl StageEmit<'_> {
             OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB,
             &[self.u32_type, first, scope, mask],
         );
-        // FindLSB of an empty ballot is undefined in SPIR-V; select lane 0 for
-        // the broadcast index, and let the caller select 0 when EXEC is empty.
+        // FindLSB of an empty ballot is undefined in SPIR-V; the ISA reads
+        // lane 0 when EXEC is zero. Select it explicitly so a scalar result
+        // used after a restore is exact.
         let any = self.ballot_any(writer, mask);
         let nonzero = writer.id();
         writer.op(OP_I_NOT_EQUAL, &[self.bool_type, nonzero, any, self.zero]);
@@ -62,6 +63,18 @@ impl StageEmit<'_> {
             &[self.u32_type, selected, nonzero, first, self.zero],
         );
         Ok((selected, Some(nonzero)))
+    }
+
+    fn first_active_lane(
+        &self,
+        writer: &mut Writer,
+        defined: &std::collections::HashSet<Value>,
+        inst: &Inst,
+        mode: ReadfirstlaneMode,
+    ) -> Result<u32, ShaderError> {
+        Ok(self
+            .first_active_lane_with_nonzero(writer, defined, inst, mode)?
+            .0)
     }
 
     /// Quad-safe WQM `v_readfirstlane_b32`: extracts each active quad's first
@@ -75,7 +88,6 @@ impl StageEmit<'_> {
         defined: &std::collections::HashSet<Value>,
         inst: &Inst,
         value: u32,
-        zero_on_empty: bool,
     ) -> Result<u32, ShaderError> {
         let offset = inst.machine.offset;
         let lane_active = self.exec_lane_bool(writer, defined, inst)?;
@@ -144,17 +156,7 @@ impl StageEmit<'_> {
             OP_GROUP_NON_UNIFORM_BROADCAST,
             &[self.u32_type, broadcast, scope, q_first_val, selected_lane],
         );
-        let result = if zero_on_empty {
-            let guarded = writer.id();
-            writer.op(
-                OP_SELECT,
-                &[self.u32_type, guarded, nonzero, broadcast, self.zero],
-            );
-            guarded
-        } else {
-            broadcast
-        };
-        self.propagate_covered_to_quad(writer, result, offset)
+        self.propagate_covered_to_quad(writer, broadcast, offset)
     }
 
     /// Plan §3.2 Step 6: propagates a covered invocation's `OpGroupNonUniformBroadcast`
@@ -348,36 +350,27 @@ impl StageEmit<'_> {
             self.fragment_exec_classes,
             site,
         );
-        let pc_guarded = self.pc_rel.is_guarded_rfl(site);
-        if pc_guarded && (!matches!(mode, ReadfirstlaneMode::Standard) || !self.uses_exec) {
+        let guarded_zero = self.pc_rel.is_guarded_rfl(site);
+        if guarded_zero && (!matches!(mode, ReadfirstlaneMode::Standard) || !self.uses_exec) {
             return Err(ShaderError::Unsupported {
                 offset,
                 what: "pc pointer read as data",
             });
         }
-        let zero_on_empty = pc_guarded || !self.exec_is_all_active_at(inst);
         let value = self.operand(writer, defined, source, Ty::U32, inst)?;
         let broadcast = match mode {
             ReadfirstlaneMode::QuadSafeWqm => {
-                self.quad_broadcast_from_covered(writer, defined, inst, value, zero_on_empty)?
+                self.quad_broadcast_from_covered(writer, defined, inst, value)?
             }
             ReadfirstlaneMode::HelperOffQuad => {
-                let (lane, nonzero) =
-                    self.first_active_lane_with_nonzero(writer, defined, inst, mode)?;
+                let lane = self.first_active_lane(writer, defined, inst, mode)?;
                 let scope = self.subgroup_scope(offset)?;
                 let id = writer.id();
                 writer.op(
                     OP_GROUP_NON_UNIFORM_BROADCAST,
                     &[self.u32_type, id, scope, value, lane],
                 );
-                let result = if zero_on_empty && let Some(active) = nonzero {
-                    let guarded = writer.id();
-                    writer.op(OP_SELECT, &[self.u32_type, guarded, active, id, self.zero]);
-                    guarded
-                } else {
-                    id
-                };
-                self.propagate_covered_to_quad(writer, result, offset)?
+                self.propagate_covered_to_quad(writer, id, offset)?
             }
             ReadfirstlaneMode::Standard | ReadfirstlaneMode::HelperOffNoQuad => {
                 let (lane, nonzero) =
@@ -385,21 +378,17 @@ impl StageEmit<'_> {
                 let scope = self.subgroup_scope(offset)?;
                 // RFC 0006 S6b: broadcast the value of the first active lane.
                 // With full EXEC that is lane 0; under a narrowed EXEC it is
-                // the ballot's lowest set bit, or 0 when no lane is active.
+                // the ballot's lowest set bit, which is what the ISA reads.
                 let id = writer.id();
                 writer.op(
                     OP_GROUP_NON_UNIFORM_BROADCAST,
                     &[self.u32_type, id, scope, value, lane],
                 );
-                if pc_guarded {
+                if guarded_zero {
                     let active = nonzero.ok_or(ShaderError::Unsupported {
                         offset,
                         what: "pc pointer read as data",
                     })?;
-                    let guarded = writer.id();
-                    writer.op(OP_SELECT, &[self.u32_type, guarded, active, id, self.zero]);
-                    guarded
-                } else if zero_on_empty && let Some(active) = nonzero {
                     let guarded = writer.id();
                     writer.op(OP_SELECT, &[self.u32_type, guarded, active, id, self.zero]);
                     guarded

@@ -764,11 +764,11 @@ fn fragment_implicit_lod_preserves_quad_derivatives_with_lane_off() {
     );
 }
 
-/// Empty-wave `v_readfirstlane_b32` returns 0 locally, so a V# built from it
-/// on an empty wave is a null record and `s_buffer_load_dword` returns 0
-/// without any extra EXEC gate on the load.
+/// Straight-line `s_buffer_load_dword` through a `v_readfirstlane_b32` V# has
+/// no EXEC-dependent gate on its limit: scalar loads run whatever EXEC is, and
+/// `v_readfirstlane_b32` reads lane 0 when EXEC is empty.
 #[test]
-fn s_buffer_load_in_waterfall_empty_wave_returns_zero_without_reading() {
+fn s_buffer_load_through_readfirstlane_has_no_exec_gate() {
     const DATA: u64 = 0x0000_0003_0000_3000;
     const OUT: u64 = 0x0000_0004_0000_4000;
 
@@ -797,41 +797,18 @@ fn s_buffer_load_in_waterfall_empty_wave_returns_zero_without_reading() {
     let (root, bindings) = push_constants_root(12);
     let prog = build(&w, false);
     let m = emit_compute_root(&prog, &thread_id_io(&prog), &root, &bindings, [32, 1, 1], 0)
-        .expect("emit s_buffer_load empty-wave readfirstlane");
-    dump_module("slot_guard_s_buffer_load_waterfall", &m.words);
+        .expect("emit s_buffer_load through readfirstlane");
+    dump_module("slot_guard_s_buffer_load_readfirstlane", &m.words);
 
     let insts = instructions(&m.words);
     let u32_ty = type_32(&insts, 21);
     let entry = entry_insts(&m.words);
     let defs = entry_defs(&entry);
 
-    // Every v_readfirstlane_b32 selects 0 on an empty ballot locally.
-    let broadcasts: Vec<u32> = entry
-        .iter()
-        .filter(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BROADCAST)
-        .map(|(_, a)| a[1])
-        .collect();
-    assert_eq!(broadcasts.len(), 4, "four readfirstlane broadcasts");
-    for b_id in broadcasts {
-        let sel = entry
-            .iter()
-            .find(|(op, a)| *op == OP_SEL && a[3] == b_id)
-            .map(|(_, a)| *a)
-            .expect("empty-wave zero select for readfirstlane");
-        assert!(
-            is_ballot_zero_test(&insts, sel[2]),
-            "readfirstlane zero select must test its ballot"
-        );
-        assert_eq!(
-            u32_constant_value(&insts, u32_ty, sel[4]),
-            0,
-            "empty-wave readfirstlane must select 0"
-        );
-    }
     assert_eq!(
         entry.iter().filter(|(op, _)| *op == OP_BALLOT).count(),
         4,
-        "s_buffer_load must not add an extra ballot"
+        "only the four readfirstlane sites ballot; s_buffer_load adds none"
     );
     let sbuf_call = entry
         .iter()
@@ -846,71 +823,43 @@ fn s_buffer_load_in_waterfall_empty_wave_returns_zero_without_reading() {
         "s_buffer_load limit must not be gated by a ballot"
     );
 
-    // Empty wave (s4 = 0): readfirstlane yields 0 and the null V# makes
-    // s_buffer_load return 0 without reading poisoned GARBAGE_SLOT.
-    let mut mem = BTreeMap::from([(u64::from(GARBAGE_SLOT), 0xBAD0_DEADu32)]);
-    let push_empty = [
-        GARBAGE_SLOT,
-        0,
-        1024,
-        0,
-        0, // s4 = 0 (empty wave)
-        0,
-        0,
-        0,
-        OUT as u32,
-        (OUT >> 32) as u32,
-        256,
-        0,
-    ];
-    let mut imgs = WaveImages::default();
-    eval_spirv_wave_images(&m.words, &push_empty, 32, &mut mem, &mut imgs);
-    assert_eq!(mem[&OUT], 0, "empty-wave v_readfirstlane_b32 must return 0");
-    assert_eq!(
-        mem[&(OUT + 4)],
-        0,
-        "empty-wave s_buffer_load through null V# must return 0"
-    );
-
-    // Active wave (s4 = 16): readfirstlane forwards the active lane's V# and
-    // s_buffer_load reads DATA.
-    let mut mem_active = BTreeMap::from([(DATA, 0xCAFE_BABEu32)]);
-    let push_active = [
-        DATA as u32,
-        (DATA >> 32) as u32,
-        16,
-        0,
-        16, // s4 = 16 (half wave active)
-        0,
-        0,
-        0,
-        OUT as u32,
-        (OUT >> 32) as u32,
-        256,
-        0,
-    ];
-    eval_spirv_wave_images(&m.words, &push_active, 32, &mut mem_active, &mut imgs);
-    assert_eq!(mem_active[&OUT], DATA as u32);
-    assert_eq!(
-        mem_active[&(OUT + 4)],
-        0xCAFE_BABE,
-        "active-wave s_buffer_load must read valid V#"
-    );
+    // Both empty wave (s4 = 0, readfirstlane reads lane 0) and active wave
+    // (s4 = 16) read DATA without any EXEC gate on the scalar load.
+    for active in [0u32, 16] {
+        let mut mem = BTreeMap::from([(DATA, 0xCAFE_BABEu32)]);
+        let push = [
+            DATA as u32,
+            (DATA >> 32) as u32,
+            16,
+            0,
+            active,
+            0,
+            0,
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+            256,
+            0,
+        ];
+        let mut imgs = WaveImages::default();
+        eval_spirv_wave_images(&m.words, &push, 32, &mut mem, &mut imgs);
+        assert_eq!(mem[&OUT], DATA as u32, "active={active} readfirstlane");
+        assert_eq!(mem[&(OUT + 4)], 0xCAFE_BABE, "active={active} s_buffer_load");
+    }
 }
 
-/// `s_cselect` between an empty-wave `v_readfirstlane_b32` descriptor and a
-/// fallback descriptor has no EXEC gate on `s_buffer_load_dword`: selecting
-/// the fallback reads its buffer normally, while selecting the empty-wave
-/// descriptor sees a null record and returns 0.
+/// `s_cselect` between a `v_readfirstlane_b32` descriptor and a fallback
+/// descriptor has no EXEC-dependent select on `s_buffer_load_dword`'s limit.
 #[test]
 fn s_cselect_between_readfirstlane_and_fallback_has_no_load_gate() {
     const DATA: u64 = 0x0000_0003_0000_3000;
+    const DATA_RFL: u64 = 0x0000_0003_0000_3100;
     const OUT: u64 = 0x0000_0004_0000_4000;
 
     let mut w = Vec::new();
-    mov_v_lit(&mut w, 1, GARBAGE_SLOT);
-    mov_v_lit(&mut w, 2, 0);
-    mov_v_lit(&mut w, 3, 1024);
+    mov_v_lit(&mut w, 1, DATA_RFL as u32);
+    mov_v_lit(&mut w, 2, (DATA_RFL >> 32) as u32);
+    mov_v_lit(&mut w, 3, 16);
     mov_v_lit(&mut w, 4, 0);
     w.extend([
         0xBE8E_047E, // s_mov_b64 s[14:15], exec
@@ -965,10 +914,7 @@ fn s_cselect_between_readfirstlane_and_fallback_has_no_load_gate() {
     );
 
     let run = |select_rfl: u32| -> u32 {
-        let mut mem = BTreeMap::from([
-            (DATA, 0xCAFE_BABEu32),
-            (u64::from(GARBAGE_SLOT), 0xBAD0_DEAD),
-        ]);
+        let mut mem = BTreeMap::from([(DATA, 0xCAFE_BABEu32), (DATA_RFL, 0x1122_3344)]);
         let push = [
             DATA as u32,
             (DATA >> 32) as u32,
@@ -994,8 +940,8 @@ fn s_cselect_between_readfirstlane_and_fallback_has_no_load_gate() {
     );
     assert_eq!(
         run(1),
-        0,
-        "selecting empty-wave readfirstlane descriptor must return 0"
+        0x1122_3344,
+        "selecting readfirstlane descriptor reads lane 0's DATA_RFL"
     );
 }
 
@@ -1162,11 +1108,16 @@ fn s_buffer_load_in_ladder_behind_branch_limit_uses_no_other_block_exec() {
         }
     }
 
+    let &(OP_SEL, end_sel) = defs.get(&call[5]).expect("buffer_end select") else {
+        panic!("expected smem_buffer_end OpSelect");
+    };
+    assert!(
+        !is_ballot_zero_test(&insts, end_sel[2]),
+        "ladder s_buffer_load limit must not be gated by a ballot"
+    );
+
     let run = |branch: u32, active: u32, desc: [u32; 4]| -> u32 {
-        let mut mem = BTreeMap::from([
-            (DATA, 0xCAFE_BABEu32),
-            (u64::from(GARBAGE_SLOT), 0xBAD0_DEAD),
-        ]);
+        let mut mem = BTreeMap::from([(DATA, 0xCAFE_BABEu32)]);
         let push = [
             desc[0],
             desc[1],
@@ -1186,9 +1137,8 @@ fn s_buffer_load_in_ladder_behind_branch_limit_uses_no_other_block_exec() {
         mem[&OUT]
     };
     let valid = [DATA as u32, (DATA >> 32) as u32, 16, 0];
-    let garbage = [GARBAGE_SLOT, 0, 1024, 0];
-    assert_eq!(run(0, 0, garbage), 42, "B0 -> B2");
-    assert_eq!(run(1, 0, garbage), 0, "B0 -> B1 (empty) -> B3");
+    assert_eq!(run(0, 0, valid), 42, "B0 -> B2");
+    assert_eq!(run(1, 0, valid), 0xCAFE_BABE, "B0 -> B1 (empty, lane 0) -> B3");
     assert_eq!(run(1, 16, valid), 0xCAFE_BABE, "B0 -> B1 (active) -> B3");
     assert_eq!(run(2, 16, valid), 42, "B0 -> B1 -> B2");
 }
@@ -1644,7 +1594,7 @@ fn no_function_parameter_is_decorated_non_uniform() {
 /// T# word 3, and stale `Ty::Bool` masks in `s[base+3]`) and executes normally
 /// when `EXEC == 0`.
 #[test]
-fn s_buffer_load_ignores_word3_and_exec_zero_unless_from_empty_readfirstlane() {
+fn s_buffer_load_ignores_word3_and_exec_zero() {
     const HEAP: u64 = 0x0000_0001_0000_1000;
     const DATA: u64 = 0x0000_0003_0000_3000;
     const OUT: u64 = 0x0000_0004_0000_4000;
