@@ -388,6 +388,13 @@ fn empty_jump_steps_fold_without_changing_semantics() {
     assert_eq!(plan.ladders.len(), 1, "expected ladder");
     let module = emit_split("ladder_empty_jump_fold", &program);
     assert_spirv_dominance_and_structure(&module.words, "ladder_empty_jump_fold");
+    // Both empty `s_branch` blocks (E1, E2) must fold away into T, leaving no
+    // redundant header blocks or `OpIEqual` comparisons for them.
+    let (labels, _, _, iequals, _) = main_cf_stats(&module.words);
+    assert!(
+        iequals <= 4,
+        "expected empty s_branch steps E1/E2 to fold away, got {iequals} OpIEqual / {labels} labels"
+    );
     // Determinism across repeated emissions.
     let module2 = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit2");
     assert_eq!(module.words, module2.words);
@@ -817,4 +824,197 @@ fn compact_ladder_with_nested_loop_step_matches_model() {
         };
         assert_eq!(run_cfg_shader(&module, s0, 0), Some(expected), "s0={s0}");
     }
+}
+
+#[test]
+fn raw_32_plus_ladder_folding_below_threshold_emits_no_fn_ptrs() {
+    // 34 raw steps = 28 real short-circuit steps + 6 empty `s_branch` steps
+    // forwarding to the next real step (which has no phis). Post-fold active
+    // step count drops below COMPACT_LADDER_MIN_STEPS (32), so neither the
+    // compact loop+switch path nor `OpTypePointer Function` declarations should
+    // be emitted.
+    const TOTAL_RAW: usize = 34;
+    let is_empty = |k: usize| matches!(k, 2 | 6 | 10 | 14 | 18 | 22);
+    let mut words = Vec::new();
+    let mut stage_pc = vec![0usize; TOTAL_RAW];
+    let mut patches: Vec<(usize, usize, bool)> = Vec::new();
+
+    for k in 0..TOTAL_RAW {
+        stage_pc[k] = words.len();
+        if is_empty(k) {
+            let br = words.len();
+            words.push(0);
+            patches.push((br, k + 1, false));
+        } else {
+            words.push(s_mov_imm(4, (k + 1) as u8));
+            words.push(s_cmp_eq_imm(0, k as u8));
+            let br = words.len();
+            words.push(0);
+            patches.push((br, TOTAL_RAW + 1, true)); // -> Y
+        }
+    }
+    let x_pc = words.len();
+    words.push(s_mov_imm(5, 63));
+    words.push(s_branch(2)); // -> M
+    let y_pc = words.len();
+    words.push(s_add_u32_imm(5, 4, 10));
+    words.push(s_branch(0)); // -> M
+    words.extend(STORE_S5);
+    words.push(S_ENDPGM);
+
+    let target_pc = |t: usize| -> usize {
+        if t < TOTAL_RAW {
+            stage_pc[t]
+        } else if t == TOTAL_RAW {
+            x_pc
+        } else {
+            y_pc
+        }
+    };
+    for (br, tgt, is_cbranch) in patches {
+        let rel = (target_pc(tgt) as isize - (br + 1) as isize) as i16;
+        words[br] = if is_cbranch {
+            s_cbranch_scc1(rel)
+        } else {
+            s_branch(rel)
+        };
+    }
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("structured");
+    assert_eq!(plan.ladders.len(), 1);
+    assert!(
+        plan.ladders[0].steps.len() >= 32,
+        "expected raw step count >= 32, got {}",
+        plan.ladders[0].steps.len()
+    );
+    let module = emit_split("ladder_fold_below_threshold_no_fn_ptrs", &program);
+    let (_, loops, switches, _, _) = main_cf_stats(&module.words);
+    assert_eq!(loops, 0, "folded ladder below 32 must stay linear");
+    assert_eq!(switches, 0, "folded ladder below 32 must not emit OpSwitch");
+    let fn_ptr_count = instructions(&module.words)
+        .into_iter()
+        .filter(|&(op, args)| {
+            op == OP_TYPE_POINTER && args.get(1).copied() == Some(STORAGE_FUNCTION)
+        })
+        .count();
+    assert_eq!(
+        fn_ptr_count, 0,
+        "folded ladder below 32 must emit no OpTypePointer Function declarations"
+    );
+    assert_spirv_dominance_and_structure(&module.words, "ladder_fold_below_threshold_no_fn_ptrs");
+
+    for s0 in 0..=(TOTAL_RAW as u32 + 1) {
+        let expected = if s0 < TOTAL_RAW as u32 && !is_empty(s0 as usize) {
+            s0 + 1 + 10
+        } else {
+            63
+        };
+        assert_eq!(run_cfg_shader(&module, s0, 0), Some(expected), "s0={s0}");
+    }
+}
+
+#[test]
+fn compact_ladder_multi_acc_loads_are_deterministic() {
+    // 36-step compacted ladder where `b0` and steps 0 & 10 jump directly to
+    // step 20 (`tb`), which consumes four distinct live phis (`s4`, `s5`, `s6`,
+    // `s7`). Verifies all four accumulator `OpLoad`s are emitted in canonical
+    // order and match reference execution across every path.
+    const STAGES: usize = 36;
+    let mut words = Vec::new();
+    let mut stage_pc = vec![0usize; STAGES];
+    let mut patches: Vec<(usize, usize, bool)> = Vec::new();
+
+    // Entry (b0): initialize s4..s7; if s1 == 1 jump to step 20.
+    words.push(s_mov_imm(4, 1));
+    words.push(s_mov_imm(5, 2));
+    words.push(s_mov_imm(6, 3));
+    words.push(s_mov_imm(7, 4));
+    words.push(s_cmp_eq_imm(1, 1));
+    let b0_br = words.len();
+    words.push(0); // -> 20
+
+    for k in 0..STAGES {
+        stage_pc[k] = words.len();
+        if k == 0 {
+            words.push(s_mov_imm(4, 10));
+            words.push(s_mov_imm(5, 20));
+            words.push(s_mov_imm(6, 30));
+            words.push(s_mov_imm(7, 40));
+            words.push(s_cmp_eq_imm(1, 2));
+            let br = words.len();
+            words.push(0); // -> 20
+            patches.push((br, 20, true));
+        } else if k == 10 {
+            words.push(s_mov_imm(4, 11));
+            words.push(s_mov_imm(5, 22));
+            words.push(s_mov_imm(6, 33));
+            words.push(s_mov_imm(7, 44));
+            words.push(s_cmp_eq_imm(1, 3));
+            let br = words.len();
+            words.push(0); // -> 20
+            patches.push((br, 20, true));
+        } else if k == 20 {
+            // Consume all four live phis s4, s5, s6, s7.
+            words.push(s_add_u32_imm(4, 4, 0));
+            let s_add = |dst: u8, a: u8, b: u8| {
+                0x8000_0000 | ((dst as u32) << 16) | ((b as u32) << 8) | (a as u32)
+            };
+            words.push(s_add(4, 4, 5));
+            words.push(s_add(4, 4, 6));
+            words.push(s_add(4, 4, 7));
+            words.push(s_cmp_eq_imm(0, k as u8));
+            let br = words.len();
+            words.push(0); // -> Y
+            patches.push((br, STAGES + 1, true));
+        } else {
+            words.push(s_mov_imm(4, (k + 1) as u8));
+            words.push(s_cmp_eq_imm(0, k as u8));
+            let br = words.len();
+            words.push(0); // -> Y
+            patches.push((br, STAGES + 1, true));
+        }
+    }
+    let x_pc = words.len();
+    words.push(s_mov_imm(5, 63));
+    words.push(s_branch(2)); // -> M
+    let y_pc = words.len();
+    words.push(s_add_u32_imm(5, 4, 5));
+    words.push(s_branch(0)); // -> M
+    words.extend(STORE_S5);
+    words.push(S_ENDPGM);
+
+    let target_pc = |t: usize| -> usize {
+        if t < STAGES {
+            stage_pc[t]
+        } else if t == STAGES {
+            x_pc
+        } else {
+            y_pc
+        }
+    };
+    words[b0_br] = s_cbranch_scc1((stage_pc[20] as isize - (b0_br + 1) as isize) as i16);
+    for (br, tgt, is_cbranch) in patches {
+        let rel = (target_pc(tgt) as isize - (br + 1) as isize) as i16;
+        words[br] = if is_cbranch {
+            s_cbranch_scc1(rel)
+        } else {
+            s_branch(rel)
+        };
+    }
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("structured");
+    assert_eq!(plan.ladders.len(), 1);
+    let module = emit_split("ladder_compact_multi_acc_det", &program);
+    let module2 = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit2");
+    assert_eq!(module.words, module2.words, "non-deterministic emission");
+    let (_, loops, switches, _, _) = main_cf_stats(&module.words);
+    assert!(loops >= 1 && switches >= 1);
+    assert_spirv_dominance_and_structure(&module.words, "ladder_compact_multi_acc_det");
+
+    assert_eq!(run_cfg_shader(&module, 20, 1), Some(1 + 2 + 3 + 4 + 5));
+    assert_eq!(run_cfg_shader(&module, 20, 2), Some(10 + 20 + 30 + 40 + 5));
+    assert_eq!(run_cfg_shader(&module, 20, 3), Some(11 + 22 + 33 + 44 + 5));
+    assert_eq!(run_cfg_shader(&module, 99, 0), Some(63));
 }

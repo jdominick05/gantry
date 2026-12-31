@@ -10,8 +10,160 @@ pub(super) const COMPACT_LADDER_MIN_STEPS: usize = 32;
 /// than reloading at every later step or paying `O(N)` arms per loop-header phi.
 pub(super) const COMPACT_LADDER_CHUNK_SIZE: usize = 128;
 
-pub(super) fn should_compact_ladder(ladder: &crate::cfg::Ladder) -> bool {
-    ladder.steps.len() >= COMPACT_LADDER_MIN_STEPS
+fn ladder_effective_target(plan: &crate::cfg::Plan, from: usize, to: usize) -> crate::cfg::Target {
+    if let Some(&node) = plan.retarget.get(&(from, to)) {
+        crate::cfg::Target::Merge(node)
+    } else {
+        plan.target(from, to)
+    }
+}
+
+fn ladder_phi_target_in(plan: &crate::cfg::Plan, from: usize, to: usize) -> Option<usize> {
+    match ladder_effective_target(plan, from, to) {
+        crate::cfg::Target::Block(tb) => Some(tb),
+        crate::cfg::Target::Merge(_) => Some(to),
+        crate::cfg::Target::Continue(w) if plan.needs_continue_phis(w) => {
+            Some(plan.loops[w].header)
+        }
+        crate::cfg::Target::Continue(_) => None,
+    }
+}
+
+fn ladder_multi_exit_mid(plan: &crate::cfg::Plan, ladder: &crate::cfg::Ladder) -> Option<usize> {
+    ladder.exits.iter().find_map(|exit| match *exit {
+        crate::cfg::Target::Merge(mid) if plan.merge_block(mid).successors.len() > 1 => Some(mid),
+        _ => None,
+    })
+}
+
+fn ladder_target_sel_of(
+    program: &Program,
+    plan: &crate::cfg::Plan,
+    multi_exit_mid: Option<usize>,
+    out_b: usize,
+) -> Option<u32> {
+    let mid = multi_exit_mid?;
+    let merge = plan.merge_block(mid);
+    program.blocks[out_b]
+        .exit
+        .successors()
+        .into_iter()
+        .find(|&succ| plan.target(out_b, succ) == crate::cfg::Target::Merge(mid))
+        .map(|succ| {
+            merge
+                .successors
+                .iter()
+                .position(|&s| s == succ)
+                .expect("a loop successor") as u32
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_empty_step_folds(
+    program: &Program,
+    plan: &crate::cfg::Plan,
+    live: &std::collections::HashSet<Value>,
+    root_ptrs: &HashMap<Value, PtrClass>,
+    casts: &HashMap<(usize, usize, Value), u32>,
+    mesh_join: Option<usize>,
+    ladder: &crate::cfg::Ladder,
+    multi_exit_mid: Option<usize>,
+) -> (
+    Vec<bool>,
+    Vec<usize>,
+    HashMap<crate::cfg::Target, crate::cfg::Target>,
+) {
+    let m = ladder.steps.len();
+    let mut has_edge_cast = std::collections::HashSet::new();
+    for &(from, _, _) in casts.keys() {
+        has_edge_cast.insert(from);
+    }
+    let mut folded = vec![false; m];
+    let mut raw_fold: HashMap<crate::cfg::Target, crate::cfg::Target> = HashMap::new();
+    for (i, &step) in ladder.steps.iter().enumerate() {
+        let crate::cfg::LadderStep::Block(b) = step else {
+            continue;
+        };
+        let block = &program.blocks[b];
+        let Exit::Jump(succ) = block.exit else {
+            continue;
+        };
+        // `ir::build` retains the terminator `s_branch` inside `block.insts`,
+        // which emits no SPIR-V instruction in `StageEmit::body`.
+        let is_empty_jump = block
+            .insts
+            .iter()
+            .all(|inst| inst.writes.is_empty() && inst.name() == "s_branch");
+        if !is_empty_jump || mesh_join == Some(b) || has_edge_cast.contains(&b) {
+            continue;
+        }
+        if multi_exit_mid.is_some()
+            && ladder_target_sel_of(program, plan, multi_exit_mid, b).is_some()
+        {
+            continue;
+        }
+        if block
+            .phis
+            .iter()
+            .any(|p| live.contains(&p.value) && !root_ptrs.contains_key(&p.value))
+        {
+            continue;
+        }
+        // Do not fold a block whose outgoing edge feeds a live non-root phi
+        // in its target block (the target's phi lists `b` as a predecessor).
+        let feeds_live_phi = ladder_phi_target_in(plan, b, succ).is_some_and(|tb| {
+            let target_block = &program.blocks[tb];
+            target_block.preds.contains(&b)
+                && target_block
+                    .phis
+                    .iter()
+                    .any(|p| live.contains(&p.value) && !root_ptrs.contains_key(&p.value))
+        });
+        if feeds_live_phi {
+            continue;
+        }
+        let target = ladder_effective_target(plan, b, succ);
+        if target == crate::cfg::Target::Block(b) {
+            continue;
+        }
+        folded[i] = true;
+        raw_fold.insert(crate::cfg::Target::Block(b), target);
+    }
+    let mut fold_map: HashMap<crate::cfg::Target, crate::cfg::Target> = HashMap::new();
+    for &src in raw_fold.keys() {
+        let dst = StageEmit::resolve_folded_target(src, &raw_fold);
+        fold_map.insert(src, dst);
+    }
+    let active: Vec<usize> = (0..m).filter(|&i| !folded[i]).collect();
+    (folded, active, fold_map)
+}
+
+/// Returns `true` when `ladder` will actually take the compacted chunked
+/// `OpLoop` + `OpSwitch` emission path (measured on post-fold active steps).
+pub(super) fn will_compact_ladder(
+    program: &Program,
+    plan: &crate::cfg::Plan,
+    live: &std::collections::HashSet<Value>,
+    root_ptrs: &HashMap<Value, PtrClass>,
+    casts: &HashMap<(usize, usize, Value), u32>,
+    mesh_join: Option<usize>,
+    ladder: &crate::cfg::Ladder,
+) -> bool {
+    if ladder.steps.len() < COMPACT_LADDER_MIN_STEPS {
+        return false;
+    }
+    let multi_exit_mid = ladder_multi_exit_mid(plan, ladder);
+    let (_, active, _) = compute_empty_step_folds(
+        program,
+        plan,
+        live,
+        root_ptrs,
+        casts,
+        mesh_join,
+        ladder,
+        multi_exit_mid,
+    );
+    active.len() >= COMPACT_LADDER_MIN_STEPS
 }
 
 struct LadderCtx<'a> {
@@ -115,11 +267,7 @@ impl StageEmit<'_> {
     }
 
     fn effective_target(&self, from: usize, to: usize) -> crate::cfg::Target {
-        if let Some(&node) = self.plan.retarget.get(&(from, to)) {
-            crate::cfg::Target::Merge(node)
-        } else {
-            self.plan.target(from, to)
-        }
+        ladder_effective_target(self.plan, from, to)
     }
 
     fn resolve_folded_target(
@@ -324,14 +472,7 @@ impl StageEmit<'_> {
     }
 
     fn ladder_phi_target(&self, from: usize, to: usize) -> Option<usize> {
-        match self.effective_target(from, to) {
-            crate::cfg::Target::Block(tb) => Some(tb),
-            crate::cfg::Target::Merge(_) => Some(to),
-            crate::cfg::Target::Continue(w) if self.plan.needs_continue_phis(w) => {
-                Some(self.plan.loops[w].header)
-            }
-            crate::cfg::Target::Continue(_) => None,
-        }
+        ladder_phi_target_in(self.plan, from, to)
     }
 
     fn ladder_step_offset(&self, step: crate::cfg::LadderStep) -> usize {
@@ -343,73 +484,6 @@ impl StageEmit<'_> {
                 self.program.blocks[self.plan.loops[c].header].offset
             }
         }
-    }
-
-    fn compute_empty_step_folds(
-        &self,
-        ladder: &crate::cfg::Ladder,
-        multi_exit_mid: Option<usize>,
-        target_sel_of: &dyn Fn(usize) -> Option<u32>,
-    ) -> (
-        Vec<bool>,
-        Vec<usize>,
-        HashMap<crate::cfg::Target, crate::cfg::Target>,
-    ) {
-        let m = ladder.steps.len();
-        let mesh_join = self.mesh.and_then(|mm| mm.plan.join_block());
-        let mut has_edge_cast = std::collections::HashSet::new();
-        for &(from, _, _) in self.casts.keys() {
-            has_edge_cast.insert(from);
-        }
-        let mut folded = vec![false; m];
-        let mut raw_fold: HashMap<crate::cfg::Target, crate::cfg::Target> = HashMap::new();
-        for (i, &step) in ladder.steps.iter().enumerate() {
-            let crate::cfg::LadderStep::Block(b) = step else {
-                continue;
-            };
-            let block = &self.program.blocks[b];
-            let Exit::Jump(succ) = block.exit else {
-                continue;
-            };
-            if !block.insts.is_empty() || mesh_join == Some(b) || has_edge_cast.contains(&b) {
-                continue;
-            }
-            if multi_exit_mid.is_some() && target_sel_of(b).is_some() {
-                continue;
-            }
-            if block
-                .phis
-                .iter()
-                .any(|p| self.live.contains(&p.value) && !self.root_ptrs.contains_key(&p.value))
-            {
-                continue;
-            }
-            // Do not fold a block whose outgoing edge feeds a live non-root phi
-            // in its target block (the target's phi lists `b` as a predecessor).
-            let feeds_live_phi = self.ladder_phi_target(b, succ).is_some_and(|tb| {
-                let target_block = &self.program.blocks[tb];
-                target_block.preds.contains(&b)
-                    && target_block.phis.iter().any(|p| {
-                        self.live.contains(&p.value) && !self.root_ptrs.contains_key(&p.value)
-                    })
-            });
-            if feeds_live_phi {
-                continue;
-            }
-            let target = self.effective_target(b, succ);
-            if target == crate::cfg::Target::Block(b) {
-                continue;
-            }
-            folded[i] = true;
-            raw_fold.insert(crate::cfg::Target::Block(b), target);
-        }
-        let mut fold_map: HashMap<crate::cfg::Target, crate::cfg::Target> = HashMap::new();
-        for &src in raw_fold.keys() {
-            let dst = Self::resolve_folded_target(src, &raw_fold);
-            fold_map.insert(src, dst);
-        }
-        let active: Vec<usize> = (0..m).filter(|&i| !folded[i]).collect();
-        (folded, active, fold_map)
     }
 
     pub(super) fn emit_ladder(
@@ -439,27 +513,9 @@ impl StageEmit<'_> {
             ladder.exits.contains(&target) || ladder.exits.contains(&crate::cfg::Target::Block(tb))
         };
 
-        let multi_exit_mid = ladder.exits.iter().find_map(|exit| match *exit {
-            crate::cfg::Target::Merge(mid) if self.plan.merge_block(mid).successors.len() > 1 => {
-                Some(mid)
-            }
-            _ => None,
-        });
+        let multi_exit_mid = ladder_multi_exit_mid(self.plan, ladder);
         let target_sel_of = |out_b: usize| -> Option<u32> {
-            let mid = multi_exit_mid?;
-            let merge = self.plan.merge_block(mid);
-            self.program.blocks[out_b]
-                .exit
-                .successors()
-                .into_iter()
-                .find(|&succ| self.plan.target(out_b, succ) == crate::cfg::Target::Merge(mid))
-                .map(|succ| {
-                    merge
-                        .successors
-                        .iter()
-                        .position(|&s| s == succ)
-                        .expect("a loop successor") as u32
-                })
+            ladder_target_sel_of(self.program, self.plan, multi_exit_mid, out_b)
         };
         let mut distinct_sel: Vec<u32> = Vec::new();
         if multi_exit_mid.is_some() {
@@ -487,8 +543,16 @@ impl StageEmit<'_> {
             })
             .transpose()?;
 
-        let (folded, active, fold_map) =
-            self.compute_empty_step_folds(ladder, multi_exit_mid, &target_sel_of);
+        let (folded, active, fold_map) = compute_empty_step_folds(
+            self.program,
+            self.plan,
+            self.live,
+            self.root_ptrs,
+            self.casts,
+            self.mesh.and_then(|mm| mm.plan.join_block()),
+            ladder,
+            multi_exit_mid,
+        );
 
         let k_len = active.len();
         let mut state_of: HashMap<crate::cfg::Target, u32> = HashMap::new();
@@ -1392,6 +1456,7 @@ impl StageEmit<'_> {
         // Pre-pass: allocate `Function` `OpVariable`s for every `acc[(tb, phi.value)]`
         // fed by `b0` or any active non-end step, and validate every such phi.
         let mut acc_vars: HashMap<(usize, Value), u32> = HashMap::new();
+        let mut acc_order: Vec<(usize, Value, u32)> = Vec::new();
         let mut tb_acc_phis: HashMap<usize, Vec<Value>> = HashMap::new();
         let mut record_acc = |tb: usize, phi_val: Value, writer: &mut Writer| -> (u32, bool) {
             if let Some(&var_id) = acc_vars.get(&(tb, phi_val)) {
@@ -1399,6 +1464,7 @@ impl StageEmit<'_> {
             }
             let var_id = self.alloc_ladder_fn_var(writer, self.ty(phi_val));
             acc_vars.insert((tb, phi_val), var_id);
+            acc_order.push((tb, phi_val, var_id));
             tb_acc_phis.entry(tb).or_default().push(phi_val);
             (var_id, true)
         };
@@ -1544,8 +1610,8 @@ impl StageEmit<'_> {
                 }
             };
 
-        // Schedule `acc_vars` for `Block(tb)` steps (no extra OpVariable needed!).
-        for (&(tb, phi_val), &var_id) in &acc_vars {
+        // Schedule `acc_vars` for `Block(tb)` steps in deterministic insertion order.
+        for &(tb, phi_val, var_id) in &acc_order {
             if let Some(tb_pos) = step_block_pos[tb] {
                 schedule_cross_step_value(phi_val, tb_pos, var_id, true);
             }

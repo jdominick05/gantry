@@ -2032,19 +2032,6 @@ pub(super) fn emit_declarations(
         writer.op(OP_UNDEF, &[bool_type, bool_undef]);
         (u32_undef, f32_undef, bool_undef)
     });
-    let ladder_fn_ptrs = plan
-        .ladders
-        .iter()
-        .any(super::ladder::should_compact_ladder)
-        .then(|| {
-            let u32_ptr = writer.id();
-            writer.op(OP_TYPE_POINTER, &[u32_ptr, STORAGE_FUNCTION, u32_type]);
-            let f32_ptr = writer.id();
-            writer.op(OP_TYPE_POINTER, &[f32_ptr, STORAGE_FUNCTION, f32_type]);
-            let bool_ptr = writer.id();
-            writer.op(OP_TYPE_POINTER, &[bool_ptr, STORAGE_FUNCTION, bool_type]);
-            (u32_ptr, f32_ptr, bool_ptr)
-        });
     let merge_undefs = plan
         .merges
         .iter()
@@ -2084,6 +2071,25 @@ pub(super) fn emit_declarations(
             }
         }
     }
+
+    let mesh_join = mesh.as_ref().and_then(|m| m.plan.join_block());
+    let ladder_fn_ptrs = plan
+        .ladders
+        .iter()
+        .any(|ladder| {
+            super::ladder::will_compact_ladder(
+                program, plan, live, root_ptrs, &casts, mesh_join, ladder,
+            )
+        })
+        .then(|| {
+            let u32_ptr = writer.id();
+            writer.op(OP_TYPE_POINTER, &[u32_ptr, STORAGE_FUNCTION, u32_type]);
+            let f32_ptr = writer.id();
+            writer.op(OP_TYPE_POINTER, &[f32_ptr, STORAGE_FUNCTION, f32_type]);
+            let bool_ptr = writer.id();
+            writer.op(OP_TYPE_POINTER, &[bool_ptr, STORAGE_FUNCTION, bool_type]);
+            (u32_ptr, f32_ptr, bool_ptr)
+        });
 
     // The synthetic entry preheader is another predecessor of block 0. Each
     // live phi there needs the register's value before the loop: its program
