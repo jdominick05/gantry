@@ -104,6 +104,7 @@ pub(super) struct StageDecls {
     pub(super) bvh_loop: Option<bvh::BvhLoopIds>,
     pub(super) loop_limit: Option<loop_limit::LoopLimitIds>,
     pub(super) ladder_undefs: Option<(u32, u32, u32)>,
+    pub(super) ladder_fn_ptrs: Option<(u32, u32, u32)>,
     pub(super) merge_undefs: Option<(u32, u32, u32)>,
     pub(super) labels: Vec<u32>,
     pub(super) casts: HashMap<(usize, usize, Value), u32>,
@@ -2031,6 +2032,19 @@ pub(super) fn emit_declarations(
         writer.op(OP_UNDEF, &[bool_type, bool_undef]);
         (u32_undef, f32_undef, bool_undef)
     });
+    let ladder_fn_ptrs = plan
+        .ladders
+        .iter()
+        .any(super::ladder::should_compact_ladder)
+        .then(|| {
+            let u32_ptr = writer.id();
+            writer.op(OP_TYPE_POINTER, &[u32_ptr, STORAGE_FUNCTION, u32_type]);
+            let f32_ptr = writer.id();
+            writer.op(OP_TYPE_POINTER, &[f32_ptr, STORAGE_FUNCTION, f32_type]);
+            let bool_ptr = writer.id();
+            writer.op(OP_TYPE_POINTER, &[bool_ptr, STORAGE_FUNCTION, bool_type]);
+            (u32_ptr, f32_ptr, bool_ptr)
+        });
     let merge_undefs = plan
         .merges
         .iter()
@@ -2256,6 +2270,7 @@ pub(super) fn emit_declarations(
             report: loop_limit_report,
         }),
         ladder_undefs,
+        ladder_fn_ptrs,
         merge_undefs,
         labels,
         casts,

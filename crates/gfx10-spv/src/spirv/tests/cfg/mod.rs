@@ -4,6 +4,7 @@ mod all_exit;
 mod basic;
 mod cfg_interp;
 mod early_exits;
+mod ladder_compact;
 mod ladder_loops;
 mod masks_and_wqm;
 mod multi_exit;
