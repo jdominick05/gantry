@@ -17,6 +17,7 @@ pub mod platform;
 
 mod address_log;
 pub mod barriers;
+mod buffer_addresses;
 pub mod command;
 pub mod context;
 pub mod descriptors;

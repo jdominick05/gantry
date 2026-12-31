@@ -1139,6 +1139,9 @@ impl VkHost {
                     }
                 }
             }
+            let scratch_buffer = scratch.buffer;
+            let scratch_address = scratch.address;
+            entry.staging.push(scratch);
             let pre_barrier = [memory_barrier(
                 vk::PipelineStageFlags2::ALL_COMMANDS,
                 vk::AccessFlags2::MEMORY_WRITE,
@@ -1164,7 +1167,7 @@ impl VkHost {
                             vk_list.cmd,
                             count_addr,
                             args.address,
-                            scratch.address,
+                            scratch_address,
                             plan.stride,
                             plan.count,
                         );
@@ -1179,7 +1182,7 @@ impl VkHost {
                 .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(scratch.buffer)
+                .buffer(scratch_buffer)
                 .offset(0)
                 .size(vk::WHOLE_SIZE)];
             unsafe {
@@ -1220,16 +1223,15 @@ impl VkHost {
                         loader,
                         vk_list.cmd,
                     );
-                    unsafe { device.cmd_dispatch_indirect(vk_list.cmd, scratch.buffer, offset) };
+                    unsafe { device.cmd_dispatch_indirect(vk_list.cmd, scratch_buffer, offset) };
                     cm.after_call(call, loader, vk_list.cmd);
                 }
             } else {
                 for index in 0..plan.count {
                     let offset = u64::from(index) * packed_stride;
-                    unsafe { device.cmd_dispatch_indirect(vk_list.cmd, scratch.buffer, offset) };
+                    unsafe { device.cmd_dispatch_indirect(vk_list.cmd, scratch_buffer, offset) };
                 }
             }
-            entry.staging.push(scratch);
         } else {
             if let Some((binder, layout)) = set {
                 binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);

@@ -332,6 +332,9 @@ impl VkHost {
                     .device
                     .destroy_buffer(buffer.inner.buffer, None)
             };
+            self.allocator
+                .buffer_addresses()
+                .unregister(buffer.inner.address, buffer.inner.size);
             // `buffer.placed_heap` drops here, freeing the heap memory once
             // every bound resource and the HeapId itself are gone.
         } else {

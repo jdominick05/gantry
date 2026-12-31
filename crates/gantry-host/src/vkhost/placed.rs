@@ -589,6 +589,7 @@ impl super::VkHost {
             true,
             || Some(backing.size),
         );
+        self.allocator.buffer_addresses().register(address, size);
         let buffer = Buffer {
             buffer: vk_buf,
             allocation: crate::resources::Allocation {

@@ -1411,4 +1411,37 @@ pub trait HostGpu: Send + Sync {
             reason: "unavailable".to_owned(),
         }
     }
+
+    // ── buffer address diagnostics ───────────────────────────────────────────
+
+    /// A counter that changes whenever a buffer with a GPU device address is
+    /// created or actually destroyed, including buffers the host allocates for
+    /// itself.
+    ///
+    /// Callers that keep a copy of [`HostGpu::buffer_address_ranges`] can read
+    /// this counter to check cheaply whether the live set has changed. A buffer
+    /// stays live until its underlying device buffer is actually destroyed,
+    /// after any deferred release finishes.
+    ///
+    /// Returns `None` when this host does not track buffer address ranges (the
+    /// default).
+    fn buffer_address_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Snapshot of every live buffer's GPU address range, including memory the
+    /// host allocates on its own with a device address (such as shader-visible
+    /// descriptor heaps, static sampler tables, staging and placed buffers, and
+    /// imported host memory).
+    ///
+    /// Each entry's `size` is the size asked for at creation. The returned
+    /// [`BufferAddressRanges::generation`](crate::loss::BufferAddressRanges::generation)
+    /// matches the state of `ranges` when the snapshot was taken, so it can be
+    /// compared against [`HostGpu::buffer_address_generation`] to tell when a
+    /// cached copy is stale.
+    ///
+    /// The default returns generation `0` and an empty list.
+    fn buffer_address_ranges(&self) -> crate::loss::BufferAddressRanges {
+        crate::loss::BufferAddressRanges::default()
+    }
 }

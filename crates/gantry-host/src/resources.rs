@@ -631,6 +631,8 @@ pub struct Allocator {
     imported_type: std::sync::atomic::AtomicU32,
     /// Buffers released lately, for the report on a lost device.
     retired: Arc<crate::retired::RetiredRanges>,
+    /// Live buffers with a GPU device address, including host-internal ones.
+    buffer_addresses: crate::buffer_addresses::BufferAddressRegistry,
 }
 
 impl Allocator {
@@ -647,6 +649,7 @@ impl Allocator {
             ledger: Arc::new(MemoryLedger::new()),
             imported_type: std::sync::atomic::AtomicU32::new(0),
             retired: Default::default(),
+            buffer_addresses: Default::default(),
         }
     }
 
@@ -664,6 +667,10 @@ impl Allocator {
 
     pub(crate) fn retired(&self) -> &Arc<crate::retired::RetiredRanges> {
         &self.retired
+    }
+
+    pub(crate) fn buffer_addresses(&self) -> &crate::buffer_addresses::BufferAddressRegistry {
+        &self.buffer_addresses
     }
 
     pub(crate) fn ledger(&self) -> &Arc<MemoryLedger> {
@@ -1070,6 +1077,7 @@ impl Allocator {
             self.device
                 .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
+        self.buffer_addresses.register(address, size);
         self.ledger
             .record_buffer_created(requirements.size, is_staging_or_upload);
         if allocation.block != u32::MAX {
@@ -1174,6 +1182,7 @@ impl Allocator {
         let address = self
             .device
             .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+        self.buffer_addresses.register(address, size);
         self.ledger
             .record_imported_host_created(memory.as_raw(), alloc_size);
         self.imported_type
@@ -1201,6 +1210,8 @@ impl Allocator {
         };
         self.retired.note(buffer.address, buffer.size, kind);
         unsafe { self.device.destroy_buffer(buffer.buffer, None) };
+        self.buffer_addresses
+            .unregister(buffer.address, buffer.size);
         if let Some(meta) = self.free_and_return_meta(buffer.allocation) {
             self.ledger
                 .record_buffer_destroyed(meta.requested_bytes, meta.is_staging_or_upload);

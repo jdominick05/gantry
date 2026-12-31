@@ -347,6 +347,8 @@ run_demo formats --vkhost --validation --a8 mixed
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test conformance
 # A transition also orders accesses through another buffer over the same memory.
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test aliased_buffers
+# Live GPU buffer address ranges cover caller buffers, descriptor heaps, placed aliases and imports.
+GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --test buffer_addresses
 # The slots `texture_view_slots` answers are the indexes in the heap records
 # shaders read; only a test inside the crate sees the record bytes.
 GANTRY_VKHOST_CONFORMANCE=1 cargo test --release --locked -p gantry-host --lib -- texture_view_slots_are_the_indexes

@@ -597,9 +597,23 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
     assert_eq!(host.memory_stats(), None);
 
     // Host-side fence signalling (`signal_fence`), persistent host pointer
-    // (`buffer_host_ptr`) and view slots (`texture_view_slots`): exempted from
-    // the `MockHost` default-`Unsupported` sweep because `MockHost` overrides
-    // them.
+    // (`buffer_host_ptr`), view slots (`texture_view_slots`), and live buffer
+    // address tracking (`buffer_address_generation`, `buffer_address_ranges`):
+    // exempted from the `MockHost` default-`Unsupported` sweep because
+    // `MockHost` overrides them.
+    let generation = host
+        .buffer_address_generation()
+        .expect("MockHost tracks buffer addresses");
+    let ranges = host.buffer_address_ranges();
+    assert_eq!(ranges.generation, generation);
+    assert!(
+        ranges
+            .ranges
+            .contains(&gantry_host_api::BufferAddressRange {
+                base: address,
+                size: 256,
+            })
+    );
 
     // A refused call recorded nothing and left the lists recording: all three
     // close and submit, and the host's required surface works as before.
@@ -761,7 +775,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 57] = [
+const DEFAULTED: [&str; 59] = [
     "lost_device_report",
     "draw_indirect",
     "draw_indexed_indirect",
@@ -838,6 +852,9 @@ const DEFAULTED: [&str; 57] = [
     "create_texture_view_mapped",
     // Image address diagnostics, appended in declaration order.
     "image_address_ranges",
+    // Buffer address diagnostics, appended in declaration order.
+    "buffer_address_generation",
+    "buffer_address_ranges",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether

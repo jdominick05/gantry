@@ -2080,3 +2080,20 @@ fn memory_stats_forwards_through_the_recording_host() {
     let trace = recorder.trace().expect("still recordable");
     assert!(trace.ops.is_empty());
 }
+
+#[test]
+fn buffer_address_defaults_and_forwarding_through_recording_host() {
+    let seen = Arc::new(Requests::default());
+    // Probe inherits the trait defaults: untracked (`None`) and empty.
+    let plain = RecordingHost::new(Box::new(Probe::new(strict(Api::Vulkan, false), &seen)));
+    assert_eq!(plain.buffer_address_generation(), None);
+    assert_eq!(
+        plain.buffer_address_ranges(),
+        gantry_host_api::BufferAddressRanges {
+            generation: 0,
+            ranges: Vec::new(),
+        }
+    );
+    let trace = plain.trace().expect("still recordable");
+    assert!(trace.ops.is_empty());
+}
