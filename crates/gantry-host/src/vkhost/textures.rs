@@ -1856,6 +1856,8 @@ pub(crate) struct Texture<I> {
     /// (#165) Whether a swapchain owns the image. `destroy` leaves such a
     /// texture alone; only its swapchain releases it.
     pub(crate) swapchain: bool,
+    /// The live views over it.
+    views: Vec<TextureViewId>,
 }
 
 struct View<V> {
@@ -1880,6 +1882,7 @@ impl<I, V> TextureTable<I, V> {
             payload,
             ready,
             swapchain: false,
+            views: Vec::new(),
         })
     }
 
@@ -1890,6 +1893,7 @@ impl<I, V> TextureTable<I, V> {
             payload,
             ready: 0,
             swapchain: true,
+            views: Vec::new(),
         })
     }
 
@@ -1930,7 +1934,11 @@ impl<I, V> TextureTable<I, V> {
     /// Store a view described by `desc`, whose texture the caller checked is
     /// live.
     pub(crate) fn insert_view(&mut self, desc: TextureViewDesc, payload: V) -> TextureViewId {
-        self.views.insert(View { desc, payload })
+        let view = self.views.insert(View { desc, payload });
+        if let Ok(texture) = self.textures.get_mut(desc.texture) {
+            texture.views.push(view);
+        }
+        view
     }
 
     /// The texture a live view is over.
@@ -1950,7 +1958,11 @@ impl<I, V> TextureTable<I, V> {
     }
 
     pub(crate) fn destroy_view(&mut self, view: TextureViewId) -> Option<V> {
-        self.views.remove(view).map(|view| view.payload)
+        let removed = self.views.remove(view)?;
+        if let Ok(texture) = self.textures.get_mut(removed.desc.texture) {
+            texture.views.retain(|&over| over != view);
+        }
+        Some(removed.payload)
     }
 
     /// Remove `texture` and every view over it. Returns the image to release
@@ -2035,10 +2047,10 @@ impl<I, V> TextureTable<I, V> {
     /// Take `texture` and the views over it out of the table.
     fn remove(&mut self, texture: TextureId) -> Option<(Texture<I>, Vec<V>)> {
         let entry = self.textures.remove(texture)?;
-        let views = self
+        let views = entry
             .views
-            .remove_matching(|view| view.desc.texture == texture)
-            .into_iter()
+            .iter()
+            .filter_map(|&view| self.views.remove(view))
             .map(|view| view.payload)
             .collect();
         Some((entry, views))

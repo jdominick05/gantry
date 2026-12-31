@@ -225,23 +225,6 @@ impl<K, T> Registry<K, T> {
         Some(value)
     }
 
-    /// Remove every value `matches` selects, in place, so later ids keep
-    /// their slots.
-    pub(crate) fn remove_matching(&mut self, matches: impl Fn(&T) -> bool) -> Vec<T> {
-        let mut removed = Vec::new();
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            if slot.value.as_ref().is_some_and(&matches) {
-                if let Some(value) = slot.value.take() {
-                    if slot.generation < u32::MAX {
-                        self.free_slots.push(index as u32);
-                    }
-                    removed.push(value);
-                }
-            }
-        }
-        removed
-    }
-
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
         let Self {
             slots, free_slots, ..
