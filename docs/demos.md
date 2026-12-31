@@ -170,7 +170,7 @@ Readback values below are the constants the demo compares against.
 | `execguard` | saves and restores EXEC around a `v_cmpx` guard | `[9, 7, 0, 0]` |
 | `execmem` | stores under a narrowed mask, loads under a narrower one, restores and stores again | destination `[7, 7, FILL, FILL]`; output `[111, 0xDEAD, FILL, FILL]` |
 | `execwave` | five wave-wide EXEC cases: restores, terminal and continuing arms, a nested restore, a reconverging diamond | `[9, 9, 9, 9]`, `[7, 7, FILL, FILL]`, `[9, 9, 9, 9]`, `[9, 9, 0, 0]`, `[9, FILL, FILL, FILL]`; the same in both wave widths |
-| `waveops` | VCCNZ and VCCZ wave branches, `v_mbcnt`, `v_readfirstlane` under a full, narrowed and empty EXEC, `v_readlane` | `[9, 9, 9, 9]`, `[7, 7, 7, 7]`, `[0, 1, 2, 3]`, `[4, 4, 4, 4]`, `[8, 8, 8, 8]`, `[8, 8, 8, 8]`, `[4, 4, 4, 4]` |
+| `waveops` | VCCNZ and VCCZ wave branches, `v_mbcnt`, `v_readfirstlane` under a full, narrowed and empty EXEC, `v_readlane`, `v_writelane`, scalar VCC ALU/mask, and an outlined four-site `v_readfirstlane` helper (`OpGroupNonUniformAny` + `Broadcast`) | `[9, 9, 9, 9]`, `[7, 7, 7, 7]`, `[0, 1, 2, 3]`, `[4, 4, 4, 4]`, `[8, 8, 8, 8]`, `[8, 8, 8, 8]`, `[4, 4, 4, 4]`, `[60, 33, 55, 63]`, `[35, 39, 43, 47]`, `[20, 10, 20, 10]`, `[28, 28, 28, 28]` |
 
 ### Shader backend: workgroup memory and cross-lane moves
 

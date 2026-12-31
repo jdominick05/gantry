@@ -691,6 +691,7 @@ pub(super) fn reserve_and_write_header(
                 || setup.uses_quad_any
                 || setup.uses_quad_readfirstlane
                 || setup.wave_reduce.needs_quad_cap(),
+            uses_subgroup_vote: setup.uses_subgroup_vote,
             uses_wave_reduction: setup.uses_wave_reduction,
             uses_image_query,
             uses_min_lod,
@@ -976,6 +977,7 @@ struct HeaderDeclarations<'a> {
     uses_lds: bool,
     uses_group_id: bool,
     uses_quad_wqm: bool,
+    uses_subgroup_vote: bool,
     uses_wave_reduction: bool,
     uses_image_query: bool,
     uses_min_lod: bool,
@@ -1071,6 +1073,7 @@ fn write_header(
         uses_lds,
         uses_group_id,
         uses_quad_wqm,
+        uses_subgroup_vote,
         uses_wave_reduction,
         uses_image_query,
         uses_min_lod,
@@ -1165,8 +1168,15 @@ fn write_header(
     if wave_decision || dpp_ballot || int_mask_ballot {
         writer.op(OP_CAPABILITY, &[CAPABILITY_GROUP_NON_UNIFORM]);
         writer.op(OP_CAPABILITY, &[CAPABILITY_GROUP_NON_UNIFORM_BALLOT]);
-    } else if (uses_lane_id && !lane_local_mesh) || uses_quad_wqm || uses_wave_reduction {
+    } else if (uses_lane_id && !lane_local_mesh)
+        || uses_quad_wqm
+        || uses_subgroup_vote
+        || uses_wave_reduction
+    {
         writer.op(OP_CAPABILITY, &[CAPABILITY_GROUP_NON_UNIFORM]);
+    }
+    if uses_subgroup_vote {
+        writer.op(OP_CAPABILITY, &[CAPABILITY_GROUP_NON_UNIFORM_VOTE]);
     }
     if uses_wave_reduction {
         writer.op(OP_CAPABILITY, &[CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC]);

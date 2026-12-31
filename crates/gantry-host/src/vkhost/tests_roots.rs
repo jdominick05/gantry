@@ -2318,6 +2318,7 @@ fn compute_and_graphics_fallback_plans_accept_only_the_default_width() {
             | vk::ShaderStageFlags::FRAGMENT
             | vk::ShaderStageFlags::VERTEX,
         supported_operations: vk::SubgroupFeatureFlags::BASIC
+            | vk::SubgroupFeatureFlags::VOTE
             | vk::SubgroupFeatureFlags::ARITHMETIC
             | vk::SubgroupFeatureFlags::BALLOT
             | vk::SubgroupFeatureFlags::SHUFFLE,

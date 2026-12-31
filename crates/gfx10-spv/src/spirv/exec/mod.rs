@@ -39,7 +39,7 @@ pub(super) use mask_use::{
 pub(super) use nonzero::{ExecKnownNonZero, exec_known_nonzero};
 pub(super) use queries::{
     SaveExecOp, dpp_of, exec_is_all_active, has_split_wave64_exec, inst_checks_mask_scc,
-    is_quad_local_dpp, may_have_demote_at, needs_fragment_helper_invocation,
+    is_quad_local_dpp, mask_scc_live_in, may_have_demote_at, needs_fragment_helper_invocation,
     program_dpp_ballots_exempt, program_dpp_fetches_inactive_exempt, program_dpp_quad_reads_exempt,
     program_has_fi0_dpp_exempt, program_has_wave_decision,
     program_has_wave_decision_for_stage_exempt, program_uses_barrier, program_uses_dpp,

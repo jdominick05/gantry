@@ -100,6 +100,7 @@ pub(super) struct StageDecls {
     pub(super) flush_denormal_fn: Option<u32>,
     pub(super) legacy_mul_fn: Option<u32>,
     pub(super) transcendental_fns: [Option<u32>; 3],
+    pub(super) rfl_helpers: wave::ReadfirstlaneHelpers,
     pub(super) bvh_helper: Option<bvh::BvhHelperIds>,
     pub(super) bvh_loop: Option<bvh::BvhLoopIds>,
     pub(super) loop_limit: Option<loop_limit::LoopLimitIds>,
@@ -1174,24 +1175,13 @@ pub(super) fn emit_declarations(
     });
     let function_type = writer.id();
     writer.op(OP_TYPE_FUNCTION, &[function_type, void]);
-    let rodata_load_type = rodata_var.map(|_| {
-        let id = writer.id();
-        writer.op(OP_TYPE_FUNCTION, &[id, u32_type, u64_type, bool_type]);
-        id
-    });
+    let rodata_load_type =
+        rodata_var.map(|_| fn_type_id(writer, vec![u32_type, u64_type, bool_type]));
     let rodata_load_fn = rodata_var.map(|_| writer.id());
     // S7a's guarded LDS load and store (RFC 0007 section 5.3). Their selection
     // must not split the IR block whose successor phis name.
-    let lds_load_type = lds.map(|_| {
-        let id = writer.id();
-        writer.op(OP_TYPE_FUNCTION, &[id, u32_type, u32_type, bool_type]);
-        id
-    });
-    let lds_store_type = lds.map(|_| {
-        let id = writer.id();
-        writer.op(OP_TYPE_FUNCTION, &[id, void, u32_type, u32_type, bool_type]);
-        id
-    });
+    let lds_load_type = lds.map(|_| fn_type_id(writer, vec![u32_type, u32_type, bool_type]));
+    let lds_store_type = lds.map(|_| fn_type_id(writer, vec![void, u32_type, u32_type, bool_type]));
     let lds_load = lds.map(|_| writer.id());
     let lds_store = lds.map(|_| writer.id());
     // Shared OpTypeFunction `(u32, u32, bool) -> u32` across plain LDS atomics
@@ -1628,6 +1618,63 @@ pub(super) fn emit_declarations(
         id
     });
     let legacy_mul_fn = need_legacy_mul.then(|| writer.id());
+    let mut rfl_standard = 0usize;
+    let mut rfl_helper_off_no_exec = 0usize;
+    let mut rfl_helper_off_quad = 0usize;
+    let mut rfl_helper_off_quad_no_exec = 0usize;
+    let mut rfl_quad_safe_wqm = 0usize;
+    for (bi, block) in program.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if setup.wave_reduce.is_absorbed(bi, ii) || inst.name() != "v_readfirstlane_b32" {
+                continue;
+            }
+            let site = (bi, ii);
+            let mode = fragment_readfirstlane_mode(
+                stage,
+                program,
+                &setup.wqm,
+                setup.fragment_exec_classes.as_ref(),
+                site,
+            );
+            let guarded_zero = pc_rel.is_guarded_rfl(site);
+            match mode {
+                ReadfirstlaneMode::QuadSafeWqm if uses_exec => rfl_quad_safe_wqm += 1,
+                ReadfirstlaneMode::HelperOffQuad if uses_exec => rfl_helper_off_quad += 1,
+                ReadfirstlaneMode::HelperOffQuad => rfl_helper_off_quad_no_exec += 1,
+                ReadfirstlaneMode::Standard | ReadfirstlaneMode::HelperOffNoQuad
+                    if !guarded_zero && uses_exec =>
+                {
+                    rfl_standard += 1;
+                }
+                ReadfirstlaneMode::HelperOffNoQuad if !guarded_zero => {
+                    rfl_helper_off_no_exec += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let need_rfl_standard = rfl_standard >= wave::RFL_STANDARD_OUTLINE_THRESHOLD;
+    let need_rfl_helper_off_no_exec =
+        rfl_helper_off_no_exec >= wave::RFL_STANDARD_OUTLINE_THRESHOLD;
+    let need_rfl_helper_off_quad = rfl_helper_off_quad >= wave::RFL_QUAD_OUTLINE_THRESHOLD;
+    let need_rfl_helper_off_quad_no_exec =
+        rfl_helper_off_quad_no_exec >= wave::RFL_QUAD_OUTLINE_THRESHOLD;
+    let need_rfl_quad_safe_wqm = rfl_quad_safe_wqm >= wave::RFL_QUAD_OUTLINE_THRESHOLD;
+    let rfl_two_arg_ty = (need_rfl_standard || need_rfl_helper_off_quad || need_rfl_quad_safe_wqm)
+        .then(|| fn_type_id(writer, vec![u32_type, u32_type, bool_type]));
+    let rfl_one_arg_ty = (need_rfl_helper_off_no_exec || need_rfl_helper_off_quad_no_exec)
+        .then(|| fn_type_id(writer, vec![u32_type, u32_type]));
+    let rfl_helpers = wave::ReadfirstlaneHelpers {
+        standard: need_rfl_standard.then(|| (writer.id(), rfl_two_arg_ty.expect("rfl 2-arg ty"))),
+        helper_off_no_exec: need_rfl_helper_off_no_exec
+            .then(|| (writer.id(), rfl_one_arg_ty.expect("rfl 1-arg ty"))),
+        helper_off_quad: need_rfl_helper_off_quad
+            .then(|| (writer.id(), rfl_two_arg_ty.expect("rfl 2-arg ty"))),
+        helper_off_quad_no_exec: need_rfl_helper_off_quad_no_exec
+            .then(|| (writer.id(), rfl_one_arg_ty.expect("rfl 1-arg ty"))),
+        quad_safe_wqm: need_rfl_quad_safe_wqm
+            .then(|| (writer.id(), rfl_two_arg_ty.expect("rfl 2-arg ty"))),
+    };
     let mubuf_byte_off_type = mubuf_byte_off.then(|| {
         let id = writer.id();
         writer.op(
@@ -2262,6 +2309,7 @@ pub(super) fn emit_declarations(
         flush_denormal_fn,
         legacy_mul_fn,
         transcendental_fns,
+        rfl_helpers,
         bvh_helper,
         bvh_loop: bvh_loop_pointer.zip(bvh_loop_limit.as_ref()).map(
             |((_, variable), (limit, bounded))| bvh::BvhLoopIds {

@@ -302,6 +302,7 @@ pub fn run(context: Context) -> Result<()> {
                 ballot: true,
                 shuffle: true,
                 arithmetic: false,
+                vote: true,
                 broadcast_dynamic_id: false,
             },
             false,

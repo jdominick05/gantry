@@ -1057,6 +1057,7 @@ impl StageEmit<'_> {
         if let Some(report) = self.loop_limit.as_ref().and_then(|l| l.report) {
             self.emit_loop_limit_report_helper(writer, report);
         }
+        self.emit_readfirstlane_helpers(writer)?;
         Ok(())
     }
 }

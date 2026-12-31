@@ -653,7 +653,7 @@ pub(in crate::spirv) fn inst_checks_mask_scc(
             || wqm_mode(inst, program, types, mask_high) == WqmMode::LaneBool)
 }
 
-fn mask_scc_live_in(
+pub(in crate::spirv) fn mask_scc_live_in(
     program: &Program,
     types: &HashMap<Value, super::alu_spec::Ty>,
     mask_high: &HashSet<Value>,

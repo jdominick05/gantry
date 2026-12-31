@@ -330,6 +330,7 @@ fn subgroup_operations_are_checked_against_what_the_module_emits() {
         ballot: true,
         shuffle: true,
         arithmetic: false,
+        vote: false,
         broadcast_dynamic_id: false,
     };
     let basic = vk::SubgroupFeatureFlags::BASIC;
@@ -350,6 +351,7 @@ fn subgroup_operations_are_checked_against_what_the_module_emits() {
         ballot: false,
         shuffle: true,
         arithmetic: false,
+        vote: false,
         broadcast_dynamic_id: false,
     };
     assert!(check_subgroup_operations(
@@ -364,6 +366,7 @@ fn subgroup_operations_are_checked_against_what_the_module_emits() {
         ballot: false,
         shuffle: false,
         arithmetic: true,
+        vote: false,
         broadcast_dynamic_id: false,
     };
     let error = check_subgroup_operations("dev", arith_only, basic, false)
@@ -377,7 +380,7 @@ fn subgroup_operations_are_checked_against_what_the_module_emits() {
         false
     )
     .is_ok());
-    // S6's wave decisions still need BALLOT and subgroupBroadcastDynamicId.
+    // S6's wave decisions still need BALLOT, VOTE and subgroupBroadcastDynamicId.
     let error = check_subgroup_operations("dev", SubgroupOps::WAVE, basic, false)
         .unwrap_err()
         .to_string();
@@ -386,6 +389,15 @@ fn subgroup_operations_are_checked_against_what_the_module_emits() {
         "dev",
         SubgroupOps::WAVE,
         basic | vk::SubgroupFeatureFlags::BALLOT,
+        false,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("VOTE"), "{error}");
+    let error = check_subgroup_operations(
+        "dev",
+        SubgroupOps::WAVE,
+        basic | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::VOTE,
         false,
     )
     .unwrap_err()
@@ -435,6 +447,7 @@ fn explicit_features() -> Features {
             | vk::ShaderStageFlags::COMPUTE
             | vk::ShaderStageFlags::MESH_EXT,
         subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+            | vk::SubgroupFeatureFlags::VOTE
             | vk::SubgroupFeatureFlags::ARITHMETIC
             | vk::SubgroupFeatureFlags::BALLOT
             | vk::SubgroupFeatureFlags::SHUFFLE,
@@ -863,6 +876,7 @@ fn fallback_chaining_is_absent_for_compute_vertex_fragment_and_mesh() {
             | vk::ShaderStageFlags::COMPUTE
             | vk::ShaderStageFlags::MESH_EXT,
         subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+            | vk::SubgroupFeatureFlags::VOTE
             | vk::SubgroupFeatureFlags::BALLOT,
         subgroup_broadcast_dynamic_id: true,
         ..Features::default()
@@ -908,6 +922,7 @@ fn fallback_stage_ops_and_mesh_constraints_are_specific_refusals() {
             ballot: false,
             shuffle: false,
             arithmetic: true,
+            vote: false,
             broadcast_dynamic_id: false,
         },
     ] {

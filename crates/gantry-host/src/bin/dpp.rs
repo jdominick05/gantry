@@ -939,6 +939,7 @@ fn run(context: &Context, wave64: bool) -> Result<()> {
             ballot: spirv.uses_subgroup_ballot,
             shuffle: spirv.uses_subgroup_shuffle,
             arithmetic: spirv.uses_subgroup_arithmetic,
+            vote: spirv.uses_subgroup_vote,
             broadcast_dynamic_id: false,
         };
         let pipeline = ComputePipeline::new_with_subgroup_ops(

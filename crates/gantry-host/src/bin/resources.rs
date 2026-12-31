@@ -6220,6 +6220,7 @@ mod vkhost {
                         ballot: true,
                         shuffle: false,
                         arithmetic: false,
+                        vote: false,
                         broadcast_dynamic_id: false,
                     },
                     false,

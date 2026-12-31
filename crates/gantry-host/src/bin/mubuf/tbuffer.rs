@@ -749,6 +749,7 @@ fn run_runtime_format(
                 ballot: tid_spv.uses_subgroup_ballot,
                 shuffle: tid_spv.uses_subgroup_shuffle,
                 arithmetic: tid_spv.uses_subgroup_arithmetic,
+                vote: tid_spv.uses_subgroup_vote,
                 broadcast_dynamic_id: false,
             };
             match context.require_compute_subgroup_size_ops(size, ops) {

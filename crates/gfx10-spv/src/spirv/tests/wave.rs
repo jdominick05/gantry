@@ -1341,17 +1341,17 @@ fn readfirstlane_on_an_empty_exec_selects_lane_zero() {
         0,
         "an empty ballot selects lane 0"
     );
-    let nonzero = defined_by(&insts, OP_I_NOT_EQUAL, selected[2])
-        .expect("the select condition is the ballot's zero test");
-    let any =
-        defined_by(&insts, OP_BITWISE_OR, nonzero[2]).expect("the zero test ORs the ballot halves");
-    for half in [any[2], any[3]] {
-        let extract = defined_by(&insts, OP_COMPOSITE_EXTRACT, half).expect("a ballot half");
-        assert!(
-            defined_by(&insts, OP_GROUP_NON_UNIFORM_BALLOT, extract[2]).is_some(),
-            "the halves extract the EXEC ballot"
-        );
-    }
+    let nonzero = defined_by(&insts, OP_GROUP_NON_UNIFORM_ANY, selected[2])
+        .expect("the select condition is the subgroup any zero test");
+    assert_eq!(
+        nonzero[3],
+        insts
+            .iter()
+            .find(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BALLOT)
+            .expect("the EXEC ballot")
+            .1[3],
+        "the subgroup any consumes the same EXEC lane bit as the ballot"
+    );
 }
 
 #[test]

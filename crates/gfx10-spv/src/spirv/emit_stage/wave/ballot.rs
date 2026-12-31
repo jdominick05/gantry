@@ -135,11 +135,7 @@ impl StageEmit<'_> {
         } else {
             lane
         };
-        let mask = self.ballot(writer, lane, offset)?;
-        let any = self.ballot_any(writer, mask);
-        let nonzero = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, nonzero, any, self.zero]);
-        Ok(nonzero)
+        self.subgroup_any(writer, lane, offset)
     }
 
     /// 4-op quad-OR of `lane` across all 4 lanes of the quad.
@@ -213,6 +209,25 @@ impl StageEmit<'_> {
         Ok(not_helper)
     }
 
+    /// Per-lane boolean passed to a data ballot: masks `lane` with
+    /// `!HelperInvocation` (`BuiltIn HelperInvocation` + `Volatile`) in
+    /// `Stage::Fragment` so data ballots/votes exclude helper lanes on every
+    /// Vulkan 1.3 driver.
+    pub(in crate::spirv::emit_stage) fn ballot_data_lane(
+        &self,
+        writer: &mut Writer,
+        lane: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        if self.stage == Stage::Fragment {
+            let not_helper =
+                self.not_helper_invocation(writer, offset, "helper lane mask ballot")?;
+            Ok(self.logical_and(writer, lane, not_helper))
+        } else {
+            Ok(lane)
+        }
+    }
+
     /// Mask `lane` with `!HelperInvocation` (`BuiltIn HelperInvocation` +
     /// `Volatile`) in `Stage::Fragment` before `OpGroupNonUniformBallot`, so
     /// integer-mask ballots exclude helper lanes on every Vulkan 1.3 driver.
@@ -222,13 +237,7 @@ impl StageEmit<'_> {
         lane: u32,
         offset: usize,
     ) -> Result<u32, ShaderError> {
-        let effective = if self.stage == Stage::Fragment {
-            let not_helper =
-                self.not_helper_invocation(writer, offset, "helper lane mask ballot")?;
-            self.logical_and(writer, lane, not_helper)
-        } else {
-            lane
-        };
+        let effective = self.ballot_data_lane(writer, lane, offset)?;
         self.ballot(writer, effective, offset)
     }
 
@@ -255,18 +264,15 @@ impl StageEmit<'_> {
         self.ballot_zero_test_with_class(writer, exec_class, lane, offset)
     }
 
-    /// `%nz = (mask[0] | mask[1]) != 0` for one data ballot of `lane`.
+    /// `%nz = OpGroupNonUniformAny(Subgroup, effective)` for one data mask.
     pub(in crate::spirv::emit_stage) fn ballot_data_zero_test(
         &self,
         writer: &mut Writer,
         lane: u32,
         offset: usize,
     ) -> Result<u32, ShaderError> {
-        let mask = self.ballot_data_mask(writer, lane, offset)?;
-        let any = self.ballot_any(writer, mask);
-        let nonzero = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, nonzero, any, self.zero]);
-        Ok(nonzero)
+        let effective = self.ballot_data_lane(writer, lane, offset)?;
+        self.subgroup_any(writer, effective, offset)
     }
 
     /// One ballot of `lane`, as its `uvec4` id.
@@ -283,33 +289,51 @@ impl StageEmit<'_> {
         let scope = self.subgroup_scope(offset)?;
         let mask = writer.id();
         writer.op(OP_GROUP_NON_UNIFORM_BALLOT, &[uvec4, mask, scope, lane]);
+        self.ballot_preds.borrow_mut().insert(mask, lane);
         Ok(mask)
     }
 
-    /// `mask[0] | mask[1]`: the low 64 lane bits, never the whole `uvec4` as
-    /// a scalar.
-    pub(super) fn ballot_any(&self, writer: &mut Writer, mask: u32) -> u32 {
-        let low = writer.id();
-        writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, low, mask, 0]);
-        let high = writer.id();
-        writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, high, mask, 1]);
+    /// `OpGroupNonUniformAny` over `lane` at `Subgroup` scope.
+    pub(super) fn subgroup_any(
+        &self,
+        writer: &mut Writer,
+        lane: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let scope = self.subgroup_scope(offset)?;
         let any = writer.id();
-        writer.op(OP_BITWISE_OR, &[self.u32_type, any, low, high]);
-        any
+        writer.op(
+            OP_GROUP_NON_UNIFORM_ANY,
+            &[self.bool_type, any, scope, lane],
+        );
+        Ok(any)
     }
 
     /// One 32-bit half of `mask` (component 0 or 1).
-    pub(in crate::spirv::emit_stage) fn ballot_half(&self, writer: &mut Writer, mask: u32, half: u32) -> u32 {
+    pub(in crate::spirv::emit_stage) fn ballot_half(
+        &self,
+        writer: &mut Writer,
+        mask: u32,
+        half: u32,
+    ) -> u32 {
         let component = writer.id();
         writer.op(
             OP_COMPOSITE_EXTRACT,
             &[self.u32_type, component, mask, half],
         );
+        self.ballot_halves
+            .borrow_mut()
+            .insert(component, (mask, half));
         component
     }
 
     /// One boolean `and`, for the DPP fetch and destination decisions.
-    pub(in crate::spirv::emit_stage) fn logical_and(&self, writer: &mut Writer, left: u32, right: u32) -> u32 {
+    pub(in crate::spirv::emit_stage) fn logical_and(
+        &self,
+        writer: &mut Writer,
+        left: u32,
+        right: u32,
+    ) -> u32 {
         let id = writer.id();
         writer.op(OP_LOGICAL_AND, &[self.bool_type, id, left, right]);
         id

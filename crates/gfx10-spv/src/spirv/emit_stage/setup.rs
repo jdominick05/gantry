@@ -41,6 +41,7 @@ pub(super) struct PreparedStage {
     pub(super) efem_entry_exec: bool,
     pub(super) uses_quad_any: bool,
     pub(super) uses_quad_readfirstlane: bool,
+    pub(super) uses_subgroup_vote: bool,
     pub(super) keeps_old: bool,
     pub(super) int_mask: IntegerMaskUse,
     pub(super) wqm: WqmState,
@@ -1622,6 +1623,43 @@ pub(super) fn prepare_stage(
     if uses_quad_readfirstlane {
         u32_bits.extend(0..4);
     }
+    let has_wave_branch = program.blocks.iter().any(|block| {
+        matches!(
+            block.insts.last().map(Inst::name),
+            Some("s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz")
+        )
+    });
+    let has_rfl_vote = program.blocks.iter().enumerate().any(|(bi, block)| {
+        block.insts.iter().enumerate().any(|(ii, inst)| {
+            !wave_reduce.is_absorbed(bi, ii)
+                && inst.name() == "v_readfirstlane_b32"
+                && (uses_exec
+                    || (stage == Stage::Fragment
+                        && fragment_readfirstlane_mode(
+                            stage,
+                            program,
+                            &wqm,
+                            fragment_exec_classes.as_ref(),
+                            (bi, ii),
+                        ) != ReadfirstlaneMode::Standard))
+        })
+    });
+    let has_mask_cmp_vote = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| matches!(inst.name(), "s_cmp_eq_u64" | "s_cmp_lg_u64"));
+    let has_mimg = program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| parse_mimg(inst.name()).is_some());
+    let uses_subgroup_vote = uses_subgroup_ballot
+        && (has_wave_branch
+            || mask_scc_live_in(program, &types, &mask_high)
+            || has_rfl_vote
+            || has_mask_cmp_vote
+            || has_mimg);
     let needs_helper_inv = stage == Stage::Fragment
         && (options.helper_lane_policy() == HelperLanePolicy::Approximate
             || efem_entry_exec
@@ -1719,6 +1757,7 @@ pub(super) fn prepare_stage(
         efem_entry_exec,
         uses_quad_any,
         uses_quad_readfirstlane,
+        uses_subgroup_vote,
         keeps_old,
         int_mask,
         wqm,

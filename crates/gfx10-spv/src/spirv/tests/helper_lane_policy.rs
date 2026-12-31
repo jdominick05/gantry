@@ -338,8 +338,8 @@ fn helper_lane_mask_ballot_policy() {
         .expect("Approximate must mask post-demote SCC ballot with !HelperInvocation");
     dump_module("helper_lane_policy_post_demote_ballot", &demote_mod.words);
     assert!(
-        opcodes(&demote_mod.words).contains(&OP_GROUP_NON_UNIFORM_BALLOT),
-        "post-demote SCC test must emit GroupNonUniformBallot"
+        opcodes(&demote_mod.words).contains(&OP_GROUP_NON_UNIFORM_ANY),
+        "post-demote SCC test must emit GroupNonUniformAny"
     );
 }
 
@@ -815,9 +815,7 @@ fn approximate_permlane_fi0_undef_entry_vgpr_fallback() {
                 {
                     valid_ids.insert(inst[2]);
                 }
-                OP_SELECT
-                    if wc == 6 && u32_ty == Some(inst[1]) && valid_ids.contains(&inst[3]) =>
-                {
+                OP_SELECT if wc == 6 && u32_ty == Some(inst[1]) && valid_ids.contains(&inst[3]) => {
                     fallback = Some(inst[5]);
                     break;
                 }
@@ -906,13 +904,13 @@ fn approximate_permlane_fi0_undef_entry_vgpr_fallback() {
 
     // 3. Quad-local Fragment fi=0, bound_ctrl=0, unwritten entry v2 vs defined v2:
     let mut frag_undef = vec![
-        vop1(0x01, 1, 0x85),   // v_mov_b32 v1, 5
-        sop1(0x03, 0, 0xFF),   // s_mov_b32 s0, lit
+        vop1(0x01, 1, 0x85), // v_mov_b32 v1, 5
+        sop1(0x03, 0, 0xFF), // s_mov_b32 s0, lit
         0x4444_0000,
-        sop1(0x03, 1, 0xFF),   // s_mov_b32 s1, lit
+        sop1(0x03, 1, 0xFF), // s_mov_b32 s1, lit
         0xCCCC_8888,
-        sop1(0x25, 14, 0xC1),  // s_or_saveexec_b64 s[14:15], -1
-        0xD777_0002,           // v_permlane16_b32 v2, v1, s0, s1 (quad-local, fi=0, bc=0)
+        sop1(0x25, 14, 0xC1), // s_or_saveexec_b64 s[14:15], -1
+        0xD777_0002,          // v_permlane16_b32 v2, v1, s0, s1 (quad-local, fi=0, bc=0)
         (1 << 18) | 257,
         sop1(0x04, EXEC_LO, 14),
     ];
@@ -941,8 +939,8 @@ fn approximate_permlane_fi0_undef_entry_vgpr_fallback() {
     );
 
     let mut frag_def = vec![
-        vop1(0x01, 1, 0x85),   // v_mov_b32 v1, 5
-        vop1(0x01, 2, 0xB7),   // v_mov_b32 v2, 55 (defined old_dst!)
+        vop1(0x01, 1, 0x85), // v_mov_b32 v1, 5
+        vop1(0x01, 2, 0xB7), // v_mov_b32 v2, 55 (defined old_dst!)
         sop1(0x03, 0, 0xFF),
         0x4444_0000,
         sop1(0x03, 1, 0xFF),

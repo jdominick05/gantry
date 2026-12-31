@@ -1301,6 +1301,11 @@ pub(super) fn check_subgroup_operations(
             "device '{name}' does not support the ARITHMETIC subgroup operation a whole-wave reduction needs"
         ));
     }
+    if required.vote && !supported.contains(vk::SubgroupFeatureFlags::VOTE) {
+        return Err(anyhow!(
+            "device '{name}' does not support the VOTE subgroup operation a wave zero test needs"
+        ));
+    }
     if required.broadcast_dynamic_id && !broadcast_dynamic_id {
         return Err(anyhow!(
             "device '{name}' does not support subgroupBroadcastDynamicId, needed for a mask-relative lane broadcast in a wave-state compute shader"

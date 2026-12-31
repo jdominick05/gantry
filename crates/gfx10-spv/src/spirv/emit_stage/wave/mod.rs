@@ -18,4 +18,7 @@ pub(crate) use dpp::{DppBase, dpp_base};
 #[cfg(test)]
 pub(crate) use dpp::{dpp8_source, dpp16_source};
 pub(super) use exec::{combine_exec_classes, mask_scc_exec_class};
+pub(super) use lanes::{
+    RFL_QUAD_OUTLINE_THRESHOLD, RFL_STANDARD_OUTLINE_THRESHOLD, ReadfirstlaneHelpers,
+};
 pub(in crate::spirv) use permlane::{is_permlane, permlane_keeps_old};
