@@ -382,63 +382,6 @@ impl StageEmit<'_> {
         if let Some(view) = self.root_view(writer, offset)? {
             end = self.smem_view_limit(writer, end, view, base_address, *smem, offset)?;
         }
-        // Scalar `s_buffer_load_dword*` ignores EXEC on RDNA2 hardware, so it
-        // must execute normally even when EXEC is 0 at this site. Only gate
-        // `end` to 0 when words 0..2 of the V# or `soffset` came from a
-        // `v_readfirstlane_b32` whose own EXEC could be zero, using the EXEC
-        // value of that `v_readfirstlane_b32` site.
-        if self.uses_exec && self.uses_subgroup_ballot {
-            let mut sites: Vec<(Value, Option<Value>)> = Vec::new();
-            let mut record = |val: Value| {
-                if let Some(&RfExecOrigin::Site(lo, hi)) = self.rf_exec_origins.get(&val)
-                    && !sites.contains(&(lo, hi))
-                {
-                    sites.push((lo, hi));
-                }
-            };
-            for i in 0..3u8 {
-                if let Some(code) = base.checked_add(i)
-                    && let Some(val) = inst.read(Reg::S(code))
-                {
-                    record(val);
-                }
-            }
-            if let Operand::Scalar { code, .. } = *soffset
-                && code != crate::gfx10::NULL
-                && let Some(val) = inst.read(Reg::S(code))
-            {
-                record(val);
-            }
-            let mut gate: Option<u32> = None;
-            for (lo, hi) in sites {
-                let hi_ok = !self.split_wave64_exec || hi.is_some_and(|h| defined.contains(&h));
-                if defined.contains(&lo) && hi_ok {
-                    let exec_bool = self.exec_lane_bool_values(writer, lo, hi, offset)?;
-                    let site_gate = self.wave_any_active_for_exec(
-                        writer,
-                        Some(lo),
-                        hi,
-                        exec_bool,
-                        offset,
-                    )?;
-                    gate = Some(match gate {
-                        None => site_gate,
-                        Some(prev) => self.logical_and(writer, prev, site_gate),
-                    });
-                }
-            }
-            if let Some(gate) = gate {
-                let zero =
-                    *self
-                        .u64_constants
-                        .get(&0)
-                        .ok_or(ShaderError::Unsupported {
-                            offset,
-                            what: "buffer address limit",
-                        })?;
-                end = self.select(writer, self.u64_type, gate, end, zero);
-            }
-        }
         // The ISA ignores the immediate's low two bits for the
         // address but checks each dword's raw byte offset against the
         // byte limit. A size that is not a multiple of 4 therefore

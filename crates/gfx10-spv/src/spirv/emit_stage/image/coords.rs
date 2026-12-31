@@ -232,29 +232,7 @@ impl StageEmit<'_> {
     /// Whether `inst` executes with every relevant lane active so no extra
     /// EXEC gating on image descriptor slots is needed.
     pub(super) fn image_exec_is_all_active(&self, inst: &Inst) -> bool {
-        if !self.uses_exec && !self.efem_entry_exec {
-            return true;
-        }
-        if self.efem_entry_exec {
-            return self.uses_exec
-                && inst
-                    .read(Reg::S(crate::ir::EXEC))
-                    .is_some_and(|v| self.wqm.exact.contains(&v))
-                && exec_is_all_active(
-                    self.program,
-                    inst,
-                    self.uses_exec,
-                    self.all_active,
-                    self.hi_all_active,
-                );
-        }
-        exec_is_all_active(
-            self.program,
-            inst,
-            self.uses_exec,
-            self.all_active,
-            self.hi_all_active,
-        )
+        self.exec_is_all_active_at(inst)
     }
 
     /// Whether every dword of an image/sampler scalar descriptor operand is

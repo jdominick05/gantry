@@ -764,76 +764,100 @@ fn fragment_implicit_lod_preserves_quad_derivatives_with_lane_off() {
     );
 }
 
-/// `s_buffer_load_dword` in a waterfall with an empty wave (`EXEC == 0`):
-/// `v_readfirstlane_b32` falls back to lane 0's garbage heap index pointing to
-/// a V# whose base is unmapped `0x4363_1140` with `num_records = 1024`; the
-/// wave-uniform EXEC gate forces `end = 0`, returning 0 without touching memory.
+/// Empty-wave `v_readfirstlane_b32` returns 0 locally, so a V# built from it
+/// on an empty wave is a null record and `s_buffer_load_dword` returns 0
+/// without any extra EXEC gate on the load.
 #[test]
 fn s_buffer_load_in_waterfall_empty_wave_returns_zero_without_reading() {
-    const HEAP: u64 = 0x0000_0001_0000_1000;
     const DATA: u64 = 0x0000_0003_0000_3000;
     const OUT: u64 = 0x0000_0004_0000_4000;
 
     let w = vec![
-        0xBE89_0380, // s_mov_b32 s9, 0
-        0x3602_0081, // v_and_b32 v1, 1, v0 (lane 0 -> 0, lane 1 -> 1)
-        0xBE82_047E, // s_mov_b64 s[2:3], exec
-        0x7DA8_0010, // v_cmpx_gt_u32 exec, s16, v0 (active iff v0 < s16)
-        0x7E0C_0501, // v_readfirstlane_b32 s6, v1
-        0x8F07_8506, // s_lshl_b32 s7, s6, 5
-        0xF408_0604, // s_load_dwordx4 s[24:27], s[8:9], s7
-        7 << 25,
-        0xF420_070C, // s_buffer_load_dword s28, s[24:27], null offset:0
+        0x7E02_0200u32, // v_mov_b32 v1, s0 (base_lo)
+        0x7E04_0201,    // v_mov_b32 v2, s1 (base_hi)
+        0x7E06_0202,    // v_mov_b32 v3, s2 (num_records)
+        0x7E08_0203,    // v_mov_b32 v4, s3 (word3)
+        0xBE8E_047E,    // s_mov_b64 s[14:15], exec
+        0x7DA8_0004,    // v_cmpx_gt_u32 exec, s4, v0 (active iff v0 < s4)
+        0x7E30_0501,    // v_readfirstlane_b32 s24, v1
+        0x7E32_0502,    // v_readfirstlane_b32 s25, v2
+        0x7E34_0503,    // v_readfirstlane_b32 s26, v3
+        0x7E36_0504,    // v_readfirstlane_b32 s27, v4
+        0xF420_070C,    // s_buffer_load_dword s28, s[24:27], null offset:0
         0xFA00_0000,
-        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
-        0x7E08_021C, // v_mov_b32 v4, s28
-        0x3410_0082, // v_lshlrev_b32 v8, 2, v0
-        0xE070_1000, // buffer_store_dword v4, v8, s[40:43], null offen
-        0x7D0A_0408,
+        0xBEFE_040E,    // s_mov_b64 exec, s[14:15]
+        0x7E0A_0218,    // v_mov_b32 v5, s24 (readfirstlane result)
+        0x7E0C_021C,    // v_mov_b32 v6, s28 (s_buffer_load result)
+        0x3410_0083,    // v_lshlrev_b32 v8, 3, v0 (lane * 8)
+        0xE074_1000,    // buffer_store_dwordx2 v[5:6], v8, s[8:11], null offen
+        0x7D02_0508,
         S_ENDPGM,
     ];
 
-    let root = RootBlock::layout(
-        &[
-            RootShape::Heap(HeapKind::Resource),
-            RootShape::Constants(1),
-            RootShape::Descriptor,
-        ],
-        false,
-    )
-    .expect("root");
-    let mut bindings = vec![
-        (8, SgprBinding::Heap(HeapBinding::Ptr32 { field: 0 })),
-        (16, SgprBinding::Constant { field: 1, dword: 0 }),
-    ];
-    bindings.extend((0..4).map(|d| (40 + d as u8, SgprBinding::Descriptor { field: 2, dword: d })));
-
+    let (root, bindings) = push_constants_root(12);
     let prog = build(&w, false);
     let m = emit_compute_root(&prog, &thread_id_io(&prog), &root, &bindings, [32, 1, 1], 0)
-        .expect("emit s_buffer_load waterfall");
+        .expect("emit s_buffer_load empty-wave readfirstlane");
     dump_module("slot_guard_s_buffer_load_waterfall", &m.words);
 
-    // Record 0 (lane 0's index): garbage V# pointing to unmapped 0x4363_1140,
-    // num_records = 1024; Record 1: valid V# pointing to DATA (0xCAFE_BABE).
-    let mut mem = BTreeMap::new();
-    for (i, &word) in [GARBAGE_SLOT, 0, 1024, 0].iter().enumerate() {
-        mem.insert(HEAP + 4 * i as u64, word);
-    }
-    for (i, &word) in [DATA as u32, (DATA >> 32) as u32, 16, 0].iter().enumerate() {
-        mem.insert(HEAP + 32 + 4 * i as u64, word);
-    }
-    mem.insert(DATA, 0xCAFE_BABE);
+    let insts = instructions(&m.words);
+    let u32_ty = type_32(&insts, 21);
+    let entry = entry_insts(&m.words);
+    let defs = entry_defs(&entry);
 
-    // Empty wave (s16 = 0): falls back to lane 0 -> record 0 (garbage V#);
-    // EXEC gate forces end = 0 so it returns 0 without reading 0x4363_1140!
-    // Put a poison value at 0x4363_1140 to prove it was NEVER read.
-    mem.insert(u64::from(GARBAGE_SLOT), 0xBAD0_DEAD);
-    let push_empty = vec![
-        HEAP as u32,
-        (HEAP >> 32) as u32,
-        64,
+    // Every v_readfirstlane_b32 selects 0 on an empty ballot locally.
+    let broadcasts: Vec<u32> = entry
+        .iter()
+        .filter(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BROADCAST)
+        .map(|(_, a)| a[1])
+        .collect();
+    assert_eq!(broadcasts.len(), 4, "four readfirstlane broadcasts");
+    for b_id in broadcasts {
+        let sel = entry
+            .iter()
+            .find(|(op, a)| *op == OP_SEL && a[3] == b_id)
+            .map(|(_, a)| *a)
+            .expect("empty-wave zero select for readfirstlane");
+        assert!(
+            is_ballot_zero_test(&insts, sel[2]),
+            "readfirstlane zero select must test its ballot"
+        );
+        assert_eq!(
+            u32_constant_value(&insts, u32_ty, sel[4]),
+            0,
+            "empty-wave readfirstlane must select 0"
+        );
+    }
+    assert_eq!(
+        entry.iter().filter(|(op, _)| *op == OP_BALLOT).count(),
+        4,
+        "s_buffer_load must not add an extra ballot"
+    );
+    let sbuf_call = entry
+        .iter()
+        .find(|(op, a)| *op == OP_FN_CALL && a[0] == u32_ty && a.len() == 6)
+        .map(|(_, a)| *a)
+        .expect("s_buffer_load helper call");
+    let &(OP_SEL, end_sel) = defs.get(&sbuf_call[5]).expect("buffer_end select") else {
+        panic!("expected smem_buffer_end OpSelect");
+    };
+    assert!(
+        !is_ballot_zero_test(&insts, end_sel[2]),
+        "s_buffer_load limit must not be gated by a ballot"
+    );
+
+    // Empty wave (s4 = 0): readfirstlane yields 0 and the null V# makes
+    // s_buffer_load return 0 without reading poisoned GARBAGE_SLOT.
+    let mut mem = BTreeMap::from([(u64::from(GARBAGE_SLOT), 0xBAD0_DEADu32)]);
+    let push_empty = [
+        GARBAGE_SLOT,
         0,
-        0, // s16 = 0 (empty wave)
+        1024,
+        0,
+        0, // s4 = 0 (empty wave)
+        0,
+        0,
+        0,
         OUT as u32,
         (OUT >> 32) as u32,
         256,
@@ -841,33 +865,332 @@ fn s_buffer_load_in_waterfall_empty_wave_returns_zero_without_reading() {
     ];
     let mut imgs = WaveImages::default();
     eval_spirv_wave_images(&m.words, &push_empty, 32, &mut mem, &mut imgs);
+    assert_eq!(mem[&OUT], 0, "empty-wave v_readfirstlane_b32 must return 0");
     assert_eq!(
-        mem[&OUT], 0,
-        "empty-wave s_buffer_load must return 0 without reading garbage V#"
+        mem[&(OUT + 4)],
+        0,
+        "empty-wave s_buffer_load through null V# must return 0"
     );
 
-    // Active wave (s16 = 1 with record 0 valid): reads DATA normally.
-    let mut mem_active = BTreeMap::new();
-    for (i, &word) in [DATA as u32, (DATA >> 32) as u32, 16, 0].iter().enumerate() {
-        mem_active.insert(HEAP + 4 * i as u64, word);
-    }
-    mem_active.insert(DATA, 0xCAFE_BABE);
-    let push_active = vec![
-        HEAP as u32,
-        (HEAP >> 32) as u32,
-        64,
+    // Active wave (s4 = 16): readfirstlane forwards the active lane's V# and
+    // s_buffer_load reads DATA.
+    let mut mem_active = BTreeMap::from([(DATA, 0xCAFE_BABEu32)]);
+    let push_active = [
+        DATA as u32,
+        (DATA >> 32) as u32,
+        16,
         0,
-        16, // s16 = 16 (half wave active)
+        16, // s4 = 16 (half wave active)
+        0,
+        0,
+        0,
         OUT as u32,
         (OUT >> 32) as u32,
         256,
         0,
     ];
     eval_spirv_wave_images(&m.words, &push_active, 32, &mut mem_active, &mut imgs);
+    assert_eq!(mem_active[&OUT], DATA as u32);
     assert_eq!(
-        mem_active[&OUT], 0xCAFE_BABE,
+        mem_active[&(OUT + 4)],
+        0xCAFE_BABE,
         "active-wave s_buffer_load must read valid V#"
     );
+}
+
+/// `s_cselect` between an empty-wave `v_readfirstlane_b32` descriptor and a
+/// fallback descriptor has no EXEC gate on `s_buffer_load_dword`: selecting
+/// the fallback reads its buffer normally, while selecting the empty-wave
+/// descriptor sees a null record and returns 0.
+#[test]
+fn s_cselect_between_readfirstlane_and_fallback_has_no_load_gate() {
+    const DATA: u64 = 0x0000_0003_0000_3000;
+    const OUT: u64 = 0x0000_0004_0000_4000;
+
+    let mut w = Vec::new();
+    mov_v_lit(&mut w, 1, GARBAGE_SLOT);
+    mov_v_lit(&mut w, 2, 0);
+    mov_v_lit(&mut w, 3, 1024);
+    mov_v_lit(&mut w, 4, 0);
+    w.extend([
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0x7DA8_0004, // v_cmpx_gt_u32 exec, s4, v0 (active iff v0 < s4)
+        0x7E30_0501, // v_readfirstlane_b32 s24, v1
+        0x7E32_0502, // v_readfirstlane_b32 s25, v2
+        0x7E34_0503, // v_readfirstlane_b32 s26, v3
+        0x7E36_0504, // v_readfirstlane_b32 s27, v4
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xBF06_8105, // s_cmp_eq_u32 s5, 1 (SCC = (s5 == 1))
+    ]);
+    for d in 0..4u32 {
+        // s_cselect_b32 s[16+d], s[24+d], s[0+d]
+        w.push(0x8500_0000 | ((16 + d) << 16) | (d << 8) | (24 + d));
+    }
+    w.extend([
+        0xF420_0708, // s_buffer_load_dword s28, s[16:19], null offset:0
+        0xFA00_0000,
+        0x7E0A_021C, // v_mov_b32 v5, s28
+        0x3410_0082, // v_lshlrev_b32 v8, 2, v0
+        0xE070_1000, // buffer_store_dword v5, v8, s[8:11], null offen
+        0x7D02_0508,
+        S_ENDPGM,
+    ]);
+
+    let (root, bindings) = push_constants_root(12);
+    let prog = build(&w, false);
+    let m = emit_compute_root(&prog, &thread_id_io(&prog), &root, &bindings, [32, 1, 1], 0)
+        .expect("emit cselect fallback");
+    dump_module("slot_guard_s_buffer_load_cselect", &m.words);
+
+    let insts = instructions(&m.words);
+    let u32_ty = type_32(&insts, 21);
+    let entry = entry_insts(&m.words);
+    let defs = entry_defs(&entry);
+    assert_eq!(
+        entry.iter().filter(|(op, _)| *op == OP_BALLOT).count(),
+        4,
+        "only the four readfirstlane sites ballot; s_buffer_load adds none"
+    );
+    let sbuf_call = entry
+        .iter()
+        .find(|(op, a)| *op == OP_FN_CALL && a[0] == u32_ty && a.len() == 6)
+        .map(|(_, a)| *a)
+        .expect("s_buffer_load helper call");
+    let &(OP_SEL, end_sel) = defs.get(&sbuf_call[5]).expect("buffer_end select") else {
+        panic!("expected smem_buffer_end OpSelect");
+    };
+    assert!(
+        !is_ballot_zero_test(&insts, end_sel[2]),
+        "cselect fallback load must not carry a ballot gate on its limit"
+    );
+
+    let run = |select_rfl: u32| -> u32 {
+        let mut mem = BTreeMap::from([
+            (DATA, 0xCAFE_BABEu32),
+            (u64::from(GARBAGE_SLOT), 0xBAD0_DEAD),
+        ]);
+        let push = [
+            DATA as u32,
+            (DATA >> 32) as u32,
+            16,
+            0,
+            0, // s4 = 0 (empty wave at readfirstlane)
+            select_rfl,
+            0,
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+            256,
+            0,
+        ];
+        let mut imgs = WaveImages::default();
+        eval_spirv_wave_images(&m.words, &push, 32, &mut mem, &mut imgs);
+        mem[&OUT]
+    };
+    assert_eq!(
+        run(0),
+        0xCAFE_BABE,
+        "selecting fallback must read DATA even when readfirstlane ran with EXEC == 0"
+    );
+    assert_eq!(
+        run(1),
+        0,
+        "selecting empty-wave readfirstlane descriptor must return 0"
+    );
+}
+
+/// Lane-varying `image_gather4_lz` in a fragment shader uses per-lane slot
+/// selection rather than `quad_any`, so it must not declare
+/// `GroupNonUniformQuad`.
+#[test]
+fn fragment_lane_varying_gather4_declares_no_quad_capability() {
+    const OP_QUAD_SWAP: u32 = 366;
+    let (root, bindings) = push_constants_root(16);
+    let mut w = vec![
+        0x7E08_02F0u32, // v_mov_b32 v4, 0.5
+        0x7E0A_02F0,    // v_mov_b32 v5, 0.5
+    ];
+    for k in 6..10u32 {
+        mov_v_lit(&mut w, k, 0xDEAD_0000 | k);
+    }
+    w.extend([
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x7C22_08FF, // v_cmpx_lt_f32 exec, 0.1, v4
+        0.1f32.to_bits(),
+        0xBE86_047E,                           // s_mov_b64 s[6:7], exec (T# lane-varying)
+        mimg_w0(0x047, 1, 0x1, false, false),  // image_gather4_lz 2D
+        mimg_w1(6, 4, 0, Some(8)),
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xF800_080F, // exp mrt0 v6, v7, v8, v9 done
+        (9 << 24) | (8 << 16) | (7 << 8) | 6,
+        S_ENDPGM,
+    ]);
+    let p = build(&w, false);
+    let m = emit_fragment_root_with_options(
+        &p,
+        &Io::default(),
+        &root,
+        &bindings,
+        &ParamWidths::default(),
+        EmitOptions::default().with_helper_lane_policy(HelperLanePolicy::Approximate),
+    )
+    .expect("emit fragment lane-varying gather4_lz");
+    dump_module("slot_guard_frag_lane_varying_gather4", &m.words);
+    let insts = instructions(&m.words);
+    assert!(
+        !insts
+            .iter()
+            .any(|(op, a)| *op == OP_CAPABILITY && a[0] == 68),
+        "lane-varying fragment gather4_lz must not declare GroupNonUniformQuad"
+    );
+    assert!(
+        !opcodes(&m.words).contains(&OP_QUAD_SWAP),
+        "lane-varying fragment gather4_lz must not emit OpGroupNonUniformQuadSwap"
+    );
+}
+
+/// Ladder CFG (`B0 -> {B1, B2}`, `B1 -> {B2, B3}`): `B1` narrows EXEC and
+/// builds a V# via `v_readfirstlane_b32`, and `B3` runs `s_buffer_load_dword`
+/// behind the branch. The emitted limit for the load must not reference any
+/// EXEC value from another block.
+#[test]
+fn s_buffer_load_in_ladder_behind_branch_limit_uses_no_other_block_exec() {
+    const DATA: u64 = 0x0000_0003_0000_3000;
+    const OUT: u64 = 0x0000_0004_0000_4000;
+
+    let w = vec![
+        0x7E02_0200u32, //  0: B0: v_mov_b32 v1, s0
+        0x7E04_0201,    //  1:     v_mov_b32 v2, s1
+        0x7E06_0202,    //  2:     v_mov_b32 v3, s2
+        0x7E08_0203,    //  3:     v_mov_b32 v4, s3
+        0xBF06_8004,    //  4:     s_cmp_eq_u32 s4, 0
+        0xBF85_0009,    //  5:     s_cbranch_scc1 +9 -> 15 (B2)
+        0xBE8E_047E,    //  6: B1: s_mov_b64 s[14:15], exec
+        0x7DA8_0005,    //  7:     v_cmpx_gt_u32 exec, s5, v0
+        0x7E30_0501,    //  8:     v_readfirstlane_b32 s24, v1
+        0x7E32_0502,    //  9:     v_readfirstlane_b32 s25, v2
+        0x7E34_0503,    // 10:     v_readfirstlane_b32 s26, v3
+        0x7E36_0504,    // 11:     v_readfirstlane_b32 s27, v4
+        0xBEFE_040E,    // 12:     s_mov_b64 exec, s[14:15]
+        0xBF06_8104,    // 13:     s_cmp_eq_u32 s4, 1
+        0xBF85_0006,    // 14:     s_cbranch_scc1 +6 -> 21 (B3)
+        0xBE9C_03AA,    // 15: B2: s_mov_b32 s28, 42
+        0x7E0A_021C,    // 16:     v_mov_b32 v5, s28
+        0x3410_0082,    // 17:     v_lshlrev_b32 v8, 2, v0
+        0xE070_1000,    // 18:     buffer_store_dword v5, v8, s[8:11], null offen
+        0x7D02_0508,    // 19:
+        S_ENDPGM,       // 20:
+        0xF420_070C,    // 21: B3: s_buffer_load_dword s28, s[24:27], null offset:0
+        0xFA00_0000,    // 22:
+        0x7E0A_021C,    // 23:     v_mov_b32 v5, s28
+        0x3410_0082,    // 24:     v_lshlrev_b32 v8, 2, v0
+        0xE070_1000,    // 25:     buffer_store_dword v5, v8, s[8:11], null offen
+        0x7D02_0508,    // 26:
+        S_ENDPGM,       // 27:
+    ];
+
+    let (root, bindings) = push_constants_root(12);
+    let prog = build(&w, false);
+    let m = emit_compute_root(&prog, &thread_id_io(&prog), &root, &bindings, [32, 1, 1], 0)
+        .expect("emit ladder s_buffer_load");
+    dump_module("slot_guard_s_buffer_load_ladder", &m.words);
+
+    let insts = instructions(&m.words);
+    let u32_ty = type_32(&insts, 21);
+    let bool_ty = bool_type_id(&insts);
+    let entry = entry_insts(&m.words);
+    let defs = entry_defs(&entry);
+
+    let mut cur_bb = 0u32;
+    let mut block_of: HashMap<u32, u32> = HashMap::new();
+    let mut bool_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut sbuf_call: Option<(u32, &[u32])> = None;
+    for &(op, a) in &entry {
+        if op == OP_LABEL {
+            cur_bb = a[0];
+            continue;
+        }
+        if a.len() >= 2 && !matches!(op, 246 | 247 | 248 | 249 | 250 | 253 | 254 | 62) {
+            block_of.insert(a[1], cur_bb);
+            if a[0] == bool_ty {
+                bool_ids.insert(a[1]);
+            }
+        }
+        if op == OP_FN_CALL && a[0] == u32_ty && a.len() == 6 {
+            sbuf_call = Some((cur_bb, a));
+        }
+    }
+    let (load_bb, call) = sbuf_call.expect("s_buffer_load helper call");
+    assert!(
+        entry.iter().any(|(op, _)| *op == OP_PHI),
+        "ladder must lift values across branch with OpPhi"
+    );
+
+    // Walk the load's limit (`call[5]`) through non-phi/non-constant defs:
+    // every instruction must live in `load_bb`, with no ballot and no bool
+    // (EXEC) value from another block.
+    let mut stack = vec![call[5]];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(&(op, ops)) = defs.get(&id) {
+            assert_eq!(
+                block_of.get(&id).copied(),
+                Some(load_bb),
+                "s_buffer_load limit def %{id} must stay in load block"
+            );
+            assert_ne!(op, OP_BALLOT, "s_buffer_load limit must not ballot");
+            let inputs = if op == OP_COMPOSITE_EXTRACT {
+                &ops[2..3]
+            } else {
+                &ops[2..]
+            };
+            for &arg in inputs {
+                if bool_ids.contains(&arg) {
+                    assert_eq!(
+                        block_of.get(&arg).copied(),
+                        Some(load_bb),
+                        "s_buffer_load limit must not reference bool/EXEC %{arg} from another block"
+                    );
+                }
+                if defs.contains_key(&arg) {
+                    stack.push(arg);
+                }
+            }
+        }
+    }
+
+    let run = |branch: u32, active: u32, desc: [u32; 4]| -> u32 {
+        let mut mem = BTreeMap::from([
+            (DATA, 0xCAFE_BABEu32),
+            (u64::from(GARBAGE_SLOT), 0xBAD0_DEAD),
+        ]);
+        let push = [
+            desc[0],
+            desc[1],
+            desc[2],
+            desc[3],
+            branch,
+            active,
+            0,
+            0,
+            OUT as u32,
+            (OUT >> 32) as u32,
+            256,
+            0,
+        ];
+        let mut imgs = WaveImages::default();
+        eval_spirv_wave_images(&m.words, &push, 32, &mut mem, &mut imgs);
+        mem[&OUT]
+    };
+    let valid = [DATA as u32, (DATA >> 32) as u32, 16, 0];
+    let garbage = [GARBAGE_SLOT, 0, 1024, 0];
+    assert_eq!(run(0, 0, garbage), 42, "B0 -> B2");
+    assert_eq!(run(1, 0, garbage), 0, "B0 -> B1 (empty) -> B3");
+    assert_eq!(run(1, 16, valid), 0xCAFE_BABE, "B0 -> B1 (active) -> B3");
+    assert_eq!(run(2, 16, valid), 42, "B0 -> B1 -> B2");
 }
 
 /// Every vector V# buffer path (raw & structured `buffer_load*`,
@@ -1319,8 +1642,7 @@ fn no_function_parameter_is_decorated_non_uniform() {
 
 /// Scalar `s_buffer_load_dword*` ignores word 3 (including `0xDEAD_BEEF`,
 /// T# word 3, and stale `Ty::Bool` masks in `s[base+3]`) and executes normally
-/// when `EXEC == 0`, UNLESS its words 0..2 or `soffset` came from a
-/// `v_readfirstlane_b32` whose own `EXEC` was zero.
+/// when `EXEC == 0`.
 #[test]
 fn s_buffer_load_ignores_word3_and_exec_zero_unless_from_empty_readfirstlane() {
     const HEAP: u64 = 0x0000_0001_0000_1000;
@@ -1414,9 +1736,8 @@ fn s_buffer_load_ignores_word3_and_exec_zero_unless_from_empty_readfirstlane() {
     );
 
     // 3. `v_readfirstlane_b32` runs while EXEC is nonzero (`v0 < 16`), THEN
-    //    EXEC is narrowed to 0 before `s_buffer_load_dword`: the gate must
-    //    test the `v_readfirstlane_b32` site's EXEC (nonzero), NOT the
-    //    `s_buffer_load_dword` site's EXEC (zero), so it returns 0xCAFE_BABE!
+    //    EXEC is narrowed to 0 before `s_buffer_load_dword`: the load has no
+    //    EXEC gate of its own and returns 0xCAFE_BABE.
     let w_rf_then_zero = vec![
         0xBE89_0380, // s_mov_b32 s9, 0
         0x7E02_0280, // v_mov_b32 v1, 0
@@ -1447,7 +1768,7 @@ fn s_buffer_load_ignores_word3_and_exec_zero_unless_from_empty_readfirstlane() {
     eval_spirv_wave_images(&m_rf.words, &push, 32, &mut mem_rf, &mut imgs);
     assert_eq!(
         mem_rf[&OUT], 0xCAFE_BABE,
-        "s_buffer_load must gate on v_readfirstlane's EXEC (nonzero), not its own (0)"
+        "s_buffer_load must execute normally under EXEC == 0 after a nonzero readfirstlane"
     );
 }
 

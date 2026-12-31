@@ -1294,8 +1294,8 @@ fn readfirstlane_on_an_empty_exec_selects_lane_zero() {
     // v_mov_b32 v0, 0 ; v_mov_b32 v1, 7 ; save exec ;
     // v_cmpx_gt_u32 0, v0 (clears EXEC) ; v_readfirstlane_b32 s4, v1 ;
     // restore exec ; s_endpgm
-    // The ISA reads lane 0 when EXEC is zero; BallotFindLSB is undefined for
-    // an empty ballot, so the emitter selects zero explicitly.
+    // BallotFindLSB is undefined for an empty ballot, so the emitter selects
+    // lane 0 for the broadcast and selects 0 for the result when EXEC is empty.
     let program = build(
         &[
             0x7E00_0280, // v_mov_b32 v0, 0
@@ -1341,6 +1341,17 @@ fn readfirstlane_on_an_empty_exec_selects_lane_zero() {
             "the halves extract the EXEC ballot"
         );
     }
+    let result_sel = insts
+        .iter()
+        .find(|(op, operands)| *op == OP_SELECT && operands[3] == broadcast[1])
+        .map(|(_, operands)| operands)
+        .expect("empty-wave zero select wraps the broadcast result");
+    assert_eq!(result_sel[2], selected[2], "result select reuses nonzero");
+    assert_eq!(
+        u32_constant_value(&insts, u32_type, result_sel[4]),
+        0,
+        "empty wave yields 0"
+    );
 }
 
 #[test]

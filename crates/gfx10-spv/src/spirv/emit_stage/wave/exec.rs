@@ -124,6 +124,34 @@ impl StageEmit<'_> {
         Ok(combined)
     }
 
+    /// Whether `inst` executes with every relevant lane active (`!uses_exec && !efem_entry_exec`,
+    /// or `exec_is_all_active`, requiring exact WQM under EFEM).
+    pub(in crate::spirv::emit_stage) fn exec_is_all_active_at(&self, inst: &Inst) -> bool {
+        if !self.uses_exec && !self.efem_entry_exec {
+            return true;
+        }
+        if self.efem_entry_exec {
+            return self.uses_exec
+                && inst
+                    .read(Reg::S(crate::ir::EXEC))
+                    .is_some_and(|v| self.wqm.exact.contains(&v))
+                && exec_is_all_active(
+                    self.program,
+                    inst,
+                    self.uses_exec,
+                    self.all_active,
+                    self.hi_all_active,
+                );
+        }
+        exec_is_all_active(
+            self.program,
+            inst,
+            self.uses_exec,
+            self.all_active,
+            self.hi_all_active,
+        )
+    }
+
     /// The EXEC boolean in force at `inst`. The IR records it as an implicit
     /// read; `None` when the program never changes or tests EXEC, in which
     /// case entry's `true` is its only value.

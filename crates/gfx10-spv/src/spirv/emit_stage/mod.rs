@@ -64,7 +64,7 @@ use header::{
 };
 use helpers::{HelperTypes, storage_coord_type};
 use mesh::{MeshEmit, MeshPlan, MeshTypes};
-use setup::{PreparedStage, RfExecOrigin};
+use setup::PreparedStage;
 use std::collections::{BTreeMap, BTreeSet};
 use typed::TypedFns;
 
@@ -616,7 +616,6 @@ pub(super) fn emit_stage_with_emit_options(
         scratch_undef_sgprs: &setup.scratch_undef_sgprs,
         mask_high: &setup.mask_high,
         lane_varying: &setup.lane_varying,
-        rf_exec_origins: &setup.rf_exec_origins,
         uses_subgroup_ballot: setup.wave_decision || setup.dpp_ballot || setup.int_mask.ballot,
         unlaunched_masks: &setup.unlaunched_masks,
         dpp_exists: setup.dpp_exists,
@@ -913,9 +912,6 @@ pub(super) struct StageEmit<'a> {
     mask_high: &'a std::collections::HashSet<Value>,
     /// Values that can differ between the lanes of a wave (`lane_varying_values`).
     lane_varying: &'a std::collections::HashSet<Value>,
-    /// Exact `(exec_lo, exec_hi)` origins for scalar values derived from a
-    /// potentially-empty `v_readfirstlane_b32`.
-    rf_exec_origins: &'a HashMap<Value, RfExecOrigin>,
     /// Whether the module declares `GroupNonUniformBallot` (wave decision, DPP
     /// ballot, or integer-mask ballot).
     uses_subgroup_ballot: bool,

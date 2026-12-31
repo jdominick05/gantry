@@ -17,8 +17,8 @@
 //! - V6 `readfirstlane` under a narrowed EXEC: lanes 1, 2 and 3 are active and
 //!   the first active lane's `v0 + 4` is 8 -> `[8, 8, 8, 8]`. A lowering that
 //!   read literal lane 0 would broadcast 4;
-//! - V7 `readfirstlane` with EXEC cleared: the ISA reads lane 0, so the
-//!   restored wave stores 4 -> `[4, 4, 4, 4]`;
+//! - V7 `readfirstlane` with EXEC cleared: with no active lane the result is
+//!   zero, so the restored wave stores `[0, 0, 0, 0]`;
 //! - V8 `writelane`: writes scalar `s4 = 55` into dynamic SGPR lane `s5 = 2`
 //!   and inline `33` into lane `1` while EXEC is narrowed to lane 0 alone,
 //!   proving EXEC-independent lane writes and `old(vdst)` preservation on
@@ -153,14 +153,14 @@ const CASES: [Case; 10] = [
             0x4A02_0084, // v_add_nc_u32 v1, 4, v0 (4, 8, 12, 16)
             0xBE8C_047E, // s_mov_b64 s[12:13], exec
             0x7DA8_0080, // v_cmpx_gt_u32 0, v0 (clears EXEC)
-            0x7E08_0501, // v_readfirstlane_b32 s4, v1 (lane 0 = 4)
+            0x7E08_0501, // v_readfirstlane_b32 s4, v1 (empty wave -> 0)
             0xBEFE_040C, // s_mov_b64 exec, s[12:13]
             0x7E04_0204, // v_mov_b32 v2, s4
             0xDC70_8000, // global_store_dword v0, v2, s[0:1]
             0x0000_0200,
             0xBF81_0000, // s_endpgm
         ],
-        expected: [4, 4, 4, 4],
+        expected: [0, 0, 0, 0],
         wave_state: true,
     },
     Case {

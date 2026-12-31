@@ -1,17 +1,6 @@
 use super::wave::DppBase;
 use super::*;
 
-/// Provenance of a scalar SSA value from a `v_readfirstlane_b32` whose own
-/// `EXEC` mask may be zero.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RfExecOrigin {
-    /// Derived strictly from `v_readfirstlane_b32` site(s) sharing this exact
-    /// `(exec_lo, exec_hi)` value pair.
-    Site(Value, Option<Value>),
-    /// Merged across multiple distinct sites or with an untainted path.
-    Ambiguous,
-}
-
 pub(super) struct PreparedStage {
     pub(super) rtz_interp_p2: std::collections::HashSet<(usize, usize)>,
     pub(super) wait_loads: std::collections::HashSet<(usize, usize)>,
@@ -66,7 +55,6 @@ pub(super) struct PreparedStage {
     pub(super) uses_runtime_format: bool,
     pub(super) packed_float: bool,
     pub(super) lane_varying: std::collections::HashSet<Value>,
-    pub(super) rf_exec_origins: HashMap<Value, RfExecOrigin>,
     pub(super) u32_bits: Vec<u32>,
     pub(super) f32_bits: Vec<u32>,
     pub(super) u64_bits: Vec<u64>,
@@ -1603,17 +1591,10 @@ pub(super) fn prepare_stage(
             || has_fragment_fi0_permlane
             || uses_ds_quad_swizzle;
     let efem_entry_exec = stage == Stage::Fragment && (uses_exec || has_fragment_fi0_cross_lane);
-    let rf_exec_origins = compute_rf_exec_origins(
-        program,
-        uses_exec,
-        efem_entry_exec,
-        &all_active,
-        &hi_all_active,
-    );
     let uses_subgroup_ballot = wave_decision || dpp_ballot || int_mask.ballot;
     let uses_quad_any = fragment_exec_classes.as_ref().is_some_and(|classes| {
         program_uses_quad_any(program, &types, &mask_high, &const_u32, &live, classes)
-            || fragment_image_or_sbuf_uses_quad_any(
+            || fragment_image_uses_quad_any(
                 program,
                 uses_exec,
                 efem_entry_exec,
@@ -1624,7 +1605,6 @@ pub(super) fn prepare_stage(
                 &lane_varying,
                 &static_sampler_sites,
                 &static_sampler_groups,
-                &rf_exec_origins,
                 classes,
             )
     });
@@ -1747,7 +1727,6 @@ pub(super) fn prepare_stage(
         uses_runtime_format,
         packed_float,
         lane_varying,
-        rf_exec_origins,
         u32_bits,
         f32_bits,
         u64_bits,
@@ -1783,121 +1762,8 @@ pub(super) fn prepare_stage(
     })
 }
 
-fn compute_rf_exec_origins(
-    program: &Program,
-    uses_exec: bool,
-    efem_entry_exec: bool,
-    all_active: &std::collections::HashSet<Value>,
-    hi_all_active: &std::collections::HashSet<Value>,
-) -> HashMap<Value, RfExecOrigin> {
-    let mut origins: HashMap<Value, RfExecOrigin> = HashMap::new();
-    if !uses_exec {
-        return origins;
-    }
-    for block in &program.blocks {
-        for inst in &block.insts {
-            if inst.name() != "v_readfirstlane_b32" {
-                continue;
-            }
-            if !efem_entry_exec
-                && exec_is_all_active(program, inst, uses_exec, all_active, hi_all_active)
-            {
-                continue;
-            }
-            let Some(lo) = inst.read(Reg::S(crate::ir::EXEC)) else {
-                continue;
-            };
-            let hi = program
-                .wave64
-                .then(|| inst.read(Reg::S(crate::ir::EXEC + 1)))
-                .flatten();
-            for &(reg, dst) in &inst.writes {
-                if matches!(reg, Reg::S(_)) && !is_exec_reg(reg) {
-                    origins.insert(dst, RfExecOrigin::Site(lo, hi));
-                }
-            }
-        }
-    }
-    if origins.is_empty() {
-        return origins;
-    }
-    let merge = |a: Option<RfExecOrigin>, b: Option<RfExecOrigin>| -> Option<RfExecOrigin> {
-        match (a, b) {
-            (None, x) | (x, None) => x,
-            (Some(x), Some(y)) if x == y => Some(x),
-            _ => Some(RfExecOrigin::Ambiguous),
-        }
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &program.blocks {
-            for phi in &block.phis {
-                if !matches!(phi.reg, Reg::S(_)) || is_exec_reg(phi.reg) {
-                    continue;
-                }
-                let mut any_some = false;
-                let mut any_none = false;
-                let mut combined: Option<RfExecOrigin> = None;
-                for &arg in &phi.args {
-                    if arg == phi.value {
-                        continue;
-                    }
-                    match origins.get(&arg).copied() {
-                        Some(o) => {
-                            any_some = true;
-                            combined = merge(combined, Some(o));
-                        }
-                        None => any_none = true,
-                    }
-                }
-                let next = if any_some && any_none {
-                    Some(RfExecOrigin::Ambiguous)
-                } else {
-                    combined
-                };
-                if let Some(o) = next
-                    && origins.get(&phi.value).copied() != Some(o)
-                {
-                    origins.insert(phi.value, o);
-                    changed = true;
-                }
-            }
-            for inst in &block.insts {
-                if inst.name() == "v_readfirstlane_b32"
-                    || !matches!(
-                        inst.fields,
-                        Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
-                    )
-                {
-                    continue;
-                }
-                let mut combined: Option<RfExecOrigin> = None;
-                for &(r, v) in &inst.reads {
-                    if matches!(r, Reg::S(_)) && !is_exec_reg(r) {
-                        combined = merge(combined, origins.get(&v).copied());
-                    }
-                }
-                let Some(o) = combined else {
-                    continue;
-                };
-                for &(reg, dst) in &inst.writes {
-                    if matches!(reg, Reg::S(_))
-                        && !is_exec_reg(reg)
-                        && origins.get(&dst).copied() != Some(o)
-                    {
-                        origins.insert(dst, o);
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-    origins
-}
-
 #[allow(clippy::too_many_arguments)]
-fn fragment_image_or_sbuf_uses_quad_any(
+fn fragment_image_uses_quad_any(
     program: &Program,
     uses_exec: bool,
     efem_entry_exec: bool,
@@ -1908,7 +1774,6 @@ fn fragment_image_or_sbuf_uses_quad_any(
     lane_varying: &std::collections::HashSet<Value>,
     static_sampler_sites: &BTreeMap<(usize, usize), (usize, u32)>,
     static_sampler_groups: &BTreeMap<u8, (usize, u32)>,
-    rf_exec_origins: &HashMap<Value, RfExecOrigin>,
     classes: &FragmentExecClasses,
 ) -> bool {
     let class_is_unsafe = |lo: Option<Value>, hi: Option<Value>| -> bool {
@@ -1940,33 +1805,6 @@ fn fragment_image_or_sbuf_uses_quad_any(
     };
     for (bi, block) in program.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
-            if uses_exec
-                && uses_subgroup_ballot
-                && buffer_load_dwords(inst.name()) != 0
-                && let Fields::Smem {
-                    base: Operand::Scalar { code, .. },
-                    soffset,
-                    ..
-                } = &inst.fields
-            {
-                for i in 0..3u8 {
-                    if let Some(c) = code.checked_add(i)
-                        && let Some(val) = inst.read(Reg::S(c))
-                        && let Some(&RfExecOrigin::Site(lo, hi)) = rf_exec_origins.get(&val)
-                        && class_is_unsafe(Some(lo), hi)
-                    {
-                        return true;
-                    }
-                }
-                if let Operand::Scalar { code, .. } = *soffset
-                    && code != crate::gfx10::NULL
-                    && let Some(val) = inst.read(Reg::S(code))
-                    && let Some(&RfExecOrigin::Site(lo, hi)) = rf_exec_origins.get(&val)
-                    && class_is_unsafe(Some(lo), hi)
-                {
-                    return true;
-                }
-            }
             let Some(mimg) = parse_mimg(inst.name()) else {
                 continue;
             };
@@ -1999,10 +1837,7 @@ fn fragment_image_or_sbuf_uses_quad_any(
                     .as_ref()
                     .is_none_or(|s| op_is_uniform(site, inst, s, true));
             let use_implicit = matches!(mimg, MimgOp::GetLod)
-                || matches!(
-                    mimg,
-                    MimgOp::Sample(m) | MimgOp::Gather4(m) if m.is_implicit_lod()
-                );
+                || matches!(mimg, MimgOp::Sample(m) if m.is_implicit_lod());
             if !uniform_desc && use_implicit {
                 return true;
             }

@@ -85,14 +85,21 @@ pub(crate) fn verify_masked_slot_guard(host: &VkHost) -> Result<String> {
     // Load texture T# (slot 0) into s[8:15] and buffer V# (slot 1) into s[16:23].
     w.extend(s_load_x8(8, 6, 0));
     w.extend(s_load_x8(16, 6, 32));
-    // Reverse-mismatch check (saved for Group 4): read the untouched texture
-    // record in s[8:11] through vector V# instructions (buffer_load_format_x,
+    // Reverse-mismatch check (saved for Group 4): read the texture record in
+    // s[8:11] through vector V# instructions (buffer_load_format_x,
     // buffer_load_dword, tbuffer_load_format_x, returning buffer_atomic_add).
+    // Copy to s[24:27] with ADD_TID_ENABLE (bit 23) cleared for the runtime
+    // format load so the compute shader stays lane-local (no subgroup width).
     // All four must see word3[31:30] != 0 and return 0 without faulting.
     w.extend([
+        0xBE98_0308, // s_mov_b32 s24, s8
+        0xBE99_0309, // s_mov_b32 s25, s9
+        0xBE9A_030A, // s_mov_b32 s26, s10
+        0x871B_FF0B, // s_and_b32 s27, s11, 0xFF7F_FFFF (clear ADD_TID_ENABLE)
+        0xFF7F_FFFF,
         0x7E18_0280, // v_mov_b32 v12, 0
-        0xE000_1000, // buffer_load_format_x v10, v12, s[8:11], null offen
-        0x7D02_0A0C,
+        0xE000_1000, // buffer_load_format_x v10, v12, s[24:27], null offen
+        0x7D06_0A0C,
         0xE030_1000, // buffer_load_dword v8, v12, s[8:11], null offen
         0x7D02_080C,
         0xE8A0_1000, // tbuffer_load_format_x v9, v12, s[8:11], null offen format:[32_UINT]
