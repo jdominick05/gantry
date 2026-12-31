@@ -896,16 +896,40 @@ impl StageEmit<'_> {
             let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, at)?);
             let is_last = self.compare(writer, OP_I_EQUAL, byte, self.k(3, at)?);
             let crosses = self.logical_and(writer, is_2byte, is_last);
-            let allow_next = self.logical_and(writer, allowed, crosses);
+            let load = |writer: &mut Writer, from: u32| -> Result<u32, ShaderError> {
+                let pointer = writer.id();
+                writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, from]);
+                let loaded = writer.id();
+                if atomic {
+                    let scope = self.k(SCOPE_DEVICE, at)?;
+                    let semantics = self.k(MEMORY_SEMANTICS_DEVICE_ACQUIRE, at)?;
+                    writer.op(OP_ATOMIC_LOAD, &[u, loaded, pointer, scope, semantics]);
+                } else {
+                    writer.op(OP_LOAD, &[u, loaded, pointer, 2, 4]);
+                }
+                Ok(loaded)
+            };
+            let [first, second, read, merge] = [(); 4].map(|()| writer.id());
+            writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[allowed, first, merge]);
+            writer.op(OP_LABEL, &[first]);
+            let loaded = load(writer, word0)?;
+            writer.op(OP_SELECTION_MERGE, &[read, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[crosses, second, read]);
+            writer.op(OP_LABEL, &[second]);
             let next_word = writer.id();
             writer.op(OP_IADD, &[u64_ty, next_word, word0, four64]);
-            let load = |writer: &mut Writer, from: u32, allow: u32| -> u32 {
-                let loaded = writer.id();
-                writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, from, allow]);
-                loaded
-            };
-            let low = load(writer, word0, allowed);
-            let next = load(writer, next_word, allow_next);
+            let loaded_next = load(writer, next_word)?;
+            writer.op(OP_BRANCH, &[read]);
+            writer.op(OP_LABEL, &[read]);
+            let next = writer.id();
+            writer.op(OP_PHI, &[u, next, loaded_next, second, self.zero, first]);
+            writer.op(OP_BRANCH, &[merge]);
+            writer.op(OP_LABEL, &[merge]);
+            let [low, high] = [(); 2].map(|()| writer.id());
+            writer.op(OP_PHI, &[u, low, loaded, read, self.zero, entry]);
+            writer.op(OP_PHI, &[u, high, next, read, self.zero, entry]);
+            let next = high;
             let down = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, byte, self.k(3, at)?);
             let low = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, low, down);
             let next = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, next, self.k(8, at)?);

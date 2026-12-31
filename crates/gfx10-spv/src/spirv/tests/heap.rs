@@ -185,6 +185,68 @@ fn assert_loads_in_heap(run: &Run, size: u32, what: &str) {
     }
 }
 
+/// One descriptor fetched by many instructions is loaded once, in the entry block, with the same
+/// values as before; a fetch at another offset, or by few instructions, stays where it is.
+#[test]
+fn a_descriptor_that_many_instructions_fetch_is_loaded_once() {
+    const FETCHES: u32 = 12;
+    let mut words = vec![s_mov_const(9, 128), v_mov_const(0, 128)];
+    for i in 0..FETCHES {
+        words.extend(smem(2, 32, 8, NULL, 32));
+        for j in 0..4 {
+            words.push(v_mov_sgpr(1, 32 + j));
+            words.extend(global_store(0, 1, 20, 16 * i + 4 * j));
+        }
+    }
+    words.extend(smem(2, 32, 8, NULL, 64));
+    for j in 0..4 {
+        words.push(v_mov_sgpr(1, 32 + j));
+        words.extend(global_store(0, 1, 20, 16 * FETCHES + 4 * j));
+    }
+    words.push(0xBF81_0000);
+    let module = emit_compute_root(
+        &build(&words, false),
+        &no_io(),
+        &heap_root(),
+        &heap_bindings(Form::Ptr32),
+        [1, 1, 1],
+        0,
+    )
+    .expect("emit");
+    validate_vulkan_spirv("heap_shared_fetch", &module.words);
+    for size in [0u32, 44, 72, 256] {
+        let mut env = root_interp::Env {
+            push: vec![
+                HEAP_BASE as u32,
+                (HEAP_BASE >> 32) as u32,
+                size,
+                0,
+                0,
+                0,
+                OUT as u32,
+                (OUT >> 32) as u32,
+            ],
+            memory: heap_memory(),
+            ..Default::default()
+        };
+        root_interp::run(&module.words, &mut env);
+        for i in 0..=FETCHES {
+            let got: Vec<u32> = (0..4u64)
+                .map(|j| env.memory[&(OUT + 16 * u64::from(i) + 4 * j)])
+                .collect();
+            let imm = if i == FETCHES { 64 } else { 32 };
+            let want = reference(imm, None, 4, u64::from(size));
+            assert_eq!(got, want, "fetch {i} with {size} bytes");
+        }
+        assert!(env.loads.len() <= 8, "{} loads", env.loads.len());
+        let run = Run {
+            values: Vec::new(),
+            loads: env.loads,
+        };
+        assert_loads_in_heap(&run, size, "shared fetch");
+    }
+}
+
 const WIDTHS: [(u32, usize); 5] = [(0, 1), (1, 2), (2, 4), (3, 8), (4, 16)];
 
 #[test]

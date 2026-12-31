@@ -1082,6 +1082,7 @@ impl StageEmit<'_> {
             writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, hi_id, field, 1]);
             writer.op(OP_COMPOSITE_EXTRACT, &[self.u32_type, size_id, field, 2]);
         }
+        self.load_shared_heap_dwords(writer)?;
         // A table member no bound SGPR loaded (a static sampler whose group
         // SGPRs the program writes, #372) is loaded here; members a bound
         // SGPR already loaded are cache hits and emit nothing new.

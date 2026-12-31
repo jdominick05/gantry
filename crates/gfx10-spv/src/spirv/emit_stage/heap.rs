@@ -60,6 +60,115 @@ impl StageEmit<'_> {
             })
     }
 
+    /// A heap's canonical address, its size in bytes, and whether it holds a dword at all.
+    fn heap_view(
+        &self,
+        writer: &mut Writer,
+        member_index: usize,
+        at: usize,
+    ) -> Result<(u32, u32, u32), ShaderError> {
+        let &(lo, hi, size) = self
+            .heap_parts
+            .get(&member_index)
+            .ok_or(ShaderError::Malformed("heap pointer missing push field"))?;
+        let lo = self.mask_dword(writer, lo, 0xFFFF_FFFC, at)?;
+        let hi = self.mask_dword(writer, hi, 0xFFFF, at)?;
+        let packed = self.pack_u64(writer, lo, hi);
+        let shift16 = self.constant(Ty::U32, 16, at)?;
+        let shl = writer.id();
+        writer.op(
+            OP_SHIFT_LEFT_LOGICAL,
+            &[self.u64_type, shl, packed, shift16],
+        );
+        let heap = writer.id();
+        writer.op(
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            &[self.u64_type, heap, shl, shift16],
+        );
+        let size64 = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u64_type, size64, size]);
+        let zero64 = self.heap_u64_constant(0, at)?;
+        let four64 = self.heap_u64_constant(4, at)?;
+        let heap_nz = writer.id();
+        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, heap_nz, heap, zero64]);
+        let has_dword = writer.id();
+        writer.op(
+            OP_U_GREATER_THAN_EQUAL,
+            &[self.bool_type, has_dword, size64, four64],
+        );
+        let heap_valid = writer.id();
+        writer.op(
+            OP_LOGICAL_AND,
+            &[self.bool_type, heap_valid, heap_nz, has_dword],
+        );
+        Ok((heap, size64, heap_valid))
+    }
+
+    /// Load the heap dwords that many instructions read at one fixed offset, once, in the entry
+    /// block. An unrolled loop can fetch one descriptor thousands of times. The offset depends on
+    /// nothing the program computes, a heap does not change while a shader runs, and a load that
+    /// no path needs is guarded like every other, so its place does not matter.
+    pub(super) fn load_shared_heap_dwords(&self, writer: &mut Writer) -> Result<(), ShaderError> {
+        const MIN_SITES: usize = 4;
+        let mut sites: BTreeMap<(usize, i32, usize), usize> = BTreeMap::new();
+        for (bi, block) in self.program.blocks.iter().enumerate() {
+            for (ii, inst) in block.insts.iter().enumerate() {
+                let Fields::Smem {
+                    base: Operand::Scalar { code: base, .. },
+                    offset,
+                    soffset: Operand::Scalar { code: soffset, .. },
+                    ..
+                } = &inst.fields
+                else {
+                    continue;
+                };
+                if !inst.name().starts_with("s_load_dword")
+                    || *soffset != crate::gfx10::NULL
+                    || *offset < 0
+                    || self.wait_loads.contains(&(bi, ii))
+                {
+                    continue;
+                }
+                let class = inst.read(Reg::S(*base)).and_then(|v| self.root_ptrs.get(&v));
+                if let Some(&PtrClass::Heap(member)) = class {
+                    for i in 0..inst.writes.len() {
+                        *sites.entry((member, *offset & !3, i)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        sites.retain(|_, count| *count >= MIN_SITES);
+        let mut views = HashMap::new();
+        for (member, immediate, i) in sites.into_keys() {
+            let (heap, size64, heap_valid) = match views.get(&member) {
+                Some(&view) => view,
+                None => {
+                    let view = self.heap_view(writer, member, 0)?;
+                    views.insert(member, view);
+                    view
+                }
+            };
+            let offset = self.heap_u64_constant(u64::from(immediate as u32), 0)?;
+            let step = self.heap_u64_constant(4 * i as u64, 0)?;
+            let in_range = writer.id();
+            writer.op(OP_U_LESS_THAN, &[self.bool_type, in_range, offset, size64]);
+            let available = writer.id();
+            writer.op(OP_I_SUB, &[self.u64_type, available, size64, offset]);
+            let helper = self
+                .heap_load_dword
+                .ok_or(ShaderError::Malformed("heap load helper missing"))?;
+            let result = writer.id();
+            let call = [
+                self.u32_type, result, helper, heap, offset, available, in_range, step, heap_valid,
+            ];
+            writer.op(OP_FUNCTION_CALL, &call);
+            self.heap_shared
+                .borrow_mut()
+                .insert((member, immediate, i), result);
+        }
+        Ok(())
+    }
+
     /// `s_load_dword{,x2,x4,x8,x16}` whose base pair starts at a heap pointer
     /// (RFC 0013 section 7.2). With `o` the 64-bit sum of the aligned
     /// immediate and the aligned register offset, dword `i` is read when
@@ -131,41 +240,21 @@ impl StageEmit<'_> {
             return Ok(());
         }
 
-        let &(lo, hi, size) = self
-            .heap_parts
-            .get(&member_index)
-            .ok_or(ShaderError::Malformed("heap pointer missing push field"))?;
-        let lo = self.mask_dword(writer, lo, 0xFFFF_FFFC, at)?;
-        let hi = self.mask_dword(writer, hi, 0xFFFF, at)?;
-        let packed = self.pack_u64(writer, lo, hi);
-        let shift16 = self.constant(Ty::U32, 16, at)?;
-        let shl = writer.id();
-        writer.op(
-            OP_SHIFT_LEFT_LOGICAL,
-            &[self.u64_type, shl, packed, shift16],
-        );
-        let heap = writer.id();
-        writer.op(
-            OP_SHIFT_RIGHT_ARITHMETIC,
-            &[self.u64_type, heap, shl, shift16],
-        );
-        let size64 = writer.id();
-        writer.op(OP_U_CONVERT, &[self.u64_type, size64, size]);
-        let zero64 = self.heap_u64_constant(0, at)?;
-        let four64 = self.heap_u64_constant(4, at)?;
-        let heap_nz = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, heap_nz, heap, zero64]);
-        let has_dword = writer.id();
-        writer.op(
-            OP_U_GREATER_THAN_EQUAL,
-            &[self.bool_type, has_dword, size64, four64],
-        );
-        let heap_valid = writer.id();
-        writer.op(
-            OP_LOGICAL_AND,
-            &[self.bool_type, heap_valid, heap_nz, has_dword],
-        );
+        if let (None, false) = (register_offset, self.is_wait_load()) {
+            let shared = self.heap_shared.borrow();
+            let found: Option<Vec<u32>> = (0..dwords)
+                .map(|i| shared.get(&(member_index, immediate & !3, i)).copied())
+                .collect();
+            if let Some(found) = found {
+                for (&(_, value), result) in inst.writes.iter().zip(found) {
+                    self.copy_value(writer, value, result, Ty::U32, at)?;
+                    defined.insert(value);
+                }
+                return Ok(());
+            }
+        }
 
+        let (heap, size64, heap_valid) = self.heap_view(writer, member_index, at)?;
         let aligned_immediate = self.heap_u64_constant(u64::from((immediate & !3) as u32), at)?;
         let offset = match register_offset {
             None => aligned_immediate,

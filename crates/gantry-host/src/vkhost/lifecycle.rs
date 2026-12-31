@@ -1183,6 +1183,10 @@ impl Drop for VkHost {
             self.release_texture(texture);
         }
         self.drop_sparse();
+        if let Some(range) = self.empty_range.take() {
+            // SAFETY: the device is idle.
+            unsafe { range.destroy(&self.context.device) };
+        }
         // Placed heaps drop after all buffers and textures bound to them are destroyed.
         let _placed_heaps: Vec<_> = self
             .placed_heaps

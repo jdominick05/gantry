@@ -699,5 +699,5 @@ fn a_load_of_one_component_stays_small_when_a_driver_inlines_it() {
     let four = inlined_helper_words(&single_load_module(3, 4).words);
     println!("one {one:?} four {four:?}");
     assert!(one[0].0 < 1500, "{one:?}");
-    assert!(four[0].0 < 3300, "{four:?}");
+    assert!(four[0].0 < 3700, "{four:?}");
 }

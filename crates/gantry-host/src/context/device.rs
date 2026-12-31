@@ -548,6 +548,8 @@ impl Context {
         let sparse_textures = bind_queue.is_some();
         core.sparse_binding = vk::Bool32::from(sparse_textures);
         core.sparse_residency_image2_d = vk::Bool32::from(sparse_textures);
+        core.sparse_residency_buffer =
+            vk::Bool32::from(sparse_textures && s.sparse_residency_buffer == vk::TRUE);
         core.image_cube_array = s.image_cube_array;
         core.independent_blend = s.independent_blend;
         core.geometry_shader = s.geometry_shader;
@@ -731,6 +733,7 @@ impl Context {
         let enabled = Features {
             robust_buffer_access: core.robust_buffer_access == vk::TRUE,
             sparse_textures: core.sparse_residency_image2_d == vk::TRUE,
+            sparse_buffers: core.sparse_residency_buffer == vk::TRUE,
             residency_non_resident_strict: unsafe { instance.get_physical_device_properties(pd) }
                 .sparse_properties
                 .residency_non_resident_strict

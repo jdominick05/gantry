@@ -579,6 +579,7 @@ pub(super) fn emit_stage_with_emit_options(
         static_sampler_groups: &setup.static_sampler_groups,
         static_sampler_sites: &setup.static_sampler_sites,
         heap_parts: &decls.heap_parts,
+        heap_shared: Default::default(),
         thread_ids: &setup.thread_ids,
         group_ids: &setup.group_ids,
         index_constants: &decls.index_constants,
@@ -882,6 +883,8 @@ pub(super) struct StageEmit<'a> {
     /// Per heap-root member: the ids of the field's address low, address high
     /// and size words.
     heap_parts: &'a BTreeMap<usize, (u32, u32, u32)>,
+    /// Heap dwords the entry block has loaded: (root member, byte offset, dword) to its value.
+    heap_shared: std::cell::RefCell<HashMap<(usize, i32, usize), u32>>,
     thread_ids: &'a [(Value, u8)],
     group_ids: &'a [(Value, u8)],
     index_constants: &'a [u32],
