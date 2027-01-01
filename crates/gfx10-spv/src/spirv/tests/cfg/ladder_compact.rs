@@ -1132,23 +1132,23 @@ fn dead_only_jump_steps_fold_with_getpc_and_setpc() {
     //   T:  s5 = 42
     //   M:  store s5; end
     let words_branch = [
-        s_mov_imm(5, 11),         // 0
-        s_cmp_eq_imm(0, 0),       // 1
-        s_cbranch_scc0(3),        // 2 -> D1 (word 6)
-        s_cmp_eq_imm(1, 0),       // 3: B1
-        s_cbranch_scc1(7),        // 4 -> M (word 12)
-        s_branch(5),              // 5 -> T (word 11)
-        s_getpc_b64(8),           // 6: D1 (dead getpc chain)
-        s_add_u32_imm(8, 8, 12),  // 7
-        s_addc_u32_imm(9, 9, 0),  // 8
-        s_add_u32_imm(10, 10, 1), // 9 (dead)
-        s_branch(0),              // 10 -> T (word 11)
-        s_mov_imm(5, 42),         // 11: T
-        0x7E00_0205,              // 12: M: store s5
-        0x7E02_0280,              // 13
-        0xDC70_8000,              // 14
-        0x0002_0001,              // 15
-        S_ENDPGM,                 // 16
+        s_mov_imm(5, 11),        // 0
+        s_cmp_eq_imm(0, 0),      // 1
+        s_cbranch_scc0(3),       // 2 -> D1 (word 6)
+        s_cmp_eq_imm(1, 0),      // 3: B1
+        s_cbranch_scc1(7),       // 4 -> M (word 12)
+        s_branch(5),             // 5 -> T (word 11)
+        s_getpc_b64(8),          // 6: D1 (dead getpc chain)
+        s_add_u32_imm(8, 8, 12), // 7
+        s_addc_u32_imm(9, 9, 0), // 8
+        s_add_u32_imm(10, 0, 1), // 9 (dead, reads defined input s0)
+        s_branch(0),             // 10 -> T (word 11)
+        s_mov_imm(5, 42),        // 11: T
+        0x7E00_0205,             // 12: M: store s5
+        0x7E02_0280,             // 13
+        0xDC70_8000,             // 14
+        0x0002_0001,             // 15
+        S_ENDPGM,                // 16
     ];
     let prog_b = build(&words_branch, false);
     let plan_b = crate::cfg::plan(&prog_b).expect("structured");

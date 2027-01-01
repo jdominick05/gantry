@@ -113,7 +113,14 @@ impl StageEmit<'_> {
         self.phi_uses.get(&v).is_none_or(Vec::is_empty)
     }
 
-    fn is_foldable_dead_scalar_inst(&self, b: usize, inst_idx: usize, inst: &Inst) -> bool {
+    fn is_foldable_dead_scalar_inst(
+        &self,
+        defined: &std::collections::HashSet<Value>,
+        local_defs: &std::collections::HashSet<Value>,
+        b: usize,
+        inst_idx: usize,
+        inst: &Inst,
+    ) -> bool {
         let name = inst.name();
         if inst.writes.is_empty() && name == "s_branch" {
             return true;
@@ -121,7 +128,8 @@ impl StageEmit<'_> {
         if inst.writes.is_empty() && name == "s_setpc_b64" {
             return self.emit_setpc(inst, (b, inst_idx)).is_ok();
         }
-        if self.legacy_mads.contains_key(&(b, inst_idx))
+        if self.wave_reduce.region_at(b, inst_idx).is_some()
+            || self.legacy_mads.contains_key(&(b, inst_idx))
             || self.legacy_products.contains_key(&(b, inst_idx))
             || valu_unsupported_modifier(inst)
             || is_side_effecting_inst(name)
@@ -162,6 +170,21 @@ impl StageEmit<'_> {
         if !is_pure_scalar || inst.writes.is_empty() {
             return false;
         }
+        let is_known_defined = |v: Value| -> bool {
+            defined.contains(&v)
+                || local_defs.contains(&v)
+                || self.program.inputs.iter().any(|&(_, iv)| iv == v)
+        };
+        // Mirror `can_skip_dead_pure_alu`: instructions that implicitly read SCC
+        // require a defined SCC value so malformed instructions error instead of
+        // folding away silently.
+        if matches!(
+            name,
+            "s_cmovk_i32" | "s_cmov_b32" | "s_cselect_b32" | "s_addc_u32" | "s_subb_u32"
+        ) && !inst.read(Reg::Scc).is_some_and(is_known_defined)
+        {
+            return false;
+        }
         // Every written value must be a non-special scalar register dead outside `b`.
         for &(reg, v) in &inst.writes {
             if is_exec_reg(reg)
@@ -172,14 +195,26 @@ impl StageEmit<'_> {
                 return false;
             }
         }
-        // Reject raw mask operands / bool scalar reads that lowering would refuse.
+        // Reject raw mask operands / bool or undefined scalar reads that lowering
+        // would refuse, including destination-as-source old values on read-modify-write
+        // scalar ops (mirroring `can_skip_dead_pure_alu`).
         let ops = operands(inst);
-        for op in ops.iter() {
+        let old = match &inst.fields {
+            Fields::Sop { dst: Some(dst), .. }
+                if name.starts_with("s_cmov")
+                    || name.starts_with("s_bitset")
+                    || matches!(name, "s_addk_i32" | "s_mulk_i32") =>
+            {
+                Some(dst)
+            }
+            _ => None,
+        };
+        for op in ops.iter().chain(old) {
             if mask_flag(op) {
                 return false;
             }
             if let Some(reg) = mask_operand(op) {
-                if reg != Reg::Scc {
+                if reg != Reg::Scc || !inst.read(reg).is_some_and(is_known_defined) {
                     return false;
                 }
                 continue;
@@ -193,9 +228,10 @@ impl StageEmit<'_> {
                         if is_exec_reg(Reg::S(c)) || is_vcc_reg(Reg::S(c)) {
                             return false;
                         }
-                        if let Some(v) = inst.read(Reg::S(c))
-                            && self.ty(v) == Ty::Bool
-                        {
+                        let Some(v) = inst.read(Reg::S(c)) else {
+                            return false;
+                        };
+                        if !is_known_defined(v) || self.ty(v) == Ty::Bool {
                             return false;
                         }
                     }
@@ -214,6 +250,7 @@ impl StageEmit<'_> {
 
     fn compute_empty_step_folds(
         &self,
+        defined: &std::collections::HashSet<Value>,
         ladder: &crate::cfg::Ladder,
         multi_exit_mid: Option<usize>,
         has_edge_cast: &std::collections::HashSet<usize>,
@@ -238,11 +275,17 @@ impl StageEmit<'_> {
             // `StageEmit::body`. Also fold jump-only steps whose remaining
             // instructions are strictly pure scalar ops writing only values dead
             // outside `b`.
-            let is_foldable = block
-                .insts
-                .iter()
-                .enumerate()
-                .all(|(inst_idx, inst)| self.is_foldable_dead_scalar_inst(b, inst_idx, inst));
+            let mut local_defs = std::collections::HashSet::new();
+            let mut is_foldable = true;
+            for (inst_idx, inst) in block.insts.iter().enumerate() {
+                if !self.is_foldable_dead_scalar_inst(defined, &local_defs, b, inst_idx, inst) {
+                    is_foldable = false;
+                    break;
+                }
+                for &(_, v) in &inst.writes {
+                    local_defs.insert(v);
+                }
+            }
             if !is_foldable {
                 continue;
             }
@@ -310,7 +353,8 @@ impl StageEmit<'_> {
             Exit::End | Exit::Indirect => return false,
         }
         for (ii, inst) in block.insts.iter().enumerate() {
-            if self.legacy_mads.contains_key(&(b, ii))
+            if self.wave_reduce.region_at(b, ii).is_some()
+                || self.legacy_mads.contains_key(&(b, ii))
                 || self.legacy_products.contains_key(&(b, ii))
                 || valu_unsupported_modifier(inst)
                 || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -1070,7 +1114,7 @@ impl StageEmit<'_> {
             has_edge_cast.insert(from);
         }
         let (active, fold_map) =
-            self.compute_empty_step_folds(ladder, multi_exit_mid, &has_edge_cast);
+            self.compute_empty_step_folds(defined, ladder, multi_exit_mid, &has_edge_cast);
 
         let k_len = active.len();
         let mut state_of: HashMap<crate::cfg::Target, u32> = HashMap::new();
@@ -1084,10 +1128,14 @@ impl StageEmit<'_> {
         for (j, &exit) in ladder.exits.iter().enumerate() {
             state_of.insert(exit, (k_len + j) as u32);
         }
+        // In an acyclic ladder, `resolve_folded_target` maps every folded step
+        // to either an active step entry or a ladder exit — both already have
+        // entries in `state_of`.
         for (&src, &dst) in &fold_map {
-            if let Some(&st) = state_of.get(&dst) {
-                state_of.insert(src, st);
-            }
+            let st = *state_of.get(&dst).unwrap_or_else(|| {
+                panic!("folded ladder target {dst:?} for {src:?} missing from state_of")
+            });
+            state_of.insert(src, st);
         }
 
         let mut block_stage: Vec<Option<usize>> = vec![None; n];
