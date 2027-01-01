@@ -982,10 +982,54 @@ fn memory_stats_return_to_baseline_after_create_destroy_and_failed_creations() {
     // Finished command pools are kept for the next list and their totals only
     // grow, so they are checked by themselves: without a list, every live pool
     // is kept or waits for the GPU.
+    // Likewise, the allocator retains up to 2 empty blocks per
+    // `(MemoryKind, Placement, memory_type_index)` for reuse, so block counts
+    // and reserved block bytes may stay above baseline while every live
+    // allocation, used byte, requested byte, and object counter returns to
+    // exact baseline.
     let end = host.memory_stats().unwrap();
     assert_eq!(end.command_pools_held, 0);
     assert_pools_add_up(&end);
+    for (name, end_kind, base_kind) in [
+        ("device", end.device, baseline.device),
+        ("upload", end.upload, baseline.upload),
+        ("readback", end.readback, baseline.readback),
+        (
+            "device_host_coherent",
+            end.device_host_coherent,
+            baseline.device_host_coherent,
+        ),
+    ] {
+        assert_eq!(
+            end_kind.live_allocations, base_kind.live_allocations,
+            "{name} live_allocations"
+        );
+        assert_eq!(
+            end_kind.bytes_requested, base_kind.bytes_requested,
+            "{name} bytes_requested"
+        );
+        assert_eq!(
+            end_kind.used_bytes, base_kind.used_bytes,
+            "{name} used_bytes"
+        );
+        assert!(
+            end_kind.block_count >= base_kind.block_count,
+            "{name} block_count dropped below baseline"
+        );
+        assert!(
+            end_kind.block_bytes >= base_kind.block_bytes,
+            "{name} block_bytes dropped below baseline"
+        );
+    }
+    assert!(end.device.block_count - baseline.device.block_count <= 4);
+    assert!(end.upload.block_count - baseline.upload.block_count <= 2);
+    assert!(end.readback.block_count - baseline.readback.block_count <= 2);
+    assert!(end.device_host_coherent.block_count - baseline.device_host_coherent.block_count <= 2);
     let end = HostMemoryStats {
+        device: baseline.device,
+        upload: baseline.upload,
+        readback: baseline.readback,
+        device_host_coherent: baseline.device_host_coherent,
         live_command_pools: baseline.live_command_pools,
         command_pools_held: baseline.command_pools_held,
         command_pools_in_flight: baseline.command_pools_in_flight,

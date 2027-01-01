@@ -573,16 +573,17 @@ impl VkHost {
         id
     }
 
-    /// Submit every queued initial transition as one standalone submission
-    /// that signals the host timeline, without waiting. Each texture's
-    /// `ready` becomes that value, and the one command list is retired
-    /// against it. Nothing is queued after a failure, so a later flush
-    /// retries the same transitions. A caller holding `submission` calls this
-    /// before anything that makes a texture's image visible to the queue:
-    /// `submit`, `wait_idle` and `destroy_texture`.
-    pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
+    /// Record every queued initial transition into a single internal command
+    /// buffer, ready to prepend to a caller's `vkQueueSubmit2` or submit
+    /// standalone.
+    ///
+    /// On `Ok(Some(list))`, the caller must either call
+    /// [`Self::commit_transitions`] after the submission succeeds or call
+    /// `self.finish_vk_list(list, 0)` if it fails. Pending transitions remain
+    /// queued until committed so a failed record or submit is retried later.
+    pub(super) fn record_transitions(&self, submission: &Submission) -> GpuResult<Option<VkList>> {
         if submission.pending_transitions.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let device = &self.context.device;
         let list = self.acquire_vk_list(PoolKey::Internal {
@@ -609,33 +610,52 @@ impl VkHost {
             })
             .map_err(|err| self.map_vk_error("initial_transition", err));
         self.close_vk_list(list, pending_bytes);
-        // The host timeline's value is committed only after the submit
-        // succeeds; otherwise a later wait for it would never return.
-        let value = submission.timeline.next();
-        let submitted = recorded.and_then(|()| {
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(submission.timeline.semaphore())
-                .value(value)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let lists = [vk::CommandBufferSubmitInfo::default().command_buffer(list.cmd)];
-            let info = vk::SubmitInfo2::default()
-                .command_buffer_infos(&lists)
-                .signal_semaphore_infos(&signals);
-            self.queue_submit(info)
-                .map_err(|error| self.map_vk_error("initial_transition", error))
-        });
-        if let Err(error) = submitted {
-            // Never submitted.
+        if let Err(error) = recorded {
             self.finish_vk_list(list, 0);
             return Err(error);
         }
-        self.commit_timeline(submission, value);
+        Ok(Some(list))
+    }
+
+    /// Commit a previously recorded transition command buffer after its
+    /// submission reached the queue at host-timeline `value`.
+    pub(super) fn commit_transitions(&self, submission: &mut Submission, list: VkList, value: u64) {
         self.finish_vk_list(list, value);
         let pending = std::mem::take(&mut submission.pending_transitions);
         let mut textures = self.textures_write();
         for pending in pending {
             textures.set_ready(pending.texture, value);
         }
+    }
+
+    /// Submit every queued initial transition as one standalone submission
+    /// that signals the host timeline, without waiting. Each texture's
+    /// `ready` becomes that value, and the one command list is retired
+    /// against it. Nothing is cleared after a failure, so a later flush
+    /// retries the same transitions. Callers without their own submit batch
+    /// (`wait_idle`, `destroy_texture`, and fenced sparse binds) call this.
+    pub(super) fn flush_transitions(&self, submission: &mut Submission) -> GpuResult<()> {
+        let Some(list) = self.record_transitions(submission)? else {
+            return Ok(());
+        };
+        // The host timeline's value is committed only after the submit
+        // succeeds; otherwise a later wait for it would never return.
+        let value = submission.timeline.next();
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(submission.timeline.semaphore())
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let lists = [vk::CommandBufferSubmitInfo::default().command_buffer(list.cmd)];
+        let info = vk::SubmitInfo2::default()
+            .command_buffer_infos(&lists)
+            .signal_semaphore_infos(&signals);
+        if let Err(error) = self.queue_submit(info) {
+            // Never submitted.
+            self.finish_vk_list(list, 0);
+            return Err(self.map_vk_error("initial_transition", error));
+        }
+        self.commit_timeline(submission, value);
+        self.commit_transitions(submission, list, value);
         Ok(())
     }
 

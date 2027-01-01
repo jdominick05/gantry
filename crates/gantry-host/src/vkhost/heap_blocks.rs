@@ -8,13 +8,15 @@
 //! holds nothing that a holder of blocks waits for, apart from the texture
 //! table shared, which a heap call takes before any block.
 
-use std::collections::BTreeMap;
 use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 use gantry_host_api::descriptor::DescriptorRange;
 use gantry_host_api::{DescriptorHeapId, GpuResult};
 
 use super::heaps::{Heaps, Names, Record, RECORD_BLOCK};
+
+/// Up to this many held blocks are searched linearly before binary search.
+const LINEAR_SEARCH_LIMIT: usize = 4;
 
 enum Block<'a> {
     Read(RwLockReadGuard<'a, Box<[Option<Record>]>>),
@@ -30,9 +32,42 @@ impl Block<'_> {
     }
 }
 
+enum HeldBlocks<'a> {
+    Empty,
+    One((u32, usize), Block<'a>),
+    /// Sorted ascending by `(heap_index, block)`.
+    Many(Vec<((u32, usize), Block<'a>)>),
+}
+
+impl<'a> HeldBlocks<'a> {
+    fn get(&self, key: (u32, usize)) -> Option<&Block<'a>> {
+        match self {
+            Self::Empty => None,
+            Self::One(only, block) => (*only == key).then_some(block),
+            Self::Many(blocks) => find_sorted(blocks, key).map(|pos| &blocks[pos].1),
+        }
+    }
+
+    fn get_mut(&mut self, key: (u32, usize)) -> Option<&mut Block<'a>> {
+        match self {
+            Self::Empty => None,
+            Self::One(only, block) => (*only == key).then_some(block),
+            Self::Many(blocks) => find_sorted(blocks, key).map(|pos| &mut blocks[pos].1),
+        }
+    }
+}
+
+fn find_sorted<T>(entries: &[((u32, usize), T)], key: (u32, usize)) -> Option<usize> {
+    if entries.len() <= LINEAR_SEARCH_LIMIT {
+        entries.iter().position(|(k, _)| *k == key)
+    } else {
+        entries.binary_search_by_key(&key, |(k, _)| *k).ok()
+    }
+}
+
 /// The blocks one call holds.
 pub(crate) struct Blocks<'a> {
-    held: BTreeMap<(u32, usize), Block<'a>>,
+    held: HeldBlocks<'a>,
 }
 
 /// The blocks of `range`, and each one's part of it: the block, the first slot
@@ -59,28 +94,71 @@ impl<B> Heaps<B> {
         reads: &[DescriptorRange],
         writes: &[DescriptorRange],
     ) -> GpuResult<Blocks<'_>> {
-        let mut wanted: BTreeMap<(u32, usize), (DescriptorHeapId, bool)> = BTreeMap::new();
+        // Fast-path empty and single-block calls with zero heap allocations.
+        let mut only: Option<((u32, usize), DescriptorHeapId, bool)> = None;
+        let mut wanted: Vec<((u32, usize), DescriptorHeapId, bool)> = Vec::new();
         for (ranges, write) in [(reads, false), (writes, true)] {
             for range in ranges {
+                let heap_index = range.heap.index();
                 for (block, ..) in parts(range) {
-                    wanted
-                        .entry((range.heap.index(), block))
-                        .or_insert((range.heap, false))
-                        .1 |= write;
+                    let key = (heap_index, block);
+                    if wanted.is_empty() {
+                        match only {
+                            None => only = Some((key, range.heap, write)),
+                            Some((existing, heap, prev_write)) if existing == key => {
+                                only = Some((existing, heap, prev_write | write));
+                            }
+                            Some(first) => {
+                                wanted.push(first);
+                                wanted.push((key, range.heap, write));
+                                only = None;
+                            }
+                        }
+                    } else {
+                        wanted.push((key, range.heap, write));
+                    }
                 }
             }
         }
-        let mut held = BTreeMap::new();
-        for ((index, block), (heap, write)) in wanted {
-            let lock = self.get(heap)?.record_block(block);
+        let acquire = |key: (u32, usize), heap: DescriptorHeapId, write: bool| -> GpuResult<_> {
+            let lock = self.get(heap)?.record_block(key.1);
             let taken = if write {
                 Block::Write(lock.write().unwrap_or_else(|p| p.into_inner()))
             } else {
                 Block::Read(lock.read().unwrap_or_else(|p| p.into_inner()))
             };
-            held.insert((index, block), taken);
+            Ok((key, taken))
+        };
+        if let Some((key, heap, write)) = only {
+            let (key, taken) = acquire(key, heap, write)?;
+            return Ok(Blocks {
+                held: HeldBlocks::One(key, taken),
+            });
         }
-        Ok(Blocks { held })
+        if wanted.is_empty() {
+            return Ok(Blocks {
+                held: HeldBlocks::Empty,
+            });
+        }
+        // Ascending `(heap_index, block)` order avoids lock-order deadlocks.
+        wanted.sort_unstable_by_key(|&(key, ..)| key);
+        let mut out = 0usize;
+        for i in 1..wanted.len() {
+            if wanted[i].0 == wanted[out].0 {
+                wanted[out].2 |= wanted[i].2;
+            } else {
+                out += 1;
+                wanted[out] = wanted[i];
+            }
+        }
+        wanted.truncate(out + 1);
+        let mut held = Vec::with_capacity(wanted.len());
+        for (key, heap, write) in wanted {
+            held.push(acquire(key, heap, write)?);
+        }
+        Ok(Blocks {
+            held: HeldBlocks::Many(held),
+        })
     }
 }
 
@@ -89,7 +167,7 @@ impl Blocks<'_> {
     pub(crate) fn records(&self, range: &DescriptorRange) -> Vec<Option<Record>> {
         let mut records = Vec::with_capacity(range.count as usize);
         for (block, first, count) in parts(range) {
-            let held = self.held.get(&(range.heap.index(), block));
+            let held = self.held.get((range.heap.index(), block));
             let held = held.expect("the range's blocks are held");
             records.extend_from_slice(&held.records()[first..][..count]);
         }
@@ -102,7 +180,7 @@ impl Blocks<'_> {
         parts(range).any(|(block, first, count)| {
             let held = self
                 .held
-                .get(&(range.heap.index(), block))
+                .get((range.heap.index(), block))
                 .expect("the range's blocks are held");
             held.records()[first..][..count]
                 .iter()
@@ -117,7 +195,7 @@ impl Blocks<'_> {
         let range = DescriptorRange::new(heap, first, records.len() as u32);
         let mut rest = records;
         for (block, first, count) in parts(&range) {
-            let Some(Block::Write(held)) = self.held.get_mut(&(heap.index(), block)) else {
+            let Some(Block::Write(held)) = self.held.get_mut((heap.index(), block)) else {
                 panic!("the range's blocks are held for writing");
             };
             let (part, after) = rest.split_at(count);
@@ -139,7 +217,7 @@ impl Blocks<'_> {
         let mut rest = records;
         let mut slot = first;
         for (block, in_block, count) in parts(&range) {
-            let Some(Block::Write(held)) = self.held.get_mut(&(heap.index(), block)) else {
+            let Some(Block::Write(held)) = self.held.get_mut((heap.index(), block)) else {
                 panic!("the range's blocks are held for writing");
             };
             let (part, after) = rest.split_at(count);

@@ -723,8 +723,8 @@ impl VkHost {
         //    `vkQueueSubmit2` -> `submitted_fences`) so concurrent submits on a
         //    shared timeline fence submit signals in strict ascending order and
         //    never race `destroy_fence` or `signal_fence`;
-        // 2. flushing queued initial texture transitions (`pending_transitions`)
-        //    strictly before any submission that may read or write them;
+        // 2. recording queued initial texture transitions (`pending_transitions`)
+        //    to run as element 0 of this `vkQueueSubmit2` batch;
         // 3. allocating the contiguous host-timeline value (`next`), submitting
         //    to the externally synchronised queue (`queue_lock`), and
         //    committing the timeline value only after `vkQueueSubmit2` succeeds;
@@ -795,15 +795,20 @@ impl VkHost {
             } else {
                 (None, None)
             };
-            // (#62) Every queued initial transition runs before this
-            // submission, which may use any of those textures. A failure aborts
-            // the submit before anything is marked submitted.
-            if let Err(err) = self.flush_transitions(&mut submission) {
-                drop(buf_gate);
-                drop(submission);
-                drop(guards);
-                return Err(err);
-            }
+            // (#62) Every queued initial transition runs as element 0 of this
+            // submission, which may use any of those textures. A recording
+            // failure aborts the submit before anything is marked submitted.
+            let transition_list = match self.record_transitions(&submission) {
+                Ok(list) => list,
+                Err(err) => {
+                    drop(buf_gate);
+                    drop(submission);
+                    drop(guards);
+                    return Err(err);
+                }
+            };
+            let transition_cmd_info = transition_list
+                .map(|list| vk::CommandBufferSubmitInfo::default().command_buffer(list.cmd));
             let semaphore_info = |semaphore, value| {
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(semaphore)
@@ -855,7 +860,9 @@ impl VkHost {
                             .flat_map(|(index, info)| {
                                 std::iter::once(*info).chain(marks.after(index).map(list))
                             });
-                    std::iter::once(list(marks.start()))
+                    transition_cmd_info
+                        .into_iter()
+                        .chain(std::iter::once(list(marks.start())))
                         .chain(between)
                         .chain(std::iter::once(list(marks.end())))
                         .collect()
@@ -875,15 +882,42 @@ impl VkHost {
             } else {
                 None
             };
+            let mut merged_stack = [vk::CommandBufferSubmitInfo::default(); 2];
+            let mut merged_vec: Vec<vk::CommandBufferSubmitInfo> = Vec::new();
+            let command_buffer_infos: &[vk::CommandBufferSubmitInfo] =
+                if let Some(ref marks_vec) = marked {
+                    marks_vec.as_slice()
+                } else if let Some(t_info) = transition_cmd_info {
+                    let caller = cmd_infos.as_slice();
+                    if caller.len() <= 1 {
+                        merged_stack[0] = t_info;
+                        if let Some(&only) = caller.first() {
+                            merged_stack[1] = only;
+                            &merged_stack[..2]
+                        } else {
+                            &merged_stack[..1]
+                        }
+                    } else {
+                        merged_vec.reserve(1 + caller.len());
+                        merged_vec.push(t_info);
+                        merged_vec.extend_from_slice(caller);
+                        &merged_vec
+                    }
+                } else {
+                    cmd_infos.as_slice()
+                };
             let info = vk::SubmitInfo2::default()
                 .wait_semaphore_infos(&waits_buf[..waits_len])
-                .command_buffer_infos(marked.as_deref().unwrap_or(cmd_infos.as_slice()))
+                .command_buffer_infos(command_buffer_infos)
                 .signal_semaphore_infos(&signals_buf[..signals_len]);
             let queue_res = self.queue_submit(info);
             drop(buf_gate);
             match queue_res {
                 Ok(()) => {
                     self.commit_timeline(&mut submission, value);
+                    if let Some(t_list) = transition_list {
+                        self.commit_transitions(&mut submission, t_list, value);
+                    }
                     if let Some(binder) = &self.binder {
                         binder.submitted_work();
                     }
@@ -907,6 +941,9 @@ impl VkHost {
                     Ok(value)
                 }
                 Err(err) => {
+                    if let Some(t_list) = transition_list {
+                        self.finish_vk_list(t_list, 0);
+                    }
                     // A lost device may have taken it; its marks are then worth reading.
                     if err != vk::Result::ERROR_DEVICE_LOST {
                         self.markers.cancel(value);
