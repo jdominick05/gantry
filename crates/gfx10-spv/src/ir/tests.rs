@@ -1723,3 +1723,110 @@ fn a_loop_that_stores_something_else_still_translates() {
     ])
     .expect("the loaded value reaches no store in the loop and no exit");
 }
+
+#[test]
+fn rotated_header_lowers_via_selector_without_cloning_and_falls_back() {
+    let br_inst = build_words(&[0xBF86_0001, S_ENDPGM, S_ENDPGM], false).blocks[0]
+        .insts
+        .pop()
+        .expect("s_cbranch_vccz");
+    let nop_inst = Inst {
+        machine: crate::gfx10::Instruction::new(
+            0,
+            crate::gfx10::Encoding::Sopp,
+            0x000,
+            vec![0xBF80_0000],
+        ),
+        fields: crate::gfx10::Fields::Sopp { imm: 0 },
+        reads: Vec::new(),
+        writes: Vec::new(),
+    };
+    let branch = |taken, not_taken| Exit::Branch { taken, not_taken };
+    let make_block = |offset, insts, exit| Block {
+        offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts,
+        exit,
+    };
+
+    // Positive: 2-entry rotated header with explicit s_nop bridge on T -> A.
+    // 0 -> {1(A), 2(B)}; 1 -> 3(join); 2 -> 3(join); 3 -> {4(T), 6(exit)};
+    // 4(T) -> {2(B), 5(bridge)}; 5(bridge, s_nop) -> 1(A); 6 -> End.
+    let mut rotated = vec![
+        make_block(0, vec![br_inst.clone()], branch(1, 2)),
+        make_block(1, vec![], Exit::Jump(3)),
+        make_block(2, vec![], Exit::Jump(3)),
+        make_block(3, vec![br_inst.clone()], branch(4, 6)),
+        make_block(4, vec![br_inst.clone()], branch(2, 5)),
+        make_block(5, vec![nop_inst], Exit::Jump(1)),
+        make_block(6, vec![], Exit::End),
+    ];
+    link(&mut rotated);
+    split_irreducible(&mut rotated).unwrap();
+    let uses_parked = |blocks: &[Block]| {
+        blocks.iter().any(|b| {
+            b.insts.iter().any(|i| {
+                i.reads
+                    .iter()
+                    .chain(&i.writes)
+                    .any(|&(r, _)| matches!(r, Reg::S(c) if c >= PARKED))
+            })
+        })
+    };
+    assert!(uses_parked(&rotated), "expected synthetic selector register");
+    assert_eq!(rotated[1].preds, rotated[2].preds);
+    let h = rotated[1].preds[0];
+    let order = reverse_postorder(&rotated);
+    let mut index = vec![usize::MAX; rotated.len()];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    assert!(
+        irreducible_edge(&rotated, &order, &index).is_none(),
+        "graph must be reducible after lowering"
+    );
+    let idom = idoms(&rotated, &order, &index);
+    let dominates = |ancestor: usize, mut node: usize| {
+        while node != ancestor && node != 0 {
+            node = idom[node];
+        }
+        node == ancestor
+    };
+    for target in [1, 2, 3, 4] {
+        assert!(dominates(h, target), "H must dominate block {target}");
+    }
+
+    // Negative 1: an internal back-edge bypasses T directly into A -> must fall back.
+    let mut bypass = vec![
+        make_block(0, vec![br_inst.clone()], branch(1, 2)),
+        make_block(1, vec![], Exit::Jump(3)),
+        make_block(2, vec![], Exit::Jump(3)),
+        make_block(3, vec![br_inst.clone()], branch(4, 5)),
+        make_block(4, vec![br_inst.clone()], branch(2, 1)),
+        make_block(5, vec![br_inst.clone()], branch(1, 6)),
+        make_block(6, vec![], Exit::End),
+    ];
+    link(&mut bypass);
+    split_irreducible(&mut bypass).unwrap();
+    assert!(
+        !uses_parked(&bypass),
+        "bypassing internal edge must fall back to node cloning"
+    );
+
+    // Negative 2: T exits the region instead of targeting {A, B} -> must fall back.
+    let mut t_exits = vec![
+        make_block(0, vec![br_inst.clone()], branch(1, 2)),
+        make_block(1, vec![], Exit::Jump(3)),
+        make_block(2, vec![], Exit::Jump(3)),
+        make_block(3, vec![br_inst.clone()], branch(4, 1)),
+        make_block(4, vec![br_inst.clone()], branch(2, 5)),
+        make_block(5, vec![], Exit::End),
+    ];
+    link(&mut t_exits);
+    split_irreducible(&mut t_exits).unwrap();
+    assert!(
+        !uses_parked(&t_exits),
+        "trampoline exiting region must fall back to node cloning"
+    );
+}
