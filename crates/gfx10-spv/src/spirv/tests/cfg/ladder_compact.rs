@@ -1,5 +1,5 @@
 //! Semantic equivalence and structural tests for empty-step folding and
-//! chunked `OpLoop` + `OpSwitch` compaction of large acyclic selection ladders.
+//! pure-SSA linear emission of acyclic selection ladders.
 
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +37,27 @@ fn main_cf_stats(words: &[u32]) -> (usize, usize, usize, usize, usize) {
         }
     }
     (labels, loops, switches, iequals, sel_merges)
+}
+
+/// Count `Function`-storage `OpVariable` instructions inside `main` and
+/// `OpTypePointer Function` declarations in the module.
+fn fn_var_and_ptr_counts(words: &[u32]) -> (usize, usize) {
+    let insts = instructions(words);
+    let main = insts
+        .iter()
+        .rposition(|(op, _)| *op == OP_FUNCTION)
+        .expect("main function");
+    let fn_vars = insts[main..]
+        .iter()
+        .filter(|&&(op, args)| op == OP_VARIABLE && args.get(2).copied() == Some(STORAGE_FUNCTION))
+        .count();
+    let fn_ptrs = insts
+        .iter()
+        .filter(|&&(op, args)| {
+            op == OP_TYPE_POINTER && args.get(1).copied() == Some(STORAGE_FUNCTION)
+        })
+        .count();
+    (fn_vars, fn_ptrs)
 }
 
 /// Verify strict SPIR-V 1.6 function invariants on `main`:
@@ -311,7 +332,7 @@ fn assert_spirv_dominance_and_structure(words: &[u32], name: &str) {
 
 #[test]
 fn below_threshold_ladder_stays_linear_and_matches_model() {
-    // 20-step short-circuit ladder (below COMPACT_LADDER_MIN_STEPS = 32).
+    // 20-step short-circuit ladder emitted as pure-SSA linear headers.
     const STAGES: usize = 20;
     let mut words = Vec::new();
     let stride = 3usize;
@@ -336,10 +357,12 @@ fn below_threshold_ladder_stays_linear_and_matches_model() {
     assert_eq!(plan.ladders.len(), 1);
     let module = emit_split("ladder_below_threshold_linear", &program);
     let (_, loops, switches, _, _) = main_cf_stats(&module.words);
-    assert_eq!(loops, 0, "below-threshold ladder should stay linear");
+    assert_eq!(loops, 0, "ladder should stay linear");
+    assert_eq!(switches, 0, "ladder should not emit OpSwitch");
     assert_eq!(
-        switches, 0,
-        "below-threshold ladder should not emit OpSwitch"
+        fn_var_and_ptr_counts(&module.words),
+        (0, 0),
+        "linear ladder must emit no Function OpVariables or OpTypePointer Function"
     );
     assert_spirv_dominance_and_structure(&module.words, "ladder_below_threshold_linear");
 
@@ -412,8 +435,8 @@ fn empty_jump_steps_fold_without_changing_semantics() {
 }
 
 #[test]
-fn large_compact_ladder_64_steps_with_empty_and_skip_ahead_matches_model() {
-    // 64-step acyclic ladder (above COMPACT_LADDER_MIN_STEPS = 32):
+fn large_linear_ladder_64_steps_with_empty_and_skip_ahead_matches_model() {
+    // 64-step acyclic ladder emitted in pure SSA without Function variables:
     // - entry sets s6 = s1 + 7 (live-in)
     // - step k (k = 0..64):
     //   - if k % 8 == 3: empty `s_branch` forwarding to step k + 1 (consecutive pair at 3,4)
@@ -489,18 +512,29 @@ fn large_compact_ladder_64_steps_with_empty_and_skip_ahead_matches_model() {
     let program = build(&words, false);
     let plan = crate::cfg::plan(&program).expect("structured");
     assert_eq!(plan.ladders.len(), 1);
-    let module = emit_split("ladder_compact_64_empty_skip", &program);
+    let module = emit_split("ladder_linear_64_empty_skip", &program);
     let module2 = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit2");
     assert_eq!(module.words, module2.words, "non-deterministic emission");
 
     let (_, loops, switches, _, sel_merges) = main_cf_stats(&module.words);
-    assert!(loops >= 1, "expected compacted OpLoopMerge, got {loops}");
-    assert!(switches >= 1, "expected compacted OpSwitch, got {switches}");
-    assert!(
-        sel_merges <= 4,
-        "expected dramatically fewer OpSelectionMerge than linear (64), got {sel_merges}"
+    assert_eq!(
+        loops, 0,
+        "large linear ladder must emit 0 synthetic OpLoopMerge, got {loops}"
     );
-    assert_spirv_dominance_and_structure(&module.words, "ladder_compact_64_empty_skip");
+    assert_eq!(
+        switches, 0,
+        "large linear ladder must emit 0 OpSwitch, got {switches}"
+    );
+    assert!(
+        sel_merges > 0 && sel_merges < STAGES,
+        "expected empty-step folding to reduce OpSelectionMerge below {STAGES}, got {sel_merges}"
+    );
+    assert_eq!(
+        fn_var_and_ptr_counts(&module.words),
+        (0, 0),
+        "large linear ladder must emit 0 Function OpVariables and 0 OpTypePointer Function"
+    );
+    assert_spirv_dominance_and_structure(&module.words, "ladder_linear_64_empty_skip");
 
     // Exhaustive check across all 64 stages + fallthrough + skip-ahead!
     for s1 in [0u32, 5u32, 9u32] {
@@ -527,8 +561,8 @@ fn large_compact_ladder_64_steps_with_empty_and_skip_ahead_matches_model() {
 }
 
 #[test]
-fn multi_chunk_compact_ladder_160_steps_crosses_chunk_boundary_with_live_values() {
-    // 160-step ladder crossing COMPACT_LADDER_CHUNK_SIZE = 128:
+fn large_linear_ladder_160_steps_with_live_values_and_skip_ahead_matches_model() {
+    // 160-step ladder with empty steps, live cross-step values, and long skip-ahead:
     // - step 0 computes s6 = s1 + 5 (live-in mutated in chunk 0)
     // - step 20 updates s7 = s6 + 11 (read in chunk 0 at step 40 AND chunk 1 at step 135!)
     // - when s1 == 77, step 0 skips directly across chunk boundary to step 135!
@@ -615,18 +649,26 @@ fn multi_chunk_compact_ladder_160_steps_crosses_chunk_boundary_with_live_values(
     let program = build(&words, false);
     let plan = crate::cfg::plan(&program).expect("structured");
     assert_eq!(plan.ladders.len(), 1);
-    let module = emit_split("ladder_compact_160_multichunk", &program);
+    let module = emit_split("ladder_linear_160_live_values", &program);
     let (_, loops, switches, _, sel_merges) = main_cf_stats(&module.words);
-    assert!(loops >= 2, "expected multi-chunk loops (>=2), got {loops}");
-    assert!(
-        switches >= 2,
-        "expected multi-chunk switches (>=2), got {switches}"
+    assert_eq!(
+        loops, 0,
+        "large linear ladder must emit 0 synthetic OpLoopMerge, got {loops}"
+    );
+    assert_eq!(
+        switches, 0,
+        "large linear ladder must emit 0 OpSwitch, got {switches}"
     );
     assert!(
-        sel_merges <= 6,
-        "expected tiny OpSelectionMerge count across 2 chunks, got {sel_merges}"
+        sel_merges > 0 && sel_merges < STAGES,
+        "expected empty-step folding to reduce OpSelectionMerge below {STAGES}, got {sel_merges}"
     );
-    assert_spirv_dominance_and_structure(&module.words, "ladder_compact_160_multichunk");
+    assert_eq!(
+        fn_var_and_ptr_counts(&module.words),
+        (0, 0),
+        "large linear ladder must emit 0 Function OpVariables and 0 OpTypePointer Function"
+    );
+    assert_spirv_dominance_and_structure(&module.words, "ladder_linear_160_live_values");
 
     let model = |s0: u32, s1: u32| -> u32 {
         let s6 = s1 + 5;
@@ -664,7 +706,7 @@ fn multi_chunk_compact_ladder_160_steps_crosses_chunk_boundary_with_live_values(
 }
 
 #[test]
-fn compact_ladder_with_divergent_exec_mask_preserves_lane_values() {
+fn linear_ladder_with_divergent_exec_mask_preserves_lane_values() {
     // 40-step ladder with divergent EXEC masking inside step 0 and exit restore:
     //   B0: v1 = 5; vcc = (8 > v0); saved = exec; exec &= vcc; if (!exec) goto Y
     //   B1..B39: short-circuit ladder mutating v1 = k under active EXEC
@@ -724,11 +766,17 @@ fn compact_ladder_with_divergent_exec_mask_preserves_lane_values() {
         ..no_io()
     };
     let module = emit_compute(&program, &io, 4, [1, 1, 1]).expect("emit");
-    dump_module("ladder_compact_exec_mask", &module.words);
+    dump_module("ladder_linear_exec_mask", &module.words);
     assert_eq!(module.required_subgroup_size, Some(32));
     let (_, loops, switches, _, _) = main_cf_stats(&module.words);
-    assert!(loops >= 1 && switches >= 1);
-    assert_spirv_dominance_and_structure(&module.words, "ladder_compact_exec_mask");
+    assert_eq!(loops, 0, "linear ladder must emit 0 OpLoopMerge");
+    assert_eq!(switches, 0, "linear ladder must emit 0 OpSwitch");
+    assert_eq!(
+        fn_var_and_ptr_counts(&module.words),
+        (0, 0),
+        "linear ladder must emit 0 Function OpVariables and 0 OpTypePointer Function"
+    );
+    assert_spirv_dominance_and_structure(&module.words, "ladder_linear_exec_mask");
 
     const BASE: u64 = 0x3000_0000;
     // Empty EXEC ballot -> B0 -> Y -> M: lane keeps v1 = 5
@@ -763,8 +811,8 @@ fn compact_ladder_with_divergent_exec_mask_preserves_lane_values() {
 }
 
 #[test]
-fn compact_ladder_with_nested_loop_step_matches_model() {
-    // 40-step compacted ladder whose step 12 is an ordinary inner loop that
+fn linear_ladder_with_nested_loop_step_matches_model() {
+    // 40-step linear ladder whose step 12 is an ordinary inner loop that
     // mutates s4 = s4 + 2 three times before resuming the ladder!
     const STAGES: usize = 40;
     let mut words = Vec::new();
@@ -807,14 +855,19 @@ fn compact_ladder_with_nested_loop_step_matches_model() {
     let program = build(&words, false);
     let plan = crate::cfg::plan(&program).expect("structured");
     assert_eq!(plan.ladders.len(), 1);
-    let module = emit_split("ladder_compact_nested_loop", &program);
+    let module = emit_split("ladder_linear_nested_loop", &program);
     let (_, loops, switches, _, _) = main_cf_stats(&module.words);
-    assert!(
-        loops >= 2,
-        "expected outer compact loop + inner step loop, got {loops}"
+    assert_eq!(
+        loops, 1,
+        "expected only the inner step loop (0 synthetic outer loops), got {loops}"
     );
-    assert!(switches >= 1);
-    assert_spirv_dominance_and_structure(&module.words, "ladder_compact_nested_loop");
+    assert_eq!(switches, 0, "linear ladder must emit 0 OpSwitch");
+    assert_eq!(
+        fn_var_and_ptr_counts(&module.words),
+        (0, 0),
+        "linear ladder must emit 0 Function OpVariables and 0 OpTypePointer Function"
+    );
+    assert_spirv_dominance_and_structure(&module.words, "ladder_linear_nested_loop");
 
     for s0 in [0u32, 11, 12, 13, 39, 99] {
         let expected = match s0 {
@@ -829,10 +882,8 @@ fn compact_ladder_with_nested_loop_step_matches_model() {
 #[test]
 fn raw_32_plus_ladder_folding_below_threshold_emits_no_fn_ptrs() {
     // 34 raw steps = 28 real short-circuit steps + 6 empty `s_branch` steps
-    // forwarding to the next real step (which has no phis). Post-fold active
-    // step count drops below COMPACT_LADDER_MIN_STEPS (32), so neither the
-    // compact loop+switch path nor `OpTypePointer Function` declarations should
-    // be emitted.
+    // forwarding to the next real step (which has no phis). Empty steps fold
+    // away and linear emission produces no `Function` variables or pointers.
     const TOTAL_RAW: usize = 34;
     let is_empty = |k: usize| matches!(k, 2 | 6 | 10 | 14 | 18 | 22);
     let mut words = Vec::new();
@@ -892,15 +943,14 @@ fn raw_32_plus_ladder_folding_below_threshold_emits_no_fn_ptrs() {
     let (_, loops, switches, _, _) = main_cf_stats(&module.words);
     assert_eq!(loops, 0, "folded ladder below 32 must stay linear");
     assert_eq!(switches, 0, "folded ladder below 32 must not emit OpSwitch");
-    let fn_ptr_count = instructions(&module.words)
-        .into_iter()
-        .filter(|&(op, args)| {
-            op == OP_TYPE_POINTER && args.get(1).copied() == Some(STORAGE_FUNCTION)
-        })
-        .count();
+    let (fn_var_count, fn_ptr_count) = fn_var_and_ptr_counts(&module.words);
+    assert_eq!(
+        fn_var_count, 0,
+        "folded ladder must emit no Function OpVariable declarations"
+    );
     assert_eq!(
         fn_ptr_count, 0,
-        "folded ladder below 32 must emit no OpTypePointer Function declarations"
+        "folded ladder must emit no OpTypePointer Function declarations"
     );
     assert_spirv_dominance_and_structure(&module.words, "ladder_fold_below_threshold_no_fn_ptrs");
 
@@ -915,11 +965,11 @@ fn raw_32_plus_ladder_folding_below_threshold_emits_no_fn_ptrs() {
 }
 
 #[test]
-fn compact_ladder_multi_acc_loads_are_deterministic() {
-    // 36-step compacted ladder where `b0` and steps 0 & 10 jump directly to
+fn linear_ladder_multi_acc_phis_are_deterministic() {
+    // 36-step linear ladder where `b0` and steps 0 & 10 jump directly to
     // step 20 (`tb`), which consumes four distinct live phis (`s4`, `s5`, `s6`,
-    // `s7`). Verifies all four accumulator `OpLoad`s are emitted in canonical
-    // order and match reference execution across every path.
+    // `s7`). Verifies emission is deterministic and matches reference execution
+    // across every path.
     const STAGES: usize = 36;
     let mut words = Vec::new();
     let mut stage_pc = vec![0usize; STAGES];
@@ -1006,12 +1056,18 @@ fn compact_ladder_multi_acc_loads_are_deterministic() {
     let program = build(&words, false);
     let plan = crate::cfg::plan(&program).expect("structured");
     assert_eq!(plan.ladders.len(), 1);
-    let module = emit_split("ladder_compact_multi_acc_det", &program);
+    let module = emit_split("ladder_linear_multi_acc_det", &program);
     let module2 = emit_compute(&program, &no_io(), 4, [1, 1, 1]).expect("emit2");
     assert_eq!(module.words, module2.words, "non-deterministic emission");
     let (_, loops, switches, _, _) = main_cf_stats(&module.words);
-    assert!(loops >= 1 && switches >= 1);
-    assert_spirv_dominance_and_structure(&module.words, "ladder_compact_multi_acc_det");
+    assert_eq!(loops, 0, "linear ladder must emit 0 OpLoopMerge");
+    assert_eq!(switches, 0, "linear ladder must emit 0 OpSwitch");
+    assert_eq!(
+        fn_var_and_ptr_counts(&module.words),
+        (0, 0),
+        "linear ladder must emit 0 Function OpVariables and 0 OpTypePointer Function"
+    );
+    assert_spirv_dominance_and_structure(&module.words, "ladder_linear_multi_acc_det");
 
     assert_eq!(run_cfg_shader(&module, 20, 1), Some(1 + 2 + 3 + 4 + 5));
     assert_eq!(run_cfg_shader(&module, 20, 2), Some(10 + 20 + 30 + 40 + 5));

@@ -661,8 +661,6 @@ pub(super) fn emit_stage_with_emit_options(
         entry_exec_id: std::cell::Cell::new(None),
         keeps_old: setup.keeps_old,
         ladder_undefs: decls.ladder_undefs,
-        ladder_fn_ptrs: decls.ladder_fn_ptrs,
-        ladder_fn_vars: std::cell::RefCell::new(Vec::new()),
         merge_undefs: decls.merge_undefs,
         ladder_preds: std::cell::RefCell::new(HashMap::new()),
         merge_ladder_preds: std::cell::RefCell::new(HashMap::new()),
@@ -713,12 +711,6 @@ pub(super) fn emit_stage_with_emit_options(
         emitter.emit_node(&mut writer, &mut defined, *node)?;
     }
     writer.op(OP_FUNCTION_END, &[]);
-    {
-        let fn_vars = emitter.ladder_fn_vars.borrow();
-        if !fn_vars.is_empty() {
-            writer.splice_fn_vars(decls.header.main, &fn_vars);
-        }
-    }
 
     let uses_images = decls.image_ids.iter().any(Option::is_some);
     let uses_storage_images = decls.storage_ids.iter().any(Option::is_some)
@@ -1042,10 +1034,6 @@ pub(super) struct StageEmit<'a> {
     keeps_old: bool,
     /// Module-scope OpUndef ids `(u32, f32, bool)` for ladder merges.
     ladder_undefs: Option<(u32, u32, u32)>,
-    /// `OpTypePointer Function` ids `(u32, f32, bool)` for compacted ladders.
-    ladder_fn_ptrs: Option<(u32, u32, u32)>,
-    /// `Function`-storage-class `(ptr_type, var_id)` pairs to splice at `main` entry.
-    ladder_fn_vars: std::cell::RefCell<Vec<(u32, u32)>>,
     /// Module-scope OpUndef ids `(u32, f32, bool)` for the dispatch merge
     /// phis of a multi-exit loop (#349), on edges that do not reach the
     /// successor a phi belongs to.
