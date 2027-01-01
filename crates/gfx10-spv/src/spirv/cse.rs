@@ -154,6 +154,17 @@ const GLSL_FIND_I_LSB: u32 = 73;
 const GLSL_FIND_S_MSB: u32 = 74;
 const GLSL_FIND_U_MSB: u32 = 75;
 
+/// True for pure, non-trapping integer `GLSL.std.450` extended instructions
+/// with the expected SPIR-V word length.
+pub(super) fn is_pure_glsl_int_op(ext_op: u32, inst_len: usize) -> bool {
+    match ext_op {
+        GLSL_S_ABS | GLSL_FIND_I_LSB | GLSL_FIND_S_MSB | GLSL_FIND_U_MSB => inst_len == 6,
+        GLSL_U_MIN | GLSL_S_MIN | GLSL_U_MAX | GLSL_S_MAX => inst_len == 7,
+        GLSL_S_CLAMP | GLSL_U_CLAMP => inst_len == 8,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Lets a test emit a module as it was before dominator-tree CSE runs.
@@ -180,7 +191,7 @@ enum WalkFrame {
     },
 }
 
-fn decode_spirv_string(words: &[u32]) -> String {
+pub(super) fn decode_spirv_string(words: &[u32]) -> String {
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for &w in words {
         bytes.extend_from_slice(&w.to_le_bytes());

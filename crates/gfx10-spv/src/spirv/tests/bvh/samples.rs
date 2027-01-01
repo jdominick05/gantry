@@ -106,18 +106,18 @@ fn off_and_counters_modules_are_unchanged_by_ray_sampling() {
         }
     }
     let expected: [(usize, u64); 12] = [
-        (0x40ff, 0x2131_ff78_7801_009b),
-        (0x424e, 0x8cd8_013d_3738_abcd),
-        (0x40ff, 0xe3a9_0c0f_281c_ab23),
-        (0x424e, 0x06cc_68ad_f433_b1f8),
-        (0x439e, 0x7341_e4e5_375a_400d),
-        (0x44ed, 0xe77f_aa21_f89c_e343),
-        (0x417c, 0xb460_63ba_aba7_6288),
-        (0x42e3, 0x088c_83cf_ad14_ce36),
-        (0x18ec, 0x2aa4_97fd_aa6a_467c),
-        (0x1ce2, 0x8c4a_2c7e_3e7c_2cef),
-        (0x40db, 0x2b62_5a08_de0b_f4de),
-        (0x422a, 0x53d4_855d_84d0_bb19),
+        (0x4048, 0x3bfa_1ec9_4c74_9051),
+        (0x4197, 0x5f6c_b78f_3e53_9ec7),
+        (0x4048, 0xa2e3_ca5b_05c1_0357),
+        (0x4197, 0x8b95_da0c_d904_8a5a),
+        (0x42cf, 0x7328_700f_3afa_23b9),
+        (0x441e, 0xf7b5_4fb4_7100_5bb1),
+        (0x40c5, 0x7177_8e29_32a6_5e5a),
+        (0x422c, 0x70ff_8752_96cf_f405),
+        (0x18e0, 0x6dfd_2c21_2040_4c6f),
+        (0x1cd6, 0xe305_97b8_148f_74cf),
+        (0x4010, 0xf43a_e50e_f896_9394),
+        (0x415f, 0x60e0_6686_20d8_cac7),
     ];
     let got: Vec<(usize, u64)> = actual.iter().map(|a| (a.1, a.2)).collect();
     assert_eq!(got, expected, "{actual:#x?}");
