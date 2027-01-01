@@ -443,9 +443,14 @@ impl StageEmit<'_> {
         defined: &std::collections::HashSet<Value>,
         inst: &Inst,
         base: u8,
-        byte_addressed: bool,
+        align_bytes: u32,
         at: usize,
     ) -> Result<u32, ShaderError> {
+        let align_mask = match align_bytes {
+            1 => None,
+            2 => Some(0xFFFF_FFFE),
+            _ => Some(0xFFFF_FFFC),
+        };
         let (address, _) = self.global_address(
             writer,
             defined,
@@ -455,7 +460,7 @@ impl StageEmit<'_> {
             0,
             at,
             Some(0xFFFF),
-            (!byte_addressed).then_some(0xFFFF_FFFC),
+            align_mask,
         )?;
         Ok(address)
     }
@@ -646,7 +651,7 @@ impl StageEmit<'_> {
         immediate: i32,
         at: usize,
     ) -> Result<(u32, u32, u32), ShaderError> {
-        let base_address = self.buffer_base(writer, defined, inst, base, false, at)?;
+        let base_address = self.buffer_base(writer, defined, inst, base, 4, at)?;
         let address = self.immediate_address(writer, base_address, immediate, at)?;
         let stride = self.buffer_stride(writer, defined, inst, base, at)?;
         Ok((address, base_address, stride))
@@ -682,11 +687,11 @@ impl StageEmit<'_> {
         idxen: bool,
         offen: bool,
         immediate: u16,
-        byte_addressed: bool,
+        align_bytes: u32,
         soffset_slot: Option<u32>,
         at: usize,
     ) -> Result<(u32, u32, u32, u32, u32, u32, Option<u32>, Option<u32>), ShaderError> {
-        let base_address = self.buffer_base(writer, defined, inst, base, byte_addressed, at)?;
+        let base_address = self.buffer_base(writer, defined, inst, base, align_bytes, at)?;
         let stride = self.buffer_stride(writer, defined, inst, base, at)?;
         let zero64 = *self.u64_constants.get(&0).ok_or(ShaderError::Unsupported {
             offset: at,
@@ -716,13 +721,14 @@ impl StageEmit<'_> {
                     offset: at,
                     what: "buffer offset",
                 })?;
-        // For dword accesses, clear the MUBUF immediate's ignored low two bits
-        // before adding to `voffset` so low bits in both cannot carry into the
-        // physical address. Byte/short accesses keep the exact byte offset.
-        let aligned_imm = if byte_addressed {
-            immediate
-        } else {
-            immediate & !3
+        // For aligned accesses (2- or 4-byte), clear the MUBUF immediate's
+        // ignored low bits before adding to `voffset` so low bits in both
+        // cannot carry into the physical address. Byte-aligned accesses keep
+        // the exact byte offset.
+        let aligned_imm = match align_bytes {
+            1 => immediate,
+            2 => immediate & !1,
+            _ => immediate & !3,
         };
         let aligned_imm64 =
             *self
@@ -771,17 +777,22 @@ impl StageEmit<'_> {
             let addr_in_elem_off64 = combine_offset(writer, aligned_imm, aligned_imm64);
             add_elem_off(writer, addr_in_elem_off64)
         };
-        let align_mask64 =
-            *self
-                .u64_constants
-                .get(&0xFFFF_FFFF_FFFF_FFFC)
-                .ok_or(ShaderError::Unsupported {
-                    offset: at,
-                    what: "buffer alignment",
-                })?;
-        let effective_off64 = if byte_addressed {
+        let effective_off64 = if align_bytes == 1 {
             addr_byte_off64
         } else {
+            let mask_bits = if align_bytes == 2 {
+                0xFFFF_FFFF_FFFF_FFFE
+            } else {
+                0xFFFF_FFFF_FFFF_FFFC
+            };
+            let align_mask64 =
+                *self
+                    .u64_constants
+                    .get(&mask_bits)
+                    .ok_or(ShaderError::Unsupported {
+                        offset: at,
+                        what: "buffer alignment",
+                    })?;
             let aligned_off64 = writer.id();
             writer.op(
                 OP_BITWISE_AND,
@@ -797,10 +808,20 @@ impl StageEmit<'_> {
         let soffset64 = match soffset_slot {
             None => None,
             Some(slot) => {
-                let offset =
-                    if byte_addressed {
-                        slot
-                    } else {
+                let offset = match align_bytes {
+                    1 => slot,
+                    2 => {
+                        let mask = *self.u32_constants.get(&0xFFFF_FFFE).ok_or(
+                            ShaderError::Unsupported {
+                                offset: at,
+                                what: "buffer soffset",
+                            },
+                        )?;
+                        let masked = writer.id();
+                        writer.op(OP_BITWISE_AND, &[self.u32_type, masked, slot, mask]);
+                        masked
+                    }
+                    _ => {
                         let mask = *self.u32_constants.get(&0xFFFF_FFFC).ok_or(
                             ShaderError::Unsupported {
                                 offset: at,
@@ -810,7 +831,8 @@ impl StageEmit<'_> {
                         let masked = writer.id();
                         writer.op(OP_BITWISE_AND, &[self.u32_type, masked, slot, mask]);
                         masked
-                    };
+                    }
+                };
                 let wide = writer.id();
                 writer.op(OP_U_CONVERT, &[self.u64_type, wide, offset]);
                 Some(wide)
@@ -847,9 +869,11 @@ impl StageEmit<'_> {
     }
 
     /// Address and bounds terms for a runtime-format `buffer_*_format_*`
-    /// instruction (RDNA2 §8.1.5): supports runtime `is_subword` (`bytes < 4`),
-    /// `ADD_TID_ENABLE` (`word3[23]` when `use_add_tid` holds in Compute/Mesh),
-    /// and swizzled addressing (`word1[31]`, `word3[22:21]`, `element_size = 4`).
+    /// instruction (RDNA2 §8.1.5, §8.1.7): supports runtime component alignment
+    /// (`align_mask64`: `~0` for 1B-aligned/subword, `~1` for 2B-aligned, `~3`
+    /// for 4B-aligned), `ADD_TID_ENABLE` (`word3[23]` when `use_add_tid` holds
+    /// in Compute/Mesh), and swizzled addressing (`word1[31]`, `word3[22:21]`,
+    /// `element_size = 4`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::spirv::emit_stage) fn runtime_buffer_address(
         &self,
@@ -862,7 +886,7 @@ impl StageEmit<'_> {
         offen: bool,
         immediate: u16,
         word3: u32,
-        is_subword: u32,
+        align_mask64: u32,
         use_add_tid: bool,
         soffset_slot: Option<u32>,
         at: usize,
@@ -877,7 +901,6 @@ impl StageEmit<'_> {
                 })
         };
         let zero64 = u64_k(0)?;
-        let align_mask64 = u64_k(0xFFFF_FFFF_FFFF_FFFC)?;
 
         let low = self.read_scalar_u32(
             defined,
@@ -902,12 +925,11 @@ impl StageEmit<'_> {
         let high = self.mask_dword(writer, high_raw, 0xFFFF, at)?;
         let raw_base = self.pack_u64(writer, low, high);
         let raw_base = self.sign_extend_48bit(writer, raw_base, at)?;
-        let aligned_base = writer.id();
+        let base_address = writer.id();
         writer.op(
             OP_BITWISE_AND,
-            &[self.u64_type, aligned_base, raw_base, align_mask64],
+            &[self.u64_type, base_address, raw_base, align_mask64],
         );
-        let base_address = self.select(writer, self.u64_type, is_subword, raw_base, aligned_base);
 
         let shift16 = self.constant(Ty::U32, 16, at)?;
         let mask_stride = self.constant(Ty::U32, 0x3FFF, at)?;
@@ -963,11 +985,14 @@ impl StageEmit<'_> {
             zero64
         };
         let imm64 = u64_k(u64::from(immediate))?;
-        let aligned_imm = immediate & !3;
-        let aligned_imm64 = u64_k(u64::from(aligned_imm))?;
-        let combine_offset = |writer: &mut Writer, imm: u16, imm_id: u32| -> u32 {
+        let addr_imm64 = writer.id();
+        writer.op(
+            OP_BITWISE_AND,
+            &[self.u64_type, addr_imm64, imm64, align_mask64],
+        );
+        let combine_offset = |writer: &mut Writer, imm_id: u32| -> u32 {
             if offen {
-                if imm != 0 {
+                if immediate != 0 {
                     let sum = writer.id();
                     writer.op(OP_IADD, &[self.u64_type, sum, voffset64, imm_id]);
                     sum
@@ -978,12 +1003,8 @@ impl StageEmit<'_> {
                 imm_id
             }
         };
-        let in_elem_off64 = combine_offset(writer, immediate, imm64);
-        let addr_in_elem_off64 = if aligned_imm == immediate {
-            in_elem_off64
-        } else {
-            combine_offset(writer, aligned_imm, aligned_imm64)
-        };
+        let in_elem_off64 = combine_offset(writer, imm64);
+        let addr_in_elem_off64 = combine_offset(writer, addr_imm64);
 
         // Swizzled addressing (§8.1.5): element_size = 4, index_stride = 8 << word3[22:21].
         let byte_off_helper = self
@@ -1008,18 +1029,12 @@ impl StageEmit<'_> {
         };
 
         let byte_off64 = compute_offset(writer, in_elem_off64);
-        let addr_byte_off64 = if aligned_imm == immediate {
-            byte_off64
-        } else {
-            compute_offset(writer, addr_in_elem_off64)
-        };
-        let dword_off64 = writer.id();
+        let addr_byte_off64 = compute_offset(writer, addr_in_elem_off64);
+        let effective_off64 = writer.id();
         writer.op(
             OP_BITWISE_AND,
-            &[self.u64_type, dword_off64, addr_byte_off64, align_mask64],
+            &[self.u64_type, effective_off64, addr_byte_off64, align_mask64],
         );
-        let effective_off64 =
-            self.select(writer, self.u64_type, is_subword, byte_off64, dword_off64);
         let mut address64 = writer.id();
         writer.op(
             OP_IADD,
@@ -1031,16 +1046,10 @@ impl StageEmit<'_> {
             Some(slot) => {
                 let raw_soff64 = writer.id();
                 writer.op(OP_U_CONVERT, &[self.u64_type, raw_soff64, slot]);
-                let align_mask32 = self.constant(Ty::U32, 0xFFFF_FFFC, at)?;
-                let aligned_slot = self.binary(writer, OP_BITWISE_AND, slot, align_mask32);
-                let aligned_soff64 = writer.id();
-                writer.op(OP_U_CONVERT, &[self.u64_type, aligned_soff64, aligned_slot]);
-                let eff_soff64 = self.select(
-                    writer,
-                    self.u64_type,
-                    is_subword,
-                    raw_soff64,
-                    aligned_soff64,
+                let eff_soff64 = writer.id();
+                writer.op(
+                    OP_BITWISE_AND,
+                    &[self.u64_type, eff_soff64, raw_soff64, align_mask64],
                 );
                 let sum = writer.id();
                 writer.op(OP_IADD, &[self.u64_type, sum, address64, eff_soff64]);

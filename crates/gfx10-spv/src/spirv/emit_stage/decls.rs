@@ -1374,7 +1374,23 @@ pub(super) fn emit_declarations(
                             guarded_load = true;
                         }
                     }
-                    MubufOp::StoreDwords(_) => guarded_store = true,
+                    MubufOp::StoreDwords(_) => {
+                        guarded_store = true;
+                        if let Some((_, Some(row))) = typed_access(inst)
+                            && row.component_align_bytes() < 4
+                            && phys_subword_stores[1].is_none()
+                        {
+                            let ty = *phys_sub_store_ty.get_or_insert_with(|| {
+                                let id = writer.id();
+                                writer.op(
+                                    OP_TYPE_FUNCTION,
+                                    &[id, void, u64_type, u32_type, u32_type, bool_type],
+                                );
+                                id
+                            });
+                            phys_subword_stores[1] = Some((writer.id(), ty));
+                        }
+                    }
                     MubufOp::LoadSubword(kind) | MubufOp::LoadSubwordD16 { kind, .. } => {
                         let idx = kind.index();
                         let sub_table = if wait_load {
@@ -1936,6 +1952,7 @@ pub(super) fn emit_declarations(
             constants: &u32_constants,
             zero,
             f32_zero: f32_constants.get(&0).copied(),
+            f32_one: f32_constants.get(&0x3F80_0000).copied(),
             true_id,
         };
         mesh.emit_decls(writer, &types);

@@ -476,16 +476,55 @@ impl StageEmit<'_> {
                     offset: at,
                     what: "buffer load helper",
                 })?;
-                let mut address = address;
-                for i in 0..bytes / 4 {
-                    let id = writer.id();
-                    let call = [self.u32_type, id, function, address, allowed];
-                    writer.op(OP_FUNCTION_CALL, &call);
-                    raw.push(id);
-                    if i + 1 < bytes / 4 {
-                        let next = writer.id();
-                        writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
-                        address = next;
+                if row.component_align_bytes() < 4 {
+                    // RDNA2 §8.1.7: 8-bit/16-bit uniform formats align to
+                    // component size (1B or 2B), not 4B. Read aligned
+                    // containing dwords and shift-extract so every OpLoad
+                    // stays 4-byte aligned.
+                    let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, at)?;
+                    let unaligned = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
+                    let bit_shift =
+                        self.binary(writer, OP_SHIFT_LEFT_LOGICAL, byte_in_word, self.k(3, at)?);
+                    let raw_inv = self.binary(writer, OP_I_SUB, self.k(32, at)?, bit_shift);
+                    let inv_shift = self.binary(writer, OP_BITWISE_AND, raw_inv, self.k(31, at)?);
+                    let n = (bytes / 4) as usize;
+                    let mut words = Vec::with_capacity(n + 1);
+                    let mut cur_addr = word0;
+                    for i in 0..=n {
+                        let w_allow = if i < n {
+                            allowed
+                        } else {
+                            self.logical_and(writer, allowed, unaligned)
+                        };
+                        let id = writer.id();
+                        let call = [self.u32_type, id, function, cur_addr, w_allow];
+                        writer.op(OP_FUNCTION_CALL, &call);
+                        words.push(id);
+                        if i < n {
+                            let next = writer.id();
+                            writer.op(OP_IADD, &[self.u64_type, next, cur_addr, four64]);
+                            cur_addr = next;
+                        }
+                    }
+                    for i in 0..n {
+                        let lo = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, words[i], bit_shift);
+                        let hi =
+                            self.binary(writer, OP_SHIFT_LEFT_LOGICAL, words[i + 1], inv_shift);
+                        let merged = self.binary(writer, OP_BITWISE_OR, lo, hi);
+                        raw.push(self.select(writer, self.u32_type, unaligned, merged, words[i]));
+                    }
+                } else {
+                    let mut address = address;
+                    for i in 0..bytes / 4 {
+                        let id = writer.id();
+                        let call = [self.u32_type, id, function, address, allowed];
+                        writer.op(OP_FUNCTION_CALL, &call);
+                        raw.push(id);
+                        if i + 1 < bytes / 4 {
+                            let next = writer.id();
+                            writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                            address = next;
+                        }
                     }
                 }
             }
@@ -633,6 +672,57 @@ impl StageEmit<'_> {
             offset: at,
             what: "buffer store helper",
         })?;
+        if row.component_align_bytes() < 4 {
+            let sub2_fn = self.phys_subword_stores[1].ok_or(ShaderError::Unsupported {
+                offset: at,
+                what: "subword store helper",
+            })?;
+            let two64 = *self.u64_constants.get(&2).ok_or(ShaderError::Unsupported {
+                offset: at,
+                what: "buffer access size",
+            })?;
+            let (_, byte_in_word) = self.split_phys_byte_address(writer, address, at)?;
+            let unaligned = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
+            let is_aligned = writer.id();
+            writer.op(OP_LOGICAL_NOT, &[self.bool_type, is_aligned, unaligned]);
+            let aligned_allow = self.logical_and(writer, allowed, is_aligned);
+            let unaligned_allow = self.logical_and(writer, allowed, unaligned);
+            let mut cur_addr = address;
+            for (i, dword) in dwords.iter().enumerate() {
+                let out = writer.id();
+                let call = [
+                    self.void_type,
+                    out,
+                    function,
+                    cur_addr,
+                    *dword,
+                    aligned_allow,
+                ];
+                writer.op(OP_FUNCTION_CALL, &call);
+                if i + 1 < dwords.len() {
+                    let next = writer.id();
+                    writer.op(OP_IADD, &[self.u64_type, next, cur_addr, four64]);
+                    cur_addr = next;
+                }
+            }
+            let mut half_addr = address;
+            for (i, dword) in dwords.iter().enumerate() {
+                let lo16 = self.binary(writer, OP_BITWISE_AND, *dword, self.k(0xFFFF, at)?);
+                let hi16 = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, *dword, self.k(16, at)?);
+                for (j, half) in [lo16, hi16].into_iter().enumerate() {
+                    let (hw, hb) = self.split_phys_byte_address(writer, half_addr, at)?;
+                    let out = writer.id();
+                    let call = [self.void_type, out, sub2_fn, hw, hb, half, unaligned_allow];
+                    writer.op(OP_FUNCTION_CALL, &call);
+                    if !(i + 1 == dwords.len() && j == 1) {
+                        let next = writer.id();
+                        writer.op(OP_IADD, &[self.u64_type, next, half_addr, two64]);
+                        half_addr = next;
+                    }
+                }
+            }
+            return Ok(());
+        }
         let mut address = address;
         for (i, dword) in dwords.iter().enumerate() {
             let out = writer.id();
@@ -694,14 +784,10 @@ impl StageEmit<'_> {
             offset: at,
             what: "buffer access size",
         })?;
-        let align_mask64 =
-            *self
-                .u64_constants
-                .get(&0xFFFF_FFFF_FFFF_FFFC)
-                .ok_or(ShaderError::Unsupported {
-                    offset: at,
-                    what: "buffer offset",
-                })?;
+        let zero64 = *self.u64_constants.get(&0).ok_or(ShaderError::Unsupported {
+            offset: at,
+            what: "buffer offset",
+        })?;
 
         let fn_control = self.helper_fn_control(HelperClass::Heavy);
         writer.op(OP_FUNCTION, &[uvec4_type, function, fn_control, ty]);
@@ -715,8 +801,8 @@ impl StageEmit<'_> {
         let size = param(u);
         let word3 = param(u);
         let raw_vindex64 = param(u64_ty);
-        let in_elem_off64 = param(u64_ty);
-        let addr_in_elem_off64 = param(u64_ty);
+        let voffset64 = param(u64_ty);
+        let imm64 = param(u64_ty);
         let soffset64 = param(u64_ty);
         let exec_allowed = param(b);
         let view = (!self.root_views.is_empty()).then(|| (param(u64_ty), param(u64_ty)));
@@ -749,6 +835,7 @@ impl StageEmit<'_> {
         let texel_bytes = byte_field(writer, row_x, 0)?;
         let row_comps = byte_field(writer, row_x, 1)?;
         let class = byte_field(writer, row_x, 2)?;
+        let comp_align = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, row_x, self.k(24, at)?);
         let is_compute_or_mesh = matches!(self.stage, Stage::Compute | Stage::Mesh);
         let has_format = self.compare(writer, OP_I_NOT_EQUAL, texel_bytes, self.zero);
         let rsrc_type = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, self.k(30, at)?);
@@ -761,17 +848,24 @@ impl StageEmit<'_> {
             bound = self.logical_and(writer, bound, no_add_tid);
         }
         let is_subword = self.compare(writer, OP_U_LESS_THAN, texel_bytes, self.k(4, at)?);
+        // RDNA2 §8.1.7: sub-dword texels keep byte alignment; 4B+ texels align
+        // to component size (1B for 8-bit, 2B for 16-bit, 4B for 32-bit/packed).
+        // `comp_align` is always 1, 2, or 4, so `0u64 - eff_align` is `~0/~1/~3`.
+        let eff_align = self.select(writer, u, is_subword, self.one, comp_align);
+        let eff_align64 = writer.id();
+        writer.op(OP_U_CONVERT, &[u64_ty, eff_align64, eff_align]);
+        let eff_align_mask64 = writer.id();
+        writer.op(OP_I_SUB, &[u64_ty, eff_align_mask64, zero64, eff_align64]);
 
         // Address computation matching `runtime_buffer_address`.
         let high = self.mask_dword(writer, high_raw, 0xFFFF, at)?;
         let raw_base = self.pack_u64(writer, base_low, high);
         let raw_base = self.sign_extend_48bit(writer, raw_base, at)?;
-        let aligned_base = writer.id();
+        let base_address = writer.id();
         writer.op(
             OP_BITWISE_AND,
-            &[u64_ty, aligned_base, raw_base, align_mask64],
+            &[u64_ty, base_address, raw_base, eff_align_mask64],
         );
-        let base_address = self.select(writer, u64_ty, is_subword, raw_base, aligned_base);
 
         let shifted_stride = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, high_raw, self.k(16, at)?);
         let stride = self.binary(writer, OP_BITWISE_AND, shifted_stride, self.k(0x3FFF, at)?);
@@ -797,6 +891,13 @@ impl StageEmit<'_> {
             raw_vindex64
         };
 
+        let in_elem_off64 = writer.id();
+        writer.op(OP_IADD, &[u64_ty, in_elem_off64, voffset64, imm64]);
+        let addr_imm64 = writer.id();
+        writer.op(OP_BITWISE_AND, &[u64_ty, addr_imm64, imm64, eff_align_mask64]);
+        let addr_in_elem_off64 = writer.id();
+        writer.op(OP_IADD, &[u64_ty, addr_in_elem_off64, voffset64, addr_imm64]);
+
         let compute_offset = |writer: &mut Writer, in_elem: u32| -> u32 {
             let res = writer.id();
             writer.op(
@@ -816,23 +917,21 @@ impl StageEmit<'_> {
         };
         let byte_off64 = compute_offset(writer, in_elem_off64);
         let addr_byte_off64 = compute_offset(writer, addr_in_elem_off64);
-        let dword_off64 = writer.id();
+        let effective_off64 = writer.id();
         writer.op(
             OP_BITWISE_AND,
-            &[u64_ty, dword_off64, addr_byte_off64, align_mask64],
+            &[u64_ty, effective_off64, addr_byte_off64, eff_align_mask64],
         );
-        let effective_off64 = self.select(writer, u64_ty, is_subword, byte_off64, dword_off64);
         let raw_address = writer.id();
         writer.op(
             OP_IADD,
             &[u64_ty, raw_address, base_address, effective_off64],
         );
-        let aligned_soff64 = writer.id();
+        let eff_soff64 = writer.id();
         writer.op(
             OP_BITWISE_AND,
-            &[u64_ty, aligned_soff64, soffset64, align_mask64],
+            &[u64_ty, eff_soff64, soffset64, eff_align_mask64],
         );
-        let eff_soff64 = self.select(writer, u64_ty, is_subword, soffset64, aligned_soff64);
         let address = writer.id();
         writer.op(OP_IADD, &[u64_ty, address, raw_address, eff_soff64]);
 
@@ -889,13 +988,23 @@ impl StageEmit<'_> {
             writer.op(OP_U_CONVERT, &[u64_ty, ahead64, ahead]);
             let element = writer.id();
             writer.op(OP_IADD, &[u64_ty, element, address, ahead64]);
-            // A texel of four bytes or more lies at a dword; a smaller one may start at any byte,
-            // and one of two bytes may reach into the next dword.
-            let (word0, byte) = self.split_phys_byte_address(writer, element, at)?;
+            // For 8-bit/16-bit uniform components (`comp_align < 4`), step directly
+            // to the component's byte address (`element + (shift >> 3)` with shift 0)
+            // so unaligned 4B/8B texels never span unexpected boundaries; only
+            // a 16-bit component at byte 3 crosses into the next dword.
+            let is_narrow_comp = self.compare(writer, OP_U_LESS_THAN, comp_align, self.k(4, at)?);
+            let is_16bit_comp = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
+            let comp_byte_off = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, shift, self.k(3, at)?);
+            let comp_byte_off64 = writer.id();
+            writer.op(OP_U_CONVERT, &[u64_ty, comp_byte_off64, comp_byte_off]);
+            let narrow_addr = writer.id();
+            writer.op(OP_IADD, &[u64_ty, narrow_addr, element, comp_byte_off64]);
+            let comp_addr = self.select(writer, u64_ty, is_narrow_comp, narrow_addr, element);
+            let eff_shift = self.select(writer, u, is_narrow_comp, self.zero, shift);
+            let (word0, byte) = self.split_phys_byte_address(writer, comp_addr, at)?;
             let allowed = self.logical_and(writer, mem_allowed, has_comp);
-            let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, at)?);
             let is_last = self.compare(writer, OP_I_EQUAL, byte, self.k(3, at)?);
-            let crosses = self.logical_and(writer, is_2byte, is_last);
+            let crosses = self.logical_and(writer, is_16bit_comp, is_last);
             let allow_next = self.logical_and(writer, allowed, crosses);
             let next_word = writer.id();
             writer.op(OP_IADD, &[u64_ty, next_word, word0, four64]);
@@ -913,7 +1022,7 @@ impl StageEmit<'_> {
             let decoded = writer.id();
             let zero = self.zero;
             let call = [
-                u, decoded, fns.decode, raw, zero, zero, zero, class, bits, shift, zero,
+                u, decoded, fns.decode, raw, zero, zero, zero, class, bits, eff_shift, zero,
             ];
             writer.op(OP_FUNCTION_CALL, &call);
             let keep = self.logical_and(writer, valid_access, has_comp);
@@ -971,30 +1080,51 @@ impl StageEmit<'_> {
         );
 
         let dw_allow = self.logical_and(writer, mem_allowed, not_subword);
-        let mut cur_addr = address;
-        let mut dwords = [0u32; 4];
+        let is_unaligned_byte = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
+        let unaligned_dw = self.logical_and(writer, not_subword, is_unaligned_byte);
+        let mut cur_addr = word0;
+        let mut raw_words = [0u32; 4];
+        let has_8 = self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, self.k(8, at)?);
         for i in 0..4u32 {
-            let min_bytes = 4 * (i + 1);
-            let allow_dw = if i == 0 {
-                dw_allow
-            } else {
-                let has_dw = self.compare(
-                    writer,
-                    OP_U_GREATER_THAN_EQUAL,
-                    texel_bytes,
-                    self.k(min_bytes, at)?,
-                );
-                self.logical_and(writer, dw_allow, has_dw)
+            let allow_dw = match i {
+                0 => dw_allow,
+                1 => {
+                    let need = self.logical_or(writer, has_8, is_unaligned_byte);
+                    self.logical_and(writer, dw_allow, need)
+                }
+                2 => {
+                    let has_dw =
+                        self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, self.k(12, at)?);
+                    let extra = self.logical_and(writer, has_8, is_unaligned_byte);
+                    let need = self.logical_or(writer, has_dw, extra);
+                    self.logical_and(writer, dw_allow, need)
+                }
+                _ => {
+                    let has_dw =
+                        self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, self.k(16, at)?);
+                    self.logical_and(writer, dw_allow, has_dw)
+                }
             };
             let loaded = writer.id();
             writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, cur_addr, allow_dw]);
-            dwords[i as usize] = loaded;
+            raw_words[i as usize] = loaded;
             if i < 3 {
                 let next = writer.id();
                 writer.op(OP_IADD, &[u64_ty, next, cur_addr, four64]);
                 cur_addr = next;
             }
         }
+        let bit_shift = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, byte_in_word, self.k(3, at)?);
+        let raw_inv = self.binary(writer, OP_I_SUB, self.k(32, at)?, bit_shift);
+        let inv_shift = self.binary(writer, OP_BITWISE_AND, raw_inv, self.k(31, at)?);
+        let mut dwords = [0u32; 4];
+        for i in 0..3usize {
+            let lo = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, raw_words[i], bit_shift);
+            let hi = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, raw_words[i + 1], inv_shift);
+            let merged = self.binary(writer, OP_BITWISE_OR, lo, hi);
+            dwords[i] = self.select(writer, u, unaligned_dw, merged, raw_words[i]);
+        }
+        dwords[3] = raw_words[3];
         let sub_raw = self.select(writer, u, is_1byte, sub1, sub2);
         let raw0 = self.select(writer, u, is_subword, sub_raw, dwords[0]);
 
@@ -1318,27 +1448,6 @@ impl StageEmit<'_> {
                 zero64
             };
             let imm64 = u64_k(u64::from(*immediate))?;
-            let aligned_imm = *immediate & !3;
-            let aligned_imm64 = u64_k(u64::from(aligned_imm))?;
-            let combine_offset = |writer: &mut Writer, imm: u16, imm_id: u32| -> u32 {
-                if *offen {
-                    if imm != 0 {
-                        let sum = writer.id();
-                        writer.op(OP_IADD, &[self.u64_type, sum, voffset64, imm_id]);
-                        sum
-                    } else {
-                        voffset64
-                    }
-                } else {
-                    imm_id
-                }
-            };
-            let in_elem_off64 = combine_offset(writer, *immediate, imm64);
-            let addr_in_elem_off64 = if aligned_imm == *immediate {
-                in_elem_off64
-            } else {
-                combine_offset(writer, aligned_imm, aligned_imm64)
-            };
             let soffset64 = match soffset_slot {
                 None => zero64,
                 Some(slot) => {
@@ -1359,8 +1468,8 @@ impl StageEmit<'_> {
                 size,
                 word3,
                 raw_vindex64,
-                in_elem_off64,
-                addr_in_elem_off64,
+                voffset64,
+                imm64,
                 soffset64,
                 exec_allowed,
             ];
@@ -1455,6 +1564,7 @@ impl StageEmit<'_> {
         let texel_bytes = byte_field(writer, row_x, 0)?;
         let row_comps = byte_field(writer, row_x, 1)?;
         let class = byte_field(writer, row_x, 2)?;
+        let comp_align = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, row_x, self.k(24, offset)?);
         let mut comp_bits = [0u32; 4];
         let mut comp_shift = [0u32; 4];
         let mut comp_dword = [0u32; 4];
@@ -1488,6 +1598,18 @@ impl StageEmit<'_> {
             bound = self.logical_and(writer, bound, no_add_tid);
         }
         let is_subword = self.compare(writer, OP_U_LESS_THAN, texel_bytes, self.k(4, offset)?);
+        let zero64 = *self.u64_constants.get(&0).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer offset",
+        })?;
+        let eff_align = self.select(writer, u, is_subword, self.one, comp_align);
+        let eff_align64 = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u64_type, eff_align64, eff_align]);
+        let eff_align_mask64 = writer.id();
+        writer.op(
+            OP_I_SUB,
+            &[self.u64_type, eff_align_mask64, zero64, eff_align64],
+        );
 
         let (address, base_address, stride, vindex64, in_elem_off64, byte_off64, soffset_full64) =
             self.runtime_buffer_address(
@@ -1500,7 +1622,7 @@ impl StageEmit<'_> {
                 *offen,
                 *immediate,
                 word3,
-                is_subword,
+                eff_align_mask64,
                 use_add_tid,
                 soffset_slot,
                 offset,
@@ -1643,6 +1765,17 @@ impl StageEmit<'_> {
                 allow_1,
             ],
         );
+        let is_unaligned_byte = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
+        let is_aligned_byte = writer.id();
+        writer.op(
+            OP_LOGICAL_NOT,
+            &[self.bool_type, is_aligned_byte, is_unaligned_byte],
+        );
+        let unaligned_dw = self.logical_and(writer, not_subword, is_unaligned_byte);
+        let allow_sub2_0 = {
+            let unaligned_sub = self.logical_and(writer, store_allowed, unaligned_dw);
+            self.logical_or(writer, allow_2, unaligned_sub)
+        };
         let out2 = writer.id();
         writer.op(
             OP_FUNCTION_CALL,
@@ -1653,9 +1786,45 @@ impl StageEmit<'_> {
                 word0,
                 byte_in_word,
                 dwords[0],
-                allow_2,
+                allow_sub2_0,
             ],
         );
+
+        let two64 = *self.u64_constants.get(&2).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer access size",
+        })?;
+        let unaligned_4b_allow = self.logical_and(writer, store_allowed, unaligned_dw);
+        let has_8b = self.compare(
+            writer,
+            OP_U_GREATER_THAN_EQUAL,
+            texel_bytes,
+            self.k(8, offset)?,
+        );
+        let unaligned_8b_allow = self.logical_and(writer, unaligned_4b_allow, has_8b);
+        let mut half_addr = address;
+        for j in 1..4usize {
+            let next_half = writer.id();
+            writer.op(OP_IADD, &[self.u64_type, next_half, half_addr, two64]);
+            half_addr = next_half;
+            let dw = dwords[j / 2];
+            let half_val = if j % 2 == 0 {
+                self.binary(writer, OP_BITWISE_AND, dw, self.k(0xFFFF, offset)?)
+            } else {
+                self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, dw, self.k(16, offset)?)
+            };
+            let (hw, hb) = self.split_phys_byte_address(writer, half_addr, offset)?;
+            let h_allow = if j == 1 {
+                unaligned_4b_allow
+            } else {
+                unaligned_8b_allow
+            };
+            let out_h = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[self.void_type, out_h, sub2_fn, hw, hb, half_val, h_allow],
+            );
+        }
 
         let dw_fn = self.guarded_store.ok_or(ShaderError::Unsupported {
             offset,
@@ -1665,7 +1834,8 @@ impl StageEmit<'_> {
             offset,
             what: "buffer access size",
         })?;
-        let dw_allow = self.logical_and(writer, store_allowed, not_subword);
+        let aligned_dw = self.logical_and(writer, not_subword, is_aligned_byte);
+        let dw_allow = self.logical_and(writer, store_allowed, aligned_dw);
         let mut cur_addr = address;
         for (i, &dw) in dwords.iter().enumerate() {
             let min_bytes = 4 * (i as u32 + 1);
