@@ -121,10 +121,98 @@ fn push_constants_root(n: u8) -> (RootBlock, Vec<(u8, SgprBinding)>) {
     (root, bindings)
 }
 
-/// Partly active wave (lane-local, half lanes OFF): every image instruction
-/// kind with a result (and `image_store`) selects its slot (and sampler slot)
-/// via `OpSelect(exec, slot, 0)` before the helper call, and off lanes never
-/// touch any descriptor.
+fn fn_is_storage_write_or_atomic_helper(words: &[u32], fn_id: u32) -> bool {
+    let mut in_fn = false;
+    for (op, a) in instructions(words) {
+        if op == OP_FUNCTION {
+            in_fn = a[1] == fn_id;
+        } else if op == OP_FUNCTION_END {
+            if in_fn {
+                return false;
+            }
+        } else if in_fn && matches!(op, 60 | 99) {
+            // OpImageTexelPointer (60) or OpImageWrite (99).
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `id` is `true` directly or derived from an `OpLogicalAnd`
+/// / `OpLogicalOr` / `OpLogicalNot` / `OpSelect` / `OpLoad` whose cone includes
+/// an EXEC-derived boolean (i.e. not strictly a constant or pure slot-bounds
+/// check on uniform push constants).
+fn expr_depends_on_exec(
+    id: u32,
+    defs: &HashMap<u32, (u32, &[u32])>,
+    exec_like_ops: &[u32],
+    seen: &mut std::collections::HashSet<u32>,
+) -> bool {
+    if !seen.insert(id) {
+        return false;
+    }
+    let Some(&(op, a)) = defs.get(&id) else {
+        return false;
+    };
+    if exec_like_ops.contains(&op) {
+        return true;
+    }
+    // Check source operands (skipping type at a[0] and result id at a[1]).
+    a.iter()
+        .skip(2)
+        .any(|&src| expr_depends_on_exec(src, defs, exec_like_ops, seen))
+}
+
+fn assert_no_param_nonuniform_and_access_nonuniform(label: &str, words: &[u32]) {
+    const OP_FUNCTION_PARAMETER: u32 = 55;
+    const OP_DECORATE: u32 = 71;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_VARIABLE: u32 = 59;
+    const DECORATION_NON_UNIFORM: u32 = 5300;
+    const STORAGE_UNIFORM_CONSTANT: u32 = 0;
+
+    let insts = instructions(words);
+    let params: std::collections::HashSet<u32> = insts
+        .iter()
+        .filter(|(op, _)| *op == OP_FUNCTION_PARAMETER)
+        .map(|(_, a)| a[1])
+        .collect();
+    let non_uniform: std::collections::HashSet<u32> = insts
+        .iter()
+        .filter(|(op, a)| *op == OP_DECORATE && a.get(1) == Some(&DECORATION_NON_UNIFORM))
+        .map(|(_, a)| a[0])
+        .collect();
+    for &p in &params {
+        assert!(
+            !non_uniform.contains(&p),
+            "{label}: OpFunctionParameter %{p} must not be decorated NonUniform"
+        );
+    }
+    let desc_vars: std::collections::HashSet<u32> = insts
+        .iter()
+        .filter(|(op, a)| *op == OP_VARIABLE && a.get(2) == Some(&STORAGE_UNIFORM_CONSTANT))
+        .map(|(_, a)| a[1])
+        .collect();
+    assert!(
+        !desc_vars.is_empty(),
+        "{label}: expected descriptor array variable"
+    );
+    for (op, a) in &insts {
+        if *op == OP_ACCESS_CHAIN && desc_vars.contains(&a[2]) {
+            assert!(
+                non_uniform.contains(&a[3]),
+                "{label}: descriptor access index %{} must still be NonUniform",
+                a[3]
+            );
+        }
+    }
+}
+
+/// Partly active wave (lane-local, half lanes OFF): image read instructions
+/// select their slot (and sampler slot) via `OpSelect(exec, slot, 0)` before
+/// the helper call, while `image_store` and `image_atomic_*` keep their slot
+/// wave-uniform and gate execution solely through their `allowed` boolean
+/// parameter (#324). Off lanes never touch any descriptor and preserve VGPRs.
 #[test]
 fn partly_active_wave_selects_slot_before_helper_for_every_image_kind() {
     let (root, bindings) = push_constants_root(16);
@@ -274,11 +362,33 @@ fn partly_active_wave_selects_slot_before_helper_for_every_image_kind() {
         assert!(!calls.is_empty(), "{}: expected image helper call", c.label);
         for call in &calls {
             let slot_arg = call[3];
-            assert!(
-                matches!(defs.get(&slot_arg), Some(&(OP_SEL, _))),
-                "{}: slot arg %{slot_arg} must be OpSelect-gated on EXEC",
-                c.label
-            );
+            if c.is_atomic_or_store {
+                assert!(
+                    !matches!(defs.get(&slot_arg), Some(&(OP_SEL, _))),
+                    "{}: storage write/atomic slot arg %{slot_arg} must remain uniform (no OpSelect)",
+                    c.label
+                );
+                let allowed_arg = *call.last().expect("allowed arg");
+                let mut seen = std::collections::HashSet::new();
+                // EXEC comparison in compute uses v0 (GlobalInvocationId/ThreadId) or OpLoad of exec.
+                // Check OpULessThan / OpUGreaterThan / OpINotEqual / OpIEqual / OpLoad / OpSelect.
+                assert!(
+                    expr_depends_on_exec(allowed_arg, &defs, &[OP_ULT, OP_UGE, 170, 171, 61], &mut seen),
+                    "{}: storage write/atomic allowed arg %{allowed_arg} must be EXEC-gated",
+                    c.label
+                );
+                assert!(
+                    defs.get(&allowed_arg).map(|(op, _)| *op) == Some(167), // OpLogicalAnd
+                    "{}: storage write/atomic allowed arg %{allowed_arg} must combine EXEC and slot checks via OpLogicalAnd",
+                    c.label
+                );
+            } else {
+                assert!(
+                    matches!(defs.get(&slot_arg), Some(&(OP_SEL, _))),
+                    "{}: slot arg %{slot_arg} must be OpSelect-gated on EXEC",
+                    c.label
+                );
+            }
             if c.sampler.is_some() {
                 // Sample helper call: [ret, res, fn, slot, word1, word3, sampler, ...]
                 let smp_arg = call[6];
@@ -294,7 +404,11 @@ fn partly_active_wave_selects_slot_before_helper_for_every_image_kind() {
         // record a fetch/sample/atomic and must preserve old VGPRs.
         let mut push = vec![0u32; 16];
         push[0] = 1;
-        push[1] = 1 << 30; // width = 2
+        push[1] = if c.op == 0x011 {
+            0x14 << 20 // FORMAT_R32_UINT
+        } else {
+            1 << 30 // width = 2
+        };
         push[2] = 1 << 14; // height = 2
         push[3] = T_WORD3_2D;
         push[8] = 1;
@@ -312,8 +426,21 @@ fn partly_active_wave_selects_slot_before_helper_for_every_image_kind() {
             assert!(lane < 4, "{}: off lane {lane} sampled a descriptor!", c.label);
         }
         if c.op == 0x011 {
-            // 4 active lanes each added 5 to initial 100 -> 120.
+            // 4 active lanes each added 5 to initial 100 -> 120; off lanes keep VGPR sentinel.
             assert_eq!(imgs.storage_2d[&1].2[0], 120, "{}: only active lanes ran atomic", c.label);
+            for lane in 4..8u64 {
+                assert_eq!(
+                    mem[&(0x4000 + lane * 16)],
+                    5,
+                    "{}: off lane {lane} must preserve old VGPR",
+                    c.label
+                );
+            }
+        }
+        if c.op == 0x008 {
+            // Verify zero writes happened on off lanes (only texel (0,0) written with 5, others untouched).
+            assert_eq!(imgs.storage_2d[&1].2[0], 5, "{}: active lane wrote texel", c.label);
+            assert_eq!(imgs.storage_2d[&1].2[1..], [100, 100, 100], "{}: untouched texels", c.label);
         }
     }
 }
@@ -2102,10 +2229,291 @@ fn image_and_typed_store_word_level_and_determinism_coverage() {
         .collect();
     // 1 load_mip + 1 sample_lz + 1 gather4_lz + 1 resinfo + 4 storage store + 1 atomic = 9
     assert_eq!(image_calls.len(), 9, "expected all 9 image helper calls");
+    let mut read_count = 0usize;
+    let mut write_or_atomic_count = 0usize;
     for call in image_calls {
+        if fn_is_storage_write_or_atomic_helper(&m1.words, call[2]) {
+            write_or_atomic_count += 1;
+            assert!(
+                !matches!(defs.get(&call[3]), Some(&(OP_SEL, _))),
+                "image store/atomic helper call must keep slot wave-uniform (no OpSelect)"
+            );
+            let allowed_arg = *call.last().expect("allowed arg");
+            assert_eq!(
+                defs.get(&allowed_arg).map(|(op, _)| *op),
+                Some(167),
+                "image store/atomic allowed arg must be OpLogicalAnd-gated by EXEC"
+            );
+        } else {
+            read_count += 1;
+            assert!(
+                matches!(defs.get(&call[3]), Some(&(OP_SEL, _))),
+                "image read helper call must pass EXEC-selected slot"
+            );
+        }
+    }
+    assert_eq!(read_count, 4, "4 read helper calls");
+    assert_eq!(write_or_atomic_count, 5, "4 store + 1 atomic helper calls");
+}
+
+/// Regression for #324: fragment shader with implicit-LOD `image_sample` (WQM)
+/// + narrowed `EXEC` + predicated uniform `image_store`, `image_atomic_umax`
+/// (direct non-CAS), `image_atomic_cmpswap` (direct compare-exchange), and
+/// `image_atomic_inc` (CAS-loop). Every store/atomic helper call keeps its
+/// slot argument wave-uniform (no per-lane `OpSelect`), no function parameter
+/// is decorated `NonUniform`, `spirv-val` passes when available, and inactive
+/// lanes / OOB slots (`0x4363_1140`) / non-T# descriptors (`word3 = 0`)
+/// perform zero writes or atomics.
+#[test]
+fn fragment_wqm_uniform_store_and_atomics_keep_slot_uniform() {
+    // s[0:7] = sampled T#, s[8:11] = sampler S#, s[12:19] = storage T# (R32_UINT).
+    let (root, bindings) = push_constants_root(20);
+    let mut w = vec![
+        0xBE94_047E, // s_mov_b64 s[20:21], exec
+        0xBEFE_0A7E, // s_wqm_b64 exec, exec
+        0xC810_0000, // v_interp_p1_f32 v4, v0, attr0.x (u)
+        0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+        0xC814_0100, // v_interp_p1_f32 v5, v0, attr0.y (v)
+        0xC815_0101, // v_interp_p2_f32 v5, v1, attr0.y
+        // Implicit-LOD sample under WQM (no prior storage writes).
+        mimg_w0(0x020, 1, 0xF, false, false),
+        mimg_w1(6, 4, 0, Some(8)),
+        // Restore exact EXEC and narrow to lanes with v4 < 0.3 (lanes 0..1 of 4-lane quad).
+        0x87FE_147E, // s_and_b64 exec, exec, s[20:21]
+        0x7C28_08FF, // v_cmpx_gt_f32 exec, 0.3, v4
+        0.3f32.to_bits(),
+    ];
+    // Coords (v10=0, v11=0) for store/atomics; store val v12=77; umax val v13=50;
+    // cmpswap src v14=99, cmp v15=10; inc limit v16=2; glc return dst v17..v18.
+    mov_v_lit(&mut w, 10, 0);
+    mov_v_lit(&mut w, 11, 0);
+    mov_v_lit(&mut w, 12, 77);
+    mov_v_lit(&mut w, 13, 50);
+    mov_v_lit(&mut w, 14, 99);
+    mov_v_lit(&mut w, 15, 10);
+    mov_v_lit(&mut w, 16, 2);
+    mov_v_lit(&mut w, 17, 0xDEAD_0017);
+    mov_v_lit(&mut w, 18, 0xDEAD_0018);
+    // Use distinct coords per op so we can assert each independently:
+    // (0,0): image_store -> 77
+    w.extend([
+        mimg_w0(0x008, 1, 0x1, true, false), // image_store v12, v[10:11], s[12:19]
+        mimg_w1(12, 10, 12, None),
+    ]);
+    // (1,0): image_atomic_umax (direct non-CAS) -> max(old, 50)
+    mov_v_lit(&mut w, 10, 1);
+    w.extend([
+        mimg_w0(0x017, 1, 0x1, true, true), // image_atomic_umax v17, v13, v[10:11], s[12:19] glc=1
+        mimg_w1(13, 10, 12, None),
+    ]);
+    // (0,1): image_atomic_cmpswap (direct compare-exchange) -> if old==10 {99} else {old}
+    mov_v_lit(&mut w, 10, 0);
+    mov_v_lit(&mut w, 11, 1);
+    w.extend([
+        mimg_w0(0x010, 1, 0x3, true, true), // image_atomic_cmpswap v[14:15], v[10:11], s[12:19] glc=1
+        mimg_w1(14, 10, 12, None),
+    ]);
+    // (1,1): image_atomic_inc (CAS loop helper) -> (old >= 2) ? 0 : old + 1
+    mov_v_lit(&mut w, 10, 1);
+    mov_v_lit(&mut w, 11, 1);
+    w.extend([
+        mimg_w0(0x01b, 1, 0x1, true, true), // image_atomic_inc v18, v16, v[10:11], s[12:19] glc=1
+        mimg_w1(16, 10, 12, None),
+    ]);
+    // Restore exact EXEC and export (v6=sample.x, v17=umax_old, v14=cmpswap_old, v18=inc_old).
+    w.extend([
+        0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+        0xF800_080F, // exp mrt0 v6, v17, v14, v18 done
+        (18 << 24) | (14 << 16) | (17 << 8) | 6,
+        S_ENDPGM,
+    ]);
+
+    let prog = build(&w, false);
+    let mut inputs = Vec::new();
+    for &(reg, val) in &prog.inputs {
+        if reg == Reg::V(0) {
+            inputs.push((
+                val,
+                Input::Barycentric {
+                    kind: Barycentric::PerspectiveCenter,
+                    index: 0,
+                },
+            ));
+        } else if reg == Reg::V(1) {
+            inputs.push((
+                val,
+                Input::Barycentric {
+                    kind: Barycentric::PerspectiveCenter,
+                    index: 1,
+                },
+            ));
+        }
+    }
+    let io = Io {
+        inputs,
+        ..Io::default()
+    };
+    let m = emit_fragment_root_with_options(
+        &prog,
+        &io,
+        &root,
+        &bindings,
+        &ParamWidths::default(),
+        EmitOptions::default()
+            .with_readonly_resources([ReadOnlyResource::SampledImagesDisjointFromStorageWrites]),
+    )
+    .expect("emit fragment wqm uniform store/atomics");
+    dump_module("slot_guard_frag_wqm_store_atomic", &m.words);
+    assert_no_param_nonuniform_and_access_nonuniform("frag_wqm_store_atomic", &m.words);
+
+    let entry = entry_insts(&m.words);
+    let defs = entry_defs(&entry);
+    let store_atomic_calls: Vec<&[u32]> = entry
+        .iter()
+        .filter(|(op, a)| *op == OP_FN_CALL && fn_is_storage_write_or_atomic_helper(&m.words, a[2]))
+        .map(|(_, a)| *a)
+        .collect();
+    // 4 image_store format helpers + 1 umax + 1 cmpswap + 1 inc = 7 helper calls.
+    assert_eq!(store_atomic_calls.len(), 7, "expected 7 storage write/atomic helper calls");
+    for call in &store_atomic_calls {
+        let slot_arg = call[3];
         assert!(
-            matches!(defs.get(&call[3]), Some(&(OP_SEL, _))),
-            "every image helper call must pass EXEC-selected slot"
+            !matches!(defs.get(&slot_arg), Some(&(OP_SEL, _))),
+            "fragment WQM storage slot arg %{slot_arg} must NOT be wrapped in OpSelect"
+        );
+        let allowed_arg = *call.last().expect("allowed arg");
+        assert_eq!(
+            defs.get(&allowed_arg).map(|(op, _)| *op),
+            Some(167),
+            "fragment WQM storage allowed arg %{allowed_arg} must be OpLogicalAnd-gated"
         );
     }
+
+    let lane_inputs = vec![
+        vec![(30, 0, [0.0f32.to_bits(), 0.0f32.to_bits(), 0, 0])],  // active (0.0 < 0.3)
+        vec![(30, 0, [0.25f32.to_bits(), 0.0f32.to_bits(), 0, 0])], // active (0.25 < 0.3)
+        vec![(30, 0, [0.5f32.to_bits(), 0.25f32.to_bits(), 0, 0])], // inactive (0.5 >= 0.3)
+        vec![(30, 0, [0.75f32.to_bits(), 0.25f32.to_bits(), 0, 0])], // inactive (0.75 >= 0.3)
+    ];
+
+    let run_quad = |storage_slot: u32, storage_w3: u32, active_only_exec: bool| -> Vec<u32> {
+        let mut push = [0u32; 20];
+        push[0] = 1;
+        push[3] = T_WORD3_2D;
+        push[8] = 1;
+        push[12] = storage_slot;
+        push[13] = 0x14 << 20; // FORMAT_R32_UINT
+        push[15] = storage_w3;
+        let mut imgs = WaveImages::default();
+        imgs.sampled_2d_mips.insert(
+            1,
+            vec![
+                (64, 64, vec![[111, 0, 0, 0]; 64 * 64]),
+                (32, 32, vec![[222, 0, 0, 0]; 32 * 32]),
+                (16, 16, vec![[333, 0, 0, 0]; 16 * 16]),
+            ],
+        );
+        imgs.storage_2d.insert(1, (2, 2, vec![5, 10, 10, 0]));
+        let mut mem = BTreeMap::new();
+        let helper_mask = if active_only_exec { 0b1100 } else { 0b0000 };
+        let _ = eval_spirv_stage_wave_images_with(
+            &m.words,
+            &push,
+            &mut mem,
+            &lane_inputs,
+            &mut imgs,
+            FragmentSimConfig {
+                helper_mask,
+                exclude_helpers_from_ballot_shuffle: true,
+            },
+        );
+        imgs.storage_2d[&1].2.clone()
+    };
+
+    // Valid slot + T# word3: lanes 0..1 active (2 iterations on (1,1): 0 -> 1 -> 2),
+    // store (0,0) = 77, umax (1,0) = 50, cmpswap (0,1) = 99.
+    assert_eq!(run_quad(1, T_WORD3_2D, false), vec![77, 50, 99, 2]);
+    // Same with lanes 2..3 marked as hardware helper invocations.
+    assert_eq!(run_quad(1, T_WORD3_2D, true), vec![77, 50, 99, 2]);
+    // OOB slot (0x4363_1140) performs zero writes/atomics.
+    assert_eq!(run_quad(GARBAGE_SLOT, T_WORD3_2D, false), vec![5, 10, 10, 0]);
+    // Non-T# descriptor (word3 = 0) performs zero writes/atomics.
+    assert_eq!(run_quad(1, 0, false), vec![5, 10, 10, 0]);
+
+    // Case 2: All 4 lanes inactive (`v_cmpx_gt_f32 -1.0, v4`) -> ZERO writes/atomics!
+    let mut w_none = w.clone();
+    // Replace the 0.3 literal right after v_cmpx_gt_f32 with -1.0.
+    let lit_idx = w_none
+        .iter()
+        .position(|&word| word == 0.3f32.to_bits())
+        .expect("0.3 literal");
+    w_none[lit_idx] = (-1.0f32).to_bits();
+    let p_none = build(&w_none, false);
+    let mut inputs_none = Vec::new();
+    for &(reg, val) in &p_none.inputs {
+        if reg == Reg::V(0) {
+            inputs_none.push((
+                val,
+                Input::Barycentric {
+                    kind: Barycentric::PerspectiveCenter,
+                    index: 0,
+                },
+            ));
+        } else if reg == Reg::V(1) {
+            inputs_none.push((
+                val,
+                Input::Barycentric {
+                    kind: Barycentric::PerspectiveCenter,
+                    index: 1,
+                },
+            ));
+        }
+    }
+    let m_none = emit_fragment_root_with_options(
+        &p_none,
+        &Io {
+            inputs: inputs_none,
+            ..Io::default()
+        },
+        &root,
+        &bindings,
+        &ParamWidths::default(),
+        EmitOptions::default()
+            .with_readonly_resources([ReadOnlyResource::SampledImagesDisjointFromStorageWrites]),
+    )
+    .expect("emit fragment wqm all-inactive");
+    let mut push = [0u32; 20];
+    push[0] = 1;
+    push[3] = T_WORD3_2D;
+    push[8] = 1;
+    push[12] = 1;
+    push[13] = 0x14 << 20;
+    push[15] = T_WORD3_2D;
+    let mut imgs = WaveImages::default();
+    imgs.sampled_2d_mips.insert(
+        1,
+        vec![
+            (64, 64, vec![[111, 0, 0, 0]; 64 * 64]),
+            (32, 32, vec![[222, 0, 0, 0]; 32 * 32]),
+            (16, 16, vec![[333, 0, 0, 0]; 16 * 16]),
+        ],
+    );
+    imgs.storage_2d.insert(1, (2, 2, vec![5, 10, 10, 0]));
+    let mut mem = BTreeMap::new();
+    let _ = eval_spirv_stage_wave_images_with(
+        &m_none.words,
+        &push,
+        &mut mem,
+        &lane_inputs,
+        &mut imgs,
+        FragmentSimConfig {
+            helper_mask: 0,
+            exclude_helpers_from_ballot_shuffle: true,
+        },
+    );
+    assert_eq!(
+        imgs.storage_2d[&1].2,
+        vec![5, 10, 10, 0],
+        "all-inactive quad must perform zero writes/atomics"
+    );
 }

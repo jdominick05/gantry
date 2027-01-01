@@ -1409,6 +1409,8 @@ mod rectlist;
 mod subgroupsize;
 #[path = "gfxstage/wqmside.rs"]
 mod wqmside;
+#[path = "gfxstage/wqmstore.rs"]
+mod wqmstore;
 
 fn run(device: Option<usize>, validation: bool, dump_png: Option<&PathBuf>) -> Result<()> {
     let context = Context::new(validation, device, None)?;
@@ -1769,6 +1771,9 @@ fn run(device: Option<usize>, validation: bool, dump_png: Option<&PathBuf>) -> R
         readback,
     )?;
     println!("device: {device_name} | {unpaired_p1_summary}");
+
+    let wqm_store_summary = wqmstore::verify(&host)?;
+    println!("device: {device_name} | {wqm_store_summary}");
 
     gpu.destroy_fence(fence);
     gpu.destroy_command_list(list);
