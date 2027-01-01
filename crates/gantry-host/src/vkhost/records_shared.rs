@@ -15,15 +15,22 @@ use gantry_host_api::resource::{Format, TextureViewDimension};
 use gantry_host_api::{DescriptorHeapId, GpuError, GpuResult, TextureViewId};
 
 use super::heaps::{
-    buffer_descriptor_record, check_copies, check_write, Heap, Heaps, Names, Record,
+    buffer_descriptor_record, check_copies, check_write_runs, Heap, Heaps, Names, Record,
 };
-use super::records::{heap_memory, texture_slot_record, write_records, Planned};
+use super::records::{
+    check_heap_write_buffer, heap_memory, texture_slot_record, write_records, Planned,
+};
 use super::roots::SetSlot;
 use super::{write_set, TextureTable, VkHost, VkTexture, VkView};
 use crate::resources::Buffer;
 
-/// The records a write stores, and the image slot each T# names.
-type Prepared = (Vec<Option<Record>>, Vec<Option<SetSlot>>);
+/// The flat records, named image slots, and `(first, start, end)` run spans
+/// produced by preparing a batch of writes.
+struct PreparedBatch {
+    records: Vec<Option<Record>>,
+    named: Vec<Option<SetSlot>>,
+    spans: Vec<(u32, usize, usize)>,
+}
 
 fn names_texture_set(records: &[Option<Record>]) -> bool {
     records
@@ -34,11 +41,11 @@ fn names_texture_set(records: &[Option<Record>]) -> bool {
 
 impl VkHost {
     /// `None` where the write has to exclude everything instead.
-    pub(super) fn write_heap_shared(
+    pub(super) fn write_heap_runs_shared(
         &self,
         heap: DescriptorHeapId,
-        first: u32,
-        descriptors: &[Descriptor],
+        runs: &[(u32, &[Descriptor])],
+        check_empty: bool,
     ) -> Option<GpuResult<()>> {
         let heaps = self.heaps_read();
         let entry = match heaps.get(heap) {
@@ -49,87 +56,118 @@ impl VkHost {
             return None;
         }
         // Held to the end, so no view named here is destroyed meanwhile.
-        let textures = descriptors
+        let has_non_buffer = runs
             .iter()
+            .filter(|(_, descriptors)| check_empty || !descriptors.is_empty())
+            .flat_map(|(_, descriptors)| descriptors.iter())
             .any(|descriptor| {
                 !matches!(
                     descriptor,
                     Descriptor::Buffer(_) | Descriptor::CountedBuffer { .. }
                 )
-            })
-            .then(|| self.textures_read());
-        match self.prepare(entry, textures.as_deref(), first, descriptors) {
-            Ok(Some(prepared)) => Some(self.store_shared(&heaps, heap, first, prepared)),
+            });
+        let textures = has_non_buffer.then(|| self.textures_read());
+        match self.prepare_runs(entry, textures.as_deref(), runs, check_empty) {
+            Ok(Some(prepared)) => Some(self.store_shared_runs(&heaps, heap, prepared)),
             Ok(None) => None,
             Err(error) => Some(Err(error)),
         }
     }
 
-    /// The records of a write, with `MockHost`'s and `VkHost`'s rows run over
-    /// all of them first; `None` where a view has no slot yet. `textures` is
-    /// there whenever a descriptor is not a buffer.
-    fn prepare(
+    /// The records of a batch of writes, with `MockHost`'s and `VkHost`'s rows
+    /// run over all of them first; `None` where a view has no slot yet or a
+    /// sampler plan is present. `textures` is there whenever a descriptor is
+    /// not a buffer.
+    fn prepare_runs(
         &self,
         entry: &Heap<Buffer>,
         textures: Option<&TextureTable<VkTexture, VkView>>,
-        first: u32,
-        descriptors: &[Descriptor],
-    ) -> GpuResult<Option<Prepared>> {
-        check_write(entry, first, descriptors, |view| {
+        runs: &[(u32, &[Descriptor])],
+        check_empty: bool,
+    ) -> GpuResult<Option<PreparedBatch>> {
+        check_write_runs(entry, runs, check_empty, |view| {
             let textures = textures.ok_or(GpuError::InvalidHandle)?;
             let (desc, _) = textures.view(view)?;
             Ok((textures.desc(desc.texture)?.usage, desc.format, desc.aspect))
         })?;
+        let total: usize = runs
+            .iter()
+            .filter(|(_, descriptors)| check_empty || !descriptors.is_empty())
+            .map(|(_, descriptors)| descriptors.len())
+            .sum();
         let kind = entry.desc.kind;
-        let mut records = Vec::with_capacity(descriptors.len());
-        let mut named = Vec::with_capacity(descriptors.len());
-        let mut plans = Vec::with_capacity(descriptors.len());
-        for descriptor in descriptors {
-            plans.push(match buffer_descriptor_record(descriptor, kind) {
-                Some(record) => Planned::Ready(record?),
-                None => {
-                    self.plan_record(textures.ok_or(GpuError::InvalidHandle)?, kind, descriptor)?
-                }
-            });
-        }
-        for plan in plans {
-            match plan {
-                Planned::Ready(record) => {
-                    records.push(Some(record));
-                    named.push(None);
-                }
-                Planned::Texture {
-                    view,
-                    dimension,
-                    width,
-                    height,
-                    depth_or_layers,
-                    storage,
-                    format_field,
-                } => {
-                    let textures = textures.ok_or(GpuError::InvalidHandle)?;
-                    let Some((slot, slot64)) = self.taken_slots(textures, view, storage)? else {
-                        return Ok(None);
-                    };
-                    records.push(Some(texture_slot_record(
-                        view,
-                        (slot, slot64),
-                        dimension,
-                        format_field,
-                        (width, height, depth_or_layers),
-                        storage,
-                        self.empty_high(),
-                    )));
-                    named.push(Some(if storage {
-                        SetSlot::StorageImage(slot)
-                    } else {
-                        SetSlot::Image(slot)
-                    }));
-                }
-                Planned::Sampler(_) => return Ok(None),
+        let mut records = Vec::with_capacity(total);
+        let mut named = Vec::with_capacity(total);
+        let mut spans = Vec::with_capacity(runs.len());
+        let mut missing_slot = false;
+        // Phase 1: validate every run and backing buffer range before deciding
+        // whether a missing slot forces the exclusive path.
+        for &(first, descriptors) in runs {
+            if !check_empty && descriptors.is_empty() {
+                continue;
             }
+            check_heap_write_buffer(entry, first, descriptors.len() as u32)?;
+            let start = records.len();
+            for descriptor in descriptors {
+                if let Some(record) = buffer_descriptor_record(descriptor, kind) {
+                    records.push(Some(record?));
+                    named.push(None);
+                    continue;
+                }
+                let plan = self.plan_record(textures, kind, descriptor)?;
+                match plan {
+                    Planned::Ready(record) => {
+                        records.push(Some(record));
+                        named.push(None);
+                    }
+                    Planned::Texture {
+                        view,
+                        dimension,
+                        width,
+                        height,
+                        depth_or_layers,
+                        storage,
+                        format_field,
+                    } => {
+                        if missing_slot {
+                            continue;
+                        }
+                        let textures = textures.ok_or(GpuError::InvalidHandle)?;
+                        let Some((slot, slot64)) = self.taken_slots(textures, view, storage)?
+                        else {
+                            missing_slot = true;
+                            continue;
+                        };
+                        records.push(Some(texture_slot_record(
+                            view,
+                            (slot, slot64),
+                            dimension,
+                            format_field,
+                            (width, height, depth_or_layers),
+                            storage,
+                            self.empty_high(),
+                        )));
+                        named.push(Some(if storage {
+                            SetSlot::StorageImage(slot)
+                        } else {
+                            SetSlot::Image(slot)
+                        }));
+                    }
+                    Planned::Sampler(_) => {
+                        missing_slot = true;
+                    }
+                }
+            }
+            spans.push((first, start, records.len()));
         }
-        Ok(Some((records, named)))
+        if missing_slot {
+            return Ok(None);
+        }
+        Ok(Some(PreparedBatch {
+            records,
+            named,
+            spans,
+        }))
     }
 
     /// The image slot of `view` and its 64-bit one (0 where it has none to
@@ -160,27 +198,55 @@ impl VkHost {
         Ok(payload.storage_slot_r64.map(|slot64| (slot, slot64)))
     }
 
-    fn store_shared(
+    fn store_shared_runs(
         &self,
         heaps: &Heaps<Buffer>,
         heap: DescriptorHeapId,
-        first: u32,
-        (records, named): Prepared,
+        prepared: PreparedBatch,
     ) -> GpuResult<()> {
         let entry = heaps.get(heap)?;
-        let range = DescriptorRange::new(heap, first, records.len() as u32);
-        let mut blocks = heaps.blocks(&[], &[range])?;
+        let ranges: Vec<DescriptorRange> = prepared
+            .spans
+            .iter()
+            .filter(|&(_, start, end)| start < end)
+            .map(|&(first, start, end)| DescriptorRange::new(heap, first, (end - start) as u32))
+            .collect();
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let mut blocks = heaps.blocks(&[], &ranges)?;
         // (RFC 0013 section 8.4) The scrub writes, under the set's lock, the
         // slots that name a dead view: a slot that holds a T# or gets one is
         // written under that lock too.
-        let indexed = names_texture_set(&records) || names_texture_set(&blocks.records(&range));
+        let indexed = names_texture_set(&prepared.records)
+            || ranges.iter().any(|range| blocks.has_non_buffer(range));
         let mut set = self.texture_set.as_ref().filter(|_| indexed).map(write_set);
-        blocks.store(heap, first, &records);
-        let written = write_records(entry, first, &records);
-        if let Some(set) = set.as_deref_mut() {
-            let memory = heap_memory(entry);
-            for (slot, image) in (first..).zip(named) {
-                set.note_record(heap, slot, image, memory);
+        let memory = set.is_some().then(|| heap_memory(entry)).flatten();
+        let mut written = Ok(());
+        for (first, start, end) in prepared.spans {
+            if start == end {
+                continue;
+            }
+            let run_records = &prepared.records[start..end];
+            let run_named = &prepared.named[start..end];
+            written = written.and(write_records(entry, first, run_records));
+            if let Some(set) = set.as_deref_mut() {
+                blocks.store_with(heap, first, run_records, |slot, old| {
+                    let new_slot = run_named[(slot - first) as usize];
+                    if new_slot.is_some()
+                        || matches!(
+                            old,
+                            Some(Record {
+                                names: Names::Texture(_),
+                                ..
+                            })
+                        )
+                    {
+                        set.note_record(heap, slot, new_slot, memory);
+                    }
+                });
+            } else {
+                blocks.store(heap, first, run_records);
             }
         }
         written

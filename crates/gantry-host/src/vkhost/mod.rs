@@ -1381,6 +1381,14 @@ impl HostGpu for VkHost {
         self.write_heap_now(heap, first, descriptors)
     }
 
+    fn write_descriptor_runs(
+        &self,
+        heap: DescriptorHeapId,
+        runs: &[(u32, &[Descriptor])],
+    ) -> GpuResult<()> {
+        self.write_heap_runs_now(heap, runs)
+    }
+
     fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
         self.copy_heap_now(copies)
     }

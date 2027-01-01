@@ -30,10 +30,9 @@
 //! scrub never overlaps a host write (pure-buffer writes over buffer/empty
 //! slots touch only records absent from the index).
 
-use std::collections::{HashMap, HashSet};
-
 use gantry_host_api::DescriptorHeapId;
 
+use super::commands::{FastMap, FastSet};
 use super::roots::SetSlot;
 
 /// A shader-visible heap's records as the scrub writes them.
@@ -67,11 +66,11 @@ type RecordId = (DescriptorHeapId, u32);
 #[derive(Default)]
 pub(crate) struct Scrub {
     /// The slot each indexed record names.
-    named: HashMap<RecordId, SetSlot>,
+    named: FastMap<RecordId, SetSlot>,
     /// The records that name a slot: the reverse of `named`.
-    by_slot: HashMap<SetSlot, HashSet<RecordId>>,
+    by_slot: FastMap<SetSlot, FastSet<RecordId>>,
     /// The memory of each shader-visible heap that has an indexed record.
-    memory: HashMap<DescriptorHeapId, HeapMemory>,
+    memory: FastMap<DescriptorHeapId, HeapMemory>,
 }
 
 impl Scrub {

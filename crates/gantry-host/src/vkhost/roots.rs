@@ -772,6 +772,8 @@ pub(crate) struct TextureSlots<S> {
     /// The holds callers took on each sampler slot.
     held: Vec<u32>,
     retired: Vec<(u64, SetSlot)>,
+    /// Minimum timeline value present in `retired`, or `u64::MAX` when empty.
+    retired_min: u64,
     /// (RFC 0013 section 8.4) The image and storage-image slots released
     /// since the caller last took them with [`take_freed`](Self::take_freed):
     /// every heap record that names one is scrubbed before the slot is
@@ -802,6 +804,7 @@ impl<S: Copy> TextureSlots<S> {
             samplers: SamplerSlots::new(samplers),
             held: vec![0; samplers as usize],
             retired: Vec::new(),
+            retired_min: u64::MAX,
             freed: Vec::new(),
             to_clear: Vec::new(),
         }
@@ -1018,6 +1021,9 @@ impl<S: Copy> TextureSlots<S> {
         };
         if taken {
             self.retired.push((value, slot));
+            if value < self.retired_min {
+                self.retired_min = value;
+            }
         }
         taken
     }
@@ -1030,32 +1036,45 @@ impl<S: Copy> TextureSlots<S> {
     }
 
     pub(crate) fn due(&mut self, completed: u64) -> Vec<S> {
-        let (due, keep): (Vec<_>, Vec<_>) = self
-            .retired
-            .drain(..)
-            .partition(|&(value, _)| value <= completed);
-        self.retired = keep;
+        if self.retired.is_empty() || self.retired_min > completed {
+            return Vec::new();
+        }
         let mut samplers = Vec::new();
-        for (_, slot) in due {
-            match slot {
-                SetSlot::Image(index) => {
-                    self.images[index as usize] = false;
-                    self.freed.push(slot);
-                    self.to_clear.push(ClearedSlot::Image(index));
-                }
-                SetSlot::StorageImage(index) => {
-                    self.storage_images[index as usize] = false;
-                    self.freed.push(slot);
-                    self.to_clear.push(ClearedSlot::StorageImage(index));
-                }
-                SetSlot::Sampler(slot) | SetSlot::Record(slot) => {
-                    if let Some(sampler) = self.samplers.release(slot) {
-                        self.to_clear.push(ClearedSlot::Sampler(slot));
-                        samplers.push(sampler);
+        let mut next_min = u64::MAX;
+        let mut write = 0;
+        for read in 0..self.retired.len() {
+            let entry = self.retired[read];
+            if entry.0 <= completed {
+                match entry.1 {
+                    SetSlot::Image(index) => {
+                        self.images[index as usize] = false;
+                        self.freed.push(entry.1);
+                        self.to_clear.push(ClearedSlot::Image(index));
+                    }
+                    SetSlot::StorageImage(index) => {
+                        self.storage_images[index as usize] = false;
+                        self.freed.push(entry.1);
+                        self.to_clear.push(ClearedSlot::StorageImage(index));
+                    }
+                    SetSlot::Sampler(slot) | SetSlot::Record(slot) => {
+                        if let Some(sampler) = self.samplers.release(slot) {
+                            self.to_clear.push(ClearedSlot::Sampler(slot));
+                            samplers.push(sampler);
+                        }
                     }
                 }
+            } else {
+                if entry.0 < next_min {
+                    next_min = entry.0;
+                }
+                if write != read {
+                    self.retired[write] = entry;
+                }
+                write += 1;
             }
         }
+        self.retired.truncate(write);
+        self.retired_min = next_min;
         samplers
     }
 
@@ -1063,6 +1082,7 @@ impl<S: Copy> TextureSlots<S> {
     /// once the device is idle.
     pub(crate) fn drain(&mut self) -> Vec<S> {
         self.retired.clear();
+        self.retired_min = u64::MAX;
         self.to_clear.clear();
         self.held.iter_mut().for_each(|held| *held = 0);
         self.samplers.drain()
@@ -1400,6 +1420,8 @@ pub(crate) struct Roots<S, P> {
     pub(crate) graphics: Registry<GraphicsPipelineTag, Pipeline<P>>,
     pub(crate) compute: Registry<ComputePipelineTag, Pipeline<P>>,
     retired: Vec<(u64, RetiredRoot<S, P>)>,
+    /// Minimum timeline value present in `retired`, or `u64::MAX` when empty.
+    retired_min: u64,
 }
 
 impl<S, P> Roots<S, P> {
@@ -1409,6 +1431,7 @@ impl<S, P> Roots<S, P> {
             graphics: Registry::new(),
             compute: Registry::new(),
             retired: Vec::new(),
+            retired_min: u64::MAX,
         }
     }
 
@@ -1432,6 +1455,9 @@ impl<S, P> Roots<S, P> {
     ) -> Option<RetiredRoot<S, P>> {
         if last > completed {
             self.retired.push((last, item));
+            if last < self.retired_min {
+                self.retired_min = last;
+            }
             None
         } else {
             Some(item)
@@ -1474,16 +1500,27 @@ impl<S, P> Roots<S, P> {
 
     /// Every retired payload whose submission is at or below `completed`.
     pub(crate) fn due(&mut self, completed: u64) -> Vec<RetiredRoot<S, P>> {
-        let (due, keep): (Vec<_>, Vec<_>) = self
-            .retired
-            .drain(..)
-            .partition(|&(value, _)| value <= completed);
-        self.retired = keep;
-        due.into_iter().map(|(_, item)| item).collect()
+        if self.retired.is_empty() || self.retired_min > completed {
+            return Vec::new();
+        }
+        let mut due = Vec::new();
+        let mut next_min = u64::MAX;
+        let mut i = 0;
+        while i < self.retired.len() {
+            if self.retired[i].0 <= completed {
+                due.push(self.retired.swap_remove(i).1);
+            } else {
+                next_min = next_min.min(self.retired[i].0);
+                i += 1;
+            }
+        }
+        self.retired_min = next_min;
+        due
     }
 
     /// Every payload still held, live or retired, for the host's teardown.
     pub(crate) fn drain(&mut self) -> Vec<RetiredRoot<S, P>> {
+        self.retired_min = u64::MAX;
         let mut all: Vec<_> = self.retired.drain(..).map(|(_, item)| item).collect();
         all.extend(
             self.graphics

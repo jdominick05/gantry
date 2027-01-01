@@ -14,7 +14,7 @@ use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 use gantry_host_api::descriptor::DescriptorRange;
 use gantry_host_api::{DescriptorHeapId, GpuResult};
 
-use super::heaps::{Heaps, Record, RECORD_BLOCK};
+use super::heaps::{Heaps, Names, Record, RECORD_BLOCK};
 
 enum Block<'a> {
     Read(RwLockReadGuard<'a, Box<[Option<Record>]>>),
@@ -96,6 +96,21 @@ impl Blocks<'_> {
         records
     }
 
+    /// Whether any slot of `range` (whose blocks are held) currently holds a
+    /// non-buffer record (a T# or an S#). Allocates nothing.
+    pub(crate) fn has_non_buffer(&self, range: &DescriptorRange) -> bool {
+        parts(range).any(|(block, first, count)| {
+            let held = self
+                .held
+                .get(&(range.heap.index(), block))
+                .expect("the range's blocks are held");
+            held.records()[first..][..count]
+                .iter()
+                .flatten()
+                .any(|record| record.names != Names::Buffer)
+        })
+    }
+
     /// Store `records` from slot `first` of `heap`, whose blocks are held for
     /// writing.
     pub(crate) fn store(&mut self, heap: DescriptorHeapId, first: u32, records: &[Option<Record>]) {
@@ -107,6 +122,32 @@ impl Blocks<'_> {
             };
             let (part, after) = rest.split_at(count);
             held[first..][..count].copy_from_slice(part);
+            rest = after;
+        }
+    }
+
+    /// Store `records` from slot `first` of `heap`, whose blocks are held for
+    /// writing, invoking `on_slot(slot, old)` for each overwritten slot.
+    pub(crate) fn store_with(
+        &mut self,
+        heap: DescriptorHeapId,
+        first: u32,
+        records: &[Option<Record>],
+        mut on_slot: impl FnMut(u32, Option<Record>),
+    ) {
+        let range = DescriptorRange::new(heap, first, records.len() as u32);
+        let mut rest = records;
+        let mut slot = first;
+        for (block, in_block, count) in parts(&range) {
+            let Some(Block::Write(held)) = self.held.get_mut(&(heap.index(), block)) else {
+                panic!("the range's blocks are held for writing");
+            };
+            let (part, after) = rest.split_at(count);
+            for (dst, &src) in held[in_block..][..count].iter_mut().zip(part) {
+                let old = std::mem::replace(dst, src);
+                on_slot(slot, old);
+                slot += 1;
+            }
             rest = after;
         }
     }

@@ -39,9 +39,9 @@ use gantry_host_api::{CommandListId, DescriptorHeapId, GpuError, GpuResult, Text
 
 use super::commands::{Used, WRONG_KIND};
 use super::heaps::{
-    buffer_descriptor_record, buffer_record, check_copies, check_heap, check_texture_extent,
-    check_write, record_bytes, sampler_record_for, texture_record_shaped_formatted, Heap, Names,
-    Record,
+    buffer_descriptor_record, check_copies, check_heap, check_texture_extent, check_write_runs,
+    sampler_record_for, texture_record_shaped_formatted, Heap, Names, Record, SAMPLER_STRIDE,
+    VIEW_STRIDE,
 };
 use super::pipelines::{push, TextureSet};
 use super::pool_cache::CMD_PUSH_BYTES;
@@ -135,27 +135,120 @@ fn write_memory(buffer: &Buffer, offset: u64, len: usize, bytes: Option<&[u8]>) 
     Ok(())
 }
 
-/// Put `records`, which `heap` holds from slot `first`, into its memory, if
-/// it has any. The caller excludes every other writer of those slots
-/// ([`write_memory`]).
+/// Verify that a shader-visible heap's backing buffer is mapped and holds
+/// `first..first + count`.
+pub(super) fn check_heap_write_buffer(
+    heap: &Heap<Buffer>,
+    first: u32,
+    count: u32,
+) -> GpuResult<()> {
+    let Some(buffer) = &heap.memory else {
+        return Ok(());
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    if buffer.mapped().is_none() {
+        return Err(GpuError::Unsupported("host-visible memory"));
+    }
+    let stride = u64::from(heap.stride());
+    let offset = u64::from(first)
+        .checked_mul(stride)
+        .ok_or(GpuError::OutOfRange)?;
+    let len = u64::from(count)
+        .checked_mul(stride)
+        .ok_or(GpuError::OutOfRange)?;
+    let end = offset.checked_add(len);
+    if end.is_none_or(|end| end > buffer.size) {
+        return Err(GpuError::OutOfRange);
+    }
+    Ok(())
+}
+
+/// Write `records` directly into a mapped buffer slice `[base, base + size)`
+/// at slot `first`, little-endian, without intermediate `Vec` allocations.
+///
+/// # Safety
+///
+/// `base` must point to `size` writable bytes with exclusive host access to
+/// `[first * stride, (first + records.len()) * stride)` (or be ignored when
+/// `records` is empty).
+pub(super) unsafe fn write_records_to_ptr(
+    base: *mut u8,
+    size: u64,
+    stride: u32,
+    first: u32,
+    records: &[Option<Record>],
+) -> GpuResult<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    debug_assert!(stride == VIEW_STRIDE || stride == SAMPLER_STRIDE);
+    let stride_usize = stride as usize;
+    let offset = u64::from(first)
+        .checked_mul(u64::from(stride))
+        .ok_or(GpuError::OutOfRange)?;
+    let len = (records.len() as u64)
+        .checked_mul(u64::from(stride))
+        .ok_or(GpuError::OutOfRange)?;
+    let end = offset.checked_add(len);
+    if end.is_none_or(|end| end > size) {
+        return Err(GpuError::OutOfRange);
+    }
+    let mut target = unsafe { base.add(offset as usize) };
+    for record in records {
+        match record {
+            Some(record) => {
+                #[cfg(target_endian = "little")]
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        record.words.as_ptr().cast::<u8>(),
+                        target,
+                        stride_usize,
+                    );
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    let word_count = stride_usize / 4;
+                    let mut p = target;
+                    for &word in &record.words[..word_count] {
+                        let le = word.to_le_bytes();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(le.as_ptr(), p, 4);
+                            p = p.add(4);
+                        }
+                    }
+                }
+            }
+            None => unsafe {
+                std::ptr::write_bytes(target, 0, stride_usize);
+            },
+        }
+        target = unsafe { target.add(stride_usize) };
+    }
+    Ok(())
+}
+
+/// Put `records`, which `heap` holds from slot `first`, directly into its
+/// persistent mapping, if it has any. The caller excludes every other writer
+/// of those slots ([`write_memory`]).
 pub(super) fn write_records(
     heap: &Heap<Buffer>,
     first: u32,
     records: &[Option<Record>],
 ) -> GpuResult<()> {
-    match &heap.memory {
-        Some(buffer) => {
-            let offset = u64::from(first) * u64::from(heap.stride());
-            let bytes = record_bytes(heap.stride(), records);
-            write_memory(buffer, offset, bytes.len(), Some(&bytes))
-        }
-        None => Ok(()),
+    let Some(buffer) = &heap.memory else {
+        return Ok(());
+    };
+    if records.is_empty() {
+        return Ok(());
     }
-}
-
-/// [`write_records`] of the `count` slots of `heap` from `first`.
-fn write_slots(heap: &Heap<Buffer>, first: u32, count: u32) -> GpuResult<()> {
-    write_records(heap, first, &heap.records(first, count))
+    let base = buffer
+        .mapped()
+        .ok_or(GpuError::Unsupported("host-visible memory"))?;
+    // SAFETY: same exclusivity contract as `write_memory`; `write_records_to_ptr`
+    // validates `offset + len <= buffer.size` before writing.
+    unsafe { write_records_to_ptr(base, buffer.size, heap.stride(), first, records) }
 }
 
 /// The mapping of a shader-visible heap, as the scrub writes it (RFC 0013
@@ -168,6 +261,30 @@ pub(super) fn heap_memory(heap: &Heap<Buffer>) -> Option<HeapMemory> {
     // forgets the heap before the buffer is released (`destroy_heap_now`,
     // `VkHost::drop`) and writes under the texture set's lock.
     Some(unsafe { HeapMemory::new(base, heap.bytes_len().min(buffer.size), heap.stride()) })
+}
+
+/// Dispatch a non-buffer descriptor to `plan_texture` or `plan_sampler`.
+/// Only texture descriptors require the texture table lock; sampler heaps
+/// pass `textures = None` and must never fail with `InvalidHandle`.
+pub(super) fn plan_non_buffer<T>(
+    textures: Option<T>,
+    descriptor: &Descriptor,
+    plan_texture: impl FnOnce(T, TextureViewId, bool) -> GpuResult<Planned>,
+    plan_sampler: impl FnOnce(SamplerDescEx) -> GpuResult<Planned>,
+) -> GpuResult<Planned> {
+    match descriptor {
+        Descriptor::Texture(view) => {
+            let textures = textures.ok_or(GpuError::InvalidHandle)?;
+            plan_texture(textures, *view, false)
+        }
+        Descriptor::StorageTexture(view) => {
+            let textures = textures.ok_or(GpuError::InvalidHandle)?;
+            plan_texture(textures, *view, true)
+        }
+        Descriptor::Sampler(desc) => plan_sampler(SamplerDescEx::from_legacy(desc)),
+        Descriptor::SamplerEx(desc) => plan_sampler(*desc),
+        _ => Err(GpuError::InvalidArgument("descriptor kind mismatch")),
+    }
 }
 
 impl VkHost {
@@ -260,7 +377,27 @@ impl VkHost {
         first: u32,
         descriptors: &[Descriptor],
     ) -> GpuResult<()> {
-        if let Some(done) = self.write_heap_shared(heap, first, descriptors) {
+        self.write_heap_runs_inner(heap, &[(first, descriptors)], true)
+    }
+
+    pub(super) fn write_heap_runs_now(
+        &self,
+        heap: DescriptorHeapId,
+        runs: &[(u32, &[Descriptor])],
+    ) -> GpuResult<()> {
+        if runs.iter().all(|(_, descriptors)| descriptors.is_empty()) {
+            return Ok(());
+        }
+        self.write_heap_runs_inner(heap, runs, false)
+    }
+
+    fn write_heap_runs_inner(
+        &self,
+        heap: DescriptorHeapId,
+        runs: &[(u32, &[Descriptor])],
+        check_empty: bool,
+    ) -> GpuResult<()> {
+        if let Some(done) = self.write_heap_runs_shared(heap, runs, check_empty) {
             return done;
         }
         // A sampler heap, or a view's first write.
@@ -268,25 +405,41 @@ impl VkHost {
         let samplers = self.heaps_read().get(heap)?.desc.kind.is_sampler();
         let (submission, last, completed) = self.heap_write_point(samplers);
         let mut heaps = self.heaps_write();
-        let mut textures = self.textures_write();
+        let mut textures = (!samplers).then(|| self.textures_write());
         let entry = heaps.get(heap)?;
-        // `MockHost`'s rows for the whole run, then VkHost's, before any slot
-        // is taken or any record changes.
-        check_write(entry, first, descriptors, |view| {
+        // `MockHost`'s rows for every run, then backing-buffer bounds and
+        // VkHost's rows, before any slot is taken or any record changes.
+        check_write_runs(entry, runs, check_empty, |view| {
+            let textures = textures.as_deref().ok_or(GpuError::InvalidHandle)?;
             let (desc, _) = textures.view(view)?;
             Ok((textures.desc(desc.texture)?.usage, desc.format, desc.aspect))
         })?;
+        let total: usize = runs
+            .iter()
+            .filter(|(_, descriptors)| check_empty || !descriptors.is_empty())
+            .map(|(_, descriptors)| descriptors.len())
+            .sum();
         let kind = entry.desc.kind;
-        let mut plans = Vec::with_capacity(descriptors.len());
-        for descriptor in descriptors {
-            plans.push(match buffer_descriptor_record(descriptor, kind) {
-                Some(record) => Planned::Ready(record?),
-                None => self.plan_record(&textures, kind, descriptor)?,
-            });
+        let mut plans = Vec::with_capacity(total);
+        let mut run_spans = Vec::with_capacity(runs.len());
+        for &(first, descriptors) in runs {
+            if !check_empty && descriptors.is_empty() {
+                continue;
+            }
+            check_heap_write_buffer(entry, first, descriptors.len() as u32)?;
+            let start = plans.len();
+            for descriptor in descriptors {
+                plans.push(match buffer_descriptor_record(descriptor, kind) {
+                    Some(record) => Planned::Ready(record?),
+                    None => self.plan_record(textures.as_deref(), kind, descriptor)?,
+                });
+            }
+            run_spans.push((first, start, plans.len()));
         }
         // The slots: a view keeps its image slot (taken now if it has none),
         // and each S# takes one use of its description's sampler slot. A
-        // refusal here gives back every use taken so far.
+        // refusal here gives back every use taken so far and leaves every
+        // heap record untouched.
         let mut set = self.texture_set.as_ref().map(write_set);
         let mut records = Vec::with_capacity(plans.len());
         // The image slot each T# record names (RFC 0013 section 8.4).
@@ -308,19 +461,19 @@ impl VkHost {
                     },
                     Some(set),
                 ) => {
+                    let textures = match textures.as_deref_mut() {
+                        Some(textures) => textures,
+                        None => return Err(GpuError::InvalidHandle),
+                    };
                     let slots = if storage {
-                        self.view_storage_slot(&mut textures, set, view, completed)
+                        self.view_storage_slot(textures, set, view, completed)
                             .and_then(|slot| {
-                                let slot64 = self.view_storage_slot_r64(
-                                    &mut textures,
-                                    set,
-                                    view,
-                                    completed,
-                                )?;
+                                let slot64 =
+                                    self.view_storage_slot_r64(textures, set, view, completed)?;
                                 Ok((slot, slot64))
                             })
                     } else {
-                        self.view_slot(&mut textures, set, view, completed)
+                        self.view_slot(textures, set, view, completed)
                             .map(|slot| (slot, 0))
                     };
                     slots.map(|slots| {
@@ -386,19 +539,46 @@ impl VkHost {
                 }
             }
         }
-        let count = records.len() as u32;
         let entry = heaps.get_mut(heap)?;
-        let replaced = entry.store(first, records);
-        let written = write_slots(entry, first, count);
-        let uses = replaced.iter().filter_map(Record::sampler_slot);
-        if let Some(set) = set.as_deref_mut() {
+        let memory = heap_memory(entry);
+        let mut replaced_samplers = Vec::new();
+        let mut written = Ok(());
+        for (first, start, end) in run_spans {
+            let run_records = &records[start..end];
+            let run_named = &named[start..end];
+            written = written.and(write_records(entry, first, run_records));
             // (RFC 0013 section 8.4) Each record now names the slot its T#
             // holds, or none, so a release scrubs exactly what names it.
-            let memory = heap_memory(entry);
-            for (at, slot) in named.into_iter().enumerate() {
-                set.note_record(heap, first + at as u32, slot, memory);
+            if let Some(set) = set.as_deref_mut() {
+                entry.store_with(first, run_records.iter().copied(), |slot, old| {
+                    let old_tex = if let Some(old) = old {
+                        if let Some(sampler) = old.sampler_slot() {
+                            replaced_samplers.push(sampler);
+                        }
+                        matches!(old.names, Names::Texture(_))
+                    } else {
+                        false
+                    };
+                    let new_slot = run_named[(slot - first) as usize];
+                    if old_tex || new_slot.is_some() {
+                        set.note_record(heap, slot, new_slot, memory);
+                    }
+                });
+            } else {
+                entry.store_with(first, run_records.iter().copied(), |_, old| {
+                    if let Some(sampler) = old.and_then(|r| r.sampler_slot()) {
+                        replaced_samplers.push(sampler);
+                    }
+                });
             }
-            set.retire(device, uses.map(SetSlot::Record), last, completed);
+        }
+        if let Some(set) = set.as_deref_mut() {
+            set.retire(
+                device,
+                replaced_samplers.into_iter().map(SetSlot::Record),
+                last,
+                completed,
+            );
             if set.has_retired() {
                 self.note_other_retired(completed.saturating_add(1));
             }
@@ -407,19 +587,22 @@ impl VkHost {
     }
 
     /// `VkHost`'s rows for a T# or an S#, before it takes a slot.
+    /// `textures` is only needed for texture views; sampler-heap writes pass
+    /// `None` so they do not lock the texture table.
     pub(super) fn plan_record(
         &self,
-        textures: &TextureTable<VkTexture, VkView>,
+        textures: Option<&TextureTable<VkTexture, VkView>>,
         kind: DescriptorKind,
         descriptor: &Descriptor,
     ) -> GpuResult<Planned> {
-        Ok(match descriptor {
-            Descriptor::Texture(view) | Descriptor::StorageTexture(view) => {
+        plan_non_buffer(
+            textures,
+            descriptor,
+            |textures, view, is_storage| {
                 self.texture_set()?;
-                let (desc, payload) = textures.view(*view)?;
+                let (desc, payload) = textures.view(view)?;
                 let texture = textures.desc(desc.texture)?;
-                let storage = matches!(descriptor, Descriptor::StorageTexture(_))
-                    || kind == DescriptorKind::UnorderedAccessView;
+                let storage = is_storage || kind == DescriptorKind::UnorderedAccessView;
                 if storage {
                     let has_storage = payload.usage.contains(vk::ImageUsageFlags::STORAGE);
                     let write_without_format =
@@ -455,25 +638,20 @@ impl VkHost {
                 } else {
                     0
                 };
-                Planned::Texture {
-                    view: *view,
+                Ok(Planned::Texture {
+                    view,
                     dimension: desc.dimension,
                     width,
                     height,
                     depth_or_layers,
                     storage,
                     format_field,
-                }
-            }
-            Descriptor::Sampler(_) | Descriptor::SamplerEx(_) => {
+                })
+            },
+            |desc| {
                 self.texture_set()?;
                 // A legacy sampler is its `from_legacy` form: one check,
                 // one key, one `VkSampler` (RFC 0012 section 15).
-                let desc = match descriptor {
-                    Descriptor::SamplerEx(desc) => *desc,
-                    Descriptor::Sampler(desc) => SamplerDescEx::from_legacy(desc),
-                    _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
-                };
                 check_sampler_for_device(
                     &desc,
                     self.max_lod_bias,
@@ -486,11 +664,9 @@ impl VkHost {
                         .portability_subset
                         .allows_mutable_comparison_samplers(),
                 )?;
-                Planned::Sampler(desc)
-            }
-            // `check_write` refused every other descriptor by kind.
-            _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
-        })
+                Ok(Planned::Sampler(desc))
+            },
+        )
     }
 
     /// The image slot of `view`, taken now if it has none; the caller holds
@@ -665,7 +841,7 @@ impl VkHost {
             // copied as unwritten instead of propagating a stale slot.
             set.due(device, completed);
         }
-        let mut replaced = Vec::new();
+        let mut replaced_samplers = Vec::new();
         let mut written = Ok(());
         for copy in copies {
             let (src, dst) = (copy.src, copy.dst);
@@ -699,8 +875,12 @@ impl VkHost {
                 }
             }
             let entry = heaps.get_mut(dst.heap)?;
-            replaced.extend(entry.store(dst.first, records));
-            written = written.and(write_slots(entry, dst.first, dst.count));
+            written = written.and(write_records(entry, dst.first, &records));
+            entry.store_with(dst.first, records, |_, old| {
+                if let Some(slot) = old.and_then(|r| r.sampler_slot()) {
+                    replaced_samplers.push(slot);
+                }
+            });
             if let Some(set) = set.as_deref_mut() {
                 let memory = heap_memory(entry);
                 for (at, slot) in named.into_iter().enumerate() {
@@ -708,10 +888,14 @@ impl VkHost {
                 }
             }
         }
-        let uses = replaced.iter().filter_map(Record::sampler_slot);
         self.bump_range_epoch();
         if let Some(set) = set.as_deref_mut() {
-            set.retire(device, uses.map(SetSlot::Record), last, completed);
+            set.retire(
+                device,
+                replaced_samplers.into_iter().map(SetSlot::Record),
+                last,
+                completed,
+            );
             if set.has_retired() {
                 self.note_other_retired(completed.saturating_add(1));
             }
