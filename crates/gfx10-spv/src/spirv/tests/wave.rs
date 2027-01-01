@@ -270,7 +270,11 @@ fn mask_pair_operations_lower_to_logical_ops() {
     ] {
         let program = build(&[0x7D84_0080, word, 0xBF81_0000], false);
         assert_eq!(program.blocks[0].insts[1].name(), name);
-        let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+        // No store follows this snippet, so disable dead-pure pruning to inspect the lowering.
+        crate::spirv::prune::KEEP_DEAD_PHIS.set(true);
+        let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]);
+        crate::spirv::prune::KEEP_DEAD_PHIS.set(false);
+        let module = module.expect("emit");
         assert!(
             opcodes(&module.words).contains(&opcode),
             "{name} does not lower to {opcode}"
@@ -289,7 +293,11 @@ fn saveexec_saves_the_mask_and_writes_exec() {
         let instruction = &program.blocks[0].insts[1];
         assert_eq!(instruction.name(), name);
         assert!(instruction.write(Reg::S(crate::ir::EXEC)).is_some());
-        let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+        // No store follows this snippet, so disable dead-pure pruning to inspect the lowering.
+        crate::spirv::prune::KEEP_DEAD_PHIS.set(true);
+        let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]);
+        crate::spirv::prune::KEEP_DEAD_PHIS.set(false);
+        let module = module.expect("emit");
         assert!(opcodes(&module.words).contains(&OP_LOGICAL_AND));
     }
 }
@@ -608,11 +616,13 @@ fn a_scalar_vcc_write_observed_after_the_guard_emits() {
             0xBEEA_040C, // 16: s_mov_b64 vcc, s[12:13]
             0xBEFE_040C, // 20: s_mov_b64 exec, s[12:13]
             0x0202_0100, // 24: v_cndmask_b32 v1, v0, v0, vcc
+            0xDC70_8000, // global_store_dword v0, v1, s[0:1] (observe v1)
+            0x0000_0100,
             0xBF81_0000, // s_endpgm
         ],
         false,
     );
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     dump_module("exec_scalar_vcc_after_guard", &module.words);
     assert_wave_branch(&module);
     let insts = instructions(&module.words);
@@ -897,6 +907,8 @@ fn vcc_taint_through_a_phi_emits() {
             0xBE84_0380, // 36: s_mov_b32 s4, 0
             0xBF80_0000, // 40: s_nop
             0x0202_0100, // 44: v_cndmask_b32 v1, v0, v0, vcc
+            0xDC70_8000, // global_store_dword v0, v1, s[0:1] (observe v1)
+            0x0000_0100,
             0xBF81_0000, // 48: s_endpgm
         ],
         false,
@@ -1120,6 +1132,10 @@ fn mbcnt_ballots_a_raw_vcc_half() {
             0x0001_006A,
             0xD766_0002, // v_mbcnt_hi_u32_b32 v2, vcc_hi, 0
             0x0001_006B,
+            0xDC70_8000, // global_store_dword v0, v1, s[0:1] (observe v1)
+            0x0000_0100,
+            0xDC70_8004, // global_store_dword v0, v2, s[0:1] offset:4 (observe v2)
+            0x0000_0200,
             0xBF81_0000, // s_endpgm
         ],
         true,
@@ -1170,11 +1186,14 @@ fn mbcnt_pops_the_lane_mask_and_uses_the_lane_index() {
             0x0001_007E,
             0xD766_0002, // v_mbcnt_hi_u32_b32 v2, exec_hi, v1
             0x0002_027F,
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0xDC70_8000, // global_store_dword v0, v2, s[0:1] (observe v2 and v1)
+            0x0000_0200,
             0xBF81_0000, // s_endpgm
         ],
         true,
     );
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     dump_module("mbcnt_exec", &module.words);
     assert_eq!(module.required_subgroup_size, Some(64));
     let insts = instructions(&module.words);
@@ -1439,11 +1458,13 @@ fn mbcnt_of_a_saved_pair_low_half_ballots() {
             0xBE8C_047E, // s_mov_b64 s[12:13], exec
             0xD765_0001, // v_mbcnt_lo_u32_b32 v1, s12, 0
             0x0001_000C,
+            0xDC70_8000, // global_store_dword v0, v1, s[0:1] (observe v1)
+            0x0000_0100,
             0xBF81_0000, // s_endpgm
         ],
         false,
     );
-    let module = emit_compute(&program, &no_io(), 0, [1, 1, 1]).expect("emit");
+    let module = emit_compute(&program, &no_io(), 2, [1, 1, 1]).expect("emit");
     dump_module("mbcnt_saved_pair", &module.words);
     assert_eq!(module.required_subgroup_size, Some(32));
     let insts = instructions(&module.words);
@@ -1553,7 +1574,7 @@ fn waveops_demo_cases_emit() {
                 0xD766_0002,
                 0x0002_027E,
                 0xDC70_8000,
-                0x0000_0100,
+                0x0000_0200,
                 0xBF81_0000,
             ][..],
         ),
@@ -1889,6 +1910,8 @@ fn dpp_wave32_reduces_row_mask_to_the_rows_that_exist() {
     let words = [
         0x7E04_02FA,
         dpp16_ext(0x111, 0xD, 0xF, true, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let wave64 = dpp_emit(&words, true, [64, 1, 1]);
@@ -1917,11 +1940,15 @@ fn dpp_full_masks_omit_the_destination_select() {
     let full_words = [
         0x7E04_02FA,
         dpp16_ext(0x140, 0xF, 0xF, true, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let masked_words = [
         0x7E04_02FA,
         dpp16_ext(0x140, 0xF, 0xD, true, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let full = dpp_emit(&full_words, true, [64, 1, 1]);
@@ -1942,6 +1969,8 @@ fn dpp_bound_ctrl_zero_keeps_the_old_destination() {
     let words = [
         0x0604_02FA,
         dpp16_ext(0x111, 0xF, 0xF, false, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let module = dpp_emit(&words, true, [64, 1, 1]);
@@ -1969,11 +1998,15 @@ fn dpp_bound_ctrl_one_runs_the_base_op_with_a_zero_source() {
     let bound_zero = [
         0x0604_02FA,
         dpp16_ext(0x111, 0xF, 0xF, false, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let bound_one = [
         0x0604_02FA,
         dpp16_ext(0x111, 0xF, 0xF, true, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let zero = dpp_emit(&bound_zero, true, [64, 1, 1]);
@@ -2507,6 +2540,8 @@ fn dpp_cndmask_uses_the_shuffled_first_source() {
         0x7D88_0088,
         0x0204_02FA,
         dpp16_ext(0x121, 0xF, 0xF, false, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let module = dpp_emit(&words, true, [64, 1, 1]);
@@ -2528,6 +2563,8 @@ fn dpp_min_u32_uses_the_unsigned_minimum() {
     let words = [
         0x2604_02FA,
         dpp16_ext(0x121, 0xF, 0xF, false, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let module = dpp_emit(&words, true, [64, 1, 1]);

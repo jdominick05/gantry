@@ -837,6 +837,9 @@ fn approximate_permlane_fi0_undef_entry_vgpr_fallback() {
         0xBE8E_25C1,    // s_or_saveexec_b64 s[14:15], -1
         0xD778_0002,    // v_permlanex16_b32 v2, v1, 0, 0 (fi=0, bound_ctrl=0, old_dst=unwritten v2)
         (128 << 18) | (128 << 9) | 257,
+        sop1(0x04, EXEC_LO, 14), // restore exec before side effect
+        0xDC70_8000,             // global_store_dword v0, v2, s[0:1] (observe v2)
+        0x0000_0200,
         S_ENDPGM,
     ];
     let undef_prog = build(&undef_words, false);
@@ -879,6 +882,9 @@ fn approximate_permlane_fi0_undef_entry_vgpr_fallback() {
         0xBE8E_25C1,    // s_or_saveexec_b64 s[14:15], -1
         0xD778_0002,    // v_permlanex16_b32 v2, v1, 0, 0 (fi=0, bound_ctrl=0)
         (128 << 18) | (128 << 9) | 257,
+        sop1(0x04, EXEC_LO, 14), // restore exec before side effect
+        0xDC70_8000,             // global_store_dword v0, v2, s[0:1] (observe v2)
+        0x0000_0200,
         S_ENDPGM,
     ];
     let def_prog = build(&def_words, false);
