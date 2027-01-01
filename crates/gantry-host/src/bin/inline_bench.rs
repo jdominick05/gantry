@@ -1873,17 +1873,19 @@ mod tests {
             s.words, s.fn_total, s.fn_di, phi_d, sel_d, bc_d, call_d, copy_d
         );
         assert!(
-            (600_000..=950_000).contains(&s.words),
-            "words={} out of 600K..950K",
+            (450_000..=950_000).contains(&s.words),
+            "words={} out of 450K..950K",
             s.words
         );
+        // Mark-from-roots pure DCE shrinks `corpus_rep` to ~492K words by removing dead
+        // pure instructions, which raises per-100K densities of surviving control/call ops.
         assert!(
-            (1_800.0..=2_600.0).contains(&phi_d),
-            "phi/100k={phi_d:.1} out of 1800..2600"
+            (1_800.0..=3_400.0).contains(&phi_d),
+            "phi/100k={phi_d:.1} out of 1800..3400"
         );
         assert!(
-            (2_200.0..=2_950.0).contains(&sel_d),
-            "sel/100k={sel_d:.1} out of 2200..2950"
+            (2_200.0..=3_400.0).contains(&sel_d),
+            "sel/100k={sel_d:.1} out of 2200..3400"
         );
         // Pre-SSA baseline (`5d6d8f1`) emits 744,782 words with phi=2,164.3, sel=2,502.1,
         // bc=2,224.3, and call=1,089.3 per 100K words. Subsequent emission-level SSA passes
@@ -1894,8 +1896,8 @@ mod tests {
             "bc/100k={bc_d:.1} out of 800..2450"
         );
         assert!(
-            (900.0..=1_250.0).contains(&call_d),
-            "call/100k={call_d:.1} out of 900..1250"
+            (900.0..=1_800.0).contains(&call_d),
+            "call/100k={call_d:.1} out of 900..1800"
         );
     }
 }
