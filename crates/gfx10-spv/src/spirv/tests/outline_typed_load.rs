@@ -435,11 +435,11 @@ fn outlined_rt_load_preserves_formats_dst_sel_oob_unbound_and_d16() {
         );
     }
 
-    // Unbound (FORMAT=0, invalid code=37, TYPE=1) must return all zeros even with DST_SEL=1111.
+    // Unbound (FORMAT=0, invalid code=78, TYPE=1) must return all zeros even with DST_SEL=1111.
     let sel_1111 = 1 | (1 << 3) | (1 << 6) | (1 << 9);
     for w3 in [
         sel_1111,
-        (37 << 12) | sel_1111,
+        (78 << 12) | sel_1111,
         (1 << 30) | (56 << 12) | sel_1111,
     ] {
         let mut mem = BTreeMap::new();
@@ -679,8 +679,8 @@ fn a_load_of_one_component_handles_null_stride0_oob_unbound_and_d16_hi() {
         }
     }
 
-    // Unbound (FORMAT=0, invalid code=37, TYPE=1) returns 0 even with DST_SEL=1.
-    for w3 in [sel_1, (37 << 12) | sel_1, (1 << 30) | (20 << 12) | sel_1] {
+    // Unbound (FORMAT=0, invalid code=78, TYPE=1) returns 0 even with DST_SEL=1.
+    for w3 in [sel_1, (78 << 12) | sel_1, (1 << 30) | (20 << 12) | sel_1] {
         let mut mem = BTreeMap::new();
         mem.insert(OUT, 0xDEAD_BEEF);
         eval_spirv(&one.words, &push_with_desc(vsharp(4, 4, w3)), &mut mem);
@@ -873,8 +873,8 @@ fn a_load_of_one_component_stays_small_when_a_driver_inlines_it() {
     let one = inlined_helper_words(&single_load_module(0, 1).words);
     let four = inlined_helper_words(&single_load_module(3, 4).words);
     println!("one {one:?} four {four:?}");
-    assert!(one[0].0 < 1500, "{one:?}");
-    assert!(four[0].0 < 3600, "{four:?}");
+    assert!(one[0].0 < 1600, "{one:?}");
+    assert!(four[0].0 < 3750, "{four:?}");
     assert!(one[0].0 * 2 < four[0].0, "one {one:?} four {four:?}");
 }
 
@@ -967,4 +967,56 @@ fn atomic_wait_loop_uses_one_component_atomic_helper() {
     eval_spirv(&module.words, &push_with_desc(desc), &mut mem);
     assert_eq!(mem[&OUT], 1, "16_UINT crossing flag");
     assert_eq!(mem[&(OUT + 4)], 1, "16_UINT crossing iters");
+}
+
+#[test]
+fn one_component_load_handles_unaligned_4b_and_8b_formats() {
+    let one = single_load_module(0, 1);
+
+    // R8G8B8A8_UNORM (code 56, 4B texel, 1B align) at byte +1, DST_SEL X/Y/Z/W.
+    let rgba: [u8; 4] = [0x00, 0x40, 0x80, 0xFF];
+    for comp in 0..4u32 {
+        let mut mem = BTreeMap::new();
+        let mut buf = vec![0xA5u8; 16];
+        buf[1..5].copy_from_slice(&rgba);
+        put_bytes(&mut mem, BUF, &buf);
+        let mut desc = vsharp(0, 8, (56 << 12) | (4 + comp));
+        desc[0] += 1;
+        eval_spirv(&one.words, &push_with_desc(desc), &mut mem);
+        let want = (f32::from(rgba[comp as usize]) / 255.0).to_bits();
+        assert_eq!(mem[&OUT], want, "R8G8B8A8_UNORM at +1 comp {comp}");
+    }
+
+    // R16G16_UNORM (code 23, 4B texel, 2B align) at byte +2, DST_SEL X/Y.
+    let rg16: [u16; 2] = [0x4000, 0xFFFF];
+    for comp in 0..2u32 {
+        let mut mem = BTreeMap::new();
+        let mut buf = vec![0xA5u8; 16];
+        buf[2..4].copy_from_slice(&rg16[0].to_le_bytes());
+        buf[4..6].copy_from_slice(&rg16[1].to_le_bytes());
+        put_bytes(&mut mem, BUF, &buf);
+        let mut desc = vsharp(0, 8, (23 << 12) | (4 + comp));
+        desc[0] += 2;
+        eval_spirv(&one.words, &push_with_desc(desc), &mut mem);
+        let want = (f32::from(rg16[comp as usize]) / 65535.0).to_bits();
+        assert_eq!(mem[&OUT], want, "R16G16_UNORM at +2 comp {comp}");
+    }
+
+    // R16G16B16A16_SNORM (code 66, 8B texel, 2B align) at byte +2, DST_SEL Z/W.
+    let rgba16: [i16; 4] = [0x7FFF, -0x8000, 0x4000, -0x4000];
+    for comp in 0..4u32 {
+        let mut mem = BTreeMap::new();
+        let mut buf = vec![0xA5u8; 16];
+        for i in 0..4usize {
+            buf[2 + 2 * i..4 + 2 * i].copy_from_slice(&rgba16[i].to_le_bytes());
+        }
+        put_bytes(&mut mem, BUF, &buf);
+        let mut desc = vsharp(0, 12, (66 << 12) | (4 + comp));
+        desc[0] += 2;
+        eval_spirv(&one.words, &push_with_desc(desc), &mut mem);
+        let want = (f32::from(rgba16[comp as usize]) / 32767.0)
+            .max(-1.0)
+            .to_bits();
+        assert_eq!(mem[&OUT], want, "R16G16B16A16_SNORM at +2 comp {comp}");
+    }
 }

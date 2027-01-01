@@ -15,6 +15,7 @@ pub(in crate::spirv::emit_stage) struct MeshTypes<'a> {
     pub(in crate::spirv::emit_stage) constants: &'a HashMap<u32, u32>,
     pub(in crate::spirv::emit_stage) zero: u32,
     pub(in crate::spirv::emit_stage) f32_zero: Option<u32>,
+    pub(in crate::spirv::emit_stage) f32_one: Option<u32>,
     pub(in crate::spirv::emit_stage) true_id: u32,
 }
 
@@ -90,11 +91,7 @@ impl MeshEmit {
         let function = |w: &mut Writer, id: u32, params: &[u32]| {
             w.op(OP_TYPE_FUNCTION, &[&[id, t.void], params].concat());
         };
-        if self.plan.has_pos_aux_init {
-            function(w, ids.init_ty, &[u, u, u]); // (primitives, vertices, thread)
-        } else {
-            function(w, ids.init_ty, &[u, u]); // (primitives, thread)
-        }
+        function(w, ids.init_ty, &[u, u, u]); // (primitives, vertices, thread)
         function(w, ids.prim_ty, &[b, u, u, u, u]); // (allowed, slot, i0, i1, i2)
         function(w, ids.store_ty, &[b, u, f, f, f, f]); // (allowed, slot, x, y, z, w)
         if self.plan.join.is_some() {
@@ -153,13 +150,8 @@ impl MeshEmit {
         );
         let primitives = w.id();
         w.op(OP_FUNCTION_PARAMETER, &[t.u32_type, primitives]);
-        let vertices = if self.plan.has_pos_aux_init {
-            let v = w.id();
-            w.op(OP_FUNCTION_PARAMETER, &[t.u32_type, v]);
-            Some(v)
-        } else {
-            None
-        };
+        let vertices = w.id();
+        w.op(OP_FUNCTION_PARAMETER, &[t.u32_type, vertices]);
         let thread = w.id();
         w.op(OP_FUNCTION_PARAMETER, &[t.u32_type, thread]);
         let (entry, header, body, cont, merge) = (w.id(), w.id(), w.id(), w.id(), w.id());
@@ -187,23 +179,34 @@ impl MeshEmit {
         w.op(OP_IADD, &[t.u32_type, next, slot, g]);
         w.op(OP_BRANCH, &[header]);
         w.op(OP_LABEL, &[merge]);
-        if let Some(vertices) = vertices {
+        let f0 = t.f32_zero.expect("f32 zero");
+        let f1 = t.f32_one.expect("f32 one");
+        let (v_header, v_body, v_cont, v_merge) = (w.id(), w.id(), w.id(), w.id());
+        let (v_slot, v_next, v_more) = (w.id(), w.id(), w.id());
+        w.op(OP_BRANCH, &[v_header]);
+        w.op(OP_LABEL, &[v_header]);
+        w.op(OP_PHI, &[t.u32_type, v_slot, thread, merge, v_next, v_cont]);
+        w.op(OP_U_LESS_THAN, &[t.bool_type, v_more, v_slot, vertices]);
+        w.op(OP_LOOP_MERGE, &[v_merge, v_cont, 0]);
+        w.op(OP_BRANCH_CONDITIONAL, &[v_more, v_body, v_merge]);
+        w.op(OP_LABEL, &[v_body]);
+        let (pos_ptr, pos_init) = (w.id(), w.id());
+        w.op(
+            OP_ACCESS_CHAIN,
+            &[ids.v4float_out, pos_ptr, ids.position, v_slot, t.zero],
+        );
+        w.op(
+            OP_COMPOSITE_CONSTRUCT,
+            &[t.v4float, pos_init, f0, f0, f0, f1],
+        );
+        w.op(OP_STORE, &[pos_ptr, pos_init]);
+        if self.plan.has_pos_aux_init {
             let layout = self.plan.pos_block_layout();
             let pos = self
                 .plan
                 .widths
                 .position_outputs()
                 .expect("pos_outputs for aux init");
-            let f0 = t.f32_zero.expect("f32 zero");
-            let (v_header, v_body, v_cont, v_merge) = (w.id(), w.id(), w.id(), w.id());
-            let (v_slot, v_next, v_more) = (w.id(), w.id(), w.id());
-            w.op(OP_BRANCH, &[v_header]);
-            w.op(OP_LABEL, &[v_header]);
-            w.op(OP_PHI, &[t.u32_type, v_slot, thread, merge, v_next, v_cont]);
-            w.op(OP_U_LESS_THAN, &[t.bool_type, v_more, v_slot, vertices]);
-            w.op(OP_LOOP_MERGE, &[v_merge, v_cont, 0]);
-            w.op(OP_BRANCH_CONDITIONAL, &[v_more, v_body, v_merge]);
-            w.op(OP_LABEL, &[v_body]);
             let _ = pos.try_for_each_entry_init_channel(
                 self.plan.pos_slot_writes,
                 self.plan.pos_summary,
@@ -212,12 +215,12 @@ impl MeshEmit {
                     Ok(())
                 },
             );
-            w.op(OP_BRANCH, &[v_cont]);
-            w.op(OP_LABEL, &[v_cont]);
-            w.op(OP_IADD, &[t.u32_type, v_next, v_slot, g]);
-            w.op(OP_BRANCH, &[v_header]);
-            w.op(OP_LABEL, &[v_merge]);
         }
+        w.op(OP_BRANCH, &[v_cont]);
+        w.op(OP_LABEL, &[v_cont]);
+        w.op(OP_IADD, &[t.u32_type, v_next, v_slot, g]);
+        w.op(OP_BRANCH, &[v_header]);
+        w.op(OP_LABEL, &[v_merge]);
         w.op(OP_RETURN, &[]);
         w.op(OP_FUNCTION_END, &[]);
 

@@ -305,6 +305,34 @@ pub(super) fn literals(program: &Program, is_graphics: bool) -> (Vec<u32>, Vec<u
                     let op = mubuf_op(inst).expect("checked");
                     if let Some((typed, row)) = typed_access(inst) {
                         typed_literals(row, typed.d16, &mut u32s, &mut f32s, &mut u64s);
+                        if let Some(row) = row
+                            && row.texel_bytes() >= 4
+                            && row.component_align_bytes() < 4
+                        {
+                            u32s.extend([
+                                0,
+                                1,
+                                2,
+                                3,
+                                4,
+                                8,
+                                16,
+                                24,
+                                31,
+                                32,
+                                0xFF,
+                                0xFFFF,
+                                0xFFFF_FFFE,
+                                0x00FF_FFFF,
+                                0xFFFF_FF00,
+                                SCOPE_DEVICE,
+                                MEMORY_SEMANTICS_RELAXED,
+                            ]);
+                            u64s.extend([2, 0xFFFF_FFFF_FFFF_FFFE]);
+                            if let Fields::Buffer { offset, .. } = &inst.fields {
+                                u64s.push(u64::from(*offset & !1));
+                            }
+                        }
                     }
                     if let Fields::Buffer {
                         offset, soffset, ..

@@ -3,12 +3,13 @@
 //! packed codes (RFC 0012 §7.3) and `d16` forms.
 //!
 //! A row holds the conversion class, component count, texel byte size, and per-
-//! component `(width, bit_offset, dword_index)`. Every valid Table 47 buffer
-//! format code (`1..=29`, `36`, `43`, `44..=45`, `48..=49`, `50..=55`, `56..=77`)
-//! has an exact row. The 14 codes omitted from public Table 47 (`30..=35`,
-//! `37..=42`, `46..=47`) and `0`/image-only codes are invalid: static `tbuffer_*`
-//! refuses them as `"tbuffer format code"`, and runtime `buffer_*_format_*`
-//! treats them as unbound (`(0,0,0,0)` on load, dropped store).
+//! component `(width, bit_offset, dword_index)`. Every buffer format code
+//! `1..=77` (including packed `10_11_11_*` `30..=36`, `11_11_10_*` `37..=43`,
+//! `10_10_10_2_*` `44..=49`, and `2_10_10_10_*` `50..=55` under Reading M of
+//! RFC 0012 §7.3) has an exact row. Code `0` and `78..=127` (image-only codes
+//! start at 128) are invalid: static `tbuffer_*` refuses them as
+//! `"tbuffer format code"`, and runtime `buffer_*_format_*` treats them as
+//! unbound (`(0,0,0,0)` on load, dropped store).
 use super::alu_spec::{MIX_SUBNORMAL_SCALE, MIX_U32S};
 use super::inline_bits;
 use super::memory_helpers::{MubufOp, SubwordKind, parse_mubuf};
@@ -94,6 +95,17 @@ impl FormatRow {
         self.bytes as u32
     }
 
+    /// Natural component alignment in bytes (RDNA2 §8.1.7): 1 for 8-bit uniform
+    /// formats, 2 for 16-bit uniform formats, and 4 for 32-bit uniform or
+    /// packed 32-bit formats.
+    pub(super) const fn component_align_bytes(self) -> u32 {
+        match self.widths[0] {
+            8 => 1,
+            16 => 2,
+            _ => 4,
+        }
+    }
+
     /// The `(dword, shift)` of component `index` inside the texel.
     pub(super) const fn field(self, index: u8) -> (usize, u32) {
         let i = index as usize;
@@ -113,8 +125,8 @@ impl FormatRow {
     }
 }
 
-/// The row for BUF_FMT code `code`, or `None` for invalid/undocumented/image-only
-/// codes (`0`, the 14 codes omitted from public Table 47, and `78..=127`).
+/// The row for BUF_FMT code `code` (`1..=77`), or `None` for invalid or
+/// unnamed codes (`0` and `78..=127`).
 pub(super) fn format_row(code: u8) -> Option<FormatRow> {
     use FormatClass::*;
     const SIX: [FormatClass; 6] = [Unorm, Snorm, Uscaled, Sscaled, Uint, Sint];
@@ -122,15 +134,16 @@ pub(super) fn format_row(code: u8) -> Option<FormatRow> {
     const WORD: [FormatClass; 3] = [Uint, Sint, Float];
     // Packed formats per RFC 0012 §7.3 (Reading M, MSB-first channel order).
     match code {
-        36 => return Some(FormatRow::packed(Float, [11, 11, 10, 0], [0, 11, 22, 0])),
-        43 => return Some(FormatRow::packed(Float, [10, 11, 11, 0], [0, 10, 21, 0])),
-        44 | 45 | 48 | 49 => {
-            let class = match code {
-                44 => Unorm,
-                45 => Snorm,
-                48 => Uint,
-                _ => Sint,
-            };
+        30..=36 => {
+            let class = SEVEN[usize::from(code - 30)];
+            return Some(FormatRow::packed(class, [11, 11, 10, 0], [0, 11, 22, 0]));
+        }
+        37..=43 => {
+            let class = SEVEN[usize::from(code - 37)];
+            return Some(FormatRow::packed(class, [10, 11, 11, 0], [0, 10, 21, 0]));
+        }
+        44..=49 => {
+            let class = SIX[usize::from(code - 44)];
             return Some(FormatRow::packed(class, [2, 10, 10, 10], [0, 2, 12, 22]));
         }
         50..=55 => {
@@ -164,7 +177,7 @@ pub(super) fn format_row(code: u8) -> Option<FormatRow> {
 /// widths `32` so `decode`/`encode` never divide by zero or shift by `>= 32`.
 pub(super) fn table_row_words(code: u8) -> [u32; 4] {
     let Some(row) = format_row(code) else {
-        return [FormatClass::Uint.code() << 16, 0x2020_2020, 0, 0];
+        return [(FormatClass::Uint.code() << 16) | (4 << 24), 0x2020_2020, 0, 0];
     };
     let pack = |arr: [u8; 4]| {
         u32::from(arr[0])
@@ -172,7 +185,10 @@ pub(super) fn table_row_words(code: u8) -> [u32; 4] {
             | (u32::from(arr[2]) << 16)
             | (u32::from(arr[3]) << 24)
     };
-    let x = row.texel_bytes() | (u32::from(row.comps) << 8) | (row.class.code() << 16);
+    let x = row.texel_bytes()
+        | (u32::from(row.comps) << 8)
+        | (row.class.code() << 16)
+        | (row.component_align_bytes() << 24);
     [x, pack(row.widths), pack(row.shifts), pack(row.dwords)]
 }
 
@@ -560,14 +576,18 @@ pub(super) fn runtime_format_literals(
         2,
         3,
         4,
+        6,
         8,
         12,
         16,
         0xFFFF_FFFF_FFFF_FFFC,
+        0xFFFF_FFFF_FFFF_FFFE,
+        u64::MAX,
         VSHARP_HALF_LIMIT,
     ]);
     if let Fields::Buffer { offset, .. } = &inst.fields {
         u64s.push(u64::from(*offset));
+        u64s.push(u64::from(*offset & !1));
         u64s.push(u64::from(*offset & !3));
     }
 }

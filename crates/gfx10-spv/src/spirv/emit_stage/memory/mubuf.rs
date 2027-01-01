@@ -175,6 +175,22 @@ impl StageEmit<'_> {
                 what: "buffer address",
             });
         };
+        let align_bytes = match typed {
+            Some((_, row)) => {
+                if row.texel_bytes() < 4 {
+                    1
+                } else {
+                    row.component_align_bytes()
+                }
+            }
+            None => {
+                if op.is_byte_addressed() {
+                    1
+                } else {
+                    4
+                }
+            }
+        };
         let (
             address,
             base_address,
@@ -193,7 +209,7 @@ impl StageEmit<'_> {
             *idxen,
             *offen,
             *immediate,
-            op.is_byte_addressed(),
+            align_bytes,
             soffset_slot,
             offset,
         )?;

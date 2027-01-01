@@ -732,10 +732,10 @@ fn a_typed_access_under_a_narrowed_exec_touches_nothing() {
 
 #[test]
 fn an_undecoded_format_code_is_refused_by_name() {
-    // 0 is INVALID, 30..=35, 37..=42 and 46..=47 are omitted from public Table 47,
-    // and 78 up are unnamed (the image-only codes of 128 and up do not fit
-    // the 7-bit field; RFC 0012 sections 7.2 and 7.3).
-    for code in [0u32, 30, 31, 35, 37, 42, 46, 47, 78, 100, 127] {
+    // 0 is INVALID and 78 up are unnamed (the image-only codes of 128 and up
+    // do not fit the 7-bit field; RFC 0012 sections 7.2 and 7.3). Codes
+    // 30..=35, 37..=42, and 46..=47 are decoded under Reading M.
+    for code in [0u32, 78, 100, 127] {
         for words in [
             store_program(code as u8, 1, OFFEN),
             load_program(code as u8, 1, OFFEN),
@@ -1146,11 +1146,95 @@ fn packed_formats() -> Vec<PackedFmt> {
     use Class::*;
     vec![
         PackedFmt {
+            code: 30,
+            class: Unorm,
+            comps: 3,
+            widths: [11, 11, 10, 0],
+            shifts: [0, 11, 22, 0],
+        },
+        PackedFmt {
+            code: 31,
+            class: Snorm,
+            comps: 3,
+            widths: [11, 11, 10, 0],
+            shifts: [0, 11, 22, 0],
+        },
+        PackedFmt {
+            code: 32,
+            class: Uscaled,
+            comps: 3,
+            widths: [11, 11, 10, 0],
+            shifts: [0, 11, 22, 0],
+        },
+        PackedFmt {
+            code: 33,
+            class: Sscaled,
+            comps: 3,
+            widths: [11, 11, 10, 0],
+            shifts: [0, 11, 22, 0],
+        },
+        PackedFmt {
+            code: 34,
+            class: Uint,
+            comps: 3,
+            widths: [11, 11, 10, 0],
+            shifts: [0, 11, 22, 0],
+        },
+        PackedFmt {
+            code: 35,
+            class: Sint,
+            comps: 3,
+            widths: [11, 11, 10, 0],
+            shifts: [0, 11, 22, 0],
+        },
+        PackedFmt {
             code: 36,
             class: Float,
             comps: 3,
             widths: [11, 11, 10, 0],
             shifts: [0, 11, 22, 0],
+        },
+        PackedFmt {
+            code: 37,
+            class: Unorm,
+            comps: 3,
+            widths: [10, 11, 11, 0],
+            shifts: [0, 10, 21, 0],
+        },
+        PackedFmt {
+            code: 38,
+            class: Snorm,
+            comps: 3,
+            widths: [10, 11, 11, 0],
+            shifts: [0, 10, 21, 0],
+        },
+        PackedFmt {
+            code: 39,
+            class: Uscaled,
+            comps: 3,
+            widths: [10, 11, 11, 0],
+            shifts: [0, 10, 21, 0],
+        },
+        PackedFmt {
+            code: 40,
+            class: Sscaled,
+            comps: 3,
+            widths: [10, 11, 11, 0],
+            shifts: [0, 10, 21, 0],
+        },
+        PackedFmt {
+            code: 41,
+            class: Uint,
+            comps: 3,
+            widths: [10, 11, 11, 0],
+            shifts: [0, 10, 21, 0],
+        },
+        PackedFmt {
+            code: 42,
+            class: Sint,
+            comps: 3,
+            widths: [10, 11, 11, 0],
+            shifts: [0, 10, 21, 0],
         },
         PackedFmt {
             code: 43,
@@ -1169,6 +1253,20 @@ fn packed_formats() -> Vec<PackedFmt> {
         PackedFmt {
             code: 45,
             class: Snorm,
+            comps: 4,
+            widths: [2, 10, 10, 10],
+            shifts: [0, 2, 12, 22],
+        },
+        PackedFmt {
+            code: 46,
+            class: Uscaled,
+            comps: 4,
+            widths: [2, 10, 10, 10],
+            shifts: [0, 2, 12, 22],
+        },
+        PackedFmt {
+            code: 47,
+            class: Sscaled,
             comps: 4,
             widths: [2, 10, 10, 10],
             shifts: [0, 2, 12, 22],
@@ -1511,11 +1609,11 @@ fn runtime_format_separates_unbound_from_oob_and_applies_dst_sel() {
     }
 
     // Unbound resources: all-zero, FORMAT == 0 (even with DST_SEL = SEL_1),
-    // undocumented codes (30, 37, 46, 78, 127), and TYPE != 0.
+    // invalid codes (78, 127), and TYPE != 0.
     // Every unbound case must return (0, 0, 0, 0) and drop stores!
     let sel_1111 = 1 | (1 << 3) | (1 << 6) | (1 << 9);
     let mut unbound_descs = vec![[0u32; 4]];
-    for code in [0u32, 30, 35, 37, 42, 46, 47, 78, 127] {
+    for code in [0u32, 78, 127] {
         let mut d = vsharp(4, 4);
         d[3] = (code << 12) | sel_1111;
         unbound_descs.push(d);
@@ -2853,6 +2951,204 @@ fn the_format_decode_matches_the_reference_for_every_field_value() {
                     "class {class} bits {bits} shift {shift} dword {dword} field {field:#x}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn subword_aligned_4b_and_8b_formats_static_and_runtime_match_reference() {
+    // RDNA2 §8.1.7: 8-bit uniform formats (R8G8B8A8_*) align to 1 byte and
+    // 16-bit uniform formats (R16G16_*, R16G16B16A16_*) align to 2 bytes, even
+    // when texel_bytes >= 4. Exercise both static tbuffer_* and runtime
+    // buffer_*_format_* loads and stores across strided streams whose records
+    // alternate between aligned and unaligned addresses.
+    let cases: &[(u8, u32, u32, u32, &[[u32; 4]])] = &[
+        // (code, comps, offset, stride, per-vertex raw field values)
+        (
+            23, // R16G16_UNORM (4B texel, 2B align)
+            2,
+            2,
+            6,
+            &[
+                [0x0000, 0xFFFF, 0, 0],
+                [0x4000, 0xC000, 0, 0],
+                [0x8000, 0x2345, 0, 0],
+            ],
+        ),
+        (
+            24, // R16G16_SNORM (4B texel, 2B align)
+            2,
+            2,
+            6,
+            &[
+                [0x7FFF, 0x8000, 0, 0],
+                [0xC000, 0x3FFF, 0, 0],
+                [0x0000, 0x8001, 0, 0],
+            ],
+        ),
+        (
+            29, // R16G16_FLOAT (4B texel, 2B align)
+            2,
+            2,
+            6,
+            &[
+                [0x3C00, 0x4000, 0, 0], // 1.0, 2.0
+                [0xC200, 0x3800, 0, 0], // -3.0, 0.5
+                [0x4500, 0xBC00, 0, 0], // 5.0, -1.0
+            ],
+        ),
+        (
+            66, // R16G16B16A16_SNORM (8B texel, 2B align)
+            4,
+            2,
+            10,
+            &[
+                [0x7FFF, 0x8000, 0x4000, 0xC000],
+                [0x1234, 0xEDCC, 0x0000, 0x8001],
+                [0x5555, 0xAAAA, 0x7000, 0x9000],
+            ],
+        ),
+        (
+            56, // R8G8B8A8_UNORM (4B texel, 1B align)
+            4,
+            1,
+            5,
+            &[
+                [0x00, 0x40, 0x80, 0xFF],
+                [0x11, 0x55, 0xAA, 0xEE],
+                [0x23, 0x67, 0xAB, 0xCD],
+                [0x34, 0x78, 0x9C, 0xF0],
+            ],
+        ),
+    ];
+
+    let all_fmts = formats();
+    let rt_load_prog = |comps: u32, imm: u16| -> Vec<u32> {
+        let mut w = vec![vop1(1, 1, 2)]; // v1 = vindex (s2)
+        let mut inst = mubuf_format(comps - 1, 2, 1, 4, false, true);
+        inst[0] |= u32::from(imm);
+        w.extend(inst);
+        w.push(vop1(1, 1, 0x80)); // v1 = 0 for global_store
+        for i in 0..comps {
+            w.extend(global_store(2 + i, 4 * i));
+        }
+        w.push(S_ENDPGM);
+        w
+    };
+    let rt_store_prog = |comps: u32, imm: u16| -> Vec<u32> {
+        let mut w = vec![vop1(1, 1, 2)]; // v1 = vindex (s2)
+        for i in 0..comps {
+            w.push(vop1(1, 2 + i, 8 + i)); // v[2..] = s[8..]
+        }
+        let mut inst = mubuf_format(4 + comps - 1, 2, 1, 4, false, true);
+        inst[0] |= u32::from(imm);
+        w.extend(inst);
+        w.push(S_ENDPGM);
+        w
+    };
+    let st_load_prog = |code: u8, comps: u32, imm: u16| -> Vec<u32> {
+        let mut w = vec![vop1(1, 1, 2)]; // v1 = vindex (s2)
+        let mut inst = mtbuf(comps - 1, u32::from(code), 2, 1, 4, false, true);
+        inst[0] |= u32::from(imm);
+        w.extend(inst);
+        w.push(vop1(1, 1, 0x80)); // v1 = 0 for global_store
+        for i in 0..comps {
+            w.extend(global_store(2 + i, 4 * i));
+        }
+        w.push(S_ENDPGM);
+        w
+    };
+    let st_store_prog = |code: u8, comps: u32, imm: u16| -> Vec<u32> {
+        let mut w = vec![vop1(1, 1, 2)]; // v1 = vindex (s2)
+        for i in 0..comps {
+            w.push(vop1(1, 2 + i, 8 + i)); // v[2..] = s[8..]
+        }
+        let mut inst = mtbuf(4 + comps - 1, u32::from(code), 2, 1, 4, false, true);
+        inst[0] |= u32::from(imm);
+        w.extend(inst);
+        w.push(S_ENDPGM);
+        w
+    };
+
+    for &(code, comps, offset, stride, rows) in cases {
+        let fmt = *all_fmts.iter().find(|f| f.code == code).expect("format");
+        let n_rows = rows.len();
+        let buf_len = (n_rows as u32 * stride + 4) as usize;
+        let mut stream = vec![FILL; buf_len];
+        let mut expected_store = vec![FILL; buf_len];
+        for (vi, fields) in rows.iter().enumerate() {
+            let start = vi * stride as usize + offset as usize;
+            let bytes = texel_bytes(fmt, &fields[..comps as usize]);
+            stream[start..start + bytes.len()].copy_from_slice(&bytes);
+            let roundtrip: Vec<u32> = fields[..comps as usize]
+                .iter()
+                .map(|&f| reference_store(fmt, reference_load(fmt, f)))
+                .collect();
+            let store_bytes = texel_bytes(fmt, &roundtrip);
+            expected_store[start..start + store_bytes.len()].copy_from_slice(&store_bytes);
+        }
+
+        let st_load = module(
+            &format!("tbuffer_unaligned_load_{code}"),
+            &st_load_prog(code, comps, offset as u16),
+        );
+        let st_store = module(
+            &format!("tbuffer_unaligned_store_{code}"),
+            &st_store_prog(code, comps, offset as u16),
+        );
+        let rt_load = module(
+            &format!("rt_unaligned_load_{code}"),
+            &rt_load_prog(comps, offset as u16),
+        );
+        let rt_store = module(
+            &format!("rt_unaligned_store_{code}"),
+            &rt_store_prog(comps, offset as u16),
+        );
+
+        let st_desc = vsharp(stride, n_rows as u32);
+        let mut rt_desc = vsharp(stride, n_rows as u32);
+        rt_desc[3] = (u32::from(code) << 12) | 0xFAC;
+
+        for (tag, load_mod, store_mod, desc) in [
+            ("static", &st_load, &st_store, st_desc),
+            ("runtime", &rt_load, &rt_store, rt_desc),
+        ] {
+            // Load verification for every vertex in the stream.
+            for (vi, fields) in rows.iter().enumerate() {
+                let mut mem = BTreeMap::new();
+                put_bytes(&mut mem, BUF, &stream);
+                let mut push = vec![0u32; 12];
+                push[0..2].copy_from_slice(&[OUT as u32, (OUT >> 32) as u32]);
+                push[2] = vi as u32;
+                push[4..8].copy_from_slice(&desc);
+                eval_spirv(&load_mod.words, &push, &mut mem);
+                let got: Vec<u32> = (0..comps as u64).map(|i| mem[&(OUT + 4 * i)]).collect();
+                let want: Vec<u32> = fields[..comps as usize]
+                    .iter()
+                    .map(|&f| reference_load(fmt, f))
+                    .collect();
+                assert_eq!(got, want, "{tag} load code {code} vindex {vi}");
+            }
+
+            // Store verification: write all vertices into a FILL buffer and check
+            // every texel AND every untouched padding/neighbour byte.
+            let mut mem = BTreeMap::new();
+            put_bytes(&mut mem, BUF, &vec![FILL; buf_len]);
+            for (vi, fields) in rows.iter().enumerate() {
+                let mut push = vec![0u32; 12];
+                push[0..2].copy_from_slice(&[OUT as u32, (OUT >> 32) as u32]);
+                push[2] = vi as u32;
+                push[4..8].copy_from_slice(&desc);
+                for c_idx in 0..comps as usize {
+                    push[8 + c_idx] = reference_load(fmt, fields[c_idx]);
+                }
+                eval_spirv(&store_mod.words, &push, &mut mem);
+            }
+            assert_eq!(
+                get_bytes(&mem, BUF, buf_len),
+                expected_store,
+                "{tag} store code {code} must match stream and preserve neighbours"
+            );
         }
     }
 }
