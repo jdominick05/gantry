@@ -1130,6 +1130,21 @@ impl StageEmit<'_> {
                 defined.insert(value);
             }
         }
+        if let Some(variable) = self.subgroup_lane {
+            let raw_id = writer.id();
+            writer.op(OP_LOAD, &[self.u32_type, raw_id, variable]);
+            // A mesh group of several waves: the lane is the remainder of the
+            // thread index by the wave width (RFC 0014 section 5.2).
+            let lane_id = if let Some(mask) = self.mesh.and_then(|mesh| mesh.plan.lane_mask()) {
+                let mask = self.constant(Ty::U32, mask, 0)?;
+                let masked = writer.id();
+                writer.op(OP_BITWISE_AND, &[self.u32_type, masked, raw_id, mask]);
+                masked
+            } else {
+                raw_id
+            };
+            self.hoisted_lane_id.set(Some(lane_id));
+        }
         let entry_exec = if self.efem_entry_exec {
             const MEMORY_OPERAND_VOLATILE: u32 = 0x0001;
             let helper_var = self.helper_invocation.expect("efem helper invocation");

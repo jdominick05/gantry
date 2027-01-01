@@ -126,7 +126,7 @@ impl StageEmit<'_> {
     }
 
     /// Extract bit `lane & 31` of a 32-bit half-mask dword:
-    /// `((dword >> (lane & 31)) & 1) != 0`.
+    /// `(dword & (1u32 << (lane & 31))) != 0`.
     pub(in crate::spirv::emit_stage) fn int_half_bit(
         &self,
         writer: &mut Writer,
@@ -138,20 +138,7 @@ impl StageEmit<'_> {
         {
             return Ok(pred);
         }
-        let lane = self.subgroup_lane_id(writer, offset)?;
-        let thirty_one = self.constant(Ty::U32, SHIFT_MASK, offset)?;
-        let lane_low = writer.id();
-        writer.op(OP_BITWISE_AND, &[self.u32_type, lane_low, lane, thirty_one]);
-        let shifted = writer.id();
-        writer.op(
-            OP_SHIFT_RIGHT_LOGICAL,
-            &[self.u32_type, shifted, dword, lane_low],
-        );
-        let bit = writer.id();
-        writer.op(OP_BITWISE_AND, &[self.u32_type, bit, shifted, self.one]);
-        let result = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, result, bit, self.zero]);
-        Ok(result)
+        self.test_lane_bit(writer, dword, offset)
     }
 
     /// Conversion of a 32-bit operand to a per-lane boolean for wave32 (`target_is_hi = false`)
@@ -429,7 +416,7 @@ impl StageEmit<'_> {
     }
 
     /// The per-invocation bool of bit `lane` of the integer pair `(lo, hi)`
-    /// (#379's rule): `((pair >> lane) & 1) != 0`, the high dword supplying
+    /// (#379's rule): `(word & (1u32 << (lane & 31))) != 0`, with `hi` supplying
     /// lanes 32-63 in wave64 and ignored in wave32.
     pub(in crate::spirv::emit_stage) fn int_pair_bit(
         &self,
@@ -441,35 +428,13 @@ impl StageEmit<'_> {
         if let Some(pred) = self.fold_ballot_pair_bit(lo, hi) {
             return Ok(pred);
         }
-        let lane = self.subgroup_lane_id(writer, offset)?;
-        let shifted = if self.program.wave64 {
-            let thirty_two = self.constant(Ty::U32, 32, offset)?;
-            let is_hi = writer.id();
-            writer.op(
-                OP_U_GREATER_THAN_EQUAL,
-                &[self.bool_type, is_hi, lane, thirty_two],
-            );
-            let thirty_one = self.constant(Ty::U32, 31, offset)?;
-            let lane_low = writer.id();
-            writer.op(OP_BITWISE_AND, &[self.u32_type, lane_low, lane, thirty_one]);
-            let word = writer.id();
-            writer.op(OP_SELECT, &[self.u32_type, word, is_hi, hi, lo]);
-            let shifted = writer.id();
-            writer.op(
-                OP_SHIFT_RIGHT_LOGICAL,
-                &[self.u32_type, shifted, word, lane_low],
-            );
-            shifted
+        let word = if self.program.wave64 && hi != lo {
+            let is_hi = self.lane_is_hi(writer, offset)?;
+            self.select(writer, self.u32_type, is_hi, hi, lo)
         } else {
-            let shifted = writer.id();
-            writer.op(OP_SHIFT_RIGHT_LOGICAL, &[self.u32_type, shifted, lo, lane]);
-            shifted
+            lo
         };
-        let bit = writer.id();
-        writer.op(OP_BITWISE_AND, &[self.u32_type, bit, shifted, self.one]);
-        let result = writer.id();
-        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, result, bit, self.zero]);
-        Ok(result)
+        self.test_lane_bit(writer, word, offset)
     }
 
     /// Lower an incoming `Ty::U32` arm `(arm_lo, arm_hi)` of a promoted
@@ -515,16 +480,7 @@ impl StageEmit<'_> {
                 offset,
                 what: "phi mask",
             })?;
-            let lane = self.subgroup_lane_id(writer, offset)?;
-            let thirty_two = self.constant(Ty::U32, 32, offset)?;
-            let is_hi = writer.id();
-            writer.op(
-                OP_U_GREATER_THAN_EQUAL,
-                &[self.bool_type, is_hi, lane, thirty_two],
-            );
-            let thirty_one = self.constant(Ty::U32, 31, offset)?;
-            let lane_low = writer.id();
-            writer.op(OP_BITWISE_AND, &[self.u32_type, lane_low, lane, thirty_one]);
+            let is_hi = self.lane_is_hi(writer, offset)?;
             let half_bit = |writer: &mut Writer, val: Value| -> Result<u32, ShaderError> {
                 if self.ty(val) == Ty::Bool {
                     return self.slot(val, offset);
@@ -538,16 +494,7 @@ impl StageEmit<'_> {
                     }
                 }
                 let word = resolve_u32(val)?;
-                let shifted = writer.id();
-                writer.op(
-                    OP_SHIFT_RIGHT_LOGICAL,
-                    &[self.u32_type, shifted, word, lane_low],
-                );
-                let bit = writer.id();
-                writer.op(OP_BITWISE_AND, &[self.u32_type, bit, shifted, self.one]);
-                let out = writer.id();
-                writer.op(OP_I_NOT_EQUAL, &[self.bool_type, out, bit, self.zero]);
-                Ok(out)
+                self.test_lane_bit(writer, word, offset)
             };
             let lo_bool = half_bit(writer, arm_lo)?;
             let hi_bool = half_bit(writer, hi)?;

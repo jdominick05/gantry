@@ -58,13 +58,7 @@ impl StageEmit<'_> {
                 if hi_id == lo_id {
                     return Ok(lo_id);
                 }
-                let lane = self.subgroup_lane_id(writer, offset)?;
-                let thirty_two = self.constant(Ty::U32, 32, offset)?;
-                let is_hi = writer.id();
-                writer.op(
-                    OP_U_GREATER_THAN_EQUAL,
-                    &[self.bool_type, is_hi, lane, thirty_two],
-                );
+                let is_hi = self.lane_is_hi(writer, offset)?;
                 Ok(self.select(writer, self.bool_type, is_hi, hi_id, lo_id))
             };
 

@@ -258,7 +258,7 @@ fn s_cmov_keeps_unlaunched_lanes_known_like_the_select_it_is() {
 /// time, as for any other scalar.
 #[test]
 fn a_lane_read_does_not_fold_a_constant_the_helper_lanes_may_not_hold() {
-    const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
+    const OP_BITWISE_AND: u32 = 199;
     let lane_read = [vop1(1, 2, 0x80), 0xD760_0008, 0x80 << 9 | (V + 2)]; // v_readlane_b32 s8, v2, 0
     let first_lane = [vop1(1, 2, 0x80), 0x7E10_0502]; // v_readfirstlane_b32 s8, v2
     // v2 = 0 spilled into lane 0 by v_writelane_b32 under any `EXEC`.
@@ -278,23 +278,43 @@ fn a_lane_read_does_not_fold_a_constant_the_helper_lanes_may_not_hold() {
         vop1(1, 6, 0x80),
         vop1(1, 7, 0x80),
     ];
-    let shifts = |name: &str, def: &[u32], whole_quads: bool| {
+    let tests = |name: &str, def: &[u32], whole_quads: bool| {
         let module = fragment(name, &under_whole_quads(def, &select, whole_quads));
-        count(&module.words, OP_SHIFT_RIGHT_LOGICAL)
+        let insts = instructions(&module.words);
+        let Some(lane_var) = subgroup_lane_variable(&insts) else {
+            return 0;
+        };
+        let lane_ids: Vec<u32> = insts
+            .iter()
+            .filter_map(|&(op, ops)| (op == OP_LOAD && ops[2] == lane_var).then(|| ops[1]))
+            .collect();
+        let lane_lows: Vec<u32> = insts
+            .iter()
+            .filter_map(|&(op, ops)| {
+                (op == OP_BITWISE_AND && lane_ids.contains(&ops[2])).then(|| ops[1])
+            })
+            .collect();
+        let masks: Vec<u32> = insts
+            .iter()
+            .filter_map(|&(op, ops)| {
+                (op == OP_SHIFT_LEFT_LOGICAL && lane_lows.contains(&ops[3])).then(|| ops[1])
+            })
+            .collect();
+        insts
+            .iter()
+            .filter(|&&(op, ops)| op == OP_BITWISE_AND && masks.contains(&ops[3]))
+            .count()
     };
-    let folded = shifts("lane_fold_known", &known, true);
-    let dynamic = shifts("lane_fold_unknown", &unknown, true);
+    let folded = tests("lane_fold_known", &known, true);
+    let dynamic = tests("lane_fold_unknown", &unknown, true);
     assert_ne!(folded, dynamic, "the probe sees the constant");
-    assert_eq!(shifts("lane_fold_readlane", &lane_read, true), dynamic);
-    assert_eq!(
-        shifts("lane_fold_readfirstlane", &first_lane, true),
-        dynamic
-    );
+    assert_eq!(tests("lane_fold_readlane", &lane_read, true), dynamic);
+    assert_eq!(tests("lane_fold_readfirstlane", &first_lane, true), dynamic);
     // A written lane holds its value whether or not the lane was launched, and
     // a shader that never touches `EXEC` runs every instruction in every lane.
-    assert_eq!(shifts("lane_fold_spill", &spill, true), folded);
+    assert_eq!(tests("lane_fold_spill", &spill, true), folded);
     assert_eq!(
-        shifts("lane_fold_no_exec", &lane_read, false),
-        shifts("lane_fold_no_exec_known", &known, false)
+        tests("lane_fold_no_exec", &lane_read, false),
+        tests("lane_fold_no_exec_known", &known, false)
     );
 }

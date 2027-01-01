@@ -2426,3 +2426,372 @@ fn wide_exec_writes_with_mask_dword_operands_and_standalone_cselect_declare_ball
         );
     }
 }
+
+/// Inspect `main`'s entry block (everything between the first `OpLabel` and
+/// the first branch/terminator) in `words`.
+fn main_entry_block_insts(words: &[u32]) -> Vec<(u32, &[u32])> {
+    let insts = instructions(words);
+    let main_id = insts
+        .iter()
+        .find_map(|&(op, ops)| (op == OP_ENTRY_POINT).then(|| ops[1]))
+        .expect("entry point id");
+    let mut in_main = false;
+    let mut in_entry = false;
+    let mut out = Vec::new();
+    for (op, ops) in insts {
+        if op == OP_FUNCTION && ops.len() >= 4 && ops[1] == main_id {
+            in_main = true;
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        if op == OP_LABEL {
+            if in_entry {
+                break;
+            }
+            in_entry = true;
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if matches!(
+            op,
+            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_RETURN | OP_UNREACHABLE
+        ) {
+            break;
+        }
+        out.push((op, ops));
+    }
+    out
+}
+
+/// Build a compute shader with `n` distinct integer-pair mask bit-tests split
+/// across separate branches (wave32 or wave64).
+fn multi_block_mask_test_words(n: usize) -> Vec<u32> {
+    // s[0:1] = output base ptr; s[2:3], s[4:5], ... = n distinct integer masks
+    // v1 = accumulator (bit i set when lane bit of mask i is set)
+    let mut w = vec![vop1(1, 1, 0x80)]; // v1 = 0
+    for i in 0..n {
+        let mask_lo = 2 + 2 * (i as u32);
+        let bit_val = 1u32 << i;
+        // s_mov_b64 s[40:41], exec
+        // s_mov_b64 exec, s[mask_lo:mask_lo+1]
+        // s_cbranch_execz +2 (skip 2-dword literal v_or_b32)
+        // v_or_b32 v1, bit_val, v1
+        // s_mov_b64 exec, s[40:41]
+        w.push(sop1(4, 40, 126));
+        w.push(sop1(4, 126, mask_lo));
+        w.push(0xBF88_0002); // s_cbranch_execz +2 -> skip 2 dwords
+        w.push(0x3802_02FF); // v_or_b32 v1, lit, v1
+        w.push(bit_val);
+        w.push(sop1(4, 126, 40));
+    }
+    w.extend(lane_store(1));
+    w
+}
+
+#[test]
+fn hoisted_lane_id_and_bit_mask_dominate_and_shrink_multi_block_shaders() {
+    for wave64 in [false, true] {
+        let lanes = if wave64 { 64 } else { 32 };
+        let w4 = multi_block_mask_test_words(4);
+        let w8 = multi_block_mask_test_words(8);
+        // s[0:1] = ptr, s[2..2+2*8] = 8 mask pairs -> 18 push dwords.
+        let p4 = build(&w4, wave64);
+        let p8 = build(&w8, wave64);
+        let m4 = emit_compute(&p4, &thread_id_io(&p4), 10, [lanes as u32, 1, 1])
+            .expect("emit 4-site mask shader");
+        let m8 = emit_compute(&p8, &thread_id_io(&p8), 18, [lanes as u32, 1, 1])
+            .expect("emit 8-site mask shader");
+
+        validate_vulkan_spirv(&format!("hoist_lane_4_w64_{wave64}"), &m4.words);
+        validate_vulkan_spirv(&format!("hoist_lane_8_w64_{wave64}"), &m8.words);
+
+        let all_insts = instructions(&m8.words);
+        let entry_insts = main_entry_block_insts(&m8.words);
+        let lane_var = subgroup_lane_variable(&all_insts).expect("SubgroupLocalInvocationId");
+        let u32_type = type_32(&all_insts, 21);
+        let is_u32_const = |id: u32, bits: u32| {
+            all_insts.iter().any(|&(op, ops)| {
+                op == OP_CONSTANT && ops[0] == u32_type && ops[1] == id && ops[2] == bits
+            })
+        };
+
+        // Exactly one OpLoad of SubgroupLocalInvocationId in the entire module,
+        // and it lives in main's entry block.
+        let all_lane_loads = all_insts
+            .iter()
+            .filter(|&&(op, ops)| op == OP_LOAD && ops[2] == lane_var)
+            .count();
+        assert_eq!(
+            all_lane_loads, 1,
+            "wave64={wave64}: single hoisted lane load"
+        );
+        let lane_id = entry_insts
+            .iter()
+            .find_map(|&(op, ops)| (op == OP_LOAD && ops[2] == lane_var).then(|| ops[1]))
+            .expect("hoisted lane load in main entry block");
+
+        // Exactly one `lane_low = lane_id & 31` in the entry block.
+        let lane_low_defs: Vec<u32> = entry_insts
+            .iter()
+            .filter_map(|&(op, ops)| {
+                (op == OP_BITWISE_AND && ops[2] == lane_id && is_u32_const(ops[3], 31))
+                    .then(|| ops[1])
+            })
+            .collect();
+        assert_eq!(
+            lane_low_defs.len(),
+            1,
+            "wave64={wave64}: single hoisted lane_id & 31 in entry block"
+        );
+        let lane_low = lane_low_defs[0];
+
+        // Exactly one `lane_bit_mask = 1 << lane_low` in the entry block.
+        let mask_defs: Vec<u32> = entry_insts
+            .iter()
+            .filter_map(|&(op, ops)| {
+                (op == OP_SHIFT_LEFT_LOGICAL && is_u32_const(ops[2], 1) && ops[3] == lane_low)
+                    .then(|| ops[1])
+            })
+            .collect();
+        assert_eq!(
+            mask_defs.len(),
+            1,
+            "wave64={wave64}: single hoisted 1 << lane_low in entry block"
+        );
+        let lane_bit_mask = mask_defs[0];
+
+        // No OpShiftRightLogical left for integer-pair bit-tests.
+        assert_eq!(
+            all_insts
+                .iter()
+                .filter(|&&(op, _)| op == OP_SHIFT_RIGHT_LOGICAL)
+                .count(),
+            0,
+            "wave64={wave64}: no per-site OpShiftRightLogical"
+        );
+
+        // In wave64, exactly one `lane_is_hi = lane_id >= 32` in the entry block.
+        if wave64 {
+            let is_hi_defs: Vec<u32> = entry_insts
+                .iter()
+                .filter_map(|&(op, ops)| {
+                    (op == OP_U_GREATER_THAN_EQUAL && ops[2] == lane_id && is_u32_const(ops[3], 32))
+                        .then(|| ops[1])
+                })
+                .collect();
+            assert_eq!(
+                is_hi_defs.len(),
+                1,
+                "wave64: single hoisted lane_id >= 32 in entry block"
+            );
+        }
+
+        // All 8 mask bit-tests reuse the single hoisted lane_bit_mask.
+        let mask_uses = all_insts
+            .iter()
+            .filter(|&&(op, ops)| op == OP_BITWISE_AND && ops[3] == lane_bit_mask)
+            .count();
+        assert_eq!(
+            mask_uses, 8,
+            "wave64={wave64}: all 8 sites reuse hoisted lane_bit_mask"
+        );
+
+        // Check incremental cost per added mask site is drastically below the
+        // pre-hoist per-site cost (before hoisting: ~19 words in wave32 and
+        // ~35 words in wave64 for the bit-test alone, plus the exec/select).
+        // With hoisting, the bit-test itself is 10 words (wave32) / 16 words (wave64).
+        assert!(
+            m8.words.len() > m4.words.len(),
+            "wave64={wave64}: 8 sites must exceed 4 sites"
+        );
+        // Each extra site adds push loads + exec save/restore + branch + bit-test;
+        // verify per-site growth stays tight.
+        let per_site_delta = (m8.words.len() - m4.words.len()) / 4;
+        assert!(
+            per_site_delta < 120,
+            "wave64={wave64}: unexpected per-site growth {per_site_delta} words (m4={}, m8={})",
+            m4.words.len(),
+            m8.words.len()
+        );
+
+        // Semantic equivalence across single-bit lanes 0, 1, 15, 31 (and
+        // 32, 33, 63 in wave64) plus mixed patterns.
+        let masks: [u64; 8] = if wave64 {
+            [
+                1u64 << 0,
+                1u64 << 1,
+                1u64 << 15,
+                1u64 << 31,
+                1u64 << 32,
+                1u64 << 33,
+                1u64 << 63,
+                0x8000_0001_5555_AAAA,
+            ]
+        } else {
+            [
+                1u64 << 0,
+                1u64 << 1,
+                1u64 << 15,
+                1u64 << 31,
+                0x5555_5555,
+                0xAAAA_AAAA,
+                0,
+                0xFFFF_FFFF,
+            ]
+        };
+        let mut push = vec![OUT as u32, (OUT >> 32) as u32];
+        for m in masks {
+            push.push(m as u32);
+            push.push((m >> 32) as u32);
+        }
+        let got = stored(&m8, &push, lanes);
+        for lane in 0..lanes as u32 {
+            let mut expected = 0u32;
+            for (i, &m) in masks.iter().enumerate() {
+                if bit(m, lane) {
+                    expected |= 1u32 << i;
+                }
+            }
+            assert_eq!(
+                got[lane as usize],
+                Some(expected),
+                "wave64={wave64} lane={lane} mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_bit_test_mbcnt_shader_skips_unused_lane_bit_mask() {
+    // v_mbcnt_lo_u32_b32 v1, -1, 0 ; store v1
+    let mut words = vec![0xD765_0001, (128 << 9) | 193];
+    words.extend(lane_store(1));
+    let program = build(&words, false);
+    let module =
+        emit_compute(&program, &thread_id_io(&program), 2, [32, 1, 1]).expect("emit mbcnt shader");
+    validate_vulkan_spirv("hoist_lane_mbcnt_only", &module.words);
+    let insts = instructions(&module.words);
+    let lane_var = subgroup_lane_variable(&insts).expect("SubgroupLocalInvocationId");
+    let lane_id = insts
+        .iter()
+        .find_map(|&(op, ops)| (op == OP_LOAD && ops[2] == lane_var).then(|| ops[1]))
+        .expect("hoisted lane load");
+    let u32_type = type_32(&insts, 21);
+    let c1 = constant_id(&insts, u32_type, 1);
+    assert!(
+        !insts
+            .iter()
+            .any(|&(op, ops)| op == OP_SHIFT_LEFT_LOGICAL && ops[2] == c1),
+        "unused lane_bit_mask must not be emitted when no bit-test requests it"
+    );
+    assert_eq!(
+        insts
+            .iter()
+            .filter(|&&(op, ops)| op == OP_LOAD && ops[2] == lane_var)
+            .count(),
+        1
+    );
+    let entry_insts = main_entry_block_insts(&module.words);
+    assert!(
+        entry_insts
+            .iter()
+            .any(|&(op, ops)| op == OP_LOAD && ops[1] == lane_id),
+        "hoisted lane load must sit in main's entry block"
+    );
+}
+
+#[test]
+fn hoisted_lane_id_and_bit_mask_dominate_inside_loop() {
+    // s[0:1] = ptr, s[2:3] = integer mask, s4 = trip count (>0)
+    // v1 = 0; s5 = s4;
+    // loop:
+    //   s_mov_b64 s[40:41], exec
+    //   s_mov_b64 exec, s[2:3]
+    //   v_add_nc_u32 v1, 1, v1
+    //   s_mov_b64 exec, s[40:41]
+    //   s_sub_u32 s5, s5, 1
+    //   s_cbranch_scc1 loop  (branch back if s5 != 0 -> Wait: s_sub_u32 sets SCC=borrow, use s_cmp_gt_u32 s5, 0)
+    // store v1
+    for wave64 in [false, true] {
+        let lanes = if wave64 { 64 } else { 32 };
+        let mut w = vec![
+            vop1(1, 1, 0x80),   // 0: v1 = 0
+            sop1(3, 5, 4),      // 1: s5 = s4
+            sop1(4, 40, 126),   // 2: loop: s[40:41] = exec
+            sop1(4, 126, 2),    // 3: exec = s[2:3]
+            0x4A02_0281,        // 4: v_add_nc_u32 v1, 1, v1
+            sop1(4, 126, 40),   // 5: exec = s[40:41]
+            sop2(1, 5, 5, 129), // 6: s_sub_u32 s5, s5, 1
+            0xBF08_8005,        // 7: s_cmp_gt_u32 s5, 0
+            0xBF85_FFF9,        // 8: s_cbranch_scc1 -7 -> word 2
+        ];
+        w.extend(lane_store(1));
+        let program = build(&w, wave64);
+        let module = emit_compute(&program, &thread_id_io(&program), 5, [lanes as u32, 1, 1])
+            .expect("emit loop mask shader");
+        validate_vulkan_spirv(&format!("hoist_lane_loop_w64_{wave64}"), &module.words);
+
+        let all_insts = instructions(&module.words);
+        let entry_insts = main_entry_block_insts(&module.words);
+        let lane_var = subgroup_lane_variable(&all_insts).expect("SubgroupLocalInvocationId");
+        assert_eq!(
+            all_insts
+                .iter()
+                .filter(|&&(op, ops)| op == OP_LOAD && ops[2] == lane_var)
+                .count(),
+            1,
+            "wave64={wave64}: single hoisted lane load for loop"
+        );
+        let lane_id = entry_insts
+            .iter()
+            .find_map(|&(op, ops)| (op == OP_LOAD && ops[2] == lane_var).then(|| ops[1]))
+            .expect("hoisted lane load in entry block");
+        let u32_type = type_32(&all_insts, 21);
+        let is_u32_const = |id: u32, bits: u32| {
+            all_insts.iter().any(|&(op, ops)| {
+                op == OP_CONSTANT && ops[0] == u32_type && ops[1] == id && ops[2] == bits
+            })
+        };
+        let lane_low = entry_insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                (op == OP_BITWISE_AND && ops[2] == lane_id && is_u32_const(ops[3], 31))
+                    .then(|| ops[1])
+            })
+            .expect("hoisted lane_low in entry block");
+        assert!(
+            entry_insts
+                .iter()
+                .any(|&(op, ops)| op == OP_SHIFT_LEFT_LOGICAL
+                    && is_u32_const(ops[2], 1)
+                    && ops[3] == lane_low),
+            "wave64={wave64}: hoisted lane_bit_mask in entry block"
+        );
+
+        let mask: u64 = if wave64 {
+            (1u64 << 0) | (1u64 << 31) | (1u64 << 32) | (1u64 << 63)
+        } else {
+            (1u64 << 0) | (1u64 << 15) | (1u64 << 31)
+        };
+        let push = [
+            OUT as u32,
+            (OUT >> 32) as u32,
+            mask as u32,
+            (mask >> 32) as u32,
+            3,
+        ];
+        let got = stored(&module, &push, lanes);
+        for lane in 0..lanes as u32 {
+            let expected = if bit(mask, lane) { 3 } else { 0 };
+            assert_eq!(
+                got[lane as usize],
+                Some(expected),
+                "loop wave64={wave64} lane={lane}"
+            );
+        }
+    }
+}

@@ -379,6 +379,47 @@ impl Writer {
             .collect()
     }
 
+    /// Insert instructions immediately after the instruction defining
+    /// `after_id` inside `fn_id`. Used for hoisted lane-derived SSA values so
+    /// they stay in the entry block after `OpVariable` declarations and the
+    /// hoisted `SubgroupLocalInvocationId` load.
+    pub(super) fn splice_after_def(&mut self, fn_id: u32, after_id: u32, ops: &[(u32, Vec<u32>)]) {
+        if ops.is_empty() {
+            return;
+        }
+        let mut at = 5;
+        let mut in_fn = false;
+        let mut insert_at = None;
+        while at < self.words.len() {
+            let word = self.words[at];
+            let len = (word >> 16) as usize;
+            let op = word & 0xFFFF;
+            debug_assert!(len >= 1);
+            if op == OP_FUNCTION && len >= 5 && self.words[at + 2] == fn_id {
+                in_fn = true;
+            } else if in_fn
+                && matches!(op, OP_LOAD | OP_BITWISE_AND)
+                && len >= 4
+                && self.words[at + 2] == after_id
+            {
+                insert_at = Some(at + len);
+                break;
+            } else if in_fn && op == OP_FUNCTION_END {
+                break;
+            }
+            at += len;
+        }
+        let pos = insert_at.expect("hoisted lane id definition in entry block");
+        let total_words: usize = ops.iter().map(|(_, args)| 1 + args.len()).sum();
+        let mut extra = Vec::with_capacity(total_words);
+        for (op, args) in ops {
+            let word_count = args.len() as u32 + 1;
+            extra.push((word_count << 16) | op);
+            extra.extend_from_slice(args);
+        }
+        self.words.splice(pos..pos, extra);
+    }
+
     pub(super) fn finish(mut self) -> Vec<u32> {
         self.words[3] = self.next_id;
         self.words

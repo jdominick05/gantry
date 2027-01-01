@@ -1824,10 +1824,12 @@ fn dpp8_source_table_uses_eight_lane_groups() {
 
 #[test]
 fn dpp_row_shift_emits_one_shuffle_for_the_exact_wave() {
-    // v_mov_b32_dpp v2, v0 row_shr:1 bound_ctrl:1 ; s_endpgm
+    // v_mov_b32_dpp v2, v0 row_shr:1 bound_ctrl:1 ; global_store_dword v0, v2, s[0:1] ; s_endpgm
     let words = [
         0x7E04_02FA,
         dpp16_ext(0x111, 0xF, 0xF, true, false, 0),
+        0xDC70_8000,
+        0x0000_0200,
         0xBF81_0000,
     ];
     let module = dpp_emit(&words, true, [64, 1, 1]);

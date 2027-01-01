@@ -350,26 +350,90 @@ impl StageEmit<'_> {
             })
     }
 
-    /// `SubgroupLocalInvocationId`, loaded from its `Input` variable.
+    /// `SubgroupLocalInvocationId` (with any multi-wave mesh lane mask already
+    /// applied), hoisted once into the entry block.
     pub(in crate::spirv::emit_stage) fn subgroup_lane_id(
+        &self,
+        _writer: &mut Writer,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        self.hoisted_lane_id.get().ok_or(ShaderError::Unsupported {
+            offset,
+            what: "subgroup lane id",
+        })
+    }
+
+    /// `hoisted_lane_id & 31`, lazily scheduled to be spliced into the entry
+    /// block right after `hoisted_lane_id`. Guarantees a shift count in `0..32`
+    /// even when the hardware subgroup width exceeds 32.
+    fn hoisted_lane_low(&self, writer: &mut Writer, offset: usize) -> Result<u32, ShaderError> {
+        if let Some(id) = self.hoisted_lane_low.get() {
+            return Ok(id);
+        }
+        let lane = self.subgroup_lane_id(writer, offset)?;
+        let thirty_one = self.constant(Ty::U32, SHIFT_MASK, offset)?;
+        let lane_low = writer.id();
+        self.hoisted_lane_ops.borrow_mut().push((
+            OP_BITWISE_AND,
+            vec![self.u32_type, lane_low, lane, thirty_one],
+        ));
+        self.hoisted_lane_low.set(Some(lane_low));
+        Ok(lane_low)
+    }
+
+    /// `1u32 << (hoisted_lane_id & 31)`, lazily scheduled into the entry block
+    /// right after `hoisted_lane_id`.
+    pub(in crate::spirv::emit_stage) fn lane_bit_mask(
         &self,
         writer: &mut Writer,
         offset: usize,
     ) -> Result<u32, ShaderError> {
-        let variable = self.subgroup_lane.ok_or(ShaderError::Unsupported {
-            offset,
-            what: "subgroup lane id",
-        })?;
-        let id = writer.id();
-        writer.op(OP_LOAD, &[self.u32_type, id, variable]);
-        // A mesh group of several waves: the lane is the remainder of the
-        // thread index by the wave width (RFC 0014 section 5.2).
-        if let Some(mask) = self.mesh.and_then(|mesh| mesh.plan.lane_mask()) {
-            let mask = self.constant(Ty::U32, mask, offset)?;
-            let lane = writer.id();
-            writer.op(OP_BITWISE_AND, &[self.u32_type, lane, id, mask]);
-            return Ok(lane);
+        if let Some(id) = self.hoisted_lane_bit_mask.get() {
+            return Ok(id);
         }
-        Ok(id)
+        let lane_low = self.hoisted_lane_low(writer, offset)?;
+        let mask = writer.id();
+        self.hoisted_lane_ops.borrow_mut().push((
+            OP_SHIFT_LEFT_LOGICAL,
+            vec![self.u32_type, mask, self.one, lane_low],
+        ));
+        self.hoisted_lane_bit_mask.set(Some(mask));
+        Ok(mask)
+    }
+
+    /// `hoisted_lane_id >= 32` for wave64, lazily scheduled into the entry
+    /// block right after `hoisted_lane_id`.
+    pub(in crate::spirv::emit_stage) fn lane_is_hi(
+        &self,
+        writer: &mut Writer,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        if let Some(id) = self.hoisted_lane_is_hi.get() {
+            return Ok(id);
+        }
+        let lane = self.subgroup_lane_id(writer, offset)?;
+        let thirty_two = self.constant(Ty::U32, 32, offset)?;
+        let is_hi = writer.id();
+        self.hoisted_lane_ops.borrow_mut().push((
+            OP_U_GREATER_THAN_EQUAL,
+            vec![self.bool_type, is_hi, lane, thirty_two],
+        ));
+        self.hoisted_lane_is_hi.set(Some(is_hi));
+        Ok(is_hi)
+    }
+
+    /// `(word & lane_bit_mask) != 0` using the entry-block hoisted mask.
+    pub(in crate::spirv::emit_stage) fn test_lane_bit(
+        &self,
+        writer: &mut Writer,
+        word: u32,
+        offset: usize,
+    ) -> Result<u32, ShaderError> {
+        let mask = self.lane_bit_mask(writer, offset)?;
+        let bit = writer.id();
+        writer.op(OP_BITWISE_AND, &[self.u32_type, bit, word, mask]);
+        let result = writer.id();
+        writer.op(OP_I_NOT_EQUAL, &[self.bool_type, result, bit, self.zero]);
+        Ok(result)
     }
 }
