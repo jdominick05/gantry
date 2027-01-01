@@ -276,9 +276,14 @@ fn a_primitive_no_lane_exports_is_zeroed_and_a_cull_bit_zeroes_it() {
     assert_eq!(&indices(&out)[..3], [0, 1, 2]);
     assert_eq!(&indices(&out)[3..6], [0; 3]);
     let (pos, _) = model(3, 2);
-    // Only vertex 0 was exported.
+    // Only vertex 0 was exported; remaining allocated vertices are initialized
+    // to clip-space origin (0.0, 0.0, 0.0, 1.0).
     assert_eq!(&positions(&out)[..4], &pos[..4]);
-    assert!(positions(&out)[4..].iter().all(|&w| w == 0));
+    let origin = [f(0.0), f(0.0), f(0.0), f(1.0)];
+    for chunk in positions(&out)[4..12].chunks_exact(4) {
+        assert_eq!(chunk, &origin, "initialized unexported vertex");
+    }
+    assert!(positions(&out)[12..].iter().all(|&w| w == 0));
 
     // Bit 31 of the primitive word culls (the decoder's convention) as the
     // degenerate triangle: there is no CullPrimitiveEXT output (section 12.5).
@@ -1059,8 +1064,12 @@ fn group_model(v: u32, p: u32, shape: MeshShape, lanes: u32) -> (Vec<u32>, Vec<u
         p.min(shape.max_primitives)
     };
     let mut positions = vec![POISON; shape.max_vertices as usize * 4];
-    for n in 0..v.min(lanes) as usize {
-        positions[n * 4..n * 4 + 4].copy_from_slice(&[f(n as f32), f(2.0), f(0.0), f(1.0)]);
+    for n in 0..v as usize {
+        if n < lanes as usize {
+            positions[n * 4..n * 4 + 4].copy_from_slice(&[f(n as f32), f(2.0), f(0.0), f(1.0)]);
+        } else {
+            positions[n * 4..n * 4 + 4].copy_from_slice(&[f(0.0), f(0.0), f(0.0), f(1.0)]);
+        }
     }
     let mut indices = vec![POISON; shape.max_primitives as usize * 3];
     for slot in 0..p {

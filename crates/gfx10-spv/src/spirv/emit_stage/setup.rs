@@ -594,6 +594,7 @@ pub(super) fn prepare_stage(
     }
     if let Some(mesh) = &mesh_plan {
         u32_bits.extend(mesh.literals());
+        f32_bits.extend([0, 0x3F80_0000]);
     }
     if has_scalar_wqm(program, &types, &mask_high) {
         u32_bits.extend([1, 2, 15, 0x1111_1111]);

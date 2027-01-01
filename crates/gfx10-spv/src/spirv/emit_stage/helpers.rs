@@ -281,6 +281,7 @@ impl StageEmit<'_> {
                 constants: u32_constants,
                 zero,
                 f32_zero: self.f32_constants.get(&0).copied(),
+                f32_one: self.f32_constants.get(&0x3F80_0000).copied(),
                 true_id,
             };
             mesh.emit_helpers(writer, &types, self.helper_inline_policy);

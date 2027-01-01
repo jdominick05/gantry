@@ -309,24 +309,17 @@ impl StageEmit<'_> {
         w.op(OP_SET_MESH_OUTPUTS, &[vertices, primitives_id]);
         let n = self.mesh_thread_index(w, off)?;
         let call = w.id();
-        if mesh.plan.has_pos_aux_init {
-            w.op(
-                OP_FUNCTION_CALL,
-                &[
-                    self.void_type,
-                    call,
-                    mesh.ids.init_fn,
-                    primitives_id,
-                    vertices,
-                    n,
-                ],
-            );
-        } else {
-            w.op(
-                OP_FUNCTION_CALL,
-                &[self.void_type, call, mesh.ids.init_fn, primitives_id, n],
-            );
-        }
+        w.op(
+            OP_FUNCTION_CALL,
+            &[
+                self.void_type,
+                call,
+                mesh.ids.init_fn,
+                primitives_id,
+                vertices,
+                n,
+            ],
+        );
         self.mesh_counts.set(Some((vertices, primitives_id)));
         Ok(())
     }
