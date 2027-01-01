@@ -403,17 +403,17 @@ fn ladder_prunes_dead_overwritten_swapped_and_dedups_acc_phis() {
     );
     let module = emit_compute(&program, &no_io(), 4, [64, 1, 1]).expect("emit ladder");
     validate_vulkan_spirv("ssa_opt_ladder_prune_dedup", &module.words);
-    // With pure-ALU ladder predication (#320), b1..b3 fold inline into b0:
-    // 0 OpSelectionMerge, 0 OpPhi, and 0 EXEC-mask OpSelects. The 12 OpSelects
-    // are strictly the 3 next-state, 2 prev-state, and 7 phi-accumulator selects,
+    // With pure-ALU ladder predication (#320) and pure-DCE pruning (#321),
+    // b1..b3 fold inline into b0 with 0 OpSelectionMerge, 0 OpPhi, and
+    // 0 EXEC-mask OpSelects. Only 8 pure ladder OpSelects survive pruning,
     // with identical v2/v3 selects deduplicated by CSE.
     assert_eq!(count_op(&module.words, OP_SELECTION_MERGE), 0);
     assert_eq!(count_op(&module.words, OP_PHI), 0);
     let insts = instructions(&module.words);
     assert_eq!(
         count_op(&module.words, OP_SELECT),
-        12,
-        "expected only the 3 next-state, 2 prev-state, and 7 acc selects (0 EXEC-mask OpSelects)"
+        8,
+        "expected only the 8 surviving pure ladder OpSelects (0 EXEC-mask OpSelects)"
     );
     let mut cur_selects: std::collections::HashSet<(u32, u32, u32, u32)> =
         std::collections::HashSet::new();
