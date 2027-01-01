@@ -19,8 +19,8 @@ use gantry_host_api::command::{
 use gantry_host_api::descriptor::{AddressMode, Filter, SamplerDesc};
 use gantry_host_api::pipeline::{
     DepthState, GraphicsPipelineDesc, PrimitiveTopology, RasterState, RenderTargetState,
-    RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage, StaticSampler,
-    VertexElement, VertexFormat,
+    RootParameter, RootSignatureDesc, ShaderCode, ShaderDesc, ShaderStage, VertexElement,
+    VertexFormat,
 };
 use gantry_host_api::resource::{
     BufferDesc, BufferUsage, Format, MemoryClass, ResourceState, SubresourceRange, TextureAspect,
@@ -41,6 +41,7 @@ const HEIGHT: u32 = 8;
 const UAV_HEIGHT: u32 = 16;
 const DEADLINE_NS: u64 = 10_000_000_000;
 const FORMAT_R32_UINT: u32 = 0x14;
+const STORAGE_IMAGE_FLAG: u32 = 1 << 29;
 const T_WORD3_2D: u32 = 0x9000_0FAC;
 const INIT_TEXEL: u32 = 10;
 const STORE_VAL: u32 = 0x1122_3344;
@@ -402,13 +403,7 @@ pub fn verify(host: &VkHost) -> Result<String> {
         register_space: 0,
         dword_count: 20,
     }];
-    let statics = [StaticSampler {
-        shader_register: 0,
-        register_space: 0,
-        desc: sampler_desc,
-    }];
-    let sig =
-        gpu.create_root_signature(&RootSignatureDesc::new(&params).with_static_samplers(&statics))?;
+    let sig = gpu.create_root_signature(&RootSignatureDesc::new(&params))?;
     let elements = [VertexElement::new(0, 0, 0, VertexFormat::Float32x2)];
     let targets = [RenderTargetState::new(Format::R8G8B8A8Unorm)];
     let pipeline = gpu.create_graphics_pipeline(&GraphicsPipelineDesc {
@@ -514,7 +509,7 @@ pub fn verify(host: &VkHost) -> Result<String> {
     push[3] = T_WORD3_2D;
     push[8] = sampler_slot;
     push[12] = uav_slot;
-    push[13] = FORMAT_R32_UINT << 20;
+    push[13] = STORAGE_IMAGE_FLAG | (FORMAT_R32_UINT << 20);
     push[15] = T_WORD3_2D;
     gpu.set_root_constants(list, RootConstants::new(0, &push))?;
     gpu.set_vertex_buffers(
@@ -634,6 +629,68 @@ pub fn verify(host: &VkHost) -> Result<String> {
     gpu.destroy_buffer(vbuf);
     gpu.destroy_graphics_pipeline(pipeline);
     gpu.destroy_root_signature(sig);
+    host.release_sampler_slot(sampler_slot);
 
     Ok("gfxstage PS WQM + narrowed EXEC + uniform image_store/image_atomic_umax PASS | cols 0..2 updated, cols 3..7 suppressed".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_block_member_types(words: &[u32]) -> Vec<u32> {
+        const OP_TYPE_INT: u32 = 21;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_TYPE_STRUCT: u32 = 30;
+        const OP_VARIABLE: u32 = 59;
+        const STORAGE_PUSH_CONSTANT: u32 = 9;
+
+        let insts = spirv_insts(words);
+        let mut int_widths = std::collections::HashMap::new();
+        let mut ptr_pointees = std::collections::HashMap::new();
+        let mut structs = std::collections::HashMap::new();
+        let mut push_vars = Vec::new();
+
+        for &(op, a) in &insts {
+            match op {
+                OP_TYPE_INT => {
+                    int_widths.insert(a[0], a[1]);
+                }
+                OP_TYPE_POINTER => {
+                    ptr_pointees.insert(a[0], (a[1], a[2]));
+                }
+                OP_TYPE_STRUCT => {
+                    structs.insert(a[0], a[1..].to_vec());
+                }
+                OP_VARIABLE if a.get(2) == Some(&STORAGE_PUSH_CONSTANT) => {
+                    push_vars.push(a[0]);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            push_vars.len(),
+            1,
+            "expected exactly one PushConstant block"
+        );
+        let (class, struct_ty) = ptr_pointees[&push_vars[0]];
+        assert_eq!(class, STORAGE_PUSH_CONSTANT);
+        structs[&struct_ty]
+            .iter()
+            .map(|&member_ty| {
+                *int_widths
+                    .get(&member_ty)
+                    .expect("push block member must be scalar u32")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wqmstore_shaders_match_root_signature_without_static_samplers() {
+        let vs = compile_vertex().expect("compile vertex");
+        let fs = compile_fragment().expect("compile fragment");
+        let expected = vec![32u32; 20];
+        assert_eq!(push_block_member_types(&vs.words), expected);
+        assert_eq!(push_block_member_types(&fs.words), expected);
+    }
 }
