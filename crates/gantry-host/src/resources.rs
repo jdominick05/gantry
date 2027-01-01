@@ -711,13 +711,14 @@ impl Block {
 
 /// Suballocating device-memory pool.
 ///
-/// Up to [`MAX_CACHED_EMPTY_BLOCKS`] empty blocks are retained per
+/// Up to `MAX_CACHED_EMPTY_BLOCKS` empty blocks are retained per
 /// `(MemoryKind, Placement, memory_type_index)` to avoid repeated driver
-/// allocate/free spikes. Cached empty blocks are trimmed automatically on OOM
-/// and freed when the allocator drops. It owns its device handle, so it can
-/// outlive any borrow of [`Context`](crate::context::Context) and be shared between threads.
-/// Callers using `Allocator` standalone must ensure the device is idle before
-/// dropping it.
+/// allocate/free spikes. Cached empty blocks are trimmed automatically on OOM,
+/// and `Drop` frees only empty blocks (non-empty blocks are left untouched so
+/// live handles are never freed out from under them). It owns its device
+/// handle, so it can outlive any borrow of [`Context`](crate::context::Context)
+/// and be shared between threads. Callers using `Allocator` standalone must
+/// ensure the device is idle and `Allocator` drops before `Context`.
 pub struct Allocator {
     device: Arc<ash::Device>,
     mem: vk::PhysicalDeviceMemoryProperties,
@@ -974,7 +975,7 @@ impl Allocator {
         })
     }
 
-    /// Return an allocation; up to [`MAX_CACHED_EMPTY_BLOCKS`] empty blocks per
+    /// Return an allocation; up to `MAX_CACHED_EMPTY_BLOCKS` empty blocks per
     /// `(MemoryKind, Placement, memory_type_index)` are retained for reuse.
     ///
     /// Blocks keep their index while any allocation is live, so the list never
@@ -1066,6 +1067,11 @@ impl Allocator {
         Some(meta)
     }
 
+    #[cfg(test)]
+    pub(crate) fn free_empty_blocks(&self) -> usize {
+        self.trim_empty_blocks(None)
+    }
+
     fn trim_empty_blocks(&self, only_type: Option<u32>) -> usize {
         let drained = {
             let mut blocks = self.blocks.lock().expect("allocator poisoned");
@@ -1149,9 +1155,13 @@ impl Drop for Allocator {
                 .unwrap_or_else(|poison| poison.into_inner()),
         );
         for block in blocks.into_iter().flatten() {
-            self.retired.free_block(block.memory.as_raw());
-            self.ledger.record_block_freed(block.kind, block.size);
-            self.release_block(block);
+            // Only release empty cached blocks; non-empty blocks may still be
+            // bound to live buffers/images on early error exits.
+            if block.is_empty() {
+                self.retired.free_block(block.memory.as_raw());
+                self.ledger.record_block_freed(block.kind, block.size);
+                self.release_block(block);
+            }
         }
     }
 }
