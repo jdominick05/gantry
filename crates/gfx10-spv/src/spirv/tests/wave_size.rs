@@ -66,6 +66,35 @@ fn count_op(words: &[u32], opcode: u32) -> usize {
         .count()
 }
 
+/// Count un-folded lane bit-tests `OpBitwiseAnd(word, lane_bit_mask)` where
+/// `lane_bit_mask` is the hoisted `1u32 << (lane_id & 31)`.
+fn count_lane_bit_tests(words: &[u32]) -> usize {
+    let insts = instructions(words);
+    let Some(lane_var) = subgroup_lane_variable(&insts) else {
+        return 0;
+    };
+    let lane_ids: Vec<u32> = insts
+        .iter()
+        .filter_map(|&(op, ops)| (op == OP_LOAD && ops[2] == lane_var).then(|| ops[1]))
+        .collect();
+    let lane_lows: Vec<u32> = insts
+        .iter()
+        .filter_map(|&(op, ops)| {
+            (op == OP_BITWISE_AND && lane_ids.contains(&ops[2])).then(|| ops[1])
+        })
+        .collect();
+    let masks: Vec<u32> = insts
+        .iter()
+        .filter_map(|&(op, ops)| {
+            (op == OP_SHIFT_LEFT_LOGICAL && lane_lows.contains(&ops[3])).then(|| ops[1])
+        })
+        .collect();
+    insts
+        .iter()
+        .filter(|&&(op, ops)| op == OP_BITWISE_AND && masks.contains(&ops[3]))
+        .count()
+}
+
 fn has_cap(words: &[u32], cap: u32) -> bool {
     instructions(words)
         .iter()
@@ -204,14 +233,14 @@ fn ballot_round_trip_folds_and_matches_reference_wave32_and_wave64() {
             },
             &module.words,
         );
-        // In wave32, `s_mov_b32 exec_lo, s2` emits 1 shift and `s_and_b64`
-        // reading `s[4:5]` emits 1 shift; the round-trip `s_mov_b64 exec, s[6:7]`
-        // folds directly to the ballot predicate (0 shifts).
-        // In wave64, `s_mov_b64 exec, s[2:3]` emits 1 shift, `s_and_b64` emits
-        // 1 shift, and `s_mov_b64 exec, s[6:7]` folds to 0 shifts.
-        let shr_count = count_op(&module.words, 194); // OpShiftRightLogical
+        // In wave32, `s_mov_b32 exec_lo, s2` emits 1 lane bit-test and
+        // `s_and_b64` reading `s[4:5]` emits 1 lane bit-test; the round-trip
+        // `s_mov_b64 exec, s[6:7]` folds directly to the ballot predicate (0).
+        // In wave64, `s_mov_b64 exec, s[2:3]` emits 1 lane bit-test, `s_and_b64`
+        // emits 1 lane bit-test, and `s_mov_b64 exec, s[6:7]` folds to 0.
+        let bit_tests = count_lane_bit_tests(&module.words);
         assert_eq!(
-            shr_count, 2,
+            bit_tests, 2,
             "wave64={wave64}: s_mov_b64 exec, s[6:7] must fold directly to ballot predicate"
         );
 
@@ -338,8 +367,8 @@ fn fragment_ballot_round_trip_excludes_helper_lanes() {
 
     let module = emit_fragment_wave(&words_u32, false, 4, HelperLanePolicy::Approximate);
     validate_vulkan_spirv("frag_ballot_fold_helper", &module.words);
-    // `s_mov_b64 exec, s[4:5]` folded cleanly (only the shift for `s[2:3]` remains).
-    assert_eq!(count_op(&module.words, 194), 1);
+    // `s_mov_b64 exec, s[4:5]` folded cleanly (only the bit-test for `s[2:3]` remains).
+    assert_eq!(count_lane_bit_tests(&module.words), 1);
 
     // Quad with lanes 0, 2 covered and lanes 1, 3 helpers (`helper_mask = 0b1010`),
     // `exclude_helpers_from_ballot_shuffle = false`, and `s[2:3] = 0b1111` (all true).
@@ -385,9 +414,9 @@ fn wave64_cross_half_int_half_bit_does_not_fold() {
     ];
     let module = emit_compute_wave(&words, true, 4);
     validate_vulkan_spirv("wave64_cross_half", &module.words);
-    // Cross-half `int_half_bit` MUST keep its shift (`OpShiftRightLogical`).
+    // Cross-half `int_half_bit` MUST keep its lane bit-test (`word & lane_bit_mask`).
     assert!(
-        count_op(&module.words, 194) >= 1,
+        count_lane_bit_tests(&module.words) >= 1,
         "wave64 cross-half int_half_bit must not fold"
     );
 }

@@ -1604,6 +1604,12 @@ pub(super) fn prepare_stage(
         }
         uses_lane_id |= split_wave64_exec;
     }
+    if uses_lane_id {
+        u32_bits.push(SHIFT_MASK);
+        if program.wave64 {
+            u32_bits.push(32);
+        }
+    }
     let has_fragment_fi0_cross_lane =
         program_has_fi0_dpp_exempt(program, |bi, ii| wave_reduce.is_absorbed(bi, ii))
             || permlane_ballots

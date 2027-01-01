@@ -5847,3 +5847,86 @@ fn the_consecutive_split_demo_pair_carries_sixteen_halves() {
         assert_eq!(colours[&(30, 3)], second[..], "target 3 triangle {t}");
     }
 }
+
+#[test]
+fn multi_wave_lane_local_mesh_hoists_masked_lane_id_and_bit_mask() {
+    // Multi-wave (group_size = 64, wave = 32) lane-local mesh shader with a
+    // join block. The entry block must hoist LocalInvocationIndex once and
+    // mask it by 31 (mesh lane_mask()), and leave lane_bit_mask un-emitted
+    // because no integer-pair bit-test runs.
+    let w = join_lds_words(false, 0, &write_own_slot(), 63, false);
+    let shape = lds_shape(64);
+    let module = emit_group(&w, false, io_of_wave, shape, "mesh_hoist_masked_lane_id");
+    validate_vulkan_spirv("mesh_hoist_masked_lane_id", &module.words);
+
+    let insts = instructions(&module.words);
+    let main_id = insts
+        .iter()
+        .find_map(|&(op, ops)| (op == OP_ENTRY_POINT).then(|| ops[1]))
+        .expect("entry point id");
+    let mut in_main = false;
+    let mut in_entry = false;
+    let mut entry_insts = Vec::new();
+    for &(op, ops) in &insts {
+        if op == OP_FUNCTION && ops.len() >= 4 && ops[1] == main_id {
+            in_main = true;
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        if op == OP_LABEL {
+            if in_entry {
+                break;
+            }
+            in_entry = true;
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if matches!(
+            op,
+            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_RETURN | OP_UNREACHABLE
+        ) {
+            break;
+        }
+        entry_insts.push((op, ops));
+    }
+
+    let u32_type = type_32(&insts, 21);
+    let c31 = constant_id(&insts, u32_type, 31);
+    let c1 = constant_id(&insts, u32_type, 1);
+    // Find LocalInvocationIndex variable (BuiltIn 29).
+    let local_idx_var = insts
+        .iter()
+        .find_map(|&(op, ops)| {
+            (op == OP_DECORATE && ops.len() >= 3 && ops[1] == 11 && ops[2] == 29).then(|| ops[0])
+        })
+        .expect("LocalInvocationIndex built-in");
+    let raw_lane_id = entry_insts
+        .iter()
+        .find_map(|&(op, ops)| (op == OP_LOAD && ops[2] == local_idx_var).then(|| ops[1]))
+        .expect("hoisted LocalInvocationIndex load in entry block");
+    let masked_lane_id = entry_insts
+        .iter()
+        .find_map(|&(op, ops)| {
+            (op == OP_BITWISE_AND && ops[2] == raw_lane_id && ops[3] == c31).then(|| ops[1])
+        })
+        .expect("hoisted lane_mask() reduction in entry block");
+    // No unused lane_bit_mask should be emitted when no integer bit-test runs.
+    assert!(
+        !insts.iter().any(|&(op, ops)| op == OP_SHIFT_LEFT_LOGICAL
+            && ops[2] == c1
+            && ops[3] == masked_lane_id),
+        "unused lane_bit_mask must not be emitted in mesh without bit-tests"
+    );
+    // `mesh_sendmsg` compares the hoisted masked lane id against 0.
+    assert!(
+        insts
+            .iter()
+            .any(|&(op, ops)| op == OP_I_EQUAL
+                && (ops[2] == masked_lane_id || ops[3] == masked_lane_id)),
+        "mesh_sendmsg reuses hoisted masked lane id"
+    );
+}

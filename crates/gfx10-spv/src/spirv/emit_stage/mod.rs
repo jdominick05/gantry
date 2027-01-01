@@ -645,6 +645,11 @@ pub(super) fn emit_stage_with_emit_options(
         uvec4_type: decls.uvec4_type,
         uvec4_zero: decls.uvec4_zero,
         subgroup_lane: decls.header.subgroup_lane,
+        hoisted_lane_id: std::cell::Cell::new(None),
+        hoisted_lane_low: std::cell::Cell::new(None),
+        hoisted_lane_bit_mask: std::cell::Cell::new(None),
+        hoisted_lane_is_hi: std::cell::Cell::new(None),
+        hoisted_lane_ops: std::cell::RefCell::new(Vec::new()),
         helper_invocation: decls.header.helper_invocation,
         uses_exec: setup.uses_exec,
         all_active: &all_active,
@@ -711,6 +716,16 @@ pub(super) fn emit_stage_with_emit_options(
         emitter.emit_node(&mut writer, &mut defined, *node)?;
     }
     writer.op(OP_FUNCTION_END, &[]);
+    {
+        let lane_ops = emitter.hoisted_lane_ops.borrow();
+        if !lane_ops.is_empty() {
+            let after_id = emitter
+                .hoisted_lane_id
+                .get()
+                .expect("hoisted lane id for hoisted lane ops");
+            writer.splice_after_def(decls.header.main, after_id, &lane_ops);
+        }
+    }
 
     let uses_images = decls.image_ids.iter().any(Option::is_some);
     let uses_storage_images = decls.storage_ids.iter().any(Option::is_some)
@@ -973,6 +988,18 @@ pub(super) struct StageEmit<'a> {
     uvec4_zero: Option<u32>,
     /// `SubgroupLocalInvocationId`, when `v_mbcnt` needs the lane index.
     subgroup_lane: Option<u32>,
+    /// `SubgroupLocalInvocationId` (masked by `mesh.plan.lane_mask()` when
+    /// active), hoisted once into the entry block when `subgroup_lane` is set.
+    hoisted_lane_id: std::cell::Cell<Option<u32>>,
+    /// `hoisted_lane_id & 31`, lazily scheduled into the entry block.
+    hoisted_lane_low: std::cell::Cell<Option<u32>>,
+    /// `1u32 << (hoisted_lane_id & 31)`, lazily scheduled into the entry block.
+    hoisted_lane_bit_mask: std::cell::Cell<Option<u32>>,
+    /// `hoisted_lane_id >= 32` for wave64, lazily scheduled into the entry block.
+    hoisted_lane_is_hi: std::cell::Cell<Option<u32>>,
+    /// Entry-block instructions defining the hoisted lane-derived SSA values,
+    /// spliced immediately after `hoisted_lane_id` in `main`.
+    hoisted_lane_ops: std::cell::RefCell<Vec<(u32, Vec<u32>)>>,
     /// `HelperInvocation` (`Volatile`), when `Stage::Fragment` masks data ballots.
     helper_invocation: Option<u32>,
     push: u32,

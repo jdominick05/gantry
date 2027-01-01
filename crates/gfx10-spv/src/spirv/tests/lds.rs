@@ -978,8 +978,8 @@ fn lds_addtid_uses_m0_plus_four_lanes_and_requests_the_width() {
             .iter()
             .filter(|(op, operands)| *op == OP_LOAD && operands[2] == lane_variable)
             .count(),
-        2,
-        "each add-tid instruction loads the lane"
+        1,
+        "all add-tid instructions share one hoisted lane load"
     );
     let two = constant_id(&insts, u32_type, 2);
     let lane = insts
