@@ -1444,4 +1444,30 @@ pub trait HostGpu: Send + Sync {
     fn buffer_address_ranges(&self) -> crate::loss::BufferAddressRanges {
         crate::loss::BufferAddressRanges::default()
     }
+
+    // ── batched descriptor writes ────────────────────────────────────────────
+
+    /// Write multiple `(first, descriptors)` runs into `heap` in a single call.
+    ///
+    /// Hosts that override this method may amortise locking and timeline
+    /// polling across the batch and validate every run up front so a refusal
+    /// leaves the heap unchanged. Empty runs are skipped. The default forwards
+    /// each non-empty run sequentially to [`HostGpu::write_descriptors`],
+    /// stopping at the first error (earlier runs may already be applied).
+    ///
+    /// As with [`HostGpu::write_descriptors`], writes are not guaranteed
+    /// visible to the GPU until [`HostGpu::descriptors_written`] names the
+    /// changed ranges.
+    fn write_descriptor_runs(
+        &self,
+        heap: DescriptorHeapId,
+        runs: &[(u32, &[Descriptor])],
+    ) -> GpuResult<()> {
+        for &(first, descriptors) in runs {
+            if !descriptors.is_empty() {
+                self.write_descriptors(heap, first, descriptors)?;
+            }
+        }
+        Ok(())
+    }
 }

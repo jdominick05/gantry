@@ -615,6 +615,26 @@ fn every_default_answers_its_capability<H: HostGpu + ?Sized>(host: &H) {
             })
     );
 
+    // Batched descriptor writes: the default forwards each non-empty run to
+    // `write_descriptors`.
+    {
+        use gantry_host_api::descriptor::{BufferView, Descriptor};
+        let heap = host
+            .create_descriptor_heap(&DescriptorHeapDesc::new(
+                DescriptorKind::ShaderResourceView,
+                4,
+            ))
+            .unwrap();
+        let raw = [Descriptor::Buffer(BufferView::raw(address, 16))];
+        host.write_descriptor_runs(heap, &[(0, &[]), (1, &raw), (3, &[])])
+            .unwrap();
+        assert_eq!(
+            host.write_descriptor_runs(heap, &[(4, &raw)]),
+            Err(GpuError::OutOfRange)
+        );
+        host.destroy_descriptor_heap(heap);
+    }
+
     // A refused call recorded nothing and left the lists recording: all three
     // close and submit, and the host's required surface works as before.
     host.end_command_list(graphics).unwrap();
@@ -775,7 +795,7 @@ const FROZEN_REQUIRED: [&str; 63] = [
 /// The default methods, in declaration order. A new one is appended here and
 /// called in `every_default_answers_its_capability` in the same change
 /// (unless `MockHost` overrides it).
-const DEFAULTED: [&str; 59] = [
+const DEFAULTED: [&str; 60] = [
     "lost_device_report",
     "draw_indirect",
     "draw_indexed_indirect",
@@ -855,6 +875,8 @@ const DEFAULTED: [&str; 59] = [
     // Buffer address diagnostics, appended in declaration order.
     "buffer_address_generation",
     "buffer_address_ranges",
+    // Batched descriptor writes, appended in declaration order.
+    "write_descriptor_runs",
 ];
 
 /// Split the `HostGpu` trait's methods into (required, defaulted) by whether
@@ -1057,4 +1079,35 @@ fn host_memory_stats_totals_and_disjointness_rules() {
     // (suballocator blocks + dedicated/placed heaps) and NEVER includes
     // imported host memory or overlapping resource requirement sums.
     assert_eq!(stats.total_gpu_allocated_bytes(), 15_360 + 16_384);
+}
+
+#[test]
+fn mock_host_default_write_descriptor_runs_matches_sequential_writes() {
+    use gantry_host_api::descriptor::{BufferView, Descriptor};
+    use gantry_host_api::trace::RecordingHost;
+
+    let host = RecordingHost::new(Box::new(MockHost::new()));
+    let buf = host
+        .create_buffer(&BufferDesc::new(64, BufferUsage::STAGING))
+        .unwrap();
+    let addr = host.buffer_address(buf).unwrap();
+    let heap = host
+        .create_descriptor_heap(&DescriptorHeapDesc::new(
+            DescriptorKind::ShaderResourceView,
+            4,
+        ))
+        .unwrap();
+    let d1 = Descriptor::Buffer(BufferView::raw(addr, 16));
+    let d2 = Descriptor::Buffer(BufferView::raw(addr + 16, 16));
+
+    // Empty runs are ignored and non-empty runs apply in order.
+    host.write_descriptor_runs(heap, &[(0, &[]), (0, &[d1, d2]), (1, &[d1]), (99, &[])])
+        .unwrap();
+    // Out-of-range non-empty run propagates error.
+    assert_eq!(
+        host.write_descriptor_runs(heap, &[(3, &[d1, d2])]),
+        Err(GpuError::OutOfRange)
+    );
+    host.destroy_descriptor_heap(heap);
+    host.destroy_buffer(buf);
 }

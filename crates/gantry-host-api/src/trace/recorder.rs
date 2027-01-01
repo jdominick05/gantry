@@ -588,6 +588,15 @@ impl HostGpu for RecordingHost {
         self.inner.write_descriptors(heap, first, descriptors)
     }
 
+    fn write_descriptor_runs(
+        &self,
+        heap: DescriptorHeapId,
+        runs: &[(u32, &[Descriptor])],
+    ) -> GpuResult<()> {
+        self.outside("write_descriptor_runs");
+        self.inner.write_descriptor_runs(heap, runs)
+    }
+
     fn copy_descriptors(&self, copies: &[DescriptorCopy]) -> GpuResult<()> {
         self.outside("copy_descriptors");
         self.inner.copy_descriptors(copies)

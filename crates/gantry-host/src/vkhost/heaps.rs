@@ -524,6 +524,23 @@ pub(crate) fn check_write<B>(
     Ok(())
 }
 
+/// Run [`check_write`] for every run in `runs` before anything changes. When
+/// `check_empty` is `false`, empty runs are skipped.
+pub(crate) fn check_write_runs<B>(
+    heap: &Heap<B>,
+    runs: &[(u32, &[Descriptor])],
+    check_empty: bool,
+    view: impl Fn(TextureViewId) -> GpuResult<(TextureUsage, Format, TextureAspect)>,
+) -> GpuResult<()> {
+    for &(first, descriptors) in runs {
+        if !check_empty && descriptors.is_empty() {
+            continue;
+        }
+        check_write(heap, first, descriptors, &view)?;
+    }
+    Ok(())
+}
+
 /// `MockHost`'s `copy_descriptors` rows, for every copy before any is
 /// applied, so a refused batch changes nothing: balanced lengths, the source
 /// heap and range, the destination heap and range, and equal kinds.
@@ -556,6 +573,7 @@ pub(crate) type RecordBlock = RwLock<Box<[Option<Record>]>>;
 
 /// The bytes of `records` as a heap of `stride` holds them, little-endian: each
 /// record's first `stride / 4` words, zero where a slot is unwritten.
+#[cfg(test)]
 pub(crate) fn record_bytes(stride: u32, records: &[Option<Record>]) -> Vec<u8> {
     let words = (stride / 4) as usize;
     records
@@ -666,23 +684,53 @@ impl<B> Heap<B> {
         })
     }
 
+    /// Store `records` from slot `first`, which the caller checked, invoking
+    /// `on_slot(slot, old)` for each written slot. Locks each record block
+    /// once per chunk and allocates nothing.
+    pub(crate) fn store_with(
+        &mut self,
+        first: u32,
+        records: impl IntoIterator<Item = Option<Record>>,
+        mut on_slot: impl FnMut(u32, Option<Record>),
+    ) {
+        let mut slot = first as usize;
+        let mut iter = records.into_iter();
+        while let Some(first_rec) = iter.next() {
+            let block_idx = slot / RECORD_BLOCK;
+            let block = self.records[block_idx]
+                .get_mut()
+                .unwrap_or_else(|p| p.into_inner());
+            let in_block = slot % RECORD_BLOCK;
+            let old = std::mem::replace(&mut block[in_block], first_rec);
+            on_slot(slot as u32, old);
+            slot += 1;
+            for idx in (in_block + 1)..block.len() {
+                let Some(record) = iter.next() else {
+                    return;
+                };
+                let old = std::mem::replace(&mut block[idx], record);
+                on_slot(slot as u32, old);
+                slot += 1;
+            }
+        }
+    }
+
     /// Store `records` from slot `first`, which the caller checked. An
     /// unwritten source slot leaves the destination unwritten (its bytes
     /// zero), as a copy of an unwritten slot does. Returns the written
     /// records this replaced, whose uses go.
+    #[cfg(test)]
     pub(crate) fn store(&mut self, first: u32, records: Vec<Option<Record>>) -> Vec<Record> {
         let mut replaced = Vec::new();
-        for (slot, record) in (first as usize..).zip(records) {
-            let block = self.records[slot / RECORD_BLOCK]
-                .get_mut()
-                .unwrap_or_else(|p| p.into_inner());
-            replaced.extend(std::mem::replace(&mut block[slot % RECORD_BLOCK], record));
-        }
+        self.store_with(first, records, |_, old| {
+            replaced.extend(old);
+        });
         replaced
     }
 
     /// The bytes of `count` slots from `first` as the memory holds them
     /// ([`record_bytes`]). `first * stride` is their offset.
+    #[cfg(test)]
     pub(crate) fn bytes(&self, first: u32, count: u32) -> Vec<u8> {
         record_bytes(self.stride(), &self.records(first, count))
     }
@@ -789,6 +837,8 @@ pub(crate) struct Destroyed<B> {
 pub(crate) struct Heaps<B> {
     heaps: Registry<DescriptorHeapTag, Heap<B>>,
     retired: Vec<(u64, B)>,
+    /// Minimum timeline value present in `retired`, or `u64::MAX` when empty.
+    retired_min: u64,
 }
 
 impl<B> Heaps<B> {
@@ -796,6 +846,7 @@ impl<B> Heaps<B> {
         Self {
             heaps: Registry::new(),
             retired: Vec::new(),
+            retired_min: u64::MAX,
         }
     }
 
@@ -827,6 +878,9 @@ impl<B> Heaps<B> {
         let memory = match heap.memory {
             Some(memory) if last > completed => {
                 self.retired.push((last, memory));
+                if last < self.retired_min {
+                    self.retired_min = last;
+                }
                 None
             }
             memory => memory,
@@ -840,16 +894,27 @@ impl<B> Heaps<B> {
 
     /// Every retired memory whose submission is at or below `completed`.
     pub(crate) fn due(&mut self, completed: u64) -> Vec<B> {
-        let (due, keep): (Vec<_>, Vec<_>) = self
-            .retired
-            .drain(..)
-            .partition(|&(value, _)| value <= completed);
-        self.retired = keep;
-        due.into_iter().map(|(_, memory)| memory).collect()
+        if self.retired.is_empty() || self.retired_min > completed {
+            return Vec::new();
+        }
+        let mut due = Vec::new();
+        let mut next_min = u64::MAX;
+        let mut i = 0;
+        while i < self.retired.len() {
+            if self.retired[i].0 <= completed {
+                due.push(self.retired.swap_remove(i).1);
+            } else {
+                next_min = next_min.min(self.retired[i].0);
+                i += 1;
+            }
+        }
+        self.retired_min = next_min;
+        due
     }
 
     /// Every memory still held, live or retired, for the host's teardown.
     pub(crate) fn drain(&mut self) -> Vec<B> {
+        self.retired_min = u64::MAX;
         let mut all: Vec<B> = self.retired.drain(..).map(|(_, memory)| memory).collect();
         all.extend(self.heaps.drain().filter_map(|heap| heap.memory));
         all

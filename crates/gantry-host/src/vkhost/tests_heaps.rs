@@ -1960,3 +1960,513 @@ fn heap_has_non_buffer_detects_texture_and_sampler_records() {
     assert!(samp.has_non_buffer(1, 1));
     assert!(samp.has_non_buffer(0, 2));
 }
+
+#[test]
+fn write_records_to_ptr_matches_record_bytes_and_bounds() {
+    use super::heaps::{record_bytes, RECORD_BLOCK};
+    use super::records::write_records_to_ptr;
+
+    let view = TextureViewId::new(3, 1);
+    let view_records = vec![
+        None,
+        Some(v_sharp(0x2000, 64)),
+        Some(
+            counted_buffer_record(&BufferView::raw(0x4000, 128), 0xFFFF_8000_0000_1000, UAV)
+                .unwrap(),
+        ),
+        Some(texture_record(view, 9, 16, 8)),
+        None,
+    ];
+    let expected = record_bytes(VIEW_STRIDE, &view_records);
+    let total_slots = 12usize;
+    let first = 3u32;
+    let mut mem = vec![0xAAu8; total_slots * VIEW_STRIDE as usize];
+    let size = mem.len() as u64;
+    unsafe { write_records_to_ptr(mem.as_mut_ptr(), size, VIEW_STRIDE, first, &view_records) }
+        .unwrap();
+    let start = first as usize * VIEW_STRIDE as usize;
+    assert_eq!(&mem[..start], &vec![0xAAu8; start][..]);
+    assert_eq!(&mem[start..start + expected.len()], &expected[..]);
+    assert_eq!(
+        &mem[start + expected.len()..],
+        &vec![0xAAu8; mem.len() - start - expected.len()][..]
+    );
+
+    // Out-of-range write fails without mutating memory.
+    let snapshot = mem.clone();
+    assert_eq!(
+        unsafe { write_records_to_ptr(mem.as_mut_ptr(), size, VIEW_STRIDE, 10, &view_records) },
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(
+        unsafe {
+            write_records_to_ptr(mem.as_mut_ptr(), size, VIEW_STRIDE, u32::MAX, &view_records)
+        },
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(mem, snapshot);
+
+    // Empty write is a no-op even at the end of the buffer.
+    assert_eq!(
+        unsafe {
+            write_records_to_ptr(mem.as_mut_ptr(), size, VIEW_STRIDE, total_slots as u32, &[])
+        },
+        Ok(())
+    );
+
+    // Sampler stride (16 bytes).
+    let sampler_records = vec![
+        Some(sampler_record_for(4, &(&SamplerDesc::default()).into())),
+        None,
+        Some(sampler_record(7)),
+    ];
+    let expected_s = record_bytes(SAMPLER_STRIDE, &sampler_records);
+    let mut smem = vec![0x55u8; 6 * SAMPLER_STRIDE as usize];
+    let ssize = smem.len() as u64;
+    unsafe {
+        write_records_to_ptr(
+            smem.as_mut_ptr(),
+            ssize,
+            SAMPLER_STRIDE,
+            2,
+            &sampler_records,
+        )
+    }
+    .unwrap();
+    assert_eq!(&smem[..32], &[0x55u8; 32]);
+    assert_eq!(&smem[32..32 + expected_s.len()], &expected_s[..]);
+    assert_eq!(&smem[32 + expected_s.len()..], &[0x55u8; 16]);
+
+    // Sanity: record_block constant matches boundary used below.
+    assert_eq!(RECORD_BLOCK, 1024);
+}
+
+#[test]
+fn store_with_across_record_blocks_matches_store() {
+    use super::heaps::RECORD_BLOCK;
+
+    let count = (RECORD_BLOCK + 16) as u32;
+    let first = (RECORD_BLOCK - 4) as u32;
+    let mut via_store = heap(SRV, count, 0x10_0000);
+    let mut via_store_with = heap(SRV, count, 0x10_0000);
+
+    let initial = vec![
+        Some(v_sharp(0x1000, 16)),
+        None,
+        Some(texture_record(TextureViewId::new(1, 0), 2, 4, 4)),
+        Some(v_sharp(0x2000, 32)),
+        None,
+        Some(texture_record(TextureViewId::new(2, 0), 3, 8, 8)),
+        Some(v_sharp(0x3000, 48)),
+        None,
+    ];
+    let next = vec![
+        Some(v_sharp(0x4000, 64)),
+        Some(v_sharp(0x5000, 80)),
+        Some(v_sharp(0x6000, 96)),
+        None,
+        Some(texture_record(TextureViewId::new(4, 0), 5, 2, 2)),
+        Some(v_sharp(0x7000, 112)),
+        None,
+        Some(v_sharp(0x8000, 128)),
+    ];
+
+    assert_eq!(via_store.store(first, initial.clone()), vec![]);
+    let mut seen_init = Vec::new();
+    via_store_with.store_with(first, initial, |slot, old| seen_init.push((slot, old)));
+    assert_eq!(
+        seen_init,
+        (first..first + 8).map(|s| (s, None)).collect::<Vec<_>>()
+    );
+
+    let expected_replaced = via_store.store(first, next.clone());
+    let mut actual_replaced = Vec::new();
+    let mut seen_slots = Vec::new();
+    via_store_with.store_with(first, next, |slot, old| {
+        seen_slots.push(slot);
+        actual_replaced.extend(old);
+    });
+    assert_eq!(seen_slots, (first..first + 8).collect::<Vec<_>>());
+    assert_eq!(actual_replaced, expected_replaced);
+    assert_eq!(via_store_with.bytes(first, 8), via_store.bytes(first, 8));
+}
+
+#[test]
+fn check_write_runs_validates_all_runs_and_empty_policy() {
+    use super::heaps::check_write_runs;
+
+    let srv = heap(SRV, 4, 0x1000);
+    let buf = Descriptor::Buffer(BufferView::raw(0x2000, 16));
+    let unaligned = Descriptor::Buffer(BufferView::raw(0x2002, 16));
+    let sampler = Descriptor::Sampler(SamplerDesc::default());
+    let view = |_: TextureViewId| Err(GpuError::InvalidHandle);
+
+    // Empty runs are skipped when `check_empty` is false.
+    assert_eq!(
+        check_write_runs(&srv, &[(99, &[]), (1, &[buf])], false, view),
+        Ok(())
+    );
+    assert_eq!(
+        check_write_runs(&srv, &[(99, &[])], true, view),
+        Err(GpuError::OutOfRange)
+    );
+    // Out-of-range or invalid descriptor in a later run rejects the whole batch.
+    assert_eq!(
+        check_write_runs(&srv, &[(0, &[buf]), (3, &[buf, buf])], false, view),
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(
+        check_write_runs(&srv, &[(0, &[buf]), (2, &[unaligned])], false, view),
+        invalid("buffer view alignment")
+    );
+    assert_eq!(
+        check_write_runs(&srv, &[(0, &[buf]), (1, &[sampler])], false, view),
+        invalid("descriptor kind mismatch")
+    );
+}
+
+#[test]
+fn blocks_has_non_buffer_matches_records_across_blocks() {
+    use super::heaps::RECORD_BLOCK;
+
+    let mut heaps = Heaps::<&'static str>::new();
+    let id = heaps.insert(heap(SRV, (RECORD_BLOCK + 8) as u32, 0x1000));
+    let first = (RECORD_BLOCK - 2) as u32;
+    let range = DescriptorRange::new(id, first, 4);
+    {
+        let mut blocks = heaps.blocks(&[], &[range]).unwrap();
+        assert!(!blocks.has_non_buffer(&range));
+        let recs = [
+            Some(v_sharp(0x2000, 16)),
+            Some(v_sharp(0x3000, 16)),
+            Some(texture_record(TextureViewId::new(1, 0), 5, 4, 4)),
+            None,
+        ];
+        blocks.store(id, first, &recs);
+        assert!(blocks.has_non_buffer(&range));
+        assert!(!blocks.has_non_buffer(&DescriptorRange::new(id, first, 2)));
+        assert!(blocks.has_non_buffer(&DescriptorRange::new(id, first + 2, 1)));
+    }
+    // `store_with` notifies every slot across block boundaries.
+    let mut blocks = heaps.blocks(&[], &[range]).unwrap();
+    let mut overwritten = Vec::new();
+    let replacement = [
+        Some(v_sharp(0x4000, 16)),
+        None,
+        Some(v_sharp(0x5000, 16)),
+        Some(v_sharp(0x6000, 16)),
+    ];
+    blocks.store_with(id, first, &replacement, |slot, old| {
+        overwritten.push((slot, old.map(|r| r.names)));
+    });
+    assert_eq!(
+        overwritten,
+        vec![
+            (first, Some(Names::Buffer)),
+            (first + 1, Some(Names::Buffer)),
+            (first + 2, Some(Names::Texture(TextureViewId::new(1, 0)))),
+            (first + 3, None),
+        ]
+    );
+    assert!(!blocks.has_non_buffer(&range));
+}
+
+#[test]
+fn batched_descriptor_runs_match_sequential_memory_scrub_and_retirement() {
+    use super::heaps::check_write_runs;
+    use super::records::write_records_to_ptr;
+    use super::scrub::{HeapMemory, Scrub};
+
+    struct World {
+        heap: Heap<&'static str>,
+        heap_id: DescriptorHeapId,
+        memory: Vec<u8>,
+        scrub: Scrub,
+        slots: TextureSlots<u32>,
+    }
+
+    impl World {
+        fn new(kind: DescriptorKind, count: u32) -> Self {
+            let h = heap(kind, count, 0x10_0000);
+            let mem = vec![0u8; h.bytes_len() as usize];
+            Self {
+                heap: h,
+                heap_id: DescriptorHeapId::new(1, 0),
+                memory: mem,
+                scrub: Scrub::default(),
+                slots: TextureSlots::new(16),
+            }
+        }
+
+        fn apply_runs(
+            &mut self,
+            runs: &[(u32, &[Descriptor])],
+            last: u64,
+            completed: u64,
+            sampler_map: &HashMap<u32, u32>,
+        ) -> GpuResult<()> {
+            let view_meta = |_: TextureViewId| {
+                Ok((
+                    TextureUsage {
+                        sampled: true,
+                        unordered_access: true,
+                        ..TextureUsage::NONE
+                    },
+                    Format::R8G8B8A8Unorm,
+                    TextureAspect::Color,
+                ))
+            };
+            check_write_runs(&self.heap, runs, false, view_meta)?;
+            let mut materialized: Vec<(u32, Vec<Option<Record>>, Vec<Option<SetSlot>>)> =
+                Vec::new();
+            for &(first, descs) in runs {
+                if descs.is_empty() {
+                    continue;
+                }
+                let mut recs = Vec::with_capacity(descs.len());
+                let mut named = Vec::with_capacity(descs.len());
+                for desc in descs {
+                    match desc {
+                        Descriptor::Buffer(v) => {
+                            recs.push(Some(buffer_record(v, self.heap.desc.kind)?));
+                            named.push(None);
+                        }
+                        Descriptor::CountedBuffer {
+                            view,
+                            counter_address,
+                        } => {
+                            recs.push(Some(counted_buffer_record(
+                                view,
+                                *counter_address,
+                                self.heap.desc.kind,
+                            )?));
+                            named.push(None);
+                        }
+                        Descriptor::Texture(view) => {
+                            let slot = view.index() + 1;
+                            recs.push(Some(texture_record(*view, slot, 4, 4)));
+                            named.push(Some(SetSlot::Image(slot)));
+                        }
+                        Descriptor::StorageTexture(view) => {
+                            let slot = view.index() + 1;
+                            recs.push(Some(texture_record(*view, slot, 4, 4)));
+                            named.push(Some(SetSlot::StorageImage(slot)));
+                        }
+                        Descriptor::Sampler(s) => {
+                            let key = (s.min_lod * 100.0) as u32;
+                            let payload = *sampler_map.get(&key).unwrap_or(&key);
+                            let slot = self.slots.acquire_sampler(
+                                s,
+                                completed,
+                                |_| {},
+                                |_| Ok(payload),
+                            )?;
+                            recs.push(Some(sampler_record_for(slot, &s.into())));
+                            named.push(None);
+                        }
+                        _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
+                    }
+                }
+                materialized.push((first, recs, named));
+            }
+            let stride = self.heap.stride();
+            let base = self.memory.as_mut_ptr();
+            let size = self.memory.len() as u64;
+            let hm = unsafe { HeapMemory::new(base, size, stride) };
+            let mut replaced_samplers = Vec::new();
+            for (first, recs, named) in materialized {
+                unsafe { write_records_to_ptr(base, size, stride, first, &recs) }?;
+                self.heap.store_with(first, recs, |slot, old| {
+                    let old_tex = if let Some(old) = old {
+                        if let Some(s) = old.sampler_slot() {
+                            replaced_samplers.push(s);
+                        }
+                        matches!(old.names, Names::Texture(_))
+                    } else {
+                        false
+                    };
+                    let new_slot = named[(slot - first) as usize];
+                    if old_tex || new_slot.is_some() {
+                        self.scrub.set(self.heap_id, slot, new_slot, Some(hm));
+                    }
+                });
+            }
+            for s in replaced_samplers {
+                self.slots.retire(last, SetSlot::Record(s));
+            }
+            let _ = self.slots.due(completed);
+            Ok(())
+        }
+    }
+
+    let buf_a = Descriptor::Buffer(BufferView::raw(0x2000, 64));
+    let buf_b = Descriptor::Buffer(BufferView::raw(0x3000, 128));
+    let counted = Descriptor::CountedBuffer {
+        view: BufferView::raw(0x4000, 32),
+        counter_address: 0x5000,
+    };
+    let tex_1 = Descriptor::Texture(TextureViewId::new(1, 0));
+    let tex_2 = Descriptor::StorageTexture(TextureViewId::new(2, 0));
+    let runs: &[(u32, &[Descriptor])] = &[
+        (0, &[]),
+        (1, &[buf_a, tex_1]),
+        (3, &[counted, tex_2]),
+        (2, &[buf_b]), // overwrites tex_1 -> must drop scrub entry for slot 2!
+        (5, &[]),
+        (6, &[tex_1, buf_a]),
+    ];
+
+    let mut seq = World::new(UAV, 8);
+    let mut batched = World::new(UAV, 8);
+    let empty_map = HashMap::new();
+    for run in runs {
+        seq.apply_runs(std::slice::from_ref(run), 10, 0, &empty_map)
+            .unwrap();
+    }
+    batched.apply_runs(runs, 10, 0, &empty_map).unwrap();
+    assert_eq!(batched.memory, seq.memory);
+    for slot in 0..8 {
+        assert_eq!(batched.heap.record(slot), seq.heap.record(slot));
+        assert_eq!(
+            batched.scrub.slot_of(batched.heap_id, slot),
+            seq.scrub.slot_of(seq.heap_id, slot)
+        );
+    }
+
+    // Atomic error: a bad descriptor in a later run must leave earlier slots unchanged.
+    let before_mem = batched.memory.clone();
+    let before_records: Vec<_> = (0..8).map(|s| batched.heap.record(s)).collect();
+    let before_scrub: Vec<_> = (0..8)
+        .map(|s| batched.scrub.slot_of(batched.heap_id, s))
+        .collect();
+    let bad = Descriptor::Buffer(BufferView::raw(0x2002, 16));
+    assert_eq!(
+        batched.apply_runs(&[(0, &[buf_a]), (7, &[bad])], 11, 0, &empty_map),
+        invalid("buffer view alignment")
+    );
+    assert_eq!(
+        batched.apply_runs(&[(0, &[buf_a]), (7, &[buf_a, buf_b])], 11, 0, &empty_map),
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(batched.memory, before_mem);
+    assert_eq!(
+        (0..8).map(|s| batched.heap.record(s)).collect::<Vec<_>>(),
+        before_records
+    );
+    assert_eq!(
+        (0..8)
+            .map(|s| batched.scrub.slot_of(batched.heap_id, s))
+            .collect::<Vec<_>>(),
+        before_scrub
+    );
+
+    // Sampler heap: batched vs sequential retirement parity.
+    let s1 = Descriptor::Sampler(SamplerDesc {
+        min_lod: 1.0,
+        ..SamplerDesc::default()
+    });
+    let s2 = Descriptor::Sampler(SamplerDesc {
+        min_lod: 2.0,
+        ..SamplerDesc::default()
+    });
+    let mut seq_s = World::new(SAMPLER, 4);
+    let mut bat_s = World::new(SAMPLER, 4);
+    let s_init: &[(u32, &[Descriptor])] = &[(0, &[s1, s2])];
+    let s_overwrite: &[(u32, &[Descriptor])] = &[(0, &[s2]), (1, &[s1])];
+    for run in s_init.iter().chain(s_overwrite.iter()) {
+        seq_s
+            .apply_runs(std::slice::from_ref(run), 5, 0, &empty_map)
+            .unwrap();
+    }
+    bat_s.apply_runs(s_init, 5, 0, &empty_map).unwrap();
+    bat_s.apply_runs(s_overwrite, 5, 0, &empty_map).unwrap();
+    assert_eq!(bat_s.memory, seq_s.memory);
+    assert_eq!(bat_s.slots.due(4), seq_s.slots.due(4));
+    assert_eq!(bat_s.slots.due(5), seq_s.slots.due(5));
+}
+
+#[test]
+fn retired_due_fast_path_and_non_monotonic_order() {
+    use super::roots::{RetiredRoot, Roots};
+
+    // TextureSlots: non-monotonic retirement values preserve FIFO order of freed slots.
+    let mut slots: TextureSlots<u32> = TextureSlots::new(8);
+    assert!(slots.due(0).is_empty());
+    let mut imgs = Vec::new();
+    for _ in 0..4 {
+        imgs.push(slots.acquire_image(0, |_| {}, |_| Ok(())).unwrap());
+    }
+    assert!(slots.retire(10, SetSlot::Image(imgs[0])));
+    assert!(slots.retire(3, SetSlot::Image(imgs[1])));
+    assert!(slots.retire(7, SetSlot::Image(imgs[2])));
+    assert!(slots.retire(3, SetSlot::Image(imgs[3])));
+
+    // Fast path: nothing due below min (3).
+    assert!(slots.due(2).is_empty());
+    assert!(slots.take_freed().is_empty());
+
+    // Mature value 3 -> frees imgs[1], imgs[3] in FIFO order; next min is 7.
+    assert!(slots.due(3).is_empty());
+    assert_eq!(
+        slots.take_freed(),
+        vec![SetSlot::Image(imgs[1]), SetSlot::Image(imgs[3])]
+    );
+    assert!(slots.due(6).is_empty());
+    assert!(slots.take_freed().is_empty());
+
+    // Mature value 7 -> frees imgs[2]; next min is 10.
+    assert!(slots.due(7).is_empty());
+    assert_eq!(slots.take_freed(), vec![SetSlot::Image(imgs[2])]);
+    assert!(slots.due(9).is_empty());
+    assert!(slots.take_freed().is_empty());
+
+    // Mature value 10 -> frees imgs[0].
+    assert!(slots.due(10).is_empty());
+    assert_eq!(slots.take_freed(), vec![SetSlot::Image(imgs[0])]);
+    assert!(!slots.has_retired());
+
+    // Heaps: non-monotonic retirement values.
+    let mut heaps = Heaps::<&'static str>::new();
+    let h1 = heaps.insert(Heap::new(DescriptorHeapDesc::new(SRV, 1), Some("a"), 0));
+    let h2 = heaps.insert(Heap::new(DescriptorHeapDesc::new(SRV, 1), Some("b"), 0));
+    let h3 = heaps.insert(Heap::new(DescriptorHeapDesc::new(SRV, 1), Some("c"), 0));
+    assert_eq!(heaps.destroy(h1, 10, 0).unwrap().memory, None);
+    assert_eq!(heaps.destroy(h2, 3, 0).unwrap().memory, None);
+    assert_eq!(heaps.destroy(h3, 7, 0).unwrap().memory, None);
+    assert!(heaps.due(2).is_empty());
+    assert_eq!(heaps.due(3), vec!["b"]);
+    assert!(heaps.due(6).is_empty());
+    assert_eq!(heaps.due(7), vec!["c"]);
+    assert!(heaps.due(9).is_empty());
+    assert_eq!(heaps.due(10), vec!["a"]);
+    assert!(!heaps.has_retired());
+
+    // Roots: non-monotonic retirement values.
+    let mut roots = Roots::<&'static str, &'static str>::new();
+    let layout = std::sync::Arc::new(root_layout(&RootSignatureDesc::new(&[]), 32).unwrap());
+    let s1 = roots.signatures.insert(super::roots::Signature {
+        layout: layout.clone(),
+        payload: "s1",
+        sampler_table: 0,
+    });
+    let s2 = roots.signatures.insert(super::roots::Signature {
+        layout: layout.clone(),
+        payload: "s2",
+        sampler_table: 0,
+    });
+    let s3 = roots.signatures.insert(super::roots::Signature {
+        layout,
+        payload: "s3",
+        sampler_table: 0,
+    });
+    assert_eq!(roots.destroy_signature(s1, 10, 0), None);
+    assert_eq!(roots.destroy_signature(s2, 3, 0), None);
+    assert_eq!(roots.destroy_signature(s3, 7, 0), None);
+    assert!(roots.due(2).is_empty());
+    assert_eq!(roots.due(3), vec![RetiredRoot::Signature("s2")]);
+    assert!(roots.due(6).is_empty());
+    assert_eq!(roots.due(7), vec![RetiredRoot::Signature("s3")]);
+    assert!(roots.due(9).is_empty());
+    assert_eq!(roots.due(10), vec![RetiredRoot::Signature("s1")]);
+    assert!(!roots.has_retired());
+}

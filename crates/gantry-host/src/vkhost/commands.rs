@@ -32,7 +32,7 @@
 //! and the viewport, scissor, vertex and index bindings. A pass records its
 //! attachment views as used, and a draw the buffers it binds.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +71,7 @@ impl Hasher for FxHasher {
 }
 
 pub(crate) type FastSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use gantry_host_api::command::{
     Barrier, BarrierTarget, BufferCopy, BufferFill, CommandListKind, SubmitDesc,
