@@ -339,6 +339,27 @@ impl Writer {
         }
     }
 
+    pub(super) fn scratch_from(next_id: u32) -> Self {
+        Self {
+            words: Vec::new(),
+            next_id,
+            branch_preds: None,
+        }
+    }
+
+    pub(super) fn next_id(&self) -> u32 {
+        self.next_id
+    }
+
+    pub(super) fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    pub(super) fn append_raw(&mut self, words: &[u32], next_id: u32) {
+        self.words.extend_from_slice(words);
+        self.next_id = next_id;
+    }
+
     pub(super) fn enable_branch_preds(&mut self) {
         self.branch_preds = Some(BranchPreds::default());
     }

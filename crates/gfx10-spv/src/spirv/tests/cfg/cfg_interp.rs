@@ -378,6 +378,16 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                         let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
                         locals.insert(a[1], Val::Bits(sum & mask, w));
                     }
+                    130 => {
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("isub")
+                        };
+                        let diff = get(&locals, a[2])
+                            .u64()
+                            .wrapping_sub(get(&locals, a[3]).u64());
+                        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                        locals.insert(a[1], Val::Bits(diff & mask, w));
+                    }
                     132 => {
                         let Type::Int(w) = types[&a[0]] else {
                             panic!("imul")
@@ -476,6 +486,15 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                             Val::Bits(get(&locals, a[2]).u64() | get(&locals, a[3]).u64(), w),
                         );
                     }
+                    198 => {
+                        let Type::Int(w) = types[&a[0]] else {
+                            panic!("xor")
+                        };
+                        locals.insert(
+                            a[1],
+                            Val::Bits(get(&locals, a[2]).u64() ^ get(&locals, a[3]).u64(), w),
+                        );
+                    }
                     199 => {
                         let Type::Int(w) = types[&a[0]] else {
                             panic!("and")
@@ -485,6 +504,7 @@ pub(super) fn run(words: &[u32], env: &mut Env) {
                             Val::Bits(get(&locals, a[2]).u64() & get(&locals, a[3]).u64(), w),
                         );
                     }
+                    224 => {}
                     335 => {
                         let pred = get(&locals, a[3]).bool();
                         locals.insert(a[1], Val::Bool(pred && env.ballot_bits != 0));

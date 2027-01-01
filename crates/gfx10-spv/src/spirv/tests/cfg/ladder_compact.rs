@@ -526,8 +526,8 @@ fn large_linear_ladder_64_steps_with_empty_and_skip_ahead_matches_model() {
         "large linear ladder must emit 0 OpSwitch, got {switches}"
     );
     assert!(
-        sel_merges > 0 && sel_merges < STAGES,
-        "expected empty-step folding to reduce OpSelectionMerge below {STAGES}, got {sel_merges}"
+        sel_merges < STAGES,
+        "expected empty-step folding and predication to reduce OpSelectionMerge below {STAGES}, got {sel_merges}"
     );
     assert_eq!(
         fn_var_and_ptr_counts(&module.words),
@@ -660,8 +660,8 @@ fn large_linear_ladder_160_steps_with_live_values_and_skip_ahead_matches_model()
         "large linear ladder must emit 0 OpSwitch, got {switches}"
     );
     assert!(
-        sel_merges > 0 && sel_merges < STAGES,
-        "expected empty-step folding to reduce OpSelectionMerge below {STAGES}, got {sel_merges}"
+        sel_merges < STAGES,
+        "expected empty-step folding and predication to reduce OpSelectionMerge below {STAGES}, got {sel_merges}"
     );
     assert_eq!(
         fn_var_and_ptr_counts(&module.words),
@@ -1073,4 +1073,580 @@ fn linear_ladder_multi_acc_phis_are_deterministic() {
     assert_eq!(run_cfg_shader(&module, 20, 2), Some(10 + 20 + 30 + 40 + 5));
     assert_eq!(run_cfg_shader(&module, 20, 3), Some(11 + 22 + 33 + 44 + 5));
     assert_eq!(run_cfg_shader(&module, 99, 0), Some(63));
+}
+
+fn count_main_op(words: &[u32], target_op: u32) -> usize {
+    let insts = instructions(words);
+    let main = insts
+        .iter()
+        .rposition(|(op, _)| *op == OP_FUNCTION)
+        .expect("main function");
+    insts[main..]
+        .iter()
+        .filter(|&&(op, _)| op == target_op)
+        .count()
+}
+
+fn s_getpc_b64(dst_lo: u8) -> u32 {
+    0xBE80_1F00 | ((dst_lo as u32) << 16)
+}
+
+fn s_setpc_b64(src_lo: u8) -> u32 {
+    0xBE80_2000 | (src_lo as u32)
+}
+
+fn s_addc_u32_imm(dst: u8, src: u8, imm: u8) -> u32 {
+    0x8200_0000 | ((dst as u32) << 16) | ((128 + imm as u32) << 8) | (src as u32)
+}
+
+fn s_sub_u32_imm(dst: u8, src: u8, imm: u8) -> u32 {
+    0x8080_0000 | ((dst as u32) << 16) | ((128 + imm as u32) << 8) | (src as u32)
+}
+
+fn s_and_b32_imm(dst: u8, src: u8, imm: u8) -> u32 {
+    0x8700_0000 | ((dst as u32) << 16) | ((128 + imm as u32) << 8) | (src as u32)
+}
+
+fn s_or_b32_imm(dst: u8, src: u8, imm: u8) -> u32 {
+    0x8800_0000 | ((dst as u32) << 16) | ((128 + imm as u32) << 8) | (src as u32)
+}
+
+fn s_xor_b32_imm(dst: u8, src: u8, imm: u8) -> u32 {
+    0x8900_0000 | ((dst as u32) << 16) | ((128 + imm as u32) << 8) | (src as u32)
+}
+
+fn s_lshl_b32_imm(dst: u8, src: u8, imm: u8) -> u32 {
+    0x8F00_0000 | ((dst as u32) << 16) | ((128 + imm as u32) << 8) | (src as u32)
+}
+
+fn s_add_u32_lit(dst: u8, src: u8, lit: u32) -> [u32; 2] {
+    [0x8000_FF00 | ((dst as u32) << 16) | (src as u32), lit]
+}
+
+#[test]
+fn dead_only_jump_steps_fold_with_getpc_and_setpc() {
+    // Part A: dead `s_getpc_b64 + s_add_u32 + s_addc_u32` before `s_branch`.
+    //   B0: s5 = 11; if (s0 == 0) goto B1 else goto D1
+    //   B1: if (s1 == 0) goto M else goto T
+    //   D1: s_getpc_b64 s[8:9]; s_add_u32 s8, s8, 12; s_addc_u32 s9, s9, 0; s_branch T
+    //   T:  s5 = 42
+    //   M:  store s5; end
+    let words_branch = [
+        s_mov_imm(5, 11),        // 0
+        s_cmp_eq_imm(0, 0),      // 1
+        s_cbranch_scc0(3),       // 2 -> D1 (word 6)
+        s_cmp_eq_imm(1, 0),      // 3: B1
+        s_cbranch_scc1(7),       // 4 -> M (word 12)
+        s_branch(5),             // 5 -> T (word 11)
+        s_getpc_b64(8),          // 6: D1 (dead getpc chain)
+        s_add_u32_imm(8, 8, 12), // 7
+        s_addc_u32_imm(9, 9, 0), // 8
+        s_add_u32_imm(10, 0, 1), // 9 (dead, reads defined input s0)
+        s_branch(0),             // 10 -> T (word 11)
+        s_mov_imm(5, 42),        // 11: T
+        0x7E00_0205,             // 12: M: store s5
+        0x7E02_0280,             // 13
+        0xDC70_8000,             // 14
+        0x0002_0001,             // 15
+        S_ENDPGM,                // 16
+    ];
+    let prog_b = build(&words_branch, false);
+    let plan_b = crate::cfg::plan(&prog_b).expect("structured");
+    assert_eq!(plan_b.ladders.len(), 1);
+    let mod_b = emit_split("ladder_dead_only_getpc_branch", &prog_b);
+    assert_spirv_dominance_and_structure(&mod_b.words, "ladder_dead_only_getpc_branch");
+    assert_eq!(fn_var_and_ptr_counts(&mod_b.words), (0, 0));
+    assert_eq!(count_main_op(&mod_b.words, OP_LOOP_MERGE), 0);
+    assert_eq!(
+        count_main_op(&mod_b.words, OP_SELECTION_MERGE),
+        0,
+        "dead-only getpc jump step + pure steps should leave 0 OpSelectionMerge"
+    );
+    for s0 in 0..3 {
+        for s1 in 0..3 {
+            let expected = if s0 == 0 && s1 == 0 { 11 } else { 42 };
+            assert_eq!(
+                run_cfg_shader(&mod_b, s0, s1),
+                Some(expected),
+                "branch s0={s0} s1={s1}"
+            );
+        }
+    }
+
+    // Part B: resolved far-jump trampoline `s_getpc_b64 + s_add_u32 + s_addc_u32 + s_setpc_b64`.
+    let mut words_setpc = vec![
+        s_mov_imm(5, 17),        // 0
+        s_cmp_eq_imm(0, 0),      // 1
+        s_cbranch_scc0(3),       // 2 -> D1 (word 6)
+        s_cmp_eq_imm(1, 0),      // 3: B1
+        0,                       // 4 -> M (patched)
+        0,                       // 5 -> T (patched)
+        s_getpc_b64(8),          // 6: D1: pc4 = 7 * 4 = 28
+        0,                       // 7: s_add_u32 s8, s8, lit (patched)
+        0,                       // 8: lit (patched)
+        s_addc_u32_imm(9, 9, 0), // 9
+        s_setpc_b64(8),          // 10 -> T
+    ];
+    let t_pc = words_setpc.len(); // 11
+    words_setpc.push(s_mov_imm(5, 55)); // 11: T
+    let m_pc = words_setpc.len(); // 12
+    words_setpc.extend(STORE_S5);
+    words_setpc.push(S_ENDPGM);
+    words_setpc[4] = s_cbranch_scc1((m_pc as isize - 5) as i16);
+    words_setpc[5] = s_branch((t_pc as isize - 6) as i16);
+    let delta = ((t_pc - 7) * 4) as u32;
+    let [add_op, add_lit] = s_add_u32_lit(8, 8, delta);
+    words_setpc[7] = add_op;
+    words_setpc[8] = add_lit;
+
+    let prog_s = build(&words_setpc, false);
+    let plan_s = crate::cfg::plan(&prog_s).expect("structured");
+    assert_eq!(plan_s.ladders.len(), 1);
+    let mod_s = emit_split("ladder_dead_only_setpc", &prog_s);
+    assert_spirv_dominance_and_structure(&mod_s.words, "ladder_dead_only_setpc");
+    assert_eq!(fn_var_and_ptr_counts(&mod_s.words), (0, 0));
+    assert_eq!(count_main_op(&mod_s.words, OP_LOOP_MERGE), 0);
+    assert_eq!(
+        count_main_op(&mod_s.words, OP_SELECTION_MERGE),
+        0,
+        "resolved s_setpc_b64 jump step should fold away cleanly"
+    );
+    for s0 in 0..3 {
+        for s1 in 0..3 {
+            let expected = if s0 == 0 && s1 == 0 { 17 } else { 55 };
+            assert_eq!(
+                run_cfg_shader(&mod_s, s0, s1),
+                Some(expected),
+                "setpc s0={s0} s1={s1}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pure_alu_linear_ladder_predication_reduces_blocks_and_matches_model() {
+    // Pure-ALU ladder exercising:
+    //   - `Exit::Jump` pure-ALU step
+    //   - `Exit::Branch` with both `s_cbranch_scc0` and `s_cbranch_scc1`
+    //   - multiple phis (`s4`, `s5`)
+    //   - `step_defined_live_after` value (`s6`) read in a later step AND at exit
+    //   - pure integer/bitwise ops (`add`, `sub`, `and`, `or`, `xor`, `lshl`, `cselect`)
+    let mut words = Vec::new();
+    // b0: s4 = s1 + 1; s6 = s1 ^ 3; if (s0 == 0) goto S1 else goto S2
+    words.push(s_add_u32_imm(4, 1, 1));
+    words.push(s_xor_b32_imm(6, 1, 3));
+    words.push(s_cmp_eq_imm(0, 0));
+    let b0_br = words.len();
+    words.push(0); // -> S2 (scc0)
+
+    // S1: s4 = s4 + 5; s6 = (s6 << 1) | 1; if (s0 != 0) goto S3 (scc1) else goto S2
+    let _s1_pc = words.len();
+    words.push(s_add_u32_imm(4, 4, 5));
+    words.push(s_lshl_b32_imm(6, 6, 1));
+    words.push(s_or_b32_imm(6, 6, 1));
+    words.push(s_cmp_eq_imm(1, 0));
+    let s1_br = words.len();
+    words.push(0); // -> S3 (scc1)
+
+    // S2: s4 = (s4 - 1) & 15; s5 = s4 + s6; if (s1 == 2) goto EXIT (scc1) else goto S3
+    let s2_pc = words.len();
+    words.push(s_sub_u32_imm(4, 4, 1));
+    words.push(s_and_b32_imm(4, 4, 15));
+    words.push(0x8005_0604); // s_add_u32 s5, s4, s6
+    words.push(s_cmp_eq_imm(1, 2));
+    let s2_br = words.len();
+    words.push(0); // -> EXIT (scc1)
+
+    // S3 (Jump): s4 = s4 ^ 7; s5 = s4 + s6; goto EXIT
+    let s3_pc = words.len();
+    words.push(s_xor_b32_imm(4, 4, 7));
+    words.push(0x8005_0604); // s_add_u32 s5, s4, s6
+    let s3_br = words.len();
+    words.push(0); // -> EXIT
+
+    // EXIT: store s5; end
+    let exit_pc = words.len();
+    words.extend(STORE_S5);
+    words.push(S_ENDPGM);
+
+    words[b0_br] = s_cbranch_scc0((s2_pc as isize - (b0_br + 1) as isize) as i16);
+    words[s1_br] = s_cbranch_scc1((s3_pc as isize - (s1_br + 1) as isize) as i16);
+    words[s2_br] = s_cbranch_scc1((exit_pc as isize - (s2_br + 1) as isize) as i16);
+    words[s3_br] = s_branch((exit_pc as isize - (s3_br + 1) as isize) as i16);
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("structured");
+    assert_eq!(plan.ladders.len(), 1, "expected ladder");
+    let module = emit_split("ladder_pure_alu_predicated", &program);
+    assert_spirv_dominance_and_structure(&module.words, "ladder_pure_alu_predicated");
+
+    let (labels, loops, switches, _, sel_merges) = main_cf_stats(&module.words);
+    assert_eq!(fn_var_and_ptr_counts(&module.words), (0, 0));
+    assert_eq!(loops, 0);
+    assert_eq!(switches, 0);
+    assert_eq!(
+        sel_merges, 0,
+        "all pure-ALU steps should be predicated (0 OpSelectionMerge)"
+    );
+    assert_eq!(
+        count_main_op(&module.words, OP_PHI),
+        0,
+        "fully predicated ladder should emit 0 OpPhi"
+    );
+    assert!(
+        labels <= 2,
+        "fully predicated single-exit ladder should collapse into <=2 blocks, got {labels}"
+    );
+
+    let model = |s0: u32, s1: u32| -> u32 {
+        let mut s4 = s1.wrapping_add(1);
+        let mut s6 = s1 ^ 3;
+        if s0 == 0 {
+            s4 = s4.wrapping_add(5);
+            s6 = (s6 << 1) | 1;
+            if s1 == 0 {
+                // S3
+                s4 ^= 7;
+                return s4.wrapping_add(s6);
+            }
+        }
+        // S2
+        s4 = s4.wrapping_sub(1) & 15;
+        let s5 = s4.wrapping_add(s6);
+        if s1 == 2 {
+            return s5;
+        }
+        // S3
+        s4 ^= 7;
+        s4.wrapping_add(s6)
+    };
+    for s0 in 0..3 {
+        for s1 in 0..6 {
+            assert_eq!(
+                run_cfg_shader(&module, s0, s1),
+                Some(model(s0, s1)),
+                "s0={s0} s1={s1}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pure_alu_multi_exit_ladder_predication_updates_selector_and_matches_model() {
+    // Loop whose body contains a pure-ALU ladder with two distinct exits
+    // leaving the loop to `E0` (s5 = s4 + 100) and `E1` (s5 = s4 + 200).
+    let mut words = Vec::new();
+    words.push(s_mov_imm(4, 0)); // 0: s4 = 0
+    // L: loop header
+    let l_pc = words.len();
+    words.push(s_add_u32_imm(4, 4, 1));
+    words.push(s_cmp_eq_imm(0, 0));
+    let b0_br = words.len();
+    words.push(0); // -> B2 (scc0)
+
+    // B1: s4 += 10; if (s1 == 1) goto E0 else goto B2
+    let b1_pc = words.len();
+    words.push(s_add_u32_imm(4, 4, 10));
+    words.push(s_cmp_eq_imm(1, 1));
+    let b1_br = words.len();
+    words.push(0); // -> E0
+
+    // B2: s4 += 20; if (s1 == 2) goto E1 else goto B3
+    let b2_pc = words.len();
+    words.push(s_add_u32_imm(4, 4, 20));
+    words.push(s_cmp_eq_imm(1, 2));
+    let b2_br = words.len();
+    words.push(0); // -> E1
+
+    // B3: if (s0 == 9) goto L else goto E0
+    let _b3_pc = words.len();
+    words.push(s_cmp_eq_imm(0, 9)); // false unless s0 == 9
+    let b3_br = words.len();
+    words.push(0); // -> L (scc1)
+    let b3_fall = words.len();
+    words.push(0); // -> E0
+
+    // E0: s5 = s4 + 100; goto M
+    let e0_pc = words.len();
+    words.extend(s_add_u32_lit(5, 4, 100));
+    let e0_br = words.len();
+    words.push(0); // -> M
+
+    // E1: s5 = s4 + 200; goto M
+    let e1_pc = words.len();
+    words.extend(s_add_u32_lit(5, 4, 200));
+    let e1_br = words.len();
+    words.push(0); // -> M
+
+    // M: store s5; end
+    let m_pc = words.len();
+    words.extend(STORE_S5);
+    words.push(S_ENDPGM);
+
+    words[b0_br] = s_cbranch_scc0((b2_pc as isize - (b0_br + 1) as isize) as i16);
+    words[b1_br] = s_cbranch_scc1((e0_pc as isize - (b1_br + 1) as isize) as i16);
+    words[b2_br] = s_cbranch_scc1((e1_pc as isize - (b2_br + 1) as isize) as i16);
+    words[b3_br] = s_cbranch_scc1((l_pc as isize - (b3_br + 1) as isize) as i16);
+    words[b3_fall] = s_branch((e0_pc as isize - (b3_fall + 1) as isize) as i16);
+    words[e0_br] = s_branch((m_pc as isize - (e0_br + 1) as isize) as i16);
+    words[e1_br] = s_branch((m_pc as isize - (e1_br + 1) as isize) as i16);
+    let _ = b1_pc;
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("structured");
+    assert!(!plan.ladders.is_empty(), "expected multi-exit ladder");
+    let module = emit_split("ladder_pure_alu_multi_exit", &program);
+    assert_spirv_dominance_and_structure(&module.words, "ladder_pure_alu_multi_exit");
+    assert_eq!(fn_var_and_ptr_counts(&module.words), (0, 0));
+
+    // Only the multi-exit dispatch / loop merge should remain, NOT per-step OpSelectionMerge.
+    let sel_merges = count_main_op(&module.words, OP_SELECTION_MERGE);
+    assert!(
+        sel_merges <= 2,
+        "expected pure-ALU multi-exit ladder steps to predicate, got {sel_merges} OpSelectionMerge"
+    );
+
+    // s0=0, s1=1 -> L: s4=1 -> B1: s4=11 -> E0: 111
+    assert_eq!(run_cfg_shader(&module, 0, 1), Some(111));
+    // s0=0, s1=2 -> L: s4=1 -> B1: s4=11 -> B2: s4=31 -> E1: 231
+    assert_eq!(run_cfg_shader(&module, 0, 2), Some(231));
+    // s0=0, s1=0 -> L: s4=1 -> B1: s4=11 -> B2: s4=31 -> B3 -> E0: 131
+    assert_eq!(run_cfg_shader(&module, 0, 0), Some(131));
+    // s0=1, s1=2 -> L: s4=1 -> B2: s4=21 -> E1: 221
+    assert_eq!(run_cfg_shader(&module, 1, 2), Some(221));
+    // s0=1, s1=0 -> L: s4=1 -> B2: s4=21 -> B3 -> E0: 121
+    assert_eq!(run_cfg_shader(&module, 1, 0), Some(121));
+}
+
+#[test]
+fn mixed_pure_and_non_pure_ladder_keeps_valid_phi_predecessors() {
+    // Ladder mixing pure-ALU steps BEFORE and AFTER non-pure steps:
+    //   - S0 (pure): s4 = s1 + 1; if s0 == 0 goto Y else goto S1
+    //   - S1 (non-pure: s_barrier): s_barrier; s4 += 2; if s0 == 1 goto Y else goto S2
+    //   - S2 (pure): s4 += 4; if s0 == 2 goto Y else goto S3
+    //   - S3 (non-pure: v_add_f32): v1 = 1.0 + 1.0; s4 += 8; if s0 == 3 goto Y else goto S4
+    //   - S4 (non-pure: s_load_dword): s6 = load(s[2:3]); s4 += 16; if s0 == 4 goto Y else goto S5
+    //   - S5 (pure): s4 += 32; if s0 == 5 goto Y else goto X
+    //   - X: s5 = 99; goto M
+    //   - Y: s5 = s4 + 100; goto M
+    //   - M: store s5; end
+    let mut words = Vec::new();
+    let mut y_patches = Vec::new();
+
+    // Entry (b0): s4 = 0; v3 = 1.0; if s0 == 10 goto S2 (skip S0, S1)
+    words.push(s_mov_imm(4, 0));
+    words.push(0x7E06_02F2); // v_mov_b32 v3, 1.0
+    words.push(s_cmp_eq_imm(0, 10));
+    let skip_br = words.len();
+    words.push(0); // -> S2 (scc1)
+
+    // S0 (pure)
+    words.push(s_add_u32_imm(4, 1, 1));
+    words.push(s_cmp_eq_imm(0, 0));
+    let br0 = words.len();
+    words.push(0);
+    y_patches.push(br0);
+
+    // S1 (non-pure: s_barrier)
+    words.push(0xBF8A_0000); // s_barrier
+    words.push(s_add_u32_imm(4, 4, 2));
+    words.push(s_cmp_eq_imm(0, 1));
+    let br1 = words.len();
+    words.push(0);
+    y_patches.push(br1);
+
+    // S2 (pure, AFTER non-pure S1)
+    let s2_pc = words.len();
+    words.push(s_add_u32_imm(4, 4, 4));
+    words.push(s_cmp_eq_imm(0, 2));
+    let br2 = words.len();
+    words.push(0);
+    y_patches.push(br2);
+
+    // S3 (non-pure: v_add_f32)
+    words.push(0x0604_06F2); // v_add_f32 v2, 1.0, v3
+    words.push(s_add_u32_imm(4, 4, 8));
+    words.push(s_cmp_eq_imm(0, 3));
+    let br3 = words.len();
+    words.push(0);
+    y_patches.push(br3);
+
+    // S4 (non-pure: s_load_dword)
+    words.push(0xF400_0181); // s_load_dword s6, s[2:3], null (0)
+    words.push(0xFA00_0000);
+    words.push(s_add_u32_imm(4, 4, 16));
+    words.push(s_cmp_eq_imm(0, 4));
+    let br4 = words.len();
+    words.push(0);
+    y_patches.push(br4);
+
+    // S5 (pure, AFTER non-pure S4)
+    words.push(s_add_u32_imm(4, 4, 32));
+    words.push(s_cmp_eq_imm(0, 5));
+    let br5 = words.len();
+    words.push(0);
+    y_patches.push(br5);
+
+    // X: s5 = 99; goto M
+    words.extend(s_mov_lit(5, 99));
+    let x_br = words.len();
+    words.push(0); // -> M
+
+    // Y: s5 = s4 + 100; goto M
+    let y_pc = words.len();
+    words.extend(s_add_u32_lit(5, 4, 100));
+    let y_br = words.len();
+    words.push(0); // -> M
+
+    let m_pc = words.len();
+    words.extend(STORE_S5);
+    words.push(S_ENDPGM);
+
+    words[skip_br] = s_cbranch_scc1((s2_pc as isize - (skip_br + 1) as isize) as i16);
+    for br in y_patches {
+        words[br] = s_cbranch_scc1((y_pc as isize - (br + 1) as isize) as i16);
+    }
+    words[x_br] = s_branch((m_pc as isize - (x_br + 1) as isize) as i16);
+    words[y_br] = s_branch((m_pc as isize - (y_br + 1) as isize) as i16);
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("structured");
+    assert_eq!(plan.ladders.len(), 1, "expected ladder");
+    let module = emit_split("ladder_mixed_pure_and_non_pure", &program);
+    assert_spirv_dominance_and_structure(&module.words, "ladder_mixed_pure_and_non_pure");
+    assert_eq!(fn_var_and_ptr_counts(&module.words), (0, 0));
+    assert_eq!(count_main_op(&module.words, OP_LOOP_MERGE), 0);
+
+    // Non-pure steps (S1 barrier, S3 float add, S4 s_load_dword) MUST remain unpredicated.
+    assert_eq!(
+        count_main_op(&module.words, 224), // OpControlBarrier
+        1,
+        "s_barrier must stay inside its guarded block"
+    );
+    let sel_merges = count_main_op(&module.words, OP_SELECTION_MERGE);
+    assert!(
+        sel_merges >= 3 && sel_merges < 6,
+        "expected non-pure steps (barrier, float, smem) to keep OpSelectionMerge and pure steps to predicate, got {sel_merges}"
+    );
+    // Ensure OpControlBarrier is NOT in the entry block (block 0).
+    let insts = instructions(&module.words);
+    let main = insts
+        .iter()
+        .rposition(|(op, _)| *op == OP_FUNCTION)
+        .expect("main");
+    let mut cur_block = 0usize;
+    let mut first_label_seen = false;
+    for &(op, _) in &insts[main..] {
+        if op == OP_LABEL {
+            if first_label_seen {
+                cur_block += 1;
+            }
+            first_label_seen = true;
+        } else if op == 224 {
+            assert!(
+                cur_block > 0,
+                "s_barrier must not be hoisted into the entry block"
+            );
+        }
+    }
+
+    assert_eq!(run_cfg_shader(&module, 0, 5), Some(6 + 100));
+    assert_eq!(run_cfg_shader(&module, 1, 5), Some(6 + 2 + 100));
+    assert_eq!(run_cfg_shader(&module, 2, 5), Some(6 + 2 + 4 + 100));
+    assert_eq!(
+        run_cfg_shader(&module, 5, 5),
+        Some(6 + 2 + 4 + 8 + 16 + 32 + 100)
+    );
+    assert_eq!(run_cfg_shader(&module, 10, 5), Some(99));
+}
+
+#[test]
+fn pure_alu_predication_with_divergent_exec_mask() {
+    // Small ladder where `s_cbranch_execz` is NOT predicated, while the pure-ALU
+    // steps under divergent EXEC ARE predicated!
+    let mut words = vec![
+        0x7E02_0285, // 0: v_mov_b32 v1, 5
+        0x7E04_0280, // 1: v_mov_b32 v2, 0
+        0x7D88_0088, // 2: v_cmp_gt_u32 vcc, 8, v0
+        0xBE8C_246A, // 3: s_and_saveexec_b64 s[12:13], vcc
+    ];
+    let execz_br = words.len();
+    words.push(0); // -> Y (execz)
+
+    let mut y_patches = Vec::new();
+    for k in 0..4u8 {
+        words.push(0x7E02_0200 | (128 + (k as u32 + 1))); // v_mov_b32 v1, k+1
+        words.push(s_cmp_eq_imm(0, k));
+        let br = words.len();
+        words.push(0);
+        y_patches.push(br);
+    }
+    words.push(0x7E02_02BF); // X: v_mov_b32 v1, 63
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    let x_br = words.len();
+    words.push(0); // -> M
+
+    let y_pc = words.len();
+    words.push(0xBEFE_040C); // Y: s_mov_b64 exec, s[12:13]
+    let y_br = words.len();
+    words.push(0); // -> M
+
+    let m_pc = words.len();
+    words.extend([0xDC70_8000, 0x0002_0102, S_ENDPGM]);
+
+    words[execz_br] =
+        0xBF88_0000 | (((y_pc as isize - (execz_br + 1) as isize) as i16) as u16 as u32);
+    for br in y_patches {
+        words[br] = s_cbranch_scc1((y_pc as isize - (br + 1) as isize) as i16);
+    }
+    words[x_br] = s_branch((m_pc as isize - (x_br + 1) as isize) as i16);
+    words[y_br] = s_branch((m_pc as isize - (y_br + 1) as isize) as i16);
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("structured");
+    assert_eq!(plan.ladders.len(), 1);
+    let thread = program
+        .inputs
+        .iter()
+        .find(|(reg, _)| *reg == Reg::V(0))
+        .map(|(_, value)| *value)
+        .expect("thread id");
+    let io = Io {
+        inputs: vec![(thread, crate::io::Input::ThreadIdInGroup(0))],
+        ..no_io()
+    };
+    let module = emit_compute(&program, &io, 4, [1, 1, 1]).expect("emit");
+    dump_module("ladder_pure_pred_exec_mask", &module.words);
+    assert_eq!(module.required_subgroup_size, Some(32));
+    assert_eq!(fn_var_and_ptr_counts(&module.words), (0, 0));
+    assert_eq!(count_main_op(&module.words, OP_LOOP_MERGE), 0);
+    assert_spirv_dominance_and_structure(&module.words, "ladder_pure_pred_exec_mask");
+
+    const BASE: u64 = 0x3000_0000;
+    let mut env0 = cfg_interp::Env {
+        push: vec![0, 0, BASE as u32, (BASE >> 32) as u32],
+        local_id: [9, 0, 0],
+        ballot_bits: 0,
+        memory: HashMap::new(),
+    };
+    cfg_interp::run(&module.words, &mut env0);
+    assert_eq!(env0.memory.get(&BASE).copied(), Some(5));
+
+    let mut env1 = cfg_interp::Env {
+        push: vec![2, 0, BASE as u32, (BASE >> 32) as u32],
+        local_id: [0, 0, 0],
+        ballot_bits: 0b0101,
+        memory: HashMap::new(),
+    };
+    cfg_interp::run(&module.words, &mut env1);
+    assert_eq!(env1.memory.get(&BASE).copied(), Some(3));
+
+    let mut env2 = cfg_interp::Env {
+        push: vec![99, 0, BASE as u32, (BASE >> 32) as u32],
+        local_id: [3, 0, 0],
+        ballot_bits: 0b1010,
+        memory: HashMap::new(),
+    };
+    cfg_interp::run(&module.words, &mut env2);
+    assert_eq!(env2.memory.get(&BASE).copied(), Some(63));
 }

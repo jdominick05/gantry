@@ -403,14 +403,31 @@ fn ladder_prunes_dead_overwritten_swapped_and_dedups_acc_phis() {
     );
     let module = emit_compute(&program, &no_io(), 4, [64, 1, 1]).expect("emit ladder");
     validate_vulkan_spirv("ssa_opt_ladder_prune_dedup", &module.words);
+    // With pure-ALU ladder predication (#320) and pure-DCE pruning (#321),
+    // b1..b3 fold inline into b0 with 0 OpSelectionMerge, 0 OpPhi, and
+    // 0 EXEC-mask OpSelects. Only 8 pure ladder OpSelects survive pruning,
+    // with identical v2/v3 selects deduplicated by CSE.
+    assert_eq!(count_op(&module.words, OP_SELECTION_MERGE), 0);
+    assert_eq!(count_op(&module.words, OP_PHI), 0);
+    let insts = instructions(&module.words);
     assert_eq!(
         count_op(&module.words, OP_SELECT),
-        3,
-        "only the 3 ladder next-state selects should remain (0 EXEC-mask OpSelects)"
+        8,
+        "expected only the 8 surviving pure ladder OpSelects (0 EXEC-mask OpSelects)"
     );
-    // Verify identical v2/v3 phis were deduplicated (no two OP_PHIs in the same
-    // block have identical (type, sorted edges)).
-    let insts = instructions(&module.words);
+    let mut cur_selects: std::collections::HashSet<(u32, u32, u32, u32)> =
+        std::collections::HashSet::new();
+    for (op, ops) in &insts {
+        if *op == OP_LABEL {
+            cur_selects.clear();
+        } else if *op == OP_SELECT {
+            assert!(
+                cur_selects.insert((ops[0], ops[2], ops[3], ops[4])),
+                "duplicate OpSelect emitted in the same block"
+            );
+        }
+    }
+    // Also verify no duplicate OP_PHI in any block.
     let mut cur_phis: std::collections::HashSet<(u32, Vec<(u32, u32)>)> =
         std::collections::HashSet::new();
     for (op, ops) in &insts {

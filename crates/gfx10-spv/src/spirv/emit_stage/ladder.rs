@@ -1,6 +1,33 @@
 use super::*;
 use crate::spirv::work_count::{self, Work};
 
+// Pure non-trapping integer/composite opcodes for predication Layer 2 whitelist.
+const OP_VECTOR_SHUFFLE: u32 = 79;
+const OP_COMPOSITE_INSERT: u32 = 82;
+const OP_S_NEGATE: u32 = 126;
+const OP_I_ADD_CARRY: u32 = 149;
+const OP_I_SUB_BORROW: u32 = 150;
+const OP_U_MUL_EXTENDED: u32 = 151;
+const OP_S_MUL_EXTENDED: u32 = 152;
+const OP_BIT_FIELD_INSERT: u32 = 201;
+const OP_BIT_FIELD_S_EXTRACT: u32 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u32 = 203;
+const OP_BIT_REVERSE: u32 = 204;
+
+const GLSL_S_ABS: u32 = 5;
+const GLSL_S_MIN: u32 = 39;
+const GLSL_U_MAX: u32 = 41;
+const GLSL_S_MAX: u32 = 42;
+const GLSL_S_CLAMP: u32 = 44;
+const GLSL_U_CLAMP: u32 = 45;
+const GLSL_FIND_I_LSB: u32 = 73;
+const GLSL_FIND_S_MSB: u32 = 74;
+const GLSL_FIND_U_MSB: u32 = 75;
+
+const MAX_PRED_IR_INSTS: usize = 20;
+const MAX_PRED_SPIRV_INSTS: usize = 16;
+const MAX_PRED_SPIRV_WORDS: usize = 80;
+
 fn ladder_effective_target(plan: &crate::cfg::Plan, from: usize, to: usize) -> crate::cfg::Target {
     if let Some(&node) = plan.retarget.get(&(from, to)) {
         crate::cfg::Target::Merge(node)
@@ -49,82 +76,6 @@ fn ladder_target_sel_of(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_empty_step_folds(
-    program: &Program,
-    plan: &crate::cfg::Plan,
-    live: &std::collections::HashSet<Value>,
-    root_ptrs: &HashMap<Value, PtrClass>,
-    casts: &HashMap<(usize, usize, Value), u32>,
-    mesh_join: Option<usize>,
-    ladder: &crate::cfg::Ladder,
-    multi_exit_mid: Option<usize>,
-) -> (Vec<usize>, HashMap<crate::cfg::Target, crate::cfg::Target>) {
-    let m = ladder.steps.len();
-    let mut has_edge_cast = std::collections::HashSet::new();
-    for &(from, _, _) in casts.keys() {
-        has_edge_cast.insert(from);
-    }
-    let mut folded = vec![false; m];
-    let mut raw_fold: HashMap<crate::cfg::Target, crate::cfg::Target> = HashMap::new();
-    for (i, &step) in ladder.steps.iter().enumerate() {
-        let crate::cfg::LadderStep::Block(b) = step else {
-            continue;
-        };
-        let block = &program.blocks[b];
-        let Exit::Jump(succ) = block.exit else {
-            continue;
-        };
-        // `ir::build` retains the terminator `s_branch` inside `block.insts`,
-        // which emits no SPIR-V instruction in `StageEmit::body`.
-        let is_empty_jump = block
-            .insts
-            .iter()
-            .all(|inst| inst.writes.is_empty() && inst.name() == "s_branch");
-        if !is_empty_jump || mesh_join == Some(b) || has_edge_cast.contains(&b) {
-            continue;
-        }
-        if multi_exit_mid.is_some()
-            && ladder_target_sel_of(program, plan, multi_exit_mid, b).is_some()
-        {
-            continue;
-        }
-        if block
-            .phis
-            .iter()
-            .any(|p| live.contains(&p.value) && !root_ptrs.contains_key(&p.value))
-        {
-            continue;
-        }
-        // Do not fold a block whose outgoing edge feeds a live non-root phi
-        // in its target block (the target's phi lists `b` as a predecessor).
-        let feeds_live_phi = ladder_phi_target_in(plan, b, succ).is_some_and(|tb| {
-            let target_block = &program.blocks[tb];
-            target_block.preds.contains(&b)
-                && target_block
-                    .phis
-                    .iter()
-                    .any(|p| live.contains(&p.value) && !root_ptrs.contains_key(&p.value))
-        });
-        if feeds_live_phi {
-            continue;
-        }
-        let target = ladder_effective_target(plan, b, succ);
-        if target == crate::cfg::Target::Block(b) {
-            continue;
-        }
-        folded[i] = true;
-        raw_fold.insert(crate::cfg::Target::Block(b), target);
-    }
-    let mut fold_map: HashMap<crate::cfg::Target, crate::cfg::Target> = HashMap::new();
-    for &src in raw_fold.keys() {
-        let dst = StageEmit::resolve_folded_target(src, &raw_fold);
-        fold_map.insert(src, dst);
-    }
-    let active: Vec<usize> = (0..m).filter(|&i| !folded[i]).collect();
-    (active, fold_map)
-}
-
 struct LadderCtx<'a> {
     l_idx: usize,
     b0: usize,
@@ -135,10 +86,688 @@ struct LadderCtx<'a> {
     block_stage: Vec<Option<usize>>,
     active: Vec<usize>,
     state_of: HashMap<crate::cfg::Target, u32>,
+    has_edge_cast: std::collections::HashSet<usize>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl StageEmit<'_> {
+    fn is_dead_outside_block(&self, b: usize, v: Value) -> bool {
+        if self.slot_pre_referenced.contains(&v)
+            || self.dce_protected.contains(&v)
+            || self.root_ptrs.contains_key(&v)
+        {
+            return false;
+        }
+        if let Some(&slot_id) = self.slots.borrow().get(&v)
+            && self.decorated_slot_ids.contains(&slot_id)
+        {
+            return false;
+        }
+        if self
+            .read_blocks
+            .get(&v)
+            .is_some_and(|blocks| blocks.iter().any(|&rb| rb != b))
+        {
+            return false;
+        }
+        self.phi_uses.get(&v).is_none_or(Vec::is_empty)
+    }
+
+    fn is_foldable_dead_scalar_inst(
+        &self,
+        defined: &std::collections::HashSet<Value>,
+        local_defs: &std::collections::HashSet<Value>,
+        b: usize,
+        inst_idx: usize,
+        inst: &Inst,
+    ) -> bool {
+        let name = inst.name();
+        if inst.writes.is_empty() && name == "s_branch" {
+            return true;
+        }
+        if inst.writes.is_empty() && name == "s_setpc_b64" {
+            return self.emit_setpc(inst, (b, inst_idx)).is_ok();
+        }
+        if self.wave_reduce.region_at(b, inst_idx).is_some()
+            || self.legacy_mads.contains_key(&(b, inst_idx))
+            || self.legacy_products.contains_key(&(b, inst_idx))
+            || valu_unsupported_modifier(inst)
+            || is_side_effecting_inst(name)
+            || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
+        {
+            return false;
+        }
+        // Null-destination scalar move emits nothing.
+        if matches!(
+            name,
+            "s_mov_b32" | "s_mov_b64" | "s_cmov_b32" | "s_cmov_b64"
+        ) && inst.writes.is_empty()
+            && is_null_dst(inst)
+        {
+            return true;
+        }
+        let is_pure_getpc = name == "s_getpc_b64"
+            && inst.writes.len() == 2
+            && inst
+                .writes
+                .iter()
+                .all(|&(r, _)| matches!(r, Reg::S(_)) && !is_exec_reg(r) && !is_vcc_reg(r));
+        let is_pure_scalar = is_pure_getpc
+            || matches!(
+                name,
+                "s_mov_b32"
+                    | "s_movk_i32"
+                    | "s_addk_i32"
+                    | "s_mulk_i32"
+                    | "s_cmovk_i32"
+                    | "s_cmov_b32"
+                    | "s_bitset0_b32"
+                    | "s_bitset1_b32"
+                    | "s_cselect_b32"
+            )
+            || (name.starts_with("s_")
+                && (alu_spec(name).is_some() || compare_spec(name).is_some()));
+        if !is_pure_scalar || inst.writes.is_empty() {
+            return false;
+        }
+        let is_known_defined = |v: Value| -> bool {
+            defined.contains(&v)
+                || local_defs.contains(&v)
+                || self.program.inputs.iter().any(|&(_, iv)| iv == v)
+        };
+        // Mirror `can_skip_dead_pure_alu`: instructions that implicitly read SCC
+        // require a defined SCC value so malformed instructions error instead of
+        // folding away silently.
+        if matches!(
+            name,
+            "s_cmovk_i32" | "s_cmov_b32" | "s_cselect_b32" | "s_addc_u32" | "s_subb_u32"
+        ) && !inst.read(Reg::Scc).is_some_and(is_known_defined)
+        {
+            return false;
+        }
+        // Every written value must be a non-special scalar register dead outside `b`.
+        for &(reg, v) in &inst.writes {
+            if is_exec_reg(reg)
+                || is_vcc_reg(reg)
+                || reg == Reg::S(crate::ir::M0)
+                || !self.is_dead_outside_block(b, v)
+            {
+                return false;
+            }
+        }
+        // Reject raw mask operands / bool or undefined scalar reads that lowering
+        // would refuse, including destination-as-source old values on read-modify-write
+        // scalar ops (mirroring `can_skip_dead_pure_alu`).
+        let ops = operands(inst);
+        let old = match &inst.fields {
+            Fields::Sop { dst: Some(dst), .. }
+                if name.starts_with("s_cmov")
+                    || name.starts_with("s_bitset")
+                    || matches!(name, "s_addk_i32" | "s_mulk_i32") =>
+            {
+                Some(dst)
+            }
+            _ => None,
+        };
+        for op in ops.iter().chain(old) {
+            if mask_flag(op) {
+                return false;
+            }
+            if let Some(reg) = mask_operand(op) {
+                if reg != Reg::Scc || !inst.read(reg).is_some_and(is_known_defined) {
+                    return false;
+                }
+                continue;
+            }
+            match *op {
+                Operand::Scalar { code, dwords } if code != crate::gfx10::NULL => {
+                    for i in 0..dwords {
+                        let Some(c) = code.checked_add(i) else {
+                            return false;
+                        };
+                        if is_exec_reg(Reg::S(c)) || is_vcc_reg(Reg::S(c)) {
+                            return false;
+                        }
+                        let Some(v) = inst.read(Reg::S(c)) else {
+                            return false;
+                        };
+                        if !is_known_defined(v) || self.ty(v) == Ty::Bool {
+                            return false;
+                        }
+                    }
+                }
+                Operand::Vector { .. } => return false,
+                _ => {}
+            }
+        }
+        let prev_site = self.current_site.get();
+        self.current_site.set((b, inst_idx));
+        let checks_ok =
+            self.check_root_ptr_reads(inst).is_ok() && self.check_pc_rel_reads(inst).is_ok();
+        self.current_site.set(prev_site);
+        checks_ok
+    }
+
+    fn compute_empty_step_folds(
+        &self,
+        defined: &std::collections::HashSet<Value>,
+        ladder: &crate::cfg::Ladder,
+        multi_exit_mid: Option<usize>,
+        has_edge_cast: &std::collections::HashSet<usize>,
+    ) -> (Vec<usize>, HashMap<crate::cfg::Target, crate::cfg::Target>) {
+        let m = ladder.steps.len();
+        let mesh_join = self.mesh.and_then(|mm| mm.plan.join_block());
+        let mut folded = vec![false; m];
+        let mut raw_fold: HashMap<crate::cfg::Target, crate::cfg::Target> = HashMap::new();
+        for (i, &step) in ladder.steps.iter().enumerate() {
+            let crate::cfg::LadderStep::Block(b) = step else {
+                continue;
+            };
+            let block = &self.program.blocks[b];
+            let Exit::Jump(succ) = block.exit else {
+                continue;
+            };
+            if mesh_join == Some(b) || has_edge_cast.contains(&b) {
+                continue;
+            }
+            // `ir::build` retains the terminator `s_branch` / `s_setpc_b64` inside
+            // `block.insts`, neither of which emits a SPIR-V instruction in
+            // `StageEmit::body`. Also fold jump-only steps whose remaining
+            // instructions are strictly pure scalar ops writing only values dead
+            // outside `b`.
+            let mut local_defs = std::collections::HashSet::new();
+            let mut is_foldable = true;
+            for (inst_idx, inst) in block.insts.iter().enumerate() {
+                if !self.is_foldable_dead_scalar_inst(defined, &local_defs, b, inst_idx, inst) {
+                    is_foldable = false;
+                    break;
+                }
+                for &(_, v) in &inst.writes {
+                    local_defs.insert(v);
+                }
+            }
+            if !is_foldable {
+                continue;
+            }
+            if multi_exit_mid.is_some()
+                && ladder_target_sel_of(self.program, self.plan, multi_exit_mid, b).is_some()
+            {
+                continue;
+            }
+            if block
+                .phis
+                .iter()
+                .any(|p| self.live.contains(&p.value) && !self.root_ptrs.contains_key(&p.value))
+            {
+                continue;
+            }
+            // Do not fold a block whose outgoing edge feeds a live non-root phi
+            // in its target block (the target's phi lists `b` as a predecessor).
+            let feeds_live_phi = ladder_phi_target_in(self.plan, b, succ).is_some_and(|tb| {
+                let target_block = &self.program.blocks[tb];
+                target_block.preds.contains(&b)
+                    && target_block.phis.iter().any(|p| {
+                        self.live.contains(&p.value) && !self.root_ptrs.contains_key(&p.value)
+                    })
+            });
+            if feeds_live_phi {
+                continue;
+            }
+            let target = ladder_effective_target(self.plan, b, succ);
+            if target == crate::cfg::Target::Block(b) {
+                continue;
+            }
+            folded[i] = true;
+            raw_fold.insert(crate::cfg::Target::Block(b), target);
+        }
+        let mut fold_map: HashMap<crate::cfg::Target, crate::cfg::Target> = HashMap::new();
+        for &src in raw_fold.keys() {
+            let dst = StageEmit::resolve_folded_target(src, &raw_fold);
+            fold_map.insert(src, dst);
+        }
+        let active: Vec<usize> = (0..m).filter(|&i| !folded[i]).collect();
+        (active, fold_map)
+    }
+
+    /// Layer 1 IR pre-filter for pure-SSA predication of a linear ladder block.
+    fn is_predicatable_ir_block(&self, b: usize) -> bool {
+        let block = &self.program.blocks[b];
+        if block.insts.len() > MAX_PRED_IR_INSTS {
+            return false;
+        }
+        match block.exit {
+            Exit::Jump(_) => {}
+            Exit::Branch { .. } => {
+                let Some(branch) = block
+                    .insts
+                    .iter()
+                    .rev()
+                    .find(|inst| inst.name().starts_with("s_cbranch_"))
+                else {
+                    return false;
+                };
+                if !matches!(branch.name(), "s_cbranch_scc0" | "s_cbranch_scc1") {
+                    return false;
+                }
+            }
+            Exit::End | Exit::Indirect => return false,
+        }
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if self.wave_reduce.region_at(b, ii).is_some()
+                || self.legacy_mads.contains_key(&(b, ii))
+                || self.legacy_products.contains_key(&(b, ii))
+                || valu_unsupported_modifier(inst)
+                || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
+            {
+                return false;
+            }
+            if inst.writes.iter().any(|&(reg, v)| {
+                is_exec_reg(reg)
+                    || is_vcc_reg(reg)
+                    || reg == Reg::S(crate::ir::M0)
+                    || self.root_ptrs.contains_key(&v)
+            }) {
+                return false;
+            }
+            let name = inst.name();
+            if is_side_effecting_inst(name) {
+                return false;
+            }
+            if matches!(
+                name,
+                "s_branch"
+                    | "s_cbranch_scc0"
+                    | "s_cbranch_scc1"
+                    | "s_setreg_b32"
+                    | "s_setreg_imm32_b32"
+                    | "s_getpc_b64"
+            ) {
+                continue;
+            }
+            let allowed_explicit = matches!(
+                name,
+                "v_mov_b32"
+                    | "s_mov_b32"
+                    | "s_movk_i32"
+                    | "s_cmovk_i32"
+                    | "s_addk_i32"
+                    | "s_mulk_i32"
+                    | "s_bitset0_b32"
+                    | "s_bitset1_b32"
+                    | "v_cndmask_b32"
+                    | "s_cselect_b32"
+                    | "s_cmov_b32"
+            );
+            if allowed_explicit {
+                continue;
+            }
+            let is_non_float_cmp = compare_spec(name).is_some()
+                && name.starts_with("s_")
+                && !name.contains("_f32")
+                && !name.contains("_f16")
+                && !name.contains("_f64");
+            let is_non_float_alu = alu_spec(name).is_some()
+                && !name.contains("_f32")
+                && !name.contains("_f16")
+                && !name.contains("_f64")
+                && !name.contains("cvt_f")
+                && !name.contains("cvt_i")
+                && !name.contains("cvt_u")
+                && !name.contains("div")
+                && !name.contains("mod")
+                && !name.contains("rem");
+            if !is_non_float_cmp && !is_non_float_alu {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Layer 2 strict pure non-trapping SPIR-V opcode whitelist verification.
+    /// Returns `Some(inst_count)` if every instruction is pure and safe to
+    /// execute unconditionally.
+    fn verify_pure_predicate_spirv(&self, words: &[u32]) -> Option<usize> {
+        let mut idx = 0usize;
+        let mut count = 0usize;
+        while idx < words.len() {
+            let head = words[idx];
+            let wc = (head >> 16) as usize;
+            let op = head & 0xFFFF;
+            if wc == 0 || idx + wc > words.len() {
+                return None;
+            }
+            let inst = &words[idx..idx + wc];
+            let pure = match op {
+                OP_COPY_OBJECT
+                | OP_BITCAST
+                | OP_COMPOSITE_CONSTRUCT
+                | OP_COMPOSITE_EXTRACT
+                | OP_COMPOSITE_INSERT
+                | OP_VECTOR_SHUFFLE
+                | OP_U_CONVERT
+                | OP_S_CONVERT
+                | OP_S_NEGATE
+                | OP_IADD
+                | OP_I_SUB
+                | OP_I_MUL
+                | OP_I_ADD_CARRY
+                | OP_I_SUB_BORROW
+                | OP_U_MUL_EXTENDED
+                | OP_S_MUL_EXTENDED
+                | OP_LOGICAL_EQUAL
+                | OP_LOGICAL_NOT_EQUAL
+                | OP_LOGICAL_OR
+                | OP_LOGICAL_AND
+                | OP_LOGICAL_NOT
+                | OP_SELECT
+                | OP_I_EQUAL
+                | OP_I_NOT_EQUAL
+                | OP_U_GREATER_THAN
+                | OP_S_GREATER_THAN
+                | OP_U_GREATER_THAN_EQUAL
+                | OP_S_GREATER_THAN_EQUAL
+                | OP_U_LESS_THAN
+                | OP_S_LESS_THAN
+                | OP_U_LESS_THAN_EQUAL
+                | OP_S_LESS_THAN_EQUAL
+                | OP_SHIFT_RIGHT_LOGICAL
+                | OP_SHIFT_RIGHT_ARITHMETIC
+                | OP_SHIFT_LEFT_LOGICAL
+                | OP_BITWISE_OR
+                | OP_BITWISE_XOR
+                | OP_BITWISE_AND
+                | OP_NOT
+                | OP_BIT_FIELD_INSERT
+                | OP_BIT_FIELD_S_EXTRACT
+                | OP_BIT_FIELD_U_EXTRACT
+                | OP_BIT_REVERSE
+                | OP_BIT_COUNT => true,
+                OP_EXT_INST => {
+                    wc >= 6
+                        && inst[3] == self.glsl
+                        && matches!(
+                            inst[4],
+                            GLSL_S_ABS
+                                | GLSL_U_MIN
+                                | GLSL_S_MIN
+                                | GLSL_U_MAX
+                                | GLSL_S_MAX
+                                | GLSL_S_CLAMP
+                                | GLSL_U_CLAMP
+                                | GLSL_FIND_I_LSB
+                                | GLSL_FIND_S_MSB
+                                | GLSL_FIND_U_MSB
+                        )
+                }
+                OP_LOAD => wc == 4 && self.subgroup_lane.is_some_and(|lane| inst[3] == lane),
+                _ => false,
+            };
+            if !pure {
+                return None;
+            }
+            count += 1;
+            idx += wc;
+        }
+        Some(count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_predicated_ladder_step(
+        &self,
+        writer: &mut Writer,
+        defined: &mut std::collections::HashSet<Value>,
+        ladder: &crate::cfg::Ladder,
+        ctx: &LadderCtx<'_>,
+        pos: usize,
+        i: usize,
+        b: usize,
+        prev_state: &mut u32,
+        sel_acc: &mut Option<u32>,
+        acc: &mut HashMap<(usize, Value), u32>,
+        is_step_block: &[bool],
+        last_pred_in_ladder: &HashMap<usize, usize>,
+        is_ladder_exit: &dyn Fn(usize, usize, usize) -> bool,
+        target_sel_of: &dyn Fn(usize) -> Option<u32>,
+    ) -> Result<bool, ShaderError> {
+        let k_len = ctx.active.len();
+        if self.mesh.and_then(|mm| mm.plan.join_block()) == Some(b)
+            || self.plan.header_body[b].is_some()
+            || self.movrel_var.is_some()
+            || self.current_block.get().is_some()
+            || ctx.has_edge_cast.contains(&b)
+            || !self.is_predicatable_ir_block(b)
+        {
+            return Ok(false);
+        }
+
+        let block = &self.program.blocks[b];
+        let step_offset = block.offset;
+
+        // Snapshot minimal mutable state touched by `validate_ladder_phi`,
+        // `body`, and `ladder_next_state`.
+        let prev_site = self.current_site.get();
+        let mut touched_values: Vec<Value> =
+            Vec::with_capacity(block.insts.len() * 2 + block.phis.len());
+        for phi in &block.phis {
+            touched_values.push(phi.value);
+        }
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                touched_values.push(v);
+            }
+        }
+        touched_values.sort_unstable();
+        touched_values.dedup();
+        let saved_slots: Vec<(Value, Option<u32>)> = {
+            let slots = self.slots.borrow();
+            touched_values
+                .iter()
+                .map(|&v| (v, slots.get(&v).copied()))
+                .collect()
+        };
+        let added_defined: Vec<Value> = touched_values
+            .iter()
+            .copied()
+            .filter(|v| !defined.contains(v))
+            .collect();
+        let added_skipped: Vec<Value> = {
+            let skipped = self.skipped_dead_values.borrow();
+            touched_values
+                .iter()
+                .copied()
+                .filter(|v| !skipped.contains(v))
+                .collect()
+        };
+        let saved_ballot_preds = self
+            .uses_subgroup_ballot
+            .then(|| self.ballot_preds.borrow().clone());
+        let saved_ballot_halves = self
+            .uses_subgroup_ballot
+            .then(|| self.ballot_halves.borrow().clone());
+
+        let rollback = |defined: &mut std::collections::HashSet<Value>| {
+            let mut slots = self.slots.borrow_mut();
+            for &(v, prev) in &saved_slots {
+                match prev {
+                    Some(id) => {
+                        slots.insert(v, id);
+                    }
+                    None => {
+                        slots.remove(&v);
+                    }
+                }
+            }
+            drop(slots);
+            for &v in &added_defined {
+                defined.remove(&v);
+            }
+            let mut skipped = self.skipped_dead_values.borrow_mut();
+            for &v in &added_skipped {
+                skipped.remove(&v);
+            }
+            drop(skipped);
+            if let Some(ref bp) = saved_ballot_preds {
+                *self.ballot_preds.borrow_mut() = bp.clone();
+            }
+            if let Some(ref bh) = saved_ballot_halves {
+                *self.ballot_halves.borrow_mut() = bh.clone();
+            }
+            self.current_site.set(prev_site);
+        };
+
+        let mut scratch = Writer::scratch_from(writer.next_id());
+        let spec_result: Result<Option<u32>, ShaderError> = (|| {
+            for phi in &block.phis {
+                self.validate_ladder_phi(defined, b, phi)?;
+            }
+            for (inst_index, inst) in block.insts.iter().enumerate() {
+                self.body(&mut scratch, defined, inst, (b, inst_index))?;
+            }
+            let body_words_len = scratch.words().len();
+            if body_words_len > MAX_PRED_SPIRV_WORDS {
+                return Ok(None);
+            }
+            let Some(body_inst_count) = self.verify_pure_predicate_spirv(scratch.words()) else {
+                return Ok(None);
+            };
+            if body_inst_count > MAX_PRED_SPIRV_INSTS {
+                return Ok(None);
+            }
+            let ns = self.ladder_next_state(&mut scratch, defined, b, &ctx.state_of)?;
+            if self.verify_pure_predicate_spirv(scratch.words()).is_none() {
+                return Ok(None);
+            }
+            Ok(Some(ns))
+        })();
+
+        let next_state_step = match spec_result {
+            Ok(Some(ns)) => ns,
+            Ok(None) | Err(_) => {
+                rollback(defined);
+                return Ok(false);
+            }
+        };
+        self.current_site.set(prev_site);
+
+        // Commit speculative pure body directly into the current open block.
+        writer.append_raw(scratch.words(), scratch.next_id());
+        let pos_c = self.constant(Ty::U32, pos as u32, step_offset)?;
+        let cond = writer.id();
+        writer.op(OP_I_EQUAL, &[self.bool_type, cond, *prev_state, pos_c]);
+
+        let live_after = self.step_defined_live_after(
+            crate::cfg::LadderStep::Block(b),
+            i + 1,
+            &ctx.block_stage,
+            ctx.multi_exit_mid,
+        );
+        if !live_after.is_empty() {
+            let mut lifted = self.ladder_lifted.borrow_mut();
+            let entry = lifted.entry(ctx.l_idx).or_default();
+            for v in live_after {
+                entry.insert(v);
+            }
+        }
+
+        if !(pos == k_len - 1 && ladder.exits.len() == 1) && next_state_step != *prev_state {
+            let s = writer.id();
+            writer.op(
+                OP_SELECT,
+                &[self.u32_type, s, cond, next_state_step, *prev_state],
+            );
+            *prev_state = s;
+        }
+
+        if ctx.multi_sel
+            && let Some(k) = target_sel_of(b)
+        {
+            let k_id = self.constant(Ty::U32, k, step_offset)?;
+            *sel_acc = Some(match *sel_acc {
+                None => k_id,
+                Some(prev_sel) if prev_sel == k_id => prev_sel,
+                Some(prev_sel) => {
+                    let sel_id = writer.id();
+                    writer.op(OP_SELECT, &[self.u32_type, sel_id, cond, k_id, prev_sel]);
+                    sel_id
+                }
+            });
+        }
+
+        let mut step_succs = block.exit.successors();
+        step_succs.sort_unstable();
+        step_succs.dedup();
+        for succ in step_succs {
+            let Some(tb) = self.ladder_phi_target(b, succ) else {
+                continue;
+            };
+            if !ladder.blocks[tb] && !is_ladder_exit(b, succ, tb) {
+                continue;
+            }
+            let target_block = &self.program.blocks[tb];
+            for phi in &target_block.phis {
+                if !self.validate_ladder_phi(defined, tb, phi)? {
+                    continue;
+                }
+                let pos_pred = target_block
+                    .preds
+                    .iter()
+                    .position(|&p| p == b)
+                    .ok_or(ShaderError::Malformed("phi predecessor"))?;
+                let arg = phi.args[pos_pred];
+                let step_arg_id = self.phi_arg_id(phi, arg, target_block.offset)?;
+                let ty = self.ty(phi.value);
+                let ty_id = self.type_id(ty);
+                let prev_acc = acc.get(&(tb, phi.value)).copied();
+                let is_final = is_step_block[tb] && last_pred_in_ladder.get(&tb) == Some(&pos);
+                let res_id = match prev_acc {
+                    None => {
+                        if is_final {
+                            let dst_id = self.slot(phi.value, target_block.offset)?;
+                            if self.can_alias_slot(phi.value, dst_id) {
+                                self.slots.borrow_mut().insert(phi.value, step_arg_id);
+                                step_arg_id
+                            } else {
+                                if dst_id != step_arg_id {
+                                    writer.op(OP_COPY_OBJECT, &[ty_id, dst_id, step_arg_id]);
+                                }
+                                dst_id
+                            }
+                        } else {
+                            step_arg_id
+                        }
+                    }
+                    Some(prev_acc_id) if prev_acc_id == step_arg_id => {
+                        if is_final {
+                            let dst_id = self.slot(phi.value, target_block.offset)?;
+                            if self.can_alias_slot(phi.value, dst_id) {
+                                self.slots.borrow_mut().insert(phi.value, prev_acc_id);
+                                prev_acc_id
+                            } else {
+                                if dst_id != prev_acc_id {
+                                    writer.op(OP_COPY_OBJECT, &[ty_id, dst_id, prev_acc_id]);
+                                }
+                                dst_id
+                            }
+                        } else {
+                            prev_acc_id
+                        }
+                    }
+                    Some(prev_acc_id) => {
+                        let dst_id = if is_final {
+                            self.slot(phi.value, target_block.offset)?
+                        } else {
+                            writer.id()
+                        };
+                        writer.op(OP_SELECT, &[ty_id, dst_id, cond, step_arg_id, prev_acc_id]);
+                        dst_id
+                    }
+                };
+                acc.insert((tb, phi.value), res_id);
+            }
+        }
+
+        Ok(true)
+    }
     fn ladder_undef(&self, ty: Ty) -> u32 {
         let (u32_undef, f32_undef, bool_undef) =
             self.ladder_undefs.expect("ladder undefs allocated");
@@ -480,16 +1109,12 @@ impl StageEmit<'_> {
             })
             .transpose()?;
 
-        let (active, fold_map) = compute_empty_step_folds(
-            self.program,
-            self.plan,
-            self.live,
-            self.root_ptrs,
-            self.casts,
-            self.mesh.and_then(|mm| mm.plan.join_block()),
-            ladder,
-            multi_exit_mid,
-        );
+        let mut has_edge_cast = std::collections::HashSet::new();
+        for &(from, _, _) in self.casts.keys() {
+            has_edge_cast.insert(from);
+        }
+        let (active, fold_map) =
+            self.compute_empty_step_folds(defined, ladder, multi_exit_mid, &has_edge_cast);
 
         let k_len = active.len();
         let mut state_of: HashMap<crate::cfg::Target, u32> = HashMap::new();
@@ -503,8 +1128,13 @@ impl StageEmit<'_> {
         for (j, &exit) in ladder.exits.iter().enumerate() {
             state_of.insert(exit, (k_len + j) as u32);
         }
+        // In an acyclic ladder, `resolve_folded_target` maps every folded step
+        // to either an active step entry or a ladder exit — both already have
+        // entries in `state_of`.
         for (&src, &dst) in &fold_map {
-            let st = state_of[&dst];
+            let st = *state_of.get(&dst).unwrap_or_else(|| {
+                panic!("folded ladder target {dst:?} for {src:?} missing from state_of")
+            });
             state_of.insert(src, st);
         }
 
@@ -569,6 +1199,7 @@ impl StageEmit<'_> {
             block_stage,
             active,
             state_of,
+            has_edge_cast,
             _marker: std::marker::PhantomData,
         };
 
@@ -654,21 +1285,6 @@ impl StageEmit<'_> {
             return Ok(());
         }
 
-        let num_headers = if ladder.exits.is_empty() {
-            k_len - 1
-        } else {
-            k_len
-        };
-        let h_labels: Vec<u32> = (0..num_headers).map(|_| writer.id()).collect();
-        let step_labels: Vec<u32> = ctx
-            .active
-            .iter()
-            .map(|&i| match ladder.steps[i] {
-                crate::cfg::LadderStep::Return(_) => writer.id(),
-                step => self.labels[self.ladder_step_entry(step)],
-            })
-            .collect();
-
         let mut last_pred_in_ladder: HashMap<usize, usize> = HashMap::new();
         for (pos, &i) in ctx.active.iter().enumerate() {
             let step = ladder.steps[i];
@@ -702,22 +1318,51 @@ impl StageEmit<'_> {
             }
         }
 
-        if k_len == 1 && ladder.exits.is_empty() {
-            writer.op(OP_BRANCH, &[step_labels[0]]);
-        } else {
-            let zero_c = self.constant(Ty::U32, 0, self.program.blocks[b0].offset)?;
-            let cond0 = writer.id();
-            writer.op(OP_I_EQUAL, &[self.bool_type, cond0, prev_state, zero_c]);
-            writer.op(OP_SELECTION_MERGE, &[h_labels[0], 0]);
-            writer.op(OP_BRANCH_CONDITIONAL, &[cond0, step_labels[0], h_labels[0]]);
-        }
-
         for (pos, &i) in ctx.active.iter().enumerate() {
             let step = ladder.steps[i];
             let out_node = self.ladder_step_exit_node(step, n);
             let is_synth = self.ladder_step_is_synthetic_loop(step);
             let is_end = self.ladder_step_is_end(step);
             let step_offset = self.ladder_step_offset(step);
+            let is_unconditional_last = pos == k_len - 1 && ladder.exits.is_empty();
+
+            if !is_end
+                && !is_unconditional_last
+                && let crate::cfg::LadderStep::Block(b) = step
+                && self.try_emit_predicated_ladder_step(
+                    writer,
+                    defined,
+                    ladder,
+                    ctx,
+                    pos,
+                    i,
+                    b,
+                    &mut prev_state,
+                    &mut sel_acc,
+                    &mut acc,
+                    &is_step_block,
+                    &last_pred_in_ladder,
+                    is_ladder_exit,
+                    target_sel_of,
+                )?
+            {
+                continue;
+            }
+
+            let step_label = match step {
+                crate::cfg::LadderStep::Return(_) => writer.id(),
+                _ => self.labels[self.ladder_step_entry(step)],
+            };
+            let h_label = (!is_unconditional_last).then(|| writer.id());
+            if let Some(hl) = h_label {
+                let c = self.constant(Ty::U32, pos as u32, step_offset)?;
+                let cond = writer.id();
+                writer.op(OP_I_EQUAL, &[self.bool_type, cond, prev_state, c]);
+                writer.op(OP_SELECTION_MERGE, &[hl, 0]);
+                writer.op(OP_BRANCH_CONDITIONAL, &[cond, step_label, hl]);
+            } else {
+                writer.op(OP_BRANCH, &[step_label]);
+            }
 
             let mut swapped: Vec<(Value, u32, u32)> = Vec::new();
             if !is_end {
@@ -811,7 +1456,7 @@ impl StageEmit<'_> {
                             what: "mesh barrier placement",
                         });
                     }
-                    writer.op(OP_LABEL, &[step_labels[pos]]);
+                    writer.op(OP_LABEL, &[step_label]);
                     self.reset_block_caches();
                 }
             }
@@ -836,19 +1481,19 @@ impl StageEmit<'_> {
                 let exit_target = self.plan.merge_block(out_node).next;
                 let state = ctx.state_of[&exit_target];
                 let ns = self.constant(Ty::U32, state, step_offset)?;
-                writer.op(OP_BRANCH, &[h_labels[pos]]);
+                writer.op(OP_BRANCH, &[h_label.expect("non-end has merge label")]);
                 Some(ns)
             } else {
                 let ns = self.ladder_next_state(writer, defined, out_node, &ctx.state_of)?;
-                writer.op(OP_BRANCH, &[h_labels[pos]]);
+                writer.op(OP_BRANCH, &[h_label.expect("non-end has merge label")]);
                 Some(ns)
             };
 
-            if pos >= h_labels.len() {
+            let Some(hl) = h_label else {
                 break;
-            }
+            };
 
-            writer.op(OP_LABEL, &[h_labels[pos]]);
+            writer.op(OP_LABEL, &[hl]);
             self.reset_block_caches();
             if let Some(next_state_step) = next_state_step {
                 let step_pred_label = self.labels[out_node];
@@ -1100,37 +1745,21 @@ impl StageEmit<'_> {
                 }
             }
 
-            if pos + 1 < k_len {
-                if pos + 1 == k_len - 1 && ladder.exits.is_empty() {
-                    writer.op(OP_BRANCH, &[step_labels[pos + 1]]);
-                } else {
-                    let c = self.constant(
-                        Ty::U32,
-                        (pos + 1) as u32,
-                        self.ladder_step_offset(ladder.steps[ctx.active[pos + 1]]),
-                    )?;
-                    let cond = writer.id();
-                    writer.op(OP_I_EQUAL, &[self.bool_type, cond, prev_state, c]);
-                    writer.op(OP_SELECTION_MERGE, &[h_labels[pos + 1], 0]);
-                    writer.op(
-                        OP_BRANCH_CONDITIONAL,
-                        &[cond, step_labels[pos + 1], h_labels[pos + 1]],
-                    );
-                }
-            } else {
-                self.emit_ladder_exits(
-                    writer,
-                    ladder,
-                    ctx,
-                    prev_state,
-                    h_labels[pos],
-                    sel_acc,
-                    &acc,
-                    from_ladder,
-                    target_sel_of,
-                )?;
-            }
-            prev_header_label = h_labels[pos];
+            prev_header_label = hl;
+        }
+
+        if !ladder.exits.is_empty() {
+            self.emit_ladder_exits(
+                writer,
+                ladder,
+                ctx,
+                prev_state,
+                prev_header_label,
+                sel_acc,
+                &acc,
+                from_ladder,
+                target_sel_of,
+            )?;
         }
 
         Ok(())
