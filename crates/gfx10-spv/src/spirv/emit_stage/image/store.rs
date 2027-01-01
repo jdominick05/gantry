@@ -282,12 +282,15 @@ impl StageEmit<'_> {
         };
 
         let exec_guard = self.side_effect_guard(writer, defined, inst)?;
-        let (call_slot, allowed) = match exec_guard {
-            Some(exec) => (
-                self.select(writer, self.u32_type, exec, call_slot, self.zero),
-                self.logical_and(writer, exec, slot_allowed),
-            ),
-            None => (call_slot, slot_allowed),
+        // Keep `call_slot` wave-uniform rather than wrapping it in a per-lane
+        // `OpSelect(exec, call_slot, 0)`: `allowed` already branches before
+        // `OpCopyObject`, `OpAccessChain`, and the atomic op, whereas a
+        // lane-divergent slot forces `NonUniform` waterfall loops (which on
+        // RDNA3/gfx1100 trigger an AMDGPU `SIWholeQuadMode` infinite-loop
+        // miscompile in WQM fragment shaders).
+        let allowed = match exec_guard {
+            Some(exec) => self.logical_and(writer, exec, slot_allowed),
+            None => slot_allowed,
         };
         let ret_type = if wide { self.u64_type } else { self.u32_type };
         let target = if !wide && cache.glc {
@@ -755,12 +758,16 @@ impl StageEmit<'_> {
         let tsharp_ok = self.is_tsharp_word3(writer, word3, offset)?;
         let slot_valid = self.logical_and(writer, slot_in_range, tsharp_ok);
         let exec_guard = self.side_effect_guard(writer, defined, inst)?;
-        let (call_slot, allowed) = match exec_guard {
-            Some(exec) => (
-                self.select(writer, self.u32_type, exec, slot, self.zero),
-                self.logical_and(writer, exec, slot_valid),
-            ),
-            None => (slot, slot_valid),
+        // Keep `slot` wave-uniform rather than wrapping it in a per-lane
+        // `OpSelect(exec, slot, 0)`: `allowed` already branches before
+        // `OpCopyObject`, `OpAccessChain`, `OpLoad`, and `OpImageWrite`,
+        // whereas a lane-divergent slot forces `NonUniform` waterfall loops
+        // (which on RDNA3/gfx1100 trigger an AMDGPU `SIWholeQuadMode`
+        // infinite-loop miscompile in WQM fragment shaders).
+        let call_slot = slot;
+        let allowed = match exec_guard {
+            Some(exec) => self.logical_and(writer, exec, slot_valid),
+            None => slot_valid,
         };
         let allowed_float = self.logical_and(writer, allowed, is_float);
         let allowed_r32ui = self.logical_and(writer, allowed, flags.is_r32ui);
