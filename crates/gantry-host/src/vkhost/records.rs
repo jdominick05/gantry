@@ -263,6 +263,30 @@ pub(super) fn heap_memory(heap: &Heap<Buffer>) -> Option<HeapMemory> {
     Some(unsafe { HeapMemory::new(base, heap.bytes_len().min(buffer.size), heap.stride()) })
 }
 
+/// Dispatch a non-buffer descriptor to `plan_texture` or `plan_sampler`.
+/// Only texture descriptors require the texture table lock; sampler heaps
+/// pass `textures = None` and must never fail with `InvalidHandle`.
+pub(super) fn plan_non_buffer<T>(
+    textures: Option<T>,
+    descriptor: &Descriptor,
+    plan_texture: impl FnOnce(T, TextureViewId, bool) -> GpuResult<Planned>,
+    plan_sampler: impl FnOnce(SamplerDescEx) -> GpuResult<Planned>,
+) -> GpuResult<Planned> {
+    match descriptor {
+        Descriptor::Texture(view) => {
+            let textures = textures.ok_or(GpuError::InvalidHandle)?;
+            plan_texture(textures, *view, false)
+        }
+        Descriptor::StorageTexture(view) => {
+            let textures = textures.ok_or(GpuError::InvalidHandle)?;
+            plan_texture(textures, *view, true)
+        }
+        Descriptor::Sampler(desc) => plan_sampler(SamplerDescEx::from_legacy(desc)),
+        Descriptor::SamplerEx(desc) => plan_sampler(*desc),
+        _ => Err(GpuError::InvalidArgument("descriptor kind mismatch")),
+    }
+}
+
 impl VkHost {
     pub(super) fn create_heap_now(&self, desc: &DescriptorHeapDesc) -> GpuResult<DescriptorHeapId> {
         check_heap(desc, self.features.max_descriptor_heap_size)?;
@@ -407,10 +431,7 @@ impl VkHost {
             for descriptor in descriptors {
                 plans.push(match buffer_descriptor_record(descriptor, kind) {
                     Some(record) => Planned::Ready(record?),
-                    None => {
-                        let textures = textures.as_deref().ok_or(GpuError::InvalidHandle)?;
-                        self.plan_record(textures, kind, descriptor)?
-                    }
+                    None => self.plan_record(textures.as_deref(), kind, descriptor)?,
                 });
             }
             run_spans.push((first, start, plans.len()));
@@ -566,19 +587,22 @@ impl VkHost {
     }
 
     /// `VkHost`'s rows for a T# or an S#, before it takes a slot.
+    /// `textures` is only needed for texture views; sampler-heap writes pass
+    /// `None` so they do not lock the texture table.
     pub(super) fn plan_record(
         &self,
-        textures: &TextureTable<VkTexture, VkView>,
+        textures: Option<&TextureTable<VkTexture, VkView>>,
         kind: DescriptorKind,
         descriptor: &Descriptor,
     ) -> GpuResult<Planned> {
-        Ok(match descriptor {
-            Descriptor::Texture(view) | Descriptor::StorageTexture(view) => {
+        plan_non_buffer(
+            textures,
+            descriptor,
+            |textures, view, is_storage| {
                 self.texture_set()?;
-                let (desc, payload) = textures.view(*view)?;
+                let (desc, payload) = textures.view(view)?;
                 let texture = textures.desc(desc.texture)?;
-                let storage = matches!(descriptor, Descriptor::StorageTexture(_))
-                    || kind == DescriptorKind::UnorderedAccessView;
+                let storage = is_storage || kind == DescriptorKind::UnorderedAccessView;
                 if storage {
                     let has_storage = payload.usage.contains(vk::ImageUsageFlags::STORAGE);
                     let write_without_format =
@@ -614,25 +638,20 @@ impl VkHost {
                 } else {
                     0
                 };
-                Planned::Texture {
-                    view: *view,
+                Ok(Planned::Texture {
+                    view,
                     dimension: desc.dimension,
                     width,
                     height,
                     depth_or_layers,
                     storage,
                     format_field,
-                }
-            }
-            Descriptor::Sampler(_) | Descriptor::SamplerEx(_) => {
+                })
+            },
+            |desc| {
                 self.texture_set()?;
                 // A legacy sampler is its `from_legacy` form: one check,
                 // one key, one `VkSampler` (RFC 0012 section 15).
-                let desc = match descriptor {
-                    Descriptor::SamplerEx(desc) => *desc,
-                    Descriptor::Sampler(desc) => SamplerDescEx::from_legacy(desc),
-                    _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
-                };
                 check_sampler_for_device(
                     &desc,
                     self.max_lod_bias,
@@ -645,11 +664,9 @@ impl VkHost {
                         .portability_subset
                         .allows_mutable_comparison_samplers(),
                 )?;
-                Planned::Sampler(desc)
-            }
-            // `check_write` refused every other descriptor by kind.
-            _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
-        })
+                Ok(Planned::Sampler(desc))
+            },
+        )
     }
 
     /// The image slot of `view`, taken now if it has none; the caller holds

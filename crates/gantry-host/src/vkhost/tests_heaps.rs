@@ -2470,3 +2470,64 @@ fn retired_due_fast_path_and_non_monotonic_order() {
     assert_eq!(roots.due(10), vec![RetiredRoot::Signature("s1")]);
     assert!(!roots.has_retired());
 }
+
+#[test]
+fn plan_non_buffer_plans_samplers_without_texture_table() {
+    use super::records::{plan_non_buffer, Planned};
+    use gantry_host_api::descriptor::SamplerDescEx;
+
+    let legacy = SamplerDesc::default();
+    let extended = SamplerDescEx::from_legacy(&legacy);
+
+    // Regression: sampler-heap writes pass `textures = None` (skipping the
+    // texture-table write lock) and must succeed instead of returning
+    // `GpuError::InvalidHandle`.
+    let planned_legacy = plan_non_buffer(
+        Option::<()>::None,
+        &Descriptor::Sampler(legacy),
+        |_, _, _| unreachable!("sampler must not touch texture table"),
+        |desc| Ok(Planned::Sampler(desc)),
+    )
+    .unwrap();
+    assert!(matches!(planned_legacy, Planned::Sampler(desc) if desc == extended));
+
+    let planned_ex = plan_non_buffer(
+        Option::<()>::None,
+        &Descriptor::SamplerEx(extended),
+        |_, _, _| unreachable!("sampler must not touch texture table"),
+        |desc| Ok(Planned::Sampler(desc)),
+    )
+    .unwrap();
+    assert!(matches!(planned_ex, Planned::Sampler(desc) if desc == extended));
+
+    // Texture descriptors still require a texture table.
+    let view = TextureViewId::new(1, 0);
+    for desc in [Descriptor::Texture(view), Descriptor::StorageTexture(view)] {
+        let err = plan_non_buffer(
+            Option::<()>::None,
+            &desc,
+            |_, _, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert!(matches!(err, Err(GpuError::InvalidHandle)));
+    }
+
+    // Texture descriptors forward the storage flag when `textures` is present.
+    for (desc, expect_storage) in [
+        (Descriptor::Texture(view), false),
+        (Descriptor::StorageTexture(view), true),
+    ] {
+        let mut saw = None;
+        let _ = plan_non_buffer(
+            Some(42u32),
+            &desc,
+            |token, got_view, storage| {
+                saw = Some((token, got_view, storage));
+                Ok(Planned::Ready(v_sharp(0x2000, 16)))
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(saw, Some((42u32, view, expect_storage)));
+    }
+}

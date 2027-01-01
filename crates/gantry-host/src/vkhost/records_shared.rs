@@ -114,7 +114,6 @@ impl VkHost {
                     named.push(None);
                     continue;
                 }
-                let textures = textures.ok_or(GpuError::InvalidHandle)?;
                 let plan = self.plan_record(textures, kind, descriptor)?;
                 match plan {
                     Planned::Ready(record) => {
@@ -133,6 +132,7 @@ impl VkHost {
                         if missing_slot {
                             continue;
                         }
+                        let textures = textures.ok_or(GpuError::InvalidHandle)?;
                         let Some((slot, slot64)) = self.taken_slots(textures, view, storage)?
                         else {
                             missing_slot = true;
