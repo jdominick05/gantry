@@ -12,6 +12,7 @@ mod nested_continue;
 mod nested_exit;
 mod non_dominated;
 mod reduced_shapes;
+mod rotated_header;
 mod selection_ladders;
 mod selection_merges;
 mod split_headers;

@@ -1,6 +1,6 @@
 use crate::ShaderError;
 
-use super::types::{Block, Exit, Inst, Phi, Program, Reg, Value};
+use super::types::{Block, Exit, Inst, PARKED, Phi, Program, Reg, Value};
 
 /// Rename register reads and writes after changing edges in a reducible graph.
 pub(super) fn rename(
@@ -567,6 +567,11 @@ pub(super) fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderErr
             });
         };
         entries.sort_by_key(|&e| index[e]);
+        if entries.len() == 2
+            && try_lower_rotated_header(blocks, &region, entries[0], entries[1], &order, &index)
+        {
+            continue;
+        }
         let plan = |header: usize, entry: usize| {
             let mut copy = vec![usize::MAX; blocks.len()];
             let mut copied = Vec::new();
@@ -678,6 +683,510 @@ pub(super) fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderErr
         }
         link(blocks);
     }
+}
+
+/// Whether `block` is a pure empty, `s_nop`, or `s_branch` fallthrough bridge.
+fn is_trivial_bridge(block: &Block) -> bool {
+    matches!(block.exit, Exit::Jump(_))
+        && block.insts.iter().all(|i| {
+            matches!(i.name(), "s_nop" | "s_branch")
+                && i.reads.is_empty()
+                && i.writes.is_empty()
+        })
+}
+
+/// Allocates `count` unused scalar register codes from `PARKED..=254` so
+/// synthetic selector state cannot collide with any guest register.
+fn alloc_synthetic_scalars(blocks: &[Block], count: usize) -> Option<Vec<u8>> {
+    let mut used = [false; 256];
+    for block in blocks {
+        for phi in &block.phis {
+            if let Reg::S(c) = phi.reg {
+                used[usize::from(c)] = true;
+            }
+        }
+        for inst in &block.insts {
+            for &(reg, _) in inst.reads.iter().chain(&inst.writes) {
+                if let Reg::S(c) = reg {
+                    used[usize::from(c)] = true;
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for c in PARKED..255 {
+        if !used[usize::from(c)] {
+            out.push(c);
+            if out.len() == count {
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+/// Synthesizes `s_mov_b32 dst, val` for `val` in `{0, 1}`.
+fn synth_mov_const(offset: usize, dst: u8, val: u8) -> Inst {
+    debug_assert!(val <= 1);
+    let inline = 128 + val;
+    let word = 0xBE80_0000 | (3 << 8) | u32::from(inline);
+    Inst {
+        machine: crate::gfx10::Instruction::new(offset, crate::gfx10::Encoding::Sop1, 0x003, vec![word]),
+        fields: crate::gfx10::Fields::Sop {
+            dst: Some(crate::gfx10::Operand::Scalar { code: dst, dwords: 1 }),
+            src: vec![crate::gfx10::Operand::Const(inline)],
+            imm: None,
+        },
+        reads: Vec::new(),
+        writes: vec![(Reg::S(dst), NONE)],
+    }
+}
+
+/// Synthesizes `s_cselect_b32 dst, 1, 0` (reads SCC, preserves SCC).
+fn synth_cselect_scc_bool(offset: usize, dst: u8) -> Inst {
+    let word = 0x8000_0000 | (0x00a << 23) | (128 << 8) | 129;
+    Inst {
+        machine: crate::gfx10::Instruction::new(offset, crate::gfx10::Encoding::Sop2, 0x00a, vec![word]),
+        fields: crate::gfx10::Fields::Sop {
+            dst: Some(crate::gfx10::Operand::Scalar { code: dst, dwords: 1 }),
+            src: vec![
+                crate::gfx10::Operand::Const(129),
+                crate::gfx10::Operand::Const(128),
+            ],
+            imm: None,
+        },
+        reads: vec![(Reg::Scc, NONE)],
+        writes: vec![(Reg::S(dst), NONE)],
+    }
+}
+
+/// Synthesizes `s_cmp_lg_u32 src, 0` (writes SCC).
+fn synth_cmp_lg_zero(offset: usize, src: u8) -> Inst {
+    let word = 0xBF07_8000;
+    Inst {
+        machine: crate::gfx10::Instruction::new(offset, crate::gfx10::Encoding::Sopc, 0x007, vec![word]),
+        fields: crate::gfx10::Fields::Sop {
+            dst: None,
+            src: vec![
+                crate::gfx10::Operand::Scalar { code: src, dwords: 1 },
+                crate::gfx10::Operand::Const(128),
+            ],
+            imm: None,
+        },
+        reads: vec![(Reg::S(src), NONE)],
+        writes: vec![(Reg::Scc, NONE)],
+    }
+}
+
+/// Synthesizes `s_cbranch_scc1` (reads SCC).
+fn synth_cbranch_scc1(offset: usize) -> Inst {
+    Inst {
+        machine: crate::gfx10::Instruction::new(offset, crate::gfx10::Encoding::Sopp, 0x005, vec![0xBF85_0000]),
+        fields: crate::gfx10::Fields::Sopp { imm: 0 },
+        reads: vec![(Reg::Scc, NONE)],
+        writes: Vec::new(),
+    }
+}
+
+fn make_setter_insts(offset: usize, sel_code: u8, sel_val: u8, scc_code: Option<u8>) -> Vec<Inst> {
+    let mut insts = Vec::with_capacity(1 + usize::from(scc_code.is_some()));
+    if let Some(scc) = scc_code {
+        insts.push(synth_cselect_scc_bool(offset, scc));
+    }
+    insts.push(synth_mov_const(offset, sel_code, sel_val));
+    insts
+}
+
+/// Walks backward from `start` through single-predecessor trivial bridge
+/// blocks inside `region` (excluding `a` and `b`) to find the origin block.
+fn trace_bridge_back(
+    blocks: &[Block],
+    region: &[bool],
+    a: usize,
+    b: usize,
+    start: usize,
+) -> Option<usize> {
+    let mut cur = start;
+    let mut seen = Vec::new();
+    while cur != a
+        && cur != b
+        && region[cur]
+        && is_trivial_bridge(&blocks[cur])
+        && blocks[cur].preds.len() == 1
+    {
+        if seen.contains(&cur) {
+            return None;
+        }
+        seen.push(cur);
+        cur = blocks[cur].preds[0];
+    }
+    Some(cur)
+}
+
+/// Walks forward from `start` through single-predecessor trivial bridge
+/// blocks inside `region` (excluding `a` and `b`), returning the resolved
+/// target and the traversed bridge blocks in order.
+fn trace_bridge_forward(
+    blocks: &[Block],
+    region: &[bool],
+    a: usize,
+    b: usize,
+    start: usize,
+) -> Option<(usize, Vec<usize>)> {
+    let mut cur = start;
+    let mut bridges = Vec::new();
+    while cur != a && cur != b {
+        if !region[cur] || !is_trivial_bridge(&blocks[cur]) || blocks[cur].preds.len() != 1 {
+            return None;
+        }
+        if bridges.contains(&cur) {
+            return None;
+        }
+        let Exit::Jump(next) = blocks[cur].exit else {
+            return None;
+        };
+        bridges.push(cur);
+        cur = next;
+    }
+    Some((cur, bridges))
+}
+
+/// Detects a 2-entry rotated loop header trampoline inside `region` with
+/// entries `a` and `b`, and lowers it via a single synthetic selector header
+/// block `H` without cloning the loop body.
+///
+/// Shape matched (with optional pure empty/`s_nop` fallthrough bridges):
+/// - All outside edges enter `a` or `b`.
+/// - All internal edges into `a` and `b` come exclusively from one internal
+///   trampoline block `T` whose predecessors are all inside `region` and
+///   whose conditional branch (`s_cbranch_*`) targets `{a, b}`.
+///
+/// Returns `false` without modifying `blocks` if any precondition fails.
+fn try_lower_rotated_header(
+    blocks: &mut Vec<Block>,
+    region: &[bool],
+    a: usize,
+    b: usize,
+    order: &[usize],
+    index: &[usize],
+) -> bool {
+    if a == b || a == 0 || b == 0 || index[a] == usize::MAX || index[b] == usize::MAX {
+        return false;
+    }
+    if blocks[a]
+        .preds
+        .iter()
+        .chain(&blocks[b].preds)
+        .any(|&p| index[p] == usize::MAX)
+    {
+        return false;
+    }
+
+    let mut outside_a = false;
+    let mut outside_b = false;
+    let mut internal_a = false;
+    let mut internal_b = false;
+    let mut trampoline: Option<usize> = None;
+
+    for (entry, seen_out, seen_in) in [
+        (a, &mut outside_a, &mut internal_a),
+        (b, &mut outside_b, &mut internal_b),
+    ] {
+        for &p in &blocks[entry].preds {
+            if !region[p] {
+                *seen_out = true;
+                continue;
+            }
+            *seen_in = true;
+            let Some(origin) = trace_bridge_back(blocks, region, a, b, p) else {
+                return false;
+            };
+            match trampoline {
+                None => trampoline = Some(origin),
+                Some(prev) if prev == origin => {}
+                Some(_) => return false,
+            }
+        }
+    }
+    if !outside_a || !outside_b || !internal_a || !internal_b {
+        return false;
+    }
+    let Some(t) = trampoline else {
+        return false;
+    };
+    if t == a || t == b || !region[t] {
+        return false;
+    }
+    if blocks[t].preds.is_empty()
+        || blocks[t]
+            .preds
+            .iter()
+            .any(|&p| !region[p] || index[p] == usize::MAX)
+    {
+        return false;
+    }
+    let Exit::Branch { taken, not_taken } = blocks[t].exit else {
+        return false;
+    };
+    if taken == not_taken {
+        return false;
+    }
+    if !blocks[t]
+        .insts
+        .last()
+        .is_some_and(|i| i.name().starts_with("s_cbranch_"))
+    {
+        return false;
+    }
+    let Some((taken_target, taken_bridges)) = trace_bridge_forward(blocks, region, a, b, taken)
+    else {
+        return false;
+    };
+    let Some((not_taken_target, not_taken_bridges)) =
+        trace_bridge_forward(blocks, region, a, b, not_taken)
+    else {
+        return false;
+    };
+    if !((taken_target == a && not_taken_target == b)
+        || (taken_target == b && not_taken_target == a))
+    {
+        return false;
+    }
+
+    let (live_in, _) = liveness(blocks, order);
+    let preserve_scc = contains(&live_in[a], Reg::Scc) || contains(&live_in[b], Reg::Scc);
+    let Some(codes) = alloc_synthetic_scalars(blocks, 1 + usize::from(preserve_scc)) else {
+        return false;
+    };
+    let sel_code = codes[0];
+    let scc_code = preserve_scc.then(|| codes[1]);
+
+    let mut outside_preds: Vec<usize> = blocks[a]
+        .preds
+        .iter()
+        .chain(&blocks[b].preds)
+        .copied()
+        .filter(|&p| !region[p])
+        .collect();
+    outside_preds.sort_unstable();
+    outside_preds.dedup();
+
+    let h_offset = blocks[a].offset;
+    let h_idx = blocks.len();
+    blocks.push(Block {
+        offset: h_offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: vec![
+            synth_cmp_lg_zero(h_offset, sel_code),
+            synth_cbranch_scc1(h_offset),
+        ],
+        exit: Exit::Branch {
+            taken: b,
+            not_taken: a,
+        },
+    });
+    if let Some(scc) = scc_code {
+        let r_a = blocks.len();
+        blocks.push(Block {
+            offset: blocks[a].offset,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: vec![synth_cmp_lg_zero(blocks[a].offset, scc)],
+            exit: Exit::Jump(a),
+        });
+        let r_b = blocks.len();
+        blocks.push(Block {
+            offset: blocks[b].offset,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: vec![synth_cmp_lg_zero(blocks[b].offset, scc)],
+            exit: Exit::Jump(b),
+        });
+        blocks[h_idx].exit = Exit::Branch {
+            taken: r_b,
+            not_taken: r_a,
+        };
+    }
+
+    // Back-edge diamond: T -> {t_taken, t_not_taken} -> t_join -> H.
+    let t_join = blocks.len();
+    blocks.push(Block {
+        offset: blocks[t].offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: Vec::new(),
+        exit: Exit::Jump(h_idx),
+    });
+    let mut new_taken = taken;
+    let mut new_not_taken = not_taken;
+    for (arm_target, arm_bridges, is_taken) in [
+        (taken_target, taken_bridges, true),
+        (not_taken_target, not_taken_bridges, false),
+    ] {
+        let sel_val = u8::from(arm_target == b);
+        if let Some(&last_bridge) = arm_bridges.last() {
+            let bridge_offset = blocks[last_bridge].offset;
+            blocks[last_bridge]
+                .insts
+                .retain(|i| !matches!(i.name(), "s_nop" | "s_branch"));
+            blocks[last_bridge]
+                .insts
+                .extend(make_setter_insts(bridge_offset, sel_code, sel_val, scc_code));
+            blocks[last_bridge].exit = Exit::Jump(t_join);
+        } else {
+            let edge_offset = blocks[arm_target].offset;
+            let edge = blocks.len();
+            blocks.push(Block {
+                offset: edge_offset,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: make_setter_insts(edge_offset, sel_code, sel_val, scc_code),
+                exit: Exit::Jump(t_join),
+            });
+            if is_taken {
+                new_taken = edge;
+            } else {
+                new_not_taken = edge;
+            }
+        }
+    }
+    blocks[t].exit = Exit::Branch {
+        taken: new_taken,
+        not_taken: new_not_taken,
+    };
+
+    // Redirect every external edge entering {a, b} to set `sel` and jump to H.
+    for p in outside_preds {
+        let exit = blocks[p].exit;
+        match exit {
+            Exit::Branch { taken, not_taken }
+                if (taken == a && not_taken == b) || (taken == b && not_taken == a) =>
+            {
+                let o_join = blocks.len();
+                blocks.push(Block {
+                    offset: blocks[p].offset,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Jump(h_idx),
+                });
+                let e_taken = blocks.len();
+                blocks.push(Block {
+                    offset: blocks[taken].offset,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: make_setter_insts(
+                        blocks[taken].offset,
+                        sel_code,
+                        u8::from(taken == b),
+                        scc_code,
+                    ),
+                    exit: Exit::Jump(o_join),
+                });
+                let e_not_taken = blocks.len();
+                blocks.push(Block {
+                    offset: blocks[not_taken].offset,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: make_setter_insts(
+                        blocks[not_taken].offset,
+                        sel_code,
+                        u8::from(not_taken == b),
+                        scc_code,
+                    ),
+                    exit: Exit::Jump(o_join),
+                });
+                blocks[p].exit = Exit::Branch {
+                    taken: e_taken,
+                    not_taken: e_not_taken,
+                };
+            }
+            Exit::Branch { taken, not_taken }
+                if taken == not_taken && (taken == a || taken == b) =>
+            {
+                let e = blocks.len();
+                blocks.push(Block {
+                    offset: blocks[taken].offset,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: make_setter_insts(
+                        blocks[taken].offset,
+                        sel_code,
+                        u8::from(taken == b),
+                        scc_code,
+                    ),
+                    exit: Exit::Jump(h_idx),
+                });
+                blocks[p].exit = Exit::Branch {
+                    taken: e,
+                    not_taken: e,
+                };
+            }
+            Exit::Branch { taken, not_taken } => {
+                let new_t = if taken == a || taken == b {
+                    let e = blocks.len();
+                    blocks.push(Block {
+                        offset: blocks[taken].offset,
+                        preds: Vec::new(),
+                        phis: Vec::new(),
+                        insts: make_setter_insts(
+                            blocks[taken].offset,
+                            sel_code,
+                            u8::from(taken == b),
+                            scc_code,
+                        ),
+                        exit: Exit::Jump(h_idx),
+                    });
+                    e
+                } else {
+                    taken
+                };
+                let new_nt = if not_taken == a || not_taken == b {
+                    let e = blocks.len();
+                    blocks.push(Block {
+                        offset: blocks[not_taken].offset,
+                        preds: Vec::new(),
+                        phis: Vec::new(),
+                        insts: make_setter_insts(
+                            blocks[not_taken].offset,
+                            sel_code,
+                            u8::from(not_taken == b),
+                            scc_code,
+                        ),
+                        exit: Exit::Jump(h_idx),
+                    });
+                    e
+                } else {
+                    not_taken
+                };
+                blocks[p].exit = Exit::Branch {
+                    taken: new_t,
+                    not_taken: new_nt,
+                };
+            }
+            Exit::Jump(target) if target == a || target == b => {
+                let e = blocks.len();
+                blocks.push(Block {
+                    offset: blocks[target].offset,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: make_setter_insts(
+                        blocks[target].offset,
+                        sel_code,
+                        u8::from(target == b),
+                        scc_code,
+                    ),
+                    exit: Exit::Jump(h_idx),
+                });
+                blocks[p].exit = Exit::Jump(e);
+            }
+            _ => {}
+        }
+    }
+
+    link(blocks);
+    true
 }
 
 /// Maximum number of blocks in a single cloned shared-exit tail region.
