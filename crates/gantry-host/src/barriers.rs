@@ -257,9 +257,74 @@ struct BufferPending {
     dst_access: vk::AccessFlags2,
 }
 
+/// Maximum image or memory barriers formatted on the stack inside
+/// [`Barriers::record`] without allocating.
+const INLINE_RECORD_BARRIERS: usize = 16;
+
+/// Whether a global memory barrier with the given scopes orders all prior
+/// color and depth-stencil attachment writes before all subsequent color and
+/// depth-stencil attachment reads and writes.
+pub fn covers_attachment_sync(
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+) -> bool {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    let stages_cover = |mask: S| {
+        if mask.contains(S::ALL_COMMANDS) || mask.contains(S::ALL_GRAPHICS) {
+            return true;
+        }
+        mask.contains(S::COLOR_ATTACHMENT_OUTPUT)
+            && mask.contains(S::EARLY_FRAGMENT_TESTS)
+            && mask.contains(S::LATE_FRAGMENT_TESTS)
+    };
+    let src_writes = src_access.contains(A::MEMORY_WRITE)
+        || (src_access.contains(A::COLOR_ATTACHMENT_WRITE)
+            && src_access.contains(A::DEPTH_STENCIL_ATTACHMENT_WRITE));
+    let dst_color_r =
+        dst_access.contains(A::MEMORY_READ) || dst_access.contains(A::COLOR_ATTACHMENT_READ);
+    let dst_color_w =
+        dst_access.contains(A::MEMORY_WRITE) || dst_access.contains(A::COLOR_ATTACHMENT_WRITE);
+    let dst_ds_r = dst_access.contains(A::MEMORY_READ)
+        || dst_access.contains(A::DEPTH_STENCIL_ATTACHMENT_READ);
+    let dst_ds_w = dst_access.contains(A::MEMORY_WRITE)
+        || dst_access.contains(A::DEPTH_STENCIL_ATTACHMENT_WRITE);
+    stages_cover(src_stage)
+        && stages_cover(dst_stage)
+        && src_writes
+        && dst_color_r
+        && dst_color_w
+        && dst_ds_r
+        && dst_ds_w
+}
+
+fn push_unique_memory_barrier(
+    barriers: &mut [vk::MemoryBarrier2<'static>],
+    len: &mut usize,
+    p: &BufferPending,
+) {
+    let held = barriers[..*len].iter().any(|b| {
+        b.src_stage_mask == p.src_stage
+            && b.src_access_mask == p.src_access
+            && b.dst_stage_mask == p.dst_stage
+            && b.dst_access_mask == p.dst_access
+    });
+    if !held {
+        barriers[*len] = vk::MemoryBarrier2::default()
+            .src_stage_mask(p.src_stage)
+            .src_access_mask(p.src_access)
+            .dst_stage_mask(p.dst_stage)
+            .dst_access_mask(p.dst_access);
+        *len += 1;
+    }
+}
+
 /// One memory barrier for each distinct pair of scopes among `pending`. Each
 /// orders what a buffer barrier with its scopes would, on all memory, and no
 /// stage or access is added to any scope.
+#[cfg(test)]
 fn memory_barriers(pending: &[BufferPending]) -> Vec<vk::MemoryBarrier2<'static>> {
     let mut barriers: Vec<vk::MemoryBarrier2<'static>> = Vec::new();
     for p in pending {
@@ -441,6 +506,21 @@ impl Barriers {
         self.images.is_empty() && self.buffers.is_empty()
     }
 
+    /// Discard any queued transitions without recording them (keeping buffer
+    /// capacity for reuse).
+    pub fn clear(&mut self) {
+        self.images.clear();
+        self.buffers.clear();
+    }
+
+    /// Whether any pending buffer (global memory) transition in this batch
+    /// satisfies [`covers_attachment_sync`].
+    pub fn buffers_cover_attachment_sync(&self) -> bool {
+        self.buffers
+            .iter()
+            .any(|p| covers_attachment_sync(p.src_stage, p.src_access, p.dst_stage, p.dst_access))
+    }
+
     /// Record and clear the batch. A same-state transition still orders work
     /// in the requested stage and access scopes, including consecutive writes.
     pub fn record(&mut self, device: &ash::Device, cmd: vk::CommandBuffer) {
@@ -456,40 +536,81 @@ impl Barriers {
                 pending.old_layout = *layout.lock().expect("image layout");
             }
         }
-        let image_barriers: Vec<vk::ImageMemoryBarrier2> = self
-            .images
-            .drain(..)
-            .map(|pending| {
-                let window = pending.window;
-                let barrier = vk::ImageMemoryBarrier2::default()
-                    .image(pending.image)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(pending.aspect)
-                            .base_mip_level(window.base_mip)
-                            .level_count(window.mip_count)
-                            .base_array_layer(window.base_layer)
-                            .layer_count(window.layer_count),
-                    )
-                    .old_layout(pending.old_layout)
-                    .new_layout(pending.new_layout)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .src_stage_mask(pending.src_stage)
-                    .src_access_mask(pending.src_access)
-                    .dst_stage_mask(pending.dst_stage)
-                    .dst_access_mask(pending.dst_access);
-                if let Some(layout) = &pending.layout {
-                    *layout.lock().expect("image layout") = pending.new_layout;
+        let build_image = |pending: ImagePending| {
+            let window = pending.window;
+            let barrier = vk::ImageMemoryBarrier2::default()
+                .image(pending.image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(pending.aspect)
+                        .base_mip_level(window.base_mip)
+                        .level_count(window.mip_count)
+                        .base_array_layer(window.base_layer)
+                        .layer_count(window.layer_count),
+                )
+                .old_layout(pending.old_layout)
+                .new_layout(pending.new_layout)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .src_stage_mask(pending.src_stage)
+                .src_access_mask(pending.src_access)
+                .dst_stage_mask(pending.dst_stage)
+                .dst_access_mask(pending.dst_access);
+            if let Some(layout) = &pending.layout {
+                *layout.lock().expect("image layout") = pending.new_layout;
+            }
+            barrier
+        };
+        let mut img_stack = [vk::ImageMemoryBarrier2::default(); INLINE_RECORD_BARRIERS];
+        let mut img_heap: Vec<vk::ImageMemoryBarrier2<'static>> = Vec::new();
+        let img_slice: &[vk::ImageMemoryBarrier2<'static>] =
+            if self.images.len() <= INLINE_RECORD_BARRIERS {
+                let mut len = 0;
+                for pending in self.images.drain(..) {
+                    img_stack[len] = build_image(pending);
+                    len += 1;
                 }
-                barrier
-            })
-            .collect();
-        let memory = memory_barriers(&self.buffers);
+                &img_stack[..len]
+            } else {
+                img_heap.reserve(self.images.len());
+                for pending in self.images.drain(..) {
+                    img_heap.push(build_image(pending));
+                }
+                img_heap.as_slice()
+            };
+        let mut mem_stack = [vk::MemoryBarrier2::default(); INLINE_RECORD_BARRIERS];
+        let mut mem_heap: Vec<vk::MemoryBarrier2<'static>> = Vec::new();
+        let mem_slice: &[vk::MemoryBarrier2<'static>] =
+            if self.buffers.len() <= INLINE_RECORD_BARRIERS {
+                let mut len = 0;
+                for p in &self.buffers {
+                    push_unique_memory_barrier(&mut mem_stack, &mut len, p);
+                }
+                &mem_stack[..len]
+            } else {
+                for p in &self.buffers {
+                    let held = mem_heap.iter().any(|b| {
+                        b.src_stage_mask == p.src_stage
+                            && b.src_access_mask == p.src_access
+                            && b.dst_stage_mask == p.dst_stage
+                            && b.dst_access_mask == p.dst_access
+                    });
+                    if !held {
+                        mem_heap.push(
+                            vk::MemoryBarrier2::default()
+                                .src_stage_mask(p.src_stage)
+                                .src_access_mask(p.src_access)
+                                .dst_stage_mask(p.dst_stage)
+                                .dst_access_mask(p.dst_access),
+                        );
+                    }
+                }
+                mem_heap.as_slice()
+            };
         self.buffers.clear();
         let dependency = vk::DependencyInfo::default()
-            .image_memory_barriers(&image_barriers)
-            .memory_barriers(&memory);
+            .image_memory_barriers(img_slice)
+            .memory_barriers(mem_slice);
         unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
     }
 }
@@ -746,5 +867,71 @@ mod tests {
             ]
         );
         assert!(memory_barriers(&[]).is_empty());
+    }
+
+    #[test]
+    fn covers_attachment_sync_checks_stages_and_accesses() {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let att_stages =
+            S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+        let att_writes = A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let att_rw = A::COLOR_ATTACHMENT_READ
+            | A::COLOR_ATTACHMENT_WRITE
+            | A::DEPTH_STENCIL_ATTACHMENT_READ
+            | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+
+        assert!(covers_attachment_sync(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        ));
+        assert!(covers_attachment_sync(
+            S::ALL_GRAPHICS,
+            att_writes,
+            S::ALL_GRAPHICS,
+            att_rw,
+        ));
+        assert!(covers_attachment_sync(
+            att_stages, att_writes, att_stages, att_rw,
+        ));
+        // Missing depth-stencil stages.
+        assert!(!covers_attachment_sync(
+            S::COLOR_ATTACHMENT_OUTPUT,
+            att_writes,
+            att_stages,
+            att_rw,
+        ));
+        // Missing dst read access.
+        assert!(!covers_attachment_sync(
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+            S::ALL_COMMANDS,
+            A::MEMORY_WRITE,
+        ));
+        // Compute-only or transfer-only barriers must not clear attachment dirtiness.
+        assert!(!covers_attachment_sync(
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            S::COMPUTE_SHADER,
+            A::SHADER_READ | A::SHADER_WRITE,
+        ));
+        assert!(!covers_attachment_sync(
+            S::ALL_COMMANDS,
+            A::empty(),
+            S::TRANSFER,
+            A::TRANSFER_WRITE,
+        ));
+
+        let mut batch = Barriers::new();
+        batch.transition_buffer(
+            vk::Buffer::null(),
+            ResourceState::Common,
+            ResourceState::CopyDest,
+        );
+        assert!(!batch.buffers_cover_attachment_sync());
+        batch.clear();
+        assert!(batch.is_empty());
     }
 }

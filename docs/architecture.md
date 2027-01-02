@@ -1081,11 +1081,13 @@ stateDiagram-v2
   timeline has reached that value.
 - `begin` on a list that is not `Closed` is
   `InvalidArgument("command list is already open")`.
-- `end` is refused while a render pass is open. On success it first records one
-  global memory barrier (`record_visible`) from every write so far to all later
-  commands and to the host, which is why a fence wait is sufficient before a
-  readback map.
-- `submit` accepts only `Ready` lists and returns them to `Closed`.
+- `end` is refused while a render pass is open.
+- `submit` accepts only `Ready` lists and returns them to `Closed`. When a
+  submission contains at least one command list, the host appends one
+  pre-recorded `record_visible` command buffer at the tail of the submission
+  (before `marks.end()` when submission markers are active), making every write
+  available and visible to later commands and to the host so a fence wait is
+  sufficient before a readback map.
 
 ### 6.5 Submission
 

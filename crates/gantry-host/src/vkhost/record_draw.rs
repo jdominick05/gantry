@@ -155,27 +155,38 @@ fn depth_clear(depth: f32, stencil: u8) -> vk::ClearValue {
     }
 }
 
-/// Begin a rendering instance after every earlier attachment write, so its
-/// loads and writes follow them as D3D12 orders writes to a target in one
-/// state with no barrier.
-fn begin_rendering(device: &ash::Device, cmd: vk::CommandBuffer, info: &vk::RenderingInfo<'_>) {
-    use vk::AccessFlags2 as A;
-    use vk::PipelineStageFlags2 as S;
-    let stages = S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
-    let barriers = [memory_barrier(
-        stages,
-        A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        stages,
-        A::COLOR_ATTACHMENT_READ
-            | A::COLOR_ATTACHMENT_WRITE
-            | A::DEPTH_STENCIL_ATTACHMENT_READ
-            | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
-    )];
+/// Begin a rendering instance after every earlier attachment write when
+/// `attachments_dirty` is true, so its loads and writes follow them as D3D12
+/// orders writes to a target in one state with no barrier. When a covering
+/// global memory barrier has already run since the last pass close or clear on
+/// this list, the redundant pre-pass barrier is elided.
+fn begin_rendering(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    info: &vk::RenderingInfo<'_>,
+    attachments_dirty: &mut bool,
+) {
     unsafe {
-        device.cmd_pipeline_barrier2(
-            cmd,
-            &vk::DependencyInfo::default().memory_barriers(&barriers),
-        );
+        if *attachments_dirty {
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            let stages =
+                S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+            let barriers = [memory_barrier(
+                stages,
+                A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                stages,
+                A::COLOR_ATTACHMENT_READ
+                    | A::COLOR_ATTACHMENT_WRITE
+                    | A::DEPTH_STENCIL_ATTACHMENT_READ
+                    | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )];
+            device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&barriers),
+            );
+            *attachments_dirty = false;
+        }
         device.cmd_begin_rendering(cmd, info);
     }
 }
@@ -296,7 +307,12 @@ impl VkHost {
                 };
                 let layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
                 let colors = [attachment(image_view, layout, ops, value)];
-                begin_rendering(device, vk_list.cmd, &info.color_attachments(&colors));
+                begin_rendering(
+                    device,
+                    vk_list.cmd,
+                    &info.color_attachments(&colors),
+                    &mut entry.attachments_dirty,
+                );
             }
             Clear::Depth(depth, stencil) => {
                 let value = depth_clear(depth, stencil);
@@ -318,10 +334,11 @@ impl VkHost {
                 if plan.stencil {
                     info = info.stencil_attachment(&stencil);
                 }
-                begin_rendering(device, vk_list.cmd, &info);
+                begin_rendering(device, vk_list.cmd, &info, &mut entry.attachments_dirty);
             }
         }
         unsafe { device.cmd_end_rendering(vk_list.cmd) };
+        entry.attachments_dirty = true;
         let used = [Used::View(view), Used::Texture(found.view.texture)];
         entry.list.uses(&used);
         entry.list.note_recorded_bytes(CMD_RENDER_PASS_BYTES);
@@ -954,7 +971,7 @@ impl VkHost {
                 info = info.stencil_attachment(stencil);
             }
         }
-        begin_rendering(device, vk_list.cmd, &info);
+        begin_rendering(device, vk_list.cmd, &info, &mut entry.attachments_dirty);
         entry.list.draw.a8_paths =
             a8::pass_paths_slots(color_descs.iter().map(Option::as_ref), &self.features.a8);
         entry.list.draw.pass = Some(plan.pass);
@@ -981,6 +998,7 @@ impl VkHost {
             return Err(GpuError::InvalidArgument("no render pass is active"));
         }
         unsafe { self.context.device.cmd_end_rendering(vk_list.cmd) };
+        entry.attachments_dirty = true;
         entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
@@ -1517,8 +1535,9 @@ impl VkHost {
         if plan.has_stencil {
             info = info.stencil_attachment(&stencil_att);
         }
-        begin_rendering(device, vk_list.cmd, &info);
+        begin_rendering(device, vk_list.cmd, &info, &mut entry.attachments_dirty);
         unsafe { device.cmd_end_rendering(vk_list.cmd) };
+        entry.attachments_dirty = true;
         let used = [Used::View(view), Used::Texture(found.view.texture)];
         entry.list.uses(&used);
         entry.list.note_recorded_bytes(CMD_RENDER_PASS_BYTES);

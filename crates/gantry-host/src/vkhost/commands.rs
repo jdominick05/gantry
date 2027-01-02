@@ -1249,8 +1249,43 @@ pub(crate) fn check_barriers(
     check_barriers_with_separate(barriers, buffer, texture, false)
 }
 
+/// Validate a single barrier against `buffer`/`texture` lookups.
+pub(crate) fn check_barrier_with_separate(
+    barrier: &Barrier,
+    buffer: impl Fn(BufferId) -> GpuResult<BufferDesc>,
+    texture: impl Fn(TextureId) -> GpuResult<TextureDesc>,
+    separate_depth_stencil: bool,
+) -> GpuResult<Checked> {
+    match barrier.target {
+        BarrierTarget::Buffer(id) => {
+            buffer(id)?;
+            if barrier.after == ResourceState::Undefined {
+                return Err(GpuError::InvalidArgument("barrier to the undefined state"));
+            }
+            Ok(Checked::Buffer(
+                id,
+                buffer_state(barrier.before)?,
+                buffer_state(barrier.after)?,
+            ))
+        }
+        BarrierTarget::Texture {
+            texture: id,
+            subresource,
+        } => check_texture_barrier_with_separate(
+            &texture(id)?,
+            id,
+            subresource,
+            barrier.before,
+            barrier.after,
+            separate_depth_stencil,
+        )
+        .map(Checked::Texture),
+    }
+}
+
 /// Same as [`check_barriers`], with `separate_depth_stencil` forwarded to
 /// [`check_texture_barrier_with_separate`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_barriers_with_separate(
     barriers: &[Barrier],
     buffer: impl Fn(BufferId) -> GpuResult<BufferDesc>,
@@ -1259,30 +1294,8 @@ pub(crate) fn check_barriers_with_separate(
 ) -> GpuResult<Vec<Checked>> {
     barriers
         .iter()
-        .map(|barrier| match barrier.target {
-            BarrierTarget::Buffer(id) => {
-                buffer(id)?;
-                if barrier.after == ResourceState::Undefined {
-                    return Err(GpuError::InvalidArgument("barrier to the undefined state"));
-                }
-                Ok(Checked::Buffer(
-                    id,
-                    buffer_state(barrier.before)?,
-                    buffer_state(barrier.after)?,
-                ))
-            }
-            BarrierTarget::Texture {
-                texture: id,
-                subresource,
-            } => check_texture_barrier_with_separate(
-                &texture(id)?,
-                id,
-                subresource,
-                barrier.before,
-                barrier.after,
-                separate_depth_stencil,
-            )
-            .map(Checked::Texture),
+        .map(|barrier| {
+            check_barrier_with_separate(barrier, &buffer, &texture, separate_depth_stencil)
         })
         .collect()
 }

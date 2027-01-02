@@ -19,10 +19,11 @@
 //!   (`pool_cache`) behind a generational id (`commands::Commands`). It records
 //!   buffer barriers through [`Barriers`](crate::barriers::Barriers) and buffer copies through the same checked
 //!   recorder as [`crate::command::CommandList::copy_buffer`], after the
-//!   neutral checks in `MockHost`'s order and categories. Every list ends with
-//!   one global memory barrier that makes its writes available and visible to
-//!   the host and to later submissions, so a fence wait is enough before a
-//!   readback map, as on a D3D12 host. `begin` never blocks: it takes a
+//!   neutral checks in `MockHost`'s order and categories. Every non-empty
+//!   submission ends with one pre-recorded global memory barrier command buffer
+//!   that makes its writes available and visible to the host and to later
+//!   submissions, so a fence wait is enough before a readback map, as on a
+//!   D3D12 host. `begin` never blocks: it takes a
 //!   command pool no other list is recording into and a new buffer of it,
 //!   whatever the GPU still runs.
 //! - A fence is one timeline semaphore with the caller's values. `submit` puts
@@ -41,7 +42,12 @@
 //!   Views are image views; destroying a texture destroys its views. Texture
 //!   barriers translate both states through [`Barriers`](crate::barriers::Barriers), with the old layout
 //!   taken from `before`, and texture copies record `vkCmdCopyImage` and the
-//!   buffer/image copies in the transfer layouts.
+//!   buffer/image copies in the transfer layouts. When a submission contains
+//!   at least one command list, one pre-recorded global memory barrier command
+//!   buffer is appended at the tail of `vkQueueSubmit2` to make its writes
+//!   available and visible to the host and to later submissions, so a fence
+//!   wait is enough before a readback map, as on a D3D12 host. `begin` never
+//!   blocks: it takes a
 //! - (#159) A root signature is RFC 0008's push-constant block
 //!   (`roots::root_layout`), checked by the shared refusals and the block
 //!   budget before anything is created; static samplers take RFC 0005
@@ -202,7 +208,7 @@ use draws::{Clear, Draw, DrawCaps};
 use heaps::Heaps;
 #[cfg(test)]
 use lifecycle::collect_due;
-use lifecycle::{begin_recording_raw, record_visible};
+use lifecycle::{begin_recording_raw, create_visible_cmd};
 use loss::DeviceLossGate;
 use metrics::{ModuleScanCache, PipelineMetrics};
 pub use metrics::{PipelineMetricsSnapshot, VK_CREATE_DURATION_BUCKETS};
@@ -389,6 +395,13 @@ struct VkListEntry {
     last_blend_constants: Option<[u32; 4]>,
     /// Last index buffer binding emitted on this command buffer.
     last_index_buffer: Option<(vk::Buffer, u64, vk::IndexType)>,
+    /// Whether prior attachment writes (possibly from an earlier list in the
+    /// same submission, or a closed pass / attachment clear in this list) have
+    /// not yet been synchronized before the next `vkCmdBeginRendering`.
+    attachments_dirty: bool,
+    /// Reusable barrier batch scratch to avoid per-call heap allocations in
+    /// `barriers_now`.
+    barrier_scratch: crate::barriers::Barriers,
 }
 
 impl VkListEntry {
@@ -407,6 +420,8 @@ impl VkListEntry {
             last_depth_bounds: None,
             last_blend_constants: None,
             last_index_buffer: None,
+            attachments_dirty: true,
+            barrier_scratch: crate::barriers::Barriers::new(),
         }
     }
 
@@ -420,6 +435,8 @@ impl VkListEntry {
         self.last_depth_bounds = None;
         self.last_blend_constants = None;
         self.last_index_buffer = None;
+        self.attachments_dirty = true;
+        self.barrier_scratch.clear();
     }
 
     /// Record that `vkCmdPushConstants` was called with `layout`. Per Vulkan's
@@ -674,6 +691,12 @@ pub struct VkHost {
     /// The command pools lists record into (Level 9 leaf lock; no Vulkan
     /// calls while held).
     command_pools: SharedPools<vk::CommandPool, vk::CommandBuffer>,
+    /// Immutable pool owning `visible_cmd`, destroyed in `Drop`.
+    visible_pool: vk::CommandPool,
+    /// Pre-recorded `SIMULTANEOUS_USE` command buffer containing only
+    /// `record_visible`, appended once per non-empty submission instead of at
+    /// the end of every command list.
+    visible_cmd: vk::CommandBuffer,
     /// Recycled `DEVICE_LOCAL` transient staging/indirect-clamp buffers (Level
     /// 9 leaf lock; no Vulkan calls while held).
     staging_pool: StagingBufferPool<Buffer>,
@@ -972,10 +995,22 @@ impl VkHost {
                     return Err(error);
                 }
             };
+        let (visible_pool, visible_cmd) = match create_visible_cmd(&context.device, context.family)
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                unsafe {
+                    context.device.destroy_pipeline_cache(pipeline_cache, None);
+                    context.device.destroy_semaphore(timeline.semaphore(), None);
+                }
+                return Err(error.into());
+            }
+        };
         let texture_set = match TextureSet::new(&context, &allocator) {
             Ok(set) => set,
             Err(error) => {
                 unsafe {
+                    context.device.destroy_command_pool(visible_pool, None);
                     context.device.destroy_pipeline_cache(pipeline_cache, None);
                     context.device.destroy_semaphore(timeline.semaphore(), None);
                 }
@@ -1206,6 +1241,8 @@ impl VkHost {
             queue_lock,
             lists: RwLock::new(Registry::new()),
             command_pools: SharedPools::new(pool_limits),
+            visible_pool,
+            visible_cmd,
             staging_pool: StagingBufferPool::new(StagingPoolLimits::default()),
             other_retired_min: AtomicU64::new(u64::MAX),
             roots: RwLock::new(Roots::new()),
