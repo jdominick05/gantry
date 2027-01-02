@@ -36,7 +36,6 @@ use super::{
 };
 use crate::barriers::Barriers;
 use crate::command::record_buffer_copy;
-use crate::resources::MemoryKind;
 use crate::sync::{barrier as memory_barrier, timeline_semaphore};
 
 /// Command list entries looked up outside `submission`, avoiding heap
@@ -165,9 +164,8 @@ impl VkHost {
             self.drop_vk_list(&mut entry.list);
             std::mem::take(&mut entry.staging)
         };
-        for buffer in stale {
-            self.allocator.destroy_buffer(buffer);
-        }
+        self.staging_pool
+            .recycle_unsubmitted(&self.allocator, stale);
         // A pool that this let go of for good need not wait for a submission.
         self.reclaim_waiting_command_pools();
     }
@@ -201,9 +199,8 @@ impl VkHost {
         // The new recording discards the old one's, which no submission ran.
         let stale = std::mem::take(&mut entry.staging);
         drop(entry);
-        for buffer in stale {
-            self.allocator.destroy_buffer(buffer);
-        }
+        self.staging_pool
+            .recycle_unsubmitted(&self.allocator, stale);
         Ok(())
     }
 
@@ -252,9 +249,8 @@ impl VkHost {
         // The discarded recording was never submitted.
         let stale = std::mem::take(&mut entry.staging);
         drop(entry);
-        for buffer in stale {
-            self.allocator.destroy_buffer(buffer);
-        }
+        self.staging_pool
+            .recycle_unsubmitted(&self.allocator, stale);
         self.reclaim_waiting_command_pools();
         Ok(())
     }
@@ -394,11 +390,7 @@ impl VkHost {
             block_staging_plan(&src_desc, &dst_desc, &regions)
         };
         if let Some(plan) = staging_plan {
-            let staging = match self.allocator.create_staging_buffer(
-                plan.size,
-                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryKind::Device,
-            ) {
+            let staging = match self.acquire_staging(plan.size) {
                 Ok(staging) => staging,
                 Err(error) => {
                     drop(textures);
@@ -923,17 +915,14 @@ impl VkHost {
                     }
                     // (RFC 0011 section 6.7) Retire per-list staging while still
                     // holding `submission` so a subsequent `wait_idle` sees it.
-                    let mut retired_staging = false;
                     for guard in guards.as_mut_slice() {
                         if !guard.staging.is_empty() {
-                            submission
-                                .staging_retired
-                                .extend(guard.staging.drain(..).map(|buffer| (value, buffer)));
-                            retired_staging = true;
+                            self.staging_pool.retire_submitted(
+                                &self.allocator,
+                                value,
+                                guard.staging.drain(..),
+                            );
                         }
-                    }
-                    if retired_staging {
-                        self.note_other_retired(value);
                     }
                     if has_fences {
                         self.fences_write().submitted_fences(desc, value);
@@ -985,6 +974,9 @@ impl VkHost {
         // `submission` when non-pool retirements are actually due.
         let completed = self.poll_timeline_completed();
         self.reclaim_due_command_pools(completed);
+        if self.staging_pool.has_due_retired(completed) {
+            self.staging_pool.reclaim(&self.allocator, completed);
+        }
         if completed >= self.other_retired_min.load(Ordering::Acquire) {
             let submission = self.submission();
             self.release_due(submission, completed);

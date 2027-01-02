@@ -3965,3 +3965,255 @@ fn resolve_with_checked_caches_full_blocks_and_invalidates_on_write_or_epoch() {
         invalid("descriptor range is not written")
     );
 }
+
+#[test]
+fn resolve_with_checked_promotes_partial_blocks_and_guards_outside_dead_views() {
+    use std::sync::atomic::Ordering;
+
+    use super::heaps::RECORD_BLOCK;
+    use super::textures::TextureTable;
+
+    let mut textures = TextureTable::<(), ()>::new();
+    let tex_desc = TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+    let tex = textures.insert(tex_desc, (), 0);
+    let live_a = textures.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), ());
+    let live_b = textures.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), ());
+    let dead = textures.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), ());
+    let _ = textures.destroy_view(dead);
+    let epoch1 = textures.destroy_epoch();
+
+    let id = DescriptorHeapId::new(0, 0);
+    let base = 0x20_0000;
+    let count = RECORD_BLOCK as u32;
+    let mut h = heap(SRV, count, base);
+    // Write live views inside [4..8] and [100..101], leaving the rest unwritten.
+    h.store(4, vec![Some(texture_record(live_a, 1, 4, 4)); 4]);
+    h.store(100, vec![Some(texture_record(live_b, 2, 4, 4))]);
+
+    // First partial resolve validates [4..8] plus remaining live_b at slot 100
+    // and promotes validated_tex_epoch for the whole block.
+    let mut view_calls = 0usize;
+    let addr = h
+        .resolve_with_checked(&DescriptorRange::new(id, 4, 4), |query| match query {
+            None => Ok(Some(epoch1)),
+            Some(view) => {
+                view_calls += 1;
+                textures.view_texture(view).map(|_| None)
+            }
+        })
+        .unwrap();
+    assert_eq!(addr, base + 4 * u64::from(h.stride()));
+    assert_eq!(view_calls, 5); // 4 in slice + 1 outside slice
+    assert_eq!(
+        h.record_block(0)
+            .validated_tex_epoch
+            .load(Ordering::Acquire),
+        epoch1
+    );
+
+    // Subsequent partial resolves anywhere in the same block at the same epoch
+    // make ZERO view lookups.
+    h.resolve_with_checked(&DescriptorRange::new(id, 4, 4), |query| match query {
+        None => Ok(Some(epoch1)),
+        Some(_) => {
+            view_calls += 1;
+            Ok(None)
+        }
+    })
+    .unwrap();
+    h.resolve_with_checked(&DescriptorRange::new(id, 100, 1), |query| match query {
+        None => Ok(Some(epoch1)),
+        Some(_) => {
+            view_calls += 1;
+            Ok(None)
+        }
+    })
+    .unwrap();
+    assert_eq!(view_calls, 5);
+
+    // Unwritten slots still fail even while validated_tex_epoch is cached.
+    assert_eq!(
+        h.resolve_with_checked(&DescriptorRange::new(id, 0, 8), |query| match query {
+            None => Ok(Some(epoch1)),
+            Some(_) => {
+                view_calls += 1;
+                Ok(None)
+            }
+        }),
+        invalid("descriptor range is not written")
+    );
+    assert_eq!(view_calls, 5);
+
+    // Dead view outside the requested partial slice must NOT fail the slice and
+    // must NOT set validated_tex_epoch.
+    h.store(200, vec![Some(texture_record(dead, 3, 4, 4))]);
+    assert_eq!(
+        h.record_block(0)
+            .validated_tex_epoch
+            .load(Ordering::Acquire),
+        0
+    );
+    view_calls = 0;
+    let addr = h
+        .resolve_with_checked(&DescriptorRange::new(id, 4, 4), |query| match query {
+            None => Ok(Some(epoch1)),
+            Some(view) => {
+                view_calls += 1;
+                textures.view_texture(view).map(|_| None)
+            }
+        })
+        .unwrap();
+    assert_eq!(addr, base + 4 * u64::from(h.stride()));
+    assert_eq!(
+        h.record_block(0)
+            .validated_tex_epoch
+            .load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(
+        h.record_block(0)
+            .unpromotable_tex_epoch
+            .load(Ordering::Acquire),
+        epoch1
+    );
+    let first_pass_calls = view_calls;
+    assert!(first_pass_calls >= 5);
+
+    // Second partial call at the same epoch validates only the requested slice
+    // (does not re-scan the dead slot outside).
+    view_calls = 0;
+    h.resolve_with_checked(&DescriptorRange::new(id, 4, 4), |query| match query {
+        None => Ok(Some(epoch1)),
+        Some(view) => {
+            view_calls += 1;
+            textures.view_texture(view).map(|_| None)
+        }
+    })
+    .unwrap();
+    assert_eq!(view_calls, 4);
+
+    // Querying the dead slot itself still fails with InvalidHandle.
+    assert_eq!(
+        h.resolve_with_checked(&DescriptorRange::new(id, 200, 1), |query| match query {
+            None => Ok(Some(epoch1)),
+            Some(view) => textures.view_texture(view).map(|_| None),
+        }),
+        Err(GpuError::InvalidHandle)
+    );
+
+    // Replacing the dead slot with a live view clears unpromotable_tex_epoch
+    // and allows full-block promotion again.
+    h.store(200, vec![Some(texture_record(live_a, 4, 4, 4))]);
+    assert_eq!(
+        h.record_block(0)
+            .unpromotable_tex_epoch
+            .load(Ordering::Acquire),
+        0
+    );
+    h.resolve_with_checked(&DescriptorRange::new(id, 4, 4), |query| match query {
+        None => Ok(Some(epoch1)),
+        Some(view) => textures.view_texture(view).map(|_| None),
+    })
+    .unwrap();
+    assert_eq!(
+        h.record_block(0)
+            .validated_tex_epoch
+            .load(Ordering::Acquire),
+        epoch1
+    );
+
+    // Destroying live_b (advancing epoch) invalidates the cached epoch and
+    // catches the newly dead view immediately when queried.
+    let _ = textures.destroy_view(live_b);
+    let epoch2 = textures.destroy_epoch();
+    assert_ne!(epoch2, epoch1);
+    assert_eq!(
+        h.resolve_with_checked(&DescriptorRange::new(id, 100, 1), |query| match query {
+            None => Ok(Some(epoch2)),
+            Some(view) => textures.view_texture(view).map(|_| None),
+        }),
+        Err(GpuError::InvalidHandle)
+    );
+
+    // Error precedence: OutOfRange -> shader_visible -> unwritten -> first view error.
+    let non_sv: Heap<&'static str> = Heap::new(
+        DescriptorHeapDesc {
+            shader_visible: false,
+            ..DescriptorHeapDesc::new(SRV, count)
+        },
+        None,
+        base,
+    );
+    assert_eq!(
+        non_sv.resolve_with_checked(&DescriptorRange::new(id, count, 1), |_| Ok(Some(epoch2))),
+        Err(GpuError::OutOfRange)
+    );
+    assert_eq!(
+        non_sv.resolve_with_checked(&DescriptorRange::new(id, 0, 1), |_| Ok(Some(epoch2))),
+        invalid("descriptor heap is not shader visible")
+    );
+    // Block 0 has dead view at 100 (all written if we fill it) vs unwritten in block 1.
+    let mut h2 = heap(SRV, count * 2, base);
+    h2.store(0, vec![Some(v_sharp(0x2000, 16)); count as usize]);
+    h2.store(100, vec![Some(texture_record(live_b, 5, 4, 4))]);
+    h2.store(count, vec![Some(v_sharp(0x2000, 16)); 4]);
+    assert_eq!(
+        h2.resolve_with_checked(
+            &DescriptorRange::new(id, 0, count + 5),
+            |query| match query {
+                None => Ok(Some(epoch2)),
+                Some(view) => textures.view_texture(view).map(|_| None),
+            }
+        ),
+        invalid("descriptor range is not written")
+    );
+    // With slot `count + 4` written, the first view error is returned instead.
+    h2.store(count + 4, vec![Some(v_sharp(0x2000, 16))]);
+    assert_eq!(
+        h2.resolve_with_checked(
+            &DescriptorRange::new(id, 0, count + 5),
+            |query| match query {
+                None => Ok(Some(epoch2)),
+                Some(view) => textures.view_texture(view).map(|_| None),
+            }
+        ),
+        Err(GpuError::InvalidHandle)
+    );
+}
+
+#[test]
+fn resolve_with_checked_partial_block_with_all_non_buffers_inside_skips_rest() {
+    use std::sync::atomic::Ordering;
+
+    use super::heaps::RECORD_BLOCK;
+    use super::textures::TextureTable;
+
+    let mut textures = TextureTable::<(), ()>::new();
+    let tex_desc = TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+    let tex = textures.insert(tex_desc, (), 0);
+    let live = textures.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), ());
+    let epoch = textures.destroy_epoch();
+
+    let id = DescriptorHeapId::new(0, 0);
+    let mut h = heap(SRV, RECORD_BLOCK as u32, 0x30_0000);
+    h.store(0, vec![Some(texture_record(live, 1, 4, 4)); 2]);
+    // Outside slots are only buffers/unwritten, so seen_non_buffer == non_buffer_count.
+    h.store(10, vec![Some(v_sharp(0x4000, 16)); 16]);
+
+    let mut view_calls = 0usize;
+    h.resolve_with_checked(&DescriptorRange::new(id, 0, 2), |query| match query {
+        None => Ok(Some(epoch)),
+        Some(view) => {
+            view_calls += 1;
+            textures.view_texture(view).map(|_| None)
+        }
+    })
+    .unwrap();
+    assert_eq!(view_calls, 2);
+    assert_eq!(
+        h.record_block(0)
+            .validated_tex_epoch
+            .load(Ordering::Acquire),
+        epoch
+    );
+}
