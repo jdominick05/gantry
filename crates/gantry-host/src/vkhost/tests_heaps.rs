@@ -3278,6 +3278,7 @@ fn prepare_runs_fused_mru_cache_preserves_records_and_error_precedence() {
         &mut prepared,
         &mut missing,
         check_backing,
+        |_, _, _| None,
         |view, desc, _p, t_desc, kind, is_storage| {
             plan_calls += 1;
             let (w, h, _) = t_desc.mip_extent(desc.base_mip);
@@ -3673,4 +3674,294 @@ fn batch_set_unchanged_slot_fastpath_preserves_scrubbing() {
     assert_eq!(scrub.scrub([SetSlot::StorageImage(12)]), 1);
     assert_eq!(&bytes[64..96], &[0u8; 32]);
     assert_eq!(scrub.heap_view(heap_id).slot_of(2), None);
+}
+
+#[test]
+fn prepare_runs_fused_cached_record_skips_planning_and_preserves_errors() {
+    use super::heaps::texture_record;
+    use super::records::Planned;
+    use super::records_shared::{
+        prepare_runs_fused_into, MissingSlots, PrepareStatus, PreparedBatch,
+    };
+    use super::textures::TextureTable;
+
+    struct CachedPayload {
+        srv: Option<(Record, SetSlot)>,
+        uav: Option<(Record, SetSlot)>,
+    }
+
+    let mut textures = TextureTable::<(), CachedPayload>::new();
+    let tex_desc = TextureDesc::texture_2d(
+        8,
+        8,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let tex = textures.insert(tex_desc, (), 0);
+    let v1 = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        CachedPayload {
+            srv: None,
+            uav: None,
+        },
+    );
+    let v2 = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        CachedPayload {
+            srv: None,
+            uav: None,
+        },
+    );
+    let dead = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        CachedPayload {
+            srv: None,
+            uav: None,
+        },
+    );
+    let _ = textures.destroy_view(dead);
+
+    let r1_srv = texture_record(v1, 11, 8, 8);
+    let r2_srv = texture_record(v2, 12, 8, 8);
+    let r1_uav = texture_record(v1, 21, 8, 8);
+    textures.view_payload_mut(v1).unwrap().srv = Some((r1_srv, SetSlot::Image(11)));
+    textures.view_payload_mut(v1).unwrap().uav = Some((r1_uav, SetSlot::StorageImage(21)));
+    textures.view_payload_mut(v2).unwrap().srv = Some((r2_srv, SetSlot::Image(12)));
+
+    let srv_heap = heap(SRV, 16, 0x1000);
+    let uav_heap = heap(UAV, 16, 0x2000);
+    let mut prepared = PreparedBatch::default();
+    let mut missing = MissingSlots::default();
+    let mut plan_calls = 0usize;
+    let mut taken_calls = 0usize;
+
+    // Alternating cached views in SRV heap hit `cached_record` (never `plan_texture` or `taken_slots`).
+    let status = prepare_runs_fused_into(
+        &srv_heap,
+        Some(&textures),
+        &[(
+            0,
+            &[
+                Descriptor::Texture(v1),
+                Descriptor::Texture(v2),
+                Descriptor::Texture(v1),
+                Descriptor::StorageTexture(v1),
+            ],
+        )],
+        false,
+        0,
+        &mut prepared,
+        &mut missing,
+        |_, _, _| Ok(()),
+        |_view, payload, storage| {
+            if storage {
+                payload.uav
+            } else {
+                payload.srv
+            }
+        },
+        |_v, _d, _p, _t, _k, _s| {
+            plan_calls += 1;
+            Err(GpuError::Unsupported("should not be called"))
+        },
+        |_d, _p, _t, _s| {
+            taken_calls += 1;
+            None
+        },
+    )
+    .ok()
+    .expect("cached prepare succeeds");
+    assert!(matches!(status, PrepareStatus::Ready));
+    assert_eq!(plan_calls, 0);
+    assert_eq!(taken_calls, 0);
+    assert!(prepared.has_non_buffer);
+    assert_eq!(
+        prepared.records,
+        vec![Some(r1_srv), Some(r2_srv), Some(r1_srv), Some(r1_uav)]
+    );
+    assert_eq!(
+        prepared.named,
+        vec![
+            Some(SetSlot::Image(11)),
+            Some(SetSlot::Image(12)),
+            Some(SetSlot::Image(11)),
+            Some(SetSlot::StorageImage(21)),
+        ]
+    );
+
+    // `Descriptor::Texture(v1)` in a UAV heap must select the `uav` cache entry, not `srv`.
+    let status = prepare_runs_fused_into(
+        &uav_heap,
+        Some(&textures),
+        &[(0, &[Descriptor::Texture(v1)])],
+        false,
+        0,
+        &mut prepared,
+        &mut missing,
+        |_, _, _| Ok(()),
+        |_view, payload, storage| {
+            if storage {
+                payload.uav
+            } else {
+                payload.srv
+            }
+        },
+        |view, desc, _p, t_desc, kind, is_storage| {
+            plan_calls += 1;
+            let (w, h, _) = t_desc.mip_extent(desc.base_mip);
+            Ok(Planned::Texture {
+                view,
+                dimension: desc.dimension,
+                width: w,
+                height: h,
+                depth_or_layers: 1,
+                storage: is_storage || kind == UAV,
+                format_field: 0,
+            })
+        },
+        |_d, _p, _t, _s| None,
+    )
+    .ok()
+    .expect("uav cached prepare succeeds");
+    assert!(matches!(status, PrepareStatus::Ready));
+    assert_eq!(plan_calls, 0);
+    assert_eq!(prepared.records, vec![Some(r1_uav)]);
+    assert_eq!(prepared.named, vec![Some(SetSlot::StorageImage(21))]);
+
+    // Dead view still fails with InvalidHandle even after cached views.
+    let err = prepare_runs_fused_into(
+        &srv_heap,
+        Some(&textures),
+        &[(0, &[Descriptor::Texture(v1), Descriptor::Texture(dead)])],
+        false,
+        0,
+        &mut prepared,
+        &mut missing,
+        |_, _, _| Ok(()),
+        |_view, payload, storage| {
+            if storage {
+                payload.uav
+            } else {
+                payload.srv
+            }
+        },
+        |_v, _d, _p, _t, _k, _s| {
+            plan_calls += 1;
+            Ok(Planned::Ready(r1_srv))
+        },
+        |_d, _p, _t, _s| None,
+    )
+    .err();
+    assert_eq!(err, Some(GpuError::InvalidHandle));
+    assert_eq!(plan_calls, 0);
+}
+
+#[test]
+fn resolve_with_checked_caches_full_blocks_and_invalidates_on_write_or_epoch() {
+    use super::heaps::RECORD_BLOCK;
+    use super::textures::TextureTable;
+
+    let mut textures = TextureTable::<(), ()>::new();
+    let tex_desc = TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+    let tex = textures.insert(tex_desc, (), 0);
+    let live = textures.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), ());
+    let dead = textures.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), ());
+    let _ = textures.destroy_view(dead);
+
+    let id = DescriptorHeapId::new(0, 0);
+    let base = 0x10_0000;
+    let count = RECORD_BLOCK as u32;
+    let mut h = heap(SRV, count, base);
+
+    // Fill entire block with buffers: skips both `get_tex_epoch` and `check_view`.
+    h.store(0, vec![Some(v_sharp(0x2000, 16)); count as usize]);
+    let mut epoch_calls = 0usize;
+    let mut view_calls = 0usize;
+    let addr = h
+        .resolve_with_checked(&DescriptorRange::new(id, 0, count), |query| match query {
+            None => {
+                epoch_calls += 1;
+                Ok(Some(textures.destroy_epoch()))
+            }
+            Some(_) => {
+                view_calls += 1;
+                Ok(None)
+            }
+        })
+        .unwrap();
+    assert_eq!(addr, base);
+    assert_eq!(epoch_calls, 0);
+    assert_eq!(view_calls, 0);
+
+    // Replace slot 0 with a live T#: first full-block scan validates once and caches epoch.
+    h.store(0, vec![Some(texture_record(live, 1, 4, 4))]);
+    let epoch1 = textures.destroy_epoch();
+    assert_ne!(epoch1, 0);
+    h.resolve_with_checked(&DescriptorRange::new(id, 0, count), |query| match query {
+        None => Ok(Some(epoch1)),
+        Some(view) => {
+            view_calls += 1;
+            textures.view_texture(view).map(|_| None)
+        }
+    })
+    .unwrap();
+    assert_eq!(view_calls, 1);
+
+    // Second full-block scan at the same epoch skips `check_view` completely (O(1)).
+    h.resolve_with_checked(&DescriptorRange::new(id, 0, count), |query| match query {
+        None => Ok(Some(epoch1)),
+        Some(_) => {
+            view_calls += 1;
+            Ok(None)
+        }
+    })
+    .unwrap();
+    assert_eq!(view_calls, 1);
+
+    // Subrange of a cached full block also skips `check_view`.
+    h.resolve_with_checked(&DescriptorRange::new(id, 0, 8), |query| match query {
+        None => Ok(Some(epoch1)),
+        Some(_) => {
+            view_calls += 1;
+            Ok(None)
+        }
+    })
+    .unwrap();
+    assert_eq!(view_calls, 1);
+
+    // Bumping `destroy_epoch` invalidates the cached epoch immediately.
+    let epoch2 = epoch1 + 1;
+    h.resolve_with_checked(&DescriptorRange::new(id, 0, count), |query| match query {
+        None => Ok(Some(epoch2)),
+        Some(view) => {
+            view_calls += 1;
+            textures.view_texture(view).map(|_| None)
+        }
+    })
+    .unwrap();
+    assert_eq!(view_calls, 2);
+
+    // Writing a dead view into slot 0 clears `validated_tex_epoch` and fails with InvalidHandle.
+    h.store(0, vec![Some(texture_record(dead, 2, 4, 4))]);
+    assert_eq!(
+        h.resolve_with_checked(&DescriptorRange::new(id, 0, count), |query| match query {
+            None => Ok(Some(epoch2)),
+            Some(view) => textures.view_texture(view).map(|_| None),
+        }),
+        Err(GpuError::InvalidHandle)
+    );
+
+    // Writing `None` into slot 5 takes precedence over the dead view at slot 0.
+    h.store(5, vec![None]);
+    assert_eq!(
+        h.resolve_with_checked(&DescriptorRange::new(id, 0, count), |query| match query {
+            None => Ok(Some(epoch2)),
+            Some(view) => textures.view_texture(view).map(|_| None),
+        }),
+        invalid("descriptor range is not written")
+    );
 }

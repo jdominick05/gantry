@@ -45,6 +45,7 @@
 //! the ids and retires a destroyed heap's memory against the last
 //! submission, like a root signature.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 
 use gantry_host_api::descriptor::{
@@ -589,8 +590,68 @@ pub(crate) fn check_copies<B>(heaps: &Heaps<B>, copies: &[DescriptorCopy]) -> Gp
 /// call holds whole blocks ([`super::heap_blocks`]).
 pub(crate) const RECORD_BLOCK: usize = 1024;
 
-/// The records of one block of slots.
-pub(crate) type RecordBlock = RwLock<Box<[Option<Record>]>>;
+/// Per-block record storage and slot summary counts maintained on every write
+/// under the block's write lock.
+pub(crate) struct BlockData {
+    pub(crate) records: Box<[Option<Record>]>,
+    /// Number of `None` (unwritten) slots in `records`.
+    pub(crate) unwritten: usize,
+    /// Number of non-buffer (`Names::Texture` or `Names::Sampler`) slots in
+    /// `records`.
+    pub(crate) non_buffer_count: usize,
+}
+
+impl BlockData {
+    fn new(slots: usize) -> Self {
+        Self {
+            records: vec![None; slots].into_boxed_slice(),
+            unwritten: slots,
+            non_buffer_count: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn replace_slot(&mut self, index: usize, new: Option<Record>) -> Option<Record> {
+        let old = std::mem::replace(&mut self.records[index], new);
+        self.update_counts(old, new);
+        old
+    }
+
+    #[inline]
+    pub(crate) fn update_counts(&mut self, old: Option<Record>, new: Option<Record>) {
+        match old {
+            None => self.unwritten -= 1,
+            Some(record) if record.names != Names::Buffer => self.non_buffer_count -= 1,
+            Some(_) => {}
+        }
+        match new {
+            None => self.unwritten += 1,
+            Some(record) if record.names != Names::Buffer => self.non_buffer_count += 1,
+            Some(_) => {}
+        }
+    }
+}
+
+/// The records of one block of slots, paired with the
+/// `TextureTable::destroy_epoch()` (`0` = unvalidated/invalidated) at which
+/// every slot in the block was confirmed live during a full-block scan.
+pub(crate) struct RecordBlock {
+    pub(crate) data: RwLock<BlockData>,
+    pub(crate) validated_tex_epoch: AtomicU64,
+}
+
+impl RecordBlock {
+    fn new(slots: usize) -> Self {
+        Self {
+            data: RwLock::new(BlockData::new(slots)),
+            validated_tex_epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn read_data(&self) -> RwLockReadGuard<'_, BlockData> {
+        self.data.read().unwrap_or_else(|p| p.into_inner())
+    }
+}
 
 /// The bytes of `records` as a heap of `stride` holds them, little-endian: each
 /// record's first `stride / 4` words, zero where a slot is unwritten.
@@ -629,7 +690,7 @@ impl<B> Heap<B> {
             records: (0..(desc.count as usize).div_ceil(RECORD_BLOCK))
                 .map(|block| {
                     let slots = (desc.count as usize - block * RECORD_BLOCK).min(RECORD_BLOCK);
-                    RwLock::new(vec![None; slots].into_boxed_slice())
+                    RecordBlock::new(slots)
                 })
                 .collect(),
         }
@@ -650,8 +711,8 @@ impl<B> Heap<B> {
         &self.records[at]
     }
 
-    fn read_block(&self, at: usize) -> RwLockReadGuard<'_, Box<[Option<Record>]>> {
-        self.records[at].read().unwrap_or_else(|p| p.into_inner())
+    fn read_block(&self, at: usize) -> RwLockReadGuard<'_, BlockData> {
+        self.records[at].read_data()
     }
 
     /// Whether `each` holds for every block's part of `first..first + count`,
@@ -667,8 +728,8 @@ impl<B> Heap<B> {
         while slot < end {
             let block = slot / RECORD_BLOCK;
             let next = ((block + 1) * RECORD_BLOCK).min(end);
-            let records = self.read_block(block);
-            if !each(&records[slot % RECORD_BLOCK..][..next - slot]) {
+            let data = self.read_block(block);
+            if !each(&data.records[slot % RECORD_BLOCK..][..next - slot]) {
                 return false;
             }
             slot = next;
@@ -718,18 +779,18 @@ impl<B> Heap<B> {
         let mut iter = records.into_iter();
         while let Some(first_rec) = iter.next() {
             let block_idx = slot / RECORD_BLOCK;
-            let block = self.records[block_idx]
-                .get_mut()
-                .unwrap_or_else(|p| p.into_inner());
+            let block = &mut self.records[block_idx];
+            block.validated_tex_epoch.store(0, Ordering::Release);
+            let data = block.data.get_mut().unwrap_or_else(|p| p.into_inner());
             let in_block = slot % RECORD_BLOCK;
-            let old = std::mem::replace(&mut block[in_block], first_rec);
+            let old = data.replace_slot(in_block, first_rec);
             on_slot(slot as u32, old);
             slot += 1;
-            for idx in (in_block + 1)..block.len() {
+            for idx in (in_block + 1)..data.records.len() {
                 let Some(record) = iter.next() else {
                     return;
                 };
-                let old = std::mem::replace(&mut block[idx], record);
+                let old = data.replace_slot(idx, record);
                 on_slot(slot as u32, old);
                 slot += 1;
             }
@@ -765,6 +826,26 @@ impl<B> Heap<B> {
         range: &DescriptorRange,
         mut check_view: impl FnMut(TextureViewId) -> GpuResult<()>,
     ) -> GpuResult<u64> {
+        self.resolve_with_checked(range, |query| match query {
+            None => Ok(None),
+            Some(view) => check_view(view).map(|()| None),
+        })
+    }
+
+    /// Like [`resolve_with`](Self::resolve_with), using per-block `unwritten`,
+    /// `non_buffer_count`, and `validated_tex_epoch` metadata to skip redundant
+    /// scans and view checks while preserving exact error precedence:
+    /// `OutOfRange` -> `shader_visible` -> unwritten -> first view error.
+    ///
+    /// `query(None)` is invoked only when a block holds non-buffer records and
+    /// must return `Ok(Some(epoch))` (`epoch != 0`) only while the caller holds
+    /// the texture table shared so no view can be destroyed concurrently;
+    /// `query(Some(view))` checks that `view` is live.
+    pub(crate) fn resolve_with_checked(
+        &self,
+        range: &DescriptorRange,
+        mut query: impl FnMut(Option<TextureViewId>) -> GpuResult<Option<u64>>,
+    ) -> GpuResult<u64> {
         if range.end() > self.desc.count {
             return Err(GpuError::OutOfRange);
         }
@@ -774,23 +855,82 @@ impl<B> Heap<B> {
             ));
         }
         let mut first_view_err = None;
-        let written = self.every(range.first, range.count, |records| {
-            records.iter().all(|record| match record {
-                None => false,
-                Some(Record {
-                    names: Names::Texture(view),
-                    ..
-                }) => {
-                    if first_view_err.is_none() {
-                        if let Err(err) = check_view(*view) {
-                            first_view_err = Some(err);
-                        }
-                    }
-                    true
+        let (mut slot, end) = (range.first as usize, range.end() as usize);
+        let mut written = true;
+        while slot < end {
+            let block_idx = slot / RECORD_BLOCK;
+            let next = ((block_idx + 1) * RECORD_BLOCK).min(end);
+            let in_block = slot % RECORD_BLOCK;
+            let count = next - slot;
+            let block = &self.records[block_idx];
+            let data = block.read_data();
+            let block_all_written = data.unwritten == 0;
+            let block_no_non_buffer = data.non_buffer_count == 0;
+            if block_all_written && block_no_non_buffer {
+                slot = next;
+                continue;
+            }
+            let tex_epoch = if block_no_non_buffer {
+                None
+            } else {
+                query(None)?
+            };
+            let epoch_valid = tex_epoch.is_some_and(|epoch| {
+                epoch != 0 && block.validated_tex_epoch.load(Ordering::Acquire) == epoch
+            });
+            if block_all_written && epoch_valid {
+                slot = next;
+                continue;
+            }
+            if block_no_non_buffer || epoch_valid {
+                if !data.records[in_block..][..count]
+                    .iter()
+                    .all(Option::is_some)
+                {
+                    written = false;
+                    break;
                 }
-                Some(_) => true,
-            })
-        });
+                slot = next;
+                continue;
+            }
+            let mut block_view_err = None;
+            let part_written =
+                data.records[in_block..][..count]
+                    .iter()
+                    .all(|record| match record {
+                        None => false,
+                        Some(Record {
+                            names: Names::Texture(view),
+                            ..
+                        }) => {
+                            if first_view_err.is_none() && block_view_err.is_none() {
+                                if let Err(err) = query(Some(*view)) {
+                                    block_view_err = Some(err);
+                                }
+                            }
+                            true
+                        }
+                        Some(_) => true,
+                    });
+            if !part_written {
+                written = false;
+                break;
+            }
+            if let Some(err) = block_view_err {
+                if first_view_err.is_none() {
+                    first_view_err = Some(err);
+                }
+            } else if let Some(epoch) = tex_epoch {
+                if epoch != 0
+                    && first_view_err.is_none()
+                    && in_block == 0
+                    && count == data.records.len()
+                {
+                    block.validated_tex_epoch.store(epoch, Ordering::Release);
+                }
+            }
+            slot = next;
+        }
         if !written {
             return Err(GpuError::InvalidArgument("descriptor range is not written"));
         }

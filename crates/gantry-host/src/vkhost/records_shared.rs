@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gantry_host_api::descriptor::{Descriptor, DescriptorCopy, DescriptorKind, DescriptorRange};
-use gantry_host_api::resource::{Format, TextureDesc, TextureViewDesc, TextureViewDimension};
+use gantry_host_api::resource::{TextureDesc, TextureViewDesc, TextureViewDimension};
 use gantry_host_api::{DescriptorHeapId, GpuError, GpuResult, TextureViewId};
 
 use super::heap_blocks::Blocks;
@@ -374,6 +374,7 @@ pub(super) fn prepare_runs_fused_into<B, I, V>(
     prepared: &mut PreparedBatch,
     missing: &mut MissingSlots,
     check_backing: impl Fn(&Heap<B>, u32, u32) -> GpuResult<()>,
+    mut cached_record: impl FnMut(TextureViewId, &V, bool) -> Option<(Record, SetSlot)>,
     mut plan_texture: impl FnMut(
         TextureViewId,
         &TextureViewDesc,
@@ -444,6 +445,7 @@ pub(super) fn prepare_runs_fused_into<B, I, V>(
                 }
                 Descriptor::Texture(view) | Descriptor::StorageTexture(view) => {
                     let is_storage = matches!(descriptor, Descriptor::StorageTexture(_));
+                    let storage = is_storage || kind == DescriptorKind::UnorderedAccessView;
                     if first_host_err.is_none() {
                         if let Some((cached_view, cached_storage, record, set_slot)) = last_view {
                             if cached_view == *view && cached_storage == is_storage {
@@ -455,9 +457,20 @@ pub(super) fn prepare_runs_fused_into<B, I, V>(
                         }
                     }
                     let table = textures.ok_or(GpuError::InvalidHandle)?;
-                    // Single TextureTable lookup per texture descriptor for
-                    // validation, planning, and existing-slot probing.
-                    let (desc, payload) = table.view(*view)?;
+                    // Single TextureTable lookup per texture descriptor.
+                    // Already-slotted, pre-validated views hit `cached_record`
+                    // directly without touching `table.get(desc.texture)`,
+                    // format features, or descriptor word encoding.
+                    let (desc, payload) = table.view_ref(*view)?;
+                    if let Some((record, set_slot)) = cached_record(*view, payload, storage) {
+                        if first_host_err.is_none() {
+                            prepared.records.push(Some(record));
+                            prepared.named.push(Some(set_slot));
+                            prepared.has_non_buffer = true;
+                            last_view = Some((*view, is_storage, record, set_slot));
+                        }
+                        continue;
+                    }
                     let tex_desc = table.get(desc.texture)?.desc;
                     check_texture_view_mock(
                         kind,
@@ -467,7 +480,7 @@ pub(super) fn prepare_runs_fused_into<B, I, V>(
                         desc.aspect,
                     )?;
                     if first_host_err.is_none() {
-                        match plan_texture(*view, &desc, payload, &tex_desc, kind, is_storage) {
+                        match plan_texture(*view, desc, payload, &tex_desc, kind, is_storage) {
                             Ok(Planned::Ready(record)) => {
                                 if record.names != Names::Buffer {
                                     prepared.has_non_buffer = true;
@@ -485,7 +498,7 @@ pub(super) fn prepare_runs_fused_into<B, I, V>(
                                 format_field,
                             }) => {
                                 if let Some((slot, slot64)) =
-                                    taken_slots(&desc, payload, &tex_desc, storage)
+                                    taken_slots(desc, payload, &tex_desc, storage)
                                 {
                                     let record = texture_slot_record(
                                         planned_view,
@@ -582,6 +595,7 @@ pub(super) fn prepare_runs_fused<B, I, V>(
         &mut prepared,
         &mut missing,
         check_backing,
+        |_, _, _| None,
         plan_texture,
         taken_slots,
     )? {
@@ -732,6 +746,7 @@ impl VkHost {
             prepared,
             missing,
             check_heap_write_buffer,
+            |view, payload, storage| payload.cached_record(view, storage),
             |view, desc, payload, tex_desc, kind, is_storage| {
                 self.plan_texture_fetched(view, desc, payload, tex_desc, kind, is_storage)
             },
@@ -780,13 +795,7 @@ impl VkHost {
             return payload.slot.map(|slot| (slot, 0));
         }
         let slot = payload.storage_slot?;
-        let wants_64 = desc.format == Format::R32G32Uint
-            && self.r64_storage_atomic_supported()
-            && texture_desc.usage.unordered_access
-            && !matches!(
-                desc.dimension,
-                TextureViewDimension::Cube | TextureViewDimension::CubeArray
-            );
+        let wants_64 = self.needs_r64_storage_slot(desc, texture_desc);
         if !wants_64 {
             return Some((slot, 0));
         }
@@ -903,7 +912,9 @@ impl VkHost {
                 .flatten();
             let mut set = self.texture_set.as_ref().filter(|_| indexed).map(write_set);
             if let Some(set) = set.as_deref_mut() {
-                set.due(&self.context.device, self.poll_timeline_completed());
+                if set.has_retired() {
+                    set.due(&self.context.device, self.poll_timeline_completed());
+                }
             }
             let mut may_invalidate = false;
             let n = src.count as usize;
@@ -965,7 +976,9 @@ impl VkHost {
         if let Some(set) = set.as_deref_mut() {
             // Scrub what is due before reading `record_slot`, so a dead T#
             // whose view has completed is copied as unwritten.
-            set.due(&self.context.device, self.poll_timeline_completed());
+            if set.has_retired() {
+                set.due(&self.context.device, self.poll_timeline_completed());
+            }
         }
         let max_len = copies
             .iter()

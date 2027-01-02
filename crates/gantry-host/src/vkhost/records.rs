@@ -54,6 +54,71 @@ use super::textures::{check_image_slot, check_storage_image_slot, TextureTable};
 use super::{lock_list_live, write_set, Submission, VkHost, VkTexture, VkView};
 use crate::resources::{Buffer, MemoryKind};
 
+/// Precomputed immutable geometry and format-field metadata for a texture view
+/// descriptor record (RFC 0005 / RFC 0008).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ViewRecordShape {
+    pub(super) dimension: TextureViewDimension,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) depth_or_layers: u32,
+    pub(super) format_field: u32,
+}
+
+impl ViewRecordShape {
+    pub(super) fn from_descs(desc: &TextureViewDesc, texture: &TextureDesc) -> GpuResult<Self> {
+        let (width, height, depth) = texture.mip_extent(desc.base_mip);
+        check_texture_extent(width, height, depth)?;
+        let depth_or_layers = match desc.dimension {
+            TextureViewDimension::D3 => depth,
+            TextureViewDimension::D1Array
+            | TextureViewDimension::D2Array
+            | TextureViewDimension::CubeArray => desc.layer_count,
+            TextureViewDimension::D1 | TextureViewDimension::D2 | TextureViewDimension::Cube => 1,
+        };
+        if depth_or_layers > (1 << 13) {
+            return Err(GpuError::Unsupported("texture descriptor extent"));
+        }
+        let format_field = if desc.aspect == TextureAspect::Stencil {
+            crate::texture::FORMAT_STENCIL_UINT
+        } else if desc.format == Format::R32Uint {
+            crate::texture::FORMAT_R32_UINT
+        } else if desc.format.is_unsigned_integer() {
+            crate::texture::FORMAT_UINT_UNKNOWN
+        } else if desc.format.is_signed_integer() {
+            crate::texture::FORMAT_SINT_UNKNOWN
+        } else {
+            0
+        };
+        Ok(Self {
+            dimension: desc.dimension,
+            width,
+            height,
+            depth_or_layers,
+            format_field,
+        })
+    }
+
+    pub(super) fn words(
+        self,
+        view: TextureViewId,
+        slots: (u32, u32),
+        storage: bool,
+        empty_high: u32,
+    ) -> [u32; 8] {
+        texture_slot_record(
+            view,
+            slots,
+            self.dimension,
+            self.format_field,
+            (self.width, self.height, self.depth_or_layers),
+            storage,
+            empty_high,
+        )
+        .words
+    }
+}
+
 /// The record of a T# in image slot `slot`, `slot64` being its 64-bit one.
 /// `empty_high` is the address half that keeps a V# read of the record off
 /// everything ([`VkHost::empty_high`]).
@@ -682,37 +747,15 @@ impl VkHost {
             let filterable = self.linear_filterable(texture, desc.format);
             check_image_slot(desc, texture, sampled, filterable)?;
         }
-        let (width, height, depth) = texture.mip_extent(desc.base_mip);
-        check_texture_extent(width, height, depth)?;
-        let depth_or_layers = match desc.dimension {
-            TextureViewDimension::D3 => depth,
-            TextureViewDimension::D1Array
-            | TextureViewDimension::D2Array
-            | TextureViewDimension::CubeArray => desc.layer_count,
-            TextureViewDimension::D1 | TextureViewDimension::D2 | TextureViewDimension::Cube => 1,
-        };
-        if depth_or_layers > (1 << 13) {
-            return Err(GpuError::Unsupported("texture descriptor extent"));
-        }
-        let format_field = if desc.aspect == TextureAspect::Stencil {
-            crate::texture::FORMAT_STENCIL_UINT
-        } else if desc.format == Format::R32Uint {
-            crate::texture::FORMAT_R32_UINT
-        } else if desc.format.is_unsigned_integer() {
-            crate::texture::FORMAT_UINT_UNKNOWN
-        } else if desc.format.is_signed_integer() {
-            crate::texture::FORMAT_SINT_UNKNOWN
-        } else {
-            0
-        };
+        let shape = ViewRecordShape::from_descs(desc, texture)?;
         Ok(Planned::Texture {
             view,
-            dimension: desc.dimension,
-            width,
-            height,
-            depth_or_layers,
+            dimension: shape.dimension,
+            width: shape.width,
+            height: shape.height,
+            depth_or_layers: shape.depth_or_layers,
             storage,
-            format_field,
+            format_field: shape.format_field,
         })
     }
 
@@ -791,8 +834,25 @@ impl VkHost {
         let image_view = self.slot_image_view(textures, view)?;
         let slot = set.write_image(&self.context.device, image_view, layout, completed)?;
         self.cache_address_from_bound_slot(textures, set, desc, slot, false);
+        let srv_words = textures.desc(desc.texture).ok().and_then(|tex_desc| {
+            check_texture_view_mock(
+                DescriptorKind::ShaderResourceView,
+                false,
+                tex_desc.usage,
+                desc.format,
+                desc.aspect,
+            )
+            .ok()?;
+            let shape = ViewRecordShape::from_descs(&desc, &tex_desc).ok()?;
+            Some(shape.words(view, (slot, 0), false, self.empty_high()))
+        });
         match textures.view_payload_mut(view) {
-            Ok(payload) => payload.slot = Some(slot),
+            Ok(payload) => {
+                payload.slot = Some(slot);
+                if let Some(words) = srv_words {
+                    payload.srv_words = Some(words);
+                }
+            }
             Err(err) => {
                 set.release_image_now(&self.context.device, slot);
                 return Err(err);
@@ -814,10 +874,30 @@ impl VkHost {
         if let Some(slot) = payload.storage_slot {
             return Ok(slot);
         }
+        let existing_r64 = payload.storage_slot_r64;
         let slot = set.write_storage_image(&self.context.device, payload.view, completed)?;
         self.cache_address_from_bound_slot(textures, set, desc, slot, true);
+        let uav_words = textures.desc(desc.texture).ok().and_then(|tex_desc| {
+            let wants_64 = self.needs_r64_storage_slot(&desc, &tex_desc);
+            let slot64 = if wants_64 { existing_r64? } else { 0 };
+            check_texture_view_mock(
+                DescriptorKind::UnorderedAccessView,
+                true,
+                tex_desc.usage,
+                desc.format,
+                desc.aspect,
+            )
+            .ok()?;
+            let shape = ViewRecordShape::from_descs(&desc, &tex_desc).ok()?;
+            Some(shape.words(view, (slot, slot64), true, self.empty_high()))
+        });
         match textures.view_payload_mut(view) {
-            Ok(payload) => payload.storage_slot = Some(slot),
+            Ok(payload) => {
+                payload.storage_slot = Some(slot);
+                if let Some(words) = uav_words {
+                    payload.uav_words = Some(words);
+                }
+            }
             Err(err) => {
                 set.release_storage_image_now(&self.context.device, slot);
                 return Err(err);
@@ -838,6 +918,20 @@ impl VkHost {
                 .contains(vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC)
     }
 
+    pub(super) fn needs_r64_storage_slot(
+        &self,
+        desc: &TextureViewDesc,
+        texture_desc: &TextureDesc,
+    ) -> bool {
+        desc.format == Format::R32G32Uint
+            && self.r64_storage_atomic_supported()
+            && texture_desc.usage.unordered_access
+            && !matches!(
+                desc.dimension,
+                TextureViewDimension::Cube | TextureViewDimension::CubeArray
+            )
+    }
+
     /// Lazy `VK_FORMAT_R64_UINT` binding-2 storage slot for `R32G32Uint`
     /// storage views so 64-bit `image_atomic_*` has a spec-valid `R64ui` view.
     fn view_storage_slot_r64(
@@ -854,10 +948,12 @@ impl VkHost {
         if let Some(slot) = payload.storage_slot_r64 {
             return Ok(slot);
         }
+        let base_storage_slot = payload.storage_slot;
         let texture = textures.get(desc.texture)?;
         if !texture.desc.usage.unordered_access {
             return Ok(0);
         }
+        let tex_desc = texture.desc;
         let view_type = match desc.dimension {
             TextureViewDimension::D1 => vk::ImageViewType::TYPE_1D,
             TextureViewDimension::D2 => vk::ImageViewType::TYPE_2D,
@@ -890,6 +986,18 @@ impl VkHost {
                 return Err(err);
             }
         };
+        let uav_words = base_storage_slot.and_then(|base_slot| {
+            check_texture_view_mock(
+                DescriptorKind::UnorderedAccessView,
+                true,
+                tex_desc.usage,
+                desc.format,
+                desc.aspect,
+            )
+            .ok()?;
+            let shape = ViewRecordShape::from_descs(&desc, &tex_desc).ok()?;
+            Some(shape.words(view, (base_slot, slot), true, self.empty_high()))
+        });
         let p = match textures.view_payload_mut(view) {
             Ok(p) => p,
             Err(err) => {
@@ -900,6 +1008,9 @@ impl VkHost {
         };
         p.r64_view = Some(r64_view);
         p.storage_slot_r64 = Some(slot);
+        if let Some(words) = uav_words {
+            p.uav_words = Some(words);
+        }
         self.allocator.ledger().record_image_views_created(1);
         Ok(slot)
     }
@@ -1041,23 +1152,37 @@ impl VkHost {
                 |range| {
                     let heap = heaps.get(range.heap)?;
                     let mut need_textures = false;
-                    let res = heap.resolve_with(range, |view| {
-                        // A T# written before its view was destroyed names a
-                        // slot the view let go: refused, as `MockHost` refuses it.
-                        if let Some(textures) = textures_guard.as_deref() {
-                            textures.view_texture(view)?;
-                            return Ok(());
+                    let res = heap.resolve_with_checked(range, |query| match query {
+                        None => {
+                            if let Some(textures) = textures_guard.as_deref() {
+                                return Ok(Some(textures.destroy_epoch()));
+                            }
+                            if let Ok(textures) = self.textures.try_read() {
+                                let epoch = textures.destroy_epoch();
+                                textures_guard = Some(textures);
+                                return Ok(Some(epoch));
+                            }
+                            need_textures = true;
+                            Ok(None)
                         }
-                        // Try non-blocking first while inside `RecordBlock`'s
-                        // read lock to avoid writer-starvation deadlock with
-                        // writers holding `textures_read()` before blocks.
-                        if let Ok(textures) = self.textures.try_read() {
-                            let result = textures.view_texture(view).map(|_| ());
-                            textures_guard = Some(textures);
-                            return result;
+                        Some(view) => {
+                            // A T# written before its view was destroyed names a
+                            // slot the view let go: refused, as `MockHost` refuses it.
+                            if let Some(textures) = textures_guard.as_deref() {
+                                textures.view_texture(view)?;
+                                return Ok(None);
+                            }
+                            // Try non-blocking first while inside `RecordBlock`'s
+                            // read lock to avoid writer-starvation deadlock with
+                            // writers holding `textures_read()` before blocks.
+                            if let Ok(textures) = self.textures.try_read() {
+                                textures.view_texture(view)?;
+                                textures_guard = Some(textures);
+                                return Ok(None);
+                            }
+                            need_textures = true;
+                            Ok(None)
                         }
-                        need_textures = true;
-                        Ok(())
                     });
                     let address = match res {
                         Ok(address) if !need_textures => address,
@@ -1065,9 +1190,13 @@ impl VkHost {
                         _ => {
                             let textures =
                                 textures_guard.get_or_insert_with(|| self.textures_read());
-                            heap.resolve_with(range, |view| {
-                                textures.view_texture(view)?;
-                                Ok(())
+                            let epoch = textures.destroy_epoch();
+                            heap.resolve_with_checked(range, |query| match query {
+                                None => Ok(Some(epoch)),
+                                Some(view) => {
+                                    textures.view_texture(view)?;
+                                    Ok(None)
+                                }
                             })?
                         }
                     };

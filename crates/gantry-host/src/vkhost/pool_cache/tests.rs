@@ -570,7 +570,8 @@ fn a_pool_with_leftover_spares_still_resets_at_drain_or_discard_bytes() {
     }
 
     // Discard threshold: resets with RELEASE_RESOURCES even with a spare left
-    // and `drain_bytes` set higher than `discard_bytes`.
+    // and `drain_bytes` set higher than `discard_bytes` when an oversized list
+    // (`> discard_bytes / 2`) drove the pool past `discard_bytes`.
     {
         let (fake, shared) = shared();
         shared.set_limits(PoolCacheLimits {
@@ -585,7 +586,7 @@ fn a_pool_with_leftover_spares_still_resets_at_drain_or_discard_bytes() {
         }
 
         // First reset keeps 3 spares in the pool.
-        let e = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES / 2);
+        let e = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES / 2 + 1);
         assert_eq!(e.pool, initial[0].pool);
         assert_eq!(fake.resets(), 1);
         assert_eq!(fake.released(), 0);
@@ -599,7 +600,8 @@ fn a_pool_with_leftover_spares_still_resets_at_drain_or_discard_bytes() {
         fake.abandon(&shared, &f);
 
         // Spares still remain and `recorded < drain_bytes`, but
-        // `recorded >= discard_bytes` forces a reset with RELEASE_RESOURCES.
+        // `recorded >= discard_bytes` with an oversized list forces a reset
+        // with RELEASE_RESOURCES.
         let g = recorded(&fake, &shared, COPY, 1024);
         assert_eq!(g.pool, initial[0].pool);
         assert_eq!(fake.resets(), 2);
@@ -1045,4 +1047,109 @@ fn fast_path_skips_completed_query_for_lost_done_and_empty_buckets() {
         fake.abandon(&shared, &fresh);
         shared.destroy_all(&fake);
     }
+}
+
+#[test]
+fn small_lists_reaching_discard_bytes_reset_without_release_resources() {
+    // Many small lists totaling `discard_bytes` (each well below `discard_bytes / 2`)
+    // must reset without `RELEASE_RESOURCES`.
+    {
+        let (fake, shared) = shared();
+        shared.set_limits(PoolCacheLimits {
+            drain_bytes: POOL_DISCARD_BYTES * 2,
+            ..limits()
+        });
+        let initial: Vec<_> = (0..10)
+            .map(|_| recorded(&fake, &shared, COPY, 1024))
+            .collect();
+        let pool = initial[0].pool;
+        for lease in &initial {
+            assert_eq!(lease.pool, pool);
+            fake.abandon(&shared, lease);
+        }
+
+        // First reset populates 9 spares.
+        let step = POOL_DISCARD_BYTES / 8;
+        let first = recorded(&fake, &shared, COPY, step);
+        assert_eq!(first.pool, pool);
+        assert_eq!(fake.resets(), 1);
+        assert_eq!(fake.released(), 0);
+        fake.abandon(&shared, &first);
+
+        // Repeat using spares until cumulative `recorded >= discard_bytes`,
+        // while every individual list stays at `discard_bytes / 8`.
+        for _ in 1..8 {
+            let lease = recorded(&fake, &shared, COPY, step);
+            assert_eq!(lease.pool, pool);
+            assert_eq!(fake.resets(), 1);
+            fake.abandon(&shared, &lease);
+        }
+        // Pool must reset at `discard_bytes`, WITHOUT `RELEASE_RESOURCES`.
+        let after = recorded(&fake, &shared, COPY, 1024);
+        assert_eq!(after.pool, pool);
+        assert_eq!(fake.resets(), 2);
+        assert_eq!(fake.released(), 0);
+    }
+
+    // Cumulative volume reaching `release_bytes` still passes `RELEASE_RESOURCES`.
+    {
+        let (fake, shared) = shared();
+        shared.set_limits(PoolCacheLimits {
+            drain_bytes: POOL_DISCARD_BYTES * 2,
+            release_bytes: POOL_DISCARD_BYTES,
+            ..limits()
+        });
+        let initial: Vec<_> = (0..10)
+            .map(|_| recorded(&fake, &shared, COPY, 1024))
+            .collect();
+        let pool = initial[0].pool;
+        for lease in &initial {
+            assert_eq!(lease.pool, pool);
+            fake.abandon(&shared, lease);
+        }
+        let step = POOL_DISCARD_BYTES / 8;
+        for _ in 0..8 {
+            let lease = recorded(&fake, &shared, COPY, step);
+            assert_eq!(lease.pool, pool);
+            fake.abandon(&shared, &lease);
+        }
+        let after = recorded(&fake, &shared, COPY, 1024);
+        assert_eq!(after.pool, pool);
+        assert_eq!(fake.resets(), 2);
+        assert_eq!(fake.released(), 1);
+    }
+}
+
+#[test]
+fn pool_with_many_finished_buffers_resets_even_with_leftover_spare() {
+    let (fake, shared) = shared();
+    // Create POOL_RESET_FINISHED_BUFFERS + 2 buffers so after resetting once
+    // and consuming POOL_RESET_FINISHED_BUFFERS buffers, spares still remain.
+    let total = POOL_RESET_FINISHED_BUFFERS + 2;
+    let initial: Vec<_> = (0..total)
+        .map(|_| recorded(&fake, &shared, COPY, 1024))
+        .collect();
+    let pool = initial[0].pool;
+    for lease in &initial {
+        assert_eq!(lease.pool, pool);
+        fake.abandon(&shared, lease);
+    }
+    // First take resets all `total` buffers into spares and pops 1.
+    let batch: Vec<_> = (0..POOL_RESET_FINISHED_BUFFERS)
+        .map(|_| recorded(&fake, &shared, COPY, 1024))
+        .collect();
+    assert_eq!(fake.resets(), 1);
+    assert_eq!(fake.released(), 0);
+    for lease in &batch {
+        assert_eq!(lease.pool, pool);
+        fake.abandon(&shared, lease);
+    }
+    // Now 2 spares remain and `POOL_RESET_FINISHED_BUFFERS` finished buffers
+    // are complete: the next acquire must reset (without RELEASE_RESOURCES)
+    // to keep the pool compact.
+    let next = recorded(&fake, &shared, COPY, 1024);
+    assert_eq!(next.pool, pool);
+    assert_eq!(fake.resets(), 2);
+    assert_eq!(fake.released(), 0);
+    assert_eq!(fake.buffers_of(pool), total);
 }

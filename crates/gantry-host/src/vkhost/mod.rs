@@ -340,6 +340,13 @@ struct VkView {
     /// 64-bit `image_atomic_*` on `R32G32Uint` storage textures.
     r64_view: Option<vk::ImageView>,
     storage_slot_r64: Option<u32>,
+    /// Cached immutable SRV T# words (with `words[0] == slot`) populated once
+    /// `slot` is assigned and all MockHost + VkHost SRV checks pass.
+    srv_words: Option<[u32; 8]>,
+    /// Cached immutable UAV T# words (with `words[0] == storage_slot` and
+    /// `words[7] == storage_slot_r64.unwrap_or(0)`) populated once the needed
+    /// storage slot(s) are assigned and all MockHost + VkHost UAV checks pass.
+    uav_words: Option<[u32; 8]>,
 }
 
 /// Per-command-list state and unsubmitted cross-path staging buffers, protected
@@ -376,6 +383,32 @@ impl VkView {
             .into_iter()
             .chain(self.storage_slot.map(SetSlot::StorageImage))
             .chain(self.storage_slot_r64.map(SetSlot::StorageImage))
+    }
+
+    /// Cached immutable `(Record, SetSlot)` for `view` in the SRV (`storage ==
+    /// false`) or UAV (`storage == true`) descriptor role.
+    fn cached_record(
+        &self,
+        view: TextureViewId,
+        storage: bool,
+    ) -> Option<(heaps::Record, SetSlot)> {
+        let words = if storage {
+            self.uav_words?
+        } else {
+            self.srv_words?
+        };
+        let set_slot = if storage {
+            SetSlot::StorageImage(words[0])
+        } else {
+            SetSlot::Image(words[0])
+        };
+        Some((
+            heaps::Record {
+                words,
+                names: heaps::Names::Texture(view),
+            },
+            set_slot,
+        ))
     }
 }
 

@@ -905,6 +905,8 @@ mod tests {
             mapped: false,
             r64_view: None,
             storage_slot_r64: None,
+            srv_words: None,
+            uav_words: None,
         }
     }
 

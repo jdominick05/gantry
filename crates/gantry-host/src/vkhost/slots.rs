@@ -4,13 +4,15 @@
 use std::sync::Mutex;
 
 use ash::vk;
-use gantry_host_api::descriptor::{SamplerDesc, SamplerDescEx, TextureViewSlots};
+use gantry_host_api::descriptor::{DescriptorKind, SamplerDesc, SamplerDescEx, TextureViewSlots};
 use gantry_host_api::device::A8Path;
 use gantry_host_api::handle::TextureViewId;
 use gantry_host_api::resource::{Format, TextureDesc, TextureViewDimension};
 use gantry_host_api::{GpuError, GpuResult};
 
+use super::heaps::check_texture_view_mock;
 use super::pipelines::{TextureSet, TextureSetBinder, VkPipeline};
+use super::records::ViewRecordShape;
 use super::roots::{self, check_sampler_for_device, Roots, SetSlot};
 use super::textures::{
     a8_path, check_image_slot, check_storage_image_slot, view_vk_format, TextureTable,
@@ -234,8 +236,25 @@ impl VkHost {
         let mut set_guard = write_set(set);
         let slot = set_guard.write_image(&self.context.device, image_view, layout, completed)?;
         self.cache_address_from_bound_slot(&mut textures, &set_guard, desc, slot, false);
+        let srv_words = check_texture_view_mock(
+            DescriptorKind::ShaderResourceView,
+            false,
+            texture.usage,
+            desc.format,
+            desc.aspect,
+        )
+        .ok()
+        .and_then(|()| {
+            let shape = ViewRecordShape::from_descs(&desc, &texture).ok()?;
+            Some(shape.words(view, (slot, 0), false, self.empty_high()))
+        });
         match textures.view_payload_mut(view) {
-            Ok(payload) => payload.slot = Some(slot),
+            Ok(payload) => {
+                payload.slot = Some(slot);
+                if let Some(words) = srv_words {
+                    payload.srv_words = Some(words);
+                }
+            }
             Err(err) => {
                 set_guard.release_image_now(&self.context.device, slot);
                 return Err(err);
@@ -274,6 +293,7 @@ impl VkHost {
         if let Some(slot) = payload.storage_slot {
             return Ok(slot);
         }
+        let existing_r64 = payload.storage_slot_r64;
         let storage = payload.usage.contains(vk::ImageUsageFlags::STORAGE);
         let texture = textures.desc(desc.texture)?;
         let write_without_format = self.storage_write_without_format(&texture, desc.format);
@@ -284,8 +304,29 @@ impl VkHost {
         let mut set_guard = write_set(set);
         let slot = set_guard.write_storage_image(&self.context.device, image_view, completed)?;
         self.cache_address_from_bound_slot(&mut textures, &set_guard, desc, slot, true);
+        let wants_64 = self.needs_r64_storage_slot(&desc, &texture);
+        let uav_words = (!wants_64)
+            .then_some(0)
+            .or(existing_r64)
+            .and_then(|slot64| {
+                check_texture_view_mock(
+                    DescriptorKind::UnorderedAccessView,
+                    true,
+                    texture.usage,
+                    desc.format,
+                    desc.aspect,
+                )
+                .ok()?;
+                let shape = ViewRecordShape::from_descs(&desc, &texture).ok()?;
+                Some(shape.words(view, (slot, slot64), true, self.empty_high()))
+            });
         match textures.view_payload_mut(view) {
-            Ok(payload) => payload.storage_slot = Some(slot),
+            Ok(payload) => {
+                payload.storage_slot = Some(slot);
+                if let Some(words) = uav_words {
+                    payload.uav_words = Some(words);
+                }
+            }
             Err(err) => {
                 set_guard.release_storage_image_now(&self.context.device, slot);
                 return Err(err);
