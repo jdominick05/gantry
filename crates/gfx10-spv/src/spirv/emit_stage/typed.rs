@@ -860,11 +860,7 @@ impl StageEmit<'_> {
         let high = self.mask_dword(writer, high_raw, 0xFFFF, at)?;
         let raw_base = self.pack_u64(writer, base_low, high);
         let raw_base = self.sign_extend_48bit(writer, raw_base, at)?;
-        let base_address = writer.id();
-        writer.op(
-            OP_BITWISE_AND,
-            &[u64_ty, base_address, raw_base, eff_align_mask64],
-        );
+        let base_address = self.align_runtime_buffer_base(writer, raw_base, eff_align, at)?;
 
         let shifted_stride = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, high_raw, self.k(16, at)?);
         let stride = self.binary(writer, OP_BITWISE_AND, shifted_stride, self.k(0x3FFF, at)?);
@@ -1697,18 +1693,7 @@ impl StageEmit<'_> {
             bound = self.logical_and(writer, bound, no_add_tid);
         }
         let is_subword = self.compare(writer, OP_U_LESS_THAN, texel_bytes, self.k(4, offset)?);
-        let zero64 = *self.u64_constants.get(&0).ok_or(ShaderError::Unsupported {
-            offset,
-            what: "buffer offset",
-        })?;
         let eff_align = self.select(writer, u, is_subword, self.one, comp_align);
-        let eff_align64 = writer.id();
-        writer.op(OP_U_CONVERT, &[self.u64_type, eff_align64, eff_align]);
-        let eff_align_mask64 = writer.id();
-        writer.op(
-            OP_I_SUB,
-            &[self.u64_type, eff_align_mask64, zero64, eff_align64],
-        );
 
         let (address, base_address, stride, vindex64, in_elem_off64, byte_off64, soffset_full64) =
             self.runtime_buffer_address(
@@ -1721,7 +1706,7 @@ impl StageEmit<'_> {
                 *offen,
                 *immediate,
                 word3,
-                eff_align_mask64,
+                eff_align,
                 use_add_tid,
                 soffset_slot,
                 offset,

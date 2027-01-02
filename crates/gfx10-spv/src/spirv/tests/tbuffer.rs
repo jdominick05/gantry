@@ -3276,3 +3276,195 @@ fn unaligned_half_store_uses_single_loop_helper_without_unrolled_sub2_calls() {
         check_single_sub2_loop(label, &m, 1);
     }
 }
+
+#[test]
+fn runtime_typed_base_address_uses_constant_alignment_masks() {
+    fn assert_const_align_base(label: &str, m: &SpirvModule) {
+        let insts = instructions(&m.words);
+        let u64_ty = type_64(&insts);
+        let u32_ty = type_32(&insts, 21);
+        let c16 = insts
+            .iter()
+            .find(|(op, ops)| *op == OP_CONSTANT && ops[0] == u32_ty && ops[2] == 16)
+            .map(|(_, ops)| ops[1])
+            .expect("u32 constant 16");
+        let mask2 = u64_constant_id(&insts, u64_ty, 0xFFFF_FFFF_FFFF_FFFE);
+        let mask4 = u64_constant_id(&insts, u64_ty, 0xFFFF_FFFF_FFFF_FFFC);
+
+        let shl16_ids: Vec<u32> = insts
+            .iter()
+            .filter(|(op, ops)| {
+                *op == OP_SHIFT_LEFT_LOGICAL && ops.len() == 4 && ops[0] == u64_ty && ops[3] == c16
+            })
+            .map(|(_, ops)| ops[1])
+            .collect();
+        let raw_bases: Vec<u32> = insts
+            .iter()
+            .filter(|(op, ops)| {
+                *op == OP_SHIFT_RIGHT_ARITHMETIC
+                    && ops.len() == 4
+                    && ops[0] == u64_ty
+                    && shl16_ids.contains(&ops[2])
+                    && ops[3] == c16
+            })
+            .map(|(_, ops)| ops[1])
+            .collect();
+        assert_eq!(
+            raw_bases.len(),
+            1,
+            "{label}: expected exactly one 48-bit sign-extended raw_base"
+        );
+        let raw_base = raw_bases[0];
+
+        let mut base_align2 = None;
+        let mut base_align4 = None;
+        for (op, ops) in &insts {
+            if *op != OP_BITWISE_AND || ops.len() != 4 || ops[0] != u64_ty {
+                continue;
+            }
+            let other = if ops[2] == raw_base {
+                ops[3]
+            } else if ops[3] == raw_base {
+                ops[2]
+            } else {
+                continue;
+            };
+            if other == mask2 {
+                assert!(base_align2.replace(ops[1]).is_none(), "{label}: dup mask2");
+            } else if other == mask4 {
+                assert!(base_align4.replace(ops[1]).is_none(), "{label}: dup mask4");
+            } else {
+                panic!(
+                    "{label}: raw_base masked by non-constant or unexpected id {other} (mask2={mask2}, mask4={mask4})"
+                );
+            }
+        }
+        let base_align2 = base_align2.expect("raw_base & !1u64");
+        let base_align4 = base_align4.expect("raw_base & !3u64");
+
+        let base_2_or_4 = insts
+            .iter()
+            .find_map(|(op, ops)| {
+                (*op == OP_SELECT
+                    && ops.len() == 5
+                    && ops[0] == u64_ty
+                    && ops[3] == base_align2
+                    && ops[4] == base_align4)
+                    .then(|| ops[1])
+            })
+            .unwrap_or_else(|| {
+                panic!("{label}: missing OpSelect(is_align2, base_align2, base_align4)")
+            });
+        let has_final_sel = insts.iter().any(|(op, ops)| {
+            *op == OP_SELECT
+                && ops.len() == 5
+                && ops[0] == u64_ty
+                && ops[3] == raw_base
+                && ops[4] == base_2_or_4
+        });
+        assert!(
+            has_final_sel,
+            "{label}: missing OpSelect(is_align1, raw_base, base_2_or_4)"
+        );
+    }
+
+    let load_prog = |comps: u32| -> Vec<u32> {
+        let mut w = vec![vop1(1, 1, 2)]; // v1 = vindex (s2)
+        w.extend(mubuf_format(comps - 1, 2, 1, 4, false, true));
+        w.push(vop1(1, 1, 0x80)); // v1 = 0 for global_store
+        for i in 0..comps {
+            w.extend(global_store(2 + i, 4 * i));
+        }
+        w.push(S_ENDPGM);
+        w
+    };
+    let store_prog = |comps: u32| -> Vec<u32> {
+        let mut w = vec![vop1(1, 1, 2)]; // v1 = vindex (s2)
+        for i in 0..comps {
+            w.push(vop1(1, 2 + i, 8 + i)); // v[2..] = s[8..]
+        }
+        w.extend(mubuf_format(4 + comps - 1, 2, 1, 4, false, true));
+        w.push(S_ENDPGM);
+        w
+    };
+
+    let rt_load = module("rt_const_align_load", &load_prog(4));
+    let rt_store = module("rt_const_align_store", &store_prog(4));
+    assert_const_align_base("rt_load_helper", &rt_load);
+    assert_const_align_base("runtime_buffer_address", &rt_store);
+
+    // Check unaligned V# base addresses for 1B-, 2B-, and 4B-aligned 4B texels.
+    let all_fmts = formats();
+    let cases: &[(u8, u32, u64, [u32; 4])] = &[
+        (56, 4, 1, [0x11, 0x55, 0xAA, 0xEE]), // R8G8B8A8_UNORM (1B align)
+        (56, 4, 2, [0x22, 0x66, 0x99, 0xDD]), // R8G8B8A8_UNORM (1B align)
+        (56, 4, 3, [0x33, 0x77, 0x88, 0xCC]), // R8G8B8A8_UNORM (1B align)
+        (23, 2, 1, [0x4000, 0xC000, 0, 0]),   // R16G16_UNORM (2B align -> & !1)
+        (23, 2, 2, [0x8000, 0x2345, 0, 0]),   // R16G16_UNORM (2B align -> & !1)
+        (23, 2, 3, [0x1234, 0xABCD, 0, 0]),   // R16G16_UNORM (2B align -> & !1)
+        (20, 1, 1, [0xDEADBEEF, 0, 0, 0]),    // R32_UINT (4B align -> & !3)
+        (20, 1, 2, [0xCAFEBABE, 0, 0, 0]),    // R32_UINT (4B align -> & !3)
+        (20, 1, 3, [0x01234567, 0, 0, 0]),    // R32_UINT (4B align -> & !3)
+    ];
+
+    for &(code, comps, base_skew, fields) in cases {
+        let fmt = *all_fmts.iter().find(|f| f.code == code).expect("format");
+        let align = u64::from(fmt.bits / 8);
+        let raw_base = BUF | base_skew;
+        let aligned_base = raw_base & !(align - 1);
+        let buf_len = 16usize;
+        let raw_bytes = texel_bytes(fmt, &fields[..comps as usize]);
+        let mut init = vec![FILL; buf_len];
+        let start = (aligned_base - BUF) as usize;
+        init[start..start + raw_bytes.len()].copy_from_slice(&raw_bytes);
+
+        let desc = [
+            raw_base as u32,
+            (raw_base >> 32) as u32 | (4 << 16),
+            1,
+            (u32::from(code) << 12) | 0xFAC,
+        ];
+
+        // Load with unaligned V# base.
+        let lm = module(
+            &format!("rt_const_align_l_{code}_{base_skew}"),
+            &load_prog(comps),
+        );
+        let mut mem = BTreeMap::new();
+        put_bytes(&mut mem, BUF, &init);
+        let mut push = vec![0u32; 12];
+        push[0..2].copy_from_slice(&[OUT as u32, (OUT >> 32) as u32]);
+        push[4..8].copy_from_slice(&desc);
+        eval_spirv(&lm.words, &push, &mut mem);
+        let got: Vec<u32> = (0..comps as u64).map(|i| mem[&(OUT + 4 * i)]).collect();
+        let want: Vec<u32> = fields[..comps as usize]
+            .iter()
+            .map(|&f| reference_load(fmt, f))
+            .collect();
+        assert_eq!(got, want, "rt load code {code} skew {base_skew}");
+
+        // Store with unaligned V# base.
+        let sm = module(
+            &format!("rt_const_align_s_{code}_{base_skew}"),
+            &store_prog(comps),
+        );
+        let mut smem = BTreeMap::new();
+        put_bytes(&mut smem, BUF, &vec![FILL; buf_len]);
+        let mut spush = vec![0u32; 12];
+        spush[0..2].copy_from_slice(&[OUT as u32, (OUT >> 32) as u32]);
+        spush[4..8].copy_from_slice(&desc);
+        for c_idx in 0..comps as usize {
+            spush[8 + c_idx] = want[c_idx];
+        }
+        eval_spirv(&sm.words, &spush, &mut smem);
+        let roundtrip: Vec<u32> = want.iter().map(|&v| reference_store(fmt, v)).collect();
+        let store_bytes = texel_bytes(fmt, &roundtrip);
+        let mut expected = vec![FILL; buf_len];
+        expected[start..start + store_bytes.len()].copy_from_slice(&store_bytes);
+        assert_eq!(
+            get_bytes(&smem, BUF, buf_len),
+            expected,
+            "rt store code {code} skew {base_skew}"
+        );
+    }
+}
