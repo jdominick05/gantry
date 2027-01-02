@@ -33,8 +33,13 @@
 //! least [`POOL_MIN_LIST_BYTES`] per list so tiny or empty lists are bounded
 //! too) drains: no list takes it until the GPU has finished all of it, and then
 //! it is reset and used again. A pool that a very long list grew is destroyed
-//! once nothing of it is left, and one that resets after having charged as much
-//! over several lists is reset with `RELEASE_RESOURCES`.
+//! once nothing of it is left, and one that resets after an oversized list
+//! (`> discard_bytes / 2`) pushed cumulative volume past `discard_bytes`, or
+//! after cumulative volume alone reaches `release_bytes`, is reset with
+//! `RELEASE_RESOURCES`. Normal small-list pools reset without
+//! `RELEASE_RESOURCES` and also reset once [`POOL_RESET_FINISHED_BUFFERS`]
+//! completed buffers accumulate, keeping each pool's working set compact
+//! without forcing kernel GPU-VA frees.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,6 +64,17 @@ pub(crate) const POOL_DISCARD_BYTES: u64 = 4 * POOL_BASE_BYTES;
 /// The same for all the lists a pool has taken since it was last reset at which
 /// it takes no more until all of its buffers are done.
 pub(crate) const POOL_DRAIN_BYTES: u64 = 2 * POOL_BASE_BYTES;
+
+/// Cumulative recorded-stream estimate across lists since the last reset at
+/// which a reset passes `RELEASE_RESOURCES` even if no single list was
+/// oversized. Kept well above [`POOL_DISCARD_BYTES`] so steady-state small
+/// lists reset without triggering driver GPU-VA unmaps.
+pub(crate) const POOL_RELEASE_BYTES: u64 = 4 * POOL_DISCARD_BYTES;
+
+/// Completed finished-buffer count at which an idle pool resets (without
+/// `RELEASE_RESOURCES` for normal lists) even if a spare remains, bounding
+/// per-pool command buffer accumulation.
+pub(crate) const POOL_RESET_FINISHED_BUFFERS: usize = 16;
 
 /// Minimum bytes charged per list for drain/reset accounting so a pool holding
 /// many tiny or empty lists still reaches [`POOL_DRAIN_BYTES`] and resets.
@@ -100,6 +116,8 @@ pub(crate) struct PoolCacheLimits {
     pub(crate) max_total_pools: usize,
     /// [`POOL_DISCARD_BYTES`].
     pub(crate) discard_bytes: u64,
+    /// [`POOL_RELEASE_BYTES`].
+    pub(crate) release_bytes: u64,
     /// [`POOL_DRAIN_BYTES`].
     pub(crate) drain_bytes: u64,
     /// [`POOL_MIN_LIST_BYTES`].
@@ -156,6 +174,7 @@ impl PoolCacheLimits {
             max_internal: 4usize.min(max_total_pools),
             max_total_pools,
             discard_bytes: POOL_DISCARD_BYTES,
+            release_bytes: POOL_RELEASE_BYTES,
             drain_bytes: POOL_DRAIN_BYTES,
             min_list_bytes: POOL_MIN_LIST_BYTES,
         }
@@ -208,6 +227,8 @@ struct Pool<P, B> {
     held: bool,
     /// Recorded-stream estimate charged across lists since the last reset.
     recorded: u64,
+    /// Largest single list `recorded` estimate seen since the last reset.
+    max_list_recorded: u64,
 }
 
 impl<P, B> Pool<P, B> {
@@ -311,10 +332,16 @@ impl<P: Copy, B: Copy> Set<P, B> {
         let should_reset = pool.is_done(completed)
             && !pool.finished.is_empty()
             && (pool.spares.is_empty()
+                || pool.finished.len() >= POOL_RESET_FINISHED_BUFFERS
                 || pool.recorded >= self.limits.drain_bytes
                 || pool.recorded >= self.limits.discard_bytes);
         let reset = if should_reset {
-            let release = std::mem::take(&mut pool.recorded) >= self.limits.discard_bytes && !own;
+            let recorded = std::mem::take(&mut pool.recorded);
+            let max_list = std::mem::take(&mut pool.max_list_recorded);
+            let release = !own
+                && ((max_list > self.limits.discard_bytes / 2
+                    && recorded >= self.limits.discard_bytes)
+                    || recorded >= self.limits.release_bytes);
             pool.spares
                 .extend(pool.finished.drain(..).map(|(_, buffer)| buffer));
             Some(release)
@@ -425,6 +452,7 @@ impl<P: Copy, B: Copy> Set<P, B> {
             spares: Vec::new(),
             held: true,
             recorded: 0,
+            max_list_recorded: 0,
         };
         self.pools.insert(id, pool);
         self.buffers += 1;
@@ -447,6 +475,7 @@ impl<P: Copy, B: Copy> Set<P, B> {
         pool.held = false;
         let charge = recorded.max(limits.min_list_bytes);
         pool.recorded = pool.recorded.saturating_add(charge);
+        pool.max_list_recorded = pool.max_list_recorded.max(recorded);
         let (key, drains) = (pool.key, pool.recorded >= limits.drain_bytes);
         self.held -= 1;
         if matches!(key, PoolKey::List { .. }) {

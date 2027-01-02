@@ -8,27 +8,35 @@
 //! holds nothing that a holder of blocks waits for, apart from the texture
 //! table shared, which a heap call takes before any block.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 use gantry_host_api::descriptor::DescriptorRange;
 use gantry_host_api::{DescriptorHeapId, GpuResult};
 
-use super::heaps::{Heaps, Names, Record, RECORD_BLOCK};
+use super::heaps::{BlockData, Heaps, Names, Record, RECORD_BLOCK};
 
 /// Up to this many held blocks are searched linearly before binary search.
 const LINEAR_SEARCH_LIMIT: usize = 4;
 
 enum Block<'a> {
-    Read(RwLockReadGuard<'a, Box<[Option<Record>]>>),
-    Write(RwLockWriteGuard<'a, Box<[Option<Record>]>>),
+    Read(RwLockReadGuard<'a, BlockData>),
+    Write {
+        data: RwLockWriteGuard<'a, BlockData>,
+        validated_tex_epoch: &'a AtomicU64,
+    },
 }
 
 impl Block<'_> {
-    fn records(&self) -> &[Option<Record>] {
+    fn data(&self) -> &BlockData {
         match self {
             Self::Read(held) => held,
-            Self::Write(held) => held,
+            Self::Write { data, .. } => data,
         }
+    }
+
+    fn records(&self) -> &[Option<Record>] {
+        &self.data().records
     }
 }
 
@@ -148,11 +156,14 @@ impl<B> Heaps<B> {
             }
         }
         let acquire = |key: (u32, usize), heap: DescriptorHeapId, write: bool| -> GpuResult<_> {
-            let lock = self.get(heap)?.record_block(key.1);
+            let block = self.get(heap)?.record_block(key.1);
             let taken = if write {
-                Block::Write(lock.write().unwrap_or_else(|p| p.into_inner()))
+                Block::Write {
+                    data: block.data.write().unwrap_or_else(|p| p.into_inner()),
+                    validated_tex_epoch: &block.validated_tex_epoch,
+                }
             } else {
-                Block::Read(lock.read().unwrap_or_else(|p| p.into_inner()))
+                Block::Read(block.read_data())
             };
             Ok((key, taken))
         };
@@ -232,7 +243,11 @@ impl Blocks<'_> {
                 .held
                 .get((range.heap.index(), block))
                 .expect("the range's blocks are held");
-            held.records()[first..][..count]
+            let data = held.data();
+            if data.non_buffer_count == 0 {
+                return false;
+            }
+            data.records[first..][..count]
                 .iter()
                 .flatten()
                 .any(|record| matches!(record.names, Names::Texture(_)))
@@ -247,7 +262,14 @@ impl Blocks<'_> {
                 .held
                 .get((range.heap.index(), block))
                 .expect("the range's blocks are held");
-            held.records()[first..][..count]
+            let data = held.data();
+            if data.non_buffer_count == 0 {
+                return false;
+            }
+            if first == 0 && count == data.records.len() {
+                return true;
+            }
+            data.records[first..][..count]
                 .iter()
                 .flatten()
                 .any(|record| record.names != Names::Buffer)
@@ -259,12 +281,19 @@ impl Blocks<'_> {
     pub(crate) fn store(&mut self, heap: DescriptorHeapId, first: u32, records: &[Option<Record>]) {
         let range = DescriptorRange::new(heap, first, records.len() as u32);
         let mut rest = records;
-        for (block, first, count) in parts(&range) {
-            let Some(Block::Write(held)) = self.held.get_mut((heap.index(), block)) else {
+        for (block, in_block, count) in parts(&range) {
+            let Some(Block::Write {
+                data,
+                validated_tex_epoch,
+            }) = self.held.get_mut((heap.index(), block))
+            else {
                 panic!("the range's blocks are held for writing");
             };
+            validated_tex_epoch.store(0, Ordering::Release);
             let (part, after) = rest.split_at(count);
-            held[first..][..count].copy_from_slice(part);
+            for (offset, &src) in part.iter().enumerate() {
+                data.replace_slot(in_block + offset, src);
+            }
             rest = after;
         }
     }
@@ -282,12 +311,17 @@ impl Blocks<'_> {
         let mut rest = records;
         let mut slot = first;
         for (block, in_block, count) in parts(&range) {
-            let Some(Block::Write(held)) = self.held.get_mut((heap.index(), block)) else {
+            let Some(Block::Write {
+                data,
+                validated_tex_epoch,
+            }) = self.held.get_mut((heap.index(), block))
+            else {
                 panic!("the range's blocks are held for writing");
             };
+            validated_tex_epoch.store(0, Ordering::Release);
             let (part, after) = rest.split_at(count);
-            for (dst, &src) in held[in_block..][..count].iter_mut().zip(part) {
-                let old = std::mem::replace(dst, src);
+            for (offset, &src) in part.iter().enumerate() {
+                let old = data.replace_slot(in_block + offset, src);
                 on_slot(slot, old);
                 slot += 1;
             }

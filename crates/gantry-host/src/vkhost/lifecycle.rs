@@ -1100,6 +1100,8 @@ impl VkHost {
             slot_view: None,
             r64_view: None,
             storage_slot_r64: None,
+            srv_words: None,
+            uav_words: None,
         };
         let mut textures = self.textures_write();
         if textures.get(desc.texture).is_err() {

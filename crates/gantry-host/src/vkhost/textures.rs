@@ -1875,13 +1875,19 @@ impl<I, V> TextureTable<I, V> {
             textures: Registry::new(),
             views: Registry::new(),
             retired: Vec::new(),
-            destroy_epoch: 0,
+            destroy_epoch: 1,
         }
     }
 
-    /// Monotonic counter incremented whenever a texture or view is removed.
+    /// Monotonic non-zero counter incremented whenever a texture or view is
+    /// removed. `0` is reserved as an "unvalidated" sentinel by callers.
     pub(crate) fn destroy_epoch(&self) -> u64 {
         self.destroy_epoch
+    }
+
+    fn bump_destroy_epoch(&mut self) {
+        let next = self.destroy_epoch.wrapping_add(1);
+        self.destroy_epoch = if next == 0 { 1 } else { next };
     }
 
     pub(crate) fn insert(&mut self, desc: TextureDesc, payload: I, ready: u64) -> TextureId {
@@ -1960,6 +1966,13 @@ impl<I, V> TextureTable<I, V> {
         Ok((view.desc, &view.payload))
     }
 
+    /// A live view's description and payload by reference (no copy of
+    /// `TextureViewDesc`).
+    pub(crate) fn view_ref(&self, view: TextureViewId) -> GpuResult<(&TextureViewDesc, &V)> {
+        let view = self.views.get(view)?;
+        Ok((&view.desc, &view.payload))
+    }
+
     /// A live view's payload, to record what the host attached to it.
     pub(crate) fn view_payload_mut(&mut self, view: TextureViewId) -> GpuResult<&mut V> {
         Ok(&mut self.views.get_mut(view)?.payload)
@@ -1967,7 +1980,7 @@ impl<I, V> TextureTable<I, V> {
 
     pub(crate) fn destroy_view(&mut self, view: TextureViewId) -> Option<V> {
         let removed = self.views.remove(view)?;
-        self.destroy_epoch = self.destroy_epoch.wrapping_add(1);
+        self.bump_destroy_epoch();
         if let Ok(texture) = self.textures.get_mut(removed.desc.texture) {
             texture.views.retain(|&over| over != view);
         }
@@ -2056,7 +2069,7 @@ impl<I, V> TextureTable<I, V> {
     /// Take `texture` and the views over it out of the table.
     fn remove(&mut self, texture: TextureId) -> Option<(Texture<I>, Vec<V>)> {
         let entry = self.textures.remove(texture)?;
-        self.destroy_epoch = self.destroy_epoch.wrapping_add(1);
+        self.bump_destroy_epoch();
         let views = entry
             .views
             .iter()
