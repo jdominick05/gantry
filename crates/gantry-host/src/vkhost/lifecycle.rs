@@ -55,7 +55,8 @@ pub(super) fn collect_due<P: Copy, S: Clone, I, V>(
 
 /// Make every write recorded so far available, and visible to the host and to
 /// later submissions. Runs once at the tail of each non-empty submission via
-/// the pre-recorded `visible_cmd`, and at the end of `record_transitions`.
+/// the pre-recorded `visible_ring` (or `record_visible_fallback` if all ring
+/// slots are in flight), and at the end of `record_transitions`.
 pub(super) fn record_visible(device: &ash::Device, cmd: vk::CommandBuffer) {
     let barriers = [memory_barrier(
         vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -73,32 +74,152 @@ pub(super) fn record_visible(device: &ash::Device, cmd: vk::CommandBuffer) {
     };
 }
 
-/// Pre-record one immutable `SIMULTANEOUS_USE` primary command buffer that
-/// executes [`record_visible`] once, appended at the tail of each non-empty
-/// submission instead of at the end of every command list.
-pub(super) fn create_visible_cmd(
+/// Number of pre-recorded non-simultaneous primary command buffers in the
+/// submission-tail visibility ring. Sized comfortably above typical per-frame
+/// submission counts so consecutive submissions do not reuse a pending slot or
+/// trigger a `SIMULTANEOUS_USE` slowpath in `vkQueueSubmit2`.
+pub(super) const VISIBLE_CMD_RING_LEN: usize = 64;
+
+/// Completion-tracking state for a bounded ring of non-simultaneous
+/// submission-tail command buffers. Separated from Vulkan handles so slot
+/// selection, wraparound, refresh, exhaustion, and failed-submit handling are
+/// unit-testable without a device.
+#[derive(Debug)]
+pub(super) struct VisibleRingState<const N: usize = VISIBLE_CMD_RING_LEN> {
+    last_submit_value: [u64; N],
+    cursor: usize,
+}
+
+impl<const N: usize> VisibleRingState<N> {
+    pub(super) const fn new() -> Self {
+        Self {
+            last_submit_value: [0; N],
+            cursor: 0,
+        }
+    }
+
+    /// Find the next slot starting at `cursor` whose previous submission has
+    /// completed (`last_submit_value <= completed`). Returns `None` if every
+    /// slot is still in flight at `completed`. Does not advance `cursor` or
+    /// mutate `last_submit_value`; call [`Self::mark_submitted`] only after
+    /// `vkQueueSubmit2` succeeds.
+    pub(super) fn acquire(&self, completed: u64) -> Option<usize> {
+        for offset in 0..N {
+            let slot = (self.cursor + offset) % N;
+            if self.last_submit_value[slot] <= completed {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Select a free slot at `completed_hint`, calling `refresh` at most once
+    /// if no slot appears free at the cached hint. Returns `None` only when
+    /// every slot is still in flight after the refresh.
+    pub(super) fn acquire_with_refresh(
+        &self,
+        completed_hint: u64,
+        refresh: impl FnOnce() -> u64,
+    ) -> Option<usize> {
+        if let Some(slot) = self.acquire(completed_hint) {
+            return Some(slot);
+        }
+        let fresh = refresh();
+        if fresh > completed_hint {
+            self.acquire(fresh)
+        } else {
+            None
+        }
+    }
+
+    /// Record that `slot` was submitted at host-timeline `value` and advance
+    /// the search cursor to the slot immediately after it.
+    pub(super) fn mark_submitted(&mut self, slot: usize, value: u64) {
+        debug_assert!(slot < N);
+        self.last_submit_value[slot] = value;
+        self.cursor = (slot + 1) % N;
+    }
+
+    #[cfg(test)]
+    pub(super) fn slot_value(&self, slot: usize) -> u64 {
+        self.last_submit_value[slot]
+    }
+
+    #[cfg(test)]
+    pub(super) fn cursor(&self) -> usize {
+        self.cursor
+    }
+}
+
+/// Bounded ring of pre-recorded `vk::CommandBufferUsageFlags::empty()` primary
+/// command buffers executing [`record_visible`]. Protected by `Submission`
+/// (which `submit_now` already holds across `vkQueueSubmit2`), adding zero new
+/// locks.
+pub(super) struct VisibleCmdRing {
+    cmds: [vk::CommandBuffer; VISIBLE_CMD_RING_LEN],
+    state: VisibleRingState<VISIBLE_CMD_RING_LEN>,
+}
+
+impl VisibleCmdRing {
+    pub(super) fn new(cmds: [vk::CommandBuffer; VISIBLE_CMD_RING_LEN]) -> Self {
+        Self {
+            cmds,
+            state: VisibleRingState::new(),
+        }
+    }
+
+    /// Select a free ring slot at `completed_hint`, refreshing via `refresh`
+    /// at most once if no slot appears free at the cached hint.
+    pub(super) fn select_with_refresh(
+        &self,
+        completed_hint: u64,
+        refresh: impl FnOnce() -> u64,
+    ) -> Option<(usize, vk::CommandBuffer)> {
+        let slot = self.state.acquire_with_refresh(completed_hint, refresh)?;
+        Some((slot, self.cmds[slot]))
+    }
+
+    /// Commit `slot` as submitted at host-timeline `value`.
+    pub(super) fn mark_submitted(&mut self, slot: usize, value: u64) {
+        self.state.mark_submitted(slot, value);
+    }
+}
+
+/// Pre-record a bounded ring of immutable non-simultaneous primary command
+/// buffers that each execute [`record_visible`] once, appended at the tail of
+/// each non-empty submission instead of at the end of every command list.
+///
+/// Recording with `CommandBufferUsageFlags::empty()` avoids driver slowpaths
+/// triggered by `SIMULTANEOUS_USE` in `vkQueueSubmit2`; per-slot timeline
+/// tracking in [`VisibleCmdRing`] ensures a buffer is never resubmitted while
+/// still pending execution.
+pub(super) fn create_visible_ring(
     device: &ash::Device,
     family: u32,
-) -> Result<(vk::CommandPool, vk::CommandBuffer), vk::Result> {
+) -> Result<(vk::CommandPool, VisibleCmdRing), vk::Result> {
     let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
     let pool = unsafe { device.create_command_pool(&pool_info, None) }?;
-    let record = || -> Result<vk::CommandBuffer, vk::Result> {
+    let record = || -> Result<[vk::CommandBuffer; VISIBLE_CMD_RING_LEN], vk::Result> {
         let alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let cmd = unsafe { device.allocate_command_buffers(&alloc) }?[0];
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
-        unsafe {
-            device.begin_command_buffer(cmd, &begin)?;
-            record_visible(device, cmd);
-            device.end_command_buffer(cmd)?;
+            .command_buffer_count(VISIBLE_CMD_RING_LEN as u32);
+        let buffers = unsafe { device.allocate_command_buffers(&alloc) }?;
+        let begin =
+            vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::empty());
+        for &cmd in &buffers {
+            unsafe {
+                device.begin_command_buffer(cmd, &begin)?;
+                record_visible(device, cmd);
+                device.end_command_buffer(cmd)?;
+            }
         }
-        Ok(cmd)
+        Ok(buffers
+            .try_into()
+            .expect("allocated VISIBLE_CMD_RING_LEN command buffers"))
     };
     match record() {
-        Ok(cmd) => Ok((pool, cmd)),
+        Ok(cmds) => Ok((pool, VisibleCmdRing::new(cmds))),
         Err(err) => {
             unsafe { device.destroy_command_pool(pool, None) };
             Err(err)
@@ -682,6 +803,32 @@ impl VkHost {
             return Err(error);
         }
         Ok(Some(list))
+    }
+
+    /// Record a transient one-time-submit internal command buffer containing
+    /// [`record_visible`], used only when every slot in
+    /// `Submission::visible_ring` is simultaneously in flight on the GPU.
+    ///
+    /// On `Ok(list)`, the caller must call `self.finish_vk_list(list, value)`
+    /// after the submission succeeds or `self.finish_vk_list(list, 0)` if it
+    /// fails.
+    pub(super) fn record_visible_fallback(&self) -> GpuResult<VkList> {
+        let device = &self.context.device;
+        let list = self.acquire_vk_list(PoolKey::Internal {
+            family: self.context.family,
+        })?;
+        let recorded = begin_recording_raw(device, list.cmd)
+            .and_then(|()| {
+                record_visible(device, list.cmd);
+                unsafe { device.end_command_buffer(list.cmd) }
+            })
+            .map_err(|err| self.map_vk_error("visible_tail", err));
+        self.close_vk_list(list, CMD_BARRIER_BYTES);
+        if let Err(error) = recorded {
+            self.finish_vk_list(list, 0);
+            return Err(error);
+        }
+        Ok(list)
     }
 
     /// Commit a previously recorded transition command buffer after its
@@ -1387,5 +1534,121 @@ impl Drop for VkHost {
                 .destroy_pipeline_cache(self.pipeline_cache, None);
             self.context.device.destroy_semaphore(timeline, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VisibleRingState;
+
+    #[test]
+    fn visible_ring_selects_in_order_and_wraps() {
+        let mut ring = VisibleRingState::<4>::new();
+        for i in 0..4 {
+            let slot = ring.acquire(0).expect("free initial slot");
+            assert_eq!(slot, i);
+            ring.mark_submitted(slot, (i + 1) as u64);
+        }
+        assert_eq!(ring.cursor(), 0);
+        assert_eq!(ring.acquire(0), None);
+
+        // Once timeline value 2 completes, slots 0 and 1 are reusable in order.
+        let slot0 = ring.acquire(2).expect("slot 0 completed");
+        assert_eq!(slot0, 0);
+        ring.mark_submitted(slot0, 5);
+        assert_eq!(ring.cursor(), 1);
+
+        let slot1 = ring.acquire(2).expect("slot 1 completed");
+        assert_eq!(slot1, 1);
+        ring.mark_submitted(slot1, 6);
+        assert_eq!(ring.cursor(), 2);
+
+        // Slot 2 (value 3) and slot 3 (value 4) remain in flight at 2.
+        assert_eq!(ring.acquire(2), None);
+    }
+
+    #[test]
+    fn visible_ring_boundary_is_inclusive_le() {
+        let mut ring = VisibleRingState::<2>::new();
+        ring.mark_submitted(0, 10);
+        ring.mark_submitted(1, 20);
+        assert_eq!(ring.acquire(9), None);
+        assert_eq!(ring.acquire(10), Some(0));
+    }
+
+    #[test]
+    fn visible_ring_refreshes_once_on_stale_hint() {
+        let mut ring = VisibleRingState::<4>::new();
+        for i in 0..4 {
+            ring.mark_submitted(i, (i + 1) as u64);
+        }
+
+        let mut refreshes = 0;
+        let slot = ring.acquire_with_refresh(0, || {
+            refreshes += 1;
+            2
+        });
+        assert_eq!(refreshes, 1);
+        assert_eq!(slot, Some(0));
+        // Uncommitted acquisition must not advance state.
+        assert_eq!(ring.cursor(), 0);
+        assert_eq!(ring.slot_value(0), 1);
+    }
+
+    #[test]
+    fn visible_ring_exhaustion_returns_none_without_mutating() {
+        let mut ring = VisibleRingState::<4>::new();
+        for i in 0..4 {
+            ring.mark_submitted(i, (i + 1) as u64);
+        }
+
+        let mut refreshes = 0;
+        let slot = ring.acquire_with_refresh(0, || {
+            refreshes += 1;
+            0
+        });
+        assert_eq!(refreshes, 1);
+        assert_eq!(slot, None);
+        assert_eq!(ring.cursor(), 0);
+        for i in 0..4 {
+            assert_eq!(ring.slot_value(i), (i + 1) as u64);
+        }
+    }
+
+    #[test]
+    fn visible_ring_failed_submit_does_not_mark_slot() {
+        let mut ring = VisibleRingState::<2>::new();
+        let first = ring.acquire(0).expect("slot 0");
+        assert_eq!(first, 0);
+        // Simulate submit error: do not call mark_submitted.
+        assert_eq!(ring.cursor(), 0);
+        assert_eq!(ring.slot_value(0), 0);
+        assert_eq!(ring.acquire(0), Some(0));
+
+        // Now mark both slots in flight, complete slot 0, fail its reuse, and
+        // ensure its prior timeline value and cursor stay intact.
+        ring.mark_submitted(0, 1);
+        ring.mark_submitted(1, 2);
+        let reused = ring.acquire(1).expect("slot 0 completed");
+        assert_eq!(reused, 0);
+        // Simulate submit error on reuse.
+        assert_eq!(ring.cursor(), 0);
+        assert_eq!(ring.slot_value(0), 1);
+        assert_eq!(ring.acquire(1), Some(0));
+    }
+
+    #[test]
+    fn visible_ring_skips_in_flight_slots_ahead_of_cursor() {
+        let mut ring = VisibleRingState::<4>::new();
+        ring.mark_submitted(0, 10);
+        ring.mark_submitted(1, 20);
+        ring.mark_submitted(2, 2);
+        ring.mark_submitted(3, 30);
+        // Cursor is 0; slots 0 and 1 are still in flight at completed=5.
+        assert_eq!(ring.cursor(), 0);
+        let slot = ring.acquire(5).expect("slot 2 completed");
+        assert_eq!(slot, 2);
+        ring.mark_submitted(slot, 31);
+        assert_eq!(ring.cursor(), 3);
     }
 }
