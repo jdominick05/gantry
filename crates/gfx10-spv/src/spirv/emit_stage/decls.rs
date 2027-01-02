@@ -85,6 +85,7 @@ pub(super) struct StageDecls {
     pub(super) rt_load_fns: [Option<u32>; 2],
     pub(super) rt_atomic_load_fns: [Option<u32>; 2],
     pub(super) rt_load_d16_half_fn: Option<u32>,
+    pub(super) unaligned_half_store_fn: Option<u32>,
     pub(super) scratch_load_fn: Option<u32>,
     pub(super) scratch_store_fn: Option<u32>,
     pub(super) buffer_load_fn: Option<u32>,
@@ -1286,6 +1287,7 @@ pub(super) fn emit_declarations(
     let mut need_rt_load = [false; 2];
     let mut need_rt_atomic_load = [false; 2];
     let mut need_rt_load_d16 = false;
+    let mut need_unaligned_half_store = false;
     let (mut need_scratch_load, mut need_scratch_store) = (false, false);
     let mut scratch_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut scratch_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
@@ -1350,6 +1352,7 @@ pub(super) fn emit_declarations(
                     }
                 } else {
                     guarded_store = true;
+                    need_unaligned_half_store = true;
                     for idx in [0usize, 1] {
                         if phys_subword_stores[idx].is_none() {
                             let ty = *phys_sub_store_ty.get_or_insert_with(|| {
@@ -1378,17 +1381,19 @@ pub(super) fn emit_declarations(
                         guarded_store = true;
                         if let Some((_, Some(row))) = typed_access(inst)
                             && row.component_align_bytes() < 4
-                            && phys_subword_stores[1].is_none()
                         {
-                            let ty = *phys_sub_store_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, void, u64_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            });
-                            phys_subword_stores[1] = Some((writer.id(), ty));
+                            need_unaligned_half_store = true;
+                            if phys_subword_stores[1].is_none() {
+                                let ty = *phys_sub_store_ty.get_or_insert_with(|| {
+                                    let id = writer.id();
+                                    writer.op(
+                                        OP_TYPE_FUNCTION,
+                                        &[id, void, u64_type, u32_type, u32_type, bool_type],
+                                    );
+                                    id
+                                });
+                                phys_subword_stores[1] = Some((writer.id(), ty));
+                            }
                         }
                     }
                     MubufOp::LoadSubword(kind) | MubufOp::LoadSubwordD16 { kind, .. } => {
@@ -1576,6 +1581,13 @@ pub(super) fn emit_declarations(
     let rt_load_d16_half_type =
         need_rt_load_d16.then(|| fn_type_id(writer, vec![u32_type, u32_type, u32_type]));
     let rt_load_d16_half_fn = need_rt_load_d16.then(|| writer.id());
+    let unaligned_half_store_type = need_unaligned_half_store.then(|| {
+        fn_type_id(
+            writer,
+            vec![void, u64_type, u32_type, u32_type, u32_type, bool_type],
+        )
+    });
+    let unaligned_half_store_fn = need_unaligned_half_store.then(|| writer.id());
     let scratch_load_type = need_scratch_load.then(|| {
         let arr_ptr = scratch_array_ptr.expect("scratch array ptr");
         let id = writer.id();
@@ -2289,6 +2301,7 @@ pub(super) fn emit_declarations(
         rt_load_fns,
         rt_atomic_load_fns,
         rt_load_d16_half_fn,
+        unaligned_half_store_fn,
         scratch_load_fn,
         scratch_store_fn,
         buffer_load_fn,
@@ -2346,6 +2359,7 @@ pub(super) fn emit_declarations(
             phys_subword_stores,
             rt_load_type,
             rt_load_d16_half_type,
+            unaligned_half_store_type,
             scratch_elem_ptr,
             scratch_load_type,
             scratch_store_type,
