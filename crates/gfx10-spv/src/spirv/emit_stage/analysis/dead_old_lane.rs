@@ -980,8 +980,8 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
     let mut elided: HashSet<Value> = HashSet::new();
     let mut old_override: HashMap<(usize, usize, u8), Value> = HashMap::new();
     let mut memo: HashMap<(Value, Value), bool> = HashMap::new();
-    let mut old_reqs: HashMap<Value, Vec<(Value, Option<Value>)>> = HashMap::new();
-    let mut parent_old: HashMap<Value, Value> = HashMap::new();
+    let mut old_reqs: HashMap<Value, Vec<(usize, (Value, Option<Value>))>> = HashMap::new();
+    let mut parent_old: HashMap<Value, (usize, Value)> = HashMap::new();
 
     for bi in dom_postorder {
         let block = &program.blocks[bi];
@@ -1047,18 +1047,26 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
                     Some(old_0)
                 };
 
-                let mut needed_reqs: Vec<(Value, Option<Value>)> = Vec::new();
+                let mut needed_reqs: Vec<(usize, (Value, Option<Value>))> = Vec::new();
                 let mut need_old_forward = false;
 
                 // Any `!M_req` requirement propagated from later kept overwrites
-                // through elided writes must be satisfied by `M_def ⊆ M_req`.
+                // through elided writes must originate in the same block `bi`
+                // (so `old_override` never skips past an unlifted value across
+                // a structurized ladder merge) and satisfy `M_def ⊆ M_req`.
                 if let Some(reqs) = old_reqs.get(&value)
                     && !reqs.is_empty()
                 {
                     need_old_forward = true;
                     if def_old_ok().is_none()
-                        || !reqs.iter().all(|&req_mask| {
-                            masks.exec_subset_pair(def_mask, req_mask, program.wave64, &mut memo)
+                        || !reqs.iter().all(|&(req_bi, req_mask)| {
+                            req_bi == bi
+                                && masks.exec_subset_pair(
+                                    def_mask,
+                                    req_mask,
+                                    program.wave64,
+                                    &mut memo,
+                                )
                         })
                     {
                         continue;
@@ -1116,8 +1124,8 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
                                     return false;
                                 }
                                 need_old_forward = true;
-                                if !needed_reqs.contains(&use_mask) {
-                                    needed_reqs.push(use_mask);
+                                if !needed_reqs.contains(&(bi, use_mask)) {
+                                    needed_reqs.push((bi, use_mask));
                                 }
                             }
                             // DPP lowering bakes `old` into dest-disabled and
@@ -1143,7 +1151,7 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
                 if ok {
                     elided.insert(value);
                     if need_old_forward && let Some(old_0) = def_old_ok() {
-                        parent_old.insert(value, old_0);
+                        parent_old.insert(value, (bi, old_0));
                         let prev_reqs = old_reqs.get(&value).cloned();
                         let target_reqs = old_reqs.entry(old_0).or_default();
                         if let Some(prev_reqs) = prev_reqs {
@@ -1189,9 +1197,16 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
                 let mut steps = 0usize;
                 let limit = parent_old.len();
                 while elided.contains(&cur) && steps <= limit {
-                    let Some(&next) = parent_old.get(&cur) else {
+                    let Some(&(def_bi, next)) = parent_old.get(&cur) else {
                         break;
                     };
+                    debug_assert_eq!(
+                        def_bi, bi,
+                        "old_override crossed block boundary from {bi} into {def_bi} via {cur:?}"
+                    );
+                    if def_bi != bi {
+                        break;
+                    }
                     cur = next;
                     steps += 1;
                 }

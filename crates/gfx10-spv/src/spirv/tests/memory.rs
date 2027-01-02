@@ -5857,3 +5857,56 @@ fn batched_guarded_global_and_mubuf_x2_x3_x4_round_trip() {
         function_calls(&g_insts).len()
     );
 }
+
+#[test]
+fn subword_store_and_guarded_store_x2_deduplicate_fn_type() {
+    let assert_unique_fn_types = |name: &str, words: &[u32]| {
+        validate_vulkan_spirv(name, words);
+        let insts = instructions(words);
+        let mut seen = std::collections::HashSet::new();
+        for (op, ops) in insts {
+            if op == OP_TYPE_FUNCTION {
+                let sig = ops[1..].to_vec();
+                assert!(
+                    seen.insert(sig.clone()),
+                    "{name}: duplicate OpTypeFunction signature {sig:?}"
+                );
+            }
+        }
+    };
+
+    // global_store_byte + guarded global_store_dwordx2 both need
+    // OpTypeFunction %void %ulong %uint %uint %bool.
+    let mut g_words = vec![
+        0x3402_0082u32, // v_lshlrev_b32 v1, 2, v0
+        0x7D84_0884,    // v_cmp_gt_u32 vcc, 4, v0 (narrow EXEC)
+        0xBE8C_246A,    // s_and_saveexec_b64 s[12:13], vcc
+        0x7E0A_028A,    // v_mov_b32 v5, 10
+        0x7E0C_028B,    // v_mov_b32 v6, 11
+    ];
+    // global_store_byte v1, v5, s[0:1]
+    g_words.extend(enc_global(0x018, 0, 1, 5, 0, 0, false, false, false));
+    // global_store_dwordx2 v1, v[5:6], s[0:1] offset:16
+    g_words.extend(enc_global(0x01D, 0, 1, 5, 0, 16, false, false, false));
+    g_words.push(0xBF81_0000);
+    let g_prog = build(&g_words, false);
+    let g_mod = emit_compute(&g_prog, &thread_id_io(&g_prog), 2, [32, 1, 1])
+        .expect("emit global byte + dwordx2");
+    assert_unique_fn_types("global_subword_and_store_x2", &g_mod.words);
+
+    // buffer_store_byte + buffer_store_dwordx2 share the same signature too.
+    let b_words = [
+        0x7E02_0280u32, // v_mov_b32 v1, 0
+        0x7E0A_028A,    // v_mov_b32 v5, 10
+        0x7E0C_028B,    // v_mov_b32 v6, 11
+        0xE060_1000,    // buffer_store_byte v5, v1, s[0:3], null offen
+        0x7D00_0501,
+        0xE074_1010,    // buffer_store_dwordx2 v[5:6], v1, s[0:3], null offen offset:16
+        0x7D00_0501,
+        0xBF81_0000,
+    ];
+    let b_prog = build(&b_words, false);
+    let b_mod =
+        emit_compute(&b_prog, &no_io(), 4, [32, 1, 1]).expect("emit buffer byte + dwordx2");
+    assert_unique_fn_types("buffer_subword_and_store_x2", &b_mod.words);
+}

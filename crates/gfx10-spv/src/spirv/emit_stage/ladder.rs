@@ -584,6 +584,12 @@ impl StageEmit<'_> {
         let saved_ballot_halves = self
             .uses_subgroup_ballot
             .then(|| self.ballot_halves.borrow().clone());
+        let saved_hoisted_lane_low = self.hoisted_lane_low.get();
+        let saved_hoisted_lane_bit_mask = self.hoisted_lane_bit_mask.get();
+        let saved_hoisted_lane_is_hi = self.hoisted_lane_is_hi.get();
+        let saved_hoisted_lane_ops_len = self.hoisted_lane_ops.borrow().len();
+        let prev_in_inline_branch = self.in_inline_branch.get();
+        let prev_mesh_counts = self.mesh_counts.get();
 
         let rollback = |defined: &mut std::collections::HashSet<Value>| {
             let mut slots = self.slots.borrow_mut();
@@ -612,6 +618,14 @@ impl StageEmit<'_> {
             if let Some(ref bh) = saved_ballot_halves {
                 *self.ballot_halves.borrow_mut() = bh.clone();
             }
+            self.hoisted_lane_low.set(saved_hoisted_lane_low);
+            self.hoisted_lane_bit_mask.set(saved_hoisted_lane_bit_mask);
+            self.hoisted_lane_is_hi.set(saved_hoisted_lane_is_hi);
+            self.hoisted_lane_ops
+                .borrow_mut()
+                .truncate(saved_hoisted_lane_ops_len);
+            self.in_inline_branch.set(prev_in_inline_branch);
+            self.mesh_counts.set(prev_mesh_counts);
             self.current_site.set(prev_site);
         };
 

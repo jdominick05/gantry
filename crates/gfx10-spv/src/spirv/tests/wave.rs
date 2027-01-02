@@ -5470,3 +5470,71 @@ fn compute_exec_phi_nonconst_u32_arm_and_graphics_refusals() {
         "expected phi mask in wave64 fragment, got {f64_err:?}"
     );
 }
+
+#[test]
+fn speculative_ladder_rollback_restores_hoisted_lane_ops() {
+    // Structurized ladder where step B1 calls `lane_bit_mask` (via reading a
+    // saved mask SGPR in a VGPR op / `v_cndmask_b32` with `s12`) and exceeds
+    // MAX_PRED_SPIRV_INSTS so `try_speculate_ladder_step` rolls back.
+    // Without restoring `hoisted_lane_*`, scratch IDs leaked into
+    // `hoisted_lane_ops` collide with IDs re-issued by the real writer.
+    let mut words = vec![
+        0x7E02_0280u32,           // 0: B0: v_mov_b32 v1, 0
+        0xBE8C_047E,              // 1:     s_mov_b64 s[12:13], exec
+        0x7D84_0080,              // 2:     v_cmp_eq_u32 vcc, 0, v0
+        0xBE8E_246A,              // 3:     s_and_saveexec_b64 s[14:15], vcc
+        0xBF06_8002,              // 4:     s_cmp_eq_u32 s2, 0
+        0xBF85_0000,              // 5:     s_cbranch_scc1 -> B2 (patched below)
+    ];
+    let b1_start = words.len();
+    // B1: trigger `lane_bit_mask` (by reading push-constant `s[2:3]` as a raw
+    // integer lane mask in `v_cndmask_b32_e64`) followed by enough ALU ops to
+    // exceed MAX_PRED_SPIRV_INSTS (16) and force speculative rollback.
+    words.push(0xD501_0002); // v_cndmask_b32_e64 v2, v1, v0, s[2:3]
+    words.push((2 << 18) | (256 << 9) | 257);
+    for _ in 0..16 {
+        words.push(0x4A04_0481); // v_add_nc_u32 v2, 1, v2
+    }
+    words.push(0xBF06_8003); // s_cmp_eq_u32 s3, 0
+    let b1_br = words.len();
+    words.push(0xBF85_0000); // s_cbranch_scc1 -> B3 (patched below)
+    // B2:
+    let b2_start = words.len();
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    words.push(0x3408_0082); // v_lshlrev_b32 v4, 2, v0
+    words.push(0xDC70_8000); // global_store_dword v4, v2, s[0:1]
+    words.push(0x0000_0204);
+    words.push(0xBF81_0000); // s_endpgm
+    // B3:
+    let b3_start = words.len();
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    words.push(0x3408_0082); // v_lshlrev_b32 v4, 2, v0
+    words.push(0x7E06_0285); // v_mov_b32 v3, 5
+    words.push(0xDC70_8000); // global_store_dword v4, v3, s[0:1]
+    words.push(0x0000_0304);
+    words.push(0xBF81_0000); // s_endpgm
+
+    let b0_br = 5usize;
+    words[b0_br] = 0xBF85_0000 | ((b2_start - b0_br - 1) as u32);
+    words[b1_br] = 0xBF85_0000 | ((b3_start - b1_br - 1) as u32);
+    let _ = b1_start;
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("plan ladder");
+    assert!(
+        !plan.ladders.is_empty(),
+        "test CFG must exercise a structurized ladder, got {plan:?}"
+    );
+    let module = emit_compute(&program, &thread_id_io(&program), 4, [32, 1, 1])
+        .expect("emit ladder with hoisted lane rollback");
+    let insts = instructions(&module.words);
+    assert!(
+        insts.iter().any(|(op, _)| *op == OP_SHIFT_LEFT_LOGICAL),
+        "test must exercise lane_bit_mask hoisting (`1 << (lane & 31)`)"
+    );
+    assert!(
+        subgroup_lane_variable(&insts).is_some(),
+        "test must declare SubgroupLocalInvocationId"
+    );
+    validate_vulkan_spirv("ladder_rollback_hoisted_lane_ops", &module.words);
+}
