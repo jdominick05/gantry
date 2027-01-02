@@ -37,7 +37,7 @@ use super::draws::Outputs;
 use super::pipeline_content::LayoutShape;
 use super::rect_list::RectListStage;
 use super::roots::{ClearedSlot, CustomBorders, SetSlot, TextureSlots};
-use super::scrub::{HeapMemory, Scrub};
+use super::scrub::{HeapMemory, HeapScrubView, Scrub, ScrubBatch};
 use super::shaders::{compare_op, GraphicsState, VulkanBlend};
 use super::vk_error;
 use crate::context::{Context, SubgroupSizePlan};
@@ -534,19 +534,24 @@ impl TextureSet {
         self.slots.used_slots()
     }
 
-    /// (RFC 0013 VH2) Heap record `record` of `heap` now names `slot` (or no
-    /// image slot), replacing what it named; `memory` is the heap's mapping.
-    pub(crate) fn note_record(
+    /// (RFC 0013 VH2) Begin a batch of record updates for `heap`, registering
+    /// `memory` once for the batch.
+    pub(crate) fn begin_heap_records(
         &mut self,
         heap: DescriptorHeapId,
-        record: u32,
-        slot: Option<SetSlot>,
         memory: Option<HeapMemory>,
-    ) {
-        self.scrub.set(heap, record, slot, memory);
+    ) -> ScrubBatch<'_> {
+        self.scrub.begin_heap(heap, memory)
+    }
+
+    /// (RFC 0013 VH2) Borrow a read view of `heap`'s indexed records for
+    /// repeated `slot_of` queries without rehashing `heap`.
+    pub(crate) fn heap_records(&self, heap: DescriptorHeapId) -> HeapScrubView<'_> {
+        self.scrub.heap_view(heap)
     }
 
     /// The slot a heap record names, if the scrub still knows it.
+    #[cfg(test)]
     pub(crate) fn record_slot(&self, heap: DescriptorHeapId, record: u32) -> Option<SetSlot> {
         self.scrub.slot_of(heap, record)
     }
