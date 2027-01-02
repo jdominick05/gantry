@@ -868,10 +868,49 @@ impl StageEmit<'_> {
         ))
     }
 
+    /// Align a 48-bit sign-extended runtime-format buffer base address by
+    /// `eff_align` (`1`, `2`, or `4`) using only compile-time constant
+    /// alignment masks (`!1u64`, `!3u64`) and `OpSelect` so address-provenance
+    /// analyses preserve root tracking across the alignment.
+    pub(in crate::spirv::emit_stage) fn align_runtime_buffer_base(
+        &self,
+        writer: &mut Writer,
+        raw_base: u32,
+        eff_align: u32,
+        at: usize,
+    ) -> Result<u32, ShaderError> {
+        let u64_k = |bits: u64| {
+            self.u64_constants
+                .get(&bits)
+                .copied()
+                .ok_or(ShaderError::Unsupported {
+                    offset: at,
+                    what: "buffer alignment",
+                })
+        };
+        let mask2 = u64_k(0xFFFF_FFFF_FFFF_FFFE)?;
+        let mask4 = u64_k(0xFFFF_FFFF_FFFF_FFFC)?;
+        let base_align2 = writer.id();
+        writer.op(
+            OP_BITWISE_AND,
+            &[self.u64_type, base_align2, raw_base, mask2],
+        );
+        let base_align4 = writer.id();
+        writer.op(
+            OP_BITWISE_AND,
+            &[self.u64_type, base_align4, raw_base, mask4],
+        );
+        let is_align1 = self.compare(writer, OP_I_EQUAL, eff_align, self.one);
+        let two = self.constant(Ty::U32, 2, at)?;
+        let is_align2 = self.compare(writer, OP_I_EQUAL, eff_align, two);
+        let base_2_or_4 = self.select(writer, self.u64_type, is_align2, base_align2, base_align4);
+        Ok(self.select(writer, self.u64_type, is_align1, raw_base, base_2_or_4))
+    }
+
     /// Address and bounds terms for a runtime-format `buffer_*_format_*`
     /// instruction (RDNA2 §8.1.5, §8.1.7): supports runtime component alignment
-    /// (`align_mask64`: `~0` for 1B-aligned/subword, `~1` for 2B-aligned, `~3`
-    /// for 4B-aligned), `ADD_TID_ENABLE` (`word3[23]` when `use_add_tid` holds
+    /// (`eff_align`: `1` for 1B-aligned/subword, `2` for 2B-aligned, `4` for
+    /// 4B-aligned), `ADD_TID_ENABLE` (`word3[23]` when `use_add_tid` holds
     /// in Compute/Mesh), and swizzled addressing (`word1[31]`, `word3[22:21]`,
     /// `element_size = 4`).
     #[allow(clippy::too_many_arguments)]
@@ -886,7 +925,7 @@ impl StageEmit<'_> {
         offen: bool,
         immediate: u16,
         word3: u32,
-        align_mask64: u32,
+        eff_align: u32,
         use_add_tid: bool,
         soffset_slot: Option<u32>,
         at: usize,
@@ -901,6 +940,13 @@ impl StageEmit<'_> {
                 })
         };
         let zero64 = u64_k(0)?;
+        let eff_align64 = writer.id();
+        writer.op(OP_U_CONVERT, &[self.u64_type, eff_align64, eff_align]);
+        let align_mask64 = writer.id();
+        writer.op(
+            OP_I_SUB,
+            &[self.u64_type, align_mask64, zero64, eff_align64],
+        );
 
         let low = self.read_scalar_u32(
             defined,
@@ -925,11 +971,7 @@ impl StageEmit<'_> {
         let high = self.mask_dword(writer, high_raw, 0xFFFF, at)?;
         let raw_base = self.pack_u64(writer, low, high);
         let raw_base = self.sign_extend_48bit(writer, raw_base, at)?;
-        let base_address = writer.id();
-        writer.op(
-            OP_BITWISE_AND,
-            &[self.u64_type, base_address, raw_base, align_mask64],
-        );
+        let base_address = self.align_runtime_buffer_base(writer, raw_base, eff_align, at)?;
 
         let shift16 = self.constant(Ty::U32, 16, at)?;
         let mask_stride = self.constant(Ty::U32, 0x3FFF, at)?;
