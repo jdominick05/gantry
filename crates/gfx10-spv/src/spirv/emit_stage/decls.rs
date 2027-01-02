@@ -57,6 +57,8 @@ pub(super) struct StageDecls {
     pub(super) ivec3_constants: HashMap<[i32; 3], u32>,
     pub(super) zero: u32,
     pub(super) one: u32,
+    pub(super) uvec2_zero: Option<u32>,
+    pub(super) uvec3_zero: Option<u32>,
     pub(super) uvec4_zero: Option<u32>,
     pub(super) push_member_pointer: u32,
     pub(super) push_uvec2_pointer: Option<u32>,
@@ -96,9 +98,13 @@ pub(super) struct StageDecls {
     pub(super) heap_load_dword_fn: Option<u32>,
     pub(super) heap_atomic_load_dword_fn: Option<u32>,
     pub(super) guarded_load_fn: Option<u32>,
+    pub(super) guarded_load_x_fns: [Option<u32>; 3],
     pub(super) guarded_atomic_load_fn: Option<u32>,
+    pub(super) guarded_atomic_load_x_fns: [Option<u32>; 3],
     pub(super) global_atomic_load_fn: Option<u32>,
+    pub(super) global_atomic_load_x_fns: [Option<u32>; 3],
     pub(super) guarded_store_fn: Option<u32>,
+    pub(super) guarded_store_x_fns: [Option<u32>; 3],
     pub(super) flush_denormal_fn: Option<u32>,
     pub(super) legacy_mul_fn: Option<u32>,
     pub(super) transcendental_fns: [Option<u32>; 3],
@@ -290,6 +296,81 @@ pub(super) fn emit_declarations(
                 )
         })
     });
+    let mut need_guarded_load_x = [false; 3];
+    let mut need_guarded_atomic_load_x = [false; 3];
+    let mut need_global_atomic_load_x = [false; 3];
+    let mut need_guarded_store_x = [false; 3];
+    let mut need_legacy_mul = false;
+    for (bi, block) in program.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            let name = inst.name();
+            let wait_load = setup.wait_loads.contains(&(bi, ii));
+            need_legacy_mul |= alu::uses_legacy_mul(name)
+                && (!hw_ftz32 || alu::known_operands(inst) == alu::KnownOperands::Nothing);
+            if let Some(op) = mubuf_op(inst)
+                && typed_access(inst).is_none()
+                && !matches!(
+                    &inst.fields,
+                    Fields::Buffer {
+                        rsrc: Operand::Scalar { code, .. },
+                        ..
+                    } if pc_rel.is_pc_smem_base(inst, *code)
+                )
+            {
+                match op {
+                    MubufOp::LoadDwords(d @ 2..=4) => {
+                        let idx = (d - 2) as usize;
+                        if wait_load {
+                            need_guarded_atomic_load_x[idx] = true;
+                        } else {
+                            need_guarded_load_x[idx] = true;
+                        }
+                    }
+                    MubufOp::StoreDwords(d @ 2..=4) => {
+                        need_guarded_store_x[(d - 2) as usize] = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(op) = parse_global(name)
+                && !matches!(
+                    &inst.fields,
+                    Fields::Flat {
+                        saddr: Some(Operand::Scalar { code: saddr, .. }),
+                        addr,
+                        ..
+                    } if pc_rel.is_pc_global_addr(inst, *saddr, addr.as_ref())
+                )
+            {
+                let guard = (uses_exec && memory_guard_needed(program, inst)) || efem_entry_exec;
+                match op {
+                    GlobalOp::LoadDwords(d @ 2..=4) => {
+                        let idx = (d - 2) as usize;
+                        if wait_load {
+                            need_global_atomic_load_x[idx] = true;
+                        } else if guard || super::memory::base_only(inst) {
+                            need_guarded_load_x[idx] = true;
+                        }
+                    }
+                    GlobalOp::StoreDwords(d @ 2..=4)
+                        if guard || super::memory::base_only(inst) =>
+                    {
+                        need_guarded_store_x[(d - 2) as usize] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let need_vec_load_x2 = need_guarded_load_x[0]
+        || need_guarded_atomic_load_x[0]
+        || need_global_atomic_load_x[0];
+    let need_vec_load_x3 = need_guarded_load_x[1]
+        || need_guarded_atomic_load_x[1]
+        || need_global_atomic_load_x[1];
+    let need_vec_load_x4 = need_guarded_load_x[2]
+        || need_guarded_atomic_load_x[2]
+        || need_global_atomic_load_x[2];
     let bvh_native = bvh_spec.is_some() && bvh_float_mode == BvhFloatMode::NativeFloatPreserve;
     let bvh_native_box_vec4 =
         bvh_native && bvh_spec.is_some_and(|spec| bvh::box_uses_vec4_loads(spec, bvh_address_mode));
@@ -309,7 +390,8 @@ pub(super) fn emit_declarations(
         || uses_runtime_format
         || graphics.uses_uvec4_output
         || bvh_native_vec4
-        || need_smem_load_x4)
+        || need_smem_load_x4
+        || need_vec_load_x4)
         .then(|| {
             let id = writer.id();
             writer.op(OP_TYPE_VECTOR, &[id, u32_type, 4]);
@@ -323,7 +405,8 @@ pub(super) fn emit_declarations(
                 || atomic_vars[s.index()].is_some()
                 || atomic64_vars[s.index()].is_some()
         });
-    let uvec2_type = (needs_uvec2_images || has_uvec2_member || uses_f64).then(|| {
+    let uvec2_type =
+        (needs_uvec2_images || has_uvec2_member || uses_f64 || need_vec_load_x2).then(|| {
         let id = writer.id();
         writer.op(OP_TYPE_VECTOR, &[id, u32_type, 2]);
         id
@@ -913,6 +996,13 @@ pub(super) fn emit_declarations(
         writer.op(OP_CONSTANT, &[u64_type, id, 0, 0]);
         u64_constants.insert(0, id);
     }
+    if (need_vec_load_x2 || need_vec_load_x3 || need_vec_load_x4 || need_guarded_store_x != [false; 3])
+        && !u64_constants.contains_key(&4)
+    {
+        let id = writer.id();
+        writer.op(OP_CONSTANT, &[u64_type, id, 4, 0]);
+        u64_constants.insert(4, id);
+    }
     let mut f64_constants: HashMap<u64, u32> = HashMap::new();
     if let Some(f64_ty) = f64_type {
         for &bits in f64_bits {
@@ -922,6 +1012,11 @@ pub(super) fn emit_declarations(
                 f64_constants.insert(bits, id);
             }
         }
+    }
+    if need_legacy_mul && !hw_ftz32 && !u32_constants.contains_key(&MIN_NORMAL) {
+        let id = writer.id();
+        writer.op(OP_CONSTANT, &[u32_type, id, MIN_NORMAL]);
+        u32_constants.insert(MIN_NORMAL, id);
     }
     let zero = *u32_constants.get(&0).expect("zero constant");
     let one = *u32_constants.get(&1).expect("one constant");
@@ -934,10 +1029,22 @@ pub(super) fn emit_declarations(
         }
     }
     const OP_CONSTANT_COMPOSITE: u32 = 44;
+    let uvec2_zero = need_vec_load_x2.then(|| {
+        let u2 = uvec2_type.expect("uvec2 for uvec2_zero");
+        let id = writer.id();
+        writer.op(OP_CONSTANT_COMPOSITE, &[u2, id, zero, zero]);
+        id
+    });
+    let uvec3_zero = need_vec_load_x3.then(|| {
+        let id = writer.id();
+        writer.op(OP_CONSTANT_COMPOSITE, &[vec3_type, id, zero, zero, zero]);
+        id
+    });
     let uvec4_zero = (uses_image_load.iter().any(|&on| on)
         || uses_load_mip.iter().any(|&on| on)
         || has_noncompare_sample
-        || need_smem_load_x4)
+        || need_smem_load_x4
+        || need_vec_load_x4)
         .then(|| {
             let u4 = uvec4_type.expect("uvec4 for uvec4_zero");
             let id = writer.id();
@@ -1293,13 +1400,10 @@ pub(super) fn emit_declarations(
     let mut scratch_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
     let (mut scr_sub_load_ty, mut scr_sub_store_ty) = (None, None);
     let mut need_flush_denormal = false;
-    let mut need_legacy_mul = false;
     for (bi, block) in program.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
             let wait_load = setup.wait_loads.contains(&(bi, ii));
-            need_legacy_mul |= alu::uses_legacy_mul(name)
-                && (!hw_ftz32 || alu::known_operands(inst) == alu::KnownOperands::Nothing);
             need_flush_denormal |= !hw_ftz32 && alu::uses_flush_denormal(name);
             if buffer_load_dwords(name) != 0 {
                 if wait_load {
@@ -1370,15 +1474,19 @@ pub(super) fn emit_declarations(
             }
             if let Some(op) = mubuf_op(inst) {
                 match op {
-                    MubufOp::LoadDwords(_) => {
-                        if wait_load {
-                            guarded_atomic_load = true;
-                        } else {
-                            guarded_load = true;
+                    MubufOp::LoadDwords(d) => {
+                        if typed_access(inst).is_some() || !(2..=4).contains(&d) {
+                            if wait_load {
+                                guarded_atomic_load = true;
+                            } else {
+                                guarded_load = true;
+                            }
                         }
                     }
-                    MubufOp::StoreDwords(_) => {
-                        guarded_store = true;
+                    MubufOp::StoreDwords(d) => {
+                        if typed_access(inst).is_some() || !(2..=4).contains(&d) {
+                            guarded_store = true;
+                        }
                         if let Some((_, Some(row))) = typed_access(inst)
                             && row.component_align_bytes() < 4
                         {
@@ -1446,15 +1554,17 @@ pub(super) fn emit_declarations(
             }
             if let Some(op) = parse_global(name) {
                 match op {
-                    GlobalOp::LoadDwords(_) => {
-                        if wait_load {
-                            global_atomic_load = true;
-                        } else if guard || super::memory::base_only(inst) {
-                            guarded_load = true;
+                    GlobalOp::LoadDwords(d) => {
+                        if !(2..=4).contains(&d) {
+                            if wait_load {
+                                global_atomic_load = true;
+                            } else if guard || super::memory::base_only(inst) {
+                                guarded_load = true;
+                            }
                         }
                     }
-                    GlobalOp::StoreDwords(_) => {
-                        if guard || super::memory::base_only(inst) {
+                    GlobalOp::StoreDwords(d) => {
+                        if !(2..=4).contains(&d) && (guard || super::memory::base_only(inst)) {
                             guarded_store = true;
                         }
                     }
@@ -1755,6 +1865,32 @@ pub(super) fn emit_declarations(
     let guarded_atomic_load_fn = guarded_atomic_load.then(|| writer.id());
     let global_atomic_load_fn = global_atomic_load.then(|| writer.id());
     let guarded_store_fn = guarded_store.then(|| writer.id());
+    let vec_ret_ty = |w_idx: usize| -> u32 {
+        match w_idx {
+            0 => uvec2_type.expect("uvec2 for guarded_load_x2"),
+            1 => vec3_type,
+            _ => uvec4_type.expect("uvec4 for guarded_load_x4"),
+        }
+    };
+    let guarded_load_x_types: [Option<u32>; 3] = std::array::from_fn(|i| {
+        (need_guarded_load_x[i] || need_guarded_atomic_load_x[i] || need_global_atomic_load_x[i])
+            .then(|| fn_type_id(writer, vec![vec_ret_ty(i), u64_type, bool_type]))
+    });
+    let guarded_store_x_types: [Option<u32>; 3] = std::array::from_fn(|i| {
+        need_guarded_store_x[i].then(|| {
+            let mut sig = vec![void, u64_type];
+            sig.extend(std::iter::repeat_n(u32_type, i + 2));
+            sig.push(bool_type);
+            fn_type_id(writer, sig)
+        })
+    });
+    let guarded_load_x_fns: [Option<u32>; 3] = need_guarded_load_x.map(|n| n.then(|| writer.id()));
+    let guarded_atomic_load_x_fns: [Option<u32>; 3] =
+        need_guarded_atomic_load_x.map(|n| n.then(|| writer.id()));
+    let global_atomic_load_x_fns: [Option<u32>; 3] =
+        need_global_atomic_load_x.map(|n| n.then(|| writer.id()));
+    let guarded_store_x_fns: [Option<u32>; 3] =
+        need_guarded_store_x.map(|n| n.then(|| writer.id()));
     let bvh_telem_add_fn = bvh_telemetry_members.map(|_| {
         let spec = PhysAtomicSpec {
             spirv_op: OP_ATOMIC_I_ADD,
@@ -2265,6 +2401,8 @@ pub(super) fn emit_declarations(
         ivec3_constants,
         zero,
         one,
+        uvec2_zero,
+        uvec3_zero,
         uvec4_zero,
         push_member_pointer,
         push_uvec2_pointer,
@@ -2303,9 +2441,13 @@ pub(super) fn emit_declarations(
         heap_load_dword_fn,
         heap_atomic_load_dword_fn,
         guarded_load_fn,
+        guarded_load_x_fns,
         guarded_atomic_load_fn,
+        guarded_atomic_load_x_fns,
         global_atomic_load_fn,
+        global_atomic_load_x_fns,
         guarded_store_fn,
+        guarded_store_x_fns,
         flush_denormal_fn,
         legacy_mul_fn,
         transcendental_fns,
@@ -2337,7 +2479,9 @@ pub(super) fn emit_declarations(
             mubuf_bounds_type,
             heap_load_dword_type,
             guarded_load_type,
+            guarded_load_x_types,
             guarded_store_type,
+            guarded_store_x_types,
             flush_denormal_type,
             transcendental_type,
             legacy_mul_type,

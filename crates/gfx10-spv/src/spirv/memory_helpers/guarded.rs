@@ -66,6 +66,368 @@ pub(in crate::spirv) fn guarded_load_helper(
     writer.op(OP_FUNCTION_END, &[]);
 }
 
+/// `uvec{2,3,4} load_x{2,3,4}(u64 address, bool allowed)`: multi-dword guarded
+/// `PhysicalStorageBuffer` load returning `uvec{2,3,4}` (or zero vector when
+/// `allowed` is false).
+///
+/// Inside the single `if (allowed)` block, each dword is emitted as a
+/// consecutive aligned-4 `u32` `OpConvertUToPtr` + `OpLoad` at `address`,
+/// `address + 4`, ..., preserving compatibility with downstream `u32`
+/// physical-pointer rewriters while eliminating per-dword branches and phis.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn guarded_load_vec_helper(
+    writer: &mut Writer,
+    width: u32,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    ret_type: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    four64: u32,
+    vec_zero: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[ret_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
+    let mut addr = address;
+    let mut values = Vec::with_capacity(width as usize);
+    for i in 0..width {
+        let pointer = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, addr]);
+        let value = writer.id();
+        writer.op(
+            OP_LOAD,
+            &[u32_type, value, pointer, MEMORY_ACCESS_ALIGNED, 4],
+        );
+        values.push(value);
+        if i + 1 < width {
+            let next = writer.id();
+            writer.op(OP_IADD, &[u64_type, next, addr, four64]);
+            addr = next;
+        }
+    }
+    let vec = writer.id();
+    let mut ops = Vec::with_capacity(2 + values.len());
+    ops.push(ret_type);
+    ops.push(vec);
+    ops.extend_from_slice(&values);
+    writer.op(OP_COMPOSITE_CONSTRUCT, &ops);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[ret_type, result, vec, load, vec_zero, out]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `uvec{2,3,4} atomic_load_x{2,3,4}(u64 address, bool allowed)`: multi-dword
+/// guarded Device-scope acquire `OpAtomicLoad` returning `uvec{2,3,4}` (or
+/// zero vector when `allowed` is false).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn guarded_atomic_load_vec_helper(
+    writer: &mut Writer,
+    width: u32,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    ret_type: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    four64: u32,
+    vec_zero: u32,
+    scope: u32,
+    semantics: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[ret_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let load = writer.id();
+    let out = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load, out]);
+
+    writer.op(OP_LABEL, &[load]);
+    let mut addr = address;
+    let mut values = Vec::with_capacity(width as usize);
+    for i in 0..width {
+        let pointer = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, addr]);
+        let value = writer.id();
+        writer.op(
+            OP_ATOMIC_LOAD,
+            &[u32_type, value, pointer, scope, semantics],
+        );
+        values.push(value);
+        if i + 1 < width {
+            let next = writer.id();
+            writer.op(OP_IADD, &[u64_type, next, addr, four64]);
+            addr = next;
+        }
+    }
+    let vec = writer.id();
+    let mut ops = Vec::with_capacity(2 + values.len());
+    ops.push(ret_type);
+    ops.push(vec);
+    ops.extend_from_slice(&values);
+    writer.op(OP_COMPOSITE_CONSTRUCT, &ops);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[out]);
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    let result = writer.id();
+    writer.op(OP_PHI, &[ret_type, result, vec, load, vec_zero, out]);
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `void store_x{2,3,4}(u64 address, u32 v0, ..., bool allowed)`: multi-dword
+/// guarded `PhysicalStorageBuffer` store, dropped when `allowed` is false.
+///
+/// Inside the single `if (allowed)` block, each dword is emitted as a
+/// consecutive aligned-4 `u32` `OpConvertUToPtr` + `OpStore` at `address`,
+/// `address + 4`, ...
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn guarded_store_vec_helper(
+    writer: &mut Writer,
+    width: u32,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    void_type: u32,
+    value_pointer: u32,
+    four64: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[void_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let mut values = Vec::with_capacity(width as usize);
+    for _ in 0..width {
+        let v = writer.id();
+        writer.op(OP_FUNCTION_PARAMETER, &[u32_type, v]);
+        values.push(v);
+    }
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let store = writer.id();
+    let merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, store, merge]);
+
+    writer.op(OP_LABEL, &[store]);
+    let mut addr = address;
+    for (i, &value) in values.iter().enumerate() {
+        let pointer = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, pointer, addr]);
+        writer.op(OP_STORE, &[pointer, value, MEMORY_ACCESS_ALIGNED, 4]);
+        if i + 1 < values.len() {
+            let next = writer.id();
+            writer.op(OP_IADD, &[u64_type, next, addr, four64]);
+            addr = next;
+        }
+    }
+    writer.op(OP_BRANCH, &[merge]);
+
+    writer.op(OP_LABEL, &[merge]);
+    writer.op(OP_RETURN, &[]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
+/// `uvec{2,3,4} global_atomic_load_x{2,3,4}(u64 address, bool allowed)`:
+/// alignment-safe multi-dword guarded Device-scope acquire `OpAtomicLoad` for
+/// `global_load_dwordx{2,3,4}` deciding a wait loop.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::spirv) fn global_atomic_load_vec_helper(
+    writer: &mut Writer,
+    width: u32,
+    function: u32,
+    function_type: u32,
+    fn_control: u32,
+    ret_type: u32,
+    u32_type: u32,
+    u64_type: u32,
+    bool_type: u32,
+    value_pointer: u32,
+    zero: u32,
+    three: u32,
+    thirty_two: u32,
+    four64: u32,
+    align_mask64: u32,
+    vec_zero: u32,
+    scope: u32,
+    semantics: u32,
+) {
+    writer.op(
+        OP_FUNCTION,
+        &[ret_type, function, fn_control, function_type],
+    );
+    let address = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[u64_type, address]);
+    let allowed = writer.id();
+    writer.op(OP_FUNCTION_PARAMETER, &[bool_type, allowed]);
+
+    let entry = writer.id();
+    writer.op(OP_LABEL, &[entry]);
+    let load_blk = writer.id();
+    let out_blk = writer.id();
+    let outer_merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[outer_merge, 0]);
+    writer.op(OP_BRANCH_CONDITIONAL, &[allowed, load_blk, out_blk]);
+
+    writer.op(OP_LABEL, &[load_blk]);
+    let addr32 = writer.id();
+    writer.op(OP_U_CONVERT, &[u32_type, addr32, address]);
+    let rem = writer.id();
+    writer.op(OP_BITWISE_AND, &[u32_type, rem, addr32, three]);
+    let is_aligned = writer.id();
+    writer.op(OP_I_EQUAL, &[bool_type, is_aligned, rem, zero]);
+    let aligned_blk = writer.id();
+    let unaligned_blk = writer.id();
+    let inner_merge = writer.id();
+    writer.op(OP_SELECTION_MERGE, &[inner_merge, 0]);
+    writer.op(
+        OP_BRANCH_CONDITIONAL,
+        &[is_aligned, aligned_blk, unaligned_blk],
+    );
+
+    writer.op(OP_LABEL, &[aligned_blk]);
+    let mut addr = address;
+    let mut aligned_vals = Vec::with_capacity(width as usize);
+    for i in 0..width {
+        let ptr = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, ptr, addr]);
+        let val = writer.id();
+        writer.op(OP_ATOMIC_LOAD, &[u32_type, val, ptr, scope, semantics]);
+        aligned_vals.push(val);
+        if i + 1 < width {
+            let next = writer.id();
+            writer.op(OP_IADD, &[u64_type, next, addr, four64]);
+            addr = next;
+        }
+    }
+    let vec_aligned = writer.id();
+    let mut ops = Vec::with_capacity(2 + aligned_vals.len());
+    ops.push(ret_type);
+    ops.push(vec_aligned);
+    ops.extend_from_slice(&aligned_vals);
+    writer.op(OP_COMPOSITE_CONSTRUCT, &ops);
+    writer.op(OP_BRANCH, &[inner_merge]);
+
+    writer.op(OP_LABEL, &[unaligned_blk]);
+    let mut a_addr = writer.id();
+    writer.op(OP_BITWISE_AND, &[u64_type, a_addr, address, align_mask64]);
+    let mut words = Vec::with_capacity((width + 1) as usize);
+    for i in 0..=width {
+        let ptr = writer.id();
+        writer.op(OP_CONVERT_U_TO_PTR, &[value_pointer, ptr, a_addr]);
+        let w = writer.id();
+        writer.op(OP_ATOMIC_LOAD, &[u32_type, w, ptr, scope, semantics]);
+        words.push(w);
+        if i < width {
+            let next = writer.id();
+            writer.op(OP_IADD, &[u64_type, next, a_addr, four64]);
+            a_addr = next;
+        }
+    }
+    let lo_shift = writer.id();
+    writer.op(OP_SHIFT_LEFT_LOGICAL, &[u32_type, lo_shift, rem, three]);
+    let hi_shift = writer.id();
+    writer.op(OP_I_SUB, &[u32_type, hi_shift, thirty_two, lo_shift]);
+    let mut unaligned_vals = Vec::with_capacity(width as usize);
+    for i in 0..width as usize {
+        let lo_part = writer.id();
+        writer.op(
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[u32_type, lo_part, words[i], lo_shift],
+        );
+        let hi_part = writer.id();
+        writer.op(
+            OP_SHIFT_LEFT_LOGICAL,
+            &[u32_type, hi_part, words[i + 1], hi_shift],
+        );
+        let val = writer.id();
+        writer.op(OP_BITWISE_OR, &[u32_type, val, lo_part, hi_part]);
+        unaligned_vals.push(val);
+    }
+    let vec_unaligned = writer.id();
+    let mut u_ops = Vec::with_capacity(2 + unaligned_vals.len());
+    u_ops.push(ret_type);
+    u_ops.push(vec_unaligned);
+    u_ops.extend_from_slice(&unaligned_vals);
+    writer.op(OP_COMPOSITE_CONSTRUCT, &u_ops);
+    writer.op(OP_BRANCH, &[inner_merge]);
+
+    writer.op(OP_LABEL, &[inner_merge]);
+    let value = writer.id();
+    writer.op(
+        OP_PHI,
+        &[
+            ret_type,
+            value,
+            vec_aligned,
+            aligned_blk,
+            vec_unaligned,
+            unaligned_blk,
+        ],
+    );
+    writer.op(OP_BRANCH, &[outer_merge]);
+
+    writer.op(OP_LABEL, &[out_blk]);
+    writer.op(OP_BRANCH, &[outer_merge]);
+
+    writer.op(OP_LABEL, &[outer_merge]);
+    let result = writer.id();
+    writer.op(
+        OP_PHI,
+        &[ret_type, result, value, inner_merge, vec_zero, out_blk],
+    );
+    writer.op(OP_RETURN_VALUE, &[result]);
+    writer.op(OP_FUNCTION_END, &[]);
+}
+
 /// `u32 atomic_load(u64 address, bool allowed)`: one guarded Device-scope
 /// acquire dword load (`OpAtomicLoad`), or 0 when the caller's guard is false.
 ///

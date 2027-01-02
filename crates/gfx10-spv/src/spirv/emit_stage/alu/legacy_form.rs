@@ -1,10 +1,11 @@
 //! How the legacy multiply (`0.0 * anything` is `+0.0`) is written under hardware FTZ.
 //!
-//! Where both operands are unknown, the `legacy_mul` helper uses [`hardware_body`]: each
-//! operand is replaced by `+0.0` when the other one is zero, and an outer select gives the
-//! `+0.0` itself, so that a driver which turns the inner part into its own legacy multiply
-//! cannot change the sign of a zero. Where the instruction itself says more about an
-//! operand, the multiply is written at the site with less: see [`KnownOperands`].
+//! Where both operands are unknown, the `legacy_mul` helper uses [`hardware_body`]: it tests
+//! both operands with `OpFOrdEqual` against `+0.0`, computes `OpFMul(left, right)`, and uses a
+//! bitwise outer `OpSelect` to force exact `+0.0` whenever either operand is zero (covering
+//! `±0.0 * ±Inf`, `±0.0 * NaN`, and `-0.0 * +1.0` without extra pre-selects). Where the
+//! instruction itself says more about an operand, the multiply is written at the site with less:
+//! see [`KnownOperands`].
 
 use super::*;
 
@@ -87,18 +88,18 @@ pub(super) fn hardware_body(
     right: u32,
     product: u32,
 ) -> u32 {
-    // The flush mode makes these true for a denormal too.
-    let right_is_zero = value(writer, OP_F_ORD_EQUAL, bool_type, &[right, zero]);
+    // The flush mode makes these true for a denormal too. The bitwise select
+    // below unconditionally forces `+0.0` whenever `any_zero` is true, covering
+    // `±0.0 * ±Inf`, `±0.0 * NaN`, and `-0.0 * +1.0` without extra pre-selects.
     let left_is_zero = value(writer, OP_F_ORD_EQUAL, bool_type, &[left, zero]);
-    let left_or_zero = value(writer, OP_SELECT, f32_type, &[right_is_zero, zero, left]);
-    let right_or_zero = value(writer, OP_SELECT, f32_type, &[left_is_zero, zero, right]);
-    writer.op(OP_FMUL, &[f32_type, product, left_or_zero, right_or_zero]);
+    let right_is_zero = value(writer, OP_F_ORD_EQUAL, bool_type, &[right, zero]);
     let any_zero = value(
         writer,
         OP_LOGICAL_OR,
         bool_type,
         &[left_is_zero, right_is_zero],
     );
+    writer.op(OP_FMUL, &[f32_type, product, left, right]);
     // Selected on the bits: a float select of `+0.0` over a product that is already a zero
     // may be dropped, and the product's zero may be negative.
     let bits = value(writer, OP_BITCAST, u32_type, &[product]);

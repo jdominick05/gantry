@@ -26,8 +26,10 @@ pub(super) use buffer::{
     smem_heap_atomic_load_dword_helper, smem_heap_load_dword_helper, smem_load_x4_helper,
 };
 pub(super) use guarded::{
-    global_atomic_load_helper, guarded_atomic_load_helper, guarded_load_helper,
-    guarded_phys_atomic_helper, guarded_store_helper, image_atomic_helper, image_store_helper,
+    global_atomic_load_helper, global_atomic_load_vec_helper, guarded_atomic_load_helper,
+    guarded_atomic_load_vec_helper, guarded_load_helper, guarded_load_vec_helper,
+    guarded_phys_atomic_helper, guarded_store_helper, guarded_store_vec_helper,
+    image_atomic_helper, image_store_helper,
 };
 #[allow(unused_imports)]
 pub(super) use lds::LdsAtomicKind;

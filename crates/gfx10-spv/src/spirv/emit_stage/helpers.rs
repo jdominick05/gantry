@@ -22,7 +22,9 @@ pub(super) struct HelperTypes {
     pub(super) mubuf_bounds_type: Option<u32>,
     pub(super) heap_load_dword_type: Option<u32>,
     pub(super) guarded_load_type: Option<u32>,
+    pub(super) guarded_load_x_types: [Option<u32>; 3],
     pub(super) guarded_store_type: Option<u32>,
+    pub(super) guarded_store_x_types: [Option<u32>; 3],
     pub(super) flush_denormal_type: Option<u32>,
     pub(super) transcendental_type: Option<u32>,
     pub(super) legacy_mul_type: Option<u32>,
@@ -57,8 +59,11 @@ struct GuardedSiteCounts {
     heap_load_dword: usize,
     heap_atomic_load_dword: usize,
     guarded_load: usize,
+    guarded_load_x: [usize; 3],
     guarded_atomic_load: usize,
+    guarded_atomic_load_x: [usize; 3],
     guarded_store: usize,
+    guarded_store_x: [usize; 3],
     lds_load: usize,
     lds_store: usize,
     scratch_load: usize,
@@ -67,7 +72,13 @@ struct GuardedSiteCounts {
 }
 
 impl GuardedSiteCounts {
-    fn count(program: &Program, wait_loads: &std::collections::HashSet<(usize, usize)>) -> Self {
+    fn count(
+        program: &Program,
+        wait_loads: &std::collections::HashSet<(usize, usize)>,
+        uses_exec: bool,
+        efem_entry_exec: bool,
+        pc_rel: &crate::spirv::pc_rel::PcRelPlan,
+    ) -> Self {
         let mut c = Self::default();
         for (bi, block) in program.blocks.iter().enumerate() {
             for (ii, inst) in block.insts.iter().enumerate() {
@@ -94,28 +105,76 @@ impl GuardedSiteCounts {
                     continue;
                 }
                 if let Some(g) = parse_global(name) {
-                    match g {
-                        GlobalOp::LoadDwords(d) => {
-                            if !wait_load {
-                                c.guarded_load += d as usize;
+                    let is_pc_diverted = matches!(
+                        &inst.fields,
+                        Fields::Flat {
+                            saddr: Some(Operand::Scalar { code: saddr, .. }),
+                            addr,
+                            ..
+                        } if pc_rel.is_pc_global_addr(inst, *saddr, addr.as_ref())
+                    );
+                    if !is_pc_diverted {
+                        let guarded = ((uses_exec && memory_guard_needed(program, inst))
+                            || efem_entry_exec)
+                            || super::memory::base_only(inst);
+                        match g {
+                            GlobalOp::LoadDwords(d) => {
+                                if !wait_load && guarded {
+                                    if (2..=4).contains(&d) {
+                                        c.guarded_load_x[(d - 2) as usize] += 1;
+                                    } else {
+                                        c.guarded_load += d as usize;
+                                    }
+                                }
                             }
+                            GlobalOp::StoreDwords(d) => {
+                                if guarded {
+                                    if (2..=4).contains(&d) {
+                                        c.guarded_store_x[(d - 2) as usize] += 1;
+                                    } else {
+                                        c.guarded_store += d as usize;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        GlobalOp::StoreDwords(d) => c.guarded_store += d as usize,
-                        _ => {}
                     }
                     continue;
                 }
                 if let Some(m) = mubuf_op(inst) {
-                    match m {
-                        MubufOp::LoadDwords(d) => {
-                            if wait_load {
-                                c.guarded_atomic_load += d as usize;
-                            } else {
-                                c.guarded_load += d as usize;
+                    let is_typed = typed_access(inst).is_some();
+                    let is_pc_diverted = matches!(
+                        &inst.fields,
+                        Fields::Buffer {
+                            rsrc: Operand::Scalar { code, .. },
+                            ..
+                        } if pc_rel.is_pc_smem_base(inst, *code)
+                    );
+                    if !is_pc_diverted {
+                        match m {
+                            MubufOp::LoadDwords(d) => {
+                                if !is_typed && (2..=4).contains(&d) {
+                                    let idx = (d - 2) as usize;
+                                    if wait_load {
+                                        c.guarded_atomic_load_x[idx] += 1;
+                                    } else {
+                                        c.guarded_load_x[idx] += 1;
+                                    }
+                                } else if wait_load {
+                                    c.guarded_atomic_load += d as usize;
+                                } else {
+                                    c.guarded_load += d as usize;
+                                }
                             }
+                            MubufOp::StoreDwords(d) => {
+                                if !is_typed && (2..=4).contains(&d) {
+                                    c.guarded_store_x[(d - 2) as usize] += 1;
+                                } else {
+                                    c.guarded_store += d as usize;
+                                }
+                            }
+                            _ => {}
                         }
-                        MubufOp::StoreDwords(d) => c.guarded_store += d as usize,
-                        _ => {}
                     }
                     continue;
                 }
@@ -163,7 +222,13 @@ impl StageEmit<'_> {
         packed_float: bool,
     ) -> Result<(), ShaderError> {
         let sites = if self.helper_inline_policy == HelperInlinePolicy::InlineEligible {
-            GuardedSiteCounts::count(self.program, self.wait_loads)
+            GuardedSiteCounts::count(
+                self.program,
+                self.wait_loads,
+                self.uses_exec,
+                self.efem_entry_exec,
+                self.pc_rel,
+            )
         } else {
             GuardedSiteCounts::default()
         };
@@ -179,7 +244,9 @@ impl StageEmit<'_> {
             mubuf_bounds_type,
             heap_load_dword_type,
             guarded_load_type,
+            guarded_load_x_types,
             guarded_store_type,
+            guarded_store_x_types,
             flush_denormal_type,
             transcendental_type,
             legacy_mul_type,
@@ -215,9 +282,13 @@ impl StageEmit<'_> {
             heap_load_dword: heap_load_dword_fn,
             heap_atomic_load_dword: heap_atomic_load_dword_fn,
             guarded_load: guarded_load_fn,
+            guarded_load_x: guarded_load_x_fns,
             guarded_atomic_load: guarded_atomic_load_fn,
+            guarded_atomic_load_x: guarded_atomic_load_x_fns,
             global_atomic_load: global_atomic_load_fn,
+            global_atomic_load_x: global_atomic_load_x_fns,
             guarded_store: guarded_store_fn,
+            guarded_store_x: guarded_store_x_fns,
             flush_denormal_fn,
             legacy_mul_fn,
             transcendental_fns,
@@ -462,6 +533,97 @@ impl StageEmit<'_> {
                 value_pointer,
             );
         }
+        let vec_types = [uvec2_type, Some(vec3_type), uvec4_type];
+        let vec_zeros = [self.uvec2_zero, self.uvec3_zero, self.uvec4_zero];
+        for i in 0..3 {
+            let width = (i + 2) as u32;
+            if let (Some(function), Some(ty), Some(ret_type), Some(vec_zero)) = (
+                guarded_load_x_fns[i],
+                guarded_load_x_types[i],
+                vec_types[i],
+                vec_zeros[i],
+            ) {
+                guarded_load_vec_helper(
+                    writer,
+                    width,
+                    function,
+                    ty,
+                    small_guarded(sites.guarded_load_x[i]),
+                    ret_type,
+                    u32_type,
+                    u64_type,
+                    bool_type,
+                    value_pointer,
+                    u64_constants[&4],
+                    vec_zero,
+                );
+            }
+            if let (Some(function), Some(ty), Some(ret_type), Some(vec_zero)) = (
+                guarded_atomic_load_x_fns[i],
+                guarded_load_x_types[i],
+                vec_types[i],
+                vec_zeros[i],
+            ) {
+                guarded_atomic_load_vec_helper(
+                    writer,
+                    width,
+                    function,
+                    ty,
+                    small_guarded(sites.guarded_atomic_load_x[i]),
+                    ret_type,
+                    u32_type,
+                    u64_type,
+                    bool_type,
+                    value_pointer,
+                    u64_constants[&4],
+                    vec_zero,
+                    u32_constants[&SCOPE_DEVICE],
+                    u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
+                );
+            }
+            if let (Some(function), Some(ty), Some(ret_type), Some(vec_zero)) = (
+                global_atomic_load_x_fns[i],
+                guarded_load_x_types[i],
+                vec_types[i],
+                vec_zeros[i],
+            ) {
+                global_atomic_load_vec_helper(
+                    writer,
+                    width,
+                    function,
+                    ty,
+                    heavy,
+                    ret_type,
+                    u32_type,
+                    u64_type,
+                    bool_type,
+                    value_pointer,
+                    zero,
+                    u32_constants[&3],
+                    u32_constants[&32],
+                    u64_constants[&4],
+                    u64_constants[&0xFFFF_FFFF_FFFF_FFFC],
+                    vec_zero,
+                    u32_constants[&SCOPE_DEVICE],
+                    u32_constants[&MEMORY_SEMANTICS_DEVICE_ACQUIRE],
+                );
+            }
+            if let (Some(function), Some(ty)) = (guarded_store_x_fns[i], guarded_store_x_types[i]) {
+                guarded_store_vec_helper(
+                    writer,
+                    width,
+                    function,
+                    ty,
+                    small_guarded(sites.guarded_store_x[i]),
+                    u32_type,
+                    u64_type,
+                    bool_type,
+                    void,
+                    value_pointer,
+                    u64_constants[&4],
+                );
+            }
+        }
         if let Some(ty) = transcendental_type {
             let ids = alu::GuardIds {
                 f32_type,
@@ -514,6 +676,7 @@ impl StageEmit<'_> {
                     flush_denormal_fn,
                     product_id,
                     u32_constants[&ABS_MASK],
+                    u32_constants.get(&MIN_NORMAL).copied(),
                     f32_zero,
                     zero,
                 );
