@@ -309,6 +309,13 @@ pub(super) fn emit_declarations(
                 && (!hw_ftz32 || alu::known_operands(inst) == alu::KnownOperands::Nothing);
             if let Some(op) = mubuf_op(inst)
                 && typed_access(inst).is_none()
+                && !matches!(
+                    &inst.fields,
+                    Fields::Buffer {
+                        rsrc: Operand::Scalar { code, .. },
+                        ..
+                    } if pc_rel.is_pc_smem_base(inst, *code)
+                )
             {
                 match op {
                     MubufOp::LoadDwords(d @ 2..=4) => {
@@ -325,7 +332,16 @@ pub(super) fn emit_declarations(
                     _ => {}
                 }
             }
-            if let Some(op) = parse_global(name) {
+            if let Some(op) = parse_global(name)
+                && !matches!(
+                    &inst.fields,
+                    Fields::Flat {
+                        saddr: Some(Operand::Scalar { code: saddr, .. }),
+                        addr,
+                        ..
+                    } if pc_rel.is_pc_global_addr(inst, *saddr, addr.as_ref())
+                )
+            {
                 let guard = (uses_exec && memory_guard_needed(program, inst)) || efem_entry_exec;
                 match op {
                     GlobalOp::LoadDwords(d @ 2..=4) => {

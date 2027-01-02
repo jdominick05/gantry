@@ -72,7 +72,13 @@ struct GuardedSiteCounts {
 }
 
 impl GuardedSiteCounts {
-    fn count(program: &Program, wait_loads: &std::collections::HashSet<(usize, usize)>) -> Self {
+    fn count(
+        program: &Program,
+        wait_loads: &std::collections::HashSet<(usize, usize)>,
+        uses_exec: bool,
+        efem_entry_exec: bool,
+        pc_rel: &crate::spirv::pc_rel::PcRelPlan,
+    ) -> Self {
         let mut c = Self::default();
         for (bi, block) in program.blocks.iter().enumerate() {
             for (ii, inst) in block.insts.iter().enumerate() {
@@ -99,52 +105,76 @@ impl GuardedSiteCounts {
                     continue;
                 }
                 if let Some(g) = parse_global(name) {
-                    match g {
-                        GlobalOp::LoadDwords(d) => {
-                            if !wait_load {
-                                if (2..=4).contains(&d) {
-                                    c.guarded_load_x[(d - 2) as usize] += 1;
-                                } else {
-                                    c.guarded_load += d as usize;
+                    let is_pc_diverted = matches!(
+                        &inst.fields,
+                        Fields::Flat {
+                            saddr: Some(Operand::Scalar { code: saddr, .. }),
+                            addr,
+                            ..
+                        } if pc_rel.is_pc_global_addr(inst, *saddr, addr.as_ref())
+                    );
+                    if !is_pc_diverted {
+                        let guarded = ((uses_exec && memory_guard_needed(program, inst))
+                            || efem_entry_exec)
+                            || super::memory::base_only(inst);
+                        match g {
+                            GlobalOp::LoadDwords(d) => {
+                                if !wait_load && guarded {
+                                    if (2..=4).contains(&d) {
+                                        c.guarded_load_x[(d - 2) as usize] += 1;
+                                    } else {
+                                        c.guarded_load += d as usize;
+                                    }
                                 }
                             }
-                        }
-                        GlobalOp::StoreDwords(d) => {
-                            if (2..=4).contains(&d) {
-                                c.guarded_store_x[(d - 2) as usize] += 1;
-                            } else {
-                                c.guarded_store += d as usize;
+                            GlobalOp::StoreDwords(d) => {
+                                if guarded {
+                                    if (2..=4).contains(&d) {
+                                        c.guarded_store_x[(d - 2) as usize] += 1;
+                                    } else {
+                                        c.guarded_store += d as usize;
+                                    }
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     continue;
                 }
                 if let Some(m) = mubuf_op(inst) {
                     let is_typed = typed_access(inst).is_some();
-                    match m {
-                        MubufOp::LoadDwords(d) => {
-                            if !is_typed && (2..=4).contains(&d) {
-                                let idx = (d - 2) as usize;
-                                if wait_load {
-                                    c.guarded_atomic_load_x[idx] += 1;
+                    let is_pc_diverted = matches!(
+                        &inst.fields,
+                        Fields::Buffer {
+                            rsrc: Operand::Scalar { code, .. },
+                            ..
+                        } if pc_rel.is_pc_smem_base(inst, *code)
+                    );
+                    if !is_pc_diverted {
+                        match m {
+                            MubufOp::LoadDwords(d) => {
+                                if !is_typed && (2..=4).contains(&d) {
+                                    let idx = (d - 2) as usize;
+                                    if wait_load {
+                                        c.guarded_atomic_load_x[idx] += 1;
+                                    } else {
+                                        c.guarded_load_x[idx] += 1;
+                                    }
+                                } else if wait_load {
+                                    c.guarded_atomic_load += d as usize;
                                 } else {
-                                    c.guarded_load_x[idx] += 1;
+                                    c.guarded_load += d as usize;
                                 }
-                            } else if wait_load {
-                                c.guarded_atomic_load += d as usize;
-                            } else {
-                                c.guarded_load += d as usize;
                             }
-                        }
-                        MubufOp::StoreDwords(d) => {
-                            if !is_typed && (2..=4).contains(&d) {
-                                c.guarded_store_x[(d - 2) as usize] += 1;
-                            } else {
-                                c.guarded_store += d as usize;
+                            MubufOp::StoreDwords(d) => {
+                                if !is_typed && (2..=4).contains(&d) {
+                                    c.guarded_store_x[(d - 2) as usize] += 1;
+                                } else {
+                                    c.guarded_store += d as usize;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     continue;
                 }
@@ -192,7 +222,13 @@ impl StageEmit<'_> {
         packed_float: bool,
     ) -> Result<(), ShaderError> {
         let sites = if self.helper_inline_policy == HelperInlinePolicy::InlineEligible {
-            GuardedSiteCounts::count(self.program, self.wait_loads)
+            GuardedSiteCounts::count(
+                self.program,
+                self.wait_loads,
+                self.uses_exec,
+                self.efem_entry_exec,
+                self.pc_rel,
+            )
         } else {
             GuardedSiteCounts::default()
         };

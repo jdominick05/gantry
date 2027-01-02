@@ -201,11 +201,14 @@ impl MaskGraph {
     }
 
     fn canon(&self, mut v: Value) -> Value {
+        let mut steps = 0usize;
+        let limit = self.rep.len();
         while let Some(&next) = self.rep.get(&v) {
-            if next == v {
+            if next == v || steps >= limit {
                 break;
             }
             v = next;
+            steps += 1;
         }
         v
     }
@@ -309,6 +312,17 @@ impl MaskGraph {
         sup: Value,
         memo: &mut HashMap<(Value, Value), bool>,
     ) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_subset_dword_inner(sub, sup, memo, &mut visiting)
+    }
+
+    fn is_subset_dword_inner(
+        &self,
+        sub: Value,
+        sup: Value,
+        memo: &mut HashMap<(Value, Value), bool>,
+        visiting: &mut HashSet<(Value, Value)>,
+    ) -> bool {
         let s = self.canon(sub);
         let t = self.canon(sup);
         if s == t || self.is_zero(s) {
@@ -317,21 +331,32 @@ impl MaskGraph {
         if let Some(&cached) = memo.get(&(s, t)) {
             return cached;
         }
+        // Guard against cycles in hand-built irreducible graphs so queries
+        // conservatively return `false` without recursing indefinitely or
+        // poisoning `memo`.
+        if !visiting.insert((s, t)) {
+            return false;
+        }
         let ans = if let Some(&node) = self.nodes.get(&s) {
             match node {
-                MaskNode::Sub(a) => self.is_subset_dword(a, t, memo),
+                MaskNode::Sub(a) => self.is_subset_dword_inner(a, t, memo, visiting),
                 MaskNode::And(a, b) => {
-                    self.is_subset_dword(a, t, memo) || self.is_subset_dword(b, t, memo)
+                    self.is_subset_dword_inner(a, t, memo, visiting)
+                        || self.is_subset_dword_inner(b, t, memo, visiting)
                 }
                 MaskNode::Join(a, b) => {
-                    self.is_subset_dword(a, t, memo) && self.is_subset_dword(b, t, memo)
+                    self.is_subset_dword_inner(a, t, memo, visiting)
+                        && self.is_subset_dword_inner(b, t, memo, visiting)
                 }
             }
         } else if let Some(args) = self.multi_joins.get(&s) {
-            args.iter().all(|&a| self.is_subset_dword(a, t, memo))
+            args.iter()
+                .all(|&a| self.is_subset_dword_inner(a, t, memo, visiting))
         } else {
+            visiting.remove(&(s, t));
             return false;
         };
+        visiting.remove(&(s, t));
         memo.insert((s, t), ans);
         ans
     }
@@ -973,11 +998,10 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
             continue;
         }
 
-        old_reqs.clear();
-        parent_old.clear();
-
-        // Single reverse pass per block inside dominator-tree postorder
-        // computes the exact greatest fixpoint across blocks.
+        // Keep `old_reqs` and `parent_old` alive across the entire
+        // `dom_postorder` walk: SSA `Value`s are globally unique, so
+        // descendant forwarding links and `M_def ⊆ M_req` requirements must
+        // persist until dominating ancestor blocks are analyzed.
         for (def_ii, def_inst) in block.insts.iter().enumerate().rev() {
             if exec_is_all_active(program, def_inst, uses_exec, all_active, hi_all_active) {
                 continue;
@@ -1138,9 +1162,12 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
                 }
             }
         }
+    }
 
-        // Resolve `old_override` for every kept VGPR write in `bi` whose
-        // immediate `old` value was elided via `preserved_old` forwarding.
+    // Resolve `old_override` in a second pass after `elided` and `parent_old`
+    // are final across the whole program, so no `old_override` target can ever
+    // point at an elided ancestor value.
+    for (bi, block) in program.blocks.iter().enumerate() {
         for (uii, use_inst) in block.insts.iter().enumerate() {
             if stage == Stage::Fragment && is_returning_atomic(use_inst) {
                 continue;
@@ -1159,12 +1186,19 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
                     continue;
                 }
                 let mut cur = old_val;
-                while elided.contains(&cur) {
+                let mut steps = 0usize;
+                let limit = parent_old.len();
+                while elided.contains(&cur) && steps <= limit {
                     let Some(&next) = parent_old.get(&cur) else {
                         break;
                     };
                     cur = next;
+                    steps += 1;
                 }
+                debug_assert!(
+                    !elided.contains(&cur),
+                    "old_override resolved to elided value {cur:?} at ({bi}, {uii}, v{r})"
+                );
                 if !elided.contains(&cur) {
                     old_override.insert((bi, uii, r), cur);
                 }

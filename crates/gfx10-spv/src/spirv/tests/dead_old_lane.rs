@@ -1185,3 +1185,91 @@ fn cross_block_wave64_split_half_exec_safety() {
     assert_eq!(mem_n.get(&(OUT + 33 * 4)).copied(), Some(33 + 7));
     assert_eq!(mem_n.get(&(OUT + 34 * 4)), None);
 }
+
+#[test]
+fn cross_block_three_overwrite_nested_forwarding_shapes() {
+    // Shape (a): M_B (8) ⊆ M_A (12) ⊆ M_keep (20).
+    // Both A_val (in B0) and B_first (in B2) must elide, and B_keep's
+    // `old_override` must resolve all the way to pre-A (10), NOT elided A_val (20).
+    let mut shape_a = vec![
+        0x3408_0082,              // 0: v4 = v0 << 2
+        vop1(0x01, 1, 0x80 + 10), // 1: v1 = 10 (pre-A)
+        vopc(0xC4, 0x80 + 20, 0), // 2: vcc = lane < 20
+        sop1(0x24, 12, VCC_LO),   // 3: M_keep = lane < 20, saved12 = all-active
+        vopc(0xC4, 0x80 + 12, 0), // 4: vcc = lane < 12
+        sop1(0x24, 14, VCC_LO),   // 5: M_A = lane < 12, saved14 = M_keep
+        vop1(0x01, 1, 0x80 + 20), // 6: A_val = 20 under M_A -> ELIDE!
+        sopc(0x00, 2, 0x80),      // 7: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(1),        // 8: -> B2 (word 10)
+        vop1(0x01, 3, 0x80),      // 9: B1: v3 = 0
+        vopc(0xC4, 0x80 + 8, 0),  // 10: B2: vcc = lane < 8
+        sop1(0x24, 16, VCC_LO),   // 11: M_B = lane < 8, saved16 = M_A
+        vop1(0x01, 1, 0x80 + 30), // 12: B_first = 30 under M_B -> ELIDE (forwards to A_val -> pre-A)
+        sop1(0x04, EXEC_LO, 14),  // 13: restore M_keep
+        vop1(0x01, 1, 0x80 + 40), // 14: B_keep = 40 under M_keep -> KEEP (selects vs pre-A!)
+        sop1(0x04, EXEC_LO, 12),  // 15: restore all-active
+    ];
+    shape_a.extend(global_store(4, 1, 0));
+    shape_a.push(S_ENDPGM);
+
+    let (m_a, mem_a) = emit_and_run_cs("dead_old_xblk_3ow_shape_a", &shape_a, false, &[0]);
+    assert_eq!(
+        count_op(&m_a.words, OP_SELECT),
+        1,
+        "shape (a): A_val and B_first must both elide, leaving only B_keep's OpSelect"
+    );
+    for lane in 0..32u32 {
+        let want = if lane < 20 { 40 } else { 10 };
+        assert_eq!(
+            mem_a.get(&(OUT + u64::from(lane * 4))).copied(),
+            Some(want),
+            "shape (a) lane {lane}"
+        );
+    }
+
+    // Shape (b): M_B (8) ⊆ M_keep (12) ⊂ M_A (20) (so M_A ⊈ M_keep).
+    // `old_reqs` must survive from B2 back to B0 so A_val is NOT elided, and
+    // B_keep's `old_override` must resolve to A_val (20) so lanes 12..20 keep 20
+    // and lanes >= 20 keep pre-A (10).
+    let mut shape_b = vec![
+        0x3408_0082,              // 0: v4 = v0 << 2
+        vop1(0x01, 1, 0x80 + 10), // 1: v1 = 10 (pre-A)
+        vopc(0xC4, 0x80 + 20, 0), // 2: vcc = lane < 20
+        sop1(0x24, 12, VCC_LO),   // 3: M_A = lane < 20, saved12 = all-active
+        vop1(0x01, 1, 0x80 + 20), // 4: A_val = 20 under M_A -> MUST KEEP OpSelect!
+        sopc(0x00, 2, 0x80),      // 5: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(1),        // 6: -> B2 (word 8)
+        vop1(0x01, 3, 0x80),      // 7: B1: v3 = 0
+        vopc(0xC4, 0x80 + 12, 0), // 8: B2: vcc = lane < 12
+        sop1(0x24, 14, VCC_LO),   // 9: M_keep = lane < 12, saved14 = M_A
+        vopc(0xC4, 0x80 + 8, 0),  // 10: vcc = lane < 8
+        sop1(0x24, 16, VCC_LO),   // 11: M_B = lane < 8, saved16 = M_keep
+        vop1(0x01, 1, 0x80 + 30), // 12: B_first = 30 under M_B -> ELIDE (forwards to A_val)
+        sop1(0x04, EXEC_LO, 16),  // 13: restore M_keep
+        vop1(0x01, 1, 0x80 + 40), // 14: B_keep = 40 under M_keep -> KEEP (selects vs A_val!)
+        sop1(0x04, EXEC_LO, 12),  // 15: restore all-active
+    ];
+    shape_b.extend(global_store(4, 1, 0));
+    shape_b.push(S_ENDPGM);
+
+    let (m_b, mem_b) = emit_and_run_cs("dead_old_xblk_3ow_shape_b", &shape_b, false, &[0]);
+    assert_eq!(
+        count_op(&m_b.words, OP_SELECT),
+        2,
+        "shape (b): B_first must elide while A_val and B_keep keep OpSelect"
+    );
+    for lane in 0..32u32 {
+        let want = if lane < 12 {
+            40
+        } else if lane < 20 {
+            20
+        } else {
+            10
+        };
+        assert_eq!(
+            mem_b.get(&(OUT + u64::from(lane * 4))).copied(),
+            Some(want),
+            "shape (b) lane {lane}"
+        );
+    }
+}

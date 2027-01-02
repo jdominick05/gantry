@@ -1,10 +1,11 @@
 //! How the legacy multiply (`0.0 * anything` is `+0.0`) is written under hardware FTZ.
 //!
-//! Where both operands are unknown, the `legacy_mul` helper uses [`hardware_body`]: each
-//! operand is replaced by `+0.0` when the other one is zero, and an outer select gives the
-//! `+0.0` itself, so that a driver which turns the inner part into its own legacy multiply
-//! cannot change the sign of a zero. Where the instruction itself says more about an
-//! operand, the multiply is written at the site with less: see [`KnownOperands`].
+//! Where both operands are unknown, the `legacy_mul` helper uses [`hardware_body`]: it tests
+//! both operands with `OpFOrdEqual` against `+0.0`, computes `OpFMul(left, right)`, and uses a
+//! bitwise outer `OpSelect` to force exact `+0.0` whenever either operand is zero (covering
+//! `±0.0 * ±Inf`, `±0.0 * NaN`, and `-0.0 * +1.0` without extra pre-selects). Where the
+//! instruction itself says more about an operand, the multiply is written at the site with less:
+//! see [`KnownOperands`].
 
 use super::*;
 

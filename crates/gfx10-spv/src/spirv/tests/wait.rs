@@ -947,3 +947,65 @@ fn image_and_lds_coherent_wait_loops_stay_refused() {
         })
     );
 }
+
+#[test]
+fn global_atomic_load_vec_unaligned_and_aligned_reconstruction() {
+    const BASE: u64 = 0x6_0000;
+    const OUT: u64 = 0x6_0040;
+    let src_bytes: [u8; 20] = (1u8..=20).collect::<Vec<_>>().try_into().unwrap();
+    let src_words: [u32; 5] = std::array::from_fn(|i| {
+        u32::from_le_bytes([
+            src_bytes[i * 4],
+            src_bytes[i * 4 + 1],
+            src_bytes[i * 4 + 2],
+            src_bytes[i * 4 + 3],
+        ])
+    });
+
+    for (width, load_op, store_op) in [(2u32, 0x0Du32, 0x1Du32), (3, 0x0F, 0x1F), (4, 0x0E, 0x1E)] {
+        let mut words = vec![vop1(0x01, 1, 2)]; // 0: v1 = s2 (byte offset rem)
+        words.extend(global_mem(load_op, 4, 1, 0, 0, 0, true, false)); // 1..=2: load v[4..4+width] glc
+        let last_reg = 4 + width - 1;
+        words.extend([
+            vopc(0xC2, INLINE_0, last_reg), // 3: last dword == 0 (never matches non-zero test bytes)
+            sopp(0x07, -4),                 // 4: s_cbranch_vccnz word 1
+            vop1(0x01, 1, INLINE_0 + 64),   // 5: v1 = 64 (OUT - BASE)
+        ]);
+        words.extend(global_mem(store_op, 0, 1, 4, 0, 0, false, false)); // 6..=7: store v[4..4+width]
+        words.push(S_ENDPGM);
+
+        let label = format!("wait_global_unaligned_x{width}");
+        let module = emit_checked_compute(&label, &words, &no_io(), 3, [32, 1, 1]);
+        let atomics = atomic_loads(&module.words);
+        assert!(
+            !atomics.is_empty()
+                && atomics
+                    .iter()
+                    .all(|&a| a == (SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE)),
+            "{label}: expected Device-scope Acquire atomic loads"
+        );
+
+        for rem in [0u32, 1, 2, 3] {
+            let mut memory = BTreeMap::new();
+            for (i, &w) in src_words.iter().enumerate() {
+                memory.insert(BASE + (i as u64) * 4, w);
+            }
+            let push = [BASE as u32, (BASE >> 32) as u32, rem];
+            eval_spirv(&module.words, &push, &mut memory);
+            for i in 0..width {
+                let off = (rem + i * 4) as usize;
+                let expected = u32::from_le_bytes([
+                    src_bytes[off],
+                    src_bytes[off + 1],
+                    src_bytes[off + 2],
+                    src_bytes[off + 3],
+                ]);
+                assert_eq!(
+                    memory.get(&(OUT + u64::from(i * 4))).copied(),
+                    Some(expected),
+                    "{label} rem={rem} dword={i}"
+                );
+            }
+        }
+    }
+}
