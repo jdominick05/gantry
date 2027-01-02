@@ -2822,14 +2822,60 @@ fn subword_aligned_typed_buffer_views_preserve_neighbours() {
 }
 
 /// One function of `insts` alone, run on `args`. Floats are carried as their
-/// bits; only the opcodes of the format decode are known.
+/// bits; supports the structured control flow and opcodes of the format decode.
 fn run_function(body: &[(u32, Vec<u32>)], values: &mut [u32], args: &[u32]) -> u32 {
+    let mut labels = std::collections::HashMap::new();
+    for (idx, (op, o)) in body.iter().enumerate() {
+        if *op == 248 {
+            labels.insert(o[0], idx);
+        }
+    }
     let mut params = args.iter();
-    for (op, o) in body {
+    let mut ip = 0usize;
+    let mut cur_label = 0u32;
+    let mut prev_label = 0u32;
+    while ip < body.len() {
+        let (op, o) = &body[ip];
         let v = |i: usize| values[o[i] as usize];
         let f = |i: usize| f32::from_bits(values[o[i] as usize]);
         let result = match *op {
-            54 | 56 | 248 => continue,
+            54 | 56 | 247 => {
+                ip += 1;
+                continue;
+            }
+            248 => {
+                cur_label = o[0];
+                ip += 1;
+                continue;
+            }
+            245 => {
+                let pair = o[2..]
+                    .chunks_exact(2)
+                    .find(|p| p[1] == prev_label)
+                    .expect("phi predecessor");
+                values[pair[0] as usize]
+            }
+            249 => {
+                prev_label = cur_label;
+                ip = labels[&o[0]];
+                continue;
+            }
+            250 => {
+                let target = if v(0) != 0 { o[1] } else { o[2] };
+                prev_label = cur_label;
+                ip = labels[&target];
+                continue;
+            }
+            251 => {
+                let sel = v(0);
+                let target = o[2..]
+                    .chunks_exact(2)
+                    .find(|p| p[0] == sel)
+                    .map_or(o[1], |p| p[1]);
+                prev_label = cur_label;
+                ip = labels[&target];
+                continue;
+            }
             254 => return v(0),
             55 => *params.next().expect("one argument a parameter"),
             12 => match o[3] {
@@ -2864,6 +2910,7 @@ fn run_function(body: &[(u32, Vec<u32>)], values: &mut [u32], args: &[u32]) -> u
             other => panic!("opcode {other} in the format decode"),
         };
         values[o[1] as usize] = result;
+        ip += 1;
     }
     panic!("the function returns a value")
 }

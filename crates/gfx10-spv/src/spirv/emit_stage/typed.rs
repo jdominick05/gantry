@@ -108,22 +108,6 @@ impl StageEmit<'_> {
         id
     }
 
-    /// Select among the seven class results by `class`.
-    fn by_class(
-        &self,
-        writer: &mut Writer,
-        class: u32,
-        arms: &[u32; 7],
-        at: usize,
-    ) -> Result<u32, ShaderError> {
-        let mut result = arms[6];
-        for code in (0..6u32).rev() {
-            let is = self.compare(writer, OP_I_EQUAL, class, self.k(code, at)?);
-            result = self.select(writer, self.u32_type, is, arms[code as usize], result);
-        }
-        Ok(result)
-    }
-
     /// `(1 << bits) - 1`, all ones for a 32-bit field (a shift by 32 is not
     /// defined, so the shift is clamped and the 32-bit case selected).
     fn field_mask(&self, writer: &mut Writer, bits: u32, at: usize) -> Result<u32, ShaderError> {
@@ -236,36 +220,113 @@ impl StageEmit<'_> {
         let upper = self.select(writer, u, is2, d2, d3);
         let middle = self.select(writer, u, is1, d1, upper);
         let raw = self.select(writer, u, is0, d0, middle);
-        let full = self.compare(writer, OP_I_EQUAL, bits, self.k(32, at)?);
-        let mask = self.field_mask(writer, bits, at)?;
+        // For all valid field widths (`bits` in 1..=32), `down = 32 - bits` is
+        // in 0..=31 and `u32::MAX >> down` equals `(1 << bits) - 1`.
+        let down = self.binary(writer, OP_I_SUB, self.k(32, at)?, bits);
+        let mask = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, self.k(u32::MAX, at)?, down);
         let moved = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, raw, shift);
         let unsigned = self.binary(writer, OP_BITWISE_AND, moved, mask);
         // The field's top bit moves to bit 31 and is shifted back with its
-        // sign: `32 - shift - bits` and `32 - bits` are both in 0..=31.
-        let room = self.binary(writer, OP_I_SUB, self.k(32, at)?, shift);
-        let up = self.binary(writer, OP_I_SUB, room, bits);
-        let raised = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, raw, up);
-        let down = self.binary(writer, OP_I_SUB, self.k(32, at)?, bits);
-        let signed = self.binary(writer, OP_SHIFT_RIGHT_ARITHMETIC, raised, down);
-        let as_float = self.convert(writer, OP_CONVERT_U_TO_F, unsigned);
-        let as_signed = self.convert(writer, OP_CONVERT_S_TO_F, signed);
-        // UNORM is the field over its maximum and SNORM the signed field over
-        // `2^(bits-1) - 1`, one correctly rounded quotient. The two most
-        // negative SNORM values both read -1; a UNORM quotient is never below it.
-        let is_snorm = self.compare(writer, OP_I_EQUAL, class, self.one);
+        // sign: `down - shift` and `down` are both in 0..=31.
+        let emit_signed = |writer: &mut Writer| -> u32 {
+            let up = self.binary(writer, OP_I_SUB, down, shift);
+            let raised = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, raw, up);
+            self.binary(writer, OP_SHIFT_RIGHT_ARITHMETIC, raised, down)
+        };
+
+        // Wave-uniform structured switch on format class:
+        // 0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5 SINT, default FLOAT.
+        let unorm_blk = writer.id();
+        let snorm_blk = writer.id();
+        let uscaled_blk = writer.id();
+        let sscaled_blk = writer.id();
+        let uint_blk = writer.id();
+        let sint_blk = writer.id();
+        let float_blk = writer.id();
+        let merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+        writer.op(
+            OP_SWITCH,
+            &[
+                class,
+                float_blk,
+                0,
+                unorm_blk,
+                1,
+                snorm_blk,
+                2,
+                uscaled_blk,
+                3,
+                sscaled_blk,
+                4,
+                uint_blk,
+                5,
+                sint_blk,
+            ],
+        );
+
+        // UNORM (0): unsigned / mask, always in [+0.0, 1.0].
+        writer.op(OP_LABEL, &[unorm_blk]);
+        let u_as_float = self.convert(writer, OP_CONVERT_U_TO_F, unsigned);
+        let u_divisor = self.convert(writer, OP_CONVERT_U_TO_F, mask);
+        let u_quot = writer.id();
+        writer.op(OP_FDIV, &[self.f32_type, u_quot, u_as_float, u_divisor]);
+        let unorm_val = self.bitcast(writer, u, u_quot);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // SNORM (1): signed / (mask >> 1), clamped at -1.0 for the two most
+        // negative values.
+        writer.op(OP_LABEL, &[snorm_blk]);
+        let snorm_signed = emit_signed(writer);
+        let s_as_float = self.convert(writer, OP_CONVERT_S_TO_F, snorm_signed);
         let top = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, mask, self.one);
-        let divisor = self.select(writer, u, is_snorm, top, mask);
-        let divisor = self.convert(writer, OP_CONVERT_U_TO_F, divisor);
-        let dividend = self.select(writer, self.f32_type, is_snorm, as_signed, as_float);
-        let quotient = writer.id();
-        writer.op(OP_FDIV, &[self.f32_type, quotient, dividend, divisor]);
+        let s_divisor = self.convert(writer, OP_CONVERT_U_TO_F, top);
+        let s_quot = writer.id();
+        writer.op(OP_FDIV, &[self.f32_type, s_quot, s_as_float, s_divisor]);
         let floor = self.kf(-1.0, at)?;
-        let clamped = self.glsl(writer, self.f32_type, GLSL_FMAX, &[quotient, floor]);
-        let normalised = self.bitcast(writer, u, clamped);
-        let uscaled = self.bitcast(writer, u, as_float);
-        let sscaled = self.bitcast(writer, u, as_signed);
-        // An 11-bit (`e5m6`) or 10-bit (`e5m5`) float has the exponent of a half and the top of
-        // its mantissa: moved up to bit 15 it is that half, exactly.
+        let s_clamped = self.glsl(writer, self.f32_type, GLSL_FMAX, &[s_quot, floor]);
+        let snorm_val = self.bitcast(writer, u, s_clamped);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // USCALED (2).
+        writer.op(OP_LABEL, &[uscaled_blk]);
+        let us_float = self.convert(writer, OP_CONVERT_U_TO_F, unsigned);
+        let uscaled_val = self.bitcast(writer, u, us_float);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // SSCALED (3).
+        writer.op(OP_LABEL, &[sscaled_blk]);
+        let ss_signed = emit_signed(writer);
+        let ss_float = self.convert(writer, OP_CONVERT_S_TO_F, ss_signed);
+        let sscaled_val = self.bitcast(writer, u, ss_float);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // UINT (4).
+        writer.op(OP_LABEL, &[uint_blk]);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // SINT (5).
+        writer.op(OP_LABEL, &[sint_blk]);
+        let sint_val = emit_signed(writer);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // FLOAT (6 / default): pass 32-bit floats straight through without
+        // evaluating half_to_f32 or packed f11/f10 shifts.
+        writer.op(OP_LABEL, &[float_blk]);
+        let full = self.compare(writer, OP_I_EQUAL, down, self.zero);
+        let flt32_blk = writer.id();
+        let flt_narrow_blk = writer.id();
+        let flt_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[flt_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[full, flt32_blk, flt_narrow_blk]);
+
+        writer.op(OP_LABEL, &[flt32_blk]);
+        writer.op(OP_BRANCH, &[flt_merge]);
+
+        writer.op(OP_LABEL, &[flt_narrow_blk]);
+        // An 11-bit (`e5m6`) or 10-bit (`e5m5`) float has the exponent of a
+        // half and the top of its mantissa: moved up to bit 15 it is that half,
+        // exactly.
         let half_bits = if packed_float {
             let is_f11 = self.compare(writer, OP_I_EQUAL, bits, self.k(11, at)?);
             let is_f10 = self.compare(writer, OP_I_EQUAL, bits, self.k(10, at)?);
@@ -277,14 +338,39 @@ impl StageEmit<'_> {
         };
         let half = self.half_to_f32(writer, half_bits, false, at)?;
         let narrow = self.bitcast(writer, u, half);
-        // Classes: 0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5 SINT, 6 FLOAT.
-        let mut result = self.select(writer, u, full, unsigned, narrow);
-        for (code, value) in [(5, signed), (4, unsigned), (3, sscaled), (2, uscaled)] {
-            let is = self.compare(writer, OP_I_EQUAL, class, self.k(code, at)?);
-            result = self.select(writer, u, is, value, result);
-        }
-        let is_normalised = self.compare(writer, OP_U_LESS_THAN, class, self.k(2, at)?);
-        result = self.select(writer, u, is_normalised, normalised, result);
+        writer.op(OP_BRANCH, &[flt_merge]);
+
+        writer.op(OP_LABEL, &[flt_merge]);
+        let float_val = writer.id();
+        writer.op(
+            OP_PHI,
+            &[u, float_val, unsigned, flt32_blk, narrow, flt_narrow_blk],
+        );
+        writer.op(OP_BRANCH, &[merge]);
+
+        writer.op(OP_LABEL, &[merge]);
+        let result = writer.id();
+        writer.op(
+            OP_PHI,
+            &[
+                u,
+                result,
+                unorm_val,
+                unorm_blk,
+                snorm_val,
+                snorm_blk,
+                uscaled_val,
+                uscaled_blk,
+                sscaled_val,
+                sscaled_blk,
+                unsigned,
+                uint_blk,
+                sint_val,
+                sint_blk,
+                float_val,
+                flt_merge,
+            ],
+        );
         writer.op(OP_RETURN_VALUE, &[result]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
@@ -311,66 +397,194 @@ impl StageEmit<'_> {
         writer.op(OP_LABEL, &[entry]);
         let at = 0;
         let u = self.u32_type;
-        let full = self.compare(writer, OP_I_EQUAL, bits, self.k(32, at)?);
         let mask = self.field_mask(writer, bits, at)?;
-        let top = self.signed_top(writer, bits);
-        // A NaN is tested on its bits: a driver may assume no NaNs in a float
-        // compare, and the sign decides UNORM's and SNORM's other arm.
-        let abs = self.binary(writer, OP_BITWISE_AND, source, self.k(0x7FFF_FFFF, at)?);
-        let nan = self.compare(writer, OP_U_GREATER_THAN, abs, self.k(0x7F80_0000, at)?);
-        let sign = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, source, self.k(31, at)?);
-        let negative = self.compare(writer, OP_I_NOT_EQUAL, sign, self.zero);
-        // UINT and SINT clamp rather than truncate.
-        let clamped = self.glsl(writer, u, GLSL_UMIN, &[source, mask]);
-        let uint = self.select(writer, u, full, source, clamped);
-        let high = self.glsl(writer, u, GLSL_SMIN, &[source, top]);
-        let below = writer.id();
-        writer.op(OP_NOT, &[u, below, top]);
-        let low = self.glsl(writer, u, GLSL_SMAX, &[high, below]);
-        let sint = self.binary(writer, OP_BITWISE_AND, low, mask);
-        // UNORM drops a NaN and a negative; SNORM drops a NaN and negates.
-        let magnitude = self.normalised_magnitude(writer, source, mask, at)?;
-        let drop = self.compare(writer, OP_LOGICAL_OR, nan, negative);
-        let unorm = self.select(writer, u, drop, self.zero, magnitude);
-        let magnitude = self.normalised_magnitude(writer, source, top, at)?;
-        let negated = self.binary(writer, OP_I_SUB, self.zero, magnitude);
-        let signed_value = self.select(writer, u, negative, negated, magnitude);
-        let signed_value = self.select(writer, u, nan, self.zero, signed_value);
-        let snorm = self.binary(writer, OP_BITWISE_AND, signed_value, mask);
-        // SCALED: NaN to 0, clamp to the field, round half to even.
-        let value = self.bitcast(writer, self.f32_type, source);
-        let zero_float = self.kf(0.0, at)?;
-        let clean = self.select(writer, self.f32_type, nan, zero_float, value);
-        let float_type = self.f32_type;
+        let emit_nan = |writer: &mut Writer| -> Result<u32, ShaderError> {
+            // A NaN is tested on its bits: a driver may assume no NaNs in a
+            // float compare.
+            let abs = self.binary(writer, OP_BITWISE_AND, source, self.k(0x7FFF_FFFF, at)?);
+            Ok(self.compare(writer, OP_U_GREATER_THAN, abs, self.k(0x7F80_0000, at)?))
+        };
+        let emit_negative = |writer: &mut Writer| -> Result<u32, ShaderError> {
+            let sign = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, source, self.k(31, at)?);
+            Ok(self.compare(writer, OP_I_NOT_EQUAL, sign, self.zero))
+        };
+
+        // Wave-uniform structured switch on format class:
+        // 0 UNORM, 1 SNORM, 2 USCALED, 3 SSCALED, 4 UINT, 5 SINT, default FLOAT.
+        let unorm_blk = writer.id();
+        let snorm_blk = writer.id();
+        let uscaled_blk = writer.id();
+        let sscaled_blk = writer.id();
+        let uint_blk = writer.id();
+        let sint_blk = writer.id();
+        let float_blk = writer.id();
+        let merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+        writer.op(
+            OP_SWITCH,
+            &[
+                class,
+                float_blk,
+                0,
+                unorm_blk,
+                1,
+                snorm_blk,
+                2,
+                uscaled_blk,
+                3,
+                sscaled_blk,
+                4,
+                uint_blk,
+                5,
+                sint_blk,
+            ],
+        );
+
+        // UNORM (0): single normalised_magnitude call; drops NaN and negative.
+        writer.op(OP_LABEL, &[unorm_blk]);
+        let u_nan = emit_nan(writer)?;
+        let u_neg = emit_negative(writer)?;
+        let u_mag = self.normalised_magnitude(writer, source, mask, at)?;
+        let drop = self.compare(writer, OP_LOGICAL_OR, u_nan, u_neg);
+        let unorm_val = self.select(writer, u, drop, self.zero, u_mag);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // SNORM (1): single normalised_magnitude call; drops NaN and negates.
+        writer.op(OP_LABEL, &[snorm_blk]);
+        let s_top = self.signed_top(writer, bits);
+        let s_nan = emit_nan(writer)?;
+        let s_neg = emit_negative(writer)?;
+        let s_mag = self.normalised_magnitude(writer, source, s_top, at)?;
+        let negated = self.binary(writer, OP_I_SUB, self.zero, s_mag);
+        let signed_value = self.select(writer, u, s_neg, negated, s_mag);
+        let signed_value = self.select(writer, u, s_nan, self.zero, signed_value);
+        let snorm_val = self.binary(writer, OP_BITWISE_AND, signed_value, mask);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // USCALED (2): NaN to 0, clamp to [0, mask], round half to even.
+        writer.op(OP_LABEL, &[uscaled_blk]);
+        let us_nan = emit_nan(writer)?;
+        let us_value = self.bitcast(writer, self.f32_type, source);
+        let us_zero = self.kf(0.0, at)?;
+        let us_clean = self.select(writer, self.f32_type, us_nan, us_zero, us_value);
         let ceiling = self.convert(writer, OP_CONVERT_U_TO_F, mask);
-        let above = self.glsl(writer, float_type, GLSL_FMAX, &[clean, zero_float]);
-        let bounded = self.glsl(writer, float_type, GLSL_FMIN, &[above, ceiling]);
-        let rounded = self.glsl(writer, float_type, GLSL_ROUND_EVEN, &[bounded]);
-        let uscaled = self.convert(writer, OP_CONVERT_F_TO_U, rounded);
-        let uscaled = self.binary(writer, OP_BITWISE_AND, uscaled, mask);
-        let top_float = self.convert(writer, OP_CONVERT_U_TO_F, top);
+        let us_above = self.glsl(writer, self.f32_type, GLSL_FMAX, &[us_clean, us_zero]);
+        let us_bounded = self.glsl(writer, self.f32_type, GLSL_FMIN, &[us_above, ceiling]);
+        let us_rounded = self.glsl(writer, self.f32_type, GLSL_ROUND_EVEN, &[us_bounded]);
+        let us_conv = self.convert(writer, OP_CONVERT_F_TO_U, us_rounded);
+        let uscaled_val = self.binary(writer, OP_BITWISE_AND, us_conv, mask);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // SSCALED (3): NaN to 0, clamp to [-top - 1, top], round half to even.
+        writer.op(OP_LABEL, &[sscaled_blk]);
+        let ss_top = self.signed_top(writer, bits);
+        let ss_nan = emit_nan(writer)?;
+        let ss_value = self.bitcast(writer, self.f32_type, source);
+        let ss_zero = self.kf(0.0, at)?;
+        let ss_clean = self.select(writer, self.f32_type, ss_nan, ss_zero, ss_value);
+        let top_float = self.convert(writer, OP_CONVERT_U_TO_F, ss_top);
         let negated_top = writer.id();
-        writer.op(OP_F_NEGATE, &[float_type, negated_top, top_float]);
+        writer.op(OP_F_NEGATE, &[self.f32_type, negated_top, top_float]);
         // The most negative value is one below `-top`.
         let bottom = writer.id();
         let one_float = self.kf(1.0, at)?;
-        writer.op(OP_FSUB, &[float_type, bottom, negated_top, one_float]);
-        let above = self.glsl(writer, float_type, GLSL_FMAX, &[clean, bottom]);
-        let bounded = self.glsl(writer, float_type, GLSL_FMIN, &[above, top_float]);
-        let rounded = self.glsl(writer, float_type, GLSL_ROUND_EVEN, &[bounded]);
-        let sscaled = self.convert(writer, OP_CONVERT_F_TO_S, rounded);
-        let sscaled = self.binary(writer, OP_BITWISE_AND, sscaled, mask);
-        let half = self.f32_to_f16_truncated(writer, source, at)?;
-        let float = if packed_float {
+        writer.op(OP_FSUB, &[self.f32_type, bottom, negated_top, one_float]);
+        let ss_above = self.glsl(writer, self.f32_type, GLSL_FMAX, &[ss_clean, bottom]);
+        let ss_bounded = self.glsl(writer, self.f32_type, GLSL_FMIN, &[ss_above, top_float]);
+        let ss_rounded = self.glsl(writer, self.f32_type, GLSL_ROUND_EVEN, &[ss_bounded]);
+        let ss_conv = self.convert(writer, OP_CONVERT_F_TO_S, ss_rounded);
+        let sscaled_val = self.binary(writer, OP_BITWISE_AND, ss_conv, mask);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // UINT (4): clamp rather than truncate; zero float/64-bit work.
+        writer.op(OP_LABEL, &[uint_blk]);
+        let u_full = self.compare(writer, OP_I_EQUAL, bits, self.k(32, at)?);
+        let u_clamped = self.glsl(writer, u, GLSL_UMIN, &[source, mask]);
+        let uint_val = self.select(writer, u, u_full, source, u_clamped);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // SINT (5): clamp rather than truncate; zero float/64-bit work.
+        writer.op(OP_LABEL, &[sint_blk]);
+        let si_top = self.signed_top(writer, bits);
+        let high = self.glsl(writer, u, GLSL_SMIN, &[source, si_top]);
+        let below = writer.id();
+        writer.op(OP_NOT, &[u, below, si_top]);
+        let low = self.glsl(writer, u, GLSL_SMAX, &[high, below]);
+        let sint_val = self.binary(writer, OP_BITWISE_AND, low, mask);
+        writer.op(OP_BRANCH, &[merge]);
+
+        // FLOAT (6 / default): pass 32-bit floats straight through.
+        writer.op(OP_LABEL, &[float_blk]);
+        let f_full = self.compare(writer, OP_I_EQUAL, bits, self.k(32, at)?);
+        let flt32_blk = writer.id();
+        let flt_narrow_blk = writer.id();
+        let flt_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[flt_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[f_full, flt32_blk, flt_narrow_blk]);
+
+        writer.op(OP_LABEL, &[flt32_blk]);
+        writer.op(OP_BRANCH, &[flt_merge]);
+
+        writer.op(OP_LABEL, &[flt_narrow_blk]);
+        let (narrow_val, narrow_pred) = if packed_float {
             let is_16 = self.compare(writer, OP_I_EQUAL, bits, self.k(16, at)?);
+            let f16_blk = writer.id();
+            let small_blk = writer.id();
+            let packed_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[packed_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[is_16, f16_blk, small_blk]);
+
+            writer.op(OP_LABEL, &[f16_blk]);
+            let half = self.f32_to_f16_truncated(writer, source, at)?;
+            writer.op(OP_BRANCH, &[packed_merge]);
+
+            writer.op(OP_LABEL, &[small_blk]);
             let small = self.f32_to_small_float_truncated(writer, source, bits, at)?;
-            let sub32 = self.select(writer, u, is_16, half, small);
-            self.select(writer, u, full, source, sub32)
+            writer.op(OP_BRANCH, &[packed_merge]);
+
+            writer.op(OP_LABEL, &[packed_merge]);
+            let sub32 = writer.id();
+            writer.op(OP_PHI, &[u, sub32, half, f16_blk, small, small_blk]);
+            (sub32, packed_merge)
         } else {
-            self.select(writer, u, full, source, half)
+            (
+                self.f32_to_f16_truncated(writer, source, at)?,
+                flt_narrow_blk,
+            )
         };
-        let arms = [unorm, snorm, uscaled, sscaled, uint, sint, float];
-        let result = self.by_class(writer, class, &arms, at)?;
+        writer.op(OP_BRANCH, &[flt_merge]);
+
+        writer.op(OP_LABEL, &[flt_merge]);
+        let float_val = writer.id();
+        writer.op(
+            OP_PHI,
+            &[u, float_val, source, flt32_blk, narrow_val, narrow_pred],
+        );
+        writer.op(OP_BRANCH, &[merge]);
+
+        writer.op(OP_LABEL, &[merge]);
+        let result = writer.id();
+        writer.op(
+            OP_PHI,
+            &[
+                u,
+                result,
+                unorm_val,
+                unorm_blk,
+                snorm_val,
+                snorm_blk,
+                uscaled_val,
+                uscaled_blk,
+                sscaled_val,
+                sscaled_blk,
+                uint_val,
+                uint_blk,
+                sint_val,
+                sint_blk,
+                float_val,
+                flt_merge,
+            ],
+        );
         writer.op(OP_RETURN_VALUE, &[result]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
@@ -481,7 +695,8 @@ impl StageEmit<'_> {
                     // component size (1B or 2B), not 4B. Read aligned
                     // containing dwords and shift-extract so every OpLoad
                     // stays 4-byte aligned.
-                    let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, at)?;
+                    let (word0, byte_in_word) =
+                        self.split_phys_byte_address(writer, address, at)?;
                     let unaligned = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
                     let bit_shift =
                         self.binary(writer, OP_SHIFT_LEFT_LOGICAL, byte_in_word, self.k(3, at)?);
@@ -852,6 +1067,15 @@ impl StageEmit<'_> {
             let no_add_tid = self.compare(writer, OP_I_EQUAL, add_tid_bit, self.zero);
             bound = self.logical_and(writer, bound, no_add_tid);
         }
+        // Early-out for unbound descriptors (FORMAT == 0, invalid code,
+        // non-buffer TYPE, or graphics ADD_TID): skip all address math, bounds
+        // checks, memory loads, and decode calls (returns uvec4(0)).
+        let bound_body = writer.id();
+        let bound_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[bound_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[bound, bound_body, bound_merge]);
+
+        writer.op(OP_LABEL, &[bound_body]);
         let is_subword = self.compare(writer, OP_U_LESS_THAN, texel_bytes, self.k(4, at)?);
         // RDNA2 §8.1.7: sub-dword texels keep byte alignment; 4B+ texels align
         // to component size (1B for 8-bit, 2B for 16-bit, 4B for 32-bit/packed).
@@ -895,9 +1119,15 @@ impl StageEmit<'_> {
         let in_elem_off64 = writer.id();
         writer.op(OP_IADD, &[u64_ty, in_elem_off64, voffset64, imm64]);
         let addr_imm64 = writer.id();
-        writer.op(OP_BITWISE_AND, &[u64_ty, addr_imm64, imm64, eff_align_mask64]);
+        writer.op(
+            OP_BITWISE_AND,
+            &[u64_ty, addr_imm64, imm64, eff_align_mask64],
+        );
         let addr_in_elem_off64 = writer.id();
-        writer.op(OP_IADD, &[u64_ty, addr_in_elem_off64, voffset64, addr_imm64]);
+        writer.op(
+            OP_IADD,
+            &[u64_ty, addr_in_elem_off64, voffset64, addr_imm64],
+        );
 
         let compute_offset = |writer: &mut Writer, in_elem: u32| -> u32 {
             let res = writer.id();
@@ -976,6 +1206,13 @@ impl StageEmit<'_> {
             let component = self.binary(writer, OP_BITWISE_AND, ds, self.k(3, at)?);
             let has_comp = self.compare(writer, OP_U_LESS_THAN, component, row_comps);
             let has_comp = self.logical_and(writer, has_comp, is_stored);
+            let keep = self.logical_and(writer, mem_allowed, has_comp);
+            let keep_blk = writer.id();
+            let keep_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[keep_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[keep, keep_blk, keep_merge]);
+
+            writer.op(OP_LABEL, &[keep_blk]);
             let lane = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, component, self.k(3, at)?);
             let field = |writer: &mut Writer, word: u32| -> Result<u32, ShaderError> {
                 let moved = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word, lane);
@@ -1003,37 +1240,60 @@ impl StageEmit<'_> {
             let comp_addr = self.select(writer, u64_ty, is_narrow_comp, narrow_addr, element);
             let eff_shift = self.select(writer, u, is_narrow_comp, self.zero, shift);
             let (word0, byte) = self.split_phys_byte_address(writer, comp_addr, at)?;
-            let allowed = self.logical_and(writer, mem_allowed, has_comp);
+            let low = writer.id();
+            writer.op(OP_FUNCTION_CALL, &[u, low, dw_fn, word0, self.true_id]);
             let is_last = self.compare(writer, OP_I_EQUAL, byte, self.k(3, at)?);
             let crosses = self.logical_and(writer, is_16bit_comp, is_last);
-            let allow_next = self.logical_and(writer, allowed, crosses);
+            let cross_blk = writer.id();
+            let cross_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[cross_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[crosses, cross_blk, cross_merge]);
+
+            writer.op(OP_LABEL, &[cross_blk]);
             let next_word = writer.id();
             writer.op(OP_IADD, &[u64_ty, next_word, word0, four64]);
-            let load = |writer: &mut Writer, from: u32, allow: u32| -> u32 {
-                let loaded = writer.id();
-                writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, from, allow]);
-                loaded
-            };
-            let low = load(writer, word0, allowed);
-            let next = load(writer, next_word, allow_next);
+            let next_loaded = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[u, next_loaded, dw_fn, next_word, self.true_id],
+            );
+            let next_shifted =
+                self.binary(writer, OP_SHIFT_LEFT_LOGICAL, next_loaded, self.k(8, at)?);
+            writer.op(OP_BRANCH, &[cross_merge]);
+
+            writer.op(OP_LABEL, &[cross_merge]);
+            let next_hi = writer.id();
+            writer.op(
+                OP_PHI,
+                &[u, next_hi, next_shifted, cross_blk, self.zero, keep_blk],
+            );
             let down = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, byte, self.k(3, at)?);
-            let low = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, low, down);
-            let next = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, next, self.k(8, at)?);
-            let raw = self.binary(writer, OP_BITWISE_OR, low, next);
+            let low_shifted = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, low, down);
+            let raw = self.binary(writer, OP_BITWISE_OR, low_shifted, next_hi);
             let decoded = writer.id();
             let zero = self.zero;
             let call = [
                 u, decoded, fns.decode, raw, zero, zero, zero, class, bits, eff_shift, zero,
             ];
             writer.op(OP_FUNCTION_CALL, &call);
-            let keep = self.logical_and(writer, valid_access, has_comp);
-            let val = self.select(writer, u, keep, decoded, zero);
-            let val = self.select(writer, u, is1, sel_one, val);
-            let val = self.select(writer, u, bound, val, zero);
+            writer.op(OP_BRANCH, &[keep_merge]);
+
+            writer.op(OP_LABEL, &[keep_merge]);
+            let kept = writer.id();
+            writer.op(OP_PHI, &[u, kept, decoded, cross_merge, zero, bound_body]);
+            let val = self.select(writer, u, is1, sel_one, kept);
             let result = writer.id();
             let parts = [uvec4_type, result, val, zero, zero, zero];
             writer.op(OP_COMPOSITE_CONSTRUCT, &parts);
             writer.op(OP_RETURN_VALUE, &[result]);
+
+            writer.op(OP_LABEL, &[bound_merge]);
+            let zero_vec = writer.id();
+            writer.op(
+                OP_COMPOSITE_CONSTRUCT,
+                &[uvec4_type, zero_vec, zero, zero, zero, zero],
+            );
+            writer.op(OP_RETURN_VALUE, &[zero_vec]);
             writer.op(OP_FUNCTION_END, &[]);
             return Ok(());
         }
@@ -1051,88 +1311,187 @@ impl StageEmit<'_> {
             offset: 0,
             what: "subword load helper",
         })?;
-        let mut comp_bits = [0u32; 4];
-        let mut comp_shift = [0u32; 4];
-        let mut comp_dword = [0u32; 4];
-        for i in 0..4u32 {
-            comp_bits[i as usize] = byte_field(writer, row_y, i)?;
-            comp_shift[i as usize] = byte_field(writer, row_z, i)?;
-            comp_dword[i as usize] = byte_field(writer, row_w, i)?;
-        }
-
-        let not_subword = writer.id();
-        writer.op(OP_LOGICAL_NOT, &[b, not_subword, is_subword]);
-        let sub_allow = self.logical_and(writer, mem_allowed, is_subword);
-        let is_1byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.one);
-        let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, at)?);
-        let allow_1 = self.logical_and(writer, sub_allow, is_1byte);
-        let allow_2 = self.logical_and(writer, sub_allow, is_2byte);
 
         let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, at)?;
+        let load_dw = |writer: &mut Writer, addr: u32| -> u32 {
+            let loaded = writer.id();
+            writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, addr, self.true_id]);
+            loaded
+        };
+        let zero = self.zero;
+        let mem_blk = writer.id();
+        let load_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[load_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[mem_allowed, mem_blk, load_merge]);
+
+        writer.op(OP_LABEL, &[mem_blk]);
+        let sub_blk = writer.id();
+        let dw_blk = writer.id();
+        let mem_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[mem_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[is_subword, sub_blk, dw_blk]);
+
+        // Subword path: call only 1-byte OR 2-byte load helper.
+        writer.op(OP_LABEL, &[sub_blk]);
+        let is_1byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.one);
+        let sub1_blk = writer.id();
+        let sub2_blk = writer.id();
+        let sub_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[sub_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[is_1byte, sub1_blk, sub2_blk]);
+
+        writer.op(OP_LABEL, &[sub1_blk]);
         let sub1 = writer.id();
         writer.op(
             OP_FUNCTION_CALL,
-            &[u, sub1, sub1_fn, word0, byte_in_word, allow_1],
+            &[u, sub1, sub1_fn, word0, byte_in_word, self.true_id],
         );
+        writer.op(OP_BRANCH, &[sub_merge]);
+
+        writer.op(OP_LABEL, &[sub2_blk]);
+        let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, at)?);
         let sub2 = writer.id();
         writer.op(
             OP_FUNCTION_CALL,
-            &[u, sub2, sub2_fn, word0, byte_in_word, allow_2],
+            &[u, sub2, sub2_fn, word0, byte_in_word, is_2byte],
+        );
+        writer.op(OP_BRANCH, &[sub_merge]);
+
+        writer.op(OP_LABEL, &[sub_merge]);
+        let sub_raw = writer.id();
+        writer.op(OP_PHI, &[u, sub_raw, sub1, sub1_blk, sub2, sub2_blk]);
+        writer.op(OP_BRANCH, &[mem_merge]);
+
+        // 4B/8B/12B/16B path: each dword guard is strictly monotonic
+        // (`has_16 => has_12 => need_dw2 => need_dw1`), keeping exactly 4
+        // `dw_fn` call sites while skipping unused loads on aligned 4B/8B/12B
+        // formats and skipping shift-merge when `byte_in_word == 0`.
+        writer.op(OP_LABEL, &[dw_blk]);
+        let is_unaligned_byte = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, zero);
+        let has_8 = self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, self.k(8, at)?);
+        let need_dw1 = self.logical_or(writer, has_8, is_unaligned_byte);
+        let rw0 = load_dw(writer, word0);
+
+        let dw1_blk = writer.id();
+        let dw1_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[dw1_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[need_dw1, dw1_blk, dw1_merge]);
+
+        writer.op(OP_LABEL, &[dw1_blk]);
+        let addr1 = writer.id();
+        writer.op(OP_IADD, &[u64_ty, addr1, word0, four64]);
+        let rw1_val = load_dw(writer, addr1);
+        let has_12 = self.compare(
+            writer,
+            OP_U_GREATER_THAN_EQUAL,
+            texel_bytes,
+            self.k(12, at)?,
+        );
+        let extra2 = self.logical_and(writer, has_8, is_unaligned_byte);
+        let need_dw2 = self.logical_or(writer, has_12, extra2);
+        let dw2_blk = writer.id();
+        let dw2_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[dw2_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[need_dw2, dw2_blk, dw2_merge]);
+
+        writer.op(OP_LABEL, &[dw2_blk]);
+        let addr2 = writer.id();
+        writer.op(OP_IADD, &[u64_ty, addr2, addr1, four64]);
+        let rw2_val = load_dw(writer, addr2);
+        let has_16 = self.compare(
+            writer,
+            OP_U_GREATER_THAN_EQUAL,
+            texel_bytes,
+            self.k(16, at)?,
+        );
+        let dw3_blk = writer.id();
+        let dw3_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[dw3_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[has_16, dw3_blk, dw3_merge]);
+
+        writer.op(OP_LABEL, &[dw3_blk]);
+        let addr3 = writer.id();
+        writer.op(OP_IADD, &[u64_ty, addr3, addr2, four64]);
+        let rw3_val = load_dw(writer, addr3);
+        writer.op(OP_BRANCH, &[dw3_merge]);
+
+        writer.op(OP_LABEL, &[dw3_merge]);
+        let rw3_3 = writer.id();
+        writer.op(OP_PHI, &[u, rw3_3, rw3_val, dw3_blk, zero, dw2_blk]);
+        writer.op(OP_BRANCH, &[dw2_merge]);
+
+        writer.op(OP_LABEL, &[dw2_merge]);
+        let rw2_2 = writer.id();
+        writer.op(OP_PHI, &[u, rw2_2, rw2_val, dw3_merge, zero, dw1_blk]);
+        let rw3_2 = writer.id();
+        writer.op(OP_PHI, &[u, rw3_2, rw3_3, dw3_merge, zero, dw1_blk]);
+        writer.op(OP_BRANCH, &[dw1_merge]);
+
+        writer.op(OP_LABEL, &[dw1_merge]);
+        let rw1 = writer.id();
+        writer.op(OP_PHI, &[u, rw1, rw1_val, dw2_merge, zero, dw_blk]);
+        let rw2 = writer.id();
+        writer.op(OP_PHI, &[u, rw2, rw2_2, dw2_merge, zero, dw_blk]);
+        let rw3 = writer.id();
+        writer.op(OP_PHI, &[u, rw3, rw3_2, dw2_merge, zero, dw_blk]);
+
+        let unal_blk = writer.id();
+        let dw_merge = writer.id();
+        writer.op(OP_SELECTION_MERGE, &[dw_merge, 0]);
+        writer.op(
+            OP_BRANCH_CONDITIONAL,
+            &[is_unaligned_byte, unal_blk, dw_merge],
         );
 
-        let dw_allow = self.logical_and(writer, mem_allowed, not_subword);
-        let is_unaligned_byte = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
-        let unaligned_dw = self.logical_and(writer, not_subword, is_unaligned_byte);
-        let mut cur_addr = word0;
-        let mut raw_words = [0u32; 4];
-        let has_8 = self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, self.k(8, at)?);
-        for i in 0..4u32 {
-            let allow_dw = match i {
-                0 => dw_allow,
-                1 => {
-                    let need = self.logical_or(writer, has_8, is_unaligned_byte);
-                    self.logical_and(writer, dw_allow, need)
-                }
-                2 => {
-                    let has_dw =
-                        self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, self.k(12, at)?);
-                    let extra = self.logical_and(writer, has_8, is_unaligned_byte);
-                    let need = self.logical_or(writer, has_dw, extra);
-                    self.logical_and(writer, dw_allow, need)
-                }
-                _ => {
-                    let has_dw =
-                        self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, self.k(16, at)?);
-                    self.logical_and(writer, dw_allow, has_dw)
-                }
-            };
-            let loaded = writer.id();
-            writer.op(OP_FUNCTION_CALL, &[u, loaded, dw_fn, cur_addr, allow_dw]);
-            raw_words[i as usize] = loaded;
-            if i < 3 {
-                let next = writer.id();
-                writer.op(OP_IADD, &[u64_ty, next, cur_addr, four64]);
-                cur_addr = next;
-            }
-        }
+        writer.op(OP_LABEL, &[unal_blk]);
         let bit_shift = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, byte_in_word, self.k(3, at)?);
         let raw_inv = self.binary(writer, OP_I_SUB, self.k(32, at)?, bit_shift);
         let inv_shift = self.binary(writer, OP_BITWISE_AND, raw_inv, self.k(31, at)?);
-        let mut dwords = [0u32; 4];
-        for i in 0..3usize {
-            let lo = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, raw_words[i], bit_shift);
-            let hi = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, raw_words[i + 1], inv_shift);
-            let merged = self.binary(writer, OP_BITWISE_OR, lo, hi);
-            dwords[i] = self.select(writer, u, unaligned_dw, merged, raw_words[i]);
-        }
-        dwords[3] = raw_words[3];
-        let sub_raw = self.select(writer, u, is_1byte, sub1, sub2);
-        let raw0 = self.select(writer, u, is_subword, sub_raw, dwords[0]);
+        let merge_pair = |writer: &mut Writer, a: u32, b: u32| -> u32 {
+            let lo = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, a, bit_shift);
+            let hi = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, b, inv_shift);
+            self.binary(writer, OP_BITWISE_OR, lo, hi)
+        };
+        let um0 = merge_pair(writer, rw0, rw1);
+        let um1 = merge_pair(writer, rw1, rw2);
+        let um2 = merge_pair(writer, rw2, rw3);
+        writer.op(OP_BRANCH, &[dw_merge]);
+
+        writer.op(OP_LABEL, &[dw_merge]);
+        let dw_r0 = writer.id();
+        writer.op(OP_PHI, &[u, dw_r0, um0, unal_blk, rw0, dw1_merge]);
+        let dw_r1 = writer.id();
+        writer.op(OP_PHI, &[u, dw_r1, um1, unal_blk, rw1, dw1_merge]);
+        let dw_r2 = writer.id();
+        writer.op(OP_PHI, &[u, dw_r2, um2, unal_blk, rw2, dw1_merge]);
+        writer.op(OP_BRANCH, &[mem_merge]);
+
+        writer.op(OP_LABEL, &[mem_merge]);
+        let r0 = writer.id();
+        writer.op(OP_PHI, &[u, r0, sub_raw, sub_merge, dw_r0, dw_merge]);
+        let r1 = writer.id();
+        writer.op(OP_PHI, &[u, r1, zero, sub_merge, dw_r1, dw_merge]);
+        let r2 = writer.id();
+        writer.op(OP_PHI, &[u, r2, zero, sub_merge, dw_r2, dw_merge]);
+        let r3 = writer.id();
+        writer.op(OP_PHI, &[u, r3, zero, sub_merge, rw3, dw_merge]);
+        writer.op(OP_BRANCH, &[load_merge]);
+
+        writer.op(OP_LABEL, &[load_merge]);
+        let raw0 = writer.id();
+        writer.op(OP_PHI, &[u, raw0, r0, mem_merge, zero, bound_body]);
+        let dw1 = writer.id();
+        writer.op(OP_PHI, &[u, dw1, r1, mem_merge, zero, bound_body]);
+        let dw2 = writer.id();
+        writer.op(OP_PHI, &[u, dw2, r2, mem_merge, zero, bound_body]);
+        let dw3 = writer.id();
+        writer.op(OP_PHI, &[u, dw3, r3, mem_merge, zero, bound_body]);
 
         // Each output takes one stored component, the constant 0 or the constant 1, as
-        // `DST_SEL` names it. The component is chosen first and only that one decoded, so a
-        // caller that reads fewer than four outputs leaves the other decodes dead.
+        // `DST_SEL` names it. Guard `fns.decode` so constant DST_SEL=0/1, OOB,
+        // inactive lanes, and missing components skip decoding completely.
         let mut final_32 = [0u32; 4];
+        let mut cur_pred = load_merge;
         for k in 0..4u32 {
             let ds_shifted = if k == 0 {
                 word3
@@ -1143,30 +1502,37 @@ impl StageEmit<'_> {
             let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
             // `DST_SEL` 4 to 7 name components 0 to 3.
             let is_stored = self.compare(writer, OP_U_GREATER_THAN_EQUAL, ds, self.k(4, at)?);
-            let is5 = self.compare(writer, OP_I_EQUAL, ds, self.k(5, at)?);
-            let is6 = self.compare(writer, OP_I_EQUAL, ds, self.k(6, at)?);
-            let is7 = self.compare(writer, OP_I_EQUAL, ds, self.k(7, at)?);
-            let chosen = |writer: &mut Writer, of: &[u32; 4]| -> u32 {
-                let last = self.select(writer, u, is7, of[3], of[0]);
-                let upper = self.select(writer, u, is6, of[2], last);
-                self.select(writer, u, is5, of[1], upper)
-            };
-            let bits = chosen(writer, &comp_bits);
-            let shift = chosen(writer, &comp_shift);
-            let dword = chosen(writer, &comp_dword);
-            let decoded = writer.id();
-            let call = [
-                u, decoded, fns.decode, raw0, dwords[1], dwords[2], dwords[3], class, bits, shift,
-                dword,
-            ];
-            writer.op(OP_FUNCTION_CALL, &call);
             let component = self.binary(writer, OP_I_SUB, ds, self.k(4, at)?);
             let has_comp = self.compare(writer, OP_U_LESS_THAN, component, row_comps);
-            let keep = self.logical_and(writer, valid_access, has_comp);
-            let stored = self.select(writer, u, keep, decoded, self.zero);
-            let mut val = self.select(writer, u, is_stored, stored, self.zero);
-            val = self.select(writer, u, is1, sel_one, val);
-            final_32[k as usize] = self.select(writer, u, bound, val, self.zero);
+            let stored_and_has = self.logical_and(writer, is_stored, has_comp);
+            let keep = self.logical_and(writer, mem_allowed, stored_and_has);
+
+            let dec_blk = writer.id();
+            let dec_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[dec_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[keep, dec_blk, dec_merge]);
+
+            writer.op(OP_LABEL, &[dec_blk]);
+            let lane = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, component, self.k(3, at)?);
+            let field = |writer: &mut Writer, word: u32| -> Result<u32, ShaderError> {
+                let moved = self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word, lane);
+                Ok(self.binary(writer, OP_BITWISE_AND, moved, self.k(0xFF, at)?))
+            };
+            let bits = field(writer, row_y)?;
+            let shift = field(writer, row_z)?;
+            let dword = field(writer, row_w)?;
+            let decoded = writer.id();
+            let call = [
+                u, decoded, fns.decode, raw0, dw1, dw2, dw3, class, bits, shift, dword,
+            ];
+            writer.op(OP_FUNCTION_CALL, &call);
+            writer.op(OP_BRANCH, &[dec_merge]);
+
+            writer.op(OP_LABEL, &[dec_merge]);
+            let kept = writer.id();
+            writer.op(OP_PHI, &[u, kept, decoded, dec_blk, zero, cur_pred]);
+            cur_pred = dec_merge;
+            final_32[k as usize] = self.select(writer, u, is1, sel_one, kept);
         }
 
         let result = writer.id();
@@ -1182,6 +1548,14 @@ impl StageEmit<'_> {
             ],
         );
         writer.op(OP_RETURN_VALUE, &[result]);
+
+        writer.op(OP_LABEL, &[bound_merge]);
+        let zero_vec = writer.id();
+        writer.op(
+            OP_COMPOSITE_CONSTRUCT,
+            &[uvec4_type, zero_vec, zero, zero, zero, zero],
+        );
+        writer.op(OP_RETURN_VALUE, &[zero_vec]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
     }
@@ -1360,11 +1734,40 @@ impl StageEmit<'_> {
         let is_sint = self.compare(writer, OP_I_EQUAL, class, self.k(5, at)?);
         let is_int = self.logical_or(writer, is_uint, is_sint);
 
-        let sat_u = self.saturate16(writer, bits_id, false, at)?;
+        let int_blk = writer.id();
+        let sint_blk = writer.id();
+        let uint_blk = writer.id();
+        let int_merge = writer.id();
+        let flt_blk = writer.id();
+        let merge = writer.id();
+
+        writer.op(OP_SELECTION_MERGE, &[merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[is_int, int_blk, flt_blk]);
+
+        writer.op(OP_LABEL, &[int_blk]);
+        writer.op(OP_SELECTION_MERGE, &[int_merge, 0]);
+        writer.op(OP_BRANCH_CONDITIONAL, &[is_sint, sint_blk, uint_blk]);
+
+        writer.op(OP_LABEL, &[sint_blk]);
         let sat_s = self.saturate16(writer, bits_id, true, at)?;
-        let int16 = self.select(writer, u, is_sint, sat_s, sat_u);
+        writer.op(OP_BRANCH, &[int_merge]);
+
+        writer.op(OP_LABEL, &[uint_blk]);
+        let sat_u = self.saturate16(writer, bits_id, false, at)?;
+        writer.op(OP_BRANCH, &[int_merge]);
+
+        writer.op(OP_LABEL, &[int_merge]);
+        let int16 = writer.id();
+        writer.op(OP_PHI, &[u, int16, sat_s, sint_blk, sat_u, uint_blk]);
+        writer.op(OP_BRANCH, &[merge]);
+
+        writer.op(OP_LABEL, &[flt_blk]);
         let f16 = self.f32_to_f16_truncated(writer, bits_id, at)?;
-        let half_raw = self.select(writer, u, is_int, int16, f16);
+        writer.op(OP_BRANCH, &[merge]);
+
+        writer.op(OP_LABEL, &[merge]);
+        let half_raw = writer.id();
+        writer.op(OP_PHI, &[u, half_raw, int16, int_merge, f16, flt_blk]);
         writer.op(OP_RETURN_VALUE, &[half_raw]);
         writer.op(OP_FUNCTION_END, &[]);
         Ok(())
@@ -1784,10 +2187,35 @@ impl StageEmit<'_> {
                 what: "store data",
             });
         };
-        let mut in_32 = [self.zero; 4];
-        for i in 0..usize::from(op.comps) {
-            in_32[i] = if !op.d16 {
-                self.read_vdata_u32(
+        let sub1_fn = self.phys_subword_stores[0].ok_or(ShaderError::Unsupported {
+            offset,
+            what: "subword store helper",
+        })?;
+        let sub2_fn = self.phys_subword_stores[1].ok_or(ShaderError::Unsupported {
+            offset,
+            what: "subword store helper",
+        })?;
+        let wide_store_fn = self
+            .unaligned_wide_store_fn
+            .ok_or(ShaderError::Unsupported {
+                offset,
+                what: "unaligned wide store helper",
+            })?;
+        let dw_fn = self.guarded_store.ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer store helper",
+        })?;
+        let four64 = *self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
+            offset,
+            what: "buffer access size",
+        })?;
+        // Read all source VGPRs and split the byte address before any inline
+        // structured branch so `bitcast_cache` entries stay in the dominating
+        // block.
+        let mut raw_vdata = [self.zero; 4];
+        if !op.d16 {
+            for (i, slot) in raw_vdata.iter_mut().enumerate().take(usize::from(op.comps)) {
+                *slot = self.read_vdata_u32(
                     writer,
                     defined,
                     inst,
@@ -1795,22 +2223,331 @@ impl StageEmit<'_> {
                     false,
                     "store value",
                     offset,
-                )?
+                )?;
+            }
+        } else {
+            let n_vregs = usize::from(op.comps).div_ceil(2);
+            for (idx, slot) in raw_vdata.iter_mut().enumerate().take(n_vregs) {
+                *slot = self.read_vdata_u32(
+                    writer,
+                    defined,
+                    inst,
+                    reg + idx as u8,
+                    false,
+                    "store value",
+                    offset,
+                )?;
+            }
+        }
+        let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, offset)?;
+        let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, offset)?);
+
+        if self.can_split_store_block() {
+            let k_2 = self.k(2, offset)?;
+            let k_3 = self.k(3, offset)?;
+            let k_4 = self.k(4, offset)?;
+            let k_5 = self.k(5, offset)?;
+            let k_6 = self.k(6, offset)?;
+            let k_7 = self.k(7, offset)?;
+            let k_8 = self.k(8, offset)?;
+            let k_12 = self.k(12, offset)?;
+            let k_16 = self.k(16, offset)?;
+            let comp_consts = [
+                self.zero,
+                self.one,
+                k_2,
+                k_3,
+                self.k(0, offset)?,
+                self.k(3, offset)?,
+                self.k(6, offset)?,
+                self.k(9, offset)?,
+            ];
+            let prev_inline = self.in_inline_branch.replace(true);
+            let store_blk = writer.id();
+            let store_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[store_merge, 0]);
+            writer.op(
+                OP_BRANCH_CONDITIONAL,
+                &[store_allowed, store_blk, store_merge],
+            );
+
+            writer.op(OP_LABEL, &[store_blk]);
+            let mut in_32 = [self.zero; 4];
+            if !op.d16 {
+                in_32 = raw_vdata;
             } else {
-                let vreg = reg + (i as u8) / 2;
+                for (i, slot) in in_32.iter_mut().enumerate().take(usize::from(op.comps)) {
+                    let raw = raw_vdata[i / 2];
+                    let high = op.d16_hi || (i % 2 == 1);
+                    let h = self.shift_half(writer, raw, high, offset)?;
+                    let u_val = self.mask16(writer, h, offset)?;
+                    let s_val = self.extend16(writer, h, true, offset)?;
+                    let f = self.half_to_f32(writer, h, false, offset)?;
+                    let f_val = self.bitcast(writer, u, f);
+                    let int_val = self.select(writer, u, is_sint, s_val, u_val);
+                    *slot = self.select(writer, u, is_int, int_val, f_val);
+                }
+            }
+
+            let emit_comp = |writer: &mut Writer, i: usize, prev_dw: [u32; 4]| -> [u32; 4] {
+                let ds_shifted = if i == 0 {
+                    word3
+                } else {
+                    self.binary(writer, OP_SHIFT_RIGHT_LOGICAL, word3, comp_consts[4 + i])
+                };
+                let ds = self.binary(writer, OP_BITWISE_AND, ds_shifted, k_7);
+                let is1 = self.compare(writer, OP_I_EQUAL, ds, self.one);
+                let is4 = self.compare(writer, OP_I_EQUAL, ds, k_4);
+                let is5 = self.compare(writer, OP_I_EQUAL, ds, k_5);
+                let is6 = self.compare(writer, OP_I_EQUAL, ds, k_6);
+                let is7 = self.compare(writer, OP_I_EQUAL, ds, k_7);
+                let mut source = self.select(writer, u, is7, in_32[3], self.zero);
+                source = self.select(writer, u, is6, in_32[2], source);
+                source = self.select(writer, u, is5, in_32[1], source);
+                source = self.select(writer, u, is4, in_32[0], source);
+                source = self.select(writer, u, is1, sel_one, source);
+                let field = writer.id();
+                writer.op(
+                    OP_FUNCTION_CALL,
+                    &[u, field, fns.encode, source, class, comp_bits[i]],
+                );
+                let placed = self.binary(writer, OP_SHIFT_LEFT_LOGICAL, field, comp_shift[i]);
+                let mut out_dw = prev_dw;
+                for d in 0..4usize {
+                    let in_dw = self.compare(writer, OP_I_EQUAL, comp_dword[i], comp_consts[d]);
+                    if prev_dw[d] == self.zero {
+                        out_dw[d] = self.select(writer, u, in_dw, placed, self.zero);
+                    } else {
+                        let or_val = self.binary(writer, OP_BITWISE_OR, prev_dw[d], placed);
+                        out_dw[d] = self.select(writer, u, in_dw, or_val, prev_dw[d]);
+                    }
+                }
+                out_dw
+            };
+
+            // Component 0 is always present for bound formats (store_allowed implies bound).
+            let mut dwords = emit_comp(writer, 0, [self.zero; 4]);
+            let mut cur_lbl = store_blk;
+            for i in 1..4usize {
+                let has_comp = self.compare(writer, OP_U_LESS_THAN, comp_consts[i], row_comps);
+                let comp_blk = writer.id();
+                let comp_merge = writer.id();
+                writer.op(OP_SELECTION_MERGE, &[comp_merge, 0]);
+                writer.op(OP_BRANCH_CONDITIONAL, &[has_comp, comp_blk, comp_merge]);
+
+                writer.op(OP_LABEL, &[comp_blk]);
+                let updated = emit_comp(writer, i, dwords);
+                writer.op(OP_BRANCH, &[comp_merge]);
+
+                writer.op(OP_LABEL, &[comp_merge]);
+                let mut merged = [0u32; 4];
+                for d in 0..4usize {
+                    let phi = writer.id();
+                    writer.op(OP_PHI, &[u, phi, updated[d], comp_blk, dwords[d], cur_lbl]);
+                    merged[d] = phi;
+                }
+                dwords = merged;
+                cur_lbl = comp_merge;
+            }
+
+            let sub_blk = writer.id();
+            let dw_blk = writer.id();
+            let mem_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[mem_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[is_subword, sub_blk, dw_blk]);
+
+            // Subword store: 1B or 2B.
+            writer.op(OP_LABEL, &[sub_blk]);
+            let is_1byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.one);
+            let sub1_blk = writer.id();
+            let sub2_blk = writer.id();
+            let sub_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[sub_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[is_1byte, sub1_blk, sub2_blk]);
+
+            writer.op(OP_LABEL, &[sub1_blk]);
+            let out1 = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.void_type,
+                    out1,
+                    sub1_fn,
+                    word0,
+                    byte_in_word,
+                    dwords[0],
+                    self.true_id,
+                ],
+            );
+            writer.op(OP_BRANCH, &[sub_merge]);
+
+            writer.op(OP_LABEL, &[sub2_blk]);
+            let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, k_2);
+            let out2 = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.void_type,
+                    out2,
+                    sub2_fn,
+                    word0,
+                    byte_in_word,
+                    dwords[0],
+                    is_2byte,
+                ],
+            );
+            writer.op(OP_BRANCH, &[sub_merge]);
+
+            writer.op(OP_LABEL, &[sub_merge]);
+            writer.op(OP_BRANCH, &[mem_merge]);
+
+            // 4B+ store: branch on alignment.
+            writer.op(OP_LABEL, &[dw_blk]);
+            let is_unaligned_byte = self.compare(writer, OP_I_NOT_EQUAL, byte_in_word, self.zero);
+            let has_8b = self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, k_8);
+            let unal_blk = writer.id();
+            let al_blk = writer.id();
+            let dw_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[dw_merge, 0]);
+            writer.op(
+                OP_BRANCH_CONDITIONAL,
+                &[is_unaligned_byte, unal_blk, al_blk],
+            );
+
+            writer.op(OP_LABEL, &[unal_blk]);
+            let out_wide = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.void_type,
+                    out_wide,
+                    wide_store_fn,
+                    word0,
+                    byte_in_word,
+                    dwords[0],
+                    dwords[1],
+                    has_8b,
+                    self.true_id,
+                ],
+            );
+            writer.op(OP_BRANCH, &[dw_merge]);
+
+            writer.op(OP_LABEL, &[al_blk]);
+            let out_dw0 = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.void_type,
+                    out_dw0,
+                    dw_fn,
+                    address,
+                    dwords[0],
+                    self.true_id,
+                ],
+            );
+            let al8_blk = writer.id();
+            let al8_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[al8_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[has_8b, al8_blk, al8_merge]);
+
+            writer.op(OP_LABEL, &[al8_blk]);
+            let addr1 = writer.id();
+            writer.op(OP_IADD, &[self.u64_type, addr1, address, four64]);
+            let out_dw1 = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.void_type,
+                    out_dw1,
+                    dw_fn,
+                    addr1,
+                    dwords[1],
+                    self.true_id,
+                ],
+            );
+            let has_12b = self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, k_12);
+            let al12_blk = writer.id();
+            let al12_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[al12_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[has_12b, al12_blk, al12_merge]);
+
+            writer.op(OP_LABEL, &[al12_blk]);
+            let addr2 = writer.id();
+            writer.op(OP_IADD, &[self.u64_type, addr2, addr1, four64]);
+            let out_dw2 = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.void_type,
+                    out_dw2,
+                    dw_fn,
+                    addr2,
+                    dwords[2],
+                    self.true_id,
+                ],
+            );
+            let has_16b = self.compare(writer, OP_U_GREATER_THAN_EQUAL, texel_bytes, k_16);
+            let al16_blk = writer.id();
+            let al16_merge = writer.id();
+            writer.op(OP_SELECTION_MERGE, &[al16_merge, 0]);
+            writer.op(OP_BRANCH_CONDITIONAL, &[has_16b, al16_blk, al16_merge]);
+
+            writer.op(OP_LABEL, &[al16_blk]);
+            let addr3 = writer.id();
+            writer.op(OP_IADD, &[self.u64_type, addr3, addr2, four64]);
+            let out_dw3 = writer.id();
+            writer.op(
+                OP_FUNCTION_CALL,
+                &[
+                    self.void_type,
+                    out_dw3,
+                    dw_fn,
+                    addr3,
+                    dwords[3],
+                    self.true_id,
+                ],
+            );
+            writer.op(OP_BRANCH, &[al16_merge]);
+
+            writer.op(OP_LABEL, &[al16_merge]);
+            writer.op(OP_BRANCH, &[al12_merge]);
+
+            writer.op(OP_LABEL, &[al12_merge]);
+            writer.op(OP_BRANCH, &[al8_merge]);
+
+            writer.op(OP_LABEL, &[al8_merge]);
+            writer.op(OP_BRANCH, &[dw_merge]);
+
+            writer.op(OP_LABEL, &[dw_merge]);
+            writer.op(OP_BRANCH, &[mem_merge]);
+
+            writer.op(OP_LABEL, &[mem_merge]);
+            writer.op(OP_BRANCH, &[store_merge]);
+
+            writer.op(OP_LABEL, &[store_merge]);
+            self.in_inline_branch.set(prev_inline);
+            return Ok(());
+        }
+
+        // Fallback when the enclosing block's label is referenced as an OpPhi
+        // predecessor or OpLoopMerge header by `structure.rs`: keep the block
+        // unsplit while still benefiting from `OpSwitch` inside `fns.encode`.
+        let mut in_32 = [self.zero; 4];
+        if !op.d16 {
+            in_32 = raw_vdata;
+        } else {
+            for (i, slot) in in_32.iter_mut().enumerate().take(usize::from(op.comps)) {
+                let raw = raw_vdata[i / 2];
                 let high = op.d16_hi || (i % 2 == 1);
-                let raw =
-                    self.read_vdata_u32(writer, defined, inst, vreg, false, "store value", offset)?;
                 let h = self.shift_half(writer, raw, high, offset)?;
                 let u_val = self.mask16(writer, h, offset)?;
                 let s_val = self.extend16(writer, h, true, offset)?;
                 let f = self.half_to_f32(writer, h, false, offset)?;
                 let f_val = self.bitcast(writer, u, f);
                 let int_val = self.select(writer, u, is_sint, s_val, u_val);
-                self.select(writer, u, is_int, int_val, f_val)
-            };
+                *slot = self.select(writer, u, is_int, int_val, f_val);
+            }
         }
-        let sel_one = self.select(writer, u, is_int, self.one, self.k(0x3F80_0000, offset)?);
         let mut dwords = [self.zero; 4];
         for i in 0..4usize {
             let ds_shifted = if i == 0 {
@@ -1861,21 +2598,6 @@ impl StageEmit<'_> {
         let is_2byte = self.compare(writer, OP_I_EQUAL, texel_bytes, self.k(2, offset)?);
         let allow_1 = self.logical_and(writer, sub_allow, is_1byte);
         let allow_2 = self.logical_and(writer, sub_allow, is_2byte);
-        let (word0, byte_in_word) = self.split_phys_byte_address(writer, address, offset)?;
-        let sub1_fn = self.phys_subword_stores[0].ok_or(ShaderError::Unsupported {
-            offset,
-            what: "subword store helper",
-        })?;
-        let sub2_fn = self.phys_subword_stores[1].ok_or(ShaderError::Unsupported {
-            offset,
-            what: "subword store helper",
-        })?;
-        let wide_store_fn = self
-            .unaligned_wide_store_fn
-            .ok_or(ShaderError::Unsupported {
-                offset,
-                what: "unaligned wide store helper",
-            })?;
         let out1 = writer.id();
         writer.op(
             OP_FUNCTION_CALL,
@@ -1932,14 +2654,6 @@ impl StageEmit<'_> {
             ],
         );
 
-        let dw_fn = self.guarded_store.ok_or(ShaderError::Unsupported {
-            offset,
-            what: "buffer store helper",
-        })?;
-        let four64 = *self.u64_constants.get(&4).ok_or(ShaderError::Unsupported {
-            offset,
-            what: "buffer access size",
-        })?;
         let aligned_dw = self.logical_and(writer, not_subword, is_aligned_byte);
         let dw_allow = self.logical_and(writer, store_allowed, aligned_dw);
         let mut cur_addr = address;
@@ -1968,6 +2682,42 @@ impl StageEmit<'_> {
             }
         }
         Ok(())
+    }
+
+    /// True when splitting the current block in `main` with an inline
+    /// `OpSelectionMerge` + `OpLabel` will not invalidate `OpPhi` predecessor
+    /// ids or `OpLoopMerge` headers emitted by `structure.rs`.
+    fn can_split_store_block(&self) -> bool {
+        let Some(cur) = self.current_block.get() else {
+            return false;
+        };
+        if self.plan.in_ladder.get(cur).copied().flatten().is_some()
+            || self.plan.ladder_at.get(cur).copied().flatten().is_some()
+            || self.plan.header_body.get(cur).copied().flatten().is_some()
+        {
+            return false;
+        }
+        if self
+            .plan
+            .loops
+            .iter()
+            .any(|lp| lp.header == cur || lp.latches.contains(&cur))
+        {
+            return false;
+        }
+        if self
+            .plan
+            .merges
+            .iter()
+            .any(|m| m.from_blocks.contains(&cur) || m.edges.iter().any(|&(f, _)| f == cur))
+        {
+            return false;
+        }
+        !self
+            .program
+            .blocks
+            .iter()
+            .any(|b| b.preds.contains(&cur) && b.phis.iter().any(|p| self.live.contains(&p.value)))
     }
 
     /// `floor(|x| * top + 0.5)` for a finite `|x| < 1`, and `top` for `|x| >= 1`

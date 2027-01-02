@@ -873,8 +873,10 @@ fn a_load_of_one_component_stays_small_when_a_driver_inlines_it() {
     let one = inlined_helper_words(&single_load_module(0, 1).words);
     let four = inlined_helper_words(&single_load_module(3, 4).words);
     println!("one {one:?} four {four:?}");
-    assert!(one[0].0 < 1600, "{one:?}");
-    assert!(four[0].0 < 3750, "{four:?}");
+    // Structured wave-uniform control flow adds a small fixed label/phi/switch
+    // overhead in exchange for skipping 6/7 format classes and unused loads/decodes.
+    assert!(one[0].0 < 1650, "{one:?}");
+    assert!(four[0].0 < 3850, "{four:?}");
     assert!(one[0].0 * 2 < four[0].0, "one {one:?} four {four:?}");
 }
 
@@ -1019,4 +1021,172 @@ fn one_component_load_handles_unaligned_4b_and_8b_formats() {
             .to_bits();
         assert_eq!(mem[&OUT], want, "R16G16B16A16_SNORM at +2 comp {comp}");
     }
+}
+
+fn fn_opcodes(insts: &[(u32, &[u32])], fn_id: u32) -> Vec<u32> {
+    let mut in_fn = false;
+    let mut ops = Vec::new();
+    for (op, operands) in insts {
+        if *op == OP_FUNCTION && operands[1] == fn_id {
+            in_fn = true;
+        } else if in_fn && *op == OP_FUNCTION_END {
+            break;
+        } else if in_fn {
+            ops.push(*op);
+        }
+    }
+    ops
+}
+
+fn find_fn_by_param_count(insts: &[(u32, &[u32])], count: usize) -> Option<u32> {
+    let mut cur_id = None;
+    let mut params = 0usize;
+    for (op, operands) in insts {
+        match *op {
+            OP_FUNCTION => {
+                cur_id = Some(operands[1]);
+                params = 0;
+            }
+            55 => params += 1,
+            OP_FUNCTION_END => {
+                if params == count {
+                    return cur_id;
+                }
+                cur_id = None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_typed_encode(insts: &[(u32, &[u32])]) -> Option<u32> {
+    let u32_ty = type_32(insts, 21);
+    for (op, operands) in insts {
+        if *op != OP_FUNCTION {
+            continue;
+        }
+        let fn_id = operands[1];
+        let fn_ty = operands[3];
+        let Some(ty_ops) = insts
+            .iter()
+            .find(|(top, tops)| *top == OP_TYPE_FUNCTION && tops[0] == fn_ty)
+            .map(|(_, tops)| *tops)
+        else {
+            continue;
+        };
+        if ty_ops.len() == 5 && ty_ops[1..5] == [u32_ty; 4] {
+            return Some(fn_id);
+        }
+    }
+    None
+}
+
+#[test]
+fn typed_helpers_and_runtime_store_use_structured_control_flow() {
+    let one = single_load_module(0, 1);
+    let four = single_load_module(3, 4);
+    let d16 = single_load_module(0x80, 1);
+    validate_vulkan_spirv("rt_cf_one", &one.words);
+    validate_vulkan_spirv("rt_cf_four", &four.words);
+    validate_vulkan_spirv("rt_cf_d16", &d16.words);
+
+    for (label, module) in [("one", &one), ("four", &four), ("d16", &d16)] {
+        let insts = instructions(&module.words);
+        let decode_id = find_fn_by_param_count(&insts, 8).expect("typed_decode");
+        let dec_ops = fn_opcodes(&insts, decode_id);
+        assert!(
+            dec_ops.contains(&OP_SWITCH),
+            "{label}: typed_decode should emit OpSwitch"
+        );
+        assert!(
+            dec_ops.contains(&OP_SELECTION_MERGE)
+                && dec_ops.contains(&OP_BRANCH_CONDITIONAL)
+                && dec_ops.contains(&OP_PHI),
+            "{label}: typed_decode should emit structured CF with OpPhi"
+        );
+
+        let (rt_fns, d16_fns) = helper_functions_by_sig(&insts);
+        let rt_ops = fn_opcodes(&insts, rt_fns[0]);
+        assert!(
+            rt_ops.contains(&OP_SELECTION_MERGE)
+                && rt_ops.contains(&OP_BRANCH_CONDITIONAL)
+                && rt_ops.contains(&OP_PHI),
+            "{label}: rt_load_helper should emit structured CF with OpPhi"
+        );
+        if label == "d16" {
+            let d16_ops = fn_opcodes(&insts, d16_fns[0]);
+            assert!(
+                d16_ops.contains(&OP_SELECTION_MERGE)
+                    && d16_ops.contains(&OP_BRANCH_CONDITIONAL)
+                    && d16_ops.contains(&OP_PHI),
+                "rt_load_d16_half_helper should emit structured CF with OpPhi"
+            );
+        }
+    }
+
+    // Runtime buffer_store_format_xyzw in a straight-line block:
+    // typed_encode emits OpSwitch and main emits structured store branching.
+    let mut st = vec![vop1(1, 1, 0x80)];
+    for i in 0..4u32 {
+        st.push(vop1(1, 2 + i, 8 + i));
+    }
+    st.extend(mubuf_format(7, 2, 1, 4, true, false));
+    st.push(S_ENDPGM);
+    let st_mod = emit_compute(&build(&st, false), &no_io(), 12, [1, 1, 1]).expect("rt store");
+    validate_vulkan_spirv("rt_cf_store", &st_mod.words);
+    let st_insts = instructions(&st_mod.words);
+    let encode_id = find_typed_encode(&st_insts).expect("typed_encode");
+    let enc_ops = fn_opcodes(&st_insts, encode_id);
+    assert!(
+        enc_ops.contains(&OP_SWITCH)
+            && enc_ops.contains(&OP_SELECTION_MERGE)
+            && enc_ops.contains(&OP_BRANCH_CONDITIONAL)
+            && enc_ops.contains(&OP_PHI),
+        "typed_encode should emit OpSwitch + structured CF with OpPhi"
+    );
+    let main_id = st_insts
+        .iter()
+        .find_map(|(op, ops)| (*op == 15 && ops.len() >= 2).then(|| ops[1]))
+        .expect("main entry");
+    let main_ops = fn_opcodes(&st_insts, main_id);
+    assert!(
+        main_ops.contains(&OP_SELECTION_MERGE) && main_ops.contains(&OP_BRANCH_CONDITIONAL),
+        "straight-line runtime buffer_store_format should emit structured branching in main"
+    );
+}
+
+#[test]
+fn runtime_buffer_store_in_loop_header_validates_and_executes() {
+    // Single-block loop (header == latch with live OpPhi counter s8):
+    // verifies the unsplit fallback keeps OpPhi predecessors and OpLoopMerge valid.
+    let mut words = vec![
+        0xBE88_0380,      // 0: s_mov_b32 s8, 0 (index)
+        vop1(1, 2, 0x80), // 1: v2 = 0
+    ];
+    // loop (word 2):
+    words.extend([
+        vop1(1, 1, 8), // 2: v1 = s8 (idxen)
+        0x4A04_048A,   // 3: v_add_nc_u32 v2, 10, v2 (0x8A = 10)
+    ]);
+    // 4..=5: buffer_store_format_x v2, v1, s[4:7], 0 idxen
+    words.extend(mubuf_format(4, 2, 1, 4, false, true));
+    words.extend([
+        0x8008_8108, // 6: s_add_u32 s8, s8, 1
+        0xBF0A_8408, // 7: s_cmp_lt_u32 s8, 4 (inline 132 = 4)
+        0xBF85_FFF9, // 8: s_cbranch_scc1 loop (word 2: 2 - 9 = -7 = 0xFFF9)
+        S_ENDPGM,    // 9
+    ]);
+    let module = emit_compute(&build(&words, false), &no_io(), 8, [1, 1, 1]).expect("loop store");
+    validate_vulkan_spirv("rt_store_in_loop_header", &module.words);
+
+    let mut mem = BTreeMap::new();
+    put_bytes(&mut mem, BUF, &[0u8; 16]);
+    eval_spirv(
+        &module.words,
+        &push_with_desc(vsharp(4, 4, (20 << 12) | 0xFAC)), // 32_UINT
+        &mut mem,
+    );
+    let got: Vec<u32> = (0..4u64).map(|i| mem[&(BUF + 4 * i)]).collect();
+    assert_eq!(got, vec![10, 20, 30, 40]);
 }
