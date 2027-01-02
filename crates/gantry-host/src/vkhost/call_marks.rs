@@ -73,7 +73,7 @@
 //! every write to `finished` uses `BOTTOM_OF_PIPE`, and the two words occupy
 //! disjoint 4-byte offsets, consecutive writes to each word are ordered by the
 //! command itself and require no barrier; host visibility at submission end is
-//! provided by the trailing `record_visible` barrier in `end_command_list`.
+//! provided by the submission-tail `record_visible` command buffer.
 //!
 //! # Interpreting a lost-device report
 //!

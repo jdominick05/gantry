@@ -17,8 +17,8 @@ use gantry_host_api::{GpuError, GpuResult};
 use super::a8;
 use super::call_marks;
 use super::commands::{
-    check_barriers_with_separate, check_copy, check_fill_buffer, Checked, ListState, Retired,
-    SignalPath, Used, WRONG_KIND,
+    check_barrier_with_separate, check_copy, check_fill_buffer, Checked, ListState, Retired,
+    SignalPath, WRONG_KIND,
 };
 use super::device::vk_error;
 use super::draws::{PASS_STILL_OPEN, TRANSFER_IN_PASS};
@@ -31,10 +31,9 @@ use super::textures::{
     check_texture_resolve,
 };
 use super::{
-    begin_recording_raw, lock_list, lock_list_live, record_visible, OwnedSemaphore, VkHost, VkList,
-    VkListEntry,
+    begin_recording_raw, lock_list, lock_list_live, OwnedSemaphore, VkHost, VkList, VkListEntry,
 };
-use crate::barriers::Barriers;
+use crate::barriers::covers_attachment_sync;
 use crate::command::record_buffer_copy;
 use crate::sync::{barrier as memory_barrier, timeline_semaphore};
 
@@ -71,19 +70,64 @@ impl<'a> LockedEntries<'a> {
     }
 }
 
+/// Maximum validated barriers stored on the stack without allocating.
+const INLINE_BARRIERS: usize = 16;
+
+/// Validated barrier batch, stack-allocated for common `barriers.len() <= 16`
+/// calls.
+enum CheckedBarriers {
+    Inline {
+        items: [Option<Checked>; INLINE_BARRIERS],
+        len: usize,
+    },
+    Heap(Vec<Checked>),
+}
+
+impl CheckedBarriers {
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(items) => items.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> Checked {
+        match self {
+            Self::Inline { items, len } => {
+                debug_assert!(index < *len);
+                items[index].expect("checked barrier slot")
+            }
+            Self::Heap(items) => items[index],
+        }
+    }
+}
+
+/// Maximum caller command lists stored on the stack in `submit_now` without
+/// allocating.
+const INLINE_SUBMIT_CMDS: usize = 8;
+
+/// Stack capacity for the merged `[transition?, caller..., visible?]` slice
+/// when `marked` is `None`.
+const INLINE_MERGED_SUBMIT_CMDS: usize = INLINE_SUBMIT_CMDS + 2;
+
 /// Pre-built `VkCommandBufferSubmitInfo` slice constructed outside
-/// `submission`, stack-allocated for 0- and 1-list submissions.
+/// `submission`, stack-allocated for 0..=8-list submissions.
 enum SubmitCmds {
-    Empty,
-    One([vk::CommandBufferSubmitInfo<'static>; 1]),
+    Inline {
+        items: [vk::CommandBufferSubmitInfo<'static>; INLINE_SUBMIT_CMDS],
+        len: usize,
+    },
     Many(Vec<vk::CommandBufferSubmitInfo<'static>>),
 }
 
 impl SubmitCmds {
     fn as_slice(&self) -> &[vk::CommandBufferSubmitInfo<'static>] {
         match self {
-            Self::Empty => &[],
-            Self::One(one) => one.as_slice(),
+            Self::Inline { items, len } => &items[..*len],
             Self::Many(vec) => vec.as_slice(),
         }
     }
@@ -213,10 +257,8 @@ impl VkHost {
         if entry.list.in_pass() {
             return Err(PASS_STILL_OPEN);
         }
-        // A fence wait then orders a readback map or the next list with no
-        // barrier of the caller's.
-        record_visible(device, vk_list.cmd);
-        entry.list.note_recorded_bytes(CMD_BARRIER_BYTES);
+        // Visibility to the host and subsequent submissions is recorded once at
+        // submission tail via `self.visible_cmd` rather than per command list.
         let ended = unsafe { device.end_command_buffer(vk_list.cmd) };
         self.close_vk_list(vk_list, entry.list.recorded_bytes);
         if ended.is_err() {
@@ -272,12 +314,32 @@ impl VkHost {
         let buffers = has_buf.then(|| self.buffers_read());
         let textures = has_tex.then(|| self.textures_read());
         // The whole batch is checked before any of it is recorded.
-        let checked = check_barriers_with_separate(
-            barriers,
-            |buffer| buffers.as_ref().expect("buffer guard").desc(buffer),
-            |texture| textures.as_ref().expect("texture guard").desc(texture),
-            self.context.features.separate_depth_stencil_layouts,
-        )?;
+        let checked = if barriers.len() <= INLINE_BARRIERS {
+            let mut items = [None; INLINE_BARRIERS];
+            for (slot, barrier) in items.iter_mut().zip(barriers) {
+                *slot = Some(check_barrier_with_separate(
+                    barrier,
+                    |buffer| buffers.as_ref().expect("buffer guard").desc(buffer),
+                    |texture| textures.as_ref().expect("texture guard").desc(texture),
+                    self.context.features.separate_depth_stencil_layouts,
+                )?);
+            }
+            CheckedBarriers::Inline {
+                items,
+                len: barriers.len(),
+            }
+        } else {
+            let mut items = Vec::with_capacity(barriers.len());
+            for barrier in barriers {
+                items.push(check_barrier_with_separate(
+                    barrier,
+                    |buffer| buffers.as_ref().expect("buffer guard").desc(buffer),
+                    |texture| textures.as_ref().expect("texture guard").desc(texture),
+                    self.context.features.separate_depth_stencil_layouts,
+                )?);
+            }
+            CheckedBarriers::Heap(items)
+        };
         // Without dynamic-rendering local read, Vulkan allows no barrier
         // inside a rendering instance; an empty batch records nothing.
         if !checked.is_empty() && entry.list.in_pass() {
@@ -287,9 +349,12 @@ impl VkHost {
         // only where a texture window overlaps a different queued one, so the
         // batch keeps D3D12's in-order meaning; an empty batch records
         // nothing.
-        let mut batch = Barriers::new();
-        for barrier in &checked {
-            match *barrier {
+        let entry = &mut *entry;
+        let batch = &mut entry.barrier_scratch;
+        batch.clear();
+        let mut cleared_attachments = false;
+        for index in 0..checked.len() {
+            match checked.get(index) {
                 Checked::Buffer(buffer, before, after) => {
                     let buffer = buffers
                         .as_ref()
@@ -312,6 +377,7 @@ impl VkHost {
                         texture
                     };
                     if batch.overlaps_pending_aspect(image, texture.aspect, texture.window) {
+                        cleared_attachments |= batch.buffers_cover_attachment_sync();
                         batch.record(device, vk_list.cmd);
                     }
                     let (window, before) = (texture.window, texture.before);
@@ -319,9 +385,14 @@ impl VkHost {
                 }
             }
         }
+        cleared_attachments |= batch.buffers_cover_attachment_sync();
         batch.record(device, vk_list.cmd);
-        let used: Vec<Used> = checked.iter().map(Checked::used).collect();
-        entry.list.uses(&used);
+        if cleared_attachments {
+            entry.attachments_dirty = false;
+        }
+        for index in 0..checked.len() {
+            entry.list.use_one(checked.get(index).used());
+        }
         entry
             .list
             .note_recorded_bytes((checked.len() as u64).saturating_mul(CMD_BARRIER_BYTES));
@@ -634,34 +705,41 @@ impl VkHost {
             self.buf_destroy_epoch.load(Ordering::Acquire),
             self.range_epoch.load(Ordering::Acquire),
         );
-        let cmd_infos =
-            {
-                let mut tables = None;
-                let guard_slice = guards.as_slice();
-                for guard in guard_slice {
-                    if guard.list.state != ListState::Ready {
-                        return Err(GpuError::InvalidArgument("command list is not closed"));
-                    }
-                    if !guard.list.is_verified_at(epochs) {
-                        let t = tables.get_or_insert_with(|| self.read_tables());
-                        guard.list.verify_used(t.epochs, |used| t.live(used))?;
-                    }
+        let cmd_infos = {
+            let mut tables = None;
+            let guard_slice = guards.as_slice();
+            for guard in guard_slice {
+                if guard.list.state != ListState::Ready {
+                    return Err(GpuError::InvalidArgument("command list is not closed"));
                 }
-                drop(tables);
-                match guard_slice {
-                    [] => SubmitCmds::Empty,
-                    [only] => SubmitCmds::One([vk::CommandBufferSubmitInfo::default()
-                        .command_buffer(only.list.payload.cmd)]),
-                    many => SubmitCmds::Many(
-                        many.iter()
-                            .map(|guard| {
-                                vk::CommandBufferSubmitInfo::default()
-                                    .command_buffer(guard.list.payload.cmd)
-                            })
-                            .collect(),
-                    ),
+                if !guard.list.is_verified_at(epochs) {
+                    let t = tables.get_or_insert_with(|| self.read_tables());
+                    guard.list.verify_used(t.epochs, |used| t.live(used))?;
                 }
-            };
+            }
+            drop(tables);
+            if guard_slice.len() <= INLINE_SUBMIT_CMDS {
+                let mut items = [vk::CommandBufferSubmitInfo::default(); INLINE_SUBMIT_CMDS];
+                for (dst, guard) in items.iter_mut().zip(guard_slice) {
+                    *dst = vk::CommandBufferSubmitInfo::default()
+                        .command_buffer(guard.list.payload.cmd);
+                }
+                SubmitCmds::Inline {
+                    items,
+                    len: guard_slice.len(),
+                }
+            } else {
+                SubmitCmds::Many(
+                    guard_slice
+                        .iter()
+                        .map(|guard| {
+                            vk::CommandBufferSubmitInfo::default()
+                                .command_buffer(guard.list.payload.cmd)
+                        })
+                        .collect(),
+                )
+            }
+        };
 
         // Pre-query fence semaphore counters outside `submission` (and outside
         // `fences`) so `plan_fences_with_hints` avoids Vulkan driver calls
@@ -798,6 +876,8 @@ impl VkHost {
             };
             let transition_cmd_info = transition_list
                 .map(|list| vk::CommandBufferSubmitInfo::default().command_buffer(list.cmd));
+            let visible_cmd_info = (!desc.command_lists.is_empty())
+                .then(|| vk::CommandBufferSubmitInfo::default().command_buffer(self.visible_cmd));
             let semaphore_info = |semaphore, value| {
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(semaphore)
@@ -853,6 +933,7 @@ impl VkHost {
                         .into_iter()
                         .chain(std::iter::once(list(marks.start())))
                         .chain(between)
+                        .chain(visible_cmd_info)
                         .chain(std::iter::once(list(marks.end())))
                         .collect()
                 });
@@ -871,29 +952,43 @@ impl VkHost {
             } else {
                 None
             };
-            let mut merged_stack = [vk::CommandBufferSubmitInfo::default(); 2];
+            let mut merged_stack =
+                [vk::CommandBufferSubmitInfo::default(); INLINE_MERGED_SUBMIT_CMDS];
             let mut merged_vec: Vec<vk::CommandBufferSubmitInfo> = Vec::new();
             let command_buffer_infos: &[vk::CommandBufferSubmitInfo] =
                 if let Some(ref marks_vec) = marked {
                     marks_vec.as_slice()
-                } else if let Some(t_info) = transition_cmd_info {
+                } else {
                     let caller = cmd_infos.as_slice();
-                    if caller.len() <= 1 {
-                        merged_stack[0] = t_info;
-                        if let Some(&only) = caller.first() {
-                            merged_stack[1] = only;
-                            &merged_stack[..2]
-                        } else {
-                            &merged_stack[..1]
+                    let extra = usize::from(transition_cmd_info.is_some())
+                        + usize::from(visible_cmd_info.is_some());
+                    let total = caller.len() + extra;
+                    if extra == 0 {
+                        caller
+                    } else if total <= INLINE_MERGED_SUBMIT_CMDS {
+                        let mut len = 0;
+                        if let Some(t_info) = transition_cmd_info {
+                            merged_stack[len] = t_info;
+                            len += 1;
                         }
+                        merged_stack[len..len + caller.len()].copy_from_slice(caller);
+                        len += caller.len();
+                        if let Some(v_info) = visible_cmd_info {
+                            merged_stack[len] = v_info;
+                            len += 1;
+                        }
+                        &merged_stack[..len]
                     } else {
-                        merged_vec.reserve(1 + caller.len());
-                        merged_vec.push(t_info);
+                        merged_vec.reserve(total);
+                        if let Some(t_info) = transition_cmd_info {
+                            merged_vec.push(t_info);
+                        }
                         merged_vec.extend_from_slice(caller);
+                        if let Some(v_info) = visible_cmd_info {
+                            merged_vec.push(v_info);
+                        }
                         &merged_vec
                     }
-                } else {
-                    cmd_infos.as_slice()
                 };
             let info = vk::SubmitInfo2::default()
                 .wait_semaphore_infos(&waits_buf[..waits_len])
@@ -1086,6 +1181,12 @@ impl VkHost {
                 &vk::DependencyInfo::default().memory_barriers(&memory),
             )
         };
+        if plan
+            .iter()
+            .any(|d| covers_attachment_sync(d.src_stage, d.src_access, d.dst_stage, d.dst_access))
+        {
+            entry.attachments_dirty = false;
+        }
         entry
             .list
             .note_recorded_bytes((memory.len() as u64).saturating_mul(CMD_BARRIER_BYTES));

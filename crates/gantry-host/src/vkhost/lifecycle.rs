@@ -54,7 +54,8 @@ pub(super) fn collect_due<P: Copy, S: Clone, I, V>(
 }
 
 /// Make every write recorded so far available, and visible to the host and to
-/// later submissions; every host command buffer ends with it.
+/// later submissions. Runs once at the tail of each non-empty submission via
+/// the pre-recorded `visible_cmd`, and at the end of `record_transitions`.
 pub(super) fn record_visible(device: &ash::Device, cmd: vk::CommandBuffer) {
     let barriers = [memory_barrier(
         vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -70,6 +71,39 @@ pub(super) fn record_visible(device: &ash::Device, cmd: vk::CommandBuffer) {
             &vk::DependencyInfo::default().memory_barriers(&barriers),
         )
     };
+}
+
+/// Pre-record one immutable `SIMULTANEOUS_USE` primary command buffer that
+/// executes [`record_visible`] once, appended at the tail of each non-empty
+/// submission instead of at the end of every command list.
+pub(super) fn create_visible_cmd(
+    device: &ash::Device,
+    family: u32,
+) -> Result<(vk::CommandPool, vk::CommandBuffer), vk::Result> {
+    let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+    let pool = unsafe { device.create_command_pool(&pool_info, None) }?;
+    let record = || -> Result<vk::CommandBuffer, vk::Result> {
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cmd = unsafe { device.allocate_command_buffers(&alloc) }?[0];
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+        unsafe {
+            device.begin_command_buffer(cmd, &begin)?;
+            record_visible(device, cmd);
+            device.end_command_buffer(cmd)?;
+        }
+        Ok(cmd)
+    };
+    match record() {
+        Ok(cmd) => Ok((pool, cmd)),
+        Err(err) => {
+            unsafe { device.destroy_command_pool(pool, None) };
+            Err(err)
+        }
+    }
 }
 
 /// Start a one-time-submit recording in a command buffer in the initial
@@ -1274,6 +1308,11 @@ impl Drop for VkHost {
             staging.extend(entry.staging.drain(..));
         }
         self.command_pools.destroy_all(&*self.context.device);
+        unsafe {
+            self.context
+                .device
+                .destroy_command_pool(self.visible_pool, None);
+        }
         self.staging_pool.destroy_all(&self.allocator);
         let roots = self
             .roots
