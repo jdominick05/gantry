@@ -1025,27 +1025,64 @@ impl VkHost {
         if entry.list.kind == CommandListKind::Copy {
             return Err(WRONG_KIND);
         }
-        let mut used = Vec::new();
+        const INLINE_RANGES: usize = 8;
+        let mut inline_used =
+            [Used::Range(DescriptorRange::new(DescriptorHeapId::new(0, 0), 0, 0)); INLINE_RANGES];
+        let mut inline_len = 0usize;
+        let mut overflow_used = Vec::new();
         let written = {
             let heaps = self.heaps_read();
-            let mut textures_guard = None;
+            let mut textures_guard: Option<
+                std::sync::RwLockReadGuard<'_, TextureTable<VkTexture, VkView>>,
+            > = None;
             entry.list.root.table(
                 table,
                 |heap| Ok(heaps.get(heap)?.desc.kind),
                 |range| {
-                    let (address, views) = heaps.get(range.heap)?.resolve(range)?;
-                    // A T# written before its view was destroyed names a slot
-                    // the view let go: refused, as `MockHost` refuses it.
-                    if !views.is_empty() {
-                        let textures = textures_guard.get_or_insert_with(|| self.textures_read());
-                        for view in views {
+                    let heap = heaps.get(range.heap)?;
+                    let mut need_textures = false;
+                    let res = heap.resolve_with(range, |view| {
+                        // A T# written before its view was destroyed names a
+                        // slot the view let go: refused, as `MockHost` refuses it.
+                        if let Some(textures) = textures_guard.as_deref() {
                             textures.view_texture(view)?;
+                            return Ok(());
                         }
-                    }
+                        // Try non-blocking first while inside `RecordBlock`'s
+                        // read lock to avoid writer-starvation deadlock with
+                        // writers holding `textures_read()` before blocks.
+                        if let Ok(textures) = self.textures.try_read() {
+                            let result = textures.view_texture(view).map(|_| ());
+                            textures_guard = Some(textures);
+                            return result;
+                        }
+                        need_textures = true;
+                        Ok(())
+                    });
+                    let address = match res {
+                        Ok(address) if !need_textures => address,
+                        Err(err) if !need_textures => return Err(err),
+                        _ => {
+                            let textures =
+                                textures_guard.get_or_insert_with(|| self.textures_read());
+                            heap.resolve_with(range, |view| {
+                                textures.view_texture(view)?;
+                                Ok(())
+                            })?
+                        }
+                    };
                     // The range, not the views it holds now: the shader reads
                     // the records when the list runs, so every later recording
                     // call, the end and the submission check them again.
-                    used.push(Used::Range(*range));
+                    if inline_len < INLINE_RANGES {
+                        inline_used[inline_len] = Used::Range(*range);
+                        inline_len += 1;
+                    } else {
+                        if overflow_used.is_empty() {
+                            overflow_used.extend_from_slice(&inline_used);
+                        }
+                        overflow_used.push(Used::Range(*range));
+                    }
                     Ok(address)
                 },
             )?
@@ -1070,7 +1107,12 @@ impl VkHost {
             &entry.list.root.shadow[written],
         );
         drop(roots);
-        entry.list.uses(&used);
+        let used = if overflow_used.is_empty() {
+            &inline_used[..inline_len]
+        } else {
+            &overflow_used[..]
+        };
+        entry.list.uses(used);
         entry.list.note_recorded_bytes(CMD_PUSH_BYTES);
         Ok(())
     }

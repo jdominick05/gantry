@@ -17,10 +17,12 @@ use gantry_host_api::descriptor::{Descriptor, DescriptorCopy, DescriptorKind, De
 use gantry_host_api::resource::{Format, TextureDesc, TextureViewDesc, TextureViewDimension};
 use gantry_host_api::{DescriptorHeapId, GpuError, GpuResult, TextureViewId};
 
+use super::heap_blocks::Blocks;
 use super::heaps::{
     check_buffer_view_mock, check_copies, check_descriptor_kind, check_run_bounds,
     check_texture_view_mock, encode_checked_buffer_record, Heap, Heaps, Names, Record,
 };
+use super::pipelines::TextureSet;
 use super::records::{
     check_heap_write_buffer, heap_memory, texture_slot_record, write_records, Planned,
 };
@@ -127,6 +129,104 @@ pub(super) enum PrepareOutcome {
     },
     /// A sampler descriptor is present and requires the exclusive path.
     Exclusive,
+}
+
+/// Maximum slots per single descriptor copy handled entirely on the stack.
+pub(super) const SMALL_COPY_SLOTS: usize = 8;
+
+/// Whether writing `record` into a shader-visible destination heap can
+/// invalidate an existing `Used::Range`.
+///
+/// - `None` (unwritten or scrubbed-dead) can always invalidate a range.
+/// - `Names::Texture(view)` can invalidate a range if `view` is dead, or if
+///   `textures` could not be read without blocking (conservative fallback).
+/// - `Names::Buffer` / `Names::Sampler` can never invalidate a range.
+#[inline]
+pub(super) fn record_may_invalidate<I, V>(
+    record: Option<Record>,
+    textures: Option<&TextureTable<I, V>>,
+) -> bool {
+    match record {
+        None => true,
+        Some(Record {
+            names: Names::Texture(view),
+            ..
+        }) => match textures {
+            Some(table) => table.view_texture(view).is_err(),
+            None => true,
+        },
+        Some(_) => false,
+    }
+}
+
+/// Apply one checked copy using caller-provided scratch slices (`records` and
+/// `named`, both of length `copy.src.count`), returning `true` if the copy may
+/// invalidate an existing `Used::Range`.
+#[allow(clippy::too_many_arguments)]
+fn apply_one_copy(
+    copy: &DescriptorCopy,
+    heaps: &Heaps<Buffer>,
+    blocks: &mut Blocks<'_>,
+    set: Option<&mut TextureSet>,
+    textures: Option<&TextureTable<VkTexture, VkView>>,
+    records: &mut [Option<Record>],
+    named: &mut [Option<SetSlot>],
+    may_invalidate: &mut bool,
+) -> GpuResult<()> {
+    let (src, dst) = (copy.src, copy.dst);
+    if src.count == 0 {
+        return Ok(());
+    }
+    blocks.copy_into(&src, records);
+    // (RFC 0013 section 8.4) A T# the scrub no longer knows names a slot that
+    // was released: it is copied as an unwritten record.
+    if let Some(set) = set.as_deref() {
+        let src_view = set.heap_records(src.heap);
+        for (i, record) in records.iter_mut().enumerate() {
+            let slot = src_view.slot_of(src.first + i as u32);
+            if slot.is_none()
+                && matches!(
+                    record,
+                    Some(Record {
+                        names: Names::Texture(_),
+                        ..
+                    })
+                )
+            {
+                *record = None;
+            }
+            named[i] = slot;
+        }
+    } else {
+        for record in records.iter_mut() {
+            if matches!(
+                record,
+                Some(Record {
+                    names: Names::Texture(_),
+                    ..
+                })
+            ) {
+                *record = None;
+            }
+        }
+    }
+    let entry = heaps.get(dst.heap)?;
+    if entry.desc.shader_visible && !*may_invalidate {
+        *may_invalidate = records
+            .iter()
+            .copied()
+            .any(|record| record_may_invalidate(record, textures));
+    }
+    blocks.store(dst.heap, dst.first, records);
+    let written = write_records(entry, dst.first, records);
+    if let Some(set) = set {
+        let memory = heap_memory(entry);
+        let mut batch = set.begin_heap_records(dst.heap, memory);
+        for (i, &image) in named.iter().enumerate() {
+            batch.set(dst.first + i as u32, image);
+        }
+    }
+    written
 }
 
 fn names_texture_set(records: &[Option<Record>]) -> bool {
@@ -583,70 +683,124 @@ impl VkHost {
     /// Apply checked copies in order, each reading what the earlier ones
     /// wrote, with every range's blocks held from the first to the last.
     fn apply_copies(&self, heaps: &Heaps<Buffer>, copies: &[DescriptorCopy]) -> GpuResult<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        // Fast path for single-copy batches: avoid allocating `reads`/`writes`
+        // `Vec`s, and keep `records`/`named` on the stack for small copies.
+        if copies.len() == 1 {
+            let copy = copies[0];
+            let (src, dst) = (copy.src, copy.dst);
+            if src.count == 0 {
+                return Ok(());
+            }
+            let dst_shader_visible = heaps.get(dst.heap)?.desc.shader_visible;
+            let mut blocks =
+                heaps.blocks(std::slice::from_ref(&src), std::slice::from_ref(&dst))?;
+            let has_src_texture = blocks.has_texture(&src);
+            let indexed =
+                has_src_texture || blocks.has_non_buffer(&src) || blocks.has_non_buffer(&dst);
+            // Use `try_read()` while holding record blocks to avoid any
+            // writer-starvation deadlock with threads holding `textures_read()`
+            // before blocks; on contention, `textures = None` conservatively
+            // bumps `range_epoch` if a T# is copied to a shader-visible heap.
+            let textures = (dst_shader_visible && has_src_texture)
+                .then(|| self.textures.try_read().ok())
+                .flatten();
+            let mut set = self.texture_set.as_ref().filter(|_| indexed).map(write_set);
+            if let Some(set) = set.as_deref_mut() {
+                set.due(&self.context.device, self.poll_timeline_completed());
+            }
+            let mut may_invalidate = false;
+            let n = src.count as usize;
+            let written = if n <= SMALL_COPY_SLOTS {
+                let mut records = [None; SMALL_COPY_SLOTS];
+                let mut named = [None; SMALL_COPY_SLOTS];
+                apply_one_copy(
+                    &copy,
+                    heaps,
+                    &mut blocks,
+                    set.as_deref_mut(),
+                    textures.as_deref(),
+                    &mut records[..n],
+                    &mut named[..n],
+                    &mut may_invalidate,
+                )
+            } else {
+                let mut records = vec![None; n];
+                let mut named = vec![None; n];
+                apply_one_copy(
+                    &copy,
+                    heaps,
+                    &mut blocks,
+                    set.as_deref_mut(),
+                    textures.as_deref(),
+                    &mut records,
+                    &mut named,
+                    &mut may_invalidate,
+                )
+            };
+            if may_invalidate {
+                self.bump_range_epoch();
+            }
+            return written;
+        }
         let reads: Vec<DescriptorRange> = copies.iter().map(|copy| copy.src).collect();
         let writes: Vec<DescriptorRange> = copies.iter().map(|copy| copy.dst).collect();
+        let has_shader_visible_dst = copies.iter().any(|copy| {
+            copy.src.count > 0
+                && heaps
+                    .get(copy.dst.heap)
+                    .is_ok_and(|heap| heap.desc.shader_visible)
+        });
         let mut blocks = heaps.blocks(&reads, &writes)?;
         // A copy moves only records of these ranges, so a T# can come about
         // only where one of them holds one now.
-        let indexed = reads
-            .iter()
-            .chain(&writes)
-            .any(|range| names_texture_set(&blocks.records(range)));
+        let has_src_texture = reads.iter().any(|range| blocks.has_texture(range));
+        let indexed = has_src_texture
+            || reads
+                .iter()
+                .chain(&writes)
+                .any(|range| blocks.has_non_buffer(range));
+        // Non-blocking `try_read()` keeps block acquisition deadlock-free while
+        // skipping `textures` completely for buffer-only or staging copies.
+        let textures = (has_shader_visible_dst && has_src_texture)
+            .then(|| self.textures.try_read().ok())
+            .flatten();
         let mut set = self.texture_set.as_ref().filter(|_| indexed).map(write_set);
         if let Some(set) = set.as_deref_mut() {
             // Scrub what is due before reading `record_slot`, so a dead T#
             // whose view has completed is copied as unwritten.
             set.due(&self.context.device, self.poll_timeline_completed());
         }
+        let max_len = copies
+            .iter()
+            .map(|copy| copy.src.count as usize)
+            .max()
+            .unwrap_or(0);
+        let mut records = Vec::with_capacity(max_len);
+        let mut named = Vec::with_capacity(max_len);
+        let mut may_invalidate = false;
         let mut written = Ok(());
         for copy in copies {
-            let (src, dst) = (copy.src, copy.dst);
-            let mut records = blocks.records(&src);
-            // (RFC 0013 section 8.4) A T# the scrub no longer knows names a
-            // slot that was released: it is copied as an unwritten record.
-            let mut named = Vec::with_capacity(records.len());
-            if let Some(set) = set.as_deref() {
-                let src_view = set.heap_records(src.heap);
-                for (at, record) in (src.first..).zip(&mut records) {
-                    let slot = src_view.slot_of(at);
-                    if slot.is_none()
-                        && matches!(
-                            record,
-                            Some(Record {
-                                names: Names::Texture(_),
-                                ..
-                            })
-                        )
-                    {
-                        *record = None;
-                    }
-                    named.push(slot);
-                }
-            } else {
-                for record in &mut records {
-                    if matches!(
-                        record,
-                        Some(Record {
-                            names: Names::Texture(_),
-                            ..
-                        })
-                    ) {
-                        *record = None;
-                    }
-                }
-            }
-            let entry = heaps.get(dst.heap)?;
-            blocks.store(dst.heap, dst.first, &records);
-            written = written.and(write_records(entry, dst.first, &records));
-            if let Some(set) = set.as_deref_mut() {
-                let memory = heap_memory(entry);
-                let mut batch = set.begin_heap_records(dst.heap, memory);
-                for (slot, image) in (dst.first..).zip(named) {
-                    batch.set(slot, image);
-                }
-            }
+            let n = copy.src.count as usize;
+            records.resize(n, None);
+            named.resize(n, None);
+            let res = apply_one_copy(
+                copy,
+                heaps,
+                &mut blocks,
+                set.as_deref_mut(),
+                textures.as_deref(),
+                &mut records[..n],
+                &mut named[..n],
+                &mut may_invalidate,
+            );
+            written = written.and(res);
         }
-        self.bump_range_epoch();
+        if may_invalidate {
+            self.bump_range_epoch();
+        }
         written
     }
 }

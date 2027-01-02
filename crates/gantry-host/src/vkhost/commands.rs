@@ -429,6 +429,33 @@ impl<P: Copy> List<P> {
         Ok(())
     }
 
+    /// Whether `list` is recording and only `buf_destroy_epoch` moved since
+    /// its last verification (so `buffers_read()` alone suffices).
+    #[inline]
+    pub(crate) fn only_buffers_stale(&self, epochs: (u64, u64, u64)) -> bool {
+        let (destroy_epoch, buf_epoch, range_epoch) = epochs;
+        self.state == ListState::Recording
+            && destroy_epoch != 0
+            && self.verified_destroy_epoch.load(Ordering::Relaxed) == destroy_epoch
+            && self.has_buffers
+            && self.verified_buf_epoch.load(Ordering::Relaxed) != buf_epoch
+            && (!self.has_ranges
+                || self.verified_range_epoch.load(Ordering::Relaxed) == range_epoch)
+    }
+
+    /// Whether `list` is recording and only `range_epoch` moved since its last
+    /// verification (so `heaps_read()` + `textures_read()` alone suffice).
+    #[inline]
+    pub(crate) fn only_ranges_stale(&self, epochs: (u64, u64, u64)) -> bool {
+        let (destroy_epoch, buf_epoch, range_epoch) = epochs;
+        self.state == ListState::Recording
+            && destroy_epoch != 0
+            && self.verified_destroy_epoch.load(Ordering::Relaxed) == destroy_epoch
+            && (!self.has_buffers || self.verified_buf_epoch.load(Ordering::Relaxed) == buf_epoch)
+            && self.has_ranges
+            && self.verified_range_epoch.load(Ordering::Relaxed) != range_epoch
+    }
+
     /// Verify only `Used::Buffer` entries when only `buf_destroy_epoch` moved,
     /// avoiding acquiring all five resource tables or scanning `Used::Range`.
     pub(crate) fn verify_buffers_only(
@@ -454,6 +481,37 @@ impl<P: Copy> List<P> {
             }
         }
         self.verified_buf_epoch.store(buf_epoch, Ordering::Relaxed);
+        Some(Ok(self.payload))
+    }
+
+    /// Verify only `Used::Range` entries when only `range_epoch` moved,
+    /// avoiding acquiring all five resource tables or scanning other entries.
+    pub(crate) fn verify_ranges_only(
+        &self,
+        epochs: (u64, u64, u64),
+        mut range_live: impl FnMut(&DescriptorRange) -> bool,
+    ) -> Option<GpuResult<P>> {
+        if self.state != ListState::Recording {
+            return Some(Err(NOT_RECORDING));
+        }
+        let (destroy_epoch, buf_epoch, range_epoch) = epochs;
+        if destroy_epoch == 0
+            || self.verified_destroy_epoch.load(Ordering::Relaxed) != destroy_epoch
+            || (self.has_buffers && self.verified_buf_epoch.load(Ordering::Relaxed) != buf_epoch)
+        {
+            return None;
+        }
+        if self.has_ranges {
+            for &used in &self.used {
+                if let Used::Range(range) = used {
+                    if !range_live(&range) {
+                        return Some(Err(GpuError::InvalidHandle));
+                    }
+                }
+            }
+        }
+        self.verified_range_epoch
+            .store(range_epoch, Ordering::Relaxed);
         Some(Ok(self.payload))
     }
 

@@ -756,12 +756,15 @@ impl<B> Heap<B> {
         record_bytes(self.stride(), &self.records(first, count))
     }
 
-    /// `MockHost`'s `set_descriptor_table` row for one range: inside the heap
-    /// (`OutOfRange`), shader visible, every slot written. Answers the
-    /// range's GPU address, `address + first * stride`, and the views of its
-    /// T#s, which the caller checks are alive (a destroyed view lets its
-    /// image slot go).
-    pub(crate) fn resolve(&self, range: &DescriptorRange) -> GpuResult<(u64, Vec<TextureViewId>)> {
+    /// Like [`resolve`](Self::resolve), validating each T#'s view inline with
+    /// `check_view` without allocating a `Vec<TextureViewId>`. Defers the
+    /// first view error until every slot is confirmed written so error
+    /// precedence matches `resolve`.
+    pub(crate) fn resolve_with(
+        &self,
+        range: &DescriptorRange,
+        mut check_view: impl FnMut(TextureViewId) -> GpuResult<()>,
+    ) -> GpuResult<u64> {
         if range.end() > self.desc.count {
             return Err(GpuError::OutOfRange);
         }
@@ -770,7 +773,7 @@ impl<B> Heap<B> {
                 "descriptor heap is not shader visible",
             ));
         }
-        let mut views = Vec::new();
+        let mut first_view_err = None;
         let written = self.every(range.first, range.count, |records| {
             records.iter().all(|record| match record {
                 None => false,
@@ -778,7 +781,11 @@ impl<B> Heap<B> {
                     names: Names::Texture(view),
                     ..
                 }) => {
-                    views.push(*view);
+                    if first_view_err.is_none() {
+                        if let Err(err) = check_view(*view) {
+                            first_view_err = Some(err);
+                        }
+                    }
                     true
                 }
                 Some(_) => true,
@@ -787,8 +794,26 @@ impl<B> Heap<B> {
         if !written {
             return Err(GpuError::InvalidArgument("descriptor range is not written"));
         }
+        if let Some(err) = first_view_err {
+            return Err(err);
+        }
         let offset = u64::from(range.first) * u64::from(self.stride());
-        Ok((self.address + offset, views))
+        Ok(self.address + offset)
+    }
+
+    /// `MockHost`'s `set_descriptor_table` row for one range: inside the heap
+    /// (`OutOfRange`), shader visible, every slot written. Answers the
+    /// range's GPU address, `address + first * stride`, and the views of its
+    /// T#s, which the caller checks are alive (a destroyed view lets its
+    /// image slot go).
+    #[cfg(test)]
+    pub(crate) fn resolve(&self, range: &DescriptorRange) -> GpuResult<(u64, Vec<TextureViewId>)> {
+        let mut views = Vec::new();
+        let address = self.resolve_with(range, |view| {
+            views.push(view);
+            Ok(())
+        })?;
+        Ok((address, views))
     }
 
     /// Whether `range` still passes [`resolve`](Self::resolve)'s rows on the

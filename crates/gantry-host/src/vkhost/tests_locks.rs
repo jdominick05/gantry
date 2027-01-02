@@ -2542,3 +2542,239 @@ fn a_resource_heap_write_does_not_wait_for_a_submission() {
     drop(host);
     assert_eq!(validation_errors() - before, 0);
 }
+
+#[test]
+fn copy_descriptors_gates_range_epoch_and_invalidates_ranges_accurately() {
+    let Some((host, _device)) = host() else {
+        return;
+    };
+    let before = validation_errors();
+
+    let buf_desc = BufferDesc::new(64, BufferUsage::STAGING).in_memory(MemoryClass::Upload);
+    let buf = host.create_buffer(&buf_desc).unwrap();
+    let addr = host.buffer_address(buf).unwrap();
+    let bv = BufferView::raw(addr, 64);
+
+    let texture = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let live_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8G8B8A8Unorm))
+        .unwrap();
+    let dead_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(texture, Format::R8G8B8A8Unorm))
+        .unwrap();
+
+    let mut vis_desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, 16);
+    vis_desc.shader_visible = true;
+    let vis_heap = host.create_descriptor_heap(&vis_desc).unwrap();
+
+    let mut stg_desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, 16);
+    stg_desc.shader_visible = false;
+    let stg_heap = host.create_descriptor_heap(&stg_desc).unwrap();
+
+    // Seed staging heap: 0 = buffer, 1 = live_view, 2 = dead_view, 3 = None (unwritten).
+    host.write_descriptors(
+        stg_heap,
+        0,
+        &[
+            Descriptor::Buffer(bv),
+            Descriptor::Texture(live_view),
+            Descriptor::Texture(dead_view),
+        ],
+    )
+    .unwrap();
+    // Seed visible heap slot 0..=1 with live buffer & live texture so range is valid.
+    host.write_descriptors(
+        vis_heap,
+        0,
+        &[Descriptor::Buffer(bv), Descriptor::Texture(live_view)],
+    )
+    .unwrap();
+
+    // 1. Live buffer copy into shader-visible heap does NOT bump range_epoch.
+    let e0 = host.range_epoch.load(Ordering::Acquire);
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 4, 1),
+        DescriptorRange::new(stg_heap, 0, 1),
+    )])
+    .unwrap();
+    assert_eq!(host.range_epoch.load(Ordering::Acquire), e0);
+
+    // 2. Live texture copy into shader-visible heap does NOT bump range_epoch.
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 5, 1),
+        DescriptorRange::new(stg_heap, 1, 1),
+    )])
+    .unwrap();
+    assert_eq!(host.range_epoch.load(Ordering::Acquire), e0);
+
+    // 3. Single-slot self-copy of live buffer and live texture does NOT bump range_epoch.
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 4, 1),
+        DescriptorRange::new(vis_heap, 4, 1),
+    )])
+    .unwrap();
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 5, 1),
+        DescriptorRange::new(vis_heap, 5, 1),
+    )])
+    .unwrap();
+    assert_eq!(host.range_epoch.load(Ordering::Acquire), e0);
+
+    // 4. Multi-slot copy of mixed live buffer + live texture does NOT bump range_epoch.
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 6, 2),
+        DescriptorRange::new(stg_heap, 0, 2),
+    )])
+    .unwrap();
+    assert_eq!(host.range_epoch.load(Ordering::Acquire), e0);
+
+    // 5. Copy into non-shader-visible heap (even None) does NOT bump range_epoch.
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(stg_heap, 10, 1),
+        DescriptorRange::new(stg_heap, 3, 1),
+    )])
+    .unwrap();
+    assert_eq!(host.range_epoch.load(Ordering::Acquire), e0);
+
+    // 6. Overlapping single-copy (multi-slot) within shader-visible heap preserves order
+    //    and does not bump range_epoch when all slots are live.
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 7, 2),
+        DescriptorRange::new(vis_heap, 6, 2),
+    )])
+    .unwrap();
+    assert_eq!(host.range_epoch.load(Ordering::Acquire), e0);
+    {
+        let heaps = host.heaps_read();
+        let h = heaps.get(vis_heap).unwrap();
+        assert_eq!(h.record(7), h.record(6));
+        assert_eq!(h.record(8), h.record(1));
+    }
+
+    // 7. Create a recording list that uses Used::Range(vis_heap, 4, 2) and verify live.
+    let list_id = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(list_id).unwrap();
+    let list_arc = host.list_entry(list_id).unwrap();
+    {
+        let mut entry = lock_list(&list_arc);
+        entry
+            .list
+            .uses(&[super::commands::Used::Range(DescriptorRange::new(
+                vis_heap, 4, 2,
+            ))]);
+        assert!(host.recording_live(&entry.list).is_ok());
+    }
+
+    // Copy an unwritten (`None`) slot into vis_heap[4]: MUST bump range_epoch and
+    // invalidate the recording list via `verify_ranges_only`.
+    let e_before_none = host.range_epoch.load(Ordering::Acquire);
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 4, 1),
+        DescriptorRange::new(stg_heap, 3, 1),
+    )])
+    .unwrap();
+    let e_after_none = host.range_epoch.load(Ordering::Acquire);
+    assert!(e_after_none > e_before_none);
+    {
+        let entry = lock_list(&list_arc);
+        assert_eq!(
+            host.recording_live(&entry.list).err(),
+            Some(GpuError::InvalidHandle)
+        );
+    }
+
+    // 8. Re-populate vis_heap[4] with live buffer, start a fresh recording list referencing
+    //    vis_heap[4..6], destroy `dead_view` (before `set.due` scrubs it), verify list
+    //    at the post-destroy epoch, then copy `dead_view` into vis_heap[5].
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 4, 1),
+        DescriptorRange::new(stg_heap, 0, 1),
+    )])
+    .unwrap();
+    host.reset_command_list(list_id).unwrap();
+    host.begin_command_list(list_id).unwrap();
+
+    // Destroy `dead_view` (note: stg_heap[2] still holds the dead T# record until scrubbed).
+    host.destroy_texture_view(dead_view);
+    {
+        let mut entry = lock_list(&list_arc);
+        entry
+            .list
+            .uses(&[super::commands::Used::Range(DescriptorRange::new(
+                vis_heap, 4, 2,
+            ))]);
+        // At this moment vis_heap[4..6] holds live buffer + live_view, so it is live.
+        assert!(host.recording_live(&entry.list).is_ok());
+    }
+
+    // Copying dead_view into non-shader-visible stg_heap[11] must NOT bump range_epoch.
+    let e_before_stg_dead = host.range_epoch.load(Ordering::Acquire);
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(stg_heap, 11, 1),
+        DescriptorRange::new(stg_heap, 2, 1),
+    )])
+    .unwrap();
+    assert_eq!(host.range_epoch.load(Ordering::Acquire), e_before_stg_dead);
+
+    // Copying dead_view into shader-visible vis_heap[5] MUST bump range_epoch and
+    // invalidate the recording list even though destroy_epoch did NOT move again!
+    let d_before = host.destroy_epoch.load(Ordering::Acquire);
+    host.copy_descriptors(&[DescriptorCopy::new(
+        DescriptorRange::new(vis_heap, 5, 1),
+        DescriptorRange::new(stg_heap, 2, 1),
+    )])
+    .unwrap();
+    assert_eq!(host.destroy_epoch.load(Ordering::Acquire), d_before);
+    assert!(host.range_epoch.load(Ordering::Acquire) > e_before_stg_dead);
+    {
+        let entry = lock_list(&list_arc);
+        assert!(entry.list.only_ranges_stale((
+            host.destroy_epoch.load(Ordering::Acquire),
+            host.buf_destroy_epoch.load(Ordering::Acquire),
+            host.range_epoch.load(Ordering::Acquire),
+        )));
+        assert_eq!(
+            host.recording_live(&entry.list).err(),
+            Some(GpuError::InvalidHandle)
+        );
+    }
+
+    // 9. Multi-copy batch mixing a live buffer and a scrubbed/dead view into shader-visible
+    //    heap bumps range_epoch and matches single-slot behavior (dead T# stored as None).
+    host.copy_descriptors(&[
+        DescriptorCopy::new(
+            DescriptorRange::new(vis_heap, 10, 1),
+            DescriptorRange::new(stg_heap, 0, 1),
+        ),
+        DescriptorCopy::new(
+            DescriptorRange::new(vis_heap, 11, 1),
+            DescriptorRange::new(stg_heap, 2, 1),
+        ),
+    ])
+    .unwrap();
+    {
+        let heaps = host.heaps_read();
+        let h = heaps.get(vis_heap).unwrap();
+        assert_eq!(h.record(10), h.record(0));
+        // If `dead_view` was scrubbed by `set.due`, vis_heap[11] is `None`;
+        // either way it invalidated the range check above.
+        assert_eq!(h.record(11), None);
+    }
+
+    host.reset_command_list(list_id).unwrap();
+    host.destroy_command_list(list_id);
+    host.destroy_descriptor_heap(stg_heap);
+    host.destroy_descriptor_heap(vis_heap);
+    host.destroy_texture_view(live_view);
+    host.destroy_texture(texture);
+    host.destroy_buffer(buf);
+    drop(host);
+    assert_eq!(validation_errors() - before, 0);
+}
