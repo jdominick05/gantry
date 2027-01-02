@@ -258,7 +258,7 @@ impl VkHost {
             return Err(PASS_STILL_OPEN);
         }
         // Visibility to the host and subsequent submissions is recorded once at
-        // submission tail via `self.visible_cmd` rather than per command list.
+        // submission tail via `submission.visible_ring` rather than per command list.
         let ended = unsafe { device.end_command_buffer(vk_list.cmd) };
         self.close_vk_list(vk_list, entry.list.recorded_bytes);
         if ended.is_err() {
@@ -876,8 +876,49 @@ impl VkHost {
             };
             let transition_cmd_info = transition_list
                 .map(|list| vk::CommandBufferSubmitInfo::default().command_buffer(list.cmd));
-            let visible_cmd_info = (!desc.command_lists.is_empty())
-                .then(|| vk::CommandBufferSubmitInfo::default().command_buffer(self.visible_cmd));
+            let mut completed_hint = self.last_completed.load(Ordering::Acquire);
+            enum VisibleTail {
+                Ring { slot: usize, cmd: vk::CommandBuffer },
+                Fallback(VkList),
+            }
+            let visible_tail = if !desc.command_lists.is_empty() {
+                let mut refreshed = completed_hint;
+                match submission
+                    .visible_ring
+                    .select_with_refresh(completed_hint, || {
+                        refreshed = self.completed(&submission);
+                        refreshed
+                    }) {
+                    Some((slot, cmd)) => {
+                        completed_hint = completed_hint.max(refreshed);
+                        Some(VisibleTail::Ring { slot, cmd })
+                    }
+                    None => {
+                        completed_hint = completed_hint.max(refreshed);
+                        match self.record_visible_fallback() {
+                            Ok(list) => Some(VisibleTail::Fallback(list)),
+                            Err(err) => {
+                                if let Some(t_list) = transition_list {
+                                    self.finish_vk_list(t_list, 0);
+                                }
+                                drop(buf_gate);
+                                drop(submission);
+                                drop(guards);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let visible_cmd_info = visible_tail.as_ref().map(|tail| {
+                let cmd = match tail {
+                    VisibleTail::Ring { cmd, .. } => *cmd,
+                    VisibleTail::Fallback(list) => list.cmd,
+                };
+                vk::CommandBufferSubmitInfo::default().command_buffer(cmd)
+            });
             let semaphore_info = |semaphore, value| {
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(semaphore)
@@ -905,7 +946,6 @@ impl VkHost {
             }
             signals_buf[signals_len] = semaphore_info(submission.timeline.semaphore(), value);
             signals_len += 1;
-            let completed_hint = self.last_completed.load(Ordering::Acquire);
             // A start and an end mark around the lists, where the device writes marks.
             let marked: Option<Vec<vk::CommandBufferSubmitInfo>> = self
                 .markers
@@ -1002,6 +1042,15 @@ impl VkHost {
                     if let Some(t_list) = transition_list {
                         self.commit_transitions(&mut submission, t_list, value);
                     }
+                    match visible_tail {
+                        Some(VisibleTail::Ring { slot, .. }) => {
+                            submission.visible_ring.mark_submitted(slot, value);
+                        }
+                        Some(VisibleTail::Fallback(list)) => {
+                            self.finish_vk_list(list, value);
+                        }
+                        None => {}
+                    }
                     if let Some(binder) = &self.binder {
                         binder.submitted_work();
                     }
@@ -1024,6 +1073,9 @@ impl VkHost {
                 Err(err) => {
                     if let Some(t_list) = transition_list {
                         self.finish_vk_list(t_list, 0);
+                    }
+                    if let Some(VisibleTail::Fallback(list)) = visible_tail {
+                        self.finish_vk_list(list, 0);
                     }
                     // A lost device may have taken it; its marks are then worth reading.
                     if err != vk::Result::ERROR_DEVICE_LOST {

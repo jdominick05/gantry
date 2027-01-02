@@ -208,7 +208,7 @@ use draws::{Clear, Draw, DrawCaps};
 use heaps::Heaps;
 #[cfg(test)]
 use lifecycle::collect_due;
-use lifecycle::{begin_recording_raw, create_visible_cmd};
+use lifecycle::{begin_recording_raw, create_visible_ring, VisibleCmdRing};
 use loss::DeviceLossGate;
 use metrics::{ModuleScanCache, PipelineMetrics};
 pub use metrics::{PipelineMetricsSnapshot, VK_CREATE_DURATION_BUCKETS};
@@ -691,12 +691,8 @@ pub struct VkHost {
     /// The command pools lists record into (Level 9 leaf lock; no Vulkan
     /// calls while held).
     command_pools: SharedPools<vk::CommandPool, vk::CommandBuffer>,
-    /// Immutable pool owning `visible_cmd`, destroyed in `Drop`.
+    /// Immutable pool owning `Submission::visible_ring`, destroyed in `Drop`.
     visible_pool: vk::CommandPool,
-    /// Pre-recorded `SIMULTANEOUS_USE` command buffer containing only
-    /// `record_visible`, appended once per non-empty submission instead of at
-    /// the end of every command list.
-    visible_cmd: vk::CommandBuffer,
     /// Recycled `DEVICE_LOCAL` transient staging/indirect-clamp buffers (Level
     /// 9 leaf lock; no Vulkan calls while held).
     staging_pool: StagingBufferPool<Buffer>,
@@ -846,6 +842,11 @@ struct Submission {
     /// buffer may be freed, and a retired pool or fence when it may be
     /// released.
     timeline: Timeline,
+    /// Bounded ring of pre-recorded non-simultaneous primary command buffers
+    /// containing only `record_visible`, appended once per non-empty
+    /// submission instead of at the end of every command list. Protected by
+    /// `submission`, which `submit_now` already holds across `vkQueueSubmit2`.
+    visible_ring: VisibleCmdRing,
 }
 
 /// A texture's initial transition that is waiting for the next flush.
@@ -995,17 +996,17 @@ impl VkHost {
                     return Err(error);
                 }
             };
-        let (visible_pool, visible_cmd) = match create_visible_cmd(&context.device, context.family)
-        {
-            Ok(pair) => pair,
-            Err(error) => {
-                unsafe {
-                    context.device.destroy_pipeline_cache(pipeline_cache, None);
-                    context.device.destroy_semaphore(timeline.semaphore(), None);
+        let (visible_pool, visible_ring) =
+            match create_visible_ring(&context.device, context.family) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    unsafe {
+                        context.device.destroy_pipeline_cache(pipeline_cache, None);
+                        context.device.destroy_semaphore(timeline.semaphore(), None);
+                    }
+                    return Err(error.into());
                 }
-                return Err(error.into());
-            }
-        };
+            };
         let texture_set = match TextureSet::new(&context, &allocator) {
             Ok(set) => set,
             Err(error) => {
@@ -1017,10 +1018,46 @@ impl VkHost {
                 return Err(error);
             }
         };
+        // Destroy partially constructed host objects in reverse order on any
+        // subsequent error return (or unwind) until `Self` takes ownership.
+        struct InitCleanup<'a> {
+            device: &'a ash::Device,
+            allocator: &'a Allocator,
+            timeline: vk::Semaphore,
+            pipeline_cache: vk::PipelineCache,
+            visible_pool: vk::CommandPool,
+            texture_set: Option<TextureSet>,
+            armed: bool,
+        }
+        impl Drop for InitCleanup<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Some(set) = self.texture_set.take() {
+                    set.destroy(self.device, self.allocator);
+                }
+                unsafe {
+                    self.device.destroy_command_pool(self.visible_pool, None);
+                    self.device
+                        .destroy_pipeline_cache(self.pipeline_cache, None);
+                    self.device.destroy_semaphore(self.timeline, None);
+                }
+            }
+        }
+        let mut init_cleanup = InitCleanup {
+            device: &context.device,
+            allocator: &allocator,
+            timeline: timeline_semaphore,
+            pipeline_cache,
+            visible_pool,
+            texture_set,
+            armed: true,
+        };
         // (RFC 0012 SX1) Extended samplers are a sampler in a slot of RFC
         // 0005's set, so they exist exactly where the set does. Separate min
         // and mag filters are core `VkSamplerCreateInfo` fields.
-        features.extended_samplers = texture_set.is_some();
+        features.extended_samplers = init_cleanup.texture_set.is_some();
         // (RFC 0012 SX2) Reduction is a property of a sampler in that same
         // set, so it is reported only where extended samplers are, and then
         // only when the device proves it (`samplerFilterMinmax` and
@@ -1032,7 +1069,8 @@ impl VkHost {
         // and `customBorderColorWithoutFormat`, section 13.2) and the set
         // holds the budget: `maxCustomBorderColorSamplers` capped at its slot
         // count, which is 0 exactly where the flag is false.
-        features.max_custom_border_colors = texture_set
+        features.max_custom_border_colors = init_cleanup
+            .texture_set
             .as_ref()
             .map_or(0, |set| set.max_custom_border_colors());
         features.sampler_custom_border_colors = features.max_custom_border_colors > 0;
@@ -1158,7 +1196,7 @@ impl VkHost {
             .features
             .mesh_shader
             .then(|| ash::ext::mesh_shader::Device::new(&context.instance, &context.device));
-        let texture_binder = match texture_set.as_ref() {
+        let texture_binder = match init_cleanup.texture_set.as_ref() {
             Some(set) => Some(set.binder(&context)?),
             None => None,
         };
@@ -1196,6 +1234,9 @@ impl VkHost {
         );
         // Last: nothing after it fails, so the host always releases it.
         let empty_range = empty_range::EmptyRange::new(&context, v13.max_buffer_size);
+        init_cleanup.armed = false;
+        let texture_set = init_cleanup.texture_set.take();
+        drop(init_cleanup);
         Ok(Self {
             adapter,
             device,
@@ -1235,6 +1276,7 @@ impl VkHost {
                 views_retired: Vec::new(),
                 swapchains_retired: Vec::new(),
                 timeline,
+                visible_ring,
             }),
             fences: RwLock::new(Fences::new()),
             swapchains: RwLock::new(Swapchains::new()),
@@ -1242,7 +1284,6 @@ impl VkHost {
             lists: RwLock::new(Registry::new()),
             command_pools: SharedPools::new(pool_limits),
             visible_pool,
-            visible_cmd,
             staging_pool: StagingBufferPool::new(StagingPoolLimits::default()),
             other_retired_min: AtomicU64::new(u64::MAX),
             roots: RwLock::new(Roots::new()),
