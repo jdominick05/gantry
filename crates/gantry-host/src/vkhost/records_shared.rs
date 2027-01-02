@@ -11,6 +11,7 @@
 //! Lock order: `heaps` shared, the texture table shared, record blocks
 //! ([`super::heap_blocks`]), the texture set.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gantry_host_api::descriptor::{Descriptor, DescriptorCopy, DescriptorKind, DescriptorRange};
@@ -30,12 +31,42 @@ use super::roots::SetSlot;
 use super::{write_set, TextureTable, VkHost, VkTexture, VkView};
 use crate::resources::Buffer;
 
-/// The flat records, named image slots, and `(first, start, end)` run spans
-/// produced by preparing a batch of writes.
+/// Upper bounds on capacities retained in thread-local scratch buffers so a
+/// single bursty batch does not pin unbounded memory per thread.
+pub(super) const SCRATCH_MAX_RECORDS: usize = 65_536;
+pub(super) const SCRATCH_MAX_SPANS: usize = 4_096;
+
+fn trim_vec<T>(vec: &mut Vec<T>, cap: usize) {
+    vec.clear();
+    if vec.capacity() > cap {
+        vec.shrink_to(cap);
+    }
+}
+
+/// The flat records, named image slots, `(first, start, end)` run spans, and
+/// whether any non-buffer record was produced when preparing a batch of writes.
+#[derive(Default)]
 pub(super) struct PreparedBatch {
     pub(super) records: Vec<Option<Record>>,
     pub(super) named: Vec<Option<SetSlot>>,
     pub(super) spans: Vec<(u32, usize, usize)>,
+    pub(super) has_non_buffer: bool,
+}
+
+impl PreparedBatch {
+    pub(super) fn clear(&mut self) {
+        self.records.clear();
+        self.named.clear();
+        self.spans.clear();
+        self.has_non_buffer = false;
+    }
+
+    fn trim(&mut self, max_records: usize, max_spans: usize) {
+        trim_vec(&mut self.records, max_records);
+        trim_vec(&mut self.named, max_records);
+        trim_vec(&mut self.spans, max_spans);
+        self.has_non_buffer = false;
+    }
 }
 
 /// A placeholder record whose texture view passed validation but lacked its
@@ -66,6 +97,18 @@ pub(super) struct MissingSlots {
 impl MissingSlots {
     pub(super) fn is_empty(&self) -> bool {
         self.unique.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.unique.clear();
+        self.index = None;
+        self.entries.clear();
+    }
+
+    fn trim(&mut self, max_entries: usize) {
+        trim_vec(&mut self.unique, max_entries);
+        self.index = None;
+        trim_vec(&mut self.entries, max_entries);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -115,7 +158,80 @@ impl MissingSlots {
     }
 }
 
+/// Reusable scratch buffers for [`VkHost::write_heap_runs_shared`].
+#[derive(Default)]
+pub(super) struct SharedWriteScratch {
+    pub(super) prepared: PreparedBatch,
+    pub(super) missing: MissingSlots,
+    pub(super) ranges: Vec<DescriptorRange>,
+}
+
+impl SharedWriteScratch {
+    fn clear_and_trim(&mut self) {
+        self.prepared.trim(SCRATCH_MAX_RECORDS, SCRATCH_MAX_SPANS);
+        self.missing.trim(SCRATCH_MAX_RECORDS);
+        trim_vec(&mut self.ranges, SCRATCH_MAX_SPANS);
+    }
+}
+
+thread_local! {
+    static SHARED_WRITE_SCRATCH: RefCell<Option<SharedWriteScratch>> = const { RefCell::new(None) };
+}
+
+/// Panic- and re-entrancy-safe guard that borrows a thread's
+/// [`SharedWriteScratch`] without holding a `RefCell` borrow across calls.
+pub(super) struct ScratchGuard {
+    scratch: Option<SharedWriteScratch>,
+}
+
+impl ScratchGuard {
+    pub(super) fn take() -> Self {
+        let scratch = SHARED_WRITE_SCRATCH
+            .try_with(|cell| cell.borrow_mut().take())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    pub(super) fn get_mut(&mut self) -> &mut SharedWriteScratch {
+        self.scratch.as_mut().expect("scratch present until drop")
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.scratch.take() else {
+            return;
+        };
+        scratch.clear_and_trim();
+        let _ = SHARED_WRITE_SCRATCH.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if slot.is_none() {
+                    *slot = Some(scratch);
+                }
+            }
+        });
+    }
+}
+
+/// Status returned by [`prepare_runs_fused_into`] when filling caller-owned
+/// scratch buffers.
+pub(super) enum PrepareStatus {
+    /// Every descriptor passed validation and already holds its slot.
+    Ready,
+    /// Every descriptor passed validation, and only `missing.unique` texture
+    /// view slots need to be acquired under `textures_write` + `texture_set`
+    /// without taking `heaps_write`.
+    NeedsSlots { tex_epoch: u64 },
+    /// A sampler descriptor is present and requires the exclusive path.
+    Exclusive,
+}
+
 /// Outcome of the single-pass fused validation and preparation on the shared path.
+#[cfg(test)]
 pub(super) enum PrepareOutcome {
     /// Every descriptor passed validation and already holds its slot.
     Ready(PreparedBatch),
@@ -229,30 +345,36 @@ fn apply_one_copy(
     written
 }
 
-fn names_texture_set(records: &[Option<Record>]) -> bool {
+#[cfg(test)]
+pub(super) fn names_texture_set(records: &[Option<Record>]) -> bool {
     records
         .iter()
         .flatten()
         .any(|record| record.names != Names::Buffer)
 }
 
-/// Single-pass validation, planning, and existing-slot lookup for a resource
-/// heap batch.
+/// Single-pass validation, planning, and existing-slot lookup into reusable
+/// `prepared` and `missing` scratch buffers.
 ///
 /// Each texture descriptor performs **at most one** `textures.view(view)` and
-/// `textures.get(desc.texture)` lookup. `MockHost` errors (`OutOfRange`,
-/// `InvalidHandle`, `InvalidArgument`) return immediately in exact batch
-/// order, while host-specific errors are deferred to `first_host_err` so every
-/// `MockHost` row still takes precedence across all runs.
+/// `textures.get(desc.texture)` lookup, with a one-entry MRU cache skipping
+/// repeated lookups for consecutive identical already-slotted
+/// `(TextureViewId, is_storage)` descriptors while `first_host_err.is_none()`.
+/// `MockHost` errors (`OutOfRange`, `InvalidHandle`, `InvalidArgument`) return
+/// immediately in exact batch order, while host-specific errors are deferred to
+/// `first_host_err` so every `MockHost` row still takes precedence across all
+/// runs.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_runs_fused<B, I, V>(
+pub(super) fn prepare_runs_fused_into<B, I, V>(
     entry: &Heap<B>,
     textures: Option<&TextureTable<I, V>>,
     runs: &[(u32, &[Descriptor])],
     check_empty: bool,
     empty_high: u32,
+    prepared: &mut PreparedBatch,
+    missing: &mut MissingSlots,
     check_backing: impl Fn(&Heap<B>, u32, u32) -> GpuResult<()>,
-    plan_texture: impl Fn(
+    mut plan_texture: impl FnMut(
         TextureViewId,
         &TextureViewDesc,
         &V,
@@ -260,20 +382,24 @@ pub(super) fn prepare_runs_fused<B, I, V>(
         DescriptorKind,
         bool,
     ) -> GpuResult<Planned>,
-    taken_slots: impl Fn(&TextureViewDesc, &V, &TextureDesc, bool) -> Option<(u32, u32)>,
-) -> GpuResult<PrepareOutcome> {
+    mut taken_slots: impl FnMut(&TextureViewDesc, &V, &TextureDesc, bool) -> Option<(u32, u32)>,
+) -> GpuResult<PrepareStatus> {
+    prepared.clear();
+    missing.clear();
     let total: usize = runs
         .iter()
         .filter(|(_, descriptors)| check_empty || !descriptors.is_empty())
         .map(|(_, descriptors)| descriptors.len())
         .sum();
     let kind = entry.desc.kind;
-    let mut records = Vec::with_capacity(total);
-    let mut named = Vec::with_capacity(total);
-    let mut spans = Vec::with_capacity(runs.len());
-    let mut missing = MissingSlots::default();
+    prepared.records.reserve(total);
+    prepared.named.reserve(total);
+    prepared.spans.reserve(runs.len());
     let mut first_host_err: Option<GpuError> = None;
     let mut saw_sampler = false;
+    // One-entry MRU cache for already-valid, already-slotted texture views.
+    // Never caches missing views, non-texture plans, or errors.
+    let mut last_view: Option<(TextureViewId, bool, Record, SetSlot)> = None;
 
     for &(first, descriptors) in runs {
         if !check_empty && descriptors.is_empty() {
@@ -285,7 +411,7 @@ pub(super) fn prepare_runs_fused<B, I, V>(
                 first_host_err = Some(err);
             }
         }
-        let start = records.len();
+        let start = prepared.records.len();
         for descriptor in descriptors {
             check_descriptor_kind(kind, descriptor)?;
             match descriptor {
@@ -294,8 +420,8 @@ pub(super) fn prepare_runs_fused<B, I, V>(
                     if first_host_err.is_none() {
                         match encode_checked_buffer_record(view, None) {
                             Ok(record) => {
-                                records.push(Some(record));
-                                named.push(None);
+                                prepared.records.push(Some(record));
+                                prepared.named.push(None);
                             }
                             Err(err) => first_host_err = Some(err),
                         }
@@ -309,8 +435,8 @@ pub(super) fn prepare_runs_fused<B, I, V>(
                     if first_host_err.is_none() {
                         match encode_checked_buffer_record(view, Some(*counter_address)) {
                             Ok(record) => {
-                                records.push(Some(record));
-                                named.push(None);
+                                prepared.records.push(Some(record));
+                                prepared.named.push(None);
                             }
                             Err(err) => first_host_err = Some(err),
                         }
@@ -318,6 +444,16 @@ pub(super) fn prepare_runs_fused<B, I, V>(
                 }
                 Descriptor::Texture(view) | Descriptor::StorageTexture(view) => {
                     let is_storage = matches!(descriptor, Descriptor::StorageTexture(_));
+                    if first_host_err.is_none() {
+                        if let Some((cached_view, cached_storage, record, set_slot)) = last_view {
+                            if cached_view == *view && cached_storage == is_storage {
+                                prepared.records.push(Some(record));
+                                prepared.named.push(Some(set_slot));
+                                prepared.has_non_buffer = true;
+                                continue;
+                            }
+                        }
+                    }
                     let table = textures.ok_or(GpuError::InvalidHandle)?;
                     // Single TextureTable lookup per texture descriptor for
                     // validation, planning, and existing-slot probing.
@@ -333,11 +469,14 @@ pub(super) fn prepare_runs_fused<B, I, V>(
                     if first_host_err.is_none() {
                         match plan_texture(*view, &desc, payload, &tex_desc, kind, is_storage) {
                             Ok(Planned::Ready(record)) => {
-                                records.push(Some(record));
-                                named.push(None);
+                                if record.names != Names::Buffer {
+                                    prepared.has_non_buffer = true;
+                                }
+                                prepared.records.push(Some(record));
+                                prepared.named.push(None);
                             }
                             Ok(Planned::Texture {
-                                view,
+                                view: planned_view,
                                 dimension,
                                 width,
                                 height,
@@ -348,27 +487,31 @@ pub(super) fn prepare_runs_fused<B, I, V>(
                                 if let Some((slot, slot64)) =
                                     taken_slots(&desc, payload, &tex_desc, storage)
                                 {
-                                    records.push(Some(texture_slot_record(
-                                        view,
+                                    let record = texture_slot_record(
+                                        planned_view,
                                         (slot, slot64),
                                         dimension,
                                         format_field,
                                         (width, height, depth_or_layers),
                                         storage,
                                         empty_high,
-                                    )));
-                                    named.push(Some(if storage {
+                                    );
+                                    let set_slot = if storage {
                                         SetSlot::StorageImage(slot)
                                     } else {
                                         SetSlot::Image(slot)
-                                    }));
+                                    };
+                                    prepared.records.push(Some(record));
+                                    prepared.named.push(Some(set_slot));
+                                    prepared.has_non_buffer = true;
+                                    last_view = Some((*view, is_storage, record, set_slot));
                                 } else {
-                                    let record_idx = records.len();
-                                    records.push(None);
-                                    named.push(None);
+                                    let record_idx = prepared.records.len();
+                                    prepared.records.push(None);
+                                    prepared.named.push(None);
                                     missing.push(
                                         record_idx,
-                                        view,
+                                        planned_view,
                                         dimension,
                                         width,
                                         height,
@@ -391,29 +534,65 @@ pub(super) fn prepare_runs_fused<B, I, V>(
                 _ => return Err(GpuError::InvalidArgument("descriptor kind mismatch")),
             }
         }
-        spans.push((first, start, records.len()));
+        prepared.spans.push((first, start, prepared.records.len()));
     }
 
     if let Some(err) = first_host_err {
         return Err(err);
     }
     if saw_sampler {
-        return Ok(PrepareOutcome::Exclusive);
+        return Ok(PrepareStatus::Exclusive);
     }
-    let prepared = PreparedBatch {
-        records,
-        named,
-        spans,
-    };
     if missing.is_empty() {
-        return Ok(PrepareOutcome::Ready(prepared));
+        return Ok(PrepareStatus::Ready);
     }
     let tex_epoch = textures.map_or(0, TextureTable::destroy_epoch);
-    Ok(PrepareOutcome::NeedsSlots {
-        prepared,
-        missing,
-        tex_epoch,
-    })
+    Ok(PrepareStatus::NeedsSlots { tex_epoch })
+}
+
+/// Convenience wrapper around [`prepare_runs_fused_into`] that allocates and
+/// returns an owned [`PrepareOutcome`].
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_runs_fused<B, I, V>(
+    entry: &Heap<B>,
+    textures: Option<&TextureTable<I, V>>,
+    runs: &[(u32, &[Descriptor])],
+    check_empty: bool,
+    empty_high: u32,
+    check_backing: impl Fn(&Heap<B>, u32, u32) -> GpuResult<()>,
+    plan_texture: impl FnMut(
+        TextureViewId,
+        &TextureViewDesc,
+        &V,
+        &TextureDesc,
+        DescriptorKind,
+        bool,
+    ) -> GpuResult<Planned>,
+    taken_slots: impl FnMut(&TextureViewDesc, &V, &TextureDesc, bool) -> Option<(u32, u32)>,
+) -> GpuResult<PrepareOutcome> {
+    let mut prepared = PreparedBatch::default();
+    let mut missing = MissingSlots::default();
+    match prepare_runs_fused_into(
+        entry,
+        textures,
+        runs,
+        check_empty,
+        empty_high,
+        &mut prepared,
+        &mut missing,
+        check_backing,
+        plan_texture,
+        taken_slots,
+    )? {
+        PrepareStatus::Ready => Ok(PrepareOutcome::Ready(prepared)),
+        PrepareStatus::NeedsSlots { tex_epoch } => Ok(PrepareOutcome::NeedsSlots {
+            prepared,
+            missing,
+            tex_epoch,
+        }),
+        PrepareStatus::Exclusive => Ok(PrepareOutcome::Exclusive),
+    }
 }
 
 /// Fill only the previously-missing records using `minted`, verifying liveness
@@ -436,6 +615,9 @@ pub(super) fn fill_missing_records<I, V>(
         for &(view, _) in &missing.unique {
             textures.view(view)?;
         }
+    }
+    if !missing.entries.is_empty() {
+        prepared.has_non_buffer = true;
     }
     for entry in &missing.entries {
         let slots = minted[entry.unique_idx];
@@ -473,32 +655,34 @@ impl VkHost {
         if entry.desc.kind.is_sampler() {
             return None;
         }
-        let has_texture = runs
-            .iter()
-            .filter(|(_, descriptors)| check_empty || !descriptors.is_empty())
-            .flat_map(|(_, descriptors)| descriptors.iter())
-            .any(|descriptor| {
-                matches!(
-                    descriptor,
-                    Descriptor::Texture(_) | Descriptor::StorageTexture(_)
-                )
-            });
         // Held to the end, so no view named here is destroyed meanwhile.
-        let textures = has_texture.then(|| self.textures_read());
-        let outcome = match self.prepare_runs(entry, textures.as_deref(), runs, check_empty) {
-            Ok(outcome) => outcome,
+        // Taken directly in ascending lock order (`heaps` -> `textures`)
+        // instead of scanning all descriptors upfront for `has_texture`.
+        let textures = self.textures_read();
+        let mut guard = ScratchGuard::take();
+        let scratch = guard.get_mut();
+        let status = match self.prepare_runs_into(
+            entry,
+            Some(&textures),
+            runs,
+            check_empty,
+            &mut scratch.prepared,
+            &mut scratch.missing,
+        ) {
+            Ok(status) => status,
             Err(error) => return Some(Err(error)),
         };
-        let (mut prepared, missing, saved_tex_epoch) = match outcome {
-            PrepareOutcome::Ready(prepared) => {
-                return Some(self.store_shared_runs(&heaps, heap, prepared));
+        let saved_tex_epoch = match status {
+            PrepareStatus::Ready => {
+                return Some(self.store_shared_runs(
+                    &heaps,
+                    heap,
+                    &scratch.prepared,
+                    &mut scratch.ranges,
+                ));
             }
-            PrepareOutcome::NeedsSlots {
-                prepared,
-                missing,
-                tex_epoch,
-            } => (prepared, missing, tex_epoch),
-            PrepareOutcome::Exclusive => return None,
+            PrepareStatus::NeedsSlots { tex_epoch } => tex_epoch,
+            PrepareStatus::Exclusive => return None,
         };
         // Drop read locks in strict order before acquiring textures_write + texture_set.
         drop(textures);
@@ -506,7 +690,7 @@ impl VkHost {
 
         // Mint ONLY the missing view slots without discarding the prepared
         // batch or acquiring `heaps_write`.
-        let minted = match self.mint_missing_slots(&missing.unique) {
+        let minted = match self.mint_missing_slots(&scratch.missing.unique) {
             Ok(minted) => minted,
             Err(error) => return Some(Err(error)),
         };
@@ -518,8 +702,8 @@ impl VkHost {
         }
         let textures = self.textures_read();
         if let Err(error) = fill_missing_records(
-            &mut prepared,
-            &missing,
+            &mut scratch.prepared,
+            &scratch.missing,
             &minted,
             saved_tex_epoch,
             &textures,
@@ -527,22 +711,26 @@ impl VkHost {
         ) {
             return Some(Err(error));
         }
-        Some(self.store_shared_runs(&heaps, heap, prepared))
+        Some(self.store_shared_runs(&heaps, heap, &scratch.prepared, &mut scratch.ranges))
     }
 
-    fn prepare_runs(
+    fn prepare_runs_into(
         &self,
         entry: &Heap<Buffer>,
         textures: Option<&TextureTable<VkTexture, VkView>>,
         runs: &[(u32, &[Descriptor])],
         check_empty: bool,
-    ) -> GpuResult<PrepareOutcome> {
-        prepare_runs_fused(
+        prepared: &mut PreparedBatch,
+        missing: &mut MissingSlots,
+    ) -> GpuResult<PrepareStatus> {
+        prepare_runs_fused_into(
             entry,
             textures,
             runs,
             check_empty,
             self.empty_high(),
+            prepared,
+            missing,
             check_heap_write_buffer,
             |view, desc, payload, tex_desc, kind, is_storage| {
                 self.plan_texture_fetched(view, desc, payload, tex_desc, kind, is_storage)
@@ -609,31 +797,37 @@ impl VkHost {
         &self,
         heaps: &Heaps<Buffer>,
         heap: DescriptorHeapId,
-        prepared: PreparedBatch,
+        prepared: &PreparedBatch,
+        ranges: &mut Vec<DescriptorRange>,
     ) -> GpuResult<()> {
         let entry = heaps.get(heap)?;
-        let ranges: Vec<DescriptorRange> = prepared
-            .spans
-            .iter()
-            .filter(|&(_, start, end)| start < end)
-            .map(|&(first, start, end)| DescriptorRange::new(heap, first, (end - start) as u32))
-            .collect();
+        ranges.clear();
+        ranges.reserve(prepared.spans.len());
+        ranges.extend(
+            prepared
+                .spans
+                .iter()
+                .filter(|&(_, start, end)| start < end)
+                .map(|&(first, start, end)| {
+                    DescriptorRange::new(heap, first, (end - start) as u32)
+                }),
+        );
         if ranges.is_empty() {
             return Ok(());
         }
-        let mut blocks = heaps.blocks(&[], &ranges)?;
+        let mut blocks = heaps.blocks(&[], ranges)?;
         // (RFC 0013 section 8.4) The scrub writes, under the set's lock, the
         // slots that name a dead view: a slot that holds a T# or gets one is
         // written under that lock too.
-        let indexed = names_texture_set(&prepared.records)
-            || ranges.iter().any(|range| blocks.has_non_buffer(range));
+        let indexed =
+            prepared.has_non_buffer || ranges.iter().any(|range| blocks.has_non_buffer(range));
         let mut set = self.texture_set.as_ref().filter(|_| indexed).map(write_set);
         let memory = set.is_some().then(|| heap_memory(entry)).flatten();
         let mut batch = set
             .as_deref_mut()
             .map(|set| set.begin_heap_records(heap, memory));
         let mut written = Ok(());
-        for (first, start, end) in prepared.spans {
+        for &(first, start, end) in &prepared.spans {
             if start == end {
                 continue;
             }

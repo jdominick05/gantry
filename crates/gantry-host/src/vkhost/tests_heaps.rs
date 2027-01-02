@@ -3179,3 +3179,498 @@ fn record_may_invalidate_classifies_records_accurately() {
         Some(&textures)
     ));
 }
+
+#[test]
+fn prepare_runs_fused_mru_cache_preserves_records_and_error_precedence() {
+    use super::records::Planned;
+    use super::records_shared::{
+        names_texture_set, prepare_runs_fused, prepare_runs_fused_into, MissingSlots,
+        PrepareOutcome, PrepareStatus, PreparedBatch,
+    };
+    use super::textures::TextureTable;
+
+    struct SlotPayload {
+        slot: Option<u32>,
+        storage_slot: Option<u32>,
+    }
+
+    let mut textures = TextureTable::<(), SlotPayload>::new();
+    let tex_desc = TextureDesc::texture_2d(
+        16,
+        16,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let tex = textures.insert(tex_desc, (), 0);
+    let view_a = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(7),
+            storage_slot: Some(17),
+        },
+    );
+    let view_b = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(8),
+            storage_slot: Some(18),
+        },
+    );
+    let unslotted = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: None,
+            storage_slot: None,
+        },
+    );
+    let host_err_view = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(9),
+            storage_slot: None,
+        },
+    );
+
+    let srv_heap = heap(SRV, 32, 0x1000);
+    let buf = Descriptor::Buffer(BufferView::raw(0x2000, 64));
+    let unaligned_buf = Descriptor::Buffer(BufferView::raw(0x2002, 16));
+    let check_backing = |_: &Heap<&'static str>, _: u32, _: u32| Ok(());
+    let taken = |_desc: &TextureViewDesc, p: &SlotPayload, _t: &TextureDesc, storage: bool| {
+        if storage {
+            p.storage_slot.map(|s| (s, 0))
+        } else {
+            p.slot.map(|s| (s, 0))
+        }
+    };
+
+    // Repeated sampled and storage views hit the one-entry MRU cache; changing
+    // `is_storage` or `view` misses and produces distinct records/slots.
+    let batch: &[(u32, &[Descriptor])] = &[(
+        0,
+        &[
+            buf,
+            Descriptor::Texture(view_a), // miss 1: caches (view_a, false)
+            Descriptor::Texture(view_a), // MRU hit
+            Descriptor::Texture(view_a), // MRU hit
+            Descriptor::StorageTexture(view_a), // miss 2: replaces with (view_a, true)
+            Descriptor::StorageTexture(view_a), // MRU hit
+            buf,
+            Descriptor::Texture(view_a), // miss 3: replaced by (view_a, true); caches (view_a, false)
+            Descriptor::Texture(view_b), // miss 4: view changed; caches (view_b, false)
+            Descriptor::Texture(view_b), // MRU hit
+        ],
+    )];
+
+    let mut plan_calls = 0usize;
+    let mut taken_calls = 0usize;
+    let mut prepared = PreparedBatch::default();
+    let mut missing = MissingSlots::default();
+    let status = prepare_runs_fused_into(
+        &srv_heap,
+        Some(&textures),
+        batch,
+        false,
+        0x100,
+        &mut prepared,
+        &mut missing,
+        check_backing,
+        |view, desc, _p, t_desc, kind, is_storage| {
+            plan_calls += 1;
+            let (w, h, _) = t_desc.mip_extent(desc.base_mip);
+            Ok(Planned::Texture {
+                view,
+                dimension: desc.dimension,
+                width: w,
+                height: h,
+                depth_or_layers: 1,
+                storage: is_storage || kind == UAV,
+                format_field: 0,
+            })
+        },
+        |_desc, p, _t, storage| {
+            taken_calls += 1;
+            if storage {
+                p.storage_slot.map(|s| (s, 0))
+            } else {
+                p.slot.map(|s| (s, 0))
+            }
+        },
+    )
+    .ok()
+    .expect("repeated views succeed");
+    assert!(matches!(status, PrepareStatus::Ready));
+    // 4 misses: (view_a, false), (view_a, true), (view_a, false), (view_b, false).
+    assert_eq!(plan_calls, 4);
+    assert_eq!(taken_calls, 4);
+    assert!(prepared.has_non_buffer);
+    assert_eq!(
+        prepared.has_non_buffer,
+        names_texture_set(&prepared.records)
+    );
+
+    // Bit-identical to uncached per-descriptor encoding.
+    assert_eq!(
+        prepared.records[1].map(|r| (r.words, r.names)),
+        prepared.records[2].map(|r| (r.words, r.names))
+    );
+    assert_eq!(
+        prepared.records[1].map(|r| (r.words, r.names)),
+        prepared.records[3].map(|r| (r.words, r.names))
+    );
+    assert_eq!(
+        prepared.records[1].map(|r| (r.words, r.names)),
+        prepared.records[7].map(|r| (r.words, r.names))
+    );
+    assert_eq!(
+        prepared.records[4].map(|r| (r.words, r.names)),
+        prepared.records[5].map(|r| (r.words, r.names))
+    );
+    assert_ne!(
+        prepared.records[1].map(|r| r.words),
+        prepared.records[4].map(|r| r.words)
+    );
+    assert_eq!(prepared.named[1], Some(SetSlot::Image(7)));
+    assert_eq!(prepared.named[4], Some(SetSlot::StorageImage(17)));
+    assert_eq!(prepared.named[8], Some(SetSlot::Image(8)));
+    assert_eq!(prepared.named[9], Some(SetSlot::Image(8)));
+
+    // Unslotted views are never cached: each occurrence is tracked in `missing`.
+    let mut unslotted_plan_calls = 0usize;
+    let outcome = prepare_runs_fused(
+        &srv_heap,
+        Some(&textures),
+        &[(
+            0,
+            &[
+                Descriptor::Texture(unslotted),
+                Descriptor::Texture(unslotted),
+                Descriptor::StorageTexture(unslotted),
+            ],
+        )],
+        false,
+        0,
+        check_backing,
+        |view, desc, _p, t_desc, kind, is_storage| {
+            unslotted_plan_calls += 1;
+            let (w, h, _) = t_desc.mip_extent(desc.base_mip);
+            Ok(Planned::Texture {
+                view,
+                dimension: desc.dimension,
+                width: w,
+                height: h,
+                depth_or_layers: 1,
+                storage: is_storage || kind == UAV,
+                format_field: 0,
+            })
+        },
+        taken,
+    )
+    .ok()
+    .expect("missing slots outcome");
+    assert_eq!(unslotted_plan_calls, 3);
+    match outcome {
+        PrepareOutcome::NeedsSlots { missing, .. } => {
+            assert_eq!(missing.unique, vec![(unslotted, false), (unslotted, true)]);
+            assert_eq!(missing.entries.len(), 3);
+        }
+        _ => panic!("expected NeedsSlots"),
+    }
+
+    // Error precedence: once `first_host_err` is set, repeated cached views do
+    // not suppress a later MockHost error in the same batch.
+    let err = prepare_runs_fused(
+        &srv_heap,
+        Some(&textures),
+        &[(
+            0,
+            &[
+                Descriptor::Texture(view_a),
+                Descriptor::Texture(host_err_view),
+                Descriptor::Texture(view_a),
+                unaligned_buf,
+            ],
+        )],
+        false,
+        0,
+        check_backing,
+        |view, desc, _p, t_desc, kind, is_storage| {
+            if view == host_err_view {
+                return Err(GpuError::Unsupported("texture slot filter"));
+            }
+            let (w, h, _) = t_desc.mip_extent(desc.base_mip);
+            Ok(Planned::Texture {
+                view,
+                dimension: desc.dimension,
+                width: w,
+                height: h,
+                depth_or_layers: 1,
+                storage: is_storage || kind == UAV,
+                format_field: 0,
+            })
+        },
+        taken,
+    )
+    .err();
+    assert_eq!(
+        err,
+        Some(GpuError::InvalidArgument("buffer view alignment"))
+    );
+}
+
+#[test]
+fn prepare_runs_fused_has_non_buffer_matches_scan() {
+    use super::records::Planned;
+    use super::records_shared::{
+        fill_missing_records, names_texture_set, prepare_runs_fused, PrepareOutcome,
+    };
+    use super::textures::TextureTable;
+
+    struct SlotPayload {
+        slot: Option<u32>,
+        storage_slot: Option<u32>,
+    }
+
+    let mut textures = TextureTable::<(), SlotPayload>::new();
+    let tex_desc = TextureDesc::texture_2d(
+        8,
+        8,
+        Format::R8G8B8A8Unorm,
+        TextureUsage {
+            sampled: true,
+            unordered_access: true,
+            ..TextureUsage::NONE
+        },
+    );
+    let tex = textures.insert(tex_desc, (), 0);
+    let slotted = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: Some(3),
+            storage_slot: Some(4),
+        },
+    );
+    let unslotted = textures.insert_view(
+        TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm),
+        SlotPayload {
+            slot: None,
+            storage_slot: None,
+        },
+    );
+    let srv_heap = heap(SRV, 16, 0x1000);
+    let buf = Descriptor::Buffer(BufferView::raw(0x2000, 64));
+    let counted = Descriptor::CountedBuffer {
+        view: BufferView::raw(0x3000, 64),
+        counter_address: 0x4000,
+    };
+    let check_backing = |_: &Heap<&'static str>, _: u32, _: u32| Ok(());
+    let plan_tex = |view: TextureViewId,
+                    desc: &TextureViewDesc,
+                    _p: &SlotPayload,
+                    t_desc: &TextureDesc,
+                    kind: DescriptorKind,
+                    is_storage: bool| {
+        let (w, h, _) = t_desc.mip_extent(desc.base_mip);
+        Ok(Planned::Texture {
+            view,
+            dimension: desc.dimension,
+            width: w,
+            height: h,
+            depth_or_layers: 1,
+            storage: is_storage || kind == UAV,
+            format_field: 0,
+        })
+    };
+    let taken = |_desc: &TextureViewDesc, p: &SlotPayload, _t: &TextureDesc, storage: bool| {
+        if storage {
+            p.storage_slot.map(|s| (s, 0))
+        } else {
+            p.slot.map(|s| (s, 0))
+        }
+    };
+
+    // Buffer-only (including empty run and CountedBuffer).
+    match prepare_runs_fused(
+        &srv_heap,
+        Some(&textures),
+        &[(0, &[]), (0, &[buf, counted])],
+        false,
+        0,
+        check_backing,
+        plan_tex,
+        taken,
+    )
+    .ok()
+    .unwrap()
+    {
+        PrepareOutcome::Ready(p) => {
+            assert!(!p.has_non_buffer);
+            assert_eq!(p.has_non_buffer, names_texture_set(&p.records));
+        }
+        _ => panic!("expected Ready"),
+    }
+
+    // Sampled texture and storage texture.
+    for desc in [
+        Descriptor::Texture(slotted),
+        Descriptor::StorageTexture(slotted),
+    ] {
+        match prepare_runs_fused(
+            &srv_heap,
+            Some(&textures),
+            &[(0, &[buf, desc])],
+            false,
+            0,
+            check_backing,
+            plan_tex,
+            taken,
+        )
+        .ok()
+        .unwrap()
+        {
+            PrepareOutcome::Ready(p) => {
+                assert!(p.has_non_buffer);
+                assert_eq!(p.has_non_buffer, names_texture_set(&p.records));
+            }
+            _ => panic!("expected Ready"),
+        }
+    }
+
+    // NeedsSlots: false before fill (only buffer + None placeholders), true after.
+    match prepare_runs_fused(
+        &srv_heap,
+        Some(&textures),
+        &[(0, &[buf, Descriptor::Texture(unslotted)])],
+        false,
+        0,
+        check_backing,
+        plan_tex,
+        taken,
+    )
+    .ok()
+    .unwrap()
+    {
+        PrepareOutcome::NeedsSlots {
+            mut prepared,
+            missing,
+            tex_epoch,
+        } => {
+            assert!(!prepared.has_non_buffer);
+            assert_eq!(
+                prepared.has_non_buffer,
+                names_texture_set(&prepared.records)
+            );
+            fill_missing_records(&mut prepared, &missing, &[(15, 0)], tex_epoch, &textures, 0)
+                .unwrap();
+            assert!(prepared.has_non_buffer);
+            assert_eq!(
+                prepared.has_non_buffer,
+                names_texture_set(&prepared.records)
+            );
+        }
+        _ => panic!("expected NeedsSlots"),
+    }
+}
+
+#[test]
+fn shared_write_scratch_reuses_clears_and_trims_cleanly() {
+    use super::records_shared::{ScratchGuard, SCRATCH_MAX_RECORDS, SCRATCH_MAX_SPANS};
+
+    // First use allocates and populates all scratch vectors.
+    let ptr = {
+        let mut guard = ScratchGuard::take();
+        let s = guard.get_mut();
+        s.prepared.records.resize(64, None);
+        s.prepared.named.resize(64, Some(SetSlot::Image(1)));
+        s.prepared.spans.push((0, 0, 64));
+        s.prepared.has_non_buffer = true;
+        s.ranges.push(DescriptorRange::new(
+            gantry_host_api::handle::Id::new(0, 0),
+            0,
+            64,
+        ));
+        s.prepared.records.as_ptr()
+    };
+
+    // Subsequent use reuses the exact allocation with zero stale state.
+    {
+        let mut guard = ScratchGuard::take();
+        let s = guard.get_mut();
+        assert_eq!(s.prepared.records.as_ptr(), ptr);
+        assert!(s.prepared.records.is_empty());
+        assert!(s.prepared.named.is_empty());
+        assert!(s.prepared.spans.is_empty());
+        assert!(!s.prepared.has_non_buffer);
+        assert!(s.ranges.is_empty());
+        assert!(s.missing.is_empty());
+
+        // Re-entrant take does not panic or disturb the outer guard.
+        let mut inner = ScratchGuard::take();
+        inner.get_mut().prepared.has_non_buffer = true;
+        drop(inner);
+        assert!(!s.prepared.has_non_buffer);
+    }
+
+    // Oversized burst is trimmed back to caps on drop.
+    {
+        let mut guard = ScratchGuard::take();
+        let s = guard.get_mut();
+        s.prepared.records.resize(SCRATCH_MAX_RECORDS + 1024, None);
+        s.prepared.named.resize(SCRATCH_MAX_RECORDS + 1024, None);
+        s.prepared.spans.resize(SCRATCH_MAX_SPANS + 128, (0, 0, 0));
+        s.ranges.resize(
+            SCRATCH_MAX_SPANS + 128,
+            DescriptorRange::new(gantry_host_api::handle::Id::new(0, 0), 0, 1),
+        );
+    }
+    {
+        let mut guard = ScratchGuard::take();
+        let s = guard.get_mut();
+        assert!(s.prepared.records.is_empty());
+        assert!(s.prepared.records.capacity() <= SCRATCH_MAX_RECORDS);
+        assert!(s.prepared.named.capacity() <= SCRATCH_MAX_RECORDS);
+        assert!(s.prepared.spans.capacity() <= SCRATCH_MAX_SPANS);
+        assert!(s.ranges.capacity() <= SCRATCH_MAX_SPANS);
+    }
+}
+
+#[test]
+fn batch_set_unchanged_slot_fastpath_preserves_scrubbing() {
+    use super::scrub::{HeapMemory, Scrub};
+    use gantry_host_api::handle::DescriptorHeapTag;
+
+    let heap_id: gantry_host_api::handle::Id<DescriptorHeapTag> =
+        gantry_host_api::handle::Id::new(3, 0);
+    let mut bytes = vec![0xABu8; 4 * 32];
+    // SAFETY: `bytes` outlives `scrub` and is only written through `scrub`.
+    let mem = unsafe { HeapMemory::new(bytes.as_mut_ptr(), bytes.len() as u64, 32) };
+    let mut scrub = Scrub::default();
+
+    {
+        let mut batch = scrub.begin_heap(heap_id, Some(mem));
+        batch.set(1, Some(SetSlot::Image(12)));
+        batch.set(1, Some(SetSlot::Image(12)));
+        batch.set(1, Some(SetSlot::Image(12)));
+        batch.set(2, Some(SetSlot::StorageImage(12)));
+        batch.set(2, Some(SetSlot::StorageImage(12)));
+    }
+    let view = scrub.heap_view(heap_id);
+    assert_eq!(view.slot_of(1), Some(SetSlot::Image(12)));
+    assert_eq!(view.slot_of(2), Some(SetSlot::StorageImage(12)));
+
+    assert_eq!(scrub.scrub([SetSlot::Image(12)]), 1);
+    assert_eq!(&bytes[32..64], &[0u8; 32]);
+    assert_eq!(&bytes[64..96], &[0xABu8; 32]);
+    assert_eq!(scrub.heap_view(heap_id).slot_of(1), None);
+    assert_eq!(
+        scrub.heap_view(heap_id).slot_of(2),
+        Some(SetSlot::StorageImage(12))
+    );
+
+    assert_eq!(scrub.scrub([SetSlot::StorageImage(12)]), 1);
+    assert_eq!(&bytes[64..96], &[0u8; 32]);
+    assert_eq!(scrub.heap_view(heap_id).slot_of(2), None);
+}
