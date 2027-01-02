@@ -588,6 +588,17 @@ pub(super) fn emit_declarations(
     let storage_coord_type = |shape: ImageShape| -> Option<u32> {
         storage_coord_type(shape, u32_type, uvec2_type, vec3_type)
     };
+    let mut declared_fn_types: HashMap<Vec<u32>, u32> = HashMap::new();
+    let mut fn_type_id = |writer: &mut Writer, sig: Vec<u32>| -> u32 {
+        *declared_fn_types.entry(sig.clone()).or_insert_with(|| {
+            let id = writer.id();
+            let mut ops = Vec::with_capacity(1 + sig.len());
+            ops.push(id);
+            ops.extend_from_slice(&sig);
+            writer.op(OP_TYPE_FUNCTION, &ops);
+            id
+        })
+    };
     let mut declare_storage = |shape: ImageShape| -> Option<StorageImageIds> {
         let i = shape.index();
         let variable = storage_vars[i]?;
@@ -606,11 +617,8 @@ pub(super) fn emit_declarations(
         let element = writer.id();
         writer.op(OP_TYPE_POINTER, &[element, STORAGE_UNIFORM_CONSTANT, image]);
         let store = storage_helpers[i].map(|helper| {
-            let function_type = writer.id();
-            writer.op(
-                OP_TYPE_FUNCTION,
-                &[function_type, void, u32_type, coord_type, texel, bool_type],
-            );
+            let function_type =
+                fn_type_id(writer, vec![void, u32_type, coord_type, texel, bool_type]);
             StorageStoreIds {
                 function: helper.function,
                 function_type,
@@ -688,17 +696,6 @@ pub(super) fn emit_declarations(
     };
     let atomic64_image_ids: [Option<AtomicStorageImageIds>; ImageShape::COUNT] =
         std::array::from_fn(|i| declare_atomic64_storage(ImageShape::ALL[i]));
-    let mut declared_fn_types: HashMap<Vec<u32>, u32> = HashMap::new();
-    let mut fn_type_id = |writer: &mut Writer, sig: Vec<u32>| -> u32 {
-        *declared_fn_types.entry(sig.clone()).or_insert_with(|| {
-            let id = writer.id();
-            let mut ops = Vec::with_capacity(1 + sig.len());
-            ops.push(id);
-            ops.extend_from_slice(&sig);
-            writer.op(OP_TYPE_FUNCTION, &ops);
-            id
-        })
-    };
     let uint_storage_ids: [Option<StorageImageIds>; ImageShape::COUNT] = std::array::from_fn(|i| {
         let helper = uint_storage_helpers[i]?;
         let atomic = atomic_image_ids[i]?;
@@ -1281,8 +1278,7 @@ pub(super) fn emit_declarations(
         writer.op(OP_CONSTANT_COMPOSITE, &init_ops);
         (table_var, array_ptr, elem_ptr, init_id)
     });
-    let function_type = writer.id();
-    writer.op(OP_TYPE_FUNCTION, &[function_type, void]);
+    let function_type = fn_type_id(writer, vec![void]);
     let rodata_load_type =
         rodata_var.map(|_| fn_type_id(writer, vec![u32_type, u64_type, bool_type]));
     let rodata_load_fn = rodata_var.map(|_| writer.id());
@@ -1292,15 +1288,10 @@ pub(super) fn emit_declarations(
     let lds_store_type = lds.map(|_| fn_type_id(writer, vec![void, u32_type, u32_type, bool_type]));
     let lds_load = lds.map(|_| writer.id());
     let lds_store = lds.map(|_| writer.id());
-    // Shared OpTypeFunction `(u32, u32, bool) -> u32` across plain LDS atomics
-    // and LDS sub-dword loads to avoid duplicate OpTypeFunction declarations.
-    let mut u32_u32_u32_bool_ty: Option<u32> = None;
     let mut lds_atomic_fns: BTreeMap<LdsAtomic, (u32, u32)> = BTreeMap::new();
     let mut lds_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut lds_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
     if lds.is_some() {
-        let mut compare_type = None;
-        let mut sub_store_type = None;
         for block in &program.blocks {
             for inst in &block.insts {
                 let Some(access) = lds_access(inst.name()) else {
@@ -1309,23 +1300,12 @@ pub(super) fn emit_declarations(
                 match access.kind {
                     LdsKind::Atomic(atomic) => {
                         let ty = if atomic.compare_exchange {
-                            *compare_type.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u32_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            })
+                            fn_type_id(
+                                writer,
+                                vec![u32_type, u32_type, u32_type, u32_type, bool_type],
+                            )
                         } else {
-                            *u32_u32_u32_bool_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            })
+                            fn_type_id(writer, vec![u32_type, u32_type, u32_type, bool_type])
                         };
                         lds_atomic_fns
                             .entry(atomic)
@@ -1335,27 +1315,19 @@ pub(super) fn emit_declarations(
                         if access.store {
                             let idx = usize::from(sub.is_16bit());
                             if lds_subword_stores[idx].is_none() {
-                                let ty = *sub_store_type.get_or_insert_with(|| {
-                                    let id = writer.id();
-                                    writer.op(
-                                        OP_TYPE_FUNCTION,
-                                        &[id, void, u32_type, u32_type, u32_type, bool_type],
-                                    );
-                                    id
-                                });
+                                let ty = fn_type_id(
+                                    writer,
+                                    vec![void, u32_type, u32_type, u32_type, bool_type],
+                                );
                                 lds_subword_stores[idx] = Some((writer.id(), ty));
                             }
                         } else {
                             let idx = sub.index();
                             if lds_subword_loads[idx].is_none() {
-                                let ty = *u32_u32_u32_bool_ty.get_or_insert_with(|| {
-                                    let id = writer.id();
-                                    writer.op(
-                                        OP_TYPE_FUNCTION,
-                                        &[id, u32_type, u32_type, u32_type, bool_type],
-                                    );
-                                    id
-                                });
+                                let ty = fn_type_id(
+                                    writer,
+                                    vec![u32_type, u32_type, u32_type, bool_type],
+                                );
                                 lds_subword_loads[idx] = Some((writer.id(), ty));
                             }
                         }
@@ -1388,9 +1360,7 @@ pub(super) fn emit_declarations(
     let mut phys_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut phys_wait_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut phys_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
-    let (mut phys_atomic_plain_ty, mut phys_atomic_cmp_ty) = (None, None);
     let mut typed_fns: Option<TypedFns> = None;
-    let mut phys_sub_store_ty = None;
     let mut need_rt_load = [false; 2];
     let mut need_rt_atomic_load = [false; 2];
     let mut need_rt_load_d16 = false;
@@ -1398,7 +1368,6 @@ pub(super) fn emit_declarations(
     let (mut need_scratch_load, mut need_scratch_store) = (false, false);
     let mut scratch_subword_loads: [Option<(u32, u32)>; 4] = [None; 4];
     let mut scratch_subword_stores: [Option<(u32, u32)>; 2] = [None; 2];
-    let (mut scr_sub_load_ty, mut scr_sub_store_ty) = (None, None);
     let mut need_flush_denormal = false;
     for (bi, block) in program.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
@@ -1423,7 +1392,7 @@ pub(super) fn emit_declarations(
             mubuf_bounds |= mubuf_op(inst).is_some() || is_runtime_format(inst);
             let guard = (uses_exec && memory_guard_needed(program, inst)) || efem_entry_exec;
             if typed_access(inst).is_some() && typed_fns.is_none() {
-                typed_fns = Some(TypedFns::reserve(writer, u32_type));
+                typed_fns = Some(TypedFns::reserve(writer, u32_type, &mut fn_type_id));
             }
             if is_runtime_format(inst)
                 && let Some(op) = parse_typed_buffer(name)
@@ -1443,14 +1412,8 @@ pub(super) fn emit_declarations(
                     let subword: &[usize] = if op.comps == 1 { &[] } else { &[0, 2] };
                     for &idx in subword {
                         if sub_table[idx].is_none() {
-                            let ty = *phys_atomic_plain_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u64_type, u32_type, bool_type],
-                                );
-                                id
-                            });
+                            let ty =
+                                fn_type_id(writer, vec![u32_type, u64_type, u32_type, bool_type]);
                             sub_table[idx] = Some((writer.id(), ty));
                         }
                     }
@@ -1459,14 +1422,10 @@ pub(super) fn emit_declarations(
                     need_unaligned_wide_store = true;
                     for idx in [0usize, 1] {
                         if phys_subword_stores[idx].is_none() {
-                            let ty = *phys_sub_store_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, void, u64_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            });
+                            let ty = fn_type_id(
+                                writer,
+                                vec![void, u64_type, u32_type, u32_type, bool_type],
+                            );
                             phys_subword_stores[idx] = Some((writer.id(), ty));
                         }
                     }
@@ -1501,50 +1460,29 @@ pub(super) fn emit_declarations(
                             &mut phys_subword_loads
                         };
                         if sub_table[idx].is_none() {
-                            let ty = *phys_atomic_plain_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u64_type, u32_type, bool_type],
-                                );
-                                id
-                            });
+                            let ty =
+                                fn_type_id(writer, vec![u32_type, u64_type, u32_type, bool_type]);
                             sub_table[idx] = Some((writer.id(), ty));
                         }
                     }
                     MubufOp::StoreSubword { is_16bit } | MubufOp::StoreSubwordD16 { is_16bit } => {
                         let idx = usize::from(is_16bit);
                         if phys_subword_stores[idx].is_none() {
-                            let ty = *phys_sub_store_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, void, u64_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            });
+                            let ty = fn_type_id(
+                                writer,
+                                vec![void, u64_type, u32_type, u32_type, bool_type],
+                            );
                             phys_subword_stores[idx] = Some((writer.id(), ty));
                         }
                     }
                     MubufOp::Atomic(spec) => {
                         let ty = if spec.compare_exchange {
-                            *phys_atomic_cmp_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u64_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            })
+                            fn_type_id(
+                                writer,
+                                vec![u32_type, u64_type, u32_type, u32_type, bool_type],
+                            )
                         } else {
-                            *phys_atomic_plain_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u64_type, u32_type, bool_type],
-                                );
-                                id
-                            })
+                            fn_type_id(writer, vec![u32_type, u64_type, u32_type, bool_type])
                         };
                         phys_atomic_fns
                             .entry(spec)
@@ -1576,50 +1514,29 @@ pub(super) fn emit_declarations(
                             &mut phys_subword_loads
                         };
                         if sub_table[idx].is_none() {
-                            let ty = *phys_atomic_plain_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u64_type, u32_type, bool_type],
-                                );
-                                id
-                            });
+                            let ty =
+                                fn_type_id(writer, vec![u32_type, u64_type, u32_type, bool_type]);
                             sub_table[idx] = Some((writer.id(), ty));
                         }
                     }
                     GlobalOp::StoreSubword { is_16bit } => {
                         let idx = usize::from(is_16bit);
                         if phys_subword_stores[idx].is_none() {
-                            let ty = *phys_sub_store_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, void, u64_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            });
+                            let ty = fn_type_id(
+                                writer,
+                                vec![void, u64_type, u32_type, u32_type, bool_type],
+                            );
                             phys_subword_stores[idx] = Some((writer.id(), ty));
                         }
                     }
                     GlobalOp::Atomic(spec) => {
                         let ty = if spec.compare_exchange {
-                            *phys_atomic_cmp_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u64_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            })
+                            fn_type_id(
+                                writer,
+                                vec![u32_type, u64_type, u32_type, u32_type, bool_type],
+                            )
                         } else {
-                            *phys_atomic_plain_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, u64_type, u32_type, bool_type],
-                                );
-                                id
-                            })
+                            fn_type_id(writer, vec![u32_type, u64_type, u32_type, bool_type])
                         };
                         phys_atomic_fns
                             .entry(spec)
@@ -1634,28 +1551,20 @@ pub(super) fn emit_declarations(
                     ScratchOp::LoadSubword(kind) => {
                         let idx = kind.index();
                         if scratch_subword_loads[idx].is_none() {
-                            let ty = *scr_sub_load_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, u32_type, arr_ptr, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            });
+                            let ty = fn_type_id(
+                                writer,
+                                vec![u32_type, arr_ptr, u32_type, u32_type, bool_type],
+                            );
                             scratch_subword_loads[idx] = Some((writer.id(), ty));
                         }
                     }
                     ScratchOp::StoreSubword { is_16bit } => {
                         let idx = usize::from(is_16bit);
                         if scratch_subword_stores[idx].is_none() {
-                            let ty = *scr_sub_store_ty.get_or_insert_with(|| {
-                                let id = writer.id();
-                                writer.op(
-                                    OP_TYPE_FUNCTION,
-                                    &[id, void, arr_ptr, u32_type, u32_type, u32_type, bool_type],
-                                );
-                                id
-                            });
+                            let ty = fn_type_id(
+                                writer,
+                                vec![void, arr_ptr, u32_type, u32_type, u32_type, bool_type],
+                            );
                             scratch_subword_stores[idx] = Some((writer.id(), ty));
                         }
                     }
@@ -1691,59 +1600,33 @@ pub(super) fn emit_declarations(
     let unaligned_wide_store_fn = need_unaligned_wide_store.then(|| writer.id());
     let scratch_load_type = need_scratch_load.then(|| {
         let arr_ptr = scratch_array_ptr.expect("scratch array ptr");
-        let id = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[id, u32_type, arr_ptr, u32_type, bool_type],
-        );
-        id
+        fn_type_id(writer, vec![u32_type, arr_ptr, u32_type, bool_type])
     });
     let scratch_store_type = need_scratch_store.then(|| {
         let arr_ptr = scratch_array_ptr.expect("scratch array ptr");
-        let id = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[id, void, arr_ptr, u32_type, u32_type, bool_type],
-        );
-        id
+        fn_type_id(writer, vec![void, arr_ptr, u32_type, u32_type, bool_type])
     });
     let scratch_load_fn = need_scratch_load.then(|| writer.id());
     let scratch_store_fn = need_scratch_store.then(|| writer.id());
-    let buffer_load_type = if buffer_load || buffer_atomic_load {
-        let id = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[id, u32_type, u64_type, u64_type, u64_type],
-        );
-        Some(id)
-    } else {
-        None
-    };
+    let buffer_load_type = (buffer_load || buffer_atomic_load)
+        .then(|| fn_type_id(writer, vec![u32_type, u64_type, u64_type, u64_type]));
     let buffer_load_fn = buffer_load.then(|| writer.id());
     let buffer_atomic_load_fn = buffer_atomic_load.then(|| writer.id());
     let smem_load_x4_type = need_smem_load_x4.then(|| {
         let u4 = uvec4_type.expect("uvec4 for smem_load_x4");
-        let id = writer.id();
-        writer.op(OP_TYPE_FUNCTION, &[id, u4, u64_type]);
-        id
+        fn_type_id(writer, vec![u4, u64_type])
     });
     let smem_load_x4_fn = need_smem_load_x4.then(|| writer.id());
     let need_guard = alu::guarded_transcendentals(program, stage, &setup.scalar_const_u32);
     // One `f32 -> f32` type: a module may not declare it twice.
-    let unary_f32_type = (need_flush_denormal || need_guard.contains(&true)).then(|| {
-        let id = writer.id();
-        writer.op(OP_TYPE_FUNCTION, &[id, f32_type, f32_type]);
-        id
-    });
+    let unary_f32_type = (need_flush_denormal || need_guard.contains(&true))
+        .then(|| fn_type_id(writer, vec![f32_type, f32_type]));
     let flush_denormal_type = unary_f32_type.filter(|_| need_flush_denormal);
     let flush_denormal_fn = need_flush_denormal.then(|| writer.id());
     let transcendental_type = unary_f32_type.filter(|_| need_guard.contains(&true));
     let transcendental_fns = need_guard.map(|needed| needed.then(|| writer.id()));
-    let legacy_mul_type = need_legacy_mul.then(|| {
-        let id = writer.id();
-        writer.op(OP_TYPE_FUNCTION, &[id, f32_type, f32_type, f32_type]);
-        id
-    });
+    let legacy_mul_type =
+        need_legacy_mul.then(|| fn_type_id(writer, vec![f32_type, f32_type, f32_type]));
     let legacy_mul_fn = need_legacy_mul.then(|| writer.id());
     let mut rfl_standard = 0usize;
     let mut rfl_helper_off_no_exec = 0usize;
@@ -1803,37 +1686,29 @@ pub(super) fn emit_declarations(
             .then(|| (writer.id(), rfl_two_arg_ty.expect("rfl 2-arg ty"))),
     };
     let mubuf_byte_off_type = mubuf_byte_off.then(|| {
-        let id = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[
-                id, u64_type, u32_type, u64_type, u64_type, u64_type, bool_type,
-            ],
-        );
-        id
+        fn_type_id(
+            writer,
+            vec![u64_type, u32_type, u64_type, u64_type, u64_type, bool_type],
+        )
     });
     let mubuf_byte_off_fn = mubuf_byte_off.then(|| writer.id());
     let mubuf_bounds_type = mubuf_bounds.then(|| {
-        let id = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[
-                id, bool_type, u32_type, u32_type, u32_type, u64_type, u64_type, u64_type,
-                u64_type, u64_type, u64_type, u64_type,
+        fn_type_id(
+            writer,
+            vec![
+                bool_type, u32_type, u32_type, u32_type, u64_type, u64_type, u64_type, u64_type,
+                u64_type, u64_type, u64_type,
             ],
-        );
-        id
+        )
     });
     let mubuf_bounds_fn = mubuf_bounds.then(|| writer.id());
     let heap_load_dword_type = (heap_load_dword || heap_atomic_load_dword).then(|| {
-        let id = writer.id();
-        writer.op(
-            OP_TYPE_FUNCTION,
-            &[
-                id, u32_type, u64_type, u64_type, u64_type, bool_type, u64_type, bool_type,
+        fn_type_id(
+            writer,
+            vec![
+                u32_type, u64_type, u64_type, u64_type, bool_type, u64_type, bool_type,
             ],
-        );
-        id
+        )
     });
     let heap_load_dword_fn = heap_load_dword.then(|| writer.id());
     let heap_atomic_load_dword_fn = heap_atomic_load_dword.then(|| writer.id());
@@ -1842,25 +1717,10 @@ pub(super) fn emit_declarations(
     // are a single per-invocation boolean computed by the caller. The load
     // reads only inside the guarded block and returns 0 outside it; the store
     // drops the write there.
-    let guarded_load_type = if guarded_load || guarded_atomic_load || global_atomic_load {
-        Some(match rodata_load_type {
-            Some(ty) => ty,
-            None => {
-                let id = writer.id();
-                writer.op(OP_TYPE_FUNCTION, &[id, u32_type, u64_type, bool_type]);
-                id
-            }
-        })
-    } else {
-        None
-    };
-    let guarded_store_type = if guarded_store {
-        let id = writer.id();
-        writer.op(OP_TYPE_FUNCTION, &[id, void, u64_type, u32_type, bool_type]);
-        Some(id)
-    } else {
-        None
-    };
+    let guarded_load_type = (guarded_load || guarded_atomic_load || global_atomic_load)
+        .then(|| fn_type_id(writer, vec![u32_type, u64_type, bool_type]));
+    let guarded_store_type =
+        guarded_store.then(|| fn_type_id(writer, vec![void, u64_type, u32_type, bool_type]));
     let guarded_load_fn = guarded_load.then(|| writer.id());
     let guarded_atomic_load_fn = guarded_atomic_load.then(|| writer.id());
     let global_atomic_load_fn = global_atomic_load.then(|| writer.id());
@@ -1899,14 +1759,7 @@ pub(super) fn emit_declarations(
         phys_atomic_fns
             .entry(spec)
             .or_insert_with(|| {
-                let ty = *phys_atomic_plain_ty.get_or_insert_with(|| {
-                    let id = writer.id();
-                    writer.op(
-                        OP_TYPE_FUNCTION,
-                        &[id, u32_type, u64_type, u32_type, bool_type],
-                    );
-                    id
-                });
+                let ty = fn_type_id(writer, vec![u32_type, u64_type, u32_type, bool_type]);
                 (writer.id(), ty)
             })
             .0
@@ -1934,69 +1787,20 @@ pub(super) fn emit_declarations(
             OP_TYPE_STRUCT,
             &[result_struct, u32_type, u32_type, u32_type, u32_type],
         );
-        let function_type = writer.id();
-        if bvh_sample_state.is_some() {
-            // As the telemetry shape, plus the instruction offset.
-            let mut types = vec![function_type, result_struct, u64_type];
-            types.extend([u32_type; 14]);
-            types.extend([bool_type, u64_type, u32_type]);
-            writer.op(OP_TYPE_FUNCTION, &types);
-        } else if bvh_telem_add_fn.is_some() {
-            writer.op(
-                OP_TYPE_FUNCTION,
-                &[
-                    function_type,
-                    result_struct,
-                    u64_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    bool_type,
-                    u64_type,
-                ],
-            );
-        } else {
-            writer.op(
-                OP_TYPE_FUNCTION,
-                &[
-                    function_type,
-                    result_struct,
-                    u64_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    u32_type,
-                    bool_type,
-                ],
-            );
-        }
+        let function_type = {
+            let mut sig = vec![result_struct, u64_type];
+            sig.extend([u32_type; 14]);
+            sig.push(bool_type);
+            if bvh_sample_state.is_some() {
+                // As the telemetry shape, plus the instruction offset.
+                sig.extend([u64_type, u32_type]);
+            } else if bvh_telem_add_fn.is_some() {
+                sig.push(u64_type);
+            }
+            fn_type_id(writer, sig)
+        };
         let va_hook = bvh_va_hook_fn.map(|function| {
-            let va_hook_ty = writer.id();
-            writer.op(
-                OP_TYPE_FUNCTION,
-                &[va_hook_ty, u64_type, u64_type, u32_type],
-            );
+            let va_hook_ty = fn_type_id(writer, vec![u64_type, u64_type, u32_type]);
             bvh::BvhVaHookIds {
                 function,
                 function_type: va_hook_ty,
@@ -2004,15 +1808,14 @@ pub(super) fn emit_declarations(
         });
         let samples = bvh_sample_state.zip(bvh_ray_samples).map(
             |((_, state), (sample_offset, shader_tag))| {
-                let sample_type = writer.id();
-                let mut types = vec![sample_type, void];
-                types.extend(bvh::bvh_sample_parameter_types(
+                let mut sig = vec![void];
+                sig.extend(bvh::bvh_sample_parameter_types(
                     u32_type,
                     u64_type,
                     bool_type,
                     result_struct,
                 ));
-                writer.op(OP_TYPE_FUNCTION, &types);
+                let sample_type = fn_type_id(writer, sig);
                 bvh::BvhSampleIds {
                     function: writer.id(),
                     function_type: sample_type,

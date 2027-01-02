@@ -41,16 +41,15 @@ pub(super) struct TypedFns {
 
 impl TypedFns {
     /// Reserve the ids and write the two function types.
-    pub(super) fn reserve(writer: &mut Writer, u32_type: u32) -> Self {
+    pub(super) fn reserve(
+        writer: &mut Writer,
+        u32_type: u32,
+        fn_type_id: &mut impl FnMut(&mut Writer, Vec<u32>) -> u32,
+    ) -> Self {
         // decode(dword 0..3, class, bits, shift, dword index) -> u32
-        let decode_type = writer.id();
-        let mut operands = vec![decode_type, u32_type];
-        operands.extend([u32_type; 8]);
-        writer.op(OP_TYPE_FUNCTION, &operands);
+        let decode_type = fn_type_id(writer, vec![u32_type; 9]);
         // encode(source, class, bits) -> u32
-        let encode_type = writer.id();
-        let operands = [encode_type, u32_type, u32_type, u32_type, u32_type];
-        writer.op(OP_TYPE_FUNCTION, &operands);
+        let encode_type = fn_type_id(writer, vec![u32_type; 4]);
         TypedFns {
             decode: writer.id(),
             decode_type,

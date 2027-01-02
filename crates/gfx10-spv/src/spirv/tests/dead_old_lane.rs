@@ -1215,8 +1215,8 @@ fn cross_block_three_overwrite_nested_forwarding_shapes() {
     let (m_a, mem_a) = emit_and_run_cs("dead_old_xblk_3ow_shape_a", &shape_a, false, &[0]);
     assert_eq!(
         count_op(&m_a.words, OP_SELECT),
-        1,
-        "shape (a): A_val and B_first must both elide, leaving only B_keep's OpSelect"
+        2,
+        "shape (a): B_first elides while A_val and B_keep keep OpSelect to prevent cross-block old_override"
     );
     for lane in 0..32u32 {
         let want = if lane < 20 { 40 } else { 10 };
@@ -1270,6 +1270,87 @@ fn cross_block_three_overwrite_nested_forwarding_shapes() {
             mem_b.get(&(OUT + u64::from(lane * 4))).copied(),
             Some(want),
             "shape (b) lane {lane}"
+        );
+    }
+}
+
+#[test]
+fn cross_block_old_override_in_ladder_preserves_dominance() {
+    // Structurized ladder: B0 -> {B1, B3}, B1 -> {B2, B3}, B2 -> {B3, B4}.
+    // B0 (ancestor A) defines old_A (v1 = 10) and V0 (v1 = 20 under M_A = lane < 12).
+    // B1 (descendant B) defines V1 (v1 = 30 under M_B = lane < 8) and a kept
+    // overwrite v1 = 40 under M_keep = lane < 20 (where M_B ⊆ M_A ⊆ M_keep).
+    // Because old_reqs originated in B1 != B0, dead_old_lane MUST NOT elide V0
+    // in B0, preventing B1's old_override from referencing unlifted old_A across
+    // the ladder step merge.
+    let mut words = vec![
+        0x3408_0082,              // 0: B0: v4 = v0 << 2
+        vop1(0x01, 1, 0x80 + 10), // 1: v1 = 10 (old_A)
+        vopc(0xC4, 0x80 + 20, 0), // 2: vcc = lane < 20
+        sop1(0x24, 12, VCC_LO),   // 3: M_keep = lane < 20, saved12 = all-active
+        vopc(0xC4, 0x80 + 12, 0), // 4: vcc = lane < 12
+        sop1(0x24, 14, VCC_LO),   // 5: M_A = lane < 12, saved14 = M_keep
+        vop1(0x01, 1, 0x80 + 20), // 6: V0 = 20 under M_A (MUST NOT elide!)
+        sopc(0x00, 2, 0x80),      // 7: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(13),       // 8: -> B3 (word 22)
+        // B1 (word 9): strictly dominated by B0; exits to B2 (16) or B3 (22)
+        vopc(0xC4, 0x80 + 8, 0),  // 9: vcc = lane < 8
+        sop1(0x24, 16, VCC_LO),   // 10: M_B = lane < 8, saved16 = M_A
+        vop1(0x01, 1, 0x80 + 30), // 11: V1 = 30 under M_B (elides, overrides to V0)
+        sop1(0x04, EXEC_LO, 14),  // 12: restore M_keep
+        vop1(0x01, 1, 0x80 + 40), // 13: kept overwrite = 40 under M_keep
+        sopc(0x00, 3, 0x80),      // 14: s_cmp_eq_u32 s3, 0
+        s_cbranch_scc0(6),        // 15: -> B3 (word 22)
+        // B2 (word 16): extra ladder exit
+        sop1(0x04, EXEC_LO, 12),  // 16: restore all-active
+        vop1(0x01, 2, 0x80 + 55), // 17: v2 = 55
+    ];
+    words.extend(global_store(4, 2, 0)); // 18..19
+    words.push(s_branch(3)); // 20: -> B4 (word 24)
+    words.push(S_ENDPGM); // 21: padding (unreachable)
+    // B3 (word 22): restore all-active, store v1
+    words.push(sop1(0x04, EXEC_LO, 12)); // 22
+    words.extend(global_store(4, 1, 0)); // 23..24
+    // B4 (word 25)
+    words.push(S_ENDPGM);
+    // Fix exact branch offsets for B0->B3 (22 - 8 - 1 = 13), B1->B3 (22 - 15 - 1 = 6),
+    // and B2->B4 (25 - 20 - 1 = 4).
+    words[8] = s_cbranch_scc0(13);
+    words[15] = s_cbranch_scc0(6);
+    words[20] = s_branch(4);
+
+    let program = build(&words, false);
+    let plan = crate::cfg::plan(&program).expect("plan ladder");
+    assert!(
+        !plan.ladders.is_empty(),
+        "test CFG must exercise a structurized ladder, got {plan:?}"
+    );
+    let io = compute_io(&program);
+    let module = emit_compute(&program, &io, 4, [32, 1, 1]).expect("emit ladder");
+    validate_vulkan_spirv("dead_old_ladder_dominance", &module.words);
+
+    // s2=0 enters B1, s3=1 makes s_cmp_eq_u32 s3, 0 -> scc=0 so s_cbranch_scc0
+    // branches to B3: v1 = 40 for lane < 20, 10 for >= 20.
+    let mut mem = BTreeMap::new();
+    eval_spirv_wave(&module.words, &[OUT as u32, 0, 0, 1], 32, &mut mem);
+    for lane in 0..32u32 {
+        let want = if lane < 20 { 40 } else { 10 };
+        assert_eq!(
+            mem.get(&(OUT + u64::from(lane * 4))).copied(),
+            Some(want),
+            "ladder lane {lane}"
+        );
+    }
+    // And verify the skipped path s2=1 goes straight from B0 to B3 with V0
+    // intact (20 for lane < 12, 10 for >= 12).
+    let mut mem_skip = BTreeMap::new();
+    eval_spirv_wave(&module.words, &[OUT as u32, 0, 1, 0], 32, &mut mem_skip);
+    for lane in 0..32u32 {
+        let want = if lane < 12 { 20 } else { 10 };
+        assert_eq!(
+            mem_skip.get(&(OUT + u64::from(lane * 4))).copied(),
+            Some(want),
+            "ladder skip lane {lane}"
         );
     }
 }
