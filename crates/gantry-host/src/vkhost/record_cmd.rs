@@ -17,7 +17,7 @@ use gantry_host_api::{GpuError, GpuResult};
 use super::a8;
 use super::call_marks;
 use super::commands::{
-    check_barriers_with_separate, check_copy, check_fill_buffer, Checked, List, ListState, Retired,
+    check_barriers_with_separate, check_copy, check_fill_buffer, Checked, ListState, Retired,
     SignalPath, Used, WRONG_KIND,
 };
 use super::device::vk_error;
@@ -134,14 +134,7 @@ impl VkHost {
         kind: CommandListKind,
     ) -> GpuResult<CommandListId> {
         // A new list holds nothing: it takes a shared pool when it begins.
-        let entry = Arc::new(Mutex::new(VkListEntry {
-            list: List::new(VkList::default(), kind),
-            staging: Vec::new(),
-            destroyed: false,
-            call_marks: None,
-            last_bound_graphics_vk: None,
-            last_bound_compute_vk: None,
-        }));
+        let entry = Arc::new(Mutex::new(VkListEntry::new(kind)));
         Ok(self.lists_write().insert(entry))
     }
 
@@ -192,8 +185,7 @@ impl VkHost {
             return Err(self.map_vk_error("begin_command_list", err));
         }
         entry.list.begun(vk_list);
-        entry.last_bound_graphics_vk = None;
-        entry.last_bound_compute_vk = None;
+        entry.clear_cached_vk_state();
         if let Some(old) = entry.call_marks.take() {
             self.call_marks.discard(old);
         }
@@ -250,8 +242,7 @@ impl VkHost {
         }
         self.drop_vk_list(&mut entry.list);
         entry.list.reset();
-        entry.last_bound_graphics_vk = None;
-        entry.last_bound_compute_vk = None;
+        entry.clear_cached_vk_state();
         // The discarded recording was never submitted.
         let stale = std::mem::take(&mut entry.staging);
         drop(entry);
@@ -970,8 +961,7 @@ impl VkHost {
             let vk_list = std::mem::take(&mut guard.list.payload);
             self.finish_vk_list(vk_list, value);
             guard.list.mark_submitted(value);
-            guard.last_bound_graphics_vk = None;
-            guard.last_bound_compute_vk = None;
+            guard.clear_cached_vk_state();
         }
         drop(guards);
         drop(wait_hint);

@@ -1153,3 +1153,119 @@ fn pool_with_many_finished_buffers_resets_even_with_leftover_spare() {
     assert_eq!(fake.released(), 0);
     assert_eq!(fake.buffers_of(pool), total);
 }
+
+#[test]
+fn has_retired_distinguishes_draining_from_retired_pools() {
+    let (fake, shared) = shared();
+    assert!(!shared.has_waiting());
+    assert!(!shared.has_retired());
+    assert_eq!(shared.min_waiting_value(), u64::MAX);
+
+    // Draining-only pool sets `has_waiting()` but NOT `has_retired()`.
+    let draining = recorded(&fake, &shared, COPY, POOL_DRAIN_BYTES);
+    let drain_val = fake.submit(&shared, &draining);
+    assert!(shared.has_waiting());
+    assert!(!shared.has_retired());
+    assert_eq!(shared.min_waiting_value(), drain_val);
+
+    // `reclaim` below `drain_val` short-circuits lock-free without dropping the pool.
+    shared.reclaim(&fake, drain_val - 1);
+    assert!(shared.has_waiting());
+    assert!(!shared.has_retired());
+    assert_eq!(stats(&shared).command_pools_in_flight, 1);
+
+    // Retiring a pool sets `has_retired()` and keeps `min_waiting_value` accurate.
+    let retired = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES);
+    assert!(shared.has_retired());
+    assert_eq!(shared.min_waiting_value(), drain_val);
+
+    let retired_val = fake.submit(&shared, &retired);
+    assert!(retired_val > drain_val);
+    assert_eq!(shared.min_waiting_value(), drain_val);
+
+    // Once `completed` covers `drain_val`, the draining pool settles and
+    // `min_waiting_value` advances to `retired_val`.
+    fake.complete(drain_val);
+    shared.reclaim(&fake, drain_val);
+    assert!(shared.has_retired());
+    assert_eq!(shared.min_waiting_value(), retired_val);
+    assert_eq!(fake.pool_count(), 2);
+
+    // `reclaim` below `retired_val` leaves the retired pool intact.
+    shared.reclaim(&fake, retired_val - 1);
+    assert!(shared.has_retired());
+    assert_eq!(fake.pool_count(), 2);
+
+    // Once `completed` reaches `retired_val`, the retired pool destroys immediately.
+    fake.complete(retired_val);
+    shared.reclaim(&fake, retired_val);
+    assert!(!shared.has_retired());
+    assert!(!shared.has_waiting());
+    assert_eq!(shared.min_waiting_value(), u64::MAX);
+    assert_eq!(fake.pool_count(), 1);
+}
+
+#[test]
+fn retired_pool_reclaims_immediately_when_last_buffer_finishes() {
+    let (fake, shared) = shared();
+    let first = recorded(&fake, &shared, COPY, 1024);
+    let second = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES);
+    assert_eq!(first.pool, second.pool);
+    assert!(shared.has_retired());
+    // Neither buffer has finished yet, so `min_waiting_value` is `u64::MAX`.
+    assert_eq!(shared.min_waiting_value(), u64::MAX);
+
+    let v1 = fake.submit(&shared, &first);
+    // `second` is still held/unsubmitted, so the pool is still not ready.
+    assert_eq!(shared.min_waiting_value(), u64::MAX);
+
+    // Finishing the last buffer updates `min_waiting_value` to `max(v1, v2)`.
+    let v2 = fake.submit(&shared, &second);
+    let expected = v1.max(v2);
+    assert_eq!(shared.min_waiting_value(), expected);
+    assert!(shared.has_retired());
+
+    shared.reclaim(&fake, expected - 1);
+    assert_eq!(fake.pool_count(), 1);
+
+    fake.complete(expected);
+    shared.reclaim(&fake, expected);
+    assert_eq!(fake.pool_count(), 0);
+    assert!(!shared.has_retired());
+    assert!(!shared.has_waiting());
+    assert_eq!(shared.min_waiting_value(), u64::MAX);
+}
+
+#[test]
+fn retired_pool_with_unsubmitted_buffers_has_min_value_zero() {
+    let (fake, shared) = shared();
+    let long = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES);
+    assert!(shared.has_retired());
+    assert_eq!(shared.min_waiting_value(), u64::MAX);
+
+    fake.abandon(&shared, &long);
+    assert_eq!(shared.min_waiting_value(), 0);
+
+    shared.reclaim(&fake, 0);
+    assert_eq!(fake.pool_count(), 0);
+    assert!(!shared.has_retired());
+    assert!(!shared.has_waiting());
+}
+
+#[test]
+fn reclaim_skips_lock_when_completed_below_min_waiting_value() {
+    let (fake, shared) = shared();
+    let first = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES);
+    let v1 = fake.submit(&shared, &first);
+    assert_eq!(shared.min_waiting_value(), v1);
+
+    // Holding `shared.set` proves `reclaim` returns before touching the mutex.
+    let guard = shared.lock();
+    shared.reclaim(&fake, v1 - 1);
+    drop(guard);
+    assert_eq!(fake.pool_count(), 1);
+
+    fake.complete(v1);
+    shared.reclaim(&fake, v1);
+    assert_eq!(fake.pool_count(), 0);
+}

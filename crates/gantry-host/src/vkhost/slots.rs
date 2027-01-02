@@ -11,14 +11,14 @@ use gantry_host_api::resource::{Format, TextureDesc, TextureViewDimension};
 use gantry_host_api::{GpuError, GpuResult};
 
 use super::heaps::check_texture_view_mock;
-use super::pipelines::{TextureSet, TextureSetBinder, VkPipeline};
+use super::pipelines::TextureSet;
 use super::records::ViewRecordShape;
-use super::roots::{self, check_sampler_for_device, Roots, SetSlot};
+use super::roots::{check_sampler_for_device, SetSlot};
 use super::textures::{
     a8_path, check_image_slot, check_storage_image_slot, view_vk_format, TextureTable,
     FALLBACK_SLOT_SWIZZLE,
 };
-use super::{write_set, SignaturePayload, VkHost, VkTexture, VkView};
+use super::{write_set, VkHost, VkTexture, VkView};
 use crate::texture;
 
 impl VkHost {
@@ -449,29 +449,5 @@ impl VkHost {
         if set.has_retired() {
             self.note_other_retired(completed.saturating_add(1));
         }
-    }
-
-    /// The lock-free binder and bound pipeline layout when a checked draw or
-    /// dispatch reads RFC 0005's set, resolved before anything is recorded.
-    pub(super) fn set_binding(
-        &self,
-        reads: bool,
-        roots: &Roots<SignaturePayload, VkPipeline>,
-        bound: Option<&roots::Bound>,
-    ) -> GpuResult<Option<(&TextureSetBinder, vk::PipelineLayout)>> {
-        if !reads {
-            return Ok(None);
-        }
-        // A pipeline that declares the set exists only where the set does,
-        // and the check that returned `reads` resolved the bound pipeline.
-        let binder = self
-            .texture_binder
-            .as_ref()
-            .ok_or(GpuError::Unsupported("texture binding features"))?;
-        let bound = bound.ok_or(GpuError::InvalidHandle)?;
-        Ok(Some((
-            binder,
-            roots.pipeline(bound.pipeline)?.payload.layout,
-        )))
     }
 }

@@ -374,6 +374,91 @@ struct VkListEntry {
     /// Last `vk::Pipeline` bound at `VK_PIPELINE_BIND_POINT_COMPUTE` during
     /// the current recording (invalidated across internal helper dispatches).
     last_bound_compute_vk: Option<vk::Pipeline>,
+    /// Whether the global RFC 0005 descriptor buffer has been bound on this
+    /// command buffer (`vkCmdBindDescriptorBuffersEXT`).
+    descriptor_buffer_bound: bool,
+    /// Layout with which RFC 0005 set 0 is currently bound on `GRAPHICS`.
+    graphics_set_layout: Option<vk::PipelineLayout>,
+    /// Layout with which RFC 0005 set 0 is currently bound on `COMPUTE`.
+    compute_set_layout: Option<vk::PipelineLayout>,
+    /// Last dynamic stencil reference emitted on this command buffer.
+    last_stencil_ref: Option<u32>,
+    /// Last dynamic depth bounds `(min.to_bits(), max.to_bits())` emitted.
+    last_depth_bounds: Option<(u32, u32)>,
+    /// Last dynamic blend constants (`f32::to_bits`) emitted.
+    last_blend_constants: Option<[u32; 4]>,
+    /// Last index buffer binding emitted on this command buffer.
+    last_index_buffer: Option<(vk::Buffer, u64, vk::IndexType)>,
+}
+
+impl VkListEntry {
+    fn new(kind: CommandListKind) -> Self {
+        Self {
+            list: List::new(VkList::default(), kind),
+            staging: Vec::new(),
+            destroyed: false,
+            call_marks: None,
+            last_bound_graphics_vk: None,
+            last_bound_compute_vk: None,
+            descriptor_buffer_bound: false,
+            graphics_set_layout: None,
+            compute_set_layout: None,
+            last_stencil_ref: None,
+            last_depth_bounds: None,
+            last_blend_constants: None,
+            last_index_buffer: None,
+        }
+    }
+
+    fn clear_cached_vk_state(&mut self) {
+        self.last_bound_graphics_vk = None;
+        self.last_bound_compute_vk = None;
+        self.descriptor_buffer_bound = false;
+        self.graphics_set_layout = None;
+        self.compute_set_layout = None;
+        self.last_stencil_ref = None;
+        self.last_depth_bounds = None;
+        self.last_blend_constants = None;
+        self.last_index_buffer = None;
+    }
+
+    /// Record that `vkCmdPushConstants` was called with `layout`. Per Vulkan's
+    /// pipeline-layout compatibility rules, pushing with an incompatible layout
+    /// disturbs set 0 bindings on both graphics and compute bind points.
+    fn note_pushed_layout(&mut self, layout: vk::PipelineLayout) {
+        if self.graphics_set_layout != Some(layout) {
+            self.graphics_set_layout = None;
+        }
+        if self.compute_set_layout != Some(layout) {
+            self.compute_set_layout = None;
+        }
+    }
+
+    fn bind_texture_set_cached(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        binder: &TextureSetBinder,
+        layout: vk::PipelineLayout,
+    ) {
+        let slot = match bind_point {
+            vk::PipelineBindPoint::GRAPHICS => &mut self.graphics_set_layout,
+            vk::PipelineBindPoint::COMPUTE => &mut self.compute_set_layout,
+            _ => unreachable!("only graphics and compute bind points are used"),
+        };
+        if *slot == Some(layout) {
+            return;
+        }
+        binder.bind_cached(
+            device,
+            cmd,
+            bind_point,
+            layout,
+            &mut self.descriptor_buffer_bound,
+        );
+        *slot = Some(layout);
+    }
 }
 
 impl VkView {

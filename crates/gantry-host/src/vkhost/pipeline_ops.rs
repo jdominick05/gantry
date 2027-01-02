@@ -211,6 +211,11 @@ impl VkHost {
         let pipe_entry = roots.pipeline(pipeline)?;
         let (vk_pipeline, vk_layout) = (pipe_entry.payload.pipeline, pipe_entry.payload.layout);
         let (signature, layout) = (pipe_entry.signature, pipe_entry.layout.clone());
+        let (gfx_stencil, gfx_depth_bounds, gfx_blend_constants) = (
+            pipe_entry.payload.stencil,
+            pipe_entry.payload.depth_bounds,
+            pipe_entry.payload.blend_constants,
+        );
         // A destroyed signature cannot be bound: the root bindings check
         // against it, and its S# table is gone.
         let sampler_table = roots.signatures.get(signature)?.sampler_table;
@@ -221,25 +226,51 @@ impl VkHost {
         if *last_vk != Some(vk_pipeline) {
             unsafe { device.cmd_bind_pipeline(vk_list.cmd, bind_point, vk_pipeline) };
             *last_vk = Some(vk_pipeline);
+            let set_layout = match side {
+                ActiveRoot::Graphics => &mut entry.graphics_set_layout,
+                ActiveRoot::Compute => &mut entry.compute_set_layout,
+            };
+            if *set_layout != Some(vk_layout) {
+                *set_layout = None;
+            }
+            if side == ActiveRoot::Graphics {
+                if !gfx_stencil {
+                    entry.last_stencil_ref = None;
+                }
+                if !gfx_depth_bounds {
+                    entry.last_depth_bounds = None;
+                }
+                if !gfx_blend_constants {
+                    entry.last_blend_constants = None;
+                }
+            }
         }
         let was_pushed = entry.list.pushed_root == Some(side);
-        let root = entry.list.root_for_mut(side);
-        let sig_changed = root
-            .bound
-            .as_ref()
-            .is_none_or(|bound| bound.signature != signature);
-        let prev_heaps = root.bound.as_ref().map(|bound| bound.heaps);
-        let written = root.bind(pipeline, signature, layout, sampler_table);
-        let heaps_changed = prev_heaps != Some(root.heaps);
-        if sig_changed || !was_pushed || heaps_changed {
-            push(
-                device,
-                vk_list.cmd,
-                vk_layout,
-                self.context.features.pipeline_stages(),
-                0,
-                &root.shadow[written],
-            );
+        let pushed = {
+            let root = entry.list.root_for_mut(side);
+            let sig_changed = root
+                .bound
+                .as_ref()
+                .is_none_or(|bound| bound.signature != signature);
+            let prev_heaps = root.bound.as_ref().map(|bound| bound.heaps);
+            let written = root.bind(pipeline, signature, layout, sampler_table);
+            let heaps_changed = prev_heaps != Some(root.heaps);
+            if sig_changed || !was_pushed || heaps_changed {
+                push(
+                    device,
+                    vk_list.cmd,
+                    vk_layout,
+                    self.context.features.pipeline_stages(),
+                    0,
+                    &root.shadow[written],
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if pushed {
+            entry.note_pushed_layout(vk_layout);
         }
         entry.list.active_root = Some(side);
         entry.list.pushed_root = Some(side);
@@ -296,6 +327,7 @@ impl VkHost {
             );
             entry.list.pushed_root = Some(side);
         }
+        entry.note_pushed_layout(layout);
         entry.list.note_recorded_bytes(CMD_PUSH_BYTES);
         Ok(())
     }
