@@ -36,6 +36,8 @@ enum HeldBlocks<'a> {
     Empty,
     One((u32, usize), Block<'a>),
     /// Sorted ascending by `(heap_index, block)`.
+    Two(((u32, usize), Block<'a>), ((u32, usize), Block<'a>)),
+    /// Sorted ascending by `(heap_index, block)`.
     Many(Vec<((u32, usize), Block<'a>)>),
 }
 
@@ -44,6 +46,15 @@ impl<'a> HeldBlocks<'a> {
         match self {
             Self::Empty => None,
             Self::One(only, block) => (*only == key).then_some(block),
+            Self::Two(a, b) => {
+                if a.0 == key {
+                    Some(&a.1)
+                } else if b.0 == key {
+                    Some(&b.1)
+                } else {
+                    None
+                }
+            }
             Self::Many(blocks) => find_sorted(blocks, key).map(|pos| &blocks[pos].1),
         }
     }
@@ -52,6 +63,15 @@ impl<'a> HeldBlocks<'a> {
         match self {
             Self::Empty => None,
             Self::One(only, block) => (*only == key).then_some(block),
+            Self::Two(a, b) => {
+                if a.0 == key {
+                    Some(&mut a.1)
+                } else if b.0 == key {
+                    Some(&mut b.1)
+                } else {
+                    None
+                }
+            }
             Self::Many(blocks) => find_sorted(blocks, key).map(|pos| &mut blocks[pos].1),
         }
     }
@@ -94,28 +114,35 @@ impl<B> Heaps<B> {
         reads: &[DescriptorRange],
         writes: &[DescriptorRange],
     ) -> GpuResult<Blocks<'_>> {
-        // Fast-path empty and single-block calls with zero heap allocations.
-        let mut only: Option<((u32, usize), DescriptorHeapId, bool)> = None;
+        // Fast-path empty, single-block, and two-block calls with zero heap allocations.
+        let mut first: Option<((u32, usize), DescriptorHeapId, bool)> = None;
+        let mut second: Option<((u32, usize), DescriptorHeapId, bool)> = None;
         let mut wanted: Vec<((u32, usize), DescriptorHeapId, bool)> = Vec::new();
         for (ranges, write) in [(reads, false), (writes, true)] {
             for range in ranges {
                 let heap_index = range.heap.index();
                 for (block, ..) in parts(range) {
                     let key = (heap_index, block);
-                    if wanted.is_empty() {
-                        match only {
-                            None => only = Some((key, range.heap, write)),
-                            Some((existing, heap, prev_write)) if existing == key => {
-                                only = Some((existing, heap, prev_write | write));
-                            }
-                            Some(first) => {
-                                wanted.push(first);
-                                wanted.push((key, range.heap, write));
-                                only = None;
-                            }
-                        }
-                    } else {
+                    if !wanted.is_empty() {
                         wanted.push((key, range.heap, write));
+                        continue;
+                    }
+                    match (first, second) {
+                        (None, _) => first = Some((key, range.heap, write)),
+                        (Some((k0, h0, w0)), _) if k0 == key => {
+                            first = Some((k0, h0, w0 | write));
+                        }
+                        (Some(_), None) => second = Some((key, range.heap, write)),
+                        (Some(_), Some((k1, h1, w1))) if k1 == key => {
+                            second = Some((k1, h1, w1 | write));
+                        }
+                        (Some(e0), Some(e1)) => {
+                            wanted.push(e0);
+                            wanted.push(e1);
+                            wanted.push((key, range.heap, write));
+                            first = None;
+                            second = None;
+                        }
                     }
                 }
             }
@@ -129,7 +156,17 @@ impl<B> Heaps<B> {
             };
             Ok((key, taken))
         };
-        if let Some((key, heap, write)) = only {
+        if let (Some(mut e0), Some(mut e1)) = (first, second) {
+            if e0.0 > e1.0 {
+                std::mem::swap(&mut e0, &mut e1);
+            }
+            let a = acquire(e0.0, e0.1, e0.2)?;
+            let b = acquire(e1.0, e1.1, e1.2)?;
+            return Ok(Blocks {
+                held: HeldBlocks::Two(a, b),
+            });
+        }
+        if let Some((key, heap, write)) = first {
             let (key, taken) = acquire(key, heap, write)?;
             return Ok(Blocks {
                 held: HeldBlocks::One(key, taken),
@@ -164,14 +201,42 @@ impl<B> Heaps<B> {
 
 impl Blocks<'_> {
     /// The records of `range`, whose blocks are held.
+    #[cfg(test)]
     pub(crate) fn records(&self, range: &DescriptorRange) -> Vec<Option<Record>> {
-        let mut records = Vec::with_capacity(range.count as usize);
-        for (block, first, count) in parts(range) {
-            let held = self.held.get((range.heap.index(), block));
-            let held = held.expect("the range's blocks are held");
-            records.extend_from_slice(&held.records()[first..][..count]);
-        }
+        let mut records = vec![None; range.count as usize];
+        self.copy_into(range, &mut records);
         records
+    }
+
+    /// Copy the records of `range` (whose blocks are held) into `out`.
+    /// `out.len()` must equal `range.count as usize`.
+    pub(crate) fn copy_into(&self, range: &DescriptorRange, out: &mut [Option<Record>]) {
+        debug_assert_eq!(out.len(), range.count as usize);
+        let mut rest = out;
+        for (block, first, count) in parts(range) {
+            let held = self
+                .held
+                .get((range.heap.index(), block))
+                .expect("the range's blocks are held");
+            let (part, after) = rest.split_at_mut(count);
+            part.copy_from_slice(&held.records()[first..][..count]);
+            rest = after;
+        }
+    }
+
+    /// Whether any slot of `range` (whose blocks are held) currently holds a
+    /// texture record (T#). Allocates nothing.
+    pub(crate) fn has_texture(&self, range: &DescriptorRange) -> bool {
+        parts(range).any(|(block, first, count)| {
+            let held = self
+                .held
+                .get((range.heap.index(), block))
+                .expect("the range's blocks are held");
+            held.records()[first..][..count]
+                .iter()
+                .flatten()
+                .any(|record| matches!(record.names, Names::Texture(_)))
+        })
     }
 
     /// Whether any slot of `range` (whose blocks are held) currently holds a

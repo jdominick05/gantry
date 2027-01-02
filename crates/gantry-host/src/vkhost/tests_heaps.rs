@@ -2995,3 +2995,187 @@ fn prepare_runs_fused_mints_only_missing_slots_and_handles_destroy_epoch() {
     assert_ne!(textures.destroy_epoch(), epoch_before_tex);
     assert!(textures.view(views[0]).is_err());
 }
+
+#[test]
+fn resolve_with_streams_views_with_exact_error_precedence() {
+    let base = 0x0000_7fff_0000_1000;
+    let mut views = heap(SRV, 8, base);
+    let dead = TextureViewId::new(1, 0);
+    let live = TextureViewId::new(2, 0);
+    views.store(
+        0,
+        vec![
+            Some(v_sharp(0x2000, 16)),
+            Some(texture_record(dead, 1, 4, 4)),
+            None,
+            Some(texture_record(live, 2, 4, 4)),
+        ],
+    );
+    let id = DescriptorHeapId::new(0, 0);
+
+    // Dead view before unwritten slot: unwritten slot error still wins.
+    let mut seen = Vec::new();
+    assert_eq!(
+        views.resolve_with(&DescriptorRange::new(id, 0, 3), |view| {
+            seen.push(view);
+            if view == dead {
+                Err(GpuError::InvalidHandle)
+            } else {
+                Ok(())
+            }
+        }),
+        invalid("descriptor range is not written")
+    );
+    assert_eq!(seen, vec![dead]);
+
+    // Written range with dead view returns InvalidHandle.
+    seen.clear();
+    assert_eq!(
+        views.resolve_with(&DescriptorRange::new(id, 0, 2), |view| {
+            seen.push(view);
+            if view == dead {
+                Err(GpuError::InvalidHandle)
+            } else {
+                Ok(())
+            }
+        }),
+        Err(GpuError::InvalidHandle)
+    );
+    assert_eq!(seen, vec![dead]);
+
+    // Written range with live view returns exact address.
+    seen.clear();
+    assert_eq!(
+        views.resolve_with(&DescriptorRange::new(id, 3, 1), |view| {
+            seen.push(view);
+            Ok(())
+        }),
+        Ok(base + 3 * 32)
+    );
+    assert_eq!(seen, vec![live]);
+
+    // Out-of-range and non-shader-visible never invoke the callback.
+    let mut called = false;
+    assert_eq!(
+        views.resolve_with(&DescriptorRange::new(id, 7, 2), |_| {
+            called = true;
+            Ok(())
+        }),
+        Err(GpuError::OutOfRange)
+    );
+    assert!(!called);
+}
+
+#[test]
+fn verify_ranges_only_checks_only_ranges_and_stale_guards() {
+    use super::commands::{List, Used};
+    use gantry_host_api::command::CommandListKind;
+    use gantry_host_api::BufferId;
+
+    let buf = BufferId::new(1, 0);
+    let heap_id = DescriptorHeapId::new(2, 0);
+    let range_a = DescriptorRange::new(heap_id, 0, 1);
+    let range_b = DescriptorRange::new(heap_id, 1, 1);
+
+    let mut list = List::new(99u32, CommandListKind::Graphics);
+    list.begun(99u32);
+    list.uses(&[
+        Used::Buffer(buf),
+        Used::Range(range_a),
+        Used::Range(range_b),
+    ]);
+
+    // Initial full verify at (d=1, b=1, r=1).
+    assert_eq!(list.recording_at((1, 1, 1), |_| true), Ok(99));
+    assert_eq!(list.is_recording_fast((1, 1, 1)), Some(99));
+    assert!(!list.only_buffers_stale((1, 1, 1)));
+    assert!(!list.only_ranges_stale((1, 1, 1)));
+
+    // Only range_epoch moved: only_ranges_stale is true, only_buffers_stale is false.
+    assert!(list.only_ranges_stale((1, 1, 3)));
+    assert!(!list.only_buffers_stale((1, 1, 3)));
+
+    // Dead range returns InvalidHandle and does NOT advance verified_range_epoch.
+    let mut checked = Vec::new();
+    let res = list.verify_ranges_only((1, 1, 3), |r| {
+        checked.push(*r);
+        *r != range_b
+    });
+    assert_eq!(res, Some(Err(GpuError::InvalidHandle)));
+    assert!(checked.contains(&range_b));
+    assert!(list.only_ranges_stale((1, 1, 3)));
+
+    // All ranges live advances verified_range_epoch so fast path succeeds again.
+    let res = list.verify_ranges_only((1, 1, 3), |_| true);
+    assert_eq!(res, Some(Ok(99)));
+    assert_eq!(list.is_recording_fast((1, 1, 3)), Some(99));
+
+    // If destroy_epoch or buf_epoch also moved, verify_ranges_only declines (None).
+    assert_eq!(list.verify_ranges_only((3, 1, 5), |_| true), None);
+    assert_eq!(list.verify_ranges_only((1, 3, 5), |_| true), None);
+    assert!(!list.only_ranges_stale((3, 1, 5)));
+    assert!(!list.only_ranges_stale((1, 3, 5)));
+
+    // Only buf_epoch moved: only_buffers_stale is true, only_ranges_stale is false.
+    assert!(list.only_buffers_stale((1, 3, 3)));
+    assert!(!list.only_ranges_stale((1, 3, 3)));
+
+    // Buffer-only list is never marked only_ranges_stale.
+    let mut buf_only = List::new(7u32, CommandListKind::Copy);
+    buf_only.begun(7u32);
+    buf_only.uses(&[Used::Buffer(buf)]);
+    assert_eq!(buf_only.recording_at((1, 1, 1), |_| true), Ok(7));
+    assert_eq!(buf_only.is_recording_fast((1, 1, 9)), Some(7));
+    assert!(!buf_only.only_ranges_stale((1, 1, 9)));
+}
+
+#[test]
+fn record_may_invalidate_classifies_records_accurately() {
+    use super::records_shared::record_may_invalidate;
+    use super::textures::TextureTable;
+    use gantry_host_api::resource::{Format, TextureDesc, TextureUsage, TextureViewDesc};
+
+    let mut textures: TextureTable<(), ()> = TextureTable::new();
+    let tex_desc = TextureDesc::texture_2d(4, 4, Format::R8G8B8A8Unorm, TextureUsage::SAMPLED);
+    let tex = textures.insert(tex_desc, (), 0);
+    let live_view =
+        textures.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), ());
+    let dead_view =
+        textures.insert_view(TextureViewDesc::level_zero(tex, Format::R8G8B8A8Unorm), ());
+    let _ = textures.destroy_view(dead_view);
+
+    let none: Option<&TextureTable<(), ()>> = None;
+
+    // None (unwritten or scrubbed) always may invalidate.
+    assert!(record_may_invalidate(None, Some(&textures)));
+    assert!(record_may_invalidate(None, none));
+
+    // Buffer and sampler records never invalidate.
+    assert!(!record_may_invalidate(
+        Some(v_sharp(0x2000, 16)),
+        Some(&textures)
+    ));
+    assert!(!record_may_invalidate(Some(v_sharp(0x2000, 16)), none));
+    assert!(!record_may_invalidate(
+        Some(sampler_record(3)),
+        Some(&textures)
+    ));
+    assert!(!record_may_invalidate(Some(sampler_record(3)), none));
+
+    // Live texture view does not invalidate when textures table is available;
+    // conservatively invalidates when textures table is None (contended try_read).
+    assert!(!record_may_invalidate(
+        Some(texture_record(live_view, 1, 4, 4)),
+        Some(&textures)
+    ));
+    assert!(record_may_invalidate(
+        Some(texture_record(live_view, 1, 4, 4)),
+        none
+    ));
+
+    // Dead texture view always may invalidate.
+    assert!(record_may_invalidate(
+        Some(texture_record(dead_view, 2, 4, 4)),
+        Some(&textures)
+    ));
+}

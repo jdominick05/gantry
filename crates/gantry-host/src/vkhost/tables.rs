@@ -582,8 +582,10 @@ impl VkHost {
     }
 
     /// Verify `list` is recording and live. Fast path takes ZERO table locks
-    /// when no relevant epoch changed since last check; if only `buf_destroy_epoch`
-    /// moved, takes only `buffers_read()` and verifies only `Used::Buffer` entries.
+    /// when no relevant epoch changed since last check; if only
+    /// `buf_destroy_epoch` moved, takes only `buffers_read()` and verifies only
+    /// `Used::Buffer` entries; if only `range_epoch` moved, takes only
+    /// `heaps_read()` + `textures_read()` and verifies only `Used::Range`.
     #[inline]
     pub(super) fn recording_live(&self, list: &List<VkList>) -> GpuResult<VkList> {
         let epochs = (
@@ -596,7 +598,7 @@ impl VkHost {
         if let Some(vk_list) = list.is_recording_fast(epochs) {
             return Ok(vk_list);
         }
-        {
+        if list.only_buffers_stale(epochs) {
             let buffers = self.buffers_read();
             let buf_epochs = (
                 self.destroy_epoch
@@ -608,6 +610,22 @@ impl VkHost {
             if let Some(res) =
                 list.verify_buffers_only(buf_epochs, |buffer| buffers.desc(buffer).is_ok())
             {
+                return res;
+            }
+        }
+        if list.only_ranges_stale(epochs) {
+            let heaps = self.heaps_read();
+            let textures = self.textures_read();
+            let range_epochs = (
+                self.destroy_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                self.buf_destroy_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                self.range_epoch.load(std::sync::atomic::Ordering::Acquire),
+            );
+            if let Some(res) = list.verify_ranges_only(range_epochs, |range| {
+                range_live(&heaps, range, |view| textures.view_texture(view).is_ok())
+            }) {
                 return res;
             }
         }

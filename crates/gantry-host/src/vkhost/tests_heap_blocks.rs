@@ -169,3 +169,59 @@ fn empty_single_dedup_and_many_blocks_work_without_btreemap() {
         assert_eq!(held.records(range), vec![None, None]);
     }
 }
+
+#[test]
+fn two_block_fast_path_copy_into_and_has_texture() {
+    use super::heaps::texture_record;
+    use gantry_host_api::TextureViewId;
+
+    let mut heaps = Heaps::<u32>::new();
+    let desc = DescriptorHeapDesc::new(DescriptorKind::ShaderResourceView, 2 * RECORD_BLOCK as u32);
+    let a = heaps.insert(Heap::new(desc, None, 0));
+    let b = heaps.insert(Heap::new(desc, None, 0));
+    let view = TextureViewId::new(3, 1);
+    let tex = Some(texture_record(view, 7, 4, 4));
+    let buf = tagged(42);
+
+    // Reverse heap order (read from `b`, write to `a`) exercises the swap to
+    // ascending `(heap_index, block)` order in `HeldBlocks::Two`.
+    let dst_a = DescriptorRange::new(a, 10, 2);
+    let src_b = DescriptorRange::new(b, 5, 2);
+    {
+        let mut held = heaps.blocks(&[], &[src_b]).expect("seed src_b");
+        held.store(b, src_b.first, &[buf, tex]);
+        assert!(held.has_texture(&src_b));
+        assert!(held.has_non_buffer(&src_b));
+    }
+    {
+        let mut held = heaps.blocks(&[src_b], &[dst_a]).expect("two blocks sorted");
+        let mut scratch = [None; 2];
+        held.copy_into(&src_b, &mut scratch);
+        assert_eq!(scratch, [buf, tex]);
+        assert!(held.has_texture(&src_b));
+        assert!(!held.has_texture(&dst_a));
+        held.store(a, dst_a.first, &scratch);
+        assert!(held.has_texture(&dst_a));
+    }
+
+    // Two distinct blocks within the same heap.
+    let block_0 = DescriptorRange::new(a, 10, 2);
+    let block_1 = DescriptorRange::new(a, RECORD_BLOCK as u32 + 3, 2);
+    {
+        let mut held = heaps
+            .blocks(&[block_0], &[block_1])
+            .expect("two blocks same heap");
+        let mut scratch = [None; 2];
+        held.copy_into(&block_0, &mut scratch);
+        held.store(a, block_1.first, &scratch);
+        let mut verify = [None; 2];
+        held.copy_into(&block_1, &mut verify);
+        assert_eq!(verify, [buf, tex]);
+    }
+    let only_buf = DescriptorRange::new(b, 5, 1);
+    {
+        let held = heaps.blocks(&[only_buf], &[]).expect("read one");
+        assert!(!held.has_texture(&only_buf));
+        assert!(!held.has_non_buffer(&only_buf));
+    }
+}
