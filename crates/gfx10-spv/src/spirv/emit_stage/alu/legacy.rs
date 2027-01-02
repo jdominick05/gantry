@@ -72,11 +72,12 @@ pub(in crate::spirv::emit_stage) fn flush_denormal_helper(
 
 /// Shared module-level helper: `f32 legacy_mul(f32 left, f32 right)`.
 ///
-/// Under `Software` (`flush_denormal_fn = Some(fn)`): flushes both operands to
-/// signed zero, multiplies into `product_id` (decorated `NoContraction` in the
-/// header so a driver cannot fuse or re-associate across it), flushes a
-/// denormal product, and replaces `0.0 * anything` (including `±inf` and `NaN`)
-/// with `+0.0`, testing the operand bits.
+/// Under `Software` (`flush_denormal_fn = Some(fn)`): checks whether either
+/// operand is zero or denormal (`(bits & ABS_MASK) < MIN_NORMAL`) and returns
+/// `+0.0` in that case; otherwise both operands are already normal/Inf/NaN, so
+/// it multiplies directly into `product_id` (decorated `NoContraction` in the
+/// header so a driver cannot fuse or re-associate across it) and flushes a
+/// denormal product — avoiding two redundant operand `flush_denormal` calls.
 ///
 /// Under `HardwareFtz32` (`flush_denormal_fn = None`, `f32_zero = Some(+0.0)`):
 /// `OpExecutionMode DenormFlushToZero 32` flushes, and the zero test is written
@@ -96,6 +97,7 @@ pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
     flush_denormal_fn: Option<u32>,
     product_id: u32,
     abs_mask: u32,
+    min_normal_u32: Option<u32>,
     f32_zero: Option<u32>,
     zero: u32,
 ) {
@@ -111,27 +113,27 @@ pub(in crate::spirv::emit_stage) fn legacy_mul_helper(
     let entry = writer.id();
     writer.op(OP_LABEL, &[entry]);
     let out = if let Some(flush_fn) = flush_denormal_fn {
-        let left = writer.id();
-        writer.op(OP_FUNCTION_CALL, &[f32_type, left, flush_fn, left_in]);
-        let right = writer.id();
-        writer.op(OP_FUNCTION_CALL, &[f32_type, right, flush_fn, right_in]);
-        writer.op(OP_FMUL, &[f32_type, product_id, left, right]);
-        let flushed = writer.id();
-        writer.op(OP_FUNCTION_CALL, &[f32_type, flushed, flush_fn, product_id]);
+        let min_normal = min_normal_u32.expect("MIN_NORMAL u32 constant for Software legacy_mul");
         let left_bits = writer.id();
-        writer.op(OP_BITCAST, &[u32_type, left_bits, left]);
+        writer.op(OP_BITCAST, &[u32_type, left_bits, left_in]);
         let left_abs = writer.id();
         writer.op(OP_BITWISE_AND, &[u32_type, left_abs, left_bits, abs_mask]);
         let left_zero = writer.id();
-        writer.op(OP_I_EQUAL, &[bool_type, left_zero, left_abs, zero]);
+        writer.op(OP_U_LESS_THAN, &[bool_type, left_zero, left_abs, min_normal]);
         let right_bits = writer.id();
-        writer.op(OP_BITCAST, &[u32_type, right_bits, right]);
+        writer.op(OP_BITCAST, &[u32_type, right_bits, right_in]);
         let right_abs = writer.id();
         writer.op(OP_BITWISE_AND, &[u32_type, right_abs, right_bits, abs_mask]);
         let right_zero = writer.id();
-        writer.op(OP_I_EQUAL, &[bool_type, right_zero, right_abs, zero]);
+        writer.op(
+            OP_U_LESS_THAN,
+            &[bool_type, right_zero, right_abs, min_normal],
+        );
         let any_zero = writer.id();
         writer.op(OP_LOGICAL_OR, &[bool_type, any_zero, left_zero, right_zero]);
+        writer.op(OP_FMUL, &[f32_type, product_id, left_in, right_in]);
+        let flushed = writer.id();
+        writer.op(OP_FUNCTION_CALL, &[f32_type, flushed, flush_fn, product_id]);
         let flushed_bits = writer.id();
         writer.op(OP_BITCAST, &[u32_type, flushed_bits, flushed]);
         let res_bits = writer.id();

@@ -918,3 +918,270 @@ fn negative_wave64_divergent_split_half_b64_mask_preserves_select() {
         );
     }
 }
+
+#[test]
+fn cross_block_straight_line_elides_select_wave32_and_wave64() {
+    // B0: narrow EXEC (lane < 12), compute v1 = v0 + 7 (masked), s_cbranch_execz B2
+    // B1: EXEC unchanged (== M_def), compute v2 = v1 * 3, global_store v2
+    // B2: restore EXEC
+    let mut words = vec![
+        0x3408_0082,                // 0: v_lshlrev_b32 v4, 2, v0
+        vop1(0x01, 1, 0x80 + 11),   // 1: v_mov_b32 v1, 11 (sentinel)
+        vopc(0xC4, 0x80 + 12, 0),   // 2: v_cmp_gt_u32 vcc, 12, v0
+        sop1(0x24, 12, VCC_LO),     // 3: s_and_saveexec_b64 s[12:13], vcc
+        vop2(0x25, 1, 0x80 + 7, 0), // 4: v_add_nc_u32 v1, 7, v0 -> CROSS-BLOCK DEAD OLD -> ELIDE!
+        0xBF88_0004,                // 5: s_cbranch_execz +4 (to word 10)
+    ];
+    words.extend(v_mul_lo_u32(2, 256 + 1, 0x80 + 3)); // 6..7: v_mul_lo_u32 v2, v1, 3
+    words.extend(global_store(4, 2, 0)); // 8..9
+    words.push(sop1(0x04, EXEC_LO, 12)); // 10: s_mov_b64 exec, s[12:13]
+    words.push(S_ENDPGM); // 11
+
+    for wave64 in [false, true] {
+        let name = if wave64 {
+            "dead_old_xblk_straight_w64"
+        } else {
+            "dead_old_xblk_straight_w32"
+        };
+        let (module, mem) = emit_and_run_cs(name, &words, wave64, &[]);
+        assert_eq!(
+            count_op(&module.words, OP_SELECT),
+            0,
+            "{name}: cross-block straight-line temps must elide OpSelect"
+        );
+        let lanes: u32 = if wave64 { 64 } else { 32 };
+        for lane in 0..lanes {
+            let addr = OUT + u64::from(lane * 4);
+            if lane < 12 {
+                assert_eq!(mem.get(&addr).copied(), Some((lane + 7) * 3), "{name} lane {lane}");
+            } else {
+                assert_eq!(mem.get(&addr), None, "{name} inactive lane {lane}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_block_diamond_and_merge_elide_select_wave32_and_wave64() {
+    // B0: narrow EXEC to M0 (lane < 16), compute v1 = v0 + 9 (only used in then/else/merge under ⊆ M0)
+    //     branch on uniform s2 == 0:
+    // B1 (then): v2 = v1 + 1; store v2
+    // B2 (else): v3 = v1 + 2; store v3
+    // B3 (merge): EXEC = phi(M0, M0) == M0; store v1 at OUT+0x200+lane*4
+    //     restore outer EXEC
+    let mut words = vec![
+        0x3408_0082,                // 0: v_lshlrev_b32 v4, 2, v0
+        vop2(0x25, 5, 0xFF, 4),     // 1..2: v_add_nc_u32 v5, 0x200, v4
+        0x200,
+        vop1(0x01, 1, 0x80 + 7),    // 3: v_mov_b32 v1, 7 (sentinel)
+        vopc(0xC4, 0x80 + 16, 0),   // 4: v_cmp_gt_u32 vcc, 16, v0
+        sop1(0x24, 12, VCC_LO),     // 5: s_and_saveexec_b64 s[12:13], vcc (M0)
+        vop2(0x25, 1, 0x80 + 9, 0), // 6: v_add_nc_u32 v1, 9, v0 (ELIDE across diamond!)
+        sopc(0x00, 2, 0x80),        // 7: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(4),          // 8: if s2 != 0 goto else (13)
+        vop2(0x25, 2, 0x80 + 1, 1), // 9: then: v2 = v1 + 1
+    ];
+    words.extend(global_store(4, 2, 0)); // 10..11
+    words.push(s_branch(3)); // 12: goto merge (16)
+    words.push(vop2(0x25, 3, 0x80 + 2, 1)); // 13: else: v3 = v1 + 2
+    words.extend(global_store(4, 3, 0)); // 14..15
+    words.extend(global_store(5, 1, 0)); // 16..17: merge: store v1 under M0
+    words.push(sop1(0x04, EXEC_LO, 12)); // 18: restore all-active
+    words.push(S_ENDPGM); // 19
+
+    for wave64 in [false, true] {
+        for flag in [0u32, 1u32] {
+            let name = format!("dead_old_xblk_diamond_w{}_f{flag}", if wave64 { 64 } else { 32 });
+            let (module, mem) = emit_and_run_cs(&name, &words, wave64, &[flag]);
+            assert_eq!(
+                count_op(&module.words, OP_SELECT),
+                0,
+                "{name}: diamond-used v1 and arm temps must elide OpSelect"
+            );
+            let lanes: u32 = if wave64 { 64 } else { 32 };
+            for lane in 0..lanes {
+                let a1 = OUT + u64::from(lane * 4);
+                let a2 = OUT + 0x200 + u64::from(lane * 4);
+                if lane < 16 {
+                    let bonus = if flag == 0 { 1 } else { 2 };
+                    assert_eq!(mem.get(&a1).copied(), Some(lane + 9 + bonus), "{name} arm lane {lane}");
+                    assert_eq!(mem.get(&a2).copied(), Some(lane + 9), "{name} merge lane {lane}");
+                } else {
+                    assert_eq!(mem.get(&a1), None, "{name} inactive arm lane {lane}");
+                    assert_eq!(mem.get(&a2), None, "{name} inactive merge lane {lane}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_block_diamond_with_narrowing_arm_elides_select() {
+    // B0: M0 = lane < 16, v1 = v0 + 5
+    // B1 (then): narrow EXEC to M1 = M0 & (lane < 8), store v1
+    // B2 (else): keep EXEC = M0
+    // B3 (merge): EXEC = phi(M1, M0) ⊆ M0, store v1 at +0x200
+    let mut words = vec![
+        0x3408_0082,                // 0
+        vop2(0x25, 5, 0xFF, 4),     // 1..2: v5 = v4 + 0x200
+        0x200,
+        vop1(0x01, 1, 0x80 + 3),    // 3: sentinel
+        vopc(0xC4, 0x80 + 16, 0),   // 4: M0 = lane < 16
+        sop1(0x24, 12, VCC_LO),     // 5: saveexec
+        vop2(0x25, 1, 0x80 + 5, 0), // 6: v1 = v0 + 5 (ELIDE!)
+        sopc(0x00, 2, 0x80),        // 7: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(5),          // 8: goto else (14)
+        vopc(0xC4, 0x80 + 8, 0),    // 9: then: lane < 8
+        sop1(0x24, 14, VCC_LO),     // 10: M1 = M0 & (lane < 8)
+    ];
+    words.extend(global_store(4, 1, 0)); // 11..12
+    words.push(s_branch(1)); // 13: goto merge (15)
+    words.push(vop1(0x01, 3, 0x80)); // 14: else: v3 = 0
+    words.extend(global_store(5, 1, 0)); // 15..16: merge: EXEC = phi(M1, M0) ⊆ M0
+    words.push(sop1(0x04, EXEC_LO, 12)); // 17: restore
+    words.push(S_ENDPGM); // 18
+
+    let (module, mem) = emit_and_run_cs("dead_old_xblk_narrow_diamond", &words, false, &[0]);
+    assert_eq!(count_op(&module.words, OP_SELECT), 0);
+    for lane in 0..32u32 {
+        let a1 = OUT + u64::from(lane * 4);
+        let a2 = OUT + 0x200 + u64::from(lane * 4);
+        assert_eq!(mem.get(&a1).copied(), (lane < 8).then_some(lane + 5));
+        assert_eq!(mem.get(&a2).copied(), (lane < 8).then_some(lane + 5));
+    }
+}
+
+#[test]
+fn negative_cross_block_exec_restore_and_widening_preserve_select() {
+    // B0: v1 = 42, narrow EXEC (lane < 8), v1 = 99 (MUST NOT ELIDE), s_cbranch_scc0 to B2
+    // B1: v3 = 0
+    // B2 (merge): s_mov_b64 exec, s[12:13] (restored to all-active!), store v1
+    let mut words = vec![
+        0x3408_0082,              // 0
+        vmov_lit(1, 42)[0],       // 1..2: v1 = 42
+        vmov_lit(1, 42)[1],
+        vopc(0xC4, 0x80 + 8, 0),  // 3: lane < 8
+        sop1(0x24, 12, VCC_LO),   // 4: s_and_saveexec s[12:13], vcc
+        vmov_lit(1, 99)[0],       // 5..6: v1 = 99 (MUST KEEP OpSelect!)
+        vmov_lit(1, 99)[1],
+        sopc(0x00, 2, 0x80),      // 7: s_cmp_eq_u32 s2, 0
+        s_cbranch_scc0(1),        // 8: goto merge (10)
+        vop1(0x01, 3, 0x80),      // 9: v3 = 0
+        sop1(0x04, EXEC_LO, 12),  // 10: merge: restore all-active
+    ];
+    words.extend(global_store(4, 1, 0)); // 11..12
+    words.push(S_ENDPGM);
+
+    let (module, mem) = emit_and_run_cs("dead_old_xblk_neg_restore", &words, false, &[0]);
+    assert!(
+        count_op(&module.words, OP_SELECT) >= 1,
+        "cross-block EXEC restore must preserve OpSelect"
+    );
+    for lane in 0..32u32 {
+        let want = if lane < 8 { 99 } else { 42 };
+        assert_eq!(mem.get(&(OUT + u64::from(lane * 4))).copied(), Some(want));
+    }
+}
+
+#[test]
+fn cross_block_loop_invariant_elides_and_loop_widening_preserves() {
+    // 1. Negative: EXEC narrowed before loop, widened via s_or_b64 in loop latch -> MUST KEEP OpSelect!
+    let mut widen_loop = vec![
+        0x3408_0082,              // 0: v4 = v0 << 2
+        vmov_lit(1, 55)[0],       // 1..2: v1 = 55 (old)
+        vmov_lit(1, 55)[1],
+        vop1(0x01, 6, 0x80 + 2),  // 3: v6 = 2 (trip counter via s10)
+        sop1(0x03, 10, 0x80 + 2), // 4: s10 = 2
+        vopc(0xC4, 0x80 + 4, 0),  // 5: lanes < 4
+        sop1(0x24, 12, VCC_LO),   // 6: M_def = lanes < 4
+        vmov_lit(1, 88)[0],       // 7..8: v1 = 88 under M_def -> MUST KEEP OpSelect!
+        vmov_lit(1, 88)[1],
+        // 9: loop header
+    ];
+    widen_loop.extend(global_store(4, 1, 0)); // 9..10: reads v1 inside loop (EXEC is loop phi!)
+    widen_loop.push(sop2(0x10, EXEC_LO, EXEC_LO, 12)); // 11: s_or_b64 exec, exec, s[12:13] (widen!)
+    widen_loop.push(sop2(0x01, 10, 10, 0x80 + 1)); // 12: s_sub_u32 s10, s10, 1
+    widen_loop.push(sopc(0x01, 10, 0x80)); // 13: s_cmp_lg_u32 s10, 0
+    widen_loop.push(0xBF85_FFFB); // 14: s_cbranch_scc1 -5 (word 10? Wait: target = 15 - 6 = 9)
+    *widen_loop.last_mut().unwrap() = 0xBF85_FFFA; // target = 15 - 6 = 9
+    widen_loop.push(S_ENDPGM);
+
+    let (m_neg, mem_neg) = emit_and_run_cs("dead_old_xblk_loop_widen_neg", &widen_loop, false, &[]);
+    assert!(
+        count_op(&m_neg.words, OP_SELECT) >= 1,
+        "loop-header EXEC phi widening must preserve OpSelect"
+    );
+    assert_eq!(mem_neg.get(&OUT).copied(), Some(88));
+    assert_eq!(mem_neg.get(&(OUT + 4 * 4)).copied(), Some(55));
+
+    // 2. Positive: EXEC unchanged (loop-invariant M_def) across entire loop -> safely elides!
+    let mut inv_loop = vec![
+        0x3408_0082,                // 0
+        sop1(0x03, 10, 0x80 + 2),   // 1: s10 = 2
+        vopc(0xC4, 0x80 + 4, 0),    // 2: lanes < 4
+        sop1(0x24, 12, VCC_LO),     // 3: M_def = lanes < 4
+        vop2(0x25, 1, 0x80 + 3, 0), // 4: v1 = v0 + 3 (loop-invariant EXEC -> ELIDE!)
+        // 5: loop header
+    ];
+    inv_loop.extend(global_store(4, 1, 0)); // 5..6: uses v1 under same M_def
+    inv_loop.push(sop2(0x01, 10, 10, 0x80 + 1)); // 7: s10 -= 1
+    inv_loop.push(sopc(0x01, 10, 0x80)); // 8: s10 != 0
+    inv_loop.push(0xBF85_FFFB); // 9: target = 10 - 5 = 5
+    inv_loop.push(sop1(0x04, EXEC_LO, 12)); // 10: restore
+    inv_loop.push(S_ENDPGM);
+
+    let (m_pos, mem_pos) = emit_and_run_cs("dead_old_xblk_loop_inv_pos", &inv_loop, false, &[]);
+    assert_eq!(
+        count_op(&m_pos.words, OP_SELECT),
+        0,
+        "loop-invariant EXEC read must elide OpSelect"
+    );
+    for lane in 0..32u32 {
+        assert_eq!(
+            mem_pos.get(&(OUT + u64::from(lane * 4))).copied(),
+            (lane < 4).then_some(lane + 3)
+        );
+    }
+}
+
+#[test]
+fn cross_block_wave64_split_half_exec_safety() {
+    // Negative: exec_hi widened in B1 via s_mov_b32 -> MUST preserve OpSelect!
+    let mut widen_hi = vec![
+        0x3408_0082,              // 0
+        vmov_lit(2, 123)[0],      // 1..2: v2 = 123
+        vmov_lit(2, 123)[1],
+        sop1(0x03, EXEC_HI, 2),   // 3: exec_hi = s2 (H1)
+        vmov_lit(2, 456)[0],      // 4..5: v2 = 456 under (L0, H1) -> MUST KEEP!
+        vmov_lit(2, 456)[1],
+        sopc(0x00, 2, 0x80),      // 6: dummy branch
+        s_cbranch_scc0(1),        // 7: -> 9
+        vop1(0x01, 3, 0x80),      // 8
+        sop1(0x03, EXEC_HI, 3),   // 9: exec_hi = s3 (H2: NOT ⊆ H1!)
+    ];
+    widen_hi.extend(global_store(4, 2, 0));
+    widen_hi.push(S_ENDPGM);
+    let (m_w, mem_w) = emit_and_run_cs("dead_old_xblk_w64_split_widen", &widen_hi, true, &[0x1, 0x3]);
+    assert!(count_op(&m_w.words, OP_SELECT) >= 2);
+    assert_eq!(mem_w.get(&(OUT + 32 * 4)).copied(), Some(456));
+    assert_eq!(mem_w.get(&(OUT + 33 * 4)).copied(), Some(123));
+
+    // Positive: exec_hi narrowed in B1 via s_and_b32 -> safely elides temp!
+    let mut narrow_hi = vec![
+        0x3408_0082,                     // 0
+        sop1(0x03, EXEC_HI, 2),          // 1: exec_hi = s2 (H1)
+        vop2(0x25, 1, 0x80 + 7, 0),      // 2: v1 = v0 + 7 under (L0, H1) -> ELIDE!
+        sopc(0x00, 2, 0x80),             // 3
+        s_cbranch_scc0(1),               // 4: -> 6
+        vop1(0x01, 3, 0x80),             // 5
+        sop2(0x0E, EXEC_HI, EXEC_HI, 3), // 6: exec_hi &= s3 (H2 ⊆ H1!)
+    ];
+    narrow_hi.extend(global_store(4, 1, 0));
+    narrow_hi.push(S_ENDPGM);
+    let (m_n, mem_n) =
+        emit_and_run_cs("dead_old_xblk_w64_split_narrow", &narrow_hi, true, &[0x7, 0x3]);
+    assert_eq!(count_op(&m_n.words, OP_SELECT), 1);
+    assert_eq!(mem_n.get(&(OUT + 32 * 4)).copied(), Some(32 + 7));
+    assert_eq!(mem_n.get(&(OUT + 33 * 4)).copied(), Some(33 + 7));
+    assert_eq!(mem_n.get(&(OUT + 34 * 4)), None);
+}

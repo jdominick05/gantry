@@ -422,7 +422,7 @@ fn wide_and_subword_wait_loads_emit_per_dword_atomics_with_bounds() {
     let m_wide = emit_checked_compute("wait_wide_x4", &wide_words, &no_io(), 4, [32, 1, 1]);
     assert_eq!(
         atomic_loads(&m_wide.words),
-        vec![(SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE)]
+        vec![(SCOPE_DEVICE, MEMORY_SEMANTICS_DEVICE_ACQUIRE); 4]
     );
     const BASE: u64 = 0x3_0000;
     let push = [BASE as u32, (BASE >> 32) as u32, 32, 0];

@@ -364,11 +364,12 @@ pub(super) fn assert_function_controls_for_policy(
 }
 
 /// Assert every entry point carries `FunctionControl = 0` (`None`) and every
-/// outlined helper function carries `FN_CONTROL_DONT_INLINE` (`0x2`).
+/// outlined helper function carries the control mask required by the default
+/// [`HelperInlinePolicy`] (`InlineEligible`).
 /// Returns `(entry_count, helper_count)`.
 pub(super) fn assert_function_controls(label: &str, words: &[u32]) -> (usize, usize) {
     let (entries, helpers, _) =
-        assert_function_controls_for_policy(label, words, HelperInlinePolicy::DontInlineAll);
+        assert_function_controls_for_policy(label, words, EmitOptions::default().helper_inline_policy());
     (entries, helpers)
 }
 

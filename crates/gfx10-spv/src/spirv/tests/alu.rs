@@ -1157,8 +1157,8 @@ fn legacy_multiply_flushes_denormals() {
             .iter()
             .filter(|(op, _)| *op == OP_FUNCTION_CALL)
             .count(),
-        4,
-        "1 legacy_mul call + 3 flush_denormal calls inside legacy_mul"
+        2,
+        "1 legacy_mul call + 1 flush_denormal call inside legacy_mul"
     );
     assert_eq!(
         insts
@@ -1601,8 +1601,8 @@ fn the_fidelity_demo_program_emits() {
     assert_eq!(count(OP_FUNCTION), 3, "main + flush_denormal + legacy_mul");
     assert_eq!(
         count(OP_FUNCTION_CALL),
-        42,
-        "4 legacy_mul calls, 3 flush_denormal calls inside legacy_mul, and 5 per mac/mad"
+        40,
+        "4 legacy_mul calls, 1 flush_denormal call inside legacy_mul, and 5 per mac/mad"
     );
     assert_eq!(glsl(4), 1, "single outlined flush_denormal FAbs");
     assert_eq!((glsl(10), glsl(8)), (18, 18), "Fract and Floor per sin/cos");

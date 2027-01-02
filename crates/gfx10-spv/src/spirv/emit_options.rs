@@ -597,8 +597,7 @@ pub(in crate::spirv) enum HelperClass {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HelperInlinePolicy {
     /// Emit `FunctionControl::DontInline` (`0x2`) on every outlined helper
-    /// function (default). Preserves byte-identical output with prior releases.
-    #[default]
+    /// function. Preserves opt-in out-of-line lowering for diagnostics.
     DontInlineAll,
     /// Emit `FunctionControl::None` (`0x0`) on small branchless helpers
     /// (`flush_denormal`, `legacy_mul`, `mubuf_byte_off`, `mubuf_bounds`,
@@ -609,7 +608,8 @@ pub enum HelperInlinePolicy {
     /// when their static call-site density is at most `8`. Heavy, looping,
     /// atomic, subword, typed-format, image-dispatch, high-fanout guarded
     /// (`> 8` sites), and software BVH helpers remain `DontInline`.
-    /// `gantry_bvh_translate_va` always remains `DontInline`.
+    /// `gantry_bvh_translate_va` always remains `DontInline` (default).
+    #[default]
     InlineEligible,
     /// Emit `FunctionControl::None` (`0x0`) on every outlined helper function
     /// **except** `gantry_bvh_translate_va`, which always remains `DontInline`.
@@ -671,7 +671,7 @@ impl Default for EmitOptions {
             loop_limit: None,
             loop_limit_report: None,
             f32_denorm_mode: F32DenormMode::Software,
-            helper_inline_policy: HelperInlinePolicy::DontInlineAll,
+            helper_inline_policy: HelperInlinePolicy::InlineEligible,
             initial_half_round: setreg::FP_ROUND_RNE,
             static_sampler_sites: Vec::new(),
             readonly_resources: Vec::new(),

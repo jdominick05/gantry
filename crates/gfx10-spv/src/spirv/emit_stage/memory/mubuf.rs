@@ -320,32 +320,61 @@ impl StageEmit<'_> {
         let wait_load = self.is_wait_load();
         match op {
             MubufOp::LoadDwords(dwords) => {
-                let four = self.constant(Ty::U32, 4, offset)?;
-                let four64 = writer.id();
-                writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
-                let mut address = address;
-                let function = if wait_load {
-                    self.guarded_atomic_load
-                } else {
-                    self.guarded_load
-                }
-                .ok_or(ShaderError::Unsupported {
-                    offset,
-                    what: "buffer load helper",
-                })?;
-                for i in 0..dwords as usize {
-                    let (_, value) = inst.writes[i];
-                    let dst = self.slot(value, offset)?;
-                    let target = if self.uses_exec { writer.id() } else { dst };
+                if (2..=4).contains(&dwords) {
+                    let w_idx = (dwords - 2) as usize;
+                    let function = if wait_load {
+                        self.guarded_atomic_load_x[w_idx]
+                    } else {
+                        self.guarded_load_x[w_idx]
+                    }
+                    .ok_or(ShaderError::Unsupported {
+                        offset,
+                        what: "buffer load helper",
+                    })?;
+                    let vec_ty = self.guarded_vec_type(dwords, offset)?;
+                    let loaded = writer.id();
                     writer.op(
                         OP_FUNCTION_CALL,
-                        &[self.u32_type, target, function, address, allowed],
+                        &[vec_ty, loaded, function, address, allowed],
                     );
-                    self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
-                    if i + 1 < dwords as usize {
-                        let next = writer.id();
-                        writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
-                        address = next;
+                    for i in 0..dwords as usize {
+                        let (_, value) = inst.writes[i];
+                        let dst = self.slot(value, offset)?;
+                        let target = if self.uses_exec { writer.id() } else { dst };
+                        writer.op(
+                            OP_COMPOSITE_EXTRACT,
+                            &[self.u32_type, target, loaded, i as u32],
+                        );
+                        self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
+                    }
+                } else {
+                    let four = self.constant(Ty::U32, 4, offset)?;
+                    let four64 = writer.id();
+                    writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
+                    let mut address = address;
+                    let function = if wait_load {
+                        self.guarded_atomic_load
+                    } else {
+                        self.guarded_load
+                    }
+                    .ok_or(ShaderError::Unsupported {
+                        offset,
+                        what: "buffer load helper",
+                    })?;
+                    for i in 0..dwords as usize {
+                        let (_, value) = inst.writes[i];
+                        let dst = self.slot(value, offset)?;
+                        let target = if self.uses_exec { writer.id() } else { dst };
+                        writer.op(
+                            OP_FUNCTION_CALL,
+                            &[self.u32_type, target, function, address, allowed],
+                        );
+                        self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
+                        if i + 1 < dwords as usize {
+                            let next = writer.id();
+                            writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                            address = next;
+                        }
                     }
                 }
             }
@@ -395,43 +424,73 @@ impl StageEmit<'_> {
                 self.finish_vector_pc_safe(writer, defined, inst, value, combined, Ty::U32)?;
             }
             MubufOp::StoreDwords(dwords) => {
-                let four = self.constant(Ty::U32, 4, offset)?;
-                let four64 = writer.id();
-                writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
-                let mut address = address;
-                let function = self.guarded_store.ok_or(ShaderError::Unsupported {
-                    offset,
-                    what: "buffer store helper",
-                })?;
                 let Some(Operand::Vector { reg, .. }) = data else {
                     return Err(ShaderError::Unsupported {
                         offset,
                         what: "store data",
                     });
                 };
-                for i in 0..dwords as usize {
-                    let data_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
-                        offset,
-                        what: "store data",
-                    })?;
-                    let stored = self.read_vdata_u32(
-                        writer,
-                        defined,
-                        inst,
-                        data_reg,
-                        false,
-                        "store value",
-                        offset,
+                if (2..=4).contains(&dwords) {
+                    let function = self.guarded_store_x[(dwords - 2) as usize].ok_or(
+                        ShaderError::Unsupported {
+                            offset,
+                            what: "buffer store helper",
+                        },
                     )?;
                     let out = writer.id();
-                    writer.op(
-                        OP_FUNCTION_CALL,
-                        &[self.void_type, out, function, address, stored, allowed],
-                    );
-                    if i + 1 < dwords as usize {
-                        let next = writer.id();
-                        writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
-                        address = next;
+                    let mut ops = Vec::with_capacity(4 + dwords as usize);
+                    ops.extend_from_slice(&[self.void_type, out, function, address]);
+                    for i in 0..dwords as usize {
+                        let data_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "store data",
+                        })?;
+                        let stored = self.read_vdata_u32(
+                            writer,
+                            defined,
+                            inst,
+                            data_reg,
+                            false,
+                            "store value",
+                            offset,
+                        )?;
+                        ops.push(stored);
+                    }
+                    ops.push(allowed);
+                    writer.op(OP_FUNCTION_CALL, &ops);
+                } else {
+                    let four = self.constant(Ty::U32, 4, offset)?;
+                    let four64 = writer.id();
+                    writer.op(OP_U_CONVERT, &[self.u64_type, four64, four]);
+                    let mut address = address;
+                    let function = self.guarded_store.ok_or(ShaderError::Unsupported {
+                        offset,
+                        what: "buffer store helper",
+                    })?;
+                    for i in 0..dwords as usize {
+                        let data_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "store data",
+                        })?;
+                        let stored = self.read_vdata_u32(
+                            writer,
+                            defined,
+                            inst,
+                            data_reg,
+                            false,
+                            "store value",
+                            offset,
+                        )?;
+                        let out = writer.id();
+                        writer.op(
+                            OP_FUNCTION_CALL,
+                            &[self.void_type, out, function, address, stored, allowed],
+                        );
+                        if i + 1 < dwords as usize {
+                            let next = writer.id();
+                            writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                            address = next;
+                        }
                     }
                 }
             }

@@ -75,11 +75,11 @@ const ALL_POLICIES: [HelperInlinePolicy; 3] = [
 fn helper_inline_policy_matrix() {
     assert_eq!(
         HelperInlinePolicy::default(),
-        HelperInlinePolicy::DontInlineAll
+        HelperInlinePolicy::InlineEligible
     );
     assert_eq!(
         EmitOptions::default().helper_inline_policy(),
-        HelperInlinePolicy::DontInlineAll
+        HelperInlinePolicy::InlineEligible
     );
     for (policy, class, expected) in [
         (
@@ -180,12 +180,12 @@ fn legacy_alu_and_hw_ftz_respect_all_policies_and_default_is_byte_identical() {
         4,
         [1, 1, 1],
         0,
-        EmitOptions::default().with_helper_inline_policy(HelperInlinePolicy::DontInlineAll),
+        EmitOptions::default().with_helper_inline_policy(HelperInlinePolicy::InlineEligible),
     )
-    .expect("explicit DontInlineAll");
+    .expect("explicit InlineEligible");
     assert_eq!(
         default_mod.words, explicit_default.words,
-        "EmitOptions::default() must be byte-identical to DontInlineAll"
+        "EmitOptions::default() must be byte-identical to InlineEligible"
     );
 
     for denorm_mode in [F32DenormMode::Software, F32DenormMode::HardwareFtz32] {

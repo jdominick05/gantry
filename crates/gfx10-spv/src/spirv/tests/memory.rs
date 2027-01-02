@@ -624,18 +624,16 @@ fn mubuf_load_dword_x1_x2_x4_fill_their_vgprs() {
     let bool_type = bool_type_id(&insts);
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
-        3,
-        "mubuf_bounds, the load helper, and main"
+        5,
+        "mubuf_bounds, guarded_load, guarded_load_x2, guarded_load_x4, and main"
     );
     let all_calls = function_calls(&insts);
-    let calls: Vec<&[u32]> = all_calls
+    let load_calls: Vec<&[u32]> = all_calls
         .iter()
         .copied()
-        .filter(|call| call[0] == u32_type)
+        .filter(|call| call[0] != bool_type && call[0] != u64_type)
         .collect();
-    assert_eq!(calls.len(), 7, "one load call per destination dword");
-    let function = calls[0][2];
-    assert!(calls.iter().all(|call| call[2] == function));
+    assert_eq!(load_calls.len(), 3, "one batched load call per MUBUF instruction");
     let bounds_calls: Vec<&[u32]> = all_calls
         .iter()
         .copied()
@@ -652,29 +650,53 @@ fn mubuf_load_dword_x1_x2_x4_fill_their_vgprs() {
             .all(|call| call[2] == bounds_calls[0][2]),
         "one shared mubuf_bounds helper"
     );
-    let helper = insts
+    let scalar_helper = insts
         .iter()
-        .find(|(op, operands)| *op == OP_FUNCTION && operands[1] == function)
-        .expect("the load helper");
-    assert_eq!(helper.1[0], u32_type, "the helper returns one dword");
+        .find(|(op, operands)| *op == OP_FUNCTION && operands[1] == load_calls[0][2])
+        .expect("the scalar load helper");
+    assert_eq!(scalar_helper.1[0], u32_type, "the scalar helper returns one dword");
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_PHI).count(),
-        1,
-        "the load-or-zero phi"
+        3,
+        "one load-or-zero phi per width helper (x1, x2, x4)"
     );
-    // The four x4 calls share one whole-access check and step the
-    // address by four bytes, so the access is one range.
-    let x4 = &calls[3..];
-    assert_eq!(x4.len(), 4);
-    assert!(x4.iter().all(|call| call[4] == x4[0][4]), "one check");
-    let four32 = constant_id(&insts, u32_type, 4);
-    for window in x4.windows(2) {
-        let step = defined_by(&insts, OP_IADD, window[1][3]).expect("the next address");
-        assert_eq!(step[2], window[0][3]);
-        let widen = defined_by(&insts, OP_U_CONVERT, step[3]).expect("the widened four");
-        assert_eq!(widen[0], u64_type);
-        assert_eq!(widen[2], four32);
+    // The x4 helper steps the address by four bytes across consecutive aligned-4
+    // u32 OpLoads inside its single guard.
+    let x4_fn_id = load_calls[2][2];
+    let x4_start = insts
+        .iter()
+        .position(|(op, operands)| *op == OP_FUNCTION && operands[1] == x4_fn_id)
+        .expect("guarded_load_x4 start");
+    let x4_end = x4_start
+        + insts[x4_start..]
+            .iter()
+            .position(|(op, _)| *op == OP_FUNCTION_END)
+            .expect("guarded_load_x4 end");
+    let x4_loads: Vec<&[u32]> = insts[x4_start..=x4_end]
+        .iter()
+        .filter(|(op, _)| *op == OP_LOAD)
+        .map(|(_, operands)| *operands)
+        .collect();
+    assert_eq!(x4_loads.len(), 4, "four consecutive u32 loads inside guarded_load_x4");
+    for load in &x4_loads {
+        assert_eq!(load[0], u32_type, "each load inside x4 helper is u32");
+        assert_eq!(&load[3..], &[MEMORY_ACCESS_ALIGNED, 4]);
     }
+    let x4_ptrs: Vec<u32> = x4_loads
+        .iter()
+        .map(|load| defined_by(&insts, OP_CONVERT_U_TO_PTR, load[2]).expect("u32 OpConvertUToPtr")[2])
+        .collect();
+    let four32 = constant_id(&insts, u32_type, 4);
+    for window in x4_ptrs.windows(2) {
+        let step = defined_by(&insts, OP_IADD, window[1]).expect("the next address");
+        assert_eq!(step[2], window[0]);
+        assert_eq!(
+            step[3],
+            u64_constant_id(&insts, u64_type, 4),
+            "step by u64 4"
+        );
+    }
+    assert!(four32 != 0);
     // The ignored low bits of the immediate never enter the aligned physical
     // address: `byte_off64` is masked with `!3u64` before adding to `base`.
     let align_mask64 = u64_constant_id(&insts, u64_type, 0xFFFF_FFFF_FFFF_FFFC);
@@ -743,14 +765,14 @@ fn mubuf_store_dword_x1_x2_x4_drop_out_of_bounds() {
         .expect("the void type");
     assert_eq!(
         insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
-        3,
-        "mubuf_bounds, the store helper, and main"
+        5,
+        "mubuf_bounds, guarded_store, guarded_store_x2, guarded_store_x4, and main"
     );
     let calls: Vec<&[u32]> = function_calls(&insts)
         .into_iter()
         .filter(|call| call[0] == void)
         .collect();
-    assert_eq!(calls.len(), 7, "one store call per stored dword");
+    assert_eq!(calls.len(), 3, "one batched store call per MUBUF instruction");
     let function = calls[0][2];
     let helper = insts
         .iter()
@@ -767,22 +789,38 @@ fn mubuf_store_dword_x1_x2_x4_drop_out_of_bounds() {
         .filter(|(op, _)| *op == OP_STORE)
         .map(|(_, operands)| *operands)
         .collect();
-    assert_eq!(stores.len(), 1, "one guarded store in the helper");
-    assert_eq!(&stores[0][2..], &[MEMORY_ACCESS_ALIGNED, 4]);
-    let x4 = &calls[3..];
-    assert_eq!(x4.len(), 4);
-    assert!(x4.iter().all(|call| call[5] == x4[0][5]), "one check");
-    let values: HashSet<u32> = x4.iter().map(|call| call[4]).collect();
-    assert_eq!(values.len(), 4, "each dword stores its own value");
-    let u32_type = type_32(&insts, 21);
+    assert_eq!(stores.len(), 7, "1 + 2 + 4 consecutive aligned-4 u32 stores across x1/x2/x4 helpers");
+    for store in &stores {
+        assert_eq!(&store[2..], &[MEMORY_ACCESS_ALIGNED, 4]);
+    }
     let u64_type = type_64(&insts);
-    let four32 = constant_id(&insts, u32_type, 4);
-    for window in x4.windows(2) {
-        let step = defined_by(&insts, OP_IADD, window[1][3]).expect("the next address");
-        assert_eq!(step[2], window[0][3]);
-        let widen = defined_by(&insts, OP_U_CONVERT, step[3]).expect("the widened four");
-        assert_eq!(widen[0], u64_type);
-        assert_eq!(widen[2], four32);
+    let four64 = u64_constant_id(&insts, u64_type, 4);
+    let x4_fn_id = calls[2][2];
+    let x4_start = insts
+        .iter()
+        .position(|(op, operands)| *op == OP_FUNCTION && operands[1] == x4_fn_id)
+        .expect("guarded_store_x4 start");
+    let x4_end = x4_start
+        + insts[x4_start..]
+            .iter()
+            .position(|(op, _)| *op == OP_FUNCTION_END)
+            .expect("guarded_store_x4 end");
+    let x4_stores: Vec<&[u32]> = insts[x4_start..=x4_end]
+        .iter()
+        .filter(|(op, _)| *op == OP_STORE)
+        .map(|(_, operands)| *operands)
+        .collect();
+    assert_eq!(x4_stores.len(), 4);
+    let values: HashSet<u32> = x4_stores.iter().map(|s| s[1]).collect();
+    assert_eq!(values.len(), 4, "each dword stores its own value");
+    let x4_ptrs: Vec<u32> = x4_stores
+        .iter()
+        .map(|s| defined_by(&insts, OP_CONVERT_U_TO_PTR, s[0]).expect("u32 OpConvertUToPtr")[2])
+        .collect();
+    for window in x4_ptrs.windows(2) {
+        let step = defined_by(&insts, OP_IADD, window[1]).expect("the next address");
+        assert_eq!(step[2], window[0]);
+        assert_eq!(step[3], four64);
     }
     dump_module("mubuf_store_x1_x2_x4", &module.words);
 }
@@ -1623,10 +1661,10 @@ fn a_straddling_mubuf_quad_is_wholly_out_of_bounds() {
         );
         let calls: Vec<&[u32]> = all_calls
             .into_iter()
-            .filter(|call| call[0] == u32_type)
+            .filter(|call| call[0] != bool_type && call[0] != u64_type && call[0] != u32_type)
             .collect();
-        assert_eq!(calls.len(), 4);
-        assert!(calls.iter().all(|call| call[4] == calls[0][4]));
+        assert_eq!(calls.len(), 1, "single batched guarded_load_x4 call");
+        assert!(calls[0][4] != 0);
     }
 }
 
@@ -2318,12 +2356,8 @@ fn a_mubuf_store_of_four_dwords_under_a_mask_is_guarded() {
         .copied()
         .filter(|call| call[0] != bool_type && call[0] != u64_type)
         .collect();
-    assert_eq!(calls.len(), 4, "one store call per stored dword");
-    assert!(
-        calls.iter().all(|call| call[5] == calls[0][5]),
-        "one whole-access and EXEC guard"
-    );
-    let guard = calls[0][5];
+    assert_eq!(calls.len(), 1, "one batched store call for x4");
+    let guard = calls[0][8];
     let and = defined_by(&insts, OP_LOGICAL_AND, guard).expect("the combined guard");
     assert_eq!(
         and[2], bounds_call[1],
@@ -5687,4 +5721,139 @@ fn memory_u8_register_pair_and_index_overflow_returns_unsupported() {
             "expected Unsupported(atomic comparator) for v255 global_atomic_cmpswap, got {err:?}"
         );
     }
+}
+
+#[test]
+fn batched_guarded_global_and_mubuf_x2_x3_x4_round_trip() {
+    // Under narrowed EXEC (lane < 4):
+    //   global_load_dwordx2/x3/x4 from s[0:1] + v0*16
+    //   global_store_dwordx2/x3/x4 to s[2:3] + v0*16
+    //   buffer_load_dwordx2/x3/x4 from s[4:7]
+    //   buffer_store_dwordx2/x3/x4 to s[4:7]
+    // Verify:
+    //   1. spirv-val passes
+    //   2. Every OpConvertUToPtr produces a u32 PhysicalStorageBuffer pointer
+    //   3. Single OpFunctionCall per multi-dword load/store (no per-dword loop)
+    //   4. Exact lane readback for active and inactive lanes (plus OOB drop)
+    let g_words = vec![
+        0x3408_0084, // v_lshlrev_b32 v4, 4, v0 (byte offset = lane * 16)
+        0x7D88_0084, // v_cmp_gt_u32 vcc, 4, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        // global_load_dwordx2 v[8:9], v4, s[0:1] offset:0
+        0xDC34_8000,
+        (8u32 << 24) | (0u32 << 16) | 4,
+        // global_store_dwordx2 v4, v[8:9], s[2:3] offset:0
+        0xDC74_8000,
+        (2u32 << 16) | (8 << 8) | 4,
+        // global_load_dwordx3 v[8:10], v4, s[0:1] offset:256
+        0xDC3C_8100,
+        (8u32 << 24) | (0u32 << 16) | 4,
+        // global_store_dwordx3 v4, v[8:10], s[2:3] offset:256
+        0xDC7C_8100,
+        (2u32 << 16) | (8 << 8) | 4,
+        // global_load_dwordx4 v[8:11], v4, s[0:1] offset:512
+        0xDC38_8200,
+        (8u32 << 24) | (0u32 << 16) | 4,
+        // global_store_dwordx4 v4, v[8:11], s[2:3] offset:512
+        0xDC78_8200,
+        (2u32 << 16) | (8 << 8) | 4,
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF81_0000, // s_endpgm
+    ];
+    let g_prog = build(&g_words, false);
+    assert_eq!(
+        g_prog.blocks[0]
+            .insts
+            .iter()
+            .map(|i| i.name())
+            .collect::<Vec<_>>(),
+        [
+            "v_lshlrev_b32",
+            "v_cmp_gt_u32",
+            "s_and_saveexec_b64",
+            "global_load_dwordx2",
+            "global_store_dwordx2",
+            "global_load_dwordx3",
+            "global_store_dwordx3",
+            "global_load_dwordx4",
+            "global_store_dwordx4",
+            "s_mov_b64",
+            "s_endpgm",
+        ]
+    );
+    let tid = g_prog
+        .inputs
+        .iter()
+        .find(|(r, _)| *r == Reg::V(0))
+        .unwrap()
+        .1;
+    let g_io = Io {
+        inputs: vec![(tid, crate::io::Input::ThreadIdInGroup(0))],
+        interps: Vec::new(),
+        exports: Vec::new(),
+        initialized_sgprs: None,
+    };
+    let g_mod = emit_compute(&g_prog, &g_io, 4, [32, 1, 1]).expect("emit guarded global x2/x3/x4");
+    validate_vulkan_spirv("guarded_global_x2_x3_x4", &g_mod.words);
+    assert_function_controls("guarded_global_x2_x3_x4", &g_mod.words);
+    let g_insts = instructions(&g_mod.words);
+    let u32_ty = type_32(&g_insts, 21);
+    let ptr_u32 = g_insts
+        .iter()
+        .find(|(op, ops)| *op == OP_TYPE_POINTER && ops[1] == 5349 && ops[2] == u32_ty)
+        .map(|(_, ops)| ops[0])
+        .expect("PhysicalStorageBuffer u32 pointer type");
+    assert!(
+        g_insts
+            .iter()
+            .filter(|(op, _)| *op == OP_CONVERT_U_TO_PTR)
+            .all(|(_, ops)| ops[0] == ptr_u32),
+        "all OpConvertUToPtr must keep u32 PhysicalStorageBuffer pointer type"
+    );
+    // 6 multi-dword helpers (load/store x2/x3/x4) + main = 7 functions; 6 calls total.
+    assert_eq!(g_insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(), 7);
+    assert_eq!(
+        function_calls(&g_insts).len(),
+        6,
+        "1 batched OpFunctionCall per global x2/x3/x4 load/store"
+    );
+
+    const SRC: u64 = 0x10_0000;
+    const DST: u64 = 0x20_0000;
+    let mut mem = std::collections::BTreeMap::new();
+    for lane in 0..8u64 {
+        for (off, w) in [(0u64, 2u64), (256, 3), (512, 4)] {
+            for i in 0..w {
+                mem.insert(
+                    SRC + off + lane * 16 + i * 4,
+                    (0xA000 + off * 16 + lane * 16 + i) as u32,
+                );
+            }
+        }
+    }
+    eval_spirv_wave(
+        &g_mod.words,
+        &[SRC as u32, 0, DST as u32, 0],
+        32,
+        &mut mem,
+    );
+    for lane in 0..8u64 {
+        for (off, w) in [(0u64, 2u64), (256, 3), (512, 4)] {
+            for i in 0..w {
+                let got = mem.get(&(DST + off + lane * 16 + i * 4)).copied();
+                let want = if lane < 4 {
+                    Some((0xA000 + off * 16 + lane * 16 + i) as u32)
+                } else {
+                    None
+                };
+                assert_eq!(got, want, "lane={lane} off={off} i={i}");
+            }
+        }
+    }
+    eprintln!(
+        "guarded_global_x2_x3_x4: words={} funcs={} calls={}",
+        g_mod.words.len(),
+        g_insts.iter().filter(|(op, _)| *op == OP_FUNCTION).count(),
+        function_calls(&g_insts).len()
+    );
 }

@@ -1,4 +1,4 @@
-//! Per-block dead-old-lane analysis for `EXEC`-masked VGPR writes.
+//! Dominator-aware dead-old-lane analysis for `EXEC`-masked VGPR writes.
 //!
 //! When a VGPR write `value` is emitted under a narrowed `EXEC` mask `M`,
 //! `select_write` normally emits `OpSelect(M, new_id, old_id)` (plus any
@@ -13,24 +13,27 @@
 //!   decorated value, not a Fragment returning atomic (`finish_vector_masked`
 //!   selects on an explicit `exec_guard` rather than `EXEC`), and not used as
 //!   a `pc_rel` dead-old-dst replacement.
-//! - Every use of `value` in the entire program is strictly later in the SAME
-//!   basic block `bi` (`use_ii > def_ii`), with NO uses in any `OpPhi` and NO
-//!   uses in any other block.
+//! - `value` has NO uses in any `OpPhi`, and every instruction use `(ubi, uii)`
+//!   is either strictly later in the same basic block (`ubi == bi && uii > def_ii`)
+//!   or in a block `ubi` strictly dominated by `bi` (`dominators.dominates(bi, ubi)`).
 //! - For every read `(ureg, uval)` with `uval == value` at `use_inst`:
 //!   - `ureg` must be a VGPR `Reg::V(r)`.
-//!   - If `use_inst` writes `Reg::V(r)` to `dst_u`, then `dst_u` MUST itself be
-//!     in `dead_old_lanes` (otherwise `use_inst`'s `OpSelect` retains `value`
-//!     on `!M_use` lanes, exposing `!M_def`).
+//!   - If `use_inst` writes `Reg::V(r)` to `dst_u`, then either `dst_u` is
+//!     itself in `dead_old_lanes`, or (within the same block `ubi == bi`)
+//!     `old_override` forwarding can soundly pass `old_0` on `!M_use`.
 //!   - If `value` is read as an operand (i.e. not overwritten in `r`, or
 //!     `uses_destination(program, use_inst, r)` is true), then `use_inst` must
 //!     be on the strictly lane-local / `EXEC`-guarded allowlist, its `EXEC`
 //!     mask `M_use` must be provably a subset of `M_def` (in both halves for
-//!     wave64), and for guarded memory/LDS/image consumers
-//!     `memory_guard_needed(program, use_inst)` must be true.
+//!     wave64) via the acyclic inter-block mask DAG (loop-header phis are left
+//!     unconstrained so loop back-edge widening stays conservative), and for
+//!     guarded memory/LDS/image consumers `memory_guard_needed(program, use_inst)`
+//!     must be true.
 //!
-//! Because every allowed dependency goes strictly forward inside a single
-//! basic block (`use_ii > def_ii`), a single reverse pass computes the exact
-//! greatest fixpoint in linear time.
+//! Because every allowed dependency goes strictly forward along the dominator
+//! tree (or strictly forward inside a single block), a single dominator-tree
+//! postorder pass (with reverse instruction order within each block) computes
+//! the exact greatest fixpoint in linear time.
 
 use super::*;
 use crate::spirv::wqm::is_returning_atomic;
@@ -55,10 +58,11 @@ enum SrcMask {
     Opaque,
 }
 
-/// Forward per-block mask subset DAG over scalar mask dwords.
+/// Acyclic inter-block mask subset DAG over SSA scalar mask dwords.
 struct MaskGraph {
     rep: HashMap<Value, Value>,
     nodes: HashMap<Value, MaskNode>,
+    multi_joins: HashMap<Value, Vec<Value>>,
     zeros: HashSet<Value>,
     /// In wave64, validated whole-mask `(lo -> hi)` pairs matching the
     /// emitter's single-boolean mask lowering (`wave/logic.rs`). Split-half
@@ -70,7 +74,7 @@ struct MaskGraph {
 }
 
 impl MaskGraph {
-    fn new(program: &Program, block: &crate::ir::Block, split_wave64_exec: bool) -> Self {
+    fn new(program: &Program, split_wave64_exec: bool) -> Self {
         let mut pair_hi = HashMap::new();
         if program.wave64 && !split_wave64_exec {
             let exec_lo = Reg::S(crate::ir::EXEC);
@@ -81,29 +85,110 @@ impl MaskGraph {
             ) {
                 pair_hi.insert(lo, hi);
             }
-            if let (Some(lo), Some(hi)) = (
-                block
-                    .phis
-                    .iter()
-                    .find(|p| p.reg == exec_lo)
-                    .map(|p| p.value),
-                block
-                    .phis
-                    .iter()
-                    .find(|p| p.reg == exec_hi)
-                    .map(|p| p.value),
-            ) {
-                pair_hi.insert(lo, hi);
+            for block in &program.blocks {
+                if let (Some(lo), Some(hi)) = (
+                    block
+                        .phis
+                        .iter()
+                        .find(|p| p.reg == exec_lo)
+                        .map(|p| p.value),
+                    block
+                        .phis
+                        .iter()
+                        .find(|p| p.reg == exec_hi)
+                        .map(|p| p.value),
+                ) {
+                    pair_hi.insert(lo, hi);
+                }
             }
-            // Also seed any non-split aligned SGPR mask phi pair when its own
-            // inputs appear strictly as genuine pairs in the emitter.
         }
         Self {
             rep: HashMap::new(),
             nodes: HashMap::new(),
+            multi_joins: HashMap::new(),
             zeros: HashSet::new(),
             pair_hi,
             split_wave64_exec,
+        }
+    }
+
+    fn record_non_loop_phis(
+        &mut self,
+        block: &crate::ir::Block,
+        reachable: &[bool],
+        wave64: bool,
+    ) {
+        let active_preds: Vec<usize> = block
+            .preds
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &pred)| (pred < reachable.len() && reachable[pred]).then_some(idx))
+            .collect();
+        if active_preds.is_empty() {
+            return;
+        }
+        for phi in &block.phis {
+            if !matches!(phi.reg, Reg::S(_)) || phi.args.len() != block.preds.len() {
+                continue;
+            }
+            let mut non_zero: Vec<Value> = Vec::with_capacity(active_preds.len());
+            for &idx in &active_preds {
+                let c = self.canon(phi.args[idx]);
+                if c == phi.value {
+                    non_zero.clear();
+                    non_zero.push(phi.value);
+                    break;
+                }
+                if !self.zeros.contains(&c) && !non_zero.contains(&c) {
+                    non_zero.push(c);
+                }
+            }
+            match non_zero.as_slice() {
+                [] => {
+                    self.zeros.insert(phi.value);
+                }
+                &[single] => {
+                    if single != phi.value {
+                        self.set_alias(phi.value, single);
+                    }
+                }
+                &[a, b] => {
+                    if a != phi.value && b != phi.value {
+                        self.nodes.insert(phi.value, MaskNode::Join(a, b));
+                    }
+                }
+                _ => {
+                    if !non_zero.contains(&phi.value) {
+                        self.multi_joins.insert(phi.value, non_zero);
+                    }
+                }
+            }
+        }
+        if wave64 && !self.split_wave64_exec {
+            for lo_phi in &block.phis {
+                let Reg::S(code) = lo_phi.reg else {
+                    continue;
+                };
+                if code % 2 != 0 || lo_phi.args.len() != block.preds.len() {
+                    continue;
+                }
+                let Some(hi_phi) = block
+                    .phis
+                    .iter()
+                    .find(|p| p.reg == Reg::S(code + 1) && p.args.len() == block.preds.len())
+                else {
+                    continue;
+                };
+                if self.pair_hi.contains_key(&lo_phi.value) {
+                    continue;
+                }
+                let all_paired = active_preds
+                    .iter()
+                    .all(|&idx| self.is_valid_pair(lo_phi.args[idx], hi_phi.args[idx]));
+                if all_paired {
+                    self.record_pair(lo_phi.value, hi_phi.value);
+                }
+            }
         }
     }
 
@@ -232,17 +317,20 @@ impl MaskGraph {
         if let Some(&cached) = memo.get(&(s, t)) {
             return cached;
         }
-        let Some(&node) = self.nodes.get(&s) else {
+        let ans = if let Some(&node) = self.nodes.get(&s) {
+            match node {
+                MaskNode::Sub(a) => self.is_subset_dword(a, t, memo),
+                MaskNode::And(a, b) => {
+                    self.is_subset_dword(a, t, memo) || self.is_subset_dword(b, t, memo)
+                }
+                MaskNode::Join(a, b) => {
+                    self.is_subset_dword(a, t, memo) && self.is_subset_dword(b, t, memo)
+                }
+            }
+        } else if let Some(args) = self.multi_joins.get(&s) {
+            args.iter().all(|&a| self.is_subset_dword(a, t, memo))
+        } else {
             return false;
-        };
-        let ans = match node {
-            MaskNode::Sub(a) => self.is_subset_dword(a, t, memo),
-            MaskNode::And(a, b) => {
-                self.is_subset_dword(a, t, memo) || self.is_subset_dword(b, t, memo)
-            }
-            MaskNode::Join(a, b) => {
-                self.is_subset_dword(a, t, memo) && self.is_subset_dword(b, t, memo)
-            }
         };
         memo.insert((s, t), ans);
         ans
@@ -804,13 +892,74 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
         }
     }
 
+    let n = program.blocks.len();
+    let dominators = dominators::Dominators::of_uncounted(program);
+
+    // Compute reachability and reverse postorder (RPO) from entry block 0.
+    let mut reachable = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    if n > 0 {
+        reachable[0] = true;
+        let mut walk = vec![(0usize, 0usize)];
+        while let Some(top) = walk.last_mut() {
+            let (bi, next) = *top;
+            let succs = program.blocks[bi].exit.successors();
+            if let Some(&to) = succs.get(next) {
+                top.1 += 1;
+                if to < n && !reachable[to] {
+                    reachable[to] = true;
+                    walk.push((to, 0));
+                }
+            } else {
+                postorder.push(bi);
+                walk.pop();
+            }
+        }
+    }
+
+    // Build a single acyclic inter-block MaskGraph in RPO. Loop-header phis
+    // are intentionally omitted so loop back-edge widening stays conservative.
+    let mut masks = MaskGraph::new(program, split_wave64_exec);
+    for &bi in postorder.iter().rev() {
+        let block = &program.blocks[bi];
+        let is_loop_header = block
+            .preds
+            .iter()
+            .any(|&pred| pred < n && reachable[pred] && dominators.dominates(bi, pred));
+        if !is_loop_header {
+            masks.record_non_loop_phis(block, &reachable, program.wave64);
+        }
+        for inst in &block.insts {
+            masks.record_inst(inst, program.wave64);
+        }
+    }
+
+    // Build dominator-tree postorder (children before parent) so every
+    // strictly dominated cross-block use is finalized before its definition.
+    let mut dom_postorder = Vec::with_capacity(postorder.len());
+    if n > 0 {
+        let mut walk = vec![(0usize, 0usize)];
+        while let Some(top) = walk.last_mut() {
+            let (bi, next) = *top;
+            let children = dominators.children(bi);
+            if let Some(&child) = children.get(next) {
+                top.1 += 1;
+                walk.push((child, 0));
+            } else {
+                dom_postorder.push(bi);
+                walk.pop();
+            }
+        }
+    }
+
     let mut elided: HashSet<Value> = HashSet::new();
     let mut old_override: HashMap<(usize, usize, u8), Value> = HashMap::new();
     let mut memo: HashMap<(Value, Value), bool> = HashMap::new();
     let mut old_reqs: HashMap<Value, Vec<(Value, Option<Value>)>> = HashMap::new();
     let mut parent_old: HashMap<Value, Value> = HashMap::new();
 
-    for (bi, block) in program.blocks.iter().enumerate() {
+    for bi in dom_postorder {
+        let block = &program.blocks[bi];
         let mut has_candidate = false;
         for inst in &block.insts {
             if !exec_is_all_active(program, inst, uses_exec, all_active, hi_all_active)
@@ -824,16 +973,11 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
             continue;
         }
 
-        let mut masks = MaskGraph::new(program, block, split_wave64_exec);
-        for inst in &block.insts {
-            masks.record_inst(inst, program.wave64);
-        }
-        memo.clear();
         old_reqs.clear();
         parent_old.clear();
 
-        // Single reverse pass computes the exact greatest fixpoint within `bi`,
-        // because every accepted use satisfies `use_ii > def_ii`.
+        // Single reverse pass per block inside dominator-tree postorder
+        // computes the exact greatest fixpoint across blocks.
         for (def_ii, def_inst) in block.insts.iter().enumerate().rev() {
             if exec_is_all_active(program, def_inst, uses_exec, all_active, hi_all_active) {
                 continue;
@@ -900,10 +1044,14 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
                 let ok = match uses_by_val.get(&value) {
                     None => true,
                     Some(sites) => sites.iter().all(|&(ubi, uii)| {
-                        if ubi != bi || uii <= def_ii {
+                        if ubi == bi {
+                            if uii <= def_ii {
+                                return false;
+                            }
+                        } else if !dominators.dominates(bi, ubi) {
                             return false;
                         }
-                        let use_inst = &block.insts[uii];
+                        let use_inst = &program.blocks[ubi].insts[uii];
                         let mut operand_checked = false;
                         use_inst.reads.iter().all(|&(ureg, uval)| {
                             if uval != value {
@@ -920,10 +1068,11 @@ pub(in crate::spirv::emit_stage) fn analyze_dead_old_lanes(
                                 && !elided.contains(&dst_u)
                             {
                                 // `use_inst` keeps its `OpSelect`: forward `old_0` on `!M_use`
-                                // iff `r == def_r`, `old_0` is safe, `use_inst` isn't a
-                                // Fragment returning atomic or `pc_rel` replacement site,
-                                // and `M_def ⊆ M_use`.
-                                if r != def_r
+                                // strictly within the same block `ubi == bi`, iff `r == def_r`,
+                                // `old_0` is safe, `use_inst` isn't a Fragment returning atomic
+                                // or `pc_rel` replacement site, and `M_def ⊆ M_use`.
+                                if ubi != bi
+                                    || r != def_r
                                     || (stage == Stage::Fragment && is_returning_atomic(use_inst))
                                     || pc_rel.dead_pc_old_dst().contains_key(&(bi, uii, r))
                                     || def_old_ok().is_none()

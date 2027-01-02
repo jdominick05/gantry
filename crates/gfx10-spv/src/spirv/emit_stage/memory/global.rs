@@ -122,59 +122,102 @@ impl StageEmit<'_> {
                         what: "load result",
                     });
                 }
-                let four64 = make_four64(writer, dwords)?;
-                let mut address = address;
-                for i in 0..dwords as usize {
-                    let dst_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
-                        offset,
-                        what: "load destination",
-                    })?;
-                    let value = find_dst_reg(dst_reg)?;
-                    let slot = self.slot(value, offset)?;
-                    let target = if self.uses_exec { writer.id() } else { slot };
-                    if wait_load {
-                        let function = self.global_atomic_load.ok_or(ShaderError::Unsupported {
-                            offset,
-                            what: "global atomic load helper",
-                        })?;
-                        let allowed = allowed.unwrap_or(self.true_id);
-                        writer.op(
-                            OP_FUNCTION_CALL,
-                            &[self.u32_type, target, function, address, allowed],
-                        );
+                if (2..=4).contains(&dwords) && (wait_load || allowed.is_some()) {
+                    let w_idx = (dwords - 2) as usize;
+                    let (function, vec_ty) = if wait_load {
+                        let func = self.global_atomic_load_x[w_idx].ok_or(
+                            ShaderError::Unsupported {
+                                offset,
+                                what: "global atomic load helper",
+                            },
+                        )?;
+                        let vty = self.guarded_vec_type(dwords, offset)?;
+                        (func, vty)
                     } else {
-                        match allowed {
-                            Some(allowed) => {
-                                let function =
-                                    self.guarded_load.ok_or(ShaderError::Unsupported {
-                                        offset,
-                                        what: "guarded load helper",
-                                    })?;
-                                writer.op(
-                                    OP_FUNCTION_CALL,
-                                    &[self.u32_type, target, function, address, allowed],
-                                );
-                            }
-                            None => {
-                                let pointer = writer.id();
-                                writer.op(
-                                    OP_CONVERT_U_TO_PTR,
-                                    &[self.value_pointer, pointer, address],
-                                );
-                                writer.op(
-                                    OP_LOAD,
-                                    &[self.u32_type, target, pointer, MEMORY_ACCESS_ALIGNED, 4],
-                                );
+                        let func =
+                            self.guarded_load_x[w_idx].ok_or(ShaderError::Unsupported {
+                                offset,
+                                what: "guarded load helper",
+                            })?;
+                        let vty = self.guarded_vec_type(dwords, offset)?;
+                        (func, vty)
+                    };
+                    let allowed_id = allowed.unwrap_or(self.true_id);
+                    let loaded = writer.id();
+                    writer.op(
+                        OP_FUNCTION_CALL,
+                        &[vec_ty, loaded, function, address, allowed_id],
+                    );
+                    for i in 0..dwords as usize {
+                        let dst_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "load destination",
+                        })?;
+                        let value = find_dst_reg(dst_reg)?;
+                        let slot = self.slot(value, offset)?;
+                        let target = if self.uses_exec { writer.id() } else { slot };
+                        writer.op(
+                            OP_COMPOSITE_EXTRACT,
+                            &[self.u32_type, target, loaded, i as u32],
+                        );
+                        self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
+                    }
+                } else {
+                    let four64 = make_four64(writer, dwords)?;
+                    let mut address = address;
+                    for i in 0..dwords as usize {
+                        let dst_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "load destination",
+                        })?;
+                        let value = find_dst_reg(dst_reg)?;
+                        let slot = self.slot(value, offset)?;
+                        let target = if self.uses_exec { writer.id() } else { slot };
+                        if wait_load {
+                            let function =
+                                self.global_atomic_load.ok_or(ShaderError::Unsupported {
+                                    offset,
+                                    what: "global atomic load helper",
+                                })?;
+                            let allowed = allowed.unwrap_or(self.true_id);
+                            writer.op(
+                                OP_FUNCTION_CALL,
+                                &[self.u32_type, target, function, address, allowed],
+                            );
+                        } else {
+                            match allowed {
+                                Some(allowed) => {
+                                    let function =
+                                        self.guarded_load.ok_or(ShaderError::Unsupported {
+                                            offset,
+                                            what: "guarded load helper",
+                                        })?;
+                                    writer.op(
+                                        OP_FUNCTION_CALL,
+                                        &[self.u32_type, target, function, address, allowed],
+                                    );
+                                }
+                                None => {
+                                    let pointer = writer.id();
+                                    writer.op(
+                                        OP_CONVERT_U_TO_PTR,
+                                        &[self.value_pointer, pointer, address],
+                                    );
+                                    writer.op(
+                                        OP_LOAD,
+                                        &[self.u32_type, target, pointer, MEMORY_ACCESS_ALIGNED, 4],
+                                    );
+                                }
                             }
                         }
-                    }
-                    self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
-                    if let Some(four64) = four64
-                        && i + 1 < dwords as usize
-                    {
-                        let next = writer.id();
-                        writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
-                        address = next;
+                        self.finish_vector_pc_safe(writer, defined, inst, value, target, Ty::U32)?;
+                        if let Some(four64) = four64
+                            && i + 1 < dwords as usize
+                        {
+                            let next = writer.id();
+                            writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                            address = next;
+                        }
                     }
                 }
             }
@@ -192,46 +235,82 @@ impl StageEmit<'_> {
                         what: "store data",
                     });
                 };
-                let four64 = make_four64(writer, dwords)?;
-                let mut address = address;
-                for i in 0..dwords as usize {
-                    let data_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
-                        offset,
-                        what: "store data",
-                    })?;
-                    let stored = self.read_vdata_u32(
-                        writer,
-                        defined,
-                        inst,
-                        data_reg,
-                        true,
-                        "store value",
-                        offset,
+                if (2..=4).contains(&dwords)
+                    && let Some(allowed) = allowed
+                {
+                    let function = self.guarded_store_x[(dwords - 2) as usize].ok_or(
+                        ShaderError::Unsupported {
+                            offset,
+                            what: "guarded store helper",
+                        },
                     )?;
-                    match allowed {
-                        Some(allowed) => {
-                            let function = self.guarded_store.ok_or(ShaderError::Unsupported {
-                                offset,
-                                what: "guarded store helper",
-                            })?;
-                            let out = writer.id();
-                            writer.op(
-                                OP_FUNCTION_CALL,
-                                &[self.void_type, out, function, address, stored, allowed],
-                            );
-                        }
-                        None => {
-                            let pointer = writer.id();
-                            writer.op(OP_CONVERT_U_TO_PTR, &[self.value_pointer, pointer, address]);
-                            writer.op(OP_STORE, &[pointer, stored, MEMORY_ACCESS_ALIGNED, 4]);
-                        }
+                    let out = writer.id();
+                    let mut ops = Vec::with_capacity(4 + dwords as usize);
+                    ops.extend_from_slice(&[self.void_type, out, function, address]);
+                    for i in 0..dwords as usize {
+                        let data_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "store data",
+                        })?;
+                        let stored = self.read_vdata_u32(
+                            writer,
+                            defined,
+                            inst,
+                            data_reg,
+                            true,
+                            "store value",
+                            offset,
+                        )?;
+                        ops.push(stored);
                     }
-                    if let Some(four64) = four64
-                        && i + 1 < dwords as usize
-                    {
-                        let next = writer.id();
-                        writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
-                        address = next;
+                    ops.push(allowed);
+                    writer.op(OP_FUNCTION_CALL, &ops);
+                } else {
+                    let four64 = make_four64(writer, dwords)?;
+                    let mut address = address;
+                    for i in 0..dwords as usize {
+                        let data_reg = reg.checked_add(i as u8).ok_or(ShaderError::Unsupported {
+                            offset,
+                            what: "store data",
+                        })?;
+                        let stored = self.read_vdata_u32(
+                            writer,
+                            defined,
+                            inst,
+                            data_reg,
+                            true,
+                            "store value",
+                            offset,
+                        )?;
+                        match allowed {
+                            Some(allowed) => {
+                                let function =
+                                    self.guarded_store.ok_or(ShaderError::Unsupported {
+                                        offset,
+                                        what: "guarded store helper",
+                                    })?;
+                                let out = writer.id();
+                                writer.op(
+                                    OP_FUNCTION_CALL,
+                                    &[self.void_type, out, function, address, stored, allowed],
+                                );
+                            }
+                            None => {
+                                let pointer = writer.id();
+                                writer.op(
+                                    OP_CONVERT_U_TO_PTR,
+                                    &[self.value_pointer, pointer, address],
+                                );
+                                writer.op(OP_STORE, &[pointer, stored, MEMORY_ACCESS_ALIGNED, 4]);
+                            }
+                        }
+                        if let Some(four64) = four64
+                            && i + 1 < dwords as usize
+                        {
+                            let next = writer.id();
+                            writer.op(OP_IADD, &[self.u64_type, next, address, four64]);
+                            address = next;
+                        }
                     }
                 }
             }
