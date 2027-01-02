@@ -514,9 +514,13 @@ pub(super) fn emit_stage_with_emit_options(
         heap_load_dword: decls.heap_load_dword_fn,
         heap_atomic_load_dword: decls.heap_atomic_load_dword_fn,
         guarded_load: decls.guarded_load_fn,
+        guarded_load_x: decls.guarded_load_x_fns,
         guarded_atomic_load: decls.guarded_atomic_load_fn,
+        guarded_atomic_load_x: decls.guarded_atomic_load_x_fns,
         global_atomic_load: decls.global_atomic_load_fn,
+        global_atomic_load_x: decls.global_atomic_load_x_fns,
         guarded_store: decls.guarded_store_fn,
+        guarded_store_x: decls.guarded_store_x_fns,
         flush_denormal_fn: decls.flush_denormal_fn,
         legacy_mul_fn: decls.legacy_mul_fn,
         transcendental_fns: decls.transcendental_fns,
@@ -644,6 +648,8 @@ pub(super) fn emit_stage_with_emit_options(
         unlaunched_masks: &setup.unlaunched_masks,
         dpp_exists: setup.dpp_exists,
         uvec4_type: decls.uvec4_type,
+        uvec2_zero: decls.uvec2_zero,
+        uvec3_zero: decls.uvec3_zero,
         uvec4_zero: decls.uvec4_zero,
         subgroup_lane: decls.header.subgroup_lane,
         hoisted_lane_id: std::cell::Cell::new(None),
@@ -814,12 +820,16 @@ pub(super) struct StageEmit<'a> {
     /// S4c/S5c's guarded dword load and store, when used: the MUBUF
     /// whole-access check and a narrowed EXEC mask are one boolean.
     guarded_load: Option<u32>,
+    guarded_load_x: [Option<u32>; 3],
     /// Device-scope acquire atomic variant of `guarded_load` for wait loops.
     guarded_atomic_load: Option<u32>,
+    guarded_atomic_load_x: [Option<u32>; 3],
     /// Alignment-safe Device-scope acquire atomic load for `global_load_dword*`
     /// wait loops (aligned fast path, two aligned atomics when unaligned).
     global_atomic_load: Option<u32>,
+    global_atomic_load_x: [Option<u32>; 3],
     guarded_store: Option<u32>,
+    guarded_store_x: [Option<u32>; 3],
     /// Shared denormal flush (`f32 -> f32`) and legacy multiply (`f32, f32 -> f32`)
     /// helpers, emitted only when the program uses them.
     flush_denormal_fn: Option<u32>,
@@ -986,7 +996,10 @@ pub(super) struct StageEmit<'a> {
     dpp_exists: bool,
     /// The ballot result type, when the module has a wave decision.
     uvec4_type: Option<u32>,
-    /// Zero `uvec4` constant for `image_load` and `load_mip` OOB/null returns.
+    /// Zero `uvec2`/`uvec3`/`uvec4` constants for guarded multi-dword loads and
+    /// `image_load`/`load_mip` OOB/null returns.
+    uvec2_zero: Option<u32>,
+    uvec3_zero: Option<u32>,
     uvec4_zero: Option<u32>,
     /// `SubgroupLocalInvocationId`, when `v_mbcnt` needs the lane index.
     subgroup_lane: Option<u32>,
@@ -1347,6 +1360,24 @@ impl StageEmit<'_> {
                 self.all_active,
                 self.hi_all_active,
             )
+    }
+
+    pub(super) fn guarded_vec_type(&self, dwords: u32, offset: usize) -> Result<u32, ShaderError> {
+        match dwords {
+            2 => self.uvec2_type.ok_or(ShaderError::Unsupported {
+                offset,
+                what: "uvec2 type",
+            }),
+            3 => Ok(self.vec3_type),
+            4 => self.uvec4_type.ok_or(ShaderError::Unsupported {
+                offset,
+                what: "uvec4 type",
+            }),
+            _ => Err(ShaderError::Unsupported {
+                offset,
+                what: "guarded vector width",
+            }),
+        }
     }
 
     pub(super) fn can_elide_exec_select_value(&self, inst: &Inst, value: Value) -> bool {

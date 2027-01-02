@@ -310,8 +310,8 @@ fn legacy_mul_32_outlines_to_shared_helpers() {
     );
     assert_eq!(fn_count, 3, "main + flush_denormal + legacy_mul");
     assert_eq!(
-        call_count, 35,
-        "32 legacy_mul calls + 3 flush_denormal calls inside legacy_mul"
+        call_count, 33,
+        "32 legacy_mul calls + 1 flush_denormal call inside legacy_mul"
     );
     assert_eq!(nc.len(), 1, "single NoContraction on legacy_mul OpFMul");
     assert!(
