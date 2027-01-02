@@ -799,3 +799,250 @@ fn the_bounds_follow_what_the_device_reports() {
     let unknown = PoolCacheLimits::from_reported(0, false, 1);
     assert_eq!(unknown.max_total_pools, 2);
 }
+
+fn acquire_tracked(
+    fake: &Fake,
+    shared: &SharedPools<u32, u32>,
+    key: PoolKey,
+    cached_completed: u64,
+    queries: &AtomicU32,
+) -> Result<TestLease, &'static str> {
+    let lease = shared.acquire_with(fake, key, cached_completed, || {
+        assert!(
+            shared.set.try_lock().is_ok(),
+            "completed_now called while SharedPools::set lock is held"
+        );
+        queries.fetch_add(1, Ordering::Relaxed);
+        fake.completed()
+    })?;
+    let mut pools = fake.pools();
+    let buffer = pools
+        .get_mut(&lease.pool)
+        .expect("a live pool")
+        .get_mut(&lease.buffer)
+        .expect("a live buffer");
+    if !buffer.owned {
+        assert!(!buffer.recording, "reused a recording buffer");
+        assert!(
+            buffer.pending_until <= fake.completed(),
+            "reused a pending buffer"
+        );
+        assert!(
+            !buffer.needs_reset,
+            "reused a buffer without resetting its pool"
+        );
+        buffer.owned = true;
+    }
+    Ok(lease)
+}
+
+#[test]
+fn spare_take_avoids_completed_query_reset_and_allocate() {
+    let (fake, shared) = shared();
+    let a = recorded(&fake, &shared, COPY, 1024);
+    let b = recorded(&fake, &shared, COPY, 1024);
+    fake.abandon(&shared, &a);
+    fake.abandon(&shared, &b);
+
+    // Reset once to populate one leftover spare in `pool a`, and hold it while
+    // creating a second pool to drain so both coexist under the same key.
+    let c = fake.acquire(&shared, COPY, fake.completed()).unwrap();
+    assert_eq!(c.pool, a.pool);
+    let draining = fake.acquire(&shared, COPY, fake.completed()).unwrap();
+    assert_ne!(draining.pool, a.pool);
+
+    fake.record(&c);
+    fake.end(&c);
+    fake.submit(&shared, &c);
+    shared.give_back(c.id, 1024);
+
+    fake.record(&draining);
+    fake.end(&draining);
+    let drain_val = fake.submit(&shared, &draining);
+    shared.give_back(draining.id, POOL_DRAIN_BYTES);
+    assert!(stats(&shared).command_pools_in_flight >= 1);
+    assert!(drain_val > 0);
+
+    let resets_before = fake.resets();
+    let allocates_before = fake.allocates();
+    let created_before = stats(&shared).command_pools_created;
+
+    let queries = AtomicU32::new(0);
+    let reused = acquire_tracked(&fake, &shared, COPY, 0, &queries).unwrap();
+    assert_eq!(reused.pool, a.pool);
+    assert_ne!(reused.buffer, c.buffer);
+    assert_eq!(queries.load(Ordering::Relaxed), 0);
+    assert_eq!(fake.resets(), resets_before);
+    assert_eq!(fake.allocates(), allocates_before);
+    assert_eq!(stats(&shared).command_pools_created, created_before);
+    fake.end(&reused);
+    shared.give_back(reused.id, 1024);
+    fake.abandon(&shared, &reused);
+}
+
+#[test]
+fn spare_take_prefers_idle_pool_with_ready_spare_over_empty_top() {
+    let (fake, shared) = shared();
+    // Pool 1: reset with 2 buffers so 1 leftover spare remains.
+    let a = recorded(&fake, &shared, COPY, 1024);
+    let b = recorded(&fake, &shared, COPY, 1024);
+    fake.abandon(&shared, &a);
+    fake.abandon(&shared, &b);
+    let c = fake.acquire(&shared, COPY, fake.completed()).unwrap();
+    assert_eq!(c.pool, a.pool);
+    // Pool 2: no spares, pending finished buffer.
+    let d = fake.acquire(&shared, COPY, fake.completed()).unwrap();
+    assert_ne!(d.pool, a.pool);
+    fake.record(&c);
+    fake.end(&c);
+    fake.record(&d);
+    fake.end(&d);
+    let _v = fake.submit(&shared, &d);
+    fake.abandon(&shared, &c);
+    // Return pool 1 first (deeper), then pool 2 last (top of LIFO stack).
+    shared.give_back(c.id, 1024);
+    shared.give_back(d.id, 1024);
+
+    let resets_before = fake.resets();
+    let allocates_before = fake.allocates();
+    let created_before = stats(&shared).command_pools_created;
+    let queries = AtomicU32::new(0);
+    let picked = acquire_tracked(&fake, &shared, COPY, 0, &queries).unwrap();
+    assert_eq!(picked.pool, a.pool);
+    assert_eq!(queries.load(Ordering::Relaxed), 0);
+    assert_eq!(fake.resets(), resets_before);
+    assert_eq!(fake.allocates(), allocates_before);
+    assert_eq!(stats(&shared).command_pools_created, created_before);
+    fake.end(&picked);
+    shared.give_back(picked.id, 1024);
+    fake.abandon(&shared, &picked);
+}
+
+#[test]
+fn exhausted_spares_and_draining_pools_query_completed_outside_lock() {
+    // Subcase A: idle pool has no spares and a pending buffer past `cached_completed`.
+    {
+        let (fake, shared) = shared();
+        let first = recorded(&fake, &shared, COPY, 1024);
+        let value = fake.submit(&shared, &first);
+        fake.complete(value);
+        let queries = AtomicU32::new(0);
+        let reused = acquire_tracked(&fake, &shared, COPY, 0, &queries).unwrap();
+        assert_eq!(reused.pool, first.pool);
+        assert_eq!(reused.buffer, first.buffer);
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.resets(), 1);
+        assert_eq!(fake.allocates(), 1);
+        fake.end(&reused);
+        shared.give_back(reused.id, 1024);
+        fake.abandon(&shared, &reused);
+    }
+
+    // Subcase B: draining pool settles when `completed_now` advances past it.
+    {
+        let (fake, shared) = shared();
+        let first = recorded(&fake, &shared, COPY, POOL_DRAIN_BYTES);
+        let value = fake.submit(&shared, &first);
+        assert_eq!(stats(&shared).command_pools_cached, 0);
+        assert_eq!(stats(&shared).command_pools_in_flight, 1);
+        fake.complete(value);
+        let queries = AtomicU32::new(0);
+        let reused = acquire_tracked(&fake, &shared, COPY, 0, &queries).unwrap();
+        assert_eq!(reused.pool, first.pool);
+        assert_eq!(reused.buffer, first.buffer);
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.resets(), 1);
+        assert_eq!(stats(&shared).command_pools_in_flight, 0);
+        assert_eq!(stats(&shared).command_pools_created, 1);
+        fake.end(&reused);
+        shared.give_back(reused.id, 1024);
+        fake.abandon(&shared, &reused);
+    }
+
+    // Subcase C: leftover spare at `discard_bytes` (with `drain_bytes > discard_bytes`)
+    // is NOT treated as a ready spare and still resets with RELEASE_RESOURCES.
+    {
+        let (fake, shared) = shared();
+        shared.set_limits(PoolCacheLimits {
+            drain_bytes: POOL_DISCARD_BYTES * 2,
+            ..limits()
+        });
+        let a = recorded(&fake, &shared, COPY, 1024);
+        let b = recorded(&fake, &shared, COPY, 1024);
+        let c = recorded(&fake, &shared, COPY, 1024);
+        fake.abandon(&shared, &a);
+        fake.abandon(&shared, &b);
+        fake.abandon(&shared, &c);
+        // Reset leaves 2 spares.
+        let d = recorded(&fake, &shared, COPY, POOL_DISCARD_BYTES - 1);
+        let v = fake.submit(&shared, &d);
+        fake.complete(v);
+        // Take 1 spare below discard (no query, no reset).
+        let queries = AtomicU32::new(0);
+        let e = acquire_tracked(&fake, &shared, COPY, 0, &queries).unwrap();
+        assert_eq!(queries.load(Ordering::Relaxed), 0);
+        assert_eq!(fake.resets(), 1);
+        fake.end(&e);
+        shared.give_back(e.id, 1024);
+        let v2 = fake.submit(&shared, &e);
+        fake.complete(v2);
+        // Now `recorded >= discard_bytes` while 1 spare remains: must query & reset with RELEASE_RESOURCES.
+        let f = acquire_tracked(&fake, &shared, COPY, 0, &queries).unwrap();
+        assert_eq!(f.pool, a.pool);
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.resets(), 2);
+        assert_eq!(fake.released(), 1);
+        fake.end(&f);
+        shared.give_back(f.id, 1024);
+        fake.abandon(&shared, &f);
+    }
+}
+
+#[test]
+fn fast_path_skips_completed_query_for_lost_done_and_empty_buckets() {
+    // Empty idle bucket with only another key draining -> creates without querying.
+    {
+        let (fake, shared) = shared();
+        let copy = recorded(&fake, &shared, COPY, POOL_DRAIN_BYTES);
+        fake.submit(&shared, &copy);
+        let queries = AtomicU32::new(0);
+        let compute = acquire_tracked(&fake, &shared, COMPUTE, 0, &queries).unwrap();
+        assert_ne!(compute.pool, copy.pool);
+        assert_eq!(queries.load(Ordering::Relaxed), 0);
+        fake.end(&compute);
+        shared.give_back(compute.id, 1024);
+        fake.abandon(&shared, &compute);
+    }
+
+    // Idle pool with no spares that is already done at `cached_completed` resets without querying.
+    {
+        let (fake, shared) = shared();
+        let first = recorded(&fake, &shared, COPY, 1024);
+        let value = fake.submit(&shared, &first);
+        fake.complete(value);
+        let queries = AtomicU32::new(0);
+        let reused = acquire_tracked(&fake, &shared, COPY, value, &queries).unwrap();
+        assert_eq!(reused.pool, first.pool);
+        assert_eq!(queries.load(Ordering::Relaxed), 0);
+        assert_eq!(fake.resets(), 1);
+        fake.end(&reused);
+        shared.give_back(reused.id, 1024);
+        fake.abandon(&shared, &reused);
+    }
+
+    // Lost device skips `completed_now` and creates a fresh pool.
+    {
+        let (fake, shared) = shared();
+        let first = recorded(&fake, &shared, COPY, 0);
+        shared.lose(&fake, 0);
+        let queries = AtomicU32::new(0);
+        let fresh = acquire_tracked(&fake, &shared, COPY, 0, &queries).unwrap();
+        assert_ne!(fresh.pool, first.pool);
+        assert_eq!(queries.load(Ordering::Relaxed), 0);
+        shared.give_back(fresh.id, 0);
+        assert_eq!(stats(&shared).command_pools_cached, 0);
+        fake.abandon(&shared, &first);
+        fake.abandon(&shared, &fresh);
+        shared.destroy_all(&fake);
+    }
+}

@@ -1259,7 +1259,7 @@ impl RootState {
     }
 
     /// The bound signature's field for `parameter`.
-    fn field(&self, parameter: u32) -> GpuResult<Field> {
+    fn field(&self, parameter: u32) -> GpuResult<&Field> {
         let bound = self
             .bound
             .as_ref()
@@ -1268,7 +1268,6 @@ impl RootState {
             .layout
             .fields
             .get(parameter as usize)
-            .cloned()
             .ok_or(GpuError::InvalidArgument("root parameter does not exist"))
     }
 
@@ -1282,7 +1281,7 @@ impl RootState {
         if constants.data.len() > max_dwords as usize {
             return Err(GpuError::OutOfRange);
         }
-        let at = match self.field(constants.parameter)? {
+        let at = match *self.field(constants.parameter)? {
             Field::Constants { at, count } if constants.data.len() <= count as usize => at,
             Field::Constants { .. } => {
                 return Err(GpuError::InvalidArgument(
@@ -1303,7 +1302,7 @@ impl RootState {
         if descriptor.size == 0 {
             return Err(GpuError::InvalidArgument("empty root descriptor"));
         }
-        let at = match self.field(descriptor.parameter)? {
+        let at = match *self.field(descriptor.parameter)? {
             Field::Descriptor { at } => at as usize,
             _ => return Err(GpuError::InvalidArgument("root parameter kind mismatch")),
         };
@@ -1355,15 +1354,18 @@ impl RootState {
         // With no pipeline the mock has no signature to check against.
         let at = match &self.bound {
             None => None,
-            Some(_) => {
-                let (at, declared) = match self.field(table.parameter)? {
-                    Field::Table { at, ranges } => (at, ranges),
-                    _ => return Err(GpuError::InvalidArgument("root parameter kind mismatch")),
+            Some(bound) => {
+                let (at, declared) = match bound.layout.fields.get(table.parameter as usize) {
+                    Some(Field::Table { at, ranges }) => (*at, ranges.as_slice()),
+                    Some(_) => {
+                        return Err(GpuError::InvalidArgument("root parameter kind mismatch"))
+                    }
+                    None => return Err(GpuError::InvalidArgument("root parameter does not exist")),
                 };
                 if declared.len() != table.ranges.len() {
                     return Err(MISMATCH);
                 }
-                for (range, expected) in table.ranges.iter().zip(&declared) {
+                for (range, expected) in table.ranges.iter().zip(declared) {
                     if kind(range.heap)? != expected.kind || range.count != expected.count {
                         return Err(MISMATCH);
                     }
@@ -1371,22 +1373,33 @@ impl RootState {
                 Some(at as usize)
             }
         };
-        let addresses = table
-            .ranges
-            .iter()
-            .map(&mut resolve)
-            .collect::<GpuResult<Vec<u64>>>()?;
+        const INLINE_RANGES: usize = 8;
+        let count = table.ranges.len();
+        let mut inline_addresses = [0u64; INLINE_RANGES];
+        let mut overflow_addresses = Vec::new();
+        let addresses: &[u64] = if count <= INLINE_RANGES {
+            for (dst, range) in inline_addresses[..count].iter_mut().zip(table.ranges) {
+                *dst = resolve(range)?;
+            }
+            &inline_addresses[..count]
+        } else {
+            overflow_addresses.reserve_exact(count);
+            for range in table.ranges {
+                overflow_addresses.push(resolve(range)?);
+            }
+            &overflow_addresses
+        };
         let (Some(at), Some(bound)) = (at, self.bound.as_mut()) else {
             return Err(GpuError::InvalidArgument("root binding without a pipeline"));
         };
-        for (index, address) in addresses.iter().enumerate() {
+        for (index, &address) in addresses.iter().enumerate() {
             let dword = at + 2 * index;
-            self.shadow[dword] = *address as u32;
-            self.shadow[dword + 1] = (*address >> 32) as u32;
+            self.shadow[dword] = address as u32;
+            self.shadow[dword + 1] = (address >> 32) as u32;
         }
         let bit = table_bit(&bound.layout.fields, table.parameter as usize);
         bound.tables |= bit;
-        Ok(at..at + 2 * addresses.len())
+        Ok(at..at + 2 * count)
     }
 }
 
@@ -1538,5 +1551,69 @@ impl<S, P> Roots<S, P> {
                 .map(|s| RetiredRoot::Signature(s.payload)),
         );
         all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_writes_inline_and_overflow_ranges_atomically() {
+        for count in [8usize, 10usize] {
+            let table_ranges: Vec<TableRange> = (0..count)
+                .map(|_| TableRange::new(DescriptorKind::ShaderResourceView, 1))
+                .collect();
+            let params = [RootParameter::Table {
+                shader_register: 0,
+                register_space: 0,
+                ranges: &table_ranges,
+            }];
+            let desc = RootSignatureDesc::new(&params);
+            let layout = Arc::new(root_layout(&desc, 64).unwrap());
+            let mut state = RootState::default();
+            let sig = RootSignatureId::new(1, 0);
+            let pipe = BoundPipeline::Compute(ComputePipelineId::new(1, 0));
+            state.bind(pipe, sig, layout, 0);
+
+            let heap = DescriptorHeapId::new(1, 0);
+            let ranges: Vec<DescriptorRange> = (0..count)
+                .map(|i| DescriptorRange::new(heap, i as u32, 1))
+                .collect();
+            let table = DescriptorTable::new(0, &ranges);
+
+            // Fail on the last range: shadow and `tables` bitmask stay untouched.
+            let fail_at = (count - 1) as u32;
+            let err = state.table(
+                table,
+                |_| Ok(DescriptorKind::ShaderResourceView),
+                |range| {
+                    if range.first == fail_at {
+                        Err(GpuError::InvalidHandle)
+                    } else {
+                        Ok(0x1_0000_0000 + u64::from(range.first) * 32)
+                    }
+                },
+            );
+            assert_eq!(err, Err(GpuError::InvalidHandle));
+            assert!(state.shadow.iter().all(|&word| word == 0));
+            assert_eq!(state.bound.as_ref().unwrap().tables, 0);
+
+            // Succeed: every `uvec2` slot matches little-endian low/high words.
+            let written = state
+                .table(
+                    table,
+                    |_| Ok(DescriptorKind::ShaderResourceView),
+                    |range| Ok(0x2_0000_0000 + u64::from(range.first) * 64),
+                )
+                .unwrap();
+            assert_eq!(written, 0..count * 2);
+            for i in 0..count {
+                let expected = 0x2_0000_0000u64 + (i as u64) * 64;
+                assert_eq!(state.shadow[2 * i], expected as u32);
+                assert_eq!(state.shadow[2 * i + 1], (expected >> 32) as u32);
+            }
+            assert_eq!(state.bound.as_ref().unwrap().tables, 1);
+        }
     }
 }
