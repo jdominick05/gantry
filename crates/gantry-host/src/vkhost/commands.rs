@@ -596,14 +596,19 @@ impl<P: Copy> List<P> {
         Ok(self.payload)
     }
 
+    #[inline]
+    pub(crate) fn use_one(&mut self, used: Used) {
+        match used {
+            Used::Buffer(_) => self.has_buffers = true,
+            Used::Range(_) => self.has_ranges = true,
+            _ => {}
+        }
+        self.used.insert(used);
+    }
+
     pub(crate) fn uses(&mut self, resources: &[Used]) {
         for &used in resources {
-            match used {
-                Used::Buffer(_) => self.has_buffers = true,
-                Used::Range(_) => self.has_ranges = true,
-                _ => {}
-            }
-            self.used.insert(used);
+            self.use_one(used);
         }
     }
 

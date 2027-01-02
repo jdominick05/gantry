@@ -42,7 +42,7 @@
 //! without forcing kernel GPU-VA frees.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use ash::vk;
@@ -225,6 +225,8 @@ struct Pool<P, B> {
     /// without calling `allocate`.
     spares: Vec<B>,
     held: bool,
+    /// Whether this pool currently sits in `Set::retired` or `Set::draining`.
+    waiting: bool,
     /// Recorded-stream estimate charged across lists since the last reset.
     recorded: u64,
     /// Largest single list `recorded` estimate seen since the last reset.
@@ -237,6 +239,21 @@ impl<P, B> Pool<P, B> {
         !self.held
             && self.spares.len() + self.finished.len() == self.buffers
             && self.finished.iter().all(|&(value, _)| value <= completed)
+    }
+
+    /// Minimum `completed` value at which [`Self::is_done`] becomes true, or
+    /// `None` if a buffer is still held or unsubmitted.
+    fn ready_at(&self) -> Option<u64> {
+        if self.held || self.spares.len() + self.finished.len() != self.buffers {
+            return None;
+        }
+        Some(
+            self.finished
+                .iter()
+                .map(|&(value, _)| value)
+                .max()
+                .unwrap_or(0),
+        )
     }
 
     /// Whether this pool already holds a reset spare buffer below both the
@@ -451,6 +468,7 @@ impl<P: Copy, B: Copy> Set<P, B> {
             finished: Vec::new(),
             spares: Vec::new(),
             held: true,
+            waiting: false,
             recorded: 0,
             max_list_recorded: 0,
         };
@@ -482,8 +500,10 @@ impl<P: Copy, B: Copy> Set<P, B> {
             self.recording_lists -= 1;
         }
         if retire || self.lost || recorded >= limits.discard_bytes {
+            pool.waiting = true;
             self.retired.push(id);
         } else if drains {
+            pool.waiting = true;
             self.draining.push(id);
         } else {
             self.keep_idle(id, key);
@@ -499,6 +519,10 @@ impl<P: Copy, B: Copy> Set<P, B> {
             PoolKey::Internal { .. } => self.limits.max_internal,
         };
         if self.idle.get(&key).map_or(0, Vec::len) >= cap {
+            self.pools
+                .get_mut(&id)
+                .expect("kept pool is in the set")
+                .waiting = true;
             self.retired.push(id);
             return;
         }
@@ -510,11 +534,24 @@ impl<P: Copy, B: Copy> Set<P, B> {
                 .filter(|(&other, ids)| other != key && !ids.is_empty())
                 .max_by_key(|(_, ids)| ids.len());
             let Some((_, ids)) = most else {
+                self.pools
+                    .get_mut(&id)
+                    .expect("kept pool is in the set")
+                    .waiting = true;
                 self.retired.push(id);
                 return;
             };
-            self.retired.push(ids.remove(0));
+            let evicted = ids.remove(0);
+            self.pools
+                .get_mut(&evicted)
+                .expect("evicted pool is in the set")
+                .waiting = true;
+            self.retired.push(evicted);
         }
+        self.pools
+            .get_mut(&id)
+            .expect("kept pool is in the set")
+            .waiting = false;
         self.idle.entry(key).or_default().push(id);
     }
 
@@ -548,6 +585,13 @@ pub(crate) struct SharedPools<P, B> {
     /// How many pools are retired or draining, so that a submission with none
     /// to look at takes no lock.
     waiting: AtomicUsize,
+    /// How many pools are retired (waiting to be destroyed), so list resets
+    /// and destroys skip completion polls when pools are only draining.
+    retired: AtomicUsize,
+    /// Lower bound on the host-timeline completion value at which any waiting
+    /// (`retired` or `draining`) pool can become ready; `u64::MAX` when no
+    /// waiting pool has all buffers finished.
+    min_waiting_value: AtomicU64,
 }
 
 impl<P: Copy, B: Copy> SharedPools<P, B> {
@@ -571,6 +615,8 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
                 reused: 0,
             }),
             waiting: AtomicUsize::new(0),
+            retired: AtomicUsize::new(0),
+            min_waiting_value: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -579,7 +625,27 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
     }
 
     fn publish_waiting(&self, set: &Set<P, B>) {
-        let waiting = set.retired.len() + set.draining.len();
+        let retired = set.retired.len();
+        let waiting = retired + set.draining.len();
+        let min_value = if waiting == 0 {
+            u64::MAX
+        } else {
+            set.retired
+                .iter()
+                .chain(set.draining.iter())
+                .filter_map(|id| {
+                    let pool = &set.pools[id];
+                    debug_assert!(pool.waiting);
+                    pool.ready_at()
+                })
+                .min()
+                .unwrap_or(u64::MAX)
+        };
+        // Store `min_waiting_value` before `retired`/`waiting` (Release) so a
+        // reader that loads `retired`/`waiting` first (Acquire) always observes
+        // a bound <= every waiting pool's true `ready_at()`.
+        self.min_waiting_value.store(min_value, Ordering::Release);
+        self.retired.store(retired, Ordering::Release);
         self.waiting.store(waiting, Ordering::Release);
     }
 
@@ -686,8 +752,18 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
     /// Nobody records or submits `buffer` again. It may be reset and reused
     /// once the GPU has reached `value`; 0 for one that was never submitted.
     pub(crate) fn finish(&self, id: PoolId, buffer: B, value: u64) {
-        if let Some(pool) = self.lock().pools.get_mut(&id) {
+        let mut set = self.lock();
+        let ready = {
+            let Some(pool) = set.pools.get_mut(&id) else {
+                return;
+            };
             pool.finished.push((value, buffer));
+            pool.waiting.then(|| pool.ready_at()).flatten()
+        };
+        if let Some(ready) = ready {
+            // A waiting pool just finished its last buffer; lower the lock-free
+            // bound while holding `self.set` so no `reclaim` can miss it.
+            self.min_waiting_value.fetch_min(ready, Ordering::Release);
         }
     }
 
@@ -696,13 +772,24 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
         self.waiting.load(Ordering::Acquire) != 0
     }
 
+    /// Whether a pool waits to be destroyed.
+    pub(crate) fn has_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire) != 0
+    }
+
+    /// Lower bound on the completion value at which any waiting pool can
+    /// become ready (`u64::MAX` if none has all buffers finished).
+    pub(crate) fn min_waiting_value(&self) -> u64 {
+        self.min_waiting_value.load(Ordering::Acquire)
+    }
+
     /// Destroy the retired pools with nothing left that `completed` does not
     /// cover, and hand the drained ones out again.
     pub(crate) fn reclaim<D>(&self, device: &D, completed: u64)
     where
         D: PoolDevice<Pool = P, Buffer = B>,
     {
-        if !self.has_waiting() {
+        if !self.has_waiting() || completed < self.min_waiting_value.load(Ordering::Acquire) {
             return;
         }
         let done: Vec<P> = {
@@ -732,6 +819,11 @@ impl<P: Copy, B: Copy> SharedPools<P, B> {
             let mut set = self.lock();
             set.lost = true;
             let idle: Vec<PoolId> = set.idle.drain().flat_map(|(_, ids)| ids).collect();
+            for &id in &idle {
+                if let Some(pool) = set.pools.get_mut(&id) {
+                    pool.waiting = true;
+                }
+            }
             set.retired.extend(idle);
             let draining = std::mem::take(&mut set.draining);
             set.retired.extend(draining);

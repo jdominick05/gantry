@@ -25,35 +25,74 @@ use super::draws::{
 use super::pipelines::{push, ClampDispatchPipeline, TextureSetBinder, VkPipeline};
 use super::placed::VkBuffer;
 use super::pool_cache::{CMD_BASE_BYTES, CMD_PUSH_BYTES, CMD_RENDER_PASS_BYTES};
-use super::roots::{self, ActiveRoot, BoundPipeline, Roots};
+use super::roots::{self, ActiveRoot, BoundPipeline};
 use super::tables::BufferTable;
 use super::textures::{a8_path, TextureTable};
-use super::{lock_list_live, SignaturePayload, VkHost, VkList, VkTexture, VkView};
+use super::{lock_list_live, VkHost, VkList, VkListEntry, VkTexture, VkView};
 use crate::command::check_indexed_draw;
 use crate::sync::barrier as memory_barrier;
 
+/// Maximum vertex buffer bindings stored on the stack without allocating.
+const INLINE_VERTEX_BINDINGS: usize = 32;
+
+/// Validated vertex buffer bindings for a draw, stack-allocated in the common
+/// path (<= 32 slots, and zero-cost for mesh/vertex-less draws).
+enum VertexBindings {
+    Inline {
+        items: [Option<(u32, draws::VertexBinding, vk::Buffer)>; INLINE_VERTEX_BINDINGS],
+        len: usize,
+    },
+    Heap(Vec<(u32, draws::VertexBinding, vk::Buffer)>),
+}
+
+impl VertexBindings {
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(items) => items.len(),
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u32, draws::VertexBinding, vk::Buffer)) {
+        match self {
+            Self::Inline { items, len } => {
+                for slot in &items[..*len] {
+                    if let Some((index, binding, buffer)) = *slot {
+                        f(index, binding, buffer);
+                    }
+                }
+            }
+            Self::Heap(items) => {
+                for &(index, binding, buffer) in items {
+                    f(index, binding, buffer);
+                }
+            }
+        }
+    }
+}
+
 /// Ensure `side`'s root shadow owns the command buffer's live Vulkan push
-/// constants before a draw or dispatch on `side`.
-fn ensure_root_pushed(
+/// constants before a draw or dispatch on `side`, returning whether a push was
+/// emitted.
+fn ensure_root_pushed_with_layout(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
     stages: vk::ShaderStageFlags,
-    roots: &Roots<SignaturePayload, VkPipeline>,
+    layout: vk::PipelineLayout,
     list: &mut List<VkList>,
     side: ActiveRoot,
-) -> GpuResult<()> {
+) -> bool {
     if list.pushed_root == Some(side) {
-        return Ok(());
+        return false;
     }
     let root = list.root_for(side);
-    let Some(bound) = root.bound.as_ref() else {
-        return Ok(());
-    };
-    let layout = roots.pipeline(bound.pipeline)?.payload.layout;
+    if root.bound.is_none() {
+        return false;
+    }
     push(device, cmd, layout, stages, 0, &root.shadow);
     list.pushed_root = Some(side);
     list.note_recorded_bytes(CMD_PUSH_BYTES);
-    Ok(())
+    true
 }
 
 /// Pack the bound pipeline id for per-call marker entries.
@@ -72,44 +111,6 @@ pub(super) enum IndirectDraw {
     Indexed,
     /// (RFC 0014 section 7.5) `draw_mesh_tasks_indirect`.
     Mesh,
-}
-
-/// The stencil reference a draw records, or `None` when the bound pipeline
-/// has no stencil test (it declares no dynamic reference). Only the stencil
-/// plane's eight bits are meaningful, and Vulkan takes them from the low bits.
-fn draw_stencil_reference(
-    roots: &Roots<SignaturePayload, VkPipeline>,
-    bound: Option<&roots::Bound>,
-    reference: u32,
-) -> GpuResult<Option<u32>> {
-    let Some(BoundPipeline::Graphics(id)) = bound.map(|bound| bound.pipeline) else {
-        return Ok(None);
-    };
-    Ok(roots
-        .graphics
-        .get(id)?
-        .payload
-        .stencil
-        .then_some(reference & 0xff))
-}
-
-/// The depth bounds range a draw records, or `None` when the bound pipeline
-/// has no depth bounds test (it declares no dynamic range). The range is
-/// the list's, `[0.0, 1.0]` until `set_depth_bounds` sets it.
-fn draw_depth_bounds(
-    roots: &Roots<SignaturePayload, VkPipeline>,
-    bound: Option<&roots::Bound>,
-    range: (f32, f32),
-) -> GpuResult<Option<(f32, f32)>> {
-    let Some(BoundPipeline::Graphics(id)) = bound.map(|bound| bound.pipeline) else {
-        return Ok(None);
-    };
-    Ok(roots
-        .graphics
-        .get(id)?
-        .payload
-        .depth_bounds
-        .then_some(range))
 }
 
 /// What `view` resolves to as an attachment.
@@ -179,23 +180,21 @@ fn begin_rendering(device: &ash::Device, cmd: vk::CommandBuffer, info: &vk::Rend
     }
 }
 
-fn draw_blend_factor(
-    roots: &Roots<SignaturePayload, VkPipeline>,
-    bound: Option<&roots::Bound>,
-    factor: [f32; 4],
-) -> GpuResult<Option<[f32; 4]>> {
-    let Some(BoundPipeline::Graphics(id)) = bound.map(|bound| bound.pipeline) else {
-        return Ok(None);
-    };
-    Ok(roots
-        .graphics
-        .get(id)?
-        .payload
-        .blend_constants
-        .then_some(factor))
-}
-
 impl VkHost {
+    fn set_binding_for_layout(
+        &self,
+        reads: bool,
+        layout: vk::PipelineLayout,
+    ) -> GpuResult<Option<(&TextureSetBinder, vk::PipelineLayout)>> {
+        if !reads {
+            return Ok(None);
+        }
+        let binder = self
+            .texture_binder
+            .as_ref()
+            .ok_or(GpuError::Unsupported("texture binding features"))?;
+        Ok(Some((binder, layout)))
+    }
     /// The Vulkan clear value for `color` in a view of `texture` as `format`:
     /// the integer conversion for an integer target, and for a fallback
     /// `A8Unorm` texture (RFC 0011 section 7.2) the alpha in red,
@@ -350,8 +349,14 @@ impl VkHost {
         let buffers = &*buffers_guard;
         let state = &entry.list.draw;
         let root = &entry.list.graphics_root;
-        let pipeline = |id| -> GpuResult<Target<'_>> {
-            let payload = &roots.graphics.get(id)?.payload;
+        let gfx_payload = match root.bound.as_ref().map(|bound| bound.pipeline) {
+            Some(BoundPipeline::Graphics(id)) => {
+                roots.graphics.get(id).ok().map(|entry| &entry.payload)
+            }
+            _ => None,
+        };
+        let pipeline = |_id| -> GpuResult<Target<'_>> {
+            let payload = gfx_payload.ok_or(GpuError::InvalidHandle)?;
             Ok(Target {
                 outputs: payload.outputs.as_ref().ok_or(GpuError::InvalidHandle)?,
                 texture_set: payload.texture_set,
@@ -367,26 +372,29 @@ impl VkHost {
             &self.draw_caps,
             buffer,
         )?;
+        let gfx_payload = gfx_payload.ok_or(GpuError::InvalidHandle)?;
+        let gfx_layout = gfx_payload.layout;
         // (RFC 0011 section 6.5) The variant whose per-attachment paths are
         // the open pass's; a fallback view where the pipeline blends has none
         // (`"a8 blending"`). Chosen before anything is recorded.
-        let variant = self.select_draw_variant(roots, root.bound.as_ref(), &state.a8_paths)?;
-        let stencil = draw_stencil_reference(roots, root.bound.as_ref(), state.stencil_reference)?;
-        let depth_bounds = draw_depth_bounds(roots, root.bound.as_ref(), state.depth_bounds)?;
-        let blend_constants = draw_blend_factor(roots, root.bound.as_ref(), state.blend_factor)?;
-        let (vertex, mut used) = self.collect_vertex_bindings(&plan, buffers)?;
+        let variant = Self::select_draw_variant(gfx_payload, &state.a8_paths)?;
+        let stencil = gfx_payload
+            .stencil
+            .then_some(state.stencil_reference & 0xff);
+        let depth_bounds = gfx_payload.depth_bounds.then_some(state.depth_bounds);
+        let blend_constants = gfx_payload.blend_constants.then_some(state.blend_factor);
+        let vertex = self.collect_vertex_bindings(&plan, buffers)?;
         let index = match (draw, plan.index) {
             (Draw::Indexed(args), Some(view)) => {
                 let buffer = buffers.payload(view.buffer)?;
                 let ty = index_type(view.format);
                 check_indexed_draw(buffer, view.offset, ty, args.index_count, args.first_index)
                     .map_err(|_| GpuError::OutOfRange)?;
-                used.push(Used::Buffer(view.buffer));
-                Some((buffer.buffer, view.offset, ty))
+                Some((buffer.buffer, view.offset, ty, view.buffer))
             }
             _ => None,
         };
-        let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
+        let set = self.set_binding_for_layout(plan.texture_set, gfx_layout)?;
         let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
         let call_kind = match draw {
             Draw::Plain(_) => CallKind::Draw,
@@ -394,15 +402,18 @@ impl VkHost {
             Draw::Mesh(_) => CallKind::DrawMeshTasks,
         };
         let cmd = vk_list.cmd;
-        ensure_root_pushed(
+        if ensure_root_pushed_with_layout(
             device,
             cmd,
             self.context.features.pipeline_stages(),
-            roots,
+            gfx_layout,
             &mut entry.list,
             ActiveRoot::Graphics,
-        )?;
+        ) {
+            entry.note_pushed_layout(gfx_layout);
+        }
         self.bind_draw_state(
+            &mut entry,
             cmd,
             set,
             variant,
@@ -410,11 +421,8 @@ impl VkHost {
             depth_bounds,
             blend_constants,
             &vertex,
-            index,
+            index.map(|(buffer, offset, ty, _)| (buffer, offset, ty)),
         );
-        if let Some(pipeline) = variant {
-            entry.last_bound_graphics_vk = Some(pipeline);
-        }
         record_marked_call(
             entry.call_marks.as_mut(),
             self.context.buffer_marker.as_ref(),
@@ -447,7 +455,10 @@ impl VkHost {
                 }
             },
         );
-        entry.list.uses(&used);
+        vertex.for_each(|_, binding, _| entry.list.use_one(Used::Buffer(binding.buffer)));
+        if let Some((_, _, _, index_id)) = index {
+            entry.list.use_one(Used::Buffer(index_id));
+        }
         entry.list.note_recorded_bytes(
             CMD_BASE_BYTES.saturating_add((vertex.len() as u64).saturating_mul(64)),
         );
@@ -455,15 +466,9 @@ impl VkHost {
     }
 
     fn select_draw_variant(
-        &self,
-        roots: &Roots<SignaturePayload, VkPipeline>,
-        bound: Option<&roots::Bound>,
+        payload: &VkPipeline,
         a8_paths: &[Option<A8Path>],
     ) -> GpuResult<Option<vk::Pipeline>> {
-        let Some(BoundPipeline::Graphics(id)) = bound.map(|bound| bound.pipeline) else {
-            return Ok(None);
-        };
-        let payload = &roots.graphics.get(id)?.payload;
         let index = a8::select(
             payload.variants.iter().map(|variant| &variant.paths),
             &payload.blends,
@@ -476,55 +481,86 @@ impl VkHost {
         &self,
         plan: &DrawPlan,
         buffers: &BufferTable<VkBuffer>,
-    ) -> GpuResult<(Vec<(u32, draws::VertexBinding, vk::Buffer)>, Vec<Used>)> {
-        let mut used = Vec::with_capacity(plan.vertex.len() + 3);
-        let mut vertex = Vec::with_capacity(plan.vertex.len());
-        for &(slot, binding) in &plan.vertex {
-            vertex.push((slot, binding, buffers.payload(binding.buffer)?.buffer));
-            used.push(Used::Buffer(binding.buffer));
+    ) -> GpuResult<VertexBindings> {
+        if plan.vertex.len() <= INLINE_VERTEX_BINDINGS {
+            let mut items = [None; INLINE_VERTEX_BINDINGS];
+            for (dst, &(slot, binding)) in items.iter_mut().zip(&plan.vertex) {
+                *dst = Some((slot, binding, buffers.payload(binding.buffer)?.buffer));
+            }
+            Ok(VertexBindings::Inline {
+                items,
+                len: plan.vertex.len(),
+            })
+        } else {
+            let mut vertex = Vec::with_capacity(plan.vertex.len());
+            for &(slot, binding) in &plan.vertex {
+                vertex.push((slot, binding, buffers.payload(binding.buffer)?.buffer));
+            }
+            Ok(VertexBindings::Heap(vertex))
         }
-        Ok((vertex, used))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_draw_state(
         &self,
+        entry: &mut VkListEntry,
         cmd: vk::CommandBuffer,
         set: Option<(&TextureSetBinder, vk::PipelineLayout)>,
         variant: Option<vk::Pipeline>,
         stencil: Option<u32>,
         depth_bounds: Option<(f32, f32)>,
         blend_constants: Option<[f32; 4]>,
-        vertex: &[(u32, draws::VertexBinding, vk::Buffer)],
+        vertex: &VertexBindings,
         index: Option<(vk::Buffer, u64, vk::IndexType)>,
     ) {
         let device = &self.context.device;
-        unsafe {
-            if let Some(pipeline) = variant {
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        if let Some(pipeline) = variant {
+            if entry.last_bound_graphics_vk != Some(pipeline) {
+                unsafe {
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                }
+                entry.last_bound_graphics_vk = Some(pipeline);
             }
         }
         if let Some((binder, layout)) = set {
-            binder.bind(device, cmd, vk::PipelineBindPoint::GRAPHICS, layout);
+            entry.bind_texture_set_cached(
+                device,
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                binder,
+                layout,
+            );
         }
         unsafe {
             // Dynamic state on a stencil pipeline only: set before the draw
             // that reads it, because the list owns the value.
             if let Some(reference) = stencil {
-                device.cmd_set_stencil_reference(
-                    cmd,
-                    vk::StencilFaceFlags::FRONT_AND_BACK,
-                    reference,
-                );
+                if entry.last_stencil_ref != Some(reference) {
+                    device.cmd_set_stencil_reference(
+                        cmd,
+                        vk::StencilFaceFlags::FRONT_AND_BACK,
+                        reference,
+                    );
+                    entry.last_stencil_ref = Some(reference);
+                }
             }
             // Dynamic state on a depth bounds pipeline only: set before the
             // draw that reads it, because the list owns the value.
             if let Some((min_depth, max_depth)) = depth_bounds {
-                device.cmd_set_depth_bounds(cmd, min_depth, max_depth);
+                let key = (min_depth.to_bits(), max_depth.to_bits());
+                if entry.last_depth_bounds != Some(key) {
+                    device.cmd_set_depth_bounds(cmd, min_depth, max_depth);
+                    entry.last_depth_bounds = Some(key);
+                }
             }
             if let Some(constants) = blend_constants {
-                device.cmd_set_blend_constants(cmd, &constants);
+                let key = constants.map(f32::to_bits);
+                if entry.last_blend_constants != Some(key) {
+                    device.cmd_set_blend_constants(cmd, &constants);
+                    entry.last_blend_constants = Some(key);
+                }
             }
-            for &(slot, binding, buffer) in vertex {
+            vertex.for_each(|slot, binding, buffer| {
                 device.cmd_bind_vertex_buffers2(
                     cmd,
                     slot,
@@ -533,9 +569,13 @@ impl VkHost {
                     Some(&[binding.size]),
                     Some(&[u64::from(binding.stride)]),
                 );
-            }
+            });
             if let Some((buffer, offset, ty)) = index {
-                device.cmd_bind_index_buffer(cmd, buffer, offset, ty);
+                let key = (buffer, offset, ty);
+                if entry.last_index_buffer != Some(key) {
+                    device.cmd_bind_index_buffer(cmd, buffer, offset, ty);
+                    entry.last_index_buffer = Some(key);
+                }
             }
         }
     }
@@ -563,8 +603,14 @@ impl VkHost {
         let buffers = &*buffers_guard;
         let state = &entry.list.draw;
         let root = &entry.list.graphics_root;
-        let pipeline = |id| -> GpuResult<Target<'_>> {
-            let payload = &roots.graphics.get(id)?.payload;
+        let gfx_payload = match root.bound.as_ref().map(|bound| bound.pipeline) {
+            Some(BoundPipeline::Graphics(id)) => {
+                roots.graphics.get(id).ok().map(|entry| &entry.payload)
+            }
+            _ => None,
+        };
+        let pipeline = |_id| -> GpuResult<Target<'_>> {
+            let payload = gfx_payload.ok_or(GpuError::InvalidHandle)?;
             Ok(Target {
                 outputs: payload.outputs.as_ref().ok_or(GpuError::InvalidHandle)?,
                 texture_set: payload.texture_set,
@@ -595,30 +641,32 @@ impl VkHost {
         if !plan.record {
             return Ok(());
         }
-        let variant = self.select_draw_variant(roots, root.bound.as_ref(), &state.a8_paths)?;
-        let stencil = draw_stencil_reference(roots, root.bound.as_ref(), state.stencil_reference)?;
-        let depth_bounds = draw_depth_bounds(roots, root.bound.as_ref(), state.depth_bounds)?;
-        let blend_constants = draw_blend_factor(roots, root.bound.as_ref(), state.blend_factor)?;
-        let (vertex, mut used) = self.collect_vertex_bindings(&plan.draw, buffers)?;
+        let gfx_payload = gfx_payload.ok_or(GpuError::InvalidHandle)?;
+        let gfx_layout = gfx_payload.layout;
+        let variant = Self::select_draw_variant(gfx_payload, &state.a8_paths)?;
+        let stencil = gfx_payload
+            .stencil
+            .then_some(state.stencil_reference & 0xff);
+        let depth_bounds = gfx_payload.depth_bounds.then_some(state.depth_bounds);
+        let blend_constants = gfx_payload.blend_constants.then_some(state.blend_factor);
+        let vertex = self.collect_vertex_bindings(&plan.draw, buffers)?;
         let index = match plan.draw.index {
             Some(view) => {
                 let buffer = buffers.payload(view.buffer)?.buffer;
-                used.push(Used::Buffer(view.buffer));
-                Some((buffer, view.offset, index_type(view.format)))
+                Some((buffer, view.offset, index_type(view.format), view.buffer))
             }
             None => None,
         };
         let arg_vk = buffers.payload(plan.buffer)?.buffer;
-        used.push(Used::Buffer(plan.buffer));
-        let count_vk = match plan.count_buffer {
+        let count_info = match plan.count_buffer {
             Some((cnt_id, cnt_off)) => {
                 let cnt_buf = buffers.payload(cnt_id)?.buffer;
-                used.push(Used::Buffer(cnt_id));
-                Some((cnt_buf, cnt_off))
+                Some((cnt_id, cnt_buf, cnt_off))
             }
             None => None,
         };
-        let set = self.set_binding(plan.draw.texture_set, roots, root.bound.as_ref())?;
+        let count_vk = count_info.map(|(_, cnt_buf, cnt_off)| (cnt_buf, cnt_off));
+        let set = self.set_binding_for_layout(plan.draw.texture_set, gfx_layout)?;
         let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
         let call_kind = match (draw_kind, count_vk.is_some()) {
             (IndirectDraw::Plain, false) => CallKind::DrawIndirect,
@@ -629,15 +677,18 @@ impl VkHost {
             (IndirectDraw::Mesh, true) => CallKind::DrawMeshTasksIndirectCount,
         };
         let cmd = vk_list.cmd;
-        ensure_root_pushed(
+        if ensure_root_pushed_with_layout(
             device,
             cmd,
             self.context.features.pipeline_stages(),
-            roots,
+            gfx_layout,
             &mut entry.list,
             ActiveRoot::Graphics,
-        )?;
+        ) {
+            entry.note_pushed_layout(gfx_layout);
+        }
         self.bind_draw_state(
+            &mut entry,
             cmd,
             set,
             variant,
@@ -645,11 +696,8 @@ impl VkHost {
             depth_bounds,
             blend_constants,
             &vertex,
-            index,
+            index.map(|(buffer, offset, ty, _)| (buffer, offset, ty)),
         );
-        if let Some(pipeline) = variant {
-            entry.last_bound_graphics_vk = Some(pipeline);
-        }
         record_marked_call(
             entry.call_marks.as_mut(),
             self.context.buffer_marker.as_ref(),
@@ -720,7 +768,14 @@ impl VkHost {
                 }
             },
         );
-        entry.list.uses(&used);
+        vertex.for_each(|_, binding, _| entry.list.use_one(Used::Buffer(binding.buffer)));
+        if let Some((_, _, _, index_id)) = index {
+            entry.list.use_one(Used::Buffer(index_id));
+        }
+        entry.list.use_one(Used::Buffer(plan.buffer));
+        if let Some((cnt_id, _, _)) = count_info {
+            entry.list.use_one(Used::Buffer(cnt_id));
+        }
         entry.list.note_recorded_bytes(
             CMD_BASE_BYTES.saturating_add((vertex.len() as u64).saturating_mul(64)),
         );
@@ -1039,25 +1094,40 @@ impl VkHost {
         let roots_guard = self.roots_read();
         let roots = &*roots_guard;
         let root = &entry.list.compute_root;
+        let compute_payload = match root.bound.as_ref().map(|bound| bound.pipeline) {
+            Some(BoundPipeline::Compute(id)) => {
+                roots.compute.get(id).ok().map(|entry| &entry.payload)
+            }
+            _ => None,
+        };
         let reads = check_dispatch(
             root.bound.as_ref(),
-            |id| Ok(roots.compute.get(id)?.payload.texture_set),
+            |_id| Ok(compute_payload.ok_or(GpuError::InvalidHandle)?.texture_set),
             args,
             self.draw_caps.max_dispatch,
         )?;
-        let set = self.set_binding(reads, roots, root.bound.as_ref())?;
+        let compute_layout = compute_payload.ok_or(GpuError::InvalidHandle)?.layout;
+        let set = self.set_binding_for_layout(reads, compute_layout)?;
         let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
         let device = &self.context.device;
-        ensure_root_pushed(
+        if ensure_root_pushed_with_layout(
             device,
             vk_list.cmd,
             self.context.features.pipeline_stages(),
-            roots,
+            compute_layout,
             &mut entry.list,
             ActiveRoot::Compute,
-        )?;
+        ) {
+            entry.note_pushed_layout(compute_layout);
+        }
         if let Some((binder, layout)) = set {
-            binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+            entry.bind_texture_set_cached(
+                device,
+                vk_list.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                binder,
+                layout,
+            );
         }
         record_marked_call(
             entry.call_marks.as_mut(),
@@ -1090,26 +1160,41 @@ impl VkHost {
         let roots = &*roots_guard;
         let buffers = &*buffers_guard;
         let root = &entry.list.compute_root;
+        let compute_payload = match root.bound.as_ref().map(|bound| bound.pipeline) {
+            Some(BoundPipeline::Compute(id)) => {
+                roots.compute.get(id).ok().map(|entry| &entry.payload)
+            }
+            _ => None,
+        };
         let plan = check_dispatch_indirect(
             root.bound.as_ref(),
-            |id| Ok(roots.compute.get(id)?.payload.texture_set),
+            |_id| Ok(compute_payload.ok_or(GpuError::InvalidHandle)?.texture_set),
             address,
             |addr| buffers.resolve_address(addr),
         )?;
+        let compute_layout = compute_payload.ok_or(GpuError::InvalidHandle)?.layout;
         let buffer = buffers.payload(plan.buffer)?.buffer;
         let device = &self.context.device;
-        let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
+        let set = self.set_binding_for_layout(plan.texture_set, compute_layout)?;
         let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
-        ensure_root_pushed(
+        if ensure_root_pushed_with_layout(
             device,
             vk_list.cmd,
             self.context.features.pipeline_stages(),
-            roots,
+            compute_layout,
             &mut entry.list,
             ActiveRoot::Compute,
-        )?;
+        ) {
+            entry.note_pushed_layout(compute_layout);
+        }
         if let Some((binder, layout)) = set {
-            binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+            entry.bind_texture_set_cached(
+                device,
+                vk_list.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                binder,
+                layout,
+            );
         }
         record_marked_call(
             entry.call_marks.as_mut(),
@@ -1119,7 +1204,7 @@ impl VkHost {
             call_pipeline,
             || unsafe { device.cmd_dispatch_indirect(vk_list.cmd, buffer, plan.offset) },
         );
-        entry.list.uses(&[Used::Buffer(plan.buffer)]);
+        entry.list.use_one(Used::Buffer(plan.buffer));
         entry.list.note_recorded_bytes(CMD_BASE_BYTES);
         Ok(())
     }
@@ -1142,26 +1227,38 @@ impl VkHost {
         let buffers_guard = self.buffers_read();
         let roots = &*roots_guard;
         let buffers = &*buffers_guard;
+        let compute_payload = match entry
+            .list
+            .compute_root
+            .bound
+            .as_ref()
+            .map(|bound| bound.pipeline)
+        {
+            Some(BoundPipeline::Compute(id)) => {
+                roots.compute.get(id).ok().map(|entry| &entry.payload)
+            }
+            _ => None,
+        };
         let plan = check_dispatch_indirect_ex(
             entry.list.compute_root.bound.as_ref(),
-            |id| Ok(roots.compute.get(id)?.payload.texture_set),
+            |_id| Ok(compute_payload.ok_or(GpuError::InvalidHandle)?.texture_set),
             args,
             |addr| buffers.resolve_address(addr),
         )?;
         if plan.count == 0 {
             return Ok(());
         }
+        let compute_payload = compute_payload.ok_or(GpuError::InvalidHandle)?;
+        let compute_layout = compute_payload.layout;
+        let compute_pipeline = compute_payload.pipeline;
         let buffer = buffers.payload(plan.buffer)?.buffer;
-        let mut used = vec![Used::Buffer(plan.buffer)];
-        if let Some((cnt_id, _)) = plan.count_buffer {
+        let count_id = if let Some((cnt_id, _)) = plan.count_buffer {
             let _ = buffers.payload(cnt_id)?;
-            used.push(Used::Buffer(cnt_id));
-        }
-        let set = self.set_binding(
-            plan.texture_set,
-            roots,
-            entry.list.compute_root.bound.as_ref(),
-        )?;
+            Some(cnt_id)
+        } else {
+            None
+        };
+        let set = self.set_binding_for_layout(plan.texture_set, compute_layout)?;
         let call_pipeline = bound_pipeline_u64(entry.list.compute_root.bound.as_ref());
         let device = &self.context.device;
         if let Some(count_addr) = plan.count_address {
@@ -1241,8 +1338,11 @@ impl VkHost {
             }
             drop(clamp_guard);
             // `ClampDispatchPipeline::record` replaced the live COMPUTE
-            // pipeline binding and push constants.
+            // pipeline binding and pushed constants with its own internal
+            // layout, disturbing set 0 bindings on both bind points.
             entry.last_bound_compute_vk = None;
+            entry.graphics_set_layout = None;
+            entry.compute_set_layout = None;
             entry.list.pushed_root = None;
             let post_barrier = [vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -1260,28 +1360,34 @@ impl VkHost {
                     &vk::DependencyInfo::default().buffer_memory_barriers(&post_barrier),
                 );
             }
-            if let Some(bound) = entry.list.compute_root.bound.as_ref() {
-                let caller = &roots.pipeline(bound.pipeline)?.payload;
+            if entry.list.compute_root.bound.is_some() {
                 unsafe {
                     device.cmd_bind_pipeline(
                         vk_list.cmd,
                         vk::PipelineBindPoint::COMPUTE,
-                        caller.pipeline,
+                        compute_pipeline,
                     );
                 }
                 push(
                     device,
                     vk_list.cmd,
-                    caller.layout,
+                    compute_layout,
                     self.context.features.pipeline_stages(),
                     0,
                     &entry.list.compute_root.shadow,
                 );
-                entry.last_bound_compute_vk = Some(caller.pipeline);
+                entry.last_bound_compute_vk = Some(compute_pipeline);
+                entry.note_pushed_layout(compute_layout);
                 entry.list.pushed_root = Some(ActiveRoot::Compute);
             }
             if let Some((binder, layout)) = set {
-                binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+                entry.bind_texture_set_cached(
+                    device,
+                    vk_list.cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    binder,
+                    layout,
+                );
             }
             let packed_stride = u64::from(IndirectArgs::DISPATCH_RECORD_BYTES);
             if let Some(cm) = entry.call_marks.as_mut() {
@@ -1304,16 +1410,24 @@ impl VkHost {
                 }
             }
         } else {
-            ensure_root_pushed(
+            if ensure_root_pushed_with_layout(
                 device,
                 vk_list.cmd,
                 self.context.features.pipeline_stages(),
-                roots,
+                compute_layout,
                 &mut entry.list,
                 ActiveRoot::Compute,
-            )?;
+            ) {
+                entry.note_pushed_layout(compute_layout);
+            }
             if let Some((binder, layout)) = set {
-                binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
+                entry.bind_texture_set_cached(
+                    device,
+                    vk_list.cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    binder,
+                    layout,
+                );
             }
             if let Some(cm) = entry.call_marks.as_mut() {
                 let loader = self.context.buffer_marker.as_ref();
@@ -1335,7 +1449,10 @@ impl VkHost {
                 }
             }
         }
-        entry.list.uses(&used);
+        entry.list.use_one(Used::Buffer(plan.buffer));
+        if let Some(cnt_id) = count_id {
+            entry.list.use_one(Used::Buffer(cnt_id));
+        }
         entry
             .list
             .note_recorded_bytes(u64::from(plan.count).saturating_mul(CMD_BASE_BYTES));

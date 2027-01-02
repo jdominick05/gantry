@@ -218,11 +218,17 @@ impl VkHost {
     }
 
     /// [`Self::reclaim_due_command_pools`] where no submission has just said
-    /// what is finished. Nothing is asked while no pool waits.
+    /// what is finished. Nothing is asked while no retired pool waits or
+    /// when no submitted value can satisfy any waiting pool yet.
     pub(super) fn reclaim_waiting_command_pools(&self) {
-        if self.command_pools.has_waiting() {
-            self.reclaim_due_command_pools(self.completed_now());
+        if !self.command_pools.has_retired() {
+            return;
         }
+        let min_value = self.command_pools.min_waiting_value();
+        if self.last_submitted.load(Ordering::Acquire) < min_value {
+            return;
+        }
+        self.reclaim_due_command_pools(self.completed_now());
     }
 
     /// Destroy the pools that are handed out no more and whose last buffer has

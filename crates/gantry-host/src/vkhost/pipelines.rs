@@ -144,12 +144,13 @@ enum TextureSetBinderBackend {
 }
 
 impl TextureSetBinder {
-    pub(crate) fn bind(
+    pub(crate) fn bind_cached(
         &self,
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         bind_point: vk::PipelineBindPoint,
         layout: vk::PipelineLayout,
+        descriptor_buffer_bound: &mut bool,
     ) {
         match &self.backend {
             TextureSetBinderBackend::DescriptorBuffer {
@@ -158,7 +159,10 @@ impl TextureSetBinder {
                 usage,
                 offset,
             } => {
-                loader.bind(cmd, *address, *usage);
+                if !*descriptor_buffer_bound {
+                    loader.bind(cmd, *address, *usage);
+                    *descriptor_buffer_bound = true;
+                }
                 let set = TextureReflection::SET;
                 loader.set_offsets(cmd, bind_point, layout, set, 0, &[*offset]);
             }
@@ -1675,6 +1679,32 @@ fn create_variant(
     created.map_err(vk_error)
 }
 
+#[cfg(target_endian = "little")]
+fn with_le_bytes<R>(words: &[u32], f: impl FnOnce(&[u8]) -> R) -> R {
+    // SAFETY: `words` is a valid slice of `u32`, `u8` has alignment 1 and no
+    // invalid bit patterns, and on little-endian targets each `u32`'s
+    // in-memory representation equals `to_le_bytes()`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+    };
+    f(bytes)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn with_le_bytes<R>(words: &[u32], f: impl FnOnce(&[u8]) -> R) -> R {
+    const STACK_WORDS: usize = 64;
+    if words.len() <= STACK_WORDS {
+        let mut buf = [0u8; STACK_WORDS * 4];
+        for (dst, &word) in buf.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        f(&buf[..words.len() * 4])
+    } else {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        f(&bytes)
+    }
+}
+
 /// Push `words`, the shadow's dwords from `first`, through `layout`.
 pub(crate) fn push(
     device: &ash::Device,
@@ -1687,8 +1717,9 @@ pub(crate) fn push(
     if words.is_empty() {
         return;
     }
-    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    unsafe { device.cmd_push_constants(cmd, layout, stages, 4 * first as u32, &bytes) };
+    with_le_bytes(words, |bytes| unsafe {
+        device.cmd_push_constants(cmd, layout, stages, 4 * first as u32, bytes);
+    });
 }
 
 /// Host-owned compute pipeline that copies `[0..min(*count_addr, max_count))`
@@ -2068,6 +2099,22 @@ pub(crate) fn clamp_dispatch_spirv() -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::context::SubgroupSizeMode;
+
+    #[test]
+    fn with_le_bytes_matches_to_le_bytes() {
+        let cases: &[&[u32]] = &[
+            &[],
+            &[0x0102_0304],
+            &[0, 1, u32::MAX, 0xdead_beef, 0x1234_5678],
+        ];
+        for &words in cases {
+            let expected: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            with_le_bytes(words, |actual| assert_eq!(actual, expected.as_slice()));
+        }
+        let large: Vec<u32> = (0..80).map(|i| i * 0x0101_0103).collect();
+        let expected: Vec<u8> = large.iter().flat_map(|w| w.to_le_bytes()).collect();
+        with_le_bytes(&large, |actual| assert_eq!(actual, expected.as_slice()));
+    }
 
     #[test]
     fn required_size_info_chains_only_explicit_plans() {
