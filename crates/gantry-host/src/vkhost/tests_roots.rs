@@ -4473,3 +4473,69 @@ fn constant_alpha_blend_factors_follow_the_portability_vuid_scope() {
         assert_eq!(check(blend, &no_constant_alpha), Ok(()));
     }
 }
+
+#[test]
+fn root_state_bind_reuses_shadow_capacity_and_direct_roots_stay_independent() {
+    use super::commands::List;
+    use super::roots::ActiveRoot;
+    use gantry_host_api::command::CommandListKind;
+
+    let large = layout_of(&[constants(0, 8)], &[]);
+    let small = layout_of(&[constants(0, 2)], &[]);
+    let mut root = RootState::default();
+    root.bind(compute(0), signature(0), Arc::new(large), 0);
+    let cap_before = root.shadow.capacity();
+    let ptr_before = root.shadow.as_ptr();
+    assert!(cap_before >= 8);
+
+    // Switching to a smaller root signature clears & resizes without reallocating.
+    root.bind(compute(1), signature(1), Arc::new(small), 0);
+    assert_eq!(root.shadow, vec![0, 0]);
+    assert_eq!(root.shadow.capacity(), cap_before);
+    assert_eq!(root.shadow.as_ptr(), ptr_before);
+
+    // Direct list tracks graphics and compute roots independently and propagates
+    // set_descriptor_heaps to both.
+    let heap_sig = layout_of(&[RootParameter::ResourceHeap], &[]);
+    let mut list = List::new(0u32, CommandListKind::Direct);
+    list.begun(0u32);
+    list.graphics_root.bind(
+        BoundPipeline::Graphics(GraphicsPipelineId::new(1, 0)),
+        signature(2),
+        Arc::new(heap_sig.clone()),
+        0,
+    );
+    list.compute_root.bind(
+        BoundPipeline::Compute(ComputePipelineId::new(1, 0)),
+        signature(2),
+        Arc::new(heap_sig),
+        0,
+    );
+    list.active_root = Some(ActiveRoot::Compute);
+    list.pushed_root = Some(ActiveRoot::Compute);
+    let pair = HeapPair {
+        resource: Some(HeapRef {
+            id: DescriptorHeapId::new(3, 0),
+            address: 0x2000_0000,
+            size: 1024,
+        }),
+        sampler: None,
+    };
+    assert_eq!(list.graphics_root.set_heaps(pair), Some(0..4));
+    assert_eq!(list.compute_root.set_heaps(pair), Some(0..4));
+    assert_eq!(list.graphics_root.shadow[0], 0x2000_0000);
+    assert_eq!(list.graphics_root.shadow[2], 1024);
+    assert_eq!(list.compute_root.shadow[0], 0x2000_0000);
+    assert_eq!(list.compute_root.shadow[2], 1024);
+
+    // Resetting clears bindings and flags while keeping shadow allocations.
+    let gfx_cap = list.graphics_root.shadow.capacity();
+    let cmp_cap = list.compute_root.shadow.capacity();
+    list.reset();
+    assert!(list.graphics_root.bound.is_none());
+    assert!(list.compute_root.bound.is_none());
+    assert_eq!(list.active_root, None);
+    assert_eq!(list.pushed_root, None);
+    assert_eq!(list.graphics_root.shadow.capacity(), gfx_cap);
+    assert_eq!(list.compute_root.shadow.capacity(), cmp_cap);
+}

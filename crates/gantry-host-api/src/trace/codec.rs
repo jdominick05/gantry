@@ -66,9 +66,10 @@ const STATES: [(ResourceState, &str); 13] = [
     (ResourceState::Present, "present"),
 ];
 
-const LIST_KINDS: [(CommandListKind, &str); 3] = [
+const LIST_KINDS: [(CommandListKind, &str); 4] = [
     (CommandListKind::Graphics, "graphics"),
     (CommandListKind::Compute, "compute"),
+    (CommandListKind::Direct, "direct"),
     (CommandListKind::Copy, "copy"),
 ];
 

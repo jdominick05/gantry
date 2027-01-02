@@ -1049,3 +1049,190 @@ fn buffer_address_ranges_track_live_buffers_and_deferred_unmap() {
     // Diagnostic queries did not mark the trace unrecordable.
     assert!(host.trace().is_ok());
 }
+
+#[test]
+fn direct_command_list_keeps_separate_roots_and_kind_rules() {
+    use crate::command::{
+        ColorAttachment, DispatchArgs, DrawArgs, RenderPassDesc, RootConstants, ScissorRect,
+        Viewport,
+    };
+    use crate::pipeline::{
+        ComputePipelineDesc, GraphicsPipelineDesc, RootParameter, RootSignatureDesc, ShaderCode,
+        ShaderDesc, ShaderStage,
+    };
+
+    const {
+        assert!(CommandListKind::Graphics.allows_graphics());
+        assert!(!CommandListKind::Graphics.allows_compute());
+        assert!(CommandListKind::Graphics.allows_clears());
+        assert!(!CommandListKind::Compute.allows_graphics());
+        assert!(CommandListKind::Compute.allows_compute());
+        assert!(CommandListKind::Compute.allows_clears());
+        assert!(CommandListKind::Direct.allows_graphics());
+        assert!(CommandListKind::Direct.allows_compute());
+        assert!(CommandListKind::Direct.allows_clears());
+        assert!(!CommandListKind::Copy.allows_graphics());
+        assert!(!CommandListKind::Copy.allows_compute());
+        assert!(!CommandListKind::Copy.allows_clears());
+    }
+
+    let host = MockHost::new();
+    let gfx_params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 2,
+    }];
+    let cmp_params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 1,
+    }];
+    let gfx_sig = host
+        .create_root_signature(&RootSignatureDesc::new(&gfx_params))
+        .unwrap();
+    let cmp_sig = host
+        .create_root_signature(&RootSignatureDesc::new(&cmp_params))
+        .unwrap();
+    let words = [0x0723_0203u32, 0x0001_0000];
+    let gfx_pipe = host
+        .create_graphics_pipeline(&GraphicsPipelineDesc {
+            root_signature: gfx_sig,
+            vertex: ShaderDesc::new(ShaderStage::Vertex, ShaderCode::Spirv(&words), "vs"),
+            fragment: ShaderDesc::new(ShaderStage::Fragment, ShaderCode::Spirv(&words), "fs"),
+            vertices: &[],
+            topology: crate::pipeline::PrimitiveTopology::TriangleList,
+            render_targets: &[crate::pipeline::RenderTargetState::new(
+                Format::R8G8B8A8Unorm,
+            )],
+            depth_format: None,
+            depth: crate::pipeline::DepthState::disabled(),
+            raster: crate::pipeline::RasterState::default(),
+            sample_count: 1,
+        })
+        .unwrap();
+    let cmp_pipe = host
+        .create_compute_pipeline(&ComputePipelineDesc::new(
+            cmp_sig,
+            ShaderDesc::new(ShaderStage::Compute, ShaderCode::Spirv(&words), "cs"),
+        ))
+        .unwrap();
+    let rt = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::RENDER_TARGET,
+        ))
+        .unwrap();
+    let rt_view = host
+        .create_texture_view(&TextureViewDesc::level_zero(rt, Format::R8G8B8A8Unorm))
+        .unwrap();
+
+    // Existing Graphics / Compute / Copy WRONG_KIND rules stay unchanged.
+    let gfx_only = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(gfx_only).unwrap();
+    assert_eq!(
+        host.bind_compute_pipeline(gfx_only, cmp_pipe),
+        Err(GpuError::InvalidArgument(
+            "command list kind does not allow this"
+        ))
+    );
+    assert_eq!(
+        host.dispatch(gfx_only, DispatchArgs::new(1, 1, 1)),
+        Err(GpuError::InvalidArgument(
+            "command list kind does not allow this"
+        ))
+    );
+    host.end_command_list(gfx_only).unwrap();
+    host.destroy_command_list(gfx_only);
+
+    let cmp_only = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmp_only).unwrap();
+    assert_eq!(
+        host.bind_graphics_pipeline(cmp_only, gfx_pipe),
+        Err(GpuError::InvalidArgument(
+            "command list kind does not allow this"
+        ))
+    );
+    assert_eq!(
+        host.draw(cmp_only, DrawArgs::new(3)),
+        Err(GpuError::InvalidArgument(
+            "command list kind does not allow this"
+        ))
+    );
+    host.end_command_list(cmp_only).unwrap();
+    host.destroy_command_list(cmp_only);
+
+    // Direct list allows both, rejects unbound side, rejects dispatch in pass,
+    // and keeps active root tracking per pipeline bind point.
+    let direct = host.create_command_list(CommandListKind::Direct).unwrap();
+    host.begin_command_list(direct).unwrap();
+    host.bind_graphics_pipeline(direct, gfx_pipe).unwrap();
+    // Graphics sig allows 2 constant dwords.
+    host.set_root_constants(direct, RootConstants::new(0, &[1, 2]))
+        .unwrap();
+    // Only graphics pipeline bound: dispatch refused.
+    assert_eq!(
+        host.dispatch(direct, DispatchArgs::new(1, 1, 1)),
+        Err(GpuError::InvalidArgument("dispatch needs a bound pipeline"))
+    );
+    // Reset and test compute-only bound: draw refused.
+    host.end_command_list(direct).unwrap();
+    host.reset_command_list(direct).unwrap();
+    host.begin_command_list(direct).unwrap();
+    host.bind_compute_pipeline(direct, cmp_pipe).unwrap();
+    // Active root is compute (1 dword max): 2 dwords refused.
+    assert_eq!(
+        host.set_root_constants(direct, RootConstants::new(0, &[1, 2])),
+        Err(GpuError::InvalidArgument(
+            "root constants exceed the signature"
+        ))
+    );
+    host.set_root_constants(direct, RootConstants::new(0, &[7]))
+        .unwrap();
+    host.begin_render_pass(
+        direct,
+        &RenderPassDesc::color(&[ColorAttachment::load(rt_view)]),
+    )
+    .unwrap();
+    assert_eq!(
+        host.draw(direct, DrawArgs::new(3)),
+        Err(GpuError::InvalidArgument("draw needs a bound pipeline"))
+    );
+    assert_eq!(
+        host.dispatch(direct, DispatchArgs::new(1, 1, 1)),
+        Err(GpuError::InvalidArgument("dispatch inside a render pass"))
+    );
+    host.end_render_pass(direct).unwrap();
+    host.dispatch(direct, DispatchArgs::new(1, 1, 1)).unwrap();
+
+    // Rebinding graphics switches active root back to graphics (2 dwords ok).
+    host.bind_graphics_pipeline(direct, gfx_pipe).unwrap();
+    host.set_root_constants(direct, RootConstants::new(0, &[3, 4]))
+        .unwrap();
+    host.begin_render_pass(
+        direct,
+        &RenderPassDesc::color(&[ColorAttachment::load(rt_view)]),
+    )
+    .unwrap();
+    host.set_viewports(direct, &[Viewport::new(0.0, 0.0, 4.0, 4.0)])
+        .unwrap();
+    host.set_scissors(direct, &[ScissorRect::new(0, 0, 4, 4)])
+        .unwrap();
+    assert_eq!(
+        host.dispatch(direct, DispatchArgs::new(1, 1, 1)),
+        Err(GpuError::InvalidArgument("dispatch inside a render pass"))
+    );
+    host.draw(direct, DrawArgs::new(3)).unwrap();
+    host.end_render_pass(direct).unwrap();
+    host.dispatch(direct, DispatchArgs::new(1, 1, 1)).unwrap();
+    host.end_command_list(direct).unwrap();
+
+    host.destroy_command_list(direct);
+    host.destroy_texture_view(rt_view);
+    host.destroy_texture(rt);
+    host.destroy_compute_pipeline(cmp_pipe);
+    host.destroy_graphics_pipeline(gfx_pipe);
+    host.destroy_root_signature(cmp_sig);
+    host.destroy_root_signature(gfx_sig);
+}

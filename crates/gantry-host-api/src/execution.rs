@@ -316,7 +316,7 @@ impl GlobalBarrier {
 /// Whether a list of `kind` can run every stage in `stages`.
 fn kind_allows(kind: CommandListKind, stages: SyncStages) -> bool {
     let allowed = match kind {
-        CommandListKind::Graphics => SyncStages::EVERY,
+        CommandListKind::Graphics | CommandListKind::Direct => SyncStages::EVERY,
         CommandListKind::Compute => SyncStages::INDIRECT
             .union(SyncStages::COMPUTE_SHADING)
             .union(SyncStages::COPY)

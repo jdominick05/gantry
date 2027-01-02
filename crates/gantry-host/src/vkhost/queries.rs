@@ -362,7 +362,7 @@ impl super::VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = super::lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == gantry_host_api::command::CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(super::commands::WRONG_KIND);
         }
         let queries = self.queries_read();
@@ -400,7 +400,7 @@ impl super::VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = super::lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != gantry_host_api::command::CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(super::commands::WRONG_KIND);
         }
         let queries = self.queries_read();
@@ -436,7 +436,7 @@ impl super::VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = super::lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != gantry_host_api::command::CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(super::commands::WRONG_KIND);
         }
         let queries = self.queries_read();
@@ -467,7 +467,7 @@ impl super::VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = super::lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == gantry_host_api::command::CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(super::commands::WRONG_KIND);
         }
         let queries = self.queries_read();
@@ -517,7 +517,7 @@ impl super::VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = super::lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == gantry_host_api::command::CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(super::commands::WRONG_KIND);
         }
         let queries = self.queries_read();

@@ -3,8 +3,8 @@
 
 use ash::vk;
 use gantry_host_api::command::{
-    CommandListKind, DispatchArgs, IndexBufferView, IndirectArgs, RenderPassDescEx, ScissorRect,
-    VertexBufferView, Viewport,
+    DispatchArgs, IndexBufferView, IndirectArgs, RenderPassDescEx, ScissorRect, VertexBufferView,
+    Viewport,
 };
 use gantry_host_api::device::A8Path;
 use gantry_host_api::handle::{CommandListId, TextureViewId};
@@ -15,7 +15,7 @@ use gantry_host_api::{GpuError, GpuResult};
 
 use super::a8;
 use super::call_marks::record_marked_call;
-use super::commands::{Used, WRONG_KIND};
+use super::commands::{List, Used, WRONG_KIND};
 use super::draws::{
     self, check_clear, check_clear_depth_planes, check_dispatch, check_dispatch_indirect,
     check_dispatch_indirect_ex, check_draw, check_draw_indirect, check_index_buffer,
@@ -24,14 +24,38 @@ use super::draws::{
 };
 use super::pipelines::{push, ClampDispatchPipeline, TextureSetBinder, VkPipeline};
 use super::placed::VkBuffer;
-use super::pool_cache::{CMD_BASE_BYTES, CMD_RENDER_PASS_BYTES};
-use super::roots::{self, BoundPipeline, Roots};
+use super::pool_cache::{CMD_BASE_BYTES, CMD_PUSH_BYTES, CMD_RENDER_PASS_BYTES};
+use super::roots::{self, ActiveRoot, BoundPipeline, Roots};
 use super::tables::BufferTable;
 use super::textures::{a8_path, TextureTable};
-use super::{lock_list_live, SignaturePayload, VkHost, VkTexture, VkView};
+use super::{lock_list_live, SignaturePayload, VkHost, VkList, VkTexture, VkView};
 use crate::command::check_indexed_draw;
 use crate::resources::MemoryKind;
 use crate::sync::barrier as memory_barrier;
+
+/// Ensure `side`'s root shadow owns the command buffer's live Vulkan push
+/// constants before a draw or dispatch on `side`.
+fn ensure_root_pushed(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    stages: vk::ShaderStageFlags,
+    roots: &Roots<SignaturePayload, VkPipeline>,
+    list: &mut List<VkList>,
+    side: ActiveRoot,
+) -> GpuResult<()> {
+    if list.pushed_root == Some(side) {
+        return Ok(());
+    }
+    let root = list.root_for(side);
+    let Some(bound) = root.bound.as_ref() else {
+        return Ok(());
+    };
+    let layout = roots.pipeline(bound.pipeline)?.payload.layout;
+    push(device, cmd, layout, stages, 0, &root.shadow);
+    list.pushed_root = Some(side);
+    list.note_recorded_bytes(CMD_PUSH_BYTES);
+    Ok(())
+}
 
 /// Pack the bound pipeline id for per-call marker entries.
 fn bound_pipeline_u64(bound: Option<&roots::Bound>) -> u64 {
@@ -205,7 +229,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(WRONG_KIND);
         }
         let pass = entry.list.draw.pass.clone();
@@ -318,7 +342,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         let roots_guard = self.roots_read();
@@ -326,7 +350,7 @@ impl VkHost {
         let roots = &*roots_guard;
         let buffers = &*buffers_guard;
         let state = &entry.list.draw;
-        let root = &entry.list.root;
+        let root = &entry.list.graphics_root;
         let pipeline = |id| -> GpuResult<Target<'_>> {
             let payload = &roots.graphics.get(id)?.payload;
             Ok(Target {
@@ -371,6 +395,14 @@ impl VkHost {
             Draw::Mesh(_) => CallKind::DrawMeshTasks,
         };
         let cmd = vk_list.cmd;
+        ensure_root_pushed(
+            device,
+            cmd,
+            self.context.features.pipeline_stages(),
+            roots,
+            &mut entry.list,
+            ActiveRoot::Graphics,
+        )?;
         self.bind_draw_state(
             cmd,
             set,
@@ -381,6 +413,9 @@ impl VkHost {
             &vertex,
             index,
         );
+        if let Some(pipeline) = variant {
+            entry.last_bound_graphics_vk = Some(pipeline);
+        }
         record_marked_call(
             entry.call_marks.as_mut(),
             self.context.buffer_marker.as_ref(),
@@ -520,7 +555,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         let roots_guard = self.roots_read();
@@ -528,7 +563,7 @@ impl VkHost {
         let roots = &*roots_guard;
         let buffers = &*buffers_guard;
         let state = &entry.list.draw;
-        let root = &entry.list.root;
+        let root = &entry.list.graphics_root;
         let pipeline = |id| -> GpuResult<Target<'_>> {
             let payload = &roots.graphics.get(id)?.payload;
             Ok(Target {
@@ -595,6 +630,14 @@ impl VkHost {
             (IndirectDraw::Mesh, true) => CallKind::DrawMeshTasksIndirectCount,
         };
         let cmd = vk_list.cmd;
+        ensure_root_pushed(
+            device,
+            cmd,
+            self.context.features.pipeline_stages(),
+            roots,
+            &mut entry.list,
+            ActiveRoot::Graphics,
+        )?;
         self.bind_draw_state(
             cmd,
             set,
@@ -605,6 +648,9 @@ impl VkHost {
             &vertex,
             index,
         );
+        if let Some(pipeline) = variant {
+            entry.last_bound_graphics_vk = Some(pipeline);
+        }
         record_marked_call(
             entry.call_marks.as_mut(),
             self.context.buffer_marker.as_ref(),
@@ -693,7 +739,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         entry.list.draw.stencil_reference = reference;
@@ -720,7 +766,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         check_depth_bounds_range(min_depth, max_depth)?;
@@ -736,7 +782,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         entry.list.draw.blend_factor = factor;
@@ -752,7 +798,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         if entry.list.draw.pass.is_some() {
@@ -869,7 +915,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         if entry.list.draw.active_query.is_some_and(|q| q.in_pass) {
@@ -893,7 +939,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         let viewports = vk_viewports(viewports, &self.draw_caps)?;
@@ -918,7 +964,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         let scissors = vk_scissors(scissors, &self.draw_caps)?;
@@ -944,7 +990,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         let buffers = self.buffers_read();
@@ -972,7 +1018,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Graphics {
+        if !entry.list.kind.allows_graphics() {
             return Err(WRONG_KIND);
         }
         let buffers = self.buffers_read();
@@ -985,12 +1031,15 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Compute {
+        if !entry.list.kind.allows_compute() {
             return Err(WRONG_KIND);
+        }
+        if entry.list.draw.pass.is_some() {
+            return Err(GpuError::InvalidArgument("dispatch inside a render pass"));
         }
         let roots_guard = self.roots_read();
         let roots = &*roots_guard;
-        let root = &entry.list.root;
+        let root = &entry.list.compute_root;
         let reads = check_dispatch(
             root.bound.as_ref(),
             |id| Ok(roots.compute.get(id)?.payload.texture_set),
@@ -1000,6 +1049,14 @@ impl VkHost {
         let set = self.set_binding(reads, roots, root.bound.as_ref())?;
         let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
         let device = &self.context.device;
+        ensure_root_pushed(
+            device,
+            vk_list.cmd,
+            self.context.features.pipeline_stages(),
+            roots,
+            &mut entry.list,
+            ActiveRoot::Compute,
+        )?;
         if let Some((binder, layout)) = set {
             binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
         }
@@ -1023,7 +1080,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Compute {
+        if !entry.list.kind.allows_compute() {
             return Err(WRONG_KIND);
         }
         if entry.list.draw.pass.is_some() {
@@ -1033,7 +1090,7 @@ impl VkHost {
         let buffers_guard = self.buffers_read();
         let roots = &*roots_guard;
         let buffers = &*buffers_guard;
-        let root = &entry.list.root;
+        let root = &entry.list.compute_root;
         let plan = check_dispatch_indirect(
             root.bound.as_ref(),
             |id| Ok(roots.compute.get(id)?.payload.texture_set),
@@ -1044,6 +1101,14 @@ impl VkHost {
         let device = &self.context.device;
         let set = self.set_binding(plan.texture_set, roots, root.bound.as_ref())?;
         let call_pipeline = bound_pipeline_u64(root.bound.as_ref());
+        ensure_root_pushed(
+            device,
+            vk_list.cmd,
+            self.context.features.pipeline_stages(),
+            roots,
+            &mut entry.list,
+            ActiveRoot::Compute,
+        )?;
         if let Some((binder, layout)) = set {
             binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
         }
@@ -1068,7 +1133,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind != CommandListKind::Compute {
+        if !entry.list.kind.allows_compute() {
             return Err(WRONG_KIND);
         }
         if entry.list.draw.pass.is_some() {
@@ -1079,7 +1144,7 @@ impl VkHost {
         let roots = &*roots_guard;
         let buffers = &*buffers_guard;
         let plan = check_dispatch_indirect_ex(
-            entry.list.root.bound.as_ref(),
+            entry.list.compute_root.bound.as_ref(),
             |id| Ok(roots.compute.get(id)?.payload.texture_set),
             args,
             |addr| buffers.resolve_address(addr),
@@ -1093,8 +1158,12 @@ impl VkHost {
             let _ = buffers.payload(cnt_id)?;
             used.push(Used::Buffer(cnt_id));
         }
-        let set = self.set_binding(plan.texture_set, roots, entry.list.root.bound.as_ref())?;
-        let call_pipeline = bound_pipeline_u64(entry.list.root.bound.as_ref());
+        let set = self.set_binding(
+            plan.texture_set,
+            roots,
+            entry.list.compute_root.bound.as_ref(),
+        )?;
+        let call_pipeline = bound_pipeline_u64(entry.list.compute_root.bound.as_ref());
         let device = &self.context.device;
         if let Some(count_addr) = plan.count_address {
             let scratch_bytes =
@@ -1175,6 +1244,10 @@ impl VkHost {
                 );
             }
             drop(clamp_guard);
+            // `ClampDispatchPipeline::record` replaced the live COMPUTE
+            // pipeline binding and push constants.
+            entry.last_bound_compute_vk = None;
+            entry.list.pushed_root = None;
             let post_barrier = [vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
@@ -1191,7 +1264,7 @@ impl VkHost {
                     &vk::DependencyInfo::default().buffer_memory_barriers(&post_barrier),
                 );
             }
-            if let Some(bound) = entry.list.root.bound.as_ref() {
+            if let Some(bound) = entry.list.compute_root.bound.as_ref() {
                 let caller = &roots.pipeline(bound.pipeline)?.payload;
                 unsafe {
                     device.cmd_bind_pipeline(
@@ -1206,8 +1279,10 @@ impl VkHost {
                     caller.layout,
                     self.context.features.pipeline_stages(),
                     0,
-                    &entry.list.root.shadow,
+                    &entry.list.compute_root.shadow,
                 );
+                entry.last_bound_compute_vk = Some(caller.pipeline);
+                entry.list.pushed_root = Some(ActiveRoot::Compute);
             }
             if let Some((binder, layout)) = set {
                 binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
@@ -1233,6 +1308,14 @@ impl VkHost {
                 }
             }
         } else {
+            ensure_root_pushed(
+                device,
+                vk_list.cmd,
+                self.context.features.pipeline_stages(),
+                roots,
+                &mut entry.list,
+                ActiveRoot::Compute,
+            )?;
             if let Some((binder, layout)) = set {
                 binder.bind(device, vk_list.cmd, vk::PipelineBindPoint::COMPUTE, layout);
             }
@@ -1274,7 +1357,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(WRONG_KIND);
         }
         let pass = entry.list.draw.pass.clone();

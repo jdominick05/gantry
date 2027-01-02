@@ -85,7 +85,7 @@ use gantry_host_api::{
 };
 
 use super::draws::DrawState;
-use super::roots::{BoundPipeline, RootState};
+use super::roots::{ActiveRoot, BoundPipeline, RootState};
 use super::textures::{check_texture_barrier_with_separate, TextureBarrier};
 use crate::barriers::ResourceState as VkState;
 
@@ -282,9 +282,18 @@ pub(crate) struct List<P> {
     verified_destroy_epoch: AtomicU64,
     verified_buf_epoch: AtomicU64,
     verified_range_epoch: AtomicU64,
-    /// The bound pipeline and the root shadow, cleared by every begin and
+    /// Bound graphics pipeline and its root shadow, cleared by every begin and
     /// reset.
-    pub(crate) root: RootState,
+    pub(crate) graphics_root: RootState,
+    /// Bound compute pipeline and its root shadow, cleared by every begin and
+    /// reset.
+    pub(crate) compute_root: RootState,
+    /// Root state targeted by untyped `set_root_*` / `set_descriptor_table`
+    /// calls; updated by `bind_graphics_pipeline` / `bind_compute_pipeline`.
+    pub(crate) active_root: Option<ActiveRoot>,
+    /// Root state whose shadow currently owns the command buffer's live push
+    /// constants.
+    pub(crate) pushed_root: Option<ActiveRoot>,
     /// The open pass and the draw bindings, cleared by every begin and reset.
     pub(crate) draw: DrawState,
 }
@@ -332,9 +341,35 @@ impl<P: Copy> List<P> {
             verified_destroy_epoch: AtomicU64::new(0),
             verified_buf_epoch: AtomicU64::new(0),
             verified_range_epoch: AtomicU64::new(0),
-            root: RootState::default(),
+            graphics_root: RootState::default(),
+            compute_root: RootState::default(),
+            active_root: None,
+            pushed_root: None,
             draw: DrawState::default(),
         }
+    }
+
+    pub(crate) fn root_for(&self, side: ActiveRoot) -> &RootState {
+        match side {
+            ActiveRoot::Graphics => &self.graphics_root,
+            ActiveRoot::Compute => &self.compute_root,
+        }
+    }
+
+    pub(crate) fn root_for_mut(&mut self, side: ActiveRoot) -> &mut RootState {
+        match side {
+            ActiveRoot::Graphics => &mut self.graphics_root,
+            ActiveRoot::Compute => &mut self.compute_root,
+        }
+    }
+
+    /// Which root state untyped `set_root_*` / `set_descriptor_table` calls
+    /// target on this list.
+    pub(crate) fn active_root_side(&self) -> ActiveRoot {
+        self.active_root.unwrap_or(match self.kind {
+            CommandListKind::Compute => ActiveRoot::Compute,
+            _ => ActiveRoot::Graphics,
+        })
     }
 
     pub(crate) fn in_pass(&self) -> bool {
@@ -361,7 +396,10 @@ impl<P: Copy> List<P> {
         self.verified_destroy_epoch.store(0, Ordering::Relaxed);
         self.verified_buf_epoch.store(0, Ordering::Relaxed);
         self.verified_range_epoch.store(0, Ordering::Relaxed);
-        self.root = RootState::default();
+        self.graphics_root.clear();
+        self.compute_root.clear();
+        self.active_root = None;
+        self.pushed_root = None;
         self.draw = DrawState::default();
     }
 
@@ -593,7 +631,10 @@ impl<P: Copy> List<P> {
         self.verified_destroy_epoch.store(0, Ordering::Relaxed);
         self.verified_buf_epoch.store(0, Ordering::Relaxed);
         self.verified_range_epoch.store(0, Ordering::Relaxed);
-        self.root = RootState::default();
+        self.graphics_root.clear();
+        self.compute_root.clear();
+        self.active_root = None;
+        self.pushed_root = None;
         self.draw = DrawState::default();
     }
 
@@ -630,26 +671,33 @@ impl<P: Copy, S: Clone> Commands<P, S> {
         self.lists.insert(List::new(payload, kind))
     }
 
-    /// The kind and root state of `list`, which the caller has just found
-    /// recording.
+    /// The kind and active root state of `list`, which the caller has just
+    /// found recording.
     #[allow(dead_code)]
     pub(crate) fn root(
         &mut self,
         list: CommandListId,
     ) -> GpuResult<(CommandListKind, &mut RootState)> {
         let entry = self.lists.get_mut(list)?;
-        Ok((entry.kind, &mut entry.root))
+        let kind = entry.kind;
+        let side = entry.active_root_side();
+        Ok((kind, entry.root_for_mut(side)))
     }
 
-    /// The kind, root state and draw state of `list`, which the caller has
-    /// just found recording.
+    /// The kind, active root state and draw state of `list`, which the caller
+    /// has just found recording.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state(
         &mut self,
         list: CommandListId,
     ) -> GpuResult<(CommandListKind, &mut RootState, &mut DrawState)> {
         let entry = self.lists.get_mut(list)?;
-        Ok((entry.kind, &mut entry.root, &mut entry.draw))
+        let kind = entry.kind;
+        let root = match entry.active_root_side() {
+            ActiveRoot::Graphics => &mut entry.graphics_root,
+            ActiveRoot::Compute => &mut entry.compute_root,
+        };
+        Ok((kind, root, &mut entry.draw))
     }
 
     /// Whether `list` has a render pass open.

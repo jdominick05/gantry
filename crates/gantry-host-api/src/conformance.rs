@@ -557,6 +557,7 @@ const CASES: &[Entry] = &cases![
     Contract placed_resources_follow_their_flag,
     Contract transfer_clears_and_resolve_follow_their_flag,
     Contract attachmentless_pipelines_and_passes_require_an_explicit_area,
+    Contract direct_command_list_interleaves_graphics_and_compute,
 ];
 
 /// Run each case the profile covers on its own fresh host, printing its name
@@ -8952,6 +8953,174 @@ fn attachmentless_pipelines_and_passes_require_an_explicit_area(cx: &Cx<'_>) {
     host.destroy_root_signature(sig);
 }
 
+fn direct_command_list_interleaves_graphics_and_compute(cx: &Cx<'_>) {
+    let host = cx.host;
+    let gfx_params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 2,
+    }];
+    let cmp_params = [RootParameter::Constants {
+        shader_register: 0,
+        register_space: 0,
+        dword_count: 1,
+    }];
+    let gfx_sig_desc = RootSignatureDesc::new(&gfx_params);
+    let cmp_sig_desc = RootSignatureDesc::new(&cmp_params);
+    let gfx_sig = host.create_root_signature(&gfx_sig_desc).unwrap();
+    let cmp_sig = host.create_root_signature(&cmp_sig_desc).unwrap();
+    let words = [0x0723_0203u32, 0x0001_0000];
+    let vs = cx.shader(
+        ShaderStage::Vertex,
+        ShaderCode::Spirv(&words),
+        "vs",
+        &gfx_sig_desc,
+    );
+    let fs = cx.shader(
+        ShaderStage::Fragment,
+        ShaderCode::Spirv(&words),
+        "fs",
+        &gfx_sig_desc,
+    );
+    let cs = cx.shader(
+        ShaderStage::Compute,
+        ShaderCode::Spirv(&words),
+        "cs",
+        &cmp_sig_desc,
+    );
+    let gfx_pipe = cx.supported(host.create_graphics_pipeline(&GraphicsPipelineDesc {
+        root_signature: gfx_sig,
+        vertex: vs.desc(),
+        fragment: fs.desc(),
+        vertices: &[],
+        topology: PrimitiveTopology::TriangleList,
+        render_targets: &[RenderTargetState::new(Format::R8G8B8A8Unorm)],
+        depth_format: None,
+        depth: DepthState::disabled(),
+        raster: RasterState::default(),
+        sample_count: 1,
+    }));
+    let cmp_pipe =
+        cx.supported(host.create_compute_pipeline(&ComputePipelineDesc::new(cmp_sig, cs.desc())));
+
+    let target = host
+        .create_texture(&TextureDesc::texture_2d(
+            4,
+            4,
+            Format::R8G8B8A8Unorm,
+            TextureUsage::RENDER_TARGET,
+        ))
+        .unwrap();
+    let view = host
+        .create_texture_view(&TextureViewDesc::level_zero(target, Format::R8G8B8A8Unorm))
+        .unwrap();
+
+    // Preserved WRONG_KIND refusals on specialized lists.
+    let gfx_list = host.create_command_list(CommandListKind::Graphics).unwrap();
+    host.begin_command_list(gfx_list).unwrap();
+    cx.refused_as(
+        host.dispatch(gfx_list, DispatchArgs::new(1, 1, 1)),
+        GpuError::InvalidArgument("command list kind does not allow this"),
+    );
+    host.end_command_list(gfx_list).unwrap();
+    host.destroy_command_list(gfx_list);
+
+    let cmp_list = host.create_command_list(CommandListKind::Compute).unwrap();
+    host.begin_command_list(cmp_list).unwrap();
+    cx.refused_as(
+        host.draw(cmp_list, DrawArgs::new(3)),
+        GpuError::InvalidArgument("command list kind does not allow this"),
+    );
+    host.end_command_list(cmp_list).unwrap();
+    host.destroy_command_list(cmp_list);
+
+    let list = host.create_command_list(CommandListKind::Direct).unwrap();
+    host.begin_command_list(list).unwrap();
+    host.barriers(
+        list,
+        &[Barrier::texture(
+            target,
+            SubresourceRange::single(TextureAspect::Color),
+            ResourceState::Common,
+            ResourceState::RenderTarget,
+        )],
+    )
+    .unwrap();
+
+    // Dispatch inside an open render pass is rejected even on Direct.
+    host.begin_render_pass(
+        list,
+        &RenderPassDesc::color(&[ColorAttachment::clear(view, [0.0; 4])]),
+    )
+    .unwrap();
+    host.set_viewports(list, &[Viewport::new(0.0, 0.0, 4.0, 4.0)])
+        .unwrap();
+    host.set_scissors(list, &[ScissorRect::new(0, 0, 4, 4)])
+        .unwrap();
+    cx.refused_as(
+        host.dispatch(list, DispatchArgs::new(1, 1, 1)),
+        GpuError::InvalidArgument("dispatch inside a render pass"),
+    );
+    host.end_render_pass(list).unwrap();
+
+    if let (Some(gfx_pipe), Some(cmp_pipe)) = (gfx_pipe, cmp_pipe) {
+        // Bind graphics only -> draw succeeds, dispatch rejected.
+        host.bind_graphics_pipeline(list, gfx_pipe).unwrap();
+        host.set_root_constants(list, crate::command::RootConstants::new(0, &[0x11, 0x22]))
+            .unwrap();
+        cx.refused_as(
+            host.dispatch(list, DispatchArgs::new(1, 1, 1)),
+            GpuError::InvalidArgument("dispatch needs a bound pipeline"),
+        );
+
+        // Bind compute -> active root switches to compute (1 dword max).
+        host.bind_compute_pipeline(list, cmp_pipe).unwrap();
+        cx.refused_as(
+            host.set_root_constants(list, crate::command::RootConstants::new(0, &[1, 2])),
+            GpuError::InvalidArgument("root constants exceed the signature"),
+        );
+        host.set_root_constants(list, crate::command::RootConstants::new(0, &[0x33]))
+            .unwrap();
+        host.dispatch(list, DispatchArgs::new(1, 1, 1)).unwrap();
+
+        // Graphics draw works without rebinding or re-setting graphics root args.
+        host.begin_render_pass(list, &RenderPassDesc::color(&[ColorAttachment::load(view)]))
+            .unwrap();
+        host.set_viewports(list, &[Viewport::new(0.0, 0.0, 4.0, 4.0)])
+            .unwrap();
+        host.set_scissors(list, &[ScissorRect::new(0, 0, 4, 4)])
+            .unwrap();
+        cx.refused_as(
+            host.dispatch(list, DispatchArgs::new(1, 1, 1)),
+            GpuError::InvalidArgument("dispatch inside a render pass"),
+        );
+        host.draw(list, DrawArgs::new(3)).unwrap();
+        host.end_render_pass(list).unwrap();
+
+        // Compute dispatch works again without rebinding or re-setting compute root args.
+        host.dispatch(list, DispatchArgs::new(1, 1, 1)).unwrap();
+    }
+    host.end_command_list(list).unwrap();
+
+    let fence = host.create_fence(0).unwrap();
+    host.submit(&SubmitDesc::new(&[list]).signalling(fence, 1))
+        .unwrap();
+    host.wait_fence(fence, 1, Some(10_000_000_000)).unwrap();
+
+    host.destroy_fence(fence);
+    host.destroy_command_list(list);
+    host.destroy_texture_view(view);
+    host.destroy_texture(target);
+    if let Some(cmp_pipe) = cmp_pipe {
+        host.destroy_compute_pipeline(cmp_pipe);
+    }
+    if let Some(gfx_pipe) = gfx_pipe {
+        host.destroy_graphics_pipeline(gfx_pipe);
+    }
+    host.destroy_root_signature(cmp_sig);
+    host.destroy_root_signature(gfx_sig);
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -9205,7 +9374,7 @@ mod tests {
     /// blending, #227, standard vertex formats, #229, and optional compute
     /// subgroup size, #238, the sampler mirror-once flag, #274, and the
     /// mesh-shader group, RFC 0014 H1).
-    const EVERY_CASE: [&str; 52] = [
+    const EVERY_CASE: [&str; 53] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -9258,6 +9427,7 @@ mod tests {
         "placed_resources_follow_their_flag",
         "transfer_clears_and_resolve_follow_their_flag",
         "attachmentless_pipelines_and_passes_require_an_explicit_area",
+        "direct_command_list_interleaves_graphics_and_compute",
     ];
 
     /// The cases the portable profile runs: the documented contract.
@@ -9269,7 +9439,7 @@ mod tests {
     /// optional compute subgroup size, optional graphics subgroup size,
     /// structured buffer views, extended uncompressed and BC1-BC7 formats,
     /// and RFC 0014's mesh-shader group.
-    const PORTABLE: [&str; 40] = [
+    const PORTABLE: [&str; 41] = [
         "a_boxed_host_runs_map_fill_copy_submit_wait_compare",
         "the_boot_path_records_every_v0_object",
         "stale_handles_are_rejected_instead_of_aliasing_a_reused_slot",
@@ -9310,6 +9480,7 @@ mod tests {
         "placed_resources_follow_their_flag",
         "transfer_clears_and_resolve_follow_their_flag",
         "attachmentless_pipelines_and_passes_require_an_explicit_area",
+        "direct_command_list_interleaves_graphics_and_compute",
     ];
 
     #[test]

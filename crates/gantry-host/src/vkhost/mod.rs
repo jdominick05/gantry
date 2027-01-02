@@ -366,6 +366,12 @@ struct VkListEntry {
     /// Opt-in per-call GPU marker state while this list is recording or ready
     /// (`GANTRY_SUBMIT_MARKERS=calls`); `None` by default.
     call_marks: Option<call_marks::ListCallRecorder>,
+    /// Last `vk::Pipeline` bound at `VK_PIPELINE_BIND_POINT_GRAPHICS` during
+    /// the current recording (kept in sync with A8 fallback variant binds).
+    last_bound_graphics_vk: Option<vk::Pipeline>,
+    /// Last `vk::Pipeline` bound at `VK_PIPELINE_BIND_POINT_COMPUTE` during
+    /// the current recording (invalidated across internal helper dispatches).
+    last_bound_compute_vk: Option<vk::Pipeline>,
 }
 
 impl VkView {

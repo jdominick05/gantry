@@ -30,7 +30,7 @@ use std::sync::atomic::Ordering;
 use std::sync::MutexGuard;
 
 use ash::vk;
-use gantry_host_api::command::{CommandListKind, DescriptorTable};
+use gantry_host_api::command::DescriptorTable;
 use gantry_host_api::descriptor::{
     Descriptor, DescriptorCopy, DescriptorHeapDesc, DescriptorKind, DescriptorRange, SamplerDescEx,
 };
@@ -1133,9 +1133,11 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(WRONG_KIND);
         }
+        let side = entry.list.active_root_side();
+        let was_pushed = entry.list.pushed_root == Some(side);
         const INLINE_RANGES: usize = 8;
         let mut inline_used =
             [Used::Range(DescriptorRange::new(DescriptorHeapId::new(0, 0), 0, 0)); INLINE_RANGES];
@@ -1146,7 +1148,7 @@ impl VkHost {
             let mut textures_guard: Option<
                 std::sync::RwLockReadGuard<'_, TextureTable<VkTexture, VkView>>,
             > = None;
-            entry.list.root.table(
+            entry.list.root_for_mut(side).table(
                 table,
                 |heap| Ok(heaps.get(heap)?.desc.kind),
                 |range| {
@@ -1218,23 +1220,34 @@ impl VkHost {
         };
         // `table` succeeds only with a pipeline bound, and a bound pipeline
         // is live while the list is recording.
-        let bound = entry
-            .list
-            .root
+        let root = entry.list.root_for(side);
+        let bound = root
             .bound
             .as_ref()
             .ok_or(GpuError::InvalidArgument("root binding without a pipeline"))?;
         let roots = self.roots_read();
         let layout = roots.pipeline(bound.pipeline)?.payload.layout;
-        let start = written.start;
-        push(
-            device,
-            vk_list.cmd,
-            layout,
-            self.context.features.pipeline_stages(),
-            start,
-            &entry.list.root.shadow[written],
-        );
+        if was_pushed {
+            let start = written.start;
+            push(
+                device,
+                vk_list.cmd,
+                layout,
+                self.context.features.pipeline_stages(),
+                start,
+                &root.shadow[written],
+            );
+        } else {
+            push(
+                device,
+                vk_list.cmd,
+                layout,
+                self.context.features.pipeline_stages(),
+                0,
+                &root.shadow,
+            );
+            entry.list.pushed_root = Some(side);
+        }
         drop(roots);
         let used = if overflow_used.is_empty() {
             &inline_used[..inline_len]
@@ -1261,7 +1274,7 @@ impl VkHost {
         let entry_arc = self.list_entry(list)?;
         let mut entry = lock_list_live(&entry_arc)?;
         let vk_list = self.recording_live(&entry.list)?;
-        if entry.list.kind == CommandListKind::Copy {
+        if !entry.list.kind.allows_clears() {
             return Err(WRONG_KIND);
         }
         let pair = {
@@ -1276,13 +1289,22 @@ impl VkHost {
                 ))
             })?
         };
-        let written = entry.list.root.set_heaps(pair);
-        if let Some(written) = written {
+        let gfx_written = entry.list.graphics_root.set_heaps(pair);
+        let cmp_written = entry.list.compute_root.set_heaps(pair);
+        let to_push = match entry.list.pushed_root {
+            Some(super::roots::ActiveRoot::Graphics) => {
+                gfx_written.map(|w| (super::roots::ActiveRoot::Graphics, w))
+            }
+            Some(super::roots::ActiveRoot::Compute) => {
+                cmp_written.map(|w| (super::roots::ActiveRoot::Compute, w))
+            }
+            None => None,
+        };
+        if let Some((side, written)) = to_push {
             // A span is written only through a bound pipeline, which is live
             // while the list is recording.
-            let bound = entry
-                .list
-                .root
+            let root = entry.list.root_for(side);
+            let bound = root
                 .bound
                 .as_ref()
                 .ok_or(GpuError::InvalidArgument("root binding without a pipeline"))?;
@@ -1295,7 +1317,7 @@ impl VkHost {
                 layout,
                 self.context.features.pipeline_stages(),
                 start,
-                &entry.list.root.shadow[written],
+                &root.shadow[written],
             );
             drop(roots);
             entry.list.note_recorded_bytes(CMD_PUSH_BYTES);
